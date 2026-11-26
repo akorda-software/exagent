@@ -36,6 +36,8 @@ defmodule Mix.Tasks.Exagent.Doctor do
   For supervised PostgreSQL recovery, `--check-recovery` verifies the recovery
   index and that claimed runs have a lease projection on the configured table.
   It reads headers and lease keys without loading journal bodies.
+  With a scoped `:store` or a list of `:catalog_scopes`, and a `:catalog`,
+  `--check-catalog` reads run headers and warns about missing versions.
   Configure `:jobs_repo` with the Repo used by Jobs.Durable. The read-only
   `--check-jobs` verifies the admission table on that Repo's search path.
   For shared PostgreSQL quota, configure `:quota_repo` with the Repo used
@@ -57,6 +59,7 @@ defmodule Mix.Tasks.Exagent.Doctor do
     check_store: [:boolean, :keep],
     check_run_headers: [:boolean, :keep],
     check_recovery: [:boolean, :keep],
+    check_catalog: [:boolean, :keep],
     check_jobs: [:boolean, :keep],
     check_quota: [:boolean, :keep]
   ]
@@ -68,7 +71,7 @@ defmodule Mix.Tasks.Exagent.Doctor do
     unless rest == [] and invalid == [] and Keyword.keys(cli) == Enum.uniq(Keyword.keys(cli)),
       do:
         Mix.raise(
-          "Use --model MODEL, --profile PROFILE, --catalogue-max-age-days DAYS, --json, --check-store, --check-run-headers, --check-recovery, --check-jobs or --check-quota."
+          "Use --model MODEL, --profile PROFILE, --catalogue-max-age-days DAYS, --json, --check-store, --check-run-headers, --check-recovery, --check-catalog, --check-jobs or --check-quota."
         )
 
     app = Mix.Project.config()[:app] || Mix.raise("Run mix exagent.doctor in a consumer project.")
@@ -82,6 +85,8 @@ defmodule Mix.Tasks.Exagent.Doctor do
                  :profile,
                  :catalogue_max_age_days,
                  :store,
+                 :catalog,
+                 :catalog_scopes,
                  :conversations,
                  :mcp_finch,
                  :quota_repo,

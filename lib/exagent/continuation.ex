@@ -10,7 +10,8 @@ defmodule ExAgent.Continuation do
   confirms a data transition.
 
   Every mutation (`decide/4`, `supply_result/4`, `recover/3`, `reconcile/5`,
-  `reconcile_tool/4`, `reconcile_model/5`, `retry_effect/4` and `acknowledge_history/3`) returns the
+  `reconcile_tool/4`, `reconcile_model/5`, `retry_effect/4`, `adopt/4` and
+  `acknowledge_history/3`) returns the
   same `t:admin_reply/0`. Options are keyword lists with known, unique keys; an
   unknown, duplicate or missing required key raises `ArgumentError` before the
   record is read or the authorizer runs. An invalid reviewer value (decision,
@@ -20,7 +21,7 @@ defmodule ExAgent.Continuation do
   `{:ok, actor_id}`; every other return and every exception denies with
   `{:error, :unauthorized}`. `operation` is `:approve`, `:edit`, `:deny`,
   `:cancel`, `:expire`, `:supply_result`, `:recover`, `:reconcile`, `:reconcile_tool`,
-  `:reconcile_model`, `:retry_effect` or `:acknowledge_history`, so a policy can
+  `:reconcile_model`, `:retry_effect`, `:adopt` or `:acknowledge_history`, so a policy can
   approve without authorizing edits. `target` is a map with `:id`, `:record_id`,
   `:revision`, `:operation_id`, `:run_id`, `:call_id`, `:tool_name`,
   `:definition`, `:policy`, `:leaf`, `:original_args`, `:args`, `:message` and `:result`
@@ -31,9 +32,10 @@ defmodule ExAgent.Continuation do
   `:policy` without a leaf qualifier retain their existing scope. Only the
   bounded string actor ID is persisted, never the actor context or callback.
   """
-  alias ExAgent.{Options, Retention, Store, Tool}
+  alias ExAgent.{Catalog, Handoff, Options, Retention, Store, Tool}
   alias ExAgent.Continuation.{ApprovalRequest, Approval, DeferredCall, Deferral, Frame}
-  alias ExAgent.Continuation.{HandoffJournal, ModelRecovery, Outcome, Record, Retry, ToolEvidence}
+  alias ExAgent.Continuation.{HandoffCatalog, HandoffJournal, ModelRecovery, Outcome}
+  alias ExAgent.Continuation.{Record, Retry, ToolEvidence}
   alias ExAgent.Continuation.ToolRecovery
   alias ExAgent.Continuation.RunHeader
   alias ExAgent.Store.Cursor
@@ -86,9 +88,11 @@ defmodule ExAgent.Continuation do
   Versioned configuration of the agent node that owns an effect. The path
   starts with the workflow step or branch ID, if applicable, followed by
   delegation tool names in order. A root agent has an empty path. Repeated
-  invocations on the same path have distinct run IDs.
+  invocations on the same path have distinct run IDs. A root with saved
+  handoff policies also carries those references.
   """
   @type effect_leaf :: %{
+          optional(:handoff_policies) => %{String.t() => versioned_reference()},
           path: [String.t()],
           definition: versioned_reference(),
           policy: versioned_reference(),
@@ -158,6 +162,8 @@ defmodule ExAgent.Continuation do
           required(:continuation) => continuation_reference() | nil,
           required(:definition) => versioned_reference(),
           required(:policy) => versioned_reference(),
+          required(:model_ref) => versioned_reference() | nil,
+          required(:adopted_binding) => map() | nil,
           required(:handoff_policies) => %{String.t() => versioned_reference()},
           required(:effects) => [effect_summary()],
           required(:retryable_effects) => [retry_binding()],
@@ -201,6 +207,7 @@ defmodule ExAgent.Continuation do
   @binding_required [:record_id, :revision, :operation_id | @actor]
   @administrative_options %{
     recover: {@id_options, @binding_required},
+    adopt: {[:definition | @id_options], [:definition | @binding_required]},
     reconcile: {@id_options, @binding_required},
     reconcile_model: {[:agent, :continuation | @id_options], [:agent, :continuation]},
     retry_effect:
@@ -254,7 +261,105 @@ defmodule ExAgent.Continuation do
     with {:ok, %{items: headers, cursor: cursor}} <-
            Store.scan_run_headers(store, opts, {:continuation_runs_v1, wanted}) do
       items = if is_nil(wanted), do: headers, else: Enum.filter(headers, &(&1.status == wanted))
-      {:ok, %{items: items, cursor: cursor}}
+      {:ok, %{items: Enum.map(items, &Map.delete(&1, :references)), cursor: cursor}}
+    end
+  end
+
+  @doc stability: :candidate
+  @doc """
+  Count records in a trusted Store scope or list of scopes by saved definition,
+  policy, model references and status. The result contains the total
+  `:open` and `:closed` records in the selected census, a count
+  of `:unclassified` legacy headers and a list of `:groups`. Each group
+  counts a record once per distinct reference triple and kind. Workflows
+  include their root and the agent references in saved nodes and step bindings.
+  Workflow roots have a nil model reference.
+
+  Pass `include_closed: true` to count terminal records too. An adopted
+  conversation counts under its adopted definition. Pass `Jobs.Durable.store/1`
+  as a scope to include its committed C7 records.
+  The scan reads journal headers in pages of 1–100 (`:page_size`, default 50).
+  Rebuild run headers before relying on counts with a nonzero `:unclassified` value.
+  Writes between pages are visible. Stop admitting work to versions being
+  retired and check all relevant scopes.
+  """
+  @spec census(Store.scoped() | [Store.scoped()], keyword()) ::
+          {:ok,
+           %{
+             open: non_neg_integer(),
+             closed: non_neg_integer(),
+             unclassified: non_neg_integer(),
+             groups: [map()]
+           }}
+          | {:error, term()}
+  def census(store, opts \\ []) do
+    label = "Continuation.census"
+    opts = Options.validate!(opts, label, page_size: 50, include_closed: false)
+    Options.check!(opts[:page_size] in 1..100, label, :page_size, "an integer in 1..100")
+    Options.check!(is_boolean(opts[:include_closed]), label, :include_closed, "a boolean")
+
+    pages = [limit: opts[:page_size], after: nil]
+    result = %{open: 0, closed: 0, unclassified: 0, groups: %{}}
+
+    with {:ok, census} <-
+           Enum.reduce_while(Enum.uniq(List.wrap(store)), {:ok, result}, fn scope,
+                                                                            {:ok, census} ->
+             case census_pages(scope, pages, census, opts[:include_closed]) do
+               {:ok, _} = next -> {:cont, next}
+               {:error, _} = error -> {:halt, error}
+             end
+           end) do
+      groups =
+        for {[kind, definition, policy, model], statuses} <- Enum.sort(census.groups) do
+          %{
+            kind: String.to_existing_atom(kind),
+            definition: definition,
+            policy: policy,
+            model_ref: model,
+            count: Enum.sum(Map.values(statuses)),
+            statuses: statuses
+          }
+        end
+
+      {:ok, %{census | groups: groups}}
+    end
+  end
+
+  defp census_pages(store, opts, census, include_closed?) do
+    with {:ok, %{items: items, cursor: cursor}} <-
+           Store.scan_run_headers(store, opts, :continuation_census_v1) do
+      census = Enum.reduce(items, census, &count_header(&1, &2, include_closed?))
+
+      if cursor do
+        census_pages(store, Keyword.put(opts, :after, cursor), census, include_closed?)
+      else
+        {:ok, census}
+      end
+    end
+  end
+
+  defp count_header(header, census, include_closed?) do
+    open? = RunHeader.open?(header.status)
+
+    if open? or include_closed? do
+      census = Map.update!(census, if(open?, do: :open, else: :closed), &(&1 + 1))
+
+      case header do
+        %{references: refs} ->
+          groups =
+            Enum.reduce(refs, census.groups, fn ref, groups ->
+              Map.update(groups, ref, %{header.status => 1}, fn counts ->
+                Map.update(counts, header.status, 1, &(&1 + 1))
+              end)
+            end)
+
+          %{census | groups: groups}
+
+        _ ->
+          %{census | unclassified: census.unclassified + 1}
+      end
+    else
+      census
     end
   end
 
@@ -416,6 +521,8 @@ defmodule ExAgent.Continuation do
           continuation: read_reference(record, id, kind, summary.status),
           definition: e["definition"],
           policy: e["policy"],
+          model_ref: e["model_ref"],
+          adopted_binding: Record.adopted_binding(record),
           handoff_policies: HandoffJournal.policy_references(e["progress"]["runtime"]),
           effects: effects(record),
           retryable_effects: Retry.bindings(record),
@@ -526,9 +633,25 @@ defmodule ExAgent.Continuation do
   # Option checks run before any read, so a Server can raise them in its caller.
   @doc false
   def decide_options!(%ApprovalRequest{}, decision, opts) do
-    opts = Options.validate!(opts, "Continuation.decide", @request_options, @actor)
-    diagnostics!(opts, "Continuation.decide")
-    {opts, tool!(opts, "Continuation.decide", match?({:approve, _}, decision))}
+    label = "Continuation.decide"
+    opts = Options.validate!(opts, label, [:catalog | @request_options], @actor)
+    diagnostics!(opts, label)
+
+    Options.check!(
+      is_nil(opts[:catalog]) or is_struct(opts[:catalog], Catalog),
+      label,
+      :catalog,
+      "a catalogue"
+    )
+
+    Options.check!(
+      is_nil(opts[:catalog]) or is_nil(opts[:tool]),
+      label,
+      :tool,
+      "omitted when using a catalogue"
+    )
+
+    {opts, tool!(opts, label, is_nil(opts[:catalog]) and match?({:approve, _}, decision))}
   end
 
   def decide_options!(_id, _decision, opts) do
@@ -587,7 +710,8 @@ defmodule ExAgent.Continuation do
   defp submit_decision(store, record, request, decision, tool, opts, expected) do
     replay? = replay?(record, request.operation_id)
 
-    with {:ok, operation, payload, fields} <-
+    with {:ok, tool} <- decision_tool(record, request, decision, tool, opts[:catalog], replay?),
+         {:ok, operation, payload, fields} <-
            decision_command(record, request, decision, tool, replay?),
          {:ok, actor_id} <-
            authorize(
@@ -601,6 +725,63 @@ defmodule ExAgent.Continuation do
       |> then(&Store.transition(store, :agent, request.id, expected, &1))
       |> reply(request.id, opts)
     end
+  end
+
+  defp decision_tool(_record, _request, _decision, tool, nil, _replay?), do: {:ok, tool}
+  defp decision_tool(_record, _request, :cancel, _, _catalog, _replay?), do: {:ok, nil}
+  defp decision_tool(_record, _request, _decision, _, _catalog, true), do: {:ok, nil}
+
+  defp decision_tool(record, request, _decision, _, catalog, false) do
+    execution = record["execution"]
+    approval = stored_approval(record, request)
+    root? = approval["run_id"] == execution["run_id"]
+
+    identity =
+      if root?,
+        do: Catalog.record_identity(record),
+        else: effect_leaf(execution, approval["run_id"])
+
+    result =
+      with {:ok, %{kind: :agent} = entry} <- Catalog.resolve(catalog, identity),
+           {:ok, tools} <- approval_tools(entry, execution, root?),
+           %Tool{} = tool <- Enum.find(tools, &(&1.name == approval["tool_name"])),
+           true <- Frame.fingerprint_matches?(tool, approval["schema_hash"]) do
+        {:ok, tool}
+      else
+        {:error, _} = error -> error
+        _ -> {:error, {:definition_incompatible, :tools}}
+      end
+
+    Catalog.classify(result, catalog)
+  end
+
+  defp approval_tools(entry, execution, true) do
+    frame = execution["progress"]["runtime"]
+    journal = frame["handoff"]
+
+    with :ok <- Frame.validate_binding(journal["origin_model"] || frame, entry.agent.model),
+         {:ok, _} <- HandoffCatalog.verify(entry.agent, entry.binding, journal) do
+      phase =
+        Enum.reduce_while(journal["transfers"] || [], entry.agent, fn transfer, agent ->
+          case Enum.find(agent.handoffs, &(&1.id == transfer["to"])) do
+            %Handoff{agent: next} -> {:cont, next}
+            nil -> {:halt, nil}
+          end
+        end)
+
+      if phase == nil,
+        do: {:error, :continuation_handoff_catalog_changed},
+        else: {:ok, declared_approval_tools(phase, entry)}
+    end
+  end
+
+  defp approval_tools(entry, _execution, false),
+    do: {:ok, declared_approval_tools(entry.agent, entry)}
+
+  defp declared_approval_tools(agent, entry) do
+    if entry.binding[:rehydrate_tools],
+      do: Map.values(entry.tools),
+      else: agent.tools ++ Handoff.tools(agent.handoffs)
   end
 
   # The authorizer's target describes the stored approval and run, never the
@@ -660,6 +841,9 @@ defmodule ExAgent.Continuation do
     do: if(:edit in decisions(record, approval), do: :ok, else: {:error, :unsupported_decision})
 
   defp supported(_record, _approval, _decision), do: :ok
+
+  defp edited_args(_record, _request, _fields, args, nil, true),
+    do: ExAgent.Tool.JSON.normalize(args)
 
   defp edited_args(record, request, fields, args, tool, replay?) do
     schema = approval_schema(record, request)
@@ -1117,7 +1301,9 @@ defmodule ExAgent.Continuation do
   defp invalid(:reconcile), do: :invalid_reconciliation
   defp invalid(:reconcile_model), do: :invalid_model_reconciliation
   defp invalid(:retry_effect), do: :invalid_effect_retry
-  defp invalid(operation) when operation in [:recover, :acknowledge_history], do: :invalid_command
+
+  defp invalid(operation) when operation in [:recover, :adopt, :acknowledge_history],
+    do: :invalid_command
 
   defp effect_fields(record, %{"effect_id" => effect_id} = payload) do
     execution = record["execution"]
@@ -1170,7 +1356,10 @@ defmodule ExAgent.Continuation do
   and its `:continuation` references/model codec (both required). For a child
   or workflow step use that leaf's agent and its `:definition`, `:policy`,
   `:model_ref` and `:model_codec`. Resolve them from the effect's `:leaf` in
-  `get/2`. For a workflow, first recover the expired claim. The reply stays
+  `get/2`, or pass `agent: catalog` and omit `:continuation` to use the
+  exact saved leaf references. A missing entry returns
+  `{:error, {:definition_unavailable, ref}}`. For a workflow, first recover
+  the expired claim. The reply stays
   `:uncertain` while any other effect is unconfirmed.
   A closed workflow rejects new reconciliation with `:invalid_transition`.
   The authorizer receives a portable proposal after its data checks and before
@@ -1185,25 +1374,23 @@ defmodule ExAgent.Continuation do
           {:ok, admin_reply()} | {:error, term()}
   def reconcile_model(store, id, effect_id, evidence, opts) do
     {allowed, required} = @administrative_options.reconcile_model
-    opts = Options.validate!(opts, "Continuation.reconcile_model", allowed, required)
-    diagnostics!(opts, "Continuation.reconcile_model")
+    label = "Continuation.reconcile_model"
+    opts = Options.validate!(opts, label, allowed)
+    catalog? = catalog_binding!(opts, label)
+    opts = Options.validate!(opts, label, allowed, if(catalog?, do: [:agent], else: required))
+    diagnostics!(opts, label)
 
-    case opts[:continuation] do
-      config when is_map(config) ->
-        config = config |> Map.put(:store, store) |> Map.put(:id, id)
-        opts = Keyword.put(opts, :continuation, config)
-
-        administrative_validated(
-          store,
-          id,
-          :reconcile_model,
-          opts,
-          &ModelRecovery.payload(&1, effect_id, evidence),
-          fn record, command -> ModelRecovery.validate(record, command["payload"], opts) end
-        )
-
-      _ ->
-        {:error, :invalid_model_reconciliation}
+    if catalog? or is_map(opts[:continuation]) do
+      administrative_validated(
+        store,
+        id,
+        :reconcile_model,
+        opts,
+        &ModelRecovery.payload(&1, effect_id, evidence),
+        fn record, command -> ModelRecovery.validate(record, command["payload"], opts, store) end
+      )
+    else
+      {:error, :invalid_model_reconciliation}
     end
   end
 
@@ -1233,6 +1420,7 @@ defmodule ExAgent.Continuation do
   The preflight relies on the host's declared `:model_ref` for identity. Give
   each backend and configuration that must be distinguished its own versioned
   reference and resolve it with the trusted definition and codec.
+  A catalogue passed as `agent: catalog` supplies both values.
   Replaying a confirmed receipt works without the agent and codec.
 
   Resume needs a new claim and intent acknowledgement before dispatch.
@@ -1249,8 +1437,10 @@ defmodule ExAgent.Continuation do
           {:ok, admin_reply()} | {:error, term()}
   def retry_effect(store, id, binding, opts) do
     {allowed, required} = @administrative_options.retry_effect
-    opts = Options.validate!(opts, "Continuation.retry_effect", allowed, required)
-    diagnostics!(opts, "Continuation.retry_effect")
+    label = "Continuation.retry_effect"
+    opts = Options.validate!(opts, label, allowed, required)
+    catalog_binding!(opts, label)
+    diagnostics!(opts, label)
 
     with true <- is_map(binding),
          {:ok, data} <- ExAgent.Tool.JSON.normalize(binding) do
@@ -1271,10 +1461,79 @@ defmodule ExAgent.Continuation do
           opts[:operation_id],
           opts[:accept_duplicate_risk]
         ),
-        &Retry.preflight(&1, &2, opts, store, id)
+        &Retry.preflight(&1, &2, opts, store)
       )
     else
       _ -> {:error, :invalid_effect_retry}
+    end
+  end
+
+  @doc false
+  def effect_binding(%{"key" => [_, "agent", id]} = record, effect_id, opts, store) do
+    runtime = %{store: store, id: id}
+
+    case opts[:agent] do
+      %Catalog{} = catalog ->
+        leaf = effect_fields(record, %{"effect_id" => effect_id})[:leaf]
+
+        with {:ok, entry} <- Catalog.resolve(catalog, leaf),
+             do: {:ok, entry.agent, Catalog.binding(entry, runtime)}
+
+      agent ->
+        case opts[:continuation] do
+          %{} = config -> {:ok, agent, Map.merge(config, runtime)}
+          _ -> {:error, :invalid_effect_retry}
+        end
+    end
+  end
+
+  defp catalog_binding!(opts, label) do
+    catalog? = is_struct(opts[:agent], Catalog)
+
+    Options.check!(
+      not catalog? or not Keyword.has_key?(opts, :continuation),
+      label,
+      :continuation,
+      "omitted when :agent supplies a catalogue"
+    )
+
+    catalog?
+  end
+
+  @doc stability: :candidate
+  @doc """
+  Authorize a settled agent conversation to start its next turn under a
+  specific catalogue definition. Supply the exact `:record_id`, `:revision`,
+  `:operation_id`, `:actor`, `:authorize` and the target `:definition` reference.
+  Stop the old owner and open a new one using the adopted binding.
+
+  The `:adopt` receipt preserves the original snapshot and effect journal.
+  Pending work, unresolved effects and unanswered tool batches refuse
+  adoption. The Store enforces the adopted binding when the next turn starts.
+  """
+  @spec adopt(Store.scoped(), String.t(), Catalog.t(), keyword()) ::
+          {:ok, admin_reply()} | {:error, term()}
+  def adopt(store, id, %Catalog{} = catalog, opts) do
+    {allowed, required} = @administrative_options.adopt
+    label = "Continuation.adopt"
+    opts = Options.validate!(opts, label, allowed, required)
+
+    Options.check!(
+      Record.reference?(opts[:definition]),
+      label,
+      :definition,
+      "a versioned reference"
+    )
+
+    diagnostics!(opts, label)
+
+    with {:ok, %{kind: :agent} = entry} <- Catalog.resolve(catalog, opts[:definition]) do
+      administrative_validated(store, id, :adopt, opts, fn _ ->
+        {:ok, Catalog.identity_data(entry)}
+      end)
+    else
+      {:ok, _} -> {:error, {:definition_incompatible, :kind}}
+      {:error, _} = error -> error
     end
   end
 
@@ -1492,13 +1751,20 @@ defmodule ExAgent.Continuation do
 
     with %{"definition" => definition, "policy" => policy, "model_ref" => model_ref} <- node,
          path when is_list(path) <- effect_path(root, run_id, children, []) do
-      %{
+      leaf = %{
         path: path,
         definition: definition,
         policy: policy,
         model_ref: model_ref,
         output_ref: node["output_ref"]
       }
+
+      handoffs =
+        if path == [],
+          do: HandoffJournal.policy_references(execution["progress"]["runtime"]),
+          else: %{}
+
+      if map_size(handoffs) == 0, do: leaf, else: Map.put(leaf, :handoff_policies, handoffs)
     else
       _ -> nil
     end

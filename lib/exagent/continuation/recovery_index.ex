@@ -72,7 +72,7 @@ defmodule ExAgent.Continuation.RecoveryIndex do
     with {:ok, {^namespace, :agent, _} = key} <- RuntimeIdentity.decode(id),
          {:ok, item} <- RunHeader.read(bytes, key, segments?),
          true <- status?(at, item.status) do
-      {:ok, item}
+      {:ok, Map.delete(item, :references)}
     else
       {:error, _} = error -> error
       _ -> {:error, :invalid_record}

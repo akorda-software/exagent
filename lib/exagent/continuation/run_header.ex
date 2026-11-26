@@ -3,11 +3,14 @@ defmodule ExAgent.Continuation.RunHeader do
 
   alias ExAgent.Continuation.{Approval, Deferral, Record}
 
-  @version 1
+  @base_version 1
+  @census_version 2
   @stored_statuses ~w(pending uncertain completed failed denied expired cancelled)a
   @statuses @stored_statuses ++ [:claimed, :executing, :ready, :approved]
+  @open_statuses [:pending, :ready, :approved, :claimed, :executing, :uncertain]
 
   def statuses, do: @statuses
+  def open?(status), do: status in @open_statuses
   def stored_status(state), do: parse_status(state, [:claimed, :ready | @stored_statuses])
 
   def summary(%{"key" => [_, "agent", id]} = record) do
@@ -23,8 +26,7 @@ defmodule ExAgent.Continuation.RunHeader do
   def encode(record, segmented?) do
     summary = summary(record)
 
-    Jason.encode!([
-      @version,
+    fields = [
       record["key"],
       record["record_id"],
       summary.revision,
@@ -32,25 +34,56 @@ defmodule ExAgent.Continuation.RunHeader do
       Atom.to_string(summary.status),
       summary.pending,
       segmented?
-    ])
+    ]
+
+    # PostgreSQL recovery reads the fixed status at offset 5.
+    Jason.encode!([@census_version | fields] ++ [references(record, summary.status)])
   end
+
+  defp references(%{"execution" => execution} = record, status) do
+    adoption = if not open?(status), do: Record.adopted_binding(record)
+
+    case adoption do
+      nil -> execution_references(record, execution)
+      binding -> [reference("agent", binding)]
+    end
+  end
+
+  defp execution_references(record, execution) do
+    runtime = execution["progress"]["runtime"]
+
+    kind =
+      case {record["record_version"], runtime && runtime["frame_version"]} do
+        {2, 11} -> "flow"
+        {2, _} -> "composition"
+        _ -> "agent"
+      end
+
+    children = Map.values(Record.tree_children(execution))
+    steps = workflow_steps(runtime)
+
+    [reference(kind, execution) | Enum.map(children ++ steps, &reference("agent", &1))]
+    |> Enum.uniq()
+    |> Enum.sort()
+  end
+
+  defp workflow_steps(%{"frame_version" => version, "binding" => %{"steps" => steps}})
+       when version in [10, 11], do: steps
+
+  defp workflow_steps(%{"frame_version" => 11, "binding" => %{"template" => step}}), do: [step]
+  defp workflow_steps(_), do: []
+
+  defp reference(kind, node), do: [kind, node["definition"], node["policy"], node["model_ref"]]
 
   def read(:snapshot, _, _), do: :skip
   def read(nil, _, _), do: {:error, :run_header_missing}
 
   def read(bytes, {namespace, :agent, id}, segments?) when is_binary(bytes) do
-    with {:ok,
-          [
-            @version,
-            [^namespace, "agent", ^id],
-            lifetime,
-            revision,
-            updated,
-            state,
-            pending,
-            segmented?
-          ]} <-
-           Jason.decode(bytes),
+    with {:ok, fields} <- Jason.decode(bytes),
+         {:ok,
+          [[^namespace, "agent", ^id], lifetime, revision, updated, state, pending, segmented?],
+          refs} <-
+           decode(fields),
          true <- Record.text?(lifetime) and is_boolean(segmented?),
          header = %{
            id: id,
@@ -59,7 +92,8 @@ defmodule ExAgent.Continuation.RunHeader do
            status: parse_status(state, @statuses),
            pending: pending
          },
-         true <- valid_summary?(header) do
+         header = if(refs, do: Map.put(header, :references, refs), else: header),
+         true <- valid_header?(header) do
       if segmented? and not segments?,
         do: {:error, {:store_option_required, :segments, true}},
         else: {:ok, header}
@@ -69,6 +103,30 @@ defmodule ExAgent.Continuation.RunHeader do
   end
 
   def read(_, _, _), do: {:error, :invalid_record}
+
+  defp decode([@base_version | fields]), do: {:ok, fields, nil}
+
+  defp decode([@census_version, key, lifetime, revision, time, state, pending, segments, refs])
+       when is_list(refs),
+       do: {:ok, [key, lifetime, revision, time, state, pending, segments], refs}
+
+  defp decode(_), do: {:error, :invalid_record}
+
+  def valid_header?(%{references: refs} = header) do
+    valid_summary?(Map.delete(header, :references)) and
+      is_list(refs) and refs != [] and Enum.all?(refs, &valid_reference?/1) and
+      refs == Enum.uniq(refs)
+  end
+
+  def valid_header?(header), do: valid_summary?(header)
+
+  defp valid_reference?(["agent", definition, policy, model]),
+    do: Record.reference?(definition) and Record.reference?(policy) and Record.reference?(model)
+
+  defp valid_reference?([kind, definition, policy, nil]) when kind in ["composition", "flow"],
+    do: Record.reference?(definition) and Record.reference?(policy)
+
+  defp valid_reference?(_), do: false
 
   def valid_summary?(
         %{id: id, revision: revision, updated_at: updated, status: status, pending: pending} =

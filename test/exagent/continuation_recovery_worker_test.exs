@@ -1,8 +1,8 @@
 defmodule ExAgent.ContinuationRecoveryWorkerTest do
   use ExUnit.Case, async: false
 
-  alias ExAgent.{Continuation, Store, TestRepo, Tool}
-  alias ExAgent.Continuation.{Lease, Recovery}
+  alias ExAgent.{Catalog, Continuation, Store, TestRepo, Tool}
+  alias ExAgent.Continuation.{Lease, Recovery, Recovery.Policy}
   alias ExAgent.Message.{Part, Response, Usage}
   alias ExAgent.Models.Test
   alias ExAgent.Test.ContinuationFixtures, as: Fixture
@@ -453,33 +453,34 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
 
     worker =
       worker(store,
-        decide: fn run ->
-          assert [effect] = run.effects
-          config = config(store, run.id)
-          opts = [agent: agent, continuation: config]
+        policy:
+          policy(fn run ->
+            assert [effect] = run.effects
+            config = config(store, run.id)
+            opts = [agent: agent, continuation: config]
 
-          case run.id do
-            "cancel" ->
-              :cancel
+            case run.id do
+              "cancel" ->
+                :cancel
 
-            "confirm" ->
-              response = %Response{
-                finish_reason: :stop,
-                parts: [%Part.Text{content: "confirmed"}],
-                usage: %Usage{input_tokens: 2, output_tokens: 1}
-              }
+              "confirm" ->
+                response = %Response{
+                  finish_reason: :stop,
+                  parts: [%Part.Text{content: "confirmed"}],
+                  usage: %Usage{input_tokens: 2, output_tokens: 1}
+                }
 
-              {:reconcile_model, effect.effect_id,
-               %{response: response, model_data: %{"index" => 1}}, opts}
+                {:reconcile_model, effect.effect_id,
+                 %{response: response, model_data: %{"index" => 1}}, opts}
 
-            "retry" ->
-              {:retry_effect, effect.effect_id,
-               opts ++ [accept_duplicate_risk: true, idempotency_key: "model-key"]}
+              "retry" ->
+                {:retry_effect, effect.effect_id,
+                 opts ++ [accept_duplicate_risk: true, idempotency_key: "model-key"]}
 
-            "leave" ->
-              {:retry_effect, effect.effect_id, opts ++ [idempotency_key: "model-key"]}
-          end
-        end
+              "leave" ->
+                {:retry_effect, effect.effect_id, opts ++ [idempotency_key: "model-key"]}
+            end
+          end)
       )
 
     assert {:ok, %{applied: 4}} = Recovery.sweep(worker)
@@ -551,16 +552,17 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
           send(test, {:ready, ref})
           :ok
         end,
-        decide: fn run ->
-          effect = Enum.find(run.effects, &(&1.kind == :tool))
+        policy:
+          policy(fn run ->
+            effect = Enum.find(run.effects, &(&1.kind == :tool))
 
-          case {run.id, :atomics.get(lookup?, 1)} do
-            {"read", _} -> {:retry_effect, effect.effect_id, []}
-            {"write", 1} -> {:reconcile_tool, effect.effect_id, write}
-            {"manual", 1} -> :leave
-            {_, 0} -> {:retry_effect, effect.effect_id, accept_duplicate_risk: true}
-          end
-        end
+            case {run.id, :atomics.get(lookup?, 1)} do
+              {"read", _} -> {:retry_effect, effect.effect_id, []}
+              {"write", 1} -> {:reconcile_tool, effect.effect_id, write}
+              {"manual", 1} -> :leave
+              {_, 0} -> {:retry_effect, effect.effect_id, accept_duplicate_risk: true}
+            end
+          end)
       )
 
     assert {:ok, %{applied: 3}} = Recovery.sweep(worker)
@@ -630,6 +632,70 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
     refute_received {:effect, _}
   end
 
+  test "the built-in policy resolves model retries and write lookups from exact catalogue entries",
+       %{store: store, clock: clock} do
+    test = self()
+
+    suspend = fn ->
+      send(test, {:effect, self()})
+      receive do: (:finish -> "done")
+    end
+
+    model_agent = ExAgent.new(model: %Test{script: [fn _, _ -> suspend.() end]})
+    model_config = config(store, "catalog-model")
+    write_config = put_in(config(store, "catalog-write"), [:definition, "version"], "2")
+
+    tool =
+      Tool.new(
+        name: "write",
+        call: fn _, _ -> suspend.() end,
+        reconcile: fn key -> confirm_write(test, key) end
+      )
+
+    call = %Part.ToolCall{tool_name: "write", tool_call_id: "write", args: %{}}
+
+    write_agent =
+      ExAgent.new(model: %Test{script: [{:tool_calls, [call]}, "done"]}, tools: [tool])
+
+    for {agent, config} <- [{model_agent, model_config}, {write_agent, write_config}] do
+      interrupt(fn -> ExAgent.run(agent, "input", continuation: config) end)
+    end
+
+    entries =
+      for {agent, config} <- [{model_agent, model_config}, {write_agent, write_config}] do
+        {config.definition, agent,
+         Map.take(config, [:definition, :policy, :model_ref, :model_codec])}
+      end
+
+    catalog = Catalog.new(entries)
+    time(clock, 61_000)
+
+    worker =
+      worker(store, policy: Policy.default(model: {:retry, catalog}, resolve_tool: catalog))
+
+    assert {:ok, %{applied: 2}} = Recovery.sweep(worker)
+    assert {:ok, %{applied: 2}} = Recovery.sweep(worker)
+
+    assert {:ok, %{status: :ready, effects: [%{state: :retired}]}} =
+             Continuation.get(store, "catalog-model")
+
+    assert {:ok, %{status: :ready}} = Continuation.get(store, "catalog-write")
+    assert_received {:lookup, _}
+    refute_received {:effect, _}
+  end
+
+  test "custom policies own the decision function", %{store: store} do
+    opts = [store: store, actor: :system, authorize: fn _, _, _ -> {:ok, "system"} end]
+
+    assert_raise ArgumentError, ~r/:decide/, fn ->
+      Recovery.start_link(opts ++ [decide: fn _ -> :leave end])
+    end
+
+    assert_raise ArgumentError, ~r/:policy/, fn ->
+      Recovery.start_link(opts ++ [policy: %{"id" => "custom", "version" => "1"}])
+    end
+  end
+
   defp confirm_write(test, key) do
     send(test, {:lookup, key})
     {:confirmed, %{"status" => "succeeded", "data" => "from the service"}}
@@ -667,13 +733,14 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
       store: store,
       actor: :system,
       authorize: fn :system, _, _ -> {:ok, "system"} end,
-      policy: %{"id" => "test", "version" => "1"},
-      decide: fn _ -> :leave end,
+      policy: policy(fn _ -> :leave end),
       interval_ms: 60_000
     ]
 
     start_supervised!({Recovery, Keyword.merge(defaults, overrides)}, id: id)
   end
+
+  defp policy(decide), do: Policy.new(%{"id" => "test", "version" => "1"}, decide)
 
   defp time(clock, ms), do: Agent.update(clock, fn _ -> ms end)
 

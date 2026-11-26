@@ -97,6 +97,7 @@ defmodule ExAgent.Server do
 
   alias ExAgent.{
     CallTimeout,
+    Catalog,
     CheckpointError,
     Event,
     PubSub,
@@ -108,7 +109,7 @@ defmodule ExAgent.Server do
     Store
   }
 
-  alias ExAgent.Continuation.{Checkpoint, Record, ScopeLedger, ToolEvidence}
+  alias ExAgent.Continuation.{Checkpoint, Record, RunHeader, ScopeLedger, ToolEvidence}
   alias ExAgent.Message.Usage
   alias ExAgent.Message.Part.JobNotice
   alias ExAgent.{Options, UsageCoverage}
@@ -117,7 +118,7 @@ defmodule ExAgent.Server do
   alias ExAgent.Observability.OpenTelemetry, as: Observability
 
   @start_options ~w(agent agent_id name store pubsub namespace metadata max_pending
-                    max_input_bytes max_pending_bytes max_history_bytes continuation observability
+                    max_input_bytes max_pending_bytes max_history_bytes continuation continuation_catalog observability
                     event_buffer idle_timeout hibernate_after missing max_admission_receipts)a
   @forwarded_request_options ~w(deps model_settings stream_text tool_call_deltas child_events
                                 estimate_cost deadline max_concurrent_requests max_concurrent_tools permissions
@@ -173,6 +174,7 @@ defmodule ExAgent.Server do
               checkpoint_snapshot: nil,
               checkpoint_error: nil,
               continuation_config: nil,
+              continuation_catalog: nil,
               continuation_reference: nil,
               continuation_request_id: nil,
               continuation_checkpoint: nil,
@@ -215,6 +217,13 @@ defmodule ExAgent.Server do
 
   Only Store `:not_found` starts a new conversation. A Store load failure or an
   invalid or incompatible snapshot returns `{:error, {:restore_failed, reason}}`.
+  The candidate `:continuation_catalog` option supplies historical agent
+  definitions for a Server with continuations. New turns use the configured
+  agent and binding. An open record from another version restores and resumes
+  using its exact catalogue entry. To start new turns after reading a settled
+  record from another version, adopt the current binding with
+  `ExAgent.Continuation.adopt/4` and reopen the owner.
+
   Set `missing: :error` to return `{:error, :not_found}` for an absent conversation.
   A finite `:idle_timeout` requires a Store. After the last activity, eviction
   waits for confirmed persistence, empty work, an empty mailbox and no attached
@@ -1043,9 +1052,14 @@ defmodule ExAgent.Server do
 
     observability = Keyword.get(opts, :observability, agent.observability)
     event_buffer = Buffer.options!(Keyword.get(opts, :event_buffer, []), "Server")
+    catalog = opts[:continuation_catalog]
+    continuation = continuation!(opts[:continuation], store, id)
 
     unless observability in [nil, false] or is_struct(observability, Observability),
       do: invalid!(:observability, "must be nil, false or an observability configuration")
+
+    unless is_nil(catalog) or (is_struct(catalog, Catalog) and not is_nil(continuation)),
+      do: invalid!(:continuation_catalog, "requires a catalogue and :continuation")
 
     %{
       agent: agent,
@@ -1063,7 +1077,8 @@ defmodule ExAgent.Server do
       limits: limits,
       observability: observability,
       event_buffer: event_buffer,
-      continuation: continuation!(opts[:continuation], store, id)
+      continuation: continuation,
+      continuation_catalog: catalog
     }
   end
 
@@ -1120,7 +1135,14 @@ defmodule ExAgent.Server do
     :ok = ExAgent.Runtime.Index.track_server(prepared.namespace, id)
 
     with :ok <- Retention.Subject.open?(store, id),
-         {:ok, restored} <- load_runtime_state(store, id, prepared.continuation, agent),
+         {:ok, restored} <-
+           load_runtime_state(
+             store,
+             id,
+             prepared.continuation,
+             agent,
+             prepared.continuation_catalog
+           ),
          false <- prepared.missing == :error and Map.get(restored, :absent, false),
          :ok <- size_limit(restored.history, limits.max_history_bytes, :history_too_large),
          :ok <- ExAgent.Retention.check(restored.usage, ExAgent.Retention.usage_bytes(), :usage) do
@@ -1153,6 +1175,7 @@ defmodule ExAgent.Server do
          snapshot_fence: Map.get(restored, :snapshot_fence, :absent),
          status: Map.get(restored, :status, :idle),
          continuation_config: prepared.continuation,
+         continuation_catalog: prepared.continuation_catalog,
          conversation_gate: prepared.conversation_gate,
          continuation_reference: Map.get(restored, :continuation),
          continuation_request_id: Map.get(restored, :continuation_request_id),
@@ -1465,23 +1488,7 @@ defmodule ExAgent.Server do
   def handle_call({:resume, reference, opts}, from, state) do
     with :ok <- approve_admission(state, opts),
          {:ok, record, state} <- fenced_record(state, reference) do
-      case Record.resume_ready(record) do
-        :ok ->
-          base =
-            case record["execution"]["progress"]["conversation_usage"] do
-              nil -> Usage.sum([])
-              data -> Usage.from_map!(data)
-            end
-
-          opts = Keyword.put(opts, :request_id, record["execution"]["request_id"])
-          pause_trace = record["execution"]["pause_trace"]
-
-          {:noreply,
-           start_run(state, nil, opts, {:call, from}, {:resume, reference, base, pause_trace})}
-
-        {:error, _} = error ->
-          {:reply, error, state}
-      end
+      resume_owned(state, record, reference, opts, from)
     else
       {:error, :superseded} ->
         stop_superseded(state)
@@ -2035,16 +2042,42 @@ defmodule ExAgent.Server do
 
   defp superseded?(state), do: state.status == :superseded or is_pid(state.superseded_by)
 
+  defp resume_owned(state, record, reference, opts, from) do
+    %{continuation_config: config, continuation_catalog: catalog} = state
+
+    with :ok <- Record.resume_ready(record),
+         {:ok, historical} <- historical_definition(config, catalog, record) do
+      execution = record["execution"]
+
+      base =
+        case execution["progress"]["conversation_usage"] do
+          nil -> Usage.sum([])
+          data -> Usage.from_map!(data)
+        end
+
+      opts = Keyword.put(opts, :request_id, execution["request_id"])
+      run = {:resume, reference, base, execution["pause_trace"], historical}
+      {:noreply, start_run(state, nil, opts, {:call, from}, run)}
+    else
+      {:error, _} = error -> {:reply, error, state}
+    end
+  end
+
   defp start_run(state, prompt, opts, reply_to, run \\ :new) do
     state = activity(state)
     prompt = detach_prompt(prompt)
     id = request_id(opts)
 
-    {reference, run_id, base_usage, pause_trace} =
+    {reference, run_id, base_usage, pause_trace, historical} =
       case run do
-        :new -> {nil, generate_id("run_"), state.usage, nil}
-        {:admitted, run_id} -> {nil, run_id, state.usage, nil}
-        {:resume, ref, base, pause_trace} -> {ref, ref.run_id, base, pause_trace}
+        :new ->
+          {nil, generate_id("run_"), state.usage, nil, nil}
+
+        {:admitted, run_id} ->
+          {nil, run_id, state.usage, nil, nil}
+
+        {:resume, ref, base, pause_trace, historical} ->
+          {ref, ref.run_id, base, pause_trace, historical}
       end
 
     parent = self()
@@ -2052,10 +2085,8 @@ defmodule ExAgent.Server do
     # A claim can commit before the Server receives its revision from the writer.
     attempt_id = if state.continuation_config, do: ExAgent.Run.new_id("attempt")
 
-    agent =
-      if state.agent.model === state.model,
-        do: state.agent,
-        else: %{state.agent | model: state.model}
+    {agent, continuation} =
+      historical || {%{state.agent | model: state.model}, state.continuation_config}
 
     config = Observability.configuration(state.observability, opts)
 
@@ -2085,9 +2116,9 @@ defmodule ExAgent.Server do
       |> Keyword.put(:trace_context, Observability.context(operation))
 
     run_opts =
-      if state.continuation_config do
+      if continuation do
         config =
-          state.continuation_config
+          continuation
           |> Map.put(:snapshot_fence, state.snapshot_fence)
           |> Map.put(:on_snapshot_fence, fn fence, projection ->
             send(parent, {:snapshot_fence, owner_token, fence, projection})
@@ -2117,7 +2148,7 @@ defmodule ExAgent.Server do
       messages: run_opts[:message_history],
       new_messages: [],
       usage: @empty_usage,
-      model: state.model,
+      model: agent.model,
       run_step: 0,
       run_id: run_id,
       root_run_id: run_id,
@@ -2138,7 +2169,9 @@ defmodule ExAgent.Server do
           :ok ->
             cond do
               reference ->
-                ExAgent.resume_internal(agent, reference, run_opts)
+                agent
+                |> ExAgent.resume_internal(reference, run_opts)
+                |> Catalog.classify(state.continuation_catalog)
 
               is_struct(prompt, JobNotice) ->
                 ExAgent.run_internal(
@@ -2169,6 +2202,7 @@ defmodule ExAgent.Server do
           pid: task.pid,
           writer: nil,
           resume_reference: reference,
+          historical_definition?: not is_nil(historical),
           attempt_id: attempt_id,
           owner_token: owner_token,
           reply_to: reply_to,
@@ -2646,13 +2680,16 @@ defmodule ExAgent.Server do
         match?({:error, %CheckpointError{reason: :superseded}}, outcome) -> :superseded
         state.continuation_checkpoint -> :blocked
         progress[:status] == :paused -> :paused
-        match?({:failed_turn, _, _}, projection) -> :idle
+        match?({:failed_turn, _, _}, projection) -> historical_status(cur)
         state.continuation_config && match?({:error, _}, outcome) -> :blocked
-        true -> :idle
+        true -> historical_status(cur)
       end
 
     {outcome, state, status}
   end
+
+  defp historical_status(%{historical_definition?: true}), do: :blocked
+  defp historical_status(_), do: :idle
 
   defp confirmed_history(progress, {:failed_turn, history, _rows}) do
     {:ok, messages} = ExAgent.Message.from_json(history)
@@ -2687,7 +2724,11 @@ defmodule ExAgent.Server do
 
     state = %{
       state
-      | model: Map.get(progress, :model, state.model),
+      | model:
+          if(state.current.historical_definition?,
+            do: state.model,
+            else: Map.get(progress, :model, state.model)
+          ),
         usage: usage
     }
 
@@ -2840,24 +2881,25 @@ defmodule ExAgent.Server do
 
   defp run_checkpoint_error(token, _), do: checkpoint_error(token, :unconfirmed)
 
-  defp load_runtime_state(store, id, nil, _), do: load_state(store, id)
+  defp load_runtime_state(store, id, nil, _, _), do: load_state(store, id)
 
-  defp load_runtime_state(store, id, config, agent) do
+  defp load_runtime_state(store, id, config, agent, catalog) do
     case Store.load_record(store, :agent, id) do
       {:error, :not_found} -> load_state(nil, id)
-      {:ok, record} -> restore_record(record, config, agent)
+      {:ok, record} -> restore_record(record, config, agent, catalog)
       error -> error
     end
   end
 
-  defp restore_record(record, config, agent) do
+  defp restore_record(record, config, agent, catalog) do
     with {:ok, snapshot} <-
            ExAgent.Continuation.Record.snapshot(
              record["snapshot"],
              {config.store.namespace, :agent, config.id}
            ),
          {:ok, messages} <- Snapshot.messages(snapshot),
-         {:ok, model} <- ExAgent.Continuation.Frame.model_from_record(agent, record, config) do
+         {:ok, model, adoption_required?} <-
+           agent |> restore_run_model(config, catalog, record) |> Catalog.classify(catalog) do
       messages =
         if ExAgent.Continuation.GuardrailEvidence.unreviewed_reconciled_response?(record),
           do: Enum.drop(messages, -1),
@@ -2872,7 +2914,11 @@ defmodule ExAgent.Server do
             :blocked
 
           _ ->
-            if ExAgent.Continuation.Frame.open_batch?(messages), do: :reset_required, else: :idle
+            cond do
+              ExAgent.Continuation.Frame.open_batch?(messages) -> :reset_required
+              adoption_required? -> :blocked
+              true -> :idle
+            end
         end
 
       {:ok,
@@ -2891,8 +2937,62 @@ defmodule ExAgent.Server do
     end
   end
 
+  defp restore_run_model(agent, config, catalog, record) do
+    case historical_definition(config, catalog, record) do
+      {:ok, {%ExAgent{} = historical, binding}} ->
+        with {:ok, _} <- ExAgent.Continuation.Frame.model_from_record(historical, record, binding),
+             do: {:ok, agent.model, not RunHeader.open?(RunHeader.status(record))}
+
+      {:ok, nil} ->
+        with {:ok, model} <- ExAgent.Continuation.Frame.model_from_record(agent, record, config),
+             do: {:ok, model, false}
+
+      {:ok, {:adopted, current?}} ->
+        {:ok, agent.model, not current?}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp historical_definition(_config, nil, _record), do: {:ok, nil}
+
+  defp historical_definition(config, catalog, %{"record_version" => 1} = record) do
+    identity = Catalog.record_identity(record)
+
+    case Record.adopted_binding(record) do
+      nil ->
+        with {:ok, entry} <- Catalog.resolve(catalog, identity) do
+          if Catalog.matches?(config, identity) do
+            {:ok, nil}
+          else
+            with {:ok, binding} <-
+                   ExAgent.Continuation.Writer.config(Catalog.binding(entry, config)),
+                 :ok <- continuation_definition(entry.agent, binding) do
+              {:ok, {entry.agent, binding}}
+            end
+          end
+        end
+
+      adopted ->
+        identity =
+          Map.put(Catalog.identity(adopted), :handoff_policies, adopted["handoff_policies"])
+
+        with {:ok, _} <- Catalog.resolve(catalog, identity),
+             do: {:ok, {:adopted, Catalog.matches?(config, identity)}}
+    end
+  end
+
+  defp historical_definition(_config, _catalog, _record),
+    do: {:error, :invalid_continuation_frame}
+
   defp state_from_record(state, record) do
-    case restore_record(record, state.continuation_config, state.agent) do
+    case restore_record(
+           record,
+           state.continuation_config,
+           state.agent,
+           state.continuation_catalog
+         ) do
       {:ok, restored} ->
         previous_count = tuple_size(state.history_index.messages)
         state = HistoryPage.update(state, restored.history)

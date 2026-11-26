@@ -409,6 +409,11 @@ defmodule ExAgent do
 
   @doc """
   Resume a persisted approval from an explicitly supplied trusted agent and configuration.
+  Alternatively pass an `ExAgent.Catalog` and a runtime `:continuation`
+  configuration with the Store, ID and lease settings. The exact saved
+  definition, policy and model references select the agent and model codec.
+  An absent version gives `{:definition_unavailable, ref}`.
+  A mismatch gives `{:definition_incompatible, field}`.
   Uses the options of `run/3` and requires `:continuation`. The saved limits,
   the agent's limits and the optional `:usage_limits` all constrain the
   resumed run. Invalid options raise `ArgumentError` before accessing the
@@ -419,11 +424,15 @@ defmodule ExAgent do
   `:continuation_conflict`. A matching record that cannot resume gives
   `{:continuation_not_ready, status}` as the reason.
   """
-  @spec resume(t(), ExAgent.Continuation.continuation_reference(), keyword()) ::
+  @spec resume(
+          t() | ExAgent.Catalog.t(),
+          ExAgent.Continuation.continuation_reference(),
+          keyword()
+        ) ::
           {:ok, result()} | {:error, ExAgent.RunError.t()}
   def resume(agent, reference, opts \\ []) do
     opts = Config.run_options!(opts, "run", [:continuation])
-    Lifecycle.resume(Config.definition!(agent), reference, opts)
+    Lifecycle.resume(resume_source!(agent, opts), reference, opts)
   end
 
   @doc false
@@ -611,10 +620,21 @@ defmodule ExAgent do
   Use the same v1 reference as `resume/3`. Reference and readiness failures
   are emitted as `{:error, %ExAgent.RunError{}}`.
   """
-  @spec resume_stream(t(), ExAgent.Continuation.continuation_reference(), keyword()) ::
+  @spec resume_stream(
+          t() | ExAgent.Catalog.t(),
+          ExAgent.Continuation.continuation_reference(),
+          keyword()
+        ) ::
           Enumerable.t()
   def resume_stream(agent, reference, opts \\ []) do
     opts = Config.run_options!(opts, "run", [:continuation])
-    ExAgent.RunStream.resume(Config.definition!(agent), reference, opts)
+    ExAgent.RunStream.resume(resume_source!(agent, opts), reference, opts)
   end
+
+  defp resume_source!(%ExAgent.Catalog{} = catalog, opts) do
+    ExAgent.Catalog.runtime_binding!(opts[:continuation])
+    catalog
+  end
+
+  defp resume_source!(agent, _opts), do: Config.definition!(agent)
 end

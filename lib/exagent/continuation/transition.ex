@@ -23,7 +23,7 @@ defmodule ExAgent.Continuation.Transition do
   alias ExAgent.Tool.JSON
   alias ExAgent.Observability.OpenTelemetry
 
-  @operations ~w(create create_cancelled start claim renew_lease release_claim job_refuse_request job_hold_request checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call tool_interrupted recover reconcile reconcile_tool reconcile_model retry_effect acknowledge_history finish expire cancel delete pause decide supply_result reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete node_fail frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed handoff commentary_consume)
+  @operations ~w(create create_cancelled start claim renew_lease release_claim job_refuse_request job_hold_request checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call tool_interrupted recover reconcile reconcile_tool reconcile_model retry_effect acknowledge_history adopt finish expire cancel delete pause decide supply_result reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete node_fail frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed handoff commentary_consume)
   @command_fields ~w(record_id operation operation_id actor_id payload)
 
   # The adapter invokes this while holding its write boundary and supplies UTC ms.
@@ -266,7 +266,7 @@ defmodule ExAgent.Continuation.Transition do
         Capabilities.reject(:manual_reconcile)
 
       operation
-      when operation in ~w(reset_snapshot job_refuse_request job_hold_request) ->
+      when operation in ~w(reset_snapshot job_refuse_request job_hold_request adopt) ->
         {:error, :unsupported_operation}
 
       operation ->
@@ -377,11 +377,16 @@ defmodule ExAgent.Continuation.Transition do
     }
 
     receipt =
-      if command["operation"] == "reconcile_tool" do
-        {:ok, target} = Record.digest(command["payload"]["binding"])
-        Map.put(receipt, "recovery_target", target)
-      else
-        receipt
+      case command["operation"] do
+        "reconcile_tool" ->
+          {:ok, target} = Record.digest(command["payload"]["binding"])
+          Map.put(receipt, "recovery_target", target)
+
+        "adopt" ->
+          Map.put(receipt, "adopted_binding", command["payload"])
+
+        _ ->
+          receipt
       end
 
     record = %{
@@ -432,6 +437,7 @@ defmodule ExAgent.Continuation.Transition do
          true <- r["execution"]["state"] in ~w(completed failed denied expired cancelled),
          :ok <- retained_history(r["execution"]),
          {:ok, execution} <- initial_execution(p["execution"], now),
+         :ok <- adopted_start(r, execution),
          false <-
            Enum.any?(r["receipts"], fn {_, receipt} ->
              receipt["continuation_id"] == execution["continuation_id"] or
@@ -442,6 +448,22 @@ defmodule ExAgent.Continuation.Transition do
     else
       {:error, _} = error -> error
       _ -> {:error, :invalid_start}
+    end
+  end
+
+  defp reduce(r, "adopt", binding, _now) do
+    execution = r["execution"]
+
+    with true <- Record.adoption_binding?(binding),
+         true <- execution["state"] in ~w(completed failed denied expired cancelled),
+         false <- Record.unresolved?(execution),
+         :ok <- retained_history(execution),
+         {:ok, messages} <- Message.from_json(r["snapshot"]["message_history"]),
+         false <- Frame.open_batch?(messages) do
+      {:ok, r}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :continuation_adoption_blocked}
     end
   end
 
@@ -2818,6 +2840,19 @@ defmodule ExAgent.Continuation.Transition do
         do: {:error, :historical_uncertainty_retained},
         else: :ok
       )
+
+  defp adopted_start(record, execution) do
+    case Record.adopted_binding(record) do
+      nil ->
+        :ok
+
+      binding ->
+        runtime = execution["progress"]["runtime"]
+        actual = Map.take(execution, ~w(definition policy model_ref))
+        actual = Map.put(actual, "handoff_policies", HandoffJournal.policy_references(runtime))
+        if actual == binding, do: :ok, else: {:error, :continuation_adoption_required}
+    end
+  end
 
   defp valid_pause_approvals?(r, approvals, deferred?) do
     previous = Map.get(r["execution"]["progress"], "approvals", %{})

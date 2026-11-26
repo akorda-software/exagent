@@ -40,6 +40,8 @@ defmodule ExAgent.RunError do
   Resume admission reports `:continuation_conflict` for a stale or invalid
   v1 reference. A matching revision whose stored state cannot resume gives
   `{:continuation_not_ready, status}`.
+  `{:definition_unavailable, ref}` means the catalogue lacks a saved version.
+  `{:definition_incompatible, field}` identifies a mismatched binding.
 
   A guardrail decision has the reason `{:guardrail_tripped, name, stage, info}`.
   `name` identifies the policy and `info` is its optional bounded code.

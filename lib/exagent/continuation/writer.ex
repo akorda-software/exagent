@@ -68,8 +68,22 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   def config(config) when is_map(config) do
+    with true <- Enum.all?([:definition, :policy, :model_ref], &Record.reference?(config[&1])),
+         %{dump: dump, load: load} = codec <- config[:model_codec],
+         true <- Record.exact?(codec, [:dump, :load]),
+         true <- is_function(dump, 1) and is_function(load, 2),
+         true <- is_nil(config[:rehydrate_tools]) or is_function(config[:rehydrate_tools], 1) do
+      agent_runtime_config(config)
+    else
+      _ -> {:error, :invalid_continuation_configuration}
+    end
+  end
+
+  def config(_), do: {:error, :invalid_continuation_configuration}
+
+  @doc false
+  def agent_runtime_config(config) do
     with true <- Enum.all?(Map.keys(config), &(&1 in (@agent_keys ++ @runtime_keys))),
-         true <- Enum.all?([:definition, :policy, :model_ref], &Record.reference?(config[&1])),
          true <- Record.text?(config[:id]) and Map.has_key?(config, :expires_at),
          true <-
            Record.nullable_timestamp?(config[:expires_at]) and
@@ -79,10 +93,6 @@ defmodule ExAgent.Continuation.Writer do
          true <-
            is_integer(Map.get(config, :max_checkpoint_bytes, Record.max_bytes())) and
              Map.get(config, :max_checkpoint_bytes, Record.max_bytes()) in 1..Record.max_bytes(),
-         %{dump: dump, load: load} = codec <- config[:model_codec],
-         true <- Record.exact?(codec, [:dump, :load]),
-         true <- is_function(dump, 1) and is_function(load, 2),
-         true <- is_nil(config[:rehydrate_tools]) or is_function(config[:rehydrate_tools], 1),
          true <- runtime_values?(config),
          :ok <- Store.require_continuation(config[:store], config[:durability]) do
       {:ok, config}
@@ -91,8 +101,6 @@ defmodule ExAgent.Continuation.Writer do
       _ -> {:error, :invalid_continuation_configuration}
     end
   end
-
-  def config(_), do: {:error, :invalid_continuation_configuration}
 
   @doc false
   # Keys that ExAgent.Server adds to an agent configuration for its own runs.

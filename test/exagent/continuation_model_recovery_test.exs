@@ -142,7 +142,31 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
     refute_received {:model_effect, _, _, _}
 
     evidence = %{response: response, model_data: %{"index" => 1}}
-    opts = admin(record, "settle-response") ++ [agent: agent, continuation: config]
+    binding = Map.take(config, [:definition, :policy, :model_ref, :model_codec])
+    catalog = ExAgent.Catalog.new([{binding.definition, agent, binding}])
+
+    assert {:error, :continuation_adoption_blocked} =
+             Continuation.adopt(
+               store,
+               config.id,
+               catalog,
+               Keyword.put(admin(record, "adopt-uncertain"), :definition, binding.definition)
+             )
+
+    opts = admin(record, "settle-response") ++ [agent: catalog]
+
+    definition = config.definition
+
+    assert {:error, {:definition_unavailable, ^definition}} =
+             Continuation.reconcile_model(
+               store,
+               config.id,
+               id,
+               evidence,
+               Keyword.put(opts, :agent, ExAgent.Catalog.new([]))
+             )
+
+    assert {:ok, ^record} = Store.load_record(store, :agent, config.id)
 
     assert {:ok, %{record: ready}} =
              Continuation.reconcile_model(store, config.id, id, evidence, opts)

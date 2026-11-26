@@ -67,6 +67,13 @@ the index and that claims have lease projections. The `store.recovery`
 row reports migration 6 when the index or those projections are missing.
 [Recovery index migration](migration.md#index-postgresql-recovery-candidates)
 
+Use `"--check-catalog"` with a configured `:catalog` and scoped `:store`
+or a list of `:catalog_scopes`. The optional `store.catalog` check reports
+missing or incompatible versions by definition, policy and model, including
+settled unadopted records. Legacy headers can leave the report
+`:unverified` until they are rebuilt.
+[Versioned deployments](durability-and-approvals.md#deploy-with-open-continuations)
+
 When a required check is missing, the task prints the report and then
 raises `Mix.Error` in the running host. Rescue that exception if the
 caller needs to continue after collecting the report. The Mix CLI exits

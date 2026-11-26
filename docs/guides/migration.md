@@ -1268,9 +1268,9 @@ model-only uncertainty as cancelled. Add `effect: :read` only for
 repeatable reads. For writes, supply `reconcile:` to query the saved key
 and return evidence. Jobs outside the policy use the operator procedure.
 
-An existing custom `Continuation.Recovery` policy still accepts
-`:policy` and `:decide`. Omit both for the built-in policy or pass
-`Recovery.Policy.default/1` as `:policy` to configure it.
+To configure a custom `Continuation.Recovery` policy, pass the result of
+`Recovery.Policy.new/2` as `:policy`.
+[Catalogue and recovery migration](#deploy-versioned-definitions-and-recovery-policies)
 
 An initial spend refusal with `:unknown` delay now writes a scheduled
 `:ready` receipt when the writer can certify effect-free preparation.
@@ -1279,6 +1279,51 @@ before resuming deliveries. Previous held receipts with a null `retry_at`
 remain readable. Inspect their preparation and use the existing operator
 recovery procedure before waking them.
 [Jobs recovery and shutdown](recipes/continuation-jobs.md#recover-a-job-after-node-loss)
+
+### Deploy versioned definitions and recovery policies
+
+Move a custom Recovery decision function into its policy. Keep the same
+reference so that existing operation IDs still identify the same decisions.
+
+```elixir
+alias ExAgent.Continuation.Recovery.Policy
+
+policy = Policy.new(%{"id" => "review", "version" => "1"}, &MyApp.Recovery.decide/1)
+# Pass policy: policy in the Recovery child options.
+```
+
+Omit the top-level `:decide` option. The built-in policy remains
+`Policy.default/1` and accepts a catalogue or resolver functions.
+Existing explicit agent and codec bindings can keep using the same API.
+
+Update ExAgent readers and writers together for the header format change.
+Old releases cannot decode header v2 or adoption receipts. Run
+`Jobs.Durable.migration_sql/0` on the Jobs Repo before starting the new
+workers. Its idempotent SQL adds the delivery diagnostic column. Keep
+the column during application rollbacks. Use
+`Store.Postgres.rebuild_run_headers/1` on each configured table or
+`Store.ETS.rebuild_run_headers/1` on the owned table to classify legacy
+headers. The projection uses the existing SQL column and scoped index.
+Oban arguments and continuation reference formats remain valid.
+
+1. Expand the catalogue on every relevant replica to include the current
+   and next definitions, and preserve their agents, tools, policies and
+   codecs. Keep admission on the current version. In a copied Phoenix
+   chat, add the catalogue to the Server and keep the original
+   `%{"id" => "chat", "version" => "1"}` entry if you generated it before
+   version derivation.
+2. Start the queues for the retained versions and verify each replica's
+   catalogue with Doctor. Switch admission to the new definition. Route
+   wake-ups to queues serving the saved version. Roll back by switching
+   admission to the earlier definition and keeping both versions and
+   their queues live.
+3. Drain the old version. Check `Continuation.census(scopes, include_closed: true)`
+   across the chat, workflow and Jobs scopes. Settle open records and
+   explicitly adopt retained chat history that should start new turns on
+   the current version. Check jobs queued before their first C7 write.
+   Remove the old entry only when these checks account for all remaining
+   references. Keep any definition still needed to read retained history.
+[Deploy with open continuations](durability-and-approvals.md#deploy-with-open-continuations)
 
 ### Resume jobs queued by 2.3
 

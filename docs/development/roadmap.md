@@ -31,6 +31,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   proveedor. La receta del canario conserva los SHAs probados. §8
   inventaría el control que SQL necesita para un códec del host en 3.x.
   El códec queda en diseño. [Verificación](verification.md#canario-de-reqllm-main)
+- **Catálogo y censo de versiones (ola 28, propuesta 2).** Resume,
+  Recovery, Jobs, workflows y administración resuelven bindings exactos.
+  Con PostgreSQL privado, el chat generado reanuda una aprobación tras
+  cambiar sus tools y adopta el historial cerrado mediante un recibo autorizado.
+  Las cabeceras cuentan referencias por estado en ETS y PostgreSQL. Doctor
+  informa de bindings ausentes y cabeceras sin clasificar. Queda pendiente
+  la adopción en consumidores desplegados.
+  [Migración](../guides/migration.md#deploy-versioned-definitions-and-recovery-policies)
 
 - **Matriz C7 y propiedades del reductor (ola 26, riesgo 2).**
   La admisión de agente, delegado, Composition y Flow comparte
@@ -850,8 +858,8 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 |---|---|
 | Ola 28 · Autorización HTTP y API Tasks en MCP (propuesta 6 y QA-w28a H1) | Implementado. El cliente devuelve desafíos Bearer tipados y el Plug sirve metadatos RFC 9728 con autorización del host. Finch, Mint y el SDK oficial de Python 2.2.0 en loopback cubren el desafío y la rotación explícita. `MCP.Client.Tasks` distingue IDs olvidados. M2 conserva la incertidumbre tras cancelar y la cierra por CAS con evidencia independiente y un solo despacho. [Migración](../guides/migration.md#handle-mcp-authorization-challenges) · [Conciliación](../guides/mcp.md#reconcile-a-task-the-peer-no-longer-knows) |
 | Ola 28 · Embeddings y rerank (propuesta 7) | API candidata sobre stock con una reserva por petición, uso cualificado y trazas GenAI. Loopback con OpenAI, Google y Cohere, tools sync y stream con TestModel, y restauración C7 en ETS y PostgreSQL privado. G3 pasó una petición en OpenAI y otra en Google. Subtotal stock de USD 0,000001 y un coste desconocido. Rerank real queda pendiente de una credencial compatible. [Cualificación](../guides/models-and-limits.md#qualify-embeddings-and-rerank) |
+| Ola 28 · Catálogo y censo de versiones (propuesta 2 y ensayo de adopción) | API candidata. Chat generado, Jobs y workflows usan la versión guardada. Se prueban versiones ausentes, binding incompatible, adopción explícita y censo de varios ámbitos. [Migración](../guides/migration.md#deploy-versioned-definitions-and-recovery-policies) |
 | Ola 27 · Correcciones de adopción de la ola 26 (1–3, 5–8 y 10–12) y QA-w26b (P3-2 y P3-4) | Implementadas. Regresiones de Jason sin Decimal, conciliación Ash, techo del plan con PostgreSQL privado, cierre CAS del Server, dependencias y admisión del chat generado, proyectores de Classifier, efectos confirmados de CodeMode y captura C7. Las recetas cubren tres réplicas, AI SDK y Livebook. [Migración](../guides/migration.md#apply-the-wave-26-adoption-fixes) |
-| Ola 27 · Correcciones QA de la ola 26 | Implementado. Regresiones de admisión y recuperación C7, headroom de WrapUp, prefijo por JSON y Server, cobertura del clasificador, avisos de Doctor y recetas. Evidencia offline con ReqLLM stock y el Store de pruebas. [Migración](../guides/migration.md#apply-the-wave-26-qa-fixes) |
 | Ola 27 · Correcciones QA de la ola 26 | Implementado. Regresiones de admisión y recuperación C7, headroom de WrapUp, prefijo por JSON y Server, cobertura del clasificador, avisos de Doctor y recetas. Evidencia offline con ReqLLM stock y el Store de pruebas. [Migración](../guides/migration.md#apply-the-wave-26-qa-fixes) |
 | Ola 27 · Retirada de modelos en Doctor (propuesta 11) | Implementado. La fila opcional `model.lifecycle` usa el estado efectivo y las fechas de LLMDB. Regresiones de retirada ya efectiva, fecha futura desde la config del host, alias, modelo activo y privacidad. [Diagnóstico](../guides/troubleshooting.md#inspect-an-installation) |
 | Ola 27 · Canario de ReqLLM main (propuesta 12) | Implementado. El 2026-11-26, `285f467` pasó la compilación estricta, R1.2 (9/9) y la suite offline (3788 pases, 355 exclusiones). Se verificaron los hashes del pin y lock del checkout. [Verificación](verification.md#canario-de-reqllm-main) |

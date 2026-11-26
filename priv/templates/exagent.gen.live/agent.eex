@@ -1,6 +1,10 @@
 defmodule <%= @host %>.Agents.Chat do
   alias <%= @host %>.{Agents, Chat, Chat.Conversation}
   alias <%= @repo %>, as: Repo
+  alias ExAgent.{Catalog, Model, Tool}
+
+  # Bump this revision for callable, instruction, policy or codec changes.
+  @definition_revision "1"
   <%= if @auth do %>
   def namespace(%<%= @scope %>{user: %{id: id}}) when is_integer(id) or is_binary(id), do: "user/" <> to_string(id)
   <% else %>
@@ -13,7 +17,7 @@ defmodule <%= @host %>.Agents.Chat do
   <% end %>
 
   def agent(_namespace) do
-    ExAgent.new(model: model(), tools: [tool()])
+    ExAgent.new(model: model(), tools: [review_note_v1()])
   end
 
   # Resolve trusted runtime dependencies here for both the LiveView and Oban.
@@ -24,20 +28,62 @@ defmodule <%= @host %>.Agents.Chat do
 
   defp model, do: Application.get_env(:<%= @app %>, :chat_model, <%= @model %>)
 
-  defp tool do
-    ExAgent.Tool.new(name: "review_note", requires_approval: true, description: "Return a note after approval",
+  # Keep the original implementation and schema while its versions are open.
+  defp review_note_v1 do
+    Tool.new(name: "review_note", requires_approval: true, description: "Return a note after approval",
       parameters_json_schema: %{"type" => "object", "properties" => %{"note" => %{"type" => "string"}}, "required" => ["note"]},
       call: fn _, %{"note" => note} -> {:ok, note} end)
   end
 
-  def continuation do
-    ref = %{"id" => "chat", "version" => "1"}
-    %{durability: :durable, expires_at: nil, lease_ms: 30_000, definition: ref,
-      policy: ref, model_ref: ref, model_codec: Application.get_env(:<%= @app %>, :chat_codec, default_codec(model()))}
+  def continuation, do: continuation(agent(nil))
+
+  def continuation(agent) do
+    Map.merge(binding(agent, @definition_revision), %{durability: :durable, expires_at: nil, lease_ms: 30_000})
   end
 
-  defp default_codec("test"), do: test_codec()
-  defp default_codec("test:" <> _label), do: test_codec()
+  def catalog(_namespace, active) do
+    # Keep the previous model and codec here when changing their configuration.
+    previous = ExAgent.new(model: model(), tools: [review_note_v1()])
+    previous_binding = binding(previous, "1")
+    active_binding = binding(active, @definition_revision)
+    legacy = %{"id" => "chat", "version" => "1"}
+
+    entries = [
+      {active_binding.definition, active, active_binding},
+      {previous_binding.definition, previous, previous_binding},
+      {legacy, previous, %{previous_binding | definition: legacy, policy: legacy, model_ref: legacy}}
+    ]
+
+    Catalog.new(Enum.uniq_by(entries, &elem(&1, 0)))
+  end
+
+  defp binding(agent, revision) do
+    model = agent.model
+    {:ok, model_binding} = Model.continuation_binding(model)
+    model_ref = reference("chat-model", {Model.system(model), Model.model_name(model), model_binding})
+    policy = %{"id" => "chat-policy", "version" => revision}
+
+    tools = Enum.map(agent.tools, fn tool ->
+      {Tool.definition(tool), Map.take(tool, [:kind, :effect, :requires_approval, :requires_deferral,
+        :takes_ctx, :execution_binding, :result_mode, :result_schema, :max_retries])}
+    end)
+
+    instructions = Enum.map(agent.instructions, fn
+      %ExAgent.Message.Part.System{content: content} -> content
+      function ->
+        info = Function.info(function)
+        {info[:module], info[:name], info[:arity]}
+    end)
+
+    %{definition: reference("chat", {revision, policy, model_ref, tools, instructions}), policy: policy,
+      model_ref: model_ref, model_codec: Application.get_env(:<%= @app %>, :chat_codec, default_codec(model))}
+  end
+
+  defp reference(id, data) do
+    version = :crypto.hash(:sha256, :erlang.term_to_binary(data, [:deterministic]))
+    %{"id" => id, "version" => Base.encode16(version, case: :lower)}
+  end
+
   defp default_codec(%ExAgent.Models.Test{}), do: test_codec()
   defp default_codec(_model), do: ExAgent.Models.ReqLLM.codec()
 
@@ -75,15 +121,22 @@ defmodule <%= @host %>.Agents.Chat do
       if Oban.config().repo != Repo, do: Repo.rollback(:oban_repo_mismatch)
       if ns != Agents.namespace(scope) or id != request.id or ns != request.namespace, do: Repo.rollback(:unauthorized)
       Chat.get!(scope, id)
-      case ExAgent.Continuation.decide(Agents.store(ns), request, decision, actor: scope, authorize: &Agents.authorize/3, tool: tool()) do
-        {:ok, reply} ->
-          if reply.continuation do
-            reference = Map.take(reply.continuation, [:version, :id, :record_id, :run_id, :revision])
-            Oban.insert!(Agents.ResumeWorker.new(%{"conversation" => id, "continuation" => reference}))
-          end
-          reply
+      opts = [actor: scope, authorize: &Agents.authorize/3]
+
+      with {:ok, opts} <- decision_options(ns, request, decision, opts),
+           {:ok, reply} <- ExAgent.Continuation.decide(Agents.store(ns), request, decision, opts) do
+        if reply.continuation do
+          reference = Map.take(reply.continuation, [:version, :id, :record_id, :run_id, :revision])
+          Oban.insert!(Agents.ResumeWorker.for_definition(%{"conversation" => id, "continuation" => reference}, request.definition))
+        end
+
+        reply
+      else
         {:error, reason} -> Repo.rollback(reason)
       end
     end)
   end
+
+  defp decision_options(ns, request, decision, opts),
+    do: Agents.approval_options(ns, request, decision, opts)
 end

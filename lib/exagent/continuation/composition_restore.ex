@@ -1,6 +1,6 @@
 defmodule ExAgent.Continuation.CompositionRestore do
   @moduledoc false
-  alias ExAgent.Continuation.{Authority, Record, Writer}
+  alias ExAgent.Continuation.{Authority, Delegation, Record, Writer}
   alias ExAgent.Coordination.Flow
 
   @resumable ~w(ready completed failed cancelled expired)
@@ -27,17 +27,7 @@ defmodule ExAgent.Continuation.CompositionRestore do
              Enum.all?(Map.get(record["execution"]["progress"], "approvals", %{}), fn {_, a} ->
                ExAgent.Continuation.Approval.decided?(a)
              end),
-         true <-
-           terminal or
-             Enum.all?(root["children"], fn {_, n} ->
-               n["status"] not in ~w(running suspended) or n["link"]["kind"] == "step" or
-                 Enum.any?(opts[:delegate_definitions] || [], fn entry ->
-                   Enum.all?(
-                     [:definition, :policy, :model_ref],
-                     &(entry[&1] === n[Atom.to_string(&1)])
-                   )
-                 end)
-             end),
+         :ok <- if(terminal, do: :ok, else: flow_catalog(root, opts)),
          :ok <-
            if(terminal,
              do: :ok,
@@ -225,22 +215,41 @@ defmodule ExAgent.Continuation.CompositionRestore do
 
   defp structural_catalog(record, :structural_tree, opts) do
     catalog = Keyword.get(opts, :delegate_definitions, [])
+    needed? = &(&1["status"] != "completed" and &1["link"]["kind"] != "step")
 
-    present =
-      Enum.all?(record["execution"]["progress"]["runtime"]["children"], fn {_, node} ->
-        node["status"] == "completed" or node["link"]["kind"] == "step" or
-          Enum.any?(catalog, fn entry ->
-            Enum.all?(
-              [:definition, :policy, :model_ref],
-              &(entry[&1] === node[Atom.to_string(&1)])
-            )
-          end)
-      end)
-
-    if present, do: :ok, else: {:error, :continuation_delegation_definition_missing}
+    check_delegates(
+      record["execution"]["progress"]["runtime"]["children"],
+      catalog,
+      needed?,
+      :continuation_delegation_definition_missing
+    )
   end
 
   defp structural_catalog(_, _, _), do: :ok
+
+  defp flow_catalog(root, opts) do
+    needed? = &(&1["status"] in ~w(running suspended) and &1["link"]["kind"] != "step")
+
+    check_delegates(
+      root["children"],
+      opts[:delegate_definitions] || [],
+      needed?,
+      :continuation_conflict
+    )
+  end
+
+  defp check_delegates(children, catalog, needed?, legacy_reason) do
+    Enum.reduce_while(children, :ok, fn {_, node}, :ok ->
+      if needed?.(node) do
+        case Delegation.available(catalog, node, legacy_reason) do
+          :ok -> {:cont, :ok}
+          {:error, _} = error -> {:halt, error}
+        end
+      else
+        {:cont, :ok}
+      end
+    end)
+  end
 
   defp logical_time(_, state, _) when state in [:completed, :failed, :cancelled, :expired],
     do: :ok

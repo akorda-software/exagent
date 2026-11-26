@@ -170,9 +170,14 @@ defmodule ExAgent.ContinuationRetryTest do
           end
       }
 
-      retry =
-        retry_options("retry-model", "unsupported-key") ++
-          [agent: agent, continuation: %{config | model_codec: observed_codec}]
+      binding_options = Map.take(config, [:definition, :policy, :model_ref])
+
+      catalog =
+        ExAgent.Catalog.new([
+          {config.definition, agent, Map.put(binding_options, :model_codec, observed_codec)}
+        ])
+
+      retry = retry_options("retry-model", "unsupported-key") ++ [agent: catalog]
 
       assert {:error, :unauthorized} =
                Continuation.retry_effect(
@@ -190,7 +195,7 @@ defmodule ExAgent.ContinuationRetryTest do
                  store,
                  config.id,
                  binding,
-                 Keyword.drop(retry, [:agent, :continuation])
+                 Keyword.delete(retry, :agent)
                )
 
       assert {:error,
@@ -402,14 +407,16 @@ defmodule ExAgent.ContinuationRetryTest do
     assert binding.revision == record["revision"]
     original = record["execution"]["effects"][binding.effect_id]
 
+    definition_binding = Map.take(config, [:definition, :policy, :model_ref, :model_codec])
+    catalog = ExAgent.Catalog.new([{config.definition, agent, definition_binding}])
+
     opts = [
       operation_id: "retry-model",
       actor: :host,
       authorize: &authorize/3,
       idempotency_key: "stable-model-key",
       accept_duplicate_risk: true,
-      agent: agent,
-      continuation: config,
+      agent: catalog,
       diagnostics: true
     ]
 

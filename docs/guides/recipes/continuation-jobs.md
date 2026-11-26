@@ -67,6 +67,10 @@ ref = %{"id" => "measure", "version" => "1"}
 For an ordinary agent, the resolver returns
 `{:ok, agent, %{definition: ref, policy: policy_ref, model_ref: model_ref, model_codec: codec}, run_opts}`.
 These are the same trusted policy/model references and codec used by Frame3.
+Use `definition: &catalog/1` in the worker's `use ExAgent.Jobs.Durable`
+options to resolve the saved reference through an `ExAgent.Catalog`.
+The function receives the trusted namespace and returns the catalogue or
+`{catalog, run_opts}` for fresh run dependencies.
 The optional binding keys are `:rehydrate_tools` and `:max_checkpoint_bytes`.
 Run options are durable leaf options, including dependencies and permissions.
 Use C7 decisions for approval. A resolver that supplies an `:approve` callback
@@ -274,6 +278,20 @@ the snooze, Lifeline can rescue the delivery again. Monitor
 (`:left`) or rejected (`:rejected`). The event reports operation and status.
 
 ### During a rolling deployment
+
+Configure the worker with `use ExAgent.Jobs.Durable, definition: &catalog/1`
+to resolve the job's saved definition in the trusted namespace catalogue.
+Define `delivery_queue(namespace, definition)` to send starts and wakes to
+an Oban queue enabled on replicas serving that version. Keep a queue for
+each retained version enabled while its deliveries drain.
+
+If a replica lacks a version, it snoozes the same delivery and records
+`"definition_unavailable"` in `Job.error` and `Job.diagnostic.type`.
+The snooze preserves the Oban attempt allowance. A definition with an
+incompatible binding is held for recovery with
+`"definition_incompatible"` and the mismatched field. Deploy the matching
+binding and wake the original ID after addressing the diagnosis.
+[Deployment sequence](../migration.md#deploy-versioned-definitions-and-recovery-policies)
 
 Keep the Repo, conversation manager and Oban in that supervisor order.
 In the application's `prep_stop/1` callback, stop admitting new traffic on this replica

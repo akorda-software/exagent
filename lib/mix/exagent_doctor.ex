@@ -1,6 +1,6 @@
 defmodule ExAgent.Mix.Doctor do
   @moduledoc false
-  alias ExAgent.{Jobs, Model, Models, RateLimiter, Runtime, Store}
+  alias ExAgent.{Catalog, Continuation, Jobs, Model, Models, RateLimiter, Runtime, Store}
 
   @optional [
     ecto: Ecto,
@@ -46,6 +46,11 @@ defmodule ExAgent.Mix.Doctor do
         store ++
         run_header_checks(opts[:store], store, check_run_headers?) ++
         recovery_checks(opts[:store], opts[:check_recovery] == true) ++
+        catalog_checks(
+          opts[:catalog_scopes] || opts[:store],
+          opts[:catalog],
+          opts[:check_catalog] == true
+        ) ++
         jobs_checks(opts[:jobs_repo], opts[:check_jobs] == true) ++
         quota_checks(opts[:quota_repo], opts[:check_quota] == true) ++
         repo_checks(Application.get_env(app, :ecto_repos, []), running, store) ++
@@ -621,6 +626,71 @@ defmodule ExAgent.Mix.Doctor do
 
   defp recovery_checks(_, true),
     do: [row("store.recovery", :missing, "Configure the PostgreSQL Store used for recovery.")]
+
+  defp catalog_checks(_, _, false), do: []
+
+  defp catalog_checks(store, %Catalog{} = catalog, true)
+       when is_struct(store, Store.Scope) or is_list(store) do
+    check =
+      case Continuation.census(store, include_closed: true) do
+        {:ok, census} ->
+          missing =
+            Enum.filter(census.groups, &match?({:error, _}, Catalog.resolve(catalog, &1)))
+
+          catalog_result(census, missing)
+
+        {:error, _} ->
+          row(
+            "store.catalog",
+            :unverified,
+            "Check Store access and rebuild run headers.",
+            %{},
+            false
+          )
+      end
+
+    [check]
+  end
+
+  defp catalog_checks(_, _, true),
+    do: [
+      row("store.catalog", :unverified, "Configure a scoped Store and its catalogue.", %{}, false)
+    ]
+
+  defp catalog_result(census, [_ | _] = missing) do
+    row(
+      "store.catalog",
+      :warning,
+      "Restore these exact versions or adopt settled history before retiring them.",
+      %{
+        open: census.open,
+        closed: census.closed,
+        unclassified: census.unclassified,
+        missing: missing
+      },
+      false
+    )
+  end
+
+  defp catalog_result(%{unclassified: count}, []) when count > 0 do
+    row(
+      "store.catalog",
+      :unverified,
+      "Rebuild run headers before checking catalogue coverage.",
+      %{unclassified: count},
+      false
+    )
+  end
+
+  defp catalog_result(census, []),
+    do:
+      row(
+        "store.catalog",
+        :ok,
+        "Retain the versions used by open records.",
+        %{open: census.open},
+        false
+      )
 
   defp jobs_checks(nil, false), do: []
 

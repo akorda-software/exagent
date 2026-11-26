@@ -1009,10 +1009,14 @@ defmodule ExAgent.Continuation.Record do
     Enum.all?(receipts, fn {id, r} ->
       fields = ~w(digest revision operation actor_id attempt_id continuation_id run_id state)
       lookup? = is_map(r) and r["operation"] == "reconcile_tool"
+      adoption? = is_map(r) and r["operation"] == "adopt"
+      fields = if lookup?, do: ["recovery_target" | fields], else: fields
+      fields = if adoption?, do: ["adopted_binding" | fields], else: fields
 
       text?(id) and is_map(r) and
-        exact?(r, if(lookup?, do: ["recovery_target" | fields], else: fields)) and
+        exact?(r, fields) and
         (not lookup? or Outcome.hash?(r["recovery_target"])) and
+        (not adoption? or adoption_binding?(r["adopted_binding"])) and
         is_binary(r["digest"]) and byte_size(r["digest"]) == 64 and
         positive?(r["revision"]) and r["revision"] <= revision and
         text?(r["operation"]) and text?(r["actor_id"]) and
@@ -1022,6 +1026,42 @@ defmodule ExAgent.Continuation.Record do
   end
 
   defp receipts?(_, _), do: false
+
+  @doc false
+  def adoption_binding?(binding) do
+    exact?(binding, ~w(definition policy model_ref handoff_policies)) and
+      Enum.all?(~w(definition policy model_ref), &reference?(binding[&1])) and
+      is_map(binding["handoff_policies"]) and
+      Enum.all?(binding["handoff_policies"], fn {path, ref} -> text?(path) and reference?(ref) end)
+  end
+
+  @doc false
+  def adopted_binding(%{
+        "record_version" => 1,
+        "execution" => %{"run_id" => run},
+        "receipts" => receipts
+      }) do
+    {_, binding} =
+      Enum.reduce(receipts, {0, nil}, fn
+        {_,
+         %{
+           "operation" => "adopt",
+           "run_id" => ^run,
+           "revision" => revision,
+           "adopted_binding" => binding
+         }},
+        {latest, _}
+        when revision > latest ->
+          {revision, binding}
+
+        _, latest ->
+          latest
+      end)
+
+    binding
+  end
+
+  def adopted_binding(_), do: nil
 
   @doc false
   # The state a cancel or expire of the current agent run closed it with

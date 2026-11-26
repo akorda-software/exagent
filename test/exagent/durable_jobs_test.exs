@@ -2,6 +2,7 @@ defmodule ExAgent.DurableJobsTest do
   use ExUnit.Case, async: false
 
   alias ExAgent.{
+    Catalog,
     Continuation,
     Jobs,
     Jobs.Durable,
@@ -250,6 +251,18 @@ defmodule ExAgent.DurableJobsTest do
     defdelegate resolve(ns, ref), to: ExAgent.DurableJobsTest.Worker
   end
 
+  defmodule CatalogWorker do
+    use ExAgent.Jobs.Durable, queue: :exagent_durable_test, definition: &catalog/1
+
+    defp catalog(namespace) do
+      Agent.get(ExAgent.DurableJobsTest.Host, &Map.fetch!(&1[namespace], :catalog))
+    end
+
+    @impl ExAgent.Jobs.Durable
+    def delivery_queue(_namespace, %{"version" => "2"}), do: :version_two
+    def delivery_queue(_namespace, _ref), do: :exagent_durable_test
+  end
+
   test "IDs carry a fixed deadline and reject invalid TTLs before IO" do
     for n <- [-1, 0, nil, 4_294_967_296],
         do: assert_raise(ArgumentError, fn -> Durable.new_id(n) end)
@@ -322,6 +335,64 @@ defmodule ExAgent.DurableJobsTest do
       end)
 
       %{h: h, ns: ns, oban_opts: oban_opts}
+    end
+
+    test "a durable Job uses the exact saved definition from its worker's catalogue", c do
+      owner = self()
+      refs = [@ref, %{@ref | "version" => "2"}]
+
+      entries =
+        for %{"version" => version} = ref <- refs do
+          model = %ExAgent.Models.Test{
+            script: [
+              fn _, _ ->
+                send(owner, {:catalog_job, version})
+                "job #{version}"
+              end
+            ]
+          }
+
+          agent = ExAgent.new(model: model)
+
+          codec = %{
+            dump: fn model -> {:ok, %{"index" => model.index}} end,
+            load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
+          }
+
+          {ref, agent, %{definition: ref, policy: ref, model_ref: ref, model_codec: codec}}
+        end
+
+      Agent.update(__MODULE__.Host, &put_in(&1, [c.ns, :catalog], Catalog.new(entries)))
+      handle = Durable.new(CatalogWorker, c.ns, oban: @oban)
+      on_exit(fn -> clean_receipts(handle) end)
+
+      perform_catalog = fn id ->
+        CatalogWorker.perform(%Oban.Job{
+          conf: Oban.config(@oban),
+          args: %{"namespace" => c.ns, "job_id" => id}
+        })
+      end
+
+      for %{"version" => version} = ref <- refs do
+        id = Durable.new_id()
+        assert {:ok, ^id} = Durable.start(handle, id, ref, "run")
+        assert :ok = perform_catalog.(id)
+        assert_received {:catalog_job, ^version}
+        assert {:ok, %{status: :succeeded}} = Durable.status(handle, id)
+      end
+
+      id = Durable.new_id()
+      assert {:ok, ^id} = Durable.start(handle, id, %{@ref | "version" => "3"}, "run")
+      assert {:snooze, 15} = perform_catalog.(id)
+
+      assert {:ok,
+              %{
+                status: :queued,
+                error: "definition_unavailable",
+                diagnostic: %{type: "definition_unavailable"}
+              }} = Durable.status(handle, id)
+
+      refute_received {:catalog_job, _}
     end
 
     test "Doctor and admission distinguish an absent or incompatible Jobs table", c do
@@ -1619,7 +1690,14 @@ defmodule ExAgent.DurableJobsTest do
       id = Durable.new_id()
       {:ok, ^id} = Durable.start(c.h, id, @ref, "{}")
       assert %{success: 1} = drain()
-      assert {:ok, %{status: :blocked}} = Durable.status(c.h, id)
+
+      assert {:ok,
+              %{
+                status: :blocked,
+                diagnostic: %{type: "invalid_continuation_configuration"},
+                error: "invalid_continuation_configuration"
+              }} = Durable.status(c.h, id)
+
       assert {:error, :not_found} = Continuation.get(Durable.store(c.h), id)
       mode(c, :tool)
       {:ok, ^id} = Durable.wake(c.h, id)

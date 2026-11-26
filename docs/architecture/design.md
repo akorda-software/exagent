@@ -160,7 +160,7 @@ changelog. Los contratos públicos nuevos parten como candidatos.
 | Runtime y eventos | `Server`, `Server.Snapshot`, `AgentSupervisor`, `Conversations`, `Conversations.Registry`, `Runtime`, `PubSub`, `PubSub.Local`, `PubSub.None`, `PubSub.Phoenix`, `Event`, `Telemetry` | `Steering` |
 | Chat y transportes | — | `Chat`, `Chat.Reader`, `Chat.SSE`, `Chat.AISDK` |
 | Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy`, `Session.TurnPolicy.Initiative`, `Session.TurnPolicy.RoundRobin`, `Session.TurnPolicy.SupervisorPolicy`, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
-| Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Store.ContractCase`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Jobs.Durable.recovery/2`, `Retention` |
+| Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Catalog`, `Store.ContractCase`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Continuation.adopt/4`, `Continuation.census/2`, `Jobs.Durable.recovery/2`, `Jobs.Durable.delivery_queue/2`, `Retention` |
 | Contexto | `Memory`, `Memory.ETS`, `Memory.Postgres`, `Skill`, `Skills`, `Skills.Gate`, `Skills.Restore` | `Compaction`, `Compaction.Summary`, `Compaction.Memo`, `Compaction.ClearToolResults`, `Plan`, `Workspace`, `Workspace.Backend`, `Workspace.Directory`, `Workspace.Memory`, `Workspace.Results`, `Workspace.Scratch` |
 | MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `MCP.Client.Tasks`, `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory` |
 | Pruebas y evaluación | `Eval.Online` con su cola local | `Case`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Online.Durable`, `Eval.Report`, `Eval.Result`, `Eval.Scenario`, `Eval.Suite`, `Fixture`, `Testing` |
@@ -2044,7 +2044,34 @@ modelo, con opciones para dejarla en bandeja o crear un intento vinculado.
 Reintenta lecturas una vez por efecto original y concilia la escritura
 solo por la consulta ligada a su intent. Los callbacks y las deferrals
 sin evidencia quedan en bandeja. Una política del host también puede
-aportar evidencia de modelo. Las mutaciones usan los comandos y recibos C7.
+aportar evidencia de modelo. Su referencia y función se construyen juntas
+con `Recovery.Policy.new/2`. Las mutaciones usan los comandos y recibos C7.
+
+*Despliegue con continuaciones abiertas.* `Catalog.resolve/2` liga cada
+referencia de definición a un agente, su binding y sus tools de consulta.
+Composition y Flow también pueden registrar sus raíces versionadas. Resume
+resuelve el registro y la revisión exactos. Approval, Recovery y las operaciones
+administrativas usan las referencias guardadas de la hoja, incluida la
+política de traspaso en la raíz. La verificación de frames, fingerprints y
+CAS se aplica a cada versión. Un binding ausente aplaza la entrega. Una
+incompatibilidad deja diagnóstico duradero en Jobs. El catálogo convive
+con las funciones de resolución del host. Las colas pueden servir versiones
+distintas usando la definición guardada para encaminar cada entrega.
+
+`Continuation.census/2` agrega las cabeceras por ámbito y cuádrupla de tipo,
+definición, política y modelo, con desglose por estado. Incluye hojas y pasos
+guardados de workflows y permite incluir terminales en varios ámbitos.
+La cabecera v2 se escribe en el CAS vigente y conserva la posición SQL
+del estado. Las cabeceras v1 aparecen sin clasificar. Doctor compara las
+referencias con el catálogo configurado. La consulta usa el índice por ámbito
+y recorre páginas de cabeceras. El resultado refleja las escrituras entre
+páginas. El inventario de Jobs pendientes de su primera escritura se consulta en Oban.
+
+`Continuation.adopt/4` escribe un recibo autorizado para una conversación
+de agente cerrada, sin efectos sin resolver ni lotes sin respuesta. Conserva
+la instantánea y el diario originales, y el censo usa la referencia adoptada.
+El CAS de inicio comprueba ese binding. Un nuevo dueño carga el historial
+aceptado y usa el modelo de la versión adoptada para el siguiente turno.
 
 Para conversaciones, `:on_ready` solicita al host que despache la
 referencia de una revisión lista que tenga recibo de recuperación.
@@ -2144,11 +2171,7 @@ del Server conserva la valla `:superseded`.
 | `reconcile(store, id, effect_id, %{"status","data"}, opts)` | Resultado de tool confirmado por el host (`succeeded`, `tool_error`, `validation_error`, `denied`, `failed`, `not_executed`) | `admin_reply` |
 | `reconcile_tool(store, id, effect_id, opts + tool:)` | Autoriza la consulta de una escritura por la clave original. Confirma el resultado bajo CAS en Frame3/10/11 | `admin_reply` o `{:error, :execution_uncertain}` |
 | `reconcile_model(store, id, effect_id, %{response, model_data}, opts + agent/continuation)` | Confirma la respuesta efectiva y el estado portable de la hoja en Frame3/10/11. Exige una terminal completa | ídem |
-
-| `retry_effect(store, id, binding, opts + accept_duplicate_risk: true, idempotency_key)` | Autoriza un intento nuevo enlazado. Un intento de modelo requiere `agent` y `continuation` de la hoja | ídem |
-
-| `retry_effect(store, id, binding, opts)` | Autoriza un intento nuevo enlazado. Las lecturas usan la clave original. El retry manual de una escritura de agente o de un modelo exige `accept_duplicate_risk: true` | ídem |
-
+| `retry_effect(store, id, binding, opts)` | Autoriza un intento nuevo enlazado. Las lecturas usan la clave original. El retry manual de una escritura de agente o de un modelo exige `accept_duplicate_risk: true`. Un intento de modelo requiere `agent` y `continuation` de la hoja, o un `%Catalog{}` como `:agent` sin `:continuation` | ídem |
 | `acknowledge_history(store, id, opts + evidence_hash, allow_evidence_deletion: true)` | Permite borrar más tarde la incertidumbre histórica; no la resuelve | ídem |
 | `prune_page(store, before_ms, actor_id, limit:, after:)` | Borra los terminales elegibles de una página. Usa opciones keyword como `list_runs` | `{:ok, %{items: [%{id, outcome}], cursor}}` |
 
@@ -2706,8 +2729,9 @@ input inicial y salidas confirmadas por ID; devuelve `{:ok, json} | {:error, rea
 salida anterior. Admite de 1 a 255 pasos, con IDs y versiones de 1 a 512 bytes.
 `run/3` y `resume(definition, reference, opts)` exigen `:continuation` (configuración del
 Writer). Opciones: `:root_options` (restricciones del ámbito compartido), `:step_options`
-(`%{step_id => opciones de hoja}`), `:delegate_definitions` (catálogo de hasta 255 entradas
-`%{definition, policy, model_ref, load/2}`), `:observability` y `:trace_context` (efímeras).
+(`%{step_id => opciones de hoja}`), `:delegate_definitions` (`ExAgent.Catalog`
+o hasta 255 entradas `%{definition, policy, model_ref, load/2}`),
+`:observability` y `:trace_context` (efímeras).
 Las opciones de hoja (de `:step_options` y las que devuelve `load/2`) son las de `run/3` que
 no fija el workflow (`:deps`, `:model_settings`, retención, `:on_progress`, `:permissions`,
 `:approve`, `:estimate_cost`, `:deadline`, `:max_concurrent_requests`), validadas con
@@ -3612,6 +3636,32 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Decisión e impacto.** El inventario de §8 fija el control que debe quedar
   consultable. El códec y la versión del frame se diseñarán en 3.x. La
   decisión actual es documentación, con los formatos existentes operativos.
+
+### 2026-11-26 — Catálogo y censo de versiones (ola 28, propuesta 2)
+
+- **Problema.** El consumidor Phoenix generado abrió una aprobación,
+  reinició su propietario con otras tools y recibió
+  `:continuation_tools_changed` al ejecutar el job. Resume, Recovery,
+  Jobs, Composition y administración resolvían definiciones por separado.
+- **Decisión.** Resolver versiones exactas en el catálogo del host y
+  censar por estado desde la cabecera. El Server del chat reanuda con la
+  definición guardada. La adopción autorizada de historia cerrada liga el
+  próximo turno a la versión elegida. Una política de Recovery contiene su
+  función y referencia.
+- **Alternativas.** Eliminar la comprobación de versión permitiría que una
+  aprobación antigua ejecutara otro contrato. Contar cuerpos exige
+  materializar historias y argumentos. Los resolvers del host sirven
+  para configuraciones que necesitan opciones o dependencias frescas.
+- **Impacto y migración.** Actualizar lectores y escritores de cabeceras
+  antes de reabrir admisiones. Reconstruir cabeceras y aplicar el SQL de
+  Jobs antes de desplegar workers. Servir ambas versiones antes de activar
+  admisiones nuevas y conservarlas durante un rollback. Migrar `:policy`
+  y `:decide` a `Recovery.Policy.new/2`.
+  [Migración](../guides/migration.md#deploy-versioned-definitions-and-recovery-policies)
+- **Evidencia.** Regresión en el chat con reinicio, edición de la aprobación
+  y retirada del binding. Pruebas de adopción autorizada, restauración de
+  workflows por versión y entrega en réplicas con distinto catálogo. Censo
+  con ETS y PostgreSQL inline y segmentado.
 
 ### 2026-11-26 — Fricciones de adopción de la ola 26
 

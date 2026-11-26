@@ -7,7 +7,34 @@ defmodule <%= @host %>.Agents do
   def namespace(scope), do: chat().namespace(scope)
   def run_options(ns, phase), do: chat_hook(:run_options, [ns, phase], [])
   def admit_prompt(scope, key, prompt), do: chat_hook(:admit_prompt, [scope, key, prompt], :ok)
-  def server_options({ns, _id}), do: [agent: chat().agent(ns), store: store(ns), pubsub: pubsub(), continuation: chat().continuation()]
+  def server_options({ns, _id}) do
+    module = Code.ensure_loaded!(chat())
+    agent = module.agent(ns)
+    continuation = if function_exported?(module, :continuation, 1),
+      do: module.continuation(agent), else: module.continuation()
+
+    [agent: agent, store: store(ns), pubsub: pubsub(), continuation: continuation,
+      continuation_catalog: chat_hook(:catalog, [ns, agent], nil)]
+  end
+
+  def approval_options(ns, request, decision, opts) do
+    agent = chat().agent(ns)
+
+    case chat_hook(:catalog, [ns, agent], nil) do
+      %ExAgent.Catalog{} = catalog ->
+        {:ok, Keyword.put(opts, :catalog, catalog)}
+
+      nil ->
+        if match?({:approve, _}, decision) do
+          case Enum.find(agent.tools, &(&1.name == request.tool_name)) do
+            nil -> {:error, :tool_mismatch}
+            tool -> {:ok, Keyword.put(opts, :tool, tool)}
+          end
+        else
+          {:ok, opts}
+        end
+    end
+  end
   def decide(scope, key, request, decision), do: chat().decide(scope, key, request, decision)
   def authorize(scope, operation, target), do: chat().authorize(scope, operation, target)
 

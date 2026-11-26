@@ -6,7 +6,8 @@ defmodule ExAgent.Run.Lifecycle do
 
   alias ExAgent.Message.Part
   alias ExAgent.Continuation.{Capabilities, GuardrailEvidence, HandoffJournal, Record}
-  alias ExAgent.ExecutionScope
+  alias ExAgent.{Catalog, ExecutionScope}
+  alias ExAgent.Continuation.Writer
   alias ExAgent.Retention
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run
@@ -85,20 +86,50 @@ defmodule ExAgent.Run.Lifecycle do
   end
 
   def resume(
-        agent,
+        source,
         reference,
         opts,
         observer \\ &ExAgent.Run.Capabilities.after_run/2,
         admitted \\ nil
-      ) do
-    opts = ExAgent.Continuation.Writer.bind_run_options(opts)
+      )
+
+  def resume(%Catalog{} = catalog, reference, opts, observer, admitted) do
+    with {:ok, runtime} <- Writer.agent_runtime_config(opts[:continuation]),
+         {:ok, record} <- Record.load_resume_record(runtime.store, runtime.id, reference),
+         :ok <- Writer.check_fence(runtime, record),
+         :ok <- Record.resume_ready(record),
+         true <- record["record_version"] == 1,
+         identity = Catalog.record_identity(record),
+         {:ok, entry} <- Catalog.resolve(catalog, identity.definition),
+         opts <-
+           Writer.bind_run_options(
+             Keyword.put(opts, :continuation, Catalog.binding(entry, runtime))
+           ),
+         bound = %{entry | binding: opts[:continuation]},
+         {:ok, _} <- Catalog.check_identity(bound, identity) do
+      ExAgent.RunStream.bind_capabilities(entry.agent.capabilities)
+
+      entry.agent
+      |> resume_record(reference, opts, observer, admitted, record)
+      |> Catalog.classify(catalog)
+    else
+      false -> unresolved_resume(reference, :unsupported_operation)
+      {:error, reason} -> unresolved_resume(reference, reason)
+    end
+  end
+
+  def resume(agent, reference, opts, observer, admitted) do
+    resume_record(agent, reference, Writer.bind_run_options(opts), observer, admitted, nil)
+  end
+
+  defp resume_record(agent, reference, opts, observer, admitted, loaded) do
     state = Run.init_state(agent, nil, opts)
 
     with :ok <- steering_supported(opts),
          :ok <- durable_definition(state, opts),
          {:ok, config} when not is_nil(config) <- continuation_config(opts),
-         {:ok, record} <- Record.load_resume_record(config.store, config.id, reference),
-         :ok <- ExAgent.Continuation.Writer.check_fence(config, record),
+         {:ok, record} <- load_resume(config, reference, loaded),
+         :ok <- Writer.check_fence(config, record),
          :ok <- Record.resume_ready(record),
          {:ok, state, frame, floor} <- ExAgent.Continuation.Frame.restore(state, record, config),
          state = %{state | continuation_frame: frame},
@@ -119,6 +150,29 @@ defmodule ExAgent.Run.Lifecycle do
       {:error, reason} -> Run.fail(state, reason)
       _ -> Run.fail(state, :invalid_continuation_configuration)
     end
+  end
+
+  defp load_resume(_config, _reference, %{} = record), do: {:ok, record}
+
+  defp load_resume(config, reference, nil),
+    do: Record.load_resume_record(config.store, config.id, reference)
+
+  defp unresolved_resume(reference, reason) do
+    run_id =
+      if Record.runtime_reference?(reference), do: reference.run_id, else: Run.new_id("run")
+
+    partial = %ExAgent.Result{
+      status: :failed,
+      output: nil,
+      messages: [],
+      new_messages: [],
+      usage: ExAgent.Message.Usage.qualify(nil),
+      run_id: run_id,
+      root_run_id: run_id,
+      usage_status: :unknown
+    }
+
+    {:error, %ExAgent.RunError{reason: ExAgent.Retention.reason(reason), partial: partial}}
   end
 
   def run_retained(

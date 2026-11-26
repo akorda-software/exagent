@@ -1,5 +1,6 @@
 defmodule ExAgent.Continuation.Delegation do
   @moduledoc false
+  alias ExAgent.Catalog
   alias ExAgent.Continuation.{Capabilities, Record}
 
   @enforce_keys [:delegate, :prompt_arg, :options, :config]
@@ -73,6 +74,8 @@ defmodule ExAgent.Continuation.Delegation do
     _, _ -> {:error, :invalid_delegation_definition}
   end
 
+  def catalog?(%Catalog{}), do: true
+
   def catalog?(entries) when is_list(entries) and length(entries) <= 255 do
     Enum.all?(entries, fn entry ->
       Record.exact?(entry, [:definition, :policy, :model_ref, :load]) and
@@ -86,25 +89,33 @@ defmodule ExAgent.Continuation.Delegation do
   def catalog?(_), do: false
 
   def lookup(entries, descriptor) do
-    with {:ok, data} <- descriptor_data(descriptor),
-         entry when not is_nil(entry) <-
-           Enum.find(entries, fn entry ->
-             Enum.all?(
-               [:definition, :policy, :model_ref],
-               &(entry[&1] === data[Atom.to_string(&1)])
-             )
-           end) do
-      {:ok, entry}
-    else
+    case descriptor_data(descriptor) do
+      {:ok, data} -> catalog_entry(entries, Catalog.identity(data))
       _ -> {:error, :continuation_delegation_definition_missing}
     end
   end
 
+  def available(entries, node, legacy_reason) do
+    case catalog_entry(entries, Catalog.identity(node)) do
+      {:ok, _} -> :ok
+      {:error, :continuation_delegation_definition_missing} -> {:error, legacy_reason}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp catalog_entry(%Catalog{} = catalog, identity), do: Catalog.resolve(catalog, identity)
+
+  defp catalog_entry(entries, identity) do
+    case Enum.find(entries, fn entry -> Map.take(entry, Map.keys(identity)) === identity end) do
+      nil -> {:error, :continuation_delegation_definition_missing}
+      entry -> {:ok, entry}
+    end
+  end
+
   def resolve10(descriptor, entry, context, args, frame) do
-    with {:ok, _} <- descriptor_data(descriptor),
-         true <- catalog?([entry]),
+    with {:ok, data} <- descriptor_data(descriptor),
          {:ok, %ExAgent{} = agent, opts, %{model_codec: codec} = codecs} <-
-           entry.load.(context, args),
+           load_entry(entry, context, args),
          :ok <- ExAgent.Run.Handoff.check_durable(agent, frame),
          :ok <- ExAgent.Run.Loop.check_structural_projection(agent, frame),
          %ExAgent{} <- ExAgent.Run.Config.leaf_definition!(agent),
@@ -118,8 +129,7 @@ defmodule ExAgent.Continuation.Delegation do
          prompt when is_binary(prompt) <- argument(args, descriptor.prompt_arg),
          {:ok, options} <- restrict_options(descriptor.options, opts),
          :ok <- ExAgent.UsageLimits.validate(agent.usage_limits) do
-      {:ok, agent, prompt, options,
-       Map.put(Map.take(entry, [:definition, :policy, :model_ref]), :model_codec, codec)}
+      {:ok, agent, prompt, options, Map.put(Catalog.identity(data), :model_codec, codec)}
     else
       {:error, _} = error -> error
       _ -> {:error, :invalid_delegation_definition}
@@ -128,6 +138,16 @@ defmodule ExAgent.Continuation.Delegation do
     _ -> {:error, :invalid_delegation_definition}
   catch
     _, _ -> {:error, :invalid_delegation_definition}
+  end
+
+  defp load_entry(%{agent: agent, binding: binding}, _context, _args) do
+    if is_nil(binding[:rehydrate_tools]) and is_nil(binding[:max_checkpoint_bytes]),
+      do: {:ok, agent, [], Map.take(binding, [:model_codec])},
+      else: {:error, :invalid_delegation_definition}
+  end
+
+  defp load_entry(entry, context, args) do
+    if catalog?([entry]), do: entry.load.(context, args)
   end
 
   defp guardrail_boundary(agent, boundary) do

@@ -331,26 +331,9 @@ the exact resume reference as `:continuation`. Completed, failed, cancelled
 and expired workflows also have a reference for a terminal read.
 `Server.continuation/2` exposes the same details for its agent runs.
 
-Keep a trusted host catalog keyed by those three fields. Each entry holds
-the configured agent, its destination catalog and the matching continuation
-options. When a worker receives a reference from approval, compare it with
-the one in the current details before loading the configuration.
-
-```elixir
-def resume_approved(store, ref, catalog) do
-  with {:ok, saved} <- ExAgent.Continuation.get(store, ref.id),
-       true <- saved.continuation == ref,
-       key = {saved.definition, saved.policy, saved.handoff_policies},
-       {:ok, {agent, config}} <- Map.fetch(catalog, key) do
-    config = Map.merge(config, %{store: store, id: ref.id})
-    ExAgent.resume(agent, saved.continuation, continuation: config)
-  else
-    :error -> {:error, :saved_configuration_unavailable}
-    false -> {:error, :continuation_conflict}
-    {:error, _} = error -> error
-  end
-end
-```
+Keep the configured agent, its destination policies and the matching
+continuation binding in a trusted catalogue.
+[Deploy with open continuations](#deploy-with-open-continuations)
 
 An approved tool edit goes through schema validation and the tool-input
 guard before the dispatch intent. A veto creates a `:not_executed` return.
@@ -406,8 +389,8 @@ for active records. Grant changes reject resume as catalog changes. The
 journal retains the view's audio bytes for recovery, subject to checkpoint
 size limits and host storage retention. On a resumed Server, later turns
 still start from the origin's saved model state. Existing Frame 3 handoffs retain their saved
-policy on read. A Server can open settled history from an earlier catalog
-and apply the new destination guardrails on its next turn. The optional
+policy on read. When the Server uses a definition catalogue, adopting settled
+history under a new definition is an authorized operation. The optional
 segmented PostgreSQL store uses the same transition and receipt.
 [Handoff setup](coordination.md#let-a-model-hand-off-the-turn)
 
@@ -797,6 +780,71 @@ new revision.
 A model intent needs its saved request data to appear in `:retryable_effects`.
 The retry decision checks authorization, the captured request, expiry and capacity.
 
+### Deploy with open continuations
+
+Keep old and current definitions available in the trusted application.
+Use a new reference when changing an agent's tools, policy, model or
+callable behavior. Each binding supplies `:definition`, `:policy`,
+`:model_ref` and `:model_codec`.
+
+```elixir
+catalog = ExAgent.Catalog.new([
+  {old_binding.definition, old_agent, old_binding},
+  {current_binding.definition, current_agent, current_binding}
+])
+
+runtime = %{store: store, id: ref.id, durability: :durable, lease_ms: 30_000, expires_at: nil}
+ExAgent.resume(catalog, ref, continuation: runtime)
+```
+
+Pass the exact continuation reference returned by approval or authorized
+recovery. Resume verifies it and selects an entry using the saved definition,
+policy, model and handoff policy references. The usual frame and tool checks
+still apply. An absent entry reports `{:definition_unavailable, ref}`. A
+changed binding reports `{:definition_incompatible, field}`.
+`ExAgent.resume_stream/3` accepts the same catalogue. Configure a Server
+with its current agent and continuation and pass the catalogue as
+`:continuation_catalog` to restore previous open versions. Pass
+`catalog: catalog` to `Continuation.decide/4` to verify the saved leaf and
+tool before committing an approval or edit. An unavailable old version
+leaves the approval pending. Authorized cancellation remains available.
+
+For model reconciliation or retry, pass `agent: catalog` in place of the
+agent and its binding. The operation resolves the effect's saved leaf.
+Use the same catalogue as `:delegate_definitions` for static workflow
+delegates or as the worker's `:definition` for durable Jobs.
+
+After stopping admissions to a version, call
+`Continuation.census(scopes, include_closed: true)` with the trusted chat,
+workflow and Jobs scopes. Use `Jobs.Durable.store/1` to get each Jobs scope.
+`:groups` counts records by kind, definition, policy and model, with a
+`:statuses` breakdown. A record contributes once to each distinct group.
+The scan reads journal headers and can see writes between pages. Check queued
+Jobs that have yet to create a journal. Rebuild headers if `:unclassified`
+is nonzero. Use Doctor's `--check-catalog` to identify missing bindings.
+[Upgrade the header projection](migration.md#deploy-versioned-definitions-and-recovery-policies)
+
+For settled chat history, stop the old owner and read the current
+`:record_id` and `:revision` from `Continuation.get/2`. Authorize adoption
+with the same actor and operation ID rules as other administrative decisions.
+
+```elixir
+Continuation.adopt(store, id, catalog,
+  definition: current_binding.definition,
+  record_id: saved.record_id,
+  revision: saved.revision,
+  operation_id: adoption_id,
+  actor: actor,
+  authorize: &MyApp.Authorization.authorize/3
+)
+```
+
+The authorizer receives `:adopt` and the requested binding. The receipt
+retains the original snapshot and effect journal, and the census now counts
+the adopted binding. Open a fresh Server using the adopted configuration.
+Its next turn starts with accepted history and the new model. Pending work,
+unresolved effects and unanswered tool batches must be settled first.
+
 ### Supervise recovery for a namespace
 
 Add `ExAgent.Continuation.Recovery` to the host's supervision tree after the
@@ -837,10 +885,11 @@ for review or `model: {:retry, resolver}` to accept possible duplicate
 provider spend for one linked retry. A declared read gets at most one
 linked retry. A write needs a declared reconciler, a matching tool returned
 by the resolver, and an outcome confirmed by the external service. Other
-effects stay in the recovery inbox. For custom decisions, pass a versioned
-`:policy` reference and a unary `:decide` callback. A custom policy can also
-supply confirmed model evidence. The built-in resolvers receive the trusted
-`:namespace` and the saved `:effect` metadata.
+effects stay in the recovery inbox. Pass a catalogue in place of either
+resolver to select the saved effect's definition. Resolver functions receive
+the trusted `:namespace` and the saved `:effect` metadata. For custom
+decisions, pass `policy: Policy.new(reference, decide)`. A custom policy can
+also supply confirmed model evidence.
 
 Set `:on_ready` to schedule conversation resumes. On a later pass Recovery
 can find a ready revision produced by recovery, reconciliation or an

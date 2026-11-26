@@ -6,9 +6,10 @@ if Code.ensure_loaded?(Oban) do
 
     **Stability — Stable.**
 
-    Implement `resolve/2` on a module using this module. Return the exact
-    versioned agent, its C7 policy/model references and codec, and fresh run
-    options. The resolver is a trusted, side-effect-free lookup. Each job owns
+    Configure `:definition` on the worker with a catalogue or a trusted
+    catalogue builder for its namespace, or implement `resolve/2`. The
+    resolver returns the exact versioned agent, its C7 policy/model references
+    and codec, and fresh run options. Each job owns
     its execution scope, expiry and active-time budget. Tools run through the
     agent's normal durable tool path. Delivery supports synchronous Frame3
     execution. Queue arguments contain only a namespace and an opaque job ID.
@@ -27,7 +28,7 @@ if Code.ensure_loaded?(Oban) do
     continuation jobs guide for deployment and the operator inbox.
     """
 
-    alias ExAgent.{Continuation, Jobs, Options, Store}
+    alias ExAgent.{Catalog, Continuation, Jobs, Options, Store}
     alias ExAgent.Continuation.{JobAdmission, Lease, Record, Recovery, Recovery.Policy, Writer}
     alias ExAgent.Jobs.Job
     alias ExAgent.Jobs.Durable.Storage
@@ -42,6 +43,13 @@ if Code.ensure_loaded?(Oban) do
     @type definition_ref :: %{required(String.t()) => String.t()}
     @callback resolve(String.t(), definition_ref()) ::
                 {:ok, ExAgent.t(), map(), keyword()} | {:error, term()}
+
+    @doc "Return the trusted catalogue for this namespace, optionally with fresh run options."
+    @callback definition(String.t()) :: Catalog.t() | {Catalog.t(), keyword()}
+
+    @doc stability: :candidate
+    @doc "Choose a configured Oban queue for a saved definition reference."
+    @callback delivery_queue(String.t(), definition_ref()) :: atom() | String.t()
 
     @doc """
     Look up a stable Server address without activating an owner.
@@ -60,7 +68,7 @@ if Code.ensure_loaded?(Oban) do
 
     A delivery consults this side-effect-free callback when a C7 claim has
     expired or its outcome is uncertain. The built-in policy uses the
-    matched agent from `resolve/2` for its declared tool lookup and model
+    matched agent for its declared tool lookup and model
     preflight. Automatic recovery applies to a static Frame3 definition
     with the original references. It allows side-effect-free guardrails
     and pure output validators. Jobs with custom capability hooks, dynamic
@@ -74,7 +82,7 @@ if Code.ensure_loaded?(Oban) do
                     authorize: (term(), atom(), map() -> term()),
                     model: :cancel | :leave | :retry
                   ]
-    @optional_callbacks server: 2, recovery: 2
+    @optional_callbacks server: 2, recovery: 2, resolve: 2, definition: 1, delivery_queue: 2
 
     @doc """
     Resolve a standalone function tool as a Frame3 agent. The job input is a JSON
@@ -119,8 +127,15 @@ if Code.ensure_loaded?(Oban) do
        }, opts}
     end
 
-    @doc "Define the host Oban worker. Options are passed to Oban.Worker."
+    @doc """
+    Define the host Oban worker. Set `definition: &catalog/1` for a
+    namespace-specific catalogue, or pass a catalogue expression directly.
+    This option is evaluated by the worker at delivery. Other options besides
+    `:segments` are passed to Oban.
+    """
     defmacro __using__(opts) do
+      {definition, opts} = if is_list(opts), do: Keyword.pop(opts, :definition), else: {nil, opts}
+
       quote do
         @exagent_store_options ExAgent.Options.validate!(
                                  Keyword.take(unquote(opts), [:segments]),
@@ -138,6 +153,12 @@ if Code.ensure_loaded?(Oban) do
         use Oban.Worker, Keyword.delete(unquote(opts), :segments)
         @behaviour ExAgent.Jobs.Durable
 
+        if unquote(not is_nil(definition)) do
+          @impl ExAgent.Jobs.Durable
+          def definition(namespace),
+            do: ExAgent.Jobs.Durable.definition_for(unquote(definition), namespace)
+        end
+
         @doc false
         def __exagent_store_segments__, do: @exagent_store_options[:segments]
 
@@ -145,6 +166,10 @@ if Code.ensure_loaded?(Oban) do
         def perform(job), do: ExAgent.Jobs.Durable.perform(__MODULE__, job)
       end
     end
+
+    @doc false
+    def definition_for(builder, namespace) when is_function(builder, 1), do: builder.(namespace)
+    def definition_for(catalog, _namespace), do: catalog
 
     @doc "Bind a worker and an authenticated namespace to a running Oban instance."
     @spec new(module(), String.t(), keyword()) :: t()
@@ -164,7 +189,8 @@ if Code.ensure_loaded?(Oban) do
 
       Options.check!(
         is_atom(worker) and Code.ensure_loaded?(worker) and
-          function_exported?(worker, :resolve, 2) and function_exported?(worker, :new, 2),
+          function_exported?(worker, :new, 2) and
+          (function_exported?(worker, :definition, 1) or function_exported?(worker, :resolve, 2)),
         "Jobs.Durable",
         :worker,
         "a durable worker module"
@@ -207,8 +233,9 @@ if Code.ensure_loaded?(Oban) do
 
     @doc """
     Idempotent SQL for the host's admission table. Run it in a host migration
-    before upgrading durable online evaluation. It installs the export
-    marker and the index used to find reservations by evaluation identity.
+    before upgrading durable workers. It installs the export
+    marker, the durable delivery diagnostic and the index used to find
+    reservations by evaluation identity.
     """
     @spec migration_sql() :: String.t()
     defdelegate migration_sql(), to: Storage
@@ -216,8 +243,8 @@ if Code.ensure_loaded?(Oban) do
     @doc """
     Check the Jobs admission table on the fixed Repo's search path without
     reading job rows. Use `migration_sql/0` to install the table and its
-    current export marker and index. An incomplete or incompatible shape
-    returns `{:error, :jobs_migration_required}`.
+    current export marker, delivery diagnostic and index. An incomplete or
+    incompatible shape returns `{:error, :jobs_migration_required}`.
     """
     @spec check_schema(module()) ::
             :ok | {:error, :missing_exagent_jobs_table | :jobs_migration_required | :unavailable}
@@ -336,9 +363,14 @@ if Code.ensure_loaded?(Oban) do
 
     defp insert_and_enqueue(h, id, spec, expires, admission) do
       case Storage.insert(h, id, spec, expires) do
-        {:ok, :existing} -> {:ok, id}
-        {:ok, :new} -> with :ok <- check_room(h, admission), do: enqueue(h, id)
-        error -> error
+        {:ok, :existing} ->
+          {:ok, id}
+
+        {:ok, :new} ->
+          with :ok <- check_room(h, admission), do: enqueue(h, id, spec["definition"])
+
+        error ->
+          error
       end
     end
 
@@ -386,12 +418,12 @@ if Code.ensure_loaded?(Oban) do
         h.repo.transact(fn ->
           with {:ok, row} <- Storage.read(h, id, :lock),
                {:ok, _} <- Storage.clear_hold(h, row),
-               do: enqueue(h, id)
+               do: enqueue(h, id, row.spec["definition"])
         end)
       end
     end
 
-    defp enqueue(h, id) do
+    defp enqueue(h, id, definition) do
       # Use precisely the configuration checked here. Oban.insert(name, ...)
       # would look up the name again after a possible supervisor replacement.
       with {_, %{repo: repo, prefix: prefix, get_dynamic_repo: nil} = conf}
@@ -399,7 +431,12 @@ if Code.ensure_loaded?(Oban) do
         if Oban.Config.get_engine(conf) == Oban.Engines.Inline do
           {:error, {:unsupported, :inline_delivery}}
         else
-          changeset = h.worker.new(%{"namespace" => h.namespace, "job_id" => id}, unique: false)
+          opts =
+            if function_exported?(h.worker, :delivery_queue, 2),
+              do: [unique: false, queue: h.worker.delivery_queue(h.namespace, definition)],
+              else: [unique: false]
+
+          changeset = h.worker.new(%{"namespace" => h.namespace, "job_id" => id}, opts)
 
           case Oban.Engine.insert_job(conf, changeset, []) do
             {:ok, %Oban.Job{conflict?: false}} -> {:ok, id}
@@ -414,7 +451,7 @@ if Code.ensure_loaded?(Oban) do
     @doc """
     Read one `Jobs.Job` snapshot with the confirmed state, bounded result text
     and persisted Server notice receipt in `:notification`.
-    A confirmed refusal is reported in `:diagnostic` and `:error`. A ready job
+    A confirmed refusal or delivery diagnostic is reported in `:diagnostic` and `:error`. A ready job
     with a certified quota wait also reports `:retry_at` as a UTC `DateTime`.
     Terminal jobs expose qualified usage and the available estimated cost from
     their committed checkpoint.
@@ -433,8 +470,11 @@ if Code.ensure_loaded?(Oban) do
 
         {diagnostic, error} =
           case JobAdmission.diagnostics(record, status) do
-            {nil, nil} -> lease_diagnostics(record, status)
-            diagnostics -> diagnostics
+            {nil, nil} ->
+              delivery_diagnostics(row, run, status) || lease_diagnostics(record, status)
+
+            diagnostics ->
+              diagnostics
           end
 
         job =
@@ -472,6 +512,24 @@ if Code.ensure_loaded?(Oban) do
     end
 
     defp lease_diagnostics(_, _), do: {nil, nil}
+
+    defp delivery_diagnostics(row, run, status)
+         when status in [:queued, :ready, :approved, :blocked, :recovery_required] do
+      revision = (run && run.revision) || 0
+
+      case Jason.decode(row.delivery_diagnostic || "") do
+        {:ok, [^revision, type, nil]} when is_binary(type) ->
+          {%{type: type}, type}
+
+        {:ok, [^revision, "definition_incompatible" = type, field]} when is_binary(field) ->
+          {%{type: type, field: field}, type}
+
+        _ ->
+          nil
+      end
+    end
+
+    defp delivery_diagnostics(_, _, _), do: nil
 
     defp retry_at(record, :ready) do
       with at when is_integer(at) <- JobAdmission.retry_at(record),
@@ -706,7 +764,7 @@ if Code.ensure_loaded?(Oban) do
          do: snooze_until(row.now, at)
 
     defp deliver(h, row, status, run) when status in [:queued, :ready, :approved] do
-      with {:ok, agent, opts} <- resolve(h, row) do
+      with {:ok, agent, opts, _tools} <- resolve(h, row, run) do
         case status do
           :queued ->
             case Storage.start(h, row, row.spec["lease_ms"]) do
@@ -736,7 +794,11 @@ if Code.ensure_loaded?(Oban) do
             after_attempt(h, row, result, {:resume, run.revision})
         end
       else
-        {:error, :invalid_continuation_configuration} -> hold(h, row, run)
+        {:error, {:definition_unavailable, _} = reason} ->
+          snooze_definition(h, row, run, reason)
+
+        {:error, reason} ->
+          hold(h, row, run, reason)
       end
     end
 
@@ -804,7 +866,7 @@ if Code.ensure_loaded?(Oban) do
       # A quota hold may follow unjournaled preparation or require a host repair.
       # Leave it in place even when the recovered definition would be safe.
       with false <- JobAdmission.confirmed_hold?(run.record),
-           {:ok, agent, run_opts} <- resolve(h, row),
+           {:ok, agent, run_opts, tools} <- resolve(h, row, run),
            true <- replay_safe?(agent, run_opts, run.record) do
         binding = run_opts[:continuation]
 
@@ -819,7 +881,7 @@ if Code.ensure_loaded?(Oban) do
           Policy.default(
             model: model,
             resolve_tool: fn %{namespace: ^scope, effect: %{tool_name: name}} ->
-              Enum.find(agent.tools, &(&1.name == name))
+              tools[name]
             end
           )
 
@@ -832,6 +894,12 @@ if Code.ensure_loaded?(Oban) do
 
         recovery_delivery(Recovery.advance(run, row.now, runtime))
       else
+        {:error, {:definition_unavailable, _} = reason} ->
+          snooze_definition(h, row, run, reason)
+
+        {:error, {:definition_incompatible, _} = reason} ->
+          hold(h, row, run, reason)
+
         _ ->
           Recovery.leave()
           :ok
@@ -874,11 +942,12 @@ if Code.ensure_loaded?(Oban) do
 
     defp recovery_delivery(_), do: :ok
 
-    defp resolve(h, row) do
+    defp resolve(h, row, run) do
       ref = row.spec["definition"]
+      identity = if run, do: Catalog.record_identity(run.record), else: ref
 
-      with {:ok, %ExAgent{} = agent, %{definition: ^ref} = binding, opts} <-
-             h.worker.resolve(h.namespace, ref),
+      with {:ok, %ExAgent{} = agent, %{definition: ^ref} = binding, opts, tools} <-
+             worker_definition(h, ref, identity),
            true <-
              Enum.all?(
                Map.keys(binding),
@@ -912,13 +981,57 @@ if Code.ensure_loaded?(Oban) do
         limit = min(limits.request_limit || row.spec["request_limit"], row.spec["request_limit"])
 
         {:ok, %{agent | usage_limits: %{limits | request_limit: limit}},
-         Keyword.put(opts, :runtime_namespace, h.namespace)}
+         Keyword.put(opts, :runtime_namespace, h.namespace), tools}
       else
-        _ -> {:error, :invalid_continuation_configuration}
+        {:error, {code, _}} = error
+        when code in [:definition_unavailable, :definition_incompatible] ->
+          error
+
+        _ ->
+          {:error, :invalid_continuation_configuration}
       end
     rescue
       ArgumentError -> {:error, :invalid_continuation_configuration}
     end
+
+    defp worker_definition(%{worker: worker, namespace: namespace}, ref, identity) do
+      if function_exported?(worker, :definition, 1) do
+        case worker.definition(namespace) do
+          %Catalog{} = catalog -> resolve_catalog(catalog, ref, identity, [])
+          {%Catalog{} = catalog, opts} -> resolve_catalog(catalog, ref, identity, opts)
+          _ -> {:error, :invalid_continuation_configuration}
+        end
+      else
+        case worker.resolve(namespace, ref) do
+          {:ok, %ExAgent{} = agent, binding, opts} ->
+            {:ok, agent, binding, opts, Map.new(agent.tools, &{&1.name, &1})}
+
+          {:error, :not_found} ->
+            {:error, {:definition_unavailable, ref}}
+
+          result ->
+            result
+        end
+      end
+    end
+
+    defp resolve_catalog(catalog, ref, identity, opts) when is_list(opts) do
+      case Catalog.resolve(catalog, ref) do
+        {:ok, %{kind: :agent} = entry} ->
+          binding = ExAgent.Testing.bind_policy(entry.binding, opts[:fixture])
+
+          with {:ok, _} <- Catalog.check_identity(%{entry | binding: binding}, identity),
+               do: {:ok, entry.agent, entry.binding, opts, entry.tools}
+
+        {:ok, _} ->
+          {:error, {:definition_incompatible, :kind}}
+
+        {:error, _} = error ->
+          error
+      end
+    end
+
+    defp resolve_catalog(_, _, _, _), do: {:error, :invalid_continuation_configuration}
 
     # Always re-read after runtime errors, including an ACK lost after a terminal CAS.
     defp after_attempt(h, row, result, mode) do
@@ -938,7 +1051,8 @@ if Code.ensure_loaded?(Oban) do
             {:snooze, 1}
 
           status in [:ready, :approved] and match?({:error, _}, result) ->
-            hold(h, row, run)
+            {:error, reason} = result
+            hold(h, row, run, reason)
 
           status in [:ready, :approved] ->
             {:snooze, 1}
@@ -957,12 +1071,39 @@ if Code.ensure_loaded?(Oban) do
       with {:ok, 1} <- Storage.expire_start(h, row), do: notify(h, row, :expired)
     end
 
-    defp after_unrecorded_start(h, row, _result) do
-      with {:ok, _} <- Storage.block(h, row), do: {:cancel, :host_recovery_required}
+    defp after_unrecorded_start(h, row, result) do
+      reason =
+        case result do
+          {:error, reason} -> reason
+          _ -> :host_recovery_required
+        end
+
+      with {:ok, _} <- Storage.block(h, row, diagnostic(0, reason)),
+           do: {:cancel, :host_recovery_required}
     end
 
-    defp hold(h, row, run) do
-      with {:ok, _} <- Storage.hold(h, row, (run && run.revision) || 0), do: :ok
+    defp hold(h, row, run, reason) do
+      revision = (run && run.revision) || 0
+      with {:ok, _} <- Storage.hold(h, row, revision, diagnostic(revision, reason)), do: :ok
+    end
+
+    defp snooze_definition(h, row, run, reason) do
+      revision = (run && run.revision) || 0
+
+      with {:ok, _} <- Storage.note_delivery(h, row, diagnostic(revision, reason)),
+           do: {:snooze, 15}
+    end
+
+    defp diagnostic(revision, %ExAgent.RunError{reason: reason}), do: diagnostic(revision, reason)
+
+    defp diagnostic(revision, reason) do
+      reason =
+        if field = Catalog.binding_field(reason),
+          do: {:definition_incompatible, field},
+          else: reason
+
+      diag = ExAgent.ErrorProjection.diagnostic(reason)
+      Jason.encode!([revision, diag.type, diag[:field]])
     end
 
     defp notify(h, %{notice: "pending"} = row, status) do

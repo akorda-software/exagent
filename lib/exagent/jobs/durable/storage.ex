@@ -26,6 +26,7 @@ if Code.ensure_loaded?(Oban) do
         );
         ALTER TABLE exagent_jobs ADD COLUMN IF NOT EXISTS result_export text
           CHECK (result_export IN ('sending', 'dispatched'));
+        ALTER TABLE exagent_jobs ADD COLUMN IF NOT EXISTS delivery_diagnostic text;
         CREATE INDEX IF NOT EXISTS exagent_jobs_scope_nonce
           ON exagent_jobs (scope, (#{@job_nonce}));
       END;
@@ -48,7 +49,8 @@ if Code.ensure_loaded?(Oban) do
         ('starting_until', 'pg_catalog.int8'::regtype, false, NULL),
         ('held_revision', 'pg_catalog.int8'::regtype, false, NULL),
         ('notice', 'pg_catalog.text'::regtype, true, '''pending''::text'),
-        ('result_export', 'pg_catalog.text'::regtype, false, NULL)
+        ('result_export', 'pg_catalog.text'::regtype, false, NULL),
+        ('delivery_diagnostic', 'pg_catalog.text'::regtype, false, NULL)
     )
     SELECT oid IS NOT NULL,
       NOT EXISTS (
@@ -143,13 +145,13 @@ if Code.ensure_loaded?(Oban) do
 
     def read(h, id, lock \\ nil) do
       sql = """
-      SELECT token, spec, phase, notice, expires_at, #{@now}, starting_until, held_revision
+      SELECT token, spec, phase, notice, expires_at, #{@now}, starting_until, held_revision, delivery_diagnostic
       FROM exagent_jobs WHERE scope = $1 AND id = $2 AND phase <> 'pruned'
       #{if lock == :lock, do: "FOR UPDATE"}
       """
 
       case query(h, sql, [h.scope, id]) do
-        {:ok, %{rows: [[token, spec, phase, notice, expires, now, until, revision]]}} ->
+        {:ok, %{rows: [[token, spec, phase, notice, expires, now, until, revision, diagnostic]]}} ->
           {:ok,
            %{
              id: id,
@@ -160,7 +162,8 @@ if Code.ensure_loaded?(Oban) do
              expires: expires,
              now: now,
              starting_until: until,
-             held_revision: revision
+             held_revision: revision,
+             delivery_diagnostic: diagnostic
            }}
 
         {:ok, %{rows: []}} ->
@@ -175,22 +178,50 @@ if Code.ensure_loaded?(Oban) do
       update(
         h,
         row,
-        "phase = 'started', starting_until = LEAST(expires_at, #{@now} + $4::bigint)",
+        "phase = 'started', starting_until = LEAST(expires_at, #{@now} + $4::bigint), delivery_diagnostic = NULL",
         "phase = 'queued' AND expires_at > #{@now}",
         [lease_ms]
       )
     end
 
-    def block(h, row), do: update(h, row, "phase = 'blocked'", "phase = 'started'", [])
+    def block(h, row, diagnostic),
+      do:
+        update(h, row, "phase = 'blocked', delivery_diagnostic = $4", "phase = 'started'", [
+          diagnostic
+        ])
 
     def expire_start(h, row),
       do: update(h, row, "phase = 'expired'", "phase = 'started'", [])
 
-    def hold(h, row, revision),
-      do: update(h, row, "held_revision = $4", "held_revision IS NULL", [revision])
+    def hold(h, row, revision, diagnostic),
+      do:
+        update(
+          h,
+          row,
+          "held_revision = $4, delivery_diagnostic = $5",
+          "(held_revision IS NULL OR held_revision < $4)",
+          [revision, diagnostic]
+        )
+
+    def note_delivery(h, row, diagnostic),
+      do:
+        update(
+          h,
+          row,
+          "delivery_diagnostic = $4",
+          "held_revision IS NULL AND phase IN ('queued', 'started')",
+          [diagnostic]
+        )
 
     def clear_hold(h, row),
-      do: update(h, row, "held_revision = NULL", "held_revision IS NOT NULL", [])
+      do:
+        update(
+          h,
+          row,
+          "held_revision = NULL, delivery_diagnostic = NULL",
+          "held_revision IS NOT NULL OR delivery_diagnostic IS NOT NULL",
+          []
+        )
 
     def retire_start(h, row) do
       update(
@@ -220,7 +251,7 @@ if Code.ensure_loaded?(Oban) do
       update(
         h,
         row,
-        "phase = 'pruned', spec = ''::bytea, token = '', starting_until = NULL, held_revision = NULL, notice = ''",
+        "phase = 'pruned', spec = ''::bytea, token = '', starting_until = NULL, held_revision = NULL, delivery_diagnostic = NULL, notice = ''",
         "expires_at <= #{@now}",
         []
       )

@@ -560,7 +560,26 @@ end
 ```
 
 The same reference works with `Composition.resume/3` for a sequence.
-Completed steps are read from the journal. If the workflow is `:uncertain`,
+Completed steps are read from the journal. To keep several workflow versions
+live, register each root in `ExAgent.Catalog` with its definition and policy.
+Resolve the saved root and pass a catalogue for its static delegates.
+
+```elixir
+with {:ok, %{continuation: reference} = saved} <- Continuation.get(store, id),
+     {:ok, %{workflow: flow, binding: binding}} <- ExAgent.Catalog.resolve(catalog, saved) do
+  Flow.resume(flow, reference,
+    continuation: Map.put(config, :policy, binding.policy),
+    delegate_definitions: catalog
+  )
+end
+```
+
+Register static delegates with their exact bindings and codec. The workflow
+supplies their runtime budget. Include the agents from saved steps in the
+catalogue used by Doctor or by effect reconciliation.
+[Versioned deployments](durability-and-approvals.md#deploy-with-open-continuations)
+
+If the workflow is `:uncertain`,
 read the effect's `:leaf` from `Continuation.get/2`. Use its path and
 versioned references to resolve the agent and codec from the host catalog.
 With a verified terminal response and portable model state, call

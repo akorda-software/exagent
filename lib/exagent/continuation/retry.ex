@@ -198,7 +198,7 @@ defmodule ExAgent.Continuation.Retry do
     end
   end
 
-  def preflight(record, command, opts, store, id) do
+  def preflight(%{"key" => [_, "agent", id]} = record, command, opts, store) do
     binding = command["payload"]["binding"]
 
     case record["execution"]["effects"][binding["effect_id"]] do
@@ -217,12 +217,13 @@ defmodule ExAgent.Continuation.Retry do
     # the last confirmed Store time here; the CAS supplies the live time.
     with {:ok, %{record: candidate, replayed: false}} <-
            Transition.apply(record, key, binding["revision"], command, record["updated_at"]),
-         %{} = config <- opts[:continuation],
+         {:ok, agent, config} <-
+           ExAgent.Continuation.effect_binding(record, binding["effect_id"], opts, store),
          :ok <- request_headroom(record["execution"]["progress"]["runtime"], binding["node_id"]) do
       ExAgent.Run.Restore.validate_model_retry(
-        opts[:agent],
+        agent,
         candidate,
-        Map.merge(config, %{store: store, id: id}),
+        config,
         binding["node_id"],
         binding["effect_id"]
       )

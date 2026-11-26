@@ -198,6 +198,7 @@ defmodule ExAgent.Store do
   @doc false
   # The query defaults to full records. With projection: :headers it returns
   # the committed summaries under :headers for the same physical page.
+  # Headers can include version references for the deployment census.
   @callback scan_records(term(), String.t(), map()) :: {:ok, map()} | {:error, term()}
 
   @doc false
@@ -376,7 +377,7 @@ defmodule ExAgent.Store do
   defp valid_scanned?(%{"key" => [namespace, "agent", id]} = r, namespace, :records),
     do: Record.validate(r, {namespace, :agent, id}) == :ok
 
-  defp valid_scanned?(header, _, :headers), do: RunHeader.valid_summary?(header)
+  defp valid_scanned?(header, _, :headers), do: RunHeader.valid_header?(header)
   defp valid_scanned?(_, _, _), do: false
 
   defp record_target(%Scope{store: {mod, config}, namespace: namespace} = store, kind, id) do

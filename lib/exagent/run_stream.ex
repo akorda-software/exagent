@@ -19,7 +19,7 @@ defmodule ExAgent.RunStream do
           opts = Config.internal_run_options!(run_opts)
           Lifecycle.run(Config.definition!(agent), prompt, opts, &defer/2, admitted)
         end,
-        agent,
+        agent.capabilities,
         opts
       )
 
@@ -28,25 +28,35 @@ defmodule ExAgent.RunStream do
       stream(
         fn run_opts, admitted ->
           opts = Config.internal_run_options!(run_opts, "run", [:continuation])
-          Lifecycle.resume(Config.definition!(agent), reference, opts, &defer/2, admitted)
+          Lifecycle.resume(agent, reference, opts, &defer/2, admitted)
         end,
-        agent,
+        resume_capabilities(agent),
         opts
       )
 
+  defp resume_capabilities(%ExAgent{} = agent), do: agent.capabilities
+  defp resume_capabilities(%ExAgent.Catalog{}), do: []
+
+  def bind_capabilities(capabilities) do
+    case Process.get({__MODULE__, :guardian}) do
+      {guardian, ref} -> send(guardian, {ref, :capabilities, capabilities})
+      nil -> :ok
+    end
+  end
+
   # Only the consuming process observes a stream terminal, after worker
   # teardown, including a terminal the guardian synthesized after a crash.
-  defp defer(_capabilities, result), do: {:closed_attempt, result}
+  defp defer(capabilities, result), do: {:closed_attempt, capabilities, result}
 
-  defp stream(execute, agent, opts) do
+  defp stream(execute, capabilities, opts) do
     Stream.resource(
-      fn -> Map.put(open(execute, opts), :capabilities, agent.capabilities) end,
+      fn -> open(execute, opts, capabilities) end,
       &next/1,
       &close/1
     )
   end
 
-  defp open(execute, opts) do
+  defp open(execute, opts, capabilities) do
     opts = ExAgent.Observability.OpenTelemetry.options(opts)
     owner = self()
     ref = make_ref()
@@ -71,6 +81,7 @@ defmodule ExAgent.RunStream do
           owner_monitor: owner_monitor,
           worker: worker,
           worker_monitor: worker_monitor,
+          capabilities: capabilities,
           ref: ref,
           partial: nil,
           queue: :queue.new(),
@@ -100,6 +111,7 @@ defmodule ExAgent.RunStream do
   defp run(guardian, ref, start, execute, opts) do
     await_release(guardian, ref, start)
     Process.put({__MODULE__, :active}, ref)
+    Process.put({__MODULE__, :guardian}, {guardian, ref})
     event_sink = Keyword.get(opts, :on_event)
     progress_sink = Keyword.get(opts, :on_progress)
 
@@ -225,8 +237,11 @@ defmodule ExAgent.RunStream do
 
         result =
           case terminal do
-            {:closed_attempt, outcome} -> Capabilities.after_run(state.capabilities, outcome)
-            preflight -> preflight
+            {:closed_attempt, capabilities, outcome} ->
+              Capabilities.after_run(capabilities, outcome)
+
+            preflight ->
+              preflight
           end
 
         element =
@@ -284,6 +299,9 @@ defmodule ExAgent.RunStream do
         send(pid, {ref, :progress_ack, progress_ref})
         guard(%{g | partial: store_progress(g.partial, result)})
 
+      {^ref, :capabilities, capabilities} ->
+        guard(%{g | capabilities: capabilities})
+
       {:EXIT, ^worker, _} ->
         guard(g)
 
@@ -313,7 +331,7 @@ defmodule ExAgent.RunStream do
               g
               | worker: nil,
                 worker_monitor: nil,
-                terminal: {:closed_attempt, {:error, error}}
+                terminal: {:closed_attempt, g.capabilities, {:error, error}}
             })
           )
         else

@@ -290,6 +290,8 @@ defmodule ExAgent.Telemetry do
       continuation_checkpoint_failed continuation_abort_conflict
       store_option_required store_migration_required run_header_missing
       continuation_model_binding_changed continuation_output_changed continuation_definition_changed
+      definition_unavailable definition_incompatible continuation_adoption_required continuation_adoption_blocked
+      continuation_tools_changed
       continuation_handoff_catalog_changed invalid_continuation_handoff
       continuation_handoff_batch_failed continuation_handoff_control_unconfirmed
       multiple_handoffs handoff_refused

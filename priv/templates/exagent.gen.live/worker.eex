@@ -4,11 +4,18 @@ defmodule <%= @host %>.Agents.ResumeWorker do
   alias <%= @host %>.{Agents, Chat.Conversation}
   alias <%= @repo %>, as: Repo
 
-  def wake_recovered(%{namespace: namespace, kind: :agent, continuation: %{id: id} = reference}) do
+  def for_definition(args, definition, opts \\ []) do
+    queues = Application.get_env(:<%= @app %>, :chat_resume_queues, %{})
+    opts = if queue = queues[definition], do: Keyword.put(opts, :queue, queue), else: opts
+    new(args, opts)
+  end
+
+  def wake_recovered(%{namespace: namespace, kind: :agent, continuation: %{id: id} = reference} = target) do
     if Oban.config().repo == Repo do
       args = %{"conversation" => id, "continuation" => reference, "recovery_namespace" => namespace}
 
-      case Oban.insert(new(args, unique: [period: :infinity, states: :all])) do
+      job = for_definition(args, target[:definition], unique: [period: :infinity, states: :all])
+      case Oban.insert(job) do
         {:ok, _job} -> :ok
         {:error, _} = error -> error
       end
@@ -34,6 +41,10 @@ defmodule <%= @host %>.Agents.ResumeWorker do
       {:error, :busy} -> {:snooze, 5}
       # The registry or the conversation process is not available yet: retry with backoff.
       {:error, reason} = error when reason in [:unavailable, :result_unconfirmed] -> error
+      {:error, {:restore_failed, {:definition_unavailable, _}}} -> {:snooze, 15}
+      {:error, {:definition_unavailable, _}} -> {:snooze, 15}
+      {:error, {:restore_failed, {:definition_incompatible, _} = reason}} -> {:cancel, reason}
+      {:error, %ExAgent.RunError{reason: {:definition_incompatible, _} = reason}} -> {:cancel, reason}
       {:error, {tag, _}} = error when tag in [:start_failed, :restore_failed] -> error
       {:error, reason} -> {:cancel, reason}
     end

@@ -34,6 +34,17 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   design records which control fields a future host content codec must expose.
   [Migration](guides/migration.md#read-doctors-catalogue-and-redirect-checks)
 
+- Candidate `ExAgent.Catalog` resolves exact bindings for approvals,
+  continuation resume and recovery, durable Jobs and workflows. Missing
+  versions can snooze a delivery. Jobs retain a diagnostic for incompatible
+  bindings. The generated chat derives definition versions and retains
+  earlier bindings for pending approvals. `Continuation.adopt/4` authorizes
+  settled chat history for a new definition. `Continuation.census/2` counts
+  references by status across scoped Store headers, and Doctor reports missing
+  or incompatible versions. Custom Recovery decisions now use
+  `Recovery.Policy.new/2` with the version and function.
+  [Migration](guides/migration.md#deploy-versioned-definitions-and-recovery-policies)
+
 - CodeMode binds nested arguments and reports the affected step when a
   program stops. A failed batch exposes confirmed step effects in the host
   run error. Durable Servers reject CodeMode at startup. Doctor's

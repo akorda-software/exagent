@@ -12,15 +12,17 @@ defmodule ExAgent.Continuation.Recovery do
   the host's continuation authorizer and the journal CAS.
 
   Without a custom policy the worker uses
-  `ExAgent.Continuation.Recovery.Policy.default/1`. For custom recovery the
-  host's `:decide` callback receives `t:ExAgent.Continuation.run_details/0`
+  `ExAgent.Continuation.Recovery.Policy.default/1`. For custom recovery use
+  `ExAgent.Continuation.Recovery.Policy.new/2`. Its decision function receives
+  `t:ExAgent.Continuation.run_details/0`
   for a recovered, uncertain run. In multi-namespace mode the details also
   contain `:namespace`. It may return one action per visit:
 
     * `:leave` keeps the run in the recovery inbox.
     * `:cancel` closes a run with only unconfirmed model effects.
     * `{:reconcile_model, effect_id, evidence, opts}` records confirmed
-      evidence. Supply the trusted `:agent` and `:continuation` binding.
+      evidence. Supply the trusted `:agent` and `:continuation` binding or
+      pass the catalogue as `:agent`.
     * `{:retry_effect, effect_id, opts}` authorizes a linked attempt for a
       model or declared read. A model also requires the agent binding,
       `accept_duplicate_risk: true` and a key as documented by
@@ -63,8 +65,7 @@ defmodule ExAgent.Continuation.Recovery do
   rotates one page per namespace and refreshes the list after each rotation.
 
   Supply `Policy.default/1` as `:policy` to configure the built-in defaults.
-  A custom policy uses a versioned reference with string keys as `:policy`
-  and a unary `:decide`.
+  Supply `Policy.new/2` as `:policy` for a custom decision function.
 
   The optional unary `:on_ready` receives a map with `:namespace`, `:kind`,
   `:definition` and the exact `:continuation` reference. It runs after
@@ -118,7 +119,6 @@ defmodule ExAgent.Continuation.Recovery do
           :store,
           :actor,
           :authorize,
-          :decide,
           namespaces: nil,
           on_ready: nil,
           policy: Policy.default(),
@@ -144,19 +144,7 @@ defmodule ExAgent.Continuation.Recovery do
       "nil or a unary function"
     )
 
-    case opts[:policy] do
-      %Policy{} ->
-        Options.check!(
-          not Keyword.has_key?(opts, :decide),
-          @label,
-          :decide,
-          "a unary function only with a custom policy reference"
-        )
-
-      ref ->
-        Options.check!(Record.reference?(ref), @label, :policy, "a recovery policy or reference")
-        Options.check!(is_function(opts[:decide], 1), @label, :decide, "a unary function")
-    end
+    Options.check!(is_struct(opts[:policy], Policy), @label, :policy, "a recovery policy")
 
     Options.check!(opts[:page_size] in 1..100, @label, :page_size, "an integer in 1..100")
 
@@ -403,20 +391,7 @@ defmodule ExAgent.Continuation.Recovery do
 
   defp resolve(run, state) do
     decision =
-      case state.policy do
-        %Policy{} = policy ->
-          Policy.decide(policy, run, state.store.namespace)
-
-        _ ->
-          details = Map.delete(run, :record)
-
-          details =
-            if state.namespaces,
-              do: Map.put(details, :namespace, state.store.namespace),
-              else: details
-
-          state.decide.(details)
-      end
+      Policy.decide(state.policy, run, state.store.namespace, not is_nil(state[:namespaces]))
 
     apply_decision(decision, run, state)
   rescue
@@ -434,7 +409,7 @@ defmodule ExAgent.Continuation.Recovery do
 
   defp apply_decision({:reconcile_model, id, evidence, opts}, run, state) do
     if match?(%{kind: :model}, effect(run, id)) do
-      opts = Options.validate!(opts, @label, @model_options, @model_options)
+      opts = Options.validate!(opts, @label, @model_options, [:agent])
       opts = opts ++ binding(state, run, :reconcile_model, id)
 
       report(
@@ -488,7 +463,7 @@ defmodule ExAgent.Continuation.Recovery do
   defp operation_options(state, run, action, effect_id) do
     {:ok, digest} =
       Record.digest([
-        policy_reference(state.policy),
+        Policy.reference(state.policy),
         state.store.namespace,
         run.id,
         run.record_id,
@@ -499,9 +474,6 @@ defmodule ExAgent.Continuation.Recovery do
 
     [operation_id: "recovery-" <> digest, actor: state.actor, authorize: state.authorize]
   end
-
-  defp policy_reference(%Policy{} = policy), do: Policy.reference(policy)
-  defp policy_reference(ref), do: ref
 
   defp report(operation, {:ok, %{replayed: true}}), do: event(operation, :replayed)
   defp report(operation, {:ok, _}), do: event(operation, :applied)

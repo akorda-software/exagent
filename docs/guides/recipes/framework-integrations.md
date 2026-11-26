@@ -32,8 +32,15 @@ For a single-user local app, `--no-auth` generates a fixed actor. Enabling
 this variant in production requires the host setting
 `config :my_app, :allow_unauthenticated_chat, true`.
 
-The generated code belongs to the application. Review its tool and versioned
-continuation bindings when changing the model or its policy. A lost admission
+The generated code belongs to the application. The chat derives its definition
+reference from the tool contracts, model binding and definition revision.
+Keep the previous factory and binding in `catalog/2` when deploying a change.
+Bump the revision for changes to callable, instruction, policy or codec
+behavior. Preserve the old model and codec when changing provider settings.
+The generated catalogue includes the original fixed version and the first
+derived version. [Deploy with open continuations](../durability-and-approvals.md#deploy-with-open-continuations)
+
+A lost admission
 reply carries the request ID. Keep the original admission key and suppress
 further submissions until its receipt is confirmed.
 
@@ -227,7 +234,7 @@ end
 defp policy_ref, do: %{"id" => "public-reply", "version" => "1"}
 ```
 
-Set `policy: policy_ref()` in `continuation/0` and implement
+Use `policy_ref()` in the binding constructed by `continuation/1` and implement
 `MyApp.PublicReplies.allowed?/1` as a pure check of the final value.
 Bump the policy version when the check or its settings change. Keep the
 original policy and definition available to resume runs that started with
@@ -419,11 +426,19 @@ require evidence or explicit recovery.
 [Queue upgrade](../migration.md#bind-queued-chat-resumes-to-their-approval)
 
 A busy Server snoozes for five seconds if the reference still matches.
-When the registry is
-unavailable or the conversation cannot start or restore, the job returns the
-error and Oban retries it with backoff, up to 20 attempts. Other errors cancel
-the job. An uncertain external effect requires reconciliation before another
-attempt.
+The worker uses the saved definition to choose a queue from the
+`:chat_resume_queues` application setting. Keys are definition references and
+values are configured Oban queues. A replica without that definition snoozes
+without spending the retry allowance. A binding mismatch cancels the
+delivery with `{:definition_incompatible, field}` and leaves the C7 record
+available for diagnosis. Transient registry errors retry with backoff.
+An uncertain external effect requires reconciliation before another attempt.
+
+The generated `Chat.binding/2` derives a version from the model, policy,
+tool schemas and static instructions. When changing a callable or codec,
+advance its definition revision and retain the old factory and binding in
+`Chat.catalog/2`. Deploy both definitions before activating new admissions.
+[Retire a definition](../durability-and-approvals.md#deploy-with-open-continuations)
 
 For standalone runs without a Server, the source checkout includes
 `examples/continuation_integrations/job_dispatch.ex`. Follow the

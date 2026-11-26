@@ -1,6 +1,6 @@
 defmodule ExAgent.Continuation.ModelRecovery do
   @moduledoc false
-  alias ExAgent.{Message, Model, Retention}
+  alias ExAgent.{Continuation, Message, Model, Retention}
   alias ExAgent.Continuation.{Frame, Outcome, Retry, ScopeLedger, Transition}
   alias ExAgent.Message.Usage
   require Model
@@ -90,7 +90,7 @@ defmodule ExAgent.Continuation.ModelRecovery do
   defp completed(finish) when Model.complete_finish?(finish), do: :ok
   defp completed(finish), do: {:error, {:incomplete_response, Model.normalize_finish(finish)}}
 
-  def validate(%{"record_version" => 2} = record, payload, opts) do
+  def validate(%{"record_version" => 2} = record, payload, opts, store) do
     cond do
       record["record_id"] !== opts[:record_id] ->
         {:error, :record_mismatch}
@@ -106,23 +106,25 @@ defmodule ExAgent.Continuation.ModelRecovery do
       true ->
         run = record["execution"]["effects"][payload["effect_id"]]["intent"]["payload"]["run_id"]
 
-        with {:ok, candidate} <-
+        with {:ok, agent, config} <-
+               Continuation.effect_binding(record, payload["effect_id"], opts, store),
+             {:ok, candidate} <-
                Transition.reconcile_workflow_model(
                  record,
                  payload,
                  System.system_time(:millisecond)
                ) do
           ExAgent.Run.Restore.validate_workflow_model_reconciliation(
-            opts[:agent],
+            agent,
             candidate,
-            opts[:continuation],
+            config,
             run
           )
         end
     end
   end
 
-  def validate(record, payload, opts) do
+  def validate(record, payload, opts, store) do
     effect_id = payload["effect_id"]
     run_id = record["execution"]["effects"][effect_id]["intent"]["payload"]["run_id"]
 
@@ -139,7 +141,8 @@ defmodule ExAgent.Continuation.ModelRecovery do
         do: candidate,
         else: Frame.child_record(candidate, run_id)
 
-    ExAgent.validate_model_reconciliation(opts[:agent], target, opts[:continuation])
+    with {:ok, agent, config} <- Continuation.effect_binding(record, effect_id, opts, store),
+         do: ExAgent.validate_model_reconciliation(agent, target, config)
   rescue
     _ -> {:error, :invalid_model_reconciliation}
   end

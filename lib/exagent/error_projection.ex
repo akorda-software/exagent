@@ -57,6 +57,10 @@ defmodule ExAgent.ErrorProjection do
   def diagnostic({:rate_limiter_migration_required, 1}),
     do: %{type: "rate_limiter_migration_required", version: 1}
 
+  def diagnostic({:definition_incompatible, field})
+      when field in [:kind, :definition, :policy, :model_ref, :handoff_policies, :tools, :output],
+      do: %{type: "definition_incompatible", field: Atom.to_string(field)}
+
   def diagnostic(%ExAgent.RequestError{} = error) do
     %{
       type: "request_error",
