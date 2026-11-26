@@ -46,14 +46,19 @@ defmodule ExAgent.Judge do
   Each review is a separate run whose usage is not added to the agent's run,
   and it counts toward the reviewed tool's timeout (see `approver/1`).
 
+  Both constructors also accept `classifier: classifier`. The classifier's
+  instructions and choice descriptions define the review policy. Declare
+  `"allow"` and `"deny"`, with an optional `"ask"` for abstention.
+  Use `ExAgent.Judge.Approval` to submit a decision for a persisted request.
+
   The reviewer is a model: it can be wrong or manipulated by content it reviews.
   Keep hard limits in `ExAgent.Permissions` and in the tools themselves.
   Telemetry: `[:exagent, :judge, :verdict]` with metadata `%{kind, verdict}`
   (`kind` is `:output` or `:approval`).
   """
 
-  alias ExAgent.ExecutionScope
-  alias ExAgent.Message.Transcript
+  alias ExAgent.{CallTimeout, Classifier, ExecutionScope, Fixture, Options, Verdict}
+  alias ExAgent.Message.{Transcript, Usage}
   alias ExAgent.Tool.OutputLimit
 
   @max_approval_args_bytes 8_192
@@ -94,36 +99,40 @@ defmodule ExAgent.Judge do
   run's fixture; a replay miss or a `:live_model_denied` review fails with
   `{:judge_failed, {:model_request_failed, %ExAgent.RequestError{provider: :fixture}}}`
   even with `on_error: :accept`.
+
+  With `:classifier`, omit `:model`, `:model_settings` and `:criteria`. The
+  classifier receives a JSON object with `"conversation"` and `"answer"`.
+  An abstention requests another answer using the ordinary retry budget.
+  The review consumes one admitted request with qualified usage. Classifier
+  validation needs a live execution scope and rejects C7 and chat cassettes
+  even with `on_error: :accept`.
   Unknown or duplicate options raise `ArgumentError` when the validator is built.
   """
   @spec output_validator(keyword()) :: ExAgent.output_validator()
   def output_validator(opts) do
     label = "Judge.output_validator"
-    keys = [:model, :criteria, :model_settings, :max_transcript_bytes, :on_error]
-    ExAgent.Options.validate!(opts, label, keys, [:model, :criteria])
+    keys = [:classifier, :model, :criteria, :model_settings, :max_transcript_bytes, :on_error]
+    Options.validate!(opts, label, keys)
 
-    {model, settings, criteria} = reviewer_options!(opts, :criteria, label)
     max_bytes = Keyword.get(opts, :max_transcript_bytes, 24_000)
     on_error = Keyword.get(opts, :on_error, :accept)
     bytes? = is_integer(max_bytes) and max_bytes >= 1_024
-    ExAgent.Options.check!(bytes?, label, :max_transcript_bytes, "an integer of at least 1024")
-    ExAgent.Options.check!(on_error in [:accept, :fail], label, :on_error, ":accept or :fail")
-
-    reviewer = reviewer(model, settings, @output_instructions)
+    Options.check!(bytes?, label, :max_transcript_bytes, "an integer of at least 1024")
+    Options.check!(on_error in [:accept, :fail], label, :on_error, ":accept or :fail")
+    reviewer = review_source!(opts, :criteria, @output_instructions, label)
 
     fn output, ctx ->
-      prompt =
-        "Criteria:\n#{criteria}\n\nConversation (may be shortened):\n<conversation>\n" <>
-          Transcript.render(ctx.messages || [], max_bytes) <>
-          "\n</conversation>\n\nFinal answer to review:\n<answer>\n" <>
-          shorten(Transcript.text(output), max_bytes) <> "\n</answer>"
+      input = %{
+        "conversation" => Transcript.render(ctx.messages || [], max_bytes),
+        "answer" => shorten(Transcript.text(output), max_bytes)
+      }
 
-      case verdict(ctx, reviewer, prompt, ~w(PASS FAIL)) do
-        {:ok, "PASS", _reason} ->
+      case output_verdict(reviewer, input, ctx) do
+        {:ok, :allow, _reason} ->
           telemetry(:output, :pass)
           :ok
 
-        {:ok, "FAIL", reason} ->
+        {:ok, action, reason} when action in [:deny, :ask] ->
           telemetry(:output, :fail)
 
           {:retry,
@@ -143,6 +152,24 @@ defmodule ExAgent.Judge do
     end
   end
 
+  defp output_verdict({:classifier, classifier}, input, ctx) do
+    case Classifier.classify_guard(classifier, input, ctx.execution_scope) do
+      {:ok, %Classifier.Result{label: label}} -> {:ok, Verdict.from_review_label(label), ""}
+      {:error, %Classifier.Error{reason: reason}} -> {:error, reason}
+    end
+  end
+
+  defp output_verdict({:judge, reviewer, criteria}, input, ctx) do
+    prompt =
+      "Criteria:\n#{criteria}\n\nConversation (may be shortened):\n<conversation>\n" <>
+        input["conversation"] <>
+        "\n</conversation>\n\nFinal answer to review:\n<answer>\n" <>
+        input["answer"] <> "\n</answer>"
+
+    with {:ok, word, reason} <- verdict(ctx, reviewer, prompt, ~w(PASS FAIL)),
+         do: {:ok, Verdict.from_review_label(word), reason}
+  end
+
   @doc """
   An `:approve` callback for `ExAgent.run/3` that asks `:model` whether a tool
   call follows `:policy`.
@@ -153,6 +180,9 @@ defmodule ExAgent.Judge do
   `fn tool_call -> :approve | :deny end` used for ASK verdicts and reviewer
   failures (default: deny); `:timeout`, the reviewer's deadline in milliseconds
   (default `20_000`), after which the call is escalated.
+  With `:classifier`, omit `:model`, `:model_settings` and `:policy`. The
+  classifier receives a JSON object with `"tool_name"` and `"args"`.
+  Classifier approval cannot run inside a chat cassette.
   Unknown or duplicate options raise `ArgumentError` when the callback is built.
 
   The reviewer receives the complete JSON object, up to 8,192 encoded bytes.
@@ -174,30 +204,24 @@ defmodule ExAgent.Judge do
   @spec approver(keyword()) :: (ExAgent.Message.Part.ToolCall.t() -> :approve | :deny)
   def approver(opts) do
     label = "Judge.approver"
-    keys = [:model, :policy, :model_settings, :escalate, :timeout]
-    ExAgent.Options.validate!(opts, label, keys, [:model, :policy])
+    Options.validate!(opts, label, [:escalate | approval_option_keys()])
 
-    {model, settings, policy} = reviewer_options!(opts, :policy, label)
     escalate = Keyword.get(opts, :escalate)
-    timeout = Keyword.get(opts, :timeout, 20_000)
-    timeout? = is_integer(timeout) and timeout > 0
-    ExAgent.Options.check!(timeout?, label, :timeout, "a positive integer")
     escalate? = is_nil(escalate) or is_function(escalate, 1)
-    ExAgent.Options.check!(escalate?, label, :escalate, "a function of arity 1")
-
-    reviewer = reviewer(model, settings, @approval_instructions)
+    Options.check!(escalate?, label, :escalate, "a function of arity 1")
+    reviewer = approval_reviewer!(opts, label)
 
     fn call ->
-      case approval_verdict(call, reviewer, policy, timeout) do
-        {:ok, "ALLOW", _} ->
+      case review_call(reviewer, call) do
+        {:ok, %{action: :allow}} ->
           telemetry(:approval, :allow)
           :approve
 
-        {:ok, "DENY", _} ->
+        {:ok, %{action: :deny}} ->
           telemetry(:approval, :deny)
           :deny
 
-        {:ok, "ASK", _} ->
+        {:ok, %{action: :ask}} ->
           telemetry(:approval, :ask)
           escalate(escalate, call)
 
@@ -214,20 +238,90 @@ defmodule ExAgent.Judge do
     end
   end
 
-  defp approval_verdict(call, reviewer, policy, timeout) do
+  @doc false
+  def approval_option_keys, do: [:classifier, :model, :policy, :model_settings, :timeout]
+
+  @doc false
+  def approval_reviewer!(opts, label) do
+    timeout = Keyword.get(opts, :timeout, 20_000)
+    Options.check!(is_integer(timeout) and timeout > 0, label, :timeout, "a positive integer")
+    {review_source!(opts, :policy, @approval_instructions, label), timeout}
+  end
+
+  @doc false
+  def review_call({source, timeout}, call, deadline \\ :infinity) do
     with {:ok, args} <- approval_args(call),
          {:ok, json} <- Jason.encode(args),
          true <- byte_size(json) <= @max_approval_args_bytes do
-      prompt =
-        "Policy:\n#{policy}\n\nTool call:\nname: #{call.tool_name}\narguments:\n" <>
-          "<arguments>\n#{json}\n</arguments>"
-
-      deadline = System.monotonic_time(:millisecond) + timeout
-      verdict(nil, reviewer, prompt, ~w(ALLOW DENY ASK), deadline: deadline)
+      approval_verdict(
+        source,
+        call.tool_name,
+        args,
+        json,
+        min(deadline, CallTimeout.deadline(timeout))
+      )
     else
       _ -> {:error, :unreviewable_arguments}
     end
   end
+
+  defp approval_verdict({:classifier, classifier}, name, args, _json, deadline) do
+    cond do
+      Fixture.inherit([])[:fixture] ->
+        {:error,
+         {:model_request_failed,
+          %ExAgent.RequestError{provider: :fixture, reason: :cassette_unsupported}}}
+
+      CallTimeout.remaining(deadline) == 0 ->
+        {:error, :deadline_exceeded}
+
+      true ->
+        classifier = %{
+          classifier
+          | timeout: min(classifier.timeout, CallTimeout.remaining(deadline))
+        }
+
+        case Classifier.classify(classifier, %{"tool_name" => name, "args" => args}) do
+          {:ok, result} ->
+            {:ok,
+             %{
+               kind: :classifier,
+               action: Verdict.from_review_label(result.label),
+               label: result.label,
+               confidence: result.confidence,
+               usage: result.usage
+             }}
+
+          {:error, %Classifier.Error{reason: reason}} ->
+            {:error, reason}
+        end
+    end
+  end
+
+  defp approval_verdict({:judge, reviewer, policy}, name, _args, json, deadline) do
+    prompt =
+      "Policy:\n#{policy}\n\nTool call:\nname: #{name}\narguments:\n" <>
+        "<arguments>\n#{json}\n</arguments>"
+
+    {verdict, runs} = review(nil, reviewer, prompt, ~w(ALLOW DENY ASK), deadline: deadline)
+
+    with {:ok, word, _reason} <- verdict do
+      action = Verdict.from_review_label(word)
+
+      {:ok,
+       %{
+         kind: :judge,
+         action: action,
+         label: Atom.to_string(action),
+         confidence: nil,
+         usage: runs |> Enum.map(&run_usage/1) |> Usage.sum()
+       }}
+    end
+  end
+
+  defp run_usage(%ExAgent.Result{usage: usage}), do: usage
+  defp run_usage(%ExAgent.RunError{partial: %{usage: usage}}), do: usage
+  defp run_usage(%ExAgent.RunError{}), do: nil
 
   defp approval_args(call) do
     case ExAgent.Message.Part.ToolCall.args_as_map(call) do
@@ -354,6 +448,9 @@ defmodule ExAgent.Judge do
               :execution_scope_closed,
               :cancelled,
               :continuation_child_descriptor_required,
+              :classifier_continuation,
+              :execution_scope_required,
+              :cassette_unsupported,
               :cost_estimator_required,
               :cost_unknown,
               :invalid_cost_estimate
@@ -378,6 +475,35 @@ defmodule ExAgent.Judge do
 
   defp reviewer(model, settings, instructions),
     do: ExAgent.new(model: model, instructions: instructions, model_settings: settings)
+
+  defp review_source!(opts, key, instructions, caller) do
+    if Keyword.has_key?(opts, :classifier) do
+      classifier = opts[:classifier]
+      Options.check!(is_struct(classifier, Classifier), caller, :classifier, "a Classifier")
+
+      Options.check!(
+        not Enum.any?([:model, :model_settings, key], &Keyword.has_key?(opts, &1)),
+        caller,
+        :classifier,
+        "a classifier as the sole review policy"
+      )
+
+      Options.check!(
+        is_map(classifier.labels) and
+          Enum.sort(Map.keys(classifier.labels)) in [~w(allow deny), ~w(allow ask deny)],
+        caller,
+        :classifier,
+        "a classifier with allow and deny labels and an optional ask label"
+      )
+
+      {:classifier, classifier}
+    else
+      keys = [:model, key, :model_settings]
+      Options.validate!(Keyword.take(opts, keys), caller, keys, [:model, key])
+      {model, settings, criteria} = reviewer_options!(opts, key, caller)
+      {:judge, reviewer(model, settings, instructions), criteria}
+    end
+  end
 
   defp escalate(nil, _call), do: :deny
 

@@ -704,6 +704,13 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   de tool. La admisión rechaza guards clasificadores inline. Un efecto
   incierto requiere conciliación.
 
+- `Verdict` usa `:allow`, `:deny` y `:ask`. Las etiquetas del clasificador
+  se interpretan según la política del consumidor. El guard conserva su
+  tripwire y Eval su score. Judge conserva las opciones de revisor de texto
+  y admite `classifier:` con las etiquetas `"allow"`, `"deny"` y `"ask"`
+  opcional. El validador clasificador ocupa una petición del árbol vivo.
+  `Judge.Approval` decide sobre la bandeja C7 desde el host.
+
 - Una sola proyección del retorno guardado oculta el valor antes del veredicto
   de tool y tras un veto o un veredicto sin confirmar. Mantiene identidad, estado
   y uso disponible en parciales, eventos y trazas. `content_withheld` distingue
@@ -766,6 +773,13 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 - Un juez o un asesor puede equivocarse o ser manipulado: los límites duros pertenecen a Permissions y a las tools.
 
 ## 6. Capa de modelos
+
+`UsageLimits.WrapUp` consulta el saldo de peticiones y tools, las medidas de
+uso y coste y el plazo efectivos. Si un margen configurado se cruza,
+proyecta una instrucción al final y quita las tools de función. El cierre
+conserva la tool de salida estructurada. La petición y la salida pasan
+sus comprobaciones habituales. Un reintento de salida agota el cierre.
+Telemetry indica la causa y la respuesta retenida la conserva.
 
 `mix exagent.doctor` usa la resolución del adapter y las capacidades del catálogo
 local. El perfil describe la admisión. La observación del sobre R1.2 en un endpoint
@@ -1823,6 +1837,11 @@ códecs y autorización; el registro solo contiene datos y evidencia.
   C7 reconstruye `call_ref` desde el intent o el vínculo del ID persistido con
   la petición. Si falta ese vínculo, proyecta la referencia heredada `call_…`.
 - `Continuation.Approval` y `Continuation.Deferral` (internos): binding y decisión v1 de una aprobación; llamadas diferidas abiertas o sin confirmar de un Frame3.
+- `Judge.Approval` revisa los argumentos de la solicitud pendiente con
+  autoridad del host. El CAS v1 liga el actor del revisor, versión, etiqueta
+  y confianza al contenido de la solicitud. Un acuse perdido se recupera
+  con el mismo comando. La inferencia es externa al run pausado y una
+  inferencia incierta queda en la bandeja para resolución explícita.
 - `Continuation.Record` (interno, `@moduledoc false`): envelope, validación, límites, JSON canónico v1 y digest.
 - `Continuation.Transition` (interno): reductor cerrado con recibos e idempotencia por `operation_id`.
 - `Continuation.Writer` (interno): writer efímero por run, enlazado a la raíz. Serializa las transiciones y exige el recibo nuevo del intent antes del efecto.
@@ -3230,6 +3249,47 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** [OpenAI Responses #1303](https://github.com/agentjido/req_llm/pull/1303)
   y [Bedrock batch #1301](https://github.com/agentjido/req_llm/pull/1301)
   documentan dos formas de referencia y de recuperar el estado.
+
+### 2026-11-26 — Veredicto común y revisión automática C7 (ola 27, propuesta 8)
+
+- **Problema.** Judge, los guards de clasificador y Eval convertían juicios
+  binarios de forma independiente. El aprobador vivo de Judge no escribe
+  una decisión C7.
+- **Decisión.** `Verdict` comparte las acciones. Las APIs conservan sus
+  formas de respuesta. Judge interpreta el `Classifier.Result` con
+  etiquetas de política. `Judge.Approval` liga una revisión autorizada a una
+  solicitud persistida y usa el CAS de decisión existente. El identificador
+  versionado del actor lleva la evidencia acotada.
+- **Alternativas.** Un callback inline necesita un intent duradero para
+  la inferencia y otro modo de reanudar. La bandeja existente permite al
+  host autorizar la revisión y entregar la decisión después de confirmar
+  su resultado.
+- **Impacto y migración.** Opciones aditivas. Los actores manuales y los
+  formatos C7 anteriores conservan su semántica. El host autoriza
+  `:review` y la acción final. El coste de inferencia queda fuera del run
+  pausado. Un caso incierto requiere resolución explícita.
+  [Migración](../guides/migration.md#review-answers-and-persisted-approvals-with-a-classifier)
+- **Evidencia.** Pruebas offline de presupuestos del validador, rechazo de
+  bindings falsos, abstención, autorización, aprobación, denegación y
+  reenvío del CAS tras perder su acuse.
+
+### 2026-11-26 — Cierre al acercarse a un límite (ola 27, propuesta 10)
+
+- **Problema.** Un run que usaba todas sus peticiones para ejecutar tools
+  terminaba en un error aunque le quedara trabajo aprovechable.
+- **Decisión.** Una capability opt-in mira los límites y medidas de cada
+  ancestro antes de enviar una petición. Cuando cruza un margen consume
+  ese paso para solicitar la salida. Quita las tools de función y proyecta
+  un aviso al final. El diario C7 raíz acredita esa proyección.
+- **Alternativas.** Sumar una petición tras el corte rompería los
+  límites. Reservar una ayuda al acercarse al margen usa la admisión
+  existente y deja el límite duro como autoridad.
+- **Impacto y migración.** API candidata. Las policies requieren margen
+  suficiente para el cierre. Composition y Flow durables rechazan la
+  proyección con el guard vigente.
+  [Migración](../guides/migration.md#close-before-a-run-limit)
+- **Evidencia.** Modelos de prueba en sync, stream y C7. La conciliación de un
+  cierre que no produce una salida válida impide una petición adicional.
 
 ### 2026-11-26 — Cualificación G3 de multimedia (ola 26)
 

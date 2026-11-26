@@ -40,6 +40,19 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - `bin/check-req-llm-main` records the upstream revision, checks the R1.2
   envelope and runs the offline suite against ReqLLM `main` in a temporary copy.
 
+- `Judge.approver/1` and `Judge.output_validator/1` accept a decision classifier.
+  `Verdict` projects allow, deny and ask into existing guardrail and Eval
+  contracts. `Judge.Approval` certifies a decisive review in the C7 approval
+  inbox with its reviewer identity, policy version, verdict and confidence.
+  Resume consumes the stored decision.
+  [Migration](guides/migration.md#review-answers-and-persisted-approvals-with-a-classifier)
+
+- `UsageLimits.WrapUp` adds a closing request near a configured run limit.
+  It appends an instruction, removes function tools and reports the trigger
+  in telemetry and the retained closing response. Ordinary admission and C7
+  recovery rules apply.
+  [Migration](guides/migration.md#close-before-a-run-limit)
+
 - `Guardrail.stream/3` reviews provisional answer and commentary in byte- and
   time-bounded windows. A veto stops model consumption and withholds the
   rejected window from events, partial responses, OTel content and cassettes.

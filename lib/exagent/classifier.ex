@@ -172,8 +172,8 @@ defmodule ExAgent.Classifier do
         fixture_error()
       else
         with {:ok, input} <- Guard.project(input, outcome),
-             {:ok, %Result{label: label, usage: usage}} <- classify(classifier, input) do
-          {label in pass, nil, usage}
+             {:ok, %Result{usage: usage} = result} <- classify(classifier, input) do
+          {result |> ExAgent.Verdict.classified(pass) |> ExAgent.Verdict.score(), nil, usage}
         else
           {:error, %Error{reason: reason, usage: usage}} ->
             grade_error(reason, usage)

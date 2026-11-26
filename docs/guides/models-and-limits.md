@@ -1754,6 +1754,42 @@ Check coverage for each dimension before treating a token count as measured.
 The subtotal covers the priced portion. The total stays `nil` when some
 cost is unknown.
 
+## Close before a run limit
+
+`UsageLimits.WrapUp` uses the next admissible model step for a final
+answer when the run is near a configured request, token, tool-call, cost or
+time limit. Put it at the end of the capability list. The closing request
+appends a host instruction and offers no function tools. A structured answer
+can still use its output tool.
+
+```elixir
+alias ExAgent.{UsageLimits, Models.Test}
+alias ExAgent.UsageLimits.WrapUp
+
+agent =
+  ExAgent.new(
+    model: %Test{label: "Here is what I found."},
+    usage_limits: %UsageLimits{request_limit: 1},
+    capabilities: [WrapUp.new(remaining_requests: 1)]
+  )
+
+{:ok, result} = ExAgent.run(agent, "Summarize what you know.")
+:request_limit = WrapUp.reason(result)
+```
+
+Set a margin to `nil` to ignore that dimension. Use
+`:remaining_tokens`, `:remaining_tool_calls`, `:remaining_budget_cents`
+and `:remaining_ms` to tune the trigger. A known subtotal can trigger
+closure early. Another request may cross a retrospective limit before
+wrap-up has a chance to run. The closing step still needs to pass admission
+and output validation. Transport retries, fallback and context-overflow
+recovery follow the run's configured policies within the closing step.
+
+The `[:exagent, :usage_limits, :wrap_up]` event counts selections and includes
+`:run_id` and `:reason`. Standalone continuations record the outgoing
+projection in the model intent. A durable Composition or Flow rejects the
+closing projection before dispatch.
+
 ## Finish at the step limit
 
 The default `on_max_steps: :error` gives the last step its regular tool

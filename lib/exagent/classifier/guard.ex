@@ -2,7 +2,7 @@ defmodule ExAgent.Classifier.Guard do
   @moduledoc false
   use ExAgent.Capability
 
-  alias ExAgent.Classifier
+  alias ExAgent.{Classifier, Verdict}
   alias ExAgent.Classifier.{Error, Result}
   alias ExAgent.Guardrail
 
@@ -26,8 +26,11 @@ defmodule ExAgent.Classifier.Guard do
   def check(%__MODULE__{} = guard, value, scope) do
     with {:ok, input} <- project(guard.input, value) do
       case Classifier.classify_guard(guard.classifier, input, scope) do
-        {:ok, %Result{label: label}} -> if label in guard.allow, do: :ok, else: {:tripwire, nil}
-        {:error, %Error{reason: reason}} -> {:error, reason}
+        {:ok, %Result{} = result} ->
+          result |> Verdict.classified(guard.allow) |> Verdict.guardrail()
+
+        {:error, %Error{reason: reason}} ->
+          {:error, reason}
       end
     end
   end

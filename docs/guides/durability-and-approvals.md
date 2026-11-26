@@ -549,6 +549,41 @@ lifetime returns `{:error, :record_mismatch}` and an item already decided
 `{:error, :expired}`, and one on a run that is no longer pending
 `{:error, :invalid_transition}`.
 
+### Automate a persisted approval
+
+A host worker can review a pending `ApprovalRequest` using
+`ExAgent.Judge.Approval`. The same classifier can construct a live callback
+with `ExAgent.Judge.approver(classifier: classifier)` or a live output
+validator with `ExAgent.Judge.output_validator(classifier: classifier)`.
+Use `"allow"` and `"deny"` labels and optionally `"ask"` for abstention.
+
+```elixir
+alias ExAgent.Judge.Approval
+
+authority = [actor: reviewer, authorize: &MyApp.Approvals.authorize/3]
+
+with {:ok, review} <-
+       Approval.review(store, request, authority ++ [classifier: classifier, version: "2"]),
+     {:ok, reply} <- Approval.commit(store, review, authority) do
+  reply.continuation
+end
+```
+
+The authorizer handles `:review` before inference and `:approve` or
+`:deny` at the decision CAS. Return the same reviewer ID both times.
+The reviewer sees the stored tool name and arguments. It uses a separate
+usage budget for inference. `Approval.usage/1` exposes the qualified review
+usage. Text judges take `:model` and `:policy` in place of `:classifier`.
+
+Keep the request and review server-side. If acknowledgement of the commit
+is lost, retry `commit/3` with the same review or check the Store with
+`evidence/2`. A review error or abstention leaves the request available
+for a host decision. Resolve an unconfirmed inference explicitly before
+starting another review. Run at most one reviewer per pending item.
+The ordinary resume path uses the confirmed approval and its original
+arguments, or returns the fixed denial message. Reviewer explanations
+stay outside the journal.
+
 ### Defer a tool call
 
 Set `requires_deferral: true` on a tool whose callback needs an inbox for

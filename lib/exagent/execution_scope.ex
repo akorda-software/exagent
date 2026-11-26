@@ -248,6 +248,9 @@ defmodule ExAgent.ExecutionScope do
   def snapshot(scope), do: call(scope.pid, {:snapshot, scope.token})
 
   @doc false
+  def wrap_up_reason(scope, margins), do: call(scope.pid, {:wrap_up_reason, scope.token, margins})
+
+  @doc false
   def export_tree(scope), do: call(scope.pid, {:export_tree, scope.token})
 
   @doc false
@@ -857,6 +860,24 @@ defmodule ExAgent.ExecutionScope do
     else
       {:reply, {:error, :invalid_execution_scope}, state}
     end
+  end
+
+  def handle_call({:wrap_up_reason, token, margins}, _, state) do
+    reply =
+      with {:ok, node} <- active_node(state, token) do
+        reason =
+          Enum.find_value(node.ancestors, fn token ->
+            total = totals(state, token)
+
+            Enum.find_value(limit_policies(state.nodes[token]), fn limits ->
+              ExAgent.UsageLimits.WrapUp.near_limit(limits, total, margins)
+            end)
+          end)
+
+        {:ok, reason}
+      end
+
+    {:reply, reply, state}
   end
 
   def handle_call({:export_tree, token}, _, state) do

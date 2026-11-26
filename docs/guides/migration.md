@@ -34,6 +34,29 @@ calls that need C7 accounting and effect receipts. Keep the classifier
 policy and adapter identity bound to that definition while runs are open.
 [Decision classifiers](models-and-limits.md#classify-with-a-decision-model)
 
+### Review answers and persisted approvals with a classifier
+
+Existing Judge constructors still accept `:model` and their text policy.
+To switch to a decision model, put the policy in the classifier's instructions
+and its `"allow"`, `"deny"` and optional `"ask"` label descriptions. Pass
+`classifier: classifier` as the review source. The output validator uses
+the live scope's request budget and usage ledger.
+
+For a C7 approval, have a trusted host worker read the pending request, then
+call `Judge.Approval.review/3` and `commit/3`. Authorize the new `:review`
+operation for the reviewer actor and keep the review for an acknowledgement
+retry. The Store uses the existing decision schema. Give the reviewer policy
+a new version when its configuration changes.
+[Automatic review](durability-and-approvals.md#automate-a-persisted-approval)
+
+### Close before a run limit
+
+Add `UsageLimits.WrapUp.new/1` at the end of the capability list. Keep the
+hard `UsageLimits` and deadline. Choose headroom for the smallest complete
+answer the application can use. Read `UsageLimits.WrapUp.reason/1` on a
+closing result or subscribe to its telemetry event.
+[Closing request](models-and-limits.md#close-before-a-run-limit)
+
 ### Set tool heap thresholds and adopt code mode
 
 Set `max_heap_bytes` on tools whose task heap needs its own threshold.
