@@ -273,8 +273,11 @@ the scheduled wait in `delay_ms`.
 Guardrail trips count by stage and structured previews count by output mode.
 Compaction sums `estimated_tokens_saved` by status. Rate limiter waits,
 refusals and cooldowns count and summarize `wait_ms` by the configured quota
-key, which can name a configured provider or provider/model pair. No other
-definition tags model names, and none tags content, agent names or run IDs.
+key, which can name a configured provider or provider/model pair.
+`[:exagent, :rate_limiter, :settlement_retry]` counts shared settlement
+retries and summarizes their backoff in `delay_ms` by quota key.
+No other definition tags model names, and none tags content, agent names
+or run IDs.
 
 ## OpenTelemetry spans
 

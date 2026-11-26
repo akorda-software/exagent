@@ -1,7 +1,7 @@
 defmodule ExAgent.SandboxTest do
   use ExUnit.Case, async: true
 
-  alias ExAgent.{Continuation, Event, Jobs, Message, Permissions, Sandbox, Store, Tool}
+  alias ExAgent.{Continuation, Event, Jobs, Message, Permissions, Run, Sandbox, Store, Tool}
   alias ExAgent.Continuation.ToolEvidence
   alias ExAgent.Coordination.{Composition, Flow}
   alias ExAgent.Message.Part
@@ -371,7 +371,7 @@ defmodule ExAgent.SandboxTest do
 
   @tag :postgres
   test "C7 confirms sandbox query failures with PostgreSQL" do
-    scope = "sandbox-queries-#{System.unique_integer([:positive])}"
+    scope = Run.new_id("sandbox-queries")
     store = Store.scoped({Store.Postgres, ExAgent.TestRepo}, scope)
     assert_confirmed_queries(%{continuation(store) | durability: :durable})
   end

@@ -9,7 +9,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
 
   alias ExAgent.Observability.{OpenTelemetry, BoundedProcessor}
   alias ExAgent.Coordination.{Composition, Flow}
-  alias ExAgent.{Server, Session, Store, Tool, RunError}
+  alias ExAgent.{Run, RunError, Server, Session, Store, Tool}
   alias ExAgent.Test.ContinuationTraceFixture, as: TraceFixture
   alias ExAgent.Models.Test, as: TestModel
   alias ExAgent.Message.{Response, Usage, Part}
@@ -139,7 +139,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     test "PostgreSQL persists the pause link and consumes it on claim (segments=#{segments})", %{
       tracer: tracer
     } do
-      namespace = "c7-trace-#{System.unique_integer([:positive])}"
+      namespace = Run.new_id("c7-trace")
       repo = ExAgent.TestRepo
 
       descriptor =

@@ -95,15 +95,17 @@ Handoff.new(
 The grant defaults to false. It covers portable `file` parts with an
 `audio/` MIME type on the latest turn input. Each hop needs its own grant
 and can forward only clips it received. Earlier turns and tool returns
-provide no audio attachments. The text view renders audio as
-`[audio attachment]` and omits filenames. Selected parts carry their
-Base64 bytes and MIME, with the filename removed.
+provide no audio attachments. The text view renders audio inputs as
+`[audio attachment]`. Shared audio parts carry their Base64 bytes and
+MIME and omit their filenames. The text view can show the names of other
+files as `[file filename]`.
 
-Attachments spend at most half the effective view budget, measured as
-encoded ExAgent terms. Images use that budget first. Audio clips use the
-remainder in input order. An oversized clip is skipped and a later one can
-still fit. The destination's `:max_history_bytes` and the run's payload
-and remaining history limits bound the view.
+The sum of the selected attachments' encoded sizes can use at most half
+the effective view budget. Each attachment is sized as an ExAgent term.
+Images use that budget first. Audio clips use the remainder in input
+order. An oversized clip is skipped and a later one can still fit. The
+destination's `:max_history_bytes` and the run's payload and remaining
+history limits bound the view.
 
 The final request is checked after request hooks. If it carries audio and
 the effective model lacks `supports_audio_input`, the run returns
@@ -476,6 +478,12 @@ receives the failed outcome with a nil output and the portable error.
 `:fail_fast` stops admitting branches and reports the veto as
 `{:output_validation_failed, reason}` in the live run. The same policies
 apply to the selected branch of a router.
+
+If a validator returns `{:error, reason}` and any validator in the chain
+lacks the pure declaration, the live error includes
+`hint: :flow_output_veto_requires_pure_validators`. Its message explains
+how to declare a deterministic, side-effect-free chain. The uncertified
+failure stops the workflow with its claim held, including with `:collect`.
 
 Inspect `step.error["details"]["reason"]` for `"output_validation_failed"`.
 `"validator_reason"` carries a short atom reason as a string when it

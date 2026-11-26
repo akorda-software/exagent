@@ -7,6 +7,7 @@ defmodule ExAgent.ContinuationGuardrailTest do
     Handoff,
     Message,
     Permissions,
+    Run,
     RunError,
     Server,
     Store,
@@ -851,7 +852,7 @@ defmodule ExAgent.ContinuationGuardrailTest do
     test "PostgreSQL restores guarded destinations and accepted rows (segments=#{segments})", %{
       config: c
     } do
-      namespace = "c7-destination-#{System.unique_integer([:positive])}"
+      namespace = Run.new_id("c7-destination")
       repo = ExAgent.TestRepo
 
       descriptor =
@@ -884,7 +885,7 @@ defmodule ExAgent.ContinuationGuardrailTest do
   @tag :postgres
   test "PostgreSQL restores withheld effects and accepted chat rows across C7 turns", %{config: c} do
     parent = self()
-    namespace = "c7-guardrails-pg-#{System.unique_integer([:positive])}"
+    namespace = Run.new_id("c7-guardrails-pg")
     store = Store.scoped({Store.Postgres, ExAgent.TestRepo}, namespace)
     c = %{c | store: store, durability: :durable}
     guard = Guardrail.tool_output("receipt", fn _ -> {:tripwire, "private"} end)

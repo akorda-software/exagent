@@ -680,7 +680,12 @@ defmodule ExAgent.Coordination.Flow do
     confirmed = if writer, do: Writer.confirmed_record(writer), else: record
     record = if is_map(confirmed), do: confirmed, else: record
     pending = if writer, do: Writer.pending(writer), else: claim_pending
-    reason = if is_struct(reason, RunError), do: reason.reason, else: reason
+
+    {reason, hint} =
+      case reason do
+        %RunError{reason: cause, hint: hint} -> {cause, hint}
+        cause -> {cause, nil}
+      end
 
     partial = project(d, record, config, pending)
 
@@ -704,7 +709,7 @@ defmodule ExAgent.Coordination.Flow do
         do: ExAgent.Coordination.Result.partial_usage(partial),
         else: partial
 
-    {:error, %RunError{reason: Retention.reason(reason), partial: partial}}
+    {:error, %RunError{reason: Retention.reason(reason), partial: partial, hint: hint}}
   end
 
   defp new_id, do: "run_" <> Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)

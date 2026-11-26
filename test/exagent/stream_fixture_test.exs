@@ -2,7 +2,7 @@ defmodule ExAgent.StreamFixtureTest do
   use ExUnit.Case, async: true
 
   alias ExAgent.{Continuation, Eval, Fixture, Message, Model, ModelRequestParameters, Models.Test}
-  alias ExAgent.{Output, RequestError, Store, Tool}
+  alias ExAgent.{Output, RequestError, Run, Store, Tool}
   alias ExAgent.Message.{Part, Response, Usage}
   alias ExAgent.Test.DocumentationSnippet
 
@@ -508,7 +508,7 @@ defmodule ExAgent.StreamFixtureTest do
 
   defp c7_config(backend, case_name) do
     store = if backend == :ets, do: :ets, else: {Store.Postgres, ExAgent.TestRepo}
-    namespace = "stream-fixture-#{case_name}-#{System.unique_integer([:positive])}"
+    namespace = Run.new_id("stream-fixture-#{case_name}")
     binding = %{"id" => "cassette-test", "version" => "1"}
 
     %{

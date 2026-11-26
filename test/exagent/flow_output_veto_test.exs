@@ -193,8 +193,17 @@ defmodule ExAgent.FlowOutputVetoTest do
       config = config(ets())
       flow = flow(self(), validators: validators(@validator_case))
 
-      assert {:error, %RunError{reason: {:output_validation_failed, _}}} =
+      assert {:error, %RunError{reason: {:output_validation_failed, reason}} = error} =
                Flow.run(flow, "input", continuation: config)
+
+      if @validator_case in [:ordinary, :mixed] do
+        assert reason == :business_rule
+        assert Exception.message(error) =~ "{:pure, fun/1}"
+        assert error.hint == :flow_output_veto_requires_pure_validators
+      else
+        refute Exception.message(error) =~ "{:pure, fun/1}"
+        assert error.hint == nil
+      end
 
       record = load(config)
       assert record["execution"]["state"] == "claimed"
@@ -325,6 +334,8 @@ defmodule ExAgent.FlowOutputVetoTest do
              root["output_resolutions"][request]
 
     writer_monitor = Process.monitor(writer)
+    assert {:monitored_by, monitors} = Process.info(writer, :monitored_by)
+    assert self() in monitors
     Process.exit(attempt, :kill)
     assert_receive {:DOWN, ^monitor, :process, ^attempt, :killed}, 5_000
     assert_receive {:DOWN, ^writer_monitor, :process, ^writer, :killed}, 5_000

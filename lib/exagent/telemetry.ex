@@ -63,6 +63,10 @@ defmodule ExAgent.Telemetry do
     * `[:exagent, :rate_limiter, :wait | :reject | :cooldown]` — queued attempt,
       refused attempt or received provider cooldown. Measurements include `count: 1`
       and `wait_ms` when known. Metadata contains the configured quota `:key`.
+    * `[:exagent, :rate_limiter, :settlement_retry]` — background retry of a shared
+      permit's terminal report. Measurements are `%{count: 1, delay_ms: delay}`
+      and metadata contains the configured quota `:key`. A single late report
+      uses a delay of zero.
     * `[:exagent, :job, :start]` and `[:exagent, :job, :stop]` — `ExAgent.Jobs`;
       measurements: `%{system_time}` / `%{duration}`, metadata: `%{job_id, name}` (and
       `status` on stop)
@@ -165,7 +169,13 @@ defmodule ExAgent.Telemetry do
 
     # Quota keys are host-configured providers or provider/model pairs: bounded.
     defp rate_limiter do
-      for kind <- [:wait, :reject, :cooldown], metric <- [:counter, :summary] do
+      for {kind, duration} <- [
+            wait: :wait_ms,
+            reject: :wait_ms,
+            cooldown: :wait_ms,
+            settlement_retry: :delay_ms
+          ],
+          metric <- [:counter, :summary] do
         name = [:exagent, :rate_limiter, kind]
 
         case metric do
@@ -173,7 +183,7 @@ defmodule ExAgent.Telemetry do
             Metrics.counter(name ++ [:count], tags: [:key], tag_values: &key_tag/1)
 
           :summary ->
-            Metrics.summary(name ++ [:wait_ms],
+            Metrics.summary(name ++ [duration],
               unit: :millisecond,
               tags: [:key],
               tag_values: &key_tag/1

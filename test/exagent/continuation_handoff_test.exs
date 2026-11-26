@@ -8,6 +8,7 @@ defmodule ExAgent.ContinuationHandoffTest do
     Handoff,
     Message,
     ModelProfile,
+    Run,
     Server,
     Store,
     Tool
@@ -810,7 +811,7 @@ defmodule ExAgent.ContinuationHandoffTest do
     @tag :postgres
     test "PostgreSQL restores the certified audio view after approval (segments=#{segments})" do
       repo = ExAgent.TestRepo
-      namespace = "c7-audio-handoff-#{System.unique_integer([:positive])}"
+      namespace = Run.new_id("c7-audio-handoff")
 
       descriptor =
         if unquote(segments) do

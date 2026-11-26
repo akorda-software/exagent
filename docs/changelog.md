@@ -25,6 +25,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   writing the C7 intent. Local limiter configurations keep their FIFO queues.
   [Migration](guides/migration.md#share-provider-quotas-in-postgresql)
 
+- Shared quota settlement errors and backend timeouts retry in the background
+  with the original attempt ID and qualified outcome. Each retry emits
+  `[:exagent, :rate_limiter, :settlement_retry]` with the configured quota key
+  and backoff. [Migration](guides/migration.md#share-provider-quotas-in-postgresql)
+
 - Sandbox read and capture tools bound each lookup to 5,000 ms or half the
   remaining tool budget, whichever is shorter. A timeout is a confirmed
   query error in C7. [Migration](guides/migration.md#opt-in-to-isolated-code-execution)
@@ -617,6 +622,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   branches. Recovery after certification closes the branch from the journal.
   Declare pure validators and version their chain in the branch's
   `:output_ref`. [Migration](guides/migration.md#certify-flow-output-vetoes)
+
+- Flow adds `RunError.hint` when an undeclared validator blocks certification.
+  The live error tells callers when to declare validators with `{:pure, fun/1}`
+  and carries the original failure reason.
+  [Migration](guides/migration.md#certify-flow-output-vetoes)
 
 - Opt in to OpenTelemetry links across C7 pause and resume with
   `OpenTelemetry.new(link_continuations: true)`. The pause CAS stores just
@@ -1300,6 +1310,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   reports saved by 3.0 pre-releases.
 
 ### Adoption guides
+
+- The handoff guide specifies that the attachment budget sums each selected
+  part's encoded size. It explains which filenames the view can include.
+  [Handoff views](guides/coordination.md#share-audio-with-a-destination)
 
 - The Phoenix recipe rehearses a remount on connected replicas and shows
   a versioned root output guard and tenant-scoped reviewers. The C7 list

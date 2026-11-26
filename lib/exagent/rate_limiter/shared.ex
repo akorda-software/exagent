@@ -16,6 +16,8 @@ defmodule ExAgent.RateLimiter.Shared do
   @expired {:error, :deadline_exceeded}
   @unavailable {:error, :rate_limiter_unavailable}
   @unconfirmed {:error, :result_unconfirmed}
+  @retry_initial_ms 25
+  @retry_max_ms 1_000
 
   def config!(nil), do: nil
 
@@ -115,11 +117,15 @@ defmodule ExAgent.RateLimiter.Shared do
         end)
 
       case check_deadline(permit) do
+        :ok when reply == :ok ->
+          :ok
+
         :ok ->
-          if reply == :ok, do: :ok, else: @unavailable
+          settle_later(permit, outcome, :retry)
+          @unavailable
 
         @expired ->
-          if reply != :ok, do: settle_later(permit, outcome)
+          if reply != :ok, do: settle_later(permit, outcome, :late_retry)
           @expired
       end
     else
@@ -166,17 +172,48 @@ defmodule ExAgent.RateLimiter.Shared do
     permit.adapter.settle(permit.handle, permit.request.key, permit.request.id, outcome, timeout)
   end
 
-  # A caller that cannot wait still has at most one bounded background report.
-  # It uses the same attempt ID even if a preceding report may have committed.
-  defp settle_later(permit, outcome) do
+  # Only the owner of the terminal phase starts a background report. Every
+  # retry uses the same attempt ID and outcome, including after a lost ACK.
+  defp settle_later(permit, outcome, mode \\ :release) do
     _ =
       Task.Supervisor.start_child(ExAgent.TaskSupervisor, fn ->
-        invoke(now() + permit.timeout, @unconfirmed, &settle(permit, outcome, &1))
+        case mode do
+          :retry ->
+            retry_until_deadline(permit, outcome, @retry_initial_ms)
+
+          :late_retry ->
+            retry_settlement(permit, outcome, now() + permit.timeout, 0)
+
+          :release ->
+            invoke(now() + permit.timeout, @unconfirmed, &settle(permit, outcome, &1))
+        end
       end)
 
     :ok
   catch
     :exit, _ -> :ok
+  end
+
+  defp retry_until_deadline(permit, outcome, delay) do
+    if remaining(permit.deadline) > delay do
+      Process.sleep(delay)
+
+      if retry_settlement(permit, outcome, operation_deadline(permit), delay) != :ok do
+        retry_until_deadline(permit, outcome, min(delay * 2, @retry_max_ms))
+      end
+    end
+  end
+
+  defp retry_settlement(permit, outcome, deadline, delay) do
+    invoke(deadline, @unconfirmed, fn _timeout ->
+      ExAgent.Telemetry.execute(
+        [:rate_limiter, :settlement_retry],
+        %{count: 1, delay_ms: delay},
+        %{key: permit.request.key}
+      )
+
+      adapter_call(remaining(deadline), @unconfirmed, &settle(permit, outcome, &1))
+    end)
   end
 
   defp operation_deadline(permit), do: min(permit.deadline, now() + permit.timeout)

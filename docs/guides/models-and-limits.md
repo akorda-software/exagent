@@ -1073,10 +1073,16 @@ charge and the token estimate then last one more minute. An acknowledged
 terminal frees concurrency immediately and caps the remaining charge at
 one minute from settlement. A confirmed unused permit drops its charge.
 The first settlement wins and records the reported total and its quality.
-An unknown total keeps the estimate. The run's usage ledger remains separate
-from quota accounting. If settlement reaches the deadline, the run retains
-observed usage. It retries an unacknowledged report in the background with
-the same attempt ID and a bounded budget.
+An unknown total keeps the estimate. The run's usage ledger is separate
+from quota accounting. If the model attempt returns a terminal and its
+settlement fails or times out before the permit deadline, the limiter retries
+in the background with the same attempt ID and outcome. Backoff starts
+at 25 ms and caps at 1 second. Retries stop on
+acknowledgement or when the next retry cannot fit before the permit deadline.
+If the deadline passes before the initial settlement is acknowledged,
+the run retains observed usage and makes one final background report
+within the backend timeout.
+[Retry metrics](observability.md#livedashboard-and-telemetry-metrics-reporters)
 
 Schedule `Postgres.cleanup_expired(MyApp.Repo, 500)` on the host to reclaim
 expired attempts and cooldowns in batches. Changing a limiter's local name

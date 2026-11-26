@@ -1,7 +1,7 @@
 defmodule ExAgent.ContinuationServerTest do
   use ExUnit.Case, async: false
   import ExAgent.TestSupport.Read, only: [read_ok!: 1]
-  alias ExAgent.{Event, Permissions, Server, Store, Tool}
+  alias ExAgent.{Event, Permissions, Run, Server, Store, Tool}
   alias ExAgent.Continuation.Frame
   alias ExAgent.Message.{Part, Response, Usage}
 
@@ -1507,7 +1507,7 @@ defmodule ExAgent.ContinuationServerTest do
     if backend != :ets, do: @tag(:postgres)
     @backend backend
     test "a targeted paused cancellation never adopts a newer C7 revision (#{backend})", ctx do
-      namespace = "server-abort-cas-#{System.unique_integer([:positive])}"
+      namespace = Run.new_id("server-abort-cas")
       {store, durability} = abort_store(@backend, namespace, ctx.store)
 
       opts = [

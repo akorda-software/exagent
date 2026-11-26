@@ -121,23 +121,33 @@ defmodule ExAgent.RunError do
   The partial model is a live runtime value and may contain credentials. Use
   the message/snapshot codecs rather than exporting this struct as JSON.
 
-  `RunError` is an exception: `ExAgent.run!/3` raises the same value that
-  `ExAgent.run/3` returns in `{:error, error}`. Its message is the bounded
-  projection of `reason`, never the partial state.
+  `RunError` is an exception. `ExAgent.run!/3` raises the same value that
+  `ExAgent.run/3` returns in `{:error, error}`. Its message uses a bounded
+  projection of `reason` and can include a static remediation hint. When
+  a validator rejects output on a direct Flow branch and the chain lacks
+  a pure declaration, the error has `hint: :flow_output_veto_requires_pure_validators`.
   """
   alias ExAgent.Message.{Part, Request}
 
   @enforce_keys [:reason, :partial]
-  defexception [:reason, :partial]
+  defexception [:reason, :partial, :hint]
 
   @type t :: %__MODULE__{
           reason: term(),
-          partial: ExAgent.Result.t() | ExAgent.Coordination.result()
+          partial: ExAgent.Result.t() | ExAgent.Coordination.result(),
+          hint: :flow_output_veto_requires_pure_validators | nil
         }
 
   @impl true
-  def message(%__MODULE__{reason: reason}),
-    do: "ExAgent run failed: " <> ExAgent.ErrorProjection.message(reason)
+  def message(%__MODULE__{reason: reason, hint: hint}),
+    do: "ExAgent run failed: " <> ExAgent.ErrorProjection.message(reason) <> hint_message(hint)
+
+  defp hint_message(:flow_output_veto_requires_pure_validators),
+    do:
+      ". Flow can certify this veto only when every output validator is declared " <>
+        "{:pure, fun/1}. Use that declaration for deterministic validators without side effects."
+
+  defp hint_message(_), do: ""
 
   @doc false
   def unconfirmed_effect?(%__MODULE__{partial: %{new_messages: messages}})

@@ -8,7 +8,7 @@ defmodule ExAgent.Run.Output do
   alias ExAgent.ExecutionScope
   alias ExAgent.Continuation.{GuardrailEvidence, OutputResolution, Writer}
   alias ExAgent.Observability.OpenTelemetry, as: Observability
-  alias ExAgent.Run
+  alias ExAgent.{Run, RunError}
   alias ExAgent.Run.ToolExecution
 
   @output_tool_name "final_result"
@@ -265,7 +265,7 @@ defmodule ExAgent.Run.Output do
       {:fail, reason} ->
         reject(state, call, siblings, "a validator", {:output_validation_failed, reason})
 
-      {:veto, reason} ->
+      {:validator_rejected, reason} ->
         reject_validator(state, call, siblings, reason)
 
       {:reject, reason} ->
@@ -283,11 +283,15 @@ defmodule ExAgent.Run.Output do
   defp cast_validated(schema, data) when is_non_struct_map(schema), do: Tool.JSON.normalize(data)
   defp cast_validated(module, data), do: ExAgent.OutputSchema.validate(module, data)
 
-  defp reject_validator(state, call, siblings, reason) do
+  defp reject_validator(
+         %Run{continuation_version: 11, parent_run_id: root, root_run_id: root} = state,
+         call,
+         siblings,
+         reason
+       ) do
     failure = {:output_validation_failed, reason}
 
-    if state.continuation_version == 11 and state.parent_run_id == state.root_run_id and
-         pure_validators?(state.agent) do
+    if pure_validators?(state.agent) do
       parts = rejection_returns(call, siblings, OutputResolution.veto_notice())
 
       case Writer.reject_output(state, call, parts, reason) do
@@ -295,9 +299,13 @@ defmodule ExAgent.Run.Output do
         {:error, reason} -> Run.fail(state, reason)
       end
     else
-      reject(state, call, siblings, "a validator", failure)
+      {:error, %RunError{} = error} = reject(state, call, siblings, "a validator", failure)
+      {:error, %{error | hint: :flow_output_veto_requires_pure_validators}}
     end
   end
+
+  defp reject_validator(state, call, siblings, reason),
+    do: reject(state, call, siblings, "a validator", {:output_validation_failed, reason})
 
   def pure_validators?(%{output_validators: [_ | _] = validators}),
     do: Enum.all?(validators, &match?({:pure, _fun}, &1))
@@ -419,7 +427,7 @@ defmodule ExAgent.Run.Output do
       {:error, message} ->
         retry_or_fail(state, message)
 
-      {failure, reason} when failure in [:fail, :veto] ->
+      {failure, reason} when failure in [:fail, :validator_rejected] ->
         Run.fail(state, {:output_validation_failed, reason})
 
       {:stop, reason} ->
@@ -462,7 +470,7 @@ defmodule ExAgent.Run.Output do
   end
 
   # Host output validators: `{:ok, output}`, `{:error, retry_message}` (the
-  # shape schema errors use), `{:fail, reason}` or a returned pure `{:veto, reason}`.
+  # shape schema errors use), `{:fail, reason}` or an explicit validator rejection.
   # The run's deadline, limits and cancellation still take precedence.
   defp check_output(output, %Run{agent: %{output_validators: []}}), do: {:ok, output}
 
@@ -480,7 +488,7 @@ defmodule ExAgent.Run.Output do
           {__MODULE__, :raised, reason} -> {:halt, {:fail, reason}}
           # A returned ModelRetry was an undocumented synonym of `{:retry, message}`.
           {:error, %ExAgent.ModelRetry{}} = other -> {:halt, invalid_validator_result(other)}
-          {:error, reason} -> {:halt, {validator_failure(validator), reason}}
+          {:error, reason} -> {:halt, {:validator_rejected, reason}}
           other -> {:halt, invalid_validator_result(other)}
         end
       end)
@@ -495,9 +503,6 @@ defmodule ExAgent.Run.Output do
 
   defp invalid_validator_result(other),
     do: {:fail, {:invalid_validator_result, inspect(other, limit: 5)}}
-
-  defp validator_failure({:pure, _}), do: :veto
-  defp validator_failure(_), do: :fail
 
   defp run_output_validator(validator, output, ctx) do
     case validator do

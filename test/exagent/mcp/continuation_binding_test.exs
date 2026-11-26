@@ -4,7 +4,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
   alias ExAgent.MCP.{Client, Modern, Server}
   alias ExAgent.Test.MCPServerEndpoint
   alias ExAgent.Test.MCPHTTPServer, as: HTTPServer
-  alias ExAgent.{Continuation, Permissions, Store}
+  alias ExAgent.{Continuation, Permissions, Run, Store}
   alias ExAgent.Message.{Part, Request}
 
   @malformed_stdio_error "synthetic unshaped diagnostic"
@@ -702,7 +702,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
           {ctx.store, :ephemeral}
 
         :postgres ->
-          namespace = "mcp-catalogue-#{System.unique_integer([:positive])}"
+          namespace = Run.new_id("mcp-catalogue")
           {Store.scoped({Store.Postgres, ExAgent.TestRepo}, namespace), :durable}
       end
 
@@ -933,7 +933,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
             {ctx.store, :ephemeral}
 
           :postgres ->
-            namespace = "mcp-receipt-#{System.unique_integer([:positive])}"
+            namespace = Run.new_id("mcp-receipt")
             {Store.scoped({Store.Postgres, ExAgent.TestRepo}, namespace), :durable}
         end
 

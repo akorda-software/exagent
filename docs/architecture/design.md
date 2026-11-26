@@ -678,6 +678,13 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   El primer acuse precede al contador y al intent C7. El plazo del modelo se
   acota por el permiso. Un terminal idempotente conserva el primer informe y
   su calidad. El uso desconocido mantiene el cargo estimado.
+  Un error o timeout de liquidación antes del plazo activa reintentos en
+  segundo plano con el mismo ID e informe. La espera crece de 25 ms a 1 s.
+  Cada reintento antes del vencimiento respeta el plazo del permiso y
+  el timeout del backend.
+  Si la liquidación inicial agota el plazo sin acuse, se permite un último
+  envío asíncrono acotado por el timeout. La telemetría lleva la clave de
+  cuota y la demora programada.
 - `ExAgent.RateLimiter.Postgres`: serializa por ámbito y clave en el Repo del
   host. La admisión comprueba en una transacción RPM, TPM, concurrencia y
   cooldown con reloj SQL. Informa el rechazo al momento. Un permiso huérfano
@@ -1767,9 +1774,10 @@ destino añaden restricciones al mismo ledger. El especialista recibe una
 vista acotada de texto y, por opt-in de la entrada y capacidad del modelo,
 imágenes del último input y del lote. `:share_audio` da permiso por salto
 a clips del último input. Los clips conservan MIME y Base64. La vista
-redacta sus nombres y aplica a las partes unidas la mitad del presupuesto
-de la vista, con prioridad de imágenes. Antes de enviar, se exige
-`supports_audio_input` al modelo efectivo tras los hooks. Fallback lo
+redacta los nombres de audio. El texto puede mostrar los nombres de otros
+archivos. La suma del tamaño codificado de cada adjunto ocupa como máximo
+la mitad del presupuesto de la vista, con prioridad de imágenes. Antes
+de enviar, se exige `supports_audio_input` al modelo efectivo tras los hooks. Fallback lo
 exige en todas sus hojas. La vista omite firmas, razonamiento y argumentos
 de tools. Los diagnósticos se convierten en avisos por estado.
 El host conserva el historial nativo. `run/3`,
@@ -1831,6 +1839,10 @@ Exige el drenaje del subárbol y efectos conocidos de esa rama. `:collect`
 mantiene el fallo para el merge. `:fail_fast` bloquea la admisión desde el
 veto confirmado. Tras recuperar el lease, Flow cierra ese veto antes de
 restaurar los agentes de la rama.
+Si un validador devuelve un error y falta alguna declaración de pureza,
+el fallo vivo incluye `hint: :flow_output_veto_requires_pure_validators`.
+El motivo sigue siendo `{:output_validation_failed, reason}`. La rama
+sin certificar detiene el workflow y deja el claim abierto.
 
 *Resultado de un workflow.* `{:ok, %ExAgent.Coordination.Result{}}` con `status: :succeeded | :paused`, o `{:error, %RunError{partial: map}}`
 con `:failed`/`:cancelled`. El mapa contiene `output` (la del último paso o la del merge),
@@ -2392,6 +2404,25 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Las sondas de demora fallan sobre los fixtures previos.
   Dos builds Hex en tmpfs reproducen el falso negativo. Las regresiones
   rechazan cambios de contenido, cabecera, metadatos y checksum.
+
+### 2026-11-26 — Correcciones de QA de la ola 19
+
+- **Problema.** Un fallo de liquidación retenía el cupo hasta que vencía
+  el permiso. Flow omitía la causa de un veto sin certificar. Dos pasadas
+  de MCP sobre la misma base podían compartir el namespace.
+- **Decisión.** Reintentar la liquidación en segundo plano con backoff
+  acotado y el mismo ID. Dar a Flow un diagnóstico con la declaración
+  necesaria. Usar namespaces aleatorios en las pruebas de Store reutilizado.
+- **Alternativas.** Esperar los reintentos en el run demoraría la entrega.
+  Cambiar el motivo de Flow rompería patrones de error de los consumidores.
+- **Impacto y migración.** La telemetría nueva cuenta reintentos por clave.
+  `RunError.hint` conserva el motivo del validador y el contrato del diario.
+  [Cuota](../guides/migration.md#share-provider-quotas-in-postgresql) ·
+  [Veto de salida](../guides/migration.md#certify-flow-output-vetoes)
+- **Evidencia.** Regresiones de cuota y Flow reproducidas en la base.
+  PostgreSQL 17.4 privado comprueba el mismo cargo tras un acuse perdido
+  y la reapertura de cupo desde otro pool. Pasan 34 pruebas focales y dos
+  pasadas de 16 casos PostgreSQL sobre la misma base.
 
 ### 2026-11-26 — Audio autorizado en traspasos (ola 19, punto 8)
 

@@ -75,6 +75,9 @@ handoffs. Existing local limiter configurations continue to use FIFO queues.
 The quota migration adds its own tables. Continuation records restore with
 their existing formats. Drain shared traffic before rollback. The down
 migration deletes the quota evidence and cooldowns.
+To observe background settlement retries, subscribe to
+`[:exagent, :rate_limiter, :settlement_retry]`. Custom adapters must make
+`settle/5` idempotent for repeated reports with the same attempt ID.
 [Configuration](models-and-limits.md#share-a-provider-quota-across-replicas)
 
 ### Emit explicit model finishes
@@ -977,6 +980,10 @@ must be deterministic and free of side effects. Keep the same validator
 behavior and `:output_ref` for records you intend to resume. Bump
 `:output_ref` for changed behavior and use that definition for new runs.
 Context-aware validators keep their existing behavior.
+When a missing pure declaration blocks certification, Flow returns
+`{:output_validation_failed, reason}` with a hint on the `RunError`.
+Read `error.hint` for `:flow_output_veto_requires_pure_validators` or
+render `Exception.message(error)` for the instruction.
 
 Upgrade all readers before writing the new veto resolution variant. Existing
 Frame 11 records and the Store schema need no conversion. For a prior failure

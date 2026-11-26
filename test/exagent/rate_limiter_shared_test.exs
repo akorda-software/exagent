@@ -30,13 +30,13 @@ defmodule ExAgent.RateLimiterSharedTest do
     end
 
     @impl true
-    def settle(%{owner: owner} = probe, key, id, outcome, _timeout) do
+    def settle(%{owner: owner} = probe, key, id, outcome, timeout) do
       send(owner, {:quota_settle, self(), key, id, outcome})
 
       if probe[:first_settlement] && :atomics.exchange(probe.first_settlement, 1, 1) == 0,
         do: wait()
 
-      :ok
+      if settle = probe[:settle], do: settle.(key, id, outcome, timeout), else: :ok
     end
 
     @impl true
@@ -199,6 +199,72 @@ defmodule ExAgent.RateLimiterSharedTest do
     assert retry != worker
   end
 
+  test "an adapter timeout before the permit deadline retries settlement in a stream" do
+    first = :atomics.new(1, [])
+
+    name =
+      limiter(:settlement_timeout, {Probe, %{owner: self(), first_settlement: first}},
+        lease_ms: 10_000,
+        timeout: 400
+      )
+
+    response = response("observed", %Usage{input_tokens: 7, output_tokens: 3})
+    agent = agent(name, %Test{script: [response]})
+
+    assert {:ok, %{output: "observed", request_count: 1}} =
+             ExAgent.run(agent, "input", stream_text: true)
+
+    assert_receive {:quota_acquire, _, %{id: id}, _, :ok}, @budget
+
+    assert_receive {:quota_settle, worker, "test", ^id, {:attempted, {:reported, 10}, nil}},
+                   @budget
+
+    refute Process.alive?(worker)
+
+    assert_receive {:quota_settle, _, "test", ^id, {:attempted, {:reported, 10}, nil}}, @budget
+  end
+
+  test "settlement retries back off within the permit deadline" do
+    owner = self()
+
+    settle = fn _, _, _, _ ->
+      send(owner, {:settlement_at, System.monotonic_time(:millisecond)})
+      {:error, :rate_limiter_unavailable}
+    end
+
+    event = [:exagent, :rate_limiter, :settlement_retry]
+    handler = make_ref()
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        event,
+        fn _, measurements, metadata, owner -> send(owner, {:retry, measurements, metadata}) end,
+        owner
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    name =
+      limiter(:bounded_settlement, {Probe, %{owner: owner, settle: settle}}, lease_ms: 1_500)
+
+    assert {:ok, permit} = RateLimiter.reserve(name, {"test", "test"}, 1, 32, nil)
+    deadline = RateLimiter.attempt_deadline(permit, nil)
+    assert :ok = RateLimiter.dispatch(permit)
+    assert :ok = RateLimiter.started(permit)
+    assert {:error, :rate_limiter_unavailable} = RateLimiter.finish(permit, {nil, nil})
+
+    assert_receive {:retry, %{count: 1, delay_ms: first}, %{key: "test"}}, @budget
+    assert_receive {:retry, %{count: 1, delay_ms: second}, %{key: "test"}}, @budget
+    assert first > 0 and second > first
+
+    receive do
+      {:settlement_at, at} when at >= deadline -> flunk("Settlement began after permit expiry")
+    after
+      2_500 -> :ok
+    end
+  end
+
   for stream? <- [false, true] do
     @tag stream?: stream?
     test "fallback reserves a fresh permit for each retry and backup (stream: #{stream?})",
@@ -310,6 +376,61 @@ defmodule ExAgent.RateLimiterSharedTest do
       assert {:ok, %{output: "first"}} = Task.await(task)
       assert {:ok, %{output: "second"}} = ExAgent.run(other, "input", stream_text: true)
       assert_received {:provider, :second, _, _}
+    end
+
+    test "a refused settlement is retried with the same charge and frees the other replica", %{
+      a: a,
+      b: b
+    } do
+      owner = self()
+      calls = :atomics.new(1, [])
+
+      settle = fn key, id, outcome, timeout ->
+        case :atomics.add_get(calls, 1, 1) do
+          1 ->
+            {:error, :rate_limiter_unavailable}
+
+          2 ->
+            receive do
+              :commit_settlement -> :ok
+            end
+
+            :ok = Postgres.settle(a, key, id, outcome, timeout)
+            send(owner, {:settlement_committed, self()})
+            {:error, :result_unconfirmed}
+
+          3 ->
+            result = Postgres.settle(a, key, id, outcome, timeout)
+            send(owner, {:settlement_confirmed, result})
+            result
+        end
+      end
+
+      first = limiter(:refused_settlement, {Probe, %{owner: owner, backend: a, settle: settle}})
+      second = limiter(:replica_b, {Postgres, b})
+      usage = %Usage{input_tokens: 7, output_tokens: 3}
+      model = %Test{script: [response("observed", usage)]}
+
+      assert {:ok,
+              %{output: "observed", request_count: 1, usage: %{input_tokens: 7, output_tokens: 3}}} =
+               ExAgent.run(agent(first, model), "input")
+
+      assert_receive {:quota_acquire, _, %{id: id} = request, _, :ok}, @budget
+      outcome = {:attempted, {:reported, 10}, nil}
+      assert_receive {:quota_settle, _, "test", ^id, ^outcome}, @budget
+      assert_receive {:quota_settle, retry, "test", ^id, ^outcome}, @budget
+      assert [[_, nil, nil, false]] = receipt(request)
+
+      other = agent(second, "second")
+      assert {:error, %RunError{reason: {:rate_limited, "test", _}}} = ExAgent.run(other, "input")
+
+      send(retry, :commit_settlement)
+      assert_receive {:settlement_committed, ^retry}, @budget
+      assert_receive {:quota_settle, _, "test", ^id, ^outcome}, @budget
+      assert_receive {:settlement_confirmed, :ok}, @budget
+      assert [[_, "10", "reported", true]] = receipt(request)
+      assert :atomics.get(calls, 1) == 3
+      assert {:ok, %{output: "second"}} = ExAgent.run(other, "input")
     end
 
     test "a committed quota ACK lost before the C7 intent leaves a hold and no model effect",
