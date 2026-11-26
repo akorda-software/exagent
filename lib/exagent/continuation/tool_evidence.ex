@@ -5,6 +5,13 @@ defmodule ExAgent.Continuation.ToolEvidence do
   alias ExAgent.Continuation.{Frame, Outcome, Record, Retry}
   alias ExAgent.Tool.{Identity, JSON}
 
+  @budget_unavailable {:accounting_unavailable, "cost", :budget_unavailable}
+  @budget_unavailable_details %{
+    "reason" => "accounting_unavailable",
+    "dimension" => "cost",
+    "cause" => "budget_unavailable"
+  }
+
   def key(run, request), do: elem(Record.digest([run, request]), 1)
 
   def effect_id(run, request, call), do: journal_id(run, request, "tool", call)
@@ -227,6 +234,27 @@ defmodule ExAgent.Continuation.ToolEvidence do
 
   def error(nil), do: nil
 
+  def error({:usage_limit_exceeded, :budget_cents, {:retry_after_ms, wait}}) do
+    %{
+      "code" => "usage_limit_exceeded",
+      "message" => "Tool budget admission refused.",
+      "details" => %{
+        "limit" => "budget_cents",
+        "wait_ms" => if(is_atom(wait), do: Atom.to_string(wait), else: wait)
+      },
+      "omitted" => nil
+    }
+  end
+
+  def error(@budget_unavailable) do
+    %{
+      "code" => "accounting_unavailable",
+      "message" => "Tool budget admission refused.",
+      "details" => Map.delete(@budget_unavailable_details, "reason"),
+      "omitted" => nil
+    }
+  end
+
   def error({:tool_requires_deferral, name}) do
     %{
       "code" => "tool_requires_deferral",
@@ -319,6 +347,14 @@ defmodule ExAgent.Continuation.ToolEvidence do
 
   def error?(nil), do: true
 
+  def error?(%{"code" => code} = e)
+      when code in ~w(usage_limit_exceeded accounting_unavailable) do
+    case live_error(e) do
+      ^e -> false
+      reason -> e === error(reason)
+    end
+  end
+
   def error?(%{"code" => "tool_requires_deferral", "details" => %{"tool_name" => name}} = e) do
     Record.text?(name) and e === error({:tool_requires_deferral, name})
   end
@@ -347,6 +383,29 @@ defmodule ExAgent.Continuation.ToolEvidence do
 
   def live_error(%{"code" => "tool_requires_deferral", "details" => %{"tool_name" => name}}),
     do: {:tool_requires_deferral, name}
+
+  def live_error(
+        %{
+          "code" => "usage_limit_exceeded",
+          "details" => %{"limit" => "budget_cents", "wait_ms" => wait}
+        } = e
+      ) do
+    wait =
+      case wait do
+        "infinity" -> :infinity
+        "unknown" -> :unknown
+        ms when is_integer(ms) and ms in 1..9_223_372_036_854_775_807 -> ms
+        _ -> nil
+      end
+
+    if wait, do: {:usage_limit_exceeded, :budget_cents, {:retry_after_ms, wait}}, else: e
+  end
+
+  def live_error(%{
+        "code" => "accounting_unavailable",
+        "details" => %{"dimension" => "cost", "cause" => "budget_unavailable"}
+      }),
+      do: @budget_unavailable
 
   def live_error(%{
         "code" => "guardrail_tripped",
@@ -510,8 +569,7 @@ defmodule ExAgent.Continuation.ToolEvidence do
     do: %{"reason" => "usage_limit_exceeded", "limit" => @usage_limits[dimension]}
 
   def admission_cause({:rate_limited, _, _}), do: %{"reason" => "rate_limited"}
-  def admission_cause({:spend_budget_exceeded, _}), do: %{"reason" => "spend_budget_exceeded"}
-  def admission_cause(:spend_budget_unavailable), do: %{"reason" => "spend_budget_unavailable"}
+  def admission_cause(@budget_unavailable), do: @budget_unavailable_details
   def admission_cause(:deadline_exceeded), do: %{"reason" => "deadline_exceeded"}
   def admission_cause(_), do: nil
 
@@ -521,7 +579,7 @@ defmodule ExAgent.Continuation.ToolEvidence do
                       Enum.map(
                         ~w(rate_limited deadline_exceeded spend_budget_exceeded spend_budget_unavailable),
                         &%{"reason" => &1}
-                      )
+                      ) ++ [@budget_unavailable_details]
 
   def admission_error(cause) when cause in @admission_causes do
     %{
@@ -704,6 +762,13 @@ defmodule ExAgent.Continuation.ToolEvidence do
 
   def host_raw10("permission_denied", call, nil),
     do: {:ok, raw10(call, :denied, "Tool #{inspect(call.tool_name)} is not permitted.", nil)}
+
+  def host_raw10("admission_error", call, %{"code" => code} = e)
+      when code in ~w(usage_limit_exceeded accounting_unavailable) do
+    if error?(e),
+      do: {:ok, raw10(call, :not_executed, e["message"], e)},
+      else: {:error, :invalid_host_source}
+  end
 
   def host_raw10(
         "admission_error",

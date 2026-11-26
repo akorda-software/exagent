@@ -482,7 +482,7 @@ defmodule ExAgent.DurableJobsTest do
     test "Oban defers a spend refusal until renewal and dispatches the same initial job once",
          c do
       renewed = :atomics.new(1, [])
-      budget = Budget.new(adapter: {SpendProbe, renewed}, reservation_microcents: 100)
+      budget = Budget.new(adapter: {SpendProbe, renewed}, reservation_cents: 0.0001)
 
       Agent.update(__MODULE__.Host, fn host ->
         update_in(host, [c.ns], &Map.merge(&1, %{mode: :spend_budget, spend_budget: budget}))
@@ -506,7 +506,7 @@ defmodule ExAgent.DurableJobsTest do
               %Job{
                 status: :ready,
                 retry_at: ^retry_at,
-                diagnostic: %{type: "spend_budget_exceeded", wait_ms: 3_500}
+                diagnostic: %{type: "usage_limit_exceeded", limit: "budget_cents", wait_ms: 3_500}
               }} = Durable.status(c.h, id)
 
       assert_received :resolved

@@ -26,6 +26,7 @@ defmodule ExAgent.Continuation.Writer do
   alias ExAgent.Message.{Part, Usage}
   alias ExAgent.Coordination.Flow
   alias ExAgent.Observability.OpenTelemetry
+  alias ExAgent.Run.ToolBudget
   alias ExAgent.Server.{AcceptedRows, Snapshot}
 
   @max_renewal_timer_ms 86_400_000
@@ -393,14 +394,49 @@ defmodule ExAgent.Continuation.Writer do
   def batch(pid, state), do: call(pid, {:batch, state})
   def saved(nil, _, _), do: nil
   def saved(pid, run_id, id), do: call(pid, {:saved, run_id, id})
-  def admit(pid, state, call, tool), do: call(pid, {:admit, state, call, tool})
+
+  def admit(pid, state, call, tool),
+    do: admit_tool(pid, state, call, tool, nil, nil)
 
   # Second admission of an edited call, with the reviewer's arguments revalidated.
   def admit_edited(pid, state, call, tool, args),
-    do: call(pid, {:admit, state, call, tool, args, nil})
+    do: admit_tool(pid, state, call, tool, args, nil)
 
   def admit_checked(pid, state, call, tool, edited, certificate),
-    do: call(pid, {:admit, state, call, tool, edited, certificate})
+    do: admit_tool(pid, state, call, tool, edited, certificate)
+
+  defp admit_tool(pid, state, tool_call, tool, edited, certificate) do
+    request = {:admit, state, tool_call, tool, edited, certificate, false}
+
+    case call(pid, request) do
+      :reserve_tool_budget ->
+        # Keep adapter IO in the tool worker. The writer checks the same
+        # authority and durable binding again before journaling the intent.
+        case ToolBudget.reserve(tool, state, tool_call) do
+          {:ok, hold} ->
+            case call(pid, put_elem(request, 6, true)) do
+              :allow ->
+                {:budget_reserved, :allow, hold}
+
+              {:allow, _} = allowed ->
+                {:budget_reserved, allowed, hold}
+
+              {:allow, _, _} = allowed ->
+                {:budget_reserved, allowed, hold}
+
+              refused ->
+                ToolBudget.release(hold)
+                refused
+            end
+
+          {:error, reason} ->
+            {:budget_refused, reason}
+        end
+
+      result ->
+        result
+    end
+  end
 
   def tool_output_checked(pid, run, id, certificate),
     do: call(pid, {:tool_output_checked, run, id, certificate})
@@ -1406,14 +1442,11 @@ defmodule ExAgent.Continuation.Writer do
     end
   end
 
-  def handle_call({:admit, run, call, tool}, from, s),
-    do: handle_call({:admit, run, call, tool, nil, nil}, from, s)
-
   # A persisted decision binds the call whatever the current policy says,
   # because the journal accepts a dispatch only for approved arguments: a denial
   # resolves the call without an effect and an edit dispatches the reviewer's
   # arguments, compared by canonical bytes after the loop revalidates them.
-  def handle_call({:admit, run, call, tool, edited, certificate}, _, s) do
+  def handle_call({:admit, run, call, tool, edited, certificate, reserved?}, _, s) do
     budget = ExecutionScope.check_reserved_tools(run.execution_scope, run.model_request_id)
     action = ExecutionScope.decision(run.execution_scope, tool)
     approval_id = effect_id(run, "approval", call.tool_call_id)
@@ -1494,6 +1527,10 @@ defmodule ExAgent.Continuation.Writer do
                do: {:reply, :allow, s},
                else: {:reply, {:error, :continuation_delegation_mismatch}, s}
         end
+
+      not reserved? and ToolBudget.required?(tool, run) and
+          is_nil(HandoffJournal.target(run, tool.name)) ->
+        {:reply, :reserve_tool_budget, s}
 
       true ->
         controls =
@@ -2635,7 +2672,7 @@ defmodule ExAgent.Continuation.Writer do
     {:reply, {:ok, Map.put(batch["calls"][id], :reviewed_args, reviewed)}, s}
   end
 
-  defp handle10({:admit, run, call, tool}, _, s) do
+  defp handle10({:admit, run, call, tool, nil, nil, reserved?}, _, s) do
     root = root10(s)
 
     batch =
@@ -2704,6 +2741,9 @@ defmodule ExAgent.Continuation.Writer do
 
             error = stub_admission_error(run, tool) ->
               {error, next}
+
+            not reserved? and ToolBudget.required?(tool, run) ->
+              {:reserve_tool_budget, next}
 
             is_nil(tool.delegation) ->
               admit_effect10(next, run, call, tool)

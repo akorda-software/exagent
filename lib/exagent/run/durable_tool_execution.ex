@@ -9,7 +9,7 @@ defmodule ExAgent.Run.DurableToolExecution do
   alias ExAgent.Retention
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run
-  alias ExAgent.Run.ToolExecution
+  alias ExAgent.Run.{ToolBudget, ToolExecution}
 
   def run_tool10(original, ctx, state, operation) do
     alias ExAgent.Continuation.Writer
@@ -210,10 +210,16 @@ defmodule ExAgent.Run.DurableToolExecution do
         tool
       )
 
-    {permission, usage_id} =
+    {permission, hold} =
       case Writer.admit(state.continuation, state, call, tool) do
+        {:budget_reserved, permission, hold} -> {permission, hold}
+        permission -> {permission, nil}
+      end
+
+    {permission, usage_id} =
+      case permission do
         {:allow, attempt} -> {:allow, attempt}
-        permission -> {permission, {state.model_request_id, call.tool_call_id}}
+        other -> {other, {state.model_request_id, call.tool_call_id}}
       end
 
     cond do
@@ -225,6 +231,10 @@ defmodule ExAgent.Run.DurableToolExecution do
 
       permission == :reviewer_denied ->
         reject_tool10(original, state, "reviewer_denied", nil)
+
+      match?({:budget_refused, _}, permission) ->
+        {:budget_refused, reason} = permission
+        reject_tool10(original, state, "admission_error", reason)
 
       match?({:error, {:tool_execution_failed, _, _}}, permission) ->
         {:error, reason} = permission
@@ -240,9 +250,13 @@ defmodule ExAgent.Run.DurableToolExecution do
           Run.emit(state, :tool_call_started, %{call: call, args_source: source})
 
           outcome =
-            if tool.delegation,
-              do: ToolExecution.delegated_outcome(tool, ctx, state, call),
-              else: ToolExecution.invoke_outcome(tool, ctx, call, args)
+            if tool.delegation do
+              ToolExecution.delegated_outcome(tool, ctx, state, call)
+            else
+              ToolBudget.invoke(hold, fn ->
+                ToolExecution.invoke_outcome(tool, ctx, call, args)
+              end)
+            end
 
           outcome = ToolExecution.deferral(outcome, call, state)
 
@@ -305,6 +319,8 @@ defmodule ExAgent.Run.DurableToolExecution do
           end
         else
           {:error, reason} ->
+            ToolBudget.release(hold)
+
             {ToolExecution.tool_return(call, :unknown, ToolExecution.reason_msg(reason)), false,
              reason}
         end

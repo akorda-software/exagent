@@ -1606,42 +1606,103 @@ alias ExAgent.UsageLimits.Budget
 alias ExAgent.UsageLimits.Budget.Postgres
 
 account =
-  Postgres.new(MyApp.Repo,
+  Postgres.new(MyApp.BudgetRepo,
     scope: tenant_id,
-    limit_microcents: 250_000_000,
+    limit_cents: 250,
     window_ms: 86_400_000
   )
 
-budget = Budget.new(adapter: {Postgres, account}, reservation_microcents: 2_000_000)
+budget = Budget.new(adapter: {Postgres, account}, reservation_cents: 2)
 agent = ExAgent.new(model: model, spend_budget: budget)
 ```
 
 That account admits against 250 cents per UTC day. Each attempt initially
 holds two cents. Fallback candidates and retries acquire their own holds.
 Every replica uses the same ceiling and window for a given scope. Use the
-same account from trusted definitions when restoring a C7 run. Cassette
-replay uses no funds.
+same account from trusted definitions when restoring a C7 run. Replayed
+model responses bypass reservation.
 
 Full qualified cost replaces the hold, including a measured zero. A subtotal
 can raise the hold. With no qualified final price, the hold carries forward
 until you reconcile it. Use `Postgres.pending(account)` to read a bounded
-page of pending IDs and their logical request IDs. After verifying billing,
-call `Budget.reconcile(budget, id, billed_microcents)`. An authorized operator
+page of pending IDs, their request or tool-call IDs and `held_cents`.
+After verifying billing, call `Budget.reconcile(budget, id, billed_cents)`. An authorized operator
 can use zero for a confirmed no-charge outcome. Retrying the same settlement
 is idempotent. The database retains closed receipts for this purpose.
 
-An admission failure includes `{:spend_budget_exceeded, wait}` with the
+An account refusal returns `{:usage_limit_exceeded, :budget_cents, {:retry_after_ms, wait}}` with the
 renewal delay in milliseconds or a category. `:unknown` means outstanding
 holds prevent a reliable renewal estimate. `:infinity` means the quote
 exceeds the ceiling. If the backend's receipt is missing, the run returns
-`:spend_budget_unavailable` and any committed hold remains. A first refusal
+`{:accounting_unavailable, "cost", :budget_unavailable}` and any committed hold remains. A first model refusal
 adds no model effect or request count. A Job with a certified effect-free
 preparation and finite delay records `Job.retry_at`.
 
 A full estimate may differ from the invoice, and an attempt can cost more
 than its quote. Set the quote for the amount you intend to reserve.
-Media operations and host-owned IO are outside this model-attempt budget.
 Use `usage_limits:` for retrospective execution-tree thresholds.
+
+#### Isolate budget database connections
+
+Give the spend ledger a separate supervised Ecto Repo with its own small
+pool when the same database handles busy C7 Stores. Point the Budget Repo
+at the search path where you installed the ledger. Reserve and any settlement
+that increases a hold serialize per account. A final charge within its hold
+locks only the receipt row. Set the pool size per replica to bound the
+number of Budget operations using database connections while they wait.
+
+In a PostgreSQL 17.4 loopback test with 256 concurrent synthetic model
+attempts and a pool of 32, p95 reserve plus settle fell from 405 ms to
+218 ms. The probe recorded one advisory lock per attempt for prices within
+their holds. A dedicated four-connection budget pool limited sampled
+advisory waiters to four and recorded 234 ms p95. With concurrent C7
+resumes, p95 for the full turn was 2.50 s before the change, 2.60 s with
+the shared pool and 2.65 s with separate pools. All 256 turns finished
+in each arm. The test used simulated model latency and a 1,000 ms DB pool
+queue target.
+
+### Price media and tools
+
+Pass `:spend_budget` to a direct `ExAgent.Media` operation. Media tools use
+the enclosing run's account when present. The default quote applies to
+each provider call. With `:price_per_unit_cents`, ExAgent prices available
+measurements using the following units.
+
+| Media operation | Unit |
+|---|---|
+| Transcription | Audio input millisecond |
+| Speech | Input grapheme |
+| Image generation | Output image |
+| OCR | Output page |
+
+When the unit is unavailable, the operation relies on any qualified stock
+price. A stock response can settle a qualified price even if the decoded
+result exceeds its output size limit. A request without a complete price
+keeps the quote until reconciliation.
+
+Give a separately billed tool a positive `:reservation_cents`. The run
+reserves it after authorization and before dispatch. Return a complete
+estimate or a known subtotal with `Message.Usage.with_estimated_cost/2`.
+A fixed fee can be returned after the callable confirms the charge.
+
+```elixir
+ExAgent.Tool.new(
+  name: "paid_lookup",
+  reservation_cents: 0.5,
+  call: fn _ctx, args ->
+    case MyApp.lookup(args) do
+      {:ok, value, billed_cents} ->
+        {:ok, value, ExAgent.Message.Usage.with_estimated_cost(nil, billed_cents)}
+
+      {:unconfirmed, reason} ->
+        {:unknown, reason}
+    end
+  end
+)
+```
+
+Use each quote for one charge. A tool that already bills an inner Media or
+child agent call should declare a tool quote only for an additional fee.
 
 ## Track spend by tenant
 

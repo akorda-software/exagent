@@ -117,10 +117,12 @@ defmodule ExAgent.RunError do
   usage and puts a complete provider reply in `partial.pending_response`. A confirmed
   incomplete terminal keeps its `{:incomplete_response, finish}` reason.
 
-  A shared spend refusal gives `{:spend_budget_exceeded, wait}`. The wait
+  A shared account refusal gives
+  `{:usage_limit_exceeded, :budget_cents, {:retry_after_ms, wait}}`. The wait
   is a delay in milliseconds, `:infinity` when the reservation exceeds the
   ceiling, or `:unknown` when pending charges preclude a retry estimate.
-  A backend that cannot confirm the reservation gives `:spend_budget_unavailable`.
+  A backend that cannot confirm the reservation gives
+  `{:accounting_unavailable, "cost", :budget_unavailable}`.
   These errors prevent dispatch. Before the first attempt they leave the
   request count and C7 effects unchanged.
 

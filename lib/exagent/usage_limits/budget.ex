@@ -1,20 +1,21 @@
 defmodule ExAgent.UsageLimits.Budget do
   @moduledoc stability: :candidate
   @moduledoc """
-  Shared monetary admission for model attempts billed to a host account.
+  Shared monetary admission for attempts billed to a host account.
 
   **Stability — Candidate.**
 
   Attach a budget to an agent with `:spend_budget`. Give each tenant a trusted
   adapter handle. Descendants of the execution scope inherit its budget. Each
   physical model attempt, including Fallback attempts, reserves the configured
-  amount. The first reservation is acknowledged before the logical request
-  count and C7 intent. An unused reservation can be released. An attempted
-  request with unknown cost keeps its hold until reconciliation.
+  amount. Media operations and tools with a declared reservation also use
+  the account. An attempted operation with unknown cost keeps its hold until
+  reconciliation.
 
-  Amounts are integer millionths of a cent. One cent is 1,000,000 microcents.
-  The reservation is a host quote. A qualified complete model price settles
-  the attempt at its actual estimated cost, rounded up to a microcent. A known
+  Public amounts are in cents, with fractions allowed. The adapter stores
+  integer millionths of a cent. A reservation is a host quote. A qualified
+  complete price settles the attempt at its estimated cost. Both the quote
+  and settlement round up to the next microcent when needed. A known
   subtotal may raise the hold. Select a quote that covers the expected spend;
   the eventual price can exceed it. The budget uses the model's qualified
   prices independently of a run's per-execution cost estimator.
@@ -23,26 +24,32 @@ defmodule ExAgent.UsageLimits.Budget do
   import ExAgent.CallTimeout, only: [is_finite_timeout: 1]
   alias ExAgent.{CallTimeout, Options, Run, RuntimeTask, Telemetry}
   alias ExAgent.Message.Usage
+  alias ExAgent.UsageLimits.Money
   alias __MODULE__.Adapter
 
   @label "UsageLimits.Budget"
-  @microcents 1_000_000
   @max_amount 9_223_372_036_854_775_807
   @reserved 0
   @started 1
   @closed 2
-  @unavailable {:error, :spend_budget_unavailable}
+  @unavailable {:error, {:accounting_unavailable, "cost", :budget_unavailable}}
   @unconfirmed {:error, :result_unconfirmed}
 
-  @enforce_keys [:adapter, :reservation_microcents, :timeout]
+  @enforce_keys [:adapter, :reservation_cents, :timeout]
   defstruct @enforce_keys
 
   @opaque t :: %__MODULE__{}
 
+  @typedoc "Cents, with Decimal available for amounts that need exact fractional precision."
+  @type cents :: number() | Decimal.t()
+
+  @type unavailable :: {:accounting_unavailable, String.t(), :budget_unavailable}
+
   @typedoc "A refusal before the attempt. A finite wait is in milliseconds."
   @type admission_error ::
-          {:spend_budget_exceeded, pos_integer() | :infinity | :unknown}
-          | :spend_budget_unavailable
+          {:usage_limit_exceeded, :budget_cents,
+           {:retry_after_ms, pos_integer() | :infinity | :unknown}}
+          | unavailable()
           | :deadline_exceeded
 
   @doc "Builds a budget with a backend, a positive reservation and a timeout (5,000 ms by default)."
@@ -52,8 +59,8 @@ defmodule ExAgent.UsageLimits.Budget do
       Options.validate!(
         opts,
         @label,
-        [:adapter, :reservation_microcents, timeout: CallTimeout.default()],
-        [:adapter, :reservation_microcents]
+        [:adapter, :reservation_cents, timeout: CallTimeout.default()],
+        [:adapter, :reservation_cents]
       )
 
     budget = struct!(__MODULE__, opts)
@@ -65,17 +72,17 @@ defmodule ExAgent.UsageLimits.Budget do
   def validate!(nil, _label), do: :ok
 
   def validate!(
-        %__MODULE__{adapter: adapter, reservation_microcents: amount, timeout: timeout} = budget,
+        %__MODULE__{adapter: adapter, reservation_cents: cents, timeout: timeout} = budget,
         label
       )
       when map_size(budget) == 4 do
     Options.check!(adapter?(adapter), label, :adapter, "a {Budget.Adapter, handle} tuple")
 
     Options.check!(
-      amount?(amount) and amount > 0,
+      Money.reservation?(cents),
       label,
-      :reservation_microcents,
-      "a positive signed 64-bit integer"
+      :reservation_cents,
+      "a positive amount in cents within the adapter's signed 64-bit range"
     )
 
     Options.check!(
@@ -100,27 +107,29 @@ defmodule ExAgent.UsageLimits.Budget do
   end
 
   @doc """
-  Closes a pending reservation with authoritative billing evidence. Use zero
+  Closes a pending reservation with authoritative billing evidence in cents. Use zero
   when the evidence confirms that the provider did not charge. Retrying with
   the same reservation ID and billed amount returns the same receipt. A
   different amount after closure is a settlement conflict. The host
   authorizes this operation for the budget account.
   """
-  @spec reconcile(t(), String.t(), non_neg_integer()) ::
+  @spec reconcile(t(), String.t(), cents()) ::
           :ok | {:error, Adapter.settlement_error()}
-  def reconcile(%__MODULE__{} = budget, id, billed_microcents) do
+  def reconcile(%__MODULE__{} = budget, id, billed_cents) do
     label = "#{@label}.reconcile"
     validate!(budget, label)
     Options.check!(id?(id), label, :id, "a reservation ID")
 
+    amount = Money.to_microcents(billed_cents)
+
     Options.check!(
-      amount?(billed_microcents),
+      Money.adapter_amount?(amount),
       label,
-      :amount,
-      "a non-negative signed 64-bit integer"
+      :billed_cents,
+      "a non-negative amount in cents within the adapter's signed 64-bit range"
     )
 
-    case submit(budget, id, {:priced, billed_microcents}, CallTimeout.deadline(budget.timeout)) do
+    case submit(budget, id, {:priced, amount}, CallTimeout.deadline(budget.timeout)) do
       :ok ->
         :ok
 
@@ -137,11 +146,14 @@ defmodule ExAgent.UsageLimits.Budget do
   end
 
   @doc false
-  def reserve(nil, _request, _deadline), do: {:ok, nil}
+  def reserve(config, request_id, deadline, quote_cents \\ nil)
 
-  def reserve(%__MODULE__{adapter: {adapter, handle}} = config, request_id, deadline) do
+  def reserve(nil, _request, _deadline, _quote), do: {:ok, nil}
+
+  def reserve(%__MODULE__{adapter: {adapter, handle}} = config, request_id, deadline, quote) do
     id = Run.new_id("spend")
-    request = %{id: id, request_id: request_id, amount: config.reservation_microcents}
+    amount = Money.to_microcents(quote || config.reservation_cents)
+    request = %{id: id, request_id: request_id, amount: amount}
 
     reply =
       invoke(operation_deadline(config, deadline), @unavailable, fn timeout ->
@@ -165,7 +177,7 @@ defmodule ExAgent.UsageLimits.Budget do
   end
 
   defp admission({:deny, delay}) when delay in [:infinity, :unknown] or delay in 1..@max_amount,
-    do: {:error, {:spend_budget_exceeded, delay}}
+    do: {:error, {:usage_limit_exceeded, :budget_cents, {:retry_after_ms, delay}}}
 
   defp admission(_), do: @unavailable
 
@@ -243,9 +255,9 @@ defmodule ExAgent.UsageLimits.Budget do
          %{"subtotal_cents" => cents, "availability" => coverage}
          when coverage in ["available", "partial"] and is_number(cents) <-
            Usage.qualify(usage).accounting["cost"] do
-      amount = microcents(cents)
+      amount = Money.to_microcents(cents)
 
-      if coverage == "available" and amount?(amount),
+      if coverage == "available" and Money.adapter_amount?(amount),
         do: {:priced, amount},
         else: {:partial, min(amount, @max_amount)}
     else
@@ -254,16 +266,6 @@ defmodule ExAgent.UsageLimits.Budget do
   end
 
   defp price(_), do: :unknown
-
-  defp microcents(cents) when is_integer(cents), do: cents * @microcents
-
-  defp microcents(cents) when cents <= div(@max_amount, @microcents) + 1,
-    do: ceil(cents * @microcents)
-
-  defp microcents(_), do: @max_amount + 1
-
-  @doc false
-  def amount?(value), do: value in 0..@max_amount
 
   @doc false
   def id?(value), do: is_binary(value) and byte_size(value) in 1..128 and String.valid?(value)

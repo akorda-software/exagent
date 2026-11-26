@@ -8,6 +8,7 @@ defmodule ExAgent.Continuation.JobAdmission do
   @queue_full_delay_ms 1_000
   @migration_required {:rate_limiter_migration_required, 1}
   @quota_schema_missing %{"reason" => "rate_limiter_migration_required", "version" => 1}
+  # These tags are part of the persisted Job receipt and its validated shape.
   @spend_reason "spend_budget_exceeded"
   @spend_unavailable %{"reason" => "spend_budget_unavailable"}
 
@@ -47,13 +48,15 @@ defmodule ExAgent.Continuation.JobAdmission do
   def refusal({:rate_limited, _, wait}) when wait in [:infinity, :queue_full, :unknown],
     do: Atom.to_string(wait)
 
-  def refusal({:spend_budget_exceeded, wait}) when is_integer(wait) and wait > 0,
-    do: spend_wait(if(Record.timestamp?(wait), do: wait, else: "infinity"))
+  def refusal({:usage_limit_exceeded, :budget_cents, {:retry_after_ms, wait}})
+      when is_integer(wait) and wait > 0,
+      do: spend_wait(if(Record.timestamp?(wait), do: wait, else: "infinity"))
 
-  def refusal({:spend_budget_exceeded, wait}) when wait in [:infinity, :unknown],
-    do: spend_wait(Atom.to_string(wait))
+  def refusal({:usage_limit_exceeded, :budget_cents, {:retry_after_ms, wait}})
+      when wait in [:infinity, :unknown],
+      do: spend_wait(Atom.to_string(wait))
 
-  def refusal(:spend_budget_unavailable), do: @spend_unavailable
+  def refusal({:accounting_unavailable, "cost", :budget_unavailable}), do: @spend_unavailable
   def refusal(:deadline_exceeded), do: "deadline_exceeded"
   def refusal(@migration_required), do: @quota_schema_missing
   def refusal(_), do: nil
@@ -121,11 +124,15 @@ defmodule ExAgent.Continuation.JobAdmission do
          refusal_error("rate_limiter_migration_required (version 1)", status, nil)}
 
       @spend_unavailable ->
-        {%{type: "spend_budget_unavailable"},
-         refusal_error("spend_budget_unavailable", status, nil)}
+        {%{type: "accounting_unavailable", dimension: "cost", cause: "budget_unavailable"},
+         refusal_error("accounting_unavailable (budget_cents)", status, nil)}
 
       %{"wait_ms" => nil} ->
         deadline_diagnostic()
+
+      %{"reason" => @spend_reason, "wait_ms" => wait, "retry_at" => at} ->
+        {%{type: "usage_limit_exceeded", limit: "budget_cents", wait_ms: wait_value(wait)},
+         refusal_error(wait_error("usage_limit_exceeded (budget_cents)", wait), status, at)}
 
       %{"wait_ms" => wait, "retry_at" => at} = refusal ->
         type = Map.get(refusal, "reason", "rate_limited")

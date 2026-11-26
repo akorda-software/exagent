@@ -143,11 +143,11 @@ defmodule ExAgent.Run.RateAdmission do
     end)
   end
 
-  def request_error({:spend_budget_exceeded, _} = reason),
+  def request_error({:usage_limit_exceeded, :budget_cents, {:retry_after_ms, _}} = reason),
     do: RequestError.wrap(reason, :spend_budget)
 
-  def request_error(:spend_budget_unavailable),
-    do: RequestError.wrap(:spend_budget_unavailable, :spend_budget)
+  def request_error({:accounting_unavailable, "cost", :budget_unavailable} = reason),
+    do: RequestError.wrap(reason, :spend_budget)
 
   def request_error(reason), do: RequestError.wrap(reason, :rate_limiter)
 

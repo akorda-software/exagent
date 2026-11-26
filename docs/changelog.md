@@ -101,6 +101,17 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   qualified costs. An effect-free durable Job can wait for a confirmed
   renewal. [Migration](guides/migration.md#enable-a-shared-spend-budget)
 
+- Shared budget APIs take cents, including fractional cents, in
+  `reservation_cents`, PostgreSQL `limit_cents` and `Budget.reconcile/3`.
+  `Postgres.pending/2` reports `held_cents`. Shared refusals use the
+  `usage_limit_exceeded` and `accounting_unavailable` reasons. Media
+  requests and tools with `reservation_cents` reserve against the same
+  account. Incomplete prices keep their hold. PostgreSQL checks account
+  policy and reserves in one statement after acquiring the lock. A final
+  charge within its hold locks only the receipt row. Existing balances and
+  C7 refusal receipts remain readable.
+  [Migration](guides/migration.md#enable-a-shared-spend-budget)
+
 - **Bounded logical model labels.** The `model` metadata on logical request
   events uses the same 256-byte bound and `"other"` fallback as model attempts.
   [Migration](guides/migration.md#measure-model-attempts)

@@ -23,7 +23,7 @@ defmodule ExAgent.UsageLimits.Budget.Adapter do
   @type request :: %{id: String.t(), request_id: String.t(), amount: pos_integer()}
   @type settlement :: :unused | {:partial | :priced, non_neg_integer()}
   @type settlement_error ::
-          :spend_budget_unavailable
+          ExAgent.UsageLimits.Budget.unavailable()
           | :result_unconfirmed
           | :budget_reservation_not_found
           | :budget_settlement_conflict
@@ -32,7 +32,7 @@ defmodule ExAgent.UsageLimits.Budget.Adapter do
   @callback reserve(handle :: term(), request(), timeout_ms :: pos_integer()) ::
               :ok
               | {:deny, pos_integer() | :infinity | :unknown}
-              | {:error, :spend_budget_unavailable}
+              | {:error, ExAgent.UsageLimits.Budget.unavailable()}
 
   @doc "Applies the evidence to an existing reservation within the relative IO budget."
   @callback settle(handle :: term(), String.t(), settlement(), timeout_ms :: pos_integer()) ::

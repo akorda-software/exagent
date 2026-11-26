@@ -7,7 +7,8 @@ if Code.ensure_loaded?(Ecto) do
     **Stability — Candidate.**
 
     Apply `migration_sql/1` on the Repo's search path. Construct a handle per
-    tenant with the same initial ceiling and window length across replicas.
+    tenant with the same initial ceiling in cents and window length across
+    replicas. The ceiling rounds down to a whole microcent.
     The first reservation binds the policy for that account. A handle with
     different limits cannot reserve. PostgreSQL's clock determines fixed
     windows aligned to the Unix epoch.
@@ -15,6 +16,11 @@ if Code.ensure_loaded?(Ecto) do
     A settled charge counts in the window in which it was reserved. Pending
     holds count in every window until evidence closes them. An empty window
     can therefore still refuse requests with `:unknown` for the wait.
+    A settlement that fits its hold only locks the receipt row. Reservations
+    and settlements that can increase the balance use the account lock.
+    Size the Budget Repo's pool separately from a busy C7 Store's pool
+    to bound the connections waiting on a hot account.
+
     Use `pending/2` to locate holds and `ExAgent.UsageLimits.Budget.reconcile/3`
     to apply verified amounts. The schema retains closed receipts for
     idempotence. A host retention policy may purge old closed rows, ending
@@ -26,10 +32,11 @@ if Code.ensure_loaded?(Ecto) do
     import ExAgent.CallTimeout, only: [is_finite_timeout: 1]
     alias ExAgent.{CallTimeout, Options}
     alias ExAgent.UsageLimits.Budget
+    alias ExAgent.UsageLimits.Money
     alias Budget.Adapter
 
     @label "UsageLimits.Budget.Postgres"
-    @unavailable {:error, :spend_budget_unavailable}
+    @unavailable {:error, {:accounting_unavailable, "cost", :budget_unavailable}}
     @unconfirmed {:error, :result_unconfirmed}
     @missing {:error, :budget_reservation_not_found}
     @conflict {:error, :budget_settlement_conflict}
@@ -42,14 +49,14 @@ if Code.ensure_loaded?(Ecto) do
     @type pending :: %{
             id: String.t(),
             request_id: String.t(),
-            held_microcents: pos_integer(),
+            held_cents: Budget.cents(),
             reserved_at: non_neg_integer()
           }
 
     @doc "Builds a scoped handle with a positive limit and a fixed window in milliseconds."
     @spec new(module(), keyword()) :: t()
     def new(repo, opts) do
-      keys = [:scope, :limit_microcents, :window_ms]
+      keys = [:scope, :limit_cents, :window_ms]
       opts = Options.validate!(opts, @label, keys, keys)
 
       Options.check!(
@@ -61,19 +68,19 @@ if Code.ensure_loaded?(Ecto) do
       )
 
       scope = opts[:scope]
-      limit = opts[:limit_microcents]
+      limit = Money.to_microcents(opts[:limit_cents], :floor)
       window = opts[:window_ms]
       Options.check!(is_binary(scope) and scope != "", @label, :scope, "a nonempty binary")
 
       Options.check!(
-        Budget.amount?(limit) and limit > 0,
+        Money.adapter_amount?(limit) and limit > 0,
         @label,
-        :limit_microcents,
-        "a positive signed 64-bit integer"
+        :limit_cents,
+        "a positive amount in cents within the adapter's signed 64-bit range"
       )
 
       Options.check!(
-        Budget.amount?(window) and window > 0,
+        Money.adapter_amount?(window) and window > 0,
         @label,
         :window_ms,
         "a positive signed 64-bit integer"
@@ -136,7 +143,7 @@ if Code.ensure_loaded?(Ecto) do
     `:timeout` (5,000 ms by default). An empty list means this page has no
     pending reservations. The host authorizes account selection.
     """
-    @spec pending(t(), keyword()) :: {:ok, [pending()]} | {:error, :spend_budget_unavailable}
+    @spec pending(t(), keyword()) :: {:ok, [pending()]} | {:error, Budget.unavailable()}
     def pending(%__MODULE__{repo: repo, scope: scope}, opts \\ []) do
       label = "#{@label}.pending"
 
@@ -174,7 +181,12 @@ if Code.ensure_loaded?(Ecto) do
         {:ok, %{rows: rows}} ->
           {:ok,
            Enum.map(rows, fn [id, request, held, reserved_at] ->
-             %{id: id, request_id: request, held_microcents: held, reserved_at: reserved_at}
+             %{
+               id: id,
+               request_id: request,
+               held_cents: Money.from_microcents(held),
+               reserved_at: reserved_at
+             }
            end)}
 
         _ ->
@@ -190,18 +202,19 @@ if Code.ensure_loaded?(Ecto) do
     @spec reserve(t(), Adapter.request(), pos_integer()) ::
             :ok
             | {:deny, pos_integer() | :infinity | :unknown}
-            | {:error, :spend_budget_unavailable}
+            | {:error, Budget.unavailable()}
     def reserve(
           %__MODULE__{} = ledger,
           %{id: id, request_id: request_id, amount: amount},
           timeout
         )
         when is_finite_timeout(timeout) and timeout > 0 do
-      if Budget.id?(id) and Budget.id?(request_id) and Budget.amount?(amount) and amount > 0 do
-        transaction(ledger, timeout, @unavailable, fn opts ->
-          with :ok <- bind_account(ledger, opts) do
-            reserve_amount(ledger, id, request_id, amount, opts)
-          end
+      if Budget.id?(id) and Budget.id?(request_id) and Money.adapter_amount?(amount) and
+           amount > 0 do
+        opts = query_opts(timeout)
+
+        transaction(ledger, opts, @unavailable, fn ->
+          reserve_amount(ledger, id, request_id, amount, opts)
         end)
       else
         @unavailable
@@ -210,28 +223,21 @@ if Code.ensure_loaded?(Ecto) do
 
     def reserve(_, _, _), do: @unavailable
 
-    defp bind_account(ledger, opts) do
-      sql = """
-      WITH created AS (
-        INSERT INTO exagent_spend_budget_accounts (scope, limit_microcents, window_ms)
-        VALUES ($1, $2, $3) ON CONFLICT (scope) DO NOTHING RETURNING scope
-      )
-      SELECT scope FROM created
-      UNION ALL
-      SELECT scope FROM exagent_spend_budget_accounts
-      WHERE scope = $1 AND limit_microcents = $2 AND window_ms = $3
-      """
-
-      case ledger.repo.query(sql, [ledger.scope, ledger.limit, ledger.window], opts) do
-        {:ok, %{rows: [[_scope]]}} -> :ok
-        _ -> @unavailable
-      end
-    end
-
     defp reserve_amount(ledger, id, request_id, amount, opts) do
       sql = """
-      WITH instant AS MATERIALIZED (
+      WITH account AS MATERIALIZED (
+        SELECT limit_microcents, window_ms FROM exagent_spend_budget_accounts WHERE scope = $1
+      ), created AS (
+        INSERT INTO exagent_spend_budget_accounts (scope, limit_microcents, window_ms)
+        SELECT $1, $6, $4 WHERE NOT EXISTS (SELECT 1 FROM account)
+        ON CONFLICT (scope) DO NOTHING RETURNING limit_microcents, window_ms
+      ), policy AS (
+        SELECT limit_microcents, window_ms FROM account
+        UNION ALL
+        SELECT limit_microcents, window_ms FROM created
+      ), instant AS MATERIALIZED (
         SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS now_ms
+        FROM policy WHERE limit_microcents = $6 AND window_ms = $4
       ), bucket AS (
         SELECT now_ms, now_ms / $4::bigint * $4::bigint AS start_ms FROM instant
       ), totals AS (
@@ -285,40 +291,76 @@ if Code.ensure_loaded?(Ecto) do
     def settle(%__MODULE__{} = ledger, id, outcome, timeout)
         when is_finite_timeout(timeout) and timeout > 0 do
       if Budget.id?(id) and settlement?(outcome) do
-        transaction(ledger, timeout, @unconfirmed, fn opts ->
-          settle_amount(ledger, id, outcome, opts)
-        end)
+        if ledger.repo.in_transaction?(),
+          do: @unconfirmed,
+          else: settle_outcome(ledger, id, outcome, query_opts(timeout))
       else
         @unavailable
       end
+    rescue
+      _ -> @unconfirmed
+    catch
+      :exit, _ -> @unconfirmed
     end
 
     def settle(_, _, _, _), do: @unavailable
 
     defp settlement?(:unused), do: true
-    defp settlement?({tag, amount}) when tag in [:priced, :partial], do: Budget.amount?(amount)
+
+    defp settlement?({tag, amount}) when tag in [:priced, :partial],
+      do: Money.adapter_amount?(amount)
+
     defp settlement?(_), do: false
 
-    defp settle_amount(ledger, id, :unused, opts),
-      do: settle_amount(ledger, id, {:priced, 0}, opts)
+    defp settle_outcome(ledger, id, :unused, opts),
+      do: settle_outcome(ledger, id, {:priced, 0}, opts)
 
-    defp settle_amount(ledger, id, {:priced, amount}, opts) do
+    defp settle_outcome(ledger, id, {:priced, amount}, opts) do
+      # A charge within the hold can only reduce counted spend. UPDATE's
+      # row lock makes checking the hold and settling it atomic. Increasing
+      # spend must serialize with reserve's snapshot under the account lock.
+      case settle_priced(ledger, id, amount, false, opts) do
+        {:ok, result} ->
+          result
+
+        :needs_lock ->
+          transaction(ledger, opts, @unconfirmed, fn ->
+            settle_priced(ledger, id, amount, true, opts)
+          end)
+
+        error ->
+          error
+      end
+    end
+
+    defp settle_outcome(ledger, id, {:partial, amount}, opts) do
+      transaction(ledger, opts, @unconfirmed, fn ->
+        settle_partial(ledger, id, amount, opts)
+      end)
+    end
+
+    defp settle_priced(ledger, id, amount, locked?, opts) do
       sql = """
       UPDATE exagent_spend_budget_reservations
       SET charged_microcents = coalesce(charged_microcents, $3)
       WHERE scope = $1 AND id = $2
+        AND ($4 OR (
+          current_setting('transaction_isolation') = 'read committed'
+          AND (charged_microcents IS NOT NULL OR $3 <= held_microcents)
+        ))
       RETURNING charged_microcents
       """
 
-      case ledger.repo.query(sql, [ledger.scope, id, amount], opts) do
+      case ledger.repo.query(sql, [ledger.scope, id, amount, locked?], opts) do
         {:ok, %{rows: [[^amount]]}} -> {:ok, :ok}
         {:ok, %{rows: [[_]]}} -> {:ok, @conflict}
+        {:ok, %{rows: []}} when not locked? -> :needs_lock
         {:ok, %{rows: []}} -> {:ok, @missing}
         _ -> @unconfirmed
       end
     end
 
-    defp settle_amount(ledger, id, {:partial, amount}, opts) do
+    defp settle_partial(ledger, id, amount, opts) do
       sql = """
       UPDATE exagent_spend_budget_reservations
       SET held_microcents = CASE
@@ -337,11 +379,10 @@ if Code.ensure_loaded?(Ecto) do
 
     defp transaction(
            %{repo: repo, scope: <<lock::signed-64, _::binary>>},
-           timeout,
+           opts,
            failure,
            operation
          ) do
-      opts = query_opts(timeout)
       sql = "SELECT current_setting('transaction_isolation'), pg_advisory_xact_lock($1::bigint)"
 
       # Take the lock in a separate statement. The READ COMMITTED snapshot
@@ -350,7 +391,7 @@ if Code.ensure_loaded?(Ecto) do
         case repo.transact(
                fn ->
                  case repo.query(sql, [lock], opts) do
-                   {:ok, %{rows: [["read committed", _]]}} -> operation.(opts)
+                   {:ok, %{rows: [["read committed", _]]}} -> operation.()
                    _ -> failure
                  end
                end,

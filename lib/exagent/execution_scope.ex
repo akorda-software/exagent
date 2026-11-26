@@ -110,6 +110,11 @@ defmodule ExAgent.ExecutionScope do
     }
 
   @doc false
+  def spend_budget(scope, fallback \\ nil)
+  def spend_budget(%__MODULE__{admission: {_, budget}}, fallback), do: budget || fallback
+  def spend_budget(_scope, fallback), do: fallback
+
+  @doc false
   def check_lease(nil), do: :ok
   def check_lease(scope), do: call(scope.pid, {:check_lease, scope.token})
 

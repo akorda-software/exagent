@@ -238,6 +238,21 @@ defmodule ExAgent.Message.Usage do
   defp available(n) when is_integer(n) and n >= 0, do: "available"
   defp available(_), do: "unavailable"
 
+  @doc """
+  Attach a host price in cents. Pass a number for a complete estimate or
+  `{:partial, cents}` for a known subtotal. Use zero only when it is known.
+  Passing `nil` as usage starts a report with no token measurements.
+  """
+  @spec with_estimated_cost(t() | nil, number() | {:partial, number()}) :: t()
+  def with_estimated_cost(usage, cents) when is_number(cents) and cents >= 0,
+    do: with_cost(usage, cents, "estimator")
+
+  def with_estimated_cost(usage, {:partial, cents}) when is_number(cents) and cents >= 0,
+    do: with_cost(usage, cents, "estimator", false)
+
+  def with_estimated_cost(_, _),
+    do: raise(ArgumentError, "expected a non-negative price in cents")
+
   @doc false
   def with_cost(usage, cents, source, complete? \\ true) do
     usage = qualify(usage)

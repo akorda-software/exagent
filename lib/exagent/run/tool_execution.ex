@@ -11,7 +11,7 @@ defmodule ExAgent.Run.ToolExecution do
   alias ExAgent.Retention
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run
-  alias ExAgent.Run.{Capabilities, DurableToolExecution, Handoff, Lifecycle, Restore}
+  alias ExAgent.Run.{Capabilities, DurableToolExecution, Handoff, Lifecycle, Restore, ToolBudget}
 
   @hook_notice "The tool preparation hook failed."
   @not_admitted_notice "The tool call was stopped before it ran."
@@ -224,6 +224,8 @@ defmodule ExAgent.Run.ToolExecution do
             error -> {error, call, args, :model}
           end
 
+        {permission, hold} = monetary_admission(permission, tool, state, call)
+
         {permission, ctx, effect_attempt} =
           case permission do
             {:allow, key, id} -> {:allow, %{ctx | idempotency_key: key}, id}
@@ -238,8 +240,13 @@ defmodule ExAgent.Run.ToolExecution do
                  :ok <- ExecutionScope.check_lease(scope) do
               :allow
             else
-              :stopped -> :guardrail_stopped
-              {:error, _} = error -> error
+              :stopped ->
+                ToolBudget.release(hold)
+                :guardrail_stopped
+
+              {:error, _} = error ->
+                ToolBudget.release(hold)
+                error
             end
           else
             permission
@@ -265,6 +272,9 @@ defmodule ExAgent.Run.ToolExecution do
           {:error, {:tool_requires_deferral, _} = reason} ->
             {not_admitted_return(call), false, reason}
 
+          {:budget_refused, reason} ->
+            {not_admitted_return(call), false, reason}
+
           {:error, {kind, _, :tool_input, _} = reason}
           when kind in [:guardrail_tripped, :capability_failed] ->
             {not_admitted_return(call), false, reason}
@@ -286,7 +296,7 @@ defmodule ExAgent.Run.ToolExecution do
                   delegated_outcome(tool, ctx, state, call)
 
                 true ->
-                  invoke_live(tool, ctx, state, call, args)
+                  ToolBudget.invoke(hold, fn -> invoke_live(tool, ctx, state, call, args) end)
               end
 
             outcome = deferral(outcome, call, state)
@@ -341,6 +351,22 @@ defmodule ExAgent.Run.ToolExecution do
         end
     end
   end
+
+  defp monetary_admission({:budget_reserved, permission, hold}, _, _, _),
+    do: {permission, hold}
+
+  defp monetary_admission(:allow, tool, %Run{continuation: nil} = state, call) do
+    if Handoff.destination(state, call.tool_name) do
+      {:allow, nil}
+    else
+      case ToolBudget.reserve(tool, state, call) do
+        {:ok, hold} -> {:allow, hold}
+        {:error, reason} -> {{:budget_refused, reason}, nil}
+      end
+    end
+  end
+
+  defp monetary_admission(permission, _, _, _), do: {permission, nil}
 
   # Admission returns the call to execute and where its arguments came from. A
   # reviewer's edit (persisted or from the synchronous callback) is revalidated

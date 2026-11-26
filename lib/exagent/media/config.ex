@@ -2,6 +2,7 @@ defmodule ExAgent.Media.Config do
   @moduledoc false
 
   alias ExAgent.{CallTimeout, Options, RateLimiter}
+  alias ExAgent.UsageLimits.{Budget, Money}
 
   @defaults [
     max_input_bytes: 1_048_576,
@@ -9,6 +10,8 @@ defmodule ExAgent.Media.Config do
     max_items: 64,
     timeout: 30_000,
     rate_limiter: nil,
+    spend_budget: nil,
+    price_per_unit_cents: nil,
     estimated_tokens: nil,
     req_llm: []
   ]
@@ -25,6 +28,7 @@ defmodule ExAgent.Media.Config do
     end
 
     CallTimeout.validate!(config.timeout)
+    Budget.validate!(config.spend_budget, @label)
 
     check!(
       is_nil(config.rate_limiter) or RateLimiter.server?(config.rate_limiter),
@@ -37,6 +41,14 @@ defmodule ExAgent.Media.Config do
         (is_integer(config.estimated_tokens) and config.estimated_tokens > 0),
       :estimated_tokens,
       "nil or a positive token reservation"
+    )
+
+    rate = config.price_per_unit_cents
+
+    check!(
+      is_nil(rate) or (is_number(rate) and Money.adapter_amount?(Money.to_microcents(rate))),
+      :price_per_unit_cents,
+      "nil or a non-negative rate in cents within the adapter's signed 64-bit range"
     )
 
     case ReqLLM.model(model) do

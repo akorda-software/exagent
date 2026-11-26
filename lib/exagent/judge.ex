@@ -444,7 +444,6 @@ defmodule ExAgent.Judge do
        when reason in [
               :deadline_exceeded,
               :rate_limiter_unavailable,
-              :spend_budget_unavailable,
               :execution_scope_closed,
               :cancelled,
               :continuation_child_descriptor_required,
@@ -464,8 +463,7 @@ defmodule ExAgent.Judge do
   defp run_limit?({reason, _})
        when reason in [
               :concurrency_limit_exceeded,
-              :cost_estimation_failed,
-              :spend_budget_exceeded
+              :cost_estimation_failed
             ],
        do: true
 

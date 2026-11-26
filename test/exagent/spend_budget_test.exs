@@ -2,7 +2,9 @@ defmodule ExAgent.SpendBudgetTest do
   use ExUnit.Case, async: true
 
   alias ExAgent.{Classifier, Continuation, Message, Run, RunError, Store}
+  alias ExAgent.Coordination.{Composition, Flow}
   alias ExAgent.Message.Usage
+  alias ExAgent.Message.Part.ToolCall
   alias ExAgent.Models.{Fallback, Test}
   alias ExAgent.UsageLimits.Budget
 
@@ -30,6 +32,164 @@ defmodule ExAgent.SpendBudgetTest do
     end
   end
 
+  for stream? <- [false, true] do
+    @stream stream?
+
+    test "a tool settles qualified prices and retains unknown holds, stream=#{stream?}" do
+      budget = Budget.new(adapter: {Adapter, %{owner: self()}}, reservation_cents: 0.02)
+      call = tool_call("metered")
+      tool = priced_tool("metered", self(), Usage.with_estimated_cost(nil, 0.125))
+      unknown = priced_tool("unknown", self(), nil)
+      model = %Test{script: [call, tool_call("unknown"), response(0)]}
+      agent = ExAgent.new(model: model, tools: [tool, unknown], spend_budget: budget)
+
+      if @stream do
+        assert {:result, %{output: "answer"}} = Enum.at(ExAgent.run_stream(agent, "prompt"), -1)
+      else
+        assert {:ok, %{output: "answer"}} = ExAgent.run(agent, "prompt")
+      end
+
+      assert_received {:reserve, _, %{id: priced, amount: 500_000}, _}
+      assert_received {:tool_called, "metered"}
+      assert_received {:settle, ^priced, {:priced, 125_000}}
+      assert_received {:reserve, _, %{id: unpriced, amount: 500_000}, _}
+      assert_received {:tool_called, "unknown"}
+      refute_received {:settle, ^unpriced, _}
+    end
+  end
+
+  test "a priced C7 tool is refused before its intent and callable" do
+    {store, continuation} = continuation()
+    attempts = :atomics.new(1, [])
+
+    reserve = fn ->
+      if :atomics.add_get(attempts, 1, 1) == 1, do: :ok, else: {:deny, :unknown}
+    end
+
+    budget =
+      Budget.new(adapter: {Adapter, %{owner: self(), reserve: reserve}}, reservation_cents: 0.02)
+
+    model = %Test{script: [tool_call("metered"), response(0)]}
+    tool = priced_tool("metered", self(), nil)
+    agent = ExAgent.new(model: model, tools: [tool], spend_budget: budget)
+
+    assert {:error,
+            %RunError{reason: {:usage_limit_exceeded, :budget_cents, {:retry_after_ms, :unknown}}}} =
+             ExAgent.run(agent, "prompt", continuation: continuation)
+
+    assert_received {:reserve, _, %{amount: 500_000}, _}
+    refute_received {:tool_called, "metered"}
+
+    assert {:ok, %{effects: effects, record: record}} =
+             Continuation.get(store, continuation.id, diagnostics: true)
+
+    assert [%{status: :not_executed, idempotency_key: nil, effect_id: id}] =
+             Enum.filter(effects, &(&1.kind == :tool))
+
+    assert get_in(record, ["execution", "effects", id, "intent", "payload", "phase"]) ==
+             "pre_dispatch"
+  end
+
+  test "an approved C7 tool reserves only when the host resumes it" do
+    {store, config} = continuation()
+
+    tool = %{
+      priced_tool("metered", self(), Usage.with_estimated_cost(nil, 0))
+      | requires_approval: true
+    }
+
+    model = %Test{script: [tool_call("metered"), response(0)]}
+    agent = ExAgent.new(model: model, tools: [tool], spend_budget: budget())
+
+    assert {:ok, %{status: :paused}} = ExAgent.run(agent, "prompt", continuation: config)
+    assert_received {:reserve, _, %{amount: 20_000}, _}
+    refute_received {:reserve, _, _, _}
+    refute_received {:tool_called, "metered"}
+    assert {:ok, [pending]} = Continuation.pending(store, config.id)
+
+    assert {:ok, %{continuation: ready}} =
+             Continuation.decide(store, pending, :approve,
+               actor: :host,
+               authorize: fn :host, :approve, _ -> {:ok, "human"} end
+             )
+
+    assert {:ok, %{output: "answer"}} = ExAgent.resume(agent, ready, continuation: config)
+    assert_received {:reserve, _, %{id: id, amount: 500_000}, _}
+    assert_received {:settle, ^id, {:priced, 0}}
+    assert_received {:tool_called, "metered"}
+    refute_received {:tool_called, "metered"}
+  end
+
+  test "fractional cents round up once at reservation and reconciliation" do
+    opts = [adapter: {Adapter, %{owner: self()}}, reservation_cents: 0.00006000001]
+    budget = Budget.new(opts)
+    agent = agent(budget, model(self(), :answer, response(0.00006)))
+
+    assert {:ok, %{output: "answer"}} = ExAgent.run(agent, "prompt")
+    assert_received {:reserve, _, %{id: id, amount: 61}, _}
+    assert_received {:settle, ^id, {:priced, 60}}
+
+    assert :ok = Budget.reconcile(budget, "ledger-id", 0.00006000001)
+    assert_received {:settle, "ledger-id", {:priced, 61}}
+  end
+
+  for workflow <- [Composition, Flow] do
+    @workflow workflow
+
+    test "#{inspect(workflow)} persists a priced refusal without dispatch" do
+      {store, config} = continuation()
+      attempts = :atomics.new(1, [])
+
+      reserve = fn ->
+        if :atomics.add_get(attempts, 1, 1) == 1, do: :ok, else: {:deny, 123}
+      end
+
+      tool = priced_tool("metered", self(), nil)
+      model = %Test{script: [tool_call("metered"), response(0)]}
+      agent = ExAgent.new(model: model, tools: [tool], spend_budget: budget(reserve: reserve))
+
+      step =
+        config
+        |> Map.take([:definition, :policy, :model_ref, :model_codec])
+        |> Map.merge(%{id: "step", agent: agent, output_ref: %{"id" => "text", "version" => "1"}})
+
+      opts = [id: "priced-tools", version: "1", steps: [step]]
+      opts = if @workflow == Flow, do: [kind: :parallel] ++ opts, else: opts
+      workflow = @workflow.new(opts)
+      root = Map.take(config, [:store, :id, :durability, :expires_at, :lease_ms, :policy])
+      reason = {:usage_limit_exceeded, :budget_cents, {:retry_after_ms, 123}}
+
+      assert {:error, %RunError{reason: ^reason}} =
+               @workflow.run(workflow, "prompt", continuation: root)
+
+      assert_received {:reserve, _, %{amount: 500_000}, _}
+      refute_received {:tool_called, "metered"}
+
+      assert {:ok, %{effects: [%{kind: :model, status: :succeeded}], record: record}} =
+               Continuation.get(store, config.id, diagnostics: true)
+
+      [batch] = Map.values(get_in(record, ~w(execution progress runtime tool_batches)))
+      call = batch["calls"]["metered"]
+      assert call["state"] == "settled"
+      assert call["source"] == %{"kind" => "host", "reason" => "admission_error"}
+      assert call["control"]["error"]["details"] == %{"limit" => "budget_cents", "wait_ms" => 123}
+    end
+  end
+
+  defp tool_call(name),
+    do: {:tool_calls, [%ToolCall{tool_name: name, tool_call_id: name, args: %{}}]}
+
+  defp priced_tool(name, owner, usage) do
+    ExAgent.Tool.new(
+      name: name,
+      reservation_cents: 0.5,
+      call: fn _, _ ->
+        send(owner, {:tool_called, name})
+        if usage, do: {:ok, "ok", usage}, else: {:ok, "ok"}
+      end
+    )
+  end
+
   defmodule Choice do
     @behaviour Classifier
     defstruct [:owner, :outcome]
@@ -51,7 +211,8 @@ defmodule ExAgent.SpendBudgetTest do
     assert {:error,
             %RunError{
               reason:
-                {:capability_failed, ExAgent.Guardrail, :input, {:spend_budget_exceeded, 200}},
+                {:capability_failed, ExAgent.Guardrail, :input,
+                 {:usage_limit_exceeded, :budget_cents, {:retry_after_ms, 200}}},
               partial: %{request_count: 0}
             }} = ExAgent.run(agent, "input")
 
@@ -114,7 +275,11 @@ defmodule ExAgent.SpendBudgetTest do
     budget = budget(reserve: fn -> {:deny, 200} end)
     agent = agent(budget, model(self(), :blocked, "unexpected"))
 
-    assert {:error, %RunError{reason: {:spend_budget_exceeded, 200}, partial: partial}} =
+    assert {:error,
+            %RunError{
+              reason: {:usage_limit_exceeded, :budget_cents, {:retry_after_ms, 200}},
+              partial: partial
+            }} =
              ExAgent.run(agent, "prompt", continuation: continuation)
 
     assert partial.request_count == 0
@@ -128,7 +293,11 @@ defmodule ExAgent.SpendBudgetTest do
     budget = budget(timeout: 100, reserve: fn -> Process.sleep(:infinity) end)
     agent = agent(budget, model(self(), :blocked, "unexpected"))
 
-    assert {:error, %RunError{reason: :spend_budget_unavailable, partial: partial}} =
+    assert {:error,
+            %RunError{
+              reason: {:accounting_unavailable, "cost", :budget_unavailable},
+              partial: partial
+            }} =
              ExAgent.run(agent, "prompt", continuation: continuation, stream_text: true)
 
     assert partial.request_count == 0
@@ -237,7 +406,10 @@ defmodule ExAgent.SpendBudgetTest do
       end
 
       assert {:error,
-              %RunError{reason: {:spend_budget_exceeded, 200}, partial: %{request_count: 1}}} =
+              %RunError{
+                reason: {:usage_limit_exceeded, :budget_cents, {:retry_after_ms, 200}},
+                partial: %{request_count: 1}
+              }} =
                ExAgent.run(agent(budget(reserve: reserve), fallback), "prompt",
                  stream_text: stream?
                )
@@ -287,7 +459,14 @@ defmodule ExAgent.SpendBudgetTest do
       )
 
     assert {:ok, %{output: "answer"}} = ExAgent.run(parent, "parent")
-    assert_received {:child, {:error, %RunError{reason: {:spend_budget_exceeded, :unknown}}}}
+
+    assert_received {:child,
+                     {:error,
+                      %RunError{
+                        reason:
+                          {:usage_limit_exceeded, :budget_cents, {:retry_after_ms, :unknown}}
+                      }}}
+
     refute_received {:provider, :child}
     assert :atomics.get(attempts, 1) == 2
   end
@@ -359,7 +538,8 @@ defmodule ExAgent.SpendBudgetTest do
              ExAgent.run(agent, "question", continuation: config)
 
     assert reason ==
-             {:output_validation_failed, {:judge_failed, {:spend_budget_exceeded, :unknown}}}
+             {:output_validation_failed,
+              {:judge_failed, {:usage_limit_exceeded, :budget_cents, {:retry_after_ms, :unknown}}}}
 
     assert :atomics.get(attempts, 1) == 2
     refute_received {:provider, :review}
@@ -400,7 +580,7 @@ defmodule ExAgent.SpendBudgetTest do
 
     Budget.new(
       adapter: {Adapter, Map.new([owner: self()] ++ opts)},
-      reservation_microcents: 20_000,
+      reservation_cents: 0.02,
       timeout: timeout
     )
   end

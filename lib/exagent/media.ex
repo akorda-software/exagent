@@ -18,17 +18,31 @@ defmodule ExAgent.Media do
   host reservation retained for the quota window. Usage represents separate
   evidence and never reports the reservation as measured tokens.
 
+  Use `:spend_budget` to reserve cents before a stock request. Media tools
+  inherit the run's shared account, which takes precedence over a tool's
+  configured account. Set `:price_per_unit_cents` to estimate the cost from
+  observed audio input milliseconds, input graphemes, output images or
+  output pages, respectively. An explicit zero rate requires an observed
+  quantity. A charge with no complete price keeps its reservation.
+
   Each operation makes one stock request with retries disabled. Tool execution
   uses the run's existing permission, deadline, and continuation boundaries.
   """
 
-  alias ExAgent.{CallTimeout, ExecutionScope, Model, Options, RateLimiter, RunStream, Tool}
+  alias ExAgent.{CallTimeout, ExecutionScope, Model, Options, RateLimiter, Run, RunStream, Tool}
   alias ExAgent.Media.{Config, Error, Images, OCR, Result, Speech, Transcription}
   alias ExAgent.Message.{Part.User, Usage}
   alias ExAgent.Tool.ResultStore
+  alias ExAgent.UsageLimits.{Budget, Money}
 
   @operations [:transcribe, :speak, :generate_image, :ocr]
   @names Enum.map(@operations, &Atom.to_string/1)
+  @priced_units %{
+    transcribe: "audio_input_milliseconds",
+    speak: "input_characters",
+    generate_image: "output_images",
+    ocr: "output_pages"
+  }
 
   @type operation :: :transcribe | :speak | :generate_image | :ocr
   @type file :: {:binary | :base64, binary(), String.t()}
@@ -185,30 +199,47 @@ defmodule ExAgent.Media do
     execute(config, input, CallTimeout.deadline(config.timeout), nil)
   end
 
-  defp execute(config, input, deadline, scope) do
+  defp execute(config, input, deadline, scope, request_id \\ nil) do
     operation = config.operation
 
     with {:ok, input} <- input(config, input),
          :ok <- ready(scope, deadline),
-         {:ok, permit} <- reserve(config, deadline) do
+         {:ok, quota} <- reserve_quota(config, deadline) do
       try do
-        deadline = RateLimiter.attempt_deadline(permit, deadline)
+        deadline = RateLimiter.attempt_deadline(quota, deadline)
+        budget = ExecutionScope.spend_budget(scope, config.spend_budget)
 
-        with :ok <- RateLimiter.dispatch(permit),
+        with :ok <- RateLimiter.dispatch(quota),
              :ok <- ready(scope, deadline),
-             :ok <- RateLimiter.started(permit) do
-          outcome = dispatch(config, input, CallTimeout.remaining(deadline))
-          RateLimiter.finish(permit, {nil, nil})
-          outcome
-        else
-          {:error, reason} -> admission_error(operation, reason)
+             {:ok, hold} <- reserve_spend(budget, request_id, deadline) do
+          dispatch_reserved(config, input, scope, deadline, quota, hold)
         end
       after
-        RateLimiter.release(permit)
+        RateLimiter.release(quota)
       end
-    else
-      {:error, reason} -> admission_error(operation, reason)
     end
+    |> case do
+      {:error, %Error{}} = failure -> failure
+      {:error, reason} -> admission_error(operation, reason)
+      outcome -> outcome
+    end
+  end
+
+  defp dispatch_reserved(config, input, scope, deadline, quota, hold) do
+    with :ok <- ready(scope, deadline),
+         :ok <- RateLimiter.started(quota),
+         timeout when timeout > 0 <- CallTimeout.remaining(deadline),
+         :ok <- Budget.started(hold) do
+      {_, %{usage: usage}} = outcome = dispatch(config, input, timeout)
+      Budget.finish(hold, usage, true, nil)
+      RateLimiter.finish(quota, {nil, nil})
+      outcome
+    else
+      0 -> {:error, :deadline_exceeded}
+      {:error, _} = error -> error
+    end
+  after
+    Budget.release(hold)
   end
 
   defp ready(scope, deadline) do
@@ -220,15 +251,18 @@ defmodule ExAgent.Media do
     end
   end
 
-  defp reserve(%{rate_limiter: nil}, _deadline), do: {:ok, nil}
+  defp reserve_quota(%{rate_limiter: nil}, _deadline), do: {:ok, nil}
 
-  defp reserve(config, deadline) do
+  defp reserve_quota(config, deadline) do
     model = config.model
     identity = {Atom.to_string(model.provider), model.id}
     RateLimiter.reserve(config.rate_limiter, identity, config.estimated_tokens, 0, deadline)
   end
 
-  defp dispatch(%{operation: operation}, _, 0), do: error(operation, :deadline_exceeded)
+  defp reserve_spend(nil, _, _), do: {:ok, nil}
+
+  defp reserve_spend(budget, request_id, deadline),
+    do: Budget.reserve(budget, request_id || Run.new_id("media"), deadline)
 
   defp dispatch(config, input, timeout) do
     operation = config.operation
@@ -237,8 +271,8 @@ defmodule ExAgent.Media do
     case stock(operation, config.model, input, opts) do
       {:ok, result} ->
         case Result.project(operation, result, input, config) do
-          {:ok, _} = outcome -> outcome
-          {:error, reason, usage} -> error(operation, reason, usage)
+          {:ok, result} -> {:ok, %{result | usage: price(result.usage, config)}}
+          {:error, reason, usage} -> error(operation, reason, price(usage, config))
         end
 
       {:error, reason} ->
@@ -250,6 +284,18 @@ defmodule ExAgent.Media do
 
     _ ->
       error(config.operation, :result_unconfirmed)
+  end
+
+  defp price(usage, %{price_per_unit_cents: nil}), do: usage
+
+  defp price(usage, %{operation: operation, price_per_unit_cents: rate}) do
+    case usage.units[@priced_units[operation]] do
+      %{"availability" => "available", "value" => quantity} ->
+        Usage.with_estimated_cost(usage, Money.price_cents(quantity, rate))
+
+      _ ->
+        usage
+    end
   end
 
   defp stock(:transcribe, model, audio, opts), do: ReqLLM.transcribe_detailed(model, audio, opts)
@@ -444,16 +490,24 @@ defmodule ExAgent.Media do
     do: {"prompt", max, "Generate images from a prompt and store the result."}
 
   defp run_tool(config, store, resolver, ctx, value) do
-    deadline = min(ctx.deadline || :infinity, CallTimeout.deadline(config.timeout))
+    deadline =
+      min(ctx.deadline || :infinity, CallTimeout.deadline(config.timeout))
+      |> min(CallTimeout.deadline(Run.ToolBatch.remaining_tool_time()))
 
     with :ok <- ready(ctx.execution_scope, deadline),
          true <- is_binary(ctx.run_id) and ctx.run_id != "",
          {:ok, input} <- resolve(config.operation, ctx, value, resolver),
-         {:ok, result} <- execute(config, input, deadline, ctx.execution_scope) do
+         {:ok, result} <- execute(config, input, deadline, ctx.execution_scope, ctx.call_ref) do
       store_result(config, store, ctx.run_id, result)
     else
       {:error, %Error{reason: :result_unconfirmed}} ->
         {:unknown, :result_unconfirmed}
+
+      {:error, %Error{reason: {:usage_limit_exceeded, :budget_cents, _} = reason}} ->
+        {:error, reason}
+
+      {:error, %Error{reason: {:accounting_unavailable, "cost", :budget_unavailable} = reason}} ->
+        {:error, reason}
 
       {:error, %Error{reason: reason, usage: usage}}
       when reason in [:invalid_response, :output_limit, :provider_rejected] ->

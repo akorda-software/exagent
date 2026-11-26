@@ -30,7 +30,8 @@ defmodule ExAgent.UsageLimits do
   * `max_budget_cents` — checked before each model request against an estimated
     cost (see `ExAgent.CostGuard`). An explicit `:estimate_cost` callback takes
     precedence over a qualified public upstream estimate; unknown/error never
-    silently falls back. Neither is provider billing.
+    silently falls back. The shared `:spend_budget` admission uses the same
+    cents and limit reason, with `{:retry_after_ms, wait}` as its evidence.
 
   `accounting: :strict` (default) requires sufficient Model-reported metrics for
   enabled thresholds. A declared normalized-only contract rejects before IO;

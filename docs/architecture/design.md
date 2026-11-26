@@ -312,6 +312,7 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
 - Razones principales: `{:max_steps_exceeded, n}`, `{:usage_limit_exceeded, which, v}`
   (`:request_limit|:total_tokens|:input_tokens|:output_tokens|:budget_cents|:tool_calls`),
   `:cost_unknown`, `{:accounting_unavailable, dim, :unreported|:missing}`,
+  `{:accounting_unavailable, "cost", :budget_unavailable}`,
   `{:rate_limited, clave, espera}`, `:rate_limiter_unavailable`,
   `{:rate_limiter_migration_required, 1}` (§6),
   `:deadline_exceeded`, `{:concurrency_limit_exceeded, n}`, `:cancelled` (única
@@ -874,18 +875,28 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 
 **Presupuesto monetario compartido.** El host configura `:spend_budget` en
 la definición del agente con un ámbito de tenant autorizado. El scope lo
-propaga a sus descendientes. Cada intento físico reserva microcéntimos,
-incluidos los reintentos y hojas de Fallback. El primer acuse precede al
-contador de petición y a la intención C7. Un replay de cassette omite la
-reserva. La liquidación usa el coste cualificado de la respuesta física.
+propaga a sus descendientes y a las tools Media. La API usa céntimos
+fraccionarios. El adaptador conserva microcéntimos enteros. Cada intento
+físico reserva saldo, incluidos los reintentos y hojas de Fallback. El
+primer acuse del modelo precede al contador y a la intención C7. Un replay
+de cassette omite la reserva del modelo. Media reserva antes de llamar a
+stock y puede estimar céntimos por unidad observada. Las tools con
+`:reservation_cents` reservan después de la autorización y antes del
+despacho, incluido el intent C7. La liquidación usa el coste cualificado
+de cada intento. Una denegación del saldo usa `usage_limit_exceeded`,
+dimensión `:budget_cents` y evidencia `{:retry_after_ms, wait}`.
 Un subtotal conserva al menos la reserva. El uso desconocido retiene el
 saldo hasta una conciliación verificada. Una respuesta sin precio final
 puede aportar el subtotal observado en el stream. Solo una reserva sin
 despacho probado se libera automáticamente. Un fallo de liquidación
 reintenta el mismo recibo con un plazo acotado.
 
-`UsageLimits.Budget.Postgres` serializa operaciones por cuenta y toma el
-reloj SQL después del lock. Los cargos confirmados corresponden a su
+`UsageLimits.Budget.Postgres` valida la política y reserva en una sentencia
+con un snapshot posterior al lock y reloj SQL. Una liquidación que cabe
+en la reserva bloquea solo su fila. Un cargo mayor y los subtotales que
+pueden elevar una reserva comparten el lock de cuenta. Un Repo separado
+acota las conexiones ocupadas por el saldo y preserva el pool de C7.
+Los cargos confirmados corresponden a su
 ventana original. Las reservas pendientes cuentan en todas las ventanas.
 Un Job C7 sin efectos puede confirmar `retry_at` si la preparación es
 repetible y la renovación tiene demora conocida. Una demora desconocida
@@ -3313,6 +3324,35 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Migración](../guides/migration.md#close-before-a-run-limit)
 - **Evidencia.** Modelos de prueba en sync, stream y C7. La conciliación de un
   cierre que no produce una salida válida impide una petición adicional.
+
+### 2026-11-26 — Céntimos y admisión de gastos (ola 27, propuesta 3)
+
+- **Problema.** La configuración pública mezclaba céntimos y microcéntimos.
+  Un saldo agotado seguía permitiendo llamadas a Media y tools facturadas.
+- **Decisión.** Las configuraciones y consultas usan céntimos. Reservas
+  y liquidaciones redondean hacia arriba al microcéntimo y el techo
+  PostgreSQL redondea hacia abajo. Los rechazos comparten el vocabulario
+  de límites y falta de contabilidad. Media estima sobre unidades medidas.
+  Las tools cotizan por llamada y liquidan el precio de su resultado.
+  La reserva sin precio completo queda pendiente para conciliación.
+  Una sentencia valida la política y reserva después del lock. Una
+  liquidación que reduce saldo consumido usa el lock de la fila.
+- **Alternativas.** Extender solo el límite retrospectivo mantendría la
+  carrera entre réplicas. Cobrar automáticamente la cotización inventaría
+  un precio para una llamada incierta. Un único snapshot tomado antes del
+  lock de cuenta puede omitir el gasto que confirma otro cliente mientras
+  se espera. Un cargo dentro de la reserva solo puede bajar el total.
+- **Impacto y migración.** Convertir opciones y argumentos de la API
+  candidata una vez. `max_budget_cents` y las tarifas de `CostGuard` ya
+  usan céntimos. SQL, recibos anteriores y huellas C7 conservan su lectura.
+  Las nuevas cotizaciones de tool son controles del host activo.
+  [Migración](../guides/migration.md#enable-a-shared-spend-budget)
+- **Evidencia.** Las pruebas cubren rutas directas, streaming, Media de
+  loopback, ETS y PostgreSQL privado, incluidos recibos antiguos y
+  rechazos de tools C7. En la sonda de la ola 26 con 256 intentos, el p95
+  directo bajó de 405 a 218 ms. Un pool de cuatro conexiones acotó a cuatro
+  los esperadores muestreados. El p95 de C7 con ese pool fue 2,65 s, con
+  256/256 acuses. La factura real queda pendiente.
 
 ### 2026-11-26 — Cualificación G3 de multimedia (ola 26)
 

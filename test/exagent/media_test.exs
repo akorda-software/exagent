@@ -8,6 +8,7 @@ defmodule ExAgent.MediaTest do
   alias ExAgent.Models.Test
   alias ExAgent.Test.MCPHTTPServer
   alias ExAgent.Tool.ResultStore
+  alias ExAgent.UsageLimits.Budget
 
   @transcription "openai:whisper-1"
   @speech "openai:tts-1"
@@ -15,6 +16,103 @@ defmodule ExAgent.MediaTest do
   @ocr %{provider: :google_vertex, id: "mistral-ocr-2505"}
   @wave <<82, 73, 70, 70, 0, 255>>
   @png <<137, 80, 78, 71, 13, 10, 26, 10, 255>>
+
+  defmodule SpendProbe do
+    @behaviour Budget.Adapter
+
+    @impl true
+    def reserve({owner, reply}, request, _timeout) do
+      send(owner, {:media_hold, request})
+      reply
+    end
+
+    @impl true
+    def settle({owner, _}, id, outcome, _timeout) do
+      send(owner, {:media_charge, id, outcome})
+      :ok
+    end
+  end
+
+  test "direct media refuses before HTTP when a shared monetary account declines" do
+    {server, url} = serve()
+
+    budget =
+      Budget.new(adapter: {SpendProbe, {self(), {:deny, :unknown}}}, reservation_cents: 0.5)
+
+    assert {:error,
+            %Error{reason: {:usage_limit_exceeded, :budget_cents, {:retry_after_ms, :unknown}}}} =
+             Media.speak(@speech, "one", [spend_budget: budget] ++ openai(url))
+
+    assert_received {:media_hold, %{amount: 500_000}}
+    assert MCPHTTPServer.journal(server) == []
+  end
+
+  test "media settles a measured price even when the decoded result exceeds its retention limit" do
+    {server, url} = serve()
+    budget = Budget.new(adapter: {SpendProbe, {self(), :ok}}, reservation_cents: 0.5)
+    opts = [spend_budget: budget, price_per_unit_cents: 0.125, max_output_bytes: 1]
+
+    assert {:error, %Error{reason: :output_limit, usage: usage}} =
+             Media.speak(@speech, "é🌍", opts ++ openai(url))
+
+    assert usage.accounting["cost"]["cents"] == 0.25
+    assert_received {:media_hold, %{id: id, amount: 500_000}}
+    assert_received {:media_charge, ^id, {:priced, 250_000}}
+    assert length(MCPHTTPServer.journal(server)) == 1
+  end
+
+  test "an explicit free rate still requires a measured quantity for settlement" do
+    {server, url} = serve()
+
+    :ok =
+      MCPHTTPServer.handler(server, fn _ -> json(200, %{"text" => "hello", "segments" => []}) end)
+
+    budget = Budget.new(adapter: {SpendProbe, {self(), :ok}}, reservation_cents: 0.5)
+    opts = [spend_budget: budget, price_per_unit_cents: 0] ++ openai(url)
+
+    assert {:ok, result} = Media.transcribe(@transcription, {:binary, @wave, "audio/wav"}, opts)
+    assert unit(result, "audio_input_milliseconds", nil, "unknown")
+    assert result.usage.accounting["cost"]["availability"] == "unavailable"
+    assert_received {:media_hold, %{id: id, amount: 500_000}}
+    refute_received {:media_charge, ^id, _}
+
+    :ok = MCPHTTPServer.handler(server, &reply/1)
+    assert {:ok, result} = Media.speak(@speech, "one", opts)
+    assert result.usage.accounting["cost"]["cents"] == 0
+    assert_received {:media_hold, %{id: id, amount: 500_000}}
+    assert_received {:media_charge, ^id, {:priced, 0}}
+  end
+
+  test "media tools inherit their account and reserve only their inner provider request" do
+    {server, url} = serve()
+    store = {ResultStore.ETS, start_supervised!({ResultStore.ETS, []})}
+    budget = Budget.new(adapter: {SpendProbe, {self(), :ok}}, reservation_cents: 0.5)
+
+    override =
+      Budget.new(adapter: {SpendProbe, {self(), {:deny, :infinity}}}, reservation_cents: 0.9)
+
+    tools =
+      Media.tools(
+        result_store: store,
+        speak:
+          [model: @speech, spend_budget: override, price_per_unit_cents: 0.125] ++ openai(url)
+      )
+
+    agent =
+      ExAgent.new(
+        model: %Test{script: [speech_call(), "done"]},
+        tools: tools,
+        spend_budget: budget
+      )
+
+    assert {:ok, %{output: "done"}} = ExAgent.run(agent, "speak")
+
+    assert_received {:media_hold, %{id: id, request_id: "call_v2_" <> _, amount: 500_000}}
+    assert_received {:media_charge, ^id, {:priced, 375_000}}
+    refute_received {:media_hold, %{request_id: "call_v2_" <> _}}
+    refute_received {:media_hold, %{amount: 900_000}}
+    assert length(MCPHTTPServer.journal(server)) == 1
+  end
 
   test "stock transcription, speech, image generation and OCR retain their own evidence" do
     {server, url} = serve()

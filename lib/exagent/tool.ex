@@ -36,6 +36,14 @@ defmodule ExAgent.Tool do
   lookup must be read-only and receives the original `RunContext.idempotency_key`.
   Effect controls are part of the continuation fingerprint and private to the host.
 
+  Set `:reservation_cents` to quote a positive per-invocation price to
+  the shared spend account. This host control applies before dispatch and
+  uses the active tool definition after a resume. Report a complete or partial
+  price with `ExAgent.Message.Usage.with_estimated_cost/2` in a tool result.
+  Unknown prices keep the quote held for reconciliation. Tools that already
+  reserve the same charge internally, such as `ExAgent.Media.tools/1`,
+  need no separate quote.
+
   Set `:requires_deferral` to `true` for a callable that needs to return
   `{:defer, meta}`. Only a root agent with a compatible continuation can
   execute it. Other runs reject the call before recording a tool intent or
@@ -157,6 +165,7 @@ defmodule ExAgent.Tool do
             call: nil,
             effect: :write,
             reconcile: nil,
+            reservation_cents: nil,
             max_retries: 1,
             delegation: nil,
             execution_binding: nil,
@@ -181,6 +190,7 @@ defmodule ExAgent.Tool do
           call: callback() | nil,
           effect: effect(),
           reconcile: reconciler() | nil,
+          reservation_cents: ExAgent.UsageLimits.Budget.cents() | nil,
           max_retries: non_neg_integer(),
           timeout: pos_integer() | nil,
           max_heap_bytes: pos_integer() | nil,
@@ -319,7 +329,8 @@ defmodule ExAgent.Tool do
   def new(opts) do
     fields =
       ~w(name description parameters_json_schema result_schema result_mode kind
-         requires_approval requires_deferral takes_ctx call effect reconcile max_retries timeout concurrency max_heap_bytes)a
+         requires_approval requires_deferral takes_ctx call effect reconcile reservation_cents
+         max_retries timeout concurrency max_heap_bytes)a
 
     tool = struct(__MODULE__, ExAgent.Options.validate!(opts, "Tool", fields))
     name? = is_nil(tool.name) or (is_binary(tool.name) and tool.name != "")
@@ -383,10 +394,19 @@ defmodule ExAgent.Tool do
       when not is_integer(retries) or retries < 0,
       do: {:error, :max_retries}
 
-  def validate_execution(%__MODULE__{max_heap_bytes: nil}), do: :ok
+  def validate_execution(%__MODULE__{} = tool) do
+    cond do
+      not is_nil(tool.reservation_cents) and
+          (tool.kind == :output or tool.delegation != nil or tool.code_mode != nil or
+             not ExAgent.UsageLimits.Money.reservation?(tool.reservation_cents)) ->
+        {:error, :reservation_cents}
 
-  def validate_execution(%__MODULE__{max_heap_bytes: bytes}) do
-    if valid_heap_limit?(bytes), do: :ok, else: {:error, :max_heap_bytes}
+      not is_nil(tool.max_heap_bytes) and not valid_heap_limit?(tool.max_heap_bytes) ->
+        {:error, :max_heap_bytes}
+
+      true ->
+        :ok
+    end
   end
 
   @doc false
@@ -436,6 +456,13 @@ defmodule ExAgent.Tool do
           "Tool",
           :reconcile,
           "nil or an arity-one lookup for a write that takes context"
+        )
+
+      {:error, :reservation_cents} ->
+        ExAgent.Options.invalid!(
+          "Tool",
+          :reservation_cents,
+          "nil or a positive amount in cents within the adapter's range for a callable tool"
         )
 
       {:error, :concurrency} ->

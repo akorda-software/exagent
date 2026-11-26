@@ -511,13 +511,27 @@ read the result with `wait/3` or `wait_job`.
   account when building the agent. Use that account in the trusted definitions
   for C7 restore, including the durable Job resolver.
 - Pass a candidate `ExAgent.UsageLimits.Budget` as `:spend_budget` on the
-  definition. Match `{:spend_budget_exceeded, wait}` and
-  `:spend_budget_unavailable` in the run error. A ready Job with a
-  confirmed delay has `retry_at` and a `"spend_budget_exceeded"` diagnostic.
-- Read pending attempt IDs from `Budget.Postgres.pending/2`. Apply verified
-  microcent amounts with `Budget.reconcile/3`. Size the reservation for each
-  model attempt, including retries. Keep any existing per-execution caps
-  you still need. [Budget setup](models-and-limits.md#reserve-a-shared-spend-budget)
+  definition. Replace `reservation_microcents` with `reservation_cents` and
+  `limit_microcents` with `limit_cents`. Divide existing values by 1,000,000.
+  Apply the same conversion to the amount passed to `Budget.reconcile/3`.
+  Read `held_cents` from `Budget.Postgres.pending/2`. Use `Decimal` for
+  high-precision amounts that a float cannot represent. SQL rows and
+  `Budget.Adapter` requests and settlements keep their integer microcents.
+  Keep the same tenant key and window to reuse the existing account.
+- Match `{:usage_limit_exceeded, :budget_cents, {:retry_after_ms, wait}}`
+  in place of `{:spend_budget_exceeded, wait}`. The per-run cap still
+  reports the accumulated cents in the third position. Match
+  `{:accounting_unavailable, "cost", :budget_unavailable}` in place of
+  `:spend_budget_unavailable`, including errors from custom adapters.
+  Job diagnostics expose `"usage_limit_exceeded"` with `limit: "budget_cents"`
+  and `wait_ms`, or `"accounting_unavailable"` with `dimension: "cost"` and
+  `cause: "budget_unavailable"`. The reader projects existing Job receipts
+  into this vocabulary.
+- Pass the budget to direct Media calls with `:spend_budget`. Media tools
+  inherit the account. Set `:price_per_unit_cents` to price observed media
+  usage. For a separately billed tool, set `:reservation_cents` and return
+  priced `Message.Usage`. Keep per-run caps for retrospective limits.
+  [Budget setup](models-and-limits.md#reserve-a-shared-spend-budget)
 
 ### Validate public values and export events
 
