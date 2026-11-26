@@ -19,11 +19,15 @@ defmodule ExAgent.CoordinationTest do
 
       delegate =
         ExAgent.new(
-          model: %ExAgent.Models.Test{script: [delegate_response]},
+          model: %ExAgent.Models.Test{
+            usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
+            script: [delegate_response]
+          },
           instructions: "you are a helper"
         )
 
       parent_model = %ExAgent.Models.Test{
+        usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
         script: [
           {:tool_calls, [%Part.ToolCall{tool_name: "ask_helper", args: %{"prompt" => "help"}}]},
           "parent final"
@@ -117,7 +121,10 @@ defmodule ExAgent.CoordinationTest do
 
         child =
           ExAgent.new(
-            model: %ExAgent.Models.Test{script: [{:tool_calls, [call]}]},
+            model: %ExAgent.Models.Test{
+              usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
+              script: [{:tool_calls, [call]}]
+            },
             tools: [tool]
           )
 
@@ -152,6 +159,7 @@ defmodule ExAgent.CoordinationTest do
           ExAgent.new(
             instructions: "For #{ctx.deps.tenant}: #{Map.fetch!(received_args, prompt_arg)}",
             model: %ExAgent.Models.Test{
+              usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
               script: [
                 fn messages, _params ->
                   send(owner, {:child_messages, messages})
@@ -170,6 +178,7 @@ defmodule ExAgent.CoordinationTest do
         end
 
         parent_model = %ExAgent.Models.Test{
+          usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
           script: [
             {:tool_calls,
              [%Part.ToolCall{tool_name: "delegate", args: args, tool_call_id: "delegate-73"}]},
@@ -299,7 +308,12 @@ defmodule ExAgent.CoordinationTest do
   defp run_delegate(child, opts) do
     tool = Coordination.delegation_tool(child, opts)
     call = %Part.ToolCall{tool_name: tool.name, tool_call_id: "d", args: %{"prompt" => "record"}}
-    model = %ExAgent.Models.Test{script: [{:tool_calls, [call]}]}
+
+    model = %ExAgent.Models.Test{
+      script: [{:tool_calls, [call]}],
+      usage: %Usage{input_tokens: 1, output_tokens: 1}
+    }
+
     ExAgent.run(ExAgent.new(model: model, tools: [tool]), "delegate")
   end
 

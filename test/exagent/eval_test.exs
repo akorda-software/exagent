@@ -13,6 +13,7 @@ defmodule ExAgent.EvalTest do
   # Answers from the user's text: "capital of X" -> fixed answers.
   defp echo_model do
     %TestModel{
+      usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
       script:
         List.duplicate(
           fn messages, _ ->
@@ -2169,7 +2170,15 @@ defmodule ExAgent.EvalTest do
     test "failed runs keep the usage they spent" do
       failing = ExAgent.Tool.new(name: "fails", call: fn _ctx, _args -> {:error, "down"} end)
       script = [{:tool_calls, [%Part.ToolCall{tool_name: "fails", tool_call_id: "1", args: %{}}]}]
-      agent = ExAgent.new(model: %TestModel{script: script}, tools: [failing])
+
+      agent =
+        ExAgent.new(
+          model: %TestModel{
+            usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
+            script: script
+          },
+          tools: [failing]
+        )
 
       report = Eval.run(agent, [Case.new("f", "go")])
 

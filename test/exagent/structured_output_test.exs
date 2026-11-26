@@ -386,13 +386,20 @@ defmodule ExAgent.StructuredOutputTest do
         ]
       }
 
-      agent = ExAgent.new(model: model, output: WeatherReport, output_retries: 1)
+      agent = ExAgent.new(model: model, output: WeatherReport)
 
       assert {:error,
               %ExAgent.RunError{
-                reason: {:output_retries_exhausted, _}
-              }} =
+                reason: {:output_retries_exhausted, errors},
+                hint: :inspect_output_schema,
+                partial: %{request_count: 2}
+              } = error} =
                ExAgent.run(agent, "weather?")
+
+      assert Enum.any?(errors, &match?(%{path: "/temp_c"}, &1))
+      refute Enum.any?(errors, &String.contains?(&1.message, "did not conform"))
+      assert Exception.message(error) =~ "WeatherReport after 2 attempt(s)"
+      assert Exception.message(error) =~ "/temp_c"
     end
 
     test "text response in structured mode is ignored, model asked to call the tool" do

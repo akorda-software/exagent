@@ -171,6 +171,7 @@ defmodule ExAgent.Run.Lifecycle do
       root_run_id: state.root_run_id,
       parent_run_id: state.parent_run_id,
       attempt_id: state.attempt_id,
+      namespace: ExAgent.Telemetry.namespace(state.namespace),
       telemetry_span_context: Run.new_id("span")
     }
 

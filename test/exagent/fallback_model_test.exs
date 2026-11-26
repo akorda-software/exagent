@@ -164,6 +164,82 @@ defmodule ExAgent.FallbackModelTest do
     :ok
   end
 
+  test "the recursive codec restores candidate indices before resuming a paused run" do
+    alias ExAgent.Models.Test
+    alias ExAgent.Message.Part.ToolCall
+
+    start_supervised!({Store.ETS, name: __MODULE__})
+    store = Store.scoped({Store.ETS, __MODULE__}, "nested-fallback")
+    owner = self()
+
+    effect =
+      Tool.new(
+        name: "write",
+        requires_approval: true,
+        call: fn _, _ ->
+          send(owner, :wrote)
+          "ok"
+        end
+      )
+
+    call = %ToolCall{tool_name: "write", tool_call_id: "once", args: %{}}
+    script = [{:tool_calls, [call]}, "restored"]
+    model = fallback([fallback([%Test{script: script}]), %Test{label: "backup"}])
+    agent = ExAgent.new(model: model, tools: [effect])
+    ref = %{"id" => "fallback", "version" => "1"}
+
+    config = %{
+      id: "codec",
+      store: store,
+      durability: :ephemeral,
+      expires_at: nil,
+      lease_ms: 60_000,
+      definition: ref,
+      policy: ref,
+      model_ref: ref,
+      model_codec: ReqLLM.codec()
+    }
+
+    assert {:error, %RunError{hint: :configure_model_codec} = error} =
+             ExAgent.run(agent, "go", continuation: config)
+
+    assert Exception.message(error) =~ "ExAgent.Models.Fallback"
+    refute_received :wrote
+
+    codec =
+      Fallback.codec(%{
+        dump: fn %Test{index: index} -> {:ok, index} end,
+        load: fn %Test{} = test, index when is_integer(index) -> {:ok, %{test | index: index}} end
+      })
+
+    config = %{config | model_codec: codec}
+    assert {:ok, %{status: :paused}} = ExAgent.run(agent, "go", continuation: config)
+    assert {:ok, [approval]} = Continuation.pending(store, config.id)
+
+    assert {:ok, %{continuation: pending_ref}} =
+             Continuation.decide(store, approval, :approve,
+               actor: :operator,
+               authorize: fn :operator, :approve, _ -> {:ok, "operator"} end
+             )
+
+    assert {:ok,
+            %{
+              output: "restored",
+              model: %Fallback{
+                models: [
+                  %Fallback{models: [%Test{index: 2}]},
+                  %Test{index: 0}
+                ]
+              }
+            }} = ExAgent.resume(agent, pending_ref, continuation: config)
+
+    assert_received :wrote
+    refute_received :wrote
+
+    assert {:error, :model_state_not_restorable} =
+             codec.load.(model, %{"version" => 1, "models" => [0]})
+  end
+
   test "resume preflight skips mismatches and stops at acceptance or a terminal error" do
     candidate = fn name, result ->
       %{

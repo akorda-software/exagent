@@ -1,6 +1,6 @@
 defmodule ExAgent.Mix.Doctor do
   @moduledoc false
-  alias ExAgent.{Model, Models, RateLimiter, Runtime, Store}
+  alias ExAgent.{Jobs, Model, Models, RateLimiter, Runtime, Store}
 
   @optional [
     ecto: Ecto,
@@ -32,6 +32,7 @@ defmodule ExAgent.Mix.Doctor do
         optional_checks() ++
         store ++
         run_header_checks(opts[:store], store, check_run_headers?) ++
+        jobs_checks(opts[:jobs_repo], opts[:check_jobs] == true) ++
         quota_checks(opts[:quota_repo], opts[:check_quota] == true) ++
         repo_checks(Application.get_env(app, :ecto_repos, []), running, store) ++
         [runtime(:server), conversations(opts[:conversations], running), runtime(:jobs)]
@@ -425,6 +426,59 @@ defmodule ExAgent.Mix.Doctor do
 
   defp run_header_rebuild_action(Store.ETS),
     do: "Run Store.ETS.rebuild_run_headers/1 on the owned table."
+
+  defp jobs_checks(nil, false), do: []
+
+  defp jobs_checks(repo, probe?) do
+    check =
+      cond do
+        not (Code.ensure_loaded?(Jobs.Durable) and is_atom(repo) and Code.ensure_loaded?(repo) and
+               function_exported?(repo, :query, 3) and
+                 function_exported?(repo, :get_dynamic_repo, 0)) ->
+          row(
+            "jobs.durable",
+            :missing,
+            "Set :jobs_repo to the PostgreSQL Repo used by durable Jobs."
+          )
+
+        not probe? ->
+          row(
+            "jobs.durable",
+            :unverified,
+            "Run --check-jobs on the running host to read the Jobs schema."
+          )
+
+        not is_pid(Process.whereis(repo)) ->
+          row(
+            "jobs.durable",
+            :missing,
+            "Start the configured Jobs Repo before requesting --check-jobs."
+          )
+
+        true ->
+          jobs_read(repo)
+      end
+
+    [check]
+  end
+
+  defp jobs_read(repo) do
+    case apply(Jobs.Durable, :check_schema, [repo]) do
+      :ok ->
+        row("jobs.durable", :ok, "Retain the configured Jobs Repo and migration.")
+
+      {:error, reason} when reason in [:missing_exagent_jobs_table, :jobs_migration_required] ->
+        row(
+          "jobs.durable",
+          :missing,
+          "Apply Jobs.Durable.migration_sql/0 on the configured Repo's search path.",
+          %{reason: reason}
+        )
+
+      _ ->
+        row("jobs.durable", :missing, "Check the Jobs Repo's connectivity and read permissions.")
+    end
+  end
 
   defp quota_checks(nil, false), do: []
 

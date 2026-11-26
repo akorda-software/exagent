@@ -10,6 +10,9 @@ defmodule Mix.Tasks.Exagent.Eval do
   `--include-content` to include report content. Cassette redaction is separate.
   Replay matching errors identify the case and attempt as `fixture_miss` or
   `fixture_ambiguous`. The terminal prints the corresponding recording command.
+  `--format json|junit` writes the report to stdout and sends task diagnostics
+  and console logs to stderr. Pass `--output PATH` to write the selected format
+  to a file. `--save PATH` continues to write a JSON baseline independently.
 
   Exit codes:
 
@@ -35,6 +38,7 @@ defmodule Mix.Tasks.Exagent.Eval do
     live: :boolean,
     allow_ci_record: :boolean,
     save: :string,
+    output: :string,
     include_content: :boolean,
     baseline: :string,
     min_pass_rate: :float,
@@ -60,6 +64,23 @@ defmodule Mix.Tasks.Exagent.Eval do
         _ -> raise ArgumentError, "unexpected positional arguments"
       end
 
+    format = opts[:format] || "text"
+    if format not in ~w(text json junit), do: raise(ArgumentError, "invalid report format")
+
+    if opts[:save] && opts[:output] && Path.expand(opts[:save]) == Path.expand(opts[:output]),
+      do: raise(ArgumentError, "--save and --output must use distinct paths")
+
+    case format do
+      "text" -> evaluate(opts, format, Process.group_leader())
+      _ -> machine_output(fn device -> evaluate(opts, format, device) end)
+    end
+  rescue
+    e ->
+      Mix.shell().error(Exception.message(e))
+      2
+  end
+
+  defp evaluate(opts, format, device) do
     modes = Enum.filter([:record, :record_missing, :live], &opts[&1])
     if length(modes) > 1, do: raise(ArgumentError, "select one execution mode")
     mode = List.first(modes) || :replay
@@ -73,8 +94,6 @@ defmodule Mix.Tasks.Exagent.Eval do
     if mode in [:record, :record_missing],
       do: Mix.shell().info("Recording fixtures in #{opts[:fixtures] || "evals/fixtures"}")
 
-    format = opts[:format] || "text"
-    if format not in ~w(text json junit), do: raise(ArgumentError, "invalid report format")
     min_rate = opts[:min_pass_rate] || 1.0
     unless min_rate >= 0 and min_rate <= 1, do: raise(ArgumentError, "invalid minimum pass rate")
 
@@ -114,7 +133,13 @@ defmodule Mix.Tasks.Exagent.Eval do
       include_content = Keyword.get(opts, :include_content, false)
       {:ok, json} = Report.to_map(report, include_content: include_content)
       if opts[:save], do: File.write!(opts[:save], Jason.encode!(json))
-      print_report(format, report, json, include_content)
+      rendered = render_report(format, report, json, include_content)
+
+      cond do
+        opts[:output] -> File.write!(opts[:output], [rendered, "\n"])
+        format == "text" -> Mix.shell().info(rendered)
+        true -> IO.puts(device, rendered)
+      end
 
       denied = Fixture.denials() - denials
 
@@ -140,10 +165,43 @@ defmodule Mix.Tasks.Exagent.Eval do
         if guard, do: Fixture.deny_live_models(allow: guard), else: Fixture.allow_live_models()
       end
     end
-  rescue
-    e ->
-      Mix.shell().error(Exception.message(e))
-      2
+  end
+
+  defp machine_output(fun) do
+    device = Process.group_leader()
+    stderr = Process.whereis(:standard_error)
+
+    console_handlers =
+      for %{module: :logger_std_h, config: %{type: :standard_io}} = handler <-
+            :logger.get_handler_config(),
+          do: handler
+
+    stderr_console(console_handlers, fn ->
+      Process.group_leader(self(), stderr)
+
+      try do
+        fun.(device)
+      after
+        Process.group_leader(self(), device)
+        Logger.flush()
+      end
+    end)
+  end
+
+  defp stderr_console([], run), do: run.()
+
+  defp stderr_console([%{id: id, module: module, config: config} = handler | rest], run) do
+    :ok = :logger.remove_handler(id)
+
+    try do
+      :ok =
+        :logger.add_handler(id, module, %{handler | config: %{config | type: :standard_error}})
+
+      stderr_console(rest, run)
+    after
+      _ = :logger.remove_handler(id)
+      :ok = :logger.add_handler(id, module, handler)
+    end
   end
 
   defp fixture_error?(%{fixture: :not_written}), do: true
@@ -237,15 +295,12 @@ defmodule Mix.Tasks.Exagent.Eval do
     }
   end
 
-  defp print_report("text", report, _json, include_content),
-    do:
-      Mix.shell().info(
-        "#{report.mode} evaluation\n" <> Report.format(report, include_content: include_content)
-      )
+  defp render_report("text", report, _json, include_content),
+    do: "#{report.mode} evaluation\n" <> Report.format(report, include_content: include_content)
 
-  defp print_report("json", _, json, _include_content), do: Mix.shell().info(Jason.encode!(json))
+  defp render_report("json", _, json, _include_content), do: Jason.encode!(json)
 
-  defp print_report("junit", report, _json, _include_content) do
+  defp render_report("junit", report, _json, _include_content) do
     summary = report.summary
     failures = Enum.count(report.results, &Result.failed?/1)
     skipped = summary.runs - summary.passed - failures
@@ -279,9 +334,7 @@ defmodule Mix.Tasks.Exagent.Eval do
         "<testcase name=\"#{name} ##{r.attempt}\">#{status}</testcase>"
       end)
 
-    Mix.shell().info(
-      "<testsuite tests=\"#{summary.runs}\" failures=\"#{failures}\" skipped=\"#{skipped}\">#{Enum.join(cases)}</testsuite>"
-    )
+    "<testsuite tests=\"#{summary.runs}\" failures=\"#{failures}\" skipped=\"#{skipped}\">#{Enum.join(cases)}</testsuite>"
   end
 
   defp baseline_gate(nil, _report), do: 0

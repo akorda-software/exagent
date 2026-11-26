@@ -97,6 +97,7 @@ defmodule ExAgent.Jobs do
 
   alias ExAgent.{CallTimeout, ErrorProjection, ServerCall, Tool}
   alias ExAgent.Message.Part.JobNotice
+  alias ExAgent.Message.Usage
 
   defmodule Job do
     @moduledoc """
@@ -110,6 +111,9 @@ defmodule ExAgent.Jobs do
     A durable job can expose a typed quota refusal or deadline in
     `:diagnostic` and bounded text for display in `:error`. A ready job with
     a certified quota wait has a UTC `:retry_at` timestamp.
+    Terminal reports include qualified `:usage` when available. A numeric
+    `:cost_cents` is an estimate with `:cost_status` of `:known`. A partial
+    subtotal, when available, stays under `usage.accounting["cost"]`.
     The other backend's fields are `nil`.
     """
     defstruct [
@@ -123,6 +127,10 @@ defmodule ExAgent.Jobs do
       :started_at,
       :finished_at,
       :notification,
+      :usage,
+      :cost_cents,
+      usage_status: :unknown,
+      cost_status: :unknown,
       backend: :volatile
     ]
 
@@ -167,8 +175,38 @@ defmodule ExAgent.Jobs do
             retry_at: DateTime.t() | nil,
             started_at: DateTime.t() | nil,
             finished_at: DateTime.t() | nil,
-            notification: String.t() | nil
+            notification: String.t() | nil,
+            usage: Usage.t() | nil,
+            usage_status: :complete | :partial | :unknown,
+            cost_cents: number() | nil,
+            cost_status: :known | :unknown
           }
+
+    @doc false
+    def with_accounting(job, nil), do: job
+
+    def with_accounting(job, %Usage{} = usage) do
+      cost = Usage.estimated_cost(usage)
+
+      status =
+        case usage.accounting["availability"] do
+          %{"input" => "available", "output" => "available"} ->
+            :complete
+
+          availability ->
+            if Enum.all?(availability, fn {_, v} -> v == "unavailable" end),
+              do: :unknown,
+              else: :partial
+        end
+
+      %{
+        job
+        | usage: usage,
+          usage_status: status,
+          cost_cents: cost,
+          cost_status: if(is_number(cost), do: :known, else: :unknown)
+      }
+    end
   end
 
   defmodule State do
@@ -191,6 +229,8 @@ defmodule ExAgent.Jobs do
     unavailable: "The job store is unavailable right now. Try again later.",
     timeout: "The wait expired before the job store returned a state. Check job_status.",
     invalid_record_key: "Use the job ID returned by the submission tool.",
+    missing_exagent_jobs_table: "Ask the host to install the durable Jobs migration.",
+    jobs_migration_required: "Ask the host to update the durable Jobs admission schema.",
     missing_exagent_snapshots_table: "Ask the host to install the continuation Store migrations.",
     record_mismatch: "Ask the host to check the continuation bound to this job.",
     store_option_required: "Ask the host to enable segments on the job worker."
@@ -815,12 +855,13 @@ defmodule ExAgent.Jobs do
 
   defp run_background_agent(agent, prompt, run_opts) do
     case ExAgent.run(agent, prompt, run_opts) do
-      {:ok, %{status: :paused}} ->
-        {:error,
-         "The background agent paused for approval. Ask the host to review and resume its persisted continuation. Do not submit the job again."}
+      {:ok, %{status: :paused, usage: usage}} ->
+        {:tool_error,
+         "The background agent paused for approval. Ask the host to review and resume its persisted continuation. Do not submit the job again.",
+         usage}
 
       {:ok, result} ->
-        {:ok, result.output}
+        {:ok, result.output, result.usage}
 
       {:error, _} = error ->
         error
@@ -828,7 +869,15 @@ defmodule ExAgent.Jobs do
   end
 
   defp report({:ok, %Job{} = job}, _id) do
-    %{"job_id" => job.id, "name" => job.name, "status" => Atom.to_string(job.status)}
+    %{
+      "job_id" => job.id,
+      "name" => job.name,
+      "status" => Atom.to_string(job.status),
+      "usage_status" => Atom.to_string(job.usage_status),
+      "cost_status" => Atom.to_string(job.cost_status),
+      "cost_cents" => job.cost_cents
+    }
+    |> put_present("usage", job.usage && Usage.to_map(job.usage))
     |> put_present("result", job.result)
     |> put_present("error", job.error)
     |> put_present("notification", job.notification)
@@ -1136,8 +1185,11 @@ defmodule ExAgent.Jobs do
   defp complete(state, ref, entry, :timeout),
     do: finish(state, ref, entry, :timeout, nil, "Timed out.", true)
 
-  defp complete(state, ref, entry, {:ok, text}),
-    do: finish(state, ref, entry, :succeeded, text, nil, true)
+  defp complete(state, ref, entry, {:ok, text, usage}),
+    do: finish(state, ref, entry, :succeeded, text, nil, true, usage)
+
+  defp complete(state, ref, entry, {:error, message, usage}),
+    do: finish(state, ref, entry, :failed, nil, message, true, usage)
 
   defp complete(state, ref, entry, {:error, message}),
     do: finish(state, ref, entry, :failed, nil, message, true)
@@ -1145,10 +1197,13 @@ defmodule ExAgent.Jobs do
   # Runs in the job process: user code and result encoding can fail or be slow
   # there without touching the store, which only receives bounded text.
   defp outcome(fun, max) do
-    case normalize(Tool.Result.normalize(fun.())) do
-      {:ok, nil} -> {:ok, nil}
-      {:ok, value} -> {:ok, result_text(value, max)}
-      {:error, _message} = error -> error
+    result = Tool.Result.normalize(fun.())
+    usage = job_usage(result)
+
+    case normalize(result) do
+      {:ok, nil} -> {:ok, nil, usage}
+      {:ok, value} -> {:ok, result_text(value, max), usage}
+      {:error, message} -> {:error, message, usage}
     end
   rescue
     retry in ExAgent.ModelRetry -> {:error, error_message(retry.message)}
@@ -1158,7 +1213,27 @@ defmodule ExAgent.Jobs do
     :throw, _ -> {:error, interrupted_message("throw")}
   end
 
-  defp finish(state, ref, {id, _task, _deadline, notify, started}, status, text, error, notify?) do
+  defp job_usage({_, _, %Usage{} = usage}), do: qualified_usage(usage)
+  defp job_usage({_, %ExAgent.RunError{partial: %{usage: usage}}}), do: qualified_usage(usage)
+  defp job_usage(_), do: nil
+
+  defp qualified_usage(%Usage{} = usage) do
+    if Usage.validate(usage) == :ok,
+      do: usage |> Usage.qualify() |> Usage.for_export() |> ExAgent.Retention.usage() |> elem(0)
+  end
+
+  defp qualified_usage(_), do: nil
+
+  defp finish(
+         state,
+         ref,
+         {id, _task, _deadline, notify, started},
+         status,
+         text,
+         error,
+         notify?,
+         usage \\ nil
+       ) do
     job = %{
       Map.fetch!(state.jobs, id)
       | status: status,
@@ -1166,6 +1241,8 @@ defmodule ExAgent.Jobs do
         result: detach(text),
         error: detach(error)
     }
+
+    job = Job.with_accounting(job, usage)
 
     ExAgent.Telemetry.execute(
       [:job, :stop],

@@ -524,7 +524,11 @@ defmodule ExAgent.Session do
             GenServer.call(owner, {:agent_handoff, target, data}, :infinity)
           end
 
-          ExAgent.run_internal(agent, prompt, Keyword.put(opts, :on_handoff, on_handoff))
+          ExAgent.run_internal(
+            agent,
+            prompt,
+            Keyword.merge(opts, on_handoff: on_handoff, runtime_namespace: state.namespace)
+          )
         end)
 
       {:noreply, %{state | agent_turn: %{pid: task.pid, ref: task.ref, from: from}}}

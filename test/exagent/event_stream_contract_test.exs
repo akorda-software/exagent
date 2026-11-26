@@ -581,6 +581,7 @@ defmodule ExAgent.EventStreamContractTest do
         ExAgent.new(
           name: name,
           model: %TestModel{
+            usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
             script: [
               {:tool_calls, [call("echo", "c1", %{"q" => canary})]},
               {:tool_calls, [call("final_result", "o1", %{"value" => "not an integer"})]},

@@ -1747,7 +1747,8 @@ defmodule ExAgent.ContinuationRuntimeTest do
 
     for {mode, callback} <- callbacks, durable? <- [false, true] do
       id = "tool-interruption-#{mode}"
-      opts = [deps: %{private: private, callback: fn -> :unused end}]
+      # Keep the synthetic BadArityError within the error retention budget.
+      opts = [deps: %{private: private, callback: &Map.new/0}]
 
       opts =
         if durable?, do: Keyword.put(opts, :continuation, %{config(store) | id: id}), else: opts
@@ -3205,6 +3206,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
 
   defp advisor_agent(owner, limits) do
     advisor_model = %ExAgent.Models.Test{
+      usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
       script: [
         fn _, params ->
           send(owner, {:advisor_request, params.deadline})
@@ -3222,6 +3224,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     }
 
     model = %ExAgent.Models.Test{
+      usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
       script: [
         fn _, params ->
           send(owner, {:advisor_parent_request, params.deadline})
@@ -3244,6 +3247,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     }
 
     model = %ExAgent.Models.Test{
+      usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
       script: [
         fn _, params ->
           send(owner, {:judge_executor, params.deadline})

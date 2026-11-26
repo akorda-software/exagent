@@ -5,6 +5,8 @@ defmodule ExAgent.Server.Admission do
 
   @day 86_400_000
   @max_key_ttl 4_294_967_295
+  # 8 bytes of expiry plus at most 512 bytes of UTF-8 ID in unpadded Base64.
+  @max_encoded_key 694
   # Durable Jobs notices expire a day after the expiry minted by new_id/1.
   @max_horizon @max_key_ttl + @day
   @max_entries 256
@@ -52,9 +54,27 @@ defmodule ExAgent.Server.Admission do
     limit
   end
 
+  def encode_key(key) do
+    validate_key!(key)
+    {expires, id} = key
+    "ak1_" <> Base.url_encode64(<<expires::64, id::binary>>, padding: false)
+  end
+
+  def decode_key("ak1_" <> encoded) when byte_size(encoded) <= @max_encoded_key do
+    with {:ok, <<expires::64, id::binary>> = bytes} <- Base.url_decode64(encoded, padding: false),
+         true <- valid_key?(expires, id),
+         ^encoded <- Base.url_encode64(bytes, padding: false) do
+      {:ok, {expires, id}}
+    else
+      _ -> {:error, :invalid_admission_key}
+    end
+  end
+
+  def decode_key(_), do: {:error, :invalid_admission_key}
+
   def validate_key!({expires, id}) do
     Options.check!(
-      Record.timestamp?(expires) and Record.text?(id),
+      valid_key?(expires, id),
       "Server",
       :idempotency_key,
       "an {expiry_in_utc_milliseconds, client_id} pair"
@@ -68,6 +88,8 @@ defmodule ExAgent.Server.Admission do
         :idempotency_key,
         "an {expiry_in_utc_milliseconds, client_id} pair"
       )
+
+  defp valid_key?(expires, id), do: Record.timestamp?(expires) and Record.text?(id)
 
   # Idle-only submission replaces keyed chat. Keep its stored fingerprint
   # distinct from that of submissions that can queue.

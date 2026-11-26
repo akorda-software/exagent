@@ -979,6 +979,7 @@ defmodule ExAgent.ContinuationHandoffTest do
   defp specialist(owner, [first | script], tools \\ []) do
     model = %ContinuationBindingModel{
       binding: %{"adapter" => "specialist"},
+      usage: %Usage{input_tokens: 1, output_tokens: 1},
       script: [
         fn messages, _ ->
           send(owner, {:target_request, messages})

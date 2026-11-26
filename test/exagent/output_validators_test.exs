@@ -711,7 +711,10 @@ defmodule ExAgent.OutputValidatorsTest do
 
         agent =
           ExAgent.new(
-            model: %Test{label: "draft"},
+            model: %Test{
+              usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
+              label: "draft"
+            },
             output_validators: [check],
             usage_limits: limits
           )
@@ -733,6 +736,7 @@ defmodule ExAgent.OutputValidatorsTest do
       owner = self()
 
       advisor_model = %Test{
+        usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
         script: [
           fn messages, _ ->
             send(owner, {:advisor_prompt, last_user_text(messages)})
@@ -749,7 +753,14 @@ defmodule ExAgent.OutputValidatorsTest do
         "Checked the dates."
       ]
 
-      agent = ExAgent.new(model: %Test{script: script}, tools: [advisor])
+      agent =
+        ExAgent.new(
+          model: %Test{
+            usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
+            script: script
+          },
+          tools: [advisor]
+        )
 
       assert {:ok, %{output: "Checked the dates.", messages: messages, usage: usage}} =
                ExAgent.run(agent, "audit invoices")

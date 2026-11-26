@@ -346,6 +346,39 @@ read the result with `wait/3` or `wait_job`.
   with `--repeat 4` if four attempts were intended. Eval exits with code 2
   when a switch repeats, including opposite forms of the same boolean flag.
 
+### Operate tenant jobs and HTTP turns
+
+- Stop relying on implicit `1/1` tokens from `Models.Test`. For tests that
+  assert usage or cost, supply `usage: %ExAgent.Message.Usage{input_tokens: 1,
+  output_tokens: 1}` on the model. Script explicit responses when different
+  requests need different usage. Existing response fixtures keep their
+  recorded usage.
+- Read `usage`, `usage_status`, `cost_cents` and `cost_status` from
+  `Jobs.Job`. A query tool returns the two statuses as strings and a null
+  full price when unknown. Match individual report fields if you previously
+  compared the entire tool response.
+- Configure `:jobs_repo` for Doctor's `--check-jobs` and handle
+  `:missing_exagent_jobs_table` or `:jobs_migration_required` at submission.
+  Apply `Jobs.Durable.migration_sql/0` on the same Repo. To recover after a node
+  exits, use the [Jobs runbook](recipes/continuation-jobs.md#recover-a-job-after-node-loss).
+- Reserve a tenant balance in the host and supply tighter `:usage_limits`
+  to Server turn calls. Match the additional `:namespace` metadata in run
+  and model-request telemetry as needed. Exports before this change may have
+  no key. [Ledger and budget recipe](models-and-limits.md#track-spend-by-tenant)
+- Use `Fallback.codec/1` for new durable Fallback bindings. Use the same
+  codec that wrote a retained continuation when restoring it. Keep its
+  versioned binding until those records expire or are migrated. Fallback
+  encoding errors can now report `{:model_state_not_persistable, module}`.
+- Match `{:output_retries_exhausted, errors}` on `RunError.reason` as before.
+  For display, read the message, hint and bounded `:output_failure` details.
+  JSV reports actionable validation errors without intermediary errors.
+- In Eval CI, use `--format junit --output eval-junit.xml` for the artifact.
+  `--save` continues to write a JSON baseline. Keep stderr if you collect
+  diagnostics from a machine-format invocation.
+- Keep the established Elixir key tuple for stored receipts. Use
+  `Server.encode_admission_key/1` and `Server.decode_admission_key/1` for
+  HTTP clients. [HTTP and SSE recipe](recipes/framework-integrations.md#serve-a-conversation-over-http-and-sse)
+
 ### Validate public values and export events
 
 Use the same settings values in a keyword list, map or `%ExAgent.ModelSettings{}`.

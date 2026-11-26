@@ -235,6 +235,7 @@ defmodule ExAgent.Run.Composition do
       state = %{
         state
         | execution_scope: scope,
+          namespace: config.store.namespace,
           continuation: writer,
           root_run_id: root["run_id"],
           parent_run_id: root["children"][id]["parent_run_id"],

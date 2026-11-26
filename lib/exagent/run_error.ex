@@ -157,19 +157,42 @@ defmodule ExAgent.RunError do
   alias ExAgent.Message.{Part, Request}
 
   @enforce_keys [:reason, :partial]
-  defexception [:reason, :partial, :hint]
+  defexception [:reason, :partial, :hint, :output_failure]
 
   @type t :: %__MODULE__{
           reason: term(),
           partial: ExAgent.Result.t() | ExAgent.Coordination.result(),
+          output_failure:
+            %{schema: String.t(), attempts: pos_integer(), paths: [String.t()]} | nil,
           hint:
             :flow_output_veto_requires_pure_validators
             | :implement_validate_resume
             | :recover_continuation_lease
+            | :configure_model_codec
+            | :inspect_output_schema
             | nil
         }
 
   @impl true
+  def message(%__MODULE__{
+        reason: {:output_retries_exhausted, _},
+        output_failure: %{schema: schema, attempts: attempts, paths: paths}
+      }) do
+    locations =
+      if paths == [] do
+        ""
+      else
+        " at " <>
+          Enum.map_join(paths, ", ", fn
+            "" -> "the root"
+            path -> inspect(path)
+          end)
+      end
+
+    "ExAgent could not validate output for #{schema} after #{attempts} attempt(s)#{locations}" <>
+      hint_message(:inspect_output_schema)
+  end
+
   def message(%__MODULE__{reason: reason, hint: hint}),
     do:
       "ExAgent run failed: " <>
@@ -177,6 +200,9 @@ defmodule ExAgent.RunError do
 
   @doc false
   def hint_for(:model_continuation_preflight_required), do: :implement_validate_resume
+  def hint_for({:model_state_not_persistable, _}), do: :configure_model_codec
+  def hint_for({:continuation_checkpoint_failed, reason}), do: hint_for(reason)
+  def hint_for({:output_retries_exhausted, _}), do: :inspect_output_schema
 
   def hint_for(reason)
       when reason in [:continuation_lease_expired, :continuation_lease_unconfirmed],
@@ -197,6 +223,16 @@ defmodule ExAgent.RunError do
     do:
       ". Read the continuation and recover after its stored lease expires. " <>
         "Resolve unconfirmed effects before resuming."
+
+  defp hint_message(:configure_model_codec),
+    do:
+      ". Configure a continuation codec for the named model. " <>
+        "For a Fallback, use ExAgent.Models.Fallback.codec/1 with codecs for its leaves."
+
+  defp hint_message(:inspect_output_schema),
+    do:
+      ". Check the output schema and validators at the indicated paths. " <>
+        "Adjust the prompt or output_retries if the model needs more correction attempts."
 
   defp hint_message(_), do: ""
 

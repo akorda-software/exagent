@@ -68,6 +68,13 @@ details contain `rate_limiter_migration_required` and version 1. Follow
 the quota migration and rerun the check on the same Repo.
 [Quota migration](migration.md#share-provider-quotas-in-postgresql)
 
+For durable Jobs, set `jobs_repo: MyApp.Repo` and call
+`Mix.Tasks.Exagent.Doctor.run(["--check-jobs", "--json"])` in the running
+host. The `jobs.durable` row distinguishes a missing `exagent_jobs` table
+from an incomplete admission schema. Both direct you to apply
+`Jobs.Durable.migration_sql/0` on that Repo's search path.
+[Jobs setup](recipes/continuation-jobs.md#durable-background-agents-and-tools-with-oban)
+
 No model requests are made. Credential checks inspect environment presence.
 
 For CI, compile the consumer first and run `mix exagent.doctor --json`.

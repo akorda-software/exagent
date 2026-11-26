@@ -346,6 +346,7 @@ defmodule ExAgent.Run.ModelRequest do
       agent: state.agent.name,
       run_id: state.run_id,
       root_run_id: state.root_run_id,
+      namespace: ExAgent.Telemetry.namespace(state.namespace),
       model_request_id: state.model_request_id,
       step: state.run_step,
       model: model_identity(&Model.model_name/1, state.model),

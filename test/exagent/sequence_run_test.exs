@@ -84,6 +84,7 @@ defmodule ExAgent.SequenceRunTest do
           agent:
             ExAgent.new(
               model: %ExAgent.Models.Test{
+                usage: %Usage{input_tokens: 1, output_tokens: 1},
                 script: [
                   fn _, _ ->
                     {:ok, record} = Store.load_record(store, :agent, "run")
@@ -369,7 +370,10 @@ defmodule ExAgent.SequenceRunTest do
 
           agent =
             ExAgent.new(
-              model: %ExAgent.Models.Test{script: script},
+              model: %ExAgent.Models.Test{
+                script: script,
+                usage: %Usage{input_tokens: 1, output_tokens: 1}
+              },
               tools: if(mode == :tools, do: [tool], else: []),
               output:
                 if(mode == :typed, do: ExAgent.ContinuationNativeFixture.CountOutput, else: :text)

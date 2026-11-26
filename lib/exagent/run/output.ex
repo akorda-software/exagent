@@ -532,7 +532,17 @@ defmodule ExAgent.Run.Output do
       )
       when used >= max do
     state = Run.append_returns(state, [retry | extra_parts])
-    Run.fail(state, {:output_retries_exhausted, error})
+    {:error, failure} = Run.fail(state, {:output_retries_exhausted, error})
+
+    {:error,
+     %{
+       failure
+       | output_failure: %{
+           schema: failure_schema(state.agent.output, retry.tool_name),
+           attempts: used + 1,
+           paths: validation_paths(error)
+         }
+     }}
   end
 
   def retry_or_fail(%Run{} = state, _error, %Part.Retry{} = retry, extra_parts) do
@@ -551,5 +561,47 @@ defmodule ExAgent.Run.Output do
       {:error, reason} ->
         Run.fail(state, reason)
     end
+  end
+
+  defp failure_schema(output, name) do
+    branches = ExAgent.Output.branches!(output)
+    branch = Enum.find(branches, &(&1.name == name))
+
+    only =
+      case branches do
+        [single] -> single
+        _ -> nil
+      end
+
+    case branch || only do
+      %{module: module} when is_atom(module) -> inspect(module)
+      %{name: label} -> "JSON Schema " <> inspect(label)
+      nil when branches == [] -> "text output"
+      nil -> "the configured output schemas"
+    end
+  end
+
+  defp validation_paths(errors) when is_list(errors) do
+    errors
+    |> Stream.take(32)
+    |> Stream.flat_map(fn
+      %{path: path} when is_binary(path) -> [path]
+      %{path: path} when is_list(path) -> ["/" <> Enum.map_join(path, "/", &pointer_segment/1)]
+      %{field: field} when is_atom(field) -> ["/" <> pointer_segment(field)]
+      _ -> []
+    end)
+    |> Stream.map(fn path ->
+      if byte_size(path) <= 160,
+        do: path,
+        else: String.replace_invalid(binary_part(path, 0, 160)) <> "…"
+    end)
+    |> Stream.uniq()
+    |> Enum.take(5)
+  end
+
+  defp validation_paths(_), do: []
+
+  defp pointer_segment(value) do
+    value |> to_string() |> String.replace("~", "~0") |> String.replace("/", "~1")
   end
 end

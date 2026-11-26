@@ -187,12 +187,14 @@ the batch.
 ## Delegate inside the parent's scope
 
 ```elixir
-alias ExAgent.Message.Part.ToolCall
+alias ExAgent.Message.{Part.ToolCall, Usage}
 
-helper = ExAgent.new(model: %ExAgent.Models.Test{label: "A concise summary."})
+usage = %Usage{input_tokens: 1, output_tokens: 1}
+helper = ExAgent.new(model: %ExAgent.Models.Test{label: "A concise summary.", usage: usage})
 delegate = ExAgent.Coordination.delegation_tool(helper, name: "summarize")
 
 model = %ExAgent.Models.Test{
+  usage: usage,
   script: [
     {:tool_calls, [
       %ToolCall{tool_name: "summarize", tool_call_id: "summary-1",

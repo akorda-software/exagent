@@ -180,7 +180,16 @@ defmodule ExAgent.RunRetentionLifecycleTest do
       approve: fn _ -> if :binary.first(approvals) == 1, do: :approve, else: :deny end
     ]
 
-    assert {:ok, child} = ExAgent.run_child(parent, ExAgent.new(model: %Test{}), "go", opts)
+    assert {:ok, child} =
+             ExAgent.run_child(
+               parent,
+               ExAgent.new(
+                 model: %Test{usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1}}
+               ),
+               "go",
+               opts
+             )
+
     assert {:ok, %{"operations" => [operation]}} = ExecutionScope.export_tree(root)
     assert operation["ancestors"][child.run_id]["accounting"]["cost"]["cents"] == 42
     assert binary_bytes(root.pid) < Retention.usage_bytes()

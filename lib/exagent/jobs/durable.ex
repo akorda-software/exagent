@@ -26,6 +26,7 @@ if Code.ensure_loaded?(Oban) do
     alias ExAgent.Continuation.{JobAdmission, Lease, Record, Writer}
     alias ExAgent.Jobs.Job
     alias ExAgent.Jobs.Durable.Storage
+    alias ExAgent.Message.Usage
     alias ExAgent.Message.Part.JobNotice
     import Ecto.Query, only: [from: 2]
 
@@ -181,6 +182,16 @@ if Code.ensure_loaded?(Oban) do
     @spec migration_sql() :: String.t()
     defdelegate migration_sql(), to: Storage
 
+    @doc """
+    Check the Jobs admission table on the fixed Repo's search path without
+    reading job rows. Use `migration_sql/0` to install the table and its
+    current export marker and index. An incomplete or incompatible shape
+    returns `{:error, :jobs_migration_required}`.
+    """
+    @spec check_schema(module()) ::
+            :ok | {:error, :missing_exagent_jobs_table | :jobs_migration_required | :unavailable}
+    defdelegate check_schema(repo), to: Storage
+
     @doc "Mint a job/continuation ID before submitting. Retain this ID across retries."
     @spec new_id(pos_integer()) :: String.t()
     def new_id(ttl_ms \\ 86_400_000) do
@@ -211,6 +222,9 @@ if Code.ensure_loaded?(Oban) do
     only tighten the agent's limits.
     A committed receipt remains readable during an Oban restart. A new delivery
     requires the handle's configured Repo and prefix or returns `{:error, :unavailable}`.
+    A missing Jobs table returns `{:error, :missing_exagent_jobs_table}`.
+    An incompatible admission statement returns `{:error, :jobs_migration_required}`.
+    Check the configured Repo and install `migration_sql/0` in a host migration.
     """
     @spec start(t(), String.t(), definition_ref(), String.t(), keyword()) ::
             {:ok, String.t()} | {:error, term()}
@@ -366,6 +380,8 @@ if Code.ensure_loaded?(Oban) do
     and persisted Server notice receipt in `:notification`.
     A confirmed refusal is reported in `:diagnostic` and `:error`. A ready job
     with a certified quota wait also reports `:retry_at` as a UTC `DateTime`.
+    Terminal jobs expose qualified usage and the available estimated cost from
+    their committed checkpoint.
     Returns `{:error, :unavailable}` if the Repo could not serve the query.
     Returns `{:error, :missing_exagent_snapshots_table}` when the configured Repo
     cannot find the C7 table. Install the Store.Postgres migrations on that Repo.
@@ -383,20 +399,30 @@ if Code.ensure_loaded?(Oban) do
             diagnostics -> diagnostics
           end
 
-        {:ok,
-         %Job{
-           backend: :durable,
-           id: id,
-           name: row.spec["definition"]["id"],
-           status: status,
-           result: get_in(record, ["execution", "progress", "job_result"]),
-           error: error,
-           diagnostic: diagnostic,
-           retry_at: retry_at(record, status),
-           notification: row.notice
-         }}
+        job =
+          %Job{
+            backend: :durable,
+            id: id,
+            name: row.spec["definition"]["id"],
+            status: status,
+            result: get_in(record, ["execution", "progress", "job_result"]),
+            error: error,
+            diagnostic: diagnostic,
+            retry_at: retry_at(record, status),
+            notification: row.notice
+          }
+
+        {:ok, terminal_accounting(job, record)}
       end
     end
+
+    defp terminal_accounting(%{status: status} = job, %{"snapshot" => %{"usage" => data}})
+         when status in [:succeeded, :failed, :denied, :expired, :cancelled] do
+      usage = data |> Usage.from_map!() |> Usage.for_export()
+      Job.with_accounting(job, usage)
+    end
+
+    defp terminal_accounting(job, _record), do: job
 
     defp lease_diagnostics(%{"execution" => %{"state" => "claimed"} = e}, :recovery_required) do
       reason =
@@ -639,7 +665,11 @@ if Code.ensure_loaded?(Oban) do
                 config = Map.put(opts[:continuation], :snapshot_fence, :absent)
 
                 result =
-                  ExAgent.run(agent, row.spec["prompt"], Keyword.put(opts, :continuation, config))
+                  ExAgent.run_internal(
+                    agent,
+                    row.spec["prompt"],
+                    Keyword.put(opts, :continuation, config)
+                  )
 
                 after_attempt(h, row, result, :start)
 
@@ -651,7 +681,9 @@ if Code.ensure_loaded?(Oban) do
             end
 
           _ ->
-            result = ExAgent.resume(agent, Record.runtime_reference(record, row.id), opts)
+            result =
+              ExAgent.resume_internal(agent, Record.runtime_reference(record, row.id), opts)
+
             after_attempt(h, row, result, {:resume, record["revision"]})
         end
       else
@@ -725,7 +757,8 @@ if Code.ensure_loaded?(Oban) do
         limits = agent.usage_limits || %ExAgent.UsageLimits{}
         limit = min(limits.request_limit || row.spec["request_limit"], row.spec["request_limit"])
 
-        {:ok, %{agent | usage_limits: %{limits | request_limit: limit}}, opts}
+        {:ok, %{agent | usage_limits: %{limits | request_limit: limit}},
+         Keyword.put(opts, :runtime_namespace, h.namespace)}
       else
         _ -> {:error, :invalid_continuation_configuration}
       end

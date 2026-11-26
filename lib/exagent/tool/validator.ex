@@ -73,8 +73,17 @@ defmodule ExAgent.Tool.Validator do
 
   def validate(data, root) do
     case JSV.validate(data, root, @validate_opts) do
-      {:ok, _} -> {:ok, data}
-      {:error, error} -> {:error, errors(JSV.normalize_error(error, keys: :strings))}
+      {:ok, _} ->
+        {:ok, data}
+
+      {:error, error} ->
+        normalized =
+          JSV.normalize_error(error,
+            keys: :strings,
+            min_error_level: JSV.ErrorFormatter.level_cause()
+          )
+
+        {:error, errors(normalized)}
     end
   rescue
     _ -> JSON.error("", "validation", "JSON Schema validation could not be completed")

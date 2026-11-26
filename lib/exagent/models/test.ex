@@ -12,6 +12,9 @@ defmodule ExAgent.Models.Test do
     * `%Test{label: "x"}` — replies with the fixed string `"x"` as text.
     * `:system` and `:model_name` — model identity strings for separate
       quota buckets. Omitting either field or setting it to `nil` uses `"test"`.
+    * `:usage` — use `:unknown` (the default) or a `Message.Usage` struct
+      for generated text and tool-call replies. Explicit responses supply
+      their own usage.
     * `%Test{script: [...]}` — returns each item in order; an item may be a
       `Message.Response`, a string (wrapped as a text part), a `{:tool_calls,
       [ToolCall]}` tuple, a request built with `stream/2`, or a function
@@ -46,7 +49,8 @@ defmodule ExAgent.Models.Test do
             script: [],
             # mutated as we consume the script
             index: 0,
-            profile: nil
+            profile: nil,
+            usage: :unknown
 
   @type script_item ::
           Response.t()
@@ -62,7 +66,8 @@ defmodule ExAgent.Models.Test do
           label: String.t() | nil,
           script: [script_item()],
           index: non_neg_integer(),
-          profile: ModelProfile.t() | nil
+          profile: ModelProfile.t() | nil,
+          usage: Usage.t() | :unknown
         }
 
   @type stream_event ::
@@ -78,7 +83,7 @@ defmodule ExAgent.Models.Test do
   @type terminal :: {:finish, Response.t()} | {:error, RequestError.t()}
   @opaque stream_script :: {:stream, [stream_event()], terminal()}
 
-  @unknown_usage %Usage{input_tokens: nil, output_tokens: nil}
+  @unknown_usage put_in(Usage.qualify(nil).accounting["quality"], "unknown")
 
   @doc """
   Builds one request for `%Test{script: [...]}`. The event list defines exact
@@ -301,7 +306,7 @@ defmodule ExAgent.Models.Test do
   defp text_response(text, model) do
     Msg.new_response([%Part.Text{content: text}],
       finish_reason: :stop,
-      usage: %Usage{input_tokens: 1, output_tokens: 1},
+      usage: generated_usage(model),
       model_name: model_name(model)
     )
   end
@@ -309,8 +314,18 @@ defmodule ExAgent.Models.Test do
   defp tool_call_response(calls, model) do
     Msg.new_response(calls,
       finish_reason: :tool_calls,
-      usage: %Usage{input_tokens: 1, output_tokens: length(calls)},
+      usage: generated_usage(model),
       model_name: model_name(model)
     )
   end
+
+  defp generated_usage(%__MODULE__{usage: :unknown}), do: @unknown_usage
+
+  defp generated_usage(%__MODULE__{usage: %Usage{} = usage}) do
+    :ok = Usage.validate!(usage, "TestModel usage")
+    usage
+  end
+
+  defp generated_usage(_),
+    do: raise(ArgumentError, "TestModel usage must be :unknown or a Usage struct")
 end

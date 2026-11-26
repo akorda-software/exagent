@@ -45,7 +45,8 @@ defmodule ExAgent.GuardrailTest do
     %{store: Store.scoped({Store.ETS, __MODULE__}, "guardrails")}
   end
 
-  defp model(script), do: %Test{script: script}
+  defp model(script),
+    do: %Test{usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1}, script: script}
 
   defp call(name \\ "pay", args \\ %{"amount" => 5}),
     do: {:tool_calls, [%Part.ToolCall{tool_name: name, tool_call_id: "c", args: args}]}

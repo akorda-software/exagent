@@ -2144,6 +2144,7 @@ defmodule ExAgent.Continuation.Writer do
     with run = %{
            run
            | execution_scope: scope,
+             namespace: s.config.store.namespace,
              parent_run_id: s.scope.run_id,
              root_run_id: s.scope.root_run_id,
              continuation: self(),

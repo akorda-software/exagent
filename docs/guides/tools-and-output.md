@@ -1192,7 +1192,11 @@ result.output.metres
 
 The default output mode exposes a `final_result` tool to the model. ExAgent
 derives the schema and validates the result with the changeset. Invalid output
-can trigger corrective requests within the same run budget. Deliver the value
+can trigger corrective requests within the same run budget. The default
+`output_retries: 1` allows one correction after the first invalid output.
+Use `output_retries: 0` to fail on the first invalid output. When the
+correction budget runs out, the run error names the schema, the number of
+output attempts and up to five validation paths. Deliver the value
 from the **successful final result**, not a provisional delta.
 
 `Server.chat/3` returns the accepted struct. A `:run_finished` event carries

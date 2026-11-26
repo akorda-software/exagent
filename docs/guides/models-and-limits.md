@@ -937,6 +937,12 @@ model struct. A malformed return ends the request with
 `:invalid_model_result` before ExAgent uses the response or state.
 Retry policies apply to eligible provider errors.
 
+For C7 with ReqLLM candidates, pass
+`model_codec: ExAgent.Models.Fallback.codec(ExAgent.Models.ReqLLM.codec())`.
+For a mixed tree, pass a function that selects the codec for each leaf.
+Stateful leaves must store their state, such as a TestModel script index.
+Keep the same versioned definition and ordered tree on restore.
+
 During a run, a two-argument `estimate_cost` callback receives the
 `Fallback` struct and token usage. Neither identifies the candidate that
 answered. For a conservative flat-rate estimate, take the highest input
@@ -1402,6 +1408,58 @@ estimator. Consult the quality and status fields before interpreting a
 subtotal. In-flight requests can exceed a threshold, and the provider's
 invoice can differ from the estimate. See `ExAgent.UsageLimits` and
 `ExAgent.CostGuard`.
+
+## Track spend by tenant
+
+Authorize the tenant and conversation in the host. Use a stable Server
+`:namespace` and keep the budget in a database shared by the HTTP replicas.
+Record each root `:run_finished` once, keyed by tenant, conversation and
+`event.run_id`. Read `event.payload.cost_cents`, `cost_status`,
+`usage_status` and `usage.accounting` from that result. For a resumed run,
+the final includes earlier attempts. A pause is an interim observation.
+Read terminal failure and cancellation accounting from `payload.partial`
+when present. Confirm durable terminals and reconcile gaps against the
+persisted run or the original receipt. For durable background work, read the
+same usage and cost fields from `Jobs.Durable.status/2` and key those rows
+by job ID.
+
+For `cost_status: :unknown` store a null full price. Keep any known
+`usage.accounting["cost"]["subtotal_cents"]` as a subtotal and mark the
+remainder unknown. A lost model request may have been billed. Keep its
+reserve until the provider's ledger or other evidence settles it, or use the
+tenant's explicit policy for writing off an unknown amount. Telemetry can
+help locate the attempt. The `:namespace` metadata is intended for
+correlation, and the standard metric tags exclude tenant IDs.
+
+At HTTP admission, look up or create a reservation for the logical turn in
+one transaction, using the same admission key on retries. Refuse new work
+when the balance cannot fund the reservation or the tenant's policy holds
+unreconciled spend. After reserving, pass the reserved amount as a per-turn cap.
+
+```elixir
+limits = %ExAgent.UsageLimits{
+  accounting: :estimated,
+  request_limit: 4,
+  max_budget_cents: reservation.cents
+}
+
+ExAgent.Server.send_message(server, prompt,
+  idempotency_key: key,
+  usage_limits: limits,
+  estimate_cost: pricing
+)
+```
+
+Reuse the recorded reservation, cap and pricing policy on a same-key retry.
+Use a stable same-key estimator term, or configure pricing upstream and
+omit the option. Read the original receipt if admission is unconfirmed.
+Close or release the reserve only after the turn's disposition is known.
+The smaller limit wins when combining with the agent's limits, and strict
+accounting wins when both policies are present. C7 retains the turn's
+original cap across pauses. Request and cost limits are retrospective:
+an admitted request can exceed the reserved amount. Size reservations
+and model output limits with this in mind. You can read an individual
+conversation's accumulated usage with `Server.usage/2`.
 
 ### Qualify usage in an adapter
 

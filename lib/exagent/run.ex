@@ -54,6 +54,7 @@ defmodule ExAgent.Run do
             on_progress: nil,
             steering: nil,
             run_id: nil,
+            namespace: nil,
             execution_scope: nil,
             root_run_id: nil,
             parent_run_id: nil,
@@ -151,6 +152,7 @@ defmodule ExAgent.Run do
       on_progress: Keyword.get(opts, :on_progress),
       on_handoff: Keyword.get(opts, :on_handoff),
       run_id: run_id,
+      namespace: runtime_namespace(opts),
       root_run_id: get_in(opts, [:parent_context, Access.key(:root_run_id)]) || run_id,
       parent_run_id: get_in(opts, [:parent_context, Access.key(:run_id)]),
       cost_estimator: Keyword.get(opts, :estimate_cost),
@@ -279,6 +281,7 @@ defmodule ExAgent.Run do
       usage: usage,
       events: %{
         sink: state.on_event,
+        namespace: state.namespace,
         attempt_id: state.attempt_id,
         child_events: state.child_events,
         stream_text: state.stream_text,
@@ -286,6 +289,15 @@ defmodule ExAgent.Run do
       }
     }
   end
+
+  defp runtime_namespace(opts) do
+    opts[:runtime_namespace] ||
+      get_in(opts, [:parent_context, Access.key(:events), :namespace]) ||
+      continuation_namespace(opts[:continuation])
+  end
+
+  defp continuation_namespace(%{store: %ExAgent.Store.Scope{namespace: namespace}}), do: namespace
+  defp continuation_namespace(_), do: nil
 
   # A call keeps one emission counter across its hooks and its tool function.
   def put_tool_info(%RunContext{} = ctx, tool_name, tool_call_id, retry, max_retries, tool) do

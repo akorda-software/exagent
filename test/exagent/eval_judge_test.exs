@@ -32,7 +32,15 @@ defmodule ExAgent.EvalJudgeTest do
   @complete %{input: :complete, output: :complete}
   @unknown %{input: :unknown, output: :unknown}
 
-  defp target, do: ExAgent.new(model: %Test{label: "answer"})
+  defp target,
+    do:
+      ExAgent.new(
+        model: %Test{
+          usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
+          label: "answer"
+        }
+      )
+
   defp judge(model), do: Eval.judge(model: model, criteria: "correct")
 
   # One reply per review, without usage.
@@ -45,7 +53,10 @@ defmodule ExAgent.EvalJudgeTest do
 
   test "the judge's usage is the attempt's grading, apart from the target's" do
     # The second review answers the format reminder.
-    reviewer = %Test{script: ["Looks right.", "Looks right.\nVERDICT: PASS"]}
+    reviewer = %Test{
+      usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
+      script: ["Looks right.", "Looks right.\nVERDICT: PASS"]
+    }
 
     report =
       Eval.run(target(), [Case.new("a", "go")], evaluators: [judge(reviewer), Eval.contains()])

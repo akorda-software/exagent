@@ -27,7 +27,11 @@ defmodule ExAgent.StreamingTest do
     end
 
     test "emits text deltas then a final :result" do
-      model = %ExAgent.Models.Test{label: "hello streaming world"}
+      model = %ExAgent.Models.Test{
+        usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
+        label: "hello streaming world"
+      }
+
       agent = ExAgent.new(model: model, instructions: "be brief")
 
       events = agent |> ExAgent.run_stream("hi") |> Enum.to_list()

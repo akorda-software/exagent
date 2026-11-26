@@ -84,6 +84,7 @@ defmodule ExAgent.CoordinationPromptTest do
 
       ExAgent.new(
         model: %ExAgent.Models.Test{
+          usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
           script: [
             fn messages, _ ->
               prompt =
@@ -104,6 +105,7 @@ defmodule ExAgent.CoordinationPromptTest do
       ExAgent.new(
         tools: [Coordination.delegation_tool(builder, prompt_arg: prompt_arg)],
         model: %ExAgent.Models.Test{
+          usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
           script: [
             # Exercise malformed adapter input directly, including argument
             # names that the public message constructor rejects.

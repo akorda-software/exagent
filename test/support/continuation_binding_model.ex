@@ -6,6 +6,7 @@ defmodule ExAgent.ContinuationBindingModel do
     :observer,
     script: [],
     index: 0,
+    usage: :unknown,
     profile: %ExAgent.ModelProfile{supports_tools: true}
   ]
 
@@ -22,7 +23,7 @@ defmodule ExAgent.ContinuationBindingModel do
   def request(model, messages, settings, params) do
     {:ok, response, next} =
       ExAgent.Models.Test.request(
-        %ExAgent.Models.Test{script: model.script, index: model.index},
+        %ExAgent.Models.Test{script: model.script, index: model.index, usage: model.usage},
         messages,
         settings,
         params

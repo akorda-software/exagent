@@ -16,10 +16,33 @@ defmodule ExAgent.TestModelStreamTest do
   defp run(model, opts \\ []),
     do: Enum.to_list(ExAgent.run_stream(ExAgent.new(model: model), "go", opts))
 
+  test "generated text and tool responses have unknown usage unless the test supplies counts" do
+    call = %Part.ToolCall{tool_name: "example", args: %{}}
+
+    for item <- ["answer", {:tool_calls, [call]}], usage <- [:unknown, known(0, 0)] do
+      model = %Test{script: [item], usage: usage}
+      {:ok, response, _} = Model.request(model, [], nil, %ModelRequestParameters{})
+
+      if usage == :unknown do
+        assert %Usage{
+                 input_tokens: nil,
+                 output_tokens: nil,
+                 accounting: %{"quality" => "unknown"}
+               } =
+                 response.usage
+      else
+        assert response.usage == Usage.qualify(usage)
+      end
+    end
+  end
+
   test "a retryable failure before output selects the backup and leaves coverage partial" do
     group =
       Fallback.new(
-        models: [model(Test.stream([], {:error, unavailable()})), %Test{label: "backup"}],
+        models: [
+          model(Test.stream([], {:error, unavailable()})),
+          %Test{usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1}, label: "backup"}
+        ],
         max_retries: 0
       )
 

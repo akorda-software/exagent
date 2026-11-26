@@ -36,6 +36,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   Queued calls use the remaining run deadline. Exclusive calls still run alone.
   [Migration](guides/migration.md#limit-parallel-tool-calls)
 
+- TestModel shorthand reports unknown usage by default. Supply explicit
+  `Message.Usage` in usage and cost assertions. Exhausted output retries
+  retain their reason and expose the schema, attempt count and validation
+  paths in the error message. `Fallback.codec/1` persists ordered leaf
+  state for C7. [Migration](guides/migration.md#operate-tenant-jobs-and-http-turns)
+
 - File reference construction names the invalid field. Pre-dispatch provider
   and capability errors identify the rejecting Fallback leaf and provider in
   `RequestError.details`.
@@ -710,6 +716,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   a withheld receipt, including one with `status: :succeeded`.
   [Migration](guides/migration.md#read-withheld-tool-returns)
 
+- Server turn options accept additional `:usage_limits`. The original
+  limit is available across C7 resume. Admission keys can be encoded for
+  HTTP clients. Run and logical model requests carry bounded
+  `:namespace` metadata without adding a metric tag.
+  [Migration](guides/migration.md#operate-tenant-jobs-and-http-turns)
+
 - C7 closes an agent turn when cancellation leaves only unconfirmed model
   requests. The journal keeps their unknown cost. The Server removes the
   provisional turn, emits `payload.status: :cancelled` and drains the queue.
@@ -1110,6 +1122,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   by lease loss can close the turn with `abort/2` after the stored horizon.
   [Migration](guides/migration.md#use-independent-continuation-deadlines)
 
+- Jobs and their query tools expose qualified usage and estimated cost.
+  Doctor can check the durable Jobs schema with `--check-jobs`.
+  A missing Jobs table or incompatible admission SQL gives an actionable
+  reason. [Recovery](guides/recipes/continuation-jobs.md#recover-a-job-after-node-loss)
+
 - The owner of an agent, Flow, Composition or durable Job claim renews its
   lease while running. `:lease_ms` is the recovery window. Run deadlines
   and expiry still apply. Lease loss reports `:continuation_lease_expired`
@@ -1353,6 +1370,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - Generated chats show blocked conversations in every connected view,
   disable new submissions and label queued turns as waiting for recovery.
   [Migration](guides/migration.md#phoenix-chat-and-job-integrations)
+
+- `mix exagent.eval --output PATH` writes the selected format.
+  JSON and JUnit route evaluation diagnostics and console logs to stderr.
+  `--save` continues to write a JSON baseline.
 
 - `Server.turns/2` reads content-free metadata for the live turn and queue.
   Generated chats cancel individual turns by run ID and recover keyed queued

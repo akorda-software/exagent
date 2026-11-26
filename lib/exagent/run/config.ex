@@ -18,7 +18,7 @@ defmodule ExAgent.Run.Config do
                   on_progress observability trace_context permissions approve continuation)a
   # Internal plumbing of Server, run_child/4 and streams, outside the
   # documented options.
-  @internal_options ~w(on_event run_id prepend_instructions parent_context
+  @internal_options ~w(on_event run_id runtime_namespace prepend_instructions parent_context
                        observability_operation job_notice on_handoff)a
   # The run/3 options of a durable leaf: a Composition or Flow step and a
   # delegated child loaded from a catalog. The workflow or the parent owns the

@@ -118,6 +118,14 @@ defmodule ExAgent.DurableJobsTest do
             usage = %Usage{input_tokens: 7, output_tokens: nil}
             [Message.new_response([call], finish_reason: :cancelled, usage: usage)]
 
+          :accounting ->
+            [
+              Message.new_response([%Message.Part.Text{content: "priced"}],
+                finish_reason: :stop,
+                usage: %Usage{input_tokens: 2, output_tokens: 3}
+              )
+            ]
+
           _ ->
             [{:tool_calls, [call]}, "done"]
         end
@@ -193,6 +201,9 @@ defmodule ExAgent.DurableJobsTest do
 
           :callback ->
             [approve: fn _ -> :approve end]
+
+          :accounting ->
+            [estimate_cost: fn usage -> usage.input_tokens + usage.output_tokens end]
 
           :quota_deadline ->
             [deadline: System.monotonic_time(:millisecond) + 1_500]
@@ -292,6 +303,85 @@ defmodule ExAgent.DurableJobsTest do
       end)
 
       %{h: h, ns: ns, oban_opts: oban_opts}
+    end
+
+    test "Doctor and admission distinguish an absent or incompatible Jobs table", c do
+      alias ExAgent.Mix.Doctor
+
+      check = fn ->
+        Doctor.report(:exagent, jobs_repo: TestRepo, check_jobs: true).checks
+        |> Enum.find(&(&1.id == "jobs.durable"))
+      end
+
+      assert %{status: :ok} = check.()
+
+      for {ddl, reason} <- [
+            {"ALTER TABLE exagent_jobs RENAME TO exagent_jobs_hidden",
+             :missing_exagent_jobs_table},
+            {"ALTER TABLE exagent_jobs RENAME COLUMN phase TO old_phase",
+             :jobs_migration_required}
+          ] do
+        TestRepo.transaction(fn ->
+          TestRepo.query!(ddl)
+          assert %{status: :missing, details: %{reason: ^reason}, action: action} = check.()
+          assert action =~ "Jobs.Durable.migration_sql/0"
+          assert {:error, ^reason} = Durable.start(c.h, Durable.new_id(), @ref, "go")
+          TestRepo.rollback(:restore_schema)
+        end)
+
+        assert %{status: :ok} = check.()
+      end
+    end
+
+    test "terminal accounting and logical telemetry identify the durable Job's tenant", c do
+      owner = self()
+      id = Durable.new_id()
+      mode(c, :accounting)
+      metadata_id = {:job_accounting, id}
+      events = [[:exagent, :run, :stop], [:exagent, :model, :request, :stop]]
+
+      :ok =
+        :telemetry.attach_many(
+          metadata_id,
+          events,
+          fn event, _, metadata, _ ->
+            if metadata.namespace == c.ns, do: send(owner, {event, metadata})
+          end,
+          nil
+        )
+
+      on_exit(fn -> :telemetry.detach(metadata_id) end)
+
+      assert {:ok, ^id} = Durable.start(c.h, id, @ref, "read")
+
+      assert {:ok, %Job{status: :queued, usage: nil, cost_status: :unknown}} =
+               Durable.status(c.h, id)
+
+      assert %{success: 1} = drain()
+
+      assert {:ok,
+              %Job{
+                status: :succeeded,
+                usage_status: :complete,
+                usage: %Usage{
+                  input_tokens: 2,
+                  output_tokens: 3,
+                  accounting: %{"quality" => "reported"}
+                },
+                cost_status: :known,
+                cost_cents: 5
+              }} = Durable.wait(c.h, id, 1_000)
+
+      [status | _] = Durable.tools(c.h)
+
+      assert %{"cost_status" => "known", "cost_cents" => 5, "usage_status" => "complete"} =
+               status.call.(%{"job_id" => id})
+
+      assert_receive {[:exagent, :run, :stop], %{namespace: namespace, status: :succeeded}}
+      assert namespace == c.ns
+
+      assert_receive {[:exagent, :model, :request, :stop],
+                      %{namespace: ^namespace, cost_cents: 5}}
     end
 
     test "Oban defers a shared quota refusal across wakes and resumes the same initial claim",
@@ -737,8 +827,22 @@ defmodule ExAgent.DurableJobsTest do
       assert status.name == "job_status" and wait.name == "wait_job"
 
       args = %{"job_id" => id}
-      result = %{"job_id" => id, "name" => "extract", "status" => "succeeded", "result" => "done"}
-      durable_result = Map.put(result, "notification", "admitted")
+
+      result = %{
+        "job_id" => id,
+        "name" => "extract",
+        "status" => "succeeded",
+        "result" => "done",
+        "usage_status" => "unknown",
+        "cost_status" => "unknown",
+        "cost_cents" => nil
+      }
+
+      assert {:ok, %Job{usage: usage}} = Durable.status(c.h, id)
+
+      durable_result =
+        Map.merge(result, %{"notification" => "admitted", "usage" => Usage.to_map(usage)})
+
       assert status.call.(args) == durable_result
       assert wait.call.(Map.put(args, "seconds", 1)) == durable_result
 

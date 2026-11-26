@@ -2522,13 +2522,18 @@ defmodule ExAgent.Continuation.Frame do
     case dump.(model) do
       {:ok, data} -> JSON.normalize(data)
       {:error, _} = error -> error
-      _ -> {:error, :model_state_not_persistable}
+      _ -> model_dump_error(model)
     end
   catch
-    _, _ -> {:error, :model_state_not_persistable}
+    _, _ -> model_dump_error(model)
   end
 
   def dump_model(_, _), do: {:error, :model_checkpoint_codec_required}
+
+  defp model_dump_error(%ExAgent.Models.Fallback{}),
+    do: {:error, {:model_state_not_persistable, ExAgent.Models.Fallback}}
+
+  defp model_dump_error(_), do: {:error, :model_state_not_persistable}
 
   def aborted(model, run_id, config) do
     with {:ok, binding} <- Model.continuation_binding(model),
@@ -2698,24 +2703,8 @@ defmodule ExAgent.Continuation.Frame do
   end
 
   defp restore_limits(current, stored) do
-    current = current || %UsageLimits{}
-
-    data =
-      Map.new(Map.from_struct(current), fn {key, value} ->
-        old = Map.fetch!(stored, Atom.to_string(key))
-
-        value =
-          if key == :accounting do
-            if value == :strict or old == "strict", do: :strict, else: :estimated
-          else
-            minimum(value, old)
-          end
-
-        {key, value}
-      end)
-
-    limits = struct!(UsageLimits, data)
-    with :ok <- UsageLimits.validate(limits), do: {:ok, limits}
+    old = ExAgent.Continuation.Authority.limits_load(stored)
+    {:ok, UsageLimits.intersect(current, old)}
   end
 
   defp permissions(nil), do: %{"default" => "allow", "rules" => []}

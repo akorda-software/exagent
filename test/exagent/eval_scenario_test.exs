@@ -78,9 +78,17 @@ defmodule ExAgent.EvalScenarioTest do
       {:tool_calls, [call("one")]}
     end
 
-    agent = ExAgent.new(model: %Test{script: ["drafted", live, "done", "bye"]}, tools: [ctx.tool])
+    agent =
+      ExAgent.new(
+        model: %Test{
+          usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
+          script: ["drafted", live, "done", "bye"]
+        },
+        tools: [ctx.tool]
+      )
 
     grader = %Test{
+      usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
       script: [
         fn messages, _ ->
           [task] = for %Part.User{content: text} <- Message.parts(messages), do: text
@@ -260,7 +268,14 @@ defmodule ExAgent.EvalScenarioTest do
       Process.sleep(:infinity)
     end
 
-    agent = ExAgent.new(model: %Test{script: ["done", wait]})
+    agent =
+      ExAgent.new(
+        model: %Test{
+          usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
+          script: ["done", wait]
+        }
+      )
+
     report = Eval.run(agent, [Case.new("timeout", Scenario.new(["one", "two"]))], timeout: 500)
     assert_received :second_turn
     assert [row] = report.results

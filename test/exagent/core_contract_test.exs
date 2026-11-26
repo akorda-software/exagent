@@ -231,7 +231,10 @@ defmodule ExAgent.CoreContractTest do
 
     agent =
       ExAgent.new(
-        model: %TestModel{script: [{:tool_calls, [call("failed"), call("effect")]}]},
+        model: %TestModel{
+          usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 2},
+          script: [{:tool_calls, [call("failed"), call("effect")]}]
+        },
         tools: [failed, effect]
       )
 
@@ -325,7 +328,10 @@ defmodule ExAgent.CoreContractTest do
 
       agent =
         ExAgent.new(
-          model: %TestModel{script: [{:tool_calls, [call("effect")]}, "must not run"]},
+          model: %TestModel{
+            usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
+            script: [{:tool_calls, [call("effect")]}, "must not run"]
+          },
           tools: [effect],
           tool_timeout: 100,
           capabilities: [%AfterFailure{sleep: sleep?}]
@@ -619,7 +625,10 @@ defmodule ExAgent.CoreContractTest do
   test "result serialization failure stops the loop as unknown without losing usage" do
     agent =
       ExAgent.new(
-        model: %TestModel{script: [{:tool_calls, [call("effect")]}]},
+        model: %TestModel{
+          usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
+          script: [{:tool_calls, [call("effect")]}]
+        },
         tools: [
           tool("effect", fn _ -> {:ok, self(), %Usage{input_tokens: 3, output_tokens: 2}} end)
         ]
@@ -705,7 +714,13 @@ defmodule ExAgent.CoreContractTest do
     effect = tool("delegate", fn _ -> {:error, child_error} end)
 
     agent =
-      ExAgent.new(model: %TestModel{script: [{:tool_calls, [call("delegate")]}]}, tools: [effect])
+      ExAgent.new(
+        model: %TestModel{
+          usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
+          script: [{:tool_calls, [call("delegate")]}]
+        },
+        tools: [effect]
+      )
 
     assert {:error, %RunError{partial: partial}} = ExAgent.run(agent, "go")
     assert partial.usage.input_tokens == 5
@@ -1108,6 +1123,7 @@ defmodule ExAgent.CoreContractTest do
       end)
 
     model = %TestModel{
+      usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
       script: [
         fn _messages, _params ->
           record.(:first_request)

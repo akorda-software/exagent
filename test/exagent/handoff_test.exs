@@ -879,6 +879,7 @@ defmodule ExAgent.HandoffTest do
 
   defp target(owner, opts \\ []) do
     model = %TestModel{
+      usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
       script: [
         fn messages, params ->
           send(owner, {:target_request, messages, params})

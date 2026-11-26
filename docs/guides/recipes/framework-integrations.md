@@ -169,6 +169,60 @@ the topic bus left 4,101 messages in its mailbox and demand delivery left one.
 The offline `server_demand_test.exs` regression checks the complete root draft
 before completion and the retained terminal and transcript afterwards.
 
+## Serve a conversation over HTTP and SSE
+
+Authorize the conversation and derive its tenant namespace from the authenticated
+identity on every request. Mint the idempotency key on the host before the
+client submits a turn. Send it as a string in the response, and have the
+client retain it for POST retries and receipt reads.
+
+```elixir
+key = ExAgent.Server.new_admission_key()
+client_key = ExAgent.Server.encode_admission_key(key)
+
+with {:ok, key} <- ExAgent.Server.decode_admission_key(client_key) do
+  ExAgent.Server.send_message(owner, prompt, idempotency_key: key)
+end
+```
+
+Reuse the decoded tuple with `Server.receipt/3` if the admission reply is
+lost. The key grants no access and keeps its original expiry. Use the same
+prompt and options when retrying the submission. C7 retains receipts across
+owner replacement.
+
+Resolve the concrete owner PID with `Conversations.ensure/3`, monitor it
+with `Process.monitor/1`, then call
+`Server.attach(owner, self(), delivery: :demand)`. A reader on a different
+connected node can attach to the same owner. On a new connection, send the
+bounded chat history page and start at its `:event_cursor`. On reconnect
+use the HTTP `Last-Event-ID` header value as the starting cursor, after
+checking that it has the `emitter_id:seq` form. Reject a malformed cursor or
+start again from the history page.
+
+On `{:exagent_events_ready, ^owner, notice}`, call
+`Server.events_since(owner, cursor, notice: notice)`. Project only the
+payload fields the client is allowed to see. Write each event with its
+cursor as the SSE `id:`, the event type as `event:`, and a JSON value as
+`data:`. For instance, a status feed can use the content-free projection:
+
+```elixir
+def sse_frame(%ExAgent.Event{} = event) do
+  cursor = ExAgent.Event.cursor(event)
+  data = event |> ExAgent.Event.strip_content() |> Jason.encode!()
+  ["id: ", cursor, "\nevent: ", Atom.to_string(event.type), "\ndata: ", data, "\n\n"]
+end
+```
+
+After writing the full batch successfully, acknowledge its returned cursor
+with `Server.ack_events(owner, notice, cursor)`. If an acknowledgement times
+out, retry it without sending the batch again. When the cursor expires or
+the emitter changes, send a fresh history page and apply its cursor before
+acknowledging. A monitored `:DOWN` or node disconnection ends the stream
+or triggers a fresh owner lookup and attachment. A dead owner cannot send a
+final notice. Detach and demonitor when closing a live connection. The
+cursor identifies a position in an owner's retained buffer. History and
+receipts remain the recovery source across owner changes.
+
 ## Queue delivery
 
 The browser submits an operation ID. The server finds the corresponding held

@@ -189,7 +189,12 @@ defmodule ExAgent.ModelTerminalContractTest do
     store = open_store()
     config = config(store, "after-approval")
     owner = self()
-    model = %Test{script: [{:tool_calls, [call("approved")]}, response(:cancelled), "done"]}
+
+    model = %Test{
+      usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
+      script: [{:tool_calls, [call("approved")]}, response(:cancelled), "done"]
+    }
+
     agent = ExAgent.new(model: model, tools: [tool("approved", owner), tool("effect", owner)])
     permissions = Permissions.new!(rules: [{"approved", :ask}])
     opts = [continuation: config, permissions: permissions]
@@ -411,7 +416,12 @@ defmodule ExAgent.ModelTerminalContractTest do
   defp run(:delegation, child, []) do
     delegation = Coordination.delegation_tool(child, name: "delegate")
     call = %{call("delegate") | args: %{"prompt" => "child"}}
-    model = %Test{script: [{:tool_calls, [call]}, "parent done"]}
+
+    model = %Test{
+      usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
+      script: [{:tool_calls, [call]}, "parent done"]
+    }
+
     ExAgent.run(ExAgent.new(model: model, tools: [delegation]), "go")
   end
 

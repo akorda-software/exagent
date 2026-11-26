@@ -166,6 +166,93 @@ defmodule ExAgent.Models.Fallback do
   defp fallback_expectation(:retry_transport), do: "a boolean"
   defp fallback_expectation(:fallback_on_quota_denial), do: "a boolean"
 
+  @type leaf_codec :: %{
+          dump: (Model.model() -> {:ok, term()} | {:error, term()}),
+          load: (Model.model(), term() -> {:ok, Model.model()} | {:error, term()})
+        }
+
+  @doc """
+  Compose a continuation codec for this Fallback tree. Pass a leaf codec such
+  as `ExAgent.Models.ReqLLM.codec/0` or a function that selects the codec from
+  the supplied leaf model. The codec stores each leaf's portable state in
+  candidate order. Restore uses the matching host-configured tree for
+  credentials, policies and other static options.
+  """
+  @spec codec(leaf_codec() | (Model.model() -> leaf_codec())) :: leaf_codec()
+  def codec(%{dump: dump, load: load} = codec) when is_function(dump, 1) and is_function(load, 2),
+    do: codec(fn _ -> codec end)
+
+  def codec(resolve) when is_function(resolve, 1) do
+    %{
+      dump: fn %__MODULE__{} = model -> dump_state(model, resolve) end,
+      load: fn %__MODULE__{} = model, data -> load_state(model, data, resolve) end
+    }
+  end
+
+  def codec(_),
+    do: raise(ArgumentError, "Fallback.codec expects a leaf codec or a codec selector")
+
+  defp dump_state(%__MODULE__{models: models}, resolve) do
+    with {:ok, data} <- map_state(models, &dump_state(&1, resolve)),
+         do: {:ok, %{"version" => 1, "models" => data}}
+  end
+
+  defp dump_state(%module{} = model, resolve) do
+    with %{dump: dump} when is_function(dump, 1) <- resolve.(model),
+         {:ok, value} <- dump.(model),
+         {:ok, portable} <- ExAgent.Tool.JSON.normalize(value) do
+      {:ok, portable}
+    else
+      _ -> {:error, {:model_state_not_persistable, module}}
+    end
+  catch
+    _, _ -> {:error, {:model_state_not_persistable, module}}
+  end
+
+  defp load_state(
+         %__MODULE__{models: models} = model,
+         %{"version" => 1, "models" => data} = saved,
+         resolve
+       )
+       when map_size(saved) == 2 and is_list(data) do
+    with false <- List.improper?(data),
+         true <- length(data) == length(models),
+         {:ok, restored} <-
+           map_state(Enum.zip(models, data), fn {m, d} -> load_state(m, d, resolve) end) do
+      {:ok, %{model | models: restored}}
+    else
+      _ -> {:error, :model_state_not_restorable}
+    end
+  end
+
+  defp load_state(%__MODULE__{}, _, _), do: {:error, :model_state_not_restorable}
+
+  defp load_state(%module{} = model, data, resolve) do
+    with %{load: load} when is_function(load, 2) <- resolve.(model),
+         {:ok, %^module{} = restored} <- load.(model, data),
+         {:ok, binding} <- Model.continuation_binding(model),
+         {:ok, ^binding} <- Model.continuation_binding(restored) do
+      {:ok, restored}
+    else
+      _ -> {:error, :model_state_not_restorable}
+    end
+  catch
+    _, _ -> {:error, :model_state_not_restorable}
+  end
+
+  defp map_state(models, transform) do
+    Enum.reduce_while(models, {:ok, []}, fn model, {:ok, acc} ->
+      case transform.(model) do
+        {:ok, state} -> {:cont, {:ok, [state | acc]}}
+        error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, reversed} -> {:ok, Enum.reverse(reversed)}
+      error -> error
+    end
+  end
+
   @impl true
   def request(model, messages, settings, params) do
     case validate_request(model, messages, params) do

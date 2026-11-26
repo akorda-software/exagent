@@ -92,7 +92,10 @@ defmodule ExAgent.FinalReviewRegressionTest do
   test "after_model_request output comes from the effective response in all three modes" do
     agent =
       ExAgent.new(
-        model: %TestModel{script: ["raw"]},
+        model: %TestModel{
+          usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
+          script: ["raw"]
+        },
         capabilities: [%Transform{parts: [%Part.Text{content: "redacted"}]}]
       )
 
@@ -139,7 +142,10 @@ defmodule ExAgent.FinalReviewRegressionTest do
         mode <- [:sync, :stream_text, :public_stream] do
       agent =
         ExAgent.new(
-          model: %TestModel{script: ["raw"]},
+          model: %TestModel{
+            usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
+            script: ["raw"]
+          },
           capabilities: [%Transform{invalid: invalid}]
         )
 
@@ -169,7 +175,10 @@ defmodule ExAgent.FinalReviewRegressionTest do
 
     slow =
       ExAgent.new(
-        model: %TestModel{script: [{:tool_calls, [call("wait")]}, "slow done"]},
+        model: %TestModel{
+          usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
+          script: [{:tool_calls, [call("wait")]}, "slow done"]
+        },
         tools: [wait]
       )
 
@@ -188,6 +197,7 @@ defmodule ExAgent.FinalReviewRegressionTest do
     agent =
       ExAgent.new(
         model: %TestModel{
+          usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
           script: [
             {:tool_calls, [call("fast", %{"prompt" => "go"}), call("slow", %{"prompt" => "go"})]},
             "root done"

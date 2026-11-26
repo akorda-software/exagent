@@ -103,6 +103,7 @@ defmodule ExAgent.Scenarios.MultiAgentTest do
       specialist =
         ExAgent.new(
           model: %Test{
+            usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
             script: [
               Message.new_response([%Part.Text{content: "refund: $42"}],
                 usage: %Usage{input_tokens: 8, output_tokens: 3},
@@ -117,6 +118,7 @@ defmodule ExAgent.Scenarios.MultiAgentTest do
       parent =
         ExAgent.new(
           model: %Test{
+            usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
             script: [
               {:tool_calls,
                [%Part.ToolCall{tool_name: "ask_billing", args: %{"prompt" => "refund?"}}]},

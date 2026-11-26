@@ -374,9 +374,13 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
         observability: tracing,
         tools: [echo, ExAgent.Coordination.delegation_tool(child)],
         model: %TestModel{
+          usage: %Usage{input_tokens: 1, output_tokens: 1},
           script: [
-            {:tool_calls,
-             [call("echo", "echo-1"), call("delegate", "delegate-1", %{"prompt" => "subtask"})]},
+            ExAgent.Message.new_response(
+              [call("echo", "echo-1"), call("delegate", "delegate-1", %{"prompt" => "subtask"})],
+              finish_reason: :tool_calls,
+              usage: %Usage{input_tokens: 1, output_tokens: 2}
+            ),
             {:tool_calls, [call("echo", "echo-2")]},
             response("done", 20, 3, %{cached_tokens: 8})
           ]
@@ -668,7 +672,14 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
   test "Fallback fixture replay keeps the logical span with no provider attempt",
        %{tmp_dir: dir, tracing: tracing} do
     path = Path.join(dir, "fallback.json")
-    group = Fallback.new(models: [%TestModel{script: ["recorded"]}])
+
+    group =
+      Fallback.new(
+        models: [
+          %TestModel{script: ["recorded"], usage: %Usage{input_tokens: 1, output_tokens: 1}}
+        ]
+      )
+
     agent = ExAgent.new(model: group)
     assert {:ok, record} = ExAgent.Fixture.open(path, mode: :record)
     assert {:ok, %{output: "recorded"}} = ExAgent.run(agent, "fixture", fixture: record)
@@ -1631,6 +1642,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
       name: "planner",
       instructions: "be #{secret}",
       model: %TestModel{
+        usage: %Usage{input_tokens: 1, output_tokens: 1},
         script: [{:tool_calls, [call("lookup", call_id, %{"q" => secret})]}, "answer #{secret}"]
       },
       tools: [lookup],

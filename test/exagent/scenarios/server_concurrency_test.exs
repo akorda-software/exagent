@@ -45,7 +45,13 @@ defmodule ExAgent.Scenarios.ServerConcurrencyTest do
       server =
         start_supervised!(
           {Server,
-           agent: ExAgent.new(model: %Test{script: [blocked.("a"), blocked.("b")]}),
+           agent:
+             ExAgent.new(
+               model: %Test{
+                 usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
+                 script: [blocked.("a"), blocked.("b")]
+               }
+             ),
            pubsub: :local,
            agent_id: id,
            name: name}

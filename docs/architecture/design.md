@@ -512,7 +512,10 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
     - `{:error, r}` falla con `{:output_validation_failed, r}`. Una excepción da `{:validator_raised, _}` y cualquier otro valor, incluido un `%ModelRetry{}` devuelto, `{:invalid_validator_result, _}`.
     - Al terminar se vuelven a comprobar el deadline, los límites y la cancelación.
   - Funciones de salida (`Output.function(name, Esquema, fun, description: …)`, solo `:tool`): tras el esquema, el changeset y los validadores, `fun.(salida, ctx)` corre una vez y su `{:ok, v}` es `Result.output`, con `output_name` = `name`. `{:retry, msg}` o `raise ModelRetry` reintentan y cuentan en `output_retries`; `{:error, r}`, una excepción (`{:raised, msg}`) u otro valor (`{:invalid_result, _}`) fallan con `{:output_function_failed, name, r}` y dejan el return de salida `:failed`. Con continuación (C7, frames 10/11 o delegación durable) `v` debe ser JSON exacto (`Tool.JSON.normalize(v) === {:ok, v}`) o falla `{:output_not_persistable, name}`. Debe ser pura o idempotente: un crash antes de persistir la repite. `params.output_functions` lista sus ramas; el descriptor de salida pasa a v2 y marca la rama `"kind" => "function"`. El nombre es libre también con una sola salida.
-  - Al agotarse los reintentos: `{:unexpected_model_behavior, {:output_retries_exhausted, err}}`.
+  - Al agotarse los reintentos, `RunError.reason` conserva
+    `{:output_retries_exhausted, err}`. `output_failure` incluye esquema,
+    número de intentos y hasta cinco rutas. El mensaje da esa información
+    y el hint `:inspect_output_schema`. JSV comunica las causas de validación.
   - `OutputSchema.validate/2 :: {:ok, struct} | {:error, [%{field, message, type, path?}]}`. `path` es una lista de nombres e índices desde la raíz, solo para errores dentro de embeds.
 - *Capability v2* (`ExAgent.Capability`; `cap` es un módulo o un struct, `ctx` el `RunContext`).
   - Paquete, resuelto en `new/1`: `tools(cap)`, `settings(cap)` (opciones de `ModelSettings.new/1`) e `instructions(cap, ctx)` (`nil`, texto o lista de textos).
@@ -881,6 +884,10 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 - `ToolCall.metadata["arguments_codec"]`. El historial guarda los argumentos lógicos tal como los envió el modelo (aunque no cumplan el schema o nombren una tool no ofrecida) y el sobre se aplica al proyectar; solo exige un objeto JSON.
 - Binding ReqLLM v2: `version: 2, adapter: "req_llm"`, provider, model, endpoint efectivo, `profile`, `reasoning_mode` (`"disabled"`|`"enabled"`), `reasoning_effort`, `capabilities` (en los perfiles Chat, los hechos de catálogo de los que depende su wire, como en 2.x) y `routing` en OpenRouter. `:text_v1` no tiene binding (nil). El v1 de 2.x se lee canonicalizado (`Model.binding_match?/2`: `tool_profile` → `profile`, nil o `"none"` → `"disabled"`, sin `output_profile`) y se retira en 4.0.
 - Binding Fallback v2: `{"adapter": "exagent.fallback", "version": 2, "models": [...]}`; el v1 se lee canonicalizando cada candidato.
+- `Fallback.codec/1` usa ese árbol como plantilla y guarda los estados de hoja
+  en orden, incluida la estructura de los grupos anidados. El host conserva
+  sus credenciales y políticas en la plantilla. Un error de dump puede nombrar
+  el módulo incompatible.
 - ReqLLM marca `Usage.accounting` v1 con `source: "req_llm"` y `quality: "normalized"`. El coste en USD del proveedor se convierte una vez a céntimos estimados.
   - Stock rellena con cero los contadores omitidos: una dimensión es `available` solo con evidencia (el flag `usage_reported` de stock: input/output en todos los wires, cache en Anthropic; si no, un conteo de cache positivo). Reasoning exige el detalle del proveedor (Responses `output_tokens_details.reasoning_tokens`, o en Chat un conteo distinto de la completion entera, que stock infiere); en Anthropic nunca. Sin evidencia, `unavailable` y nil.
   - Semántica por perfil: input `inclusive` en Chat, OpenRouter, Responses y Gemini, `exclusive_cache` en Anthropic; el output incluye el reasoning (en Gemini, `candidates + thoughts`). `:text_v1` conserva la de stock (desconocida si falta).
@@ -913,7 +920,9 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 *Models.Test.*
 - `%Test{}` responde un texto genérico y `label:` un texto fijo.
 - `script:` acepta Response, string, `{:tool_calls, calls}` o una fn de aridad 0/1/2. Un script no vacío y agotado da error en vez de inventar una respuesta.
-- El texto simple emite deltas por palabra y uso 1/1. `Test.stream(eventos, terminal)`
+- El texto simple emite deltas por palabra. Texto y tool calls implícitos
+  tienen uso desconocido salvo que el test proporcione un `Usage`.
+  `Test.stream(eventos, terminal)`
   define las fronteras exactas de texto, pensamiento, argumentos y uso acumulado.
   Un `:await` sincroniza el consumidor con ese punto de enumeración. El terminal
   aporta una Response o un RequestError tipado y avanza el índice incluso al fallar.
@@ -1181,10 +1190,12 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   `child_spec/1` fija `agent_id` en la
   especificación (`restart: :transient`), así que un reinicio OTP conserva la identidad y genera `emitter_id` nuevo.
 - *Server: peticiones.* Base `deps model_settings stream_text tool_call_deltas child_events estimate_cost deadline
-  max_concurrent_requests permissions approve observability trace_context`. `chat/3` añade
+  max_concurrent_requests permissions approve observability trace_context usage_limits`. `chat/3` añade
   `message_history timeout request_id`. `send_message/3` y `steer/3` añaden
   `message_history timeout request_id idempotency_key`. Solo `send_message/3` admite `queue: false`.
   `resume/2` acepta la base y `timeout`.
+  El límite por turno se cruza con el de la definición y el del frame al
+  reanudar. El host puede reservar el saldo del tenant antes de admitir.
   C7 usa `decide/4` para la aprobación. Una opción ajena a la función lanza `ArgumentError` en el llamante.
   - `chat/3` espera el resultado (`:timeout`, `:infinity` por defecto).
     Devuelve `{:error, :busy}` si hay un run activo.
@@ -1200,6 +1211,8 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   - Al desencolar se revalidan entrada e historia: un fallo produce un terminal `:run_failed` sin request al modelo.
   - `idempotency_key: {caducidad_utc_ms, id_cliente}` conserva la admisión
     asíncrona para `Server.receipt/2` y los reintentos de la misma entrada y modo.
+    `Server.encode_admission_key/1` y `decode_admission_key/1` dan una forma
+    URL-safe para clientes HTTP con la caducidad intacta.
     El host guarda la clave y la entrada. Conserva el `request_id` si lo aporta.
     Tras un acuse perdido correlaciona el turno con los IDs del recibo.
     C7 reclama el recibo en el Store del ámbito. Solo el ganador del alta
@@ -1362,6 +1375,7 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   - `[:exagent, :model, :request, :start|:stop|:exception]`, uno por petición admitida (§4); las medidas de
     tokens solo aparecen si el proveedor las informó. Un terminal incompleto del proveedor
     (`{:incomplete_response, f}`) es `:stop` con `finish_reason` y sus tokens, con cualquier modelo.
+
   - `[:exagent, :model, :attempt, :start|:stop]`, uno por despacho de hoja
     o reintento. Comparte la frontera del atributo `exagent.attempt.dispatched`.
     El ID de petición agrupa los despachos y `telemetry_span_context` liga
@@ -1371,6 +1385,10 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     las dimensiones de uso. El replay queda en la petición lógica.
     El TestModel y la grabación tienen procedencia explícita.
     Las series fijas de intento usan sus propios eventos con etiquetas cerradas.
+
+  - Run y petición lógica incluyen el `:namespace` del host, hasta 512 bytes
+    UTF-8. La dimensión queda fuera de las etiquetas de métricas de serie fija.
+
   - `[:exagent, :compaction, :stop]` (`agent run_id step compactor status error`).
   - `[:exagent, :tool, :stop]` (`run_id call_ref status success duration_measured`), `[:exagent, :model, :retry]` (Fallback),
   - `[:exagent, :rate_limiter, :wait | :reject | :cooldown]` (clave configurada y espera conocida en milisegundos),
@@ -1485,7 +1503,7 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   La cota de avisos de demanda cubre ese canal. PubSub directo puede acumular
   eventos completos en el buzón de sus lectores.
 - `seq` y `emitter_id` no autentican ni ordenan entre reinicios.
-- Telemetry y OTel no exportan `namespace`.
+- OTel no exporta `namespace`.
 - El HTTP nativo del exporter retiene perfiles y sockets (hay receta de VM aislada); `partial_success` se ignora.
 - El tracking ETS de ReqLLM necesita poda explícita.
 - Las métricas dependen de la API experimental 0.6.
@@ -2171,6 +2189,11 @@ o `:timeout` si no se completó ninguna lectura. `Job.diagnostic` tipa la
 negativa y `Job.error` ofrece texto acotado. Un aplazamiento certificado en
 `:ready` expone su `Job.retry_at` como `DateTime` UTC. Un Repo ausente da
 `:unavailable`.
+Los Jobs terminales exponen el uso cualificado y su coste estimado.
+Los estados sin evidencia de coste conservan `cost_cents: nil`. Doctor
+comprueba el esquema de `exagent_jobs` en el Repo fijo con `--check-jobs`.
+Una entrega rescatada por Lifeline vuelve a leer la fila y el diario.
+La recuperación de efectos inciertos mantiene el flujo autorizado de C7.
 El worker se ejecuta fuera de transacciones externas. Cada alta nueva y cada
 reactivación inserta una entrega en el Repo y prefijo del handle con la unicidad
 Oban desactivada. El menor plazo de C7 y del ID gobierna la espera. La poda
@@ -2403,6 +2426,8 @@ vuelta de la cola sin trabajo pendiente antes de verificar la plaza libre.
   ejecutado con resultado negativo. `Report.from_map/1` lee v1–v3 con tablas
   explícitas, exige unicidad de `{case, attempt}` y recalcula los pases y
   agregados. v1 y v2 carecen de procedencia suficiente para el juicio.
+- `--output` escribe el informe en el formato elegido. JSON y JUnit
+  dejan stdout para el informe y llevan los diagnósticos a stderr.
 - `Report.to_map/2` omite extractos y escribe razones nulas por defecto.
   `include_content: true` habilita esos campos. El informe acota cada
   extracto a 1 KiB y cada razón a 2 KiB. La CLI comparte la proyección y
@@ -2919,6 +2944,30 @@ Reabrir uno exige una entrada en el registro de decisiones.
   agente o las opciones actuales.
 - **Evidencia.** Pruebas de plazas con `+S 2:2` y `+S 8:8`, orden,
   deadline y revisión del intent antes y después de liberar una plaza.
+
+### 2026-11-26 — Operación de Jobs y adopción HTTP (ola 24, ensayo 9)
+
+- **Problema.** El ensayo perdió el acuse de un modelo y el worker de
+  Oban quedó ejecutando. Faltaba un diagnóstico SQL de la tabla de Jobs.
+  El gasto por tenant dependía de lecturas del diario. TestModel anunciaba
+  contadores ficticios. El informe de Eval mezclaba logs y XML.
+- **Decisión.** Proyectar contabilidad cualificada al Job y dar
+  `:namespace` a la telemetría con bytes acotados y sin etiquetas por tenant.
+  Aceptar `:usage_limits` adicionales por turno y conservar el límite en C7.
+  El host reserva saldo por tenant y registra terminales por ID. Dar a Doctor
+  una sonda de Jobs, a Fallback un codec compuesto, a la salida un diagnóstico
+  con rutas y a Eval un destino explícito y stderr para diagnósticos.
+  La clave de admisión tiene una proyección opaca para HTTP/SSE.
+- **Alternativas.** Un contador de tenant dentro del Server no comparte
+  saldo entre conversaciones o Jobs. Un rescate de Oban por tiempo
+  no aporta evidencia para reconciliar un efecto. El ledger del host y
+  el runbook conservan el límite de autoridad del diario.
+- **Impacto y migración.** TestModel requiere uso explícito para tests
+  que afirman contadores. Los lectores de Jobs y Telemetry pueden aceptar
+  campos nuevos. Las claves de admisión en Elixir y los diarios existentes
+  mantienen su representación. [Migración](../guides/migration.md#operate-tenant-jobs-and-http-turns)
+- **Evidencia.** Regresiones con TestModel, ETS, PostgreSQL 17.4 privado y
+  la tarea Mix en los escenarios del noveno ensayo.
 
 ### 2026-11-26 — Correcciones de QA de la ola 22
 

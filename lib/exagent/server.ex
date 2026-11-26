@@ -115,11 +115,10 @@ defmodule ExAgent.Server do
   @start_options ~w(agent agent_id name store pubsub namespace metadata max_pending
                     max_input_bytes max_pending_bytes max_history_bytes continuation observability
                     event_buffer idle_timeout hibernate_after missing max_admission_receipts)a
-  # Usage limits belong to the agent definition; a run cannot replace them.
   @forwarded_request_options ~w(deps model_settings stream_text tool_call_deltas child_events
                                 estimate_cost deadline max_concurrent_requests max_concurrent_tools permissions
                                 approve)a
-  @request_base @forwarded_request_options ++ ~w(observability trace_context)a
+  @request_base @forwarded_request_options ++ ~w(observability trace_context usage_limits)a
   @chat_options @request_base ++ ~w(message_history timeout request_id)a
   @submit_options @chat_options ++ [:idempotency_key]
   @resume_options @request_base ++ ~w(timeout)a
@@ -272,7 +271,9 @@ defmodule ExAgent.Server do
   `:tool_call_deltas`, `:child_events`, `:estimate_cost`, `:deadline`, `:max_concurrent_requests`,
   `:max_concurrent_tools`, `:permissions`,
   `:approve`, `:observability`, `:trace_context`, `:message_history`, `:timeout`,
-  and `:request_id`. Usage limits come from the agent definition.
+  and `:request_id`. An optional `%ExAgent.UsageLimits{}` in `:usage_limits`
+  tightens the agent's limits for this turn. The smaller threshold wins for
+  each field, and strict accounting wins when both policies are supplied.
   Explicit `:message_history` overrides accumulated context. The Server owns
   the run ID, event and progress callbacks, and instruction management.
 
@@ -342,6 +343,21 @@ defmodule ExAgent.Server do
   """
   @spec new_admission_key(pos_integer()) :: admission_key()
   def new_admission_key(ttl_ms \\ 900_000), do: Admission.new_key(ttl_ms)
+
+  @doc """
+  Encode a turn's admission key as a URL-safe string for HTTP clients.
+  Keep the encoded key unchanged across retries. It is scoped by the Server on
+  receipt, has the original expiry and grants no authorization.
+  """
+  @spec encode_admission_key(admission_key()) :: String.t()
+  defdelegate encode_admission_key(key), to: Admission, as: :encode_key
+
+  @doc """
+  Decode a key created by `encode_admission_key/1`. This checks the encoding;
+  the Server checks expiry, scope and admission state when the key is used.
+  """
+  @spec decode_admission_key(term()) :: {:ok, admission_key()} | {:error, :invalid_admission_key}
+  defdelegate decode_admission_key(encoded), to: Admission, as: :decode_key
 
   @doc """
   Read the admission receipt within this conversation. Status `:admitted`
@@ -864,7 +880,14 @@ defmodule ExAgent.Server do
     if Keyword.has_key?(opts, :idempotency_key),
       do: Admission.validate_key!(opts[:idempotency_key])
 
-    run = Keyword.drop(opts, [:timeout, :request_id, :idempotency_key, :queue])
+    Options.check!(
+      ExAgent.UsageLimits.validate(opts[:usage_limits]) == :ok,
+      "Server request",
+      :usage_limits,
+      "nil or a valid ExAgent.UsageLimits struct"
+    )
+
+    run = Keyword.drop(opts, [:timeout, :request_id, :idempotency_key, :queue, :usage_limits])
 
     if Keyword.get(run, :message_history, []) == nil,
       do: ExAgent.run_options!(Keyword.delete(run, :message_history)),
@@ -1922,7 +1945,8 @@ defmodule ExAgent.Server do
     owner_token = make_ref()
     # A claim can commit before the Server receives its revision from the writer.
     attempt_id = if state.continuation_config, do: ExAgent.Run.new_id("attempt")
-    agent = %{state.agent | model: state.model}
+    limits = ExAgent.UsageLimits.intersect(state.agent.usage_limits, opts[:usage_limits])
+    agent = %{state.agent | model: state.model, usage_limits: limits}
     config = Observability.configuration(state.observability, opts)
 
     operation =
@@ -2054,6 +2078,7 @@ defmodule ExAgent.Server do
       message_history: history,
       prepend_instructions: history == [],
       run_id: run_id,
+      runtime_namespace: state.namespace,
       max_history_bytes: min(state.max_history_bytes, state.agent.max_history_bytes),
       on_event: fn event -> GenServer.call(parent, {:run_event_ack, event}, :infinity) end,
       on_progress: fn progress ->

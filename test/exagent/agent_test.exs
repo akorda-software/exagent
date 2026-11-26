@@ -185,6 +185,7 @@ defmodule ExAgent.AgentTest do
         )
 
       model = %ExAgent.Models.Test{
+        usage: %Usage{input_tokens: 1, output_tokens: 1},
         script: [
           {:tool_calls, [%Part.ToolCall{tool_name: "costly", args: %{}}]},
           "final answer"
@@ -263,6 +264,7 @@ defmodule ExAgent.AgentTest do
         )
 
       model = %ExAgent.Models.Test{
+        usage: %Usage{input_tokens: 1, output_tokens: 1},
         script: [
           {:tool_calls, [%Part.ToolCall{tool_name: "echo", args: %{}}]},
           {:tool_calls, [%Part.ToolCall{tool_name: "echo", args: %{}}]},

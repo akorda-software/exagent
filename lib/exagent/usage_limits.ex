@@ -92,6 +92,20 @@ defmodule ExAgent.UsageLimits do
 
   def validate(_), do: {:error, :invalid_usage_limits}
 
+  @doc false
+  def intersect(nil, limits), do: limits
+  def intersect(limits, nil), do: limits
+
+  def intersect(%__MODULE__{} = left, %__MODULE__{} = right) do
+    Map.merge(left, right, fn
+      :accounting, :estimated, :estimated -> :estimated
+      :accounting, _, _ -> :strict
+      _, nil, other -> other
+      _, other, nil -> other
+      _, a, b -> min(a, b)
+    end)
+  end
+
   defp validate_fields(limits) do
     counters = [
       :request_limit,

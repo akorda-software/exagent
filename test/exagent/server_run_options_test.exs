@@ -125,10 +125,8 @@ defmodule ExAgent.ServerRunOptionsTest do
 
   test "each request function accepts only the options that apply to it" do
     server = __MODULE__.Unregistered
-    limits = %ExAgent.UsageLimits{request_limit: 0}
 
     for {request, key} <- [
-          {fn -> Server.chat(server, "go", usage_limits: limits) end, :usage_limits},
           {fn -> Server.steer(server, "go", queue: false) end, :queue},
           {fn -> Server.resume(server, request_id: "caller") end, :request_id},
           {fn -> Server.resume(server, message_history: []) end, :message_history},
@@ -149,6 +147,110 @@ defmodule ExAgent.ServerRunOptionsTest do
     assert {:error, :unavailable} = Server.abort(server, timeout: 10)
     assert {:error, :unavailable} = Server.resume(server, timeout: 10)
     assert {:error, :unavailable} = Server.send_message(server, "go", timeout: 10)
+  end
+
+  test "turn limits only tighten the definition and stay attached to a keyed receipt" do
+    owner = self()
+    agent = %{tool_agent(owner) | usage_limits: %ExAgent.UsageLimits{request_limit: 1}}
+    server = start_supervised!({Server, agent: agent})
+    key = Server.new_admission_key()
+    limits = %ExAgent.UsageLimits{request_limit: 0}
+
+    assert_raise ArgumentError, ~r/usage_limits/, fn ->
+      Server.send_message(server, "invalid", usage_limits: %{request_limit: 1})
+    end
+
+    assert {:ok, receipt} =
+             Server.send_message(server, "reserved", usage_limits: limits, idempotency_key: key)
+
+    assert {:ok, ^receipt} =
+             Server.send_message(server, "reserved", usage_limits: limits, idempotency_key: key)
+
+    assert {:error, :idempotency_conflict} =
+             Server.send_message(server, "reserved",
+               usage_limits: %{limits | request_limit: 3},
+               idempotency_key: key
+             )
+
+    other = start_supervised!({Server, agent: agent}, id: :definition_cap)
+
+    assert {:error, %ExAgent.RunError{reason: {:usage_limit_exceeded, :request_limit, 1}}} =
+             Server.chat(other, "use definition cap", usage_limits: %{limits | request_limit: 3})
+
+    assert {:error, %ExAgent.RunError{reason: {:usage_limit_exceeded, :request_limit, 0}}} =
+             Server.chat(other, "refuse before model", usage_limits: limits)
+  end
+
+  test "HTTP admission keys round-trip with original identity and expiry" do
+    for key <- [
+          Server.new_admission_key(),
+          {9_223_372_036_854_775_807, String.duplicate("ñ", 256)}
+        ] do
+      encoded = Server.encode_admission_key(key)
+      assert encoded =~ ~r/\A[A-Za-z0-9_-]+\z/
+      assert {:ok, ^key} = Server.decode_admission_key(encoded)
+      assert {:error, :invalid_admission_key} = Server.decode_admission_key(encoded <> "=")
+    end
+
+    for invalid <- [nil, "", "ak1_", "ak1_" <> String.duplicate("A", 695)] do
+      assert {:error, :invalid_admission_key} = Server.decode_admission_key(invalid)
+    end
+  end
+
+  test "a persisted turn cap survives a resumed attempt" do
+    alias ExAgent.{Continuation, Store, UsageLimits}
+
+    agent = tool_agent(self())
+    start_supervised!({Store.ETS, name: __MODULE__})
+    store = Store.scoped({Store.ETS, __MODULE__}, "budgets")
+    ref = %{"id" => "budget-test", "version" => "1"}
+
+    config = %{
+      id: "budget",
+      store: store,
+      durability: :ephemeral,
+      expires_at: nil,
+      lease_ms: 60_000,
+      definition: ref,
+      policy: ref,
+      model_ref: ref,
+      model_codec: %{
+        dump: fn model -> {:ok, model.index} end,
+        load: fn model, index -> {:ok, %{model | index: index}} end
+      }
+    }
+
+    server =
+      start_supervised!(
+        {Server,
+         agent: agent,
+         agent_id: config.id,
+         namespace: "budgets",
+         store: store,
+         continuation: Map.drop(config, [:id, :store])}
+      )
+
+    assert {:ok, %{status: :paused}} =
+             Server.chat(server, "go",
+               usage_limits: %UsageLimits{request_limit: 1, accounting: :estimated},
+               permissions: Permissions.new!(default: :ask)
+             )
+
+    assert {:ok, [approval]} = Continuation.pending(store, config.id)
+
+    assert {:ok, _} =
+             Continuation.decide(store, approval, :approve,
+               actor: :operator,
+               authorize: fn :operator, :approve, _ -> {:ok, "operator"} end
+             )
+
+    assert {:error, %ExAgent.RunError{reason: {:usage_limit_exceeded, :request_limit, 1}}} =
+             Server.resume(server,
+               usage_limits: %UsageLimits{request_limit: 3, accounting: :estimated}
+             )
+
+    assert_received :executed
+    refute_received :executed
   end
 
   test "an IO control waits only for its own timeout" do
@@ -294,7 +396,18 @@ defmodule ExAgent.ServerRunOptionsTest do
 
   test "model-aware arity-two pricing survives the Server boundary" do
     parent = self()
-    server = start_supervised!({Server, agent: ExAgent.new(model: %Test{label: "priced"})})
+
+    server =
+      start_supervised!(
+        {Server,
+         agent:
+           ExAgent.new(
+             model: %Test{
+               usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
+               label: "priced"
+             }
+           )}
+      )
 
     estimator = fn identity, usage ->
       send(parent, {:model_priced, identity, usage})
@@ -385,6 +498,13 @@ defmodule ExAgent.ServerRunOptionsTest do
 
     call = {:tool_calls, [%Part.ToolCall{tool_name: "write", args: %{}}]}
     script = if(initial_model, do: initial_model.script, else: []) ++ [call, "done", call, "done"]
-    ExAgent.new(model: %Test{script: script}, tools: [tool])
+
+    ExAgent.new(
+      model: %Test{
+        usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
+        script: script
+      },
+      tools: [tool]
+    )
   end
 end

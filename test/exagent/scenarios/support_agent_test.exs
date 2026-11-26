@@ -44,6 +44,7 @@ defmodule ExAgent.Scenarios.SupportAgentTest do
     test "model calls a function tool, then the final_result tool → validated struct" do
       # The model: first looks the user up, then returns the classified ticket.
       model = %Test{
+        usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
         script: [
           {:tool_calls, [%Part.ToolCall{tool_name: "lookup_user", args: %{"user_id" => 42}}]},
           {:tool_calls,
@@ -148,6 +149,7 @@ defmodule ExAgent.Scenarios.SupportAgentTest do
         )
 
       model = %Test{
+        usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
         script: [
           {:tool_calls,
            [%Part.ToolCall{tool_name: "summarize", args: %{}, tool_call_id: "summary-42"}]},
@@ -193,6 +195,7 @@ defmodule ExAgent.Scenarios.SupportAgentTest do
         )
 
       model = %Test{
+        usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
         script: [
           {:tool_calls, [%Part.ToolCall{tool_name: "noop", args: %{}}]},
           {:tool_calls, [%Part.ToolCall{tool_name: "noop", args: %{}}]},

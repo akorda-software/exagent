@@ -38,7 +38,8 @@ result.output
 Each node has its own ETS owner and snapshots; connecting nodes does not
 replicate those snapshots. ETS is ephemeral: losing its table owner or the VM
 loses the data. For durable storage, your application brings `ecto_sql`,
-`postgrex` and a supervised Repo. Call `ExAgent.Store.Postgres.migrate(MyApp.Repo)`
+`postgrex` and a supervised Repo. Call
+`ExAgent.Store.Postgres.migrate(MyApp.Repo, "exagent_snapshots")`
 from a versioned Ecto migration with migration locking enabled, or from a
 single release task before starting the replicas. Concurrent first calls can
 return `unique_violation`. Once creation has committed, repeating the call is
@@ -787,7 +788,10 @@ against a cancelled or expired workflow returns `:invalid_transition`.
 The host model codec's `dump` callback returns `{:ok, json_data}` or
 `{:error, reason}`. The caller receives explicit dump errors and JSON
 validation errors. A malformed return, exception, throw or exit reports
-`:model_state_not_persistable`. The `load` callback must return
+`:model_state_not_persistable`. A Fallback codec failure can also name the
+group or incompatible leaf in `{:model_state_not_persistable, module}`.
+Use `ExAgent.Models.Fallback.codec/1` to combine the candidates' codecs.
+The `load` callback must return
 `{:ok, model_struct}`. A failed load reports `:model_state_not_restorable`,
 including when the callback returns its own error. On server startup this
 reason is wrapped in `{:restore_failed, reason}`. Correct the codec before

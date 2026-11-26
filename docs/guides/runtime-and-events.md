@@ -216,8 +216,8 @@ Each Server function accepts only the options that apply to it and raises
 | Function | Options besides the run options |
 | --- | --- |
 | `chat/3` | `:timeout` (`:infinity`), `:request_id`, `:message_history` |
-| `send_message/3` | `:request_id`, `:message_history`, `:idempotency_key`, `:queue` (`true`) |
-| `steer/3` | `:request_id`, `:message_history`, `:idempotency_key` |
+| `send_message/3` | `:timeout` (5000 ms), `:request_id`, `:message_history`, `:idempotency_key`, `:queue` (`true`) |
+| `steer/3` | `:timeout` (5000 ms), `:request_id`, `:message_history`, `:idempotency_key` |
 | `resume/2` | `:timeout` (`:infinity`) |
 | `abort/2`, `abort_run/3`, `set_model/3`, `reset/2` | only `:timeout` (5000 ms) |
 | `checkpoint/2` | only `:timeout` (`:infinity`) |
@@ -225,14 +225,15 @@ Each Server function accepts only the options that apply to it and raises
 The run options are `:deps`, `:model_settings`, `:stream_text`,
 `:tool_call_deltas`, `:child_events`, `:estimate_cost`, `:deadline`,
 `:max_concurrent_requests`, `:permissions`, `:approve`, `:observability` and
-`:trace_context`. Usage limits come from the agent definition. C7 records
+`:trace_context`. A host can supply `:usage_limits` to these turn APIs,
+including `resume/2`, to tighten the agent's limits and any saved C7 limits.
+C7 records
 approval through `Server.decide/4` and rejects an `:approve` callback.
 
 Asynchronous submissions reply with an admission receipt before the turn
 finishes. A C7 Server claims keyed receipts in the scoped Store before dispatch.
 An unkeyed asynchronous submission can also read the C7 fence while paused,
-blocked or reset-required if `:idle_timeout` is infinite. `send_message/3`
-and `steer/3` accept no `:timeout`. Resume uses the persisted history and
+blocked or reset-required if `:idle_timeout` is infinite. Resume uses the persisted history and
 rejects `:message_history`, `:request_id` and `:idempotency_key`.
 
 ## Read a conversation window

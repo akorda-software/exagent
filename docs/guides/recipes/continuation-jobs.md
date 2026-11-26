@@ -27,6 +27,9 @@ Use a fixed PostgreSQL Repo on every node,
 with Oban's normal persisted engine in production and `testing: :manual` in tests.
 Keep the Repo and Oban prefix stable. A cached handle returns `{:error, :unavailable}`
 when a new delivery would use a replacement instance on another Repo or prefix.
+Use Doctor's `--check-jobs` with `:jobs_repo` to verify the admission schema.
+Apply `Durable.migration_sql/0` if `start/5` reports
+`:missing_exagent_jobs_table` or `:jobs_migration_required`.
 
 ```elixir
 defmodule MyApp.MeasureWorker do
@@ -216,6 +219,49 @@ end
 
 The next successful admission records notification `"admitted"` without
 rerunning completed work.
+
+### Recover a job after node loss
+
+Enable Oban Lifeline on the Oban instance that delivers the jobs. With
+Oban versions that expose `Oban.Lifeline`, set the `lifeline:` option.
+
+```elixir
+config :my_app, Oban, lifeline: [rescue_after: {30, :minutes}]
+```
+
+Choose a window longer than a legitimate delivery. Lifeline uses execution
+age, so a shorter window can rescue a slow worker that is still alive. Older
+Oban versions configure the same option under `plugins: [{Oban.Plugins.Lifeline,
+rescue_after: ...}]`. Lifeline makes orphaned deliveries available again,
+or discards them if they exhausted their Oban attempts. Oban delivery reads
+the existing C7 record first. It resumes a ready or approved record and
+can complete a pending notice for a terminal job.
+
+1. Read `Durable.status(jobs, id)`. For `:running`, check the worker and the
+   stored lease. The live owner can renew it. If it expires, the Job reports
+   `:recovery_required` and can include `continuation_lease_expired`.
+2. Read `Continuation.get(Durable.store(jobs), id, diagnostics: true)`.
+   Recover an expired claim with the returned `record_id` and `revision`,
+   an operator identity, an authorizer and a stable operation ID.
+   Reuse that operation ID with the same binding after an unconfirmed reply.
+3. If recovery returns `:uncertain`, find the provider or tool outcome using
+   external evidence. Use `Continuation.reconcile_model/5` or
+   `Continuation.reconcile/5` with the evidence. When a provider response is
+   lost and the operator accepts possible duplicate spend, obtain a fresh
+   `:retryable_effects` binding from `Continuation.get/2`. Agent jobs also
+   support `Continuation.retry_effect/4` with that binding,
+   `accept_duplicate_risk: true`, a stable idempotency key and an authorized
+   operation ID. A provider may charge both attempts, even when the new
+   attempt carries the key.
+4. After confirming a ready record, call `Durable.wake(jobs, id)`. Use the same
+   ID even when Lifeline discarded the old delivery. For pending approval
+   or input, wait for the authorized decision and use the usual wake path.
+   Terminal jobs can be woken for any remaining notice.
+
+If the job has a first-start reservation but C7 returns `:not_found`, stop
+the original worker and verify its external effects. Once the reservation
+expires, use `Durable.retire_start/2` to close the admission. Investigate the
+outcome before creating fresh work. [C7 recovery](../durability-and-approvals.md#recover-uncertainty-explicitly)
 
 ### Handle provider quota refusals
 

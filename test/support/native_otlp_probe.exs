@@ -541,6 +541,7 @@ defmodule ExAgent.Test.NativeOTLPProbe do
         observability: tracing,
         tools: [tool],
         model: %TestModel{
+          usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
           label: @model,
           script: [
             fn messages, _ ->

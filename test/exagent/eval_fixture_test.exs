@@ -422,6 +422,56 @@ defmodule ExAgent.EvalFixtureTest do
   end
 
   @tag :tmp_dir
+  test "machine formats isolate console logs and write the selected output file", %{tmp_dir: dir} do
+    File.cd!(dir, fn ->
+      File.mkdir_p!("evals")
+
+      File.write!("evals/logged_eval.exs", """
+      defmodule LoggedEvalSuite do
+        use ExAgent.Eval.Suite, name: "logged"
+        require Logger
+        alias ExAgent.{Eval, Models.Test}
+        def cases, do: [Eval.Case.new("answer", "task", expected: "ok")]
+        def evaluators, do: [Eval.equals()]
+        def target(_) do
+          Logger.warning("host evaluation log")
+          IO.puts("host evaluation progress")
+          ExAgent.new(model: %Test{label: "ok"})
+        end
+      end
+      """)
+
+      runner = &mix_eval(&1, LoggedEvalSuite)
+
+      {{0, ""}, stderr} =
+        with_io(:stderr, fn ->
+          with_io(fn ->
+            runner.(
+              ~w(--record --allow-ci-record --format junit --output results.xml --save baseline.json)
+            )
+          end)
+        end)
+
+      assert stderr =~ "host evaluation log"
+      assert stderr =~ "host evaluation progress"
+      assert File.read!("results.xml") =~ ~r/\A<testsuite .*<\/testsuite>\n\z/
+      assert %{"results" => [_]} = File.read!("baseline.json") |> Jason.decode!()
+
+      for format <- ~w(json junit) do
+        assert {{0, stdout}, stderr} =
+                 with_io(:stderr, fn -> with_io(fn -> runner.(["--format", format]) end) end)
+
+        assert stderr =~ "host evaluation log"
+        refute stdout =~ "host evaluation"
+
+        if format == "json",
+          do: assert(%{"results" => [_]} = Jason.decode!(stdout)),
+          else: assert(stdout =~ ~r/\A<testsuite .*<\/testsuite>\n\z/)
+      end
+    end)
+  end
+
+  @tag :tmp_dir
   test "the CLI exits 2 when every evaluation abstains", %{tmp_dir: dir} do
     File.cd!(dir, fn ->
       File.mkdir_p!("evals")

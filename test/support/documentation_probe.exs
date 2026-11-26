@@ -883,6 +883,7 @@ defmodule DocumentationProbe do
       )
 
     model = %TestModel{
+      usage: %Usage{input_tokens: 1, output_tokens: 1},
       script: [{:tool_calls, [call("effect")]}, fn _, _ -> raise "fixture model failure" end]
     }
 

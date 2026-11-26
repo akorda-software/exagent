@@ -122,7 +122,10 @@ defmodule ExAgent.ExecutionScopeTest do
     for {limit, expected_input} <- [{8, 9}, {12, 11}] do
       agent =
         ExAgent.new(
-          model: %TestModel{script: [{:tool_calls, [call("delegate")]}]},
+          model: %TestModel{
+            usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
+            script: [{:tool_calls, [call("delegate")]}]
+          },
           tools: [delegate],
           usage_limits: %UsageLimits{
             accounting: :estimated,
@@ -238,7 +241,10 @@ defmodule ExAgent.ExecutionScopeTest do
 
     agent =
       ExAgent.new(
-        model: %TestModel{script: [{:tool_calls, [call("charge"), call("write")]}]},
+        model: %TestModel{
+          usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 2},
+          script: [{:tool_calls, [call("charge"), call("write")]}]
+        },
         tools: [%{charge | concurrency: :exclusive}, write],
         usage_limits: %UsageLimits{input_tokens_limit: 5}
       )
@@ -399,7 +405,12 @@ defmodule ExAgent.ExecutionScopeTest do
 
   test "grandparent usage includes every request once, with explicit tree identities" do
     owner = self()
-    leaf = ExAgent.new(model: "test")
+
+    leaf =
+      ExAgent.new(
+        model: %TestModel{usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1}}
+      )
+
     child = parent(leaf, ["leaf"])
 
     delegate =
@@ -416,7 +427,10 @@ defmodule ExAgent.ExecutionScopeTest do
 
     root =
       ExAgent.new(
-        model: %TestModel{script: [{:tool_calls, [call("child")]}, "done"]},
+        model: %TestModel{
+          usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
+          script: [{:tool_calls, [call("child")]}, "done"]
+        },
         tools: [delegate]
       )
 
@@ -432,7 +446,11 @@ defmodule ExAgent.ExecutionScopeTest do
   end
 
   test "failed child retains completed model usage without a second tool contribution" do
-    child_model = %TestModel{script: [{:tool_calls, [call("fail")]}]}
+    child_model = %TestModel{
+      usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
+      script: [{:tool_calls, [call("fail")]}]
+    }
+
     child = ExAgent.new(model: child_model, tools: [tool("fail", fn _ -> {:error, :failed} end)])
     assert {:error, %RunError{partial: result}} = ExAgent.run(parent(child, ["delegate"]), "go")
     assert result.request_count == 2
@@ -557,7 +575,10 @@ defmodule ExAgent.ExecutionScopeTest do
 
     agent =
       ExAgent.new(
-        model: %TestModel{script: [{:tool_calls, [call("external")]}, "done"]},
+        model: %TestModel{
+          usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1},
+          script: [{:tool_calls, [call("external")]}, "done"]
+        },
         tools: [costly]
       )
 
@@ -893,9 +914,13 @@ defmodule ExAgent.ExecutionScopeTest do
   defp parent(child, names, agent_opts \\ [], child_opts \\ []) do
     tools = Enum.map(names, &Coordination.delegation_tool(child, [name: &1] ++ child_opts))
 
-    model = %TestModel{
-      script: [{:tool_calls, Enum.map(names, &call(&1, %{"prompt" => "child"}))}, "done"]
-    }
+    batch =
+      Message.new_response(Enum.map(names, &call(&1, %{"prompt" => "child"})),
+        finish_reason: :tool_calls,
+        usage: usage(1, length(names))
+      )
+
+    model = %TestModel{script: [batch, "done"], usage: usage(1, 1)}
 
     ExAgent.new([model: model, tools: tools] ++ agent_opts)
   end

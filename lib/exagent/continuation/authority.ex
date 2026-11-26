@@ -112,21 +112,7 @@ defmodule ExAgent.Continuation.Authority do
     # The host limits have already passed admission before this intersection.
     current = Keyword.get(opts, :usage_limits)
     :ok = UsageLimits.validate(current)
-    current = current || %UsageLimits{}
-
-    limits =
-      struct!(
-        UsageLimits,
-        Map.new(Map.from_struct(current), fn {k, v} ->
-          original = Map.fetch!(old, k)
-
-          {k,
-           if(k == :accounting,
-             do: if(:strict in [v, original], do: :strict, else: :estimated),
-             else: minimum(v, original)
-           )}
-        end)
-      )
+    limits = UsageLimits.intersect(current, old)
 
     deadline =
       if data["deadline_at"],

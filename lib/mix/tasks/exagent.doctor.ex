@@ -22,6 +22,8 @@ defmodule Mix.Tasks.Exagent.Doctor do
   For C7, `--check-run-headers` also compares stored headers with their journals
   across namespaces. This check is read-only and its cost depends on the
   journal sizes.
+  Configure `:jobs_repo` with the Repo used by Jobs.Durable. The read-only
+  `--check-jobs` verifies the admission table on that Repo's search path.
   For shared PostgreSQL quota, configure `:quota_repo` with the Repo used
   by the adapter. `--check-quota` checks the quota tables, columns and indexes,
   including the `settled` column's nullability and default, without reading any
@@ -39,6 +41,7 @@ defmodule Mix.Tasks.Exagent.Doctor do
     json: [:boolean, :keep],
     check_store: [:boolean, :keep],
     check_run_headers: [:boolean, :keep],
+    check_jobs: [:boolean, :keep],
     check_quota: [:boolean, :keep]
   ]
 
@@ -49,7 +52,7 @@ defmodule Mix.Tasks.Exagent.Doctor do
     unless rest == [] and invalid == [] and Keyword.keys(cli) == Enum.uniq(Keyword.keys(cli)),
       do:
         Mix.raise(
-          "Use --model MODEL, --profile PROFILE, --json, --check-store, --check-run-headers or --check-quota."
+          "Use --model MODEL, --profile PROFILE, --json, --check-store, --check-run-headers, --check-jobs or --check-quota."
         )
 
     app = Mix.Project.config()[:app] || Mix.raise("Run mix exagent.doctor in a consumer project.")
@@ -58,7 +61,7 @@ defmodule Mix.Tasks.Exagent.Doctor do
 
     unless Keyword.keyword?(host) and
              Keyword.keys(host) --
-               [:model, :profile, :store, :conversations, :mcp_finch, :quota_repo] ==
+               [:model, :profile, :store, :conversations, :mcp_finch, :quota_repo, :jobs_repo] ==
                [],
            do: Mix.raise("Check the host's :exagent_doctor configuration keys.")
 

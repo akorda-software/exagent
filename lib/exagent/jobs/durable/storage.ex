@@ -35,6 +35,58 @@ if Code.ensure_loaded?(Oban) do
 
     @now "floor(extract(epoch from clock_timestamp()) * 1000)::bigint"
 
+    @schema_check """
+    WITH job_table AS (SELECT pg_catalog.to_regclass('exagent_jobs') AS oid),
+    expected(name, type, required, default_expr) AS (
+      VALUES
+        ('scope', 'pg_catalog.text'::regtype, true, NULL::text),
+        ('id', 'pg_catalog.text'::regtype, true, NULL),
+        ('token', 'pg_catalog.text'::regtype, true, NULL),
+        ('spec', 'pg_catalog.bytea'::regtype, true, NULL),
+        ('expires_at', 'pg_catalog.int8'::regtype, true, NULL),
+        ('phase', 'pg_catalog.text'::regtype, true, '''queued''::text'),
+        ('starting_until', 'pg_catalog.int8'::regtype, false, NULL),
+        ('held_revision', 'pg_catalog.int8'::regtype, false, NULL),
+        ('notice', 'pg_catalog.text'::regtype, true, '''pending''::text'),
+        ('result_export', 'pg_catalog.text'::regtype, false, NULL)
+    )
+    SELECT oid IS NOT NULL,
+      NOT EXISTS (
+        SELECT 1 FROM expected AS e
+        LEFT JOIN pg_catalog.pg_attribute AS a
+          ON a.attrelid = job_table.oid AND a.attname = e.name AND a.attnum > 0 AND NOT a.attisdropped
+        LEFT JOIN pg_catalog.pg_attrdef AS d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+        WHERE a.attnum IS NULL OR a.atttypid <> e.type OR a.attnotnull <> e.required
+          OR pg_catalog.pg_get_expr(d.adbin, d.adrelid) IS DISTINCT FROM e.default_expr
+      ) AND EXISTS (
+        SELECT 1 FROM pg_catalog.pg_index
+        WHERE indrelid = job_table.oid AND indisprimary AND indisvalid AND indnkeyatts = 2
+          AND (
+            SELECT array_agg(a.attname::text ORDER BY k.position)
+            FROM pg_catalog.unnest(indkey) WITH ORDINALITY AS k(attnum, position)
+            JOIN pg_catalog.pg_attribute AS a ON a.attrelid = indrelid AND a.attnum = k.attnum
+          ) = ARRAY['scope', 'id']
+      ) AND EXISTS (
+        SELECT 1 FROM pg_catalog.pg_index
+        JOIN pg_catalog.pg_class ON oid = indexrelid
+        WHERE indrelid = job_table.oid AND indisvalid AND relname = 'exagent_jobs_scope_nonce'
+      )
+    FROM job_table
+    """
+
+    def check_schema(repo) do
+      case query(%{repo: repo}, @schema_check, []) do
+        {:ok, %{rows: [[true, true]]}} -> :ok
+        {:ok, %{rows: [[false, _]]}} -> {:error, :missing_exagent_jobs_table}
+        {:ok, %{rows: [[true, false]]}} -> {:error, :jobs_migration_required}
+        {:error, _} = error -> error
+      end
+    rescue
+      _ -> {:error, :unavailable}
+    catch
+      :exit, _ -> {:error, :unavailable}
+    end
+
     # Serialize bounded admissions for a dedicated worker and namespace across
     # collector restarts. The lock lasts through insertion of the Oban wake.
     def lock_scope(h) do
@@ -68,6 +120,7 @@ if Code.ensure_loaded?(Oban) do
       INSERT INTO exagent_jobs (scope, id, token, spec, expires_at)
       SELECT $1, $2, $3, $4, $5 WHERE $5::bigint > #{@now}
       ON CONFLICT (scope, id) DO NOTHING
+      RETURNING phase, starting_until, held_revision, notice
       """
 
       token = Base.url_encode64(:crypto.strong_rand_bytes(18), padding: false)
@@ -184,8 +237,18 @@ if Code.ensure_loaded?(Oban) do
     defp query(h, sql, args) do
       with :ok <- fixed_repo(h) do
         case h.repo.query(sql, args, log: false, telemetry_event: nil) do
-          {:ok, _} = ok -> ok
-          {:error, _} -> {:error, :unavailable}
+          {:ok, _} = ok ->
+            ok
+
+          {:error, %{__struct__: Postgrex.Error, postgres: %{code: :undefined_table}}} ->
+            {:error, :missing_exagent_jobs_table}
+
+          {:error, %{__struct__: Postgrex.Error, postgres: %{code: code}}}
+          when code in [:undefined_column, :invalid_column_reference, :datatype_mismatch] ->
+            {:error, :jobs_migration_required}
+
+          {:error, _} ->
+            {:error, :unavailable}
         end
       end
     rescue

@@ -407,6 +407,7 @@ defmodule ExAgent.Observability.ContinuationObservabilityTest do
              run_id: result.run_id,
              root_run_id: result.run_id,
              parent_run_id: nil,
+             namespace: "otel-c7",
              attempt_id: result.attempt_id
            }
 

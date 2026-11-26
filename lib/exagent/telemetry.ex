@@ -16,6 +16,10 @@ defmodule ExAgent.Telemetry do
   The run and model-request events carry `:telemetry_span_context` in their
   metadata. Match this opaque string by equality to pair a start with its stop
   or exception. Resuming a paused run creates a fresh context.
+  Run and logical model request events also carry `:namespace` from the host
+  runtime or continuation Store. Absent or overlong namespaces appear as
+  `nil`. Namespace strings are limited to 512 UTF-8 bytes in metadata and
+  are excluded from the built-in metric tags.
 
   Every `[:exagent, :run, *]` event carries the lineage `:run_id`,
   `:root_run_id` (equal to `:run_id` for a root run), `:parent_run_id` (`nil`
@@ -120,6 +124,11 @@ defmodule ExAgent.Telemetry do
       `:no_change` or `:error`; on `:error` the request keeps its incoming projection and
       `error` is a bounded diagnostic (no content).
   """
+  @doc false
+  def namespace(value) do
+    if ExAgent.Continuation.Record.text?(value), do: :binary.copy(value)
+  end
+
   if Code.ensure_loaded?(Telemetry.Metrics) do
     alias Telemetry.Metrics
 

@@ -45,6 +45,11 @@ preflight. An adapter missing it reports
 `:model_continuation_preflight_required` with a hint to implement
 `validate_resume/4`.
 
+TestModel's text and tool-call shorthand reports unknown usage by default.
+Give the model a `usage: %ExAgent.Message.Usage{input_tokens: 8, output_tokens: 2}`
+fixture for uniform counts, or attach usage to each scripted
+`Message.Response` to exercise varying prices or partial usage.
+
 ## Exercise separate quota buckets
 
 Give each TestModel a `system:` and `model_name:` when you need distinct
@@ -417,14 +422,18 @@ failures. The baseline gate can run on a comparable subset. Record
 
 JUnit describes individual attempts. The XML can report `failures="0"`
 when all attempts pass and an enabled baseline gate has no comparable cases.
-Use the Mix command's exit status for the CI result. Publish stdout and
+Use the Mix command's exit status for the CI result. Publish the report and
 stderr as artifacts even on failure so the attempt report and gate diagnostics
 are both available.
 
 ```sh
 mix exagent.eval --baseline evals/baseline.json --min-pass-rate 0.9 --format junit \
-  > eval-junit.xml 2> eval-gate.log
+  --output eval-junit.xml 2> eval-gate.log
 ```
+
+With no `--output`, the JSON or JUnit report goes to stdout and Mix routes
+evaluation diagnostics and console logs to stderr. `--save` can also write
+a JSON baseline to a separate path.
 
 Replay answers each model request from the recorded cassette and blocks live
 model dispatch across the VM. It checks the model, its static configuration,
