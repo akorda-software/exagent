@@ -77,6 +77,8 @@ dimensiones. El host instala y arranca SDK, reader y exporter; sin SDK, los
 puntos se pierden. Si una respuesta omite `total_tokens`, el uso normalizado
 upstream es 0 y no se inventa consumo. La aceptación de trazas Langfuse/Opik no
 cualifica métricas.
+Las series de intentos de ExAgent usan Telemetry y la evidencia de uso del
+adaptador. Si el worker muere antes del cleanup, puede faltar su evento de cierre.
 **Siguiente acción:** cuando ReqLLM o el API experimental cambien esas
 aridades, repetir `test/exagent/observability/req_llm_metrics_test.exs` y
 valorar el bridge stock frente al adapter.

@@ -1336,6 +1336,15 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   - `[:exagent, :model, :request, :start|:stop|:exception]`, uno por petición admitida (§4); las medidas de
     tokens solo aparecen si el proveedor las informó. Un terminal incompleto del proveedor
     (`{:incomplete_response, f}`) es `:stop` con `finish_reason` y sus tokens, con cualquier modelo.
+  - `[:exagent, :model, :attempt, :start|:stop]`, uno por despacho de hoja
+    o reintento. Comparte la frontera del atributo `exagent.attempt.dispatched`.
+    El ID de petición agrupa los despachos y `telemetry_span_context` liga
+    el par de cada intento. Los labels del modelo y proveedor proceden del
+    adaptador elegido. El stop lleva resultado, duración y uso cualificado.
+    Los subtotales llevan cobertura parcial. Un intento sin evidencia omite
+    las dimensiones de uso. El replay queda en la petición lógica.
+    El TestModel y la grabación tienen procedencia explícita.
+    Las series fijas de intento usan sus propios eventos con etiquetas cerradas.
   - `[:exagent, :compaction, :stop]` (`agent run_id step compactor status error`).
   - `[:exagent, :tool, :stop]` (`run_id call_ref status success duration_measured`), `[:exagent, :model, :retry]` (Fallback),
   - `[:exagent, :rate_limiter, :wait | :reject | :cooldown]` (clave configurada y espera conocida en milisegundos),
@@ -1375,6 +1384,9 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     ráfaga y los ya retenidos. Cada intento físico de Fallback suma un span cliente.
   - `stats/1` da contadores numéricos; `force_flush/1` no es ACK; `shutdown/2` descarta lo pendiente.
 - *ReqLLM bridge.* `Observability.ReqLLM.attach(content:, langfuse:, metrics: [models: […≤32]])`.
+  - El meter `:exagent_req_llm` publica los histogramas `gen_ai.client.*`
+    desde ReqLLM. Las series `exagent.model.request.*` y `exagent.model.attempt.*`
+    miden sus propias fronteras. Cada total se consulta por separado.
   - Si ya hay otro bridge activo, devuelve `{:error, :conflicting_req_llm_bridge}`. En la petición, el error es
     `{:observability_conflict, :req_llm_bridge}` y llega antes del IO.
   - `Maintenance` es un hijo opcional (`ttl_ms`, `interval_ms`) que poda el ETS del bridge.
@@ -2809,6 +2821,23 @@ Reabrir uno exige una entrada en el registro de decisiones.
   `workflow_model_recovery_test.exs` mata al dueño en ETS y PostgreSQL 17.4
   privado inline y segmentado. Comprueba el reintento por hoja y la cancelación.
   `published_continuation_restore_test.exs` restaura Frame11 previo.
+
+### 2026-11-26 — Telemetry por intento de modelo (ola 24, punto 6)
+
+- **Problema.** Con un 429 en el primario y éxito en el respaldo, el par
+  de la petición lógica solo mostraba la identidad configurada del primario.
+- **Decisión.** Emitir inicio y cierre por hoja desde `ModelAttempt`, junto
+  al marcador de despacho de la traza. El cierre recoge el uso propio y su
+  cobertura. El cassette reproducido solo cuenta en la petición lógica.
+- **Alternativas.** Derivar intentos de los eventos de reintento pierde el
+  primer despacho y los rechazos previos al callback. Derivarlos del bridge
+  excluye otros modelos y cuenta otra frontera.
+- **Impacto y migración.** Eventos y series aditivos. Los nombres
+  `exagent.model.request.*`, `exagent.model.attempt.*` y `gen_ai.client.*`
+  tienen un origen cada uno. Una muerte del worker sin cleanup puede impedir
+  el stop. [Migración](../guides/migration.md#measure-model-attempts)
+- **Evidencia.** Pruebas de Telemetry y del reader OTel local con uso parcial,
+  cancelación de stream, reintentos de Fallback, redacción y cassette.
 
 ### 2026-11-26 — Correcciones de QA de la ola 22
 

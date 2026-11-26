@@ -157,7 +157,13 @@ defmodule ExAgent.Message.Usage do
   @doc false
   # Token measurements of one request: only the dimensions whose availability
   # is "available". A dimension that was not reported is absent, never zero.
-  def available_measurements(%__MODULE__{} = usage) do
+  def available_measurements(usage), do: measurements(usage, ["available"])
+
+  @doc false
+  # An attempt can retain the last known subtotal even without a terminal report.
+  def known_measurements(usage), do: measurements(usage, ["available", "partial"])
+
+  defp measurements(%__MODULE__{} = usage, coverage) do
     usage = qualify(usage)
     availability = usage.accounting["availability"] || %{}
     details = additive_details(usage.details)
@@ -170,12 +176,12 @@ defmodule ExAgent.Message.Usage do
       {:reasoning_tokens, "reasoning", details["reasoning_tokens"]}
     ]
     |> Enum.filter(fn {_, dimension, value} ->
-      availability[dimension] == "available" and is_integer(value) and value >= 0
+      availability[dimension] in coverage and is_integer(value) and value >= 0
     end)
     |> Map.new(fn {key, _, value} -> {key, value} end)
   end
 
-  def available_measurements(_), do: %{}
+  defp measurements(_, _), do: %{}
 
   defp detail_value(details, key),
     do:

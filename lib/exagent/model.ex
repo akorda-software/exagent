@@ -375,21 +375,18 @@ defmodule ExAgent.Model do
       ExAgent.Fixture.Dispatch.run(:sync, model, messages, settings, params, fn ->
         params = %{params | fixture: nil}
         {observation, scope, params} = adapter_dispatch(model, params)
+        admit = fn -> check_adapter_dispatch(observation, scope, params.deadline) end
 
-        ModelAttempt.buffered(observation, model, messages, fn attempt ->
-          with :ok <- check_adapter_dispatch(observation, scope, params.deadline) do
-            ModelAttempt.dispatched(attempt)
+        ModelAttempt.buffered(observation, model, messages, admit, fn ->
+          case mod.request(model, messages, settings, params) do
+            {:ok, %Message.Response{} = response, %_{} = updated} ->
+              {:ok, normalize_response(response), updated}
 
-            case mod.request(model, messages, settings, params) do
-              {:ok, %Message.Response{} = response, %_{} = updated} ->
-                {:ok, normalize_response(response), updated}
+            {:error, reason} ->
+              {:error, ExAgent.RequestError.wrap(reason)}
 
-              {:error, reason} ->
-                {:error, ExAgent.RequestError.wrap(reason)}
-
-              _ ->
-                {:error, ExAgent.RequestError.wrap(:invalid_model_result)}
-            end
+            _ ->
+              {:error, ExAgent.RequestError.wrap(:invalid_model_result)}
           end
         end)
       end)
@@ -422,22 +419,17 @@ defmodule ExAgent.Model do
 
                if function_exported?(mod, :request_stream, 4) do
                  {observation, scope, params} = adapter_dispatch(model, params)
+                 admit = fn -> check_adapter_dispatch(observation, scope, params.deadline) end
 
-                 ModelAttempt.stream(observation, model, messages, fn attempt ->
-                   with :ok <- check_adapter_dispatch(observation, scope, params.deadline) do
-                     ModelAttempt.dispatched(attempt)
+                 ModelAttempt.stream(observation, model, messages, admit, fn ->
+                   case mod.request_stream(model, messages, settings, params) do
+                     {:error, _} = error ->
+                       [error]
 
-                     case mod.request_stream(model, messages, settings, params) do
-                       {:error, _} = error ->
-                         [error]
-
-                       stream ->
-                         if Enumerable.impl_for(stream),
-                           do: Stream.map(stream, &sanitize_terminal/1),
-                           else: [{:error, :invalid_model_result}]
-                     end
-                   else
-                     {:error, _} = error -> [error]
+                     stream ->
+                       if Enumerable.impl_for(stream),
+                         do: Stream.map(stream, &sanitize_terminal/1),
+                         else: [{:error, :invalid_model_result}]
                    end
                  end)
                else

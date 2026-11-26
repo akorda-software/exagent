@@ -732,6 +732,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   bridge enriches each dispatched leaf's span.
   [Migration](guides/migration.md#query-fallback-traces-by-request-or-attempt)
 
+- Model attempt Telemetry emits a start and stop at each adapter dispatch,
+  including each Fallback leaf and retry. The events identify the leaf and
+  report its outcome, elapsed time and qualified usage. Cassette replays
+  count only as logical requests. Fixed `exagent.model.attempt.*` series
+  have their own source alongside logical requests and ReqLLM histograms.
+  [Migration](guides/migration.md#measure-model-attempts)
+
 - Stop, Server attach/detach, Jobs cancel and MCP server close accept the
   demand ACK's relative `timeout:`. The 5,000 ms default includes owner
   lookup. Migrate positional stop reasons to `reason:`. Conversations

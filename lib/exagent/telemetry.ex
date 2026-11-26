@@ -36,7 +36,7 @@ defmodule ExAgent.Telemetry do
     * `[:exagent, :model, :request, :start | :stop | :exception]` — one start and
       one stop or exception per admitted model request, output retries included.
       Metadata: `%{agent, run_id, root_run_id, model_request_id, step, model,
-      provider, stream}`; stop and exception add `usage_status`, `usage_quality`,
+      provider, stream, fixture}`; stop and exception add `usage_status`, `usage_quality`,
       `cost_status` (and `cost_cents` when known); stop adds `finish_reason` and
       exception adds a bounded `reason` diagnostic. A provider's incomplete
       terminal (`{:incomplete_response, finish}`, such as `:length`) is a stop
@@ -46,6 +46,22 @@ defmodule ExAgent.Telemetry do
       **only** for the dimensions the provider reported: an unreported dimension
       is absent, never zero. `ExAgent.Models.ReqLLM` counts a dimension only with
       evidence (see its "Usage" section).
+    * `[:exagent, :model, :attempt, :start | :stop]` emits one pair per model
+      adapter dispatch in a run, including Fallback leaves and their retries.
+      Start measures `system_time`. Both events carry `agent, run_id,
+      root_run_id, model_request_id, step, model, provider, stream, source,
+      fixture, telemetry_span_context`. Pair by the attempt's span context
+      and group by the logical request ID. Model and provider are bounded
+      labels from the selected adapter. Invalid labels map to `"other"`.
+      Source is `:test` for `ExAgent.Models.Test` and `:adapter` for other
+      callbacks. `fixture` is `:record` during cassette recording and `nil`
+      otherwise. Replay bypasses dispatch and appears on the logical request
+      with `fixture: :replay`.
+      Stop measures `duration` and any known token dimensions listed above.
+      It adds `outcome` (`:succeeded`, `:failed`, `:incomplete` or `:cancelled`),
+      `finish_reason`, `http_status`, `usage_quality` and `usage_status`. The
+      finish, HTTP status and quality are `nil` when unavailable. Partial usage
+      is a known subtotal. Unknown usage has no token measurements.
     * `[:exagent, :tool, :stop]` — `:duration` is in native time units.
       Metadata includes `:agent`, `:run_id`, the declared `:tool_name` (or
       `"unknown_tool"`), the invocation's opaque `:call_ref`, the
@@ -107,12 +123,23 @@ defmodule ExAgent.Telemetry do
   if Code.ensure_loaded?(Telemetry.Metrics) do
     alias Telemetry.Metrics
 
+    @token_fields [
+      :input_tokens,
+      :output_tokens,
+      :cache_read_tokens,
+      :cache_write_tokens,
+      :reasoning_tokens
+    ]
+    @attempt_tags [:stream, :source, :outcome]
+
     @doc """
     Metric definitions for LiveDashboard and Telemetry.Metrics reporters.
 
     Available when compiled with the optional `:telemetry_metrics` dependency.
-    Durations are milliseconds. Token sums use only reported dimensions of
-    individual requests and retain the usage quality and coverage tags.
+    Durations are milliseconds. Request and attempt token sums retain their
+    usage quality and coverage tags. Attempts can include known subtotals.
+    Correlation IDs, provider and model are available to event handlers.
+    The built-in series use fixed tags.
     Error counters tag known diagnostic types. Custom types share `"other"`.
     """
     @spec metrics() :: [Metrics.t()]
@@ -123,6 +150,7 @@ defmodule ExAgent.Telemetry do
               {[:run, :exception], []},
               {[:model, :request, :stop], [:stream]},
               {[:model, :request, :exception], [:stream]},
+              {[:model, :attempt, :stop], @attempt_tags},
               {[:tool, :stop], [:status, :duration_measured]},
               {[:compaction, :stop], [:status]},
               {[:job, :stop], [:status]}
@@ -134,15 +162,10 @@ defmodule ExAgent.Telemetry do
         end
 
       tokens =
-        for field <- [
-              :input_tokens,
-              :output_tokens,
-              :cache_read_tokens,
-              :cache_write_tokens,
-              :reasoning_tokens
-            ] do
-          Metrics.sum([:exagent, :model, :request, :stop, field],
-            tags: [:usage_quality, :usage_status]
+        for {kind, tags} <- [request: [], attempt: [:source]],
+            field <- @token_fields do
+          Metrics.sum([:exagent, :model, kind, :stop, field],
+            tags: tags ++ [:usage_quality, :usage_status]
           )
         end
 
@@ -162,6 +185,14 @@ defmodule ExAgent.Telemetry do
           Metrics.counter("exagent.model.request.start.count",
             measurement: :system_time,
             tags: [:stream]
+          ),
+          Metrics.counter("exagent.model.attempt.start.count",
+            measurement: :system_time,
+            tags: [:stream, :source]
+          ),
+          Metrics.counter("exagent.model.attempt.stop.count",
+            measurement: :duration,
+            tags: @attempt_tags
           ),
           Metrics.counter("exagent.model.retry.count", measurement: :attempt, tags: [:fallback]),
           Metrics.counter("exagent.job.start.count", measurement: :system_time),

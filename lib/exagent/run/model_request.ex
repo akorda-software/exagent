@@ -242,8 +242,9 @@ defmodule ExAgent.Run.ModelRequest do
       end
 
     operation = Observability.start(state.observability, kind, span_attrs, state.trace_context)
-    attempts = if fallback? and operation, do: {Observability.context(operation), attrs}
-    telemetry = request_telemetry_start(state, fixture_mode)
+    trace = if fallback? and operation, do: {Observability.context(operation), attrs}
+    {metadata, _} = telemetry = request_telemetry_start(state, fixture_mode)
+    attempts = %{trace: trace, metadata: metadata}
 
     Observability.within(operation, fn ->
       try do

@@ -205,10 +205,17 @@ defmodule ExAgent.Observability.ReqLLMMetricsTest do
     assert point(p, :count) == 1
   end
 
-  test "the single integrated bridge records one buffered request without duplicate metrics",
+  def record_attempt(event, measurements, metadata, owner),
+    do: send(owner, {:attempt, event, measurements, metadata})
+
+  test "the bridge and attempt reporter each record once under disjoint series names",
        %{reader: reader} do
     assert :ok == Integration.attach(metrics: [models: ["fixture"]])
     owner = self()
+    attempt_stop = [:exagent, :model, :attempt, :stop]
+    handler = make_ref()
+    :ok = :telemetry.attach(handler, attempt_stop, &__MODULE__.record_attempt/4, owner)
+    on_exit(fn -> :telemetry.detach(handler) end)
 
     transport = fn request ->
       send(owner, :request)
@@ -258,6 +265,17 @@ defmodule ExAgent.Observability.ReqLLMMetricsTest do
     assert result.usage.input_tokens == 3
     assert_receive :request
     refute_receive :request, 0
+
+    assert_received {:attempt, ^attempt_stop, %{duration: _, input_tokens: 3, output_tokens: 2},
+                     %{
+                       model: "fixture",
+                       provider: "openai",
+                       source: :adapter,
+                       outcome: :succeeded,
+                       usage_quality: "normalized"
+                     }}
+
+    refute_received {:attempt, ^attempt_stop, _, _}
     metrics = collect(reader)
     [duration] = points(metrics, :"gen_ai.client.operation.duration")
     assert point(duration, :count) == 1
@@ -265,6 +283,9 @@ defmodule ExAgent.Observability.ReqLLMMetricsTest do
     assert Enum.sort(Enum.map(points(metrics, :"gen_ai.client.token.usage"), &point(&1, :sum))) ==
              [2, 3]
 
+    names = MapSet.new(metrics, &Atom.to_string(metric(&1, :name)))
+    reporter_names = MapSet.new(ExAgent.Telemetry.metrics(), &Enum.join(&1.name, "."))
+    assert MapSet.disjoint?(names, reporter_names)
     refute inspect(metrics) =~ "PRIVATE_PROMPT"
 
     assert length(

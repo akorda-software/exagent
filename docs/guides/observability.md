@@ -282,7 +282,7 @@ live_dashboard "/dashboard", metrics: ExAgent.Telemetry
 A reporter can append `ExAgent.Telemetry.metrics()` to its own definitions.
 The duration summaries use milliseconds. Tool durations distinguish measured
 worker time from batch duration. Request counts include corrective retries.
-Token sums use request stops and keep usage quality and coverage as tags.
+Token sums use request or attempt stops and keep usage quality and coverage as tags.
 Missing token dimensions have no measurement. Run and request error counters
 group known diagnostics by type. These include `"store_migration_required"`,
 `"rate_limiter_migration_required"` and `"continuation_handoff_catalog_changed"`.
@@ -298,6 +298,40 @@ key, which can name a configured provider or provider/model pair.
 retries and summarizes their backoff in `delay_ms` by quota key.
 No other definition tags model names, and none tags content, agent names
 or run IDs.
+
+### Model attempts and logical requests
+
+| Series | Source | Counts and measurements |
+| --- | --- | --- |
+| `exagent.model.request.*` | The run's admitted logical request | One start per request. Its totals can cover several Fallback attempts or a cassette replay. |
+| `exagent.model.attempt.*` | Entry to and exit from the selected model callback | One start and stop per dispatch, including each Fallback leaf and retry. Each stop has a duration, outcome and qualified token counts when known. |
+| `gen_ai.client.*` | ReqLLM request telemetry through the optional bridge | ReqLLM's operation duration, normalized tokens and streaming timing. |
+
+Choose the request series for request volume and totals. Choose the attempt
+series for dispatch volume, latency and reported usage by callback. The
+series observe overlapping work, so use each as a separate total. The bridge
+alone publishes the `gen_ai.client.*` histograms. Include their chunk timing
+when a dashboard needs ReqLLM streaming diagnostics.
+
+`[:exagent, :model, :attempt, :start]` shares the dispatch boundary with
+`exagent.attempt.dispatched=true` on Fallback spans. It works with tracing
+disabled. Preflight skips, quota refusals and cassette replays produce zero
+attempts. The logical request's `fixture: :replay` identifies replay. A
+recording still invokes the adapter and carries `fixture: :record`. The
+scripted TestModel uses `source: :test`. For other models, `source: :adapter`
+records callback entry. A callback can still fail before opening a connection.
+
+Pair each start and stop by `telemetry_span_context`. Group them under their
+logical request by `model_request_id`. The event's `model` and `provider`
+identify the selected leaf. The labels are bounded to 256 bytes and invalid
+values map to `"other"`. The built-in series use fixed tags for stream mode,
+source, outcome and usage coverage or quality. A host that groups by model
+can project its configured labels through an allowlist in its reporter.
+
+Elapsed time begins at dispatch and includes stream consumption and cleanup.
+On a stopped stream the latest known subtotal can carry `usage_status: :partial`.
+An unknown dimension is absent. The dispatching process emits these events.
+A worker killed before cleanup can leave a dispatch without a stop.
 
 ## OpenTelemetry spans
 
@@ -500,6 +534,9 @@ are operation duration, token usage, time to first chunk and time per output
 chunk. Durations use seconds and token usage uses `{token}` with normalized
 quality. Other dimensions are fixed input/output and error labels. IDs,
 endpoints, response model names and content do not become series dimensions.
+The bridge measures ReqLLM requests in the `:exagent_req_llm` meter. See
+[Model attempts and logical requests](#model-attempts-and-logical-requests)
+for the framework reporter series.
 
 The application owns views, aggregation, reader/exporter and their lifecycle.
 Choose a metric-capable destination separately from Langfuse/Opik trace ingestion.

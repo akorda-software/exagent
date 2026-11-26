@@ -558,6 +558,17 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     test "Fallback marks the leaf span when input redaction exhausts its deadline (stream: #{stream?})",
          %{tracing: tracing, stream?: stream?} do
       owner = self()
+      handler = make_ref()
+
+      :ok =
+        :telemetry.attach_many(
+          handler,
+          [[:exagent, :model, :attempt, :start], [:exagent, :model, :attempt, :stop]],
+          fn _, _, _, _ -> send(owner, :attempt_telemetry) end,
+          nil
+        )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
 
       leaf = %TestModel{
         script: [
@@ -587,6 +598,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
 
       assert_received :redacting_leaf
       refute_received :adapter_invoked
+      refute_received :attempt_telemetry
       spans = collect(3)
       [logical] = kind(spans, :model_request)
       [leaf_span] = kind(spans, :model)

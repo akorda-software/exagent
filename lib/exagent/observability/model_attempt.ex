@@ -1,52 +1,119 @@
 defmodule ExAgent.Observability.ModelAttempt do
   @moduledoc false
-  alias ExAgent.{Model, RequestError}
+  alias ExAgent.{Model, RequestError, Retention, Run}
   alias ExAgent.Message.{Response, Usage}
   alias ExAgent.Observability.OpenTelemetry, as: OTel
   require Model
 
-  def buffered(nil, _model, _messages, dispatch), do: dispatch.(nil)
+  def buffered(nil, _model, _messages, admit, dispatch) do
+    with :ok <- admit.(), do: dispatch.()
+  end
 
-  def buffered({parent, attrs}, model, messages, dispatch) do
-    OTel.around(parent.config, :model, attributes(parent, attrs, model), parent, fn attempt ->
-      OTel.messages(attempt, messages)
-      result = dispatch.(attempt)
-      OTel.attempt_result(attempt, model, response(result), nil)
+  def buffered(observation, model, messages, admit, dispatch) do
+    state = open(observation, model, false)
+
+    OTel.within(state.span, fn ->
+      OTel.messages(state.span, messages)
+
+      {state, result} =
+        case admit.() do
+          :ok ->
+            state = dispatched(state)
+            {state, invoke(state, dispatch)}
+
+          {:error, _} = error ->
+            {state, error}
+        end
+
+      finish(state, result)
       result
     end)
   end
 
-  def stream(nil, _model, _messages, dispatch), do: dispatch.(nil)
+  defp invoke(state, dispatch) do
+    dispatch.()
+  catch
+    kind, reason ->
+      finish(state, {:error, reason})
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
 
-  def stream({parent, attrs}, model, messages, dispatch) do
-    attrs = Map.put(attributes(parent, attrs, model), "gen_ai.request.stream", true)
+  def stream(nil, _model, _messages, admit, dispatch) do
+    case admit.() do
+      :ok -> dispatch.()
+      {:error, _} = error -> [error]
+    end
+  end
 
+  def stream(observation, model, messages, admit, dispatch) do
     Stream.resource(
       fn ->
-        attempt = OTel.start(parent.config, :model, attrs, parent)
-        OTel.within(attempt, fn -> OTel.messages(attempt, messages) end)
+        state = open(observation, model, true)
 
-        %{
-          attempt: attempt,
-          model: model,
-          pull: fn cmd ->
-            Enumerable.reduce(dispatch.(attempt), cmd, fn event, _ -> {:suspend, event} end)
-          end,
-          usage: nil
-        }
+        OTel.within(state.span, fn ->
+          OTel.messages(state.span, messages)
+
+          {state, source} =
+            case admit.() do
+              :ok -> {dispatched(state), dispatch}
+              {:error, _} = error -> {state, fn -> [error] end}
+            end
+
+          %{state | pull: fn cmd -> Enumerable.reduce(source.(), cmd, &suspend/2) end}
+        end)
       end,
       &next/1,
       &close/1
     )
   end
 
-  def dispatched(attempt),
-    do: OTel.attributes(attempt, %{"exagent.attempt.dispatched" => true})
+  defp open(%{trace: trace, metadata: request}, model, stream?) do
+    identity = OTel.model_attributes(model)
 
-  defp attributes(parent, attrs, model) do
-    attrs
-    |> Map.merge(OTel.model_attributes(parent.config, model))
-    |> Map.put("exagent.attempt.dispatched", false)
+    metadata =
+      request
+      |> Map.take([:agent, :run_id, :root_run_id, :model_request_id, :step, :fixture, :namespace])
+      |> Map.update!(:agent, &(OTel.label(&1) || "other"))
+      |> Map.merge(%{
+        model: identity["gen_ai.request.model"] || "other",
+        provider: identity["gen_ai.provider.name"] || "other",
+        source: if(is_struct(model, ExAgent.Models.Test), do: :test, else: :adapter),
+        stream: stream?
+      })
+
+    %{
+      span: start_span(trace, identity, stream?),
+      model: model,
+      metadata: metadata,
+      started_at: nil,
+      pull: nil,
+      usage: nil
+    }
+  end
+
+  defp start_span(nil, _, _), do: nil
+
+  defp start_span({parent, attrs}, identity, stream?) do
+    attrs =
+      attrs
+      |> Map.merge(identity)
+      |> Map.put("exagent.attempt.dispatched", false)
+      |> Map.put("gen_ai.request.stream", if(stream?, do: true))
+
+    OTel.start(parent.config, :model, attrs, parent)
+  end
+
+  defp dispatched(state) do
+    OTel.attributes(state.span, %{"exagent.attempt.dispatched" => true})
+    metadata = Map.put(state.metadata, :telemetry_span_context, Run.new_id("span"))
+
+    ExAgent.Telemetry.execute(
+      [:model, :attempt, :start],
+      %{system_time: System.system_time()},
+      metadata
+    )
+
+    %{state | metadata: metadata, started_at: System.monotonic_time()}
   end
 
   # Attach for each pull and cleanup so suspension leaves the caller's
@@ -54,7 +121,7 @@ defmodule ExAgent.Observability.ModelAttempt do
   defp next(:done), do: {:halt, :done}
 
   defp next(state) do
-    OTel.within(state.attempt, fn ->
+    OTel.within(state.span, fn ->
       case state.pull.({:cont, nil}) do
         {:suspended, event, continuation} ->
           {[event], observe(event, %{state | pull: continuation})}
@@ -69,8 +136,10 @@ defmodule ExAgent.Observability.ModelAttempt do
     kind, reason -> failed(state, {kind, reason})
   end
 
+  defp suspend(event, _), do: {:suspend, event}
+
   defp observe({:usage, %Usage{} = report}, state),
-    do: %{state | usage: OTel.attempt_snapshot(state.usage, report)}
+    do: %{state | usage: merge_usage(state.usage, retained_report(report))}
 
   defp observe({:response, %Response{} = response, %_{}}, state),
     do: finish(state, {:ok, response, nil})
@@ -92,22 +161,119 @@ defmodule ExAgent.Observability.ModelAttempt do
   defp failed(state, reason) do
     error = {:error, reason}
     state = %{state | pull: nil}
-    {[error], OTel.within(state.attempt, fn -> finish(state, error) end)}
+    {[error], OTel.within(state.span, fn -> finish(state, error) end)}
   end
 
   defp finish(state, result) do
     # The terminal always closes the model's enumerable. Close it before
     # quota settlement while the stock bridge still owns this client span.
     halt(state.pull)
-    OTel.attempt_result(state.attempt, state.model, response(result), state.usage)
-    OTel.finish(state.attempt, outcome(result))
+    response = response(result)
+
+    usage =
+      case retained_report(response && response.usage) do
+        nil -> state.usage && Usage.partial(state.usage)
+        terminal -> merge_usage(state.usage, terminal)
+      end
+
+    emit_stop(state, result, response, usage)
+    OTel.attempt_result(state.span, state.model, response, available_report(usage))
+    OTel.finish(state.span, trace_result(result))
     :done
+  end
+
+  defp emit_stop(%{started_at: nil}, _, _, _), do: :ok
+
+  defp emit_stop(state, result, response, usage) do
+    tokens = Usage.known_measurements(usage)
+    duration = System.monotonic_time() - state.started_at
+
+    coverage =
+      cond do
+        map_size(tokens) == 0 ->
+          :unknown
+
+        Usage.complete?(usage) and "partial" not in Map.values(usage.accounting["availability"]) ->
+          :complete
+
+        true ->
+          :partial
+      end
+
+    metadata =
+      Map.merge(state.metadata, %{
+        outcome: outcome(result),
+        finish_reason: finish_reason(result, response),
+        http_status: http_status(result),
+        usage_status: coverage,
+        usage_quality: if(coverage != :unknown, do: usage.accounting["quality"])
+      })
+
+    ExAgent.Telemetry.execute(
+      [:model, :attempt, :stop],
+      Map.put(tokens, :duration, duration),
+      metadata
+    )
+  end
+
+  defp retained_report(report) do
+    case Retention.retain_usage(report) do
+      {%Usage{} = usage, error} when error != :invalid_model_usage ->
+        usage |> Usage.qualify() |> Usage.for_export() |> available_report()
+
+      _ ->
+        nil
+    end
+  end
+
+  defp merge_usage(
+         %Usage{accounting: %{"quality" => earlier}} = previous,
+         %Usage{accounting: %{"quality" => latest}} = report
+       )
+       when earlier != latest do
+    merged = Usage.preserve_reported(previous, report)
+    current = Usage.known_measurements(report)
+    known = Usage.known_measurements(merged)
+
+    quality =
+      cond do
+        current == known -> latest
+        map_size(current) == 0 -> earlier
+        true -> "mixed"
+      end
+
+    put_in(merged.accounting["quality"], quality)
+  end
+
+  defp merge_usage(previous, report), do: Usage.preserve_reported(previous, report)
+
+  # Unavailable dimensions cannot replace earlier evidence during a stream.
+  defp available_report(nil), do: nil
+
+  defp available_report(%Usage{} = usage) do
+    availability = usage.accounting["availability"]
+
+    details =
+      for {dimension, key} <- [
+            {"cache_read", "cached_tokens"},
+            {"cache_write", "cache_creation_input_tokens"},
+            {"reasoning", "reasoning_tokens"}
+          ],
+          availability[dimension] != "unavailable",
+          do: key
+
+    %{
+      usage
+      | input_tokens: if(availability["input"] != "unavailable", do: usage.input_tokens),
+        output_tokens: if(availability["output"] != "unavailable", do: usage.output_tokens),
+        details: Map.take(usage.details, details)
+    }
   end
 
   defp close(:done), do: :ok
 
   defp close(state),
-    do: OTel.within(state.attempt, fn -> finish(state, {:error, :cancelled}) end)
+    do: OTel.within(state.span, fn -> finish(state, {:error, :cancelled}) end)
 
   defp halt(nil), do: :ok
 
@@ -123,12 +289,31 @@ defmodule ExAgent.Observability.ModelAttempt do
   defp response({:error, %RequestError{partial_response: %Response{} = response}}), do: response
   defp response(_), do: nil
 
+  defp finish_reason({:error, %RequestError{reason: {:incomplete_response, finish}}}, _),
+    do: Model.normalize_finish(finish)
+
+  defp finish_reason(_, %Response{finish_reason: finish}), do: Model.normalize_finish(finish)
+  defp finish_reason(_, _), do: nil
+
+  defp http_status({:error, %RequestError{status: status}})
+       when is_integer(status) and status in 100..599,
+       do: status
+
+  defp http_status(_), do: nil
+
   defp outcome({:ok, %Response{finish_reason: finish}, _}) when Model.complete_finish?(finish),
-    do: :ok
+    do: :succeeded
 
-  defp outcome({:ok, %Response{finish_reason: finish}, _}),
-    do: {:error, {:incomplete_response, finish}}
+  defp outcome({:ok, %Response{}, _}), do: :incomplete
+  defp outcome({:error, %RequestError{reason: reason}}), do: outcome({:error, reason})
+  defp outcome({:error, {:incomplete_response, _}}), do: :incomplete
+  defp outcome({:error, {:throw, :exagent_stream_cancelled}}), do: :cancelled
 
-  defp outcome({:error, {:throw, :exagent_stream_cancelled}}), do: {:error, :cancelled}
-  defp outcome(error), do: error
+  defp outcome({:error, reason}) when reason in [:cancelled, :exagent_stream_cancelled],
+    do: :cancelled
+
+  defp outcome(_), do: :failed
+
+  defp trace_result({:error, {:throw, :exagent_stream_cancelled}}), do: {:error, :cancelled}
+  defp trace_result(result), do: result
 end

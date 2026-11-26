@@ -665,27 +665,10 @@ defmodule ExAgent.Observability.OpenTelemetry do
   def model_result(_, _, _), do: :ok
 
   @doc false
-  def attempt_snapshot(previous, report) do
-    safely(:attempt_usage, previous, fn ->
-      case retained_report(report) do
-        nil -> previous
-        usage -> Usage.preserve_reported(previous, usage)
-      end
-    end)
-  end
+  def attempt_result(nil, _model, _response, _usage), do: :ok
 
-  @doc false
-  def attempt_result(nil, _model, _response, _previous), do: :ok
-
-  def attempt_result(operation, model, response, previous) do
+  def attempt_result(operation, model, response, usage) do
     safely(:attempt_result, :ok, fn ->
-      terminal = retained_report(response && response.usage)
-
-      usage =
-        if terminal,
-          do: Usage.preserve_reported(previous, terminal),
-          else: previous && Usage.partial(previous)
-
       coverage = if Usage.complete?(usage), do: "complete", else: "partial"
 
       quality =
@@ -700,7 +683,6 @@ defmodule ExAgent.Observability.OpenTelemetry do
       attributes(
         operation,
         usage
-        |> available_report()
         |> model_usage_attributes(model)
         |> Map.merge(quality)
         |> Map.put("exagent.usage.status", coverage)
@@ -708,38 +690,6 @@ defmodule ExAgent.Observability.OpenTelemetry do
 
       if response, do: attempt_response(operation, response)
     end)
-  end
-
-  defp retained_report(report) do
-    case Retention.retain_usage(report) do
-      {%Usage{} = usage, error} when error != :invalid_model_usage ->
-        usage |> Usage.qualify() |> Usage.for_export() |> available_report()
-
-      _ ->
-        nil
-    end
-  end
-
-  defp available_report(nil), do: nil
-
-  defp available_report(%Usage{} = usage) do
-    availability = usage.accounting["availability"]
-
-    details =
-      for {dimension, key} <- [
-            {"cache_read", "cached_tokens"},
-            {"cache_write", "cache_creation_input_tokens"},
-            {"reasoning", "reasoning_tokens"}
-          ],
-          availability[dimension] != "unavailable",
-          do: key
-
-    %{
-      usage
-      | input_tokens: if(availability["input"] != "unavailable", do: usage.input_tokens),
-        output_tokens: if(availability["output"] != "unavailable", do: usage.output_tokens),
-        details: Map.take(usage.details, details)
-    }
   end
 
   defp model_usage_attributes(usage, model) do
@@ -821,8 +771,10 @@ defmodule ExAgent.Observability.OpenTelemetry do
 
   @doc false
   def model_attributes(nil, _model), do: %{}
+  def model_attributes(_config, model), do: model_attributes(model)
 
-  def model_attributes(_config, model) do
+  @doc false
+  def model_attributes(model) do
     safely(:attributes, %{}, fn ->
       compact(%{
         "gen_ai.request.model" => label(ExAgent.Model.model_name(model)),

@@ -1594,6 +1594,21 @@ model callback. Expect multiple client spans after a retry and zero for
 a fixture replay. Non-Fallback requests keep the existing `chat {model}` span.
 [Fallback span hierarchy](observability.md#fallback-requests-and-provider-attempts)
 
+### Measure model attempts
+
+Keep the `exagent.model.request.*` series for admitted logical requests. Use
+`exagent.model.attempt.*` for adapter dispatches and outcomes, including each
+Fallback retry and leaf. A replay contributes only to the logical request
+series. Filter `source: :adapter` to exclude the scripted TestModel from
+attempt dashboards.
+
+Correlate starts and stops by their attempt `telemetry_span_context`. Group
+them by `model_request_id` for the logical request. Token sums may include
+known subtotals under `usage_status: :partial`. Use the ReqLLM bridge's
+`gen_ai.client.*` series for ReqLLM-specific measurements such as chunk timing.
+Report each scope as its own total to avoid counting overlapping samples twice.
+[Attempt event and metric scopes](observability.md#model-attempts-and-logical-requests)
+
 ### Link paused and resumed traces
 
 Upgrade every process that reads or writes the shared C7 Store before enabling

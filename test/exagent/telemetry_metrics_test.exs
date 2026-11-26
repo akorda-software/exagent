@@ -50,11 +50,52 @@ defmodule ExAgent.TelemetryMetricsTest do
                  :command,
                  :usage_quality,
                  :usage_status,
+                 :source,
+                 :outcome,
                  :key
                ] == []
     end
 
     assert length(Enum.uniq_by(metrics, & &1.name)) == length(metrics)
+  end
+
+  test "fixed attempt series use only their own bounded event dimensions" do
+    metrics = Events.metrics()
+    start = [:exagent, :model, :attempt, :start]
+    stop = [:exagent, :model, :attempt, :stop]
+
+    assert [%Telemetry.Metrics.Counter{measurement: :system_time, tags: [:stream, :source]}] =
+             Enum.filter(metrics, &(&1.event_name == start))
+
+    terminals = Enum.filter(metrics, &(&1.event_name == stop))
+
+    assert [
+             %Telemetry.Metrics.Counter{
+               measurement: :duration,
+               tags: [:stream, :source, :outcome]
+             }
+           ] = Enum.filter(terminals, &is_struct(&1, Telemetry.Metrics.Counter))
+
+    assert [
+             %Telemetry.Metrics.Summary{measurement: duration, tags: [:stream, :source, :outcome]}
+           ] = Enum.filter(terminals, &is_struct(&1, Telemetry.Metrics.Summary))
+
+    assert duration.(%{duration: System.convert_time_unit(71, :millisecond, :native)}) == 71
+
+    assert for(
+             %Telemetry.Metrics.Sum{measurement: field, tags: tags} <- terminals,
+             do: {field, tags}
+           ) ==
+             Enum.map(
+               [
+                 :input_tokens,
+                 :output_tokens,
+                 :cache_read_tokens,
+                 :cache_write_tokens,
+                 :reasoning_tokens
+               ],
+               &{&1, [:source, :usage_quality, :usage_status]}
+             )
   end
 
   test "both error counters tag typed Store, quota and handoff diagnostics" do

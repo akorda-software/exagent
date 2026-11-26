@@ -10,6 +10,12 @@ defmodule ExAgent.Observability.ReqLLM.Metrics do
   Request IDs, endpoints, response model names and content are never dimensions.
   Token measurements retain ReqLLM's normalized accounting quality.
 
+  The `:exagent_req_llm` meter records these `gen_ai.client.*` instruments
+  from ReqLLM's own request telemetry. ExAgent's `exagent.model.attempt.*`
+  reporter series come from the model callback boundary. Use each series at
+  its own boundary, since an adapter callback and a ReqLLM request can observe
+  the same interaction.
+
   Uses public get_meter/1, lookup_instrument/2, create_histogram/3 and record/5.
   No instrument cache survives an SDK restart. Missing/stopped SDKs drop metrics;
   failures in optional metrics never fail the request or detach tracing.
