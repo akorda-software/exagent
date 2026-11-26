@@ -24,6 +24,7 @@ defmodule ExAgent.Continuation.Writer do
   }
 
   alias ExAgent.Message.Usage
+  alias ExAgent.Coordination.Flow
   alias ExAgent.Observability.OpenTelemetry
   alias ExAgent.Server.{AcceptedRows, Snapshot}
 
@@ -1065,7 +1066,6 @@ defmodule ExAgent.Continuation.Writer do
         %{record: %{"execution" => %{"progress" => %{"runtime" => %{"frame_version" => 11}}}}} = s
       ) do
     root = root10(s)
-    step_index = Enum.find_index(definition.steps, &(&1.id == step_id))
 
     registered =
       Enum.any?(s.workers, fn {{_, id, _, _, role}, worker} ->
@@ -1074,24 +1074,26 @@ defmodule ExAgent.Continuation.Writer do
 
     with nil <- s.checkpoint.pending,
          :ok <- ExAgent.Coordination.Composition.validate_binding(definition, root["binding"]),
-         true <- registered and step_id in root["flow"]["selected"] and is_integer(step_index),
+         true <- registered and step_id in root["flow"]["selected"],
          true <- root["frontier"]["state"] == "open" and root["flow"]["phase"] == "running",
          false <- Enum.any?(root["children"], fn {_, n} -> n["link"]["step_id"] == step_id end),
          false <- Enum.any?(s.flow_tickets, fn {_, t} -> t.step.id == step_id end),
          :ok <- ExecutionScope.check(s.scope),
          :ok <- step_capacity(s),
          :ok <- step_journal_capacity(s.record),
-         :ok <- check_step_deadline(s) do
+         :ok <- check_step_deadline(s),
+         {step_index, _, input} <- Frame.branch_descriptor11(root, step_id),
+         step when is_map(step) <- Flow.branch_step(definition, step_id) do
       ticket = make_ref()
 
       descriptor = %{
         ticket: ticket,
         owner: owner,
         monitor: Process.monitor(owner),
-        step: Enum.at(definition.steps, step_index),
+        step: step,
         index: step_index,
         revision: s.record["revision"],
-        input: root["input"],
+        input: input,
         deadline: step_deadline(s),
         parent: %{
           run_id: s.scope.run_id,

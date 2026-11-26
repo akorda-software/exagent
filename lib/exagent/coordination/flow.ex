@@ -2,13 +2,15 @@ defmodule ExAgent.Coordination.Flow do
   import Kernel, except: [binding: 1]
 
   @moduledoc """
-  A bounded, trusted host router or parallel fan-out/fan-in.
+  A bounded, trusted host router or fan-out/fan-in.
 
   A router's versioned `:select` callback returns `{:ok, id}` for one declared branch or `{:error, reason}`. A
   parallel flow admits every declared branch, with at most `:max_concurrency`
-  live branch workers. Every branch receives the root input and may delegate
-  through ordinary agent tools. Branches and their portable outcomes are ordered
-  by definition, independently of completion order.
+  live branch workers. Router and parallel branches receive the root input.
+  A map flow runs a single versioned branch template for each item of the
+  manifest passed to `run/3`. All branches may delegate through ordinary agent
+  tools. Portable outcomes follow definition order for static branches and
+  manifest order for map branches.
 
   `:failure_policy` is `:fail_fast` or `:collect`. Collect includes confirmed
   failures in the ordered outcomes; uncertain IO always blocks continuation.
@@ -39,19 +41,22 @@ defmodule ExAgent.Coordination.Flow do
   | Option | Contract |
   | --- | --- |
   | `:id`, `:version` | Required strings identifying the trusted definition. |
-  | `:kind` | Required. Use `:router` to select one branch or `:parallel` to run every branch. |
-  | `:steps` | Required list of 1 to 32 steps with distinct IDs, defined as in `ExAgent.Coordination.Composition.new/1` without input mappers. |
+  | `:kind` | Required. Use `:router` to select one branch, `:parallel` to run every branch or `:map` to run a template for each input item. |
+  | `:steps` | Router and parallel only. Required list of 1 to 32 steps with distinct IDs, defined as in `ExAgent.Coordination.Composition.new/1` without input mappers. |
+  | `:template` | Map only. Required single step descriptor without an input mapper. Its versioned references identify the agent, policy, model and output contract. |
+  | `:max_items` | Map only. Maximum manifest length, from 1 to 32. Defaults to 32. |
   | `:select` | Router-only function of the root input. Return `{:ok, step_id}` or `{:error, reason}`. |
   | `:select_version` | Required version string for the router's selector. |
   | `:merge` | Optional function of the ordered branch outcomes. Return `{:ok, json_value}` or `{:error, reason}`. Defaults to returning the list of outcomes. |
   | `:merge_version` | Required version string when supplying `:merge`. |
   | `:max_concurrency` | Maximum live branch workers, from 1 to 32. Defaults to 4. |
-  | `:failure_policy` | `:fail_fast` (default) stops admitting branches on a confirmed failure. `:collect` includes confirmed failures in the ordered outcomes. |
+  | `:failure_policy` | `:fail_fast` stops admitting branches on a confirmed failure and is the default for routers and parallel flows. `:collect` includes confirmed failures in the ordered outcomes and is the default for map flows. |
   | `:max_result_bytes`, `:max_branch_result_bytes` | JSON byte caps for the merged result and each branch result. Both accept 1 through 65,536 and default to 65,536. |
   """
 
   alias ExAgent.Continuation.{Authority, CompositionRestore, Record, ToolEvidence, Worker, Writer}
   alias ExAgent.Coordination.{Composition, WorkflowBinding}
+  alias ExAgent.Coordination.Flow.Manifest
   alias ExAgent.{ExecutionScope, Retention, RunError}
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Tool.JSON
@@ -67,20 +72,19 @@ defmodule ExAgent.Coordination.Flow do
     :max_branch_result_bytes,
     :fingerprint
   ]
-  @fields @enforce_keys ++ [:select, :select_version, :merge, :merge_version]
+  @fields @enforce_keys ++ [:select, :select_version, :merge, :merge_version, :max_items]
   defstruct @fields
 
   @opaque t :: %__MODULE__{}
 
   @doc """
-  Construct a bounded router or parallel flow. See the module's options table.
+  Construct a bounded router, parallel flow or map flow. See the module's options table.
   Invalid definitions raise `ArgumentError`.
   """
   @spec new(keyword()) :: t()
   def new(opts) do
     defaults = [
       max_concurrency: 4,
-      failure_policy: :fail_fast,
       max_result_bytes: 65_536,
       max_branch_result_bytes: 65_536
     ]
@@ -89,14 +93,42 @@ defmodule ExAgent.Coordination.Flow do
       ExAgent.Options.validate!(
         opts,
         "Flow",
-        [:id, :version, :kind, :steps, :select, :select_version, :merge, :merge_version] ++
+        ~w(id version kind steps template max_items select select_version merge merge_version failure_policy)a ++
           defaults,
-        [:id, :version, :kind, :steps]
+        [:id, :version, :kind]
       )
 
+    opts = definition_options(opts)
     definition = struct!(__MODULE__, Keyword.put(opts, :fingerprint, nil))
     {steps, data} = identity(definition)
     %{definition | steps: steps, fingerprint: data["fingerprint"]}
+  end
+
+  defp definition_options(opts) do
+    if opts[:kind] == :map do
+      check!(Keyword.has_key?(opts, :template), "template is required")
+      check!(not Keyword.has_key?(opts, :steps), "steps option for a map")
+      {template, opts} = Keyword.pop(opts, :template)
+
+      opts
+      |> Keyword.put(:steps, [template])
+      |> Keyword.put_new(:max_items, Manifest.max_items())
+      |> Keyword.put_new(:failure_policy, :collect)
+    else
+      check!(Keyword.has_key?(opts, :steps), "steps are required")
+
+      check!(
+        not Keyword.has_key?(opts, :template),
+        "template option for a router or parallel flow"
+      )
+
+      check!(
+        not Keyword.has_key?(opts, :max_items),
+        "max_items option for a router or parallel flow"
+      )
+
+      Keyword.put_new(opts, :failure_policy, :fail_fast)
+    end
   end
 
   @doc "Return the portable identity after validating the trusted definition and its fingerprint."
@@ -124,7 +156,7 @@ defmodule ExAgent.Coordination.Flow do
   defp identity(d) do
     check!(Record.text?(d.id), "id")
     check!(Record.text?(d.version), "version")
-    check!(d.kind in [:router, :parallel], "kind")
+    check!(d.kind in [:router, :parallel, :map], "kind")
     check!(is_integer(d.max_concurrency) and d.max_concurrency in 1..32, "max_concurrency")
     check!(d.failure_policy in [:fail_fast, :collect], "failure_policy")
     check!(is_integer(d.max_result_bytes) and d.max_result_bytes in 1..65_536, "max_result_bytes")
@@ -148,7 +180,13 @@ defmodule ExAgent.Coordination.Flow do
       "merge_version"
     )
 
-    check!(is_list(d.steps) and length(d.steps) in 1..32, "steps")
+    if d.kind == :map do
+      check!(match?([_], d.steps), "template")
+      check!(Manifest.item_limit?(d.max_items), "max_items")
+    else
+      check!(is_list(d.steps) and length(d.steps) in 1..32, "steps")
+      check!(is_nil(d.max_items), "max_items")
+    end
 
     steps =
       Enum.with_index(d.steps, fn step, index ->
@@ -160,11 +198,9 @@ defmodule ExAgent.Coordination.Flow do
     check!(length(steps) == MapSet.size(MapSet.new(steps, & &1.id)), "steps.id")
 
     data = %{
-      "flow_definition_version" => 1,
       "kind" => Atom.to_string(d.kind),
       "id" => d.id,
       "version" => d.version,
-      "steps" => Enum.map(steps, &Composition.step_binding(&1, 0)),
       "max_concurrency" => d.max_concurrency,
       "failure_policy" => Atom.to_string(d.failure_policy),
       "max_result_bytes" => d.max_result_bytes,
@@ -172,6 +208,20 @@ defmodule ExAgent.Coordination.Flow do
       "select_version" => d.select_version,
       "merge_version" => d.merge_version
     }
+
+    data =
+      if d.kind == :map do
+        Map.merge(data, %{
+          "flow_definition_version" => 2,
+          "template" => Composition.step_binding(hd(steps), 0),
+          "max_items" => d.max_items
+        })
+      else
+        Map.merge(data, %{
+          "flow_definition_version" => 1,
+          "steps" => Enum.map(steps, &Composition.step_binding(&1, 0))
+        })
+      end
 
     {:ok, hash} = Record.digest(data)
     data = Map.put(data, "fingerprint", hash)
@@ -185,7 +235,17 @@ defmodule ExAgent.Coordination.Flow do
   @doc false
   defdelegate validate_stored(binding), to: WorkflowBinding, as: :validate_flow
 
-  @doc "Execute a flow using the supplied continuation configuration."
+  @doc """
+  Execute a flow using the supplied continuation configuration.
+
+  For `:map`, pass an ordered list of `%{id: id, input: value}` items or their
+  string-keyed equivalents. IDs are unique UTF-8 strings of 1 to 512 bytes.
+  The manifest may be empty and must fit in 65,536 bytes of JSON. Each string
+  input becomes the prompt verbatim. Other JSON values become canonical JSON
+  text. The Flow commits the manifest when it creates the continuation.
+  The result's steps and default output follow the manifest order and use its
+  IDs. Set `:step_options` using the template's ID to apply them to every item.
+  """
   @spec run(t(), term(), keyword()) ::
           {:ok, ExAgent.Coordination.result()} | {:error, RunError.t()}
   def run(definition, input, opts \\ []) do
@@ -194,6 +254,7 @@ defmodule ExAgent.Coordination.Flow do
          identity = binding(definition),
          :ok <- Composition.run_options(definition, opts),
          {:ok, config} <- Composition.run_config(definition, identity, opts[:continuation]),
+         {:ok, input} <- normalize_input(definition, input),
          root_opts = Keyword.get(opts, :root_options, []),
          bound = Writer.bind_run_options(Keyword.put(root_opts, :continuation, config)),
          config = bound[:continuation],
@@ -227,6 +288,19 @@ defmodule ExAgent.Coordination.Flow do
       {:error, reason} -> failure(definition, nil, nil, reason)
     end
   end
+
+  defp normalize_input(%{kind: :map, max_items: limit}, input),
+    do: Manifest.normalize(input, limit)
+
+  defp normalize_input(_, input), do: {:ok, input}
+
+  @doc false
+  def branch_step(%__MODULE__{kind: :map, steps: [template]}, id), do: %{template | id: id}
+  def branch_step(%__MODULE__{steps: steps}, id), do: Enum.find(steps, &(&1.id === id))
+
+  @doc false
+  def branch_options(binding, id, opts),
+    do: Map.get(opts[:step_options] || %{}, binding["template"]["id"] || id, [])
 
   @doc """
   Resume from an exact continuation reference or read a confirmed terminal
@@ -442,14 +516,13 @@ defmodule ExAgent.Coordination.Flow do
     frame = Writer.confirmed_record(writer)["execution"]["progress"]["runtime"]
 
     queue =
-      Enum.filter(d.steps, fn step ->
-        step.id in frame["flow"]["selected"] and
-          not Enum.any?(frame["children"], fn {_, n} ->
-            n["link"]["step_id"] == step.id and
-              (n["status"] in ~w(completed failed cancelled) or
-                 (frame["frontier"]["state"] == "draining" and
-                    frame["frontier"]["reason"] == "approval" and n["status"] == "suspended"))
-          end)
+      Enum.reject(frame["flow"]["selected"], fn id ->
+        Enum.any?(frame["children"], fn {_, n} ->
+          n["link"]["step_id"] == id and
+            (n["status"] in ~w(completed failed cancelled) or
+               (frame["frontier"]["state"] == "draining" and
+                  frame["frontier"]["reason"] == "approval" and n["status"] == "suspended"))
+        end)
       end)
 
     schedule(queue, %{}, {nil, %{}}, d, root, writer, opts, restored, operation)
@@ -462,13 +535,19 @@ defmodule ExAgent.Coordination.Flow do
     stop =
       error != nil or
         (frame["frontier"]["reason"] == "approval" and
-           not (queue != [] and is_map(restored[hd(queue).id]))) or
+           not (queue != [] and is_map(restored[hd(queue)]))) or
         (d.failure_policy == :fail_fast and frame["flow"]["failures"] != %{})
 
     {queue, workers} =
       if not stop and queue != [] and map_size(workers) < d.max_concurrency do
-        [step | queue] = queue
+        [id | queue] = queue
         owner = self()
+
+        leaf_opts =
+          frame["binding"]
+          |> branch_options(id, opts)
+          |> Keyword.put(:observability, Observability.configuration(nil, opts))
+          |> Keyword.put(:trace_context, Observability.context(operation))
 
         {pid, monitor} =
           spawn_monitor(fn ->
@@ -476,20 +555,15 @@ defmodule ExAgent.Coordination.Flow do
               continuation_version: 11,
               continuation: writer,
               execution_scope: root,
-              run_id: "branch:" <> step.id,
+              run_id: "branch:" <> id,
               model_request_id: nil
             }
 
             result =
               try do
                 Worker.run(run, :branch, nil, fn ->
-                  leaf_opts =
-                    Map.get(opts[:step_options] || %{}, step.id, [])
-                    |> Keyword.put(:observability, Observability.configuration(nil, opts))
-                    |> Keyword.put(:trace_context, Observability.context(operation))
-
-                  case restored[step.id] do
-                    nil -> ExAgent.run_composition_step(writer, d, step.id, leaf_opts)
+                  case restored[id] do
+                    nil -> ExAgent.run_composition_step(writer, d, id, leaf_opts)
                     node -> ExAgent.run_flow_restored(node, leaf_opts)
                   end
                 end)
@@ -502,7 +576,7 @@ defmodule ExAgent.Coordination.Flow do
             send(owner, {:flow_branch_result, writer, self(), branch_reply(result)})
           end)
 
-        {queue, Map.put(workers, monitor, %{pid: pid, step: step.id, result: nil})}
+        {queue, Map.put(workers, monitor, %{pid: pid, step: id, result: nil})}
       else
         {if(stop, do: [], else: queue), workers}
       end
@@ -644,14 +718,14 @@ defmodule ExAgent.Coordination.Flow do
   def portable_outcomes(record) do
     frame = record["execution"]["progress"]["runtime"]
 
-    for step <- frame["binding"]["steps"], step["id"] in frame["flow"]["selected"] do
+    for id <- frame["flow"]["selected"] do
       node =
         Enum.find_value(frame["children"], fn {_, n} ->
-          if n["link"]["step_id"] == step["id"], do: n
+          if n["link"]["step_id"] == id, do: n
         end)
 
       %{
-        "id" => step["id"],
+        "id" => id,
         "status" => if(node, do: branch_status(node["status"]), else: "not_started"),
         "output" => if(node, do: node["result"]),
         "output_omitted" => if(node, do: node["result_omitted"] || node["error"]["omitted"]),

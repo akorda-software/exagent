@@ -5,7 +5,8 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
   alias ExAgent.Continuation.{Record, Retry}
   alias ExAgent.Coordination.{Composition, Flow}
   alias ExAgent.Message.{Response, Usage}
-  alias ExAgent.Message.Part.{Text, ToolCall, ToolReturn}
+  alias ExAgent.Message.Part.{Text, ToolCall, ToolReturn, User}
+  alias ExAgent.Models.Test, as: TestModel
 
   defmodule JournalModel do
     @behaviour ExAgent.Model
@@ -226,6 +227,88 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
       assert {:ok, %{items: [%{outcome: :deleted}]}} =
                Continuation.prune_page(store, info(cfg).updated_at + 1, "operator")
     end
+  end
+
+  for backend <- [:ets, :inline, :segmented] do
+    @tag backend: backend
+    if backend != :ets, do: @tag(:postgres)
+
+    test "map Flow on #{backend} resumes the saved manifest and retries only the lost leaf",
+         %{store: store} do
+      cfg = config(store, "map-retry", nil)
+      key = "retry-map-model"
+      flow = mapped_flow(key)
+      stopped = stop_mapped_flow(flow, cfg)
+      {recovered, effect} = recover(cfg, stopped)
+
+      assert root(recovered)["input"] == nil
+      assert root(recovered)["flow"]["manifest"] == mapped_manifest()
+      assert %{path: ["b"], definition: %{"id" => "template", "version" => "1"}} = effect.leaf
+      assert [binding] = recovered.retryable_effects
+      assert binding.effect_id == effect.effect_id
+
+      retry = [
+        operation_id: "retry-map",
+        idempotency_key: key,
+        accept_duplicate_risk: true,
+        actor: "operator",
+        authorize: &authorize/3
+      ]
+
+      assert {:ok, %{status: :ready, continuation: reference}} =
+               Continuation.retry_effect(store, cfg.id, binding, retry)
+
+      changed = mapped_flow(key, "2")
+
+      assert {:error, %RunError{reason: :composition_definition_changed}} =
+               Flow.resume(changed, reference, continuation: cfg)
+
+      refute_received {:map_request, _, _, _}
+      assert {:ok, result} = Flow.resume(flow, reference, continuation: cfg)
+      assert {result.request_count, result.tool_calls} == {6, 2}
+
+      assert Enum.map(result.steps, &{&1.id, &1.status, &1.output}) == [
+               {"z", :succeeded, "first done"},
+               {"b", :succeeded, "lost done"},
+               {"a", :succeeded, "queued done"}
+             ]
+
+      assert Enum.map(result.output, & &1["id"]) == ~w(z b a)
+      assert_received {:map_request, "lost", 1, ^key}
+      assert_received {:map_request, "queued", 0, nil}
+      refute_received {:map_request, _, _, _}
+      refute_received {:tool, _, _}
+
+      terminal = info(cfg)
+      assert root(terminal)["flow"]["manifest"] === root(stopped)["flow"]["manifest"]
+      assert step_node(terminal, "z") === step_node(stopped, "z")
+      assert result.historical_uncertainty.count == 1
+      assert Flow.resume(flow, terminal.continuation, continuation: cfg) == {:ok, result}
+    end
+  end
+
+  @tag backend: :ets
+  test "cancelling a mapped Flow preserves confirmed items and prevents queued dispatch",
+       %{store: store} do
+    cfg = config(store, "map-cancel", nil)
+    flow = mapped_flow("cancelled-model")
+    stopped = stop_mapped_flow(flow, cfg)
+
+    assert {:ok, %{status: :cancelled}} =
+             Continuation.decide(store, cfg.id, :cancel, admin(stopped, "cancel-map"))
+
+    terminal = info(cfg)
+
+    assert {:error, %RunError{reason: :cancelled, partial: result}} =
+             Flow.resume(flow, terminal.continuation, continuation: cfg)
+
+    assert Enum.map(result.steps, &{&1.id, &1.status}) ==
+             [{"z", :succeeded}, {"b", :cancelled}, {"a", :not_started}]
+
+    assert step_node(terminal, "z") === step_node(stopped, "z")
+    assert root(terminal)["flow"]["manifest"] === mapped_manifest()
+    refute_received {:map_request, _, _, _}
+    refute_received {:tool, _, _}
   end
 
   @tag backend: :ets
@@ -587,13 +670,13 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
     end
   end
 
-  defp start(module, definition, cfg) do
+  defp start(module, definition, cfg, input \\ "input") do
     owner = self()
 
     run =
       {pid, _} =
       spawn_monitor(fn ->
-        send(owner, {:returned, module.run(definition, "input", continuation: cfg)})
+        send(owner, {:returned, module.run(definition, input, continuation: cfg)})
       end)
 
     on_exit(fn -> if Process.alive?(pid), do: Process.exit(pid, :kill) end)
@@ -700,6 +783,90 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
       failure_policy: :collect,
       max_concurrency: concurrency
     )
+  end
+
+  defp stop_mapped_flow(flow, cfg) do
+    owner = self()
+
+    register = fn writer ->
+      send(owner, {:map_writer, writer})
+      :ok
+    end
+
+    run = start(Flow, flow, Map.put(cfg, :on_writer, register), mapped_manifest())
+    assert_receive {:map_writer, writer}, 5_000
+    assert_receive {:map_model_blocked, worker}, 5_000
+    assert_received {:map_request, "first", 0, nil}
+    assert_received {:map_request, "first", 1, nil}
+    assert_received {:map_request, "lost", 0, nil}
+    assert_received {:map_request, "lost", 1, nil}
+    assert_received {:tool, ^owner, _}
+    assert_received {:tool, ^owner, _}
+    refute_received {:map_request, _, _, _}
+    refute_received {:tool, _, _}
+
+    before = info(cfg)
+    assert step_node(before, "z")["status"] == "completed"
+    assert step_node(before, "b")["status"] == "running"
+    assert step_node(before, "a") == nil
+    kill(run, [worker, writer])
+    stopped = info(cfg)
+    assert without_lease(before) === without_lease(stopped)
+    stopped
+  end
+
+  defp mapped_manifest do
+    [
+      %{"id" => "z", "input" => "first"},
+      %{"id" => "b", "input" => "lost"},
+      %{"id" => "a", "input" => %{"file" => "queued"}}
+    ]
+  end
+
+  defp mapped_flow(retry_key, version \\ "1") do
+    owner = self()
+
+    first = fn messages, params ->
+      case mapped_prompt(messages) do
+        ~s({"file":"queued"}) ->
+          send(owner, {:map_request, "queued", 0, params.idempotency_key})
+          "queued done"
+
+        prompt ->
+          send(owner, {:map_request, prompt, 0, params.idempotency_key})
+          tool_response()
+      end
+    end
+
+    second = fn messages, params ->
+      prompt = mapped_prompt(messages)
+      send(owner, {:map_request, prompt, 1, params.idempotency_key})
+
+      if prompt == "lost" and params.idempotency_key != retry_key do
+        send(owner, {:map_model_blocked, self()})
+
+        receive do
+          :release -> :ok
+        after
+          10_000 -> raise "test did not stop the model request"
+        end
+      end
+
+      prompt <> " done"
+    end
+
+    template = step("template", [], [write_tool(owner, :return)])
+    template = put_in(template.agent.model, %TestModel{script: [first, second]})
+    template = put_in(template.definition["version"], version)
+
+    Flow.new(id: "mapped", version: "1", kind: :map, template: template, max_concurrency: 1)
+  end
+
+  defp mapped_prompt(messages) do
+    Enum.find_value(hd(messages).parts, fn
+      %User{content: content} -> content
+      _ -> nil
+    end)
   end
 
   defp step(id, script, tools \\ []) do

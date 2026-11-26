@@ -1,7 +1,8 @@
 defmodule ExAgent.Coordination.Result do
   @moduledoc """
-  Confirmed workflow result. Per-agent messages and errors belong to the declared
-  steps. A step's `output_name` is its selected output tool, as in `ExAgent.Result`.
+  Confirmed workflow result. Per-agent messages and errors belong to the
+  workflow's steps. A step's `output_name` is its selected output tool, as in
+  `ExAgent.Result`.
   """
   alias ExAgent.Continuation.{Retry, ScopeLedger, ToolEvidence}
   alias ExAgent.Message.Usage
@@ -77,10 +78,10 @@ defmodule ExAgent.Coordination.Result do
       end
 
     steps =
-      Enum.with_index(definition.steps, fn step, index ->
+      Enum.with_index(step_ids(definition, frame), fn step_id, index ->
         found =
           Enum.find(children, fn {_, child} ->
-            child["link"]["kind"] == "step" and child["link"]["step_id"] == step.id
+            child["link"]["kind"] == "step" and child["link"]["step_id"] == step_id
           end)
 
         {id, child} = found || {nil, nil}
@@ -97,7 +98,7 @@ defmodule ExAgent.Coordination.Result do
           end
 
         %{
-          id: step.id,
+          id: step_id,
           index: index,
           run_id: id,
           status:
@@ -105,7 +106,7 @@ defmodule ExAgent.Coordination.Result do
               is_nil(child) -> :not_started
               child["status"] == "completed" -> :succeeded
               child["status"] == "failed" -> :failed
-              step.id == rejected_step -> :failed
+              step_id == rejected_step -> :failed
               child["status"] == "cancelled" or state in ~w(cancelled expired) -> :cancelled
               child["status"] == "suspended" and state == "pending" -> :paused
               true -> :running
@@ -262,6 +263,11 @@ defmodule ExAgent.Coordination.Result do
   # As in `ExAgent.Result`, the selected tool-output branch of a succeeded step.
   # Read from the step's persisted output resolution; text, native and
   # structural steps, and records without that evidence, have nil.
+  defp step_ids(%ExAgent.Coordination.Flow{kind: :map}, frame),
+    do: frame["flow"]["selected"] || []
+
+  defp step_ids(definition, _frame), do: Enum.map(definition.steps, & &1.id)
+
   defp output_name(frame, id, %{"status" => "completed", "frame" => %{} = leaf}) do
     with %{"decision" => "succeeded", "run_id" => ^id, "parts" => parts} when is_binary(parts) <-
            Map.get(frame["output_resolutions"] || %{}, leaf["model_request_id"]),

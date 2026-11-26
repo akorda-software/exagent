@@ -684,6 +684,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   owner refuses fresh admissions until recovery.
   [Migration](guides/migration.md#cancel-an-agent-turn-with-a-lost-model-response)
 
+- `Flow.new(kind: :map, template: step, ...)` runs a versioned branch template
+  for each item in a bounded JSON manifest. The create CAS confirms the
+  ordered inputs. Results, cassette paths and recovery use the item IDs.
+  [Migration](guides/migration.md#map-a-flow-over-a-list)
+
 - C7 closes an agent turn when cancellation leaves only unconfirmed model
   requests. The journal keeps their unknown cost. The Server removes the
   provisional turn, emits `payload.status: :cancelled` and drains the queue.

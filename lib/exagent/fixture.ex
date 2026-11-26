@@ -121,8 +121,9 @@ defmodule ExAgent.Fixture do
   def child_scope(parent, _view, run_id, step_path), do: in_scope(parent, run_id, step_path)
 
   @doc false
-  def step_path(%{"flow_definition_version" => 1, "id" => id, "version" => version}, step),
-    do: ["flow", id, version, step]
+  def step_path(%{"flow_definition_version" => schema, "id" => id, "version" => version}, step)
+      when schema in [1, 2],
+      do: ["flow", id, version, step]
 
   def step_path(%{"composition_definition_version" => 1, "id" => id, "version" => version}, step),
     do: ["composition", id, version, step]

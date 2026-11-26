@@ -22,7 +22,7 @@ agents does not require a fixed researcher, worker and reviewer pipeline.
 | A specialist finishes the user's turn | `ExAgent.Handoff` | The current model chooses a destination from a host catalog. |
 | Several participants taking turns | `Session` and a `TurnPolicy` | Shared state needs one writer and explicit turn ownership. |
 | A resumable sequence | `Coordination.Composition` | Completed steps must survive a pause or restart. |
-| A selected branch or bounded parallel branches | `Coordination.Flow` | The host needs explicit routing or bounded fan-out. |
+| A selected branch, bounded parallel branches or a list of items | `Coordination.Flow` | The host needs explicit routing or bounded fan-out. |
 
 Composition and Flow are stable host-defined APIs from 3.0 with bounded supported
 combinations. They do not provide a general distributed workflow engine.
@@ -459,7 +459,7 @@ definitions, input mappings, output bindings and continuation configuration.
 does not execute callbacks or recover configuration from serialized data.
 
 Use `Composition.run/3` and `Composition.resume/3` for sequences, and
-`Flow.run/3` and `Flow.resume/3` for routers and parallel branches. Passing
+`Flow.run/3` and `Flow.resume/3` for routers, parallel branches and manifests. Passing
 a Flow to either sequence function raises `ArgumentError` before accessing the Store.
 
 Both workflows return `%ExAgent.Coordination.Result{}`. Inspect each declared
@@ -675,7 +675,7 @@ subtotal is in `result.usage.accounting["cost"]["subtotal_cents"]`. The
 confirmed ledger also tracks input and output token coverage separately.
 Calling `resume/3` on a completed workflow reads that evidence again.
 
-Flow uses a host selector for routing or a flat set of bounded parallel branches.
+Flow can select a branch, run a flat set of branches or apply a template to a manifest.
 Its `:collect` and `:fail_fast` policies have explicit outcomes; fail-fast cannot
 undo effects that a sibling already completed. Current limits include at most
 32 branches/concurrent workers, independent 64 KiB branch/merge JSON bounds and
@@ -684,6 +684,75 @@ the references for every branch and the fingerprint. If long references push
 a definition over that limit, use shorter stable identifiers.
 See the options table in `ExAgent.Coordination.Flow` for `Flow.new/1`.
 Use a direct step ID with Eval’s `tool_called` and `judge` to grade its retained history.
+
+### Run a Flow over a manifest
+
+Use `kind: :map` when every item follows the same versioned branch template.
+Give each item a stable, unique string ID and a JSON input. A string reaches the
+agent as written. Objects, arrays, numbers, booleans and null arrive as
+canonical JSON text.
+
+```elixir
+alias ExAgent.{Models.Test, Store}
+alias ExAgent.Coordination.Flow
+
+ref = fn id -> %{"id" => id, "version" => "1"} end
+
+{:ok, _} = Store.ETS.start_link(name: DocumentReviewStore)
+
+continuation = %{
+  store: Store.scoped({Store.ETS, DocumentReviewStore}, "document-review"),
+  id: "batch-9",
+  policy: ref.("batch-policy"),
+  durability: :ephemeral,
+  expires_at: nil,
+  lease_ms: 30_000
+}
+
+template = %{
+  id: "reviewer",
+  agent: ExAgent.new(model: %Test{label: "reviewed"}),
+  definition: ref.("review-agent"),
+  policy: ref.("review-policy"),
+  model_ref: ref.("review-model"),
+  output_ref: ref.("review-output"),
+  model_codec: %{
+    dump: fn _ -> {:ok, %{}} end,
+    load: fn model, %{} -> {:ok, model} end
+  }
+}
+
+flow = Flow.new(
+  id: "review-documents",
+  version: "1",
+  kind: :map,
+  template: template,
+  max_items: 12,
+  max_concurrency: 2
+)
+
+manifest = [
+  %{id: "doc-17", input: %{title: "Meeting notes", text: "Reserve the room."}},
+  %{id: "doc-03", input: %{title: "Agenda", text: "Review the draft."}}
+]
+
+{:ok, result} = Flow.run(flow, manifest, continuation: continuation)
+["doc-17", "doc-03"] = Enum.map(result.steps, & &1.id)
+```
+
+The create CAS stores the manifest before claiming the run. Resume takes the
+same Flow definition and a confirmed continuation reference. It reads the
+items from the journal. To retry a lost model request, authorize the effect
+for its item ID and resume with the returned reference. Confirmed items keep
+their outputs and accounting.
+
+Map flows default to `:collect`. The optional merge receives outcomes in
+manifest order, including confirmed failures. Without a merge, those
+outcomes are `result.output`. An empty manifest runs zero branches.
+`max_items` defaults to 32. An oversized list or JSON payload and duplicate
+IDs fail before creating the record. Key any shared `:step_options` by the
+template ID, such as `"reviewer"` above. Cassette v4 uses each item ID
+in its branch path.
 
 API: `ExAgent.Coordination`,
 `ExAgent.Session`,

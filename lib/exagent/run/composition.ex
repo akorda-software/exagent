@@ -4,6 +4,7 @@ defmodule ExAgent.Run.Composition do
   # structural restore of Frame10/11 trees.
 
   alias ExAgent.ExecutionScope
+  alias ExAgent.Coordination.Flow
   alias ExAgent.Run
   alias ExAgent.Run.{Lifecycle, Restore, ToolExecution}
 
@@ -103,8 +104,8 @@ defmodule ExAgent.Run.Composition do
          {:ok, nodes} <-
            Enum.reduce_while(ids, {:ok, %{}}, fn id, {:ok, nodes} ->
              branch = ExAgent.Continuation.Frame.branch_id11(frame, id)
-             step = Enum.find(definition.steps, &(&1.id == branch))
-             leaf_opts = Map.get(opts[:step_options] || %{}, branch, [])
+             step = Flow.branch_step(definition, branch)
+             leaf_opts = Flow.branch_options(frame["binding"], branch, opts)
 
              with true <- not is_nil(step),
                   :ok <- CompositionRestore.flow_admission(record, opts),

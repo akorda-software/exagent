@@ -1182,6 +1182,18 @@ Flow's default output remains the stored list of JSON outcomes.
 Reading a failed sequence or Flow returns `{:workflow_failed, portable_error}`. Pass a
 direct step ID as `:step` to Eval's `judge` and `tool_called` evaluators.
 
+#### Map a Flow over a list
+
+Set `kind: :map` and supply one versioned `:template` step descriptor.
+Pass the ordered list of `%{id: id, input: json}` items to `Flow.run/3`.
+The template's ID keys `:step_options`. The item IDs key results, retry
+paths and cassette routes. Map flows default to `:collect`.
+
+Upgrade all readers of a shared Store before writing map flows. They use a
+version 2 binding and a manifest in Frame 11. Existing Frame 11 bindings
+and records restore as before. The Store needs no SQL or data conversion.
+[Manifest example](coordination.md#run-a-flow-over-a-manifest)
+
 #### Recover or close a lost workflow model request
 
 Use `Continuation.reconcile_model/5` after recovering a Flow or Composition

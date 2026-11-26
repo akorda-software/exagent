@@ -1981,7 +1981,7 @@ del run (`Jobs`) y medir la calidad de un agente sobre casos repetibles (`Eval`)
 - `ExAgent.Handoff`: destinos que un modelo puede pedir para terminar un turno.
   `Session.handoff/3` cambia el actor por orden del host.
 - `ExAgent.Coordination.Composition`: secuencia durable fail-fast (`new/1`, `binding/1`, `validate_binding/2`, `run/3`, `resume/3`).
-- `ExAgent.Coordination.Flow`: router (`kind: :router`) o paralelo plano (`kind: :parallel`) durable (`new/1`, `binding/1`, `run/3`, `resume/3`).
+- `ExAgent.Coordination.Flow`: router (`kind: :router`), paralelo plano (`kind: :parallel`) o plantilla por elemento (`kind: :map`) durable (`new/1`, `binding/1`, `run/3`, `resume/3`).
 - `Coordination.WorkflowBinding` (interno) valida las identidades persistidas que leen `Continuation.Frame` y `Continuation.StructuralSnapshot`; el host aporta la definición ejecutable.
 - `ExAgent.Jobs`: almacén GenServer volátil con su propio `Task.Supervisor`.
   `Jobs.Durable` usa Oban y PostgreSQL. Ambos exponen la vista `Jobs.Job`.
@@ -2058,6 +2058,13 @@ y `max_result_bytes` y `max_branch_result_bytes` en 1..65 536 (por defecto 64 Ki
 Una definición inválida lanza `ArgumentError`. Las opciones de `run`/`resume`
 son las de Composition.
 
+La variante `:map` recibe un `:template` sin mapper y un `:max_items`
+de 1..32 (por defecto 32). `run/3` toma una lista de elementos con ID único y
+valor JSON. El CAS de creación fija el manifiesto, el orden y la plantilla.
+La entrada raíz es `nil`. Cada hoja se liga a su posición, ID y prompt.
+El resultado y el merge usan los IDs y el orden del manifiesto. `:collect`
+es el valor predeterminado. `:step_options` usa el ID de la plantilla.
+
 Una rama directa puede certificar el veto de una salida estructurada por tool.
 Cada validador debe declararse `{:pure, fun/1}`; `:output_ref` versiona la
 cadena. El Writer comprueba dueño, intento y rama. La resolución `veto` liga
@@ -2092,10 +2099,12 @@ El motivo vivo de un paso o rama fallidos es el suyo (`{:capability_failed, …}
 expiración devuelven su motivo y estado `:cancelled`. La relectura terminal no reclama el registro.
 
 *Formatos persistidos.* Identidad portable `composition_definition_version: 1` (`kind: "sequence"`,
-pasos con `input_kind` `initial|previous_output|host`) o `flow_definition_version: 1`. Ambas
-llevan un `fingerprint` SHA-256 canónico y no pueden superar 65 536 bytes JSON. Se guardan en
+pasos con `input_kind` `initial|previous_output|host`) o `flow_definition_version: 1` para
+router y paralelo. El binding de Flow v2 liga la plantilla y la cota de `:map`.
+Cada identidad lleva un `fingerprint` SHA-256 canónico y tiene un máximo de 65 536 bytes JSON. Se guarda en
 Record2 con `execution.kind = composition` (sin `request_id` ni `model_ref`). El productor de
-secuencias es Frame10 y el de Flow es Frame11. Las hojas conservan Frame3. El journal admite como máximo 8 MiB.
+secuencias es Frame10 y el de Flow es Frame11. Flow v2 añade el manifiesto de hasta 65 536 bytes
+en el Frame11. Las hojas conservan Frame3. El journal admite como máximo 8 MiB.
 
 *Jobs durables.* El host resuelve por ámbito y definición versionada un agente
 Frame3 o una tool ordinaria. La admisión y el primer aviso Oban comparten una
@@ -2313,7 +2322,7 @@ vuelta de la cola sin trabajo pendiente antes de verificar la plaza libre.
 - La pausa solo se publica tras el ACK y el DOWN de todos los workers. Una aprobación abre un drenaje común: no arranca ramas en cola y termina las ya admitidas.
   `flow_approval_drain_test.exs` comprueba el drenaje con ambas ramas admitidas.
   Retiene una rama hasta observar la pausa o el fallo de la otra.
-- Los outcomes de Flow siguen el orden de la definición. Cada rama envía una confirmación de tamaño fijo etiquetada con el PID del Writer. Motivo: no copiar resultados grandes ni consumir mensajes ajenos del buzón del llamante.
+- Los outcomes de Flow siguen el orden de la definición o del manifiesto confirmado. Cada rama envía una confirmación de tamaño fijo etiquetada con el PID del Writer. Motivo: no copiar resultados grandes ni consumir mensajes ajenos del buzón del llamante.
 - `fail_fast` deja de admitir ramas tras el primer fatal confirmado y drena las admitidas. No deshace los efectos de las hermanas. `:collect` puede terminar en `:succeeded` con ramas fallidas.
 - Un rechazo de admisión del modelo por uso, plazo de paso o cuota, o el agotamiento de pasos, puede cerrar un paso adjunto por `node_fail`. El CAS certifica la posición inicial o el consumo del lote o reintento anterior, los efectos confirmados y los controles de la rama. Un fatal de tool, salida agotada o retención tiene su propio certificado. Un intento de modelo abierto o un efecto incierto exige recuperación explícita.
 - Un workflow completado con scope v2 calcula sus totales sumando las vistas por operación del ancestro raíz. En otro estado, la proyección parcial es conservadora.
@@ -2761,6 +2770,45 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Barreras de ACK en ETS y PostgreSQL inline y segmentado.
   Fallos de latido, reconexión del chat y peticiones stdio junto a una
   llamada pendiente.
+
+### 2026-11-26 — Flow con manifiesto de elementos (ola 24)
+
+- **Problema.** Flow fija todas las ramas en la definición y les pasa la misma
+  entrada. Un lote de documentos variable requiere una definición por lote,
+  aunque todos los elementos ejecuten el mismo agente.
+- **Decisión.** `Flow.new(kind: :map, template: step, max_items: n, ...)` usa
+  un descriptor de rama de Composition sin mapper. Sus referencias versionadas
+  ligan el agente, la política, el modelo y la salida. `Flow.run/3` recibe
+  `[%{id: id, input: json}]` en orden de ejecución. También acepta las claves
+  JSON equivalentes. Los IDs son cadenas UTF-8 únicas de 1 a 512 bytes.
+  `max_items` acepta 1..32 y vale 32 por defecto. Se admite un lote vacío.
+  Una lista inválida devuelve `{:invalid_flow_manifest, cause}`. Rebasar el
+  conteo devuelve `{:flow_manifest_limit, n}`. El manifiesto entero tiene
+  un tope de 65 536 bytes JSON, con el error `{:flow_manifest_bytes_limit, n}`.
+  Los elementos con entrada de texto se pasan tal cual. Los demás se pasan
+  como texto JSON canónico. `:step_options` usa el ID de la plantilla y se
+  aplica a todos los elementos. El modo `:collect` es el predeterminado.
+  El merge opcional recibe los outcomes por ID de elemento y en el orden del
+  manifiesto. Sin merge, `Result.output` es esa lista. `Result.steps` sigue
+  el mismo orden y muestra el prompt de las ramas ya admitidas.
+- **Alternativas.** Un callback que descompone la entrada introduciría otra
+  fase de host con recuperación incierta. El host entrega la lista explícita.
+  El CAS de creación la confirma junto con la identidad de la plantilla y el
+  orden de admisión, antes de reclamar y despachar. En adelante se lee del
+  frame. La entrada raíz del frame es `nil`. Cada rama coteja su índice, ID,
+  prompt y referencias con el manifiesto y la plantilla. Se reutilizan el
+  scheduler, el veto y la cancelación de Flow. Cada elemento usa su ID en la
+  ruta de cassette v4. `retry_effect` reenvía una petición de su propia hoja
+  con aceptación explícita del riesgo. Las ramas confirmadas se conservan.
+- **Impacto y migración.** La definición portable v2 identifica `kind: "map"`
+  y añade la plantilla y el tope al fingerprint. Frame11 con binding v1
+  conserva su gramática. Frame11 con binding v2 incluye el manifiesto. Actualizar
+  los lectores antes de escribir esta variante en un Store compartido.
+- **Evidencia.** `flow_manifest_test.exs` cubre la pérdida del ACK de creación,
+  el enlace de entrada y orden, los límites, el veto y las rutas de cassette.
+  `workflow_model_recovery_test.exs` mata al dueño en ETS y PostgreSQL 17.4
+  privado inline y segmentado. Comprueba el reintento por hoja y la cancelación.
+  `published_continuation_restore_test.exs` restaura Frame11 previo.
 
 ### 2026-11-26 — Correcciones de QA de la ola 22
 

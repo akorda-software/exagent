@@ -105,6 +105,13 @@ defmodule ExAgent.RunError do
   Job can release a certified refusal before its first intent and return a
   ready or expired reference in `partial.continuation`.
 
+  A map Flow refuses invalid manifests before opening a continuation.
+  `{:invalid_flow_manifest, :invalid_list}` expects a proper list.
+  `{:invalid_flow_manifest, {:invalid_item, index}}` and
+  `{:invalid_flow_manifest, {:duplicate_id, index}}` point to a zero-based item.
+  `{:flow_manifest_limit, limit}` reports the configured item limit.
+  `{:flow_manifest_bytes_limit, limit}` reports the JSON byte limit.
+
   A workspace backend which cannot acknowledge a write returns
   `{:tool_execution_failed, name, :result_unconfirmed}`. Its tool return has
   status `:unknown`. Reconcile the effect before resuming a durable run.

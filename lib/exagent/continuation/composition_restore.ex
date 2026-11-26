@@ -1,6 +1,7 @@
 defmodule ExAgent.Continuation.CompositionRestore do
   @moduledoc false
   alias ExAgent.Continuation.{Authority, Record, Writer}
+  alias ExAgent.Coordination.Flow
 
   def flow_preflight(definition, reference, config, opts) do
     with :ok <- public_reference(reference),
@@ -84,7 +85,7 @@ defmodule ExAgent.Continuation.CompositionRestore do
 
     with :ok <- logical_time(record, :structural_tree, root_options: opts[:root_options]) do
       Enum.reduce_while(active, :ok, fn id, :ok ->
-        leaf = Map.get(opts[:step_options] || %{}, id, [])
+        leaf = Flow.branch_options(root["binding"], id, opts)
 
         case logical_time(record, :structural_tree, leaf) do
           :ok -> {:cont, :ok}

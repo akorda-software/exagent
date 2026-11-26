@@ -281,7 +281,7 @@ defmodule ExAgent.Continuation.Transition do
       not Record.exact?(e, fields) or not Record.execution?(execution) or
         not HandoffJournal.initial?(e["progress"]["runtime"]) or
         (e["progress"]["runtime"]["frame_version"] in [10, 11] and
-           (terminal? or e["progress"]["runtime"]["cursor"] != "empty" or
+           (terminal? or not initial_structural_cursor?(e["progress"]["runtime"]) or
               e["progress"]["runtime"]["frontier"] != %{
                 "epoch" => 0,
                 "state" => "open",
@@ -300,6 +300,17 @@ defmodule ExAgent.Continuation.Transition do
   end
 
   defp initial_execution(_, _, _), do: {:error, :invalid_execution}
+
+  defp initial_structural_cursor?(
+         %{"frame_version" => 11, "binding" => %{"kind" => "map"}} = root
+       ) do
+    # Map creation certifies its execution order and inputs in the first CAS.
+    root["cursor"] == "running" and root["flow"]["phase"] == "running" and
+      root["children"] == %{} and root["tool_batches"] == %{} and
+      root["output_resolutions"] == %{}
+  end
+
+  defp initial_structural_cursor?(root), do: root["cursor"] == "empty"
 
   defp aborted_execution?(execution) do
     case execution["progress"] do

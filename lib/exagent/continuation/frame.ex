@@ -19,6 +19,7 @@ defmodule ExAgent.Continuation.Frame do
   }
 
   alias ExAgent.Coordination.WorkflowBinding
+  alias ExAgent.Coordination.Flow.Manifest
   alias ExAgent.Server.Snapshot
   alias ExAgent.Tool.JSON
 
@@ -112,17 +113,7 @@ defmodule ExAgent.Continuation.Frame do
          },
          frame =
            (if Map.has_key?(binding, "flow_definition_version") do
-              frame
-              |> Map.put("frame_version", 11)
-              |> Map.put("kind", "flow")
-              |> Map.put("flow", %{
-                "phase" => "idle",
-                "selected" => [],
-                "failures" => %{},
-                "host_error" => nil,
-                "result" => nil,
-                "result_omitted" => nil
-              })
+              capture_flow(frame)
             else
               frame
             end),
@@ -130,6 +121,30 @@ defmodule ExAgent.Continuation.Frame do
       {:ok, frame}
     else
       _ -> {:error, :invalid_structural_root}
+    end
+  end
+
+  defp capture_flow(frame) do
+    flow = %{
+      "phase" => "idle",
+      "selected" => [],
+      "failures" => %{},
+      "host_error" => nil,
+      "result" => nil,
+      "result_omitted" => nil
+    }
+
+    frame = %{frame | "frame_version" => 11, "kind" => "flow"}
+
+    if frame["binding"]["kind"] == "map" do
+      manifest = frame["input"]
+      flow = %{flow | "phase" => "running", "selected" => Enum.map(manifest, & &1["id"])}
+
+      frame
+      |> Map.merge(%{"input" => nil, "cursor" => "running"})
+      |> Map.put("flow", Map.put(flow, "manifest", manifest))
+    else
+      Map.put(frame, "flow", flow)
     end
   end
 
@@ -150,8 +165,8 @@ defmodule ExAgent.Continuation.Frame do
            ),
          true <- frame["kind"] == "flow" and Record.text?(frame["run_id"]),
          :ok <- WorkflowBinding.validate_flow(frame["binding"]),
-         :ok <- durable_tree11(frame),
          true <- flow11?(frame),
+         :ok <- durable_tree11(frame),
          true <- frontier11?(frame),
          {:ok, normalized} <- JSON.normalize(frame),
          true <- normalized === frame,
@@ -292,15 +307,13 @@ defmodule ExAgent.Continuation.Frame do
 
   defp flow11?(root) do
     f = root["flow"]
-    ids = Enum.map(root["binding"]["steps"], & &1["id"])
     nodes = Enum.filter(root["children"], fn {_, n} -> n["link"]["kind"] == "step" end)
     selected = f["selected"]
+    mapped? = root["binding"]["kind"] == "map"
+    fields = ~w(phase selected failures host_error result result_omitted)
 
-    Record.exact?(f, ~w(phase selected failures host_error result result_omitted)) and
-      is_list(selected) and selected === Enum.filter(ids, &(&1 in selected)) and
-      length(selected) == MapSet.size(MapSet.new(selected)) and
-      (selected == [] or root["binding"]["kind"] != "router" or length(selected) == 1) and
-      (selected == [] or root["binding"]["kind"] != "parallel" or selected === ids) and
+    Record.exact?(f, if(mapped?, do: ["manifest" | fields], else: fields)) and
+      flow_selection11?(root) and
       length(nodes) == MapSet.size(MapSet.new(nodes, fn {_, n} -> n["link"]["step_id"] end)) and
       Enum.all?(nodes, fn {_, n} -> n["link"]["step_id"] in selected end) and
       Enum.all?(nodes, fn {_, n} ->
@@ -318,13 +331,13 @@ defmodule ExAgent.Continuation.Frame do
       (is_nil(f["host_error"]) or host_failure11?(root)) and
       case {f["phase"], root["cursor"]} do
         {phase, "empty"} when phase in ~w(idle selecting) ->
-          root["children"] == %{} and selected == [] and is_nil(f["result"])
+          not mapped? and root["children"] == %{} and selected == [] and is_nil(f["result"])
 
         {"running", "running"} ->
-          selected != [] and is_nil(f["result"])
+          (mapped? or selected != []) and is_nil(f["result"])
 
         {"merging", "running"} ->
-          selected != [] and terminal_branches11?(root) and is_nil(f["result"])
+          (mapped? or selected != []) and terminal_branches11?(root) and is_nil(f["result"])
 
         {"completed", "completed"} ->
           terminal_branches11?(root) and is_nil(f["result_omitted"]) and
@@ -338,6 +351,41 @@ defmodule ExAgent.Continuation.Frame do
         _ ->
           false
       end
+  end
+
+  defp flow_selection11?(%{"binding" => %{"kind" => "map", "max_items" => limit}} = root) do
+    flow = root["flow"]
+    manifest = flow["manifest"]
+
+    is_nil(root["input"]) and Manifest.valid?(manifest, limit) and
+      flow["selected"] === Enum.map(manifest, & &1["id"])
+  end
+
+  defp flow_selection11?(root) do
+    ids = Enum.map(root["binding"]["steps"], & &1["id"])
+    selected = root["flow"]["selected"]
+
+    is_list(selected) and selected === Enum.filter(ids, &(&1 in selected)) and
+      length(selected) == MapSet.size(MapSet.new(selected)) and
+      (selected == [] or root["binding"]["kind"] != "router" or length(selected) == 1) and
+      (selected == [] or root["binding"]["kind"] != "parallel" or selected === ids)
+  end
+
+  @doc false
+  def branch_descriptor11(%{"binding" => %{"kind" => "map", "template" => template}} = root, id) do
+    root["flow"]["manifest"]
+    |> Enum.with_index()
+    |> Enum.find_value(fn {item, index} ->
+      if item["id"] === id, do: {index, template, Manifest.prompt(item["input"])}
+    end)
+  end
+
+  def branch_descriptor11(root, id) do
+    root["binding"]["steps"]
+    |> Enum.with_index()
+    |> Enum.find_value(fn {step, index} ->
+      if step["id"] === id, do: {index, step, root["input"]}
+    end)
   end
 
   @doc false
@@ -430,18 +478,8 @@ defmodule ExAgent.Continuation.Frame do
   defp link10?(_id, %{"link" => %{"kind" => "step"} = link} = node, root) do
     with true <- Record.exact?(link, ~w(kind step_id index input)),
          true <- Record.counter?(link["index"]),
-         step when is_map(step) <- Enum.at(root["binding"]["steps"], link["index"]) do
-      previous =
-        Enum.find_value(root["children"], fn {_, n} ->
-          if n["link"]["kind"] == "step" and n["link"]["index"] === link["index"] - 1, do: n
-        end)
-
-      input =
-        if root["frame_version"] == 11 or link["index"] == 0,
-          do: root["input"],
-          else: previous["result"]
-
-      node["parent_run_id"] === root["run_id"] and link["step_id"] === step["id"] and
+         {step, input} <- linked_step_input(root, link) do
+      node["parent_run_id"] === root["run_id"] and
         (step["input_kind"] == "host" or link["input"] === input) and
         Enum.all?(~w(definition policy model_ref output_ref), &(node[&1] === step[&1]))
     else
@@ -462,6 +500,33 @@ defmodule ExAgent.Continuation.Frame do
   end
 
   defp link10?(_, _, _), do: false
+
+  defp linked_step_input(%{"frame_version" => 11} = root, %{"step_id" => id, "index" => index}) do
+    case branch_descriptor11(root, id) do
+      {^index, step, input} -> {step, input}
+      _ -> nil
+    end
+  end
+
+  defp linked_step_input(root, %{"step_id" => id, "index" => index}) do
+    case Enum.at(root["binding"]["steps"], index) do
+      %{"id" => ^id} = step ->
+        input =
+          if index == 0 do
+            root["input"]
+          else
+            Enum.find_value(root["children"], fn {_, node} ->
+              if node["link"]["kind"] == "step" and node["link"]["index"] === index - 1,
+                do: node
+            end)["result"]
+          end
+
+        {step, input}
+
+      _ ->
+        nil
+    end
+  end
 
   defp prefix10?(root) do
     steps =
@@ -720,6 +785,7 @@ defmodule ExAgent.Continuation.Frame do
     marker = root["flow"]["result_omitted"]
 
     Record.exact?(h, ~w(phase error)) and h["phase"] in ~w(selecting merging) and
+      (root["binding"]["kind"] != "map" or h["phase"] == "merging") and
       not is_nil(h["error"]) and ToolEvidence.error?(h["error"]) and
       h["error"]["omitted"] === marker and
       (is_nil(marker) or

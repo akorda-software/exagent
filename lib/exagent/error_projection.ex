@@ -17,6 +17,21 @@ defmodule ExAgent.ErrorProjection do
   def message({:rate_limiter_migration_required, 1}),
     do: "Apply PostgreSQL quota migration 1 on the limiter Repo's search path."
 
+  def message({:flow_manifest_limit, limit}) when is_integer(limit),
+    do: "Flow manifest exceeds the limit of #{limit} items."
+
+  def message({:flow_manifest_bytes_limit, limit}) when is_integer(limit),
+    do: "Flow manifest exceeds the limit of #{limit} JSON bytes."
+
+  def message({:invalid_flow_manifest, :invalid_list}),
+    do: "Flow manifest must be a proper list."
+
+  def message({:invalid_flow_manifest, {:invalid_item, index}}) when is_integer(index),
+    do: "Flow manifest item at index #{index} must have a valid ID and JSON input."
+
+  def message({:invalid_flow_manifest, {:duplicate_id, index}}) when is_integer(index),
+    do: "Flow manifest item at index #{index} repeats an earlier ID."
+
   def message(value), do: value |> reason() |> inspect()
 
   # Exportable diagnostics are stricter than the runtime/UI projection above:
