@@ -26,6 +26,7 @@ commands =
        ["run", "test/support/consolidation_probe.exs", "--json", Path.join(evidence, "c0.json")]},
       {"docs", "elixir", ["-pa", beam <> "/*/ebin", "test/support/documentation_probe.exs"]},
       {"cli_signal", "python3", ["test/support/cancellable_batch_signal_test.py"]},
+      {"package_match", "python3", ["-B", "test/support/package_match_test.py"]},
       {"supervised_approval", "mix", ["run", "examples/supervised_approval.exs"]},
       {"r3", "elixir",
        [

@@ -57,8 +57,11 @@ Fases, en orden: `whitespace`, `staged-whitespace`, `format` (sin escribir),
   tras volver de Mix. Una salida cero prematura falla con código 70.
 - **Particiones:** cada copia tiene proyecto, deps, build y temporales propios
   con las mismas fuentes, incluidos los cambios sin commit. `package-reference`
-  construye un TAR desde la primera copia y `package-match` lo compara byte a
-  byte con el del checkout. Sin `ERL_FLAGS`, reparte los schedulers entre VMs.
+  construye un TAR desde la primera copia. Si los bytes difieren,
+  `package-match` coteja los miembros, sus cabeceras y los metadatos Hex.
+  El orden de los miembros y el del inventario `files` pueden variar por
+  el sistema de archivos. Cada TAR conserva su propio checksum.
+  Sin `ERL_FLAGS`, la rutina reparte los schedulers entre VMs.
   En el host de 24 CPUs se usa `--partitions 9`. Las copias fallidas se
   conservan. La serie sigue siendo la referencia: también detecta
   interacciones por estado global entre archivos.
@@ -82,6 +85,8 @@ Cada ejecución deja su evidencia en `.exagent-local/checks/<timestamp>-<pid>/`:
   lanzador y del grupo de la VM.
 - **`package-match`:** su log enumera miembros añadidos, retirados o
   modificados (un archivo ignorado por Git en un directorio empaquetado cuenta).
+  También informa de cambios en metadatos, miembros duplicados o
+  checksums internos inválidos. El SHA-256 del TAR final queda en su recibo.
   `package-isolation.log` indica en `Evidence:` dónde quedaron sus proyectos.
 - **Consumidores:** `summary.term` separa runtime del diagnóstico estricto;
   `graph.term` contiene el grafo y `phase-graph.term` su diagnóstico. Los avisos

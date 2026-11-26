@@ -1,5 +1,6 @@
 defmodule ExAgent.Observability.ReqLLMMetricsTest do
   use ExUnit.Case, async: false
+  import ExAgent.Test.Synchronization, only: [await_message: 1]
   require Record
 
   Record.defrecordp(
@@ -36,7 +37,7 @@ defmodule ExAgent.Observability.ReqLLMMetricsTest do
     end
 
     def export(metrics, _resource, owner) do
-      send(owner, {:metrics, metrics})
+      send(owner, {:metrics, self(), metrics})
       :ok
     end
 
@@ -65,7 +66,6 @@ defmodule ExAgent.Observability.ReqLLMMetricsTest do
 
     {:ok, started} = Application.ensure_all_started(:opentelemetry_experimental)
     assert :opentelemetry_experimental in started
-    assert_receive {:reader, reader}
 
     on_exit(fn ->
       Integration.detach()
@@ -81,16 +81,25 @@ defmodule ExAgent.Observability.ReqLLMMetricsTest do
         else: Application.delete_env(:opentelemetry, :processors)
     end)
 
-    %{reader: reader}
+    %{reader: await_reader()}
+  end
+
+  defp await_reader do
+    await_message({:reader, reader})
+    # The exporter initializes before the reader registers with the SDK.
+    # A synchronous collection runs after that registration.
+    assert collect(reader) == []
+    reader
   end
 
   defp collect(reader) do
     :ok = :otel_metric_reader.call_collect(reader)
 
+    # The SDK skips the exporter when collection is empty.
     receive do
-      {:metrics, metrics} -> metrics
+      {:metrics, ^reader, metrics} -> metrics
     after
-      100 -> []
+      0 -> []
     end
   end
 
@@ -189,7 +198,7 @@ defmodule ExAgent.Observability.ReqLLMMetricsTest do
     :ok = Application.stop(:opentelemetry_experimental)
     assert :ok == Metrics.record_histogram(record, metrics: [models: ["fixture"]])
     {:ok, _} = Application.ensure_all_started(:opentelemetry_experimental)
-    assert_receive {:reader, new_reader}
+    new_reader = await_reader()
     Metrics.record_histogram(record, metrics: [models: ["fixture"]])
     assert [metric] = collect(new_reader)
     assert [p] = histogram(metric(metric, :data), :datapoints)

@@ -2,6 +2,7 @@ Code.require_file("../../../examples/otlp_transport/isolated_exporter.ex", __DIR
 
 defmodule ExAgent.Observability.IsolatedHTTPTransportTest do
   use ExUnit.Case, async: false
+  import ExAgent.Test.Synchronization, only: [await_message: 1]
   require Record
   @fields Record.extract(:span, from_lib: "opentelemetry/include/otel_span.hrl")
   @scope_keypos Enum.find_index(@fields, &(elem(&1, 0) == :instrumentation_scope)) + 2
@@ -60,7 +61,7 @@ defmodule ExAgent.Observability.IsolatedHTTPTransportTest do
     table = :ets.new(__MODULE__, [:duplicate_bag, :public, {:keypos, @scope_keypos}])
 
     for _ <- 1..2 do
-      assert_receive {:native_span, span}
+      await_message({:native_span, span})
       :ets.insert(table, span)
     end
 

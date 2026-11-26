@@ -116,6 +116,8 @@ Criterios para congelar la 3.0.0:
   ejecutan; hay escenarios con estado en varios dominios.
 - **Evolución verificable:** matriz offline y de proveedores reales, formatos
   persistidos versionados y documentación que separa lo probado de lo futuro.
+  Al particionar, el gate del paquete compara miembros, cabeceras y metadatos
+  de Hex aunque el sistema de archivos enumere las rutas en otro orden.
 
 ## 3. Mapa de módulos y estabilidad
 
@@ -834,6 +836,8 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 - `ExAgent.Observability.ReqLLM.attach/1` acepta `content`, `langfuse` y `metrics: [models: ≤32 labels]`. Dentro de un span Model de ExAgent solo añade atributos permitidos; no crea, cierra ni cambia el estado del span. Fuera de ese contexto delega en el OTelAdapter stock.
 - Otro bridge ReqLLM produce `{:error, :conflicting_req_llm_bridge}` en el attach y `{:observability_conflict, :req_llm_bridge}` antes del IO.
 - `prune_stale_spans/1` y el hijo `Maintenance` (`ttl_ms`, `interval_ms`) limpian el ETS del bridge.
+  Las pruebas observan el final de cada pasada de mantenimiento. Mantienen
+  abierto el socket buffered hasta confirmar la muerte del worker.
 
 **Invariantes y guards.**
 - Sobre obligatorio `{"arguments": obj}` con `additionalProperties: false`. Stock convierte los argumentos que no son un objeto en `{}`, y sin sobre una tool vacía se ejecutaría con datos perdidos.
@@ -2018,6 +2022,8 @@ exportación, la cola emite `:discard` con `:delivery_unconfirmed` y conserva
 la identidad en la ventana local de deduplicación.
 Un fallo intermedio puede dejar una reserva sin despacho completo.
 Una nueva oferta conserva esa reserva y evita repetir el envío.
+Las pruebas de Eval esperan la señal de resultado o entrega. Observan una
+vuelta de la cola sin trabajo pendiente antes de verificar la plaza libre.
 
 **Invariantes y guards.**
 - El uso del hijo se registra una sola vez, en el ledger de los ancestros. La tool delegada no devuelve uso. Motivo: evitar la doble suma.
@@ -2373,6 +2379,19 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-26 — Verificación particionada estable (ola 19)
+
+- **Problema.** El fixture ReqLLM podía vencer antes de la pasada de
+  mantenimiento. Eval usaba el plazo de recepción de 100 ms. Hex volcaba
+  el orden de lectura del directorio al TAR y al inventario de archivos.
+- **Decisión.** Sincronizar los fixtures por mensajes, monitores y estados
+  observados de GenServer. Mantener como oráculo los plazos de runtime
+  que se prueban. En el gate Hex, validar el checksum interno de cada
+  archivo al comparar sus miembros y su inventario sin orden.
+- **Evidencia.** Las sondas de demora fallan sobre los fixtures previos.
+  Dos builds Hex en tmpfs reproducen el falso negativo. Las regresiones
+  rechazan cambios de contenido, cabecera, metadatos y checksum.
 
 ### 2026-11-26 — Audio autorizado en traspasos (ola 19, punto 8)
 

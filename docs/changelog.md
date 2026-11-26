@@ -888,6 +888,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Persistence and host operation
 
+- Partitioned `bin/check` accepts Hex packages with reordered TAR entries
+  and file inventories. It still checks member contents and headers,
+  package metadata and archive checksums. Offline ReqLLM, OpenTelemetry
+  and Eval fixtures wait for the signals that govern request and worker
+  progress.
+
 - **Breaking** — C7 writes and operator run pages use Store SQL migration 4.
   Apply it after version 2 and rebuild the derived headers on existing
   inline or segmented tables. `mix exagent.install` generates the migration.

@@ -1,5 +1,6 @@
 defmodule ExAgent.EvalOnlineTest do
   use ExUnit.Case, async: true
+  import ExAgent.Test.Synchronization, only: [await_message: 1, await_state: 2]
 
   alias ExAgent.{CheckpointError, Eval, Event, Message, Permissions, RequestError, Server}
   alias ExAgent.{PubSub, Session, Store, Tool}
@@ -111,11 +112,12 @@ defmodule ExAgent.EvalOnlineTest do
         :sys.resume(pid)
       end
 
-    assert_receive {:result, %{label: "pass", grading: nil, id: first}}
-    assert_receive {:result, %{label: "pass", id: second}}
+    await_message({:result, %{label: "pass", grading: nil, id: first}})
+    await_message({:result, %{label: "pass", id: second}})
     refute first == second
     assert {:ok, :duplicate} = Online.offer(queue, {:run, hd(receipts)})
-    refute_receive {:result, _}
+    await_idle(queue)
+    refute_received {:result, _}
   end
 
   test "an active evaluation counts against capacity and does not hold the target", %{
@@ -134,14 +136,14 @@ defmodule ExAgent.EvalOnlineTest do
 
     {_, queue} = queue(scope, evaluator, capacity: 1)
     assert {:ok, :enqueued} = Online.offer(queue, {:run, run()})
-    assert_receive {:grading, grader}
+    await_message({:grading, grader})
 
     assert {:ok, %ExAgent.Result{status: :succeeded, output: "target-private-answer"}} =
              next = run()
 
     assert {:error, :full} = Online.offer(queue, {:run, next})
     send(grader, :finish_grading)
-    assert_receive {:result, %{label: "pass"}}
+    await_message({:result, %{label: "pass"}})
   end
 
   test "an occupied slot with a stale free entry is rejected and can still be reused", %{
@@ -169,9 +171,10 @@ defmodule ExAgent.EvalOnlineTest do
       :sys.resume(pid)
     end
 
-    assert_receive {:result, %{run_id: ^first_id}}
-    assert {:ok, :enqueued} = offer_until_idle(queue, next)
-    assert_receive {:result, %{run_id: ^next_id}}
+    await_message({:result, %{run_id: ^first_id}})
+    await_idle(queue)
+    assert {:ok, :enqueued} = Online.offer(queue, next)
+    await_message({:result, %{run_id: ^next_id}})
     assert {:ok, :duplicate} = Online.offer(queue, first)
   end
 
@@ -186,8 +189,8 @@ defmodule ExAgent.EvalOnlineTest do
     {_, two} = queue(scope, evaluator, version: "2")
     assert {:ok, :enqueued} = Online.offer(one, {:run, outcome})
     assert {:ok, :enqueued} = Online.offer(two, {:run, outcome})
-    assert_receive {:result, %{evaluator_version: "1", id: one_id}}
-    assert_receive {:result, %{evaluator_version: "2", id: two_id}}
+    await_message({:result, %{evaluator_version: "1", id: one_id}})
+    await_message({:result, %{evaluator_version: "2", id: two_id}})
     refute one_id == two_id
 
     owner = self()
@@ -201,7 +204,7 @@ defmodule ExAgent.EvalOnlineTest do
       )
 
     assert {:ok, :enqueued} = Online.offer(other, {:run, outcome})
-    assert_receive {:other, logs}
+    await_message({:other, logs})
     other_id = logs |> record() |> attributes() |> Map.fetch!("exagent.evaluation.id")
     refute other_id == %{"stringValue" => one_id}
   end
@@ -211,7 +214,7 @@ defmodule ExAgent.EvalOnlineTest do
     pid = start_supervised!({Online, scope: scope, evaluator: evaluator, sample_rate: 1.0})
 
     assert {:ok, :enqueued} = Online.offer(Online.handle(pid), {:run, run()})
-    assert_receive {:result, %{evaluator_version: "rubric-1"}}
+    await_message({:result, %{evaluator_version: "rubric-1"}})
 
     for version <- ["", 1, String.duplicate("v", 513), <<255>>] do
       assert_raise ArgumentError, ~r/version/, fn ->
@@ -258,9 +261,11 @@ defmodule ExAgent.EvalOnlineTest do
                }
              )
 
-    assert_receive {:result, %{score: nil, label: "skip", error: nil, grading: nil} = result}
-    assert_receive {:otel, logs}
-    refute_receive {:review, _, _, _}
+    await_message({:result, %{score: nil, label: "skip", error: nil, grading: nil} = result})
+
+    await_message({:otel, logs})
+    await_idle(queue)
+    refute_received {:review, _, _, _}
     refute inspect(result) =~ "private-"
     refute Jason.encode!(logs) =~ "private-"
   end
@@ -277,32 +282,35 @@ defmodule ExAgent.EvalOnlineTest do
                content: %{output: "allowed-answer", input: "allowed-task"}
              )
 
-    assert_receive {:review, _, parts, 64}
+    await_message({:review, _, parts, 64})
     assert %Part.User{content: prompt} = List.last(parts)
     assert prompt =~ "allowed-answer"
     assert prompt =~ "allowed-task"
     refute prompt =~ "target-private"
 
-    assert_receive {:result,
-                    %{
-                      score: 1.0,
-                      label: "pass",
-                      error: nil,
-                      grading: %{
-                        "input_tokens" => 9,
-                        "output_tokens" => nil,
-                        "input_coverage" => "complete",
-                        "output_coverage" => "unknown",
-                        "requests" => 1,
-                        "request_coverage" => "complete",
-                        "quality" => "normalized"
-                      }
-                    } = result}
+    await_message(
+      {:result,
+       %{
+         score: 1.0,
+         label: "pass",
+         error: nil,
+         grading: %{
+           "input_tokens" => 9,
+           "output_tokens" => nil,
+           "input_coverage" => "complete",
+           "output_coverage" => "unknown",
+           "requests" => 1,
+           "request_coverage" => "complete",
+           "quality" => "normalized"
+         }
+       } = result}
+    )
 
     assert target.request_count == 1
     refute inspect(result) =~ "reason-private"
     refute inspect(result) =~ "allowed-answer"
-    refute_receive {:review, _, _, _}
+    await_idle(queue)
+    refute_received {:review, _, _, _}
   end
 
   test "a down judge and invalid verdict are grading failures without another model request", %{
@@ -315,34 +323,38 @@ defmodule ExAgent.EvalOnlineTest do
       assert {:ok, :enqueued} =
                Online.offer(queue, {:run, outcome}, content: %{output: "approved"})
 
-      assert_receive {:review, _, _, _}
+      await_message({:review, _, _, _})
 
-      assert_receive {:result,
-                      %{score: nil, error: "evaluator_failed", grading: grading} = result}
+      await_message(
+        {:result, %{score: nil, error: "evaluator_failed", grading: grading} = result}
+      )
 
       assert grading["requests"] == 1
       assert target.status == :succeeded
       refute inspect(result) =~ "reviewer-private-diagnostic"
-      refute_receive {:review, _, _, _}
+      await_idle(queue)
+      refute_received {:review, _, _, _}
     end
   end
 
   test "a blocked judge times out with unknown usage and the slot is released", %{scope: scope} do
     {_, queue} = queue(scope, judge(:wait), capacity: 1, content: true, timeout_ms: 200)
     assert {:ok, :enqueued} = Online.offer(queue, {:run, run()}, content: %{output: "ok"})
-    assert_receive {:review, reviewer, _, _}
+    await_message({:review, reviewer, _, _})
     monitor = Process.monitor(reviewer)
 
-    assert_receive {:result,
-                    %{
-                      error: "timeout",
-                      grading: %{"requests" => nil, "request_coverage" => "unknown"}
-                    }},
-                   1_000
+    await_message(
+      {:result,
+       %{
+         error: "timeout",
+         grading: %{"requests" => nil, "request_coverage" => "unknown"}
+       }}
+    )
 
-    assert_receive {:DOWN, ^monitor, :process, ^reviewer, _}
-    assert {:ok, :enqueued} = offer_until_idle(queue, {:run, run()})
-    assert_receive {:result, %{label: "skip"}}
+    await_message({:DOWN, ^monitor, :process, ^reviewer, _})
+    await_idle(queue)
+    assert {:ok, :enqueued} = Online.offer(queue, {:run, run()})
+    await_message({:result, %{label: "skip"}})
   end
 
   test "exports a correlated OTLP log and safe tool identity from a real Server terminal", %{
@@ -357,7 +369,7 @@ defmodule ExAgent.EvalOnlineTest do
     assert {:ok, %ExAgent.Result{run_id: run_id, output: "target-private-answer"}} =
              Server.chat(server, "target-private-task")
 
-    assert_receive :target_effect
+    assert_received :target_effect
     assert {:ok, %{items: events}} = Server.events_since(server, nil)
     assert %Event{} = terminal = Enum.find(events, &(&1.type == :run_finished))
     evidence = Enum.filter(events, &(&1.type == :tool_call_finished))
@@ -381,23 +393,24 @@ defmodule ExAgent.EvalOnlineTest do
                trace_context: trace_context
              )
 
-    assert_receive {:result,
-                    %{
-                      projection_version: 1,
-                      id: evaluation_id,
-                      run_id: ^run_id,
-                      score: 1.0,
-                      tools: [%{"tool" => "lookup", "call_ref" => ^call_ref}]
-                    } = result}
+    await_message(
+      {:result,
+       %{
+         projection_version: 1,
+         id: evaluation_id,
+         run_id: ^run_id,
+         score: 1.0,
+         tools: [%{"tool" => "lookup", "call_ref" => ^call_ref}]
+       } = result}
+    )
 
-    assert_receive {:native_otlp_request, ^receiver, handler,
-                    %{method: :POST, path: "/v1/logs", body: body}},
-                   2_000
+    await_message(
+      {:native_otlp_request, ^receiver, handler, %{method: :POST, path: "/v1/logs", body: body}}
+    )
 
     Receiver.reply(handler, 200, "{}")
 
-    assert_receive {:delivery, %{id: ^evaluation_id, projection_version: 1, status: :dispatched}},
-                   2_000
+    await_message({:delivery, %{id: ^evaluation_id, projection_version: 1, status: :dispatched}})
 
     log = body |> Jason.decode!() |> record()
     assert log["eventName"] == "gen_ai.evaluation.result"
@@ -413,7 +426,8 @@ defmodule ExAgent.EvalOnlineTest do
     refute body =~ "provider-private-id"
     refute body =~ "target-private"
     refute inspect(result) =~ "target-private"
-    refute_receive :target_effect
+    await_idle(queue)
+    refute_received :target_effect
     refute_received {:discard, _}
   end
 
@@ -468,12 +482,12 @@ defmodule ExAgent.EvalOnlineTest do
       )
 
     assert {:ok, :enqueued} = Online.offer(queue, {:continuation, ref})
-    assert_receive {:result, %{label: "pass", tools_complete: false, tools: tools}}
+    await_message({:result, %{label: "pass", tools_complete: false, tools: tools}})
 
     assert Map.new(tools, &{&1["call_ref"], &1["status"]}) ==
              %{first.call_ref => "succeeded", second.call_ref => "denied"}
 
-    assert_receive {:otel, log}
+    await_message({:otel, log})
     encoded = Jason.encode!(log)
     assert encoded =~ first.call_ref and encoded =~ second.call_ref
     refute encoded =~ first.call_id
@@ -495,17 +509,15 @@ defmodule ExAgent.EvalOnlineTest do
 
     terminal = {:run, run()}
     assert {:ok, :enqueued} = Online.offer(queue, terminal)
-    assert_receive {:result, %{id: id, score: 1.0}}, 2_000
+    await_message({:result, %{id: id, score: 1.0}})
 
-    assert_receive {:native_otlp_request, ^receiver, handler, %{method: :POST, path: "/v1/logs"}},
-                   2_000
+    await_message({:native_otlp_request, ^receiver, handler, %{method: :POST, path: "/v1/logs"}})
 
     Receiver.reply(handler, 503, "{}")
 
-    assert_receive {:export_reply, {:error, {:collector_http_status, 503}}}, 2_000
+    await_message({:export_reply, {:error, {:collector_http_status, 503}}})
 
-    assert_receive {:delivery, %{id: ^id, status: :delivery_unconfirmed, projection_version: 1}},
-                   2_000
+    await_message({:delivery, %{id: ^id, status: :delivery_unconfirmed, projection_version: 1}})
 
     refute_received {:discard, _}
     assert {:ok, :duplicate} = Online.offer(queue, terminal)
@@ -527,12 +539,13 @@ defmodule ExAgent.EvalOnlineTest do
 
     terminal = {:run, run()}
     assert {:ok, :enqueued} = Online.offer(queue, terminal)
-    assert_receive {:result, %{id: id, score: 1.0}}
-    assert_receive {:exporting, exporter}
+    await_message({:result, %{id: id, score: 1.0}})
+    await_message({:exporting, exporter})
     monitor = Process.monitor(exporter)
-    assert_receive {:delivery, %{id: ^id, status: :delivery_unconfirmed}}, 2_000
-    assert_receive {:DOWN, ^monitor, :process, ^exporter, _}
+    await_message({:delivery, %{id: ^id, status: :delivery_unconfirmed}})
+    await_message({:DOWN, ^monitor, :process, ^exporter, _})
     assert {:ok, :duplicate} = Online.offer(queue, terminal)
+    await_idle(queue)
     refute_received {:discard, _}
     refute_received {:delivery, _}
   end
@@ -563,12 +576,13 @@ defmodule ExAgent.EvalOnlineTest do
       )
 
     assert {:ok, :enqueued} = Online.offer(queue, terminal)
-    assert_receive {:publishing, :result, publisher}
-    assert_receive {:publishing, :export, ^publisher}
-    assert_receive {:publishing, :delivery, ^publisher}
+    await_message({:publishing, :result, publisher})
     monitor = Process.monitor(publisher)
-    assert_receive {:DOWN, ^monitor, :process, ^publisher, :killed}, 2_000
-    assert {:ok, :enqueued} = offer_until_idle(queue, {:run, run()}, 400)
+    await_message({:publishing, :export, ^publisher})
+    await_message({:publishing, :delivery, ^publisher})
+    await_message({:DOWN, ^monitor, :process, ^publisher, :killed})
+    await_idle(queue)
+    assert {:ok, :enqueued} = Online.offer(queue, {:run, run()})
     refute_received {:publishing, :delivery, _}
     refute_received {:discard, _}
   end
@@ -612,7 +626,7 @@ defmodule ExAgent.EvalOnlineTest do
 
     assert {:result, result} = target() |> ExAgent.run_stream("private") |> Enum.at(-1)
     assert {:ok, :enqueued} = Online.offer(queue, {:run, {:ok, result}})
-    assert_receive {:result, %{run_id: id, label: "pass"}} when id == result.run_id
+    await_message({:result, %{run_id: id, label: "pass"}} when id == result.run_id)
     refute_received {:delivery, _}
   end
 
@@ -630,8 +644,9 @@ defmodule ExAgent.EvalOnlineTest do
     assert {:ok, %{run_id: id}} = reply = Session.chat(session, "worker", "private", [])
     assert {:ok, :enqueued} = Online.offer(queue, {:session, reply})
 
-    assert_receive {:result,
-                    %{run_id: ^id, source: "session", run_status: "succeeded", label: "pass"}}
+    await_message(
+      {:result, %{run_id: ^id, source: "session", run_status: "succeeded", label: "pass"}}
+    )
 
     assert {:error, :unconfirmed_terminal} =
              Online.offer(queue, {:session, {:error, :result_unconfirmed}})
@@ -663,7 +678,7 @@ defmodule ExAgent.EvalOnlineTest do
     assert {:ok, %{run_id: active}} =
              Server.send_message(server, "active", idempotency_key: Server.new_admission_key())
 
-    assert_receive :started
+    await_message(:started)
 
     assert {:ok, %{run_id: queued}} =
              Server.send_message(server, "queued", idempotency_key: Server.new_admission_key())
@@ -671,27 +686,27 @@ defmodule ExAgent.EvalOnlineTest do
     assert {:ok, %{run_id: unkeyed_run}} = Server.send_message(server, "unkeyed")
     :ok = GenServer.stop(server)
 
-    assert_receive {:exagent_event,
-                    %Event{type: :server_request_cancelled, run_id: ^active} = stopped}
+    assert_received {:exagent_event,
+                     %Event{type: :server_request_cancelled, run_id: ^active} = stopped}
 
-    assert_receive {:exagent_event,
-                    %Event{
-                      type: :server_request_cancelled,
-                      run_id: ^queued,
-                      payload: %{
-                        status: :cancelled_before_start,
-                        persistence: %{status: :confirmed}
-                      }
-                    } = cancelled}
+    assert_received {:exagent_event,
+                     %Event{
+                       type: :server_request_cancelled,
+                       run_id: ^queued,
+                       payload: %{
+                         status: :cancelled_before_start,
+                         persistence: %{status: :confirmed}
+                       }
+                     } = cancelled}
 
     # An unkeyed admission also reserves its run, so its confirmed
     # cancellation before start is a gradable terminal too.
-    assert_receive {:exagent_event,
-                    %Event{
-                      type: :server_request_cancelled,
-                      run_id: ^unkeyed_run,
-                      payload: %{status: :cancelled_before_start}
-                    } = unkeyed}
+    assert_received {:exagent_event,
+                     %Event{
+                       type: :server_request_cancelled,
+                       run_id: ^unkeyed_run,
+                       payload: %{status: :cancelled_before_start}
+                     } = unkeyed}
 
     for event <- [stopped, put_in(cancelled.payload.persistence.status, :unconfirmed)] do
       assert {:error, :unconfirmed_terminal} = Online.offer(queue, {:server, event})
@@ -702,13 +717,15 @@ defmodule ExAgent.EvalOnlineTest do
 
     assert {:ok, :enqueued} = Online.offer(queue, {:server, Event.strip_content(cancelled)})
 
-    assert_receive {:result,
-                    %{run_id: ^queued, run_status: "cancelled_before_start", label: "pass"}}
+    await_message(
+      {:result, %{run_id: ^queued, run_status: "cancelled_before_start", label: "pass"}}
+    )
 
     assert {:ok, :enqueued} = Online.offer(queue, {:server, Event.strip_content(unkeyed)})
 
-    assert_receive {:result,
-                    %{run_id: ^unkeyed_run, run_status: "cancelled_before_start", label: "pass"}}
+    await_message(
+      {:result, %{run_id: ^unkeyed_run, run_status: "cancelled_before_start", label: "pass"}}
+    )
 
     refute_received {:exagent_event, %Event{type: :run_started, run_id: ^queued}}
   end
@@ -752,8 +769,9 @@ defmodule ExAgent.EvalOnlineTest do
              Online.offer(queue, {:continuation, Map.put(ref, :namespace, scope)})
 
     assert {:ok, :enqueued} = Online.offer(queue, {:continuation, ref})
-    assert_receive {:discard, %{reason: :unconfirmed_terminal, projection_version: 1}}
-    refute_receive :target_effect, 20
+    await_message({:discard, %{reason: :unconfirmed_terminal, projection_version: 1}})
+    await_idle(queue)
+    refute_received :target_effect
 
     {:ok, %{record: record}} = Server.continuation(server, diagnostics: true)
     [{id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
@@ -772,7 +790,7 @@ defmodule ExAgent.EvalOnlineTest do
     assert {:ok, %{status: :succeeded, continuation: final_ref}} =
              Server.resume(server, permissions: permissions)
 
-    assert_receive :target_effect
+    assert_received :target_effect
     assert {:ok, %{reference: witness}} = Session.continuation(session, "worker")
 
     assert {:error, :unconfirmed_terminal} =
@@ -787,16 +805,19 @@ defmodule ExAgent.EvalOnlineTest do
 
     assert {:ok, :enqueued} = Online.offer(queue, {:session, reply, {:continuation, witness}})
 
-    assert_receive {:result,
-                    %{
-                      label: "pass",
-                      source: "session",
-                      tools_complete: false,
-                      tools: [%{"tool" => "lookup"}]
-                    }}
+    await_message(
+      {:result,
+       %{
+         label: "pass",
+         source: "session",
+         tools_complete: false,
+         tools: [%{"tool" => "lookup"}]
+       }}
+    )
 
     assert {:ok, :duplicate} = Online.offer(queue, {:continuation, final_ref})
-    refute_receive :target_effect
+    await_idle(queue)
+    refute_received :target_effect
   end
 
   defp target, do: ExAgent.new(model: %Test{label: "target-private-answer"})
@@ -851,18 +872,10 @@ defmodule ExAgent.EvalOnlineTest do
     }
   end
 
-  defp offer_until_idle(queue, terminal, attempts \\ 20)
-  defp offer_until_idle(_, _, 0), do: {:error, :full}
-
-  defp offer_until_idle(queue, terminal, attempts) do
-    case Online.offer(queue, terminal) do
-      {:error, :full} ->
-        Process.sleep(5)
-        offer_until_idle(queue, terminal, attempts - 1)
-
-      other ->
-        other
-    end
+  defp await_idle(%Online{owner: pid, table: table}) do
+    await_state(pid, fn %{active: active} ->
+      is_nil(active) and not match?({:work, _}, :ets.next(table, {:work, 0}))
+    end)
   end
 
   defp record(%{"resourceLogs" => [%{"scopeLogs" => [%{"logRecords" => [log]}]}]}), do: log
