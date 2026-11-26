@@ -32,7 +32,7 @@ defmodule ExAgent.Continuation.Writer do
                  lease_ms deadline_at active_time_limit_ms max_checkpoint_bytes
                  rehydrate_tools)a
   # Set by ExAgent.Server for the runs it owns; its `:continuation` option rejects them.
-  @runtime_keys ~w(on_writer on_snapshot_fence snapshot_fence request_id snapshot_base_usage
+  @runtime_keys ~w(on_writer on_snapshot_fence on_stale_lease snapshot_fence request_id snapshot_base_usage
                    snapshot_metadata snapshot_output_guarded snapshot_history_limit job_result attempt_id)a
 
   def config(nil), do: {:ok, nil}
@@ -97,6 +97,7 @@ defmodule ExAgent.Continuation.Writer do
   defp runtime_values?(config) do
     (is_nil(config[:on_writer]) or is_function(config[:on_writer], 1)) and
       (is_nil(config[:on_snapshot_fence]) or is_function(config[:on_snapshot_fence], 2)) and
+      (is_nil(config[:on_stale_lease]) or is_function(config[:on_stale_lease], 0)) and
       valid_fence?(config[:snapshot_fence]) and
       config[:job_result] in [nil, true] and
       (is_nil(config[:request_id]) or Record.text?(config[:request_id])) and
@@ -3210,6 +3211,13 @@ defmodule ExAgent.Continuation.Writer do
       max(div(s.config.lease_ms, 2), 1)
   end
 
+  defp retry_renewal(s) do
+    remaining = s.record["execution"]["lease_until"] - System.system_time(:millisecond)
+    delay = s.config.lease_ms |> div(8) |> max(10) |> min(250)
+
+    if remaining > 1, do: Process.send_after(self(), :renew_lease, min(delay, remaining - 1))
+  end
+
   defp renew_lease(
          %{
            record: %{"execution" => %{"state" => "claimed"}},
@@ -3235,6 +3243,12 @@ defmodule ExAgent.Continuation.Writer do
             schedule_renewal(s)
             s
 
+          {:error, reason} when reason in [:unavailable, :lease_not_extended] ->
+            # The adapter confirmed this renewal did not commit. The old
+            # horizon is still the only one that authorizes work.
+            retry_renewal(s)
+            s
+
           result ->
             reason =
               case result do
@@ -3243,6 +3257,10 @@ defmodule ExAgent.Continuation.Writer do
               end
 
             Lease.lose(lease, reason)
+
+            if reason == :stale_owner and s.config[:on_stale_lease],
+              do: s.config.on_stale_lease.()
+
             s
         end
     end

@@ -426,8 +426,12 @@ Stdio requests MCP `2025-06-18`, like default HTTP, and accepts a server that an
 `capabilities` object or a `serverInfo` with string `name` and `version` fails
 with `:invalid_initialize`. The client answers server `ping` requests during
 initialization and throughout the session. Other well-formed server requests
-over stdio receive JSON-RPC `-32601` with their original ID. Notifications
-remain one-way.
+over stdio receive JSON-RPC `-32601` with their original ID. Requests with
+non-object `params` receive `-32600`. That error preserves a string or integer
+ID and returns a null ID for unusable IDs, including fractional numbers.
+Notifications remain one-way.
+[MCP request grammar](https://modelcontextprotocol.io/specification/2025-06-18/basic/index#requests) ·
+[JSON-RPC error responses](https://www.jsonrpc.org/specification#response_object)
 
 Each transport accepts its own options plus the common ones (`:name`,
 `:transport`, `:timeout`, `:max_pending`, `:max_frame_bytes` and

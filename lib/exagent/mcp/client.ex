@@ -212,7 +212,9 @@ defmodule ExAgent.MCP.Client do
   `:mcp_protocol_binding_mismatch`.
 
   Stdio and default HTTP SSE answer well-formed server requests with either a
-  `ping` result or JSON-RPC `-32601` for unsupported methods.
+  `ping` result or JSON-RPC `-32601` for unsupported methods. A request whose
+  `params` is present and is not an object, or whose ID is invalid, receives
+  `-32600`. The error uses a null ID when the request ID is unusable.
 
   HTTP with `protocol_version: "2026-07-28"` checks that `server/discover`
   advertises that revision. A malformed catalogue of versions returns
@@ -1449,7 +1451,8 @@ defmodule ExAgent.MCP.Client do
 
   defp dispatch_lines([line | rest], state, acc, on_reply, send_error) do
     case Protocol.decode(line) do
-      {kind, id} when kind in [:ping, :unsupported_request] and is_nil(send_error) ->
+      {kind, id}
+      when kind in [:ping, :unsupported_request, :invalid_request] and is_nil(send_error) ->
         response = Protocol.server_request_response(kind, id)
 
         case send_data(state, [Jason.encode_to_iodata!(response), "\n"]) do

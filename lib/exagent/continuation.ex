@@ -437,6 +437,9 @@ defmodule ExAgent.Continuation do
   (required) and `:diagnostics`. Cancel can fence a ready, claimed or pending run.
   It can also close a recovered run with only model requests unconfirmed.
   Unconfirmed tools, callbacks and external deferrals keep the run `:uncertain`.
+  A live Server that observes the external cancellation publishes its
+  confirmed status and releases the owned worker. The queue waits while
+  effects still need reconciliation.
   Expire closes a ready or pending run whose deadline passed.
   A run that cancel or expire left `:uncertain` ends `:cancelled` or `:expired`
   once its uncertainty is resolved: it is never offered for resume again.

@@ -95,6 +95,13 @@ root turn queues, starts, pauses or ends. Each row shows its status and a
 `Server.abort_run/3`. The view uses the confirmed root event's status, so
 an uncertain cancellation is shown as needing reconciliation.
 
+Every connected view shows a blocked conversation, including after remount
+and when another tab started the turn. The chat disables sending and marks
+existing queued turns as waiting for recovery. After an interrupted claim,
+the blocked row keeps its **Cancel turn** control. An operator can also
+recover the claim once its stored lease expires.
+Use **Check recovery** to refresh the state after an operator action.
+
 The browser saves an encrypted reference for its latest cancellation in
 the current tab before dispatch. On reconnect the view checks retained
 events, the original receipt for a keyed queued turn, or a matching C7

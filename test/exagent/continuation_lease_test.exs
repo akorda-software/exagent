@@ -1,7 +1,18 @@
 defmodule ExAgent.ContinuationLeaseTest do
   use ExUnit.Case, async: false
 
-  alias ExAgent.{Continuation, RequestError, RunError, Store, TestRepo, Tool}
+  alias ExAgent.{
+    Continuation,
+    Event,
+    PubSub,
+    RequestError,
+    RunError,
+    Server,
+    Store,
+    TestRepo,
+    Tool
+  }
+
   alias ExAgent.Continuation.{Lease, Transition, Writer}
   alias ExAgent.Coordination.{Composition, Flow}
   alias ExAgent.Message.Part.ToolCall
@@ -21,6 +32,21 @@ defmodule ExAgent.ContinuationLeaseTest do
       {:ok, _} = Store.ETS.transition(table, key, revision, command)
       send(observer, :renewal_committed)
       {:error, :ack_lost}
+    end
+
+    def transition(
+          {table, {:failed_renewals, observer, mode, attempts}},
+          key,
+          revision,
+          %{"operation" => "renew_lease", "payload" => %{"lease_until" => horizon}} = command
+        ) do
+      reply =
+        if :atomics.add_get(attempts, 1, 1) == 1 or mode == :always,
+          do: {:error, :unavailable},
+          else: Store.ETS.transition(table, key, revision, command)
+
+      send(observer, {:renewal, horizon, reply})
+      reply
     end
 
     def transition(
@@ -137,6 +163,85 @@ defmodule ExAgent.ContinuationLeaseTest do
       expires = held.record["execution"]["lease_until"]
       wait_past(expires)
       assert {:ok, %{status: :uncertain}} = recover(c.store, held)
+      refute_received {:in_model, _}
+    end
+  end
+
+  for mode <- [:once, :always] do
+    @tag mode: mode
+    test "Server recovery when renewal is rejected #{mode}", c do
+      owner = self()
+      attempts = :atomics.new(1, [])
+      store = {FaultStore, {__MODULE__, {:failed_renewals, owner, c.mode, attempts}}}
+      :ok = PubSub.subscribe({PubSub.Local, []}, Event.agent_topic("run", "lease"))
+
+      route = fn messages, settings ->
+        if Enum.any?(
+             ExAgent.Message.parts(messages),
+             &match?(%ExAgent.Message.Part.User{content: "queued"}, &1)
+           ) do
+          "next"
+        else
+          holding_request(owner, "done").(messages, settings)
+        end
+      end
+
+      server =
+        start_supervised!(
+          {Server,
+           agent: ExAgent.new(model: %Test{script: [route, route]}),
+           agent_id: "run",
+           namespace: "lease",
+           store: store,
+           pubsub: :local,
+           continuation: Map.drop(c.config, [:id, :store])}
+        )
+
+      assert {:ok, %{run_id: run}} = Server.send_message(server, "interrupted")
+      assert_receive {:in_model, model}, @wait
+      assert {:ok, %{run_id: next}} = Server.send_message(server, "queued")
+
+      assert_receive {:renewal, horizon, {:error, :unavailable}}, @wait
+
+      case c.mode do
+        :once ->
+          assert_receive {:renewal, ^horizon, {:ok, %{lease_until: extended}}}, @wait
+          assert extended > horizon
+          send(model, :answer)
+          assert_receive {:exagent_event, %Event{type: :run_finished, run_id: ^run}}, @wait
+
+        :always ->
+          assert_receive {:renewal, ^horizon, {:error, :unavailable}}, @wait
+          wait_past(horizon)
+          send(model, :answer)
+
+          assert_receive {:exagent_event,
+                          %Event{
+                            type: :run_failed,
+                            run_id: ^run,
+                            payload: %{reason: "continuation_lease_expired"}
+                          }},
+                         @wait
+
+          assert {:ok, %{status: :blocked}} = Server.health(server)
+
+          assert {:ok,
+                  %{status: :executing, record: %{"execution" => %{"lease_until" => ^horizon}}}} =
+                   Server.continuation(server, diagnostics: true)
+
+          refute_received {:exagent_event, %Event{type: :run_started, run_id: ^next}}
+          assert :ok = Server.abort(server)
+
+          assert_receive {:exagent_event,
+                          %Event{
+                            type: :server_request_cancelled,
+                            run_id: ^run,
+                            payload: %{status: :cancelled, persistence: %{status: :confirmed}}
+                          }}
+      end
+
+      assert_receive {:exagent_event, %Event{type: :run_finished, run_id: ^next}}, @wait
+      assert {:ok, %{status: :idle}} = Server.health(server)
       refute_received {:in_model, _}
     end
   end
@@ -312,6 +417,35 @@ defmodule ExAgent.ContinuationLeaseTest do
 
     assert {:ok, ^claimed} = Store.load_record(c.store, :agent, "run")
     assert lease_rows(c.table) == 0
+  end
+
+  for backend <- [:inline, :segmented] do
+    @tag :postgres
+    @tag backend: backend
+    test "expired and stale leases leave the PostgreSQL connection usable (#{backend})", c do
+      assert {:ok, _} = Store.transition(c.store, :agent, "run", :absent, Fixture.create("run"))
+      horizon = System.system_time(:millisecond) + @lease
+
+      assert {:ok, %{record: claimed}} =
+               Store.transition(c.store, :agent, "run", 1, Fixture.claim(horizon))
+
+      renewal = Lease.command(claimed, @lease)
+      stale = update_in(renewal, ["payload", "fence"], &(&1 + 1))
+      assert {:error, :stale_owner} = Store.transition(c.store, :agent, "run", 2, stale)
+      wait_past(horizon)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:error, :lease_expired} =
+                   Store.transition(c.store, :agent, "run", 2, renewal)
+
+          assert {:error, :lease_expired} = Store.transition(c.store, :agent, "run", 2, stale)
+          assert {:ok, ^claimed} = Store.load_record(c.store, :agent, "run")
+        end)
+
+      refute log =~ "disconnect"
+      assert lease_rows(c.table) == 0
+    end
   end
 
   test "renewal changes only the lease, uses the earlier cap and compares the exact epoch and horizon" do

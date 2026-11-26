@@ -19,6 +19,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- MCP stdio answers recognizable server requests with invalid `params`
+  or an invalid ID with `-32600`. The response preserves a usable ID or uses null.
+  [Migration](guides/migration.md#handle-malformed-mcp-stdio-requests)
+
 - File reference construction names the invalid field. Pre-dispatch provider
   and capability errors identify the rejecting Fallback leaf and provider in
   `RequestError.details`.
@@ -671,6 +675,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Stateful runtime, events and workflows
 
+- If C7 finish commits before an active abort, the Server publishes the
+  finish and returns `{:error, :run_not_active}` to the abort caller.
+  The owner observes external cancellation and reconciliation, emits the
+  confirmed cancellation and allows the queue to advance. The cancellation
+  partial includes committed model admissions. A replacement owner shows a
+  blocked turn and accepts its original run ID for cancellation. A blocked
+  owner refuses fresh admissions until recovery.
+  [Migration](guides/migration.md#cancel-an-agent-turn-with-a-lost-model-response)
+
 - C7 closes an agent turn when cancellation leaves only unconfirmed model
   requests. The journal keeps their unknown cost. The Server removes the
   provisional turn, emits `payload.status: :cancelled` and drains the queue.
@@ -1058,6 +1071,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   CAS, optional Session callbacks and supported header cursors.
   [Store guide](guides/durability-and-approvals.md#test-a-custom-store)
 
+- The C7 writer retries lease renewals that are confirmed to have rolled
+  back while the stored lease is still valid. PostgreSQL rejects expired
+  or stale renewals without timing out the connection. A Server interrupted
+  by lease loss can close the turn with `abort/2` after the stored horizon.
+  [Migration](guides/migration.md#use-independent-continuation-deadlines)
+
 - The owner of an agent, Flow, Composition or durable Job claim renews its
   lease while running. `:lease_ms` is the recovery window. Run deadlines
   and expiry still apply. Lease loss reports `:continuation_lease_expired`
@@ -1297,6 +1316,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   fresh `EXAGENT_DEMO_DIR`: directories from the earlier demo are refused.
 
 ### Generated chat and evaluation
+
+- Generated chats show blocked conversations in every connected view,
+  disable new submissions and label queued turns as waiting for recovery.
+  [Migration](guides/migration.md#phoenix-chat-and-job-integrations)
 
 - `Server.turns/2` reads content-free metadata for the live turn and queue.
   Generated chats cancel individual turns by run ID and recover keyed queued

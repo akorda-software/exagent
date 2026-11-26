@@ -257,12 +257,19 @@ The generated Phoenix chat uses 30,000 ms. A model request can run longer
 while the writer keeps renewing. Use `:deadline_at` or the run's `:deadline`
 to set a wall-clock limit.
 
+The writer retries a renewal that the Store confirms did not commit, using
+the same epoch and last confirmed horizon. Retries stop when that horizon
+expires. An ambiguous acknowledgement stops renewal immediately.
 `:continuation_lease_expired` means the current claim lost its lease.
 `:continuation_lease_unconfirmed` means the writer could not confirm a
 renewal and stopped using its claim. Both give
 `hint: :recover_continuation_lease` on the `RunError`. Read the current
 `record["execution"]["lease_until"]` with `Continuation.get/3` and
 `diagnostics: true`. Recover after that time and reconcile any open effects.
+For an interrupted Server turn, an operator can use `Server.abort/2` after
+the stored horizon. A tool or other unconfirmed effect can still need
+reconciliation before the queue can advance.
+[Cancel and checkpoint](runtime-and-events.md#cancel-and-checkpoint)
 
 If a limit, deadline or provider quota refuses the first request of a claimed
 agent, inspect `RunError.reason` and `error.partial.continuation`. The record
@@ -736,7 +743,11 @@ with `ExAgent.Continuation.get/2` if the limit leaves the batch out of the parti
 When only model requests are unconfirmed, an authorized operator can
 close the run with `decide/4` and `:cancel`. This works on a claimed or
 recovered run. A Server's `abort_run/3` also closes that turn and advances
-the queue. Earlier accepted messages remain. The journal retains the
+the queue. If an operator closes a live Server claim with `decide/4`, the
+Server observes the closing receipt and publishes the confirmed outcome.
+After a cancellation left a Server blocked, an external `reconcile/5` that
+settles it releases the queue and publishes the settled cancellation.
+Earlier accepted messages remain. The journal retains the
 model intent with unknown cost while it describes the cancelled turn.
 A subsequent turn uses the ordinary C7 receipt retention below.
 

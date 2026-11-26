@@ -546,7 +546,15 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
 
   defp stop_in_model(module, definition, cfg) do
     owner = self()
+
+    cfg =
+      Map.put(cfg, :on_writer, fn writer ->
+        send(owner, {:workflow_writer, writer})
+        :ok
+      end)
+
     run = start(module, definition, cfg)
+    assert_receive {:workflow_writer, writer}, 5_000
     assert_receive {:inside_model, "B", worker, response}, 5_000
     assert_received {:request, "A", 0}
     assert_received {:request, "B", 0}
@@ -562,8 +570,8 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
     assert %{run_id: run_id} = opening
     assert step_node(before, "A")["status"] == "completed"
     assert step_node(before, "B")["frame"]["run_id"] == run_id
-    kill(run, [worker])
-    # The live owner may renew its claim lease before the kill; nothing else may change.
+    # The writer can finish a renewal it already submitted after the run dies.
+    kill(run, [worker, writer])
     stopped = info(cfg)
     assert without_lease(before) === without_lease(stopped)
 
@@ -605,12 +613,26 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
   end
 
   defp recover(cfg, stopped) do
-    wait_until(stopped.record["execution"]["lease_until"])
-    # A renewal sent just before the kill can still land after `stopped` was read.
-    wait_until(info(cfg).record["execution"]["lease_until"])
+    lease_until = stopped.record["execution"]["lease_until"]
+    opts = admin(stopped, "recover")
+    wait_until(lease_until)
 
-    assert {:ok, %{status: :uncertain, continuation: nil}} =
-             Continuation.recover(cfg.store, cfg.id, admin(stopped, "recover"))
+    result =
+      case Continuation.recover(cfg.store, cfg.id, opts) do
+        {:error, :invalid_transition} ->
+          # A renewal submitted before the writer died may have committed after our read.
+          current = info(cfg)
+          current_lease = current.record["execution"]["lease_until"]
+          assert without_lease(current) === without_lease(stopped)
+          assert current_lease > lease_until or current_lease > now()
+          wait_until(current_lease)
+          Continuation.recover(cfg.store, cfg.id, opts)
+
+        result ->
+          result
+      end
+
+    assert {:ok, %{status: :uncertain, continuation: nil}} = result
 
     assert %{status: :uncertain, effects: effects} = recovered = info(cfg)
 

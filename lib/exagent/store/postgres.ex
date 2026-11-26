@@ -599,13 +599,12 @@ defmodule ExAgent.Store.Postgres do
     with {:ok, physical} <- Record.key(key),
          {:ok, command} <- Transition.command(command) do
       physical = Storage.physical(physical)
-      remaining = command["payload"]["lease_until"] - System.system_time(:millisecond)
-      timeout = min(max(1, remaining), 5_000)
+      horizon = command["payload"]["lease_until"]
 
-      transaction(
-        repo,
-        fn ->
-          with :ok <- Leases.lock_root(repo, table, physical),
+      with {:ok, _} <- renewal_time_left(horizon) do
+        transaction(repo, fn ->
+          with {:ok, remaining} <- renewal_time_left(horizon),
+               :ok <- Leases.lock_root(repo, table, physical, min(remaining, 4_000)),
                {:ok, bytes} <- Leases.read(repo, table, physical),
                {:ok, lease} <- lease_projection(bytes, db, physical, key),
                {:ok, now} <- run_header_clock(repo, table),
@@ -613,9 +612,9 @@ defmodule ExAgent.Store.Postgres do
                :ok <- Leases.write(repo, table, physical, %{lease | "lease_until" => until_ms}) do
             {:ok, %{lease_until: until_ms}}
           end
-        end,
-        timeout
-      )
+        end)
+        |> renewal_result(horizon)
+      end
     end
   end
 
@@ -633,6 +632,31 @@ defmodule ExAgent.Store.Postgres do
       end)
     end
   end
+
+  defp renewal_time_left(horizon) do
+    case horizon - System.system_time(:millisecond) do
+      remaining when remaining > 0 -> {:ok, remaining}
+      _ -> {:error, :lease_expired}
+    end
+  end
+
+  # These SQL errors confirm rejection of the transaction. Connection failures
+  # can also lose the commit acknowledgement, so preserve those errors.
+  defp renewal_result(
+         {:error, %{__struct__: Postgrex.Error, postgres: %{code: code}}},
+         horizon
+       )
+       when code in [
+              :lock_not_available,
+              :query_canceled,
+              :deadlock_detected,
+              :serialization_failure
+            ] do
+    with {:ok, _} <- renewal_time_left(horizon), do: {:error, :unavailable}
+  end
+
+  defp renewal_result({:error, :not_found}, _horizon), do: {:error, :stale_owner}
+  defp renewal_result(result, _horizon), do: result
 
   defp lease_projection(nil, db, physical, key) do
     with {:ok, bytes} <- load_document(db, physical),
@@ -1028,7 +1052,7 @@ defmodule ExAgent.Store.Postgres do
     end
   end
 
-  defp transaction(repo, fun, timeout \\ 5_000) do
+  defp transaction(repo, fun) do
     repo.transaction(
       fn ->
         result =
@@ -1039,7 +1063,7 @@ defmodule ExAgent.Store.Postgres do
           {:error, reason} -> repo.rollback(reason)
         end
       end,
-      timeout: timeout
+      timeout: 5_000
     )
   end
 end

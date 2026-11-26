@@ -2258,6 +2258,7 @@ defmodule ExAgent.ContinuationServerTest do
                         payload: %{
                           status: :cancelled,
                           partial: %{
+                            request_count: 1,
                             cost_status: :unknown,
                             cost_cents: nil,
                             usage_status: :partial
@@ -2302,11 +2303,83 @@ defmodule ExAgent.ContinuationServerTest do
 
     if backend != :ets, do: @tag(:postgres)
 
+    test "a live Server publishes an externally cancelled claim (#{backend})", ctx do
+      namespace = Run.new_id("server-abort-external")
+      {store, durability} = abort_store(@backend, namespace, ctx.store)
+      assert_external_cancellation(store, namespace, durability, :model_reply)
+    end
+
+    for lease <- [:open, :expired] do
+      if backend != :ets, do: @tag(:postgres)
+
+      test "a replacement cancels the stored turn by ID with lease #{lease} (#{backend})",
+           ctx do
+        namespace = Run.new_id("server-abort-restored")
+        {store, durability} = abort_store(@backend, namespace, ctx.store)
+        assert_abort_restored_turn(store, namespace, durability, unquote(lease))
+      end
+    end
+
+    if backend != :ets, do: @tag(:postgres)
+
     test "abort during the initial effect preserves uncertainty and cleans the owned tool (#{backend})",
          ctx do
       namespace = Run.new_id("server-abort-effect")
       {store, durability} = abort_store(@backend, namespace, ctx.store)
       assert_abort_during_effect(store, namespace, durability)
+    end
+
+    if backend != :ets, do: @tag(:postgres)
+
+    test "a confirmed finish stays observable when abort arrives before its ACK (#{backend})",
+         ctx do
+      namespace = Run.new_id("server-abort-after-finish")
+      {store, durability} = abort_store(@backend, namespace, ctx.store)
+      id = "finished"
+      owner = self()
+      control = start_supervised!({Agent, fn -> %{owner: owner, block: "finish"} end})
+      :ok = PubSub.subscribe({PubSub.Local, []}, Event.agent_topic(id, namespace))
+
+      server =
+        start_supervised!(
+          {Server,
+           agent: ExAgent.new(model: %ExAgent.Models.Test{script: ["committed", "next"]}),
+           agent_id: id,
+           namespace: namespace,
+           pubsub: :local,
+           store: {DeferredCommitStore, {store, control}},
+           continuation: %{config() | durability: durability}}
+        )
+
+      assert {:ok, %{run_id: run}} = Server.send_message(server, "first")
+      assert_receive {:deferred_commit, "finish", finish, _}, 2_000
+      on_exit(fn -> if Process.alive?(finish), do: Process.exit(finish, :kill) end)
+      assert {:ok, %{run_id: next}} = Server.send_message(server, "second")
+      send(finish, :commit_without_ack)
+
+      assert_receive {:committed_without_ack, "finish",
+                      {:ok, %{receipt: %{"revision" => revision, "state" => "completed"}}}},
+                     2_000
+
+      assert {:error, :run_not_active} = Server.abort_run(server, run)
+      send(finish, :release_ack)
+
+      assert_receive {:exagent_event,
+                      %Event{
+                        type: :run_finished,
+                        run_id: ^run,
+                        payload: %{output: "committed", persistence: %{revision: ^revision}}
+                      }},
+                     2_000
+
+      assert_receive {:exagent_event, %Event{type: :run_finished, run_id: ^next}}, 2_000
+
+      assert {:ok, %{items: ["first", "committed", "second", "next"]}} =
+               Server.history_page(server, projection: :chat)
+
+      refute_received {:exagent_event, %Event{type: :server_request_cancelled, run_id: ^run}}
+      refute_received {:exagent_event, %Event{type: :run_failed, run_id: ^run}}
+      refute_received {:exagent_event, %Event{type: :run_finished, run_id: ^run}}
     end
 
     for order <- [:before, :after] do
@@ -2318,6 +2391,188 @@ defmodule ExAgent.ContinuationServerTest do
         assert_abort_model_outcome(store, namespace, durability, unquote(order))
       end
     end
+  end
+
+  test "a lost lease observes external cancellation while the model is still held", %{
+    store: store
+  } do
+    namespace = Run.new_id("server-abort-lost-lease")
+    assert_external_cancellation(store, namespace, :ephemeral, :lease_renewal)
+  end
+
+  defp assert_abort_restored_turn(store, namespace, durability, lease) do
+    id = "restored-cancellation"
+    observer = self()
+    request_id = "original-request"
+    key = Server.new_admission_key()
+    :ok = PubSub.subscribe({PubSub.Local, []}, Event.agent_topic(id, namespace))
+
+    model = %ExAgent.Models.Test{
+      script: [
+        "accepted",
+        fn messages, _ ->
+          if Enum.any?(
+               ExAgent.Message.parts(messages),
+               &match?(%Part.User{content: "interrupted"}, &1)
+             ) do
+            send(observer, :model_in_flight)
+            receive do: (:answer -> "lost result")
+          else
+            "successor"
+          end
+        end
+      ]
+    }
+
+    cfg = %{
+      config()
+      | durability: durability,
+        lease_ms: if(lease == :open, do: 10_000, else: 800)
+    }
+
+    opts = [
+      agent: ExAgent.new(model: model),
+      agent_id: id,
+      namespace: namespace,
+      store: store,
+      pubsub: :local,
+      continuation: cfg
+    ]
+
+    server = start_supervised!({Server, opts}, id: :first, restart: :temporary)
+    assert {:ok, %{messages: accepted}} = Server.chat(server, "previous")
+    turn_opts = [idempotency_key: key, request_id: request_id]
+    assert {:ok, %{run_id: run} = receipt} = Server.send_message(server, "interrupted", turn_opts)
+    assert_receive :model_in_flight, 2_000
+    monitor = Process.monitor(server)
+    writer = :sys.get_state(server).current.writer
+    writer_monitor = Process.monitor(writer)
+    Process.exit(server, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^server, :killed}, 2_000
+    assert_receive {:DOWN, ^writer_monitor, :process, ^writer, _}, 2_000
+
+    restored = start_supervised!({Server, opts}, id: :replacement)
+    assert {:ok, %{status: :blocked}} = Server.health(restored)
+
+    assert {:ok, [%{run_id: ^run, request_id: ^request_id, status: :blocked, admission_key: nil}]} =
+             Server.turns(restored)
+
+    assert {:ok, ^receipt} = Server.receipt(restored, key)
+    assert {:ok, ^receipt} = Server.send_message(restored, "interrupted", turn_opts)
+    new_key = Server.new_admission_key()
+
+    assert {:error, :continuation_pending} =
+             Server.send_message(restored, "new message", idempotency_key: new_key)
+
+    assert {:error, :not_found} = Server.receipt(restored, new_key)
+    assert {:ok, %{pending: 0}} = Server.health(restored)
+    assert {:error, :run_not_active} = Server.abort_run(restored, "another-run")
+
+    assert {:ok, %{status: :executing, record: %{"execution" => %{"lease_until" => horizon}}}} =
+             Server.continuation(restored, diagnostics: true)
+
+    if lease == :expired,
+      do: Process.sleep(max(0, horizon - System.system_time(:millisecond) + 20)),
+      else: assert(System.system_time(:millisecond) < horizon)
+
+    assert :ok = Server.abort_run(restored, run)
+
+    assert_receive {:exagent_event,
+                    %Event{
+                      type: :server_request_cancelled,
+                      run_id: ^run,
+                      request_id: ^request_id,
+                      payload: %{status: :cancelled, persistence: %{status: :confirmed}}
+                    }},
+                   2_000
+
+    assert {:error, :run_not_active} = Server.abort_run(restored, run)
+    assert {:ok, []} = Server.turns(restored)
+    assert {:ok, ^accepted} = Server.history(restored)
+    assert {:ok, %{output: "successor"}} = Server.chat(restored, "new message")
+    refute_received :model_in_flight
+    refute_received {:exagent_event, %Event{type: :server_request_cancelled, run_id: ^run}}
+    refute_received {:exagent_event, %Event{type: :server_request_queued, run_id: ^run}}
+  end
+
+  defp assert_external_cancellation(store, namespace, durability, observation) do
+    id = "external-cancellation"
+    owner = self()
+    request = "operator-cancelled"
+    :ok = PubSub.subscribe({PubSub.Local, []}, Event.agent_topic(id, namespace))
+
+    model = %ExAgent.Models.Test{
+      script: [
+        fn messages, _ ->
+          if Enum.any?(ExAgent.Message.parts(messages), &match?(%Part.User{content: "first"}, &1)) do
+            send(owner, {:model_in_flight, self()})
+            receive do: (:release_model -> "discarded")
+          else
+            "next"
+          end
+        end
+      ]
+    }
+
+    cfg = %{config() | durability: durability}
+    cfg = if observation == :lease_renewal, do: %{cfg | lease_ms: 1_200}, else: cfg
+
+    server =
+      start_supervised!(
+        {Server,
+         agent: ExAgent.new(model: model),
+         agent_id: id,
+         namespace: namespace,
+         store: store,
+         pubsub: :local,
+         continuation: cfg}
+      )
+
+    assert {:ok, %{run_id: run}} = Server.send_message(server, "first", request_id: request)
+    assert_receive {:model_in_flight, worker}, 2_000
+    monitor = Process.monitor(worker)
+    assert {:ok, %{run_id: next}} = Server.send_message(server, "second")
+
+    assert {:ok, %{status: :executing, revision: revision, record_id: lifetime}} =
+             Server.continuation(server)
+
+    scoped = Store.scoped(store, namespace)
+
+    opts = [
+      record_id: lifetime,
+      revision: revision,
+      actor: :host,
+      authorize: fn :host, :cancel, _ -> {:ok, "operator"} end,
+      operation_id: "cancel-live"
+    ]
+
+    assert {:ok, %{status: :cancelled, revision: cancelled_revision}} =
+             Continuation.decide(scoped, id, :cancel, opts)
+
+    if observation == :model_reply, do: send(worker, :release_model)
+
+    assert_receive {:exagent_event,
+                    %Event{
+                      type: :server_request_cancelled,
+                      run_id: ^run,
+                      request_id: ^request,
+                      payload: %{
+                        status: :cancelled,
+                        partial: %{request_count: 1, cost_status: :unknown},
+                        persistence: %{status: :confirmed, revision: ^cancelled_revision}
+                      }
+                    } = cancelled},
+                   2_000
+
+    assert_receive {:DOWN, ^monitor, :process, ^worker, _}, 2_000
+    assert_receive {:exagent_event, %Event{type: :run_started, run_id: ^next} = started}, 2_000
+    assert cancelled.seq < started.seq
+    assert_receive {:exagent_event, %Event{type: :run_finished, run_id: ^next}}, 2_000
+    assert {:ok, %{status: :idle}} = Server.health(server)
+    assert {:ok, %{items: ["second", "next"]}} = Server.history_page(server, projection: :chat)
+    refute_received {:exagent_event, %Event{type: :run_failed, run_id: ^run}}
+    refute_received {:exagent_event, %Event{type: :run_finished, run_id: ^run}}
+    refute_received {:exagent_event, %Event{type: :server_request_cancelled, run_id: ^run}}
   end
 
   defp assert_abort_model_outcome(store, namespace, durability, order) do
@@ -2533,6 +2788,7 @@ defmodule ExAgent.ContinuationServerTest do
     assert_receive {:effect_in_flight, effect}, 1_000
     monitor = Process.monitor(effect)
     assert {:ok, %{current: %{run_id: run}}} = ExAgent.Runtime.info(server)
+    assert {:ok, %{run_id: next}} = Server.send_message(server, "queued")
     assert :ok = Server.abort_run(server, run)
 
     assert {:error, %ExAgent.RunError{reason: :cancelled, partial: %{run_id: ^run}}} =
@@ -2540,7 +2796,7 @@ defmodule ExAgent.ContinuationServerTest do
 
     assert_receive {:DOWN, ^monitor, :process, ^effect, _}, 1_000
 
-    assert {:ok, %{status: :uncertain, record: record}} =
+    assert {:ok, %{status: :uncertain, effects: effects, record: record}} =
              Server.continuation(server, diagnostics: true)
 
     assert_receive {:exagent_event,
@@ -2582,7 +2838,44 @@ defmodule ExAgent.ContinuationServerTest do
     assert Enum.any?(record["execution"]["effects"], fn {_, e} -> e["state"] == "running" end)
     assert {:error, :continuation_pending} = Server.reset(server)
     assert read_ok!(Server.health(server)).status == :blocked
-    refute_receive {:model, 1}
+    refute_received {:exagent_event, %Event{type: :run_started, run_id: ^next}}
+
+    [%{kind: :tool, effect_id: uncertain}] = Enum.filter(effects, &(&1.state == :uncertain))
+    scoped = Store.scoped(store, namespace)
+
+    opts = [
+      record_id: record["record_id"],
+      revision: record["revision"],
+      actor: :host,
+      authorize: fn :host, operation, _ when operation in [:cancel, :reconcile] ->
+        {:ok, "operator"}
+      end,
+      operation_id: "reconcile-tool"
+    ]
+
+    assert {:error, :invalid_transition} =
+             Continuation.decide(scoped, "abort-effect", :cancel, opts)
+
+    assert {:ok, %{status: :cancelled, revision: settled}} =
+             Continuation.reconcile(
+               scoped,
+               "abort-effect",
+               uncertain,
+               %{"status" => "succeeded", "data" => "verified"},
+               opts
+             )
+
+    assert_receive {:exagent_event,
+                    %Event{
+                      type: :server_request_cancelled,
+                      run_id: ^run,
+                      payload: %{status: :cancelled, persistence: %{revision: ^settled}}
+                    } = event},
+                   2_000
+
+    assert_receive {:exagent_event, %Event{type: :run_started, run_id: ^next} = started}, 2_000
+    assert event.seq < started.seq
+    refute_received {:exagent_event, %Event{type: :server_request_cancelled, run_id: ^run}}
     GenServer.stop(server)
   end
 

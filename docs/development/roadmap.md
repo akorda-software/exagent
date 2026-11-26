@@ -20,6 +20,15 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   El doble con CAS anunciado falla al aceptar una revisión obsoleta y dos
   candidatos concurrentes. C7 se cualifica en los adaptadores integrados.
   [Guía](../guides/durability-and-approvals.md#test-a-custom-store)
+- **Correcciones de QA de la ola 23.** El cancel y finish de C7 conservan
+  el desenlace confirmado. La reconciliación externa libera el turno, el
+  parcial cuenta las admisiones y el lease tolera rechazos transitorios
+  confirmados. Un dueño restaurado lista y cancela su turno por ID.
+  Las peticiones nuevas reciben el error de bloqueo antes de su admisión.
+  El chat muestra el bloqueo en cada vista y MCP stdio
+  responde a peticiones malformadas. Regresiones en ETS, PostgreSQL 17.4
+  inline y segmentado y chats auth y no-auth.
+  [Migración](../guides/migration.md#cancel-an-agent-turn-with-a-lost-model-response)
 
 - **Cancelación de modelo y reintento de Flow (ola 23, adopción 1 y 3).**
   Server cierra turnos con incertidumbre solo de modelo y conserva la

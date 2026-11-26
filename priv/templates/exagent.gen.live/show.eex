@@ -17,7 +17,7 @@ defmodule <%= @web %>.ChatLive.Show do
     scope = <%= if @auth, do: "socket.assigns.current_scope", else: ":local" %>
     row = Chat.get!(scope, id)
     {uncertain_id, admission_key} = restore_admission(params)
-    socket = socket |> assign(scope: scope, key: {row.owner_id, row.id}, server: nil, draft: "", draft_limit: 0, approvals: [], turns: [], cancellation: nil, cursor: nil, uncertain_id: uncertain_id, admission_key: admission_key, admission_ready?: false, prepared_admission: nil, before: nil, history_revision: nil, message_count: 0, emitter: nil, guarded?: true, busy?: false) |> stream(:messages, [])
+    socket = socket |> assign(scope: scope, key: {row.owner_id, row.id}, server: nil, draft: "", draft_limit: 0, approvals: [], turns: [], cancellation: nil, cursor: nil, uncertain_id: uncertain_id, admission_key: admission_key, admission_ready?: false, prepared_admission: nil, before: nil, history_revision: nil, message_count: 0, emitter: nil, guarded?: true, busy?: false, blocked: nil) |> stream(:messages, [])
     if connected?(socket) do
       case Conversations.call(Agents.Conversations, socket.assigns.key, fn pid ->
         with :ok <- Server.attach(pid, self(), delivery: :demand), do: {:ok, pid}
@@ -88,7 +88,7 @@ defmodule <%= @web %>.ChatLive.Show do
     case Server.history_page(socket.assigns.server, [projection: :chat, include_draft: mode != :older] ++ opts) do
       {:ok, page} when mode == :older -> {:ok, apply_page(socket, page, :older)}
       {:ok, page} ->
-        with {:ok, socket} <- read_pending(socket),
+        with {:ok, socket} <- read_pending(socket, page.status),
              {:ok, socket} <- read_turns(socket),
              do: {:ok, apply_page(socket, page, mode)}
       {:error, :cursor_expired} -> read_history(socket, :reload)
@@ -109,8 +109,20 @@ defmodule <%= @web %>.ChatLive.Show do
     end
     assign(socket, history_revision: page.revision, message_count: page.total,
       emitter: page.emitter_id, guarded?: page.output_guarded?, busy?: page.status == :running,
+      blocked: blocked_reason(socket.assigns.server, page.status),
       cursor: page.event_cursor, draft: page.draft || "", draft_limit: page.draft_limit)
   end
+
+  defp blocked_reason(server, :blocked) do
+    with {:ok, %{persistence: %{status: :confirmed}}} <- Server.health(server),
+         {:ok, %{status: status}} <- Server.continuation(server) do
+      if status in [:claimed, :executing], do: :lease, else: :recovery
+    else
+      {:ok, %{persistence: %{status: :unconfirmed}}} -> :checkpoint
+      _ -> :recovery
+    end
+  end
+  defp blocked_reason(_, _), do: nil
 
   defp rows(page) do
     for {item, i} <- Enum.with_index(page.items, page.start), item != nil do
@@ -135,9 +147,10 @@ defmodule <%= @web %>.ChatLive.Show do
     end
   end
 
-  defp read_pending(socket) do
+  defp read_pending(socket, status \\ nil) do
     case Server.pending(socket.assigns.server) do
       {:ok, items} -> {:ok, assign(socket, :approvals, Enum.filter(items, &is_struct(&1, ExAgent.Continuation.ApprovalRequest)))}
+      {:error, :unavailable} when status == :blocked -> {:ok, assign(socket, :approvals, [])}
       {:error, :unavailable} = error -> error
       {:error, _} -> {:ok, assign(socket, :approvals, [])}
     end
@@ -353,10 +366,16 @@ defmodule <%= @web %>.ChatLive.Show do
     end
   end
 
-  defp turn_status(:queued), do: "Queued"
-  defp turn_status(:running), do: "Running"
-  defp turn_status(:paused), do: "Awaiting review or resume"
-  defp turn_status(:cancellation_unconfirmed), do: "Cancellation unconfirmed"
+  defp turn_status(:queued, nil), do: "Queued"
+  defp turn_status(:queued, _), do: "Waiting for recovery"
+  defp turn_status(:running, _), do: "Running"
+  defp turn_status(:paused, _), do: "Awaiting review or resume"
+  defp turn_status(:blocked, _), do: "Blocked"
+  defp turn_status(:cancellation_unconfirmed, _), do: "Cancellation unconfirmed"
+
+  defp blocked_message(:checkpoint), do: "An operator can confirm the pending checkpoint."
+  defp blocked_message(:lease), do: "Cancel the interrupted turn or ask an operator to recover it after its lease expires."
+  defp blocked_message(:recovery), do: "An operator needs to resolve the continuation."
 
   defp show_admission(socket, :cancelled_before_start),
     do: put_flash(socket, :info, "Message cancelled before it started.")
@@ -369,6 +388,7 @@ defmodule <%= @web %>.ChatLive.Show do
   @impl true
   def handle_event("older", _, %{assigns: %{before: nil}} = socket), do: {:noreply, socket}
   def handle_event("older", _, socket), do: {:noreply, history(socket, :older)}
+  def handle_event("check-recovery", _, socket), do: {:noreply, history(socket, :latest)}
 
   def handle_event("restore-admission", params, socket) when map_size(params) == 0,
     do: {:noreply, assign(socket, :admission_ready?, true)}
@@ -381,17 +401,18 @@ defmodule <%= @web %>.ChatLive.Show do
     end
   end
 
-  def handle_event("prepare-admission", _, %{assigns: %{admission_ready?: true, emitter: emitter, uncertain_id: nil}} = socket)
+  def handle_event("prepare-admission", _, %{assigns: %{admission_ready?: true, emitter: emitter, uncertain_id: nil, blocked: nil}} = socket)
       when is_binary(emitter) do
     key = Server.new_admission_key()
     {:reply, %{admission: admission_params(key)}, assign(socket, :prepared_admission, key)}
   end
   def handle_event("prepare-admission", _, socket), do: {:reply, %{}, socket}
 
-  def handle_event("send", %{"prompt" => text} = params, %{assigns: %{admission_ready?: true, emitter: emitter, uncertain_id: nil, prepared_admission: key}} = socket)
+  def handle_event("send", %{"prompt" => text} = params, %{assigns: %{admission_ready?: true, emitter: emitter, uncertain_id: nil, prepared_admission: key, blocked: blocked}} = socket)
       when is_binary(emitter) and not is_nil(key) do
     case restore_admission(params) do
-      {id, ^key} -> {:noreply, send_prompt(socket, key, id, text)}
+      {id, ^key} when is_nil(blocked) -> {:noreply, send_prompt(socket, key, id, text)}
+      {_, ^key} -> {:noreply, settle_admission(socket, key)}
       _ -> {:noreply, socket}
     end
   end
@@ -492,10 +513,12 @@ defmodule <%= @web %>.ChatLive.Show do
       <div id="messages" phx-update="stream"><p :for={{id, row} <- @streams.messages} id={id} data-kind={row.kind}><strong :if={row.kind == :activity}>Activity · </strong>{row.text}</p></div>
       <p :if={@guarded? and @busy?} id="progress" role="status">Working…</p>
       <p id="draft">{if @draft == :omitted, do: "Draft exceeds the display limit", else: @draft}</p>
+      <p :if={@blocked} id="conversation-blocked" role="status">Conversation blocked. {blocked_message(@blocked)}</p>
+      <button :if={@blocked} type="button" phx-click="check-recovery">Check recovery</button>
       <ul :if={@turns != []} id="turns" aria-label="Current and queued turns">
         <li :for={turn <- @turns} id={"turn-" <> turn.run_id} data-status={turn.status}>
-          <span>{turn_status(turn.status)}</span>
-          <button type="button" phx-click="prepare-cancellation" phx-value-run_id={turn.run_id}>Cancel turn</button>
+          <span>{turn_status(turn.status, @blocked)}</span>
+          <button :if={turn.status != :blocked or @blocked == :lease} type="button" phx-click="prepare-cancellation" phx-value-run_id={turn.run_id}>Cancel turn</button>
         </li>
       </ul>
       <p :if={@cancellation} id="cancellation" role="status">
@@ -506,7 +529,7 @@ defmodule <%= @web %>.ChatLive.Show do
       <button :if={@uncertain_id} phx-click="check-admission">Check admission</button>
       <form id="prompt" method="post" phx-hook=".Admission" data-conversation={elem(@key, 1)}>
         <label>Message <input name="prompt" required /></label>
-        <button type="submit" disabled={!@admission_ready? or @uncertain_id != nil or @emitter == nil}>Send</button>
+        <button type="submit" disabled={!@admission_ready? or @uncertain_id != nil or @emitter == nil or @blocked != nil}>Send</button>
       </form>
       <script :type={Phoenix.LiveView.ColocatedHook} name=".Admission">
         const encode = ({unconfirmed, expires}) => JSON.stringify([unconfirmed, expires]);

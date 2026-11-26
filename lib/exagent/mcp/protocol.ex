@@ -12,6 +12,7 @@ defmodule ExAgent.MCP.Protocol do
              error :: map() | :invalid_jsonrpc | :duplicate_json_key}
           | {:ping, integer() | String.t()}
           | {:unsupported_request, integer() | String.t()}
+          | {:invalid_request, integer() | String.t() | nil}
           | {:notification, method :: String.t(), params :: map()}
           | :ignore
 
@@ -100,6 +101,13 @@ defmodule ExAgent.MCP.Protocol do
       "error" => %{"code" => -32601, "message" => "Method not found"}
     }
 
+  def server_request_response(:invalid_request, id),
+    do: %{
+      "jsonrpc" => "2.0",
+      "id" => id,
+      "error" => %{"code" => -32600, "message" => "Invalid Request"}
+    }
+
   @doc """
   Decode one complete JSON-RPC line.
 
@@ -109,6 +117,8 @@ defmodule ExAgent.MCP.Protocol do
     * duplicate JSON keys in a response with a single valid ID → `{:error_response, id, :duplicate_json_key}`
     * a server ping request → `{:ping, id}`
     * another well-formed server request → `{:unsupported_request, id}`
+    * a server request with non-object `params` or an invalid ID →
+      `{:invalid_request, id}`. The ID is `nil` when it is unusable in MCP.
     * a JSON-RPC 2.0 notification with a string method and no `id` →
       `{:notification, method, params}`, with an object for `params` (default `%{}`)
     * a message with `method` and either response member → `:ignore`
@@ -137,11 +147,18 @@ defmodule ExAgent.MCP.Protocol do
         :ignore
 
       %{"jsonrpc" => "2.0", "method" => method, "id" => id} when is_binary(method) ->
-        if (is_integer(id) or (is_binary(id) and String.valid?(id))) and
-             is_map(Map.get(message, "params", %{})) and String.valid?(method) do
-          if method == "ping", do: {:ping, id}, else: {:unsupported_request, id}
-        else
-          :ignore
+        cond do
+          not (is_integer(id) or (is_binary(id) and String.valid?(id))) ->
+            {:invalid_request, nil}
+
+          not is_map(Map.get(message, "params", %{})) or not String.valid?(method) ->
+            {:invalid_request, id}
+
+          method == "ping" ->
+            {:ping, id}
+
+          true ->
+            {:unsupported_request, id}
         end
 
       %{"id" => id, "result" => _, "error" => _} when id != nil ->

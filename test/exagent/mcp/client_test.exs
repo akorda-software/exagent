@@ -436,6 +436,7 @@ defmodule ExAgent.MCP.ClientTest do
       assert :sys.get_state(client).pending[id] == entry
       assert_received {:outbound, ^client, ^ref, ack}
       assert ack == %{"jsonrpc" => "2.0", "id" => id, "result" => %{}}
+      assert_received {:outbound, ^client, ^ref, %{"id" => ^id, "error" => %{"code" => -32600}}}
       refute_received {:outbound, ^client, ^ref, _}
       send_resp(ref, client, id, %{"content" => [%{"type" => "text", "text" => "receipt 42"}]})
       assert Task.await(task) == {:ok, "receipt 42"}
@@ -455,7 +456,8 @@ defmodule ExAgent.MCP.ClientTest do
           "params" => %{}
         },
         %{"jsonrpc" => "2.0", "method" => "sampling/createMessage"},
-        %{"jsonrpc" => "2.0", "method" => "roots/list", "id" => nil}
+        %{"jsonrpc" => "2.0", "method" => "roots/list", "id" => "bad-params", "params" => []},
+        %{"jsonrpc" => "2.0", "method" => "roots/list", "id" => 1.5}
       ]
 
       data = Enum.map(messages, &[Jason.encode!(&1), "\n"]) |> IO.iodata_to_binary()
@@ -471,6 +473,15 @@ defmodule ExAgent.MCP.ClientTest do
                  "id" => expected,
                  "error" => %{"code" => -32601, "message" => "Method not found"}
                }
+      end
+
+      for expected <- ["bad-params", nil] do
+        assert_received {:outbound, ^client, ^ref,
+                         %{
+                           "jsonrpc" => "2.0",
+                           "id" => ^expected,
+                           "error" => %{"code" => -32600, "message" => "Invalid Request"}
+                         }}
       end
 
       refute_received {:outbound, ^client, ^ref, _}

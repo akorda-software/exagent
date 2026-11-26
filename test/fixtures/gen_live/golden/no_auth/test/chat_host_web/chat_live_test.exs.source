@@ -475,6 +475,165 @@ defmodule ChatHostWeb.ChatLiveTest do
     Conversations.stop(Agents.Conversations, key)
   end
 
+  test "all views stop sending while a cancelled tool needs reconciliation", %{
+    conn: conn,
+    scope: scope
+  } do
+    alias ExAgent.{Continuation, Tool}
+    alias ExAgent.Message.Part.ToolCall
+    parent = self()
+
+    tool =
+      Tool.new(
+        name: "held_effect",
+        parameters_json_schema: %{"type" => "object"},
+        call: fn _, _ ->
+          send(parent, :effect_admitted)
+
+          receive do
+            :release -> {:ok, "done"}
+          end
+        end
+      )
+
+    call = %ToolCall{tool_name: "held_effect", tool_call_id: "held", args: %{}}
+    model = %Test{script: [{:tool_calls, [call]}, "After reconciliation"]}
+    Application.put_env(:chat_host, :chat_model, model)
+    use_test_agent(ExAgent.new(model: model, tools: [tool]), Agents.Chat.continuation())
+
+    row = Chat.create(scope)
+    key = {row.owner_id, row.id}
+    path = ~p"/chat/#{row.id}"
+    :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
+    {:ok, active, _} = live(conn, path)
+    {:ok, observing, _} = live(conn, path)
+    server = Conversations.whereis(Agents.Conversations, key)
+    submit_prompt(active, "Effect in progress")
+    assert_receive :effect_admitted, 5000
+    assert {:ok, [%{run_id: run, status: :running}]} = Server.turns(server)
+    assert {:ok, %{run_id: queued}} = Server.send_message(server, "Already queued")
+    assert eventually(fn -> has_element?(active, "#turn-#{run}") end)
+    token = prepare_cancellation(active, run)
+    render_hook(active, "cancel-turn", token)
+
+    assert_receive {:exagent_event,
+                    %Event{
+                      type: :server_request_cancelled,
+                      run_id: ^run,
+                      payload: %{status: :uncertain}
+                    }},
+                   5000
+
+    {:ok, remounted, _} = live(conn, path)
+
+    for chat <- [active, observing, remounted] do
+      render_hook(chat, "restore-admission")
+
+      assert eventually(fn ->
+               has_element?(chat, "#conversation-blocked", "resolve the continuation")
+             end)
+
+      assert has_element?(chat, "#prompt button[disabled]")
+      assert has_element?(chat, "#turn-#{queued}", "Waiting for recovery")
+      render_hook(chat, "prepare-admission")
+      assert_reply(chat, %{})
+    end
+
+    refute has_element?(observing, "#cancellation")
+    refute has_element?(remounted, "#cancellation")
+
+    assert {:ok, %{record_id: record, revision: revision, effects: effects}} =
+             Server.continuation(server)
+
+    [%{effect_id: effect}] = Enum.filter(effects, &(&1.state == :uncertain))
+
+    assert {:ok, %{status: :cancelled}} =
+             Continuation.reconcile(
+               Agents.store(row.owner_id),
+               row.id,
+               effect,
+               %{"status" => "succeeded", "data" => "receipt"},
+               record_id: record,
+               revision: revision,
+               operation_id: "settle",
+               actor: :test,
+               authorize: fn :test, :reconcile, _ -> {:ok, "test"} end
+             )
+
+    assert_receive {:exagent_event, %Event{type: :run_finished, run_id: ^queued}}, 5000
+
+    for chat <- [active, observing, remounted] do
+      assert eventually(fn -> not has_element?(chat, "#conversation-blocked") end)
+      refute has_element?(chat, "#prompt button[disabled]")
+      assert has_element?(chat, "#messages p", "After reconciliation")
+    end
+
+    Conversations.stop(Agents.Conversations, key)
+  end
+
+  test "a lost lease is visible after failure and on remount", %{conn: conn, scope: scope} do
+    parent = self()
+
+    model = %Test{
+      script: [
+        fn _, _ ->
+          send(parent, {:holding_model, self()})
+
+          receive do
+            :release -> "late"
+          end
+        end
+      ]
+    }
+
+    Application.put_env(:chat_host, :chat_model, model)
+    use_test_agent(ExAgent.new(model: model), %{Agents.Chat.continuation() | lease_ms: 1_200})
+    row = Chat.create(scope)
+    key = {row.owner_id, row.id}
+    path = ~p"/chat/#{row.id}"
+    {:ok, active, _} = live(conn, path)
+    server = Conversations.whereis(Agents.Conversations, key)
+    submit_prompt(active, "Interrupted")
+    assert_receive {:holding_model, worker}, 5000
+    writer = :sys.get_state(server).current.writer
+    :ok = :sys.suspend(writer)
+
+    try do
+      assert {:ok, %{record: %{"execution" => %{"lease_until" => horizon}}}} =
+               Server.continuation(server, diagnostics: true)
+
+      Process.sleep(max(0, horizon - System.system_time(:millisecond) + 20))
+    after
+      :sys.resume(writer)
+    end
+
+    send(worker, :release)
+
+    assert eventually(fn ->
+             has_element?(active, "#conversation-blocked", "after its lease expires")
+           end)
+
+    {:ok, remounted, _} = live(conn, path)
+
+    for chat <- [active, remounted] do
+      render_hook(chat, "restore-admission")
+      assert has_element?(chat, "#conversation-blocked", "after its lease expires")
+      assert has_element?(chat, "#prompt button[disabled]")
+    end
+
+    assert {:ok, [%{run_id: run, status: :blocked}]} = Server.turns(server)
+    token = prepare_cancellation(remounted, run)
+    render_hook(remounted, "cancel-turn", token)
+    assert has_element?(remounted, "#admission-status", "Message cancelled.")
+
+    for chat <- [active, remounted] do
+      assert eventually(fn -> not has_element?(chat, "#conversation-blocked") end)
+      refute has_element?(chat, "#prompt button[disabled]")
+    end
+
+    Conversations.stop(Agents.Conversations, key)
+  end
+
   test "an unacknowledged attachment shows a warning and leaves sending disabled", %{
     conn: conn,
     scope: scope
@@ -496,18 +655,20 @@ defmodule ChatHostWeb.ChatLiveTest do
 
   defmodule TestChat do
     defdelegate namespace(scope), to: ChatHost.Agents.Chat
-    def continuation, do: nil
+    def continuation, do: Application.get_env(:chat_host, :test_continuation)
     def agent(_), do: Application.fetch_env!(:chat_host, :test_agent)
   end
 
-  defp use_test_agent(agent) do
+  defp use_test_agent(agent, continuation \\ nil) do
     previous = Application.fetch_env!(:chat_host, :exagent_chat)
     Application.put_env(:chat_host, :test_agent, agent)
+    Application.put_env(:chat_host, :test_continuation, continuation)
     Application.put_env(:chat_host, :exagent_chat, TestChat)
 
     on_exit(fn ->
       Application.put_env(:chat_host, :exagent_chat, previous)
       Application.delete_env(:chat_host, :test_agent)
+      Application.delete_env(:chat_host, :test_continuation)
     end)
   end
 

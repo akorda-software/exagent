@@ -536,6 +536,11 @@ An atomic custom Store must support the `renew_lease` transition. Apply
 `Continuation.Transition.apply_encoded/5` under the Store's clock and
 boundary. Persist the new horizon with the same semantic revision and
 receipts and confirm `%{lease_until: timestamp}`.
+For renewal, return `{:error, :unavailable}` only when the Store can confirm
+that no renewal committed. The writer retries that rejection before the
+last confirmed horizon. Preserve a distinct error for an ambiguous commit.
+Use `Server.abort/2` after the persisted horizon to close an interrupted
+Server turn and reconcile any tool effects.
 [Durability and approvals](durability-and-approvals.md#configure-an-agent-continuation)
 
 ### PostgreSQL continuation run headers
@@ -703,7 +708,9 @@ standalone jobs, [port the copied dispatcher](#resume-jobs-queued-by-2-3).
 
 The host owns the files the generator writes. If you generated the chat with a
 3.0 pre-release, compare `ChatLive.Show` and its tests with fresh output from
-the same auth variant in a disposable host. Change the connected mount from
+the same auth variant in a disposable host. Port the blocked status from the
+history page, the send guard and the **Check recovery** control.
+Change the connected mount from
 `PubSub.subscribe/2` and `Server.attach/2` to
 `Server.attach(pid, self(), delivery: :demand)`. Replace the per-event handler
 with a handler for `{:exagent_events_ready, pid, notice}`. Replace the earlier
@@ -874,6 +881,13 @@ Correct invalid `x-mcp-header` declarations before restarting the server.
 A malformed declaration now raises at startup with the tool name and cause.
 Published `:result_schema` values still require an explicit object root.
 [Stateless HTTP](mcp.md#serve-stateless-http-across-replicas)
+
+### Handle malformed MCP stdio requests
+
+Custom stdio transports consuming `MCP.Protocol.decode/1` can receive
+`{:invalid_request, id}`. Send JSON-RPC `-32600` for this kind of server
+request. Use the decoder's ID or JSON null when the ID is unusable.
+[Stdio protocol](mcp.md#connect-a-stdio-server)
 
 ### Use MCP tool catalogue caching
 
@@ -1881,6 +1895,17 @@ revision to `Continuation.decide/4` with `:cancel`. A running Server can
 also close it with `abort_run/3`. Upgrade every reader before writing a
 cancelled agent record with a retained unconfirmed model intent. Earlier
 records restore with the same schema. [Cancellation](runtime-and-events.md#cancel-and-checkpoint)
+
+Treat `{:error, :run_not_active}` from `Server.abort_run/3` as a signal to
+read the turn's outcome. A C7 finish that committed ahead of cancellation
+still publishes its usual terminal. Confirmed cancellation partials now
+include the model admissions already recorded in the journal. A live Server
+can publish an authorized external cancellation or a later reconciliation
+that closes it. Match the run ID and the revision in each event.
+A restored blocked claim appears in `Server.turns/2` with `status: :blocked`.
+Use its original run ID with `Server.abort_run/3`. A fresh asynchronous send
+to a blocked owner now returns `{:error, :continuation_pending}` before
+admission. A repeat with the original key still returns its existing receipt.
 
 ### Handle conversation activation limits and deadlines
 

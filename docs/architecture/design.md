@@ -1565,7 +1565,8 @@ reloj del Store bajo el bloqueo que arbitra `recover`. El claim inicial y
 las renovaciones se acotan por `deadline_at` y `expires_at`. El tiempo
 activo y los plazos de ejecución se controlan aparte. El ámbito comprueba
 el último lease confirmado antes del despacho. Si vence, da
-`:continuation_lease_expired`. Si se pierde el acuse del latido, da
+`:continuation_lease_expired`. Los rechazos sin commit se reintentan
+solo dentro del horizonte confirmado. Si se pierde el acuse del latido, da
 `:continuation_lease_unconfirmed` y cesan los latidos. Los dos usan
 `:recover_continuation_lease`. Los Jobs mantienen el cierre certificado de
 una negativa inicial sin efectos al llegar al plazo. El CAS de cierre no
@@ -1927,9 +1928,16 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
 - `create_cancelled` y `fence_admission` actúan como barrera del abort de Server — matar al writer no cancela un create que ya se envió.
 - En un C7 pausado, `abort_run/3` usa un `cancel` con el ID de run y
   compara el lifetime y la revisión observada en `pending` o `ready`.
-  Si el turno ya se reanudó, Server detiene al trabajador y usa esa
-  revisión inicial o un recibo del intento propio. El CAS compite
+  Si el turno ya se reanudó, Server usa esa revisión inicial o un
+  recibo del intento propio. El CAS compite
   con cualquier intento o efecto cuyo guardado ya se haya enviado.
+  Si `finish` ganó, el abort devuelve `:run_not_active` y el trabajador
+  sigue hasta entregar su terminal. Si el cancel gana, el Server detiene
+  al trabajador antes de publicarlo. El parcial usa el contador del ledger.
+  Un dueño restaurado lista el turno bloqueado con su ID. El cancel por ID
+  verifica el lifetime y el intento observado, incluso con el lease vigente.
+  La admisión rechaza turnos nuevos en `:blocked` con `:continuation_pending`.
+  Los recibos existentes siguen disponibles.
   El mismo CAS corta el snapshot en el inicio del turno y conserva la
   historia y las filas aceptadas anteriores. Mantiene el frame y los
   efectos del turno cancelado como evidencia de conciliación.
@@ -1938,7 +1946,11 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
   puede ser posterior. La revisión y el estado del evento proceden del
   recibo del cancel. Si `Server.supply_result/4` cierra la incertidumbre de
   una cancelación, emite el terminal `:cancelled` con la revisión del
-  resultado suministrado. La repetición del recibo conserva el evento único.
+  resultado suministrado. El dueño adopta cancelaciones externas al cerrar
+  el intento o detectar la pérdida de su claim. Mientras está bloqueado,
+  vuelve a leer el journal con una espera creciente hasta 5 s. Un cierre
+  por reconciliación libera el turno y emite el evento con el recibo nuevo.
+  La repetición del recibo conserva el evento único.
 - La reconciliación de modelo autoriza la propuesta portable y después ejecuta el códec y el preflight — una política que deniega no ejecuta código del host.
 - `max_checkpoint_bytes` (J) mide el token completo; la cota pública es 2H+P+J+64 KiB — el comando del checkpoint contiene historia y frame.
 - El fallo de un códec (`raise`/`throw`/`exit`) se captura en `Frame` y se informa como `:model_state_not_persistable`/`:model_state_not_restorable` — el writer no cae y el registro sigue íntegro.
@@ -1950,8 +1962,9 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
 - Tras borrar un registro ya no se garantiza la deduplicación: un job que encuentra `:not_found` arranca un run nuevo.
 - Las páginas observan los cambios entre lecturas. Un filtro de estado o
   snapshots clásicos en el ámbito pueden dejar una página vacía con cursor.
-- Postgres usa hasta 5 s para una transacción. La espera del latido se
-  acorta al horizonte vigente. La DDL, los backups y la disponibilidad son
+- Postgres usa hasta 5 s para una transacción. El latido rechaza horizontes
+  vencidos antes de tomar una conexión. El plazo de espera del lock SQL
+  se acota al horizonte vigente. La DDL, los backups y la disponibilidad son
   responsabilidad de la aplicación.
 - Las copias en memoria y la serialización son posteriores a la materialización; no hay una cota dura de RAM antes de decodificar.
 - Los callbacks del host que ya han empezado no se interrumpen. Tampoco hay CAS global entre la fila de Session y la del agente.
@@ -2557,7 +2570,9 @@ permisos y continuación.
   de texto y `params` objeto. Si falta `params`, usa `%{}`. Los mensajes
   con `id` son peticiones o respuestas. Un ping válido conserva `{:ping, id}`.
   Otras peticiones del servidor dan `{:unsupported_request, id}`. Stdio y
-  SSE de junio responden con `-32601` y el mismo ID. En julio las peticiones
+  SSE de junio responden con `-32601` y el mismo ID. En stdio un error
+  de forma en `params` o en el ID da `-32600` con ID válido o null.
+  En julio las peticiones
   se originan en el cliente. Una petición recibida por SSE cierra el
   intercambio con `:unexpected_server_request`.
 - `call_tool/3` realiza IO directo por nombre y proyecta texto o imágenes optativas.
@@ -2722,6 +2737,30 @@ Reabrir uno exige una entrada en el registro de decisiones.
   Store mínimo sin CAS. La sonda con CAS anunciado falla en revisión obsoleta
   y colisión concurrente.
   [Guía](../guides/durability-and-approvals.md#test-a-custom-store)
+
+### 2026-11-26 — Desenlace y recuperación visibles (QA de la ola 23)
+
+- **Problema.** Un abort podía esconder el finish confirmado. Un cierre
+  externo y un latido fallido dejaban al dueño y al chat bloqueados. Un
+  modelo despachado salía con cero admisiones. Stdio ignoraba peticiones
+  MCP con `params` o ID inválidos.
+- **Decisión.** Ordenar finish y cancel en el CAS y publicar el recibo
+  ganador. Adoptar el cierre externo de la misma ejecución. Tomar el
+  contador del ledger. Reintentar rechazos de latido confirmados dentro
+  del lease. Exponer el bloqueo en el chat y responder `-32600` por stdio.
+- **Alternativas.** Parar primero pierde el resultado que aún tiene el
+  worker. Prohibir `decide(:cancel)` sobre claims vivos restringiría la
+  operación existente. Un timeout de pool de 1 ms corta la conexión.
+- **Impacto y migración.** `:run_not_active` también cubre un finish
+  confirmado anterior al abort. Los consumidores de `Protocol.decode/1`
+  pueden recibir `{:invalid_request, id}`. Portar la vista de recuperación
+  al host. Los formatos persistidos se conservan.
+  [Cancelación](../guides/migration.md#cancel-an-agent-turn-with-a-lost-model-response) ·
+  [Lease](../guides/migration.md#use-independent-continuation-deadlines) ·
+  [MCP](../guides/migration.md#handle-malformed-mcp-stdio-requests)
+- **Evidencia.** Barreras de ACK en ETS y PostgreSQL inline y segmentado.
+  Fallos de latido, reconexión del chat y peticiones stdio junto a una
+  llamada pendiente.
 
 ### 2026-11-26 — Correcciones de QA de la ola 22
 

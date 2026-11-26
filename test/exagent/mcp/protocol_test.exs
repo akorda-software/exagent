@@ -78,9 +78,6 @@ defmodule ExAgent.MCP.ProtocolTest do
                  Protocol.decode(Jason.encode!(Map.merge(message, %{"id" => 3, "params" => %{}})))
 
         for invalid <- [
-              %{"id" => nil},
-              %{"id" => 1.0},
-              %{"id" => 3, "params" => nil},
               %{"params" => nil},
               %{"params" => [1]},
               %{"params" => true},
@@ -97,6 +94,22 @@ defmodule ExAgent.MCP.ProtocolTest do
 
       assert {:ping, "probe"} =
                Protocol.decode(~s({"jsonrpc":"2.0","method":"ping","id":"probe"}))
+    end
+
+    test "malformed server requests conserve only MCP-compatible IDs" do
+      request = %{"jsonrpc" => "2.0", "method" => "ping"}
+
+      for id <- [3, "request"], params <- [nil, [], true] do
+        assert {:invalid_request, ^id} =
+                 Protocol.decode(
+                   Jason.encode!(Map.merge(request, %{"id" => id, "params" => params}))
+                 )
+      end
+
+      for id <- [1.5, nil, true, %{}] do
+        assert {:invalid_request, nil} =
+                 Protocol.decode(Jason.encode!(Map.put(request, "id", id)))
+      end
     end
 
     test "duplicate JSON keys in a server request or a message without a terminal are ignored" do

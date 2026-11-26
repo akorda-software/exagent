@@ -1081,12 +1081,17 @@ paused continuation reference.
 ExAgent.Server.abort_run(server, receipt.run_id)
 ```
 
-`Server.turns/2` reads the live running or paused turn and the queue in
+`Server.turns/2` reads a running, paused or blocked turn and the queue in
 dispatch order, up to `:max_pending` plus one. It returns `run_id`,
 `request_id`, `admission_key` when available, and `status` for each turn.
 Authorize the conversation before reading it. A queued turn with
 `:cancellation_unconfirmed` is held from dispatch. The queue is local to
 the owner. Keep the key to read a retained receipt after reconnecting.
+An interrupted C7 turn appears as `:blocked` after a new owner restores
+the conversation. Use its original run ID to cancel the observed claim.
+Fresh submissions to a blocked owner return `{:error, :continuation_pending}`.
+An unconfirmed checkpoint returns `{:error, :checkpoint_pending}` instead.
+Existing receipts still resolve by their original keys.
 
 If the turn is queued with a live key, the owner first records the
 cancellation by CAS on the admission receipt. It then releases the queued
@@ -1106,15 +1111,22 @@ race, the abort targets the active turn with that ID.
 
 For an active or paused cancellation, use `payload.status: :cancelled`
 when the cancellation is settled. Active events include partial accounting
-in `payload.partial`. Its observed counters can be incomplete and its cost
-can be unknown.
+in `payload.partial`. A confirmed C7 cancellation counts all model request
+admissions in the turn's journal, including a request that is still in
+flight. Its usage can be partial and its cost can be unknown.
 
 For a paused or recovered C7 turn, the Store compares the run ID, record
 lifetime and journal revision observed by the Server. A competing write returns
 `{:error, :continuation_abort_conflict}`. Inspect the current journal before
 issuing another command. A resumed continuation keeps its run ID.
-The Server stops the resumed worker and compares either the ready revision
-or the claim of that worker before committing cancellation.
+The cancellation compares either the ready revision or the current worker's
+claim. The journal orders active cancellation against `finish`. If `finish`
+already won, `abort_run/3` returns `{:error, :run_not_active}` and the
+worker's confirmed terminal is published through the usual path.
+The same targeted command can cancel a restored claim before or after the
+lease expires. It checks the observed record lifetime and attempt. If a
+different attempt has since claimed the turn, it returns
+`{:error, :continuation_abort_conflict}`.
 
 Once the Store confirms a C7 cancellation, PubSub and
 demand readers receive the same root `:server_request_cancelled` event with
@@ -1131,6 +1143,12 @@ For an external deferral, record the confirmed result with
 Server emits `:deferred_result_supplied` followed by a single
 `:server_request_cancelled` with `payload.status: :cancelled` and the
 reconciliation revision. A receipt replay leaves the event stream unchanged.
+An authorized external `Continuation.decide/4` can also cancel a live claim.
+The owner checks the journal when the worker returns with a failure or
+its renewal discovers the lost claim. It publishes the confirmed
+cancellation and releases the turn. For a blocked cancellation, the owner
+checks for a `Continuation.reconcile/5` that settles the effect. It emits
+one `:cancelled` event with the reconciliation revision and drains the queue.
 [Recover uncertainty](durability-and-approvals.md#recover-uncertainty-explicitly)
 
 `Server.abort/2` acts on the Server's current work, so repeating it can cancel
@@ -1139,6 +1157,10 @@ current turn is a C7 pause. Tool effects already performed remain in effect.
 When the Server is `:blocked`, `:ok` from `abort/2` can confirm the fence
 and leave it `:blocked` with an `:uncertain` continuation. Inspect
 `Server.continuation/2` for the effect that still needs reconciliation.
+If the worker failed with `:continuation_lease_expired` or
+`:continuation_lease_unconfirmed`, wait for the stored claim horizon before
+using `Server.abort/2` to close the interrupted turn. If effects still need
+reconciliation, the conversation remains blocked until they are resolved.
 The Server forcibly stops its direct run task and waits for it to
 exit. Owned descendants are cleaned up by their own monitors. A remote
 operation may still complete, and a native call that cannot be interrupted

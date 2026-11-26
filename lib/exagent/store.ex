@@ -152,6 +152,7 @@ defmodule ExAgent.Store do
   # current record. Delete acknowledges only the removal of the expected row.
   # renew_lease instead compares the claim epoch and horizon and acknowledges
   # just the extended horizon. The semantic revision and receipts are untouched.
+  # For renew_lease, :unavailable confirms that no transaction committed.
   @doc false
   @callback transition(term(), record_key(), :absent | pos_integer(), map()) ::
               {:ok, map()} | {:error, term()}
