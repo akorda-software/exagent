@@ -5,12 +5,14 @@ Suites:
   integration              test/exagent/scenarios/real_providers_test.exs for --providers
   citations                only the document citation cases for --providers
   media                    bounded OpenAI media and Anthropic Files API cases
+  wave28                   bounded opt-in ExUnit provider cases for one --model
 
 Only the keys of the selected providers reach the child, and they are redacted
 from everything it prints. Without --live or --offline-check nothing runs.
 """
 
 import argparse
+import json
 import os
 import pathlib
 import stat
@@ -68,6 +70,26 @@ def read_dotenv(path, names):
     return found
 
 
+def wave28_args(args):
+    parser = argparse.ArgumentParser(prog="run.py --suite wave28")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--live", action="store_true")
+    mode.add_argument("--offline-check", action="store_true")
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--cases", required=True, type=lambda names: names.split(","))
+    parser.add_argument("--artifacts", required=True)
+    parser.add_argument("--budget-usd", required=True)
+    parser.add_argument("--max-admissions", required=True, type=int)
+    parser.add_argument("--pg-port", type=int, choices=range(1024, 65536), metavar="PORT")
+    wave = parser.parse_args(args)
+    needs_db = bool({"budget", "recovery"}.intersection(wave.cases))
+    if wave.live and needs_db != (wave.pg_port is not None):
+        parser.error("pass --pg-port for the live budget or recovery cases")
+    if not wave.live and wave.pg_port:
+        parser.error("offline checks do not use a database")
+    return wave
+
+
 def main():
     if "--live" not in sys.argv and "--offline-check" not in sys.argv:
         print(
@@ -78,7 +100,7 @@ def main():
     parser.add_argument("--dotenv")
     parser.add_argument(
         "--suite",
-        choices=["qualification", "integration", "citations", "media"],
+        choices=["qualification", "integration", "citations", "media", "wave28"],
         default="qualification",
     )
     parser.add_argument("--providers", default="openai")
@@ -92,7 +114,13 @@ def main():
             args[i] = str(pathlib.Path(args[i]).resolve())
     assert live or not opts.dotenv, "offline checks never load dotenv"
 
-    if opts.suite in ("integration", "citations"):
+    wave = None
+    if opts.suite == "wave28":
+        wave = wave28_args(args)
+        providers = [provider_of(wave.model)]
+        assert providers[0] in KEYS
+        assert not live or opts.dotenv, "live wave28 requires --dotenv"
+    elif opts.suite in ("integration", "citations"):
         supported = KEYS if opts.suite == "integration" else ("openai", "anthropic", "google")
         providers = [p.strip() for p in opts.providers.split(",") if p.strip()]
         assert providers and all(p in supported for p in providers), f"--providers from {sorted(supported)}"
@@ -118,7 +146,7 @@ def main():
     secrets = []
     if live:
         names = [KEYS[p] for p in providers]
-        values = {} if opts.suite == "media" else {
+        values = {} if opts.suite in ("media", "wave28") else {
             n: os.environ[n] for n in names if os.environ.get(n)
         }
         missing = [n for n in names if n not in values]
@@ -129,7 +157,16 @@ def main():
         env.update(values)
         secrets = list(values.values())
 
-    if opts.suite in ("integration", "citations"):
+    if wave:
+        env["EXAGENT_G3_W28"] = json.dumps(vars(wave))
+        if wave.pg_port:
+            del env["EXAGENT_OFFLINE"]
+            env["EXAGENT_PG_PORT"] = str(wave.pg_port)
+        command = [
+            "mix", "test", "--only", "g3w28", "--seed", "0", "--warnings-as-errors",
+            "test/exagent/scenarios/real_providers_test.exs",
+        ]
+    elif opts.suite in ("integration", "citations"):
         # Offline: compile and skip every case (no keys reach the child).
         env["EXAGENT_LIVE_PROVIDERS"] = ",".join(providers)
         filters = ["--include", "integration"]

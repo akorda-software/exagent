@@ -28,6 +28,27 @@ EXAGENT_OFFLINE=1 MIX_ENV=test MCP_TS_NODE="$(command -v node)" \
   mix test --warnings-as-errors test/support/mcp_sdk_interop/july_probe.exs
 ```
 
+## Tasks on July 2026
+
+The opt-in Tasks probe exchanges real HTTP/SSE requests with a local Node
+process. The server uses the official SDK's stateless HTTP entry and the
+official Tasks extension schemas. It assigns task IDs and validates the
+client's declared extension. ExAgent polls one task to its tool result,
+then signals cancellation and reads the terminal state of a second task.
+No inference credentials are passed to the peer.
+
+```bash
+sdk_dir=$(mktemp -d)
+npm install --prefix "$sdk_dir" --cache "$sdk_dir/npm-cache" \
+  --no-save --ignore-scripts --no-audit --no-fund \
+  @modelcontextprotocol/server@2.4.0 @modelcontextprotocol/node@2.1.2 \
+  @modelcontextprotocol/ext-tasks@0.2.3 zod@4.6.7
+cp test/support/mcp_sdk_interop/tasks_peer.mjs "$sdk_dir/"
+EXAGENT_OFFLINE=1 MIX_ENV=test MCP_TS_NODE="$(command -v node)" \
+  MCP_TASKS_PEER="$sdk_dir/tasks_peer.mjs" \
+  mix test --warnings-as-errors test/support/mcp_sdk_interop/tasks_probe.exs
+```
+
 ## June 2025 stdio and Streamable HTTP
 
 This opt-in harness starts synthetic localhost peers with the **official Python

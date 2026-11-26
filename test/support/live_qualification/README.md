@@ -246,9 +246,52 @@ prompt passes sync/stream controls with actual `length`; the oracle still requir
 an incomplete-response error and zero tool effects. This is a fixture correction,
 not permission to classify every short response or HTTP error as truncation.
 
+## Wave 28
+
+`--suite wave28` selects explicit cases from `real_providers_test.exs`.
+Each invocation requires a new artifact directory, a reservation ceiling in
+USD and an admission ceiling. Before the cases run, the harness checks the
+stock model catalogue and reserves the full allowance for the selection. It
+keeps those reservations through failures. A live invocation takes its key
+only from `--dotenv`. An offline invocation records the plan with zero provider
+calls. Keep the sum of all invocation ceilings within the authorized wave budget.
+
+| Model | Case names | Allowance for all listed cases |
+|---|---|---|
+| `openai:gpt-6.2-sol` | `openai_prefix` | 5 admissions, USD 0.25 |
+| `anthropic:claude-fable-5-2` | `fable_search,fable_skill,fable_summary` | 10 admissions, USD 0.50 |
+| `openai:gpt-6-luna` | `classifier,judge_approval,wrap_up,code_mode,stream_guard,recovery` | 12 admissions, USD 0.12 |
+| `anthropic:claude-haiku-5-5`, `google:gemini-3.5-flash-lite` | `judge_approval,wrap_up,code_mode` | 8 admissions, USD 0.08 per model |
+| `openai/gpt-5.4-nano` (OpenRouter) | `budget` | 1 admission, USD 0.01 |
+
+The Fable case checks stock prices of USD 8 per million input tokens and
+USD 40 per million output tokens before allowing provider IO. Decisions is
+tested on Luna through its own endpoint. [Fable pricing](https://platform.claude.com/docs/en/models/fable-5-2/overview#specifications)
+
+```sh
+python3 test/support/live_qualification/run.py --live --suite wave28 --dotenv .env \
+  --model anthropic:claude-fable-5-2 --cases fable_search,fable_skill,fable_summary \
+  --artifacts /tmp/exagent-g3/fable-01 --budget-usd 0.50 --max-admissions 10
+```
+
+Create the artifact directory's parent before running. For `budget` and
+`recovery`, pass `--pg-port PORT` for a private PostgreSQL cluster with an
+empty `exagent_test` database accessible to the local test Repo. The recovery
+case stops its isolated peer after Finch sends the actual HTTPS request and
+checks the same Oban delivery ID after Lifeline rescues it.
+
+The manifest records the catalogue price, configured output cap and source
+hashes. `results.jsonl` keeps one receipt per case, with stock usage prices
+and a separate `provider_usd` when the adapter received an explicit charge.
+A request whose charge could not be observed has a null price. The owner can
+compare the `budget` case with the OpenRouter activity or invoice using the
+model and UTC timestamp in the manifest. The SDK Tasks case uses a local
+peer without an inference provider. [MCP SDK harness](../mcp_sdk_interop/README.md#tasks-on-july-2026)
+
 ## Results and stopping
 
-All model, output and tool retries stay at zero. Execution concurrency is one.
+The default qualification keeps model, output and tool retries at zero.
+Execution concurrency within an invocation is one.
 A failed case stops the selection and exits 1 with its result and reservation.
 A phase case that lacks evidence also fails the gate and allows the remaining
 selected cases to run. The gate checks accepted terminals and behavior.

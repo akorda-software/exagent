@@ -677,3 +677,29 @@ defmodule ExAgent.Scenarios.RealProvidersTest do
     end)
   end
 end
+
+if config = System.get_env("EXAGENT_G3_W28") do
+  dir = Path.expand("../../support/live_qualification", __DIR__)
+
+  for file <- ~w(source.exs wave28.exs wave28_recovery.exs wave28_cases.exs),
+      do: Code.require_file(file, dir)
+
+  defmodule ExAgent.Wave28RealProvidersTest do
+    use ExUnit.Case, async: false
+
+    @moduletag :integration
+    @moduletag :g3w28
+    @moduletag timeout: 150_000
+    @config Jason.decode!(config)
+
+    setup_all do
+      [run: G3.Wave28.prepare!(@config)]
+    end
+
+    for name <- @config["cases"] do
+      test name, %{run: run} do
+        G3.Wave28.run(run, unquote(name), &G3.Wave28.Cases.qualify/3)
+      end
+    end
+  end
+end

@@ -24,6 +24,14 @@ the integration before upgrading to a new minor. Replace calls to internal
 modules or hidden functions with a documented public API.
 [Support policy](support.md#api-stability)
 
+### Declare closed tools explicitly
+
+With ReqLLM, the default `Tool.new/1` parameter schema (`%{}`) accepts any
+JSON object inside the required `arguments` envelope. To reject additional
+keys on a zero-argument tool, use
+`%{type: "object", properties: %{}, additionalProperties: false}` as its
+`:parameters_json_schema`.
+
 ### Apply the wave 26 adoption fixes
 
 - Refresh generated chat integrations. Forward the chat module's optional

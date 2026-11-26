@@ -1279,7 +1279,11 @@ defmodule ExAgent.ReqLLMProfilesTest do
     end
 
     test "#{profile} #{mode}: empty and non-empty envelopes execute exactly once" do
-      for {schema, args} <- [{@empty, %{}}, {@object, %{"value" => 7}}] do
+      for {schema, args, nested} <- [
+            {@empty, %{}, @empty},
+            {@object, %{"value" => 7}, @object},
+            {%{}, %{"extra" => 1}, %{"type" => "object"}}
+          ] do
         wire = Jason.encode!(%{"arguments" => args})
         url = serve(@profile, @mode, [turn(calls: [call(wire)]), final()])
         agent = ExAgent.new(model: model(@profile, url), tools: [tool(schema)])
@@ -1292,10 +1296,10 @@ defmodule ExAgent.ReqLLMProfilesTest do
         parameters = definition["input_schema"] || definition["parameters"]
         # Responses strict mode spells out an empty `required`.
         assert Map.delete(parameters["properties"]["arguments"], "required") ==
-                 Map.delete(schema, "required")
+                 Map.delete(nested, "required")
 
         assert Map.get(parameters["properties"]["arguments"], "required", []) ==
-                 Map.get(schema, "required", [])
+                 Map.get(nested, "required", [])
 
         assert parameters["required"] == ["arguments"]
       end

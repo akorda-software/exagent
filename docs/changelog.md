@@ -9,6 +9,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- ReqLLM accepts the default empty tool parameter schema (`%{}`) as an
+  open object inside the required arguments envelope.
+  [Migration](guides/migration.md#declare-closed-tools-explicitly)
 - CodeMode binds nested arguments and reports the affected step when a
   program stops. A failed batch exposes confirmed step effects in the host
   run error. Durable Servers reject CodeMode at startup. Doctor's

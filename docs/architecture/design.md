@@ -1143,7 +1143,7 @@ puede superar esa cifra. [Guía](../guides/models-and-limits.md#reserve-a-shared
 **Invariantes y guards.**
 - Sobre obligatorio `{"arguments": obj}` con `additionalProperties: false`. Stock convierte los argumentos que no son un objeto en `{}`, y sin sobre una tool vacía se ejecutaría con datos perdidos.
 - El adapter valida solo el sobre, estructuralmente (`{"arguments": objeto}` y nada más), sobre JSON estricto sin claves duplicadas; un sobre o JSON inválido es fatal (R1.2). Cualquier `:error`/`"error"` no nil en `ToolCall.metadata` rechaza: fail-closed ante la pérdida upstream. El schema lógico y el nombre de la tool los valida el core, que devuelve un `:validation_error` corregible.
-- Subset de schema: raíz object o boolean, sin `$ref`, `$defs`, `$id` ni anchors. Anidar un schema bajo `arguments` cambiaría la resolución de sus refs.
+- Subset de schema: raíz object o boolean, sin `$ref`, `$defs`, `$id` ni anchors. Anidar un schema bajo `arguments` cambiaría la resolución de sus refs. En tools, el schema vacío `%{}` equivale a `true` dentro del objeto `arguments`.
 - El historial de tools exige el codec `exagent.arguments/1`. Nunca se envuelve historia antigua ni se adivina su versión: eso legitimaría llamadas inválidas.
 - El target, el modo y el routing de la continuación deben coincidir, salvo con `:portable`, que descarta reasoning, firmas y metadatos. Sin esta comprobación se reenviarían firmas a otro destino.
 - El binding estático pre-IO de endpoint efectivo, ruta y modo cubre el primer POST incierto, que aún no tiene respuesta que lo identifique.
@@ -3335,6 +3335,24 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-26 — Schema vacío por defecto en tools ReqLLM (G3-w28)
+
+- **Problema.** La cualificación con Luna, Haiku, Fable y Gemini encontró
+  `{:unsupported, :tool_schema_root}` al ofrecer una tool con el schema
+  vacío que construye `Tool.new/1`.
+- **Decisión.** Representar `%{}` como un objeto abierto bajo `arguments`,
+  igual que el schema booleano `true`. El core conserva el schema lógico
+  original. El sobre R1.2 sigue siendo obligatorio.
+- **Alternativas.** Un objeto cerrado rechazaría argumentos antes válidos
+  en el core. Cambiar el default de Tool afectaría a definiciones persistidas.
+- **Impacto y migración.** Las tools que rechazan claves adicionales
+  declaran un schema de objeto cerrado.
+  [Migración](../guides/migration.md#declare-closed-tools-explicitly)
+- **Evidencia.** Seis regresiones en Messages y Responses, con JSON, SSE y SSE
+  fragmentado, pasan tras la corrección. G3 ejercita la tool por defecto con
+  Search y Skills en Fable y con aprobación, WrapUp y CodeMode en los otros
+  perfiles. [Roadmap](../development/roadmap.md)
 
 ### 2026-11-26 — Fricciones de adopción de la ola 26
 

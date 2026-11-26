@@ -27,7 +27,14 @@ defmodule ExAgent.Models.ReqLLMEnvelope do
     unless length(names) == length(Enum.uniq(names)), do: fail!(:duplicate_tool_names)
 
     Map.new(definitions, fn definition ->
-      schema = schema!(definition.parameters_json_schema)
+      # Tool.new/1 uses the unconstrained JSON schema by default. R1.2 already
+      # requires an object in the arguments field, just as for boolean true.
+      schema =
+        case definition.parameters_json_schema do
+          empty when empty == %{} -> true
+          schema -> schema!(schema)
+        end
+
       logical = Tool.new(name: definition.name, parameters_json_schema: schema)
       logical = prepare_tool!(logical)
       nested = if schema == true, do: %{"type" => "object"}, else: schema
