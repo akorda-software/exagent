@@ -9,9 +9,12 @@ if Code.ensure_loaded?(Igniter) do
         mix exagent.gen.live Chat
 
     The required positional argument is the literal `Chat`. Use `--model` to
-    select the agent model, `--scope` to select the host scope module, or
-    `--no-auth` to generate unauthenticated routes.
+    select the agent model (`test` for offline runs), `--scope` to select the
+    host scope module, or `--no-auth` to generate unauthenticated routes.
     """
+    @impl Mix.Task
+    def run(argv), do: ExAgent.Install.check_task_result(super(argv))
+
     @impl true
     def info(_, _),
       do: %Igniter.Mix.Task.Info{

@@ -11,11 +11,10 @@ defmodule ChatHost.Agents.Chat do
   end
 
   def agent(_namespace) do
-    ExAgent.new(
-      model: Application.get_env(:chat_host, :chat_model, "anthropic:claude-sonnet-5-5"),
-      tools: [tool()]
-    )
+    ExAgent.new(model: model(), tools: [tool()])
   end
+
+  defp model, do: Application.get_env(:chat_host, :chat_model, "anthropic:claude-sonnet-5-5")
 
   defp tool do
     ExAgent.Tool.new(
@@ -41,7 +40,24 @@ defmodule ChatHost.Agents.Chat do
       definition: ref,
       policy: ref,
       model_ref: ref,
-      model_codec: Application.get_env(:chat_host, :chat_codec, ExAgent.Models.ReqLLM.codec())
+      model_codec: Application.get_env(:chat_host, :chat_codec, default_codec(model()))
+    }
+  end
+
+  defp default_codec("test"), do: test_codec()
+  defp default_codec("test:" <> _label), do: test_codec()
+  defp default_codec(%ExAgent.Models.Test{}), do: test_codec()
+  defp default_codec(_model), do: ExAgent.Models.ReqLLM.codec()
+
+  defp test_codec do
+    %{
+      dump: fn %ExAgent.Models.Test{index: index} when is_integer(index) and index >= 0 ->
+        {:ok, %{"index" => index}}
+      end,
+      load: fn %ExAgent.Models.Test{} = model, %{"index" => index}
+               when is_integer(index) and index >= 0 ->
+        {:ok, %{model | index: index}}
+      end
     }
   end
 

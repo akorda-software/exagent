@@ -251,6 +251,17 @@ fraction of attempts with a documented pass. JUnit marks ungraded attempts
 as skipped. The baseline gate can run on a comparable subset. Record
 `--repeat 3` or more for a gate that can detect a regression on a single case.
 
+JUnit describes individual attempts. The XML can report `failures="0"`
+when all attempts pass and an enabled baseline gate has no comparable cases.
+Use the Mix command's exit status for the CI result. Publish stdout and
+stderr as artifacts even on failure so the attempt report and gate diagnostics
+are both available.
+
+```sh
+mix exagent.eval --baseline evals/baseline.json --min-pass-rate 0.9 --format junit \
+  > eval-junit.xml 2> eval-gate.log
+```
+
 Replay answers each model request from the recorded cassette and blocks live
 model dispatch across the VM. It checks the model, its static configuration,
 the messages, instructions, tool definitions, output configuration and model
@@ -293,10 +304,6 @@ error diagnostics. Add `--include-content` when you need previews or reasons.
 Use safe case and evaluator names, which appear in reports. A detailed report
 can include whatever content remains after cassette redaction.
 
-For programmatic export, use `ExAgent.Eval.Report.to_map(report)` and encode
-the map with `Jason.encode!/1`. Pass `include_content: true` to opt in to
-previews and reasons. Use `:output_preview` and `:reasons` to restrict those
-fields further.
 The v3 JSON written by `--save`, `--format json` and `to_map/1` stores
 per-attempt `results` and comparison provenance. Load the report to
 reconstruct `summary`, including pass rate and grading coverage, from the
@@ -311,6 +318,20 @@ map = report_path |> File.read!() |> Jason.decode!()
 {:ok, report} = ExAgent.Eval.Report.from_map(map)
 Map.take(report.summary, [:runs, :pass_rate])
 ```
+
+For programmatic export, match the map from the successful return before
+encoding it with Jason. Use `version: 2` when exporting to a legacy reader.
+
+```elixir
+{:ok, current} = ExAgent.Eval.Report.to_map(report)
+File.write!("report.json", Jason.encode!(current))
+
+{:ok, legacy} = ExAgent.Eval.Report.to_map(report, version: 2)
+File.write!("report-v2.json", Jason.encode!(legacy))
+```
+
+Pass `include_content: true` to opt in to previews and reasons.
+Use `:output_preview` and `:reasons` to restrict those fields further.
 
 ## Measure quality with evals
 

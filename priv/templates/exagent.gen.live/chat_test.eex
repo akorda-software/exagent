@@ -14,7 +14,7 @@ defmodule <%= @web %>.ChatLiveTest do
   setup do
     model = Application.fetch_env(:<%= @app %>, :chat_model)
     codec = Application.fetch_env(:<%= @app %>, :chat_codec)
-    Application.put_env(:<%= @app %>, :chat_codec, %{dump: fn m -> {:ok, %{"index" => m.index}} end, load: fn m, %{"index" => i} -> {:ok, %{m | index: i}} end})
+    Application.delete_env(:<%= @app %>, :chat_codec)
     on_exit(fn ->
       for {key, previous} <- [chat_model: model, chat_codec: codec] do
         case previous do

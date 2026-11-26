@@ -118,6 +118,61 @@ defmodule ExAgent.InstallTest do
     assert %{issues: []} = compose_task(project, "exagent.install", ~w(--repo ChatHost.Repo))
   end
 
+  test "installs and generates when Phoenix names its directories after a different app name" do
+    files =
+      for {path, source} <- skeleton(), into: %{} do
+        {String.replace(path, "chat_host", "support_saas"),
+         source
+         |> String.replace("chat_host", "support_saas")
+         |> String.replace("ChatHost", "SupportSaaS")}
+      end
+
+    project = test_project(app_name: :support_saas, files: files)
+    installed = project |> compose_task("exagent.install", []) |> apply_igniter!()
+    agents = "lib/support_saa_s/agents.ex"
+    assert installed.assigns.test_files[agents] =~ "defmodule SupportSaaS.Agents"
+    installed |> compose_task("exagent.install", []) |> assert_unchanged()
+
+    generated =
+      installed |> compose_task("exagent.gen.live", ~w(Chat --model test)) |> apply_igniter!()
+
+    assert generated.assigns.test_files["lib/support_saas_web/router.ex"] =~ ~s|live("/chat"|
+
+    assert generated.assigns.test_files["lib/support_saa_s/agents/chat.ex"] =~
+             ~s|Application.get_env(:support_saas, :chat_model, "test")|
+
+    generated |> compose_task("exagent.gen.live", ~w(Chat --model test)) |> assert_unchanged()
+  end
+
+  test "finds the existing Agents and router by module in host-owned paths" do
+    agents = "lib/chat_host/runtime.ex"
+    router = "lib/chat_host_web/routes.ex"
+
+    files =
+      skeleton()
+      |> Map.put(agents, """
+      defmodule ChatHost.Agents do
+        alias ChatHost.Repo, as: ChatRepo
+        def repo, do: ChatRepo
+        def server_options(_key), do: []
+      end
+      """)
+      |> Map.put(router, skeleton()["lib/chat_host_web/router.ex"])
+      |> Map.delete("lib/chat_host_web/router.ex")
+
+    installed =
+      test_project(app_name: :chat_host, files: files)
+      |> compose_task("exagent.install", [])
+      |> apply_igniter!()
+
+    refute Map.has_key?(installed.assigns.test_files, "lib/chat_host/agents.ex")
+    assert installed.assigns.test_files[agents] == files[agents]
+
+    generated = installed |> compose_task("exagent.gen.live", ["Chat"]) |> apply_igniter!()
+    assert generated.assigns.test_files[router] =~ ~s|live("/chat"|
+    assert generated.assigns.test_files[agents] == files[agents]
+  end
+
   test "without Repo install is ephemeral and live generation refuses" do
     project =
       test_project(app_name: :chat_host, files: Map.delete(skeleton(), "lib/chat_host/repo.ex"))

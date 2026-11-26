@@ -561,8 +561,14 @@ discover agent executions waiting for human decisions. Use `:uncertain` to
 find executions awaiting reconciliation. The result is
 `{:ok, %{items: summaries, cursor: next}}`. Each summary carries the logical
 ID, current status, revision, update time in UTC milliseconds, and the
-number of open approvals and deferred calls (`:pending`). A record status
-(`:pending`, `:ready`, `:completed`, `:failed`, `:denied`, `:expired`,
+number of open approvals and deferred calls (`:pending`). There is one
+header for the current execution of each logical ID in the namespace.
+Successive chat turns reuse the conversation ID and replace its current
+execution. `Continuation.get(store, id)` returns that execution's `:run_id`.
+For an audit history of confirmed turns, record each confirmed terminal in
+the host using the namespace, logical ID and run ID.
+
+A record status (`:pending`, `:ready`, `:completed`, `:failed`, `:denied`, `:expired`,
 `:cancelled` and others) describes the stored record's lifecycle; a run's outcome
 is the `ExAgent.Result` status, `:succeeded`, `:paused`, `:failed` or `:cancelled`.
 Follow a non-nil cursor by passing

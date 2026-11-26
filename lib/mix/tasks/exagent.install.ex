@@ -2,6 +2,10 @@ if Code.ensure_loaded?(Igniter) do
   defmodule Mix.Tasks.Exagent.Install do
     use Igniter.Mix.Task
     @shortdoc "Install ExAgent conversation infrastructure"
+
+    @impl Mix.Task
+    def run(argv), do: ExAgent.Install.check_task_result(super(argv))
+
     @impl true
     def info(_, _),
       do: %Igniter.Mix.Task.Info{

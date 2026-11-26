@@ -1000,6 +1000,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   the grading scope and the authorized source Store for C7 references.
   [Migration](guides/migration.md#durable-evaluation-exports)
 
+- The Phoenix installer and chat generator find the host's `Agents` module
+  by name, including when Phoenix's application and module directories
+  differ. Both Mix tasks report interrupted generation with a nonzero
+  exit. The generated chat selects a script-index codec for TestModel.
+  [Migration](guides/migration.md#phoenix-chat-and-job-integrations)
+
 - Eval baseline comparisons require a verified case digest on both sides.
   Use `:version` for custom evaluators and opaque case or built-in evaluator
   configuration. `Eval.Online` can reuse the evaluator's version. JSON v3
@@ -1169,6 +1175,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Adoption guides
 
+- The Phoenix recipe rehearses a remount on connected replicas and shows
+  a versioned root output guard and tenant-scoped reviewers. The C7 list
+  guide explains its current execution per logical ID. The audio guide
+  covers retention and later requests. The Eval guide shows JSON export
+  and how to use the exit code when publishing JUnit.
 - The 2.x cutover checklist covers model finishes, Events, Jobs, MCP, Eval
   and restored chat views. Configure the host Store and use `--model test`
   for the offline Doctor probe. Keep the Oban worker name and argument shape.

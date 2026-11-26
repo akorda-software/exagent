@@ -487,6 +487,18 @@ and continuation domain errors separately. Persisted records require no rewrite.
 
 ### Phoenix chat and job integrations
 
+The installer and chat generator locate the installed `Agents` module by
+name. Keep an existing `Agents` module in its host-owned path. Generation
+locates the router by module too. Both Mix tasks now exit nonzero when
+Igniter reports issues or the user declines its changes. Check the exit code
+before continuing to migrations or other setup steps.
+
+For a previously generated chat that uses TestModel, port the default codec
+selection in `Agents.Chat` from fresh output generated with `--model test`.
+The codec saves the script index. Keep the same TestModel template when
+restoring an active run. A host-supplied `:chat_codec` still takes precedence.
+[Framework integrations](recipes/framework-integrations.md#generate-a-phoenix-chat)
+
 Match `ExAgent.Message.Part.JobNotice` in custom model adapters and history
 consumers. Read its `job_id`, `status` and `tool_name`. Supply `Jobs.tools/2`
 or `Jobs.Durable.tools/2` for the originating scope in the agent's tools so

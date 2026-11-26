@@ -13,8 +13,10 @@ defmodule <%= @host %>.Agents.Chat do
   <% end %>
 
   def agent(_namespace) do
-    ExAgent.new(model: Application.get_env(:<%= @app %>, :chat_model, <%= @model %>), tools: [tool()])
+    ExAgent.new(model: model(), tools: [tool()])
   end
+
+  defp model, do: Application.get_env(:<%= @app %>, :chat_model, <%= @model %>)
 
   defp tool do
     ExAgent.Tool.new(name: "review_note", requires_approval: true, description: "Return a note after approval",
@@ -25,7 +27,24 @@ defmodule <%= @host %>.Agents.Chat do
   def continuation do
     ref = %{"id" => "chat", "version" => "1"}
     %{durability: :durable, expires_at: nil, lease_ms: 30_000, definition: ref,
-      policy: ref, model_ref: ref, model_codec: Application.get_env(:<%= @app %>, :chat_codec, ExAgent.Models.ReqLLM.codec())}
+      policy: ref, model_ref: ref, model_codec: Application.get_env(:<%= @app %>, :chat_codec, default_codec(model()))}
+  end
+
+  defp default_codec("test"), do: test_codec()
+  defp default_codec("test:" <> _label), do: test_codec()
+  defp default_codec(%ExAgent.Models.Test{}), do: test_codec()
+  defp default_codec(_model), do: ExAgent.Models.ReqLLM.codec()
+
+  defp test_codec do
+    %{
+      dump: fn %ExAgent.Models.Test{index: index} when is_integer(index) and index >= 0 ->
+        {:ok, %{"index" => index}}
+      end,
+      load: fn %ExAgent.Models.Test{} = model, %{"index" => index}
+               when is_integer(index) and index >= 0 ->
+        {:ok, %{model | index: index}}
+      end
+    }
   end
 
   def authorize(scope, _operation, %{id: id}) do

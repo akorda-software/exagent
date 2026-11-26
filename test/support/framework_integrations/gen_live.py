@@ -9,6 +9,10 @@ import subprocess
 import tempfile
 
 
+def rename_host(source):
+    return source.replace("ChatHost", "SupportSaaS").replace("chat_host", "support_saas")
+
+
 def qualify(args, root):
     work = Path(tempfile.mkdtemp(prefix="gen-live-", dir=args.artifacts_parent)).resolve()
     print(work, flush=True)
@@ -24,9 +28,9 @@ def qualify(args, root):
             shutil.copy2(src, dest)
     skeleton = root / "test/fixtures/phx_skeleton"
     for source in skeleton.rglob("*.source"):
-        dest = consumer / source.relative_to(skeleton).with_suffix("")
+        dest = consumer / rename_host(str(source.relative_to(skeleton).with_suffix("")))
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, dest)
+        dest.write_text(rename_host(source.read_text()))
 
     mix = work / "mix"
     shutil.copytree(os.environ["MIX_ARCHIVES"], mix / "archives")
@@ -38,33 +42,42 @@ def qualify(args, root):
                EXAGENT_OFFLINE="1", EXAGENT_FRAMEWORK_CORE=str(core), PGUSER=getpass.getuser())
     report = {"passed": False, "commands": [], "consumer_lock_sha256": checksum(consumer / "mix.lock")}
 
-    def command(label, argv, timeout=120):
+    def command(label, argv, timeout=120, *, expected=0, diagnostic=None):
         log = work / (label + ".log")
         with log.open("wb") as output:
             result = subprocess.run(argv, cwd=consumer, env=env, stdout=output,
                                     stderr=subprocess.STDOUT, timeout=timeout)
         report["commands"].append(dict(argv=list(map(str, argv)), exit=result.returncode,
-                                       log=log.name, sha256=checksum(log)))
+                                       expected_exit=expected, log=log.name, sha256=checksum(log)))
         print(label, result.returncode, flush=True)
-        result.check_returncode()
+        if result.returncode != expected:
+            raise RuntimeError(f"{label} exited {result.returncode}, expected {expected}: {log}")
+        if diagnostic and diagnostic not in log.read_text():
+            raise RuntimeError(f"{label} did not report {diagnostic!r}: {log}")
 
     try:
         command("dependencies", ["mix", "deps.get", "--check-locked"], 300)
         command("compile-deps", ["mix", "deps.compile"], 600)
+        command("missing-install", ["mix", "exagent.gen.live", "Chat", "--yes"],
+                expected=1, diagnostic="Run mix exagent.install first")
+        command("unknown-repo", ["mix", "exagent.install", "--repo", "Unknown.Repo", "--yes"],
+                expected=1, diagnostic="Unknown Ecto Repo: Unknown.Repo")
         command("install", ["mix", "exagent.install", "--yes"])
-        command("generate", ["mix", "exagent.gen.live", "Chat", "--yes"])
+        generate = ["mix", "exagent.gen.live", "Chat", "--model", "test", "--yes"]
+        command("generate", generate)
         def sources():
             return {str(p.relative_to(consumer)): checksum(p) for directory in ("config", "lib", "test", "priv")
                     for p in (consumer / directory).rglob("*") if p.is_file()}
         report["generated"] = sources()
         command("repeat-install", ["mix", "exagent.install", "--yes"])
-        command("repeat-generate", ["mix", "exagent.gen.live", "Chat", "--yes"])
+        command("repeat-generate", generate)
         if sources() != report["generated"]:
             raise ValueError("repeated generation changed the consumer")
-        shutil.copy2(root / "test/support/framework_integrations/admission_remount_test.exs.source",
-                     consumer / "test/chat_host_web/admission_remount_test.exs")
+        admission_test = root / "test/support/framework_integrations/admission_remount_test.exs.source"
+        (consumer / "test/support_saa_s_web/admission_remount_test.exs").write_text(
+            rename_host(admission_test.read_text()))
         command("compile", ["mix", "compile", "--force", "--warnings-as-errors"])
-        hooks = consumer / "_build/test/phoenix-colocated/chat_host/ChatHostWeb.ChatLive.Show"
+        hooks = consumer / "_build/test/phoenix-colocated/support_saas/SupportSaaSWeb.ChatLive.Show"
         (admission_hook,) = hooks.glob("*.js")
         command("browser-admission", ["node", root / "test/support/framework_integrations/admission_hook_test.mjs",
                                       admission_hook])
@@ -75,19 +88,21 @@ def qualify(args, root):
         command("tests", ["mix", "test", "--warnings-as-errors", "--seed", "0"])
         # Compile the no-auth golden with the production guard in a separate VM.
         local_agent = root / "test/fixtures/gen_live/golden/no_auth/lib/chat_host/agents/chat.ex.source"
+        local_source = work / "no-auth-chat.ex"
+        local_source.write_text(rename_host(local_agent.read_text()))
         command("no-auth-production", ["mix", "run", "--no-start", "-e", """
           Mix.env(:prod)
           Code.compiler_options(ignore_module_conflict: true)
           Code.compile_file(hd(System.argv()))
           blocked = try do
-            ChatHost.Agents.namespace(:local)
+            SupportSaaS.Agents.Chat.namespace(:local)
           rescue
             e in RuntimeError -> e.message
           end
           "Unauthenticated chat is disabled in production" = blocked
-          Application.put_env(:chat_host, :allow_unauthenticated_chat, true)
-          "local" = ChatHost.Agents.namespace(:local)
-        """, "--", local_agent])
+          Application.put_env(:support_saas, :allow_unauthenticated_chat, true)
+          "local" = SupportSaaS.Agents.Chat.namespace(:local)
+        """, "--", local_source])
         report["passed"] = True
     finally:
         if (data / "postmaster.pid").exists():

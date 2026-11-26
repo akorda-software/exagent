@@ -17,6 +17,10 @@ stops only after Oban drains. It refuses an existing `Agents` module that lacks
 `server_options/1`. A project without a Repo receives an ephemeral ETS store. Generating the chat requires a Repo
 and Oban configured for that same database. Select the chat model with
 `--model` and the authenticated scope module with `--scope`.
+Use `--model test` for an offline chat with a durable TestModel binding.
+The generated codec saves the TestModel script index and loads it into the
+host's current model template. ReqLLM uses its stateless codec. Set
+`:chat_codec` when supplying a custom model with its own persisted state.
 For a single-user local app, `--no-auth` generates a fixed actor. Enabling
 this variant in production requires the host setting
 `config :my_app, :allow_unauthenticated_chat, true`.
@@ -31,6 +35,38 @@ for the authenticated owner. These include chats with continuations and
 newly created chats. `MyApp.Chat.get!(scope, id)` checks ownership again on open.
 [Snapshot headers](../durability-and-approvals.md#browse-conversation-headers)
 cover chats persisted in snapshot mode.
+
+### Deploy two replicas
+
+Point both replicas at the same PostgreSQL database and ExAgent tables.
+Use the same conversation namespace, Oban configuration and durable bindings.
+Connect the BEAM nodes with your release's node discovery and a shared
+distribution cookie. Use the same Phoenix session and LiveView signing
+settings on both replicas. In the application supervisor on each node,
+add `registry: :global` to the installed child:
+
+```elixir
+{ExAgent.Conversations,
+ name: MyApp.Agents.Conversations,
+ server: {MyApp.Agents, :server_options, []},
+ registry: :global}
+```
+
+Rehearse with TestModel against disposable data:
+
+1. Check that `Node.list()` on each node contains the peer. Open a chat on
+   replica B and complete a turn. Open the same authorized chat on replica A.
+   Check that the first turn is visible and that `Conversations.whereis/2`
+   for the conversation key on A returns a PID on B.
+2. Send a second turn through B while A's view is still mounted. Verify that
+   A receives the turn live. Reload the page on A and check that both
+   confirmed turns appear once.
+3. After both turns confirm, stop B. Reopen the chat on A and check that the
+   replacement owner restores both turns from PostgreSQL.
+
+The registry locates the owner across connected nodes. C7 uses the Store
+to arbitrate turn admission during a partition.
+[Cluster behavior](../runtime-and-events.md#start-a-conversation)
 
 ## LiveView events and reconnect
 
@@ -62,9 +98,28 @@ Structured output, an output guardrail or any output validator sets the flag
 for the whole root run. Both readers see progress during validation
 and retries, then see the accepted value on success. A remount restores
 retained accepted rows from the conversation snapshot. Protected assistant
-rows without acceptance evidence stay hidden. The
-generated durable configuration supports root input guards. For output guards
-configure a live Server with `continuation: nil` in the host's bindings.
+rows without acceptance evidence stay hidden.
+
+Add a root output guard in the generated `Agents.Chat` module:
+
+```elixir
+def agent(_namespace) do
+  guard = ExAgent.Guardrail.output("public-reply", fn reply ->
+    if MyApp.PublicReplies.allowed?(reply), do: :ok, else: {:tripwire, "unapproved_reply"}
+  end)
+
+  ExAgent.new(model: model(), tools: [tool()], capabilities: [guard])
+end
+
+defp policy_ref, do: %{"id" => "public-reply", "version" => "1"}
+```
+
+Set `policy: policy_ref()` in `continuation/0` and implement
+`MyApp.PublicReplies.allowed?/1` as a pure check of the final value.
+Bump the policy version when the check or its settings change. Keep the
+original policy and definition available to resume runs that started with
+them. After a veto, remounting still shows earlier accepted replies.
+[Versioned guardrails](../durability-and-approvals.md#bind-guardrails-to-a-continuation)
 
 The LiveView reads only from the PID of the authorized conversation.
 The browser hook saves the nonce and expiry in tab storage before dispatch.
@@ -94,6 +149,34 @@ scope, owner, request identity and Repo. In one Repo transaction it calls
 only when the reply contains a continuation. Approve, deny with a message,
 or submit edited arguments if the request offers editing. A denial with an
 empty reason records the default denial message.
+
+For tenant-owned chats, resolve `namespace(scope)` from the authenticated
+server-side scope. The generated `owner_id` then stores the tenant namespace.
+Keep the namespace and request checks in `decide/4`. In `authorize/3`, check
+the caller's current membership and role in that tenant and load the target
+chat through the scoped query. Return the reviewer's individual ID. C7 stores
+that string as the actor for the decision.
+
+```elixir
+def authorize(%MyApp.Accounts.Scope{user: %{id: user_id}} = scope, operation, %{id: id})
+    when operation in [:approve, :deny] do
+  tenant_id = namespace(scope)
+
+  with {:ok, %{role: :reviewer}} <- MyApp.Accounts.fetch_membership(tenant_id, user_id),
+       %{owner_id: ^tenant_id} <- Chat.get!(scope, id) do
+    {:ok, "user/#{user_id}"}
+  else
+    _ -> {:error, :unauthorized}
+  end
+end
+
+def authorize(_, _, _), do: {:error, :unauthorized}
+```
+
+`fetch_membership/2` is a host query for an active membership by tenant and
+user. The example permits approval and denial. Check edit authority separately
+before adding `:edit`. If user IDs are unique only within each tenant, include
+the tenant in the actor ID.
 
 `Agents.ResumeWorker` loads the conversation row from the job's ID and uses
 its owner and ID to call `Server.resume/1` through `Conversations.call/4`

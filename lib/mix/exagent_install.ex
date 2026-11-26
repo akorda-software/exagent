@@ -1,10 +1,16 @@
 if Code.ensure_loaded?(Igniter) do
   defmodule ExAgent.Install do
     @moduledoc false
+    alias Igniter.Code.{Common, Function}
     alias Igniter.Libs.Ecto
     alias Igniter.Project.{Application, Config, Deps}
     alias Igniter.Project.Module, as: ProjectModule
-    alias Igniter.Code.Common
+    alias Sourceror.Zipper
+
+    def check_task_result(result) when result in [:issues, :changes_aborted],
+      do: exit({:shutdown, 1})
+
+    def check_task_result(result), do: result
 
     defp options!(i) do
       # Igniter has already parsed its own global flags and grouped task arguments.
@@ -34,30 +40,24 @@ if Code.ensure_loaded?(Igniter) do
 
     # The Conversations child calls Agents.server_options/1; never wire a foreign module.
     defp install(i, repo, opts) do
-      agents = Module.concat(ProjectModule.module_name_prefix(i), Agents)
+      host = ProjectModule.module_name_prefix(i)
 
-      case ProjectModule.find_module(i, agents) do
+      case find_agents(i, host) do
         {:ok, {i, _source, zipper}} ->
-          if Igniter.Code.Function.move_to_def(zipper, :server_options, 1) == :error,
-            do: Igniter.add_issue(i, "#{inspect(agents)} exists without server_options/1"),
-            else: configure(i, repo, opts)
+          if Function.move_to_def(Zipper.subtree(zipper), :server_options, 1) == :error,
+            do: Igniter.add_issue(i, "#{inspect(host)}.Agents exists without server_options/1"),
+            else: configure(i, host, repo, opts, false)
 
         {:error, i} ->
-          configure(i, repo, opts)
+          configure(i, host, repo, opts, true)
       end
     end
 
-    defp configure(i, repo, opts) do
+    defp find_agents(i, host), do: ProjectModule.find_module(i, Module.concat(host, Agents))
+
+    defp configure(i, host, repo, opts, create_agents?) do
       app = Application.app_name(i)
-      host = ProjectModule.module_name_prefix(i)
       agents = Module.concat(host, Agents)
-      endpoint = Igniter.Libs.Phoenix.web_module_name(i, Endpoint)
-
-      bus =
-        if opts[:pubsub],
-          do: inspect(Module.concat([opts[:pubsub]])),
-          else: "Application.fetch_env!(#{inspect(app)}, #{inspect(endpoint)})[:pubsub_server]"
-
       table = opts[:table] || "exagent_snapshots"
       ExAgent.Store.Postgres.migration_sql(:up, version: 1, table: table)
 
@@ -106,13 +106,29 @@ if Code.ensure_loaded?(Igniter) do
         end
 
       i =
-        template(i, "agents", "lib/#{app}/agents.ex",
-          host: inspect(host),
-          app: app,
-          repo: inspect(repo),
-          table: inspect(table),
-          bus: bus
-        )
+        if create_agents? do
+          endpoint = Igniter.Libs.Phoenix.web_module_name(i, Endpoint)
+
+          bus =
+            if opts[:pubsub],
+              do: inspect(Module.concat([opts[:pubsub]])),
+              else:
+                "Application.fetch_env!(#{inspect(app)}, #{inspect(endpoint)})[:pubsub_server]"
+
+          assigns = [
+            host: inspect(host),
+            app: app,
+            repo: inspect(repo),
+            table: inspect(table),
+            bus: bus
+          ]
+
+          template(i, "agents", ProjectModule.proper_location(i, agents), assigns,
+            on_exists: :error
+          )
+        else
+          i
+        end
 
       child =
         {ExAgent.Conversations,
@@ -131,22 +147,26 @@ if Code.ensure_loaded?(Igniter) do
     end
 
     def generate(i) do
-      app = Application.app_name(i)
-      host = ProjectModule.module_name_prefix(i)
       opts = options!(i)
+      host = ProjectModule.module_name_prefix(i)
+
+      with "Chat" <- i.args.positional[:Chat],
+           {:ok, {i, _source, agents}} <- find_agents(i, host) do
+        generate_installed(i, host, agents, opts)
+      else
+        {:error, i} -> Igniter.add_issue(i, "Run mix exagent.install first")
+        _ -> Igniter.add_issue(i, "Expected mix exagent.gen.live Chat")
+      end
+    end
+
+    defp generate_installed(i, host, agents, opts) do
+      app = Application.app_name(i)
       auth = Keyword.get(opts, :auth, true)
       scope = Module.concat([opts[:scope] || "#{inspect(host)}.Accounts.Scope"])
       {i, repos} = Ecto.list_repos(i)
-      agents = "lib/#{app}/agents.ex"
       {scope_exists?, i} = ProjectModule.module_exists(i, scope)
 
       cond do
-        i.args.positional[:Chat] != "Chat" ->
-          Igniter.add_issue(i, "Expected mix exagent.gen.live Chat")
-
-        !Igniter.exists?(i, agents) ->
-          Igniter.add_issue(i, "Run mix exagent.install first")
-
         repos == [] ->
           Igniter.add_issue(i, "Chat requires a PostgreSQL Repo")
 
@@ -156,27 +176,18 @@ if Code.ensure_loaded?(Igniter) do
         auth and !scope_exists? ->
           Igniter.add_issue(i, "Generate authentication first or explicitly pass --no-auth")
 
+        repo = installed_repo(agents, repos) ->
+          generate(i, app, host, repo, auth, scope, opts)
+
         true ->
-          i = Igniter.include_existing_file(i, agents)
+          Igniter.add_issue(i, "Configure the installed Agents.repo/0 with a PostgreSQL Repo")
+      end
+    end
 
-          source =
-            Rewrite.source!(i.rewrite, agents)
-            |> Rewrite.Source.get(:content)
-            |> Code.string_to_quoted!()
-
-          repo =
-            Enum.find(repos, fn repo ->
-              Enum.any?(Macro.prewalker(source), fn
-                {:def, _, [{:repo, _, _}, [do: value]]} -> Macro.to_string(value) == inspect(repo)
-                _ -> false
-              end)
-            end)
-
-          if repo do
-            generate(i, app, host, repo, auth, scope, opts)
-          else
-            Igniter.add_issue(i, "Configure the installed Agents.repo/0 with a PostgreSQL Repo")
-          end
+    defp installed_repo(agents, repos) do
+      case Function.move_to_def(Zipper.subtree(agents), :repo, 0) do
+        {:ok, body} -> Enum.find(repos, &Common.nodes_equal?(body, &1))
+        :error -> nil
       end
     end
 
@@ -234,7 +245,7 @@ if Code.ensure_loaded?(Igniter) do
         [:exagent_chat],
         Module.concat(host, Agents.Chat)
       )
-      |> routes(app, auth)
+      |> routes(Module.concat(web, Router), auth)
     end
 
     defp migration_timestamp(i, repo) do
@@ -255,26 +266,34 @@ if Code.ensure_loaded?(Igniter) do
       )
     end
 
-    defp routes(i, app, auth) do
-      Igniter.update_elixir_file(i, "lib/#{app}_web/router.ex", fn root ->
-        with {:ok, block} <-
-               Common.move_to(root, &route_block?(&1.node, auth)),
-             {:ok, body} <- Common.move_to_do_block(block) do
-          if Macro.to_string(body.node) =~ ~r/live\(?\s*"\/chat"/ do
-            {:ok, root}
-          else
-            {:ok,
-             Common.add_code(
-               body,
-               ~s(live "/chat", ChatLive.Index, :index\nlive "/chat/:id", ChatLive.Show, :show)
-             )}
-          end
+    defp routes(i, router, auth) do
+      case ProjectModule.find_and_update_module(i, router, &add_routes(&1, auth)) do
+        {:ok, i} ->
+          i
+
+        {:error, i} ->
+          Igniter.add_issue(i, "Could not find the Phoenix router #{inspect(router)}")
+      end
+    end
+
+    defp add_routes(root, auth) do
+      with {:ok, block} <-
+             Common.move_to(Zipper.subtree(root), &route_block?(&1.node, auth)),
+           {:ok, body} <- Common.move_to_do_block(block) do
+        if Macro.to_string(body.node) =~ ~r/live\(?\s*"\/chat"/ do
+          {:ok, root}
         else
-          _ ->
-            {:error,
-             "No matching #{if auth, do: "authenticated live_session", else: "browser scope"} in router"}
+          {:ok,
+           Common.add_code(
+             body,
+             ~s(live "/chat", ChatLive.Index, :index\nlive "/chat/:id", ChatLive.Show, :show)
+           )}
         end
-      end)
+      else
+        _ ->
+          {:error,
+           "No matching #{if auth, do: "authenticated live_session", else: "browser scope"} in router"}
+      end
     end
 
     defp route_block?({:live_session, _, _} = node, true) do
@@ -308,11 +327,11 @@ if Code.ensure_loaded?(Igniter) do
 
     defp route_block?(_, _), do: false
 
-    defp template(i, name, path, assigns) do
+    defp template(i, name, path, assigns, opts \\ [on_exists: :skip]) do
       template =
         :exagent |> :code.priv_dir() |> Path.join("templates/exagent.gen.live/#{name}.eex")
 
-      Igniter.copy_template(i, template, path, assigns, on_exists: :skip)
+      Igniter.copy_template(i, template, path, assigns, opts)
     end
   end
 else

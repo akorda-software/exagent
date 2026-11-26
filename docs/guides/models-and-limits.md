@@ -414,6 +414,17 @@ before IO with `%RequestError{reason: {:attachment_limit, :audio}}`. An
 unqualified MIME, model or profile fails with
 `%RequestError{reason: {:unsupported, :modality}}`. The full Base64 history
 still spends `:max_history_bytes` and the persisted continuation limits.
+
+Later model requests resend audio that remains in their message history.
+This includes text-only follow-ups after restoring a durable Server. The
+`:chat` history projection renders text and can omit a clip still present in
+the full history. Apply the host's retention policy when building
+`:message_history` for a new turn. Remove expired clips or replace them
+with a text summary while preserving the message structure. Pass the
+filtered history explicitly to `ExAgent.run/3`, `Server.chat/3` or
+`Server.send_message/3`. C7 resume uses the saved history. Apply storage
+expiry separately to existing checkpoints, journals and backups.
+
 The audio wire is verified offline with ReqLLM 1.31.0. A real WAV probe is
 available as the opt-in `:gemini_audio` integration test.
 

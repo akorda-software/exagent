@@ -7,6 +7,28 @@ defmodule ChatHostWeb.AdmissionRemountTest do
 
   setup :register_and_log_in_user
 
+  test "the generated test model restores its completed turn", %{conn: conn, scope: scope} do
+    assert Application.fetch_env(:chat_host, :chat_codec) == :error
+    assert %Test{} = Agents.Chat.agent(Agents.namespace(scope)).model
+    row = Chat.create(scope)
+    conversation = {row.owner_id, row.id}
+    path = ~p"/chat/#{row.id}"
+    {:ok, owner} = Conversations.ensure(Agents.Conversations, conversation)
+
+    try do
+      assert {:ok, %{output: "a test response"}} = Server.chat(owner, "Offline question")
+      assert {:ok, %{status: :completed}} = Server.continuation(owner)
+      :ok = Conversations.stop(Agents.Conversations, conversation)
+
+      {:ok, view, _} = live(conn, path)
+      refute Conversations.whereis(Agents.Conversations, conversation) == owner
+      assert has_element?(view, "#messages p", "Offline question")
+      assert has_element?(view, "#messages p", "a test response")
+    after
+      Conversations.stop(Agents.Conversations, conversation)
+    end
+  end
+
   test "remount recovers the stored key when the first LiveView dies before replying", %{
     conn: conn,
     scope: scope

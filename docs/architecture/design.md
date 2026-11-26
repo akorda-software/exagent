@@ -885,9 +885,15 @@ y el llamante reciben `step` y `correction_id`. Un run que termina libera a
 los pendientes con `:run_not_active`. Si se interrumpe la confirmación del
 lote en curso, el resultado puede ser `:result_unconfirmed`.
 
-La integración Phoenix recomendada es el chat generado, propiedad del host;
-`gen-live` verifica la app y PostgreSQL con Models.Test. Para runs sin Server
-se conserva la receta `job_dispatch.ex`.
+La integración Phoenix recomendada es el chat generado, propiedad del host.
+El instalador y el generador buscan `Agents` por módulo con Igniter.
+El generador localiza el router del mismo modo. Cada task conserva el
+diagnóstico de Igniter y falla en la CLI ante un issue o un rechazo. Con
+Models.Test, el binding guarda el índice del guion y restaura el modelo
+que aporta el host. Un codec configurado por el host tiene prioridad.
+`gen-live` verifica la app y PostgreSQL con Models.Test en una app cuyo
+nombre difiere de la forma snake del módulo. Para runs sin Server se
+conserva la receta `job_dispatch.ex`.
 
 El chat generado se adjunta al dueño con `delivery: :demand`. Lee
 `history_page/2` al montar, ante un hueco o un terminal, y al pedir filas
@@ -2306,6 +2312,24 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Pruebas de Eval, CLI y ETS en la suite offline. PostgreSQL
   17.4 privado verificó reservas con plazos distintos, marcas heredadas
   y terminales de dos workers del mismo tenant.
+
+### 2026-11-26 — Rutas del chat y persistencia offline en el generador (ola 18)
+
+- **Problema.** Igniter colocó `SupportSaaS.Agents` según el módulo. El
+  generador buscó en la ruta de `:support_saas` y salió con código cero
+  después del diagnóstico. El codec de ReqLLM rechazó el TestModel del chat.
+- **Decisión.** Resolver `Agents` y Router mediante Igniter. Dar código 1 a
+  issues y cambios rechazados en ambas tasks directas. Elegir un codec de
+  índice para TestModel y conservar la configuración explícita del host.
+- **Alternativas.** Buscar una segunda ruta fija seguiría excluyendo módulos
+  movidos por el host. Un codec elegido al generar quedaría desfasado
+  cuando el host cambia el modelo en su configuración.
+- **Impacto y migración.** La CLI falla si se interrumpe la generación.
+  Portar el codec a las apps que ya copiaron el chat y usan TestModel.
+  Los registros conservan sus formatos y las copias sus rutas.
+  [Migración](../guides/migration.md#phoenix-chat-and-job-integrations)
+- **Evidencia.** Goldens de ambos modos, módulos en rutas personalizadas y
+  `gen-live` con salida de CLI y restauración del chat con PostgreSQL.
 
 ### 2026-11-26 — Correcciones de QA de la ola 16 (ola 17)
 
