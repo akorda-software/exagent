@@ -5,6 +5,7 @@ defmodule ExAgent.Continuation.Transition do
 
   alias ExAgent.Continuation.{
     Approval,
+    Authority,
     Budget,
     Deferral,
     Outcome,
@@ -12,6 +13,7 @@ defmodule ExAgent.Continuation.Transition do
     GuardrailEvidence,
     HandoffJournal,
     JobAdmission,
+    Lease,
     ModelRecovery,
     Retry,
     ToolEvidence
@@ -20,7 +22,7 @@ defmodule ExAgent.Continuation.Transition do
   alias ExAgent.Tool.JSON
   alias ExAgent.Observability.OpenTelemetry
 
-  @operations ~w(create create_cancelled start claim release_claim job_refuse_request job_hold_request checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call recover reconcile reconcile_model retry_effect acknowledge_history finish expire cancel delete pause decide supply_result reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete node_fail frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed handoff)
+  @operations ~w(create create_cancelled start claim renew_lease release_claim job_refuse_request job_hold_request checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call recover reconcile reconcile_model retry_effect acknowledge_history finish expire cancel delete pause decide supply_result reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete node_fail frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed handoff)
   @command_fields ~w(record_id operation operation_id actor_id payload)
 
   # The adapter invokes this while holding its write boundary and supplies UTC ms.
@@ -33,6 +35,17 @@ defmodule ExAgent.Continuation.Transition do
 
   # Store writers can persist the bytes produced by the commit validation.
   # A receipt replay or deletion has no document bytes to write.
+  def apply_encoded(current, key, _, %{"operation" => "renew_lease"} = request, now) do
+    with true <- Record.timestamp?(now) or {:error, :invalid_time},
+         {:ok, request} <- command(request),
+         {:ok, _} <- current_history(current, key, request),
+         {:ok, until_ms} <- Lease.extend(Lease.project(current), request, now),
+         next = Lease.put_until(current, until_ms),
+         {:ok, bytes} <- Record.encode(next, key) do
+      {:ok, {%{record: next, receipt: nil, replayed: false, lease_until: until_ms}, bytes}}
+    end
+  end
+
   def apply_encoded(current, key, expected, command, now) do
     with {:ok, _} <- Record.key(key),
          {:ok, command} <- command(command),
@@ -59,6 +72,7 @@ defmodule ExAgent.Continuation.Transition do
            Record.text?(command["operation_id"]) and Record.text?(command["actor_id"]) and
              Record.text?(command["record_id"]),
          true <- is_map(command["payload"]),
+         true <- command["operation"] != "renew_lease" or Lease.request?(command["payload"]),
          {:ok, bytes} <- Record.canonical(command),
          true <- byte_size(bytes) <= Record.max_bytes() do
       {:ok, command}
@@ -388,15 +402,18 @@ defmodule ExAgent.Continuation.Transition do
         {:error, :attempt_reused}
 
       true ->
+        lease_until = Authority.minimum(p["lease_until"], Lease.limit(effective))
+
         with {:ok, progress} <- Budget.claim(Budget.tighten(e["progress"], p["active_limit_ms"])) do
           {:ok,
            put_execution(
              r,
              Map.merge(
                Map.delete(effective, "pause_trace"),
-               Map.merge(Map.take(p, ~w(owner_id attempt_id lease_until)), %{
+               Map.merge(Map.take(p, ~w(owner_id attempt_id)), %{
                  "state" => "claimed",
                  "fence" => e["fence"] + 1,
+                 "lease_until" => lease_until,
                  "progress" => progress
                })
              )
@@ -409,12 +426,13 @@ defmodule ExAgent.Continuation.Transition do
   # Recognize earlier receipts, but never create a fresh release from this command.
   defp reduce(_, "release_claim", _, _), do: {:error, :invalid_transition}
 
-  # The Jobs writer observed refusal at the request gate. The Store verifies
-  # that the live claim still owns the initial, effect-free frame.
+  # The Jobs writer observed refusal at the request gate. A matching epoch
+  # can close the effect-free frame at its deadline without extending the
+  # lease. A lease lost before the deadline still requires recovery.
   defp reduce(r, "job_refuse_request", p, now) do
     e = r["execution"]
 
-    with :ok <- worker(r, p, ~w(refusal active_budget), now),
+    with :ok <- worker(r, p, ~w(refusal active_budget), now, :finish_at_deadline),
          true <- JobAdmission.initial?(r) and JobAdmission.refusal?(p["refusal"]),
          true <- Budget.valid?(p["active_budget"]) do
       progress =
@@ -2661,7 +2679,7 @@ defmodule ExAgent.Continuation.Transition do
   defp reused_attempt?(r, p),
     do: Enum.any?(r["receipts"], fn {_, receipt} -> receipt["attempt_id"] == p["attempt_id"] end)
 
-  defp worker(r, p, fields, now) do
+  defp worker(r, p, fields, now, mode \\ :live) do
     e = r["execution"]
 
     cond do
@@ -2671,7 +2689,8 @@ defmodule ExAgent.Continuation.Transition do
       e["state"] != "claimed" or Enum.any?(~w(owner_id attempt_id fence), &(p[&1] !== e[&1])) ->
         {:error, :stale_owner}
 
-      e["lease_until"] <= now ->
+      e["lease_until"] <= now and
+          not (mode == :finish_at_deadline and Lease.deadline_reached?(e, now)) ->
         {:error, :lease_expired}
 
       true ->

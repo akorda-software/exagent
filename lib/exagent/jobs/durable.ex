@@ -23,7 +23,7 @@ if Code.ensure_loaded?(Oban) do
     """
 
     alias ExAgent.{Continuation, Jobs, Options, Store}
-    alias ExAgent.Continuation.{JobAdmission, Record, Writer}
+    alias ExAgent.Continuation.{JobAdmission, Lease, Record, Writer}
     alias ExAgent.Jobs.Job
     alias ExAgent.Jobs.Durable.Storage
     alias ExAgent.Message.Part.JobNotice
@@ -206,7 +206,9 @@ if Code.ensure_loaded?(Oban) do
     immutable expiry. Repeating identical input returns the same ID. A changed
     definition, prompt or budget returns `{:error, :conflict}`. Options are
     `:request_limit` (default 50), `:active_time_limit_ms` (default nil) and
-    `:lease_ms` (default 60000). The job can only tighten the agent's limits.
+    `:lease_ms` (default 60000). The live worker renews its execution claim
+    until completion, approval or the job's deadline or expiry. The job can
+    only tighten the agent's limits.
     A committed receipt remains readable during an Oban restart. A new delivery
     requires the handle's configured Repo and prefix or returns `{:error, :unavailable}`.
     """
@@ -375,7 +377,11 @@ if Code.ensure_loaded?(Oban) do
       with {:ok, _} <- expiry(id),
            {:ok, row} <- read_status_row(h, id),
            {:ok, status, record} <- inspect_run(h, row) do
-        {diagnostic, error} = JobAdmission.diagnostics(record, status)
+        {diagnostic, error} =
+          case JobAdmission.diagnostics(record, status) do
+            {nil, nil} -> lease_diagnostics(record, status)
+            diagnostics -> diagnostics
+          end
 
         {:ok,
          %Job{
@@ -391,6 +397,17 @@ if Code.ensure_loaded?(Oban) do
          }}
       end
     end
+
+    defp lease_diagnostics(%{"execution" => %{"state" => "claimed"} = e}, :recovery_required) do
+      reason =
+        if Lease.deadline_reached?(e, e["lease_until"]),
+          do: :deadline_exceeded,
+          else: :continuation_lease_expired
+
+      {ExAgent.ErrorProjection.diagnostic(reason), Atom.to_string(reason)}
+    end
+
+    defp lease_diagnostics(_, _), do: {nil, nil}
 
     defp retry_at(record, :ready) do
       with at when is_integer(at) <- JobAdmission.retry_at(record),

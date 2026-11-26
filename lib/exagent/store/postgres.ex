@@ -61,9 +61,9 @@ defmodule ExAgent.Store.Postgres do
 
   alias ExAgent.Server.{Admission, Snapshot}
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
-  alias ExAgent.Continuation.{Record, RunHeader, Storage, Transition}
+  alias ExAgent.Continuation.{Lease, Record, RunHeader, Storage, Transition}
   alias ExAgent.RuntimeIdentity
-  alias ExAgent.Store.Postgres.{Admissions, Segments}
+  alias ExAgent.Store.Postgres.{Admissions, Leases, Segments}
 
   @default_table "exagent_snapshots"
   @clock_sql "floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint"
@@ -524,11 +524,24 @@ defmodule ExAgent.Store.Postgres do
 
   @impl true
   def load_record(config, key) do
-    db = conf(config)
+    {repo, table, segments?} = conf(config)
+    {source, fields} = record_projection(table, segments?)
 
-    with {:ok, physical} <- Record.key(key),
-         {:ok, binary} <- load_document(db, Storage.physical(physical)) do
-      Storage.record(binary, key)
+    sql =
+      "SELECT #{Enum.join(fields, ", ")} FROM #{source} WHERE root.key = $1#{root_filter(segments?)}"
+
+    with {:ok, physical} <- Record.key(key) do
+      case private_query(repo, sql, [Storage.physical(physical)]) do
+        {:ok, %{rows: [row]}} ->
+          with {:ok, {bytes, lease}} <- record_document(row),
+               do: Storage.record(bytes, key, lease)
+
+        {:ok, %{rows: []}} ->
+          {:error, :not_found}
+
+        {:error, _} = error ->
+          error
+      end
     end
   end
 
@@ -580,6 +593,32 @@ defmodule ExAgent.Store.Postgres do
   end
 
   @impl true
+  def transition(config, key, _, %{"operation" => "renew_lease"} = command) do
+    {repo, table, _} = db = conf(config)
+
+    with {:ok, physical} <- Record.key(key),
+         {:ok, command} <- Transition.command(command) do
+      physical = Storage.physical(physical)
+      remaining = command["payload"]["lease_until"] - System.system_time(:millisecond)
+      timeout = min(max(1, remaining), 5_000)
+
+      transaction(
+        repo,
+        fn ->
+          with :ok <- Leases.lock_root(repo, table, physical),
+               {:ok, bytes} <- Leases.read(repo, table, physical),
+               {:ok, lease} <- lease_projection(bytes, db, physical, key),
+               {:ok, now} <- run_header_clock(repo, table),
+               {:ok, until_ms} <- Lease.extend(lease, command, now),
+               :ok <- Leases.write(repo, table, physical, %{lease | "lease_until" => until_ms}) do
+            {:ok, %{lease_until: until_ms}}
+          end
+        end,
+        timeout
+      )
+    end
+  end
+
   def transition(config, key, expected, command) do
     {repo, _, _} = db = conf(config)
 
@@ -588,10 +627,39 @@ defmodule ExAgent.Store.Postgres do
 
       transaction(repo, fn ->
         with {:ok, {binary, refs}} <- lock_document(db, physical),
-             {:ok, current} <- Storage.record(binary, key) do
-          transition_locked(db, physical, key, current, refs, expected, command)
+             {:ok, {current, lease?}} <- locked_record(db, physical, binary, key) do
+          transition_locked(db, physical, key, current, refs, expected, command, lease?)
         end
       end)
+    end
+  end
+
+  defp lease_projection(nil, db, physical, key) do
+    with {:ok, bytes} <- load_document(db, physical),
+         {:ok, record} <- Storage.record(bytes, key),
+         do: {:ok, Lease.project(record)}
+  end
+
+  defp lease_projection(bytes, _, _, _) do
+    case Jason.decode(bytes) do
+      {:ok, lease} when is_map(lease) -> {:ok, lease}
+      _ -> {:error, :invalid_record}
+    end
+  end
+
+  defp locked_record({repo, table, _}, physical, bytes, key) do
+    case Storage.record(bytes, key) do
+      {:ok, %{"execution" => %{"state" => "claimed"}} = record} ->
+        with {:ok, lease} <- Leases.read(repo, table, physical),
+             {:ok, record} <- Lease.overlay(record, lease) do
+          {:ok, {record, not is_nil(lease)}}
+        end
+
+      {:ok, record} ->
+        {:ok, {record, false}}
+
+      {:error, _} = error ->
+        error
     end
   end
 
@@ -603,7 +671,16 @@ defmodule ExAgent.Store.Postgres do
          do: {:ok, {bytes, nil}}
   end
 
-  defp transition_locked({repo, table, _} = db, physical, key, current, refs, expected, command) do
+  defp transition_locked(
+         {repo, table, _} = db,
+         physical,
+         key,
+         current,
+         refs,
+         expected,
+         command,
+         lease?
+       ) do
     with {:ok, now} <- run_header_clock(repo, table),
          {:ok, {result, binary}} <- Transition.apply_encoded(current, key, expected, command, now) do
       cond do
@@ -621,10 +698,17 @@ defmodule ExAgent.Store.Postgres do
           insert_record(db, physical, key, expected, command, binary)
 
         true ->
-          write_record(db, physical, refs, result, binary)
+          with {:ok, result} <- write_record(db, physical, refs, result, binary),
+               :ok <- clear_lease(db, physical, result.record, lease?) do
+            {:ok, result}
+          end
       end
     end
   end
+
+  defp clear_lease(_, _, %{"execution" => %{"state" => "claimed"}}, _), do: :ok
+  defp clear_lease(_, _, _, false), do: :ok
+  defp clear_lease({repo, table, _}, physical, _, true), do: Leases.clear(repo, table, physical)
 
   defp write_record({_, _, segments?} = db, physical, refs, result, binary) do
     header = RunHeader.encode(result.record, segments? and Segments.fragmented?(binary))
@@ -692,7 +776,8 @@ defmodule ExAgent.Store.Postgres do
           # A concurrent creator can win while our SELECT found no row. Re-read
           # under lock, allowing only identical receipt recovery or a conflict.
           with {:ok, {winner_bytes, _}} <- lock_document(db, physical),
-               {:ok, winner} when not is_nil(winner) <- Storage.record(winner_bytes, key),
+               {:ok, {winner, _}} when not is_nil(winner) <-
+                 locked_record(db, physical, winner_bytes, key),
                {:ok, now} <- clock(repo) do
             Transition.apply(winner, key, expected, command, now)
           else
@@ -733,7 +818,17 @@ defmodule ExAgent.Store.Postgres do
   defp scan_projection(table, _segments?, :headers),
     do: {table, ["continuation_header", "snapshot_revision <> '-1'"]}
 
-  defp scan_projection(table, segments?, :records), do: document_projection(table, segments?)
+  defp scan_projection(table, segments?, :records), do: record_projection(table, segments?)
+
+  defp record_projection(table, segments?) do
+    {_, fields} = document_projection(table, segments?)
+    {"#{table} AS root", fields ++ [Leases.projection(table, "root")]}
+  end
+
+  defp record_document(row) do
+    {fields, [lease]} = Enum.split(row, -1)
+    with {:ok, bytes} <- decode_document(fields), do: {:ok, {bytes, lease}}
+  end
 
   defp root_filter(true), do: " AND segment_parent IS NULL"
   defp root_filter(false), do: ""
@@ -766,10 +861,10 @@ defmodule ExAgent.Store.Postgres do
 
   defp scan_header(_), do: {:error, :invalid_store_return}
 
-  defp scan_document([_, nil]), do: {:error, :invalid_record}
+  defp scan_document([_, nil | _]), do: {:error, :invalid_record}
 
   defp scan_document([key | fields]) when is_binary(key) do
-    with {:ok, bytes} <- decode_document(fields), do: {:ok, {key, bytes}}
+    with {:ok, {bytes, lease}} <- record_document(fields), do: {:ok, {key, bytes, lease}}
   end
 
   defp scan_document(_), do: {:error, :invalid_store_return}
@@ -933,7 +1028,7 @@ defmodule ExAgent.Store.Postgres do
     end
   end
 
-  defp transaction(repo, fun) do
+  defp transaction(repo, fun, timeout \\ 5_000) do
     repo.transaction(
       fn ->
         result =
@@ -944,7 +1039,7 @@ defmodule ExAgent.Store.Postgres do
           {:error, reason} -> repo.rollback(reason)
         end
       end,
-      timeout: 5_000
+      timeout: timeout
     )
   end
 end

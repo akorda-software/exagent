@@ -289,7 +289,8 @@ defmodule ExAgent.SequenceIntentDispatchTest do
   end
 
   test "the model intent preserves an inherited receive timeout across a checkpoint", c do
-    task = launch(c, :stream, "model", c.config)
+    config = Map.put(c.config, :active_time_limit_ms, 4_000)
+    task = launch(c, :stream, "model", config)
     assert_receive {:intent_committed, writer}, 2000
     {:ok, record} = Store.load_record(c.store, :agent, "run")
     assert %{"timeout" => nil} = record["execution"]["progress"]["runtime"]["settings"]

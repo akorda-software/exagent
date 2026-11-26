@@ -122,7 +122,7 @@ if Code.ensure_loaded?(Oban) do
       update(
         h,
         row,
-        "phase = 'started', starting_until = #{@now} + $4::bigint",
+        "phase = 'started', starting_until = LEAST(expires_at, #{@now} + $4::bigint)",
         "phase = 'queued' AND expires_at > #{@now}",
         [lease_ms]
       )

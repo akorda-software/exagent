@@ -563,10 +563,12 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
     assert step_node(before, "A")["status"] == "completed"
     assert step_node(before, "B")["frame"]["run_id"] == run_id
     kill(run, [worker])
-    assert before === info(cfg)
+    # The live owner may renew its claim lease before the kill; nothing else may change.
+    stopped = info(cfg)
+    assert without_lease(before) === without_lease(stopped)
 
     flush_model_preflight()
-    {before, opening, response}
+    {stopped, opening, response}
   end
 
   defp flush_model_preflight do
@@ -748,6 +750,9 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
     {:ok, info} = Continuation.get(cfg.store, cfg.id, diagnostics: true)
     info
   end
+
+  defp without_lease(info),
+    do: update_in(info.record["execution"], &Map.delete(&1, "lease_until"))
 
   defp root(info), do: info.record["execution"]["progress"]["runtime"]
 

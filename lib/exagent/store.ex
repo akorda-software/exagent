@@ -58,7 +58,7 @@ defmodule ExAgent.Store do
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
   alias ExAgent.Store.{Cursor, Postgres, Scope}
   alias ExAgent.RuntimeIdentity
-  alias ExAgent.Continuation.{Record, RunHeader, Storage, Transition}
+  alias ExAgent.Continuation.{Lease, Record, RunHeader, Storage, Transition}
 
   @type agent_snapshot :: Snapshot.t()
   @type session_snapshot :: SessionSnapshot.t()
@@ -149,6 +149,8 @@ defmodule ExAgent.Store do
   # Confirm both the record and the receipt in one transaction. Each advances
   # the expected revision by one. Replay returns the original receipt and the
   # current record. Delete acknowledges only the removal of the expected row.
+  # renew_lease instead compares the claim epoch and horizon and acknowledges
+  # just the extended horizon. The semantic revision and receipts are untouched.
   @doc false
   @callback transition(term(), record_key(), :absent | pos_integer(), map()) ::
               {:ok, map()} | {:error, term()}
@@ -294,6 +296,16 @@ defmodule ExAgent.Store do
        do: :ok
 
   defp validate_reply(_, _, _, %{"operation" => "delete"}), do: {:error, :invalid_store_return}
+
+  defp validate_reply(%{lease_until: until_ms}, _, _, %{
+         "operation" => "renew_lease",
+         "payload" => p
+       }) do
+    if Lease.advanced?(p, until_ms), do: :ok, else: {:error, :invalid_store_return}
+  end
+
+  defp validate_reply(_, _, _, %{"operation" => "renew_lease"}),
+    do: {:error, :invalid_store_return}
 
   defp validate_reply(
          %{record: record, receipt: receipt, replayed: replayed},

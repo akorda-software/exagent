@@ -95,7 +95,12 @@ Each job owns its request budget (50 by default), tightened by the agent's
 limits, and a fixed UTC expiry embedded in its ID. Standalone tools use two
 local model steps. `:active_time_limit_ms` optionally adds a C7 active-time
 budget. An unconfirmed attempt can consume its whole reservation. Its budget
-stays spent after recovery. The default lease is 60 seconds.
+stays spent after recovery. The default lease is a 60-second recovery window.
+An active writer renews the claim through model and tool calls, up to the job's
+deadline or expiry. An elapsed execution lease gives state `:recovery_required`
+and, when there is no prior refusal diagnostic, `"continuation_lease_expired"`.
+If the lease reached the run's deadline or expiry first, the diagnostic is
+`"deadline_exceeded"`. [Recovery](../durability-and-approvals.md#reconcile-an-effect)
 
 * `Durable.status/2` reads a `%ExAgent.Jobs.Job{}` with the notice receipt in
   `:notification`. `Durable.wait/3` polls the same state for up to the supplied

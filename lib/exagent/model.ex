@@ -24,6 +24,7 @@ defmodule ExAgent.ModelRequestParameters do
             fixture: nil,
             rate_admission: nil,
             attempt_observation: nil,
+            dispatch_scope: nil,
             tool_call_deltas: false,
             final_step: false,
             deadline: nil
@@ -251,7 +252,12 @@ defmodule ExAgent.Model do
   def validate_resume(%mod{} = model, messages, settings, params) do
     with :ok <- validate_file_references(model, messages) do
       if resume_preflight?(model) do
-        case mod.validate_resume(model, messages, settings, params) do
+        case mod.validate_resume(
+               model,
+               messages,
+               settings,
+               Map.replace(params, :dispatch_scope, nil)
+             ) do
           :ok -> :ok
           {:error, _} = error -> error
           _ -> {:error, :invalid_model_continuation_preflight}
@@ -368,10 +374,10 @@ defmodule ExAgent.Model do
     with :ok <- validate_file_references(model, messages) do
       ExAgent.Fixture.Dispatch.run(:sync, model, messages, settings, params, fn ->
         params = %{params | fixture: nil}
-        {observation, params} = attempt_observation(model, params)
+        {observation, scope, params} = adapter_dispatch(model, params)
 
         ModelAttempt.buffered(observation, model, messages, fn attempt ->
-          with :ok <- check_observed_dispatch(observation, params.deadline) do
+          with :ok <- check_adapter_dispatch(observation, scope, params.deadline) do
             ModelAttempt.dispatched(attempt)
 
             case mod.request(model, messages, settings, params) do
@@ -415,10 +421,10 @@ defmodule ExAgent.Model do
                params = %{params | fixture: nil}
 
                if function_exported?(mod, :request_stream, 4) do
-                 {observation, params} = attempt_observation(model, params)
+                 {observation, scope, params} = adapter_dispatch(model, params)
 
                  ModelAttempt.stream(observation, model, messages, fn attempt ->
-                   with :ok <- check_observed_dispatch(observation, params.deadline) do
+                   with :ok <- check_adapter_dispatch(observation, scope, params.deadline) do
                      ModelAttempt.dispatched(attempt)
 
                      case mod.request_stream(model, messages, settings, params) do
@@ -448,18 +454,21 @@ defmodule ExAgent.Model do
     )
   end
 
-  defp attempt_observation(%ExAgent.Models.Fallback{}, params), do: {nil, params}
+  defp adapter_dispatch(%ExAgent.Models.Fallback{}, params), do: {nil, nil, params}
 
-  defp attempt_observation(_, params),
-    do: {params.attempt_observation, %{params | attempt_observation: nil}}
+  defp adapter_dispatch(_, params),
+    do:
+      {params.attempt_observation, params.dispatch_scope,
+       %{params | attempt_observation: nil, dispatch_scope: nil}}
 
-  defp check_observed_dispatch(nil, _), do: :ok
+  defp check_adapter_dispatch(nil, nil, _), do: :ok
 
-  defp check_observed_dispatch(_, deadline) do
+  defp check_adapter_dispatch(_, scope, deadline) do
     # A synchronous redactor or host processor can consume the time left
     # between selecting the leaf and entering its adapter.
     with :ok <- ExAgent.RunStream.check_cancellation(),
-         false <- ExAgent.ExecutionScope.remaining_timeout(deadline, :infinity) == 0 do
+         false <- ExAgent.ExecutionScope.remaining_timeout(deadline, :infinity) == 0,
+         :ok <- ExAgent.ExecutionScope.check_lease(scope) do
       :ok
     else
       true -> {:error, ExAgent.RequestError.wrap(:deadline_exceeded)}

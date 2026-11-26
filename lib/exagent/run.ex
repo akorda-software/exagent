@@ -387,6 +387,7 @@ defmodule ExAgent.Run do
   end
 
   def fail(state, reason, missing) do
+    reason = ExAgent.Continuation.Writer.lease_reason(state.continuation, reason)
     reason = Retention.reason(reason)
 
     if state.continuation_version in [10, 11],

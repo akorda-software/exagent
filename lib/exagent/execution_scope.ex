@@ -4,6 +4,7 @@ defmodule ExAgent.ExecutionScope do
   use GenServer
 
   alias ExAgent.{CostGuard, Fixture, Model, Permissions, UsageLimits, Retention}
+  alias ExAgent.Continuation.Lease
   alias ExAgent.Message.Usage
 
   @enforce_keys [:pid, :token, :run_id, :root_run_id]
@@ -90,6 +91,14 @@ defmodule ExAgent.ExecutionScope do
   @doc false
   def mark_durable(%__MODULE__{pid: pid}), do: call(pid, :mark_durable)
   def mark_durable(_), do: {:error, :invalid_parent_execution_scope}
+
+  @doc false
+  def bind_continuation_lease(scope, lease),
+    do: call(scope.pid, {:bind_continuation_lease, scope.token, lease})
+
+  @doc false
+  def check_lease(nil), do: :ok
+  def check_lease(scope), do: call(scope.pid, {:check_lease, scope.token})
 
   @doc false
   def durable?(%__MODULE__{pid: pid}), do: call(pid, :durable?) == true
@@ -367,7 +376,8 @@ defmodule ExAgent.ExecutionScope do
        batches: MapSet.new(),
        batch_counts: %{},
        retry_batches: %{},
-       durable: false
+       durable: false,
+       continuation_lease: nil
      }}
   end
 
@@ -409,6 +419,22 @@ defmodule ExAgent.ExecutionScope do
 
   def handle_call(:mark_durable, _, state), do: {:reply, :ok, %{state | durable: true}}
   def handle_call(:durable?, _, state), do: {:reply, state.durable, state}
+
+  def handle_call({:bind_continuation_lease, token, lease}, _, %{continuation_lease: nil} = state) do
+    if Map.has_key?(state.nodes, token) do
+      {:reply, :ok, %{state | durable: true, continuation_lease: lease}}
+    else
+      {:reply, {:error, :invalid_execution_scope}, state}
+    end
+  end
+
+  def handle_call({:bind_continuation_lease, _, _}, _, state),
+    do: {:reply, {:error, :invalid_execution_scope}, state}
+
+  def handle_call({:check_lease, token}, _, state) do
+    reply = with {:ok, _} <- active_node(state, token), do: :ok
+    {:reply, reply, state}
+  end
 
   def handle_call({:join_for, parent, run_id, model, opts, owner}, _, state),
     do: handle_call({:join, parent, run_id, model, opts}, {owner, nil}, state)
@@ -1132,7 +1158,7 @@ defmodule ExAgent.ExecutionScope do
             {:error, :deadline_exceeded}
 
           true ->
-            {:ok, node}
+            with :ok <- Lease.check(state.continuation_lease), do: {:ok, node}
         end
 
       _ ->

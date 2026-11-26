@@ -12,6 +12,7 @@ defmodule ExAgent.Continuation.Writer do
     GuardrailEvidence,
     HandoffJournal,
     JobAdmission,
+    Lease,
     Outcome,
     OutputResolution,
     OutcomeReservation,
@@ -200,11 +201,10 @@ defmodule ExAgent.Continuation.Writer do
            opts[:deadline],
            if(config[:deadline_at], do: now + config.deadline_at - utc),
            if(config[:expires_at], do: now + config.expires_at - utc),
-           if(remaining, do: now + remaining),
-           now + config.lease_ms
+           if(remaining, do: now + remaining)
          ] ++ stored_times)
         |> Enum.reject(&is_nil/1)
-        |> Enum.min()
+        |> Enum.min(fn -> nil end)
     end
   end
 
@@ -567,6 +567,22 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   def attempt_deadline(pid), do: call(pid, :attempt_deadline)
+  def check_lease(pid), do: call(pid, :lease_status)
+
+  def lease_reason(_, :cancelled), do: :cancelled
+  def lease_reason(_, {:continuation_checkpoint_failed, _} = reason), do: reason
+
+  def lease_reason(pid, reason) when is_pid(pid) do
+    case check_lease(pid) do
+      {:error, lease_error} ->
+        if Lease.failure?(lease_error), do: lease_error, else: reason
+
+      :ok ->
+        reason
+    end
+  end
+
+  def lease_reason(_, reason), do: reason
 
   # Data-only restore inspection. It intentionally does not reconstruct Scope
   # authority or turn an in-flight model intent into permission to repeat IO.
@@ -665,6 +681,7 @@ defmodule ExAgent.Continuation.Writer do
        drain_waiters: [],
        step_ticket: nil,
        flow_tickets: %{},
+       lease: nil,
        attempt_deadline: nil,
        started_at: System.monotonic_time(:millisecond)
      }}
@@ -683,6 +700,8 @@ defmodule ExAgent.Continuation.Writer do
 
   @impl true
   def handle_info({:DOWN, ref, :process, _, _}, %{monitor: ref} = s), do: {:stop, :normal, s}
+
+  def handle_info(:renew_lease, s), do: {:noreply, renew_lease(s)}
 
   def handle_info({:DOWN, ref, :process, _, _}, %{step_ticket: %{monitor: ref}} = s),
     do: {:noreply, %{s | step_ticket: nil}}
@@ -725,7 +744,12 @@ defmodule ExAgent.Continuation.Writer do
     {:reply, reply, next}
   end
 
-  def handle_call(:attempt_deadline, _, s), do: {:reply, {:ok, s.attempt_deadline}, s}
+  def handle_call(:attempt_deadline, _, s) do
+    reply = with :ok <- Lease.check(s.lease), do: {:ok, s.attempt_deadline}
+    {:reply, reply, s}
+  end
+
+  def handle_call(:lease_status, _, s), do: {:reply, Lease.check(s.lease), s}
 
   def handle_call({:observe_attempt, ids}, {owner, _}, %{owner: owner} = s),
     do: {:reply, :ok, %{s | pause_trace: ids}}
@@ -735,7 +759,9 @@ defmodule ExAgent.Continuation.Writer do
          nil <- s.scope,
          "claimed" <- s.record["execution"]["state"],
          true <- root.run_id == s.record["execution"]["run_id"],
-         :ok <- register_owner(self(), s.config) do
+         :ok <- Lease.check(s.lease),
+         :ok <- register_owner(self(), s.config),
+         :ok <- ExecutionScope.bind_continuation_lease(root, s.lease) do
       {:reply, :ok, %{s | scope: root}}
     else
       {:error, _} = error -> {:reply, error, s}
@@ -2002,9 +2028,8 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   defp check_step_deadline(s) do
-    if System.monotonic_time(:millisecond) < step_deadline(s),
-      do: :ok,
-      else: {:error, :deadline_exceeded}
+    with :ok <- ExAgent.Continuation.CompositionRestore.check_deadline(step_deadline(s)),
+         do: Lease.check(s.lease)
   end
 
   defp retained_step_input(step, frame, s) do
@@ -3143,15 +3168,22 @@ defmodule ExAgent.Continuation.Writer do
     case reply do
       {:ok, %{replayed: false}} ->
         started_at = System.monotonic_time(:millisecond)
+        lease = Lease.live(s.record)
 
-        {:ok,
-         %{
-           s
-           | started_at: started_at,
-             attempt_deadline:
-               ExAgent.Continuation.CompositionRestore.attempt_deadline(s.record, started_at)
-         }}
-        |> then(fn {:ok, s} -> {{:ok, s.record}, s} end)
+        s = %{
+          s
+          | started_at: started_at,
+            lease: lease,
+            attempt_deadline:
+              ExAgent.Continuation.CompositionRestore.attempt_deadline(s.record, started_at)
+        }
+
+        reply =
+          with :ok <- bind_scope_lease(s.scope, lease),
+               do: {:ok, s.record}
+
+        if match?({:ok, _}, reply), do: schedule_renewal(s)
+        {reply, s}
 
       {:ok, _} ->
         {{:error, :stale_receipt}, s}
@@ -3160,6 +3192,63 @@ defmodule ExAgent.Continuation.Writer do
         {error, s}
     end
   end
+
+  defp bind_scope_lease(nil, _), do: :ok
+  defp bind_scope_lease(scope, lease), do: ExecutionScope.bind_continuation_lease(scope, lease)
+
+  defp schedule_renewal(s) do
+    execution = s.record["execution"]
+    limit = Lease.limit(execution)
+
+    if is_nil(limit) or execution["lease_until"] < limit do
+      Process.send_after(self(), :renew_lease, renewal_delay(s) |> max(1) |> min(86_400_000))
+    end
+  end
+
+  defp renewal_delay(s) do
+    s.record["execution"]["lease_until"] - System.system_time(:millisecond) -
+      max(div(s.config.lease_ms, 2), 1)
+  end
+
+  defp renew_lease(
+         %{
+           record: %{"execution" => %{"state" => "claimed"}},
+           checkpoint: %{pending: nil},
+           lease: {marker, limit} = lease
+         } = s
+       ) do
+    cond do
+      not Process.alive?(s.owner) or Lease.check(lease) != :ok ->
+        s
+
+      renewal_delay(s) > 0 ->
+        schedule_renewal(s)
+        s
+
+      true ->
+        command = Lease.command(s.record, s.config.lease_ms)
+
+        case Store.transition(s.config.store, :agent, s.config.id, s.record["revision"], command) do
+          {:ok, %{lease_until: until_ms}} when is_nil(limit) or until_ms <= limit ->
+            Lease.refresh(marker, until_ms)
+            s = %{s | record: Lease.put_until(s.record, until_ms)}
+            schedule_renewal(s)
+            s
+
+          result ->
+            reason =
+              case result do
+                {:error, reason} -> reason
+                _ -> :invalid_store_return
+              end
+
+            Lease.lose(lease, reason)
+            s
+        end
+    end
+  end
+
+  defp renew_lease(s), do: s
 
   defp checkpoint(s, run, cursor) do
     with {:ok, progress} <- frame_progress(s, run, cursor) do
@@ -3313,6 +3402,21 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   defp write_command(s, expected, command) do
+    with :ok <- writable_lease(s, command["operation"]) do
+      persist_command(s, expected, command)
+    else
+      {:error, _} = error -> {error, s}
+    end
+  end
+
+  defp writable_lease(s, operation) do
+    case Lease.check(s.lease) do
+      {:error, :deadline_exceeded} when operation == "job_refuse_request" -> :ok
+      result -> result
+    end
+  end
+
+  defp persist_command(s, expected, command) do
     # A dirty command is bounded before being retained; an oversized future
     # outcome leaves its previously committed intent unresolved, never replayable.
     if Retention.bytes(token(s.config, expected, command)) > checkpoint_limit(s) or
@@ -3325,6 +3429,15 @@ defmodule ExAgent.Continuation.Writer do
       case reply do
         {:ok, %{record: record}} ->
           {reply, %{s | record: record}}
+
+        {:error, :lease_expired} ->
+          reason =
+            case Lease.check(s.lease) do
+              {:error, :deadline_exceeded} -> :deadline_exceeded
+              _ -> :continuation_lease_expired
+            end
+
+          {{:error, reason}, %{s | checkpoint: %{checkpoint | pending: nil}}}
 
         {:error, reason} ->
           {{:error, {:continuation_checkpoint_failed, Retention.reason(reason)}}, s}
@@ -3350,7 +3463,8 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   defp check_command_capacity(s, expected, candidate) do
-    with :ok <-
+    with :ok <- Lease.check(s.lease),
+         :ok <-
            Retention.check(
              token(s.config, expected, candidate),
              checkpoint_limit(s),

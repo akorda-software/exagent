@@ -216,9 +216,14 @@ defmodule ExAgent.Run.ToolExecution do
 
         permission =
           if permission == :allow do
-            case ExAgent.Run.ToolBatch.dispatch(owner, batch_ref, call.tool_call_id) do
-              :ok -> :allow
+            scope = if(state.continuation, do: state.execution_scope)
+
+            with :ok <- ExAgent.Run.ToolBatch.dispatch(owner, batch_ref, call.tool_call_id),
+                 :ok <- ExecutionScope.check_lease(scope) do
+              :allow
+            else
               :stopped -> :guardrail_stopped
+              {:error, _} = error -> error
             end
           else
             permission

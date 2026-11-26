@@ -517,6 +517,27 @@ Keep the segmented configuration for reads until each segmented row has
 been retired by its usual retention policy or replaced by a small inline
 snapshot. The version 3 down migration checks that condition under a table lock.
 
+### Use independent continuation deadlines
+
+`:lease_ms` is now a renewable claim window for agent, Flow, Composition
+and durable Jobs. Set `:deadline` or `:deadline_at` if you used the lease
+to limit the wall-clock duration of an attempt. Use `:active_time_limit_ms`
+to limit active time across attempts.
+
+Match `:continuation_lease_expired` and `:continuation_lease_unconfirmed`
+in `RunError.reason` and use `:recover_continuation_lease` from `RunError.hint`.
+Both lead to reading the current claim, waiting until its persisted horizon
+and recovering it. Keep explicit reconciliation of unconfirmed effects.
+
+Drain active owners and switch all C7 readers and writers together. The
+bundled PostgreSQL Store uses the existing table and a small lease row keyed
+to the journal. Earlier records restore through their original claim fields.
+An atomic custom Store must support the `renew_lease` transition. Apply
+`Continuation.Transition.apply_encoded/5` under the Store's clock and
+boundary. Persist the new horizon with the same semantic revision and
+receipts and confirm `%{lease_until: timestamp}`.
+[Durability and approvals](durability-and-approvals.md#configure-an-agent-continuation)
+
 ### PostgreSQL continuation run headers
 
 Apply Store schema version 4 to every table used for C7 writes or

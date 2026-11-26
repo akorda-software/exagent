@@ -1053,6 +1053,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Persistence and host operation
 
+- The owner of an agent, Flow, Composition or durable Job claim renews its
+  lease while running. `:lease_ms` is the recovery window. Run deadlines
+  and expiry still apply. Lease loss reports `:continuation_lease_expired`
+  or `:continuation_lease_unconfirmed` with a recovery hint. PostgreSQL updates
+  a compact lease row under the journal lock. Existing records restore.
+  [Migration](guides/migration.md#use-independent-continuation-deadlines)
+
 - C7 writers reclaim temporary outcome-sizing and intent-validation memory
   before waiting on external effects. Cleanup reserves count worst-case
   identifier escapes arithmetically at the same byte boundary.

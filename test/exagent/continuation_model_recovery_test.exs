@@ -52,6 +52,29 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
     end
   end
 
+  defmodule DelayedSettlement do
+    @behaviour ExAgent.RateLimiter.Adapter
+
+    @impl true
+    def acquire(_, _, _), do: :ok
+
+    @impl true
+    def settle({owner, first}, _key, _id, _outcome, _timeout) do
+      if :atomics.exchange(first, 1, 1) == 0 do
+        send(owner, :settlement_started)
+
+        receive do
+          :settlement_ack -> :ok
+        end
+      else
+        :ok
+      end
+    end
+
+    @impl true
+    def reset_cooldown(_, _, _), do: :ok
+  end
+
   setup do
     start_supervised!({Store.ETS, name: __MODULE__})
     %{store: Store.scoped({Store.ETS, __MODULE__}, "model-recovery")}
@@ -60,9 +83,11 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
   test "an expired quota ACK before the model intent leaves the C7 journal empty", %{store: store} do
     {pid, agent} = limited_agent(mode: :return)
     config = %{config(store) | lease_ms: 900}
+    deadline = System.monotonic_time(:millisecond) + 900
     :ok = :sys.suspend(pid)
 
-    task = Task.async(fn -> ExAgent.run(agent, "input", continuation: config) end)
+    task =
+      Task.async(fn -> ExAgent.run(agent, "input", continuation: config, deadline: deadline) end)
 
     try do
       assert {:error, %RunError{reason: :deadline_exceeded, partial: %{request_count: 0}}} =
@@ -84,7 +109,8 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
 
   test "a settlement deadline after dispatch requires C7 reconciliation without replay",
        %{store: store} do
-    {pid, agent} = limited_agent([])
+    shared = [adapter: {DelayedSettlement, {self(), :atomics.new(1, [])}}, lease_ms: 900]
+    {_, agent} = limited_agent([], shared: shared)
     config = %{config(store) | lease_ms: 900}
     task = Task.async(fn -> ExAgent.run(agent, "input", continuation: config) end)
 
@@ -93,21 +119,16 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
     assert {:ok, %{effects: [%{kind: :model, phase: :intent, state: :running}]}} =
              Continuation.get(store, config.id)
 
-    :ok = :sys.suspend(pid)
+    send(provider, :release_model)
+    assert_receive :settlement_started, 2_000
 
-    try do
-      send(provider, :release_model)
+    assert {:error, %RunError{reason: :deadline_exceeded, partial: partial}} =
+             Task.await(task, 2_000)
 
-      assert {:error, %RunError{reason: :deadline_exceeded, partial: partial}} =
-               Task.await(task, 2_000)
-
-      assert partial.request_count == 1
-      assert partial.pending_response.parts == response.parts
-      assert %Usage{input_tokens: 2, output_tokens: 3} = partial.usage
-      assert {:ok, %{status: :executing}} = Continuation.get(store, config.id)
-    after
-      :ok = :sys.resume(pid)
-    end
+    assert partial.request_count == 1
+    assert partial.pending_response.parts == response.parts
+    assert %Usage{input_tokens: 2, output_tokens: 3} = partial.usage
+    assert {:ok, %{status: :executing}} = Continuation.get(store, config.id)
 
     record = recover(store)
 
@@ -692,9 +713,10 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
       diagnostics: true
     ]
 
-  defp limited_agent(opts) do
+  defp limited_agent(opts, limiter_options \\ []) do
     name = __MODULE__.Quota
-    pid = start_supervised!({RateLimiter, name: name, limits: %{"synthetic" => [rpm: 1]}})
+    config = [name: name, limits: %{"synthetic" => [rpm: 1]}] ++ limiter_options
+    pid = start_supervised!({RateLimiter, config})
     model = struct!(JournalModel, [{:owner, self()} | opts])
     {pid, ExAgent.new(model: model, rate_limiter: name)}
   end

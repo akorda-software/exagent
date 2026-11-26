@@ -198,8 +198,8 @@ a map with only these keys:
 | `:definition`, `:policy`, `:model_ref` | `%{"id" => id, "version" => version}` references of the trusted template. |
 | `:model_codec` | `%{dump: fun/1, load: fun/2}` for the model's portable state. |
 | `:expires_at` | Required; `nil` or a timestamp after which the record expires. |
-| `:lease_ms` | Positive claim lease in milliseconds. |
-| `:deadline_at`, `:active_time_limit_ms` | Optional wall-clock deadline and active-time budget. |
+| `:lease_ms` | Positive recovery window in milliseconds. The live writer renews the claim about halfway through each window. |
+| `:deadline_at`, `:active_time_limit_ms` | Optional UTC deadline and active-time budget. These limit execution time. |
 | `:max_checkpoint_bytes` | Optional record limit, from 1 byte through the default maximum. |
 | `:rehydrate_tools` | Optional `fun/1` that receives a map of the restored tool names to schema hashes and returns the tool list. |
 
@@ -213,6 +213,20 @@ which come from the Server's `:store` and `:agent_id`. Supplying either key, or
 a key the Server sets for its runs, raises `ArgumentError` for `:continuation`.
 A `:model_codec` map missing `:dump` or `:load` names the missing key in that
 error.
+
+Agent, Flow, Composition and durable Jobs renew while the current owner holds
+the claim. Renewals stop at the earlier of `:deadline_at` and `:expires_at`.
+Choose a window that covers Store latency and runtime scheduling delays.
+The generated Phoenix chat uses 30,000 ms. A model request can run longer
+while the writer keeps renewing. Use `:deadline_at` or the run's `:deadline`
+to set a wall-clock limit.
+
+`:continuation_lease_expired` means the current claim lost its lease.
+`:continuation_lease_unconfirmed` means the writer could not confirm a
+renewal and stopped using its claim. Both give
+`hint: :recover_continuation_lease` on the `RunError`. Read the current
+`record["execution"]["lease_until"]` with `Continuation.get/3` and
+`diagnostics: true`. Recover after that time and reconcile any open effects.
 
 If a limit, deadline or provider quota refuses the first request of a claimed
 agent, inspect `RunError.reason` and `error.partial.continuation`. The record

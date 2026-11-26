@@ -828,6 +828,29 @@ defmodule ExAgent.DurableJobsTest do
       refute_received :effect
     end
 
+    test "a live delivery renews while its model holds the job and the next wake never duplicates it",
+         c do
+      mode(c, :hold_model)
+      id = Durable.new_id()
+      assert {:ok, ^id} = Durable.start(c.h, id, @ref, "work", lease_ms: 1_200)
+      delivery = Task.async(fn -> perform(c, id) end)
+      assert_receive :model_effect, 5_000
+
+      store = Durable.store(c.h)
+      {:ok, first} = Continuation.get(store, id, diagnostics: true)
+      until_ms = first.record["execution"]["lease_until"]
+      Process.sleep(max(0, until_ms - System.system_time(:millisecond) + 30))
+
+      assert {:ok, %{status: :running}} = Durable.status(c.h, id)
+      assert {:snooze, 5} = perform(c, id)
+      refute_received :model_effect
+
+      send(delivery.pid, :release_model)
+      assert :ok = Task.await(delivery, 5_000)
+      assert {:ok, %{status: :succeeded}} = Durable.status(c.h, id)
+      refute_received :model_effect
+    end
+
     test "worker loss during the model request preserves one intent and spends its active reservation",
          c do
       mode(c, :hold_model)
@@ -848,6 +871,10 @@ defmodule ExAgent.DurableJobsTest do
       )
 
       assert :ok = perform(c, id)
+
+      assert {:ok,
+              %{status: :recovery_required, diagnostic: %{type: "continuation_lease_expired"}}} =
+               Durable.status(c.h, id)
 
       assert {:ok, %{status: :uncertain}} =
                Continuation.recover(store, id,

@@ -513,10 +513,16 @@ defmodule ExAgent.Coordination.Composition do
       record ->
         case Writer.pending(writer) do
           {:error, reason} -> {{:error, reason}, record, nil}
-          pending -> {outcome, record, pending}
+          pending -> {lease_outcome(writer, outcome), record, pending}
         end
     end
   end
+
+  defp lease_outcome(writer, {:error, %RunError{reason: reason} = error}),
+    do: {:error, %{error | reason: Writer.lease_reason(writer, reason)}}
+
+  defp lease_outcome(writer, {:error, reason}), do: {:error, Writer.lease_reason(writer, reason)}
+  defp lease_outcome(_, outcome), do: outcome
 
   defp safe_step(writer, definition, id, opts) do
     ExAgent.run_composition_step(writer, definition, id, opts)

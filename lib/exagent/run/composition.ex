@@ -39,7 +39,7 @@ defmodule ExAgent.Run.Composition do
 
     prepared =
       Enum.reduce_while(ids, {:ok, %{}}, fn id, {:ok, nodes} ->
-        with :ok <- CompositionRestore.check_deadline(deadline),
+        with :ok <- check_attempt(writer, deadline),
              {:ok, agent, prompt, node_opts, leaf_config, parent} <-
                structural_restore_host(id, frame, nodes, root, step, config, opts),
              {:ok, node} <-
@@ -61,11 +61,11 @@ defmodule ExAgent.Run.Composition do
       end)
 
     with {:ok, nodes} <- prepared,
-         :ok <- CompositionRestore.check_deadline(deadline),
+         :ok <- check_attempt(writer, deadline),
          :ok <- ExecutionScope.restore_composition_tree(root, frame),
-         :ok <- CompositionRestore.check_deadline(deadline),
+         :ok <- check_attempt(writer, deadline),
          :ok <- Writer.restore_nodes10(writer, root, nodes),
-         :ok <- CompositionRestore.check_deadline(deadline) do
+         :ok <- check_attempt(writer, deadline) do
       node = nodes[status.run_id]
       Lifecycle.run_retained(node.state, node.options)
     end
@@ -108,7 +108,7 @@ defmodule ExAgent.Run.Composition do
 
              with true <- not is_nil(step),
                   :ok <- CompositionRestore.flow_admission(record, opts),
-                  :ok <- CompositionRestore.check_deadline(deadline),
+                  :ok <- check_attempt(writer, deadline),
                   {:ok, agent, prompt, node_opts, leaf_config, parent} <-
                     structural_restore_host(id, frame, nodes, root, step, config, leaf_opts),
                   {:ok, node} <-
@@ -130,7 +130,7 @@ defmodule ExAgent.Run.Composition do
              end
            end),
          :ok <- CompositionRestore.flow_admission(record, opts),
-         :ok <- CompositionRestore.check_deadline(deadline),
+         :ok <- check_attempt(writer, deadline),
          :ok <- ExecutionScope.restore_composition_tree(root, frame),
          :ok <- CompositionRestore.flow_admission(record, opts),
          :ok <- Writer.restore_nodes10(writer, root, nodes) do
@@ -196,7 +196,7 @@ defmodule ExAgent.Run.Composition do
   end
 
   defp structural_restore_node(id, agent, prompt, opts, config, parent, record, writer, deadline) do
-    alias ExAgent.Continuation.{Authority, CompositionRestore, Frame}
+    alias ExAgent.Continuation.{Authority, Frame}
     root = record["execution"]["progress"]["runtime"]
 
     opts =
@@ -211,20 +211,20 @@ defmodule ExAgent.Run.Composition do
       |> Keyword.put(:logical_deadline, opts[:deadline])
       |> Keyword.put(:deadline, Authority.minimum(opts[:deadline], deadline))
 
-    with :ok <- CompositionRestore.check_deadline(opts[:deadline]),
+    with :ok <- check_attempt(writer, opts[:deadline]),
          initial <-
            Run.init_state(
              agent,
              prompt,
              Keyword.drop(opts, [:run_id, :continuation, :execution_scope, :message_history])
            ),
-         :ok <- CompositionRestore.check_deadline(opts[:deadline]),
+         :ok <- check_attempt(writer, opts[:deadline]),
          {:ok, state, leaf, floor} <- Frame.restore_composition_node(initial, record, config, id),
          state = %{state | continuation_frame: leaf, continuation_version: root["frame_version"]},
-         :ok <- CompositionRestore.check_deadline(opts[:deadline]),
+         :ok <- check_attempt(writer, opts[:deadline]),
          :ok <- Restore.continuation_model_preflight(state),
          :ok <- Run.retention_input(state),
-         :ok <- CompositionRestore.check_deadline(opts[:deadline]),
+         :ok <- check_attempt(writer, opts[:deadline]),
          opts =
            opts
            |> Keyword.put(:usage_limits, state.usage_limits)
@@ -261,17 +261,16 @@ defmodule ExAgent.Run.Composition do
               :parent_context
             ])
             |> Keyword.put(:parent_context, descriptor.parent)
-            |> Keyword.update(:deadline, descriptor.deadline, fn
-              nil -> descriptor.deadline
-              value -> min(value, descriptor.deadline)
+            |> Keyword.update(:deadline, descriptor.deadline, fn value ->
+              ExAgent.Continuation.Authority.minimum(value, descriptor.deadline)
             end)
 
           state = Run.init_state(descriptor.step.agent, descriptor.input, opts)
 
-          with :ok <- ExAgent.Continuation.CompositionRestore.check_deadline(opts[:deadline]),
+          with :ok <- check_attempt(writer, opts[:deadline]),
                :ok <- Restore.continuation_model_preflight(state),
                :ok <- Run.retention_input(state),
-               :ok <- ExAgent.Continuation.CompositionRestore.check_deadline(opts[:deadline]),
+               :ok <- check_attempt(writer, opts[:deadline]),
                {:ok, state} <-
                  Writer.attach_step(
                    writer,
@@ -293,5 +292,10 @@ defmodule ExAgent.Run.Composition do
       error ->
         error
     end
+  end
+
+  defp check_attempt(writer, deadline) do
+    with :ok <- ExAgent.Continuation.CompositionRestore.check_deadline(deadline),
+         do: ExAgent.Continuation.Writer.check_lease(writer)
   end
 end

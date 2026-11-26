@@ -1555,6 +1555,25 @@ antes de cualquier efecto.
 Al configurar Server, el `ArgumentError` de `:continuation` identifica `:dump`
 o `:load` si falta en el mapa `:model_codec`. El diagnóstico usa solo los nombres de las claves.
 
+*Lease del claim.* El writer vivo renueva a mitad de `lease_ms`. El CAS
+compara `record_id`, dueño, intento, fence y horizonte anterior. Toma el
+reloj del Store bajo el bloqueo que arbitra `recover`. El claim inicial y
+las renovaciones se acotan por `deadline_at` y `expires_at`. El tiempo
+activo y los plazos de ejecución se controlan aparte. El ámbito comprueba
+el último lease confirmado antes del despacho. Si vence, da
+`:continuation_lease_expired`. Si se pierde el acuse del latido, da
+`:continuation_lease_unconfirmed` y cesan los latidos. Los dos usan
+`:recover_continuation_lease`. Los Jobs mantienen el cierre certificado de
+una negativa inicial sin efectos al llegar al plazo. El CAS de cierre no
+amplía el lease.
+
+El latido conserva la revisión y los recibos. PostgreSQL crea una fila
+pequeña con el primer latido y la borra al liberar el claim. Lecturas y
+mutaciones ven ese horizonte junto al diario bajo MVCC o el bloqueo de la
+raíz. El cuerpo inline, sus fragmentos y las cabeceras conservan sus bytes
+durante el latido. Las filas anteriores siguen exponiendo su horizonte
+original hasta el primer latido autorizado.
+
 *Traspaso de agente.* El CAS `handoff` exige el lote cerrado y la valla del
 dueño. Verifica el terminal del modelo y los resultados de las llamadas.
 Conserva la instantánea canónica y anota destino, huella, argumentos
@@ -1927,7 +1946,9 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
 - Tras borrar un registro ya no se garantiza la deduplicación: un job que encuentra `:not_found` arranca un run nuevo.
 - Las páginas observan los cambios entre lecturas. Un filtro de estado o
   snapshots clásicos en el ámbito pueden dejar una página vacía con cursor.
-- Postgres usa `statement_timeout` y un timeout de transacción de 5 s fijos (`postgres.ex:406,413`). La DDL, los backups y la disponibilidad son responsabilidad de la aplicación.
+- Postgres usa hasta 5 s para una transacción. La espera del latido se
+  acorta al horizonte vigente. La DDL, los backups y la disponibilidad son
+  responsabilidad de la aplicación.
 - Las copias en memoria y la serialización son posteriores a la materialización; no hay una cota dura de RAM antes de decodificar.
 - Los callbacks del host que ya han empezado no se interrumpen. Tampoco hay CAS global entre la fila de Session y la del agente.
 
@@ -2763,6 +2784,26 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Regresiones de cola, historia y la carrera con el outcome
   de modelo en ETS y PostgreSQL 17.4 privado inline y segmentado. Reintento
   de petición proyectada con Plan y conservación del asiento incierto.
+
+### 2026-11-26 — Renovación del claim C7 (ola 23)
+
+- **Problema.** Un modelo ocupado durante más de `lease_ms` agotaba el
+  intento de agente o Flow aunque su dueño siguiera vivo.
+- **Decisión.** El writer renueva una vez por media ventana. El Store
+  conserva la valla de época y el mínimo de plazo y caducidad.
+- **Alternativas.** Un lease inicial más largo aumenta la espera de
+  recuperación. Un checkpoint por latido reescribe datos y agota
+  recibos. La actualización del horizonte preserva revisión y recibos.
+- **Impacto y migración.** Configurar plazos de ejecución por separado y
+  reconocer el diagnóstico del lease. PostgreSQL usa la tabla existente.
+  El corte se hace con los escritores previos drenados.
+  [Migración](../guides/migration.md#use-independent-continuation-deadlines)
+- **Evidencia.** Regresiones de peticiones largas, vencimiento, valla y ACK
+  perdido. ETS y PostgreSQL inline y segmentado cubren agente y workflows.
+  PostgreSQL y Oban cubren la entrega durable. En PostgreSQL 17.4 local,
+  100 latidos por caso escribieron 132 B de JSON por latido. Con diarios
+  de 1.760 y 268.428 B, el WAL medio fue de 229 a 240 B por latido y el
+  p95 fue de 3,9 a 7,1 ms. La raíz conservó sus bytes y su revisión MVCC.
 
 ### 2026-11-26 — Recibos indexados y recorte C7 bajo el CAS (ola 22, carga 3–4)
 

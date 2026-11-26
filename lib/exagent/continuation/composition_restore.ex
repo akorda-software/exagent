@@ -68,24 +68,7 @@ defmodule ExAgent.Continuation.CompositionRestore do
 
   @doc false
   def flow_admission(record, opts) do
-    with :ok <- flow_time(record, opts) do
-      execution = record["execution"]
-      now = System.system_time(:millisecond)
-
-      cond do
-        is_integer(execution["lease_until"]) and execution["lease_until"] <= now ->
-          {:error, :lease_expired}
-
-        Enum.any?(
-          ~w(deadline_at expires_at),
-          &(is_integer(execution[&1]) and execution[&1] <= now)
-        ) ->
-          {:error, :expired}
-
-        true ->
-          :ok
-      end
-    end
+    with :ok <- flow_time(record, opts), do: check_expiry(record)
   end
 
   defp flow_time(record, opts) do
@@ -184,23 +167,16 @@ defmodule ExAgent.Continuation.CompositionRestore do
              boundary,
              Keyword.put(leaf_opts, :root_options, opts[:root_options])
            ) do
-      execution = record["execution"]
-      now = System.system_time(:millisecond)
-
-      cond do
-        is_integer(execution["lease_until"]) and execution["lease_until"] <= now ->
-          {:error, :lease_expired}
-
-        Enum.any?(
-          ~w(deadline_at expires_at),
-          &(is_integer(execution[&1]) and execution[&1] <= now)
-        ) ->
-          {:error, :expired}
-
-        true ->
-          :ok
-      end
+      check_expiry(record)
     end
+  end
+
+  defp check_expiry(record) do
+    limit = ExAgent.Continuation.Lease.limit(record["execution"])
+
+    if is_integer(limit) and limit <= System.system_time(:millisecond),
+      do: {:error, :expired},
+      else: :ok
   end
 
   defp read_limit(record, config) do
@@ -349,8 +325,8 @@ defmodule ExAgent.Continuation.CompositionRestore do
     budget = e["progress"]["active_budget"]["reserved_ms"]
 
     times =
-      for k <- ~w(lease_until deadline_at expires_at), is_integer(e[k]), do: now + e[k] - utc
+      for k <- ~w(deadline_at expires_at), is_integer(e[k]), do: now + e[k] - utc
 
-    Enum.min(times ++ if(is_integer(budget), do: [started_at + budget], else: []))
+    Enum.min(times ++ if(is_integer(budget), do: [started_at + budget], else: []), fn -> nil end)
   end
 end

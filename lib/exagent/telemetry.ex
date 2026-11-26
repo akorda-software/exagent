@@ -221,6 +221,7 @@ defmodule ExAgent.Telemetry do
       output_retries_exhausted output_function_failed output_not_persistable
       capability_failed guardrail_tripped invalid_continuation_configuration
       continuation_conflict continuation_not_ready continuation_owner_lost
+      continuation_lease_expired continuation_lease_unconfirmed
       continuation_checkpoint_failed continuation_abort_conflict
       store_option_required store_migration_required run_header_missing
       continuation_model_binding_changed continuation_output_changed continuation_definition_changed

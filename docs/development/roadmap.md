@@ -21,6 +21,13 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   inline y segmentado. [Cancelación](../guides/migration.md#cancel-an-agent-turn-with-a-lost-model-response) ·
   [Reintento](../guides/migration.md#retry-a-lost-flow-branch-request)
 
+- **Renovación del claim C7 (ola 23, adopción P1.2).** El writer de
+  agente, Flow, Composition o Jobs mantiene un claim vivo sin alargar
+  el plazo del run. ETS y PostgreSQL inline y segmentado cubren el
+  horizonte renovado, la valla y la recuperación sin repetir intents.
+  PostgreSQL 17.4 local escribe 132 B de JSON y 229–240 B de WAL
+  por latido en la sonda secuencial. El diario queda intacto.
+  [Migración](../guides/migration.md#use-independent-continuation-deadlines)
 - **Carga de cuota y escritores C7 (ola 22, puntos 1 y 2).** La admisión
   SQL combina ocupación e inserción tras el lock. En cuatro pools y un
   bucket el p95 de adquisición pasó de 360,1 a 301,1 ms. La compactación
@@ -1298,8 +1305,8 @@ arranca turno). El catálogo Event v2 y el stream tipado conservan el origen de
 los argumentos y los identificadores de la bandeja; la prueba de redacción
 comprueba mensajes, args, meta y resultados. La suite focal de siete archivos
 pasó 73 pruebas. En la prueba de delegación entre VMs se reprodujo
-`:unconfirmed_continuation_worker` con un lease de 1 s: el lease limita el
-plazo del worker y bajo carga podía vencer antes de `call_wrap`. La fixture
+`:unconfirmed_continuation_worker` con un lease de 1 s: antes de la ola 23,
+el lease limitaba el plazo del worker y podía vencer antes de `call_wrap`. La fixture
 usa 30 s y espera la expiración real antes de recuperar. El archivo pasó
 aislado dos veces (7/7) y dentro de la suite particionada.
 

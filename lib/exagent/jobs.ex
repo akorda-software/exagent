@@ -147,7 +147,9 @@ defmodule ExAgent.Jobs do
     A committed refusal has a `:type` of `"rate_limited"`,
     `"rate_limiter_migration_required"` or `"deadline_exceeded"`. A rate limit
     includes the requested wait in milliseconds or a wait category.
-    An unknown wait retains the claim for recovery.
+    An unknown wait retains the claim for recovery. A job that lost its
+    execution lease reports `"continuation_lease_expired"` when its claim
+    becomes recoverable.
     """
     @type diagnostic ::
             %{type: String.t(), wait_ms: non_neg_integer() | :infinity | :queue_full | :unknown}

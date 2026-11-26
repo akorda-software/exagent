@@ -710,6 +710,10 @@ defmodule ExAgent.Coordination.Flow do
         cause -> {cause, nil}
       end
 
+    lease_reason = Writer.lease_reason(writer, reason)
+    hint = if lease_reason == reason, do: hint, else: nil
+    reason = lease_reason
+
     partial = project(d, record, config, pending)
 
     phase =

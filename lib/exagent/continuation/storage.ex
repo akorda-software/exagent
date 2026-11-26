@@ -1,12 +1,16 @@
 defmodule ExAgent.Continuation.Storage do
   @moduledoc false
-  alias ExAgent.Continuation.{Record, RunHeader}
+  alias ExAgent.Continuation.{Lease, Record, RunHeader}
   alias ExAgent.{RuntimeIdentity, SnapshotData}
   alias ExAgent.Server.Snapshot
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
 
   def record(nil, _), do: {:ok, nil}
   def record(binary, key), do: Record.decode_stored(binary, key)
+
+  def record(binary, key, lease) do
+    with {:ok, record} <- record(binary, key), do: Lease.overlay(record, lease)
+  end
 
   # Maintenance projects through the journal reader. SQL callers assemble and
   # validate fragments before passing the journal to it.
@@ -67,10 +71,10 @@ defmodule ExAgent.Continuation.Storage do
     with {:ok, _} <- snapshot(binary, kind, id), do: {:ok, binary}
   end
 
-  defp scan_row(id, binary, namespace) do
+  defp scan_row(id, binary, namespace, lease) do
     case RuntimeIdentity.decode(id) do
       {:ok, {^namespace, :agent, _} = key} ->
-        case record(binary, key) do
+        case record(binary, key, lease) do
           {:error, :legacy_snapshot} -> {:ok, nil}
           result -> result
         end
@@ -106,15 +110,22 @@ defmodule ExAgent.Continuation.Storage do
     with {:ok, records} <-
            ExAgent.Store.Inventory.collect(rows, fn
              {"agent:" <> id, binary} ->
-               case scan_row(id, binary, namespace) do
-                 {:ok, nil} -> :skip
-                 result -> result
-               end
+               scanned_record(id, binary, namespace, nil)
+
+             {"agent:" <> id, binary, lease} ->
+               scanned_record(id, binary, namespace, lease)
 
              _ ->
                {:error, :invalid_store_return}
            end) do
       {:ok, %{records: records, cursor: cursor}}
+    end
+  end
+
+  defp scanned_record(id, binary, namespace, lease) do
+    case scan_row(id, binary, namespace, lease) do
+      {:ok, nil} -> :skip
+      result -> result
     end
   end
 

@@ -866,6 +866,7 @@ defmodule ExAgent.Continuation do
   def retry_checkpoint(store, token) do
     with true <- Record.exact?(token, ~w(token_version namespace id expected_revision command)),
          true <- token["token_version"] == 1 and token["namespace"] == store.namespace,
+         true <- token["command"]["operation"] != "renew_lease",
          true <- ExAgent.Retention.bytes(token) <= Record.max_bytes(),
          expected =
            if(token["expected_revision"] == "absent",

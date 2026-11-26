@@ -269,7 +269,8 @@ defmodule ExAgent.Run.ModelRequest do
                     | deadline: deadline,
                       fixture: plan,
                       rate_admission: gate,
-                      attempt_observation: attempts
+                      attempt_observation: attempts,
+                      dispatch_scope: if(state.continuation, do: state.execution_scope)
                   }
               }
 
@@ -686,7 +687,12 @@ defmodule ExAgent.Run.ModelRequest do
       state
       | model: model,
         usage_status: :partial,
-        params: %{state.params | rate_admission: nil, attempt_observation: nil}
+        params: %{
+          state.params
+          | rate_admission: nil,
+            attempt_observation: nil,
+            dispatch_scope: nil
+        }
     }
 
     reason = %{reason | model: nil}

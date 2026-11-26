@@ -23,6 +23,12 @@ defmodule ExAgent.RunError do
   An operator run page can report `:run_header_missing` for a journal that
   needs the Store's header rebuild.
 
+  `:continuation_lease_expired` means the execution lost its claim. A failed
+  acknowledgement of a renewal returns `:continuation_lease_unconfirmed`.
+  Both give `hint: :recover_continuation_lease`. Read the current continuation
+  and recover after its stored lease elapses. Resolve any unconfirmed effects
+  before resuming.
+
   A guardrail decision has the reason `{:guardrail_tripped, name, stage, info}`.
   `name` identifies the policy and `info` is its optional bounded code.
   A malfunctioning check returns `{:capability_failed, ExAgent.Guardrail, stage, reason}`.
@@ -147,7 +153,11 @@ defmodule ExAgent.RunError do
   @type t :: %__MODULE__{
           reason: term(),
           partial: ExAgent.Result.t() | ExAgent.Coordination.result(),
-          hint: :flow_output_veto_requires_pure_validators | :implement_validate_resume | nil
+          hint:
+            :flow_output_veto_requires_pure_validators
+            | :implement_validate_resume
+            | :recover_continuation_lease
+            | nil
         }
 
   @impl true
@@ -158,6 +168,11 @@ defmodule ExAgent.RunError do
 
   @doc false
   def hint_for(:model_continuation_preflight_required), do: :implement_validate_resume
+
+  def hint_for(reason)
+      when reason in [:continuation_lease_expired, :continuation_lease_unconfirmed],
+      do: :recover_continuation_lease
+
   def hint_for(_), do: nil
 
   defp hint_message(:implement_validate_resume),
@@ -168,6 +183,11 @@ defmodule ExAgent.RunError do
     do:
       ". Flow can certify this veto only when every output validator is declared " <>
         "{:pure, fun/1}. Use that declaration for deterministic validators without side effects."
+
+  defp hint_message(:recover_continuation_lease),
+    do:
+      ". Read the continuation and recover after its stored lease expires. " <>
+        "Resolve unconfirmed effects before resuming."
 
   defp hint_message(_), do: ""
 
