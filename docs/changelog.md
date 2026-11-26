@@ -28,6 +28,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- C7 admission uses one internal capability matrix. The
+  [frame support table](guides/support.md#persistent-execution-by-frame)
+  describes the existing contract. Transition properties exercise ETS and
+  PostgreSQL with the test-only StreamData dependency.
+
 - `Guardrail.stream/3` reviews provisional answer and commentary in byte- and
   time-bounded windows. A veto stops model consumption and withholds the
   rejected window from events, partial responses, OTel content and cassettes.

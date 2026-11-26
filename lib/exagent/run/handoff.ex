@@ -3,6 +3,7 @@ defmodule ExAgent.Run.Handoff do
 
   alias ExAgent.{ExecutionScope, Handoff, Model, ModelProfile, Retention, Run}
   alias ExAgent.Continuation.{GuardrailEvidence, HandoffJournal, Record, Writer}
+  alias ExAgent.Continuation.Capabilities, as: DurableCapabilities
   alias ExAgent.Message.{FileReference, Part, Request, Response, Transcript}
   alias ExAgent.Run.{Capabilities, Config, Loop}
   alias ExAgent.Tool.{Content, Identity}
@@ -18,13 +19,13 @@ defmodule ExAgent.Run.Handoff do
     :origin_guardrail_policy
   ]
 
-  def check_durable(%ExAgent{handoffs: [_ | _]}),
-    do: {:error, {:unsupported, :continuation_handoff}}
+  def check_durable(%ExAgent{handoffs: [_ | _]}, frame),
+    do: DurableCapabilities.check(:handoff, frame)
 
-  def check_durable(%ExAgent{tools: tools}) do
+  def check_durable(%ExAgent{tools: tools}, frame) do
     Enum.reduce_while(tools, :ok, fn
       %{delegation: %ExAgent.Continuation.Delegation{delegate: %ExAgent{} = agent}}, :ok ->
-        case check_durable(agent) do
+        case check_durable(agent, frame) do
           :ok -> {:cont, :ok}
           error -> {:halt, error}
         end
@@ -181,11 +182,11 @@ defmodule ExAgent.Run.Handoff do
 
   defp supported(%{continuation: nil, execution_scope: scope}) do
     if ExecutionScope.durable?(scope),
-      do: {:error, {:unsupported, :continuation_handoff}},
+      do: DurableCapabilities.reject(:handoff),
       else: :ok
   end
 
-  defp supported(_), do: {:error, {:unsupported, :continuation_handoff}}
+  defp supported(_), do: DurableCapabilities.reject(:handoff)
 
   defp available_step(%{run_step: step, max_steps: limit}) when step >= limit,
     do: {:error, {:max_steps_exceeded, limit}}

@@ -3,21 +3,25 @@ defmodule ExAgent.Continuation.HandoffCatalog do
 
   alias ExAgent.{Handoff, Message, Model, UsageLimits}
   alias ExAgent.Continuation.{Frame, GuardrailEvidence, Record}
+  alias ExAgent.Continuation.Capabilities, as: DurableCapabilities
   alias ExAgent.Run.{Capabilities, Loop}
 
-  @unsupported {:error, {:unsupported, :continuation_handoff}}
   @changed {:error, :continuation_handoff_catalog_changed}
 
   def bind(%ExAgent{handoffs: []} = agent, _config) do
-    with :ok <- ExAgent.Run.Handoff.check_durable(agent), do: {:ok, nil}
+    with :ok <- ExAgent.Run.Handoff.check_durable(agent, :agent_delegate), do: {:ok, nil}
   end
 
   def bind(agent, config) do
-    if config[:rehydrate_tools], do: @unsupported, else: definition(agent, [], config.policy)
+    with :ok <- DurableCapabilities.check(:handoff, :agent) do
+      if config[:rehydrate_tools],
+        do: DurableCapabilities.reject(:handoff),
+        else: definition(agent, [], config.policy)
+    end
   rescue
-    _ -> @unsupported
+    _ -> DurableCapabilities.reject(:handoff)
   catch
-    _, _ -> @unsupported
+    _, _ -> DurableCapabilities.reject(:handoff)
   end
 
   def verify(agent, config, journal) do
@@ -79,7 +83,7 @@ defmodule ExAgent.Continuation.HandoffCatalog do
            }) do
       {:ok, %{fingerprint: fingerprint, targets: targets, policies: policies}}
     else
-      _ -> @unsupported
+      _ -> DurableCapabilities.reject(:handoff)
     end
   end
 

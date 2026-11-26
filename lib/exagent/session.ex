@@ -589,7 +589,7 @@ defmodule ExAgent.Session do
   defp chat_scope(state, opts) do
     cond do
       opts[:continuation] || map_size(state.continuation_bindings) > 0 ->
-        {:error, {:unsupported, :continuation_handoff}}
+        ExAgent.Continuation.Capabilities.reject(:handoff)
 
       state.store ->
         {:error, {:unsupported, :session_chat_persistence}}

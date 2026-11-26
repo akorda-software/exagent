@@ -3047,7 +3047,7 @@ defmodule ExAgent.Continuation.Writer do
              {:ok, settings} <- ExAgent.Tool.JSON.normalize(settings) do
           if tools === frame["selected_tools"] and settings === frame["settings"],
             do: :ok,
-            else: {:error, {:unsupported, :composition_request_change}}
+            else: ExAgent.Continuation.Capabilities.reject(:request_change)
         end
       else
         :ok

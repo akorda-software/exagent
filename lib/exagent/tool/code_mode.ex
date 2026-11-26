@@ -109,9 +109,9 @@ defmodule ExAgent.Tool.CodeMode do
   end
 
   @doc false
-  def check_durable(agent) do
+  def check_durable(agent, frame) do
     if uses_code_mode?(agent),
-      do: {:error, {:unsupported, {:code_mode, :continuation}}},
+      do: ExAgent.Continuation.Capabilities.check(:code_mode, frame),
       else: :ok
   end
 

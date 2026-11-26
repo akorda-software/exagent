@@ -7,6 +7,7 @@ defmodule ExAgent.Run.ToolExecution do
   alias ExAgent.Message.{Part, Usage}
   alias ExAgent.ExecutionScope
   alias ExAgent.Continuation.{GuardrailEvidence, HandoffJournal, Record, Writer}
+  alias ExAgent.Continuation.Capabilities, as: DurableCapabilities
   alias ExAgent.Retention
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run
@@ -517,10 +518,12 @@ defmodule ExAgent.Run.ToolExecution do
         args
       )
       when durable_version in [10, 11] do
+    frame = DurableCapabilities.workflow(durable_version)
+
     with {:ok, entry} <-
            ExAgent.Continuation.Writer.delegate_definition(parent.continuation, descriptor),
          :ok <- DurableToolExecution.check_callback10(parent),
-         do: ExAgent.Continuation.Delegation.resolve10(descriptor, entry, ctx, args)
+         do: ExAgent.Continuation.Delegation.resolve10(descriptor, entry, ctx, args, frame)
   end
 
   def resolve_delegate(_, descriptor, ctx, args),
@@ -529,22 +532,22 @@ defmodule ExAgent.Run.ToolExecution do
   def check_deferral(%Tool{requires_deferral: false}, _state), do: :ok
 
   def check_deferral(%Tool{requires_deferral: true, name: name}, state) do
-    if supports_deferral?(state), do: :ok, else: {:error, {:tool_requires_deferral, name}}
+    DurableCapabilities.check(
+      :deferral,
+      DurableCapabilities.run_frame(state),
+      {:tool_requires_deferral, name}
+    )
   end
-
-  defp supports_deferral?(state),
-    do:
-      not is_nil(state.continuation) and state.continuation_version in [nil, 3] and
-        is_nil(state.parent_run_id)
 
   # A deferral waits in the agent run's own durable record. Anywhere else the
   # callable already ran, so the call is unconfirmed and the run fails.
   def deferral({%Part.ToolReturn{status: :deferred} = part, _, _}, call, state) do
-    if supports_deferral?(state),
-      do: {part, false, nil},
-      else:
-        {%{interrupted_return(call) | usage: part.usage}, false,
-         {:deferral_unsupported, call.tool_name}}
+    frame = DurableCapabilities.run_frame(state)
+
+    case DurableCapabilities.check(:deferral, frame, {:deferral_unsupported, call.tool_name}) do
+      :ok -> {part, false, nil}
+      {:error, reason} -> {%{interrupted_return(call) | usage: part.usage}, false, reason}
+    end
   end
 
   def deferral(outcome, _call, _state), do: outcome

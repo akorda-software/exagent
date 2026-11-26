@@ -1,6 +1,6 @@
 defmodule ExAgent.Continuation.Retry do
   @moduledoc false
-  alias ExAgent.Continuation.{Deferral, Frame, Record, ToolEvidence, Transition}
+  alias ExAgent.Continuation.{Capabilities, Deferral, Frame, Record, ToolEvidence, Transition}
 
   @fields ~w(retry_version original_effect_id new_effect_id node_id kind request_id new_request_id idempotency_key intent_hash actor_id at operation_id authorized_revision)
   @binding ~w(version record_id revision run_id node_id effect_id intent_hash)
@@ -71,25 +71,19 @@ defmodule ExAgent.Continuation.Retry do
       (effect["intent"]["kind"] != "model" or request_available?(execution, effect))
   end
 
-  defp supported(%{"record_version" => 1}, _), do: :ok
+  defp supported(record, %{"intent" => %{"kind" => "model"}}),
+    do: Capabilities.check(:model_retry, Capabilities.record_frame(record))
 
-  defp supported(
-         %{"execution" => %{"progress" => %{"runtime" => %{"frame_version" => version}}}},
-         %{
-           "state" => "running",
-           "intent" => %{"kind" => "tool", "payload" => %{"effect" => "read"}}
-         }
-       )
-       when version in [10, 11],
-       do: :ok
+  # Structural journals certify read retry only at a pending dispatch. Frame 3
+  # can also retry a recorded unknown read return in the normal manual path.
+  defp supported(record, %{
+         "state" => "running",
+         "intent" => %{"kind" => "tool", "payload" => %{"effect" => "read"}}
+       }),
+       do: Capabilities.check(:read_retry, Capabilities.record_frame(record))
 
-  defp supported(
-         %{"execution" => %{"progress" => %{"runtime" => %{"frame_version" => 11}}}},
-         %{"intent" => %{"kind" => "model"}}
-       ),
-       do: :ok
-
-  defp supported(_, _), do: {:error, :unsupported_operation}
+  defp supported(record, _),
+    do: Capabilities.check(:write_retry, Capabilities.record_frame(record))
 
   defp retry_position?(
          execution,

@@ -125,6 +125,47 @@ options before relying on tools, streaming or native output in production.
 Unrepresented reasoning, modality or provider-block combinations reject
 explicitly instead of silently falling back.
 
+## Persistent execution by frame
+
+The table covers C7 admission. Each supported cell still depends on the
+applicable model profile, Store, host policy and journal evidence.
+
+| Capability | Agent and Server (Frame 3) | Agent delegate (Frame 3) | Composition (Frame 10) | Flow (Frame 11) |
+|---|---|---|---|---|
+| Static model-directed handoff | Yes | No | No | No |
+| Deferred tool result | Yes | No | No | No |
+| Pure input guardrail | Yes | No | No | No |
+| Pure stream guardrail | Yes | No | No | No |
+| Pure final output guardrail | Yes | No | No | No |
+| Pure tool-input and tool-output guardrails | Yes | No | Yes | Yes |
+| Tool guardrails alongside durable delegation | No | No | Yes | Yes |
+| Tool guardrails with custom tool rehydration | No | No | No | No |
+| Inline classifier guardrail | No | No | No | No |
+| Classifier as a journaled tool | Yes | Yes | Yes | Yes |
+| Tool program (code mode) | No | No | No | No |
+| Shared spend budget on an agent definition | Yes | Yes | Yes | Yes |
+| Provider context-overflow recovery | No | No | No | No |
+| Plan with its journal-backed projection | Yes | Yes | Yes | Yes |
+| Other rewrites of model request history | Yes | Yes | No | No |
+| Changes to bound tools or model settings between requests | Yes | Yes | No | No |
+| Prompted JSON map output | Yes | Yes | No | No |
+| Native JSON map or map output with free text | Yes | Yes | No | No |
+| Live steering | No | No | No | No |
+| Capability-supplied model answer before dispatch | No | No | No | No |
+| Capability-supplied answer after model failure | No | No | No | No |
+| Operator-supplied tool outcome via reconcile/5 | Yes | Yes | No | No |
+| Declared tool lookup via reconcile_tool/4 | Yes | Yes | Yes | Yes |
+| Retry of a pending read tool | Yes | Yes | Yes | Yes |
+| Manual retry of a write with accepted duplicate risk | Yes | Yes | No | No |
+| Retry of a lost model request | Yes | Yes | No | Yes |
+
+The host supplies the bound handoff catalog and authorizes administrative
+commands. A declared write lookup uses reconciliation. Retry requires an
+eligible uncertain effect and a new claim before dispatch. A structural
+workflow's read retry requires a pending dispatch in an active leaf batch.
+Workflow leaves inherit a declared spend budget through the execution scope.
+The [durability guide](durability-and-approvals.md) explains these conditions.
+
 ## Citation profiles
 
 | Profile | Offline citation evidence | Qualification |

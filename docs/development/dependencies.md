@@ -7,7 +7,7 @@ publicación anteriores están en el
 
 ## Conjunto actual
 
-Elixir `~> 1.18` (llm_db, obligatorio vía ReqLLM, exige 1.18). El lock tiene 57
+Elixir `~> 1.18` (llm_db, obligatorio vía ReqLLM, exige 1.18). El lock tiene 59
 paquetes Hex, sin dependencias Git o de path ni overrides.
 
 | Paquete | Requisito | Lock | Alcance | Motivo del mínimo publicado |
@@ -30,6 +30,7 @@ paquetes Hex, sin dependencias Git o de path ni overrides.
 | opentelemetry_exporter | `~> 1.11.0` | 1.11.0 | test | OTLP nativo local; 1.11 corrige booleanos de spans/resources. |
 | oban | `~> 2.24`, opcional | 2.24.2 | host | Cola PostgreSQL para `Jobs.Durable`. |
 | ecto_sql / postgrex | `~> 3.12` opcional / `~> 0.23.0` | 3.14.0 / 0.23.0 | host / test | Oban depende de Ecto SQL. El host aporta el Repo y su driver. |
+| stream_data | `~> 1.4` | 1.4.0 | test | Generación y reducción de secuencias de comandos para las propiedades de C7. |
 | ex_doc | `~> 0.40.4` | 0.40.5 | dev | Tooling de documentación. |
 
 Transitivas relevantes: llm_db 2026.11.4 (catálogo empaquetado, exigido por

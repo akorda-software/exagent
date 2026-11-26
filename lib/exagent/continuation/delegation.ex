@@ -1,6 +1,6 @@
 defmodule ExAgent.Continuation.Delegation do
   @moduledoc false
-  alias ExAgent.Continuation.Record
+  alias ExAgent.Continuation.{Capabilities, Record}
 
   @enforce_keys [:delegate, :prompt_arg, :options, :config]
   defstruct [:delegate, :prompt_arg, :options, :config]
@@ -32,13 +32,13 @@ defmodule ExAgent.Continuation.Delegation do
 
   # Frame3 resolves static durable delegates directly. A builder can be
   # checked only after its parent supplies the call arguments.
-  def check_agent_overflow(%ExAgent{context_overflow: policy}) when not is_nil(policy),
-    do: {:error, {:unsupported, :context_overflow_recovery}}
+  def check_agent_overflow(%ExAgent{context_overflow: policy}, frame) when not is_nil(policy),
+    do: Capabilities.check(:context_overflow, frame)
 
-  def check_agent_overflow(%ExAgent{tools: tools}) do
+  def check_agent_overflow(%ExAgent{tools: tools}, _frame) do
     Enum.reduce_while(tools, :ok, fn
       %{delegation: %__MODULE__{delegate: %ExAgent{} = child}}, :ok ->
-        case check_agent_overflow(child) do
+        case check_agent_overflow(child, :agent_delegate) do
           :ok -> {:cont, :ok}
           error -> {:halt, error}
         end
@@ -51,10 +51,10 @@ defmodule ExAgent.Continuation.Delegation do
   def resolve(%__MODULE__{} = descriptor, context, args) do
     with {:ok, _} <- descriptor_data(descriptor),
          %ExAgent{} = agent <- agent(descriptor.delegate, context, args),
-         :ok <- ExAgent.Run.Handoff.check_durable(agent),
-         :ok <- check_agent_overflow(agent),
+         :ok <- ExAgent.Run.Handoff.check_durable(agent, :agent_delegate),
+         :ok <- check_agent_overflow(agent, :agent_delegate),
          %ExAgent{} <- ExAgent.Run.Config.leaf_definition!(agent),
-         :ok <- guardrail_boundary(agent, :agent_continuation_delegate),
+         :ok <- guardrail_boundary(agent, :agent_delegate),
          prompt when is_binary(prompt) <- argument(args, descriptor.prompt_arg) do
       {:ok, agent, prompt, descriptor.options, descriptor.config}
     else
@@ -94,16 +94,16 @@ defmodule ExAgent.Continuation.Delegation do
     end
   end
 
-  def resolve10(descriptor, entry, context, args) do
+  def resolve10(descriptor, entry, context, args, frame) do
     with {:ok, _} <- descriptor_data(descriptor),
          true <- catalog?([entry]),
          {:ok, %ExAgent{} = agent, opts, %{model_codec: codec} = codecs} <-
            entry.load.(context, args),
-         :ok <- ExAgent.Run.Handoff.check_durable(agent),
-         :ok <- ExAgent.Run.Loop.check_structural_projection(agent),
+         :ok <- ExAgent.Run.Handoff.check_durable(agent, frame),
+         :ok <- ExAgent.Run.Loop.check_structural_projection(agent, frame),
          %ExAgent{} <- ExAgent.Run.Config.leaf_definition!(agent),
-         :ok <- ExAgent.Run.Output.structural_mode(agent),
-         :ok <- guardrail_boundary(agent, :composition),
+         :ok <- ExAgent.Run.Output.structural_mode(agent, frame),
+         :ok <- guardrail_boundary(agent, frame),
          true <- Record.exact?(codecs, [:model_codec]),
          true <-
            Record.exact?(codec, [:dump, :load]) and is_function(codec.dump, 1) and
@@ -127,7 +127,7 @@ defmodule ExAgent.Continuation.Delegation do
   defp guardrail_boundary(agent, boundary) do
     agent.capabilities
     |> ExAgent.Run.Capabilities.guardrails!()
-    |> ExAgent.Run.Capabilities.durable_guardrails(boundary)
+    |> Capabilities.guardrails(boundary)
   end
 
   # A loaded child takes the run/3 options of a durable leaf, under the same rules.

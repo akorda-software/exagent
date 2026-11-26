@@ -7,6 +7,7 @@ defmodule ExAgent.Run.Output do
   alias ExAgent.Message.Part
   alias ExAgent.ExecutionScope
   alias ExAgent.Continuation.{GuardrailEvidence, OutputResolution, Writer}
+  alias ExAgent.Continuation.Capabilities, as: DurableCapabilities
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.{Run, RunError}
   alias ExAgent.Run.ToolExecution
@@ -69,11 +70,11 @@ defmodule ExAgent.Run.Output do
 
   # A Frame10/11 map result must be backed by an output-tool resolution.
   # Check the definition before opening a workflow or preparing a loaded child.
-  def structural_mode(%ExAgent{output_mode: :prompted, output: schema})
+  def structural_mode(%ExAgent{output_mode: :prompted, output: schema}, frame)
       when is_non_struct_map(schema),
-      do: {:error, {:unsupported, :composition_request_projection}}
+      do: DurableCapabilities.check(:prompted_map, frame)
 
-  def structural_mode(_), do: :ok
+  def structural_mode(_, _), do: :ok
 
   # The typed modes prepare the same JSV validator from the advertised schema,
   # so `:tool`, `:native` and `:prompted` apply one pre-check before the Ecto

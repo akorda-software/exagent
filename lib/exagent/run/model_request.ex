@@ -6,6 +6,7 @@ defmodule ExAgent.Run.ModelRequest do
   alias ExAgent.Model
   alias ExAgent.RequestError
   alias ExAgent.Continuation.GuardrailEvidence
+  alias ExAgent.Continuation.Capabilities, as: DurableCapabilities
   alias ExAgent.Message.{Part, Response, Usage}
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
@@ -198,14 +199,17 @@ defmodule ExAgent.Run.ModelRequest do
            state.model_request || Loop.sent_request(state),
            Run.build_context(state)
          ) do
-      {:recover, _response} when not is_nil(state.continuation) ->
-        Run.fail(state, {:unsupported, {:capability_recover, :continuation}})
-
       # The failed request keeps its recorded (partial) usage; its partial
       # response is replaced by the capability's answer.
       {:recover, response} ->
-        state = %{state | request_messages: nil, pending_response: nil}
-        accepted(Result.refresh_scope(state), response, accounting, :supplied)
+        case DurableCapabilities.check(:capability_recover, DurableCapabilities.run_frame(state)) do
+          :ok ->
+            state = %{state | request_messages: nil, pending_response: nil}
+            accepted(Result.refresh_scope(state), response, accounting, :supplied)
+
+          {:error, reason} ->
+            Run.fail(state, reason)
+        end
 
       {:error, reason} ->
         Run.fail(state, reason)

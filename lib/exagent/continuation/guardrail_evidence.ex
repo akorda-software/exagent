@@ -3,6 +3,7 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
 
   alias ExAgent.{Guardrail, Message}
   alias ExAgent.Continuation.{Approval, Deferral, Frame, HandoffJournal, Outcome, Record}
+  alias ExAgent.Continuation.Capabilities, as: DurableCapabilities
   alias ExAgent.Message.Part.ToolReturn
   alias ExAgent.Run.Capabilities
 
@@ -22,31 +23,30 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
 
     cond do
       classifier ->
-        unsupported(classifier, :classifier_continuation)
+        DurableCapabilities.check(:classifier_guard, :agent, classifier.stage)
 
       tool_rule && Enum.any?(agent.tools, & &1.delegation) ->
-        unsupported(tool_rule, :agent_continuation_delegation)
+        DurableCapabilities.check(:guarded_delegation, :agent, tool_rule.stage)
 
       tool_rule && config[:rehydrate_tools] ->
-        unsupported(tool_rule, :agent_continuation_rehydrate_tools)
+        DurableCapabilities.check(:guarded_rehydration, :agent, tool_rule.stage)
 
       remaining == 0 and agent.handoffs != [] ->
-        {:error, {:unsupported, :continuation_handoff}}
+        DurableCapabilities.reject(:handoff)
 
       true ->
-        Enum.reduce_while(agent.handoffs, :ok, fn %{agent: child}, :ok ->
-          child_rules = Capabilities.guardrails!(child.capabilities)
+        with :ok <- DurableCapabilities.guardrails(rules, :agent) do
+          Enum.reduce_while(agent.handoffs, :ok, fn %{agent: child}, :ok ->
+            child_rules = Capabilities.guardrails!(child.capabilities)
 
-          case support(child, child_rules, tool_rule, config, remaining - 1) do
-            :ok -> {:cont, :ok}
-            error -> {:halt, error}
-          end
-        end)
+            case support(child, child_rules, tool_rule, config, remaining - 1) do
+              :ok -> {:cont, :ok}
+              error -> {:halt, error}
+            end
+          end)
+        end
     end
   end
-
-  defp unsupported(rule, boundary),
-    do: {:error, {:unsupported, {:guardrail, rule.stage, boundary}}}
 
   def guarded?(rules), do: Enum.any?(rules, &(&1.stage in @late_stages))
 

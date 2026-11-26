@@ -20,7 +20,7 @@ defmodule ExAgent.Coordination.Composition do
   """
 
   alias ExAgent.Continuation.Record
-  alias ExAgent.Continuation.{Authority, CompositionRestore, Writer}
+  alias ExAgent.Continuation.{Authority, Capabilities, CompositionRestore, Writer}
   alias ExAgent.{ExecutionScope, Retention, RunError}
   alias ExAgent.Coordination.{Result, WorkflowBinding}
   alias ExAgent.Observability.OpenTelemetry, as: Observability
@@ -69,10 +69,9 @@ defmodule ExAgent.Coordination.Composition do
   def run(definition, input, opts \\ [])
 
   def run(%__MODULE__{} = definition, input, opts) do
-    with :ok <- check_handoffs(definition),
-         :ok <- check_projections(definition),
+    with :ok <- check_features(definition, :composition),
          identity = binding(definition),
-         :ok <- run_options(definition, opts),
+         :ok <- run_options(definition, opts, :composition),
          {:ok, config} <- run_config(definition, identity, opts[:continuation]) do
       root_opts = Keyword.get(opts, :root_options, [])
       bound = Writer.bind_run_options(Keyword.put(root_opts, :continuation, config))
@@ -114,10 +113,9 @@ defmodule ExAgent.Coordination.Composition do
   def resume(definition, reference, opts \\ [])
 
   def resume(%__MODULE__{} = definition, reference, opts) do
-    with :ok <- check_handoffs(definition),
-         :ok <- check_projections(definition),
+    with :ok <- check_features(definition, :composition),
          identity = binding(definition),
-         :ok <- run_options(definition, opts),
+         :ok <- run_options(definition, opts, :composition),
          {:ok, config} <- run_config(definition, identity, opts[:continuation]),
          bound =
            Writer.bind_run_options(
@@ -270,7 +268,7 @@ defmodule ExAgent.Coordination.Composition do
   end
 
   @doc false
-  def run_options(definition, opts) do
+  def run_options(definition, opts, frame) do
     ExAgent.Options.validate!(
       opts,
       "workflow",
@@ -324,9 +322,9 @@ defmodule ExAgent.Coordination.Composition do
     end)
 
     Enum.reduce_while(definition.steps, :ok, fn step, :ok ->
-      with :ok <- ExAgent.Run.Output.structural_mode(step.agent),
+      with :ok <- ExAgent.Run.Output.structural_mode(step.agent, frame),
            rules = ExAgent.Run.Capabilities.guardrails!(step.agent.capabilities),
-           :ok <- ExAgent.Run.Capabilities.durable_guardrails(rules, :composition) do
+           :ok <- Capabilities.guardrails(rules, frame) do
         {:cont, :ok}
       else
         error -> {:halt, error}
@@ -336,10 +334,15 @@ defmodule ExAgent.Coordination.Composition do
 
   # Scan declarations before binding: binding can evaluate capability packages.
   @doc false
-  def check_projections(%{steps: steps}) when is_list(steps) do
+  def check_features(definition, frame) do
+    with :ok <- check_steps(definition, &ExAgent.Run.Handoff.check_durable(&1, frame)),
+         do: check_steps(definition, &ExAgent.Run.Loop.check_structural_projection(&1, frame))
+  end
+
+  defp check_steps(%{steps: steps}, check) when is_list(steps) do
     Enum.reduce_while(steps, :ok, fn
       %{agent: %ExAgent{} = agent}, :ok ->
-        case ExAgent.Run.Loop.check_structural_projection(agent) do
+        case check.(agent) do
           :ok -> {:cont, :ok}
           error -> {:halt, error}
         end
@@ -349,23 +352,7 @@ defmodule ExAgent.Coordination.Composition do
     end)
   end
 
-  def check_projections(_), do: :ok
-
-  @doc false
-  def check_handoffs(%{steps: steps}) when is_list(steps) do
-    Enum.reduce_while(steps, :ok, fn
-      %{agent: %ExAgent{} = agent}, :ok ->
-        case ExAgent.Run.Handoff.check_durable(agent) do
-          :ok -> {:cont, :ok}
-          error -> {:halt, error}
-        end
-
-      _, :ok ->
-        {:cont, :ok}
-    end)
-  end
-
-  def check_handoffs(_), do: :ok
+  defp check_steps(_, _), do: :ok
 
   defp check!(true, _path), do: :ok
   defp check!(false, path), do: raise(ArgumentError, "invalid workflow #{path}")

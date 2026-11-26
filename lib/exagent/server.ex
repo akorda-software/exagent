@@ -1539,7 +1539,7 @@ defmodule ExAgent.Server do
 
   def handle_call({:steering_handle, _, _}, _, %{continuation_config: config} = state)
       when not is_nil(config),
-      do: {:reply, {:error, {:unsupported, :continuation_steering}}, state}
+      do: {:reply, ExAgent.Continuation.Capabilities.reject(:steering), state}
 
   def handle_call(
         {:steering_handle, id, bytes},

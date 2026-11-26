@@ -13,6 +13,13 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Matriz C7 y propiedades del reductor (ola 26, riesgo 2).**
+  La admisión de agente, delegado, Composition y Flow comparte
+  disponibilidad y códigos. Un test coteja la tabla publicada. Las
+  propiedades ejercitan acuses, leases, recuperación y referencias con
+  ETS y una muestra sobre PostgreSQL privado inline y segmentado.
+  [Matriz](../guides/support.md#persistent-execution-by-frame)
+
 - **Clasificadores de decisión (ola 26, propuesta 7).** La API candidata
   usa ReqLLM stock y Nx Serving opcional. Un guard vivo consume una
   admisión y su uso entra en el árbol. Eval conserva el uso de evaluación.

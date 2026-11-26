@@ -1090,8 +1090,10 @@ defmodule ExAgent.Continuation do
     _ -> {:error, invalid(operation)}
   end
 
-  defp administrative_kind(%{"record_version" => 2}, :reconcile),
-    do: {:error, :unsupported_operation}
+  defp administrative_kind(record, :reconcile) do
+    alias ExAgent.Continuation.Capabilities
+    Capabilities.check(:manual_reconcile, Capabilities.record_frame(record))
+  end
 
   defp administrative_kind(
          %{"execution" => %{"progress" => %{"runtime" => %{"frame_version" => 10}}} = execution},

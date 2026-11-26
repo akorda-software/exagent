@@ -6,6 +6,7 @@ defmodule ExAgent.Continuation.Transition do
   alias ExAgent.Continuation.{
     Approval,
     Budget,
+    Capabilities,
     Deferral,
     Outcome,
     Frame,
@@ -261,8 +262,11 @@ defmodule ExAgent.Continuation.Transition do
       "acknowledge_history" ->
         acknowledge_history(r, command["payload"], command["actor_id"], now)
 
+      "reconcile" ->
+        Capabilities.reject(:manual_reconcile)
+
       operation
-      when operation in ~w(reset_snapshot reconcile job_refuse_request job_hold_request) ->
+      when operation in ~w(reset_snapshot job_refuse_request job_hold_request) ->
         {:error, :unsupported_operation}
 
       operation ->

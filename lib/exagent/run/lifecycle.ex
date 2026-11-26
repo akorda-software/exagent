@@ -5,7 +5,7 @@ defmodule ExAgent.Run.Lifecycle do
   # continuation writer opening and closing.
 
   alias ExAgent.Message.Part
-  alias ExAgent.Continuation.{GuardrailEvidence, HandoffJournal, Record}
+  alias ExAgent.Continuation.{Capabilities, GuardrailEvidence, HandoffJournal, Record}
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
   alias ExAgent.Observability.OpenTelemetry, as: Observability
@@ -69,9 +69,9 @@ defmodule ExAgent.Run.Lifecycle do
   defp durable_definition(state, opts) do
     case opts[:continuation] do
       %{} = config ->
-        with :ok <- ExAgent.Tool.CodeMode.check_durable(state.agent),
+        with :ok <- ExAgent.Tool.CodeMode.check_durable(state.agent, :agent),
              :ok <- GuardrailEvidence.support(state.agent, state.guardrails, config),
-             do: ExAgent.Continuation.Delegation.check_agent_overflow(state.agent)
+             do: ExAgent.Continuation.Delegation.check_agent_overflow(state.agent, :agent)
 
       _ ->
         :ok
@@ -80,7 +80,7 @@ defmodule ExAgent.Run.Lifecycle do
 
   defp steering_supported(opts) do
     if opts[:on_steering] && opts[:continuation],
-      do: {:error, {:unsupported, :continuation_steering}},
+      do: Capabilities.check(:steering, :agent),
       else: :ok
   end
 

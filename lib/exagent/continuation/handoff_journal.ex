@@ -5,6 +5,7 @@ defmodule ExAgent.Continuation.HandoffJournal do
 
   alias ExAgent.Continuation.{
     Approval,
+    Capabilities,
     Frame,
     GuardrailEvidence,
     HandoffCatalog,
@@ -29,7 +30,7 @@ defmodule ExAgent.Continuation.HandoffJournal do
     with {:ok, catalog} <- HandoffCatalog.bind(state.agent, config) do
       if catalog do
         if state.parent_run_id || state.on_handoff do
-          {:error, {:unsupported, :continuation_handoff}}
+          Capabilities.reject(:handoff)
         else
           journal = %{
             "version" => 1,

@@ -5,6 +5,7 @@ defmodule ExAgent.Run.Loop do
 
   alias ExAgent.{Model, ModelProfile, ModelRequestParameters, Tool}
   alias ExAgent.Continuation.{HandoffJournal, Writer}
+  alias ExAgent.Continuation.Capabilities, as: DurableCapabilities
   alias ExAgent.Memory.Capability, as: MemoryCapability
   alias ExAgent.Message.{Part, Request, Response}
   alias ExAgent.ExecutionScope
@@ -33,11 +34,18 @@ defmodule ExAgent.Run.Loop do
     error -> {:error, {:execution_failed, error}}
   end
 
-  def check_structural_projection(agent) do
-    with :ok <- Tool.CodeMode.check_durable(agent) do
-      if agent.context_overflow || Enum.any?(agent.capabilities, &MemoryCapability.preloads?/1),
-        do: {:error, {:unsupported, :composition_request_projection}},
-        else: :ok
+  def check_structural_projection(agent, frame) do
+    with :ok <- Tool.CodeMode.check_durable(agent, frame) do
+      cond do
+        agent.context_overflow ->
+          DurableCapabilities.check(:context_overflow, frame)
+
+        Enum.any?(agent.capabilities, &MemoryCapability.preloads?/1) ->
+          DurableCapabilities.check(:history_projection, frame)
+
+        true ->
+          :ok
+      end
     end
   end
 
@@ -48,13 +56,16 @@ defmodule ExAgent.Run.Loop do
           {:guardrail_failed, reason}
 
         state.continuation && state.agent.handoffs != [] && is_nil(state.handoff_journal) ->
-          {:error, {:unsupported, :continuation_handoff}}
+          DurableCapabilities.reject(:handoff)
 
         state.continuation_version in [10, 11] ->
-          check_structural_projection(state.agent)
+          check_structural_projection(
+            state.agent,
+            DurableCapabilities.workflow(state.continuation_version)
+          )
 
         state.continuation && state.agent.context_overflow ->
-          {:error, {:unsupported, :context_overflow_recovery}}
+          DurableCapabilities.check(:context_overflow, DurableCapabilities.run_frame(state))
 
         is_nil(state.continuation) ->
           Capabilities.check_guardrails(state, :input, state.prompt)
@@ -213,11 +224,10 @@ defmodule ExAgent.Run.Loop do
       {:ok, request, compacted?} ->
         {:ok, request, nil, compacted?}
 
-      {:skip, _response, _request} when not is_nil(state.continuation) ->
-        {:error, {:unsupported, {:capability_skip, :continuation}}}
-
       {:skip, response, request} ->
-        {:ok, request, response, false}
+        with :ok <-
+               DurableCapabilities.check(:capability_skip, DurableCapabilities.run_frame(state)),
+             do: {:ok, request, response, false}
 
       {:error, _reason} = error ->
         error
@@ -406,13 +416,15 @@ defmodule ExAgent.Run.Loop do
         continuation_version: v,
         params: %{output_mode: :native, output_object: %{module: nil}}
       })
-      when v in [10, 11], do: {:error, {:unsupported, :composition_json_output_without_tool}}
+      when v in [10, 11],
+      do: DurableCapabilities.check(:map_without_tool, DurableCapabilities.workflow(v))
 
   def check_model_requirements(%{
         continuation_version: v,
         params: %{allow_text_output: true, json_output_tools: [_ | _]}
       })
-      when v in [10, 11], do: {:error, {:unsupported, :composition_json_output_without_tool}}
+      when v in [10, 11],
+      do: DurableCapabilities.check(:map_without_tool, DurableCapabilities.workflow(v))
 
   def check_model_requirements(state) do
     with :ok <- Handoff.check_audio_input(state) do

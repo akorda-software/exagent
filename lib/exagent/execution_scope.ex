@@ -500,7 +500,7 @@ defmodule ExAgent.ExecutionScope do
     case active_node(state, token) do
       {:ok, %{owner: ^owner} = node} ->
         if state.durable and (node.structural or not is_nil(node.parent_run_id)) do
-          {:reply, {:error, {:unsupported, :continuation_handoff}}, state}
+          {:reply, ExAgent.Continuation.Capabilities.reject(:handoff), state}
         else
           limits = Enum.uniq([limits | node[:handoff_limits] || []])
           {:reply, :ok, put_in(state.nodes[token][:handoff_limits], limits)}

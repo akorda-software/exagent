@@ -4,7 +4,7 @@ defmodule ExAgent.Run.Restore do
   # rejoining, model/output preflight, writer opening and model reconciliation.
 
   alias ExAgent.{Model, ModelRequestParameters, Tool}
-  alias ExAgent.Continuation.{Frame, RequestData, Writer}
+  alias ExAgent.Continuation.{Capabilities, Frame, RequestData, Writer}
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
   alias ExAgent.Run
@@ -369,7 +369,10 @@ defmodule ExAgent.Run.Restore do
     if state.handoff_journal do
       preflight_request(state)
     else
-      with :ok <- Handoff.check_durable(state.agent), do: preflight_request(state)
+      # Without a bound journal only the delegate's handoff policy is safe.
+      frame = Capabilities.frame(state.continuation_version, state.parent_run_id)
+      frame = if frame == :agent, do: :agent_delegate, else: frame
+      with :ok <- Handoff.check_durable(state.agent, frame), do: preflight_request(state)
     end
   end
 
@@ -393,7 +396,9 @@ defmodule ExAgent.Run.Restore do
       instructions: state.agent.instructions
     }
 
-    with :ok <- ExAgent.Tool.CodeMode.check_durable(state.agent),
+    frame = Capabilities.frame(state.continuation_version, state.parent_run_id)
+
+    with :ok <- ExAgent.Tool.CodeMode.check_durable(state.agent, frame),
          :ok <- ExAgent.Continuation.Frame.validate_output(state.continuation_frame, params),
          do: restore_retry_request(%{state | params: params})
   rescue

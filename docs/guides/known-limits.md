@@ -1,8 +1,9 @@
 # Known limits
 
 These boundaries matter when deciding how to deploy ExAgent. Use
-[Supported features](support.md) for the capability map and each guide for exact
-configuration, results and failure handling.
+[Supported features](support.md) for the capability map and the
+[C7 frame matrix](support.md#persistent-execution-by-frame) for durable
+admission. Each guide gives the configuration, results and failure handling.
 
 | Boundary | What to account for |
 |---|---|

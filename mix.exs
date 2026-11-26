@@ -86,6 +86,7 @@ defmodule ExAgent.MixProject do
       # The host provides its PostgreSQL Repo and driver.
       {:ecto_sql, "~> 3.12", optional: true},
       {:postgrex, "~> 0.23.0", only: :test},
+      {:stream_data, "~> 1.4", only: :test, runtime: false},
       {:ex_doc, "~> 0.40.4", only: :dev, runtime: false}
     ]
   end

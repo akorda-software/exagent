@@ -252,10 +252,9 @@ defmodule ExAgent.Coordination.Flow do
   @spec run(t(), term(), keyword()) ::
           {:ok, ExAgent.Coordination.result()} | {:error, RunError.t()}
   def run(definition, input, opts \\ []) do
-    with :ok <- Composition.check_handoffs(definition),
-         :ok <- Composition.check_projections(definition),
+    with :ok <- Composition.check_features(definition, :flow),
          identity = binding(definition),
-         :ok <- Composition.run_options(definition, opts),
+         :ok <- Composition.run_options(definition, opts, :flow),
          {:ok, config} <- Composition.run_config(definition, identity, opts[:continuation]),
          {:ok, input} <- normalize_input(definition, input),
          root_opts = Keyword.get(opts, :root_options, []),
@@ -315,10 +314,9 @@ defmodule ExAgent.Coordination.Flow do
   @spec resume(t(), ExAgent.Continuation.continuation_reference(), keyword()) ::
           {:ok, ExAgent.Coordination.result()} | {:error, RunError.t()}
   def resume(definition, reference, opts \\ []) do
-    with :ok <- Composition.check_handoffs(definition),
-         :ok <- Composition.check_projections(definition),
+    with :ok <- Composition.check_features(definition, :flow),
          identity = binding(definition),
-         :ok <- Composition.run_options(definition, opts),
+         :ok <- Composition.run_options(definition, opts, :flow),
          {:ok, config} <- Composition.run_config(definition, identity, opts[:continuation]),
          bound =
            Writer.bind_run_options(Keyword.put(opts[:root_options] || [], :continuation, config)),

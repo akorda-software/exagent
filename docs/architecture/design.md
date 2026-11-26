@@ -1827,6 +1827,12 @@ códecs y autorización; el registro solo contiene datos y evidencia.
   validación del intent antes de devolver el permiso de despacho.
 - `Continuation.Checkpoint` (interno): conserva el comando CAS exacto pendiente de reintento del Writer y forma el token v1 que también usa Server.
 - `Continuation.Frame` (interno): captura, validación y restauración del cursor (agente Frame3, Composition Frame10, Flow Frame11 y abort frame 2).
+- `Continuation.Capabilities` (interno): matriz de admisión y diagnósticos
+  de Frame3 raíz, Frame3 delegado, Frame10 y Frame11. La comprueba un test
+  contra la [tabla publicada](../guides/support.md#persistent-execution-by-frame).
+  Cada runtime conserva el orden de admisión y comprueba su propia evidencia
+  del diario. El presupuesto y las tools de clasificación usan la admisión
+  común del scope y de las tools.
 - `Continuation.HandoffCatalog` y `HandoffJournal` ligan la definición,
   la frontera entre agentes y los resultados confirmados del lote en Frame3.
 - `Authority`, `Budget`, `ScopeLedger` (internos): autoridad capturada (límites, políticas, concurrencia y deadline) e intersección con la actual; presupuesto activo; ledger2 por ancestro.
@@ -3150,6 +3156,23 @@ Reabrir uno exige una entrada en el registro de decisiones.
   once peticiones de modelo y media. Files API confirma tres borrados.
   Vertex OCR requiere un proyecto regional habilitado.
   [Matriz](../guides/models-and-limits.md#qualify-media-providers)
+
+### 2026-11-26 — Admisión por frame C7 (ola 26, riesgo 2)
+
+- **Problema.** La definición, el runtime y la recuperación repetían el cruce
+  de capacidades por frame. Los diagnósticos podían divergir al ampliar C7.
+- **Decisión.** Compartir la disponibilidad y los motivos de rechazo en
+  `Continuation.Capabilities`. Conservar los límites especiales de la raíz,
+  los delegados y los workflows en sus fronteras de admisión.
+- **Alternativas.** Unificar los reducers o el formato de frame mezclaría
+  pruebas de diarios con estructuras y compatibilidad distintas.
+- **Impacto.** Flow conserva el detalle `:composition` en los guardrails.
+  Una escritura con consulta declarada conserva la vía de reconciliación.
+  Los códigos, el formato persistido y las referencias v1 siguen vigentes.
+- **Evidencia.** Propiedades reducibles con StreamData sobre ETS y una
+  muestra en PostgreSQL privado inline y segmentado. Se comprueban
+  revisión, valla, acuses, desenlaces, retry de lecturas, reconciliación
+  de escrituras, uso cualificado y reanudación v1.
 
 ### 2026-11-26 — Asignaciones de Telemetry y prefijos de stream (LOAD-w25, 2, 3 y 6)
 

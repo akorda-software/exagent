@@ -1,7 +1,7 @@
 defmodule ExAgent.Continuation.PlanProjection do
   @moduledoc false
   alias ExAgent.{Message, Plan, WorkingData}
-  alias ExAgent.Continuation.{Frame, Record}
+  alias ExAgent.Continuation.{Capabilities, Frame, Record}
 
   defp capability(run), do: Enum.find(run.capabilities, &is_struct(&1, Plan))
 
@@ -24,7 +24,7 @@ defmodule ExAgent.Continuation.PlanProjection do
     with {:ok, items} <- items do
       if (run.request_messages || run.messages) === Plan.project(run.messages, items),
         do: :ok,
-        else: {:error, {:unsupported, :composition_request_projection}}
+        else: Capabilities.reject(:history_projection)
     end
   end
 
@@ -47,7 +47,7 @@ defmodule ExAgent.Continuation.PlanProjection do
              {:ok, hash} <- Record.digest([data, proof]) do
           {:ok, Map.put(data, "plan_projection", Map.put(proof, "hash", hash))}
         else
-          _ -> {:error, {:unsupported, :composition_request_projection}}
+          _ -> Capabilities.reject(:history_projection)
         end
     end
   end

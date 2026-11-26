@@ -222,20 +222,6 @@ defmodule ExAgent.Run.Capabilities do
   defp valid_guardrail?(rule), do: ExAgent.Guardrail.valid?(rule)
 
   @doc false
-  def durable_guardrails(rules, boundary) do
-    allowed =
-      case boundary do
-        :composition -> [:tool_input, :tool_output]
-        :agent_continuation_delegate -> []
-      end
-
-    case Enum.find(rules, &(is_struct(&1, ExAgent.Classifier.Guard) or &1.stage not in allowed)) do
-      nil -> :ok
-      rule -> {:error, {:unsupported, {:guardrail, rule.stage, boundary}}}
-    end
-  end
-
-  @doc false
   # The tool callback retains its host argument representation. Policy observes
   # the same JSON object that was checked by the schema validator.
   def check_tool_input(%{guardrails: []}, _call), do: :ok
