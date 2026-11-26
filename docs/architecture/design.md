@@ -2141,6 +2141,10 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
 - **Presupuesto activo conservador.** Cada intento debita el saldo antes de IO y solo un checkpoint confirmado devuelve el remanente. La espera humana no consume tiempo activo, pero el plazo UTC y el TTL sí corren.
 - **Exclusión mutua de formatos.** Las mutaciones clásicas rechazan un envelope (`:atomic_record_required`) y los listados clásicos lo omiten. Motivo: un runtime no integrado no puede ejecutar el snapshot embebido.
 - **Validación antes de escribir.** Los adaptadores del paquete validan los bytes candidatos con su propio lector antes de sustituir la revisión. Motivo: no perder la revisión anterior.
+- ETS y PostgreSQL pasan al reducer el diario validado bajo el bloqueo.
+  La proyección SQL del lease comprueba su época y carga el cambio de
+  anchura del timestamp contra la capacidad restante. El Store coteja
+  el acuse y el candidato se valida en el mismo CAS.
 - **Respuesta duradera JSON-portable con claves únicas.** En caso contrario se devuelve `:invalid_checkpoint_response` y el intento queda abierto.
 
 **Decisiones vigentes.**
@@ -2387,6 +2391,11 @@ Cada identidad lleva un `fingerprint` SHA-256 canónico y tiene un máximo de 65
 Record2 con `execution.kind = composition` (sin `request_id` ni `model_ref`). El productor de
 secuencias es Frame10 y el de Flow es Frame11. Flow v2 añade el manifiesto de hasta 65 536 bytes
 en el Frame11. Las hojas conservan Frame3. El journal admite como máximo 8 MiB.
+Cada validación estructural comprueba el ledger común una vez y proyecta
+sus entradas por nodo. Una transición puede reutilizar la gramática de un
+frame y la historia decodificada cuando sus respectivos valores coinciden
+exactamente con el diario que ya validó. Los enlaces, intentos, usos y
+reservas se comprueban contra el candidato.
 
 *Jobs durables.* El host resuelve por ámbito y definición versionada un agente
 Frame3 o una tool ordinaria. La admisión y el primer aviso Oban comparten una
@@ -3065,6 +3074,26 @@ Reabrir uno exige una entrada en el registro de decisiones.
   68,2 a 21,9 kB en dos muestras y a 55,4 kB en la tercera. Con 4.096 deltas
   por fases, la mediana por demanda pasó de 359 a 51 ms.
   [Mediciones](../guides/observability.md#model-attempt-and-stream-load)
+
+### 2026-11-26 — Validación del CAS C7 bajo carga (ola 26, carga 1 y 5)
+
+- **Problema.** Al ampliar un Flow, la validación recorría el ledger completo
+  para cada rama. Una transición en PostgreSQL volvía a validar el diario
+  que acababa de leer bajo el lock.
+- **Decisión.** Proyectar los nodos desde un ledger validado y reutilizar
+  los frames e historiales idénticos dentro del CAS. Calcular las reservas
+  de cierre desde el candidato y el tamaño exacto de JSON. La restauración
+  y el acuse conservan sus validadores.
+- **Alternativas.** Una caché entre CAS tendría que invalidarse al cambiar
+  de revisión, dueño o lease. Agrupar escrituras movería las fronteras
+  donde se confirma el intent y el outcome de cada efecto.
+- **Impacto y migración.** Los despliegues pueden actualizar los lectores y
+  los escritores por separado con los formatos y el DDL de C7 vigentes.
+- **Evidencia.** Trazas de los validadores, restauraciones de 2.3.0 y pruebas
+  de pérdida de acuse y capacidad de cierre. La sonda ETS llena las 32
+  plazas en 9,7 s frente a 40,1 s en la base. La de PostgreSQL inline
+  registra siete UPDATE por turno y un p95 de 380 ms frente a 418 ms.
+  [Mediciones](../guides/observability.md#continuation-transition-load)
 
 ### 2026-11-26 — Latidos C7 con PostgreSQL bajo carga (ola 25, carga 4)
 

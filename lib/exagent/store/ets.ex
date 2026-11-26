@@ -436,9 +436,9 @@ defmodule ExAgent.Store.ETS do
       ExAgent.Store.protect(
         fn ->
           with {:ok, physical} <- Record.key(key),
-               {:ok, current} <- Storage.record(lookup(table, physical), key),
+               {:ok, current} <- Storage.checked_record(lookup(table, physical), key),
                {:ok, {result, binary}} <-
-                 Transition.apply_encoded(
+                 Transition.apply_checked(
                    current,
                    key,
                    expected,

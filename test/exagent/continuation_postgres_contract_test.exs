@@ -108,6 +108,46 @@ defmodule ExAgent.ContinuationPostgresContractTest do
     assert {:ok, %{status: :claimed, revision: 2}} = RunHeader.read(header, key(), false)
   end
 
+  test "a locked replay validates its stored document once inside the CAS" do
+    parent = self()
+    bytes = cancelled_bytes()
+    command = command("cancel")
+
+    worker =
+      Task.async(fn ->
+        receive do
+          :replay -> :ok
+        end
+
+        Repo.script(transaction_prefix([[bytes]], 1_002))
+        result = Store.Postgres.transition({Repo, table: "r4_fixture"}, key(), 1, command)
+        send(parent, {:replayed, result, Repo.remaining()})
+
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    pid = worker.pid
+    session = :trace.session_create(:locked_record_validation, self(), [])
+    mfa = {Record, :validate_and_encode, 3}
+
+    try do
+      assert 1 = :trace.function(session, mfa, true, [:local])
+      assert 1 = :trace.process(session, pid, true, [:call, :arity])
+      send(pid, :replay)
+      assert_receive {:replayed, {:ok, %{record: %{"revision" => 2}, replayed: true}}, []}, 5_000
+      delivered = :trace.delivered(session, pid)
+      assert_receive {:trace_delivered, ^pid, ^delivered}, 5_000
+      assert_received {:trace, ^pid, :call, ^mfa}
+      refute_received {:trace, ^pid, :call, ^mfa}
+    after
+      :trace.session_destroy(session)
+      send(pid, :stop)
+      Task.await(worker)
+    end
+  end
+
   defp cancelled_bytes do
     {:ok, %{record: record}} =
       ExAgent.Continuation.Transition.apply(ready(), key(), 1, command("cancel"), 1_001)

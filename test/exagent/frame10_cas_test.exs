@@ -2,7 +2,7 @@ defmodule ExAgent.Frame10CASTest do
   use ExUnit.Case, async: false
   alias ExAgent.Store
   alias ExAgent.Frame10OperationsFixture, as: F
-  alias ExAgent.Continuation.{Outcome, Record}
+  alias ExAgent.Continuation.{Frame, Lease, Outcome, Record, ScopeLedger}
 
   defmodule FaultStore do
     def capabilities(_), do: %{continuation: :atomic, durability: :ephemeral}
@@ -90,6 +90,68 @@ defmodule ExAgent.Frame10CASTest do
 
     r = F.commit(c.store, r, cmd)
     assert F.root(r)["scope"]["nodes"]["D"]["parent_run_id"] == "B"
+  end
+
+  test "checking the workflow frame validates the shared ledger once for both nodes", c do
+    {record, payload} = F.attached(c.store, F.started(c.store))
+    root = c.store |> F.op(record, "node_attach", payload) |> F.root()
+    assert map_size(root["children"]) == 2
+
+    parent = self()
+
+    worker =
+      Task.async(fn ->
+        receive do
+          :validate -> send(parent, {:validated, Frame.validate(root)})
+        end
+
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    pid = worker.pid
+    session = :trace.session_create(:workflow_ledger_validation, self(), [])
+    mfa = {ScopeLedger, :validate, 1}
+
+    try do
+      assert 1 = :trace.function(session, mfa, true, [:local])
+      assert 1 = :trace.process(session, pid, true, [:call, :arity])
+      send(pid, :validate)
+      assert_receive {:validated, :ok}, 5_000
+      delivered = :trace.delivered(session, pid)
+      assert_receive {:trace_delivered, ^pid, ^delivered}, 5_000
+      assert_received {:trace, ^pid, :call, ^mfa}
+      refute_received {:trace, ^pid, :call, ^mfa}
+    after
+      :trace.session_destroy(session)
+      send(pid, :stop)
+      Task.await(worker)
+    end
+
+    corrupt = put_in(root, ["scope", "nodes", "D", "requests"], 1)
+    assert {:error, :invalid_continuation_frame} = Frame.validate(corrupt)
+  end
+
+  test "an overlay cannot spend a byte reserved for workflow cleanup", c do
+    record = c.store |> F.started() |> Lease.put_until(9_998)
+    key = {c.store.namespace, :agent, "conversation"}
+    limit_path = ~w(execution progress runtime authority root checkpoint_limit)
+    blank = put_in(record, limit_path, 1)
+    bytes = byte_size(Jason.encode!(blank)) + Record.cleanup_reserve_bytes(blank)
+    limit = bytes + byte_size(Integer.to_string(bytes)) - 1
+    record = put_in(record, limit_path, limit)
+    assert {:ok, checked} = Record.check(record, key)
+    assert checked.remaining_bytes == 0
+
+    lease = Lease.project(record)
+    same_width = Jason.encode!(%{lease | "lease_until" => 9_999})
+    wider = Jason.encode!(%{lease | "lease_until" => 10_000})
+
+    assert {:ok, accepted} = Record.overlay_lease(checked, same_width)
+    assert accepted.record === Lease.put_until(record, 9_999)
+    assert {:error, :record_limit} = Record.overlay_lease(checked, wider)
+    assert {:error, :record_limit} = record |> Lease.put_until(10_000) |> Record.validate(key)
   end
 
   test "raw and final have atomic source/outcome/observation projections; lost ACK replays once",

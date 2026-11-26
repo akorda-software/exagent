@@ -14,9 +14,25 @@ defmodule ExAgent.Continuation.Record do
   alias ExAgent.{RuntimeIdentity, Store, Tool.JSON}
   alias ExAgent.Server.Snapshot
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
-  alias ExAgent.Continuation.{Approval, Budget, Frame, GuardrailEvidence, JobAdmission, Outcome}
+
+  alias ExAgent.Continuation.{
+    Approval,
+    Budget,
+    Frame,
+    GuardrailEvidence,
+    JobAdmission,
+    Lease,
+    Outcome
+  }
+
   alias ExAgent.Continuation.RunHeader
   alias ExAgent.Observability.OpenTelemetry
+
+  defmodule Checked do
+    @moduledoc false
+    @enforce_keys [:record, :history, :child_histories, :remaining_bytes]
+    defstruct @enforce_keys
+  end
 
   @max_bytes 8 * 1024 * 1024
   @max_timestamp 9_223_372_036_854_775_807
@@ -45,9 +61,10 @@ defmodule ExAgent.Continuation.Record do
 
   @doc false
   # Both the current run and the whole lifetime keep room for cleanup receipts.
-  def receipt_capacity?(record) do
-    remaining_receipts(record) >= receipt_reserve(record["execution"])
-  end
+  def receipt_capacity?(record), do: receipt_capacity?(record, %{})
+
+  defp receipt_capacity?(record, histories),
+    do: remaining_receipts(record) >= receipt_reserve(record["execution"], histories)
 
   @doc false
   def receipts_full?(record), do: remaining_receipts(record) <= 0
@@ -155,7 +172,7 @@ defmodule ExAgent.Continuation.Record do
     with {:ok, {snapshot, _}} <- snapshot_with_history(data, key), do: {:ok, snapshot}
   end
 
-  defp snapshot_with_history(data, {_, :agent, id}) when is_map(data) do
+  def snapshot_with_history(data, {_, :agent, id}) when is_map(data) do
     with {:ok, {snapshot, history}} <- Snapshot.deserialize_with_history(Jason.encode!(data)),
          {:ok, snapshot} <- validate_decoded_snapshot(snapshot, id) do
       {:ok, {snapshot, history}}
@@ -164,7 +181,7 @@ defmodule ExAgent.Continuation.Record do
     _ -> {:error, :invalid_snapshot}
   end
 
-  defp snapshot_with_history(_, _), do: {:error, :invalid_snapshot}
+  def snapshot_with_history(_, _), do: {:error, :invalid_snapshot}
 
   @doc false
   def validate_decoded_snapshot(%Snapshot{} = snapshot, id) do
@@ -190,14 +207,10 @@ defmodule ExAgent.Continuation.Record do
 
   def execution_snapshot(data, key, _), do: snapshot(data, key)
 
-  def encode(record, key) do
-    with {:ok, json, _} <- validate_and_encode(record, key, :snapshot),
-         true <- byte_size(json) <= @max_bytes do
-      {:ok, json}
-    else
-      false -> {:error, :record_limit}
-      {:error, _} = error -> error
-    end
+  def encode(record, key, previous \\ nil) do
+    with {:ok, json, _} <- validate_and_encode(record, key, previous),
+         true <- byte_size(json) <= @max_bytes or {:error, :record_limit},
+         do: {:ok, json}
   end
 
   def decode(json, key) when is_binary(json) and byte_size(json) <= @max_bytes do
@@ -211,6 +224,10 @@ defmodule ExAgent.Continuation.Record do
 
   @doc false
   def decode_stored(json, key) do
+    with {:ok, checked} <- decode_checked(json, key), do: {:ok, checked.record}
+  end
+
+  def decode_checked(json, key) do
     case JSON.decode_ordered(json) do
       {:ok, %Jason.OrderedObject{values: fields} = value} ->
         if List.keymember?(fields, "record_version", 0),
@@ -228,8 +245,8 @@ defmodule ExAgent.Continuation.Record do
   defp decode_envelope(json, ordered, key)
        when is_binary(json) and byte_size(json) <= @max_bytes do
     with {:ok, record} <- JSON.unique_value(ordered),
-         :ok <- validate(record, key) do
-      {:ok, record}
+         {:ok, checked} <- check(record, key) do
+      {:ok, checked}
     else
       _ -> {:error, :invalid_record}
     end
@@ -238,14 +255,32 @@ defmodule ExAgent.Continuation.Record do
   defp decode_envelope(_, _, _), do: {:error, :invalid_record}
 
   def validate(record, key) do
-    with {:ok, _, _} <- validate_and_encode(record, key, :snapshot), do: :ok
+    with {:ok, _} <- check(record, key), do: :ok
   end
 
-  def validate_with_history(record, key) do
-    with {:ok, _, history} <- validate_and_encode(record, key, :history), do: {:ok, history}
+  def check(record, key) do
+    with {:ok, _, checked} <- validate_and_encode(record, key, nil), do: {:ok, checked}
   end
 
-  defp validate_and_encode(record, key, mode) when is_map(record) do
+  # A checked lease overlay can change only a bounded integer's encoded width.
+  # The lease timestamp contributes neither to cleanup reserves nor frame evidence.
+  def overlay_lease(checked, nil), do: {:ok, checked}
+
+  def overlay_lease(%Checked{record: previous, remaining_bytes: remaining} = checked, lease) do
+    with {:ok, current} <- Lease.overlay(previous, lease) do
+      old_width = byte_size(Integer.to_string(previous["execution"]["lease_until"]))
+      new_width = byte_size(Integer.to_string(current["execution"]["lease_until"]))
+      remaining = remaining + old_width - new_width
+
+      if remaining >= 0,
+        do: {:ok, %{checked | record: current, remaining_bytes: remaining}},
+        else: {:error, :record_limit}
+    end
+  end
+
+  defp validate_and_encode(record, key, previous) when is_map(record) do
+    {previous_frame, previous_histories} = previous_structure(previous, record)
+
     with {:ok, _} <- key(key),
          true <- exact?(record, @fields),
          true <- record_version?(record) and record["key"] == key_data(key),
@@ -253,17 +288,29 @@ defmodule ExAgent.Continuation.Record do
          true <- positive?(record["revision"]),
          true <- timestamp?(record["created_at"]) and timestamp?(record["updated_at"]),
          true <- record["updated_at"] >= record["created_at"],
-         {:ok, history} <- validate_snapshot(record, key, mode),
-         true <- execution?(record["execution"]),
+         {:ok, history} <- validate_snapshot(record, key),
+         true <- execution?(record["execution"], previous_frame),
          true <- JobAdmission.valid?(record),
          true <- handoff_frame?(record["execution"]["progress"]["runtime"]),
-         true <- structural_consistent?(record),
+         {:ok, histories} <- structural_evidence(record, previous_frame, previous_histories),
          true <- receipts?(record["receipts"], record["revision"]),
          true <- ExAgent.Continuation.Retry.authorizations_valid?(record),
-         true <- receipt_capacity?(record),
-         {:ok, normalized} <- JSON.normalize(record),
-         true <- normalized === record do
-      with {:ok, json} <- encode_within_limit(record), do: {:ok, json, history}
+         true <- receipt_capacity?(record, histories),
+         {:ok, json} <- JSON.encode_plain(record) do
+      remaining =
+        checkpoint_limit(record) - byte_size(json) - cleanup_reserve_bytes(record, histories)
+
+      if remaining >= 0 do
+        {:ok, json,
+         %Checked{
+           record: record,
+           history: history,
+           child_histories: histories,
+           remaining_bytes: remaining
+         }}
+      else
+        {:error, :record_limit}
+      end
     else
       _ -> {:error, :invalid_record}
     end
@@ -271,12 +318,12 @@ defmodule ExAgent.Continuation.Record do
 
   defp validate_and_encode(_, _, _), do: {:error, :invalid_record}
 
-  defp validate_snapshot(%{"record_version" => 1} = record, key, :history) do
+  defp validate_snapshot(%{"record_version" => 1} = record, key) do
     with {:ok, {_, history}} <- snapshot_with_history(record["snapshot"], key),
          do: {:ok, history}
   end
 
-  defp validate_snapshot(record, key, _) do
+  defp validate_snapshot(record, key) do
     with {:ok, _} <- execution_snapshot(record["snapshot"], key, record["execution"]),
          do: {:ok, nil}
   end
@@ -295,23 +342,27 @@ defmodule ExAgent.Continuation.Record do
 
   defp record_version?(_), do: false
 
-  defp structural_consistent?(%{"record_version" => 2} = r),
-    do:
-      ExAgent.Continuation.StructuralSnapshot.consistent?(r["snapshot"], r["execution"]) and
-        ExAgent.Continuation.Frame.structural_evidence(r) == :ok
+  defp previous_structure(
+         %Checked{
+           record: %{"record_version" => 2, "key" => key} = record,
+           child_histories: histories
+         },
+         %{"record_version" => 2, "key" => key}
+       ),
+       do: {record["execution"]["progress"]["runtime"], histories}
 
-  defp structural_consistent?(_), do: true
+  defp previous_structure(_, _), do: {nil, %{}}
 
-  defp encode_within_limit(record) do
-    reserve = cleanup_reserve_bytes(record)
-    limit = checkpoint_limit(record)
-
-    case Jason.encode(record) do
-      {:ok, json} when byte_size(json) + reserve <= limit -> {:ok, json}
-      {:ok, _} -> {:error, :record_limit}
-      _ -> {:error, :invalid_record}
-    end
+  defp structural_evidence(%{"record_version" => 2} = record, previous, histories) do
+    if ExAgent.Continuation.StructuralSnapshot.consistent?(
+         record["snapshot"],
+         record["execution"]
+       ),
+       do: Frame.structural_evidence(record, previous, histories),
+       else: {:error, :invalid_record}
   end
+
+  defp structural_evidence(_, _, _), do: {:ok, %{}}
 
   def checkpoint_limit(record) do
     root = record["execution"]["progress"]["runtime"]
@@ -322,20 +373,25 @@ defmodule ExAgent.Continuation.Record do
   end
 
   @doc false
-  def cleanup_reserve_bytes(%{
-        "execution" => %{
-          "state" => "failed",
-          "progress" => %{"runtime" => %{"frame_version" => durable_version}}
-        }
-      })
-      when durable_version in [10, 11], do: 0
+  def cleanup_reserve_bytes(record), do: cleanup_reserve_bytes(record, %{})
 
-  def cleanup_reserve_bytes(record) do
+  defp cleanup_reserve_bytes(
+         %{
+           "execution" => %{
+             "state" => "failed",
+             "progress" => %{"runtime" => %{"frame_version" => durable_version}}
+           }
+         },
+         _histories
+       )
+       when durable_version in [10, 11], do: 0
+
+  defp cleanup_reserve_bytes(record, histories) do
     e = record["execution"]
-    {exhaustion_success, exhaustion_failed} = exhaustion_bytes10(e)
-    {output_bytes, veto_bytes} = output_bytes10(e)
+    {exhaustion_success, exhaustion_failed} = exhaustion_bytes10(e, histories)
+    {output_bytes, veto_bytes} = output_bytes10(e, histories)
 
-    cleanup_reserve_base(record) + flow_reserve11(e) + call_fatal_bytes10(e) +
+    cleanup_reserve_base(record, histories) + flow_reserve11(e) + call_fatal_bytes10(e) +
       final_control_bytes10(e) + veto_bytes +
       max(
         closure_bytes10(e) + output_bytes + exhaustion_success,
@@ -352,12 +408,13 @@ defmodule ExAgent.Continuation.Record do
           do: Enum.map(root["binding"]["steps"], & &1["id"]),
           else: root["flow"]["selected"]
 
-      future =
-        Enum.count(ids, fn id ->
-          not Enum.any?(root["children"], fn {_, n} ->
-            n["link"]["step_id"] == id and n["status"] in ~w(completed failed cancelled)
-          end)
-        end)
+      terminal =
+        for {_, %{"status" => status, "link" => %{"step_id" => id}}} <- root["children"],
+            status in ~w(completed failed cancelled),
+            into: MapSet.new(),
+            do: id
+
+      future = Enum.count(ids, &(not MapSet.member?(terminal, &1)))
 
       # These are encoded JSON value bounds, inserted as values once. They are
       # not strings containing JSON and receive no second escaping multiplier.
@@ -400,23 +457,22 @@ defmodule ExAgent.Continuation.Record do
        )
        when durable_version in [10, 11] do
     if e["state"] not in ~w(completed failed) and map_size(root["children"]) > 0 do
-      id = String.duplicate(<<1>>, 512)
-
       largest = %{
         "epoch" => root["frontier"]["epoch"] + 1,
         "state" => "draining",
         "reason" => "fatal",
         "fatal" => %{
           "kind" => "call",
-          "run_id" => id,
-          "request_id" => id,
-          "call_id" => id,
+          "run_id" => "",
+          "request_id" => "",
+          "call_id" => "",
           "error" => nil
         }
       }
 
       max(
-        byte_size(Jason.encode!(largest)) + 4096 - 4 - byte_size(Jason.encode!(root["frontier"])),
+        byte_size(Jason.encode!(largest)) + 3 * 6 * @max_text_bytes + 4096 - 4 -
+          byte_size(Jason.encode!(root["frontier"])),
         0
       )
     else
@@ -455,7 +511,8 @@ defmodule ExAgent.Continuation.Record do
   # all subsets without enumerating them. A sibling's slot is never a credit.
   # Larger trusted inputs still face CAS limits.
   defp exhaustion_bytes10(
-         %{"progress" => %{"runtime" => %{"frame_version" => durable_version} = root}} = e
+         %{"progress" => %{"runtime" => %{"frame_version" => durable_version} = root}} = e,
+         histories
        )
        when durable_version in [10, 11] do
     if e["state"] in ~w(completed failed) do
@@ -476,7 +533,7 @@ defmodule ExAgent.Continuation.Record do
              f["output_fingerprint"] != plain and
              f["output_retries_used"] == f["limits"]["output_retries"] and
              is_nil(root["output_resolutions"][f["model_request_id"]]) do
-          {:ok, history} = ExAgent.Message.from_json(node["snapshot"]["message_history"])
+          {:ok, history} = node_history(histories, run, node)
           calls = ExAgent.Message.Response.tool_calls(List.last(history))
 
           # Any output call can be selected by the descriptor. Reserve the largest
@@ -543,7 +600,7 @@ defmodule ExAgent.Continuation.Record do
     end
   end
 
-  defp exhaustion_bytes10(_), do: {0, 0}
+  defp exhaustion_bytes10(_, _), do: {0, 0}
 
   defp terminal_success_slot10(root, %{"link" => %{"kind" => "delegate"} = link} = node) do
     batch =
@@ -578,27 +635,37 @@ defmodule ExAgent.Continuation.Record do
 
   defp terminal_raw_bytes10(_, _), do: 0
 
-  defp pending_text10(%{
-         "progress" => %{"runtime" => %{"frame_version" => durable_version} = root}
-       })
+  defp pending_text10(
+         %{
+           "progress" => %{"runtime" => %{"frame_version" => durable_version} = root}
+         },
+         histories
+       )
        when durable_version in [10, 11] do
-    for {_, node} <- root["children"],
+    for {id, node} <- root["children"],
         node["status"] in ~w(running suspended cancelled),
         node["frame"]["cursor"] == "response",
         is_nil(root["output_resolutions"][node["frame"]["model_request_id"]]),
-        {:ok, messages} = ExAgent.Message.from_json(node["snapshot"]["message_history"]),
+        {:ok, messages} = node_history(histories, id, node),
         response = List.last(messages),
         ExAgent.Message.Response.text_result?(response),
         do: {node, ExAgent.Message.Response.text(response)}
   end
 
-  defp pending_text10(_), do: []
+  defp pending_text10(_, _), do: []
 
-  defp output_bytes10(e) do
+  defp node_history(histories, id, node) do
+    case histories do
+      %{^id => messages} -> {:ok, messages}
+      _ -> ExAgent.Message.from_json(node["snapshot"]["message_history"])
+    end
+  end
+
+  defp output_bytes10(e, histories) do
     root = e["progress"]["runtime"]
 
     text_bytes =
-      Enum.reduce(pending_text10(e), 0, fn {node, result}, bytes ->
+      Enum.reduce(pending_text10(e, histories), 0, fn {node, result}, bytes ->
         bytes + max(0, byte_size(Jason.encode!(result)) - 4) +
           output_raw_bytes10(root, node, result)
       end)
@@ -737,9 +804,9 @@ defmodule ExAgent.Continuation.Record do
 
   defp materialized_result_bytes10(_, _), do: 0
 
-  defp cleanup_reserve_base(record) do
+  defp cleanup_reserve_base(record, histories) do
     e = record["execution"]
-    steps = receipt_reserve(e)
+    steps = receipt_reserve(e, histories)
 
     if steps == 0 do
       0
@@ -813,14 +880,17 @@ defmodule ExAgent.Continuation.Record do
     end
   end
 
-  def execution?(
-        %{
-          "execution_version" => 2,
-          "kind" => "composition",
-          "progress" => %{"runtime" => %{"frame_version" => durable_version}}
-        } = e
-      )
-      when durable_version in [10, 11] do
+  def execution?(execution), do: execution?(execution, nil)
+
+  defp execution?(
+         %{
+           "execution_version" => 2,
+           "kind" => "composition",
+           "progress" => %{"runtime" => %{"frame_version" => durable_version}}
+         } = e,
+         previous_frame
+       )
+       when durable_version in [10, 11] do
     fields = (@execution_fields -- ~w(request_id model_ref)) ++ ["kind"]
 
     execution_fields?(e, fields) and Enum.all?(~w(continuation_id run_id), &text?(e[&1])) and
@@ -843,18 +913,19 @@ defmodule ExAgent.Continuation.Record do
             e["progress"]["runtime"]["frontier"]["state"] == "open") or
          e["progress"]["runtime"]["cursor"] == "empty" or
          e["progress"]["runtime"]["frontier"]["state"] == "quiescent") and
-      ExAgent.Continuation.Frame.validate(e["progress"]["runtime"]) == :ok
+      (e["progress"]["runtime"] === previous_frame or
+         Frame.validate(e["progress"]["runtime"], previous_frame) == :ok)
   rescue
     _ -> false
   end
 
-  def execution?(%{"progress" => %{"runtime" => %{"frame_version" => durable_version}}})
-      when durable_version in [10, 11], do: false
+  defp execution?(%{"progress" => %{"runtime" => %{"frame_version" => durable_version}}}, _)
+       when durable_version in [10, 11], do: false
 
   # Composition executions have only the published Frame10/11 grammar above.
-  def execution?(%{"execution_version" => 2}), do: false
+  defp execution?(%{"execution_version" => 2}, _), do: false
 
-  def execution?(e) when is_map(e) do
+  defp execution?(e, _) when is_map(e) do
     execution_fields?(e, @execution_fields) and e["execution_version"] == 1 and
       Enum.all?(~w(continuation_id run_id request_id), &text?(e[&1])) and
       Enum.all?(~w(definition policy model_ref), &reference?(e[&1])) and
@@ -867,7 +938,7 @@ defmodule ExAgent.Continuation.Record do
       state_consistent?(e)
   end
 
-  def execution?(_), do: false
+  defp execution?(_, _), do: false
 
   defp structural_progress_keys(progress) do
     optional = ~w(approvals effect_retries historical_retention_ack)
@@ -1022,11 +1093,13 @@ defmodule ExAgent.Continuation.Record do
 
   # Keep room to revoke an owner, reconcile every uncertain intent and close the
   # record. Admission must not use the receipts needed to save known outcomes.
-  def receipt_reserve(%{"state" => state})
-      when state in ~w(completed failed denied expired cancelled),
-      do: 0
+  def receipt_reserve(e), do: receipt_reserve(e, %{})
 
-  def receipt_reserve(e) do
+  defp receipt_reserve(%{"state" => state}, _histories)
+       when state in ~w(completed failed denied expired cancelled),
+       do: 0
+
+  defp receipt_reserve(e, histories) do
     pending =
       Enum.reduce(e["effects"], 0, fn {id, effect}, count ->
         unresolved = ExAgent.Continuation.Retry.active_uncertain?(e, id, effect)
@@ -1040,7 +1113,7 @@ defmodule ExAgent.Continuation.Record do
 
     pending + tool_control_receipts(e) + tree_receipts(e) + flow_receipts11(e) +
       length(pending_outputs10(e)) +
-      length(pending_text10(e)) +
+      length(pending_text10(e, histories)) +
       ExAgent.Continuation.Retry.pending_receipts(e) + 1 +
       if(e["state"] == "claimed", do: 1, else: 0) +
       Approval.pending_count(e["progress"]) + ExAgent.Continuation.Deferral.count(e)

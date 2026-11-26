@@ -688,11 +688,11 @@ defmodule ExAgent.Store.Postgres do
   end
 
   defp locked_record({repo, table, _}, physical, bytes, key) do
-    case Storage.record(bytes, key) do
-      {:ok, %{"execution" => %{"state" => "claimed"}} = record} ->
+    case Storage.checked_record(bytes, key) do
+      {:ok, %Record.Checked{record: %{"execution" => %{"state" => "claimed"}}} = checked} ->
         with {:ok, lease} <- Leases.read(repo, table, physical),
-             {:ok, record} <- Lease.overlay(record, lease) do
-          {:ok, {record, not is_nil(lease)}}
+             {:ok, checked} <- Record.overlay_lease(checked, lease) do
+          {:ok, {checked, not is_nil(lease)}}
         end
 
       {:ok, record} ->
@@ -722,7 +722,7 @@ defmodule ExAgent.Store.Postgres do
          lease?
        ) do
     with {:ok, now} <- run_header_clock(repo, table),
-         {:ok, {result, binary}} <- Transition.apply_encoded(current, key, expected, command, now) do
+         {:ok, {result, binary}} <- Transition.apply_checked(current, key, expected, command, now) do
       cond do
         result.replayed ->
           {:ok, result}
@@ -816,10 +816,11 @@ defmodule ExAgent.Store.Postgres do
           # A concurrent creator can win while our SELECT found no row. Re-read
           # under lock, allowing only identical receipt recovery or a conflict.
           with {:ok, {winner_bytes, _}} <- lock_document(db, physical),
-               {:ok, {winner, _}} when not is_nil(winner) <-
+               {:ok, {%Record.Checked{} = winner, _}} <-
                  locked_record(db, physical, winner_bytes, key),
-               {:ok, now} <- clock(repo) do
-            Transition.apply(winner, key, expected, command, now)
+               {:ok, now} <- clock(repo),
+               {:ok, {result, _}} <- Transition.apply_checked(winner, key, expected, command, now) do
+            {:ok, result}
           else
             {:error, _} = error -> error
             _ -> {:error, :conflict}

@@ -3,6 +3,32 @@ defmodule ExAgent.Tool.JSON do
 
   def normalize(value), do: normalize(value, [])
 
+  # Persisted records must already be plain JSON data. Jason checks UTF-8
+  # while escaping, so there is no need to normalize and copy the whole tree.
+  def encode_plain(value) do
+    if plain_json?(value), do: Jason.encode(value), else: {:error, :invalid_json_data}
+  end
+
+  defp plain_json?(value)
+       when is_binary(value) or is_number(value) or is_boolean(value) or is_nil(value),
+       do: true
+
+  defp plain_json?(map) when is_map(map) do
+    :maps.fold(
+      fn key, value, valid? -> valid? and is_binary(key) and plain_json?(value) end,
+      true,
+      map
+    )
+  end
+
+  defp plain_json?([]), do: true
+  defp plain_json?([head | tail]), do: plain_json?(head) and plain_array_tail?(tail)
+  defp plain_json?(_), do: false
+
+  defp plain_array_tail?([]), do: true
+  defp plain_array_tail?([head | tail]), do: plain_json?(head) and plain_array_tail?(tail)
+  defp plain_array_tail?(_), do: false
+
   def decode_unique(data) do
     with {:ok, decoded} <- Jason.decode(data, objects: :ordered_objects, floats: :decimals),
          do: unique_value(decoded)

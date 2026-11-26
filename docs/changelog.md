@@ -1183,6 +1183,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Persistence and host operation
 
+- Workflow checkpoints project branches from one validated ledger. ETS and
+  PostgreSQL reuse the journal validation performed under the write lock.
+  Each effect retains a separate intent and outcome commit. Existing
+  readers accept the same C7 documents.
+  [Measurements](guides/observability.md#continuation-transition-load)
+
 - C7 staggers the first heartbeat by claim. PostgreSQL uses four
   statements for a warm renewal, with a fresh projection and clock
   sample after the root lock. [Measurements](guides/observability.md#continuation-lease-renewals)

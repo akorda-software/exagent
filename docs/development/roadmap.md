@@ -133,6 +133,13 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   posterior es de media ventana. PostgreSQL 17.4 privado verificó la
   visibilidad tras el lock, la caducidad y el rechazo confirmado.
   [Mediciones](../guides/observability.md#continuation-lease-renewals)
+- **Carga de Flow y reanudación C7 (ola 26, carga 1 y 5).** El frame
+  proyecta cada hoja desde una sola validación del ledger. El CAS
+  reutiliza la validación del diario bloqueado. Con 32 ramas, el primer
+  llenado bajó de 40,1 a 9,7 s en ETS. En 1.000 reanudaciones inline, el
+  p95 bajó de 418 a 380 ms con siete UPDATE por turno. Las pruebas
+  comprueban la capacidad exacta de cierre, los acuses y los formatos
+  publicados. [Mediciones](../guides/observability.md#continuation-transition-load)
 - **Carga de cuota y escritores C7 (ola 22, puntos 1 y 2).** La admisión
   SQL combina ocupación e inserción tras el lock. En cuatro pools y un
   bucket el p95 de adquisición pasó de 360,1 a 301,1 ms. La compactación

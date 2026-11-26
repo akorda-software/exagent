@@ -158,7 +158,9 @@ defmodule ExAgent.Continuation.Frame do
 
   # Grammar is independent of the narrower Record10 certificate below. Neither
   # grammar nor command-level quiescence certifies live worker termination.
-  def validate(%{"frame_version" => 11} = frame) do
+  def validate(frame, previous \\ nil)
+
+  def validate(%{"frame_version" => 11} = frame, previous) do
     with true <-
            Record.exact?(
              frame,
@@ -167,11 +169,10 @@ defmodule ExAgent.Continuation.Frame do
          true <- frame["kind"] == "flow" and Record.text?(frame["run_id"]),
          :ok <- WorkflowBinding.validate_flow(frame["binding"]),
          true <- flow11?(frame),
-         :ok <- durable_tree11(frame),
+         :ok <- durable_tree11(frame, previous),
          true <- frontier11?(frame),
-         {:ok, normalized} <- JSON.normalize(frame),
-         true <- normalized === frame,
-         true <- byte_size(Jason.encode!(frame)) <= Record.max_bytes() do
+         {:ok, bytes} <- JSON.encode_plain(frame),
+         true <- byte_size(bytes) <= Record.max_bytes() do
       :ok
     else
       _ -> {:error, :invalid_continuation_frame}
@@ -180,7 +181,7 @@ defmodule ExAgent.Continuation.Frame do
     _ -> {:error, :invalid_continuation_frame}
   end
 
-  def validate(%{"frame_version" => 10} = frame) do
+  def validate(%{"frame_version" => 10} = frame, previous) do
     with true <-
            Record.exact?(
              frame,
@@ -191,7 +192,7 @@ defmodule ExAgent.Continuation.Frame do
          true <- is_map(frame["children"]) and map_size(frame["children"]) <= 255,
          true <- not Map.has_key?(frame["children"], frame["run_id"]),
          true <- Enum.all?(Map.keys(frame["children"]), &path10?(&1, frame, MapSet.new(), 0)),
-         :ok <- ScopeLedger.validate(frame["scope"]),
+         {:ok, node_scopes} <- ScopeLedger.node_data_by_id(frame["scope"]),
          true <- frame["scope"]["root_run_id"] === frame["run_id"],
          true <-
            Enum.sort(Map.keys(frame["scope"]["nodes"])) ===
@@ -201,14 +202,16 @@ defmodule ExAgent.Continuation.Frame do
            Enum.all?(~w(operations batches retry_batches), fn key ->
              Enum.all?(frame["scope"][key], &Map.has_key?(frame["children"], &1["run_id"]))
            end),
-         true <- Enum.all?(frame["children"], fn {id, node} -> node10?(id, node, frame) end),
+         true <-
+           Enum.all?(frame["children"], fn {id, node} ->
+             node10?(id, node, frame, previous, node_scopes[id])
+           end),
          true <- prefix10?(frame),
          true <- ToolEvidence.valid?(frame),
          true <- frontier10?(frame),
          true <- is_map(frame["output_resolutions"]) and output_coverage?(frame),
-         {:ok, normalized} <- JSON.normalize(frame),
-         true <- normalized === frame,
-         true <- byte_size(Jason.encode!(frame)) <= Record.max_bytes() do
+         {:ok, bytes} <- JSON.encode_plain(frame),
+         true <- byte_size(bytes) <= Record.max_bytes() do
       :ok
     else
       _ -> {:error, :invalid_continuation_frame}
@@ -217,7 +220,7 @@ defmodule ExAgent.Continuation.Frame do
     _ -> {:error, :invalid_continuation_frame}
   end
 
-  def validate(frame) do
+  def validate(frame, _) do
     with true <-
            Record.exact?(
              frame,
@@ -249,10 +252,9 @@ defmodule ExAgent.Continuation.Frame do
          true <-
            is_nil(frame["limits"]["max_concurrent_tools"]) or
              Record.positive?(frame["limits"]["max_concurrent_tools"]),
-         {:ok, normalized} <- JSON.normalize(frame),
-         true <- normalized === frame,
+         {:ok, bytes} <- JSON.encode_plain(frame),
          true <- byte_size(Jason.encode!(Map.get(frame, "model_binding"))) <= 4096,
-         true <- byte_size(Jason.encode!(frame)) <= Record.max_bytes() do
+         true <- byte_size(bytes) <= Record.max_bytes() do
       :ok
     else
       _ -> {:error, :invalid_continuation_frame}
@@ -286,11 +288,11 @@ defmodule ExAgent.Continuation.Frame do
     end
   end
 
-  defp durable_tree11(frame) do
+  defp durable_tree11(frame, previous) do
     with true <- is_map(frame["children"]) and map_size(frame["children"]) <= 255,
          false <- Map.has_key?(frame["children"], frame["run_id"]),
          true <- Enum.all?(Map.keys(frame["children"]), &path10?(&1, frame, MapSet.new(), 0)),
-         :ok <- ScopeLedger.validate(frame["scope"]),
+         {:ok, node_scopes} <- ScopeLedger.node_data_by_id(frame["scope"]),
          true <- frame["scope"]["root_run_id"] === frame["run_id"],
          true <-
            Enum.sort(Map.keys(frame["scope"]["nodes"])) ===
@@ -300,7 +302,10 @@ defmodule ExAgent.Continuation.Frame do
            Enum.all?(~w(operations batches retry_batches), fn k ->
              Enum.all?(frame["scope"][k], &Map.has_key?(frame["children"], &1["run_id"]))
            end),
-         true <- Enum.all?(frame["children"], fn {id, node} -> node10?(id, node, frame) end),
+         true <-
+           Enum.all?(frame["children"], fn {id, node} ->
+             node10?(id, node, frame, previous, node_scopes[id])
+           end),
          true <- ToolEvidence.valid?(frame),
          true <- is_map(frame["output_resolutions"]) and output_coverage?(frame) do
       :ok
@@ -434,7 +439,7 @@ defmodule ExAgent.Continuation.Frame do
       end
   end
 
-  defp node10?(id, node, root) do
+  defp node10?(id, node, root, previous, expected_scope) do
     Record.exact?(
       node,
       ~w(parent_run_id link definition policy model_ref output_ref frame snapshot status result result_omitted error)
@@ -442,8 +447,9 @@ defmodule ExAgent.Continuation.Frame do
       Enum.all?(~w(definition policy model_ref), &Record.reference?(node[&1])) and
       node["parent_run_id"] === root["scope"]["nodes"][id]["parent_run_id"] and
       node["frame"]["frame_version"] === 3 and node["frame"]["run_id"] === id and
-      not Map.has_key?(node["frame"], "children") and validate(node["frame"]) == :ok and
-      node_scope_matches?(node["frame"]["scope"], root["scope"], id) and
+      not Map.has_key?(node["frame"], "children") and
+      (node["frame"] === previous["children"][id]["frame"] or validate(node["frame"]) == :ok) and
+      node_scope_matches?(node["frame"]["scope"], expected_scope) and
       Retention.marker!(node["result_omitted"]) === node["result_omitted"] and
       (is_nil(node["result_omitted"]) or is_nil(node["result"])) and
       node_status10?(node) and descendants10?(id, node, root) and link10?(id, node, root)
@@ -717,15 +723,19 @@ defmodule ExAgent.Continuation.Frame do
     end
   end
 
+  # The caller has checked the frame grammar. A matching snapshot from the
+  # previous checked record supplies its decoded history, but every link to
+  # the current graph, journal and ledger is still checked below.
   def structural_evidence(
         %{"execution" => %{"progress" => %{"runtime" => %{"frame_version" => version} = root}}} =
-          record
+          record,
+        previous,
+        histories
       )
       when version in [10, 11] do
     e = record["execution"]
 
-    with :ok <- validate(root),
-         true <-
+    with true <-
            if(version == 11,
              do: call_fatal_frontier11?(record),
              else: call_fatal_frontier10?(record)
@@ -753,12 +763,8 @@ defmodule ExAgent.Continuation.Frame do
          :ok <- graph_evidence(record),
          true <- ToolEvidence.evidence?(record),
          true <- approvals10?(record),
-         true <-
-           Enum.all?(root["children"], fn {id, child} ->
-             child["status"] in ~w(running suspended completed failed cancelled) and
-               node_evidence10?(record, id, child)
-           end) do
-      :ok
+         {:ok, histories} <- certify_nodes(record, root, previous, histories) do
+      {:ok, histories}
     else
       _ -> {:error, :invalid_step_evidence}
     end
@@ -766,7 +772,47 @@ defmodule ExAgent.Continuation.Frame do
     _ -> {:error, :invalid_step_evidence}
   end
 
-  def structural_evidence(_), do: {:error, :invalid_step_evidence}
+  def structural_evidence(_, _, _), do: {:error, :invalid_step_evidence}
+
+  defp structural_evidence(record) do
+    with :ok <- validate(record["execution"]["progress"]["runtime"]),
+         {:ok, _} <- structural_evidence(record, nil, %{}) do
+      :ok
+    else
+      _ -> {:error, :invalid_step_evidence}
+    end
+  end
+
+  defp certify_nodes(record, root, previous, histories) do
+    [namespace, "agent", id] = record["key"]
+    key = {namespace, :agent, id}
+
+    Enum.reduce_while(root["children"], {:ok, %{}}, fn {id, child}, {:ok, checked} ->
+      with {:ok, messages} <- child_history(id, child["snapshot"], previous, histories, key),
+           true <- child["status"] in ~w(running suspended completed failed cancelled),
+           true <- node_evidence10?(record, id, child, messages) do
+        {:cont, {:ok, Map.put(checked, id, messages)}}
+      else
+        _ -> {:halt, {:error, :invalid_step_evidence}}
+      end
+    end)
+  end
+
+  defp child_history(id, snapshot, previous, histories, key) do
+    case histories do
+      %{^id => messages} ->
+        if snapshot === previous["children"][id]["snapshot"],
+          do: {:ok, messages},
+          else: read_child_history(snapshot, key)
+
+      _ ->
+        read_child_history(snapshot, key)
+    end
+  end
+
+  defp read_child_history(snapshot, key) do
+    with {:ok, {_, messages}} <- Record.snapshot_with_history(snapshot, key), do: {:ok, messages}
+  end
 
   defp call_fatal_frontier11?(record) do
     root = record["execution"]["progress"]["runtime"]
@@ -976,7 +1022,7 @@ defmodule ExAgent.Continuation.Frame do
             is_nil(record["execution"]["progress"]["active_budget"]["refund_at"])))
   end
 
-  defp node_evidence10?(record, id, child) do
+  defp node_evidence10?(record, id, child, messages) do
     execution = record["execution"]
     root = execution["progress"]["runtime"]
     frame = child["frame"]
@@ -985,10 +1031,6 @@ defmodule ExAgent.Continuation.Frame do
       Record.positive?(frame["tool_return_bytes"]) and
         frame["tool_return_bytes"] <= Record.max_bytes()
 
-    {:ok, snapshot} =
-      Record.snapshot(child["snapshot"], {hd(record["key"]), :agent, Enum.at(record["key"], 2)})
-
-    {:ok, messages} = Snapshot.messages(snapshot)
     [%Message.Request{run_id: ^id, parts: first_parts} | _] = messages
     # init_state/3 preserves the template's system instructions in this first
     # canonical request. Only that prefix may precede the single bound input.
@@ -1463,12 +1505,16 @@ defmodule ExAgent.Continuation.Frame do
 
   defp node_scope_matches?(own, scope, id) do
     with {:ok, expected} <- ScopeLedger.node_data(scope, id) do
-      Map.delete(own, "operations") === Map.delete(expected, "operations") and
-        MapSet.new(own["operations"]) == MapSet.new(expected["operations"]) and
-        length(own["operations"]) == length(expected["operations"])
+      node_scope_matches?(own, expected)
     else
       _ -> false
     end
+  end
+
+  defp node_scope_matches?(own, expected) do
+    Map.delete(own, "operations") === Map.delete(expected, "operations") and
+      MapSet.new(own["operations"]) == MapSet.new(expected["operations"]) and
+      length(own["operations"]) == length(expected["operations"])
   end
 
   def node(frame, run_id) do
@@ -1496,11 +1542,12 @@ defmodule ExAgent.Continuation.Frame do
     end)
   end
 
-  def with_scope(%{"children" => _} = frame, scope) do
+  def with_scope(%{"children" => nodes} = frame, scope) when nodes != %{} do
+    {:ok, node_scopes} = ScopeLedger.node_data_by_id(scope)
+
     children =
-      Map.new(frame["children"], fn {id, child} ->
-        {:ok, own} = ScopeLedger.node_data(scope, id)
-        {id, put_in(child, ["frame", "scope"], own)}
+      Map.new(nodes, fn {id, child} ->
+        {id, put_in(child, ["frame", "scope"], Map.fetch!(node_scopes, id))}
       end)
 
     frame |> Map.put("scope", scope) |> Map.put("children", children)

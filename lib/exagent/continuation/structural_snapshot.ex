@@ -1,6 +1,6 @@
 defmodule ExAgent.Continuation.StructuralSnapshot do
   @moduledoc false
-  alias ExAgent.Continuation.{Frame, Record}
+  alias ExAgent.Continuation.Record
   alias ExAgent.Coordination.WorkflowBinding
 
   # Root identity only, never an agent snapshot. Execution progress belongs to
@@ -36,8 +36,7 @@ defmodule ExAgent.Continuation.StructuralSnapshot do
   def consistent?(snapshot, execution) do
     frame = execution["progress"]["runtime"]
 
-    Frame.validate(frame) == :ok and
-      snapshot["run_id"] === execution["run_id"] and
+    snapshot["run_id"] === execution["run_id"] and
       frame["run_id"] === execution["run_id"] and
       snapshot["binding"] === frame["binding"] and
       execution["definition"] === Map.take(frame["binding"], ~w(id version))

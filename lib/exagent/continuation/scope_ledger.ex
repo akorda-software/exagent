@@ -43,42 +43,72 @@ defmodule ExAgent.Continuation.ScopeLedger do
   # a root run_step or add children's already-priced usage again.
   def node_position(%{"scope_version" => 2} = data, run_id) do
     with :ok <- validate(data), true <- Map.has_key?(data["nodes"], run_id) do
-      requests =
-        Enum.count(data["operations"], fn op ->
-          op["run_id"] == run_id and match?(["model", _], op["id"])
-        end)
-
-      batches =
-        for batch <- data["batches"],
-            batch["run_id"] == run_id,
-            into: %{},
-            do: {batch["id"], batch["count"]}
-
-      {:ok, %{requests: requests, batches: batches}}
+      {:ok, position(owned(data["operations"], run_id), owned(data["batches"], run_id))}
     else
       _ -> {:error, :invalid_scope_checkpoint}
     end
   end
 
-  def node_data(data, run_id) do
-    with {:ok, position} <- node_position(data, run_id) do
-      operations =
-        for op <- data["operations"], op["run_id"] == run_id do
-          %{"id" => op["id"], "usage" => op["ancestors"][run_id], "complete" => op["complete"]}
-        end
+  def node_data(%{"scope_version" => 2} = data, run_id) do
+    with :ok <- validate(data), true <- Map.has_key?(data["nodes"], run_id) do
+      retries = Enum.count(Map.get(data, "retry_batches", []), &(&1["run_id"] == run_id))
 
       {:ok,
-       %{
-         "scope_version" => 1,
-         "run_id" => run_id,
-         "requests" => position.requests,
-         "tools" =>
-           Enum.sum(Map.values(position.batches)) +
-             Enum.count(Map.get(data, "retry_batches", []), &(&1["run_id"] == run_id)),
-         "operations" => operations,
-         "batches" => position.batches
-       }}
+       project_node(
+         run_id,
+         owned(data["operations"], run_id),
+         owned(data["batches"], run_id),
+         retries
+       )}
+    else
+      _ -> {:error, :invalid_scope_checkpoint}
     end
+  end
+
+  # A structural frame needs the exact same local projection for each leaf.
+  # Validate the shared ledger once before indexing its committed entries.
+  def node_data_by_id(data) do
+    with :ok <- validate(data) do
+      operations = Enum.group_by(data["operations"], & &1["run_id"])
+      batches = Enum.group_by(data["batches"], & &1["run_id"])
+      retries = Enum.frequencies_by(Map.get(data, "retry_batches", []), & &1["run_id"])
+
+      {:ok,
+       Map.new(data["nodes"], fn {run_id, _} ->
+         {run_id,
+          project_node(
+            run_id,
+            Map.get(operations, run_id, []),
+            Map.get(batches, run_id, []),
+            Map.get(retries, run_id, 0)
+          )}
+       end)}
+    end
+  end
+
+  defp owned(entries, run_id), do: Enum.filter(entries, &(&1["run_id"] == run_id))
+
+  defp position(operations, batches) do
+    %{
+      requests: Enum.count(operations, &match?(["model", _], &1["id"])),
+      batches: Map.new(batches, &{&1["id"], &1["count"]})
+    }
+  end
+
+  defp project_node(run_id, operations, batches, retry_count) do
+    position = position(operations, batches)
+
+    %{
+      "scope_version" => 1,
+      "run_id" => run_id,
+      "requests" => position.requests,
+      "tools" => Enum.sum(Map.values(position.batches)) + retry_count,
+      "operations" =>
+        Enum.map(operations, fn op ->
+          %{"id" => op["id"], "usage" => op["ancestors"][run_id], "complete" => op["complete"]}
+        end),
+      "batches" => position.batches
+    }
   end
 
   def reconcile_request(data, run_id, request_id, usage, accounting \\ nil) do

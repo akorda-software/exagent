@@ -8,6 +8,9 @@ defmodule ExAgent.Continuation.Storage do
   def record(nil, _), do: {:ok, nil}
   def record(binary, key), do: Record.decode_stored(binary, key)
 
+  def checked_record(nil, _), do: {:ok, nil}
+  def checked_record(binary, key), do: Record.decode_checked(binary, key)
+
   def record(binary, key, lease) do
     with {:ok, record} <- record(binary, key), do: Lease.overlay(record, lease)
   end

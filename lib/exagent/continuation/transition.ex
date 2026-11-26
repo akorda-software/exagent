@@ -35,13 +35,22 @@ defmodule ExAgent.Continuation.Transition do
 
   # Store writers can persist the bytes produced by the commit validation.
   # A receipt replay or deletion has no document bytes to write.
-  def apply_encoded(current, key, _, %{"operation" => "renew_lease"} = request, now) do
+  def apply_encoded(current, key, expected, command, now),
+    do: apply_transition(current, key, expected, command, now, :unchecked)
+
+  # Built-in adapters use the validation of the document just read under their
+  # write boundary. A plain record map still goes through the full reader.
+  def apply_checked(current, key, expected, command, now),
+    do: apply_transition(current, key, expected, command, now, :checked)
+
+  defp apply_transition(current, key, _, %{"operation" => "renew_lease"} = request, now, mode) do
     with true <- Record.timestamp?(now) or {:error, :invalid_time},
          {:ok, request} <- command(request),
-         {:ok, _} <- current_history(current, key, request),
+         {:ok, checked} <- check_current(current, key, mode),
+         current = checked_record(checked),
          {:ok, until_ms} <- Lease.extend(Lease.project(current), request, now),
          next = Lease.put_until(current, until_ms),
-         {:ok, bytes} <- Record.encode(next, key) do
+         {:ok, bytes} <- Record.encode(next, key, checked) do
       result =
         Map.merge(
           %{record: next, receipt: nil, replayed: false},
@@ -52,17 +61,18 @@ defmodule ExAgent.Continuation.Transition do
     end
   end
 
-  def apply_encoded(current, key, expected, command, now) do
+  defp apply_transition(current, key, expected, command, now, mode) do
     with {:ok, _} <- Record.key(key),
          {:ok, command} <- command(command),
          true <- Record.timestamp?(now),
          {:ok, digest} <- digest(key, expected, command),
-         {:ok, history} <- current_history(current, key, command),
+         {:ok, checked} <- check_current(current, key, mode),
+         current = checked_record(checked),
          :ok <- lifetime(current, command) do
       case receipt(current, command, digest) do
         {:ok, receipt} -> {:ok, {%{record: current, receipt: receipt, replayed: true}, nil}}
         {:error, _} = error -> error
-        :new -> change(current, key, expected, command, digest, now, history)
+        :new -> change(checked, key, expected, command, digest, now)
       end
     else
       false -> {:error, :invalid_time}
@@ -104,21 +114,30 @@ defmodule ExAgent.Continuation.Transition do
     do:
       if(current["record_id"] == command["record_id"], do: :ok, else: {:error, :record_mismatch})
 
-  defp current_history(nil, _, _), do: {:ok, nil}
+  defp check_current(nil, _, _), do: {:ok, nil}
+  defp check_current(record, key, :unchecked), do: Record.check(record, key)
 
-  defp current_history(
-         %{"execution" => %{"progress" => %{"runtime" => %{"frame_version" => 3}}} = e} = current,
-         key,
+  defp check_current(%Record.Checked{record: %{"key" => stored}} = checked, key, :checked) do
+    if stored === Record.key_data(key), do: {:ok, checked}, else: {:error, :invalid_record}
+  end
+
+  defp check_current(_, _, :checked), do: {:error, :invalid_record}
+
+  defp checked_record(nil), do: nil
+  defp checked_record(%Record.Checked{record: record}), do: record
+
+  defp cancellation_history(
+         %Record.Checked{
+           record: %{"execution" => %{"progress" => %{"runtime" => %{"frame_version" => 3}}} = e},
+           history: history
+         },
          %{"operation" => "cancel", "payload" => payload}
        ) do
     if Map.has_key?(payload, "run_id") or Record.model_only_uncertainty?(e),
-      do: Record.validate_with_history(current, key),
-      else: current_history(current, key, nil)
+      do: history
   end
 
-  defp current_history(current, key, _) do
-    with :ok <- Record.validate(current, key), do: {:ok, nil}
-  end
+  defp cancellation_history(_, _), do: nil
 
   defp receipt(nil, _, _), do: :new
 
@@ -130,7 +149,7 @@ defmodule ExAgent.Continuation.Transition do
     end
   end
 
-  defp change(nil, key, :absent, %{"operation" => operation, "payload" => p} = c, digest, now, _)
+  defp change(nil, key, :absent, %{"operation" => operation, "payload" => p} = c, digest, now)
        when operation in ~w(create create_cancelled) do
     with true <- Record.exact?(p, ~w(snapshot execution)),
          {:ok, execution} <-
@@ -154,16 +173,16 @@ defmodule ExAgent.Continuation.Transition do
         "updated_at" => now
       }
 
-      commit(record, key, c, digest, now)
+      commit(record, key, c, digest, now, nil)
     else
       false -> {:error, :invalid_command}
       {:error, _} = error -> error
     end
   end
 
-  defp change(nil, _, _, _, _, _, _), do: {:error, :not_found}
+  defp change(nil, _, _, _, _, _), do: {:error, :not_found}
 
-  defp change(current, key, expected, c, digest, now, history) do
+  defp change(%Record.Checked{record: current} = checked, key, expected, c, digest, now) do
     cond do
       current["revision"] !== expected ->
         {:error, :conflict}
@@ -178,6 +197,8 @@ defmodule ExAgent.Continuation.Transition do
         {:error, :receipt_limit}
 
       true ->
+        history = cancellation_history(checked, c)
+
         with {:ok, changed} <- reduce_command(current, c, now, history),
              :ok <- budget_not_regressed(current, changed, c["operation"]),
              :ok <- approvals_not_regressed(current, changed, c["operation"]),
@@ -187,7 +208,7 @@ defmodule ExAgent.Continuation.Transition do
              :ok <- snapshot_not_regressed(current, changed) do
           if changed == :delete,
             do: {:ok, {%{record: nil, receipt: nil, replayed: false}, nil}},
-            else: commit(changed, key, c, digest, now)
+            else: commit(changed, key, c, digest, now, checked)
         end
     end
   end
@@ -336,7 +357,7 @@ defmodule ExAgent.Continuation.Transition do
     end
   end
 
-  defp commit(record, key, command, digest, now) do
+  defp commit(record, key, command, digest, now, previous) do
     revision = record["revision"] + 1
 
     receipt = %{
@@ -369,7 +390,7 @@ defmodule ExAgent.Continuation.Transition do
     if not Record.receipt_capacity?(record) do
       {:error, :receipt_limit}
     else
-      with {:ok, bytes} <- encode_commit(record, key, command["operation"]) do
+      with {:ok, bytes} <- encode_commit(record, key, command["operation"], previous) do
         result = %{record: record, receipt: receipt, replayed: false}
 
         result =
@@ -386,8 +407,8 @@ defmodule ExAgent.Continuation.Transition do
     end
   end
 
-  defp encode_commit(record, key, operation) do
-    case Record.encode(record, key) do
+  defp encode_commit(record, key, operation, previous) do
+    case Record.encode(record, key, previous) do
       {:error, :record_limit} when operation == "batch_begin" ->
         required = byte_size(Jason.encode!(record)) + Record.cleanup_reserve_bytes(record)
 

@@ -337,6 +337,23 @@ inline and from 500 to 65 in segmented storage. With a 20 s lease, the
 first renewals arrived about 7.5–10 s after entering the claim. Subsequent
 renewals use the midpoint of each newly granted window.
 
+### Continuation transition load
+
+The wave 26 offline probe used local Test models and four BEAM schedulers.
+On ETS, an interrupted 32-item manifest filled the first eight slots in
+0.41 s, down from 0.79 s. With 32 concurrent branches, filling all slots took
+9.7 s, down from 40.1 s. The updated build completed all 32 items in 36 s
+and 50 s at the two concurrency settings. The writer used about 8.4 MB
+when all 32 model callbacks were held, on either build.
+
+On inline PostgreSQL 17.4 with fsync, a pool of 16 and 32 callers resumed
+1,000 approved turns. The p95 went from 418 to 380 ms. The run issued two
+journal reads and seven updates per turn, and wrote about 45.7 MB of WAL
+across the batch. In a separate instrumented batch of 256 turns, the p95
+of the finish transaction went from 28.9 to 21.9 ms. These timings describe
+the measured fixture. Each model and tool effect has its own intent and
+outcome commits.
+
 ## LiveDashboard and Telemetry.Metrics reporters
 
 Add `{:telemetry_metrics, "~> 1.1"}` to the application dependencies when
