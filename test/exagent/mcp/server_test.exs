@@ -595,7 +595,7 @@ defmodule ExAgent.MCP.ServerTest do
 
     assert %{message: :redacted, log: [], reason: :redacted} =
              Server.format_status(%{
-               state: %{sessions: %{}, tools: %{}, pending: %{}},
+               state: :sys.get_state(server),
                message: sid,
                reason: sid,
                log: [sid]

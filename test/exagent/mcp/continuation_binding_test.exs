@@ -1,7 +1,8 @@
 defmodule ExAgent.MCP.ContinuationBindingTest do
   use ExUnit.Case, async: false
   alias ExAgent.Continuation.{Approval, Frame, Record}
-  alias ExAgent.MCP.{Client, Modern}
+  alias ExAgent.MCP.{Client, Modern, Server}
+  alias ExAgent.Test.MCPServerEndpoint
   alias ExAgent.Test.MCPHTTPServer, as: HTTPServer
   alias ExAgent.{Continuation, Permissions, Store}
   alias ExAgent.Message.{Part, Request}
@@ -56,7 +57,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     {client, tool}
   end
 
-  defp rotating_tool(remote) do
+  defp rotating_tool(remote, version \\ "2025-06-18") do
     binding = identity()
     credentials = start_supervised!({Agent, fn -> {binding.principal, "synthetic-initial"} end})
 
@@ -64,6 +65,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
       Client.start_link(
         transport: :streamable_http,
         url: HTTPServer.url(remote),
+        protocol_version: version,
         continuation_binding: binding,
         headers_provider: fn %{principal: expected} ->
           ^expected = binding.principal
@@ -630,6 +632,198 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
              )
 
     record
+  end
+
+  for backend <- [:ets, :postgres], version <- ["2025-06-18", "2026-07-28"] do
+    if backend == :postgres, do: @tag(:postgres)
+
+    test "MCP #{version} revocation after approval confirms a rejection in #{backend}", ctx do
+      fixture = catalogue_approval(ctx, unquote(backend), unquote(version))
+      rotate_catalogue_credentials(fixture, :revoked)
+
+      assert {:error,
+              %ExAgent.RunError{
+                reason: {:tool_execution_failed, "echo", {:jsonrpc_error, -32602}},
+                partial: partial
+              }} = ExAgent.resume(fixture.agent, fixture.approved, fixture.opts)
+
+      record = assert_tool_outcome(fixture.store, partial, :failed, :claimed)
+      assert_rotated_post(ctx.first, unquote(version))
+      refute_received {:catalogue_effect, _, _}
+      refute_received :model_second
+      assert {:ok, []} = Client.tools(fixture.client)
+      assert {:error, :invalid_transition} = reconcile_catalogue(fixture.store, record)
+
+      Agent.update(fixture.authority, fn {token, _} -> {token, :allowed} end)
+
+      assert {:error, %ExAgent.RunError{}} =
+               ExAgent.resume(fixture.agent, fixture.approved, fixture.opts)
+
+      assert_rotated_post(ctx.first, unquote(version))
+      refute_received {:catalogue_effect, _, _}
+      assert :ok = Client.close(fixture.client)
+    end
+
+    if backend == :postgres, do: @tag(:postgres)
+
+    test "MCP #{version} revocation leaves a lost result for reconciliation in #{backend}", ctx do
+      fixture = catalogue_approval(ctx, unquote(backend), unquote(version))
+      rotate_catalogue_credentials(fixture, :lose_reply)
+
+      assert {:error, %ExAgent.RunError{partial: partial}} =
+               ExAgent.resume(fixture.agent, fixture.approved, fixture.opts)
+
+      record = assert_tool_outcome(fixture.store, partial, :unknown, :uncertain)
+      assert_received {:catalogue_effect, "account-one", "effect"}
+      assert_received :catalogue_reply_dropped
+      refute_received :model_second
+
+      Agent.update(fixture.authority, fn {token, _} -> {token, :revoked} end)
+      assert {:ok, []} = Client.tools(fixture.client)
+
+      assert {:error, %ExAgent.RunError{}} =
+               ExAgent.resume(fixture.agent, fixture.approved, fixture.opts)
+
+      assert {:ok, %{status: :ready, continuation: ref}} =
+               reconcile_catalogue(fixture.store, record)
+
+      assert {:ok, %{output: "done"} = result} = ExAgent.resume(fixture.agent, ref, fixture.opts)
+      assert_tool_outcome(fixture.store, result, :succeeded, :completed)
+      assert_rotated_post(ctx.first, unquote(version))
+      refute_received {:catalogue_effect, _, _}
+      assert :ok = Client.close(fixture.client)
+    end
+  end
+
+  defp catalogue_approval(ctx, backend, version) do
+    {store, durability} =
+      case backend do
+        :ets ->
+          {ctx.store, :ephemeral}
+
+        :postgres ->
+          namespace = "mcp-catalogue-#{System.unique_integer([:positive])}"
+          {Store.scoped({Store.Postgres, ExAgent.TestRepo}, namespace), :durable}
+      end
+
+    owner = self()
+    authority = start_supervised!({Agent, fn -> {"synthetic-initial", :allowed} end}, id: :acl)
+
+    remote_tool =
+      ExAgent.Tool.new(
+        name: "echo",
+        parameters_json_schema: %{
+          type: "object",
+          properties: %{"text" => %{"type" => "string", "x-mcp-header" => "text"}}
+        },
+        call: fn ctx, %{"text" => text} ->
+          send(owner, {:catalogue_effect, ctx.deps, text})
+          text
+        end
+      )
+
+    server_opts = [
+      tools: [remote_tool],
+      catalog_policy: fn %{principal: "account-one", kind: :tools, deadline: deadline} ->
+        remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+        {_, decision} = Agent.get(authority, & &1, remaining)
+        {:ok, if(decision == :revoked, do: [], else: ["echo"])}
+      end
+    ]
+
+    server = start_supervised!({Server, server_opts}, id: :catalogue)
+
+    call_replica =
+      if version == Modern.version(),
+        do: start_supervised!({Server, server_opts}, id: :catalogue_call),
+        else: server
+
+    plug_opts = [
+      protocol_version: version,
+      authorize: fn conn ->
+        {token, _} = Agent.get(authority, & &1)
+
+        case Plug.Conn.get_req_header(conn, "authorization") do
+          ["Bearer " <> ^token] -> {:ok, "account-one"}
+          _ -> {:error, :unauthenticated}
+        end
+      end
+    ]
+
+    catalogue = MCPServerEndpoint.handler(server, plug_opts)
+    dispatch = MCPServerEndpoint.handler(call_replica, plug_opts)
+
+    HTTPServer.handler(ctx.first, fn
+      %{json: %{"method" => "tools/call"}} = request ->
+        case Agent.get(authority, &elem(&1, 1)) do
+          :lose_reply ->
+            {:plug, reply} = dispatch.(request)
+
+            {:plug,
+             fn socket ->
+               {200, _, body} = reply.(socket)
+               %{"result" => %{"isError" => false}} = Jason.decode!(body)
+               send(owner, :catalogue_reply_dropped)
+               :disconnect
+             end}
+
+          _ ->
+            dispatch.(request)
+        end
+
+      request ->
+        catalogue.(request)
+    end)
+
+    {client, tool, credentials} = rotating_tool(ctx.first, version)
+    definition = agent(tool)
+
+    run_opts =
+      Keyword.update!(opts(store), :continuation, fn opts ->
+        %{opts | durability: durability, active_time_limit_ms: nil}
+      end)
+
+    assert {:ok, %{status: :paused} = paused} = ExAgent.run(definition, "go", run_opts)
+
+    %{
+      agent: definition,
+      approved: approve(store, paused),
+      opts: run_opts,
+      store: store,
+      client: client,
+      credentials: credentials,
+      authority: authority
+    }
+  end
+
+  defp rotate_catalogue_credentials(fixture, decision) do
+    Agent.update(fixture.authority, fn _ -> {"synthetic-rotated", decision} end)
+    Agent.update(fixture.credentials, fn {principal, _} -> {principal, "synthetic-rotated"} end)
+  end
+
+  defp reconcile_catalogue(store, record) do
+    [{effect, _}] =
+      Enum.filter(record["execution"]["effects"], fn {_, effect} ->
+        effect["intent"]["kind"] == "tool"
+      end)
+
+    Continuation.reconcile(
+      store,
+      "conversation",
+      effect,
+      %{"status" => "succeeded", "data" => "effect"},
+      record_id: record["record_id"],
+      revision: record["revision"],
+      operation_id: "verified",
+      actor: :host,
+      authorize: fn :host, :reconcile, _ -> {:ok, "operator"} end
+    )
+  end
+
+  defp assert_rotated_post(remote, version) do
+    assert [%{headers: headers}] = effects(remote)
+    assert headers["authorization"] == "Bearer synthetic-rotated"
+    if version == Modern.version(), do: assert(headers["mcp-param-text"] == "effect")
   end
 
   test "different HTTP endpoint or host principal cannot share a durable fingerprint", ctx do

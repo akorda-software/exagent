@@ -222,7 +222,7 @@ results and leaves remote human approval disabled.
 ### Publish static resources and prompts
 
 Configure read-only text resources and ready-to-use prompts on the same server.
-Every authorized session on this catalogue can read their complete contents.
+The catalogue policy can restrict who reads each entry.
 
 ```elixir
 {:ok, server} = ExAgent.MCP.Server.start_link(
@@ -232,7 +232,7 @@ Every authorized session on this catalogue can read their complete contents.
 )
 ```
 
-Nonempty catalogues advertise `resources` or `prompts` during initialization.
+By default, nonempty catalogues advertise `resources` or `prompts` during initialization.
 `resources/list` and `prompts/list` paginate like tool discovery.
 `resources/templates/list` returns an empty list on a server advertising resources.
 The catalogue detaches text fields from larger backing binaries at startup.
@@ -247,6 +247,78 @@ Other transports can pass decoded JSON directly to `Server.handle/4` and
 end sessions with `Server.close/3`. JSON framing and HTTP behavior follow
 the [MCP Streamable HTTP specification](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports).
 
+### Authorize the catalogue per principal
+
+Pass `:catalog_policy` to the supervised server. The policy receives the
+principal from the Plug's authenticator or from the trusted caller of
+`Server.handle/4`. Use a stable, non-secret actor ID so that rotated
+credentials can use the same legacy session and catalogue cursors.
+
+This server child specification uses `echo` and `chat` from the publishing
+example. The host's grants are keyed by verified principal and catalogue kind.
+
+```elixir
+grants = %{
+  "alice" => %{tools: ["echo"], resources: ["memo:help"], prompts: ["review"]},
+  "bob" => %{tools: ["chat"]}
+}
+
+catalog_policy = fn %{principal: principal, kind: kind} ->
+  {:ok, get_in(grants, [principal, kind]) || []}
+end
+
+[
+  {ExAgent.MCP.Server,
+   name: MyApp.MCP,
+   tools: [echo, chat],
+   resources: [%{uri: "memo:help", name: "Help", text: "Request an inventory check."}],
+   prompts: [%{name: "review", messages: [%{role: "user", text: "Review inventory."}]}],
+   catalog_policy: catalog_policy,
+   catalog_policy_timeout: 500}
+]
+```
+
+Each request evaluates the policy for one kind, `:tools`, `:resources` or
+`:prompts`. Return `{:ok, selectors}` with a list of nonempty UTF-8 tool
+names, resource URIs or prompt names, or `{:error, reason}`. An empty list
+hides the entire catalogue for that kind. Duplicate and unregistered selectors
+are ignored. The callback also receives an absolute monotonic `:deadline`
+in milliseconds. Bound any host lookup by the remaining time. ExAgent runs
+the policy off the session owner and stops the worker when its budget
+expires. The default is 1,000 ms, shortened by legacy session expiry.
+`:max_calls` also caps policy checks in a separate pool on each replica.
+Saturation replies with JSON-RPC `-32000`. An error, invalid return or
+timeout replies with `-32603` and a fixed message before dispatch.
+
+Both HTTP revisions filter in publication order before paginating or
+resolving a target. With a policy installed, discovery advertises the
+supported catalogue methods even when a principal's list is empty.
+Tool permissions, approvals and input checks also apply to visible tools.
+Revocation governs subsequent requests. An admitted call can finish.
+[MCP tool catalogue](https://modelcontextprotocol.io/specification/2026-07-28/server/tools#capabilities)
+
+A hidden name and an unknown name produce the same rejection. A hidden
+tool or prompt returns `-32602`. A hidden resource returns `-32002` in
+June and `-32602` in July. July checks tool-specific routing headers only
+after finding the tool in the authorized view. Both Plug revisions return
+`Cache-Control: no-store` on RPC responses.
+[June resource errors](https://modelcontextprotocol.io/specification/2025-06-18/server/resources#error-handling) ·
+[July resource errors](https://modelcontextprotocol.io/specification/2026-07-28/server/resources#error-handling)
+
+`nextCursor` is opaque and scoped to the principal, protocol and ordered
+visible descriptors for the list method. A cursor can continue on another
+replica with the same view. A changed view or a different principal returns
+`-32602`. Restart discovery from the first page. Replicas should use the
+same catalogue order and source of host grants. The policy is optional and
+defaults to exposing all configured entries. Cursor scoping applies in
+either configuration.
+
+A correlated rejection after an approved C7 resume confirms that the
+server declined the call. To try again after access is restored, start a
+fresh execution and obtain a new approval. If a reply is lost, a later
+revocation gives no evidence about the earlier effect. Reconcile that
+effect with independent evidence before resuming.
+
 ### Serve stateless HTTP across replicas
 
 Set `protocol_version: "2026-07-28"` in `ExAgent.MCP.Server.Plug` options
@@ -258,9 +330,10 @@ ExAgent clients check the advertised revision with `server/discover`.
 Every POST carries its protocol version and client capabilities in `params._meta`.
 The Plug derives the actor from `:authorize` on every request and checks the
 Origin. The host owns token validation, OAuth discovery and any challenges.
-The Plug checks `Mcp-Method`, `Mcp-Name`, `MCP-Protocol-Version` and
-`Mcp-Param-*` against the JSON body before dispatch. Discovery and catalogue
-reads use private cache hints with a TTL of zero.
+The Plug checks `Mcp-Method`, `Mcp-Name` and `MCP-Protocol-Version` against
+the JSON body. The server checks `Mcp-Param-*` against the authorized tool's
+schema and arguments before dispatch. Discovery and catalogue reads use
+private cache hints with a TTL of zero.
 [July Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)
 
 Declare a routing header in the tool's `parameters_json_schema`.

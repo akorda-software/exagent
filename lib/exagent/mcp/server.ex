@@ -21,6 +21,11 @@ defmodule ExAgent.MCP.Server do
   With `:elicitation` enabled, the authenticated MCP client may authorize a
   single call on its live POST stream. Durable continuation belongs to the host.
   Supply static text `:resources` and `:prompts` to publish their catalogues.
+  Set `:catalog_policy` to a host callback that returns the names or resource
+  URIs visible to the authenticated principal for each catalogue request.
+  See `t:catalog_policy/0` for the callback contract. The default is `nil`,
+  which exposes all configured entries. `:catalog_policy_timeout` (1,000 ms)
+  bounds each check. Up to `:max_calls` checks may run alongside the tool pool.
   A host can set `:on_validation_error` to a function of the tool name and the
   full argument validation diagnostic. It runs in the tool worker. Diagnostics
   can include private values introduced by hooks.
@@ -44,6 +49,8 @@ defmodule ExAgent.MCP.Server do
     :tools,
     :name,
     on_validation_error: nil,
+    catalog_policy: nil,
+    catalog_policy_timeout: 1_000,
     elicitation: false,
     resources: [],
     prompts: [],
@@ -57,6 +64,19 @@ defmodule ExAgent.MCP.Server do
     page_size: 64,
     max_payload_bytes: 1_048_576
   ]
+
+  @catalog_methods ~w(tools/list tools/call resources/list resources/read resources/templates/list prompts/list prompts/get)
+
+  @typedoc """
+  A per-request policy for an authenticated principal and one catalogue kind.
+  Return `{:ok, selectors}` with tool names, resource URIs or prompt names.
+  Each selector is a nonempty UTF-8 string. An empty list hides all entries.
+  Unknown selectors are ignored. A failure rejects the request before lookup.
+  The deadline is absolute monotonic milliseconds. Use it to bound policy IO.
+  """
+  @type catalog_policy ::
+          (%{principal: term(), kind: :tools | :resources | :prompts, deadline: integer()} ->
+             {:ok, [String.t()]} | {:error, term()})
 
   @type session :: binary() | nil
   @type reply ::
@@ -76,6 +96,7 @@ defmodule ExAgent.MCP.Server do
       :max_calls,
       :max_calls_per_minute,
       :timeout,
+      :catalog_policy_timeout,
       :page_size
     ]
 
@@ -107,6 +128,13 @@ defmodule ExAgent.MCP.Server do
     Options.check!(is_boolean(config.elicitation), "MCP.Server", :elicitation, "a boolean")
 
     Options.check!(
+      is_nil(config.catalog_policy) or is_function(config.catalog_policy, 1),
+      "MCP.Server",
+      :catalog_policy,
+      "a function of arity 1 or nil"
+    )
+
+    Options.check!(
       is_nil(config.on_validation_error) or is_function(config.on_validation_error, 2),
       "MCP.Server",
       :on_validation_error,
@@ -132,10 +160,16 @@ defmodule ExAgent.MCP.Server do
       end
 
     advertised =
-      for {kind, {_, values}} <- catalogues,
-          map_size(values) > 0,
+      for {kind, catalogue} <- catalogues,
+          config.catalog_policy != nil or map_size(catalogue.entries) > 0,
           into: %{"tools" => %{}},
           do: {Atom.to_string(kind), %{}}
+
+    catalogues =
+      Map.merge(catalogues, %{
+        tools: Catalog.build!(:tools, specs, tools, config.max_payload_bytes),
+        resourceTemplates: Catalog.new!(:resourceTemplates, [], config.max_payload_bytes)
+      })
 
     state = %{
       config:
@@ -148,13 +182,9 @@ defmodule ExAgent.MCP.Server do
         ])
         |> Map.put(:guardrails, guardrails),
       limits: Map.take(config, limits),
-      tools: tools,
-      catalogues:
-        Map.put(
-          catalogues,
-          :tools,
-          {Catalog.pages!(:tools, specs, config.max_payload_bytes), %{}}
-        ),
+      catalog_policy: config.catalog_policy,
+      catalog_checks: %{},
+      catalogues: catalogues,
       advertised: advertised,
       sessions: %{},
       pending: %{}
@@ -326,9 +356,10 @@ defmodule ExAgent.MCP.Server do
   @impl true
   def format_status(%{state: state} = status) do
     ExAgent.Runtime.format_status(status, %{
-      tools: map_size(state.tools),
+      tools: map_size(state.catalogues.tools.entries),
       sessions: map_size(state.sessions),
-      active_calls: map_size(state.pending)
+      active_calls: map_size(state.pending),
+      catalog_checks: map_size(state.catalog_checks)
     })
   end
 
@@ -361,13 +392,13 @@ defmodule ExAgent.MCP.Server do
     %{"method" => method, "params" => params, "id" => id} = msg
 
     with :ok <- Retention.check(msg, state.config.max_payload_bytes, :input),
-         :ok <- stateless_routing(method, params, headers, state) do
-      request(method, params, :stateless, {nil, id}, actor, {from, nil, trace}, state)
+         true <- method == "tools/call" or map_size(headers) == 0 do
+      request(method, params, :stateless, {nil, id}, actor, {from, nil, trace, headers}, state)
     else
       {:error, {:retention_limit_exceeded, _}} ->
         reply(nil, error(id, -32602, "Request too large"), state)
 
-      :header_mismatch ->
+      false ->
         reply(nil, Modern.header_mismatch(id), state)
     end
   end
@@ -375,7 +406,7 @@ defmodule ExAgent.MCP.Server do
   def handle_call({:message, sid, actor, msg, stream, trace}, from, state) do
     with {:ok, phase} <- session(state, sid, actor),
          :ok <- Retention.check(msg, state.config.max_payload_bytes, :input) do
-      dispatch(msg, phase, sid, actor, {from, stream, trace}, state)
+      dispatch(msg, phase, sid, actor, {from, stream, trace, %{}}, state)
     else
       {:error, {:retention_limit_exceeded, _}} ->
         reply(sid, error(nil, -32600, "Request too large"), state)
@@ -396,19 +427,6 @@ defmodule ExAgent.MCP.Server do
         {:error, :unknown_session}
     end
   end
-
-  defp stateless_routing("tools/call", %{"name" => name} = params, headers, state) do
-    declarations =
-      case state.tools[name] do
-        %{routing: routing} -> routing
-        nil -> %{}
-      end
-
-    Routing.check_parameters(headers, Map.get(params, "arguments", %{}), declarations)
-  end
-
-  defp stateless_routing(_, _, headers, _) when map_size(headers) == 0, do: :ok
-  defp stateless_routing(_, _, _, _), do: :header_mismatch
 
   defp dispatch(%{"jsonrpc" => "2.0", "method" => method} = msg, phase, sid, actor, from, state)
        when is_binary(method) and not is_map_key(msg, "result") and not is_map_key(msg, "error") do
@@ -507,84 +525,126 @@ defmodule ExAgent.MCP.Server do
   defp request(_, _, :initializing, {sid, id}, _, _, state),
     do: reply(sid, error(id, -32002, "Server not initialized"), state)
 
-  defp request(
-         "resources/templates/list",
-         params,
-         phase,
-         {sid, id},
-         _,
-         _,
-         %{advertised: %{"resources" => _}} = state
-       )
-       when phase in [:ready, :stateless] do
-    response =
-      Catalog.list(
-        :resourceTemplates,
-        {},
-        params,
-        id,
-        state.limits.page_size,
-        state.config.max_payload_bytes,
-        phase
-      )
+  defp request(method, params, phase, {sid, id}, actor, {from, stream, trace, headers}, state)
+       when phase in [:ready, :stateless] and method in @catalog_methods do
+    [group, operation] = String.split(method, "/", parts: 2)
 
-    reply(sid, response, state)
-  end
+    if Map.has_key?(state.advertised, group) do
+      request = %{
+        kind: String.to_existing_atom(group),
+        operation: operation,
+        phase: phase,
+        sid: sid,
+        id: id,
+        actor: actor,
+        params: params,
+        from: from,
+        stream: stream,
+        trace: trace,
+        headers: headers
+      }
 
-  defp request(method, params, phase, {sid, id}, _, {_, _, trace}, state)
-       when phase in [:ready, :stateless] and
-              method in ~w(tools/list resources/list prompts/list resources/read prompts/get) do
-    [kind, operation] = String.split(method, "/")
-
-    cond do
-      not Map.has_key?(state.advertised, kind) ->
-        reply(sid, error(id, -32601, "Method not found"), state)
-
-      operation != "list" and rate_limited?(state, sid) ->
-        reply(sid, error(id, -32000, "Session call rate exceeded"), state)
-
-      true ->
-        kind = String.to_existing_atom(kind)
-
-        {specs, values} = state.catalogues[kind]
-        limit = state.config.max_payload_bytes
-
-        response =
-          if operation == "list",
-            do: Catalog.list(kind, specs, params, id, state.limits.page_size, limit, phase),
-            else: Catalog.fetch(kind, values, params, id, limit, phase)
-
-        state =
-          if operation != "list" and Map.has_key?(response, "result"),
-            do: charge(state, sid),
-            else: state
-
-        if method == "prompts/get" and Map.has_key?(response, "result"),
-          do: Trace.target(trace, method, params["name"])
-
-        reply(sid, response, state)
+      authorize_catalogue(request, state)
+    else
+      reply(sid, error(id, -32601, "Method not found"), state)
     end
   end
 
-  defp request(
-         "tools/call",
-         %{"name" => name} = params,
-         phase,
-         {sid, id},
-         actor,
-         {from, stream, trace},
-         state
-       )
-       when phase in [:ready, :stateless] do
+  defp request(_, _, _, {sid, id}, _, _, state),
+    do: reply(sid, error(id, -32601, "Method not found"), state)
+
+  defp authorize_catalogue(request, %{catalog_policy: nil} = state),
+    do: serve_catalogue(request, :all, state)
+
+  defp authorize_catalogue(request, state) do
+    if map_size(state.catalog_checks) >= state.limits.max_calls do
+      reply(request.sid, error(request.id, -32000, "Server busy"), state)
+    else
+      %{sid: sid, id: id, kind: kind, actor: actor, trace: trace} = request
+      deadline = tool_deadline(state.sessions[sid], now() + state.limits.catalog_policy_timeout)
+      known = state.catalogues[kind].selectors
+      policy = state.catalog_policy
+
+      task =
+        Task.async(fn ->
+          if now() < deadline do
+            OTel.within(trace, fn -> Catalog.authorize(policy, actor, kind, known, deadline) end)
+          else
+            :error
+          end
+        end)
+
+      timer = Process.send_after(self(), {:catalog_timeout, task.ref}, max(deadline - now(), 0))
+      check = %{sid: sid, id: id, request: request, task: task, timer: timer, deadline: deadline}
+      {:noreply, put_in(state.catalog_checks[task.ref], check)}
+    end
+  end
+
+  defp serve_catalogue(%{operation: operation} = req, allowed, state)
+       when operation in ["list", "templates/list"] do
+    kind = if operation == "templates/list", do: :resourceTemplates, else: req.kind
+
+    response =
+      Catalog.list(
+        state.catalogues[kind],
+        allowed,
+        req.params,
+        req.id,
+        req.actor,
+        state.limits.page_size,
+        state.config.max_payload_bytes,
+        req.phase
+      )
+
+    reply(req.sid, response, state)
+  end
+
+  defp serve_catalogue(%{operation: "call"} = request, allowed, state),
+    do: call_tool(request, allowed, state)
+
+  defp serve_catalogue(req, allowed, state) do
+    if rate_limited?(state, req.sid) do
+      reply(req.sid, error(req.id, -32000, "Session call rate exceeded"), state)
+    else
+      response =
+        Catalog.fetch(
+          state.catalogues[req.kind],
+          allowed,
+          req.params,
+          req.id,
+          state.config.max_payload_bytes,
+          req.phase
+        )
+
+      state =
+        if Map.has_key?(response, "result") do
+          if req.kind == :prompts, do: Trace.target(req.trace, "prompts/get", req.params["name"])
+          charge(state, req.sid)
+        else
+          state
+        end
+
+      reply(req.sid, response, state)
+    end
+  end
+
+  defp call_tool(%{params: %{"name" => name} = params} = req, allowed, state) do
     args = Map.get(params, "arguments", %{})
-    entry = state.tools[name]
+    entry = Catalog.lookup(state.catalogues.tools, allowed, name)
     meta = Map.get(params, "_meta", %{})
+    %{phase: phase, sid: sid, id: id, headers: headers} = req
 
     cond do
       not Exchange.valid_token?(meta, state.config.max_payload_bytes) ->
         reply(sid, error(id, -32602, "Invalid progress token"), state)
 
-      is_nil(entry) or not is_map(args) ->
+      is_nil(entry) ->
+        reply(sid, error(id, -32602, "Unknown tool or invalid arguments"), state)
+
+      phase == :stateless and Routing.check_parameters(headers, args, entry.routing) != :ok ->
+        reply(sid, Modern.header_mismatch(id), state)
+
+      not is_map(args) ->
         reply(sid, error(id, -32602, "Unknown tool or invalid arguments"), state)
 
       busy?(state, entry.tool) ->
@@ -594,62 +654,65 @@ defmodule ExAgent.MCP.Server do
         reply(sid, error(id, -32000, "Session call rate exceeded"), state)
 
       true ->
-        state = charge(state, sid)
-        Trace.target(trace, "tools/call", entry.tool.name)
-        timeout = min(entry.tool.timeout || state.limits.timeout, state.limits.timeout)
-        deadline = tool_deadline(state.sessions[sid], now() + timeout)
-        progress = if stream, do: Exchange.progress(meta["progressToken"])
-
-        approval =
-          if entry.permission == :ask and phase == :ready do
-            Exchange.approval(
-              state.config.elicitation,
-              state.sessions[sid].elicitation,
-              stream,
-              self()
-            )
-          else
-            entry.permission
-          end
-
-        config =
-          Map.merge(state.config, %{
-            approval: approval,
-            progress: progress,
-            stateless?: phase == :stateless
-          })
-
-        stream = if progress || is_function(approval, 3), do: stream
-
-        task =
-          Task.async(fn ->
-            OTel.within(trace, fn -> Tools.call(entry, id, args, actor, config, deadline) end)
-          end)
-
-        timer = Process.send_after(self(), {:timeout, task.ref}, max(deadline - now(), 0))
-
-        pending = %{
-          sid: sid,
-          id: id,
-          task: task,
-          from: from,
-          stream: stream,
-          approval: nil,
-          timer: timer,
-          deadline: deadline,
-          exclusive: entry.tool.concurrency == :exclusive
-        }
-
-        state = put_in(state.pending[task.ref], pending)
-        if stream, do: {:reply, {:stream, progress}, state}, else: {:noreply, state}
+        start_tool(req, entry, args, meta, charge(state, sid))
     end
   end
 
-  defp request("tools/call", _, _, {sid, id}, _, _, state),
+  defp call_tool(%{sid: sid, id: id}, _, state),
     do: reply(sid, error(id, -32602, "Invalid tool call"), state)
 
-  defp request(_, _, _, {sid, id}, _, _, state),
-    do: reply(sid, error(id, -32601, "Method not found"), state)
+  defp start_tool(req, entry, args, meta, state) do
+    %{sid: sid, id: id, actor: actor, trace: trace, phase: phase, stream: stream, from: from} =
+      req
+
+    Trace.target(trace, "tools/call", entry.tool.name)
+    timeout = min(entry.tool.timeout || state.limits.timeout, state.limits.timeout)
+    deadline = tool_deadline(state.sessions[sid], now() + timeout)
+    progress = if stream, do: Exchange.progress(meta["progressToken"])
+
+    approval =
+      if entry.permission == :ask and phase == :ready do
+        Exchange.approval(
+          state.config.elicitation,
+          state.sessions[sid].elicitation,
+          stream,
+          self()
+        )
+      else
+        entry.permission
+      end
+
+    config =
+      Map.merge(state.config, %{
+        approval: approval,
+        progress: progress,
+        stateless?: phase == :stateless
+      })
+
+    stream = if progress || is_function(approval, 3), do: stream
+
+    task =
+      Task.async(fn ->
+        OTel.within(trace, fn -> Tools.call(entry, id, args, actor, config, deadline) end)
+      end)
+
+    timer = Process.send_after(self(), {:timeout, task.ref}, max(deadline - now(), 0))
+
+    pending = %{
+      sid: sid,
+      id: id,
+      task: task,
+      from: from,
+      stream: stream,
+      approval: nil,
+      timer: timer,
+      deadline: deadline,
+      exclusive: entry.tool.concurrency == :exclusive
+    }
+
+    state = put_in(state.pending[task.ref], pending)
+    if stream, do: {:reply, {:stream, progress}, state}, else: {:noreply, state}
+  end
 
   defp tool_deadline(nil, deadline), do: deadline
   defp tool_deadline(%{expires: expires}, deadline), do: min(deadline, expires)
@@ -679,14 +742,17 @@ defmodule ExAgent.MCP.Server do
   defp notification("notifications/cancelled", %{"requestId" => id}, :ready, sid, state) do
     case pending?(state, sid, id) do
       nil -> reply(sid, nil, state)
+      {ref, %{request: _}} -> reply(sid, nil, stop_catalogue_check(state, ref, :cancelled))
       {ref, _} -> reply(sid, nil, stop_call(state, ref, nil))
     end
   end
 
   defp notification(_, _, _, sid, state), do: reply(sid, nil, state)
 
-  defp pending?(state, sid, id),
-    do: Enum.find(state.pending, fn {_, p} -> p.sid == sid and p.id === id end)
+  defp pending?(state, sid, id) do
+    match = fn {_, p} -> p.sid == sid and p.id === id end
+    Enum.find(state.pending, match) || Enum.find(state.catalog_checks, match)
+  end
 
   defp busy?(state, tool),
     do:
@@ -695,6 +761,11 @@ defmodule ExAgent.MCP.Server do
         Enum.any?(state.pending, fn {_, p} -> p.exclusive end)
 
   @impl true
+  def handle_info({ref, result}, state) when is_map_key(state.catalog_checks, ref) do
+    Process.demonitor(ref, [:flush])
+    finish_catalogue_check(state, ref, result)
+  end
+
   def handle_info({ref, result}, state) when is_reference(ref) do
     case state.pending[ref] do
       nil ->
@@ -715,6 +786,9 @@ defmodule ExAgent.MCP.Server do
     end
   end
 
+  def handle_info({:DOWN, ref, :process, _, _}, state) when is_map_key(state.catalog_checks, ref),
+    do: finish_catalogue_check(state, ref, :error)
+
   def handle_info({:DOWN, ref, :process, _, _}, state) when is_map_key(state.pending, ref) do
     {:noreply,
      finish(
@@ -731,24 +805,76 @@ defmodule ExAgent.MCP.Server do
   def handle_info({:timeout, ref}, state) when is_map_key(state.pending, ref),
     do: {:noreply, stop_call(state, ref, timeout_error(state.pending[ref]))}
 
+  def handle_info({:catalog_timeout, ref}, state) when is_map_key(state.catalog_checks, ref),
+    do: {:noreply, stop_catalogue_check(state, ref, :error)}
+
   def handle_info({:expire, sid}, state), do: {:noreply, drop_session(state, sid, :expired)}
   def handle_info(_, state), do: {:noreply, state}
 
   @impl true
-  def terminate(_, state),
-    do: Enum.each(state.pending, fn {_, p} -> Task.shutdown(p.task, :brutal_kill) end)
+  def terminate(_, state) do
+    for requests <- [state.pending, state.catalog_checks], {_, p} <- requests do
+      Task.shutdown(p.task, :brutal_kill)
+    end
+
+    :ok
+  end
 
   defp drop_session(state, sid, reason) do
     {session, sessions} = Map.pop(state.sessions, sid)
     if session, do: Process.cancel_timer(session.timer)
 
-    Enum.reduce(state.pending, %{state | sessions: sessions}, fn
+    state =
+      Enum.reduce(state.catalog_checks, %{state | sessions: sessions}, fn
+        {ref, %{sid: ^sid}}, acc ->
+          stop_catalogue_check(acc, ref, if(reason == :expired, do: :error, else: :cancelled))
+
+        _, acc ->
+          acc
+      end)
+
+    Enum.reduce(state.pending, state, fn
       {ref, %{sid: ^sid} = p}, acc ->
         stop_call(acc, ref, if(reason == :expired, do: timeout_error(p)))
 
       _, acc ->
         acc
     end)
+  end
+
+  defp stop_catalogue_check(state, ref, result) do
+    Task.shutdown(state.catalog_checks[ref].task, :brutal_kill)
+    {:noreply, state} = finish_catalogue_check(state, ref, result)
+    state
+  end
+
+  defp finish_catalogue_check(state, ref, result) do
+    {%{request: req, timer: timer, deadline: deadline}, checks} =
+      Map.pop(state.catalog_checks, ref)
+
+    Process.cancel_timer(timer)
+    state = %{state | catalog_checks: checks}
+
+    response =
+      case {result, now() < deadline} do
+        {{:ok, allowed}, true} ->
+          serve_catalogue(req, allowed, state)
+
+        {:cancelled, _} ->
+          reply(req.sid, nil, state)
+
+        _ ->
+          reply(req.sid, error(req.id, -32603, "Catalogue authorization unavailable"), state)
+      end
+
+    case response do
+      {:reply, value, state} ->
+        GenServer.reply(req.from, value)
+        {:noreply, state}
+
+      {:noreply, _} = deferred ->
+        deferred
+    end
   end
 
   defp stop_call(state, ref, response) do

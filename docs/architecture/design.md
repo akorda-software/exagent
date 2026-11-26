@@ -2157,6 +2157,23 @@ permisos y continuación.
 - Una carga devuelve `<skill name="…">cuerpo, ficheros (≤200, «(list truncated)») y «Tools now available»</skill>`. Si falla, devuelve `ModelRetry`.
 
 *MCP.*
+- `Server.start_link/1` acepta `:catalog_policy`. Recibe
+  `%{principal, kind, deadline}` por petición, con el actor autenticado por
+  el Plug o pasado por el transporte de confianza. Devuelve
+  `{:ok, [selector]}` o `{:error, motivo}`. El selector es un nombre de
+  tool, una URI de recurso o un nombre de prompt, según el `kind`.
+  El dueño ejecuta el callback en un worker ligado. Aplica el plazo
+  monotónico `:catalog_policy_timeout` (1.000 ms) y lo acorta al vencer la
+  sesión. Hasta `:max_calls` checks pueden coexistir con el pool de tools.
+  Con política, discovery anuncia los tres grupos de métodos. El valor
+  por defecto expone todas las entradas configuradas.
+- La vista autorizada se aplica antes de paginar, leer o despachar. Una
+  tool oculta devuelve `-32602` igual que una ausente y julio coteja las
+  cabeceras específicas solo tras resolver la tool visible. Los prompts
+  ocultos usan `-32602`. Los recursos ocultos usan `-32002` en junio y
+  `-32602` en julio. Un fallo de política devuelve `-32603` fijo. La
+  saturación del pool devuelve `-32000`. El Plug sirve POST con
+  `Cache-Control: no-store`. [Guía](../guides/mcp.md#authorize-the-catalogue-per-principal)
 - `Client.start_link`:
   - stdio: `:command`, `:args`, `:env` y `:environment_policy` (`:isolated` por defecto, o `:inherit`), además de `:cd`. El cliente abre la ruta ejecutable directamente. El host resuelve un nombre con `System.find_executable/1` y comprueba la ruta y el directorio ante `{:stdio_spawn_failed, :enoent}`.
   - HTTP: `transport: :streamable_http`, `:url`, `:control_timeout` (1000) y límites `max_*`. El host elige `:finch` (HTTP/1, de la app) y `:headers` estáticas o `:headers_provider` con conexión directa Mint.
@@ -2249,7 +2266,14 @@ permisos y continuación.
   - no hay estado nuevo que persistir.
 - MCP nunca hace replay. `max_pending` se aplica antes del envío.
 - Los IDs JSON-RPC deben coincidir exactamente y `result` y `error` son excluyentes. Se rechazan las claves duplicadas, también las escapadas. Un mensaje con `method` y campos de respuesta se ignora.
-- El cursor va ligado al PID y a la generación del cliente, y se comprueba antes de enviarlo.
+- El cliente comprueba PID y generación antes de enviar su cursor. El
+  servidor liga el cursor al principal, la revisión, el método de listado
+  y los descriptores visibles en orden. El cursor funciona en otra réplica
+  con la misma vista y devuelve `-32602` cuando cambia la vista. Una
+  credencial nueva del mismo actor conserva la identidad del cursor.
+- Un rechazo de catálogo correlacionado confirma el fallo de la llamada
+  C7. Una revocación posterior a la pérdida del acuse exige conciliar el
+  efecto pasado con evidencia independiente.
 - En HTTP:
   - el IO va fuera del GenServer, con un guardián y un deadline absoluto;
   - solo cuenta el status final (101 se rechaza);
@@ -2291,6 +2315,8 @@ permisos y continuación.
 - Los proveedores que firman el razonamiento pueden rechazar un prefijo compactado.
 - El cliente MCP no cualifica OAuth/TLS, la reanudación SSE, `notifications/cancelled`, la versión 2025-11-25, sampling, roots ni peticiones del servidor distintas de `ping`. El servidor sí acepta cancelación de la petición en su sesión. Sus sesiones son locales y efímeras.
 - Los límites de bytes no acotan el buzón BEAM.
+- Cada réplica consulta la fuente de permisos del host. La revocación se
+  aplica a nuevas admisiones. Una llamada ya admitida puede terminar.
 - HTTP/2 no se detecta: falla con `:http_transport_error`.
 - El filtro de entorno stdio no es atómico.
 - Las referencias de binding no autentican al peer ni prueban el principal.
@@ -2379,6 +2405,27 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** ETS cubre políticas, drenaje, versiones y descarte de
   evidencia alterada. Reinicio antes de cierre en ETS y PostgreSQL
   privado inline y segmentado.
+
+### 2026-11-26 — Catálogo MCP autorizado por principal (ola 19)
+
+- **Problema.** Dos actores autenticados recibían las mismas entradas.
+  El cotejo de cabeceras de julio consultaba el mapa global antes
+  de resolver la tool para el actor.
+- **Decisión.** Añadir una política optativa y acotada que devuelve
+  selectores visibles por actor y tipo. Usar esa vista para listar, leer,
+  cotejar cabeceras de parámetros y despachar. Ligar el cursor a la vista
+  ordenada y responder igual para un destino oculto o ausente.
+- **Alternativas.** Filtrar en el cliente deja accesible el RPC directo.
+  Fijar permisos en la sesión hace que una revocación dependa de reiniciar
+  la sesión y deja a julio sin fuente de autoridad.
+- **Impacto y migración.** Usar cursores opacos y volver a la primera página
+  tras desplegar. Mantener el ID del actor cuando rote su credencial. El
+  diario C7 conserva el binding original. Un rechazo confirmado consume
+  la aprobación. Una pérdida de respuesta requiere conciliación.
+- **Evidencia.** Los dos perfiles reproducen el defecto en la base.
+  Las pruebas del Plug cubren dos principales, páginas en dos réplicas,
+  cambios de permiso, cancelación y plazo. C7 comprueba rechazo y
+  conciliación con ETS y PostgreSQL 17.4 privado.
 
 ### 2026-11-26 — Correcciones de QA de la ola 18
 

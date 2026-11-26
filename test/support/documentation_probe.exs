@@ -623,6 +623,44 @@ defmodule DocumentationProbe do
              ExAgent.MCP.Routing.declarations(schema)
   end
 
+  test "MCP guide installs a catalogue policy for the verified principal" do
+    alias ExAgent.MCP.Server
+
+    guide = "docs/guides/mcp.md"
+
+    {{:ok, supervisor}, bindings, diagnostics} =
+      evaluate(block(guide, "## Publish tools and agents"))
+
+    assert :ok = Supervisor.stop(supervisor)
+    clean!(diagnostics)
+
+    example = block(guide, "### Authorize the catalogue per principal")
+    {[{Server, opts}], _, diagnostics} = evaluate(example, Keyword.take(bindings, [:echo, :chat]))
+    clean!(diagnostics)
+    server = start_supervised!({Server, Keyword.delete(opts, :name)})
+
+    for {principal, tool} <- [{"alice", "echo"}, {"bob", "chat"}] do
+      init = %{
+        "jsonrpc" => "2.0",
+        "method" => "initialize",
+        "id" => 1,
+        "params" => %{
+          "protocolVersion" => "2025-06-18",
+          "capabilities" => %{},
+          "clientInfo" => %{"name" => "probe", "version" => "1"}
+        }
+      }
+
+      assert {:ok, sid, _} = Server.handle(server, nil, init, principal)
+      ready = %{"jsonrpc" => "2.0", "method" => "notifications/initialized"}
+      assert {:ok, ^sid, nil} = Server.handle(server, sid, ready, principal)
+      list = %{"jsonrpc" => "2.0", "method" => "tools/list", "id" => 2}
+
+      assert {:ok, ^sid, %{"result" => %{"tools" => [%{"name" => ^tool}]}}} =
+               Server.handle(server, sid, list, principal)
+    end
+  end
+
   test "testing guide requires a successful return for the selected order" do
     {completed, _, diagnostics} =
       evaluate(block("docs/guides/testing.md", "### Check that a tool completed"))

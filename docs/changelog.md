@@ -56,6 +56,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   authenticating the peer. Propagation excludes baggage.
   [Migration](guides/migration.md#rotate-mcp-credentials-and-propagate-trace-context)
 
+- MCP servers accept a deadline-bound `:catalog_policy` per authenticated
+  principal for tools, resources and prompts. Both HTTP revisions filter
+  before pagination, lookup and tool dispatch. Hidden and absent entries
+  share the same JSON-RPC errors. July checks tool-specific routing headers
+  after lookup. Catalogue cursors bind the principal and current view
+  across replicas. Restart discovery when an old numeric or stale cursor
+  is rejected. A correlated denial is a confirmed C7 rejection.
+  [Migration](guides/migration.md#scope-mcp-catalogues-to-authenticated-principals)
+
 - Root Frame3 runs bind tool and output guardrails to the versioned policy.
   Tool checks cover approved arguments, including edits, and certified
   returns. A veto preserves any confirmed effect and leaves the chat

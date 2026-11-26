@@ -692,6 +692,25 @@ A malformed declaration now raises at startup with the tool name and cause.
 Published `:result_schema` values still require an explicit object root.
 [Stateless HTTP](mcp.md#serve-stateless-http-across-replicas)
 
+### Scope MCP catalogues to authenticated principals
+
+Set `:catalog_policy` on `ExAgent.MCP.Server` to filter tools, resources and
+prompts using your application's grants. Keep the Plug authenticator's
+actor ID stable across credential rotation. Provide the same grants and
+catalogue order on each replica. With the default policy setting, every
+authenticated principal sees all configured entries.
+
+Forward `nextCursor` as an opaque string. Restart from the first page after
+upgrading from numeric cursors or receiving `-32602` for a stale cursor.
+If startup reports that a descriptor exceeds a tight page budget, allow
+room for the new cursor. July returns `-32602` for missing or hidden tools
+even if the request carries tool-specific routing headers.
+
+Existing C7 records restore with their saved endpoint, principal, revision
+and tool schema. A tool hidden at resume returns a confirmed rejection and
+consumes the approval. Recover lost replies through C7 reconciliation.
+[MCP catalogue policy](mcp.md#authorize-the-catalogue-per-principal)
+
 ### Rotate MCP credentials and propagate trace context
 
 For HTTP credential rotation, replace `:finch` and static `:headers` with a

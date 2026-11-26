@@ -10,6 +10,8 @@ if Code.ensure_loaded?(Plug.Conn) do
     `:max_body_bytes` (default 1 MiB). Requests without Origin still require
     authorization. Return a stable principal identifier as the actor. All
     operations, including cancellation and deletion, authenticate independently.
+    The server's optional `:catalog_policy` receives that actor on each
+    catalogue request. POST responses use `Cache-Control: no-store`.
 
     Set `:trace` to `:local` for OpenTelemetry MCP server spans under the
     local context, `:trusted` to accept authenticated peers' W3C Trace Context,
@@ -209,6 +211,8 @@ if Code.ensure_loaded?(Plug.Conn) do
     end
 
     defp serve(%{method: "POST"} = conn, config, actor, sid) do
+      conn = put_resp_header(conn, "cache-control", "no-store")
+
       decode(conn, config, fn conn, msg ->
         Trace.server(config.trace, msg, actor, config.protocol_version, fn trace ->
           dispatch(conn, config.server, sid, msg, actor, trace)

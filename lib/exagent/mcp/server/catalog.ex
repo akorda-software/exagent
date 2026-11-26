@@ -3,6 +3,9 @@ defmodule ExAgent.MCP.Server.Catalog do
   alias ExAgent.{Options, Retention}
   alias ExAgent.MCP.Modern
 
+  # A 64-bit position followed by a SHA-256 checksum, with no Base64 padding.
+  @cursor_placeholder Base.url_encode64(<<0::320>>, padding: false)
+
   def new!(kind, definitions, limit) when is_list(definitions) do
     {specs, values} =
       Enum.map_reduce(definitions, %{}, fn definition, values ->
@@ -12,24 +15,65 @@ defmodule ExAgent.MCP.Server.Catalog do
         {spec, Map.put(values, key, result)}
       end)
 
-    {pages!(kind, specs, limit), values}
+    build!(kind, specs, values, limit)
   end
 
   def new!(kind, _, _), do: invalid!(kind)
 
-  def pages!(kind, specs, limit) do
+  def build!(kind, specs, entries, limit) do
     size = length(specs)
 
     Enum.with_index(specs, 1)
-    |> Enum.each(fn {spec, next} -> fits!(page(kind, [spec], next, size), limit) end)
+    |> Enum.each(fn {spec, next} -> fits!(page(kind, [spec], placeholder(next, size)), limit) end)
 
-    List.to_tuple(specs)
+    specs = List.to_tuple(specs)
+
+    %{
+      kind: kind,
+      specs: specs,
+      entries: entries,
+      selectors: MapSet.new(Map.keys(entries)),
+      fingerprint: digest(specs)
+    }
   end
 
-  def list(kind, specs, params, id, page_size, limit, phase) do
+  def authorize(policy, principal, kind, known, deadline) do
+    case policy.(%{principal: principal, kind: kind, deadline: deadline}) do
+      {:ok, selectors} when is_list(selectors) ->
+        Enum.reduce_while(selectors, {:ok, MapSet.new()}, fn selector, {:ok, allowed} ->
+          cond do
+            not label?(selector) ->
+              {:halt, :error}
+
+            selector in known ->
+              {:cont, {:ok, MapSet.put(allowed, Retention.detach_binary(selector))}}
+
+            true ->
+              {:cont, {:ok, allowed}}
+          end
+        end)
+
+      _ ->
+        :error
+    end
+  rescue
+    _ -> :error
+  catch
+    _, _ -> :error
+  end
+
+  def lookup(%{entries: entries}, allowed, key) do
+    if visible?(allowed, key), do: Map.get(entries, key)
+  end
+
+  def list(%{kind: kind} = catalogue, allowed, params, id, principal, page_size, limit, phase) do
+    {specs, fingerprint} = view(catalogue, allowed)
     size = tuple_size(specs)
 
-    case offset(Map.fetch(params, "cursor"), size) do
+    scope =
+      if size > 1, do: digest({:mcp_catalogue_cursor, 1, phase, kind, principal, fingerprint})
+
+    case offset(Map.fetch(params, "cursor"), size, scope) do
       {:ok, offset} ->
         stop = min(size, offset + page_size)
 
@@ -37,7 +81,7 @@ defmodule ExAgent.MCP.Server.Catalog do
           Enum.reduce_while(offset..(stop - 1)//1, {[], offset, 0}, fn i,
                                                                        {acc, _, bytes} = prev ->
             spec = elem(specs, i)
-            single = success(id, page(kind, [spec], i + 1, size), phase, true)
+            single = success(id, page(kind, [spec], placeholder(i + 1, size)), phase, true)
 
             if Retention.bytes(single) + bytes <= limit do
               {:cont, {[spec | acc], i + 1, bytes + Retention.bytes(spec) - 1}}
@@ -46,7 +90,8 @@ defmodule ExAgent.MCP.Server.Catalog do
             end
           end)
 
-        result = success(id, page(kind, Enum.reverse(items), next, size), phase, true)
+        cursor = if next > offset and next < size, do: cursor(next, scope)
+        result = success(id, page(kind, Enum.reverse(items), cursor), phase, true)
 
         if (next > offset or size == 0) and Retention.bytes(result) <= limit,
           do: result,
@@ -57,31 +102,52 @@ defmodule ExAgent.MCP.Server.Catalog do
     end
   end
 
-  def fetch(kind, values, params, id, limit, phase) do
-    key = if kind == :resources, do: params["uri"], else: params["name"]
+  def fetch(%{kind: kind} = catalogue, allowed, params, id, limit, phase) do
+    key = params[key_field(kind)]
     valid = is_binary(key) and (kind == :resources or Map.get(params, "arguments", %{}) == %{})
+    value = if valid, do: lookup(catalogue, allowed, key)
 
-    case valid && Map.fetch(values, key) do
-      {:ok, result} ->
-        response = success(id, result, phase, kind == :resources)
+    cond do
+      value ->
+        response = success(id, value, phase, kind == :resources)
 
         if Retention.bytes(response) <= limit,
           do: response,
           else: ExAgent.MCP.Server.error(id, -32602, "Response exceeds budget")
 
-      :error when kind == :resources and phase == :stateless ->
-        ExAgent.MCP.Server.error(id, -32602, "Resource not found")
-
-      :error when kind == :resources ->
-        ExAgent.MCP.Server.error(id, -32002, "Resource not found")
-
-      false when kind == :resources ->
+      kind == :resources and not valid ->
         ExAgent.MCP.Server.error(id, -32602, "Invalid resource URI")
 
-      _ ->
+      kind == :resources and phase == :stateless ->
+        ExAgent.MCP.Server.error(id, -32602, "Resource not found")
+
+      kind == :resources ->
+        ExAgent.MCP.Server.error(id, -32002, "Resource not found")
+
+      true ->
         ExAgent.MCP.Server.error(id, -32602, "Unknown prompt or invalid arguments")
     end
   end
+
+  defp view(%{specs: specs, fingerprint: fingerprint}, :all), do: {specs, fingerprint}
+
+  defp view(%{kind: kind, specs: specs}, allowed) do
+    field = key_field(kind)
+
+    specs =
+      specs
+      |> Tuple.to_list()
+      |> Enum.filter(&visible?(allowed, &1[field]))
+      |> List.to_tuple()
+
+    {specs, digest(specs)}
+  end
+
+  defp key_field(:resources), do: "uri"
+  defp key_field(_), do: "name"
+
+  defp visible?(:all, _), do: true
+  defp visible?(allowed, key), do: MapSet.member?(allowed, key)
 
   defp entry!(:resources, %{uri: uri, name: name, text: text} = resource) do
     mime = Map.get(resource, :mime_type, "text/plain")
@@ -148,21 +214,35 @@ defmodule ExAgent.MCP.Server.Catalog do
         "a budget large enough for each catalogue descriptor and result"
       )
 
-  defp page(kind, items, next, size) do
+  defp page(kind, items, cursor) do
     result = %{Atom.to_string(kind) => items}
-    if next < size, do: Map.put(result, "nextCursor", Integer.to_string(next)), else: result
+    if cursor, do: Map.put(result, "nextCursor", cursor), else: result
   end
 
-  defp offset(:error, _), do: {:ok, 0}
+  defp placeholder(next, size) when next < size, do: @cursor_placeholder
+  defp placeholder(_, _), do: nil
 
-  defp offset({:ok, cursor}, size) when is_binary(cursor) and byte_size(cursor) <= 12 do
-    case Integer.parse(cursor) do
-      {n, ""} when n > 0 and n < size -> {:ok, n}
-      _ -> :error
-    end
+  defp digest(term),
+    do: :crypto.hash(:sha256, :erlang.term_to_binary(term, [:deterministic, {:minor_version, 2}]))
+
+  defp cursor(offset, scope) do
+    position = <<offset::64>>
+    checksum = :crypto.hash(:sha256, [scope, position])
+    Base.url_encode64(position <> checksum, padding: false)
   end
 
-  defp offset(_, _), do: :error
+  defp offset(:error, _, _), do: {:ok, 0}
+
+  defp offset({:ok, cursor}, size, scope)
+       when byte_size(cursor) == byte_size(@cursor_placeholder) do
+    with {:ok, <<n::64, _checksum::256>>} when n > 0 and n < size <-
+           Base.url_decode64(cursor, padding: false),
+         ^cursor <- cursor(n, scope),
+         do: {:ok, n},
+         else: (_ -> :error)
+  end
+
+  defp offset(_, _, _), do: :error
 
   defp success(id, result, phase, cacheable?) do
     result =
