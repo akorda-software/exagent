@@ -5,7 +5,9 @@ defmodule ChatHostWeb.ChatLive.Show do
 
   @max_admission_expiry 9_223_372_036_854_775_807
   @event_retry_ms 250
+  @cancellation_salt "exagent chat cancellation"
   @terminal_events [:run_finished, :run_paused, :run_failed, :server_request_cancelled]
+  @turn_events [:run_started, :server_request_queued]
 
   defguardp root_event?(event)
             when is_nil(event.parent_run_id) and
@@ -26,6 +28,8 @@ defmodule ChatHostWeb.ChatLive.Show do
         draft: "",
         draft_limit: 0,
         approvals: [],
+        turns: [],
+        cancellation: nil,
         cursor: nil,
         uncertain_id: uncertain_id,
         admission_key: admission_key,
@@ -134,7 +138,9 @@ defmodule ChatHostWeb.ChatLive.Show do
         {:ok, apply_page(socket, page, :older)}
 
       {:ok, page} ->
-        with {:ok, socket} <- read_pending(socket), do: {:ok, apply_page(socket, page, mode)}
+        with {:ok, socket} <- read_pending(socket),
+             {:ok, socket} <- read_turns(socket),
+             do: {:ok, apply_page(socket, page, mode)}
 
       {:error, :cursor_expired} ->
         read_history(socket, :reload)
@@ -192,7 +198,7 @@ defmodule ChatHostWeb.ChatLive.Show do
 
   defp unavailable(socket) do
     socket
-    |> assign(emitter: nil, draft: "", busy?: false)
+    |> assign(emitter: nil, draft: "", busy?: false, turns: [])
     |> put_flash(:error, "Conversation unavailable. Reload to reconnect.")
   end
 
@@ -219,6 +225,17 @@ defmodule ChatHostWeb.ChatLive.Show do
       {:error, _} ->
         {:ok, assign(socket, :approvals, [])}
     end
+  end
+
+  defp read_turns(socket) do
+    with {:ok, turns} <- Server.turns(socket.assigns.server),
+         do: {:ok, assign(socket, :turns, turns)}
+  end
+
+  defp refresh_turns(socket, events) do
+    if Enum.any?(events, &(root_event?(&1) and &1.type in @turn_events)),
+      do: read_turns(socket),
+      else: {:ok, socket}
   end
 
   @impl true
@@ -293,13 +310,15 @@ defmodule ChatHostWeb.ChatLive.Show do
          Enum.any?(events, &(root_event?(&1) and &1.type in @terminal_events)) do
       rebuild_from_history(socket, events)
     else
-      socket =
-        if socket.assigns.uncertain_id &&
-             Enum.any?(events, &(&1.request_id == socket.assigns.uncertain_id)),
-           do: reconcile_admission(socket),
-           else: socket
+      with {:ok, socket} <- refresh_turns(socket, events) do
+        socket =
+          if socket.assigns.uncertain_id &&
+               Enum.any?(events, &(&1.request_id == socket.assigns.uncertain_id)),
+             do: reconcile_admission(socket),
+             else: socket
 
-      {:ok, socket |> apply_deltas(events) |> assign(:cursor, cursor)}
+        {:ok, socket |> apply_deltas(events) |> assign(:cursor, cursor)}
+      end
     end
   end
 
@@ -311,7 +330,7 @@ defmodule ChatHostWeb.ChatLive.Show do
           status -> socket |> track_delivery(nil) |> show_admission(status)
         end
 
-      {:ok, socket}
+      {:ok, reconcile_cancellation(socket, if(events == [], do: :replay, else: events))}
     end
   end
 
@@ -396,21 +415,9 @@ defmodule ChatHostWeb.ChatLive.Show do
         type: type
       } = event
       when root_event?(event) and type in @terminal_events ->
-        case {type, event.payload} do
-          {:server_request_cancelled,
-           %{status: status, persistence: %{mode: mode, status: :confirmed, revision: revision}}}
-          when status in [:cancelled_before_start, :cancelled, :uncertain] and
-                 is_integer(revision) and
-                 ((mode == :atomic and revision > 0) or
-                    (mode in [:disabled, :snapshot] and revision >= 0 and status != :uncertain)) ->
-            status
-
-          {:server_request_cancelled, _} ->
-            nil
-
-          _ ->
-            :admitted
-        end
+        if type == :server_request_cancelled,
+          do: confirmed_cancellation(event.payload),
+          else: :admitted
 
       _ ->
         nil
@@ -418,6 +425,115 @@ defmodule ChatHostWeb.ChatLive.Show do
   end
 
   defp admission_terminal(_, _), do: nil
+
+  defp confirmed_cancellation(%{
+         status: status,
+         persistence: %{mode: mode, status: :confirmed, revision: revision}
+       })
+       when status in [:cancelled_before_start, :cancelled, :uncertain] and is_integer(revision) and
+              ((mode == :atomic and revision > 0) or
+                 (mode in [:disabled, :snapshot] and revision >= 0 and status != :uncertain)),
+       do: status
+
+  defp confirmed_cancellation(_), do: nil
+
+  defp cancellation_reference(socket, token) when is_binary(token) and byte_size(token) <= 4096 do
+    conversation = socket.assigns.key
+
+    case Phoenix.Token.decrypt(socket, @cancellation_salt, token) do
+      {:ok, {^conversation, run_id, key}} ->
+        {:ok, %{token: token, run_id: run_id, admission_key: key, status: :pending}}
+
+      _ ->
+        :error
+    end
+  end
+
+  defp cancellation_reference(_, _), do: :error
+
+  defp reconcile_cancellation(socket, events) do
+    case socket.assigns.cancellation do
+      nil ->
+        socket
+
+      %{token: token, run_id: run_id, admission_key: key} = ref ->
+        status =
+          cancellation_event(socket, run_id, events) || cancellation_receipt(socket, run_id, key)
+
+        status =
+          if events == :replay and status in [nil, :uncertain],
+            do: cancellation_record(socket, run_id) || status,
+            else: status
+
+        case status do
+          nil ->
+            socket
+
+          :uncertain ->
+            assign(socket, :cancellation, %{ref | status: :uncertain})
+
+          status ->
+            socket
+            |> settle_cancellation(token)
+            |> clear_flash(:error)
+            |> show_admission(status)
+        end
+    end
+  end
+
+  defp settle_cancellation(socket, token) do
+    socket |> assign(:cancellation, nil) |> push_event("cancellation-settled", %{token: token})
+  end
+
+  defp cancellation_event(%{assigns: %{server: pid}} = socket, run_id, :replay) do
+    with {:ok, %{items: events}} <- Server.events_since(pid, nil),
+         do: cancellation_event(socket, run_id, events),
+         else: (_ -> nil)
+  end
+
+  defp cancellation_event(
+         %{assigns: %{key: {namespace, agent_id}, emitter: emitter}},
+         run_id,
+         events
+       ) do
+    events
+    |> Enum.reverse()
+    |> Enum.find_value(fn
+      %Event{
+        emitter_id: ^emitter,
+        namespace: ^namespace,
+        agent_id: ^agent_id,
+        run_id: ^run_id,
+        type: :server_request_cancelled
+      } = event
+      when root_event?(event) ->
+        confirmed_cancellation(event.payload)
+
+      _ ->
+        nil
+    end)
+  end
+
+  defp cancellation_receipt(_, _, nil), do: nil
+
+  defp cancellation_receipt(socket, run_id, key) do
+    case Server.receipt(socket.assigns.server, key) do
+      {:ok, %{run_id: ^run_id, status: :cancelled_before_start}} -> :cancelled_before_start
+      _ -> nil
+    end
+  end
+
+  defp cancellation_record(socket, run_id) do
+    case Server.continuation(socket.assigns.server) do
+      {:ok, %{run_id: ^run_id, status: status}} when status in [:cancelled, :uncertain] -> status
+      _ -> nil
+    end
+  end
+
+  defp turn_status(:queued), do: "Queued"
+  defp turn_status(:running), do: "Running"
+  defp turn_status(:paused), do: "Awaiting review or resume"
+  defp turn_status(:cancellation_unconfirmed), do: "Cancellation unconfirmed"
 
   defp show_admission(socket, :cancelled_before_start),
     do: put_flash(socket, :info, "Message cancelled before it started.")
@@ -491,6 +607,56 @@ defmodule ChatHostWeb.ChatLive.Show do
 
   def handle_event("send", _, socket), do: {:noreply, socket}
 
+  def handle_event("prepare-cancellation", %{"run_id" => run_id}, socket) do
+    case Enum.find(socket.assigns.turns, &(&1.run_id == run_id)) do
+      nil ->
+        {:noreply, socket}
+
+      turn ->
+        token =
+          Phoenix.Token.encrypt(
+            socket,
+            @cancellation_salt,
+            {socket.assigns.key, turn.run_id, turn.admission_key}, max_age: 900)
+
+        {:noreply, push_event(socket, "cancellation-prepared", %{token: token})}
+    end
+  end
+
+  def handle_event("prepare-cancellation", _, socket), do: {:noreply, socket}
+
+  def handle_event("cancel-turn", %{"token" => token}, %{assigns: %{server: pid}} = socket)
+      when is_pid(pid) do
+    with {:ok, ref} <- cancellation_reference(socket, token) do
+      result = Server.abort_run(pid, ref.run_id, timeout: 5_000)
+      socket = socket |> clear_flash(:error) |> clear_flash(:info) |> assign(:cancellation, ref)
+      socket = socket |> history(:latest) |> reconcile_cancellation(:replay)
+      {:noreply, cancellation_feedback(socket, result)}
+    else
+      _ -> {:noreply, socket}
+    end
+  end
+
+  def handle_event("cancel-turn", _, socket), do: {:noreply, socket}
+
+  def handle_event(
+        "restore-cancellation",
+        %{"token" => token},
+        %{assigns: %{server: pid}} = socket
+      )
+      when is_pid(pid) and is_binary(token) and byte_size(token) <= 4096 do
+    with {:ok, ref} <- cancellation_reference(socket, token) do
+      {:noreply, socket |> assign(:cancellation, ref) |> reconcile_cancellation(:replay)}
+    else
+      _ -> {:noreply, push_event(socket, "cancellation-settled", %{token: token})}
+    end
+  end
+
+  def handle_event("restore-cancellation", _, socket), do: {:noreply, socket}
+
+  def handle_event("check-cancellation", _, socket),
+    do: {:noreply, reconcile_cancellation(socket, :replay)}
+
   def handle_event("check-admission", _, %{assigns: %{uncertain_id: nil}} = socket),
     do: {:noreply, socket}
 
@@ -554,6 +720,28 @@ defmodule ChatHostWeb.ChatLive.Show do
     end
   end
 
+  defp cancellation_feedback(%{assigns: %{cancellation: nil}} = socket, _result), do: socket
+
+  defp cancellation_feedback(
+         %{assigns: %{cancellation: %{token: token}}} = socket,
+         {:error, :run_not_active}
+       ) do
+    socket
+    |> settle_cancellation(token)
+    |> put_flash(:error, "The turn is no longer active or queued.")
+  end
+
+  defp cancellation_feedback(socket, {:error, reason})
+       when reason not in [:unavailable, :result_unconfirmed],
+       do:
+         put_flash(
+           socket,
+           :error,
+           "Cancellation could not be confirmed. Review the conversation."
+         )
+
+  defp cancellation_feedback(socket, _result), do: socket
+
   defp decision(%{"action" => "approve"}, _), do: {:ok, :approve}
 
   defp decision(%{"action" => "deny"} = params, _) do
@@ -582,6 +770,16 @@ defmodule ChatHostWeb.ChatLive.Show do
       <div id="messages" phx-update="stream"><p :for={{id, row} <- @streams.messages} id={id} data-kind={row.kind}><strong :if={row.kind == :activity}>Activity · </strong>{row.text}</p></div>
       <p :if={@guarded? and @busy?} id="progress" role="status">Working…</p>
       <p id="draft">{if @draft == :omitted, do: "Draft exceeds the display limit", else: @draft}</p>
+      <ul :if={@turns != []} id="turns" aria-label="Current and queued turns">
+        <li :for={turn <- @turns} id={"turn-" <> turn.run_id} data-status={turn.status}>
+          <span>{turn_status(turn.status)}</span>
+          <button type="button" phx-click="prepare-cancellation" phx-value-run_id={turn.run_id}>Cancel turn</button>
+        </li>
+      </ul>
+      <p :if={@cancellation} id="cancellation" role="status">
+        {if @cancellation.status == :uncertain, do: "Cancellation needs reconciliation.", else: "Waiting for cancellation confirmation."}
+      </p>
+      <button :if={@cancellation} type="button" phx-click="check-cancellation">Check cancellation</button>
       <p :if={@uncertain_id} id="admission" role="status">Delivery unconfirmed for {@uncertain_id}. Waiting for confirmation.</p>
       <button :if={@uncertain_id} phx-click="check-admission">Check admission</button>
       <form id="prompt" method="post" phx-hook=".Admission" data-conversation={elem(@key, 1)}>
@@ -594,6 +792,7 @@ defmodule ChatHostWeb.ChatLive.Show do
         export default {
           mounted() {
             this.storageKey = "exagent:admission:" + this.el.dataset.conversation;
+            this.cancellationKey = "exagent:cancellation:" + this.el.dataset.conversation;
             this.onSubmit = event => {
               event.preventDefault();
               return this.submitPrompt();
@@ -608,14 +807,36 @@ defmodule ChatHostWeb.ChatLive.Show do
                 return this.storageUnavailable();
               }
             });
-            return this.restoreAdmission();
+            this.handleEvent("cancellation-prepared", ({token}) => this.cancelTurn(token));
+            this.handleEvent("cancellation-settled", ({token}) => this.settleCancellation(token));
+            return this.restoreBrowserState();
           },
 
           disconnected() { this.submitting = null; },
-          reconnected() { return this.restoreAdmission(); },
+          reconnected() { return this.restoreBrowserState(); },
           destroyed() {
             this.submitting = null;
             this.el.removeEventListener("submit", this.onSubmit);
+          },
+
+          async restoreBrowserState() {
+            await this.restoreAdmission();
+            let token;
+            try { token = sessionStorage.getItem(this.cancellationKey); } catch { return; }
+            if (token) return this.pushEvent("restore-cancellation", {token}).catch(() => {});
+          },
+
+          cancelTurn(token) {
+            try { sessionStorage.setItem(this.cancellationKey, token); } catch {}
+            return this.pushEvent("cancel-turn", {token}).catch(() => {});
+          },
+
+          settleCancellation(token) {
+            try {
+              if (sessionStorage.getItem(this.cancellationKey) === token) {
+                sessionStorage.removeItem(this.cancellationKey);
+              }
+            } catch {}
           },
 
           restoreAdmission() {

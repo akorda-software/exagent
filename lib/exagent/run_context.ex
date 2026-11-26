@@ -22,7 +22,7 @@ defmodule ExAgent.RunContext do
   `ExAgent.run_child/4`; never read or serialize it.
   """
 
-  alias ExAgent.{Message, Model}
+  alias ExAgent.{ExecutionScope, Fixture, Message, Model}
 
   defstruct deps: nil,
             agent_name: nil,
@@ -88,6 +88,17 @@ defmodule ExAgent.RunContext do
   def new(opts \\ []) do
     ExAgent.Options.struct!(__MODULE__, opts, "RunContext")
   end
+
+  @doc """
+  Return the cassette inherited by this run, or `nil` when none is attached.
+
+  In a tool, pass a view from `ExAgent.Fixture.with_label/2` as the
+  `:fixture` option to `ExAgent.run_child/4` to distinguish sibling runs.
+  The host that opened the cassette owns its lifetime.
+  """
+  @spec fixture(t()) :: Fixture.t() | nil
+  def fixture(%__MODULE__{execution_scope: %ExecutionScope{fixture: fixture}}), do: fixture
+  def fixture(%__MODULE__{}), do: nil
 
   @doc """
   Emits application data from a tool call to the run's stream.

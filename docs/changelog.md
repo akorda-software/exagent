@@ -19,6 +19,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- File reference construction names the invalid field. Pre-dispatch provider
+  and capability errors identify the rejecting Fallback leaf and provider in
+  `RequestError.details`.
+  [Migration](guides/migration.md#use-gemini-provider-file-references)
+
+- TestModel accepts `system:` and `model_name:` for separate test quota
+  buckets. Existing scripts default to `"test"` for both fields.
+  [Migration](guides/migration.md#declare-a-testmodel-profile)
+
 - Shared PostgreSQL quota admission checks occupancy and inserts an eligible
   permit in one statement after taking the bucket lock. The adapter confirms
   the grant after commit. [Quota measurements](guides/models-and-limits.md#offline-limiter-measurements)
@@ -1266,6 +1275,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Generated chat and evaluation
 
+- `Server.turns/2` reads content-free metadata for the live turn and queue.
+  Generated chats cancel individual turns by run ID and recover keyed queued
+  cancellations when reconnecting.
+  [Migration](guides/migration.md#phoenix-chat-and-job-integrations)
+
+- `RunContext.fixture/1` lets tools label child runs using the inherited
+  cassette. [Migration](guides/migration.md#use-stable-cassette-paths)
+
 - Cassette v4 appends child labels to the path inherited by `run_child/4`.
   Label sibling calls with `Fixture.with_label/2` on the inherited fixture.
   Readers accept v1 through v3. Re-record cases that introduce child labels
@@ -1498,6 +1515,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   reports saved by 3.0 pre-releases.
 
 ### Adoption guides
+
+- The MCP guide shows cache hints on a `tools/list` result page. The memory
+  guide explains that resume rereads notes and shows how to version a fixed
+  operator note with the agent definition.
 
 - The observability guide sizes the span buffer by physical Fallback attempts.
   The MCP guide describes client affinity for stable credentials and shows

@@ -376,6 +376,29 @@ defmodule ExAgent.RateLimiterTest do
     end
   end
 
+  test "TestModel identifies independent Fallback quota buckets", %{clock: clock} do
+    primary = struct!(ExAgent.Models.Test, system: "primary", model_name: "small", label: "first")
+
+    backup =
+      struct!(ExAgent.Models.Test, system: "secondary", model_name: "large", label: "backup")
+
+    model = Fallback.new(models: [primary, backup], fallback_on_quota_denial: true)
+    start(clock, %{{"primary", "small"} => [rpm: 1], {"secondary", "large"} => [rpm: 1]})
+
+    for stream? <- [false, true] do
+      assert {:ok, %{output: "first", new_messages: [_, %Response{model_name: "small"}]}} =
+               run(agent(model), stream_text: stream?)
+
+      assert {:ok, %{output: "backup", new_messages: [_, %Response{model_name: "large"}]}} =
+               run(agent(model), stream_text: stream?)
+
+      assert {:error, %RunError{reason: {:rate_limited, _, 60_000}, partial: %{request_count: 0}}} =
+               run(agent(model), stream_text: stream?)
+
+      advance(clock, 60_000)
+    end
+  end
+
   test "a delegated agent inherits the root quota before IO", %{clock: clock} do
     start(clock, %{"provider" => [rpm: 1]})
     owner = self()

@@ -282,20 +282,40 @@ defmodule ExAgent.Model do
 
   # Unlike foreign response history, a user reference cannot be made portable
   # by dropping provider-specific data or skipping an incompatible candidate.
-  defp validate_file_targets(%Fallback{models: models}, requirements) do
-    Enum.reduce_while(models, :ok, fn model, :ok ->
-      case validate_file_targets(model, requirements) do
+  defp validate_file_targets(model, requirements) do
+    model
+    |> file_targets()
+    |> Stream.with_index()
+    |> Enum.reduce_while(:ok, fn {leaf, index}, :ok ->
+      case validate_file_target(leaf, requirements, index) do
         :ok -> {:cont, :ok}
         {:error, _} = error -> {:halt, error}
       end
     end)
   end
 
-  defp validate_file_targets(model, requirements) do
+  defp file_targets(%Fallback{models: models}), do: Stream.flat_map(models, &file_targets/1)
+  defp file_targets(model), do: [model]
+
+  defp validate_file_target(model, requirements, index) do
     provider = system(model)
 
-    with {:error, reason} <- check_file_profile(model, provider, requirements),
-         do: {:error, RequestError.wrap(reason)}
+    case check_file_profile(model, provider, requirements) do
+      :ok ->
+        :ok
+
+      {:error, reason}
+      when reason in [:file_reference_provider_mismatch, {:unsupported, :file_reference}] ->
+        {:error,
+         %RequestError{
+           provider: nil,
+           reason: reason,
+           details: %{leaf_index: index, provider: provider}
+         }}
+
+      {:error, reason} ->
+        {:error, RequestError.wrap(reason)}
+    end
   catch
     _, _ -> {:error, RequestError.wrap(:invalid_model_identity)}
   end

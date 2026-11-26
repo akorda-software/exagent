@@ -39,6 +39,12 @@ defmodule <%= @web %>.ChatLiveTest do
 
   defp submit_prompt(view, admission, text), do: render_hook(view, "send", Map.put(admission, :prompt, text))
 
+  defp prepare_cancellation(view, run_id) do
+    element(view, "#turn-#{run_id} button", "Cancel turn") |> render_click()
+    assert_push_event(view, "cancellation-prepared", %{token: token})
+    %{token: token}
+  end
+
   test "streams a message to completion", %{conn: conn, scope: scope} do
     alias ExAgent.Jobs
     alias ExAgent.Message.{Part, Request, Response}
@@ -254,8 +260,10 @@ defmodule <%= @web %>.ChatLiveTest do
       else
         assert eventually(fn -> has_element?(view, "#draft", "cancelled draft") end)
       end
-      server = Conversations.whereis(Agents.Conversations, {row.owner_id, row.id})
-      assert :ok = Server.abort(server)
+      assert eventually(fn -> has_element?(view, "#turn-#{run_id}[data-status=running]") end)
+      stored = prepare_cancellation(view, run_id)
+      render_hook(view, "cancel-turn", stored)
+      assert has_element?(view, "#admission-status", "Message cancelled.")
       assert_receive {:exagent_event, %Event{type: :server_request_cancelled, run_id: ^run_id, root_run_id: ^run_id, parent_run_id: nil, payload: %{status: :cancelled}}}, 5000
       params = [unconfirmed: nonce, expires: System.system_time(:millisecond) - 1]
       {:ok, reconnected, _} = live(conn, ~p"/chat/#{row.id}?#{params}")
@@ -546,7 +554,7 @@ defmodule <%= @web %>.ChatLiveTest do
     :ok = Conversations.stop(Agents.Conversations, key)
   end
 
-  test "remount shows a confirmed queued cancellation after losing the owner and its cursor", %{conn: conn, scope: scope} do
+  test "remount cancels a queued turn and recovers its receipt after losing the owner", %{conn: conn, scope: scope} do
     parent = self()
     gate = fn ->
       send(parent, {:holding, self()})
@@ -564,14 +572,40 @@ defmodule <%= @web %>.ChatLiveTest do
     assert {:ok, %{run_id: previous}} = Server.send_message(server, "Accepted question")
     assert_receive {:holding, worker}, 5000
 
+    path = ~p"/chat/#{row.id}"
+    {:ok, observing, _} = live(conn, path)
     {expires, nonce} = key = Server.new_admission_key()
     request = "req_" <> nonce
     assert {:ok, %{run_id: run}} = Server.send_message(server, "Cancelled question", idempotency_key: key, request_id: request)
     assert {:ok, %{event_cursor: cursor}} = Server.history_page(server)
-    assert :ok = Server.abort_run(server, run)
+    assert eventually(fn -> has_element?(observing, "#turn-#{run}[data-status=queued] button") end)
+    {:ok, reconnected, _} = live(conn, path)
+    assert has_element?(reconnected, "#turn-#{previous}[data-status=running] button")
+    assert has_element?(reconnected, "#turn-#{run}[data-status=queued] button")
+    refute render(reconnected) =~ "Cancelled question"
+    refute render(reconnected) =~ nonce
+
+    stored = prepare_cancellation(reconnected, run)
+    render_hook(reconnected, "restore-cancellation", stored)
+    assert has_element?(reconnected, "#cancellation", "Waiting for cancellation confirmation.")
+    assert {:ok, %{run_id: ^run, status: :admitted}} = Server.receipt(server, key)
+    assert has_element?(reconnected, "#turn-#{run} button")
+    render_hook(reconnected, "cancel-turn", stored)
+    assert_push_event(reconnected, "cancellation-settled", ^stored)
+    assert has_element?(reconnected, "#admission-status", "Message cancelled before it started.")
+    assert has_element?(reconnected, "#turn-#{previous} button")
+    refute has_element?(reconnected, "#turn-#{run}")
+    assert eventually(fn -> not has_element?(observing, "#turn-#{run}") end)
+
     send(worker, :release)
     assert_receive {:exagent_event, %Event{type: :run_finished, run_id: ^previous}}, 5000
     assert :ok = Conversations.stop(Agents.Conversations, conversation)
+
+    {:ok, recovered, _} = live(conn, path)
+    render_hook(recovered, "restore-cancellation", stored)
+    assert_push_event(recovered, "cancellation-settled", ^stored)
+    assert has_element?(recovered, "#admission-status", "Message cancelled before it started.")
+    refute has_element?(recovered, "#turns")
 
     params = [unconfirmed: nonce, expires: expires]
     {:ok, view, _} = live(conn, ~p"/chat/#{row.id}?#{params}")
@@ -616,6 +650,31 @@ defmodule <%= @web %>.ChatLiveTest do
       if Process.alive?(owner), do: :sys.resume(owner)
       Conversations.stop(Agents.Conversations, key)
     end
+  end
+
+  test "a paused turn can be cancelled and its C7 outcome restored", %{conn: conn, scope: scope} do
+    call = %ExAgent.Message.Part.ToolCall{tool_name: "review_note", tool_call_id: "paused", args: %{"note" => "example"}}
+    Application.put_env(:<%= @app %>, :chat_model, %Test{script: [{:tool_calls, [call]}]})
+    row = Chat.create(scope)
+    conversation = {row.owner_id, row.id}
+    path = ~p"/chat/#{row.id}"
+    :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
+    {:ok, view, _} = live(conn, path)
+    submit_prompt(view, "Review and pause")
+    assert_receive {:exagent_event, %Event{type: :run_paused, run_id: run_id}}, 5000
+    assert eventually(fn -> has_element?(view, "#turn-#{run_id}[data-status=paused] button") end)
+    stored = prepare_cancellation(view, run_id)
+    render_hook(view, "cancel-turn", stored)
+    assert has_element?(view, "#admission-status", "Message cancelled.")
+    refute has_element?(view, "#turn-#{run_id}")
+    refute has_element?(view, "form[id^=review-]")
+
+    assert :ok = Conversations.stop(Agents.Conversations, conversation)
+    {:ok, reconnected, _} = live(conn, path)
+    render_hook(reconnected, "restore-cancellation", stored)
+    assert_push_event(reconnected, "cancellation-settled", ^stored)
+    assert has_element?(reconnected, "#admission-status", "Message cancelled.")
+    assert :ok = Conversations.stop(Agents.Conversations, conversation)
   end
 
   test "the retained root terminal confirms an expired admission for stalled and remounted readers", %{conn: conn, scope: scope} do
@@ -691,11 +750,12 @@ defmodule <%= @web %>.ChatLiveTest do
       :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
       {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
       submit_prompt(view, "Review")
-      assert_receive {:exagent_event, %Event{type: :run_paused}}, 5000
+      assert_receive {:exagent_event, %Event{type: :run_paused, run_id: run_id}}, 5000
       assert eventually(fn -> has_element?(view, "h2", "Review review_note") end)
       :ok = Conversations.stop(Agents.Conversations, key)
       {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
       assert has_element?(view, "h2", "Review review_note")
+      assert has_element?(view, "#turn-#{run_id}[data-status=paused] button")
       form(view, "form[id^=review-]", message: @reason) |> render_submit(%{"action" => Atom.to_string(@decision)})
       [job] = Oban.Testing.all_enqueued(repo: <%= @repo %>, worker: Agents.ResumeWorker)
       assert :ok = Oban.Testing.perform_job(Agents.ResumeWorker, job.args, repo: <%= @repo %>)

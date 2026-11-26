@@ -50,6 +50,8 @@ defmodule ExAgent.InstallTest do
 
       show = Map.fetch!(files, "lib/chat_host_web/chat_live/show.ex.source")
       assert show =~ "Server.history_page("
+      assert show =~ "Server.turns("
+      assert show =~ "Server.abort_run("
       assert show =~ "delivery: :demand"
       assert show =~ "Server.events_since(pid, socket.assigns.cursor, notice: notice)"
       assert show =~ "Server.ack_events(pid, notice, cursor)"

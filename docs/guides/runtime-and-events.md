@@ -1081,6 +1081,13 @@ paused continuation reference.
 ExAgent.Server.abort_run(server, receipt.run_id)
 ```
 
+`Server.turns/2` reads the live running or paused turn and the queue in
+dispatch order, up to `:max_pending` plus one. It returns `run_id`,
+`request_id`, `admission_key` when available, and `status` for each turn.
+Authorize the conversation before reading it. A queued turn with
+`:cancellation_unconfirmed` is held from dispatch. The queue is local to
+the owner. Keep the key to read a retained receipt after reconnecting.
+
 If the turn is queued with a live key, the owner first records the
 cancellation by CAS on the admission receipt. It then releases the queued
 bytes and emits

@@ -45,6 +45,28 @@ preflight. An adapter missing it reports
 `:model_continuation_preflight_required` with a hint to implement
 `validate_resume/4`.
 
+## Exercise separate quota buckets
+
+Give each TestModel a `system:` and `model_name:` when you need distinct
+provider or model keys. Both default to `"test"`. This example fills the
+primary bucket and sends the next request to the backup.
+
+```elixir
+alias ExAgent.{Models.Fallback, Models.Test, RateLimiter}
+
+primary = %Test{system: "primary", model_name: "small", label: "first"}
+backup = %Test{system: "secondary", model_name: "large", label: "backup"}
+{:ok, limiter} = RateLimiter.start_link(
+  name: :review_test_quota,
+  limits: %{{"primary", "small"} => [rpm: 1], {"secondary", "large"} => [rpm: 1]}
+)
+
+model = Fallback.new(models: [primary, backup], fallback_on_quota_denial: true)
+agent = ExAgent.new(model: model, rate_limiter: limiter, model_settings: [max_tokens: 20])
+{:ok, %{output: "first"}} = ExAgent.run(agent, "Review this.")
+{:ok, %{output: "backup"}} = ExAgent.run(agent, "Review the next one.")
+```
+
 ## Script every expected request
 
 An initially empty script uses `label:` or the generic response. A nonempty
@@ -308,10 +330,33 @@ right = ExAgent.run_stream(agent, prompt, fixture: Fixture.with_label(fixture, "
 ```
 
 Use a labeled view in `root_options: [fixture: view]` for a workflow.
-For two `ExAgent.run_child/4` calls under the same parent, pass views of the
-inherited fixture with distinct labels. V4 appends each label to the inherited
-path. Use the same labels in recording and replay. A path shared by independent
-runs with the same fingerprint fails with
+Inside a tool, use `ExAgent.RunContext.fixture/1` to get the inherited
+cassette. Give each sibling a stable label in recording and replay.
+V4 appends the labels to their inherited paths.
+
+```elixir
+alias ExAgent.{Fixture, Models.Test, RunContext, Tool}
+
+reviewer = ExAgent.new(model: %Test{label: "Checked"})
+
+Tool.new(
+  name: "review_twice",
+  call: fn ctx, _args ->
+    for label <- ["left", "right"], into: %{} do
+      opts =
+        case RunContext.fixture(ctx) do
+          nil -> []
+          fixture -> [fixture: Fixture.with_label(fixture, label)]
+        end
+
+      {:ok, result} = ExAgent.run_child(ctx, reviewer, "Review the draft.", opts)
+      {label, result.output}
+    end
+  end
+)
+```
+
+A path shared by independent runs with the same fingerprint fails with
 `:fixture_ambiguous`. Overlapping captures of the same request on one path
 also fail. V3 cassettes replay their original paths. A v1 or v2 request matches
 by fingerprint when it has a single recording. Re-record duplicate legacy

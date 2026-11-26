@@ -170,8 +170,9 @@ recordings. Keep the same open fixture through a pause and resume.
 Use `Fixture.with_label(fixture, "left")` and other distinct labels for
 independent roots with identical requests. Pass the same labels when
 recording and replaying. For workflows pass the view under `:root_options`.
-Children can use labeled views of the inherited fixture to add segments to
-their paths. Existing v3 cassettes replay paths without child labels.
+In a tool, get the inherited fixture with `RunContext.fixture/1` and use
+labeled views to add segments to child paths. Existing v3 cassettes replay
+paths without child labels.
 Re-record cases where you introduce child labels.
 V1 and v2 entries with unique fingerprints still replay and a successful
 `:record_missing` adds their identities on write. Duplicate legacy
@@ -695,6 +696,13 @@ and acknowledge the notice after applying the page's event cursor. The
 snapshot covers the active draft
 and the history available to the view. [Demand reads](runtime-and-events.md#read-conversation-events-on-demand)
 
+For per-turn cancellation, port the controls and browser hook from a fresh
+generation. Use `Server.turns/2` to recover live IDs on mount and
+`Server.abort_run/3` to target a specific row. The original key recovers
+a queued cancellation receipt. An admitted receipt alone leaves the
+cancellation unconfirmed.
+[Phoenix integration](recipes/framework-integrations.md#liveview-events-and-reconnect)
+
 Round-trip the optional `output_guarded` and `accepted_rows` fields in
 custom Stores. New checkpoints restore retained accepted finals after an
 owner restart. A guarded root C7 run started by `ExAgent.run/3` also writes
@@ -1075,6 +1083,11 @@ script. A run with `:model_continuation_preflight_required` now names
 `validate_resume/4` in its hint. The error reason and existing model codecs
 keep their contracts.
 [Testing profiles](testing.md#declare-a-model-profile)
+
+Set `system:` and `model_name:` on TestModel to exercise distinct quota
+keys with Fallback. The defaults stay `"test"`. Include the desired identity
+on the trusted template if your test restores a model from its script index.
+[Quota example](testing.md#exercise-separate-quota-buckets)
 
 ### Snapshot writers
 
@@ -1896,10 +1909,20 @@ resume.
 
 Custom adapters that handle references declare `file_references` on
 `ModelProfile`. Use pairs of strings such as `{"google", "application/pdf"}`
+
 with the adapter's own system and MIME type. TestModel uses `"test"` and
 its existing `:profile` option. ExAgent lowercases MIME in new reference
 parts and in the pairs returned by `Model.profile/1`. Match core admission
 errors on `RequestError.reason`. These errors carry `provider: nil`.
+
+with the adapter's own system and the lowercase MIME. TestModel uses its
+`system:` value, which defaults to `"test"`, and its `:profile` option.
+ExAgent lowercases MIME from new reference parts. An invalid constructor
+argument raises `ArgumentError` naming its field. Match core admission
+errors on `RequestError.reason`. For a mismatch or an unsupported
+reference, read `details.provider` and `details.leaf_index` for the provider
+and zero-based leaf in traversal order. The top-level `provider` stays
+`nil` on these admission errors.
 
 Use `share_file_references: true` to allow forwarding to an authorized
 destination. Upgrade history and C7 readers before writing these parts or

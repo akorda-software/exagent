@@ -707,6 +707,7 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   y la sentencia falla, vuelve a comprobar el esquema tras el rollback
   con el mismo search path y el plazo restante. Una ausencia confirmada
   devuelve `{:rate_limiter_migration_required, 1}`. Reaplicar la migración
+
   1 restaura los objetos ausentes y la definición de `settled`. Los valores
   nulos vuelven a ocupar concurrencia mientras el permiso siga vivo.
   Los cargos sin estimación ni uso conocido y los conteos de liquidación
@@ -716,8 +717,14 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   atribución.
 - `ExAgent.Models.Test`: modelo guionizado sin red.
 
+  1 restaura los objetos ausentes y conserva los datos que sobreviven.
+  Los cargos sin estimación ni uso conocido retienen TPM hasta su
+  caducidad. Perder la clave del bucket impone una espera común hasta
+  que caduquen los cargos o cooldowns sin atribución.
+
 - `ExAgent.Models.Test`: modelo guionizado sin red. El template puede incluir
   un `ModelProfile` completo. Si se omite, conserva las capacidades previas.
+  `system:` y `model_name:` permiten probar claves de cuota distintas.
 
 - `ExAgent.Observability.ReqLLM` (+ `.Metrics` y `.Maintenance`): el bridge OTel integrado.
 
@@ -839,6 +846,9 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
     modalidad sin soporte da `{:unsupported, :file_reference}`. Una
     referencia mal formada en una proyección da `:invalid_file_reference`.
     La admisión comprueba el modelo efectivo y todas las hojas Fallback.
+    El error de proveedor o capacidad incluye `details.provider` y
+    `details.leaf_index`. El índice empieza en cero y recorre las hojas
+    en orden. El constructor de la referencia nombra el campo inválido.
     El preflight C7 aplica el mismo control antes del claim o del intent.
   - Del proveedor: `reason: :model_request_failed` con `status`, `retry_after_ms` y `transport`, o bien `{:timeout, :total}`.
   - Un finish distinto de stop/tool_calls da `{:incomplete_response, finish}`, con `partial_response` validada o nil.
@@ -999,7 +1009,10 @@ publicar una fila al confirmar un snapshot antes fallido. Toda salida
 estructurada, un guardrail de salida o un validador activa
 `output_guarded?`. La vista muestra progreso hasta el éxito y después
 presenta el valor aceptado. La cancelación del run raíz limpia el borrador,
-el progreso y refresca la vista. El hook del chat guarda nonce y caducidad
+el progreso y refresca la vista. El chat consulta `turns/2` y cancela cada
+turno por su ID reservado. El hook guarda una referencia cifrada del último
+intento de cancelación en la pestaña. Al remontar lee el recibo, los eventos
+retenidos o el run C7 coincidente. El hook también guarda nonce y caducidad
 en `sessionStorage` antes de despachar. La vista también refleja en la URL
 la entrega que el servidor declara incierta. Al remontar, bloquea Send hasta
 comprobar la admisión pendiente. El recibo identifica la admisión. Un terminal
@@ -1166,6 +1179,10 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     C7 reclama el recibo en el Store del ámbito. Solo el ganador del alta
     puede encolar o iniciar el run. Los eventos de cola y cancelación
     incluyen el ID reservado en `run_id` y `root_run_id`.
+  - `Server.turns/2` proyecta el turno activo o pausado y la cola con sus
+    IDs, clave de admisión si se conoce y estado. El dueño lee hasta
+    `:max_pending` más un turno sin abrir el Store. La cola es local.
+    `:cancellation_unconfirmed` identifica el turno en cola cercado.
   - Un Store de snapshots restaura la historia. El dueño anterior conserva
     sus propios recibos hasta que termina. Una consulta sin recibo local
     devuelve `:receipt_not_durable`. Conciliar la entrega antes de reenviar
@@ -2593,6 +2610,8 @@ permisos y continuación.
 - Los errores corregibles de memoria vuelven al modelo como texto `Error:`; solo la escritura sin acuse detiene el run.
 - `overwrite_on_create` se configura en la tool y no por llamada, para que el modelo no pueda omitir la condición.
 - La precarga explícita en `capability/2` permite ahorrar vueltas de `view` en ámbitos de confianza. El presupuesto y las rutas prioritarias acotan el texto que llega al modelo en cada intento.
+  Una reanudación vuelve a leer las notas. Para fijar una nota del operador,
+  el host la incorpora a las instrucciones de la definición versionada.
 - La compactación es una capability sobre la proyección, no una reescritura de la historia: así se mantienen el append-only, los snapshots y las continuaciones.
 - `{:turns, n}` es opt-in y el entero sigue siendo el valor por defecto, para no aumentar el tamaño de las peticiones actuales.
 - El memo pertenece al host, es acotado y volátil. Si falla, se resume como sin memo.
@@ -2674,6 +2693,48 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Las regresiones cubren cargos TPM y permisos en
   PostgreSQL 17.4 privado, modelos propios y Fallback en dos modos, y
   respuestas MCP que comparten un ID con una llamada pendiente.
+
+### 2026-11-26 — Cancelación por turno en el chat generado (ola 23, adopción 4)
+
+- **Problema.** Al remontar el chat se perdía la identidad de la cola.
+- **Decisión.** Leer los IDs y estados del dueño por `Server.turns/2`.
+  El chat usa `abort_run/3` con ese ID y confirma el resultado con
+  eventos, recibos o la lectura del run C7 por identidad.
+- **Alternativas.** Una lista derivada de eventos pierde turnos al vencer
+  el cursor. `abort/2` puede apuntar a otro turno después del desencolado.
+- **Impacto y migración.** Portar el control y el hook al chat del host.
+  El contrato es aditivo y la cola conserva su ámbito local.
+  [Migración](../guides/migration.md#phoenix-chat-and-job-integrations)
+- **Evidencia.** Proyección acotada, orden de cola y cancelación
+  sin acuse. Consume eventos en curso y prueba recibos en PostgreSQL
+  privado tras reactivar la conversación.
+
+### 2026-11-26 — Fixture heredado e identidad de TestModel (ola 23, adopción 6–7)
+
+- **Problema.** Una tool necesitaba leer el scope interno para etiquetar
+  hijos. Dos TestModels compartían la misma identidad de cuota.
+- **Decisión.** `RunContext.fixture/1` devuelve el arnés heredado.
+  Los campos de identidad del modelo son optativos.
+- **Alternativas.** Capturar el fixture en el target o escribir otro
+  adaptador deja esas operaciones fuera de la API de prueba.
+- **Impacto y migración.** Los defaults y formatos de cassette se conservan.
+  [Etiquetas](../guides/migration.md#use-stable-cassette-paths) ·
+  [TestModel](../guides/migration.md#declare-a-testmodel-profile)
+- **Evidencia.** Una tool reproduce hermanos en orden inverso.
+  Dos hojas de prueba consumen buckets distintos en buffered y stream.
+
+### 2026-11-26 — Diagnóstico de referencias de archivos (ola 23, adopción 5)
+
+- **Problema.** El error de un Fallback mixto omitía la hoja y un MIME
+  inválido producía el mismo mensaje que un tamaño no válido.
+- **Decisión.** Exponer el índice de hoja y el proveedor bajo
+  `RequestError.details`. Nombrar la clave inválida en el constructor.
+- **Alternativas.** Reemplazar la razón rompería los patrones que ya
+  identifican el rechazo. El detalle permite conservarlos.
+- **Impacto y migración.** Los motivos existentes y el historial portable
+  se conservan. [Migración](../guides/migration.md#use-gemini-provider-file-references)
+- **Evidencia.** Fallback anidado, buffered y stream, con cero peticiones
+  y validación de los cuatro campos en el constructor.
 
 ### 2026-11-26 — Recibos indexados y recorte C7 bajo el CAS (ola 22, carga 3–4)
 

@@ -41,6 +41,8 @@ function browser(pushEvent) {
       return promise;
     },
     settle: admission => events.get("admission-settled")(admission),
+    cancel: token => events.get("cancellation-prepared")({token}),
+    settleCancellation: token => events.get("cancellation-settled")({token}),
   };
 }
 
@@ -86,6 +88,30 @@ remount.settle(admission);
 assert.equal(storage.has(storageKey), false);
 await remount.controller.reconnected();
 assert.deepEqual(recovered, [admission, admission, {}]);
+
+const cancellationKey = "exagent:cancellation:chat-a";
+const token = "encrypted cancellation reference";
+const cancelEvents = [];
+const cancelling = browser(async (event, payload) => {
+  cancelEvents.push([event, payload]);
+  if (event === "cancel-turn") {
+    assert.equal(storage.get(cancellationKey), token);
+    throw new Error("lost cancellation acknowledgement");
+  }
+});
+await cancelling.controller.mounted();
+await cancelling.cancel(token);
+cancelling.controller.destroyed();
+assert.deepEqual(cancelEvents, [["restore-admission", {}], ["cancel-turn", {token}]]);
+
+const cancelRecovery = [];
+const reopened = browser(async (event, payload) => cancelRecovery.push([event, payload]));
+await reopened.controller.mounted();
+assert.deepEqual(cancelRecovery, [["restore-admission", {}], ["restore-cancellation", {token}]]);
+reopened.settleCancellation("another reference");
+assert.equal(storage.get(cancellationKey), token);
+reopened.settleCancellation(token);
+assert.equal(storage.has(cancellationKey), false);
 
 sessionStorage.setItem = () => { throw new Error("storage unavailable"); };
 const failures = [];

@@ -19,32 +19,47 @@ defmodule ExAgent.FixtureIdentityTest do
 
   test "child labels distinguish the same request under a labeled parent", %{tmp_dir: dir} do
     path = Path.join(dir, "children.json")
+    owner = self()
 
     for {mode, labels} <- [record: ~w(left right), replay: ~w(right left)] do
       assert {:ok, fixture} = Fixture.open(path, mode: mode)
       root = Fixture.with_label(fixture, "parent")
-      assert {:ok, scope} = ExecutionScope.start(Run.new_id("parent"), %Test{}, fixture: root)
-      parent = %{execution_scope: scope, run_id: scope.run_id, root_run_id: scope.root_run_id}
 
-      try do
-        for label <- labels do
-          model = if mode == :record, do: %Test{label: label}, else: %Test{script: [:invalid]}
-          agent = ExAgent.new(model: model)
+      tool =
+        Tool.new(
+          name: "delegate",
+          call: fn ctx, _args ->
+            inherited = ExAgent.RunContext.fixture(ctx)
 
-          assert {:ok, %{output: ^label}} =
-                   ExAgent.run_child(parent, agent, "same input",
-                     fixture: Fixture.with_label(fixture, label)
-                   )
-        end
-      after
-        ExecutionScope.stop(scope)
-      end
+            outputs =
+              for label <- labels do
+                model =
+                  if mode == :record, do: %Test{label: label}, else: %Test{script: [:invalid]}
+
+                {:ok, %{output: output}} =
+                  ExAgent.run_child(ctx, ExAgent.new(model: model), "same input",
+                    fixture: Fixture.with_label(inherited, label)
+                  )
+
+                output
+              end
+
+            send(owner, {:children, outputs})
+            Enum.sort(outputs)
+          end
+        )
+
+      call = %Part.ToolCall{tool_name: tool.name, tool_call_id: "delegate-1", args: %{}}
+      parent = ExAgent.new(model: %Test{script: [{:tool_calls, [call]}, "done"]}, tools: [tool])
+      assert {:ok, %{output: "done"}} = ExAgent.run(parent, "delegate", fixture: root)
+      assert_received {:children, ^labels}
 
       assert {:ok, stats} = Fixture.close(fixture)
-      assert stats[if(mode == :record, do: :recorded, else: :hits)] == 2
+      assert stats[if(mode == :record, do: :recorded, else: :hits)] == 4
     end
 
-    assert %{"version" => 4, "attempts" => [%{"interactions" => [left, right]}]} = document(path)
+    assert %{"version" => 4, "attempts" => [%{"interactions" => entries}]} = document(path)
+    assert [left, right] = Enum.filter(entries, &("child" in &1["path"]))
     assert left["fingerprint"] == right["fingerprint"]
     assert %{"path" => ["root", "parent", "child", "left"], "ordinal" => 1} = left
     assert %{"path" => ["root", "parent", "child", "right"], "ordinal" => 1} = right

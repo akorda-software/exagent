@@ -89,10 +89,19 @@ history and shows the current draft and progress. The **Load earlier
 messages** button prepends older rows. A replacement reloads the latest window
 even if the message count stays the same. A Server restart remounts the view.
 
-For a per-turn cancel control, keep the reserved `run_id` from
-`Server.send_message/3` or `Server.receipt/2` after checking conversation
-ownership. Pass it to `Server.abort_run/3` on the owner. Correlate the
-queued cancellation event by that ID when updating pending turns.
+The chat reads `Server.turns/2` on connected mount and refreshes it when a
+root turn queues, starts, pauses or ends. Each row shows its status and a
+**Cancel turn** button. The button passes that row's reserved `run_id` to
+`Server.abort_run/3`. The view uses the confirmed root event's status, so
+an uncertain cancellation is shown as needing reconciliation.
+
+The browser saves an encrypted reference for its latest cancellation in
+the current tab before dispatch. On reconnect the view checks retained
+events, the original receipt for a keyed queued turn, or a matching C7
+run. The browser reference lasts up to 15 minutes. A queued receipt can
+confirm cancellation after the owner changes,
+until the key expires. The live queue belongs to the current owner. Use
+**Check cancellation** to read again when the outcome is still unconfirmed.
 [Cancellation](../runtime-and-events.md#cancel-and-checkpoint)
 
 On a local 2,002-message idle conversation, eight concurrent readers made

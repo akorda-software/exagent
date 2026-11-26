@@ -559,6 +559,20 @@ defmodule ExAgent.ReqLLMGeminiTest do
   end
 
   @tag :file_reference
+  test "file reference construction names the invalid field" do
+    for {args, field} <- [
+          {["bad provider", @pdf_uri, "application/pdf", 1], :provider},
+          {[:google, "", "application/pdf", 1], :file_id},
+          {[:google, @pdf_uri, "application/pdf; charset=utf-8", 1], :media_type},
+          {[:google, @pdf_uri, "application/pdf", 0], :size_bytes}
+        ] do
+      assert_raise ArgumentError, ~r/#{inspect(field)}/, fn ->
+        apply(User, :file_reference, args)
+      end
+    end
+  end
+
+  @tag :file_reference
   test "file references reject the effective provider and mixed Fallback trees before dispatch" do
     url = serve(:buffered, [])
     gemini = model(url)
@@ -566,14 +580,16 @@ defmodule ExAgent.ReqLLMGeminiTest do
     mixed = Fallback.new(models: [gemini, Fallback.new(models: [gemini, other])])
     mismatch = :file_reference_provider_mismatch
 
-    for candidate <- [other, mixed], streamed? <- [false, true] do
+    for {candidate, index} <- [{other, 0}, {mixed, 2}], streamed? <- [false, true] do
       agent = ExAgent.new(model: gemini, capabilities: [%SelectReferenceModel{model: candidate}])
 
       assert {:error,
               %{
-                reason: {:model_request_failed, %RequestError{reason: ^mismatch}},
+                reason: {:model_request_failed, %RequestError{reason: ^mismatch} = error},
                 partial: %{request_count: 0}
               }} = ExAgent.run(agent, [@pdf_reference], stream_text: streamed?)
+
+      assert Map.get(error, :details) == %{leaf_index: index, provider: "openai"}
     end
 
     history = [Message.new_request([%User{content: [@pdf_reference]}])]
@@ -592,9 +608,10 @@ defmodule ExAgent.ReqLLMGeminiTest do
                Model.validate_resume(candidate, history, %ModelSettings{}, params)
     end
 
-    assert {:error, %RequestError{reason: ^mismatch}} =
+    assert {:error, %RequestError{reason: ^mismatch} = error} =
              Fallback.request(mixed, history, %ModelSettings{}, params)
 
+    assert Map.get(error, :details) == %{leaf_index: 2, provider: "openai"}
     assert [] = requests()
   end
 

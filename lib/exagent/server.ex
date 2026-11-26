@@ -320,6 +320,14 @@ defmodule ExAgent.Server do
           %{run_id: String.t(), request_id: String.t(), status: :admitted}
           | cancelled_admission_receipt()
 
+  @typedoc "Content-free metadata for a turn observed by the live conversation owner."
+  @type turn :: %{
+          run_id: String.t(),
+          request_id: String.t() | nil,
+          admission_key: admission_key() | nil,
+          status: :running | :paused | :queued | :cancellation_unconfirmed
+        }
+
   @doc """
   Mint a key before sending a logical turn. Call `new_admission_key()` for the
   default 15-minute window or pass an integer TTL in `1..4_294_967_295`
@@ -622,6 +630,26 @@ defmodule ExAgent.Server do
   @doc "Report the server's agent ID, namespace, emitter, queue and persistence status."
   @spec health(GenServer.server(), keyword()) :: {:ok, map()} | {:error, :unavailable}
   def health(server, opts \\ []), do: read(server, :health, opts)
+
+  @doc """
+  Read the live turn and queue from the conversation owner in one call.
+
+  Returns the running or paused turn first, followed by queued turns in
+  dispatch order. The list is bounded by `:max_pending` plus one. Each item
+  contains only IDs, the original admission key when known, and its status.
+  A paused or resumed turn has no live admission key. A queued turn with
+  `:cancellation_unconfirmed` is held from dispatch while its cancellation
+  is unresolved.
+
+  The queue is process-local. Use the `:run_id` with `abort_run/3` and keep
+  the key for `receipt/3` after reconnecting. A receipt can confirm a
+  queued cancellation after the owner changes. Authorize access to the
+  conversation before exposing turn metadata.
+
+  Accepts `:timeout` (5,000 ms by default). The read uses no Store IO.
+  """
+  @spec turns(GenServer.server(), keyword()) :: {:ok, [turn()]} | {:error, :unavailable}
+  def turns(server, opts \\ []), do: read(server, :turns, opts)
 
   @doc """
   Replay the buffered events published after `cursor` (`ExAgent.Event.cursor/1`).
@@ -1162,6 +1190,20 @@ defmodule ExAgent.Server do
 
   def handle_call(:history, _from, state), do: {:reply, {:ok, state.history}, state}
   def handle_call(:usage, _from, state), do: {:reply, {:ok, state.usage}, state}
+
+  def handle_call(:turns, _from, state) do
+    queued =
+      for {{_, opts}, _, run_id} <- :queue.to_list(state.pending) do
+        status =
+          if MapSet.member?(state.pending_cancellations, run_id),
+            do: :cancellation_unconfirmed,
+            else: :queued
+
+        turn(run_id, opts[:request_id], opts[:idempotency_key], status)
+      end
+
+    {:reply, {:ok, live_turn(state) ++ queued}, state}
+  end
 
   def handle_call({:receipt, key}, _from, state) do
     case Admission.lookup(state, key) do
@@ -1965,6 +2007,7 @@ defmodule ExAgent.Server do
           reply_to: reply_to,
           request_id: id,
           run_id: run_id,
+          admission_key: turn_key(opts[:idempotency_key]),
           progress: partial,
           draft: %Draft{},
           base_usage: base_usage,
@@ -2097,6 +2140,26 @@ defmodule ExAgent.Server do
       dispatch.(state, Admission.admitted(generate_id("run_"), request_id(opts)))
     end
   end
+
+  defp live_turn(%{current: %{run_id: id, request_id: request_id} = current}),
+    do: [turn(id, request_id, current[:admission_key], :running)]
+
+  defp live_turn(%{status: :paused, continuation_reference: %{run_id: id}} = state),
+    do: [turn(id, state.paused_request_id, nil, :paused)]
+
+  defp live_turn(_), do: []
+
+  defp turn(run_id, request_id, key, status) do
+    %{
+      run_id: run_id,
+      request_id: Retention.detach_binary(request_id),
+      admission_key: turn_key(key),
+      status: status
+    }
+  end
+
+  defp turn_key({expires, id}), do: {expires, Retention.detach_binary(id)}
+  defp turn_key(nil), do: nil
 
   defp enqueue(state, kind, prompt, queued_opts, bytes, receipt) do
     entry = {{detach_prompt(prompt), queued_opts}, bytes, receipt.run_id}

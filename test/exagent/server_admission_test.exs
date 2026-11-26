@@ -611,6 +611,53 @@ defmodule ExAgent.ServerAdmissionTest do
     refute_received {:exagent_event, %Event{type: :server_request_cancelled, run_id: ^cancelled}}
   end
 
+  test "turns lists bounded cancellable metadata in dispatch order, even without replay" do
+    server = start_supervised!({Server, opts(self()) ++ [max_pending: 2, event_buffer: false]})
+    active_key = Server.new_admission_key()
+    queued_key = Server.new_admission_key()
+
+    assert {:ok, %{run_id: active, request_id: active_request}} =
+             Server.send_message(server, "private active prompt", idempotency_key: active_key)
+
+    assert_receive {:effect, worker}, 2_000
+
+    assert {:ok, %{run_id: queued, request_id: queued_request}} =
+             Server.send_message(server, "private queued prompt", idempotency_key: queued_key)
+
+    assert {:ok, %{run_id: front, request_id: front_request}} =
+             Server.steer(server, "private front prompt", deps: %{note: "private deps"})
+
+    assert {:error, :queue_full} = Server.send_message(server, "over the limit")
+
+    assert {:ok,
+            [
+              %{
+                run_id: ^active,
+                request_id: ^active_request,
+                admission_key: ^active_key,
+                status: :running
+              },
+              %{run_id: ^front, request_id: ^front_request, admission_key: nil, status: :queued},
+              %{
+                run_id: ^queued,
+                request_id: ^queued_request,
+                admission_key: ^queued_key,
+                status: :queued
+              }
+            ] = turns} = Server.turns(server)
+
+    assert Enum.all?(turns, &(map_size(&1) == 4))
+    assert :ok = Server.abort_run(server, front)
+    send(worker, :release)
+    assert_receive {:effect, _}, 2_000
+
+    assert {:ok, [%{run_id: ^queued, admission_key: ^queued_key, status: :running}]} =
+             Server.turns(server)
+
+    assert :ok = Server.abort_run(server, queued)
+    assert {:ok, []} = Server.turns(server)
+  end
+
   test "aborting the queued receipt after dequeue cancels the matching active turn" do
     opts = opts(self())
 
@@ -914,6 +961,13 @@ defmodule ExAgent.ServerAdmissionTest do
       assert {:ok, %{run_id: unkeyed}} = Server.send_message(server, "unkeyed")
       assert {:error, :result_unconfirmed} = Server.abort_run(server, run)
       assert_receive {:delayed_cancellation, _, _, _}
+
+      assert {:ok,
+              [
+                %{status: :running},
+                %{run_id: ^run, admission_key: ^key, status: :cancellation_unconfirmed},
+                %{run_id: ^unkeyed, status: :queued}
+              ]} = Server.turns(server)
 
       monitor = Process.monitor(server)
       assert {:error, :result_unconfirmed} = Conversations.stop(manager, conversation)

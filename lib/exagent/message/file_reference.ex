@@ -7,14 +7,32 @@ defmodule ExAgent.Message.FileReference do
   @max_size_bytes 9_007_199_254_740_991
 
   def new(provider, file_id, media_type, size_bytes) do
-    normalize(%{
-      "type" => "file_reference",
-      "version" => 1,
-      "provider" => provider,
-      "file_id" => file_id,
-      "media_type" => media_type,
-      "size_bytes" => size_bytes
-    })
+    provider = provider_name(provider)
+
+    cond do
+      not provider?(provider) ->
+        {:error, :provider}
+
+      not file_id?(file_id) ->
+        {:error, :file_id}
+
+      not media_type?(media_type) ->
+        {:error, :media_type}
+
+      not (is_integer(size_bytes) and size_bytes in 1..@max_size_bytes) ->
+        {:error, :size_bytes}
+
+      true ->
+        {:ok,
+         %{
+           "type" => "file_reference",
+           "version" => 1,
+           "provider" => provider,
+           "file_id" => file_id,
+           "media_type" => String.downcase(media_type, :ascii),
+           "size_bytes" => size_bytes
+         }}
+    end
   end
 
   def normalize(part) when is_non_struct_map(part) and map_size(part) == 6 do
@@ -26,18 +44,10 @@ defmodule ExAgent.Message.FileReference do
            "file_id" => file_id,
            "media_type" => media_type,
            "size_bytes" => size_bytes
-         } = canonical <- Map.new(part, fn {key, value} -> {to_string(key), value} end),
+         } <- Map.new(part, fn {key, value} -> {to_string(key), value} end),
          true <- type in [:file_reference, "file_reference"],
-         provider = provider_name(provider),
-         true <- provider?(provider) and file_id?(file_id) and media_type?(media_type),
-         true <- is_integer(size_bytes) and size_bytes in 1..@max_size_bytes do
-      {:ok,
-       %{
-         canonical
-         | "type" => "file_reference",
-           "provider" => provider,
-           "media_type" => String.downcase(media_type, :ascii)
-       }}
+         {:ok, reference} <- new(provider, file_id, media_type, size_bytes) do
+      {:ok, reference}
     else
       _ -> :error
     end

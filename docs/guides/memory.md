@@ -89,8 +89,10 @@ agent = ExAgent.new(model: model, instructions: base_instructions, capabilities:
 ```
 
 One read supplies the projection for each attempt, including each
-`ExAgent.Server` turn. Edits during an attempt reach the model through tool
-results. A handoff starts a projection with the destination's own scope.
+`ExAgent.Server` turn. Resuming a persisted approval starts a new attempt and
+reads the latest notes. A note edited during the pause can therefore differ
+from what the reviewer saw. Edits during an attempt reach the model through
+tool results. A handoff starts a projection with the destination's own scope.
 The block stays outside canonical history. A C7 model intent records its
 exact request, and a fixture with request capture enabled can contain the block.
 
@@ -134,6 +136,24 @@ fixes operator guidance when building the agent.
 {:ok, guidance} = ExAgent.Memory.preload(:ets, "operator:policy", max_bytes: 8_000)
 agent = ExAgent.new(model: model, instructions: base_instructions <> "\n\n" <> guidance)
 ```
+
+To keep a reviewed operator note fixed across a durable approval, put its
+text in the versioned agent definition.
+
+```elixir
+defmodule MyApp.Review.V1 do
+  def definition, do: %{"id" => "contract-review", "version" => "1"}
+
+  def agent(model) do
+    ExAgent.new(model: model, instructions: "Flag clauses above the reviewed 2× cap.")
+  end
+end
+```
+
+Set `:definition` in the continuation configuration to
+`MyApp.Review.V1.definition()`. Use the same definition and agent when
+resuming its approvals. Publish a new version to change the note for new
+runs and keep the old definition available for outstanding approvals.
 
 By default, preload visits files in path order. If a short note should reach
 the agent even when an archive comes first alphabetically, name it in

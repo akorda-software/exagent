@@ -10,6 +10,8 @@ defmodule ExAgent.Models.Test do
 
     * `%Test{}` — always replies with a generic text response.
     * `%Test{label: "x"}` — replies with the fixed string `"x"` as text.
+    * `:system` and `:model_name` — model identity strings for separate
+      quota buckets. Omitting either field or setting it to `nil` uses `"test"`.
     * `%Test{script: [...]}` — returns each item in order; an item may be a
       `Message.Response`, a string (wrapped as a text part), a `{:tool_calls,
       [ToolCall]}` tuple, a request built with `stream/2`, or a function
@@ -38,7 +40,9 @@ defmodule ExAgent.Models.Test do
     supports_image_input: true,
     supports_image_tool_results: true
   }
-  defstruct label: nil,
+  defstruct system: nil,
+            model_name: nil,
+            label: nil,
             script: [],
             # mutated as we consume the script
             index: 0,
@@ -53,6 +57,8 @@ defmodule ExAgent.Models.Test do
                script_item())
 
   @type t :: %__MODULE__{
+          system: String.t() | nil,
+          model_name: String.t() | nil,
           label: String.t() | nil,
           script: [script_item()],
           index: non_neg_integer(),
@@ -201,9 +207,9 @@ defmodule ExAgent.Models.Test do
   end
 
   @impl true
-  def model_name(_), do: "test"
+  def model_name(%__MODULE__{} = model), do: identity!(model, :model_name)
   @impl true
-  def system(_), do: "test"
+  def system(%__MODULE__{} = model), do: identity!(model, :system)
   @impl true
   def profile(%__MODULE__{} = model) do
     case Map.get(model, :profile) do
@@ -215,15 +221,31 @@ defmodule ExAgent.Models.Test do
   @impl true
   def validate_resume(_, _, _, _), do: :ok
 
+  defp identity!(model, field) do
+    case Map.get(model, field) do
+      nil ->
+        "test"
+
+      value ->
+        ExAgent.Options.check!(
+          ExAgent.Continuation.Record.text?(value),
+          "TestModel",
+          field,
+          "1 to 512 UTF-8 bytes"
+        )
+
+        value
+    end
+  end
+
   # ---------------------------------------------------------------------------
   defp pick(%__MODULE__{script: [], label: nil} = m, _messages, _params) do
-    default = default_response()
-    {default, m}
+    {text_response("a test response", m), m}
   end
 
   defp pick(%__MODULE__{script: [], label: label} = m, _messages, _params)
        when is_binary(label) do
-    {text_response(label), m}
+    {text_response(label, m), m}
   end
 
   defp pick(%__MODULE__{script: script, index: idx} = m, messages, params) do
@@ -242,8 +264,8 @@ defmodule ExAgent.Models.Test do
       case item do
         {:stream, _, _} = stream -> stream
         %Response{} = r -> r
-        text when is_binary(text) -> text_response(text)
-        {:tool_calls, calls} -> tool_call_response(calls)
+        text when is_binary(text) -> text_response(text, m)
+        {:tool_calls, calls} -> tool_call_response(calls, m)
         _ -> raise ArgumentError, "invalid ExAgent.Models.Test response at request #{idx + 1}"
       end
 
@@ -261,21 +283,19 @@ defmodule ExAgent.Models.Test do
 
   defp resolve_item(item, _messages, _params), do: item
 
-  defp default_response, do: text_response("a test response")
-
-  defp text_response(text) do
+  defp text_response(text, model) do
     Msg.new_response([%Part.Text{content: text}],
       finish_reason: :stop,
       usage: %Usage{input_tokens: 1, output_tokens: 1},
-      model_name: "test"
+      model_name: model_name(model)
     )
   end
 
-  defp tool_call_response(calls) do
+  defp tool_call_response(calls, model) do
     Msg.new_response(calls,
       finish_reason: :tool_calls,
       usage: %Usage{input_tokens: 1, output_tokens: length(calls)},
-      model_name: "test"
+      model_name: model_name(model)
     )
   end
 end

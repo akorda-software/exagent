@@ -30,7 +30,10 @@ defmodule ExAgent.RequestError do
   A provider file reference on a model or Fallback leaf of another provider
   fails before dispatch with `reason: :file_reference_provider_mismatch`.
   An unqualified transport, profile or MIME fails with
-  `reason: {:unsupported, :file_reference}`. Malformed reference metadata
+  `reason: {:unsupported, :file_reference}`. For these admission failures,
+  `details` contains the model's `:provider` string and its zero-based
+  `:leaf_index` in Fallback traversal order. A single model has index 0.
+  Malformed reference metadata
   in a model request projection fails with `reason: :invalid_file_reference`.
 
   An adapter reports a terminal response that is not `:stop` or `:tool_calls`
@@ -57,6 +60,7 @@ defmodule ExAgent.RequestError do
     :provider,
     :status,
     :reason,
+    :details,
     :body,
     :partial_response,
     :model,
@@ -68,6 +72,7 @@ defmodule ExAgent.RequestError do
           provider: atom() | nil,
           status: pos_integer() | nil,
           reason: term(),
+          details: map() | nil,
           body: term() | nil,
           partial_response: ExAgent.Message.Response.t() | nil,
           model: struct() | nil,

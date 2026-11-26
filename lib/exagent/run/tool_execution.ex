@@ -823,7 +823,7 @@ defmodule ExAgent.Run.ToolExecution do
   end
 
   defp invoke(tool, ctx, args) do
-    fixture = ctx.execution_scope && ctx.execution_scope.fixture
+    fixture = ExAgent.RunContext.fixture(ctx)
     tool = ExAgent.Testing.callable(fixture, tool)
     res = if tool.takes_ctx, do: tool.call.(ctx, args), else: tool.call.(args)
     Tool.Result.normalize(res)

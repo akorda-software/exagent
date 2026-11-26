@@ -80,14 +80,17 @@ defmodule ExAgent.Message do
       prompt content. Its metadata occupies the history budget. The file stays
       at the provider.
 
-      Raises `ArgumentError` for invalid reference metadata.
+      Raises `ArgumentError` naming the invalid field.
       """
       @spec file_reference(atom() | String.t(), String.t(), String.t(), pos_integer()) ::
               content_part()
       def file_reference(provider, file_id, media_type, size_bytes) do
         case FileReference.new(provider, file_id, media_type, size_bytes) do
-          {:ok, part} -> part
-          :error -> raise ArgumentError, "invalid provider file reference"
+          {:ok, part} ->
+            part
+
+          {:error, field} ->
+            raise ArgumentError, "invalid #{inspect(field)} in provider file reference"
         end
       end
 

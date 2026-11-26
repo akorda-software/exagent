@@ -534,6 +534,31 @@ page after the earliest page deadline. Concurrent cold lookups for the same
 identity can share one complete traversal. Catalogues without usable hints
 or over the cache budget are read from the server each time.
 
+Put both hints in the `result` object of each `tools/list` response page.
+This page has a following cursor and stays fresh for up to 30 seconds.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "result": {
+    "tools": [
+      {
+        "name": "lookup",
+        "inputSchema": {
+          "type": "object",
+          "properties": {"id": {"type": "string"}},
+          "required": ["id"]
+        }
+      }
+    ],
+    "nextCursor": "page-2",
+    "ttlMs": 30000,
+    "cacheScope": "private"
+  }
+}
+```
+
 Both scopes stay local to the client. The header provider still resolves
 the current credentials before reuse. A new principal or a change in its
 headers clears the previous catalogue. The server authorizes each
