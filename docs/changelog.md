@@ -637,6 +637,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Stateful runtime, events and workflows
 
+- C7 confirms keyed queue cancellations by CAS on the admission receipt.
+  `Server.receipt/3` and same-key retries return `:cancelled_before_start`
+  until the original expiry. Its event shares the positive receipt revision.
+  An unconfirmed write fences the turn while the owner checks the receipt.
+  Admission journals read v1 and write v2 when confirming a cancellation.
+  Generated LiveView and Eval.Online consume the recovered terminal.
+  [Migration](guides/migration.md#recover-a-queued-cancellation-by-its-admission-key)
+
 - Observed Fallback requests have an internal `exagent.model_request`
   span for the logical accounting and a client `chat {model}` span per
   dispatched leaf. The integrated ReqLLM bridge enriches each leaf's span.

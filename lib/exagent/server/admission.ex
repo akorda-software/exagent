@@ -8,6 +8,11 @@ defmodule ExAgent.Server.Admission do
   # Durable Jobs notices expire a day after the expiry minted by new_id/1.
   @max_horizon @max_key_ttl + @day
   @max_entries 256
+  @cancelled_revision 2
+  @cancellation_reasons [:cancelled, :stopped, :superseded]
+  @encoded_cancellation_reasons Enum.map(@cancellation_reasons, &Atom.to_string/1)
+  @identity_fields ~w(fingerprint run_id request_id)
+
   def blank, do: %{"version" => 1, "floor" => 0, "entries" => %{}}
   def default_limit, do: @max_entries
 
@@ -83,20 +88,64 @@ defmodule ExAgent.Server.Admission do
   def lookup(state, key), do: access(state, key, :lookup)
 
   def claim(state, opts) do
+    access(state, opts[:idempotency_key], {:claim, identity(opts), state.max_admission_receipts})
+  end
+
+  def cancel(state, opts, reason) do
+    {expires, _} = key = Keyword.fetch!(opts, :idempotency_key)
+    action = {:cancel, identity(opts), reason}
+
+    case access(state, key, action) do
+      {{:error, :result_unconfirmed}, state} ->
+        # An admitted row may have been read before a late commit. Only the
+        # matching terminal or a confirmed expiry resolves this attempt.
+        case lookup(state, key) do
+          {{:ok, {:existing, row}} = reply, state} ->
+            if valid_reply?(:existing, row, action, expires),
+              do: {reply, state},
+              else: {unknown(action), state}
+
+          {{:error, :idempotency_expired} = error, state} ->
+            {error, state}
+
+          {_, state} ->
+            {unknown(action), state}
+        end
+
+      result ->
+        result
+    end
+  end
+
+  defp identity(opts) do
     {digest, run_id} = Keyword.fetch!(opts, :admission_intent)
 
-    row = %{
+    %{
       "fingerprint" => digest,
       "run_id" => run_id,
       "request_id" => :binary.copy(opts[:request_id])
     }
-
-    access(state, opts[:idempotency_key], {:claim, row, state.max_admission_receipts})
   end
 
-  def receipt(row), do: receipt(row["run_id"], row["request_id"])
+  def receipt(state, %{"cancellation" => %{"reason" => reason, "revision" => revision}} = row) do
+    %{
+      run_id: row["run_id"],
+      request_id: row["request_id"],
+      namespace: state.namespace,
+      status: :cancelled_before_start,
+      reason: String.to_existing_atom(reason),
+      persistence: %{
+        mode: if(state.continuation_config, do: :atomic, else: :disabled),
+        status: :confirmed,
+        revision: revision,
+        error: nil
+      }
+    }
+  end
 
-  def receipt(run_id, request_id),
+  def receipt(_state, row), do: admitted(row["run_id"], row["request_id"])
+
+  def admitted(run_id, request_id),
     do: %{run_id: run_id, request_id: request_id, status: :admitted}
 
   defp access(%{continuation_config: nil} = state, {expires, _} = key, action) do
@@ -151,12 +200,16 @@ defmodule ExAgent.Server.Admission do
 
   defp store_reply(_, action, _), do: unknown(action)
   defp unknown(:lookup), do: {:error, :unavailable}
+  defp unknown({:cancel, _, _}), do: {:error, :result_unconfirmed}
 
   defp unknown({:claim, %{"request_id" => id}, _}),
     do: {:error, {:delivery_unconfirmed, id}}
 
   defp valid_reply?(:existing, row, :lookup, expires),
     do: valid_row?(row) and row["expires"] == expires
+
+  defp valid_reply?(:existing, %{"cancellation" => _} = row, {:cancel, candidate, _}, expires),
+    do: valid_row?(row) and matches?(row, candidate, expires)
 
   defp valid_reply?(status, row, {:claim, candidate, _}, expires)
        when status in [:existing, :new] do
@@ -196,6 +249,9 @@ defmodule ExAgent.Server.Admission do
           {%{"fingerprint" => fp} = row, {:claim, %{"fingerprint" => fp}, _}} ->
             {{:ok, {:existing, row}}, journal}
 
+          {row, {:cancel, expected, reason}} ->
+            cancel_row(journal, floor, {expires, key}, row, expected, reason)
+
           _ ->
             {{:error, :idempotency_conflict}, journal}
         end
@@ -207,9 +263,38 @@ defmodule ExAgent.Server.Admission do
   defp valid_action?(:lookup), do: true
 
   defp valid_action?({:claim, %{} = candidate, limit}) when limit in 1..@max_entries,
-    do: map_size(candidate) == 3 and valid_row?(Map.put(candidate, "expires", 0))
+    do: valid_identity?(candidate)
+
+  defp valid_action?({:cancel, %{} = candidate, reason}) when reason in @cancellation_reasons,
+    do: valid_identity?(candidate)
 
   defp valid_action?(_), do: false
+
+  defp valid_identity?(candidate),
+    do: map_size(candidate) == 3 and valid_admitted_row?(Map.put(candidate, "expires", 0))
+
+  defp matches?(row, expected, expires),
+    do: row["expires"] == expires and Map.take(row, @identity_fields) === expected
+
+  defp cancel_row(journal, _floor, _key, nil, _expected, _reason),
+    do: {{:error, :not_found}, journal}
+
+  defp cancel_row(journal, floor, {expires, key}, row, expected, reason) do
+    cond do
+      not matches?(row, expected, expires) ->
+        {{:error, :idempotency_conflict}, journal}
+
+      Map.has_key?(row, "cancellation") ->
+        {{:ok, {:existing, row}}, journal}
+
+      true ->
+        result = %{"reason" => Atom.to_string(reason), "revision" => @cancelled_revision}
+        row = Map.put(row, "cancellation", result)
+        journal = prune(journal, floor)
+        next = %{journal | "version" => 2, "entries" => Map.put(journal["entries"], key, row)}
+        {{:ok, {:existing, row}}, next}
+    end
+  end
 
   defp insert(journal, floor, key, expires, candidate, limit) do
     pruned = prune(journal, floor)
@@ -235,14 +320,20 @@ defmodule ExAgent.Server.Admission do
   def decode(bytes, scope) when is_binary(bytes) and byte_size(bytes) <= 1_048_576 do
     with {:ok, ordered} <- ExAgent.Tool.JSON.decode_ordered(bytes),
          {:ok,
-          %{"conversation" => ^scope, "version" => 1, "floor" => floor, "entries" => entries} =
+          %{
+            "conversation" => ^scope,
+            "version" => version,
+            "floor" => floor,
+            "entries" => entries
+          } =
             journal} <- ExAgent.Tool.JSON.unique_value(ordered),
          true <-
-           map_size(journal) == 4 and Record.timestamp?(floor) and is_map(entries) and
+           version in [1, 2] and map_size(journal) == 4 and Record.timestamp?(floor) and
+             is_map(entries) and
              map_size(entries) <= @max_entries,
          true <-
            Enum.all?(entries, fn {key, row} ->
-             digest?(key) and valid_row?(row) and row["expires"] > floor
+             digest?(key) and valid_stored_row?(version, row) and row["expires"] > floor
            end) do
       {:ok, Map.delete(journal, "conversation")}
     else
@@ -252,7 +343,20 @@ defmodule ExAgent.Server.Admission do
 
   def decode(_, _), do: {:error, :invalid_record}
 
+  defp valid_stored_row?(1, row), do: valid_admitted_row?(row)
+  defp valid_stored_row?(2, row), do: valid_row?(row)
+
   defp valid_row?(
+         %{"cancellation" => %{"reason" => reason, "revision" => @cancelled_revision} = result} =
+           row
+       ) do
+    map_size(result) == 2 and reason in @encoded_cancellation_reasons and
+      valid_admitted_row?(Map.delete(row, "cancellation"))
+  end
+
+  defp valid_row?(row), do: valid_admitted_row?(row)
+
+  defp valid_admitted_row?(
          %{
            "fingerprint" => fingerprint,
            "run_id" => run,
@@ -264,7 +368,7 @@ defmodule ExAgent.Server.Admission do
          map_size(row) == 4 and digest?(fingerprint) and Record.text?(run) and
            Record.text?(request) and Record.timestamp?(expires)
 
-  defp valid_row?(_), do: false
+  defp valid_admitted_row?(_), do: false
 
   defp digest?(value),
     do: is_binary(value) and byte_size(value) == 64 and String.match?(value, ~r/\A[0-9a-f]{64}\z/)

@@ -543,6 +543,48 @@ defmodule <%= @web %>.ChatLiveTest do
     :ok = Conversations.stop(Agents.Conversations, key)
   end
 
+  test "remount shows a confirmed queued cancellation after losing the owner and its cursor", %{conn: conn, scope: scope} do
+    parent = self()
+    gate = fn ->
+      send(parent, {:holding, self()})
+      receive do
+        :release -> "Accepted reply"
+      after
+        5000 -> raise "test did not release the request"
+      end
+    end
+    Application.put_env(:<%= @app %>, :chat_model, %Test{script: [gate]})
+    row = Chat.create(scope)
+    conversation = {row.owner_id, row.id}
+    {:ok, server} = Conversations.ensure(Agents.Conversations, conversation)
+    :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
+    assert {:ok, %{run_id: previous}} = Server.send_message(server, "Accepted question")
+    assert_receive {:holding, worker}, 5000
+
+    {expires, nonce} = key = Server.new_admission_key()
+    request = "req_" <> nonce
+    assert {:ok, %{run_id: run}} = Server.send_message(server, "Cancelled question", idempotency_key: key, request_id: request)
+    assert {:ok, %{event_cursor: cursor}} = Server.history_page(server)
+    assert :ok = Server.abort_run(server, run)
+    send(worker, :release)
+    assert_receive {:exagent_event, %Event{type: :run_finished, run_id: ^previous}}, 5000
+    assert :ok = Conversations.stop(Agents.Conversations, conversation)
+
+    params = [unconfirmed: nonce, expires: expires]
+    {:ok, view, _} = live(conn, ~p"/chat/#{row.id}?#{params}")
+    assert_patch(view, ~p"/chat/#{row.id}", 2000)
+    render_hook(view, "restore-admission")
+    assert has_element?(view, "#admission-status", "Message cancelled before it started.")
+    assert has_element?(view, "#messages p", "Accepted reply")
+    refute has_element?(view, "#messages p", "Cancelled question")
+    refute has_element?(view, "#admission")
+    refute has_element?(view, "#prompt button[disabled]")
+    restored = Conversations.whereis(Agents.Conversations, conversation)
+    assert {:error, {:cursor_expired, _}} = Server.events_since(restored, cursor)
+    refute_received {:exagent_event, %Event{type: :run_started, run_id: ^run}}
+    assert :ok = Conversations.stop(Agents.Conversations, conversation)
+  end
+
   test "owner loss preserves the unconfirmed reference and blocks resubmission on remount", %{conn: conn, scope: scope} do
     Application.put_env(:<%= @app %>, :chat_model, %Test{})
     row = Chat.create(scope)

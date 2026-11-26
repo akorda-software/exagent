@@ -24,7 +24,7 @@ defmodule ExAgent.Eval.Online do
   """
   use GenServer
 
-  alias ExAgent.{Eval, Event, Options, Result, RunError, Store}
+  alias ExAgent.{Eval, Event, Options, Result, RunError, Server, Store}
   alias ExAgent.Continuation.Record
   alias ExAgent.Eval.Online.{Durable, Export, Sample, Scoring}
   alias ExAgent.Jobs.Durable, as: DurableJobs
@@ -57,7 +57,7 @@ defmodule ExAgent.Eval.Online do
   @type outcome :: {:ok, Result.t()} | {:error, RunError.t() | term()}
   @type terminal ::
           {:run, outcome()}
-          | {:server, outcome() | Event.t()}
+          | {:server, outcome() | Event.t() | {:ok, Server.cancelled_admission_receipt()}}
           | {:session, outcome()}
           | {:session, {:ok, term(), term()}, outcome() | {:continuation, map()}}
           | {:continuation, map()}
@@ -128,6 +128,10 @@ defmodule ExAgent.Eval.Online do
   `ExAgent.Session.chat/4`. For a turn the host commits separately, use
   `{:session, reply, outcome}` with the turn acknowledgement and run outcome
   or `{:continuation, reference}`. The worker checks exact C7 references.
+
+  To recover a queued cancellation after a Server restart, offer
+  `{:server, reply}` with the `{:ok, receipt}` from `Server.receipt/3`.
+  The receipt must confirm `:cancelled_before_start` in the queue's scope.
 
   Returns `{:ok, :enqueued | :not_sampled | :duplicate}` or `{:error, reason}`.
   `:full` means this sample was shed. `:unconfirmed_terminal` means the input

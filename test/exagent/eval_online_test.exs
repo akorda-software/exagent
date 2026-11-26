@@ -730,6 +730,70 @@ defmodule ExAgent.EvalOnlineTest do
     refute_received {:exagent_event, %Event{type: :run_started, run_id: ^queued}}
   end
 
+  test "grades a queued cancellation by its recovered C7 receipt", %{scope: scope} do
+    owner = self()
+
+    gate = fn ->
+      send(owner, {:worker, self()})
+
+      receive do
+        :release -> "first reply"
+      end
+    end
+
+    opts = [
+      agent: ExAgent.new(model: %Test{script: [gate]}),
+      namespace: scope,
+      agent_id: "queued",
+      pubsub: :local,
+      store: :ets,
+      continuation: continuation()
+    ]
+
+    :ok = PubSub.subscribe({PubSub.Local, []}, Event.agent_topic("queued", scope))
+    {:ok, server} = Server.start_link(opts)
+    assert {:ok, %{run_id: first}} = Server.send_message(server, "first")
+    await_message({:worker, worker})
+    key = Server.new_admission_key()
+
+    assert {:ok, %{run_id: run}} =
+             admitted = Server.send_message(server, "cancel", idempotency_key: key)
+
+    assert :ok = Server.abort_run(server, run)
+
+    assert_received {:exagent_event,
+                     %Event{type: :server_request_cancelled, run_id: ^run} = event}
+
+    send(worker, :release)
+    await_message({:exagent_event, %Event{type: :run_finished, run_id: ^first}})
+    :ok = GenServer.stop(server)
+    restored = start_supervised!({Server, opts})
+
+    assert {:ok, %{status: :cancelled_before_start} = receipt} =
+             recovered = Server.receipt(restored, key)
+
+    {_, queue} =
+      queue(
+        scope,
+        Eval.evaluator("queued_cancel", &(&1.result.status == :cancelled_before_start))
+      )
+
+    assert {:error, :unconfirmed_terminal} = Online.offer(queue, {:server, admitted})
+
+    assert {:error, :unconfirmed_terminal} =
+             Online.offer(queue, {:server, put_in(event.payload.persistence.revision, nil)})
+
+    assert {:error, :unconfirmed_terminal} =
+             Online.offer(queue, {:server, {:ok, put_in(receipt.persistence.revision, nil)}})
+
+    assert {:error, :scope_mismatch} =
+             Online.offer(queue, {:server, {:ok, %{receipt | namespace: "other"}}})
+
+    assert {:ok, :enqueued} = Online.offer(queue, {:server, recovered})
+    await_message({:result, %{run_id: ^run, run_status: "cancelled_before_start", label: "pass"}})
+    assert {:ok, :duplicate} = Online.offer(queue, {:server, Event.strip_content(event)})
+  end
+
   test "grades a confirmed paused cancellation from the Server event", %{scope: scope} do
     server =
       start_supervised!(

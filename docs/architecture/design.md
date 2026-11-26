@@ -1334,15 +1334,18 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   - `Maintenance` es un hijo opcional (`ttl_ms`, `interval_ms`) que poda el ETS del bridge.
 
 **Invariantes y guards.**
-- Un recibo reconoce la admisión de un run. La cola es volátil. Tras un
-  reinicio, el recibo C7 puede seguir disponible y requerir conciliación.
+- Un recibo reconoce la admisión de un run o acredita su cancelación en cola.
+  La cola es volátil. Tras un reinicio, un recibo C7 todavía admitido puede
+  requerir conciliación.
 - Ante un exit, Server y Session devuelven una tupla, nunca el exit de OTP. El exit llevaba el prompt, las deps o el modelo al llamante y daba una señal falsa cuando el turno ya se había completado.
 - No hay replay: restaurar recupera datos confirmados y nunca repite tools, cola ni callbacks. `checkpoint/2` reintenta solo el guardado. Un efecto externo no se deshace.
 - Un éxito con Store sigue a un checkpoint confirmado. Si el guardado falla, el estado nuevo se queda en memoria y las mutaciones se bloquean; no se vuelve a ejecutar la función de cambio.
-- `abort_run/2` compara el `run_id` dentro del mismo callback del GenServer.
-  Si está en cola, libera su cargo en bytes y emite `:server_request_cancelled` con
-  `:cancelled_before_start`. El recibo sigue confirmando la admisión. Si el
-  arranque ya ganó, el comando sigue apuntando al mismo run.
+- `abort_run/3` compara el `run_id` dentro del callback del GenServer.
+  Si el turno sigue en cola y su clave está vigente, confirma el recibo
+  por CAS antes de liberar sus bytes y emitir `:server_request_cancelled`
+  con `:cancelled_before_start`. Si la escritura queda incierta, coteja el
+  recibo y retiene el turno fuera del despacho. El drenaje puede avanzar
+  otros turnos. Si el arranque ya ganó, el comando apunta al mismo run.
 - Al confirmar el abort de un C7 pausado, Server publica el evento raíz
   `:server_request_cancelled` con los IDs del run y de la petición original.
   Comparte el evento con PubSub y el búfer por demanda antes de drenar la
@@ -1412,6 +1415,13 @@ cola relee la valla cada `idle_timeout`; sin temporizador la lee al admitir un
 turno, de modo que nunca acepta un turno que no podrá arrancar. En modo
 snapshot, ETS y Postgres comprueban la revisión al guardar tanto Server como
 Session.
+
+La admisión C7 tiene una fila acotada por conversación. Un CAS serializado
+con las altas por `turn_admission/4` compara clave, caducidad, huella
+y los IDs reservados para cancelar un turno aún en cola. El terminal
+conserva el vencimiento original y tiene revisión propia. El diario de
+admisión lee v1 y usa v2 al escribir ese terminal. PostgreSQL emplea
+`FOR UPDATE` sobre la fila y ETS serializa con su propietario.
 
 **Responsabilidad.** Persistir snapshots de conversación (Server/Session) y, de forma
 opcional, un registro atómico por ejecución que permite pausar ante una aprobación humana,
@@ -2107,8 +2117,9 @@ unscored, disagreements, method}}` o `{:error, {:unknown_evaluator, _} | {:unkno
 *Evaluación muestreada.* `Eval.Online` recibe un terminal confirmado del host.
 Run, Server y `Session.chat/4` ofrecen el resultado nativo. El host de un
 turno gestionado por separado aporta su acuse. Server marca una cancelación
-de cola con `:cancelled_before_start`. Eval requiere su ID reservado y la
-persistencia confirmada. Un run activo requiere el parcial cancelado o
+de cola con `:cancelled_before_start`. Eval acepta su evento o el recibo
+recuperado por clave. Ambos requieren ámbito, run y revisión confirmada.
+Un run activo requiere el parcial cancelado o
 el registro C7 confirmado. El worker coteja las referencias C7 por ID, run
 y revisión y exige un cierre sin efectos abiertos. El descriptor de origen
 autoriza el namespace C7. Los eventos terminales de Server usan el ámbito
@@ -2561,6 +2572,25 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-26 — Cancelación recuperable de un turno en cola (ola 21)
+
+- **Problema.** C7 podía publicar una cancelación en cola confirmada con
+  revisión nula. Al reabrir el Server, caducaba el cursor y el recibo
+  seguía admitido.
+- **Decisión.** Confirmar por CAS el terminal del recibo antes de retirar
+  el turno. Cotejar una escritura incierta con la identidad que reservó
+  el run. Mantener el turno fuera del despacho hasta resolverla.
+- **Alternativas.** Guardar el terminal en el diario C7 alteraría el registro
+  del turno activo. Una lectura de admisión puede adelantarse a un commit
+  tardío. El recibo y el bloqueo de despacho preservan ambas garantías.
+- **Impacto y migración.** `receipt/3` y los reintentos por clave devuelven
+  `:cancelled_before_start` durante la caducidad original. Se lee v1 y se
+  escribe v2 al cancelar. LiveView y Eval Online consumen el recibo.
+  [Migración](../guides/migration.md#recover-a-queued-cancellation-by-its-admission-key)
+- **Evidencia.** ETS y PostgreSQL privado cubren la reapertura, el cursor
+  caducado, el diario intacto y ambos órdenes de cancelar y arrancar.
+  Una escritura tardía comprueba la retención fuera del despacho.
 
 ### 2026-11-26 — Esperas de activación acotadas (ola 21)
 

@@ -18,6 +18,28 @@ defmodule ExAgent.ServerAdmissionTest do
     end
   end
 
+  defmodule LostCancellationAck do
+    def capabilities({{mod, config}, _, _}), do: mod.capabilities(config)
+    def load_record({{mod, config}, _, _}, key), do: mod.load_record(config, key)
+    def scan_records({{mod, config}, _, _}, ns, query), do: mod.scan_records(config, ns, query)
+
+    def transition({{mod, config}, _, _}, key, expected, cmd),
+      do: mod.transition(config, key, expected, cmd)
+
+    def turn_admission({{mod, config}, _, :committed}, scope, key, {:cancel, _, _} = action) do
+      {:ok, _} = mod.turn_admission(config, scope, key, action)
+      exit(:lost_reply)
+    end
+
+    def turn_admission({_table, test, :delayed}, scope, key, {:cancel, _, _} = action) do
+      send(test, {:delayed_cancellation, scope, key, action})
+      exit(:lost_reply)
+    end
+
+    def turn_admission({{mod, config}, _, _}, scope, key, action),
+      do: mod.turn_admission(config, scope, key, action)
+  end
+
   defp opts(owner) do
     gate = fn ->
       send(owner, {:effect, self()})
@@ -239,6 +261,48 @@ defmodule ExAgent.ServerAdmissionTest do
 
     assert {{:error, :idempotency_expired}, ^next} =
              Admission.apply_action(next, stored, :lookup, 8)
+  end
+
+  test "legacy admission journals compare the exact turn and retain its cancellation to expiry" do
+    key = {10, String.duplicate("a", 64)}
+    row = %{"fingerprint" => String.duplicate("b", 64), "request_id" => "r", "run_id" => "run"}
+
+    legacy = %{
+      "version" => 1,
+      "floor" => 1,
+      "entries" => %{elem(key, 1) => Map.put(row, "expires", 10)}
+    }
+
+    assert {:ok, ^legacy} = Admission.decode(Admission.encode(legacy, "scope"), "scope")
+    wrong = {:cancel, %{row | "run_id" => "different"}, :cancelled}
+
+    assert {{:error, :idempotency_conflict}, ^legacy} =
+             Admission.apply_action(legacy, key, wrong, 2)
+
+    assert {{:ok, {:existing, cancelled}}, %{"version" => 2} = next} =
+             Admission.apply_action(legacy, key, {:cancel, row, :cancelled}, 2)
+
+    assert %{"expires" => 10, "cancellation" => %{"reason" => "cancelled", "revision" => 2}} =
+             cancelled
+
+    assert {:ok, ^next} = Admission.decode(Admission.encode(next, "scope"), "scope")
+
+    assert {:error, :invalid_record} =
+             Admission.decode(Admission.encode(%{next | "version" => 1}, "scope"), "scope")
+
+    assert {{:ok, {:existing, ^cancelled}}, ^next} =
+             Admission.apply_action(next, key, {:cancel, row, :superseded}, 9)
+
+    assert {{:ok, {:existing, ^cancelled}}, ^next} =
+             Admission.apply_action(next, key, {:claim, row, 1}, 9)
+
+    assert {{:error, :idempotency_expired}, expired} =
+             Admission.apply_action(next, key, :lookup, 10)
+
+    assert expired["entries"] == %{}
+
+    assert {{:error, :idempotency_expired}, ^expired} =
+             Admission.apply_action(expired, key, {:claim, row, 1}, 9)
   end
 
   test "a key beyond the admission horizon does not occupy a receipt slot" do
@@ -528,8 +592,10 @@ defmodule ExAgent.ServerAdmissionTest do
     assert {:ok, %{status: :running, pending: 1, pending_bytes: ^kept_bytes}} =
              Server.health(server)
 
-    assert {:ok, ^receipt} = Server.receipt(server, key)
-    assert submit.() == {:ok, receipt}
+    assert {:ok, %{status: :cancelled_before_start, run_id: ^cancelled} = terminal} =
+             Server.receipt(server, key)
+
+    assert submit.() == {:ok, terminal}
     assert {:error, :run_not_active} = Server.abort_run(server, cancelled)
 
     assert {:ok, _} = Server.send_message(server, prompt)
@@ -573,6 +639,43 @@ defmodule ExAgent.ServerAdmissionTest do
                    2_000
 
     assert {:ok, %{status: :idle, pending: 0, pending_bytes: 0}} = Server.health(server)
+  end
+
+  test "an admitted read cannot release a queued turn after a potentially late cancellation CAS" do
+    store = {LostCancellationAck, {{Store.ETS, Store.ETS}, self(), :delayed}}
+    opts = opts(self()) ++ [continuation: config(:ephemeral), store: store]
+    server = start_supervised!({Server, opts})
+    subscribe(opts)
+    assert {:ok, _} = Server.send_message(server, "hold")
+    assert_receive {:effect, first}, 2_000
+    key = Server.new_admission_key()
+
+    assert {:ok, %{run_id: run} = admitted} =
+             Server.send_message(server, "cancel", idempotency_key: key)
+
+    assert {:ok, %{run_id: kept}} = Server.send_message(server, "keep")
+
+    assert {:error, :result_unconfirmed} = Server.abort_run(server, run)
+    assert_receive {:delayed_cancellation, scope, stored_key, command}
+    assert {:ok, ^admitted} = Server.receipt(server, key)
+    assert {:ok, %{pending: 2}} = Server.health(server)
+    refute_received {:exagent_event, %Event{type: :server_request_cancelled, run_id: ^run}}
+
+    send(first, :release)
+    assert_receive {:effect, _}, 2_000
+    assert_receive {:exagent_event, %Event{type: :run_started, run_id: ^kept}}, 2_000
+    assert {:ok, %{pending: 1, pending_bytes: bytes}} = Server.health(server)
+    assert bytes > 0
+    refute_received {:exagent_event, %Event{type: :run_started, run_id: ^run}}
+    refute_received {:exagent_event, %Event{type: :server_request_cancelled, run_id: ^run}}
+
+    assert {:ok, {:existing, _}} = Store.ETS.turn_admission(Store.ETS, scope, stored_key, command)
+    assert :ok = Server.abort_run(server, run)
+    assert_cancelled_event(run)
+    assert {:error, :run_not_active} = Server.abort_run(server, run)
+    assert {:ok, %{pending: 0, pending_bytes: 0}} = Server.health(server)
+    refute_received {:exagent_event, %Event{type: :run_started, run_id: ^run}}
+    refute_received {:exagent_event, %Event{type: :server_request_cancelled, run_id: ^run}}
   end
 
   test "a misplaced journal fails closed and differently scoped keys are independent" do
@@ -639,8 +742,14 @@ defmodule ExAgent.ServerAdmissionTest do
                queued = Server.send_message(active, "queued", idempotency_key: queued_key)
 
       assert Server.send_message(active, "queued", idempotency_key: queued_key) == queued
-      GenServer.stop(a)
-      GenServer.stop(b)
+      # An abrupt owner loss leaves queued admissions unresolved.
+      for pid <- [a, b] do
+        Process.unlink(pid)
+        monitor = Process.monitor(pid)
+        Process.exit(pid, :kill)
+        assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
+      end
+
       {:ok, restored} = Server.start_link(opts)
       assert Server.receipt(restored, key) == ack
       assert submit.(restored) == ack
@@ -652,6 +761,152 @@ defmodule ExAgent.ServerAdmissionTest do
       refute_received {:effect, _}
       GenServer.stop(restored)
     end
+
+    if mode == :durable, do: @tag(:postgres)
+
+    test "#{mode} Store recovers a queued cancellation with an expired cursor and an unchanged run journal" do
+      opts = opts(self()) ++ [continuation: config(@mode), store: @store]
+      subscribe(opts)
+      {:ok, server} = Server.start_link(opts)
+      assert {:ok, %{run_id: first_run}} = Server.send_message(server, "hold")
+      assert_receive {:effect, first}, 2_000
+      key = Server.new_admission_key()
+      submit = &Server.steer(&1, "cancel", idempotency_key: key)
+      assert {:ok, %{run_id: run, request_id: request}} = submit.(server)
+      assert {:ok, %{event_cursor: cursor}} = Server.history_page(server)
+      scoped = Store.scoped(@store, opts[:namespace])
+      assert {:ok, before} = Store.load_record(scoped, :agent, opts[:agent_id])
+
+      assert :ok = Server.abort_run(server, run)
+      persistence = assert_cancelled_event(run)
+      assert {:ok, ^before} = Store.load_record(scoped, :agent, opts[:agent_id])
+      assert {:ok, %{pending: 0, pending_bytes: 0}} = Server.health(server)
+      send(first, :release)
+      assert_receive {:exagent_event, %Event{type: :run_finished, run_id: ^first_run}}, 2_000
+      :ok = GenServer.stop(server)
+      {:ok, restored} = Server.start_link(opts)
+
+      assert {:error, {:cursor_expired, _}} = Server.events_since(restored, cursor)
+      assert {:ok, %{items: ["hold", "done"]}} = Server.history_page(restored, projection: :chat)
+      assert {:ok, %{run_id: ^first_run, status: :completed}} = Server.continuation(restored)
+
+      assert {:ok,
+              %{
+                run_id: ^run,
+                request_id: ^request,
+                status: :cancelled_before_start,
+                persistence: ^persistence
+              }} = terminal = Server.receipt(restored, key)
+
+      assert submit.(restored) == terminal
+
+      assert {:error, :idempotency_conflict} =
+               Server.steer(restored, "different", idempotency_key: key)
+
+      assert {:error, :run_not_active} = Server.abort_run(restored, run)
+      refute_received {:exagent_event, %Event{type: :run_started, run_id: ^run}}
+      refute_received {:exagent_event, %Event{type: :server_request_cancelled, run_id: ^run}}
+      refute_received {:effect, _}
+      :ok = GenServer.stop(restored)
+    end
+
+    if mode == :durable, do: @tag(:postgres)
+
+    test "#{mode} Store keeps an admitted receipt when dequeue wins the targeted abort race" do
+      opts = opts(self()) ++ [continuation: config(@mode), store: @store]
+      subscribe(opts)
+      server = start_supervised!({Server, opts})
+      assert {:ok, _} = Server.send_message(server, "hold")
+      assert_receive {:effect, first}, 2_000
+      key = Server.new_admission_key()
+
+      assert {:ok, %{run_id: run} = admitted} =
+               Server.send_message(server, "start", idempotency_key: key)
+
+      send(first, :release)
+      assert_receive {:effect, _}, 2_000
+      assert_receive {:exagent_event, %Event{type: :run_started, run_id: ^run}}, 2_000
+
+      assert :ok = Server.abort_run(server, run)
+      assert {:ok, ^admitted} = Server.receipt(server, key)
+      assert {:ok, %{run_id: ^run}} = Server.continuation(server)
+
+      refute_received {:exagent_event,
+                       %Event{
+                         type: :server_request_cancelled,
+                         run_id: ^run,
+                         payload: %{status: :cancelled_before_start}
+                       }}
+    end
+
+    if mode == :durable, do: @tag(:postgres)
+
+    test "#{mode} Store recovers a committed cancellation with a lost acknowledgement before removal" do
+      store = if @store == :ets, do: {Store.ETS, Store.ETS}, else: @store
+      adapter = {LostCancellationAck, {store, self(), :committed}}
+      opts = opts(self()) ++ [continuation: config(@mode), store: adapter]
+      server = start_supervised!({Server, opts})
+      subscribe(opts)
+      assert {:ok, _} = Server.send_message(server, "hold")
+      assert_receive {:effect, _}, 2_000
+      key = Server.new_admission_key()
+      assert {:ok, %{run_id: run}} = Server.send_message(server, "cancel", idempotency_key: key)
+
+      assert :ok = Server.abort_run(server, run)
+      persistence = assert_cancelled_event(run)
+
+      assert {:ok, %{run_id: ^run, status: :cancelled_before_start, persistence: ^persistence}} =
+               Server.receipt(server, key)
+
+      assert {:ok, %{pending: 0, pending_bytes: 0}} = Server.health(server)
+      refute_received {:exagent_event, %Event{type: :run_started, run_id: ^run}}
+    end
+
+    if mode == :durable, do: @tag(:postgres)
+
+    test "#{mode} Store retains the cancellation of keyed work during an orderly stop" do
+      opts = opts(self()) ++ [continuation: config(@mode), store: @store]
+      subscribe(opts)
+      {:ok, server} = Server.start_link(opts)
+      assert {:ok, _} = Server.send_message(server, "hold")
+      assert_receive {:effect, _}, 2_000
+      key = Server.new_admission_key()
+      assert {:ok, %{run_id: run}} = Server.send_message(server, "cancel", idempotency_key: key)
+
+      assert :ok = GenServer.stop(server)
+      persistence = assert_cancelled_event(run)
+      restored = start_supervised!({Server, opts})
+
+      assert {:ok,
+              %{
+                run_id: ^run,
+                status: :cancelled_before_start,
+                reason: :stopped,
+                persistence: ^persistence
+              }} = Server.receipt(restored, key)
+
+      refute_received {:exagent_event, %Event{type: :run_started, run_id: ^run}}
+    end
+  end
+
+  defp subscribe(opts),
+    do:
+      :ok =
+        PubSub.subscribe({PubSub.Local, []}, Event.agent_topic(opts[:agent_id], opts[:namespace]))
+
+  defp assert_cancelled_event(run) do
+    assert_receive {:exagent_event,
+                    %Event{
+                      type: :server_request_cancelled,
+                      run_id: ^run,
+                      root_run_id: ^run,
+                      payload: %{status: :cancelled_before_start, persistence: persistence}
+                    }},
+                   2_000
+
+    assert %{status: :confirmed, mode: :atomic, revision: revision} = persistence
+    assert is_integer(revision) and revision > 0
+    persistence
   end
 
   @tag :postgres

@@ -139,6 +139,9 @@ defmodule ExAgent.Store do
 
   # Apply against the Store clock. Commit journal changes atomically with the
   # outcome, including the expiry watermark and pruning on :idempotency_expired.
+  # A cancel compares the original admission identity and returns the retained
+  # terminal row. Use Admission.apply_action/4 to arbitrate under the same lock
+  # as claims.
   @doc false
   @callback turn_admission(term(), {String.t(), String.t()}, {integer(), binary()}, term()) ::
               {:ok, {:new | :existing, map()}} | {:error, term()}

@@ -1675,15 +1675,43 @@ request went.
 ExAgent 3.0 uses ReqLLM 1.31. Check estimated budgets against provider charges:
 a reported USD charge, including zero, takes precedence over the catalogue estimate.
 
+### Recover a queued cancellation by its admission key
+
+Keep the original key when you need to recover a queued turn after losing its
+event cursor. The same key can return either `:admitted` or
+`:cancelled_before_start` from `Server.receipt/3` and from a same-input retry.
+Both shapes carry the reserved run and request IDs. A cancelled receipt also
+carries the namespace, reason and confirmed receipt revision.
+
+For C7, the Server commits the cancellation against the live admission row
+before releasing the queue slot. With ETS or PostgreSQL, the receipt survives
+Server replacement until its original expiry. The next owner can read it
+even if the run has no continuation record. An ambiguous response to
+`Server.abort_run/3` can return `{:error, :result_unconfirmed}`. Read the
+receipt or retry the abort with the same run ID. The owner holds that turn
+from dispatch while it resolves the cancellation.
+
+The admission journal writes v2 on the first confirmed cancellation. It
+continues to read v1 journals as admitted receipts. PostgreSQL uses the
+existing admission row and schema. Upgrade readers before relying on v2
+writes in a shared Store. A custom Store using `turn_admission/4` must
+handle the cancellation with the same atomicity as a claim. The bundled
+admission reducer handles both actions under the journal lock.
+
+The generated LiveView shows the terminal when it recovers a saved key.
+For online grading, pass `{:server, reply}` with the reply from
+`Server.receipt/3` to `Eval.Online.offer/3`. The queue's scope must match
+the receipt namespace.
+
 ### Cancel turns by receipt and bound cold activation
 
 Keep the `run_id` returned by `Server.send_message/3` and `Server.steer/3`.
 Pass it to `Server.abort_run/3` to cancel that turn by identity. The command
 now covers queued and paused C7 turns as well as active turns. Handle
 `:server_request_cancelled` with status `:cancelled_before_start` for a queued
-discard. The admission key still identifies its original receipt, so issuing
-another turn requires a fresh key. After `:continuation_abort_conflict`,
-inspect the current C7 revision.
+discard. The admission key identifies the retained receipt. Issue another
+turn with a fresh key. After `:continuation_abort_conflict`, inspect the
+current C7 revision. [Recover the terminal by key](#recover-a-queued-cancellation-by-its-admission-key)
 
 Handle `:server_request_cancelled` for paused and resumed C7 turns. Match the
 original run and request IDs and read `payload.status`. Use `:cancelled`
@@ -1697,7 +1725,7 @@ start as soon as cancellation and any required reconciliation are confirmed.
 When `Server.supply_result/4` settles a cancelled turn, a second event with
 `:cancelled` carries the reconciliation revision. Remove automatic
 `reset/2` calls after cancelling a paused or resumed turn to preserve earlier
-history. Existing Stores use the same schemas and record formats.
+history. The C7 continuation record keeps its existing schema.
 
 `Conversations` defaults to 16 distinct cold keys per manager and node
 (`max_activations:`) and 128 waiting callers per key

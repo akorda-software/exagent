@@ -1636,10 +1636,13 @@ defmodule ExAgent.ContinuationServerTest do
 
       key = Server.new_admission_key()
       submit = fn pid -> Server.send_message(pid, "queued", idempotency_key: key) end
-      assert {:ok, %{run_id: queued}} = receipt = submit.(current)
+      assert {:ok, %{run_id: queued}} = submit.(current)
       assert :ok = Server.abort_run(current, queued)
       assert {:ok, %{status: :paused, pending: 0, pending_bytes: 0}} = Server.health(current)
-      assert Server.receipt(current, key) == receipt
+
+      assert {:ok, %{run_id: ^queued, status: :cancelled_before_start}} =
+               receipt =
+               Server.receipt(current, key)
 
       assert :ok = Server.attach(current, self(), delivery: :demand)
       assert_received {:exagent_events_ready, ^current, notice}

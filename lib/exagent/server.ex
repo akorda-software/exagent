@@ -144,6 +144,7 @@ defmodule ExAgent.Server do
               event_waiters: MapSet.new(),
               event_readers: %{},
               pending: :queue.new(),
+              pending_cancellations: MapSet.new(),
               max_pending: 8,
               max_admission_receipts: Admission.default_limit(),
               admissions: Admission.blank(),
@@ -300,8 +301,25 @@ defmodule ExAgent.Server do
 
   @typedoc "Immutable UTC expiry in milliseconds (0..9223372036854775807) and a UTF-8 client ID of 1..512 bytes."
   @type admission_key :: {non_neg_integer(), String.t()}
-  @typedoc "Admission of a turn with its reserved run and request IDs."
-  @type admission_receipt :: %{run_id: String.t(), request_id: String.t(), status: :admitted}
+  @typedoc "Confirmed cancellation of a keyed queued turn within its receipt window."
+  @type cancelled_admission_receipt :: %{
+          run_id: String.t(),
+          request_id: String.t(),
+          namespace: String.t() | nil,
+          status: :cancelled_before_start,
+          reason: :cancelled | :stopped | :superseded,
+          persistence: %{
+            mode: :disabled | :atomic,
+            status: :confirmed,
+            revision: pos_integer(),
+            error: nil
+          }
+        }
+
+  @typedoc "Admission of a turn or its confirmed cancellation before start."
+  @type admission_receipt ::
+          %{run_id: String.t(), request_id: String.t(), status: :admitted}
+          | cancelled_admission_receipt()
 
   @doc """
   Mint a key before sending a logical turn. Call `new_admission_key()` for the
@@ -315,8 +333,10 @@ defmodule ExAgent.Server do
   def new_admission_key(ttl_ms \\ 900_000), do: Admission.new_key(ttl_ms)
 
   @doc """
-  Read the admission intent within this conversation. A receipt confirms the run ID
-  reserved for execution. The run may still be queued or require reconciliation.
+  Read the admission receipt within this conversation. Status `:admitted`
+  confirms the reserved run ID. That run may still be queued or require
+  reconciliation. Status `:cancelled_before_start` confirms the queued turn's
+  outcome and carries its receipt revision.
   Before returning `{:error, :idempotency_expired}`, admission records the clock
   watermark and prunes expired receipts. Reconcile the original turn before
   submitting it with a new key.
@@ -447,7 +467,13 @@ defmodule ExAgent.Server do
 
   Removing a queued turn releases its bytes and emits
   `:server_request_cancelled` with status `:cancelled_before_start`.
-  A keyed admission receipt still acknowledges the original admission.
+  For a live admission key, the Server first confirms the outcome in the
+  receipt. In C7 the event acknowledges that receipt's atomic revision.
+  An ambiguous Store acknowledgement can return `:result_unconfirmed`. The
+  owner keeps the turn fenced from dispatch and checks the receipt. Retry
+  this call with the same run ID, or read the receipt with the original key.
+  After the key expires, the live owner can still cancel the queued turn
+  with process-local evidence.
 
   A paused C7 turn uses the Server's observed record lifetime and revision.
   A resumed C7 turn keeps its run ID and uses the observed revision or the
@@ -1136,7 +1162,7 @@ defmodule ExAgent.Server do
   def handle_call({:receipt, key}, _from, state) do
     case Admission.lookup(state, key) do
       {{:ok, {:existing, row}}, state} ->
-        {:reply, {:ok, Admission.receipt(row)}, state}
+        {:reply, {:ok, Admission.receipt(state, row)}, state}
 
       {{:error, :not_found}, %{continuation_config: nil} = state} ->
         {:reply, {:error, :receipt_not_durable}, state}
@@ -1156,7 +1182,7 @@ defmodule ExAgent.Server do
 
       case Admission.lookup(state, opts[:idempotency_key]) do
         {{:ok, {:existing, %{"fingerprint" => ^digest} = row}}, state} ->
-          {:reply, {:ok, Admission.receipt(row)}, state}
+          {:reply, {:ok, Admission.receipt(state, row)}, state}
 
         {{:ok, {:existing, _}}, state} ->
           {:reply, {:error, :idempotency_conflict}, state}
@@ -1375,7 +1401,8 @@ defmodule ExAgent.Server do
 
   def handle_call({:abort_run, id}, _from, state) when is_binary(id) do
     case cancel_queued(state, id) do
-      {:ok, state} -> {:reply, :ok, state}
+      {:ok, state} -> {:reply, :ok, drain(state)}
+      {:error, reason, state} -> {:reply, {:error, reason}, state}
       :not_found -> abort_paused(state, id)
     end
   end
@@ -2053,12 +2080,12 @@ defmodule ExAgent.Server do
   defp reserve_turn(state, opts, dispatch) do
     if opts[:admission_intent] do
       case Admission.claim(state, opts) do
-        {{:ok, {:new, row}}, state} -> dispatch.(state, Admission.receipt(row))
-        {{:ok, {:existing, row}}, state} -> {:reply, {:ok, Admission.receipt(row)}, state}
+        {{:ok, {:new, row}}, state} -> dispatch.(state, Admission.receipt(state, row))
+        {{:ok, {:existing, row}}, state} -> {:reply, {:ok, Admission.receipt(state, row)}, state}
         {error, state} -> {:reply, error, state}
       end
     else
-      dispatch.(state, Admission.receipt(generate_id("run_"), request_id(opts)))
+      dispatch.(state, Admission.admitted(generate_id("run_"), request_id(opts)))
     end
   end
 
@@ -2086,14 +2113,16 @@ defmodule ExAgent.Server do
 
   defp cancel_queued(state, run_id) do
     case Enum.split_while(:queue.to_list(state.pending), fn {_, _, id} -> id != run_id end) do
-      {before, [{_, bytes, _} = entry | rest]} ->
-        state = %{
-          state
-          | pending: :queue.from_list(before ++ rest),
-            pending_bytes: state.pending_bytes - bytes
-        }
+      {before, [entry | rest]} ->
+        case resolve_queued_cancellation(state, entry, :cancelled) do
+          {:ok, payload, state} ->
+            state = %{state | pending: :queue.from_list(before ++ rest)}
+            {:ok, finish_queued_cancellation(state, entry, payload)}
 
-        {:ok, broadcast_queued_cancellation(state, entry, queued_cancellation(state, :cancelled))}
+          {:error, reason, state} ->
+            pending = MapSet.put(state.pending_cancellations, run_id)
+            {:error, reason, %{state | pending_cancellations: pending}}
+        end
 
       {_, []} ->
         :not_found
@@ -2101,23 +2130,53 @@ defmodule ExAgent.Server do
   end
 
   defp cancel_queue(state, reason) do
-    payload = queued_cancellation(state, reason)
+    state =
+      Enum.reduce(:queue.to_list(state.pending), state, fn {_, _, run_id} = entry, state ->
+        reason =
+          if MapSet.member?(state.pending_cancellations, run_id), do: :cancelled, else: reason
 
-    Enum.reduce(
-      :queue.to_list(state.pending),
-      %{state | pending: :queue.new(), pending_bytes: 0},
-      &broadcast_queued_cancellation(&2, &1, payload)
-    )
+        case resolve_queued_cancellation(state, entry, reason) do
+          {:ok, payload, state} -> finish_queued_cancellation(state, entry, payload)
+          {:error, _reason, state} -> state
+        end
+      end)
+
+    %{state | pending: :queue.new(), pending_bytes: 0, pending_cancellations: MapSet.new()}
   end
 
-  defp queued_cancellation(state, reason) do
+  defp resolve_queued_cancellation(state, {{_, opts}, _, _}, reason) do
+    volatile = %{mode: :disabled, status: :confirmed, revision: 0, error: nil}
+
+    case opts[:idempotency_key] && Admission.cancel(state, opts, reason) do
+      {{:ok, {:existing, row}}, state} ->
+        receipt = Admission.receipt(state, row)
+        {:ok, queued_cancellation(receipt.reason, receipt.persistence), state}
+
+      {{:error, :idempotency_expired}, state} ->
+        {:ok, queued_cancellation(reason, volatile), state}
+
+      {{:error, reason}, state} ->
+        {:error, reason, state}
+
+      nil ->
+        {:ok, queued_cancellation(reason, volatile), state}
+    end
+  end
+
+  defp queued_cancellation(reason, persistence) do
     Map.merge(Event.error_payload(reason), %{
       status: :cancelled_before_start,
-      persistence: persistence(state)
+      persistence: persistence
     })
   end
 
-  defp broadcast_queued_cancellation(state, {{_, opts}, _, run_id}, payload) do
+  defp finish_queued_cancellation(state, {{_, opts}, bytes, run_id}, payload) do
+    state = %{
+      state
+      | pending_bytes: state.pending_bytes - bytes,
+        pending_cancellations: MapSet.delete(state.pending_cancellations, run_id)
+    }
+
     request = %{run_id: run_id, request_id: opts[:request_id]}
     broadcast(state, :server_request_cancelled, request, payload)
   end
@@ -2363,19 +2422,35 @@ defmodule ExAgent.Server do
 
   defp drain(%{current: current} = state) when not is_nil(current), do: state
 
-  defp drain(state) do
-    case :queue.out(state.pending) do
-      {:empty, _} ->
-        %{state | status: :idle}
+  defp drain(state), do: drain_queue(state, state.pending, :queue.new())
 
-      {{:value, {{prompt, opts}, bytes, run_id}}, rest} ->
-        start_run(
-          %{state | pending: rest, pending_bytes: state.pending_bytes - bytes},
-          prompt,
-          opts,
-          :event,
-          {:admitted, run_id}
-        )
+  defp drain_queue(state, pending, deferred) do
+    case :queue.out(pending) do
+      {:empty, _} ->
+        %{state | status: :idle, pending: deferred}
+
+      {{:value, {{prompt, opts}, bytes, run_id} = entry}, rest} ->
+        if MapSet.member?(state.pending_cancellations, run_id) do
+          case resolve_queued_cancellation(state, entry, :cancelled) do
+            {:ok, payload, state} ->
+              state |> finish_queued_cancellation(entry, payload) |> drain_queue(rest, deferred)
+
+            {:error, _reason, state} ->
+              drain_queue(state, rest, :queue.in(entry, deferred))
+          end
+        else
+          start_run(
+            %{
+              state
+              | pending: :queue.join(deferred, rest),
+                pending_bytes: state.pending_bytes - bytes
+            },
+            prompt,
+            opts,
+            :event,
+            {:admitted, run_id}
+          )
+        end
     end
   end
 

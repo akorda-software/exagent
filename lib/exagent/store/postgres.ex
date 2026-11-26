@@ -551,7 +551,7 @@ defmodule ExAgent.Store.Postgres do
     do: update_admission(repo, table, physical, key, action, 0)
 
   defp update_admission(repo, table, "admission:" <> scope = physical, key, action, observed_at) do
-    # A new receipt or a higher expiry floor must survive the reply.
+    # A new receipt, cancellation or higher expiry floor must survive the reply.
     if repo.in_transaction?() do
       {:error, {:unsupported, :transactional_delivery}}
     else

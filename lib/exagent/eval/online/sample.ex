@@ -12,9 +12,18 @@ defmodule ExAgent.Eval.Online.Sample do
   @tool_limit 64
   @fields ~w(input output expected transcript)
 
+  defguardp confirmed_cancellation?(mode, revision)
+            when is_integer(revision) and
+                   ((mode == :atomic and revision > 0) or
+                      (mode in [:disabled, :snapshot] and revision >= 0))
+
   def terminal({:run, outcome}, _queue), do: from_result(outcome, "run")
 
   def terminal({:server, %Event{} = event}, queue), do: from_event(event, queue.scope)
+
+  def terminal({:server, {:ok, %{status: :cancelled_before_start} = receipt}}, queue),
+    do: from_admission(receipt, queue.scope)
+
   def terminal({:server, outcome}, _queue), do: from_result(outcome, "server")
 
   def terminal({:session, outcome}, _queue), do: from_result(outcome, "session")
@@ -52,6 +61,22 @@ defmodule ExAgent.Eval.Online.Sample do
 
   defp from_result(_, _), do: {:error, :unconfirmed_terminal}
 
+  defp from_admission(%{namespace: namespace}, scope) when namespace != scope,
+    do: {:error, :scope_mismatch}
+
+  defp from_admission(
+         %{
+           namespace: scope,
+           run_id: id,
+           persistence: %{status: :confirmed, mode: mode, revision: rev}
+         },
+         scope
+       )
+       when mode in [:atomic, :disabled] and is_integer(rev) and rev > 0,
+       do: known(id, "cancelled_before_start", "server")
+
+  defp from_admission(_, _), do: {:error, :unconfirmed_terminal}
+
   defp from_event(%Event{namespace: namespace}, scope) when namespace != scope,
     do: {:error, :scope_mismatch}
 
@@ -72,7 +97,7 @@ defmodule ExAgent.Eval.Online.Sample do
 
       {:server_request_cancelled, %{status: :confirmed, mode: mode} = persistence} ->
         case {value(payload, :status), value(payload, :partial), persistence[:revision]} do
-          {:cancelled_before_start, nil, _} when mode in [:disabled, :snapshot, :atomic] ->
+          {:cancelled_before_start, nil, revision} when confirmed_cancellation?(mode, revision) ->
             known(id, "cancelled_before_start", "server")
 
           {:cancelled, nil, revision}

@@ -306,9 +306,10 @@ defmodule ChatHostWeb.ChatLive.Show do
   defp rebuild_from_history(socket, events) do
     with {:ok, socket} <- read_history(socket, :latest) do
       socket =
-        if admission_terminal?(socket, events),
-          do: track_delivery(socket, nil),
-          else: reconcile_admission(socket)
+        case admission_terminal(socket, events) do
+          nil -> reconcile_admission(socket)
+          status -> socket |> track_delivery(nil) |> show_admission(status)
+        end
 
       {:ok, socket}
     end
@@ -356,7 +357,7 @@ defmodule ChatHostWeb.ChatLive.Show do
        )
        when is_pid(pid) and is_binary(emitter) and is_binary(id) do
     case admission_evidence(socket) do
-      :ok -> track_delivery(socket, nil)
+      {:ok, status} -> socket |> track_delivery(nil) |> show_admission(status)
       {:error, _} -> socket
     end
   end
@@ -365,13 +366,13 @@ defmodule ChatHostWeb.ChatLive.Show do
 
   defp admission_evidence(%{assigns: %{server: pid, admission_key: key}} = socket) do
     case Server.receipt(pid, key) do
-      {:ok, _} ->
-        :ok
+      {:ok, %{status: status}} ->
+        {:ok, status}
 
       {:error, :idempotency_expired} = expired ->
         with {:ok, %{items: events}} <- Server.events_since(pid, nil),
-             true <- admission_terminal?(socket, events) do
-          :ok
+             status when not is_nil(status) <- admission_terminal(socket, events) do
+          {:ok, status}
         else
           _ -> expired
         end
@@ -381,12 +382,12 @@ defmodule ChatHostWeb.ChatLive.Show do
     end
   end
 
-  defp admission_terminal?(
+  defp admission_terminal(
          %{assigns: %{key: {namespace, agent_id}, emitter: emitter, uncertain_id: id}},
          events
        )
        when is_binary(emitter) and is_binary(id) do
-    Enum.any?(events, fn
+    Enum.find_value(events, fn
       %Event{
         emitter_id: ^emitter,
         namespace: ^namespace,
@@ -394,15 +395,34 @@ defmodule ChatHostWeb.ChatLive.Show do
         request_id: ^id,
         type: type
       } = event
-      when root_event?(event) ->
-        type in @terminal_events
+      when root_event?(event) and type in @terminal_events ->
+        case {type, event.payload} do
+          {:server_request_cancelled,
+           %{
+             status: :cancelled_before_start,
+             persistence: %{status: :confirmed, revision: revision}
+           }}
+          when is_integer(revision) ->
+            :cancelled_before_start
+
+          {:server_request_cancelled, %{status: :cancelled_before_start}} ->
+            nil
+
+          _ ->
+            :admitted
+        end
 
       _ ->
-        false
+        nil
     end)
   end
 
-  defp admission_terminal?(_, _), do: false
+  defp admission_terminal(_, _), do: nil
+
+  defp show_admission(socket, :cancelled_before_start),
+    do: put_flash(socket, :info, "Message cancelled before it started.")
+
+  defp show_admission(socket, :admitted), do: socket
 
   @impl true
   def handle_event("older", _, %{assigns: %{before: nil}} = socket), do: {:noreply, socket}
@@ -473,8 +493,8 @@ defmodule ChatHostWeb.ChatLive.Show do
 
   def handle_event("check-admission", _, socket) do
     case admission_evidence(socket) do
-      :ok ->
-        {:noreply, socket |> track_delivery(nil) |> history(:latest)}
+      {:ok, status} ->
+        {:noreply, socket |> track_delivery(nil) |> show_admission(status) |> history(:latest)}
 
       {:error, :idempotency_expired} ->
         {:noreply,
@@ -502,15 +522,15 @@ defmodule ChatHostWeb.ChatLive.Show do
   end
 
   defp send_prompt(socket, key, id, text) do
-    socket = clear_flash(socket, :error)
+    socket = socket |> clear_flash(:error) |> clear_flash(:info)
 
     case Conversations.call(
            Agents.Conversations,
            socket.assigns.key,
            &Server.send_message(&1, text, stream_text: true, request_id: id, idempotency_key: key)
          ) do
-      {:ok, %{status: :admitted}} ->
-        settle_admission(socket, key)
+      {:ok, %{status: status}} ->
+        socket |> settle_admission(key) |> show_admission(status)
 
       {:error, reason} when reason in [{:delivery_unconfirmed, id}, :result_unconfirmed] ->
         track_delivery(socket, key)
@@ -551,6 +571,7 @@ defmodule ChatHostWeb.ChatLive.Show do
     <main>
       <h1>Chat</h1>
       <p :if={Phoenix.Flash.get(@flash, :error)} id="admission-error" role="alert">{Phoenix.Flash.get(@flash, :error)}</p>
+      <p :if={Phoenix.Flash.get(@flash, :info)} id="admission-status" role="status">{Phoenix.Flash.get(@flash, :info)}</p>
       <button :if={@before} id="older" phx-click="older">Load earlier messages</button>
       <div id="messages" phx-update="stream"><p :for={{id, row} <- @streams.messages} id={id} data-kind={row.kind}><strong :if={row.kind == :activity}>Activity · </strong>{row.text}</p></div>
       <p :if={@guarded? and @busy?} id="progress" role="status">Working…</p>

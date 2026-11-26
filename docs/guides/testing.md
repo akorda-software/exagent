@@ -867,7 +867,7 @@ Use the acknowledgement from the layer that owns the outcome.
 | Layer | Offer |
 |---|---|
 | Run | `{:run, terminal}` after `ExAgent.run/3`. Convert a stream's `{:result, result}` to `{:ok, result}`. |
-| Server | `{:server, terminal}` after a confirmed chat reply, or `{:server, event}` from a scoped terminal event with confirmed persistence. |
+| Server | `{:server, reply}` after a confirmed chat reply or a `Server.receipt/3` lookup of `:cancelled_before_start`. You can also offer `{:server, event}` with confirmed persistence. |
 | Session | `{:session, reply}` with the native result of `Session.chat/4`. Use `{:session, reply, terminal}` when `Session.take_turn/4` separately confirms the host's turn. For `Session.complete_turn/5`, use `{:continuation, reference}` as the terminal. |
 | C7 | Set `store: scoped_store` on the queue and pass `{:continuation, reference}`. The worker reads the exact ID, run and revision and requires a terminal with settled effects. |
 
@@ -877,7 +877,10 @@ authorized source partition. A namespace supplied on the receipt and any
 tool Events must match the Store's namespace. The host binds native replies
 and unscoped telemetry to the authorized origin.
 A confirmed queued cancellation with a reserved run ID has status
-`:cancelled_before_start`. For a paused C7 turn, offer its
+`:cancelled_before_start`. The receipt from a scoped C7 Server carries
+its own confirmed atomic revision. Offer the lookup reply after reconnecting
+with the original key. The queue deduplicates the receipt and event by run ID.
+For a paused C7 turn, offer its
 `:server_request_cancelled` event with `payload.status: :cancelled` and a
 confirmed atomic revision. For an active run, offer the matching
 cancelled partial with confirmed persistence or a settled C7 record.

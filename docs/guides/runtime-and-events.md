@@ -438,10 +438,11 @@ case Conversations.call(manager, conversation, submit) do
 end
 ```
 
-`send_message/3` and `steer/3` always acknowledge admission with
-`{:ok, %{status: :admitted, run_id: run, request_id: request}}`.
-Add `idempotency_key:` to make that receipt recoverable. Follow the run ID in
-events or in the C7 execution. Queue and cancellation events carry the reserved
+`send_message/3` and `steer/3` return `{:ok, %{status: :admitted, run_id: run,
+request_id: request}}` for a fresh admission. Add `idempotency_key:` to make
+that receipt recoverable. A same-key retry also returns a retained
+`:cancelled_before_start` receipt. Follow the run ID in events or in the C7
+execution. Queue and cancellation events carry the reserved
 ID in `run_id` and `root_run_id`, including cancellation before dispatch.
 The fingerprint covers the admission mode, exact supplied prompt and explicit
 run options in key order. Timeout, tracing, observability, request ID and the
@@ -479,7 +480,7 @@ Use `Server.receipt/2` to look up the key without resending the input.
 The expiry for a new receipt can be at most 4,381,367,295 milliseconds ahead of
 the admission clock. C7 uses the Store clock. A later expiry returns
 `{:error, :idempotency_expiry_out_of_range}`. Existing receipts keep their
-recorded expiry. Successful new admissions and explicit expiry responses
+recorded expiry. Successful new admissions, queued cancellations and expiry responses
 atomically advance the clock watermark and reclaim expired entries. The
 watermark also applies if the clock moves backwards.
 
@@ -491,7 +492,8 @@ execute the turn again. Reconcile any unconfirmed turn before resubmitting.
 With C7, ETS or PostgreSQL claims the scoped intent before queueing or starting
 the worker. Only the fresh claimant may dispatch that run ID. Loss of the owner
 after this commit can leave an admitted turn with no C7 execution, including
-queued turns. Restart and receipt lookup never execute that intent. Check
+queued turns whose cancellation was never confirmed. Restart and receipt
+lookup never execute that intent. Check
 the C7 run, events or external evidence to reconcile execution. ETS requires
 its table owner to survive. PostgreSQL uses one bounded `admission:` row in the
 existing snapshots table per conversation. Keep it through the retry window,
@@ -506,9 +508,10 @@ This confirms admission of the notice independently of the job's execution.
 
 A terminal event's `payload.persistence` and the `:persistence` field of a successful health read share one shape,
 `%{mode: mode, status: status, revision: revision, error: error}`. `mode` is
-`:disabled` without a Store, `:snapshot` with one and `:atomic` with
-continuations. `status` is `:confirmed` or `:unconfirmed`; `revision` belongs
-to the state held in memory, and `error` describes a failed save as
+`:disabled` for process-local evidence, `:snapshot` for a snapshot and
+`:atomic` for a Store transition. `status` is `:confirmed` or `:unconfirmed`.
+`revision` identifies the confirmation source. For a keyed cancellation
+before start, it is the admission receipt revision. `error` describes a failed save as
 `%{type: :checkpoint, operation: operation, reason: reason, revision: revision}`.
 The payload reports the end of that attempt. By the time you read
 `Server.health/1`, the next queued request may already be running.
@@ -1058,11 +1061,22 @@ paused continuation reference.
 ExAgent.Server.abort_run(server, receipt.run_id)
 ```
 
-If the turn is queued, cancellation releases its bytes and emits
+If the turn is queued with a live key, the owner first records the
+cancellation by CAS on the admission receipt. It then releases the queued
+bytes and emits
 `:server_request_cancelled` with `payload.status: :cancelled_before_start`.
-The event carries the reserved run and request IDs. A retry with the same
-admission key still returns the original receipt. If the turn starts first,
-the command cancels the active turn with that ID.
+The event and receipt carry the reserved run and request IDs and the
+same confirmed receipt revision. C7 receipts survive owner replacement
+until the original key expires. `Server.receipt/3` and same-key retries
+return the terminal, even after the event cursor expires. An orderly
+Server stop also records cancellations of queued turns with live keys.
+Without a live key, the queued cancellation is process-local.
+
+After `{:error, :result_unconfirmed}`, read `Server.receipt/3` with the
+original key or retry the same abort. The target stays fenced from
+dispatch if the Store still shows `:admitted`. The owner retries
+resolution when draining the queue. If dispatch had already won the
+race, the abort targets the active turn with that ID.
 
 If a C7 turn is paused, the Store compares the run ID, record lifetime and
 journal revision observed by the Server. A competing write returns
