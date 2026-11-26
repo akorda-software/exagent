@@ -561,7 +561,7 @@ defmodule ExAgent.EvalOnlineTest do
     assert {:ok, %{run_id: queued}} =
              Server.send_message(server, "queued", idempotency_key: Server.new_admission_key())
 
-    assert {:ok, _} = Server.send_message(server, "unkeyed")
+    assert {:ok, %{run_id: unkeyed_run}} = Server.send_message(server, "unkeyed")
     :ok = GenServer.stop(server)
 
     assert_receive {:exagent_event,
@@ -577,10 +577,16 @@ defmodule ExAgent.EvalOnlineTest do
                       }
                     } = cancelled}
 
+    # An unkeyed admission also reserves its run, so its confirmed
+    # cancellation before start is a gradable terminal too.
     assert_receive {:exagent_event,
-                    %Event{type: :server_request_cancelled, run_id: nil} = unkeyed}
+                    %Event{
+                      type: :server_request_cancelled,
+                      run_id: ^unkeyed_run,
+                      payload: %{status: :cancelled_before_start}
+                    } = unkeyed}
 
-    for event <- [stopped, unkeyed, put_in(cancelled.payload.persistence.status, :unconfirmed)] do
+    for event <- [stopped, put_in(cancelled.payload.persistence.status, :unconfirmed)] do
       assert {:error, :unconfirmed_terminal} = Online.offer(queue, {:server, event})
     end
 
@@ -591,6 +597,11 @@ defmodule ExAgent.EvalOnlineTest do
 
     assert_receive {:result,
                     %{run_id: ^queued, run_status: "cancelled_before_start", label: "pass"}}
+
+    assert {:ok, :enqueued} = Online.offer(queue, {:server, Event.strip_content(unkeyed)})
+
+    assert_receive {:result,
+                    %{run_id: ^unkeyed_run, run_status: "cancelled_before_start", label: "pass"}}
 
     refute_received {:exagent_event, %Event{type: :run_started, run_id: ^queued}}
   end
