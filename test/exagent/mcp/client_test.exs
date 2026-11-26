@@ -607,8 +607,13 @@ defmodule ExAgent.MCP.ClientTest do
         terminal.(winner)
         terminal.(:response)
         terminal.(:timeout)
-        expected = if winner == :response, do: {:ok, [], nil, nil}, else: {:error, :timeout}
-        assert_receive {^tag, ^expected}, 1_000
+
+        if winner == :response do
+          assert_receive {^tag, {:ok, [], nil, nil, %{client: ^client}}}, 1_000
+        else
+          assert_receive {^tag, {:error, :timeout}}, 1_000
+        end
+
         assert_clean(client, [entry])
         refute_receive {^tag, _duplicate_reply}, 0
       end
@@ -1363,6 +1368,63 @@ defmodule ExAgent.MCP.ClientTest do
       })
 
       assert {:ok, ~s({"count":2})} = Task.await(task)
+    end
+
+    test "discovered object results take precedence and are checked before returning to the caller" do
+      {client, ref} = controlled_client(image_tools: ["lookup"])
+
+      schema = %{
+        "type" => "object",
+        "properties" => %{"count" => %{"type" => "integer"}},
+        "required" => ["count"],
+        "additionalProperties" => false
+      }
+
+      {listing, ^ref, id, _} = pending_request(client)
+      send_resp(ref, client, id, %{"tools" => [%{"name" => "lookup", "outputSchema" => schema}]})
+
+      assert {:ok, [%Tool{result_schema: ^schema, result_mode: :json} = tool]} =
+               Task.await(listing)
+
+      refute Map.has_key?(Tool.definition(tool), :result_schema)
+
+      text = [%{"type" => "text", "text" => "different text and private fallback"}]
+      success = %{"content" => text, "structuredContent" => %{"count" => 2}}
+      notice = ExAgent.Tool.Result.schema_error()
+
+      generated = Task.async(fn -> tool.call.(%{}) end)
+      assert_receive {:outbound, ^client, ^ref, %{"id" => id, "method" => "tools/call"}}, 1_000
+      send_resp(ref, client, id, success)
+      assert {:ok, %{"count" => 2}} = Task.await(generated)
+
+      for {result, expected} <- [
+            {success, {:ok, %{"count" => 2}}},
+            {%{"content" => text}, {:tool_error, notice}},
+            {%{success | "structuredContent" => [2]}, {:tool_error, notice}},
+            {%{success | "structuredContent" => %{"count" => "private value"}},
+             {:tool_error, notice}},
+            {Map.put(success, "isError", true), {:tool_error, hd(text)["text"]}},
+            {%{success | "content" => nil}, {:error, {:result_unconfirmed, :invalid_tool_result}}}
+          ] do
+        {task, ^ref, id, entry} = pending_request(client, {:call, "lookup"})
+        send_resp(ref, client, id, result)
+        assert Task.await(task) == expected
+        assert_clean(client, [entry])
+      end
+    end
+
+    test "discovery rejects an invalid advertised object schema before any tool call" do
+      {client, ref} = controlled_client()
+
+      for schema <- [false, %{"type" => "array"}, %{"type" => "object", "required" => "x"}] do
+        {listing, ^ref, id, _} = pending_request(client)
+
+        send_resp(ref, client, id, %{"tools" => [%{"name" => "lookup", "outputSchema" => schema}]})
+
+        assert {:error, :invalid_tools} = Task.await(listing)
+      end
+
+      refute_received {:outbound, ^client, ^ref, %{"method" => "tools/call"}}
     end
 
     test "a tools/call with isError becomes a tool error" do

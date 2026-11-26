@@ -11,6 +11,19 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- MCP discovery imports object `outputSchema` declarations. A successful
+  result returns the validated map. Invalid structured data in a complete,
+  correlated result yields a confirmed `:tool_error`. Lost acknowledgements
+  remain uncertain. New C7 bindings include the schema. Earlier MCP bindings
+  retain their text or image projection.
+  [Migration](guides/migration.md#consume-mcp-structured-results)
+
+- `Tool.new/1` accepts only public fields. Use the MCP, Sandbox and
+  delegation constructors for adapter bindings. HexDocs and usage rules
+  follow the public routes for demand delivery, handoff, Sandbox, online
+  evaluation and PostgreSQL segments.
+  [Migration](guides/migration.md#tools-and-runtime-inspection)
+
 - Root agent continuations, Server and durable Jobs can resume a
   model-directed handoff. A Frame 3 transition binds the catalog,
   destination, authorized arguments and settled batch. Changing the

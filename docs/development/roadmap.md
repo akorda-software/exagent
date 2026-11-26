@@ -34,6 +34,12 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   ámbito. Server, Session y Jobs validan el descriptor en su configuración.
   Las pruebas de Store cubren cursores y SQL privado. Las pruebas de Jobs
   comprueban el diagnóstico en lecturas y tools de operación.
+- **Resultado estructurado MCP y descubrimiento público (ola 14, puntos 4 y 12).**
+  El cliente importa el esquema de objeto y valida el mapa correlacionado.
+  Las regresiones offline cubren ambos transportes, los acuses y las
+  huellas C7 anteriores con esquema ausente o nulo. ExDoc y las reglas de
+  uso enlazan las APIs públicas.
+  [Migración](../guides/migration.md#consume-mcp-structured-results)
 
 - **Cuarto ensayo de adopción (ola 13).** El Store identifica un descriptor
   inline ante un cuerpo segmentado. El procedimiento comprueba escritura

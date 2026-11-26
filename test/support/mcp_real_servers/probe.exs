@@ -59,7 +59,7 @@ defmodule ExAgent.MCPRealServers.Probe do
     {:ok, weather} =
       Client.call_tool(client, "get-structured-content", %{"location" => "Chicago"})
 
-    assert %{"temperature" => _, "conditions" => _} = Jason.decode!(weather)
+    assert %{"temperature" => _, "conditions" => _} = weather
 
     # A non-text block becomes a notice, never inlined base64.
     {:ok, image} = Client.call_tool(client, "get-tiny-image", %{})

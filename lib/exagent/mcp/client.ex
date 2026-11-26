@@ -69,7 +69,7 @@ defmodule ExAgent.MCP.Client do
   use GenServer
 
   alias ExAgent.{ServerCall, Tool}
-  alias ExAgent.MCP.{Modern, Protocol, Routing}
+  alias ExAgent.MCP.{Binding, Modern, Protocol, Routing}
   alias ExAgent.MCP.StreamableHTTP, as: HTTP
   alias ExAgent.MCP.StreamableHTTP.Message, as: HTTPMessage
   import ExAgent.CallTimeout, only: [is_finite_timeout: 1]
@@ -103,6 +103,7 @@ defmodule ExAgent.MCP.Client do
             controls: %{},
             execution_binding: :unbound,
             image_tools: MapSet.new(),
+            result_validators: %{},
             # Negotiated MCP revision once initialize or discovery succeeds.
             protocol_version: nil,
             closing: false
@@ -350,8 +351,12 @@ defmodule ExAgent.MCP.Client do
 
   @doc """
   List the server's tools as `ExAgent.Tool`s. Each tool's `call` forwards a
-  `tools/call` to the server and returns text or the opted-in image result. A JSON-RPC error
-  returns `{:error, {:jsonrpc_error, code}}` from the generated callback,
+  `tools/call` to the server. A declared object `outputSchema` becomes
+  `Tool.result_schema`. A successful call returns its validated
+  `structuredContent` map. Other tools return text or the opted-in image
+  result. Discovery rejects an invalid object schema with `{:error, :invalid_tools}`.
+
+  A JSON-RPC error returns `{:error, {:jsonrpc_error, code}}` from the generated callback,
   except ExAgent's unconfirmed-effect code `-32004`, which returns
   `{:unknown, :result_unconfirmed}`. Discovery returns `{:error, :unavailable}`
   if its client process cannot be reached or exits without replying.
@@ -369,9 +374,27 @@ defmodule ExAgent.MCP.Client do
   """
   @spec tools(GenServer.server()) :: {:ok, [ExAgent.Tool.t()]} | {:error, term()}
   def tools(client) do
-    with {:ok, entries} <- tool_catalogue(client) do
+    with {:ok, entries, discovery} <- tool_catalogue(client) do
+      remember_result_validators(entries, discovery)
       {:ok, for({_, %Tool{} = tool, _} <- entries, do: tool)}
     end
+  end
+
+  defp remember_result_validators(_, %{modern?: true}), do: :ok
+
+  defp remember_result_validators(entries, discovery) do
+    validators =
+      for {name, %Tool{prepared_result_validator: {_, validator}}, _} <- entries,
+          into: %{},
+          do: {name, validator}
+
+    # The catalogue was read already. A later transport loss must not replace
+    # that confirmed response with the outcome of this local update.
+    ServerCall.read(
+      discovery.client,
+      {:remember_result_validators, discovery.generation, validators},
+      :infinity
+    )
   end
 
   defp tool_catalogue(client), do: tool_pages(client, nil, [], MapSet.new(), MapSet.new())
@@ -380,29 +403,31 @@ defmodule ExAgent.MCP.Client do
 
   defp tool_pages(client, cursor, acc, names, cursors) do
     case ServerCall.read(client, {:tools, cursor}, :infinity) do
-      {:ok, tools, next, limit} ->
-        page_names = Enum.map(tools, &elem(&1, 0))
-        names_after = MapSet.union(names, MapSet.new(page_names))
-        acc = [tools | acc]
+      {:ok, specs, next, limit, discovery} ->
+        with {:ok, tools} <- map_tools(specs, discovery) do
+          page_names = Enum.map(tools, &elem(&1, 0))
+          names_after = MapSet.union(names, MapSet.new(page_names))
+          acc = [tools | acc]
 
-        cond do
-          MapSet.size(names_after) != MapSet.size(names) + length(page_names) ->
-            {:error, :invalid_tools}
+          cond do
+            MapSet.size(names_after) != MapSet.size(names) + length(page_names) ->
+              {:error, :invalid_tools}
 
-          limit != nil and MapSet.size(names_after) > limit ->
-            {:error, :discovery_limit}
+            limit != nil and MapSet.size(names_after) > limit ->
+              {:error, :discovery_limit}
 
-          next == nil ->
-            {:ok, acc |> Enum.reverse() |> Enum.concat()}
+            next == nil ->
+              {:ok, acc |> Enum.reverse() |> Enum.concat(), discovery}
 
-          MapSet.member?(cursors, next) ->
-            {:error, :invalid_tools}
+            MapSet.member?(cursors, next) ->
+              {:error, :invalid_tools}
 
-          MapSet.size(cursors) + 2 > @max_tool_pages ->
-            {:error, :discovery_limit}
+            MapSet.size(cursors) + 2 > @max_tool_pages ->
+              {:error, :discovery_limit}
 
-          true ->
-            tool_pages(client, next, acc, names_after, MapSet.put(cursors, next))
+            true ->
+              tool_pages(client, next, acc, names_after, MapSet.put(cursors, next))
+          end
         end
 
       {:error, _} = error ->
@@ -411,10 +436,14 @@ defmodule ExAgent.MCP.Client do
   end
 
   @doc """
-  Call a tool on the server by name. Returns `{:ok, text}` (the concatenated
-  content text), `{:tool_error, text}` when the server reports `isError: true`,
-  or `{:error, reason}`. Used by the generated `ExAgent.Tool`s, which pass
-  `{:tool_error, text}` to the model as a `:tool_error` result.
+  Call a tool on the server by name. A known object result schema makes a
+  successful reply `{:ok, map}`. On stdio and sessionful HTTP, call `tools/1`
+  to load the result schemas for direct calls. Name-only calls without a known
+  schema return their text or opted-in image projection.
+  A reply with `isError: true` returns `{:tool_error, text}`. A complete,
+  correlated success with missing or invalid structured data returns
+  `{:tool_error, notice}`. The notice omits the rejected data and validation
+  diagnostics.
 
   A missing client returns `{:error, :unavailable}`. If the client exits after
   dispatch without replying, the result is `{:error, :result_unconfirmed}`.
@@ -433,20 +462,23 @@ defmodule ExAgent.MCP.Client do
   reports an uncertain effect. A generated tool returns `{:unknown, :result_unconfirmed}`.
   A host tool forwarding the direct error also records an unknown outcome.
 
-  With a name listed in `:image_tools`, an image reply returns
+  With a name listed in `:image_tools` and no known result schema, an image reply returns
   `{:content, parts}` using the shapes in `ExAgent.Tool.Content`.
   With the HTTP `2026-07-28` profile, direct calls read the catalogue first
-  to obtain any declared parameter headers. Generated tools use the routing
-  declarations from their own discovery result.
+  to obtain any declared parameter headers and result schema. Generated tools
+  use the declarations from their own discovery result.
   """
   @spec call_tool(GenServer.server(), String.t(), map()) ::
-          {:ok, String.t()} | {:content, [map()]} | {:tool_error, String.t()} | {:error, term()}
+          {:ok, String.t() | map()}
+          | {:content, [map()]}
+          | {:tool_error, String.t()}
+          | {:error, term()}
   def call_tool(client, name, arguments) do
-    case ServerCall.call(client, {:call_tool, name, arguments}, :infinity, :result_unconfirmed) do
+    case request_tool(client, {:call_tool, name, arguments}) do
       {:discover_routing, owner} ->
-        with {:ok, tools} <- tool_catalogue(owner),
-             {:ok, routing} <- find_routing(tools, name) do
-          call_routed_tool(owner, name, arguments, routing)
+        with {:ok, tools, _} <- tool_catalogue(owner),
+             {:ok, routing, validator} <- call_contract(tools, name) do
+          request_tool(owner, {:call_known_tool, name, arguments, routing, validator})
         end
 
       reply ->
@@ -454,21 +486,23 @@ defmodule ExAgent.MCP.Client do
     end
   end
 
-  defp find_routing(tools, name) do
+  defp call_contract(tools, name) do
     case List.keyfind(tools, name, 0) do
-      {^name, nil, :invalid} -> {:error, :invalid_request}
-      {^name, _, routing} -> {:ok, routing}
-      nil -> {:ok, %{}}
+      {^name, nil, :invalid} ->
+        {:error, :invalid_request}
+
+      {^name, %Tool{prepared_result_validator: prepared}, routing} ->
+        {:ok, routing, prepared && elem(prepared, 1)}
+
+      nil ->
+        {:ok, %{}, nil}
     end
   end
 
-  defp call_routed_tool(client, name, args, routing) do
-    ServerCall.call(
-      client,
-      {:call_routed_tool, name, args, routing},
-      :infinity,
-      :result_unconfirmed
-    )
+  defp request_tool(client, request) do
+    client
+    |> ServerCall.call(request, :infinity, :result_unconfirmed)
+    |> Protocol.validate_tool_result()
   end
 
   @doc """
@@ -765,6 +799,16 @@ defmodule ExAgent.MCP.Client do
     end
   end
 
+  def handle_call(
+        {:remember_result_validators, generation, validators},
+        _from,
+        %{ready: true, generation: generation} = state
+      ) do
+    {:reply, :ok, %{state | result_validators: validators}}
+  end
+
+  def handle_call({:remember_result_validators, _, _}, _from, state), do: {:reply, :ok, state}
+
   def handle_call({:call_tool, name, arguments}, from, %{http: http, ready: true} = state)
       when not is_nil(http) do
     cond do
@@ -775,38 +819,47 @@ defmodule ExAgent.MCP.Client do
         {:reply, {:discover_routing, self()}, state}
 
       true ->
-        {:noreply,
-         http_request(state, "tools/call", %{"name" => name, "arguments" => arguments}, from)}
+        call_http(state, from, name, arguments, %{}, state.result_validators[name])
     end
   end
 
   def handle_call({:call_tool, name, arguments}, from, %__MODULE__{ready: true} = state) do
-    params = %{"name" => name, "arguments" => arguments || %{}}
-    {:noreply, async_request(state, "tools/call", params, from)}
+    call_stdio(state, from, name, arguments, state.result_validators[name])
   end
 
   def handle_call(
-        {:call_routed_tool, name, arguments, routing},
+        {:call_known_tool, name, arguments, routing, validator},
         from,
         %{ready: true, http: http} = state
       )
       when not is_nil(http) do
     if http_tool_args?(name, arguments) do
-      {:noreply,
-       http_request(
-         state,
-         "tools/call",
-         %{"name" => name, "arguments" => arguments},
-         from,
-         routing
-       )}
+      call_http(state, from, name, arguments, routing, validator)
     else
       {:reply, {:error, :invalid_request}, state}
     end
   end
 
+  def handle_call(
+        {:call_known_tool, name, arguments, _routing, validator},
+        from,
+        %{ready: true, http: nil} = state
+      ) do
+    call_stdio(state, from, name, arguments, validator)
+  end
+
   def handle_call(_call, _from, %__MODULE__{ready: false} = state),
     do: {:reply, {:error, :not_ready}, state}
+
+  defp call_stdio(state, from, name, arguments, validator) do
+    params = %{"name" => name, "arguments" => arguments || %{}}
+    {:noreply, stdio_request(state, "tools/call", params, from, validator)}
+  end
+
+  defp call_http(state, from, name, arguments, routing, validator) do
+    params = %{"name" => name, "arguments" => arguments}
+    {:noreply, http_request(state, "tools/call", params, from, routing, validator)}
+  end
 
   defp http_tool_args?(name, args), do: is_binary(name) and name != "" and is_non_struct_map(args)
 
@@ -959,7 +1012,7 @@ defmodule ExAgent.MCP.Client do
       else: stdio_request(state, method, params, from)
   end
 
-  defp stdio_request(state, method, params, from) do
+  defp stdio_request(state, method, params, from, validator \\ nil) do
     if map_size(state.pending) >= state.max_pending do
       GenServer.reply(from, {:error, :busy})
       state
@@ -973,7 +1026,8 @@ defmodule ExAgent.MCP.Client do
         method: method,
         monitor: monitor,
         timer: timer,
-        image?: image_request?(state, method, params)
+        image?: image_request?(state, method, params),
+        result_validator: validator
       }
 
       state = %{
@@ -1095,7 +1149,7 @@ defmodule ExAgent.MCP.Client do
         Process.demonitor(monitor, [:flush])
 
         unless reply == :no_reply do
-          GenServer.reply(from, map_reply(method, reply, state, request.image?))
+          GenServer.reply(from, map_reply(method, reply, state, request))
         end
 
         state = %{state | pending: pending, monitors: Map.delete(state.monitors, monitor)}
@@ -1119,14 +1173,14 @@ defmodule ExAgent.MCP.Client do
 
   defp image_request?(_, _, _), do: false
 
-  defp map_reply(method, reply, state, image?) do
+  defp map_reply(method, reply, state, request) do
     case method do
       "tools/list" ->
         map_tools_reply(reply, state)
 
       "tools/call" ->
         reply
-        |> tools_call_reply(image?, state.protocol_version == Modern.version())
+        |> tools_call_reply(request, state.protocol_version == Modern.version())
         |> unconfirmed_result(state)
 
       _ ->
@@ -1146,7 +1200,17 @@ defmodule ExAgent.MCP.Client do
       next when is_nil(next) or is_binary(next) ->
         # The caller bounds the whole catalogue across pages.
         page = if is_binary(next), do: {self(), state.generation, next}
-        {:ok, map_tools(tools, state), page, state.http && state.http.max_tools}
+
+        discovery = %{
+          client: self(),
+          generation: state.generation,
+          binding: state.execution_binding,
+          image_tools: state.image_tools,
+          modern?: state.protocol_version == Modern.version()
+        }
+
+        {:ok, ExAgent.Retention.detach_slices(tools), page, state.http && state.http.max_tools,
+         discovery}
 
       _ ->
         {:error, :invalid_tools}
@@ -1160,8 +1224,8 @@ defmodule ExAgent.MCP.Client do
 
   defp map_tools_reply({:error, _} = e, _state), do: e
 
-  defp tools_call_reply({:ok, result}, image?, modern?),
-    do: Protocol.project_tool_result(result, image?, modern?)
+  defp tools_call_reply({:ok, result}, request, modern?),
+    do: Protocol.project_tool_result(result, request.image?, modern?, request.result_validator)
 
   defp tools_call_reply({:error, _} = e, _, _), do: e
 
@@ -1183,42 +1247,76 @@ defmodule ExAgent.MCP.Client do
 
   defp transport_receipt(reply), do: reply
 
-  defp map_tools(tools, state) do
-    client = self()
-    modern? = state.protocol_version == Modern.version()
-
-    Enum.map(tools, fn %{"name" => name} = spec ->
-      case if(modern?, do: Routing.declarations(spec["inputSchema"]), else: {:ok, nil}) do
-        {:ok, routing} ->
-          tool =
-            Protocol.to_tool(
-              spec,
-              &call_discovered_tool(client, &1, &2, routing),
-              state.execution_binding
-            )
-
-          tool =
-            if MapSet.member?(state.image_tools, name),
-              do: %{tool | result_mode: :multimodal},
-              else: tool
-
-          {name, tool, routing}
-
-        {:error, _} ->
-          {name, nil, :invalid}
+  defp map_tools(specs, discovery) do
+    Enum.reduce_while(specs, {:ok, []}, fn %{"name" => name} = spec, {:ok, acc} ->
+      case discovered_tool(spec, discovery) do
+        {:ok, tool, routing} -> {:cont, {:ok, [{name, tool, routing} | acc]}}
+        {:error, :invalid_tools} = error -> {:halt, error}
       end
     end)
+    |> case do
+      {:ok, entries} -> {:ok, Enum.reverse(entries)}
+      error -> error
+    end
+  rescue
+    _ -> {:error, :invalid_tools}
   end
 
-  defp call_discovered_tool(client, name, args, routing) do
+  defp discovered_tool(%{"name" => name} = spec, discovery) do
+    case if(discovery.modern?, do: Routing.declarations(spec["inputSchema"]), else: {:ok, %{}}) do
+      {:ok, routing} ->
+        with {:ok, validator} <- result_validator(spec, discovery.modern?) do
+          image? = MapSet.member?(discovery.image_tools, name)
+          tool = build_tool(spec, discovery, routing, validator, image?)
+          {:ok, tool, routing}
+        end
+
+      {:error, _} ->
+        {:ok, nil, :invalid}
+    end
+  end
+
+  defp result_validator(%{"outputSchema" => %{"type" => "object"} = schema}, _) do
+    case Tool.Validator.prepare(schema) do
+      {:ok, validator} -> {:ok, validator}
+      {:error, _} -> {:error, :invalid_tools}
+    end
+  end
+
+  # July accepts other schema roots on the wire. Only the object contract is
+  # imported in this client.
+  defp result_validator(%{"outputSchema" => schema}, true) when is_map(schema), do: {:ok, nil}
+  defp result_validator(%{"outputSchema" => _}, _), do: {:error, :invalid_tools}
+  defp result_validator(_, _), do: {:ok, nil}
+
+  defp build_tool(spec, discovery, routing, validator, image?) do
+    client = discovery.client
+    legacy_spec = Map.delete(spec, "outputSchema")
+    legacy_call = &call_discovered_tool(client, &1, &2, routing, nil)
+
+    legacy = Protocol.to_tool(legacy_spec, legacy_call, discovery.binding)
+    legacy = if image?, do: %{legacy | result_mode: :multimodal}, else: legacy
+
+    if validator do
+      call = &call_discovered_tool(client, &1, &2, routing, validator)
+      tool = Protocol.to_tool(spec, call, discovery.binding)
+      schema = tool.result_schema
+
+      %{
+        tool
+        | execution_binding: Binding.with_output_schema(tool.execution_binding, schema),
+          prepared_result_validator: {schema, validator},
+          mcp_legacy_result: {schema, tool.call, legacy.call, legacy.result_mode}
+      }
+    else
+      legacy
+    end
+  end
+
+  defp call_discovered_tool(client, name, args, routing, validator) do
     uncertain_code = Protocol.unconfirmed_effect_code()
 
-    reply =
-      if routing,
-        do: call_routed_tool(client, name, args, routing),
-        else: call_tool(client, name, args)
-
-    case reply do
+    case request_tool(client, {:call_known_tool, name, args, routing, validator}) do
       {:error, {:jsonrpc_error, ^uncertain_code}} -> {:unknown, :result_unconfirmed}
       {:error, {:result_unconfirmed, cause}} -> {:unknown, cause}
       {:error, :result_unconfirmed} -> {:unknown, :result_unconfirmed}
@@ -1227,12 +1325,14 @@ defmodule ExAgent.MCP.Client do
   end
 
   defp fail_all(state, reason) do
-    Enum.reduce(Map.keys(state.pending), %{state | ready: false, buffer: ""}, fn id, state ->
+    state = %{state | ready: false, buffer: "", result_validators: %{}}
+
+    Enum.reduce(Map.keys(state.pending), state, fn id, state ->
       finish_pending(state, id, {:error, {:result_unconfirmed, reason}})
     end)
   end
 
-  defp http_request(state, method, params, from, routing \\ %{}) do
+  defp http_request(state, method, params, from, routing \\ %{}, validator \\ nil) do
     if map_size(state.pending) >= state.max_pending do
       GenServer.reply(from, {:error, :busy})
       state
@@ -1259,6 +1359,7 @@ defmodule ExAgent.MCP.Client do
         from: from,
         method: method,
         image?: image_request?(state, method, params),
+        result_validator: validator,
         timer: timer,
         monitor: monitor,
         worker: worker,

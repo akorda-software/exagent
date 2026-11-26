@@ -22,11 +22,12 @@ agent = ExAgent.new(model: model, tools: tools)
 Configure Finch's application-owned HTTP1-only pools and the ordinary transport
 limits as before. Run/pause/get/decide/resume use the existing Continuation API and
 host definition/policy/model refs and codecs. A committed approval is checked
-against the currently reconstructed tools before new model/tool IO. Changed
-endpoint, principal, transport, protocol or reference rejects with
+against the currently reconstructed tools before new model/tool IO. A changed
+endpoint, principal, transport, protocol or bound result schema rejects with
 `:continuation_tools_changed`, leaving the approved record available to its
-original trusted definition. This does not add another approval path or retry an
-uncertain effect.
+original trusted definition. An older approval without a schema keeps the
+original text or image projection when the current catalogue advertises an
+object schema. Resolve an uncertain effect through Continuation reconciliation.
 
 The host chooses identity. `endpoint` identifies an externally stable service
 definition; `principal` identifies the authority under which remote tools execute,
@@ -75,12 +76,12 @@ binding adds `protocol_version: "2024-11-05"`; new executions can use the defaul
 )
 ```
 
-Protocol/Client tools without a trusted reference remain usable for ordinary
+Discovered tools without a trusted reference remain usable for ordinary
 calls; persisted selection fails `:tool_continuation_binding_required` before
 model/tool IO. Initial Store create/claim may already have occurred, following
-existing tool-selection order. Malformed explicit identity options return
-`:invalid_mcp_continuation_binding` before transport startup. Local tools with
-`execution_binding: nil` retain their exact historical fingerprint.
+existing tool-selection order. Malformed explicit identity options raise
+`ArgumentError` before transport startup. Local tools keep their existing
+fingerprint rules.
 
 Historical MCP approval rows did not identify the target/principal. They cannot
 be silently upgraded by assigning the current target: a bound tool has a different

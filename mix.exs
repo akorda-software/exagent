@@ -168,13 +168,22 @@ defmodule ExAgent.MixProject do
         Architecture: ~r"docs/architecture/"
       ],
       source_ref: System.get_env("EXAGENT_DOCS_SOURCE_REF", "main"),
+      groups_for_docs: [
+        "Demand event delivery":
+          &(&1.module == ExAgent.Server and &1.kind == :function and
+              &1.name in [:attach, :detach, :events_since]),
+        "PostgreSQL migrations":
+          &(&1.module == ExAgent.Store.Postgres and &1.name in [:migrate, :migration_sql])
+      ],
       groups_for_modules: [
-        "Agent & Loop": [ExAgent, ExAgent.RunContext, ExAgent.UsageLimits],
+        "Agent & Loop": [ExAgent, ExAgent.Result, ExAgent.RunContext, ExAgent.UsageLimits],
         Robustness: [
           ExAgent.Compaction,
           ExAgent.Compaction.Summary,
           ExAgent.Compaction.Memo,
+          ExAgent.Compaction.ClearToolResults,
           ExAgent.Permissions,
+          ExAgent.Guardrail,
           ExAgent.Judge,
           ExAgent.CostGuard
         ],
@@ -183,7 +192,11 @@ defmodule ExAgent.MixProject do
           ExAgent.Eval.Case,
           ExAgent.Eval.Evaluator,
           ExAgent.Eval.Result,
-          ExAgent.Eval.Report
+          ExAgent.Eval.Report,
+          ExAgent.Eval.Scenario,
+          ExAgent.Eval.Suite,
+          ExAgent.Eval.Online,
+          ExAgent.Eval.Online.Durable
         ],
         "Stateful Runtime": [
           ExAgent.Server,
@@ -191,8 +204,11 @@ defmodule ExAgent.MixProject do
           ExAgent.Conversations,
           ExAgent.Conversations.Registry,
           ExAgent.Server.Snapshot,
+          ExAgent.Runtime,
+          ExAgent.Steering,
           ExAgent.Jobs,
-          ExAgent.Jobs.Job
+          ExAgent.Jobs.Job,
+          ExAgent.Jobs.Durable
         ],
         "Session & Coordination": [
           ExAgent.Session,
@@ -205,6 +221,7 @@ defmodule ExAgent.MixProject do
           ExAgent.Session.TurnPolicy.Initiative,
           ExAgent.Session.TurnPolicy.SupervisorPolicy,
           ExAgent.Coordination,
+          ExAgent.Handoff,
           ExAgent.Coordination.Composition,
           ExAgent.Coordination.Flow
         ],
@@ -225,16 +242,20 @@ defmodule ExAgent.MixProject do
         ],
         "Continuation & Recovery": [
           ExAgent.Continuation,
+          ExAgent.Continuation.ApprovalRequest,
+          ExAgent.Continuation.DeferredCall,
           ExAgent.CheckpointError
         ],
         "External Tools (MCP)": [
           ExAgent.MCP.Client,
-          ExAgent.MCP.Protocol,
-          ExAgent.MCP.StreamableHTTP
+          ExAgent.MCP.Server,
+          ExAgent.MCP.Server.Plug,
+          ExAgent.MCP.Protocol
         ],
-        Messages: [ExAgent.Message, ExAgent.Message.Usage],
+        Messages: [ExAgent.Message, ExAgent.Message.Usage, ExAgent.Message.Citation],
         "Tools & Output": [
           ExAgent.Tool,
+          ExAgent.Tool.Content,
           ExAgent.Toolset,
           ExAgent.Tools,
           ExAgent.Tool.Search,
@@ -243,6 +264,12 @@ defmodule ExAgent.MixProject do
           ExAgent.Tool.RepeatGuard,
           ExAgent.Schema,
           ExAgent.OutputSchema
+        ],
+        Sandbox: [
+          ExAgent.Sandbox,
+          ExAgent.Sandbox.Backend,
+          ExAgent.Sandbox.Docker,
+          ExAgent.Sandbox.Memory
         ],
         Skills: [ExAgent.Skills, ExAgent.Skill, ExAgent.Skills.Gate, ExAgent.Skills.Restore],
         Models: [

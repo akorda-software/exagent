@@ -1,10 +1,7 @@
 defmodule ExAgent.MCP.Protocol do
   @moduledoc """
-  Pure JSON-RPC 2.0 encoding/decoding for the Model Context Protocol, plus the
-  mapping from an MCP tool spec to an `ExAgent.Tool`.
-
-  Splitting the protocol out (no ports, no processes) keeps it trivially
-  unit-testable. `ExAgent.MCP.Client` owns the transport and calls into here.
+  Pure JSON-RPC 2.0 encoding and decoding for the Model Context Protocol.
+  Use `ExAgent.MCP.Client` to discover and call tools.
   """
 
   alias ExAgent.Tool
@@ -16,13 +13,6 @@ defmodule ExAgent.MCP.Protocol do
           | {:ping, integer() | String.t()}
           | {:notification, method :: String.t(), params :: map()}
           | :ignore
-
-  @typep tool_reply ::
-           {:ok, String.t()}
-           | {:content, [map()]}
-           | {:tool_error, String.t()}
-           | {:error, term()}
-           | {:unknown, term()}
 
   @version Mix.Project.config()[:version]
 
@@ -212,55 +202,94 @@ defmodule ExAgent.MCP.Protocol do
 
   def unique_objects(value), do: {:ok, value}
 
-  @doc """
-  Map an MCP `tools/list` entry to an `ExAgent.Tool` whose `call` forwards to the
-  server via `call_fun`. The tool's result text is extracted from the MCP
-  `content` blocks; an MCP `isError: true` becomes `{:tool_error, text}`, so
-  the model sees the text and the run continues. JSON-RPC errors stay fatal.
-
-  An explicit false or invalid `inputSchema` is preserved for the common Tool
-  validation boundary; only an absent schema uses the default object schema.
-
-  The optional third argument is a validated private execution descriptor built
-  by Client from trusted host options, never from server tool metadata. Without
-  it the tool is marked `:unbound`: ordinary calls work, but durable fingerprints
-  reject. Identity never changes the model-facing schema or description.
-  """
-  @spec to_tool(map(), (String.t(), map() -> tool_reply())) :: Tool.t()
-  @spec to_tool(
-          map(),
-          (String.t(), map() -> tool_reply()),
-          map() | :unbound
-        ) :: Tool.t()
+  @doc false
   def to_tool(spec, call_fun, execution_binding \\ :unbound) when is_function(call_fun, 2) do
     name = spec["name"]
-
     schema = Map.get(spec, "inputSchema", %{type: "object", properties: %{}})
+    result_schema = spec["outputSchema"]
 
-    Tool.new(
-      name: name,
-      description: spec["description"] || "MCP tool #{name}",
-      parameters_json_schema: schema,
-      takes_ctx: false,
-      execution_binding: if(is_nil(execution_binding), do: :unbound, else: execution_binding),
-      call: fn args -> call_fun.(name, args) end
-    )
+    tool =
+      Tool.new(
+        name: name,
+        description: spec["description"] || "MCP tool #{name}",
+        parameters_json_schema: schema,
+        result_schema: result_schema,
+        takes_ctx: false,
+        call: fn args -> call_fun.(name, args) end
+      )
+
+    %{
+      tool
+      | execution_binding: if(is_nil(execution_binding), do: :unbound, else: execution_binding)
+    }
   end
 
   @doc false
-  def project_tool_result(%{"content" => [], "structuredContent" => value} = result, _, true) do
-    text_result(result, fn -> Jason.encode!(value) end)
+  def legacy_result_tool(
+        %Tool{
+          mcp_legacy_result: {schema, current, legacy, mode},
+          result_mode: :json,
+          call: current
+        } = tool
+      ) do
+    %{
+      tool
+      | result_schema: if(tool.result_schema === schema, do: nil, else: tool.result_schema),
+        result_mode: mode,
+        call: legacy,
+        execution_binding: ExAgent.MCP.Binding.without_output_schema(tool.execution_binding),
+        mcp_legacy_result: nil,
+        prepared_result_validator: nil
+    }
   end
 
-  def project_tool_result(%{"content" => content} = result, image?, _) when is_list(content) do
+  def legacy_result_tool(%Tool{}), do: nil
+
+  @doc false
+  def project_tool_result(%{"content" => content} = result, image?, modern?, validator)
+      when is_list(content) do
     if Enum.all?(content, &block?/1) do
-      if image?, do: image_result(result), else: result_to_text(result)
+      case {Map.get(result, "isError", false), validator} do
+        {false, validator} when not is_nil(validator) ->
+          structured_result(result, validator)
+
+        {true, validator} when not is_nil(validator) ->
+          result_to_text(Map.delete(result, "structuredContent"))
+
+        {flag, nil} when is_boolean(flag) ->
+          legacy_result(result, image?, modern?)
+
+        _ ->
+          {:error, :invalid_tool_result}
+      end
     else
       {:error, :invalid_tool_result}
     end
   end
 
-  def project_tool_result(_, _, _), do: {:error, :invalid_tool_result}
+  def project_tool_result(_, _, _, _), do: {:error, :invalid_tool_result}
+
+  defp structured_result(%{"structuredContent" => value}, validator) when is_map(value),
+    do: {:structured, ExAgent.Retention.detach_slices(value), validator}
+
+  defp structured_result(_, _), do: {:tool_error, Tool.Result.schema_error()}
+
+  # Validation runs in the caller after the transport owner has matched the ID.
+  @doc false
+  def validate_tool_result({:structured, value, validator}) do
+    case Tool.Validator.validate(value, validator) do
+      {:ok, value} -> {:ok, value}
+      {:error, _} -> {:tool_error, Tool.Result.schema_error()}
+    end
+  end
+
+  def validate_tool_result(reply), do: reply
+
+  defp legacy_result(%{"content" => [], "structuredContent" => value} = result, _, true),
+    do: text_result(result, fn -> Jason.encode!(value) end)
+
+  defp legacy_result(result, true, _), do: image_result(result)
+  defp legacy_result(result, false, _), do: result_to_text(result)
 
   defp block?(%{"type" => "text", "text" => text}), do: is_binary(text)
 

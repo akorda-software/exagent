@@ -2288,6 +2288,25 @@ defmodule ExAgent.Continuation.Frame do
   def fingerprint_matches?(tool, hash), do: fingerprint(tool, hash) == {:ok, hash}
 
   def fingerprint_data(tool, previous \\ nil) do
+    with {:ok, _tool, data} <- fingerprint_contract(tool, previous), do: {:ok, data}
+  end
+
+  defp fingerprint_contract(tool, previous) do
+    # A discovery written before MCP imported outputSchema bound the old
+    # text/image projection. Restore that callable only for an exact match to
+    # its descriptor, including the host identity, remote name and arguments.
+    with true <- is_binary(previous),
+         %Tool{} = legacy <- ExAgent.MCP.Protocol.legacy_result_tool(tool),
+         {:ok, data} <- tool_data(legacy, previous),
+         {:ok, ^previous} <- Record.digest(data) do
+      {:ok, legacy, data}
+    else
+      _ ->
+        with {:ok, data} <- tool_data(tool, previous), do: {:ok, tool, data}
+    end
+  end
+
+  defp tool_data(tool, previous) do
     with {:ok, delegation} <- ExAgent.Continuation.Delegation.descriptor_data(tool.delegation),
          {:ok, binding} <- execution_binding(tool.execution_binding) do
       data = %{
@@ -2449,7 +2468,8 @@ defmodule ExAgent.Continuation.Frame do
          {:ok, available} <- rehydrate_tool_inventory(tools, selected, config[:rehydrate_tools]) do
       Enum.reduce_while(selected, {:ok, %{}}, fn {name, hash}, {:ok, acc} ->
         with %Tool{} = tool <- available[name],
-             true <- fingerprint_matches?(tool, hash),
+             {:ok, tool, data} <- fingerprint_contract(tool, hash),
+             {:ok, ^hash} <- Record.digest(data),
              {:ok, tool} <- Tool.prepare(tool),
              {:invocation, :ok} <- {:invocation, Tool.validate_invocation(tool)} do
           {:cont, {:ok, Map.put(acc, name, tool)}}

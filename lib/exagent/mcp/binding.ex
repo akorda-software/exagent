@@ -78,16 +78,29 @@ defmodule ExAgent.MCP.Binding do
 
   defp public_url(_), do: invalid()
 
+  def with_output_schema(:unbound, _), do: :unbound
+
+  def with_output_schema(binding, schema) do
+    {:ok, digest} = Record.digest(schema)
+    Map.put(binding, "output_schema_hash", digest)
+  end
+
+  def without_output_schema(binding) when is_map(binding),
+    do: Map.delete(binding, "output_schema_hash")
+
+  def without_output_schema(binding), do: binding
+
   def valid?(data) do
     is_map(data) and
       Record.exact?(
-        Map.delete(data, "remote_name"),
+        Map.drop(data, ["remote_name", "output_schema_hash"]),
         ~w(binding_version adapter endpoint principal transport protocol_version) ++
           if(data["transport"] == "streamable_http", do: ["target_hash"], else: [])
       ) and
       data["binding_version"] === 1 and data["adapter"] === "mcp" and
       (not Map.has_key?(data, "remote_name") or
          (Record.text?(data["remote_name"]) and byte_size(data["remote_name"]) <= 128)) and
+      (not Map.has_key?(data, "output_schema_hash") or hash?(data["output_schema_hash"])) and
       Record.reference?(data["endpoint"]) and Record.reference?(data["principal"]) and
       case data["transport"] do
         "stdio" ->

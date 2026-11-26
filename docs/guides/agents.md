@@ -34,18 +34,23 @@ paths below are relative to `docs/guides/`; generated ExDoc pages are flattened.
 | Qualified OpenRouter routing | `provider: :openrouter`, bounded `provider_options:` | [Models](models-and-limits.md) |
 | Conversation owner | `AgentSupervisor.start_agent/1`, `Server.chat/3` | [Runtime](runtime-and-events.md) |
 | UI updates | `Event.agent_topic/2`, `PubSub.subscribe/2` | [Runtime](runtime-and-events.md) |
+| Bounded conversation updates | `Server.attach/3` with `delivery: :demand`, `Server.events_since/3` | [Demand delivery](runtime-and-events.md#read-conversation-events-on-demand) |
 | Checkpoint | `store:`, `Server.checkpoint/1`, `Session.checkpoint/1` | [Durability](durability-and-approvals.md) |
+| PostgreSQL segments | v3 migration and `segments: true` on the Store descriptor | [Migration](migration.md#optional-postgresql-segments) |
 | Persisted approval | `Continuation.get/2`, `decide/4`, `ExAgent.resume/3` | [Durability](durability-and-approvals.md) |
 | Shared-state turns | `Session`, `Session.Participant`, `TurnPolicy` | [Coordination](coordination.md) |
 | Typed durable shared state | Host `Session.StateCodec`, `shared_state_codec:` | [Coordination](coordination.md) |
 | Delegation | `Coordination.delegation_tool/2`, `ExAgent.run_child/4` | [Coordination](coordination.md) |
+| Model-directed transfer | `Handoff.new/1`, `:handoffs` | [Handoff](coordination.md#let-a-model-hand-off-the-turn) |
 | Durable sequence/router/parallel | `Coordination.Composition`, `Coordination.Flow` | [Coordination](coordination.md) |
 | MCP tools | `MCP.Client.start_link/1`, `tools/1`, `close/1` | [MCP](mcp.md) |
+| Isolated execution | `Sandbox.tools/2`, host `Sandbox.Backend` | [Sandbox](tools-and-output.md#run-code-in-an-isolated-sandbox) |
 | Background tools and sub-agents | `ExAgent.Jobs.background/2`, `agent_tool/1`, `tools/2` | [Runtime](runtime-and-events.md) |
 | Long-term memory | `ExAgent.Memory.tool/2`, `preload/3` | [Memory](memory.md) |
 | Answer checks, reviewers, advisor | `output_validators:`, `ExAgent.Judge`, `Tool.Advisor` | [Tools and output](tools-and-output.md) |
 | Large tool catalogues and outputs | `Tool.Search`, `Tool.OutputLimit`, `Tool.RepeatGuard` | [Tools and output](tools-and-output.md) |
 | Measure quality | `ExAgent.Eval.run/3`, `Eval.Report.compare/2` | [Testing](testing.md) |
+| Evaluate confirmed terminals | `Eval.Online`, `Eval.Online.Durable` | [Online evaluation](testing.md#sample-confirmed-terminals) |
 | Retrieval | Host-owned integration recipes | [Documentation map](index.md) |
 | Traces and mixed ReqLLM calls | `ExAgent.Observability.OpenTelemetry`, `ExAgent.Observability.ReqLLM.attach/1` | [Observability](observability.md) |
 | Long-lived tracing cleanup | Supervise `ExAgent.Observability.ReqLLM.Maintenance`; set a finite processor `max_exporter_restarts` when needed | [Observability](observability.md) |

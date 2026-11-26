@@ -126,12 +126,17 @@ Criterios para congelar la 3.0.0:
 | `Model` (behaviour), `Models.ReqLLM`, `Models.Fallback`, `Models.Test`, `ModelSettings` | Pública estable. Solo los perfiles cualificados de ReqLLM tienen soporte. |
 | `Tool`, `Tools`/`deftool`, `RunContext`, `Permissions`, `UsageLimits` | Pública estable. |
 | `Capability` (v2, K4), `ModelRequest` y las piezas incluidas (`Tool.Search`, `OutputLimit`, `RepeatGuard`, `Judge`, `Advisor`) | Pública estable. |
-| `Server`, `Session`, `Store`, `PubSub`, `Event`, `TurnPolicy` | Pública estable. |
-| `Continuation` (bandeja, decisiones, reconciliación) y `Store.Postgres` | Pública estable. |
-| `Jobs`, `Memory`, `Compaction`, `Skills`, `MCP.Client`, `Eval` | Pública estable. |
-| `Coordination.Composition` y `Coordination.Flow` | Pública estable con SemVer desde 3.0. |
+| `Server`, `Session`, `PubSub`, `Event`, `Session.TurnPolicy` | Pública estable. La entrega por demanda se apoya en `Server.attach/3`, lectura por cursor y recuperación de historia. [Guía](../guides/runtime-and-events.md#read-conversation-events-on-demand) |
+| `Store`, `Store.ETS`, `Store.Postgres` | Pública estable. La migración v3 y el descriptor `segments: true` activan el layout segmentado. [Migración](../guides/migration.md#optional-postgresql-segments) |
+| `Continuation`, `Continuation.ApprovalRequest`, `Continuation.DeferredCall` | Pública estable. Bandeja, decisiones y reconciliación. |
+| `Jobs`, `Jobs.Durable`, `Memory`, `Compaction`, `Skills` | Pública estable. Jobs durables requieren la integración Oban y PostgreSQL. |
+| `MCP.Client`, `MCP.Server`, `MCP.Server.Plug`, códec de `MCP.Protocol` | Pública estable en los perfiles descritos por la [guía MCP](../guides/mcp.md). |
+| `Handoff`, `Coordination.Composition`, `Coordination.Flow` | Pública estable para los límites de la [guía de coordinación](../guides/coordination.md). |
+| `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory` | Pública estable. El host elige identidad, ámbito y política. [Guía](../guides/tools-and-output.md#run-code-in-an-isolated-sandbox) |
+| `Eval`, `Eval.Online`, `Eval.Online.Durable` | Pública estable. Eval.Online consume terminales confirmados. [Guía](../guides/testing.md#sample-confirmed-terminals) |
 | `Observability.OpenTelemetry` y `BoundedProcessor` | Pública estable; contenido desactivado por defecto. |
 | `ExAgent.Run` y `ExAgent.Run.*` (loop), `ExecutionScope`, `RunEvent`, `Options`, `SnapshotData`, `ReqLLMEnvelope`/`Buffered`/`Stream`, `Continuation.Frame`/`Writer`/`Transition` | Internos aunque sean accesibles: sin compatibilidad de campos ni de funciones. |
+| `MCP.StreamableHTTP`, `MCP.Protocol.to_tool/3`, `Tool.prepare/1`, `Store.Postgres.Segments` | Primitivas internas de transporte, binding, validadores y almacenamiento. |
 
 ```text
 %ExAgent{}  (definición reutilizable)
@@ -453,10 +458,10 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 - *Struct `Tool`.*
   - Campos públicos: `name`, `description`, `parameters_json_schema` (mapa o booleano), `kind` (`:function`; `:output` solo para `final_result`), `takes_ctx`, `call`, `max_retries` (≥0, por defecto 1), `timeout` (ms positivos o nil) y `concurrency` (`:parallel` o `:exclusive`).
   - `result_schema` acepta un mapa JSON Schema, un booleano o nil. Un resultado con imágenes tipadas declara `result_mode: :multimodal` y esquema nil.
-  - Campos internos: `delegation`, `execution_binding`, `prepared_validator` y `prepared_result_validator`. Quedan fuera de `definition/1`.
-  - `new/1` acepta solo claves del struct (frontera `ExAgent.Options`) y valida el nombre (nil o cadena no vacía) y los tres controles con `ArgumentError`. `ExAgent.new/1` vuelve a validar los controles y prepara los esquemas válidos; un esquema inválido se queda sin preparar y falla en la petición, porque los hooks pueden cambiar el conjunto ofrecido.
+  - La delegación, el binding, la proyección MCP heredada y las cachés de validación son datos internos.
+  - `new/1` admite los campos públicos y valida el nombre y los controles con `ArgumentError`. `ExAgent.new/1` vuelve a validar los controles y prepara los esquemas válidos; un esquema inválido se queda sin preparar y falla en la petición, porque los hooks pueden cambiar el conjunto ofrecido.
 - *Validación.*
-  - `prepare/1 :: {:ok, t} | {:error, {:invalid_tool_schema, name, errs}}`, que nombra la tool. Admite draft 2020-12 (por defecto) y draft-07, con referencias locales o embebidas. El validador se reutiliza solo para el esquema exacto del que se construyó.
+  - La preparación interna nombra la tool en `{:invalid_tool_schema, name, errs}`. Admite draft 2020-12 (por defecto) y draft-07, con referencias locales o embebidas. El validador se reutiliza solo para el esquema exacto del que se construyó.
   - `validate_args/2 :: {:ok, args_originales} | {:error, [%{path: pointer, keyword, message}]}`.
   - `validate_result/2` comprueba JSON portable o contenido multimodal declarado. Si hay esquema, JSV comprueba la representación JSON con claves únicas. El helper devuelve el término original.
   - El runtime valida el retorno de negocio tras los hooks y antes de `OutputLimit`. Publica el JSON comprobado o su vista previa. Un rechazo produce `:tool_error` con un aviso fijo y con el uso declarado. El modelo recibe el aviso y el efecto queda confirmado.
@@ -1855,7 +1860,7 @@ permisos y continuación.
 - `Memory.ETS` (tabla por defecto, atajo `:ets`, versiones únicas por VM) y `Memory.Postgres` (Repo del host, `migrate/2`).
 - `ExAgent.Compaction`: behaviour, `capability/2` y `estimate_tokens/1`. Además `Compaction.Summary`, `Compaction.Memo` y los privados `Compaction.Capability`, `Estimate` y `Projection`.
 - `ExAgent.Skill` (+ `Frontmatter` privado), `ExAgent.Skills`, `Skills.Gate` y `Skills.Restore`.
-- `ExAgent.MCP.Client` (GenServer dueño del transporte), `MCP.Protocol` (JSON-RPC puro y `to_tool/3`), `MCP.StreamableHTTP` (+ `Message`, `SSE`) y `MCP.Binding` (privado).
+- `ExAgent.MCP.Client` posee el transporte. `MCP.Protocol` aporta el códec JSON-RPC. El adaptador HTTP, la construcción de tools y los bindings son internos.
 
 **Contrato público.**
 
@@ -1927,19 +1932,20 @@ permisos y continuación.
     rutas `x-mcp-header` inválidas en el catálogo compartido. El cliente
     omite las tools con rutas inválidas de catálogos remotos de julio.
 - `tools/1` sigue `nextCursor` hasta 32 páginas; en HTTP, `max_tools` (256) acota el catálogo total. Errores: `:invalid_tools`, `:discovery_limit` y `:session_invalidated`. Nunca devuelve un catálogo truncado.
-- `Client` es la interfaz pública de ambos transportes. `call_tool/3` realiza IO directo y devuelve texto, contenido multimodal o un error. `reconnect/1` repite el intercambio inicial del perfil HTTP y `close/1` envía un DELETE acotado si hay sesión.
+- `Client` es la interfaz pública de ambos transportes. `call_tool/3` realiza IO directo y devuelve un mapa validado, texto, contenido multimodal o un error. `reconnect/1` repite el intercambio inicial del perfil HTTP y `close/1` envía un DELETE acotado si hay sesión.
 - Un PID o nombre ausente devuelve `:unavailable`. Un comando que pierde el acuse devuelve `:result_unconfirmed`, o `{:result_unconfirmed, causa}` con diagnóstico. La tool devuelve `{:unknown, causa}`. El código remoto confirmado `-32004` conserva la forma JSON-RPC directa y la tool lo traduce a `{:unknown, :result_unconfirmed}`. Una tool del host que propaga el error directo también deja el efecto incierto. Ningún comando se reenvía automáticamente.
-- Tools generadas:
-  - `{:ok, texto}`; `{:tool_error, texto}` si `isError: true` (`:tool_error`, el run sigue); `{:error, {:jsonrpc_error, code}}` ante un error JSON-RPC válido.
+- `tools/1` importa un `outputSchema` con raíz objeto como `result_schema`. Prepara el validador fuera del dueño del transporte. Un esquema de objeto inválido rechaza el catálogo. El callback conserva el esquema de su descubrimiento. La llamada directa usa el último catálogo completo de su sesión o lee el catálogo en julio.
+- Un éxito correlacionado con esquema valida `structuredContent` y devuelve `{:ok, mapa}`. Un valor ausente, de otro tipo o inválido produce `{:tool_error, aviso_fijo}`. El resultado de negocio sigue confirmado. `isError: true` entrega el texto del error.
 - Taxonomía común stdio/HTTP. Un rechazo JSON-RPC confirmado conserva `{:jsonrpc_error, code}` sin mensaje ni datos del servidor. Una respuesta JSON-RPC ilegible y un resultado de tool ilegible conservan como causas `:invalid_jsonrpc` e `:invalid_tool_result`. Un catálogo ilegible devuelve `:invalid_tools`.
   - `{:unknown, r}` si hubo timeout, cierre, EOF, caída del servidor, del puerto o del cliente, `:session_invalidated`, `:http_worker_down` o `:result_unconfirmed`.
-  - También `{:unknown, r}` si el resultado correlacionado es ilegible, y en HTTP ante un 2xx sin respuesta, un 5xx (salvo los rechazos 501 y 522) o un cuerpo enviado sin status final.
-- Resultado a texto:
+  - También `{:unknown, r}` si el sobre o los bloques correlacionados son ilegibles, y en HTTP ante un 2xx sin respuesta, un 5xx (salvo los rechazos 501 y 522) o un cuerpo enviado sin status final.
+- Proyección sin esquema de objeto:
   - los bloques `text` se concatenan; los no textuales pasan a avisos `[…]` con tipo, MIME, tamaño o URI;
   - con `content: []` se usa `structuredContent` si es un objeto. En julio se admite cualquier valor JSON;
   - si no hay una lista de bloques con tipo y campos válidos en `content` o `isError` no es booleano, devuelve `:invalid_tool_result`.
-- Descriptor persistido en `Tool.execution_binding`, fuera de `definition/1`: `{"binding_version":1, "adapter":"mcp", "endpoint", "principal", "transport", "protocol_version"[, "target_hash"]}`.
+- Descriptor persistido en `Tool.execution_binding`, fuera de `definition/1`: `{"binding_version":1, "adapter":"mcp", "endpoint", "principal", "transport", "protocol_version"[, "target_hash"][, "output_schema_hash"]}`.
   - Las referencias son `{"id","version"}` y no son secretas. En HTTP, `target_hash` es el SHA-256 de la URL pública canónica.
+  - La huella nueva incorpora el esquema efectivo. El digest `output_schema_hash` conserva el esquema remoto aunque el host aplique su propio esquema efectivo. Una huella anterior que coincide exactamente con la definición de texto o imágenes restaura ese callback y su modo. Esto cubre el campo de esquema ausente y el campo nulo.
 
 **Invariantes y guards.**
 - El ámbito lo decide el host y nunca el modelo. Si el selector falla solo se conserva la clase, porque el motivo puede contener `ctx.deps`.
@@ -2098,6 +2104,22 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Filtrar al recibir la página SQL dejaba claves ajenas en la paginación. Una comprobación de DDL por arranque exigiría el Repo activo y no comprobaría qué cuerpos leerá cada réplica.
 - **Impacto y migración.** Migrar los llamantes a `:items`, reiniciar las páginas C7 y usar diagnósticos explícitos para leer `:record`. Los formatos persistidos, el DDL y los CAS conservan su contrato.
 - **Evidencia.** Pruebas de cursores y privacidad en ETS, validación previa a IO con Repo guionado, y perfiles reales de paginación y Jobs en PostgreSQL 17.4.
+
+### 2026-11-26 — Resultado estructurado MCP (ola 14)
+
+- **Problema.** El cliente descartaba `outputSchema`. Una sonda descubrió una tool con `result_schema: nil` aunque el servidor publicaba un esquema válido.
+- **Decisión.** Importar esquemas de objeto y devolver el mapa validado tras correlacionar el resultado. Señalar un incumplimiento como `:tool_error` confirmado. Conservar las causas de falta de acuse.
+- **Alternativa.** Decodificar el texto duplicado haría depender la validación del contenido de compatibilidad.
+- **Impacto y migración.** Leer el mapa directamente. Usar `tools/1` para cargar el esquema antes de una llamada directa en los perfiles con inicialización. Las huellas de nuevas vinculaciones incluyen el esquema. Una vinculación anterior conserva su proyección al cotejar la huella y toda la identidad.
+- **Evidencia.** Regresiones en stdio y los dos perfiles HTTP. Verifican preferencia estructurada, mismatch confirmado, timeout incierto y restauración C7 con esquema ausente o nulo.
+
+### 2026-11-26 — Frontera pública de herramientas y módulos (ola 14)
+
+- **Problema.** ExDoc anunciaba una implementación de transporte. `Tool.new/1` admitía cachés y bindings internos.
+- **Decisión.** Agrupar las rutas documentadas de demanda, handoff, Sandbox, Eval.Online y PostgreSQL. Reservar preparación, delegación y bindings a sus constructores internos.
+- **Alternativa.** Mantener opciones para cachés o bindings permitiría eludir sus constructores y volvería estable su representación.
+- **Impacto y migración.** Usar `Tool.new/1` con los campos públicos y los constructores de cada integración. Usar las validaciones públicas para comprobar valores.
+- **Evidencia.** Validación de opciones, generación ExDoc estricta y material de descubrimiento alineado con las guías.
 
 ### 2026-11-25 — Descriptores de lectura PostgreSQL v3 (adopción ola 13)
 

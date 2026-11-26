@@ -240,7 +240,9 @@ defmodule ExAgent.MCP.ServerPlugTest do
       )
 
     try do
-      assert {:ok, [%ExAgent.Tool{name: "echo"}, deferred]} = Client.tools(client)
+      assert {:ok, [%ExAgent.Tool{name: "echo", result_schema: %{"type" => "object"}}, deferred]} =
+               Client.tools(client)
+
       assert {:error, {:jsonrpc_error, -32004}} = Client.call_tool(client, "deferred", %{})
       assert {:unknown, :result_unconfirmed} = deferred.call.(%{})
       call = %ExAgent.Message.Part.ToolCall{tool_name: "deferred", tool_call_id: "d", args: %{}}
@@ -253,11 +255,14 @@ defmodule ExAgent.MCP.ServerPlugTest do
 
       assert {:error, %ExAgent.RunError{} = error} = ExAgent.run(agent, "submit")
       assert ExAgent.RunError.unconfirmed_effect?(error)
-      assert {:ok, json} = Client.call_tool(client, "echo", %{"text" => "á\n🙂"})
-      assert Jason.decode!(json) == %{"text" => "á\n🙂", "actor" => "local"}
+
+      assert {:ok, %{"text" => "á\n🙂", "actor" => "local"}} =
+               Client.call_tool(client, "echo", %{"text" => "á\n🙂"})
+
       document = String.duplicate("a", 70_000)
-      assert {:ok, large} = Client.call_tool(client, "echo", %{"text" => document})
-      assert Jason.decode!(large)["text"] == document
+
+      assert {:ok, %{"text" => ^document}} =
+               Client.call_tool(client, "echo", %{"text" => document})
     after
       assert :ok = Client.close(client)
     end

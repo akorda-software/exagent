@@ -48,9 +48,8 @@ defmodule ExAgent.ToolsetTest do
       Toolset.filter([Tool.new(name: "out", kind: :output)], [])
     end
 
-    assert_raise ArgumentError, fn ->
-      Toolset.prefix([Tool.new(name: "a", execution_binding: %{})], "x")
-    end
+    invalid_binding = %{Tool.new(name: "a") | execution_binding: %{}}
+    assert_raise ArgumentError, fn -> Toolset.prefix([invalid_binding], "x") end
   end
 
   test "a renamed tool needs a positive review and deny takes precedence over its callback" do

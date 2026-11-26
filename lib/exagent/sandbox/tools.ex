@@ -97,14 +97,16 @@ defmodule ExAgent.Sandbox.Tools do
   end
 
   defp tool(sandbox, action, opts) do
-    Tool.new(
-      [
-        name: "sandbox_" <> action,
-        max_retries: 0,
-        execution_binding: Binding.new(action, sandbox.target_hash),
-        call: Tool.JSON.with_string_keys(opts[:call])
-      ] ++ Keyword.delete(opts, :call)
-    )
+    tool =
+      Tool.new(
+        [
+          name: "sandbox_" <> action,
+          max_retries: 0,
+          call: Tool.JSON.with_string_keys(opts[:call])
+        ] ++ Keyword.delete(opts, :call)
+      )
+
+    %{tool | execution_binding: Binding.new(action, sandbox.target_hash)}
   end
 
   defp object(properties) do

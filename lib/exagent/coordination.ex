@@ -133,38 +133,40 @@ defmodule ExAgent.Coordination do
       )
     end
 
-    Tool.new(
-      name: name,
-      description: opts[:description] || default_description(delegate),
-      parameters_json_schema: %{
-        "type" => "object",
-        "properties" => %{
-          prompt_arg => %{
-            "type" => "string",
-            "description" => "The sub-task to hand to the delegate agent."
-          }
+    tool =
+      Tool.new(
+        name: name,
+        description: opts[:description] || default_description(delegate),
+        parameters_json_schema: %{
+          "type" => "object",
+          "properties" => %{
+            prompt_arg => %{
+              "type" => "string",
+              "description" => "The sub-task to hand to the delegate agent."
+            }
+          },
+          "required" => [prompt_arg]
         },
-        "required" => [prompt_arg]
-      },
-      result_schema: opts[:result_schema],
-      takes_ctx: true,
-      max_retries: opts[:max_retries] || 1,
-      delegation: descriptor,
-      call: fn ctx, args ->
-        prompt = prompt_string(prompt_value(args, prompt_arg))
-        agent = resolve_delegate(delegate, ctx, args)
+        result_schema: opts[:result_schema],
+        takes_ctx: true,
+        max_retries: opts[:max_retries] || 1,
+        call: fn ctx, args ->
+          prompt = prompt_string(prompt_value(args, prompt_arg))
+          agent = resolve_delegate(delegate, ctx, args)
 
-        case ExAgent.run_child(ctx, agent, prompt, child_opts) do
-          {:ok, %{output: output}} ->
-            # The shared ledger already owns all descendant usage, including
-            # failures. Returning contributed usage would count it twice.
-            {:ok, output}
+          case ExAgent.run_child(ctx, agent, prompt, child_opts) do
+            {:ok, %{output: output}} ->
+              # The shared ledger already owns all descendant usage, including
+              # failures. Returning contributed usage would count it twice.
+              {:ok, output}
 
-          {:error, _} = e ->
-            e
+            {:error, _} = e ->
+              e
+          end
         end
-      end
-    )
+      )
+
+    %{tool | delegation: descriptor}
   end
 
   # ---------------------------------------------------------------------------

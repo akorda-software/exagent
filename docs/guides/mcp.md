@@ -394,18 +394,32 @@ name points to a replacement client or HTTP reconnects between pages,
 page from the peer. Start discovery again on the ready client. If an HTTP
 session expired and the client is still `:not_ready`, call `reconnect/1` first.
 
-By default, tool results reach the model as text. Images, audio, binary
+An advertised `outputSchema` with `"type": "object"` becomes the discovered
+tool's `result_schema`. A successful callback returns `{:ok, map}` after
+validating the peer's `structuredContent`. The structured value takes
+precedence over accompanying text and the `:image_tools` setting. On stdio
+and sessionful HTTP, call `Client.tools/1` before using `Client.call_tool/3`
+with the learned schemas. The July HTTP profile reads the catalogue for
+direct calls. A discovered callback keeps the schema from its own discovery.
+
+With a declared schema, a complete success with missing, non-object or
+invalid structured data produces a confirmed `{:tool_error, notice}`.
+The fixed notice omits the payload and validation errors. A valid remote
+`isError: true` response returns the peer's error text. Discovery returns
+`{:error, :invalid_tools}` for an invalid advertised object schema.
+
+Without a known object schema, tool results reach the model as text. Images, audio, binary
 resources and resource links become short notices with their type, size or
 URI. Embedded text resources keep their text. The `:image_tools` option
 preserves successful text and image blocks for the named tools.
 ExAgent applies this conversion even to blocks marked `annotations.audience: ["user"]`,
 so keep UI-only data out of the tool result or filter it at the server or bridge.
 
-Nonempty `content` takes precedence over `structuredContent`. With empty
+For that text projection, nonempty `content` takes precedence. With empty
 `content`, the client renders a `structuredContent` object as JSON. A list,
-scalar or explicit null also renders as JSON over `2026-07-28`. In the legacy
-profiles those shapes with empty content produce `:invalid_tool_result`.
-The server may already have performed the action when it sends a malformed reply.
+scalar or explicit null also renders as JSON over `2026-07-28`, which can
+advertise schemas with other root types. The earlier revisions require an
+object and return `:invalid_tool_result` for those values with empty content.
 
 ## Supply an HTTP pool
 
@@ -474,6 +488,7 @@ automatically repeats an unconfirmed command.
 | Missing owner before dispatch | `{:error, :unavailable}` | `{:error, :unavailable}` |
 | Owner lost after dispatch | `{:error, :result_unconfirmed}` | `{:unknown, :result_unconfirmed}` |
 | Request timed out after dispatch | `{:error, {:result_unconfirmed, :timeout}}` | `{:unknown, :timeout}` |
+| Complete, correlated reply violates the discovered result schema | `{:tool_error, notice}` | `{:tool_error, notice}` |
 | Malformed tool content | `{:error, {:result_unconfirmed, :invalid_tool_result}}` | `{:unknown, :invalid_tool_result}` |
 | Legacy peer reports an uncertain effect (ExAgent code `-32004`) | `{:error, {:jsonrpc_error, -32004}}` | `{:unknown, :result_unconfirmed}` |
 | July peer reports an uncertain effect (ExAgent code `10001`) | `{:error, :result_unconfirmed}` | `{:unknown, :result_unconfirmed}` |
@@ -523,6 +538,8 @@ Persisted continuation requires explicit non-secret endpoint/principal reference
 through `continuation_binding:`. These references bind identity; they neither
 authenticate the peer nor persist the credentials. On resume, reconnect the
 trusted client and rediscover the current inventory before validating the call.
+New approvals bind the discovered result schema. Older bindings that captured
+the tool's text or image projection still use that projection on resume.
 
 Follow the [MCP continuation recipe](recipes/mcp-continuation-binding.md)
 for the complete binding. The client defaults to 128 pending requests and 8 MiB

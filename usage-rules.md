@@ -9,15 +9,31 @@ that match the installed version.
 - Test with `%ExAgent.Models.Test{script: [...]}`. Script one response per expected
   model request, including the turn after a tool. See the memory read in
   `deps/exagent/docs/guides/memory.md` for a tool-call script. Keep tests offline.
-- Subscribe before `Server.send_message/3` and pass `stream_text: true` for
-  provisional text events. With `idempotency_key:`, keep the admission receipt
-  before following its run. C7 claims the receipt in the scoped Store.
-  `Server.resume/2` uses the stored input and run identity. See
-  `deps/exagent/docs/guides/runtime-and-events.md` and the offline approval example
-  at `deps/exagent/examples/supervised_approval.exs`.
+- For bounded conversation updates, attach with `Server.attach/3` and
+  `delivery: :demand` before reading the history page. Read batches using
+  `Server.events_since/3` and follow the notice and cursor contract in
+  `deps/exagent/docs/guides/runtime-and-events.md`. Pass `stream_text: true`
+  to receive provisional text. Keep the admission receipt before following its
+  run. `Server.resume/2` uses the stored input and run identity.
 - Give each scope its own Jobs process. Bind `Jobs.tools/2` to it and send
   notices to the active `Conversations.via/2` address. The model uses the
   notice's job ID with `job_status` to fetch the result.
 - On `{:error, %ExAgent.RunError{partial: partial}}`, inspect the recorded tool
   outcomes and reconcile any uncertain external effect before retrying. Enforce tool
   permissions in the host with `ExAgent.Permissions`.
+- Discover remote tools with `MCP.Client.tools/1`. A declared object result
+  schema yields a validated map. A complete reply with invalid structured
+  data yields a confirmed `:tool_error`. Reconcile a lost acknowledgement.
+  Use `deps/exagent/docs/guides/mcp.md` for transports and persisted bindings.
+- Declare transfers with `Handoff.new/1` in the agent's `:handoffs` option.
+  Resume a persisted transfer with the saved catalogue. See
+  `deps/exagent/docs/guides/coordination.md`.
+- Use `Sandbox.tools/2` with a host-selected backend and scope. Review
+  execution tools through the ordinary approval flow. See
+  `deps/exagent/docs/guides/tools-and-output.md`.
+- Offer confirmed terminals to `Eval.Online`. Use `Eval.Online.Durable`
+  when resolving evaluators through durable Jobs. See
+  `deps/exagent/docs/guides/testing.md`.
+- Apply the PostgreSQL v3 migration before enabling `segments: true` on the
+  Store descriptor. Use that descriptor on every reader of segmented records.
+  See `deps/exagent/docs/guides/migration.md`.

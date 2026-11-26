@@ -392,6 +392,24 @@ content blocks. Treat unknown HTTP 5xx responses after upload as uncertain
 and reconcile before another call. Use `MCP.Client.start_link(transport: :streamable_http, url: url,
 finch: pool)` for HTTP. The transport worker's functions are internal.
 
+### Consume MCP structured results
+
+Discover MCP tools with `MCP.Client.tools/1`. An advertised object
+`outputSchema` is imported as `Tool.result_schema`. A successful call
+returns `{:ok, map}`. Update callers that decoded the accompanying text
+as JSON. For direct calls on stdio or sessionful HTTP, read the catalogue
+first. Stateless HTTP resolves tool metadata before the direct call.
+
+Handle `{:tool_error, notice}` for a complete, correlated success with
+missing or invalid structured data. The notice omits the rejected data.
+Missing acknowledgements still require reconciliation. New C7 bindings
+include the imported schema. Older MCP approvals use their original text
+or image projection when the endpoint identity and tool definition match.
+Keep the original schema for a pending approval that already bound one.
+Persisted handoffs also verify the saved catalogue and its callback build.
+Complete pending handoffs with their original build if this check fails after upgrading.
+[MCP client guide](mcp.md#connect-a-stdio-server)
+
 ### Opt in to stateless MCP
 
 Keep the existing HTTP path available for clients and pending approvals bound
@@ -459,6 +477,13 @@ marked tools. Existing permission denies still win. After composing names,
 update permission globs and capability selectors. Keep the original inventory
 for pending runs: changing a name, review flag or MCP mapping invalidates its
 fingerprint. Old descriptors remain readable.
+
+Use `Tool.new/1` for public fields. Remove `:prepared_validator`,
+`:prepared_result_validator`, `:execution_binding` and `:delegation` from
+constructor options. Build remote, sandbox and delegation tools with
+`MCP.Client.tools/1`, `Sandbox.tools/2` and `Coordination.delegation_tool/2`.
+The runtime prepares schemas. Use `Tool.validate_args/2` or
+`Tool.validate_result/2` for host-side checks.
 
 ### Opt in to isolated code execution
 

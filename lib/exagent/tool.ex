@@ -20,11 +20,9 @@ defmodule ExAgent.Tool do
   stay out of the model request. Use `result_mode: :multimodal` with a nil
   result schema for typed image results.
 
-  `execution_binding` is private, data-only adapter identity used by persisted
-  continuation fingerprints, never by `definition/1`. Local tools retain `nil`.
-  MCP and Sandbox create validated descriptors. MCP marks missing host identity `:unbound`;
-  the latter supports ordinary calls and rejects persisted execution before IO.
-  Do not strip this field or put credentials in it to make a tool resumable.
+  MCP and Sandbox carry private adapter identity into persisted continuation
+  fingerprints. Configure it through `ExAgent.MCP.Client.start_link/1` or
+  `ExAgent.Sandbox.tools/2`. `definition/1` projects the provider-facing tool.
 
   ## Execution controls
 
@@ -133,6 +131,7 @@ defmodule ExAgent.Tool do
             max_retries: 1,
             delegation: nil,
             execution_binding: nil,
+            mcp_legacy_result: nil,
             prepared_validator: nil,
             prepared_result_validator: nil,
             timeout: nil,
@@ -150,10 +149,6 @@ defmodule ExAgent.Tool do
           takes_ctx: boolean(),
           call: callback() | nil,
           max_retries: non_neg_integer(),
-          delegation: term(),
-          execution_binding: map() | :unbound | nil,
-          prepared_validator: term(),
-          prepared_result_validator: term(),
           timeout: pos_integer() | nil,
           concurrency: :parallel | :exclusive
         }
@@ -178,20 +173,9 @@ defmodule ExAgent.Tool do
 
   def valid_execution_binding?(data), do: ExAgent.MCP.Binding.valid?(data)
 
-  @doc """
-  Prepare a tool's input and result JSON Schema validators before requesting the model.
-
-  The opaque prepared validators are internal and stay out of `definition/1`.
-  Each validator is reused only for its exact schema. Draft 2020-12 (default)
-  and draft 7 support embedded and local references.
-
-  Nested schemas must use the root dialect. The reference preflight checks
-  candidate targets conservatively across embedded resources. Inert defaults
-  are omitted only from the private build projection; referenced defaults are
-  kept verbatim and remain subject to JSV's identifier-scanning restrictions.
-  An invalid schema returns `{:error, {:invalid_tool_schema, name, errors}}`,
-  naming the tool. A run reports the same reason before requesting the model.
-  """
+  @doc false
+  # Reuse a prepared validator only for its exact schema. The private build
+  # projection handles dialects and local references in Tool.Validator.
   @spec prepare(t()) ::
           {:ok, t()} | {:error, {:invalid_tool_schema, String.t() | nil, [validation_error()]}}
   def prepare(%__MODULE__{} = tool) do
@@ -289,7 +273,7 @@ defmodule ExAgent.Tool do
   end
 
   @doc """
-  Build a tool by hand from a keyword list of its fields. Unknown or duplicate
+  Build a tool by hand from a keyword list of its public fields. Unknown or duplicate
   options, a name that is neither nil nor a non-empty string and invalid
   execution controls raise `ArgumentError`. A tool given to an agent needs a
   name and a valid parameter schema; those are checked when a request offers it.
@@ -299,7 +283,11 @@ defmodule ExAgent.Tool do
   """
   @spec new(keyword()) :: t()
   def new(opts) do
-    tool = ExAgent.Options.struct!(__MODULE__, opts, "Tool")
+    fields =
+      ~w(name description parameters_json_schema result_schema result_mode kind
+         requires_approval requires_deferral takes_ctx call max_retries timeout concurrency)a
+
+    tool = struct(__MODULE__, ExAgent.Options.validate!(opts, "Tool", fields))
     name? = is_nil(tool.name) or (is_binary(tool.name) and tool.name != "")
     ExAgent.Options.check!(name?, "Tool", :name, "a non-empty string")
     validate_execution!(tool)

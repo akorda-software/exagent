@@ -309,7 +309,19 @@ defmodule ExAgent.MCP.ModernHTTPTest do
     assert [%{json: %{"method" => "server/discover"}}] = HTTPPeer.journal(unsupported)
   end
 
-  test "the modern client reports unexpected SSE requests and unsupported results as unconfirmed" do
+  test "the modern client checks object results and leaves unsupported results unconfirmed" do
+    output = %{
+      "type" => "object",
+      "required" => ["amount"],
+      "properties" => %{"amount" => %{"type" => "integer"}}
+    }
+
+    receipt = %{
+      "name" => "receipt",
+      "inputSchema" => %{"type" => "object"},
+      "outputSchema" => output
+    }
+
     peer =
       start_supervised!(
         {HTTPPeer,
@@ -344,7 +356,10 @@ defmodule ExAgent.MCP.ModernHTTPTest do
                  }
                }
 
-               HTTPPeer.json(id, Modern.cacheable_result(%{"tools" => tools ++ [invalid]}))
+               HTTPPeer.json(
+                 id,
+                 Modern.cacheable_result(%{"tools" => tools ++ [receipt, invalid]})
+               )
 
              {"tools/call", "ask"} ->
                HTTPPeer.json(id, %{
@@ -365,6 +380,15 @@ defmodule ExAgent.MCP.ModernHTTPTest do
                  Modern.result(%{"content" => [], "structuredContent" => [false, nil]})
                )
 
+             {"tools/call", "receipt"} ->
+               HTTPPeer.json(
+                 id,
+                 Modern.result(%{
+                   "content" => [%{"type" => "text", "text" => "legacy receipt"}],
+                   "structuredContent" => params["arguments"]
+                 })
+               )
+
              {"tools/call", "uncertain"} ->
                wire_error(
                  200,
@@ -376,19 +400,28 @@ defmodule ExAgent.MCP.ModernHTTPTest do
 
     start_finch()
     assert {:ok, client} = connect(peer)
-    assert {:ok, [ask, stream, missing, structured, uncertain]} = Client.tools(client)
+    assert {:ok, %{"amount" => 42}} = Client.call_tool(client, "receipt", %{"amount" => 42})
+
+    assert {:ok,
+            [ask, stream, missing, structured, uncertain, %Tool{result_schema: ^output} = tool]} =
+             Client.tools(client)
+
     assert {:unknown, :unsupported_result_type} = ask.call.(%{})
     assert {:unknown, :unexpected_server_request} = stream.call.(%{})
     assert {:error, {:jsonrpc_error, -32601}} = missing.call.(%{})
     assert {:ok, "[false,null]"} = structured.call.(%{})
     assert {:unknown, :result_unconfirmed} = uncertain.call.(%{})
+    assert {:ok, %{"amount" => 42}} = tool.call.(%{"amount" => 42})
+    assert {:tool_error, _} = tool.call.(%{"amount" => "wrong"})
     assert :ok = Client.close(client)
 
     journal = HTTPPeer.journal(peer)
 
     assert Enum.map(journal, & &1.json["method"]) == [
              "server/discover",
-             "tools/list" | List.duplicate("tools/call", 5)
+             "tools/list",
+             "tools/call",
+             "tools/list" | List.duplicate("tools/call", 7)
            ]
 
     assert Enum.all?(journal, fn req ->

@@ -1,6 +1,6 @@
 defmodule ExAgent.MCP.ContinuationBindingTest do
   use ExUnit.Case, async: false
-  alias ExAgent.Continuation.Frame
+  alias ExAgent.Continuation.{Approval, Frame, Record}
   alias ExAgent.MCP.{Client, Modern}
   alias ExAgent.Test.MCPHTTPServer, as: HTTPServer
   alias ExAgent.{Continuation, Permissions, Store}
@@ -12,6 +12,11 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     "message" => "synthetic rpc message",
     "data" => %{"diagnostic" => "synthetic rpc data"},
     "detail" => "synthetic rpc extra field"
+  }
+  @output_schema %{
+    "type" => "object",
+    "properties" => %{"receipt" => %{"type" => "string"}},
+    "required" => ["receipt"]
   }
 
   setup do
@@ -122,6 +127,28 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
   defp effects(remote),
     do: Enum.filter(HTTPServer.journal(remote), &match?(%{json: %{"method" => "tools/call"}}, &1))
 
+  defp advertise_output(remote, schema, respond) do
+    HTTPServer.handler(remote, fn
+      %{json: %{"method" => "tools/list", "id" => id}} = request ->
+        {200, _, bytes} = HTTPServer.normal(request)
+        [tool] = Jason.decode!(bytes)["result"]["tools"]
+        HTTPServer.json(id, %{"tools" => [Map.put(tool, "outputSchema", schema)]})
+
+      %{json: %{"method" => "tools/call"}} = request ->
+        respond.(request)
+
+      request ->
+        HTTPServer.normal(request)
+    end)
+  end
+
+  defp structured_receipt(%{json: %{"id" => id}}) do
+    HTTPServer.json(id, %{
+      "content" => [%{"type" => "text", "text" => "historical receipt"}],
+      "structuredContent" => %{"receipt" => 42}
+    })
+  end
+
   test "review binds both the final name and the original remote identity", ctx do
     alias ExAgent.Toolset
 
@@ -223,12 +250,9 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
   end
 
   test "an HTTP tool timeout leaves a durable effect for reconciliation", ctx do
+    advertise_output(ctx.first, @output_schema, fn _ -> :hold end)
     {_, tool} = tool(ctx.first)
-
-    HTTPServer.handler(ctx.first, fn
-      %{json: %{"method" => "tools/call"}} -> :hold
-      request -> HTTPServer.normal(request)
-    end)
+    assert tool.result_schema == @output_schema
 
     assert {:error, %ExAgent.RunError{reason: {:tool_execution_failed, "echo", :timeout}}} =
              ExAgent.run(agent(tool), "go", Keyword.delete(opts(ctx.store), :permissions))
@@ -241,6 +265,117 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
 
     assert length(effects(ctx.first)) == 1
     refute_received :model_second
+  end
+
+  test "a new approval binds the MCP result schema and a mismatch confirms one effect", ctx do
+    advertise_output(ctx.first, @output_schema, &structured_receipt/1)
+    {_, original} = tool(ctx.first)
+    assert original.result_schema == @output_schema
+    config = opts(ctx.store)
+
+    assert {:ok, %{status: :paused} = paused} = ExAgent.run(agent(original), "go", config)
+    ref = approve(ctx.store, paused)
+
+    changed_schema = put_in(@output_schema, ["properties", "receipt", "type"], "integer")
+    advertise_output(ctx.first, changed_schema, &structured_receipt/1)
+    {_, changed} = tool(ctx.first)
+
+    # A host can still impose a common output schema after result hooks. The
+    # executable remote contract varies independently and must remain bound.
+    public_schema = %{"type" => "object"}
+    assert {:ok, enforced} = Frame.fingerprint(%{original | result_schema: public_schema})
+    assert {:ok, altered} = Frame.fingerprint(%{changed | result_schema: public_schema})
+    refute enforced == altered
+
+    assert {:error, %ExAgent.RunError{reason: :continuation_tools_changed}} =
+             ExAgent.resume(agent(changed), ref, config)
+
+    assert effects(ctx.first) == []
+    refute_received :model_second
+
+    assert {:ok, %{output: "done"} = result} = ExAgent.resume(agent(original), ref, config)
+    record = assert_tool_outcome(ctx.store, result, :tool_error, :completed)
+    assert length(effects(ctx.first)) == 1
+
+    effect =
+      Enum.find(Map.values(record["execution"]["effects"]), &(&1["intent"]["kind"] == "tool"))
+
+    assert effect["intent"]["payload"]["result_schema"] == @output_schema
+    notice = ExAgent.Tool.Result.schema_error()
+
+    assert [%Part.ToolReturn{content: ^notice}] =
+             for(
+               %Request{parts: parts} <- result.messages,
+               %Part.ToolReturn{} = p <- parts,
+               do: p
+             )
+  end
+
+  for version <- [:nil_schema, :absent_schema] do
+    @version version
+    test "an older approval preserves text with #{@version} in its MCP fingerprint", ctx do
+      {_, previous} = tool(ctx.first)
+      config = opts(ctx.store)
+      assert {:ok, %{status: :paused} = paused} = ExAgent.run(agent(previous), "go", config)
+
+      if @version == :absent_schema, do: omit_schema_from_record(ctx.store, previous)
+
+      advertise_output(ctx.first, @output_schema, &structured_receipt/1)
+      {client, current} = tool(ctx.first)
+      assert current.result_schema == @output_schema
+
+      # The legacy callable must not consult the direct-call cache for the new
+      # schema. It receives both wire fields and retains the originally bound text.
+      assert Map.has_key?(:sys.get_state(client).result_validators, "echo")
+      ref = approve(ctx.store, paused)
+      assert {:ok, %{output: "done"} = result} = ExAgent.resume(agent(current), ref, config)
+      record = assert_tool_outcome(ctx.store, result, :succeeded, :completed)
+      assert length(effects(ctx.first)) == 1
+
+      assert [%Part.ToolReturn{content: "historical receipt"}] =
+               for(
+                 %Request{parts: parts} <- result.messages,
+                 %Part.ToolReturn{} = p <- parts,
+                 do: p
+               )
+
+      effect =
+        Enum.find(Map.values(record["execution"]["effects"]), &(&1["intent"]["kind"] == "tool"))
+
+      refute Map.has_key?(effect["intent"]["payload"], "result_schema")
+    end
+  end
+
+  defp omit_schema_from_record(store, tool) do
+    id = "conversation"
+    {:ok, descriptor} = Frame.fingerprint_data(tool)
+    {:ok, hash} = Record.digest(Map.delete(descriptor, "result_schema"))
+    {:ok, record} = Store.load_record(store, :agent, id)
+
+    record =
+      record
+      |> put_in(["execution", "progress", "runtime", "selected_tools", tool.name], hash)
+      |> update_in(["execution", "effects"], fn effects ->
+        Map.new(effects, fn {id, effect} ->
+          {id, put_in(effect, ["intent", "payload", "request_data", "tools", tool.name], hash)}
+        end)
+      end)
+      |> update_in(["execution", "progress", "approvals"], fn approvals ->
+        Map.new(approvals, fn {id, approval} ->
+          {:ok, legacy} =
+            approval
+            |> Map.drop(["decision", "payload_hash"])
+            |> Map.put("schema_hash", hash)
+            |> Approval.new()
+
+          {id, legacy}
+        end)
+      end)
+
+    key = {store.namespace, :agent, id}
+    {:ok, bytes} = Record.encode(record, key)
+    {:ok, physical} = Record.key(key)
+    :ets.insert(__MODULE__, {physical, bytes})
   end
 
   test "a concurrent call's session 404 leaves an already sent tool effect uncertain", ctx do

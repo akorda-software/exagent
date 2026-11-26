@@ -37,6 +37,19 @@ defmodule ExAgent.ToolBoundarySequenceTest do
     def after_model_request(cap, response, _req, _ctx), do: {:ok, %{response | parts: cap.parts}}
   end
 
+  test "manual construction only accepts public tool fields" do
+    for field <- [
+          :prepared_validator,
+          :prepared_result_validator,
+          :execution_binding,
+          :delegation
+        ] do
+      assert_raise ArgumentError, ~r/unknown or duplicate Tool options.*#{field}/, fn ->
+        Tool.new([{field, nil}])
+      end
+    end
+  end
+
   test "seeded ref relocation and cached definition edits preserve original keys and inert defaults" do
     for seed <- [11_101, 11_102],
         dialect <- [
