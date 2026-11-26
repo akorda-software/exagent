@@ -523,7 +523,7 @@ defmodule ExAgent.ContextOverflowTest do
     opts = [context_overflow: summary(), usage_limits: %ExAgent.UsageLimits{request_limit: 1}]
 
     assert {:error,
-            %{reason: {:usage_limit_exceeded, :request_limit, 1}, partial: %{request_count: 1}}} =
+            %{reason: {:usage_limit_exceeded, :requests, 1}, partial: %{request_count: 1}}} =
              ExAgent.run(agent([{:error, nil}], opts), "now", message_history: history())
   end
 

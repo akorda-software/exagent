@@ -53,7 +53,7 @@ defmodule ExAgent.VerdictTest do
             %{
               reason:
                 {:output_validation_failed,
-                 {:judge_failed, {:usage_limit_exceeded, :request_limit, 1}}}
+                 {:judge_failed, {:usage_limit_exceeded, :requests, 1}}}
             }} =
              ExAgent.run(agent, "ask", usage_limits: %UsageLimits{request_limit: 1})
 

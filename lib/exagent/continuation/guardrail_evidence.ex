@@ -111,6 +111,29 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
   def stage?(nil, _stage), do: false
   def stage?(%{"rules" => rules}, stage), do: Enum.any?(rules, &(hd(&1) == Atom.to_string(stage)))
 
+  def unreviewed_reconciled_response?(record) do
+    frame = record["execution"]["progress"]["runtime"]
+    binding = active_binding(frame)
+
+    frame["cursor"] == "response" and
+      (stage?(binding, :stream) or stage?(binding, :output)) and
+      reconciled_response?(record)
+  end
+
+  # At the root response cursor, the last outcome write supplied the current
+  # response. A later claim or recovery can leave that cursor unchanged.
+  defp reconciled_response?(record) do
+    run_id = record["execution"]["run_id"]
+
+    latest =
+      record["receipts"]
+      |> Map.values()
+      |> Enum.filter(&(&1["run_id"] == run_id and &1["operation"] in ~w(outcome reconcile_model)))
+      |> Enum.max_by(& &1["revision"], fn -> nil end)
+
+    match?(%{"operation" => "reconcile_model"}, latest)
+  end
+
   def frame?(%{"guardrail_policy" => binding, "children" => _}),
     do: binding?(binding)
 
@@ -533,11 +556,19 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
     id = model_effect_id(before)
     effect = record["execution"]["effects"][id]
 
-    if before["cursor"] == "request" and before["model_request_id"] === request and
-         frame === %{before | "cursor" => "finish", "scope" => frame["scope"]} and
-         effect["state"] == "running" do
-      settled = %{effect | "state" => "confirmed", "outcome" => @stream_veto}
-      {:ok, put_in(record, ["execution", "effects", id], settled)}
+    if before["model_request_id"] === request and
+         frame === %{before | "cursor" => "finish", "scope" => frame["scope"]} do
+      cond do
+        before["cursor"] == "request" and effect["state"] == "running" ->
+          settled = %{effect | "state" => "confirmed", "outcome" => @stream_veto}
+          {:ok, put_in(record, ["execution", "effects", id], settled)}
+
+        unreviewed_reconciled_response?(record) and confirmed_model_response?(effect) ->
+          {:ok, record}
+
+        true ->
+          @invalid
+      end
     else
       @invalid
     end
@@ -593,7 +624,7 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
             request === frame["model_request_id"] and effect["intent"]["call_id"] === request and
             effect["intent"]["kind"] == "model" and payload["run_id"] === frame["run_id"] and
             payload["step"] === frame["run_step"] and effect["state"] == "confirmed" and
-            effect["outcome"] === @stream_veto
+            (effect["outcome"] === @stream_veto or confirmed_model_response?(effect))
 
         %{"output" => cert, "request_id" => id, "response_hash" => hash} ->
           data = model_outcome(execution, frame)
@@ -624,6 +655,14 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
   defp model_outcome(execution, frame) do
     execution["effects"][model_effect_id(frame)]["outcome"]["data"]
   end
+
+  defp confirmed_model_response?(%{
+         "state" => "confirmed",
+         "outcome" => %{"status" => "succeeded", "data" => %{"state_available" => true} = data}
+       }),
+       do: Outcome.model_valid?(data)
+
+  defp confirmed_model_response?(_), do: false
 
   defp model_effect_id(frame) do
     run = frame["run_id"]

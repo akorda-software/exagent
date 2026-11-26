@@ -278,6 +278,7 @@ if Code.ensure_loaded?(Plug.Conn) do
           conn =
             conn
             |> put_resp_content_type("text/event-stream")
+            |> put_resp_header("x-accel-buffering", "no")
             |> send_chunked(200)
             |> halt()
 
@@ -443,12 +444,14 @@ if Code.ensure_loaded?(Plug.Conn) do
     defp public_payload(_chat, %Event{type: :server_request_queued, payload: payload}),
       do: Map.take(payload, [:position])
 
+    defp public_payload(_chat, %Event{type: :run_failed, payload: payload, run_id: run_id}),
+      do: %{error: Chat.failure(run_id, payload).error}
+
     defp public_payload(_chat, %Event{type: type})
          when type in [
                 :run_started,
                 :run_finished,
                 :run_paused,
-                :run_failed,
                 :approval_requested,
                 :approval_decided,
                 :deferred_result_supplied
@@ -466,6 +469,7 @@ if Code.ensure_loaded?(Plug.Conn) do
         status: chat.status,
         active_run_id: chat.active_run_id,
         blocked: chat.blocked,
+        failure: chat.failure,
         output_guarded: chat.guarded?,
         draft: if(is_binary(answer), do: answer),
         draft_omitted: answer == :omitted,

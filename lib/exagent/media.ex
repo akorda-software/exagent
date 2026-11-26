@@ -42,7 +42,11 @@ defmodule ExAgent.Media do
           {:ok, Transcription.t()} | {:error, Error.t()}
   def transcribe(model, audio, opts \\ []), do: call(:transcribe, model, audio, opts)
 
-  @doc "Synthesize speech from text using the model and voice selected by the host."
+  @doc """
+  Synthesize speech using the model and voice selected by the host.
+  Buffered RIFF/WAVE results with open length fields are finalized before
+  returning the audio.
+  """
   @spec speak(ReqLLM.model_input(), String.t(), keyword()) ::
           {:ok, Speech.t()} | {:error, Error.t()}
   def speak(model, text, opts \\ []), do: call(:speak, model, text, opts)

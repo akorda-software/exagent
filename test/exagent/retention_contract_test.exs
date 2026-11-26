@@ -45,6 +45,33 @@ defmodule ExAgent.RetentionContractTest do
     end
   end
 
+  test "a stream fragment overflow reports a count rather than bytes" do
+    alias ExAgent.Models.Test, as: TestModel
+
+    events = List.duplicate({:text_delta, "x"}, 4097)
+    response = Message.new_response([%Part.Text{content: "unused"}], finish_reason: :stop)
+
+    agent =
+      ExAgent.new(model: %TestModel{script: [TestModel.stream(events, {:finish, response})]})
+
+    assert {:error,
+            %RunError{
+              reason:
+                {:retention_limit_exceeded, %{boundary: :stream, chunks: 4097, limit: 4096}},
+              partial: %{pending_response: pending}
+            }} = Enum.at(ExAgent.run_stream(agent, "count"), -1)
+
+    assert byte_size(Response.text(pending)) == 4096
+
+    assert [
+             "retention_limit_exceeded",
+             %{boundary: "stream", chunks: 4097, limit: 4096}
+           ] =
+             ExAgent.ErrorProjection.reason(
+               {:retention_limit_exceeded, %{boundary: :stream, chunks: 4097, limit: 4096}}
+             )
+  end
+
   defmodule InflateModel do
     use ExAgent.Capability
 

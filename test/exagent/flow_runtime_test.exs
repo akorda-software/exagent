@@ -811,7 +811,7 @@ defmodule ExAgent.FlowRuntimeTest do
         case cause do
           :usage ->
             {%{blocked | usage_limits: %ExAgent.UsageLimits{request_limit: 0}}, [],
-             {:usage_limit_exceeded, :request_limit, 0},
+             {:usage_limit_exceeded, :requests, 0},
              %{"reason" => "usage_limit_exceeded", "limit" => "request_limit"}}
 
           :deadline ->

@@ -13,7 +13,9 @@ defmodule ExAgent.Chat.AISDK do
   start parts. The host supplies the HTTP transport.
 
   The encoder streams root answer text and sends narration through the
-  transient `data-exagent-commentary` part. Protected drafts are hidden.
+  transient `data-exagent-commentary` part. Its ID is the Server event cursor.
+  A client accumulating `onData` deltas can use that ID to deduplicate a full
+  replay. Protected drafts are hidden.
   A confirmed terminal replaces provisional text with the accepted output.
   Approval, pause and cancellation uncertainty are status data parts.
   The host owns turn admission, approval and cancellation.
@@ -55,8 +57,10 @@ defmodule ExAgent.Chat.AISDK do
   def headers do
     [
       {"content-type", "text/event-stream"},
-      {"cache-control", "no-store"},
-      {"x-vercel-ai-ui-message-stream", "v1"}
+      {"cache-control", "no-cache"},
+      {"connection", "keep-alive"},
+      {"x-vercel-ai-ui-message-stream", "v1"},
+      {"x-accel-buffering", "no"}
     ]
   end
 
@@ -82,7 +86,7 @@ defmodule ExAgent.Chat.AISDK do
   defp encode(state, %Event{type: type} = event) when type in [:text_delta, :commentary_delta] do
     case Chat.delta(state.chat, event) do
       {:answer, text} -> text_delta(state, text)
-      {:commentary, text} -> data(state, "commentary", %{delta: text})
+      {:commentary, text} -> data(state, "commentary", %{delta: text}, Event.cursor(event))
       nil -> {state, []}
     end
   end
@@ -94,14 +98,18 @@ defmodule ExAgent.Chat.AISDK do
 
   defp encode(state, %Event{type: :run_finished, payload: payload}) do
     case accepted_text(payload) do
-      {:ok, text} -> finish(state, [final_text(state, text), frame(%{type: "finish"})])
-      _ -> fail(state)
+      {:ok, text} ->
+        finish(state, [final_text(state, text), finish_step(), frame(%{type: "finish"})])
+
+      _ ->
+        fail(state)
     end
   end
 
   defp encode(state, %Event{type: :run_paused}) do
     finish(state, [
       data_frame("status", %{status: :paused}),
+      finish_step(),
       frame(%{type: "finish", finishReason: "tool-calls"})
     ])
   end
@@ -117,7 +125,11 @@ defmodule ExAgent.Chat.AISDK do
         ])
 
       :uncertain ->
-        finish(state, [data_frame("status", %{status: :uncertain}), frame(%{type: "finish"})])
+        finish(state, [
+          data_frame("status", %{status: :uncertain}),
+          finish_step(),
+          frame(%{type: "finish"})
+        ])
 
       nil ->
         data(state, "status", %{status: :cancellation_unconfirmed})
@@ -146,7 +158,9 @@ defmodule ExAgent.Chat.AISDK do
   defp start(%{started?: true} = state), do: {state, []}
 
   defp start(state),
-    do: {%{state | started?: true}, frame(%{type: "start", messageId: state.run_id})}
+    do:
+      {%{state | started?: true},
+       [frame(%{type: "start", messageId: state.run_id}), frame(%{type: "start-step"})]}
 
   defp text_delta(state, ""), do: {state, []}
 
@@ -169,13 +183,17 @@ defmodule ExAgent.Chat.AISDK do
     ]
   end
 
-  defp data(state, part, data) do
+  defp data(state, part, data, id \\ nil) do
     {state, start} = start(state)
-    {state, [start, data_frame(part, data)]}
+    {state, [start, data_frame(part, data, id)]}
   end
 
-  defp data_frame(part, data),
-    do: frame(%{type: "data-exagent-" <> part, data: data, transient: true})
+  defp data_frame(part, data, id \\ nil) do
+    payload = %{type: "data-exagent-" <> part, data: data, transient: true}
+    frame(if(id, do: Map.put(payload, :id, id), else: payload))
+  end
+
+  defp finish_step, do: frame(%{type: "finish-step"})
 
   defp fail(state),
     do:

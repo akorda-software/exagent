@@ -1101,20 +1101,18 @@ defmodule ExAgent.Store.Postgres do
   end
 
   defp transaction_timeouts(repo, horizon) do
-    # Set the timeouts before the lock statement. Derive the lock wait from
-    # PostgreSQL's clock so skew on the calling node cannot change it.
+    # Derive the lock wait from SQL time. An elapsed horizon can still name
+    # an old epoch, so allow a minimal lock wait to compare the current owner.
     sql = """
     SELECT set_config('statement_timeout', '#{@transaction_timeout_ms}ms', true),
            set_config('lock_timeout',
-             (least($1::bigint, now_ms + #{@renewal_lock_timeout_ms}) - now_ms)::text || 'ms',
+             least(greatest($1::bigint - now_ms, 1), #{@renewal_lock_timeout_ms})::text || 'ms',
              true)
     FROM (SELECT #{@clock_sql} AS now_ms) AS store_clock
-    WHERE now_ms < $1
     """
 
     case private_query(repo, sql, [horizon]) do
       {:ok, %{rows: [[_, _]]}} -> :ok
-      {:ok, %{rows: []}} -> {:error, :lease_expired}
       {:error, _} = error -> error
       _ -> {:error, :invalid_store_clock}
     end

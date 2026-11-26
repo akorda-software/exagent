@@ -84,7 +84,7 @@ defmodule ExAgent.UsageLimits.WrapUpTest do
     owner = self()
     agent = tool_agent(owner)
 
-    assert {:error, %{reason: {:usage_limit_exceeded, :request_limit, 0}}} =
+    assert {:error, %{reason: {:usage_limit_exceeded, :requests, 0}}} =
              ExAgent.run(agent, "start", usage_limits: %UsageLimits{request_limit: 0})
 
     refute_received {:closing, _}

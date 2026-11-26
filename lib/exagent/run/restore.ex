@@ -4,11 +4,19 @@ defmodule ExAgent.Run.Restore do
   # rejoining, model/output preflight, writer opening and model reconciliation.
 
   alias ExAgent.{Model, ModelRequestParameters, Tool}
-  alias ExAgent.Continuation.{Capabilities, Frame, RequestData, Writer}
+  alias ExAgent.Continuation.{Capabilities, Frame, GuardrailEvidence, RequestData, Writer}
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
   alias ExAgent.Run
   alias ExAgent.Run.{Handoff, Loop, Output}
+
+  def protect_reconciled_response(state, record) do
+    if GuardrailEvidence.unreviewed_reconciled_response?(record) do
+      %{state | reconciled_response_index: length(Handoff.messages(state)) - 1}
+    else
+      state
+    end
+  end
 
   def validate_model_reconciliation(agent, record, config),
     do: validate_reconciled_model(agent, config, &Frame.restore(&1, record, config))

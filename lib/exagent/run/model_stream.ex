@@ -161,7 +161,8 @@ defmodule ExAgent.Run.ModelStream do
         {:error, Retention.error(:stream, acc.bytes + byte_size(chunk), limit)}
 
       acc.chunks >= 4096 ->
-        {:error, Retention.error(:stream, acc.chunks + 1, 4096)}
+        {:error,
+         {:retention_limit_exceeded, %{boundary: :stream, chunks: acc.chunks + 1, limit: 4096}}}
 
       true ->
         :ok

@@ -519,7 +519,7 @@ defmodule ExAgent.ContinuationHandoffTest do
     assert {:ok, [approval]} = Continuation.pending(store, limited_config.id)
     assert {:ok, %{continuation: ref}} = Continuation.decide(store, approval, :approve, @auth)
 
-    assert {:error, %{reason: {:usage_limit_exceeded, :request_limit, 3}}} =
+    assert {:error, %{reason: {:usage_limit_exceeded, :requests, 3}}} =
              ExAgent.resume(limited_root, ref, continuation: limited_config)
 
     refute_received {:leaf_after_resume, _}

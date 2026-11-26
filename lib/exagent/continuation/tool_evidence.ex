@@ -498,9 +498,16 @@ defmodule ExAgent.Continuation.ToolEvidence do
 
   # Only the request admission gates produce these attestations. Omit ledger
   # values, quota keys and wait times. The portable vocabulary is finite.
-  @usage_dimensions ~w(request_limit input_tokens output_tokens total_tokens budget_cents)a
+  @usage_limits %{
+    requests: "request_limit",
+    input_tokens: "input_tokens",
+    output_tokens: "output_tokens",
+    total_tokens: "total_tokens",
+    budget_cents: "budget_cents"
+  }
+  @usage_dimensions Map.keys(@usage_limits)
   def admission_cause({:usage_limit_exceeded, dimension, _}) when dimension in @usage_dimensions,
-    do: %{"reason" => "usage_limit_exceeded", "limit" => Atom.to_string(dimension)}
+    do: %{"reason" => "usage_limit_exceeded", "limit" => @usage_limits[dimension]}
 
   def admission_cause({:rate_limited, _, _}), do: %{"reason" => "rate_limited"}
   def admission_cause({:spend_budget_exceeded, _}), do: %{"reason" => "spend_budget_exceeded"}
@@ -508,8 +515,8 @@ defmodule ExAgent.Continuation.ToolEvidence do
   def admission_cause(:deadline_exceeded), do: %{"reason" => "deadline_exceeded"}
   def admission_cause(_), do: nil
 
-  @admission_causes Enum.map(@usage_dimensions, fn dim ->
-                      %{"reason" => "usage_limit_exceeded", "limit" => Atom.to_string(dim)}
+  @admission_causes Enum.map(Map.values(@usage_limits), fn limit ->
+                      %{"reason" => "usage_limit_exceeded", "limit" => limit}
                     end) ++
                       Enum.map(
                         ~w(rate_limited deadline_exceeded spend_budget_exceeded spend_budget_unavailable),

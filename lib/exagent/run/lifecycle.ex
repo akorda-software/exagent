@@ -105,6 +105,8 @@ defmodule ExAgent.Run.Lifecycle do
          {:ok, state} <- Restore.restore_children(state, record, config),
          :ok <- Restore.continuation_model_preflight(state),
          :ok <- Run.retention_input(state) do
+      state = Restore.protect_reconciled_response(state, record)
+
       opts =
         Keyword.merge(opts,
           continuation_record: record,

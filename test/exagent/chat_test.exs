@@ -221,6 +221,32 @@ defmodule ExAgent.ChatTest do
              Chat.apply_page(chat, changed)
   end
 
+  test "a failed root turn keeps a diagnostic after the draft is cleared" do
+    chat =
+      reduce(
+        view(),
+        [
+          event(1, :run_started),
+          delta(2, :text_delta, "Discarded"),
+          event(3, :run_failed,
+            payload: %{
+              type: :run,
+              reason: ["crashed", "private details"],
+              diagnostic: %{type: "crashed"}
+            }
+          )
+        ],
+        3
+      )
+
+    failure = %{run_id: "turn", error: %{type: :run, diagnostic: %{type: "crashed"}}}
+    assert %{status: :failed, failure: ^failure, turns: [], active_run_id: nil} = chat
+    assert Chat.draft(chat) == ""
+
+    assert %{status: :running, failure: nil} =
+             reduce(chat, [event(4, :run_started, run: "next")], 4)
+  end
+
   defp view(opts \\ []) do
     {chat, {:reset, _}} = Chat.apply_page(Chat.new("tenant", "chat"), page(opts))
     chat

@@ -191,7 +191,7 @@ defmodule ExAgent.StructuralScopeTest do
     replies = Enum.map(tasks, &Task.await/1)
     assert Enum.count(replies, &(&1 == :ok)) == 1
 
-    assert Enum.count(replies, &match?({:error, {:usage_limit_exceeded, :request_limit, 1}}, &1)) ==
+    assert Enum.count(replies, &match?({:error, {:usage_limit_exceeded, :requests, 1}}, &1)) ==
              1
 
     assert {:ok, total} = ExecutionScope.snapshot(scope)
@@ -216,7 +216,7 @@ defmodule ExAgent.StructuralScopeTest do
     assert :deny = ExecutionScope.decision(leaf2, %ExAgent.Tool{name: "effect"})
     assert {:ok, next} = ExecutionScope.join(restored, "B", model, [])
 
-    assert {:error, {:usage_limit_exceeded, :request_limit, 1}} =
+    assert {:error, {:usage_limit_exceeded, :requests, 1}} =
              ExecutionScope.admit_request(next, "request-B", model)
 
     assert {:ok, after_rejection} = ExecutionScope.export_tree(restored)

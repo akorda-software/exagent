@@ -70,12 +70,7 @@ defmodule Mix.Tasks.Exagent.Eval do
     format = opts[:format] || "text"
     if format not in ~w(text json junit), do: raise(ArgumentError, "invalid report format")
 
-    if opts[:save] && opts[:output] && Path.expand(opts[:save]) == Path.expand(opts[:output]),
-      do: raise(ArgumentError, "--save and --output must use distinct paths")
-
-    if opts[:baseline] && opts[:output] &&
-         Path.expand(opts[:baseline]) == Path.expand(opts[:output]),
-       do: raise(ArgumentError, "--baseline and --output must use distinct paths")
+    check_report_paths!(opts)
 
     case format do
       "text" -> evaluate(opts, format, Process.group_leader())
@@ -85,6 +80,27 @@ defmodule Mix.Tasks.Exagent.Eval do
     e ->
       Mix.shell().error(Exception.message(e))
       2
+  end
+
+  defp check_report_paths!(opts) do
+    for {left, right} <- [save: :output, baseline: :output, baseline: :save],
+        first = opts[left],
+        second = opts[right],
+        same_path?(first, second) do
+      raise ArgumentError, "--#{left} and --#{right} must use distinct paths"
+    end
+  end
+
+  defp same_path?(left, right) do
+    case {file_identity(left), file_identity(right)} do
+      {{:ok, first}, {:ok, second}} -> first == second
+      _ -> Path.expand(left) == Path.expand(right)
+    end
+  end
+
+  defp file_identity(path) do
+    with {:ok, stat} <- File.stat(path),
+         do: {:ok, {stat.major_device, stat.minor_device, stat.inode}}
   end
 
   defp evaluate(opts, format, device) do
@@ -149,6 +165,7 @@ defmodule Mix.Tasks.Exagent.Eval do
     report = combine(reports)
     include_content = Keyword.get(opts, :include_content, false)
     {:ok, json} = Report.to_map(report, include_content: include_content)
+    check_report_paths!(opts)
     if opts[:save], do: File.write!(opts[:save], Jason.encode!(json))
     rendered = render_report(format, report, json, include_content)
 

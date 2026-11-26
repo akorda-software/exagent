@@ -150,22 +150,20 @@ changelog. Los contratos públicos nuevos parten como candidatos.
 | Superficie | Estable | Candidata |
 |---|---|---|
 | Núcleo | `ExAgent`, `Result`, `RunContext`, `RunError`, `RunPaused`, `RequestError`, `ModelRetry`, `UsageLimits`, `CostGuard` | — |
-| Mensajes | `Message`, `Message.Request`, `Message.Response`, `Message.Usage`, `Message.Part` y sus partes. El historial y su códec JSON son portables y versionados. | `Message.Citation` y `Message.Citation.Range` |
+| Mensajes | `Message`, `Message.Request`, `Message.Response`, `Message.Usage`, `Message.Part`, `Message.Part.JobNotice`, `Message.Part.Retry`, `Message.Part.System`, `Message.Part.Text`, `Message.Part.Thinking`, `Message.Part.ToolCall`, `Message.Part.ToolReturn`, `Message.Part.User`. El historial y su códec JSON son portables y versionados. | `Message.Citation`, `Message.Citation.Range` |
 | Modelos y cuotas | `Model`, `ModelProfile`, `ModelSettings`, `ModelRequestParameters`, `Models.ReqLLM`, `Models.Fallback`, `Models.Test`, `RateLimiter`, `RateLimiter.Adapter`, `RateLimiter.Postgres`. Los perfiles ReqLLM tienen la cobertura indicada en la [guía de modelos](../guides/models-and-limits.md). | — |
-
-| Tools y extensiones | `Tool`, `Tools`, `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest` | `Guardrail`, `Judge`, `Classifier` y sus adaptadores, `Tool.Advisor`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore` y sus adaptadores |
-
-| Tools y extensiones | `Tool`, `Tools`, `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest` | `Guardrail`, `Judge`, `Tool.Advisor`, `Tool.CodeMode`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore` y sus adaptadores |
-
-| Presupuesto compartido | — | `UsageLimits.Budget`, `UsageLimits.Budget.Adapter`, `UsageLimits.Budget.Postgres` |
-| Tools y extensiones | `Tool`, `Tools`, `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest` | `Guardrail`, `Judge`, `Tool.Advisor`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore` y sus adaptadores |
-
-| Runtime y eventos | `Server` y `Server.Snapshot`, `AgentSupervisor`, `Conversations` y `Conversations.Registry`, `Runtime`, `PubSub` y sus adaptadores, `Event`, `Telemetry` | `Steering` |
-| Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy` y sus políticas, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
+| Presupuesto compartido | — | `UsageLimits.Budget`, `UsageLimits.Budget.Adapter`, `UsageLimits.Budget.Postgres`, `UsageLimits.WrapUp` |
+| Tools y extensiones | `Tool`, `Tools`, `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest` | `Guardrail`, `Judge`, `Judge.Approval`, `Tool.Advisor`, `Tool.CodeMode`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore`, `Tool.ResultStore.ETS`, `Tool.ResultStore.Postgres` |
+| Clasificación | — | `Verdict`, `Classifier`, `Classifier.Error`, `Classifier.NxServing`, `Classifier.ReqLLM`, `Classifier.Result` |
+| Media | — | `Media`, `Media.Error`, `Media.Image`, `Media.Images`, `Media.OCR`, `Media.Speech`, `Media.Transcription` |
+| Runtime y eventos | `Server`, `Server.Snapshot`, `AgentSupervisor`, `Conversations`, `Conversations.Registry`, `Runtime`, `PubSub`, `PubSub.Local`, `PubSub.None`, `PubSub.Phoenix`, `Event`, `Telemetry` | `Steering` |
+| Chat y transportes | — | `Chat`, `Chat.Reader`, `Chat.SSE`, `Chat.AISDK` |
+| Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy`, `Session.TurnPolicy.Initiative`, `Session.TurnPolicy.RoundRobin`, `Session.TurnPolicy.SupervisorPolicy`, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
 | Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Store.ContractCase`, `Continuation.DeferredCall`, `Continuation.Recovery` |
-| Contexto | `Memory`, `Memory.ETS`, `Memory.Postgres`, `Skill`, `Skills`, `Skills.Gate`, `Skills.Restore` | `Compaction`, `Compaction.Summary`, `Compaction.Memo`, `Compaction.ClearToolResults`, `Plan`, `Workspace` y sus backends |
+| Contexto | `Memory`, `Memory.ETS`, `Memory.Postgres`, `Skill`, `Skills`, `Skills.Gate`, `Skills.Restore` | `Compaction`, `Compaction.Summary`, `Compaction.Memo`, `Compaction.ClearToolResults`, `Plan`, `Workspace`, `Workspace.Backend`, `Workspace.Directory`, `Workspace.Memory`, `Workspace.Results`, `Workspace.Scratch` |
 | MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory` |
-| Pruebas, evaluación y observabilidad | `Eval.Online` con su cola local, `Observability.BoundedProcessor` | `Eval` y sus demás submódulos, `Fixture`, `Testing`, `Observability.OpenTelemetry`, `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
+| Pruebas y evaluación | `Eval.Online` con su cola local | `Case`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Online.Durable`, `Eval.Report`, `Eval.Result`, `Eval.Scenario`, `Eval.Suite`, `Fixture`, `Testing` |
+| Observabilidad | `Observability.BoundedProcessor` | `Observability.OpenTelemetry`, `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
 | Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval` |
 | Paquetes del checkout | — | `KinoExAgent` y `ExAgentAsh` |
 
@@ -694,11 +692,17 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   y cancela la petición si hay un veto. Los cassettes reciben texto ya
   revisado. La captura de contenido de intentos de modelo queda suprimida
   bajo este guard y se mantienen las métricas y el estado del intento.
+  C7 revisa las ventanas buffered de una respuesta conciliada al reanudar.
+  El Server y el progreso ocultan la respuesta pendiente. El guard de
+  salida conserva el control del valor final. Un veto confirma el cierre
+  con la decisión del guard, el desenlace del proveedor y su uso.
 
 - `Classifier` devuelve una etiqueta de un conjunto cerrado, confianza
   opcional y uso cualificado. Usa una pregunta de elección de ReqLLM stock
   o un Nx Serving del host. El guard clasificador de un run vivo ocupa una
-  admisión y su uso entra en el árbol. Eval lleva el uso al informe del
+  admisión y su uso entra en el árbol. El guard y la tool del clasificador
+  reservan y liquidan el presupuesto monetario heredado por inferencia.
+  Eval lleva el uso al informe del
   evaluador. Flow consume una etiqueta confirmada por el host.
   En C7, `Classifier.tool/2` registra el intento y el resultado como efecto
   de tool. La admisión rechaza guards clasificadores inline. Un efecto
@@ -1166,7 +1170,10 @@ a ReqLLM stock. El host selecciona modelo y opciones. Transcripción y OCR leen 
 con MIME. Voz e imagen reciben texto. El plazo incluye admisión de cuota
 y despacho. Un bucket TPM requiere una reserva explícita de tokens. Al
 liquidar se conserva la reserva de cuota sin convertirla en uso observado.
-Los límites de salida se aplican tras el decodificador stock.
+  Los límites de salida se aplican tras el decodificador stock.
+Voz finaliza longitudes abiertas de un WAV RIFF reconocible antes de
+entregar los bytes o guardarlos por referencia. Una duración de cero del
+resultado público de stock se conserva como medida normalizada.
 
 `Usage.units` contiene hasta cinco claves fijas. Los tiempos se guardan
 como milisegundos enteros. Cada entrada lleva valor, cobertura y
@@ -1176,6 +1183,8 @@ un subtotal conocido en parcial. Se mantienen separadas las medidas del
 host, los tokens y el coste estimado. El códec omite el mapa vacío y lee
 registros previos sin la clave. C7 conserva el uso aportado por el callback
 de la tool. Los estimadores del modelo de chat conservan su propio ámbito.
+La proyección marca `:partial` cuando existen unidades medidas y falta
+cobertura completa de tokens. El precio conserva su estado independiente.
 
 `Media.tools/1` activa operaciones por nombre y usa las fronteras comunes
 de tools. El host autoriza el acceso a la entrada por referencia. Un
@@ -1488,6 +1497,13 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   Un turno pausado o reanudado que se cancela pasa a `:idle` si sus efectos están resueltos o
   a `:blocked` mientras necesitan conciliación. `:reset_required` exige
   `reset/2`. La tabla está en el moduledoc y en la guía de runtime.
+- *Chat.* Una vista o un snapshot de SSE conserva el run y el diagnóstico
+  público del último turno fallido durante la vida del dueño. La vista usa
+  `:failed` si el dueño está ocioso y limpia ese estado al iniciar otro turno.
+  Las filas del prompt proceden del historial que confirma el dueño.
+  AI SDK 7 abre un step explícito, reemplaza su borrador con `reset-step` y
+  asigna el cursor de evento a cada parte transitoria de narración.
+  Las dos respuestas SSE deshabilitan buffering en nginx.
 - *Persistencia.* `health.persistence` y `payload.persistence` tienen una sola forma en Server y Session:
   `%{mode: :disabled | :snapshot | :atomic, status: :confirmed | :unconfirmed, revision, error}`. La operación
   cuyo guardado falla devuelve `{:error, %CheckpointError{}}`. `:checkpoint_pending`
@@ -1903,6 +1919,11 @@ solo dentro del horizonte confirmado. Si se pierde el acuse del latido, da
 `:recover_continuation_lease`. Los Jobs mantienen el cierre certificado de
 una negativa inicial sin efectos al llegar al plazo. El CAS de cierre no
 amplía el lease.
+
+Si la época cambió, una renovación rechazada por comparación de dueño
+devuelve `:stale_owner`; la época vigente vencida devuelve `:lease_expired`.
+PostgreSQL conserva una espera de bloqueo mínima si el horizonte solicitado
+ya venció para poder comparar la época vigente.
 
 Si un operador gana el CAS de cancelación, el writer adopta el cierre solo
 con un recibo del mismo registro y run. El agente devuelve `:cancelled`
@@ -2723,6 +2744,8 @@ texto, JUnit y stderr sugiere `--record-missing`.
 `mix exagent.eval --baseline` sale 1 por un veredicto de regresión o una
 regresión significativa y sale 2 si faltan pares comprobados. El gate
 absoluto sale 2 cuando la suite carece de notas y errores de target.
+El runner rechaza que `--save` o `--output` apunten al archivo del baseline.
+La identidad del archivo incluye enlaces simbólicos y duros.
 `Eval.calibration(report, evaluador, etiquetas)` cruza
 los scores con etiquetas humanas por caso o por `{caso, intento}` y devuelve `{:ok, %{n, tp, fp,
 tn, fn, tpr, tnr, balanced_accuracy, tpr_interval, tnr_interval, abstained, grading_errors,
@@ -3323,6 +3346,34 @@ Reabrir uno exige una entrada en el registro de decisiones.
   muestra en PostgreSQL privado inline y segmentado. Se comprueban
   revisión, valla, acuses, desenlaces, retry de lecturas, reconciliación
   de escrituras, uso cualificado y reanudación v1.
+
+### 2026-11-26 — Bordes de la QA de la ola 25
+
+- **Problema.** La conciliación podía publicar un terminal vetado. ETS y
+  PostgreSQL discrepaban al renovar una época sustituida. La QA reprodujo
+  narración duplicada, errores de turno invisibles, unidades mal proyectadas
+  y rutas de Eval capaces de sobrescribir el baseline. G3 observó un WAV
+  abierto. El guard y la tool del clasificador omitían el saldo heredado.
+- **Decisión.** Leer el acuse de conciliación y revisar su respuesta como
+  buffered antes de entregarla. El CAS de fallo conserva el resultado del
+  proveedor y su contabilidad. La renovación coteja la época. Chat y SSE
+  llevan el diagnóstico público y un ID estable para narración. Las
+  razones distinguen fragmentos de bytes y usan `:requests` en vivo. La
+  prueba persistida de admisión conserva el campo de límite `request_limit`.
+  Las unidades parciales conservan evidencia. Eval coteja archivos y Media
+  finaliza las longitudes RIFF abiertas. Cada inferencia del clasificador
+  aplica el protocolo de reserva y liquidación común.
+- **Alternativas.** Exigir un guard adicional de salida dejaría el contrato
+  de ventanas incompleto. Deduplicar por texto confundiría deltas iguales.
+  Comparar rutas como texto perdería alias del sistema de archivos.
+  Registrar un WAV abierto mantiene el rechazo de lectores estrictos.
+- **Impacto y migración.** Ajustar lectores de chat, razones de límite y
+  cobertura. Los datos C7 existentes sirven para identificar la respuesta.
+  La configuración del host conserva la autoridad de `:model_ref`.
+  [Migración](../guides/migration.md#apply-the-wave-25-qa-fixes)
+- **Evidencia.** Regresiones de conciliación y lease en ETS y PostgreSQL
+  inline y segmentado. Sondas de QA, SDK 7, CLI, medios en loopback y
+  estabilidad del mapa público.
 
 ### 2026-11-26 — Asignaciones de Telemetry y prefijos de stream (LOAD-w25, 2, 3 y 6)
 

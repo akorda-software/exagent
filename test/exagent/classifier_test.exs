@@ -175,7 +175,7 @@ defmodule ExAgent.ClassifierTest do
     assert streamed.request_count == 2
     assert streamed.usage == result.usage
 
-    assert {:error, %{reason: {:usage_limit_exceeded, :request_limit, 1}, partial: partial}} =
+    assert {:error, %{reason: {:usage_limit_exceeded, :requests, 1}, partial: partial}} =
              ExAgent.run(agent, "start", usage_limits: %UsageLimits{request_limit: 1})
 
     assert partial.request_count == 1

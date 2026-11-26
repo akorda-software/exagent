@@ -458,6 +458,28 @@ defmodule ExAgent.EvalFixtureTest do
       baseline = File.read!("baseline.json")
       assert %{"results" => [_]} = Jason.decode!(baseline)
 
+      File.ln_s!("baseline.json", "baseline-alias.json")
+      File.ln!("baseline.json", "baseline-hardlink.json")
+      File.ln_s!(".", "report-dir")
+
+      for {flag, path} <- [
+            {"--output", "baseline-alias.json"},
+            {"--save", "./baseline.json"},
+            {"--save", "baseline-alias.json"},
+            {"--output", "baseline-hardlink.json"},
+            {"--output", "report-dir/baseline.json"}
+          ] do
+        assert {{2, ""}, stderr} =
+                 with_io(:stderr, fn ->
+                   with_io(fn ->
+                     runner.(["--format", "json", "--baseline", "baseline.json", flag, path])
+                   end)
+                 end)
+
+        assert stderr =~ "--baseline and #{flag} must use distinct paths"
+        assert File.read!("baseline.json") == baseline
+      end
+
       for format <- ~w(json junit) do
         assert {{2, ""}, stderr} =
                  with_io(:stderr, fn ->

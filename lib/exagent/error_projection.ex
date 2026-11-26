@@ -95,6 +95,10 @@ defmodule ExAgent.ErrorProjection do
 
   defp project(%module{}, _), do: %{exception: Atom.to_string(module)}
 
+  defp project({:retention_limit_exceeded, %{boundary: :stream, chunks: chunks, limit: limit}}, _)
+       when is_integer(chunks) and chunks >= 0 and is_integer(limit) and limit >= 0,
+       do: ["retention_limit_exceeded", %{boundary: "stream", chunks: chunks, limit: limit}]
+
   defp project({:retention_limit_exceeded, %{boundary: boundary, bytes: bytes, limit: limit}}, _)
        when boundary in [
               :response,

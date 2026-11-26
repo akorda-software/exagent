@@ -9,8 +9,9 @@ defmodule ExAgent.Result do
   destination ID and keeps the originating model in `model` for the next turn.
 
   `usage_status` describes the available usage measurements. `:complete`
-  covers the full input and output counts, `:partial` carries a known subtotal
-  and `:unknown` indicates no measured counts. `cost_cents` is the full
+  covers the full input and output token counts with no partial dimensions.
+  `:partial` carries a known subtotal or non-token measurements without full
+  token coverage. `:unknown` indicates no measured counts. `cost_cents` is the full
   estimated price when known. Read any subtotal in
   `usage.accounting["cost"]["subtotal_cents"]`.
 

@@ -88,12 +88,16 @@ defmodule ExAgent.UsageCoverage do
     do: coverage in ["available", "partial"] and is_number(subtotal)
 
   defp status(usage, complete?) do
+    units = Map.values(usage.units)
+
     cond do
       complete? and Usage.complete?(usage) and
-          "partial" not in Map.values(usage.accounting["availability"]) ->
+        "partial" not in Map.values(usage.accounting["availability"]) and
+          not Enum.any?(units, &(&1["availability"] == "partial")) ->
         :complete
 
-      map_size(Usage.known_measurements(usage)) > 0 ->
+      map_size(Usage.known_measurements(usage)) > 0 or
+          Enum.any?(units, &(&1["availability"] in ["available", "partial"])) ->
         :partial
 
       true ->

@@ -1166,6 +1166,9 @@ defmodule ExAgent.Continuation do
   the codec, Model's no-IO resume preflight, and output profile checks. An
   authorized proposal can still fail validation. The Store receipt confirms
   the write. No Model request or after-model hook is executed by this operation.
+  When the root agent resumes, the buffered response passes its stream windows
+  and the final value passes its output guard. Either veto closes the turn
+  while preserving the provider outcome and usage.
   """
   @spec reconcile_model(Store.scoped(), String.t(), String.t(), map(), keyword()) ::
           {:ok, admin_reply()} | {:error, term()}
@@ -1212,6 +1215,9 @@ defmodule ExAgent.Continuation do
   and codec for the effect's `:leaf` from `get/2`. After authorization, the
   codec and no-IO model preflight check the captured request with the proposed
   key. A rejection preserves the uncertain intent for reconciliation.
+  The preflight relies on the host's declared `:model_ref` for identity. Give
+  each backend and configuration that must be distinguished its own versioned
+  reference and resolve it with the trusted definition and codec.
   Replaying a confirmed receipt works without the agent and codec.
 
   Resume needs a new claim and intent acknowledgement before dispatch.

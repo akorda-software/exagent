@@ -872,6 +872,9 @@ leaf agent as `:agent` and its versioned configuration and codec as
 `:continuation`, as for `reconcile_model/5`. After authorization, ExAgent
 checks the stored request with the proposed key before committing. A rejected
 retry leaves the original intent available for reconciliation.
+The preflight relies on the host's declared `:model_ref` for model identity.
+Use distinct versioned references for backend configurations that recovery
+must distinguish.
 Composition and Flow tool retries return
 `{:error, :unsupported_operation}` for a valid effect binding. Malformed
 bindings or missing acceptance on a supported effect return
@@ -916,6 +919,11 @@ Model reconciliation checks the proposal's data and portability, then calls
 the authorizer with that proposal. Codec and adapter validation run after
 authorization. An authorized proposal can still fail those checks. Use the
 successful Store receipt to confirm that the record was updated.
+
+On root agent resume, a guarded reconciled answer passes buffered stream
+windows and the final value passes the output guard. The Server withholds
+the pending response from its history. A veto closes the turn and keeps the
+confirmed provider outcome and usage in the journal.
 
 Authorizing an effect retry retires the original effect ID. Reconcile a
 response or tool receipt against the attempt that produced it. Evidence

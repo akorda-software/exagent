@@ -709,6 +709,23 @@ defmodule ExAgent.Run.ModelRequest do
 
   defp review_supplied(_, _, :model), do: :ok
 
+  def review_restored(%{reconciled_response_index: nil}, _response), do: :ok
+
+  def review_restored(state, response) do
+    case StreamGuard.response(StreamGuard.new(state), response) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        state = %{state | messages: Enum.drop(state.messages, -1)}
+
+        case reason do
+          %Rejection{} -> stream_rejected(state, reason)
+          _ -> Run.fail(state, reason)
+        end
+    end
+  end
+
   defp stream_rejected(state, %Rejection{reason: reason, hash: hash}) do
     if fixture = state.execution_scope.fixture do
       if fixture.mode in [:record, :record_missing], do: ExAgent.Fixture.abort(fixture)

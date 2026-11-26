@@ -114,6 +114,12 @@ defmodule ExAgent.Run.Result do
 
   def result(output, %Run{} = state, status) do
     messages = Handoff.messages(state)
+
+    messages =
+      if state.reconciled_response_index && status not in [:succeeded, :paused],
+        do: List.delete_at(messages, state.reconciled_response_index),
+        else: messages
+
     new = Enum.drop(messages, Handoff.origin_index(state))
 
     result = %{

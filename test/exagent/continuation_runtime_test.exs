@@ -518,7 +518,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
 
       assert {:error,
               %ExAgent.RunError{
-                reason: {:usage_limit_exceeded, :request_limit, 1},
+                reason: {:usage_limit_exceeded, :requests, 1},
                 partial: %{request_count: 1, tool_calls: 1}
               }} = result
 
@@ -955,7 +955,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
   test "an agent with an earlier effect cannot rewind to its initial request", %{store: store} do
     agent = %{agent(self()) | usage_limits: %ExAgent.UsageLimits{request_limit: 1}}
 
-    assert {:error, %{reason: {:usage_limit_exceeded, :request_limit, 1}}} =
+    assert {:error, %{reason: {:usage_limit_exceeded, :requests, 1}}} =
              ExAgent.run(agent, "save", continuation: config(store))
 
     assert_received :model_first
@@ -2275,7 +2275,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
 
     assert {:error,
             %ExAgent.RunError{
-              reason: {:usage_limit_exceeded, :request_limit, 1},
+              reason: {:usage_limit_exceeded, :requests, 1},
               partial: %{request_count: 1, usage: %{input_tokens: 1}, tool_calls: 1}
             }} = ExAgent.resume(relaxed, reference, opts)
 

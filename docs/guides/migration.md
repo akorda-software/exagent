@@ -24,6 +24,34 @@ the integration before upgrading to a new minor. Replace calls to internal
 modules or hidden functions with a documented public API.
 [Support policy](support.md#api-stability)
 
+### Apply the wave 25 QA fixes
+
+- When resuming a guarded root continuation, handle `:stream` and
+  `:output` failures from a reconciled answer as terminal guardrail failures.
+  Treat the reconciliation receipt as evidence of the provider response.
+  In Store renewal consumers, handle `:stale_owner` for a superseded
+  epoch and `:lease_expired` for the current expired epoch.
+- Render `chat.failure` for the last failed turn on the current owner.
+  Chat status can be `:failed` when that owner is idle. For an immediate
+  prompt row, render the locally submitted text under the admission run ID.
+  Deduplicate transient AI SDK commentary by its `id` when accumulating
+  `onData` across a full replay. Use the headers returned by
+  `Chat.AISDK.headers/0`.
+- Match `{:usage_limit_exceeded, :requests, count}` for the live request
+  threshold. The struct field and durable admission error's `limit` value
+  still use `request_limit`. Use
+  `accounting: :estimated` in an additional limits struct when the
+  applicable policies should stay estimated. For a stream fragment
+  overflow read `chunks`. Byte limits still report `bytes`.
+- Read non-token measurements from `usage.units`. A units-only report now
+  projects as `:partial`. A zero duration exposed by stock ReqLLM produces
+  a normalized zero in milliseconds. Read `cost_status` independently.
+  Buffered speech finalizes open WAV lengths before delivering the bytes.
+- Include classifier guard and tool inference when sizing a shared
+  `spend_budget`. A denial can stop the classifier before dispatch.
+  For Eval CI, give `--baseline`, `--save` and `--output` distinct
+  files. Symlinks and hard links to the baseline count as the same file.
+
 ### Adopt decision classifiers
 
 Use `Classifier.new/1` with a stock Decisions or Nx Serving adapter when

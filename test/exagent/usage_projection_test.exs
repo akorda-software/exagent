@@ -5,7 +5,7 @@ defmodule ExAgent.UsageProjectionTest do
   alias ExAgent.Message.{Part, Usage}
   alias ExAgent.Models.Test
 
-  for report <- [:default, :absent, :subtotal, :zero, :cost_only, :cache_subtotal] do
+  for report <- [:default, :absent, :subtotal, :zero, :cost_only, :cache_subtotal, :media_only] do
     @report report
 
     test "run, request, attempt, Job and Event agree on #{@report} use" do
@@ -100,6 +100,21 @@ defmodule ExAgent.UsageProjectionTest do
   defp sample(:cache_subtotal) do
     usage = Usage.normalized(%{input_tokens: 3, output_tokens: 2, cached_tokens: 0})
     usage = put_in(usage.accounting["availability"]["cache_read"], "partial")
+    {%Test{script: ["done"], usage: usage}, usage, :partial, "normalized", nil, nil}
+  end
+
+  defp sample(:media_only) do
+    usage = %{
+      Usage.normalized(%{})
+      | units: %{
+          "input_characters" => %{
+            "value" => 3,
+            "availability" => "available",
+            "quality" => "measured"
+          }
+        }
+    }
+
     {%Test{script: ["done"], usage: usage}, usage, :partial, "normalized", nil, nil}
   end
 

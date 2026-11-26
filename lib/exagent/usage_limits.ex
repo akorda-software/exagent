@@ -13,10 +13,14 @@ defmodule ExAgent.UsageLimits do
   Set limits on the agent or pass `usage_limits:` to a direct run, stream,
   resume or Server turn. The lowest threshold applies for each dimension.
   If any of the applicable policies uses `:strict` accounting, the run uses
-  `:strict`. Resuming also retains the limits saved in the continuation.
+  `:strict`. A new `%UsageLimits{}` defaults to `:strict`, even if it sets only
+  a request or tool threshold. Pass `accounting: :estimated` explicitly when
+  tightening an estimated policy. Resuming retains the saved limits too.
 
   Any `nil` threshold is unchecked. When a limit is exceeded the run terminates with
-    a `RunError` with reason `{:usage_limit_exceeded, which, value}`.
+  a `RunError` with reason `{:usage_limit_exceeded, dimension, value}`. Dimensions
+  are `:requests`, `:total_tokens`, `:input_tokens`, `:output_tokens`,
+  `:tool_calls` and `:budget_cents`.
 
   * `request_limit` / `total_tokens_limit` / `input_tokens_limit` /
     `output_tokens_limit` — checked before each model request.
@@ -233,7 +237,7 @@ defmodule ExAgent.UsageLimits do
           {:error, :cost_unknown}
 
         exceeds?(limits.request_limit, request_count) ->
-          {:error, {:usage_limit_exceeded, :request_limit, request_count}}
+          {:error, {:usage_limit_exceeded, :requests, request_count}}
 
         exceeds?(limits.total_tokens_limit, total) ->
           {:error, {:usage_limit_exceeded, :total_tokens, total}}

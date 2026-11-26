@@ -5,10 +5,16 @@ defmodule ExAgent.Chat.AISDKTest do
   alias ExAgent.Chat.AISDK
 
   test "v7 message framing keeps narration transient and replaces the provisional answer" do
-    assert {"x-vercel-ai-ui-message-stream", "v1"} in AISDK.headers()
+    assert Map.new(AISDK.headers()) == %{
+             "content-type" => "text/event-stream",
+             "cache-control" => "no-cache",
+             "connection" => "keep-alive",
+             "x-vercel-ai-ui-message-stream" => "v1",
+             "x-accel-buffering" => "no"
+           }
 
-    {state, chunks} =
-      encode(encoder(), [
+    events =
+      [
         event(1, :run_started),
         event(2, :commentary_delta, %{text: "Progress", output_guarded?: false}),
         event(3, :text_delta, %{text: "Draft", output_guarded?: false}),
@@ -20,12 +26,17 @@ defmodule ExAgent.Chat.AISDKTest do
             root_run_id: "ancestor"
         },
         event(6, :run_finished, terminal("Accepted"))
-      ])
+      ]
+
+    {state, chunks} = encode(encoder(), events)
+    assert {_, ^chunks} = encode(encoder(), events)
 
     assert [
              %{"type" => "start", "messageId" => "turn"},
+             %{"type" => "start-step"},
              %{
                "type" => "data-exagent-commentary",
+               "id" => "owner:2",
                "data" => %{"delta" => "Progress"},
                "transient" => true
              },
@@ -35,6 +46,7 @@ defmodule ExAgent.Chat.AISDKTest do
              %{"type" => "text-start", "id" => id},
              %{"type" => "text-delta", "id" => id, "delta" => "Accepted"},
              %{"type" => "text-end", "id" => id},
+             %{"type" => "finish-step"},
              %{"type" => "finish"},
              :done
            ] = chunks
@@ -59,14 +71,16 @@ defmodule ExAgent.Chat.AISDKTest do
 
     assert Enum.map(chunks, &type/1) == [
              "start",
+             "start-step",
              "text-start",
              "text-delta",
              "text-end",
+             "finish-step",
              "finish",
              :done
            ]
 
-    assert %{"delta" => ~s({"value":7})} = Enum.at(chunks, 2)
+    assert %{"delta" => ~s({"value":7})} = Enum.at(chunks, 3)
 
     {state, chunks} =
       encode(encoder(true), [
@@ -77,16 +91,17 @@ defmodule ExAgent.Chat.AISDKTest do
       ])
 
     assert AISDK.finished?(state)
-    assert Enum.map(chunks, &type/1) == ["start", "error", :done]
+    assert Enum.map(chunks, &type/1) == ["start", "start-step", "error", :done]
     refute inspect(chunks) =~ "Unconfirmed secret"
   end
 
   test "each cancellation has its own acknowledgement semantics" do
     for {status, persistence, expected, finished?} <- [
-          {:cancelled_before_start, :confirmed, ["start", "data-exagent-status", "abort", :done],
-           true},
-          {:uncertain, :confirmed, ["start", "data-exagent-status", "finish", :done], true},
-          {:cancelled, :unconfirmed, ["start", "data-exagent-status"], false}
+          {:cancelled_before_start, :confirmed,
+           ["start", "start-step", "data-exagent-status", "abort", :done], true},
+          {:uncertain, :confirmed,
+           ["start", "start-step", "data-exagent-status", "finish-step", "finish", :done], true},
+          {:cancelled, :unconfirmed, ["start", "start-step", "data-exagent-status"], false}
         ] do
       event =
         event(1, :server_request_cancelled, %{

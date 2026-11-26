@@ -73,6 +73,46 @@ defmodule ExAgent.MediaTest do
     assert d.json["include_image_base64"] == false
   end
 
+  test "zero duration from stock media is retained as a qualified measurement" do
+    {server, url} = serve()
+    :ok = MCPHTTPServer.handler(server, fn _ -> json(200, %{"text" => "", "duration" => 0.0}) end)
+
+    assert {:ok, %Transcription{duration_in_seconds: duration} = transcript} =
+             Media.transcribe(@transcription, {:binary, @wave, "audio/wav"}, openai(url))
+
+    assert duration == 0.0
+    assert unit(transcript, "audio_input_milliseconds", 0, "normalized")
+  end
+
+  test "buffered speech finalizes open RIFF and data lengths at the actual chunk offsets" do
+    {server, url} = serve()
+
+    fmt =
+      <<"fmt ", 16::little-32, 1::little-16, 1::little-16, 24_000::little-32, 48_000::little-32,
+        2::little-16, 16::little-16>>
+
+    samples = <<37::little-signed-16, -24::little-signed-16>>
+    # The ancillary chunk has an odd size and one byte of RIFF padding.
+    chunks = fmt <> <<"JUNK", 3::little-32, "tag", 0>>
+
+    open =
+      <<"RIFF", 0xFFFFFFFF::little-32, "WAVE", chunks::binary, "data", 0xFFFFFFFF::little-32,
+        samples::binary>>
+
+    closed =
+      <<"RIFF", byte_size(open) - 8::little-32, "WAVE", chunks::binary, "data",
+        byte_size(samples)::little-32, samples::binary>>
+
+    opts = openai(url, output_format: :wav)
+
+    for {body, expected} <- [{open, closed}, {closed, closed}, {@wave, @wave}] do
+      :ok =
+        MCPHTTPServer.handler(server, fn _ -> {200, [{"content-type", "audio/wav"}], body} end)
+
+      assert {:ok, %Speech{audio: ^expected}} = Media.speak(@speech, "hello", opts)
+    end
+  end
+
   test "input limits and an unquoted TPM bucket reject before dispatch" do
     {server, url} = serve()
     opts = openai(url)

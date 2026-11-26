@@ -24,6 +24,17 @@ defmodule ExAgent.Chat do
   offsets within the current revision. The reducer retains only the cursors,
   active drafts and controls. The caller owns authorization, subscriptions and
   any acknowledgement of a batch.
+
+  When a root turn fails, `failure` holds its run ID and public diagnostic.
+  An idle owner with a failed last turn projects as `:failed`. An owner that
+  needs recovery still projects as `:blocked`. The next turn clears the
+  failure, and history pages restore it for the lifetime of the same owner.
+
+  Transcript rows come from history pages. A newly admitted prompt enters
+  the transcript when the owner commits its turn history. To show it
+  immediately, keep the submitted prompt in the client under its admitted
+  run ID and reconcile it with the terminal history update. The turn controls
+  contain IDs and status.
   """
 
   alias ExAgent.{Event, Options, RuntimeIdentity, Server}
@@ -45,6 +56,7 @@ defmodule ExAgent.Chat do
     :active_run_id,
     :blocked,
     :cancellation,
+    :failure,
     status: :unavailable,
     guarded?: true,
     turns: [],
@@ -57,6 +69,7 @@ defmodule ExAgent.Chat do
   @type row_update :: {:reset | :append | :prepend, [row()]}
   @type blockage :: :lease | :checkpoint | :recovery | nil
   @type cancellation :: :cancelled_before_start | :cancelled | :uncertain | :unconfirmed
+  @type failure :: %{run_id: String.t(), error: map()}
   @type t :: %__MODULE__{
           namespace: String.t() | nil,
           agent_id: String.t(),
@@ -67,8 +80,16 @@ defmodule ExAgent.Chat do
           active_run_id: String.t() | nil,
           blocked: blockage(),
           cancellation: %{run_id: String.t(), status: cancellation()} | nil,
+          failure: failure() | nil,
           status:
-            :idle | :running | :paused | :blocked | :reset_required | :superseded | :unavailable,
+            :idle
+            | :running
+            | :paused
+            | :failed
+            | :blocked
+            | :reset_required
+            | :superseded
+            | :unavailable,
           guarded?: boolean(),
           turns: [Server.turn()],
           approvals: [ApprovalRequest.t()],
@@ -112,6 +133,8 @@ defmodule ExAgent.Chat do
           {page.before, {:reset, rows(page)}}
       end
 
+    failure = page[:failure]
+
     chat = %{
       chat
       | emitter_id: page.emitter_id,
@@ -120,9 +143,10 @@ defmodule ExAgent.Chat do
         before: before,
         active_run_id: page.active_run_id,
         guarded?: page.output_guarded?,
-        status: page.status,
+        status: if(page.status == :idle and failure != nil, do: :failed, else: page.status),
         blocked: blockage(chat, page),
         cancellation: if(chat.emitter_id == page.emitter_id, do: chat.cancellation),
+        failure: failure,
         answer_draft: restore_draft(page, :draft),
         commentary_draft: restore_draft(page, :commentary)
     }
@@ -248,6 +272,12 @@ defmodule ExAgent.Chat do
   def cancellation_confirmation(_payload), do: nil
 
   @doc false
+  def failure(run_id, payload) do
+    error = Map.take(payload, [:type, :diagnostic])
+    %{run_id: run_id, error: error}
+  end
+
+  @doc false
   def admission_evidence(chat, request_id, events) do
     latest(chat, events, fn
       %Event{request_id: ^request_id, type: :server_request_cancelled, payload: payload} ->
@@ -292,7 +322,7 @@ defmodule ExAgent.Chat do
   defp reduce_root(chat, %Event{type: :run_started} = event) do
     chat
     |> clear_drafts()
-    |> Map.merge(%{active_run_id: event.run_id, status: :running, blocked: nil})
+    |> Map.merge(%{active_run_id: event.run_id, status: :running, blocked: nil, failure: nil})
     |> put_turn(event, :running, :first)
   end
 
@@ -325,8 +355,14 @@ defmodule ExAgent.Chat do
   defp reduce_root(chat, %Event{type: :run_paused} = event),
     do: chat |> finish_turn(event, :paused) |> put_turn(event, :paused, :first)
 
-  defp reduce_root(chat, %Event{type: type} = event) when type in [:run_finished, :run_failed],
+  defp reduce_root(chat, %Event{type: :run_finished} = event),
     do: finish_turn(chat, event, :idle)
+
+  defp reduce_root(chat, %Event{type: :run_failed} = event) do
+    chat = finish_turn(chat, event, :failed)
+    status = if chat.status == :idle, do: :failed, else: chat.status
+    %{chat | status: status, failure: failure(event.run_id, event.payload)}
+  end
 
   defp reduce_root(%{active_run_id: id} = chat, %Event{run_id: id} = event) do
     case delta(chat, event) do

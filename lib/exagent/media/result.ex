@@ -119,7 +119,7 @@ end
 defmodule ExAgent.Media.Result do
   @moduledoc false
 
-  alias ExAgent.Media.{Image, Images, OCR, Speech, Transcription}
+  alias ExAgent.Media.{Image, Images, OCR, Speech, Transcription, WAV}
   alias ExAgent.Message.Usage
   alias ExAgent.Retention
 
@@ -158,9 +158,14 @@ defmodule ExAgent.Media.Result do
 
     if is_binary(result.audio) and byte_size(result.audio) > 0 and
          media?(result.media_type, "audio/") do
+      audio =
+        if result.media_type == "audio/wav" and byte_size(result.audio) <= limits.max_output_bytes,
+          do: WAV.finalize(result.audio),
+          else: result.audio
+
       bounded(
         %Speech{
-          audio: result.audio,
+          audio: audio,
           media_type: result.media_type,
           format: result.format,
           duration_in_seconds: duration,
@@ -261,9 +266,9 @@ defmodule ExAgent.Media.Result do
   defp duration(n) when is_number(n) and n >= 0 and n <= 9_007_199_254_740, do: n
   defp duration(_), do: nil
 
-  # Stock can infer duration from the end of the last segment. A normalized
-  # zero cannot distinguish actual silence from omitted segment timing.
-  defp millis(seconds) when is_number(seconds) and seconds > 0,
+  # Stock can report duration or infer it from segments. The public result
+  # carries the normalized value and uses nil for an unavailable duration.
+  defp millis(seconds) when is_number(seconds),
     do: measurement(round(seconds * 1000), "normalized")
 
   defp millis(_), do: Usage.unavailable_unit()

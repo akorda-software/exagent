@@ -176,10 +176,10 @@ defmodule ExAgent.ServerRunOptionsTest do
 
     other = start_supervised!({Server, agent: agent}, id: :definition_cap)
 
-    assert {:error, %ExAgent.RunError{reason: {:usage_limit_exceeded, :request_limit, 1}}} =
+    assert {:error, %ExAgent.RunError{reason: {:usage_limit_exceeded, :requests, 1}}} =
              Server.chat(other, "use definition cap", usage_limits: %{limits | request_limit: 3})
 
-    assert {:error, %ExAgent.RunError{reason: {:usage_limit_exceeded, :request_limit, 0}}} =
+    assert {:error, %ExAgent.RunError{reason: {:usage_limit_exceeded, :requests, 0}}} =
              Server.chat(other, "refuse before model", usage_limits: limits)
   end
 
@@ -246,7 +246,7 @@ defmodule ExAgent.ServerRunOptionsTest do
                authorize: fn :operator, :approve, _ -> {:ok, "operator"} end
              )
 
-    assert {:error, %ExAgent.RunError{reason: {:usage_limit_exceeded, :request_limit, 1}}} =
+    assert {:error, %ExAgent.RunError{reason: {:usage_limit_exceeded, :requests, 1}}} =
              Server.resume(server, reference,
                usage_limits: %UsageLimits{request_limit: 3, accounting: :estimated}
              )

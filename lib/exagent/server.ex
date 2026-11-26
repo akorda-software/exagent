@@ -141,6 +141,7 @@ defmodule ExAgent.Server do
               output_guarded?: false,
               usage: Usage.sum([]),
               status: :idle,
+              last_failure: nil,
               current: nil,
               last_activity: nil,
               idle_timeout: :infinity,
@@ -603,8 +604,9 @@ defmodule ExAgent.Server do
   policy hide assistant text without acceptance evidence, even with a plain
   agent definition. Confirming a failed snapshot save can reveal an existing
   row and expire old cursors.
-  The `:chat` projection also returns `{:job_notice, %ExAgent.Message.Part.JobNotice{}}`
-  for host activity. The page reports the owner, event cursor and status at the same instant.
+  The `:chat` projection returns `{:job_notice, %ExAgent.Message.Part.JobNotice{}}`
+  for host activity and a `:failure` field with the owner's last turn
+  diagnostic. The page reports the owner, event cursor and status at the same instant.
   With `include_draft: true`, it also returns `:active_run_id`, `:draft`,
   `:commentary`, `:stream_checked?` and `:draft_limit` for rebuilding a streaming view.
   The drafts contain the active root run's answer and narration respectively,
@@ -2124,6 +2126,7 @@ defmodule ExAgent.Server do
     %{
       state
       | status: :running,
+        last_failure: nil,
         current: %{
           ref: task.ref,
           kind:
@@ -2254,6 +2257,11 @@ defmodule ExAgent.Server do
         {:ok, result} -> {:run_finished, Event.result_payload(result)}
         {:error, reason} -> {:run_failed, Event.error_payload(reason)}
       end
+
+    state =
+      if type == :run_failed,
+        do: %{state | last_failure: ExAgent.Chat.failure(cur.run_id, payload)},
+        else: state
 
     broadcast(state, type, cur, Map.put(payload, :persistence, persistence(state)))
   end
@@ -2750,6 +2758,7 @@ defmodule ExAgent.Server do
       state
       | history: [],
         history_index: HistoryPage.new([]),
+        last_failure: nil,
         usage: Usage.sum([]),
         output_guarded?: state.definition_output_guarded?
     }
@@ -2819,6 +2828,11 @@ defmodule ExAgent.Server do
            ),
          {:ok, messages} <- Snapshot.messages(snapshot),
          {:ok, model} <- ExAgent.Continuation.Frame.model_from_record(agent, record, config) do
+      messages =
+        if ExAgent.Continuation.GuardrailEvidence.unreviewed_reconciled_response?(record),
+          do: Enum.drop(messages, -1),
+          else: messages
+
       status =
         case record["execution"]["state"] do
           state when state in ~w(pending ready) ->

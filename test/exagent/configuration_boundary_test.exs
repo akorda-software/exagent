@@ -100,10 +100,10 @@ defmodule ExAgent.ConfigurationBoundaryTest do
       agent = ExAgent.new(model: watched(), usage_limits: limits.(definition))
       opts = [usage_limits: limits.(execution)]
 
-      assert {:error, %ExAgent.RunError{reason: {:usage_limit_exceeded, :request_limit, 0}}} =
+      assert {:error, %ExAgent.RunError{reason: {:usage_limit_exceeded, :requests, 0}}} =
                ExAgent.run(agent, "go", opts)
 
-      assert {:error, %ExAgent.RunError{reason: {:usage_limit_exceeded, :request_limit, 0}}} =
+      assert {:error, %ExAgent.RunError{reason: {:usage_limit_exceeded, :requests, 0}}} =
                agent |> ExAgent.run_stream("go", opts) |> Enum.at(-1)
     end
 

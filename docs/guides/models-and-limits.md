@@ -528,11 +528,19 @@ The quota window retains that estimate even when observed tokens are absent.
 
 `Usage.units` uses integer milliseconds for input and output audio.
 Transcription duration from stock is normalized because stock can infer it
-from segment endpoints. The speech input count measures Unicode graphemes.
+from segment endpoints. A numeric zero in the stock result stays available
+as a normalized zero. A missing duration is unavailable. The speech input
+count measures Unicode graphemes.
 Image and OCR counts measure returned items. An applicable dimension with
 no evidence has a nil value and `"unavailable"` coverage. Available
 subtotals for dimensions with gaps are marked `"partial"`. Use the
-separate cost field when a stock estimate is available.
+separate cost field when a stock estimate is available. A run with known
+units and missing token totals reports `usage_status: :partial`.
+
+When buffered speech returns a recognizable RIFF/WAVE with open length
+fields (`0xffffffff`), Media fills those lengths before returning or
+storing the audio. The open data chunk extends to the end of the buffered
+body. Other layouts are passed through as received.
 
 Expose an operation to the model with `Media.tools/1`. Give the host a
 `Tool.ResultStore` and configure only the operations you want to expose.
@@ -1570,8 +1578,10 @@ budget. To count a helper's requests and cost toward the parent's limits, use
 `Coordination.delegation_tool/2` or pass the current context to `ExAgent.run_child/4`.
 See [Coordination](coordination.md).
 
-The default
-`accounting: :strict` can run without a request limit when the model reports
+Every new `%UsageLimits{}` defaults to `accounting: :strict`. When tightening
+an estimated policy, include `accounting: :estimated` in the additional
+struct, even for request-only limits. Any strict ancestor still applies.
+Strict accounting can run without a request limit when the model reports
 sufficient usage. A strict monetary budget also requires an explicit cost
 estimator. Consult the quality and status fields before interpreting a
 subtotal. In-flight requests can exceed a threshold, and the provider's
@@ -1583,8 +1593,10 @@ invoice can differ from the estimate. See `ExAgent.UsageLimits` and
 Attach a candidate `ExAgent.UsageLimits.Budget` to the agent definition.
 Choose the tenant in the host after authorization. The account can serve
 multiple agent definitions, conversations and background Jobs. An execution
-scope passes the budget to its descendants and to independent Judge and
-Advisor consultations inside C7.
+scope passes the budget to its descendants, Judge and Advisor consultations,
+and classifier guards and tools. Each classifier inference reserves before
+dispatch. A successful qualified price settles the hold. Failed attempts
+keep their reservation or raise it to a known subtotal.
 
 Install `Postgres.migration_sql(:up)` on the same PostgreSQL search path from
 every replica. Use an Ecto migration to execute the returned statements.
@@ -1856,9 +1868,9 @@ progress made so far. Its reasons, grouped by cause:
 | Cause | Reasons |
 |---|---|
 | Prompt data | `:invalid_prompt`, `{:invalid_prompt_part, index}` |
-| Limits and budgets | `{:max_steps_exceeded, n}`, `{:usage_limit_exceeded, which, value}`, `:cost_unknown`, `{:accounting_unavailable, dimension, why}`, `:deadline_exceeded`, `{:concurrency_limit_exceeded, n}`, `:cancelled` |
+| Limits and budgets | `{:max_steps_exceeded, n}`, `{:usage_limit_exceeded, dimension, value}` (including `:requests` for `:request_limit`), `:cost_unknown`, `{:accounting_unavailable, dimension, why}`, `:deadline_exceeded`, `{:concurrency_limit_exceeded, n}`, `:cancelled` |
 | Shared provider quota | `{:rate_limited, key, milliseconds_or_cause}`, `:rate_limiter_unavailable`, `{:rate_limiter_migration_required, 1}`, `:deadline_exceeded` |
-| Retention | `{:retention_limit_exceeded, %{boundary, bytes, limit}}`, `:omitted_payload_history` |
+| Retention | `{:retention_limit_exceeded, %{boundary, bytes, limit}}`, `{:retention_limit_exceeded, %{boundary: :stream, chunks: count, limit: 4096}}`, `:omitted_payload_history` |
 | Model and profile | `{:model_request_failed, %RequestError{}}`, `{:incomplete_response, finish}`, `{:unsupported, :tools}`, `{:unsupported, :native_output}`, `:invalid_model_profile` |
 | Model response | `:duplicate_tool_call_id`, `:invalid_tool_call_id`, `:invalid_model_usage`, `:invalid_model_response_transform` (an `after_model_request` result whose calls or size cannot be accepted) |
 | Tools offered in a request | `{:invalid_tool_schema, name, errors}`, `{:duplicate_tool_name, name}`, `{:invalid_tool_callable, name}`, `{:invalid_tool_control, name, field}`, `:invalid_tool_definition` |

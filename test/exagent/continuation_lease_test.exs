@@ -901,12 +901,41 @@ defmodule ExAgent.ContinuationLeaseTest do
           assert {:error, :lease_expired} =
                    Store.transition(c.store, :agent, "run", 2, renewal)
 
-          assert {:error, :lease_expired} = Store.transition(c.store, :agent, "run", 2, stale)
+          assert {:error, :stale_owner} = Store.transition(c.store, :agent, "run", 2, stale)
           assert {:ok, ^claimed} = Store.load_record(c.store, :agent, "run")
         end)
 
       refute log =~ "disconnect"
       assert lease_rows(c.table) == 0
+    end
+  end
+
+  for backend <- [:ets, :inline, :segmented] do
+    if backend != :ets, do: @tag(:postgres)
+    @tag backend: backend
+    test "an expired fence cannot renew a successor's lease (#{backend})", c do
+      assert {:ok, _} = Store.transition(c.store, :agent, "run", :absent, Fixture.create("run"))
+      horizon = System.system_time(:millisecond) + @lease
+
+      assert {:ok, %{record: claimed}} =
+               Store.transition(c.store, :agent, "run", 1, Fixture.claim(horizon))
+
+      wait_past(horizon)
+      assert {:ok, _} = Store.transition(c.store, :agent, "run", 2, Fixture.command("recover"))
+
+      assert {:ok, %{record: successor}} =
+               Store.transition(
+                 c.store,
+                 :agent,
+                 "run",
+                 3,
+                 Fixture.claim(System.system_time(:millisecond) + @lease, "successor")
+               )
+
+      assert {:error, :stale_owner} =
+               Store.transition(c.store, :agent, "run", 2, Lease.command(claimed, @lease))
+
+      assert {:ok, ^successor} = Store.load_record(c.store, :agent, "run")
     end
   end
 

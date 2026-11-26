@@ -142,8 +142,7 @@ defmodule ExAgent.ExecutionScopeTest do
       assert_receive :charge_accounted, 1_000
       send(waiting_pid, :dispatch)
 
-      assert {:error,
-              %RunError{reason: {:usage_limit_exceeded, :request_limit, 3}, partial: root}} =
+      assert {:error, %RunError{reason: {:usage_limit_exceeded, :requests, 3}, partial: root}} =
                Task.await(run)
 
       assert %{request_count: 3, usage: %Usage{input_tokens: ^expected_input}} = root
@@ -213,7 +212,7 @@ defmodule ExAgent.ExecutionScopeTest do
         usage_limits: %UsageLimits{request_limit: 1}
       )
 
-    assert {:error, %RunError{reason: {:usage_limit_exceeded, :request_limit, 1}}} =
+    assert {:error, %RunError{reason: {:usage_limit_exceeded, :requests, 1}}} =
              ExAgent.run(last_step, "go")
 
     assert_receive :effect
@@ -640,7 +639,7 @@ defmodule ExAgent.ExecutionScopeTest do
     assert snapshot.usage.accounting["availability"]["input"] != "available"
     assert snapshot.usage_status == :partial
 
-    assert {:error, {:usage_limit_exceeded, :request_limit, 1}} =
+    assert {:error, {:usage_limit_exceeded, :requests, 1}} =
              ExecutionScope.admit_request(scope, "again", model)
   end
 

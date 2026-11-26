@@ -100,7 +100,7 @@ defmodule ExAgent.ExecutionScopeSequenceTest do
 
         for {_, reason} <- rejected do
           case @constraint do
-            :requests -> assert reason == {:usage_limit_exceeded, :request_limit, depth + slots}
+            :requests -> assert reason == {:usage_limit_exceeded, :requests, depth + slots}
             :concurrency -> assert reason == {:concurrency_limit_exceeded, slots}
             :budget -> assert reason == :cost_unknown
           end

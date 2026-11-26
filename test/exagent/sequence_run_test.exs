@@ -289,7 +289,7 @@ defmodule ExAgent.SequenceRunTest do
 
     assert {:error,
             %RunError{
-              reason: {:usage_limit_exceeded, :request_limit, 0},
+              reason: {:usage_limit_exceeded, :requests, 0},
               partial: %{request_count: 1}
             }} =
              Composition.run(definition.(%UsageLimits{request_limit: 0}), "initial",
@@ -320,8 +320,7 @@ defmodule ExAgent.SequenceRunTest do
 
     definition = Composition.new(id: "sequence", version: "1", steps: steps)
 
-    assert {:error,
-            %RunError{reason: {:usage_limit_exceeded, :request_limit, 1}, partial: result}} =
+    assert {:error, %RunError{reason: {:usage_limit_exceeded, :requests, 1}, partial: result}} =
              Composition.run(definition, "initial",
                continuation: c.config,
                root_options: [usage_limits: %ExAgent.UsageLimits{request_limit: 1}]

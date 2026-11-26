@@ -27,7 +27,8 @@ defmodule ExAgent.Classifier.Error do
   Classifier adapters can return `:refused`, `:invalid_response`,
   `:provider_rejected`, `:result_unconfirmed`, `:unsupported_model`,
   `:invalid_provider_options`, or `:unavailable`. The classifier can also
-  fail input validation, deadline, quota or execution-scope admission.
+  fail input validation, deadline, quota, shared spend or execution-scope
+  admission.
   `usage` is `nil` for a refusal to dispatch. A lost response carries
   an unknown usage report. No provider payload enters the error.
   """

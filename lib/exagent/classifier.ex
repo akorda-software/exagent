@@ -26,6 +26,7 @@ defmodule ExAgent.Classifier do
   alias ExAgent.Classifier.{Error, Guard, Identity, Result}
   alias ExAgent.Message.Usage
   alias ExAgent.Tool.JSON
+  alias ExAgent.UsageLimits.Budget
 
   @defaults [
     instructions: "Choose the category that fits the input.",
@@ -271,19 +272,30 @@ defmodule ExAgent.Classifier do
 
     with {:ok, input} <- normalize_input(input, classifier.max_input_bytes),
          :ok <- ready(scope, deadline),
-         {:ok, permit} <- reserve(classifier, scope, deadline) do
+         {:ok, quota} <- reserve(classifier, scope, deadline) do
       try do
-        deadline = RateLimiter.attempt_deadline(permit, deadline)
+        deadline = RateLimiter.attempt_deadline(quota, deadline)
+        id = Run.new_id("classification")
 
-        with :ok <- RateLimiter.dispatch(permit),
+        with :ok <- RateLimiter.dispatch(quota),
              :ok <- ready(scope, deadline),
-             {:ok, id} <- admit(classifier, scope, mode) do
-          dispatch(classifier, input, scope, id, deadline, permit)
+             {:ok, spend} <- Budget.reserve(scope_budget(scope), id, deadline) do
+          try do
+            case admit(classifier, scope, mode, id) do
+              {:ok, request_id} ->
+                dispatch(classifier, input, scope, request_id, deadline, quota, spend)
+
+              {:error, reason} ->
+                admission_error(reason)
+            end
+          after
+            Budget.release(spend)
+          end
         else
           {:error, reason} -> admission_error(reason)
         end
       after
-        RateLimiter.release(permit)
+        RateLimiter.release(quota)
       end
     else
       {:error, reason} -> admission_error(reason)
@@ -307,25 +319,27 @@ defmodule ExAgent.Classifier do
       else: {:ok, nil}
   end
 
-  # The scope carries the inherited model admission as {rate_limiter, spend_budget}.
   defp scope_limiter(%ExAgent.ExecutionScope{admission: {limiter, _budget}}), do: limiter
   defp scope_limiter(_), do: nil
+  defp scope_budget(%ExAgent.ExecutionScope{admission: {_, budget}}), do: budget
+  defp scope_budget(_), do: nil
 
-  defp admit(classifier, scope, :guard) do
-    id = Run.new_id("classification")
+  defp admit(classifier, scope, :guard, id) do
     with :ok <- ExecutionScope.admit_request(scope, id, classifier.identity), do: {:ok, id}
   end
 
-  defp admit(_, _, _), do: {:ok, nil}
+  defp admit(_, _, _, _), do: {:ok, nil}
 
-  defp dispatch(classifier, input, scope, id, deadline, permit) do
+  defp dispatch(classifier, input, scope, id, deadline, permit, spend) do
     try do
       with :ok <- ready(scope, deadline),
            :ok <- check_reserved(scope, id),
-           :ok <- RateLimiter.started(permit) do
+           :ok <- RateLimiter.started(permit),
+           :ok <- Budget.started(spend) do
         outcome = invoke(classifier, input, deadline)
         usage = elem(outcome, 1).usage
         quota = RateLimiter.finish(permit, {token_total(usage), nil}, usage)
+        Budget.finish(spend, usage, match?({:ok, _}, outcome), nil)
 
         case record_usage(scope, id, usage) do
           :ok -> settled(outcome, quota)

@@ -272,7 +272,7 @@ defmodule ExAgent.HandoffTest do
           source(specialist, usage_limits: %UsageLimits{request_limit: 1}),
           source(%{specialist | usage_limits: %UsageLimits{request_limit: 1}})
         ] do
-      assert {:error, %{reason: {:usage_limit_exceeded, :request_limit, 1}, partial: partial}} =
+      assert {:error, %{reason: {:usage_limit_exceeded, :requests, 1}, partial: partial}} =
                ExAgent.run(root, "go")
 
       assert partial.request_count == 1

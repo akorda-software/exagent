@@ -95,6 +95,206 @@ defmodule ExAgent.ContinuationGuardrailTest do
     assert_stream_veto_after_resume(%{c | store: store, durability: :durable})
   end
 
+  for backend <- [:ets, :inline, :segmented], scenario <- [:stream, :output, :accepted] do
+    if backend != :ets, do: @tag(:postgres)
+    @tag :tmp_dir
+    test "reconciled #{scenario} response passes the publication guards on #{backend}", %{
+      config: c,
+      tmp_dir: dir
+    } do
+      assert_reconciled_response(c, dir, unquote(backend), unquote(scenario))
+    end
+  end
+
+  defp assert_reconciled_response(c, dir, backend, scenario) do
+    c =
+      c
+      |> Map.put(:store, reconciliation_store(backend, c.store))
+      |> Map.put(:lease_ms, 500)
+
+    c = %{c | durability: Store.capabilities(c.store).durability}
+    parent = self()
+    secret = "SECRETW25"
+    text = if scenario == :accepted, do: "accepted!", else: secret
+    commentary = if scenario == :stream, do: secret, else: "checking!"
+    usage = %Message.Usage{input_tokens: 13, output_tokens: 5}
+
+    response =
+      Message.new_response(
+        [%Part.Text{content: commentary, phase: :commentary}, %Part.Text{content: text}],
+        finish_reason: :stop,
+        usage: usage
+      )
+
+    stream =
+      Guardrail.stream(
+        "restore",
+        fn window ->
+          send(parent, {:restored_window, window})
+
+          if window.commentary == secret,
+            do: {:tripwire, "withheld"},
+            else: :ok
+        end,
+        max_bytes: 9
+      )
+
+    output =
+      Guardrail.output("delivery", fn answer ->
+        send(parent, {:restored_output, answer})
+        if answer == secret, do: {:tripwire, "private"}, else: :ok
+      end)
+
+    agent = agent([interrupted_request(parent)], [], [stream, output])
+    reference = reconcile_interrupted_request(c, agent, response)
+
+    refute_received {:restored_window, _}
+    refute_received {:restored_output, _}
+    before = load(c)
+    server = start_supervised!({Server, server_options(c, agent)})
+    assert {:ok, [%Request{}]} = Server.history(server)
+    assert {:ok, %{items: [%Request{}]}} = Server.history_page(server)
+
+    fixture_path = Path.join(dir, "restored.json")
+    {:ok, fixture} = ExAgent.Fixture.open(fixture_path, mode: :record)
+
+    result =
+      ExAgent.resume_internal(agent, reference,
+        continuation: c,
+        fixture: fixture,
+        on_event: &send(parent, {:resume_event, &1}),
+        on_progress: &send(parent, {:resume_progress, &1})
+      )
+
+    assert_receive {:restored_window, %{commentary: ^commentary, text: ""}}
+    after_resume = load(c)
+
+    if scenario == :accepted do
+      assert {:ok, %{output: "accepted!", request_count: 1, usage_status: :complete}} = result
+      assert_received {:restored_output, "accepted!"}
+      assert after_resume["execution"]["state"] == "completed"
+    else
+      reason =
+        case scenario do
+          :stream ->
+            refute_received {:restored_output, _}
+            {:guardrail_tripped, "restore", :stream, "withheld"}
+
+          :output ->
+            assert_received {:restored_output, ^secret}
+            {:guardrail_tripped, "delivery", :output, "private"}
+        end
+
+      assert {:error, %RunError{reason: ^reason, partial: partial}} = result
+      assert partial.usage_status == :complete
+
+      assert %{input_tokens: 13, output_tokens: 5} =
+               Message.Usage.known_measurements(partial.usage)
+
+      refute inspect(partial.messages) =~ secret
+      assert after_resume["execution"]["state"] == "failed"
+      refute after_resume["snapshot"]["message_history"] =~ secret
+
+      for message <- Process.info(self(), :messages) |> elem(1),
+          match?({:resume_progress, _}, message) or match?({:resume_event, _}, message) do
+        refute inspect(message) =~ secret
+      end
+    end
+
+    assert before["execution"]["effects"] == after_resume["execution"]["effects"]
+    refute_received :provider_started
+
+    if scenario == :stream do
+      assert {:error, :not_written} = ExAgent.Fixture.close(fixture)
+      refute File.exists?(fixture_path)
+    else
+      assert {:ok, %{recorded: 0}} = ExAgent.Fixture.close(fixture)
+      refute File.read!(fixture_path) =~ secret
+    end
+  end
+
+  test "accepted reconciled commentary remains in the history of a later request failure", %{
+    config: c
+  } do
+    c = %{c | lease_ms: 500}
+    parent = self()
+    commentary = %Part.Text{phase: :commentary, content: "reviewed commentary"}
+    response = Message.new_response([commentary], finish_reason: :stop)
+
+    fail_later = fn ->
+      send(parent, :follow_up)
+      raise "fixture request failed"
+    end
+
+    stream = Guardrail.stream("restore", fn _ -> :ok end)
+    output = Guardrail.output("delivery", fn _ -> :ok end)
+    agent = agent([interrupted_request(parent), fail_later], [], [stream, output])
+    reference = reconcile_interrupted_request(c, agent, response)
+
+    assert {:error, %RunError{partial: partial}} =
+             ExAgent.resume(agent, reference, continuation: c)
+
+    assert_received :follow_up
+    assert [%Request{}, %Message.Response{parts: [^commentary]}] = partial.messages
+  end
+
+  defp interrupted_request(parent) do
+    TestModel.stream(
+      [await: fn -> send(parent, :provider_started) && Process.sleep(:infinity) end],
+      {:finish, Message.new_response([%Part.Text{content: "unused"}], finish_reason: :stop)}
+    )
+  end
+
+  defp reconcile_interrupted_request(c, agent, response) do
+    {owner, monitor} =
+      spawn_monitor(fn -> ExAgent.run(agent, "input", continuation: c, stream_text: true) end)
+
+    on_exit(fn -> Process.exit(owner, :kill) end)
+    assert_receive :provider_started, 5_000
+    Process.exit(owner, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^owner, :killed}, 5_000
+    record = load(c)
+
+    Process.sleep(
+      max(0, record["execution"]["lease_until"] - System.system_time(:millisecond) + 20)
+    )
+
+    assert {:ok, %{status: :uncertain}} =
+             Continuation.recover(c.store, c.id, admin(record, "recover"))
+
+    record = load(c)
+    assert [{effect_id, _}] = Map.to_list(record["execution"]["effects"])
+
+    assert {:ok, %{continuation: reference}} =
+             Continuation.reconcile_model(
+               c.store,
+               c.id,
+               effect_id,
+               %{response: response, model_data: %{"index" => 1}},
+               admin(record, "reconcile") ++ [agent: agent, continuation: c]
+             )
+
+    reference
+  end
+
+  defp reconciliation_store(:ets, store), do: store
+
+  defp reconciliation_store(:inline, _) do
+    Store.scoped({Store.Postgres, ExAgent.TestRepo}, Run.new_id("reconciled-stream-veto"))
+  end
+
+  defp reconciliation_store(:segmented, _) do
+    repo = ExAgent.TestRepo
+    table = "stream_veto_" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
+    :ok = Store.Postgres.migrate(repo, table)
+
+    for statement <- Store.Postgres.migration_sql(:up, version: 3, table: table),
+        do: repo.query!(statement, [], log: false)
+
+    on_exit(fn -> repo.query!("DROP TABLE IF EXISTS #{table} CASCADE", [], log: false) end)
+    Store.scoped({Store.Postgres, {repo, table: table, segments: true}}, "stream-veto")
+  end
+
   test "only the schema-valid edited arguments are checked and bound to the intent", %{config: c} do
     parent = self()
     tool = pay(parent)

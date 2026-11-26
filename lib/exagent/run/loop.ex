@@ -121,8 +121,19 @@ defmodule ExAgent.Run.Loop do
             # The resumed attempt reopens the step its response belongs to.
             Run.start_step(state)
 
-            case Output.prepare_request_output(state) do
-              {:ok, state} -> handle_response(List.last(state.messages), state)
+            response = List.last(state.messages)
+
+            with :ok <- ModelRequest.review_restored(state, response),
+                 {:ok, state} <- Output.prepare_request_output(state) do
+              case handle_response(response, state) do
+                {transition, next} when transition in [:next_step, :handoff] ->
+                  {transition, %{next | reconciled_response_index: nil}}
+
+                terminal ->
+                  terminal
+              end
+            else
+              {:error, %ExAgent.RunError{}} = failure -> failure
               {:error, reason} -> Run.fail(state, reason)
             end
 

@@ -54,7 +54,7 @@ defmodule ExAgent.IterationCTest do
                  partial
                )
 
-      assert {:error, {:usage_limit_exceeded, :request_limit, 2}} =
+      assert {:error, {:usage_limit_exceeded, :requests, 2}} =
                UsageLimits.check_before_request(estimated, usage, 2, partial)
 
       for quote <- [partial, :unknown, nil] do
@@ -70,7 +70,7 @@ defmodule ExAgent.IterationCTest do
     test "detects each kind of exceeded limit" do
       usage = %ExAgent.Message.Usage{input_tokens: 50, output_tokens: 30}
 
-      assert {:error, {:usage_limit_exceeded, :request_limit, 3}} =
+      assert {:error, {:usage_limit_exceeded, :requests, 3}} =
                UsageLimits.check_before_request(%UsageLimits{request_limit: 3}, usage, 3)
 
       assert {:error, {:usage_limit_exceeded, :total_tokens, 80}} =
@@ -100,7 +100,7 @@ defmodule ExAgent.IterationCTest do
       agent =
         ExAgent.new(model: model, tools: [noop], usage_limits: %UsageLimits{request_limit: 2})
 
-      assert {:error, %ExAgent.RunError{reason: {:usage_limit_exceeded, :request_limit, 2}}} =
+      assert {:error, %ExAgent.RunError{reason: {:usage_limit_exceeded, :requests, 2}}} =
                ExAgent.run(agent, "x")
     end
   end

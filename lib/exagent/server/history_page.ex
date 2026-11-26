@@ -174,6 +174,9 @@ defmodule ExAgent.Server.HistoryPage do
           emitter_id: state.emitter_id
         }
 
+        page =
+          if opts.projection == :chat, do: Map.put(page, :failure, state.last_failure), else: page
+
         {:ok, if(opts.include_draft, do: include_draft(page, state), else: page)}
     end
   end

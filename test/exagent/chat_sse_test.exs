@@ -72,6 +72,7 @@ defmodule ExAgent.Chat.SSETest do
     response = request(config, :get, "/chat", nil, [{"last-event-id", cursor}])
     assert response.status == 200
     assert get_resp_header(response, "content-type") == ["text/event-stream; charset=utf-8"]
+    assert get_resp_header(response, "x-accel-buffering") == ["no"]
     frames = frames(response)
     assert length(Enum.filter(frames, &(elem(&1, 1) == "text_delta"))) == 80
 
@@ -85,6 +86,33 @@ defmodule ExAgent.Chat.SSETest do
 
     assert [{^head, "snapshot", _}] =
              frames(request(config, :get, "/chat", nil, [{"last-event-id", head}]))
+  end
+
+  test "a fresh snapshot carries the last failed turn without private error details" do
+    error = %ExAgent.RequestError{provider: :test, status: 503, reason: "private cause"}
+    script = Test.stream([text_delta: "partial"], {:error, error})
+    owner = server([script])
+    config = config(owner)
+    assert {:error, %ExAgent.RunError{partial: %{run_id: id}}} = Server.chat(owner, "Prompt")
+
+    response = request(config, :get, "/chat")
+
+    assert [
+             {_, "snapshot",
+              %{
+                "status" => "failed",
+                "draft" => "",
+                "failure" => %{
+                  "run_id" => ^id,
+                  "error" => %{
+                    "type" => "run",
+                    "diagnostic" => %{"type" => "request_error", "status" => 503}
+                  }
+                }
+              }}
+           ] = frames(response)
+
+    refute response.resp_body =~ "private cause"
   end
 
   test "expired, replacement and malformed cursors have distinct recovery paths" do

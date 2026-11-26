@@ -19,6 +19,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   propiedades ejercitan acuses, leases, recuperación y referencias con
   ETS y una muestra sobre PostgreSQL privado inline y segmentado.
   [Matriz](../guides/support.md#persistent-execution-by-frame)
+- **QA de la ola 25 e integración (ola 26).** C7 revisa respuestas
+  conciliadas antes de entregar la salida. ETS y PostgreSQL inline y
+  segmentado comparten el rechazo de fence sustituido. Chat y AI SDK 7
+  exponen fallos públicos y permiten deduplicar narración. Las regresiones
+  cubren unidades y límites, protección del baseline, saldo heredado
+  del clasificador y finalización de WAV buffered. La matriz offline
+  y el cliente oficial de AI SDK ejercitan los contratos.
+  [Migración](../guides/migration.md#apply-the-wave-25-qa-fixes)
 
 - **Clasificadores de decisión (ola 26, propuesta 7).** La API candidata
   usa ReqLLM stock y Nx Serving opcional. Un guard vivo consume una

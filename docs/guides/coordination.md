@@ -476,7 +476,7 @@ effect of that branch is known. Exhausting `max_steps` at that request
 boundary also closes the step. A `:collect` Flow keeps the failure in its
 ordered outcomes and continues other eligible branches. A sequence or
 `:fail_fast` Flow stops. Its live `RunError.reason` carries the original
-reason, such as `{:usage_limit_exceeded, :request_limit, 0}`. Resuming returns
+reason, such as `{:usage_limit_exceeded, :requests, 0}`. Resuming returns
 `{:workflow_failed, error}` with the same error stored on the failed step.
 
 Read `step.error["details"]["reason"]` for `"usage_limit_exceeded"`,

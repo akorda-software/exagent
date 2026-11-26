@@ -207,7 +207,11 @@ request ID. A cancellation response of `acknowledged` confirms receipt of the
 control call. A matching event can still report an uncertain effect.
 
 Apply a `snapshot` event as a replacement for the bounded transcript,
-current drafts, turns and approval summaries. The other events carry
+current drafts, turns, approval summaries and the last turn's `failure`.
+When an idle owner has a failed last turn, its chat status is `failed`.
+The diagnostic is also in `run_failed.error`. Keep any immediately shown
+prompt in local state keyed by the admitted run ID until history refreshes.
+The other events carry
 root deltas or status. A `cursor` event advances the position alone. The
 Plug acknowledges after writing the batch and recovers a snapshot on a
 gap. When the owner changes, reconnect through the same authorization
@@ -221,7 +225,9 @@ For a single-turn UI response, take the authorized chat page before sending
 the turn, retain its cursor and use the returned `run_id`. Set the response
 headers with `Chat.AISDK.headers/0` and write the iodata from each
 `Chat.AISDK.push/2` in cursor order. End after `Chat.AISDK.finished?/1`.
-Narration arrives through transient `data-exagent-commentary` parts.
+Narration arrives through transient `data-exagent-commentary` parts. Keep
+their IDs for this turn if you append deltas in `onData`. During a full
+`resumeStream()` replay, append a delta only when its ID is new.
 `data-exagent-status` carries reviews, pause and cancellation status.
 A confirmed success delivers the accepted answer, including a structured
 value as JSON text. The host's transport can use the Plug for admission,

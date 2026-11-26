@@ -1,7 +1,7 @@
 defmodule ExAgent.SpendBudgetTest do
   use ExUnit.Case, async: true
 
-  alias ExAgent.{Continuation, Message, Run, RunError, Store}
+  alias ExAgent.{Classifier, Continuation, Message, Run, RunError, Store}
   alias ExAgent.Message.Usage
   alias ExAgent.Models.{Fallback, Test}
   alias ExAgent.UsageLimits.Budget
@@ -28,6 +28,85 @@ defmodule ExAgent.SpendBudgetTest do
         run -> run.()
       end
     end
+  end
+
+  defmodule Choice do
+    @behaviour Classifier
+    defstruct [:owner, :outcome]
+
+    @impl true
+    def identity(_), do: {"test", "choice"}
+
+    @impl true
+    def classify(adapter, _input, _request) do
+      send(adapter.owner, :classification_dispatched)
+      adapter.outcome
+    end
+  end
+
+  test "an inherited spend denial blocks a classifier guard before its request admission" do
+    guard = Classifier.guardrail(choice(0.01), :input, "entry", allow: ["yes"])
+    agent = %{agent(budget(reserve: fn -> {:deny, 200} end), %Test{}) | capabilities: [guard]}
+
+    assert {:error,
+            %RunError{
+              reason:
+                {:capability_failed, ExAgent.Guardrail, :input, {:spend_budget_exceeded, 200}},
+              partial: %{request_count: 0}
+            }} = ExAgent.run(agent, "input")
+
+    assert_receive {:reserve, _, %{request_id: "classification_" <> _}, _}
+    refute_received :classification_dispatched
+  end
+
+  test "an inherited classifier guard settles known spend and preserves an unpriced hold" do
+    for {cents, settlement} <- [{0.01, {:priced, 10_000}}, {nil, nil}] do
+      guard = Classifier.guardrail(choice(cents), :input, "entry", allow: ["yes"])
+      agent = %{agent(budget(), %Test{script: [response(0)]}) | capabilities: [guard]}
+      assert {:ok, %{request_count: 2}} = ExAgent.run(agent, "input")
+
+      assert_receive {:reserve, _, %{id: id, request_id: "classification_" <> _}, _}
+      assert_received :classification_dispatched
+
+      if settlement do
+        assert_received {:settle, ^id, ^settlement}
+      else
+        refute_received {:settle, ^id, _}
+      end
+    end
+  end
+
+  test "a classifier tool uses the durable parent's budget without a second logical request" do
+    {_store, continuation} = continuation()
+    tool = Classifier.tool(choice(0.01))
+
+    call = %Message.Part.ToolCall{
+      tool_call_id: "classify",
+      tool_name: tool.name,
+      args: %{text: "x"}
+    }
+
+    model = %Test{script: [{:tool_calls, [call]}, response(0)]}
+    agent = %{agent(budget(), model) | tools: [tool]}
+
+    assert {:ok, %{request_count: 2, tool_calls: 1}} =
+             ExAgent.run(agent, "input", continuation: continuation)
+
+    assert_receive {:reserve, _, %{id: id, request_id: "classification_" <> _}, _}
+    assert_received :classification_dispatched
+    assert_received {:settle, ^id, {:priced, 10_000}}
+  end
+
+  defp choice(cents) do
+    result = %Classifier.Result{label: "yes", usage: usage(cents, true)}
+
+    Classifier.new(
+      adapter: %Choice{outcome: {:ok, result}, owner: self()},
+      labels: %{
+        "yes" => "Accept",
+        "no" => "Reject"
+      }
+    )
   end
 
   test "a refusal happens before the request count, provider call and C7 intent" do

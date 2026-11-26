@@ -9,6 +9,24 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- Resuming a reconciled model response applies buffered stream checks and
+  the final output guard. A veto closes the run with the provider outcome
+  and usage preserved. PostgreSQL and ETS report `:stale_owner` for a
+  renewal that names a superseded epoch.
+- Chat exposes a failed turn with a public diagnostic. Its SSE transports
+  disable proxy buffering. AI SDK 7 uses its protocol headers, opens a step
+  before resetting the draft and assigns replay-stable IDs to narration.
+- A stream fragment overflow reports `chunks` and live request limit failures
+  consistently report `:requests`. Durable admission details retain their
+  `request_limit` key value. Units-only usage is partial coverage.
+  Media preserves a normalized zero duration and finalizes open RIFF
+  lengths in buffered WAV output.
+- Classifier guards and tools reserve the inherited spend budget before
+  inference and settle with qualified usage. Eval refuses a baseline file
+  addressed by either write flag, including through filesystem aliases.
+  The design stability map lists each public module with its tier.
+  [Migration](guides/migration.md#apply-the-wave-25-qa-fixes)
+
 - Guarded `Server.history_page/2` projections restore bounded accepted
   output from the conversation's checkpoint. C7 adds this data to the
   existing finish CAS, including runs started directly with `ExAgent.run/3`.

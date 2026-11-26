@@ -116,7 +116,7 @@ defmodule ExAgent.QualifiedAccountingTest do
     assert :ok = ExecutionScope.admit_request(child, "admitted", model)
     assert :ok = ExecutionScope.record_usage(child, "admitted", nil, true)
 
-    assert {:error, {:usage_limit_exceeded, :request_limit, 1}} =
+    assert {:error, {:usage_limit_exceeded, :requests, 1}} =
              ExecutionScope.admit_request(child, "over", model)
 
     {:ok, strict} =
@@ -170,7 +170,7 @@ defmodule ExAgent.QualifiedAccountingTest do
     outcomes = Enum.map(tasks, &Task.await/1)
     assert Enum.count(outcomes, &(&1 == :ok)) == 1
 
-    assert Enum.count(outcomes, &(&1 == {:error, {:usage_limit_exceeded, :request_limit, 1}})) ==
+    assert Enum.count(outcomes, &(&1 == {:error, {:usage_limit_exceeded, :requests, 1}})) ==
              1
 
     assert {:ok, %{request_count: 1}} = ExecutionScope.snapshot(root)
