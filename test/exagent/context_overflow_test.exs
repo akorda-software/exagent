@@ -82,8 +82,8 @@ defmodule ExAgent.ContextOverflowTest do
 
           assert provider == c.provider
           assert partial.request_count == 1
-          assert partial.usage_status == :partial
           expected_input = if c.provider == :openai and expected == :context_overflow, do: 17
+          assert partial.usage_status == if(expected_input, do: :partial, else: :unknown)
           assert partial.usage.input_tokens == expected_input
           assert partial.usage.output_tokens == nil
         end

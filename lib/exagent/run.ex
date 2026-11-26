@@ -4,7 +4,7 @@ defmodule ExAgent.Run do
   # RunEvent emission, history appends under retention, protected execution,
   # failure with progress (stubs for unresolved calls) and confirmed success.
 
-  alias ExAgent.{ModelSettings, ModelRequestParameters, RunContext}
+  alias ExAgent.{ModelSettings, ModelRequestParameters, RunContext, UsageLimits}
   alias ExAgent.Message.{Part, Request, Response}
   alias ExAgent.Retention
   alias __MODULE__
@@ -146,7 +146,7 @@ defmodule ExAgent.Run do
       max_steps: agent.max_steps,
       max_payload_bytes: Keyword.get(opts, :max_payload_bytes, agent.max_payload_bytes),
       max_history_bytes: Keyword.get(opts, :max_history_bytes, agent.max_history_bytes),
-      usage_limits: agent.usage_limits,
+      usage_limits: UsageLimits.intersect(agent.usage_limits, opts[:usage_limits]),
       capabilities: agent.capabilities,
       guardrails: ExAgent.Run.Capabilities.guardrails!(agent.capabilities),
       on_event: Keyword.get(opts, :on_event),

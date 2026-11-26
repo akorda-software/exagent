@@ -10,6 +10,11 @@ defmodule ExAgent.UsageLimits do
 
   **Stability — Stable.**
 
+  Set limits on the agent or pass `usage_limits:` to a direct run, stream,
+  resume or Server turn. The lowest threshold applies for each dimension.
+  If any of the applicable policies uses `:strict` accounting, the run uses
+  `:strict`. Resuming also retains the limits saved in the continuation.
+
   Any `nil` threshold is unchecked. When a limit is exceeded the run terminates with
     a `RunError` with reason `{:usage_limit_exceeded, which, value}`.
 

@@ -9,6 +9,7 @@ defmodule ExAgent.Coordination.Result do
   """
   alias ExAgent.Continuation.{Retry, ScopeLedger, ToolEvidence}
   alias ExAgent.Message.Usage
+  alias ExAgent.UsageCoverage
   alias ExAgent.Message.Part.ToolReturn
 
   defstruct [
@@ -43,7 +44,7 @@ defmodule ExAgent.Coordination.Result do
           run_id: String.t() | nil,
           root_run_id: String.t() | nil,
           usage: Usage.t(),
-          usage_status: :complete | :partial,
+          usage_status: :complete | :partial | :unknown,
           request_count: non_neg_integer(),
           tool_calls: non_neg_integer(),
           cost_cents: number() | nil,
@@ -157,8 +158,6 @@ defmodule ExAgent.Coordination.Result do
         }
       end
 
-    cost = Usage.estimated_cost(usage)
-
     failed = Enum.find(steps, &(&1.status == :failed))
 
     failed_id =
@@ -194,12 +193,8 @@ defmodule ExAgent.Coordination.Result do
       run_id: root,
       root_run_id: root,
       steps: steps,
-      usage: usage,
-      usage_status: if(Usage.complete?(usage), do: :complete, else: :partial),
       request_count: counts["requests"] || 0,
       tool_calls: counts["tools"] || 0,
-      cost_cents: cost,
-      cost_status: if(is_number(cost), do: :known, else: :unknown),
       continuation: reference,
       continuation_checkpoint: if(is_map(pending), do: pending[:token]),
       historical_uncertainty: if(record, do: Retry.summary(record["execution"])),
@@ -207,6 +202,8 @@ defmodule ExAgent.Coordination.Result do
       error_step_id: if(phase == :execute, do: failed_id),
       error_phase: phase
     }
+
+    result = struct!(result, UsageCoverage.project(usage))
 
     result =
       if phase == :execute ||
@@ -255,13 +252,7 @@ defmodule ExAgent.Coordination.Result do
 
   @doc false
   def partial_usage(result),
-    do: %{
-      result
-      | usage: Usage.partial(result.usage),
-        usage_status: :partial,
-        cost_cents: nil,
-        cost_status: :unknown
-    }
+    do: struct!(result, UsageCoverage.incomplete(result.usage))
 
   # As in `ExAgent.Result`, the selected tool-output branch of a succeeded step.
   # Read from the step's persisted output resolution; text, native and

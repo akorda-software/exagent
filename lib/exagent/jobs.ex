@@ -91,7 +91,8 @@ defmodule ExAgent.Jobs do
 
   Telemetry: `[:exagent, :job, :start]` (`%{system_time}`) and
   `[:exagent, :job, :stop]` (`%{duration}`), with metadata `%{job_id, name}` and,
-  on stop, `status`. The start timestamp is the VM's system time at admission.
+  on stop, `status` and qualified usage and cost metadata. The start timestamp
+  is the VM's system time at admission.
   Duration is monotonic elapsed time in native units until the store processes
   completion, including task startup and synchronous start handlers.
   """
@@ -117,7 +118,9 @@ defmodule ExAgent.Jobs do
     A durable job can expose a typed quota refusal or deadline in
     `:diagnostic` and bounded text for display in `:error`. A ready job with
     a certified quota wait has a UTC `:retry_at` timestamp.
-    Terminal reports include qualified `:usage` when available. A numeric
+    Terminal reports include qualified `:usage` when available.
+    `:usage_status` is `:unknown` with no measured counts, `:partial` with
+    known subtotals or `:complete` with full input and output coverage. A numeric
     `:cost_cents` is an estimate with `:cost_status` of `:known`. A partial
     subtotal, when available, stays under `usage.accounting["cost"]`.
     The other backend's fields are `nil`.
@@ -189,30 +192,7 @@ defmodule ExAgent.Jobs do
           }
 
     @doc false
-    def with_accounting(job, nil), do: job
-
-    def with_accounting(job, %Usage{} = usage) do
-      cost = Usage.estimated_cost(usage)
-
-      status =
-        case usage.accounting["availability"] do
-          %{"input" => "available", "output" => "available"} ->
-            :complete
-
-          availability ->
-            if Enum.all?(availability, fn {_, v} -> v == "unavailable" end),
-              do: :unknown,
-              else: :partial
-        end
-
-      %{
-        job
-        | usage: usage,
-          usage_status: status,
-          cost_cents: cost,
-          cost_status: if(is_number(cost), do: :known, else: :unknown)
-      }
-    end
+    def with_accounting(job, usage), do: struct!(job, ExAgent.UsageCoverage.project(usage))
   end
 
   defmodule State do
@@ -1253,7 +1233,10 @@ defmodule ExAgent.Jobs do
     ExAgent.Telemetry.execute(
       [:job, :stop],
       %{duration: System.monotonic_time() - started},
-      %{job_id: id, name: job.name, status: status}
+      Map.merge(
+        %{job_id: id, name: job.name, status: status},
+        ExAgent.UsageCoverage.telemetry(job)
+      )
     )
 
     {waiters, all_waiters} = Map.pop(state.waiters, id, [])

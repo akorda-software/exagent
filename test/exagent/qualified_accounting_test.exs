@@ -71,8 +71,8 @@ defmodule ExAgent.QualifiedAccountingTest do
       assert_receive :custom_request
       assert result.request_count == 2
       assert result.tool_calls == 1
-      assert result.usage.accounting["quality"] == "reported"
-      assert result.usage_status == :partial
+      assert result.usage.accounting["quality"] == if(usage, do: "reported", else: "unknown")
+      assert result.usage_status == if(usage, do: :partial, else: :unknown)
     end
 
     agent =
@@ -323,7 +323,7 @@ defmodule ExAgent.QualifiedAccountingTest do
     )
   end
 
-  test "public stock normalization has the same quality for missing null sparse zero and positive metrics" do
+  test "public stock normalization projects known counts and keeps missing counters unknown" do
     for wire <- [
           :missing,
           nil,
@@ -344,7 +344,6 @@ defmodule ExAgent.QualifiedAccountingTest do
 
       assert_receive :accounting_http
       assert result.request_count == 1
-      assert result.usage.accounting["quality"] == "normalized"
       assert result.usage.accounting["provider_presence"] == "unknown"
       assert result.usage.accounting["version"] == 1
       # A counter the wire omitted is unknown, never zero (stock zero-fills it
@@ -358,13 +357,18 @@ defmodule ExAgent.QualifiedAccountingTest do
 
       assert {result.usage.input_tokens, result.usage.output_tokens} == expected
 
-      if expected |> Tuple.to_list() |> Enum.all?(&is_integer/1) do
-        assert result.usage_status == :complete
-      else
-        assert result.usage_status == :partial
+      case expected do
+        {nil, nil} ->
+          assert result.usage_status == :unknown
+          assert result.usage.accounting["quality"] == "unknown"
 
-        assert result.usage.accounting["availability"]["input"] ==
-                 if(elem(expected, 0), do: "available", else: "unavailable")
+        {input, output} ->
+          status = if is_integer(input) and is_integer(output), do: :complete, else: :partial
+          assert result.usage_status == status
+          assert result.usage.accounting["quality"] == "normalized"
+
+          assert result.usage.accounting["availability"]["input"] ==
+                   if(is_integer(input), do: "available", else: "unavailable")
       end
     end
   end
@@ -551,7 +555,7 @@ defmodule ExAgent.QualifiedAccountingTest do
                true
              )
 
-    assert {:ok, %{cost_cents: 0.1, usage_status: :partial}} = ExecutionScope.snapshot(scope)
+    assert {:ok, %{cost_cents: 0.1, usage_status: :unknown}} = ExecutionScope.snapshot(scope)
     ExecutionScope.stop(scope)
   end
 

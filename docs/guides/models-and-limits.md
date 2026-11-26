@@ -1399,11 +1399,12 @@ result.request_count
 # => 1
 ```
 
-Set `:usage_limits` on the agent supplied to `run/3` or `resume/3`; an invalid
-limit raises `ArgumentError` in `ExAgent.new/1`. `:usage_limits` is not a run
-option, so passing it to `run/3` raises like any unknown key. For a budget
-specific to one invocation, pass an agent configured with that budget and any
-limits the host still requires.
+Set a default with `ExAgent.new(usage_limits: limits, ...)`. Pass a
+`%ExAgent.UsageLimits{}` as `usage_limits:` to tighten a single invocation of
+`ExAgent.run/3`, `run_stream/3`, `resume/3` or `resume_stream/3`, or a Server
+turn. Each threshold uses the smallest configured value. Strict accounting
+applies when any policy requires it. A resume also applies the saved C7
+limits. Invalid limits raise `ArgumentError` at the call boundary.
 
 Request and tool counters are host observations. ExAgent checks the whole
 tool-call batch before execution. If the model requests two tools and only
@@ -1419,7 +1420,7 @@ leave required usage or cost temporarily unavailable and block a waiting tool.
 
 ExAgent also rechecks shared token and cost limits after model request
 admission, just before dispatch. A request blocked at this check still counts
-toward `request_limit` and contributes partial coverage. The check uses the
+toward `request_limit` and leaves its usage unknown. The check uses the
 usage recorded at that instant. Another model request can report usage between
 the check and the send. A durable intent already acknowledged by the store
 can remain without an outcome and require recovery, as when a deadline expires
@@ -1506,6 +1507,14 @@ invoice can differ from the estimate. See `ExAgent.UsageLimits` and
 `ExAgent.CostGuard`.
 
 ## Track spend by tenant
+
+Logical requests, model attempts, run results, Jobs and terminal events use
+the same coverage rules. Use `:complete` for full input and output counts
+with no dimension marked partial, `:partial` for a known subtotal and
+`:unknown` when no qualified counts are available. A reported zero counts as a
+measurement. Read the available dimensions and their quality from
+`usage.accounting`. An unknown usage projection carries no reported token
+quality. A cost estimate can be known even when token counts are unavailable.
 
 Authorize the tenant and conversation in the host. Use a stable Server
 `:namespace` and keep the budget in a database shared by the HTTP replicas.

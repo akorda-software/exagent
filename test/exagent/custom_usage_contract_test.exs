@@ -28,11 +28,14 @@ defmodule ExAgent.CustomUsageContractTest do
         journal = start_supervised!({Agent, fn -> [] end}, id: make_ref())
         usage = %Usage{input_tokens: input, output_tokens: output}
         assert {:error, %RunError{partial: result}} = run(usage, journal, unquote(mode))
-        assert result.usage_status == :partial
+        assert result.usage_status == if(input || output, do: :partial, else: :unknown)
         assert result.cost_status == :unknown
         assert result.cost_cents == nil
         assert {result.usage.input_tokens, result.usage.output_tokens} == {input, output}
-        assert result.usage.accounting["quality"] == "reported"
+
+        assert result.usage.accounting["quality"] ==
+                 if(input || output, do: "reported", else: "unknown")
+
         assert result.usage.accounting["provider_presence"] == "unknown"
         assert result.request_count == 1
         assert result.tool_calls == 0

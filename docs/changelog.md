@@ -41,6 +41,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   Anthropic Messages accepts Files API IDs using v1 prompt references.
   [Migration](guides/migration.md#preserve-non-token-media-usage)
 
+- Logical requests, model attempts, runs, Jobs and terminal events share
+  usage coverage. `:unknown` means there are no measured counts, `:partial`
+  carries a subtotal and explicit zero is preserved. Price coverage is
+  independent. C7 cancellation reports the journal's admissions and usage
+  after owner replacement. `usage_limits:` tightens direct runs, streams
+  and resumes just as it does for Server turns.
+  [Migration](guides/migration.md#read-qualified-usage-and-tighten-run-limits)
+
 - MCP stdio answers recognizable server requests with invalid `params`
   or an invalid ID with `-32600`. The response preserves a usable ID or uses null.
   [Migration](guides/migration.md#handle-malformed-mcp-stdio-requests)

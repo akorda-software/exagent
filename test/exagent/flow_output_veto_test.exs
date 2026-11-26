@@ -202,7 +202,7 @@ defmodule ExAgent.FlowOutputVetoTest do
     assert runtime(expired) === runtime(stopped)
 
     assert {:error,
-            %RunError{reason: :expired, partial: %{request_count: 2, usage_status: :partial}}} =
+            %RunError{reason: :expired, partial: %{request_count: 2, usage_status: :unknown}}} =
              Flow.resume(flow, Record.runtime_reference(expired, config.id), continuation: config)
 
     refute_received {:merge, _}

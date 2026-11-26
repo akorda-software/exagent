@@ -126,7 +126,7 @@ attachments. It emits `:server_stopped` with reason `:idle` and exits with
 `{:shutdown, :idle}`. A request already in the owner's mailbox when the idle
 deadline passes is read first. A fenced owner emits the same event with
 `:superseded`. `ExAgent.Conversations.stop/3` stops the active worker and
-replies `{:error, :result_unconfirmed}` to a waiting `chat/3` or `resume/2`
+replies `{:error, :result_unconfirmed}` to a waiting `chat/3` or `resume/3`
 caller. It emits `:server_request_cancelled` for the active turn and each
 queued turn, then emits `:server_stopped` and exits. The exit reason defaults
 to `{:shutdown, :stopped}` and accepts the `:reason` option. The next owner
@@ -221,17 +221,18 @@ Each Server function accepts only the options that apply to it and raises
 | `chat/3` | `:timeout` (`:infinity`), `:request_id`, `:message_history` |
 | `send_message/3` | `:timeout` (5000 ms), `:request_id`, `:message_history`, `:idempotency_key`, `:queue` (`true`) |
 | `steer/3` | `:timeout` (5000 ms), `:request_id`, `:message_history`, `:idempotency_key` |
-| `resume/2` | `:timeout` (`:infinity`) |
+| `resume(server, reference, opts)` | `:timeout` (`:infinity`) |
 | `abort/2`, `abort_run/3`, `set_model/3`, `reset/2` | only `:timeout` (5000 ms) |
 | `checkpoint/2` | only `:timeout` (`:infinity`) |
 
 The run options are `:deps`, `:model_settings`, `:stream_text`,
 `:tool_call_deltas`, `:child_events`, `:estimate_cost`, `:deadline`,
-`:max_concurrent_requests`, `:permissions`, `:approve`, `:observability` and
-`:trace_context`. A host can supply `:usage_limits` to these turn APIs,
-including `resume/2`, to tighten the agent's limits and any saved C7 limits.
-C7 records
-approval through `Server.decide/4` and rejects an `:approve` callback.
+`:max_concurrent_requests`, `:max_concurrent_tools`, `:permissions`,
+`:approve`, `:observability`, `:trace_context` and `:usage_limits`. Pass the
+ready reference returned by the approval or deferred result decision to
+`Server.resume/3`. Its limits intersect with the agent's and the saved C7
+limits. Use the `:approve` callback for volatile turns. C7 records approval
+through `Server.decide/4`.
 
 Asynchronous submissions reply with an admission receipt before the turn
 finishes. A C7 Server claims keyed receipts in the scoped Store before dispatch.
@@ -1122,10 +1123,11 @@ resolution when draining the queue. If dispatch had already won the
 race, the abort targets the active turn with that ID.
 
 For an active or paused cancellation, use `payload.status: :cancelled`
-when the cancellation is settled. Active events include partial accounting
-in `payload.partial`. A confirmed C7 cancellation counts all model request
-admissions in the turn's journal, including a request that is still in
-flight. Its usage can be partial and its cost can be unknown.
+when the cancellation is settled. For a confirmed C7 cancellation both the
+original and restored owner report `payload.partial` from the turn's journal.
+It counts all model request and tool call admissions, including a request
+still in flight. Confirmed counts and any price subtotal remain available.
+When a model response is missing the full cost stays unknown.
 
 For a paused or recovered C7 turn, the Store compares the run ID, record
 lifetime and journal revision observed by the Server. A competing write returns

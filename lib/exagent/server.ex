@@ -108,10 +108,10 @@ defmodule ExAgent.Server do
     Store
   }
 
-  alias ExAgent.Continuation.{Checkpoint, Record, ToolEvidence}
+  alias ExAgent.Continuation.{Checkpoint, Record, ScopeLedger, ToolEvidence}
   alias ExAgent.Message.Usage
   alias ExAgent.Message.Part.JobNotice
-  alias ExAgent.Options
+  alias ExAgent.{Options, UsageCoverage}
   alias ExAgent.Event.Buffer
   alias ExAgent.Server.{AcceptedRows, Admission, Draft, HistoryPage, Snapshot}
   alias ExAgent.Observability.OpenTelemetry, as: Observability
@@ -121,8 +121,8 @@ defmodule ExAgent.Server do
                     event_buffer idle_timeout hibernate_after missing max_admission_receipts)a
   @forwarded_request_options ~w(deps model_settings stream_text tool_call_deltas child_events
                                 estimate_cost deadline max_concurrent_requests max_concurrent_tools permissions
-                                approve)a
-  @request_base @forwarded_request_options ++ ~w(observability trace_context usage_limits)a
+                                approve usage_limits)a
+  @request_base @forwarded_request_options ++ ~w(observability trace_context)a
   @chat_options @request_base ++ ~w(message_history timeout request_id)a
   @submit_options @chat_options ++ [:idempotency_key]
   @resume_options @request_base ++ ~w(timeout)a
@@ -512,8 +512,9 @@ defmodule ExAgent.Server do
   with process-local evidence.
 
   An active or paused cancellation also uses `payload.status`, with
-  `:cancelled` for a settled cancellation. An active turn keeps partial
-  accounting in `payload.partial`.
+  `:cancelled` for a settled cancellation. `payload.partial` includes the
+  accounting observed by a live worker or confirmed by the C7 journal.
+  A restored owner uses the same journal evidence as the original owner.
 
   A paused C7 turn uses the Server's observed record lifetime and revision.
   A resumed C7 turn keeps its run ID and uses the observed revision or the
@@ -866,9 +867,11 @@ defmodule ExAgent.Server do
   write fence before the claim commits, the call can return `:superseded`.
 
   Options are `:deps`, `:model_settings`, `:stream_text`, `:tool_call_deltas`,
-  `:child_events`, `:estimate_cost`, `:deadline`, `:max_concurrent_requests`, `:max_concurrent_tools`,
-  `:permissions`, `:observability`, `:trace_context` and `:timeout` (`:infinity`
-  by default). The run keeps its persisted history and request ID.
+  `:child_events`, `:estimate_cost`, `:deadline`, `:max_concurrent_requests`,
+  `:max_concurrent_tools`, `:permissions`, `:observability`, `:trace_context`,
+  `:usage_limits` and `:timeout` (`:infinity` by default). The run keeps its
+  persisted history and request ID. The limits from the agent, saved run
+  and this call all apply.
 
   If the call exits without a reply, returns `{:error, :result_unconfirmed}`.
   Check the outcome of the referenced revision before retrying it.
@@ -902,14 +905,7 @@ defmodule ExAgent.Server do
     if Keyword.has_key?(opts, :idempotency_key),
       do: Admission.validate_key!(opts[:idempotency_key])
 
-    Options.check!(
-      ExAgent.UsageLimits.validate(opts[:usage_limits]) == :ok,
-      "Server request",
-      :usage_limits,
-      "nil or a valid ExAgent.UsageLimits struct"
-    )
-
-    run = Keyword.drop(opts, [:timeout, :request_id, :idempotency_key, :queue, :usage_limits])
+    run = Keyword.drop(opts, [:timeout, :request_id, :idempotency_key, :queue])
 
     if Keyword.get(run, :message_history, []) == nil,
       do: ExAgent.run_options!(Keyword.delete(run, :message_history)),
@@ -1966,8 +1962,7 @@ defmodule ExAgent.Server do
     owner_token = make_ref()
     # A claim can commit before the Server receives its revision from the writer.
     attempt_id = if state.continuation_config, do: ExAgent.Run.new_id("attempt")
-    limits = ExAgent.UsageLimits.intersect(state.agent.usage_limits, opts[:usage_limits])
-    agent = %{state.agent | model: state.model, usage_limits: limits}
+    agent = %{state.agent | model: state.model}
     config = Observability.configuration(state.observability, opts)
 
     operation =
@@ -2112,17 +2107,15 @@ defmodule ExAgent.Server do
     )
   end
 
-  defp failure(cur, reason, status) do
+  defp failure(cur, reason, status, accounting \\ nil) do
     # The last progress message may predate admission of in-flight work. Keep
-    # its observed subtotals, but never claim they are a complete bill or usage.
+    # its observed subtotals if there is no accounting from the Store.
+    accounting = accounting || UsageCoverage.incomplete(cur.progress.usage)
+
     partial =
-      Map.merge(cur.progress, %{
-        status: status,
-        usage_status: :partial,
-        cost_status: :unknown,
-        cost_cents: nil,
-        usage: Usage.partial(cur.progress.usage)
-      })
+      cur.progress
+      |> Map.merge(accounting)
+      |> Map.put(:status, status)
 
     {:error,
      %RunError{
@@ -2842,17 +2835,17 @@ defmodule ExAgent.Server do
     current = state.current
     result = with :ok <- stop_continuation_worker(current), do: result
 
-    current =
+    {current, accounting} =
       case result do
-        {:ok, %{record: record}} ->
-          progress = Map.delete(current.progress, :continuation_checkpoint)
-          %{current | progress: cancellation_accounting(progress, record, current.run_id)}
+        {:ok, %{record: record, evidence: {run_id, status, _}}} ->
+          current = update_in(current.progress, &Map.delete(&1, :continuation_checkpoint))
+          {current, cancellation_accounting(record, run_id, status)}
 
         _ ->
-          current
+          {current, nil}
       end
 
-    {:error, error} = outcome = failure(current, :cancelled, :cancelled)
+    {:error, error} = outcome = failure(current, :cancelled, :cancelled, accounting)
 
     abort =
       Map.put(Map.take(current, [:run_id, :request_id]), :payload, cancellation_error(error))
@@ -3268,16 +3261,31 @@ defmodule ExAgent.Server do
   defp publish_cancellation(state, _record, nil), do: state
 
   defp publish_cancellation(state, record, {run_id, status, revision}) do
-    {request_id, payload} =
+    {request_id, previous} =
       case state.continuation_abort do
-        %{run_id: ^run_id, request_id: id, payload: %{partial: partial} = payload} ->
-          {id, %{payload | partial: cancellation_accounting(partial, record, run_id)}}
+        %{run_id: ^run_id, request_id: id} = abort -> {id, abort[:payload]}
+        _ -> {record["execution"]["request_id"], nil}
+      end
 
-        %{run_id: ^run_id, request_id: id} ->
-          {id, nil}
+    payload =
+      case cancellation_accounting(record, run_id, status) do
+        nil ->
+          previous
 
-        _ ->
-          {record["execution"]["request_id"], nil}
+        accounting ->
+          partial = Map.merge(accounting, %{run_id: run_id, root_run_id: run_id})
+          payload = cancellation_error(%RunError{reason: :cancelled, partial: partial})
+
+          case previous do
+            %{partial: old} ->
+              %{
+                previous
+                | partial: Map.merge(old, Map.take(payload.partial, Map.keys(accounting)))
+              }
+
+            nil ->
+              payload
+          end
       end
 
     broadcast_c7_cancellation(
@@ -3293,29 +3301,34 @@ defmodule ExAgent.Server do
   # Progress sent by the worker can lag an in-flight request.
   defp observe_cancelled_admissions(%{current: nil} = state, _record), do: state
 
-  defp observe_cancelled_admissions(%{current: current} = state, record),
-    do: update_in(state.current.progress, &cancellation_accounting(&1, record, current.run_id))
+  defp observe_cancelled_admissions(%{current: current} = state, record) do
+    frame = cancellation_frame(record, current.run_id)
+    counts = ScopeLedger.counts(frame["scope"], current.run_id) || %{}
+    update_in(state.current.progress, &Map.merge(&1, counts))
+  end
 
-  defp cancellation_accounting(progress, record, run_id) do
-    case record["execution"] do
-      %{"run_id" => ^run_id, "progress" => %{"runtime" => %{"scope" => scope}}} ->
-        case scope do
-          %{"scope_version" => 2, "nodes" => %{^run_id => %{"requests" => count}}} ->
-            Map.put(progress, :request_count, count)
+  defp cancellation_accounting(record, run_id, status) do
+    frame = cancellation_frame(record, run_id)
 
-          %{"scope_version" => 1, "requests" => count} ->
-            Map.put(progress, :request_count, count)
+    with %{usage: usage} = accounting <- ScopeLedger.accounting(frame["scope"], run_id) do
+      accounting =
+        if status == "uncertain",
+          do: Map.merge(accounting, UsageCoverage.incomplete(usage)),
+          else: accounting
 
-          _ ->
-            progress
-        end
-
-      _ ->
-        progress
+      Map.merge(accounting, %{
+        run_step: frame["run_step"],
+        model_request_id: frame["model_request_id"]
+      })
     end
   end
 
-  defp broadcast_c7_cancellation(state, request, status, revision, payload \\ nil) do
+  defp cancellation_frame(%{"execution" => %{"run_id" => run_id} = execution}, run_id),
+    do: get_in(execution, ["progress", "runtime"])
+
+  defp cancellation_frame(_, _), do: nil
+
+  defp broadcast_c7_cancellation(state, request, status, revision, payload) do
     broadcast_cancellation(
       state,
       request,
@@ -3407,7 +3420,7 @@ defmodule ExAgent.Server do
 
             case reply.receipt do
               %{"operation" => "supply_result", "state" => "cancelled", "revision" => revision} ->
-                broadcast_c7_cancellation(state, request, "cancelled", revision)
+                publish_cancellation(state, record, {request.run_id, "cancelled", revision})
 
               _ ->
                 state

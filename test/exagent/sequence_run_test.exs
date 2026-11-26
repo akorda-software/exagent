@@ -1433,7 +1433,7 @@ defmodule ExAgent.SequenceRunTest do
       assert_receive {:DOWN, ^scope_ref, :process, ^scope, _}, 5_000
       assert result.error_phase == :execute and result.error_step_id == "B"
       assert Enum.map(result.steps, & &1.status) == [:succeeded, :not_started, :not_started]
-      assert result.request_count == 1 and result.usage_status == :partial
+      assert result.request_count == 1 and result.usage_status == :unknown
       assert result.output == nil and result.continuation_checkpoint == nil
       assert result.continuation.revision < before["revision"] or c.loss_stage == :mapping
       assert {:ok, ^before} = Store.load_record(c.store, :agent, "run")

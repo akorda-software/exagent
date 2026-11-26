@@ -74,8 +74,8 @@ defmodule ExAgent.ConfigurationBoundaryTest do
     continuation = %{id: "conversation"}
 
     for {opts, message} <- [
-          {[usage_limits: %ExAgent.UsageLimits{}],
-           "unknown or duplicate run options: [:usage_limits]"},
+          {[usage_limits: %ExAgent.UsageLimits{request_limit: -1}],
+           "invalid run option :usage_limits: expected a valid :request_limit"},
           {[permissions: %{default: :deny}], "invalid run option :permissions"},
           {[deadline: "later"], "invalid run option :deadline"},
           {[max_concurrent_requests: 0], "invalid run option :max_concurrent_requests"},
@@ -90,6 +90,22 @@ defmodule ExAgent.ConfigurationBoundaryTest do
     raises("invalid ExAgent.new option :max_steps", fn ->
       ExAgent.run(%{agent | max_steps: 0}, "go")
     end)
+
+    refute_received :model_called
+  end
+
+  test "direct run and stream intersect the execution cap with the definition" do
+    for {definition, execution} <- [{nil, 0}, {0, nil}, {0, 3}, {3, 0}] do
+      limits = fn cap -> if cap, do: %ExAgent.UsageLimits{request_limit: cap} end
+      agent = ExAgent.new(model: watched(), usage_limits: limits.(definition))
+      opts = [usage_limits: limits.(execution)]
+
+      assert {:error, %ExAgent.RunError{reason: {:usage_limit_exceeded, :request_limit, 0}}} =
+               ExAgent.run(agent, "go", opts)
+
+      assert {:error, %ExAgent.RunError{reason: {:usage_limit_exceeded, :request_limit, 0}}} =
+               agent |> ExAgent.run_stream("go", opts) |> Enum.at(-1)
+    end
 
     refute_received :model_called
   end

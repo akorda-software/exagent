@@ -267,7 +267,7 @@ before adding `:edit`. If user IDs are unique only within each tenant, include
 the tenant in the actor ID.
 
 `Agents.ResumeWorker` resolves the owner and ID from the conversation row
-and calls `Server.resume/2` with the job's versioned reference through
+and calls `Server.resume(server, reference, opts)` with the job's versioned reference through
 `Conversations.call/4` with `create: false`. The owner and C7 claim check the
 original record, run and revision. A stale reference cancels the job, including
 a duplicate after the revision has advanced. Jobs from older generated chats

@@ -153,7 +153,7 @@ defmodule ExAgent.ExecutionScopeTest do
                          {:error,
                           %RunError{
                             reason: {:usage_limit_exceeded, :input_tokens, 9},
-                            partial: %{request_count: 1, usage_status: :partial}
+                            partial: %{request_count: 1, usage_status: :unknown}
                           }}}
 
         refute_received {:model_started, "waiting", _, _}

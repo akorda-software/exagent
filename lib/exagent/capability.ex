@@ -95,8 +95,8 @@ defmodule ExAgent.Capability do
   `:finish_reason` of `:stop`, no `:continuation`, and a binary or `nil` `:model_name`.
   The usage is the runtime's: a skip reports an explicit zero and makes no
   request, so it adds no model telemetry, span or request count; a recovered
-  request keeps the usage it recorded (`usage_status: :partial` without a
-  report) and its accounting checks, so a usage that strict accounting or the
+  request keeps the usage it recorded (`usage_status: :unknown` when no
+  counts are known) and its accounting checks, so a usage that strict accounting or the
   usage validation rejects fails the run as it would for a model's answer. The
   answer carries `usage: nil`. It then follows the path of a model response:
   `after_model_request/4` hooks, which keep it text only, the history, output

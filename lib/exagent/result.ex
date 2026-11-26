@@ -8,6 +8,12 @@ defmodule ExAgent.Result do
   model can contain credentials. A handoff sets `handoff_target` to the last
   destination ID and keeps the originating model in `model` for the next turn.
 
+  `usage_status` describes the available usage measurements. `:complete`
+  covers the full input and output counts, `:partial` carries a known subtotal
+  and `:unknown` indicates no measured counts. `cost_cents` is the full
+  estimated price when known. Read any subtotal in
+  `usage.accounting["cost"]["subtotal_cents"]`.
+
   **Stability — Stable.**
   """
   alias ExAgent.Message.{Citation, Response}

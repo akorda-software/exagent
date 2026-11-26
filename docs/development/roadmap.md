@@ -44,6 +44,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   La entrega durable verifica la recuperación de Jobs con Oban.
   [Migración](../guides/migration.md#migrate-continuation-recovery-calls)
 
+- **Contabilidad de uso (ola 25, puntos 5–7).** La petición lógica, el
+  intento, el run, Jobs y Event v2 comparten cobertura. C7 proyecta las
+  admisiones y el uso del frame al confirmar una cancelación con el dueño
+  original o restaurado. El límite por ejecución se aplica también en
+  el núcleo y al reanudar. Pruebas offline de ausencia, ceros, subtotales
+  y límites guardados. La carrera con finish y la restauración se cubren
+  con ETS y PostgreSQL inline y segmentado.
+  [Migración](../guides/migration.md#read-qualified-usage-and-tighten-run-limits)
 - **Suite de contrato para Stores propios (ola 24, punto 8).**
   `ExAgent.Store.ContractCase` verifica snapshots, namespaces, borrado,
   colisiones CAS y cabeceras con cursor según el descriptor.
@@ -954,7 +962,8 @@ callbacks de streaming en `deps` se retiraron en K5.
 - Los callbacks de streaming salen de `deps` y pasan a opciones explicitas.
 - Una sola clave `:output`, sin el alias `:output_type`.
 - `:approve` junto con `:continuation` se rechaza.
-- Desaparece `usage_limits` de las opciones de run.
+- K1 retiró la opción de run `usage_limits`. Desde la ola 25 se admite
+  como estrechamiento de los límites en la llamada.
 - Eval rechaza nombres de evaluador duplicados (A6).
 - Server rechaza las opciones que no aplican a cada función (A4).
 - **Cierre:** un test por superficie prueba que una clave o un valor inválidos

@@ -672,7 +672,7 @@ defmodule ExAgent.RetentionContractTest do
 
       assert partial.model == expected_model
       assert partial.request_count == 1
-      assert partial.usage_status == :partial
+      assert partial.usage_status == :unknown
 
       if stream?,
         do: assert(Response.text(partial.pending_response) == "preview"),

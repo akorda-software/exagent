@@ -404,6 +404,7 @@ defmodule ExAgent.DelegationRuntimeFailureTest do
       ExAgent.new(
         tools: [tool],
         model: %ExAgent.Models.Test{
+          usage: %ExAgent.Message.Usage{input_tokens: 3, output_tokens: 0},
           script: [
             {:tool_calls, [%ToolCall{tool_name: "effect", tool_call_id: "one", args: %{}}]},
             fn _, _ ->
@@ -424,6 +425,8 @@ defmodule ExAgent.DelegationRuntimeFailureTest do
 
     assert result.request_count == 1 and result.tool_calls == 1 and
              result.usage_status == :partial
+
+    assert %ExAgent.Message.Usage{input_tokens: 3, output_tokens: 0} = result.usage
 
     {:ok, record} = Store.load_record(c.store, :agent, "run")
     assert record["execution"]["state"] == "claimed" and Record.unresolved?(record["execution"])
@@ -480,7 +483,7 @@ defmodule ExAgent.DelegationRuntimeFailureTest do
     definition = definition(agent)
     config = %{c.config | lease_ms: 2_000}
 
-    assert {:error, %RunError{partial: %{usage_status: :partial}}} =
+    assert {:error, %RunError{partial: %{usage_status: :unknown}}} =
              Composition.run(definition, "input", continuation: config)
 
     assert_receive :model_entered

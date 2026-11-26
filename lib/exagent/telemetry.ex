@@ -39,12 +39,14 @@ defmodule ExAgent.Telemetry do
     * `[:exagent, :run, :exception]` — measurements: `%{duration}`, metadata:
       `%{agent, reason}` plus lineage. `reason` is the bounded diagnostic
       (`%{type: ...}`, plus `provider` and `status` for a request error), never
-      the run error's own strings.
+      the run error's own strings. Both run terminal events include usage and
+      cost coverage from their result.
     * `[:exagent, :model, :request, :start | :stop | :exception]` — one start and
       one stop or exception per admitted model request, output retries included.
       Metadata: `%{agent, run_id, root_run_id, model_request_id, step, model,
       provider, stream, fixture}`; stop and exception add `usage_status`, `usage_quality`,
-      `cost_status` (and `cost_cents` when known); stop adds `finish_reason` and
+      `cost_status` (`cost_cents` for a full estimate or `cost_subtotal_cents`
+      for a known portion). Stop adds `finish_reason` and
       exception adds a bounded `reason` diagnostic. A provider's incomplete
       terminal (`{:incomplete_response, finish}`, such as `:length`) is a stop
       with that `finish_reason` and its reported tokens, whichever the model.
@@ -69,9 +71,9 @@ defmodule ExAgent.Telemetry do
       with `fixture: :replay`.
       Stop measures `duration` and any known token dimensions listed above.
       It adds `outcome` (`:succeeded`, `:failed`, `:incomplete` or `:cancelled`),
-      `finish_reason`, `http_status`, `usage_quality` and `usage_status`. The
-      finish, HTTP status and quality are `nil` when unavailable. Partial usage
-      is a known subtotal. Unknown usage has no token measurements.
+      `finish_reason`, `http_status` and the same coverage and price fields
+      as logical requests. The price is the adapter's estimate when supplied.
+      The finish, HTTP status and usage quality are `nil` when unavailable.
     * `[:exagent, :tool, :stop]` — `:duration` is in native time units.
       Metadata includes `:agent`, `:run_id`, the declared `:tool_name` (or
       `"unknown_tool"`), the invocation's opaque `:call_ref`, the

@@ -144,7 +144,7 @@ defmodule ExAgent.ModelTerminalContractTest do
 
     absent = %{model | usage: %Usage{input_tokens: nil, output_tokens: nil}}
 
-    assert {:error, %RunError{partial: %{usage: usage, usage_status: :partial}}} =
+    assert {:error, %RunError{partial: %{usage: usage, usage_status: :unknown}}} =
              ExAgent.run(ExAgent.new(model: absent), "go", stream_text: true)
 
     assert %Usage{input_tokens: nil, output_tokens: nil} = usage
@@ -159,7 +159,7 @@ defmodule ExAgent.ModelTerminalContractTest do
                run(surface, agent)
 
       assert %Usage{input_tokens: nil, output_tokens: nil} = partial.usage
-      assert partial.usage_status == :partial
+      assert partial.usage_status == :unknown
       refute_received {:hook, _}
       refute_received {:effect, _}
     end

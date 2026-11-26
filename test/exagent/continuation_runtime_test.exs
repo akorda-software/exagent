@@ -4,7 +4,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
   use ExUnit.Case, async: false
 
   @invalid_deadline "invalid run option :deadline: expected absolute monotonic milliseconds"
-  alias ExAgent.{Continuation, Jobs, Permissions, Store, Tool}
+  alias ExAgent.{Continuation, Jobs, Permissions, Store, Tool, UsageLimits}
   alias ExAgent.Continuation.Record
   alias ExAgent.Coordination.Composition
   alias ExAgent.Message.{Part, Response}
@@ -437,15 +437,17 @@ defmodule ExAgent.ContinuationRuntimeTest do
     refute_received :effect
   end
 
-  test "a misplaced usage limit rejects a run before model, tool or record creation", %{
+  test "an invalid usage limit rejects a run before model, tool or record creation", %{
     store: store
   } do
     agent = agent(self())
-    limits = %ExAgent.UsageLimits{request_limit: 0}
+    limits = %UsageLimits{request_limit: -1}
 
     for opts <- [[], [continuation: config(store)]] do
-      assert_raise ArgumentError, "unknown or duplicate run options: [:usage_limits]", fn ->
-        ExAgent.run(agent, "synthetic", Keyword.put(opts, :usage_limits, limits))
+      for run <- [&ExAgent.run/3, &ExAgent.run_stream/3] do
+        assert_raise ArgumentError, ~r/invalid run option :usage_limits/, fn ->
+          run.(agent, "synthetic", Keyword.put(opts, :usage_limits, limits))
+        end
       end
 
       assert {:error, :not_found} = Continuation.get(store, "conversation")
@@ -454,7 +456,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     end
   end
 
-  test "a misplaced resume limit leaves the approved record ready", %{store: store} do
+  test "an invalid resume limit leaves the approved record ready", %{store: store} do
     agent = agent(self())
     opts = [continuation: config(store), permissions: Permissions.new!(default: :ask)]
 
@@ -466,12 +468,14 @@ defmodule ExAgent.ContinuationRuntimeTest do
     reference = approve(store, pending, reference)
     assert {:ok, ready} = Store.load_record(store, :agent, "conversation")
 
-    assert_raise ArgumentError, "unknown or duplicate run options: [:usage_limits]", fn ->
-      ExAgent.resume(
-        agent,
-        reference,
-        Keyword.put(opts, :usage_limits, %ExAgent.UsageLimits{tool_calls_limit: 0})
-      )
+    for resume <- [&ExAgent.resume/3, &ExAgent.resume_stream/3] do
+      assert_raise ArgumentError, ~r/invalid run option :usage_limits/, fn ->
+        resume.(
+          agent,
+          reference,
+          Keyword.put(opts, :usage_limits, %UsageLimits{tool_calls_limit: -1})
+        )
+      end
     end
 
     assert {:ok, ^ready} = Store.load_record(store, :agent, "conversation")
@@ -481,6 +485,47 @@ defmodule ExAgent.ContinuationRuntimeTest do
     assert {:ok, %{status: :succeeded}} = ExAgent.resume(agent, reference, opts)
     assert_received :effect
     refute_received :effect
+  end
+
+  for {surface, saved, offered} <- [{:direct, 1, 4}, {:stream, 4, 1}] do
+    @resume_surface surface
+    @saved_cap saved
+    @offered_cap offered
+
+    test "a #{@resume_surface} resume keeps the narrower of the saved and offered caps", %{
+      store: store
+    } do
+      agent = agent(self())
+      opts = [continuation: config(store), permissions: Permissions.new!(default: :ask)]
+
+      assert {:ok, %{status: :paused, continuation: reference}} =
+               ExAgent.run(
+                 agent,
+                 "go",
+                 opts ++ [usage_limits: %UsageLimits{request_limit: @saved_cap}]
+               )
+
+      assert_received :model_first
+      assert {:ok, %{record: record}} = Continuation.get(store, reference.id, diagnostics: true)
+      reference = approve(store, record, reference)
+      opts = opts ++ [usage_limits: %UsageLimits{request_limit: @offered_cap}]
+
+      result =
+        case @resume_surface do
+          :direct -> ExAgent.resume(agent, reference, opts)
+          :stream -> agent |> ExAgent.resume_stream(reference, opts) |> Enum.at(-1)
+        end
+
+      assert {:error,
+              %ExAgent.RunError{
+                reason: {:usage_limit_exceeded, :request_limit, 1},
+                partial: %{request_count: 1, tool_calls: 1}
+              }} = result
+
+      assert_received :effect
+      refute_received :effect
+      refute_received :model_second
+    end
   end
 
   test "queue redelivery sends an expired claim to host recovery without new work", %{

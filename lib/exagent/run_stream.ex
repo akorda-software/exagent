@@ -2,6 +2,7 @@ defmodule ExAgent.RunStream do
   @moduledoc false
 
   alias ExAgent.Run.{Capabilities, Config, Lifecycle}
+  alias ExAgent.UsageCoverage
 
   # Lazy bridge behind ExAgent.run_stream/3. The guardian is a broker with one
   # delivery per demand: any process of the run (the worker, tool tasks) hands
@@ -289,15 +290,8 @@ defmodule ExAgent.RunStream do
 
       {:DOWN, ^worker_monitor, :process, ^worker, reason} ->
         if g.partial do
-          partial = %{
-            g.partial
-            | output: nil,
-              status: :failed,
-              usage_status: :partial,
-              usage: ExAgent.Message.Usage.partial(g.partial.usage),
-              cost_cents: nil,
-              cost_status: :unknown
-          }
+          accounting = UsageCoverage.incomplete(g.partial.usage)
+          partial = Map.merge(%{g.partial | output: nil, status: :failed}, accounting)
 
           error = %ExAgent.RunError{
             reason: ExAgent.Retention.reason({:worker_exit, reason}),

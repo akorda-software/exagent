@@ -5,6 +5,7 @@ defmodule ExAgent.Eval.Accounting do
   # `:partial` coverage, and a cost total exists only when every part has one.
 
   alias ExAgent.Message.Usage
+  alias ExAgent.UsageCoverage
 
   @doc false
   # The target fields of an `ExAgent.Eval.Result` from a run result (or its
@@ -95,7 +96,7 @@ defmodule ExAgent.Eval.Accounting do
   @doc false
   def quality(%ExAgent.Result{usage: usage}), do: quality(usage)
   def quality(%ExAgent.RunError{partial: partial}), do: quality(partial)
-  def quality(%Usage{} = usage), do: Usage.qualify(usage).accounting["quality"]
+  def quality(%Usage{} = usage), do: UsageCoverage.project(usage).usage.accounting["quality"]
 
   def quality(items) when is_list(items) do
     case Enum.uniq(Enum.map(items, &quality/1)) do
@@ -174,6 +175,8 @@ defmodule ExAgent.Eval.Accounting do
   defp nonnegative_cost(value) when is_number(value) and value >= 0, do: value
   defp nonnegative_cost(_), do: nil
 
+  defp partial_cost(%Usage{} = usage), do: UsageCoverage.subtotal(usage)
+
   defp partial_cost(%{
          accounting: %{"cost" => %{"availability" => "partial", "subtotal_cents" => n}}
        }),
@@ -196,6 +199,14 @@ defmodule ExAgent.Eval.Accounting do
               ((input == "available" and output in ["partial", "unavailable"]) or
                  (output == "available" and input in ["partial", "unavailable"])),
        do: false
+
+  defp all_counts_partial?(nil, %{
+         status: :succeeded,
+         usage_status: :partial,
+         usage: %{accounting: %{"version" => 1, "availability" => availability}}
+       })
+       when is_map(availability),
+       do: "partial" not in Map.values(availability)
 
   defp all_counts_partial?(_, result), do: Map.get(result, :usage_status) == :partial
 

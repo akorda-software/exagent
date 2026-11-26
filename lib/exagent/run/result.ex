@@ -9,6 +9,7 @@ defmodule ExAgent.Run.Result do
   alias ExAgent.Retention
   alias ExAgent.Run
   alias ExAgent.Run.Handoff
+  alias ExAgent.UsageCoverage
 
   def merge_usage(%Usage{} = acc, nil), do: acc
 
@@ -42,16 +43,12 @@ defmodule ExAgent.Run.Result do
         }
 
       _ ->
+        accounting = UsageCoverage.incomplete(state.usage)
+
         snapshot =
           case state.scope_snapshot do
             %{usage: usage} = snapshot ->
-              %{
-                snapshot
-                | usage: Usage.partial(usage),
-                  usage_status: :partial,
-                  cost_cents: nil,
-                  cost_status: :unknown
-              }
+              Map.merge(snapshot, UsageCoverage.incomplete(usage))
 
             other ->
               other
@@ -59,8 +56,8 @@ defmodule ExAgent.Run.Result do
 
         %{
           state
-          | usage_status: :partial,
-            usage: Usage.partial(state.usage),
+          | usage_status: accounting.usage_status,
+            usage: accounting.usage,
             scope_snapshot: snapshot
         }
     end
@@ -125,7 +122,6 @@ defmodule ExAgent.Run.Result do
       output_name: if(status == :succeeded, do: state.output_name),
       messages: messages,
       new_messages: new,
-      usage: state.usage,
       run_step: state.run_step,
       # The (possibly updated) model struct, so stateful models (e.g. the
       # script-driven Test) can be threaded across runs by the runtime layer.
@@ -136,17 +132,16 @@ defmodule ExAgent.Run.Result do
       parent_run_id: state.parent_run_id,
       model_request_id: state.model_request_id,
       status: status,
-      usage_status: state.usage_status,
       pending_response: state.pending_response,
       request_count: state.admitted_requests,
-      tool_calls: state.tool_calls,
-      cost_cents: nil,
-      cost_status: :unknown
+      tool_calls: state.tool_calls
     }
 
+    accounting =
+      state.scope_snapshot || UsageCoverage.project(state.usage, state.usage_status == :complete)
+
     result
-    |> Map.merge(state.scope_snapshot || %{})
-    |> Map.put(:usage_status, state.usage_status)
+    |> Map.merge(accounting)
     |> continuation_result(state)
     |> retention_metrics(state)
     |> then(fn projection ->

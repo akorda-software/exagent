@@ -146,6 +146,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
 
   alias ExAgent.Message.{Part, Request, Response, Usage}
   alias ExAgent.Observability.Metrics
+  alias ExAgent.UsageCoverage
   alias ExAgent.Retention
   require ExAgent.Model
 
@@ -675,7 +676,10 @@ defmodule ExAgent.Observability.OpenTelemetry do
       |> Map.merge(accounting_attributes(result, source))
       |> Map.merge(
         quality_attributes(
-          if(source == :last_progress, do: Usage.partial(result[:usage]), else: result[:usage])
+          if(source == :last_progress,
+            do: UsageCoverage.incomplete(result[:usage]).usage,
+            else: result[:usage]
+          )
         )
       )
     )
@@ -714,12 +718,10 @@ defmodule ExAgent.Observability.OpenTelemetry do
   defp continuation_attributes(_), do: %{}
 
   defp accounting_attributes(result, :last_progress) do
-    %{
-      "exagent.usage.status" => "partial",
-      "exagent.usage.source" => "last_progress",
-      "exagent.cost.status" => "unknown",
-      "exagent.cost.known_subtotal_cents" => number(result[:cost_cents])
-    }
+    result[:usage]
+    |> UsageCoverage.incomplete()
+    |> accounting_attributes(:confirmed)
+    |> Map.put("exagent.usage.source", "last_progress")
   end
 
   defp accounting_attributes(result, :confirmed) do
@@ -763,23 +765,14 @@ defmodule ExAgent.Observability.OpenTelemetry do
 
   def attempt_result(operation, model, response, usage) do
     safely(:attempt_result, :ok, fn ->
-      coverage = if Usage.complete?(usage), do: "complete", else: "partial"
-
-      quality =
-        if usage do
-          quality_attributes(usage)
-        else
-          quality_attributes(nil)
-          |> Map.put("exagent.usage.quality", "unknown")
-          |> Map.delete("exagent.usage.accounting_source")
-        end
+      accounting = UsageCoverage.project(usage)
 
       attributes(
         operation,
         usage
         |> model_usage_attributes(model)
-        |> Map.merge(quality)
-        |> Map.put("exagent.usage.status", coverage)
+        |> Map.merge(quality_attributes(accounting.usage))
+        |> Map.merge(accounting_attributes(accounting, :confirmed))
       )
 
       if response, do: attempt_response(operation, response)
@@ -856,8 +849,8 @@ defmodule ExAgent.Observability.OpenTelemetry do
     a = Usage.qualify(usage).accounting
 
     %{
-      "exagent.usage.accounting_source" => a["source"],
-      "exagent.usage.quality" => a["quality"],
+      "exagent.usage.accounting_source" => if(usage, do: a["source"]),
+      "exagent.usage.quality" => if(usage, do: a["quality"], else: "unknown"),
       "exagent.usage.provider_presence" => a["provider_presence"],
       "exagent.usage.input_availability" => a["availability"]["input"],
       "exagent.usage.output_availability" => a["availability"]["output"],

@@ -118,7 +118,7 @@ defmodule ExAgent.TestModelStreamTest do
     assert p.status == :failed and p.output == nil and p.request_count == 1
     assert Response.text(p.pending_response) == "café"
     refute Enum.any?(p.messages, &is_struct(&1, Response))
-    assert p.usage_status == :partial and p.cost_status == :unknown
+    assert p.usage_status == :unknown and p.cost_status == :unknown
     assert {p.usage.input_tokens, p.usage.output_tokens} == {nil, nil}
     assert p.usage.accounting["availability"]["output"] == "unavailable"
   end

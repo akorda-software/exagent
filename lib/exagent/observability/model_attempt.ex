@@ -1,6 +1,6 @@
 defmodule ExAgent.Observability.ModelAttempt do
   @moduledoc false
-  alias ExAgent.{Model, RequestError, Retention, Run}
+  alias ExAgent.{Model, RequestError, Retention, Run, UsageCoverage}
   alias ExAgent.Message.{Response, Usage}
   alias ExAgent.Observability.OpenTelemetry, as: OTel
   require Model
@@ -151,7 +151,7 @@ defmodule ExAgent.Observability.ModelAttempt do
   defp suspend(event, _), do: {:suspend, event}
 
   defp observe({:usage, %Usage{} = report}, state),
-    do: %{state | usage: merge_usage(state.usage, retained_report(report))}
+    do: %{state | usage: UsageCoverage.merge_reports(state.usage, retained_report(report))}
 
   defp observe({:response, %Response{} = response, %_{}}, state),
     do: finish(state, {:ok, response, nil})
@@ -185,7 +185,7 @@ defmodule ExAgent.Observability.ModelAttempt do
     usage =
       case retained_report(response && response.usage) do
         nil -> state.usage && Usage.partial(state.usage)
-        terminal -> merge_usage(state.usage, terminal)
+        terminal -> UsageCoverage.merge_reports(state.usage, terminal)
       end
 
     emit_stop(state, result, response, usage)
@@ -202,25 +202,13 @@ defmodule ExAgent.Observability.ModelAttempt do
     tokens = Usage.known_measurements(usage)
     duration = System.monotonic_time() - state.started_at
 
-    coverage =
-      cond do
-        map_size(tokens) == 0 ->
-          :unknown
-
-        Usage.complete?(usage) and "partial" not in Map.values(usage.accounting["availability"]) ->
-          :complete
-
-        true ->
-          :partial
-      end
-
     metadata =
-      Map.merge(state.metadata, %{
+      state.metadata
+      |> Map.merge(UsageCoverage.telemetry(UsageCoverage.project(usage)))
+      |> Map.merge(%{
         outcome: outcome(result),
         finish_reason: finish_reason(result, response),
-        http_status: http_status(result),
-        usage_status: coverage,
-        usage_quality: if(coverage != :unknown, do: usage.accounting["quality"])
+        http_status: http_status(result)
       })
 
     ExAgent.Telemetry.execute(
@@ -241,27 +229,6 @@ defmodule ExAgent.Observability.ModelAttempt do
         nil
     end
   end
-
-  defp merge_usage(
-         %Usage{accounting: %{"quality" => earlier}} = previous,
-         %Usage{accounting: %{"quality" => latest}} = report
-       )
-       when earlier != latest do
-    merged = Usage.preserve_reported(previous, report)
-    current = Usage.known_measurements(report)
-    known = Usage.known_measurements(merged)
-
-    quality =
-      cond do
-        current == known -> latest
-        map_size(current) == 0 -> earlier
-        true -> "mixed"
-      end
-
-    put_in(merged.accounting["quality"], quality)
-  end
-
-  defp merge_usage(previous, report), do: Usage.preserve_reported(previous, report)
 
   # Unavailable dimensions cannot replace earlier evidence during a stream.
   defp available_report(nil), do: nil

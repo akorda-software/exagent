@@ -339,7 +339,7 @@ defmodule ExAgent.ReqLLMTimeoutTest do
     assert_receive {:total_socket_result, {:error, :closed}}, 1500
     assert Agent.get(count, & &1) == 1
     assert error.partial.request_count == 1
-    assert error.partial.usage_status == :partial
+    assert error.partial.usage_status == :unknown
     assert error.partial.cost_status == :unknown
     refute inspect(error.reason) =~ "synthetic-total-secret"
   end
@@ -363,7 +363,7 @@ defmodule ExAgent.ReqLLMTimeoutTest do
       assert Agent.get(count, & &1) == 1
 
       assert {:error, %ExAgent.RunError{reason: :deadline_exceeded, partial: partial}} = result
-      assert %{request_count: 1, tool_calls: 0, usage_status: :partial} = partial
+      assert %{request_count: 1, tool_calls: 0, usage_status: :unknown} = partial
 
       if @stream? do
         assert %Message.Response{parts: [%Message.Part.Text{content: "drip" <> _}]} =

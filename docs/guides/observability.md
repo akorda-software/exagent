@@ -332,8 +332,12 @@ source, outcome and usage coverage or quality. A host that groups by model
 can project its configured labels through an allowlist in its reporter.
 
 Elapsed time begins at dispatch and includes stream consumption and cleanup.
-On a stopped stream the latest known subtotal can carry `usage_status: :partial`.
-An unknown dimension is absent. The dispatching process emits these events.
+Both series use `:complete` for full counts, `:partial` for known subtotals
+and `:unknown` without measured counts. `usage_quality` is nil when usage
+is unknown. Read `cost_cents` for a full estimate or `cost_subtotal_cents`
+for a known portion. An attempt carries estimates supplied by its adapter.
+The logical request can use a host estimator. The dispatching process
+emits the attempt events.
 A worker killed before cleanup can leave a dispatch without a stop.
 
 ## OpenTelemetry spans

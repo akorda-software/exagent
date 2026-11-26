@@ -1,6 +1,7 @@
 defmodule ExAgent.ContinuationScopeLedgerTest do
   use ExUnit.Case, async: true
   alias ExAgent.{ExecutionScope, Permissions, UsageLimits}
+  alias ExAgent.Continuation.ScopeLedger
   alias ExAgent.Message.Usage
 
   defp tree(opts \\ []) do
@@ -18,6 +19,33 @@ defmodule ExAgent.ContinuationScopeLedgerTest do
     :ok = ExecutionScope.record_usage(scope, id, %Usage{input_tokens: 2, output_tokens: 3}, true)
     :ok = ExecutionScope.finish_request(scope, id)
     :ok = ExecutionScope.admit_tools(scope, id, tools)
+  end
+
+  test "a historical node scope keeps counted admissions and never prices a missing operation" do
+    usage = Usage.with_cost(%Usage{input_tokens: 0, output_tokens: 2}, 3.5, "estimator")
+
+    frame = %{
+      "scope_version" => 1,
+      "run_id" => "saved",
+      "requests" => 2,
+      "tools" => 1,
+      "operations" => [
+        %{"id" => ["model", "answered"], "usage" => Usage.to_map(usage), "complete" => true}
+      ]
+    }
+
+    assert %{
+             request_count: 2,
+             tool_calls: 1,
+             usage_status: :partial,
+             cost_cents: nil,
+             cost_status: :unknown,
+             usage: %Usage{input_tokens: 0, output_tokens: 2} = usage
+           } = ScopeLedger.accounting(frame, "saved")
+
+    assert usage.accounting["cost"]["subtotal_cents"] == 3.5
+    assert usage.accounting["availability"]["input"] == "partial"
+    assert ScopeLedger.accounting(frame, "another-run") == nil
   end
 
   test "tree roundtrip preserves per-ancestor prices and exact reservations without repricing" do

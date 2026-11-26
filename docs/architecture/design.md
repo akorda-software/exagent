@@ -263,7 +263,7 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   `:tool`; si no, un módulo Ecto cargado), `max_payload_bytes`/`max_history_bytes`
   (1..64 MiB), `usage_limits` (`UsageLimits.validate/1`), capabilities (módulos
   cargados o structs), `model_settings` y `observability`. `:permissions` no es de
-  la definición; `usage_limits` sí (y solo ahí). Defaults: `max_steps: 50`,
+  la definición. `usage_limits` fija sus umbrales. Defaults: `max_steps: 50`,
   `max_payload_bytes: 1 MiB`, `max_history_bytes: 8 MiB`, `output_mode: :tool`.
   `run/3`, `run_stream/3`, `resume/3` y `resume_stream/3` revalidan la definición:
   una actualización de mapa (`%{agent | …}`) no pasa por `new/1`.
@@ -273,12 +273,15 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   malformada → `ArgumentError`. Opciones documentadas: `deps`, `message_history`,
   `max_payload_bytes`, `max_history_bytes`, `model_settings`, `stream_text`,
   `tool_call_deltas` (previas de argumentos en el stream), `permissions` (nil | `Permissions`), `approve`, `estimate_cost` (aridad 1 ó 2),
-  `deadline` (ms monotónicos absolutos), `max_concurrent_requests`, `on_progress`,
+  `deadline` (ms monotónicos absolutos), `max_concurrent_requests`,
+  `usage_limits`, `on_progress`,
   `observability`, `trace_context`, `continuation`. Se validan `permissions`,
   `approve` (aridad 1), `estimate_cost`, `deadline` (entero), `max_concurrent_requests`
   (≥ 1), `model_settings`, los overrides de retención y `observability`;
-  `usage_limits` es una clave desconocida y `:approve` con `:continuation` lanza
-  (la continuación persiste el `:ask`). `resume/3` exige `:continuation`. El
+  `usage_limits` intersecta la definición con los umbrales de la llamada y
+  el frame al reanudar. Gana el menor umbral y prevalece el modo estricto.
+  `:approve` con `:continuation` lanza (la continuación persiste el `:ask`).
+  `resume/3` exige `:continuation`. El
   contenido del mapa `:continuation` lo valida su writer
   (`:invalid_continuation_configuration`). La fontanería interna (`:on_event`,
   `:run_id`, `:prepend_instructions`, `:parent_context`, `:observability_operation`)
@@ -374,6 +377,11 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   tareas de tool): un tipo por elemento del stream más los terminales internos
   `run_paused`, `run_finished` y `run_failed`, que el stream sustituye por su
   terminal y el Server publica como Event (§7).
+- Petición, intento, run, Job y eventos proyectan la misma cobertura.
+  `:complete` exige input y output disponibles y ninguna dimensión parcial.
+  `:partial` acredita un subtotal. `:unknown` indica ausencia de medidas.
+  El cero acreditado cuenta como medida. Un precio estimado se califica
+  aparte y el coste total queda vacío si solo se conoce un subtotal.
 - Historia persistida: `Message.to_json/1` con `__type__`; `from_json/1` valida
   roles/partes; `ToolReturn` nil ↔ JSON null; status ausente (legado) → `:succeeded`.
 
@@ -424,7 +432,8 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
 - `{:error, r}` de una tool es fatal; corrección solo vía `ModelRetry`/validación — no reintentar efectos.
 - `max_steps` local por run (1 paso = 1 petición, incluidos reintentos de output); límites de uso abarcan el árbol.
 - `on_max_steps: :final` — tools siguen declaradas (proveedores lo exigen), instrucción solo en la proyección, llamadas no ejecutadas.
-- `usage_limits` solo en la definición — es autoridad persistida; combinarlo con otro por run no está definido.
+- `usage_limits` de la llamada estrecha la definición. La continuación
+  conserva los límites efectivos y los aplica al reanudar.
 - Configuración estática → `ArgumentError` en la frontera; `RunError` → hechos operacionales o de ejecución — un error de código no se confunde con un fallo reintentable y no deja progreso parcial.
 - `accounting: :strict` por defecto; `:estimated` exige `request_limit` finito en el ámbito o ancestro.
 - Estimador explícito tiene precedencia sobre el coste público de ReqLLM; `unknown`/error no cae a otro.
@@ -582,7 +591,7 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
     que no es una respuesta devuelve `:invalid_return`.
     El skip lleva `Usage.sum([])` (cero explícito) y omite la admisión,
     el conteo, la telemetría y el span de petición. El recover lleva
-    `usage: nil` y conserva el uso de la petición fallida (`:partial`).
+    `usage: nil` y conserva la cobertura acreditada por la petición fallida.
     Ambos pasan por `after_model_request`, historia y validación de salida
     y emiten `:model_response` sin deltas. En un run durable dan
     `{:unsupported, {:capability_skip | :capability_recover, :continuation}}`.
@@ -963,7 +972,8 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   es un error elegible. Un reporte acumulado de uso compromete el intento
   aunque el stream público todavía no tenga deltas de texto.
 - Estado: adopta el `RequestError.model` válido de cada candidato, y el error del grupo lleva el grupo actualizado o nil. Un éxito malformado da `RequestError{provider: :fallback, reason: :invalid_model_result}`.
-- Uso: si un intento despachado anterior falló sin informar de uso, el uso de la respuesta (o del parcial) se marca `partial`.
+- Uso: si falta el reporte de un intento despachado, las medidas acreditadas
+  son subtotales. La cobertura es `:unknown` si faltan todas las medidas.
 - `profile` es la intersección de los perfiles, y `normalized` contamina al grupo. `model_name/1` y `system/1` informan del primer candidato.
 - Emite `[:exagent, :model, :retry]` (`%{attempt, delay_ms}`; `%{model, status, fallback}`) antes de la espera.
 - Al agotar los candidatos devuelve el último error despachado (con status y Retry-After) o, si no hubo despacho, el primer mismatch. Si el plazo vence sin despacho: `RequestError{provider: :fallback, reason: {:timeout, :total}}`.
@@ -1282,10 +1292,10 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   `child_spec/1` fija `agent_id` en la
   especificación (`restart: :transient`), así que un reinicio OTP conserva la identidad y genera `emitter_id` nuevo.
 - *Server: peticiones.* Base `deps model_settings stream_text tool_call_deltas child_events estimate_cost deadline
-  max_concurrent_requests permissions approve observability trace_context usage_limits`. `chat/3` añade
+  max_concurrent_requests max_concurrent_tools permissions approve observability trace_context usage_limits`. `chat/3` añade
   `message_history timeout request_id`. `send_message/3` y `steer/3` añaden
   `message_history timeout request_id idempotency_key`. Solo `send_message/3` admite `queue: false`.
-  `resume/2` acepta la base y `timeout`.
+  `resume(server, reference, opts)` acepta la base y `timeout`.
   El límite por turno se cruza con el de la definición y el del frame al
   reanudar. El host puede reservar el saldo del tenant antes de admitir.
   C7 usa `decide/4` para la aprobación. Una opción ajena a la función lanza `ArgumentError` en el llamante.
@@ -1342,11 +1352,17 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   También `set_model/3`, `reset/2`, `checkpoint/2`
   (reintenta solo el guardado: `:ok | {:error, %CheckpointError{}} | {:error, :busy}`), `pending/1`,
   `decide/4`, `supply_result/4` y
+
   `resume/2` con referencia v1 de la decisión. Requieren `continuation:` y pueden
   devolver `:continuation_not_configured`, `:continuation_conflict` o
   `{:continuation_not_ready, state}`.
   Los controles de IO aceptan solo `:timeout` (5 s; `:infinity` en `checkpoint/2`); `resume/2` nunca
   sobrescribe el `request_id` del run.
+
+  `resume/3` (requieren `continuation:`; `:continuation_not_configured`, `{:continuation_not_ready, state}`).
+  Los controles de IO aceptan solo `:timeout` (5 s, `:infinity` en `checkpoint/2`).
+  `resume/3` conserva el `request_id` del run.
+
   Las lecturas de Server y Session devuelven `{:ok, valor}` y aceptan `timeout:`
   (5 s). Ausencia, caída o plazo devuelven `{:error, :unavailable}`. Las consultas
   de continuación y cursor mantienen los errores de dominio.
@@ -1564,9 +1580,10 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   recibo y retiene el turno fuera del despacho. El drenaje puede avanzar
   otros turnos. Si el arranque ya ganó, el comando apunta al mismo run.
 - Los eventos raíz de cancelación comparten `payload.status` y conservan
-  los IDs del run y de la petición. El parcial de un turno activo lleva
-  la contabilidad observada. C7 proyecta el estado y la revisión confirmados
-  por el diario antes de drenar. El estado `:uncertain` requiere conciliación.
+  los IDs del run y de la petición. Para una cancelación confirmada, el
+  dueño original y el restaurado proyectan los contadores y la cobertura
+  del frame del mismo run en `payload.partial`. C7 publica estado y revisión
+  confirmados antes de drenar. El estado `:uncertain` requiere conciliación.
   Eval Online requiere estado terminal y persistencia confirmada.
 - La parada ordenada confirma tanto la salida del dueño como sus
   cancelaciones en cola con claves vigentes. Un CAS sin confirmar emite
@@ -3119,6 +3136,30 @@ Reabrir uno exige una entrada en el registro de decisiones.
   control de cuota. La matriz G3 sigue pendiente.
   [ReqLLM](https://req-llm.hexdocs.pm/ReqLLM.html) ·
   [Files API](https://platform.claude.com/docs/en/build-with-claude/files)
+
+### 2026-11-26 — Cobertura, cancelación y límites de uso por ejecución (ola 25, puntos 5–7)
+
+- **Problema.** El mismo uso vacío producía `:partial` en el run y
+  `:unknown` en intento y Job. Una respuesta sin uso podía parecer
+  reportada. Al restaurar el dueño se perdía el parcial de una cancelación
+  confirmada. Solo Server aceptaba un límite por ejecución.
+- **Decisión.** Proyectar uso y coste con las mismas reglas de evidencia
+  en cada superficie. El marcador de uso parcial exige un subtotal.
+  Usar el scope del frame para los parciales confirmados de C7. Compartir
+  con Server la validación y el estrechamiento de límites de la llamada.
+- **Alternativas.** Completar los vacíos con ceros altera la liquidación.
+  Derivar uso de la historia de conversación mezcla turnos y pierde las
+  admisiones sin respuesta. Exigir un agente distinto por turno delega
+  al host la aplicación de los mínimos.
+- **Impacto y migración.** Admitir `:unknown` en reductores y conservar
+  subtotales y ceros acreditados. Las cancelaciones restauradas incluyen
+  `payload.partial` cuando hay evidencia del turno. Los formatos C7, de
+  mensajes y de Eval conservan sus lectores.
+  [Migración](../guides/migration.md#read-qualified-usage-and-tighten-run-limits)
+- **Evidencia.** Pruebas de sync, stream, Job, Event v2 y Telemetry para uso
+  ausente, subtotal, total y precio. El dueño original y el restaurado
+  cancelan por el mismo ID de su respectivo turno en ETS y los dos
+  layouts PostgreSQL. Se ejecutan las barreras de cancel y finish.
 
 ### 2026-11-26 — Referencia de decisión para reanudaciones del Server (ola 24, punto 1)
 

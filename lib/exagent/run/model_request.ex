@@ -7,6 +7,7 @@ defmodule ExAgent.Run.ModelRequest do
   alias ExAgent.Message.{Part, Response, Usage}
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
+  alias ExAgent.UsageCoverage
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run
   alias ExAgent.Run.{Capabilities, Loop, ModelStream, Output, RateAdmission, Result}
@@ -431,26 +432,10 @@ defmodule ExAgent.Run.ModelRequest do
     )
   end
 
-  defp request_accounting({:ok, snapshot}) do
-    quality =
-      case snapshot.usage do
-        %Usage{} = usage -> Usage.qualify(usage).accounting["quality"]
-        _ -> nil
-      end
-
-    accounting = %{
-      usage_status: snapshot.usage_status,
-      usage_quality: quality,
-      cost_status: snapshot.cost_status
-    }
-
-    if is_number(snapshot.cost_cents),
-      do: Map.put(accounting, :cost_cents, snapshot.cost_cents),
-      else: accounting
-  end
+  defp request_accounting({:ok, snapshot}), do: UsageCoverage.telemetry(snapshot)
 
   defp request_accounting(_),
-    do: %{usage_status: :unknown, usage_quality: nil, cost_status: :unknown}
+    do: UsageCoverage.telemetry(UsageCoverage.project(nil))
 
   defp model_identity(fun, model) do
     case fun.(model) do
@@ -509,11 +494,11 @@ defmodule ExAgent.Run.ModelRequest do
 
   defp snapshot_usage(state, response) do
     case ExecutionScope.request_snapshot(state.execution_scope, state.model_request_id) do
-      {:ok, snapshot} ->
+      {:ok, %{usage: %Usage{} = usage}} ->
         %{
           response
-          | usage: snapshot.usage,
-            payload_omitted: response.payload_omitted || snapshot.usage.payload_omitted
+          | usage: usage,
+            payload_omitted: response.payload_omitted || usage.payload_omitted
         }
 
       _ ->

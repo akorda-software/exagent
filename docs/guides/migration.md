@@ -390,6 +390,26 @@ read the result with `wait/3` or `wait_job`.
   `Server.encode_admission_key/1` and `Server.decode_admission_key/1` for
   HTTP clients. [HTTP and SSE recipe](recipes/framework-integrations.md#serve-a-conversation-over-http-and-sse)
 
+### Read qualified usage and tighten run limits
+
+- Handle `usage_status: :unknown` when a request has no credited counts,
+  including TestModel's default. Use `:partial` for a measured subtotal.
+  Preserve explicit zeros and read the quality from `usage.accounting`.
+  Telemetry uses nil for unknown `usage_quality`. An absent report carries
+  no `"reported"` quality. Keep reading historical statuses as recorded.
+- Read `cost_cents` independently of usage coverage. When it is nil, keep
+  any known `usage.accounting["cost"]["subtotal_cents"]`. Request and attempt
+  Telemetry carries such subtotals in `cost_subtotal_cents`.
+- Read `payload.partial` on a confirmed C7 `:server_request_cancelled` from
+  either owner. It includes the turn's confirmed request and tool counters.
+  A missing model response keeps the full cost unknown. Older events can
+  omit the partial. C7 and Eval report readers accept the existing formats.
+- Pass `usage_limits: %ExAgent.UsageLimits{...}` to a direct run, stream,
+  resume or Server turn. The lowest threshold applies across the
+  invocation, agent and saved C7 policies. Strict accounting takes
+  precedence. Use `Server.resume(server, reference, opts)` with the ready
+  reference from the decision.
+
 ### Validate public values and export events
 
 Use the same settings values in a keyword list, map or `%ExAgent.ModelSettings{}`.
@@ -1547,7 +1567,7 @@ or runs the configuration.
 |---|---|
 | `ExAgent.new(output_type: Schema)` | `ExAgent.new(output: Schema)`; `:output_type` is an unknown key. |
 | `agent.output_type`, `agent.settings`, `%{agent \| output_type: x}` | `agent.output`, `agent.model_settings`, `%{agent \| output: x}`: the struct fields have the option names; the old fields raise `KeyError`. |
-| `run(agent, prompt, usage_limits: limits)` returned `{:unsupported, {:run_option, :usage_limits}}` | Set `:usage_limits` on the agent; the run option is an unknown key. |
+| `run(agent, prompt, usage_limits: limits)` returned `{:unsupported, {:run_option, :usage_limits}}` | Pass a valid `%UsageLimits{}` to tighten the limits for this call. The option also works with direct streaming and resume. |
 | Invalid `permissions`, `deadline`, `max_concurrent_requests` or `estimate_cost` returned `:invalid_execution_scope_options` | `ArgumentError` from `run/3`, `resume/3` and their streams. |
 | Invalid `usage_limits`, retention bytes, output mode or capability in `ExAgent.new/1` failed when the run started | `ArgumentError` from `ExAgent.new/1`. |
 | `:approve` with `:continuation` ignored the callback | `ArgumentError`; decide persisted requests with `ExAgent.Continuation.decide/4`. |

@@ -14,7 +14,7 @@ defmodule ExAgent.Run.Config do
   @instructions "a string, a function of arity 1 or a list of them"
   @run_options ~w(deps message_history max_payload_bytes max_history_bytes model_settings
                   fixture stream_text tool_call_deltas child_events estimate_cost deadline
-                  max_concurrent_requests max_concurrent_tools on_steering
+                  max_concurrent_requests max_concurrent_tools on_steering usage_limits
                   on_progress observability trace_context permissions approve continuation)a
   # Internal plumbing of Server, run_child/4 and streams, outside the
   # documented options.
@@ -25,7 +25,7 @@ defmodule ExAgent.Run.Config do
   # continuation, the input history, streaming and tracing.
   @leaf_options @run_options --
                   ~w(message_history stream_text tool_call_deltas child_events observability
-                     trace_context continuation fixture on_steering)a
+                     trace_context continuation fixture on_steering usage_limits)a
 
   @doc false
   # Checks a whole definition. new/1 runs it after building the struct; the run
@@ -54,7 +54,7 @@ defmodule ExAgent.Run.Config do
     check!(agent.on_max_steps in [:error, :final], :on_max_steps, ":error or :final")
     check!(Retention.limit?(agent.max_payload_bytes), :max_payload_bytes, @retention)
     check!(Retention.limit?(agent.max_history_bytes), :max_history_bytes, @retention)
-    usage_limits!(agent.usage_limits)
+    usage_limits!(agent.usage_limits, @definition)
 
     check!(
       is_nil(agent.rate_limiter) or ExAgent.RateLimiter.server?(agent.rate_limiter),
@@ -224,6 +224,7 @@ defmodule ExAgent.Run.Config do
     optional!(run, label, :child_events, &(&1 in [:none, :all]), ":none or :all")
     estimate = &(is_function(&1, 1) or is_function(&1, 2))
     optional!(run, label, :estimate_cost, estimate, "a function of arity 1 or 2")
+    usage_limits!(run[:usage_limits], label)
     optional!(run, label, :deadline, &is_integer/1, "absolute monotonic milliseconds")
     optional!(run, label, :max_concurrent_requests, &integer?(&1, 1), "a positive integer")
     optional!(run, label, :max_concurrent_tools, &integer?(&1, 1), "a positive integer")
@@ -268,20 +269,20 @@ defmodule ExAgent.Run.Config do
   defp output!(_output, _mode),
     do: Options.invalid!(@definition, :output_mode, ":tool, :native or :prompted")
 
-  defp usage_limits!(limits) do
+  defp usage_limits!(limits, label) do
     case UsageLimits.validate(limits) do
       :ok ->
         :ok
 
       {:error, {:invalid_usage_limit, field}} ->
         Options.invalid!(
-          @definition,
+          label,
           :usage_limits,
           "a valid #{inspect(field)} in ExAgent.UsageLimits"
         )
 
       {:error, _} ->
-        Options.invalid!(@definition, :usage_limits, "nil or an ExAgent.UsageLimits struct")
+        Options.invalid!(label, :usage_limits, "nil or an ExAgent.UsageLimits struct")
     end
   end
 

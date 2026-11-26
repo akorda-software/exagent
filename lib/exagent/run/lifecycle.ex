@@ -11,6 +11,7 @@ defmodule ExAgent.Run.Lifecycle do
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run
   alias ExAgent.Run.{Handoff, Loop, Restore, Result}
+  alias ExAgent.UsageCoverage
 
   def run(agent, prompt, opts, observer \\ &ExAgent.Run.Capabilities.after_run/2, admitted \\ nil) do
     opts = ExAgent.Continuation.Writer.bind_run_options(opts)
@@ -227,6 +228,7 @@ defmodule ExAgent.Run.Lifecycle do
             attempt_id: error.partial[:attempt_id],
             reason: ExAgent.ErrorProjection.diagnostic(error.reason)
           })
+          |> Map.merge(UsageCoverage.telemetry(error.partial))
         )
     end
 
@@ -248,6 +250,7 @@ defmodule ExAgent.Run.Lifecycle do
         usage: ExAgent.Message.Usage.for_export(result.usage),
         steps: result.run_step
       })
+      |> Map.merge(UsageCoverage.telemetry(result))
     )
   end
 

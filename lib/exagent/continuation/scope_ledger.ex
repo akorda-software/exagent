@@ -2,7 +2,7 @@ defmodule ExAgent.Continuation.ScopeLedger do
   @moduledoc false
   alias ExAgent.Continuation.Record
   alias ExAgent.Message.Usage
-  alias ExAgent.Retention
+  alias ExAgent.{Retention, UsageCoverage}
 
   # Validate the portable graph before invoking any host model/tool rehydrator.
   # These synthetic tokens are used only by the data validator; they never become
@@ -143,6 +143,44 @@ defmodule ExAgent.Continuation.ScopeLedger do
     with :ok <- Retention.usage_error(total), do: {:ok, total}
   rescue
     _ -> {:error, :invalid_scope_checkpoint}
+  end
+
+  # The Store has already validated the frame. Only the operations priced for
+  # this run contribute to the cancellation report, including child work.
+  def accounting(data, run_id) do
+    with %{request_count: requests} = counts <- counts(data, run_id) do
+      operations = accounting_operations(data, run_id)
+      usages = Enum.map(operations, fn {_, usage, _} -> decode_usage(usage) end)
+      missing? = Enum.count(operations, &match?({["model", _], _, _}, &1)) < requests
+      usages = if missing?, do: [nil | usages], else: usages
+      {usage, _} = usages |> Usage.sum() |> Retention.usage()
+      complete? = not missing? and Enum.all?(operations, fn {_, _, complete?} -> complete? end)
+      Map.merge(counts, UsageCoverage.project(usage, complete?))
+    end
+  rescue
+    _ -> nil
+  end
+
+  def counts(%{"scope_version" => 2, "nodes" => nodes}, run_id), do: counts(nodes[run_id])
+
+  def counts(%{"scope_version" => 1, "run_id" => run_id} = node, run_id), do: counts(node)
+
+  def counts(_, _), do: nil
+
+  defp counts(%{"requests" => requests, "tools" => tools})
+       when is_integer(requests) and requests >= 0 and is_integer(tools) and tools >= 0,
+       do: %{request_count: requests, tool_calls: tools}
+
+  defp counts(_), do: nil
+
+  defp accounting_operations(%{"scope_version" => 2, "operations" => operations}, run_id) do
+    for op <- operations,
+        {:ok, usage} <- [Map.fetch(op["ancestors"], run_id)],
+        do: {op["id"], usage, op["complete"]}
+  end
+
+  defp accounting_operations(%{"scope_version" => 1, "operations" => operations}, _) do
+    Enum.map(operations, fn op -> {op["id"], op["usage"], op["complete"]} end)
   end
 
   defp as_tree(%{"scope_version" => 2} = data), do: Map.put_new(data, "retry_batches", [])

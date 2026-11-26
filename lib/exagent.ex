@@ -295,8 +295,7 @@ defmodule ExAgent do
   and `partial` preserves history, usage and the last confirmed model. Retrying
   the prompt is a new execution and can repeat effects.
 
-  Set usage limits on the agent with `new/1`; `:usage_limits` is not a run
-  option. Pass options as a keyword list with known, unique keys and valid
+  Pass options as a keyword list with known, unique keys and valid
   values. Invalid keys or values, and an agent definition changed into an
   invalid one after `new/1`, raise `ArgumentError` before any IO, including at
   stream construction. `ExAgent.RunError` is reserved for operational failures.
@@ -331,6 +330,9 @@ defmodule ExAgent do
     * `:approve`           — `(tool_call -> :approve | :deny)` callback for `:ask`
       rules. It cannot be combined with `:continuation`, which persists the
       request for `ExAgent.Continuation.decide/4` instead.
+    * `:usage_limits`      — a valid `%ExAgent.UsageLimits{}` or `nil`. The
+      run uses the lowest configured threshold for each dimension. Strict
+      accounting applies if either the agent or this option requires it.
     * `:estimate_cost`     — a one-argument function of usage for a homogeneous
       model tree, or a two-argument function of model and usage for model-aware
       pricing. Return nonnegative cents for the usage supplied, or
@@ -400,9 +402,10 @@ defmodule ExAgent do
 
   @doc """
   Resume a persisted approval from an explicitly supplied trusted agent and configuration.
-  Set usage limits on the supplied agent. `:continuation` is required. Invalid
-  options raise `ArgumentError` before accessing the record, as in `run/3`,
-  including at stream construction for `resume_stream/3`.
+  Uses the options of `run/3` and requires `:continuation`. The saved limits,
+  the agent's limits and the optional `:usage_limits` all constrain the
+  resumed run. Invalid options raise `ArgumentError` before accessing the
+  record, including at stream construction for `resume_stream/3`.
 
   Pass the full v1 `:continuation` from the decision or authorized recovery
   for the run. An invalid or stale reference returns a run error with reason
@@ -576,7 +579,8 @@ defmodule ExAgent do
   element the consumer has not asked for is not produced. A slow consumer
   slows the run; it does not bound an adapter's own HTTP buffers.
 
-  Malformed run options raise `ArgumentError` when constructing the stream.
+  Accepts the options of `run/3`, including `:usage_limits`. Malformed options
+  raise `ArgumentError` when constructing the stream.
 
   The stream closes its worker and guardian before delivering the terminal
   event, including when the consumer suspends on that event.
@@ -595,10 +599,13 @@ defmodule ExAgent do
 
   @doc """
   Open a new lazy stream for a persisted continuation. The earlier paused
-  stream stays terminal. Options are checked at construction as in `run_stream/3`.
+  stream stays terminal. Accepts the options of `resume/3`, including
+  `:usage_limits`. Options are checked at construction as in `run_stream/3`.
   Use the same v1 reference as `resume/3`. Reference and readiness failures
   are emitted as `{:error, %ExAgent.RunError{}}`.
   """
+  @spec resume_stream(t(), ExAgent.Continuation.continuation_reference(), keyword()) ::
+          Enumerable.t()
   def resume_stream(agent, reference, opts \\ []) do
     opts = Config.run_options!(opts, "run", [:continuation])
     ExAgent.RunStream.resume(Config.definition!(agent), reference, opts)

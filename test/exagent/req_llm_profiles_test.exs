@@ -834,7 +834,10 @@ defmodule ExAgent.ReqLLMProfilesTest do
       observe_requests()
       url = serve(@profile, :buffered, [turn(text: "done", usage: :none)])
       assert {:ok, result} = run(ExAgent.new(model: model(@profile, url)), :buffered)
-      assert_receive {:request, :stop, measurements, %{usage_status: :partial}}
+
+      assert_receive {:request, :stop, measurements,
+                      %{usage_status: :unknown, usage_quality: nil}}
+
       assert measurements == %{}
       accounting = accounting(result)
       assert Enum.all?(Map.values(accounting["availability"]), &(&1 == "unavailable"))

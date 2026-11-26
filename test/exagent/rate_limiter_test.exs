@@ -753,7 +753,7 @@ defmodule ExAgent.RateLimiterTest do
 
         refute Enum.any?(partial.messages, &is_struct(&1, Response))
 
-        expected = if known?, do: {2, 1, :complete}, else: {nil, nil, :partial}
+        expected = if known?, do: {2, 1, :complete}, else: {nil, nil, :unknown}
 
         assert {partial.usage.input_tokens, partial.usage.output_tokens, partial.usage_status} ==
                  expected

@@ -317,7 +317,6 @@ defmodule ExAgent.ReqLLMStreamTest do
       assert result.output == "done"
       assert result.request_count == 2
       assert result.tool_calls == 1
-      assert result.usage.accounting["quality"] == "normalized"
       assert result.usage.accounting["provider_presence"] == "unknown"
       assert result.usage.accounting["version"] == 1
 
@@ -333,9 +332,12 @@ defmodule ExAgent.ReqLLMStreamTest do
       # A dimension stock did not see reported is unavailable, never zero.
       availability = result.usage.accounting["availability"]
 
+      assert result.usage.accounting["quality"] ==
+               if(usage in unknown, do: "unknown", else: "normalized")
+
       cond do
         usage in unknown ->
-          assert result.usage_status == :partial, inspect({surface, usage, result.usage})
+          assert result.usage_status == :unknown, inspect({surface, usage, result.usage})
           assert {result.usage.input_tokens, result.usage.output_tokens} == {nil, nil}
           assert availability["input"] == "unavailable"
 

@@ -1980,7 +1980,7 @@ defmodule ExAgent.ContinuationServerTest do
       assert event.root_run_id == run
       assert event.payload.status == :cancelled
 
-      assert %{run_id: ^run, usage_status: :partial, cost_status: :unknown} =
+      assert %{run_id: ^run, usage_status: :complete, request_count: 1, cost_status: :unknown} =
                event.payload.partial
 
       refute Map.has_key?(event.payload.partial, :status)
@@ -2244,7 +2244,7 @@ defmodule ExAgent.ContinuationServerTest do
                        request_id: ^request,
                        payload: %{
                          status: :cancelled,
-                         partial: %{run_id: ^run, usage_status: :partial},
+                         partial: %{run_id: ^run, usage_status: :complete, request_count: 1},
                          persistence: %{revision: ^revision}
                        }
                      }}
@@ -2479,7 +2479,7 @@ defmodule ExAgent.ContinuationServerTest do
                             request_count: 1,
                             cost_status: :unknown,
                             cost_cents: nil,
-                            usage_status: :partial
+                            usage_status: :unknown
                           },
                           persistence: %{mode: :atomic, status: :confirmed}
                         }
@@ -2536,6 +2536,39 @@ defmodule ExAgent.ContinuationServerTest do
         {store, durability} = abort_store(@backend, namespace, ctx.store)
         assert_abort_restored_turn(store, namespace, durability, unquote(lease))
       end
+    end
+
+    if backend != :ets, do: @tag(:postgres)
+
+    test "confirmed cancellation preserves the same frame accounting after owner replacement (#{backend})",
+         ctx do
+      namespace = Run.new_id("server-cancellation-accounting")
+      {store, durability} = abort_store(@backend, namespace, ctx.store)
+      original = cancel_after_report(store, namespace, durability, :original)
+      restored = cancel_after_report(store, namespace, durability, :restored)
+
+      fields = [
+        :run_step,
+        :request_count,
+        :tool_calls,
+        :usage_status,
+        :cost_status,
+        :cost_cents,
+        :usage
+      ]
+
+      assert Map.take(restored, fields) == Map.take(original, fields)
+      assert restored.request_count == 2
+      assert restored.tool_calls == 1
+      assert restored.run_step == 2
+      assert is_binary(restored.model_request_id)
+      assert restored.usage_status == :partial
+      assert restored.cost_status == :unknown
+      assert restored[:cost_cents] == nil
+      assert restored.usage["input_tokens"] == 3
+      assert restored.usage["output_tokens"] == 0
+      assert restored.usage["accounting"]["availability"]["output"] == "partial"
+      assert restored.usage["accounting"]["cost"]["subtotal_cents"] == 7
     end
 
     if backend != :ets, do: @tag(:postgres)
@@ -2616,6 +2649,68 @@ defmodule ExAgent.ContinuationServerTest do
   } do
     namespace = Run.new_id("server-abort-lost-lease")
     assert_external_cancellation(store, namespace, :ephemeral, :lease_renewal)
+  end
+
+  defp cancel_after_report(store, namespace, durability, owner_mode) do
+    id = Atom.to_string(owner_mode)
+    caller = self()
+    :ok = PubSub.subscribe({PubSub.Local, []}, Event.agent_topic(id, namespace))
+
+    usage = Usage.with_cost(%Usage{input_tokens: 3, output_tokens: 0}, 7, "req_llm")
+    call = %Part.ToolCall{tool_name: "observe", tool_call_id: "first", args: %{}}
+    tool = Tool.new(name: "observe", call: fn _, _ -> "observed" end)
+
+    model = %ExAgent.Models.Test{
+      script: [
+        ExAgent.Message.new_response([call], finish_reason: :tool_calls, usage: usage),
+        fn ->
+          send(caller, {:waiting_for_response, self()})
+          receive do: (:finish_response -> "late")
+        end
+      ]
+    }
+
+    opts = [
+      agent: ExAgent.new(model: model, tools: [tool]),
+      agent_id: id,
+      namespace: namespace,
+      store: store,
+      pubsub: :local,
+      continuation: %{config() | durability: durability}
+    ]
+
+    server = start_supervised!({Server, opts}, id: {id, :owner}, restart: :temporary)
+    assert {:ok, %{run_id: run}} = Server.send_message(server, "go", request_id: id)
+    assert_receive {:waiting_for_response, _}, 2_000
+
+    server =
+      if owner_mode == :restored do
+        owner_ref = Process.monitor(server)
+        writer_ref = Process.monitor(:sys.get_state(server).current.writer)
+        Process.exit(server, :kill)
+        assert_receive {:DOWN, ^owner_ref, :process, ^server, :killed}, 2_000
+        assert_receive {:DOWN, ^writer_ref, :process, _, _}, 2_000
+        replacement = start_supervised!({Server, opts}, id: {id, :replacement})
+        assert {:ok, [%{status: :blocked, run_id: ^run}]} = Server.turns(replacement)
+        replacement
+      else
+        server
+      end
+
+    assert :ok = Server.abort_run(server, run)
+
+    assert_receive {:exagent_event,
+                    %Event{
+                      type: :server_request_cancelled,
+                      run_id: ^run,
+                      request_id: ^id,
+                      payload: %{status: :cancelled, persistence: %{status: :confirmed}}
+                    } = event},
+                   2_000
+
+    assert {:error, :run_not_active} = Server.abort_run(server, run)
+    refute_received {:exagent_event, %Event{type: :server_request_cancelled, run_id: ^run}}
+    Event.strip_content(event).payload.partial
   end
 
   defp assert_abort_restored_turn(store, namespace, durability, lease) do

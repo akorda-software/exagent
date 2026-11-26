@@ -3,7 +3,7 @@ defmodule ExAgent.ExecutionScope do
   @moduledoc false
   use GenServer
 
-  alias ExAgent.{CostGuard, Fixture, Model, Permissions, UsageLimits, Retention}
+  alias ExAgent.{CostGuard, Fixture, Model, Permissions, UsageCoverage, UsageLimits, Retention}
   alias ExAgent.Continuation.Lease
   alias ExAgent.Message.Usage
 
@@ -166,7 +166,7 @@ defmodule ExAgent.ExecutionScope do
          {:ok, model, descriptors, previous, previous_costs} <-
            call(scope.pid, {:operation, scope.token, id, usage, complete?}) do
       terminal_usage = usage
-      usage = Usage.preserve_reported(previous, usage) |> Usage.qualify()
+      usage = UsageCoverage.merge_reports(previous, usage) |> Usage.qualify()
       usage = if terminal_usage == nil, do: Usage.partial(usage), else: usage
       {usage, merged_retention_error} = Retention.usage(usage)
 
@@ -838,18 +838,12 @@ defmodule ExAgent.ExecutionScope do
     if Map.has_key?(state.nodes, token) do
       total = totals(state, token)
 
-      total =
+      accounting =
         if state.nodes[token].rejected,
-          do: %{
-            total
-            | usage: Usage.partial(total.usage),
-              usage_status: :partial,
-              cost_cents: nil,
-              cost_status: :unknown
-          },
-          else: total
+          do: UsageCoverage.incomplete(total.usage),
+          else: UsageCoverage.project(total.usage, total.complete)
 
-      {:reply, {:ok, total}, state}
+      {:reply, {:ok, Map.merge(Map.delete(total, :complete), accounting)}, state}
     else
       {:reply, {:error, :invalid_execution_scope}, state}
     end
@@ -922,15 +916,7 @@ defmodule ExAgent.ExecutionScope do
     reply =
       case Map.get(state.operations, id) do
         %{token: ^token} = operation ->
-          cost = operation |> priced_usage(token) |> Usage.estimated_cost()
-
-          {:ok,
-           %{
-             usage: priced_usage(operation, token),
-             usage_status: if(operation.complete, do: :complete, else: :partial),
-             cost_cents: cost,
-             cost_status: if(is_number(cost), do: :known, else: :unknown)
-           }}
+          {:ok, UsageCoverage.project(priced_usage(operation, token), operation.complete)}
 
         _ ->
           {:error, :unknown_operation}
@@ -1319,14 +1305,10 @@ defmodule ExAgent.ExecutionScope do
       end
 
     {usage, _} = Retention.usage(usage)
-    known? = complete and Usage.complete?(usage)
-    cost = Usage.estimated_cost(usage)
 
     %{
       usage: usage,
-      usage_status: if(known?, do: :complete, else: :partial),
-      cost_cents: cost,
-      cost_status: if(is_number(cost), do: :known, else: :unknown),
+      complete: complete,
       request_count: node.requests,
       tool_calls: node.tools,
       root_run_id: node.root_run_id,

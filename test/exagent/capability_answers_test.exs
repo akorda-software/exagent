@@ -291,14 +291,14 @@ defmodule ExAgent.CapabilityAnswersTest do
   end
 
   describe "{:recover, response} on a model failure" do
-    test "answers for a failed request, which keeps its partial accounting" do
+    test "answers for a failed request and keeps its unknown usage" do
       observed("recovering")
       failing = %Test{script: [fn _, _ -> raise "provider down" end]}
 
       agent =
         ExAgent.new(name: "recovering", model: failing, capabilities: [%Fallback{owner: self()}])
 
-      assert {:ok, %{output: "fallback", request_count: 1, usage_status: :partial} = result} =
+      assert {:ok, %{output: "fallback", request_count: 1, usage_status: :unknown} = result} =
                ExAgent.run(agent, "hi")
 
       assert_received {:error_hook, {:model_request_failed, %ExAgent.RequestError{}}}

@@ -63,7 +63,8 @@ defmodule ExAgent.Event do
   `:server_request_cancelled`. It is `:cancelled_before_start` for a queued turn,
   `:cancelled` for a settled turn, or `:uncertain` when the C7 journal
   confirms a tool or callback still needs reconciliation. An active turn's
-  `payload.partial` carries accounting and omits the status.
+  `payload.partial` carries accounting and omits the status. For a confirmed
+  C7 cancellation, its counts and coverage come from the turn's journal.
 
   A confirmed C7 cancellation carries the journal revision, or the
   admission receipt revision for a queued turn. A queued cancellation without
