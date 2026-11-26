@@ -41,6 +41,10 @@ defmodule ExAgent.DurableJobsTest do
     @behaviour ExAgent.UsageLimits.Budget.Adapter
 
     @impl true
+    def reserve({renewed, wait}, _request, _timeout) do
+      if :atomics.get(renewed, 1) == 0, do: {:deny, wait}, else: :ok
+    end
+
     def reserve(renewed, _request, _timeout) do
       if :atomics.get(renewed, 1) == 0, do: {:deny, 3_500}, else: :ok
     end
@@ -521,6 +525,47 @@ defmodule ExAgent.DurableJobsTest do
 
       wait_until(at)
       assert %{success: 2, snoozed: 0} = drain(with_scheduled: true)
+
+      assert {:ok, %Job{status: :succeeded, result: "done", retry_at: nil}} =
+               Durable.status(c.h, id)
+
+      assert_received :model_effect
+      refute_received :model_effect
+    end
+
+    test "an unknown spend wait self-schedules at the effect-free boundary", c do
+      renewed = :atomics.new(1, [])
+      budget = Budget.new(adapter: {SpendProbe, {renewed, :unknown}}, reservation_cents: 0.0001)
+
+      Agent.update(__MODULE__.Host, fn host ->
+        update_in(host, [c.ns], &Map.merge(&1, %{mode: :spend_budget, spend_budget: budget}))
+      end)
+
+      id = Durable.new_id()
+      assert {:ok, ^id} = Durable.start(c.h, id, @ref, "input")
+      assert %{snoozed: 1, success: 0} = drain()
+      store = Durable.store(c.h)
+
+      assert {:ok,
+              %Job{
+                status: :ready,
+                retry_at: %DateTime{} = retry_at,
+                diagnostic: %{
+                  type: "usage_limit_exceeded",
+                  limit: "budget_cents",
+                  wait_ms: :unknown
+                }
+              }} = Durable.status(c.h, id)
+
+      assert {:ok, %{status: :ready, effects: [], record: record}} =
+               Continuation.get(store, id, diagnostics: true)
+
+      assert DateTime.to_unix(retry_at, :millisecond) == record["updated_at"] + 5_000
+      refute_received :model_effect
+
+      :atomics.put(renewed, 1, 1)
+      wait_until(DateTime.to_unix(retry_at, :millisecond))
+      assert %{success: 1, snoozed: 0} = drain(with_scheduled: true)
 
       assert {:ok, %Job{status: :succeeded, result: "done", retry_at: nil}} =
                Durable.status(c.h, id)

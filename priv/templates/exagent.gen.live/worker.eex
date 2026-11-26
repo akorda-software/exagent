@@ -4,19 +4,36 @@ defmodule <%= @host %>.Agents.ResumeWorker do
   alias <%= @host %>.{Agents, Chat.Conversation}
   alias <%= @repo %>, as: Repo
 
+  def wake_recovered(%{namespace: namespace, kind: :agent, continuation: %{id: id} = reference}) do
+    if Oban.config().repo == Repo do
+      args = %{"conversation" => id, "continuation" => reference, "recovery_namespace" => namespace}
+
+      case Oban.insert(new(args, unique: [period: :infinity, states: :all])) do
+        {:ok, _job} -> :ok
+        {:error, _} = error -> error
+      end
+    else
+      {:error, :oban_repo_mismatch}
+    end
+  end
+
+  def wake_recovered(_), do: :leave
+
   @impl true
   def perform(%Oban.Job{args: %{"conversation" => id} = args}) do
     with {:ok, id} <- Ecto.UUID.cast(id),
          {:ok, reference} <- reference(args, id),
          %Conversation{} = row <- Repo.get(Conversation, id),
+         true <- matches_scope?(row, args),
          {:ok, _} <- resume(row, reference) do
       :ok
     else
       :error -> {:cancel, :invalid_conversation}
       nil -> {:cancel, :unknown_conversation}
+      false -> {:cancel, :unauthorized}
       {:error, :busy} -> {:snooze, 5}
       # The registry or the conversation process is not available yet: retry with backoff.
-      {:error, :unavailable} = error -> error
+      {:error, reason} = error when reason in [:unavailable, :result_unconfirmed] -> error
       {:error, {tag, _}} = error when tag in [:start_failed, :restore_failed] -> error
       {:error, reason} -> {:cancel, reason}
     end
@@ -34,6 +51,9 @@ defmodule <%= @host %>.Agents.ResumeWorker do
 
   defp reference(%{"continuation" => _}, _id), do: {:error, :invalid_continuation_reference}
   defp reference(_args, _id), do: {:error, :missing_continuation_reference}
+
+  defp matches_scope?(row, %{"recovery_namespace" => namespace}), do: row.owner_id == namespace
+  defp matches_scope?(_row, _args), do: true
 
   defp resume(row, reference) do
     ExAgent.Conversations.call(

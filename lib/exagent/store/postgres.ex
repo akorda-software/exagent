@@ -53,6 +53,11 @@ defmodule ExAgent.Store.Postgres do
   reads v1/v2 journals and migrates a conversation's live receipts on its next
   admission mutation.
 
+  The supervised recovery sweep requires SQL migration 6. The index uses
+  effective claim horizons and headers for uncertain and ready records.
+  Run `check_recovery_schema/1` after upgrading writers and migrating an
+  existing table.
+
   ## Why not own the database?
 
   A library shouldn't own your connection pool, credentials or migrations. The
@@ -67,6 +72,7 @@ defmodule ExAgent.Store.Postgres do
   alias ExAgent.Continuation.{Lease, Record, RunHeader, Storage, Transition}
   alias ExAgent.RuntimeIdentity
   alias ExAgent.Store.Postgres.{Admissions, Leases, Segments}
+  alias ExAgent.Store.Postgres.Recovery, as: RecoveryScan
 
   @default_table "exagent_snapshots"
   @transaction_timeout_ms 5_000
@@ -292,8 +298,9 @@ defmodule ExAgent.Store.Postgres do
 
   @doc """
   Install the snapshot table and the schema for snapshot and continuation
-  headers and turn admission (versions 1, 2, 4 and 5). Use `rebuild_run_headers/1` for preexisting
-  continuation rows. Version 2 computes snapshot headers under a table lock.
+  headers, turn admission and indexed recovery (versions 1, 2, 4, 5 and 6).
+  Use `rebuild_run_headers/1` for preexisting continuation rows. For an
+  upgrade, apply version 6 after rebuilding headers and updating writers.
 
   Call this from a versioned Ecto migration with migration locking enabled, or
   from a single release task before starting the replicas. If several nodes
@@ -303,7 +310,7 @@ defmodule ExAgent.Store.Postgres do
   @spec migrate(module(), String.t()) :: :ok | {:error, term()}
   def migrate(repo, table \\ @default_table) do
     statements =
-      for v <- [1, 2, 4, 5], sql <- migration_sql(:up, version: v, table: table), do: sql
+      for v <- [1, 2, 4, 5, 6], sql <- migration_sql(:up, version: v, table: table), do: sql
 
     Enum.reduce_while(statements, :ok, fn sql, :ok ->
       case repo.query(sql, []) do
@@ -327,6 +334,10 @@ defmodule ExAgent.Store.Postgres do
 
   Version 5 adds indexed receipt rows. Its rollback requires a table with
   no indexed admission data, including expiry watermarks.
+  Version 6 indexes effective lease horizons and ready or uncertain
+  headers for supervised recovery. Update writers and run the header
+  backfill to seed missing projections before applying version 6. Its
+  rollback removes the index and its scope function.
   """
   @spec migration_sql(:up | :down, keyword()) :: [String.t()]
   def migration_sql(direction, opts) do
@@ -354,6 +365,9 @@ defmodule ExAgent.Store.Postgres do
 
       {5, direction} when direction in [:up, :down] ->
         Admissions.migration_sql(direction, table)
+
+      {6, direction} when direction in [:up, :down] ->
+        RecoveryScan.migration_sql(direction, table)
 
       _ ->
         raise ArgumentError, "unsupported Store.Postgres migration"
@@ -739,16 +753,19 @@ defmodule ExAgent.Store.Postgres do
 
         true ->
           with {:ok, result} <- write_record(db, physical, refs, result, binary),
-               :ok <- clear_lease(db, physical, result.record, lease?) do
+               :ok <- sync_lease(db, physical, result.record, lease?, command["operation"]) do
             {:ok, result}
           end
       end
     end
   end
 
-  defp clear_lease(_, _, %{"execution" => %{"state" => "claimed"}}, _), do: :ok
-  defp clear_lease(_, _, _, false), do: :ok
-  defp clear_lease({repo, table, _}, physical, _, true), do: Leases.clear(repo, table, physical)
+  defp sync_lease({repo, table, _}, physical, record, _, "claim"),
+    do: Leases.write(repo, table, physical, Lease.project(record))
+
+  defp sync_lease(_, _, %{"execution" => %{"state" => "claimed"}}, _, _), do: :ok
+  defp sync_lease(_, _, _, false, _), do: :ok
+  defp sync_lease({repo, table, _}, physical, _, true, _), do: Leases.clear(repo, table, physical)
 
   defp write_record({_, _, segments?} = db, physical, refs, result, binary) do
     header = RunHeader.encode(result.record, segments? and Segments.fragmented?(binary))
@@ -856,6 +873,32 @@ defmodule ExAgent.Store.Postgres do
   defp check_scan_schema(db, :headers), do: require_run_header_schema(db)
   defp check_scan_schema(_db, :records), do: :ok
 
+  @impl true
+  def scan_recovery(config, namespace, limit, position, include_ready?) do
+    {repo, table, segments?} = conf(config)
+
+    RecoveryScan.scan(
+      repo,
+      table,
+      namespace,
+      limit,
+      position,
+      include_ready?,
+      segments?,
+      @clock_sql
+    )
+  end
+
+  @doc """
+  Verify SQL migration 6 and that claimed runs have lease projections.
+  This read-only check uses run headers and lease keys.
+  """
+  @spec check_recovery_schema(module() | {module(), keyword()}) :: :ok | {:error, term()}
+  def check_recovery_schema(config) do
+    {repo, table, _} = db = conf(config)
+    with :ok <- require_run_header_schema(db), do: RecoveryScan.check_schema(repo, table)
+  end
+
   defp scan_projection(table, _segments?, :headers),
     do: {table, ["continuation_header", "snapshot_revision <> '-1'"]}
 
@@ -913,7 +956,8 @@ defmodule ExAgent.Store.Postgres do
   @doc """
   Backfill continuation headers after applying version 4 to an existing table.
   Reads one journal at a time through the configured layout and locks its
-  root while repairing the header. It leaves the journal bytes, its revision,
+  root while repairing the header and seeding a missing lease projection.
+  It leaves any renewed projection, the journal bytes, its revision,
   fragments and update time intact. If interrupted, rerun the operation.
 
   Run with the same Repo and table as the writers. Use the segmented
@@ -990,7 +1034,11 @@ defmodule ExAgent.Store.Postgres do
 
     case transaction(repo, fn ->
            with {:ok, {bytes, refs}} when not is_nil(bytes) <- lock_document(db, physical),
-                {:ok, expected} <- journal_header(bytes, key, id, not is_nil(refs)) do
+                {:ok, {header, record}} <-
+                  Storage.run_header_and_record(bytes, key, id, not is_nil(refs)),
+                :ok <- Leases.seed(repo, table, physical, record) do
+             expected = if header != :snapshot, do: header
+
              case private_query(repo, sql, [physical, expected]) do
                {:ok, %{rows: rows}} when rows in [[], [[expected]]] -> {:ok, :ok}
                {:error, _} = error -> error

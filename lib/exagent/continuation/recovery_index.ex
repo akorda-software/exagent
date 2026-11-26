@@ -1,0 +1,69 @@
+defmodule ExAgent.Continuation.RecoveryIndex do
+  @moduledoc false
+
+  alias ExAgent.Continuation.{Record, RunHeader, Storage}
+  alias ExAgent.RuntimeIdentity
+
+  # A pass picks up ready and uncertain states created by a previous pass.
+  # Only callers asking to wake recovered revisions read the ready range.
+  def at(%{"execution" => %{"state" => "ready"}} = record) do
+    if RunHeader.status(record) == :ready, do: -2
+  end
+
+  def at(%{"execution" => %{"state" => "uncertain"}}), do: -1
+  def at(%{"execution" => %{"state" => "claimed", "lease_until" => until_ms}}), do: until_ms
+  def at(_), do: nil
+
+  def start(nil, true), do: {-2, ""}
+  def start(nil, false), do: {-1, ""}
+  def start(position, _include_ready?), do: position
+
+  def encode(nil), do: nil
+  def encode({at, key}), do: <<at::signed-64, key::binary>>
+
+  def decode(nil, _namespace), do: {:ok, nil}
+
+  def decode(<<at::signed-64, key::binary>>, namespace) do
+    if position?({at, key}, namespace), do: {:ok, {at, key}}, else: {:error, :invalid_scan}
+  end
+
+  def decode(_, _), do: {:error, :invalid_scan}
+
+  def position?(nil, _namespace), do: true
+
+  def position?({at, key}, namespace) when is_binary(key),
+    do: (at in [-2, -1] or Record.timestamp?(at)) and Storage.scan_position?(key, namespace)
+
+  def position?(_, _), do: false
+
+  def page(rows, namespace, limit, now, segments?) do
+    {page, lookahead} = Enum.split(rows, limit)
+
+    with {:ok, items} <- ExAgent.Store.Inventory.collect(page, &header(&1, namespace, segments?)) do
+      cursor =
+        if lookahead != [] do
+          {at, key, _} = List.last(page)
+          {at, key}
+        end
+
+      {:ok, %{items: items, cursor: cursor, now: now}}
+    end
+  end
+
+  defp header({at, "agent:" <> id, bytes}, namespace, segments?) do
+    with {:ok, {^namespace, :agent, _} = key} <- RuntimeIdentity.decode(id),
+         {:ok, item} <- RunHeader.read(bytes, key, segments?),
+         true <- status?(at, item.status) do
+      {:ok, item}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_record}
+    end
+  end
+
+  defp header(_, _, _), do: {:error, :invalid_record}
+
+  defp status?(-2, :ready), do: true
+  defp status?(-1, :uncertain), do: true
+  defp status?(at, status), do: Record.timestamp?(at) and status in [:claimed, :executing]
+end

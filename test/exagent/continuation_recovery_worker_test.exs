@@ -11,6 +11,7 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
 
   defmodule ClockRepo do
     def query(sql, params, opts \\ []) do
+      if observer = Process.whereis(__MODULE__.Observer), do: send(observer, {:scan_sql, sql})
       milliseconds = Agent.get(__MODULE__, & &1)
       sql = String.replace(sql, "clock_timestamp()", "to_timestamp(#{milliseconds}/1000.0)")
       TestRepo.query(sql, params, opts)
@@ -23,7 +24,7 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
   setup context do
     clock = start_supervised!({Agent, fn -> 1_000 end}, id: :clock)
 
-    adapter =
+    {adapter, table} =
       case context[:backend] do
         nil ->
           start_supervised!({Store.ETS, name: @table})
@@ -32,7 +33,7 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
             {table, headers, fn -> Agent.get(clock, & &1) end}
           end)
 
-          {Store.ETS, @table}
+          {{Store.ETS, @table}, nil}
 
         layout ->
           # PostgreSQL's documented Store clock expression is replaced only in
@@ -47,11 +48,135 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
                 do: TestRepo.query!(sql)
           end
 
-          on_exit(fn -> TestRepo.query!("DROP TABLE #{table}") end)
-          {Store.Postgres, {ClockRepo, table: table, segments: layout == :segmented}}
+          on_exit(fn ->
+            for sql <- Store.Postgres.migration_sql(:down, version: 6, table: table),
+                do: TestRepo.query!(sql)
+
+            TestRepo.query!("DROP TABLE #{table}")
+          end)
+
+          {{Store.Postgres, {ClockRepo, table: table, segments: layout == :segmented}}, table}
       end
 
-    %{store: Store.scoped(adapter, "tenant-a"), clock: clock, adapter: adapter}
+    %{store: Store.scoped(adapter, "tenant-a"), clock: clock, adapter: adapter, table: table}
+  end
+
+  for backend <- [nil, :inline, :segmented] do
+    @tag backend: backend
+    if backend, do: @tag(:postgres)
+
+    test "#{backend || :ets} recovery pages contain only expired claims in their own scope",
+         %{clock: clock, adapter: adapter, table: table} do
+      store = Store.scoped(adapter, "tenant \"á\"\n\0")
+      other = Store.scoped(adapter, "tenant \"á\"\t")
+      warm = claim(store, "warm")
+      claim(other, "outside")
+
+      time(clock, 1_100)
+      claim(store, "first", 2_100)
+      time(clock, 1_200)
+      claim(store, "second", 2_200)
+      time(clock, 1_500)
+
+      assert {:ok, %{lease_until: 2_500}} =
+               Store.transition(store, :agent, "warm", 2, Lease.command(warm, 1_000))
+
+      if table, do: Process.register(self(), ClockRepo.Observer)
+      worker = worker(store, [])
+
+      time(clock, 2_000)
+      assert {:ok, %{applied: 0}} = Recovery.sweep(worker)
+
+      if table do
+        assert_received {:scan_sql, sql}
+        assert sql =~ "WITH sample AS MATERIALIZED"
+        assert sql =~ "ORDER BY horizon"
+        refute_received {:scan_sql, _}
+      end
+
+      time(clock, 2_200)
+
+      assert {:ok, %{items: [%{id: "first"}], cursor: cursor, now: 2_200}} =
+               Store.scan_recovery(store, 1, nil)
+
+      assert is_binary(cursor)
+      assert {:error, :invalid_scan} = Store.scan_recovery(other, 1, cursor)
+
+      assert {:ok, %{items: [%{id: "second"}], cursor: nil}} =
+               Store.scan_recovery(store, 1, cursor)
+    end
+  end
+
+  for backend <- [:inline, :segmented] do
+    @tag :postgres
+    @tag backend: backend
+
+    test "#{backend} v6 diagnoses an incomplete index and backfills a legacy claim",
+         %{store: store, clock: clock, adapter: adapter, table: table} do
+      alias ExAgent.Mix.Doctor
+
+      old = claim(store, "legacy-claim")
+      assert {:ok, key} = ExAgent.RuntimeIdentity.key(store.namespace, :agent, "legacy-claim")
+      key = "agent:" <> key
+
+      assert %{num_rows: 1} =
+               TestRepo.query!("DELETE FROM #{table} WHERE key = $1", [
+                 Store.Postgres.Leases.key(key)
+               ])
+
+      check = fn ->
+        Doctor.report(:exagent, store: adapter, check_recovery: true).checks
+        |> Enum.find(&(&1.id == "store.recovery"))
+      end
+
+      assert %{status: :missing, details: %{version: 6}} = check.()
+      assert {:ok, ^old} = Store.load_record(store, :agent, "legacy-claim")
+
+      create_index = List.last(Store.Postgres.migration_sql(:up, version: 6, table: table))
+
+      assert {:error, %Postgrex.Error{postgres: %{code: :raise_exception}}} =
+               TestRepo.query(create_index)
+
+      root = fn ->
+        TestRepo.query!(
+          "SELECT data, continuation_header, updated_at FROM #{table} WHERE key = $1",
+          [
+            key
+          ]
+        ).rows
+      end
+
+      contents = root.()
+
+      time(clock, 1_500)
+      warm = claim(store, "warm-claim", 2_500)
+      time(clock, 1_800)
+
+      assert {:ok, %{lease_until: 2_800}} =
+               Store.transition(store, :agent, "warm-claim", 2, Lease.command(warm, 1_000))
+
+      for direction <- [:down, :up] do
+        if direction == :up,
+          do: assert(:ok = Store.Postgres.rebuild_run_headers(elem(adapter, 1)))
+
+        for sql <- Store.Postgres.migration_sql(direction, version: 6, table: table),
+            do: TestRepo.query!(sql)
+
+        if direction == :down do
+          assert {:error, {:store_migration_required, 6}} =
+                   Store.scan_recovery(store, 50, nil)
+        end
+      end
+
+      assert %{status: :ok} = check.()
+      assert root.() == contents
+      assert {:ok, ^old} = Store.load_record(store, :agent, "legacy-claim")
+      assert {:ok, %{lease_until: 2_800}} = Continuation.get(store, "warm-claim")
+
+      time(clock, 2_000)
+      assert {:ok, %{applied: 1}} = Recovery.sweep(worker(store, []))
+      assert {:ok, %{status: :ready, revision: 3}} = Continuation.get(store, "legacy-claim")
+    end
   end
 
   for backend <- [nil, :inline, :segmented] do
@@ -118,6 +243,82 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
     assert {:ok, %{applied: middle}} = Recovery.sweep(worker)
     assert {:ok, %{applied: right}} = Recovery.sweep(worker)
     assert left + middle + right == 1
+  end
+
+  test "one worker rotates trusted namespaces without losing a cursor", %{
+    adapter: adapter,
+    clock: clock
+  } do
+    a = Store.scoped(adapter, "first")
+    b = Store.scoped(adapter, "second")
+    outside = Store.scoped(adapter, "outside")
+    claim(a, "a-1")
+    claim(a, "a-2")
+    claim(b, "b-1")
+    claim(outside, "outside")
+    listed = start_supervised!({Agent, fn -> ["first", "second"] end}, id: :namespaces)
+
+    sweeper =
+      worker(adapter, page_size: 1, namespaces: fn -> Agent.get(listed, & &1) end)
+
+    time(clock, 2_000)
+    assert {:ok, %{applied: 1}} = Recovery.sweep(sweeper)
+    assert {:ok, %{status: :ready}} = Continuation.get(a, "a-1")
+    assert {:ok, %{status: :claimed}} = Continuation.get(a, "a-2")
+    assert {:ok, %{applied: 1}} = Recovery.sweep(sweeper)
+    assert {:ok, %{status: :ready}} = Continuation.get(b, "b-1")
+
+    Agent.update(listed, fn _ -> ["first"] end)
+    assert {:ok, %{applied: 1}} = Recovery.sweep(sweeper)
+    assert {:ok, %{status: :ready}} = Continuation.get(a, "a-2")
+    assert {:ok, %{status: :claimed}} = Continuation.get(outside, "outside")
+  end
+
+  for backend <- [nil, :inline, :segmented] do
+    @tag backend: backend
+    if backend, do: @tag(:postgres)
+
+    test "#{backend || :ets} a restarted sweeper can wake only the exact, authorized recovered revision",
+         %{store: store, clock: clock} do
+      claim(store, "lost")
+      claim(store, "denied")
+
+      assert {:ok, _} =
+               Store.transition(
+                 store,
+                 :agent,
+                 "never-claimed",
+                 :absent,
+                 Fixture.create("never-claimed")
+               )
+
+      time(clock, 2_000)
+
+      first = worker(store, [])
+      assert {:ok, %{applied: 2}} = Recovery.sweep(first)
+      :ok = stop_supervised!(Recovery)
+      parent = self()
+
+      wake = fn target ->
+        send(parent, {:wake, target})
+        {:error, :queue_unavailable}
+      end
+
+      allowed = fn
+        :system, :resume, %{id: "lost", namespace: "tenant-a"} -> {:ok, "system"}
+        :system, :resume, _ -> {:error, :denied}
+      end
+
+      restarted = worker(store, on_ready: wake, authorize: allowed)
+      assert {:ok, %{applied: 0, rejected: 2}} = Recovery.sweep(restarted)
+      assert {:ok, %{status: :ready, continuation: ref}} = Continuation.get(store, "lost")
+      assert_received {:wake, %{namespace: "tenant-a", continuation: ^ref}}
+      refute_received {:wake, _}
+
+      assert {:ok, %{applied: 0, rejected: 2}} = Recovery.sweep(restarted)
+      assert_received {:wake, %{namespace: "tenant-a", continuation: ^ref}}
+      refute_received {:wake, _}
+    end
   end
 
   test "concurrent sweepers confirm one recover transition", %{store: store, clock: clock} do
@@ -292,6 +493,10 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
 
     worker =
       worker(store,
+        on_ready: fn %{continuation: ref} ->
+          send(test, {:ready, ref})
+          :ok
+        end,
         decide: fn run ->
           effect = Enum.find(run.effects, &(&1.kind == :tool))
 
@@ -313,9 +518,12 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
     refute_received {:dispatch, _, _, _}
 
     :atomics.put(lookup?, 1, 1)
-    assert {:ok, %{applied: 1, left: 1}} = Recovery.sweep(worker)
+    assert {:ok, %{applied: 1, left: 1, woken: 1}} = Recovery.sweep(worker)
+    assert_received {:ready, ^reference}
     assert_received {:lookup, ^write_key}
-    assert {:ok, %{status: :ready}} = Continuation.get(store, "write")
+    assert {:ok, %{status: :ready, continuation: reconciled}} = Continuation.get(store, "write")
+    assert {:ok, %{woken: 2}} = Recovery.sweep(worker)
+    assert_received {:ready, ^reconciled}
     refute_received {:dispatch, _, _, _}
 
     {_, agent} = fixtures["read"]
@@ -325,6 +533,47 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
 
     assert_received {:dispatch, "read", 2, ^read_key}
     refute_received {:dispatch, _, _, _}
+  end
+
+  test "the built-in policy closes model-only uncertainty, keeping the intent",
+       %{store: store, clock: clock} do
+    test = self()
+
+    agent =
+      ExAgent.new(
+        model: %Test{
+          script: [
+            fn _, _ ->
+              send(test, {:effect, self()})
+              receive do: (:finish -> "unexpected")
+            end
+          ]
+        }
+      )
+
+    interrupt(fn -> ExAgent.run(agent, "input", continuation: config(store, "default-model")) end)
+    time(clock, 61_000)
+
+    recovery =
+      start_supervised!(
+        {Recovery,
+         store: store,
+         actor: :system,
+         authorize: fn :system, operation, _ ->
+           send(test, {:authorized, operation})
+           {:ok, "system"}
+         end}
+      )
+
+    assert {:ok, %{applied: 1}} = Recovery.sweep(recovery)
+    assert_received {:authorized, :recover}
+    assert {:ok, %{applied: 1}} = Recovery.sweep(recovery)
+    assert_received {:authorized, :cancel}
+
+    assert {:ok, %{status: :cancelled, effects: [%{kind: :model, state: :uncertain}]}} =
+             Continuation.get(store, "default-model")
+
+    refute_received {:effect, _}
   end
 
   defp confirm_write(test, key) do
@@ -374,14 +623,17 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
 
   defp time(clock, ms), do: Agent.update(clock, fn _ -> ms end)
 
-  defp claim(store, id) do
+  defp claim(store, id, until_ms \\ 2_000) do
     create =
       put_in(Fixture.create(id), ~w(payload snapshot metadata), %{
         "fixture" => String.duplicate("x", 2_500)
       })
 
     assert {:ok, _} = Store.transition(store, :agent, id, :absent, create)
-    assert {:ok, %{record: record}} = Store.transition(store, :agent, id, 1, Fixture.claim())
+
+    assert {:ok, %{record: record}} =
+             Store.transition(store, :agent, id, 1, Fixture.claim(until_ms))
+
     record
   end
 end

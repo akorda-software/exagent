@@ -159,7 +159,7 @@ changelog. Los contratos públicos nuevos parten como candidatos.
 | Runtime y eventos | `Server`, `Server.Snapshot`, `AgentSupervisor`, `Conversations`, `Conversations.Registry`, `Runtime`, `PubSub`, `PubSub.Local`, `PubSub.None`, `PubSub.Phoenix`, `Event`, `Telemetry` | `Steering` |
 | Chat y transportes | — | `Chat`, `Chat.Reader`, `Chat.SSE`, `Chat.AISDK` |
 | Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy`, `Session.TurnPolicy.Initiative`, `Session.TurnPolicy.RoundRobin`, `Session.TurnPolicy.SupervisorPolicy`, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
-| Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Store.ContractCase`, `Continuation.DeferredCall`, `Continuation.Recovery` |
+| Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Store.ContractCase`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Jobs.Durable.recovery/2` |
 | Contexto | `Memory`, `Memory.ETS`, `Memory.Postgres`, `Skill`, `Skills`, `Skills.Gate`, `Skills.Restore` | `Compaction`, `Compaction.Summary`, `Compaction.Memo`, `Compaction.ClearToolResults`, `Plan`, `Workspace`, `Workspace.Backend`, `Workspace.Directory`, `Workspace.Memory`, `Workspace.Results`, `Workspace.Scratch` |
 | MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory` |
 | Pruebas y evaluación | `Eval.Online` con su cola local | `Case`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Online.Durable`, `Eval.Report`, `Eval.Result`, `Eval.Scenario`, `Eval.Suite`, `Fixture`, `Testing` |
@@ -1957,22 +1957,40 @@ con el historial aceptado y las admisiones confirmadas. Composition y Flow
 usan la misma proyección que la lectura terminal.
 
 El latido conserva la revisión y los recibos. PostgreSQL crea una fila
-pequeña con el primer latido y la borra al liberar el claim. Lecturas y
+pequeña al confirmar el claim y la borra al liberarlo. Lecturas y
 mutaciones ven ese horizonte junto al diario bajo MVCC o el bloqueo de la
 raíz. El cuerpo inline, sus fragmentos y las cabeceras conservan sus bytes
 durante el latido. Las filas anteriores siguen exponiendo su horizonte
 original hasta el primer latido autorizado.
 
 *Recuperación supervisada.* `Continuation.Recovery` recorre una página
-por intervalo, dentro de un ámbito confiable. Lee las cabeceras confirmadas
-y carga detalles de los candidatos. La comparación usa el horizonte
-efectivo y el reloj del Store. El CAS vuelve a comprobar ambos bajo el
-bloqueo. El host aporta el actor, el autorizador y la política versionada.
-El ID de operación liga la política, la revisión y el efecto. Una decisión
-puede cerrar incertidumbre de modelo, aportar evidencia, preparar otro
-intento autorizado o consultar el conciliador de una escritura. El host
-despacha la reanudación. Las mutaciones usan los comandos y recibos C7
-existentes.
+de candidatos por intervalo. Puede rotar entre ámbitos confiables con
+cursores independientes. SQL 6 indexa el horizonte efectivo de los claims
+y las cabeceras inciertas o listas. El dueño ETS mantiene
+el rango ordenado equivalente. El Store toma su reloj al buscar la página.
+El worker abre los diarios candidatos y el CAS vuelve a comprobar el
+horizonte y la revisión bajo bloqueo. El host aporta el actor, el
+autorizador y la política versionada.
+El ID de operación liga la política, la revisión y el efecto.
+La política incluida `Recovery.Policy` v1 cierra incertidumbre solo de
+modelo, con opciones para dejarla en bandeja o crear un intento vinculado.
+Reintenta lecturas una vez por efecto original y concilia la escritura
+solo por la consulta ligada a su intent. Los callbacks y las deferrals
+sin evidencia quedan en bandeja. Una política del host también puede
+aportar evidencia de modelo. Las mutaciones usan los comandos y recibos C7.
+
+Para conversaciones, `:on_ready` solicita al host que despache la
+referencia de una revisión lista que tenga recibo de recuperación.
+El host autoriza `:resume`; el CAS del nuevo claim verifica la referencia.
+Un worker Oban con
+`Jobs.Durable.recovery/2` aplica la política durante la entrega. Comprueba
+la definición y el cursor Frame3 y conserva las retenciones de cuota y
+preparación sin evidencia. El CAS revoca solo un lease vencido en SQL.
+En cada decisión confirmada, el worker aplaza la misma entrega de Oban
+para releer C7 antes de reanudar o publicar el aviso. Lifeline rescata la
+entrega tras perder un nodo, con el límite de intentos de Oban.
+Un rechazo inicial de gasto con espera desconocida y preparación
+certificada libera el claim y aplaza cinco segundos la comprobación.
 
 *Traspaso de agente.* El CAS `handoff` exige el lote cerrado y la valla del
 dueño. Verifica el terminal del modelo y los resultados de las llamadas.
@@ -3460,6 +3478,70 @@ Reabrir uno exige una entrada en el registro de decisiones.
   bajó de 55,5 a 22,0 kB y el scope de 18,6 a 13,7 kB antes del GC del
   censo. Una regresión comprueba un cambio en la fase de narración que
   conserva la respuesta válida. [Carga](../guides/observability.md#reviewed-stream-load)
+
+### 2026-11-26 — Política v1 y recuperación de Jobs tras pérdida de nodo (ola 27, propuesta 6)
+
+- **Problema.** Tras rescatar una entrega, Lifeline volvía a leer el claim
+  expirado y completaba la entrega en `:recovery_required`. Cada host
+  tenía que escribir su propia política y volver a encolar el Job.
+- **Decisión.** Añadir una política conservadora versionada. Usa un CAS
+  autorizado para revocar, cerrar o preparar una resolución. La entrega
+  persiste el siguiente paso con snooze del mismo trabajo de Oban.
+- **Alternativas.** Encolar desde un barrido paralelo abre una ventana
+  entre el CAS y la cola. La entrega persistida permite a Lifeline
+  recuperar también esa frontera. El reloj del Store fija la valla
+  independientemente de la edad que ve Oban.
+- **Impacto y migración.** El host añade `recovery/2` para las definiciones
+  que autoriza. Conserva los formatos C7, el esquema y el ID del Job.
+  Los callbacks sin evidencia y entregas descartadas pasan al operador.
+  [Migración](../guides/migration.md#enable-automatic-recovery-for-oban-jobs)
+- **Evidencia.** ETS verifica cierre con intent retenido. Un peer ejecuta
+  los Jobs y se detiene con entregas activas. Oban Lifeline en otro nodo
+  recupera las mismas filas sobre PostgreSQL inline y segmentado.
+  La matriz verifica lecturas, escrituras, consultas denegadas y casos
+  que conservan incertidumbre.
+
+### 2026-11-26 — Reanudación y ámbitos tras la adopción de Recovery (ADOPTION-w26 4, 5 y 9)
+
+- **Problema.** Un rechazo inicial de gasto sin estimación completaba la
+  entrega con el claim vivo. Los chats recuperados quedaban listos sin
+  despertar y cada tenant exigía un worker propio.
+- **Decisión.** Certificar el rechazo inicial y reprogramar la misma
+  entrega según reloj, plazo y capacidad del diario. Rotar páginas entre
+  ámbitos confiables. Una revisión lista cuyo recibo confirma recuperación
+  puede solicitar una entrega tras autorizar `:resume`. Otro barrido
+  puede repetir la entrega del mismo identificador y revisión.
+- **Alternativas.** Una notificación emitida solo junto al CAS se pierde
+  si cae el worker antes de encolarla. El barrido vuelve a observar la
+  revisión y Oban deduplica el despertar generado.
+- **Impacto y migración.** Actualizar lectores antes de escribir nuevos
+  recibos de espera desconocida. El chat generado autoriza al actor
+  `:system` con la fila y el ámbito de la conversación. La referencia
+  sigue sujeta al claim. [Migración](../guides/migration.md#adopt-supervised-continuation-recovery)
+- **Evidencia.** La entrega de Oban continúa sin un `wake/2` manual. Las
+  matrices ETS, inline y segmentada prueban una pérdida de notificación y
+  un reinicio de Recovery, y rechazan revisiones sin autorización.
+
+### 2026-11-26 — Índice de candidatos para Recovery (LOAD-w26, hallazgo 1)
+
+- **Problema.** El barrido abría los diarios de los claims vigentes.
+  Con 10.000 claims y 100 vencidos, la sonda de tres réplicas observó
+  más de 30.000 lecturas de diario.
+- **Decisión.** Indexar por ámbito, horizonte efectivo y clave.
+  La página usa el reloj del Store y busca cabeceras de claims vencidos
+  o de estados inciertos. El CAS conserva la revisión y el recibo.
+- **Alternativas.** Indexar el lease inicial del cuerpo pierde precisión
+  tras la renovación. La fila pequeña permite indexar el horizonte vigente
+  y mantiene el latido fuera de los fragmentos y el diario.
+- **Impacto y migración.** La reconstrucción de cabeceras rellena las
+  proyecciones que faltan en claims heredados. SQL 6 comprueba la cobertura
+  bajo bloqueo de escritura y añade el índice. Los nuevos claims escriben
+  la proyección en la misma transacción. Doctor comprueba el esquema y la
+  cobertura con `--check-recovery`. [Migración](../guides/migration.md#index-postgresql-recovery-candidates)
+- **Evidencia.** En 600 llamadas de la sonda LOAD-w26, las lecturas de
+  diario bajaron de 30.267 a 563 y las sentencias por llamada de 55,6 a
+  4,2. Ambas pasadas confirmaron un recibo por cada uno de los 100
+  claims vencidos. El p95 incluye páginas vacías tras agotar candidatos.
 
 ### 2026-11-26 — Cualificación G3 de multimedia (ola 26)
 

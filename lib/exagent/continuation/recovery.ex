@@ -1,17 +1,21 @@
 defmodule ExAgent.Continuation.Recovery do
   @moduledoc stability: :candidate
   @moduledoc """
-  Supervised recovery for one trusted Store namespace.
+  Supervised recovery for trusted Store namespaces.
 
   **Stability — Candidate.**
 
-  Add a worker to the host's supervision tree to scan one page per interval.
-  The worker reads claim horizons against the Store clock. It revokes expired
-  claims using `ExAgent.Continuation.recover/3`. Every mutation goes through
+  Add a worker to the host's supervision tree to scan one page of recovery
+  candidates per interval. The Store indexes uncertain runs and expired
+  claim horizons. The worker revokes expired claims using
+  `ExAgent.Continuation.recover/3`. Every mutation goes through
   the host's continuation authorizer and the journal CAS.
 
-  The host's `:decide` callback receives `t:ExAgent.Continuation.run_details/0`
-  for a recovered, uncertain run. It may return one action per visit:
+  Without a custom policy the worker uses
+  `ExAgent.Continuation.Recovery.Policy.default/1`. For custom recovery the
+  host's `:decide` callback receives `t:ExAgent.Continuation.run_details/0`
+  for a recovered, uncertain run. In multi-namespace mode the details also
+  contain `:namespace`. It may return one action per visit:
 
     * `:leave` keeps the run in the recovery inbox.
     * `:cancel` closes a run with only unconfirmed model effects.
@@ -25,26 +29,54 @@ defmodule ExAgent.Continuation.Recovery do
       lookup for an uncertain write.
 
   Model and tool attempts dispatch through the host's usual resume path.
-  Give the policy a new version when its decisions change. Keep decisions
-  and authorizers bounded.
+  Set `:on_ready` to deliver the exact reference of a recovered ready revision
+  to that path. Give the policy a new version when its decisions change.
+  Keep decisions, authorizers and delivery callbacks bounded.
   """
   use GenServer
 
-  alias ExAgent.{CallTimeout, Continuation, Options, ServerCall, Store, Telemetry, Tool}
-  alias ExAgent.Continuation.Record
+  alias ExAgent.{
+    CallTimeout,
+    Continuation,
+    Options,
+    RuntimeIdentity,
+    ServerCall,
+    Store,
+    Telemetry,
+    Tool
+  }
+
+  alias ExAgent.Continuation.{Record, Recovery.Policy}
   require CallTimeout
 
   @label "Continuation.Recovery"
   @model_options [:agent, :continuation]
   @retry_options @model_options ++ [:idempotency_key, :accept_duplicate_risk]
   @claim_statuses [:claimed, :executing]
+  @ready_operations ~w(recover retry_effect reconcile reconcile_model reconcile_tool)
+  @counts %{applied: 0, replayed: 0, left: 0, rejected: 0}
 
   @doc """
-  Start a worker. Requires a scoped `:store`, `:actor`, `:authorize`,
-  a versioned `:policy` reference with string keys and a unary `:decide`.
+  Start a worker. Requires `:store`, `:actor` and `:authorize`. Give it a
+  scoped Store, or an unscoped Store and `:namespaces` as a list of trusted
+  namespace strings or a zero-arity function returning that list. The worker
+  rotates one page per namespace and refreshes the list after each rotation.
+
+  Supply `Policy.default/1` as `:policy` to configure the built-in defaults.
+  A custom policy uses a versioned reference with string keys as `:policy`
+  and a unary `:decide`.
+
+  The optional unary `:on_ready` receives a map with `:namespace`, `:kind`,
+  `:definition` and the exact `:continuation` reference. It runs after
+  `:authorize` accepts `:resume` for the ready revision. Return `:ok` after
+  durably scheduling that reference, `:leave` to leave it to an operator,
+  or `{:error, reason}` if delivery could not be confirmed. Keep delivery
+  idempotent by reference. A later pass can deliver the same ready revision
+  again, including after a worker restart.
+
   Optional keys are the local atom `:name`, `:interval_ms` (default 5,000)
   and `:page_size` (1–100, default 50). The first page runs after the interval.
-  Supported Stores are supervised ETS and PostgreSQL.
+  Supported Stores are supervised ETS and PostgreSQL with Store migration 6.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
@@ -54,16 +86,18 @@ defmodule ExAgent.Continuation.Recovery do
 
   @doc """
   Sweep the next page immediately and return its counts. This shares the
-  worker's cursor with scheduled sweeps. A timeout after dispatch returns
+  worker's cursor with scheduled sweeps. With `:on_ready`, counts include
+  `:woken` for acknowledged deliveries. A timeout after dispatch returns
   `{:error, :result_unconfirmed}`. The sweep may still finish.
   """
   @spec sweep(GenServer.server(), keyword()) ::
           {:ok,
            %{
-             applied: non_neg_integer(),
-             replayed: non_neg_integer(),
-             left: non_neg_integer(),
-             rejected: non_neg_integer()
+             required(:applied) => non_neg_integer(),
+             required(:replayed) => non_neg_integer(),
+             required(:left) => non_neg_integer(),
+             required(:rejected) => non_neg_integer(),
+             optional(:woken) => non_neg_integer()
            }}
           | {:error, term()}
   def sweep(worker, opts \\ []) do
@@ -76,11 +110,22 @@ defmodule ExAgent.Continuation.Recovery do
       Options.validate!(
         opts,
         @label,
-        [:name, :store, :actor, :authorize, :policy, :decide, interval_ms: 5_000, page_size: 50],
-        [:store, :actor, :authorize, :policy, :decide]
+        [
+          :name,
+          :store,
+          :actor,
+          :authorize,
+          :decide,
+          namespaces: nil,
+          on_ready: nil,
+          policy: Policy.default(),
+          interval_ms: 5_000,
+          page_size: 50
+        ],
+        [:store, :actor, :authorize]
       )
 
-    Options.check!(is_struct(opts[:store], Store.Scope), @label, :store, "a scoped Store")
+    opts = store_options!(opts)
 
     Options.check!(
       is_function(opts[:authorize], 3),
@@ -89,8 +134,27 @@ defmodule ExAgent.Continuation.Recovery do
       "an arity-three function"
     )
 
-    Options.check!(Record.reference?(opts[:policy]), @label, :policy, "a versioned reference")
-    Options.check!(is_function(opts[:decide], 1), @label, :decide, "a unary function")
+    Options.check!(
+      is_nil(opts[:on_ready]) or is_function(opts[:on_ready], 1),
+      @label,
+      :on_ready,
+      "nil or a unary function"
+    )
+
+    case opts[:policy] do
+      %Policy{} ->
+        Options.check!(
+          not Keyword.has_key?(opts, :decide),
+          @label,
+          :decide,
+          "a unary function only with a custom policy reference"
+        )
+
+      ref ->
+        Options.check!(Record.reference?(ref), @label, :policy, "a recovery policy or reference")
+        Options.check!(is_function(opts[:decide], 1), @label, :decide, "a unary function")
+    end
+
     Options.check!(opts[:page_size] in 1..100, @label, :page_size, "an integer in 1..100")
 
     interval = opts[:interval_ms]
@@ -116,9 +180,37 @@ defmodule ExAgent.Continuation.Recovery do
     opts
   end
 
+  defp store_options!(opts) do
+    case {opts[:store], opts[:namespaces]} do
+      {%Store.Scope{}, nil} ->
+        opts
+
+      {store, namespaces} when is_list(namespaces) or is_function(namespaces, 0) ->
+        Options.check!(
+          (is_atom(store) and store not in [nil, true, false]) or
+            match?({mod, _} when is_atom(mod) and mod not in [nil, true, false], store),
+          @label,
+          :store,
+          "an unscoped Store"
+        )
+
+        Options.check!(
+          is_function(namespaces, 0) or valid_namespaces?(namespaces),
+          @label,
+          :namespaces,
+          "a list of namespace strings or a zero-arity function returning them"
+        )
+
+        Keyword.put(opts, :store, Store.normalize(store))
+
+      _ ->
+        Options.invalid!(@label, :store, "a scoped Store or an unscoped Store with :namespaces")
+    end
+  end
+
   @impl true
   def init(opts) do
-    state = Map.put(Map.new(opts), :cursor, nil)
+    state = Map.merge(Map.new(opts), %{cursor: nil, remaining: [], cursors: %{}})
     schedule(state)
     {:ok, state}
   end
@@ -142,15 +234,64 @@ defmodule ExAgent.Continuation.Recovery do
 
   defp schedule(state), do: Process.send_after(self(), :sweep, state.interval_ms)
 
+  defp sweep_page(%{store: %Store.Scope{}} = state), do: sweep_scope(state)
+
   defp sweep_page(state) do
-    with {:ok, %{items: headers, cursor: cursor}} <-
-           Continuation.list_runs(state.store, limit: state.page_size, after: state.cursor),
-         {:ok, now} <- Store.recovery_clock(state.store) do
+    case rotation(state) do
+      {:ok, %{remaining: []} = state} ->
+        {{:ok, counts(state)}, state}
+
+      {:ok, %{remaining: [namespace | remaining]} = state} ->
+        scope = Store.scoped(state.store, namespace)
+        context = %{state | store: scope, cursor: Map.get(state.cursors, namespace)}
+        {reply, context} = sweep_scope(context)
+
+        cursors =
+          if context.cursor,
+            do: Map.put(state.cursors, namespace, context.cursor),
+            else: Map.delete(state.cursors, namespace)
+
+        {reply, %{state | remaining: remaining, cursors: cursors}}
+
+      {:error, _} = error ->
+        event(:scan, :rejected)
+        {error, state}
+    end
+  end
+
+  defp rotation(%{remaining: [_ | _]} = state), do: {:ok, state}
+
+  defp rotation(state) do
+    source = state.namespaces
+    namespaces = if is_function(source, 0), do: source.(), else: source
+
+    if valid_namespaces?(namespaces) do
+      namespaces = Enum.uniq(namespaces)
+      {:ok, %{state | remaining: namespaces, cursors: Map.take(state.cursors, namespaces)}}
+    else
+      {:error, :invalid_namespaces}
+    end
+  rescue
+    _ -> {:error, :invalid_namespaces}
+  catch
+    _, _ -> {:error, :invalid_namespaces}
+  end
+
+  defp valid_namespaces?(values) when is_list(values),
+    do: Enum.all?(values, &(is_binary(&1) and RuntimeIdentity.validate(&1, "") == :ok))
+
+  defp valid_namespaces?(_), do: false
+
+  defp counts(%{on_ready: nil}), do: @counts
+  defp counts(_), do: Map.put(@counts, :woken, 0)
+
+  defp sweep_scope(state) do
+    with {:ok, %{items: headers, cursor: cursor, now: now}} <- recovery_page(state) do
       counts =
-        Enum.reduce(headers, %{applied: 0, replayed: 0, left: 0, rejected: 0}, fn header,
-                                                                                  counts ->
+        Enum.reduce(headers, counts(state), fn header, counts ->
           case visit(header, now, state) do
             :skip -> counts
+            {:rejected, _, _} -> Map.update!(counts, :rejected, &(&1 + 1))
             result -> Map.update!(counts, result, &(&1 + 1))
           end
         end)
@@ -163,11 +304,29 @@ defmodule ExAgent.Continuation.Recovery do
     end
   end
 
+  defp recovery_page(state) do
+    case Store.scan_recovery(state.store, state.page_size, state.cursor, state.on_ready != nil) do
+      {:error, :unsupported_store_capability} ->
+        with {:ok, page} <-
+               Continuation.list_runs(state.store, limit: state.page_size, after: state.cursor),
+             {:ok, now} <- Store.recovery_clock(state.store) do
+          {:ok, Map.put(page, :now, now)}
+        end
+
+      result ->
+        result
+    end
+  end
+
   defp visit(%{id: id, status: status, revision: revision}, now, state)
-       when status in [:uncertain | @claim_statuses] do
-    case Continuation.get(state.store, id) do
+       when status in [:uncertain | @claim_statuses] or
+              (status == :ready and state.on_ready != nil) do
+    case Continuation.get(state.store, id, diagnostics: true) do
+      {:ok, %{revision: ^revision, status: ^status} = run} when status == :ready ->
+        wake(run, state)
+
       {:ok, %{revision: ^revision, status: ^status} = run} ->
-        if status == :uncertain, do: resolve(run, state), else: revoke(run, now, state)
+        advance(run, now, state)
 
       {:ok, _} ->
         :skip
@@ -182,23 +341,79 @@ defmodule ExAgent.Continuation.Recovery do
 
   defp visit(_, _, _), do: :skip
 
-  defp revoke(%{lease_until: until_ms} = run, now, state)
-       when is_integer(until_ms) and until_ms <= now do
+  defp wake(%{continuation: %{} = reference} = run, state) do
+    case Enum.find(run.record["receipts"], fn {_, receipt} ->
+           receipt["revision"] == run.revision and receipt["operation"] in @ready_operations
+         end) do
+      {operation_id, _} ->
+        target =
+          run
+          |> Map.take([:id, :record_id, :run_id, :revision, :definition, :policy, :record])
+          |> Map.merge(%{namespace: state.store.namespace, operation_id: operation_id})
+
+        with {:ok, actor_id} <- state.authorize.(state.actor, :resume, target),
+             true <- Record.text?(actor_id) do
+          delivery = target |> Map.take([:namespace, :definition]) |> Map.put(:kind, run.kind)
+
+          case state.on_ready.(Map.put(delivery, :continuation, reference)) do
+            :ok -> event(:resume, :woken)
+            :leave -> event(:resume, :left)
+            _ -> event(:resume, :rejected)
+          end
+        else
+          _ -> event(:resume, :rejected)
+        end
+
+      nil ->
+        :skip
+    end
+  rescue
+    _ -> event(:resume, :rejected)
+  catch
+    _, _ -> event(:resume, :rejected)
+  end
+
+  defp wake(_, _), do: :skip
+
+  @doc false
+  def advance(%{status: :uncertain} = run, _now, state), do: resolve(run, state)
+
+  def advance(%{status: status, lease_until: until_ms} = run, now, state)
+      when status in @claim_statuses and is_integer(until_ms) and until_ms <= now do
     opts = binding(state, run, :recover, nil)
     report(:recover, Continuation.recover(state.store, run.id, opts))
   end
 
-  defp revoke(_, _, _), do: :skip
+  def advance(_, _, _), do: :skip
+
+  @doc false
+  def leave, do: event(:decide, :left)
 
   defp resolve(run, state) do
-    apply_decision(state.decide.(run), run, state)
+    decision =
+      case state.policy do
+        %Policy{} = policy ->
+          Policy.decide(policy, run, state.store.namespace)
+
+        _ ->
+          details = Map.delete(run, :record)
+
+          details =
+            if state.namespaces,
+              do: Map.put(details, :namespace, state.store.namespace),
+              else: details
+
+          state.decide.(details)
+      end
+
+    apply_decision(decision, run, state)
   rescue
     _ -> event(:decide, :rejected)
   catch
     _, _ -> event(:decide, :rejected)
   end
 
-  defp apply_decision(:leave, _, _), do: event(:decide, :left)
+  defp apply_decision(:leave, _, _), do: leave()
 
   defp apply_decision(:cancel, run, state) do
     opts = binding(state, run, :cancel, nil)
@@ -261,7 +476,7 @@ defmodule ExAgent.Continuation.Recovery do
   defp operation_options(state, run, action, effect_id) do
     {:ok, digest} =
       Record.digest([
-        state.policy,
+        policy_reference(state.policy),
         state.store.namespace,
         run.id,
         run.record_id,
@@ -273,9 +488,16 @@ defmodule ExAgent.Continuation.Recovery do
     [operation_id: "recovery-" <> digest, actor: state.actor, authorize: state.authorize]
   end
 
+  defp policy_reference(%Policy{} = policy), do: Policy.reference(policy)
+  defp policy_reference(ref), do: ref
+
   defp report(operation, {:ok, %{replayed: true}}), do: event(operation, :replayed)
   defp report(operation, {:ok, _}), do: event(operation, :applied)
-  defp report(operation, {:error, _}), do: event(operation, :rejected)
+
+  defp report(operation, {:error, reason}) do
+    event(operation, :rejected)
+    {:rejected, operation, reason}
+  end
 
   defp event(operation, result) do
     Telemetry.execute([:continuation, :recovery], %{count: 1}, %{

@@ -74,6 +74,34 @@ The registry locates the owner across connected nodes. C7 uses the Store
 to arbitrate turn admission during a partition.
 [Cluster behavior](../runtime-and-events.md#start-a-conversation)
 
+Before stopping a replica, close its local admissions and drain its
+conversation manager while the Repo is available. Follow the Jobs runbook
+for the local Oban queue, shutdown grace and recovery on the remaining
+replica. [Rolling deployment](continuation-jobs.md#during-a-rolling-deployment)
+
+### Resume recovered conversations
+
+After installing PostgreSQL Store migration 6, add one Recovery worker per
+replica below the Repo and Oban. The generated chat authorizer grants
+`:system` the recovery operations for stored conversations in the
+corresponding owner namespace. Supply the list from the host's trusted tenant
+inventory and opt in only for definitions that can resume from the checkpoint.
+
+```elixir
+{ExAgent.Continuation.Recovery,
+ store: MyApp.Agents.store(nil),
+ namespaces: &MyApp.ChatNamespaces.active/0,
+ actor: :system,
+ authorize: &MyApp.Agents.authorize/3,
+ on_ready: &MyApp.Agents.ResumeWorker.wake_recovered/1}
+```
+
+`wake_recovered/1` enqueues the exact ready revision, with Oban uniqueness
+by reference while its delivery is retained. The queue worker checks
+ownership again and restores the conversation with `create: false`. A
+stale reference cannot claim a newer run. An existing host can copy these
+functions into its generated modules. [Migration](../migration.md#adopt-supervised-continuation-recovery)
+
 ## LiveView events and reconnect
 
 `ChatLive.Show` calls `Chat.get!(scope, id)` to check ownership before

@@ -6,6 +6,7 @@ defmodule ExAgent.Continuation.JobAdmission do
 
   @scope_prefix "exagent-jobs-"
   @queue_full_delay_ms 1_000
+  @unknown_spend_delay_ms 5_000
   @migration_required {:rate_limiter_migration_required, 1}
   @quota_schema_missing %{"reason" => "rate_limiter_migration_required", "version" => 1}
   # These tags are part of the persisted Job receipt and its validated shape.
@@ -81,6 +82,7 @@ defmodule ExAgent.Continuation.JobAdmission do
         case wait do
           "infinity" -> deadline
           "queue_full" -> min(deadline, now + @queue_full_delay_ms)
+          "unknown" -> min(deadline, now + @unknown_spend_delay_ms)
           ms -> min(deadline, now + ms)
         end
 
@@ -98,7 +100,7 @@ defmodule ExAgent.Continuation.JobAdmission do
 
   def hold?(%{"reason" => @spend_reason, "wait_ms" => wait} = refusal)
       when map_size(refusal) == 2,
-      do: spend_wait?(wait)
+      do: scheduled_spend?(wait)
 
   def hold?(refusal), do: quota_wait?(refusal)
 
@@ -163,8 +165,8 @@ defmodule ExAgent.Continuation.JobAdmission do
          execution
        )
        when map_size(refusal) == 3 do
-    (is_nil(at) and spend_wait?(wait)) or
-      (initial?(record) and scheduled_spend?(wait) and valid_schedule?(execution, wait, at))
+    scheduled_spend?(wait) and
+      (is_nil(at) or (initial?(record) and valid_retry_at?(execution, at)))
   end
 
   defp valid_refusal?(%{"wait_ms" => wait, "retry_at" => at} = refusal, record, execution)
@@ -178,8 +180,11 @@ defmodule ExAgent.Continuation.JobAdmission do
   defp valid_schedule?(%{"state" => "expired"}, nil, nil), do: true
 
   defp valid_schedule?(e, wait, at),
+    do: schedulable_quota_wait?(wait) and valid_retry_at?(e, at)
+
+  defp valid_retry_at?(e, at),
     do:
-      e["state"] in ~w(ready claimed expired cancelled) and schedulable_quota_wait?(wait) and
+      e["state"] in ~w(ready claimed expired cancelled) and
         Record.timestamp?(at) and at <= deadline(e)
 
   defp deadline(e), do: min(e["expires_at"], e["deadline_at"] || e["expires_at"])
@@ -187,10 +192,7 @@ defmodule ExAgent.Continuation.JobAdmission do
   defp quota_wait?("unknown"), do: true
   defp quota_wait?(wait), do: schedulable_quota_wait?(wait)
 
-  defp spend_wait?("unknown"), do: true
-  defp spend_wait?(wait), do: scheduled_spend?(wait)
-
-  defp scheduled_spend?("infinity"), do: true
+  defp scheduled_spend?(wait) when wait in ["infinity", "unknown"], do: true
   defp scheduled_spend?(wait), do: is_integer(wait) and wait > 0 and Record.timestamp?(wait)
 
   defp schedulable_quota_wait?(wait),

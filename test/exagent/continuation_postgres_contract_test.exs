@@ -1,7 +1,8 @@
 defmodule ExAgent.ContinuationPostgresContractTest do
   use ExUnit.Case, async: true
   alias ExAgent.{Continuation, Server, Session, Store, RuntimeIdentity}
-  alias ExAgent.Continuation.{Record, RunHeader}
+  alias ExAgent.Continuation.{Lease, Record, RunHeader}
+  alias ExAgent.Store.Postgres.Leases
   import ExAgent.Test.ContinuationFixtures
 
   # Scripted Repo protocol fixture ONLY. No SQL engine, durable storage, concurrent
@@ -90,7 +91,11 @@ defmodule ExAgent.ContinuationPostgresContractTest do
   test "existing row transition locks before clock, updates once and commits receipt" do
     record = ready()
     {:ok, bytes} = Record.encode(record, key())
-    Repo.script(transaction_prefix([[bytes]], 1_001) ++ [step("UPDATE", [[physical()]])])
+
+    Repo.script(
+      transaction_prefix([[bytes]], 1_001) ++
+        [step("UPDATE", [[physical()]]), step("ON CONFLICT (key) DO UPDATE", [])]
+    )
 
     assert {:ok, %{record: claimed}} =
              Store.transition(store(), :agent, "conversation", 1, claim())
@@ -106,6 +111,11 @@ defmodule ExAgent.ContinuationPostgresContractTest do
     assert key == physical()
     assert {:ok, ^claimed} = Record.decode(written, key())
     assert {:ok, %{status: :claimed, revision: 2}} = RunHeader.read(header, key(), false)
+
+    lease_key = Leases.key(physical())
+    assert_receive {:sql, insert, [^lease_key, projection]}
+    assert insert =~ "ON CONFLICT (key) DO UPDATE"
+    assert Jason.decode!(projection) == Lease.project(claimed)
   end
 
   test "a locked replay validates its stored document once inside the CAS" do

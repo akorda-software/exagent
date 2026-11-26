@@ -7,6 +7,8 @@
 -- and set segments: true in the Store descriptor for all owners of the table.
 -- Before C7 writes or run pages, apply migration_sql(:up, version: 4) after v2.
 -- Backfill existing C7 rows with Store.Postgres.rebuild_run_headers(repo_config).
+-- For a supervised recovery sweep, do the backfill with upgraded writers
+-- and apply Store.Postgres.migration_sql(:up, version: 6) to the same table.
 -- Configure a bare SQL identifier via {Repo, table: "exagent_snapshots"}; manage
 -- schema/search_path and connection permissions in the application's Repo.
 CREATE TABLE IF NOT EXISTS "exagent_snapshots" (

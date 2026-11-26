@@ -40,6 +40,7 @@ defmodule MyApp.MeasureWorker do
   def resolve(_tenant, %{"id" => "measure", "version" => "1"} = ref) do
     tool = Tool.new(
       name: "length",
+      effect: :read,
       takes_ctx: false,
       parameters_json_schema: %{
         "type" => "object", "required" => ["text"],
@@ -129,7 +130,7 @@ If the lease reached the run's deadline or expiry first, the diagnostic is
   At that boundary status becomes `:expiry_due` until a delivery records expiry.
 * For `:blocked`, inspect the deployed resolver, run configuration and budget,
   correct the cause, then wake the same ID. A fresh wake clears the hold and
-  C7 rechecks its limits. For `:recovery_required`, inspect C7. Recover an
+  C7 rechecks its limits. For a Job left at `:recovery_required`, inspect C7. Recover an
   expired claim and reconcile unconfirmed model/tool outcomes against
   external evidence using the [administrative API](../durability-and-approvals.md).
   Then wake the same ID. A lost first-start reservation with no C7 record
@@ -222,20 +223,75 @@ rerunning completed work.
 
 ### Recover a job after node loss
 
-Enable Oban Lifeline on the Oban instance that delivers the jobs. With
-Oban versions that expose `Oban.Lifeline`, set the `lifeline:` option.
+Enable Oban Lifeline on the instance that delivers the jobs. Implement
+`recovery/2` on the worker to opt in for a trusted namespace and versioned
+definition. Pass the same authorization service you use for C7.
 
 ```elixir
 config :my_app, Oban, lifeline: [rescue_after: {30, :minutes}]
 ```
 
+```elixir
+@impl ExAgent.Jobs.Durable
+def recovery(namespace, definition) do
+  [
+    actor: {:job_recovery, namespace, definition},
+    authorize: &MyApp.JobPolicy.authorize_recovery/3
+  ]
+end
+```
+
+The authorizer checks the namespace, definition and requested operation
+against the stored target. Return `:manual` from `recovery/2` for jobs you
+want operators to handle. Keep the resolver and recovery configuration
+consistent across replicas.
+
 Choose a window longer than a legitimate delivery. Lifeline uses execution
 age, so a shorter window can rescue a slow worker that is still alive. Older
 Oban versions configure the same option under `plugins: [{Oban.Plugins.Lifeline,
 rescue_after: ...}]`. Lifeline makes orphaned deliveries available again,
-or discards them if they exhausted their Oban attempts. Oban delivery reads
-the existing C7 record first. It resumes a ready or approved record and
-can complete a pending notice for a terminal job.
+or discards them if they exhausted their Oban attempts. The C7 Store checks
+the lease against its SQL clock again under the recovery CAS. A fresh lease
+keeps the owner in control.
+
+The built-in policy cancels model-only uncertainty with its evidence intact.
+Use `model: :leave` for operator review or `model: :retry` if the host accepts
+possible duplicate provider spend for one linked attempt. A declared read
+can receive one linked retry with the same key. A write can use its bound
+`reconcile:` callback to read the service's outcome by that key. An unknown
+or denied outcome stays at `:recovery_required`. Recovery consults only the
+static Frame3 definition returned by `resolve/2` with the saved references.
+It supports pure guardrails and pure validators. Custom capability hooks,
+dynamic instructions, progress and approval callbacks, cost estimators,
+delegation, handoffs and rehydrated tools require operator review. So do
+held quota refusals and a lost first start without a C7 record.
+
+Each confirmed recovery decision snoozes the same Oban delivery. The next
+visit reads the journal and can resume a ready or approved record or
+deliver a terminal notice. If the node dies before Oban acknowledges
+the snooze, Lifeline can rescue the delivery again. Monitor
+`[:exagent, :continuation, :recovery]` for decisions left in the inbox
+(`:left`) or rejected (`:rejected`). The event reports operation and status.
+
+### During a rolling deployment
+
+Keep the Repo, conversation manager and Oban in that supervisor order.
+In the application's `prep_stop/1` callback, stop admitting new traffic on this replica
+and pause its local queue with
+`Oban.pause_queue(MyApp.Oban, queue: :exagent, local_only: true)`.
+Give active deliveries their configured `:shutdown_grace_period` with the
+Repo available. If the host waits for deliveries before draining conversation
+owners, use `Oban.check_queue/2` and a deadline within its shutdown budget.
+Call `ExAgent.Conversations.drain(MyApp.Chats, timeout: 30_000)` with the
+remaining shutdown budget while the Store is still available. The drain
+lets the active turn checkpoint and confirms queued cancellations.
+An unconfirmed drain or interrupted job is inspected on the surviving node.
+[Drain contract](../runtime-and-events.md#drain-a-conversation-manager)
+
+### Operator recovery
+
+Use this procedure for work left in the inbox, a deployment without
+`recovery/2`, or a delivery discarded by Lifeline.
 
 1. Read `Durable.status(jobs, id)`. For `:running`, check the worker and the
    stored lease. The live owner can renew it. If it expires, the Job reports
@@ -261,11 +317,6 @@ can complete a pending notice for a terminal job.
    or input, wait for the authorized decision and use the usual wake path.
    Terminal jobs can be woken for any remaining notice.
 
-A host can supervise recovery for the scoped Store returned by
-`Durable.store/1`. Once the policy makes a Job ready, the host calls
-`Durable.wake/2` with its original ID.
-[Supervised recovery](../durability-and-approvals.md#supervise-recovery-for-a-namespace)
-
 If the job has a first-start reservation but C7 returns `:not_found`, stop
 the original worker and verify its external effects. Once the reservation
 expires, use `Durable.retire_start/2` to close the admission. Investigate the
@@ -282,7 +333,8 @@ claim for host recovery. Those callbacks can have effects before the quota gate.
 Once its lease expires, the held job reports `:recovery_required`.
 `Job.diagnostic` reports `%{type: "rate_limited", wait_ms: wait}`.
 `Job.error` provides display text for the same cause.
-An unknown delay is `:unknown` in the diagnostic and keeps the claim for recovery.
+An unknown provider-quota delay is `:unknown` in the diagnostic and keeps
+the claim for recovery.
 Inspect the journal and verify the preparation effects before acting. If
 it is safe to repeat preparation, use authorized
 `Continuation.recover/3` with the expired claim's record ID and revision,
@@ -305,10 +357,15 @@ the diagnostic is in milliseconds. The worker bounds it by the earlier of
 the job's ID expiry and the stored C7 deadline. The wake time uses the Store
 clock and survives a worker restart or an early duplicate delivery. The
 worker rounds the delay up to whole seconds, at most one day per snooze.
-A full local queue (`:queue_full`) uses one second. An unschedulable wait
-(`:infinity`) waits for expiry. The wait also stops scheduling attempts if
-the C7 journal has only enough receipts left to close. A snooze preserves
-the job's request allowance and remaining active-time budget.
+A full local queue (`:queue_full`) uses one second. A confirmed initial
+spend refusal (`{:usage_limit_exceeded, :budget_cents, {:retry_after_ms, :unknown}}`)
+with replay-safe preparation schedules another spend check after five
+seconds. Its diagnostic keeps `:unknown`, with the new time in `Job.retry_at`.
+Once the shared budget permits it, the same delivery can dispatch the first
+model request. An unschedulable wait (`:infinity`) waits for expiry. The
+wait also stops scheduling attempts if the C7 journal has only enough
+receipts left to close. A snooze preserves the job's request allowance
+and remaining active-time budget.
 An immediate local refusal with an unknown delay keeps the claim for host
 recovery and records the refusal with no quota retry time.
 

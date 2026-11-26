@@ -791,8 +791,9 @@ The retry decision checks authorization, the captured request, expiry and capaci
 
 Add `ExAgent.Continuation.Recovery` to the host's supervision tree after the
 Store. Supply the trusted scoped Store and the host's continuation authorizer.
-This example revokes expired claims and leaves unresolved effects available
-for review.
+The default policy revokes expired claims and makes one decision per visit.
+This example uses the default model behavior and supplies a trusted lookup
+for tools that declare a reconciler.
 
 ```elixir
 child =
@@ -800,24 +801,52 @@ child =
    store: store,
    actor: :system,
    authorize: authorize,
-   policy: %{"id" => "conversation-recovery", "version" => "1"},
-   decide: fn _run -> :leave end}
+   policy:
+     ExAgent.Continuation.Recovery.Policy.default(
+       resolve_tool: &MyApp.Tools.resolve_recovery_tool/1
+     )}
 ```
 
-The worker visits one page of headers per interval. It reads current details
-for claimed and uncertain runs. It compares the effective lease horizon with
-the Store's clock. The Store rechecks the horizon during the authorized CAS.
+The worker visits one page of uncertain runs and expired claims per interval.
+The Store seeks candidates by scope and effective lease horizon using its
+own clock. The worker reads their current journals. The Store rechecks the
+horizon during the authorized CAS.
 Each mutation binds the exact run revision, action and recovery policy
 version. Replicas can observe the same work and replay a confirmed receipt.
-For several namespaces under one supervisor, give each worker a unique
-child specification ID.
+To supervise several namespaces with one worker, pass the unscoped Store
+and `namespaces: ["tenant-a", "tenant-b"]` or a zero-arity function
+returning trusted namespaces. It visits one page in each namespace per
+rotation and keeps their positions independently. Size the interval for
+the number of namespaces and pages it needs to visit. Install PostgreSQL
+Store migration 6 before starting the sweeper. ETS maintains the index
+under its owner. [Store migration](migration.md#index-postgresql-recovery-candidates)
 
-The policy can close model-only uncertainty, supply confirmed model evidence,
-authorize a linked attempt for a model or declared read, or query the
-declared reconciler for a write. The host explicitly accepts duplicate risk
-for model retries. The worker leaves other effects in the recovery inbox.
-The host resumes ready records using their new continuation references.
+Version 1 of the default policy closes model-only uncertainty as
+`:cancelled`, preserving its intent and unknown usage. Use `model: :leave`
+for review or `model: {:retry, resolver}` to accept possible duplicate
+provider spend for one linked retry. A declared read gets at most one
+linked retry. A write needs a declared reconciler, a matching tool returned
+by the resolver, and an outcome confirmed by the external service. Other
+effects stay in the recovery inbox. For custom decisions, pass a versioned
+`:policy` reference and a unary `:decide` callback. A custom policy can also
+supply confirmed model evidence. The built-in resolvers receive the trusted
+`:namespace` and the saved `:effect` metadata.
+
+Set `:on_ready` to schedule conversation resumes. On a later pass Recovery
+can find a ready revision produced by recovery, reconciliation or an
+authorized linked retry. It calls the host authorizer with `:resume` and
+passes the exact reference to `:on_ready` only when allowed. Return `:ok`
+after confirming delivery, `:leave` for operator review, or an error to
+report an unconfirmed wake. The reference can be delivered again after a
+failed wake or restart while that revision is ready. Deduplicate by
+reference and let `Server.resume/3` recheck it at the claim.
+[Generated chat configuration](recipes/framework-integrations.md#resume-recovered-conversations)
+
+For Oban jobs, configure the worker's
+[`recovery/2`](recipes/continuation-jobs.md#recover-a-job-after-node-loss) to
+let a redelivery apply the policy and resume at the confirmed cursor.
 `Recovery.sweep/2` reports fresh writes and receipt replays separately.
+With `:on_ready`, it also counts acknowledged wakes.
 The `[:exagent, :continuation, :recovery]` event carries an operation and
 status without application content.
 

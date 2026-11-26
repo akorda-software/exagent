@@ -57,6 +57,11 @@ compares run headers with their journals and reports migration 4 issues in
 locate the journal by namespace and logical ID.
 [Run header migration](migration.md#postgresql-continuation-run-headers)
 
+For the PostgreSQL recovery sweeper, use `"--check-recovery"` to verify
+the index and that claims have lease projections. The `store.recovery`
+row reports migration 6 when the index or those projections are missing.
+[Recovery index migration](migration.md#index-postgresql-recovery-candidates)
+
 When a required check is missing, the task prints the report and then
 raises `Mix.Error` in the running host. Rescue that exception if the
 caller needs to continue after collecting the report. The Mix CLI exits

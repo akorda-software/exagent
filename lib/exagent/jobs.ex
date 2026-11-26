@@ -165,9 +165,10 @@ defmodule ExAgent.Jobs do
     `"rate_limiter_migration_required"`, `"usage_limit_exceeded"`,
     `"accounting_unavailable"` or `"deadline_exceeded"`. A rate or spend
     limit includes the requested wait in milliseconds or a wait category.
-    An unknown wait retains the claim for recovery. A job that lost its
-    execution lease reports `"continuation_lease_expired"` when its claim
-    becomes recoverable.
+    A certified initial spend refusal with an unknown wait is ready to
+    recheck at `:retry_at`. An unknown provider-quota wait retains the
+    claim for recovery. A job that lost its execution lease reports
+    `"continuation_lease_expired"` when its claim becomes recoverable.
     """
     @type diagnostic ::
             %{type: String.t(), wait_ms: non_neg_integer() | :infinity | :queue_full | :unknown}

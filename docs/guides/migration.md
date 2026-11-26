@@ -620,7 +620,7 @@ def down do
 end
 ```
 
-The single-task `Store.Postgres.migrate/2` helper installs versions 1, 2, 4 and 5. Version 2 builds a
+The single-task `Store.Postgres.migrate/2` helper installs versions 1, 2, 4, 5 and 6 on a new table. Version 2 builds a
 stored generated revision column and a partial B-tree over physical keys. Allow
 time and disk space for a locked table rewrite and index build. Existing
 snapshot bytes, revision values and database timestamps stay intact. The
@@ -1074,15 +1074,77 @@ The Store uses its own clock to decide whether the claim expired.
 
 ### Adopt supervised continuation recovery
 
-Add `Continuation.Recovery` to the supervisor for each trusted namespace
-that should revoke expired claims. Configure the existing authorizer to
-recognize the system actor and grant its specific recovery operations. Give
-the policy a version and return `:leave` for effects that need an operator.
-The worker uses the current journal and Store schema.
+Add `Continuation.Recovery` to the supervisor with one scoped Store or an
+unscoped Store and a trusted `:namespaces` list or provider function.
+Configure the existing authorizer to recognize the system actor and grant
+its specific recovery operations. Give a custom policy a version and return
+`:leave` for effects that need an operator.
+
+To wake conversations that become ready, add `:on_ready` and authorize
+`:resume` for the same scoped revision. Copy the generated `:system`
+authorization clause and `ResumeWorker.wake_recovered/1` into existing
+chat scaffolds. Existing queued approval jobs keep their argument shape.
 Before stopping a conversation supervisor, use `Conversations.drain/2`
 to finish running turns and confirm queued cancellations.
 [Recovery setup](durability-and-approvals.md#supervise-recovery-for-a-namespace) ·
+[Generated chat configuration](recipes/framework-integrations.md#resume-recovered-conversations) ·
 [Drain setup](runtime-and-events.md#drain-a-conversation-manager)
+
+### Index PostgreSQL recovery candidates
+
+Apply Store migration 6 on each table scanned by `Continuation.Recovery`.
+On an existing table, upgrade writers first so they store the lease
+projection with each claim. Run the updated `Store.Postgres.rebuild_run_headers/1`
+to verify version 4 headers and backfill missing projections for inline and
+segmented claims. Existing renewed horizons take precedence. Apply version 6
+using the Store's Repo and table name. It verifies projection coverage under
+a table write lock and builds a partial index. Allow time for the lock and
+index build.
+
+```elixir
+def up do
+  Enum.each(ExAgent.Store.Postgres.migration_sql(:up, version: 6, table: @table), &execute/1)
+end
+
+def down do
+  Enum.each(ExAgent.Store.Postgres.migration_sql(:down, version: 6, table: @table), &execute/1)
+end
+```
+
+Run Doctor with `--check-run-headers --check-recovery` on the running Repo
+before enabling the sweeper. A missing recovery index returns
+`{:error, {:store_migration_required, 6}}` from `Recovery.sweep/2`.
+If `store.recovery` reports version 6 after migration, upgrade older
+writers, rerun the header backfill, and apply version 6 if the index is missing.
+Rollback drops the index and its scope function. Existing lease projections
+remain readable and are cleaned up when their claims end. ETS maintains its
+index in the Store owner. For an imported ETS table, rebuild its run headers.
+[Run header migration](#postgresql-continuation-run-headers)
+
+### Enable automatic recovery for Oban jobs
+
+Workers can implement `Jobs.Durable.recovery/2` and enable Oban Lifeline.
+Pass an actor and the existing continuation authorizer. Deploy the same
+worker module, versioned bindings, policy and Oban prefix on all replicas.
+Admitted jobs use their existing IDs, queue arguments and C7 records.
+Apply Store migration 6 when using a separate PostgreSQL namespace sweeper.
+Choose `model: :leave` to keep lost model responses for review, or
+`model: :retry` to accept possible duplicate spend. The default closes
+model-only uncertainty as cancelled. Add `effect: :read` only for
+repeatable reads. For writes, supply `reconcile:` to query the saved key
+and return evidence. Jobs outside the policy use the operator procedure.
+
+An existing custom `Continuation.Recovery` policy still accepts
+`:policy` and `:decide`. Omit both for the built-in policy or pass
+`Recovery.Policy.default/1` as `:policy` to configure it.
+
+An initial spend refusal with `:unknown` delay now writes a scheduled
+`:ready` receipt when the writer can certify effect-free preparation.
+Pause the affected job queues and upgrade their C7 readers and writers
+before resuming deliveries. Previous held receipts with a null `retry_at`
+remain readable. Inspect their preparation and use the existing operator
+recovery procedure before waking them.
+[Jobs recovery and shutdown](recipes/continuation-jobs.md#recover-a-job-after-node-loss)
 
 ### Resume jobs queued by 2.3
 

@@ -18,16 +18,21 @@ defmodule ExAgent.Continuation.Storage do
   # Maintenance projects through the journal reader. SQL callers assemble and
   # validate fragments before passing the journal to it.
   def project_run_header(bytes, key, physical_id, segmented?) do
+    with {:ok, {header, _record}} <- run_header_and_record(bytes, key, physical_id, segmented?),
+         do: {:ok, header}
+  end
+
+  def run_header_and_record(bytes, key, physical_id, segmented?) do
     case record(bytes, key) do
       {:ok, nil} ->
-        {:ok, nil}
+        {:ok, {nil, nil}}
 
       {:ok, journal} ->
-        {:ok, RunHeader.encode(journal, segmented?)}
+        {:ok, {RunHeader.encode(journal, segmented?), journal}}
 
       {:error, :legacy_snapshot} ->
         case snapshot(bytes, :agent, physical_id) do
-          {:ok, _} -> {:ok, :snapshot}
+          {:ok, _} -> {:ok, {:snapshot, nil}}
           {:error, _} -> {:error, :invalid_record}
         end
 

@@ -32,6 +32,7 @@ defmodule ExAgent.Mix.Doctor do
         optional_checks() ++
         store ++
         run_header_checks(opts[:store], store, check_run_headers?) ++
+        recovery_checks(opts[:store], opts[:check_recovery] == true) ++
         jobs_checks(opts[:jobs_repo], opts[:check_jobs] == true) ++
         quota_checks(opts[:quota_repo], opts[:check_quota] == true) ++
         repo_checks(Application.get_env(app, :ecto_repos, []), running, store) ++
@@ -472,6 +473,37 @@ defmodule ExAgent.Mix.Doctor do
 
   defp run_header_rebuild_action(Store.ETS),
     do: "Run Store.ETS.rebuild_run_headers/1 on the owned table."
+
+  defp recovery_checks(_, false), do: []
+
+  defp recovery_checks(%Store.Scope{store: store}, true), do: recovery_checks(store, true)
+
+  defp recovery_checks({Store.Postgres, config}, true) do
+    check =
+      case Store.protect(fn -> Store.Postgres.check_recovery_schema(config) end, :save) do
+        :ok ->
+          row("store.recovery", :ok, "Keep writing claims through the upgraded Store.")
+
+        {:error, {:store_migration_required, 4}} ->
+          missing_run_header_schema("store.recovery")
+
+        {:error, {:store_migration_required, 6}} ->
+          row(
+            "store.recovery",
+            :missing,
+            "Update the Store writers and apply PostgreSQL Store migration 6 to this table.",
+            %{reason: :store_migration_required, version: 6}
+          )
+
+        {:error, _} ->
+          row("store.recovery", :missing, "Check the Store's Repo and run header schema.")
+      end
+
+    [check]
+  end
+
+  defp recovery_checks(_, true),
+    do: [row("store.recovery", :missing, "Configure the PostgreSQL Store used for recovery.")]
 
   defp jobs_checks(nil, false), do: []
 

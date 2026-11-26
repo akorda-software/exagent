@@ -35,7 +35,7 @@ defmodule ExAgent.Store.ETS do
 
   alias ExAgent.Server.Snapshot
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
-  alias ExAgent.Continuation.{Record, RunHeader, Storage, Transition}
+  alias ExAgent.Continuation.{Record, RecoveryIndex, RunHeader, Storage, Transition}
   alias ExAgent.RuntimeIdentity
   alias ExAgent.Store.ETS.Admissions
 
@@ -235,6 +235,14 @@ defmodule ExAgent.Store.ETS do
     end
   end
 
+  @impl true
+  def scan_recovery(table, namespace, limit, position, include_ready?) do
+    case record_owner(table) do
+      nil -> {:error, :unsupported_store_capability}
+      owner -> GenServer.call(owner, {:scan_recovery, namespace, limit, position, include_ready?})
+    end
+  end
+
   # Raw ETS tids are an existing snapshot-only consumer (framework evals). They
   # do not gain atomic continuation capabilities without our serialized owner.
   # Compare-and-swap preserves their snapshot API without a check/write gap that
@@ -394,22 +402,36 @@ defmodule ExAgent.Store.ETS do
     do: {:reply, {:ok, clock.()}, state}
 
   def handle_call(
+        {:scan_recovery, namespace, limit, position, include_ready?},
+        _from,
+        {table, headers, clock} = state
+      ) do
+    {at, key} = RecoveryIndex.start(position, include_ready?)
+    now = clock.()
+    rows = recovery_rows(headers, table, {namespace, at, key}, now, limit + 1)
+    {:reply, RecoveryIndex.page(rows, namespace, limit, now, false), state}
+  end
+
+  def handle_call(
         {:maintain_run_header, {:agent, id} = physical, mode},
         _from,
-        {table, _headers, _clock} = state
+        {table, headers, _clock} = state
       ) do
     reply =
       ExAgent.Store.protect(
         fn ->
           case RuntimeIdentity.decode(id) do
-            {:ok, {_, :agent, _} = key} ->
+            {:ok, {namespace, :agent, _} = key} ->
               bytes = lookup(table, physical)
 
-              with {:ok, expected} <- Storage.project_run_header(bytes, key, id, false) do
+              with {:ok, {expected, record}} <-
+                     Storage.run_header_and_record(bytes, key, id, false) do
                 stored = List.first(lookup_run_header(table, physical))
 
-                if mode == :rebuild and stored != expected do
-                  true = write(table, physical, bytes, expected)
+                if mode == :rebuild do
+                  if stored != expected, do: write(table, physical, bytes, expected)
+
+                  update_recovery(headers, namespace, physical, nil, record)
                   :ok
                 else
                   RunHeader.verify(stored, expected, key)
@@ -442,7 +464,11 @@ defmodule ExAgent.Store.ETS do
     {:reply, reply, state}
   end
 
-  def handle_call({:transition, key, expected, command}, _from, {table, _headers, clock} = state) do
+  def handle_call(
+        {:transition, {namespace, _, _} = key, expected, command},
+        _from,
+        {table, headers, clock} = state
+      ) do
     reply =
       ExAgent.Store.protect(
         fn ->
@@ -459,6 +485,14 @@ defmodule ExAgent.Store.ETS do
             unless result.replayed do
               header = if result.record, do: RunHeader.encode(result.record, false)
               write(table, physical, binary, header)
+
+              update_recovery(
+                headers,
+                namespace,
+                physical,
+                current && current.record,
+                result.record
+              )
             end
 
             {:ok, result}
@@ -487,6 +521,32 @@ defmodule ExAgent.Store.ETS do
 
   defp put_header(headers, key, revision),
     do: :ets.insert(headers, {key, revision, DateTime.utc_now()})
+
+  # Recovery positions have arity three. Snapshot header positions have
+  # arity two, and live in their own ordered range in the same private table.
+  defp update_recovery(headers, namespace, physical, previous, current) do
+    old_at = RecoveryIndex.at(previous)
+    new_at = RecoveryIndex.at(current)
+
+    if old_at != new_at do
+      key = Storage.physical(physical)
+      if old_at, do: :ets.delete(headers, {namespace, old_at, key})
+      if new_at, do: :ets.insert(headers, {{namespace, new_at, key}})
+    end
+  end
+
+  defp recovery_rows(_, _, _, _, 0), do: []
+
+  defp recovery_rows(headers, table, {namespace, _, _} = position, now, left) do
+    case :ets.next(headers, position) do
+      {^namespace, at, "agent:" <> id = key} = next when at <= now ->
+        header = List.first(lookup_run_header(table, {:agent, id}))
+        [{at, key, header} | recovery_rows(headers, table, next, now, left - 1)]
+
+      _ ->
+        []
+    end
+  end
 
   defp read_headers(_, _, _, 0), do: []
 

@@ -27,6 +27,9 @@ defmodule Mix.Tasks.Exagent.Doctor do
   For C7, `--check-run-headers` also compares stored headers with their journals
   across namespaces. This check is read-only and its cost depends on the
   journal sizes.
+  For supervised PostgreSQL recovery, `--check-recovery` verifies the recovery
+  index and that claimed runs have a lease projection on the configured table.
+  It reads headers and lease keys without loading journal bodies.
   Configure `:jobs_repo` with the Repo used by Jobs.Durable. The read-only
   `--check-jobs` verifies the admission table on that Repo's search path.
   For shared PostgreSQL quota, configure `:quota_repo` with the Repo used
@@ -46,6 +49,7 @@ defmodule Mix.Tasks.Exagent.Doctor do
     json: [:boolean, :keep],
     check_store: [:boolean, :keep],
     check_run_headers: [:boolean, :keep],
+    check_recovery: [:boolean, :keep],
     check_jobs: [:boolean, :keep],
     check_quota: [:boolean, :keep]
   ]
@@ -57,7 +61,7 @@ defmodule Mix.Tasks.Exagent.Doctor do
     unless rest == [] and invalid == [] and Keyword.keys(cli) == Enum.uniq(Keyword.keys(cli)),
       do:
         Mix.raise(
-          "Use --model MODEL, --profile PROFILE, --json, --check-store, --check-run-headers, --check-jobs or --check-quota."
+          "Use --model MODEL, --profile PROFILE, --json, --check-store, --check-run-headers, --check-recovery, --check-jobs or --check-quota."
         )
 
     app = Mix.Project.config()[:app] || Mix.raise("Run mix exagent.doctor in a consumer project.")

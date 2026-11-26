@@ -1290,6 +1290,33 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Persistence and host operation
 
+- `Continuation.Recovery.Policy.default/1` supplies version 1 of the built-in
+  recovery policy. It closes model-only uncertainty by default, permits one
+  authorized linked retry for a read, and settles a write through its bound
+  read-only lookup when the service confirms an outcome. Opted-in
+  `Jobs.Durable` workers use the same policy on Oban redelivery and snooze
+  after a confirmed decision to resume or report the terminal.
+  [Migration](guides/migration.md#enable-automatic-recovery-for-oban-jobs)
+
+- One `Continuation.Recovery` worker can rotate trusted namespaces.
+  `:on_ready` redelivers the exact ready revision after `:resume`
+  authorization, including after restarts. Generated chat supports the
+  `:system` actor and deduplicates resume jobs by reference.
+  [Migration](guides/migration.md#adopt-supervised-continuation-recovery)
+
+- An initial spend refusal with an unknown delay keeps a certified
+  effect-free Job ready. The existing Oban delivery checks the budget
+  again after five seconds, bounded by the Job's deadline and receipts.
+  [Migration](guides/migration.md#enable-automatic-recovery-for-oban-jobs)
+
+- The recovery sweeper opens journals for expired claims, uncertain
+  runs and ready candidates when opted in to wakes. ETS and PostgreSQL
+  seek candidates by scope and effective lease
+  horizon. Backfill legacy leases with `Store.Postgres.rebuild_run_headers/1`
+  before applying Store migration 6 to index the projections. Doctor checks
+  projection coverage and the index with `--check-recovery`.
+  [Migration](guides/migration.md#index-postgresql-recovery-candidates)
+
 - Workflow checkpoints project branches from one validated ledger. ETS and
   PostgreSQL reuse the journal validation performed under the write lock.
   Each effect retains a separate intent and outcome commit. Existing

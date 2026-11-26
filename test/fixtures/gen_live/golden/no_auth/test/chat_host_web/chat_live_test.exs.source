@@ -45,6 +45,36 @@ defmodule ChatHostWeb.ChatLiveTest do
     %{token: token}
   end
 
+  test "system recovery and its queued resume are scoped to the conversation owner", %{
+    scope: scope
+  } do
+    row = Chat.create(scope)
+    target = %{id: row.id, record: %{"key" => [row.owner_id, "agent", row.id]}}
+
+    assert {:ok, "exagent-recovery"} = Agents.authorize(:system, :recover, target)
+    assert {:ok, "exagent-recovery"} = Agents.authorize(:system, :resume, target)
+    assert {:error, :unauthorized} = Agents.authorize(:system, :approve, target)
+
+    other = put_in(target, [:record, "key"], ["unrelated", "agent", row.id])
+    assert {:error, :unauthorized} = Agents.authorize(:system, :resume, other)
+
+    reference = %{
+      "version" => 1,
+      "id" => row.id,
+      "record_id" => "record",
+      "run_id" => "run",
+      "revision" => 1
+    }
+
+    args = %{
+      "conversation" => row.id,
+      "continuation" => reference,
+      "recovery_namespace" => "unrelated"
+    }
+
+    assert {:cancel, :unauthorized} = Agents.ResumeWorker.perform(%Oban.Job{args: args})
+  end
+
   test "streams a message to completion", %{conn: conn, scope: scope} do
     alias ExAgent.Jobs
     alias ExAgent.Message.{Part, Request, Response}

@@ -22,11 +22,13 @@ if Code.ensure_loaded?(Oban) do
     Submit or wake inside a host transaction and run
     the worker after commit. Delivery inside a transaction on the worker's Repo
     returns `{:error, {:unsupported, :transactional_delivery}}` before effects.
-    See the continuation jobs guide for recovery.
+    Enable Oban Lifeline and implement the optional `recovery/2` callback
+    for automatic continuation recovery after a lost delivery. See the
+    continuation jobs guide for deployment and the operator inbox.
     """
 
     alias ExAgent.{Continuation, Jobs, Options, Store}
-    alias ExAgent.Continuation.{JobAdmission, Lease, Record, Writer}
+    alias ExAgent.Continuation.{JobAdmission, Lease, Record, Recovery, Recovery.Policy, Writer}
     alias ExAgent.Jobs.Job
     alias ExAgent.Jobs.Durable.Storage
     alias ExAgent.Message.Usage
@@ -46,7 +48,32 @@ if Code.ensure_loaded?(Oban) do
     its address and let the host restore it before waking the same job.
     """
     @callback server(String.t(), String.t()) :: GenServer.server() | nil
-    @optional_callbacks server: 2
+
+    @doc """
+    Opt a trusted namespace and versioned definition into automatic recovery.
+    This callback is a candidate API.
+    The default is manual recovery. Return `:manual` or options with a
+    required `:actor` and the regular arity-three continuation `:authorize`
+    callback. `:model` is `:cancel` by default, `:leave`, or `:retry` to
+    accept possible duplicate provider spend for one linked attempt.
+
+    A delivery consults this side-effect-free callback when a C7 claim has
+    expired or its outcome is uncertain. The built-in policy uses the
+    matched agent from `resolve/2` for its declared tool lookup and model
+    preflight. Automatic recovery applies to a static Frame3 definition
+    with the original references. It allows side-effect-free guardrails
+    and pure output validators. Jobs with custom capability hooks, dynamic
+    instructions, a progress or approval callback, cost estimator, handoffs,
+    delegation, or rehydrated tools use operator recovery.
+    """
+    @callback recovery(String.t(), definition_ref()) ::
+                :manual
+                | [
+                    actor: term(),
+                    authorize: (term(), atom(), map() -> term()),
+                    model: :cancel | :leave | :retry
+                  ]
+    @optional_callbacks server: 2, recovery: 2
 
     @doc """
     Resolve a standalone function tool as a Frame3 agent. The job input is a JSON
@@ -396,7 +423,9 @@ if Code.ensure_loaded?(Oban) do
     def status(h, id) do
       with {:ok, _} <- expiry(id),
            {:ok, row} <- read_status_row(h, id),
-           {:ok, status, record} <- inspect_run(h, row) do
+           {:ok, status, run} <- inspect_run(h, row) do
+        record = run && run.record
+
         {diagnostic, error} =
           case JobAdmission.diagnostics(record, status) do
             {nil, nil} -> lease_diagnostics(record, status)
@@ -547,13 +576,13 @@ if Code.ensure_loaded?(Oban) do
 
     defp inspect_run(h, row) do
       case Continuation.get(store(h), row.id, diagnostics: true) do
-        {:ok, %{status: status, record: record}} ->
+        {:ok, %{status: status, record: record} = run} ->
           e = record["execution"]
 
           if e["request_id"] == row.token and e["definition"] == row.spec["definition"] do
             status = public_status(status, row, e)
             held? = status in [:ready, :approved] and row.held_revision == record["revision"]
-            {:ok, if(held?, do: :blocked, else: status), record}
+            {:ok, if(held?, do: :blocked, else: status), run}
           else
             {:error, :record_mismatch}
           end
@@ -632,8 +661,8 @@ if Code.ensure_loaded?(Oban) do
       with {:ok, _} <- expiry(id),
            false <- h.repo.in_transaction?(),
            {:ok, row} <- Storage.read(h, id),
-           {:ok, status, record} <- inspect_run(h, row) do
-        deliver(h, row, status, record)
+           {:ok, status, run} <- inspect_run(h, row) do
+        deliver(h, row, status, run)
       else
         true ->
           {:error, {:unsupported, :transactional_delivery}}
@@ -655,12 +684,12 @@ if Code.ensure_loaded?(Oban) do
            _h,
            row,
            :ready,
-           %{"execution" => %{"progress" => %{"job_refusal" => %{"retry_at" => at}}}}
+           %{record: %{"execution" => %{"progress" => %{"job_refusal" => %{"retry_at" => at}}}}}
          )
          when is_integer(at) and at > row.now,
          do: snooze_until(row.now, at)
 
-    defp deliver(h, row, status, record) when status in [:queued, :ready, :approved] do
+    defp deliver(h, row, status, run) when status in [:queued, :ready, :approved] do
       with {:ok, agent, opts} <- resolve(h, row) do
         case status do
           :queued ->
@@ -686,27 +715,39 @@ if Code.ensure_loaded?(Oban) do
 
           _ ->
             result =
-              ExAgent.resume_internal(agent, Record.runtime_reference(record, row.id), opts)
+              ExAgent.resume_internal(agent, run.continuation, opts)
 
-            after_attempt(h, row, result, {:resume, record["revision"]})
+            after_attempt(h, row, result, {:resume, run.revision})
         end
       else
-        {:error, :invalid_continuation_configuration} -> hold(h, row, record)
+        {:error, :invalid_continuation_configuration} -> hold(h, row, run)
       end
     end
 
     defp deliver(_h, _row, :starting, _), do: {:snooze, 5}
 
-    defp deliver(_h, _row, :running, record) do
+    defp deliver(_h, _row, :running, %{record: record}) do
       if JobAdmission.confirmed_hold?(record), do: :ok, else: {:snooze, 5}
+    end
+
+    defp deliver(h, row, :recovery_required, %{status: status} = run)
+         when status in [:claimed, :executing, :uncertain] do
+      if function_exported?(h.worker, :recovery, 2) do
+        case h.worker.recovery(h.namespace, row.spec["definition"]) do
+          :manual -> :ok
+          opts -> recover_delivery(h, row, run, opts)
+        end
+      else
+        :ok
+      end
     end
 
     defp deliver(_h, _row, status, _) when status in [:recovery_required, :blocked], do: :ok
 
-    defp deliver(_h, row, :pending, record),
+    defp deliver(_h, row, :pending, %{record: record}),
       do: snooze_until(row.now, expires_at(row, record["execution"]))
 
-    defp deliver(h, row, :expiry_due, record) do
+    defp deliver(h, row, :expiry_due, %{record: record}) do
       case Continuation.decide(store(h), row.id, :expire,
              record_id: record["record_id"],
              revision: record["revision"],
@@ -723,6 +764,99 @@ if Code.ensure_loaded?(Oban) do
 
     defp snooze_until(now, at),
       do: {:snooze, min(86_400, max(1, div(at - now + 999, 1_000)))}
+
+    defp recover_delivery(h, row, run, opts) do
+      label = "Jobs.Durable.recovery"
+
+      opts =
+        Options.validate!(opts, label, [:actor, :authorize, model: :cancel], [:actor, :authorize])
+
+      Options.check!(
+        is_function(opts[:authorize], 3),
+        label,
+        :authorize,
+        "an arity-three function"
+      )
+
+      Options.check!(
+        opts[:model] in [:cancel, :leave, :retry],
+        label,
+        :model,
+        ":cancel, :leave or :retry"
+      )
+
+      # A quota hold may follow unjournaled preparation or require a host repair.
+      # Leave it in place even when the recovered definition would be safe.
+      with false <- JobAdmission.confirmed_hold?(run.record),
+           {:ok, agent, run_opts} <- resolve(h, row),
+           true <- replay_safe?(agent, run_opts, run.record) do
+        binding = run_opts[:continuation]
+
+        model =
+          if opts[:model] == :retry,
+            do: {:retry, fn _effect -> {:ok, agent, binding} end},
+            else: opts[:model]
+
+        scope = h.scope
+
+        policy =
+          Policy.default(
+            model: model,
+            resolve_tool: fn %{namespace: ^scope, effect: %{tool_name: name}} ->
+              Enum.find(agent.tools, &(&1.name == name))
+            end
+          )
+
+        runtime = %{
+          store: store(h),
+          actor: opts[:actor],
+          authorize: opts[:authorize],
+          policy: policy
+        }
+
+        recovery_delivery(Recovery.advance(run, row.now, runtime))
+      else
+        _ ->
+          Recovery.leave()
+          :ok
+      end
+    end
+
+    defp replay_safe?(agent, opts, %{"execution" => execution}) do
+      config = opts[:continuation]
+      frame = get_in(execution, ~w(progress runtime))
+
+      match?(%{"frame_version" => 3, "children" => children} when children == %{}, frame) and
+        not Map.has_key?(frame, "handoff") and
+        Enum.all?(
+          [:definition, :policy, :model_ref],
+          &(config[&1] === execution[Atom.to_string(&1)])
+        ) and
+        Enum.all?([:on_progress, :approve, :estimate_cost], &is_nil(opts[&1])) and
+        is_nil(config[:rehydrate_tools]) and agent.handoffs == [] and
+        Enum.all?(agent.instructions, &match?(%ExAgent.Message.Part.System{}, &1)) and
+        Enum.all?(agent.capabilities, &is_struct(&1, ExAgent.Guardrail)) and
+        Enum.all?(agent.output_validators, &match?({:pure, _}, &1)) and
+        Enum.all?(agent.tools, &is_nil(&1.delegation))
+    end
+
+    # Keep the same persisted delivery live across the recovery CAS and its
+    # subsequent resume or notice. Lifeline can rescue a loss before the snooze
+    # is acknowledged. A redelivery reads the current journal again.
+    defp recovery_delivery(result) when result in [:applied, :replayed, :skip], do: {:snooze, 1}
+    defp recovery_delivery({:rejected, :recover, :invalid_transition}), do: {:snooze, 1}
+    defp recovery_delivery({:rejected, _, :conflict}), do: {:snooze, 1}
+
+    defp recovery_delivery({:rejected, _, reason})
+         when reason in [:unavailable, :invalid_store_return] or
+                is_struct(reason, Postgrex.Error) or
+                is_struct(reason, DBConnection.ConnectionError),
+         do: {:error, :unavailable}
+
+    defp recovery_delivery({:rejected, _, {kind, _}}) when kind in [:exception, :exit, :throw],
+      do: {:error, :unavailable}
+
+    defp recovery_delivery(_), do: :ok
 
     defp resolve(h, row) do
       ref = row.spec["definition"]
@@ -772,7 +906,8 @@ if Code.ensure_loaded?(Oban) do
 
     # Always re-read after runtime errors, including an ACK lost after a terminal CAS.
     defp after_attempt(h, row, result, mode) do
-      with {:ok, row} <- Storage.read(h, row.id), {:ok, status, record} <- inspect_run(h, row) do
+      with {:ok, row} <- Storage.read(h, row.id), {:ok, status, run} <- inspect_run(h, row) do
+        record = run && run.record
         retry_at = JobAdmission.retry_at(record)
 
         cond do
@@ -787,13 +922,13 @@ if Code.ensure_loaded?(Oban) do
             {:snooze, 1}
 
           status in [:ready, :approved] and match?({:error, _}, result) ->
-            hold(h, row, record)
+            hold(h, row, run)
 
           status in [:ready, :approved] ->
             {:snooze, 1}
 
           true ->
-            deliver(h, row, status, record)
+            deliver(h, row, status, run)
         end
       end
     end
@@ -810,8 +945,8 @@ if Code.ensure_loaded?(Oban) do
       with {:ok, _} <- Storage.block(h, row), do: {:cancel, :host_recovery_required}
     end
 
-    defp hold(h, row, record) do
-      with {:ok, _} <- Storage.hold(h, row, (record && record["revision"]) || 0), do: :ok
+    defp hold(h, row, run) do
+      with {:ok, _} <- Storage.hold(h, row, (run && run.revision) || 0), do: :ok
     end
 
     defp notify(h, %{notice: "pending"} = row, status) do

@@ -519,6 +519,7 @@ defmodule ExAgent.ContinuationLeaseTest do
       assert {:ok, %{record: claimed, lease_until: horizon, lease_remaining_ms: @lease}} =
                Store.transition(c.store, :agent, "run", 1, command)
 
+      assert lease_rows(c.table) == 1
       assert horizon < System.system_time(:millisecond)
       parent = self()
 
@@ -553,7 +554,7 @@ defmodule ExAgent.ContinuationLeaseTest do
       send(worker, :unlock)
       assert {:ok, :released} = Task.await(lock, @wait)
       assert {:ok, ^claimed} = Store.load_record(c.store, :agent, "run")
-      assert lease_rows(c.table) == 0
+      assert lease_rows(c.table) == 1
     end
   end
 
@@ -871,6 +872,10 @@ defmodule ExAgent.ContinuationLeaseTest do
     assert {:ok, %{record: claimed}} =
              Store.transition(c.store, :agent, "run", 1, Fixture.claim(horizon))
 
+    # Simulate a legacy claim made before lease projections were seeded on claim.
+    assert %{num_rows: 1} =
+             TestRepo.query!("DELETE FROM #{c.table} WHERE key LIKE 'continuation_lease:%'")
+
     [drop_index | _] = Store.Postgres.migration_sql(:down, version: 4, table: c.table)
     TestRepo.query!(drop_index)
 
@@ -906,7 +911,7 @@ defmodule ExAgent.ContinuationLeaseTest do
         end)
 
       refute log =~ "disconnect"
-      assert lease_rows(c.table) == 0
+      assert lease_rows(c.table) == 1
     end
   end
 

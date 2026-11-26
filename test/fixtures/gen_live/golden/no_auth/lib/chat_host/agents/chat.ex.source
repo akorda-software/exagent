@@ -1,5 +1,5 @@
 defmodule ChatHost.Agents.Chat do
-  alias ChatHost.{Agents, Chat}
+  alias ChatHost.{Agents, Chat, Chat.Conversation}
   alias ChatHost.Repo, as: Repo
 
   @production Mix.env() == :prod
@@ -60,6 +60,18 @@ defmodule ChatHost.Agents.Chat do
       end
     }
   end
+
+  def authorize(:system, operation, %{id: id, record: %{"key" => [namespace, "agent", id]}})
+      when operation in [:recover, :cancel, :retry_effect, :reconcile_tool, :resume] do
+    with {:ok, id} <- Ecto.UUID.cast(id),
+         %Conversation{} <- Repo.get_by(Conversation, id: id, owner_id: namespace) do
+      {:ok, "exagent-recovery"}
+    else
+      _ -> {:error, :unauthorized}
+    end
+  end
+
+  def authorize(:system, _, _), do: {:error, :unauthorized}
 
   def authorize(scope, _operation, %{id: id}) do
     conversation = Chat.get!(scope, id)
