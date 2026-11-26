@@ -35,8 +35,8 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - Attach a Gemini-hosted PDF with `Message.Part.User.file_reference/4`.
   `ModelProfile.file_references` declares supported provider and MIME pairs.
   ReqLLM qualifies Gemini PDFs with catalogue PDF input. Custom models and
-  TestModel can declare their own pairs. Reference MIME values are canonical
-  lowercase.
+  TestModel can declare their own pairs. ExAgent lowercases MIME types in
+  reference parts and in the pairs returned by `Model.profile/1`.
   History and C7 retain the versioned metadata. An incompatible model or
   Fallback leaf fails before dispatch. Handoffs require the destination's
   `share_file_references: true` grant. The host owns file validity and access.
@@ -53,13 +53,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   writing the C7 intent. Local limiter configurations keep their FIFO queues.
   [Migration](guides/migration.md#share-provider-quotas-in-postgresql)
 
-- A confirmed missing shared quota schema reports
+- A confirmed shared quota schema problem reports
   `{:rate_limiter_migration_required, 1}` in the run error and cooldown reset.
-  Admission verifies quota columns and indexes before granting a permit.
-  Reapply quota migration 1 up statements on the limiter Repo's search path
-  to restore missing objects while retaining surviving quota evidence. Invalid
-  `migration_sql/2` versions raise `ArgumentError`. Doctor can check that
-  schema with `--check-quota` and the configured `:quota_repo`.
+  Admission, reset and Doctor also verify `settled NOT NULL DEFAULT false`.
+  Reapply quota migration 1 on the limiter Repo's search path to repair the
+  schema. Null settlement flags become unsettled. Lost counts on live
+  settlements hold TPM until the charge expires. Invalid `migration_sql/2`
+  versions raise `ArgumentError`. Configure `:quota_repo` for `--check-quota`.
   [Migration](guides/migration.md#share-provider-quotas-in-postgresql)
 
 - Shared quota settlement errors and backend timeouts retry in the background
@@ -114,7 +114,9 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - Cold MCP catalogue reads share one traversal per client and current
   identity when its result can be cached. All JSON-RPC 2.0 notifications
   decode with object params, defaulting to `%{}`. Messages with an ID
-  are requests or responses. Server ping keeps its own result.
+  are requests or responses. Stdio and `2025-06-18` HTTP SSE return JSON-RPC
+  `-32601` for unsupported server requests. The `2026-07-28` revision places
+  requests on the client side.
   [Migration](guides/migration.md#use-mcp-tool-catalogue-caching)
 
 - MCP servers accept a deadline-bound `:catalog_policy` per authenticated
@@ -618,9 +620,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   schema and captured intents. [Migration](guides/migration.md#preload-memory-at-user-authority)
 - `Memory.preload/3` applies `:max_bytes` to the full block, like the
   capability. It returns an empty string when the framing cannot fit.
-  New agent C7 records also bind an absent Memory capability. Adding
-  Memory before resume requires a new definition for future runs.
-  Existing records can still restore. [Migration](guides/migration.md#preload-memory-at-user-authority)
+  Agent C7 frames with `memory_preload` also bind an absent Memory capability.
+  Use a new definition for future runs that add Memory. Legacy frames without
+  `memory_preload` can resume after adding Memory if their existing checks pass.
+  [Migration](guides/migration.md#preload-memory-at-user-authority)
 - `Memory.Postgres` disables Ecto query logging and query telemetry on scope
   reads and writes. Count commands with `[:exagent, :memory, :command]`,
   which exposes only the command and status.

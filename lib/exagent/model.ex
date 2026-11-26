@@ -537,11 +537,26 @@ defmodule ExAgent.Model do
     Code.ensure_loaded(mod)
 
     if function_exported?(mod, :profile, 1) do
-      mod.profile(model)
+      normalize_profile(mod.profile(model))
     else
       %ExAgent.ModelProfile{}
     end
   end
+
+  defp normalize_profile(%ModelProfile{} = profile) do
+    references =
+      Enum.map(ModelProfile.file_references(profile), fn
+        {provider, mime} when is_binary(provider) and is_binary(mime) ->
+          {provider, String.downcase(mime, :ascii)}
+
+        other ->
+          other
+      end)
+
+    %{profile | file_references: references}
+  end
+
+  defp normalize_profile(profile), do: profile
 
   @doc """
   Resolve a custom Model struct, Test label, or stock ReqLLM model spec.

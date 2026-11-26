@@ -23,8 +23,9 @@ defmodule Mix.Tasks.Exagent.Doctor do
   across namespaces. This check is read-only and its cost depends on the
   journal sizes.
   For shared PostgreSQL quota, configure `:quota_repo` with the Repo used
-  by the adapter. `--check-quota` checks the quota tables, columns and indexes without
-  reading any quota records.
+  by the adapter. `--check-quota` checks the quota tables, columns and indexes,
+  including the `settled` column's nullability and default, without reading any
+  quota records.
   See the troubleshooting guide.
 
   After printing a report with a missing required check, `run/1` raises

@@ -374,7 +374,7 @@ defmodule ExAgent.MCP.ClientTest do
     end
   end
 
-  describe "server ping over stdio" do
+  describe "server requests over stdio" do
     test "initialize answers fragmented and coalesced pings on both sides of its response" do
       ref = make_ref()
 
@@ -436,6 +436,43 @@ defmodule ExAgent.MCP.ClientTest do
       assert :sys.get_state(client).pending[id] == entry
       assert_received {:outbound, ^client, ^ref, ack}
       assert ack == %{"jsonrpc" => "2.0", "id" => id, "result" => %{}}
+      refute_received {:outbound, ^client, ^ref, _}
+      send_resp(ref, client, id, %{"content" => [%{"type" => "text", "text" => "receipt 42"}]})
+      assert Task.await(task) == {:ok, "receipt 42"}
+      assert_clean(client, [entry])
+    end
+
+    test "unsupported requests receive Method not found without settling a pending call" do
+      {client, ref} = controlled_client()
+      {task, ^ref, id, entry} = pending_request(client, {:call, "receipt"})
+
+      messages = [
+        %{"jsonrpc" => "2.0", "method" => "roots/list", "id" => id},
+        %{
+          "jsonrpc" => "2.0",
+          "method" => "sampling/createMessage",
+          "id" => "sample",
+          "params" => %{}
+        },
+        %{"jsonrpc" => "2.0", "method" => "sampling/createMessage"},
+        %{"jsonrpc" => "2.0", "method" => "roots/list", "id" => nil}
+      ]
+
+      data = Enum.map(messages, &[Jason.encode!(&1), "\n"]) |> IO.iodata_to_binary()
+      send(client, {ref, {:data, data}})
+
+      assert :sys.get_state(client).pending[id] == entry
+
+      for expected <- [id, "sample"] do
+        assert_received {:outbound, ^client, ^ref, response}
+
+        assert response == %{
+                 "jsonrpc" => "2.0",
+                 "id" => expected,
+                 "error" => %{"code" => -32601, "message" => "Method not found"}
+               }
+      end
+
       refute_received {:outbound, ^client, ^ref, _}
       send_resp(ref, client, id, %{"content" => [%{"type" => "text", "text" => "receipt 42"}]})
       assert Task.await(task) == {:ok, "receipt 42"}

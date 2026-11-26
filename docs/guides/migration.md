@@ -72,16 +72,19 @@ end
 
 If a run or cooldown reset reports `{:rate_limiter_migration_required, 1}`,
 apply that migration on the Repo's search path. Admission validates the
-same quota tables, columns and indexes as Doctor before granting a permit.
+same quota tables, columns, indexes and `settled` definition as Doctor before
+granting a permit.
 If SQL 1 is already recorded, reapply the up statements in a new locked host
-migration. They rebuild missing schema objects and retain surviving evidence.
+migration. They rebuild missing schema objects and restore
+`settled NOT NULL DEFAULT false`. Existing null values become unsettled.
 Check the same Repo using Doctor's `:quota_repo` setting and `--check-quota`.
 An unconfirmed reset still requires reconciliation.
 
 Upgrade participating limiters before applying a repair. When `charged_until`
-is lost, it is restored to the surviving retention deadline. Missing token
-estimates without a surviving usage count block token-limited admission
-while those charges are live. A lost bucket has no recoverable attribution.
+is lost, it is restored to the surviving retention deadline. Missing estimates
+without a surviving token count and lost settlement counts hold TPM while the
+charges are live. A surviving `unknown` usage marker keeps the estimate when
+available. A lost bucket has no recoverable attribution.
 The repair retains its rows under surrogate keys and holds admission across
 the quota tables until that evidence expires. A lost cooldown deadline
 defaults to infinity. Use trusted backup data or reconcile that cooldown
@@ -854,7 +857,12 @@ change can require a new approval. The server still authorizes every
 When using `MCP.Protocol.decode/1` in a custom transport, send notifications
 as JSON-RPC 2.0 messages with a string method and an optional object `params`.
 Omitted params decode as `%{}`. Reserve `id` for requests and responses.
-A valid server ping yields `{:ping, id}`.
+A valid server ping yields `{:ping, id}`. Other well-formed server requests
+yield `{:unsupported_request, id}`. In stdio and MCP `2025-06-18` HTTP SSE,
+answer those requests with JSON-RPC `-32601` and the original ID. In
+`2026-07-28`, requests originate with the client. The ExAgent HTTP client
+reports `:unexpected_server_request` for an incoming RPC on a July SSE stream.
+[JSON-RPC responses](https://www.jsonrpc.org/specification#response_object) · [July transports](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports#messages)
 
 ### Scope MCP catalogues to authenticated principals
 
@@ -1331,12 +1339,17 @@ An explicitly authorized model retry uses its captured request, including
 the original role on an older intent. Reconcile that intent if you need to
 avoid resending its captured content.
 
-New agent C7 records bind the preload policy even when Memory is absent.
-The policy binds presence, mode, byte limit, priority order and each handoff phase.
-Keep the matching configuration to resume. Use a new host definition version
-for future turns that change the policy or the scope's writers. Upgrade
-C7 readers before writing records with the new field. Published 2.x
-definitions can keep their existing tools and manually composed instructions.
+Agent C7 frames with `memory_preload` bind the preload policy even when Memory
+is absent. The policy binds presence, mode, byte limit, priority order and each
+handoff phase. Keep the matching configuration to resume. Use a new host
+definition version for future turns that change the policy or the scope's
+writers. Upgrade C7 readers before writing records with the new field.
+
+A legacy C7 frame without `memory_preload` can resume after adding Memory if its
+existing definition, tool and policy checks pass. New model requests use the
+current preload configuration. An authorized retry still uses its captured
+request. Published 2.x definitions can keep their existing tools and manually
+composed instructions.
 
 `Memory.preload/3` counts the entire rendered block against `:max_bytes`.
 Increase a budget sized for file text alone if you need the same content.
@@ -1883,10 +1896,10 @@ resume.
 
 Custom adapters that handle references declare `file_references` on
 `ModelProfile`. Use pairs of strings such as `{"google", "application/pdf"}`
-with the adapter's own system and the lowercase MIME. TestModel uses
-`"test"` and its existing `:profile` option. ExAgent lowercases MIME from
-new reference parts. Match core admission errors on `RequestError.reason`.
-These errors carry `provider: nil`.
+with the adapter's own system and MIME type. TestModel uses `"test"` and
+its existing `:profile` option. ExAgent lowercases MIME in new reference
+parts and in the pairs returned by `Model.profile/1`. Match core admission
+errors on `RequestError.reason`. These errors carry `provider: nil`.
 
 Use `share_file_references: true` to allow forwarding to an authorized
 destination. Upgrade history and C7 readers before writing these parts or

@@ -211,14 +211,19 @@ defmodule ExAgent.MCP.Client do
   revision of its `:continuation_binding` and requires the same answer, otherwise
   `:mcp_protocol_binding_mismatch`.
 
+  Stdio and default HTTP SSE answer well-formed server requests with either a
+  `ping` result or JSON-RPC `-32601` for unsupported methods.
+
   HTTP with `protocol_version: "2026-07-28"` checks that `server/discover`
   advertises that revision. A malformed catalogue of versions returns
   `:invalid_discovery`. An incompatible version returns
   `:unsupported_protocol_version`. The client pins the revision for all subsequent
   requests and sends the per-request metadata and routing headers. The modern
-  profile supports complete results and receives request-scoped SSE. If a peer
-  returns another result type to a tool call, the client reports an unconfirmed
-  result and sends no further request for the operation.
+  profile supports complete results and receives request-scoped SSE. RPC
+  requests originate with the client. A server request on SSE ends the
+  exchange with `:unexpected_server_request`. If a peer returns another result
+  type to a tool call, the client reports an unconfirmed result and sends no
+  further request for the operation.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
@@ -1403,8 +1408,7 @@ defmodule ExAgent.MCP.Client do
         {^ref, {:data, chunk}} ->
           {lines, state, frame_error} = receive_frames(state, chunk)
 
-          # Keep reading the complete lines after initialize in case the peer
-          # sent a ping in the same chunk as its response.
+          # The peer may send more server requests in the initialize response chunk.
           case dispatch_lines(lines, state, :none, fn
                  :none, {:reply, ^id, reply} -> reply
                  found, _ -> found
@@ -1445,8 +1449,10 @@ defmodule ExAgent.MCP.Client do
 
   defp dispatch_lines([line | rest], state, acc, on_reply, send_error) do
     case Protocol.decode(line) do
-      {:ping, id} when is_nil(send_error) ->
-        case send_data(state, Protocol.encode_ping_response(id)) do
+      {kind, id} when kind in [:ping, :unsupported_request] and is_nil(send_error) ->
+        response = Protocol.server_request_response(kind, id)
+
+        case send_data(state, [Jason.encode_to_iodata!(response), "\n"]) do
           :ok -> dispatch_lines(rest, state, acc, on_reply, nil)
           {:error, reason} -> dispatch_lines(rest, state, acc, on_reply, reason)
         end

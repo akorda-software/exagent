@@ -702,15 +702,18 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   El host usa la misma política en todas las réplicas y programa el barrido.
 
   Antes de admitir o resetear, consulta el catálogo para comprobar las
-  tablas, columnas e índices de cuota, incluidos los de liquidación.
+  tablas, columnas e índices de cuota y `settled NOT NULL DEFAULT false`.
   Doctor usa la misma consulta con `--check-quota`. Si falta un objeto
   y la sentencia falla, vuelve a comprobar el esquema tras el rollback
   con el mismo search path y el plazo restante. Una ausencia confirmada
   devuelve `{:rate_limiter_migration_required, 1}`. Reaplicar la migración
-  1 restaura los objetos ausentes y conserva los datos que sobreviven.
-  Los cargos sin estimación ni uso conocido retienen TPM hasta su
-  caducidad. Perder la clave del bucket impone una espera común hasta
-  que caduquen los cargos o cooldowns sin atribución.
+  1 restaura los objetos ausentes y la definición de `settled`. Los valores
+  nulos vuelven a ocupar concurrencia mientras el permiso siga vivo.
+  Los cargos sin estimación ni uso conocido y los conteos de liquidación
+  perdidos retienen TPM hasta su caducidad. Una marca `unknown` con
+  estimación disponible conserva esa estimación. Perder la clave del bucket
+  impone una espera común hasta que caduquen los cargos o cooldowns sin
+  atribución.
 - `ExAgent.Models.Test`: modelo guionizado sin red.
 
 - `ExAgent.Models.Test`: modelo guionizado sin red. El template puede incluir
@@ -811,7 +814,8 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   - `file_reference` v1 guarda proveedor, URI o ID, MIME y tamaño declarado.
     `Message.Part.User.file_reference/4` construye la parte con MIME en
     minúsculas. `ModelProfile.file_references` declara pares de proveedor y
-    MIME con lista vacía por defecto. Fallback publica su intersección.
+    MIME con lista vacía por defecto. `Model.profile/1` devuelve el MIME
+    en minúsculas. Fallback publica la intersección.
     ReqLLM declara PDF en Google con `:gemini_v1` y `:pdf` en la entrada
     del catálogo. El códec usa la misma condición y llama a
     `ReqLLM.Message.ContentPart.owned_file_id/3`. Stock emite
@@ -1581,8 +1585,9 @@ origen. Las políticas de los destinos se sellan en el siguiente run.
 con versión y huella, incluso con la política vacía. La huella liga el origen y
 sus destinos. El CAS conserva el descriptor durante el run. Al restaurar,
 la deriva devuelve `:continuation_definition_changed` antes del claim.
-Los frames anteriores conservan su forma. El retry autorizado usa el intent
-capturado y las peticiones nuevas cargan el ámbito vigente.
+Los frames sin el campo conservan sus comprobaciones originales y pueden
+reanudar con Memory añadida si las superan. El retry autorizado usa el
+intent capturado y las peticiones nuevas cargan el ámbito vigente.
 
 *Resultado del run.* `status: :paused` no es final. `continuation` es la referencia
 `%{version: 1, id, record_id, revision, run_id, attempt_id}`; `attempt_id` cambia en cada claim.
@@ -2500,6 +2505,10 @@ permisos y continuación.
 - `Protocol.decode/1` acepta notificaciones JSON-RPC 2.0 con método
   de texto y `params` objeto. Si falta `params`, usa `%{}`. Los mensajes
   con `id` son peticiones o respuestas. Un ping válido conserva `{:ping, id}`.
+  Otras peticiones del servidor dan `{:unsupported_request, id}`. Stdio y
+  SSE de junio responden con `-32601` y el mismo ID. En julio las peticiones
+  se originan en el cliente. Una petición recibida por SSE cierra el
+  intercambio con `:unexpected_server_request`.
 - `call_tool/3` realiza IO directo por nombre y proyecta texto o imágenes optativas.
   Julio descubre las cabeceras de parámetros en el catálogo. `reconnect/1`
   repite el intercambio inicial HTTP y `close/1` envía un DELETE acotado si hay sesión.
@@ -2608,7 +2617,9 @@ permisos y continuación.
 - El coste del resumidor no se imputa al run, y la llamada puede repetirse.
 - El texto que repone `Restore` no cuenta para el umbral.
 - Los proveedores que firman el razonamiento pueden rechazar un prefijo compactado.
-- El cliente MCP no cualifica OAuth/TLS, la reanudación SSE, `notifications/cancelled`, la versión 2025-11-25, sampling, roots ni peticiones del servidor distintas de `ping`. El servidor sí acepta cancelación de la petición en su sesión. Sus sesiones son locales y efímeras.
+- Quedan fuera del perfil del cliente MCP OAuth/TLS, reanudación SSE,
+  `notifications/cancelled`, la versión 2025-11-25, sampling y roots.
+  El servidor acepta cancelación dentro de su sesión local y efímera.
 - Los límites de bytes no acotan el buzón BEAM.
 - Cada réplica consulta la fuente de permisos del host. La revocación se
   aplica a nuevas admisiones. Una llamada ya admitida puede terminar.
@@ -2639,6 +2650,30 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-26 — Correcciones de QA de la ola 22
+
+- **Problema.** Perder el uso liquidado rebajaba el cargo a la estimación.
+  Una columna `settled` con un default ausente permitía omitir permisos en
+  el conteo de concurrencia. El MIME de un perfil podía diferir solo en
+  mayúsculas. El cliente stdio dejaba peticiones válidas sin respuesta.
+- **Decisión.** SQL 1 usa `NaN` para retener el TPM del cargo vivo si se
+  perdió su conteo. La consulta de esquema exige `settled NOT NULL DEFAULT false`.
+  El perfil publica el MIME en minúsculas. Stdio comparte con HTTP de junio
+  la respuesta `-32601` para métodos sin implementar.
+- **Alternativas.** Escribir `settled = false` al insertar solo cubriría
+  los permisos nuevos. Exigir MIME en minúsculas a cada adaptador duplica
+  la normalización del core. En julio, las llamadas RPC se originan en el
+  cliente. [Transporte de MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports#messages)
+- **Impacto y migración.** Reaplicar SQL 1 para reparar el esquema. Los
+  transportes personalizados pueden recibir `{:unsupported_request, id}`.
+  La guía aclara que los frames sin `memory_preload` conservan su validación
+  original. [Cuota](../guides/migration.md#share-provider-quotas-in-postgresql) ·
+  [MCP](../guides/migration.md#use-mcp-tool-catalogue-caching) ·
+  [Memory](../guides/migration.md#preload-memory-at-user-authority)
+- **Evidencia.** Las regresiones cubren cargos TPM y permisos en
+  PostgreSQL 17.4 privado, modelos propios y Fallback en dos modos, y
+  respuestas MCP que comparten un ID con una llamada pendiente.
 
 ### 2026-11-26 — Recibos indexados y recorte C7 bajo el CAS (ola 22, carga 3–4)
 

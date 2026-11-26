@@ -474,10 +474,10 @@ defmodule ExAgent.ReqLLMGeminiTest do
   end
 
   @tag :file_reference
-  test "custom adapters declare file references for their own system in both modes" do
+  test "custom adapters normalize MIME declarations for their own system in both modes" do
     pairs = [{"google", "application/pdf"}]
     default = Model.profile(%TestModel{})
-    profile = %{default | file_references: pairs}
+    profile = %{default | file_references: [{"google", "Application/PDF"}]}
     owner = self()
 
     google = %NamedModel{
@@ -520,6 +520,7 @@ defmodule ExAgent.ReqLLMGeminiTest do
       end
     end
 
+    assert Model.profile(google).file_references == pairs
     assert Model.profile(gemini).file_references == pairs
     assert Model.profile(group).file_references == pairs
     assert Model.profile(incompatible).file_references == []
@@ -538,7 +539,7 @@ defmodule ExAgent.ReqLLMGeminiTest do
   test "TestModel admits only declared MIME types for test references" do
     pdf = User.file_reference(:test, "files/fixture", "application/pdf", 17)
     default = Model.profile(%TestModel{})
-    profile = %{default | file_references: [{"test", "application/pdf"}]}
+    profile = %{default | file_references: [{"test", "APPLICATION/Pdf"}]}
     agent = ExAgent.new(model: %TestModel{label: "read", profile: profile})
 
     assert {:ok, %{output: "read", request_count: 1}} =

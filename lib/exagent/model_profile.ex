@@ -13,7 +13,8 @@ defmodule ExAgent.ModelProfile do
     attachment against its supported MIME types and limits.
   - `file_references` — pairs of provider and MIME strings accepted for user
     file references. Use the model's `c:ExAgent.Model.system/1` as the provider
-    and lowercase MIME strings such as `"application/pdf"`. The default is empty.
+    and a MIME string such as `"application/pdf"`. `ExAgent.Model.profile/1`
+    returns MIME strings in lowercase. The default is empty.
   - `supports_image_tool_results` — inline images inside a tool response.
   - `supports_json_schema_output` — `output_mode: :native`. It does not disable
     Ecto output through a tool.

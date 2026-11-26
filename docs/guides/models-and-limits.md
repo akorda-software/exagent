@@ -415,9 +415,9 @@ continuation reads the reference from the record. The PDF stays at Gemini.
 
 Check `Model.profile(model).file_references` when selecting attachments.
 Custom adapters declare accepted pairs as `file_references: [{"google",
-"application/pdf"}]` in their `ModelProfile`, using their own `system/1` and
-lowercase MIME strings. The default is an empty list. Fallback exposes the
-intersection of its leaves.
+"application/pdf"}]` in their `ModelProfile`, using their own `system/1`.
+`Model.profile/1` lowercases the MIME strings. The default is an empty list.
+Fallback exposes the intersection of its leaves.
 
 Admission checks the effective request and its history before writing a
 model intent. A leaf with a different owning provider returns
@@ -1155,12 +1155,13 @@ intent. An unacknowledged acquire returns `:rate_limiter_unavailable`, or
 `:deadline_exceeded` if the attempt's deadline elapsed. Only acknowledged
 attempts reach the provider. Resume follows the usual C7 recovery rules.
 
-A confirmed missing quota table or column returns
+A confirmed quota schema problem returns
 `{:rate_limiter_migration_required, 1}` in `RunError.reason` or
 `RateLimiter.reset_cooldown/3`. The adapter checks the same tables, columns
-and indexes as Doctor before granting a permit. Apply quota migration 1
-on the Repo's search path to install or repair the schema. A reset with an ambiguous
-acknowledgement still returns `:result_unconfirmed`.
+and indexes as Doctor, including the `settled` column's default and nullability.
+Apply quota migration 1 on the Repo's search path to install or repair the
+schema. Lost usage counts can hold TPM until live charges expire.
+A reset with an ambiguous acknowledgement still returns `:result_unconfirmed`.
 [Quota migration](migration.md#share-provider-quotas-in-postgresql) ·
 [Installation diagnostics](troubleshooting.md#inspect-an-installation)
 

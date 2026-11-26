@@ -362,6 +362,9 @@ declarations from remote July catalogues because it cannot route those calls.
 The server provides JSON responses for tools, resources and prompts. The
 client can also receive request-scoped SSE from a peer. Closing such an
 exchange releases the client transport. A lost tool result remains uncertain.
+In July, RPC requests originate with the client. An incoming request on SSE
+ends the exchange with `:unexpected_server_request`.
+[July transports](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports#messages)
 `:max_calls` and exclusive execution apply per replica. Configure distributed
 quotas and coordination in the host when they govern shared effects.
 The July endpoint denies tools marked for server-side approval. Use the
@@ -422,8 +425,9 @@ Stdio requests MCP `2025-06-18`, like default HTTP, and accepts a server that an
 `:unsupported_protocol_version`; an `initialize` result without a
 `capabilities` object or a `serverInfo` with string `name` and `version` fails
 with `:invalid_initialize`. The client answers server `ping` requests during
-initialization and throughout the session. Other server-initiated request
-methods are unsupported over stdio.
+initialization and throughout the session. Other well-formed server requests
+over stdio receive JSON-RPC `-32601` with their original ID. Notifications
+remain one-way.
 
 Each transport accepts its own options plus the common ones (`:name`,
 `:transport`, `:timeout`, `:max_pending`, `:max_frame_bytes` and
@@ -596,9 +600,10 @@ Connect to your trusted endpoint. The URL below is a placeholder:
 )
 ```
 
-HTTP defaults to `2025-06-18`. For that profile, allow two free connections
-for a server request during an SSE response. Discovery and tool calls require
-separate header and body writes.
+HTTP defaults to `2025-06-18`. When SSE carries a server request, the client
+posts a `ping` result or JSON-RPC `-32601` for other methods. Allow two free
+connections for this exchange. Discovery and tool calls require separate
+header and body writes.
 Keep Finch's default `nodelay: true` to avoid waiting for a TCP acknowledgment
 between those writes. Pools that negotiate HTTP/2 return `:http_transport_error`
 for discovery and tool calls because Finch's request body callback requires

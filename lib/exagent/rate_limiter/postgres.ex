@@ -70,8 +70,9 @@ if Code.ensure_loaded?(Ecto) do
     @doc """
     Statements for host migration `version: 1`. An unsupported version or
     direction raises `ArgumentError`. Reapply the up statements in a locked
-    host migration to restore missing columns and indexes. Surviving charges
-    are retained, and missing data can extend quota waits conservatively.
+    host migration to restore missing columns and indexes and the `settled`
+    column's `NOT NULL DEFAULT false`. Surviving charges are retained, and
+    missing data can extend quota waits conservatively.
     Down deletes all quota evidence.
     """
     @spec migration_sql(:up | :down, keyword()) :: [String.t()]
@@ -176,13 +177,33 @@ if Code.ensure_loaded?(Ecto) do
           WHERE bucket IS NULL OR until_at IS NULL;
         END IF;
 
+        IF NOT 'usage_tokens'::name = ANY(attempt_columns) THEN
+          -- A lost count can exceed its estimate. Keep TPM on hold through
+          -- the charge window when reported usage may have been lost.
+          UPDATE exagent_quota_attempts
+          SET usage_tokens = 'NaN'::numeric
+          WHERE charged_until > statement_timestamp() AND retain_until > statement_timestamp()
+            AND usage_quality IS DISTINCT FROM 'unknown'
+            AND (settled IS DISTINCT FROM false OR usage_quality IS NOT NULL
+              OR NOT 'settled'::name = ANY(attempt_columns));
+        END IF;
+
+        IF EXISTS (
+          SELECT 1 FROM pg_catalog.pg_attribute
+          WHERE attrelid = attempts AND attname = 'settled' AND NOT attnotnull
+        ) THEN
+          UPDATE exagent_quota_attempts SET settled = false WHERE settled IS NULL;
+        END IF;
+
         ALTER TABLE exagent_quota_attempts
           ALTER COLUMN bucket SET NOT NULL,
           ALTER COLUMN id SET NOT NULL,
           ALTER COLUMN expires_at SET NOT NULL,
           ALTER COLUMN charged_until SET NOT NULL,
           ALTER COLUMN retain_until SET NOT NULL,
-          ALTER COLUMN estimated_tokens SET NOT NULL;
+          ALTER COLUMN estimated_tokens SET NOT NULL,
+          ALTER COLUMN settled SET DEFAULT false,
+          ALTER COLUMN settled SET NOT NULL;
 
         ALTER TABLE exagent_quota_cooldowns
           ALTER COLUMN bucket SET NOT NULL,
@@ -235,6 +256,11 @@ if Code.ensure_loaded?(Ecto) do
       WHERE pg_catalog.cardinality(columns) <> (
         SELECT count(*) FROM pg_catalog.pg_attribute
         WHERE attrelid = relation AND attname = ANY(columns) AND attnum > 0 AND NOT attisdropped
+          AND (attname <> 'settled' OR (attnotnull AND EXISTS (
+            SELECT 1 FROM pg_catalog.pg_attrdef
+            WHERE adrelid = attrelid AND adnum = attnum
+              AND pg_catalog.pg_get_expr(adbin, adrelid) = 'false'
+          )))
       )
       UNION ALL
       SELECT 1 FROM quota_schema WHERE NOT EXISTS (

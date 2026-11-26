@@ -388,6 +388,130 @@ defmodule ExAgent.RateLimiterSharedTest do
     assert :ok = Postgres.acquire(quota, request, 1_000)
   end
 
+  for columns <- [~w(usage_tokens), ~w(usage_tokens usage_quality), ~w(usage_tokens settled)] do
+    @lost_columns columns
+    @tag :postgres
+    test "repair after losing #{Enum.join(columns, " and ")} keeps a live reported TPM charge" do
+      start_private_quota_repo()
+      up = Postgres.migration_sql(:up, version: 1)
+      for sql <- up, do: ReplicaRepo.query!(sql)
+      quota = Postgres.new(ReplicaRepo, scope: "lost-usage")
+
+      reported = request(%{tpm: 500}, 10)
+      unknown = %{request(reported.limits, 10) | key: "known-unknown"}
+      unused = %{request(reported.limits, 10) | key: "known-unused"}
+      pending = %{request(reported.limits, 10) | key: "pending"}
+      next = request(reported.limits, 10)
+
+      for attempt <- [reported, unknown, unused, pending] do
+        assert :ok = Postgres.acquire(quota, attempt, @budget)
+      end
+
+      assert :ok =
+               Postgres.settle(
+                 quota,
+                 reported.key,
+                 reported.id,
+                 {:attempted, {:reported, 1_000}, nil},
+                 @budget
+               )
+
+      assert :ok =
+               Postgres.settle(
+                 quota,
+                 unknown.key,
+                 unknown.id,
+                 {:attempted, :unknown, nil},
+                 @budget
+               )
+
+      assert :ok = Postgres.settle(quota, unused.key, unused.id, :unused, @budget)
+      assert {:deny, _} = Postgres.acquire(quota, next, @budget)
+
+      for column <- @lost_columns do
+        ReplicaRepo.query!("ALTER TABLE exagent_quota_attempts DROP COLUMN #{column}")
+      end
+
+      assert {:error, @migration_required} = Postgres.acquire(quota, next, @budget)
+      for _ <- 1..2, sql <- up, do: ReplicaRepo.query!(sql)
+      assert {:deny, wait} = Postgres.acquire(quota, next, @budget)
+      assert wait in 1..60_000
+      assert :ok = Postgres.acquire(quota, request(%{rpm: 10}), @budget)
+
+      unknown_usage = if "usage_quality" in @lost_columns, do: "NaN", else: nil
+      pending_usage = if "settled" in @lost_columns, do: "NaN", else: nil
+
+      for {attempt, usage} <- [
+            {reported, "NaN"},
+            {unknown, unknown_usage},
+            {unused, nil},
+            {pending, pending_usage}
+          ] do
+        assert [[^usage]] =
+                 ReplicaRepo.query!(
+                   "SELECT usage_tokens::text FROM exagent_quota_attempts WHERE id = $1",
+                   [attempt.id]
+                 ).rows
+      end
+
+      ReplicaRepo.query!(
+        "UPDATE exagent_quota_attempts SET charged_until = statement_timestamp() WHERE id = $1",
+        [reported.id]
+      )
+
+      assert :ok = Postgres.acquire(quota, next, @budget)
+    end
+  end
+
+  @tag :postgres
+  test "admission, reset and Doctor detect a missing settled default and repair holds live permits" do
+    start_private_quota_repo()
+    up = Postgres.migration_sql(:up, version: 1)
+    for sql <- up, do: ReplicaRepo.query!(sql)
+    quota = Postgres.new(ReplicaRepo, scope: "settled-default")
+    first = request(%{concurrency: 1})
+    second = request(first.limits)
+    third = request(first.limits)
+
+    for drift <- [
+          "ALTER COLUMN settled DROP DEFAULT",
+          "ALTER COLUMN settled SET DEFAULT true",
+          "ALTER COLUMN settled DROP NOT NULL"
+        ] do
+      ReplicaRepo.query!("ALTER TABLE exagent_quota_attempts " <> drift)
+
+      assert %{status: :missing, details: %{reason: :rate_limiter_migration_required, version: 1}} =
+               quota_check()
+
+      assert {:error, @migration_required} = Postgres.acquire(quota, first, @budget)
+      assert {:error, @migration_required} = Postgres.reset_cooldown(quota, first.key, @budget)
+      for sql <- up, do: ReplicaRepo.query!(sql)
+    end
+
+    assert :ok = Postgres.acquire(quota, first, @budget)
+
+    ReplicaRepo.query!("""
+    ALTER TABLE exagent_quota_attempts
+      ALTER COLUMN settled DROP NOT NULL, ALTER COLUMN settled DROP DEFAULT
+    """)
+
+    ReplicaRepo.query!("UPDATE exagent_quota_attempts SET settled = NULL WHERE id = $1", [
+      first.id
+    ])
+
+    for attempt <- [second, third] do
+      assert {:error, @migration_required} = Postgres.acquire(quota, attempt, @budget)
+    end
+
+    for _ <- 1..2, sql <- up, do: ReplicaRepo.query!(sql)
+    assert %{status: :ok} = quota_check()
+    assert :ok = Postgres.reset_cooldown(quota, first.key, @budget)
+    assert {:deny, _} = Postgres.acquire(quota, second, @budget)
+    assert :ok = Postgres.settle(quota, first.key, first.id, :unused, @budget)
+    assert :ok = Postgres.acquire(quota, second, @budget)
+    assert {:deny, _} = Postgres.acquire(quota, third, @budget)
+  end
+
   @tag :postgres
   test "repair preserves unknown estimates and unattributed charges conservatively" do
     start_private_quota_repo()

@@ -11,6 +11,7 @@ defmodule ExAgent.MCP.Protocol do
           | {:error_response, id :: term(),
              error :: map() | :invalid_jsonrpc | :duplicate_json_key}
           | {:ping, integer() | String.t()}
+          | {:unsupported_request, integer() | String.t()}
           | {:notification, method :: String.t(), params :: map()}
           | :ignore
 
@@ -90,9 +91,14 @@ defmodule ExAgent.MCP.Protocol do
   end
 
   @doc false
-  def encode_ping_response(id) do
-    [Jason.encode_to_iodata!(%{"jsonrpc" => "2.0", "id" => id, "result" => %{}}), "\n"]
-  end
+  def server_request_response(:ping, id), do: %{"jsonrpc" => "2.0", "id" => id, "result" => %{}}
+
+  def server_request_response(:unsupported_request, id),
+    do: %{
+      "jsonrpc" => "2.0",
+      "id" => id,
+      "error" => %{"code" => -32601, "message" => "Method not found"}
+    }
 
   @doc """
   Decode one complete JSON-RPC line.
@@ -102,6 +108,7 @@ defmodule ExAgent.MCP.Protocol do
     * a response with a malformed `error` or both members → `{:error_response, id, :invalid_jsonrpc}`
     * duplicate JSON keys in a response with a single valid ID → `{:error_response, id, :duplicate_json_key}`
     * a server ping request → `{:ping, id}`
+    * another well-formed server request → `{:unsupported_request, id}`
     * a JSON-RPC 2.0 notification with a string method and no `id` →
       `{:notification, method, params}`, with an object for `params` (default `%{}`)
     * a message with `method` and either response member → `:ignore`
@@ -125,17 +132,17 @@ defmodule ExAgent.MCP.Protocol do
 
   defp decode_message(message) do
     case message do
-      %{"method" => "ping", "id" => id} ->
-        if message["jsonrpc"] == "2.0" and
-             (is_integer(id) or (is_binary(id) and String.valid?(id))) and
-             is_map(Map.get(message, "params", %{})) and
-             not Map.has_key?(message, "result") and not Map.has_key?(message, "error"),
-           do: {:ping, id},
-           else: :ignore
-
       %{"method" => _} = message
       when is_map_key(message, "result") or is_map_key(message, "error") ->
         :ignore
+
+      %{"jsonrpc" => "2.0", "method" => method, "id" => id} when is_binary(method) ->
+        if (is_integer(id) or (is_binary(id) and String.valid?(id))) and
+             is_map(Map.get(message, "params", %{})) and String.valid?(method) do
+          if method == "ping", do: {:ping, id}, else: {:unsupported_request, id}
+        else
+          :ignore
+        end
 
       %{"id" => id, "result" => _, "error" => _} when id != nil ->
         {:error_response, id, :invalid_jsonrpc}

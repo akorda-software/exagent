@@ -74,9 +74,13 @@ defmodule ExAgent.MCP.ProtocolTest do
         message = %{"jsonrpc" => "2.0", "method" => method}
         assert {:notification, ^method, %{}} = Protocol.decode(Jason.encode!(message))
 
+        assert {:unsupported_request, 3} =
+                 Protocol.decode(Jason.encode!(Map.merge(message, %{"id" => 3, "params" => %{}})))
+
         for invalid <- [
               %{"id" => nil},
-              %{"id" => 3, "params" => %{}},
+              %{"id" => 1.0},
+              %{"id" => 3, "params" => nil},
               %{"params" => nil},
               %{"params" => [1]},
               %{"params" => true},

@@ -65,15 +65,10 @@ defmodule ExAgent.MCP.StreamableHTTP.Message do
         {:error, :invalid_jsonrpc}
 
       message["method"] == "ping" ->
-        {:control, %{"jsonrpc" => "2.0", "id" => message["id"], "result" => %{}}}
+        {:control, Protocol.server_request_response(:ping, message["id"])}
 
       true ->
-        {:control,
-         %{
-           "jsonrpc" => "2.0",
-           "id" => message["id"],
-           "error" => %{"code" => -32601, "message" => "Method not found"}
-         }}
+        {:control, Protocol.server_request_response(:unsupported_request, message["id"])}
     end
   end
 
