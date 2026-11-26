@@ -1242,6 +1242,9 @@ continuation row are reasons of their own.
 | `:length`, `:content_filter`, `:cancelled`, `:error`, `:incomplete`, `:unknown`, `nil` | Fail with `{:incomplete_response, finish}`. |
 | Unrecognized finish | Fail with `{:incomplete_response, :unknown}`. |
 
+The response parts drive dispatch once the finish is accepted. A tool call
+can arrive with `:stop`. A text reply can arrive with `:tool_calls`.
+
 Incomplete replies are diagnostic only. They bypass response and recovery hooks,
 tool execution and history writes. Read the reply in `partial.pending_response`
 and qualified usage in `partial.usage`. An earlier stream report contributes

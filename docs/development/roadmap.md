@@ -20,6 +20,12 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   el fin de la rama drenada. Los Repos de prueba heredan la conexión
   configurada. Evidencia en `eval_test.exs`, `server_admission_test.exs`,
   las dos suites de Flow, PostgreSQL privado y `gen-live`.
+- **Quinto ensayo de adopción (ola 15).** Las guías siguen `call_ref` y
+  el recibo de admisión. Eval une el span con el terminal de Server.
+  Los ejemplos comprueban las unidades de Jobs, los montajes y el arranque
+  de Docker, el sobre MCP, los terminales de TestModel y el resumen de CI.
+  Evidencia en la sonda de documentación y en tests con PostgreSQL privado,
+  Docker local y el cliente MCP. Se mantienen los contratos de Jobs y Sandbox.
 
 - **Identidad de invocación (ola 14, punto 1).** `call_ref` liga run,
   petición al modelo y llamada. Los eventos, el dashboard y la

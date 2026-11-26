@@ -365,19 +365,37 @@ a distinct ID for each submission you need to track separately.
 
 ### Recover a turn admission after losing the reply
 
-Mint one key per logical turn and save it with the input before sending. The key
-is a pair of an immutable UTC expiry in milliseconds and a client ID of 1–512
-UTF-8 bytes. `Server.new_admission_key/1` supplies a random ID and defaults to
-15 minutes. Every retry must reuse **both** values.
+Mint one key and one request ID per logical turn. Save both with the input
+before sending. The key pairs an immutable UTC expiry in milliseconds with
+a client ID of 1–512 UTF-8 bytes. `Server.new_admission_key/1` supplies a random
+client ID and defaults to 15 minutes. Use an application-generated
+`request_id`, for example a UUID.
 
 ```elixir
-key = ExAgent.Server.new_admission_key(60_000)
-submit = fn pid ->
-  ExAgent.Server.send_message(pid, "Summarize the incident", queue: false, idempotency_key: key)
+turn = %{
+  key: ExAgent.Server.new_admission_key(60_000),
+  request_id: request_id,
+  input: "Summarize the incident"
+}
+```
+
+Use the saved turn for the first submission and every retry.
+
+```elixir
+alias ExAgent.{Conversations, Server}
+
+submit = fn server ->
+  Server.send_message(server, turn.input,
+    queue: false, idempotency_key: turn.key, request_id: turn.request_id)
 end
-{:ok, receipt} = ExAgent.Conversations.call(manager, conversation, submit)
-{:ok, ^receipt} = ExAgent.Conversations.call(manager, conversation, submit)
-{:ok, ^receipt} = ExAgent.Conversations.call(manager, conversation, &ExAgent.Server.receipt(&1, key))
+
+case Conversations.call(manager, conversation, submit) do
+  {:error, {:delivery_unconfirmed, _attempt_id}} ->
+    Conversations.call(manager, conversation, &Server.receipt(&1, turn.key))
+
+  reply ->
+    reply
+end
 ```
 
 `send_message/3` and `steer/3` always acknowledge admission with
@@ -390,16 +408,18 @@ run options in key order. Timeout, tracing, observability, request ID and the
 admission key are excluded. Rebuilding a closure or using a new pid in `:deps`
 can change the fingerprint. `chat/3` waits for the run outcome.
 
-On `{:error, {:delivery_unconfirmed, request_id}}`, check the original key or
-correlate the request's events. A Store admission can lose its acknowledgement
-even when the Server replies. Loss of a synchronous `chat/3` result returns
-`{:error, :result_unconfirmed}`.
+On `{:error, {:delivery_unconfirmed, request_id}}`, look up the original key.
+Use the receipt's `request_id` and `run_id` to follow the admitted turn. A retry
+that omits `request_id` can report a fresh ID in this error. A Store admission
+can lose its acknowledgement even when the Server replies. Loss of a
+synchronous `chat/3` result returns `{:error, :result_unconfirmed}`.
 
 Within the same namespace and agent ID, a changed fingerprint returns
 `{:error, :idempotency_conflict}`. A fresh key with no admission returns
 `{:error, :not_found}` from `receipt/2`. A lookup and a still-pending submission
-can race. Resubmit only with the original key and input. Once the expiry
-passes, even a first submission returns `{:error, :idempotency_expired}`.
+can race. Resubmit with the original key, request ID, input and run options.
+Once the expiry passes, even a first submission returns
+`{:error, :idempotency_expired}`.
 Reconcile with the application's evidence before issuing a new key.
 `:max_admission_receipts` bounds entries per conversation (default 256, range
 1–256). Size this window for recent chat keys plus the Jobs notice keys that
@@ -813,22 +833,22 @@ resources when enumeration halts.
 
 ### Track a delegation in the stream
 
-For a tool that calls one child, use the root tool call ID to track the
-delegation and the tool return's `status` to close it. This reducer consumes
-the events from the [Plan example](coordination.md#delegate-an-attachment-and-track-it-in-plan).
+Use `call_ref` to track the root tool invocation and the tool return's
+`status` to close it. The same reference is present on start and finish.
+A provider can reuse its own call ID across model requests. This reducer
+consumes the events from the [Plan example](coordination.md#delegate-an-attachment-and-track-it-in-plan).
 
 ```elixir
 Enum.reduce(events, %{}, fn
-  {:tool_call_started, %{call: %{tool_name: "inspect_chart", tool_call_id: id}}}, calls ->
-    Map.put(calls, id, :running)
+  {:tool_call_started, %{call_ref: ref, call: %{tool_name: "inspect_chart"}}}, calls ->
+    Map.put(calls, ref, :running)
 
-  {:tool_call_finished, %{return: %{tool_name: "inspect_chart", tool_call_id: id,
-      status: status}}}, calls ->
-    Map.put(calls, id, status)
+  {:tool_call_finished, %{call_ref: ref, return: %{tool_name: "inspect_chart"} = result}}, calls ->
+    Map.put(calls, ref, result.status)
 
   {:error, _}, calls ->
     Map.new(calls, fn
-      {id, :running} -> {id, :interrupted}
+      {ref, :running} -> {ref, :interrupted}
       closed -> closed
     end)
 

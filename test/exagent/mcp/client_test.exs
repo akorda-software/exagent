@@ -2,6 +2,7 @@ defmodule ExAgent.MCP.ClientTest do
   use ExUnit.Case, async: true
 
   alias ExAgent.MCP.Client
+  alias ExAgent.Test.DocumentationSnippet
   alias ExAgent.Tool
   alias ExAgent.Test.TestingAuditCore
 
@@ -1392,16 +1393,25 @@ defmodule ExAgent.MCP.ClientTest do
       success = %{"content" => text, "structuredContent" => %{"count" => 2}}
       notice = ExAgent.Tool.Result.schema_error()
 
+      snippet =
+        DocumentationSnippet.block("docs/guides/mcp.md", "## Connect a stdio server", 1, "json")
+
+      assert %{"jsonrpc" => "2.0", "id" => 7, "result" => documented} =
+               Jason.decode!(snippet.code)
+
       generated = Task.async(fn -> tool.call.(%{}) end)
       assert_receive {:outbound, ^client, ^ref, %{"id" => id, "method" => "tools/call"}}, 1_000
       send_resp(ref, client, id, success)
       assert {:ok, %{"count" => 2}} = Task.await(generated)
 
       for {result, expected} <- [
+            {documented, {:ok, %{"count" => 2}}},
+            {Map.delete(documented, "content"),
+             {:error, {:result_unconfirmed, :invalid_tool_result}}},
             {success, {:ok, %{"count" => 2}}},
             {%{"content" => text}, {:tool_error, notice}},
             {%{success | "structuredContent" => [2]}, {:tool_error, notice}},
-            {%{success | "structuredContent" => %{"count" => "private value"}},
+            {%{documented | "structuredContent" => %{"count" => "private value"}},
              {:tool_error, notice}},
             {Map.put(success, "isError", true), {:tool_error, hd(text)["text"]}},
             {%{success | "content" => nil}, {:error, {:result_unconfirmed, :invalid_tool_result}}}

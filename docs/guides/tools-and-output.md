@@ -237,6 +237,34 @@ merged stdout and stderr. The local adapter defaults retain up to 64
 completed operations for ten minutes. The host can retire a completed
 operation with `ExAgent.Sandbox.destroy/2`.
 
+### Check a Docker mount
+
+The Docker guest runs as UID/GID 65534. It needs read permission on the file
+and search permission on directories it traverses inside a directory mount.
+Check the permissions as seen by the guest, including any UID/GID mapping.
+For a disposable fixture, a file mode of `0644` allows the guest to read it.
+For private inputs, grant read access to the guest's effective identity.
+
+The host can test the mount with a fixed program. This example opens the
+mounted file without printing its contents. Use `Sandbox.read/2` with the
+same operation ID to retrieve the bounded diagnostic. A `PermissionError`
+in the text identifies an access failure inside the guest.
+
+```elixir
+alias ExAgent.Sandbox
+
+id = Sandbox.new_id()
+program = """
+with open('/inputs/dataset', 'rb') as source:
+    source.read(1)
+"""
+
+with {:ok, %{"status" => "exited", "exit_code" => code}} <- Sandbox.execute(sandbox, id, program),
+     {:ok, %{"text" => text}} <- Sandbox.read(sandbox, id) do
+  {code, text}
+end
+```
+
 ### Run longer programs with Jobs
 
 Pass `jobs: project_jobs` to `Sandbox.tools/2` to add `sandbox_start`.
@@ -323,6 +351,35 @@ or VM dies, operators can inspect residual containers by the
 `exagent-sandbox-*` temporary directories. Tool identity and default trace
 exports carry no program, transcript, image or mount path. Authorize access
 to history, approval data and any explicitly exported content separately.
+
+### Diagnose Docker startup
+
+`Sandbox.Docker.start_link/1` returns `{:error, :docker_unavailable}`
+when its startup checks fail. Run these checks as the application user.
+Set `EXAGENT_SANDBOX_SOCKET` and `EXAGENT_SANDBOX_IMAGE` to the values
+configured for your adapter.
+
+```bash
+set -eu
+socket=${EXAGENT_SANDBOX_SOCKET:-/var/run/docker.sock}
+image=${EXAGENT_SANDBOX_IMAGE:-python:3.13-alpine}
+
+for executable in docker bash head timeout; do
+  command -v "$executable"
+done
+test -S "$socket"
+timeout 5s docker --host "unix://$socket" info \
+  --format '{{.OSType}} {{.CPUCfsQuota}} {{.MemoryLimit}} {{.SwapLimit}} {{.PidsLimit}}'
+timeout 5s docker --host "unix://$socket" image inspect \
+  --format '{{.Id}} {{json (index .Config "Volumes")}}' "$image"
+```
+
+If the socket check fails, verify the configured path and the daemon.
+If `docker info` fails, check that the application user can connect there.
+Its expected output is `linux true true true true` for the required CPU,
+memory, swap and PID controllers. If image inspection fails, check that
+the image is installed on that daemon. A suitable image has a `sha256:` ID,
+no declared volumes (`null` or `{}`) and `/usr/local/bin/python3`.
 
 ## Decide what a failure means
 

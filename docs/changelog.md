@@ -1053,6 +1053,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   `grading` in every result row and `warnings` at the top level: regenerate
   reports saved by 3.0 pre-releases.
 
+### Adoption guides
+
+- Track tool invocations by `call_ref` and recover turn identity from the
+  admission receipt. Correlate confirmed Server evaluations with the run span.
+  The guides exercise explicit model finishes, Job wait arguments, Docker
+  mounts and startup, structured MCP replies, and restoring Eval aggregates.
+
 ## [2.3.0]
 
 Feature release, 2026-11-17. Additive: no published signature, default or

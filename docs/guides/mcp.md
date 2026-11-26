@@ -402,6 +402,27 @@ and sessionful HTTP, call `Client.tools/1` before using `Client.call_tool/3`
 with the learned schemas. The July HTTP profile reads the catalogue for
 direct calls. A discovered callback keeps the schema from its own discovery.
 
+For MCP `2025-06-18` over stdio, a structured-only reply still includes a
+`content` array. Here the tool's `outputSchema` requires an integer
+`count`. Send the reply on one line with the ID from `tools/call`.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "result": {
+    "content": [],
+    "structuredContent": {"count": 2}
+  }
+}
+```
+
+After discovery, this returns `{:ok, %{"count" => 2}}`. Without
+`content`, the reply is incomplete. The direct call returns
+`{:error, {:result_unconfirmed, :invalid_tool_result}}`. Reconcile the
+remote outcome before repeating an effect.
+[Reconcile a persisted effect](durability-and-approvals.md#reconcile-an-effect)
+
 With a declared schema, a complete success with missing, non-object or
 invalid structured data produces a confirmed `{:tool_error, notice}`.
 The fixed notice omits the payload and validation errors. A valid remote

@@ -4,12 +4,13 @@ defmodule ExAgent.SandboxDockerTest do
 
   alias ExAgent.{Sandbox, Tool}
   alias ExAgent.Sandbox.Docker
+  alias ExAgent.Test.DocumentationSnippet
 
   setup do
     image = System.get_env("EXAGENT_SANDBOX_IMAGE", "python:3.13-alpine")
     socket = System.get_env("EXAGENT_SANDBOX_SOCKET", "/var/run/docker.sock")
     backend = start_supervised!({Docker, image: image, socket: socket})
-    %{backend: backend, socket: socket}
+    %{backend: backend, image: image, socket: socket}
   end
 
   defp sandbox(backend, opts) do
@@ -32,6 +33,58 @@ defmodule ExAgent.SandboxDockerTest do
       System.cmd("docker", ["--host", "unix://" <> socket, "ps", "-a", "-q", "--filter", filter])
 
     String.split(names)
+  end
+
+  @tag :tmp_dir
+  test "the documented mount check reads diagnostics with the original operation ID", %{
+    backend: backend,
+    tmp_dir: tmp
+  } do
+    input = Path.join(tmp, "dataset.txt")
+    File.write!(input, "approved fixture")
+    sandbox = sandbox(backend, mounts: [{input, "/inputs/dataset"}])
+
+    snippet =
+      DocumentationSnippet.block("docs/guides/tools-and-output.md", "### Check a Docker mount")
+
+    File.chmod!(input, 0o600)
+    assert {{1, text}, _} = DocumentationSnippet.eval(snippet, sandbox: sandbox)
+    assert text =~ "PermissionError"
+
+    File.chmod!(input, 0o644)
+    assert {{0, ""}, _} = DocumentationSnippet.eval(snippet, sandbox: sandbox)
+  end
+
+  @tag :tmp_dir
+  test "the documented Docker startup checks distinguish an absent socket and image", %{
+    image: image,
+    socket: socket,
+    tmp_dir: tmp
+  } do
+    heading = "### Diagnose Docker startup"
+    snippet = DocumentationSnippet.block("docs/guides/tools-and-output.md", heading, 1, "bash")
+
+    check = fn socket_path, image_ref ->
+      System.cmd("bash", ["-c", snippet.code],
+        env: [{"EXAGENT_SANDBOX_SOCKET", socket_path}, {"EXAGENT_SANDBOX_IMAGE", image_ref}],
+        stderr_to_stdout: true
+      )
+    end
+
+    missing_socket = Path.join(tmp, "missing.sock")
+    missing_image = "exagent-adoption-absent:#{System.unique_integer([:positive])}"
+    controllers = "linux true true true true"
+
+    assert {ready, 0} = check.(socket, image)
+    assert ready =~ controllers
+    assert ready =~ ~r/sha256:[0-9a-f]{64} (null|\{\})/
+    assert {no_socket, 1} = check.(missing_socket, image)
+    refute no_socket =~ controllers
+    assert {no_image, status} = check.(socket, missing_image)
+    assert status != 0 and no_image =~ controllers
+
+    assert {:error, :docker_unavailable} = Docker.start_link(socket: missing_socket, image: image)
+    assert {:error, :docker_unavailable} = Docker.start_link(socket: socket, image: missing_image)
   end
 
   @tag :tmp_dir

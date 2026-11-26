@@ -1,7 +1,8 @@
 defmodule ExAgent.ServerAdmissionTest do
   use ExUnit.Case, async: true
-  alias ExAgent.{Event, Jobs, PubSub, Server, Store}
+  alias ExAgent.{Conversations, Event, Jobs, PubSub, Server, Store}
   alias ExAgent.Server.Admission
+  alias ExAgent.Test.DocumentationSnippet
 
   defmodule LostCommitAck do
     defdelegate capabilities(table), to: Store.ETS
@@ -336,6 +337,33 @@ defmodule ExAgent.ServerAdmissionTest do
     assert {:error, :unsupported_request} = GenServer.call(server, legacy_request)
 
     assert {:ok, %{status: :idle}} = Server.health(server)
+    refute_received {:effect, _}
+  end
+
+  test "the guide recovers the saved request and run IDs after a lost admission acknowledgement" do
+    manager = __MODULE__.Chats
+    opts = opts(self()) ++ [continuation: config(:ephemeral), store: {LostCommitAck, Store.ETS}]
+    conversation = {opts[:namespace], opts[:agent_id]}
+    start_supervised!({Conversations, name: manager, server: fn ^conversation -> opts end})
+
+    guide = "docs/guides/runtime-and-events.md"
+    heading = "### Recover a turn admission after losing the reply"
+    request_id = "original-request"
+
+    {turn, _} =
+      DocumentationSnippet.eval(DocumentationSnippet.block(guide, heading),
+        request_id: request_id
+      )
+
+    snippet = DocumentationSnippet.block(guide, heading, 2)
+    bindings = [manager: manager, conversation: conversation, turn: turn]
+
+    assert {{:ok, %{status: :admitted, run_id: run_id, request_id: ^request_id} = receipt}, _} =
+             DocumentationSnippet.eval(snippet, bindings)
+
+    assert is_binary(run_id)
+    assert :ok = Conversations.stop(manager, conversation)
+    assert {{:ok, ^receipt}, _} = DocumentationSnippet.eval(snippet, bindings)
     refute_received {:effect, _}
   end
 

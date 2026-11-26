@@ -433,6 +433,9 @@ pueden liberar el ID local.
 El backend recibe la cuota `:cpu_millicores`. La huella v1 de la política
 conserva la clave original en su JSON canónico. Los bindings anteriores
 validan la misma configuración y el mismo ID de efecto.
+Docker agrupa los fallos de arranque en `:docker_unavailable`. El diagnóstico
+comprueba por separado el socket, los controladores y la imagen local.
+Los montajes se leen con el UID/GID 65534 del invitado.
 [Guía de aislamiento](../guides/tools-and-output.md#run-code-in-an-isolated-sandbox)
 
 **Responsabilidad.** Definir las herramientas que el modelo puede invocar (esquema JSON, validación
@@ -992,6 +995,8 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   - Al desencolar se revalidan entrada e historia: un fallo produce un terminal `:run_failed` sin request al modelo.
   - `idempotency_key: {caducidad_utc_ms, id_cliente}` conserva la admisión
     asíncrona para `Server.receipt/2` y los reintentos de la misma entrada y modo.
+    El host guarda el `request_id` con la clave y la entrada. Tras un acuse
+    perdido correlaciona el turno con los IDs del recibo.
     C7 reclama el recibo en el Store del ámbito. Solo el ganador del alta
     puede encolar o iniciar el run. Los eventos de cola y cancelación
     incluyen el ID reservado en `run_id` y `root_run_id`.
@@ -1767,6 +1772,8 @@ El resultado confirmado alimenta
 `[:exagent, :eval, :online, :result]` y el LogRecord OTLP
 `gen_ai.evaluation.result`. Ambos usan una versión de proyección de ExAgent.
 La correlación conserva solo IDs del span.
+El consumidor de Server captura el contexto en el stop del run. Lo une al
+terminal confirmado por `run_id` antes de ofrecer la evaluación.
 La fila del job confirma una sola reserva de exportación por ID estable.
 La cola que la obtiene emite ambas señales y confirma el despacho local.
 El callback OTLP confirma su transporte con `:ok`. El evento `:delivery`
@@ -2094,6 +2101,20 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Impacto y migración.** Cambia la sincronización de la suite offline.
 - **Evidencia.** Las pruebas exigen un éxito, un conflicto CAS y una sola
   serie de callbacks. En drenaje comprueban el terminal y el cierre de A.
+
+### 2026-11-26 — Guías del quinto ensayo de adopción
+
+- **Problema.** El ensayo encontró nueve fricciones en las recetas de
+  correlación, Jobs, Sandbox, MCP, terminales de modelos y Eval.
+- **Decisión.** Documentar `seconds` como argumento entero de `wait_job`.
+  `max_wait_seconds` fija el máximo. `Durable.wait/3` toma milisegundos.
+  Para Docker, comprobar socket, controladores e imagen por separado.
+- **Alternativas.** Un alias en `wait_job` duplicaría el esquema de consulta.
+  Un código de salida de Docker tampoco distingue de forma fiable una imagen
+  ausente de un fallo de inspección.
+- **Impacto y migración.** Las guías usan los contratos existentes.
+- **Evidencia.** Los tests ejecutan los bloques publicados. La sonda usa un
+  span nativo. Las pruebas de adaptador usan PostgreSQL privado y Docker local.
 
 ### 2026-11-25 — Sincronización de las pruebas de drenaje de Flow
 

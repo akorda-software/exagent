@@ -7,6 +7,7 @@ defmodule ExAgent.EvalFixtureTest do
   alias ExAgent.Eval.{Case, Report}
   alias ExAgent.Message.{Part, Request}
   alias ExAgent.Models.Test
+  alias ExAgent.Test.DocumentationSnippet
 
   @tag :tmp_dir
   test "cassette readers use the current run's reference and preserve the page and grep results",
@@ -389,10 +390,27 @@ defmodule ExAgent.EvalFixtureTest do
       assert {:ok, baseline} = Report.from_map(saved)
       assert baseline.summary.pass_rate == 0.0
 
-      replay_json = Jason.decode!(run.(~w(--baseline baseline.json --format json)))
+      replay_bytes = run.(~w(--baseline baseline.json --format json))
+      replay_json = Jason.decode!(replay_bytes)
       assert [replay] = replay_json["results"]
       refute Map.has_key?(replay, "output_preview")
       assert [%{"reason" => nil}] = replay["scores"]
+
+      snippet =
+        DocumentationSnippet.block(
+          "docs/guides/testing.md",
+          "## Replay an evaluation suite in CI",
+          2
+        )
+
+      File.write!("replay.json", replay_bytes)
+
+      for {path, report} <- [{"baseline.json", saved}, {"replay.json", replay_json}] do
+        refute Map.has_key?(report, "summary")
+
+        assert {summary, _} = DocumentationSnippet.eval(snippet, report_path: path)
+        assert summary == %{runs: 1, pass_rate: 0.0}
+      end
 
       opted_in = run.(record ++ ~w(--include-content --format json --save detailed.json))
       assert opted_in =~ "PRIVATE EXCERPT"

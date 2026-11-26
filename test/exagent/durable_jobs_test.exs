@@ -17,6 +17,7 @@ defmodule ExAgent.DurableJobsTest do
 
   alias ExAgent.Message.Part.ToolCall
   alias ExAgent.Message.Usage
+  alias ExAgent.Test.DocumentationSnippet
   @prefix "exagent_oban_test"
   @oban __MODULE__.Oban
   @ref %{"id" => "extract", "version" => "1"}
@@ -479,6 +480,17 @@ defmodule ExAgent.DurableJobsTest do
       assert %{success: 1} = drain()
       assert {:ok, %{status: :succeeded, result: text}} = Durable.status(c.h, id)
       assert Jason.decode!(text) == %{"status" => "succeeded", "content" => "confirmed"}
+
+      snippet =
+        DocumentationSnippet.block(
+          "docs/guides/recipes/continuation-jobs.md",
+          "## Durable background agents and tools with Oban",
+          2
+        )
+
+      assert {{:ok, %{output: "Tool result: confirmed"}}, _} =
+               DocumentationSnippet.eval(snippet, jobs: c.h, id: id)
+
       assert_received :effect
       {:ok, ^id} = Durable.wake(c.h, id)
       drain()

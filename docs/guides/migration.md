@@ -16,17 +16,20 @@ formats, keep those records on a compatible reader.
 
 ### Emit explicit model finishes
 
-Use `finish_reason: :stop` for a finished answer and `:tool_calls` for a
-finished tool batch when returning a new `Message.Response` from
-`ExAgent.Model.request/4` or `request_stream/4`. Supply the same evidence to
-`Continuation.reconcile_model/5`. A capability returning `{:skip, response}`
-or `{:recover, response}` supplies `:stop`.
+Supply `finish_reason: :stop` or `:tool_calls` when returning a complete
+`Message.Response` from `ExAgent.Model.request/4` or `request_stream/4`.
+Supply the same evidence to `Continuation.reconcile_model/5`. Both values
+admit the response. The parts determine whether to dispatch tools or return
+text, including tool calls with `:stop` and text with `:tool_calls`.
+A capability returning `{:skip, response}` or `{:recover, response}` supplies
+`:stop`.
 
 A model's `nil` or `:cancelled` finish now returns a failed run with
 `{:incomplete_response, finish}`. Read bounded diagnostics from
 `partial.pending_response` and qualified usage from `partial.usage`.
 `Models.Test` supplies complete finishes for strings and
 `{:tool_calls, calls}`. Add the finish to explicit responses in scripts.
+[Buffered and streaming example](testing.md#script-explicit-model-finishes)
 
 Re-record cassettes that lack finish evidence. A replay supplies a new reply.
 Old snapshots and confirmed C7 history still load with `nil` finishes.
@@ -70,15 +73,20 @@ Use `Server.chat/3` to await the result. For a recoverable idle-only admission,
 replace candidate uses of `Server.chat/3` with `idempotency_key:` by
 `Server.send_message/3` with `idempotency_key:` and `queue: false`. Drop the
 `:timeout` option from that submission. This mode preserves the earlier
+
 `chat` fingerprint. Retry with the original key, prompt and run options.
 The resend is subject to `:max_input_bytes`, including request options
 and any request ID. Use `Server.receipt/2` for a key-only lookup.
 
+`chat` fingerprint. Retry with the original key, request ID, prompt and run
+options.
+
 For every `send_message/3` and `steer/3` success, match
 `{:ok, %{request_id: request_id, run_id: run_id, status: :admitted}}`.
-Persist the key alongside the input for recoverable submissions. Handle
+Persist the key and request ID with the input for recoverable submissions. Handle
 `{:error, {:delivery_unconfirmed, request_id}}` for both a lost process reply
-and indeterminate Store admission. Existing snapshots and C7 records are
+and indeterminate Store admission. Look up the original key and follow the
+receipt's IDs. Existing snapshots and C7 records are
 readable. Include the new `admission:` rows of the existing table
 in PostgreSQL backup and restore. A custom atomic Store without turn admission
 support returns `{:error, {:unsupported, :turn_admission}}`. Jobs callers can

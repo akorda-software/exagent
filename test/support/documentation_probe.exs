@@ -391,11 +391,43 @@ defmodule DocumentationProbe do
     refute Enum.any?(events, &match?({:child, _, {type, _}} when type in [:result, :error], &1))
     clean!(diagnostics)
 
-    {%{"chart-1" => :succeeded}, _, diagnostics} =
+    assert [ref] =
+             for(
+               {:tool_call_finished, %{call_ref: ref, return: %{tool_name: "inspect_chart"}}} <-
+                 events,
+               do: ref
+             )
+
+    {%{^ref => :succeeded}, _, diagnostics} =
       evaluate(block("docs/guides/runtime-and-events.md", "### Track a delegation in the stream"),
         events: events
       )
 
+    clean!(diagnostics)
+  end
+
+  test "the delegation reducer retains two invocations with the same provider ID" do
+    tool = ExAgent.Tool.new(name: "inspect_chart", takes_ctx: false, call: fn _ -> "checked" end)
+    call = %Part.ToolCall{tool_name: tool.name, tool_call_id: "provider-id", args: %{}}
+    model = %TestModel{script: [{:tool_calls, [call]}, {:tool_calls, [call]}, "done"]}
+    agent = ExAgent.new(model: model, tools: [tool])
+    events = Enum.to_list(ExAgent.run_stream(agent, "Inspect twice."))
+
+    assert ["call_v2_" <> _ = first, "call_v2_" <> _ = second] =
+             for(
+               {:tool_call_finished, %{call_ref: ref, return: %{tool_call_id: "provider-id"}}} <-
+                 events,
+               do: ref
+             )
+
+    refute first == second
+
+    {calls, _, diagnostics} =
+      evaluate(block("docs/guides/runtime-and-events.md", "### Track a delegation in the stream"),
+        events: events
+      )
+
+    assert calls == %{first => :succeeded, second => :succeeded}
     clean!(diagnostics)
   end
 
@@ -519,6 +551,18 @@ defmodule DocumentationProbe do
 
     assert [%Part.ToolReturn{status: :succeeded, content: "recorded"}] =
              returns(Keyword.fetch!(bindings, :partial))
+
+    clean!(diagnostics)
+  end
+
+  test "testing guide dispatches by response parts in buffered and streaming runs" do
+    {{buffered, streamed}, _, diagnostics} =
+      evaluate(block("docs/guides/testing.md", "## Script explicit model finishes"))
+
+    for result <- [buffered, streamed] do
+      assert %{status: :succeeded, output: "Chart checked.", request_count: 2} = result
+      assert [%Part.ToolReturn{status: :succeeded, content: "observed"}] = returns(result)
+    end
 
     clean!(diagnostics)
   end
@@ -1083,6 +1127,8 @@ defmodule DocumentationProbe do
       assert :otel_tracer.current_span_ctx() == :undefined
       assert :opentelemetry.get_tracer() == global
       clean!(diagnostics)
+
+      assert_server_evaluation_trace(tracer)
     after
       ExAgent.Observability.ReqLLM.detach()
       Supervisor.stop(supervisor)
@@ -1121,6 +1167,71 @@ defmodule DocumentationProbe do
              )
 
     IO.puts("SYNTAX ONLY #{deps.file}:#{deps.line}: list-fragment prolog; package graph gate")
+  end
+
+  defp assert_server_evaluation_trace(tracer) do
+    alias ExAgent.{Eval, Eval.Online, PubSub, Server}
+    alias ExAgent.Observability.OpenTelemetry
+
+    scope = "docs-evaluation"
+    conversation_id = "confirmed-server"
+    agent_name = "documentation-grading"
+    span_name = "invoke_agent " <> agent_name
+    prompt = "Private evaluation prompt"
+    owner = self()
+
+    agent =
+      ExAgent.new(
+        name: agent_name,
+        model: %TestModel{label: "Private evaluation output"},
+        observability: OpenTelemetry.new(tracer: tracer)
+      )
+
+    server =
+      start_supervised!(
+        {Server,
+         agent: agent, namespace: scope, agent_id: conversation_id, pubsub: :local, store: :ets}
+      )
+
+    evaluator = Eval.evaluator("finished", &(&1.result.status == :succeeded))
+
+    queue =
+      start_supervised!(
+        {Online,
+         scope: scope,
+         evaluator: evaluator,
+         version: "1",
+         sample_rate: 1.0,
+         otel: fn log ->
+           send(owner, {:trace_evaluation_log, log})
+           :ok
+         end}
+      )
+      |> Online.handle()
+
+    {{:ok, :enqueued}, _, diagnostics} =
+      evaluate(block("docs/guides/testing.md", "### Export evaluation logs", 2),
+        scope: scope,
+        conversation_id: conversation_id,
+        agent_name: agent_name,
+        pubsub: PubSub.normalize(:local),
+        queue: queue,
+        server: server,
+        prompt: prompt
+      )
+
+    assert_receive {:documentation_span,
+                    span(name: ^span_name, trace_id: trace_id, span_id: span_id)},
+                   2_000
+
+    assert_receive {:trace_evaluation_log,
+                    %{"resourceLogs" => [%{"scopeLogs" => [%{"logRecords" => [record]}]}]}},
+                   2_000
+
+    assert record["traceId"] == Base.encode16(<<trace_id::128>>, case: :lower)
+    assert record["spanId"] == Base.encode16(<<span_id::64>>, case: :lower)
+    refute Jason.encode!(record) =~ "Private evaluation"
+    clean!(diagnostics)
   end
 
   defp assert_exported!(module, name, arity, file, reference) do

@@ -104,6 +104,7 @@ stays spent after recovery. The default lease is 60 seconds.
   connection to read committed admissions. Use `status/2` for a single read.
   `Durable.tools(jobs, max_wait_seconds: 60)` exposes
   `job_status` and `wait_job` to a model scoped to the same host namespace.
+  The `wait_job` argument `"seconds"` is an integer from 1 to that cap.
   Successful jobs retain at most 64 KiB of result text in the C7 finish
   checkpoint. For standalone tools, inspect the tool status inside the result.
   A missing C7 table gives `{:error, :missing_exagent_snapshots_table}`.
@@ -141,6 +142,45 @@ stays spent after recovery. The default lease is 60 seconds.
   Status then returns `:not_found`, and a new submission of the ID returns `:expired`.
   Schedule cleanup for your retained IDs and wake jobs after operational
   failures such as exhausting Oban attempts.
+
+To script a model that waits for the length job above, use `"seconds" => 3`
+in the tool arguments. The equivalent direct wait is `Durable.wait(jobs, id, 3_000)`.
+Read the job status inside the tool return. A successful query can observe
+a job that is still queued or has failed.
+
+```elixir
+alias ExAgent.Jobs.Durable
+alias ExAgent.Message.Part.{ToolCall, ToolReturn}
+alias ExAgent.Models.Test
+
+call = %ToolCall{
+  tool_name: "wait_job", tool_call_id: "wait-1",
+  args: %{"job_id" => id, "seconds" => 3}
+}
+
+model = %Test{script: [
+  {:tool_calls, [call]},
+  fn messages, _params ->
+    case List.last(messages).parts do
+      [%ToolReturn{status: :succeeded, content: %{"status" => "succeeded", "result" => json}}] ->
+        %{"status" => "succeeded", "content" => value} = Jason.decode!(json)
+        "Tool result: #{value}"
+
+      [%ToolReturn{content: %{"status" => status}}] ->
+        "Job status: #{status}"
+
+      [%ToolReturn{content: %{"error" => reason}}] ->
+        "Job lookup failed: #{reason}"
+    end
+  end
+]}
+
+agent = ExAgent.new(model: model, tools: Durable.tools(jobs, max_wait_seconds: 60))
+ExAgent.run(agent, "Read the job result.")
+```
+
+The inner JSON shown here is a standalone tool's result. A job for a
+background agent carries its rendered output as text.
 
 For conversations managed by `Conversations`, return the address even when the
 owner has been evicted. This worker sends report jobs for an authorized

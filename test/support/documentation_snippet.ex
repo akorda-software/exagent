@@ -5,11 +5,12 @@ defmodule ExAgent.Test.DocumentationSnippet do
 
   @root Path.expand("../..", __DIR__)
 
-  def block(file, heading, ordinal \\ 1) do
+  def block(file, heading, ordinal \\ 1, language \\ "elixir") do
     source = File.read!(Path.join(@root, file))
     [prefix, following] = String.split(source, heading <> "\n")
     section = following |> String.split(~r/^\#{2,3} /m, parts: 2) |> hd()
-    matches = Regex.scan(~r/^```elixir\n(.*?)^```/ms, section, return: :index)
+    fence = Regex.compile!("^```" <> Regex.escape(language) <> "\n(.*?)^```", "ms")
+    matches = Regex.scan(fence, section, return: :index)
     [_, {offset, length}] = Enum.fetch!(matches, ordinal - 1)
     code = binary_part(section, offset, length)
     assert String.trim(code) != ""

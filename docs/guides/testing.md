@@ -54,6 +54,30 @@ agent = ExAgent.new(model: model, tools: [tool])
 # => %{status: :failed, requests: 2, effects: 1}
 ```
 
+## Script explicit model finishes
+
+Set the finish on each explicit `Message.Response`. Both `:stop` and
+`:tool_calls` admit the reply for validation. The parts determine whether
+the runtime dispatches tools or returns text. This script exercises both
+shapes in buffered and streaming runs.
+
+```elixir
+alias ExAgent.{Message, Models.Test, Tool}
+alias ExAgent.Message.Part.{Text, ToolCall}
+
+tool = Tool.new(name: "inspect_chart", takes_ctx: false, call: fn _ -> "observed" end)
+call = %ToolCall{tool_name: tool.name, tool_call_id: "inspect-1", args: %{}}
+tool_reply = Message.new_response([call], finish_reason: :stop)
+text_reply = Message.new_response([%Text{content: "Chart checked."}], finish_reason: :tool_calls)
+model = %Test{script: [tool_reply, text_reply]}
+agent = ExAgent.new(model: model, tools: [tool])
+
+{:ok, buffered} = ExAgent.run(agent, "Inspect the chart.")
+events = Enum.to_list(ExAgent.run_stream(agent, "Inspect the chart."))
+{:result, streamed} = List.last(events)
+{buffered, streamed}
+```
+
 ## Script a streaming failure
 
 Use `ExAgent.Models.Test.stream/2` for a single request in `script:`. Give it
@@ -72,10 +96,10 @@ events = Enum.to_list(ExAgent.run_stream(agent, "Start"))
 %{output: nil, usage_status: :partial, usage: %{output_tokens: nil}} = partial
 ```
 
-To finish a text reply, pass
-`{:finish, ExAgent.Message.new_response(parts, finish_reason: :stop)}`.
-Use `finish_reason: :tool_calls` for a completed tool batch.
-The response supplies the authoritative text or tool calls. For tool arguments,
+For a completed reply, pass
+`{:finish, ExAgent.Message.new_response(parts, finish_reason: :stop)}`
+or use `finish_reason: :tool_calls`. The response parts supply the
+authoritative text or tool calls. For tool arguments,
 use `{:tool_call_delta, %{index: 0, name: "lookup", fragment: "{"}}` followed
 by fragments with the same index. Request previews with `tool_call_deltas: true`.
 The stream's `tool` field gives the declared name or the fixed `"unknown_tool"` marker.
@@ -268,8 +292,16 @@ For programmatic export, use `ExAgent.Eval.Report.to_map(report)` and encode
 the map with `Jason.encode!/1`. Pass `include_content: true` to opt in to
 previews and reasons. Use `:output_preview` and `:reasons` to restrict those
 fields further.
-`ExAgent.Eval.Report.from_map/1` reads both detailed and content-free
-baselines before the application starts.
+The JSON written by `--save`, `--format json` and `to_map/1` stores per-attempt
+`results`. Load the report to reconstruct `summary`, including pass rate and
+per-evaluator aggregates. The reader accepts both detailed and content-free
+reports before the application starts.
+
+```elixir
+map = report_path |> File.read!() |> Jason.decode!()
+{:ok, report} = ExAgent.Eval.Report.from_map(map)
+Map.take(report.summary, [:runs, :pass_rate])
+```
 
 ## Measure quality with evals
 
@@ -709,8 +741,55 @@ trace_context = OpenTelemetry.capture_context()
 Start the queue with `otel: export_logs`. Capture the context inside the
 evaluated operation and pass `trace_context: trace_context` to `offer/3`
 when the consumer runs in a different process. The body includes trace and
-span IDs when available. For a provider completion ID
-the host has authorized for export, pass `:response_id`. The result contains
+span IDs when available.
+
+For a Server turn, subscribe before submitting it. Capture the context in
+the root run's successful stop handler. Join it by `run_id` to the Server's
+persistence-confirmed event. Use a short-lived consumer for a selected turn.
+Here `agent_name` is the agent's configured name, and `scope` is both the
+Server namespace and the queue scope. Configure tracing on the agent or Server.
+
+```elixir
+alias ExAgent.{Eval.Online, Event, PubSub, Server}
+alias ExAgent.Observability.OpenTelemetry
+
+topic = Event.agent_topic(conversation_id, scope)
+handler = make_ref()
+:ok = PubSub.subscribe(pubsub, topic)
+
+try do
+  :ok = :telemetry.attach(handler, [:exagent, :run, :stop], fn
+    _, _, %{agent: ^agent_name, parent_run_id: nil, status: :succeeded, run_id: id}, {pid, tag} ->
+      send(pid, {tag, id, OpenTelemetry.capture_context()})
+
+    _, _, _, _ ->
+      :ok
+  end, {self(), handler})
+
+  with {:ok, %{run_id: run_id}} <- Server.send_message(server, prompt) do
+    receive do
+      {:exagent_event, %Event{
+        type: :run_finished, namespace: ^scope, agent_id: ^conversation_id, run_id: ^run_id,
+        payload: %{persistence: %{status: :confirmed}}
+      } = terminal} ->
+        receive do
+          {^handler, ^run_id, context} ->
+            Online.offer(queue, {:server, terminal}, trace_context: context)
+        after
+          2_000 -> {:error, :trace_context_not_observed}
+        end
+    after
+      2_000 -> {:error, :confirmed_terminal_not_observed}
+    end
+  end
+after
+  :telemetry.detach(handler)
+  PubSub.unsubscribe(pubsub, topic)
+end
+```
+
+For a provider completion ID the host has authorized for export, pass
+`:response_id`. The result contains
 the evaluator and version, score or error, safe tool evidence and grading usage.
 
 Adapt the transport's reply to `:ok` when dispatch is confirmed. The queue
