@@ -19,6 +19,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- `Models.Fallback.new/1` accepts `fallback_on_quota_denial: true` for
+  confirmed local and shared limiter refusals in buffered and streamed runs.
+  All-leaf refusals before the first intent keep the shortest certified
+  retry delay for durable Jobs.
+  [Migration](guides/migration.md#route-fallback-around-quota-refusals)
+
 - `%ExAgent.Models.Test{}` accepts a `:profile` for testing model capabilities
   such as audio input. Existing templates keep their defaults. A run returning
   `:model_continuation_preflight_required` now points to `validate_resume/4`.
@@ -615,6 +621,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   Expect `usage_status: :partial` for sparse reports.
 
 ### Stateful runtime, events and workflows
+
+- Observed Fallback requests have an internal `exagent.model_request`
+  span for the logical accounting and a client `chat {model}` span per
+  dispatched leaf. The integrated ReqLLM bridge enriches each leaf's span.
+  [Migration](guides/migration.md#query-fallback-traces-by-request-or-attempt)
 
 - Stop, Server attach/detach, Jobs cancel and MCP server close accept the
   demand ACK's relative `timeout:`. The 5,000 ms default includes owner

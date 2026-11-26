@@ -88,6 +88,16 @@ To observe background settlement retries, subscribe to
 `settle/5` idempotent for repeated reports with the same attempt ID.
 [Configuration](models-and-limits.md#share-a-provider-quota-across-replicas)
 
+### Route Fallback around quota refusals
+
+Set `fallback_on_quota_denial: true` when building a Fallback group to
+continue after a confirmed local or shared refusal. The default stops on the
+first refusal. An initial refusal from every compatible leaf reports the
+shortest certified delay in the existing `{:rate_limited, key, wait}` tuple.
+The key can identify a backup. Eligible durable Jobs defer using that
+delay. Use the existing continuation definitions and database schema.
+[Fallback quota configuration](models-and-limits.md#fall-back-after-a-confirmed-quota-refusal)
+
 ### Emit explicit model finishes
 
 Supply `finish_reason: :stop` or `:tool_calls` when returning a complete
@@ -1396,6 +1406,16 @@ Rewrite dashboards and trace queries on the span and attribute names. A
 redactor now matches a field and returns the same kind of data, for example
 `fn :tool_result, _value -> {:ok, "[withheld]"}; _field, data -> {:ok, data} end`
 or `:drop`; see [Observability](observability.md#3-privacy-before-export).
+
+### Query Fallback traces by request or attempt
+
+For logical request counts and totals, query `exagent.model_request` and its
+`exagent.usage.*` and `exagent.cost.*` attributes. Group the child
+`chat {model}` spans by parent or `exagent.model_request_id` for provider
+attempts. Their GenAI attributes describe each leaf. Expect multiple client
+spans after a retry and zero for a fixture replay. Non-Fallback requests
+keep the existing `chat {model}` span.
+[Fallback span hierarchy](observability.md#fallback-requests-and-provider-attempts)
 
 ### Link paused and resumed traces
 

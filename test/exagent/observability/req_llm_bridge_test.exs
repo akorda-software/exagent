@@ -172,6 +172,51 @@ defmodule ExAgent.Observability.ReqLLMBridgeTest do
 
   for surface <- [:sync, :stream] do
     @surface surface
+    test "#{surface}: the bridge joins each dispatched Fallback leaf exactly once" do
+      assert :ok == Integration.attach()
+      {primary_url, primary_peer} = peer(@surface, rejected: true)
+      {backup_url, backup_peer} = peer(@surface)
+      primary = model(primary_url, id: "primary-fixture")
+      backup = model(backup_url, id: "backup-fixture")
+
+      group = ExAgent.Models.Fallback.new(models: [primary, backup], max_retries: 0)
+      agent = ExAgent.new(model: group, observability: OpenTelemetry.new())
+
+      assert {:ok, %{output: "TRACE_OK", request_count: 1, usage: usage}} =
+               ExAgent.run(agent, "PRIVATE_BRIDGE_PROMPT", stream_text: @surface == :stream)
+
+      assert usage.output_tokens == 2
+      assert_receive {:fixture_request, %{"model" => "primary-fixture"}}
+      assert_receive {:fixture_request, %{"model" => "backup-fixture"}}
+      assert :ok == Task.await(primary_peer, 5_000)
+      assert :ok == Task.await(backup_peer, 5_000)
+
+      spans = collect(4)
+      [run] = Enum.filter(spans, &(&1.attrs["exagent.operation"] == "run"))
+      [logical] = Enum.filter(spans, &(&1.attrs["exagent.operation"] == "model_request"))
+      first = Enum.find(spans, &(&1.attrs["gen_ai.request.model"] == "primary-fixture"))
+      second = Enum.find(spans, &(&1.attrs["gen_ai.request.model"] == "backup-fixture"))
+
+      assert logical.parent == run.id
+      assert first.parent == logical.id and second.parent == logical.id
+      assert first.trace == run.trace and second.trace == run.trace
+      assert first.attrs["error.status"] == 429
+      assert first.attrs["exagent.status"] == "failed"
+      assert second.attrs["gen_ai.response.model"] == "backup-fixture"
+      assert second.attrs["gen_ai.usage.output_tokens"] == 2
+      assert second.attrs["exagent.usage.quality"] == "normalized"
+      first_id = first.attrs["exagent.req_llm.request_id"]
+      second_id = second.attrs["exagent.req_llm.request_id"]
+      assert is_binary(first_id) and is_binary(second_id) and first_id != second_id
+      refute Map.has_key?(first.attrs, "gen_ai.usage.output_tokens")
+      refute Map.has_key?(logical.attrs, "gen_ai.response.id")
+      refute Map.has_key?(logical.attrs, "exagent.req_llm.request_id")
+      refute inspect(spans) =~ "PRIVATE_BRIDGE_PROMPT"
+      refute inspect(spans) =~ "PRIVATE_REJECTION"
+      refute_receive {:bridge_span, _}, 0
+    end
+
+    @surface surface
     test "#{surface}: incompatible stock bridge rejects before HTTP" do
       assert :ok == ReqLLM.OpenTelemetry.attach(@handler)
       {url, peer} = peer(@surface)
@@ -686,7 +731,7 @@ defmodule ExAgent.Observability.ReqLLMBridgeTest do
     ExAgent.Models.ReqLLM.new(
       model: %{
         provider: :openai,
-        id: "telemetry-fixture",
+        id: Keyword.get(opts, :id, "telemetry-fixture"),
         extra: %{wire: %{protocol: "openai_chat"}},
         capabilities: %{tools: %{enabled: true}, reasoning: %{enabled: false}}
       },
@@ -739,10 +784,17 @@ defmodule ExAgent.Observability.ReqLLMBridgeTest do
           end
 
           usage = %{"prompt_tokens" => 3, "completion_tokens" => 2, "total_tokens" => 5}
+          status = if opts[:rejected], do: "429 Too Many Requests", else: "200 OK"
 
           {type, bytes} =
-            case surface do
-              :sync ->
+            case {surface, opts[:rejected]} do
+              {_, true} ->
+                {"application/json",
+                 Jason.encode!(%{
+                   "error" => %{"type" => "rate_limit", "message" => "PRIVATE_REJECTION"}
+                 })}
+
+              {:sync, _} ->
                 {"application/json",
                  Jason.encode!(%{
                    "id" => "bridge",
@@ -757,7 +809,7 @@ defmodule ExAgent.Observability.ReqLLMBridgeTest do
                    "usage" => usage
                  })}
 
-              :stream ->
+              {:stream, _} ->
                 first = %{
                   "id" => "bridge",
                   "model" => "telemetry-fixture",
@@ -782,7 +834,7 @@ defmodule ExAgent.Observability.ReqLLMBridgeTest do
           :ok =
             :gen_tcp.send(
               socket,
-              "HTTP/1.1 200 OK\r\nContent-Type: #{type}\r\nContent-Length: #{byte_size(bytes)}\r\nConnection: close\r\n\r\n" <>
+              "HTTP/1.1 #{status}\r\nContent-Type: #{type}\r\nContent-Length: #{byte_size(bytes)}\r\nConnection: close\r\n\r\n" <>
                 bytes
             )
 

@@ -1,14 +1,15 @@
 defmodule ExAgent.Observability.ReqLLM do
   @moduledoc """
-  Application-owned ReqLLM tracing with one generation span per request.
+  Application-owned ReqLLM tracing with one generation span per provider request.
 
   Attach once during application startup, after configuring the host SDK:
 
       :ok = ExAgent.Observability.ReqLLM.attach()
 
   This uses ReqLLM's public bridge and adapter behaviour. Inside an observed
-  ExAgent Model request, it enriches the existing Model span with bounded request
-  attributes and streaming timing. It does not create or end another span,
+  ExAgent Model request, it adds bounded attributes and streaming timing to
+  the existing client span. For Fallback this is the active leaf's span.
+  It does not create or end another span,
   overwrite execution accounting/status, or capture provider content/errors.
   ReqLLM's optional metrics remain available when the host supplies its meter APIs.
   Outside that context, all callbacks delegate to ReqLLM's stock OTel adapter.

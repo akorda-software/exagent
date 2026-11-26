@@ -831,6 +831,11 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 - Plan: hasta `max_retries+1` intentos por candidato y después el siguiente.
 - Solo reintenta un `RequestError` sin `partial_response` cuyo status esté en `retry_statuses`. Con `retry_transport: true` reintenta también los fallos de transporte y `{:timeout, :total}`.
 - Espera: `max(backoff con jitter, Retry-After)`. Si supera `max_backoff_ms` o el plazo, salta al siguiente candidato.
+- Cuota: `fallback_on_quota_denial: true` permite saltar un rechazo
+  confirmado en el subárbol. El acuse ambiguo termina la selección.
+  Antes del primer despacho, al agotar las hojas compatibles, se devuelve
+  el menor retraso finito certificado. Sin uno, precede la cola llena a
+  `:infinity`. La primera autorización precede al intent C7.
 - Preflight: `validate_resume/4` se llama al llegar a cada candidato y tras adoptar un estado nuevo. Solo `{:continuation_mismatch, :target | :routing | :mode}` sin status, transporte ni parcial salta al candidato. Cualquier otro error es terminal, también dentro de un grupo anidado.
 - Streaming: la selección puede reintentar si el primer evento del modelo
   es un error elegible. Un reporte acumulado de uso compromete el intento
@@ -1291,6 +1296,9 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     dimensiones informadas; `exagent.usage.*` en el run es inclusivo del árbol. `gen_ai.usage.input_tokens`
     exige semántica de input conocida (en Anthropic suma la cache leída y escrita informadas);
     `gen_ai.response.id` solo lo pone el bridge de ReqLLM.
+  - En Fallback, `exagent.model_request` conserva los totales lógicos.
+    Cada hoja despachada tiene un `chat {model}` hijo con identidad
+    efectiva, uso y calidad propios. El bridge enriquece ese hijo.
   - Contenido opt-in (`content: true` y `redact`): campos `:system_instructions :input_messages
     :output_messages :tool_arguments :tool_result` → `gen_ai.system_instructions`, `gen_ai.input.messages`,
     `gen_ai.output.messages`, `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result`. El redactor recibe y
@@ -2524,6 +2532,26 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Flow y streams raíz terminan B→A al grabar y A→B
   al reproducir. Las pruebas cubren Composition, ordinales, v1/v2,
   el gate de Eval y la ruta al restaurar una rama tras aprobación.
+
+### 2026-11-26 — Cuota y trazas por hoja de Fallback (ola 21)
+
+- **Problema.** Un rechazo de cuota previo al IO impedía elegir el respaldo.
+  En OTel, el proveedor primario aparecía con el uso de otra hoja.
+- **Decisión.** El opt-in recorre hojas compatibles tras rechazos confirmados.
+  Solo autoriza un primer permiso antes del intent. Cada intento posterior
+  reserva el suyo. El padre interno de OTel refleja el ledger y cada
+  cliente `chat` refleja solo su despacho.
+- **Alternativas.** Reutilizar reintentos HTTP no distingue la denegación
+  previa del acuse incierto. Cambiar la etiqueta del span al final perdería
+  la identidad y el uso de los intentos anteriores.
+- **Impacto y migración.** Opción aditiva con scope por subárbol. El prefijo
+  de intent y los formatos C7 siguen vigentes. Las consultas de OTel usan el
+  padre para el total y los hijos para el proveedor.
+  [Cuota](../guides/migration.md#route-fallback-around-quota-refusals) ·
+  [Trazas](../guides/migration.md#query-fallback-traces-by-request-or-attempt)
+- **Evidencia.** Limitadores local y compartido, acuses en ETS, Jobs con
+  Oban en PostgreSQL privado, exportador OTel local, ReqLLM stock por
+  loopback y enlaces de reanudación C7.
 
 ### 2026-11-26 — Diagnóstico de cuota y controles OTP (ola 20)
 

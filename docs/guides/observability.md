@@ -418,6 +418,24 @@ or one span per token. Model spans end before after-request hooks and tool IO.
 The default tracer resolves the live provider for each span. If you pass a
 `tracer:` handle explicitly, replace it when recreating its provider.
 
+### Fallback requests and provider attempts
+
+An admitted Fallback request has an internal `exagent.model_request` span
+under its run. Each dispatched leaf, including a retry, has its own client
+`chat {model}` span under that request. The request ID is shared by the
+parent and its attempts. Each attempt identifies its provider and requested
+model and carries its own response metadata, reported usage and quality.
+Preflight skips, quota refusals and fixture replays produce no attempt span.
+With content enabled, each attempt uses the same redactor and limits for
+its input and output. A request without Fallback keeps its single client span.
+
+Use `exagent.usage.*` and the estimated cost on the internal span for the
+logical request totals. Use `gen_ai.usage.*` on the client spans for provider
+usage. The related spans report overlapping evidence. A missing provider
+counter is omitted, and a subtotal retains its partial availability. The
+run still counts one admitted request. The hierarchy follows each C7 run
+attempt, including a resumed run with a link to its pause.
+
 ### ReqLLM and one owner for request spans
 
 After SDK configuration, attach the integrated bridge once at application startup:
@@ -431,6 +449,8 @@ adds bounded request/response IDs (`gen_ai.response.id` comes only from this
 bridge), model, server address/port, max tokens,
 stream flag and first-chunk time to the existing model span. It does not create
 another generation or overwrite ExAgent status, accounting, cost or content.
+For Fallback that span belongs to the active leaf. The logical parent carries
+the execution ledger totals.
 Standalone ReqLLM calls keep their ordinary spans and child callbacks.
 
 `exagent.req_llm.request_id` identifies the upstream interaction.
@@ -659,8 +679,9 @@ Request spans carry `gen_ai.usage.input_tokens`, `output_tokens`,
 `cache_read.input_tokens`, `cache_write.input_tokens` and
 `reasoning.output_tokens` only for the dimensions the provider reported.
 
-- `gen_ai.usage.*` describes model requests; `exagent.usage.*` on a run is its
-  inclusive subtree aggregate. Summing both counts work twice.
+- `gen_ai.usage.*` describes client requests. For Fallback,
+  `exagent.usage.*` on the internal request span is the aggregate across its
+  attempts. On a run span it is the inclusive subtree aggregate.
 - Input/cache/reasoning dimensions follow declared semantics. The ReqLLM tool
   profiles declare them: Chat, OpenRouter and Responses input includes cached
   tokens; Anthropic input excludes them, and its `gen_ai.usage.input_tokens`

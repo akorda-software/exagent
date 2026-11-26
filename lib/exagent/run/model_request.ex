@@ -213,23 +213,33 @@ defmodule ExAgent.Run.ModelRequest do
     plan = if prepared_plan == :deferred, do: fixture_plan(state), else: prepared_plan
 
     fixture_mode = ExAgent.Fixture.Dispatch.mode(plan)
+    fallback? = is_struct(state.model, ExAgent.Models.Fallback)
 
     attrs =
       Observability.ids(state)
-      |> Map.merge(Observability.model_attributes(state.observability, state.model))
       |> Map.put(
         "exagent.fixture.mode",
         fixture_mode && to_string(fixture_mode)
       )
       |> Map.put("exagent.run_step", state.run_step)
-      |> Map.put("gen_ai.request.stream", if(state.stream_text, do: true))
 
-    operation = Observability.start(state.observability, :model, attrs, state.trace_context)
+    {kind, span_attrs} =
+      if fallback? do
+        {:model_request, attrs}
+      else
+        {:model,
+         attrs
+         |> Map.merge(Observability.model_attributes(state.observability, state.model))
+         |> Map.put("gen_ai.request.stream", if(state.stream_text, do: true))}
+      end
+
+    operation = Observability.start(state.observability, kind, span_attrs, state.trace_context)
+    attempts = if fallback? and operation, do: {Observability.context(operation), attrs}
     telemetry = request_telemetry_start(state, fixture_mode)
 
     Observability.within(operation, fn ->
       try do
-        if operation do
+        if operation && not fallback? do
           Observability.messages(operation, messages)
         end
 
@@ -250,7 +260,8 @@ defmodule ExAgent.Run.ModelRequest do
                     state.params
                     | deadline: deadline,
                       fixture: plan,
-                      rate_admission: gate
+                      rate_admission: gate,
+                      attempt_observation: attempts
                   }
               }
 
@@ -272,7 +283,7 @@ defmodule ExAgent.Run.ModelRequest do
         accounting =
           case response do
             {:ok, %Response{} = result, _} ->
-              Observability.response(operation, result)
+              if not fallback?, do: Observability.response(operation, result)
 
               ExecutionScope.record_usage(
                 state.execution_scope,
@@ -282,7 +293,7 @@ defmodule ExAgent.Run.ModelRequest do
               )
 
             {:stream_response, %Response{} = result, _, _, complete?} ->
-              Observability.response(operation, result)
+              if not fallback?, do: Observability.response(operation, result)
 
               ExecutionScope.record_usage(
                 state.execution_scope,
@@ -667,7 +678,7 @@ defmodule ExAgent.Run.ModelRequest do
       state
       | model: model,
         usage_status: :partial,
-        params: %{state.params | rate_admission: nil}
+        params: %{state.params | rate_admission: nil, attempt_observation: nil}
     }
 
     reason = %{reason | model: nil}

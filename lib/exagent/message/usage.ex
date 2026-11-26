@@ -245,6 +245,42 @@ defmodule ExAgent.Message.Usage do
   end
 
   @doc false
+  # Cumulative streaming reports can replace an earlier count or omit it.
+  # An omitted count keeps the earlier subtotal with partial coverage.
+  def preserve_reported(previous, nil), do: previous
+  def preserve_reported(nil, usage), do: usage
+
+  def preserve_reported(previous, usage) do
+    usage
+    |> qualify()
+    |> carry_count(previous, :input_tokens, "input")
+    |> carry_count(previous, :output_tokens, "output")
+    |> Map.replace!(:details, snapshot_details(previous.details, usage.details))
+  end
+
+  defp carry_count(usage, previous, field, dimension) do
+    count = Map.fetch!(previous, field)
+
+    if is_nil(Map.fetch!(usage, field)) and is_integer(count) do
+      coverage =
+        if previous.accounting["availability"][dimension] in ~w(available partial),
+          do: "partial",
+          else: "unavailable"
+
+      usage = put_in(usage.accounting["availability"][dimension], coverage)
+      Map.replace!(usage, field, count)
+    else
+      usage
+    end
+  end
+
+  defp snapshot_details(a, b),
+    do:
+      Map.merge(a, b, fn _, x, y ->
+        if is_map(x) and is_map(y), do: snapshot_details(x, y), else: y
+      end)
+
+  @doc false
   def partial(usage) do
     usage = qualify(usage)
 

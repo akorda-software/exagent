@@ -1180,7 +1180,8 @@ defmodule ExAgent.FallbackModelTest do
           {:backoff_ms, 20, 200},
           {:max_backoff_ms, 100, 500},
           {:retry_statuses, [], [503]},
-          {:retry_transport, false, true}
+          {:retry_transport, false, true},
+          {:fallback_on_quota_denial, false, true}
         ] do
       defaults = Keyword.delete([models: [primary]], key)
 
@@ -1192,6 +1193,10 @@ defmodule ExAgent.FallbackModelTest do
     end
 
     opts = [models: [primary, backup], max_retries: 0]
+
+    assert_raise ArgumentError, ~r/:fallback_on_quota_denial/, fn ->
+      Fallback.new(opts ++ [fallback_on_quota_denial: :fallback])
+    end
 
     assert_raise ArgumentError, "Models.Fallback options must be a keyword list", fn ->
       Fallback.new(Map.new(opts))

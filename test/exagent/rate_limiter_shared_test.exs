@@ -6,6 +6,7 @@ defmodule ExAgent.RateLimiterSharedTest do
   alias ExAgent.Message.Usage
   alias ExAgent.Models.{Fallback, Test}
   alias ExAgent.RateLimiter.Postgres
+  alias ExAgent.Test.NamedModel
 
   @repo ExAgent.TestRepo
   @budget 5_000
@@ -23,10 +24,10 @@ defmodule ExAgent.RateLimiterSharedTest do
       reply =
         if probe[:backend],
           do: Postgres.acquire(probe.backend, request, timeout),
-          else: Map.get(probe, :reply, :ok)
+          else: Map.get(probe[:replies] || %{}, request.key, Map.get(probe, :reply, :ok))
 
       send(owner, {:quota_acquire, self(), request, timeout, reply})
-      if probe[:hold] == :acquire, do: wait()
+      if probe[:hold] == :acquire or probe[:hold_key] == request.key, do: wait()
       reply
     end
 
@@ -432,6 +433,136 @@ defmodule ExAgent.RateLimiterSharedTest do
 
   for stream? <- [false, true] do
     @tag stream?: stream?
+    test "fallback skips a confirmed denial before the C7 intent (stream: #{stream?})",
+         %{stream?: stream?} do
+      store = ets_store()
+      config = continuation(store)
+      primary = {"test", "primary"}
+      backup = {"test", "backup"}
+
+      name =
+        limiter(
+          :fallback_ack,
+          {Probe, %{owner: self(), replies: %{primary => {:deny, 750}}, hold_key: backup}},
+          limits: %{primary => [rpm: 1], backup => [rpm: 1]}
+        )
+
+      usage = Usage.normalized(%{input_tokens: 2, output_tokens: 3})
+      answer = response("backup", usage)
+      first = named_model("primary", "unexpected")
+      second = named_model("backup", answer)
+      group = Fallback.new(models: [first, second], fallback_on_quota_denial: true)
+
+      config = %{
+        config
+        | model_codec: %{
+            dump: fn %{models: [first, second]} ->
+              {:ok, %{"indices" => [first.index, second.index]}}
+            end,
+            load: fn group, %{"indices" => [a, b]} ->
+              [first, second] = group.models
+              {:ok, %{group | models: [%{first | index: a}, %{second | index: b}]}}
+            end
+          }
+      }
+
+      task =
+        Task.async(fn ->
+          ExAgent.run(agent(name, group), "input", stream_text: stream?, continuation: config)
+        end)
+
+      assert_receive {:quota_acquire, _, %{key: ^primary}, _, {:deny, 750}}, @budget
+      assert_receive {:quota_acquire, worker, %{key: ^backup, id: id}, _, :ok}, @budget
+      assert {:ok, %{effects: []}} = Continuation.get(store, config.id)
+      refute_received {:provider, _, _, _}
+      send(worker, :ack)
+
+      assert {:ok, %{output: "backup", request_count: 1, usage_status: :complete}} =
+               Task.await(task)
+
+      assert_received {:provider, "backup", _, _}
+      assert_received {:quota_settle, _, ^backup, ^id, {:attempted, {:normalized, 5}, nil}}
+
+      assert {:ok, %{status: :completed, effects: [%{kind: :model}]}} =
+               Continuation.get(store, config.id)
+
+      refute_received {:quota_acquire, _, _, _, _}
+      refute_received {:quota_settle, _, _, _, _}
+      refute_received {:provider, _, _, _}
+    end
+
+    @tag stream?: stream?
+    test "fallback stops on an unconfirmed quota acknowledgement (stream: #{stream?})",
+         %{stream?: stream?} do
+      keys = for label <- ~w(blocked uncertain backup), do: {"test", label}
+      [blocked, uncertain, _] = keys
+      replies = %{blocked => {:deny, 750}, uncertain => {:error, :result_unconfirmed}}
+
+      name =
+        limiter(:fallback_unconfirmed, {Probe, %{owner: self(), replies: replies}},
+          limits: Map.new(keys, &{&1, [rpm: 1]})
+        )
+
+      group =
+        Fallback.new(
+          models: for({_, label} <- keys, do: named_model(label, "unexpected")),
+          fallback_on_quota_denial: true
+        )
+
+      assert {:error, %RunError{reason: :rate_limiter_unavailable, partial: %{request_count: 0}}} =
+               ExAgent.run(agent(name, group), "input", stream_text: stream?)
+
+      assert_received {:quota_acquire, _, %{key: ^blocked}, _, {:deny, 750}}
+      assert_received {:quota_acquire, _, %{key: ^uncertain}, _, {:error, :result_unconfirmed}}
+      refute_received {:quota_acquire, _, _, _, _}
+      refute_received {:quota_settle, _, _, _, _}
+      refute_received {:provider, _, _, _}
+    end
+
+    @tag stream?: stream?
+    test "a later quota denial skips its leaf without adding a charge (stream: #{stream?})",
+         %{stream?: stream?} do
+      [first_key, blocked, last_key] =
+        keys = for label <- ~w(first blocked last), do: {"test", label}
+
+      name =
+        limiter(
+          :fallback_after_dispatch,
+          {Probe, %{owner: self(), replies: %{blocked => {:deny, 750}}}},
+          limits: Map.new(keys, &{&1, [tpm: 1_000]})
+        )
+
+      failure = %RequestError{provider: :test, reason: :busy, status: 429}
+      first = named_model("first", Test.stream([], {:error, failure}))
+      denied = named_model("blocked", "unexpected")
+      last = named_model("last", response("last", %Usage{input_tokens: 2, output_tokens: 3}))
+
+      group =
+        Fallback.new(
+          models: [first, Fallback.new(models: [denied]), last],
+          max_retries: 0,
+          fallback_on_quota_denial: true
+        )
+
+      assert {:ok, %{output: "last", request_count: 1, usage_status: :partial, usage: usage}} =
+               ExAgent.run(agent(name, group), "input", stream_text: stream?)
+
+      assert usage.output_tokens == 3
+      assert usage.accounting["availability"]["output"] == "partial"
+      assert_received {:quota_acquire, _, %{key: ^first_key, id: first_id}, _, :ok}
+      assert_received {:quota_settle, _, ^first_key, ^first_id, {:attempted, :unknown, nil}}
+      assert_received {:quota_acquire, _, %{key: ^blocked}, _, {:deny, 750}}
+      assert_received {:quota_acquire, _, %{key: ^last_key, id: last_id}, _, :ok}
+      assert_received {:quota_settle, _, ^last_key, ^last_id, {:attempted, {:reported, 5}, nil}}
+      assert last_id != first_id
+      assert_received {:provider, "first", _, _}
+      assert_received {:provider, "last", _, _}
+      refute_received {:quota_acquire, _, _, _, _}
+      refute_received {:quota_settle, _, _, _, _}
+      refute_received {:provider, _, _, _}
+    end
+
+    @tag stream?: stream?
     test "fallback reserves a fresh permit for each retry and backup (stream: #{stream?})",
          %{stream?: stream?} do
       name = limiter(:fallback, {Probe, %{owner: self()}}, limits: %{"test" => [tpm: 1_000]})
@@ -462,6 +593,41 @@ defmodule ExAgent.RateLimiterSharedTest do
       assert length(Enum.uniq(ids)) == 3
       refute_received {:quota_acquire, _, _, _, _}
     end
+  end
+
+  test "a nested opt-in authorizes its own leaves and preserves the outer refusal policy" do
+    keys = for name <- ~w(blocked first outer backup), do: {"test", name}
+    [blocked, _first, outer, _backup] = keys
+    replies = %{blocked => {:deny, 750}, outer => {:deny, 250}}
+
+    name =
+      limiter(:nested_scope, {Probe, %{owner: self(), replies: replies}},
+        limits: Map.new(keys, &{&1, [rpm: 1]})
+      )
+
+    failure = %RequestError{provider: :test, reason: :busy, status: 429}
+
+    inner =
+      Fallback.new(
+        models: [
+          named_model("blocked", "unexpected"),
+          named_model("first", Test.stream([], {:error, failure}))
+        ],
+        max_retries: 0,
+        fallback_on_quota_denial: true
+      )
+
+    group =
+      Fallback.new(
+        models: [inner, named_model("outer", "unexpected"), named_model("backup", "unexpected")],
+        max_retries: 0
+      )
+
+    assert {:error, %RunError{reason: {:rate_limited, ^outer, 250}, partial: %{request_count: 1}}} =
+             ExAgent.run(agent(name, group), "input")
+
+    assert_received {:provider, "first", _, _}
+    refute_received {:provider, _, _, _}
   end
 
   test "Flow certifies a shared quota refusal and continues its collect policy" do
@@ -810,6 +976,20 @@ defmodule ExAgent.RateLimiterSharedTest do
         fn _, params ->
           send(owner, {:provider, label, self(), params.deadline})
           answer.()
+        end
+      ]
+    }
+  end
+
+  defp named_model(name, answer) do
+    owner = self()
+
+    %NamedModel{
+      name: name,
+      script: [
+        fn _, params ->
+          send(owner, {:provider, name, self(), params.deadline})
+          answer
         end
       ]
     }

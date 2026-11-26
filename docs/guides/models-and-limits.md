@@ -985,9 +985,37 @@ admissions for the key. On Google, the adapter also reads a typed
 `google.rpc.RetryInfo.retryDelay` from the bounded error details and uses the
 longer hint when both it and `Retry-After` are valid. Fallback observes the
 selected leaf's quota for every retry and backup. It waits for the first
-compatible candidate in selection order. A quota refusal ends selection.
-Earlier attempts already dispatched remain accounted for. The run ledger
-counts the Fallback group as one logical request.
+compatible candidate in selection order. By default a quota refusal ends
+selection.
+
+### Fall back after a confirmed quota refusal
+
+```elixir
+model =
+  ExAgent.Models.Fallback.new(
+    models: [primary, backup],
+    fallback_on_quota_denial: true
+  )
+
+agent = ExAgent.new(model: model, rate_limiter: MyApp.ModelQuota)
+```
+
+Assign independent quota keys to the candidates. Buffered and streamed
+requests skip remaining retries on a leaf when the limiter confirms a
+refusal. The option applies throughout the group's subtree. A local queue
+still waits according to its configured policy. A lost acknowledgement,
+unavailable limiter or expired deadline ends selection.
+
+If all compatible leaves refuse before a dispatch, the run returns
+`{:rate_limited, key, wait}` for the shortest finite delay. If no leaf
+supplies a finite delay, a full queue takes precedence over `:infinity`.
+If a provider attempt already failed and the rest are refused or
+incompatible, the run keeps the last provider error and its usage evidence.
+Refused leaves consume no permit and add no unknown model usage. The
+first granted permit still precedes the logical request and C7 intent, so
+an eligible durable Job can defer an initial all-leaf refusal.
+
+### Quota errors and deadlines
 
 A known quota delay that cannot fit the run deadline gives
 `{:rate_limited, key, wait_ms}` immediately. A request larger than the entire

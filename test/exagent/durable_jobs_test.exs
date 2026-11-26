@@ -18,8 +18,10 @@ defmodule ExAgent.DurableJobsTest do
 
   alias ExAgent.Message.Part.ToolCall
   alias ExAgent.Message.Usage
+  alias ExAgent.Models.Fallback
   alias ExAgent.RateLimiter.Postgres, as: QuotaPostgres
   alias ExAgent.Test.DocumentationSnippet
+  alias ExAgent.Test.NamedModel
   @prefix "exagent_oban_test"
   @oban __MODULE__.Oban
   @limiter __MODULE__.Quota
@@ -120,17 +122,46 @@ defmodule ExAgent.DurableJobsTest do
           _ -> []
         end
 
+      model =
+        if mode == :quota_fallback do
+          candidates =
+            for name <- ~w(primary backup) do
+              %NamedModel{
+                name: name,
+                script: [
+                  fn _, _ ->
+                    send(owner, {:model_effect, name})
+                    "done"
+                  end
+                ]
+              }
+            end
+
+          Fallback.new(models: candidates, fallback_on_quota_denial: true)
+        else
+          %ExAgent.Models.Test{script: script}
+        end
+
       agent =
         ExAgent.new(
-          model: %ExAgent.Models.Test{script: script},
+          model: model,
           tools: [tool],
           rate_limiter: host[:limiter],
           capabilities: capabilities
         )
 
       codec = %{
-        dump: fn m -> {:ok, %{"index" => m.index}} end,
-        load: fn m, %{"index" => n} -> {:ok, %{m | index: n}} end
+        dump: fn
+          %Fallback{models: models} -> {:ok, %{"indices" => Enum.map(models, & &1.index)}}
+          m -> {:ok, %{"index" => m.index}}
+        end,
+        load: fn
+          %Fallback{models: models} = group, %{"indices" => indices} ->
+            {:ok, %{group | models: Enum.zip_with(models, indices, &%{&1 | index: &2})}}
+
+          m, %{"index" => n} ->
+            {:ok, %{m | index: n}}
+        end
       }
 
       opts =
@@ -297,6 +328,52 @@ defmodule ExAgent.DurableJobsTest do
 
       assert_received :model_effect
       refute_received :model_effect
+    end
+
+    test "Oban defers all Fallback leaves to the earliest shared retry and dispatches once", c do
+      mode(c, :quota_fallback)
+      primary = {"test", "primary"}
+      backup = {"test", "backup"}
+      limits = %{primary => [concurrency: 1], backup => [concurrency: 1]}
+      quota = shared_quota(c, limits)
+      primary_hold = occupy(quota, 15_000, primary)
+      backup_hold = occupy(quota, 3_500, backup)
+
+      id = Durable.new_id()
+      assert {:ok, ^id} = Durable.start(c.h, id, @ref, "input", active_time_limit_ms: 1_500)
+      assert %{snoozed: 1, success: 0} = drain()
+
+      store = Durable.store(c.h)
+
+      assert {:ok, %{status: :ready, effects: [], record: record}} =
+               Continuation.get(store, id, diagnostics: true)
+
+      assert %{"retry_at" => retry_at, "wait_ms" => wait} =
+               get_in(record, ~w(execution progress job_refusal))
+
+      assert wait in 1..3_500
+      assert retry_at == record["updated_at"] + wait
+      assert {:ok, %Job{status: :ready, error: "rate_limited (" <> _}} = Durable.status(c.h, id)
+      refute_received {:model_effect, _}
+      assert_received :resolved
+
+      assert :ok = QuotaPostgres.settle(quota, backup, backup_hold.id, :unused, 1_000)
+      assert {:ok, ^id} = Durable.wake(c.h, id)
+      assert %{snoozed: 1, success: 0} = drain()
+      assert {:ok, %{record: ^record}} = Continuation.get(store, id, diagnostics: true)
+      refute_received :resolved
+      refute_received {:model_effect, _}
+
+      wait_until(retry_at)
+      assert %{success: 2, snoozed: 0} = drain(with_scheduled: true)
+      assert {:ok, %Job{status: :succeeded, result: "done"}} = Durable.status(c.h, id)
+
+      assert {:ok, %{status: :completed, effects: [%{kind: :model, state: :confirmed}]}} =
+               Continuation.get(store, id)
+
+      assert_received {:model_effect, "backup"}
+      refute_received {:model_effect, _}
+      assert :ok = QuotaPostgres.settle(quota, primary, primary_hold.id, :unused, 1_000)
     end
 
     test "a shared quota wait stops at the earlier C7 deadline and expires without models", c do
@@ -1098,14 +1175,15 @@ defmodule ExAgent.DurableJobsTest do
   defp shared_quota(c, limits) do
     for sql <- QuotaPostgres.migration_sql(:up, version: 1), do: TestRepo.query!(sql)
     quota = QuotaPostgres.new(TestRepo, scope: c.ns)
-    start_quota(c, limits: %{"test" => limits}, shared: [adapter: {QuotaPostgres, quota}])
+    limits = if is_list(limits), do: %{"test" => limits}, else: limits
+    start_quota(c, limits: limits, shared: [adapter: {QuotaPostgres, quota}])
     quota
   end
 
-  defp occupy(quota, ttl) do
+  defp occupy(quota, ttl, key \\ "test") do
     request = %{
       id: "occupy",
-      key: "test",
+      key: key,
       limits: %{concurrency: 1},
       estimated_tokens: 0,
       ttl_ms: ttl

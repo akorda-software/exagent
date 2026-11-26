@@ -23,6 +23,7 @@ defmodule ExAgent.ModelRequestParameters do
             instructions: [],
             fixture: nil,
             rate_admission: nil,
+            attempt_observation: nil,
             tool_call_deltas: false,
             final_step: false,
             deadline: nil
@@ -261,6 +262,8 @@ defmodule ExAgent.Model do
 
   # --- dispatch ------------------------------------------------------------
   @doc false
+  alias ExAgent.Observability.ModelAttempt
+
   defguard complete_finish?(finish) when finish in [:stop, :tool_calls]
 
   @doc false
@@ -297,17 +300,22 @@ defmodule ExAgent.Model do
   def request(%mod{} = model, messages, settings, params) do
     ExAgent.Fixture.Dispatch.run(:sync, model, messages, settings, params, fn ->
       params = %{params | fixture: nil}
+      {observation, params} = attempt_observation(model, params)
 
-      case mod.request(model, messages, settings, params) do
-        {:ok, %Message.Response{} = response, %_{} = updated} ->
-          {:ok, normalize_response(response), updated}
+      ModelAttempt.buffered(observation, model, messages, fn ->
+        with :ok <- check_observed_dispatch(observation, params.deadline) do
+          case mod.request(model, messages, settings, params) do
+            {:ok, %Message.Response{} = response, %_{} = updated} ->
+              {:ok, normalize_response(response), updated}
 
-        {:error, reason} ->
-          {:error, ExAgent.RequestError.wrap(reason)}
+            {:error, reason} ->
+              {:error, ExAgent.RequestError.wrap(reason)}
 
-        _ ->
-          {:error, ExAgent.RequestError.wrap(:invalid_model_result)}
-      end
+            _ ->
+              {:error, ExAgent.RequestError.wrap(:invalid_model_result)}
+          end
+        end
+      end)
     end)
   end
 
@@ -335,15 +343,23 @@ defmodule ExAgent.Model do
              params = %{params | fixture: nil}
 
              if function_exported?(mod, :request_stream, 4) do
-               case mod.request_stream(model, messages, settings, params) do
-                 {:error, _} = error ->
-                   [error]
+               {observation, params} = attempt_observation(model, params)
 
-                 stream ->
-                   if Enumerable.impl_for(stream),
-                     do: Stream.map(stream, &sanitize_terminal/1),
-                     else: [{:error, :invalid_model_result}]
-               end
+               ModelAttempt.stream(observation, model, messages, fn ->
+                 with :ok <- check_observed_dispatch(observation, params.deadline) do
+                   case mod.request_stream(model, messages, settings, params) do
+                     {:error, _} = error ->
+                       [error]
+
+                     stream ->
+                       if Enumerable.impl_for(stream),
+                         do: Stream.map(stream, &sanitize_terminal/1),
+                         else: [{:error, :invalid_model_result}]
+                   end
+                 else
+                   {:error, _} = error -> [error]
+                 end
+               end)
              else
                [{:error, {:unsupported, :streaming}}]
              end
@@ -353,6 +369,25 @@ defmodule ExAgent.Model do
       &stream_next/1,
       &stream_close/1
     )
+  end
+
+  defp attempt_observation(%ExAgent.Models.Fallback{}, params), do: {nil, params}
+
+  defp attempt_observation(_, params),
+    do: {params.attempt_observation, %{params | attempt_observation: nil}}
+
+  defp check_observed_dispatch(nil, _), do: :ok
+
+  defp check_observed_dispatch(_, deadline) do
+    # A synchronous redactor or host processor can consume the time left
+    # between selecting the leaf and entering its adapter.
+    with :ok <- ExAgent.RunStream.check_cancellation(),
+         false <- ExAgent.ExecutionScope.remaining_timeout(deadline, :infinity) == 0 do
+      :ok
+    else
+      true -> {:error, ExAgent.RequestError.wrap(:deadline_exceeded)}
+      {:error, reason} -> {:error, ExAgent.RequestError.wrap(reason)}
+    end
   end
 
   defp sanitize_terminal({:response, %Message.Response{} = response, %_{} = model}),

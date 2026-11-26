@@ -11,6 +11,8 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
   alias ExAgent.Coordination.{Composition, Flow}
   alias ExAgent.{Run, RunError, Server, Session, Store, Tool}
   alias ExAgent.Test.ContinuationTraceFixture, as: TraceFixture
+  alias ExAgent.Test.NamedModel
+  alias ExAgent.Models.Fallback
   alias ExAgent.Models.Test, as: TestModel
   alias ExAgent.Message.{Response, Usage, Part}
 
@@ -47,6 +49,31 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
 
     def model_name(_), do: "failing"
     def system(_), do: "openai"
+  end
+
+  defmodule UnfinishedStream do
+    @behaviour ExAgent.Model
+    defstruct [:owner]
+
+    def model_name(_), do: "unfinished"
+    def system(_), do: "test"
+    def request(_, _, _, _), do: {:error, {:unsupported, :buffered}}
+
+    def request_stream(model, _, _, _) do
+      report = %Usage{input_tokens: 2, output_tokens: 1}
+
+      Stream.resource(
+        fn -> [{:usage, report}, {:text_delta, "draft"}] end,
+        fn
+          [event | rest] -> {[event], rest}
+          [] -> {:halt, []}
+        end,
+        fn _ ->
+          current = OpenTelemetry.current_model_span()
+          send(model.owner, {:provider_close, :otel_span.span_id(current)})
+        end
+      )
+    end
   end
 
   defmodule FlakyStore do
@@ -132,6 +159,10 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
 
   test "a C7 resume links to the paused span under the new worker's parent", %{tracer: tracer} do
     assert_linked_resume(trace_config(), tracer)
+  end
+
+  test "Fallback attempts remain descendants of each linked C7 run", %{tracer: tracer} do
+    assert_linked_resume(trace_config(), tracer, true)
   end
 
   for segments <- [false, true] do
@@ -428,6 +459,179 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     refute inspect(spans) =~ @secret
     assert :opentelemetry.get_tracer() == global
     assert :otel_tracer_provider.resource(@provider) == resource
+  end
+
+  for stream? <- [false, true] do
+    @tag stream?: stream?
+    test "Fallback observes each physical attempt and keeps its logical total (stream: #{stream?})",
+         %{tracing: tracing, stream?: stream?} do
+      failed_usage =
+        Usage.normalized(%{
+          input_tokens: 2,
+          output_tokens: 1,
+          input_includes_cached: false,
+          cached_tokens: 3,
+          cache_creation_tokens: 4
+        })
+
+      failure = %ExAgent.RequestError{
+        provider: :anthropic,
+        status: 429,
+        reason: :rejected,
+        partial_response: %Response{parts: [], usage: failed_usage}
+      }
+
+      primary = %NamedModel{
+        provider: "anthropic",
+        name: "primary",
+        script: [TestModel.stream([], {:error, failure})]
+      }
+
+      answer = %{response("complete", 4, 3) | model_name: "effective-backup"}
+      backup = %NamedModel{provider: "openai", name: "backup", script: [answer]}
+      nested = Fallback.new(models: [primary], max_retries: 0)
+      group = Fallback.new(models: [nested, backup], max_retries: 0)
+      agent = ExAgent.new(model: group, observability: tracing)
+      pricing = :atomics.new(1, [])
+
+      assert {:ok, %{output: "complete", request_count: 1, usage: usage}} =
+               ExAgent.run(agent, "request",
+                 stream_text: stream?,
+                 estimate_cost: fn _usage ->
+                   :atomics.add(pricing, 1, 1)
+                   0.25
+                 end
+               )
+
+      assert {usage.input_tokens, usage.output_tokens} == {6, 4}
+      assert :atomics.get(pricing, 1) == 1
+      spans = collect(4)
+      [run] = kind(spans, :run)
+      [logical] = kind(spans, :model_request)
+      [first, second] = Enum.sort_by(kind(spans, :model), & &1.start_time)
+
+      assert logical.name == "exagent.model_request"
+      assert logical.kind == :internal
+      assert logical.parent_id == run.id
+      assert logical.attrs["exagent.usage.input_tokens"] == 6
+      assert logical.attrs["exagent.usage.output_tokens"] == 4
+      assert logical.attrs["exagent.usage.quality"] == "mixed"
+      refute Enum.any?(Map.keys(logical.attrs), &String.starts_with?(&1, "gen_ai."))
+
+      assert first.name == "chat primary" and second.name == "chat backup"
+      assert first.end_time <= second.start_time
+      assert second.end_time <= logical.end_time
+
+      for attempt <- [first, second] do
+        assert attempt.kind == :client
+        assert attempt.parent_id == logical.id and attempt.trace_id == run.trace_id
+        assert attempt.attrs["gen_ai.operation.name"] == "chat"
+
+        assert attempt.attrs["exagent.model_request_id"] ==
+                 logical.attrs["exagent.model_request_id"]
+
+        assert attempt.attrs["gen_ai.request.stream"] == if(stream?, do: true)
+        refute Map.has_key?(attempt.attrs, "exagent.cost.cents")
+      end
+
+      assert first.attrs["gen_ai.provider.name"] == "anthropic"
+      assert first.attrs["gen_ai.request.model"] == "primary"
+      assert first.attrs["gen_ai.usage.input_tokens"] == 9
+      assert first.attrs["gen_ai.usage.output_tokens"] == 1
+      assert first.attrs["exagent.usage.quality"] == "normalized"
+      assert first.attrs["exagent.status"] == "failed"
+      assert first.attrs["error.status"] == 429
+
+      assert second.attrs["gen_ai.provider.name"] == "openai"
+      assert second.attrs["gen_ai.request.model"] == "backup"
+      assert second.attrs["gen_ai.response.model"] == "effective-backup"
+      assert second.attrs["gen_ai.usage.output_tokens"] == 3
+      assert second.attrs["exagent.usage.quality"] == "reported"
+      assert second.attrs["exagent.usage.reported_input_tokens"] == 4
+      assert second.attrs["exagent.status"] == "succeeded"
+      refute Map.has_key?(second.attrs, "gen_ai.usage.cache_read.input_tokens")
+      assert OpenTelemetry.current_model_span() == nil
+    end
+  end
+
+  test "quota refusal creates no model attempt span and unknown usage has no counts",
+       %{tracing: tracing} do
+    limiter =
+      start_supervised!(
+        {ExAgent.RateLimiter, name: __MODULE__.Quota, limits: %{{"test", "primary"} => [tpm: 1]}}
+      )
+
+    primary = %NamedModel{name: "primary", script: ["should not dispatch"]}
+    failure = %ExAgent.RequestError{provider: :test, status: 503, reason: :busy}
+
+    backup = %NamedModel{
+      name: "backup",
+      script: [TestModel.stream([], {:error, failure})]
+    }
+
+    group =
+      Fallback.new(models: [primary, backup], max_retries: 0, fallback_on_quota_denial: true)
+
+    agent = ExAgent.new(model: group, observability: tracing, rate_limiter: limiter)
+
+    assert {:error,
+            %RunError{reason: {:model_request_failed, %ExAgent.RequestError{status: 503}}}} =
+             ExAgent.run(agent, "request")
+
+    spans = collect(3)
+    [attempt] = kind(spans, :model)
+    assert attempt.name == "chat backup"
+    assert attempt.attrs["exagent.usage.quality"] == "unknown"
+    assert attempt.attrs["exagent.usage.output_availability"] == "unavailable"
+    refute Enum.any?(Map.keys(attempt.attrs), &String.starts_with?(&1, "gen_ai.usage."))
+    refute_receive {:otel_batch, _, _}, 0
+  end
+
+  test "an unfinished committed stream closes its attempt and preserves partial usage",
+       %{tracing: tracing} do
+    backup = %NamedModel{name: "backup", script: ["should not dispatch"]}
+    group = Fallback.new(models: [%UnfinishedStream{owner: self()}, backup])
+    agent = ExAgent.new(model: group, observability: tracing)
+
+    assert {:error,
+            %RunError{reason: {:model_request_failed, %ExAgent.RequestError{reason: reason}}}} =
+             ExAgent.run(agent, "stream", stream_text: true)
+
+    assert reason == :incomplete_stream
+    [attempt] = kind(collect(3), :model)
+    assert attempt.name == "chat unfinished"
+    assert attempt.attrs["exagent.status"] == "failed"
+    assert attempt.attrs["exagent.usage.status"] == "partial"
+    assert attempt.attrs["exagent.usage.output_availability"] == "partial"
+    assert attempt.attrs["gen_ai.usage.output_tokens"] == 1
+    assert_received {:provider_close, id}
+    assert attempt.id == id
+    refute_received {:provider_close, _}
+  end
+
+  @tag :tmp_dir
+  test "Fallback fixture replay keeps the logical span with no provider attempt",
+       %{tmp_dir: dir, tracing: tracing} do
+    path = Path.join(dir, "fallback.json")
+    group = Fallback.new(models: [%TestModel{script: ["recorded"]}])
+    agent = ExAgent.new(model: group)
+    assert {:ok, record} = ExAgent.Fixture.open(path, mode: :record)
+    assert {:ok, %{output: "recorded"}} = ExAgent.run(agent, "fixture", fixture: record)
+    assert {:ok, _} = ExAgent.Fixture.close(record)
+
+    assert {:ok, replay} = ExAgent.Fixture.open(path, mode: :replay)
+
+    assert {:ok, %{output: "recorded", request_count: 1}} =
+             ExAgent.run(agent, "fixture", fixture: replay, observability: tracing)
+
+    assert {:ok, %{hits: 1}} = ExAgent.Fixture.close(replay)
+    spans = collect(2)
+    [run] = kind(spans, :run)
+    [logical] = kind(spans, :model_request)
+    assert logical.parent_id == run.id
+    assert logical.attrs["exagent.fixture.mode"] == "replay"
+    assert logical.attrs["exagent.usage.output_tokens"] == 1
+    assert kind(spans, :model) == []
   end
 
   test "lazy enumeration captures its caller, halting closes one model and one run", %{
@@ -1183,8 +1387,23 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     TraceFixture.config(Store.scoped({Store.ETS, __MODULE__}, "trace-pause"))
   end
 
-  defp assert_linked_resume(c, tracer) do
+  defp assert_linked_resume(c, tracer, fallback? \\ false) do
     {agent, tool} = TraceFixture.agent(self())
+
+    {agent, c} =
+      if fallback? do
+        codec = %{
+          dump: fn %{models: [model]} -> {:ok, %{"index" => model.index}} end,
+          load: fn %{models: [model]} = group, %{"index" => index} ->
+            {:ok, %{group | models: [%{model | index: index}]}}
+          end
+        }
+
+        {%{agent | model: Fallback.new(models: [agent.model])}, %{c | model_codec: codec}}
+      else
+        {agent, c}
+      end
+
     tracing = OpenTelemetry.new(tracer: tracer, link_continuations: true)
     opts = [continuation: c, observability: tracing, permissions: TraceFixture.ask()]
 
@@ -1211,7 +1430,8 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     assert {:ok, terminal} = Store.load_record(c.store, :agent, c.id)
     refute Map.has_key?(terminal["execution"], "pause_trace")
 
-    [first, second] = trace_runs()
+    spans = collect(BoundedProcessor.stats(@processor).accepted)
+    [first, second] = Enum.sort_by(kind(spans, :run), & &1.start_time)
     assert first.attrs["exagent.status"] == "paused"
     assert first.trace_id == :otel_span.trace_id(first_parent)
     assert first.parent_id == :otel_span.span_id(first_parent)
@@ -1221,6 +1441,16 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     assert first.links == []
     assert_link(second, first)
     assert pending["execution"]["pause_trace"] == span_ids(first)
+
+    if fallback? do
+      for run <- [first, second] do
+        [logical] = Enum.filter(kind(spans, :model_request), &(&1.parent_id == run.id))
+        [attempt] = Enum.filter(kind(spans, :model), &(&1.parent_id == logical.id))
+        assert logical.trace_id == run.trace_id and attempt.trace_id == run.trace_id
+        assert logical.links == [] and attempt.links == []
+        assert attempt.attrs["exagent.attempt_id"] == run.attrs["exagent.attempt_id"]
+      end
+    end
   end
 
   defp trace_runs do

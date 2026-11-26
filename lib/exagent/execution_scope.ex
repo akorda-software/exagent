@@ -154,7 +154,7 @@ defmodule ExAgent.ExecutionScope do
          {:ok, model, descriptors, previous, previous_costs} <-
            call(scope.pid, {:operation, scope.token, id, usage, complete?}) do
       terminal_usage = usage
-      usage = preserve_reported_usage(previous, usage) |> Usage.qualify()
+      usage = Usage.preserve_reported(previous, usage) |> Usage.qualify()
       usage = if terminal_usage == nil, do: Usage.partial(usage), else: usage
       {usage, merged_retention_error} = Retention.usage(usage)
 
@@ -1655,40 +1655,6 @@ defmodule ExAgent.ExecutionScope do
     do: is_integer(input) and is_integer(output)
 
   defp complete_usage?(_), do: false
-
-  defp preserve_reported_usage(previous, nil), do: previous
-  defp preserve_reported_usage(nil, usage), do: usage
-
-  defp preserve_reported_usage(previous, usage) do
-    usage
-    |> Usage.qualify()
-    |> carry_count(previous, :input_tokens, "input")
-    |> carry_count(previous, :output_tokens, "output")
-    |> Map.replace!(:details, snapshot_details(previous.details, usage.details))
-  end
-
-  defp carry_count(usage, previous, field, dimension) do
-    count = Map.fetch!(previous, field)
-
-    if is_nil(Map.fetch!(usage, field)) and is_integer(count) do
-      # The earlier cumulative count covers only the stream up to that report.
-      coverage =
-        if previous.accounting["availability"][dimension] in ~w(available partial),
-          do: "partial",
-          else: "unavailable"
-
-      usage = put_in(usage.accounting["availability"][dimension], coverage)
-      Map.replace!(usage, field, count)
-    else
-      usage
-    end
-  end
-
-  defp snapshot_details(a, b),
-    do:
-      Map.merge(a, b, fn _, x, y ->
-        if is_map(x) and is_map(y), do: snapshot_details(x, y), else: y
-      end)
 
   defp minimum(nil, value), do: value
   defp minimum(value, nil), do: value

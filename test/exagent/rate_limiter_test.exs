@@ -291,6 +291,45 @@ defmodule ExAgent.RateLimiterTest do
     end
   end
 
+  test "opt-in skips refused and incompatible leaves, then returns the shortest refusal", %{
+    clock: clock
+  } do
+    start(clock, %{
+      {"provider", "primary"} => [tpm: 1],
+      {"provider", "incompatible"} => [rpm: 1],
+      {"provider", "backup"} => [rpm: 1]
+    })
+
+    usage = %Usage{input_tokens: 4, output_tokens: 3}
+
+    group =
+      Fallback.new(
+        models: [
+          Fallback.new(models: [model("primary", :ok), model("incompatible", :ok)]),
+          model("backup", usage)
+        ],
+        fallback_on_quota_denial: true
+      )
+
+    for stream? <- [false, true] do
+      opts = [stream_text: stream?, deadline: deadline()]
+      assert {:ok, result} = run(agent(group), opts)
+      assert result.request_count == 1
+      assert result.usage_status == :complete
+      assert Usage.available_measurements(result.usage) == %{input_tokens: 4, output_tokens: 3}
+      assert_received {:io, "backup", _}
+
+      assert {:error,
+              %RunError{
+                reason: {:rate_limited, {"provider", "backup"}, 60_000},
+                partial: %{request_count: 0}
+              }} = run(agent(group), opts)
+
+      refute_received {:io, _, _}
+      advance(clock, 60_000)
+    end
+  end
+
   test "a delegated agent inherits the root quota before IO", %{clock: clock} do
     start(clock, %{"provider" => [rpm: 1]})
     owner = self()

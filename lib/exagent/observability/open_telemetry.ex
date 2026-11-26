@@ -30,7 +30,9 @@ defmodule ExAgent.Observability.OpenTelemetry do
   A failed span carries `error.type`. A name without a known agent, model or
   tool is the bare operation (`invoke_agent`). `exagent.delegation`,
   `exagent.compaction`, `exagent.checkpoint` and the coordination spans stay
-  internal ExAgent spans. `exagent.*` keeps the IDs, `exagent.operation`,
+  internal ExAgent spans. Fallback uses an internal `exagent.model_request`
+  span for the logical total and a client `chat` span for each dispatched
+  leaf. `exagent.*` keeps the IDs, `exagent.operation`,
   `exagent.status` (including `paused`), the inclusive run accounting and
   `exagent.continuation.*`. ExAgent responses carry no provider response
   identity, so this module never sets `gen_ai.response.id`; the attached
@@ -122,6 +124,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
   """
 
   alias ExAgent.Message.{Part, Request, Response, Usage}
+  alias ExAgent.Retention
   require ExAgent.Model
 
   defstruct content: false,
@@ -573,7 +576,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
         "exagent.usage.tool_calls" => token(result[:tool_calls])
       })
       |> Map.merge(continuation_attributes(result[:continuation]))
-      |> Map.merge(run_accounting_attributes(result, source))
+      |> Map.merge(accounting_attributes(result, source))
       |> Map.merge(
         quality_attributes(
           if(source == :last_progress, do: Usage.partial(result[:usage]), else: result[:usage])
@@ -614,7 +617,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
 
   defp continuation_attributes(_), do: %{}
 
-  defp run_accounting_attributes(result, :last_progress) do
+  defp accounting_attributes(result, :last_progress) do
     %{
       "exagent.usage.status" => "partial",
       "exagent.usage.source" => "last_progress",
@@ -623,7 +626,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
     }
   end
 
-  defp run_accounting_attributes(result, :confirmed) do
+  defp accounting_attributes(result, :confirmed) do
     %{
       "exagent.usage.status" => label(result[:usage_status]),
       "exagent.cost.cents" => number(result[:cost_cents]),
@@ -634,40 +637,130 @@ defmodule ExAgent.Observability.OpenTelemetry do
   @doc false
   def model_result(nil, _snapshot, _model), do: :ok
 
-  def model_result(operation, {:ok, snapshot}, model) do
-    usage = snapshot.usage
-    details = if match?(%Usage{}, usage), do: usage.details, else: %{}
+  def model_result(%Operation{kind: :model_request} = operation, {:ok, snapshot}, _model) do
+    usage = Usage.qualify(snapshot.usage)
 
     attributes(
       operation,
-      Map.merge(
-        %{
-          "gen_ai.usage.input_tokens" => input_tokens(usage, model),
-          "exagent.usage.reported_input_tokens" =>
-            if(usage && Usage.qualify(usage).accounting["quality"] == "reported",
-              do: token(usage.input_tokens)
-            ),
-          "exagent.usage.normalized_input_tokens" =>
-            if(usage && Usage.qualify(usage).accounting["quality"] == "normalized",
-              do: token(usage.input_tokens)
-            ),
-          "exagent.usage.input_tokens_semantics" => usage_input_semantics(usage, model),
-          "gen_ai.usage.output_tokens" => if(usage, do: token(usage.output_tokens)),
-          "gen_ai.usage.cache_read.input_tokens" =>
-            detail(details, [:cached_tokens, :cache_read_input_tokens]),
-          "gen_ai.usage.cache_write.input_tokens" =>
-            detail(details, [:cache_creation_input_tokens]),
-          "gen_ai.usage.reasoning.output_tokens" => detail(details, [:reasoning_tokens]),
-          "exagent.usage.status" => label(snapshot.usage_status),
-          "exagent.cost.cents" => number(snapshot.cost_cents),
-          "exagent.cost.status" => label(snapshot.cost_status)
-        },
-        quality_attributes(usage)
-      )
+      %{
+        "exagent.usage.input_tokens" => token(usage.input_tokens),
+        "exagent.usage.output_tokens" => token(usage.output_tokens)
+      }
+      |> Map.merge(accounting_attributes(snapshot, :confirmed))
+      |> Map.merge(quality_attributes(usage))
+    )
+  end
+
+  def model_result(operation, {:ok, snapshot}, model) do
+    attributes(
+      operation,
+      model_usage_attributes(snapshot.usage, model)
+      |> Map.merge(accounting_attributes(snapshot, :confirmed))
+      |> Map.merge(quality_attributes(snapshot.usage))
     )
   end
 
   def model_result(_, _, _), do: :ok
+
+  @doc false
+  def attempt_snapshot(previous, report) do
+    safely(:attempt_usage, previous, fn ->
+      case retained_report(report) do
+        nil -> previous
+        usage -> Usage.preserve_reported(previous, usage)
+      end
+    end)
+  end
+
+  @doc false
+  def attempt_result(nil, _model, _response, _previous), do: :ok
+
+  def attempt_result(operation, model, response, previous) do
+    safely(:attempt_result, :ok, fn ->
+      terminal = retained_report(response && response.usage)
+
+      usage =
+        if terminal,
+          do: Usage.preserve_reported(previous, terminal),
+          else: previous && Usage.partial(previous)
+
+      coverage = if Usage.complete?(usage), do: "complete", else: "partial"
+
+      quality =
+        if usage do
+          quality_attributes(usage)
+        else
+          quality_attributes(nil)
+          |> Map.put("exagent.usage.quality", "unknown")
+          |> Map.delete("exagent.usage.accounting_source")
+        end
+
+      attributes(
+        operation,
+        usage
+        |> available_report()
+        |> model_usage_attributes(model)
+        |> Map.merge(quality)
+        |> Map.put("exagent.usage.status", coverage)
+      )
+
+      if response, do: attempt_response(operation, response)
+    end)
+  end
+
+  defp retained_report(report) do
+    case Retention.retain_usage(report) do
+      {%Usage{} = usage, error} when error != :invalid_model_usage ->
+        usage |> Usage.qualify() |> Usage.for_export() |> available_report()
+
+      _ ->
+        nil
+    end
+  end
+
+  defp available_report(nil), do: nil
+
+  defp available_report(%Usage{} = usage) do
+    availability = usage.accounting["availability"]
+
+    details =
+      for {dimension, key} <- [
+            {"cache_read", "cached_tokens"},
+            {"cache_write", "cache_creation_input_tokens"},
+            {"reasoning", "reasoning_tokens"}
+          ],
+          availability[dimension] != "unavailable",
+          do: key
+
+    %{
+      usage
+      | input_tokens: if(availability["input"] != "unavailable", do: usage.input_tokens),
+        output_tokens: if(availability["output"] != "unavailable", do: usage.output_tokens),
+        details: Map.take(usage.details, details)
+    }
+  end
+
+  defp model_usage_attributes(usage, model) do
+    details = if match?(%Usage{}, usage), do: usage.details, else: %{}
+
+    %{
+      "gen_ai.usage.input_tokens" => input_tokens(usage, model),
+      "exagent.usage.reported_input_tokens" =>
+        if(usage && Usage.qualify(usage).accounting["quality"] == "reported",
+          do: token(usage.input_tokens)
+        ),
+      "exagent.usage.normalized_input_tokens" =>
+        if(usage && Usage.qualify(usage).accounting["quality"] == "normalized",
+          do: token(usage.input_tokens)
+        ),
+      "exagent.usage.input_tokens_semantics" => usage_input_semantics(usage, model),
+      "gen_ai.usage.output_tokens" => if(usage, do: token(usage.output_tokens)),
+      "gen_ai.usage.cache_read.input_tokens" =>
+        detail(details, [:cached_tokens, :cache_read_input_tokens]),
+      "gen_ai.usage.cache_write.input_tokens" => detail(details, [:cache_creation_input_tokens]),
+      "gen_ai.usage.reasoning.output_tokens" => detail(details, [:reasoning_tokens])
+    }
+  end
 
   defp quality_attributes(usage) do
     a = Usage.qualify(usage).accounting
@@ -797,12 +890,27 @@ defmodule ExAgent.Observability.OpenTelemetry do
   def response(nil, _response), do: :ok
 
   def response(operation, %Response{} = response) do
-    attributes(operation, %{
+    attributes(operation, response_attributes(response))
+    content(operation, :output_messages, response_messages(response))
+  end
+
+  defp attempt_response(%Operation{context: %{config: config}} = operation, response) do
+    attributes(operation, response_attributes(response))
+
+    if config.content do
+      # Provider replies enter this span before the run's retention boundary.
+      case Retention.check(response.parts, config.max_content_input_bytes, :response) do
+        :ok -> content(operation, :output_messages, response_messages(response))
+        {:error, _} -> diagnostic(:content_dropped, :output_messages)
+      end
+    end
+  end
+
+  defp response_attributes(response) do
+    %{
       "gen_ai.response.model" => label(response.model_name),
       "gen_ai.response.finish_reasons" => finish_reasons(response.finish_reason)
-    })
-
-    content(operation, :output_messages, response_messages(response))
+    }
   end
 
   @doc false

@@ -54,6 +54,14 @@ defmodule ExAgent.Models.Fallback do
   before the run deadline, Fallback skips the candidate's remaining retries
   and can send a request to the next configured model immediately.
 
+  With `:fallback_on_quota_denial` enabled, a confirmed host rate limiter
+  refusal skips the leaf's remaining retries and continues with compatible
+  backups. The default is `false`. The opt-in applies throughout that
+  group's subtree. An unacknowledged permit ends the request. If every
+  compatible leaf refuses before a dispatch, the run reports the shortest
+  finite quota delay, then `:queue_full` or `:infinity` if no leaf gave a
+  finite delay. Each dispatched attempt uses its own permit.
+
   The loop counts one admitted model request however many attempts it makes.
   When a candidate supplies updated state in `RequestError.model`, Fallback
   retains it in the group and checks that state's optional continuation
@@ -100,6 +108,7 @@ defmodule ExAgent.Models.Fallback do
 
   alias ExAgent.{Model, ModelProfile, RequestError}
   alias ExAgent.Message.{Response, Usage}
+  alias ExAgent.Run.RateAdmission
 
   @retry_statuses [408, 429, 500, 502, 503, 504, 529]
 
@@ -108,7 +117,8 @@ defmodule ExAgent.Models.Fallback do
             backoff_ms: 500,
             max_backoff_ms: 8_000,
             retry_statuses: @retry_statuses,
-            retry_transport: false
+            retry_transport: false,
+            fallback_on_quota_denial: false
 
   @type t :: %__MODULE__{
           models: [Model.model()],
@@ -116,7 +126,8 @@ defmodule ExAgent.Models.Fallback do
           backoff_ms: non_neg_integer(),
           max_backoff_ms: non_neg_integer(),
           retry_statuses: [pos_integer()],
-          retry_transport: boolean()
+          retry_transport: boolean(),
+          fallback_on_quota_denial: boolean()
         }
 
   @doc """
@@ -152,6 +163,7 @@ defmodule ExAgent.Models.Fallback do
 
   defp fallback_expectation(:retry_statuses), do: "a list of HTTP statuses from 100 to 599"
   defp fallback_expectation(:retry_transport), do: "a boolean"
+  defp fallback_expectation(:fallback_on_quota_denial), do: "a boolean"
 
   @impl true
   def request(model, messages, settings, params) do
@@ -181,7 +193,8 @@ defmodule ExAgent.Models.Fallback do
         {:error, _} = error ->
           error
 
-        {:terminal_error, _} = error when is_struct(child, __MODULE__) ->
+        {tag, _} = error
+        when is_struct(child, __MODULE__) and tag in [:terminal_error, :quota_denied] ->
           error
 
         :expired when is_struct(child, __MODULE__) ->
@@ -276,33 +289,96 @@ defmodule ExAgent.Models.Fallback do
 
   # --- attempts --------------------------------------------------------------
 
-  # Selection for a nested group is also used by ordinary requests, where leaf
-  # adapters may have no continuation callback.
   defp select(model, messages, settings, params, deadline) do
-    case first_candidate(model, messages, settings, params, deadline) do
+    case select_candidate(model, messages, settings, params, deadline, nil) do
       {:ok, _, _} -> :ok
       result -> result
     end
   end
 
   @doc false
-  def first_candidate(model, messages, settings, params, deadline) do
+  def authorize_first(model, messages, settings, params, gate) do
+    case select_candidate(model, messages, settings, params, gate.scope.deadline, gate) do
+      {:ok, path, %{permit: permit}} -> {:ok, %{gate | path: path, permit: permit}}
+      {tag, reason} when tag in [:rate_error, :quota_denied] -> {:error, reason}
+      {:error, reason} -> {:selection_error, RequestError.wrap(reason)}
+      :expired -> {:error, :deadline_exceeded}
+    end
+  end
+
+  # Use the same preflight walk for continuation validation and the first
+  # authorization. Only the latter carries a quota gate.
+  defp select_candidate(model, messages, settings, params, deadline, gate) do
+    gate = inherit_quota_policy(gate, model)
+
     model.models
     |> Enum.with_index()
     |> Enum.reduce_while(nil, fn {child, index}, skipped ->
       result =
-        if is_struct(child, __MODULE__),
-          do: first_candidate(child, messages, settings, params, deadline),
-          else: candidate_preflight(child, messages, settings, params, deadline)
+        if is_struct(child, __MODULE__) do
+          select_candidate(child, messages, settings, params, deadline, gate)
+        else
+          with :ok <- candidate_preflight(child, messages, settings, params, deadline),
+               {:ok, granted} <- permit_candidate(child, gate) do
+            {:ok, [], granted}
+          end
+        end
 
       case skip_mismatch(result) do
-        :ok -> {:halt, {:ok, child, [index]}}
-        {:ok, leaf, path} -> {:halt, {:ok, leaf, [index | path]}}
-        {:skip, error} -> {:cont, skipped || error}
-        result -> {:halt, result}
+        {:ok, path, granted} ->
+          {:halt, {:ok, [index | path], granted}}
+
+        {:quota_denied, _} = denial when gate.fallback? ->
+          {:cont, sooner_refusal(skipped, denial)}
+
+        {:quota_denied, reason} ->
+          {:halt, {:rate_error, reason}}
+
+        {:skip, error} ->
+          {:cont, skipped || error}
+
+        result ->
+          {:halt, result}
       end
     end)
   end
+
+  defp inherit_quota_policy(nil, _), do: nil
+
+  defp inherit_quota_policy(gate, model),
+    do: %{gate | fallback?: gate.fallback? or quota_fallback?(model)}
+
+  defp quota_fallback?(model), do: Map.get(model, :fallback_on_quota_denial, false)
+
+  defp permit_candidate(%__MODULE__{}, gate), do: {:ok, gate}
+  defp permit_candidate(_, nil), do: {:ok, nil}
+  defp permit_candidate(_, %{path: []} = gate), do: {:ok, gate}
+
+  defp permit_candidate(child, gate) do
+    case RateAdmission.authorize(gate, child) do
+      {:ok, permit} ->
+        {:ok, %{gate | path: [], permit: permit}}
+
+      {:error, {:rate_limited, _, _} = reason} when gate.fallback? ->
+        {:quota_denied, reason}
+
+      {:error, reason} ->
+        {:rate_error, reason}
+    end
+  end
+
+  defp sooner_refusal(
+         {:quota_denied, {:rate_limited, _, previous}} = skipped,
+         {:quota_denied, {:rate_limited, _, wait}} = denial
+       ) do
+    if wait_order(wait) < wait_order(previous), do: denial, else: skipped
+  end
+
+  defp sooner_refusal(_, denial), do: denial
+
+  defp wait_order(wait) when is_integer(wait), do: {0, wait}
+  defp wait_order(:queue_full), do: {1, 0}
+  defp wait_order(:infinity), do: {2, 0}
 
   defp candidate_preflight(child, messages, settings, params, deadline) do
     result =
@@ -330,6 +406,8 @@ defmodule ExAgent.Models.Fallback do
   defp skip_mismatch(result), do: result
 
   defp attempt(model, messages, settings, params, fun) do
+    params = %{params | rate_admission: inherit_quota_policy(params.rate_admission, model)}
+
     first =
       case params.rate_admission do
         %{path: [index | _]} -> index
@@ -391,7 +469,7 @@ defmodule ExAgent.Models.Fallback do
       {:skip, error} ->
         # Discard the remaining attempts for this candidate. A retry may
         # already have been scheduled before its updated state was checked.
-        rest = Enum.drop_while(rest, fn {next, _} -> next == index end)
+        rest = skip_retries(rest, index)
         attempt(rest, current, messages, settings, params, fun, skipped || error, last_error)
 
       :ok ->
@@ -404,7 +482,7 @@ defmodule ExAgent.Models.Fallback do
           settings,
           child_params,
           fun,
-          last_error
+          {skipped, last_error}
         )
 
       {:error, _} = error ->
@@ -423,19 +501,37 @@ defmodule ExAgent.Models.Fallback do
          settings,
          params,
          fun,
-         last_error
+         {skipped, last_error}
        ) do
     child = Enum.at(model.models, index)
     deadline = params.deadline
 
     case dispatch(child, settings, deadline, fn child, settings ->
-           fun.(child, settings, params)
+           with {:ok, gate} <- permit_candidate(child, params.rate_admission) do
+             fun.(child, settings, %{params | rate_admission: gate})
+           end
          end) do
       :expired ->
         expired_attempt(last_error, current)
 
       {:ok, child, result} ->
         {:ok, index, child, result, current, previous_usage(last_error)}
+
+      {:quota_denied, _} = denial when params.rate_admission.fallback? ->
+        attempt(
+          skip_retries(rest, index),
+          current,
+          messages,
+          settings,
+          later_attempt(params),
+          fun,
+          sooner_refusal(skipped, denial),
+          last_error
+        )
+
+      {tag, reason} when tag in [:quota_denied, :rate_error] ->
+        error = {:error, RequestError.wrap(reason, :rate_limiter)}
+        terminal_error(undispatched_error(error, previous_usage(last_error)), current)
 
       {:terminal_error, reason} ->
         error = error_coverage({:error, reason}, previous_usage(last_error))
@@ -510,11 +606,13 @@ defmodule ExAgent.Models.Fallback do
          fits_deadline?(delay, deadline) do
       {rest, delay}
     else
-      {Enum.drop_while(rest, fn {next, _} -> next == index end), 0}
+      {skip_retries(rest, index), 0}
     end
   end
 
   defp next_attempt(rest, _, _, _, _, _), do: {rest, 0}
+
+  defp skip_retries(rest, index), do: Enum.drop_while(rest, fn {next, _} -> next == index end)
 
   defp wait_for_retry(delay, started) do
     # Subtract whole elapsed milliseconds so the provider's minimum is preserved.
@@ -592,6 +690,9 @@ defmodule ExAgent.Models.Fallback do
   end
 
   defp public_result({:terminal_error, reason}), do: {:error, reason}
+
+  defp public_result({:quota_denied, reason}),
+    do: {:error, RequestError.wrap(reason, :rate_limiter)}
 
   defp public_result(:expired),
     do: {:error, %RequestError{provider: :fallback, reason: {:timeout, :total}}}
@@ -693,7 +794,8 @@ defmodule ExAgent.Models.Fallback do
           halt(continuation)
           :expired
 
-        {:suspended, {tag, _} = error, continuation} when tag in [:error, :terminal_error] ->
+        {:suspended, {tag, _} = error, continuation}
+        when tag in [:error, :terminal_error, :quota_denied] ->
           halt(continuation)
           error
 
@@ -779,6 +881,9 @@ defmodule ExAgent.Models.Fallback do
 
       not is_boolean(model.retry_transport) ->
         {:error, {:invalid_option, :retry_transport}}
+
+      not is_boolean(quota_fallback?(model)) ->
+        {:error, {:invalid_option, :fallback_on_quota_denial}}
 
       true ->
         Enum.reduce_while(model.models, :ok, fn child, :ok ->
