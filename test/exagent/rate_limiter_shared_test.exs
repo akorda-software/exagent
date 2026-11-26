@@ -1,0 +1,640 @@
+defmodule ExAgent.RateLimiterSharedTest do
+  use ExUnit.Case, async: false
+
+  alias ExAgent.{Continuation, Message, RateLimiter, RequestError, Run, RunError, Store}
+  alias ExAgent.Coordination.Flow
+  alias ExAgent.Message.Usage
+  alias ExAgent.Models.{Fallback, Test}
+  alias ExAgent.RateLimiter.Postgres
+
+  @repo ExAgent.TestRepo
+  @budget 5_000
+
+  defmodule ReplicaRepo do
+    use Ecto.Repo, otp_app: :exagent, adapter: Ecto.Adapters.Postgres
+  end
+
+  defmodule Probe do
+    @behaviour ExAgent.RateLimiter.Adapter
+
+    @impl true
+    def acquire(%{owner: owner} = probe, request, timeout) do
+      reply =
+        if probe[:backend],
+          do: Postgres.acquire(probe.backend, request, timeout),
+          else: Map.get(probe, :reply, :ok)
+
+      send(owner, {:quota_acquire, self(), request, timeout, reply})
+      if probe[:hold] == :acquire, do: wait()
+      reply
+    end
+
+    @impl true
+    def settle(%{owner: owner} = probe, key, id, outcome, _timeout) do
+      send(owner, {:quota_settle, self(), key, id, outcome})
+
+      if probe[:first_settlement] && :atomics.exchange(probe.first_settlement, 1, 1) == 0,
+        do: wait()
+
+      :ok
+    end
+
+    @impl true
+    def reset_cooldown(_probe, _key, _timeout), do: :ok
+
+    defp wait do
+      receive do
+        :ack -> :ok
+      end
+    end
+  end
+
+  defmodule InsertBarrierRepo do
+    defdelegate in_transaction?(), to: ExAgent.TestRepo
+    defdelegate transact(fun, opts), to: ExAgent.TestRepo
+
+    def query("WITH lease AS" <> _ = sql, params, opts) do
+      send(Process.get(__MODULE__), {:ready_to_insert, self()})
+
+      receive do
+        :insert -> ExAgent.TestRepo.query(sql, params, opts)
+      end
+    end
+
+    defdelegate query(sql, params, opts), to: ExAgent.TestRepo
+  end
+
+  setup do
+    start_supervised!({Registry, keys: :unique, name: __MODULE__.Registry})
+    :ok
+  end
+
+  test "shared configuration validates the adapter and timer options before IO" do
+    for shared <- [
+          [adapter: {Test, nil}],
+          [adapter: {Probe, %{}}, lease_ms: 0],
+          [adapter: {Probe, %{}}, timeout: :infinity]
+        ] do
+      assert_raise ArgumentError, ~r/RateLimiter shared/, fn ->
+        RateLimiter.child_spec(name: __MODULE__, limits: %{"test" => [rpm: 1]}, shared: shared)
+      end
+    end
+
+    assert_raise ArgumentError, ~r/:shared/, fn ->
+      RateLimiter.child_spec(
+        name: __MODULE__,
+        limits: %{"test" => [rpm: 1]},
+        max_queue: 1,
+        shared: [adapter: {Probe, %{}}]
+      )
+    end
+
+    name = limiter(:unconfigured, {Probe, %{owner: self()}}, limits: %{"elsewhere" => [rpm: 1]})
+    assert {:ok, %{request_count: 1}} = ExAgent.run(agent(name, "unlimited"), "input")
+    refute_received {:quota_acquire, _, _, _, _}
+  end
+
+  test "first permit ACK orders the C7 intent and bounds the physical attempt" do
+    store = ets_store()
+    config = continuation(store)
+
+    name =
+      limiter(:ack, {Probe, %{owner: self(), hold: :acquire}}, lease_ms: 20_000, timeout: 2_500)
+
+    owner = self()
+
+    model =
+      model(owner, :first, fn ->
+        receive do
+          :answer -> "confirmed"
+        end
+      end)
+
+    task = Task.async(fn -> ExAgent.run(agent(name, model), "input", continuation: config) end)
+    assert_receive {:quota_acquire, worker, %{id: id, ttl_ms: ttl}, budget, :ok}, @budget
+    assert budget in 1..2_500
+    assert ttl in 1..20_000
+    assert {:ok, %{effects: []}} = Continuation.get(store, config.id)
+    refute_received {:provider, _, _, _}
+    send(worker, :ack)
+
+    assert_receive {:provider, :first, provider, deadline}, @budget
+    assert deadline <= System.monotonic_time(:millisecond) + 20_000
+
+    assert {:ok, %{effects: [%{kind: :model, phase: :intent, state: :running}]}} =
+             Continuation.get(store, config.id)
+
+    send(provider, :answer)
+    assert {:ok, %{output: "confirmed", request_count: 1}} = Task.await(task)
+    assert_receive {:quota_settle, _, "test", ^id, {:attempted, _, nil}}
+    assert {:ok, %{status: :completed, effects: [_]}} = Continuation.get(store, config.id)
+  end
+
+  test "a shared acquisition bounded by the run deadline leaves no C7 intent" do
+    store = ets_store()
+    config = continuation(store)
+    name = limiter(:deadline, {Probe, %{owner: self(), hold: :acquire}})
+    deadline = System.monotonic_time(:millisecond) + 1_200
+    agent = agent(name, model(self(), :forbidden, fn -> "unexpected" end))
+
+    task =
+      Task.async(fn ->
+        ExAgent.run(agent, "input", continuation: config, deadline: deadline, stream_text: true)
+      end)
+
+    assert_receive {:quota_acquire, worker, %{ttl_ms: ttl}, budget, :ok}, @budget
+    assert budget in 1..1_200
+    assert ttl in 1..1_200
+    ref = Process.monitor(worker)
+
+    assert {:error, %RunError{reason: :deadline_exceeded, partial: %{request_count: 0}}} =
+             Task.await(task)
+
+    assert_receive {:DOWN, ^ref, :process, ^worker, :killed}
+    assert {:ok, %{effects: []}} = Continuation.get(store, config.id)
+    refute_received {:provider, _, _, _}
+  end
+
+  test "an expired shared permit between C7 intent and dispatch proves unused quota" do
+    store = ets_store()
+    config = continuation(store)
+    name = limiter(:expiry, {Probe, %{owner: self()}}, lease_ms: 1_200)
+    owner = self()
+    agent = %{agent(name, model(owner, :forbidden, fn -> "unexpected" end)) | name: config.id}
+    observe_intent(config.id, owner)
+
+    task = Task.async(fn -> ExAgent.run(agent, "input", continuation: config) end)
+    assert_receive {:quota_acquire, _, %{id: id, ttl_ms: ttl}, _, :ok}, @budget
+    assert_receive {:after_intent, runner}, @budget
+    assert {:ok, %{effects: [%{state: :running}]}} = Continuation.get(store, config.id)
+
+    Process.sleep(ttl + 1)
+    send(runner, :dispatch)
+    assert {:error, %RunError{reason: :deadline_exceeded}} = Task.await(task)
+    assert_receive {:quota_settle, _, "test", ^id, :unused}, @budget
+    refute_received {:provider, _, _, _}
+  end
+
+  test "a late settlement reuses the attempt identity and preserves observed usage" do
+    first = :atomics.new(1, [])
+    name = limiter(:settlement, {Probe, %{owner: self(), first_settlement: first}})
+    usage = %Usage{input_tokens: 7, output_tokens: 3}
+    response = response("observed", usage)
+    agent = agent(name, %Test{script: [response]})
+    deadline = System.monotonic_time(:millisecond) + 1_200
+
+    task = Task.async(fn -> ExAgent.run(agent, "input", deadline: deadline) end)
+    assert_receive {:quota_acquire, _, %{id: id}, _, :ok}, @budget
+
+    assert_receive {:quota_settle, worker, "test", ^id, {:attempted, {:reported, 10}, nil}},
+                   @budget
+
+    assert {:error, %RunError{reason: :deadline_exceeded, partial: partial}} = Task.await(task)
+    assert %Usage{input_tokens: 7, output_tokens: 3} = partial.usage
+    assert Message.Response.text(partial.pending_response) == "observed"
+
+    assert_receive {:quota_settle, retry, "test", ^id, {:attempted, {:reported, 10}, nil}},
+                   @budget
+
+    assert retry != worker
+  end
+
+  for stream? <- [false, true] do
+    @tag stream?: stream?
+    test "fallback reserves a fresh permit for each retry and backup (stream: #{stream?})",
+         %{stream?: stream?} do
+      name = limiter(:fallback, {Probe, %{owner: self()}}, limits: %{"test" => [tpm: 1_000]})
+      failure = %RequestError{provider: :test, reason: :busy, status: 500}
+
+      response = response("backup", Usage.normalized(%{input_tokens: 2, output_tokens: 3}))
+
+      primary = %Test{script: List.duplicate(Test.stream([], {:error, failure}), 2)}
+      backup = %Test{script: [response]}
+
+      group =
+        Fallback.new(
+          models: [Fallback.new(models: [primary], max_retries: 1, backoff_ms: 0), backup],
+          max_retries: 0
+        )
+
+      assert {:ok, %{output: "backup", request_count: 1}} =
+               ExAgent.run(agent(name, group), "input", stream_text: stream?)
+
+      ids =
+        for usage <- [:unknown, :unknown, {:normalized, 5}] do
+          assert_receive {:quota_acquire, _, %{id: id, estimated_tokens: tokens}, _, :ok}
+          assert tokens > 32
+          assert_receive {:quota_settle, _, "test", ^id, {:attempted, ^usage, nil}}
+          id
+        end
+
+      assert length(Enum.uniq(ids)) == 3
+      refute_received {:quota_acquire, _, _, _, _}
+    end
+  end
+
+  test "Flow certifies a shared quota refusal and continues its collect policy" do
+    store = ets_store()
+
+    config =
+      Map.take(continuation(store), [:store, :id, :policy, :durability, :expires_at, :lease_ms])
+
+    owner = self()
+    name = limiter(:flow, {Probe, %{owner: owner, reply: {:deny, :infinity}}})
+    blocked = agent(name, model(owner, :forbidden, fn -> "unexpected" end))
+    other = ExAgent.new(model: %Test{label: "done"})
+
+    flow =
+      Flow.new(
+        id: "shared-quota",
+        version: "1",
+        kind: :parallel,
+        failure_policy: :collect,
+        max_concurrency: 1,
+        steps: [step("A", blocked), step("B", other)]
+      )
+
+    assert {:ok, result} = Flow.run(flow, "input", continuation: config)
+
+    assert [
+             %{status: :failed, error: %{"details" => %{"reason" => "rate_limited"}}},
+             %{status: :succeeded, output: "done"}
+           ] = result.steps
+
+    assert {:ok, %{effects: [%{kind: :model}]}} = Continuation.get(store, config.id)
+    assert {:ok, ^result} = Flow.resume(flow, result.continuation, continuation: config)
+    refute_received {:provider, _, _, _}
+  end
+
+  describe "PostgreSQL" do
+    @describetag :postgres
+
+    setup do
+      for sql <- Postgres.migration_sql(:up, version: 1), do: @repo.query!(sql)
+      opts = Keyword.take(@repo.config(), [:username, :password, :database, :hostname, :port])
+      start_supervised!({ReplicaRepo, [pool_size: 2] ++ opts})
+      scope = Run.new_id("shared_account")
+
+      %{
+        a: Postgres.new(@repo, scope: scope),
+        b: Postgres.new(ReplicaRepo, scope: scope),
+        scope: scope
+      }
+    end
+
+    test "two Registry limiters on separate pools cannot dispatch simultaneously at concurrency one",
+         %{a: a, b: b} do
+      first = limiter(:replica_a, {Postgres, a})
+      second = limiter(:replica_b, {Postgres, b})
+      owner = self()
+
+      hold =
+        model(owner, :first, fn ->
+          receive do
+            :answer -> "first"
+          end
+        end)
+
+      task = Task.async(fn -> ExAgent.run(agent(first, hold), "input") end)
+      assert_receive {:provider, :first, provider, _}, @budget
+
+      other = agent(second, model(owner, :second, fn -> "second" end))
+
+      assert {:error,
+              %RunError{reason: {:rate_limited, "test", wait}, partial: %{request_count: 0}}} =
+               ExAgent.run(other, "input", stream_text: true)
+
+      assert wait > 0
+      refute_received {:provider, :second, _, _}
+      send(provider, :answer)
+      assert {:ok, %{output: "first"}} = Task.await(task)
+      assert {:ok, %{output: "second"}} = ExAgent.run(other, "input", stream_text: true)
+      assert_received {:provider, :second, _, _}
+    end
+
+    test "a committed quota ACK lost before the C7 intent leaves a hold and no model effect",
+         %{a: a, b: b} do
+      store = Store.scoped({Store.Postgres, @repo}, Run.new_id("quota_store"))
+      config = %{continuation(store) | durability: :durable}
+      name = limiter(:lost_ack, {Probe, %{owner: self(), hold: :acquire, backend: a}})
+      other = limiter(:replica_b, {Postgres, b})
+      model = model(self(), :unconfirmed, fn -> "unexpected" end)
+      task = Task.async(fn -> ExAgent.run(agent(name, model), "input", continuation: config) end)
+
+      assert_receive {:quota_acquire, worker, %{id: id}, _, :ok}, @budget
+      assert {:ok, %{effects: []}} = Continuation.get(store, config.id)
+      assert [[false]] = rows("SELECT settled FROM exagent_quota_attempts WHERE id = $1", [id])
+      Process.exit(worker, :kill)
+
+      assert {:error, %RunError{reason: :rate_limiter_unavailable, partial: %{request_count: 0}}} =
+               Task.await(task)
+
+      assert {:ok, %{effects: []}} = Continuation.get(store, config.id)
+
+      assert {:error, %RunError{reason: {:rate_limited, "test", _}}} =
+               ExAgent.run(agent(other, model), "input")
+
+      refute_received {:provider, _, _, _}
+    end
+
+    test "concurrent admissions read committed occupancy after the bucket lock", %{
+      b: b,
+      scope: scope
+    } do
+      owner = self()
+      a = Postgres.new(InsertBarrierRepo, scope: scope)
+
+      first =
+        Task.async(fn ->
+          Process.put(InsertBarrierRepo, owner)
+          Postgres.acquire(a, request(%{concurrency: 1}), @budget)
+        end)
+
+      assert_receive {:ready_to_insert, worker}, @budget
+      second = Task.async(fn -> Postgres.acquire(b, request(%{concurrency: 1}), @budget) end)
+
+      assert eventually(fn ->
+               sql =
+                 "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND NOT granted)"
+
+               @repo.query!(sql, [], log: false).rows == [[true]]
+             end)
+
+      send(worker, :insert)
+      assert :ok = Task.await(first)
+      assert {:deny, _} = Task.await(second)
+    end
+
+    test "a refused fallback attempt cannot reuse the first provider permit", %{a: a} do
+      name = limiter(:fallback_db, {Postgres, a}, limits: %{"test" => [rpm: 1]})
+      owner = self()
+      failure = %RequestError{provider: :test, reason: :busy, status: 500}
+      primary = model(owner, :primary, fn -> Test.stream([], {:error, failure}) end)
+      backup = model(owner, :backup, fn -> "unexpected" end)
+      group = Fallback.new(models: [primary, backup], max_retries: 0)
+
+      assert {:error, %RunError{reason: {:rate_limited, "test", _}, partial: %{request_count: 1}}} =
+               ExAgent.run(agent(name, group), "input", stream_text: true)
+
+      assert_received {:provider, :primary, _, _}
+      refute_received {:provider, :backup, _, _}
+    end
+
+    test "expiry releases concurrency while an unconfirmed attempt still consumes RPM", %{
+      a: a,
+      b: b
+    } do
+      first = request(%{rpm: 2, concurrency: 1})
+      second = request(first.limits)
+      assert :ok = Postgres.acquire(a, first, @budget)
+      assert {:deny, _} = Postgres.acquire(b, second, @budget)
+
+      assert [[60_000]] =
+               rows(
+                 """
+                 SELECT extract(epoch FROM charged_until - expires_at)::bigint * 1000
+                 FROM exagent_quota_attempts WHERE id = $1
+                 """,
+                 [first.id]
+               )
+
+      @repo.query!(
+        "UPDATE exagent_quota_attempts SET expires_at = clock_timestamp() WHERE id = $1",
+        [first.id]
+      )
+
+      assert :ok = Postgres.acquire(b, second, @budget)
+      assert :ok = Postgres.settle(b, second.key, second.id, {:attempted, :unknown, nil}, @budget)
+      assert {:deny, wait} = Postgres.acquire(a, request(first.limits), @budget)
+      assert wait in 1..60_000
+    end
+
+    test "first settlement wins, unknown keeps the estimate and a duplicate grant cannot dispatch",
+         %{a: a, b: b} do
+      first = request(%{tpm: 100}, 80)
+      too_large = request(first.limits, 101)
+      assert {:deny, :infinity} = Postgres.acquire(a, too_large, @budget)
+      assert :ok = Postgres.acquire(a, first, @budget)
+      assert {:deny, _} = Postgres.acquire(b, request(first.limits, 30), @budget)
+
+      assert :ok =
+               Postgres.settle(
+                 b,
+                 first.key,
+                 first.id,
+                 {:attempted, {:normalized, 20}, nil},
+                 @budget
+               )
+
+      assert {:error, :rate_limiter_unavailable} =
+               Postgres.acquire(b, %{first | estimated_tokens: 1}, @budget)
+
+      assert :ok =
+               Postgres.settle(
+                 a,
+                 first.key,
+                 first.id,
+                 {:attempted, {:reported, 0}, 4_294_967_296},
+                 @budget
+               )
+
+      assert [["80", "20", "normalized", true]] = receipt(first)
+
+      second = request(first.limits, 80)
+      assert :ok = Postgres.acquire(b, second, @budget)
+      assert :ok = Postgres.settle(a, second.key, second.id, {:attempted, :unknown, nil}, @budget)
+      assert [["80", nil, "unknown", true]] = receipt(second)
+      assert {:deny, _} = Postgres.acquire(a, request(first.limits, 1), @budget)
+    end
+
+    test "a shared cooldown reset keeps RPM charges and an unused release restores them", %{
+      a: a,
+      b: b
+    } do
+      first = request(%{rpm: 2})
+      used = request(first.limits)
+      assert :ok = Postgres.acquire(a, first, @budget)
+      assert :ok = Postgres.acquire(b, used, @budget)
+
+      assert :ok =
+               Postgres.settle(
+                 b,
+                 used.key,
+                 used.id,
+                 {:attempted, {:reported, 0}, 4_294_967_296},
+                 @budget
+               )
+
+      assert [["1", "0", "reported", true]] = receipt(used)
+      assert {:deny, :infinity} = Postgres.acquire(b, request(first.limits), @budget)
+
+      name = limiter(:reset, {Postgres, b}, limits: %{"test" => [rpm: 2]})
+      assert :ok = RateLimiter.reset_cooldown(name, "test")
+      assert {:deny, wait} = Postgres.acquire(a, request(first.limits), @budget)
+      assert is_integer(wait) and wait > 0
+      assert :ok = Postgres.settle(a, first.key, first.id, :unused, @budget)
+      assert :ok = Postgres.acquire(b, request(first.limits), @budget)
+    end
+
+    test "bounded cleanup preserves live attempts and late settlement cannot recreate a receipt",
+         %{a: a} do
+      old = request(%{rpm: 2})
+      live = request(old.limits)
+      assert :ok = Postgres.acquire(a, old, @budget)
+      assert :ok = Postgres.acquire(a, live, @budget)
+
+      @repo.query!(
+        "UPDATE exagent_quota_attempts SET retain_until = clock_timestamp() WHERE id = $1",
+        [old.id]
+      )
+
+      assert {:ok, count} = Postgres.cleanup_expired(@repo, 1000)
+      assert count >= 1
+      assert [] = receipt(old)
+      assert [[_, nil, nil, false]] = receipt(live)
+
+      assert :ok =
+               Postgres.settle(
+                 a,
+                 old.key,
+                 old.id,
+                 {:attempted, {:reported, 0}, 4_294_967_296},
+                 @budget
+               )
+
+      assert [] = receipt(old)
+      assert :ok = Postgres.acquire(a, request(old.limits), @budget)
+    end
+  end
+
+  defp limiter(key, adapter, opts \\ []) do
+    {limits, opts} = Keyword.pop(opts, :limits, %{"test" => [concurrency: 1]})
+    name = {:via, Registry, {__MODULE__.Registry, key}}
+
+    start_supervised!(
+      {RateLimiter, name: name, limits: limits, shared: [adapter: adapter] ++ opts}
+    )
+
+    name
+  end
+
+  defp model(owner, label, answer) do
+    %Test{
+      script: [
+        fn _, params ->
+          send(owner, {:provider, label, self(), params.deadline})
+          answer.()
+        end
+      ]
+    }
+  end
+
+  defp agent(name, model) when is_binary(model), do: agent(name, %Test{label: model})
+
+  defp agent(name, model),
+    do: ExAgent.new(model: model, rate_limiter: name, model_settings: [max_tokens: 32])
+
+  defp response(text, usage),
+    do:
+      Message.new_response([%Message.Part.Text{content: text}],
+        finish_reason: :stop,
+        usage: usage
+      )
+
+  defp ets_store do
+    start_supervised!({Store.ETS, name: __MODULE__.Store})
+    Store.scoped({Store.ETS, __MODULE__.Store}, "shared-quota")
+  end
+
+  defp continuation(store) do
+    %{
+      store: store,
+      id: Run.new_id("quota_test"),
+      durability: :ephemeral,
+      expires_at: nil,
+      lease_ms: 30_000,
+      definition: %{"id" => "quota-test", "version" => "1"},
+      policy: %{"id" => "quota-test", "version" => "1"},
+      model_ref: %{"id" => "test", "version" => "1"},
+      model_codec: codec()
+    }
+  end
+
+  defp step(id, agent) do
+    %{
+      id: id,
+      agent: agent,
+      definition: %{"id" => id, "version" => "1"},
+      policy: %{"id" => "quota-test", "version" => "1"},
+      model_ref: %{"id" => "test", "version" => "1"},
+      output_ref: %{"id" => "text", "version" => "1"},
+      model_codec: codec()
+    }
+  end
+
+  defp codec do
+    %{
+      dump: fn model -> {:ok, %{"index" => model.index}} end,
+      load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
+    }
+  end
+
+  defp eventually(fun, tries \\ 100) do
+    cond do
+      fun.() ->
+        true
+
+      tries == 0 ->
+        false
+
+      true ->
+        Process.sleep(10)
+        eventually(fun, tries - 1)
+    end
+  end
+
+  defp observe_intent(agent, owner) do
+    handler = make_ref()
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:exagent, :model, :request, :start],
+        fn
+          _, _, %{agent: ^agent}, _ ->
+            send(owner, {:after_intent, self()})
+
+            receive do
+              :dispatch -> :ok
+            end
+
+          _, _, _, _ ->
+            :ok
+        end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+  end
+
+  defp request(limits, tokens \\ 1),
+    do: %{
+      id: Run.new_id("attempt"),
+      key: "test",
+      limits: limits,
+      estimated_tokens: tokens,
+      ttl_ms: 30_000
+    }
+
+  defp receipt(request),
+    do:
+      rows(
+        """
+        SELECT estimated_tokens::text, usage_tokens::text, usage_quality, settled
+        FROM exagent_quota_attempts WHERE id = $1
+        """,
+        [request.id]
+      )
+
+  defp rows(sql, params), do: @repo.query!(sql, params).rows
+end

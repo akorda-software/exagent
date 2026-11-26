@@ -289,8 +289,8 @@ defmodule ExAgent.Model do
           {:ok, Message.Response.t(), model()} | {:error, ExAgent.RequestError.t()}
   def request(%mod{} = model, messages, settings, %{rate_admission: gate} = params)
       when not is_nil(gate) and mod != ExAgent.Models.Fallback do
-    ExAgent.Run.RateAdmission.sync(model, settings, gate, fn settings ->
-      request(model, messages, settings, %{params | rate_admission: nil})
+    ExAgent.Run.RateAdmission.sync(model, settings, gate, fn settings, deadline ->
+      request(model, messages, settings, %{params | rate_admission: nil, deadline: deadline})
     end)
   end
 
@@ -315,8 +315,12 @@ defmodule ExAgent.Model do
           Enumerable.t()
   def request_stream(%mod{} = model, messages, settings, %{rate_admission: gate} = params)
       when not is_nil(gate) and mod != ExAgent.Models.Fallback do
-    ExAgent.Run.RateAdmission.stream(model, settings, gate, fn settings ->
-      request_stream(model, messages, settings, %{params | rate_admission: nil})
+    ExAgent.Run.RateAdmission.stream(model, settings, gate, fn settings, deadline ->
+      request_stream(model, messages, settings, %{
+        params
+        | rate_admission: nil,
+          deadline: deadline
+      })
     end)
   end
 

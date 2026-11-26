@@ -119,7 +119,8 @@ defmodule ExAgent do
   must be a non-negative integer (default 1). Use zero to disable output retries.
 
   `:rate_limiter` addresses a host-supervised local `ExAgent.RateLimiter`
-  by registered atom, via name or PID. Delegated agents inherit it.
+  by registered atom, via name or PID. Delegated agents inherit it. A limiter
+  configured with a shared adapter coordinates with other replicas.
 
   `:handoffs` is a list of `ExAgent.Handoff` destinations for volatile turns.
   A generated transfer tool lets the current model ask a specialist to

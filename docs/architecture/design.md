@@ -670,6 +670,17 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   `reset_cooldown/3` tiene un `:timeout` de control de 5 s por defecto.
   Devuelve `:rate_limiter_unavailable` ante ausencia antes del despacho y
   `:result_unconfirmed` si se pierde el acuse de un reset enviado.
+- `ExAgent.RateLimiter.Adapter`: ampliación optativa del limitador nombrado.
+  Autoriza un ID nuevo por intento físico con plazo relativo y TTL. Un acuse
+  perdido impide el despacho y deja la posible reserva hasta su caducidad.
+  El primer acuse precede al contador y al intent C7. El plazo del modelo se
+  acota por el permiso. Un terminal idempotente conserva el primer informe y
+  su calidad. El uso desconocido mantiene el cargo estimado.
+- `ExAgent.RateLimiter.Postgres`: serializa por ámbito y clave en el Repo del
+  host. La admisión comprueba en una transacción RPM, TPM, concurrencia y
+  cooldown con reloj SQL. Informa el rechazo al momento. Un permiso huérfano
+  suelta concurrencia al vencer y conserva su cargo hasta un minuto más.
+  El host usa la misma política en todas las réplicas y programa el barrido.
 - `ExAgent.Models.Test`: modelo guionizado sin red.
 - `ExAgent.Observability.ReqLLM` (+ `.Metrics` y `.Maintenance`): el bridge OTel integrado.
 
@@ -2337,11 +2348,11 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Sin replay implícito de efectos:** reanudar nunca vuelve a ejecutar una tool
   cuyo resultado no está confirmado.
 - **Sin fork ni parche de ReqLLM** (principio 6).
-- **A2A y distribución entre nodos:** fuera del núcleo actual; el
-  [roadmap](../development/roadmap.md) los evalúa como funciones posteriores. De
-  la distribución, 3.0 solo trae el registro de Conversations en el clúster
-  (F3.4): sin colocación por hash, recuperación automática tras la caída de un
-  nodo ni Jobs distribuidos.
+- **A2A y distribución entre nodos:** el registro de Conversations en el
+  clúster (F3.4) y la cuota de proveedor optativa coordinan réplicas. La
+  colocación por hash, la recuperación automática tras caer un nodo, el
+  reparto de Jobs y A2A quedan para una fase posterior.
+  [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
 
@@ -2426,6 +2437,26 @@ Reabrir uno exige una entrada en el registro de decisiones.
   Las pruebas del Plug cubren dos principales, páginas en dos réplicas,
   cambios de permiso, cancelación y plazo. C7 comprueba rechazo y
   conciliación con ETS y PostgreSQL 17.4 privado.
+
+### 2026-11-26 — Cuota de proveedor entre réplicas (ola 19)
+
+- **Problema.** Dos limitadores con concurrencia 1 despacharon a la misma
+  cuenta simulada mientras el primer intento seguía activo.
+- **Decisión.** Una transacción en el Repo del host reserva por ámbito y clave.
+  Usa un ID distinto por intento y el reloj SQL para caducar. El primer acuse
+  autoriza el intent C7. La liquidación idempotente conserva uso cualificado,
+  uso desconocido o prueba de permiso sin despacho. La ruta local conserva FIFO.
+- **Alternativas.** Registrar un PID remoto liga despacho y recuperación a un
+  nodo. Un contador compartido sin permisos caducables retiene cupo tras caer
+  un dueño. Reintentar la adquisición tras perder su acuse arriesga dos permisos.
+- **Impacto y migración.** Opt-in con migración SQL propia y el mismo nombre
+  local para los agentes. El presupuesto relativo acota el backend y la vida
+  del permiso acota el intento. Se reutilizan los errores de disponibilidad,
+  plazo y cuota, y el formato C7. Las réplicas comparten política y base.
+  [Migración](../guides/migration.md#share-provider-quotas-in-postgresql)
+- **Evidencia.** `rate_limiter_shared_test.exs` comprueba dos pools y dos
+  limitadores Registry en PostgreSQL 17.4 privado, C7 con ETS y PostgreSQL,
+  expiración, ACK y liquidación. Fallback usa un permiso por intento en ambos modos.
 
 ### 2026-11-26 — Correcciones de QA de la ola 18
 

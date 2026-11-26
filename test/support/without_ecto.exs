@@ -25,6 +25,7 @@ assert {:ok, _, %{compile_warnings: [], runtime_warnings: []}} =
 
 refute Code.ensure_loaded?(ExAgent.OutputSchema.EctoAdapter)
 refute Code.ensure_loaded?(ExAgent.Tool.ResultStore.Postgres)
+refute Code.ensure_loaded?(ExAgent.RateLimiter.Postgres)
 refute Code.ensure_loaded?(Oban)
 refute Code.ensure_loaded?(ExAgent.Jobs.Durable)
 

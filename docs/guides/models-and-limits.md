@@ -1021,9 +1021,69 @@ partial result. A complete provider reply is diagnostic in
 `partial.pending_response`. An incomplete terminal keeps its own reason.
 An open durable intent requires reconciliation before resuming.
 
-A granted permit survives a limiter restart. Resume uses the host's current
-limiter, and a restart resets quota history and cooldowns. Other nodes and
-processes that bypass the limiter consume upstream quota independently.
+A granted local permit survives a limiter restart. Resume uses the host's
+current limiter, and a local restart resets quota history and cooldowns.
+
+### Share a provider quota across replicas
+
+Set `shared:` on the supervised limiter. The PostgreSQL adapter uses the
+host's Ecto Repo. Install its [quota schema](migration.md#share-provider-quotas-in-postgresql)
+and start the Repo, Registry and supervisor before accepting requests.
+Use the same database, scope, keys and limits in every participating replica.
+A scope identifies one provider account or a host-defined quota partition.
+
+```elixir
+alias ExAgent.RateLimiter
+alias ExAgent.RateLimiter.Postgres
+
+account = "provider-account-1"
+name = {:via, Registry, {MyApp.TenantQuotas, account}}
+handle = Postgres.new(MyApp.Repo, scope: account)
+
+{:ok, _limiter} =
+  DynamicSupervisor.start_child(
+    MyApp.TenantQuotaSupervisor,
+    {RateLimiter,
+     name: name,
+     limits: %{"test" => [rpm: 60, tpm: 100_000, concurrency: 4]},
+     shared: [adapter: {Postgres, handle}, lease_ms: 120_000, timeout: 5_000]}
+  )
+
+agent = ExAgent.new(model: "test", rate_limiter: name, model_settings: [max_tokens: 512])
+{:ok, result} = ExAgent.run(agent, "Hello")
+```
+
+Shared admission returns a quota refusal immediately. `{:rate_limited, key,
+wait_ms}` gives a retry hint based on the committed state. A terminal can free
+concurrency sooner. `:infinity` covers estimates above the entire TPM budget
+and cooldowns that require a reset. Use `RateLimiter.reset_cooldown/3` on any
+replica to clear the shared cooldown. Other quota charges stay in effect.
+
+`:lease_ms` caps the model attempt and is shortened by the remaining run
+deadline. `:timeout` caps backend operations and is also limited by the time
+left on the permit. Both options use positive milliseconds. Fallback obtains
+a fresh permit for each physical attempt. The first acquire must commit and
+acknowledge before the run counts a model request or writes its first C7
+intent. An unacknowledged acquire returns `:rate_limiter_unavailable`, or
+`:deadline_exceeded` if the attempt's deadline elapsed. Only acknowledged
+attempts reach the provider. Resume follows the usual C7 recovery rules.
+
+PostgreSQL releases unsettled concurrency when the lease expires. The RPM
+charge and the token estimate then last one more minute. An acknowledged
+terminal frees concurrency immediately and caps the remaining charge at
+one minute from settlement. A confirmed unused permit drops its charge.
+The first settlement wins and records the reported total and its quality.
+An unknown total keeps the estimate. The run's usage ledger remains separate
+from quota accounting. If settlement reaches the deadline, the run retains
+observed usage. It retries an unacknowledged report in the background with
+the same attempt ID and a bounded budget.
+
+Schedule `Postgres.cleanup_expired(MyApp.Repo, 500)` on the host to reclaim
+expired attempts and cooldowns in batches. Changing a limiter's local name
+or restarting its process preserves quota for the same database scope.
+A provider may continue processing after the host stops waiting. Only calls
+using this quota count toward its reservations. Custom backends implement
+`ExAgent.RateLimiter.Adapter`.
 
 ### Allocate a limiter per tenant
 

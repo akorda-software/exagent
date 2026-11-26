@@ -19,6 +19,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- Opt in to cross-replica provider quotas with `RateLimiter.Adapter` and the
+  PostgreSQL adapter. Each physical attempt uses an expiring permit with
+  idempotent, qualified settlement. The first permit is acknowledged before
+  writing the C7 intent. Local limiter configurations keep their FIFO queues.
+  [Migration](guides/migration.md#share-provider-quotas-in-postgresql)
+
 - Sandbox read and capture tools bound each lookup to 5,000 ms or half the
   remaining tool budget, whichever is shorter. A timeout is a confirmed
   query error in C7. [Migration](guides/migration.md#opt-in-to-isolated-code-execution)

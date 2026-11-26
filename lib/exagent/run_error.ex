@@ -76,13 +76,14 @@ defmodule ExAgent.RunError do
   `{:model_request_failed, %ExAgent.RequestError{reason: :context_overflow}}`.
   The `RequestError` in `reason` carries the diagnostic with its `model` field nil.
 
-  A local quota refusal gives `{:rate_limited, key, wait}`. The wait is a
+  A quota refusal gives `{:rate_limited, key, wait}`. The wait is a
   delay in milliseconds, `:infinity` for an impossible reservation or
   unschedulable cooldown, or `:queue_full`. A stopped limiter gives
-  `:rate_limiter_unavailable`. A quota reply that misses the run deadline
-  gives `:deadline_exceeded`. A refusal before the first intent adds no
-  model request or cost. A settlement timeout preserves observed usage and
-  puts a complete provider reply in `partial.pending_response`. A confirmed
+  `:rate_limiter_unavailable`. An unacknowledged shared permit gives the same
+  error while there is time left on the attempt. A quota reply that misses
+  the deadline gives `:deadline_exceeded`. A refusal before the first intent
+  adds no model request or cost. Settlement at the deadline preserves observed
+  usage and puts a complete provider reply in `partial.pending_response`. A confirmed
   incomplete terminal keeps its `{:incomplete_response, finish}` reason.
 
   For a workflow step refused before its next intent, the step's portable

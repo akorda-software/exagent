@@ -1,6 +1,6 @@
 defmodule ExAgent.RateLimiter do
   @moduledoc """
-  A supervised, node-local FIFO admission queue shared by agent definitions.
+  Supervised provider quota admission shared by agent definitions.
 
       {ExAgent.RateLimiter,
        name: MyApp.ModelQuota,
@@ -10,19 +10,28 @@ defmodule ExAgent.RateLimiter do
   atom or a `{:via, Registry, {registry, tenant}}` name to follow replacements.
   Keys are provider strings or `{provider, model}` string pairs. A provider
   uses one granularity. Unconfigured keys pass through. Each configured limit is a
-  positive integer. The one-minute rolling window rounds expiry up to the next
-  second. A TPM estimate uses the request projection and output cap, or the
+  positive integer. A TPM estimate uses the request projection and output cap, or the
   configured `:default_output_tokens` estimate (4096) when no cap is set.
 
-  The queue holds at most `:max_queue` waiters per key (default 1024).
+  The default limiter coordinates a FIFO queue on this node. The one-minute
+  window rounds expiry up to the next second. The queue holds at most
+  `:max_queue` waiters per key (default 1024).
   A zero-argument `:clock` can supply monotonic milliseconds for quota time.
   Reservation, authorization and settlement replies share the run deadline
   on the VM monotonic clock. An unused permit expires at that deadline.
   The limiter still applies a dispatched attempt's settlement if it receives
   the report late. Missing terminal usage leaves the estimate charged.
+
+  To share quota across replicas, configure `shared: [adapter: {module, handle}]`. Each
+  replica keeps a local registered name and uses the same backend scope and
+  limits. See `ExAgent.RateLimiter.Adapter` and `ExAgent.RateLimiter.Postgres`.
+  Shared admission returns quota refusals immediately. `:lease_ms` (120,000)
+  caps each attempt and `:timeout` (5,000) caps backend calls. Both are nested
+  under `:shared`. Use `:clock` and `:max_queue` in local mode.
   """
   use GenServer
   alias ExAgent.{CallTimeout, Options, ServerCall}
+  alias ExAgent.RateLimiter.Shared
 
   @type key :: String.t() | {String.t(), String.t()}
   @type name :: atom() | {:via, module(), term()}
@@ -62,7 +71,7 @@ defmodule ExAgent.RateLimiter do
 
   defp config!(opts) do
     opts =
-      Options.validate!(opts, "RateLimiter", [:name, :limits, :clock, :max_queue], [
+      Options.validate!(opts, "RateLimiter", [:name, :limits, :clock, :max_queue, :shared], [
         :name,
         :limits
       ])
@@ -116,6 +125,14 @@ defmodule ExAgent.RateLimiter do
          }}
       end)
 
+    shared = Shared.config!(opts[:shared])
+
+    check!(
+      is_nil(shared) or not Enum.any?([:clock, :max_queue], &Keyword.has_key?(opts, &1)),
+      :shared,
+      "options without :clock or :max_queue"
+    )
+
     clock = Keyword.get(opts, :clock, fn -> System.monotonic_time(:millisecond) end)
     max_queue = Keyword.get(opts, :max_queue, 1024)
     check!(is_function(clock, 0), :clock, "a zero-argument monotonic millisecond clock")
@@ -127,6 +144,7 @@ defmodule ExAgent.RateLimiter do
        leases: %{},
        deadlines: :gb_trees.empty(),
        deadline_timer: nil,
+       shared: shared,
        clock: clock,
        vm_clock?: not Keyword.has_key?(opts, :clock),
        max_queue: max_queue
@@ -140,11 +158,28 @@ defmodule ExAgent.RateLimiter do
   def reserve(name, identity, input, output, deadline) do
     if remaining(deadline) == 0,
       do: @deadline_error,
-      else: call(name, {:reserve, identity, input, output, deadline}, deadline)
+      else: reserve_before_deadline(name, identity, input, output, deadline)
+  end
+
+  defp reserve_before_deadline(name, identity, input, output, deadline) do
+    case call(name, {:reserve, identity, input, output, deadline}, deadline) do
+      {:shared, shared, key, limits, tokens} ->
+        {:ok, Shared.permit(shared, key, limits, tokens, deadline)}
+
+      reply ->
+        reply
+    end
   end
 
   @doc false
   def dispatch(nil), do: :ok
+
+  def dispatch(%Shared{request: %{key: key}} = permit) do
+    case Shared.authorize(permit) do
+      {:deny, wait} -> reject(key, wait)
+      reply -> reply
+    end
+  end
 
   def dispatch({pid, ref, deadline, _}) do
     if remaining(deadline) == 0,
@@ -157,6 +192,7 @@ defmodule ExAgent.RateLimiter do
   # limiter is suspended and processes the expiry before the start cast.
   @doc false
   def started(nil), do: :ok
+  def started(%Shared{} = permit), do: Shared.started(permit)
 
   def started({pid, ref, deadline, marker}) do
     with false <- remaining(deadline) == 0,
@@ -170,15 +206,28 @@ defmodule ExAgent.RateLimiter do
   end
 
   @doc false
-  def finish(nil, _), do: :ok
+  def finish(permit, outcome, usage \\ nil)
+  def finish(nil, _, _), do: :ok
+
+  def finish(%Shared{request: %{key: key}} = permit, {_, hint} = outcome, usage) do
+    reply = Shared.finish(permit, outcome, usage)
+    if reply == :ok and is_integer(hint) and hint > 0, do: event(:cooldown, key, hint)
+    reply
+  end
 
   # Always send the terminal. Abandoning its reply does not withdraw the
   # report, and the start cast and terminal arrive in sender order.
-  def finish({pid, ref, deadline, _}, outcome), do: call(pid, {:finish, ref, outcome}, deadline)
+  def finish({pid, ref, deadline, _}, outcome, _),
+    do: call(pid, {:finish, ref, outcome}, deadline)
 
   @doc false
   def release(nil), do: :ok
+  def release(%Shared{} = permit), do: Shared.release(permit)
   def release({pid, ref, _, _}), do: GenServer.cast(pid, {:finish, ref, :unknown})
+
+  @doc false
+  def attempt_deadline(%Shared{deadline: deadline}, _), do: deadline
+  def attempt_deadline(_, deadline), do: deadline
 
   @doc """
   Clears a configured key's provider cooldown and wakes its queue. RPM, TPM
@@ -189,15 +238,19 @@ defmodule ExAgent.RateLimiter do
   `:infinity` or an integer in `0..4_294_967_295` milliseconds. An absent limiter
   returns `{:error, :rate_limiter_unavailable}`. Without a reply after dispatch,
   returns `{:error, :result_unconfirmed}`. The limiter may still apply the reset.
+  With a shared adapter, the reset applies across replicas and also uses the
+  configured backend timeout.
   """
   @spec reset_cooldown(server(), key(), keyword()) ::
           :ok | {:error, :unknown_key | :rate_limiter_unavailable | :result_unconfirmed}
   def reset_cooldown(name, key, opts \\ []) do
     opts = Options.validate!(opts, "RateLimiter.reset_cooldown", timeout: CallTimeout.default())
     timeout = CallTimeout.validate!(opts[:timeout])
+    deadline = if timeout == :infinity, do: :infinity, else: now() + timeout
 
     case ServerCall.call(name, {:reset_cooldown, key}, timeout, :result_unconfirmed) do
       {:error, :unavailable} -> {:error, :rate_limiter_unavailable}
+      {:shared, shared} -> Shared.reset(shared, key, deadline)
       reply -> reply
     end
   end
@@ -261,11 +314,12 @@ defmodule ExAgent.RateLimiter do
       is_nil(bucket) ->
         {:reply, {:ok, nil}, state}
 
+      state.shared ->
+        tokens = estimate_tokens(bucket.limits, input, output)
+        {:reply, {:shared, state.shared, key, bucket.limits, tokens}, state}
+
       true ->
-        tokens =
-          if bucket.limits[:tpm],
-            do: input + (output || bucket.limits[:default_output_tokens] || 4096),
-            else: 0
+        tokens = estimate_tokens(bucket.limits, input, output)
 
         now = state.clock.()
         bucket = prune(bucket, now)
@@ -305,6 +359,13 @@ defmodule ExAgent.RateLimiter do
 
   def handle_call({:finish, ref, outcome}, _, state),
     do: {:reply, :ok, finish_lease(state, ref, outcome)}
+
+  def handle_call({:reset_cooldown, key}, _, %{shared: shared} = state) when not is_nil(shared) do
+    reply =
+      if Map.has_key?(state.buckets, key), do: {:shared, shared}, else: {:error, :unknown_key}
+
+    {:reply, reply, state}
+  end
 
   def handle_call({:reset_cooldown, key}, _, state) do
     case Map.fetch(state.buckets, key) do
@@ -585,7 +646,13 @@ defmodule ExAgent.RateLimiter do
   end
 
   defp remaining(nil), do: :infinity
-  defp remaining(deadline), do: max(0, deadline - System.monotonic_time(:millisecond))
+  defp remaining(deadline), do: max(0, deadline - now())
+  defp now, do: System.monotonic_time(:millisecond)
+
+  defp estimate_tokens(%{tpm: _} = limits, input, output),
+    do: input + (output || limits[:default_output_tokens] || 4096)
+
+  defp estimate_tokens(_, _, _), do: 0
 
   defp refusal(key, wait, 0) do
     event(:reject, key, wait)

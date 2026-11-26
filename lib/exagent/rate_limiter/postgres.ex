@@ -1,0 +1,291 @@
+if Code.ensure_loaded?(Ecto) do
+  defmodule ExAgent.RateLimiter.Postgres do
+    @moduledoc """
+    Shared provider admission on the host's PostgreSQL Ecto Repo.
+
+        handle = ExAgent.RateLimiter.Postgres.new(MyApp.Repo, scope: "provider-account-1")
+
+        {ExAgent.RateLimiter,
+         name: MyApp.Quota,
+         limits: %{"openai" => [rpm: 60, tpm: 100_000, concurrency: 4]},
+         shared: [adapter: {ExAgent.RateLimiter.Postgres, handle}]}
+
+    Apply `migration_sql/2` in a locked host migration on the same search
+    path. Use one stable scope per account with identical key granularity
+    and limits on every replica. Start the Repo before accepting runs. The
+    adapter uses the Repo's registered pool and READ COMMITTED transactions.
+
+    PostgreSQL serializes each bucket and sets expiry using its own clock.
+    An unsettled permit occupies concurrency until expiry and charges RPM
+    and estimated TPM through one minute after expiry. A terminal releases
+    concurrency and shortens the rolling charge to at most one minute from
+    settlement. An explicitly unused permit releases all capacity. Retries
+    of a settlement preserve the first report and its cooldown. Schedule
+    `cleanup_expired/2` to remove expired evidence in bounded batches.
+    """
+
+    @behaviour ExAgent.RateLimiter.Adapter
+
+    alias ExAgent.{CallTimeout, Options}
+
+    @enforce_keys [:repo, :scope]
+    defstruct @enforce_keys
+    @opaque t :: %__MODULE__{}
+    @label "RateLimiter.Postgres"
+    @max_timer_ms 4_294_967_295
+    @private_query [log: false, telemetry_event: nil]
+    @unavailable {:error, :rate_limiter_unavailable}
+    @unconfirmed {:error, :result_unconfirmed}
+
+    @doc "Builds a handle scoped to a nonempty provider account identifier."
+    @spec new(module(), keyword()) :: t()
+    def new(repo, opts) do
+      opts = Options.validate!(opts, @label, [:scope], [:scope])
+
+      Options.check!(
+        is_atom(repo) and Code.ensure_loaded?(repo) and function_exported?(repo, :query, 3) and
+          function_exported?(repo, :transact, 2) and function_exported?(repo, :in_transaction?, 0),
+        @label,
+        :repo,
+        "a PostgreSQL Ecto Repo"
+      )
+
+      scope = opts[:scope]
+      Options.check!(is_binary(scope) and scope != "", @label, :scope, "a nonempty binary")
+      %__MODULE__{repo: repo, scope: :crypto.hash(:sha256, scope)}
+    end
+
+    @doc "Versioned statements for a host migration. Down deletes all shared quota evidence."
+    @spec migration_sql(:up | :down, keyword()) :: [String.t()]
+    def migration_sql(:up, version: 1) do
+      [
+        """
+        CREATE TABLE IF NOT EXISTS exagent_quota_attempts (
+          bucket bytea NOT NULL,
+          id bytea NOT NULL,
+          expires_at timestamptz NOT NULL,
+          charged_until timestamptz NOT NULL,
+          retain_until timestamptz NOT NULL,
+          estimated_tokens numeric NOT NULL,
+          usage_tokens numeric,
+          usage_quality text,
+          settled boolean NOT NULL DEFAULT false,
+          PRIMARY KEY (bucket, id)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS exagent_quota_bucket ON exagent_quota_attempts (bucket, retain_until)",
+        "CREATE INDEX IF NOT EXISTS exagent_quota_expiry ON exagent_quota_attempts (retain_until)",
+        """
+        CREATE TABLE IF NOT EXISTS exagent_quota_cooldowns (
+          bucket bytea PRIMARY KEY,
+          until_at timestamptz NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS exagent_quota_cooldown_expiry ON exagent_quota_cooldowns (until_at)"
+      ]
+    end
+
+    def migration_sql(:down, version: 1),
+      do: [
+        "DROP TABLE IF EXISTS exagent_quota_cooldowns",
+        "DROP TABLE IF EXISTS exagent_quota_attempts"
+      ]
+
+    @status """
+    WITH stamp AS (SELECT clock_timestamp() AS at), occupancy AS (
+      SELECT count(*) FILTER (WHERE NOT settled AND expires_at > at) AS active,
+             min(expires_at) FILTER (WHERE NOT settled AND expires_at > at) AS next_slot,
+             count(*) FILTER (WHERE charged_until > at) AS requests,
+             min(charged_until) FILTER (WHERE charged_until > at) AS next_charge,
+             coalesce(sum(coalesce(usage_tokens, estimated_tokens))
+               FILTER (WHERE charged_until > at), 0) AS tokens
+      FROM exagent_quota_attempts CROSS JOIN stamp
+      WHERE bucket = $1 AND retain_until > at
+    )
+    SELECT active, requests, tokens::text,
+           coalesce(ceil(extract(epoch FROM next_slot - at) * 1000)::bigint, 0),
+           coalesce(ceil(extract(epoch FROM next_charge - at) * 1000)::bigint, 0),
+           CASE WHEN until_at = 'infinity'::timestamptz THEN -1
+                WHEN until_at > at THEN ceil(extract(epoch FROM until_at - at) * 1000)::bigint
+                ELSE 0 END
+    FROM stamp CROSS JOIN occupancy
+    LEFT JOIN exagent_quota_cooldowns ON bucket = $1
+    """
+
+    @impl true
+    def acquire(%__MODULE__{} = handle, request, timeout) do
+      if request.limits[:tpm] && request.estimated_tokens > request.limits.tpm do
+        {:deny, :infinity}
+      else
+        transaction(handle, request.key, timeout, @unavailable, fn repo, bucket, opts ->
+          with {:ok, %{rows: [status]}} <- repo.query(@status, [bucket], opts) do
+            case wait(status, request) do
+              0 -> insert(repo, bucket, request, opts)
+              delay -> {:ok, {:deny, delay}}
+            end
+          end
+        end)
+      end
+    end
+
+    defp wait([_, _, _, _, _, -1], _), do: :infinity
+
+    defp wait([active, requests, tokens, slot_ms, window_ms, cooldown_ms], request) do
+      %{limits: limits, estimated_tokens: estimate} = request
+      slots = if limits[:concurrency] && active >= limits.concurrency, do: slot_ms, else: 0
+
+      window =
+        if (limits[:rpm] && requests >= limits.rpm) ||
+             (limits[:tpm] && String.to_integer(tokens) + estimate > limits.tpm),
+           do: window_ms,
+           else: 0
+
+      max(cooldown_ms, max(slots, window))
+    end
+
+    defp insert(repo, bucket, request, opts) do
+      sql = """
+      WITH lease AS (SELECT clock_timestamp() + $3::bigint * interval '1 millisecond' AS expiry)
+      INSERT INTO exagent_quota_attempts
+        (bucket, id, expires_at, charged_until, retain_until, estimated_tokens)
+      SELECT $1, $2, expiry, expiry + interval '1 minute', expiry + interval '1 minute',
+             ($4::text)::numeric
+      FROM lease ON CONFLICT (bucket, id) DO NOTHING
+      """
+
+      params = [bucket, request.id, request.ttl_ms, Integer.to_string(request.estimated_tokens)]
+
+      case repo.query(sql, params, opts) do
+        {:ok, %{num_rows: 1}} -> {:ok, :ok}
+        _ -> @unavailable
+      end
+    end
+
+    @impl true
+    def settle(%__MODULE__{} = handle, key, id, outcome, timeout) do
+      {unused?, tokens, quality, hint} = settlement(outcome)
+
+      transaction(handle, key, timeout, @unconfirmed, fn repo, bucket, opts ->
+        sql = """
+        UPDATE exagent_quota_attempts SET settled = true, usage_tokens = ($4::text)::numeric,
+          usage_quality = $5,
+          charged_until = CASE WHEN $3::boolean THEN clock_timestamp()
+            ELSE least(charged_until, clock_timestamp() + interval '1 minute') END
+        WHERE bucket = $1 AND id = $2 AND NOT settled AND retain_until > clock_timestamp()
+        """
+
+        case repo.query(sql, [bucket, id, unused?, tokens, quality], opts) do
+          {:ok, %{num_rows: 1}} when is_integer(hint) and hint > 0 ->
+            cooldown(repo, bucket, hint, opts)
+
+          {:ok, _} ->
+            {:ok, :ok}
+
+          error ->
+            error
+        end
+      end)
+    end
+
+    defp settlement(:unused), do: {true, nil, nil, nil}
+    defp settlement({:attempted, :unknown, hint}), do: {false, nil, "unknown", hint}
+
+    defp settlement({:attempted, {quality, tokens}, hint}),
+      do: {false, Integer.to_string(tokens), Atom.to_string(quality), hint}
+
+    defp cooldown(repo, bucket, hint, opts) do
+      sql = """
+      INSERT INTO exagent_quota_cooldowns (bucket, until_at)
+      VALUES ($1, CASE WHEN $2::bigint IS NULL THEN 'infinity'::timestamptz
+        ELSE clock_timestamp() + $2::bigint * interval '1 millisecond' END)
+      ON CONFLICT (bucket) DO UPDATE SET until_at =
+        greatest(exagent_quota_cooldowns.until_at, EXCLUDED.until_at)
+      """
+
+      with {:ok, _} <- repo.query(sql, [bucket, if(hint <= @max_timer_ms, do: hint)], opts),
+           do: {:ok, :ok}
+    end
+
+    @impl true
+    def reset_cooldown(%__MODULE__{} = handle, key, timeout) do
+      transaction(handle, key, timeout, @unconfirmed, fn repo, bucket, opts ->
+        sql = "DELETE FROM exagent_quota_cooldowns WHERE bucket = $1"
+        with {:ok, _} <- repo.query(sql, [bucket], opts), do: {:ok, :ok}
+      end)
+    end
+
+    @doc "Removes up to `limit` expired attempts and `limit` expired cooldowns across the Repo."
+    @spec cleanup_expired(module(), 1..1000) ::
+            {:ok, non_neg_integer()} | {:error, :rate_limiter_unavailable}
+    def cleanup_expired(repo, limit \\ 100) do
+      Options.check!(limit in 1..1000, @label, :limit, "1 to 1000 rows")
+      opts = query_opts(CallTimeout.default())
+
+      with {:ok, attempts} <-
+             delete_expired(
+               repo,
+               "exagent_quota_attempts",
+               "retain_until",
+               "bucket, id",
+               limit,
+               opts
+             ),
+           {:ok, cooldowns} <-
+             delete_expired(repo, "exagent_quota_cooldowns", "until_at", "bucket", limit, opts) do
+        {:ok, attempts + cooldowns}
+      else
+        _ -> @unavailable
+      end
+    end
+
+    defp delete_expired(repo, table, expiry, key, limit, opts) do
+      # All SQL identifiers are constants from cleanup_expired/2.
+      sql = """
+      WITH batch AS (
+        SELECT #{key} FROM #{table} WHERE #{expiry} <= statement_timestamp()
+        ORDER BY #{expiry}, #{key} LIMIT $1 FOR UPDATE SKIP LOCKED
+      )
+      DELETE FROM #{table} WHERE (#{key}) IN (SELECT #{key} FROM batch)
+      """
+
+      with {:ok, %{num_rows: count}} <- repo.query(sql, [limit], opts), do: {:ok, count}
+    rescue
+      _ -> @unavailable
+    catch
+      :exit, _ -> @unavailable
+    end
+
+    defp transaction(%{repo: repo, scope: scope}, key, timeout, failure, operation) do
+      bucket = :crypto.hash(:sha256, :erlang.term_to_binary({scope, key}, [:deterministic]))
+      <<lock::signed-64, _::binary>> = bucket
+      opts = query_opts(timeout)
+
+      # A nested transaction could return a grant before commit. Take the lock
+      # in its own statement so READ COMMITTED sees the preceding writer.
+      if repo.in_transaction?() do
+        @unavailable
+      else
+        case repo.transact(fn -> locked(repo, bucket, lock, opts, operation) end, opts) do
+          {:ok, receipt} -> receipt
+          _ -> failure
+        end
+      end
+    rescue
+      _ -> failure
+    catch
+      :exit, _ -> failure
+    end
+
+    defp locked(repo, bucket, lock, opts, operation) do
+      sql = "SELECT current_setting('transaction_isolation'), pg_advisory_xact_lock($1::bigint)"
+
+      case repo.query(sql, [lock], opts) do
+        {:ok, %{rows: [["read committed", _]]}} -> operation.(repo, bucket, opts)
+        _ -> @unavailable
+      end
+    end
+
+    defp query_opts(timeout),
+      do: [deadline: System.monotonic_time(:millisecond) + timeout] ++ @private_query
+  end
+end

@@ -52,6 +52,31 @@ For an unfinished persisted handoff, retain its configured limiter reference.
 Use a stable registered name when the handoff must reopen after process
 replacement. [Per-tenant quotas](models-and-limits.md#allocate-a-limiter-per-tenant)
 
+### Share provider quotas in PostgreSQL
+
+Install the optional quota schema in a locked Ecto migration on the Repo
+and search path shared by all participants.
+
+```elixir
+def up do
+  Enum.each(ExAgent.RateLimiter.Postgres.migration_sql(:up, version: 1), &execute/1)
+end
+
+def down do
+  Enum.each(ExAgent.RateLimiter.Postgres.migration_sql(:down, version: 1), &execute/1)
+end
+```
+
+For each account, drain local traffic and let its rolling charges and
+cooldowns expire before switching admission to shared mode. Start every
+participating limiter with the same database scope, keys and limits.
+Keep existing atom or Registry references on agent definitions and durable
+handoffs. Existing local limiter configurations continue to use FIFO queues.
+The quota migration adds its own tables. Continuation records restore with
+their existing formats. Drain shared traffic before rollback. The down
+migration deletes the quota evidence and cooldowns.
+[Configuration](models-and-limits.md#share-a-provider-quota-across-replicas)
+
 ### Emit explicit model finishes
 
 Supply `finish_reason: :stop` or `:tool_calls` when returning a complete

@@ -96,7 +96,8 @@ defmodule ExAgent.Run.RateAdmission do
     case start_attempt(model, gate) do
       {:ok, permit} ->
         try do
-          result = dispatch.(Model.attempt_settings(model, settings, gate.scope.deadline))
+          deadline = RateLimiter.attempt_deadline(permit, gate.scope.deadline)
+          result = dispatch.(Model.attempt_settings(model, settings, deadline), deadline)
           settle(permit, result)
         after
           RateLimiter.release(permit)
@@ -111,7 +112,9 @@ defmodule ExAgent.Run.RateAdmission do
     Stream.flat_map([:open], fn _ ->
       case start_attempt(model, gate) do
         {:ok, permit} ->
-          dispatch.(Model.attempt_settings(model, settings, gate.scope.deadline))
+          deadline = RateLimiter.attempt_deadline(permit, gate.scope.deadline)
+
+          dispatch.(Model.attempt_settings(model, settings, deadline), deadline)
           |> Stream.transform(
             fn -> permit end,
             fn event, permit ->
@@ -128,7 +131,7 @@ defmodule ExAgent.Run.RateAdmission do
 
   defp settle(permit, {ok, %Response{} = response, model} = terminal)
        when ok in [:ok, :response] do
-    case RateLimiter.finish(permit, {tokens(response.usage), nil}) do
+    case RateLimiter.finish(permit, {tokens(response.usage), nil}, response.usage) do
       {:error, :deadline_exceeded} when Model.complete_finish?(response.finish_reason) ->
         {:error,
          %RequestError{
@@ -149,19 +152,19 @@ defmodule ExAgent.Run.RateAdmission do
        ) do
     hint = if status in [429, 503] and is_integer(ms) and ms >= 0, do: ms
 
-    total =
+    {total, usage} =
       case {error.reason, error.partial_response} do
         {:context_overflow, %Response{usage: usage}} ->
-          rejection_tokens(usage)
+          {rejection_tokens(usage), usage}
 
         {{:incomplete_response, _}, %Response{usage: usage}} ->
-          tokens(usage)
+          {tokens(usage), usage}
 
         _ ->
-          nil
+          {nil, nil}
       end
 
-    RateLimiter.finish(permit, {total, hint})
+    RateLimiter.finish(permit, {total, hint}, usage)
     terminal
   end
 
