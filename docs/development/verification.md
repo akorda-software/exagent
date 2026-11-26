@@ -76,6 +76,20 @@ snippets, R3, evals y load smoke), `suite`
   con los ocho casos de [`package_manifest/1`](../../examples/testing_audit_harness.exs)
   (incluido C7) en cada uno, en destinos aislados. Descarga tooling y deps.
 
+## Canario de ReqLLM main
+
+Ejecuta `bin/check-req-llm-main` con el tooling de
+[entorno](environment.md) y acceso a GitHub y Hex. Toma las fuentes actuales,
+incluidos los archivos nuevos visibles a Git. En una copia temporal en `/tmp`
+resuelve la rama `main` oficial, compila y ejecuta el gate R1.2 y la suite
+offline de ExAgent. La suite incluye los perfiles de loopback. El pin y lock
+del checkout quedan intactos.
+
+El comando presenta el SHA resuelto, los fallos por fase y el resultado de
+ExUnit. Devuelve un código distinto de cero ante cualquier fallo. Descarta la
+copia al salir y deja los logs en la ruta impresa. La conexión de red sirve
+para resolver dependencias. Las pruebas omiten proveedores reales y PostgreSQL.
+
 ## Cómo leer el resultado
 
 Cada ejecución deja su evidencia en `.exagent-local/checks/<timestamp>-<pid>/`:

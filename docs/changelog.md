@@ -33,6 +33,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   describes the existing contract. Transition properties exercise ETS and
   PostgreSQL with the test-only StreamData dependency.
 
+- `mix exagent.doctor` reports an optional `model.lifecycle` warning when
+  the selected model is retired or has a retirement date in the local LLMDB
+  catalogue. JSON v1 keeps the same overall verdict and exit-code rules.
+  [Migration](guides/migration.md#read-model-retirement-warnings)
+- `bin/check-req-llm-main` records the upstream revision, checks the R1.2
+  envelope and runs the offline suite against ReqLLM `main` in a temporary copy.
+
 - `Guardrail.stream/3` reviews provisional answer and commentary in byte- and
   time-bounded windows. A veto stops model consumption and withholds the
   rejected window from events, partial responses, OTel content and cassettes.

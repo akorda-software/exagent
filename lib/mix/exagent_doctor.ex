@@ -86,7 +86,7 @@ defmodule ExAgent.Mix.Doctor do
             if(present, do: :ok, else: :unverified),
             "Supply the provider key through the environment or the host adapter; validity requires a separate provider check."
           )
-        ]
+        ] ++ lifecycle_checks(resolved)
 
       :unlisted ->
         [
@@ -103,6 +103,52 @@ defmodule ExAgent.Mix.Doctor do
   rescue
     _ -> invalid_profile()
   end
+
+  defp lifecycle_checks(%LLMDB.Model{provider: provider, id: id}) do
+    with {:ok, entry} <- LLMDB.model(provider, id) do
+      lifecycle = entry.lifecycle || %{}
+      retires_at = retirement_date(lifecycle[:retires_at])
+
+      state =
+        cond do
+          LLMDB.Model.retired?(entry) -> :retired
+          retires_at -> :retirement_scheduled
+          true -> nil
+        end
+
+      if state do
+        details = %{
+          provider: entry.provider,
+          model: entry.id,
+          state: state,
+          retires_at: retires_at,
+          replacement: lifecycle[:replacement]
+        }
+
+        [
+          row(
+            "model.lifecycle",
+            :warning,
+            "Review the local catalogue's retirement information and move to a supported model.",
+            details,
+            false
+          )
+        ]
+      else
+        []
+      end
+    else
+      {:error, _} -> []
+    end
+  end
+
+  defp retirement_date(date) when is_binary(date) do
+    if match?({:ok, _}, Date.from_iso8601(date)) or
+         match?({:ok, _, _}, DateTime.from_iso8601(date)),
+       do: date
+  end
+
+  defp retirement_date(_), do: nil
 
   defp resolve_catalogue("test", []), do: Model.resolve("test")
   defp resolve_catalogue("test:" <> _ = spec, []), do: Model.resolve(spec)

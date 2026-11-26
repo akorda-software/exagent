@@ -770,6 +770,11 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 `mix exagent.doctor` usa la resolución del adapter y las capacidades del catálogo
 local. El perfil describe la admisión. La observación del sobre R1.2 en un endpoint
 real pertenece a la cualificación de ese endpoint.
+Para el modelo configurado en Doctor, `model.lifecycle` avisa si LLMDB
+determina que está retirado o si el catálogo trae una fecha de retirada válida.
+La fila es opcional. Proyecta el ID canónico, el estado, la fecha y el reemplazo
+cuando constan. El resultado general conserva el dictamen de las comprobaciones
+obligatorias. Un modelo ajeno al catálogo carece de evidencia de retirada.
 
 **Responsabilidad.** Frontera de *una* interacción con el proveedor: el core entrega
 mensajes canónicos y `ModelRequestParameters` y recibe una `Message.Response`
@@ -2339,6 +2344,56 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
 - Las copias en memoria y la serialización son posteriores a la materialización; no hay una cota dura de RAM antes de decodificar.
 - Los callbacks del host que ya han empezado no se interrumpen. Tampoco hay CAS global entre la fila de Session y la del agente.
 
+### Respuestas de modelo diferidas (future)
+
+La primera adopción sería opt-in en `Jobs.Durable` y en Eval cuando use ese
+backend. Queda condicionada a una versión oficial de ReqLLM que incluya ambas
+APIs y se cualifique con el pin nuevo. En `main`, Responses permite someter,
+consultar y cancelar por ID en el mismo proyecto. Batch de Bedrock devuelve un
+ARN y permite leer estados y decodificar resultados Converse por `record_id`.
+El host prepara y custodia los objetos S3. La primera entrega usaría
+respuestas buffered y Bedrock de texto. [ReqLLM #1303](https://github.com/agentjido/req_llm/pull/1303)
+· [ReqLLM #1301](https://github.com/agentjido/req_llm/pull/1301)
+
+1. **Admisión y envío.** Confirmar el intent C7 y su reserva antes de enviar.
+   Ligar la huella de la petición y la hoja al ámbito del proveedor que puede
+   consultarla de nuevo. Tras el acuse, guardar por CAS una referencia acotada
+   al ID de Responses o al ARN y `record_id` de Bedrock. Guardar la clave de
+   envío autorizada para Bedrock y las referencias S3 si hacen falta. El diario
+   protege estas referencias. Las credenciales quedan en el host.
+2. **Espera.** Un acuse sin terminal deja el efecto abierto y consultable. Jobs
+   confirma `retry_at` con el reloj del Store, suelta el claim y vuelve a
+   consultar bajo la autoridad de Recovery. La consulta tiene un plazo propio
+   y respeta el vencimiento original. Un wake duplicado puede volver a leer el
+   mismo handle. El CAS acepta el terminal una vez para el intent y la hoja
+   originales. Los eventos exponen el estado sin las referencias del proveedor.
+3. **Terminal.** Normalizar la respuesta mediante ReqLLM publicado y pasarla
+   por los mismos controles de portabilidad, retención, argumentos R1.2 y
+   guardrails que una respuesta buffered viva. Un éxito completo va por la
+   conciliación de modelo de la hoja. Un batch parcialmente completado se
+   resuelve por ítem con evidencia de su `record_id`. Un fallo o cancelación
+   remota confirmada necesita una transición de cierre con evidencia propia.
+   El uso desconocido sigue siendo desconocido. La liquidación aplica solo
+   la evidencia cualificada del intento original.
+4. **Pérdida de acuse y cierre.** Antes de guardar un handle solo hay un
+   intent incierto. En OpenAI queda en Recovery hasta verificar el ID por una
+   vía autorizada. Para Bedrock, persistir `clientRequestToken` permite
+   investigar el envío con su garantía de idempotencia. Cualquier método para
+   recuperar el ARN con ese token requiere cualificación antes de usarlo.
+   Un timeout, un 404, la caducidad de los datos o un acuse perdido no prueban
+   que el trabajo no se ejecutó. Cancelar o vencer el run conserva la evidencia
+   y nunca vuelve a abrirlo. La cancelación remota, si se admite, requiere una
+   orden autorizada y un acuse verificable.
+   [OpenAI Background mode](https://developers.openai.com/api/docs/guides/background)
+   · [Bedrock CreateModelInvocationJob](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_CreateModelInvocationJob.html)
+
+La implementación futura debe definir la transición y el formato versionado
+del acuse pendiente en C7, con lectura de Frame3/10/11 ya publicados. La
+cualificación debe cubrir pérdida de acuse antes y después del CAS, entrega
+duplicada, pérdida de acceso al handle y carreras de cancelación y terminal
+en ETS y PostgreSQL. Se requiere loopback con stock y cualificación real
+opt-in para ambos proveedores. La propuesta se queda en diseño.
+
 ## 9. Coordinación multiagente, trabajos en segundo plano y evaluaciones
 
 **Responsabilidad.** Componer agentes sin un motor de grafos: delegar un subagente
@@ -3140,6 +3195,41 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-26 — Retirada de modelos en Doctor y canario de ReqLLM (ola 27)
+
+- **Problema.** Doctor mostraba capacidades sin proyectar la evidencia de
+  retirada. El pin estable tampoco detectaba divergencias futuras por sí solo.
+- **Decisión.** Avisar por el modelo resuelto en el catálogo local. Usar
+  `LLMDB.Model.retired?/1` para evaluar el estado efectivo y proyectar fechas
+  ISO 8601. El canario copia las fuentes actuales y resuelve ReqLLM `main`
+  en esa copia. Registra compilación, R1.2 y suite offline.
+- **Alternativas.** El catálogo stock permite evitar una tabla de fechas
+  propia y consultas a proveedores. La copia temporal permite seguir probando
+  el grafo publicado en el checkout principal.
+- **Impacto y migración.** El JSON v1 admite la fila opcional
+  `model.lifecycle` con estado `warning`. El veredicto general sigue usando
+  las comprobaciones obligatorias. El canario es una herramienta de desarrollo
+  [con ejecución documentada](../development/verification.md#canario-de-reqllm-main).
+- **Evidencia.** Doctor comprueba una retirada efectiva, un aviso por alias
+  desde la config del host, el override CLI y la privacidad de IDs ajenos al
+  catálogo. El resultado del canario consta en el
+  [roadmap](../development/roadmap.md#estado).
+
+### 2026-11-26 — Diseño de respuestas de modelo diferidas (ola 27, propuesta 5)
+
+- **Problema.** Conciliar una petición diferida requiere preservar el acuse
+  remoto y poder releer su desenlace después de reiniciar el worker.
+- **Decisión.** Diseñar la espera como parte del intento de modelo C7,
+  con consulta por referencia y `retry_at` durable. Queda pendiente la
+  publicación y cualificación de las APIs stock.
+- **Alternativas.** Un bucle dentro del worker perdería el acuse al reiniciar.
+  Usar una tool diferida cambiaría la identidad y la contabilidad del intento.
+- **Impacto y migración.** Diseño futuro. Los lectores de frames publicados
+  serán un criterio de aceptación de la implementación.
+- **Evidencia.** [OpenAI Responses #1303](https://github.com/agentjido/req_llm/pull/1303)
+  y [Bedrock batch #1301](https://github.com/agentjido/req_llm/pull/1301)
+  documentan dos formas de referencia y de recuperar el estado.
 
 ### 2026-11-26 — Cualificación G3 de multimedia (ola 26)
 

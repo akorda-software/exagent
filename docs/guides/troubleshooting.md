@@ -15,6 +15,9 @@ endpoint can establish that it preserves the envelope.
 An ID absent from the local catalogue gives an `unverified` model profile.
 Doctor skips the stock resolver's unverified-ID fallback, whose warning can
 include the supplied argument.
+For a retired model or a model with a scheduled retirement, the optional
+`model.lifecycle` warning includes the canonical catalogue ID, the retirement
+date and a suggested replacement where available.
 
 ExAgent accepts per-run Stores and application-chosen supervisor names. To
 inspect a particular installation, share its descriptors with the task in
@@ -80,7 +83,7 @@ No model requests are made. Credential checks inspect environment presence.
 For CI, compile the consumer first and run `mix exagent.doctor --json`.
 The version 1 JSON contains `status` for the CI verdict and a `checks`
 array. Each row has `id`, `status`, `required`, `action` and `details`.
-Exit 0 allows `unverified` observations and missing optional packages. A
+Exit 0 allows `warning`, `unverified` and missing optional packages. A
 `missing` required check or bad invocation exits nonzero. For a deployment
 that needs an optional feature, assert its specific row in CI.
 

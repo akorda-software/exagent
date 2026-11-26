@@ -2122,6 +2122,15 @@ Continuation.decide(store, request, :approve, actor: actor, authorize: authorize
 A grant returns `{:ok, actor_id}` with a UTF-8 string of 1–512 bytes. Any other
 return denies the decision with `{:error, :unauthorized}`.
 
+### Read model retirement warnings
+
+Doctor's JSON v1 may add a `model.lifecycle` row with `status: "warning"`
+and `required: false`. If you validate individual rows in CI, allow
+`warning` for this row. Its details identify the model and report
+`state` as `retired` or `retirement_scheduled`. `retires_at` and
+`replacement` are null when the catalogue has no usable value.
+[Doctor](troubleshooting.md#inspect-an-installation)
+
 ### Models: one-line form, profiles and reasoning
 
 `ExAgent.new(model: "anthropic:claude-sonnet-5-5", tools: tools)` now runs tools

@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  printf '%s\n' \
+    'Usage: bin/check-req-llm-main' \
+    'Compile and test this checkout with upstream ReqLLM main in a temporary copy.' \
+    'Requires Git, compatible Elixir/OTP, Hex and Rebar. Downloads dependencies.' \
+    'Runs the R1.2 gate and offline suite and prints the location of the logs.'
+}
+
+case "${1:-}" in
+  --help|-h) usage; exit 0 ;;
+esac
+if (( $# )); then
+  usage >&2
+  exit 64
+fi
+
+project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+cd -- "$project"
+export EXAGENT_CHECK_ROOT="$project"
+if [[ -f .exagent-local/check-env.sh ]]; then
+  source .exagent-local/check-env.sh
+fi
+source "$project/bin/lib/mix-completion.sh"
+
+canary_elixir=$(command -v elixir)
+archives=${MIX_ARCHIVES:-${MIX_HOME:-$HOME/.mix}/archives}
+rebar=${MIX_REBAR3:-$("$canary_elixir" -e 'IO.puts(Mix.Rebar.local_rebar_path(:rebar3))')}
+if [[ ! -x "$rebar" ]]; then
+  rebar=$(command -v rebar3 || true)
+fi
+if [[ ! -d "$archives" || ! -x "$rebar" ]]; then
+  printf 'Prepare compatible Hex archives and Rebar first. See docs/development/environment.md.\n' >&2
+  exit 69
+fi
+
+scratch=$(mktemp -d /tmp/exagent-req-llm-main.XXXXXXXX)
+tree="$scratch/project"
+logs="$scratch/logs"
+trap 'rm -rf -- "$tree"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir -p -- "$logs" "$tree/tmp" "$tree/mix/archives"
+printf 'ReqLLM main canary. Logs in %s\n' "$logs"
+cp -a -- "$archives/." "$tree/mix/archives/"
+cp -L -- "$rebar" "$tree/rebar3"
+
+# Snapshot the current worktree, including new source files. Generated files,
+# ignored local configuration, dependency directories and symlinks stay out.
+git ls-files --cached --others --exclude-standard -z | sort -zu |
+  while IFS= read -r -d '' path; do
+    if [[ -f "$path" && ! -L "$path" ]]; then printf '%s\0' "$path"; fi
+  done > "$tree/sources"
+tar --no-recursion --null -T "$tree/sources" -cf - | tar -xpf - -C "$tree"
+git rev-parse HEAD > "$logs/exagent-head.txt"
+
+# Rewrite only the throwaway mix.exs. Mix replaces the ReqLLM lock entry in the copy.
+awk '
+  /^[[:space:]]*\{:req_llm, "[^"]+"\},$/ {
+    sub(/\{:req_llm, "[^"]+"\},/, "{:req_llm, github: \"agentjido/req_llm\", branch: \"main\", depth: 1},")
+    matched++
+  }
+  { print }
+  END { if (matched != 1) exit 1 }
+' "$tree/mix.exs" > "$tree/canary.mix.exs" || {
+  printf 'Expected one ReqLLM Hex dependency in mix.exs.\n' >&2
+  exit 65
+}
+mv -- "$tree/canary.mix.exs" "$tree/mix.exs"
+
+canary_env=(
+  "PATH=$PATH" "LANG=${LANG:-C.UTF-8}" "TMPDIR=$tree/tmp"
+  "ERL_AFLAGS=-home $tree"
+  "ERL_FLAGS=${ERL_FLAGS:-+S 4:4}" "EXAGENT_OFFLINE=1"
+  "MIX_ENV=test" "MIX_TARGET=host" "MIX_HOME=$tree/mix" "MIX_REBAR3=$tree/rebar3"
+  "HEX_HOME=$tree/hex" "REBAR_CACHE_DIR=$tree/rebar" "REBAR_GLOBAL_CONFIG_DIR=$tree/rebar"
+  "GIT_TERMINAL_PROMPT=0"
+)
+for name in SSL_CERT_FILE SSL_CERT_DIR HEX_CACERTS_PATH HTTP_PROXY HTTPS_PROXY NO_PROXY \
+  http_proxy https_proxy no_proxy; do
+  if [[ -v $name ]]; then canary_env+=("$name=${!name}"); fi
+done
+
+# The shared Mix wrapper calls elixir and checks that the task completed.
+elixir() {
+  env -i "${canary_env[@]}" "$canary_elixir" "$@"
+}
+
+stage() {
+  local name=$1 status=0 summary
+  shift
+  printf '\n[%s]\n' "$name"
+  mix_cli "$logs/$name.done" "$@" > "$logs/$name.log" 2>&1 || status=$?
+  case "$name" in
+    r1.2|suite)
+      summary=$(awk '
+        /^(Finished in |Result: |Failed: |[0-9]+ (tests?|doctests?), [0-9]+ failures?)/ { print }
+        /^[[:space:]]*[0-9]+\) (test|doctest) / { print; if (getline) print }
+      ' "$logs/$name.log")
+      if [[ -n "$summary" ]]; then printf '%s\n' "$summary"; fi
+      ;;
+  esac
+  if (( status != 0 )) && [[ -z "${summary:-}" ]]; then
+    tail -n 25 -- "$logs/$name.log"
+  fi
+  printf '%s exit %s (%s)\n' "$name" "$status" "$logs/$name.log"
+  return "$status"
+}
+
+cd -- "$tree"
+deps_status=0
+stage deps deps.get --only test || deps_status=$?
+if [[ -d deps/req_llm/.git ]]; then
+  revision=$(git -C deps/req_llm rev-parse --verify HEAD)
+  printf '%s\n' "$revision" > "$logs/req-llm-main.txt"
+  printf 'ReqLLM main %s\n' "$revision"
+fi
+if (( deps_status != 0 )); then exit "$deps_status"; fi
+stage compile compile --warnings-as-errors
+
+gate_status=0
+suite_status=0
+stage r1.2 test --no-color --warnings-as-errors --seed 37556 \
+  test/exagent/req_llm_envelope_gate_test.exs || gate_status=$?
+stage suite test --no-color --warnings-as-errors --seed 37556 || suite_status=$?
+if (( gate_status != 0 )); then exit "$gate_status"; fi
+exit "$suite_status"

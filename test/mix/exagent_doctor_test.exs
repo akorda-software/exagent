@@ -26,7 +26,38 @@ defmodule ExAgent.DoctorTest do
     refute stderr =~ private
     assert_received {:unlisted, report}
     assert check(report, "model.profile").status == :unverified
+    refute check(report, "model.lifecycle")
     refute Jason.encode!(report) =~ private
+  end
+
+  test "reports the effective retirement of a model whose catalogue status is deprecated" do
+    report = Doctor.report(:exagent, model: "openai:babbage-002")
+    assert report.status == :ok
+
+    assert %{
+             status: :warning,
+             required: false,
+             details: %{
+               provider: :openai,
+               model: "babbage-002",
+               state: :retired,
+               retires_at: "2026-09-28",
+               replacement: "gpt-5.4-mini"
+             }
+           } = check(report, "model.lifecycle")
+  end
+
+  test "keeps inline model metadata out of the catalogue warning" do
+    spec = %{
+      provider: :openai,
+      id: "private-inline-test-id",
+      lifecycle: %{status: "retired", replacement: "private-replacement"}
+    }
+
+    report = Doctor.report(:exagent, model: spec)
+    assert check(report, "model.profile").status == :ok
+    refute check(report, "model.lifecycle")
+    refute Jason.encode!(report) =~ "private-"
   end
 
   @tag :tmp_dir
@@ -54,6 +85,7 @@ defmodule ExAgent.DoctorTest do
 
     assert rows["model.r1_2"]["status"] == "unverified"
     assert rows["model.credentials"]["status"] == "ok"
+    refute rows["model.lifecycle"]
     assert rows["req_llm.finch.configuration"]["status"] == "ok"
     assert rows["req_llm.finch.runtime"]["status"] == "unverified"
 
@@ -67,6 +99,25 @@ defmodule ExAgent.DoctorTest do
     end
 
     assert Enum.all?(checks, &(is_binary(&1["action"]) and &1["action"] != ""))
+
+    {out, 0} = mix(["exagent.doctor", "--json"], consumer)
+    assert %{"schema_version" => 1, "status" => "ok", "checks" => checks} = Jason.decode!(out)
+
+    assert %{
+             "status" => "warning",
+             "required" => false,
+             "details" => %{
+               "state" => "retirement_scheduled",
+               "model" => "doctor-dated-model",
+               "retires_at" => "2999-01-01",
+               "replacement" => "gpt-4o"
+             }
+           } = Enum.find(checks, &(&1["id"] == "model.lifecycle"))
+
+    {out, 0} = mix(["exagent.doctor", "--model", "anthropic:claude-3-5-haiku-latest"], consumer)
+    assert out =~ "[warning] model.lifecycle"
+    assert out =~ "claude-3-5-haiku-20241022"
+    assert out =~ ~s("state":"retired")
 
     {out, status} =
       mix(
