@@ -23,7 +23,7 @@ if Code.ensure_loaded?(Oban) do
     """
 
     alias ExAgent.{Continuation, Jobs, Options, Store}
-    alias ExAgent.Continuation.{Record, Writer}
+    alias ExAgent.Continuation.{JobAdmission, Record, Writer}
     alias ExAgent.Jobs.Job
     alias ExAgent.Jobs.Durable.Storage
     alias ExAgent.Message.Part.JobNotice
@@ -161,7 +161,7 @@ if Code.ensure_loaded?(Oban) do
         oban: conf.name,
         repo: conf.repo,
         prefix: conf.prefix,
-        scope: "exagent-jobs-" <> digest,
+        scope: JobAdmission.scope(digest),
         segments: segments
       }
     end
@@ -362,6 +362,8 @@ if Code.ensure_loaded?(Oban) do
     @doc """
     Read one `Jobs.Job` snapshot with the confirmed state, bounded result text
     and persisted Server notice receipt in `:notification`.
+    A confirmed quota refusal before the first intent is reported in `:error`
+    while the job waits or expires. Expiry reports `"deadline_exceeded"`.
     Returns `{:error, :unavailable}` if the Repo could not serve the query.
     Returns `{:error, :missing_exagent_snapshots_table}` when the configured Repo
     cannot find the C7 table. Install the Store.Postgres migrations on that Repo.
@@ -380,6 +382,7 @@ if Code.ensure_loaded?(Oban) do
            name: row.spec["definition"]["id"],
            status: status,
            result: get_in(record, ["execution", "progress", "job_result"]),
+           error: JobAdmission.error(record, status),
            notification: row.notice
          }}
       end
@@ -512,6 +515,7 @@ if Code.ensure_loaded?(Oban) do
 
     defp absent_status(%{phase: "queued", held_revision: 0}), do: :blocked
     defp absent_status(%{phase: "queued"}), do: :queued
+    defp absent_status(%{phase: "expired"}), do: :expired
     defp absent_status(%{phase: "retired"}), do: :cancelled
 
     defp absent_status(%{phase: "started", starting_until: until, now: now}) when until > now,
@@ -585,6 +589,15 @@ if Code.ensure_loaded?(Oban) do
       _, _ -> {:error, :delivery_failed}
     end
 
+    defp deliver(
+           _h,
+           row,
+           :ready,
+           %{"execution" => %{"progress" => %{"job_refusal" => %{"retry_at" => at}}}}
+         )
+         when is_integer(at) and at > row.now,
+         do: snooze_until(row.now, at)
+
     defp deliver(h, row, status, record) when status in [:queued, :ready, :approved] do
       with {:ok, agent, opts} <- resolve(h, row) do
         case status do
@@ -607,7 +620,7 @@ if Code.ensure_loaded?(Oban) do
 
           _ ->
             result = ExAgent.resume(agent, Record.runtime_reference(record, row.id), opts)
-            after_attempt(h, row, result, :resume)
+            after_attempt(h, row, result, {:resume, record["revision"]})
         end
       else
         {:error, :invalid_continuation_configuration} -> hold(h, row, record)
@@ -617,10 +630,8 @@ if Code.ensure_loaded?(Oban) do
     defp deliver(_h, _row, status, _) when status in [:starting, :running], do: {:snooze, 5}
     defp deliver(_h, _row, status, _) when status in [:recovery_required, :blocked], do: :ok
 
-    defp deliver(_h, row, :pending, record) do
-      remaining = expires_at(row, record["execution"]) - row.now
-      {:snooze, min(86_400, max(1, div(remaining + 999, 1000)))}
-    end
+    defp deliver(_h, row, :pending, record),
+      do: snooze_until(row.now, expires_at(row, record["execution"]))
 
     defp deliver(h, row, :expiry_due, record) do
       case Continuation.decide(store(h), row.id, :expire,
@@ -636,6 +647,9 @@ if Code.ensure_loaded?(Oban) do
     end
 
     defp deliver(h, row, status, _record), do: notify(h, row, status)
+
+    defp snooze_until(now, at),
+      do: {:snooze, min(86_400, max(1, div(at - now + 999, 1_000)))}
 
     defp resolve(h, row) do
       ref = row.spec["definition"]
@@ -685,9 +699,14 @@ if Code.ensure_loaded?(Oban) do
     # Always re-read after runtime errors, including an ACK lost after a terminal CAS.
     defp after_attempt(h, row, result, mode) do
       with {:ok, row} <- Storage.read(h, row.id), {:ok, status, record} <- inspect_run(h, row) do
+        retry_at = JobAdmission.retry_at(record)
+
         cond do
           is_nil(record) and mode == :start ->
-            with {:ok, _} <- Storage.block(h, row), do: {:cancel, :host_recovery_required}
+            after_unrecorded_start(h, row, result)
+
+          status == :ready and is_integer(retry_at) and mode != {:resume, record["revision"]} ->
+            snooze_until(row.now, retry_at)
 
           status in [:ready, :approved] and
               match?({:error, %ExAgent.RunError{reason: :continuation_conflict}}, result) ->
@@ -703,6 +722,18 @@ if Code.ensure_loaded?(Oban) do
             deliver(h, row, status, record)
         end
       end
+    end
+
+    defp after_unrecorded_start(
+           h,
+           row,
+           {:error, %ExAgent.RunError{reason: {:continuation_checkpoint_failed, :expired}}}
+         ) do
+      with {:ok, 1} <- Storage.expire_start(h, row), do: notify(h, row, :expired)
+    end
+
+    defp after_unrecorded_start(h, row, _result) do
+      with {:ok, _} <- Storage.block(h, row), do: {:cancel, :host_recovery_required}
     end
 
     defp hold(h, row, record) do

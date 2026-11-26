@@ -90,9 +90,9 @@ defmodule ExAgent.RunError do
 
   For a workflow step refused before its next intent, the step's portable
   error records the usage, deadline, quota or maximum-step reason. Rereading
-  a failed workflow returns `{:workflow_failed, portable_error}`. An agent
-  refused before its first intent can return a ready continuation reference
-  in `partial.continuation`.
+  a failed workflow returns `{:workflow_failed, portable_error}`. A durable
+  Job can release a certified refusal before its first intent and return a
+  ready or expired reference in `partial.continuation`.
 
   A workspace backend which cannot acknowledge a write returns
   `{:tool_execution_failed, name, :result_unconfirmed}`. Its tool return has
@@ -128,6 +128,7 @@ defmodule ExAgent.RunError do
   projection of `reason` and can include a static remediation hint. When
   a validator rejects output on a direct Flow branch and the chain lacks
   a pure declaration, the error has `hint: :flow_output_veto_requires_pure_validators`.
+  A model missing its continuation preflight has `hint: :implement_validate_resume`.
   """
   alias ExAgent.Message.{Part, Request}
 
@@ -137,12 +138,22 @@ defmodule ExAgent.RunError do
   @type t :: %__MODULE__{
           reason: term(),
           partial: ExAgent.Result.t() | ExAgent.Coordination.result(),
-          hint: :flow_output_veto_requires_pure_validators | nil
+          hint: :flow_output_veto_requires_pure_validators | :implement_validate_resume | nil
         }
 
   @impl true
   def message(%__MODULE__{reason: reason, hint: hint}),
-    do: "ExAgent run failed: " <> ExAgent.ErrorProjection.message(reason) <> hint_message(hint)
+    do:
+      "ExAgent run failed: " <>
+        ExAgent.ErrorProjection.message(reason) <> hint_message(hint || hint_for(reason))
+
+  @doc false
+  def hint_for(:model_continuation_preflight_required), do: :implement_validate_resume
+  def hint_for(_), do: nil
+
+  defp hint_message(:implement_validate_resume),
+    do:
+      ". Implement the ExAgent.Model validate_resume/4 callback to validate continuation data without IO."
 
   defp hint_message(:flow_output_veto_requires_pure_validators),
     do:

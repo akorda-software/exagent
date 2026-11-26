@@ -594,7 +594,8 @@ defmodule ExAgent.Coordination.Composition do
          do: Result.partial_usage(partial),
          else: partial
 
-    {:error, %RunError{reason: Retention.reason(reason), partial: partial}}
+    reason = Retention.reason(reason)
+    {:error, %RunError{reason: reason, partial: partial, hint: RunError.hint_for(reason)}}
   end
 
   @doc false

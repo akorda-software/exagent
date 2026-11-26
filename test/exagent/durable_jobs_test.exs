@@ -8,6 +8,7 @@ defmodule ExAgent.DurableJobsTest do
     Jobs.Job,
     Message,
     Permissions,
+    RateLimiter,
     RunError,
     Server,
     Store,
@@ -17,9 +18,11 @@ defmodule ExAgent.DurableJobsTest do
 
   alias ExAgent.Message.Part.ToolCall
   alias ExAgent.Message.Usage
+  alias ExAgent.RateLimiter.Postgres, as: QuotaPostgres
   alias ExAgent.Test.DocumentationSnippet
   @prefix "exagent_oban_test"
   @oban __MODULE__.Oban
+  @limiter __MODULE__.Quota
   @ref %{"id" => "extract", "version" => "1"}
 
   defmodule Migration do
@@ -42,6 +45,17 @@ defmodule ExAgent.DurableJobsTest do
     end
   end
 
+  defmodule RequestPreparation do
+    use ExAgent.Capability
+    defstruct [:owner]
+
+    @impl true
+    def before_model_request(cap, request, _ctx) do
+      send(cap.owner, :prepared_request)
+      {:ok, request}
+    end
+  end
+
   defmodule Worker do
     use ExAgent.Jobs.Durable,
       queue: :exagent_durable_test,
@@ -50,7 +64,8 @@ defmodule ExAgent.DurableJobsTest do
 
     @impl ExAgent.Jobs.Durable
     def resolve(ns, ref) do
-      %{owner: owner, mode: mode} = Agent.get(ExAgent.DurableJobsTest.Host, &Map.fetch!(&1, ns))
+      host = Agent.get(ExAgent.DurableJobsTest.Host, &Map.fetch!(&1, ns))
+      %{owner: owner, mode: mode} = host
       send(owner, :resolved)
       call = %ToolCall{tool_name: "count", tool_call_id: "call-1", args: %{}}
 
@@ -74,6 +89,14 @@ defmodule ExAgent.DurableJobsTest do
 
       script =
         case mode do
+          mode when mode in [:quota, :quota_deadline, :quota_preparation, :elapsed_deadline] ->
+            [
+              fn _, _ ->
+                send(owner, :model_effect)
+                "done"
+              end
+            ]
+
           :hold_model ->
             [
               fn _, _ ->
@@ -90,12 +113,18 @@ defmodule ExAgent.DurableJobsTest do
             [{:tool_calls, [call]}, "done"]
         end
 
-      capabilities = if mode == :incomplete_terminal, do: [%ObserveRun{owner: owner}], else: []
+      capabilities =
+        case mode do
+          :incomplete_terminal -> [%ObserveRun{owner: owner}]
+          :quota_preparation -> [%RequestPreparation{owner: owner}]
+          _ -> []
+        end
 
       agent =
         ExAgent.new(
           model: %ExAgent.Models.Test{script: script},
           tools: [tool],
+          rate_limiter: host[:limiter],
           capabilities: capabilities
         )
 
@@ -117,6 +146,12 @@ defmodule ExAgent.DurableJobsTest do
 
           :callback ->
             [approve: fn _ -> :approve end]
+
+          :quota_deadline ->
+            [deadline: System.monotonic_time(:millisecond) + 1_500]
+
+          :elapsed_deadline ->
+            [deadline: System.monotonic_time(:millisecond) - 1]
 
           _ ->
             []
@@ -210,6 +245,169 @@ defmodule ExAgent.DurableJobsTest do
       end)
 
       %{h: h, ns: ns, oban_opts: oban_opts}
+    end
+
+    test "Oban defers a shared quota refusal across wakes and resumes the same initial claim",
+         c do
+      mode(c, :quota)
+      quota = shared_quota(c, concurrency: 1)
+      occupied = occupy(quota, 3_500)
+      id = Durable.new_id()
+      assert {:ok, ^id} = Durable.start(c.h, id, @ref, "input", active_time_limit_ms: 1_500)
+      assert %{snoozed: 1, success: 0} = drain()
+
+      store = Durable.store(c.h)
+
+      assert {:ok, %{status: :ready, effects: [], record: record}} =
+               Continuation.get(store, id, diagnostics: true)
+
+      progress = record["execution"]["progress"]
+      assert %{"retry_at" => retry_at, "wait_ms" => wait} = progress["job_refusal"]
+      assert wait > 1_500
+      assert retry_at == record["updated_at"] + wait
+      assert progress["active_budget"]["remaining_ms"] in 1..1_500
+      assert is_nil(progress["active_budget"]["reserved_ms"])
+      error = "rate_limited (#{wait} ms)"
+      assert {:ok, %Job{status: :ready, error: ^error}} = Durable.status(c.h, id)
+
+      assert [["scheduled", 0, scheduled, %{"snoozed" => 1}]] =
+               TestRepo.query!(
+                 "SELECT state, attempt, scheduled_at, meta FROM exagent_oban_test.oban_jobs
+                  WHERE args->>'job_id' = $1",
+                 [id]
+               ).rows
+
+      assert NaiveDateTime.diff(scheduled, ~N[1970-01-01 00:00:00], :millisecond) >= retry_at
+      assert_received :resolved
+      refute_received :model_effect
+
+      assert :ok = QuotaPostgres.settle(quota, occupied.key, occupied.id, :unused, 1_000)
+      assert {:ok, ^id} = Durable.wake(c.h, id)
+      assert %{snoozed: 1, success: 0} = drain()
+      assert {:ok, %{record: ^record}} = Continuation.get(store, id, diagnostics: true)
+      refute_received :resolved
+      refute_received :model_effect
+
+      wait_until(retry_at)
+      assert %{success: 2, snoozed: 0} = drain(with_scheduled: true)
+      assert {:ok, %Job{status: :succeeded, error: nil, result: "done"}} = Durable.status(c.h, id)
+
+      assert {:ok, %{status: :completed, effects: [%{kind: :model, state: :confirmed}]}} =
+               Continuation.get(store, id)
+
+      assert_received :model_effect
+      refute_received :model_effect
+    end
+
+    test "a shared quota wait stops at the earlier C7 deadline and expires without models", c do
+      mode(c, :quota_deadline)
+      quota = shared_quota(c, concurrency: 1)
+      occupied = occupy(quota, 60_000)
+      id = Durable.new_id()
+      assert {:ok, ^id} = Durable.start(c.h, id, @ref, "input")
+      assert %{snoozed: 1} = drain()
+
+      assert {:ok, %{status: :ready, effects: [], record: record}} =
+               Continuation.get(Durable.store(c.h), id, diagnostics: true)
+
+      deadline = record["execution"]["deadline_at"]
+
+      assert %{"retry_at" => ^deadline, "wait_ms" => wait} =
+               get_in(record, ~w(execution progress job_refusal))
+
+      assert wait > 1_500
+      assert_received :resolved
+      assert :ok = QuotaPostgres.settle(quota, occupied.key, occupied.id, :unused, 1_000)
+      wait_until(deadline)
+
+      assert {:ok, %{status: :expiry_due}} = Durable.status(c.h, id)
+      assert %{snoozed: 1, success: 0} = drain(with_scheduled: true)
+      assert %{snoozed: 0, success: 1} = drain(with_scheduled: true)
+      error = "deadline_exceeded (rate_limited (#{wait} ms))"
+      assert {:ok, %Job{status: :expired, error: ^error}} = Durable.status(c.h, id)
+      assert {:ok, %{status: :expired, effects: []}} = Continuation.get(Durable.store(c.h), id)
+      refute_received :resolved
+      refute_received :model_effect
+    end
+
+    test "local impossible quota waits until ID expiry without claiming again", c do
+      mode(c, :quota)
+      start_quota(c, limits: %{"test" => [tpm: 1]})
+      id = Durable.new_id()
+      assert {:ok, ^id} = Durable.start(c.h, id, @ref, "input")
+      assert %{snoozed: 1} = drain()
+
+      assert {:ok, %Job{status: :ready, error: "rate_limited (infinity)"}} =
+               Durable.status(c.h, id)
+
+      assert {:ok, %{status: :ready, effects: [], record: record}} =
+               Continuation.get(Durable.store(c.h), id, diagnostics: true)
+
+      assert get_in(record, ~w(execution progress job_refusal retry_at)) ==
+               record["execution"]["expires_at"]
+
+      refute_received :model_effect
+    end
+
+    test "local quota queue deadline expires the effect-free first attempt", c do
+      mode(c, :quota_deadline)
+      limiter = start_quota(c, limits: %{"test" => [concurrency: 1]})
+      assert {:ok, permit} = RateLimiter.reserve(limiter, {"test", "test"}, 0, 0, nil)
+      assert :ok = RateLimiter.dispatch(permit)
+      assert :ok = RateLimiter.started(permit)
+
+      id = Durable.new_id()
+      assert {:ok, ^id} = Durable.start(c.h, id, @ref, "input")
+      assert %{success: 1, snoozed: 0} = drain()
+
+      assert {:ok, %Job{status: :expired, error: "deadline_exceeded"}} = Durable.status(c.h, id)
+      assert {:ok, %{status: :expired, effects: []}} = Continuation.get(Durable.store(c.h), id)
+      refute_received :model_effect
+      RateLimiter.release(permit)
+    end
+
+    test "a deadline that expires before C7 creation closes the unstarted job", c do
+      mode(c, :elapsed_deadline)
+      id = Durable.new_id()
+      assert {:ok, ^id} = Durable.start(c.h, id, @ref, "input")
+      assert %{success: 1, snoozed: 0} = drain()
+
+      assert {:ok, %Job{status: :expired, error: "deadline_exceeded"}} = Durable.status(c.h, id)
+      assert {:error, :not_found} = Continuation.get(Durable.store(c.h), id)
+      refute_received :model_effect
+    end
+
+    test "a refused job with a request hook retains its claim for host recovery", c do
+      mode(c, :quota_preparation)
+      start_quota(c, limits: %{"test" => [tpm: 1]})
+      id = Durable.new_id()
+      assert {:ok, ^id} = Durable.start(c.h, id, @ref, "input")
+      assert {:snooze, 5} = perform(c, id)
+
+      assert {:ok, %{status: :claimed, effects: []}} = Continuation.get(Durable.store(c.h), id)
+      assert {:snooze, 5} = perform(c, id)
+      assert_received :prepared_request
+      refute_received :prepared_request
+      refute_received :model_effect
+    end
+
+    test "a shared quota refusal after confirmed effects does not release the claim", c do
+      shared_quota(c, rpm: 1)
+      id = Durable.new_id()
+      assert {:ok, ^id} = Durable.start(c.h, id, @ref, "input")
+      assert {:snooze, 5} = perform(c, id)
+      assert_received :effect
+
+      assert {:ok, %{status: :claimed, effects: effects}} =
+               Continuation.get(Durable.store(c.h), id)
+
+      assert Enum.sort(Enum.map(effects, &{&1.kind, &1.state})) == [
+               {:model, :confirmed},
+               {:tool, :confirmed}
+             ]
+
+      assert {:snooze, 5} = perform(c, id)
+      refute_received :effect
     end
 
     test "waiting expires while the receipt or C7 table remains locked", c do
@@ -891,6 +1089,34 @@ defmodule ExAgent.DurableJobsTest do
 
   defp mode(c, value), do: Agent.update(__MODULE__.Host, &put_in(&1, [c.ns, :mode], value))
 
+  defp start_quota(c, opts) do
+    limiter = start_supervised!({RateLimiter, [name: @limiter] ++ opts})
+    Agent.update(__MODULE__.Host, &put_in(&1, [c.ns, :limiter], limiter))
+    limiter
+  end
+
+  defp shared_quota(c, limits) do
+    for sql <- QuotaPostgres.migration_sql(:up, version: 1), do: TestRepo.query!(sql)
+    quota = QuotaPostgres.new(TestRepo, scope: c.ns)
+    start_quota(c, limits: %{"test" => limits}, shared: [adapter: {QuotaPostgres, quota}])
+    quota
+  end
+
+  defp occupy(quota, ttl) do
+    request = %{
+      id: "occupy",
+      key: "test",
+      limits: %{concurrency: 1},
+      estimated_tokens: 0,
+      ttl_ms: ttl
+    }
+
+    assert :ok = QuotaPostgres.acquire(quota, request, 1_000)
+    request
+  end
+
+  defp wait_until(at), do: Process.sleep(max(0, at - System.system_time(:millisecond) + 5))
+
   defp clean_receipts(h) do
     rows =
       TestRepo.query!("DELETE FROM exagent_jobs WHERE scope = $1 RETURNING id", [h.scope]).rows
@@ -901,5 +1127,5 @@ defmodule ExAgent.DurableJobsTest do
     end
   end
 
-  defp drain, do: Oban.drain_queue(@oban, queue: :exagent_durable_test)
+  defp drain(opts \\ []), do: Oban.drain_queue(@oban, [queue: :exagent_durable_test] ++ opts)
 end

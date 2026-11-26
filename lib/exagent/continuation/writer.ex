@@ -11,6 +11,7 @@ defmodule ExAgent.Continuation.Writer do
     Frame,
     GuardrailEvidence,
     HandoffJournal,
+    JobAdmission,
     Outcome,
     OutputResolution,
     OutcomeReservation,
@@ -427,7 +428,31 @@ defmodule ExAgent.Continuation.Writer do
       when is_pid(pid) and run.continuation_version in [10, 11],
       do: call(pid, {:reject_request, run.attempt_id, run.run_id, reason})
 
+  def reject_request(%{job_result: true, continuation: pid, parent_run_id: nil} = run, reason)
+      when is_pid(pid) do
+    # Instructions and request hooks may already have run before the quota
+    # gate. An empty journal alone cannot certify their replay safety.
+    with refusal when not is_nil(refusal) <- JobAdmission.refusal(reason),
+         true <- retryable_job_preparation?(run) do
+      call(pid, {:job_refuse_request, run.attempt_id, run.run_id, refusal})
+    else
+      _ -> :ok
+    end
+  end
+
   def reject_request(_, _), do: :ok
+
+  defp retryable_job_preparation?(run) do
+    is_nil(run.on_progress) and is_nil(run.on_event) and
+      not Enum.any?(run.agent.instructions, &is_function(&1, 1)) and
+      not Enum.any?(run.capabilities, fn cap ->
+        module = if is_atom(cap), do: cap, else: cap.__struct__
+
+        function_exported?(module, :instructions, 2) or
+          function_exported?(module, :before_model_request, 3)
+      end)
+  end
+
   def child(pid, run, call), do: call(pid, {:child, run, call})
 
   def attach(pid, parent, run, call, config, options),
@@ -1222,6 +1247,33 @@ defmodule ExAgent.Continuation.Writer do
       do: handle10(request, from, s)
 
   def handle_call({:output_resolution, _, _, _, _}, _, s), do: {:reply, :ok, s}
+
+  def handle_call(
+        {:job_refuse_request, attempt, run_id, refusal},
+        {owner, _},
+        %{owner: owner} = s
+      ) do
+    execution = s.record["execution"]
+
+    if s.config[:job_result] == true and execution["attempt_id"] == attempt and
+         execution["run_id"] == run_id and JobAdmission.initial?(s.record) do
+      budget = Budget.refund(execution["progress"], elapsed(s))["active_budget"]
+
+      {reply, s} =
+        write(
+          s,
+          "job_refuse_request",
+          worker(s, %{
+            "refusal" => refusal,
+            "active_budget" => budget
+          })
+        )
+
+      {:reply, ok(reply), s}
+    else
+      {:reply, :ok, s}
+    end
+  end
 
   def handle_call({:model_begin, run}, _, s) do
     with :ok <- admit_request(run),

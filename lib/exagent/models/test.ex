@@ -14,6 +14,9 @@ defmodule ExAgent.Models.Test do
       `Message.Response`, a string (wrapped as a text part), a `{:tool_calls,
       [ToolCall]}` tuple, a request built with `stream/2`, or a function
       `fn messages, params -> item`.
+    * `:profile` — a custom `ExAgent.ModelProfile` struct. To enable audio
+      while keeping the default tool and image capabilities, use
+      `%Test{profile: %{ExAgent.Model.profile(%Test{}) | supports_audio_input: true}}`.
 
   An initially empty script uses the label or generic response. A nonempty
   script must cover every expected model request, including requests after tools
@@ -26,12 +29,18 @@ defmodule ExAgent.Models.Test do
 
   alias ExAgent.Message, as: Msg
   alias ExAgent.Message.{Part, Response, Usage}
-  alias ExAgent.RequestError
+  alias ExAgent.{ModelProfile, RequestError}
 
+  @default_profile %ModelProfile{
+    supports_tools: true,
+    supports_image_input: true,
+    supports_image_tool_results: true
+  }
   defstruct label: nil,
             script: [],
             # mutated as we consume the script
-            index: 0
+            index: 0,
+            profile: nil
 
   @type script_item ::
           Response.t()
@@ -44,7 +53,8 @@ defmodule ExAgent.Models.Test do
   @type t :: %__MODULE__{
           label: String.t() | nil,
           script: [script_item()],
-          index: non_neg_integer()
+          index: non_neg_integer(),
+          profile: ModelProfile.t() | nil
         }
 
   @type stream_event ::
@@ -193,12 +203,12 @@ defmodule ExAgent.Models.Test do
   @impl true
   def system(_), do: "test"
   @impl true
-  def profile(_),
-    do: %ExAgent.ModelProfile{
-      supports_tools: true,
-      supports_image_input: true,
-      supports_image_tool_results: true
-    }
+  def profile(%__MODULE__{} = model) do
+    case Map.get(model, :profile) do
+      nil -> @default_profile
+      profile -> profile
+    end
+  end
 
   @impl true
   def validate_resume(_, _, _, _), do: :ok

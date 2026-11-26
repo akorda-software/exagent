@@ -7,6 +7,7 @@ defmodule ExAgent.ContinuationHandoffTest do
     Guardrail,
     Handoff,
     Message,
+    Model,
     ModelProfile,
     Run,
     Server,
@@ -853,9 +854,21 @@ defmodule ExAgent.ContinuationHandoffTest do
       "answer"
     end
 
-    target = specialist(owner, [calls([call("verify", "target-tool")]), finish], [tool])
-    target = put_in(target.model.profile.supports_audio_input, true)
-    target = %{target | capabilities: [guard]}
+    profile = %{Model.profile(%TestModel{}) | supports_audio_input: true}
+
+    first = fn messages, _ ->
+      send(owner, {:target_request, messages})
+      calls([call("verify", "target-tool")])
+    end
+
+    target =
+      ExAgent.new(
+        model: %TestModel{script: [first, finish], profile: profile},
+        tools: [tool],
+        instructions: "specialist instructions",
+        capabilities: [guard]
+      )
+
     root = source(owner, target, [calls([call(@transfer, "transfer")])])
     root = %{root | handoffs: [entry(target, policy: policy, share_audio: true)]}
 

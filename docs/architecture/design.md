@@ -691,12 +691,17 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   cooldown con reloj SQL. Informa el rechazo al momento. Un permiso huérfano
   suelta concurrencia al vencer y conserva su cargo hasta un minuto más.
   El host usa la misma política en todas las réplicas y programa el barrido.
+
   Si una sentencia de cuota encuentra una tabla o columna ausente, tras
   confirmar el rollback se lee el catálogo con el mismo search path
   y dentro del plazo de backend. La lectura confirmada de una ausencia
   devuelve `{:rate_limiter_migration_required, 1}` en la admisión y el reset.
   Doctor usa la misma consulta de solo esquema con `--check-quota`.
 - `ExAgent.Models.Test`: modelo guionizado sin red.
+
+- `ExAgent.Models.Test`: modelo guionizado sin red. El template puede incluir
+  un `ModelProfile` completo. Si se omite, conserva las capacidades previas.
+
 - `ExAgent.Observability.ReqLLM` (+ `.Metrics` y `.Maintenance`): el bridge OTel integrado.
 
 **Contrato público.**
@@ -717,6 +722,8 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
     soporte de cada hoja. El codec conserva los controles de MIME y bytes.
     El catálogo de traspasos C7 fija los campos históricos de su huella.
   - `validate_resume/4`: preflight sin IO, obligatorio para una continuación persistida (si falta, `:model_continuation_preflight_required`). El run lo llama al reanudar y antes de cada petición; su fallo tiene la forma de una petición, `{:model_request_failed, %RequestError{}}` (también un Fallback con todos los candidatos en mismatch o un grupo inválido). Solo la falta del callback y `:invalid_model_continuation_preflight` (lanzó o salió del contrato) son razones propias. `Continuation.reconcile_model/5` devuelve la razón del callback tal cual.
+    El error de run por ausencia incluye `:implement_validate_resume` y
+    su mensaje nombra el callback.
   - `continuation_binding/1`: JSON de ≤4096 B sin credenciales; si falta, `{:ok, nil}`. Sus errores se normalizan a `:invalid_model_continuation_binding` o `:model_continuation_binding_too_large`.
 - Reglas de la respuesta: los IDs de tool call son strings UTF-8 de 1..512 B, distintos entre sí (con `nil`, ExAgent genera uno). La respuesta debe ser JSON-portable si se persiste. `Model.request` rechaza un historial con payload omitido (`:omitted_payload_history`).
 - `Message.new_response/2` indica el campo inválido de `Usage` en un
@@ -1915,10 +1922,20 @@ propios. Cada entrega lee el recibo y C7. Solo una reserva SQL puede iniciar
 un registro ausente; la creación exige también la valla `:absent`. La salida
 acotada se confirma con el terminal C7. El envío al Server tiene su propia
 reserva, porque un acuse perdido puede ocultar un turno ya admitido.
+Un rechazo en la admisión de la primera petición con preparación repetible
+libera la reclamación de Job mediante CAS. El Store comprueba dueño, intento,
+fence, lease y un Frame3 inicial sin efectos. La revisión guarda un
+`job_refusal` opcional con la demora acotada y la hora de despertar. Un plazo
+vencido o presupuesto activo agotado cierra el registro como `:expired`. Solo
+se cobra el tiempo activo de la entrega. La espera fuera del worker conserva
+el resto del presupuesto. Oban aplaza las entregas tempranas. El primer intent
+admitido retira el diagnóstico. Un hook de preparación sin garantía de
+pureza o un intento con efectos sigue sujeto a recuperación C7.
 `Durable.status/2` y `Durable.wait/3` leen el trabajo confirmado sin tocar su
 aviso. La espera incluye la cola del pool y las consultas del recibo y C7 en
 un solo plazo en milisegundos. Al vencer, devuelve el último estado confirmado
-o `:timeout` si no se completó ninguna lectura. Un Repo ausente da
+o `:timeout` si no se completó ninguna lectura. `Job.error` informa de la
+última negativa certificada o del plazo vencido. Un Repo ausente da
 `:unavailable`.
 El worker se ejecuta fuera de transacciones externas. Cada alta nueva y cada
 reactivación inserta una entrega en el Repo y prefijo del handle con la unicidad
@@ -2563,6 +2580,29 @@ Reabrir uno exige una entrada en el registro de decisiones.
   durante la petición y prueba ambos workflows en ETS y PostgreSQL inline
   y segmentado. Comprueba autoridad, recibo, uso, falta de replay, cierre
   y poda. Los intents de tool siguen bloqueando el cierre.
+
+### 2026-11-26 — Rechazo de cuota en Jobs y ergonomía del séptimo ensayo
+
+- **Problema.** Un rechazo antes del primer intent dejaba el Job reclamado.
+  Oban completaba la entrega sin resultado de negocio. TestModel no podía
+  declarar audio y el error de preflight omitía el callback requerido.
+- **Decisión.** El Writer certifica el rechazo de cuota o plazo de un Job
+  antes del primer intent con preparación repetible. El mismo CAS libera
+  la reclamación, liquida el presupuesto activo y fija la espera o caducidad.
+  TestModel admite `:profile` y el error nombra `validate_resume/4`.
+  La referencia de Flow explica las opciones y la guía recoge
+  `{:retry, message}` para un validador puro.
+- **Alternativas.** Aplazar solo en Oban pierde el estado tras un reinicio
+  o una entrega duplicada. Liberar cualquier Frame3 sin efectos no permite
+  descartar IO previo en la preparación del host.
+- **Impacto y migración.** `Job.error` muestra una causa acotada. Oban
+  aplaza el mismo ID y conserva el contrato de avisos. Se leen los diarios
+  previos. Una reclamación antigua aún requiere recuperación autorizada.
+  [Migración de Jobs](../guides/migration.md#defer-durable-jobs-on-provider-quota) ·
+  [Perfiles de prueba](../guides/migration.md#declare-a-testmodel-profile)
+- **Evidencia.** Regresiones con Oban y PostgreSQL 17.4 privado cubren cuota
+  compartida y local, duplicados, expiración y preparación con efectos.
+  El traspaso C7 de audio usa TestModel con perfil explícito.
 
 ### 2026-11-26 — Verificación particionada estable (ola 19)
 

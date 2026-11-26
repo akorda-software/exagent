@@ -211,6 +211,36 @@ end
 The next successful admission records notification `"admitted"` without
 rerunning completed work.
 
+### Handle provider quota refusals
+
+`use ExAgent.Jobs.Durable` supplies the Oban worker's `perform/1`. A first
+request refused by the local or shared limiter as `{:rate_limited, key, wait}`
+can release its C7 claim once the Store confirms the refusal. The claim must
+still own the initial frame with no effects. Jobs with dynamic instructions,
+capability instruction or request hooks, or a progress callback keep their
+claim for host recovery. Those callbacks can have effects before the quota gate.
+
+After release the job is `:ready`. The worker returns `{:snooze, seconds}`
+to Oban, which keeps the delivery scheduled without spending an attempt.
+An integer wait is in milliseconds. The worker bounds it by the earlier of
+the job's ID expiry and the stored C7 deadline. The wake time uses the Store
+clock and survives a worker restart or an early duplicate delivery. The
+worker rounds the delay up to whole seconds, at most one day per snooze.
+A full local queue (`:queue_full`) uses one second. An unschedulable wait
+(`:infinity`) waits for expiry. The wait also stops scheduling attempts if
+the C7 journal has only enough receipts left to close. A snooze preserves
+the job's request allowance and remaining active-time budget.
+
+A certified `:deadline_exceeded` or exhaustion of the job's active-time
+budget closes the first attempt as `:expired`. If the job's wall deadline
+arrives while it waits, the next delivery records expiry and delivers any
+configured terminal notice. Read `Job.error` for the bounded diagnostic,
+including `"rate_limited (… ms)"` while scheduled and `"deadline_exceeded"`
+on expiry. An expiry after a quota refusal also includes the refusal.
+An admitted model or tool intent requires the usual C7 recovery if its
+outcome is uncertain. Losing the quota backend's acknowledgement keeps the
+usual recovery path.
+
 ## Queue-independent example
 
 [continuation_job.exs](https://github.com/akorda-software/exagent/blob/main/examples/continuation_job.exs) is a runnable,

@@ -130,6 +130,9 @@ if Code.ensure_loaded?(Oban) do
 
     def block(h, row), do: update(h, row, "phase = 'blocked'", "phase = 'started'", [])
 
+    def expire_start(h, row),
+      do: update(h, row, "phase = 'expired'", "phase = 'started'", [])
+
     def hold(h, row, revision),
       do: update(h, row, "held_revision = $4", "held_revision IS NULL", [revision])
 

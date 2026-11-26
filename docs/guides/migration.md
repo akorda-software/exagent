@@ -946,6 +946,31 @@ and `start/4` can also return `{:error, :unavailable}`. `cancel/2` can return
 id}}`: the request may have taken effect, so read `status/2` with that id before
 acting again.
 
+### Defer durable Jobs on provider quota
+
+`use ExAgent.Jobs.Durable` now schedules a quota refusal certified before
+the first model intent. A deferred job reads as `:ready` and retains its
+bounded cause in `Job.error`. A deadline closes it with `:expired` and
+`"deadline_exceeded"` in the diagnostic. Let the generated `perform/1`
+return its Oban snooze, and display the job state from `Durable.status/2`.
+The existing schema and job arguments work as-is.
+
+Use authorized C7 recovery on claims held by the earlier behavior. Inspect
+the record and host callbacks first, then wake the same ID if it is safe.
+New deliveries can defer a refusal when they can certify that preparation
+is safe to repeat.
+[Quota handling in the Oban worker](recipes/continuation-jobs.md#handle-provider-quota-refusals)
+
+### Declare a TestModel profile
+
+Set `%ExAgent.Models.Test{profile: %ExAgent.ModelProfile{...}}` to exercise
+capability-dependent paths. Omitting the field preserves the current defaults.
+Supply the profile through the trusted model template when restoring a
+script. A run with `:model_continuation_preflight_required` now names
+`validate_resume/4` in its hint. The error reason and existing model codecs
+keep their contracts.
+[Testing profiles](testing.md#declare-a-model-profile)
+
 ### Snapshot writers
 
 When replacing a snapshot in ETS or PostgreSQL, increment its stored revision

@@ -14,7 +14,7 @@ defmodule ExAgent.Continuation.Record do
   alias ExAgent.{RuntimeIdentity, Tool.JSON}
   alias ExAgent.Server.Snapshot
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
-  alias ExAgent.Continuation.{Approval, Budget, Frame, GuardrailEvidence, Outcome}
+  alias ExAgent.Continuation.{Approval, Budget, Frame, GuardrailEvidence, JobAdmission, Outcome}
   alias ExAgent.Observability.OpenTelemetry
 
   @max_bytes 8 * 1024 * 1024
@@ -44,17 +44,18 @@ defmodule ExAgent.Continuation.Record do
   @doc false
   # Both the current run and the whole lifetime keep room for cleanup receipts.
   def receipt_capacity?(record) do
-    reserve = receipt_reserve(record["execution"])
-
-    run_receipts(record) + reserve <= @max_run_receipts and
-      map_size(record["receipts"]) + reserve <= max_receipts(record)
+    remaining_receipts(record) >= receipt_reserve(record["execution"])
   end
 
   @doc false
-  def receipts_full?(record),
+  def receipts_full?(record), do: remaining_receipts(record) <= 0
+
+  def remaining_receipts(record),
     do:
-      run_receipts(record) >= @max_run_receipts or
-        map_size(record["receipts"]) >= max_receipts(record)
+      min(
+        @max_run_receipts - run_receipts(record),
+        max_receipts(record) - map_size(record["receipts"])
+      )
 
   @doc false
   # Keep the last receipt of each of the most recent earlier runs, unchanged.
@@ -188,6 +189,7 @@ defmodule ExAgent.Continuation.Record do
          true <- record["updated_at"] >= record["created_at"],
          {:ok, _} <- execution_snapshot(record["snapshot"], key, record["execution"]),
          true <- execution?(record["execution"]),
+         true <- JobAdmission.valid?(record),
          true <- handoff_frame?(record["execution"]["progress"]["runtime"]),
          true <- structural_consistent?(record),
          true <- receipts?(record["receipts"], record["revision"]),

@@ -202,5 +202,7 @@ An uncertain external effect requires reconciliation before another attempt.
 For standalone runs without a Server, the source checkout includes
 `examples/continuation_integrations/job_dispatch.ex`. Follow the
 [continuation job recipe](continuation-jobs.md) for dispatch and recovery.
+The `Jobs.Durable` worker uses [certified quota refusals](continuation-jobs.md#handle-provider-quota-refusals)
+to schedule the same job or record expiry before its first effect.
 If you copied the dispatcher in 2.3, port its
 [resume branch](../migration.md#resume-jobs-queued-by-2-3) before draining the queue.

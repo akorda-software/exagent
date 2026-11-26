@@ -475,6 +475,8 @@ and version the chain in the step's `:output_ref`. A returned
 `{:error, reason}` certifies the veto. Flow closes the branch after its
 workers have drained and its effects are known. In `:collect` the merge
 receives the failed outcome with a nil output and the portable error.
+`{:retry, message}` sends a correction to the model using the ordinary
+output-retry budget.
 `:fail_fast` stops admitting branches and reports the veto as
 `{:output_validation_failed, reason}` in the live run. The same policies
 apply to the selected branch of a router.
@@ -638,8 +640,8 @@ undo effects that a sibling already completed. Current limits include at most
 32 branches/concurrent workers, independent 64 KiB branch/merge JSON bounds and
 an 8 MiB journal. The versioned definition must also fit in 64 KiB, including
 the references for every branch and the fingerprint. If long references push
-a definition over that limit, use shorter stable identifiers. See the module
-documentation for `ExAgent.Coordination.Flow`. Define branches with `steps:`.
+a definition over that limit, use shorter stable identifiers.
+See the options table in `ExAgent.Coordination.Flow` for `Flow.new/1`.
 Use a direct step ID with Eval’s `tool_called` and `judge` to grade its retained history.
 
 API: `ExAgent.Coordination`,

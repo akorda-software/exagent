@@ -19,6 +19,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- `%ExAgent.Models.Test{}` accepts a `:profile` for testing model capabilities
+  such as audio input. Existing templates keep their defaults. A run returning
+  `:model_continuation_preflight_required` now points to `validate_resume/4`.
+  [Migration](guides/migration.md#declare-a-testmodel-profile)
+
 - Opt in to cross-replica provider quotas with `RateLimiter.Adapter` and the
   PostgreSQL adapter. Each physical attempt uses an expiring permit with
   idempotent, qualified settlement. The first permit is acknowledged before
@@ -850,8 +855,8 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   and the branch has drained. Collect can run the remaining branches. Read
   the portable reason from the step's `error["details"]["reason"]` on run
   and resume. The Writer binds the refusal to the node, attempt and live
-  owner. An agent continuation refused before its first model intent stays
-  claimed. Reconcile host callbacks before explicitly recovering its lease.
+  owner. An ordinary agent continuation refused before its first model
+  intent stays claimed. Reconcile host callbacks before recovering its lease.
   Existing records need no conversion.
 
 - Streaming emits typed elements. Server text events use
@@ -940,6 +945,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   `:continuation` for ready or approved runs. Use that revision's
   reference with the saved configuration when resuming.
   [Migration](guides/migration.md#resume-jobs-queued-by-23)
+
+- Durable Jobs defer a local or shared quota refusal certified before the first
+  model intent. The claim and retry time change in one C7 commit. Oban snoozes
+  the delivery within the job's deadline. `Job.error` exposes a bounded quota
+  or expiry diagnostic. Existing SQL migrations and job arguments apply.
+  [Migration](guides/migration.md#defer-durable-jobs-on-provider-quota)
 
 - Partitioned `bin/check` accepts Hex packages with reordered TAR entries
   and file inventories. It still checks member contents and headers,
@@ -1368,6 +1379,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   reports saved by 3.0 pre-releases.
 
 ### Adoption guides
+
+- `Flow.new/1` documents selector and merge versions, concurrency and the
+  failure policy. The validator guide includes `{:retry, message}` for a
+  pure output validator.
+  [Coordination guide](guides/coordination.md#add-durable-orchestration)
 
 - The handoff guide specifies that the attachment budget sums each selected
   part's encoded size. It explains which filenames the view can include.

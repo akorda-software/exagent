@@ -33,6 +33,21 @@ defmodule ExAgent.Coordination.Flow do
   existing 8 MiB journal. The complete portable definition, including its fingerprint,
   must also fit in 65,536 JSON bytes at construction. Ordinary scope authority
   and checkpoint admission apply.
+
+  ## Options for `new/1`
+
+  | Option | Contract |
+  | --- | --- |
+  | `:id`, `:version` | Required strings identifying the trusted definition. |
+  | `:kind` | Required. Use `:router` to select one branch or `:parallel` to run every branch. |
+  | `:steps` | Required list of 1 to 32 steps with distinct IDs, defined as in `ExAgent.Coordination.Composition.new/1` without input mappers. |
+  | `:select` | Router-only function of the root input. Return `{:ok, step_id}` or `{:error, reason}`. |
+  | `:select_version` | Required version string for the router's selector. |
+  | `:merge` | Optional function of the ordered branch outcomes. Return `{:ok, json_value}` or `{:error, reason}`. Defaults to returning the list of outcomes. |
+  | `:merge_version` | Required version string when supplying `:merge`. |
+  | `:max_concurrency` | Maximum live branch workers, from 1 to 32. Defaults to 4. |
+  | `:failure_policy` | `:fail_fast` (default) stops admitting branches on a confirmed failure. `:collect` includes confirmed failures in the ordered outcomes. |
+  | `:max_result_bytes`, `:max_branch_result_bytes` | JSON byte caps for the merged result and each branch result. Both accept 1 through 65,536 and default to 65,536. |
   """
 
   alias ExAgent.Continuation.{Authority, CompositionRestore, Record, ToolEvidence, Worker, Writer}
@@ -57,7 +72,10 @@ defmodule ExAgent.Coordination.Flow do
 
   @opaque t :: %__MODULE__{}
 
-  @doc "Construct a bounded router or parallel flow with declared :steps. Invalid definitions raise ArgumentError."
+  @doc """
+  Construct a bounded router or parallel flow. See the module's options table.
+  Invalid definitions raise `ArgumentError`.
+  """
   @spec new(keyword()) :: t()
   def new(opts) do
     defaults = [
@@ -671,7 +689,7 @@ defmodule ExAgent.Coordination.Flow do
 
     if record["execution"]["state"] == "completed",
       do: {:ok, result},
-      else: {:error, %RunError{reason: reason, partial: result}}
+      else: {:error, %RunError{reason: reason, partial: result, hint: RunError.hint_for(reason)}}
   end
 
   defp failure(
@@ -715,7 +733,8 @@ defmodule ExAgent.Coordination.Flow do
         do: ExAgent.Coordination.Result.partial_usage(partial),
         else: partial
 
-    {:error, %RunError{reason: Retention.reason(reason), partial: partial, hint: hint}}
+    reason = Retention.reason(reason)
+    {:error, %RunError{reason: reason, partial: partial, hint: hint || RunError.hint_for(reason)}}
   end
 
   defp new_id, do: "run_" <> Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)

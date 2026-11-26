@@ -953,8 +953,9 @@ including a returned `%ExAgent.ModelRetry{}`, fails the run with
 `:output_retries` budget. Checks also see Ecto structs and native JSON output.
 
 Use `{:pure, validator}` for a deterministic, side-effect-free validator that
-takes only the validated output. The following check uses a schema with a
-required integer `"value"`.
+takes only the validated output. It can return `:ok`, `{:ok, replaced}`,
+`{:retry, message}` to ask for a correction or `{:error, reason}` to veto
+the output. The following check uses a schema with a required integer `"value"`.
 
 ```elixir
 non_negative = fn %{"value" => value} ->

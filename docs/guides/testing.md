@@ -25,6 +25,26 @@ Use `script:` for sequential responses, `{:tool_calls, calls}` for tool requests
 and `fn messages, params -> response end` to inspect the actual request.
 The messages include the history supplied to that interaction.
 
+## Declare a model profile
+
+Set `:profile` on `%ExAgent.Models.Test{}` to exercise model admission or
+handoff with specific capabilities. For example, enable audio input and keep
+the default tool and image capabilities.
+
+```elixir
+alias ExAgent.{Model, Models.Test}
+
+profile = %{Model.profile(%Test{}) | supports_audio_input: true}
+model = %Test{label: "Audio received", profile: profile}
+%{supports_audio_input: true} = Model.profile(model)
+```
+
+For a persisted test, supply the profile on the trusted model template used
+when restoring the script index. TestModel implements the continuation
+preflight. An adapter missing it reports
+`:model_continuation_preflight_required` with a hint to implement
+`validate_resume/4`.
+
 ## Script every expected request
 
 An initially empty script uses `label:` or the generic response. A nonempty

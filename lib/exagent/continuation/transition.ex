@@ -11,6 +11,7 @@ defmodule ExAgent.Continuation.Transition do
     Frame,
     GuardrailEvidence,
     HandoffJournal,
+    JobAdmission,
     ModelRecovery,
     Retry,
     ToolEvidence
@@ -19,7 +20,7 @@ defmodule ExAgent.Continuation.Transition do
   alias ExAgent.Tool.JSON
   alias ExAgent.Observability.OpenTelemetry
 
-  @operations ~w(create create_cancelled start claim release_claim checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call recover reconcile reconcile_model retry_effect acknowledge_history finish expire cancel delete pause decide supply_result reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete node_fail frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed handoff)
+  @operations ~w(create create_cancelled start claim release_claim job_refuse_request checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call recover reconcile reconcile_model retry_effect acknowledge_history finish expire cancel delete pause decide supply_result reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete node_fail frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed handoff)
   @command_fields ~w(record_id operation operation_id actor_id payload)
 
   # The adapter invokes this while holding its write boundary and supplies UTC ms.
@@ -189,7 +190,8 @@ defmodule ExAgent.Continuation.Transition do
       "reconcile_model" ->
         reconcile_workflow_model(r, command["payload"], now)
 
-      operation when operation in ~w(reset_snapshot reconcile retry_effect) ->
+      # Effect recovery does not exist on structural roots.
+      operation when operation in ~w(reset_snapshot reconcile retry_effect job_refuse_request) ->
         {:error, :unsupported_operation}
 
       operation ->
@@ -352,6 +354,9 @@ defmodule ExAgent.Continuation.Transition do
       expired?(effective, now) ->
         {:error, :expired}
 
+      (JobAdmission.retry_at(r) || now) > now ->
+        {:error, :invalid_transition}
+
       reused_attempt?(r, p) ->
         {:error, :attempt_reused}
 
@@ -376,6 +381,28 @@ defmodule ExAgent.Continuation.Transition do
   # A Frame3 claim cannot prove that pre-admission host callbacks were effect-free.
   # Recognize earlier receipts, but never create a fresh release from this command.
   defp reduce(_, "release_claim", _, _), do: {:error, :invalid_transition}
+
+  # The Jobs writer observed refusal at the request gate. The Store verifies
+  # that the live claim still owns the initial, effect-free frame.
+  defp reduce(r, "job_refuse_request", p, now) do
+    e = r["execution"]
+
+    with :ok <- worker(r, p, ~w(refusal active_budget), now),
+         true <- JobAdmission.initial?(r) and JobAdmission.refusal?(p["refusal"]),
+         true <- Budget.valid?(p["active_budget"]) do
+      progress =
+        e["progress"]
+        |> Map.put("active_budget", p["active_budget"])
+        |> Budget.confirm_refund(now)
+
+      {state, refusal} = JobAdmission.settle(r, progress, p["refusal"], now)
+      e = put_in(e["progress"], Map.put(progress, "job_refusal", refusal))
+      {:ok, put_execution(r, release(e, state))}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_transition}
+    end
+  end
 
   defp reduce(r, "checkpoint", p, now) do
     with :ok <- worker(r, p, ~w(snapshot progress), now),
@@ -517,7 +544,7 @@ defmodule ExAgent.Continuation.Transition do
              next =
                next
                |> Map.put("snapshot", p["snapshot"])
-               |> put_in(["execution", "progress"], p["progress"]),
+               |> put_in(["execution", "progress"], Map.delete(p["progress"], "job_refusal")),
              :ok <- Frame.graph_evidence(next) do
           {:ok, next}
         else
@@ -2524,7 +2551,7 @@ defmodule ExAgent.Continuation.Transition do
   end
 
   defp budget_not_regressed(old, new, operation)
-       when operation in ~w(flow_merge flow_host_failed release_claim),
+       when operation in ~w(flow_merge flow_host_failed release_claim job_refuse_request),
        do: budget_not_regressed(old, new, "finish")
 
   defp budget_not_regressed(old, new, operation) do

@@ -402,7 +402,9 @@ defmodule ExAgent.Run do
     status = if reason == :cancelled, do: :cancelled, else: :failed
     partial = Result.result(nil, state, status)
     Result.notify_progress(state, partial)
-    {:error, %ExAgent.RunError{reason: reason, partial: partial}}
+
+    {:error,
+     %ExAgent.RunError{reason: reason, partial: partial, hint: ExAgent.RunError.hint_for(reason)}}
   end
 
   defp restored_or_stub(state, call, message) do

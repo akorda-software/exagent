@@ -2661,9 +2661,14 @@ defmodule ExAgent.ContinuationRuntimeTest do
     assert {:ok, %{output: "ordinary"}} = ExAgent.run(a, "ordinary")
     assert_receive :unsupported_model_io
 
-    assert {:error, %{reason: :model_continuation_preflight_required}} =
+    assert {:error,
+            %ExAgent.RunError{
+              reason: :model_continuation_preflight_required,
+              hint: :implement_validate_resume
+            } = error} =
              ExAgent.run(a, "durable", continuation: config(store))
 
+    assert Exception.message(error) =~ "validate_resume/4"
     refute_receive :unsupported_model_io
     assert {:error, :not_found} = Store.load_record(store, :agent, "conversation")
   end

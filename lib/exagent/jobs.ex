@@ -107,6 +107,7 @@ defmodule ExAgent.Jobs do
     Volatile Jobs include `started_at` and, on completion, `finished_at`.
     Durable Jobs include the persisted `notification` state (`"pending"`,
     `"sending"`, `"admitted"`, `"unconfirmed"`, `"disabled"` or `"abandoned"`).
+    A durable job can expose a certified quota refusal or deadline in `:error`.
     The other backend's fields are `nil`.
     """
     defstruct [
