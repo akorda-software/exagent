@@ -613,6 +613,42 @@ defmodule ExAgent.RateLimiterTest do
     assert {:ok, _} = run(a)
   end
 
+  test "an undelivered cooldown reset is distinct from an unconfirmed acknowledgement", %{
+    clock: clock
+  } do
+    assert {:error, :rate_limiter_unavailable} =
+             RateLimiter.reset_cooldown(__MODULE__, "provider", timeout: 10)
+
+    pid = start(clock, %{"provider" => [rpm: 1], "other" => [rpm: 1]})
+
+    assert {:error, :unknown_key} =
+             RateLimiter.reset_cooldown(__MODULE__, "missing", timeout: 1_000)
+
+    for opts <- [[timeout: nil], [timeout: -1], [timeout: 1, timeout: 2], [deadline: 1]] do
+      assert_raise ArgumentError, fn ->
+        RateLimiter.reset_cooldown(__MODULE__, "provider", opts)
+      end
+    end
+
+    :sys.replace_state(pid, fn state ->
+      state
+      |> put_in([:buckets, "provider", :cooldown], :infinity)
+      |> put_in([:buckets, "other", :cooldown], :infinity)
+    end)
+
+    :ok = :sys.suspend(pid)
+
+    try do
+      assert {:error, :result_unconfirmed} =
+               RateLimiter.reset_cooldown(__MODULE__, "provider", timeout: 10)
+    after
+      :ok = :sys.resume(pid)
+    end
+
+    assert %{buckets: %{"provider" => %{cooldown: nil}, "other" => %{cooldown: :infinity}}} =
+             :sys.get_state(pid)
+  end
+
   test "RetryInfo parsing bounds bytes and details, requires a typed Google quota error and respects both hints" do
     alias ExAgent.Models.RetryAfter
 

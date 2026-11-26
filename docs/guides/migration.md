@@ -105,9 +105,9 @@ consumers and use `ExAgent.Event.strip_content/1` for exports. [Citation contrac
 
 Use `Server.chat/3` to await the result. For a recoverable idle-only admission,
 replace candidate uses of `Server.chat/3` with `idempotency_key:` by
-`Server.send_message/3` with `idempotency_key:` and `queue: false`. Remove
-`:timeout` from that submission. This mode preserves the earlier `chat`
-fingerprint.
+`Server.send_message/3` with `idempotency_key:` and `queue: false`. This mode
+preserves the earlier `chat` fingerprint. A supplied `:timeout` now bounds
+only the admission wait in this mode.
 
 Mint one key per logical turn. Call `Server.new_admission_key()` for 15 minutes
 or `Server.new_admission_key(60_000)` for one minute. The argument of `/1` is
@@ -160,6 +160,19 @@ Follow `run_id` on the queued and cancellation events of all async turns, using
 the run ID from the admission receipt.
 [Runtime contract and example](runtime-and-events.md#recover-a-turn-admission-after-losing-the-reply)
 
+### Set OTP control timeouts
+
+Pass `timeout:` in milliseconds to `Server.send_message/3`, `Server.steer/3`,
+`Server.receipt/3` or `RateLimiter.reset_cooldown/3`. The default is 5,000 ms.
+The caller can change it when retrying a keyed admission. The original
+`:deadline` remains a run option and is part of the admission fingerprint.
+
+For cooldown reset, handle `{:error, :result_unconfirmed}` when a dispatched
+request loses its acknowledgement. `{:error, :rate_limiter_unavailable}`
+indicates there was no reachable limiter before dispatch. Use
+`timeout: :infinity` if the host needs the former indefinite reset wait.
+[Quota controls](models-and-limits.md#share-a-provider-quota-across-runs)
+
 ### Job queries, retry measurements and Mix arguments
 
 | 2.x behavior or pattern | 3.0 adoption |
@@ -176,6 +189,12 @@ read the result with `wait/3` or `wait_job`.
   `Durable.wait_job/3` to `Durable.status/2` and `Durable.wait/3`. Keep the
   millisecond timeout in direct Elixir calls and the `seconds` argument to the
   model's `wait_job` tool.
+- Replace `wait(jobs, id, 0)` with `status(jobs, id)` in both backends. A wait
+  requires a positive integer budget. For `job_status` and `wait_job`
+  failures, read `code` for the stable identifier, `message` for the
+  diagnostic, and `job_id` for correlation. A confirmed job failure can
+  carry its own `error` diagnostic. Optional snapshot fields are omitted
+  when unavailable.
 - Both backends return `{:ok, %ExAgent.Jobs.Job{}}` from `status/2` and
   `wait/3`. Existing map patterns and dot access still work. Replace
   `job[:status]` with `job.status`. Match
@@ -760,12 +779,16 @@ for each new host execution. In candidate configurations and custom
 
 Match `{:error, {:operation_exists, id}}` for an existing reservation,
 `{:error, {:unavailable, id}}` for an unavailable read, and
-`{:error, {:result_unconfirmed, id}}` for an uncertain outcome. Forward
-these tags as `{:unknown, reason}` from a custom tool. Use the original
-ID when reconciling. Destruction, eviction, expiry or restart can remove the local
-receipt and allow an ID to be reserved again. An uncertain sandbox execution
-needs host evidence before it can be closed. Deploy earlier approved definitions with
-their original bindings, or close them before replacing the tool.
+`{:error, {:result_unconfirmed, id}}` for an uncertain outcome. Custom
+mutation tools can forward an existing reservation or lost acknowledgement
+as `{:unknown, reason}`. Custom query tools can return a fixed
+`{:tool_error, message}` for an unavailable or unconfirmed observation,
+like `sandbox_read` and `sandbox_capture`.
+
+Use the original ID when reconciling. Destruction, eviction, expiry or
+restart can remove the local receipt and allow an ID to be reserved again.
+Earlier C7 approvals and uncertain query entries restore with their
+original bindings. Reconcile open entries using host evidence.
 [Sandbox guide](tools-and-output.md#run-code-in-an-isolated-sandbox)
 
 ### Enforce tool result schemas
@@ -1361,10 +1384,12 @@ settings: stock never sent them, and they now reject.
 
 To attach audio, use `:gemini_v1` with catalogue `:audio` input and pass a
 Base64 `file` part such as `media_type: "audio/wav"`. Use an exact supported
-MIME and keep each clip within 1 MiB decoded. The existing message and
-continuation codecs validate the Base64 syntax without decoding at admission.
-They retain the attachment as a file part, including its
-optional filename. [Audio input](models-and-limits.md#attach-audio-to-a-gemini-turn)
+MIME and keep each clip within 1 MiB decoded. Use
+`Model.profile(model).supports_audio_input` to enable the upload control.
+Custom adapters opt in with `%ModelProfile{supports_audio_input: true}`
+when they accept audio. Message and continuation codecs retain the file
+part and optional filename. Existing C7 handoff catalogs keep their recorded
+fingerprints. [Audio input](models-and-limits.md#attach-audio-to-a-gemini-turn)
 
 Finish pending Chat tool runs that lack endpoint evidence using the original
 release and endpoint before upgrading. This includes OpenAI `:chat_tools_v1`

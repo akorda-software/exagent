@@ -134,7 +134,7 @@ defmodule ExAgent.JobsTest do
 
     assert {:error, :unavailable} = Jobs.list(missing, limit: 0)
     assert {:error, :unavailable} = Jobs.status(missing, "job_x")
-    assert {:error, :unavailable} = Jobs.wait(missing, "job_x", 0)
+    assert {:error, :unavailable} = Jobs.wait(missing, "job_x", 1)
   end
 
   test "an unknown request gets an error instead of stopping the store and its jobs" do
@@ -950,7 +950,11 @@ defmodule ExAgent.JobsTest do
     assert %{"job_id" => id, "status" => "unknown"} = uncertain
     assert {:error, :not_found} = Jobs.status(jobs, id)
     [status | _] = Jobs.tools(jobs)
-    assert status.call.(%{"job_id" => id})["error"] =~ "never have started"
+
+    assert %{"job_id" => ^id, "code" => "not_found", "message" => message} =
+             status.call.(%{"job_id" => id})
+
+    assert message =~ "never have started"
     refute_received :unexpected
   end
 
@@ -1124,7 +1128,7 @@ defmodule ExAgent.JobsTest do
       end)
 
     assert_receive {:ready, worker}
-    assert {:ok, ^running} = Jobs.wait(store, id, 0)
+    assert {:ok, ^running} = Jobs.status(store, id)
     assert {:error, :job_running} = Jobs.notify_server(server, running)
     assert ExAgent.Server.history(server) == {:ok, []}
     progress = Jobs.notification(running)
@@ -1683,7 +1687,7 @@ defmodule ExAgent.JobsTest do
 
       assert_receive {:notified, ^id}, 1_000
       refute_receive {:notified, ^id}, 30
-      assert {:ok, %Job{result: "ok"}} = Jobs.wait(jobs, id, 0)
+      assert {:ok, %Job{result: "ok"}} = Jobs.status(jobs, id)
     end
   end
 
@@ -1760,7 +1764,9 @@ defmodule ExAgent.JobsTest do
 
     assert [a, b, c, d] = returns(messages)
     assert Enum.all?([a, b, c, d], &(&1.status == :succeeded))
-    assert Enum.all?([a, b, c], &(&1.content["status"] == "unknown"))
+    assert %{"job_id" => "job_x", "status" => "unknown", "code" => "unavailable"} = a.content
+    assert b.content == a.content
+    assert c.content["status"] == "unknown"
     assert d.content["status"] == "not_started"
   end
 

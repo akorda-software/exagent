@@ -581,6 +581,9 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
   @max_audio_bytes 1_048_576
   @max_audio_base64_bytes 4 * div(@max_audio_bytes + 2, 3)
 
+  def supports_audio_input?(:google, :gemini_v1, modalities), do: :audio in modalities
+  def supports_audio_input?(_, _, _), do: false
+
   defp file_content!(data, filename, "application/pdf" = media, target) do
     unless document_transport?(target.provider, target.profile) and
              :pdf in target.input_modalities,
@@ -589,9 +592,9 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
     Content.file(file_data!(data), filename, media)
   end
 
-  defp file_content!(data, filename, media, %{provider: :google, profile: :gemini_v1} = target)
-       when media in @gemini_audio_types do
-    unless :audio in target.input_modalities, do: fail!({:unsupported, :modality})
+  defp file_content!(data, filename, media, target) when media in @gemini_audio_types do
+    unless supports_audio_input?(target.provider, target.profile, target.input_modalities),
+      do: fail!({:unsupported, :modality})
 
     # Bound the allocation here, then check the exact size after base64 padding.
     check_audio_size!(data, @max_audio_base64_bytes)

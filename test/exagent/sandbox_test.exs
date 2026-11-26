@@ -299,7 +299,7 @@ defmodule ExAgent.SandboxTest do
     assert {:ok, %{"operation_id" => ^id}} = Sandbox.read(sandbox, id)
   end
 
-  test "tools preserve uncertainty tags for existing reservations and unavailable reads" do
+  test "an existing reservation stays uncertain and an unavailable query returns a tool error" do
     sandbox = sandbox(fake(self()))
     [execute, _read] = Sandbox.tools(sandbox)
     ctx = %{run_id: "run", model_request_id: "request", tool_call_id: "call"}
@@ -314,8 +314,13 @@ defmodule ExAgent.SandboxTest do
     assert {:error, {:unavailable, ^id}} = Sandbox.read(offline, id)
     assert {:error, {:unavailable, ^id}} = Sandbox.capture(offline, id)
 
-    [_, read] = Sandbox.tools(offline)
-    assert {:unknown, {:unavailable, ^id}} = read.call.(ctx, %{"operation_id" => id})
+    model = %TestModel{}
+    [_, read, capture] = Sandbox.tools(offline, model: model)
+
+    for tool <- [read, capture] do
+      assert {:tool_error, "The sandbox is unavailable. Try this query again later."} =
+               tool.call.(%ExAgent.RunContext{model: model}, %{"operation_id" => id})
+    end
   end
 
   test "reads distinguish retained uncertainty from an unavailable backend" do
@@ -327,6 +332,130 @@ defmodule ExAgent.SandboxTest do
     assert {:error, {:result_unconfirmed, ^id}} = Sandbox.read(sandbox, id)
     assert {:error, {:result_unconfirmed, ^id}} = Sandbox.capture(sandbox, id)
     assert {:error, {:result_unconfirmed, ^id}} = Sandbox.destroy(sandbox, id)
+
+    reader = query_agent(sandbox, id)
+
+    assert {:result, result} = ExAgent.run_stream(reader, "look") |> Enum.to_list() |> List.last()
+
+    assert [
+             %{status: :tool_error, content: message},
+             %{status: :tool_error, content: capture_message}
+           ] = returns(result)
+
+    assert capture_message == message
+
+    assert message ==
+             "The execution outcome is unconfirmed. Ask the host to reconcile this operation."
+  end
+
+  test "C7 confirms sandbox query failures with ETS" do
+    assert_confirmed_queries(continuation(start_store()))
+  end
+
+  @tag :postgres
+  test "C7 confirms sandbox query failures with PostgreSQL" do
+    scope = "sandbox-queries-#{System.unique_integer([:positive])}"
+    store = Store.scoped({Store.Postgres, ExAgent.TestRepo}, scope)
+    assert_confirmed_queries(%{continuation(store) | durability: :durable})
+  end
+
+  test "a candidate's uncertain sandbox query restores for explicit reconciliation" do
+    config = continuation(start_store())
+    id = id("a")
+
+    reader =
+      agent(sandbox(:missing_test_sandbox), [call("sandbox_read", %{"operation_id" => id})])
+
+    owner = self()
+
+    # Recreate the old callable while keeping its actual definition and binding.
+    legacy = %{
+      reader
+      | tools:
+          Enum.map(reader.tools, fn
+            %{name: "sandbox_read"} = tool ->
+              call = fn _, _ ->
+                send(owner, :legacy_read)
+                {:unknown, {:unavailable, id}}
+              end
+
+              %{tool | call: call}
+
+            tool ->
+              tool
+          end)
+    }
+
+    assert {:error,
+            %ExAgent.RunError{
+              reason: {:tool_execution_failed, "sandbox_read", {:unavailable, ^id}}
+            }} =
+             ExAgent.run(legacy, "look", continuation: config)
+
+    assert_received :legacy_read
+
+    assert {:ok, %{status: :uncertain, record: record, effects: effects}} =
+             Continuation.get(config.store, config.id, diagnostics: true)
+
+    assert [%{tool_name: "sandbox_read", state: :uncertain, effect_id: effect}] =
+             Enum.filter(effects, &(&1.kind == :tool))
+
+    opts =
+      admin("reconcile-query") ++ [record_id: record["record_id"], revision: record["revision"]]
+
+    message = "The sandbox was unavailable."
+
+    assert {:ok, %{continuation: ready}} =
+             Continuation.reconcile(
+               config.store,
+               config.id,
+               effect,
+               %{"status" => "tool_error", "data" => message},
+               opts
+             )
+
+    assert {:ok, %{output: "done"} = result} = ExAgent.resume(reader, ready, continuation: config)
+    assert [%{status: :tool_error, content: ^message}] = returns(result)
+    refute_received :legacy_read
+  end
+
+  defp assert_confirmed_queries(config) do
+    backend = start_supervised!({Memory, run: fn _, _, _ -> {:unknown, :result_unconfirmed} end})
+    sandbox = sandbox(backend)
+    id = Sandbox.new_id()
+    assert {:error, {:result_unconfirmed, ^id}} = Sandbox.execute(sandbox, id, "uncertain")
+
+    for {sandbox, label, message} <- [
+          {sandbox(:missing_test_sandbox), "unavailable",
+           "The sandbox is unavailable. Try this query again later."},
+          {sandbox, "unconfirmed",
+           "The execution outcome is unconfirmed. Ask the host to reconcile this operation."}
+        ] do
+      run = %{config | id: label}
+      reader = query_agent(sandbox, id)
+
+      assert {:ok, %{output: "done"} = result} = ExAgent.run(reader, "look", continuation: run)
+
+      for tool <- ~w(sandbox_read sandbox_capture) do
+        assert %{status: :tool_error, content: ^message} =
+                 Enum.find(returns(result), &(&1.tool_name == tool))
+      end
+
+      assert {:ok, %{status: :completed, effects: effects}} = Continuation.get(run.store, run.id)
+
+      assert Enum.sort(for %{kind: :tool} = e <- effects, do: {e.tool_name, e.state, e.status}) ==
+               [
+                 {"sandbox_capture", :confirmed, :tool_error},
+                 {"sandbox_read", :confirmed, :tool_error}
+               ]
+    end
+
+    assert {:error, {:result_unconfirmed, ^id}} = Sandbox.read(sandbox, id)
+  end
+
+  defp query_agent(sandbox, id) do
+    args = %{"operation_id" => id}
+    agent(sandbox, [call("sandbox_read", args), call("sandbox_capture", args, "two")])
   end
 
   test "formatted OTP status redacts code and results" do

@@ -223,6 +223,7 @@ defmodule ExAgent.Models.Fallback do
     %ModelProfile{
       supports_tools: all?.(:supports_tools),
       supports_image_input: all?.(:supports_image_input),
+      supports_audio_input: all?.(:supports_audio_input),
       supports_image_tool_results: all?.(:supports_image_tool_results),
       supports_json_schema_output: all?.(:supports_json_schema_output),
       accounting_quality: accounting_quality(qualities)

@@ -360,8 +360,9 @@ if Code.ensure_loaded?(Oban) do
     end
 
     @doc """
-    Read a `Jobs.Job` snapshot with the confirmed state, bounded result text
+    Read one `Jobs.Job` snapshot with the confirmed state, bounded result text
     and persisted Server notice receipt in `:notification`.
+    Returns `{:error, :unavailable}` if the Repo could not serve the query.
     Returns `{:error, :missing_exagent_snapshots_table}` when the configured Repo
     cannot find the C7 table. Install the Store.Postgres migrations on that Repo.
     A segmented body read with an inline descriptor returns
@@ -370,7 +371,7 @@ if Code.ensure_loaded?(Oban) do
     @spec status(t(), String.t()) :: {:ok, Job.t()} | {:error, term()}
     def status(h, id) do
       with {:ok, _} <- expiry(id),
-           {:ok, row} <- Storage.read(h, id),
+           {:ok, row} <- read_status_row(h, id),
            {:ok, status, record} <- inspect_run(h, row) do
         {:ok,
          %Job{
@@ -381,6 +382,13 @@ if Code.ensure_loaded?(Oban) do
            result: get_in(record, ["execution", "progress", "job_result"]),
            notification: row.notice
          }}
+      end
+    end
+
+    defp read_status_row(h, id) do
+      case Store.protect(fn -> Storage.read(h, id) end, :load) do
+        {:error, {kind, _}} when kind in [:exception, :exit, :throw] -> {:error, :unavailable}
+        reply -> reply
       end
     end
 
@@ -412,17 +420,12 @@ if Code.ensure_loaded?(Oban) do
     Returns the same job snapshot as `status/2`. Waiting never affects notice delivery.
     The budget covers the connection pool, receipt and continuation reads. At the deadline,
     return the last confirmed state, or `{:error, :timeout}` if no read completed in time.
-    A zero budget skips SQL. Use `status/2` to perform one read.
+    Supply a positive budget in `1..4_294_962_295` milliseconds.
+    Use `status/2` to perform one read.
     """
-    @spec wait(t(), String.t(), non_neg_integer()) :: {:ok, Job.t()} | {:error, term()}
+    @spec wait(t(), String.t(), pos_integer()) :: {:ok, Job.t()} | {:error, term()}
     def wait(h, id, ms) do
-      Options.check!(
-        is_integer(ms) and ms in 0..4_294_962_295,
-        "Jobs.Durable.wait",
-        :timeout,
-        "0 to 4294962295 milliseconds"
-      )
-
+      Jobs.validate_wait!(ms)
       deadline = System.monotonic_time(:millisecond) + ms
 
       with {:ok, _} <- expiry(id), :ok <- Storage.fixed_repo(h) do
@@ -469,26 +472,13 @@ if Code.ensure_loaded?(Oban) do
     @doc """
     Build tenant-scoped `job_status` and `wait_job` tools. `:max_wait_seconds`
     caps one model wait (default 60). Both tools observe the committed state.
-    A missing Store option is reported as `%{"error" => "store_option_required",
-    "option" => "segments", "required" => true}`.
+    They use the JSON projection of `ExAgent.Jobs.tools/2`. When the code is
+    `"store_option_required"`, the reply includes `"option": "segments"` and
+    `"required": true`.
     """
     @spec tools(t(), keyword()) :: [ExAgent.Tool.t()]
     def tools(h, opts \\ []),
-      do: Jobs.query_tools(&report(status(h, &1)), &report(wait(h, &1, &2)), opts)
-
-    defp report({:ok, job}),
-      do: %{
-        "job_id" => job.id,
-        "status" => Atom.to_string(job.status),
-        "name" => job.name,
-        "result" => job.result,
-        "notification" => job.notification
-      }
-
-    defp report({:error, reason}) when is_atom(reason), do: %{"error" => Atom.to_string(reason)}
-
-    defp report({:error, {:store_option_required, :segments, true}}),
-      do: %{"error" => "store_option_required", "option" => "segments", "required" => true}
+      do: Jobs.query_tools(&status(h, &1), &wait(h, &1, &2), opts)
 
     defp inspect_run(h, row) do
       case Continuation.get(store(h), row.id, diagnostics: true) do

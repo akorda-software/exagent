@@ -145,8 +145,7 @@ defmodule ExAgent.DurableJobsTest do
     id = Durable.new_id()
     refute id == Durable.new_id()
     assert {:error, :invalid_record_key} = Durable.status(nil, "bad")
-    assert {:error, :invalid_record_key} = Durable.wait(nil, "bad", 0)
-    assert_raise ArgumentError, fn -> Durable.wait(nil, "bad", -1) end
+    assert {:error, :invalid_record_key} = Durable.wait(nil, "bad", 1)
     assert {:error, :invalid_record_key} = Durable.wake(nil, "job_bad")
   end
 
@@ -157,6 +156,12 @@ defmodule ExAgent.DurableJobsTest do
       assert wait.timeout == 7_000
       assert wait.parameters_json_schema["properties"]["seconds"]["maximum"] == 2
       assert_raise ArgumentError, fn -> module.tools(nil, max_wait: 2) end
+    end
+  end
+
+  test "both job backends reject invalid wait budgets before resolving the store or job" do
+    for backend <- [Jobs, Durable], ms <- [0, -1, 1.0, nil, :infinity, 4_294_962_296] do
+      assert_raise ArgumentError, fn -> backend.wait(nil, "bad", ms) end
     end
   end
 
@@ -240,7 +245,6 @@ defmodule ExAgent.DurableJobsTest do
       assert {:error, :conflict} =
                Durable.start(c.h, id, @ref, "private", active_time_limit_ms: 100)
 
-      assert {:error, :timeout} = Durable.wait(c.h, id, 0)
       assert {:ok, %{status: :queued}} = Durable.status(c.h, id)
 
       assert [[%{"namespace" => _, "job_id" => ^id} = args]] =
@@ -288,13 +292,30 @@ defmodule ExAgent.DurableJobsTest do
       [status, wait] = Durable.tools(c.h, max_wait_seconds: 1)
       assert status.name == "job_status" and wait.name == "wait_job"
 
-      assert %{"result" => "done", "notification" => "admitted"} =
-               wait.call.(%{"job_id" => id, "seconds" => 1})
+      args = %{"job_id" => id}
+      result = %{"job_id" => id, "name" => "extract", "status" => "succeeded", "result" => "done"}
+      durable_result = Map.put(result, "notification", "admitted")
+      assert status.call.(args) == durable_result
+      assert wait.call.(Map.put(args, "seconds", 1)) == durable_result
+
+      volatile = start_supervised!(Jobs)
+      assert {:ok, _} = Jobs.start(volatile, "extract", fn -> "done" end, id: id)
+      [volatile_status, volatile_wait, _] = Jobs.tools(volatile)
+      assert volatile_wait.call.(Map.put(args, "seconds", 1)) == result
+      assert volatile_status.call.(args) == result
 
       other = Durable.new(Worker, "another-tenant", oban: @oban)
       assert {:error, :not_found} = Durable.status(other, id)
-      [other_status | _] = Durable.tools(other)
-      assert %{"error" => "not_found"} = other_status.call.(%{"job_id" => id})
+      [other_status, other_wait] = Durable.tools(other)
+      [empty_status, empty_wait, _] = Jobs.tools(start_supervised!(Jobs, id: :empty))
+
+      assert %{"job_id" => ^id, "status" => "unknown", "code" => "not_found"} =
+               missing =
+               other_status.call.(args)
+
+      assert other_wait.call.(Map.put(args, "seconds", 1)) == missing
+      assert empty_status.call.(args) == missing
+      assert empty_wait.call.(Map.put(args, "seconds", 1)) == missing
     end
 
     test "an unconfirmed external effect requires C7 reconciliation and never reruns", c do
@@ -702,6 +723,21 @@ defmodule ExAgent.DurableJobsTest do
       assert {:ok, %{status: :succeeded, notification: "admitted"}} = Durable.status(h, id)
       assert_received :effect
       refute_received :effect
+
+      stop_supervised!(@oban)
+      stop_supervised!(OtherRepo)
+
+      assert {:error, :unavailable} = Durable.status(h, id)
+      assert {:error, :unavailable} = Durable.wait(h, id, 1_000)
+
+      [status, wait] = Durable.tools(h)
+      args = %{"job_id" => id}
+
+      assert %{"job_id" => ^id, "status" => "unknown", "code" => "unavailable"} =
+               unavailable =
+               status.call.(args)
+
+      assert wait.call.(Map.put(args, "seconds", 1)) == unavailable
     end
 
     test "admissions and C7 reads and writes keep payloads out of Ecto query events", c do

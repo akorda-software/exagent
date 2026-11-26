@@ -22,7 +22,8 @@ defmodule ExAgent.Sandbox.Backend do
   confirmed termination are receipts. Read and capture callbacks return
   `{:error, :unavailable}` for an unavailable read. Return
   `{:unknown, :result_unconfirmed}` when a retained operation has an
-  uncertain outcome.
+  uncertain outcome. The generated query tools report either response as a
+  `:tool_error` and leave the execution's reconciliation open.
   """
 
   @type operation :: %{scope: String.t(), id: String.t()}

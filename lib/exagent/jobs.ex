@@ -165,6 +165,16 @@ defmodule ExAgent.Jobs do
   @max_timeout_ms 4_294_967_295
   @wait_call_slack 5_000
   @max_wait_ms @max_timeout_ms - @wait_call_slack
+  @query_messages %{
+    not_found:
+      "No retained record for this job. It may never have started, expired from history, or been lost on restart.",
+    unavailable: "The job store is unavailable right now. Try again later.",
+    timeout: "The wait expired before the job store returned a state. Check job_status.",
+    invalid_record_key: "Use the job ID returned by the submission tool.",
+    missing_exagent_snapshots_table: "Ask the host to install the continuation Store migrations.",
+    record_mismatch: "Ask the host to check the continuation bound to this job.",
+    store_option_required: "Ask the host to enable segments on the job worker."
+  }
 
   # ---------------------------------------------------------------------------
   # Process API
@@ -275,7 +285,8 @@ defmodule ExAgent.Jobs do
   def status(jobs, id), do: ServerCall.call(jobs, {:status, id}, 5_000, :unavailable)
 
   @doc """
-  Wait up to `timeout` ms for a job to finish and return its state.
+  Wait for a job to finish and return its state. Supply a positive
+  `timeout` in milliseconds. Use `status/2` for a single read.
   For a local store, time spent waiting in its mailbox counts toward that timeout.
   The maximum is `4_294_962_295` ms, leaving five seconds for call overhead.
   Waiting on a finished job reads its retained result even if its notification
@@ -285,11 +296,10 @@ defmodule ExAgent.Jobs do
   Returns `{:error, :unavailable}` if the store does not reply within the wait
   and its call overhead.
   """
-  @spec wait(server(), String.t(), non_neg_integer()) ::
+  @spec wait(server(), String.t(), pos_integer()) ::
           {:ok, Job.t()} | {:error, :not_found | :unavailable}
-  def wait(jobs, id, timeout) when is_integer(timeout) and timeout >= 0 do
-    if timeout > @max_wait_ms,
-      do: raise(ArgumentError, "wait timeout must be at most #{@max_wait_ms} milliseconds")
+  def wait(jobs, id, timeout) do
+    validate_wait!(timeout)
 
     call_timeout = timeout + @wait_call_slack
 
@@ -302,6 +312,16 @@ defmodule ExAgent.Jobs do
         # Another VM has its own monotonic clock, so a remote wait has no deadline.
         ServerCall.call(server || jobs, {:wait, id, timeout, nil}, call_timeout, :unavailable)
     end
+  end
+
+  @doc false
+  def validate_wait!(timeout) do
+    ExAgent.Options.check!(
+      is_integer(timeout) and timeout in 1..@max_wait_ms,
+      "Jobs.wait",
+      :timeout,
+      "an integer in 1..#{@max_wait_ms} milliseconds"
+    )
   end
 
   @doc """
@@ -505,10 +525,17 @@ defmodule ExAgent.Jobs do
   `cancel_job`. Option `:max_wait_seconds` caps one `wait_job` call, in seconds
   (default `60`); that tool's timeout is set accordingly. `wait_job` observes
   the job with its configured completion delivery still in effect.
+
+  Both backends project a confirmed query as a JSON object with `"job_id"`,
+  `"name"` and `"status"`. It includes `"result"`, `"error"` and
+  `"notification"` when the snapshot has those fields. Without a confirmed
+  snapshot the object has `"job_id"`, `"status": "unknown"`, a stable
+  `"code"` (for example `"not_found"`, `"unavailable"` or `"timeout"`)
+  and a bounded diagnostic `"message"`.
   """
   @spec tools(server(), keyword()) :: [Tool.t()]
   def tools(jobs, opts \\ []) do
-    query_tools(&report(status(jobs, &1), &1), &report(wait(jobs, &1, &2), &1), opts) ++
+    query_tools(&status(jobs, &1), &wait(jobs, &1, &2), opts) ++
       [
         Tool.new(
           name: "cancel_job",
@@ -546,7 +573,7 @@ defmodule ExAgent.Jobs do
         takes_ctx: false,
         call:
           Tool.JSON.with_string_keys(fn %{"job_id" => id} ->
-            status.(id)
+            query_report(status.(id), id)
           end)
       ),
       Tool.new(
@@ -567,7 +594,7 @@ defmodule ExAgent.Jobs do
         call:
           Tool.JSON.with_string_keys(fn %{"job_id" => id, "seconds" => seconds} ->
             seconds = seconds |> trunc() |> max(1) |> min(max_wait_seconds)
-            wait.(id, seconds * 1_000)
+            query_report(wait.(id, seconds * 1_000), id)
           end)
       )
     ]
@@ -781,21 +808,14 @@ defmodule ExAgent.Jobs do
     %{"job_id" => job.id, "name" => job.name, "status" => Atom.to_string(job.status)}
     |> put_present("result", job.result)
     |> put_present("error", job.error)
+    |> put_present("notification", job.notification)
   end
 
-  defp report({:error, :not_found}, id),
+  defp report({:error, reason}, id) when reason in [:not_found, :unavailable],
     do: %{
       "job_id" => id,
       "status" => "unknown",
-      "error" =>
-        "No retained record for this job. It may never have started, expired from history, or been lost on restart."
-    }
-
-  defp report({:error, :unavailable}, id),
-    do: %{
-      "job_id" => id,
-      "status" => "unknown",
-      "error" => "The job store is unavailable right now. Try again later."
+      "error" => Map.fetch!(@query_messages, reason)
     }
 
   defp report({:error, :result_unconfirmed}, id),
@@ -804,6 +824,24 @@ defmodule ExAgent.Jobs do
       "status" => "unknown",
       "error" => "Cancellation was not confirmed. Check job_status with this job_id."
     }
+
+  defp query_report({:error, {:store_option_required, :segments, true}}, id) do
+    query_report({:error, :store_option_required}, id)
+    |> Map.merge(%{"option" => "segments", "required" => true})
+  end
+
+  defp query_report({:error, reason}, id) do
+    code = if is_map_key(@query_messages, reason), do: reason, else: :unavailable
+
+    %{
+      "job_id" => id,
+      "status" => "unknown",
+      "code" => Atom.to_string(code),
+      "message" => Map.fetch!(@query_messages, code)
+    }
+  end
+
+  defp query_report({:ok, %Job{}} = result, id), do: report(result, id)
 
   defp put_present(map, _key, nil), do: map
   defp put_present(map, key, value), do: Map.put(map, key, value)

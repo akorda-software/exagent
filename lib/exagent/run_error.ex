@@ -99,10 +99,11 @@ defmodule ExAgent.RunError do
   the third position. Loss of an acknowledgement after dispatch remains an
   unknown effect and requires reconciliation.
 
-  Generated Sandbox tools report unconfirmed results with
-  `{:tool_execution_failed, name, {tag, operation_id}}`. The tags are
-  `:operation_exists`, `:unavailable` for a read, and `:result_unconfirmed`.
-  The tool return has status `:unknown`.
+  Sandbox execution or job submission can report
+  `{:tool_execution_failed, name, {tag, operation_id}}` with
+  `:operation_exists` or `:result_unconfirmed`. These returns have status
+  `:unknown`. Sandbox queries report backend unavailability or a queried
+  execution's uncertain outcome as a bounded `:tool_error`.
 
   A call to a tool with `requires_deferral: true` outside a compatible root
   continuation fails with `{:tool_requires_deferral, name}` and a

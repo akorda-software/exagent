@@ -193,7 +193,7 @@ defmodule ExAgent.ServerTest do
     test "asynchronous calls name the request of an unconfirmed delivery without its data" do
       {server, ref} = spawn_monitor(fn -> :ok end)
       assert_receive {:DOWN, ^ref, :process, ^server, :normal}
-      opts = [deps: %{private: "value"}]
+      opts = [deps: %{private: "value"}, timeout: 2_000]
 
       for operation <- [:send_message, :steer] do
         assert {:error, :unavailable} = apply(Server, operation, [server, "private prompt", opts])
@@ -204,6 +204,7 @@ defmodule ExAgent.ServerTest do
         assert_receive {:lost_reply, {^operation, "private prompt", sent}}
         assert "req_" <> _ = id
         assert sent[:request_id] == id
+        refute Keyword.has_key?(sent, :timeout)
 
         assert {:error, {:delivery_unconfirmed, "mine"}} =
                  apply(Server, operation, [lost_reply(), "p", [request_id: "mine"]])
@@ -214,6 +215,25 @@ defmodule ExAgent.ServerTest do
                  apply(Server, operation, [lost_reply(), "p", [request_id: <<255>>]])
 
         refute_received {:lost_reply, _}
+      end
+    end
+
+    test "submit and receipt validate control timeouts before contacting the server" do
+      for options <- [
+            [timeout: nil],
+            [timeout: -1],
+            [timeout: 4_294_967_296],
+            [timeout: 1, timeout: 2]
+          ] do
+        for operation <- [:send_message, :steer] do
+          assert_raise ArgumentError, fn ->
+            apply(Server, operation, [__MODULE__.Unregistered, "prompt", options])
+          end
+        end
+
+        assert_raise ArgumentError, fn ->
+          Server.receipt(__MODULE__.Unregistered, Server.new_admission_key(), options)
+        end
       end
     end
   end

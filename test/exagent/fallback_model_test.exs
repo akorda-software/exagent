@@ -1034,6 +1034,29 @@ defmodule ExAgent.FallbackModelTest do
     end
   end
 
+  test "the effective profile advertises audio only when every fallback candidate supports it" do
+    audio = ReqLLM.new(model: "google:gemini-3.5-flash-lite", profile: :gemini_v1)
+    unspecified = Scripted.new("plain", [])
+    nested = fallback([audio, audio])
+
+    assert %{supports_audio_input: false} = Model.profile(unspecified)
+    assert %{supports_audio_input: true} = Model.profile(fallback([audio, nested]))
+    assert %{supports_audio_input: false} = Model.profile(fallback([nested, unspecified]))
+  end
+
+  test "the audio discovery flag preserves a candidate's C7 handoff catalog fingerprint" do
+    model = %ExAgent.Models.Test{}
+    specialist = ExAgent.new(name: "specialist", model: model)
+    handoff = ExAgent.Handoff.new(id: "specialist", description: "Specialist", agent: specialist)
+    root = ExAgent.new(name: "router", model: model, handoffs: [handoff])
+    hash = "544a79382cbedff819d6e27a13214fdfe4cc53ee87c115e30db560e06daeda05"
+
+    assert {:ok, %{fingerprint: ^hash}} =
+             ExAgent.Continuation.HandoffCatalog.verify(root, %{policy: nil}, %{
+               "catalog_hash" => hash
+             })
+  end
+
   test "admission rejects non-executable candidates before trying any model" do
     primary = %{
       Scripted.new("primary", [status(503)])

@@ -124,7 +124,15 @@ defmodule ExAgent.Sandbox.Tools do
 
   defp operation_id(_), do: Sandbox.new_id()
 
-  defp execute(sandbox, id, source), do: tool_result(Sandbox.execute(sandbox, id, source))
+  defp execute(sandbox, id, source) do
+    case Sandbox.execute(sandbox, id, source) do
+      {:error, {tag, ^id} = reason} when tag in [:operation_exists, :result_unconfirmed] ->
+        {:unknown, reason}
+
+      result ->
+        tool_result(result)
+    end
+  end
 
   defp submit(sandbox, jobs, id, source, timeout) do
     with :ok <- Sandbox.check_code(source) do
@@ -152,12 +160,13 @@ defmodule ExAgent.Sandbox.Tools do
 
   defp tool_result({:ok, %Tool.Content{parts: parts}}), do: {:content, parts}
   defp tool_result({:ok, _} = receipt), do: receipt
-
-  defp tool_result({:error, {tag, _} = reason})
-       when tag in [:operation_exists, :unavailable, :result_unconfirmed],
-       do: {:unknown, reason}
-
   defp tool_result({:error, reason}), do: {:tool_error, error_message(reason)}
+
+  defp error_message({:unavailable, _}),
+    do: "The sandbox is unavailable. Try this query again later."
+
+  defp error_message({:result_unconfirmed, _}),
+    do: "The execution outcome is unconfirmed. Ask the host to reconcile this operation."
 
   defp error_message(:invalid_code), do: "Code must be UTF-8 and fit in 65,536 bytes."
 

@@ -413,6 +413,12 @@ run options in key order. Timeout, tracing, observability, request ID and the
 admission key are excluded. Rebuilding a closure or using a new pid in `:deps`
 can change the fingerprint. `chat/3` waits for the run outcome.
 
+`send_message/3`, `steer/3` and `receipt/3` accept `timeout:` in milliseconds
+(default 5,000). This bounds the wait for admission or lookup, including Store
+IO. The run's `:deadline` governs execution independently. An unavailable
+receipt lookup returns `{:error, :unavailable}`. Use the same key when lookup
+becomes possible.
+
 On `{:error, {:delivery_unconfirmed, request_id}}`, look up the original key.
 Use the receipt's `request_id` and `run_id` to follow the admitted turn. A retry
 that omits `request_id` can report a fresh ID in this error. A Store admission
@@ -946,10 +952,19 @@ agent = ExAgent.new(model: model, tools: [research, crawl | Jobs.tools(jobs, max
 Set `takes_ctx: true` on `Tool.new/1` for a callback that takes context and
 arguments. Pass the tool to `Jobs.background/2`. `Jobs.tools/2` adds
 `job_status`, `wait_job` and `cancel_job`. The example caps each model wait at
-15 seconds. Host calls to `Jobs.wait/3` and `Jobs.Durable.wait/3` take
-milliseconds. Both backends return a `%ExAgent.Jobs.Job{}` from `status/2`
-and `wait/3`. Volatile snapshots include timestamps. Durable snapshots
-include the persisted notice state in `:notification`.
+15 seconds. Host waits in both backends take an integer in
+`1..4_294_962_295` milliseconds. Use `status/2` for a single observation.
+Both backends return a `%ExAgent.Jobs.Job{}` for a confirmed state.
+Volatile snapshots include timestamps. Durable snapshots include the
+persisted notice state in `:notification`.
+
+`job_status` and `wait_job` return the same JSON fields in both backends.
+A confirmed snapshot includes `job_id`, `name` and `status`, with any
+available `result`, `error` and `notification`. A query without a confirmed
+snapshot has `status: "unknown"` and includes the requested `job_id`, a
+stable `code` and a short `message`. Match `code` for decisions such as
+`"not_found"` or `"unavailable"`. A durable wait without a read in budget
+can also return `"timeout"`.
 
 `Conversations.via/2` addresses the active owner. Use `Conversations.ensure/2`
 first if delivery should reactivate an evicted conversation. `Jobs.notify_server/2`

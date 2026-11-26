@@ -476,6 +476,7 @@ defmodule ExAgent.ReqLLMGeminiTest do
     gemini = model(url)
     {:ok, resolved} = ReqLLM.model(gemini.model)
     assert :audio in resolved.modalities.input
+    assert %{supports_audio_input: true} = Model.profile(gemini)
     output_only = %{resolved | modalities: %{input: [:text], output: [:text, :audio]}}
 
     non_google = [
@@ -504,6 +505,7 @@ defmodule ExAgent.ReqLLMGeminiTest do
     error = %RequestError{provider: :req_llm, reason: {:unsupported, :modality}}
 
     for candidate <- [model(url, profile: :text_v1), model(url, model: output_only) | candidates] do
+      assert %{supports_audio_input: false} = Model.profile(candidate)
       assert {:error, ^error} = Model.validate_resume(candidate, history, nil, params([]))
       assert {:error, ^error} = Model.request(candidate, history, nil, params([]))
 

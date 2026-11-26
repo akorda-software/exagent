@@ -124,8 +124,19 @@ defmodule ExAgent.Continuation.HandoffCatalog do
     do: Map.update!(Map.from_struct(limits), :accounting, &to_string/1)
 
   defp model_identity(model) do
+    # The durable catalog binds this profile projection. Discovery flags can grow independently.
     profile =
-      Map.update!(Map.from_struct(Model.profile(model)), :accounting_quality, &to_string/1)
+      model
+      |> Model.profile()
+      |> Map.from_struct()
+      |> Map.take([
+        :supports_tools,
+        :supports_image_input,
+        :supports_image_tool_results,
+        :supports_json_schema_output,
+        :accounting_quality
+      ])
+      |> Map.update!(:accounting_quality, &to_string/1)
 
     [to_string(model.__struct__), Model.system(model), Model.model_name(model), profile]
   end

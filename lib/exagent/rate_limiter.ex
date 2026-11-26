@@ -21,7 +21,7 @@ defmodule ExAgent.RateLimiter do
   the report late. Missing terminal usage leaves the estimate charged.
   """
   use GenServer
-  alias ExAgent.Options
+  alias ExAgent.{CallTimeout, Options, ServerCall}
 
   @type key :: String.t() | {String.t(), String.t()}
   @window 60_000
@@ -169,11 +169,25 @@ defmodule ExAgent.RateLimiter do
   Clears a configured key's provider cooldown and wakes its queue. RPM, TPM
   and concurrency reservations remain in effect. Use after the provider has
   confirmed that traffic can resume.
-  """
-  @spec reset_cooldown(atom(), key()) :: :ok | {:error, :unknown_key | :rate_limiter_unavailable}
-  def reset_cooldown(name, key), do: call(name, {:reset_cooldown, key})
 
-  defp call(server, message, deadline \\ nil) do
+  `:timeout` bounds the caller's wait (5,000 ms by default). Pass
+  `:infinity` or an integer in `0..4_294_967_295` milliseconds. An absent limiter
+  returns `{:error, :rate_limiter_unavailable}`. Without a reply after dispatch,
+  returns `{:error, :result_unconfirmed}`. The limiter may still apply the reset.
+  """
+  @spec reset_cooldown(atom(), key(), keyword()) ::
+          :ok | {:error, :unknown_key | :rate_limiter_unavailable | :result_unconfirmed}
+  def reset_cooldown(name, key, opts \\ []) do
+    opts = Options.validate!(opts, "RateLimiter.reset_cooldown", timeout: CallTimeout.default())
+    timeout = CallTimeout.validate!(opts[:timeout])
+
+    case ServerCall.call(name, {:reset_cooldown, key}, timeout, :result_unconfirmed) do
+      {:error, :unavailable} -> {:error, :rate_limiter_unavailable}
+      reply -> reply
+    end
+  end
+
+  defp call(server, message, deadline) do
     ack =
       case GenServer.whereis(server) do
         pid when is_pid(pid) and pid != self() ->

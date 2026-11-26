@@ -126,6 +126,9 @@ defmodule ExAgent.Sandbox do
   `sandbox_capture` when its profile accepts image tool results. Capture also
   checks the active profile before fetching an image.
 
+  The read and capture tools return a bounded `:tool_error` when the sandbox
+  is unavailable or reports that the queried execution is unconfirmed.
+
   With `:jobs`, also build `sandbox_start` using a Jobs process dedicated to
   this same scope. Its operation ID doubles as the job ID.
   """

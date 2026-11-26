@@ -300,8 +300,13 @@ An uncertain operation is unavailable to `Continuation.retry_effect/4`.
 An existing reservation returns `{:error, {:operation_exists, id}}`.
 A read without a usable response returns `{:error, {:unavailable, id}}`.
 An unconfirmed mutation or retained uncertain result returns
-`{:error, {:result_unconfirmed, id}}`. Generated tools translate these
-tagged errors to `{:unknown, reason}`.
+`{:error, {:result_unconfirmed, id}}`. The mutation tools report an existing
+reservation or lost acknowledgement as `{:unknown, reason}`.
+
+`sandbox_read` and `sandbox_capture` return a fixed `:tool_error` message for
+an unavailable backend or an unconfirmed execution. The model can continue,
+and C7 records the query's confirmed error. The original execution remains
+open for reconciliation.
 
 For an uncertain `sandbox_execute` in a Frame 3 run, obtain its
 `effect_id` from `Continuation.get/2` and look up

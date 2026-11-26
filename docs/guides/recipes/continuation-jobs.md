@@ -101,11 +101,13 @@ stays spent after recovery. The default lease is 60 seconds.
   milliseconds, including connection checkout and both SQL reads.
   Neither query changes notice delivery.
   At expiry it returns the last state read within budget or `{:error, :timeout}`
-  if no read completed. A zero budget skips SQL. Waits use a separate
-  connection to read committed admissions. Use `status/2` for a single read.
+  if no read completed. Use a positive wait budget or call `status/2` for a
+  single read. Waits use a separate connection to read committed admissions.
   `Durable.tools(jobs, max_wait_seconds: 60)` exposes
   `job_status` and `wait_job` to a model scoped to the same host namespace.
   The `wait_job` argument `"seconds"` is an integer from 1 to that cap.
+  Query failures include `job_id`, `status: "unknown"`, `code` and `message`,
+  using the same shape as volatile Jobs.
   Successful jobs retain at most 64 KiB of result text in the C7 finish
   checkpoint. For standalone tools, inspect the tool status inside the result.
   A missing C7 table gives `{:error, :missing_exagent_snapshots_table}`.

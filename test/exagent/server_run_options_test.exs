@@ -129,7 +129,7 @@ defmodule ExAgent.ServerRunOptionsTest do
 
     for {request, key} <- [
           {fn -> Server.chat(server, "go", usage_limits: limits) end, :usage_limits},
-          {fn -> Server.send_message(server, "go", timeout: 1_000) end, :timeout},
+          {fn -> Server.steer(server, "go", queue: false) end, :queue},
           {fn -> Server.resume(server, request_id: "caller") end, :request_id},
           {fn -> Server.resume(server, message_history: []) end, :message_history},
           {fn -> Server.abort(server, request_id: "caller") end, :request_id},
@@ -148,6 +148,7 @@ defmodule ExAgent.ServerRunOptionsTest do
 
     assert {:error, :unavailable} = Server.abort(server, timeout: 10)
     assert {:error, :unavailable} = Server.resume(server, timeout: 10)
+    assert {:error, :unavailable} = Server.send_message(server, "go", timeout: 10)
   end
 
   test "an IO control waits only for its own timeout" do

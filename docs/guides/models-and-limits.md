@@ -391,6 +391,11 @@ Use `:gemini_v1` with a model whose catalogue lists `:audio` under input
 modalities. Pass the clip as a `file` part. With `stream_text: true` the
 reply streams while the clip goes inline in the turn's request.
 
+An attachment picker can read
+`ExAgent.Model.profile(agent.model).supports_audio_input`. The default is
+`false`. Fallback reports `true` when every candidate reports support.
+The adapter validates each selected clip.
+
 ```elixir
 agent = ExAgent.new(model: "google:gemini-3.5-flash-lite")
 
@@ -991,6 +996,10 @@ new and queued callers immediately with `{:rate_limited, key, :infinity}`.
 After the provider confirms that calls can resume, clear that key's cooldown
 with `ExAgent.RateLimiter.reset_cooldown(MyApp.ModelQuota, "test")`. Other
 keys, rolling usage and concurrency reservations keep their current values.
+Pass `timeout:` to bound the reset acknowledgement in milliseconds
+(default 5,000). If the limiter is absent you receive
+`{:error, :rate_limiter_unavailable}`. A lost acknowledgement returns
+`{:error, :result_unconfirmed}`. The dispatched reset may still take effect.
 
 Unused permits expire at the run deadline. The limiter also monitors their
 owners for cleanup. A durable run writes its first model intent after the

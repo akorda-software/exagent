@@ -1,7 +1,6 @@
 defmodule ExAgent.ModelProfile do
   @moduledoc """
-  The capabilities a model declares, so the core rejects what it cannot do
-  instead of silently downgrading.
+  The capabilities a model declares for request admission and host discovery.
 
   Every model returns one through the optional `c:ExAgent.Model.profile/1`
   callback; a model without it gets the conservative defaults below. Basic text
@@ -10,6 +9,8 @@ defmodule ExAgent.ModelProfile do
 
   - `supports_tools` — function tools and tool-based structured output.
   - `supports_image_input` — user image attachments, used when projecting a handoff.
+  - `supports_audio_input` — user audio attachments. The adapter checks each
+    attachment against its supported MIME types and limits.
   - `supports_image_tool_results` — inline images inside a tool response.
   - `supports_json_schema_output` — `output_mode: :native`. It does not disable
     Ecto output through a tool.
@@ -24,6 +25,7 @@ defmodule ExAgent.ModelProfile do
 
   defstruct supports_tools: false,
             supports_image_input: false,
+            supports_audio_input: false,
             supports_image_tool_results: false,
             supports_json_schema_output: false,
             accounting_quality: :unknown
@@ -33,6 +35,7 @@ defmodule ExAgent.ModelProfile do
   @type t :: %__MODULE__{
           supports_tools: boolean(),
           supports_image_input: boolean(),
+          supports_audio_input: boolean(),
           supports_image_tool_results: boolean(),
           supports_json_schema_output: boolean(),
           accounting_quality: accounting_quality()

@@ -132,6 +132,38 @@ defmodule ExAgent.ServerAdmissionTest do
     assert {:ok, ^receipt} = Server.receipt(server, key)
   end
 
+  test "a lost admission reply leaves the same receipt across caller timeouts" do
+    for {kind, extra} <- [volatile: [], c7: [continuation: config(:ephemeral), store: :ets]] do
+      server = start_supervised!({Server, opts(self()) ++ extra}, id: kind)
+      key = Server.new_admission_key()
+      deadline = System.monotonic_time(:millisecond) + 60_000
+      opts = [idempotency_key: key, request_id: "mine", deadline: deadline]
+
+      :ok = :sys.suspend(server)
+
+      try do
+        assert {:error, {:delivery_unconfirmed, "mine"}} =
+                 Server.send_message(server, "once", [timeout: 1] ++ opts)
+
+        assert {:error, :unavailable} = Server.receipt(server, key, timeout: 1)
+      after
+        :ok = :sys.resume(server)
+      end
+
+      assert {:ok, %{status: :admitted, request_id: "mine"}} =
+               receipt =
+               Server.receipt(server, key, timeout: 2_000)
+
+      assert ^receipt = Server.send_message(server, "once", [timeout: 2_000] ++ opts)
+
+      assert {:error, :idempotency_conflict} =
+               Server.send_message(server, "once", Keyword.put(opts, :deadline, deadline + 1))
+
+      assert_receive {:effect, worker}, 2_000
+      send(worker, :release)
+    end
+  end
+
   test "a default conversation admits 65 recent prompts and their Jobs notices" do
     agent = ExAgent.new(model: %ExAgent.Models.Test{label: "done"})
     opts = Keyword.replace!(opts(self()), :agent, agent)

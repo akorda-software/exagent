@@ -87,6 +87,7 @@ defmodule ExAgent.Server do
   import ExAgent.RuntimeIdentity, only: [generate_id: 1]
 
   alias ExAgent.{
+    CallTimeout,
     CheckpointError,
     Event,
     PubSub,
@@ -115,7 +116,7 @@ defmodule ExAgent.Server do
                                 approve)a
   @request_base @forwarded_request_options ++ ~w(observability trace_context)a
   @chat_options @request_base ++ ~w(message_history timeout request_id)a
-  @submit_options @request_base ++ ~w(message_history request_id idempotency_key)a
+  @submit_options @chat_options ++ [:idempotency_key]
   @resume_options @request_base ++ ~w(timeout)a
   @payload_limits [:max_input_bytes, :max_pending_bytes, :max_history_bytes]
 
@@ -324,18 +325,21 @@ defmodule ExAgent.Server do
   when snapshot persistence is enabled. A missing receipt in this mode returns
   `{:error, :receipt_not_durable}`. Reconcile an unconfirmed turn after owner
   replacement before resubmitting, even with the same key.
+
+  `:timeout` bounds the lookup (5,000 ms by default). An absent owner or a
+  lookup that could not obtain a reply returns `{:error, :unavailable}`.
   """
-  @spec receipt(GenServer.server(), admission_key()) ::
+  @spec receipt(GenServer.server(), admission_key(), keyword()) ::
           {:ok, admission_receipt()} | {:error, term()}
-  def receipt(server, key) do
+  def receipt(server, key, opts \\ []) do
     Admission.validate_key!(key)
-    read(server, {:receipt, key}, [])
+    read(server, {:receipt, key}, opts)
   end
 
   @doc """
   Submit a turn and acknowledge admission before waiting for completion.
 
-  Accepts the options of `chat/3` except `:timeout`, plus `:idempotency_key` and
+  Accepts the options of `chat/3`, plus `:idempotency_key` and
   `:queue` (default `true`). The receipt always includes the reserved run ID
   and request ID. A continuation Server claims a keyed receipt in the scoped
   Store before dispatch. A retry with the same key, admission mode and input
@@ -347,12 +351,16 @@ defmodule ExAgent.Server do
   continuation Server reads its fence before admitting a queued turn.
   It stops and returns `{:error, :superseded}` if another writer advanced it.
 
+  `:timeout` bounds the admission wait (5,000 ms by default). It accepts
+  `:infinity` or an integer in `0..4_294_967_295` milliseconds. It is
+  independent of the run's `:deadline` and is excluded from keyed admission.
+
   A missing `:request_id` is generated before sending, so a call that
   exits without a reply returns `{:error, {:delivery_unconfirmed, request_id}}`.
   An unconfirmed Store admission uses the same reply. Check `receipt/2` with
-  the original key or correlate events for that request. `{:error, :unavailable}` means
-  the request was never read: no process had that pid or name, or the owner
-  stopped before reading it. An invalid `:request_id` returns
+  the original key or correlate events for that request. `{:error, :unavailable}`
+  means there was no reachable owner or the owner explicitly discarded the
+  request unread. An invalid `:request_id` returns
   `{:error, :invalid_request_id}` without sending.
   """
   @spec send_message(GenServer.server(), term(), keyword()) ::
@@ -392,11 +400,13 @@ defmodule ExAgent.Server do
   def steer_run(_, _, _), do: {:error, :invalid_prompt}
 
   defp submit(server, kind, prompt, opts) do
+    {timeout, opts} = Keyword.pop(opts, :timeout, CallTimeout.default())
+    timeout = CallTimeout.validate!(timeout)
     id = request_id(opts)
 
     if ExAgent.Continuation.Record.text?(id) do
       request = turn_request(kind, prompt, Keyword.put(opts, :request_id, id))
-      call!(server, request, 5_000, {:delivery_unconfirmed, id})
+      call!(server, request, timeout, {:delivery_unconfirmed, id})
     else
       {:error, :invalid_request_id}
     end
@@ -774,7 +784,7 @@ defmodule ExAgent.Server do
   end
 
   defp read(server, request, opts),
-    do: ServerCall.read(server, request, control_timeout!(opts, 5_000))
+    do: ServerCall.read(server, request, control_timeout!(opts, CallTimeout.default()))
 
   defp control_timeout!(opts, default) do
     unless Keyword.keyword?(opts),

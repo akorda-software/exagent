@@ -986,7 +986,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
 
     assert error =~ "paused for approval"
     refute Jobs.notification(job) =~ error
-    assert {:ok, ^job} = Jobs.wait(jobs, id, 0)
+    assert {:ok, ^job} = Jobs.status(jobs, id)
     [status_tool | _] = Jobs.tools(jobs)
     assert %{"status" => "failed", "error" => ^error} = status_tool.call.(%{"job_id" => id})
     assert {:ok, %{status: :pending}} = Continuation.get(store, "conversation")

@@ -1,6 +1,9 @@
 defmodule ExAgent.CallTimeout do
   @moduledoc false
 
+  @spec default() :: pos_integer()
+  def default, do: 5_000
+
   defguard is_finite_timeout(timeout) when timeout in 0..4_294_967_295
 
   @spec validate!(term()) :: timeout()

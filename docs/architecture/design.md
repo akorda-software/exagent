@@ -426,9 +426,12 @@ retiene resultados en memoria con caducidad y límite de registros.
 La reserva rechaza el mismo ID mientras el adaptador conserve su registro.
 El host obtiene un ID nuevo por operación con `Sandbox.new_id/0`.
 La fachada distingue `{:operation_exists, id}`, `{:unavailable, id}` en
-lecturas y `{:result_unconfirmed, id}`. Las tools convierten esos errores
-en `{:unknown, reason}`. Destrucción, expulsión, caducidad o reinicio
-pueden liberar el ID local.
+lecturas y `{:result_unconfirmed, id}`. Las mutaciones generan
+`{:unknown, reason}` si existe una reserva o falta su acuse. Las consultas
+informan un backend indisponible o una ejecución incierta con un
+`:tool_error` de texto fijo. C7 confirma ese resultado de la consulta.
+La ejecución consultada queda pendiente de conciliación. Destrucción,
+expulsión, caducidad o reinicio pueden liberar el ID local.
 
 El backend recibe la cuota `:cpu_millicores`. La huella v1 de la política
 conserva la clave original en su JSON canónico. Los bindings anteriores
@@ -658,6 +661,9 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   imputación del intento aunque el limitador procese tarde su aviso. La
   liquidación tardía libera concurrencia y conserva el uso reportado o la
   estimación. Un permiso concedido sigue siendo válido si cae el limitador.
+  `reset_cooldown/3` tiene un `:timeout` de control de 5 s por defecto.
+  Devuelve `:rate_limiter_unavailable` ante ausencia antes del despacho y
+  `:result_unconfirmed` si se pierde el acuse de un reset enviado.
 - `ExAgent.Models.Test`: modelo guionizado sin red.
 - `ExAgent.Observability.ReqLLM` (+ `.Metrics` y `.Maintenance`): el bridge OTel integrado.
 
@@ -674,6 +680,10 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 - `model_name/1` y `system/1` son obligatorias, locales y rápidas. Si fallan al abrir el ámbito, el run devuelve `{:model_request_failed, %RequestError{reason: :invalid_model_identity}}` sin contar ninguna petición.
 - Callbacks opcionales:
   - `profile/1`: si falta, se usa `%ModelProfile{}` (todo false, `accounting_quality: :unknown`).
+    `supports_audio_input` informa de adjuntos de audio. ReqLLM exige
+    `:gemini_v1` de Google y `:audio` de entrada en catálogo. Fallback exige
+    soporte de cada hoja. El codec conserva los controles de MIME y bytes.
+    El catálogo de traspasos C7 fija los campos históricos de su huella.
   - `validate_resume/4`: preflight sin IO, obligatorio para una continuación persistida (si falta, `:model_continuation_preflight_required`). El run lo llama al reanudar y antes de cada petición; su fallo tiene la forma de una petición, `{:model_request_failed, %RequestError{}}` (también un Fallback con todos los candidatos en mismatch o un grupo inválido). Solo la falta del callback y `:invalid_model_continuation_preflight` (lanzó o salió del contrato) son razones propias. `Continuation.reconcile_model/5` devuelve la razón del callback tal cual.
   - `continuation_binding/1`: JSON de ≤4096 B sin credenciales; si falta, `{:ok, nil}`. Sus errores se normalizan a `:invalid_model_continuation_binding` o `:model_continuation_binding_too_large`.
 - Reglas de la respuesta: los IDs de tool call son strings UTF-8 de 1..512 B, distintos entre sí (con `nil`, ExAgent genera uno). La respuesta debe ser JSON-portable si se persiste. `Model.request` rechaza un historial con payload omitido (`:omitted_payload_history`).
@@ -1014,13 +1024,15 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
 - *Server: peticiones.* Base `deps model_settings stream_text tool_call_deltas child_events estimate_cost deadline
   max_concurrent_requests permissions approve observability trace_context`. `chat/3` añade
   `message_history timeout request_id`. `send_message/3` y `steer/3` añaden
-  `message_history request_id idempotency_key`. Solo `send_message/3` admite `queue: false`.
+  `message_history timeout request_id idempotency_key`. Solo `send_message/3` admite `queue: false`.
   `resume/2` acepta la base y `timeout`.
   C7 usa `decide/4` para la aprobación. Una opción ajena a la función lanza `ArgumentError` en el llamante.
   - `chat/3` espera el resultado (`:timeout`, `:infinity` por defecto).
     Devuelve `{:error, :busy}` si hay un run activo.
   - `send_message/3` y `steer/3` (frente de la cola) devuelven
     `{:ok, %{status: :admitted, run_id: run_id, request_id: request_id}}`.
+    Su `:timeout` (5 s por defecto) sale antes de admitir y queda fuera de
+    la huella. El `:deadline` sigue gobernando la ejecución.
     Con `queue: false`, `send_message/3` exige el mismo estado que `chat/3`.
     En la cola, los límites `max_pending` o `max_pending_bytes` dan `:queue_full`.
     El texto provisional llega como `:text_delta` con `stream_text: true`.
@@ -1045,7 +1057,9 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     TTL entero en milisegundos. Jobs conserva sus vencimientos.
     `:receipt_limit` rechaza altas nuevas. El reenvío comprueba `:max_input_bytes`
     antes de consultar el recibo. Las opciones y el ID cuentan en ese límite.
-    `Server.receipt/2` lee el acuse sin reenviar la entrada.
+    `Server.receipt/3` lee el acuse sin reenviar la entrada y acepta
+    `timeout:` (5 s por defecto). Una consulta sin respuesta devuelve
+    `:unavailable`.
   - Un alta nueva admite caducidades hasta 4.381.367.295 ms por delante del
     reloj de admisión (el del Store si hay C7). Una caducidad posterior devuelve
     `:idempotency_expiry_out_of_range`. El máximo cubre el día adicional al
@@ -1764,7 +1778,9 @@ acotada se confirma con el terminal C7. El envío al Server tiene su propia
 reserva, porque un acuse perdido puede ocultar un turno ya admitido.
 `Durable.status/2` y `Durable.wait/3` leen el trabajo confirmado sin tocar su
 aviso. La espera incluye la cola del pool y las consultas del recibo y C7 en
-un solo plazo en milisegundos.
+un solo plazo en milisegundos. Al vencer, devuelve el último estado confirmado
+o `:timeout` si no se completó ninguna lectura. Un Repo ausente da
+`:unavailable`.
 El worker se ejecuta fuera de transacciones externas. Cada alta nueva y cada
 reactivación inserta una entrega en el Repo y prefijo del handle con la unicidad
 Oban desactivada. El menor plazo de C7 y del ID gobierna la espera. La poda
@@ -1782,7 +1798,9 @@ El host supervisa un proceso por ámbito y fija sus tools de envío y consulta a
 Para un dueño activo de Conversations, el destino del aviso es `Conversations.via/2`.
 `start(jobs, name, fun/0, notify: fn job -> _ end, timeout:)` devuelve `{:ok, Job}` o
 `{:error, :busy | :unavailable | {:delivery_unconfirmed, id}}`. `status/2` y `wait/3` devuelven
-`{:ok, Job}` o `{:error, :not_found | :unavailable}`, y `wait/3` acepta hasta 4 294 962 295 ms. `cancel/2` devuelve
+`{:ok, Job}` o `{:error, :not_found | :unavailable}`. Ambos backends
+usan `status/2` para una lectura y `wait/3` para un presupuesto entero en
+`1..4_294_962_295` ms. `cancel/2` devuelve
 `{:ok, Job}` o `{:error, :not_found | :unavailable | :result_unconfirmed}`. `list/1` y
 `list(jobs, status:, limit:)` devuelven `{:ok, [Job]}` o `{:error, :unavailable}`; una petición
 desconocida recibe `{:error, :unsupported_request}`. Tools: `background(tool, jobs:, notify: fn job, ctx -> _ end, timeout:)`,
@@ -1801,6 +1819,10 @@ estado, resultado acotado y diagnóstico si lo hay. `:backend` identifica
 la procedencia. Los Jobs volátiles tienen marca de inicio y, al terminar,
 marca de fin. Los durables tienen estados de operación adicionales y el recibo en
 `:notification`. Las extensiones del otro backend quedan en `nil`.
+Las tools `job_status` y `wait_job` comparten una proyección JSON.
+Un snapshot confirmado incluye `job_id`, `name`, `status` y sus campos
+opcionales disponibles. Un fallo de consulta lleva `job_id`, `status:
+"unknown"`, `code` estable y `message` acotado.
 
 Los Jobs volátiles emiten `[:exagent, :job, :start]` (`system_time`) y
 `[:exagent, :job, :stop]` (`duration`, `status`). Los metadatos incluyen
@@ -2330,6 +2352,65 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Migración](../guides/migration.md#phoenix-chat-and-job-integrations)
 - **Evidencia.** Goldens de ambos modos, módulos en rutas personalizadas y
   `gen-live` con salida de CLI y restauración del chat con PostgreSQL.
+
+### 2026-11-26 — Consultas de Sandbox (ola 18, punto 3)
+
+- **Problema.** La lectura de un backend ausente o una ejecución incierta
+  dejaba la propia consulta como efecto incierto.
+- **Decisión.** Confirmar un `:tool_error` acotado en ambas tools de consulta.
+  Conservar los errores etiquetados de la fachada para la operación original.
+- **Alternativas.** Un tratamiento genérico de intents de lectura en C7
+  duplicaría reglas de recuperación fuera de la frontera que conoce el acuse.
+- **Impacto y migración.** El modelo recibe el error y puede continuar.
+  Los bindings y los incidentes previos siguen restaurando. Conciliar las
+  entradas inciertas ya registradas mediante el flujo existente.
+- **Evidencia.** `sandbox_test.exs` cubre stream, confirmación C7 en ETS y
+  PostgreSQL, conciliación de una consulta legada y huella fija de candidata.
+
+### 2026-11-26 — Consultas de Jobs (ola 18, punto 8)
+
+- **Problema.** Cada backend producía JSON distinto y `wait/3` con cero
+  consultaba el proceso volátil pero omitía SQL.
+- **Decisión.** Compartir proyección y validación de espera. `status/2` lee
+  una vez. El código del error se proyecta junto al ID consultado.
+- **Alternativas.** Aceptar cero como alias obligaría a elegir entre una
+  consulta SQL fuera del presupuesto y resultados distintos por backend.
+- **Impacto y migración.** Llamar a `status/2` para observar sin esperar.
+  Consumir `code` y `message` en fallos de consulta. Los estados del diario y
+  los recibos de aviso conservan su formato.
+- **Evidencia.** `jobs_test.exs`, `durable_jobs_test.exs` y
+  `postgres_segments_test.exs` cubren presupuesto, ID y código, diagnóstico
+  de segmentos, Repo detenido y entrega observacional.
+
+### 2026-11-26 — Plazos de control OTP (ola 18, punto 9)
+
+- **Problema.** Admisión y recibo tenían un plazo fijo. Un limitador
+  suspendido podía retener indefinidamente a un operador que reseteaba cuota.
+- **Decisión.** Aceptar `:timeout` de control con 5 s por defecto. Extraerlo
+  antes del despacho. Distinguir ausencia y acuse perdido en el reset.
+- **Alternativas.** Reutilizar `:deadline` haría depender la ejecución
+  del plazo de un llamante y cambiaría la identidad del reenvío.
+- **Impacto y migración.** Ajustar `timeout:` al reenviar la misma admisión.
+  El reset puede devolver `:result_unconfirmed`. La consulta del recibo
+  devuelve `:unavailable` si falta respuesta.
+- **Evidencia.** `server_admission_test.exs`, `server_test.exs` y
+  `rate_limiter_test.exs` cubren ausencia, dueño suspendido, acuse perdido
+  y recuperación del mismo recibo.
+
+### 2026-11-26 — Capacidad de entrada de audio (ola 18, punto 10)
+
+- **Problema.** El host carecía de una consulta de capacidad de audio.
+- **Decisión.** Exponer `supports_audio_input` con default `false`. Compartir
+  la condición de transporte y catálogo con el codec de ReqLLM. Fallback
+  intersecta el campo entre sus hojas.
+- **Alternativas.** Inferir desde el catálogo solo habilitaría perfiles que
+  rechazan audio en el transporte. Usar la unión dejaría candidatos sin soporte.
+- **Impacto y migración.** La UI consulta el perfil. Los adaptadores propios
+  declaran soporte explícito. El historial y C7 conservan las partes portables
+  y el catálogo de traspasos conserva su huella.
+- **Evidencia.** `req_llm_gemini_test.exs` y `fallback_model_test.exs` cubren
+  perfil, catálogo de entrada, default, grupos anidados, validación por
+  adjunto y una huella de traspaso de la candidata anterior.
 
 ### 2026-11-26 — Correcciones de QA de la ola 16 (ola 17)
 

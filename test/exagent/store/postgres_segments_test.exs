@@ -717,8 +717,15 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
     assert ^wrong_layout = Durable.prune(inline, id)
 
     [status, wait] = Durable.tools(inline)
-    diagnostic = %{"error" => "store_option_required", "option" => "segments", "required" => true}
-    assert ^diagnostic = status.call.(%{"job_id" => id})
+
+    assert %{
+             "job_id" => ^id,
+             "status" => "unknown",
+             "code" => "store_option_required",
+             "option" => "segments",
+             "required" => true
+           } = diagnostic = status.call.(%{"job_id" => id})
+
     assert ^diagnostic = wait.call.(%{"job_id" => id, "seconds" => 2})
 
     assert :ok = Worker.perform(delivery)

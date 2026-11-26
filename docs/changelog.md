@@ -27,6 +27,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   requires explicit opt-in.
   [Migration](guides/migration.md#models-one-line-form-profiles-and-reasoning)
 
+- `Model.profile/1` exposes `supports_audio_input`, which defaults to false.
+  ReqLLM reports support for Gemini with catalogue audio input. Fallback
+  requires support from every candidate. Attachment validation still
+  applies each profile's MIME and size requirements. Existing C7 handoff
+  catalogs retain their fingerprint.
+  [Migration](guides/migration.md#models-one-line-form-profiles-and-reasoning)
+
 - MCP HTTP accepts a deadline-bound `:headers_provider` for rotating credentials
   on the same client and session. The returned principal must match its C7 binding.
   Callback headers stay in the worker's direct HTTP connection. Credential
@@ -96,8 +103,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   to `:cpu_millicores` in configuration and custom adapters. Sandbox
   distinguishes an existing reservation, an unavailable read and an
   unconfirmed outcome with tagged errors carrying the original ID.
-  Generated tools carry those reasons in `{:unknown, reason}`. Existing
-  C7 bindings retain their policy fingerprint.
+  Mutation tools carry existing reservations or lost acknowledgements in
+  `{:unknown, reason}`. `sandbox_read` and `sandbox_capture` now report an
+  unavailable backend or an unconfirmed execution as a bounded
+  `:tool_error`. C7 confirms the query failure. Existing incidents and
+  bindings restore with their original evidence.
   [Migration](guides/migration.md#opt-in-to-isolated-code-execution)
 
 - New model replies require `:stop` or `:tool_calls`. A missing finish or
@@ -377,6 +387,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - Quota reservation, authorization and settlement replies share the effective
   run deadline. Handle `:deadline_exceeded` when a reply or queue wait expires,
   including waits formerly reported as `{:rate_limited, key, :unknown}`.
+
+- `RateLimiter.reset_cooldown/3` accepts `:timeout`, with a 5,000 ms default.
+  Match `:rate_limiter_unavailable` for absence before dispatch and
+  `:result_unconfirmed` for a lost acknowledgement. Pass `timeout: :infinity`
+  to retain the former indefinite wait.
+  [Migration](guides/migration.md#set-otp-control-timeouts)
   Unused permits expire. Late settlement preserves dispatched quota, reported
   usage and open C7 intents.
   [Migration](guides/migration.md#handle-provider-quota-deadlines)
@@ -550,6 +566,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Stateful runtime, events and workflows
 
+- `Server.send_message/3`, `steer/3` and `receipt/3` accept a caller
+  `:timeout` (default 5,000 ms). The run deadline governs execution.
+  A keyed submission can change its caller timeout across attempts and
+  recover the same receipt.
+  [Migration](guides/migration.md#set-otp-control-timeouts)
+
 - `Server.receipt/2` returns `{:error, :receipt_not_durable}` for a missing
   process-local receipt, including with a snapshot Store. Reconcile after
   owner loss before resending. Recovery across restarts requires C7 and
@@ -625,6 +647,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   persisted `:notification` receipt. `wait/3` and `wait_job` leave configured
   completion notices active. For query-only delivery, use `notify: nil`
   for volatile jobs or a `nil` Server destination for durable jobs.
+  [Migration](guides/migration.md#job-queries-retry-measurements-and-mix-arguments)
+
+- **Breaking** — Replace zero-budget waits with `status/2`. Both backends
+  accept positive millisecond budgets in `wait/3`. The `job_status` and
+  `wait_job` tools share one JSON projection. Read `job_id`, `code` and
+  `message` when `status` is `"unknown"`. Confirmed snapshots omit absent
+  optional fields. An unavailable PostgreSQL Repo returns `:unavailable`.
   [Migration](guides/migration.md#job-queries-retry-measurements-and-mix-arguments)
 
 - An exit reason alone no longer permits retry after dispatch, including an
