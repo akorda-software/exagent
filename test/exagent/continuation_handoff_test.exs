@@ -7,6 +7,7 @@ defmodule ExAgent.ContinuationHandoffTest do
     Guardrail,
     Handoff,
     Message,
+    ModelProfile,
     Server,
     Store,
     Tool
@@ -15,6 +16,7 @@ defmodule ExAgent.ContinuationHandoffTest do
   alias ExAgent.Continuation.{Frame, Record, ToolEvidence}
   alias ExAgent.Message.{Part, Request, Usage}
   alias ExAgent.Models.Test, as: TestModel
+  alias ExAgent.Test.WAV
 
   @transfer "transfer_to_specialist"
   @auth [actor: "human", authorize: &__MODULE__.authorize/3]
@@ -210,7 +212,8 @@ defmodule ExAgent.ContinuationHandoffTest do
     for handoffs <- [
           [],
           [entry(%{target | instructions: [%Part.System{content: "changed"}]})],
-          [entry(target, share_images: true)]
+          [entry(target, share_images: true)],
+          [entry(target, share_audio: true)]
         ] do
       assert {:error, %{reason: :continuation_handoff_catalog_changed}} =
                ExAgent.resume(%{root | handoffs: handoffs}, ref, opts)
@@ -260,13 +263,22 @@ defmodule ExAgent.ContinuationHandoffTest do
   test "a lost owner at the transition reuses final batch evidence on either side of the CAS",
        %{table: table} do
     owner = self()
+
+    input =
+      Guardrail.input("entry-audio", fn view -> send(owner, {:checked_view, view}) && :ok end)
+
     target = specialist(owner, ["answer"])
+    target = put_in(target.model.profile.supports_audio_input, true)
+    target = %{target | capabilities: [input]}
     sibling = effect("sibling", owner)
+    clip = Map.delete(audio_file(<<128, 132>>), "filename")
 
     root =
       source(owner, target, [calls([call(@transfer, "transfer"), call("sibling", "sibling")])], [
         sibling
       ])
+
+    root = %{root | handoffs: [entry(target, share_audio: true)]}
 
     for boundary <- [:before, :after] do
       fault = start_supervised!({Agent, fn -> {owner, boundary} end}, id: boundary)
@@ -275,12 +287,13 @@ defmodule ExAgent.ContinuationHandoffTest do
 
       {runner, monitor} =
         spawn_monitor(fn ->
-          send(owner, {:terminal, ExAgent.run(root, "go", continuation: c)})
+          send(owner, {:terminal, ExAgent.run(root, [clip], continuation: c)})
         end)
 
       assert_receive {:handoff_boundary, writer}, 2_000
       assert_received :source_request
       assert_received {:effect, "sibling"}
+      assert_received {:checked_view, [_, ^clip]}
 
       if boundary == :before do
         writer_monitor = Process.monitor(writer)
@@ -308,7 +321,10 @@ defmodule ExAgent.ContinuationHandoffTest do
               %{output: "answer", handoff_target: "specialist", request_count: 2, tool_calls: 2}} =
                ExAgent.resume(root, ref, continuation: c)
 
-      assert_received {:target_request, _}
+      assert_received {:target_request, [%Request{parts: [_, %Part.User{content: [_, ^clip]}]}]}
+
+      if boundary == :before, do: assert_received({:checked_view, [_, ^clip]})
+      refute_received {:checked_view, _}
       refute_received :source_request
       refute_received {:effect, _}
       assert {:ok, completed} = Store.load_record(store, :agent, c.id)
@@ -391,7 +407,7 @@ defmodule ExAgent.ContinuationHandoffTest do
     assert {:result, %{output: "answer", handoff_target: "specialist"}} = List.last(events)
   end
 
-  test "ordered transfers restore the image grant, canonical history and limits from earlier phases",
+  test "ordered transfers restore the attachment grants, canonical history and earlier limits",
        %{store: store} do
     owner = self()
 
@@ -401,11 +417,22 @@ defmodule ExAgent.ContinuationHandoffTest do
       "data" => ExAgent.Test.Image.png_base64()
     }
 
+    file = audio_file(<<128, 132>>)
+    clip = Map.delete(file, "filename")
+
+    profile = %ExAgent.ModelProfile{
+      supports_tools: true,
+      supports_image_input: true,
+      supports_audio_input: true
+    }
+
     gated = effect("verify", owner, requires_approval: true)
 
     leaf =
       ExAgent.new(
-        model: %TestModel{
+        model: %ContinuationBindingModel{
+          binding: %{"adapter" => "leaf"},
+          profile: profile,
           script: [
             fn messages, _ ->
               send(owner, {:leaf, messages})
@@ -422,22 +449,32 @@ defmodule ExAgent.ContinuationHandoffTest do
 
     bridge =
       ExAgent.new(
-        model: %TestModel{script: [calls([call("transfer_to_final", "go-final")])]},
+        model: %ContinuationBindingModel{
+          binding: %{"adapter" => "bridge"},
+          profile: profile,
+          script: [calls([call("transfer_to_final", "go-final")])]
+        },
         usage_limits: %ExAgent.UsageLimits{request_limit: 4},
         handoffs: [
-          Handoff.new(id: "final", description: "Resolve", agent: leaf, share_images: true)
+          Handoff.new(
+            id: "final",
+            description: "Resolve",
+            agent: leaf,
+            share_images: true,
+            share_audio: true
+          )
         ]
       )
 
     root = source(owner, bridge, [calls([call(@transfer, "go-bridge")])])
-    root = %{root | handoffs: [entry(bridge, share_images: true)]}
+    root = %{root | handoffs: [entry(bridge, share_images: true, share_audio: true)]}
     c = config(store)
-    prompt = [%{"type" => "text", "text" => "Help with the picture"}, image]
+    prompt = [%{"type" => "text", "text" => "Help with the picture"}, image, file]
 
     assert {:ok, %{status: :paused, handoff_target: "final"}} =
              ExAgent.run(root, prompt, continuation: c)
 
-    assert_receive {:leaf, [%Request{parts: [%Part.User{content: [text, ^image]}]}]}
+    assert_receive {:leaf, [%Request{parts: [%Part.User{content: [text, ^image, ^clip]}]}]}
     assert text["text"] =~ "Help with the picture"
     assert {:ok, [approval]} = Continuation.pending(store, c.id)
     assert {:ok, %{continuation: ref}} = Continuation.decide(store, approval, :approve, @auth)
@@ -460,7 +497,7 @@ defmodule ExAgent.ContinuationHandoffTest do
              ExAgent.resume(root, ref, continuation: c)
 
     assert_received {:leaf_after_resume,
-                     [%Request{parts: [%Part.User{content: [^text, ^image]}]} | _]}
+                     [%Request{parts: [%Part.User{content: [^text, ^image, ^clip]}]} | _]}
 
     assert_received {:effect, "verify"}
     assert length(result.new_messages) == 8
@@ -471,6 +508,8 @@ defmodule ExAgent.ContinuationHandoffTest do
 
     assert {:ok, %{status: :paused}} =
              ExAgent.run(limited_root, prompt, continuation: limited_config)
+
+    assert_received {:leaf, [%Request{parts: [%Part.User{content: [_, ^image]}]}]}
 
     assert {:ok, [approval]} = Continuation.pending(store, limited_config.id)
     assert {:ok, %{continuation: ref}} = Continuation.decide(store, approval, :approve, @auth)
@@ -688,6 +727,210 @@ defmodule ExAgent.ContinuationHandoffTest do
     assert {:ok, %{output: "answer"}} = ExAgent.resume(agent, ref, options)
     assert_received {:effect, "reserve"}
     refute_received :checked_input
+  end
+
+  test "ETS restores the certified audio view and active grant after approval", %{store: store} do
+    assert_certified_audio(config(store))
+  end
+
+  test "C7 checks the effective audio profile before claiming a saved model retry", %{
+    store: store
+  } do
+    owner = self()
+    file = audio_file(<<128, 132>>)
+    clip = Map.delete(file, "filename")
+
+    model = %ContinuationBindingModel{
+      binding: %{"adapter" => "specialist"},
+      profile: %ModelProfile{supports_audio_input: true},
+      script: [
+        fn messages, params ->
+          send(owner, {:target_attempt, params.idempotency_key, messages})
+
+          if is_nil(params.idempotency_key) do
+            receive do
+              :release -> "answer"
+            after
+              5_000 -> raise "test did not release model"
+            end
+          else
+            "answer"
+          end
+        end
+      ]
+    }
+
+    target = ExAgent.new(model: model)
+    root = source(owner, target, [calls([call(@transfer, "transfer")])])
+    root = %{root | handoffs: [entry(target, share_audio: true)]}
+    c = config(store, lease_ms: 1_500)
+
+    {runner, monitor} = spawn_monitor(fn -> ExAgent.run(root, [file], continuation: c) end)
+
+    assert_receive {:target_attempt, nil,
+                    [%Request{parts: [%Part.User{content: [_, ^clip]}]}] = sent},
+                   2_000
+
+    Process.exit(runner, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^runner, :killed}
+    assert {:ok, claimed} = Store.load_record(store, :agent, c.id)
+    recover(store, c.id, claimed)
+    assert {:ok, %{retryable_effects: [binding]}} = Continuation.get(store, c.id)
+
+    retry =
+      [
+        operation_id: "retry-audio",
+        idempotency_key: "stable-audio-key",
+        accept_duplicate_risk: true,
+        diagnostics: true
+      ] ++ @auth
+
+    assert {:ok, %{continuation: ref, record: ready}} =
+             Continuation.retry_effect(store, c.id, binding, retry)
+
+    incapable = put_in(target.model.profile.supports_audio_input, false)
+    changed = %{root | handoffs: [entry(incapable, share_audio: true)]}
+
+    assert {:error, %{reason: {:unsupported, :handoff_audio_input}}} =
+             ExAgent.resume(changed, ref, continuation: c)
+
+    assert {:ok, ^ready} = Store.load_record(store, :agent, c.id)
+    refute_received {:target_attempt, _, _}
+    assert_received :source_request
+
+    assert {:ok, %{output: "answer", request_count: 3}} =
+             ExAgent.resume(root, ref, continuation: c)
+
+    assert_received {:target_attempt, "stable-audio-key", ^sent}
+    refute_received {:target_attempt, _, _}
+    refute_received :source_request
+  end
+
+  for segments <- [false, true] do
+    @tag :postgres
+    test "PostgreSQL restores the certified audio view after approval (segments=#{segments})" do
+      repo = ExAgent.TestRepo
+      namespace = "c7-audio-handoff-#{System.unique_integer([:positive])}"
+
+      descriptor =
+        if unquote(segments) do
+          table = String.replace(namespace, "-", "_")
+          :ok = Store.Postgres.migrate(repo, table)
+
+          for stmt <- Store.Postgres.migration_sql(:up, version: 3, table: table),
+              do: repo.query!(stmt, [], log: false)
+
+          on_exit(fn ->
+            for version <- [4, 2, 1],
+                stmt <- Store.Postgres.migration_sql(:down, version: version, table: table),
+                do: repo.query!(stmt, [], log: false)
+          end)
+
+          {Store.Postgres, {repo, table: table, segments: true}}
+        else
+          {Store.Postgres, repo}
+        end
+
+      store = Store.scoped(descriptor, namespace)
+      assert_certified_audio(config(store, durability: :durable))
+    end
+  end
+
+  defp assert_certified_audio(c) do
+    owner = self()
+    file = audio_file(<<128, 132>>)
+    clip = Map.delete(file, "filename")
+    policy = %{"id" => "audio-review", "version" => "1"}
+
+    guard =
+      Guardrail.input("entry-audio", fn view -> send(owner, {:checked_view, view}) && :ok end)
+
+    tool = effect("verify", owner, requires_approval: true)
+
+    finish = fn messages, _ ->
+      send(owner, {:resumed_target, messages})
+      "answer"
+    end
+
+    target = specialist(owner, [calls([call("verify", "target-tool")]), finish], [tool])
+    target = put_in(target.model.profile.supports_audio_input, true)
+    target = %{target | capabilities: [guard]}
+    root = source(owner, target, [calls([call(@transfer, "transfer")])])
+    root = %{root | handoffs: [entry(target, policy: policy, share_audio: true)]}
+
+    assert {:ok, %{status: :paused, request_count: 2, handoff_target: "specialist"}} =
+             ExAgent.run(root, [file], continuation: c)
+
+    assert_received :source_request
+    assert_received {:checked_view, [_, ^clip] = view}
+    assert_received {:target_request, [%Request{parts: [_, %Part.User{content: ^view}]}]}
+    assert {:ok, [approval]} = Continuation.pending(c.store, c.id)
+    assert {:ok, %{continuation: ref}} = Continuation.decide(c.store, approval, :approve, @auth)
+    assert {:ok, saved} = Store.load_record(c.store, :agent, c.id)
+
+    journal = frame(saved)["handoff"]
+    assert journal["view"] == view
+    assert [transfer] = journal["transfers"]
+    assert transfer["share_audio"] === true
+    assert transfer["guardrail_policy"]["policy"] === policy
+    assert {:ok, hash} = Record.digest(view)
+    assert %{"value_hash" => ^hash, "decision" => "allow"} = transfer["input_guardrail"]
+    assert transfer["view_hash"] === hash
+
+    assert {:ok, %{handoff_policies: %{"specialist" => ^policy}}} =
+             Continuation.get(c.store, c.id)
+
+    assert saved["snapshot"]["message_history"] =~ file["filename"]
+    assert saved["snapshot"]["message_history"] =~ clip["data"]
+    refute Jason.encode!(journal) =~ file["filename"]
+
+    changed = %{root | handoffs: [entry(target, policy: policy, share_audio: false)]}
+    refute_option_change = fn _, _ -> flunk("a changed grant reached the model codec") end
+    changed_config = put_in(c.model_codec.load, refute_option_change)
+
+    assert {:error, %{reason: :continuation_handoff_catalog_changed}} =
+             ExAgent.resume(changed, ref, continuation: changed_config)
+
+    assert {:ok, ^saved} = Store.load_record(c.store, :agent, c.id)
+    refute_received {:effect, _}
+
+    # Even a consistently rehashed audio value must come from the saved turn.
+    [text, _] = view
+    forged_view = [text, Map.delete(audio_file(<<128, 133>>), "filename")]
+    {:ok, forged_hash} = Record.digest(forged_view)
+    forged = put_in(transfer["input_guardrail"]["value_hash"], forged_hash)
+    forged = %{forged | "view_hash" => forged_hash}
+    journal_path = ~w(execution progress runtime handoff)
+
+    altered =
+      put_in(saved, journal_path, %{journal | "view" => forged_view, "transfers" => [forged]})
+
+    assert :ok = Frame.validate(frame(altered))
+
+    assert {:error, :invalid_continuation_handoff} =
+             Frame.restore(ExAgent.Run.init_state(root, nil, []), altered, c)
+
+    no_grant = put_in(saved, journal_path ++ ["transfers"], [Map.delete(transfer, "share_audio")])
+    assert {:error, _} = Frame.validate(frame(no_grant))
+
+    assert {:ok, %{output: "answer", request_count: 3, handoff_target: "specialist"} = result} =
+             ExAgent.resume(root, ref, continuation: c)
+
+    assert [%Request{parts: [%Part.User{content: [^file]}]} | _] = result.messages
+    assert_received {:resumed_target, [%Request{parts: [_, %Part.User{content: ^view}]} | _]}
+    assert_received {:effect, "verify"}
+    refute_received {:effect, _}
+    refute_received {:checked_view, _}
+    refute_received :source_request
+  end
+
+  defp audio_file(samples) do
+    %{
+      "type" => "file",
+      "media_type" => "audio/wav",
+      "data" => Base.encode64(WAV.mono(samples)),
+      "filename" => "private.wav"
+    }
   end
 
   defp recover(store, id, record) do

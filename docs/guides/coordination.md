@@ -78,14 +78,59 @@ becomes the current participant and answers as part of the same run. Read the
 `:session_turn_changed` event with `via: :model_handoff`, and call `end_turn/3`
 when the participant is ready to advance the policy.
 
+### Share audio with a destination
+
+Set `share_audio: true` on the destination that may receive a recording.
+
+```elixir
+Handoff.new(
+  id: "audio",
+  description: "Answer questions about a recording",
+  agent: ExAgent.new(model: "google:gemini-3.5-flash-lite"),
+  share_audio: true,
+  max_history_bytes: 131_072
+)
+```
+
+The grant defaults to false. It covers portable `file` parts with an
+`audio/` MIME type on the latest turn input. Each hop needs its own grant
+and can forward only clips it received. Earlier turns and tool returns
+provide no audio attachments. The text view renders audio as
+`[audio attachment]` and omits filenames. Selected parts carry their
+Base64 bytes and MIME, with the filename removed.
+
+Attachments spend at most half the effective view budget, measured as
+encoded ExAgent terms. Images use that budget first. Audio clips use the
+remainder in input order. An oversized clip is skipped and a later one can
+still fit. The destination's `:max_history_bytes` and the run's payload
+and remaining history limits bound the view.
+
+The final request is checked after request hooks. If it carries audio and
+the effective model lacks `supports_audio_input`, the run returns
+`{:unsupported, :handoff_audio_input}` before dispatch. Every leaf in a
+Fallback must advertise audio input. The adapter still validates the
+selected clips. [Gemini audio input](models-and-limits.md#attach-audio-to-a-gemini-turn)
+
+Host history retains the original parts and filenames. The destination
+can receive the selected clips again on its later requests. A C7 journal
+retains the admitted view, including selected audio, along with the
+canonical history. Resuming a committed transfer uses the saved view
+verbatim, including any text produced by an earlier reader. The transfer
+event carries identity only. Treat
+full history, diagnostic records and content-enabled traces or fixtures
+as private data. Apply the host's expiry policy to snapshots, journals
+and backups.
+
 ### Resume a persisted transfer
 
 Root agent continuations, Server and Jobs.Durable accept handoff catalogs.
 Use the same agent definition and a `:model_codec` that handles each model
 in its catalog. A handoff checkpoint binds the destination's fingerprint,
-the effective arguments, the settled batch and any destination guardrail
-policy. The successor starts after that checkpoint is acknowledged and its
-input check allows the transfer. If the acknowledgement is lost, use
+the effective arguments, the settled batch, the audio grant and any
+destination guardrail policy. Any input guardrail certifies the same
+bounded view the transition stores. The successor starts after that
+checkpoint is acknowledged and its input check allows the transfer.
+If the acknowledgement is lost, use
 `Continuation.retry_checkpoint/2` and recover the expired claim as usual.
 The cursor resumes at the successor, including when it has an approval in
 the inbox. The stream event is emitted on the attempt that observes the new

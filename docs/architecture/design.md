@@ -1377,10 +1377,14 @@ o `:load` si falta en el mapa `:model_codec`. El diagnóstico usa solo los nombr
 *Traspaso de agente.* El CAS `handoff` exige el lote cerrado y la valla del
 dueño. Verifica el terminal del modelo y los resultados de las llamadas.
 Conserva la instantánea canónica y anota destino, huella, argumentos
-autorizados, política y frontera del historial. Guarda también la decisión
-de entrada ligada a la vista acotada que vio el guardrail. Un veto cierra en
+autorizados, política y frontera del historial. La huella y el intent de
+la tool ligan el permiso de audio. El CAS comprueba que los clips sean
+una subsecuencia de la entrada de la fase. Guarda el hash de la vista y
+la decisión de entrada ligada a esa vista, si hay guardrail. Un veto cierra en
 `finish` sin petición al sucesor. Tras perder un acuse, la reanudación usa
-la decisión confirmada. El modelo del origen queda en el mismo registro.
+la vista y la decisión confirmadas. La lectura coteja el audio con la
+entrada canónica y los permisos de la ruta. El modelo del origen queda
+en el mismo registro.
 La reanudación compara el catálogo y sus políticas antes del códec y del
 claim. Las aprobaciones, la autoridad y el ledger mantienen los
 identificadores del run.
@@ -1719,8 +1723,13 @@ de traspaso en el mismo lote lo rechazan antes de los efectos. El run
 conserva su identificador, plazo, políticas y ledger. Los límites del
 destino añaden restricciones al mismo ledger. El especialista recibe una
 vista acotada de texto y, por opt-in de la entrada y capacidad del modelo,
-imágenes del último input y del lote. La vista omite firmas, razonamiento
-y argumentos de tools. Los diagnósticos se convierten en avisos por estado.
+imágenes del último input y del lote. `:share_audio` da permiso por salto
+a clips del último input. Los clips conservan MIME y Base64. La vista
+redacta sus nombres y aplica a las partes unidas la mitad del presupuesto
+de la vista, con prioridad de imágenes. Antes de enviar, se exige
+`supports_audio_input` al modelo efectivo tras los hooks. Fallback lo
+exige en todas sus hojas. La vista omite firmas, razonamiento y argumentos
+de tools. Los diagnósticos se convierten en avisos por estado.
 El host conserva el historial nativo. `run/3`,
 stream y Server producen la salida del especialista. En `Session.chat/4`,
 el destino debe coincidir con una definición del roster volátil y pasar
@@ -2280,6 +2289,29 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-26 — Audio autorizado en traspasos (ola 19, punto 8)
+
+- **Problema.** El especialista recibía solo texto con el nombre del archivo
+  pese a admitir audio. El WAV ya estaba en el historial canónico.
+- **Decisión.** Añadir `:share_audio` con default `false` por destino.
+  Seleccionar clips del último input tras descontar imágenes de la
+  reserva común. Redactar nombres y comprobar el perfil efectivo antes de
+  enviar. El intent de la tool y la huella de destino ligan el permiso.
+  El certificado de entrada usa el hash de la vista íntegra.
+- **Alternativas.** Autorizar por perfil mezclaría capacidad y permiso.
+  Seleccionar audio del historial completo ampliaría la divulgación.
+  Comprobar solo el primer candidato dejaría rutas Fallback incompatibles.
+- **Impacto y migración.** Activar el permiso en un turno nuevo con todos
+  los lectores actualizados. Los catálogos sin permiso conservan su
+  huella y los registros anteriores se leen como denegados. El host
+  retiene los originales y el diario C7 retiene la vista admitida.
+  [Migración](../guides/migration.md#grant-audio-on-a-handoff)
+- **Evidencia.** La regresión WAV falla en la base en HTTP, SSE y SSE
+  fragmentado. Pasa en stock 1.31.0 con identidad de bytes. ETS y
+  PostgreSQL privado inline y segmentado comprueban grant, aprobación,
+  vista e historial. Se cubren cambios de modelo, límites y acuse perdido.
+  El caso real `:gemini_audio_handoff` queda opt-in.
 
 ### 2026-11-26 — Correcciones de QA de la ola 18
 

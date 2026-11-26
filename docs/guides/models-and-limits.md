@@ -433,6 +433,17 @@ expiry separately to existing checkpoints, journals and backups.
 The audio wire is verified offline with ReqLLM 1.31.0. A real WAV probe is
 available as the opt-in `:gemini_audio` integration test.
 
+A handoff forwards audio only with a grant on the destination.
+Buffered and streamed WAV handoffs are verified on the stock transport
+with a loopback fixture. With the Google key in the environment, select
+the real probe explicitly.
+[Audio handoff setup](coordination.md#share-audio-with-a-destination)
+
+```bash
+EXAGENT_LIVE_PROVIDERS=google EXAGENT_LIVE_GEMINI_AUDIO_HANDOFF=1 MIX_ENV=test \
+  mix test test/exagent/scenarios/real_providers_test.exs --only gemini_audio_handoff
+```
+
 ## Read citations from a response
 
 Use `ExAgent.Result.citations/1` when displaying an accepted answer. A citation

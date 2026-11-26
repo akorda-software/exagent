@@ -88,14 +88,7 @@ defmodule ExAgent.Continuation.HandoffCatalog do
       route = path ++ [entry.id]
 
       with {:ok, child} <- definition(entry.agent, route, policy),
-           {:ok, fingerprint} <-
-             Record.digest([
-               entry.id,
-               entry.description,
-               entry.share_images,
-               entry.max_history_bytes,
-               child.fingerprint
-             ]) do
+           {:ok, fingerprint} <- Record.digest(target_binding(entry, child.fingerprint)) do
         rules = Capabilities.guardrails!(entry.agent.capabilities)
         descriptor = GuardrailEvidence.destination(rules, entry.policy || policy)
         policies = Map.merge(policies, child.policies)
@@ -116,6 +109,19 @@ defmodule ExAgent.Continuation.HandoffCatalog do
         error -> {:halt, error}
       end
     end)
+  end
+
+  defp target_binding(entry, fingerprint) do
+    binding = [
+      entry.id,
+      entry.description,
+      entry.share_images,
+      entry.max_history_bytes,
+      fingerprint
+    ]
+
+    # A catalog without audio grants keeps its existing Frame3 identity.
+    if entry.share_audio, do: binding ++ [%{"share_audio" => true}], else: binding
   end
 
   defp usage(nil), do: nil

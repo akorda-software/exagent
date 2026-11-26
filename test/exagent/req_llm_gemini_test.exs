@@ -7,7 +7,7 @@ defmodule ExAgent.ReqLLMGeminiTest do
   use ExUnit.Case, async: false
   # Stock's stream server crashes (logged) on a non-object `args`; the run still fails closed.
   @moduletag :capture_log
-  alias ExAgent.{Continuation, Message, Model, ModelRequestParameters, ModelSettings}
+  alias ExAgent.{Continuation, Handoff, Message, Model, ModelRequestParameters, ModelSettings}
   alias ExAgent.{Permissions, RequestError, Store, Tool}
   alias ExAgent.Message.Part
   alias ExAgent.Models.ReqLLM, as: Adapter
@@ -369,6 +369,40 @@ defmodule ExAgent.ReqLLMGeminiTest do
 
   for mode <- @modes do
     @mode mode
+
+    @tag :audio_handoff_wire
+    test "gemini #{mode}: a handoff forwards the WAV in its portable view" do
+      transfer = call(~s({"arguments":{}}), name: "transfer_to_audio", signature: "router-only")
+      url = serve(@mode, [turn(calls: [transfer]), final("Heard the clip")])
+      gemini = model(url)
+
+      target =
+        Handoff.new(
+          id: "audio",
+          description: "Listen to the clip",
+          agent: ExAgent.new(model: gemini),
+          share_audio: true
+        )
+
+      agent = ExAgent.new(model: gemini, handoffs: [target])
+      file = Map.put(audio_file(WAV.mono(<<128, 131>>)), "filename", "private-recording.wav")
+      prompt = audio_prompt(file)
+
+      assert {:ok, %{output: "Heard the clip", handoff_target: "audio", messages: messages}} =
+               ExAgent.run(agent, prompt, stream_text: @mode != :buffered)
+
+      method = if @mode == :buffered, do: ":generateContent", else: ":streamGenerateContent"
+      assert [{source_path, source, _}, {target_path, target, _}] = requests()
+      assert source_path =~ method
+      assert target_path =~ method
+      assert audio_wire(file) in model_parts(source, "user")
+      assert [%{"text" => text}, clip] = model_parts(target, "user")
+      assert clip == audio_wire(file)
+      assert text =~ hd(prompt)["text"]
+      refute text =~ file["filename"]
+      refute Jason.encode!(target) =~ "router-only"
+      assert [%Message.Request{parts: [%Part.User{content: ^prompt}]} | _] = messages
+    end
 
     @tag :audio_input
     test "gemini #{mode}: audio survives tool turns and portable history restoration" do

@@ -2,6 +2,7 @@ defmodule ExAgent.HandoffTest do
   use ExUnit.Case, async: true
 
   alias ExAgent.{
+    ContinuationBindingModel,
     Event,
     Guardrail,
     Handoff,
@@ -16,10 +17,10 @@ defmodule ExAgent.HandoffTest do
   alias ExAgent.{Store, Tool, UsageLimits}
   alias ExAgent.Coordination.{Composition, Flow}
   alias ExAgent.Message.{Part, Request, Usage}
-  alias ExAgent.Models.ReqLLM
+  alias ExAgent.Models.{Fallback, ReqLLM}
   alias ExAgent.Models.Test, as: TestModel
   alias ExAgent.Session.{Participant, TurnPolicy.RoundRobin}
-  alias ExAgent.Test.MCPHTTPServer
+  alias ExAgent.Test.{MCPHTTPServer, WAV}
 
   @transfer "transfer_to_specialist"
   @image %{
@@ -402,6 +403,87 @@ defmodule ExAgent.HandoffTest do
     refute_received {:target_request, _, _}
   end
 
+  test "an audio grant only selects current clips within the shared attachment budget" do
+    older_clip = audio_file(<<129, 130>>, "previous.wav")
+    earlier = Message.new_request([%Part.User{content: [older_clip]}])
+    small = audio_file(<<128, 131>>, "current.wav")
+    extra = audio_file(<<132, 133>>, "extra.wav")
+    oversized = audio_file(:binary.copy(<<128>>, 1_024), "large.wav")
+    clip = Map.delete(small, "filename")
+    budget = 2 * (Retention.bytes(@image) + Retention.bytes(clip))
+
+    prompt = [
+      %{"type" => "text", "text" => "Listen to the clip"},
+      oversized,
+      small,
+      extra,
+      @image
+    ]
+
+    model = audio_model(self())
+    agent = ExAgent.new(model: model)
+
+    granted =
+      source(agent,
+        entry_opts: [share_audio: true, share_images: true, max_history_bytes: budget]
+      )
+
+    assert {:ok, %{messages: [^earlier, request | _]}} =
+             ExAgent.run(granted, prompt, message_history: [earlier])
+
+    assert [%Part.User{content: ^prompt}] = request.parts
+    assert_receive {:audio_request, messages}
+
+    assert [%Part.User{content: [%{"text" => text}, @image, ^clip] = view}] =
+             Message.parts(messages)
+
+    assert Retention.bytes(view) <= budget
+    assert text =~ "Listen to the clip"
+    assert text =~ "[audio attachment]"
+
+    denied = source(agent, entry_opts: [share_images: true])
+    assert {:ok, _} = ExAgent.run(denied, prompt, message_history: [earlier])
+    assert_receive {:audio_request, messages}
+    assert [%Part.User{content: [%{"text" => denied_view}, @image]}] = Message.parts(messages)
+    assert denied_view =~ "[audio attachment]"
+
+    for text <- [text, denied_view], file <- [older_clip, oversized, small, extra] do
+      refute text =~ file["filename"]
+      refute text =~ file["data"]
+    end
+  end
+
+  test "the effective model and every nested Fallback leaf must support forwarded audio" do
+    audio = audio_model(self())
+    text_only = %TextModel{owner: self()}
+    all_audio = Fallback.new(models: [audio, Fallback.new(models: [audio])])
+    mixed = Fallback.new(models: [audio, Fallback.new(models: [audio, text_only])])
+    clip = Map.delete(audio_file(<<128, 132>>, "private.wav"), "filename")
+
+    incompatible = [
+      ExAgent.new(model: text_only),
+      ExAgent.new(model: audio, capabilities: [%SelectModel{model: text_only}]),
+      ExAgent.new(model: audio, capabilities: [%SelectModel{model: mixed}])
+    ]
+
+    for agent <- incompatible do
+      root = source(agent, entry_opts: [share_audio: true])
+
+      assert {:error,
+              %{reason: {:unsupported, :handoff_audio_input}, partial: %{request_count: 1}}} =
+               ExAgent.run(root, [clip])
+
+      refute_received {:target_history, _}
+      refute_received {:audio_request, _}
+    end
+
+    agent = ExAgent.new(model: text_only, capabilities: [%SelectModel{model: all_audio}])
+    root = source(agent, entry_opts: [share_audio: true])
+    assert {:ok, %{output: "Heard the clip", request_count: 2}} = ExAgent.run(root, [clip])
+    assert_receive {:audio_request, [%Request{parts: [%Part.User{content: [_, ^clip]}]}]}
+    refute_received {:target_history, _}
+  end
+
   test "Server retains the accepted specialist answer and starts the next turn on the source" do
     owner = self()
 
@@ -759,6 +841,7 @@ defmodule ExAgent.HandoffTest do
     target = target(self())
     assert_raise ArgumentError, ~r/:id/, fn -> entry(target, id: "with space") end
     assert_raise ArgumentError, ~r/:share_images/, fn -> entry(target, share_images: "yes") end
+    assert_raise ArgumentError, ~r/:share_audio/, fn -> entry(target, share_audio: "yes") end
 
     assert_raise ArgumentError, ~r/:handoffs/, fn ->
       ExAgent.new(model: %TestModel{}, handoffs: [entry(target), entry(target)])
@@ -805,6 +888,27 @@ defmodule ExAgent.HandoffTest do
     }
 
     ExAgent.new([model: model] ++ opts)
+  end
+
+  defp audio_model(owner) do
+    %ContinuationBindingModel{
+      profile: %ExAgent.ModelProfile{supports_audio_input: true, supports_image_input: true},
+      script: [
+        fn messages, _ ->
+          send(owner, {:audio_request, messages})
+          "Heard the clip"
+        end
+      ]
+    }
+  end
+
+  defp audio_file(samples, filename) do
+    %{
+      "type" => "file",
+      "media_type" => "audio/wav",
+      "data" => Base.encode64(WAV.mono(samples)),
+      "filename" => filename
+    }
   end
 
   defp session(root, specialist, policy \\ :round_robin) do

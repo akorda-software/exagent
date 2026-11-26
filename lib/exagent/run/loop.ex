@@ -405,11 +405,13 @@ defmodule ExAgent.Run.Loop do
       when v in [10, 11], do: {:error, {:unsupported, :composition_json_output_without_tool}}
 
   def check_model_requirements(state) do
-    ModelProfile.check_request(
-      Model.profile(state.model),
-      state.request_messages || state.messages,
-      state.params
-    )
+    with :ok <- Handoff.check_audio_input(state) do
+      ModelProfile.check_request(
+        Model.profile(state.model),
+        state.request_messages || state.messages,
+        state.params
+      )
+    end
   end
 
   defp check_usage_limits(state), do: ExecutionScope.check_request(state.execution_scope)

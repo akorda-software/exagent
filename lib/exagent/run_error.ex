@@ -66,6 +66,9 @@ defmodule ExAgent.RunError do
   If a successor request still carries images
   after a hook chooses a model without image input support, it fails with
   `{:unsupported, :handoff_image_input}` before requesting that model.
+  A successor request carrying audio fails with
+  `{:unsupported, :handoff_audio_input}` if the effective model lacks audio
+  input support. Every Fallback candidate must support it.
   A volatile Session that refuses a transfer reports `{:handoff_refused, reason}`.
 
   Use `partial.model` for the live state of the originating model.

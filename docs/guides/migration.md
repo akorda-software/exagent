@@ -1405,8 +1405,7 @@ MIME and keep each clip within 1 MiB decoded. Use
 `Model.profile(model).supports_audio_input` to enable the upload control.
 Custom adapters opt in with `%ModelProfile{supports_audio_input: true}`
 when they accept audio. Message and continuation codecs retain the file
-part and optional filename. Existing C7 handoff catalogs keep their recorded
-fingerprints. [Audio input](models-and-limits.md#attach-audio-to-a-gemini-turn)
+part and optional filename. [Audio input](models-and-limits.md#attach-audio-to-a-gemini-turn)
 
 Finish pending Chat tool runs that lack endpoint evidence using the original
 release and endpoint before upgrading. This includes OpenAI `:chat_tools_v1`
@@ -1449,6 +1448,22 @@ callbacks. Pass `Handoff.tool(destination)` when editing an approval.
 Existing records still restore. Upgrade all readers before enabling
 catalogs for C7. Records with handoff metadata require this version of the
 Frame 3 reader. [Persisted handoffs](coordination.md#resume-a-persisted-transfer)
+
+### Grant audio on a handoff
+
+Add `share_audio: true` only to destinations authorized to receive clips.
+Use the effective model's `supports_audio_input` to check compatibility.
+Account for encoded audio within the destination's view budget. The
+portable view now redacts audio filenames. The host history retains them.
+
+C7 catalogs without audio grants retain their fingerprints. Existing
+records use the saved grant for each transfer, with an absent grant
+denying audio. A committed transfer retains its saved transcript text,
+including any audio filename rendered by an earlier reader. Finish
+pending runs with their original catalog. Apply
+grant changes on a fresh turn after upgrading all C7 readers. New
+grant-bearing records use the same Frame 3 and PostgreSQL schema.
+[Audio handoff setup](coordination.md#share-audio-with-a-destination)
 
 ## Older upgrades
 

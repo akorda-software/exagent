@@ -350,22 +350,40 @@ defmodule ExAgent.Run.Handoff do
   def check_images(%{handoff_target: nil}, _messages, _model), do: :ok
 
   def check_images(_state, messages, model) do
-    if supports_images?(model) or not contains_user_image?(messages),
+    if supports_images?(model) or not contains_user_part?(messages, &image?/1),
       do: :ok,
       else: {:error, {:unsupported, :handoff_image_input}}
   end
 
+  def check_audio_input(%{handoff_target: nil}), do: :ok
+
+  def check_audio_input(state) do
+    messages = state.request_messages || state.messages
+
+    if contains_user_part?(messages, &audio?/1) and
+         not match?(%ModelProfile{supports_audio_input: true}, Model.profile(state.model)),
+       do: {:error, {:unsupported, :handoff_audio_input}},
+       else: :ok
+  end
+
   defp view(state, target, model, note, returns, limit) do
-    images =
-      if target.share_images and supports_images?(model),
-        do:
-          take_images(latest_user_images(state.messages) ++ tool_images(returns), div(limit, 2)),
+    user_parts =
+      if target.share_images or target.share_audio,
+        do: latest_user_parts(state.messages),
         else: []
 
+    images =
+      if target.share_images and supports_images?(model),
+        do: Enum.filter(user_parts, &image?/1) ++ tool_images(returns),
+        else: []
+
+    audio = if target.share_audio, do: forwardable_audio(user_parts), else: []
+    attachments = take_attachments(images ++ audio, div(limit, 2))
+
     text_bytes =
-      case images do
+      case attachments do
         [] -> limit - Retention.bytes("")
-        _ -> limit - Retention.bytes([%{"type" => "text", "text" => ""} | images])
+        _ -> limit - Retention.bytes([%{"type" => "text", "text" => ""} | attachments])
       end
 
     note =
@@ -376,7 +394,7 @@ defmodule ExAgent.Run.Handoff do
     history = transcript(state.messages, max(0, text_bytes - byte_size(note)))
     text = String.byte_slice(history <> note, 0, max(0, text_bytes))
 
-    if images == [], do: text, else: [%{"type" => "text", "text" => text} | images]
+    if attachments == [], do: text, else: [%{"type" => "text", "text" => text} | attachments]
   end
 
   defp transcript(_messages, 0), do: ""
@@ -419,9 +437,18 @@ defmodule ExAgent.Run.Handoff do
   defp transcript_part(%Part.Retry{} = part),
     do: %{part | content: "The model was asked to correct its response."}
 
+  defp transcript_part(%Part.User{content: parts} = user) when is_list(parts) do
+    parts =
+      Enum.map(parts, fn part ->
+        if audio?(part), do: %{"type" => "text", "text" => "[audio attachment]"}, else: part
+      end)
+
+    %{user | content: parts}
+  end
+
   defp transcript_part(part), do: part
 
-  defp latest_user_images(messages) do
+  def latest_user_parts(messages) do
     user =
       messages
       |> Enum.reverse()
@@ -431,16 +458,35 @@ defmodule ExAgent.Run.Handoff do
       end)
 
     case user do
-      %Part.User{content: items} when is_list(items) -> Enum.filter(items, &image?/1)
+      %Part.User{content: items} when is_list(items) -> items
       _ -> []
     end
   end
 
-  defp contains_user_image?(messages) do
+  def audio_parts(content) when is_list(content), do: Enum.filter(content, &audio?/1)
+  def audio_parts(_), do: []
+
+  def forwardable_audio(content) do
+    Enum.map(audio_parts(content), &Map.drop(&1, ["filename", :filename]))
+  end
+
+  defp audio?(part) when is_map(part) and not is_struct(part) do
+    case {part["type"] || part[:type], part["media_type"] || part[:media_type]} do
+      {type, <<prefix::binary-size(6), _::binary>>} when type in ["file", :file] ->
+        String.downcase(prefix, :ascii) == "audio/"
+
+      _ ->
+        false
+    end
+  end
+
+  defp audio?(_), do: false
+
+  defp contains_user_part?(messages, match?) do
     Enum.any?(messages, fn
       %Request{parts: parts} ->
         Enum.any?(parts, fn
-          %Part.User{content: items} when is_list(items) -> Enum.any?(items, &image?/1)
+          %Part.User{content: items} when is_list(items) -> Enum.any?(items, match?)
           _ -> false
         end)
 
@@ -465,13 +511,13 @@ defmodule ExAgent.Run.Handoff do
   defp image?(%{type: type}), do: type in [:image, :image_url, "image", "image_url"]
   defp image?(_), do: false
 
-  defp take_images(images, budget) do
+  defp take_attachments(attachments, budget) do
     {selected, _remaining} =
-      Enum.reduce(images, {[], budget}, fn image, {selected, remaining} ->
-        size = Retention.bytes(image)
+      Enum.reduce(attachments, {[], budget}, fn attachment, {selected, remaining} ->
+        size = Retention.bytes(attachment)
 
         if size <= remaining,
-          do: {[image | selected], remaining - size},
+          do: {[attachment | selected], remaining - size},
           else: {selected, remaining}
       end)
 

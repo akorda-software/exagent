@@ -303,7 +303,8 @@ defmodule ExAgent.Run.Restore do
         else: {:ok, %{state | params: params}}
 
     with :ok <- ExAgent.Continuation.Frame.validate_output(state.continuation_frame, params),
-         {:ok, state} <- restored do
+         {:ok, state} <- restored,
+         :ok <- if(state.continuation_retry, do: Handoff.check_audio_input(state), else: :ok) do
       params =
         if state.continuation_retry,
           do: %{

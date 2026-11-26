@@ -7,9 +7,9 @@ defmodule ExAgent.Handoff do
   `note` (up to 1,000 characters). Permissions and approvals apply to the
   tool name. The destination starts after the batch settles successfully.
 
-  The destination receives a bounded, provider-neutral history view. Set
-  `:share_images` to authorize forwarding this turn's attachments to a
-  destination whose model declares image input support. It defaults to false.
+  The destination receives a bounded, provider-neutral history view.
+  Set `:share_images` or `:share_audio` to grant the corresponding
+  attachment access to this destination. Both default to false.
   """
 
   alias ExAgent.{Options, Tool}
@@ -17,8 +17,9 @@ defmodule ExAgent.Handoff do
   alias ExAgent.Run.Config
 
   @enforce_keys [:id, :agent, :description]
-  @derive {Inspect, only: [:id, :share_images, :max_history_bytes]}
-  defstruct @enforce_keys ++ [policy: nil, share_images: false, max_history_bytes: 65_536]
+  @derive {Inspect, only: [:id, :share_images, :share_audio, :max_history_bytes]}
+  defstruct @enforce_keys ++
+              [policy: nil, share_images: false, share_audio: false, max_history_bytes: 65_536]
 
   @type t :: %__MODULE__{
           id: String.t(),
@@ -26,6 +27,7 @@ defmodule ExAgent.Handoff do
           description: String.t(),
           policy: %{required(String.t()) => String.t()} | nil,
           share_images: boolean(),
+          share_audio: boolean(),
           max_history_bytes: pos_integer()
         }
 
@@ -34,6 +36,11 @@ defmodule ExAgent.Handoff do
   underscores or hyphens), a description of when to transfer, and an agent.
   `:max_history_bytes` limits the view including attachments (256 bytes to
   1 MiB, default 64 KiB). Invalid configuration raises `ArgumentError`.
+
+  `:share_audio` grants portable audio files from the latest turn input.
+  Each transfer needs its own grant. The view omits audio filenames and
+  keeps only clips that fit its attachment budget alongside any images.
+  A request carrying audio requires support from the effective model.
 
   In a root continuation, `:policy` versions this destination's guardrails.
   It is a map with string keys `"id"` and `"version"`. If omitted, the
@@ -45,7 +52,15 @@ defmodule ExAgent.Handoff do
       Options.validate!(
         opts,
         "Handoff",
-        [:id, :agent, :description, policy: nil, share_images: false, max_history_bytes: 65_536],
+        [
+          :id,
+          :agent,
+          :description,
+          policy: nil,
+          share_images: false,
+          share_audio: false,
+          max_history_bytes: 65_536
+        ],
         [:id, :agent, :description]
       )
 
@@ -86,6 +101,7 @@ defmodule ExAgent.Handoff do
     )
 
     Options.check!(is_boolean(entry.share_images), "Handoff", :share_images, "a boolean")
+    Options.check!(is_boolean(entry.share_audio), "Handoff", :share_audio, "a boolean")
 
     Options.check!(
       is_nil(entry.policy) or Record.reference?(entry.policy),

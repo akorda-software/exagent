@@ -27,7 +27,7 @@ defmodule ExAgent.Scenarios.RealProvidersTest do
 
   use ExUnit.Case, async: true
 
-  alias ExAgent.{Message, Models, Tool}
+  alias ExAgent.{Handoff, Message, Models, Tool, UsageLimits}
   alias ExAgent.Message.Part
   alias ExAgent.Test.{LiveCitations, TestingAuditCore, WAV}
 
@@ -150,29 +150,43 @@ defmodule ExAgent.Scenarios.RealProvidersTest do
       if spec.provider == "google" do
         @tag :gemini_audio
         test "streams the number of beeps in a synthetic WAV attachment" do
-          tone =
-            for sample <- 0..6_399, into: <<>> do
-              <<round(128 + 80 * :math.sin(2 * :math.pi() * 600 * sample / 8_000))>>
-            end
-
-          gap = :binary.copy(<<128>>, 6_400)
-          wav = WAV.mono(tone <> gap <> tone <> gap <> tone)
-
-          prompt = [
-            %{
-              type: "text",
-              text: "Count the separate beeps in the attached clip. Reply with just the digit."
-            },
-            %{type: "file", data: Base.encode64(wav), media_type: "audio/wav"}
-          ]
-
-          agent = direct_agent(@spec_data, usage_limits: %ExAgent.UsageLimits{request_limit: 1})
+          agent = direct_agent(@spec_data, usage_limits: %UsageLimits{request_limit: 1})
 
           assert {:ok, %{output: answer, request_count: 1} = result} =
-                   ExAgent.run(agent, prompt, stream_text: true)
+                   ExAgent.run(agent, beep_prompt(), stream_text: true)
 
           assert String.trim(answer) == "3"
           assert_native_continuations(result.messages, @spec_data)
+        end
+
+        @tag :gemini_audio_handoff
+        if System.get_env("EXAGENT_LIVE_GEMINI_AUDIO_HANDOFF") != "1",
+          do: @tag(skip: "set EXAGENT_LIVE_GEMINI_AUDIO_HANDOFF=1 to qualify the audio handoff")
+
+        test "a Gemini specialist counts beeps in an authorized WAV handoff" do
+          target =
+            Handoff.new(
+              id: "audio",
+              description: "Answer questions about the attached audio",
+              agent: direct_agent(@spec_data),
+              share_audio: true,
+              max_history_bytes: 131_072
+            )
+
+          call = %Part.ToolCall{tool_name: "transfer_to_audio", tool_call_id: "route", args: %{}}
+          route = Message.new_response([call], finish_reason: :tool_calls)
+
+          router =
+            ExAgent.new(
+              model: %Models.Test{script: [route]},
+              handoffs: [target],
+              usage_limits: %UsageLimits{request_limit: 2}
+            )
+
+          assert {:ok, %{output: answer, handoff_target: "audio", request_count: 2}} =
+                   ExAgent.run(router, beep_prompt(), stream_text: true)
+
+          assert String.trim(answer) == "3"
         end
       end
 
@@ -461,6 +475,24 @@ defmodule ExAgent.Scenarios.RealProvidersTest do
   # ---------------------------------------------------------------------------
   # Helpers
   # ---------------------------------------------------------------------------
+
+  defp beep_prompt do
+    tone =
+      for sample <- 0..6_399, into: <<>> do
+        <<round(128 + 80 * :math.sin(2 * :math.pi() * 600 * sample / 8_000))>>
+      end
+
+    gap = :binary.copy(<<128>>, 6_400)
+    wav = WAV.mono(tone <> gap <> tone <> gap <> tone)
+
+    [
+      %{
+        type: "text",
+        text: "Count the separate beeps in the attached clip. Reply with just the digit."
+      },
+      %{type: "file", data: Base.encode64(wav), media_type: "audio/wav"}
+    ]
+  end
 
   defp direct_model(spec), do: Models.ReqLLM.new(direct_options(spec))
 

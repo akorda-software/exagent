@@ -284,8 +284,9 @@ can be recovered by retrying that exact checkpoint.
 
 A catalog-enabled Frame 3 keeps the authorized transfer and its batch
 evidence under the same run identity. The handoff transition binds the
-destination's policy and certifies its input decision on the bounded
-view. If the transition committed, recovery uses that decision. An input
+destination's policy and audio grant. The input certificate covers the
+bounded view, including any selected clips. If the transition committed,
+recovery reuses that view and decision. An input
 veto closes the run as `:failed` without a destination request and with
 the source batch's confirmed receipts intact. A pure input check can run
 again if its transition never committed.
@@ -298,8 +299,10 @@ raw effect and the recovery path never calls that tool or hook again.
 
 The origin and each destination use the run's trusted model codec, with
 their own model templates. Keep those templates and the catalog available
-for active records. On a resumed Server, later turns still start from the
-origin's saved model state. Existing Frame 3 handoffs retain their saved
+for active records. Grant changes reject resume as catalog changes. The
+journal retains the view's audio bytes for recovery, subject to checkpoint
+size limits and host storage retention. On a resumed Server, later turns
+still start from the origin's saved model state. Existing Frame 3 handoffs retain their saved
 policy on read. A Server can open settled history from an earlier catalog
 and apply the new destination guardrails on its next turn. The optional
 segmented PostgreSQL store uses the same transition and receipt.

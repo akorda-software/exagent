@@ -99,6 +99,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   Rejected tool calls expose fixed notices in the portable view.
   [Migration](guides/migration.md#conversation-lifecycle)
 
+- `Handoff.new/1` accepts `share_audio: true` for an authorized destination.
+  Current clips share the bounded attachment budget with images. Audio
+  filenames are redacted from the view. The effective model and every
+  Fallback leaf must support audio before a request carries a clip.
+  Frame 3 binds the grant and the exact view to the transfer. Existing
+  catalogs without a grant retain their fingerprints.
+  [Migration](guides/migration.md#grant-audio-on-a-handoff)
+
 - Add opt-in `ExAgent.Sandbox` tools for isolated execution, scoped reads
   and typed captures. The host selects the adapter, policy and scope. Code
   execution and Jobs submission require review. C7 uses the same operation

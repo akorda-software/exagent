@@ -1,10 +1,17 @@
 defmodule ExAgent.ContinuationBindingModel do
   @moduledoc false
   @behaviour ExAgent.Model
-  defstruct [:binding, :observer, script: [], index: 0]
+  defstruct [
+    :binding,
+    :observer,
+    script: [],
+    index: 0,
+    profile: %ExAgent.ModelProfile{supports_tools: true}
+  ]
+
   def model_name(_), do: "test"
   def system(_), do: "test"
-  def profile(_), do: %ExAgent.ModelProfile{supports_tools: true}
+  def profile(model), do: model.profile
   def validate_resume(_, _, _, _), do: :ok
 
   def continuation_binding(model) do
