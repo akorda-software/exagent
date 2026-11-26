@@ -8,23 +8,31 @@ defmodule ExAgent.Continuation.JobAdmission do
 
   def scope(digest), do: @scope_prefix <> digest
 
-  def initial?(%{
+  def job?(%{
         "key" => [@scope_prefix <> _, "agent", "job_" <> _],
-        "execution" => %{
-          "expires_at" => expiry,
-          "effects" => effects,
-          "progress" => %{
-            "runtime" => %{
-              "frame_version" => 3,
-              "cursor" => "request",
-              "run_step" => 0,
-              "model_request_id" => nil
+        "execution" => %{"expires_at" => expiry}
+      }),
+      do: is_integer(expiry)
+
+  def job?(_), do: false
+
+  def initial?(
+        %{
+          "execution" => %{
+            "effects" => effects,
+            "progress" => %{
+              "runtime" => %{
+                "frame_version" => 3,
+                "cursor" => "request",
+                "run_step" => 0,
+                "model_request_id" => nil
+              }
             }
           }
-        }
-      })
-      when is_integer(expiry) and effects == %{},
-      do: true
+        } = record
+      )
+      when effects == %{},
+      do: job?(record)
 
   def initial?(_), do: false
 
@@ -67,23 +75,35 @@ defmodule ExAgent.Continuation.JobAdmission do
 
   def error(record, status) do
     case get_in(record, ~w(execution progress job_refusal)) do
-      %{"wait_ms" => nil} -> "deadline_exceeded"
-      %{"wait_ms" => wait} when status == :expired -> "deadline_exceeded (#{quota_error(wait)})"
-      %{"wait_ms" => wait} -> quota_error(wait)
-      _ when status == :expired -> "deadline_exceeded"
-      _ -> nil
+      %{"wait_ms" => nil} ->
+        "deadline_exceeded"
+
+      %{"wait_ms" => wait} when status == :expired ->
+        "deadline_exceeded (#{quota_error(wait)})"
+
+      %{"wait_ms" => wait, "retry_at" => nil} when status in [:running, :recovery_required] ->
+        "#{quota_error(wait)}, host recovery required"
+
+      %{"wait_ms" => wait} ->
+        quota_error(wait)
+
+      _ when status == :expired ->
+        "deadline_exceeded"
+
+      _ ->
+        nil
     end
   end
 
   def valid?(%{"execution" => %{"progress" => %{"job_refusal" => refusal}} = execution} = record) do
-    initial?(record) and Record.exact?(refusal, ~w(wait_ms retry_at)) and
-      valid_refusal?(execution, refusal["wait_ms"], refusal["retry_at"])
+    job?(record) and Record.exact?(refusal, ~w(wait_ms retry_at)) and
+      ((is_nil(refusal["retry_at"]) and quota_wait?(refusal["wait_ms"])) or
+         (initial?(record) and valid_refusal?(execution, refusal["wait_ms"], refusal["retry_at"])))
   end
 
   def valid?(_), do: true
 
-  defp valid_refusal?(%{"state" => "expired"}, wait, nil),
-    do: is_nil(wait) or quota_wait?(wait)
+  defp valid_refusal?(%{"state" => "expired"}, nil, nil), do: true
 
   defp valid_refusal?(e, wait, at),
     do:
@@ -92,7 +112,7 @@ defmodule ExAgent.Continuation.JobAdmission do
 
   defp deadline(e), do: min(e["expires_at"], e["deadline_at"] || e["expires_at"])
 
-  defp quota_wait?(wait), do: wait in ["infinity", "queue_full"] or Record.timestamp?(wait)
+  def quota_wait?(wait), do: wait in ["infinity", "queue_full"] or Record.timestamp?(wait)
 
   defp quota_error(ms) when is_integer(ms), do: "rate_limited (#{ms} ms)"
   defp quota_error(wait), do: "rate_limited (#{wait})"

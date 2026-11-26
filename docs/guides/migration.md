@@ -68,10 +68,14 @@ end
 ```
 
 If a run or cooldown reset reports `{:rate_limiter_migration_required, 1}`,
-apply that migration on the Repo's search path or repair its missing
-tables and columns. Check the same Repo using Doctor's `:quota_repo`
-setting and `--check-quota`. Handle the migration diagnostic distinctly
-from an unconfirmed reset, which still requires reconciliation.
+apply that migration on the Repo's search path. Admission validates the
+same quota tables and columns as Doctor before granting a permit. If
+quota migration 1 is already recorded and `usage_quality` is missing,
+reapply the up statements in a new locked host migration. They add
+the nullable `usage_quality text` column if needed and preserve existing
+charges and cooldowns. Check the same Repo using Doctor's `:quota_repo`
+setting and `--check-quota`. An unconfirmed reset still requires
+reconciliation.
 Other versions, a missing version and unsupported directions raise
 `ArgumentError` in `migration_sql/2`.
 
@@ -997,7 +1001,8 @@ The existing schema and job arguments work as-is.
 Use authorized C7 recovery on claims held by the earlier behavior. Inspect
 the record and host callbacks first, then wake the same ID if it is safe.
 New deliveries can defer a refusal when they can certify that preparation
-is safe to repeat.
+is safe to repeat. If preparation can have effects, the held claim reports
+the bounded quota cause in `Job.error`, with `"host recovery required"`.
 [Quota handling in the Oban worker](recipes/continuation-jobs.md#handle-provider-quota-refusals)
 
 ### Declare a TestModel profile
@@ -1680,7 +1685,7 @@ discard. The admission key still identifies its original receipt, so issuing
 another turn requires a fresh key. After `:continuation_abort_conflict`,
 inspect the current C7 revision.
 
-Handle `:server_request_cancelled` for paused C7 turns too. Match the
+Handle `:server_request_cancelled` for paused and resumed C7 turns. Match the
 original run and request IDs and read `payload.status`. Use `:cancelled`
 for a closed turn and `:uncertain` for a turn that still needs effect
 reconciliation. Offer only the settled event to Eval Online. For an
@@ -1689,8 +1694,10 @@ The event follows confirmation and carries the original atomic revision.
 The CAS keeps the earlier accepted history and removes the unfinished turn
 from the snapshot. The effects remain in the journal. The next turn can
 start as soon as cancellation and any required reconciliation are confirmed.
-Remove automatic `reset/2` calls after cancelling a pause to preserve
-earlier history. Existing Stores use the same schemas and record formats.
+When `Server.supply_result/4` settles a cancelled turn, a second event with
+`:cancelled` carries the reconciliation revision. Remove automatic
+`reset/2` calls after cancelling a paused or resumed turn to preserve earlier
+history. Existing Stores use the same schemas and record formats.
 
 `Conversations` defaults to 16 distinct cold keys per manager and node
 (`max_activations:`) and 128 waiting callers per key

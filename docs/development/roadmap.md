@@ -25,6 +25,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   roles, presupuesto, compactación, fixtures y traspasos. ETS y PostgreSQL
   privado verifican la política C7 v1 y la restauración con aprobación.
   [Migración](../guides/migration.md#preload-memory-at-user-authority)
+- **Correcciones de QA (ola 20).** El CAS de cancelación de un turno
+  reanudado conserva la historia aceptada y los efectos del diario. Un
+  suministro que cierra la cancelación emite su terminal. La admisión y
+  Doctor detectan el esquema de cuota parcial y la migración repone
+  `usage_quality`. Los Jobs con preparación sin certificar registran el
+  rechazo acotado y conservan el claim. Regresiones en ETS y PostgreSQL
+  17.4 privado, incluidas restauración y ejecución de Oban.
+  [Migración](../guides/migration.md#cancel-turns-by-receipt-and-bound-cold-activation)
 
 - **Operación y validación (ola 20, puntos 3, 6 y 8).** La admisión de cuota
   y el reset informan de una ausencia confirmada del esquema SQL 1. Doctor

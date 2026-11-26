@@ -91,7 +91,14 @@ defmodule ExAgent.DurableJobsTest do
 
       script =
         case mode do
-          mode when mode in [:quota, :quota_deadline, :quota_preparation, :elapsed_deadline] ->
+          mode
+          when mode in [
+                 :quota,
+                 :quota_deadline,
+                 :quota_preparation,
+                 :quota_instructions,
+                 :elapsed_deadline
+               ] ->
             [
               fn _, _ ->
                 send(owner, :model_effect)
@@ -142,11 +149,20 @@ defmodule ExAgent.DurableJobsTest do
           %ExAgent.Models.Test{script: script}
         end
 
+      instructions =
+        if mode == :quota_instructions do
+          fn _ ->
+            send(owner, :prepared_instructions)
+            "private dynamic instructions"
+          end
+        end
+
       agent =
         ExAgent.new(
           model: model,
           tools: [tool],
           rate_limiter: host[:limiter],
+          instructions: instructions,
           capabilities: capabilities
         )
 
@@ -465,6 +481,52 @@ defmodule ExAgent.DurableJobsTest do
       assert {:snooze, 5} = perform(c, id)
       assert_received :prepared_request
       refute_received :prepared_request
+      refute_received :model_effect
+    end
+
+    test "a quota refusal with dynamic instructions records a bounded recovery diagnostic", c do
+      mode(c, :quota_instructions)
+      shared_quota(c, tpm: 1)
+      id = Durable.new_id()
+      assert {:ok, ^id} = Durable.start(c.h, id, @ref, "private job input", lease_ms: 1_000)
+      assert {:snooze, 5} = perform(c, id)
+      assert_received :prepared_instructions
+
+      store = Durable.store(c.h)
+
+      assert {:ok, %{status: :claimed, effects: [], record: record}} =
+               Continuation.get(store, id, diagnostics: true)
+
+      wait_until(record["execution"]["lease_until"])
+
+      assert {:ok,
+              %Job{
+                status: :recovery_required,
+                error: "rate_limited (infinity), host recovery required"
+              }} =
+               Durable.status(c.h, id)
+
+      assert :ok = perform(c, id)
+      assert {:ok, %{record: ^record}} = Continuation.get(store, id, diagnostics: true)
+      refute_received :model_effect
+      refute_received :prepared_instructions
+
+      Agent.update(__MODULE__.Host, &put_in(&1, [c.ns, :limiter], nil))
+
+      assert {:ok, %{status: :ready}} =
+               Continuation.recover(store, id,
+                 record_id: record["record_id"],
+                 revision: record["revision"],
+                 operation_id: "recover-dynamic-instructions",
+                 actor: :host,
+                 authorize: fn :host, :recover, _ -> {:ok, "operator"} end
+               )
+
+      assert {:ok, ^id} = Durable.wake(c.h, id)
+      assert :ok = perform(c, id)
+      assert {:ok, %Job{status: :succeeded, error: nil}} = Durable.status(c.h, id)
+      assert_received :prepared_instructions
+      assert_received :model_effect
       refute_received :model_effect
     end
 

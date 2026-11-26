@@ -1068,21 +1068,30 @@ If a C7 turn is paused, the Store compares the run ID, record lifetime and
 journal revision observed by the Server. A competing write returns
 `{:error, :continuation_abort_conflict}`. Inspect the current journal before
 issuing another command. A resumed continuation keeps its run ID.
+The Server stops the resumed worker and compares either the ready revision
+or the claim of that worker before committing cancellation.
 
-Once the Store confirms the paused cancellation, PubSub and demand readers
-receive the same root `:server_request_cancelled` event with the original
-run ID, request ID and confirmed atomic revision. The same CAS retires the
-unfinished turn from history and preserves earlier accepted messages. With
+Once the Store confirms the paused or resumed cancellation, PubSub and
+demand readers receive the same root `:server_request_cancelled` event with
+the original run ID, request ID and confirmed atomic revision. The same CAS
+retires the unfinished turn from history and preserves earlier accepted messages. With
 `payload.status: :cancelled`, the Server can accept and drain turns without
 a reset, even after restart. Render `:uncertain` as pending reconciliation
-and inspect the effect through `Server.continuation/2`. For an external
-deferral, use `Server.supply_result/4` with the confirmed result to unblock
-the owning process.
+and inspect the effect through `Server.continuation/2`. An admitted tool
+intent can still take effect. Reconcile it using a verified outcome.
+For an external deferral, record the confirmed result with
+`Server.supply_result/4`. When that write closes the cancellation, the
+Server emits `:deferred_result_supplied` followed by a single
+`:server_request_cancelled` with `payload.status: :cancelled` and the
+reconciliation revision. A receipt replay leaves the event stream unchanged.
 [Recover uncertainty](durability-and-approvals.md#recover-uncertainty-explicitly)
 
 `Server.abort/2` acts on the Server's current work, so repeating it can cancel
 the next queued turn once it starts. It uses the observed revision when the
 current turn is a C7 pause. Tool effects already performed remain in effect.
+When the Server is `:blocked`, `:ok` from `abort/2` can confirm the fence
+and leave it `:blocked` with an `:uncertain` continuation. Inspect
+`Server.continuation/2` for the effect that still needs reconciliation.
 The Server forcibly stops its direct run task and waits for it to
 exit. Owned descendants are cleaned up by their own monitors. A remote
 operation may still complete, and a native call that cannot be interrupted
@@ -1094,9 +1103,9 @@ memory and blocks further persistent mutations with
 `{:error, :checkpoint_pending}`. Retry the exact save with
 `Server.checkpoint/2`. It returns `:ok` once nothing is pending, or another
 `CheckpointError` if the save is still unconfirmed.
-When the retry confirms a paused cancellation, the live owner emits the
-event for that cancellation's original revision. After an owner restart,
-query the persisted continuation for the outcome.
+When the retry confirms a paused or resumed cancellation, the live owner
+emits the event for its original revision. After an owner restart, query
+the persisted continuation for the outcome.
 
 `abort/2`, `abort_run/3`, `reset/2`, `checkpoint/2` and `set_model/3` return
 `{:error, :unavailable}` when no Server process exists and

@@ -1143,9 +1143,12 @@ attempts reach the provider. Resume follows the usual C7 recovery rules.
 
 A confirmed missing quota table or column returns
 `{:rate_limiter_migration_required, 1}` in `RunError.reason` or
-`RateLimiter.reset_cooldown/3`. Install quota migration 1 on the Repo's
-search path or repair the missing schema. A reset with an ambiguous
+`RateLimiter.reset_cooldown/3`. The adapter checks the same tables and
+columns as Doctor before granting a permit. Install quota migration 1 on
+the Repo's search path. Its up statements can restore the missing nullable
+`usage_quality` column without deleting existing charges. A reset with an ambiguous
 acknowledgement still returns `:result_unconfirmed`.
+[Quota migration](migration.md#share-provider-quotas-in-postgresql) ·
 [Installation diagnostics](troubleshooting.md#inspect-an-installation)
 
 PostgreSQL releases unsettled concurrency when the lease expires. The RPM

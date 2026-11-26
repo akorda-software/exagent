@@ -219,6 +219,15 @@ can release its C7 claim once the Store confirms the refusal. The claim must
 still own the initial frame with no effects. Jobs with dynamic instructions,
 capability instruction or request hooks, or a progress callback keep their
 claim for host recovery. Those callbacks can have effects before the quota gate.
+Once its lease expires, the held job reports `:recovery_required`.
+`Job.error` can show `"rate_limited (… ms), host recovery required"`.
+Inspect the journal and verify the preparation effects before acting. If
+it is safe to repeat preparation, use authorized
+`Continuation.recover/3` with the expired claim's record ID and revision,
+then call `Durable.wake/2` for the same ID once it is ready. If the
+preparation must not be repeated, authorize a cancellation instead. Use
+the current journal revision and reconcile any unconfirmed intents.
+[C7 recovery](../durability-and-approvals.md#recover-uncertainty-explicitly)
 
 After release the job is `:ready`. The worker returns `{:snooze, seconds}`
 to Oban, which keeps the delivery scheduled without spending an attempt.

@@ -428,6 +428,8 @@ defmodule ExAgent.Server do
   A call that exits without a reply returns `{:error, :result_unconfirmed}`.
   Repeating this call can cancel the next queued run once it starts.
   An observed C7 pause uses the same cancellation as `abort_run/3`.
+  On a blocked continuation, `:ok` can confirm a fence while an outstanding
+  effect keeps the Server blocked. Inspect it with `continuation/2`.
   Use `abort_run/3` to target a specific turn.
   """
   def abort(server, opts \\ []),
@@ -448,6 +450,8 @@ defmodule ExAgent.Server do
   A keyed admission receipt still acknowledges the original admission.
 
   A paused C7 turn uses the Server's observed record lifetime and revision.
+  A resumed C7 turn keeps its run ID and uses the observed revision or the
+  resumed worker's claim after the Server has stopped that worker.
   A competing transition returns `{:error, :continuation_abort_conflict}`.
   After the Store confirms the cancellation, the Server emits
   `:server_request_cancelled` with the original run and request IDs. Its
@@ -458,7 +462,6 @@ defmodule ExAgent.Server do
   The snapshot keeps the preceding history and drops the unfinished turn.
   Existing effects remain in the journal. The next queued turn can start
   once the cancellation and any required reconciliation are confirmed.
-  A resumed continuation uses the same run ID.
 
   Returns `{:error, :run_not_active}` when the ID has no cancellable turn.
   Accepts `:timeout` and the same delivery receipts as `abort/2`.
@@ -741,8 +744,10 @@ defmodule ExAgent.Server do
   without resuming the run, as `ExAgent.Continuation.supply_result/4` does.
   Invalid options raise `ArgumentError` in the caller; an item of another agent
   or namespace returns `{:error, :stale_request}` before any IO. Unless
-  replayed, broadcasts `:deferred_result_supplied`. A call that exits without a
-  reply returns `{:error, :result_unconfirmed}`.
+  replayed, broadcasts `:deferred_result_supplied`. If that write settles an
+  uncertain cancellation, it then broadcasts `:server_request_cancelled`
+  with `status: :cancelled` and the reconciliation revision. A call that
+  exits without a reply returns `{:error, :result_unconfirmed}`.
   """
   def supply_result(server, call, supplied, opts) do
     ExAgent.Continuation.supply_options!(opts)
@@ -1324,7 +1329,7 @@ defmodule ExAgent.Server do
       token ->
         case ExAgent.Continuation.retry_checkpoint(state.store, token) do
           {:ok, %{record: record, receipt: receipt}} ->
-            state = publish_paused_cancellation(state, token, receipt)
+            state = publish_cancellation(state, token, receipt)
 
             state =
               state_from_record(
@@ -1437,7 +1442,7 @@ defmodule ExAgent.Server do
           finish(
             state,
             failure(current, :cancelled, :cancelled),
-            :server_request_cancelled,
+            if(current.resume_reference, do: :no_event, else: :server_request_cancelled),
             :last_progress,
             &reconcile_abort(&1, cancelled)
           )
@@ -1815,6 +1820,8 @@ defmodule ExAgent.Server do
 
     parent = self()
     owner_token = make_ref()
+    # A claim can commit before the Server receives its revision from the writer.
+    attempt_id = reference && ExAgent.Run.new_id("attempt")
     agent = %{state.agent | model: state.model}
     config = Observability.configuration(state.observability, opts)
 
@@ -1851,6 +1858,7 @@ defmodule ExAgent.Server do
           |> Map.put(:snapshot_output_guarded, state.output_guarded?)
           |> Map.put(:snapshot_history_limit, state.max_history_bytes)
           |> Map.put(:request_id, id)
+          |> Map.put(:attempt_id, attempt_id)
           |> Map.put(:on_writer, fn writer ->
             GenServer.call(parent, {:continuation_writer, run_id, owner_token, writer}, :infinity)
           end)
@@ -1919,7 +1927,8 @@ defmodule ExAgent.Server do
           started_at: System.system_time(:millisecond),
           pid: task.pid,
           writer: nil,
-          resuming?: not is_nil(reference),
+          resume_reference: reference,
+          attempt_id: attempt_id,
           owner_token: owner_token,
           reply_to: reply_to,
           request_id: id,
@@ -1999,15 +2008,19 @@ defmodule ExAgent.Server do
     Observability.run_result(cur.observation, outcome, observation_source)
     Observability.finish(cur.observation, outcome)
 
-    {type, payload} =
-      case outcome do
-        {:ok, %{status: :paused} = result} -> {:run_paused, Event.result_payload(result)}
-        {:ok, result} -> {:run_finished, Event.result_payload(result)}
-        {:error, reason} -> {terminal_type || :run_failed, Event.error_payload(reason)}
-      end
-
     state =
-      broadcast(state, type, cur, Map.put(payload, :persistence, persistence(state)))
+      if terminal_type == :no_event do
+        state
+      else
+        {type, payload} =
+          case outcome do
+            {:ok, %{status: :paused} = result} -> {:run_paused, Event.result_payload(result)}
+            {:ok, result} -> {:run_finished, Event.result_payload(result)}
+            {:error, reason} -> {terminal_type || :run_failed, Event.error_payload(reason)}
+          end
+
+        broadcast(state, type, cur, Map.put(payload, :persistence, persistence(state)))
+      end
 
     if match?({:call, _}, cur.reply_to) do
       {:call, from} = cur.reply_to
@@ -2204,12 +2217,12 @@ defmodule ExAgent.Server do
          %{
            continuation_config: config,
            continuation_checkpoint: nil,
-           current: %{writer: nil, resuming?: resuming?}
+           current: %{writer: nil, resume_reference: reference}
          } = state,
          {:error, %RunError{}} = outcome,
          :confirmed
        )
-       when not is_nil(config), do: {outcome, state, if(resuming?, do: :blocked, else: :idle)}
+       when not is_nil(config), do: {outcome, state, if(reference, do: :blocked, else: :idle)}
 
   defp apply_run_outcome(state, outcome, _source) do
     cur = state.current
@@ -2588,6 +2601,37 @@ defmodule ExAgent.Server do
   defp cancel_continuation(state, attempts \\ 3)
   defp cancel_continuation(state, 0), do: {{:error, :continuation_abort_conflict}, state}
 
+  defp cancel_continuation(%{current: %{resume_reference: ref} = current} = state, attempts)
+       when not is_nil(ref) do
+    %{record_id: lifetime, run_id: run} = ref
+
+    case Store.load_record(state.store, :agent, state.agent_id) do
+      {:ok,
+       %{
+         "record_id" => ^lifetime,
+         "revision" => revision,
+         "execution" => %{"run_id" => ^run, "state" => status}
+       } = record} ->
+        if status in ~w(completed failed denied expired cancelled) or
+             (status == "uncertain" and Record.closing(record) == "cancelled") do
+          {{:ok, record}, state}
+        else
+          payload =
+            if status == "ready" and revision == ref.revision,
+              do: %{"run_id" => run},
+              else: %{"run_id" => run, "attempt_id" => current.attempt_id}
+
+          abort_transition(state, revision, lifetime, "cancel", payload, attempts)
+        end
+
+      {:error, reason} = error when reason != :not_found ->
+        {error, state}
+
+      _ ->
+        {{:error, :continuation_abort_conflict}, state}
+    end
+  end
+
   defp cancel_continuation(state, attempts) do
     case Store.load_record(state.store, :agent, state.agent_id) do
       {:error, :not_found} ->
@@ -2710,10 +2754,14 @@ defmodule ExAgent.Server do
     with :ok <- ExAgent.Retention.check(token, limit, :checkpoint) do
       case ExAgent.Continuation.retry_checkpoint(state.store, token) do
         {:ok, %{record: record, receipt: receipt}} ->
-          {{:ok, record}, publish_paused_cancellation(state, token, receipt)}
+          {{:ok, record}, publish_cancellation(state, token, receipt)}
 
         {:error, reason}
         when attempts == :paused and reason in [:conflict, :record_mismatch, :not_found] ->
+          {{:error, :continuation_abort_conflict}, state}
+
+        {:error, :invalid_transition}
+        when operation == "cancel" and is_map_key(payload, "run_id") ->
           {{:error, :continuation_abort_conflict}, state}
 
         {:error, reason} when reason in [:conflict, :record_mismatch] ->
@@ -2731,24 +2779,32 @@ defmodule ExAgent.Server do
   end
 
   # A retry may return a newer record. The receipt proves the status and
-  # revision of the original cancellation, and the pause held its request ID.
-  defp publish_paused_cancellation(
+  # revision of the original cancellation, and the Server holds its request ID.
+  defp publish_cancellation(
          state,
          %{"command" => %{"operation" => "cancel", "payload" => %{"run_id" => run_id}}},
          %{"run_id" => run_id, "revision" => revision, "state" => status}
        )
        when status in ["cancelled", "uncertain"] do
+    request_id =
+      if state.continuation_abort_run_id == run_id,
+        do: state.continuation_abort_request_id,
+        else: state.paused_request_id
+
+    broadcast_cancellation(state, %{run_id: run_id, request_id: request_id}, status, revision)
+  end
+
+  defp publish_cancellation(state, _token, _receipt), do: state
+
+  defp broadcast_cancellation(state, request, status, revision) do
     payload =
       Map.merge(Event.error_payload(:cancelled), %{
         status: ExAgent.Continuation.stored_status(status),
         persistence: ExAgent.ServerPersistence.atomic(revision, nil)
       })
 
-    request = %{run_id: run_id, request_id: state.paused_request_id}
     broadcast(state, :server_request_cancelled, request, payload)
   end
-
-  defp publish_paused_cancellation(state, _token, _receipt), do: state
 
   defp load_state(nil, _),
     do: {:ok, %{history: [], usage: Usage.sum([]), revision: 0, absent: true}}
@@ -2802,15 +2858,21 @@ defmodule ExAgent.Server do
           else
             {type, payload} = event.(record)
 
-            broadcast(
-              state,
-              type,
-              %{
-                run_id: record["execution"]["run_id"],
-                request_id: record["execution"]["request_id"]
-              },
-              Event.payload(type, Map.put(payload, :continuation, reply.continuation))
-            )
+            request = %{
+              run_id: record["execution"]["run_id"],
+              request_id: record["execution"]["request_id"]
+            }
+
+            payload = Event.payload(type, Map.put(payload, :continuation, reply.continuation))
+            state = broadcast(state, type, request, payload)
+
+            case reply.receipt do
+              %{"operation" => "supply_result", "state" => "cancelled", "revision" => revision} ->
+                broadcast_cancellation(state, request, "cancelled", revision)
+
+              _ ->
+                state
+            end
           end
 
         reply =

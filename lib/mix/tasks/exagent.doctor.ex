@@ -27,8 +27,9 @@ defmodule Mix.Tasks.Exagent.Doctor do
   reading any quota records.
   See the troubleshooting guide.
 
-  A missing required check exits nonzero. Optional packages and unverified
-  runtime checks are informational. JSON reports have schema version 1.
+  After printing a report with a missing required check, `run/1` raises
+  `Mix.Error`. The CLI exits nonzero in that case. Optional packages and
+  unverified runtime checks are informational. JSON reports have schema version 1.
   """
 
   @switches [

@@ -44,7 +44,9 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 - A confirmed missing shared quota schema reports
   `{:rate_limiter_migration_required, 1}` in the run error and cooldown reset.
-  Apply quota migration 1 on the limiter Repo's search path. Invalid
+  Admission verifies all quota columns before granting a permit. Reapply
+  quota migration 1 up statements on the limiter Repo's search path to
+  restore a missing `usage_quality` column and preserve charges. Invalid
   `migration_sql/2` versions raise `ArgumentError`. Doctor can check that
   schema with `--check-quota` and the configured `:quota_repo`.
   [Migration](guides/migration.md#share-provider-quotas-in-postgresql)
@@ -654,7 +656,7 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   The internal emitter `Telemetry.execute/3` is hidden from HexDocs.
   [Migration](guides/migration.md#telemetry-and-traces-without-content)
 
-- A confirmed `Server.abort_run/3` for a paused C7 turn emits
+- A confirmed `Server.abort_run/3` for a paused or resumed C7 turn emits
   `:server_request_cancelled` with the original run and request IDs.
   The event carries the cancellation revision, including after a
   `Server.checkpoint/2` retry. Its status is `:cancelled` or `:uncertain`
@@ -662,6 +664,8 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   confirmed `:cancelled` event. The CAS retires the unfinished turn
   and preserves earlier accepted history. Queued turns can start
   once the cancellation and any outstanding effects are settled.
+  When `Server.supply_result/4` closes an uncertain cancellation, a
+  confirmed `:cancelled` event carries the reconciliation revision.
   [Migration](guides/migration.md#cancel-turns-by-receipt-and-bound-cold-activation)
 
 - After a Composition or Flow owner dies during a model request,
@@ -978,7 +982,9 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - Durable Jobs defer a local or shared quota refusal certified before the first
   model intent. The claim and retry time change in one C7 commit. Oban snoozes
   the delivery within the job's deadline. `Job.error` exposes a bounded quota
-  or expiry diagnostic. Existing SQL migrations and job arguments apply.
+  or expiry diagnostic. When preparation may have effects, the claim stays
+  held and `Job.error` includes the quota cause and the need for host recovery.
+  Existing SQL migrations and job arguments apply.
   [Migration](guides/migration.md#defer-durable-jobs-on-provider-quota)
 
 - Partitioned `bin/check` accepts Hex packages with reordered TAR entries

@@ -63,7 +63,8 @@ if Code.ensure_loaded?(Ecto) do
 
     @doc """
     Statements for host migration `version: 1`. An unsupported version or
-    direction raises `ArgumentError`. Down deletes all shared quota evidence.
+    direction raises `ArgumentError`. Reapplying the up statements can restore
+    the nullable settlement-quality column. Down deletes all quota evidence.
     """
     @spec migration_sql(:up | :down, keyword()) :: [String.t()]
     def migration_sql(direction, opts) do
@@ -89,6 +90,7 @@ if Code.ensure_loaded?(Ecto) do
           PRIMARY KEY (bucket, id)
         )
         """,
+        "ALTER TABLE exagent_quota_attempts ADD COLUMN IF NOT EXISTS usage_quality text",
         "CREATE INDEX IF NOT EXISTS exagent_quota_bucket ON exagent_quota_attempts (bucket, retain_until)",
         "CREATE INDEX IF NOT EXISTS exagent_quota_expiry ON exagent_quota_attempts (retain_until)",
         """
@@ -109,6 +111,24 @@ if Code.ensure_loaded?(Ecto) do
 
     defp migration_statements(_), do: raise(ArgumentError, "expected :up or :down for #{@label}")
 
+    @schema_check """
+    WITH quota_schema(relation, columns) AS (
+      VALUES
+        (pg_catalog.to_regclass('exagent_quota_attempts'),
+         ARRAY['bucket', 'id', 'expires_at', 'charged_until', 'retain_until',
+               'estimated_tokens', 'usage_tokens', 'usage_quality', 'settled']::pg_catalog.name[]),
+        (pg_catalog.to_regclass('exagent_quota_cooldowns'),
+         ARRAY['bucket', 'until_at']::pg_catalog.name[])
+    )
+    SELECT NOT EXISTS (
+      SELECT 1 FROM quota_schema CROSS JOIN LATERAL pg_catalog.unnest(columns) AS col(name)
+      WHERE NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_attribute
+        WHERE attrelid = relation AND attname = col.name AND attnum > 0 AND NOT attisdropped
+      )
+    )
+    """
+
     @status """
     WITH stamp AS (SELECT clock_timestamp() AS at), occupancy AS (
       SELECT count(*) FILTER (WHERE NOT settled AND expires_at > at) AS active,
@@ -120,7 +140,7 @@ if Code.ensure_loaded?(Ecto) do
       FROM exagent_quota_attempts CROSS JOIN stamp
       WHERE bucket = $1 AND retain_until > at
     )
-    SELECT active, requests, tokens::text,
+    SELECT (#{@schema_check}), active, requests, tokens::text,
            coalesce(ceil(extract(epoch FROM next_slot - at) * 1000)::bigint, 0),
            coalesce(ceil(extract(epoch FROM next_charge - at) * 1000)::bigint, 0),
            CASE WHEN until_at = 'infinity'::timestamptz THEN -1
@@ -132,19 +152,26 @@ if Code.ensure_loaded?(Ecto) do
 
     @impl true
     def acquire(%__MODULE__{} = handle, request, timeout) do
-      if request.limits[:tpm] && request.estimated_tokens > request.limits.tpm do
-        {:deny, :infinity}
-      else
-        transaction(handle, request.key, timeout, @unavailable, fn repo, bucket, opts ->
-          with {:ok, %{rows: [status]}} <- repo.query(@status, [bucket], opts) do
+      transaction(handle, request.key, timeout, @unavailable, fn repo, bucket, opts ->
+        case repo.query(@status, [bucket], opts) do
+          {:ok, %{rows: [[true | status]]}} ->
             case wait(status, request) do
               0 -> insert(repo, bucket, request, opts)
               delay -> {:ok, {:deny, delay}}
             end
-          end
-        end)
-      end
+
+          {:ok, %{rows: [[false | _]]}} ->
+            @migration_required
+
+          error ->
+            error
+        end
+      end)
     end
+
+    defp wait(_, %{estimated_tokens: estimate, limits: %{tpm: tpm}})
+         when is_integer(tpm) and estimate > tpm,
+         do: :infinity
 
     defp wait([_, _, _, _, _, -1], _), do: :infinity
 
@@ -229,7 +256,10 @@ if Code.ensure_loaded?(Ecto) do
     def reset_cooldown(%__MODULE__{} = handle, key, timeout) do
       transaction(handle, key, timeout, @unconfirmed, fn repo, bucket, opts ->
         sql = "DELETE FROM exagent_quota_cooldowns WHERE bucket = $1"
-        with {:ok, _} <- repo.query(sql, [bucket], opts), do: {:ok, :ok}
+
+        with :ok <- check_schema(repo, opts),
+             {:ok, _} <- repo.query(sql, [bucket], opts),
+             do: {:ok, :ok}
       end)
     end
 
@@ -280,25 +310,7 @@ if Code.ensure_loaded?(Ecto) do
     def check_schema(repo), do: check_schema(repo, query_opts(CallTimeout.default()))
 
     defp check_schema(repo, opts) do
-      sql = """
-      WITH quota_schema(relation, columns) AS (
-        VALUES
-          (pg_catalog.to_regclass('exagent_quota_attempts'),
-           ARRAY['bucket', 'id', 'expires_at', 'charged_until', 'retain_until',
-                 'estimated_tokens', 'usage_tokens', 'usage_quality', 'settled']::pg_catalog.name[]),
-          (pg_catalog.to_regclass('exagent_quota_cooldowns'),
-           ARRAY['bucket', 'until_at']::pg_catalog.name[])
-      )
-      SELECT NOT EXISTS (
-        SELECT 1 FROM quota_schema CROSS JOIN LATERAL pg_catalog.unnest(columns) AS col(name)
-        WHERE NOT EXISTS (
-          SELECT 1 FROM pg_catalog.pg_attribute
-          WHERE attrelid = relation AND attname = col.name AND attnum > 0 AND NOT attisdropped
-        )
-      )
-      """
-
-      case repo.query(sql, [], opts) do
+      case repo.query(@schema_check, [], opts) do
         {:ok, %{rows: [[true]]}} -> :ok
         {:ok, %{rows: [[false]]}} -> @migration_required
         _ -> @unavailable
@@ -322,6 +334,9 @@ if Code.ensure_loaded?(Ecto) do
         case repo.transact(fn -> locked(repo, bucket, lock, opts, operation) end, opts) do
           {:ok, receipt} ->
             receipt
+
+          @migration_required ->
+            @migration_required
 
           {:error, :quota_statement_missing_schema} ->
             # A policy or trigger can reference an unrelated missing relation.

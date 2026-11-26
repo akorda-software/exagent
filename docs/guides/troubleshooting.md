@@ -54,13 +54,18 @@ compares run headers with their journals and reports migration 4 issues in
 locate the journal by namespace and logical ID.
 [Run header migration](migration.md#postgresql-continuation-run-headers)
 
+When a required check is missing, the task prints the report and then
+raises `Mix.Error` in the running host. Rescue that exception if the
+caller needs to continue after collecting the report. The Mix CLI exits
+nonzero in the same case.
+
 For shared provider quotas, set `quota_repo: MyApp.Repo` in the same
 configuration. Match the Repo and search path used by the limiter.
 Run `Mix.Tasks.Exagent.Doctor.run(["--check-quota", "--json"])` in the
 running host. The `quota.postgres` row checks the quota tables and columns
 without reading attempts or cooldowns. If the schema is missing, its
-details contain `rate_limiter_migration_required` and version 1. Apply
-the quota migration or repair the missing schema and rerun the check.
+details contain `rate_limiter_migration_required` and version 1. Follow
+the quota migration and rerun the check on the same Repo.
 [Quota migration](migration.md#share-provider-quotas-in-postgresql)
 
 No model requests are made. Credential checks inspect environment presence.
@@ -83,7 +88,7 @@ that needs an optional feature, assert its specific row in CI.
 | Server returns `:busy` / `:queue_full` | Active run, pending count and byte bounds via `Server.health/1`. | Apply application backpressure; queue admission is volatile. |
 | An event appears on the wrong screen | `namespace`, `agent_id` and `request_id` in `ExAgent.Event`. | Subscribe to the authenticated conversation's topic and match all three fields. [Receive example](runtime-and-events.md#subscribe-before-asynchronous-admission) |
 | A checkpoint fails or calls return `:checkpoint_pending` | The `CheckpointError` and `health(...).persistence` with `status: :unconfirmed`. | Call `checkpoint/2` to retry the exact storage transition, not the prompt or effect. |
-| A run or cooldown reset reports `{:rate_limiter_migration_required, 1}` | The quota Repo's PostgreSQL search path and Doctor's `quota.postgres` row. | Apply [quota migration 1](migration.md#share-provider-quotas-in-postgresql) or repair the missing schema. |
+| A run or cooldown reset reports `{:rate_limiter_migration_required, 1}` | The quota Repo's PostgreSQL search path and Doctor's `quota.postgres` row. | Follow the install or repair steps for [quota migration 1](migration.md#share-provider-quotas-in-postgresql). |
 | A call returns `:unavailable`, `{:delivery_unconfirmed, id}` or `:result_unconfirmed` | Whether the process existed and the state or job with that ID. | `:unavailable` was not sent and can be repeated; otherwise check the outcome before repeating it. [Vocabulary](runtime-and-events.md#start-a-conversation) |
 | `start_link` raises `ArgumentError` | The option key named in the message. | Fix that option value; `{:restore_failed, reason}` is only a Store load, decode or snapshot failure. |
 | Restore rejects stored data | Snapshot/record version, ID, policy and model/tool bindings. | Follow [migration](migration.md); do not silently replace it with an empty conversation. |

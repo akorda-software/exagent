@@ -198,6 +198,62 @@ defmodule ExAgent.RateLimiterSharedTest do
   end
 
   @tag :postgres
+  test "a missing settlement column stops quota admission and migration 1 repairs it in place" do
+    start_private_quota_repo()
+    statements = Postgres.migration_sql(:up, version: 1)
+    for sql <- statements, do: ReplicaRepo.query!(sql)
+
+    quota = Postgres.new(ReplicaRepo, scope: "partial")
+    name = limiter(:partial_schema, {Postgres, quota}, limits: %{"test" => [concurrency: 1]})
+    agent = agent(name, model(self(), :provider, fn -> "confirmed" end))
+
+    assert {:ok, %{output: "confirmed", request_count: 1}} = ExAgent.run(agent, "before drift")
+    assert_received {:provider, _, _, _}
+
+    assert [[original, true]] =
+             ReplicaRepo.query!("SELECT id, settled FROM exagent_quota_attempts").rows
+
+    ReplicaRepo.query!("ALTER TABLE exagent_quota_attempts DROP COLUMN usage_quality")
+
+    assert %{status: :missing, details: %{reason: :rate_limiter_migration_required, version: 1}} =
+             quota_check()
+
+    for stream? <- [false, true] do
+      assert {:error, %RunError{reason: @migration_required, partial: %{request_count: 0}}} =
+               ExAgent.run(agent, "blocked", stream_text: stream?)
+    end
+
+    refute_received {:provider, _, _, _}
+    assert {:error, @migration_required} = RateLimiter.reset_cooldown(name, "test")
+
+    assert [[^original, true]] =
+             ReplicaRepo.query!("SELECT id, settled FROM exagent_quota_attempts").rows
+
+    for _ <- 1..2, sql <- statements, do: ReplicaRepo.query!(sql)
+    assert %{status: :ok} = quota_check()
+    assert :ok = RateLimiter.reset_cooldown(name, "test")
+
+    for _ <- 1..2 do
+      assert {:ok, %{output: "confirmed", request_count: 1}} = ExAgent.run(agent, "after repair")
+      assert_received {:provider, _, _, _}
+    end
+
+    assert [[3, 3, 2]] =
+             ReplicaRepo.query!("""
+             SELECT count(*), count(*) FILTER (WHERE settled), count(usage_quality)
+             FROM exagent_quota_attempts
+             """).rows
+
+    assert [[nil]] =
+             ReplicaRepo.query!(
+               "SELECT usage_quality FROM exagent_quota_attempts WHERE id = $1",
+               [
+                 original
+               ]
+             ).rows
+  end
+
+  @tag :postgres
   test "the quota schema probe reads the catalogue without executing row policies" do
     schema = start_private_quota_repo()
     role = schema <> "_reader"

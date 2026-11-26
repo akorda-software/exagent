@@ -362,8 +362,8 @@ if Code.ensure_loaded?(Oban) do
     @doc """
     Read one `Jobs.Job` snapshot with the confirmed state, bounded result text
     and persisted Server notice receipt in `:notification`.
-    A confirmed quota refusal before the first intent is reported in `:error`
-    while the job waits or expires. Expiry reports `"deadline_exceeded"`.
+    A confirmed quota refusal is reported in `:error` while the job waits or
+    needs host recovery. Expiry reports `"deadline_exceeded"`.
     Returns `{:error, :unavailable}` if the Repo could not serve the query.
     Returns `{:error, :missing_exagent_snapshots_table}` when the configured Repo
     cannot find the C7 table. Install the Store.Postgres migrations on that Repo.

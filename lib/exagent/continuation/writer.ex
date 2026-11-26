@@ -32,7 +32,7 @@ defmodule ExAgent.Continuation.Writer do
                  rehydrate_tools)a
   # Set by ExAgent.Server for the runs it owns; its `:continuation` option rejects them.
   @runtime_keys ~w(on_writer on_snapshot_fence snapshot_fence request_id snapshot_base_usage
-                   snapshot_metadata snapshot_output_guarded snapshot_history_limit job_result)a
+                   snapshot_metadata snapshot_output_guarded snapshot_history_limit job_result attempt_id)a
 
   def config(nil), do: {:ok, nil}
 
@@ -99,6 +99,7 @@ defmodule ExAgent.Continuation.Writer do
       valid_fence?(config[:snapshot_fence]) and
       config[:job_result] in [nil, true] and
       (is_nil(config[:request_id]) or Record.text?(config[:request_id])) and
+      (is_nil(config[:attempt_id]) or Record.text?(config[:attempt_id])) and
       (is_nil(config[:snapshot_base_usage]) or match?(%Usage{}, config[:snapshot_base_usage])) and
       (is_nil(config[:snapshot_metadata]) or is_map(config[:snapshot_metadata])) and
       (is_nil(config[:snapshot_history_limit]) or
@@ -432,11 +433,16 @@ defmodule ExAgent.Continuation.Writer do
       when is_pid(pid) do
     # Instructions and request hooks may already have run before the quota
     # gate. An empty journal alone cannot certify their replay safety.
-    with refusal when not is_nil(refusal) <- JobAdmission.refusal(reason),
-         true <- retryable_job_preparation?(run) do
-      call(pid, {:job_refuse_request, run.attempt_id, run.run_id, refusal})
-    else
-      _ -> :ok
+    case JobAdmission.refusal(reason) do
+      nil ->
+        :ok
+
+      refusal ->
+        call(
+          pid,
+          {:job_refuse_request, run.attempt_id, run.run_id, refusal,
+           retryable_job_preparation?(run)}
+        )
     end
   end
 
@@ -1251,27 +1257,35 @@ defmodule ExAgent.Continuation.Writer do
   def handle_call({:output_resolution, _, _, _, _}, _, s), do: {:reply, :ok, s}
 
   def handle_call(
-        {:job_refuse_request, attempt, run_id, refusal},
+        {:job_refuse_request, attempt, run_id, refusal, certified_preparation?},
         {owner, _},
         %{owner: owner} = s
       ) do
     execution = s.record["execution"]
 
     if s.config[:job_result] == true and execution["attempt_id"] == attempt and
-         execution["run_id"] == run_id and JobAdmission.initial?(s.record) do
-      budget = Budget.refund(execution["progress"], elapsed(s))["active_budget"]
+         execution["run_id"] == run_id and JobAdmission.job?(s.record) do
+      cond do
+        certified_preparation? and JobAdmission.initial?(s.record) ->
+          budget = Budget.refund(execution["progress"], elapsed(s))["active_budget"]
+          payload = worker(s, %{"refusal" => refusal, "active_budget" => budget})
+          {reply, s} = write(s, "job_refuse_request", payload)
+          {:reply, ok(reply), s}
 
-      {reply, s} =
-        write(
-          s,
-          "job_refuse_request",
-          worker(s, %{
-            "refusal" => refusal,
-            "active_budget" => budget
-          })
-        )
+        JobAdmission.quota_wait?(refusal) ->
+          payload = worker(s, %{"refusal" => refusal})
 
-      {:reply, ok(reply), s}
+          # Keep the receipt capacity reserved for recovery and terminal writes.
+          if command_capacity(s, "job_hold_request", payload) == :ok do
+            {reply, s} = write(s, "job_hold_request", payload)
+            {:reply, ok(reply), s}
+          else
+            {:reply, :ok, s}
+          end
+
+        true ->
+          {:reply, :ok, s}
+      end
     else
       {:reply, :ok, s}
     end
@@ -3112,7 +3126,7 @@ defmodule ExAgent.Continuation.Writer do
 
     payload = %{
       "owner_id" => id("owner"),
-      "attempt_id" => id("attempt"),
+      "attempt_id" => s.config[:attempt_id] || id("attempt"),
       "lease_until" => lease,
       "deadline_at" => s.config[:deadline_at],
       "expires_at" => s.config[:expires_at],

@@ -694,11 +694,13 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   suelta concurrencia al vencer y conserva su cargo hasta un minuto más.
   El host usa la misma política en todas las réplicas y programa el barrido.
 
-  Si una sentencia de cuota encuentra una tabla o columna ausente, tras
-  confirmar el rollback se lee el catálogo con el mismo search path
-  y dentro del plazo de backend. La lectura confirmada de una ausencia
-  devuelve `{:rate_limiter_migration_required, 1}` en la admisión y el reset.
-  Doctor usa la misma consulta de solo esquema con `--check-quota`.
+  Antes de admitir o resetear, consulta el catálogo para comprobar todas
+  las columnas de cuota, incluidas las que solo usa la liquidación.
+  Doctor usa la misma consulta con `--check-quota`. Si falta un objeto
+  y la sentencia falla, vuelve a comprobar el esquema tras el rollback
+  con el mismo search path y el plazo restante. Una ausencia confirmada
+  devuelve `{:rate_limiter_migration_required, 1}`. Reaplicar la migración
+  1 repone `usage_quality` y conserva los cargos existentes.
 - `ExAgent.Models.Test`: modelo guionizado sin red.
 
 - `ExAgent.Models.Test`: modelo guionizado sin red. El template puede incluir
@@ -1177,7 +1179,7 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
 - *Server: estados.* `:idle → :running → :idle | :paused | :blocked`; `:reset_required` solo tras restaurar
   un batch abierto. Con `:paused`, `:blocked` o `:reset_required`, `chat` y `set_model` devuelven
   `{:error, :continuation_pending}` y la cola no avanza; `reset` también en `:paused` y `:blocked`.
-  Una pausa cancelada pasa a `:idle` si sus efectos están resueltos o
+  Un turno pausado o reanudado que se cancela pasa a `:idle` si sus efectos están resueltos o
   a `:blocked` mientras necesitan conciliación. `:reset_required` exige
   `reset/2`. La tabla está en el moduledoc y en la guía de runtime.
 - *Persistencia.* `health.persistence` y `payload.persistence` tienen una sola forma en Server y Session:
@@ -1809,16 +1811,20 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
 - `reset_snapshot` mantiene la ejecución y los recibos. Un terminal
   con historia abierta exige `reset/2` (`:reset_required`).
 - `create_cancelled` y `fence_admission` actúan como barrera del abort de Server — matar al writer no cancela un create que ya se envió.
-- En un C7 pausado, `abort_run/3` usa un `cancel` con el ID de run.
-  El reductor acepta el objetivo solo en `pending` o `ready`. La comparación
-  de lifetime y revisión usa la referencia observada por Server.
+- En un C7 pausado, `abort_run/3` usa un `cancel` con el ID de run y
+  compara el lifetime y la revisión observada en `pending` o `ready`.
+  Si el turno ya se reanudó, Server detiene al trabajador y usa esa
+  revisión inicial o un recibo del intento propio. El CAS compite
+  con cualquier intento o efecto cuyo guardado ya se haya enviado.
   El mismo CAS corta el snapshot en el inicio del turno y conserva la
   historia y las filas aceptadas anteriores. Mantiene el frame y los
   efectos del turno cancelado como evidencia de conciliación.
   Un conflicto devuelve `:continuation_abort_conflict`. Si el ACK se pierde,
   `checkpoint/2` reintenta el mismo comando y revisión. El diario devuelto
   puede ser posterior. La revisión y el estado del evento proceden del
-  recibo del cancel.
+  recibo del cancel. Si `Server.supply_result/4` cierra la incertidumbre de
+  una cancelación, emite el terminal `:cancelled` con la revisión del
+  resultado suministrado. La repetición del recibo conserva el evento único.
 - La reconciliación de modelo autoriza la propuesta portable y después ejecuta el códec y el preflight — una política que deniega no ejecuta código del host.
 - `max_checkpoint_bytes` (J) mide el token completo; la cota pública es 2H+P+J+64 KiB — el comando del checkpoint contiene historia y frame.
 - El fallo de un códec (`raise`/`throw`/`exit`) se captura en `Frame` y se informa como `:model_state_not_persistable`/`:model_state_not_restorable` — el writer no cae y el registro sigue íntegro.
@@ -1976,13 +1982,16 @@ fence, lease y un Frame3 inicial sin efectos. La revisión guarda un
 vencido o presupuesto activo agotado cierra el registro como `:expired`. Solo
 se cobra el tiempo activo de la entrega. La espera fuera del worker conserva
 el resto del presupuesto. Oban aplaza las entregas tempranas. El primer intent
-admitido retira el diagnóstico. Un hook de preparación sin garantía de
-pureza o un intento con efectos sigue sujeto a recuperación C7.
+admitido retira el diagnóstico. Ante una negativa de cuota con preparación
+sin certificar o efectos previos, el writer guarda la demora acotada sin
+hora de despertar. El CAS conserva el claim y su presupuesto. El host
+verifica los efectos antes de recuperar y despertar el mismo job.
 `Durable.status/2` y `Durable.wait/3` leen el trabajo confirmado sin tocar su
 aviso. La espera incluye la cola del pool y las consultas del recibo y C7 en
 un solo plazo en milisegundos. Al vencer, devuelve el último estado confirmado
 o `:timeout` si no se completó ninguna lectura. `Job.error` informa de la
-última negativa certificada o del plazo vencido. Un Repo ausente da
+última negativa registrada, de la recuperación requerida o del plazo
+vencido. Un Repo ausente da
 `:unavailable`.
 El worker se ejecuta fuera de transacciones externas. Cada alta nueva y cada
 reactivación inserta una entrega en el Repo y prefijo del handle con la unicidad
@@ -2667,6 +2676,33 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Regresiones de HTTP y SSE contra el encoder stock,
   admisión, privacidad y restauración con ETS y PostgreSQL privado.
   El caso de Gemini real queda opt-in.
+
+### 2026-11-26 — Cancelación reanudada y diagnóstico de cuota (QA ola 20)
+
+- **Problema.** Cancelar entre la reanudación y la tool dejaba un lote
+  abierto en la conversación. La conciliación de la deferral quedaba
+  sin terminal por PubSub. Una columna usada solo al liquidar escondía
+  el fallo de esquema detrás de un rechazo de cuota. Un Job con instrucciones
+  dinámicas quedaba en recuperación sin causa.
+- **Decisión.** El CAS dirigido al turno usa la revisión lista o el intento
+  propio y retira la historia provisional. Conserva los efectos en el
+  diario y exige conciliación de los inciertos. El suministro final de una
+  deferral publica el terminal. La consulta de admisión incluye el catálogo
+  que usa Doctor. El writer guarda la negativa de un Job que conserva el claim.
+- **Alternativas.** Reiniciar borraría turnos aceptados. Añadir retornos
+  sintéticos no acredita un resultado externo. Diagnosticar el esquema al
+  liquidar permitiría despachar y ocupar capacidad con un permiso incompleto.
+  Reprogramar un callback de preparación podría repetir efectos.
+- **Impacto y migración.** Los lectores consumen el mismo evento para pausas,
+  reanudaciones y el cierre por una deferral. SQL 1 vuelve a crear la columna
+  nullable de liquidación mediante la migración del host. `Job.error`
+  incluye la causa acotada de un claim que exige recuperación explícita.
+  [Migración](../guides/migration.md#cancel-turns-by-receipt-and-bound-cold-activation)
+- **Evidencia.** Regresiones en ETS y PostgreSQL 17.4 privado inline y
+  segmentado. Prueban el límite de admisión de la tool, el acuse perdido,
+  la revisión del terminal, el rechazo previo al permiso y la reparación
+  repetida. Oban mantiene el claim con instrucciones dinámicas y publica
+  el diagnóstico tras el lease.
 
 ### 2026-11-26 — Diagnóstico de cuota y controles OTP (ola 20)
 

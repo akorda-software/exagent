@@ -20,7 +20,7 @@ defmodule ExAgent.Continuation.Transition do
   alias ExAgent.Tool.JSON
   alias ExAgent.Observability.OpenTelemetry
 
-  @operations ~w(create create_cancelled start claim release_claim job_refuse_request checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call recover reconcile reconcile_model retry_effect acknowledge_history finish expire cancel delete pause decide supply_result reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete node_fail frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed handoff)
+  @operations ~w(create create_cancelled start claim release_claim job_refuse_request job_hold_request checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call recover reconcile reconcile_model retry_effect acknowledge_history finish expire cancel delete pause decide supply_result reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete node_fail frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed handoff)
   @command_fields ~w(record_id operation operation_id actor_id payload)
 
   # The adapter invokes this while holding its write boundary and supplies UTC ms.
@@ -192,7 +192,8 @@ defmodule ExAgent.Continuation.Transition do
         reconcile_workflow_model(r, command["payload"], now)
 
       # Effect recovery does not exist on structural roots.
-      operation when operation in ~w(reset_snapshot reconcile retry_effect job_refuse_request) ->
+      operation
+      when operation in ~w(reset_snapshot reconcile retry_effect job_refuse_request job_hold_request) ->
         {:error, :unsupported_operation}
 
       operation ->
@@ -399,6 +400,18 @@ defmodule ExAgent.Continuation.Transition do
       {state, refusal} = JobAdmission.settle(r, progress, p["refusal"], now)
       e = put_in(e["progress"], Map.put(progress, "job_refusal", refusal))
       {:ok, put_execution(r, release(e, state))}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_transition}
+    end
+  end
+
+  # The refusal is known, but the host must recover the claim before retrying.
+  defp reduce(r, "job_hold_request", p, now) do
+    with :ok <- worker(r, p, ~w(refusal), now),
+         true <- JobAdmission.job?(r) and JobAdmission.quota_wait?(p["refusal"]) do
+      refusal = %{"wait_ms" => p["refusal"], "retry_at" => nil}
+      {:ok, put_in(r, ~w(execution progress job_refusal), refusal)}
     else
       {:error, _} = error -> error
       _ -> {:error, :invalid_transition}
@@ -875,11 +888,8 @@ defmodule ExAgent.Continuation.Transition do
   end
 
   defp reduce(r, "cancel", p, _now) do
-    %{"run_id" => run, "state" => status} = e = r["execution"]
-
-    if (p == %{} and (status in ~w(ready claimed pending) or closable_workflow_uncertainty?(e))) or
-         (p == %{"run_id" => run} and status in ~w(ready pending)) do
-      with {:ok, r} <- discard_paused_turn(r, p) do
+    if cancellable?(r, r["execution"], p) do
+      with {:ok, r} <- discard_provisional_turn(r, p) do
         e = close_deferrals(r["execution"])
         e = put_in(e["progress"], Budget.abandon(e["progress"]))
         {:ok, put_execution(r, release(e, close_state(e, "cancelled")))}
@@ -891,9 +901,47 @@ defmodule ExAgent.Continuation.Transition do
 
   defp reduce(_, _, _, _), do: {:error, :invalid_transition}
 
-  # Server's targeted pause cancel retires the unfinished turn from the
+  defp cancellable?(_, %{"state" => state} = e, p) when p == %{},
+    do: state in ~w(ready claimed pending) or closable_workflow_uncertainty?(e)
+
+  defp cancellable?(_, %{"state" => state, "run_id" => run}, %{"run_id" => run} = p)
+       when map_size(p) == 1,
+       do: state in ~w(ready pending)
+
+  defp cancellable?(
+         r,
+         %{"run_id" => run} = e,
+         %{"run_id" => run, "attempt_id" => attempt} = p
+       )
+       when map_size(p) == 2 and is_binary(attempt),
+       do: owned_resume?(r, e, attempt)
+
+  defp cancellable?(_, _, _), do: false
+
+  defp owned_resume?(_, %{"state" => "claimed", "attempt_id" => attempt}, attempt), do: true
+
+  # The resumed writer may already have released its claim before the Server
+  # reads the task's reply. Only its latest pause or uncertain outcome qualifies.
+  defp owned_resume?(r, %{"state" => state, "run_id" => run}, attempt)
+       when state in ~w(pending uncertain) do
+    revision = r["revision"]
+    receipts = Map.values(r["receipts"])
+    latest = Enum.find(receipts, &(&1["revision"] == revision))
+
+    {state, latest["operation"]} in [{"pending", "pause"}, {"uncertain", "outcome"}] and
+      match?(
+        %{"attempt_id" => ^attempt},
+        receipts
+        |> Enum.filter(&(&1["run_id"] == run and &1["operation"] == "claim"))
+        |> Enum.max_by(& &1["revision"], fn -> nil end)
+      )
+  end
+
+  defp owned_resume?(_, _, _), do: false
+
+  # The Server's targeted cancellation retires the unfinished turn from the
   # conversation. Its frame and effect receipts remain the recovery evidence.
-  defp discard_paused_turn(
+  defp discard_provisional_turn(
          %{
            "snapshot" => %{"message_history" => encoded} = snapshot,
            "execution" => %{
@@ -934,7 +982,7 @@ defmodule ExAgent.Continuation.Transition do
     end
   end
 
-  defp discard_paused_turn(record, _), do: {:ok, record}
+  defp discard_provisional_turn(record, _), do: {:ok, record}
 
   # An open external deferral may still take effect: closing its run leaves the
   # effect unconfirmed. An input deferral only waited for a datum.
