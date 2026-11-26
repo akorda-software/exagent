@@ -828,7 +828,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K2 Vocabulario de resultados y errores | hecho (errores administrativos de Continuation: hechos en K6; MCP stdio en `2025-06-18` con `initialize` validado y servidores oficiales reales, G3) |
 | K3 Contrato de tools y validación | hecho, C4 incluido (admisión con plazo propio antes del despacho) |
 | K4 Capability v2 | hecho, cortes 1–4, 10–11 y precarga acotada de `Memory.capability/2` en datos u operador (ola 21) |
-| K5 Event v2, stream tipado y telemetría | hecho, cortes 5–11 y métricas, observador terminal, previews estructuradas e identidad de tools proyectada en origen (ola 11) |
+| K5 Event v2, stream tipado y telemetría | hecho, cortes 5–11 y métricas, observador terminal, previews estructuradas e identidad de tools proyectada en origen (ola 11). Progreso incremental de stream y asignaciones de intentos (ola 25). |
 | K6 Aprobación e interrupciones v2 | hecho, cortes C1–C6. Claim y renovación C7 con el reloj del Store (ola 24). |
 | Reserva previa al efecto C7 (ola 4) | Hecho. `continuation_outcome_reservation_test.exs` comprueba el límite de bytes, efectos simultáneos, incertidumbre y el token v1. |
 | K7 Modelos multiproveedor | hecho, K7.1–K7.6, K7.6b funciones de salida, native en Anthropic y salida `:prompted` (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; `:gemini_v1` cualificado contra la Gemini API (G3 12/12, reenvío de firmas 4/4) |
@@ -1311,6 +1311,12 @@ Propuesta: [specs/K4-K5-capability-events.md](specs/K4-K5-capability-events.md)
 - **Telemetría:** sin `prompt`; linaje en `[:exagent, :run, *]`; `run_id` y
   `call_ref` en `[:tool, :stop]`; `[:exagent, :model, :request, *]` con
   tokens solo si se informaron; `agent` en `[:compaction, :stop]`.
+- **Rendimiento (LOAD-w25, 2, 3 y 6).** El guardián reconstruye el parcial
+  por fases al perder al worker. Telemetry prepara los intentos con menos
+  asignaciones. En 1.000 chats, la VM en la barrera del censo pasó de
+  +124,7–125,5 a +78,5–108,3 MB. Con 4.096 deltas por fases, la mediana por
+  demanda pasó de 359 a 51 ms.
+  [Sondas offline](../guides/observability.md#model-attempt-and-stream-load)
 - **OTel de K5 (sustituido por el perfil de ola 25):** semconv fijada al commit
   `371eb36a5258cfef7d80328755d5ef65251c2145` (2026-11-05), spans
   `invoke_agent`/`chat`/`execute_tool`, contenido opt-in en los atributos

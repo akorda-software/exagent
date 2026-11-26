@@ -5,11 +5,11 @@ defmodule ExAgent.Run.ModelStream do
   # the run's sink only (`ExAgent.run_stream/3`, Server events).
 
   alias ExAgent.Model
-  alias ExAgent.Message.{Part, Response, Usage}
+  alias ExAgent.Message.{Response, Usage}
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
   alias ExAgent.Run
-  alias ExAgent.Run.{ModelRequest, OutputPreview, Result}
+  alias ExAgent.Run.{ModelRequest, OutputPreview, Result, StreamPartial}
   alias ExAgent.Run.StreamGuard.Rejection
   alias ExAgent.Tool.Identity
 
@@ -22,12 +22,14 @@ defmodule ExAgent.Run.ModelStream do
     }
 
     initial = %{
-      text_delta: [],
-      commentary_delta: [],
-      thinking_delta: [],
-      usage: nil,
+      partial: StreamPartial.new(),
+      part_mode: if(state.on_progress && !state.on_stream_progress, do: :binary, else: :iodata),
       preview: preview,
       scope_snapshot: state.scope_snapshot,
+      checkpoint_identity: nil,
+      reusable_checkpoint?:
+        is_function(state.on_stream_progress, 2) and is_nil(state.continuation) and
+          not Enum.any?(state.capabilities, &is_struct(&1, ExAgent.Plan)),
       bytes: 0,
       chunks: 0,
       tool_fragment?: false
@@ -44,9 +46,17 @@ defmodule ExAgent.Run.ModelStream do
               {:halt, Run.fail(stream_partial(state, acc), reason)}
 
             :ok ->
-              acc = Map.update!(acc, type, &[chunk | &1])
-              acc = %{acc | bytes: acc.bytes + byte_size(chunk), chunks: acc.chunks + 1}
-              acc = stream_progress(state, acc)
+              chunk = Retention.detach_binary(chunk)
+              delta = {type, chunk}
+
+              acc = %{
+                acc
+                | partial: StreamPartial.append(acc.partial, delta, acc.part_mode),
+                  bytes: acc.bytes + byte_size(chunk),
+                  chunks: acc.chunks + 1
+              }
+
+              acc = stream_progress(state, acc, delta)
 
               try do
                 data = %{text: chunk}
@@ -88,9 +98,10 @@ defmodule ExAgent.Run.ModelStream do
 
         {:usage, %Usage{} = usage}, acc ->
           {usage, error} = Retention.usage(usage)
-          acc = %{acc | usage: usage}
+          update = {:usage, usage}
+          acc = %{acc | partial: StreamPartial.append(acc.partial, update, acc.part_mode)}
           ExecutionScope.record_usage(state.execution_scope, state.model_request_id, usage)
-          acc = stream_progress(state, acc)
+          acc = stream_progress(state, acc, update)
           if error, do: {:halt, Run.fail(stream_partial(state, acc), error)}, else: {:cont, acc}
 
         {:response, %Response{} = resp, final_model}, acc ->
@@ -157,7 +168,25 @@ defmodule ExAgent.Run.ModelStream do
     end
   end
 
-  defp stream_progress(state, acc) do
+  defp stream_progress(%{on_stream_progress: checkpoint} = state, acc, update)
+       when is_function(checkpoint, 2) do
+    captured = state |> partial_state(acc) |> Result.refresh_scope()
+
+    # Plan and writer projections can change independently of the ledger.
+    # For other runs the ledger and its coverage are the only moving fields.
+    identity =
+      if acc.reusable_checkpoint? and is_map(captured.scope_snapshot),
+        do: {captured.scope_snapshot, captured.usage_status}
+
+    base =
+      unless identity && identity === acc.checkpoint_identity,
+        do: Result.result(nil, captured, :running)
+
+    checkpoint.(base, update)
+    %{acc | scope_snapshot: captured.scope_snapshot, checkpoint_identity: identity}
+  end
+
+  defp stream_progress(state, acc, _update) do
     state =
       if is_function(state.on_progress, 1),
         do: stream_partial(state, acc),
@@ -167,31 +196,16 @@ defmodule ExAgent.Run.ModelStream do
     %{acc | scope_snapshot: captured.scope_snapshot}
   end
 
-  defp stream_partial(state, %{chunks: 0, usage: nil} = acc),
-    do: %{state | usage_status: :partial, scope_snapshot: acc.scope_snapshot}
-
   defp stream_partial(state, acc) do
-    parts =
-      for {kind, chunks} <- [
-            commentary: acc.commentary_delta,
-            text: acc.text_delta,
-            thinking: acc.thinking_delta
-          ],
-          chunks != [] or (kind == :text and acc.commentary_delta == []) do
-        content = chunks |> Enum.reverse() |> IO.iodata_to_binary()
+    state = partial_state(state, acc)
+    %{state | pending_response: StreamPartial.response(acc.partial, state.pending_response)}
+  end
 
-        case kind do
-          :commentary -> %Part.Text{content: content, phase: :commentary}
-          :text -> %Part.Text{content: content}
-          :thinking -> %Part.Thinking{content: content}
-        end
-      end
-
+  defp partial_state(state, acc) do
     %{
       state
-      | pending_response: %Response{parts: parts, usage: acc.usage},
-        scope_snapshot: acc.scope_snapshot,
-        usage: Result.merge_usage(state.usage, acc.usage),
+      | scope_snapshot: acc.scope_snapshot,
+        usage: Result.merge_usage(state.usage, acc.partial.usage),
         usage_status: :partial
     }
   end

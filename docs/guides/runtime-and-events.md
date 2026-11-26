@@ -922,11 +922,16 @@ element keeps the stream open for further demand.
 If the guardian is unresponsive, cleanup can delay delivery of the terminal
 while the owner waits up to one second before forcing shutdown.
 
-Per model request, the run retains up to 4,096 text and thinking fragments
-combined. Cumulative usage updates replace the previous snapshot, and tool
-argument previews are only stream elements. Both are outside that fragment count.
+Per model request, commentary, answer text and thinking share a limit of
+4,096 fragments. Cumulative usage updates replace the previous snapshot.
+Usage updates and tool argument previews are outside that fragment count.
+The stream acknowledges each accepted fragment before delivery. If the worker
+exits, the guardian reconstructs the acknowledged prefix in
+`RunError.partial.pending_response`. A supplied `on_progress` callback receives
+complete binary prefixes as the stream advances.
 Custom streaming adapters should honor the request deadline and release their
 resources when enumeration halts.
+[Offline stream measurements](observability.md#model-attempt-and-stream-load)
 
 ### Track a delegation in the stream
 

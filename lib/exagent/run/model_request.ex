@@ -229,37 +229,7 @@ defmodule ExAgent.Run.ModelRequest do
     plan = if prepared_plan == :deferred, do: fixture_plan(state), else: prepared_plan
 
     fixture_mode = ExAgent.Fixture.Dispatch.mode(plan)
-    fallback? = is_struct(state.model, ExAgent.Models.Fallback)
-
-    attrs =
-      Observability.ids(state)
-      |> Map.put(
-        "exagent.fixture.mode",
-        fixture_mode && to_string(fixture_mode)
-      )
-      |> Map.put("exagent.run_step", state.run_step)
-
-    {kind, span_attrs} =
-      if fallback? or fixture_mode == :replay do
-        {:model_request, attrs}
-      else
-        {:model,
-         attrs
-         |> Map.merge(Observability.model_attributes(state.observability, state.model))
-         |> Map.put("exagent.attempt.dispatched", false)
-         |> Map.put("gen_ai.request.stream", if(state.stream_text, do: true))}
-      end
-
-    operation = Observability.start(state.observability, kind, span_attrs, state.trace_context)
-
-    trace =
-      cond do
-        is_nil(operation) -> nil
-        fallback? -> {Observability.context(operation), attrs}
-        kind == :model -> operation
-        true -> nil
-      end
-
+    {kind, operation, trace} = request_trace(state, fixture_mode)
     {metadata, _} = telemetry = request_telemetry_start(state, fixture_mode)
     stream_guard = StreamGuard.new(state)
 
@@ -376,6 +346,40 @@ defmodule ExAgent.Run.ModelRequest do
           :erlang.raise(kind, reason, __STACKTRACE__)
       end
     end)
+  end
+
+  defp request_trace(%{observability: nil}, _fixture_mode), do: {nil, nil, nil}
+
+  defp request_trace(state, fixture_mode) do
+    fallback? = is_struct(state.model, ExAgent.Models.Fallback)
+
+    attrs =
+      Observability.ids(state)
+      |> Map.put("exagent.fixture.mode", fixture_mode && to_string(fixture_mode))
+      |> Map.put("exagent.run_step", state.run_step)
+
+    {kind, span_attrs} =
+      if fallback? or fixture_mode == :replay do
+        {:model_request, attrs}
+      else
+        {:model,
+         attrs
+         |> Map.merge(Observability.model_attributes(state.observability, state.model))
+         |> Map.put("exagent.attempt.dispatched", false)
+         |> Map.put("gen_ai.request.stream", if(state.stream_text, do: true))}
+      end
+
+    operation = Observability.start(state.observability, kind, span_attrs, state.trace_context)
+
+    trace =
+      cond do
+        is_nil(operation) -> nil
+        fallback? -> {Observability.context(operation), attrs}
+        kind == :model -> operation
+        true -> nil
+      end
+
+    {kind, operation, trace}
   end
 
   # [:exagent, :model, :request, *]: one start and one stop or exception per

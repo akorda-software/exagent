@@ -182,21 +182,10 @@ defmodule ExAgent.Run.Result do
   end
 
   defp retention_metrics(result, state) do
-    data =
-      Map.take(result, [
-        :output,
-        :messages,
-        :new_messages,
-        :pending_response,
-        :usage,
-        :continuation_checkpoint
-      ])
-
     measurements = %{
       version: 1,
       measurement: :erlang_external_term,
-      data_bytes:
-        Retention.bytes(if(result.plan, do: Map.put(data, :plan, result.plan), else: data)),
+      data_bytes: data_bytes(result),
       history_bytes: Retention.history_bytes(result.messages),
       max_history_bytes: Handoff.history_limit(state),
       max_payload_bytes: state.max_payload_bytes,
@@ -220,5 +209,24 @@ defmodule ExAgent.Run.Result do
       end
 
     result |> Map.delete(:continuation_retention) |> Map.put(:retention, measurements)
+  end
+
+  def with_pending_response(result, response) do
+    result = %{result | pending_response: response}
+    put_in(result.retention.data_bytes, data_bytes(result))
+  end
+
+  defp data_bytes(result) do
+    data =
+      Map.take(result, [
+        :output,
+        :messages,
+        :new_messages,
+        :pending_response,
+        :usage,
+        :continuation_checkpoint
+      ])
+
+    Retention.bytes(if(result.plan, do: Map.put(data, :plan, result.plan), else: data))
   end
 end

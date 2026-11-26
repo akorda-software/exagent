@@ -350,7 +350,13 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   de una entrega por demanda; el worker (que arranca bloqueado) y cada tarea de
   tool entregan un elemento y esperan a la siguiente demanda tras su entrega, y el
   progreso espera un ACK correlado, así que el puente retiene a lo sumo una entrega
-  por emisor. No acota los buffers HTTP propios de un adaptador. Cada enumeración es
+  por emisor. Sin callback de progreso del host, el guardián recibe el delta
+  admitido y conserva el acumulado por fase en iodata. Puede reutilizar la
+  base del checkpoint mientras coincida la contabilidad. Proyecta Plan y
+  evidencia del writer cuando están activos. Si el worker se pierde,
+  materializa el parcial del último checkpoint. El callback del host recibe
+  prefijos completos en binarios. No acota los buffers HTTP propios de un
+  adaptador. Cada enumeración es
   un run nuevo; continuar/parar una continuación suspendida desde otro proceso →
   `ArgumentError`. El terminal se entrega tras cerrar worker y guardián.
 - Outcomes de tool (`ToolReturn.status`): `:succeeded`, `:validation_error`
@@ -1514,6 +1520,10 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     Los subtotales llevan cobertura parcial. Un intento sin evidencia omite
     las dimensiones de uso. El replay queda en la petición lógica.
     El TestModel y la grabación tienen procedencia explícita.
+    El intento prepara su mapa de metadata antes de admitir el despacho.
+    El span de una hoja de Fallback es propio del intento. Una petición
+    directa instrumenta el despacho en su span y cierra el span al completar
+    la petición lógica. Los atributos de traza se preparan al configurar OTel.
     Las series fijas de intento usan sus propios eventos con etiquetas cerradas.
 
   - Run y petición lógica incluyen el `:namespace` del host, hasta 512 bytes
@@ -3032,6 +3042,29 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-26 — Asignaciones de Telemetry y prefijos de stream (LOAD-w25, 2, 3 y 6)
+
+- **Problema.** Los intentos de modelo añadían asignaciones antes del
+  despacho. El progreso por demanda ensamblaba y enviaba todo el prefijo
+  en cada fragmento.
+- **Decisión.** Preparar la metadata del intento directamente y proyectar
+  los atributos de traza cuando se configuran. Acusar deltas y uso en el
+  guardián. Reutilizar la base si la contabilidad coincide y el progreso
+  es independiente de Plan y del writer C7. Formar los binarios del
+  parcial al reconstruir un fallo. En el callback público, extender el
+  binario de la fase que cambió.
+- **Alternativas.** Omitir eventos sin receptores activos haría depender
+  la observación del momento de suscripción. Enviar la lista completa de
+  fragmentos seguiría copiando el prefijo entre procesos.
+- **Impacto.** El intento se correlaciona con el span GenAI v0.1.0 y el
+  stop publica la cobertura de uso común. El ACK precede a la entrega.
+  Las vistas públicas reciben binarios completos por fase y el parcial del
+  guardián proyecta la cobertura mediante `UsageCoverage.incomplete/1`.
+- **Evidencia.** En el censo de 1.000 chats, el worker mediano pasó de
+  68,2 a 21,9 kB en dos muestras y a 55,4 kB en la tercera. Con 4.096 deltas
+  por fases, la mediana por demanda pasó de 359 a 51 ms.
+  [Mediciones](../guides/observability.md#model-attempt-and-stream-load)
 
 ### 2026-11-26 — Latidos C7 con PostgreSQL bajo carga (ola 25, carga 4)
 

@@ -136,6 +136,9 @@ defmodule ExAgent.Run.Lifecycle do
         %Observability.Operation{} = operation ->
           Observability.within(operation, fn -> run_observed(state, opts, operation) end)
 
+        _ when is_nil(config) ->
+          run_observed(state, opts, nil)
+
         _ ->
           Observability.around(
             config,
@@ -155,13 +158,16 @@ defmodule ExAgent.Run.Lifecycle do
   defp run_observed(state, opts, operation) do
     agent = state.agent
     state = %{state | trace_context: Observability.context(operation)}
-    Observability.attributes(operation, Observability.agent_attributes(agent.name))
 
-    Observability.content(
-      operation,
-      :input_messages,
-      Observability.prompt_messages(opts[:job_notice] || state.prompt)
-    )
+    if operation do
+      Observability.attributes(operation, Observability.agent_attributes(agent.name))
+
+      Observability.content(
+        operation,
+        :input_messages,
+        Observability.prompt_messages(opts[:job_notice] || state.prompt)
+      )
+    end
 
     run_metadata = %{
       agent: agent.name,

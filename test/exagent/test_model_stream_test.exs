@@ -183,6 +183,93 @@ defmodule ExAgent.TestModelStreamTest do
     assert {result.usage.input_tokens, result.usage.output_tokens} == {2, 3}
   end
 
+  test "the guardian reconstructs the active request's acknowledged phases after worker loss" do
+    narration = %Response{
+      parts: [%Part.Text{content: "earlier", phase: :commentary}],
+      finish_reason: :stop,
+      usage: known(2, 1)
+    }
+
+    first = Test.stream([commentary_delta: "earlier"], {:finish, narration})
+
+    second =
+      Test.stream(
+        [
+          usage: known(3, nil),
+          text_delta: "un",
+          commentary_delta: "second ",
+          thinking_delta: "plan",
+          commentary_delta: "request",
+          text_delta: "finished",
+          usage: known(4, 0),
+          await: fn -> Process.exit(self(), :kill) end
+        ],
+        finish("unreached")
+      )
+
+    assert {:error, %RunError{reason: {:worker_exit, :killed}, partial: partial}} =
+             %Test{script: [first, second]} |> run() |> List.last()
+
+    assert partial.request_count == 2
+    assert partial.usage_status == :partial and partial.cost_status == :unknown
+    assert %Usage{input_tokens: 6, output_tokens: 1} = partial.usage
+    narration_parts = narration.parts
+    assert Enum.any?(partial.new_messages, &match?(%Response{parts: ^narration_parts}, &1))
+
+    assert %Response{
+             parts: [
+               %Part.Text{content: "second request", phase: :commentary},
+               %Part.Text{content: "unfinished", phase: nil},
+               %Part.Thinking{content: "plan"}
+             ],
+             usage: %Usage{input_tokens: 4, output_tokens: 0}
+           } = partial.pending_response
+  end
+
+  test "public progress snapshots keep complete binary prefixes across later deltas" do
+    owner = self()
+
+    script =
+      Test.stream(
+        [usage: known(4, nil), commentary_delta: "note", text_delta: "pre", text_delta: "fix"],
+        finish("final")
+      )
+
+    assert {:result, %{output: "final"}} =
+             model(script)
+             |> run(
+               on_progress: fn
+                 %{status: :running, pending_response: %Response{parts: parts}} ->
+                   send(owner, {:parts, parts})
+
+                 _ ->
+                   :ok
+               end
+             )
+             |> List.last()
+
+    assert_received {:parts, [%Part.Text{content: ""}]}
+    assert_received {:parts, [%Part.Text{content: "note", phase: :commentary}]}
+    assert_received {:parts, [%Part.Text{content: "note"}, %Part.Text{content: "pre"}]}
+    assert_received {:parts, [%Part.Text{content: "note"}, %Part.Text{content: "prefix"}]}
+    refute_received {:parts, _}
+  end
+
+  test "acknowledged text after worker loss still has unknown usage when nothing was measured" do
+    script =
+      Test.stream(
+        [text_delta: "visible", await: fn -> Process.exit(self(), :kill) end],
+        finish("unreached")
+      )
+
+    assert {:error, %RunError{reason: {:worker_exit, :killed}, partial: partial}} =
+             script |> model() |> run() |> List.last()
+
+    assert Response.text(partial.pending_response) == "visible"
+    assert partial.usage_status == :unknown and partial.cost_status == :unknown
+    assert %Usage{input_tokens: nil, output_tokens: nil} = partial.usage
+  end
+
   test "fragmented output tools expose completed fields before a failed finish" do
     schema = %{type: "object", properties: %{n: %{type: "integer"}, label: %{type: "string"}}}
     truncated = Message.new_response([], finish_reason: :length)

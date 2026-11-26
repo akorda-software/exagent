@@ -107,6 +107,45 @@ were flat across these sizes; applications processing the whole history each
 turn can still do quadratic work. Use `:max_steps` and `:max_history_bytes`
 when sizing workloads.
 
+### Model attempt and stream load
+
+The wave 25 comparison used the same offline TestModel probes on
+`25bd7f3` and on the updated code, with Elixir 1.20.0, OTP 29 and four
+schedulers. Server ranges cover three interleaved trials per build. Stream
+times are medians of nine trials per build.
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| 1,000 chats with empty history, VM increase at the model barrier | 121.4–122.4 MB | 75.9–106.4 MB |
+| Same barrier in a process census, VM increase | 124.7–125.5 MB | 78.5–108.3 MB |
+| Median model worker in each census, before forced GC | 68.2 kB | 21.9–55.4 kB |
+| 4,096 deltas by demand, answer only / two phases | 357.0 / 358.6 ms | 51.1 / 51.1 ms |
+| 4,096 phased deltas, direct with events / with a progress callback | 33.2 / 89.2 ms | 35.5 / 42.1 ms |
+| 5,000 deltas across two requests, elapsed | 503.2 ms | 67.4 ms |
+| 5,000 deltas across two requests, sampled peak VM increase | 5.45–5.47 MB | 4.10–4.12 MB |
+
+The median worker measured 21.9 kB after forced GC in all three censuses on
+each build. Each delta was 32 B. The two-request case delivered 2,500
+commentary and 2,500 answer deltas. A single request stopped after admitting
+4,096. Readers paused at delta 2,048 had zero waiting messages in both
+builds.
+
+The worker sends fewer bytes to the guardian when it reuses the progress
+base. In this fixture that base includes a live TestModel with its script.
+A host callback receiving full snapshots can still incur prefix copying if
+it sends the binaries to another process. An `:eprof` sample at 1,024
+deltas recorded 1,537 iodata conversions before the change. The profiler
+reported no conversion above its 500 µs display threshold afterward.
+
+With two retryable failures and one successful leaf per Fallback request,
+the load probe verified 30,000 start/stop pairs for 10,000 logical requests.
+With zero, one or four counters and with a stalled receiver, request p95
+was 6.18–6.24 ms before and 6.19–6.27 ms after. The separate dispatch
+microbenchmark measured about 62–63 ns per additional counter callback
+before and 49–55 ns afterward. The stalled receiver held 60,000 messages
+in both builds. Its process used 46.4 MB before and 42.8 MB after. The
+corresponding VM increases were 53.5 and 49.9 MB.
+
 ### Online evaluation under load
 
 The offline wave 18 probe used TestModel on the same host with four BEAM
@@ -368,6 +407,38 @@ for a known portion. An attempt carries estimates supplied by its adapter.
 The logical request can use a host estimator. The dispatching process
 emits the attempt events.
 A worker killed before cleanup can leave a dispatch without a stop.
+
+Size handlers by physical dispatches. Three dispatched leaves per logical
+request deliver six attempt events. Two fixed counters use constant storage
+as traffic grows. Read them from the reporting process at its own cadence.
+
+```elixir
+defmodule MyApp.AttemptCounts do
+  @start [:exagent, :model, :attempt, :start]
+  @stop [:exagent, :model, :attempt, :stop]
+
+  def attach(id) do
+    counts = :atomics.new(2, signed: false)
+    :ok = :telemetry.attach_many(id, [@start, @stop], &__MODULE__.count/4, counts)
+    counts
+  end
+
+  def count(@start, _, _, counts), do: :atomics.add(counts, 1, 1)
+  def count(@stop, _, _, counts), do: :atomics.add(counts, 2, 1)
+
+  def read(counts), do: %{starts: :atomics.get(counts, 1), stops: :atomics.get(counts, 2)}
+end
+
+id = make_ref()
+counts = MyApp.AttemptCounts.attach(id)
+
+try do
+  {:ok, _} = ExAgent.run(ExAgent.new(model: "test"), "Count this dispatch")
+  %{starts: 1, stops: 1} = MyApp.AttemptCounts.read(counts)
+after
+  :ok = :telemetry.detach(id)
+end
+```
 
 ## OpenTelemetry spans
 

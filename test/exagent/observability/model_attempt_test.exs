@@ -137,6 +137,8 @@ defmodule ExAgent.Observability.ModelAttemptTest do
       assert %{provider: "provider-a", model: "model-a"} = a1
       assert %{provider: "provider-a", model: "model-a"} = a2
       assert %{provider: "provider-b", model: "model-b"} = b
+      namespace = if mode == :continuation, do: "model-attempt"
+      assert request.namespace == namespace
 
       contexts =
         for {start, stop} <- [{a1, a1_stop}, {a2, a2_stop}, {b, b_stop}] do
@@ -148,6 +150,7 @@ defmodule ExAgent.Observability.ModelAttemptTest do
                    source: :test,
                    stream: ^stream?,
                    fixture: nil,
+                   namespace: ^namespace,
                    telemetry_span_context: context
                  } = start
 

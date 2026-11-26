@@ -745,6 +745,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Stateful runtime, events and workflows
 
+- Model attempts prepare their Telemetry metadata directly. Demand streams
+  checkpoint accepted fragments and assemble the binary response if the
+  guardian has to report a worker exit. Progress callbacks receive complete
+  binary prefixes.
+  [Load measurements](guides/observability.md#model-attempt-and-stream-load)
+
 - **Durable tool batches and confirmed cancellation.** Composition and Flow
   use the bound for escaped canonical JSON in the journal reservation. A
   rejected batch reports required bytes and the configured checkpoint cap.

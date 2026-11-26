@@ -1,7 +1,7 @@
 defmodule ExAgent.RunStream do
   @moduledoc false
 
-  alias ExAgent.Run.{Capabilities, Config, Lifecycle}
+  alias ExAgent.Run.{Capabilities, Config, Lifecycle, Result, StreamPartial}
   alias ExAgent.UsageCoverage
 
   # Lazy bridge behind ExAgent.run_stream/3. The guardian is a broker with one
@@ -127,16 +127,24 @@ defmodule ExAgent.RunStream do
       end
     end
 
-    on_progress = fn partial ->
-      checkpoint.(partial)
-      unless cancelled?(ref), do: safe_call(progress_sink, partial)
-    end
+    {on_progress, on_stream_progress} =
+      if progress_sink do
+        on_progress = fn partial ->
+          checkpoint.(partial)
+          unless cancelled?(ref), do: safe_call(progress_sink, partial)
+        end
+
+        {on_progress, nil}
+      else
+        {checkpoint, fn base, update -> checkpoint.({base, update}) end}
+      end
 
     opts =
       opts
       |> Keyword.put(:stream_text, true)
       |> Keyword.put(:on_event, on_event)
       |> Keyword.put(:on_progress, on_progress)
+      |> Keyword.put(:on_stream_progress, on_stream_progress)
 
     terminal = execute.(opts, checkpoint)
 
@@ -274,7 +282,7 @@ defmodule ExAgent.RunStream do
 
       {^ref, :progress, pid, progress_ref, result} ->
         send(pid, {ref, :progress_ack, progress_ref})
-        guard(%{g | partial: result})
+        guard(%{g | partial: store_progress(g.partial, result)})
 
       {:EXIT, ^worker, _} ->
         guard(g)
@@ -289,9 +297,9 @@ defmodule ExAgent.RunStream do
         cancel(g)
 
       {:DOWN, ^worker_monitor, :process, ^worker, reason} ->
-        if g.partial do
-          accounting = UsageCoverage.incomplete(g.partial.usage)
-          partial = Map.merge(%{g.partial | output: nil, status: :failed}, accounting)
+        if progress = project_progress(g.partial) do
+          accounting = UsageCoverage.incomplete(progress.usage)
+          partial = Map.merge(%{progress | output: nil, status: :failed}, accounting)
 
           error = %ExAgent.RunError{
             reason: ExAgent.Retention.reason({:worker_exit, reason}),
@@ -313,6 +321,28 @@ defmodule ExAgent.RunStream do
         end
     end
   end
+
+  # Keep only the current request's accepted fragments, in checkpoint order.
+  # A full checkpoint replaces the provisional response and its fragments.
+  defp store_progress({base, prefix}, {nil, update}),
+    do: {base, StreamPartial.append(prefix, update, :iodata)}
+
+  defp store_progress(
+         {%{model_request_id: id}, prefix},
+         {%{model_request_id: id} = base, update}
+       ),
+       do: {base, StreamPartial.append(prefix, update, :iodata)}
+
+  defp store_progress(_, {base, update}),
+    do: {base, StreamPartial.append(StreamPartial.new(), update, :iodata)}
+
+  defp store_progress(_, result), do: result
+
+  defp project_progress({base, prefix}) do
+    Result.with_pending_response(base, StreamPartial.response(prefix, base.pending_response))
+  end
+
+  defp project_progress(result), do: result
 
   defp resume_guard(%{terminal: :delivered} = g), do: finished(g)
   defp resume_guard(g), do: guard(g)

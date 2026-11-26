@@ -53,6 +53,7 @@ defmodule ExAgent.Run do
             # default so one-shot callers that don't pass :on_event pay nothing.
             on_event: nil,
             on_progress: nil,
+            on_stream_progress: nil,
             steering: nil,
             run_id: nil,
             namespace: nil,
@@ -151,6 +152,7 @@ defmodule ExAgent.Run do
       guardrails: ExAgent.Run.Capabilities.guardrails!(agent.capabilities),
       on_event: Keyword.get(opts, :on_event),
       on_progress: Keyword.get(opts, :on_progress),
+      on_stream_progress: Keyword.get(opts, :on_stream_progress),
       on_handoff: Keyword.get(opts, :on_handoff),
       run_id: run_id,
       namespace: runtime_namespace(opts),

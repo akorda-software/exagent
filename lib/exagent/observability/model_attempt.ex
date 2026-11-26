@@ -10,32 +10,43 @@ defmodule ExAgent.Observability.ModelAttempt do
   end
 
   def buffered(observation, model, messages, admit, dispatch) do
-    state = open(observation, model, false)
+    {metadata, {_span, owned_span, _capture_response?} = spans} =
+      prepare(observation, model, false)
 
-    OTel.within(state.owned_span, fn ->
-      OTel.messages(state.owned_span, messages)
-
-      {state, result} =
-        case admit.() do
-          :ok ->
-            state = dispatched(state)
-            {state, invoke(state, dispatch)}
-
-          {:error, _} = error ->
-            {state, error}
-        end
-
-      finish(state, result)
-      result
-    end)
+    if owned_span do
+      OTel.within(owned_span, fn ->
+        OTel.messages(owned_span, messages)
+        run_buffered(metadata, spans, model, admit, dispatch)
+      end)
+    else
+      run_buffered(metadata, spans, model, admit, dispatch)
+    end
   end
 
-  defp invoke(state, dispatch) do
-    dispatch.()
-  catch
-    kind, reason ->
-      finish(state, {:error, reason})
-      :erlang.raise(kind, reason, __STACKTRACE__)
+  defp run_buffered(metadata, {span, _, _} = spans, model, admit, dispatch) do
+    case admit.() do
+      :ok ->
+        started_at = dispatch_start(metadata, span)
+        invoke(metadata, started_at, spans, model, dispatch)
+
+      {:error, _} = error ->
+        finish_attempt(metadata, nil, spans, model, nil, error)
+        error
+    end
+  end
+
+  defp invoke(metadata, started_at, spans, model, dispatch) do
+    result =
+      try do
+        dispatch.()
+      catch
+        kind, reason ->
+          finish_attempt(metadata, started_at, spans, model, nil, {:error, reason})
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+
+    finish_attempt(metadata, started_at, spans, model, nil, result)
+    result
   end
 
   def stream(nil, _model, _messages, admit, dispatch) do
@@ -48,18 +59,27 @@ defmodule ExAgent.Observability.ModelAttempt do
   def stream(observation, model, messages, admit, dispatch) do
     Stream.resource(
       fn ->
-        state = open(observation, model, true)
+        {metadata, {span, owned_span, capture_response?}} = prepare(observation, model, true)
 
-        OTel.within(state.owned_span, fn ->
-          OTel.messages(state.owned_span, messages)
+        OTel.within(owned_span, fn ->
+          OTel.messages(owned_span, messages)
 
-          {state, source} =
+          {started_at, source} =
             case admit.() do
-              :ok -> {dispatched(state), dispatch}
-              {:error, _} = error -> {state, fn -> [error] end}
+              :ok -> {dispatch_start(metadata, span), dispatch}
+              {:error, _} = error -> {nil, fn -> [error] end}
             end
 
-          %{state | pull: fn cmd -> Enumerable.reduce(source.(), cmd, &suspend/2) end}
+          %{
+            span: span,
+            owned_span: owned_span,
+            capture_response?: capture_response?,
+            model: model,
+            metadata: metadata,
+            started_at: started_at,
+            pull: fn cmd -> Enumerable.reduce(source.(), cmd, &suspend/2) end,
+            usage: nil
+          }
         end)
       end,
       &next/1,
@@ -67,34 +87,29 @@ defmodule ExAgent.Observability.ModelAttempt do
     )
   end
 
-  defp open(%{trace: trace, metadata: request} = observation, model, stream?) do
+  defp prepare(%{trace: trace, metadata: request} = observation, model, stream?) do
     identity = OTel.model_attributes(model)
 
-    metadata =
-      request
-      |> Map.take([:agent, :run_id, :root_run_id, :model_request_id, :step, :fixture, :namespace])
-      |> Map.update!(:agent, &(OTel.label(&1) || "other"))
-      |> Map.merge(%{
-        model: identity["gen_ai.request.model"] || "other",
-        provider: identity["gen_ai.provider.name"] || "other",
-        operation: "chat",
-        conversation_compacted: if(observation[:compacted?], do: true),
-        source: if(is_struct(model, ExAgent.Models.Test), do: :test, else: :adapter),
-        stream: stream?
-      })
+    metadata = %{
+      agent: OTel.label(request.agent) || "other",
+      run_id: request.run_id,
+      root_run_id: request.root_run_id,
+      model_request_id: request.model_request_id,
+      step: request.step,
+      fixture: request.fixture,
+      namespace: request.namespace,
+      model: Map.get(identity, "gen_ai.request.model", "other"),
+      provider: Map.get(identity, "gen_ai.provider.name", "other"),
+      operation: "chat",
+      conversation_compacted: if(observation[:compacted?], do: true),
+      source: if(is_struct(model, ExAgent.Models.Test), do: :test, else: :adapter),
+      stream: stream?,
+      telemetry_span_context: Run.new_id("span")
+    }
 
     {span, owned_span} = spans(trace, identity, stream?)
-
-    %{
-      span: span,
-      owned_span: owned_span,
-      model: model,
-      metadata: metadata,
-      capture_response?: not Map.get(observation, :stream_guard?, false),
-      started_at: nil,
-      pull: nil,
-      usage: nil
-    }
+    capture_response? = owned_span != nil and not Map.get(observation, :stream_guard?, false)
+    {metadata, {span, owned_span, capture_response?}}
   end
 
   defp spans(nil, _, _), do: {nil, nil}
@@ -111,14 +126,14 @@ defmodule ExAgent.Observability.ModelAttempt do
     {span, span}
   end
 
-  defp dispatched(state) do
-    metadata = Map.put(state.metadata, :telemetry_span_context, Run.new_id("span"))
-
-    OTel.attributes(state.span, %{
-      "exagent.attempt.dispatched" => true,
-      "exagent.attempt.id" => metadata.telemetry_span_context,
-      "gen_ai.conversation.compacted" => metadata.conversation_compacted
-    })
+  defp dispatch_start(metadata, span) do
+    if span do
+      OTel.attributes(span, %{
+        "exagent.attempt.dispatched" => true,
+        "exagent.attempt.id" => metadata.telemetry_span_context,
+        "gen_ai.conversation.compacted" => metadata.conversation_compacted
+      })
+    end
 
     ExAgent.Telemetry.execute(
       [:model, :attempt, :start],
@@ -126,7 +141,7 @@ defmodule ExAgent.Observability.ModelAttempt do
       metadata
     )
 
-    %{state | metadata: metadata, started_at: System.monotonic_time()}
+    System.monotonic_time()
   end
 
   # Attach for each pull and cleanup so suspension leaves the caller's
@@ -181,36 +196,51 @@ defmodule ExAgent.Observability.ModelAttempt do
     # The terminal always closes the model's enumerable. Close it before
     # quota settlement while the stock bridge still owns this client span.
     halt(state.pull)
+
+    finish_attempt(
+      state.metadata,
+      state.started_at,
+      {state.span, state.owned_span, state.capture_response?},
+      state.model,
+      state.usage,
+      result
+    )
+
+    :done
+  end
+
+  defp finish_attempt(
+         metadata,
+         started_at,
+         {span, owned_span, capture_response?},
+         model,
+         previous_usage,
+         result
+       ) do
     response = response(result)
 
     usage =
       case retained_report(response && response.usage) do
-        nil -> state.usage && Usage.partial(state.usage)
-        terminal -> UsageCoverage.merge_reports(state.usage, terminal)
+        nil -> previous_usage && Usage.partial(previous_usage)
+        terminal -> UsageCoverage.merge_reports(previous_usage, terminal)
       end
 
-    emit_stop(state, result, response, usage)
+    emit_stop(metadata, started_at, span, model, result, response, usage)
 
-    OTel.attempt_result(
-      state.owned_span,
-      state.model,
-      response,
-      available_report(usage),
-      state.capture_response?
-    )
-
-    OTel.finish(state.owned_span, trace_result(result))
-    :done
+    if owned_span do
+      OTel.attempt_result(owned_span, model, response, available_report(usage), capture_response?)
+      OTel.finish(owned_span, trace_result(result))
+    end
   end
 
-  defp emit_stop(%{started_at: nil}, _, _, _), do: :ok
+  defp emit_stop(_, nil, _, _, _, _, _), do: :ok
 
-  defp emit_stop(state, result, response, usage) do
+  defp emit_stop(metadata, started_at, span, model, result, response, usage) do
     tokens = Usage.known_measurements(usage)
-    duration = System.monotonic_time() - state.started_at
+    duration = System.monotonic_time() - started_at
 
     metadata =
-      state.metadata
+      metadata
       |> Map.merge(UsageCoverage.telemetry(UsageCoverage.project(usage)))
       |> Map.merge(%{
         outcome: outcome(result),
@@ -224,7 +254,7 @@ defmodule ExAgent.Observability.ModelAttempt do
       metadata
     )
 
-    OTel.attempt_metrics(state.span, metadata, duration, state.model, usage, trace_result(result))
+    OTel.attempt_metrics(span, metadata, duration, model, usage, trace_result(result))
   end
 
   defp retained_report(report) do
