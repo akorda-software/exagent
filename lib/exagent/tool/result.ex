@@ -12,6 +12,7 @@ defmodule ExAgent.Tool.Result do
           | {:retry, String.t()}
           | {:error, term()}
           | {:unknown, term()}
+          | {:unknown, term(), Usage.t()}
           | {:defer, map(), String.t()}
           | {:invalid, :unsupported_return}
           | {:invalid, :unsupported_return, Usage.t()}
@@ -45,6 +46,7 @@ defmodule ExAgent.Tool.Result do
   end
 
   def normalize({:unknown, reason}), do: {:unknown, reason}
+  def normalize({:unknown, reason, %Usage{} = usage}), do: {:unknown, reason, usage}
   def normalize({:defer, meta}), do: defer(meta, :external)
 
   def normalize({:defer, meta, [kind: kind]}) when kind in @defer_kinds,

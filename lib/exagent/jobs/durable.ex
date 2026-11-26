@@ -876,7 +876,7 @@ if Code.ensure_loaded?(Oban) do
                  ])
              ),
            true <- ExAgent.Run.Config.leaf_options?(opts),
-           :ok <- ExAgent.Continuation.Delegation.check_agent_overflow(agent, :agent),
+           :ok <- ExAgent.Continuation.Delegation.check_agent(agent, :agent),
            {:ok, config} <-
              Writer.config(
                Map.merge(binding, %{

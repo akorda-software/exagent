@@ -28,6 +28,20 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   lists the non-interactive flag and install switches.
   [Migration](guides/migration.md#apply-the-wave-26-adoption-fixes)
 
+- C7 rejects static delegates with unsupported guards at admission. A
+  delegate returned by a builder records its guard refusal before dispatch.
+  Model retries at an exhausted request limit return the limit diagnostic
+  and leave the original effect available for reconciliation. A known kill
+  of a heap-capped write can release the claim as uncertain after workers drain.
+- Signed reasoning survives JSON and Server restoration of structured tool
+  results. Summary reports when a protected prefix prevents compaction.
+  Classifier tools count toward live request limits and preserve incomplete
+  usage after a lost result, including after C7 reconciliation.
+- Doctor warns about deprecated models without a retirement date and invalid
+  catalogue dates. The ReqLLM main canary is executable. The Broadway recipe
+  treats missing Jobs migrations as admission configuration failures.
+  [Migration](guides/migration.md#apply-the-wave-26-qa-fixes)
+
 - Resuming a reconciled model response applies buffered stream checks and
   the final output guard. A veto closes the run with the provider outcome
   and usage preserved. PostgreSQL and ETS report `:stale_owner` for a

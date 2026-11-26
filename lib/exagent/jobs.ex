@@ -1326,6 +1326,8 @@ defmodule ExAgent.Jobs do
      bounded("The effect may have happened. Verify it before retrying. " <> error_text(reason))}
   end
 
+  defp normalize({:unknown, reason, _usage}), do: normalize({:unknown, reason})
+
   defp normalize({:error, reason}) do
     if ExAgent.RunError.unconfirmed_effect?(reason),
       do: normalize({:unknown, reason}),

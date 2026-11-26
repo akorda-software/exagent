@@ -1,6 +1,7 @@
 defmodule ExAgent.ContinuationRetryTransportTest do
   use ExUnit.Case, async: false
   alias ExAgent.{Message, Model, ModelSettings, ModelRequestParameters}
+  alias ExAgent.Continuation.RequestData
   alias ExAgent.Models.ReqLLM, as: Adapter
 
   @specification %{
@@ -81,6 +82,48 @@ defmodule ExAgent.ContinuationRetryTransportTest do
              })
 
     refute_receive :unexpected_transport
+  end
+
+  test "a prefix-bound retry with object results requires evidence of their wire ordering" do
+    model =
+      Adapter.new(
+        model: "anthropic:claude-haiku-5-5",
+        api_key: "synthetic",
+        reasoning_mode: :enabled
+      )
+
+    messages = [
+      Message.new_request([
+        %Message.Part.ToolReturn{
+          tool_name: "effect",
+          tool_call_id: "call",
+          status: :succeeded,
+          content: %{ratio: 1.0, items: [%{id: 1}], note: "é"}
+        }
+      ])
+    ]
+
+    frame = %{"selected_tools" => %{}, "model_data" => %{}}
+    config = %{model_ref: %{"id" => "prefix", "version" => "1"}}
+
+    state = %ExAgent.Run{
+      model: model,
+      settings: %ModelSettings{},
+      params: %ModelRequestParameters{},
+      messages: messages,
+      prepared_tools: %{},
+      continuation_frame: frame
+    }
+
+    assert {:ok, %{"tool_result_order" => "lexical"} = captured} =
+             RequestData.capture(state, frame, config)
+
+    assert {:ok, %{request_messages: restored}} = RequestData.restore(state, captured)
+    assert [%Message.Request{parts: [%Message.Part.ToolReturn{content: value}]}] = restored
+    assert value === %{"ratio" => 1.0, "items" => [%{"id" => 1}], "note" => "é"}
+
+    assert {:error, :retry_model_request_changed} =
+             RequestData.restore(state, Map.delete(captured, "tool_result_order"))
   end
 
   defp peer(stream?, owner) do

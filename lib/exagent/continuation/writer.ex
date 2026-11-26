@@ -361,7 +361,10 @@ defmodule ExAgent.Continuation.Writer do
   def stop(nil), do: :ok
 
   def stop(pid) do
-    if Process.alive?(pid), do: GenServer.stop(pid)
+    if Process.alive?(pid) do
+      call(pid, :release_interrupted_tool)
+      GenServer.stop(pid)
+    end
   catch
     :exit, _ -> :ok
   end
@@ -469,6 +472,9 @@ defmodule ExAgent.Continuation.Writer do
 
   def fail_turn(_, _), do: :ok
   def failed(pid), do: call(pid, :failed)
+
+  def interrupted_tool(pid, run, call_id),
+    do: call(pid, {:interrupted_tool, run.run_id, run.model_request_id, call_id})
 
   # Only call from a request gate that refused before begin_effect.
   def reject_request(%{continuation: pid} = run, reason)
@@ -729,6 +735,7 @@ defmodule ExAgent.Continuation.Writer do
        nodes: %{},
        delegate_definitions: [],
        workers: %{},
+       interrupted_tool: nil,
        drain_waiters: [],
        step_ticket: nil,
        flow_tickets: %{},
@@ -963,6 +970,41 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   def handle_call(:confirmed_record, _, s), do: {:reply, s.record, s}
+
+  def handle_call({:interrupted_tool, run, request, call_id}, _, s) do
+    execution = s.record["execution"]
+    effect_id = Retry.active_id(execution, ToolEvidence.effect_id(run, request, call_id))
+
+    case execution["effects"][effect_id] do
+      %{"state" => "running", "intent" => %{"kind" => "tool", "payload" => payload}} ->
+        if payload["phase"] == "dispatch" and ToolEvidence.effect_class(payload) == :write,
+          do: {:reply, :ok, %{s | interrupted_tool: effect_id}},
+          else: {:reply, :ok, s}
+
+      _ ->
+        {:reply, :ok, s}
+    end
+  end
+
+  def handle_call(
+        :release_interrupted_tool,
+        {owner, _},
+        %{owner: owner, interrupted_tool: id, checkpoint: %{pending: nil}} = s
+      )
+      when is_binary(id) do
+    # A structural owner can share the writer with sibling branches. Keep
+    # their ability to acknowledge in-flight effects until the owner closes.
+    if Enum.all?(s.workers, fn {_, worker} -> worker.down end) and
+         s.record["execution"]["state"] == "claimed" and
+         s.record["execution"]["effects"][id]["state"] == "running" do
+      {reply, next} = write(s, "tool_interrupted", worker(s, %{"effect_id" => id}))
+      {:reply, ok(reply), next}
+    else
+      {:reply, :ok, s}
+    end
+  end
+
+  def handle_call(:release_interrupted_tool, _, s), do: {:reply, :ok, s}
 
   def handle_call(:pending, _, s) do
     token =
@@ -1702,6 +1744,15 @@ defmodule ExAgent.Continuation.Writer do
 
       {:error, reason} ->
         {:reply, {:error, reason}, s}
+    end
+  end
+
+  # An argument-dependent delegate can be refused after building its
+  # definition but before it has a child node or a dispatch intent.
+  def handle_call({:tool_outcome, run, %{status: :not_executed} = part}, _, s) do
+    case settle_tool_part(s, run, part, nil, nil) do
+      {:ok, next} -> {:reply, :ok, next}
+      {:error, reason, next} -> {:reply, {:error, reason}, next}
     end
   end
 

@@ -696,6 +696,9 @@ existing selection journal.
 Use `Classifier.tool(classifier, requires_approval: true)` to call a
 classifier as a durable effect. C7 records the confirmed label and usage
 in the ordinary tool receipt. An ambiguous result blocks for reconciliation.
+An unreported charge stays unknown even after the host confirms the label.
+In live runs, both classifier tools and guards consume a request slot for
+each admitted inference. Their usage contributes to the execution scope.
 [Live classifier guardrails](tools-and-output.md#check-a-value-with-a-classifier)
 
 ## Read assistant narration
@@ -1897,10 +1900,19 @@ wrap-up has a chance to run. The closing step still needs to pass admission
 and output validation. Transport retries, fallback and context-overflow
 recovery follow the run's configured policies within the closing step.
 
+Parent and child requests consume the same ancestor limit. For a single
+delegation chain, give the child one slot to close and one slot for each
+ancestor that still needs to answer. Use `WrapUp.new(remaining_requests: 2)`
+on the child and the default on its parent. Use a margin of three for a
+grandchild. With concurrent delegates, budget for all outstanding branches.
+
 The `[:exagent, :usage_limits, :wrap_up]` event counts selections and includes
 `:run_id` and `:reason`. Standalone continuations record the outgoing
 projection in the model intent. A durable Composition or Flow rejects the
 closing projection before dispatch.
+When a closing request consumes the last slot in a C7 run, use
+`Continuation.reconcile_model/5` with a confirmed provider result.
+`Continuation.retry_effect/4` requires another request slot.
 
 ## Finish at the step limit
 

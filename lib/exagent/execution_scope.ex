@@ -6,6 +6,7 @@ defmodule ExAgent.ExecutionScope do
   alias ExAgent.{CostGuard, Fixture, Model, Permissions, UsageCoverage, UsageLimits, Retention}
   alias ExAgent.Continuation.Lease
   alias ExAgent.Message.Usage
+  alias ExAgent.Tool.Identity
 
   @empty_usage Usage.sum([])
   @empty_accounting UsageCoverage.project(@empty_usage)
@@ -167,6 +168,9 @@ defmodule ExAgent.ExecutionScope do
   @doc false
   def check_reserved_request(scope, id),
     do: call(scope.pid, {:check_reserved_request, scope.token, id})
+
+  @doc false
+  def tool_request_id(ref) when is_binary(ref), do: "model-" <> ref
 
   @doc false
   def admit_tools(scope, id, count), do: call(scope.pid, {:admit_tools, scope.token, id, count})
@@ -773,7 +777,8 @@ defmodule ExAgent.ExecutionScope do
   def handle_call({:contribute, token, id, usage}, _, state) do
     with %{active: true} = node <- Map.get(state.nodes, token),
          :ok <- executable_node(node),
-         :ok <- validate_usage(usage) do
+         :ok <- validate_usage(usage),
+         false <- accounted_tool_request?(state, node, id) do
       key = {:tool_usage, token, id}
 
       operation = %{
@@ -794,6 +799,7 @@ defmodule ExAgent.ExecutionScope do
 
       {:reply, :ok, state}
     else
+      true -> {:reply, :ok, state}
       {:error, _} = error -> {:reply, error, state}
       _ -> {:reply, {:error, :execution_scope_closed}, state}
     end
@@ -1557,6 +1563,18 @@ defmodule ExAgent.ExecutionScope do
     |> Retention.usage()
     |> elem(0)
   end
+
+  # Built-in inference tools can report their usage on the return as well as
+  # through a scoped model request. Sum the scoped admission only once.
+  defp accounted_tool_request?(state, node, {request, call}) do
+    with ref when is_binary(ref) <- Identity.call_ref(node.run_id, request, call) do
+      match?(%{kind: :model}, state.operations[tool_request_id(ref)])
+    else
+      _ -> false
+    end
+  end
+
+  defp accounted_tool_request?(_, _, _), do: false
 
   defp operation_key(id) when is_binary(id), do: ["model", id]
   defp operation_key({:tool_usage, _, {request, call}}), do: ["tool", request, call]

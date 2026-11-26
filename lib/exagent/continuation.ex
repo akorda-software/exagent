@@ -387,8 +387,9 @@ defmodule ExAgent.Continuation do
   persistence schema. Invalid options raise `ArgumentError`.
 
   A claimed record with an admitted intent or callback whose outcome is
-  unconfirmed reports `:executing`, even after the worker exits and until
-  recovery. A closed run can still show a model intent as `:uncertain`
+  unconfirmed reports `:executing` until the claim releases or recovery takes
+  over. After an observed kill of a heap-capped write, the writer can release
+  a drained claim as `:uncertain`. A closed run can still show a model intent as `:uncertain`
   in `:effects`. The run itself reports `:cancelled` or `:expired`.
   """
   @spec get(Store.scoped(), String.t(), keyword()) :: {:ok, run_details()} | {:error, term()}
@@ -1221,6 +1222,10 @@ defmodule ExAgent.Continuation do
   and codec for the effect's `:leaf` from `get/2`. After authorization, the
   codec and no-IO model preflight check the captured request with the proposed
   key. A rejection preserves the uncertain intent for reconciliation.
+  A retry spends a new request. An exhausted persisted request limit on the
+  run or one of its ancestors returns
+  `{:error, {:usage_limit_exceeded, :requests, request_count}}`, even if
+  WrapUp prepared the lost request.
   The preflight relies on the host's declared `:model_ref` for identity. Give
   each backend and configuration that must be distinguished its own versioned
   reference and resolve it with the trusted definition and codec.

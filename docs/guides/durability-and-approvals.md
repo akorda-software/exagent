@@ -865,6 +865,9 @@ reuse it with the original revision if the reply is lost. Set
 `diagnostics: true` to include the record and receipt.
 It reports `:uncertain` while an effect is unconfirmed, otherwise `:expired`
 past the run's deadline, `:pending` while a deferred call is open, or `:ready`.
+If the runtime observes a kill of a heap-capped write, it can release the
+claim as `:uncertain` after its workers drain. The effect still needs
+reconciliation. Read `:lease_until` to tell whether the writer released the claim.
 When `ExAgent.Continuation.get/2` reports `:uncertain`, inspect the unresolved
 effect in `:effects` (`state: :uncertain`). For a tool intent, match its
 effect ID to an authoritative external receipt. Have an authorized

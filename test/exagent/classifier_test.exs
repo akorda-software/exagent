@@ -182,6 +182,77 @@ defmodule ExAgent.ClassifierTest do
     assert partial.usage.input_tokens == 7
   end
 
+  test "classifier tool calls use the same live request accounting as guards" do
+    classifier =
+      custom(fn
+        "inspect", _ ->
+          choice("allow")
+
+        "refuse", _ ->
+          {:error, struct(Classifier.Error, reason: :refused, usage: reported_usage())}
+      end)
+
+    script = [
+      call("classify", %{"text" => "inspect"}),
+      call("classify", %{"text" => "refuse"}),
+      "done"
+    ]
+
+    model = %Test{script: script, usage: %Usage{input_tokens: 1, output_tokens: 1}}
+    agent = ExAgent.new(model: model, tools: [Classifier.tool(classifier)])
+
+    for runner <- [
+          fn -> ExAgent.run(agent, "start") end,
+          fn ->
+            assert {:result, result} = Enum.at(ExAgent.run_stream(agent, "start"), -1)
+            {:ok, result}
+          end
+        ] do
+      assert {:ok,
+              %{request_count: 5, usage_status: :complete, usage: %{input_tokens: 17}} = result} =
+               runner.()
+
+      assert [7, 7] == Enum.map(tool_returns(result), & &1.usage.input_tokens)
+    end
+  end
+
+  test "a timed out live classifier tool leaves an unknown portion of usage" do
+    owner = self()
+
+    classifier =
+      custom(fn _, _ -> send(owner, :classification_started) && Process.sleep(:infinity) end,
+        timeout: 200
+      )
+
+    model = %Test{
+      script: [call("classify", %{"text" => "inspect"})],
+      usage: %Usage{input_tokens: 1, output_tokens: 1}
+    }
+
+    agent = ExAgent.new(model: model, tools: [Classifier.tool(classifier)])
+
+    assert {:error,
+            %{
+              reason: {:tool_execution_failed, "classify", :result_unconfirmed},
+              partial: %{request_count: 2, usage_status: :partial, usage: %{input_tokens: 1}}
+            }} = ExAgent.run(agent, "start")
+
+    assert_received :classification_started
+  end
+
+  test "a live classifier tool cannot spend more than the shared request limit" do
+    owner = self()
+    classifier = custom(fn _, _ -> send(owner, :classifier_dispatched) && choice("allow") end)
+    model = %Test{script: [call("classify", %{"text" => "inspect"}), "done"]}
+    agent = ExAgent.new(model: model, tools: [Classifier.tool(classifier)])
+
+    assert {:error,
+            %{reason: {:usage_limit_exceeded, :requests, 1}, partial: %{request_count: 1}}} =
+             ExAgent.run(agent, "start", usage_limits: %UsageLimits{request_limit: 1})
+
+    refute_received :classifier_dispatched
+  end
+
   test "a strict input budget rejects a normalized provider guard before IO" do
     {server, url} = serve()
     guard = Classifier.guardrail(stock(url), :input, "entry", allow: ["allow"])
@@ -476,20 +547,40 @@ defmodule ExAgent.ClassifierTest do
     end
   end
 
-  test "C7 leaves a lost classifier outcome uncertain and makes no retry" do
+  test "C7 keeps an unreported classifier charge unknown after label reconciliation" do
     {server, url} = serve()
     :ok = MCPHTTPServer.handler(server, fn _ -> :disconnect end)
     config = continuation()
     script = [call("classify", %{"text" => "inspect"}), "done"]
-    agent = ExAgent.new(model: %Test{script: script}, tools: [Classifier.tool(stock(url))])
+    model = %Test{script: script, usage: %Usage{input_tokens: 1, output_tokens: 1}}
+    agent = ExAgent.new(model: model, tools: [Classifier.tool(stock(url))])
 
-    assert {:error, %{reason: {:tool_execution_failed, "classify", :result_unconfirmed}}} =
-             ExAgent.run(agent, "start", continuation: config)
+    assert {:error,
+            %{
+              reason: {:tool_execution_failed, "classify", :result_unconfirmed},
+              partial: %{usage_status: :partial, usage: %{input_tokens: 1}}
+            }} = ExAgent.run(agent, "start", continuation: config)
 
-    assert {:ok, %{status: :uncertain, effects: effects}} =
+    assert {:ok, %{status: :uncertain, effects: effects, record_id: id, revision: revision}} =
              Continuation.get(config.store, config.id)
 
-    assert [%{kind: :tool, status: :unknown}] = Enum.filter(effects, &(&1.kind == :tool))
+    assert [%{kind: :tool, status: :unknown, effect_id: effect}] =
+             Enum.filter(effects, &(&1.kind == :tool))
+
+    evidence = %{"status" => "succeeded", "data" => %{"label" => "allow", "confidence" => nil}}
+
+    assert {:ok, %{status: :ready, continuation: ready}} =
+             Continuation.reconcile(config.store, config.id, effect, evidence,
+               record_id: id,
+               revision: revision,
+               operation_id: "confirmed-label",
+               actor: :host,
+               authorize: fn :host, :reconcile, _ -> {:ok, "human"} end
+             )
+
+    assert {:ok, %{output: "done", usage_status: :partial, usage: %{input_tokens: 2}}} =
+             ExAgent.resume(agent, ready, continuation: config)
+
     assert length(MCPHTTPServer.journal(server)) == 1
   end
 

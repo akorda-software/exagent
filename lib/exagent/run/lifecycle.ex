@@ -71,7 +71,7 @@ defmodule ExAgent.Run.Lifecycle do
       %{} = config ->
         with :ok <- ExAgent.Tool.CodeMode.check_durable(state.agent, :agent),
              :ok <- GuardrailEvidence.support(state.agent, state.guardrails, config),
-             do: ExAgent.Continuation.Delegation.check_agent_overflow(state.agent, :agent)
+             do: ExAgent.Continuation.Delegation.check_agent(state.agent, :agent)
 
       _ ->
         :ok

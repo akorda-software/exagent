@@ -362,6 +362,16 @@ defmodule ExAgent.Run.ToolBatch do
         {results, confirmed, dispatched, state, down?} =
           await_tool_batch(batch_ref, monitor, calls, state, %{}, MapSet.new(), observe)
 
+        if state.continuation do
+          for {{:exit, :killed}, call} <- results,
+              match?(
+                %Tool{effect: :write, max_heap_bytes: bytes} when is_integer(bytes),
+                ToolExecution.find_tool(state, call.tool_name)
+              ) do
+            Writer.interrupted_tool(state.continuation, state, call.tool_call_id)
+          end
+        end
+
         if state.continuation_version in [10, 11] do
           unless down? do
             receive do

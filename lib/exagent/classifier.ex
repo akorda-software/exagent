@@ -248,7 +248,9 @@ defmodule ExAgent.Classifier do
 
   The write effect covers remote inference and its potential charge. C7
   journals the decision and qualified usage as a tool outcome. An ambiguous
-  result requires reconciliation. The tool never requests a model retry.
+  result requires reconciliation. Live runs account for the classifier as a
+  request in the shared execution scope, as they do for classifier guards.
+  The tool never requests a model retry.
   """
   @spec tool(t(), keyword()) :: Tool.t()
   def tool(%__MODULE__{} = classifier, opts \\ []) do
@@ -274,7 +276,7 @@ defmodule ExAgent.Classifier do
       },
       call:
         JSON.with_string_keys(fn ctx, %{"text" => text} ->
-          tool_outcome(execute(classifier, text, ctx.execution_scope, :tool))
+          tool_outcome(execute(classifier, text, ctx.execution_scope, tool_mode(ctx)))
         end)
     )
   end
@@ -346,6 +348,16 @@ defmodule ExAgent.Classifier do
   defp scope_limiter(_), do: nil
   defp scope_budget(%ExAgent.ExecutionScope{admission: {_, budget}}), do: budget
   defp scope_budget(_), do: nil
+
+  defp tool_mode(%{execution_scope: %ExecutionScope{} = scope, call_ref: ref})
+       when is_binary(ref) do
+    if ExecutionScope.durable?(scope), do: :tool, else: {:live_tool, ref}
+  end
+
+  defp tool_mode(_), do: :tool
+
+  defp admit(classifier, scope, {:live_tool, ref}, _id),
+    do: admit(classifier, scope, :guard, ExecutionScope.tool_request_id(ref))
 
   defp admit(classifier, scope, :guard, id) do
     with :ok <- ExecutionScope.admit_request(scope, id, classifier.identity), do: {:ok, id}
@@ -544,8 +556,8 @@ defmodule ExAgent.Classifier do
   defp tool_outcome({:ok, result}),
     do: {:ok, %{"label" => result.label, "confidence" => result.confidence}, result.usage}
 
-  defp tool_outcome({:error, %Error{reason: :result_unconfirmed}}),
-    do: {:unknown, :result_unconfirmed}
+  defp tool_outcome({:error, %Error{reason: :result_unconfirmed, usage: usage}}),
+    do: {:unknown, :result_unconfirmed, Usage.partial(usage)}
 
   defp tool_outcome({:error, %Error{usage: nil}}),
     do: {:tool_error, "Classification could not be admitted."}

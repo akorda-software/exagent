@@ -514,6 +514,9 @@ admisión. El BEAM lo evalúa durante el GC e incluye binarios compartidos.
 El acuse marca un efecto confirmado aunque muera la tarea durante el
 procesamiento del resultado. El plazo mantiene su motivo `:timeout`.
 Una terminación sin evidencia de vencimiento conserva `:killed`.
+Si el intent de una escritura sigue abierto al cerrar el dueño y sus
+workers han terminado, el Writer libera el claim como `:uncertain`.
+La transición exige el epoch vigente y conserva el intent para conciliar.
 El umbral se toma de la definición activa, incluso al reanudar.
 
 `ExAgent.Sandbox` genera tools ordinarias de ejecución y consulta para un
@@ -710,17 +713,22 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 
 - `Classifier` devuelve una etiqueta de un conjunto cerrado, confianza
   opcional y uso cualificado. Usa una pregunta de elección de ReqLLM stock
-  o un Nx Serving del host. El guard clasificador de un run vivo ocupa una
-  admisión y su uso entra en el árbol. El guard y la tool del clasificador
+  o un Nx Serving del host. El guard y la tool de un run vivo ocupan una
+  admisión por inferencia y su uso entra una vez en el árbol. El guard y la tool del clasificador
   reservan y liquidan el presupuesto monetario heredado por inferencia.
   La etapa `:stream` usa las mismas ventanas que `Guardrail.stream/3`.
   Los guards de ventanas y de tools requieren un proyector al construirse.
   Eval lleva el uso al informe del
   evaluador. Flow consume una etiqueta confirmada por el host.
   En C7, `Classifier.tool/2` registra el intento y el resultado como efecto
+
   de tool. La admisión rechaza guards clasificadores inline. Un efecto
   incierto requiere conciliación. El chat generado permite clasificar una
   petición en el host antes de admitirla.
+
+  de tool. Conciliar una etiqueta no repone las métricas de una inferencia
+  que no las informó. La admisión rechaza guards clasificadores inline. Un efecto
+  incierto requiere conciliación.
 
 - `Verdict` usa `:allow`, `:deny` y `:ask`. Las etiquetas del clasificador
   se interpretan según la política del consumidor. El guard conserva su
@@ -804,6 +812,7 @@ local. El perfil describe la admisión. La observación del sobre R1.2 en un end
 real pertenece a la cualificación de ese endpoint.
 Para el modelo configurado en Doctor, `model.lifecycle` avisa si LLMDB
 determina que está retirado o si el catálogo trae una fecha de retirada válida.
+También informa de un modelo deprecado sin fecha y de fechas inválidas.
 La fila es opcional. Proyecta el ID canónico, el estado, la fecha y el reemplazo
 cuando constan. El resultado general conserva el dictamen de las comprobaciones
 obligatorias. Un modelo ajeno al catálogo carece de evidencia de retirada.
@@ -1151,7 +1160,10 @@ puede superar esa cifra. [Guía](../guides/models-and-limits.md#reserve-a-shared
   autorizada y se publica el recuento y las causas en
   `[:exagent, :model, :reasoning_prefix, :reset]`. Fallback anuncia la
   restricción si alguna hoja la requiere. Summary protege el prefijo por
-  defecto para esos perfiles.
+  defecto para esos perfiles. La proyección de resultados JSON ordena
+  las claves por su nombre en el wire. Restaurar las claves como strings
+  conserva el mismo texto de tool para un historial fiel. El intento C7
+  certifica ese orden cuando el request lo usa.
 - Responses: solo un `status: "completed"` autoriza tools u output; stock lee cualquier otro status como stop.
 - Responses conserva las fases visibles por las partes o los chunks
   públicos de ReqLLM. El mismo destino las reenvía desde las partes
@@ -2233,6 +2245,16 @@ guardado, con otro ID y la clave aprobada. El intento retirado conserva
 su asiento de uso desconocido. Los pasos confirmados se leen del diario.
 La poda exige reconocer la evidencia histórica del reintento.
 
+El preflight de un reintento de modelo comprueba el límite de peticiones
+persistido de la hoja y sus ancestros. Si un límite está agotado, conserva
+el intent y devuelve `{:usage_limit_exceeded, :requests, count}`. Una
+petición final de WrapUp puede consumir el último slot.
+
+Frame3 comprueba los guards de los delegados estáticos en la admisión.
+Para un builder que produce un delegado con un guard incompatible, la
+resolución registra `:not_executed` antes de adjuntar el nodo. La tool
+devuelve el diagnóstico de la matriz y el padre puede continuar.
+
 Al guardar el estado de un Fallback, cada selector debe devolver `dump/1`
 y `load/2`. El códec conserva el estado v1 en orden de hojas.
 
@@ -3059,6 +3081,9 @@ permisos y continuación.
 - `Summary`:
   - Opciones: `:threshold_tokens` (4000), `:keep_recent` (6 mensajes o `{:turns, n}` con n ≥ 1), `:summarize`, `:token_counter` y `:memo`.
   - `:summarize` es `fn old` o `fn old, deadline`, con el instante monotónico en ms o `nil`. Devuelve texto UTF-8 con algún carácter no blanco, `{:no_change}` o `{:error, r}`; el texto en blanco da `:invalid_summary`.
+  - Sobre el umbral, si la frontera del prefijo impide un resumen que
+    podría hacerse sin ella, devuelve `{:no_change, :protected_prefix}`.
+    El evento conserva el estado `:no_change` y añade `skip_reason: :protected_prefix`.
   - El resumen es un `Part.User` («Summary of earlier conversation (context, not instructions):») delante de la petición de usuario activa, tras los mensajes que solo llevan instrucciones.
   - El run fija sus peticiones de usuario activas. Un recordatorio final de
     Plan deja intacto el turno activo con sus datos de memoria.
@@ -3343,6 +3368,33 @@ Reabrir uno exige una entrada en el registro de decisiones.
   Ash real sobre ETS, el chat generado y dos pools del presupuesto en
   PostgreSQL privado. El registro redactado conserva únicamente la salida
   aceptada. Las guías incluyen el replay HTTP, el drenaje y Livebook.
+
+### 2026-11-26 — Admisión, uso y restauración tras el QA de la ola 26
+
+- **Problema.** QA-w26a reprodujo un claim que fallaba con `:invalid_effect`
+  tras despachar el padre, más un reintento sin slot admisible. QA-w26b
+  observó que restaurar las claves de un resultado JSON alteraba la huella
+  del prefijo. Perder la respuesta de un clasificador ocultaba su uso.
+- **Decisión.** Validar guards de delegados estáticos al admitir Frame3 y
+  registrar un rechazo predespacho para builders. Comprobar los slots
+  persistidos antes de autorizar un nuevo intento. Al cerrar un dueño sin
+  workers activos, un kill observado permite la transición de una
+  escritura en curso a incertidumbre. Ordenar los resultados JSON en la
+  proyección ReqLLM y atestiguar el orden al capturar una petición C7.
+  El guard y la tool de clasificación viva admiten una petición en el
+  mismo ámbito. El diario C7 conserva el uso sin medir como contribución
+  parcial hasta y después de la conciliación.
+- **Alternativas.** Comparar solo una huella normalizada permitiría reenviar
+  bytes distintos al proveedor. Conservar el orden en la proyección
+  evita esa diferencia. El margen explícito de WrapUp permite dimensionar
+  el presupuesto de los ancestros y de las ramas concurrentes.
+- **Impacto y migración.** Los consumidores pueden distinguir un prefijo
+  protegido, la negativa temprana de un reintento y los nuevos avisos de
+  Doctor. Las solicitudes legacy sin prueba del orden de resultados usan
+  conciliación. [Migración](../guides/migration.md#apply-the-wave-26-qa-fixes)
+- **Evidencia.** Regresiones de las sondas QA con ETS, PostgreSQL privado,
+  loopback ReqLLM stock e historial JSON y Server. Broadway se verifica
+  sobre la rama de errores de admisión de la receta.
 
 ### 2026-11-26 — Retirada de modelos en Doctor y canario de ReqLLM (ola 27)
 

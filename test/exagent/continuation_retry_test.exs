@@ -3,6 +3,7 @@ defmodule ExAgent.ContinuationRetryTest do
   alias ExAgent.{Continuation, Memory, RequestError, Store, TestRepo, Tool}
   alias ExAgent.Continuation.Record
   alias ExAgent.Message.{Part, Request, Response, Usage}
+  alias ExAgent.UsageLimits
 
   defmodule SelectRequest do
     use ExAgent.Capability
@@ -93,6 +94,44 @@ defmodule ExAgent.ContinuationRetryTest do
       end
 
     %{store: Store.scoped(store, "retry")}
+  end
+
+  for wrap? <- [false, true] do
+    test "model retry at the persisted hard request limit is rejected with wrap-up #{wrap?}",
+         %{store: store} do
+      owner = self()
+      journal = start_supervised!({Agent, fn -> 0 end})
+      config = %{config(store) | lease_ms: 900}
+
+      agent =
+        ExAgent.new(
+          model: %RetryModel{owner: owner, journal: journal},
+          capabilities: if(unquote(wrap?), do: [UsageLimits.WrapUp.new()], else: [])
+        )
+
+      {:ok, runner} =
+        Task.start(fn ->
+          ExAgent.run(agent, "original",
+            continuation: config,
+            usage_limits: %UsageLimits{request_limit: 1}
+          )
+        end)
+
+      assert_receive {:model_attempt, ^runner, 1, nil, _, _}, 2_000
+      kill(runner)
+      record = recover(store)
+
+      assert {:ok, %{status: :uncertain, retryable_effects: [binding]}} =
+               Continuation.get(store, config.id)
+
+      opts = retry_options("at-hard-limit", "dedup") ++ [agent: agent, continuation: config]
+
+      assert {:error, {:usage_limit_exceeded, :requests, 1}} =
+               Continuation.retry_effect(store, config.id, binding, opts)
+
+      assert {:ok, ^record} = Store.load_record(store, :agent, config.id)
+      refute_received {:model_attempt, _, 2, _, _, _}
+    end
   end
 
   for backend <- [:ets, :inline, :segmented] do

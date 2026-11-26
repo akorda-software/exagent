@@ -92,10 +92,16 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
           })
 
         %Part.ToolReturn{} = part ->
-          tool_result(part.tool_call_id, part.tool_name, part.content, part.status != :succeeded)
+          tool_result(
+            part.tool_call_id,
+            part.tool_name,
+            part.content,
+            part.status != :succeeded,
+            target
+          )
 
         %Part.Retry{tool_call_id: id} = part when is_binary(id) ->
-          tool_result(id, part.tool_name, part.content, true)
+          tool_result(id, part.tool_name, part.content, true, target)
 
         %Part.Retry{content: content} ->
           %BackendMessage{role: :user, content: [Content.text(stringify(content))]}
@@ -698,15 +704,55 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
       do: fail!({:unsupported, :modality})
   end
 
-  defp tool_result(id, name, content, error?) do
+  defp tool_result(id, name, content, error?, target) do
+    text =
+      case target do
+        %{reasoning_binding: :prefix} -> ordered_tool_text(content)
+        _ -> stringify(content)
+      end
+
     %BackendMessage{
       role: :tool,
       tool_call_id: id,
       name: name,
-      content: [Content.text(stringify(content))],
+      content: [Content.text(text)],
       metadata: %{is_error: error?}
     }
   end
+
+  defp ordered_tool_text(text) when is_binary(text), do: text
+
+  defp ordered_tool_text(data) do
+    case ExAgent.Continuation.Record.canonical(data) do
+      {:ok, encoded} ->
+        encoded
+
+      _ ->
+        # For custom encoders, use their projected JSON when it can be
+        # restored faithfully in the same numeric domain as plain tool data.
+        case ExAgent.Tool.JSON.result_data(data) do
+          {:ok, value} -> ordered_tool_text(value)
+          _ -> stringify(data)
+        end
+    end
+  end
+
+  def ordered_tool_results?(messages) do
+    Enum.any?(messages, fn
+      %Message.Request{parts: parts} -> Enum.any?(parts, &ordered_tool_part?/1)
+      _ -> false
+    end)
+  end
+
+  defp ordered_tool_part?(%Part.ToolReturn{status: :succeeded, content: %ExAgent.Tool.Content{}}),
+    do: false
+
+  defp ordered_tool_part?(%Part.ToolReturn{content: value}), do: is_map(value) or is_list(value)
+
+  defp ordered_tool_part?(%Part.Retry{tool_call_id: id, content: value}) when is_binary(id),
+    do: is_map(value) or is_list(value)
+
+  defp ordered_tool_part?(_), do: false
 
   defp stringify(text) when is_binary(text), do: text
 

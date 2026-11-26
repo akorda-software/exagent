@@ -217,7 +217,8 @@ defmodule ExAgent.Continuation.Retry do
     # the last confirmed Store time here; the CAS supplies the live time.
     with {:ok, %{record: candidate, replayed: false}} <-
            Transition.apply(record, key, binding["revision"], command, record["updated_at"]),
-         %{} = config <- opts[:continuation] do
+         %{} = config <- opts[:continuation],
+         :ok <- request_headroom(record["execution"]["progress"]["runtime"], binding["node_id"]) do
       ExAgent.Run.Restore.validate_model_retry(
         opts[:agent],
         candidate,
@@ -229,6 +230,21 @@ defmodule ExAgent.Continuation.Retry do
       {:ok, %{replayed: true}} -> :ok
       {:error, _} = error -> error
       _ -> {:error, :invalid_effect_retry}
+    end
+  end
+
+  defp request_headroom(frame, run_id) do
+    scope = frame["scope"]
+    %{request_count: count} = ExAgent.Continuation.ScopeLedger.counts(scope, run_id)
+    node = Frame.node(frame, run_id)
+    usage = node["limits"]["usage"] || frame["authority"][run_id]["usage"]
+    limit = usage["request_limit"]
+    parent = scope["nodes"][run_id]["parent_run_id"]
+
+    cond do
+      is_integer(limit) and count >= limit -> {:error, {:usage_limit_exceeded, :requests, count}}
+      parent -> request_headroom(frame, parent)
+      true -> :ok
     end
   end
 

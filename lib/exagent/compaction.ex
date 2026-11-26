@@ -6,7 +6,7 @@ defmodule ExAgent.Compaction do
   **Stability — Candidate.**
 
   A compactor takes the current request projection `[Message.t()]` and returns a
-  compacted list, `{:no_change}` (leave it alone), or an error. The built-in
+  compacted list, `{:no_change}`, `{:no_change, :protected_prefix}`, or an error. The built-in
   `ExAgent.Compaction.Summary` replaces older messages with an LLM-generated
   summary while keeping the most recent ones verbatim.
 
@@ -44,7 +44,9 @@ defmodule ExAgent.Compaction do
   native units) and metadata `%{run_id, step, compactor, reason, status, error}`, where
   `reason` is `:before_model_request` or `:context_overflow`,
   `status` is `:compacted`, `:no_change` or `:error` and `error` is a projected
-  class such as `%{type: "invalid_summary"}` (`nil` otherwise). The metadata
+  class such as `%{type: "invalid_summary"}` (`nil` otherwise). Summary adds
+  `skip_reason: :protected_prefix` when the prefix is the reason it kept the
+  original projection. The metadata
   never contains messages or summaries. Stream cancellation is propagated.
   """
 
@@ -60,7 +62,10 @@ defmodule ExAgent.Compaction do
         }
 
   @callback compact(messages(), opts(), context()) ::
-              {:ok, messages()} | {:no_change} | {:error, term()}
+              {:ok, messages()}
+              | {:no_change}
+              | {:no_change, :protected_prefix}
+              | {:error, term()}
 
   @doc "Optional: check the options at construction. Return `:ok` or `{:error, reason}`, or raise `ArgumentError`."
   @callback validate(opts()) :: :ok | {:error, term()}
@@ -299,21 +304,22 @@ defmodule ExAgent.Compaction.Summary do
         {:error, :invalid_compaction_options}
 
       true ->
+        preserve? = Keyword.get_lazy(opts, :preserve_signed_prefix, fn -> prefix_bound?(ctx) end)
+        pin_user_run = Map.get(ctx, :pin_user_run)
+
         with {:ok, {_, old_indices} = window} <-
-               Projection.summary_window(
-                 messages,
-                 keep,
-                 Keyword.get_lazy(opts, :preserve_signed_prefix, fn -> prefix_bound?(ctx) end),
-                 Map.get(ctx, :pin_user_run)
-               ) do
+               Projection.summary_window(messages, keep, preserve?, pin_user_run) do
           estimate = counter.(messages)
 
           cond do
             not is_integer(estimate) or estimate < 0 ->
               {:error, :invalid_token_estimate}
 
-            old_indices == [] or estimate <= threshold ->
+            estimate <= threshold ->
               {:no_change}
+
+            old_indices == [] ->
+              skipped(messages, keep, preserve?, pin_user_run)
 
             is_nil(opts[:memo]) ->
               {old, retained} = split(messages, window)
@@ -341,6 +347,15 @@ defmodule ExAgent.Compaction.Summary do
     :throw, :exagent_stream_cancelled -> throw(:exagent_stream_cancelled)
     kind, reason -> {:error, {:compaction_failed, {kind, reason}}}
   end
+
+  defp skipped(messages, keep, true, pin_user_run) do
+    case Projection.summary_window(messages, keep, false, pin_user_run) do
+      {:ok, {_, [_ | _]}} -> {:no_change, :protected_prefix}
+      _ -> {:no_change}
+    end
+  end
+
+  defp skipped(_, _, false, _), do: {:no_change}
 
   defp prefix_bound?(%{model: %_{} = model}),
     do: match?(%{reasoning_binding: :prefix}, ExAgent.Model.profile(model))
@@ -576,11 +591,19 @@ defmodule ExAgent.Compaction.Capability do
         end
       )
 
-    {status, error, messages, saving} =
+    {status, error, messages, saving, extra} =
       case observed do
-        {:ok, compacted, saving} -> {:compacted, nil, compacted, saving}
-        {:no_change} -> {:no_change, nil, source, 0}
-        {:error, reason} -> {:error, ExAgent.ErrorProjection.diagnostic(reason), source, 0}
+        {:ok, compacted, saving} ->
+          {:compacted, nil, compacted, saving, %{}}
+
+        {:no_change} ->
+          {:no_change, nil, source, 0, %{}}
+
+        {:no_change, :protected_prefix} ->
+          {:no_change, nil, source, 0, %{skip_reason: :protected_prefix}}
+
+        {:error, reason} ->
+          {:error, ExAgent.ErrorProjection.diagnostic(reason), source, 0, %{}}
       end
 
     ExAgent.Telemetry.execute(
@@ -591,7 +614,7 @@ defmodule ExAgent.Compaction.Capability do
         output_messages: length(messages),
         estimated_tokens_saved: saving
       },
-      %{
+      Map.merge(extra, %{
         agent: ctx.agent_name,
         run_id: ctx.run_id,
         step: req.step,
@@ -599,7 +622,7 @@ defmodule ExAgent.Compaction.Capability do
         reason: reason,
         status: status,
         error: error
-      }
+      })
     )
 
     {%{req | messages: messages}, saving}
@@ -662,6 +685,7 @@ defmodule ExAgent.Compaction.Capability do
       if compacted == source, do: {:no_change}, else: {:ok, compacted}
     else
       {:no_change} -> {:no_change}
+      {:no_change, :protected_prefix} = skip -> skip
       {:error, _} = error -> error
       _ -> {:error, :invalid_compaction_result}
     end

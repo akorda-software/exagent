@@ -23,7 +23,7 @@ defmodule ExAgent.Continuation.Transition do
   alias ExAgent.Tool.JSON
   alias ExAgent.Observability.OpenTelemetry
 
-  @operations ~w(create create_cancelled start claim renew_lease release_claim job_refuse_request job_hold_request checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call recover reconcile reconcile_tool reconcile_model retry_effect acknowledge_history finish expire cancel delete pause decide supply_result reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete node_fail frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed handoff commentary_consume)
+  @operations ~w(create create_cancelled start claim renew_lease release_claim job_refuse_request job_hold_request checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call tool_interrupted recover reconcile reconcile_tool reconcile_model retry_effect acknowledge_history finish expire cancel delete pause decide supply_result reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete node_fail frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed handoff commentary_consume)
   @command_fields ~w(record_id operation operation_id actor_id payload)
 
   # The adapter invokes this while holding its write boundary and supplies UTC ms.
@@ -230,8 +230,8 @@ defmodule ExAgent.Continuation.Transition do
       "claim" ->
         reduce(r, "claim", command["payload"], now)
 
-      "recover" ->
-        reduce(r, "recover", command["payload"], now)
+      operation when operation in ~w(recover tool_interrupted) ->
+        reduce(r, operation, command["payload"], now)
 
       "decide" ->
         payload = command["payload"]
@@ -765,6 +765,22 @@ defmodule ExAgent.Continuation.Transition do
     else
       {:error, _} = error -> error
       _ -> {:error, :invalid_finalization}
+    end
+  end
+
+  defp reduce(r, "tool_interrupted", p, now) do
+    execution = r["execution"]
+    effect = execution["effects"][p["effect_id"]]
+
+    with :ok <- worker(r, p, ~w(effect_id), now),
+         %{"state" => "running", "intent" => %{"kind" => "tool", "payload" => payload}} <- effect,
+         true <- payload["phase"] == "dispatch" and ToolEvidence.effect_class(payload) == :write,
+         false <- Retry.retired?(execution, p["effect_id"]) do
+      execution = put_in(execution["progress"], Budget.abandon(execution["progress"]))
+      {:ok, put_execution(r, release(execution, "uncertain"))}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_effect}
     end
   end
 
@@ -2905,6 +2921,9 @@ defmodule ExAgent.Continuation.Transition do
   end
 
   defp budget_not_regressed(_, :delete, _), do: :ok
+
+  defp budget_not_regressed(old, new, "tool_interrupted"),
+    do: budget_not_regressed(old, new, "recover")
 
   defp budget_not_regressed(old, new, op) when op in ~w(step_output node_fail) do
     operation =

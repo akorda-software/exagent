@@ -120,11 +120,15 @@ defmodule ExAgent.Mix.Doctor do
     with {:ok, entry} <- LLMDB.model(provider, id) do
       lifecycle = entry.lifecycle || %{}
       retires_at = retirement_date(lifecycle[:retires_at])
+      invalid_date? = not is_nil(lifecycle[:retires_at]) and is_nil(retires_at)
+      status = LLMDB.Model.effective_status(entry)
 
       state =
         cond do
-          LLMDB.Model.retired?(entry) -> :retired
+          status == "retired" -> :retired
+          invalid_date? -> :invalid_retirement_date
           retires_at -> :retirement_scheduled
+          status == "deprecated" -> :deprecated
           true -> nil
         end
 
@@ -137,14 +141,17 @@ defmodule ExAgent.Mix.Doctor do
           replacement: lifecycle[:replacement]
         }
 
+        details =
+          if invalid_date?, do: Map.put(details, :invalid_retirement_date, true), else: details
+
+        action =
+          if invalid_date?,
+            do: "Correct retires_at in the local catalogue using an ISO 8601 date or date-time.",
+            else:
+              "Review the local catalogue's retirement information and move to a supported model."
+
         [
-          row(
-            "model.lifecycle",
-            :warning,
-            "Review the local catalogue's retirement information and move to a supported model.",
-            details,
-            false
-          )
+          row("model.lifecycle", :warning, action, details, false)
         ]
       else
         []

@@ -88,6 +88,38 @@ modules or hidden functions with a documented public API.
   For Eval CI, give `--baseline`, `--save` and `--output` distinct
   files. Symlinks and hard links to the baseline count as the same file.
 
+### Apply the wave 26 QA fixes
+
+- For unsupported delegate guardrails, handle
+  `{:unsupported, {:guardrail, stage, :agent_continuation_delegate}}`
+  at C7 admission. A builder that returns such a delegate leaves a confirmed
+  `:not_executed` tool result. When a heap-capped write is killed with its
+  intent still open, handle `:uncertain` as soon as the run returns.
+- A C7 model retry needs another request slot at each ancestor. Handle
+  `{:usage_limit_exceeded, :requests, count}` from `retry_effect/4`.
+  A WrapUp request can consume the final slot. Use `reconcile_model/5` with
+  confirmed provider evidence, and size child headroom for parent requests.
+  [Closing requests](models-and-limits.md#close-before-a-run-limit)
+- Prefix-bound ReqLLM models send JSON tool results in lexical key order.
+  Saved histories still load. An older reasoning fingerprint may reset once
+  if it committed a different order. Reconcile outstanding model requests
+  with structured tool results before upgrading across this change. Earlier
+  captures lack wire-order evidence and reject an idempotent retry with
+  `:retry_model_request_changed`.
+- Code calling `Compaction.Summary.compact/3` directly should handle
+  `{:no_change, :protected_prefix}`. The matching telemetry keeps
+  `status: :no_change` and adds `skip_reason: :protected_prefix`.
+- Allow a request slot for each admitted live `Classifier.tool/2` inference.
+  Its usage is in the execution scope's total. In C7, an unreported classifier
+  charge stays unknown after reconciling the label. A tool can now return
+  `{:unknown, reason, usage}` to retain usage evidence for an unconfirmed
+  outcome. Check coverage when displaying measured subtotals.
+  [Classifiers](models-and-limits.md#classify-with-a-decision-model)
+- Treat `:missing_exagent_jobs_table` and `:jobs_migration_required` as
+  configuration failures in Broadway consumers. Apply the migration before
+  redriving deliveries. Accept the new optional warning states in Doctor's
+  JSON v1. [Doctor warnings](#read-model-retirement-warnings)
+
 ### Adopt decision classifiers
 
 Use `Classifier.new/1` with a stock Decisions or Nx Serving adapter when
@@ -2301,8 +2333,9 @@ return denies the decision with `{:error, :unauthorized}`.
 Doctor's JSON v1 may add a `model.lifecycle` row with `status: "warning"`
 and `required: false`. If you validate individual rows in CI, allow
 `warning` for this row. Its details identify the model and report
-`state` as `retired` or `retirement_scheduled`. `retires_at` and
-`replacement` are null when the catalogue has no usable value.
+`state` as `retired`, `retirement_scheduled`, `deprecated`, or
+`invalid_retirement_date`. An invalid date sets `invalid_retirement_date`
+to true and leaves `retires_at` null. `replacement` is null when unavailable.
 [Doctor](troubleshooting.md#inspect-an-installation)
 
 ### Models: one-line form, profiles and reasoning

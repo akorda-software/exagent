@@ -529,7 +529,14 @@ defmodule MyApp.Ingest do
       {:ok, ^id} ->
         message
 
-      {:error, reason} when reason in [:conflict, :expired, :invalid_record_key] ->
+      {:error, reason}
+      when reason in [
+             :conflict,
+             :expired,
+             :invalid_record_key,
+             :missing_exagent_jobs_table,
+             :jobs_migration_required
+           ] ->
         Message.failed(message, reason)
 
       {:error, {:delivery_unconfirmed, ^id}} ->
@@ -550,7 +557,8 @@ Mint `Durable.new_id/1` once at the source and persist it with the envelope.
 On broker redelivery or a lost reply, submit the same ID, prompt, definition
 and limits. Acknowledge success after `Durable.start/5` confirms the
 transaction. Configure the connector to retry temporary failures with the
-same envelope and dead-letter conflicts, expired IDs and invalid input.
+same envelope. Dead-letter conflicts, expired IDs, invalid input and job
+schema errors. Apply the required migration before redriving schema failures.
 
 Broadway's producer rate is local sizing. Retries, fallback attempts and
 other traffic still compete for the same provider quota. ExAgent's limiter

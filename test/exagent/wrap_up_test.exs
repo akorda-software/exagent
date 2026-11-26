@@ -91,6 +91,54 @@ defmodule ExAgent.UsageLimits.WrapUpTest do
     refute_received :effect
   end
 
+  test "the guide's two-request child margin lets the parent use the last request" do
+    owner = self()
+    lookup = Tool.new(name: "lookup", call: fn _, _ -> "found" end)
+
+    child_request = fn _, params ->
+      send(owner, {:child_tools, Enum.map(params.function_tools, & &1.name)})
+
+      if params.function_tools == [],
+        do: "child final",
+        else:
+          {:tool_calls, [%Part.ToolCall{tool_name: "lookup", tool_call_id: "lookup", args: %{}}]}
+    end
+
+    child =
+      ExAgent.new(
+        model: %Test{script: List.duplicate(child_request, 4)},
+        tools: [lookup],
+        capabilities: [WrapUp.new(remaining_requests: 2)]
+      )
+
+    delegate = ExAgent.Coordination.delegation_tool(child, name: "sub")
+    call = %Part.ToolCall{tool_name: "sub", tool_call_id: "sub", args: %{"prompt" => "go"}}
+
+    closing = fn _, params ->
+      send(owner, {:parent_tools, params.function_tools})
+      "parent final"
+    end
+
+    parent =
+      ExAgent.new(
+        model: %Test{script: [{:tool_calls, [call]}, closing]},
+        tools: [delegate],
+        capabilities: [WrapUp.new()]
+      )
+
+    assert {:ok, %{output: "parent final", request_count: 5} = result} =
+             ExAgent.run(parent, "start", usage_limits: %UsageLimits{request_limit: 5})
+
+    assert WrapUp.reason(result) == :request_limit
+    assert_received {:child_tools, ["lookup"]}
+    assert_received {:child_tools, ["lookup"]}
+    assert_received {:child_tools, []}
+    assert_received {:parent_tools, []}
+
+    guide = File.read!(Path.expand("../../docs/guides/models-and-limits.md", __DIR__))
+    assert guide =~ "WrapUp.new(remaining_requests: 2)"
+  end
+
   test "the closing request follows a certified C7 approval and its projection is journaled" do
     config = continuation()
     agent = tool_agent(self(), requires_approval: true)

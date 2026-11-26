@@ -329,8 +329,8 @@ defmodule ExAgent.Run.ToolExecution do
                   match?({:error, _}, persistence) ->
                     {provisional_return(part, tool, state), false, elem(persistence, 1)}
 
-                  # A deferred call has no result yet: hooks run on the supplied one.
-                  part.status == :deferred ->
+                  # Hooks run once a deferred result arrives or an effect executes.
+                  part.status in [:deferred, :not_executed] ->
                     outcome
 
                   part.payload_omitted || (part.usage && part.usage.payload_omitted) ->
@@ -518,6 +518,9 @@ defmodule ExAgent.Run.ToolExecution do
       {:ok, %{status: :succeeded, output: value}} ->
         successful_outcome(tool, call, value, nil)
 
+      {:error, {:unsupported, {:guardrail, _, :agent_continuation_delegate}} = reason} ->
+        {tool_return(call, :not_executed, reason_msg(reason)), false, nil}
+
       {:error, %ExAgent.RunError{reason: {:tool_execution_failed, _, cause} = reason}}
       when cause in [:missing_tool_stub, :invalid_delegate_stub] ->
         {fatal_return(call, :failed), false, reason}
@@ -668,6 +671,10 @@ defmodule ExAgent.Run.ToolExecution do
 
       {:unknown, reason} ->
         {interrupted_return(call), false, {:tool_execution_failed, tool.name, reason}}
+
+      {:unknown, reason, usage} ->
+        {%{interrupted_return(call) | usage: usage}, false,
+         {:tool_execution_failed, tool.name, reason}}
 
       {:defer, meta, kind} ->
         {tool_return(call, :deferred, %{"kind" => kind, "meta" => meta}), false, nil}

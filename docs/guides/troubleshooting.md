@@ -15,9 +15,10 @@ endpoint can establish that it preserves the envelope.
 An ID absent from the local catalogue gives an `unverified` model profile.
 Doctor skips the stock resolver's unverified-ID fallback, whose warning can
 include the supplied argument.
-For a retired model or a model with a scheduled retirement, the optional
-`model.lifecycle` warning includes the canonical catalogue ID, the retirement
-date and a suggested replacement where available.
+The optional `model.lifecycle` warning covers retired and deprecated models,
+scheduled retirements and invalid retirement dates. It includes the canonical
+catalogue ID and any available date and replacement. With an invalid date,
+Doctor advises correcting `retires_at` in the local catalogue.
 
 The required `json.jason_decimal` check exercises the installed Jason
 decoder. If it reports `missing`, compile Decimal and then run

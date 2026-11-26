@@ -59,13 +59,16 @@ defmodule ExAgent.Tool.CodeModeContinuationTest do
     end
   end
 
-  for backend <- [:ets, :inline, :segmented], runtime <- [ExAgent, Composition, Flow] do
+  for backend <- [:ets, :inline, :segmented],
+      runtime <- [ExAgent, Composition, Flow],
+      effect <- [:read, :write] do
     if backend != :ets, do: @tag(:postgres)
 
-    test "#{inspect(runtime)} on #{backend} preserves a known effect and an unconfirmed intent" do
+    test "#{inspect(runtime)} on #{backend} preserves a known effect and an unconfirmed #{effect}" do
       test = self()
       store = store(unquote(backend))
       runtime = unquote(runtime)
+      effect = unquote(effect)
       config = config(store, runtime)
 
       keep =
@@ -81,7 +84,7 @@ defmodule ExAgent.Tool.CodeModeContinuationTest do
       capped =
         Tool.new(
           name: "capped",
-          effect: :read,
+          effect: effect,
           max_heap_bytes: 1_048_576,
           call: fn _, _ ->
             send(test, {:dispatched, self()})
@@ -103,13 +106,21 @@ defmodule ExAgent.Tool.CodeModeContinuationTest do
       refute_received :kept
       refute_received {:dispatched, _}
 
-      assert {:ok, %{effects: effects}} = Continuation.get(store, config.id)
+      assert {:ok, %{effects: effects} = run} = Continuation.get(store, config.id)
       assert %{status: :succeeded} = Enum.find(effects, &(&1.tool_name == "keep"))
 
-      assert %{effect: :read, state: :running, phase: :intent, status: nil} =
-               Enum.find(effects, &(&1.tool_name == "capped"))
+      capped_effect = Enum.find(effects, &(&1.tool_name == "capped"))
+      assert %{effect: ^effect, phase: :intent, status: nil} = capped_effect
+      assert_interrupted(effect, capped_effect, run)
     end
   end
+
+  defp assert_interrupted(:write, effect, run) do
+    assert effect.state == :uncertain
+    assert %{status: :uncertain, lease_until: nil} = run
+  end
+
+  defp assert_interrupted(:read, effect, _run), do: assert(effect.state == :running)
 
   defp definition(ExAgent, agent), do: agent
 

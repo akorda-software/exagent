@@ -102,6 +102,7 @@ defmodule ExAgent.Tool do
   | `{:retry, message}`, `raise ExAgent.ModelRetry` | `:validation_error` | `message`, as an error | continues while `max_retries` consecutive retries remain |
   | `{:error, reason}` | `:failed` | the fixed notice "The tool failed." | fails with `{:tool_execution_failed, name, reason}` |
   | `{:unknown, reason}`, an unconfirmed `{:error, reason}`, an exception, throw, exit or timeout | `:unknown` | the fixed notice "The tool did not return a confirmed result." | fails; the host reconciles the effect |
+  | `{:unknown, reason, %Usage{}}` | `:unknown` | the same fixed notice | retains the usage report and still requires reconciliation |
   | any other tuple, a bare `:error`, a returned `%ExAgent.ModelRetry{}` (alone or in `{:error, _}`), a non-UTF-8 or non-binary message | `:unknown` | the same fixed notice | fails with `{:invalid_tool_result, name, :unsupported_return}` |
   | a value that is not JSON-portable, with no declared result schema | `:unknown` | the same fixed notice | fails with `{:invalid_tool_result, name, errors}` |
   | `{:defer, meta}`, `{:defer, meta, kind: :external \\| :input}` | `:deferred` | nothing until a result is supplied | pauses with a durable `:continuation`; otherwise `:unknown` and fails with `{:deferral_unsupported, name}` |
@@ -137,6 +138,7 @@ defmodule ExAgent.Tool do
           | {:retry, String.t()}
           | {:error, term()}
           | {:unknown, term()}
+          | {:unknown, term(), ExAgent.Message.Usage.t()}
           | {:defer, map()}
           | {:defer, map(), [kind: :external | :input]}
 

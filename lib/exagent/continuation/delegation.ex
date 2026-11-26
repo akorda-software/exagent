@@ -32,29 +32,35 @@ defmodule ExAgent.Continuation.Delegation do
 
   # Frame3 resolves static durable delegates directly. A builder can be
   # checked only after its parent supplies the call arguments.
-  def check_agent_overflow(%ExAgent{context_overflow: policy}, frame) when not is_nil(policy),
-    do: Capabilities.check(:context_overflow, frame)
+  def check_agent(%ExAgent{} = agent, frame) do
+    overflow =
+      if is_nil(agent.context_overflow),
+        do: :ok,
+        else: Capabilities.check(:context_overflow, frame)
 
-  def check_agent_overflow(%ExAgent{tools: tools}, _frame) do
-    Enum.reduce_while(tools, :ok, fn
-      %{delegation: %__MODULE__{delegate: %ExAgent{} = child}}, :ok ->
-        case check_agent_overflow(child, :agent_delegate) do
-          :ok -> {:cont, :ok}
-          error -> {:halt, error}
-        end
+    guards = if frame == :agent_delegate, do: guardrail_boundary(agent, frame), else: :ok
 
-      _, :ok ->
-        {:cont, :ok}
-    end)
+    with :ok <- overflow,
+         :ok <- guards do
+      Enum.reduce_while(agent.tools, :ok, fn
+        %{delegation: %__MODULE__{delegate: %ExAgent{} = child}}, :ok ->
+          case check_agent(child, :agent_delegate) do
+            :ok -> {:cont, :ok}
+            error -> {:halt, error}
+          end
+
+        _, :ok ->
+          {:cont, :ok}
+      end)
+    end
   end
 
   def resolve(%__MODULE__{} = descriptor, context, args) do
     with {:ok, _} <- descriptor_data(descriptor),
          %ExAgent{} = agent <- agent(descriptor.delegate, context, args),
          :ok <- ExAgent.Run.Handoff.check_durable(agent, :agent_delegate),
-         :ok <- check_agent_overflow(agent, :agent_delegate),
          %ExAgent{} <- ExAgent.Run.Config.leaf_definition!(agent),
-         :ok <- guardrail_boundary(agent, :agent_delegate),
+         :ok <- check_agent(agent, :agent_delegate),
          prompt when is_binary(prompt) <- argument(args, descriptor.prompt_arg) do
       {:ok, agent, prompt, descriptor.options, descriptor.config}
     else

@@ -20,7 +20,12 @@ defmodule ExAgent.UsageLimits.WrapUp do
   closing request in durable Composition or Flow hits the workflow's existing
   request-projection gate. C7 records the closing projection with the model
   intent. Authorized recovery uses that projection, with the usual C7
-  uncertainty rules.
+  uncertainty rules. A retry needs another request slot, including when the
+  lost closing request used the final slot.
+
+  A delegated child shares its ancestor's request limit. In a single
+  delegation chain, set `:remaining_requests` to one plus the number of
+  ancestors that still need a final request.
   """
   use ExAgent.Capability
 

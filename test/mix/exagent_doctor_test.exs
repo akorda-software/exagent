@@ -120,6 +120,24 @@ defmodule ExAgent.DoctorTest do
     assert out =~ "claude-3-5-haiku-20241022"
     assert out =~ ~s("state":"retired")
 
+    for {id, state} <- [
+          {"doctor-invalid-retirement", "invalid_retirement_date"},
+          {"doctor-deprecated", "deprecated"}
+        ] do
+      {json, 0} = mix(["exagent.doctor", "--model", "openai:" <> id, "--json"], consumer)
+      assert %{"status" => "ok", "checks" => checks} = Jason.decode!(json)
+
+      assert %{
+               "status" => "warning",
+               "required" => false,
+               "details" => %{"state" => ^state, "retires_at" => nil}
+             } = Enum.find(checks, &(&1["id"] == "model.lifecycle"))
+
+      {out, 0} = mix(["exagent.doctor", "--model", "openai:" <> id], consumer)
+      assert out =~ "[warning] model.lifecycle"
+      assert out =~ ~s("state":"#{state}")
+    end
+
     {out, status} =
       mix(
         [

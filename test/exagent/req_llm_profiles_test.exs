@@ -892,6 +892,70 @@ defmodule ExAgent.ReqLLMProfilesTest do
   defp prefix_store(:postgres),
     do: ExAgent.Store.scoped({ExAgent.Store.Postgres, ExAgent.TestRepo}, "reasoning-prefix")
 
+  for restore <- [:json, :server] do
+    @tag :reasoning_prefix
+    test "#{restore} restoration keeps the exact signed prefix with nested atom-keyed results" do
+      observe_prefix_resets()
+      profile = :anthropic_messages_v1
+
+      url =
+        serve(profile, :buffered, [
+          signed_turn(profile, "call", calls: [call(~s({"arguments":{}}))]),
+          signed_turn(profile, "answer", text: "measured"),
+          final("continued")
+        ])
+
+      effect = tool(@empty)
+
+      effect = %{
+        effect
+        | call: fn _, _ ->
+            %{:note => "é", :ratio => 1.0, "items" => [%{:z => 1, "a" => 2}]}
+          end
+      }
+
+      agent = ExAgent.new(model: prefix_model(profile, url), tools: [effect])
+
+      case unquote(restore) do
+        :json ->
+          assert {:ok, %{messages: messages}} = run(agent, :buffered)
+          assert {:ok, restored} = messages |> Message.to_json() |> Message.from_json()
+          assert {:ok, %{output: "continued"}} = run(agent, :buffered, message_history: restored)
+
+        :server ->
+          start_supervised!({ExAgent.Store.ETS, name: __MODULE__})
+
+          opts = [
+            agent: agent,
+            agent_id: "prefix-restore",
+            store: {ExAgent.Store.ETS, __MODULE__}
+          ]
+
+          first = start_supervised!({ExAgent.Server, opts}, id: :first)
+          assert {:ok, _} = ExAgent.Server.chat(first, "measure")
+          stop_supervised!(:first)
+          second = start_supervised!({ExAgent.Server, opts}, id: :second)
+          assert {:ok, %{output: "continued"}} = ExAgent.Server.chat(second, "continue")
+      end
+
+      assert [{_, _}, {_, original}, {_, restored}] = requests()
+      assert replayed(original) == ["call"]
+      assert replayed(restored) == ["call", "answer"]
+      refute_received {:prefix_reset, _, _}
+
+      for body <- [original, restored] do
+        assert [%{"content" => content}] =
+                 for(
+                   message <- body["messages"],
+                   %{"type" => "tool_result"} = block <- List.wrap(message["content"]),
+                   do: block
+                 )
+
+        assert content == ~s({"items":[{"a":2,"z":1}],"note":"é","ratio":1.0})
+      end
+    end
+  end
+
   @tag :reasoning_prefix
   test "legacy signed history resets even when the next assistant emits no reasoning" do
     observe_prefix_resets()
@@ -1004,6 +1068,13 @@ defmodule ExAgent.ReqLLMProfilesTest do
   @tag :reasoning_prefix
   test "Summary pins the signed prefix by default and reports forced compaction" do
     observe_prefix_resets()
+    owner = self()
+    event = [:exagent, :compaction, :stop]
+    handler = make_ref()
+
+    :ok = :telemetry.attach(handler, event, &__MODULE__.capture_compaction/4, owner)
+    on_exit(fn -> :telemetry.detach(handler) end)
+
     profile = :anthropic_messages_v1
 
     url =
@@ -1024,7 +1095,13 @@ defmodule ExAgent.ReqLLMProfilesTest do
     origin = old ++ [input("another question")]
     assert {:ok, response, _} = direct(model, origin)
     history = origin ++ [response]
-    owner = self()
+
+    assert {:no_change} =
+             ExAgent.Compaction.Summary.compact(
+               history,
+               [threshold_tokens: 100_000, summarize: fn _ -> flunk("under threshold") end],
+               %{model: model}
+             )
 
     for {options, expected} <- [
           {[], :kept},
@@ -1052,6 +1129,7 @@ defmodule ExAgent.ReqLLMProfilesTest do
         :kept ->
           refute_received {:summarized, _}
           refute_received {:prefix_reset, _, _}
+          assert_received {:compaction, %{status: :no_change, skip_reason: :protected_prefix}}
 
         :rewritten ->
           assert_received {:summarized, n} when n > 0
@@ -1070,6 +1148,8 @@ defmodule ExAgent.ReqLLMProfilesTest do
     assert Jason.encode!(rewritten) =~ "short context"
     assert Jason.encode!(removed) =~ "short context"
   end
+
+  def capture_compaction(_, _, metadata, owner), do: send(owner, {:compaction, metadata})
 
   for {profile, list_key} <- [
         {:anthropic_messages_v1, "messages"},
