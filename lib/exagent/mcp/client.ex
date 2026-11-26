@@ -923,7 +923,11 @@ defmodule ExAgent.MCP.Client do
   def handle_info({:mcp_http, generation, id, worker, result}, %{generation: generation} = state) do
     case state.pending[id] do
       %{worker: ^worker, deadline: deadline, method: method} = request ->
-        result = if HTTP.now() >= deadline, do: http_timeout(request), else: result
+        result =
+          if HTTP.now() >= deadline or result == {:error, :timeout},
+            do: http_timeout(request),
+            else: result
+
         state = http_result(state, id, result)
         if method == :delete, do: {:stop, :normal, state}, else: {:noreply, state}
 

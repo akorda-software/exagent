@@ -215,6 +215,61 @@ defmodule ExAgent.ContinuationStoreTest do
     end
   end
 
+  test "run pages read committed headers while the ETS writer is suspended", %{
+    store: store,
+    owner: owner
+  } do
+    assert {:ok, _} = Store.transition(store, :agent, "conversation", :absent, create())
+    assert {:ok, expected} = Continuation.list_runs(store)
+    assert %{items: [%{id: "conversation", revision: 1}]} = expected
+    assert :ok = :sys.suspend(owner)
+
+    try do
+      assert {:ok, %{revision: 1}} = Continuation.get(store, "conversation")
+      assert {:ok, ^expected} = Continuation.list_runs(store)
+
+      {:ok, physical} = Record.key(key())
+      [flat] = :ets.lookup(__MODULE__, physical)
+      :ets.insert(__MODULE__, {physical, elem(flat, 1)})
+      assert {:error, :run_header_missing} = Continuation.list_runs(store)
+    after
+      :sys.resume(owner)
+    end
+  end
+
+  test "run pages can race concurrent ETS key deletion", %{store: store} do
+    rows =
+      for n <- 1..32 do
+        id = "transient-#{n}"
+        assert {:ok, _} = Store.transition(store, :agent, id, :absent, create(id))
+        {:ok, physical} = Record.key({store.namespace, :agent, id})
+        [row] = :ets.lookup(__MODULE__, physical)
+        row
+      end
+
+    parent = self()
+
+    churn =
+      Task.async(fn ->
+        send(parent, :deleting)
+
+        for _ <- 1..128 do
+          :ets.insert(__MODULE__, rows)
+          for {key, _, _} <- rows, do: :ets.delete(__MODULE__, key)
+        end
+      end)
+
+    assert_receive :deleting
+
+    for _ <- 1..128 do
+      assert {:ok, %{items: items}} = Continuation.list_runs(store)
+      assert Enum.all?(items, &(&1.revision == 1))
+    end
+
+    Task.await(churn)
+    assert {:ok, %{items: [], cursor: nil}} = Continuation.list_runs(store)
+  end
+
   test "legacy saves/delete cannot bypass atomic record, including concurrent creation", %{
     store: store
   } do

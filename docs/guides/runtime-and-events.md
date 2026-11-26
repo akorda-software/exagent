@@ -222,7 +222,8 @@ including declared encoders on embedded structs. The encoded value must fit
 the run's `max_payload_bytes` and the owner's `max_history_bytes`. Values
 outside those limits or without a valid UTF-8 text or JSON representation are
 hidden. With a Store, the same snapshot stores bounded accepted values and
-the presentation policy. C7 confirms them with its terminal checkpoint.
+the presentation policy. C7 confirms them with its terminal checkpoint,
+including for a guarded root run started directly with `ExAgent.run/3`.
 The writer can omit the display values to fit its checkpoint limits. A
 protected conversation or a nonempty snapshot with an unknown policy hides
 assistant rows without acceptance evidence, including when the new definition

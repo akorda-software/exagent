@@ -11,7 +11,8 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 - Guarded `Server.history_page/2` projections restore bounded accepted
   output from the conversation's checkpoint. C7 adds this data to the
-  existing finish CAS. A protected or unknown legacy policy still hides
+  existing finish CAS, including runs started directly with `ExAgent.run/3`.
+  A protected or unknown legacy policy still hides
   assistant rows without acceptance evidence. Custom Stores should
   round-trip the optional `accepted_rows` snapshot field.
   [Migration](guides/migration.md#phoenix-chat-and-job-integrations)
@@ -20,7 +21,8 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 - Attach audio to a `:gemini_v1` turn using a portable Base64 file part.
   The profile requires catalogue audio input, an allowed MIME and at most
-  1 MiB decoded per clip. Offline fixtures verify buffered and streamed
+  1 MiB decoded per clip. Prompt validation checks Base64 without decoding it.
+  Offline fixtures verify buffered and streamed
   encoding, tool history and C7 replay. The Gemini WAV integration test
   requires explicit opt-in.
   [Migration](guides/migration.md#models-one-line-form-profiles-and-reasoning)
@@ -28,9 +30,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - MCP HTTP accepts a deadline-bound `:headers_provider` for rotating credentials
   on the same client and session. The returned principal must match its C7 binding.
   Callback headers stay in the worker's direct HTTP connection. Credential
-  failures before upload have fixed receipts. A lost acknowledgement still
-  requires reconciliation. The opt-in MCP client and Plug spans carry W3C Trace
-  Context through `params._meta`. The Plug applies its trust policy after
+  failures before upload have fixed receipts. Expiry before upload returns
+  `:http_pre_dispatch_timeout` without a cancellation notification. A lost
+  acknowledgement still requires reconciliation. A callback error during C7
+  resume spends the approval even when the POST never started. Start a newly
+  approved execution after restoring credentials. The opt-in MCP client and Plug
+  spans carry W3C Trace Context through `params._meta`. The Plug applies its trust policy after
   authenticating the peer. Propagation excludes baggage.
   [Migration](guides/migration.md#rotate-mcp-credentials-and-propagate-trace-context)
 
@@ -780,6 +785,7 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   against their journals. A missing projection returns `:run_header_missing`.
   ETS and PostgreSQL commit each run header with its source revision.
   `Continuation.list_runs/2` and LiveDashboard fetch only the projection.
+  ETS serves run pages directly from the table while the writer is busy.
   Decisions, pruning and restoration still read the journal, including
   2.x and earlier candidate records.
   [Migration](guides/migration.md#postgresql-continuation-run-headers)

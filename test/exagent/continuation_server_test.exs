@@ -186,6 +186,55 @@ defmodule ExAgent.ContinuationServerTest do
     %{store: {Store.ETS, __MODULE__}}
   end
 
+  test "a direct C7 run publishes its validated output when opened in Server", %{store: store} do
+    namespace = "server-c7"
+    id = "direct-validated"
+    scoped = Store.scoped(store, namespace)
+    continuation = config()
+
+    agent =
+      ExAgent.new(
+        model: %ExAgent.Models.Test{script: ["internal draft"]},
+        output_validators: [fn _, _ -> {:ok, "accepted answer"} end]
+      )
+
+    history = [
+      ExAgent.Message.new_request([%Part.User{content: "earlier question"}]),
+      ExAgent.Message.new_response([%Part.Text{content: "unverified answer"}])
+    ]
+
+    assert {:ok, %{output: "accepted answer"}} =
+             ExAgent.run(agent, "question",
+               message_history: history,
+               continuation: Map.merge(continuation, %{id: id, store: scoped})
+             )
+
+    assert {:ok,
+            %{
+              "execution" => %{"state" => "completed"},
+              "snapshot" => %{
+                "output_guarded" => true,
+                "accepted_rows" => [[3, "accepted answer"]]
+              }
+            }} = Store.load_record(scoped, :agent, id)
+
+    assert {:ok, server} =
+             Server.start_link(
+               agent: agent,
+               agent_id: id,
+               namespace: namespace,
+               store: store,
+               missing: :error,
+               continuation: continuation
+             )
+
+    assert {:ok, [_, _, _, response]} = Server.history(server)
+    assert Response.text(response) == "internal draft"
+
+    assert {:ok, %{items: ["earlier question", nil, "question", "accepted answer"]}} =
+             Server.history_page(server, projection: :chat)
+  end
+
   test "a continuation snapshot preserves the presentation policy under a plain definition", %{
     store: store
   } do

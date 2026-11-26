@@ -77,11 +77,9 @@ Cada ejecución deja su evidencia en `.exagent-local/checks/<timestamp>-<pid>/`:
   de `real_providers_test.exs`) y `postgres` (14 casos de Store, Session, Memory
   y portabilidad ETS/Postgres); sin `python3`, también `mcp_e2e`. La cifra de
   ExUnit es la referencia; hoy, 59. Una exclusión no es un pase.
-- **Timeout conocido bajo carga:**
-  `test/exagent/observability/isolated_http_transport_test.exs:130,151` agota
-  su plazo cuando la carga media del host supera ~40 (`uptime`). Si son los
-  únicos fallos, repetir ese archivo con el host descargado; pasa aislado. No
-  relajar el guard ni el plazo para obtener verde.
+- **Transporte OTLP aislado:** la prueba dispara el vencimiento después del
+  acuse del receptor local. La evidencia incluye cierre del socket, del proceso
+  lanzador y del grupo de la VM.
 - **`package-match`:** su log enumera miembros añadidos, retirados o
   modificados (un archivo ignorado por Git en un directorio empaquetado cuenta).
   `package-isolation.log` indica en `Evidence:` dónde quedaron sus proyectos.

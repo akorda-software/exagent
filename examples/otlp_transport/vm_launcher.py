@@ -41,7 +41,7 @@ def take_frame(buffer, maximum):
     return value
 
 
-def main():
+def main(deadline_clock=time.monotonic, selector_factory=selectors.DefaultSelector):
     p = argparse.ArgumentParser()
     p.add_argument("--elixir", required=True)
     p.add_argument("--beam-path", required=True)
@@ -70,14 +70,14 @@ def main():
     receipt = None
     reason = "deadline"
     failure_code = None
-    until = time.monotonic() + args.deadline_ms / 1000
+    until = deadline_clock() + args.deadline_ms / 1000
 
     def interrupted(_signum, _frame):
         raise OwnerClosed()
 
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
-    selector = selectors.DefaultSelector()
+    selector = selector_factory()
     os.set_blocking(sys.stdin.fileno(), False)
     selector.register(sys.stdin, selectors.EVENT_READ, "owner")
     try:
@@ -107,8 +107,8 @@ def main():
             selector.register(stream, selectors.EVENT_READ, label)
         os.set_blocking(child.stdin.fileno(), False)
 
-        while time.monotonic() < until and receipt is None:
-            for key, _ in selector.select(max(0, until - time.monotonic())):
+        while deadline_clock() < until and receipt is None:
+            for key, _ in selector.select(max(0, until - deadline_clock())):
                 if key.data == "input":
                     written = os.write(child.stdin.fileno(), pending)
                     del pending[:written]

@@ -3,6 +3,7 @@ defmodule ExAgent.MCP.HTTPCredentialsTest do
   import ExUnit.CaptureLog
 
   alias ExAgent.MCP.{Client, Server}
+  alias ExAgent.MCP.StreamableHTTP.Direct
   alias ExAgent.Test.{DocumentationSnippet, MCPHTTPServer, MCPServerEndpoint}
 
   @principal %{"id" => "inventory-reader", "version" => "1"}
@@ -77,9 +78,97 @@ defmodule ExAgent.MCP.HTTPCredentialsTest do
         assert Enum.all?(journal, &is_nil(&1.headers["mcp-session-id"]))
       end
     end
+
+    test "worker timeout receipts follow the upload gate for MCP #{version}" do
+      version = unquote(version)
+      server = start_supervised!({Server, tools: [MCPServerEndpoint.echo()]})
+      endpoint = MCPServerEndpoint.handler(server, protocol_version: version)
+
+      handler = fn
+        %{json: %{"method" => "tools/call"}} -> :hold
+        request -> endpoint.(request)
+      end
+
+      peer = start_supervised!({MCPHTTPServer, owner: self(), handler: handler})
+      owner = self()
+      held = :atomics.new(1, [])
+
+      client =
+        start_supervised!(
+          {Client,
+           transport: :streamable_http,
+           url: MCPHTTPServer.url(peer),
+           protocol_version: version,
+           headers_provider: fn _ ->
+             if :atomics.get(held, 1) == 1 do
+               send(owner, {:before_upload, self()})
+               receive do: (:release -> :ok)
+             end
+
+             valid_headers()
+           end}
+        )
+
+      {:ok, [tool]} = Client.tools(client)
+      legacy? = version == "2025-06-18"
+      before = MCPHTTPServer.journal(peer)
+
+      call = fn text ->
+        if legacy?,
+          do: Client.call_tool(client, "echo", %{"text" => text}),
+          else: tool.call.(%{"text" => text})
+      end
+
+      :atomics.put(held, 1, 1)
+      pre = Task.async(fn -> call.("before upload") end)
+      assert_receive {:before_upload, worker}, 2_000
+      monitor = Process.monitor(worker)
+      worker_timeout(client)
+
+      assert {:error, :http_pre_dispatch_timeout} = Task.await(pre)
+      assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}, 2_000
+      assert %{pending: %{}, controls: %{}} = :sys.get_state(client)
+      assert MCPHTTPServer.journal(peer) == before
+
+      :atomics.put(held, 1, 0)
+      post = Task.async(fn -> call.("after upload") end)
+
+      assert_receive {:mcp_request, ^peer, connection,
+                      %{json: %{"method" => "tools/call", "id" => id}}},
+                     2_000
+
+      worker_timeout(client)
+
+      unknown =
+        if legacy?, do: {:error, {:result_unconfirmed, :timeout}}, else: {:unknown, :timeout}
+
+      assert Task.await(post) == unknown
+      assert_receive {:mcp_socket_closed, ^peer, ^connection}, 2_000
+      assert [%{json: %{"id" => ^id}}] = tool_requests(peer)
+
+      if legacy? do
+        assert_receive {:mcp_request, ^peer, _,
+                        %{
+                          json: %{
+                            "method" => "notifications/cancelled",
+                            "params" => %{"requestId" => ^id}
+                          }
+                        }},
+                       2_000
+      else
+        assert %{controls: %{}} = :sys.get_state(client)
+      end
+    end
   end
 
   def finch_event(_, _, metadata, owner), do: send(owner, {:finch, metadata})
+
+  test "an expired upload leaves the credential gate available to abandon" do
+    gate = Direct.new_gate()
+    refute Direct.claim_upload(gate, System.monotonic_time(:millisecond))
+    refute Direct.abandon(gate)
+    refute Direct.claim_upload(gate, System.monotonic_time(:millisecond) + 60_000)
+  end
 
   test "callback values are validated before upload and diagnostics stay fixed" do
     {peer, client, credentials} = client()
@@ -192,6 +281,14 @@ defmodule ExAgent.MCP.HTTPCredentialsTest do
   end
 
   defp valid_headers, do: {:ok, @principal, [{"authorization", "Bearer local"}]}
+
+  defp worker_timeout(client) do
+    %{pending: pending, generation: generation} = :sys.get_state(client)
+    [{id, %{worker: worker, deadline: deadline}}] = Map.to_list(pending)
+    # Deliver the transport result before the client's own timer can mask it.
+    assert System.monotonic_time(:millisecond) < deadline
+    send(client, {:mcp_http, generation, id, worker, {:error, :timeout}})
+  end
 
   defp client do
     peer = start_supervised!({MCPHTTPServer, owner: self()})

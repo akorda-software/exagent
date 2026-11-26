@@ -576,6 +576,43 @@ defmodule ExAgent.ReqLLMGeminiTest do
   end
 
   @tag :audio_input
+  test "gemini: public run rejects an overlong WAV without decoding it" do
+    agent = ExAgent.new(model: model(serve(:buffered, [])))
+    file = audio_file(WAV.mono(:binary.copy(<<128>>, @audio_limit - 40)))
+    error = %RequestError{provider: :req_llm, reason: {:attachment_limit, :audio}}
+    session = :trace.session_create(:gemini_audio_predecode, self(), [])
+    decoder = {Base, :decode64, 1}
+
+    task =
+      Task.async(fn ->
+        receive do
+          :run ->
+            for stream? <- [false, true], do: ExAgent.run(agent, [file], stream_text: stream?)
+        end
+      end)
+
+    pid = task.pid
+
+    try do
+      assert 1 = :trace.function(session, decoder, [{[file["data"]], [], []}], [])
+      assert 1 = :trace.process(session, pid, true, [:call, :arity])
+      send(pid, :run)
+
+      for result <- Task.await(task) do
+        assert {:error, %{reason: {:model_request_failed, ^error}}} = result
+      end
+
+      ref = :trace.delivered(session, pid)
+      assert_receive {:trace_delivered, ^pid, ^ref}
+      refute_received {:trace, ^pid, :call, ^decoder}
+    after
+      :trace.session_destroy(session)
+    end
+
+    assert [] = requests()
+  end
+
+  @tag :audio_input
   test "gemini: both new and restored audio spend the encoded history budget" do
     url = serve(:buffered, [])
     agent = ExAgent.new(model: model(url))

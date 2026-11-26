@@ -23,6 +23,7 @@ defmodule ExAgent.MCP.StreamableHTTP.Direct do
       end
     else
       false -> {:ok, %{acc | error: :timeout}}
+      {:error, %Mint.TransportError{reason: :timeout}} -> {:ok, %{acc | error: :timeout}}
       {:error, _} -> {:error, acc}
     end
   end
@@ -32,13 +33,16 @@ defmodule ExAgent.MCP.StreamableHTTP.Direct do
   def abandon(nil), do: true
   def abandon(gate), do: :atomics.compare_exchange(gate, 1, 0, 2) == 1
 
-  defp open_gate(gate), do: :atomics.compare_exchange(gate, 1, 0, 1) in [:ok, 1]
+  def claim_upload(gate, deadline) do
+    System.monotonic_time(:millisecond) < deadline and
+      :atomics.compare_exchange(gate, 1, 0, 1) in [:ok, 1]
+  end
 
   defp upload(conn, method, path, headers, body, acc, receive_part) do
-    if open_gate(acc.config.dispatch_gate) and System.monotonic_time(:millisecond) < acc.deadline do
-      method = if method == :post, do: "POST", else: "DELETE"
-      {headers, initial_body} = upload_params(headers, body, acc.phase)
+    method = if method == :post, do: "POST", else: "DELETE"
+    {headers, initial_body} = upload_params(headers, body, acc.phase)
 
+    if claim_upload(acc.config.dispatch_gate, acc.deadline) do
       case Mint.HTTP.request(conn, method, path, headers, initial_body) do
         {:ok, conn, ref} when initial_body == :stream ->
           acc = %{acc | body_started?: true}

@@ -92,6 +92,20 @@ defmodule ExAgent.MultimodalPromptTest do
     refute_receive {:messages, _}, 0
   end
 
+  test "inline files and images still require the standard Base64 alphabet and padding" do
+    for {type, mime} <- [{"file", "audio/wav"}, {"image", "image/png"}] do
+      for data <- ["YWJj", "AB==", "AAB=", "+//5YWJjYQ=="] do
+        part = %{"type" => type, "media_type" => mime, "data" => data}
+        assert {:ok, [^part]} = Part.User.normalize_content([part])
+      end
+
+      for data <- ["", "YQ", "YQ==YQ==", "YQ==\n", "YQ=_", "Y===", "YWJé", "_w=="] do
+        part = %{"type" => type, "media_type" => mime, "data" => data}
+        assert {:error, {:invalid_prompt_part, 0}} = Part.User.normalize_content([part])
+      end
+    end
+  end
+
   test "string prompts are unchanged" do
     assert {:ok, %{output: "seen"}} = ExAgent.run(agent(self()), "hello")
     assert_receive {:messages, [%Request{parts: [%Part.User{content: "hello"}]}]}

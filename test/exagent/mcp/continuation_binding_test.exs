@@ -67,8 +67,11 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
         continuation_binding: binding,
         headers_provider: fn %{principal: expected} ->
           ^expected = binding.principal
-          {principal, token} = Agent.get(credentials, & &1)
-          {:ok, principal, [{"authorization", "Bearer " <> token}]}
+
+          case Agent.get(credentials, & &1) do
+            {:error, _} = error -> error
+            {principal, token} -> {:ok, principal, [{"authorization", "Bearer " <> token}]}
+          end
         end
       )
 
@@ -127,17 +130,19 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     ]
 
   defp approve(store, paused) do
-    {:ok, %{status: :pending, record: record}} =
-      Continuation.get(store, "conversation", diagnostics: true)
+    id = paused.continuation.id
 
-    [{id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
+    {:ok, %{status: :pending, record: record}} =
+      Continuation.get(store, id, diagnostics: true)
+
+    [{approval_id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
 
     {:ok, %{record: approved}} =
-      ExAgent.Test.Review.decide(store, "conversation", :approve,
+      ExAgent.Test.Review.decide(store, id, :approve,
         record_id: record["record_id"],
         revision: record["revision"],
         operation_id: "approve",
-        approval_id: id,
+        approval_id: approval_id,
         payload_hash: approval["payload_hash"],
         actor: :trusted,
         authorize: fn :trusted, :approve, _ -> {:ok, "human"} end
@@ -1029,6 +1034,47 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     assert Frame.fingerprint(rediscovered) == Frame.fingerprint(tool)
     assert {:ok, %{output: "done"}} = ExAgent.resume(definition, ref, config)
     assert [%{headers: %{"authorization" => "Bearer synthetic-rotation"}}] = effects(ctx.first)
+  end
+
+  for {reason, credentials} <- [
+        unavailable: {:error, "synthetic-source-unavailable"},
+        principal_mismatch: {%{"id" => "account-two", "version" => "1"}, "synthetic-other"}
+      ] do
+    test "a callback failure (#{reason}) on resume consumes approval before upload", ctx do
+      {_client, tool, source} = rotating_tool(ctx.first)
+      definition = agent(tool)
+      config = opts(ctx.store)
+      reason = unquote(reason)
+
+      assert {:ok, %{status: :paused} = paused} = ExAgent.run(definition, "go", config)
+      ref = approve(ctx.store, paused)
+      Agent.update(source, fn _ -> unquote(Macro.escape(credentials)) end)
+
+      assert {:error,
+              %ExAgent.RunError{
+                reason: {:tool_execution_failed, "echo", {:mcp_headers, ^reason}},
+                partial: partial
+              }} = ExAgent.resume(definition, ref, config)
+
+      record = assert_tool_outcome(ctx.store, partial, :failed, :claimed)
+      assert effects(ctx.first) == []
+      refute_received :model_second
+
+      Agent.update(source, fn _ -> {identity().principal, "synthetic-restored"} end)
+      current = Record.runtime_reference(record, "conversation")
+
+      assert {:error, %ExAgent.RunError{reason: :continuation_conflict}} =
+               ExAgent.resume(definition, current, config)
+
+      fresh = put_in(config, [:continuation, :id], "fresh-execution")
+      assert {:ok, %{status: :paused} = next} = ExAgent.run(definition, "go", fresh)
+      assert effects(ctx.first) == []
+
+      assert {:ok, %{output: "done"}} =
+               ExAgent.resume(definition, approve(ctx.store, next), fresh)
+
+      assert [%{headers: %{"authorization" => "Bearer synthetic-restored"}}] = effects(ctx.first)
+    end
   end
 
   test "a callback rotation after a lost tool receipt requires reconciliation", ctx do

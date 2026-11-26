@@ -6,6 +6,9 @@ defmodule ExAgent.Server.AcceptedRows do
 
   @max_bytes 67_108_864
 
+  def guarded_definition?(agent),
+    do: agent.output != :text or agent.output_validators != [] or agent.handoffs != []
+
   def valid?(nil, _messages), do: true
 
   def valid?(rows, messages), do: valid?(rows, messages, 0, @max_bytes)

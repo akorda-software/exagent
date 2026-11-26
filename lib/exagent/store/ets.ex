@@ -303,9 +303,11 @@ defmodule ExAgent.Store.ETS do
   end
 
   defp scan_page(table, namespace, after_key, limit, prefix, :headers) do
-    case record_owner(table) do
-      nil -> {:error, :unsupported_store_capability}
-      owner -> GenServer.call(owner, {:run_headers, namespace, after_key, limit, prefix})
+    if record_owner(table) do
+      with {:ok, rows, next} <- scan(table, after_key, limit, [], prefix, :headers),
+           do: Storage.header_page(rows, namespace, next, false)
+    else
+      {:error, :unsupported_store_capability}
     end
   end
 
@@ -386,15 +388,6 @@ defmodule ExAgent.Store.ETS do
     {:reply, {:ok, rows}, state}
   end
 
-  def handle_call({:run_headers, namespace, after_key, count, prefix}, _from, {table, _} = state) do
-    reply =
-      with {:ok, rows, next} <-
-             scan(table, after_key, count, [], prefix, :headers),
-           do: Storage.header_page(rows, namespace, next, false)
-
-    {:reply, reply, state}
-  end
-
   def handle_call(
         {:maintain_run_header, {:agent, id} = physical, mode},
         _from,
@@ -408,7 +401,7 @@ defmodule ExAgent.Store.ETS do
               bytes = lookup(table, physical)
 
               with {:ok, expected} <- Storage.project_run_header(bytes, key, id, false) do
-                stored = run_header(table, physical)
+                stored = List.first(lookup_run_header(table, physical))
 
                 if mode == :rebuild and stored != expected do
                   true = write(table, physical, bytes, expected)
@@ -516,19 +509,22 @@ defmodule ExAgent.Store.ETS do
   defp write(table, key, binary, nil), do: :ets.insert(table, {key, binary})
   defp write(table, key, binary, header), do: :ets.insert(table, {key, binary, header})
 
-  defp run_header(table, key) do
-    # A key-bound match only copies the header, including for pre-header
-    # two-tuples. Taking a full object would also fetch the journal.
-    case :ets.select(table, [{{key, :_, :"$1"}, [], [:"$1"]}]) do
-      [header] -> header
-      [] -> nil
-    end
+  defp lookup_run_header(table, key) do
+    # A single key-bound lookup distinguishes a deleted row from a legacy
+    # row without copying the journal in either case.
+    :ets.select(table, [{{key, :_, :"$1"}, [], [:"$1"]}, {{key, :_}, [], [nil]}])
   end
 
   defp next_candidate(table, previous, :records), do: :ets.next_lookup(table, previous)
   defp next_candidate(table, previous, :headers), do: {:ets.next(table, previous), nil}
 
-  defp scan_field(table, key, _, :headers), do: {:ok, run_header(table, key)}
+  defp scan_field(table, key, _, :headers) do
+    case lookup_run_header(table, key) do
+      [header] -> {:ok, header}
+      [] -> :skip
+    end
+  end
+
   defp scan_field(_, key, [{key, bytes}], :records), do: {:ok, bytes}
 
   defp scan_field(_, key, [{key, bytes, header}], :records)
@@ -544,19 +540,30 @@ defmodule ExAgent.Store.ETS do
           not String.starts_with?(id, prefix) ->
             {:ok, Enum.reverse(acc), nil}
 
-          left == 0 ->
+          left == 0 and projection == :records ->
             {:ok, Enum.reverse(acc), Storage.physical(previous)}
 
           true ->
-            with {:ok, field} <- scan_field(table, key, rows, projection) do
-              scan(
-                table,
-                key,
-                left - 1,
-                [{Storage.physical(key), field} | acc],
-                prefix,
-                projection
-              )
+            case scan_field(table, key, rows, projection) do
+              :skip ->
+                scan(table, key, left, acc, prefix, projection)
+
+              {:ok, _} when left == 0 ->
+                [{cursor, _} | _] = acc
+                {:ok, Enum.reverse(acc), cursor}
+
+              {:ok, field} ->
+                scan(
+                  table,
+                  key,
+                  left - 1,
+                  [{Storage.physical(key), field} | acc],
+                  prefix,
+                  projection
+                )
+
+              {:error, _} = error ->
+                error
             end
         end
 

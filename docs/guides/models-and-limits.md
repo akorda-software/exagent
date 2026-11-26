@@ -407,7 +407,9 @@ portable history. Gemini receives the declared MIME and bytes, including
 when replaying the turn with tool history. The host checks the file format
 and duration before building a prompt. [Gemini audio formats](https://aistudio.google.com/docs/file-input-methods#audio-file-types)
 
-Each clip may contain up to 1,048,576 decoded bytes. Oversized clips fail
+Prompt validation checks Base64 syntax without decoding the file. The Gemini
+adapter checks the encoded bound before decoding. Each clip may contain up to
+1,048,576 decoded bytes. Oversized clips fail
 before IO with `%RequestError{reason: {:attachment_limit, :audio}}`. An
 unqualified MIME, model or profile fails with
 `%RequestError{reason: {:unsupported, :modality}}`. The full Base64 history

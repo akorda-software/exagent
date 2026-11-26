@@ -3339,15 +3339,13 @@ defmodule ExAgent.Continuation.Writer do
     saved = if s.record && is_nil(run.parent_run_id), do: s.record["snapshot"]
 
     guarded =
-      case saved do
-        %{"output_guarded" => true} ->
-          true
-
-        _ ->
-          if(run.continuation_guardrail_policy,
-            do: true,
-            else: s.config[:snapshot_output_guarded]
-          )
+      if match?(%{"output_guarded" => true}, saved) or
+           not is_nil(run.continuation_guardrail_policy) or
+           (is_nil(run.parent_run_id) and
+              AcceptedRows.guarded_definition?(ExAgent.Run.Handoff.agent(run))) do
+        true
+      else
+        s.config[:snapshot_output_guarded]
       end
 
     rows = accepted_rows(saved, history, run, s.config, terminal, guarded)

@@ -559,8 +559,15 @@ Transport, routing and trace headers are reserved. A callback error, exception,
 throw or exit maps to `{:mcp_headers, :unavailable}` without its diagnostic.
 Malformed data maps to `{:mcp_headers, :invalid}`. A changed principal maps to
 `{:mcp_headers, :principal_mismatch}`. Expiry before upload returns
-`:http_pre_dispatch_timeout`. Once the tool POST may have sent, loss of the
+`:http_pre_dispatch_timeout`. June sends a cancellation only after the POST
+may have started. Once the tool POST may have sent, loss of the
 acknowledgement still requires reconciliation. Rotating the token never retries an effect.
+
+If the provider fails while C7 resumes an approved call, the approval is
+spent even when the tool POST was never sent. The failure is recorded and
+the old approval cannot be resumed. After restoring credentials, start a
+new C7 run with a fresh continuation ID and approval-required permissions.
+Review and approve the new request before resuming.
 
 ## Trace MCP requests
 

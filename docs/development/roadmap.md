@@ -13,6 +13,13 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Correcciones de QA (ola 17).** C7 raíz confirma el final validado.
+  ETS lista cabeceras con el escritor ocupado. La admisión valida Base64
+  sin decodificar. MCP espera evidencia de subida antes de informar
+  incertidumbre. El vencimiento OTLP y el arbitraje de Server se
+  sincronizan por señales. Las regresiones cubren las dos revisiones MCP,
+  las filas C7 legadas y el límite exacto de Gemini.
+
 - **Guardrails C7 (ola 16, punto 4).** Frame3 liga la política al intent y al
   retorno, conserva el acuse del efecto y certifica la salida en `finish`.
   Un veto conserva las filas anteriores del chat. Las pruebas cubren

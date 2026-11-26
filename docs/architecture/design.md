@@ -736,8 +736,9 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
     de la lista `audio/wav`, `audio/mp3`, `audio/aiff`, `audio/aac`,
     `audio/ogg`, `audio/flac`, `audio/mpeg`, `audio/m4a`, `audio/l16`,
     `audio/opus`, `audio/alaw`, `audio/mulaw` y `audio/webm`. Stock envía `inline_data`
-    con el MIME y los bytes. El códec comprueba la cota de 1 MiB decodificado
-    por archivo en buffered, stream y preflight C7. La historia y el
+    con el MIME y los bytes. La admisión valida Base64 sin decodificarlo.
+    El códec acota el tamaño codificado antes de decodificar y verifica
+    1 MiB exacto por archivo en buffered, stream y preflight C7. La historia y el
     checkpoint cuentan la parte Base64 completa. El host valida el formato
     del audio y su duración.
 - `prompt_cache`:
@@ -969,8 +970,9 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   `output_guarded` guarda la política de presentación. Restaurar un historial
   protegido o sin política registrada mantiene oculta la respuesta bruta
   incluso si cambia la definición. `accepted_rows` guarda opcionalmente pares
-  ordenados de posición y texto aceptado en el mismo checkpoint. Reset limpia
-  la política anterior y sus filas. Una política explícitamente abierta
+  ordenados de posición y texto aceptado en el mismo checkpoint. Un C7 raíz
+  directo deriva la protección de su definición y confirma el valor en `finish`.
+  Reset limpia la política anterior y sus filas. Una política explícitamente abierta
   conserva la vista de texto cuando la definición activa también es abierta.
 - `ExAgent.Session`: único escritor de `shared_state` y del roster. El orden de turnos lo delega en un `TurnPolicy`.
 - `Session.Participant`, `Session.TurnPolicy` (+ RoundRobin, Initiative, SupervisorPolicy), `Session.SharedState`
@@ -1389,6 +1391,8 @@ puede variar. El adaptador recibe la posición física en su mapa interno.
 El listado y el dashboard leen cabeceras C7 v1. Cada cabecera liga la clave
 por ámbito, la vida del registro y la revisión. Proyecta estado, pendientes
 y hora del diario. ETS escribe ambas partes en una tupla bajo el dueño.
+La página lee la tabla ETS sin esperar al escritor. Omite claves borradas
+durante la lectura y conserva `:run_header_missing` para filas legadas presentes.
 PostgreSQL escribe la cabecera en la fila raíz junto al cuerpo inline o las
 referencias v3. La página usa el rango de claves y el cursor de la ola 14.
 La migración SQL 4 añade la columna y el índice del rango. La reconstrucción
@@ -2029,8 +2033,11 @@ permisos y continuación.
     El cliente valida sintaxis, duplicados, nombres reservados y cuota antes
     de enviar. Las cabeceras y el detalle del callback quedan fuera de la
     telemetría, eventos, errores y diario. El timeout previo al envío da
-    `:http_pre_dispatch_timeout`; perder el acuse tras el envío sigue siendo
-    incierto. Los fallos del callback usan `{:mcp_headers, causa}`.
+    `:http_pre_dispatch_timeout`. El worker comprueba el plazo antes de
+    reclamar la subida. El cliente consulta esa marca ante cualquier timeout.
+    Junio solo envía cancelación si el envío pudo empezar. Los fallos del
+    callback usan `{:mcp_headers, causa}`. Tras el claim C7, el fallo consume
+    la aprobación aun sin POST. El host inicia y aprueba una ejecución nueva.
   - `trace: true` toma el contexto del llamante para el span de cliente.
     Inyecta W3C Trace Context en `params._meta` conservando las claves de julio.
     El Plug aplica su opción `:trace` tras autenticar. `:local` usa el contexto
@@ -2157,6 +2164,25 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-26 — Correcciones de QA de la ola 16 (ola 17)
+
+- **Problema.** Un C7 directo perdía la salida validada al abrirse en Server.
+  El listado ETS esperaba al escritor. La admisión decodificaba audio antes
+  de la cota de Gemini. MCP podía marcar la subida tras vencer el plazo.
+- **Decisión.** Derivar la protección de la definición raíz y confirmar la
+  fila en `finish`. Leer la cabecera de ETS sin copiar el diario. Validar la
+  gramática Base64 sin generar bytes decodificados. Comprobar el plazo antes
+  de reclamar la subida y usar esa marca para clasificar cualquier timeout.
+- **Alternativas.** Revalidar un candidato al restaurar perdería su procedencia.
+  Serializar la lectura con las escrituras retendría el dashboard. Decodificar
+  para validar reservaría el búfer que queremos evitar.
+- **Impacto y migración.** Los registros legados conservan su regla de
+  presentación. La cota exacta de audio y los formatos persistidos se conservan.
+  En MCP, una expiración previa se confirma sin cancelación. Un fallo de
+  credenciales tras el claim C7 requiere una ejecución y aprobación nuevas.
+- **Evidencia.** Restauración C7, lectura ETS con el dueño suspendido, traza
+  de decodificación y acuses MCP de junio y julio con el POST bloqueado.
 
 ### 2026-11-26 — Guardrails de tools y de salida en C7 (ola 16)
 

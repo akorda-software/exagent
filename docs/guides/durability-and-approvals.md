@@ -524,7 +524,8 @@ mismatched cursor returns `{:error, :invalid_scan}`.
 PostgreSQL applies the limit within the namespace in physical key order.
 Standalone snapshots and status filtering can produce an empty page with
 a next cursor. ETS and PostgreSQL read the versioned header committed at
-each C7 revision. The LiveDashboard run list uses the same page. On
+each C7 revision. ETS readers skip a key deleted during the scan and can
+read while the writer is busy. The LiveDashboard run list uses the same page. On
 PostgreSQL apply Store migration 4 and rebuild existing headers before
 listing runs. A page reports `:run_header_missing` if one of its records
 still needs its header. [Run header migration](migration.md#postgresql-continuation-run-headers)

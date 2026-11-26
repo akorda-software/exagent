@@ -123,7 +123,25 @@ defmodule ExAgent.Message do
 
       defp valid_part?(_), do: false
 
-      defp base64?(data), do: data != "" and match?({:ok, _}, Base.decode64(data))
+      # Keep only the encoded value in admission and history. Backends apply
+      # their own decoded size limits before constructing wire attachments.
+      defp base64?(data),
+        do: data != "" and rem(byte_size(data), 4) == 0 and base64_quartets?(data)
+
+      defguardp base64_char?(char)
+                when char in ?A..?Z or char in ?a..?z or char in ?0..?9 or char in [?+, ?/]
+
+      defp base64_quartets?(<<a, b, c, d, rest::binary>>)
+           when base64_char?(a) and base64_char?(b) and base64_char?(c) and base64_char?(d),
+           do: base64_quartets?(rest)
+
+      defp base64_quartets?(<<a, b, c, ?=>>)
+           when base64_char?(a) and base64_char?(b) and base64_char?(c),
+           do: true
+
+      defp base64_quartets?(<<a, b, ?=, ?=>>) when base64_char?(a) and base64_char?(b), do: true
+      defp base64_quartets?(<<>>), do: true
+      defp base64_quartets?(_), do: false
     end
 
     defmodule JobNotice do

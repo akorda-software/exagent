@@ -5,6 +5,7 @@ defmodule ExAgent.Observability.IsolatedHTTPTransportTest do
   require Record
   @fields Record.extract(:span, from_lib: "opentelemetry/include/otel_span.hrl")
   @scope_keypos Enum.find_index(@fields, &(elem(&1, 0) == :instrumentation_scope)) + 2
+  @launch_budget 5_000
   alias OTLPTransportProbe.IsolatedExporter
   alias ExAgent.Test.NativeOTLPReceiver, as: Receiver
 
@@ -78,19 +79,33 @@ defmodule ExAgent.Observability.IsolatedHTTPTransportTest do
     %{receiver: receiver, gate: gate, table: table, resource: resource}
   end
 
-  defp export(ctx, timeout \\ 2000) do
-    {:ok, config} = IsolatedExporter.init(%{deadline_ms: timeout})
+  defp export(ctx) do
+    {:ok, config} = IsolatedExporter.init(%{deadline_ms: @launch_budget})
     Task.async(fn -> IsolatedExporter.export(ctx.table, ctx.resource, config) end)
   end
 
   defp identities do
-    assert_receive {:isolated_group, vm}, 2000
-    assert_receive {:isolated_port, _, _, _, {:os_pid, launcher}}, 2000
-    {vm, launcher}
+    receive do
+      {:isolated_port, _, _, port, {:os_pid, launcher}} ->
+        receive do
+          {:isolated_group, vm} -> {vm, launcher, port}
+          {:isolated_receipt, receipt} -> flunk("VM did not start: #{inspect(receipt)}")
+        end
+
+      {:isolated_receipt, receipt} ->
+        flunk("launcher did not start: #{inspect(receipt)}")
+    end
   end
 
-  defp closed({vm, launcher}, gate) do
-    assert_receive {:isolated_receipt, receipt}, 2500
+  defp request(receiver) do
+    receive do
+      {:native_otlp_request, ^receiver, handler, request} -> {handler, request}
+      {:isolated_receipt, receipt} -> flunk("export ended before POST: #{inspect(receipt)}")
+    end
+  end
+
+  defp closed({vm, launcher, _port}, gate) do
+    receipt = receive do: ({:isolated_receipt, receipt} -> receipt)
     assert receipt["group_closed"] == true
     refute File.exists?("/proc/#{vm}")
     refute File.exists?("/proc/#{launcher}")
@@ -98,13 +113,11 @@ defmodule ExAgent.Observability.IsolatedHTTPTransportTest do
     receipt
   end
 
-  @tag timeout: 20_000
   test "stock HTTP callback exports exact native spans and every successful VM is reaped", ctx do
     for _ <- 1..3 do
       task = export(ctx)
       pids = identities()
-      receiver = ctx.receiver
-      assert_receive {:native_otlp_request, ^receiver, handler, request}, 2000
+      {handler, request} = request(ctx.receiver)
       assert request.path == "/v1/traces"
       assert request.headers["x-synthetic"] == "fixture"
       # Decode only in the synthetic receiver oracle, using generated stock PB.
@@ -119,20 +132,18 @@ defmodule ExAgent.Observability.IsolatedHTTPTransportTest do
       assert length(Enum.uniq(Enum.map(spans, & &1.trace_id))) == 1
       refute inspect(decoded) =~ "PRIVATE_PROMPT"
       Receiver.reply(handler, 200)
-      assert Task.await(task, 5000) == :ok
+      assert Task.await(task, :infinity) == :ok
       receipt = closed(pids, ctx.gate)
       assert receipt["http_status_success"] == true
       assert receipt["reported_accepted"] == 0 and receipt["unknown"] == 2
     end
   end
 
-  @tag timeout: 10_000
   test "HTTP error and response partial_success retain qualified acceptance semantics", ctx do
     for status <- [503, 200] do
       task = export(ctx)
       pids = identities()
-      receiver = ctx.receiver
-      assert_receive {:native_otlp_request, ^receiver, handler, _}, 2000
+      {handler, _request} = request(ctx.receiver)
       # Stock HTTP ignores even a partial-success response body. Preserve unknown.
       body =
         :opentelemetry_exporter_trace_service_pb.encode_msg(
@@ -141,26 +152,57 @@ defmodule ExAgent.Observability.IsolatedHTTPTransportTest do
         )
 
       Receiver.reply(handler, status, body)
-      assert Task.await(task, 5000) == if(status == 200, do: :ok, else: :failed_not_retryable)
+
+      assert Task.await(task, :infinity) ==
+               if(status == 200, do: :ok, else: :failed_not_retryable)
+
       receipt = closed(pids, ctx.gate)
       assert receipt["reported_accepted"] == 0 and receipt["unknown"] == 2
     end
   end
 
-  @tag timeout: 10_000
   test "deadline and owner death close an actual held POST, VM and launcher", ctx do
     for mode <- [:deadline, :owner_death] do
-      {:ok, config} = IsolatedExporter.init(%{deadline_ms: 1500})
-      owner = spawn(fn -> IsolatedExporter.export(ctx.table, ctx.resource, config) end)
-      ref = Process.monitor(owner)
-      pids = identities()
-      receiver = ctx.receiver
-      assert_receive {:native_otlp_request, ^receiver, handler, _}, 2000
-      if mode == :owner_death, do: Process.exit(owner, :kill)
-      assert_receive {:native_otlp_peer_closed, ^handler}, 2500
+      {:ok, config} = IsolatedExporter.init(%{deadline_ms: @launch_budget})
+
+      config =
+        if mode == :deadline,
+          do: %{
+            config
+            | launcher: Path.expand("test/support/otlp_transport/controlled_launcher.py")
+          },
+          else: config
+
+      {owner, ref} =
+        spawn_monitor(fn -> IsolatedExporter.export(ctx.table, ctx.resource, config) end)
+
+      {_vm, launcher, port} = pids = identities()
+      {handler, _request} = request(ctx.receiver)
+
+      case mode do
+        :deadline ->
+          assert {:os_pid, ^launcher} = Port.info(port, :os_pid)
+          assert {"", 0} = System.cmd("kill", ["-USR1", Integer.to_string(launcher)])
+
+        :owner_death ->
+          Process.exit(owner, :kill)
+      end
+
       receipt = closed(pids, ctx.gate)
+      assert receipt["reason"] == if(mode == :deadline, do: "deadline", else: "owner_closed")
       assert receipt["unknown"] == 2
-      assert_receive {:DOWN, ^ref, :process, ^owner, _}, 2000
+
+      receive do
+        {:native_otlp_peer_closed, ^handler} ->
+          :ok
+
+        {:native_otlp_peer_closed, ^handler, error} ->
+          flunk("peer close failed: #{inspect(error)}")
+      end
+
+      receive do
+        {:DOWN, ^ref, :process, ^owner, _} -> :ok
+      end
     end
   end
 end

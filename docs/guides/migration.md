@@ -429,7 +429,8 @@ rebuilt. Missing SQL columns return the Repo's error. Rolling back
 version 4 drops the derived column and index. Apply version 4 again and
 rebuild before resuming writers that maintain the projection.
 
-ETS commits the header in the owned table. If you import older ETS rows,
+ETS commits the header in the owned table. Run pages read it directly.
+They skip keys deleted during the read. If you import older ETS rows,
 run `ExAgent.Store.ETS.rebuild_run_headers(table)` on the owner and use
 `verify_run_headers/1` or Doctor to check them. Point reads and recovery
 continue to use the journal formats from 2.x and earlier 3.0 candidates.
@@ -496,7 +497,9 @@ and the history available to the view. [Demand reads](runtime-and-events.md#read
 
 Round-trip the optional `output_guarded` and `accepted_rows` fields in
 custom Stores. New checkpoints restore retained accepted finals after an
-owner restart. Older snapshots and continuations load without a rewrite.
+owner restart. A guarded root C7 run started by `ExAgent.run/3` also writes
+its accepted final in the same checkpoint as its completion. Older
+snapshots and continuations load without a rewrite.
 When acceptance evidence is absent, a protected or unknown policy hides
 assistant rows. A recorded unguarded policy keeps the text view with a
 plain agent. Check both `projection: :chat` and canonical history in your
@@ -623,6 +626,13 @@ the same principal. Preserve the endpoint, principal, protocol revision and
 tool schema when resuming an existing approval. A different principal requires a
 different binding and a new approval. Reconcile uncertain calls using the
 original execution before resuming.
+
+An expiry before upload returns `:http_pre_dispatch_timeout`. A
+`{:mcp_headers, cause}` failure after C7 claimed the approved run consumes
+that approval even if the tool POST never started. Restore the expected
+credentials, or build a new binding for a different principal. Start a new
+run with a fresh continuation ID and approval-required permissions. Review
+and approve the new request before resuming it.
 
 The optional OTel SDK remains application-owned. Set client `trace: true` to
 propagate trace context. Select `:local`, `:trusted` or a predicate of
@@ -1277,7 +1287,8 @@ settings: stock never sent them, and they now reject.
 To attach audio, use `:gemini_v1` with catalogue `:audio` input and pass a
 Base64 `file` part such as `media_type: "audio/wav"`. Use an exact supported
 MIME and keep each clip within 1 MiB decoded. The existing message and
-continuation codecs retain the attachment as a file part, including its
+continuation codecs validate the Base64 syntax without decoding at admission.
+They retain the attachment as a file part, including its
 optional filename. [Audio input](models-and-limits.md#attach-audio-to-a-gemini-turn)
 
 Finish pending Chat tool runs that lack endpoint evidence using the original

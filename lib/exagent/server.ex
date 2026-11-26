@@ -944,7 +944,7 @@ defmodule ExAgent.Server do
       guards = ExAgent.Run.Capabilities.guardrails!(agent.capabilities)
 
       definition_output_guarded? =
-        agent.output != :text or agent.output_validators != [] or agent.handoffs != [] or
+        AcceptedRows.guarded_definition?(agent) or
           Enum.any?(guards, &(&1.stage == :output)) or
           (not is_nil(prepared.continuation) and
              ExAgent.Continuation.GuardrailEvidence.guarded?(guards))

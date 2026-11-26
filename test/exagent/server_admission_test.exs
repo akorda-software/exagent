@@ -478,6 +478,10 @@ defmodule ExAgent.ServerAdmissionTest do
     @store store
     test "#{mode} Store arbitrates competing owners, links C7 and preserves queued intent across restart" do
       opts = opts(self()) ++ [continuation: config(@mode), store: @store]
+
+      :ok =
+        PubSub.subscribe({PubSub.Local, []}, Event.agent_topic(opts[:agent_id], opts[:namespace]))
+
       {:ok, a} = Server.start_link(opts)
       {:ok, b} = Server.start_link(opts)
       key = Server.new_admission_key()
@@ -488,9 +492,14 @@ defmodule ExAgent.ServerAdmissionTest do
 
       a_call = Task.async(fn -> submit.(a) end)
       b_call = Task.async(fn -> submit.(b) end)
-      assert {:ok, %{run_id: run}} = ack = Task.await(a_call)
-      assert Task.await(b_call) == ack
-      assert_receive {:effect, _}, 2_000
+      assert {:ok, %{run_id: run}} = ack = Task.await(a_call, :infinity)
+      assert Task.await(b_call, :infinity) == ack
+
+      receive do
+        {:effect, _worker} -> :ok
+        {:exagent_event, %Event{type: :run_failed, run_id: ^run}} = event -> flunk(inspect(event))
+      end
+
       scoped = Store.scoped(@store, opts[:namespace])
 
       assert {:ok, %{"execution" => %{"run_id" => ^run}}} =
