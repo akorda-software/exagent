@@ -43,6 +43,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   its result and retains an uncertain outcome for reconciliation.
   [Migration](guides/migration.md#adopt-decision-classifiers)
 
+- **Bounded tool programs and heap thresholds.** The candidate
+  `ExAgent.Tool.CodeMode` capability chains explicitly enrolled, offered JSON
+  function tools in sync and streaming runs. Each step is admitted through
+  the regular tool pipeline and spends a tool call. The program returns its
+  last accepted value, and C7 rejects the capability at admission.
+  `Tool.max_heap_bytes` sets an optional BEAM task threshold in all agent
+  tool batches. A timer expiry and an unconfirmed task kill retain distinct
+  diagnostics. [Migration](guides/migration.md#set-tool-heap-thresholds-and-adopt-code-mode)
+
 - **Bounded logical model labels.** The `model` metadata on logical request
   events uses the same 256-byte bound and `"other"` fallback as model attempts.
   [Migration](guides/migration.md#measure-model-attempts)

@@ -8,10 +8,13 @@ defmodule ExAgent.Run.ToolBatch do
   alias ExAgent.Message.Part.ToolReturn
   alias ExAgent.Message.Request
   alias ExAgent.ExecutionScope
+  alias ExAgent.Retention
   alias ExAgent.Continuation.{GuardrailEvidence, HandoffJournal, Writer}
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run
   alias ExAgent.Run.{Handoff, Loop, Output, Result, ToolExecution}
+
+  @phase :exagent_tool_phase
 
   def handle_tool_calls(tool_calls, %Run{} = state) do
     if Handoff.conflict?(state, tool_calls),
@@ -203,19 +206,19 @@ defmodule ExAgent.Run.ToolBatch do
   # All admitted outcomes are collected before deciding whether to continue.
   # A task publishes its successful effect before running fallible after-hooks,
   # so even a timeout in that hook cannot erase the completed operation.
-  defp execute_function_tools(calls, %Run{} = state) do
+  defp execute_function_tools(calls, %Run{} = state, base_ctx \\ nil) do
     # A live tool batch can contain queued calls or several exclusive groups.
     # Fence new work on a trip while already dispatched calls settle. Durable
     # compositions have their own persisted fatal frontier at admission.
     state =
-      if is_nil(state.continuation) and
+      if is_nil(state.continuation) and is_nil(state.tool_guardrail_stop) and
            Enum.any?(state.guardrails, &(&1.stage in [:tool_input, :tool_output])) do
         %{state | tool_guardrail_stop: :atomics.new(1, [])}
       else
         state
       end
 
-    base_ctx = Run.build_context(state)
+    base_ctx = base_ctx || Run.build_context(state)
     owner = self()
     batch_ref = make_ref()
     state = batch_progress(state, calls, %{})
@@ -402,6 +405,42 @@ defmodule ExAgent.Run.ToolBatch do
     {parts, Enum.reverse(controls), transfer, timing, state}
   end
 
+  def run_nested(call, ctx, %Run{continuation: nil} = state) do
+    {:effect, _, scope, _, deadline, _} = Process.get(@phase)
+    scope = ExecutionScope.limit_deadline(scope, deadline)
+    request = state.model_request_id
+
+    # A separate admission under the already reserved model request, like a
+    # retry after a lost read. The enclosing exclusive tool holds its slot.
+    with :ok <- check_nested_deadline(scope),
+         :ok <- Retention.check(call, state.max_payload_bytes, :hook),
+         :ok <- ExecutionScope.admit_retry_tool(scope, call.tool_call_id, request) do
+      state = %{
+        state
+        | execution_scope: scope,
+          on_progress: nil,
+          trace_context: ctx.trace_context
+      }
+
+      ctx = %{ctx | execution_scope: scope, deadline: scope.deadline}
+
+      {[part], [{retry?, reason}], nil, _timing, _state} =
+        execute_function_tools([call], state, ctx)
+
+      if part.status == :unknown do
+        ExecutionScope.retain_uncertain_tool_usage(scope, {request, call.tool_call_id})
+      end
+
+      {:ok, part, retry?, reason}
+    end
+  end
+
+  defp check_nested_deadline(scope) do
+    if ExecutionScope.remaining_timeout(scope, :infinity) > 0,
+      do: :ok,
+      else: {:error, :deadline_exceeded}
+  end
+
   defp publish_returns(parts, timing, state) do
     Enum.each(Enum.zip(parts, timing), fn {part, {duration, duration_measured?}} ->
       # A call waiting for approval finishes in the attempt that executes it.
@@ -473,6 +512,8 @@ defmodule ExAgent.Run.ToolBatch do
         {part, false, {:tool_execution_failed, call.tool_name, {:exit, reason}}}
 
       state.continuation_version in [10, 11] or MapSet.member?(dispatched, call.tool_call_id) ->
+        retain_capped_usage(state, call)
+
         {ToolExecution.interrupted_return(call), false,
          {:tool_execution_failed, call.tool_name, {:exit, reason}}}
 
@@ -486,12 +527,29 @@ defmodule ExAgent.Run.ToolBatch do
     end
   end
 
+  defp retain_capped_usage(%Run{continuation: nil} = state, call) do
+    case ToolExecution.find_tool(state, call.tool_name) do
+      %Tool{max_heap_bytes: bytes} when is_integer(bytes) ->
+        ExecutionScope.retain_uncertain_tool_usage(
+          state.execution_scope,
+          {state.model_request_id, call.tool_call_id}
+        )
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp retain_capped_usage(_state, _call), do: :ok
+
   # Results stay in call order: groups preserve it, and run one after another.
   defp tool_batch_groups(calls, state) do
     calls
     |> Enum.map(fn call ->
       tool = ToolExecution.find_tool(state, call.tool_name)
-      {{call, tool_timeout(tool, state.tool_timeout)}, exclusive_tool?(tool)}
+      heap = heap_options(tool)
+      timer_status = if heap, do: :atomics.new(1, [])
+      {{call, tool_timeout(tool, state.tool_timeout), heap, timer_status}, exclusive_tool?(tool)}
     end)
     |> Enum.chunk_while(
       [],
@@ -526,8 +584,9 @@ defmodule ExAgent.Run.ToolBatch do
     outcomes =
       entries
       |> Task.async_stream(
-        fn {call, timeout} ->
-          {call.tool_call_id, execute_timed_tool(call, execute_call, scope, timeout)}
+        fn {call, timeout, heap, timer_status} ->
+          outcome = execute_timed_tool(call, execute_call, scope, timeout, heap, timer_status)
+          {call.tool_call_id, outcome}
         end,
         max_concurrency: concurrency,
         ordered: false,
@@ -547,54 +606,72 @@ defmodule ExAgent.Run.ToolBatch do
 
           {id, {:ok, result}}
 
-        # The task's own timer stops it with an untrappable kill.
-        {:exit, {{call, _timeout}, :killed}} ->
+        # Without a heap override, the task's own timer sends the kill.
+        {:exit, {{call, _, nil, nil}, :killed}} ->
           {call.tool_call_id, {:exit, :timeout}}
 
-        {:exit, {{call, _timeout}, reason}} ->
+        {:exit, {{call, _, _heap, timer_status}, :killed}} ->
+          reason = if :atomics.get(timer_status, 1) == 1, do: :timeout, else: :killed
+          {call.tool_call_id, {:exit, reason}}
+
+        {:exit, {{call, _, _, _}, reason}} ->
           {call.tool_call_id, {:exit, reason}}
       end)
 
-    Enum.map(entries, fn {call, _timeout} ->
+    Enum.map(entries, fn {call, _timeout, _heap, _timer_status} ->
       {Map.fetch!(outcomes, call.tool_call_id), call}
     end)
   end
-
-  @phase :exagent_tool_phase
 
   # The admission (hooks, validation, permissions, `:approve`) runs under its
   # own timer, within the run deadline; `dispatch/3` rearms it for the effect.
   # A kill stops the task even when it traps exits. A later wave may have spent
   # part of its deadline waiting for a slot.
-  defp execute_timed_tool(call, execute_call, scope, timeout) do
+  defp execute_timed_tool(call, execute_call, scope, timeout, heap, timer_status) do
     case ExecutionScope.remaining_timeout(scope, timeout) do
       0 ->
         :slot_expired
 
       remaining ->
-        arm_timer(:admission, scope, timeout, remaining)
+        if heap, do: Process.flag(:max_heap_size, heap)
+        arm_timer(:admission, scope, timeout, remaining, timer_status)
 
         try do
           execute_call.(call)
         after
           case Process.delete(@phase) do
-            {_, timer, _, _, _} -> :timer.cancel(timer)
+            {_, timer, _, _, _, _} -> :timer.cancel(timer)
             nil -> :ok
           end
         end
     end
   end
 
-  defp arm_timer(phase, scope, timeout, remaining) do
+  defp arm_timer(phase, scope, timeout, remaining, timer_status) do
     deadline = System.monotonic_time(:millisecond) + remaining
-    {:ok, timer} = :timer.kill_after(remaining)
-    Process.put(@phase, {phase, timer, scope, timeout, deadline})
+    {:ok, timer} = kill_after(remaining, timer_status)
+    Process.put(@phase, {phase, timer, scope, timeout, deadline, timer_status})
+  end
+
+  defp kill_after(remaining, nil), do: :timer.kill_after(remaining)
+
+  defp kill_after(remaining, timer_status) do
+    task = self()
+
+    expire = fn ->
+      if Process.alive?(task) do
+        :atomics.put(timer_status, 1, 1)
+        Process.exit(task, :kill)
+      end
+    end
+
+    :timer.apply_after(remaining, :erlang, :apply, [expire, []])
   end
 
   @doc false
   def remaining_tool_time do
     case Process.get(@phase) do
-      {_, _, _, _, deadline} -> max(deadline - System.monotonic_time(:millisecond), 0)
+      {_, _, _, _, deadline, _} -> max(deadline - System.monotonic_time(:millisecond), 0)
       nil -> :infinity
     end
   end
@@ -605,14 +682,21 @@ defmodule ExAgent.Run.ToolBatch do
   # (`:not_executed`), and one stopped later may have (`:unknown`).
   def dispatch(owner, batch_ref, call_id) do
     case Process.get(@phase) do
-      {:admission, timer, scope, timeout, _deadline} ->
+      {:admission, timer, scope, timeout, _deadline, timer_status} ->
         send(owner, {:exagent_tool_dispatched, batch_ref, self(), call_id})
 
         receive do
           {^batch_ref, :dispatched, ^call_id} ->
             :timer.cancel(timer)
-            arm_timer(:effect, scope, timeout, ExecutionScope.remaining_timeout(scope, timeout))
-            :ok
+
+            case ExecutionScope.remaining_timeout(scope, timeout) do
+              0 ->
+                {:error, :deadline_exceeded}
+
+              remaining ->
+                arm_timer(:effect, scope, timeout, remaining, timer_status)
+                :ok
+            end
 
           {^batch_ref, :stopped, ^call_id} ->
             :stopped
@@ -623,7 +707,18 @@ defmodule ExAgent.Run.ToolBatch do
     end
   end
 
-  defp dispatched?, do: match?({:effect, _, _, _, _}, Process.get(@phase))
+  defp dispatched?, do: match?({:effect, _, _, _, _, _}, Process.get(@phase))
+
+  defp heap_options(%Tool{max_heap_bytes: bytes}) when is_integer(bytes) do
+    %{
+      size: div(bytes, :erlang.system_info(:wordsize)),
+      kill: true,
+      error_logger: false,
+      include_shared_binaries: true
+    }
+  end
+
+  defp heap_options(_tool), do: nil
 
   defp tool_timeout(%Tool{timeout: timeout}, _default) when is_integer(timeout) and timeout > 0,
     do: timeout

@@ -391,7 +391,8 @@ defmodule ExAgent.Run.Restore do
       instructions: state.agent.instructions
     }
 
-    with :ok <- ExAgent.Continuation.Frame.validate_output(state.continuation_frame, params),
+    with :ok <- ExAgent.Tool.CodeMode.check_durable(state.agent),
+         :ok <- ExAgent.Continuation.Frame.validate_output(state.continuation_frame, params),
          do: restore_retry_request(%{state | params: params})
   rescue
     _ -> {:error, :invalid_continuation_configuration}

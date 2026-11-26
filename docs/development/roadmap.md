@@ -20,6 +20,15 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   la tool y conserva los efectos inciertos. Evidencia offline con OpenAI y
   Gemini en loopback, ETS y PostgreSQL privado. Pendiente G3 de proveedor.
   [Guía](../guides/models-and-limits.md#classify-with-a-decision-model)
+- **Programas de tools y umbral de heap (ola 26, propuesta 12).**
+  `Tool.CodeMode` encadena funciones JSON ofrecidas en sync y stream.
+  Cada paso conserva la admisión y el cómputo ordinarios. C7 rechaza el
+  programa a la entrada. El umbral opcional `Tool.max_heap_bytes` cubre
+  las tareas ordinarias y durables. Tests de permisos, plazos y resultados
+  retenidos, con matriz de acuses en ETS y PostgreSQL privado.
+  Quedan la cualificación de proveedores para el programa y el diario
+  necesario para las lecturas durables.
+  [Guía](../guides/tools-and-output.md#chain-tools-in-a-program)
 
 - **Estabilidad de la API (ola 25, punto 2).** §3, la guía de soporte y
   los moduledocs distinguen estable, candidata e interna. ExDoc agrupa las

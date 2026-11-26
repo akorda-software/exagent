@@ -152,7 +152,11 @@ changelog. Los contratos públicos nuevos parten como candidatos.
 | Núcleo | `ExAgent`, `Result`, `RunContext`, `RunError`, `RunPaused`, `RequestError`, `ModelRetry`, `UsageLimits`, `CostGuard` | — |
 | Mensajes | `Message`, `Message.Request`, `Message.Response`, `Message.Usage`, `Message.Part` y sus partes. El historial y su códec JSON son portables y versionados. | `Message.Citation` y `Message.Citation.Range` |
 | Modelos y cuotas | `Model`, `ModelProfile`, `ModelSettings`, `ModelRequestParameters`, `Models.ReqLLM`, `Models.Fallback`, `Models.Test`, `RateLimiter`, `RateLimiter.Adapter`, `RateLimiter.Postgres`. Los perfiles ReqLLM tienen la cobertura indicada en la [guía de modelos](../guides/models-and-limits.md). | — |
+
 | Tools y extensiones | `Tool`, `Tools`, `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest` | `Guardrail`, `Judge`, `Classifier` y sus adaptadores, `Tool.Advisor`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore` y sus adaptadores |
+
+| Tools y extensiones | `Tool`, `Tools`, `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest` | `Guardrail`, `Judge`, `Tool.Advisor`, `Tool.CodeMode`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore` y sus adaptadores |
+
 | Runtime y eventos | `Server` y `Server.Snapshot`, `AgentSupervisor`, `Conversations` y `Conversations.Registry`, `Runtime`, `PubSub` y sus adaptadores, `Event`, `Telemetry` | `Steering` |
 | Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy` y sus políticas, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
 | Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Store.ContractCase`, `Continuation.DeferredCall`, `Continuation.Recovery` |
@@ -486,6 +490,24 @@ huella de continuación. En un run, `ctx.call_ref` identifica la llamada
 lógica y `ctx.idempotency_key` lleva la misma clave desde el primer despacho.
 El protocolo MCP usa `readOnlyHint: true` para clasificar las lecturas. Sus
 anotaciones son pistas que requieren la confianza del host. [Especificación MCP](https://modelcontextprotocol.io/specification/2025-06-18/schema#toolannotations)
+
+`Tool.CodeMode` encadena llamadas con un programa JSON acotado. Cada
+paso selecciona una función JSON ordinaria del inventario ofrecido y de
+la lista explícita del host. Un binding toma parte o todo el resultado
+aceptado de una llamada anterior. La tarea exclusiva del programa usa
+su propio plazo y heap. Los pasos usan las tareas, permisos, revisores,
+guardrails, reservas y contabilidad de una llamada ordinaria. Sus eventos
+llevan referencias propias. El historial del modelo contiene la llamada
+del programa y su resultado final. C7 rechaza esta capacidad antes de
+admitir la definición. Un diario de pasos daría evidencia para incorporar
+lecturas durables. [Guía del programa](../guides/tools-and-output.md#chain-tools-in-a-program)
+
+`Tool.max_heap_bytes` instala un umbral local en la tarea antes de la
+admisión. El BEAM lo evalúa durante el GC e incluye binarios compartidos.
+El acuse marca un efecto confirmado aunque muera la tarea durante el
+procesamiento del resultado. El plazo mantiene su motivo `:timeout`.
+Una terminación sin evidencia de vencimiento conserva `:killed`.
+El umbral se toma de la definición activa, incluso al reanudar.
 
 `ExAgent.Sandbox` genera tools ordinarias de ejecución y consulta para un
 ámbito autenticado. El host fija los montajes de solo lectura, la red
@@ -3155,6 +3177,24 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Las pruebas usan ETS y PostgreSQL privado con ambos
   layouts. Cubren el horizonte renovado, dos recuperadores, la conciliación
   de escrituras, el rechazo del replay y una adopción tras el drenaje.
+
+### 2026-11-26 — Programas de tools y umbral de heap (ola 26, propuesta 12)
+
+- **Problema.** Encadenar un retorno intermedio exigía otra petición de
+  modelo. El timeout de una tool acotaba el tiempo de su tarea.
+- **Decisión.** Una capability candidata ejecuta una secuencia JSON
+  finita y resuelve bindings desde valores aceptados. Cada paso comparte
+  la autoridad y el presupuesto de la petición. `max_heap_bytes` aplica
+  el umbral de OTP, incluidos los binarios compartidos.
+- **Alternativas.** Reservar los lenguajes generales para Sandbox reduce
+  la superficie del intérprete embebido. El replay de un programa C7
+  requiere identidad, reservas y evidencia persistida por paso.
+- **Impacto y migración.** El host opta por CodeMode en agentes live y
+  fija los umbrales en las tools que los necesitan. C7 lee los controles
+  operativos de la definición activa. [Migración](../guides/migration.md#set-tool-heap-thresholds-and-adopt-code-mode)
+- **Evidencia.** Las pruebas cubren uso y plazas, inventario ofrecido,
+  guardrails, referencias y terminación de tareas. La matriz C7 verifica
+  los acuses de agente, Composition y Flow con ETS y PostgreSQL.
 
 ### 2026-11-26 — Latidos C7 con PostgreSQL bajo carga (ola 25, carga 4)
 

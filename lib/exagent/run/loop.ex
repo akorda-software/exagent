@@ -34,9 +34,11 @@ defmodule ExAgent.Run.Loop do
   end
 
   def check_structural_projection(agent) do
-    if agent.context_overflow || Enum.any?(agent.capabilities, &MemoryCapability.preloads?/1),
-      do: {:error, {:unsupported, :composition_request_projection}},
-      else: :ok
+    with :ok <- Tool.CodeMode.check_durable(agent) do
+      if agent.context_overflow || Enum.any?(agent.capabilities, &MemoryCapability.preloads?/1),
+        do: {:error, {:unsupported, :composition_request_projection}},
+        else: :ok
+    end
   end
 
   def prepare_run(state) do
@@ -48,9 +50,8 @@ defmodule ExAgent.Run.Loop do
         state.continuation && state.agent.handoffs != [] && is_nil(state.handoff_journal) ->
           {:error, {:unsupported, :continuation_handoff}}
 
-        state.continuation_version in [10, 11] &&
-            check_structural_projection(state.agent) != :ok ->
-          {:error, {:unsupported, :composition_request_projection}}
+        state.continuation_version in [10, 11] ->
+          check_structural_projection(state.agent)
 
         state.continuation && state.agent.context_overflow ->
           {:error, {:unsupported, :context_overflow_recovery}}

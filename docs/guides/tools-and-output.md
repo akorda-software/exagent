@@ -217,6 +217,60 @@ its pixels. ExAgent events, text transcripts and OpenTelemetry use the notice
 even for images kept in history. The host's actual run result and C7 record
 contain the accepted media. See [qualified transports](models-and-limits.md#image-results-from-tools).
 
+## Chain tools in a program
+
+Add `ExAgent.Tool.CodeMode.new(tools: names)` to a live agent's capabilities.
+The model can call `run_tool_program` to run several offered JSON function
+tools in order, using accepted values from one as arguments to another.
+
+```elixir
+lookup = ExAgent.Tool.new(
+  name: "lookup",
+  effect: :read,
+  call: fn _ctx, _args -> %{"id" => 7} end
+)
+
+describe = ExAgent.Tool.new(
+  name: "describe",
+  effect: :read,
+  call: fn _ctx, %{"id" => id} -> "Record #{id}" end
+)
+
+program = %ExAgent.Message.Part.ToolCall{
+  tool_name: "run_tool_program",
+  tool_call_id: "example-program",
+  args: %{"calls" => [
+    %{"tool" => "lookup", "args" => %{}},
+    %{"tool" => "describe", "args" => %{}, "bindings" => %{"id" => [0, "id"]}}
+  ]}
+}
+
+agent = ExAgent.new(
+  model: %ExAgent.Models.Test{script: [{:tool_calls, [program]}, "Done"]},
+  tools: [lookup, describe],
+  capabilities: [ExAgent.Tool.CodeMode.new(tools: ["lookup", "describe"])]
+)
+
+{:ok, %{tool_calls: 3}} = ExAgent.run(agent, "Describe the matching record")
+```
+
+A binding adds an argument to `args`. The first number selects an earlier
+call by its zero-based index. Add string keys and zero-based array indices
+to select a value within that result. The program returns the last accepted
+value. A missing path, denial or retryable nested rejection stops the
+program with a tool error. Earlier calls may have completed.
+
+Each step passes through the regular schema checks, hooks, permissions,
+approval and guardrails. The program and each admitted nested call count
+toward the run's tool budget. Nested receipts reach the stream under their
+own call references. The conversation history carries the program call
+and its return.
+
+The program runs in an exclusive tool task with a step limit, a timeout
+and a heap threshold. Each nested task still uses its own execution controls,
+within the program and run deadlines. The supported steps are ordinary
+JSON function tools. Persisted continuations reject code mode at admission.
+
 ## Run code in an isolated sandbox
 
 `ExAgent.Sandbox` generates ordinary tools over an adapter selected by your
@@ -503,8 +557,7 @@ active calls per group defaults to `System.schedulers_online()`. Set
 `max_concurrent_tools: 4` on the agent for a fixed limit. A positive value
 provided to the run overrides the agent default. Waiting calls start when a
 slot opens within the run deadline. Each call is bounded by the agent's `:tool_timeout`
-(30 seconds by default). Two optional
-`ExAgent.Tool` fields refine that per tool:
+(30 seconds by default). Configure individual calls through `ExAgent.Tool`.
 
 ```elixir
 write = ExAgent.Tool.new(
@@ -512,7 +565,8 @@ write = ExAgent.Tool.new(
   parameters_json_schema: %{type: "object"},
   call: fn _ctx, args -> MyApp.Files.write(args) end,
   concurrency: :exclusive,
-  timeout: 5_000
+  timeout: 5_000,
+  max_heap_bytes: 8_388_608
 )
 
 tools = [write | Enum.map(DocumentationTools.tools(), &%{&1 | timeout: 2_000})]
@@ -529,10 +583,18 @@ an `:unknown` outcome, which fails the run with `{:tool_execution_failed, name,
 {:exit, :timeout}}`; use `ExAgent.Jobs` for work that may outlast it. Results
 keep the order the model requested.
 
+Set `max_heap_bytes` to a threshold applied by the BEAM task at garbage
+collection. ExAgent rounds the threshold down to whole words and asks the
+VM to count shared binaries. A terminated task reports `{:exit, :killed}`
+when the timer has no expiry evidence. Before dispatch the call is
+`:not_executed` in a live batch. After dispatch an unconfirmed result is
+`:unknown`. A recorded receipt survives termination during a result hook.
+The default is `nil`, which inherits the VM policy. [OTP heap accounting](https://www.erlang.org/doc/apps/erts/erlang.html)
+
 Ordering applies to the calls executed in one attempt: a call that pauses for
 [approval](durability-and-approvals.md) does not hold back later calls of the
-same response. Neither field is sent to the model or included in persisted
-continuation fingerprints, so a resumed run uses the current definition, even
+same response. The controls are local to the executing definition. A
+resumed run uses the current tool controls, even
 when its timeout exceeds the persisted `:tool_timeout`.
 A continuation stores an explicit run-level `:max_concurrent_tools` override.
 The resume attempt can supply a fresh value.

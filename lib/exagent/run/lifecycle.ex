@@ -69,7 +69,8 @@ defmodule ExAgent.Run.Lifecycle do
   defp durable_definition(state, opts) do
     case opts[:continuation] do
       %{} = config ->
-        with :ok <- GuardrailEvidence.support(state.agent, state.guardrails, config),
+        with :ok <- ExAgent.Tool.CodeMode.check_durable(state.agent),
+             :ok <- GuardrailEvidence.support(state.agent, state.guardrails, config),
              do: ExAgent.Continuation.Delegation.check_agent_overflow(state.agent)
 
       _ ->

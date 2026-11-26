@@ -72,6 +72,12 @@ defmodule ExAgent.RunError do
   `{:unsupported, :composition_json_output_without_tool}`. Use a map output
   tool or a union of output tools for these leaves.
 
+  An agent definition with `ExAgent.Tool.CodeMode` returns
+  `{:unsupported, {:code_mode, :continuation}}` when admitted to a persisted run.
+  A capped tool task terminated by the VM reports
+  `{:tool_execution_failed, name, {:exit, :killed}}`. The ordinary admission
+  and receipt rules still determine the tool status.
+
   Live steering with a continuation returns `{:unsupported, :continuation_steering}`
   before Store IO. A rejected correction batch at a volatile request boundary
   retains the guardrail or retention reason and the preceding history.

@@ -285,7 +285,7 @@ defmodule ExAgent.Run.ToolExecution do
                   delegated_outcome(tool, ctx, state, call)
 
                 true ->
-                  invoke_outcome(tool, ctx, call, args)
+                  invoke_live(tool, ctx, state, call, args)
               end
 
             outcome = deferral(outcome, call, state)
@@ -581,8 +581,35 @@ defmodule ExAgent.Run.ToolExecution do
   # The closed `Tool.result()` table: success and `:tool_error` are confirmed
   # effects the model sees; a retry is a correctable rejection; every fatal
   # outcome carries a fixed notice, and its cause stays in the RunError reason.
-  def invoke_outcome(tool, ctx, call, args) do
-    case invoke(tool, ctx, args) do
+  defp invoke_live(
+         %Tool{code_mode: %Tool.CodeMode{} = config} = tool,
+         ctx,
+         %Run{continuation: nil} = state,
+         call,
+         args
+       ) do
+    case ExAgent.RunContext.fixture(ctx) do
+      %ExAgent.Fixture{tool_stubs: stubs} when is_map(stubs) ->
+        invoke_outcome(tool, ctx, call, args)
+
+      _ ->
+        case ExAgent.Run.CodeMode.run(config, args, ctx, state) do
+          {:stop, status, reason} ->
+            status = if status == :unknown, do: :unknown, else: :failed
+            {fatal_return(call, status), false, reason}
+
+          result ->
+            outcome(Tool.Result.normalize(result), tool, ctx, call)
+        end
+    end
+  end
+
+  defp invoke_live(tool, ctx, _state, call, args), do: invoke_outcome(tool, ctx, call, args)
+
+  def invoke_outcome(tool, ctx, call, args), do: outcome(invoke(tool, ctx, args), tool, ctx, call)
+
+  defp outcome(result, tool, ctx, call) do
+    case result do
       {:ok, value, usage} ->
         successful_outcome(tool, call, value, usage)
 

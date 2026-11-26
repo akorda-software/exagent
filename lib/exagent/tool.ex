@@ -43,7 +43,7 @@ defmodule ExAgent.Tool do
   continuation fingerprint. The provider sees only the ordinary definition.
 
   Calls from one model response run concurrently by default, bounded by the
-  agent's `:tool_timeout`. Two optional fields refine that per tool:
+  agent's `:tool_timeout`. Optional fields refine that per tool:
 
     * `timeout` — milliseconds for this tool's calls instead of the agent's
       `:tool_timeout` (still capped by the run deadline). It counts from the
@@ -58,12 +58,18 @@ defmodule ExAgent.Tool do
       runs alone: calls before it finish first and calls after it start only once
       it has finished. Use it for tools that mutate shared state (writing files,
       running migrations) while read-only tools keep running in parallel.
+    * `max_heap_bytes` — the BEAM heap threshold for the tool task, including
+      shared binaries. The default, `nil`, inherits the VM's policy. A task
+      terminated by the VM reports an exit and retains any confirmed effect.
+      The threshold is checked at garbage collection and applies to the task's
+      heap. Allocations in other processes, ETS and native resources have their
+      own lifecycles.
 
   Consecutive parallel calls run together even when their timeouts differ.
   Results always keep the model's call order. A call that pauses for approval
   does not hold back later calls in the same response: ordering applies to the
-  calls executed in one attempt. Neither field is sent to the model or recorded
-  in persisted continuation fingerprints, so a resumed run uses the current
+  calls executed in one attempt. These controls stay off the model wire and out
+  of persisted continuation fingerprints, so a resumed run uses the current
   definition, even when its timeout exceeds the persisted `:tool_timeout`.
 
       tool = ExAgent.Tool.new(name: "apply_patch", call: &patch/2, concurrency: :exclusive)
@@ -154,10 +160,12 @@ defmodule ExAgent.Tool do
             max_retries: 1,
             delegation: nil,
             execution_binding: nil,
+            code_mode: nil,
             mcp_legacy_result: nil,
             prepared_validator: nil,
             prepared_result_validator: nil,
             timeout: nil,
+            max_heap_bytes: nil,
             concurrency: :parallel
 
   @type t :: %__MODULE__{
@@ -175,6 +183,7 @@ defmodule ExAgent.Tool do
           reconcile: reconciler() | nil,
           max_retries: non_neg_integer(),
           timeout: pos_integer() | nil,
+          max_heap_bytes: pos_integer() | nil,
           concurrency: :parallel | :exclusive
         }
 
@@ -310,7 +319,7 @@ defmodule ExAgent.Tool do
   def new(opts) do
     fields =
       ~w(name description parameters_json_schema result_schema result_mode kind
-         requires_approval requires_deferral takes_ctx call effect reconcile max_retries timeout concurrency)a
+         requires_approval requires_deferral takes_ctx call effect reconcile max_retries timeout concurrency max_heap_bytes)a
 
     tool = struct(__MODULE__, ExAgent.Options.validate!(opts, "Tool", fields))
     name? = is_nil(tool.name) or (is_binary(tool.name) and tool.name != "")
@@ -374,7 +383,22 @@ defmodule ExAgent.Tool do
       when not is_integer(retries) or retries < 0,
       do: {:error, :max_retries}
 
-  def validate_execution(%__MODULE__{}), do: :ok
+  def validate_execution(%__MODULE__{max_heap_bytes: nil}), do: :ok
+
+  def validate_execution(%__MODULE__{max_heap_bytes: bytes}) do
+    if valid_heap_limit?(bytes), do: :ok, else: {:error, :max_heap_bytes}
+  end
+
+  @doc false
+  def valid_heap_limit?(bytes) when is_integer(bytes) do
+    word_bytes = :erlang.system_info(:wordsize)
+    {:min_heap_size, minimum} = :erlang.system_info(:min_heap_size)
+    # The process flag accepts a positive BEAM small integer in words.
+    maximum = :erlang.bsl(1, word_bytes * 8 - 5) - 1
+    div(bytes, word_bytes) in minimum..maximum
+  end
+
+  def valid_heap_limit?(_), do: false
 
   @doc false
   def validate_execution!(%__MODULE__{} = tool) do
@@ -419,6 +443,13 @@ defmodule ExAgent.Tool do
 
       {:error, :max_retries} ->
         ExAgent.Options.invalid!("Tool", :max_retries, "a non-negative integer")
+
+      {:error, :max_heap_bytes} ->
+        ExAgent.Options.invalid!(
+          "Tool",
+          :max_heap_bytes,
+          "nil or a byte count in the VM's allowed heap range"
+        )
     end
   end
 end

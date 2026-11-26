@@ -34,6 +34,17 @@ calls that need C7 accounting and effect receipts. Keep the classifier
 policy and adapter identity bound to that definition while runs are open.
 [Decision classifiers](models-and-limits.md#classify-with-a-decision-model)
 
+### Set tool heap thresholds and adopt code mode
+
+Set `max_heap_bytes` on tools whose task heap needs its own threshold.
+It defaults to the VM policy. Resumed tool calls take the threshold from
+their current definition. An unconfirmed task exit after dispatch still
+requires the same effect recovery as any other interrupted tool.
+
+Use `ExAgent.Tool.CodeMode` on live definitions to let the model chain
+offered JSON tools in one call. Keep persisted runs on definitions without
+this capability. [Tool programs and controls](tools-and-output.md#chain-tools-in-a-program)
+
 ### Rehearse before cutover
 
 Use scripted models and fixture tools. Work through the same boundaries the
