@@ -29,7 +29,7 @@ defmodule ExAgent.Event.Buffer do
     bytes = :erlang.external_size(event)
 
     if bytes > limits.max_bytes do
-      %{state | events: :queue.new(), event_count: 0, event_bytes: 0, event_floor: event.seq}
+      %{state | events: :gb_trees.empty(), event_count: 0, event_bytes: 0, event_floor: event.seq}
     else
       # Store one owned binary per event. Projected JSON fields may be slices
       # of another encoding, even when canonical history already owns its text.
@@ -37,7 +37,7 @@ defmodule ExAgent.Event.Buffer do
 
       %{
         state
-        | events: :queue.in({event.seq, encoded, bytes}, state.events),
+        | events: :gb_trees.insert(event.seq, {encoded, bytes}, state.events),
           event_count: state.event_count + 1,
           event_bytes: state.event_bytes + bytes
       }
@@ -47,7 +47,7 @@ defmodule ExAgent.Event.Buffer do
 
   defp trim_events(state, %{max_events: max_events, max_bytes: max_bytes} = limits) do
     if state.event_count > max_events or state.event_bytes > max_bytes do
-      {{:value, {seq, _, bytes}}, events} = :queue.out(state.events)
+      {seq, {_, bytes}, events} = :gb_trees.take_smallest(state.events)
 
       trim_events(
         %{
@@ -85,7 +85,9 @@ defmodule ExAgent.Event.Buffer do
   end
 
   defp read(state, seq, limit, remaining, head) do
-    case collect(state.events, seq, limit, remaining, []) do
+    events = :gb_trees.iterator_from(seq + 1, state.events)
+
+    case collect(events, limit, remaining, []) do
       {:ok, []} ->
         {:ok, %{items: [], cursor: head}}
 
@@ -97,18 +99,15 @@ defmodule ExAgent.Event.Buffer do
     end
   end
 
-  defp collect(_queue, _seq, 0, _remaining, acc), do: {:ok, acc}
+  defp collect(_events, 0, _remaining, acc), do: {:ok, acc}
 
-  defp collect(queue, seq, limit, remaining, acc) do
-    case :queue.out(queue) do
-      {{:value, {event_seq, _, _}}, rest} when event_seq <= seq ->
-        collect(rest, seq, limit, remaining, acc)
-
-      {{:value, {_, encoded, bytes}}, rest} when bytes - 1 <= remaining ->
+  defp collect(events, limit, remaining, acc) do
+    case :gb_trees.next(events) do
+      {_, {encoded, bytes}, rest} when bytes - 1 <= remaining ->
         event = :erlang.binary_to_term(encoded)
-        collect(rest, seq, limit - 1, remaining - (bytes - 1), [event | acc])
+        collect(rest, limit - 1, remaining - (bytes - 1), [event | acc])
 
-      {{:value, {_, _, bytes}}, _rest} when acc == [] ->
+      {_, {_, bytes}, _rest} when acc == [] ->
         {:error, {:event_too_large, bytes + 6}}
 
       _ ->

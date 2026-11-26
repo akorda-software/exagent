@@ -64,7 +64,7 @@ defmodule ExAgent.Continuation.HandoffCatalog do
              output_implementation: Enum.map(ExAgent.Output.branches!(agent.output), &branch/1),
              output_validators: Enum.map(agent.output_validators, &callback/1),
              capabilities: Enum.map(agent.capabilities, &to_string(Capabilities.impl(&1))),
-             rate_limiter: agent.rate_limiter && to_string(agent.rate_limiter),
+             rate_limiter: limiter_binding(agent.rate_limiter),
              usage: usage(agent.usage_limits),
              limits: [
                agent.max_steps,
@@ -122,6 +122,17 @@ defmodule ExAgent.Continuation.HandoffCatalog do
 
   defp usage(%UsageLimits{} = limits),
     do: Map.update!(Map.from_struct(limits), :accounting, &to_string/1)
+
+  defp limiter_binding(nil), do: nil
+  defp limiter_binding(name) when is_atom(name), do: Atom.to_string(name)
+
+  defp limiter_binding({:via, Registry, {registry, key, _value}}),
+    do: limiter_binding({:via, Registry, {registry, key}})
+
+  defp limiter_binding(reference) do
+    bytes = :erlang.term_to_binary(reference, [:deterministic, {:minor_version, 2}])
+    ["reference", Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)]
+  end
 
   defp model_identity(model) do
     # The durable catalog binds this profile projection. Discovery flags can grow independently.

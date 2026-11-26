@@ -100,12 +100,65 @@ defmodule ExAgent.RateLimiterTest do
       end
     end
 
-    assert_raise ArgumentError, fn -> ExAgent.new(model: "test", rate_limiter: self()) end
+    for invalid <- [{:global, __MODULE__}, {:via, Registry, :invalid}, {:via, "registry", "a"}] do
+      assert_raise ArgumentError, ~r/:rate_limiter/, fn ->
+        ExAgent.new(model: "test", rate_limiter: invalid)
+      end
+    end
+
+    assert_raise ArgumentError, ~r/:name/, fn ->
+      RateLimiter.child_spec(name: self(), limits: %{"p" => [rpm: 1]})
+    end
 
     assert {:error, %RunError{reason: :rate_limiter_unavailable, partial: %{request_count: 0}}} =
              run(agent(model("x", :ok)))
 
     refute_received {:io, _, _}
+  end
+
+  test "via names isolate tenant quotas and follow replacements while a PID selects one owner",
+       %{clock: clock} do
+    registry = __MODULE__.TenantRegistry
+    start_supervised!({Registry, keys: :unique, name: registry})
+    a = {:via, Registry, {registry, "tenant-a"}}
+    b = {:via, Registry, {registry, "tenant-b"}}
+
+    child = fn name ->
+      {RateLimiter,
+       name: name, limits: %{"provider" => [rpm: 1]}, clock: fn -> :atomics.get(clock, 1) end}
+    end
+
+    first = start_supervised!(child.(a))
+    start_supervised!(child.(b))
+    by_name = ExAgent.new(model: model("via", :ok), rate_limiter: a)
+    by_pid = ExAgent.new(model: model("pid", :ok), rate_limiter: first)
+    tenant_b = ExAgent.new(model: model("other", :ok), rate_limiter: b)
+
+    assert {:ok, %{request_count: 1}} = run(by_name, stream_text: true)
+    assert {:ok, %{request_count: 1}} = run(tenant_b)
+
+    assert {:error, %{reason: {:rate_limited, "provider", 60_000}}} =
+             run(by_pid, deadline: deadline())
+
+    assert :ok = RateLimiter.reset_cooldown(a, "provider")
+    assert {:error, :unknown_key} = RateLimiter.reset_cooldown(first, "other")
+    stop_supervised!(a)
+
+    assert {:error, :rate_limiter_unavailable} = RateLimiter.reset_cooldown(a, "provider")
+    assert {:error, :rate_limiter_unavailable} = RateLimiter.reset_cooldown(first, "provider")
+    assert {:error, %{reason: :rate_limiter_unavailable}} = run(by_name)
+    assert {:error, %{reason: :rate_limiter_unavailable}} = run(by_pid)
+
+    replacement = start_supervised!(child.(a))
+    assert replacement != first
+    assert {:ok, %{request_count: 1}} = run(by_name)
+    assert {:error, %{reason: :rate_limiter_unavailable}} = run(by_pid)
+
+    stop_supervised!(a)
+    stop_supervised!(b)
+    stop_supervised!(registry)
+    assert {:error, :rate_limiter_unavailable} = RateLimiter.reset_cooldown(a, "provider")
+    assert {:error, %{reason: :rate_limiter_unavailable}} = run(by_name)
   end
 
   test "fallback preserves the request deadline in preflight and reserves only the selected leaf",
@@ -446,21 +499,49 @@ defmodule ExAgent.RateLimiterTest do
     assert {:error, :deadline_exceeded} = RateLimiter.started(authorized)
   end
 
+  test "the earliest deadline timer follows cancellation and ignores stale deliveries",
+       %{clock: clock} do
+    pid = start(clock, %{"provider" => [concurrency: 2]})
+    identity = {"provider", "a"}
+    later = System.monotonic_time(:millisecond) + 4_295_000_000
+    assert {:ok, long} = RateLimiter.reserve(pid, identity, 1, 1, later)
+    assert %{deadline_timer: {^later, long_timer}} = :sys.get_state(pid)
+
+    earlier = deadline()
+    assert {:ok, short} = RateLimiter.reserve(pid, identity, 1, 1, earlier)
+    assert %{deadline_timer: {^earlier, short_timer}} = :sys.get_state(pid)
+    assert Process.read_timer(long_timer) == false
+    send(pid, {:timeout, long_timer, :expire})
+    assert %{deadline_timer: {^earlier, ^short_timer}} = :sys.get_state(pid)
+
+    assert :ok = RateLimiter.finish(short, :unused)
+    assert %{deadline_timer: {^later, new_timer}} = :sys.get_state(pid)
+    assert new_timer != long_timer
+    send(pid, {:timeout, short_timer, :expire})
+
+    assert :ok = RateLimiter.dispatch(long)
+    assert :ok = RateLimiter.started(long)
+    assert :ok = RateLimiter.finish(long, :unknown)
+    assert %{deadline_timer: nil, deadlines: deadlines} = :sys.get_state(pid)
+    assert :gb_trees.is_empty(deadlines)
+  end
+
   test "delayed start and terminal survive an earlier expiry message for their permit", %{
     clock: clock
   } do
     pid = start(clock, %{"provider" => [rpm: 1, concurrency: 1]})
     limit = soon()
 
-    assert {:ok, {^pid, ref, _, _} = permit} =
+    assert {:ok, permit} =
              RateLimiter.reserve(__MODULE__, {"provider", "a"}, 1, 1, limit)
 
     assert :ok = RateLimiter.dispatch(permit)
+    assert %{deadline_timer: {^limit, timer}} = :sys.get_state(pid)
     :ok = :sys.suspend(pid)
 
     try do
       # Force the expiry to be handled first when the limiter wakes after the deadline.
-      send(pid, {:expire, ref})
+      send(pid, {:timeout, timer, :expire})
       assert :ok = RateLimiter.started(permit)
       assert {:error, :deadline_exceeded} = RateLimiter.finish(permit, :unknown)
     after
@@ -469,6 +550,57 @@ defmodule ExAgent.RateLimiterTest do
 
     assert {:error, {:rate_limited, "provider", 60_000}} =
              RateLimiter.reserve(__MODULE__, {"provider", "a"}, 1, 1, deadline())
+  end
+
+  for {settlement, tokens} <- [before_down: 3, after_down: 40] do
+    @tag settlement: settlement, charged_tokens: tokens
+    test "settlement #{settlement} accounts once and releases exactly one slot",
+         %{clock: clock, settlement: settlement, charged_tokens: tokens} do
+      server = start(clock, %{"provider" => [tpm: 100, concurrency: 1]})
+      identity = {"provider", "a"}
+      parent = self()
+
+      {holder, monitor} =
+        spawn_monitor(fn ->
+          {:ok, {^server, ref, _, _} = permit} = RateLimiter.reserve(server, identity, 40, 0, nil)
+          :ok = RateLimiter.dispatch(permit)
+          :ok = RateLimiter.started(permit)
+          send(parent, {:permit, self(), permit})
+
+          receive do
+            :leave ->
+              # The terminal is sent from the owner before its exit signal.
+              if settlement == :before_down do
+                :gen_server.send_request(server, {:finish, ref, {3, nil}})
+              end
+          end
+        end)
+
+      assert_receive {:permit, ^holder, permit}, 2_000
+      :ok = :sys.suspend(server)
+
+      waiter =
+        try do
+          waiter = :gen_server.send_request(server, {:reserve, identity, 1, 0, nil})
+          send(holder, :leave)
+          assert_receive {:DOWN, ^monitor, :process, ^holder, :normal}, 2_000
+          waiter
+        after
+          :ok = :sys.resume(server)
+        end
+
+      assert {:reply, {:ok, next}} = :gen_server.receive_response(waiter, 2_000)
+      assert :ok = RateLimiter.finish(permit, {99, nil})
+      assert :ok = RateLimiter.finish(next, :unused)
+
+      state = :sys.get_state(server)
+      assert map_size(state.leases) == 0
+
+      assert %{active: 0, pending_requests: 0, window: %{60_000 => {1, ^tokens}}} =
+               state.buckets["provider"]
+
+      assert {:monitors, []} = Process.info(server, :monitors)
+    end
   end
 
   for mode <- [:buffered, :stream], known? <- [true, false] do
@@ -708,6 +840,33 @@ defmodule ExAgent.RateLimiterTest do
     assert_receive {:io, "a", pid}
     send(pid, :release)
     assert {:ok, _} = Task.await(two)
+  end
+
+  test "an expired follower frees a queue slot and live followers cannot bypass the head",
+       %{clock: clock} do
+    server = start(clock, %{"provider" => [tpm: 10]}, max_queue: 3)
+    identity = {"provider", "a"}
+    assert {:ok, held} = RateLimiter.reserve(server, identity, 5, 0, nil)
+    first = :gen_server.send_request(server, {:reserve, identity, 8, 0, nil})
+    expired = :gen_server.send_request(server, {:reserve, identity, 4, 0, soon()})
+    second = :gen_server.send_request(server, {:reserve, identity, 5, 0, deadline()})
+
+    assert {:error, {:rate_limited, "provider", :queue_full}} =
+             RateLimiter.reserve(server, identity, 1, 0, nil)
+
+    assert {:reply, {:error, :deadline_exceeded}} = :gen_server.receive_response(expired, 2_000)
+    last = :gen_server.send_request(server, {:reserve, identity, 6, 0, nil})
+
+    assert :ok = RateLimiter.finish(held, :unused)
+    assert {:reply, {:ok, permit}} = :gen_server.receive_response(first, 2_000)
+    assert :timeout = :gen_server.wait_response(second, 0)
+    assert :timeout = :gen_server.wait_response(last, 0)
+    assert :ok = RateLimiter.finish(permit, :unused)
+    assert {:reply, {:ok, permit}} = :gen_server.receive_response(second, 2_000)
+    assert :timeout = :gen_server.wait_response(last, 0)
+    assert :ok = RateLimiter.finish(permit, :unused)
+    assert {:reply, {:ok, permit}} = :gen_server.receive_response(last, 2_000)
+    assert :ok = RateLimiter.finish(permit, :unused)
   end
 
   defp soon, do: System.monotonic_time(:millisecond) + 600

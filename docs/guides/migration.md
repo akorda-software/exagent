@@ -43,6 +43,15 @@ run headers before enabling the new operator pages. Apply the schema to
 every C7 writer's table before switching writers.
 [Run header migration](#postgresql-continuation-run-headers)
 
+### Register per-tenant limiters
+
+Applications can use `{:via, Registry, {registry, tenant_id}}` in the
+limiter child specification and in the agent's `:rate_limiter` option.
+Existing registered atoms continue to work. A local PID targets one owner.
+For an unfinished persisted handoff, retain its configured limiter reference.
+Use a stable registered name when the handoff must reopen after process
+replacement. [Per-tenant quotas](models-and-limits.md#allocate-a-limiter-per-tenant)
+
 ### Emit explicit model finishes
 
 Supply `finish_reason: :stop` or `:tool_calls` when returning a complete

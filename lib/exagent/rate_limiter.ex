@@ -6,9 +6,10 @@ defmodule ExAgent.RateLimiter do
        name: MyApp.ModelQuota,
        limits: %{"google" => [rpm: 60, tpm: 100_000, concurrency: 4]}}
 
-  Set `:rate_limiter` on the agent to the same local registered name. Keys are
-  provider strings or `{provider, model}` string pairs. A provider uses one
-  granularity. Unconfigured keys pass through. Each configured limit is a
+  Set `:rate_limiter` on the agent to the same local name or its PID. Use an
+  atom or a `{:via, Registry, {registry, tenant}}` name to follow replacements.
+  Keys are provider strings or `{provider, model}` string pairs. A provider
+  uses one granularity. Unconfigured keys pass through. Each configured limit is a
   positive integer. The one-minute rolling window rounds expiry up to the next
   second. A TPM estimate uses the request projection and output cap, or the
   configured `:default_output_tokens` estimate (4096) when no cap is set.
@@ -24,6 +25,8 @@ defmodule ExAgent.RateLimiter do
   alias ExAgent.{CallTimeout, Options, ServerCall}
 
   @type key :: String.t() | {String.t(), String.t()}
+  @type name :: atom() | {:via, module(), term()}
+  @type server :: name() | pid()
   @window 60_000
   @max_timer_ms 4_294_967_295
   @deadline_error {:error, :deadline_exceeded}
@@ -46,7 +49,16 @@ defmodule ExAgent.RateLimiter do
   end
 
   @doc false
-  def name?(name), do: is_atom(name) and name not in [nil, false, true, :undefined]
+  def server?(pid) when is_pid(pid), do: node(pid) == node()
+  def server?(name), do: name?(name)
+
+  defp name?({:via, Registry, {registry, _}}), do: local_atom?(registry)
+  defp name?({:via, Registry, {registry, _, _}}), do: local_atom?(registry)
+  defp name?({:via, Registry, _}), do: false
+  defp name?({:via, module, _}), do: local_atom?(module)
+  defp name?(name), do: local_atom?(name)
+
+  defp local_atom?(term), do: is_atom(term) and term not in [nil, false, true, :undefined]
 
   defp config!(opts) do
     opts =
@@ -55,7 +67,7 @@ defmodule ExAgent.RateLimiter do
         :limits
       ])
 
-    check!(name?(opts[:name]), :name, "a local registered name")
+    check!(name?(opts[:name]), :name, "a local registered atom or via name")
     limits = opts[:limits]
     check!(is_map(limits) and map_size(limits) > 0, :limits, "a non-empty map")
 
@@ -98,7 +110,8 @@ defmodule ExAgent.RateLimiter do
            pending_tokens: 0,
            active: 0,
            cooldown: nil,
-           queue: :queue.new(),
+           queue: :gb_trees.empty(),
+           next_ticket: 0,
            timer: nil
          }}
       end)
@@ -112,6 +125,8 @@ defmodule ExAgent.RateLimiter do
      %{
        buckets: buckets,
        leases: %{},
+       deadlines: :gb_trees.empty(),
+       deadline_timer: nil,
        clock: clock,
        vm_clock?: not Keyword.has_key?(opts, :clock),
        max_queue: max_queue
@@ -175,7 +190,7 @@ defmodule ExAgent.RateLimiter do
   returns `{:error, :rate_limiter_unavailable}`. Without a reply after dispatch,
   returns `{:error, :result_unconfirmed}`. The limiter may still apply the reset.
   """
-  @spec reset_cooldown(atom(), key(), keyword()) ::
+  @spec reset_cooldown(server(), key(), keyword()) ::
           :ok | {:error, :unknown_key | :rate_limiter_unavailable | :result_unconfirmed}
   def reset_cooldown(name, key, opts \\ []) do
     opts = Options.validate!(opts, "RateLimiter.reset_cooldown", timeout: CallTimeout.default())
@@ -189,7 +204,7 @@ defmodule ExAgent.RateLimiter do
 
   defp call(server, message, deadline) do
     ack =
-      case GenServer.whereis(server) do
+      case local_pid(server) do
         pid when is_pid(pid) and pid != self() ->
           pid |> :gen_server.send_request(message) |> receive_ack(deadline)
 
@@ -203,6 +218,18 @@ defmodule ExAgent.RateLimiter do
       {{:reply, reply}, _} -> reply
       _ -> {:error, :rate_limiter_unavailable}
     end
+  end
+
+  defp local_pid(server) do
+    case GenServer.whereis(server) do
+      pid when is_pid(pid) and node(pid) == node() -> pid
+      _ -> nil
+    end
+  rescue
+    error in ArgumentError ->
+      if match?({:via, Registry, _}, server), do: nil, else: reraise(error, __STACKTRACE__)
+  catch
+    :exit, _ -> nil
   end
 
   defp receive_ack(request, nil), do: :gen_server.receive_response(request, :infinity)
@@ -248,16 +275,30 @@ defmodule ExAgent.RateLimiter do
           error = refusal(key, wait, remaining(deadline)) ->
             {:reply, error, put_in(state.buckets[key], bucket)}
 
-          :queue.len(bucket.queue) >= state.max_queue ->
+          :gb_trees.size(bucket.queue) >= state.max_queue ->
             {:reply, reject(key, :queue_full), state}
 
           true ->
             ref = Process.monitor(elem(from, 0))
             item = %{from: from, ref: ref, tokens: tokens, deadline: deadline}
-            if wait != 0 or not :queue.is_empty(bucket.queue), do: event(:wait, key, wait)
-            bucket = %{bucket | queue: :queue.in(item, bucket.queue)}
-            state = put_in(state.leases[ref], {key, :waiting})
-            {:noreply, drain(state, key, bucket, now)}
+            state = track_deadline(state, deadline, ref)
+
+            if wait == 0 and :gb_trees.is_empty(bucket.queue) do
+              {state, bucket} = grant(state, key, bucket, item)
+              {:noreply, put_in(state.buckets[key], bucket)}
+            else
+              event(:wait, key, wait)
+              ticket = bucket.next_ticket
+
+              bucket = %{
+                bucket
+                | queue: :gb_trees.insert(ticket, item, bucket.queue),
+                  next_ticket: ticket + 1
+              }
+
+              state = put_in(state.leases[ref], {key, {:waiting, ticket, deadline}})
+              {:noreply, drain(state, key, bucket, now)}
+            end
         end
     end
   end
@@ -299,7 +340,7 @@ defmodule ExAgent.RateLimiter do
     do: {:noreply, finish_lease(state, ref, outcome)}
 
   defp start_window(state, key, ref, lease, at) do
-    cancel_timer(lease.timer)
+    state = forget_deadline(state, lease.deadline, ref)
     now = state.clock.()
     at = if state.vm_clock?, do: at, else: now
     expiry = at + @window + Integer.mod(-at, 1000)
@@ -315,27 +356,21 @@ defmodule ExAgent.RateLimiter do
   end
 
   @impl true
+  # DOWN consumed this monitor's only notification. Flushing here scans the
+  # rest of the mailbox for a notification that has already arrived.
   def handle_info({:DOWN, ref, :process, _, _}, state),
-    do: {:noreply, finish_lease(state, ref, :unknown)}
+    do: {:noreply, finish_lease(state, ref, :unknown, false)}
 
-  def handle_info({:expire, ref}, state) do
-    case state.leases[ref] do
-      {key, {phase, lease}} when phase in [:reserved, :authorized] ->
-        case remaining(lease.deadline) do
-          0 ->
-            if :atomics.compare_exchange(lease.marker, 1, @pending, @expired) == :ok,
-              do: {:noreply, finish_lease(state, ref, :unused)},
-              else: {:noreply, state}
+  def handle_info({:timeout, timer, :expire}, %{deadline_timer: {_, timer}} = state) do
+    state =
+      %{state | deadline_timer: nil}
+      |> expire_due(System.monotonic_time(:millisecond))
+      |> schedule_next_expiry()
 
-          left ->
-            lease = %{lease | timer: expiry_timer(ref, left)}
-            {:noreply, put_in(state.leases[ref], {key, {phase, lease}})}
-        end
-
-      _ ->
-        {:noreply, state}
-    end
+    {:noreply, state}
   end
+
+  def handle_info({:timeout, _, :expire}, state), do: {:noreply, state}
 
   def handle_info({:wake, key, tag}, state) do
     bucket = state.buckets[key]
@@ -354,31 +389,33 @@ defmodule ExAgent.RateLimiter do
      Enum.reduce(state.buckets, state, fn {key, bucket}, acc -> drain(acc, key, bucket, now) end)}
   end
 
-  defp finish_lease(state, ref, outcome) do
+  defp finish_lease(state, ref, outcome, demonitor? \\ true) do
     case Map.pop(state.leases, ref) do
       {nil, _} ->
         state
 
       {{key, lease}, leases} ->
-        Process.demonitor(ref, [:flush])
+        if demonitor?, do: Process.demonitor(ref, [:flush])
         now = state.clock.()
         bucket = prune(state.buckets[key], now)
+        state = %{state | leases: leases}
 
-        bucket =
+        {state, bucket} =
           case lease do
-            :waiting ->
-              %{bucket | queue: :queue.filter(&(&1.ref != ref), bucket.queue)}
+            {:waiting, ticket, deadline} ->
+              {forget_deadline(state, deadline, ref),
+               %{bucket | queue: :gb_trees.delete(ticket, bucket.queue)}}
 
             {phase, lease} when phase in [:reserved, :authorized] ->
-              cancel_timer(lease.timer)
-              %{unreserve(bucket, lease.tokens) | active: bucket.active - 1}
+              {forget_deadline(state, lease.deadline, ref),
+               %{unreserve(bucket, lease.tokens) | active: bucket.active - 1}}
 
             {expiry, tokens} ->
               bucket = %{bucket | active: bucket.active - 1}
-              settle(bucket, key, expiry, tokens, outcome, now)
+              {state, settle(bucket, key, expiry, tokens, outcome, now)}
           end
 
-        drain(%{state | leases: leases}, key, bucket, now)
+        drain(state, key, bucket, now)
     end
   end
 
@@ -405,80 +442,146 @@ defmodule ExAgent.RateLimiter do
   end
 
   defp advance(state, key, bucket, now) do
-    case :queue.out(bucket.queue) do
-      {:empty, _} ->
-        put_in(state.buckets[key], bucket)
+    if :gb_trees.is_empty(bucket.queue) do
+      put_in(state.buckets[key], bucket)
+    else
+      {ticket, item} = :gb_trees.smallest(bucket.queue)
+      wait = delay(bucket, item.tokens, now)
 
-      {{:value, item}, rest} ->
-        wait = delay(bucket, item.tokens, now)
+      cond do
+        error = refusal(key, wait, remaining(item.deadline)) ->
+          GenServer.reply(item.from, error)
+          Process.demonitor(item.ref, [:flush])
+          state = %{state | leases: Map.delete(state.leases, item.ref)}
+          state = forget_deadline(state, item.deadline, item.ref)
+          advance(state, key, %{bucket | queue: :gb_trees.delete(ticket, bucket.queue)}, now)
 
-        cond do
-          error = refusal(key, wait, remaining(item.deadline)) ->
-            GenServer.reply(item.from, error)
-            Process.demonitor(item.ref, [:flush])
+        wait == 0 ->
+          bucket = %{bucket | queue: :gb_trees.delete(ticket, bucket.queue)}
+          {state, bucket} = grant(state, key, bucket, item)
+          advance(state, key, bucket, now)
 
-            advance(
-              %{state | leases: Map.delete(state.leases, item.ref)},
-              key,
-              %{bucket | queue: rest},
-              now
-            )
+        true ->
+          timer =
+            if is_integer(wait) do
+              tag = make_ref()
+              {Process.send_after(self(), {:wake, key, tag}, min(wait, @max_timer_ms)), tag}
+            end
 
-          wait == 0 ->
-            bucket = %{
-              bucket
-              | pending_tokens: bucket.pending_tokens + item.tokens,
-                pending_requests: bucket.pending_requests + 1
-            }
+          put_in(state.buckets[key], %{bucket | timer: timer})
+      end
+    end
+  end
 
-            lease = %{
-              deadline: item.deadline,
-              tokens: item.tokens,
-              marker: :atomics.new(1, signed: false),
-              timer: expiry_timer(item.ref, remaining(item.deadline))
-            }
+  defp grant(state, key, bucket, item) do
+    marker = :atomics.new(1, signed: false)
+    lease = %{deadline: item.deadline, tokens: item.tokens, marker: marker}
+    state = %{state | leases: Map.put(state.leases, item.ref, {key, {:reserved, lease}})}
+    GenServer.reply(item.from, {:ok, {self(), item.ref, item.deadline, marker}})
 
-            state = put_in(state.leases[item.ref], {key, {:reserved, lease}})
-            GenServer.reply(item.from, {:ok, {self(), item.ref, item.deadline, lease.marker}})
-            advance(state, key, %{bucket | queue: rest, active: bucket.active + 1}, now)
+    {state,
+     %{
+       bucket
+       | pending_tokens: bucket.pending_tokens + item.tokens,
+         pending_requests: bucket.pending_requests + 1,
+         active: bucket.active + 1
+     }}
+  end
 
-          true ->
-            # Followers can have an earlier deadline than the FIFO head.
-            {queue, state, wake} = expire_followers(rest, state, key, wait)
-            timeout = min(wake, remaining(item.deadline))
+  # Waiting and granted permits share the same VM deadline index. Keeping
+  # tickets in a separate FIFO index lets a follower expire independently.
+  defp track_deadline(state, nil, _ref), do: state
 
-            timer =
-              if is_integer(timeout) do
-                tag = make_ref()
+  defp track_deadline(state, deadline, ref) do
+    deadlines =
+      case :gb_trees.lookup(deadline, state.deadlines) do
+        :none -> :gb_trees.insert(deadline, MapSet.new([ref]), state.deadlines)
+        {:value, refs} -> :gb_trees.update(deadline, MapSet.put(refs, ref), state.deadlines)
+      end
 
-                {Process.send_after(
-                   self(),
-                   {:wake, key, tag},
-                   min(max(timeout, 1), @max_timer_ms)
-                 ), tag}
-              end
+    state = %{state | deadlines: deadlines}
 
-            put_in(state.buckets[key], %{bucket | queue: :queue.in_r(item, queue), timer: timer})
+    case state.deadline_timer do
+      {next, _} when next <= deadline -> state
+      _ -> schedule_expiry(state, deadline)
+    end
+  end
+
+  defp forget_deadline(state, nil, _ref), do: state
+
+  defp forget_deadline(state, deadline, ref) do
+    case :gb_trees.lookup(deadline, state.deadlines) do
+      :none ->
+        state
+
+      {:value, refs} ->
+        refs = MapSet.delete(refs, ref)
+
+        if MapSet.size(refs) == 0 do
+          state = %{state | deadlines: :gb_trees.delete(deadline, state.deadlines)}
+
+          case state.deadline_timer do
+            {^deadline, _} -> schedule_next_expiry(state)
+            _ -> state
+          end
+        else
+          %{state | deadlines: :gb_trees.update(deadline, refs, state.deadlines)}
         end
     end
   end
 
-  defp expire_followers(queue, state, key, wait) do
-    :queue.fold(
-      fn item, {queue, state, wake} ->
-        left = remaining(item.deadline)
+  defp first_deadline(deadlines) do
+    unless :gb_trees.is_empty(deadlines), do: :gb_trees.smallest(deadlines)
+  end
 
-        if left == 0 do
-          GenServer.reply(item.from, refusal(key, wait, left))
-          Process.demonitor(item.ref, [:flush])
-          {queue, %{state | leases: Map.delete(state.leases, item.ref)}, wake}
-        else
-          {:queue.in(item, queue), state, min(wake, left)}
-        end
-      end,
-      {:queue.new(), state, wait},
-      queue
-    )
+  defp schedule_next_expiry(state) do
+    case first_deadline(state.deadlines) do
+      nil -> schedule_expiry(state, nil)
+      {deadline, _} -> schedule_expiry(state, deadline)
+    end
+  end
+
+  defp schedule_expiry(state, deadline) do
+    if state.deadline_timer, do: Process.cancel_timer(elem(state.deadline_timer, 1))
+
+    timer =
+      if deadline do
+        delay = min(remaining(deadline), @max_timer_ms)
+        {deadline, :erlang.start_timer(delay, self(), :expire)}
+      end
+
+    %{state | deadline_timer: timer}
+  end
+
+  defp expire_due(state, now) do
+    case first_deadline(state.deadlines) do
+      {deadline, refs} when deadline <= now ->
+        state = %{state | deadlines: :gb_trees.delete(deadline, state.deadlines)}
+        refs |> Enum.reduce(state, &expire_lease(&2, &1)) |> expire_due(now)
+
+      _ ->
+        state
+    end
+  end
+
+  defp expire_lease(state, ref) do
+    case state.leases[ref] do
+      {key, {:waiting, ticket, _}} ->
+        now = state.clock.()
+        bucket = prune(state.buckets[key], now)
+        item = :gb_trees.get(ticket, bucket.queue)
+        {_, head} = :gb_trees.smallest(bucket.queue)
+        GenServer.reply(item.from, refusal(key, delay(bucket, head.tokens, now), 0))
+        finish_lease(state, ref, :unused)
+
+      {_, {phase, lease}} when phase in [:reserved, :authorized] ->
+        if :atomics.compare_exchange(lease.marker, 1, @pending, @expired) == :ok,
+          do: finish_lease(state, ref, :unused),
+          else: state
+
+      _ ->
+        state
+    end
   end
 
   defp remaining(nil), do: :infinity
@@ -493,14 +596,6 @@ defmodule ExAgent.RateLimiter do
     do: reject(key, wait)
 
   defp refusal(_, _, _), do: nil
-
-  defp expiry_timer(_, :infinity), do: nil
-
-  defp expiry_timer(ref, left),
-    do: Process.send_after(self(), {:expire, ref}, min(left, @max_timer_ms))
-
-  defp cancel_timer(nil), do: :ok
-  defp cancel_timer(timer), do: Process.cancel_timer(timer)
 
   defp reject(key, wait) do
     event(:reject, key, wait)

@@ -56,9 +56,9 @@ defmodule ExAgent.Run.Config do
     usage_limits!(agent.usage_limits)
 
     check!(
-      is_nil(agent.rate_limiter) or ExAgent.RateLimiter.name?(agent.rate_limiter),
+      is_nil(agent.rate_limiter) or ExAgent.RateLimiter.server?(agent.rate_limiter),
       :rate_limiter,
-      "nil or a local registered limiter name"
+      "nil, a local registered atom or via name, or a local limiter PID"
     )
 
     capability_package!(agent)

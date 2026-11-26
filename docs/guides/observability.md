@@ -18,10 +18,35 @@ raised the text run to 122 µs and 17.5k reductions. Handler IO adds its own cos
 
 | Workload | Measurement on this host |
 |---|---|
-| 100 / 1,000 concurrent Server chats | All chats waited inside their model at the same barrier. VM memory rose by 9.1 / 81.0 MB over the respective pre-start baselines, including callers, servers and workers. |
-| 100 slow streams | At a 50 ms stall on the first delta, the largest consumer mailbox had 0 waiting messages. All drained 32 deltas with 1 ms sleeps. With 512 prior messages and eight tool calls, a separate progress sink saw 16 snapshots, the largest 820 kB in external-term representation. Backpressure bounds deliveries in flight, while a single snapshot can still carry full history. |
+| 100 / 1,000 concurrent Server chats | All chats waited inside their model at the same barrier. VM memory rose by 9.1 / 81.0 MB over the respective pre-start baselines, including callers, servers and workers. A November 26 repeat measured 13.8 / 78.5 MB. Three pairs around the buffer change measured 13.6 / 78.6 MB before and 13.7 / 78.2 MB after. |
+| 100 slow streams | At a 50 ms stall on the first delta, the largest consumer mailbox had 0 waiting messages, including in the November 26 repeat. All drained 32 deltas with 1 ms sleeps. With 512 prior messages and eight tool calls, a separate progress sink saw 16 snapshots, the largest 820 kB in external-term representation. Backpressure bounds deliveries in flight, while a single snapshot can still carry full history. |
 | ETS / Frame3 | 1,000 snapshot save/load pairs at concurrency 32 took 27 µs per pair. 32 full pause/decide/resume cycles at concurrency eight took 17.8 ms per cycle. The table retained 1,032 records with 1.44 MB of JSON. Store lifetime and host cleanup determine how many independent records accumulate. |
 | 1,000 MCP sessions | At capacity the next initialize returned `:capacity`. The owner used 230 kB plus 43 kB of referenced binaries. After closing all sessions and collecting garbage it used 2.8 kB with zero referenced binary bytes. |
+
+A separate offline workload ran 1,000 Server conversations with 64 KiB
+of history each. Demand readers stopped for 50 ms while the model waited at
+a barrier. Three later waves produced 3,000 streamed turns with 10 ms of
+simulated model latency and roughly 58,000 page reads and acknowledgements.
+The earlier November 26 run measured 111.9 kB of VM memory per idle
+conversation and 185.5 kB at the stall. Turn p50 and p95 were 548 and
+572 ms. With ETS snapshots they were 989 and 1,180 ms.
+
+Three interleaved pairs on the shared host measured the sequence index.
+Figures are medians of the three samples for each revision.
+
+| Demand workload | Before indexing | With sequence index |
+|---|---:|---:|
+| VM memory per conversation, idle / stalled | 111.8 / 185.6 kB | 111.5 / 205.8 kB |
+| Turn p50 / p95 | 753 / 803 ms | 728 / 767 ms |
+| Page read p95 | 13.49 ms | 12.86 ms |
+| Turn p50 / p95 with ETS snapshots | 1,385 / 1,596 ms | 1,262 / 1,459 ms |
+| Page read p95 with ETS snapshots | 13.09 ms | 11.68 ms |
+| Median JSON bytes per ETS snapshot | 74,913 B | 74,913 B |
+
+The largest Server and reader mailboxes at the sampled stall held zero and
+one waiting messages, respectively. The Server process memory sample at the
+stall rose from 34.7 to 55.4 kB per owner after GC. Turn p95 without snapshots
+ranged from 705 to 868 ms before the index and 680 to 1,068 ms with the index.
 
 The `long` scenario starts with 128 × 8 KiB messages, rotates a private
 64 KiB model cursor on each request and returns 4 KiB from a tool on every
@@ -108,6 +133,15 @@ Its p95 was higher in this pair. Other runs on the shared host measured
 third-wave p95 between 41 and 59 ms with segments and 44 to 84 ms inline.
 The benchmark uses synthetic text and includes pool checkout. Reads and
 validation still assemble the full record.
+
+The November 26 rerun used the same concurrency and 42,000 transitions.
+WAL per transition includes admission writes from the whole probe. Final
+relation size varies with space reuse across the waves.
+
+| Layout | Final relation | WAL total and per transition | Checkpoint p95 by wave | Final admission p95 |
+|---|---:|---:|---:|---:|
+| Inline | 1,344 MB | 1,516 MB and 36.09 kB | 24.2, 30.9, 38.9 ms | 4.95 ms |
+| Segmented | 303 MB | 598 MB and 14.23 kB | 26.4, 33.3, 42.0 ms | 5.59 ms |
 
 A separate inline comparison on PostgreSQL 18.6 measured 1,340 MB with PGLZ
 and 543 MB with LZ4. The whole-probe WAL was 1,508 MB and 701 MB respectively.

@@ -19,6 +19,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- Use local via names for dynamically supervised rate limiters and local PIDs
+  to address a specific owner. Registry names support one limiter per tenant.
+  Queue cancellation and expiry are indexed, and one timer follows the
+  earliest deadline. Owner death releases quota without rescanning its notification.
+  [Per-tenant quotas](guides/migration.md#register-per-tenant-limiters)
+
 - Attach audio to a `:gemini_v1` turn using a portable Base64 file part.
   The profile requires catalogue audio input, an allowed MIME and at most
   1 MiB decoded per clip. Prompt validation checks Base64 without decoding it.
@@ -571,6 +577,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   A keyed submission can change its caller timeout across attempts and
   recover the same receipt.
   [Migration](guides/migration.md#set-otp-control-timeouts)
+
+- Seek event pages by sequence in Server and Session. Retained pages,
+  byte limits, cursor expiry and demand acknowledgements follow the
+  existing event contract.
 
 - `Server.receipt/2` returns `{:error, :receipt_not_durable}` for a missing
   process-local receipt, including with a snapshot Store. Reconcile after

@@ -651,7 +651,11 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 - `Message.Continuation` (privado): valida los datos de continuación persistidos en `Response.continuation`.
 - `ExAgent.Models.Fallback`: reintentos y respaldo expuestos como un único Model.
 - `ExAgent.RateLimiter`: admisión FIFO local al nodo, compartida por nombre
-  desde la definición. Reserva, autorización y liquidación usan el plazo
+  desde la definición. Acepta átomos registrados y nombres via. Una definición
+  también puede fijar el PID local. El catálogo C7 vincula esa referencia.
+  La cola se indexa por orden de llegada. Los plazos de espera y de permisos
+  aún sin despachar comparten el temporizador del próximo vencimiento.
+  Reserva, autorización y liquidación usan el plazo
   efectivo del scope. Al vencer la espera, el run devuelve `:deadline_exceeded`.
   Un retraso de cuota conocido que no cabe se rechaza en la admisión.
   La primera hoja obtiene el permiso antes de contar la petición y escribir
@@ -1149,7 +1153,9 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     nivel (átomos o strings) e incluye el valor entero de cada clave. `Runtime.info/2` aplica
     esa proyección por defecto y ofrece un redactor explícito propio.
   - Backlog. `Event.cursor/1` (`"emitter_id:seq"`) y `Event.after?/2`. El Server guarda los últimos eventos
-    en `event_buffer` (por cuenta y por `external_size`; un evento mayor que `max_bytes` no se guarda) y
+    en `event_buffer` con límites de cuenta y `external_size`. Un evento mayor que
+    `max_bytes` vacía el buffer y avanza el piso. La lectura busca el siguiente
+    número de secuencia incluso si hay huecos por eventos transitorios.
     `events_since/3` devuelve `{:ok, %{items: events, cursor: cursor}}`, o
     `{:error, {:cursor_expired, actual}}` si el cursor es de otro emisor, adelantado o más viejo que el
     buffer. La entrega al buffer y a PubSub es síncrona dentro del callback del Server.
@@ -2411,6 +2417,22 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** `req_llm_gemini_test.exs` y `fallback_model_test.exs` cubren
   perfil, catálogo de entrada, default, grupos anidados, validación por
   adjunto y una huella de traspaso de la candidata anterior.
+
+### 2026-11-26 — Cola, vencimientos y páginas por secuencia (ola 18)
+
+- **Problema.** El perfil de 10.000 muertes cargaba el 84 % del tiempo en el barrido posterior a `:DOWN`. El llenado de 1.024 esperas hacía 6,65 M de reducciones. Las lecturas por demanda recorrían el prefijo del buffer.
+- **Decisión.** Consumir `:DOWN` una vez. Indexar los turnos de espera y las fechas límite por separado. Un temporizador VM sigue el vencimiento mínimo y el marcador atómico arbitra el despacho. Server y Session buscan por secuencia en el buffer acotado.
+- **Alternativas.** La cola con eliminaciones diferidas conservaría entradas o requeriría recorrerlas para purgar plazos. Buscar por posición no representa los huecos de secuencia.
+- **Impacto y migración.** El lector conserva el cursor de emisor y secuencia y acusa el aviso al avanzar. Un plazo agotado da `:deadline_exceeded`.
+- **Evidencia.** Carreras de liquidación, vencimiento de un seguidor, espera FIFO, temporizador obsoleto y límites del buffer. Tres pares offline de las sondas de cuota y Server. [Carga offline](../guides/observability.md#offline-load-measurements)
+
+### 2026-11-26 — Nombres via para cuotas por tenant (ola 18)
+
+- **Problema.** El ensayo de adopción requería un átomo nuevo por tenant con limitador dinámico.
+- **Decisión.** Usar el registro OTP vía nombre, con PID local en la definición y reset. Una referencia ausente informa `:rate_limiter_unavailable`. El catálogo de traspaso C7 conserva el vínculo de los átomos y liga los nuevos nombres a su identidad.
+- **Alternativas.** Un despachador propio duplicaría el registro y el ciclo de vida de OTP.
+- **Impacto y migración.** Los hosts pueden elegir un nombre via estable para seguir un reemplazo del limitador. Conservan la referencia configurada de un traspaso pendiente hasta resolverlo.
+- **Evidencia.** Pruebas de aislamiento entre tenants, caída y sustitución del dueño, reset por nombre y PID y reapertura C7. [Receta](../guides/models-and-limits.md#allocate-a-limiter-per-tenant)
 
 ### 2026-11-26 — Correcciones de QA de la ola 16 (ola 17)
 

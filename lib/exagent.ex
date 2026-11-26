@@ -58,7 +58,7 @@ defmodule ExAgent do
           max_payload_bytes: pos_integer(),
           max_history_bytes: pos_integer(),
           usage_limits: ExAgent.UsageLimits.t() | nil,
-          rate_limiter: atom() | nil,
+          rate_limiter: ExAgent.RateLimiter.server() | nil,
           context_overflow: {module(), keyword()} | nil,
           capabilities: [module() | struct()],
           output_validators: [output_validator()],
@@ -117,8 +117,8 @@ defmodule ExAgent do
   `:max_steps` must be a positive integer (default 50). `:output_retries`
   must be a non-negative integer (default 1). Use zero to disable output retries.
 
-  `:rate_limiter` names a host-supervised local `ExAgent.RateLimiter` shared
-  across runs and inherited by delegated agents.
+  `:rate_limiter` addresses a host-supervised local `ExAgent.RateLimiter`
+  by registered atom, via name or PID. Delegated agents inherit it.
 
   `:handoffs` is a list of `ExAgent.Handoff` destinations for volatile turns.
   A generated transfer tool lets the current model ask a specialist to

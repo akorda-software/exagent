@@ -602,6 +602,10 @@ Bytes and buffer counts describe the page query.
 | Inline | 2,254,608 → 2,618 | 37.925 → 2.702 | 338 → 2 |
 | Segmented v3 | 2,255,152 → 2,601 | 39.362 → 4.012 | 1,190 → 40 |
 
+The November 26 rerun measured a header page p95 of 1.24 ms inline and
+1.35 ms with segments. The selected bytes and shared buffer hits matched the
+table.
+
 The buffer counts come from a warm `EXPLAIN (ANALYZE, BUFFERS, SERIALIZE BINARY)`
 page and include result serialization. From a source checkout, reproduce
 against a disposable PostgreSQL 17+ on loopback with

@@ -1014,6 +1014,60 @@ A granted permit survives a limiter restart. Resume uses the host's current
 limiter, and a restart resets quota history and cooldowns. Other nodes and
 processes that bypass the limiter consume upstream quota independently.
 
+### Allocate a limiter per tenant
+
+Start a unique Registry and a DynamicSupervisor once per node. Use the tenant
+ID from the host's authenticated context as the Registry key. Each tenant
+gets a separate limiter and can use the same provider keys.
+
+```elixir
+children = [
+  {Registry, keys: :unique, name: MyApp.TenantQuotas},
+  {DynamicSupervisor, strategy: :one_for_one, name: MyApp.TenantQuotaSupervisor}
+]
+{:ok, _supervisor} = Supervisor.start_link(children, strategy: :one_for_one)
+
+tenant_id = "team-42"
+name = {:via, Registry, {MyApp.TenantQuotas, tenant_id}}
+
+{:ok, limiter} =
+  DynamicSupervisor.start_child(
+    MyApp.TenantQuotaSupervisor,
+    {ExAgent.RateLimiter, name: name, limits: %{"test" => [rpm: 60, concurrency: 4]}}
+  )
+
+agent = ExAgent.new(model: "test", rate_limiter: name)
+{:ok, result} = ExAgent.run(agent, "Hello")
+```
+
+Pass the same name to `RateLimiter.reset_cooldown/2`. A registered atom or
+via name resolves the current instance. Agent definitions and cooldown resets
+also accept a local PID, which addresses that instance. Missing references
+return `:rate_limiter_unavailable`. Retire the child with
+`DynamicSupervisor.terminate_child(MyApp.TenantQuotaSupervisor, limiter)`.
+Use a stable registered name for persisted handoffs that must reopen after
+process replacement.
+
+### Offline limiter measurements
+
+On an Intel Core Ultra 9 275HX with four BEAM schedulers, three interleaved
+pairs on Elixir 1.20 and OTP 29 measured 10,000 owners and two saturated
+queues. These are medians of the three samples for each revision. The prior
+November 26 run measured reservation p50 / p95 of 8 / 72 µs, 33.8 MB of VM
+memory for the held permits and 251 ms to reclaim them after owner death.
+
+| Workload | Before indexing | With indexes and a shared deadline timer |
+|---|---:|---:|
+| 10,000 permits, reserve p50 / p95 | 16 / 119 µs | 9 / 78 µs |
+| 10,000 permits, VM memory and limiter reductions during setup | 33.7 MB and 3.70 M | 32.7 MB and 2.71 M |
+| Cleanup after 10,000 owners die, elapsed and limiter reductions | 319 ms and 50.76 M | 25 ms and 0.94 M |
+| Fill 256 / 1,024 waiters, limiter reductions | 0.46 / 6.65 M | 0.078 / 0.327 M |
+| Cancel 256 / 1,024 waiters on owner death, limiter reductions | 0.60 / 9.20 M | 0.041 / 0.171 M |
+
+All 5,000 dispatched attempts remained charged after owner death. In a
+separate expiry case, both revisions released all 256 unused permits by
+100 ms after their deadline while the owners were still alive.
+
 ## Bound requests and tool calls
 
 ```elixir

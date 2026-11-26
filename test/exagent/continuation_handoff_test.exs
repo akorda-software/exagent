@@ -223,6 +223,40 @@ defmodule ExAgent.ContinuationHandoffTest do
     assert {:ok, %{output: "answer"}} = ExAgent.resume(root, ref, opts)
   end
 
+  test "a saved handoff binds the tenant limiter name across process replacement", %{store: store} do
+    registry = __MODULE__.QuotaRegistry
+    start_supervised!({Registry, keys: :unique, name: registry})
+    name = {:via, Registry, {registry, "tenant"}}
+    child = {ExAgent.RateLimiter, name: name, limits: %{"test" => [rpm: 1]}}
+    old = start_supervised!(child)
+    c = config(store)
+    target = %{specialist(self(), ["answer"]) | rate_limiter: name}
+    root = source(self(), target, [calls([call(@transfer, "transfer")])])
+    permissions = ExAgent.Permissions.new!(rules: [{@transfer, :ask}])
+    opts = [continuation: c, permissions: permissions]
+
+    assert {:ok, %{status: :paused}} = ExAgent.run(root, "go", opts)
+    assert {:ok, [approval]} = Continuation.pending(store, c.id)
+    assert {:ok, %{continuation: ref}} = Continuation.decide(store, approval, :approve, @auth)
+    assert {:ok, saved} = Store.load_record(store, :agent, c.id)
+
+    different = %{target | rate_limiter: {:via, Registry, {registry, "other"}}}
+
+    assert {:error, %{reason: :continuation_handoff_catalog_changed}} =
+             ExAgent.resume(%{root | handoffs: [entry(different)]}, ref, opts)
+
+    assert {:ok, ^saved} = Store.load_record(store, :agent, c.id)
+    refute_received {:target_request, _}
+
+    stop_supervised!(name)
+    assert start_supervised!(child) != old
+
+    assert {:ok, %{output: "answer", handoff_target: "specialist"}} =
+             ExAgent.resume(root, ref, opts)
+
+    assert_received {:target_request, _}
+  end
+
   test "a lost owner at the transition reuses final batch evidence on either side of the CAS",
        %{table: table} do
     owner = self()
