@@ -884,12 +884,12 @@ A confirmed queued cancellation with a reserved run ID has status
 `:cancelled_before_start`. The receipt from a scoped C7 Server carries
 its own confirmed atomic revision. Offer the lookup reply after reconnecting
 with the original key. The queue deduplicates the receipt and event by run ID.
-For a paused C7 turn, offer its
-`:server_request_cancelled` event with `payload.status: :cancelled` and a
-confirmed atomic revision. For an active run, offer the matching
-cancelled partial with confirmed persistence or a settled C7 record.
-A pause, an `:uncertain` cancellation or an unconfirmed write needs a
-confirmed terminal before grading.
+For an active or paused cancellation, offer the `:server_request_cancelled`
+event with `payload.status: :cancelled` and confirmed persistence. A C7
+cancellation carries the atomic revision. The active caller's partial
+tracks accounting and can accompany an unsettled cancellation. A pause,
+an `:uncertain` cancellation or an unconfirmed write needs a confirmed
+terminal before grading.
 After a successful snapshot checkpoint retry, the host can offer the original
 terminal held in `CheckpointError.result`. The C7 worker never invokes resume.
 It emits `[:exagent, :eval, :online, :discard]` if it cannot confirm a receipt.

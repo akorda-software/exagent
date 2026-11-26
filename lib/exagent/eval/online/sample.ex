@@ -24,6 +24,11 @@ defmodule ExAgent.Eval.Online.Sample do
   def terminal({:server, {:ok, %{status: :cancelled_before_start} = receipt}}, queue),
     do: from_admission(receipt, queue.scope)
 
+  # The caller's partial proves the worker stopped, including when C7 still
+  # has an unsettled effect or an unconfirmed cancellation.
+  def terminal({:server, {:error, %RunError{partial: %Result{status: :cancelled}}}}, _queue),
+    do: {:error, :unconfirmed_terminal}
+
   def terminal({:server, outcome}, _queue), do: from_result(outcome, "server")
 
   def terminal({:session, outcome}, _queue), do: from_result(outcome, "session")
@@ -96,16 +101,11 @@ defmodule ExAgent.Eval.Online.Sample do
         known(id, "failed", "server")
 
       {:server_request_cancelled, %{status: :confirmed, mode: mode} = persistence} ->
-        case {value(payload, :status), value(payload, :partial), persistence[:revision]} do
-          {:cancelled_before_start, nil, revision} when confirmed_cancellation?(mode, revision) ->
-            known(id, "cancelled_before_start", "server")
-
-          {:cancelled, nil, revision}
-          when mode == :atomic and is_integer(revision) and revision > 0 ->
-            known(id, "cancelled", "server")
-
-          {nil, %{status: :cancelled, run_id: ^id}, _} when mode in [:disabled, :snapshot] ->
-            known(id, "cancelled", "server")
+        case {value(payload, :status), persistence[:revision]} do
+          {status, revision}
+          when status in [:cancelled, :cancelled_before_start] and
+                 confirmed_cancellation?(mode, revision) ->
+            known(id, Atom.to_string(status), "server")
 
           _ ->
             {:error, :unconfirmed_terminal}

@@ -259,9 +259,11 @@ defmodule <%= @web %>.ChatLive.Show do
       %Event{emitter_id: ^emitter, namespace: ^namespace, agent_id: ^agent_id, request_id: ^id, type: type} = event
           when root_event?(event) and type in @terminal_events ->
         case {type, event.payload} do
-          {:server_request_cancelled, %{status: :cancelled_before_start, persistence: %{status: :confirmed, revision: revision}}}
-              when is_integer(revision) -> :cancelled_before_start
-          {:server_request_cancelled, %{status: :cancelled_before_start}} -> nil
+          {:server_request_cancelled, %{status: status, persistence: %{mode: mode, status: :confirmed, revision: revision}}}
+              when status in [:cancelled_before_start, :cancelled, :uncertain] and is_integer(revision) and
+                   ((mode == :atomic and revision > 0) or
+                      (mode in [:disabled, :snapshot] and revision >= 0 and status != :uncertain)) -> status
+          {:server_request_cancelled, _} -> nil
           _ -> :admitted
         end
 
@@ -272,6 +274,10 @@ defmodule <%= @web %>.ChatLive.Show do
 
   defp show_admission(socket, :cancelled_before_start),
     do: put_flash(socket, :info, "Message cancelled before it started.")
+  defp show_admission(socket, :cancelled),
+    do: put_flash(socket, :info, "Message cancelled.")
+  defp show_admission(socket, :uncertain),
+    do: put_flash(socket, :error, "Cancellation needs reconciliation.")
   defp show_admission(socket, :admitted), do: socket
 
   @impl true

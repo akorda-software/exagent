@@ -122,13 +122,23 @@ or paused Server with confirmed persistence, no queued or active work, and no
 attachments. It emits `:server_stopped` with reason `:idle` and exits with
 `{:shutdown, :idle}`. A request already in the owner's mailbox when the idle
 deadline passes is read first. A fenced owner emits the same event with
-`:superseded`. `ExAgent.Conversations.stop/3` emits `:server_request_cancelled` with
-reason `"stopped"` for the active turn and each queued request, replies
-`{:error, :result_unconfirmed}` to a waiting `chat/3` or `resume/2` caller,
-then emits `:server_stopped` with `:stopped` and exits with
-`{:shutdown, :stopped}` by default, or the `:reason` option. It does no Store IO: the next owner restores the last
-confirmed snapshot or continuation transition, so an interrupted turn is lost
-or, with a continuation, restores blocked.
+`:superseded`. `ExAgent.Conversations.stop/3` stops the active worker and
+replies `{:error, :result_unconfirmed}` to a waiting `chat/3` or `resume/2`
+caller. It emits `:server_request_cancelled` for the active turn and each
+queued turn, then emits `:server_stopped` and exits. The exit reason defaults
+to `{:shutdown, :stopped}` and accepts the `:reason` option. The next owner
+restores the last confirmed snapshot or continuation for the active turn.
+The active event has unconfirmed persistence because stop interrupts the
+worker without recording a cancellation for that turn.
+
+`:ok` confirms the owner exited and resolved all queued cancellations with
+live keys. If a cancellation remains unconfirmed, the owner still exits and
+the queued event carries `payload.persistence.status: :unconfirmed`. The
+stop returns `{:error, :result_unconfirmed}`. Use
+`Conversations.call/4` with `Server.receipt/3` and the original key to
+look up the receipt after reopening. Same-key retries preserve the original
+admission and never dispatch discarded work.
+
 On termination the owner explicitly acknowledges the calls still unread in
 its mailbox. These return `{:error, :unavailable}` and
 `ExAgent.Conversations.call/4` can retry once on a new owner. If a command
@@ -1071,15 +1081,19 @@ bytes and emits
 The event and receipt carry the reserved run and request IDs and the
 same confirmed receipt revision. C7 receipts survive owner replacement
 until the original key expires. `Server.receipt/3` and same-key retries
-return the terminal, even after the event cursor expires. An orderly
-Server stop also records cancellations of queued turns with live keys.
-Without a live key, the queued cancellation is process-local.
+return the terminal, even after the event cursor expires. Without a live
+key, the queued cancellation is process-local.
 
 After `{:error, :result_unconfirmed}`, read `Server.receipt/3` with the
 original key or retry the same abort. The target stays fenced from
 dispatch if the Store still shows `:admitted`. The owner retries
 resolution when draining the queue. If dispatch had already won the
 race, the abort targets the active turn with that ID.
+
+For an active or paused cancellation, use `payload.status: :cancelled`
+when the cancellation is settled. Active events include partial accounting
+in `payload.partial`. Its observed counters can be incomplete and its cost
+can be unknown.
 
 If a C7 turn is paused, the Store compares the run ID, record lifetime and
 journal revision observed by the Server. A competing write returns
@@ -1088,10 +1102,11 @@ issuing another command. A resumed continuation keeps its run ID.
 The Server stops the resumed worker and compares either the ready revision
 or the claim of that worker before committing cancellation.
 
-Once the Store confirms the paused or resumed cancellation, PubSub and
+Once the Store confirms a C7 cancellation, PubSub and
 demand readers receive the same root `:server_request_cancelled` event with
-the original run ID, request ID and confirmed atomic revision. The same CAS
-retires the unfinished turn from history and preserves earlier accepted messages. With
+the original run ID, request ID and confirmed atomic revision. For paused
+and resumed turns, the CAS retires the unfinished turn from history and
+preserves earlier accepted messages. With
 `payload.status: :cancelled`, the Server can accept and drain turns without
 a reset, even after restart. Render `:uncertain` as pending reconciliation
 and inspect the effect through `Server.continuation/2`. An admitted tool
@@ -1120,7 +1135,7 @@ memory and blocks further persistent mutations with
 `{:error, :checkpoint_pending}`. Retry the exact save with
 `Server.checkpoint/2`. It returns `:ok` once nothing is pending, or another
 `CheckpointError` if the save is still unconfirmed.
-When the retry confirms a paused or resumed cancellation, the live owner
+When the retry confirms a C7 cancellation, the live owner
 emits the event for its original revision. After an owner restart, query
 the persisted continuation for the outcome.
 

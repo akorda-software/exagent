@@ -248,7 +248,7 @@ defmodule <%= @web %>.ChatLiveTest do
       {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
       submit_prompt(view, "Stop while streaming")
       assert_receive :cancel_draft_ready, 5000
-      assert_receive {:exagent_event, %Event{type: :text_delta, run_id: run_id}}, 5000
+      assert_receive {:exagent_event, %Event{type: :text_delta, run_id: run_id, request_id: "req_" <> nonce}}, 5000
       if @guarded_cancellation do
         assert eventually(fn -> has_element?(view, "#progress") end)
       else
@@ -256,8 +256,11 @@ defmodule <%= @web %>.ChatLiveTest do
       end
       server = Conversations.whereis(Agents.Conversations, {row.owner_id, row.id})
       assert :ok = Server.abort(server)
-      assert_receive {:exagent_event, %Event{type: :server_request_cancelled, run_id: ^run_id, root_run_id: ^run_id, parent_run_id: nil}}, 5000
-      {:ok, reconnected, _} = live(conn, ~p"/chat/#{row.id}")
+      assert_receive {:exagent_event, %Event{type: :server_request_cancelled, run_id: ^run_id, root_run_id: ^run_id, parent_run_id: nil, payload: %{status: :cancelled}}}, 5000
+      params = [unconfirmed: nonce, expires: System.system_time(:millisecond) - 1]
+      {:ok, reconnected, _} = live(conn, ~p"/chat/#{row.id}?#{params}")
+      assert_patch(reconnected, ~p"/chat/#{row.id}", 2000)
+      assert has_element?(reconnected, "#admission-status", "Message cancelled.")
       for chat <- [view, reconnected] do
         assert eventually(fn -> has_element?(chat, "#messages p", "Stop while streaming") end)
         assert has_element?(chat, "#draft:empty")

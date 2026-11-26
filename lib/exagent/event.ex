@@ -56,13 +56,17 @@ defmodule ExAgent.Event do
 
   Queued and cancelled turns, with or without an idempotency key, carry the
   reserved ID from the admission receipt in both `run_id` and `root_run_id`,
-  even if they never start. A queued cancellation carries
-  `payload.status: :cancelled_before_start`. If C7 confirms a live keyed
-  cancellation, the event's atomic revision belongs to the admission receipt.
-  A cancellation without a live key is confirmed by the process.
-  A targeted cancellation of a paused C7 turn carries its original IDs and
-  confirmed atomic revision. The status is `:cancelled` or `:uncertain`
-  while an effect needs reconciliation.
+  even if they never start. Read the status from `payload.status` on
+  `:server_request_cancelled`. It is `:cancelled_before_start` for a queued turn,
+  `:cancelled` for an active or paused turn, or `:uncertain` when the C7 journal
+  confirms an outstanding effect needs reconciliation. An active turn's
+  `payload.partial` carries accounting and omits the status.
+
+  A confirmed C7 cancellation carries the journal revision, or the
+  admission receipt revision for a queued turn. A queued cancellation without
+  a live key is process-local. During shutdown the owner can drop a turn
+  with `payload.persistence.status: :unconfirmed` if its cancellation lacks
+  a Store receipt.
 
   `:session`
 

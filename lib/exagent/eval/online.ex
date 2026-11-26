@@ -18,9 +18,9 @@ defmodule ExAgent.Eval.Online do
   view contains `:run_id` and `:status`, with scope and source in the case's
   metadata. It can receive failed or cancelled runs, including a
   `:cancelled_before_start` terminal for a queued turn with a reserved run
-  ID and a confirmed `:cancelled` event for a paused C7 turn. A cancellation
-  with status `:uncertain` needs reconciliation before grading. Graded
-  text is optional.
+  ID and a confirmed `:cancelled` event for an active or paused Server turn.
+  A cancellation with status `:uncertain` needs reconciliation before grading.
+  Graded text is optional.
   """
   use GenServer
 
@@ -132,6 +132,8 @@ defmodule ExAgent.Eval.Online do
   To recover a queued cancellation after a Server restart, offer
   `{:server, reply}` with the `{:ok, receipt}` from `Server.receipt/3`.
   The receipt must confirm `:cancelled_before_start` in the queue's scope.
+  For an active cancellation, offer the confirmed Server event. The partial
+  run reply only certifies interruption of the worker.
 
   Returns `{:ok, :enqueued | :not_sampled | :duplicate}` or `{:error, reason}`.
   `:full` means this sample was shed. `:unconfirmed_terminal` means the input

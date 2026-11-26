@@ -1722,6 +1722,26 @@ For online grading, pass `{:server, reply}` with the reply from
 `Server.receipt/3` to `Eval.Online.offer/3`. The queue's scope must match
 the receipt namespace.
 
+### Read cancellation and orderly stop acknowledgements
+
+Use `payload.status` on `:server_request_cancelled` for queued, active and
+paused turns. Read `:cancelled_before_start` for a discarded queued turn,
+`:cancelled` for a cancellation and `:uncertain` when confirmed C7 state
+still requires effect reconciliation. An active turn keeps the partial
+accounting in `payload.partial`. Regenerate or update the LiveView reducer
+and check `payload.persistence` before displaying a confirmed cancellation.
+
+Offer the confirmed Server event to Eval Online for active cancellations.
+For queued work, you can also offer the confirmed keyed receipt after
+reopening the conversation.
+
+`Conversations.stop/3` returns `{:error, :result_unconfirmed}` if the owner
+exits with any live queue cancellation still unconfirmed. Query the original
+key using `Server.receipt/3` after reopening. The receipt can still show
+`:admitted`. Retrying with that key returns its receipt without replaying
+the discarded turn. The Event v2 envelope, admission receipts v1/v2 and
+C7 records keep their formats.
+
 ### Cancel turns by receipt and bound cold activation
 
 Keep the `run_id` returned by `Server.send_message/3` and `Server.steer/3`.

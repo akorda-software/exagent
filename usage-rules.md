@@ -37,8 +37,10 @@ that match the installed version.
   For C7 receipt offers, configure the authorized source Store. See
   `deps/exagent/docs/guides/testing.md`.
 - Match `:server_request_cancelled` to the original run and request IDs.
-  For a paused C7 turn, `payload.status: :uncertain` requires effect
-  reconciliation. A confirmed `:cancelled` event is ready for Eval Online.
+  Read `payload.status` and `payload.persistence`. A confirmed `:cancelled`
+  event is ready for Eval Online. C7 `:uncertain` requires effect
+  reconciliation. After an unconfirmed `Conversations.stop/3`, use
+  `Server.receipt/3` with the original key after reopening.
 - Apply the PostgreSQL v3 migration before enabling `segments: true` on the
   Store descriptor. Use that descriptor on every reader of segmented records.
   See `deps/exagent/docs/guides/migration.md`.

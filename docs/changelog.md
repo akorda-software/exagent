@@ -655,6 +655,16 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Stateful runtime, events and workflows
 
+- Read every `:server_request_cancelled` from `payload.status`. Active
+  turns keep partial accounting. C7 reports `:uncertain` at the journal
+  revision when an effect still needs reconciliation. Eval Online grades
+  confirmed cancellation events and keyed queue receipts.
+  `Conversations.stop/3` confirms the owner exited and the queued live
+  keys were resolved. An unconfirmed write emits an event with unconfirmed
+  persistence and returns `{:error, :result_unconfirmed}`. The original key
+  remains available for receipt lookup. Event v2 and Store formats stay the same.
+  [Migration](guides/migration.md#read-cancellation-and-orderly-stop-acknowledgements)
+
 - C7 confirms keyed queue cancellations by CAS on the admission receipt.
   `Server.receipt/3` and same-key retries return `:cancelled_before_start`
   until the original expiry. Its event shares the positive receipt revision.

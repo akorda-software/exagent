@@ -1363,11 +1363,15 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   con `:cancelled_before_start`. Si la escritura queda incierta, coteja el
   recibo y retiene el turno fuera del despacho. El drenaje puede avanzar
   otros turnos. Si el arranque ya ganó, el comando apunta al mismo run.
-- Al confirmar el abort de un C7 pausado, Server publica el evento raíz
-  `:server_request_cancelled` con los IDs del run y de la petición original.
-  Comparte el evento con PubSub y el búfer por demanda antes de drenar la
-  cola. El estado `:uncertain` requiere conciliación antes de arrancar otro
-  turno. Eval Online admite `:cancelled` cuando confirma la revisión atómica.
+- Los eventos raíz de cancelación comparten `payload.status` y conservan
+  los IDs del run y de la petición. El parcial de un turno activo lleva
+  la contabilidad observada. C7 proyecta el estado y la revisión confirmados
+  por el diario antes de drenar. El estado `:uncertain` requiere conciliación.
+  Eval Online requiere estado terminal y persistencia confirmada.
+- La parada ordenada confirma tanto la salida del dueño como sus
+  cancelaciones en cola con claves vigentes. Un CAS sin confirmar emite
+  una cancelación local con persistencia incierta. La consulta por clave
+  sigue disponible al reabrir.
 - El abort con continuación espera a que el writer esté quieto antes de tocar el Store y usa la barrera `create_cancelled`/`fence_admission` sobre la misma fila. Matar al writer no cancela un commit ya enviado.
 - Las tareas de Server usan `brutal_kill` y un guardián que mata al worker si muere el dueño, incluso por `:kill`. Así una tarea que atrapa `:shutdown` no bloquea el supervisor compartido.
 - La identidad lógica viene de la especificación y la autoridad del namespace la aporta el host; nunca se toma de metadata, del LLM ni del snapshot. Los IDs con el prefijo `exagent.scope.v1:` quedan reservados cuando no hay namespace.
@@ -2692,6 +2696,27 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Migración](../guides/migration.md#preload-memory-at-user-authority)
 - **Evidencia.** Se prueban bytes completos, UTF-8, restauración publicada
   y el rechazo antes de la tool aprobada en ETS y PostgreSQL 17.4 privado.
+
+### 2026-11-26 — Estado de cancelación y acuse de parada (ola 22)
+
+- **Problema.** Un abort activo C7 podía dejar efectos inciertos mientras el
+  evento llevaba solo el estado local del parcial. Una parada con un CAS
+  ambiguo devolvía `:ok` y omitía el evento del turno descartado.
+- **Decisión.** Todos los eventos de cancelación publican `payload.status`.
+  C7 usa el estado y la revisión que acredita el diario. El parcial sigue
+  registrando contabilidad. La parada comprueba el acuse del dueño y su
+  salida. Publica persistencia `:unconfirmed` si falta evidencia de una clave.
+- **Alternativas.** El parcial describe la interrupción local y puede
+  contradecir el diario. La señal OTP solo acredita la salida. El acuse de
+  aplicación conserva esa prioridad OTP y exige la confirmación del Store.
+- **Impacto y migración.** Las interfaces leen `payload.status` y
+  `payload.persistence`. Eval Online califica eventos asentados. Los
+  hosts consultan la clave después de una parada no confirmada.
+  Event v2, el diario C7 y los lectores de recibos v1/v2 conservan su formato.
+  [Migración](../guides/migration.md#read-cancellation-and-orderly-stop-acknowledgements)
+- **Evidencia.** Las regresiones comparan evento y diario durante un efecto
+  activo y comprueban la parada con y sin commit, la consulta al reabrir,
+  el chat generado y el filtrado de Eval Online.
 
 ### 2026-11-26 — Cancelación recuperable de un turno en cola (ola 21)
 

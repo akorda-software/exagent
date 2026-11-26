@@ -162,7 +162,7 @@ defmodule ExAgent.ConversationsClusterTest do
   end
 
   @tag :distributed
-  test "a timed out read of a remote owner returns unavailable" do
+  test "a remote owner reports a timed out read and acknowledges orderly stop" do
     {a, a_node} = peer("read_owner")
     {b, b_node} = peer("reader")
     connect(a, b, b_node)
@@ -190,6 +190,9 @@ defmodule ExAgent.ConversationsClusterTest do
 
     assert {:ok, %{status: :idle}} =
              call(b, Conversations, :call, [@name, @key, &Server.health/1])
+
+    assert :ok = call(b, Conversations, :stop, [@name, @key])
+    refute call(a, Process, :alive?, [owner])
   end
 
   @tag :distributed

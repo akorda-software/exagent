@@ -634,7 +634,10 @@ defmodule ExAgent.ServerAdmissionTest do
                     %Event{
                       type: :server_request_cancelled,
                       run_id: ^second_run,
-                      payload: %{partial: %{status: :cancelled, run_id: ^second_run}}
+                      payload: %{
+                        status: :cancelled,
+                        partial: %{run_id: ^second_run, usage_status: :partial}
+                      }
                     }},
                    2_000
 
@@ -865,17 +868,20 @@ defmodule ExAgent.ServerAdmissionTest do
     if mode == :durable, do: @tag(:postgres)
 
     test "#{mode} Store retains the cancellation of keyed work during an orderly stop" do
-      opts = opts(self()) ++ [continuation: config(@mode), store: @store]
+      store = if @store == :ets, do: {Store.ETS, Store.ETS}, else: @store
+      adapter = {LostCancellationAck, {store, self(), :committed}}
+      opts = opts(self()) ++ [continuation: config(@mode), store: adapter]
       subscribe(opts)
-      {:ok, server} = Server.start_link(opts)
+      {manager, conversation, server} = managed_owner(opts)
       assert {:ok, _} = Server.send_message(server, "hold")
       assert_receive {:effect, _}, 2_000
       key = Server.new_admission_key()
       assert {:ok, %{run_id: run}} = Server.send_message(server, "cancel", idempotency_key: key)
 
-      assert :ok = GenServer.stop(server)
+      monitor = Process.monitor(server)
+      assert :ok = Conversations.stop(manager, conversation)
+      assert_received {:DOWN, ^monitor, :process, ^server, {:shutdown, :stopped}}
       persistence = assert_cancelled_event(run)
-      restored = start_supervised!({Server, opts})
 
       assert {:ok,
               %{
@@ -883,10 +889,76 @@ defmodule ExAgent.ServerAdmissionTest do
                 status: :cancelled_before_start,
                 reason: :stopped,
                 persistence: ^persistence
-              }} = Server.receipt(restored, key)
+              }} = Conversations.call(manager, conversation, &Server.receipt(&1, key))
 
       refute_received {:exagent_event, %Event{type: :run_started, run_id: ^run}}
     end
+
+    if mode == :durable, do: @tag(:postgres)
+
+    test "#{mode} orderly stop reports an unconfirmed keyed cancellation and keeps the receipt readable" do
+      store = if @store == :ets, do: {Store.ETS, Store.ETS}, else: @store
+      adapter = {LostCancellationAck, {store, self(), :delayed}}
+      opts = opts(self()) ++ [continuation: config(@mode), store: adapter]
+      subscribe(opts)
+      {manager, conversation, server} = managed_owner(opts)
+      assert {:ok, _} = Server.send_message(server, "hold")
+      assert_receive {:effect, _}, 2_000
+
+      key = Server.new_admission_key()
+      submit = &Server.send_message(&1, "cancel", idempotency_key: key)
+      assert {:ok, %{run_id: run, request_id: request}} = admitted = submit.(server)
+      assert {:ok, %{run_id: unkeyed}} = Server.send_message(server, "unkeyed")
+      assert {:error, :result_unconfirmed} = Server.abort_run(server, run)
+      assert_receive {:delayed_cancellation, _, _, _}
+
+      monitor = Process.monitor(server)
+      assert {:error, :result_unconfirmed} = Conversations.stop(manager, conversation)
+      assert_received {:DOWN, ^monitor, :process, ^server, {:shutdown, :stopped}}
+      assert_received {:delayed_cancellation, _, _, _}
+
+      assert_received {:exagent_event,
+                       %Event{
+                         type: :server_request_cancelled,
+                         run_id: ^run,
+                         request_id: ^request,
+                         payload: %{
+                           status: :cancelled_before_start,
+                           reason: "cancelled",
+                           persistence: %{mode: :atomic, status: :unconfirmed, revision: nil}
+                         }
+                       }}
+
+      assert_received {:exagent_event,
+                       %Event{
+                         type: :server_request_cancelled,
+                         run_id: ^unkeyed,
+                         payload: %{
+                           status: :cancelled_before_start,
+                           persistence: %{mode: :disabled, status: :confirmed, revision: 0}
+                         }
+                       }}
+
+      assert_received {:exagent_event, %Event{type: :server_stopped}}
+      assert Conversations.call(manager, conversation, &Server.receipt(&1, key)) == admitted
+      assert Conversations.call(manager, conversation, submit) == admitted
+
+      assert {:error, :run_not_active} =
+               Conversations.call(manager, conversation, &Server.abort_run(&1, run))
+
+      refute_received {:exagent_event, %Event{type: :server_request_cancelled, run_id: ^run}}
+      refute_received {:exagent_event, %Event{type: :run_started, run_id: ^run}}
+      refute_received {:exagent_event, %Event{type: :run_started, run_id: ^unkeyed}}
+      refute_received {:effect, _}
+    end
+  end
+
+  defp managed_owner(opts) do
+    manager = __MODULE__.StopChats
+    conversation = {opts[:namespace], opts[:agent_id]}
+    start_supervised!({Conversations, name: manager, server: fn ^conversation -> opts end})
+    {:ok, owner} = Conversations.ensure(manager, conversation)
+    {manager, conversation, owner}
   end
 
   defp subscribe(opts),

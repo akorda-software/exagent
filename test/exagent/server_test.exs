@@ -301,8 +301,17 @@ defmodule ExAgent.ServerTest do
       assert_receive {:DOWN, ^monitor, :process, ^worker, _}, 1000
 
       assert_receive {:exagent_event,
-                      %Event{type: :server_request_cancelled, request_id: ^request_id}},
+                      %Event{
+                        type: :server_request_cancelled,
+                        request_id: ^request_id,
+                        payload: %{
+                          status: :cancelled,
+                          partial: %{usage_status: :partial, cost_status: :unknown} = partial
+                        }
+                      }},
                      500
+
+      refute Map.has_key?(partial, :status)
 
       # The server must be idle again immediately.
       assert {:ok, %{status: :idle}} = Server.health(server)

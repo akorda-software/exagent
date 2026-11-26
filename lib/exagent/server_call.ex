@@ -66,20 +66,36 @@ defmodule ExAgent.ServerCall do
   end
 
   defp stop_owner(pid, reason, deadline) do
-    # A system acknowledgement can precede the termination callback.
-    ref = Process.monitor(pid)
+    # A system stop can reach a suspended Server. Its OTP acknowledgement
+    # precedes cleanup, so wait for both the owner's receipt and its exit.
+    ref = :erlang.monitor(:process, pid, [{:alias, :demonitor}])
 
     try do
-      :ok = :sys.terminate(pid, reason, remaining(deadline))
+      :ok = :sys.terminate(pid, {__MODULE__, :stop, reason, ref}, remaining(deadline))
 
       receive do
-        {:DOWN, ^ref, :process, ^pid, ^reason} -> :ok
+        {__MODULE__, :stopped, ^ref, result} -> await_stop(pid, ref, reason, result, deadline)
         {:DOWN, ^ref, :process, ^pid, _} -> {:error, :result_unconfirmed}
       after
         remaining(deadline) -> {:error, :result_unconfirmed}
       end
     after
       Process.demonitor(ref, [:flush])
+
+      receive do
+        {__MODULE__, :stopped, ^ref, _} -> :ok
+      after
+        0 -> :ok
+      end
+    end
+  end
+
+  defp await_stop(pid, ref, reason, result, deadline) do
+    receive do
+      {:DOWN, ^ref, :process, ^pid, ^reason} -> result
+      {:DOWN, ^ref, :process, ^pid, _} -> {:error, :result_unconfirmed}
+    after
+      remaining(deadline) -> {:error, :result_unconfirmed}
     end
   end
 

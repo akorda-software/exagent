@@ -1,8 +1,9 @@
 defmodule ExAgent.ContinuationServerTest do
   use ExUnit.Case, async: false
   import ExAgent.TestSupport.Read, only: [read_ok!: 1]
-  alias ExAgent.{Continuation, Event, Permissions, PubSub, Run, Server, Store, Tool}
+  alias ExAgent.{Continuation, Eval, Event, Permissions, PubSub, Run, Server, Store, Tool}
   alias ExAgent.Continuation.Frame
+  alias ExAgent.Eval.Online
   alias ExAgent.Message.{Part, Response, Usage}
 
   # A Test model whose continuation preflight the test can close: a confirmed
@@ -1746,6 +1747,11 @@ defmodule ExAgent.ContinuationServerTest do
       assert event.request_id == request
       assert event.root_run_id == run
       assert event.payload.status == :cancelled
+
+      assert %{run_id: ^run, usage_status: :partial, cost_status: :unknown} =
+               event.payload.partial
+
+      refute Map.has_key?(event.payload.partial, :status)
       assert %{mode: :atomic, status: :confirmed, revision: revision} = event.payload.persistence
       assert revision == claimed + 1
       assert event.seq < started.seq
@@ -1999,7 +2005,11 @@ defmodule ExAgent.ContinuationServerTest do
                        type: :server_request_cancelled,
                        run_id: ^run,
                        request_id: ^request,
-                       payload: %{status: :cancelled, persistence: %{revision: ^revision}}
+                       payload: %{
+                         status: :cancelled,
+                         partial: %{run_id: ^run, usage_status: :partial},
+                         persistence: %{revision: ^revision}
+                       }
                      }}
 
     assert {:ok, ^history} = Server.history(server)
@@ -2167,13 +2177,20 @@ defmodule ExAgent.ContinuationServerTest do
     {{Store.Postgres, {repo, table: table, segments: true}}, :durable}
   end
 
-  test "abort during effect preserves uncertainty and cleans the owned tool", %{store: store} do
-    :ok =
-      ExAgent.PubSub.subscribe(
-        {ExAgent.PubSub.Local, []},
-        Event.agent_topic("abort-effect", "server-c7")
-      )
+  for backend <- [:ets, :inline, :segmented] do
+    @backend backend
+    if backend != :ets, do: @tag(:postgres)
 
+    test "abort during the initial effect preserves uncertainty and cleans the owned tool (#{backend})",
+         ctx do
+      namespace = Run.new_id("server-abort-effect")
+      {store, durability} = abort_store(@backend, namespace, ctx.store)
+      assert_abort_during_effect(store, namespace, durability)
+    end
+  end
+
+  defp assert_abort_during_effect(store, namespace, durability) do
+    :ok = PubSub.subscribe({PubSub.Local, []}, Event.agent_topic("abort-effect", namespace))
     owner = self()
     base = agent(owner)
     [tool] = base.tools
@@ -2193,23 +2210,60 @@ defmodule ExAgent.ContinuationServerTest do
       Server.start_link(
         agent: %{base | tools: [tool]},
         agent_id: "abort-effect",
-        namespace: "server-c7",
+        namespace: namespace,
         pubsub: :local,
         store: store,
-        continuation: config()
+        continuation: %{config() | durability: durability}
       )
 
     caller = Task.async(fn -> Server.chat(server, "go") end)
     assert_receive {:effect_in_flight, effect}, 1_000
     monitor = Process.monitor(effect)
-    assert :ok = Server.abort(server)
-    assert {:error, %ExAgent.RunError{reason: :cancelled}} = Task.await(caller)
+    assert {:ok, %{current: %{run_id: run}}} = ExAgent.Runtime.info(server)
+    assert :ok = Server.abort_run(server, run)
+
+    assert {:error, %ExAgent.RunError{reason: :cancelled, partial: %{run_id: ^run}}} =
+             reply = Task.await(caller)
+
     assert_receive {:DOWN, ^monitor, :process, ^effect, _}, 1_000
 
     assert {:ok, %{status: :uncertain, record: record}} =
              Server.continuation(server, diagnostics: true)
 
-    assert_receive {:exagent_event, %Event{type: :server_request_cancelled, payload: cancelled}}
+    assert_receive {:exagent_event,
+                    %Event{
+                      type: :server_request_cancelled,
+                      run_id: ^run,
+                      payload:
+                        %{
+                          status: :uncertain,
+                          partial:
+                            %{
+                              run_id: ^run,
+                              request_count: 1,
+                              usage_status: :partial,
+                              cost_status: :unknown,
+                              cost_cents: nil
+                            } = partial
+                        } = cancelled
+                    } = event}
+
+    refute Map.has_key?(partial, :status)
+    refute_received {:exagent_event, %Event{type: :server_request_cancelled, run_id: ^run}}
+    assert %{version: 2, payload: %{status: :uncertain}} = Event.strip_content(event)
+
+    evaluator = Eval.evaluator("active_cancel", &(&1.result.status == :cancelled))
+
+    queue =
+      start_supervised!(
+        {Online, scope: namespace, evaluator: evaluator, version: "1", sample_rate: 1.0}
+      )
+
+    handle = Online.handle(queue)
+
+    assert {:error, :unconfirmed_terminal} = Online.offer(handle, {:server, reply})
+    assert {:error, :unconfirmed_terminal} = Online.offer(handle, {:server, event})
+
     assert cancelled.persistence == read_ok!(Server.health(server)).persistence
     assert cancelled.persistence.revision == record["revision"]
     assert Enum.any?(record["execution"]["effects"], fn {_, e} -> e["state"] == "running" end)
@@ -2379,11 +2433,13 @@ defmodule ExAgent.ContinuationServerTest do
       owner = self()
       {:ok, control} = Agent.start_link(fn -> %{owner: owner, block: nil} end)
       id = "deferred-#{operation}"
+      :ok = PubSub.subscribe({PubSub.Local, []}, Event.agent_topic(id, "server-c7"))
 
       opts = [
         agent: agent(owner),
         agent_id: id,
         namespace: "server-c7",
+        pubsub: :local,
         store: {DeferredCommitStore, {table, control}},
         continuation: config()
       ]
@@ -2417,6 +2473,18 @@ defmodule ExAgent.ContinuationServerTest do
       assert {:error, reason} = result
       assert reason in [:conflict, :record_mismatch]
       assert {:ok, %{record: fenced}} = Server.continuation(server, diagnostics: true)
+      revision = fenced["revision"]
+
+      assert_received {:exagent_event,
+                       %Event{
+                         type: :server_request_cancelled,
+                         run_id: ^aborted_id,
+                         payload: %{
+                           status: :cancelled,
+                           partial: %{run_id: ^aborted_id, usage_status: :partial},
+                           persistence: %{mode: :atomic, status: :confirmed, revision: ^revision}
+                         }
+                       }}
 
       if previous do
         assert fenced["snapshot"] == previous["snapshot"]

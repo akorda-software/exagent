@@ -424,15 +424,20 @@ defmodule ExAgent.Conversations do
   end
 
   @doc """
-  Stop the current owner in order. Each queued request and the active turn emit
-  `:server_request_cancelled` with reason `"stopped"`, an active caller receives
-  `{:error, :result_unconfirmed}`, then `:server_stopped` reports `:stopped` and
-  the owner exits with the `:reason` option (default `{:shutdown, :stopped}`). The active
-  worker is terminated: a durable continuation restores as its Store left it.
+  Stop the current owner. It stops its active worker, cancels queued requests,
+  emits `:server_stopped`, and exits with `:reason` (default `{:shutdown, :stopped}`).
+  An active caller receives `{:error, :result_unconfirmed}` and a durable
+  continuation restores as its Store left it.
+
+  `:ok` confirms that the owner exited and resolved every queued cancellation
+  with a live key. An unresolved queued cancellation emits
+  `:server_request_cancelled` with unconfirmed persistence. The owner still exits.
+  If the stop or any of these writes lacks confirmation, the caller receives
+  `{:error, :result_unconfirmed}`. After reopening, check the original key with
+  `ExAgent.Server.receipt/3`.
+
   The relative `:timeout` (5,000 ms by default) includes owner lookup. An absent
   owner or a lookup that expires before dispatch returns `{:error, :unavailable}`.
-  A dispatched stop without confirmation returns `{:error, :result_unconfirmed}`.
-  The next ensure can recreate a stopped temporary child.
   """
   @spec stop(atom(), key(), keyword()) :: :ok | {:error, :unavailable | :result_unconfirmed}
   def stop(name, key, opts \\ []) do

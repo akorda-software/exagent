@@ -3,7 +3,7 @@ defmodule ExAgent.EvalOnlineTest do
   import ExAgent.Test.Synchronization, only: [await_message: 1, await_state: 2]
 
   alias ExAgent.{CheckpointError, Eval, Event, Message, Permissions, RequestError, Server}
-  alias ExAgent.{PubSub, Session, Store, Tool}
+  alias ExAgent.{PubSub, RunError, Session, Store, Tool}
   alias ExAgent.Eval.Online
   alias ExAgent.Message.{Part, Usage}
   alias ExAgent.Models.Test
@@ -687,7 +687,11 @@ defmodule ExAgent.EvalOnlineTest do
     :ok = GenServer.stop(server)
 
     assert_received {:exagent_event,
-                     %Event{type: :server_request_cancelled, run_id: ^active} = stopped}
+                     %Event{
+                       type: :server_request_cancelled,
+                       run_id: ^active,
+                       payload: %{status: :cancelled, persistence: %{status: :unconfirmed}}
+                     } = stopped}
 
     assert_received {:exagent_event,
                      %Event{
@@ -822,7 +826,7 @@ defmodule ExAgent.EvalOnlineTest do
 
     for invalid <- [
           put_in(event.payload.persistence.status, :unconfirmed),
-          put_in(event.payload.persistence.mode, :snapshot),
+          put_in(event.payload.persistence.mode, :unknown),
           put_in(event.payload.persistence.revision, nil),
           put_in(event.payload.status, :uncertain)
         ] do
@@ -832,6 +836,48 @@ defmodule ExAgent.EvalOnlineTest do
     assert {:ok, :enqueued} = Online.offer(queue, {:server, Event.strip_content(event)})
     await_message({:result, %{run_id: ^run, run_status: "cancelled", label: "pass"}})
     refute_received :target_effect
+  end
+
+  test "uses the Server event to grade an active cancellation", %{scope: scope} do
+    owner = self()
+
+    gate = fn ->
+      send(owner, :started)
+      Process.sleep(:infinity)
+    end
+
+    server =
+      start_supervised!(
+        {Server,
+         agent: ExAgent.new(model: %Test{script: [gate]}),
+         agent_id: "active",
+         namespace: scope,
+         pubsub: :local}
+      )
+
+    :ok = PubSub.subscribe({PubSub.Local, []}, Event.agent_topic("active", scope))
+    {_, queue} = queue(scope, Eval.evaluator("active_cancel", &(&1.result.status == :cancelled)))
+    caller = Task.async(fn -> Server.chat(server, "active") end)
+    await_message(:started)
+    assert :ok = Server.abort(server)
+    assert {:error, %RunError{partial: %{run_id: run}}} = reply = Task.await(caller)
+
+    assert_received {:exagent_event,
+                     %Event{type: :server_request_cancelled, run_id: ^run} = event}
+
+    assert {:error, :unconfirmed_terminal} = Online.offer(queue, {:server, reply})
+
+    for payload <- [
+          Map.delete(event.payload, :status) |> put_in([:partial, :status], :cancelled),
+          Map.put(event.payload, :status, :uncertain),
+          put_in(event.payload.persistence.status, :unconfirmed)
+        ] do
+      assert {:error, :unconfirmed_terminal} =
+               Online.offer(queue, {:server, %{event | payload: payload}})
+    end
+
+    assert {:ok, :enqueued} = Online.offer(queue, {:server, Event.strip_content(event)})
+    await_message({:result, %{run_id: ^run, run_status: "cancelled", label: "pass"}})
   end
 
   test "waits for exact C7 evidence and an acknowledged Session turn without replay", %{
