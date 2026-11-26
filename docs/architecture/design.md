@@ -693,6 +693,10 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   como máximo 32 citas y 16 KiB de JSON por respuesta, con topes de 2048 B por
   referencia, 256 B por título y 1024 B por extracto. Los adjuntos siguen en
   su parte de origen.
+  El gate opt-in `citations` prepara HTTP y SSE con una fuente sintética
+  para cada perfil directo. Usa los terminales de ReqLLM stock y comprueba
+  la proyección, la exportación sin contenido y la reapertura C7 en local.
+  La confirmación con los proveedores queda pendiente.
 - El core rechaza las tools sin `supports_tools: true` y el output native sin `supports_json_schema_output: true`. Un límite strict con `accounting_quality: :normalized` rechaza antes del IO.
 - Campos de `ModelRequestParameters`:
   - `function_tools`: la lista ejecutable efectiva.

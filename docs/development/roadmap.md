@@ -172,7 +172,12 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   terminales incompletos con uso y vía de salida. Las fixtures HTTP y SSE de
   `req_llm_citations_test.exs` cubren referencias sin rango cuando Responses
   pierde la procedencia. Restauraciones 2.x y R1.2 verificados offline.
-  La cualificación de citas con proveedores sigue pendiente.
+  **Ola 18.** Preparados seis casos opt-in en `real_providers_test.exs`.
+  El runner `--suite citations` selecciona HTTP y SSE de Responses, Gemini
+  y Messages. La compilación, las exclusiones y la selección pasan offline.
+  La sonda por loopback cubre procedencia, proyección, exportación y C7.
+  La ejecución real queda pendiente del titular.
+  [Comando y coste](../../test/support/live_qualification/README.md#document-citations)
 - **Ensayo OTP y CLI (ola 11).** Eval requiere opt-in para guardar extractos
   y razones. El constructor de respuestas identifica el campo de uso inválido.
   La guía aclara la retención de adjuntos, el compromiso de fallback por uso y

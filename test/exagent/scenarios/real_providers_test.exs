@@ -29,7 +29,7 @@ defmodule ExAgent.Scenarios.RealProvidersTest do
 
   alias ExAgent.{Message, Models, Tool}
   alias ExAgent.Message.Part
-  alias ExAgent.Test.{TestingAuditCore, WAV}
+  alias ExAgent.Test.{LiveCitations, TestingAuditCore, WAV}
 
   @moduletag :integration
 
@@ -135,6 +135,16 @@ defmodule ExAgent.Scenarios.RealProvidersTest do
         assert result.usage.accounting["quality"] == "normalized"
         assert result.usage.input_tokens > 0 and result.usage.output_tokens > 0
         assert_native_continuations(result.messages, @spec_data)
+      end
+
+      for mode <- [:buffered, :streaming] do
+        @tag :citations
+        if System.get_env("EXAGENT_LIVE_CITATIONS") != "1",
+          do: @tag(skip: "select the live qualification runner's citations suite")
+
+        test "qualifies native document citations over #{mode}" do
+          LiveCitations.qualify(@spec_data, unquote(mode))
+        end
       end
 
       if spec.provider == "google" do

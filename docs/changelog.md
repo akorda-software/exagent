@@ -145,6 +145,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   `Result.citations/1` to highlight unchanged text from a text completion.
   [Migration](guides/migration.md#read-typed-citations)
 
+- Added an opt-in `citations` suite for buffered and streamed Responses,
+  Gemini and Messages. It checks source evidence, accepted citations,
+  content-free export and C7 restoration. Live verification is pending.
+  [Citation profiles](guides/support.md#citation-profiles)
+
 - `Models.Test.stream/2` scripts a model request with exact deltas, tool argument
   previews, cumulative usage and a terminal response or typed error. Existing
   scripts need no migration. [Streaming failure example](guides/testing.md#script-a-streaming-failure)

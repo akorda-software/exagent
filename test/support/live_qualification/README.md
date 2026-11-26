@@ -84,6 +84,56 @@ EXAGENT_LIVE_PROVIDERS=google EXAGENT_OFFLINE=1 MIX_ENV=test \
   mix test --only gemini_audio test/exagent/scenarios/real_providers_test.exs
 ```
 
+## Document citations
+
+The `citations` suite selects only the six tagged cases in
+`real_providers_test.exs`. They are excluded by default and skipped in the
+general integration suite. The command accepts any subset of the three direct
+providers. Google Search grounding requires a billing-enabled Gemini project.
+
+```sh
+python3 test/support/live_qualification/run.py \
+  --live --suite citations --providers openai,google,anthropic --dotenv .env
+```
+
+Each model answers a question about a small synthetic post. Responses and
+Gemini use the public JSONPlaceholder example with their hosted search.
+Messages receives the same fact in an inline text document with native
+citations enabled. [Synthetic post](https://jsonplaceholder.typicode.com/posts/1)
+
+| Profile | Required evidence in buffered and streaming modes |
+|---|---|
+| Responses, GPT-6 Luna | Stock exposes a URL annotation with offsets and the expected source. ExAgent retains that reference with no answer range because stock flattened the annotation's association with the original text part. |
+| Gemini, 3.5 Flash-Lite | The answer carries a citation to the synthetic source, with a UTF-8 byte range that covers its claim. The source may be a Google grounding redirect with a JSONPlaceholder title. |
+| Messages, Haiku 5.5 | The native response cites the inline document with matching source offsets and excerpt. A loopback relay returns the same JSON or SSE body to stock. Stock and ExAgent both expose zero citations. Missing native evidence or a change in this behavior fails the case. |
+
+The cases use stock ReqLLM 1.31.0 directly to enable hosted retrieval. They
+pass its real terminals through ExAgent's citation projector. A local
+one-response script checks the accepted text result, content-free event
+export, persisted snapshot and C7 Server restoration. Restoration makes no
+provider request. The cases qualify citations and their host projections.
+
+The full suite makes at most six model requests, two per provider, with zero
+retries. The output caps are 1,024 tokens on Responses, 2,048 on Gemini and
+256 on Messages. Responses allows at most one hosted search call per request.
+Gemini receives a single narrow search task but chooses its own query count.
+The case reports the count when the response supplies it. At standard rates,
+budget about US$0.07 if Gemini makes one billable search per request. Search
+content tokens and any additional Gemini queries affect the actual charge.
+[OpenAI pricing](https://developers.openai.com/api/docs/pricing),
+[Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing.md),
+[Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing)
+
+The offline selection compiles the same cases and skips the six selected
+tests without credentials. Real citation behavior remains pending.
+
+```sh
+python3 test/support/live_qualification/run.py \
+  --offline-check --suite citations --providers openai,google,anthropic
+```
+
+## Runner opt-in
+
 The runner requires **`--live` as the explicit paid opt-in**.
 `MIX_ENV=test` and `EXAGENT_OFFLINE=1` stay set and this command selects its own
 live cases. Without an opt-in it exits 64 before key reads, artifact creation,

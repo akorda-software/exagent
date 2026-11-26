@@ -92,6 +92,8 @@ explicitly instead of silently falling back.
 
 These fixtures cover response shapes and the local codec. Read the typed
 citations in [Read citations from a response](models-and-limits.md#read-citations-from-a-response).
+The source checkout has opt-in cases for all three profiles in the
+`--suite citations` runner. Live citation evidence is pending.
 
 ## Accounting and effects
 

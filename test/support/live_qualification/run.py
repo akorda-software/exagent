@@ -3,6 +3,7 @@
 Suites:
   qualification (default)  per-profile cases of entry.exs for one --model
   integration              test/exagent/scenarios/real_providers_test.exs for --providers
+  citations                only the document citation cases for --providers
 
 Only the keys of the selected providers reach the child, and they are redacted
 from everything it prints. Without --live or --offline-check nothing runs.
@@ -68,7 +69,9 @@ def main():
         return 64
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--dotenv")
-    parser.add_argument("--suite", choices=["qualification", "integration"], default="qualification")
+    parser.add_argument(
+        "--suite", choices=["qualification", "integration", "citations"], default="qualification"
+    )
     parser.add_argument("--providers", default="openai")
     opts, args = parser.parse_known_args()
     live = "--live" in args
@@ -80,10 +83,11 @@ def main():
             args[i] = str(pathlib.Path(args[i]).resolve())
     assert live or not opts.dotenv, "offline checks never load dotenv"
 
-    if opts.suite == "integration":
+    if opts.suite in ("integration", "citations"):
+        supported = KEYS if opts.suite == "integration" else ("openai", "anthropic", "google")
         providers = [p.strip() for p in opts.providers.split(",") if p.strip()]
-        assert providers and all(p in KEYS for p in providers), f"--providers from {sorted(KEYS)}"
-        assert args in (["--live"], ["--offline-check"]), "integration takes no other arguments"
+        assert providers and all(p in supported for p in providers), f"--providers from {sorted(supported)}"
+        assert args in (["--live"], ["--offline-check"]), f"{opts.suite} takes no other arguments"
     else:
         assert "--model" in args, "--model is required"
         providers = [provider_of(args[args.index("--model") + 1])]
@@ -103,14 +107,17 @@ def main():
         env.update(values)
         secrets = list(values.values())
 
-    if opts.suite == "integration":
+    if opts.suite in ("integration", "citations"):
         # Offline: compile and skip every case (no keys reach the child).
         env["EXAGENT_LIVE_PROVIDERS"] = ",".join(providers)
+        filters = ["--include", "integration"]
+        if opts.suite == "citations":
+            env["EXAGENT_LIVE_CITATIONS"] = "1"
+            filters = ["--only", "citations"]
         command = [
             "mix",
             "test",
-            "--include",
-            "integration",
+            *filters,
             "test/exagent/scenarios/real_providers_test.exs",
         ]
     else:
