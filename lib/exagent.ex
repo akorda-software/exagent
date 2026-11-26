@@ -33,9 +33,10 @@ defmodule ExAgent do
             name: nil,
             observability: nil
 
+  @type output_validation :: :ok | {:ok, term()} | {:retry, String.t()} | {:error, term()}
   @type output_validator ::
-          (term(), RunContext.t() ->
-             :ok | {:ok, term()} | {:retry, String.t()} | {:error, term()})
+          (term(), RunContext.t() -> output_validation())
+          | {:pure, (term() -> output_validation())}
   @type output_type ::
           ExAgent.Output.schema()
           | ExAgent.Output.spec()
@@ -161,6 +162,12 @@ defmodule ExAgent do
   `{:max_steps_exceeded, max_steps}`. In durable compositions validators require typed
   output (the output tool); with text or native output the run fails with
   `{:unsupported, :output_validators_without_output_tool}`.
+
+  A validator declared as `{:pure, fn output -> ... end}` receives only the
+  validated output and must be deterministic and free of side effects. When
+  every validator on a direct durable Flow branch is pure, a returned
+  `{:error, reason}` certifies a veto of the confirmed output-tool response.
+  Version the validator chain with the branch's `:output_ref`.
 
   `:on_max_steps` chooses what the last allowed step does. `:error` (default)
   allows ordinary tool calls on the last step. `:final` asks for an answer in

@@ -251,11 +251,12 @@ defmodule ExAgent.Continuation.Record do
   def cleanup_reserve_bytes(record) do
     e = record["execution"]
     {exhaustion_success, exhaustion_failed} = exhaustion_bytes10(e)
+    {output_bytes, veto_bytes} = output_bytes10(e)
 
     cleanup_reserve_base(record) + flow_reserve11(e) + call_fatal_bytes10(e) +
-      final_control_bytes10(e) +
+      final_control_bytes10(e) + veto_bytes +
       max(
-        closure_bytes10(e) + output_bytes10(e) + exhaustion_success,
+        closure_bytes10(e) + output_bytes + exhaustion_success,
         failed_closure_bytes10(e) + exhaustion_failed
       )
   end
@@ -522,22 +523,28 @@ defmodule ExAgent.Continuation.Record do
           output_raw_bytes10(root, node, result)
       end)
 
-    Enum.reduce(pending_outputs10(e), text_bytes, fn {_, entry}, bytes ->
+    Enum.reduce(pending_outputs10(e), {text_bytes, 0}, fn {_, entry}, {bytes, veto_bytes} ->
       # Appending one canonical message to the nonempty encoded history grows its
       # JSON string by less than the encoded singleton string (array/quote overhead).
       history = byte_size(Jason.encode!(entry["parts"]))
       node = root["children"][entry["run_id"]]
 
-      result =
-        if entry["decision"] == "succeeded" do
-          max(0, byte_size(Jason.encode!(entry["result"])) - 4) +
-            max(0, byte_size(Jason.encode!(entry["result_omitted"])) - 4) +
-            output_raw_bytes10(root, node, entry["result"])
-        else
-          0
-        end
+      case entry["decision"] do
+        "succeeded" ->
+          result =
+            max(0, byte_size(Jason.encode!(entry["result"])) - 4) +
+              max(0, byte_size(Jason.encode!(entry["result_omitted"])) - 4) +
+              output_raw_bytes10(root, node, entry["result"])
 
-      bytes + history + result
+          {bytes + history + result, veto_bytes}
+
+        "veto" ->
+          # A certified veto appends its diagnostic whichever policy closes the root.
+          {bytes, veto_bytes + history}
+
+        _ ->
+          {bytes + history, veto_bytes}
+      end
     end)
   end
 

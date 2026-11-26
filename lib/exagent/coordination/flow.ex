@@ -255,6 +255,7 @@ defmodule ExAgent.Coordination.Flow do
               {:ok, root} ->
                 try do
                   with :ok <- Writer.bind_composition_scope(writer, root),
+                       {:ok, record} <- close_recovered_vetoes(writer, record),
                        :ok <-
                          Writer.delegate_definitions(writer, opts[:delegate_definitions] || []),
                        {:ok, restored} <-
@@ -293,6 +294,29 @@ defmodule ExAgent.Coordination.Flow do
 
       {:error, reason} ->
         failure(d, nil, config, reason, baseline)
+    end
+  end
+
+  # A recovered claim has no live workers of the fenced attempt. Close any
+  # certified veto before restoring agents, codecs or delegated children.
+  defp close_recovered_vetoes(writer, record) do
+    flow = record["execution"]["progress"]["runtime"]["flow"]
+
+    case Enum.filter(flow["selected"], &match?(%{"kind" => "output"}, flow["failures"][&1])) do
+      [] ->
+        {:ok, record}
+
+      vetoes ->
+        Enum.reduce_while(vetoes, :ok, fn id, :ok ->
+          case Writer.flow_branch_done(writer, id) do
+            :ok -> {:cont, :ok}
+            {:error, _} = error -> {:halt, error}
+          end
+        end)
+        |> case do
+          :ok -> {:ok, Writer.confirmed_record(writer)}
+          error -> error
+        end
     end
   end
 

@@ -912,6 +912,25 @@ Flow's default output remains the stored list of JSON outcomes.
 Reading a failed sequence or Flow returns `{:workflow_failed, portable_error}`. Pass a
 direct step ID as `:step` to Eval's `judge` and `tool_called` evaluators.
 
+#### Certify Flow output vetoes
+
+Declare each validator on a direct Flow branch as `{:pure, fn output -> ... end}`
+to make its returned `{:error, reason}` a confirmed output-tool veto. The chain
+must be deterministic and free of side effects. Keep the same validator
+behavior and `:output_ref` for records you intend to resume. Bump
+`:output_ref` for changed behavior and use that definition for new runs.
+Context-aware validators keep their existing behavior.
+
+Upgrade all readers before writing the new veto resolution variant. Existing
+Frame 11 records and the Store schema need no conversion. For a prior failure
+with no veto resolution, inspect the journal and recover its expired claim
+with the original binding. If the old chain was pure, it can use the pure
+declaration with the same behavior and `:output_ref`. Flow can evaluate it
+against the retained model response. For an already certified veto, recovery
+closes the branch from the journal before loading the validator or replaying
+any confirmed effect. Inspect the resulting portable error in the
+[Flow outcomes](coordination.md#add-durable-orchestration).
+
 ### Evaluation baselines
 
 Update report consumers to read JSON v3. Versions 1 and 2 load with

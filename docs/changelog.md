@@ -596,6 +596,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   key at capacity returns `{:error, :unavailable}`.
   [Migration](guides/migration.md#cancel-turns-by-receipt-and-bound-cold-activation)
 
+- A durable Flow branch can certify a pure validator's veto of a confirmed
+  output-tool response. The branch closes after its subtree drains.
+  `:collect` retains the failure for merge and `:fail_fast` stops admitting
+  branches. Recovery after certification closes the branch from the journal.
+  Declare pure validators and version their chain in the branch's
+  `:output_ref`. [Migration](guides/migration.md#certify-flow-output-vetoes)
+
 - `Server.send_message/3`, `steer/3` and `receipt/3` accept a caller
   `:timeout` (default 5,000 ms). The run deadline governs execution.
   A keyed submission can change its caller timeout across attempts and

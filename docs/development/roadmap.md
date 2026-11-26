@@ -13,6 +13,12 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Veto de salida en Flow (ola 19, punto 1).** Una cadena pura versionada
+  puede vetar la salida estructurada de una petición confirmada. El CAS
+  cierra la rama drenada y conserva el error para `:collect`. `:fail_fast`
+  frena la admisión desde el veto. Reinicio probado en ETS y PostgreSQL
+  privado inline y segmentado. [Migración](../guides/migration.md#certify-flow-output-vetoes)
+
 - **Guardrails en destinos C7 (ola 18).** El CAS de traspaso liga
   el destino a su política y a la decisión sobre la vista de entrada.
   Las pruebas ejercen los certificados por fase, la reanudación tras
@@ -1332,6 +1338,12 @@ Las pruebas de drenaje de Flow (ola 14) ordenan las dos ramas mediante señales
 de progreso. El reintento de checkpoint precede al vencimiento explícito del
 lease en el Store de prueba. La reproducción y la traza bajo contención de CPU
 están en `.exagent-local/checks/lane-deflake14/`.
+
+El veto de salida de Flow (ola 19) usa un certificado de la petición
+confirmada y el cierre de rama existente. `flow_output_veto_test.exs`
+cubre las políticas, el rechazo de evidencia inválida, el drenaje
+y el reinicio entre veto y cierre. La evidencia de la copia está en
+`.exagent-local/checks/lane-flowveto/`.
 
 ### K9. Runtime con estado — hecho
 

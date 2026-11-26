@@ -1797,6 +1797,17 @@ y `max_result_bytes` y `max_branch_result_bytes` en 1..65 536 (por defecto 64 Ki
 Una definición inválida lanza `ArgumentError`. Las opciones de `run`/`resume`
 son las de Composition.
 
+Una rama directa puede certificar el veto de una salida estructurada por tool.
+Cada validador debe declararse `{:pure, fun/1}`; `:output_ref` versiona la
+cadena. El Writer comprueba dueño, intento y rama. La resolución `veto` liga
+la decisión a la petición confirmada, el descriptor de salida y el hash de
+la llamada seleccionada. El reducer valida la evidencia sin ejecutar código
+del host. El CAS de cierre añade el retorno de rechazo y el error portable.
+Exige el drenaje del subárbol y efectos conocidos de esa rama. `:collect`
+mantiene el fallo para el merge. `:fail_fast` bloquea la admisión desde el
+veto confirmado. Tras recuperar el lease, Flow cierra ese veto antes de
+restaurar los agentes de la rama.
+
 *Resultado de un workflow.* `{:ok, %ExAgent.Coordination.Result{}}` con `status: :succeeded | :paused`, o `{:error, %RunError{partial: map}}`
 con `:failed`/`:cancelled`. El mapa contiene `output` (la del último paso o la del merge),
 `steps` (por orden declarado: `id`, `index`, `run_id`, `status` en
@@ -2349,6 +2360,25 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Pruebas de ambos órdenes entre cancelación y desencolado,
   de revisión rival y ACK perdido en C7, de PostgreSQL inline y segmentado,
   y de 24 esperas concurrentes sobre un solo factory.
+
+### 2026-11-26 — Veto confirmado de una rama de Flow (ola 19)
+
+- **Problema.** Una salida válida con `{:error, :business_rule}` dejó A en
+  `running` y el registro en `claimed`. B no arrancó con concurrencia 1.
+  El único efecto de modelo ya estaba confirmado.
+- **Decisión.** Declarar la cadena pura y ligarla a `:output_ref`. Validar
+  el veto en la resolución de la petición confirmada. Cerrar por el CAS
+  de Flow después del drenaje, incluso después de recuperar el lease.
+- **Alternativas.** Un error arbitrario no demuestra que terminó la
+  validación. Reejecutar el callback al reclamar descartaría el veto
+  ya confirmado y dependería de cargar de nuevo la rama.
+- **Impacto y migración.** Variante `veto` en la resolución de salida
+  v1. Se conservan Record2 y Frame11. Actualizar lectores antes de
+  habilitar el veto y versionar cualquier cambio de comportamiento.
+  [Migración](../guides/migration.md#certify-flow-output-vetoes)
+- **Evidencia.** ETS cubre políticas, drenaje, versiones y descarte de
+  evidencia alterada. Reinicio antes de cierre en ETS y PostgreSQL
+  privado inline y segmentado.
 
 ### 2026-11-26 — Correcciones de QA de la ola 18
 

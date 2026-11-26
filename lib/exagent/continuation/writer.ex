@@ -389,6 +389,9 @@ defmodule ExAgent.Continuation.Writer do
   def output_resolution(pid, run, decision, parts, output),
     do: call(pid, {:output_resolution, run, decision, parts, output})
 
+  def reject_output(run, output_call, parts, reason),
+    do: call(run.continuation, {:reject_output, run, output_call, parts, reason})
+
   def batch(nil, _), do: :ok
   def batch(pid, state), do: call(pid, {:batch, state})
   def saved(nil, _, _), do: nil
@@ -660,8 +663,7 @@ defmodule ExAgent.Continuation.Writer do
 
     {ready, waiting} =
       Enum.split_with(s.drain_waiters, fn {_, id} ->
-        own = Enum.filter(s.workers, fn {{_, run, _, _, _}, _} -> run == id end)
-        own == [] or Enum.any?(own, fn {_, w} -> w.down end)
+        drained10(s, id) != :waiting
       end)
 
     Enum.each(ready, fn {from, id} ->
@@ -2600,6 +2602,33 @@ defmodule ExAgent.Continuation.Writer do
     end
   end
 
+  defp handle10({:reject_output, run, call, parts, reason}, {owner, _}, s) do
+    root = root10(s)
+    attempt = run.attempt_id
+    node = root["children"][run.run_id]
+
+    with %{"frame_version" => 11} <- root,
+         %{"kind" => "step", "step_id" => step} <- node["link"],
+         %{state: %{attempt_id: ^attempt, agent: agent}} <- s.nodes[run.run_id],
+         true <- step_owner10?(s, attempt, step, owner),
+         true <- ExAgent.Run.Output.pure_validators?(agent),
+         {:ok, entry} <-
+           OutputResolution.veto(
+             run,
+             call,
+             parts,
+             reason,
+             node["output_ref"],
+             checkpoint_limit(s)
+           ) do
+      {reply, next} = write10(s, "output_resolution", Map.put(target10(run), "resolution", entry))
+      {:reply, reply, next}
+    else
+      {:error, _} = error -> {:reply, error, s}
+      _ -> {:reply, {:error, :invalid_continuation_worker}, s}
+    end
+  end
+
   defp handle10({:finish, run, _output}, _, s) do
     step? = root10(s)["children"][run.run_id]["link"]["kind"] == "step"
 
@@ -2621,7 +2650,7 @@ defmodule ExAgent.Continuation.Writer do
 
       %{"kind" => "step", "step_id" => step} ->
         if match?(%{state: %{attempt_id: ^attempt}}, s.nodes[run_id]) and
-             admission_owner?(s, attempt, step, owner) do
+             step_owner10?(s, attempt, step, owner) do
           {reply, next} = reject_request10(s, run_id, reason)
           {:reply, reply, next}
         else
@@ -2761,7 +2790,7 @@ defmodule ExAgent.Continuation.Writer do
     end
   end
 
-  defp admission_owner?(s, attempt, step, owner) do
+  defp step_owner10?(s, attempt, step, owner) do
     attempt === s.record["execution"]["attempt_id"] and
       case root10(s)["frame_version"] do
         10 ->
@@ -2876,7 +2905,7 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   defp drained10(s, id) do
-    own = Enum.filter(s.workers, fn {{_, run, _, _, _}, _} -> run == id end)
+    own = Enum.filter(s.workers, fn {{_, run, _, _, _}, _} -> worker_in_node?(s, id, run) end)
 
     cond do
       own == [] -> :ok
@@ -2884,6 +2913,13 @@ defmodule ExAgent.Continuation.Writer do
       true -> :waiting
     end
   end
+
+  defp worker_in_node?(_s, id, id), do: true
+
+  defp worker_in_node?(s, "branch:" <> branch, run),
+    do: Frame.branch_id11(root10(s), run) == branch
+
+  defp worker_in_node?(_, _, _), do: false
 
   # Only an edit decision admits revalidated arguments, and only its exact bytes.
   defp edited_matches?(previous, nil), do: not (is_map(previous) and Approval.edited?(previous))

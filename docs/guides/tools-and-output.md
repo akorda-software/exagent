@@ -952,6 +952,24 @@ including a returned `%ExAgent.ModelRetry{}`, fails the run with
 `{:output_validation_failed, {:invalid_validator_result, _}}`. Retries share the
 `:output_retries` budget. Checks also see Ecto structs and native JSON output.
 
+Use `{:pure, validator}` for a deterministic, side-effect-free validator that
+takes only the validated output. The following check uses a schema with a
+required integer `"value"`.
+
+```elixir
+non_negative = fn %{"value" => value} ->
+  if value >= 0, do: :ok, else: {:error, :negative_value}
+end
+
+ExAgent.new(model: model, output: schema, output_validators: [{:pure, non_negative}])
+```
+
+Use this declaration on every validator of a direct durable Flow branch to
+certify a returned veto on the output-tool path. Update the branch's
+`:output_ref` when the chain's behavior changes. Raising, returning an invalid
+value, or using a context-aware validator anywhere in the chain leaves a
+failure outside this certificate. See [Flow's failure policies](coordination.md#add-durable-orchestration).
+
 `ExAgent.Judge.output_validator/1` lets another model do the check against
 written criteria; its PASS/FAIL feedback reaches the agent the same way, and
 its usage counts toward the run (with a persisted continuation it runs

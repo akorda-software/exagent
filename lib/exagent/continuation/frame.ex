@@ -538,6 +538,9 @@ defmodule ExAgent.Continuation.Frame do
             Map.has_key?(root["children"], fatal["run_id"]) and
             root["children"][fatal["run_id"]]["error"] === fatal["error"]
 
+        "output" ->
+          fatal === OutputResolution.veto_failure11(root, root["children"][fatal["run_id"]])
+
         "batch" ->
           batch = root["tool_batches"][ToolEvidence.key(fatal["run_id"], fatal["request_id"])]
 

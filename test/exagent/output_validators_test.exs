@@ -230,6 +230,24 @@ defmodule ExAgent.OutputValidatorsTest do
       end
 
       assert_raise ArgumentError, fn -> ExAgent.new(model: "test", output_validators: :nope) end
+
+      assert_raise ArgumentError, fn ->
+        ExAgent.new(model: "test", output_validators: [{:pure, fn _, _ -> :ok end}])
+      end
+    end
+
+    test "pure validators keep the same veto semantics in a run and a stream" do
+      agent =
+        ExAgent.new(
+          model: %Test{script: ["first"]},
+          output_validators: [{:pure, fn "first" -> {:error, :business_rule} end}]
+        )
+
+      assert {:error, %ExAgent.RunError{reason: {:output_validation_failed, :business_rule}}} =
+               ExAgent.run(agent, "check")
+
+      assert {:error, %ExAgent.RunError{reason: {:output_validation_failed, :business_rule}}} =
+               agent |> ExAgent.run_stream("check") |> Enum.to_list() |> List.last()
     end
   end
 

@@ -6,7 +6,7 @@ defmodule ExAgent.Run.Output do
   alias ExAgent.Tool
   alias ExAgent.Message.Part
   alias ExAgent.ExecutionScope
-  alias ExAgent.Continuation.GuardrailEvidence
+  alias ExAgent.Continuation.{GuardrailEvidence, OutputResolution, Writer}
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run
   alias ExAgent.Run.ToolExecution
@@ -265,6 +265,9 @@ defmodule ExAgent.Run.Output do
       {:fail, reason} ->
         reject(state, call, siblings, "a validator", {:output_validation_failed, reason})
 
+      {:veto, reason} ->
+        reject_validator(state, call, siblings, reason)
+
       {:reject, reason} ->
         reject(state, call, siblings, "the output function", reason)
 
@@ -280,6 +283,27 @@ defmodule ExAgent.Run.Output do
   defp cast_validated(schema, data) when is_non_struct_map(schema), do: Tool.JSON.normalize(data)
   defp cast_validated(module, data), do: ExAgent.OutputSchema.validate(module, data)
 
+  defp reject_validator(state, call, siblings, reason) do
+    failure = {:output_validation_failed, reason}
+
+    if state.continuation_version == 11 and state.parent_run_id == state.root_run_id and
+         pure_validators?(state.agent) do
+      parts = rejection_returns(call, siblings, OutputResolution.veto_notice())
+
+      case Writer.reject_output(state, call, parts, reason) do
+        :ok -> Run.fail(state, failure, parts)
+        {:error, reason} -> Run.fail(state, reason)
+      end
+    else
+      reject(state, call, siblings, "a validator", failure)
+    end
+  end
+
+  def pure_validators?(%{output_validators: [_ | _] = validators}),
+    do: Enum.all?(validators, &match?({:pure, _fun}, &1))
+
+  def pure_validators?(_), do: false
+
   # Resolve the output call (and its siblings) as rejected rather than leaving
   # fail/2 to describe it as never executed.
   defp reject(state, %Part.ToolCall{} = call, siblings, by, reason) do
@@ -287,17 +311,24 @@ defmodule ExAgent.Run.Output do
       if state.continuation_version in [10, 11],
         do: state,
         else:
-          Run.append_returns(state, [
-            %Part.ToolReturn{
-              tool_name: call.tool_name,
-              content: "Output rejected by #{by}.",
-              tool_call_id: call.tool_call_id,
-              status: :failed
-            }
-            | Enum.map(siblings, &stub_return/1)
-          ])
+          Run.append_returns(
+            state,
+            rejection_returns(call, siblings, "Output rejected by #{by}.")
+          )
 
     Run.fail_guardrail(state, reason, state.output_guardrail_verdict)
+  end
+
+  defp rejection_returns(call, siblings, message) do
+    [
+      %Part.ToolReturn{
+        tool_name: call.tool_name,
+        content: message,
+        tool_call_id: call.tool_call_id,
+        status: :failed
+      }
+      | Enum.map(siblings, &stub_return/1)
+    ]
   end
 
   # An output function runs once, on the output the validators accepted. Its
@@ -388,7 +419,7 @@ defmodule ExAgent.Run.Output do
       {:error, message} ->
         retry_or_fail(state, message)
 
-      {:fail, reason} ->
+      {failure, reason} when failure in [:fail, :veto] ->
         Run.fail(state, {:output_validation_failed, reason})
 
       {:stop, reason} ->
@@ -431,9 +462,8 @@ defmodule ExAgent.Run.Output do
   end
 
   # Host output validators: `{:ok, output}`, `{:error, retry_message}` (the
-  # shape schema errors use, so callers share the retry path), `{:fail, reason}`
-  # or `{:stop, reason}` when the run's deadline, limits or cancellation ended
-  # it while validators ran.
+  # shape schema errors use), `{:fail, reason}` or a returned pure `{:veto, reason}`.
+  # The run's deadline, limits and cancellation still take precedence.
   defp check_output(output, %Run{agent: %{output_validators: []}}), do: {:ok, output}
 
   defp check_output(output, %Run{agent: %{output_validators: validators}} = state)
@@ -447,9 +477,10 @@ defmodule ExAgent.Run.Output do
           {:ok, replaced} -> {:cont, {:ok, replaced}}
           {:retry, message} when is_binary(message) -> {:halt, {:error, message}}
           {__MODULE__, :raised_retry, message} -> {:halt, {:error, message}}
+          {__MODULE__, :raised, reason} -> {:halt, {:fail, reason}}
           # A returned ModelRetry was an undocumented synonym of `{:retry, message}`.
           {:error, %ExAgent.ModelRetry{}} = other -> {:halt, invalid_validator_result(other)}
-          {:error, reason} -> {:halt, {:fail, reason}}
+          {:error, reason} -> {:halt, {validator_failure(validator), reason}}
           other -> {:halt, invalid_validator_result(other)}
         end
       end)
@@ -465,14 +496,23 @@ defmodule ExAgent.Run.Output do
   defp invalid_validator_result(other),
     do: {:fail, {:invalid_validator_result, inspect(other, limit: 5)}}
 
+  defp validator_failure({:pure, _}), do: :veto
+  defp validator_failure(_), do: :fail
+
   defp run_output_validator(validator, output, ctx) do
-    validator.(output, ctx)
+    case validator do
+      {:pure, fun} -> fun.(output)
+      fun -> fun.(output, ctx)
+    end
   rescue
     error in ExAgent.ModelRetry -> {__MODULE__, :raised_retry, error.message}
-    error -> {:error, {:validator_raised, Exception.message(error)}}
+    error -> {__MODULE__, :raised, {:validator_raised, Exception.message(error)}}
   catch
-    :throw, :exagent_stream_cancelled -> throw(:exagent_stream_cancelled)
-    kind, reason -> {:error, {:validator_raised, "#{kind}: " <> inspect(reason, limit: 10)}}
+    :throw, :exagent_stream_cancelled ->
+      throw(:exagent_stream_cancelled)
+
+    kind, reason ->
+      {__MODULE__, :raised, {:validator_raised, "#{kind}: " <> inspect(reason, limit: 10)}}
   end
 
   def retry_or_fail(%Run{} = state, error) do

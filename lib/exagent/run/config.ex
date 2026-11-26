@@ -75,9 +75,10 @@ defmodule ExAgent.Run.Config do
     end
 
     check!(
-      is_list(agent.output_validators) and Enum.all?(agent.output_validators, &is_function(&1, 2)),
+      is_list(agent.output_validators) and
+        Enum.all?(agent.output_validators, &output_validator?/1),
       :output_validators,
-      "a list of two-argument functions"
+      "a list of two-argument functions or {:pure, one-argument function} tuples"
     )
 
     check!(is_nil(agent.name) or is_binary(agent.name), :name, "nil or a string")
@@ -87,6 +88,9 @@ defmodule ExAgent.Run.Config do
 
   def definition!(_other),
     do: raise(ArgumentError, "expected an %ExAgent{} agent definition built with ExAgent.new/1")
+
+  defp output_validator?({:pure, fun}), do: is_function(fun, 1)
+  defp output_validator?(fun), do: is_function(fun, 2)
 
   @doc false
   def leaf_definition!(agent) do

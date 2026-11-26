@@ -467,6 +467,23 @@ refusals include the limit name in `"limit"`. The live error carries the
 quota key and wait estimate. A model intent whose outcome is unknown still
 requires explicit recovery, even when the caller saw a timeout.
 
+A direct Flow branch can also fail after its model confirms a structured
+output-tool response. [Declare every output validator pure](tools-and-output.md#check-the-final-answer)
+and version the chain in the step's `:output_ref`. A returned
+`{:error, reason}` certifies the veto. Flow closes the branch after its
+workers have drained and its effects are known. In `:collect` the merge
+receives the failed outcome with a nil output and the portable error.
+`:fail_fast` stops admitting branches and reports the veto as
+`{:output_validation_failed, reason}` in the live run. The same policies
+apply to the selected branch of a router.
+
+Inspect `step.error["details"]["reason"]` for `"output_validation_failed"`.
+`"validator_reason"` carries a short atom reason as a string when it
+matches `[A-Za-z0-9_.-]{1,64}`. It is nil for other reasons. After an owner
+crash, recover the expired claim and resume with the matching binding.
+Flow closes a certified veto before loading that branch's callbacks.
+Its confirmed model and tool effects are read from the journal.
+
 If a Flow fails, inspect `error.partial.error_phase`. A confirmed selector
 failure gives `:select`, and a confirmed merge failure gives `:merge`.
 A failure during branch restore preparation gives `:prepare`. A lost checkpoint acknowledgement

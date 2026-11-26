@@ -1590,12 +1590,13 @@ defmodule ExAgent.Continuation.Transition do
     {:ok, _} = ExAgent.Continuation.OutputResolution.output_config(entry)
     true = is_nil(entry["result_omitted"]) or node["link"]["kind"] == "step"
 
-    true = entry["decision"] in ~w(succeeded retry)
+    veto = entry["decision"] == "veto" and root["frame_version"] == 11
+    true = entry["decision"] in ~w(succeeded retry) or veto
     used = node["frame"]["output_retries_used"]
     limit = node["frame"]["limits"]["output_retries"]
     true = used <= limit
     exhausted = entry["decision"] == "retry" and used == limit
-    true = is_nil(root["frontier"]["fatal"]) or exhausted
+    true = is_nil(root["frontier"]["fatal"]) or exhausted or veto
     root = put_in(root, ["output_resolutions", request], entry)
 
     if exhausted do
@@ -1989,6 +1990,7 @@ defmodule ExAgent.Continuation.Transition do
            n
            |> Map.put("status", if(n["link"]["kind"] == "step", do: "failed", else: "cancelled"))
            |> Map.put("error", fatal["error"])
+           |> append_veto_returns11(root, id, fatal)
          else
            n
          end}
@@ -2094,6 +2096,17 @@ defmodule ExAgent.Continuation.Transition do
   end
 
   defp mutate10(_, _, _, _), do: {:error, :unsupported_operation}
+
+  defp append_veto_returns11(node, root, id, %{"kind" => "output", "run_id" => id} = fatal) do
+    {:ok, messages} = ExAgent.Message.from_json(node["snapshot"]["message_history"])
+
+    {:ok, [message]} =
+      ExAgent.Message.from_json(root["output_resolutions"][fatal["request_id"]]["parts"])
+
+    put_in(node, ["snapshot", "message_history"], ExAgent.Message.to_json(messages ++ [message]))
+  end
+
+  defp append_veto_returns11(node, _, _, _), do: node
 
   # The persisted denial of the call's exact binding, or nil.
   defp reviewer_denial10(r, p, call) do

@@ -182,6 +182,7 @@ defmodule ExAgent.Continuation.HandoffCatalog do
   # Executable handles and captured environments never enter the descriptor.
   # The host's versioned definition binds opaque configuration and code.
   defp callback(nil), do: nil
+  defp callback({:pure, fun}), do: ["pure", callback(fun)]
 
   defp callback(fun) do
     info = Map.new(:erlang.fun_info(fun))

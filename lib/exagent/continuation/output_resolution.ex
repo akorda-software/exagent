@@ -5,6 +5,9 @@ defmodule ExAgent.Continuation.OutputResolution do
   alias ExAgent.Continuation.{Frame, Outcome, Record, ToolEvidence}
 
   @fields ~w(output_resolution_version run_id request_id descriptor call_id decision parts parts_hash result result_omitted)
+  @veto_notice "Output rejected by a validator."
+
+  def veto_notice, do: @veto_notice
 
   # Descriptive tools for consuming an already validated result, never callable
   # tools or modules reconstructed from JSON. Require an exact roundtrip so no
@@ -115,6 +118,50 @@ defmodule ExAgent.Continuation.OutputResolution do
        }}
     end
   end
+
+  def veto(run, call, parts, reason, output_ref, limit) do
+    with {:ok, entry} <- new(run, "veto", parts, nil, limit),
+         {:ok, call_hash} <- Outcome.call_hash(call) do
+      cause =
+        if is_atom(reason) and not is_nil(reason) and
+             ExAgent.Guardrail.identifier?(Atom.to_string(reason)),
+           do: Atom.to_string(reason)
+
+      {:ok,
+       Map.put(entry, "veto", %{
+         "output_ref" => output_ref,
+         "call_hash" => call_hash,
+         "error" => veto_error(cause)
+       })}
+    end
+  end
+
+  defp veto_error(cause) do
+    %{
+      "code" => "runtime_error",
+      "message" => @veto_notice,
+      "details" => %{"reason" => "output_validation_failed", "validator_reason" => cause},
+      "omitted" => nil
+    }
+  end
+
+  # The surrounding structural certificate verifies the confirmed Model response
+  # and the resolution. This is the fatal projection of that same resolution.
+  def veto_failure11(
+        %{"frame_version" => 11} = root,
+        %{"frame" => %{"model_request_id" => request, "run_id" => run}}
+      ) do
+    case root["output_resolutions"][request] do
+      %{"decision" => "veto", "run_id" => ^run, "veto" => %{"error" => error}}
+      when not is_nil(error) ->
+        %{"kind" => "output", "run_id" => run, "request_id" => request, "error" => error}
+
+      _ ->
+        nil
+    end
+  end
+
+  def veto_failure11(_, _), do: nil
 
   def evidence?(record, child, messages, models) do
     root = record["execution"]["progress"]["runtime"]
@@ -247,9 +294,11 @@ defmodule ExAgent.Continuation.OutputResolution do
     response = Enum.at(messages, index)
     descriptor = e["descriptor"]
 
-    with true <- Record.exact?(e, @fields) and e["output_resolution_version"] == 1,
+    fields = if e["decision"] == "veto", do: ["veto" | @fields], else: @fields
+
+    with true <- Record.exact?(e, fields) and e["output_resolution_version"] == 1,
          true <- e["run_id"] === frame["run_id"] and e["request_id"] === request,
-         true <- e["decision"] in ~w(succeeded retry),
+         true <- e["decision"] in ~w(succeeded retry veto),
          true <- byte_size(Jason.encode!(descriptor)) <= 65_536,
          true <-
            Record.digest(descriptor) ==
@@ -271,6 +320,7 @@ defmodule ExAgent.Continuation.OutputResolution do
          true <- Retention.marker!(e["result_omitted"]) === e["result_omitted"],
          true <- is_nil(e["result_omitted"]) or is_nil(e["result"]),
          true <- e["decision"] != "retry" or (is_nil(e["result"]) and is_nil(e["result_omitted"])),
+         true <- e["decision"] != "veto" or valid_veto?(e, child, selected, root),
          true <- supported10?(e, child, root),
          true <- position?(e, child, messages, index, record) do
       true
@@ -279,6 +329,20 @@ defmodule ExAgent.Continuation.OutputResolution do
     end
   rescue
     _ -> false
+  end
+
+  defp valid_veto?(entry, child, call, root) do
+    veto = entry["veto"]
+    cause = veto["error"]["details"]["validator_reason"]
+
+    root["frame_version"] == 11 and child["link"]["kind"] == "step" and
+      Record.exact?(veto, ~w(output_ref call_hash error)) and
+      Record.reference?(veto["output_ref"]) and veto["output_ref"] === child["output_ref"] and
+      (is_nil(cause) or ExAgent.Guardrail.identifier?(cause)) and
+      veto["error"] === veto_error(cause) and
+      is_nil(entry["result"]) and is_nil(entry["result_omitted"]) and
+      match?({:ok, _}, ExAgent.Run.ToolExecution.decode_args(call)) and
+      Outcome.call_hash(call) == {:ok, veto["call_hash"]}
   end
 
   defp supported10?(e, child, %{"frame_version" => durable_version})
@@ -299,6 +363,12 @@ defmodule ExAgent.Continuation.OutputResolution do
         is_nil(part.usage)
 
   defp selected_part?(%Part.Retry{} = part, "retry"), do: is_binary(part.content)
+
+  defp selected_part?(%Part.ToolReturn{} = part, "veto"),
+    do:
+      part.status == :failed and part.content == @veto_notice and
+        is_nil(part.payload_omitted) and is_nil(part.usage)
+
   defp selected_part?(_, _), do: false
 
   defp stub(call),
@@ -308,6 +378,23 @@ defmodule ExAgent.Continuation.OutputResolution do
       content: "Tool not executed - a final result was already processed.",
       status: :not_executed
     }
+
+  defp position?(%{"decision" => "veto"} = e, child, messages, index, _record) do
+    frame = child["frame"]
+
+    frame["model_request_id"] === e["request_id"] and frame["cursor"] == "response" and
+      case child["status"] do
+        "running" ->
+          length(messages) == index + 1
+
+        "failed" ->
+          child["error"] === e["veto"]["error"] and length(messages) == index + 2 and
+            Message.to_json([List.last(messages)]) === e["parts"]
+
+        _ ->
+          false
+      end
+  end
 
   defp position?(e, child, messages, index, record) do
     root = record["execution"]["progress"]["runtime"]

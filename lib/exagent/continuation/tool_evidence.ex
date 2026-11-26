@@ -1209,15 +1209,14 @@ defmodule ExAgent.Continuation.ToolEvidence do
 
     nodes =
       Enum.flat_map(root["children"], fn {run, child} ->
-        if ExAgent.Continuation.OutputResolution.terminal_exhaustion10?(record, child) or
-             terminal_retention10?(record, child) or terminal_admission10?(record, child) do
-          [
-            {{fatal_path10(record, run), -1, -1},
-             %{"kind" => "node", "run_id" => run, "error" => child["error"]}}
-          ]
-        else
-          []
-        end
+        failure =
+          ExAgent.Continuation.OutputResolution.veto_failure11(root, child) ||
+            if ExAgent.Continuation.OutputResolution.terminal_exhaustion10?(record, child) or
+                 terminal_retention10?(record, child) or terminal_admission10?(record, child) do
+              %{"kind" => "node", "run_id" => run, "error" => child["error"]}
+            end
+
+        if failure, do: [{{fatal_path10(record, run), -1, -1}, failure}], else: []
       end)
 
     root["tool_batches"]
