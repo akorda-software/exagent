@@ -45,7 +45,6 @@ defmodule ExAgent.Eval.Online do
     :evaluator,
     :version,
     :threshold,
-    :capacity,
     :content,
     :max_content_bytes,
     :store_namespace
@@ -192,34 +191,47 @@ defmodule ExAgent.Eval.Online do
   # put a sample in the GenServer mailbox and cannot leak a partial reservation
   # if they die. The owner holds the slot until grading and export finish.
   defp enqueue(queue, key, seed, sample, receipt) do
-    %{table: table, capacity: capacity} = queue
-    order = System.unique_integer([:positive, :monotonic])
-    start = :erlang.phash2(key, capacity)
-
-    Enum.reduce_while(0..(capacity - 1), {:error, :full}, fn offset, _acc ->
-      slot = rem(start + offset, capacity)
-
-      if :ets.insert_new(table, [
-           {{:slot, slot}, key},
-           {{:key, key}, :pending},
-           {{:work, order}, {slot, key, seed, sample, receipt}}
-         ]) do
-        if :ets.insert_new(table, {{:wake, 0}, true}), do: send(queue.owner, :work)
-        {:halt, {:ok, :enqueued}}
-      else
-        if :ets.member(table, {:key, key}),
-          do: {:halt, {:ok, :duplicate}},
-          else: {:cont, {:error, :full}}
-      end
-    end)
+    order = {:work, System.unique_integer([:positive, :monotonic])}
+    reserve(queue, {:free, -1}, {order, key, seed, sample, receipt})
   rescue
     ArgumentError -> {:error, :unavailable}
   end
+
+  defp reserve(%{table: table} = queue, previous, {order, key, seed, sample, receipt} = work) do
+    case :ets.next_lookup(table, previous) do
+      {index = {:free, slot}, [free]} ->
+        reservation = [
+          {{:slot, slot}, key},
+          {{:key, key}, :pending},
+          {order, {slot, key, seed, sample, receipt}}
+        ]
+
+        if :ets.insert_new(table, reservation) do
+          :ets.delete_object(table, free)
+          if :ets.insert_new(table, {{:wake, 0}, true}), do: send(queue.owner, :work)
+          {:ok, :enqueued}
+        else
+          # A producer can die after reserving and before removing its hint.
+          # A newer hint is published only after the old slot is deleted.
+          if :ets.member(table, {:slot, slot}), do: :ets.delete_object(table, free)
+
+          if :ets.member(table, {:key, key}),
+            do: {:ok, :duplicate},
+            else: reserve(queue, index, work)
+        end
+
+      _ ->
+        if :ets.member(table, {:key, key}), do: {:ok, :duplicate}, else: {:error, :full}
+    end
+  end
+
+  defp free_slot(table, slot), do: :ets.insert(table, {{:free, slot}, make_ref()})
 
   @impl true
   def init(opts) do
     Process.flag(:trap_exit, true)
     table = :ets.new(__MODULE__, [:ordered_set, :public, write_concurrency: true])
+    for slot <- 0..(opts[:capacity] - 1), do: free_slot(table, slot)
 
     handle = %__MODULE__{
       owner: self(),
@@ -228,7 +240,6 @@ defmodule ExAgent.Eval.Online do
       evaluator: :binary.copy(opts[:evaluator].name),
       version: :binary.copy(opts[:version]),
       threshold: trunc(opts[:sample_rate] * 4_294_967_296),
-      capacity: opts[:capacity],
       content: opts[:content],
       max_content_bytes: opts[:max_content_bytes],
       store_namespace: detach(opts[:store] && opts[:store].namespace)
@@ -299,6 +310,7 @@ defmodule ExAgent.Eval.Online do
       end
 
     :ets.delete(table, {:slot, slot})
+    free_slot(table, slot)
     dispatch(%{state | active: nil})
   end
 
@@ -345,20 +357,7 @@ defmodule ExAgent.Eval.Online do
 
     case claim_export(delivery, deadline) do
       {:ok, :claimed} ->
-        dispatch = fn ->
-          Export.result(event, duration)
-          Export.dispatch(event, exporter)
-        end
-
-        status =
-          with {:ok, :ok} <- before_export_deadline(dispatch, deadline),
-               {:ok, :ok} <- confirm_export(delivery, deadline) do
-            :dispatched
-          else
-            _ -> :delivery_unconfirmed
-          end
-
-        if exporter, do: Scoring.timed(fn -> Export.delivery(event, status) end, timeout)
+        publish_result(event, duration, delivery, exporter, deadline, timeout)
         :remember
 
       {:ok, :already_claimed} ->
@@ -366,6 +365,39 @@ defmodule ExAgent.Eval.Online do
 
       _ ->
         :release
+    end
+  end
+
+  defp publish_result(event, duration, delivery, exporter, deadline, timeout) do
+    acknowledging = if exporter, do: :atomics.new(1, [])
+
+    publish = fn ->
+      Export.result(event, duration)
+
+      status =
+        with :ok <- Export.dispatch(event, exporter),
+             :ok <- confirm_export(delivery, deadline) do
+          :dispatched
+        else
+          _ -> :delivery_unconfirmed
+        end
+
+      if acknowledging do
+        :atomics.put(acknowledging, 1, 1)
+        Export.delivery(event, status)
+      end
+    end
+
+    # A stuck exporter or telemetry handler can kill the publishing task.
+    # Report that uncertainty with the existing bounded fallback, once.
+    case before_export_deadline(publish, deadline) do
+      {:exit, _} when not is_nil(acknowledging) ->
+        if :atomics.get(acknowledging, 1) == 0 do
+          Scoring.timed(fn -> Export.delivery(event, :delivery_unconfirmed) end, timeout)
+        end
+
+      _ ->
+        :ok
     end
   end
 
@@ -378,10 +410,12 @@ defmodule ExAgent.Eval.Online do
     end
   end
 
-  defp confirm_export(:memory, _deadline), do: {:ok, :ok}
+  defp confirm_export(:memory, _deadline), do: :ok
 
   defp confirm_export({jobs, id}, deadline) do
-    before_export_deadline(fn -> DurableJobs.confirm_result_export(jobs, id) end, deadline)
+    if System.monotonic_time(:millisecond) < deadline,
+      do: DurableJobs.confirm_result_export(jobs, id),
+      else: {:error, :delivery_unconfirmed}
   end
 
   defp before_export_deadline(fun, deadline) do

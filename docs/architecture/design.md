@@ -1900,9 +1900,14 @@ y revisión y exige un cierre sin efectos abiertos. El descriptor de origen
 autoriza el namespace C7. Los eventos terminales de Server usan el ámbito
 de la cola. Jobs durables pueden compartir un tenant y tener particiones
 C7 independientes por worker.
-La admisión local reserva una plaza y la clave de deduplicación en una
-operación ETS. La capacidad incluye la tarea activa. Los recibos recientes
-forman una ventana acotada. La identidad reúne ámbito, run, evaluador y versión.
+La admisión local consulta un índice de plazas libres en ETS. Una inserción
+atómica reserva la plaza y la clave de deduplicación junto con la muestra.
+Un productor puede dejar una entrada del índice obsoleta al morir. El
+siguiente intento limpia esa entrada si la plaza está ocupada. El dueño
+publica una generación nueva al devolver la plaza. La eliminación de una
+entrada antigua conserva la nueva. La capacidad incluye la tarea activa.
+Los recibos recientes forman una ventana acotada. La identidad reúne
+ámbito, run, evaluador y versión.
 La cola puede reutilizar la versión del evaluador si el host omite su
 propia opción `:version`.
 El evaluador recibe un estado terminal y observaciones de tool con nombre
@@ -1928,7 +1933,10 @@ La fila del job confirma una sola reserva de exportación por ID estable.
 La cola que la obtiene emite ambas señales y confirma el despacho local.
 El callback OTLP confirma su transporte con `:ok`. El evento `:delivery`
 comparte el ID del resultado e informa `:dispatched` o
-`:delivery_unconfirmed`. `:discard` describe un descarte previo a evaluar.
+`:delivery_unconfirmed`. Resultado, callback, confirmación durable y acuse
+comparten el plazo de publicación. Si la tarea cae antes de iniciar el
+acuse, otra tarea acotada informa la incertidumbre. `:discard` describe un
+descarte previo a evaluar.
 Un fallo intermedio puede dejar una reserva sin despacho completo.
 Una nueva oferta conserva esa reserva y evita repetir el envío.
 
@@ -2251,6 +2259,24 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-26 — Admisión saturada y publicación de Eval (ola 18)
+
+- **Problema.** Rechazar 1.024 ofertas con 256 plazas llenas hacía 262.144
+  intentos de inserción ETS. Publicar el acuse OTLP en otra tarea elevaba
+  el tiempo de drenaje con el callback local.
+- **Decisión.** Indexar las plazas libres con una marca por generación.
+  Reservar plaza, clave y muestra en la misma inserción condicional.
+  Publicar resultado y acuse en la tarea acotada de exportación.
+- **Alternativas.** Quitar la plaza del índice antes de insertar deja una
+  reserva parcial si muere el productor. Dar un plazo propio a cada evento
+  requiere otra tarea en el camino habitual.
+- **Impacto.** La saturación consulta el índice local y devuelve `:full`
+  para claves nuevas. La confirmación duradera del envío precede al acuse
+  de entrega. Una salida antes del acuse usa un aviso de incertidumbre acotado.
+- **Evidencia.** Sonda offline en tres pares y perfil de 1.024 rechazos.
+  Las regresiones cubren la reutilización de plazas, los acuses bloqueados
+  y el exportador durable. [Medición](../guides/observability.md#online-evaluation-under-load)
 
 ### 2026-11-26 — Guardrails en destinos C7 (ola 18)
 

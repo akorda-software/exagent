@@ -222,7 +222,7 @@ defmodule ExAgent.Observability.ReqLLMBridgeTest do
 
             agent =
               ExAgent.new(
-                model: model(url, total_timeout: 1_000),
+                model: model(url),
                 observability: OpenTelemetry.new()
               )
 
@@ -243,20 +243,35 @@ defmodule ExAgent.Observability.ReqLLMBridgeTest do
           assert_receive {:fixture_waiting, ^peer_pid}, 5_000
         end
 
-        request_ids =
+        requests =
           for _ <- owners do
-            assert_receive {:req_journal, :start, %{request_id: id}}
-            id
+            assert_receive {:req_journal, :start, emitter, %{request_id: id}}
+            {id, emitter}
           end
 
-        assert length(Enum.uniq(request_ids)) == 8
+        assert length(Enum.uniq_by(requests, &elem(&1, 0))) == 8
         ready_at = System.monotonic_time(:millisecond)
 
-        for {owner, monitor, peer} <- owners do
+        # Buffered telemetry runs in the request worker. The caller's DOWN
+        # can arrive before its guardian reaps that worker. Keep the socket
+        # open until then so a transport exception cannot consume the span.
+        request_monitors =
+          if @surface == :sync do
+            for {_, emitter} <- requests, do: {emitter, Process.monitor(emitter)}
+          else
+            []
+          end
+
+        for {owner, monitor, _} <- owners do
           Process.exit(owner, :kill)
           assert_receive {:DOWN, ^monitor, :process, ^owner, :killed}
-          Task.shutdown(peer, :brutal_kill)
         end
+
+        for {emitter, monitor} <- request_monitors do
+          assert_receive {:DOWN, ^monitor, :process, ^emitter, :killed}, 5_000
+        end
+
+        for {_, _, peer} <- owners, do: Task.shutdown(peer, :brutal_kill)
 
         spans = collect(16)
         assert length(Enum.filter(spans, &(&1.attrs["exagent.operation"] == "model"))) == 8
@@ -269,7 +284,16 @@ defmodule ExAgent.Observability.ReqLLMBridgeTest do
         stats = await_maintenance(&(&1.passes > after_expiry))
         assert Integration.prune_stale_spans(0) == 0
         assert stats.pruned_entries in 0..(wave * 8)
-        if @surface == :sync, do: assert(stats.pruned_entries == wave * 8)
+
+        if @surface == :sync do
+          assert stats.pruned_entries == wave * 8
+
+          for {id, _} <- requests do
+            refute_receive {:req_journal, :stop, _, %{request_id: ^id}}, 0
+            refute_receive {:req_journal, :exception, _, %{request_id: ^id}}, 0
+          end
+        end
+
         assert stats.status == :active and Process.alive?(worker)
 
         # This request's 1000ms total deadline is shorter than the cleanup TTL.
@@ -288,11 +312,12 @@ defmodule ExAgent.Observability.ReqLLMBridgeTest do
 
         peer_pid = peer.pid
         assert_receive {:fixture_waiting, ^peer_pid}, 5_000
-        assert_receive {:req_journal, :start, %{request_id: healthy_id}}
-        after_ticks = await_maintenance(&(&1.passes >= stats.passes + 2))
+        assert_receive {:req_journal, :start, _, %{request_id: healthy_id}}
+        before_passes = Maintenance.stats().passes
+        after_ticks = await_maintenance(&(&1.passes >= before_passes + 2))
         assert after_ticks.pruned_entries == stats.pruned_entries
-        refute_receive {:req_journal, :stop, %{request_id: ^healthy_id}}, 0
-        refute_receive {:req_journal, :exception, %{request_id: ^healthy_id}}, 0
+        refute_receive {:req_journal, :stop, _, %{request_id: ^healthy_id}}, 0
+        refute_receive {:req_journal, :exception, _, %{request_id: ^healthy_id}}, 0
         send(peer.pid, :reply)
 
         case @surface do
@@ -304,7 +329,7 @@ defmodule ExAgent.Observability.ReqLLMBridgeTest do
         end
 
         assert :ok == Task.await(peer, 5_000)
-        assert_receive {:req_journal, :stop, %{request_id: ^healthy_id}}
+        assert_receive {:req_journal, :stop, _, %{request_id: ^healthy_id}}
         completed = collect(2)
         [model_span] = Enum.filter(completed, &(&1.attrs["exagent.operation"] == "model"))
         assert model_span.attrs["exagent.req_llm.request_id"] == healthy_id
@@ -517,8 +542,8 @@ defmodule ExAgent.Observability.ReqLLMBridgeTest do
     assert [{:result, _}] = terminals(ExAgent.run_stream(agent, "PRIVATE_BRIDGE_PROMPT"))
 
     assert :ok == Task.await(peer, 5_000)
-    assert_receive {:req_journal, :start, start}
-    assert_receive {:req_journal, :stop, stop}
+    assert_receive {:req_journal, :start, _, start}
+    assert_receive {:req_journal, :stop, _, stop}
     assert start.request_id == stop.request_id
     assert Map.keys(start) == [:request_id] and Map.keys(stop) == [:request_id]
 
@@ -638,7 +663,8 @@ defmodule ExAgent.Observability.ReqLLMBridgeTest do
   def journal([:req_llm, :request, kind], _, metadata, owner) do
     send(
       owner,
-      {:req_journal, kind, Map.take(metadata, [:request_id, :request_payload, :response_payload])}
+      {:req_journal, kind, self(),
+       Map.take(metadata, [:request_id, :request_payload, :response_payload])}
     )
   end
 

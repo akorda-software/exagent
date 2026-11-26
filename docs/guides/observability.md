@@ -84,6 +84,29 @@ were flat across these sizes; applications processing the whole history each
 turn can still do quadratic work. Use `:max_steps` and `:max_history_bytes`
 when sizing workloads.
 
+### Online evaluation under load
+
+The offline wave 18 probe used TestModel on the same host with four BEAM
+schedulers. It held one evaluation open, filled the queue and measured
+10,000 rejections from up to 32 producers. After release, a local OTLP
+callback returned `:ok` for each result. The table shows medians of three
+before/after pairs against the wave 18 durable identity baseline.
+
+| Measurement | Before | After |
+|---|---:|---:|
+| Rejected offer p95, 16 / 64 / 256 slots | 151 / 5,933 / 26,527 µs | 2 / 2 / 2 µs |
+| Batch wall time, 256 slots | 3.784 s | 5.15 ms |
+| Drain with the local callback, 256 slots | 11.94 ms | 9.17 ms |
+| ETS bytes at 256 slots, full / drained | 283 / 40 kB | 283 / 69 kB |
+
+A separate profile at 256 occupied slots counted 262,144
+`:ets.insert_new/2` calls for 1,024 rejected offers on the baseline. With
+the index it counted zero insertions and 1,024 index lookups. The free
+entries account for about 29 kB after drain. The owner mailbox showed zero
+waiting messages at the sampled points. The drain includes callback work,
+Telemetry handlers and slot release. Collector transport and ingestion
+latency are outside this offline measurement.
+
 ## PostgreSQL load measurements
 
 The checkout's PostgreSQL probe runs scripted models with synthetic data and

@@ -1024,6 +1024,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Generated chat and evaluation
 
+- Eval Online indexes free ETS slots and reserves the slot, identity and
+  sample atomically. Result telemetry, OTLP export and delivery telemetry
+  share a bounded publishing task. A task exit before delivery uses a
+  bounded unconfirmed-delivery fallback. [Load measurements](guides/observability.md#online-evaluation-under-load)
+
 - Eval counts an attempt as passing only with a numeric grade and no
   failed criterion or target error. Read `summary.grading_coverage` for
   scored and total attempts without target errors. JUnit marks ungraded

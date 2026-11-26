@@ -687,6 +687,11 @@ rate is 1%. The queue includes the active sample in its capacity. An offer
 returns immediately with its admission decision. A full queue returns
 `{:error, :full}`. Keep the original terminal as the response to the caller.
 
+An offer validates the sample and checks a free-slot index in ETS on the
+calling process. In three offline pairs with 10,000 rejections per case,
+median p95 fell from 151 µs, 5.93 ms and 26.53 ms to 2 µs at capacities
+16, 64 and 256. [Workload and export timings](observability.md#online-evaluation-under-load)
+
 This offline example grades a terminal with a deterministic evaluator and reads
 the result event. The host configures 100% sampling for this example.
 
@@ -850,6 +855,9 @@ Adapt the transport's reply to `:ok` when dispatch is confirmed. The queue
 emits `[:exagent, :eval, :online, :delivery]` with the same evaluation `:id`
 as the result. Its status is `:dispatched` after acknowledgement, or
 `:delivery_unconfirmed` on an error, timeout or other callback return.
+One task publishes the result, calls the exporter and publishes delivery
+telemetry under the export deadline. If the task exits before delivery starts,
+a fallback has up to `:timeout_ms` to report `:delivery_unconfirmed`.
 `:dispatched` records the receiver's acknowledgement, not backend ingestion.
 A Collector that receives an OTLP partial success still answers 200 and only
 logs the dropped records. When you post directly to a backend, treat a

@@ -144,6 +144,37 @@ defmodule ExAgent.EvalOnlineTest do
     assert_receive {:result, %{label: "pass"}}
   end
 
+  test "an occupied slot with a stale free entry is rejected and can still be reused", %{
+    scope: scope
+  } do
+    {pid, %{table: table} = queue} =
+      queue(scope, Eval.evaluator("slot-reuse", fn _ -> true end), capacity: 1)
+
+    first = {:run, {:ok, %{run_id: first_id}} = run()}
+    next = {:run, {:ok, %{run_id: next_id}} = run()}
+    :sys.suspend(pid)
+
+    try do
+      assert [free] = :ets.lookup(table, {:free, 0})
+      assert {:ok, :enqueued} = Online.offer(queue, first)
+      assert [] == :ets.lookup(table, {:free, 0})
+      # Recreate the index state after a producer dies just after insert_new.
+      :ets.insert(table, free)
+
+      assert {:ok, :duplicate} = Online.offer(queue, first)
+      assert {:error, :invalid_response_id} = Online.offer(queue, next, response_id: :invalid)
+      assert {:error, :full} = Online.offer(queue, next)
+      assert [] == :ets.lookup(table, {:free, 0})
+    after
+      :sys.resume(pid)
+    end
+
+    assert_receive {:result, %{run_id: ^first_id}}
+    assert {:ok, :enqueued} = offer_until_idle(queue, next)
+    assert_receive {:result, %{run_id: ^next_id}}
+    assert {:ok, :duplicate} = Online.offer(queue, first)
+  end
+
   test "sampling is explicit and the evaluator identity includes scope and version", %{
     scope: scope
   } do
@@ -503,7 +534,51 @@ defmodule ExAgent.EvalOnlineTest do
     assert_receive {:DOWN, ^monitor, :process, ^exporter, _}
     assert {:ok, :duplicate} = Online.offer(queue, terminal)
     refute_received {:discard, _}
+    refute_received {:delivery, _}
   end
+
+  test "result and delivery run in one bounded task and a stalled handler cannot repeat delivery",
+       %{scope: scope} do
+    owner = self()
+    terminal = {:run, {:ok, %{run_id: run_id}} = run()}
+    handler = {__MODULE__, :publication, scope}
+
+    :ok =
+      :telemetry.attach_many(handler, [@result, @delivery], &__MODULE__.publication/4, {
+        scope,
+        run_id,
+        owner
+      })
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    {_, queue} =
+      queue(scope, Eval.evaluator("publication", fn _ -> true end),
+        capacity: 1,
+        timeout_ms: 500,
+        otel: fn _ ->
+          send(owner, {:publishing, :export, self()})
+          :ok
+        end
+      )
+
+    assert {:ok, :enqueued} = Online.offer(queue, terminal)
+    assert_receive {:publishing, :result, publisher}
+    assert_receive {:publishing, :export, ^publisher}
+    assert_receive {:publishing, :delivery, ^publisher}
+    monitor = Process.monitor(publisher)
+    assert_receive {:DOWN, ^monitor, :process, ^publisher, :killed}, 2_000
+    assert {:ok, :enqueued} = offer_until_idle(queue, {:run, run()}, 400)
+    refute_received {:publishing, :delivery, _}
+    refute_received {:discard, _}
+  end
+
+  def publication(event, _, %{scope: scope, run_id: run_id}, {scope, run_id, owner}) do
+    send(owner, {:publishing, List.last(event), self()})
+    if event == @delivery, do: Process.sleep(:infinity)
+  end
+
+  def publication(_, _, _, _), do: :ok
 
   defp documented_exporter(url) do
     snippet = DocumentationSnippet.block("docs/guides/testing.md", "### Export evaluation logs")
