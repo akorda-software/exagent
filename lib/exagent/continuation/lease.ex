@@ -7,8 +7,23 @@ defmodule ExAgent.Continuation.Lease do
   @epoch ~w(owner_id attempt_id fence)
   @projection @epoch ++ ~w(version record_id lease_until limit)
   @failure %{expired: :continuation_lease_expired, unconfirmed: :continuation_lease_unconfirmed}
+  @capped 1
+  @expired 2
+  @unconfirmed 3
+
+  defstruct [:marker, :limit, :deadline]
 
   def limit(execution), do: Authority.minimum(execution["deadline_at"], execution["expires_at"])
+
+  def duration?(ms), do: Record.timestamp?(ms) and ms > 0
+
+  def claim_until(payload, execution, now) do
+    until_ms = payload["lease_until"] || now + payload["lease_ms"]
+    Authority.minimum(until_ms, limit(execution))
+  end
+
+  def acknowledgement(until_ms, now),
+    do: %{lease_until: until_ms, lease_remaining_ms: until_ms - now}
 
   def deadline_reached?(execution, now) do
     limit = limit(execution)
@@ -53,8 +68,7 @@ defmodule ExAgent.Continuation.Lease do
 
   def request?(p) do
     Record.exact?(p, @epoch ++ ~w(lease_until lease_ms)) and epoch?(p) and
-      Record.timestamp?(p["lease_until"]) and Record.timestamp?(p["lease_ms"]) and
-      p["lease_ms"] > 0
+      Record.timestamp?(p["lease_until"]) and duration?(p["lease_ms"])
   end
 
   # The backend invokes this under the lock that orders recovery and renewal.
@@ -90,7 +104,16 @@ defmodule ExAgent.Continuation.Lease do
     end
   end
 
-  def advanced?(p, until_ms),
+  def renewed?(p, %{lease_until: until_ms, lease_remaining_ms: remaining})
+      when is_integer(until_ms) do
+    duration?(remaining) and remaining <= p["lease_ms"] and
+      Record.timestamp?(until_ms - remaining) and until_ms - remaining < p["lease_until"] and
+      advanced?(p, until_ms)
+  end
+
+  def renewed?(_, _), do: false
+
+  defp advanced?(p, until_ms),
     do:
       Record.timestamp?(until_ms) and until_ms > p["lease_until"] and
         until_ms - p["lease_until"] < p["lease_ms"]
@@ -105,33 +128,47 @@ defmodule ExAgent.Continuation.Lease do
       Record.text?(p["owner_id"]) and Record.text?(p["attempt_id"]) and
         Record.positive?(p["fence"])
 
-  # One marker per attempt, shared with the scope. Its deadline remains a
-  # separate logical bound and is the only one passed to model adapters.
-  def live(record) do
-    lease = :atomics.new(1, signed: true)
-    refresh(lease, record["execution"]["lease_until"])
-    {lease, limit(record["execution"])}
+  # The Store sampled its clock after we sent the command. Anchor the
+  # remaining time at send so waiting for a lock, commit or ACK costs time.
+  def live(record, grant, sent_at) do
+    limit = limit(record["execution"])
+    deadline = if limit, do: local_until(sent_at, limit - record["updated_at"])
+    lease = %__MODULE__{marker: :atomics.new(2, signed: true), limit: limit, deadline: deadline}
+    refresh(lease, grant, sent_at)
+    lease
   end
 
-  def refresh(lease, until_ms), do: :atomics.put(lease, 1, until_ms)
+  def refresh(lease, grant, sent_at) do
+    local = Authority.minimum(local_until(sent_at, grant.lease_remaining_ms), lease.deadline)
+    capped = grant.lease_until === lease.limit or local === lease.deadline
+    :atomics.put(lease.marker, 1, local)
+    :atomics.put(lease.marker, 2, if(capped, do: @capped, else: 0))
+  end
 
-  def lose({lease, _}, reason) do
-    value = if reason in [:lease_expired, :stale_owner, :not_found], do: -1, else: -2
-    :atomics.put(lease, 1, value)
+  # Both clocks report whole milliseconds and the backend can round down.
+  defp local_until(sent_at, remaining), do: sent_at + remaining - 1
+
+  def remaining(lease),
+    do: :atomics.get(lease.marker, 1) - System.monotonic_time(:millisecond)
+
+  def lose(lease, reason) do
+    value =
+      if reason in [:lease_expired, :stale_owner, :not_found], do: @expired, else: @unconfirmed
+
+    :atomics.put(lease.marker, 2, value)
   end
 
   def check(nil), do: :ok
 
-  def check({lease, limit}) do
-    until_ms = :atomics.get(lease, 1)
-    now = System.system_time(:millisecond)
+  def check(lease) do
+    status = :atomics.get(lease.marker, 2)
 
     cond do
-      until_ms == -2 -> {:error, @failure.unconfirmed}
-      until_ms == -1 -> {:error, @failure.expired}
-      is_integer(limit) and until_ms >= limit and limit <= now -> {:error, :deadline_exceeded}
-      until_ms <= now -> {:error, @failure.expired}
-      true -> :ok
+      status == @unconfirmed -> {:error, @failure.unconfirmed}
+      status == @expired -> {:error, @failure.expired}
+      remaining(lease) > 0 -> :ok
+      status == @capped -> {:error, :deadline_exceeded}
+      true -> {:error, @failure.expired}
     end
   end
 

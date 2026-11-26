@@ -62,7 +62,7 @@ defmodule ExAgent.Store.ETS do
   def init(table) do
     :ets.new(table, [:ordered_set, :public, :named_table])
     headers = :ets.new(:agent_headers, [:ordered_set, :private])
-    {:ok, {table, headers}}
+    {:ok, {table, headers, fn -> System.system_time(:millisecond) end}}
   end
 
   # ---------------------------------------------------------------------------
@@ -364,12 +364,16 @@ defmodule ExAgent.Store.ETS do
   def handle_call(
         {:turn_admission, physical, key, action},
         _from,
-        {table, _headers} = state
+        {table, _headers, _clock} = state
       ) do
     {:reply, Admissions.access(table, physical, key, action), state}
   end
 
-  def handle_call({:headers, namespace, after_key, count}, _from, {_table, headers} = state) do
+  def handle_call(
+        {:headers, namespace, after_key, count},
+        _from,
+        {_table, headers, _clock} = state
+      ) do
     # Numbers sort before binary IDs, including the empty ID.
     rows = read_headers(headers, namespace, {namespace, after_key || 0}, count)
     {:reply, {:ok, rows}, state}
@@ -378,7 +382,7 @@ defmodule ExAgent.Store.ETS do
   def handle_call(
         {:maintain_run_header, {:agent, id} = physical, mode},
         _from,
-        {table, _} = state
+        {table, _headers, _clock} = state
       ) do
     reply =
       ExAgent.Store.protect(
@@ -408,7 +412,7 @@ defmodule ExAgent.Store.ETS do
     {:reply, reply, state}
   end
 
-  def handle_call({:legacy, key, binary, revision}, _from, {table, headers} = state) do
+  def handle_call({:legacy, key, binary, revision}, _from, {table, headers, _clock} = state) do
     reply =
       ExAgent.Store.protect(
         fn ->
@@ -424,7 +428,7 @@ defmodule ExAgent.Store.ETS do
     {:reply, reply, state}
   end
 
-  def handle_call({:transition, key, expected, command}, _from, {table, _headers} = state) do
+  def handle_call({:transition, key, expected, command}, _from, {table, _headers, clock} = state) do
     reply =
       ExAgent.Store.protect(
         fn ->
@@ -436,7 +440,7 @@ defmodule ExAgent.Store.ETS do
                    key,
                    expected,
                    command,
-                   System.system_time(:millisecond)
+                   clock.()
                  ) do
             unless result.replayed do
               header = if result.record, do: RunHeader.encode(result.record, false)

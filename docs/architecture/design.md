@@ -1617,11 +1617,16 @@ antes de cualquier efecto.
 Al configurar Server, el `ArgumentError` de `:continuation` identifica `:dump`
 o `:load` si falta en el mapa `:model_codec`. El diagnóstico usa solo los nombres de las claves.
 
-*Lease del claim.* El writer vivo renueva a mitad de `lease_ms`. El CAS
-compara `record_id`, dueño, intento, fence y horizonte anterior. Toma el
-reloj del Store bajo el bloqueo que arbitra `recover`. El claim inicial y
-las renovaciones se acotan por `deadline_at` y `expires_at`. El tiempo
-activo y los plazos de ejecución se controlan aparte. El ámbito comprueba
+*Lease del claim.* El writer solicita `lease_ms` en el claim y en cada
+latido. El Store suma la duración a su reloj bajo el CAS y acota el
+horizonte por `deadline_at` y `expires_at`. PostgreSQL lee
+`clock_timestamp()` tras bloquear la raíz. ETS lee la hora del nodo
+propietario dentro de su GenServer. La renovación compara `record_id`,
+dueño, intento, fence y horizonte anterior. El acuse nuevo trae el horizonte
+UTC y los milisegundos de vigencia. El writer los proyecta desde el envío
+en su reloj monotónico, con un milisegundo de margen de redondeo. La
+espera de escritura o entrega consume esa vigencia. El tiempo activo y
+los plazos de ejecución se controlan aparte. El ámbito comprueba
 el último lease confirmado antes del despacho. Si vence, da
 `:continuation_lease_expired`. Los rechazos sin commit se reintentan
 solo dentro del horizonte confirmado. Si se pierde el acuse del latido, da
@@ -3104,6 +3109,28 @@ Reabrir uno exige una entrada en el registro de decisiones.
   100 latidos por caso escribieron 132 B de JSON por latido. Con diarios
   de 1.760 y 268.428 B, el WAL medio fue de 229 a 240 B por latido y el
   p95 fue de 3,9 a 7,1 ms. La raíz conservó sus bytes y su revisión MVCC.
+
+### 2026-11-26 — Reloj del Store para el lease C7 (ola 24, punto 4)
+
+- **Problema.** Tres segundos de desfase rechazaban un claim de dos
+  segundos si el Store iba adelantado. Si iba atrasado, el lease duraba
+  cinco segundos. El heartbeat también comparaba UTC con el reloj BEAM.
+- **Decisión.** Enviar una duración y devolver el horizonte y la vigencia
+  bajo el reloj del CAS. Usar la vigencia desde el envío para acotar las
+  operaciones locales. El Store arbitra también los topes UTC y el
+  vencimiento durante las esperas de renovación.
+- **Alternativas.** Un lease más largo deja el mismo error de duración y
+  aumenta la espera de recuperación. Medir desde el acuse concedería
+  tiempo local adicional si el lock o la entrega tardan.
+- **Impacto y migración.** Drenar los dueños al actualizar. Los comandos
+  históricos con `lease_until` conservan sus acuses y su restauración.
+  Usar el esquema existente. Los adaptadores C7 confirman también
+  `lease_remaining_ms` al conceder una ventana nueva.
+  [Migración](../guides/migration.md#use-independent-continuation-deadlines)
+- **Evidencia.** `continuation_lease_test.exs` cubre desfase de ambos
+  signos, topes, acuses tardíos, fence y replay histórico. ETS y
+  PostgreSQL 17.4 privado ejercen agente y workflows. La prueba SQL
+  comprueba el modo inline y la escritura de fragmentos.
 
 ### 2026-11-26 — Recibos indexados y recorte C7 bajo el CAS (ola 22, carga 3–4)
 

@@ -4,7 +4,7 @@ defmodule ExAgent.Run.Restore do
   # rejoining, model/output preflight, writer opening and model reconciliation.
 
   alias ExAgent.{Model, ModelRequestParameters, Tool}
-  alias ExAgent.Continuation.Frame
+  alias ExAgent.Continuation.{Frame, Writer}
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
   alias ExAgent.Run
@@ -236,16 +236,25 @@ defmodule ExAgent.Run.Restore do
              {:ok, prepared} <- Loop.prepare_agent_tools(state.agent.tools, outputs),
              tools = Enum.map(state.agent.tools, &Map.fetch!(prepared, &1.name)),
              {:ok, pid, data} <-
-               ExAgent.Continuation.Writer.open(
+               Writer.open(
                  state,
                  config,
                  opts[:continuation_record],
                  opts[:continuation_reference]
                ) do
-          error =
+          {scope, error} =
             case data do
-              {:error, reason} -> reason
-              _ -> nil
+              {:error, reason} ->
+                {state.execution_scope, reason}
+
+              _ ->
+                case Writer.attempt_deadline(pid) do
+                  {:ok, deadline} ->
+                    {ExecutionScope.limit_deadline(state.execution_scope, deadline), nil}
+
+                  {:error, reason} ->
+                    {state.execution_scope, reason}
+                end
             end
 
           attempt = if is_map(data), do: data["execution"]["attempt_id"]
@@ -254,6 +263,7 @@ defmodule ExAgent.Run.Restore do
            %{
              state
              | agent: %{state.agent | tools: tools},
+               execution_scope: scope,
                continuation: pid,
                job_result: config[:job_result] == true,
                continuation_error: error,

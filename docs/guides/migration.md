@@ -572,25 +572,32 @@ snapshot. The version 3 down migration checks that condition under a table lock.
 `:lease_ms` is now a renewable claim window for agent, Flow, Composition
 and durable Jobs. Set `:deadline` or `:deadline_at` if you used the lease
 to limit the wall-clock duration of an attempt. Use `:active_time_limit_ms`
-to limit active time across attempts.
+to limit active time across attempts. The Store computes the lease horizon
+and applies the earlier of `:deadline_at` and `:expires_at` on its own clock.
+The writer counts down the granted time from send on its monotonic clock.
+Lock waits and delayed acknowledgements consume that time.
 
 Match `:continuation_lease_expired` and `:continuation_lease_unconfirmed`
 in `RunError.reason` and use `:recover_continuation_lease` from `RunError.hint`.
-Both lead to reading the current claim, waiting until its persisted horizon
-and recovering it. Keep explicit reconciliation of unconfirmed effects.
+Read the current claim and recover it once the Store's clock reaches its
+persisted horizon. Keep explicit reconciliation of unconfirmed effects.
 
 Drain active owners and switch all C7 readers and writers together. The
 bundled PostgreSQL Store uses the existing table and a small lease row keyed
-to the journal. Earlier records restore through their original claim fields.
-An atomic custom Store must support the `renew_lease` transition. Apply
-`Continuation.Transition.apply_encoded/5` under the Store's clock and
-boundary. Persist the new horizon with the same semantic revision and
-receipts and confirm `%{lease_until: timestamp}`.
+to the journal. Earlier records and data-only claim tokens with an absolute
+`lease_until` keep their original horizons and replay rules.
+
+A custom Store that implements the internal C7 interface applies
+`Continuation.Transition.apply_encoded/5` under its clock and write
+boundary. New claims carry a relative `"lease_ms"`. Fresh relative
+claims and renewals confirm `%{lease_until: timestamp, lease_remaining_ms: ms}`
+from the same Store clock sample. Renewals keep the semantic revision and
+receipts. A replayed claim confirms its original receipt.
 For renewal, return `{:error, :unavailable}` only when the Store can confirm
 that no renewal committed. The writer retries that rejection before the
 last confirmed horizon. Preserve a distinct error for an ambiguous commit.
-Use `Server.abort/2` after the persisted horizon to close an interrupted
-Server turn and reconcile any tool effects.
+Use `Server.abort/2` after the Store's clock reaches the persisted horizon
+to close an interrupted Server turn and reconcile any tool effects.
 [Durability and approvals](durability-and-approvals.md#configure-an-agent-continuation)
 
 ### PostgreSQL continuation run headers

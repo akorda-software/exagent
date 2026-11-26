@@ -74,18 +74,6 @@ defmodule ExAgent.Coordination.Composition do
       root_opts = Keyword.get(opts, :root_options, [])
       bound = Writer.bind_run_options(Keyword.put(root_opts, :continuation, config))
       config = bound[:continuation]
-      # A claim's lease/budget bounds this attempt, not durable root authority.
-      # Writer checks those bounds before/after mapping and at every effect CAS.
-      utc = System.system_time(:millisecond)
-      now = System.monotonic_time(:millisecond)
-
-      logical =
-        for key <- [:deadline_at, :expires_at],
-            is_integer(config[key]),
-            do: now + config[key] - utc
-
-      deadline = Enum.reduce(logical, root_opts[:deadline], &Authority.minimum/2)
-      root_opts = Keyword.put(root_opts, :deadline, deadline)
       id = "run_" <> Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
 
       Observability.around(

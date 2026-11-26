@@ -601,20 +601,18 @@ defmodule ExAgent.Store.Postgres do
       physical = Storage.physical(physical)
       horizon = command["payload"]["lease_until"]
 
-      with {:ok, _} <- renewal_time_left(horizon) do
-        transaction(repo, fn ->
-          with {:ok, remaining} <- renewal_time_left(horizon),
-               :ok <- Leases.lock_root(repo, table, physical, min(remaining, 4_000)),
-               {:ok, bytes} <- Leases.read(repo, table, physical),
-               {:ok, lease} <- lease_projection(bytes, db, physical, key),
-               {:ok, now} <- run_header_clock(repo, table),
-               {:ok, until_ms} <- Lease.extend(lease, command, now),
-               :ok <- Leases.write(repo, table, physical, %{lease | "lease_until" => until_ms}) do
-            {:ok, %{lease_until: until_ms}}
-          end
-        end)
-        |> renewal_result(horizon)
-      end
+      transaction(repo, fn ->
+        with {:ok, remaining} <- renewal_time_left(repo, horizon),
+             :ok <- Leases.lock_root(repo, table, physical, min(remaining, 4_000)),
+             {:ok, bytes} <- Leases.read(repo, table, physical),
+             {:ok, lease} <- lease_projection(bytes, db, physical, key),
+             {:ok, now} <- run_header_clock(repo, table),
+             {:ok, until_ms} <- Lease.extend(lease, command, now),
+             :ok <- Leases.write(repo, table, physical, %{lease | "lease_until" => until_ms}) do
+          {:ok, Lease.acknowledgement(until_ms, now)}
+        end
+      end)
+      |> renewal_result(repo, horizon)
     end
   end
 
@@ -633,10 +631,9 @@ defmodule ExAgent.Store.Postgres do
     end
   end
 
-  defp renewal_time_left(horizon) do
-    case horizon - System.system_time(:millisecond) do
-      remaining when remaining > 0 -> {:ok, remaining}
-      _ -> {:error, :lease_expired}
+  defp renewal_time_left(repo, horizon) do
+    with {:ok, now} <- clock(repo) do
+      if now < horizon, do: {:ok, horizon - now}, else: {:error, :lease_expired}
     end
   end
 
@@ -644,6 +641,7 @@ defmodule ExAgent.Store.Postgres do
   # can also lose the commit acknowledgement, so preserve those errors.
   defp renewal_result(
          {:error, %{__struct__: Postgrex.Error, postgres: %{code: code}}},
+         repo,
          horizon
        )
        when code in [
@@ -652,11 +650,14 @@ defmodule ExAgent.Store.Postgres do
               :deadlock_detected,
               :serialization_failure
             ] do
-    with {:ok, _} <- renewal_time_left(horizon), do: {:error, :unavailable}
+    case renewal_time_left(repo, horizon) do
+      {:error, :lease_expired} = error -> error
+      _ -> {:error, :unavailable}
+    end
   end
 
-  defp renewal_result({:error, :not_found}, _horizon), do: {:error, :stale_owner}
-  defp renewal_result(result, _horizon), do: result
+  defp renewal_result({:error, :not_found}, _repo, _horizon), do: {:error, :stale_owner}
+  defp renewal_result(result, _repo, _horizon), do: result
 
   defp lease_projection(nil, db, physical, key) do
     with {:ok, bytes} <- load_document(db, physical),
@@ -1032,7 +1033,7 @@ defmodule ExAgent.Store.Postgres do
   end
 
   defp clock(repo) do
-    case repo.query("SELECT " <> @clock_sql, []) do
+    case private_query(repo, "SELECT " <> @clock_sql, []) do
       {:ok, %{rows: [[now]]}} when is_integer(now) -> {:ok, now}
       {:error, _} = error -> error
       _ -> {:error, :invalid_store_clock}

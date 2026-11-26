@@ -1116,6 +1116,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Persistence and host operation
 
+- C7 claims and renewals use the Store's clock to grant `:lease_ms`
+  and enforce UTC deadlines. The writer projects the acknowledged duration
+  from send time on its monotonic clock. Historical absolute claims and
+  existing records still restore.
+  [Migration](guides/migration.md#use-independent-continuation-deadlines)
+
 - Use `ExAgent.Store.ContractCase` in ExUnit to check a custom Store's snapshot
   round-trips, namespace isolation and deletion. The suite exercises advertised
   CAS, optional Session callbacks and supported header cursors.

@@ -62,6 +62,12 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   PostgreSQL 17.4 local escribe 132 B de JSON y 229–240 B de WAL
   por latido en la sonda secuencial. El diario queda intacto.
   [Migración](../guides/migration.md#use-independent-continuation-deadlines)
+- **Reloj del Store para C7 (ola 24, punto 4).** El CAS concede y renueva
+  con duración relativa. El writer cuenta la vigencia desde el envío con
+  su reloj monotónico. Las pruebas desplazan la hora del Store en ambos
+  sentidos con ETS y PostgreSQL 17.4 privado inline y segmentado.
+  También verifican topes UTC, acuses tardíos y comandos históricos.
+  [Migración](../guides/migration.md#use-independent-continuation-deadlines)
 - **Carga de cuota y escritores C7 (ola 22, puntos 1 y 2).** La admisión
   SQL combina ocupación e inserción tras el lock. En cuatro pools y un
   bucket el p95 de adquisición pasó de 360,1 a 301,1 ms. La compactación
@@ -756,7 +762,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K3 Contrato de tools y validación | hecho, C4 incluido (admisión con plazo propio antes del despacho) |
 | K4 Capability v2 | hecho, cortes 1–4, 10–11 y precarga acotada de `Memory.capability/2` en datos u operador (ola 21) |
 | K5 Event v2, stream tipado y telemetría | hecho, cortes 5–11 y métricas, observador terminal, previews estructuradas e identidad de tools proyectada en origen (ola 11) |
-| K6 Aprobación e interrupciones v2 | hecho, cortes C1–C6 |
+| K6 Aprobación e interrupciones v2 | hecho, cortes C1–C6. Claim y renovación C7 con el reloj del Store (ola 24). |
 | Reserva previa al efecto C7 (ola 4) | Hecho. `continuation_outcome_reservation_test.exs` comprueba el límite de bytes, efectos simultáneos, incertidumbre y el token v1. |
 | K7 Modelos multiproveedor | hecho, K7.1–K7.6, K7.6b funciones de salida, native en Anthropic y salida `:prompted` (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; `:gemini_v1` cualificado contra la Gemini API (G3 12/12, reenvío de firmas 4/4) |
 | Audio por turnos (ola 16, punto 8) | `:gemini_v1` con `:audio` de entrada. `req_llm_gemini_test.exs` comprueba MIME y bytes en buffered y SSE, historial JSON, límites, R1.2 y C7 con aprobación y reconciliación. `real_providers_test.exs` deja el caso `:gemini_audio` opt-in; cualificado contra la Gemini API el 2026-11-26 (1/1). |

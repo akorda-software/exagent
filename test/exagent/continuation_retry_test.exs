@@ -569,7 +569,7 @@ defmodule ExAgent.ContinuationRetryTest do
 
     Process.sleep(max(expiry - System.system_time(:millisecond) + 1, 0))
 
-    assert {:error, %{reason: :deadline_exceeded}} =
+    assert {:error, %{reason: :deadline_exceeded, partial: %{continuation_checkpoint: nil}}} =
              ExAgent.resume(agent, reference(authorized), continuation: config)
 
     assert Agent.get(journal, & &1) == 1

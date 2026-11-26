@@ -50,7 +50,7 @@ defmodule ExAgent.Continuation.Writer do
          true <-
            Record.nullable_timestamp?(config[:expires_at]) and
              Record.nullable_timestamp?(config[:deadline_at]),
-         true <- is_integer(config[:lease_ms]) and config.lease_ms > 0,
+         true <- Lease.duration?(config[:lease_ms]),
          true <- Budget.valid?(Budget.new(config[:active_time_limit_ms])),
          true <-
            is_integer(Map.get(config, :max_checkpoint_bytes, Record.max_bytes())) and
@@ -71,7 +71,7 @@ defmodule ExAgent.Continuation.Writer do
          true <-
            Record.nullable_timestamp?(config[:expires_at]) and
              Record.nullable_timestamp?(config[:deadline_at]),
-         true <- is_integer(config[:lease_ms]) and config.lease_ms > 0,
+         true <- Lease.duration?(config[:lease_ms]),
          true <- Budget.valid?(Budget.new(config[:active_time_limit_ms])),
          true <-
            is_integer(Map.get(config, :max_checkpoint_bytes, Record.max_bytes())) and
@@ -175,7 +175,6 @@ defmodule ExAgent.Continuation.Writer do
 
       config ->
         now = System.monotonic_time(:millisecond)
-        utc = System.system_time(:millisecond)
 
         remaining =
           case opts[:continuation_record] do
@@ -188,25 +187,7 @@ defmodule ExAgent.Continuation.Writer do
               |> get_in(["active_budget", "remaining_ms"])
           end
 
-        stored_times =
-          case opts[:continuation_record] do
-            nil ->
-              []
-
-            record ->
-              for key <- ~w(deadline_at expires_at),
-                  is_integer(record["execution"][key]),
-                  do: now + record["execution"][key] - utc
-          end
-
-        ([
-           opts[:deadline],
-           if(config[:deadline_at], do: now + config.deadline_at - utc),
-           if(config[:expires_at], do: now + config.expires_at - utc),
-           if(remaining, do: now + remaining)
-         ] ++ stored_times)
-        |> Enum.reject(&is_nil/1)
-        |> Enum.min(fn -> nil end)
+        Authority.minimum(opts[:deadline], if(remaining, do: now + remaining))
     end
   end
 
@@ -223,7 +204,7 @@ defmodule ExAgent.Continuation.Writer do
              {config.store.namespace, :agent, config.id},
              :absent,
              command,
-             System.system_time(:millisecond)
+             structural_preview_time(command["payload"]["execution"])
            ),
          :ok <- structural_claim_capacity(record || projected, config),
          true <-
@@ -320,20 +301,29 @@ defmodule ExAgent.Continuation.Writer do
     })
   end
 
-  # Check the claimed record as well as create: its receipt and cleanup horizon
-  # grow before any leaf exists. IDs have the same fixed encoded width as claim/1.
-  defp structural_claim_capacity(record, config) do
+  # Preview the shape before writing. The actual create and claim recheck
+  # expiry inside the Store, whose UTC clock may differ from this process's.
+  defp structural_preview_time(execution) do
     now = System.system_time(:millisecond)
+    limit = Lease.limit(execution)
+    if limit, do: max(0, min(now, limit - 1)), else: now
+  end
 
-    payload = %{
+  defp claim_payload(config, attempt_id) do
+    %{
       "owner_id" => id("owner"),
-      "attempt_id" => id("attempt"),
-      "lease_until" => now + config.lease_ms,
+      "attempt_id" => attempt_id,
+      "lease_ms" => config.lease_ms,
       "deadline_at" => config[:deadline_at],
       "expires_at" => config[:expires_at],
       "active_limit_ms" => config[:active_time_limit_ms]
     }
+  end
 
+  # Check the claimed record as well as create: its receipt and cleanup horizon
+  # grow before any leaf exists. IDs have the same fixed encoded width as claim/1.
+  defp structural_claim_capacity(record, config) do
+    payload = claim_payload(config, id("attempt"))
     claim = Checkpoint.runtime_command(record["record_id"], "claim", payload)
 
     case Transition.apply(
@@ -341,7 +331,7 @@ defmodule ExAgent.Continuation.Writer do
            {config.store.namespace, :agent, config.id},
            record["revision"],
            claim,
-           now
+           record["updated_at"]
          ) do
       {:ok, _} -> :ok
       error -> error
@@ -3159,41 +3149,50 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   defp claim(s, reference \\ nil) do
-    lease = System.system_time(:millisecond) + s.config.lease_ms
-
-    payload = %{
-      "owner_id" => id("owner"),
-      "attempt_id" => s.config[:attempt_id] || id("attempt"),
-      "lease_until" => lease,
-      "deadline_at" => s.config[:deadline_at],
-      "expires_at" => s.config[:expires_at],
-      "active_limit_ms" => s.config[:active_time_limit_ms]
-    }
-
+    payload = claim_payload(s.config, s.config[:attempt_id] || id("attempt"))
+    sent_at = System.monotonic_time(:millisecond)
     {reply, s} = write_claim(s, reference, payload)
 
     case reply do
-      {:ok, %{replayed: false}} ->
+      {:ok, %{replayed: false} = grant} ->
         started_at = System.monotonic_time(:millisecond)
-        lease = Lease.live(s.record)
+        lease = Lease.live(s.record, grant, sent_at)
 
         s = %{
           s
           | started_at: started_at,
             lease: lease,
+            nodes:
+              Map.new(s.nodes, fn {key, node} ->
+                {key,
+                 update_in(
+                   node.state.execution_scope,
+                   &ExecutionScope.limit_deadline(&1, lease.deadline)
+                 )}
+              end),
             attempt_deadline:
-              ExAgent.Continuation.CompositionRestore.attempt_deadline(s.record, started_at)
+              ExAgent.Continuation.CompositionRestore.attempt_deadline(
+                s.record,
+                started_at,
+                lease.deadline
+              )
         }
 
         reply =
-          with :ok <- bind_scope_lease(s.scope, lease),
-               do: {:ok, s.record}
+          with :ok <- bind_scope_lease(s.scope, lease), do: {:ok, s.record}
 
-        if match?({:ok, _}, reply), do: schedule_renewal(s)
+        if match?({:ok, _}, reply) and Lease.check(lease) == :ok, do: schedule_renewal(s)
         {reply, s}
 
       {:ok, _} ->
         {{:error, :stale_receipt}, s}
+
+      {:error, {:continuation_checkpoint_failed, :expired}} ->
+        # The Store rejected the claim before commit. Preserve the runtime
+        # deadline error for agents, including retries after authorization.
+        checkpoint = %{s.checkpoint | pending: nil, error: nil}
+        reason = if s.record["record_version"] == 1, do: :deadline_exceeded, else: :expired
+        {{:error, reason}, %{s | checkpoint: checkpoint}}
 
       error ->
         {error, s}
@@ -3212,8 +3211,13 @@ defmodule ExAgent.Continuation.Writer do
     )
   end
 
+  # Structural restore binds its scope separately and reports the confirmed
+  # revision even when the local window elapsed before it received the ACK.
   defp bind_scope_lease(nil, _), do: :ok
-  defp bind_scope_lease(scope, lease), do: ExecutionScope.bind_continuation_lease(scope, lease)
+
+  defp bind_scope_lease(scope, lease) do
+    with :ok <- Lease.check(lease), do: ExecutionScope.bind_continuation_lease(scope, lease)
+  end
 
   defp schedule_renewal(s) do
     execution = s.record["execution"]
@@ -3225,12 +3229,11 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   defp renewal_delay(s) do
-    s.record["execution"]["lease_until"] - System.system_time(:millisecond) -
-      max(div(s.config.lease_ms, 2), 1)
+    Lease.remaining(s.lease) - max(div(s.config.lease_ms, 2), 1)
   end
 
   defp retry_renewal(s) do
-    remaining = s.record["execution"]["lease_until"] - System.system_time(:millisecond)
+    remaining = Lease.remaining(s.lease)
     delay = s.config.lease_ms |> div(8) |> max(10) |> min(250)
 
     if remaining > 1, do: Process.send_after(self(), :renew_lease, min(delay, remaining - 1))
@@ -3240,7 +3243,7 @@ defmodule ExAgent.Continuation.Writer do
          %{
            record: %{"execution" => %{"state" => "claimed"}},
            checkpoint: %{pending: nil},
-           lease: {marker, limit} = lease
+           lease: %Lease{limit: limit} = lease
          } = s
        ) do
     cond do
@@ -3253,10 +3256,11 @@ defmodule ExAgent.Continuation.Writer do
 
       true ->
         command = Lease.command(s.record, s.config.lease_ms)
+        sent_at = System.monotonic_time(:millisecond)
 
         case Store.transition(s.config.store, :agent, s.config.id, s.record["revision"], command) do
-          {:ok, %{lease_until: until_ms}} when is_nil(limit) or until_ms <= limit ->
-            Lease.refresh(marker, until_ms)
+          {:ok, %{lease_until: until_ms} = grant} when is_nil(limit) or until_ms <= limit ->
+            Lease.refresh(lease, grant, sent_at)
             s = %{s | record: Lease.put_until(s.record, until_ms)}
             schedule_renewal(s)
             s
@@ -3350,7 +3354,9 @@ defmodule ExAgent.Continuation.Writer do
     command = Checkpoint.runtime_command(s.record["record_id"], "begin_effect", payload)
 
     key = {s.config.store.namespace, :agent, s.config.id}
-    now = System.system_time(:millisecond)
+    # Sizing is a projection of the last record. The Store validates time
+    # again at the actual CAS before any external effect.
+    now = s.record["updated_at"]
 
     {command, capacity} =
       fit_accepted_rows(
@@ -3512,7 +3518,7 @@ defmodule ExAgent.Continuation.Writer do
              {s.config.store.namespace, :agent, s.config.id},
              expected,
              candidate,
-             System.system_time(:millisecond)
+             s.record["updated_at"]
            ) do
       :ok
     else

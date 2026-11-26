@@ -97,6 +97,9 @@ defmodule ExAgent.ExecutionScope do
     do: call(scope.pid, {:bind_continuation_lease, scope.token, lease})
 
   @doc false
+  def limit_deadline(scope, deadline), do: %{scope | deadline: minimum(scope.deadline, deadline)}
+
+  @doc false
   def check_lease(nil), do: :ok
   def check_lease(scope), do: call(scope.pid, {:check_lease, scope.token})
 
@@ -422,7 +425,10 @@ defmodule ExAgent.ExecutionScope do
 
   def handle_call({:bind_continuation_lease, token, lease}, _, %{continuation_lease: nil} = state) do
     if Map.has_key?(state.nodes, token) do
-      {:reply, :ok, %{state | durable: true, continuation_lease: lease}}
+      nodes =
+        Map.new(state.nodes, fn {key, node} -> {key, limit_deadline(node, lease.deadline)} end)
+
+      {:reply, :ok, %{state | durable: true, continuation_lease: lease, nodes: nodes}}
     else
       {:reply, {:error, :invalid_execution_scope}, state}
     end

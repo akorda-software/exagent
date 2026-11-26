@@ -150,8 +150,10 @@ defmodule ExAgent.Store do
   # Confirm both the record and the receipt in one transaction. Each advances
   # the expected revision by one. Replay returns the original receipt and the
   # current record. Delete acknowledges only the removal of the expected row.
-  # renew_lease instead compares the claim epoch and horizon and acknowledges
-  # just the extended horizon. The semantic revision and receipts are untouched.
+  # A fresh relative claim acknowledges the horizon and its remaining duration
+  # at the Store's clock sample. A replay confirms only the former commit.
+  # renew_lease compares the epoch and horizon and acknowledges the new grant
+  # without changing the semantic revision or receipts.
   # For renew_lease, :unavailable confirms that no transaction committed.
   @doc false
   @callback transition(term(), record_key(), :absent | pos_integer(), map()) ::
@@ -299,18 +301,15 @@ defmodule ExAgent.Store do
 
   defp validate_reply(_, _, _, %{"operation" => "delete"}), do: {:error, :invalid_store_return}
 
-  defp validate_reply(%{lease_until: until_ms}, _, _, %{
+  defp validate_reply(reply, _, _, %{
          "operation" => "renew_lease",
          "payload" => p
        }) do
-    if Lease.advanced?(p, until_ms), do: :ok, else: {:error, :invalid_store_return}
+    if Lease.renewed?(p, reply), do: :ok, else: {:error, :invalid_store_return}
   end
 
-  defp validate_reply(_, _, _, %{"operation" => "renew_lease"}),
-    do: {:error, :invalid_store_return}
-
   defp validate_reply(
-         %{record: record, receipt: receipt, replayed: replayed},
+         %{record: record, receipt: receipt, replayed: replayed} = reply,
          key,
          expected,
          command
@@ -324,7 +323,8 @@ defmodule ExAgent.Store do
            is_map(receipt) and record["receipts"][command["operation_id"]] == receipt and
              receipt["digest"] == digest and record["record_id"] == command["record_id"],
          true <- receipt["revision"] === committed_revision,
-         true <- replayed or record["revision"] === committed_revision do
+         true <- replayed or record["revision"] === committed_revision,
+         true <- valid_claim_grant?(reply, command) do
       :ok
     else
       _ -> {:error, :invalid_store_return}
@@ -332,6 +332,26 @@ defmodule ExAgent.Store do
   end
 
   defp validate_reply(_, _, _, _), do: {:error, :invalid_store_return}
+
+  defp valid_claim_grant?(%{replayed: false, record: record} = reply, %{
+         "operation" => "claim",
+         "payload" => %{"lease_ms" => duration} = p
+       }) do
+    now = record["updated_at"]
+
+    with %{"state" => "claimed", "lease_until" => until_ms} = execution <- record["execution"],
+         true <-
+           execution["owner_id"] === p["owner_id"] and execution["attempt_id"] === p["attempt_id"],
+         true <- Lease.duration?(duration) and not Map.has_key?(p, "lease_until"),
+         true <- until_ms > now and until_ms === Lease.claim_until(p, execution, now) do
+      Map.take(reply, [:lease_until, :lease_remaining_ms]) ===
+        Lease.acknowledgement(until_ms, now)
+    else
+      _ -> false
+    end
+  end
+
+  defp valid_claim_grant?(_, _), do: true
 
   @doc """
   Resolve a store option into a `{module, config}` tuple, or `nil` for "no store".

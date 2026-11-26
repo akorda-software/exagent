@@ -68,9 +68,7 @@ defmodule ExAgent.Continuation.CompositionRestore do
   end
 
   @doc false
-  def flow_admission(record, opts) do
-    with :ok <- flow_time(record, opts), do: check_expiry(record)
-  end
+  def flow_admission(record, opts), do: flow_time(record, opts)
 
   defp flow_time(record, opts) do
     root = record["execution"]["progress"]["runtime"]
@@ -162,22 +160,7 @@ defmodule ExAgent.Continuation.CompositionRestore do
   def admission(record, boundary, step, opts) do
     leaf_opts = Map.get(Keyword.get(opts, :step_options, %{}), step.id, [])
 
-    with :ok <-
-           logical_time(
-             record,
-             boundary,
-             Keyword.put(leaf_opts, :root_options, opts[:root_options])
-           ) do
-      check_expiry(record)
-    end
-  end
-
-  defp check_expiry(record) do
-    limit = ExAgent.Continuation.Lease.limit(record["execution"])
-
-    if is_integer(limit) and limit <= System.system_time(:millisecond),
-      do: {:error, :expired},
-      else: :ok
+    logical_time(record, boundary, Keyword.put(leaf_opts, :root_options, opts[:root_options]))
   end
 
   defp read_limit(record, config) do
@@ -319,15 +302,8 @@ defmodule ExAgent.Continuation.CompositionRestore do
   end
 
   # Called once at the fresh claim ACK, sharing Writer's elapsed/refund origin.
-  def attempt_deadline(record, started_at) do
-    e = record["execution"]
-    now = System.monotonic_time(:millisecond)
-    utc = System.system_time(:millisecond)
-    budget = e["progress"]["active_budget"]["reserved_ms"]
-
-    times =
-      for k <- ~w(deadline_at expires_at), is_integer(e[k]), do: now + e[k] - utc
-
-    Enum.min(times ++ if(is_integer(budget), do: [started_at + budget], else: []), fn -> nil end)
+  def attempt_deadline(record, started_at, deadline) do
+    budget = record["execution"]["progress"]["active_budget"]["reserved_ms"]
+    Authority.minimum(deadline, if(is_integer(budget), do: started_at + budget))
   end
 end

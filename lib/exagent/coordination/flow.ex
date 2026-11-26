@@ -258,8 +258,7 @@ defmodule ExAgent.Coordination.Flow do
          root_opts = Keyword.get(opts, :root_options, []),
          bound = Writer.bind_run_options(Keyword.put(root_opts, :continuation, config)),
          config = bound[:continuation],
-         {:ok, root} <-
-           ExecutionScope.start_structural(new_id(), logical_options(root_opts, config)) do
+         {:ok, root} <- ExecutionScope.start_structural(new_id(), root_opts) do
       try do
         case Writer.open(%{run_id: root.run_id, execution_scope: root, input: input}, config) do
           {:ok, writer, opened} ->
@@ -815,17 +814,4 @@ defmodule ExAgent.Coordination.Flow do
   end
 
   defp new_id, do: "run_" <> Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
-
-  defp logical_options(opts, config) do
-    utc = System.system_time(:millisecond)
-    mono = System.monotonic_time(:millisecond)
-
-    deadline =
-      Enum.reduce([config[:deadline_at], config[:expires_at]], opts[:deadline], fn
-        n, d when is_integer(n) -> Authority.minimum(d, mono + n - utc)
-        _, d -> d
-      end)
-
-    Keyword.put(opts, :deadline, deadline)
-  end
 end

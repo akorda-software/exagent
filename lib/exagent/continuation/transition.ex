@@ -5,7 +5,6 @@ defmodule ExAgent.Continuation.Transition do
 
   alias ExAgent.Continuation.{
     Approval,
-    Authority,
     Budget,
     Deferral,
     Outcome,
@@ -42,7 +41,13 @@ defmodule ExAgent.Continuation.Transition do
          {:ok, until_ms} <- Lease.extend(Lease.project(current), request, now),
          next = Lease.put_until(current, until_ms),
          {:ok, bytes} <- Record.encode(next, key) do
-      {:ok, {%{record: next, receipt: nil, replayed: false, lease_until: until_ms}, bytes}}
+      result =
+        Map.merge(
+          %{record: next, receipt: nil, replayed: false},
+          Lease.acknowledgement(until_ms, now)
+        )
+
+      {:ok, {result, bytes}}
     end
   end
 
@@ -349,8 +354,20 @@ defmodule ExAgent.Continuation.Transition do
     if not Record.receipt_capacity?(record) do
       {:error, :receipt_limit}
     else
-      with {:ok, bytes} <- Record.encode(record, key),
-           do: {:ok, {%{record: record, receipt: receipt, replayed: false}, bytes}}
+      with {:ok, bytes} <- Record.encode(record, key) do
+        result = %{record: record, receipt: receipt, replayed: false}
+
+        result =
+          case command do
+            %{"operation" => "claim", "payload" => %{"lease_ms" => _}} ->
+              Map.merge(result, Lease.acknowledgement(record["execution"]["lease_until"], now))
+
+            _ ->
+              result
+          end
+
+        {:ok, {result, bytes}}
+      end
     end
   end
 
@@ -387,9 +404,10 @@ defmodule ExAgent.Continuation.Transition do
 
   defp reduce(r, "claim", p, now) do
     e = r["execution"]
+    lease_field = if Map.has_key?(p, "lease_ms"), do: "lease_ms", else: "lease_until"
+    fields = ~w(owner_id attempt_id) ++ [lease_field]
 
-    extended? =
-      Record.exact?(p, ~w(owner_id attempt_id lease_until deadline_at expires_at active_limit_ms))
+    extended? = Record.exact?(p, fields ++ ~w(deadline_at expires_at active_limit_ms))
 
     effective =
       if extended? do
@@ -401,13 +419,13 @@ defmodule ExAgent.Continuation.Transition do
       end
 
     cond do
-      not (Record.exact?(p, ~w(owner_id attempt_id lease_until)) or extended?) or
+      not (Record.exact?(p, fields) or extended?) or
         (extended? and
            (not Record.nullable_timestamp?(p["deadline_at"]) or
               not Record.nullable_timestamp?(p["expires_at"]) or
               not (is_nil(p["active_limit_ms"]) or Record.positive?(p["active_limit_ms"])))) or
         not Record.text?(p["owner_id"]) or not Record.text?(p["attempt_id"]) or
-        not Record.timestamp?(p["lease_until"]) or p["lease_until"] <= now ->
+          not claim_window?(lease_field, p[lease_field], now) ->
         {:error, :invalid_command}
 
       e["state"] != "ready" ->
@@ -423,9 +441,10 @@ defmodule ExAgent.Continuation.Transition do
         {:error, :attempt_reused}
 
       true ->
-        lease_until = Authority.minimum(p["lease_until"], Lease.limit(effective))
+        lease_until = Lease.claim_until(p, effective, now)
 
-        with {:ok, progress} <- Budget.claim(Budget.tighten(e["progress"], p["active_limit_ms"])) do
+        with true <- Record.timestamp?(lease_until) or {:error, :invalid_command},
+             {:ok, progress} <- Budget.claim(Budget.tighten(e["progress"], p["active_limit_ms"])) do
           {:ok,
            put_execution(
              r,
@@ -2710,6 +2729,11 @@ defmodule ExAgent.Continuation.Transition do
 
   defp reused_attempt?(r, p),
     do: Enum.any?(r["receipts"], fn {_, receipt} -> receipt["attempt_id"] == p["attempt_id"] end)
+
+  defp claim_window?("lease_ms", duration, _now), do: Lease.duration?(duration)
+
+  defp claim_window?("lease_until", until_ms, now),
+    do: Record.timestamp?(until_ms) and until_ms > now
 
   defp worker(r, p, fields, now, mode \\ :live) do
     e = r["execution"]

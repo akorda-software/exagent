@@ -13,14 +13,37 @@ defmodule ExAgent.ContinuationLeaseTest do
     Tool
   }
 
-  alias ExAgent.Continuation.{Lease, Transition, Writer}
+  alias ExAgent.Continuation.{Checkpoint, Lease, Transition, Writer}
   alias ExAgent.Coordination.{Composition, Flow}
   alias ExAgent.Message.Part.ToolCall
   alias ExAgent.Models.{Fallback, Test}
   alias ExAgent.Test.ContinuationFixtures, as: Fixture
 
   @lease 1_200
+  @offset 3_000
   @wait 8_000
+
+  for {repo, offset} <- [{AheadRepo, @offset}, {BehindRepo, -@offset}] do
+    defmodule repo do
+      @offset offset
+
+      # Keep Ecto transactions and PostgreSQL's clock reads real. Only the
+      # SQL time expression is displaced for these dedicated test tables.
+      def query(sql, params, opts \\ []) do
+        sql =
+          String.replace(
+            sql,
+            "clock_timestamp()",
+            "(pg_catalog.clock_timestamp() + interval '#{@offset} milliseconds')"
+          )
+
+        TestRepo.query(sql, params, opts)
+      end
+
+      defdelegate transaction(fun, opts), to: TestRepo
+      defdelegate rollback(reason), to: TestRepo
+    end
+  end
 
   defmodule FaultStore do
     def capabilities({table, _}), do: Store.ETS.capabilities(table)
@@ -50,6 +73,33 @@ defmodule ExAgent.ContinuationLeaseTest do
     end
 
     def transition(
+          {table, {:delayed_renewal, observer}},
+          key,
+          revision,
+          %{"operation" => "renew_lease"} = command
+        ) do
+      {:ok, %{lease_until: horizon}} = reply = Store.ETS.transition(table, key, revision, command)
+      send(observer, {:renewal_ack_held, self(), horizon})
+
+      receive do
+        :deliver_ack -> reply
+      end
+    end
+
+    def transition(
+          {table, {:delayed_claim, observer}},
+          key,
+          revision,
+          %{"operation" => "claim"} = command
+        ) do
+      send(observer, {:claim_sent, self()})
+
+      receive do
+        :grant_claim -> Store.ETS.transition(table, key, revision, command)
+      end
+    end
+
+    def transition(
           {table, {:tool_ack, observer}},
           key,
           revision,
@@ -69,9 +119,17 @@ defmodule ExAgent.ContinuationLeaseTest do
 
   setup context do
     backend = Map.get(context, :backend, :ets)
+    offset = Map.get(context, :clock_offset, 0)
 
     if backend == :ets do
       start_supervised!({Store.ETS, name: __MODULE__})
+
+      if offset != 0 do
+        :sys.replace_state(__MODULE__, fn {table, headers, _} ->
+          {table, headers, fn -> System.system_time(:millisecond) + offset end}
+        end)
+      end
+
       store = Store.scoped({Store.ETS, __MODULE__}, "lease")
       %{store: store, config: config(store, :ephemeral), table: nil}
     else
@@ -85,13 +143,254 @@ defmodule ExAgent.ContinuationLeaseTest do
 
       on_exit(fn -> TestRepo.query!("DROP TABLE #{table}") end)
 
+      repo =
+        case offset do
+          @offset -> AheadRepo
+          0 -> TestRepo
+          _ -> BehindRepo
+        end
+
       store =
         Store.scoped(
-          {Store.Postgres, {TestRepo, table: table, segments: backend == :segmented}},
+          {Store.Postgres, {repo, table: table, segments: backend == :segmented}},
           "lease"
         )
 
       %{store: store, config: config(store, :durable), table: table}
+    end
+  end
+
+  for backend <- [:ets, :inline, :segmented],
+      offset <- [@offset, -@offset],
+      target <- [:agent, Flow, Composition] do
+    @tag :store_clock
+    @tag backend: backend
+    @tag clock_offset: offset
+    @tag target: target
+    if backend != :ets, do: @tag(:postgres)
+
+    test "#{inspect(target)} on #{backend} grants and renews against its own clock (#{offset} ms)",
+         c do
+      duration = 2_000
+      task = start_run(c.target, %{c.config | lease_ms: duration}, self())
+      assert_receive {:in_model, model}, 3_000
+      assert {:ok, first} = details(c.store)
+      horizon = first.record["execution"]["lease_until"]
+      assert_in_delta horizon - first.record["updated_at"], duration, 250
+
+      if c.backend == :segmented do
+        assert [[true]] =
+                 TestRepo.query!(
+                   "SELECT EXISTS (SELECT FROM #{c.table} WHERE segment_refs IS NOT NULL)"
+                 ).rows
+      end
+
+      body = journal_rows(c.table)
+      wait_past(horizon - c.clock_offset)
+
+      assert {:ok, renewed} = details(c.store)
+      assert renewed.record["execution"]["lease_until"] > horizon
+      assert renewed.revision == first.revision
+      assert renewed.record["receipts"] == first.record["receipts"]
+      assert journal_rows(c.table) == body
+      assert {:error, :invalid_transition} = recover(c.store, renewed)
+
+      stale =
+        renewed.record
+        |> Lease.command(duration)
+        |> update_in(["payload", "fence"], &(&1 + 1))
+
+      assert {:error, :stale_owner} =
+               Store.transition(c.store, :agent, "run", renewed.revision, stale)
+
+      send(model, :answer)
+
+      assert {:ok, %{status: :succeeded, output: "done", request_count: 1}} =
+               Task.await(task, @wait)
+    end
+  end
+
+  for {backend, target} <- [{:ets, :agent}, {:inline, Flow}, {:segmented, Composition}] do
+    @tag :store_clock
+    @tag backend: backend
+    @tag clock_offset: -@offset
+    @tag target: target
+    if backend != :ets, do: @tag(:postgres)
+
+    test "#{backend} evaluates and projects the earlier UTC cap using Store time", c do
+      cap = System.system_time(:millisecond) - 400
+      config = Map.merge(c.config, %{deadline_at: cap + 200, expires_at: cap, lease_ms: 2_000})
+      task = start_run(c.target, config, self())
+      assert_receive {:in_model, model}, 3_000
+
+      assert {:ok, first} = details(c.store)
+      assert first.record["execution"]["lease_until"] < cap
+      wait_past(first.record["execution"]["lease_until"] - c.clock_offset)
+
+      assert {:ok, renewed} = details(c.store)
+      assert renewed.record["execution"]["lease_until"] == cap
+      wait_past(cap - c.clock_offset)
+
+      send(model, :answer)
+      assert {:error, %RunError{reason: :deadline_exceeded}} = Task.await(task, @wait)
+      assert {:ok, %{status: :uncertain}} = recover(c.store, renewed)
+    end
+  end
+
+  for backend <- [:ets, :inline, :segmented] do
+    @tag :store_clock
+    @tag backend: backend
+    @tag clock_offset: @offset
+    if backend != :ets, do: @tag(:postgres)
+
+    test "#{backend} rejects a UTC cap that already passed according to the Store", c do
+      cap = System.system_time(:millisecond) + 1_500
+      task = start_run(:agent, %{c.config | expires_at: cap}, self())
+
+      assert {:error, %RunError{reason: {:continuation_checkpoint_failed, :expired}}} =
+               Task.await(task, @wait)
+
+      refute_received {:in_model, _}
+      assert {:error, :not_found} = details(c.store)
+    end
+  end
+
+  @tag :store_clock
+  test "a delayed claim acknowledgement cannot start a model after the local window", c do
+    duration = 300
+    store = Store.scoped({FaultStore, {__MODULE__, {:delayed_claim, self()}}}, "lease")
+    task = start_run(:agent, %{c.config | store: store, lease_ms: duration}, self())
+    assert_receive {:claim_sent, writer}, @wait
+    Process.sleep(duration + 20)
+    send(writer, :grant_claim)
+
+    assert {:error,
+            %RunError{
+              reason: :continuation_lease_expired,
+              partial: %{continuation_checkpoint: nil}
+            }} = Task.await(task, @wait)
+
+    refute_received {:in_model, _}
+
+    assert {:ok, %{record: %{"execution" => %{"state" => "claimed"}}, effects: []}} =
+             details(c.store)
+  end
+
+  @tag :store_clock
+  test "an acknowledged renewal cannot restart the local window after delayed delivery", c do
+    store = Store.scoped({FaultStore, {__MODULE__, {:delayed_renewal, self()}}}, "lease")
+    task = start_run(:agent, %{c.config | store: store}, self())
+    assert_receive {:in_model, model}, @wait
+    assert_receive {:renewal_ack_held, writer, horizon}, @wait
+    wait_past(horizon)
+    send(writer, :deliver_ack)
+
+    assert {:error, :continuation_lease_expired} = Writer.check_lease(writer)
+    send(model, :answer)
+    assert {:error, %RunError{reason: :continuation_lease_expired}} = Task.await(task, @wait)
+    assert {:ok, %{status: :executing, effects: [%{kind: :model}]} = record} = details(c.store)
+    assert {:ok, %{status: :uncertain}} = recover(c.store, record)
+  end
+
+  @tag :store_clock
+  test "an absolute claim checkpoint still commits and replays its original receipt", c do
+    assert {:ok, _} = Store.transition(c.store, :agent, "run", :absent, Fixture.create("run"))
+    until_ms = System.system_time(:millisecond) + 20_000
+    token = Checkpoint.token(c.store.namespace, "run", 1, Fixture.claim(until_ms))
+
+    assert {:ok, %{record: claimed, replayed: false, receipt: receipt}} =
+             Continuation.retry_checkpoint(c.store, token)
+
+    assert claimed["execution"]["lease_until"] == until_ms
+    assert {:ok, ^claimed} = Store.load_record(c.store, :agent, "run")
+
+    assert {:ok, %{record: ^claimed, receipt: ^receipt, replayed: true} = reply} =
+             Continuation.retry_checkpoint(c.store, token)
+
+    refute Map.has_key?(reply, :lease_remaining_ms)
+  end
+
+  @tag :store_clock
+  test "a relative claim acknowledges the capped duration only on the fresh transition" do
+    command = update_in(Fixture.claim(), ["payload"], &relative_claim(&1, 2_000))
+
+    assert {:ok, %{lease_until: 3_200, lease_remaining_ms: 2_000}} =
+             Transition.apply(Fixture.ready(), Fixture.key(), 1, command, 1_200)
+
+    ready = put_in(Fixture.ready(), ["execution", "deadline_at"], 2_450)
+
+    assert {:ok,
+            %{
+              record: claimed,
+              receipt: receipt,
+              replayed: false,
+              lease_until: 2_450,
+              lease_remaining_ms: 1_250
+            }} = Transition.apply(ready, Fixture.key(), 1, command, 1_200)
+
+    assert claimed["execution"]["lease_until"] == 2_450
+
+    assert {:ok, %{record: ^claimed, receipt: ^receipt, replayed: true} = replay} =
+             Transition.apply(claimed, Fixture.key(), 1, command, 2_451)
+
+    refute Map.has_key?(replay, :lease_remaining_ms)
+
+    for invalid <- [
+          put_in(command, ["payload", "lease_ms"], 0),
+          put_in(command, ["payload", "lease_until"], 2_000)
+        ] do
+      assert {:error, :invalid_command} =
+               Transition.apply(ready, Fixture.key(), 1, invalid, 1_200)
+    end
+  end
+
+  for backend <- [:inline, :segmented] do
+    @tag :store_clock
+    @tag :postgres
+    @tag backend: backend
+    @tag clock_offset: -@offset
+    test "#{backend} bounds a renewal waiting on the SQL root by the Store horizon", c do
+      assert {:ok, _} = Store.transition(c.store, :agent, "run", :absent, Fixture.create("run"))
+      command = update_in(Fixture.claim(), ["payload"], &relative_claim(&1, @lease))
+
+      assert {:ok, %{record: claimed, lease_until: horizon, lease_remaining_ms: @lease}} =
+               Store.transition(c.store, :agent, "run", 1, command)
+
+      assert horizon < System.system_time(:millisecond)
+      parent = self()
+
+      lock =
+        Task.async(fn ->
+          TestRepo.transaction(fn ->
+            assert %{rows: [[_]]} =
+                     TestRepo.query!(
+                       "SELECT key FROM #{c.table} WHERE key LIKE 'agent:%' FOR UPDATE"
+                     )
+
+            send(parent, {:root_locked, self()})
+
+            receive do
+              :unlock -> :released
+            end
+          end)
+        end)
+
+      assert_receive {:root_locked, worker}, @wait
+
+      assert {:error, :lease_expired} =
+               Store.transition(c.store, :agent, "run", 2, Lease.command(claimed, @lease))
+
+      assert {:ok, %{rows: [[now]]}} =
+               BehindRepo.query(
+                 "SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint",
+                 []
+               )
+
+      assert now >= horizon
+      send(worker, :unlock)
+      assert {:ok, :released} = Task.await(lock, @wait)
+      assert {:ok, ^claimed} = Store.load_record(c.store, :agent, "run")
+      assert lease_rows(c.table) == 0
     end
   end
 
@@ -459,7 +758,7 @@ defmodule ExAgent.ContinuationLeaseTest do
 
     renewal = Lease.command(claimed, 1_500)
 
-    assert {:ok, %{record: renewed, receipt: nil, replayed: false}} =
+    assert {:ok, %{record: renewed, receipt: nil, replayed: false, lease_remaining_ms: 700}} =
              Transition.apply(claimed, Fixture.key(), 2, renewal, 1_750)
 
     assert renewed == Lease.put_until(claimed, 2_450)
@@ -552,6 +851,10 @@ defmodule ExAgent.ContinuationLeaseTest do
   end
 
   defp ref(id), do: %{"id" => id, "version" => "1"}
+
+  defp relative_claim(payload, duration),
+    do: payload |> Map.delete("lease_until") |> Map.put("lease_ms", duration)
+
   defp details(store), do: Continuation.get(store, "run", diagnostics: true)
   defp wait_past(at), do: Process.sleep(max(at - System.system_time(:millisecond) + 30, 0))
 
