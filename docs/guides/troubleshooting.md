@@ -47,7 +47,10 @@ configuration, [segments](migration.md#optional-postgresql-segments).
 When enabling segments across replicas, run the round-trip check in the
 [migration guide](migration.md#optional-postgresql-segments).
 For C7, add `"--check-run-headers"` after the header backfill. This read-only
-check compares run headers with their journals across the configured table.
+check verifies the SQL 4 column and index and compares run headers with
+their journals. If `store.run_headers` reports `store_migration_required`,
+apply the version in its details. If it reports `run_header_missing` for
+a journal, its details locate that journal by namespace and logical ID.
 [Run header migration](migration.md#postgresql-continuation-run-headers)
 No model requests are made. Credential checks inspect environment presence.
 

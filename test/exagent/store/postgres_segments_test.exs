@@ -195,7 +195,11 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
     migrate(c, :up)
     {Store.Postgres, config} = c.segmented
     assert {:error, :run_header_missing} = Continuation.list_runs(segmented)
-    assert {:error, :run_header_missing} = Store.Postgres.verify_run_headers(config)
+
+    assert {:error, {:run_header_missing, %{namespace: ^namespace, id: id}}} =
+             Store.Postgres.verify_run_headers(config)
+
+    assert id in Published.ids()
     assert :ok = Store.Postgres.rebuild_run_headers(config)
     assert :ok = Store.Postgres.verify_run_headers(config)
     assert {:ok, %{items: items, cursor: nil}} = Continuation.list_runs(segmented)
@@ -300,14 +304,16 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
 
     assert {:ok, ^record} = Store.load_record(store, kind, id)
 
-    assert {:error, %Postgrex.Error{postgres: %{code: :undefined_column}}} =
-             Continuation.list_runs(store)
+    assert {:error, {:store_migration_required, 4}} = Continuation.list_runs(store)
 
     for statement <- Store.Postgres.migration_sql(:up, version: 4, table: c.table),
         do: sql(statement)
 
     assert {:error, :run_header_missing} = Continuation.list_runs(store)
-    assert {:error, :run_header_missing} = Store.Postgres.verify_run_headers(config)
+
+    assert {:error, {:run_header_missing, %{namespace: ^namespace, id: ^id}}} =
+             Store.Postgres.verify_run_headers(config)
+
     assert :ok = Store.Postgres.rebuild_run_headers(config)
     assert :ok = Store.Postgres.verify_run_headers(config)
     assert :ok = Store.Postgres.rebuild_run_headers(config)
@@ -328,6 +334,35 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
     sql("UPDATE #{c.table} SET data = $2 WHERE key = $1", [fragment, body])
     assert :ok = Store.Postgres.verify_run_headers(config)
     assert {:ok, ^record} = Store.load_record(store, kind, id)
+  end
+
+  test "a missing SQL 4 index blocks lists and C7 mutations even with a valid header", c do
+    migrate(c, :up)
+    {Store.Postgres, config} = c.segmented
+    {namespace, kind, id} = Fixture.key()
+    store = Store.scoped(c.segmented, namespace)
+    [drop_index, _] = Store.Postgres.migration_sql(:down, version: 4, table: c.table)
+    [_, create_index] = Store.Postgres.migration_sql(:up, version: 4, table: c.table)
+
+    assert {:ok, %{record: original}} =
+             Store.transition(store, kind, id, :absent, Fixture.create())
+
+    sql(drop_index)
+
+    assert {:error, {:store_migration_required, 4}} =
+             Store.transition(store, kind, id, 1, Fixture.command("cancel"))
+
+    assert {:error, {:store_migration_required, 4}} = Continuation.list_runs(store)
+    assert {:error, {:store_migration_required, 4}} = Store.Postgres.verify_run_headers(config)
+    assert {:error, {:store_migration_required, 4}} = Store.Postgres.rebuild_run_headers(config)
+    assert {:ok, %{record: ^original}} = Continuation.get(store, id, diagnostics: true)
+
+    sql(create_index)
+    assert :ok = Store.Postgres.verify_run_headers(config)
+    assert {:ok, %{items: [%{id: ^id, revision: 1}]}} = Continuation.list_runs(store)
+
+    assert {:ok, %{record: %{"revision" => 2}}} =
+             Store.transition(store, kind, id, 1, Fixture.command("cancel"))
   end
 
   test "snapshot successors reuse image fragments and prune only their own scope", c do

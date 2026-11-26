@@ -111,12 +111,19 @@ storage, peak memory and transport framing. Reproduce with
 `EXAGENT_HEADER_PROBE=1 mix test test/exagent/store/headers_test.exs` and the
 test Repo connected to a local PostgreSQL database.
 
-For a custom backend, implement the snapshot callbacks of `ExAgent.Store` and
-use the ID each callback receives verbatim as its identifier. A scoped store
-encodes the namespace in that ID. Atomic continuations need the bundled ETS or
-PostgreSQL adapter: their record reducer, receipts and compare-and-set rules are
-internal. A custom Store reports `continuation: :none`, so continuations refuse
-it before any model or tool call.
+### Implement a custom snapshot Store
+
+Implement the snapshot callbacks of `ExAgent.Store` and configure
+`store: {MyStore, config}`. A scoped Store encodes the namespace in the ID.
+Keep that ID verbatim when saving or loading. Round-trip Server snapshots with
+`ExAgent.Server.Snapshot.serialize/1` and `ExAgent.Server.Snapshot.deserialize/1`.
+Use `ExAgent.Session.Snapshot.serialize/1` and `ExAgent.Session.Snapshot.deserialize/1`
+for the optional Session callbacks. The matching `validate/2` checks a snapshot
+against its storage ID.
+
+Use the bundled ETS or PostgreSQL adapter for atomic continuations.
+Use `ExAgent.Continuation.get/3` with `diagnostics: true` for an authorized
+read of the journal body. Its schema is internal.
 
 Snapshots contain portable history, usage and metadata. The live model, tools,
 credentials and closures come from the trusted template on restart. Strings can
@@ -142,6 +149,12 @@ memory. Until a save is confirmed, every further mutation returns
 return `:ok` once the pending revision is saved, or the new
 `{:error, %ExAgent.CheckpointError{}}`. They do not call the model, tool or
 state-change function again.
+
+For a C7 PostgreSQL checkpoint with cause `{:store_migration_required, 4}`,
+apply migration 4 and rebuild existing run headers before calling
+`Server.checkpoint/2`. Server health and terminal events report the bounded
+diagnostic `%{type: "store_migration_required", version: 4}`.
+[Run header migration](migration.md#postgresql-continuation-run-headers)
 
 `health/1` of both processes reports `:persistence` with one shape,
 `%{mode: mode, status: status, revision: revision, error: error}`. `mode` is
@@ -565,20 +578,23 @@ PostgreSQL applies the limit within the namespace in physical key order.
 Standalone snapshots and status filtering can produce an empty page with
 a next cursor. ETS and PostgreSQL read the versioned header committed at
 each C7 revision. ETS readers skip a key deleted during the scan and can
-read while the writer is busy. The LiveDashboard run list uses the same page. On
-PostgreSQL apply Store migration 4 and rebuild existing headers before
-listing runs. A page reports `:run_header_missing` if one of its records
-still needs its header. [Run header migration](migration.md#postgresql-continuation-run-headers)
+read while the writer is busy. The LiveDashboard run list uses the same page.
+PostgreSQL writes and pages report `{:store_migration_required, 4}` when the
+SQL 4 header column or index is missing. Apply Store migration 4 and rebuild
+existing headers. A page reports `:run_header_missing` when an existing
+journal needs its header rebuilt.
+[Run header migration](migration.md#postgresql-continuation-run-headers)
 
-In private PostgreSQL 17.4, a page of 16 from 48 runs with 128 KiB of
-snapshot payload per run returned the following. Both paths used the same
-key range and one lookahead row. Latency is end-to-end p95 over 40 warm
-pages per path. Bytes count the selected result fields.
+In private PostgreSQL 17.4 on 2026-11-26, a page of 16 from 48 runs with
+128 KiB of snapshot payload per run returned the following. Both paths used
+the same key range and one lookahead row. Latency is end-to-end p95 over 40
+warm pages per path, including the schema check for header pages.
+Bytes and buffer counts describe the page query.
 
 | Layout | Bytes per page, journal → header | p95 ms, journal → header | Shared buffer hits, journal → header |
 |---|---:|---:|---:|
-| Inline | 2,254,608 → 2,618 | 67.269 → 1.642 | 338 → 2 |
-| Segmented v3 | 2,255,152 → 2,601 | 95.618 → 1.939 | 1,190 → 40 |
+| Inline | 2,254,608 → 2,618 | 37.925 → 2.702 | 338 → 2 |
+| Segmented v3 | 2,255,152 → 2,601 | 39.362 → 4.012 | 1,190 → 40 |
 
 The buffer counts come from a warm `EXPLAIN (ANALYZE, BUFFERS, SERIALIZE BINARY)`
 page and include result serialization. From a source checkout, reproduce
@@ -587,10 +603,12 @@ against a disposable PostgreSQL 17+ on loopback with
 
 Multiple operators can discover the same work. After selecting an ID, load
 fresh requests with `pending/2` or inspect `get/2` for the current
-recovery evidence. Use `get(store, id, diagnostics: true)` to include the
+recovery evidence. Use `ExAgent.Continuation.get/3` with `diagnostics: true` to include the
 raw stored body under `:record`. `Server.continuation/2` has the same option.
 Point reads, decisions and restoration validate the journal. Use Doctor's
 explicit `--check-run-headers` to verify the projection against stored journals.
+Doctor reports the namespace and logical ID of the first journal missing a
+header.
 Use `:executing` to find claimed records with an unresolved
 intent or an admitted host callback whose outcome is unconfirmed. This includes
 Flow selection and merge and durable tool preparation and wrapping. The status

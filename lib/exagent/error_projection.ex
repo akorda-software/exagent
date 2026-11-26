@@ -4,12 +4,25 @@ defmodule ExAgent.ErrorProjection do
   # Export deliberately selected diagnostic fields, never a live struct dump.
   def reason(value), do: project(value, 0)
   def message(value) when is_binary(value), do: value
+
+  def message({:continuation_checkpoint_failed, {:store_migration_required, 4} = reason}),
+    do: message(reason)
+
+  def message({:store_migration_required, 4}),
+    do: "Apply PostgreSQL Store migration 4 and rebuild run headers."
+
   def message(value), do: value |> reason() |> inspect()
 
   # Exportable diagnostics are stricter than the runtime/UI projection above:
   # even plain string causes and tuple members can contain application secrets.
   def diagnostic(%ExAgent.RunError{reason: reason}), do: diagnostic(reason)
   def diagnostic(%ExAgent.CheckpointError{reason: reason}), do: diagnostic(reason)
+
+  def diagnostic({:continuation_checkpoint_failed, {:store_migration_required, 4} = reason}),
+    do: diagnostic(reason)
+
+  def diagnostic({:store_migration_required, 4}),
+    do: %{type: "store_migration_required", version: 4}
 
   def diagnostic(%ExAgent.RequestError{} = error) do
     %{

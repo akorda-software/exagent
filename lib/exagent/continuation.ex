@@ -202,10 +202,12 @@ defmodule ExAgent.Continuation do
   malformed cursor returns `{:error, :invalid_scan}`. Writes between pages
   are visible.
 
-  Pages use the header committed with each journal revision. A candidate with
-  a missing header returns `{:error, :run_header_missing}`. Run the Store's
-  header rebuild after applying the PostgreSQL migration or importing older
-  rows. Use `get/2` to read the journal for one run.
+  Pages use the header committed with each journal revision. PostgreSQL
+  returns `{:error, {:store_migration_required, 4}}` if the SQL 4 column or
+  index is missing. A candidate with a missing header returns
+  `{:error, :run_header_missing}`. Rebuild the headers for existing journals
+  after applying the migration or importing older rows. Use `get/3` with
+  `diagnostics: true` to inspect the journal for one run.
 
   Authorize the operator for the namespace before listing. Use `pending/2`
   for fresh review items on the selected run.

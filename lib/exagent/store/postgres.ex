@@ -40,7 +40,9 @@ defmodule ExAgent.Store.Postgres do
   when it encounters a segmented document body.
   Server and Session validate descriptor options before starting.
 
-  Continuation transitions and run pages require SQL migration 4. Rebuild
+  Continuation transitions and run pages require SQL migration 4. If the
+  header column or its index is missing, they return
+  `{:error, {:store_migration_required, 4}}`. Apply the migration, then rebuild
   the derived headers on existing tables with `rebuild_run_headers/1`.
 
   ## Why not own the database?
@@ -59,6 +61,17 @@ defmodule ExAgent.Store.Postgres do
   alias ExAgent.Store.Postgres.Segments
 
   @default_table "exagent_snapshots"
+  @clock_sql "floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint"
+  @run_header_schema """
+  EXISTS (
+    SELECT 1 FROM pg_catalog.pg_attribute
+    WHERE attrelid = $1::text::regclass AND attname = 'continuation_header' AND NOT attisdropped
+  ) AND EXISTS (
+    SELECT 1 FROM pg_catalog.pg_index AS i
+    JOIN pg_catalog.pg_class AS idx ON idx.oid = i.indexrelid
+    WHERE i.indrelid = $1::text::regclass AND idx.relname = $2 AND i.indisvalid AND i.indisready
+  )
+  """
 
   defp private_query(repo, sql, params) do
     repo.query(sql, params, log: false, telemetry_event: nil)
@@ -321,8 +334,7 @@ defmodule ExAgent.Store.Postgres do
   end
 
   defp run_header_migration(direction, table) do
-    suffix = :crypto.hash(:sha256, table) |> Base.encode16(case: :lower) |> binary_part(0, 32)
-    index = "exagent_run_headers_v4_" <> suffix
+    index = run_header_index(table)
 
     case direction do
       :up ->
@@ -337,6 +349,11 @@ defmodule ExAgent.Store.Postgres do
           "ALTER TABLE #{table} DROP COLUMN IF EXISTS continuation_header"
         ]
     end
+  end
+
+  defp run_header_index(table) do
+    suffix = :crypto.hash(:sha256, table) |> Base.encode16(case: :lower) |> binary_part(0, 32)
+    "exagent_run_headers_v4_" <> suffix
   end
 
   defp header_migration(direction, table) do
@@ -514,7 +531,7 @@ defmodule ExAgent.Store.Postgres do
 
   defp admission_row(repo, table, "admission:" <> scope = physical, key, :lookup) do
     sql =
-      "SELECT (SELECT data FROM #{table} WHERE key = $1), floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint"
+      "SELECT (SELECT data FROM #{table} WHERE key = $1), #{@clock_sql}"
 
     with {:ok, %{rows: [[bytes, now]]}} <- private_query(repo, sql, [physical]),
          {:ok, journal} <-
@@ -603,7 +620,7 @@ defmodule ExAgent.Store.Postgres do
   end
 
   defp transition_locked({repo, table, _} = db, physical, key, current, refs, expected, command) do
-    with {:ok, now} <- clock(repo),
+    with {:ok, now} <- run_header_clock(repo, table),
          {:ok, result} <- Transition.apply(current, key, expected, command, now) do
       cond do
         result.replayed ->
@@ -705,7 +722,7 @@ defmodule ExAgent.Store.Postgres do
   @impl true
   def scan_records(config, namespace, query) do
     with {:ok, {limit, after_key, projection}} <- Storage.scan_query(namespace, query) do
-      {repo, table, segments?} = conf(config)
+      {repo, table, segments?} = db = conf(config)
       {source, fields} = scan_projection(table, segments?, projection)
       prefix = agent_key(RuntimeIdentity.namespace_prefix(namespace))
       {op, lower} = keyset_start(prefix, after_key)
@@ -718,12 +735,16 @@ defmodule ExAgent.Store.Postgres do
       ORDER BY key COLLATE "C" LIMIT $3
       """
 
-      with {:ok, %{rows: rows}} <-
+      with :ok <- check_scan_schema(db, projection),
+           {:ok, %{rows: rows}} <-
              private_query(repo, sql, [lower, prefix_upper(prefix), limit + 1]) do
         scan_page(rows, namespace, limit, segments?, projection)
       end
     end
   end
+
+  defp check_scan_schema(db, :headers), do: require_run_header_schema(db)
+  defp check_scan_schema(_db, :records), do: :ok
 
   defp scan_projection(table, _segments?, :headers),
     do: {table, ["continuation_header", "snapshot_revision <> '-1'"]}
@@ -779,16 +800,34 @@ defmodule ExAgent.Store.Postgres do
   descriptor when the table contains fragments.
   """
   @spec rebuild_run_headers(module() | {module(), keyword()}) :: :ok | {:error, term()}
-  def rebuild_run_headers(config), do: maintain_run_headers(conf(config), :rebuild, "")
+  def rebuild_run_headers(config), do: maintain_run_headers(conf(config), :rebuild)
 
   @doc """
   Read each eligible journal and compare its projected header to the current
   stored header. This is a read-only table scan with bounded journal reads.
   Run after backfill and before starting the writers, or as an explicit
   integrity check. Stops at the first unreadable journal or mismatched header.
+
+  A missing SQL 4 column or index returns `{:error, {:store_migration_required, 4}}`.
+  A journal without a header returns
+  `{:error, {:run_header_missing, %{namespace: namespace, id: id}}}`.
+  The identity comes from the validated journal key.
   """
   @spec verify_run_headers(module() | {module(), keyword()}) :: :ok | {:error, term()}
-  def verify_run_headers(config), do: maintain_run_headers(conf(config), :verify, "")
+  def verify_run_headers(config), do: maintain_run_headers(conf(config), :verify)
+
+  defp maintain_run_headers(db, mode) do
+    with :ok <- require_run_header_schema(db), do: maintain_run_headers(db, mode, "")
+  end
+
+  defp require_run_header_schema({repo, table, _}) do
+    case private_query(repo, "SELECT " <> @run_header_schema, [table, run_header_index(table)]) do
+      {:ok, %{rows: [[true]]}} -> :ok
+      {:ok, %{rows: [[false]]}} -> {:error, {:store_migration_required, 4}}
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_store_return}
+    end
+  end
 
   defp maintain_run_headers({repo, table, segments?} = db, mode, after_key) do
     sql = """
@@ -864,7 +903,7 @@ defmodule ExAgent.Store.Postgres do
 
         with {:ok, bytes} <- decode_document(document),
              {:ok, expected} <- journal_header(bytes, key, id, segmented?),
-             do: RunHeader.verify(stored, expected)
+             do: RunHeader.verify(stored, expected, key)
 
       {:ok, %{rows: []}} ->
         :ok
@@ -890,8 +929,21 @@ defmodule ExAgent.Store.Postgres do
   end
 
   defp clock(repo) do
-    case repo.query("SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint", []) do
+    case repo.query("SELECT " <> @clock_sql, []) do
       {:ok, %{rows: [[now]]}} when is_integer(now) -> {:ok, now}
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_store_clock}
+    end
+  end
+
+  # Sample the lease clock after locking the journal, as for every C7 command.
+  # Checking the schema in the same query adds no round trip to the transaction.
+  defp run_header_clock(repo, table) do
+    sql = "SELECT #{@clock_sql}, #{@run_header_schema}"
+
+    case private_query(repo, sql, [table, run_header_index(table)]) do
+      {:ok, %{rows: [[now, true]]}} when is_integer(now) -> {:ok, now}
+      {:ok, %{rows: [[_, false]]}} -> {:error, {:store_migration_required, 4}}
       {:error, _} = error -> error
       _ -> {:error, :invalid_store_clock}
     end

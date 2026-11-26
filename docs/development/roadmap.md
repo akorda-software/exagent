@@ -20,6 +20,13 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   `Continuation.get/2` permite elegir la configuración con las referencias.
   Evidencia con ETS, PostgreSQL inline y segmentado y registros 2.3.0.
   [Migración](../guides/migration.md#version-guardrail-policies-for-c7)
+- **Diagnóstico SQL 4 y referencia pública Store (ola 18, puntos 7 y 11).**
+  C7 distingue la columna o índice pendiente de un diario sin proyección.
+  Doctor y el verificador muestran el ámbito e ID lógico de esa fila.
+  Server y el panel exponen la acción de recuperación. HexDocs y las reglas
+  de uso documentan los codecs, la lectura C7 y el ACK. La evidencia cubre
+  PostgreSQL privado, restauración ETS, panel y sondas de documentación.
+  [Migración](../guides/migration.md#postgresql-continuation-run-headers)
 
 - **Correcciones de QA (ola 17).** C7 raíz confirma el final validado.
   ETS lista cabeceras con el escritor ocupado. La admisión valida Base64

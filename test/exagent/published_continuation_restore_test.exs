@@ -22,8 +22,13 @@ defmodule ExAgent.PublishedContinuationRestoreTest do
   test "published journals can be listed after a verified, byte-preserving header rebuild", %{
     store: store
   } do
+    namespace = Fixture.namespace()
     assert {:error, :run_header_missing} = Continuation.list_runs(store)
-    assert {:error, :run_header_missing} = Store.ETS.verify_run_headers(__MODULE__)
+
+    assert {:error, {:run_header_missing, %{namespace: ^namespace, id: id}}} =
+             Store.ETS.verify_run_headers(__MODULE__)
+
+    assert id in Fixture.ids()
     assert :ok = Store.ETS.rebuild_run_headers(__MODULE__)
     assert :ok = Store.ETS.verify_run_headers(__MODULE__)
     assert :ok = Store.ETS.rebuild_run_headers(__MODULE__)

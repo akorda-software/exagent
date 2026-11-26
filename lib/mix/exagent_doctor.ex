@@ -345,22 +345,54 @@ defmodule ExAgent.Mix.Doctor do
   defp run_header_checks({mod, config}, checks, true) when mod in [Store.ETS, Store.Postgres] do
     ready? = Enum.any?(checks, &(&1.id in ["store.ets", "store.postgres"] and &1.status == :ok))
 
-    if ready? and Store.protect(fn -> mod.verify_run_headers(config) end, :save) == :ok do
-      [row("store.run_headers", :ok, "Keep writing continuations through the Store.")]
-    else
-      action =
-        if mod == Store.Postgres,
-          do:
-            "Apply Store migration 4 and run Store.Postgres.rebuild_run_headers/1. Check journal readability and the Repo layout.",
-          else:
-            "Check journal readability and run Store.ETS.rebuild_run_headers/1 on the owned table."
+    check =
+      if ready? do
+        result = Store.protect(fn -> mod.verify_run_headers(config) end, :save)
+        run_header_result(result, mod)
+      else
+        row("store.run_headers", :missing, "Complete the configured Store check first.")
+      end
 
-      [row("store.run_headers", :missing, action)]
-    end
+    [check]
   end
 
   defp run_header_checks(_, _, true),
     do: [row("store.run_headers", :missing, "Configure the continuation Store used by the host.")]
+
+  defp run_header_result(:ok, _),
+    do: row("store.run_headers", :ok, "Keep writing continuations through the Store.")
+
+  defp run_header_result({:error, {:store_migration_required, 4}}, Store.Postgres) do
+    row(
+      "store.run_headers",
+      :missing,
+      "Apply PostgreSQL Store migration 4, then run Store.Postgres.rebuild_run_headers/1.",
+      %{reason: :store_migration_required, version: 4}
+    )
+  end
+
+  defp run_header_result({:error, {:run_header_missing, %{namespace: namespace, id: id}}}, mod) do
+    row("store.run_headers", :missing, run_header_rebuild_action(mod), %{
+      reason: :run_header_missing,
+      namespace: namespace,
+      id: id
+    })
+  end
+
+  defp run_header_result({:error, :run_header_missing}, mod) do
+    row("store.run_headers", :missing, run_header_rebuild_action(mod), %{
+      reason: :run_header_missing
+    })
+  end
+
+  defp run_header_result({:error, _}, _),
+    do: row("store.run_headers", :missing, "Check journal readability and the configured Store.")
+
+  defp run_header_rebuild_action(Store.Postgres),
+    do: "Run Store.Postgres.rebuild_run_headers/1 with the configured descriptor."
+
+  defp run_header_rebuild_action(Store.ETS),
+    do: "Run Store.ETS.rebuild_run_headers/1 on the owned table."
 
   defp repo_checks([], _, store) do
     if Enum.any?(store, &(&1.id == "repo.process")),

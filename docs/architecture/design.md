@@ -127,7 +127,7 @@ Criterios para congelar la 3.0.0:
 | `Tool`, `Tools`/`deftool`, `RunContext`, `Permissions`, `UsageLimits` | Pública estable. |
 | `Capability` (v2, K4), `ModelRequest` y las piezas incluidas (`Tool.Search`, `OutputLimit`, `RepeatGuard`, `Judge`, `Advisor`) | Pública estable. |
 | `Server`, `Session`, `PubSub`, `Event`, `Session.TurnPolicy` | Pública estable. La entrega por demanda se apoya en `Server.attach/3`, lectura por cursor y recuperación de historia. [Guía](../guides/runtime-and-events.md#read-conversation-events-on-demand) |
-| `Store`, `Store.ETS`, `Store.Postgres` | Pública estable. La migración v3 y el descriptor `segments: true` activan el layout segmentado. [Migración](../guides/migration.md#optional-postgresql-segments) |
+| `Store`, `Store.ETS`, `Store.Postgres` | Pública estable para snapshots y operaciones de administración documentadas. La migración v3 y `segments: true` activan el layout segmentado. SQL 4 habilita escrituras C7 y páginas de runs. [Migración](../guides/migration.md#postgresql-continuation-run-headers) |
 | `Continuation`, `Continuation.ApprovalRequest`, `Continuation.DeferredCall` | Pública estable. Bandeja, decisiones y reconciliación. |
 | `Jobs`, `Jobs.Durable`, `Memory`, `Compaction`, `Skills` | Pública estable. Jobs durables requieren la integración Oban y PostgreSQL. |
 | `MCP.Client`, `MCP.Server`, `MCP.Server.Plug`, códec de `MCP.Protocol` | Pública estable en los perfiles descritos por la [guía MCP](../guides/mcp.md). |
@@ -981,6 +981,10 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
 - `ExAgent.Session`: único escritor de `shared_state` y del roster. El orden de turnos lo delega en un `TurnPolicy`.
 - `Session.Participant`, `Session.TurnPolicy` (+ RoundRobin, Initiative, SupervisorPolicy), `Session.SharedState`
   (handle en `deps` para proponer cambios), `Session.StateCodec`, `Session.Snapshot` (v2; v3 con bindings).
+- Los Stores propios implementan los callbacks de snapshot y codifican con
+  `Server.Snapshot` o `Session.Snapshot`. Usan `serialize/1`,
+  `deserialize/1` y `validate/2`. La construcción y restauración del estado
+  del dueño de Session son internas.
 - Internos: `Session.Continuations`, `Session.PolicyCodec`, `RuntimeCheckpoint`, `RuntimeIdentity`, `RunEvent`.
 - `ExAgent.AgentSupervisor`: DynamicSupervisor global de Servers (`max_restarts: 100/5s`).
 - `ExAgent.Event` (sobre v2), `ExAgent.PubSub` (behaviour + None/Local/Phoenix), `ExAgent.Telemetry`.
@@ -1407,9 +1411,21 @@ durante la lectura y conserva `:run_header_missing` para filas legadas presentes
 PostgreSQL escribe la cabecera en la fila raíz junto al cuerpo inline o las
 referencias v3. La página usa el rango de claves y el cursor de la ola 14.
 La migración SQL 4 añade la columna y el índice del rango. La reconstrucción
-valida el diario y repara la cabecera con la raíz bloqueada. Doctor puede
-compararlos en una pasada de solo lectura. `get`, las decisiones, la poda y
-la restauración leen el diario.
+valida el diario y repara la cabecera con la raíz bloqueada. PostgreSQL
+comprueba ambos objetos en el catálogo para la tabla configurada. Si falta
+la columna o el índice utilizable, escrituras C7, páginas y mantenimiento
+devuelven `{:store_migration_required, 4}`. En una transición se comprueba
+al tomar el reloj después del bloqueo de la raíz. La página sigue acotando
+la proyección al rango de claves. Doctor compara en una pasada de solo lectura.
+Si un diario carece de cabecera, `verify_run_headers/1` incluye su namespace
+e ID lógico validados en `{:run_header_missing, %{namespace, id}}`.
+La página de runs conserva `:run_header_missing`. El panel y Server indican
+la acción según el diagnóstico. `get`, las decisiones, la poda y la
+restauración leen el diario.
+
+La transición, la lectura y el escaneo de mapas internos de Store quedan
+fuera de la API en HexDocs. La lectura pública es `Continuation.get/3`.
+Con `diagnostics: true` incluye el cuerpo del diario para operadores.
 
 Cada mutación devuelve el mismo `admin_reply`: `%{status, revision, replayed, continuation, pending}`,
 con `record` y `receipt` solo si `diagnostics: true`. `continuation` es la referencia para reanudar
@@ -1491,7 +1507,8 @@ con otro digest), `:record_mismatch` (otro lifetime), `:not_found`, `:invalid_co
 `:invalid_store_return`, `:unsupported_store_capability`, `:invalid_decision`,
 `:invalid_transition` (operación no válida en el estado vigente), `:expired` (fecha límite
 vencida), `:invalid_reconciliation`, `:invalid_model_reconciliation`, `:invalid_effect_retry`,
-`:invalid_checkpoint_token`, `:invalid_scan`, `:run_header_missing`, `:invalid_retention`,
+`:invalid_checkpoint_token`, `:invalid_scan`, `{:store_migration_required, 4}`,
+`:run_header_missing`, `:invalid_retention`,
 `:model_state_not_persistable`, `:model_state_not_restorable`, `:invalid_start` (IDs de un run
 reciente) y, en la bandeja, `:stale_request`, `:decision_conflict`, `:unsupported_decision`,
 `:tool_mismatch`, `{:invalid_args, _}` e `{:invalid_result, _}`. En registros estructurales,
@@ -2196,6 +2213,31 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Pruebas de ETS y PostgreSQL inline y segmentado. Cubren
   los vetos, la deriva antes del códec, la pérdida del acuse, la restauración
   de Frame3 y las filas aceptadas tras reiniciar Server.
+
+### 2026-11-26 — Diagnóstico del esquema C7 y extensión pública de Store (ola 18)
+
+- **Problema.** PostgreSQL devolvía `:undefined_column` sin la columna de SQL 4.
+  Sin su índice aceptaba escrituras y Doctor daba verde. El verificador no
+  identificaba el diario sin cabecera. HexDocs exponía el reducer de Store
+  y el constructor de snapshots desde el estado de Session. El grupo de
+  demanda omitía el ACK.
+- **Decisión.** Comprobar columna e índice en el catálogo de la tabla activa.
+  Devolver `{:store_migration_required, 4}` en la transición, página y
+  verificación. El verificador devuelve el ámbito e ID validado del primer
+  diario sin cabecera. Mostrar las acciones correspondientes en el panel,
+  Doctor y Server. Documentar los codecs de snapshot, la lectura pública C7
+  y el ACK; ocultar las primitivas que dependen de esquemas internos.
+- **Alternativas.** Clasificar solo SQLSTATE deja invisible el índice ausente
+  y confunde columnas de otras migraciones. Mostrar cuerpos o claves
+  físicas para identificar el fallo expone datos que el operador no necesita.
+- **Impacto y migración.** Aplicar SQL 4 y reconstruir las cabeceras existentes.
+  Los verificadores ETS y PostgreSQL añaden identidad al motivo de fila
+  sin proyección. Los codecs públicos y los lectores legados conservan sus
+  formatos. Tras reparar SQL, reintentar el mismo checkpoint.
+  [Migración](../guides/migration.md#postgresql-continuation-run-headers)
+- **Evidencia.** Regresiones de columna, índice y backfill en PostgreSQL
+  privado. Restauración ETS de 2.3, diagnóstico de Server y Doctor,
+  errores accionables del panel y sonda de la frontera publicada.
 
 ### 2026-11-26 — Correcciones de QA de la ola 16 (ola 17)
 

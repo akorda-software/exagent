@@ -8,12 +8,29 @@ defmodule ExAgent.Store.PostgresTest do
 
   alias ExAgent.Message.Usage
   alias ExAgent.Server.Snapshot
-  alias ExAgent.{Continuation, RuntimeIdentity, Store}
+
+  alias ExAgent.{
+    CheckpointError,
+    Continuation,
+    Event,
+    RunError,
+    Runtime,
+    RuntimeIdentity,
+    Server,
+    Store
+  }
+
+  alias ExAgent.Models.Test, as: TestModel
 
   @repo ExAgent.TestRepo
   @store {ExAgent.Store.Postgres, @repo}
 
   defmodule ScanRepo do
+    def query("SELECT EXISTS (" <> _ = sql, params, opts) do
+      send(self(), :schema_query)
+      ExAgent.TestRepo.query(sql, params, opts)
+    end
+
     def query(sql, params, opts) do
       send(self(), :scan_query)
 
@@ -26,6 +43,87 @@ defmodule ExAgent.Store.PostgresTest do
         {:ok, result}
       end
     end
+  end
+
+  test "Server reports missing SQL 4 and confirms only the saved command after migration" do
+    table = "pg_server_headers_#{System.unique_integer([:positive])}"
+    config = {@repo, table: table}
+    store = {Store.Postgres, config}
+    id = "sql4-server"
+    namespace = "sql4"
+    scoped = Store.scoped(store, namespace)
+
+    for version <- [1, 2],
+        sql <- Store.Postgres.migration_sql(:up, version: version, table: table),
+        do: @repo.query!(sql)
+
+    on_exit(fn -> @repo.query!("DROP TABLE #{table}") end)
+
+    observer = self()
+
+    model = %TestModel{
+      script: [
+        fn _, _ ->
+          send(observer, :model_called)
+          "answer"
+        end
+      ]
+    }
+
+    server =
+      start_supervised!(
+        {Server,
+         agent: ExAgent.new(model: model),
+         agent_id: id,
+         namespace: namespace,
+         store: store,
+         event_buffer: [max_events: 32, max_bytes: 131_072],
+         continuation: %{
+           durability: :durable,
+           expires_at: nil,
+           lease_ms: 60_000,
+           definition: %{"id" => "agent", "version" => "1"},
+           policy: %{"id" => "policy", "version" => "1"},
+           model_ref: %{"id" => "test", "version" => "1"},
+           model_codec: %{
+             dump: fn model -> {:ok, %{"index" => model.index}} end,
+             load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
+           }
+         }}
+      )
+
+    reason = {:store_migration_required, 4}
+    diagnostic = %{type: "store_migration_required", version: 4}
+
+    assert {:error, %RunError{reason: {:continuation_checkpoint_failed, ^reason}} = error} =
+             Server.chat(server, "hello")
+
+    assert Exception.message(error) =~ "Apply PostgreSQL Store migration 4"
+    assert {:error, :not_found} = Continuation.get(scoped, id)
+    assert {:error, %CheckpointError{reason: ^reason, revision: 1}} = Server.checkpoint(server)
+
+    assert {:ok,
+            %{
+              status: :blocked,
+              persistence: %{status: :unconfirmed, error: %{diagnostic: ^diagnostic}}
+            }} =
+             Server.health(server)
+
+    assert {:ok, %{persistence: %{error: %{reason: :redacted, diagnostic: ^diagnostic}}}} =
+             Runtime.info(server)
+
+    assert {:ok, %{items: events}} = Server.events_since(server, nil)
+
+    assert %Event{type: :run_failed, payload: %{diagnostic: ^diagnostic}} =
+             failure = List.last(events)
+
+    assert %{payload: %{diagnostic: ^diagnostic}} = Event.strip_content(failure)
+    refute_received :model_called
+
+    assert :ok = Store.Postgres.migrate(@repo, table)
+    assert :ok = Server.checkpoint(server)
+    assert {:ok, %{revision: 1}} = Continuation.get(scoped, id)
+    refute_received :model_called
   end
 
   test "an unscoped snapshot list fetches only unreserved agent rows" do
@@ -131,6 +229,9 @@ defmodule ExAgent.Store.PostgresTest do
                  "CREATE TEMP TABLE #{table} (LIKE exagent_snapshots INCLUDING ALL) ON COMMIT DROP"
                )
 
+               for sql <- Store.Postgres.migration_sql(:up, version: 4, table: table),
+                   do: @repo.query!(sql)
+
                payload = String.duplicate("x", 131_072)
 
                for n <- 1..8 do
@@ -173,6 +274,7 @@ defmodule ExAgent.Store.PostgresTest do
                         Continuation.list_runs(reader, limit: 1)
 
                assert is_binary(cursor) and cursor != first_key
+               assert_received :schema_query
                assert_received :scan_query
                assert_received {:scan_row, ^first_key, first_bytes}
                assert_received {:scan_row, ^second_key, second_bytes}
@@ -182,11 +284,13 @@ defmodule ExAgent.Store.PostgresTest do
                wrong_store = Store.scoped({Store.Postgres, {ScanRepo, table: table}}, other)
                assert {:error, :invalid_scan} = Continuation.list_runs(wrong_store, after: cursor)
                assert {:error, :invalid_scan} = Continuation.list_runs(reader, after: first_key)
+               refute_received :schema_query
                refute_received :scan_query
 
                assert {:ok, %{items: [%{id: ^second}], cursor: nil}} =
                         Continuation.list_runs(reader, limit: 1, after: cursor)
 
+               assert_received :schema_query
                assert_received :scan_query
                assert_received {:scan_row, ^second_key, _}
                refute_received {:scan_row, _, _}

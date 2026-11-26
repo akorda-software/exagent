@@ -20,8 +20,8 @@ defmodule Mix.Tasks.Exagent.Doctor do
   stored bodies. A successful check covers that descriptor on the connected
   Repo. Verify that every Server, Session and durable Jobs worker with access
   to a table that holds segmented bodies enables `segments: true`.
-  After migration or import, `--check-run-headers` also reads the
-  continuation journals across namespaces in the configured table.
+  For C7, `--check-run-headers` verifies the PostgreSQL migration 4 column and
+  index, then compares stored headers with their journals across namespaces.
   This check is read-only and its cost depends on the journal sizes.
   See the troubleshooting guide.
 

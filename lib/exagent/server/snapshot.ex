@@ -7,6 +7,8 @@ defmodule ExAgent.Server.Snapshot do
   value leaves the policy unknown. A guarded snapshot can include
   `accepted_rows`, ordered pairs of zero-based message positions and accepted
   display text. A missing field has no evidence of acceptance.
+  Custom Stores use `serialize/1`, `deserialize/1` and `validate/2` for
+  the snapshots supplied by the Server.
   The app supplies the live template. The checkpoint can contain application
   data in its messages, accepted rows, metadata and provider data.
   """
@@ -72,11 +74,16 @@ defmodule ExAgent.Server.Snapshot do
       raise ArgumentError, "expected portable Server.Snapshot fields and valid message history"
   end
 
+  @doc "Encode a Server snapshot as portable JSON for a Store."
+  @spec serialize(t()) :: binary()
   def serialize(%__MODULE__{} = snapshot), do: Jason.encode!(snapshot)
 
+  @doc "Decode stored JSON as a validated Server snapshot."
+  @spec deserialize(binary()) :: {:ok, t()} | {:error, term()}
   def deserialize(binary), do: SnapshotData.decode(binary, &from_map/1)
 
-  @doc "Validate snapshots returned by any Store, including custom implementations."
+  @doc "Validate a snapshot and check its agent ID against the storage key."
+  @spec validate(t(), String.t()) :: {:ok, t()} | {:error, term()}
   def validate(%__MODULE__{} = snapshot, expected_id) do
     with {:ok, snapshot} <- deserialize(serialize(snapshot)),
          true <- snapshot.agent_id == expected_id do

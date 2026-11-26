@@ -229,10 +229,13 @@ defmodule ExAgent.Event.Export do
   defp outcome(_), do: nil
 
   defp diagnostic(map) do
-    if token?(get(map, :type), 255) do
-      project(map, [:type, :provider, :status], fn
+    type = get(map, :type)
+
+    if token?(type, 255) do
+      project(map, [:type, :provider, :status, :version], fn
         :provider, value -> if token?(value, 64), do: value
         :status, value -> if value in 100..599, do: value
+        :version, value -> if type == "store_migration_required" and value === 4, do: value
         :type, value -> value
       end)
     else

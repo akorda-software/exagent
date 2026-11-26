@@ -17,6 +17,9 @@ defmodule ExAgent.RunError do
   A PostgreSQL Store error `{:store_option_required, :segments, true}` means
   the operation reached a segmented record with an inline descriptor. Set
   `segments: true` on that Store after applying migration 3.
+  `{:store_migration_required, 4}` means the SQL 4 header column or index
+  is missing. Apply Store migration 4, then rebuild existing run headers.
+  A run can wrap this cause in `{:continuation_checkpoint_failed, cause}`.
   An operator run page can report `:run_header_missing` for a journal that
   needs the Store's header rebuild.
 

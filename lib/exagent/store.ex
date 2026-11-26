@@ -2,22 +2,20 @@ defmodule ExAgent.Store do
   @moduledoc """
   Behaviour for persisting agent/session snapshots and optional atomic records.
 
-   ExAgent never owns a database: the store is a pluggable behaviour. The optional
-  `ExAgent.Store.ETS` keeps snapshots in an in-process ETS table (dev/test); a
-  `ExAgent.Store.Postgres` uses the application's Repo. Its continuation SQL
-  protocol requires an application-owned Repo, migrations and durable database lifecycle.
+  ExAgent delegates persistence to the configured Store. `ExAgent.Store.ETS`
+  keeps snapshots in ETS for development and tests. `ExAgent.Store.Postgres`
+  uses the application's Repo and requires Store SQL migration 4 for
+  continuation writes and run pages.
 
   Atomic continuation operations are optional and data-only. They require a
   trusted `scoped/2` descriptor and explicit durability admission. Legacy
   snapshot operations reject a continuation envelope; legacy lists omit it,
   preventing an unintegrated runtime from executing its embedded snapshot.
 
-  Only the bundled `ExAgent.Store.ETS` and `ExAgent.Store.Postgres` implement
-  the atomic callbacks (`capabilities/1`, `load_record/2`, `transition/4` and
-  `scan_records/3`). Their record reducer, receipts and compare-and-set rules
-  are internal and may change between releases, so a custom Store should
-  implement the snapshot callbacks only; without `capabilities/1` it reports
-  `continuation: :none` and continuations refuse it.
+  Use the bundled ETS or PostgreSQL Store for atomic continuations. Their
+  journal schema, reducer and receipts are internal. For operator reads, use
+  `ExAgent.Continuation.get/3` with `diagnostics: true` to include the journal
+  body or `ExAgent.Server.continuation/2` for a live Server.
 
   ## The contract (what a store must do)
 
@@ -30,10 +28,14 @@ defmodule ExAgent.Store do
 
   ## Portability rule
 
-  Implementations MUST round-trip snapshots through a portable encoding (JSON
-  for the ETS impl), never `term_to_binary` of arbitrary terms. This guarantees
-  the same data can land in Postgres later without redesign, and refuses to
-   persist non-serializable state (pids, closures). JSON does not redact secrets.
+  Implement the snapshot callbacks for a custom Store. Configure it as
+  `{MyStore, config}`. Keep the supplied ID verbatim as the storage key, including
+  its namespace encoding. Round-trip snapshots through the public JSON codecs
+  `ExAgent.Server.Snapshot.serialize/1` and `ExAgent.Server.Snapshot.deserialize/1`,
+  or `ExAgent.Session.Snapshot.serialize/1` and `ExAgent.Session.Snapshot.deserialize/1`.
+  Use the matching `ExAgent.Server.Snapshot.validate/2` or
+  `ExAgent.Session.Snapshot.validate/2` to check a decoded snapshot against its
+  storage key. JSON preserves application strings, including secrets.
 
    The bundled ETS and Postgres adapters validate the serialized candidate
    with their snapshot reader before replacing the stored revision.
@@ -125,12 +127,14 @@ defmodule ExAgent.Store do
     scan_records: 3
   ]
 
+  @typedoc false
   @type record_key :: {String.t(), :agent, String.t()}
   @callback capabilities(term()) :: %{
               optional(:snapshot_cas) => boolean(),
               continuation: :atomic | :none,
               durability: :ephemeral | :durable
             }
+  @doc false
   @callback load_record(term(), record_key()) :: {:ok, map()} | {:error, term()}
 
   # Apply against the Store clock. Commit journal changes atomically with the
@@ -139,16 +143,10 @@ defmodule ExAgent.Store do
   @callback turn_admission(term(), {String.t(), String.t()}, {integer(), binary()}, term()) ::
               {:ok, {:new | :existing, map()}} | {:error, term()}
 
-  @doc """
-  Apply an atomic continuation command. A fresh commit with a receipt returns
-  the record from the same transaction. Both revisions are one greater than
-  the expected revision, or 1 when creating a record from `:absent`.
-  On replay, return the original receipt and the current record, which can
-  have a later revision.
-
-  For `"delete"`, return `{:ok, %{record: nil, receipt: nil, replayed: false}}`
-  only when the transaction deletes the row at the expected revision.
-  """
+  # Confirm both the record and the receipt in one transaction. Each advances
+  # the expected revision by one. Replay returns the original receipt and the
+  # current record. Delete acknowledges only the removal of the expected row.
+  @doc false
   @callback transition(term(), record_key(), :absent | pos_integer(), map()) ::
               {:ok, map()} | {:error, term()}
 
@@ -184,7 +182,7 @@ defmodule ExAgent.Store do
 
   def capabilities(_), do: %{continuation: :none, durability: :unknown}
 
-  @doc "Admit a continuation before effects; callers must explicitly choose durability."
+  @doc false
   def require_continuation(%Scope{} = store, durability)
       when durability in [:ephemeral, :durable] do
     case capabilities(store) do
@@ -195,7 +193,7 @@ defmodule ExAgent.Store do
 
   def require_continuation(_, _), do: {:error, :unsupported_store_capability}
 
-  @doc "Read the current record using the trusted Store.Scope namespace."
+  @doc false
   def load_record(scope, kind, id) do
     with {:ok, {mod, config, key}} <- record_target(scope, kind, id),
          {:ok, record} <- protect(fn -> mod.load_record(config, key) end, :load),
@@ -204,12 +202,7 @@ defmodule ExAgent.Store do
     end
   end
 
-  @doc """
-  Apply a closed data command atomically. A replayed receipt is not a new effect permit.
-  A successful delete returns `%{record: nil, receipt: nil, replayed: false}`
-  inside the `:ok` tuple. An inconsistent delete acknowledgment returns
-  `{:error, :invalid_store_return}`.
-  """
+  @doc false
   def transition(scope, kind, id, expected, command) do
     with {:ok, {mod, config, key}} <- record_target(scope, kind, id),
          true <- expected == :absent or Record.positive?(expected),

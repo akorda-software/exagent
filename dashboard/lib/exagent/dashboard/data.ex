@@ -371,7 +371,7 @@ defmodule ExAgent.Dashboard.Data do
          "last #{show(info.history.last_role)}"},
       {"Tokens", usage_line(info.usage)},
       {"Cost", cost(info.usage)},
-      {"Persistence", show(info.persistence)},
+      {"Persistence", persistence(info.persistence)},
       {"Continuation", show(info.continuation)},
       {"Idle", if(is_integer(info.idle_ms), do: "#{info.idle_ms} ms", else: "—")},
       {"Attachments", show(info.attachments)}
@@ -515,7 +515,21 @@ defmodule ExAgent.Dashboard.Data do
   defp store_error(:result_unconfirmed), do: "The Store result is unconfirmed."
   defp store_error(:unsupported_store_capability), do: "The Store does not support this listing."
   defp store_error(:invalid_scan), do: "The Store rejected the cursor. Start from the first page."
+
+  defp store_error({:store_migration_required, 4}),
+    do: "Apply PostgreSQL Store migration 4, then rebuild run headers."
+
+  defp store_error(:run_header_missing),
+    do: "Rebuild run headers with the configured Store."
+
   defp store_error(_), do: "Could not read the selected Store page."
+
+  defp persistence(
+         %{error: %{diagnostic: %{type: "store_migration_required", version: 4}}} = state
+       ),
+       do: show(state) <> " " <> store_error({:store_migration_required, 4})
+
+  defp persistence(state), do: show(state)
 
   defp run_row(run) do
     %{

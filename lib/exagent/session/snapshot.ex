@@ -3,10 +3,12 @@ defmodule ExAgent.Session.Snapshot do
   JSON checkpoint of coordination data. Version 3 adds bounded continuation
   references; unbound sessions still write v2, and valid v1/v2 data remains readable.
 
-  Decoding never loads modules or constructs structs chosen by stored bytes.
-  `restore/3` uses only the policy explicitly supplied by the host app. Custom
-  policies opt in with TurnPolicy.snapshot/1 and restore_snapshot/3. Participant
-  refs and live processes are not stored. JSON does not redact secret strings.
+  Custom Stores use `serialize/1`, `deserialize/1` and `validate/2` for the
+  snapshots supplied by the Session. Decoding is data-only. The Session
+  restores the policy explicitly supplied by the host. Custom policies opt in
+  with `c:ExAgent.Session.TurnPolicy.snapshot/1` and
+  `c:ExAgent.Session.TurnPolicy.restore_snapshot/3`. Participant refs and live
+  processes stay in the runtime. JSON preserves application strings.
   """
   alias ExAgent.{SnapshotData, Session.PolicyCodec}
 
@@ -30,6 +32,7 @@ defmodule ExAgent.Session.Snapshot do
   @type t :: %__MODULE__{}
   @statuses [:created, :running, :paused, :closed, :done]
 
+  @doc false
   def new(state) do
     unless Enum.all?(state.participants, fn {id, _} -> SnapshotData.id?(id) end) do
       raise ArgumentError, "persisted participant ids must be strings or integers"
@@ -63,11 +66,17 @@ defmodule ExAgent.Session.Snapshot do
     end
   end
 
+  @doc "Encode a Session snapshot as portable JSON for a Store."
+  @spec serialize(t()) :: binary()
   def serialize(%__MODULE__{} = snapshot),
     do: snapshot |> Map.from_struct() |> Jason.encode!()
 
+  @doc "Decode stored JSON as a validated Session snapshot."
+  @spec deserialize(binary()) :: {:ok, t()} | {:error, term()}
   def deserialize(binary), do: SnapshotData.decode(binary, &from_map/1)
 
+  @doc "Validate a snapshot and check its session ID against the storage key."
+  @spec validate(t(), String.t()) :: {:ok, t()} | {:error, term()}
   def validate(%__MODULE__{} = snapshot, expected_id) do
     with {:ok, snapshot} <- deserialize(serialize(snapshot)),
          true <- snapshot.session_id == expected_id do
@@ -82,6 +91,7 @@ defmodule ExAgent.Session.Snapshot do
 
   def validate(_, _), do: {:error, :invalid_snapshot}
 
+  @doc false
   def restore(snapshot, trusted_mod, context) do
     with :ok <- validate_policy(snapshot, trusted_mod),
          do:

@@ -47,12 +47,35 @@ defmodule ExAgent.ContinuationPostgresContractTest do
   defp step(fragment, rows),
     do: {fn sql, _ -> String.contains?(sql, fragment) end, {:ok, %{rows: rows}}}
 
+  defp schema_step(rows) do
+    {fn sql, [~s("r4_fixture"), index] ->
+       sql =~ "pg_catalog.pg_attribute" and sql =~ "pg_catalog.pg_index" and
+         String.starts_with?(index, "exagent_run_headers_v4_")
+     end, {:ok, %{rows: rows}}}
+  end
+
   defp transaction_prefix(rows, now),
     do: [
       step("SET LOCAL statement_timeout", []),
       step("FOR UPDATE", rows),
-      step("clock_timestamp()) * 1000", [[now]])
+      schema_step([[now, true]])
     ]
+
+  test "missing SQL 4 stops both interfaces before an update or a page read" do
+    Repo.script([step("SET LOCAL", []), step("FOR UPDATE", []), schema_step([[1_000, false]])])
+
+    assert {:error, {:store_migration_required, 4}} =
+             Store.transition(store(), :agent, "conversation", :absent, create())
+
+    assert_receive {:rolled_back, {:store_migration_required, 4}}
+    refute_received :commit
+    assert Repo.remaining() == []
+
+    Repo.script([schema_step([[false]])])
+    assert {:error, {:store_migration_required, 4}} = Continuation.list_runs(store())
+    assert Repo.remaining() == []
+    refute_received {:sql, "SELECT key, continuation_header" <> _, _}
+  end
 
   test "unscoped listing sends the physical reserved prefix as a query parameter" do
     prefix = "agent:" <> RuntimeIdentity.reserved_prefix()
@@ -272,6 +295,7 @@ defmodule ExAgent.ContinuationPostgresContractTest do
     order = ~s|ORDER BY key COLLATE "C" LIMIT $3|
 
     Repo.script([
+      schema_step([[true]]),
       {fn sql, [^prefix, ^range_end, 3] ->
          sql =~ order and sql =~ ~s|key COLLATE "C" >= $1 AND key COLLATE "C" < $2| and
            String.starts_with?(sql, "SELECT key, continuation_header, snapshot_revision <>")
@@ -280,15 +304,15 @@ defmodule ExAgent.ContinuationPostgresContractTest do
 
     assert {:error, :synthetic_db_failure} = Continuation.list_runs(store(), limit: 2)
     header = RunHeader.encode(ready(), false)
-    Repo.script([step(order, [[physical(), header, nil]])])
+    Repo.script([schema_step([[true]]), step(order, [[physical(), header, nil]])])
 
     assert {:ok, %{items: [%{id: "conversation", status: :ready}], cursor: nil}} =
              Continuation.list_runs(store(), limit: 2)
 
-    Repo.script([step(order, [[physical(), "{}", nil]])])
+    Repo.script([schema_step([[true]]), step(order, [[physical(), "{}", nil]])])
     assert {:error, :invalid_record} = Continuation.list_runs(store(), limit: 2)
 
-    Repo.script([step(order, [[physical(), nil, nil]])])
+    Repo.script([schema_step([[true]]), step(order, [[physical(), nil, nil]])])
     assert {:error, :run_header_missing} = Continuation.list_runs(store(), limit: 2)
     assert Repo.remaining() == []
   end
@@ -299,7 +323,9 @@ defmodule ExAgent.ContinuationPostgresContractTest do
     order = ~s|ORDER BY key COLLATE "C" LIMIT $3|
 
     Repo.script([
+      schema_step([[true]]),
       step(order, [[long_key, nil, true], [physical(), nil, true]]),
+      schema_step([[true]]),
       {fn sql, [^long_key, _, 2] -> sql =~ ~s|key COLLATE "C" > $1| end, {:ok, %{rows: []}}}
     ])
 
@@ -317,6 +343,7 @@ defmodule ExAgent.ContinuationPostgresContractTest do
     config = {Repo, table: "r4_fixture"}
 
     Repo.script([
+      schema_step([[true]]),
       step("SELECT key FROM", [[physical()]]),
       step("SET LOCAL", []),
       step("FOR UPDATE", [])

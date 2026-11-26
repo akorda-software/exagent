@@ -370,7 +370,8 @@ deployed descriptor of every replica. In a disposable scope, have each
 writer call `Store.save_agent_snapshot/2` with a probe of at least 8 KiB of
 payload. Check that its root has nonempty `segment_refs`. Read the probe through each replica using
 `Store.load_agent_snapshot/2` and compare its contents. For a C7 table, use
-a test continuation and `Store.load_record/3`. Doctor checks the schema.
+a test continuation and read it with `ExAgent.Continuation.get/3`. Pass
+`diagnostics: true` to compare the stored journal. Doctor checks the schema.
 The round trip checks that readers and writers use the same layout.
 
 An inline descriptor that encounters a segmented body returns
@@ -421,19 +422,44 @@ full read of the eligible C7 journals for each pass.
 
 To verify with Doctor, configure the running host with the same descriptor
 and run `Mix.Tasks.Exagent.Doctor.run(["--json", "--check-run-headers"])`.
-It checks the configured schema and compares the current headers with
-their validated journals across the table in a read-only pass. Run it before
-resuming the writers for a complete migration check. A missing header
-returns `{:error, :run_header_missing}` from the run page until it is
-rebuilt. Missing SQL columns return the Repo's error. Rolling back
-version 4 drops the derived column and index. Apply version 4 again and
-rebuild before resuming writers that maintain the projection.
+It checks the migration 4 column and index, then compares the headers with
+their validated journals across the table. Run it before resuming the writers
+for a complete migration check.
+
+- A missing column or missing or invalid index returns
+  `{:error, {:store_migration_required, 4}}` from C7 writes, run pages and header
+  maintenance. Doctor reports `details.reason: "store_migration_required"`
+  with `details.version: 4`. Apply version 4 to the configured table. Repair
+  an existing invalid index before rerunning the check. If Server has a
+  pending checkpoint, rebuild existing headers and retry `Server.checkpoint/2`.
+- A journal without its header returns `{:error, :run_header_missing}` from
+  the run page. `ExAgent.Store.Postgres.verify_run_headers/1` returns
+  `{:error, {:run_header_missing, %{namespace: namespace, id: id}}}` for
+  the first such journal. Doctor reports `details.reason: "run_header_missing"`
+  with the same namespace and logical ID. Each ID is bounded by the 512-byte
+  C7 limit. Run the backfill to rebuild the header.
+
+Rolling back version 4 drops the derived column and index. Apply version 4
+again and rebuild before resuming writers that maintain the projection.
 
 ETS commits the header in the owned table. Run pages read it directly.
 They skip keys deleted during the read. If you import older ETS rows,
 run `ExAgent.Store.ETS.rebuild_run_headers(table)` on the owner and use
-`verify_run_headers/1` or Doctor to check them. Point reads and recovery
-continue to use the journal formats from 2.x and earlier 3.0 candidates.
+`verify_run_headers/1` or Doctor to check them. The ETS verifier uses the same
+identity-bearing error for a journal without its header. Point reads and
+recovery continue to use the journal formats from 2.x and earlier 3.0 candidates.
+
+### Use the public Store APIs
+
+Custom adapters implement the snapshot callbacks of `ExAgent.Store`. Round-trip
+the supplied snapshots through `ExAgent.Server.Snapshot.serialize/1` and
+`ExAgent.Server.Snapshot.deserialize/1`, or the equivalent
+`ExAgent.Session.Snapshot.serialize/1` and `ExAgent.Session.Snapshot.deserialize/1`.
+Use the runtime to create and restore Session snapshots. For C7 operations, use
+`ExAgent.Continuation` with a bundled Store. Replace calls to the internal
+Store record loader with `ExAgent.Continuation.get/3` and `diagnostics: true`,
+or use `ExAgent.Server.continuation/2` with that option for a live Server.
+[Custom Store guide](durability-and-approvals.md#implement-a-custom-snapshot-store)
 
 ### Runtime reads
 

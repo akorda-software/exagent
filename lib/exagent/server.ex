@@ -48,6 +48,10 @@ defmodule ExAgent.Server do
   revision: non_neg_integer() | nil, error: map() | nil}`. `revision` belongs to
   the state held in memory; while `status` is `:unconfirmed`, the Store may hold
   an earlier one and `error` describes the failed save.
+  A C7 SQL 4 error appears as `{:store_migration_required, 4}` in
+  `ExAgent.CheckpointError` and as a bounded `"store_migration_required"`
+  diagnostic with `version: 4` in health and terminal events. Apply the
+  migration, rebuild existing run headers, then retry `checkpoint/2`.
 
   ## Calls without a reply
 

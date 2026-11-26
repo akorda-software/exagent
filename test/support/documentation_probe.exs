@@ -164,6 +164,35 @@ defmodule DocumentationProbe do
     end
   end
 
+  test "custom Stores see snapshot codecs and C7 operators see the diagnostic read" do
+    for {module, internal, public} <- [
+          {ExAgent.Store,
+           [
+             {:function, :load_record, 3},
+             {:function, :transition, 5},
+             {:callback, :load_record, 2},
+             {:callback, :transition, 4}
+           ], [{:callback, :save_agent_snapshot, 2}, {:callback, :load_session_snapshot, 2}]},
+          {ExAgent.Session.Snapshot, [{:function, :new, 1}, {:function, :restore, 3}],
+           for(name <- [:serialize, :deserialize], do: {:function, name, 1})},
+          {ExAgent.Server.Snapshot, [{:function, :from_map, 1}],
+           for(name <- [:serialize, :deserialize], do: {:function, name, 1})},
+          {ExAgent.Continuation, [], [{:function, :get, 3}]},
+          {ExAgent.Server, [], [{:function, :ack_events, 4}]}
+        ] do
+      assert {:docs_v1, _, :elixir, _, %{"en" => moduledoc}, _, entries} = Code.fetch_docs(module)
+      docs = Map.new(entries, fn {key, _, _, doc, _} -> {key, doc} end)
+
+      for key <- internal, do: assert(docs[key] == :hidden, "#{inspect(module)} #{inspect(key)}")
+      for key <- public, do: assert(is_map(docs[key]), "#{inspect(module)} #{inspect(key)}")
+      if module == ExAgent.Store, do: assert(moduledoc =~ "ExAgent.Continuation.get/3")
+    end
+
+    rules = File.read!(Path.join(@root, "usage-rules.md"))
+    assert rules =~ "Server.ack_events/4"
+    assert rules =~ "migration 4"
+  end
+
   test "welcome and getting-started preserve results and stateful model progress" do
     {"a test response", _, diagnostics} =
       evaluate(block("docs/home.md", "## A small, working beginning"))

@@ -184,6 +184,32 @@ defmodule ExAgent.DoctorTest do
   end
 
   @tag :postgres
+  test "Doctor distinguishes missing SQL 4 from an empty run inventory" do
+    table = "doctor_sql4_#{System.unique_integer([:positive])}"
+    config = {TestRepo, table: table}
+    opts = [store: {Store.Postgres, config}, check_run_headers: true]
+    [drop_index, drop_column] = Store.Postgres.migration_sql(:down, version: 4, table: table)
+    :ok = Store.Postgres.migrate(TestRepo, table)
+    on_exit(fn -> TestRepo.query!("DROP TABLE #{table}") end)
+
+    assert check(Doctor.report(:exagent, opts), "store.run_headers").status == :ok
+
+    for statement <- [drop_index, drop_column] do
+      TestRepo.query!(statement)
+      report = Doctor.report(:exagent, opts)
+      assert check(report, "store.postgres").status == :ok
+
+      assert %{
+               status: :missing,
+               action: action,
+               details: %{reason: :store_migration_required, version: 4}
+             } = check(report, "store.run_headers")
+
+      assert action =~ "Apply PostgreSQL Store migration 4"
+    end
+  end
+
+  @tag :postgres
   test "Doctor explicitly verifies run headers without repairing a missing projection" do
     table = "doctor_run_headers_#{System.unique_integer([:positive])}"
     config = {TestRepo, table: table}
@@ -207,8 +233,13 @@ defmodule ExAgent.DoctorTest do
     assert check(normal, "store.postgres").status == :ok
 
     before = Doctor.report(:exagent, opts)
-    assert %{status: :missing, action: hint} = check(before, "store.run_headers")
-    assert hint =~ "migration 4"
+    {namespace, :agent, id} = Fixture.key()
+    details = %{reason: :run_header_missing, namespace: namespace, id: id}
+
+    assert %{status: :missing, action: hint, details: ^details} =
+             check(before, "store.run_headers")
+
+    assert hint =~ "Store.Postgres.rebuild_run_headers/1"
     assert [[nil]] = TestRepo.query!("SELECT continuation_header FROM #{table}").rows
 
     assert :ok = Store.Postgres.rebuild_run_headers(config)

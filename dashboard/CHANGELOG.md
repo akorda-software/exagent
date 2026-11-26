@@ -10,6 +10,8 @@ First version, for `exagent ~> 3.0` and `phoenix_live_dashboard ~> 0.9`.
   cursors. Saved conversations page IDs, revisions and update times through
   `Store.list_agent_headers/2`. The Continuations tab distinguishes executing
   effects with unconfirmed outcomes from records that require reconciliation.
+  It shows the migration or backfill action when run headers are unavailable.
+  Server details surface the missing migration from checkpoint diagnostics.
 - A process detail with its summary, its recent events read by cursor, and
   a Server's pending approvals on demand.
 - Events always use the typed, content-free Runtime projection, including

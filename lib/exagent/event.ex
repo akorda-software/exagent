@@ -599,9 +599,9 @@ defmodule ExAgent.Event do
   Structural error projection, never a dump of live runtime structs.
 
   `reason` is the UI projection: it keeps safe categories and application
-  strings. `diagnostic` is the bounded export form (`%{type: ...}`, plus
-  `provider` and `status` of a request error) that `strip_content/1` puts in
-  place of `reason`.
+  strings. `strip_content/1` replaces it with the bounded `diagnostic`.
+  This includes the error `:type`, the `:provider` and HTTP `:status` of
+  a request error, or the `:version` of a required Store migration.
   """
   def error_payload(%ExAgent.CheckpointError{} = error) do
     %{

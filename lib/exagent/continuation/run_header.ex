@@ -80,9 +80,14 @@ defmodule ExAgent.Continuation.RunHeader do
 
   def valid_summary?(_), do: false
 
-  def verify(nil, expected) when not is_nil(expected), do: {:error, :run_header_missing}
-  def verify(value, value), do: :ok
-  def verify(_, _), do: {:error, :invalid_record}
+  # Binary projections come from a validated journal. Its key already satisfies
+  # the C7 limits, unlike the physical key of a standalone snapshot.
+  def verify(nil, expected, {namespace, :agent, id}) when is_binary(expected),
+    do: {:error, {:run_header_missing, %{namespace: namespace, id: id}}}
+
+  def verify(nil, :snapshot, _), do: {:error, :run_header_missing}
+  def verify(value, value, _), do: :ok
+  def verify(_, _, _), do: {:error, :invalid_record}
 
   def open_approvals(%{"execution" => %{"state" => "pending"} = execution}),
     do:

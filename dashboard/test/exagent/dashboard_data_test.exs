@@ -1,10 +1,37 @@
 defmodule ExAgent.DashboardDataTest do
   use ExUnit.Case, async: false
 
-  alias ExAgent.{AgentSupervisor, Server}
+  alias ExAgent.{AgentSupervisor, Server, Store}
   alias ExAgent.Dashboard.Data
   alias ExAgent.Message.{Part, Response}
   alias ExAgent.Models.Test
+
+  defmodule HeaderErrors do
+    def capabilities(_), do: %{continuation: :atomic, durability: :ephemeral}
+    def load_record(_, _), do: {:error, :not_found}
+    def transition(reason, _, _, _), do: {:error, reason}
+    def scan_records(reason, _, %{projection: :headers}), do: {:error, reason}
+  end
+
+  test "continuation inventory directs operators to the schema migration or the row rebuild" do
+    for {reason, action} <- [
+          {{:store_migration_required, 4}, "Apply PostgreSQL Store migration 4"},
+          {:run_header_missing, "Rebuild run headers"}
+        ] do
+      config = %{
+        scope: {__MODULE__, :header_scope, [reason]},
+        namespaces: {__MODULE__, :namespaces, []},
+        limit: 1
+      }
+
+      assert %{rows: [], next: nil, error: error} =
+               Data.inventory(:continuations, config, "dash", nil, nil, Data.deadline())
+
+      assert error =~ action
+    end
+  end
+
+  def header_scope(namespace, reason), do: Store.scoped({HeaderErrors, reason}, namespace)
 
   test "an owner detail reads at most eight event pages and retains only the latest 50" do
     chunks = List.duplicate({:text_delta, "x"}, 2_090)

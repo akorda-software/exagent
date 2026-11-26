@@ -322,6 +322,9 @@ defmodule ExAgent.Store.ETS do
   @doc """
   Verify continuation run headers against the journals without writing.
   Inspect one scoped agent row at a time and stop at the first failure.
+  A journal without a header returns
+  `{:error, {:run_header_missing, %{namespace: namespace, id: id}}}`.
+  The identity comes from the validated journal key.
   """
   @spec verify_run_headers(atom() | :ets.tid()) :: :ok | {:error, term()}
   def verify_run_headers(table), do: maintain_run_headers(table, :verify)
@@ -407,7 +410,7 @@ defmodule ExAgent.Store.ETS do
                   true = write(table, physical, bytes, expected)
                   :ok
                 else
-                  RunHeader.verify(stored, expected)
+                  RunHeader.verify(stored, expected, key)
                 end
               end
 
