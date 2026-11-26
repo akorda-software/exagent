@@ -1532,7 +1532,8 @@ del run (`Jobs`) y medir la calidad de un agente sobre casos repetibles (`Eval`)
 - `ExAgent.Coordination.Composition`: secuencia durable fail-fast (`new/1`, `binding/1`, `validate_binding/2`, `run/3`, `resume/3`).
 - `ExAgent.Coordination.Flow`: router (`kind: :router`) o paralelo plano (`kind: :parallel`) durable (`new/1`, `binding/1`, `run/3`, `resume/3`).
 - `Coordination.WorkflowBinding` (interno) valida las identidades persistidas que leen `Continuation.Frame` y `Continuation.StructuralSnapshot`; el host aporta la definición ejecutable.
-- `ExAgent.Jobs` (+ `Jobs.Job`): almacén GenServer volátil con su propio `Task.Supervisor`.
+- `ExAgent.Jobs`: almacén GenServer volátil con su propio `Task.Supervisor`.
+  `Jobs.Durable` usa Oban y PostgreSQL. Ambos exponen la vista `Jobs.Job`.
 - `ExAgent.Eval` con `Eval.Case`, `Eval.Evaluator`, `Eval.Result` y `Eval.Report`.
 - Internos relacionados: `Continuation.Delegation` (descriptor durable y catálogo), `Continuation.Writer/CompositionRestore/Worker`, `ExAgent.Judge` (veredicto del revisor), `Message.Transcript`.
 
@@ -1627,11 +1628,10 @@ transacción en el Repo PostgreSQL. La ejecución tiene ID, caducidad y presupue
 propios. Cada entrega lee el recibo y C7. Solo una reserva SQL puede iniciar
 un registro ausente; la creación exige también la valla `:absent`. La salida
 acotada se confirma con el terminal C7. El envío al Server tiene su propia
-
-reserva, porque un acuse perdido puede ocultar un turno ya admitido. `Durable.status/2` y
-`Durable.wait/3` consultan el estado confirmado. La espera incluye la cola del pool y las consultas del recibo y C7 en un solo plazo en milisegundos.
-
 reserva, porque un acuse perdido puede ocultar un turno ya admitido.
+`Durable.status/2` y `Durable.wait/3` leen el trabajo confirmado sin tocar su
+aviso. La espera incluye la cola del pool y las consultas del recibo y C7 en
+un solo plazo en milisegundos.
 El worker se ejecuta fuera de transacciones externas. Cada alta nueva y cada
 reactivación inserta una entrega en el Repo y prefijo del handle con la unicidad
 Oban desactivada. El menor plazo de C7 y del ID gobierna la espera. La poda
@@ -1639,10 +1639,10 @@ borra el contenido y conserva la clave retirada para impedir su reutilización.
 La tabla C7 de Jobs es `exagent_snapshots` en el esquema por defecto del Repo.
 Si PostgreSQL confirma que falta, la lectura y el worker devuelven
 `:missing_exagent_snapshots_table`. El host puede migrar y despertar el mismo
-ID. El lookup de destino es puro. Un dueño desalojado deja el aviso pendiente.
+ID. El lookup de destino es puro. Devolver `nil` u omitir el callback
+selecciona entrega solo por consulta. Un dueño desalojado deja el aviso pendiente.
 El host decide cuándo restaurar el dueño existente y despertar la entrega.
-Oban mide cada intento. `Durable.status/2` confirma el estado del trabajo y
-el de su aviso por separado.
+Oban mide cada intento.
 
 *Jobs.* `start_link(name:, max_running: 8, max_finished: 256, max_result_bytes: 65_536 (≥256), timeout: 900_000)`.
 El host supervisa un proceso por ámbito y fija sus tools de envío y consulta a ese proceso.
@@ -1657,10 +1657,21 @@ desconocida recibe `{:error, :unsupported_request}`. Tools: `background(tool, jo
 que añade `job_status`, `wait_job` y `cancel_job`. Las tools de envío devuelven
 `"running" | "not_started" | "unknown"` (los dos extremos con `job_id`). `notify_server(server, job)`
 devuelve `:ok`, `{:error, :job_running}`, un error de admisión del Server o
-`{:error, :unavailable | {:delivery_unconfirmed, job_id}}`. `notification/1` produce el texto del aviso. Los estados de
-`Job` son `:running | :succeeded | :failed | :timeout | :cancelled`. Telemetría:
-`[:exagent, :job, :start]` (`system_time`) y `[:exagent, :job, :stop]` (`duration`, `status`),
-con `job_id` y `name` en los metadatos.
+`{:error, :unavailable | {:delivery_unconfirmed, job_id}}`. El envío durable
+usa `Durable.wake/2`. `notification/1` produce el texto para un job volátil.
+`wait/3` y `wait_job` observan el resultado y la configuración `:notify`
+gobierna su aviso. Usar `notify: nil` u omitir el callback elige recibir el
+resultado solo por consulta.
+
+Las consultas de los dos backends devuelven `%Jobs.Job{}` con ID, nombre,
+estado, resultado acotado y diagnóstico si lo hay. `:backend` identifica
+la procedencia. Los Jobs volátiles tienen marca de inicio y, al terminar,
+marca de fin. Los durables tienen estados de operación adicionales y el recibo en
+`:notification`. Las extensiones del otro backend quedan en `nil`.
+
+Los Jobs volátiles emiten `[:exagent, :job, :start]` (`system_time`) y
+`[:exagent, :job, :stop]` (`duration`, `status`). Los metadatos incluyen
+`job_id` y `name`.
 
 *Eval.* `run(target, cases, evaluators:, concurrency: 4, timeout: 120_000, evaluator_timeout: 120_000, repeat: 1, run_opts:)`
 devuelve un `Report`; una configuración inválida, incluidos nombres de evaluador repetidos, lanza `ArgumentError` antes de ejecutar nada.
@@ -1751,7 +1762,7 @@ Una nueva oferta conserva esa reserva y evita repetir el envío.
 - El callback de aviso captura una copia del contexto con `messages: []` antes de guardarse. Las plazas de aviso se reservan al admitir el job y están limitadas por `max_running`.
 - Un vigilante por job mata el task al vencer el plazo. El worker vuelve a comprobar el plazo después de preparar el resultado y descarta las respuestas tardías.
 - El resultado se convierte en texto acotado dentro del proceso del job. JSON inválido, claves duplicadas o un fallo del codificador producen texto `inspect` y mantienen el éxito. Los errores se limitan a 2 048 bytes y los bytes UTF-8 inválidos se sustituyen por `?`. Los binarios que son trozos de otro se copian. El nombre del job debe ser UTF-8 válido.
-- `notify_server` rechaza un snapshot `:running` y usa `job.id` como `request_id`. Una espera viva cuando termina el job suprime el aviso, y cancelar nunca avisa.
+- `notify_server` acepta terminales volátiles y usa `job.id` como `:request_id`. Cada lector recibe su resultado y el callback configurado conserva su aviso. Una cancelación efectiva omite el callback.
 - Eval separa la fase de runs y la de puntuación, cada una con su propio plazo, en tasks sin enlace bajo su propio supervisor. Motivo: un evaluador lento no descarta un run terminado y un target que cae no tumba al llamante.
 - Un run fallido no se puntúa, pero conserva el uso de su parcial. Un error de calificación puntúa 0, lleva `error: true` y falla con cualquier umbral; una abstención es `nil`. Un par anidado también es un error.
 - En workflows, `judge` y `tool_called` exigen `:step`. Su ausencia falla la calificación antes de invocar al revisor.
@@ -2026,6 +2037,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativa.** Un contador de pasos requiere más contexto para reconstruir proyecciones parciales. C7 ya conserva el ID de petición y lo vincula a los IDs de aprobación y de efecto.
 - **Impacto y migración.** Los consumidores correlacionan por el valor completo. C7 proyecta la referencia nueva a partir de intents y vínculos verificables. Sin evidencia de petición, conserva la referencia heredada `call_…`. Los IDs de proveedor y de efectos conservan su significado y sus valores.
 - **Evidencia.** Peticiones con ID repetido en eventos, telemetría, spans de salida, Eval durable y dashboard. Las fixtures 2.3.0 verifican la reconstrucción al leer y restaurar.
+
+### 2026-11-25 — Espera y aviso de Jobs (ola 14)
+
+- **Problema.** Un lector volátil activo podía suprimir el callback de otro consumidor. Las consultas durables devolvían un mapa y las volátiles devolvían un struct.
+- **Decisión.** Las dos esperas observan el Job y el host configura su aviso al elegir el callback o el destino. Las consultas devuelven `Jobs.Job` con extensiones identificadas por backend.
+- **Alternativas.** Un selector de supresión en la espera mantendría la entrega bajo control de un lector. Las interfaces separadas obligarían a los hosts a adaptar campos comunes.
+- **Impacto y migración.** Configurar `notify: nil` o un destino durable `nil` para recibir el resultado solo por consulta. Los patrones de mapa siguen leyendo los mismos campos. Cambia la vista pública durable. Se conservan la definición de `wait_job`, los registros persistidos y la reserva del aviso.
+- **Evidencia.** `jobs_test.exs` cruza esperas del host y de la tool con un aviso único. `durable_jobs_test.exs` cubre lectura de recibos y reintento de la entrega con PostgreSQL 17.4. El arnés `gen-live` cubre la actividad del aviso en el chat.
 
 ### 2026-11-25 — Descriptores de lectura PostgreSQL v3 (adopción ola 13)
 

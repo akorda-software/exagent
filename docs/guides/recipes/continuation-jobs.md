@@ -45,12 +45,12 @@ defmodule MyApp.MeasureWorker do
   def resolve(_, _), do: {:error, :not_found}
 end
 
-alias ExAgent.Jobs.Durable
+alias ExAgent.Jobs.{Durable, Job}
 jobs = Durable.new(MyApp.MeasureWorker, "tenant-42")
 id = Durable.new_id(3_600_000)
 ref = %{"id" => "measure", "version" => "1"}
 {:ok, ^id} = Durable.start(jobs, id, ref, Jason.encode!(%{text: "hello"}), request_limit: 2)
-{:ok, state} = Durable.wait(jobs, id, 10_000)
+{:ok, %Job{} = state} = Durable.wait(jobs, id, 10_000)
 # Once succeeded, Jason.decode!(state.result) is %{"status" => "succeeded", "content" => 5}.
 ```
 
@@ -91,8 +91,10 @@ local model steps. `:active_time_limit_ms` optionally adds a C7 active-time
 budget. An unconfirmed attempt can consume its whole reservation. Its budget
 stays spent after recovery. The default lease is 60 seconds.
 
-* `Durable.status/2` reads confirmed state. `Durable.wait/3` polls for up to the
-  supplied milliseconds, including connection checkout and both SQL reads.
+* `Durable.status/2` reads a `%ExAgent.Jobs.Job{}` with the notice receipt in
+  `:notification`. `Durable.wait/3` polls the same state for up to the supplied
+  milliseconds, including connection checkout and both SQL reads.
+  Neither query changes notice delivery.
   At expiry it returns the last state read within budget or `{:error, :timeout}`
   if no read completed. A zero budget skips SQL. Waits use a separate
   connection to read committed admissions. Use `status/2` for a single read.
@@ -117,7 +119,8 @@ stays spent after recovery. The default lease is 60 seconds.
   also requires inspection. Stop the original worker and verify the outcome,
   then use `retire_start/2` after its lease. This closes the original admission.
 * Implement `server/2` to return a stable Server address for the host
-  conversation, or nil to disable notification. Server admits the notice as a
+  conversation. Omit the callback or return `nil` to select query-only delivery
+  and record a `"disabled"` notice. Server admits a configured notice as a
   turn with the job ID as request ID. Its `Part.JobNotice`
   contains that ID, the terminal status and the durable definition ID as
   `tool_name`. Bind `Durable.tools(jobs)` from the same namespace to the

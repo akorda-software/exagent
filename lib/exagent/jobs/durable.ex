@@ -24,6 +24,7 @@ if Code.ensure_loaded?(Oban) do
 
     alias ExAgent.{Continuation, Jobs, Options, Store}
     alias ExAgent.Continuation.{Record, Writer}
+    alias ExAgent.Jobs.Job
     alias ExAgent.Jobs.Durable.Storage
     alias ExAgent.Message.Part.JobNotice
     import Ecto.Query, only: [from: 2]
@@ -330,17 +331,19 @@ if Code.ensure_loaded?(Oban) do
     end
 
     @doc """
-    Read the authoritative state, bounded result text and Server notice receipt.
+    Read a `Jobs.Job` snapshot with the confirmed state, bounded result text
+    and persisted Server notice receipt in `:notification`.
     Returns `{:error, :missing_exagent_snapshots_table}` when the configured Repo
     cannot find the C7 table. Install the Store.Postgres migrations on that Repo.
     """
-    @spec status(t(), String.t()) :: {:ok, map()} | {:error, term()}
+    @spec status(t(), String.t()) :: {:ok, Job.t()} | {:error, term()}
     def status(h, id) do
       with {:ok, _} <- expiry(id),
            {:ok, row} <- Storage.read(h, id),
            {:ok, status, record} <- inspect_run(h, row) do
         {:ok,
-         %{
+         %Job{
+           backend: :durable,
            id: id,
            name: row.spec["definition"]["id"],
            status: status,
@@ -377,11 +380,12 @@ if Code.ensure_loaded?(Oban) do
 
     @doc """
     Poll committed state until completion, an operator boundary or the wait deadline in milliseconds.
+    Returns the same job snapshot as `status/2`. Waiting never affects notice delivery.
     The budget covers the connection pool, receipt and continuation reads. At the deadline,
     return the last confirmed state, or `{:error, :timeout}` if no read completed in time.
     A zero budget skips SQL. Use `status/2` to perform one read.
     """
-    @spec wait(t(), String.t(), non_neg_integer()) :: {:ok, map()} | {:error, term()}
+    @spec wait(t(), String.t(), non_neg_integer()) :: {:ok, Job.t()} | {:error, term()}
     def wait(h, id, ms) do
       Options.check!(
         is_integer(ms) and ms in 0..4_294_962_295,
@@ -433,7 +437,10 @@ if Code.ensure_loaded?(Oban) do
       :exit, _ -> {:error, :unavailable}
     end
 
-    @doc "Build tenant-scoped job_status and wait_job tools. `:max_wait_seconds` caps one model wait (default 60)."
+    @doc """
+    Build tenant-scoped `job_status` and `wait_job` tools. `:max_wait_seconds`
+    caps one model wait (default 60). Both tools observe the committed state.
+    """
     @spec tools(t(), keyword()) :: [ExAgent.Tool.t()]
     def tools(h, opts \\ []),
       do: Jobs.query_tools(&report(status(h, &1)), &report(wait(h, &1, &2)), opts)

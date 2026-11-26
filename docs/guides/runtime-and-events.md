@@ -882,23 +882,28 @@ crawl_tool = Tool.new(
   call: fn ctx, args -> ctx.deps.crawl.(args) end
 )
 
-crawl = Jobs.background(crawl_tool, jobs: jobs)
+crawl = Jobs.background(crawl_tool, jobs: jobs, notify: nil)
 agent = ExAgent.new(model: model, tools: [research, crawl | Jobs.tools(jobs, max_wait_seconds: 15)])
 ```
 
 Set `takes_ctx: true` on `Tool.new/1` for a callback that takes context and
 arguments. Pass the tool to `Jobs.background/2`. `Jobs.tools/2` adds
 `job_status`, `wait_job` and `cancel_job`. The example caps each model wait at
-15 seconds. Host calls to `Jobs.wait/3` take milliseconds.
+15 seconds. Host calls to `Jobs.wait/3` and `Jobs.Durable.wait/3` take
+milliseconds. Both backends return a `%ExAgent.Jobs.Job{}` from `status/2`
+and `wait/3`. Volatile snapshots include timestamps. Durable snapshots
+include the persisted notice state in `:notification`.
 
 `Conversations.via/2` addresses the active owner. Use `Conversations.ensure/2`
 first if delivery should reactivate an evicted conversation. `Jobs.notify_server/2`
 submits a turn with the job ID as its `request_id`. The run receives a
 `%ExAgent.Message.Part.JobNotice{job_id: id, status: status, tool_name: name}`.
 The model can call `job_status` with `%{"job_id" => id}` to fetch the retained
-result or diagnostic from the scoped Jobs process. A live `wait_job` caller
-that receives the result first suppresses the notification.
-Omit `:notify` to deliver results only by querying the job.
+result or diagnostic from the scoped Jobs process. `wait_job` can also read the
+result while the configured notice starts its own turn and appears as activity
+in the chat. Choose query-only delivery with `notify: nil` or by omitting
+`:notify`. A durable worker selects query-only delivery by resolving its Server
+destination to `nil`.
 
 Keep the `:notify` callback short and handle delivery errors inside it: Jobs
 discards its return value. A job with `:notify` reserves a notification slot at

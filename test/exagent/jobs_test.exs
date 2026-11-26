@@ -504,7 +504,7 @@ defmodule ExAgent.JobsTest do
     notify = &send(owner, {:delivered, &1.id})
     assert {:error, :busy} = Jobs.start(jobs, "rejected", rejected, notify: notify)
 
-    {:ok, %{id: plain}} = Jobs.start(jobs, "plain", fn -> "plain result" end)
+    {:ok, %{id: plain}} = Jobs.start(jobs, "plain", fn -> "plain result" end, notify: nil)
     assert {:ok, %Job{status: :succeeded}} = Jobs.wait(jobs, plain, 1_000)
     assert {:error, :not_found} = Jobs.status(jobs, first)
 
@@ -1441,19 +1441,33 @@ defmodule ExAgent.JobsTest do
     end
   end
 
-  test "a result already received by a waiter is not notified again" do
+  test "host and model waits both observe completion and preserve the configured notice" do
     jobs = jobs()
     owner = self()
-    notify = &send(owner, {:notified, &1.id})
 
-    {:ok, %{id: waited}} =
-      Jobs.start(jobs, "w", fn -> Process.sleep(50) && "w" end, notify: notify)
+    work = fn ->
+      send(owner, {:job_running, self()})
+      receive do: (:finish -> "done")
+    end
 
-    {:ok, %{id: unwaited}} = Jobs.start(jobs, "u", fn -> "u" end, notify: notify)
+    assert {:ok, %Job{id: id, backend: :volatile, notification: nil}} =
+             Jobs.start(jobs, "observed", work, notify: &send(owner, {:notified, &1}))
 
-    assert {:ok, %Job{status: :succeeded}} = Jobs.wait(jobs, waited, 1_000)
-    assert_receive {:notified, ^unwaited}
-    refute_receive {:notified, ^waited}, 100
+    assert_receive {:job_running, worker}
+    [_, wait_job, _] = Jobs.tools(jobs)
+    host_waiter = Task.async(fn -> Jobs.wait(jobs, id, 5_000) end)
+    tool_waiter = Task.async(fn -> wait_job.call.(%{"job_id" => id, "seconds" => 5}) end)
+    await_value(fn -> length(Map.get(:sys.get_state(jobs).waiters, id, [])) == 2 end)
+    send(worker, :finish)
+
+    assert {:ok, %Job{status: :succeeded, result: "done"} = finished} = Task.await(host_waiter)
+
+    assert %{"job_id" => ^id, "status" => "succeeded", "result" => "done"} =
+             Task.await(tool_waiter)
+
+    assert {:ok, ^finished} = Jobs.status(jobs, id)
+    assert_receive {:notified, ^finished}, 1_000
+    refute_receive {:notified, _}, 30
   end
 
   test "local wait admission uses only the time left after queueing" do
@@ -1495,7 +1509,7 @@ defmodule ExAgent.JobsTest do
     refute_receive {:notified, ^id}, 30
   end
 
-  test "a local wait completed within its final second still suppresses notification" do
+  test "a local wait completed within its final second receives the result alongside the notice" do
     jobs = jobs()
     owner = self()
 
@@ -1511,6 +1525,7 @@ defmodule ExAgent.JobsTest do
     assert {:reply, {:ok, %Job{id: ^id, status: :succeeded}}} =
              :gen_server.receive_response(waiter, 1_000)
 
+    assert_receive {:notified, ^id}
     refute_receive {:notified, ^id}, 30
   end
 
@@ -1664,10 +1679,9 @@ defmodule ExAgent.JobsTest do
 
       if live do
         assert {:ok, %Job{status: :succeeded}} = Task.await(live)
-      else
-        assert_receive {:notified, ^id}, 1_000
       end
 
+      assert_receive {:notified, ^id}, 1_000
       refute_receive {:notified, ^id}, 30
       assert {:ok, %Job{result: "ok"}} = Jobs.wait(jobs, id, 0)
     end

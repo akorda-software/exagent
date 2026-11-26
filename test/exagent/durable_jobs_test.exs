@@ -3,7 +3,9 @@ defmodule ExAgent.DurableJobsTest do
 
   alias ExAgent.{
     Continuation,
+    Jobs,
     Jobs.Durable,
+    Jobs.Job,
     Message,
     Permissions,
     RunError,
@@ -256,7 +258,10 @@ defmodule ExAgent.DurableJobsTest do
       start_supervised!({Oban, c.oban_opts}, id: @oban)
       waiter = Task.async(fn -> Durable.wait(c.h, id, 10_000) end)
       assert %{success: 1} = drain()
-      assert {:ok, %{status: :succeeded, result: "done"}} = Task.await(waiter)
+
+      assert {:ok, %Job{id: ^id, backend: :durable, status: :succeeded, result: "done"}} =
+               Task.await(waiter)
+
       assert_receive :effect
       assert_receive :notified
       assert_receive :resolved
@@ -281,7 +286,10 @@ defmodule ExAgent.DurableJobsTest do
       refute_received :notified
       [status, wait] = Durable.tools(c.h, max_wait_seconds: 1)
       assert status.name == "job_status" and wait.name == "wait_job"
-      assert %{"result" => "done"} = wait.call.(%{"job_id" => id, "seconds" => 1})
+
+      assert %{"result" => "done", "notification" => "admitted"} =
+               wait.call.(%{"job_id" => id, "seconds" => 1})
+
       other = Durable.new(Worker, "another-tenant", oban: @oban)
       assert {:error, :not_found} = Durable.status(other, id)
       [other_status | _] = Durable.tools(other)
@@ -744,13 +752,40 @@ defmodule ExAgent.DurableJobsTest do
       id = Durable.new_id()
       {:ok, ^id} = Durable.start(c.h, id, @ref, "work")
       assert {:error, _} = perform(c, id)
-      assert {:ok, %{status: :succeeded, notification: "pending"}} = Durable.status(c.h, id)
+
+      assert {:ok,
+              %Job{
+                id: ^id,
+                name: "extract",
+                backend: :durable,
+                status: :succeeded,
+                result: "done",
+                error: nil,
+                started_at: nil,
+                finished_at: nil,
+                notification: "pending"
+              } = pending} = Durable.status(c.h, id)
+
       assert_received :effect
       Agent.update(__MODULE__.Host, &put_in(&1, [c.ns, :server], server))
+      assert {:ok, ^pending} = Durable.wait(c.h, id, 1_000)
+      assert {:error, {:unsupported, :durable_notification}} = Jobs.notify_server(server, pending)
       assert :ok = perform(c, id)
       assert_receive :notified
       assert {:ok, %{notification: "admitted"}} = Durable.status(c.h, id)
       refute_received :effect
+    end
+
+    test "a nil notice destination selects query-only delivery", c do
+      Agent.update(__MODULE__.Host, &put_in(&1, [c.ns, :server], nil))
+      id = Durable.new_id()
+      assert {:ok, ^id} = Durable.start(c.h, id, @ref, "work")
+      assert %{success: 1} = drain()
+
+      assert {:ok, %Job{id: ^id, status: :succeeded, result: "done", notification: "disabled"}} =
+               Durable.wait(c.h, id, 1_000)
+
+      refute_received :notified
     end
 
     test "an incompatible approval callback holds the admission until its resolver is repaired",

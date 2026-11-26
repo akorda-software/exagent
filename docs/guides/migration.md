@@ -97,6 +97,19 @@ positive signed 64-bit integer before asking for the receipt.
   `Durable.wait_job/3` to `Durable.status/2` and `Durable.wait/3`. Keep the
   millisecond timeout in direct Elixir calls and the `seconds` argument to the
   model's `wait_job` tool.
+- Waiting and notice delivery are independent. To collect results only by
+  querying, omit `:notify` or pass `notify: nil` to the volatile submitter.
+  For durable jobs, omit `server/2` or have it return `nil` for that job.
+  A configured notice can start a chat turn even after another consumer has
+  read the result with `wait/3` or `wait_job`.
+- Both backends return `{:ok, %ExAgent.Jobs.Job{}}` from `status/2` and
+  `wait/3`. Existing map patterns and dot access still work. Replace
+  `job[:status]` with `job.status`. Match
+  `backend: :durable` for the persisted `:notification` receipt or
+  `backend: :volatile` for the timestamps. Convert the struct with
+  `Map.from_struct/1` before passing it to a map-only encoder. Use
+  `Jobs.Durable.wake/2` for durable notice delivery and
+  `Jobs.Durable.notification_key/2` to look up its admission.
 - Durable Jobs use the Oban Repo's `exagent_snapshots` table for C7. Migrate
   it even when conversations use a custom table. Handle
   `{:error, :missing_exagent_snapshots_table}` from job reads and delivery.

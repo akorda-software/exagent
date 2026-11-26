@@ -28,7 +28,8 @@ defmodule ExAgent.Jobs do
 
   `tools/2` binds `job_status`, `wait_job` and `cancel_job` to the supplied
   Jobs process. Use the notice's job ID to read the result or failure details
-  from that process.
+  from that process. Waiting reads the job without changing its configured
+  delivery. Omit `:notify` or set it to `nil` for query-only delivery.
   Unexpected interruptions report the category and ask the reader to check
   for effects before repeating the work. A background agent's run failure
   contributes a diagnostic category and, for provider errors, its provider
@@ -99,20 +100,54 @@ defmodule ExAgent.Jobs do
 
   defmodule Job do
     @moduledoc """
-    Public state of a background job. `result` is the bounded result text of a
-    succeeded job; `error` describes a failed, timed-out or cancelled one.
-    """
-    defstruct [:id, :name, :status, :result, :error, :started_at, :finished_at]
+    A job snapshot returned by either Jobs backend. Both report `id`, `name`,
+    `status`, bounded `result` text and an optional `error` diagnostic.
+    `:backend` identifies where the snapshot came from.
 
-    @type status :: :running | :succeeded | :failed | :timeout | :cancelled
+    Volatile Jobs include `started_at` and, on completion, `finished_at`.
+    Durable Jobs include the persisted `notification` state (`"pending"`,
+    `"sending"`, `"admitted"`, `"unconfirmed"`, `"disabled"` or `"abandoned"`).
+    The other backend's fields are `nil`.
+    """
+    defstruct [
+      :id,
+      :name,
+      :status,
+      :result,
+      :error,
+      :started_at,
+      :finished_at,
+      :notification,
+      backend: :volatile
+    ]
+
+    @type volatile_status :: :running | :succeeded | :failed | :timeout | :cancelled
+    @type durable_status ::
+            :queued
+            | :starting
+            | :running
+            | :pending
+            | :approved
+            | :ready
+            | :blocked
+            | :recovery_required
+            | :expiry_due
+            | :succeeded
+            | :failed
+            | :denied
+            | :expired
+            | :cancelled
+    @type status :: volatile_status() | durable_status()
     @type t :: %__MODULE__{
             id: String.t(),
             name: String.t(),
+            backend: :volatile | :durable,
             status: status(),
             result: String.t() | nil,
             error: String.t() | nil,
-            started_at: DateTime.t(),
-            finished_at: DateTime.t() | nil
+            started_at: DateTime.t() | nil,
+            finished_at: DateTime.t() | nil,
+            notification: String.t() | nil
           }
   end
 
@@ -174,9 +209,9 @@ defmodule ExAgent.Jobs do
 
   @doc """
   Run `fun` as a background job named `name`. Options: `:timeout` (ms) and
-  `:notify`, a one-argument function called with the finished `Job`. The store
-  ignores its return value and skips the callback after a successful cancellation
-  or when a live `wait/3` caller receives the result as the job finishes. Returns
+  `:notify`, a one-argument function called with the finished `Job`. Use
+  `notify: nil` (the default) for query-only delivery. The store ignores the
+  callback's return value and skips it after a successful cancellation. Returns
   `{:error, :busy}` when no job slot is free or when this job needs a notification
   slot and all of those slots are occupied.
 
@@ -244,12 +279,11 @@ defmodule ExAgent.Jobs do
   For a local store, time spent waiting in its mailbox counts toward that timeout.
   The maximum is `4_294_962_295` ms, leaving five seconds for call overhead.
   Waiting on a finished job reads its retained result even if its notification
-  has already been sent.
+  has already been sent. Waiting never affects completion delivery.
   If the caller exits or its node disconnects, the store removes that wait
-  when it observes the loss. The job continues running. If the store resumes
-  processing after a local call's deadline (the wait plus five seconds of
-  call overhead), that waiter no longer suppresses the completion notification.
-  Returns `{:error, :unavailable}` if the store does not reply within that deadline.
+  when it observes the loss. The job continues running.
+  Returns `{:error, :unavailable}` if the store does not reply within the wait
+  and its call overhead.
   """
   @spec wait(server(), String.t(), non_neg_integer()) ::
           {:ok, Job.t()} | {:error, :not_found | :unavailable}
@@ -298,7 +332,7 @@ defmodule ExAgent.Jobs do
   The store filters before replying, locally and across nodes. The reply
   follows `list/1`.
   """
-  @spec list(server(), status: Job.status(), limit: non_neg_integer()) ::
+  @spec list(server(), status: Job.volatile_status(), limit: non_neg_integer()) ::
           {:ok, [Job.t()]} | {:error, :unavailable}
   def list(jobs, opts) do
     validate_opts!(opts, "Jobs.list", [:status, :limit])
@@ -333,7 +367,8 @@ defmodule ExAgent.Jobs do
   the tool's own `timeout`, then to the store's) and `:notify`, a
   `fn job, ctx -> ... end` called when the job finishes (or times out) with the
   run context of the call that started it, minus its message history. Use
-  `notify_server/2` there to continue a Server conversation. Exclusive tools are
+  `notify_server/2` there to continue a Server conversation, or leave `:notify`
+  at `nil` for query-only delivery. Exclusive tools are
   rejected: jobs run concurrently, so their effects could not be serialized.
   Tools declared with `requires_deferral: true` are rejected too: a job runs
   outside any continuation, so it has no inbox to receive the deferred result.
@@ -468,7 +503,8 @@ defmodule ExAgent.Jobs do
   @doc """
   Tools that let the model follow its jobs: `job_status`, `wait_job` and
   `cancel_job`. Option `:max_wait_seconds` caps one `wait_job` call, in seconds
-  (default `60`); that tool's timeout is set accordingly.
+  (default `60`); that tool's timeout is set accordingly. `wait_job` observes
+  the job with its configured completion delivery still in effect.
   """
   @spec tools(server(), keyword()) :: [Tool.t()]
   def tools(jobs, opts \\ []) do
@@ -538,7 +574,7 @@ defmodule ExAgent.Jobs do
   end
 
   @doc """
-  Submit a finished job as a new turn in a Server conversation. On admission,
+  Submit a finished volatile job as a new turn in a Server conversation. On admission,
   returns `:ok`. Subscribers can match the turn's `request_id` to `job.id` on
   the conversation topic. A supplied job with status `:running` returns
   `{:error, :job_running}` before contacting the Server. Use a fresh terminal
@@ -553,22 +589,28 @@ defmodule ExAgent.Jobs do
   sending. The Server may then still process the message. Check conversation
   history or observed events before resending it. The finished job remains
   available under its retention policy.
+
+  A durable snapshot returns `{:error, {:unsupported, :durable_notification}}`.
+  Use `ExAgent.Jobs.Durable.wake/2` for delivery through the durable receipt.
   """
   @spec notify_server(GenServer.server(), Job.t()) :: :ok | {:error, term()}
-  def notify_server(server, %Job{} = job) do
-    notify_server(server, job, notification_key(job))
-  end
+  def notify_server(_server, %Job{backend: :durable}),
+    do: {:error, {:unsupported, :durable_notification}}
 
-  @doc "The admission key for a finished Jobs snapshot. Hand-built jobs without a finish timestamp have no default key."
+  def notify_server(_server, %Job{status: :running}), do: {:error, :job_running}
+
+  def notify_server(server, %Job{backend: :volatile} = job),
+    do: deliver_notice(server, job_notice(job), notification_key(job))
+
+  @doc """
+  The admission key for a finished volatile snapshot, or `nil` without a
+  finish timestamp. Use `ExAgent.Jobs.Durable.notification_key/2` for durable jobs.
+  """
   @spec notification_key(Job.t()) :: ExAgent.Server.admission_key() | nil
-  def notification_key(%Job{id: id, finished_at: %DateTime{} = at}),
+  def notification_key(%Job{backend: :volatile, id: id, finished_at: %DateTime{} = at}),
     do: ExAgent.Server.Admission.job_key(id, DateTime.to_unix(at, :millisecond))
 
   def notification_key(%Job{}), do: nil
-
-  @doc false
-  def notify_server(_server, %Job{status: :running}, _key), do: {:error, :job_running}
-  def notify_server(server, %Job{} = job, key), do: deliver_notice(server, job_notice(job), key)
 
   @doc false
   def deliver_notice(server, %JobNotice{} = notice, key \\ nil) do
@@ -584,7 +626,7 @@ defmodule ExAgent.Jobs do
   end
 
   @doc """
-  Format the host metadata of a finished job for display, or a running
+  Format the host metadata of a finished volatile job for display, or a running
   snapshot as progress. `notify_server/2` submits a typed
   `ExAgent.Message.Part.JobNotice` and the model uses the scope-bound
   `job_status` or `wait_job` tool to read any result or failure diagnostic.
@@ -1071,14 +1113,10 @@ defmodule ExAgent.Jobs do
     )
 
     {waiters, all_waiters} = Map.pop(state.waiters, id, [])
-
-    suppress_notify? =
-      Enum.reduce(waiters, false, fn waiter, suppressed? ->
-        reply_waiter(waiter, {:ok, job}) or suppressed?
-      end)
+    Enum.each(waiters, &reply_waiter(&1, {:ok, job}))
 
     state =
-      if (notify? and notify) && not suppress_notify?,
+      if notify? and not is_nil(notify),
         do: start_notice(state, notify, job),
         else: state
 
@@ -1110,17 +1148,12 @@ defmodule ExAgent.Jobs do
   end
 
   defp reply_waiter({{pid, _} = from, timer, monitor, deadline}, reply) do
-    active? = Process.demonitor(monitor, [:flush, :info])
+    Process.demonitor(monitor, [:flush])
+    Process.cancel_timer(timer)
 
-    if is_integer(deadline) and node(pid) == node() and
-         System.monotonic_time(:millisecond) >= deadline do
-      Process.cancel_timer(timer)
-      false
-    else
-      Process.cancel_timer(timer)
-      live? = node(pid) != node() or Process.alive?(pid)
+    unless is_integer(deadline) and node(pid) == node() and
+             System.monotonic_time(:millisecond) >= deadline do
       GenServer.reply(from, reply)
-      live? and active?
     end
   end
 

@@ -525,6 +525,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   chat shows a job activity row through the new `:chat` history projection.
   Existing histories and durable delivery receipts restore directly.
 
+- Both Jobs backends return `%Jobs.Job{}` from `status/2` and `wait/3`.
+  Volatile snapshots keep their timestamps. Durable snapshots keep the
+  persisted `:notification` receipt. `wait/3` and `wait_job` leave configured
+  completion notices active. For query-only delivery, use `notify: nil`
+  for volatile jobs or a `nil` Server destination for durable jobs.
+  [Migration](guides/migration.md#job-queries-retry-measurements-and-mix-arguments)
+
 - An exit reason alone no longer permits retry after dispatch, including an
   explicit stop with `:normal` or `{:shutdown, :idle}`. Remote commands pin the
   owner before dispatch. Losing a steering handle lookup returns `:unavailable`.

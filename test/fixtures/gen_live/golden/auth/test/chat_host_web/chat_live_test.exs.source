@@ -28,6 +28,7 @@ defmodule ChatHostWeb.ChatLiveTest do
   end
 
   test "streams a message to completion", %{conn: conn, scope: scope} do
+    alias ExAgent.Jobs
     alias ExAgent.Message.{Part, Request, Response}
 
     response = %Response{
@@ -50,15 +51,17 @@ defmodule ChatHostWeb.ChatLiveTest do
     form(view, "#prompt", prompt: "Visible question") |> render_submit()
     assert_receive {:exagent_event, %Event{type: :text_delta}}, 5000
     assert_receive {:exagent_event, %Event{type: :run_finished}}, 5000
+    jobs = start_supervised!(Jobs)
 
-    job = %ExAgent.Jobs.Job{
-      id: "job_chat",
-      status: :succeeded,
-      name: "search",
-      result: "private job result"
-    }
+    assert {:ok, _} =
+             Jobs.start(jobs, "search", fn -> "private job result" end,
+               id: "job_chat",
+               notify: &Jobs.notify_server(server, &1)
+             )
 
-    assert :ok = ExAgent.Jobs.notify_server(server, job)
+    assert {:ok, %Jobs.Job{status: :succeeded, result: "private job result"}} =
+             Jobs.wait(jobs, "job_chat", 5000)
+
     assert_receive {:exagent_event, %Event{type: :run_finished, request_id: "job_chat"}}, 5000
 
     assert_visible = fn view ->
