@@ -66,11 +66,11 @@ defmodule ExAgent.Examples.SupervisedApproval do
         _, _, _ -> {:error, :unauthorized}
       end
 
-      {:ok, %{status: :approved}} =
+      {:ok, %{status: :approved, continuation: reference}} =
         Server.decide(restored, request, :approve, actor: "editor", authorize: authorize)
 
       {:ok, %{status: :succeeded, run_id: ^run_id, output: "Release note published."}} =
-        Server.resume(restored)
+        Server.resume(restored, reference)
 
       1 = :atomics.get(effects, 1)
       IO.puts("Resumed #{run_id} and ran the approved tool once.")

@@ -85,7 +85,7 @@ defmodule ExAgent.Observability.ContinuationObservabilityTest do
             )
 
           {:ok, paused} = Server.chat(server, "private-prompt", opts)
-          {paused, fn _reference -> Server.resume(server, opts) end}
+          {paused, fn reference -> Server.resume(server, reference, opts) end}
         else
           opts = Keyword.put(opts, :continuation, config)
 

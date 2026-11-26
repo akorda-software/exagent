@@ -59,7 +59,10 @@ defmodule <%= @host %>.Agents.Chat do
       Chat.get!(scope, id)
       case ExAgent.Continuation.decide(Agents.store(ns), request, decision, actor: scope, authorize: &Agents.authorize/3, tool: tool()) do
         {:ok, reply} ->
-          if reply.continuation, do: Oban.insert!(Agents.ResumeWorker.new(%{"conversation" => id}))
+          if reply.continuation do
+            reference = Map.take(reply.continuation, [:version, :id, :record_id, :run_id, :revision])
+            Oban.insert!(Agents.ResumeWorker.new(%{"conversation" => id, "continuation" => reference}))
+          end
           reply
         {:error, reason} -> Repo.rollback(reason)
       end

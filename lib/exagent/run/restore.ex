@@ -236,7 +236,12 @@ defmodule ExAgent.Run.Restore do
              {:ok, prepared} <- Loop.prepare_agent_tools(state.agent.tools, outputs),
              tools = Enum.map(state.agent.tools, &Map.fetch!(prepared, &1.name)),
              {:ok, pid, data} <-
-               ExAgent.Continuation.Writer.open(state, config, opts[:continuation_record]) do
+               ExAgent.Continuation.Writer.open(
+                 state,
+                 config,
+                 opts[:continuation_record],
+                 opts[:continuation_reference]
+               ) do
           error =
             case data do
               {:error, reason} -> reason

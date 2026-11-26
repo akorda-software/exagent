@@ -3,7 +3,34 @@ defmodule ChatHost.Agents.ResumeWorkerTest do
   alias ChatHost.Agents.ResumeWorker
 
   test "a job cannot create an unknown conversation" do
-    assert {:cancel, :unknown_conversation} =
-             ResumeWorker.perform(%Oban.Job{args: %{"conversation" => Ecto.UUID.generate()}})
+    id = Ecto.UUID.generate()
+
+    reference = %{
+      "version" => 1,
+      "id" => id,
+      "record_id" => "record",
+      "run_id" => "run",
+      "revision" => 1
+    }
+
+    args = %{"conversation" => id, "continuation" => reference}
+    assert {:cancel, :unknown_conversation} = ResumeWorker.perform(%Oban.Job{args: args})
+  end
+
+  test "a job with an unsupported reference is cancelled" do
+    id = Ecto.UUID.generate()
+
+    reference = %{
+      "version" => 2,
+      "id" => id,
+      "record_id" => "record",
+      "run_id" => "run",
+      "revision" => 1
+    }
+
+    args = %{"conversation" => id, "continuation" => reference}
+
+    assert {:cancel, :invalid_continuation_reference} =
+             ResumeWorker.perform(%Oban.Job{args: args})
   end
 end

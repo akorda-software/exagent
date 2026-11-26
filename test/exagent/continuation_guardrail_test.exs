@@ -996,8 +996,11 @@ defmodule ExAgent.ContinuationGuardrailTest do
     assert {:ok, %{status: :paused}} =
              Server.chat(server, "approve", permissions: @ask, max_concurrent_tools: 1)
 
-    review(c, :approve, pay(parent))
-    assert {:error, %RunError{reason: @tool_rejection, partial: partial}} = Server.resume(server)
+    reference = review(c, :approve, pay(parent))
+
+    assert {:error, %RunError{reason: @tool_rejection, partial: partial}} =
+             Server.resume(server, reference)
+
     assert_received {:paid, _}
     record = load(c)
 
@@ -1056,7 +1059,7 @@ defmodule ExAgent.ContinuationGuardrailTest do
     accepted = load(c)["snapshot"]["accepted_rows"]
     assert [_] = accepted
     assert {:ok, %{status: :paused, handoff_target: "target"}} = Server.chat(server, "second")
-    review(c, :approve, tool)
+    reference = review(c, :approve, tool)
 
     assert {:ok, details} = Continuation.get(c.store, c.id)
     assert details.definition === c.definition
@@ -1066,7 +1069,7 @@ defmodule ExAgent.ContinuationGuardrailTest do
 
     stop_supervised!(:chat)
     server = start_supervised!({Server, opts}, id: :chat)
-    assert {:error, %RunError{reason: @output_rejection}} = Server.resume(server)
+    assert {:error, %RunError{reason: @output_rejection}} = Server.resume(server, reference)
     assert_received {:paid, %{"amount" => 4}}
     assert_received {:checked_output, "private candidate"}
     refute_received {:paid, _}

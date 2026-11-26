@@ -15,7 +15,8 @@ that match the installed version.
   `Server.ack_events/4`. Follow the notice and cursor contract in
   `deps/exagent/docs/guides/runtime-and-events.md`. Pass `stream_text: true`
   to receive provisional text. Keep the admission receipt before following its
-  run. `Server.resume/2` uses the stored input and run identity.
+  run. Pass the exact `:continuation` from the approval or result to
+  `Server.resume/3`. Keep it with any queued delivery.
 - Give each scope its own Jobs process. Bind `Jobs.tools/2` to it and send
   notices to the active `Conversations.via/2` address. The model uses the
   notice's job ID with `job_status` to fetch the result.

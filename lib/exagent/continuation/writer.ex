@@ -210,9 +210,9 @@ defmodule ExAgent.Continuation.Writer do
     end
   end
 
-  def open(state, config, record \\ nil)
+  def open(state, config, record \\ nil, reference \\ nil)
 
-  def open(run, %{kind: :composition} = config, record) do
+  def open(run, %{kind: :composition} = config, record, nil) do
     with {:ok, config} <- config(config),
          {:ok, frame} <- Frame.capture_structural(run, config),
          :ok <- structural_binding(record, frame, config),
@@ -249,10 +249,10 @@ defmodule ExAgent.Continuation.Writer do
     end
   end
 
-  def open(_, _, %{"record_version" => 2}), do: {:error, :structural_root_requires_definition}
-  def open(_, %{kind: _}, _), do: {:error, :invalid_continuation_configuration}
+  def open(_, _, %{"record_version" => 2}, _), do: {:error, :structural_root_requires_definition}
+  def open(_, %{kind: _}, _, _), do: {:error, :invalid_continuation_configuration}
 
-  def open(state, config, record) do
+  def open(state, config, record, reference) do
     with {:ok, frame} <-
            Frame.capture(
              state,
@@ -268,7 +268,7 @@ defmodule ExAgent.Continuation.Writer do
          {:ok, pid} <- GenServer.start_link(__MODULE__, {self(), config, checkpoint}) do
       case register_owner(pid, config) do
         :ok ->
-          case GenServer.call(pid, {:open, state, frame, record}, :infinity) do
+          case GenServer.call(pid, {:open, state, frame, record, reference}, :infinity) do
             {:ok, data} -> {:ok, pid, data}
             {:error, reason} -> {:ok, pid, {:error, reason}}
           end
@@ -814,10 +814,10 @@ defmodule ExAgent.Continuation.Writer do
     {:reply, reply, s}
   end
 
-  def handle_call({:open, _, _, _}, _, %{config: %{kind: :composition}} = s),
+  def handle_call({:open, _, _, _, _}, _, %{config: %{kind: :composition}} = s),
     do: {:reply, {:error, :unsupported_operation}, s}
 
-  def handle_call({:open, run, frame, nil}, _, s) do
+  def handle_call({:open, run, frame, nil, nil}, _, s) do
     progress = %{
       "runtime" => frame,
       "active_budget" => Budget.new(s.config[:active_time_limit_ms])
@@ -867,11 +867,14 @@ defmodule ExAgent.Continuation.Writer do
     {:reply, reply, s}
   end
 
-  def handle_call({:open, run, _frame, record}, _, s) do
+  def handle_call({:open, run, _frame, record, reference}, _, s) do
     {reply, s} =
       case check_fence(s.config, record) do
         :ok ->
-          claim(%{s | record: record, scope: run.execution_scope, nodes: run.continuation_nodes})
+          claim(
+            %{s | record: record, scope: run.execution_scope, nodes: run.continuation_nodes},
+            reference
+          )
 
         error ->
           {error, s}
@@ -3155,7 +3158,7 @@ defmodule ExAgent.Continuation.Writer do
     end
   end
 
-  defp claim(s) do
+  defp claim(s, reference \\ nil) do
     lease = System.system_time(:millisecond) + s.config.lease_ms
 
     payload = %{
@@ -3167,7 +3170,7 @@ defmodule ExAgent.Continuation.Writer do
       "active_limit_ms" => s.config[:active_time_limit_ms]
     }
 
-    {reply, s} = write(s, "claim", payload)
+    {reply, s} = write_claim(s, reference, payload)
 
     case reply do
       {:ok, %{replayed: false}} ->
@@ -3195,6 +3198,18 @@ defmodule ExAgent.Continuation.Writer do
       error ->
         {error, s}
     end
+  end
+
+  defp write_claim(s, nil, payload), do: write(s, "claim", payload)
+
+  defp write_claim(s, reference, payload) do
+    write(
+      s,
+      reference.revision,
+      "claim",
+      Map.put(payload, "run_id", reference.run_id),
+      reference.record_id
+    )
   end
 
   defp bind_scope_lease(nil, _), do: :ok

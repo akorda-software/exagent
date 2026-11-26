@@ -1305,7 +1305,10 @@ defmodule ChatHostWeb.ChatLiveTest do
       end
 
       assert {:ok, %{status: :completed} = terminal} = Server.continuation(owner)
-      assert :ok = Oban.Testing.perform_job(Agents.ResumeWorker, job.args, repo: ChatHost.Repo)
+
+      assert {:cancel, :continuation_conflict} =
+               Oban.Testing.perform_job(Agents.ResumeWorker, job.args, repo: ChatHost.Repo)
+
       assert {:ok, ^terminal} = Server.continuation(owner)
 
       if @decision == :approve,
@@ -1314,6 +1317,74 @@ defmodule ChatHostWeb.ChatLiveTest do
       refute_receive {:resumed, _}
       :ok = Conversations.stop(Agents.Conversations, key)
     end
+  end
+
+  test "a late approval job cannot resume another approved turn", %{scope: scope} do
+    call = fn id ->
+      %ExAgent.Message.Part.ToolCall{
+        tool_name: "review_note",
+        tool_call_id: id,
+        args: %{"note" => id}
+      }
+    end
+
+    Application.put_env(:chat_host, :chat_model, %Test{
+      script: [
+        {:tool_calls, [call.("A")]},
+        "Finished A",
+        {:tool_calls, [call.("B")]},
+        "Finished B"
+      ]
+    })
+
+    row = Chat.create(scope)
+    key = {row.owner_id, row.id}
+    :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
+    assert {:ok, owner} = Conversations.ensure(Agents.Conversations, key)
+
+    approve = fn prompt ->
+      assert {:ok, %{status: :paused, run_id: run_id}} = Server.chat(owner, prompt)
+      assert {:ok, [request]} = Server.pending(owner)
+
+      assert {:ok, %{status: :approved, continuation: ref}} =
+               Agents.decide(scope, key, request, :approve)
+
+      args = %{
+        "conversation" => row.id,
+        "continuation" => %{
+          "version" => 1,
+          "id" => row.id,
+          "record_id" => ref.record_id,
+          "revision" => ref.revision,
+          "run_id" => run_id
+        }
+      }
+
+      jobs = Oban.Testing.all_enqueued(repo: ChatHost.Repo, worker: Agents.ResumeWorker)
+      assert [%Oban.Job{args: ^args}] = Enum.filter(jobs, &(&1.args == args))
+      {ref, args}
+    end
+
+    perform = &Oban.Testing.perform_job(Agents.ResumeWorker, &1, repo: ChatHost.Repo)
+    {a, args_a} = approve.("Review A")
+    assert :ok = perform.(args_a)
+    assert_receive {:exagent_event, %Event{type: :tool_call_finished, run_id: run_a}}
+    assert run_a == a.run_id
+
+    {b, args_b} = approve.("Review B")
+    assert b.run_id != a.run_id
+    assert b.record_id == a.record_id
+    assert {:cancel, :continuation_conflict} = perform.(args_a)
+    assert {:cancel, :missing_continuation_reference} = perform.(%{"conversation" => row.id})
+    assert {:ok, %{status: :approved, continuation: ^b}} = Server.continuation(owner)
+    refute_received {:exagent_event, %Event{type: :tool_call_finished}}
+
+    assert :ok = perform.(args_b)
+    assert_receive {:exagent_event, %Event{type: :tool_call_finished, run_id: run_b}}
+    assert run_b == b.run_id
+    assert {:ok, %{status: :completed, run_id: ^run_b}} = Server.continuation(owner)
+    refute_received {:exagent_event, %Event{type: :tool_call_finished}}
+    :ok = Conversations.stop(Agents.Conversations, key)
   end
 
   test "a resume job retries while conversations are unavailable", %{conn: conn, scope: scope} do

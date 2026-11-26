@@ -81,8 +81,14 @@ defmodule ChatHost.Agents.Chat do
              tool: tool()
            ) do
         {:ok, reply} ->
-          if reply.continuation,
-            do: Oban.insert!(Agents.ResumeWorker.new(%{"conversation" => id}))
+          if reply.continuation do
+            reference =
+              Map.take(reply.continuation, [:version, :id, :record_id, :run_id, :revision])
+
+            Oban.insert!(
+              Agents.ResumeWorker.new(%{"conversation" => id, "continuation" => reference})
+            )
+          end
 
           reply
 

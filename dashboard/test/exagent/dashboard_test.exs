@@ -286,13 +286,14 @@ defmodule ExAgent.DashboardTest do
 
     assert {:ok, [first]} = Server.pending(server)
 
-    assert {:ok, %{status: :approved}} =
+    assert {:ok, %{status: :approved, continuation: approved}} =
              Server.decide(server, first, :approve,
                actor: :host,
                authorize: fn :host, :approve, _ -> {:ok, "reviewer"} end
              )
 
-    assert {:ok, %{status: :paused, run_id: ^run_id}} = Server.resume(server, permissions: ask)
+    assert {:ok, %{status: :paused, run_id: ^run_id}} =
+             Server.resume(server, approved, permissions: ask)
 
     view = open(conn, "exagent", server)
     assert {:ok, [%{call_ref: reference}]} = Runtime.pending(server)

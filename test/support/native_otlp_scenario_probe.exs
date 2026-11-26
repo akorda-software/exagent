@@ -1178,11 +1178,11 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
 
       :ok = GenServer.stop(server)
       refute_received :trace_fixture_effect
-      TraceFixture.approve(c, tool)
+      reference = TraceFixture.approve(c, tool)
       {:ok, restored} = Server.start_link(options)
 
       {{:ok, %{status: :succeeded} = resumed}, second_parent} =
-        in_caller(fixture.tracer, "resume", fn _ -> Server.resume(restored) end)
+        in_caller(fixture.tracer, "resume", fn _ -> Server.resume(restored, reference) end)
 
       :ok = GenServer.stop(restored)
       assert_received :trace_fixture_effect

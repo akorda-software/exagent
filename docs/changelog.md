@@ -1372,6 +1372,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Generated chat and evaluation
 
+- `Server.resume(server, reference, opts)` requires a version 1 reference to
+  the ready record, run and revision. Generated chats enqueue that reference
+  in the approval transaction. Stale and conversation-only jobs are cancelled.
+  Replace existing chat producers and workers together and reconcile old
+  jobs before redelivery.
+  [Migration](guides/migration.md#bind-queued-chat-resumes-to-their-approval)
+
 - Generated chats show blocked conversations in every connected view,
   disable new submissions and label queued turns as waiting for recovery.
   [Migration](guides/migration.md#phoenix-chat-and-job-integrations)

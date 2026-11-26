@@ -121,12 +121,11 @@ Requiere el instalador y Oban. `--model` (por defecto el ejemplo de K7), `--scop
   `:edit in request.decisions`). La decisión pasa por `MyApp.Agents.decide/4`, en una transacción
   con el Oban de la misma base (como `demo.exs:139-152`). Reanuda siempre el worker, nunca el
   navegador.
-- **Worker.** Resuelve el propietario y el namespace desde su tabla (la referencia no autoriza) y
-  ejecuta `Conversations.call(…, &Server.resume(&1, opts), create: false)`. `:busy` → `{:snooze,
-  5}`; registro terminal → `:ok` (entrega duplicada); `:unavailable`, `{:start_failed, _}` y
-  `{:restore_failed, _}` → `{:error, reason}`, que Oban reintenta con backoff (`max_attempts:
-  20`; la reentrega es segura bajo C7); otro error → `{:cancel, reason}`. Tras reiniciar la VM, la siguiente entrega reactiva la
-  conversación desde el Store.
+- **Worker.** Resuelve el propietario y el namespace desde su tabla y usa la
+  referencia de la decisión en `Conversations.call(…, &Server.resume(&1, ref, opts), create: false)`.
+  Una referencia obsoleta o ausente cancela el job. `:busy` aplaza cinco segundos.
+  `:unavailable`, `{:start_failed, _}` y `{:restore_failed, _}` se reintentan con backoff
+  hasta 20 intentos. Tras reiniciar la VM, la nueva entrega reactiva la conversación desde el Store.
 
 ```elixir
 def handle_event("send", %{"prompt" => text}, %{assigns: %{key: key}} = socket) do

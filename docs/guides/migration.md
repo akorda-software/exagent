@@ -807,6 +807,39 @@ emitter, conversation and request ID. Keep the form blocked while the outcome
 is unconfirmed. For a Jobs notice use its notification key to recover the same
 receipt. Port the lost-reply, expired-receipt and duplicate-job tests.
 
+### Bind queued chat resumes to their approval
+
+Call `Server.resume(server, reference, opts)` with the version 1
+`:continuation` from `decide/4` or `supply_result/4`. Options are optional.
+The reference identifies the logical conversation, record lifetime, run and
+revision. The old call that resumed the current ready record is gone.
+When a recovery operator selects a ready run, verify the run and revision with
+`Server.continuation/2` or `Continuation.get/2` and pass that exact reference.
+
+Generated files belong to the host. Port `Agents.Chat.decide/4` and
+`Agents.ResumeWorker` from fresh output for your auth variant. Keep the
+decision and the Oban insert in one Repo transaction. The job now carries
+`"conversation"` and a `"continuation"` object with `"version"`, `"id"`,
+`"record_id"`, `"run_id"` and `"revision"`. A stale reference cancels the
+job with `:continuation_conflict`. A job with only the conversation ID
+cancels with `:missing_continuation_reference`.
+
+For a rolling deployment, pause the legacy chat workers on every node before
+any upgraded producer can enqueue jobs. Let active deliveries finish and
+check the journal for ambiguous outcomes. Replace producers and workers
+before resuming consumers. The older worker accepts a job with extra fields
+and would use the current conversation state. This upgrade needs no Store
+schema change.
+
+Inventory queued jobs without references. Requeue a versioned job only if
+host evidence links the original job to its committed decision and the
+authorized Store still has that exact ready revision. Use the original
+record ID, run ID and revision. When the evidence is absent or the state
+has changed, cancel the old job and handle the run through explicit,
+authorized recovery. The current approval by itself cannot establish which
+approval produced a legacy job. Reconcile uncertain effects before any new
+resume. [Continuation recovery](durability-and-approvals.md#recover-uncertainty-explicitly)
+
 ### Resume jobs queued by 2.3
 
 Keep the copied Oban worker's module name and argument shape. A job stored

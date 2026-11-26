@@ -81,6 +81,24 @@ defmodule ExAgent.Continuation.Record do
     }
   end
 
+  def runtime_reference?(
+        %{version: 1, id: id, record_id: record_id, revision: revision, run_id: run_id} = ref
+      ) do
+    fields = [:version, :id, :record_id, :revision, :run_id]
+
+    (exact?(ref, fields) or exact?(ref, [:attempt_id | fields])) and
+      positive?(revision) and Enum.all?([id, record_id, run_id], &text?/1) and
+      (is_nil(ref[:attempt_id]) or text?(ref.attempt_id))
+  end
+
+  def runtime_reference?(_), do: false
+
+  def matches_runtime_reference?(record, reference) do
+    record["record_id"] === reference.record_id and
+      record["revision"] === reference.revision and
+      record["execution"]["run_id"] === reference.run_id
+  end
+
   # Atomic records are agent-keyed; session snapshots never use this envelope.
   def key({namespace, :agent, id}) do
     with true <- text?(namespace) and text?(id),

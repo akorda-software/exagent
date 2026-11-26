@@ -2,7 +2,7 @@ defmodule ExAgent.ContinuationServerTest do
   use ExUnit.Case, async: false
   import ExAgent.TestSupport.Read, only: [read_ok!: 1]
   alias ExAgent.{Continuation, Eval, Event, Permissions, PubSub, Run, Server, Store, Tool}
-  alias ExAgent.Continuation.Frame
+  alias ExAgent.Continuation.{Checkpoint, Frame, Record}
   alias ExAgent.Eval.Online
   alias ExAgent.Message.{Part, Response, Usage}
 
@@ -62,12 +62,12 @@ defmodule ExAgent.ContinuationServerTest do
       defer =
         Agent.get_and_update(control, fn data ->
           if data.block == command["operation"],
-            do: {{true, data.owner}, %{data | block: nil}},
+            do: {{true, data.owner, Map.get(data, :capture)}, %{data | block: nil}},
             else: {false, data}
         end)
 
       case defer do
-        {true, owner} ->
+        {true, owner, capture} ->
           caller = self()
           ref = make_ref()
 
@@ -98,6 +98,7 @@ defmodule ExAgent.ContinuationServerTest do
             end)
 
           send(owner, {:deferred_commit, command["operation"], external, caller})
+          if capture, do: send(owner, {:deferred_command, revision, command})
 
           receive do
             {^ref, result} -> result
@@ -772,6 +773,14 @@ defmodule ExAgent.ContinuationServerTest do
   end
 
   test "a continuation Server rejects an approve callback in the caller", %{store: store} do
+    reference = %{
+      version: 1,
+      id: "no-callback",
+      record_id: "record",
+      revision: 1,
+      run_id: "run"
+    }
+
     server =
       start_supervised!(
         {Server,
@@ -785,7 +794,7 @@ defmodule ExAgent.ContinuationServerTest do
     for request <- [
           fn -> Server.chat(server, "go", approve: fn _ -> :approve end) end,
           fn -> Server.send_message(server, "go", approve: fn _ -> :approve end) end,
-          fn -> Server.resume(server, approve: fn _ -> :approve end) end
+          fn -> Server.resume(server, reference, approve: fn _ -> :approve end) end
         ] do
       assert_raise ArgumentError, ~r/^invalid run option :approve: expected no callback/, request
     end
@@ -890,7 +899,7 @@ defmodule ExAgent.ContinuationServerTest do
     assert {:error,
             %ExAgent.RunError{
               reason: {:model_request_failed, %ExAgent.RequestError{reason: :model_unavailable}}
-            }} = Server.resume(server, opts)
+            }} = Server.resume(server, reference, opts)
 
     assert Server.history(server) == {:ok, history}
     assert Server.usage(server) == {:ok, usage}
@@ -905,7 +914,7 @@ defmodule ExAgent.ContinuationServerTest do
     :atomics.put(gate, 1, 0)
 
     assert {:ok, %{status: :succeeded, request_count: 2, tool_calls: 1}} =
-             Server.resume(server, opts)
+             Server.resume(server, reference, opts)
 
     assert_receive :effect
     assert_receive {:model, 1}
@@ -956,10 +965,12 @@ defmodule ExAgent.ContinuationServerTest do
     assert {:ok, [%{call_id: "call"}]} = Server.pending(restored)
     refute_receive {:model, _}
     refute_receive :effect
-    assert {:ok, _} = ExAgent.Test.Review.server_decide(restored, :approve, decision(r))
+
+    assert {:ok, %{continuation: approved}} =
+             ExAgent.Test.Review.server_decide(restored, :approve, decision(r))
 
     assert {:ok, %{status: :succeeded}} =
-             Server.resume(restored, permissions: Permissions.new!(default: :ask))
+             Server.resume(restored, approved, permissions: Permissions.new!(default: :ask))
 
     assert_receive :effect
     assert_receive {:model, 1}
@@ -989,8 +1000,13 @@ defmodule ExAgent.ContinuationServerTest do
     {:ok, restored} = Server.start_link(opts)
     {:ok, %{record: r}} = Server.continuation(restored, diagnostics: true)
     assert r["execution"]["request_id"] == notice.job_id
-    assert {:ok, _} = ExAgent.Test.Review.server_decide(restored, :approve, decision(r))
-    assert {:ok, %{status: :succeeded, messages: history}} = Server.resume(restored, run_opts)
+
+    assert {:ok, %{continuation: approved}} =
+             ExAgent.Test.Review.server_decide(restored, :approve, decision(r))
+
+    assert {:ok, %{status: :succeeded, messages: history}} =
+             Server.resume(restored, approved, run_opts)
+
     assert [^notice | _] = ExAgent.Message.parts(history)
     assert_receive :effect
     assert_receive {:model, 1}
@@ -1067,7 +1083,9 @@ defmodule ExAgent.ContinuationServerTest do
       assert {:error, :checkpoint_pending} = Server.chat(server, "blocked")
       assert {:error, :checkpoint_pending} = Server.send_message(server, "blocked queue")
       assert {:error, :checkpoint_pending} = Server.set_model(server, %ExAgent.Models.Test{})
-      assert {:error, :checkpoint_pending} = Server.resume(server)
+
+      assert {:error, :checkpoint_pending} =
+               Server.resume(server, Record.runtime_reference(original, id))
 
       cancel = [
         record_id: original["record_id"],
@@ -1285,7 +1303,7 @@ defmodule ExAgent.ContinuationServerTest do
     assert payload.call_ref == item.call_ref and payload.tool == "effect"
     refute inspect(payload) =~ message
 
-    assert {:ok, %{status: :succeeded, output: "done"}} = Server.resume(server, opts)
+    assert {:ok, %{status: :succeeded, output: "done"}} = Server.resume(server, reference, opts)
     refute_receive :effect
     assert_receive {:model, 1}
     assert_receive {:model, 2}, 2_000
@@ -1596,6 +1614,121 @@ defmodule ExAgent.ContinuationServerTest do
   for backend <- [:ets, :inline, :segmented] do
     if backend != :ets, do: @tag(:postgres)
     @backend backend
+    test "a delayed approval cannot resume a newer turn (#{backend})", ctx do
+      namespace = Run.new_id("server-resume-ref")
+      {store, durability} = abort_store(@backend, namespace, ctx.store)
+      owner = self()
+
+      control =
+        start_supervised!(%{
+          id: :claim_control,
+          start: {Agent, :start_link, [fn -> %{owner: owner, block: nil, capture: true} end]}
+        })
+
+      agent = agent(owner)
+      pair = Enum.take(agent.model.script, 2)
+      agent = %{agent | model: %{agent.model | script: pair ++ pair}}
+
+      opts = [
+        agent: agent,
+        agent_id: "reviews",
+        namespace: namespace,
+        store: {DeferredCommitStore, {store, control}},
+        continuation: %{config() | durability: durability}
+      ]
+
+      server = start_supervised!({Server, opts})
+
+      approve = fn prompt ->
+        assert {:ok, %{status: :paused, run_id: run, continuation: paused}} =
+                 Server.chat(server, prompt, permissions: Permissions.new!(default: :ask))
+
+        assert {:error, {:continuation_not_ready, :pending}} = Server.resume(server, paused)
+        assert_receive {:model, 0}
+        assert {:ok, [request]} = Server.pending(server)
+
+        assert {:ok, %{status: :approved, continuation: %{run_id: ^run} = reference}} =
+                 Server.decide(server, request, :approve,
+                   actor: :host,
+                   authorize: fn :host, :approve, _ -> {:ok, "human"} end
+                 )
+
+        reference
+      end
+
+      a = approve.("review A")
+      assert {:ok, %{run_id: run, output: "done"}} = Server.resume(server, a)
+      assert run == a.run_id
+      assert_received :effect
+      assert_received {:model, 1}
+
+      b = approve.("review B")
+      assert a.record_id == b.record_id
+      assert a.run_id != b.run_id
+      assert b.revision > a.revision
+
+      assert {:ok, %{status: :approved, continuation: ^b} = current} = Server.continuation(server)
+      assert {:ok, events} = Server.events_since(server, nil)
+
+      for stale <- [
+            a,
+            %{b | run_id: a.run_id},
+            %{b | revision: a.revision},
+            %{b | record_id: "different-lifetime"},
+            %{b | id: "different-conversation"},
+            %{b | version: 2},
+            Map.delete(b, :run_id)
+          ] do
+        assert {:error, :continuation_conflict} = Server.resume(server, stale)
+      end
+
+      assert {:ok, ^current} = Server.continuation(server)
+      assert {:ok, ^events} = Server.events_since(server, nil)
+
+      # The Store checks the original run even with the right lifetime and revision.
+      wrong_run =
+        Checkpoint.runtime_command(b.record_id, "claim", %{
+          "owner_id" => "wrong-run-owner",
+          "attempt_id" => "wrong-run-attempt",
+          "lease_until" => System.system_time(:millisecond) + 60_000,
+          "run_id" => a.run_id
+        })
+
+      assert {:error, :continuation_conflict} =
+               Store.transition(
+                 Store.scoped(store, namespace),
+                 :agent,
+                 b.id,
+                 b.revision,
+                 wrong_run
+               )
+
+      assert {:ok, ^current} = Server.continuation(server)
+      refute_received :effect
+      refute_received {:model, 1}
+
+      Agent.update(control, &%{&1 | block: "claim"})
+      caller = Task.async(fn -> Server.resume(server, b) end)
+      assert_receive {:deferred_commit, "claim", external, _}, 2_000
+      on_exit(fn -> if Process.alive?(external), do: Process.exit(external, :kill) end)
+      %{record_id: lifetime, revision: revision, run_id: run_b} = b
+
+      assert_receive {:deferred_command, ^revision,
+                      %{"record_id" => ^lifetime, "payload" => %{"run_id" => ^run_b}}},
+                     2_000
+
+      assert {:error, :busy} = Server.resume(server, b)
+      assert {:error, :continuation_conflict} = Server.resume(server, a)
+
+      send(external, :commit)
+      assert {:ok, %{run_id: ^run_b, output: "done"}} = Task.await(caller)
+      assert_received :effect
+      assert_received {:model, 1}
+      refute_received :effect
+    end
+
+    if backend != :ets, do: @tag(:postgres)
+    @backend backend
     test "a targeted paused cancellation never adopts a newer C7 revision (#{backend})", ctx do
       namespace = Run.new_id("server-abort-cas")
       {store, durability} = abort_store(@backend, namespace, ctx.store)
@@ -1744,10 +1877,10 @@ defmodule ExAgent.ContinuationServerTest do
 
       server = start_supervised!({Server, opts}, id: :owner)
       assert {:ok, %{output: "accepted"}} = Server.chat(server, "previous")
-      run = approve_turn(server, request)
+      %{run_id: run} = reference = approve_turn(server, request)
 
       :atomics.put(armed, 1, 1)
-      caller = Task.async(fn -> Server.resume(server) end)
+      caller = Task.async(fn -> Server.resume(server, reference) end)
       assert_receive {:before_approved_tool, _}, 2_000
 
       assert {:ok, %{revision: claimed, status: :claimed, effects: [%{kind: :model}]}} =
@@ -1824,8 +1957,8 @@ defmodule ExAgent.ContinuationServerTest do
 
       server = start_supervised!({Server, opts}, id: :owner)
       assert {:ok, %{output: "accepted", messages: history}} = Server.chat(server, "previous")
-      run = approve_turn(server, request)
-      caller = Task.async(fn -> Server.resume(server) end)
+      %{run_id: run} = reference = approve_turn(server, request)
+      caller = Task.async(fn -> Server.resume(server, reference) end)
       assert_receive {:effect_started, effect}, 2_000
       monitor = Process.monitor(effect)
 
@@ -1838,7 +1971,7 @@ defmodule ExAgent.ContinuationServerTest do
 
       assert event.payload.status == :uncertain
       assert {:ok, %{status: :blocked}} = Server.health(server)
-      assert {:error, {:continuation_not_ready, :uncertain}} = Server.resume(server)
+      assert {:error, :continuation_conflict} = Server.resume(server, reference)
 
       assert {:ok,
               %{record_id: record_id, revision: revision, status: :uncertain, effects: effects}} =
@@ -1863,7 +1996,7 @@ defmodule ExAgent.ContinuationServerTest do
       restored = start_supervised!({Server, opts}, id: :restored)
       assert {:ok, %{status: :idle}} = Server.health(restored)
       assert {:ok, ^history} = Server.history(restored)
-      assert {:error, {:continuation_not_ready, :cancelled}} = Server.resume(restored)
+      assert {:error, :continuation_conflict} = Server.resume(restored, reference)
       assert {:ok, %{output: "done"}} = Server.chat(restored, "new turn")
       refute_received {:effect_started, _}
     end
@@ -1890,7 +2023,12 @@ defmodule ExAgent.ContinuationServerTest do
            continuation: %{config() | durability: durability}}
         )
 
-      assert {:ok, %{status: :paused, run_id: run, continuation: %{revision: paused_revision}}} =
+      assert {:ok,
+              %{
+                status: :paused,
+                run_id: run,
+                continuation: %{revision: paused_revision} = reference
+              }} =
                Server.chat(server, "first", request_id: request)
 
       assert_received :effect
@@ -1914,7 +2052,7 @@ defmodule ExAgent.ContinuationServerTest do
       assert {:ok, %{status: :uncertain, pending: 1, continuation: nil}} =
                Server.continuation(server)
 
-      assert {:error, {:continuation_not_ready, :uncertain}} = Server.resume(server)
+      assert {:error, :continuation_conflict} = Server.resume(server, reference)
       assert {:ok, [%Continuation.DeferredCall{run_id: ^run} = call]} = Server.pending(server)
 
       supply = [
@@ -1954,7 +2092,7 @@ defmodule ExAgent.ContinuationServerTest do
 
       refute_received {:exagent_event, %Event{type: :server_request_cancelled, run_id: ^run}}
 
-      assert {:error, {:continuation_not_ready, :cancelled}} = Server.resume(server)
+      assert {:error, :continuation_conflict} = Server.resume(server, reference)
       refute_received {:model, 1}
       refute_received :effect
 
@@ -1997,9 +2135,9 @@ defmodule ExAgent.ContinuationServerTest do
       )
 
     assert {:ok, %{output: "accepted", messages: history}} = Server.chat(server, "previous")
-    run = approve_turn(server, request)
+    %{run_id: run} = reference = approve_turn(server, request)
     Agent.update(control, &%{&1 | block: "claim"})
-    resuming = Task.async(fn -> Server.resume(server) end)
+    resuming = Task.async(fn -> Server.resume(server, reference) end)
     assert_receive {:deferred_commit, "claim", claim, _}, 2_000
     on_exit(fn -> if Process.alive?(claim), do: Process.exit(claim, :kill) end)
 
@@ -2065,15 +2203,15 @@ defmodule ExAgent.ContinuationServerTest do
     ]
 
     loser = start_supervised!({Server, opts}, id: :loser)
-    run = approve_turn(loser, "competing-resume")
+    %{run_id: run} = reference = approve_turn(loser, "competing-resume")
     winner = start_supervised!({Server, opts}, id: :winner)
     :atomics.put(armed, 1, 1)
     Agent.update(control, &%{&1 | block: "claim"})
-    losing = Task.async(fn -> Server.resume(loser) end)
+    losing = Task.async(fn -> Server.resume(loser, reference) end)
     assert_receive {:deferred_commit, "claim", claim, _}, 2_000
     on_exit(fn -> if Process.alive?(claim), do: Process.exit(claim, :kill) end)
 
-    winning = Task.async(fn -> Server.resume(winner) end)
+    winning = Task.async(fn -> Server.resume(winner, reference) end)
     assert_receive {:before_approved_tool, worker}, 2_000
     assert {:ok, %{status: :claimed, revision: revision}} = Server.continuation(winner)
     assert {:error, :continuation_abort_conflict} = Server.abort_run(loser, run)
@@ -3197,12 +3335,14 @@ defmodule ExAgent.ContinuationServerTest do
 
     restored = start_supervised!({Server, opts})
 
-    assert {:ok, %{replayed: true, record: ^approved}} =
+    assert {:ok, %{replayed: true, record: ^approved, continuation: reference}} =
              ExAgent.Test.Review.server_decide(restored, :approve, approval)
 
     refute_received :effect
 
-    assert {:ok, %{status: :succeeded, tool_calls: 1}} = Server.resume(restored, run_opts)
+    assert {:ok, %{status: :succeeded, tool_calls: 1}} =
+             Server.resume(restored, reference, run_opts)
+
     assert_receive :effect, 1_000
     refute_received :effect
   end
@@ -3289,10 +3429,12 @@ defmodule ExAgent.ContinuationServerTest do
 
     assert read_ok!(Server.health(server)).status == :paused
     {:ok, %{record: record}} = Server.continuation(server, diagnostics: true)
-    assert {:ok, _} = ExAgent.Test.Review.server_decide(server, :approve, decision(record))
+
+    assert {:ok, %{continuation: reference}} =
+             ExAgent.Test.Review.server_decide(server, :approve, decision(record))
 
     assert {:ok, %{status: :succeeded, run_id: ^run_id}} =
-             Server.resume(server, Keyword.put(opts, :stream_text, true))
+             Server.resume(server, reference, Keyword.put(opts, :stream_text, true))
 
     assert_receive :effect
 
@@ -3640,10 +3782,10 @@ defmodule ExAgent.ContinuationServerTest do
 
     assert {:ok, %{record: paused}} = Server.continuation(server, diagnostics: true)
 
-    assert {:ok, %{status: :approved}} =
+    assert {:ok, %{status: :approved, continuation: %{run_id: ^run} = reference}} =
              ExAgent.Test.Review.server_decide(server, :approve, decision(paused))
 
-    run
+    reference
   end
 
   defp decision(record) do

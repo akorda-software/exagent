@@ -90,10 +90,12 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
     assert {:error, :continuation_pending} = Server.reset(server)
     assert {:ok, _} = Server.send_message(server, "queued")
     assert read_ok!(Server.health(server)).pending == 1
-    {:ok, _} = ExAgent.Test.Review.server_decide(server, :approve, decision(record))
+
+    {:ok, %{continuation: reference}} =
+      ExAgent.Test.Review.server_decide(server, :approve, decision(record))
 
     assert {:ok, %{status: :succeeded, run_id: ^run_id, request_count: 4, tool_calls: 3}} =
-             Server.resume(server, stream_text: true)
+             Server.resume(server, reference, stream_text: true)
 
     assert_receive {:effect, "child-effect"}
 
@@ -153,8 +155,11 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
     assert :ok = Session.pause(session)
     assert :ok = Session.resume(session)
     {:ok, %{record: record}} = Server.continuation(server, diagnostics: true)
-    {:ok, _} = ExAgent.Test.Review.server_decide(server, :approve, decision(record))
-    assert {:ok, %{status: :succeeded}} = Server.resume(server)
+
+    {:ok, %{continuation: approved}} =
+      ExAgent.Test.Review.server_decide(server, :approve, decision(record))
+
+    assert {:ok, %{status: :succeeded}} = Server.resume(server, approved)
     {:ok, %{reference: reference, status: :completed}} = Session.continuation(session, "worker")
 
     assert {:ok, %{"count" => 1}, "worker"} =

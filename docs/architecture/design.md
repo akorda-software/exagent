@@ -1057,10 +1057,12 @@ el chat busca ese terminal en el buffer del dueño. Abre
 el dueño desde el ámbito y el ID canónico de la fila autorizada. Denegar sin
 motivo registra el mensaje por defecto. El instalador arranca
 Conversations justo después del Repo, antes de Oban, y rechaza un módulo
-`Agents` ajeno sin `server_options/1`. El worker de reanudación devuelve el
-error, y Oban reintenta con backoff hasta 20 veces, si el registro no está
-disponible o la conversación no arranca o no se restaura; la reentrega es
-segura porque C7 nunca repite un efecto sin confirmar. Runtime.pending lee la
+`Agents` ajeno sin `server_options/1`. El chat confirma la decisión y encola
+su referencia C7 v1 en la misma transacción. El worker resuelve el ámbito
+desde la fila autorizada y pasa la referencia a `Server.resume/3`. Descarta
+entregas sin referencia y revisiones obsoletas. Oban reintenta con backoff
+hasta 20 veces si falta el registro de Conversations o falla el arranque o
+la restauración del dueño. Runtime.pending lee la
 caducidad del registro que aporta cada item. Cada item lleva el ID de la
 conversación, el `call_ref` estable y un `operation_id` nuevo por lectura.
 `Continuation.pending/2` entrega el objetivo de decisión con su ID original.
@@ -1687,11 +1689,17 @@ reanudar con Memory añadida si las superan. El retry autorizado usa el
 intent capturado y las peticiones nuevas cargan el ámbito vigente.
 
 *Resultado del run.* `status: :paused` no es final. `continuation` es la referencia
-`%{version: 1, id, record_id, revision, run_id, attempt_id}`; `attempt_id` cambia en cada claim.
+`%{version: 1, id, record_id, revision, run_id, attempt_id}`. `attempt_id` cambia en cada claim.
 Si la persistencia falló, el resultado lleva además `continuation_checkpoint` (token),
 `max_checkpoint_bytes`, `continuation_retention` y `effect_attempts`, y también
-`historical_uncertainty` cuando existe. `run!/3` lanza `ExAgent.RunPaused` con el resultado. `resume*` exige una
-referencia completa; si falta algún campo devuelve `:continuation_conflict` antes de cualquier IO.
+`historical_uncertainty` cuando existe. `run!/3` lanza `ExAgent.RunPaused` con el resultado.
+`Server.resume/3` exige la referencia v1 de la decisión o del resultado
+suministrado. Coteja conversación, vida del registro, run y revisión antes de
+admitir el worker. `attempt_id` es metadato opcional. El claim del agente
+reanuda bajo el CAS de esa vida y revisión y coteja su `run_id` en el Store.
+Un desacuerdo devuelve `:continuation_conflict` en admisión. El dueño que
+pierde el CAS conserva la valla `:superseded`. Los resumers directos que
+usaban los tres campos `id`, `record_id` y `revision` conservan esa forma.
 
 *API administrativa (`ExAgent.Continuation`, siempre sobre un `Store.Scope`).*
 | Función | Efecto | Retorno |
@@ -2790,6 +2798,27 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-26 — Referencia de decisión para reanudaciones del Server (ola 24, punto 1)
+
+- **Problema.** Un trabajo de Oban de la aprobación A ejecutó la tool de B.
+  Las dos aprobaciones pertenecían a la misma conversación.
+- **Decisión.** `Server.resume(server, reference, opts)` recibe la referencia
+  v1 de la decisión y la coteja antes de admitir la ejecución. La transacción
+  del chat encola esa referencia. El claim conserva vida, run y revisión.
+- **Alternativas.** Consultar la pausa vigente o deduplicar por conversación
+  pierde el vínculo con la aprobación que encoló el job. Hacer opcional
+  la referencia conserva ese riesgo para otros hosts con entrega diferida.
+- **Impacto y migración.** Pasar `:continuation` al Server y reemplazar
+  productores y workers del chat antes de reactivar la cola. El worker
+  cancela los jobs sin referencia. Recuperar cada entrega antigua con
+  evidencia de su decisión original o conciliación explícita. Los registros
+  y comandos C7 históricos siguen siendo legibles.
+  [Migración](../guides/migration.md#bind-queued-chat-resumes-to-their-approval)
+- **Evidencia.** La carrera ejecuta B en la base en ETS y PostgreSQL inline
+  y segmentado. La regresión rechaza A y una revisión anterior del mismo
+  run. La prueba del claim conserva vida y revisión y cambia solo el run.
+  Gen-live prueba las dos variantes en un Repo privado con Oban y TestModel.
 
 ### 2026-11-26 — Suite de contrato de snapshots para Stores propios (ola 24, punto 8)
 

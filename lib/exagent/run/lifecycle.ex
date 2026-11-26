@@ -5,7 +5,7 @@ defmodule ExAgent.Run.Lifecycle do
   # continuation writer opening and closing.
 
   alias ExAgent.Message.Part
-  alias ExAgent.Continuation.{GuardrailEvidence, HandoffJournal}
+  alias ExAgent.Continuation.{GuardrailEvidence, HandoffJournal, Record}
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
   alias ExAgent.Observability.OpenTelemetry, as: Observability
@@ -96,11 +96,11 @@ defmodule ExAgent.Run.Lifecycle do
          :ok <- durable_definition(state, opts),
          {:ok, config} when not is_nil(config) <- continuation_config(opts),
          true <- match?(%{id: _, record_id: _, revision: _}, reference),
-         true <- reference.id == config.id,
+         true <- reference.id == config.id and Map.get(reference, :version, 1) === 1,
          {:ok, record} <- ExAgent.Store.load_record(config.store, :agent, config.id),
          :ok <- ExAgent.Continuation.Writer.check_fence(config, record),
-         true <-
-           record["record_id"] == reference.record_id and record["revision"] == reference.revision,
+         reference = Map.put_new(reference, :run_id, record["execution"]["run_id"]),
+         true <- Record.matches_runtime_reference?(record, reference),
          true <- record["execution"]["state"] == "ready",
          {:ok, state, frame, floor} <- ExAgent.Continuation.Frame.restore(state, record, config),
          state = %{state | continuation_frame: frame},
@@ -110,7 +110,11 @@ defmodule ExAgent.Run.Lifecycle do
       state = %{state | continuation_frame: frame}
 
       opts =
-        opts |> Keyword.put(:continuation_record, record) |> Keyword.put(:permission_floor, floor)
+        Keyword.merge(opts,
+          continuation_record: record,
+          continuation_reference: reference,
+          permission_floor: floor
+        )
 
       run_retained(state, opts, observer, admitted)
     else

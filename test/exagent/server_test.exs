@@ -142,8 +142,10 @@ defmodule ExAgent.ServerTest do
     {server, ref} = spawn_monitor(fn -> :ok end)
     assert_receive {:DOWN, ^ref, :process, ^server, :normal}
 
+    reference = %{version: 1, id: "conversation", record_id: "record", run_id: "run", revision: 1}
+
     for {operation, args} <- [
-          {:resume, [[deps: %{private: "value"}]]},
+          {:resume, [reference, [deps: %{private: "value"}]]},
           {:abort, []},
           {:abort_run, ["run-id"]},
           {:set_model, [%Test{label: "private-model"}]},

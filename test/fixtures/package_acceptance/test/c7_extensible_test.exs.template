@@ -59,8 +59,8 @@ defmodule PackageAcceptance.C7ExtensibleTest do
     assert_receive {:custom_event, ^topic, %Event{type: :run_paused}}
     refute_receive {:consumer_effect, _}
     assert {:ok, [request]} = Server.pending(server)
-    assert {:ok, %{status: :approved, pending: 0}} = Server.decide(server, request, :approve, actor: :host, authorize: fn :host, :approve, _ -> {:ok, "human"} end)
-    assert {:ok, %{output: "custom done", request_count: 2, tool_calls: 1}} = Server.resume(server, opts)
+    assert {:ok, %{status: :approved, pending: 0, continuation: reference}} = Server.decide(server, request, :approve, actor: :host, authorize: fn :host, :approve, _ -> {:ok, "human"} end)
+    assert {:ok, %{output: "custom done", request_count: 2, tool_calls: 1}} = Server.resume(server, reference, opts)
     assert_receive {:consumer_effect, 2}
     refute_receive {:consumer_effect, _}
   end

@@ -23,7 +23,8 @@ defmodule ExAgent.Server do
       `reset/2` return `{:error, :busy}`. `send_message/3` and `steer/3` queue
       by default. Pass `queue: false` to `send_message/3` to require an idle Server.
     * `:paused`: a durable continuation waits for `decide/4` or
-      `supply_result/4`, then `resume/2`. Use `abort_run/3` to cancel it.
+      `supply_result/4`, then `resume/3` with the decision's reference.
+      Use `abort_run/3` to cancel it.
     * `:blocked`: the durable continuation needs recovery because its record is
       claimed or uncertain, its last save is unconfirmed, or a continuation run
       failed. Confirm the pending checkpoint, reconcile an outstanding effect
@@ -848,20 +849,36 @@ defmodule ExAgent.Server do
   end
 
   @doc """
-  Resume the pending logical run with fresh host deps/options in a new owned worker.
+  Resume the exact ready revision identified by `reference` in a new owned worker.
+
+  Pass the `:continuation` from `decide/4` or `supply_result/4`. For an
+  explicit recovery, use the reference from the revision verified by the host
+  with `continuation/2`. Delayed callers must keep the original reference.
+  An invalid reference or a different record, run or revision returns
+  `{:error, :continuation_conflict}`. A matching record that cannot resume
+  returns `{:error, {:continuation_not_ready, status}}`. A matching reference
+  can return `{:error, :busy}` while a worker is active. If the owner loses its
+  write fence before the claim commits, the call can return `:superseded`.
+
   Options are `:deps`, `:model_settings`, `:stream_text`, `:tool_call_deltas`,
   `:child_events`, `:estimate_cost`, `:deadline`, `:max_concurrent_requests`, `:max_concurrent_tools`,
   `:permissions`, `:observability`, `:trace_context` and `:timeout` (`:infinity`
-  by default). Use `decide/4` for approval. The run keeps its persisted
-  history and request ID. New admissions use `:idempotency_key`.
+  by default). The run keeps its persisted history and request ID.
 
   If the call exits without a reply, returns `{:error, :result_unconfirmed}`.
-  Check the persisted continuation for the current outcome before resuming again.
+  Check the outcome of the referenced revision before retrying it.
   """
-  def resume(server, opts \\ []) do
+  @spec resume(GenServer.server(), ExAgent.Continuation.continuation_reference(), keyword()) ::
+          {:ok, ExAgent.Result.t()} | {:error, term()}
+  def resume(server, reference, opts \\ []) do
     opts = request_options!(opts, @resume_options)
     timeout = ExAgent.CallTimeout.validate!(Keyword.get(opts, :timeout, :infinity))
-    call!(server, {:activity, {:resume, opts}}, timeout, :result_unconfirmed)
+
+    if Record.runtime_reference?(reference) do
+      call!(server, {:activity, {:resume, reference, opts}}, timeout, :result_unconfirmed)
+    else
+      {:error, :continuation_conflict}
+    end
   end
 
   defp request_options!(opts, allowed) do
@@ -1388,21 +1405,20 @@ defmodule ExAgent.Server do
     end)
   end
 
-  def handle_call({:resume, _}, _from, %{continuation_config: nil} = state),
+  def handle_call({:resume, _, _}, _from, %{continuation_config: nil} = state),
     do: {:reply, {:error, :continuation_not_configured}, state}
 
-  def handle_call({:resume, _}, _from, %{current: current} = state) when not is_nil(current),
-    do: {:reply, {:error, :busy}, state}
+  def handle_call({:resume, %{id: id}, _}, _from, %{agent_id: own_id} = state) when id != own_id,
+    do: {:reply, {:error, :continuation_conflict}, state}
 
-  def handle_call({:resume, _}, _from, %{continuation_checkpoint: token} = state)
+  def handle_call({:resume, _, _}, _from, %{continuation_checkpoint: token} = state)
       when not is_nil(token),
       do: {:reply, {:error, :checkpoint_pending}, state}
 
-  def handle_call({:resume, opts}, from, state) do
+  def handle_call({:resume, reference, opts}, from, state) do
     with :ok <- approve_admission(state, opts),
-         {:ok, %{"execution" => %{"state" => "ready"}} = record, state} <- fenced_record(state) do
-      ref = Record.runtime_reference(record, state.agent_id)
-
+         {:ok, %{"execution" => %{"state" => "ready"}} = record, state} <-
+           fenced_record(state, reference) do
       base =
         case record["execution"]["progress"]["conversation_usage"] do
           nil -> Usage.sum([])
@@ -1412,7 +1428,8 @@ defmodule ExAgent.Server do
       opts = Keyword.put(opts, :request_id, record["execution"]["request_id"])
       pause_trace = record["execution"]["pause_trace"]
 
-      {:noreply, start_run(state, nil, opts, {:call, from}, {:resume, ref, base, pause_trace})}
+      {:noreply,
+       start_run(state, nil, opts, {:call, from}, {:resume, reference, base, pause_trace})}
     else
       {:ok, record, state} ->
         {:reply,
@@ -2400,10 +2417,16 @@ defmodule ExAgent.Server do
   # The record may only differ from the fence because this Server's own attempt
   # advanced it and then ended without reporting (a crashed worker or a failed
   # abort). That attempt's claim is unique, so adopt the stored state.
-  defp fenced_record(state) do
+  defp fenced_record(state, reference \\ nil) do
     case Store.load_record(state.store, :agent, state.agent_id) do
       {:ok, record} ->
         cond do
+          reference && not Record.matches_runtime_reference?(record, reference) ->
+            {:error, :continuation_conflict}
+
+          reference && state.current ->
+            {:error, :busy}
+
           ExAgent.Continuation.Writer.snapshot_fence(record) == state.snapshot_fence ->
             {:ok, record, state}
 
@@ -2413,6 +2436,9 @@ defmodule ExAgent.Server do
           true ->
             {:error, :superseded}
         end
+
+      {:error, :not_found} when not is_nil(reference) ->
+        {:error, :continuation_conflict}
 
       {:error, :not_found} when state.snapshot_fence != :absent ->
         {:error, :superseded}

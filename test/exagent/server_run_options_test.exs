@@ -5,6 +5,8 @@ defmodule ExAgent.ServerRunOptionsTest do
   alias ExAgent.{Event, Message, Models.Test, Permissions, PubSub, Server, Tool}
   alias ExAgent.Message.Part
 
+  @resume_ref %{version: 1, id: "conversation", record_id: "record", run_id: "run", revision: 1}
+
   test "an invalid chat wait cannot enqueue a turn" do
     owner = self()
 
@@ -117,7 +119,7 @@ defmodule ExAgent.ServerRunOptionsTest do
           fn -> Server.chat(server, "go", opts) end,
           fn -> Server.send_message(server, "go", opts) end,
           fn -> Server.steer(server, "go", opts) end,
-          fn -> Server.resume(server, opts) end
+          fn -> Server.resume(server, @resume_ref, opts) end
         ] do
       assert_raise ArgumentError, "run options must be a keyword list", request
     end
@@ -128,8 +130,8 @@ defmodule ExAgent.ServerRunOptionsTest do
 
     for {request, key} <- [
           {fn -> Server.steer(server, "go", queue: false) end, :queue},
-          {fn -> Server.resume(server, request_id: "caller") end, :request_id},
-          {fn -> Server.resume(server, message_history: []) end, :message_history},
+          {fn -> Server.resume(server, @resume_ref, request_id: "caller") end, :request_id},
+          {fn -> Server.resume(server, @resume_ref, message_history: []) end, :message_history},
           {fn -> Server.abort(server, request_id: "caller") end, :request_id},
           {fn -> Server.reset(server, timeout: 1, timeout: 2) end, :timeout}
         ] do
@@ -145,7 +147,7 @@ defmodule ExAgent.ServerRunOptionsTest do
     end
 
     assert {:error, :unavailable} = Server.abort(server, timeout: 10)
-    assert {:error, :unavailable} = Server.resume(server, timeout: 10)
+    assert {:error, :unavailable} = Server.resume(server, @resume_ref, timeout: 10)
     assert {:error, :unavailable} = Server.send_message(server, "go", timeout: 10)
   end
 
@@ -238,14 +240,14 @@ defmodule ExAgent.ServerRunOptionsTest do
 
     assert {:ok, [approval]} = Continuation.pending(store, config.id)
 
-    assert {:ok, _} =
+    assert {:ok, %{continuation: reference}} =
              Continuation.decide(store, approval, :approve,
                actor: :operator,
                authorize: fn :operator, :approve, _ -> {:ok, "operator"} end
              )
 
     assert {:error, %ExAgent.RunError{reason: {:usage_limit_exceeded, :request_limit, 1}}} =
-             Server.resume(server,
+             Server.resume(server, reference,
                usage_limits: %UsageLimits{request_limit: 3, accounting: :estimated}
              )
 
@@ -385,7 +387,7 @@ defmodule ExAgent.ServerRunOptionsTest do
     for request <- [
           fn -> Server.chat(server, "go", max_concurrent_requests: 0) end,
           fn -> Server.send_message(server, "go", stream_text: :yes) end,
-          fn -> Server.resume(server, permissions: :allow) end
+          fn -> Server.resume(server, @resume_ref, permissions: :allow) end
         ] do
       assert_raise ArgumentError, ~r/^invalid run option :/, request
     end

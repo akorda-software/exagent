@@ -451,16 +451,25 @@ defmodule ExAgent.EvalOnlineTest do
 
     assert {:ok, %{status: :paused}} = Server.chat(server, "go", permissions)
     assert {:ok, [first]} = Server.pending(server)
-    assert {:ok, %{status: :approved}} = Server.decide(server, first, :approve, reviewer)
-    assert {:ok, %{status: :paused}} = Server.resume(server, permissions)
+
+    assert {:ok, %{status: :approved, continuation: first_ref}} =
+             Server.decide(server, first, :approve, reviewer)
+
+    assert {:ok, %{status: :paused}} = Server.resume(server, first_ref, permissions)
     assert {:ok, [second]} = Server.pending(server)
     assert first.call_id == second.call_id
     assert first.run_id == second.run_id
     assert first.approval_id != second.approval_id
     refute first.call_ref == second.call_ref
 
-    assert {:ok, %{status: :approved}} = Server.decide(server, second, :deny, reviewer)
-    assert {:ok, %{status: :succeeded, continuation: ref}} = Server.resume(server, permissions)
+    assert {:ok, %{status: :approved, continuation: second_ref}} =
+             Server.decide(server, second, :deny, reviewer)
+
+    assert {:error, :continuation_conflict} = Server.resume(server, first_ref, permissions)
+
+    assert {:ok, %{status: :succeeded, continuation: ref}} =
+             Server.resume(server, second_ref, permissions)
+
     assert_received :target_effect
     refute_received :target_effect
 
@@ -926,7 +935,7 @@ defmodule ExAgent.EvalOnlineTest do
     {:ok, %{record: record}} = Server.continuation(server, diagnostics: true)
     [{id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
 
-    assert {:ok, _} =
+    assert {:ok, %{continuation: approved}} =
              ExAgent.Test.Review.server_decide(server, :approve,
                record_id: record["record_id"],
                revision: record["revision"],
@@ -938,7 +947,7 @@ defmodule ExAgent.EvalOnlineTest do
              )
 
     assert {:ok, %{status: :succeeded, continuation: final_ref}} =
-             Server.resume(server, permissions: permissions)
+             Server.resume(server, approved, permissions: permissions)
 
     assert_received :target_effect
     assert {:ok, %{reference: witness}} = Session.continuation(session, "worker")

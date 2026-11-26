@@ -92,7 +92,7 @@ defmodule ExAgent.ContinuationSessionTest do
     {:ok, %{record: record}} = Server.continuation(server, diagnostics: true)
     [{id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
 
-    assert {:ok, _} =
+    assert {:ok, %{continuation: reference}} =
              ExAgent.Test.Review.server_decide(server, :approve,
                record_id: record["record_id"],
                revision: record["revision"],
@@ -104,9 +104,7 @@ defmodule ExAgent.ContinuationSessionTest do
              )
 
     assert {:ok, %{status: :succeeded}} =
-             Server.resume(server,
-               permissions: Permissions.new!(default: :ask)
-             )
+             Server.resume(server, reference, permissions: Permissions.new!(default: :ask))
   end
 
   defp reject_new_run(session) do

@@ -266,14 +266,14 @@ defmodule ExAgent.PostgresLoadProbe do
               wait_for_pause(run_id)
               {:ok, [approval]} = Server.pending(server)
 
-              {:ok, _} =
+              {:ok, %{continuation: reference}} =
                 Server.decide(server, approval, :approve,
                   actor: :probe,
                   authorize: fn :probe, :approve, _ -> {:ok, "load"} end
                 )
 
               {:ok, %{status: :succeeded, run_id: ^run_id, output: "confirmed"}} =
-                Server.resume(server, permissions: opts[:permissions])
+                Server.resume(server, reference, permissions: opts[:permissions])
 
               receipt
             end)

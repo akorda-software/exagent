@@ -118,7 +118,7 @@ defmodule ExAgent.ContinuationHandoffTest do
     assert {:ok, [approval]} = Continuation.pending(store, c.id)
     assert approval.args == %{"note" => "private original"}
 
-    assert {:ok, _} =
+    assert {:ok, %{continuation: reference}} =
              Continuation.decide(
                store,
                approval,
@@ -131,7 +131,7 @@ defmodule ExAgent.ContinuationHandoffTest do
     server = start_supervised!({Server, opts}, id: :runtime)
 
     assert {:ok, %{status: :paused, run_id: ^run, handoff_target: "specialist"}} =
-             Server.resume(server, permissions: permissions)
+             Server.resume(server, reference, permissions: permissions)
 
     assert_received {:target_request, [%Request{} = seed]}
     assert [%Part.System{}, %Part.User{content: view}] = seed.parts
@@ -159,7 +159,10 @@ defmodule ExAgent.ContinuationHandoffTest do
     assert journal["origin_model"]["model_data"] == %{"index" => 1}
 
     assert {:ok, [%{tool_name: "reserve"} = approval]} = Continuation.pending(store, c.id)
-    assert {:ok, _} = Continuation.decide(store, approval, :approve, @auth)
+
+    assert {:ok, %{continuation: reference}} =
+             Continuation.decide(store, approval, :approve, @auth)
+
     stop_supervised!(:runtime)
 
     server = start_supervised!({Server, opts}, id: :runtime)
@@ -172,7 +175,7 @@ defmodule ExAgent.ContinuationHandoffTest do
               request_count: 3,
               tool_calls: 3,
               model: %TestModel{index: 1}
-            } = result} = Server.resume(server)
+            } = result} = Server.resume(server, reference)
 
     assert_received {:effect, "reserve"}
     refute_received {:effect, _}

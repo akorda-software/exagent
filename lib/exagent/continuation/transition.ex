@@ -375,6 +375,16 @@ defmodule ExAgent.Continuation.Transition do
     end
   end
 
+  # Resumed agents carry the requested run in addition to the lifetime and
+  # revision checked by the CAS. Older claim commands keep their original form.
+  defp reduce(r, "claim", %{"run_id" => run_id} = p, now) do
+    if r["execution"]["run_id"] === run_id do
+      reduce(r, "claim", Map.delete(p, "run_id"), now)
+    else
+      {:error, :continuation_conflict}
+    end
+  end
+
   defp reduce(r, "claim", p, now) do
     e = r["execution"]
 

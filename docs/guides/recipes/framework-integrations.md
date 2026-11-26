@@ -228,8 +228,8 @@ receipts remain the recovery source across owner changes.
 The browser submits an operation ID. The server finds the corresponding held
 request from `Server.pending/1`. The generated `Agents.Chat.decide/4` checks
 scope, owner, request identity and Repo. In one Repo transaction it calls
-`Continuation.decide/4` with the host authorizer and enqueues a resume job
-only when the reply contains a continuation. Approve, deny with a message,
+`Continuation.decide/4` with the host authorizer and enqueues its exact
+continuation reference when the reply contains one. Approve, deny with a message,
 or submit edited arguments if the request offers editing. A denial with an
 empty reason records the default denial message.
 
@@ -261,14 +261,20 @@ user. The example permits approval and denial. Check edit authority separately
 before adding `:edit`. If user IDs are unique only within each tenant, include
 the tenant in the actor ID.
 
-`Agents.ResumeWorker` loads the conversation row from the job's ID and uses
-its owner and ID to call `Server.resume/1` through `Conversations.call/4`
-with `create: false`. A busy Server snoozes for five seconds. Completed and
-cancelled records acknowledge duplicate delivery. When the registry is
+`Agents.ResumeWorker` resolves the owner and ID from the conversation row
+and calls `Server.resume/2` with the job's versioned reference through
+`Conversations.call/4` with `create: false`. The owner and C7 claim check the
+original record, run and revision. A stale reference cancels the job, including
+a duplicate after the revision has advanced. Jobs from older generated chats
+require evidence or explicit recovery.
+[Queue upgrade](../migration.md#bind-queued-chat-resumes-to-their-approval)
+
+A busy Server snoozes for five seconds if the reference still matches.
+When the registry is
 unavailable or the conversation cannot start or restore, the job returns the
-error and Oban retries it with backoff, up to 20 attempts. Redelivery is safe
-because a resume never replays an unconfirmed effect. Other errors cancel the job.
-An uncertain external effect requires reconciliation before another attempt.
+error and Oban retries it with backoff, up to 20 attempts. Other errors cancel
+the job. An uncertain external effect requires reconciliation before another
+attempt.
 
 For standalone runs without a Server, the source checkout includes
 `examples/continuation_integrations/job_dispatch.ex`. Follow the

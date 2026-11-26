@@ -402,7 +402,8 @@ defmodule ExAgent do
   options raise `ArgumentError` before accessing the record, as in `run/3`,
   including at stream construction for `resume_stream/3`.
   With valid configuration, a reference missing `:id`, `:record_id` or `:revision`
-  returns a run error with reason `:continuation_conflict`.
+  returns a run error with reason `:continuation_conflict`. A supplied version
+  and run ID must match the current reference.
   """
   def resume(agent, reference, opts \\ []) do
     opts = Config.run_options!(opts, "run", [:continuation])

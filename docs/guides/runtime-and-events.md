@@ -53,12 +53,15 @@ resolved PID. Losing the connection after dispatch leaves the result unconfirmed
 Reads with no effect, such as `Jobs.status/2`, report any missing reply as
 `{:error, :unavailable}`.
 
-`chat/3` and `resume/2` return `{:error, :result_unconfirmed}` if the call exits
+`chat/3` and `resume/3` return `{:error, :result_unconfirmed}` if the call exits
 without a reply. The turn may still be running or have completed. For `chat/3`, supply and
 keep a `:request_id` to correlate events, and check events or history before
-sending again. `Server.resume/2` uses the request ID from the record. Check the
-continuation with `Continuation.get/2` and [recover an expired claim](durability-and-approvals.md#recover-uncertainty-explicitly)
-before deciding whether to resume the same execution.
+sending again. Pass the reference from the approved decision to
+`Server.resume/3`. It uses the stored request ID and checks the record lifetime,
+run and revision. Preserve that reference when deferring delivery to a worker.
+After a lost reply, check that run with `Continuation.get/2` before retrying
+its exact reference. Recover an expired claim through the operator workflow.
+[Continuation recovery](durability-and-approvals.md#recover-uncertainty-explicitly)
 
 For lazy local activation, supervise a named conversation manager and use a key
 from the application's trusted namespace and stable agent ID.
