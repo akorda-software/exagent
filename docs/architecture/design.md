@@ -667,6 +667,10 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   Un retraso de cuota conocido que no cabe se rechaza en la admisión.
   La primera hoja obtiene el permiso antes de contar la petición y escribir
   el intent C7. Cada intento posterior de Fallback obtiene su propio permiso.
+  Con `:fallback_on_quota_denial`, la hoja prueba disponibilidad local
+  inmediata y respeta la cola existente. Devuelve `:unknown` si el retraso
+  depende de actividad pendiente y carece de estimación. Un Job guarda ese
+  rechazo con el claim retenido y sin un `retry_at` de cuota.
   El despacho comprueba la reserva del scope y el plazo. La caducidad del
   permiso libera cupo si aún no se despachó. El inicio local preserva la
   imputación del intento aunque el limitador procese tarde su aviso. La
@@ -799,9 +803,11 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
     checkpoint cuentan la parte Base64 completa. El host valida el formato
     del audio y su duración.
   - `file_reference` v1 guarda proveedor, URI o ID, MIME y tamaño declarado.
-    `Message.Part.User.file_reference/4` construye la parte canónica.
-    El primer transporte admite PDF en Google con `:gemini_v1` y
-    `:pdf` en la entrada del catálogo. El códec usa
+    `Message.Part.User.file_reference/4` construye la parte con MIME en
+    minúsculas. `ModelProfile.file_references` declara pares de proveedor y
+    MIME con lista vacía por defecto. Fallback publica su intersección.
+    ReqLLM declara PDF en Google con `:gemini_v1` y `:pdf` en la entrada
+    del catálogo. El códec usa la misma condición y llama a
     `ReqLLM.Message.ContentPart.owned_file_id/3`. Stock emite
     `fileData` con `fileUri` y MIME. Historial y C7 leen y escriben la
     referencia. El host comprueba vigencia y acceso para las credenciales
@@ -1323,8 +1329,11 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     exige semántica de input conocida (en Anthropic suma la cache leída y escrita informadas);
     `gen_ai.response.id` solo lo pone el bridge de ReqLLM.
   - En Fallback, `exagent.model_request` conserva los totales lógicos.
-    Cada hoja despachada tiene un `chat {model}` hijo con identidad
-    efectiva, uso y calidad propios. El bridge enriquece ese hijo.
+    La hoja observada tiene un `chat {model}` hijo. El booleano
+    `exagent.attempt.dispatched` pasa a true justo antes del callback.
+    Se comprueba el plazo tras el redactor. El conteo usa los hijos con
+    true. Sus atributos recogen la identidad, el uso y la calidad propios.
+    El bridge enriquece el span de la hoja.
   - Contenido opt-in (`content: true` y `redact`): campos `:system_instructions :input_messages
     :output_messages :tool_arguments :tool_result` → `gen_ai.system_instructions`, `gen_ai.input.messages`,
     `gen_ai.output.messages`, `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result`. El redactor recibe y
@@ -2600,6 +2609,34 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Una consulta bloqueada verifica la caducidad y limpieza.
   Una restauración detenida permite comprobar el plazo del reintento.
   Las pruebas de cupos distinguen la saturación y el gestor ausente.
+
+### 2026-11-26 — Admisión de referencias y despacho en Fallback (ola 22)
+
+- **Problema.** Un modelo propio de Google rechazaba PDFs por referencia.
+  La admisión rechazaba el MIME con mayúsculas. Un redactor podía agotar
+  el plazo y dejar un span cliente sin llamada. La cuota local podía
+  bloquear un Fallback con la política de rechazo activa.
+- **Decisión.** Declarar pares en `ModelProfile.file_references` y
+  comprobar proveedor y MIME en todas las hojas antes del intent.
+  Canonicalizar el MIME del prompt a minúsculas. Marcar el cruce al
+  adaptador después del redactor y su guard de plazo. Con el opt-in,
+  pedir permiso inmediato sin adelantar a la cola FIFO existente.
+- **Alternativas.** Un registro de adaptadores en el core acopla la
+  capacidad al transporte. Abrir el span después del redactor pierde
+  la duración observada. Exigir un plazo para saltar cuota deja la
+  selección sujeta al retraso configurado de cada hoja.
+- **Impacto y migración.** Se mantienen la parte v1, el códec stock y
+  los preflights C7. Los errores del control común se consultan por
+  `RequestError.reason`. Las consultas cuentan hojas con el atributo
+  de despacho en true. Una negativa de demora desconocida mantiene
+  el claim de un Job y usa el diagnóstico existente sin `retry_at`.
+  [Referencias](../guides/migration.md#use-gemini-provider-file-references) ·
+  [Trazas](../guides/migration.md#query-fallback-traces-by-request-or-attempt) ·
+  [Cuota](../guides/migration.md#route-fallback-around-quota-refusals)
+- **Evidencia.** Regresiones de admisión y wire stock en HTTP/SSE.
+  Exportador OTel local con redactor y bridge. Pruebas de FIFO y
+  negativa sin plazo. ETS y PostgreSQL privado cubren el C7 existente
+  y el claim sin espera certificada.
 
 ### 2026-11-26 — Cancelación recuperable de un turno en cola (ola 21)
 

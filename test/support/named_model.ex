@@ -5,7 +5,7 @@ defmodule ExAgent.Test.NamedModel do
   alias ExAgent.Models.Test
   alias ExAgent.RequestError
 
-  defstruct provider: "test", name: "test", script: [], index: 0
+  defstruct provider: "test", name: "test", script: [], index: 0, profile: nil
 
   @impl true
   def system(model), do: model.provider
@@ -14,7 +14,7 @@ defmodule ExAgent.Test.NamedModel do
   def model_name(model), do: model.name
 
   @impl true
-  def profile(_model), do: Test.profile(%Test{})
+  def profile(model), do: Test.profile(%Test{profile: model.profile})
 
   @impl true
   def validate_resume(_model, _messages, _settings, _params), do: :ok

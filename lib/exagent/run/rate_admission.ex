@@ -38,7 +38,8 @@ defmodule ExAgent.Run.RateAdmission do
 
   defp reserve(gate, model) do
     identity = {Model.system(model), Model.model_name(model)}
-    RateLimiter.reserve(gate.name, identity, gate.input, gate.output, gate.scope.deadline)
+    mode = if gate.fallback?, do: :immediate, else: :wait
+    RateLimiter.reserve(gate.name, identity, gate.input, gate.output, gate.scope.deadline, mode)
   catch
     _, _ -> {:error, {:model_request_failed, RequestError.wrap(:invalid_model_identity)}}
   end

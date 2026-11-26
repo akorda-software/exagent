@@ -459,6 +459,34 @@ defmodule ExAgent.DurableJobsTest do
       RateLimiter.release(permit)
     end
 
+    test "an immediate local refusal without a delay keeps the claim for recovery", c do
+      mode(c, :quota_fallback)
+      limiter = start_quota(c, limits: %{"test" => [concurrency: 1]})
+      assert {:ok, permit} = RateLimiter.reserve(limiter, {"test", "test"}, 0, 0, nil)
+      assert :ok = RateLimiter.dispatch(permit)
+      assert :ok = RateLimiter.started(permit)
+
+      id = Durable.new_id()
+      assert {:ok, ^id} = Durable.start(c.h, id, @ref, "input")
+      perform(c, id)
+
+      store = Durable.store(c.h)
+
+      assert {:ok, %{status: :claimed, effects: [], record: saved}} =
+               Continuation.get(store, id, diagnostics: true)
+
+      assert %{"retry_at" => nil, "wait_ms" => "unknown"} =
+               get_in(saved, ~w(execution progress job_refusal))
+
+      perform(c, id)
+
+      assert {:ok, %{status: :claimed, effects: [], record: ^saved}} =
+               Continuation.get(store, id, diagnostics: true)
+
+      refute_received {:model_effect, _}
+      RateLimiter.release(permit)
+    end
+
     test "a deadline that expires before C7 creation closes the unstarted job", c do
       mode(c, :elapsed_deadline)
       id = Durable.new_id()

@@ -73,6 +73,7 @@ defmodule ExAgent.Message do
       Build a v1 provider file reference for a prompt. For a PDF in Gemini,
       pass `:google`, the URI returned by Gemini's Files API,
       `"application/pdf"`, and the declared file size in bytes.
+      Media types have no parameters and are stored in lowercase.
 
       The host verifies ownership, permissions and validity for the model's
       credentials on every run and resume. ExAgent stores the reference as

@@ -31,7 +31,13 @@ defmodule ExAgent.Message.FileReference do
          provider = provider_name(provider),
          true <- provider?(provider) and file_id?(file_id) and media_type?(media_type),
          true <- is_integer(size_bytes) and size_bytes in 1..@max_size_bytes do
-      {:ok, %{canonical | "type" => "file_reference", "provider" => provider}}
+      {:ok,
+       %{
+         canonical
+         | "type" => "file_reference",
+           "provider" => provider,
+           "media_type" => String.downcase(media_type, :ascii)
+       }}
     else
       _ -> :error
     end
@@ -70,6 +76,19 @@ defmodule ExAgent.Message.FileReference do
     end)
   end
 
+  def check_requirements(requirements, provider, supported) do
+    cond do
+      Enum.any?(requirements, fn {owner, _} -> owner != provider end) ->
+        {:error, :file_reference_provider_mismatch}
+
+      Enum.all?(requirements, &(&1 in supported)) ->
+        :ok
+
+      true ->
+        {:error, {:unsupported, :file_reference}}
+    end
+  end
+
   defp provider_name(value) when is_atom(value) and value not in [nil, true, false],
     do: Atom.to_string(value)
 
@@ -88,5 +107,5 @@ defmodule ExAgent.Message.FileReference do
   defp media_type?(value),
     do:
       is_binary(value) and byte_size(value) in 3..127 and
-        Regex.match?(~r/\A[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+\z/, value)
+        Regex.match?(~r/\A[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+\z/, value)
 end

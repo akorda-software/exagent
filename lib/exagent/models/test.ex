@@ -17,6 +17,8 @@ defmodule ExAgent.Models.Test do
     * `:profile` — a custom `ExAgent.ModelProfile` struct. To enable audio
       while keeping the default tool and image capabilities, use
       `%Test{profile: %{ExAgent.Model.profile(%Test{}) | supports_audio_input: true}}`.
+      To accept a PDF reference under the test provider, set
+      `file_references: [{"test", "application/pdf"}]` in the profile.
 
   An initially empty script uses the label or generic response. A nonempty
   script must cover every expected model request, including requests after tools

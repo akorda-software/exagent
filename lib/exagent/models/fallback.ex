@@ -56,11 +56,12 @@ defmodule ExAgent.Models.Fallback do
 
   With `:fallback_on_quota_denial` enabled, a confirmed host rate limiter
   refusal skips the leaf's remaining retries and continues with compatible
-  backups. The default is `false`. The opt-in applies throughout that
+  backups. Local admission checks for capacity without joining the FIFO
+  queue. The default is `false`. The opt-in applies throughout that
   group's subtree. An unacknowledged permit ends the request. If every
   compatible leaf refuses before a dispatch, the run reports the shortest
-  finite quota delay, then `:queue_full` or `:infinity` if no leaf gave a
-  finite delay. Each dispatched attempt uses its own permit.
+  finite quota delay, then `:queue_full`, `:unknown`, or `:infinity` in that
+  order. Each dispatched attempt uses its own permit.
 
   The loop counts one admitted model request however many attempts it makes.
   When a candidate supplies updated state in `RequestError.model`, Fallback
@@ -237,10 +238,20 @@ defmodule ExAgent.Models.Fallback do
       supports_tools: all?.(:supports_tools),
       supports_image_input: all?.(:supports_image_input),
       supports_audio_input: all?.(:supports_audio_input),
+      file_references: common_file_references(profiles),
       supports_image_tool_results: all?.(:supports_image_tool_results),
       supports_json_schema_output: all?.(:supports_json_schema_output),
       accounting_quality: accounting_quality(qualities)
     }
+  end
+
+  defp common_file_references([]), do: []
+
+  defp common_file_references([first | rest]) do
+    Enum.reduce(rest, ModelProfile.file_references(first), fn profile, common ->
+      supported = ModelProfile.file_references(profile)
+      Enum.filter(common, &(&1 in supported))
+    end)
   end
 
   @impl true
@@ -382,7 +393,8 @@ defmodule ExAgent.Models.Fallback do
 
   defp wait_order(wait) when is_integer(wait), do: {0, wait}
   defp wait_order(:queue_full), do: {1, 0}
-  defp wait_order(:infinity), do: {2, 0}
+  defp wait_order(:unknown), do: {2, 0}
+  defp wait_order(:infinity), do: {3, 0}
 
   defp candidate_preflight(child, messages, settings, params, deadline) do
     result =

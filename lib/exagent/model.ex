@@ -95,10 +95,9 @@ defmodule ExAgent.Model do
   and explicit.
   """
 
-  alias ExAgent.{Message, ModelSettings, ModelRequestParameters, RequestError}
+  alias ExAgent.{Message, ModelProfile, ModelSettings, ModelRequestParameters, RequestError}
   alias ExAgent.Message.FileReference
   alias ExAgent.Models.Fallback
-  alias ExAgent.Models.ReqLLM, as: ReqAdapter
 
   @type model :: struct()
   @type messages :: [Message.t()]
@@ -158,11 +157,13 @@ defmodule ExAgent.Model do
   @callback system(model()) :: String.t()
 
   @doc """
-  Declares capabilities (optional; extra capabilities default to false). The core rejects
+  Declares capabilities (optional, with conservative defaults). The core rejects
   function tools and tool-based structured output when `supports_tools` is false.
    Explicit native output requires `supports_json_schema_output: true` before
    request admission. Native JSON/thinking flags do not describe tool-output mode and
-  are not used to silently downgrade it. Streaming requires its own callback.
+  are not used to silently downgrade it. Supported provider file reference pairs
+  belong in the `:file_references` field of `ExAgent.ModelProfile`.
+  Streaming requires its own callback.
   """
   @callback profile(model()) :: ExAgent.ModelProfile.t()
 
@@ -290,20 +291,20 @@ defmodule ExAgent.Model do
     end)
   end
 
-  defp validate_file_targets(%ReqAdapter{} = model, requirements),
-    do: ReqAdapter.validate_file_references(model, requirements)
-
   defp validate_file_targets(model, requirements) do
     provider = system(model)
 
-    reason =
-      if Enum.any?(requirements, fn {owner, _} -> owner != provider end),
-        do: :file_reference_provider_mismatch,
-        else: {:unsupported, :file_reference}
-
-    {:error, RequestError.wrap(reason)}
+    with {:error, reason} <- check_file_profile(model, provider, requirements),
+         do: {:error, RequestError.wrap(reason)}
   catch
     _, _ -> {:error, RequestError.wrap(:invalid_model_identity)}
+  end
+
+  defp check_file_profile(model, provider, requirements) do
+    supported = model |> profile() |> ModelProfile.file_references()
+    FileReference.check_requirements(requirements, provider, supported)
+  catch
+    _, _ -> {:error, :invalid_model_profile}
   end
 
   # --- dispatch ------------------------------------------------------------
@@ -349,8 +350,10 @@ defmodule ExAgent.Model do
         params = %{params | fixture: nil}
         {observation, params} = attempt_observation(model, params)
 
-        ModelAttempt.buffered(observation, model, messages, fn ->
+        ModelAttempt.buffered(observation, model, messages, fn attempt ->
           with :ok <- check_observed_dispatch(observation, params.deadline) do
+            ModelAttempt.dispatched(attempt)
+
             case mod.request(model, messages, settings, params) do
               {:ok, %Message.Response{} = response, %_{} = updated} ->
                 {:ok, normalize_response(response), updated}
@@ -394,8 +397,10 @@ defmodule ExAgent.Model do
                if function_exported?(mod, :request_stream, 4) do
                  {observation, params} = attempt_observation(model, params)
 
-                 ModelAttempt.stream(observation, model, messages, fn ->
+                 ModelAttempt.stream(observation, model, messages, fn attempt ->
                    with :ok <- check_observed_dispatch(observation, params.deadline) do
+                     ModelAttempt.dispatched(attempt)
+
                      case mod.request_stream(model, messages, settings, params) do
                        {:error, _} = error ->
                          [error]

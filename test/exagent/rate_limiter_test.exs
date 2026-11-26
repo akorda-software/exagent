@@ -330,6 +330,52 @@ defmodule ExAgent.RateLimiterTest do
     end
   end
 
+  for stream? <- [false, true] do
+    @tag stream?: stream?
+    test "local quota opt-in skips an exhausted primary without a deadline (stream: #{stream?})",
+         %{clock: clock, stream?: stream?} do
+      primary = {"provider", "primary"}
+      backup = {"provider", "backup"}
+      start(clock, %{primary => [rpm: 1], backup => [rpm: 1]})
+
+      assert {:ok, _} = run(agent(model("primary", :ok)))
+      assert_received {:io, "primary", _}
+      advance(clock, 1000)
+
+      group =
+        Fallback.new(
+          models: [Fallback.new(models: [model("primary", :ok)]), model("backup", :ok)],
+          fallback_on_quota_denial: true
+        )
+
+      ref = events()
+      opts = [stream_text: stream?]
+      task = Task.async(fn -> run(agent(group), opts) end)
+
+      assert {:ok, {:ok, %{request_count: 1}}} =
+               Task.yield(task, 1_500) || Task.shutdown(task, :brutal_kill)
+
+      assert_received {:io, "backup", _}
+
+      assert_received {[:exagent, :rate_limiter, :reject], ^ref, %{wait_ms: 59_000},
+                       %{key: ^primary}}
+
+      refute_received {[:exagent, :rate_limiter, :wait], ^ref, _, _}
+      refute_received {:io, "primary", _}
+
+      task = Task.async(fn -> run(agent(group), opts) end)
+
+      assert {:ok,
+              {:error,
+               %RunError{
+                 reason: {:rate_limited, ^primary, 59_000},
+                 partial: %{request_count: 0}
+               }}} = Task.yield(task, 1_500) || Task.shutdown(task, :brutal_kill)
+
+      refute_received {:io, _, _}
+    end
+  end
+
   test "a delegated agent inherits the root quota before IO", %{clock: clock} do
     start(clock, %{"provider" => [rpm: 1]})
     owner = self()
@@ -620,7 +666,7 @@ defmodule ExAgent.RateLimiterTest do
 
       waiter =
         try do
-          waiter = :gen_server.send_request(server, {:reserve, identity, 1, 0, nil})
+          waiter = :gen_server.send_request(server, {:reserve, identity, 1, 0, nil, :wait})
           send(holder, :leave)
           assert_receive {:DOWN, ^monitor, :process, ^holder, :normal}, 2_000
           waiter
@@ -886,15 +932,19 @@ defmodule ExAgent.RateLimiterTest do
     server = start(clock, %{"provider" => [tpm: 10]}, max_queue: 3)
     identity = {"provider", "a"}
     assert {:ok, held} = RateLimiter.reserve(server, identity, 5, 0, nil)
-    first = :gen_server.send_request(server, {:reserve, identity, 8, 0, nil})
-    expired = :gen_server.send_request(server, {:reserve, identity, 4, 0, soon()})
-    second = :gen_server.send_request(server, {:reserve, identity, 5, 0, deadline()})
+    first = :gen_server.send_request(server, {:reserve, identity, 8, 0, nil, :wait})
+    expired = :gen_server.send_request(server, {:reserve, identity, 4, 0, soon(), :wait})
+    second = :gen_server.send_request(server, {:reserve, identity, 5, 0, deadline(), :wait})
 
     assert {:error, {:rate_limited, "provider", :queue_full}} =
              RateLimiter.reserve(server, identity, 1, 0, nil)
 
     assert {:reply, {:error, :deadline_exceeded}} = :gen_server.receive_response(expired, 2_000)
-    last = :gen_server.send_request(server, {:reserve, identity, 6, 0, nil})
+
+    assert {:error, {:rate_limited, "provider", :unknown}} =
+             RateLimiter.reserve(server, identity, 1, 0, deadline(), :immediate)
+
+    last = :gen_server.send_request(server, {:reserve, identity, 6, 0, nil, :wait})
 
     assert :ok = RateLimiter.finish(held, :unused)
     assert {:reply, {:ok, permit}} = :gen_server.receive_response(first, 2_000)

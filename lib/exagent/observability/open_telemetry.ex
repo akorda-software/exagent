@@ -31,8 +31,10 @@ defmodule ExAgent.Observability.OpenTelemetry do
   tool is the bare operation (`invoke_agent`). `exagent.delegation`,
   `exagent.compaction`, `exagent.checkpoint` and the coordination spans stay
   internal ExAgent spans. Fallback uses an internal `exagent.model_request`
-  span for the logical total and a client `chat` span for each dispatched
-  leaf. `exagent.*` keeps the IDs, `exagent.operation`,
+  span for the logical total and a client `chat` span for each observed
+  leaf. Count the leaves with `exagent.attempt.dispatched=true` as attempts.
+  The flag stays false if a redactor consumes the time before dispatch.
+  `exagent.*` keeps the IDs, `exagent.operation`,
   `exagent.status` (including `paused`), the inclusive run accounting and
   `exagent.continuation.*`. ExAgent responses carry no provider response
   identity, so this module never sets `gen_ai.response.id`; the attached

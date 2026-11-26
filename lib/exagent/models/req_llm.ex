@@ -654,26 +654,25 @@ defmodule ExAgent.Models.ReqLLM do
 
   @impl true
   def profile(model) do
-    {tools, native, image_input, audio_input, images} =
-      with {:ok, resolved} <- Backend.model(model.model),
-           model = settle!(model) do
-        input = (resolved.modalities || %{})[:input] || []
+    default = %ModelProfile{accounting_quality: :normalized}
 
-        {tools_supported?(model, resolved), native_supported?(model, resolved), :image in input,
-         HistoryCodec.supports_audio_input?(resolved.provider, model.profile, input),
-         image_results?(model, resolved)}
-      else
-        _ -> {false, false, false, false, false}
-      end
+    with {:ok, resolved} <- Backend.model(model.model) do
+      model = settle!(model)
+      input = (resolved.modalities || %{})[:input] || []
 
-    %ModelProfile{
-      supports_tools: tools,
-      supports_image_input: image_input,
-      supports_audio_input: audio_input,
-      supports_image_tool_results: images,
-      supports_json_schema_output: native,
-      accounting_quality: :normalized
-    }
+      %{
+        default
+        | supports_tools: tools_supported?(model, resolved),
+          supports_image_input: :image in input,
+          supports_audio_input:
+            HistoryCodec.supports_audio_input?(resolved.provider, model.profile, input),
+          file_references: HistoryCodec.file_references(resolved.provider, model.profile, input),
+          supports_image_tool_results: image_results?(model, resolved),
+          supports_json_schema_output: native_supported?(model, resolved)
+      }
+    else
+      _ -> default
+    end
   rescue
     _ -> %ModelProfile{accounting_quality: :normalized}
   end
@@ -685,28 +684,6 @@ defmodule ExAgent.Models.ReqLLM do
   @impl true
   def validate_resume(model, messages, settings, params),
     do: interaction(model, messages, settings, params, :preflight)
-
-  @doc false
-  def validate_file_references(model, requirements) do
-    with {:ok, resolved} <- Backend.model(model.model) do
-      profile = settle!(model).profile
-      modalities = (resolved.modalities || %{})[:input] || []
-
-      Enum.reduce_while(requirements, :ok, fn requirement, :ok ->
-        case HistoryCodec.check_file_reference(
-               requirement,
-               resolved.provider,
-               profile,
-               modalities
-             ) do
-          :ok -> {:cont, :ok}
-          {:error, reason} -> {:halt, {:error, RequestError.wrap(reason, resolved.provider)}}
-        end
-      end)
-    else
-      {:error, _} -> {:error, RequestError.wrap(:invalid_model, :req_llm)}
-    end
-  end
 
   # --- continuation binding --------------------------------------------------
 

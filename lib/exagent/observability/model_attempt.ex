@@ -5,18 +5,18 @@ defmodule ExAgent.Observability.ModelAttempt do
   alias ExAgent.Observability.OpenTelemetry, as: OTel
   require Model
 
-  def buffered(nil, _model, _messages, dispatch), do: dispatch.()
+  def buffered(nil, _model, _messages, dispatch), do: dispatch.(nil)
 
   def buffered({parent, attrs}, model, messages, dispatch) do
     OTel.around(parent.config, :model, attributes(parent, attrs, model), parent, fn attempt ->
       OTel.messages(attempt, messages)
-      result = dispatch.()
+      result = dispatch.(attempt)
       OTel.attempt_result(attempt, model, response(result), nil)
       result
     end)
   end
 
-  def stream(nil, _model, _messages, dispatch), do: dispatch.()
+  def stream(nil, _model, _messages, dispatch), do: dispatch.(nil)
 
   def stream({parent, attrs}, model, messages, dispatch) do
     attrs = Map.put(attributes(parent, attrs, model), "gen_ai.request.stream", true)
@@ -30,7 +30,7 @@ defmodule ExAgent.Observability.ModelAttempt do
           attempt: attempt,
           model: model,
           pull: fn cmd ->
-            Enumerable.reduce(dispatch.(), cmd, fn event, _ -> {:suspend, event} end)
+            Enumerable.reduce(dispatch.(attempt), cmd, fn event, _ -> {:suspend, event} end)
           end,
           usage: nil
         }
@@ -40,8 +40,14 @@ defmodule ExAgent.Observability.ModelAttempt do
     )
   end
 
-  defp attributes(parent, attrs, model),
-    do: Map.merge(attrs, OTel.model_attributes(parent.config, model))
+  def dispatched(attempt),
+    do: OTel.attributes(attempt, %{"exagent.attempt.dispatched" => true})
+
+  defp attributes(parent, attrs, model) do
+    attrs
+    |> Map.merge(OTel.model_attributes(parent.config, model))
+    |> Map.put("exagent.attempt.dispatched", false)
+  end
 
   # Attach for each pull and cleanup so suspension leaves the caller's
   # logical request context intact. ReqLLM's producer inherits the child.

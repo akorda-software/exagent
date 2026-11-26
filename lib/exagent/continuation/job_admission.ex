@@ -39,14 +39,14 @@ defmodule ExAgent.Continuation.JobAdmission do
   def refusal({:rate_limited, _, ms}) when is_integer(ms) and ms >= 0,
     do: if(Record.timestamp?(ms), do: ms, else: "infinity")
 
-  def refusal({:rate_limited, _, wait}) when wait in [:infinity, :queue_full],
+  def refusal({:rate_limited, _, wait}) when wait in [:infinity, :queue_full, :unknown],
     do: Atom.to_string(wait)
 
   def refusal(:deadline_exceeded), do: "deadline_exceeded"
   def refusal(_), do: nil
 
   def refusal?("deadline_exceeded"), do: true
-  def refusal?(wait), do: quota_wait?(wait)
+  def refusal?(wait), do: schedulable_quota_wait?(wait)
 
   def settle(record, progress, refusal, now) do
     deadline = deadline(record["execution"])
@@ -107,12 +107,16 @@ defmodule ExAgent.Continuation.JobAdmission do
 
   defp valid_refusal?(e, wait, at),
     do:
-      e["state"] in ~w(ready claimed expired cancelled) and quota_wait?(wait) and
+      e["state"] in ~w(ready claimed expired cancelled) and schedulable_quota_wait?(wait) and
         Record.timestamp?(at) and at <= deadline(e)
 
   defp deadline(e), do: min(e["expires_at"], e["deadline_at"] || e["expires_at"])
 
-  def quota_wait?(wait), do: wait in ["infinity", "queue_full"] or Record.timestamp?(wait)
+  def quota_wait?("unknown"), do: true
+  def quota_wait?(wait), do: schedulable_quota_wait?(wait)
+
+  defp schedulable_quota_wait?(wait),
+    do: wait in ["infinity", "queue_full"] or Record.timestamp?(wait)
 
   defp quota_error(ms) when is_integer(ms), do: "rate_limited (#{ms} ms)"
   defp quota_error(wait), do: "rate_limited (#{wait})"

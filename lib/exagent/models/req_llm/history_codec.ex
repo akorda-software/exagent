@@ -588,29 +588,19 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
   def supports_audio_input?(:google, :gemini_v1, modalities), do: :audio in modalities
   def supports_audio_input?(_, _, _), do: false
 
-  def check_file_reference({owner, media_type}, provider, profile, modalities) do
-    cond do
-      owner != Atom.to_string(provider) ->
-        {:error, :file_reference_provider_mismatch}
+  def file_references(:google, :gemini_v1, modalities),
+    do: if(:pdf in modalities, do: [{"google", "application/pdf"}], else: [])
 
-      provider == :google and profile == :gemini_v1 and media_type == "application/pdf" and
-          :pdf in modalities ->
-        :ok
-
-      true ->
-        {:error, {:unsupported, :file_reference}}
-    end
-  end
+  def file_references(_, _, _), do: []
 
   defp file_reference_content!(part, target) do
-    with {:ok, reference} <- FileReference.normalize(part),
-         media_type = reference["media_type"],
+    with {:ok, %{"provider" => owner, "media_type" => media_type} = reference} <-
+           FileReference.normalize(part),
          :ok <-
-           check_file_reference(
-             {reference["provider"], media_type},
-             target.provider,
-             target.profile,
-             target.input_modalities
+           FileReference.check_requirements(
+             [{owner, media_type}],
+             Atom.to_string(target.provider),
+             file_references(target.provider, target.profile, target.input_modalities)
            ) do
       Content.owned_file_id(reference["file_id"], target.provider,
         media_type: media_type,

@@ -21,11 +21,18 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 - `Models.Fallback.new/1` accepts `fallback_on_quota_denial: true` for
   confirmed local and shared limiter refusals in buffered and streamed runs.
+  Opted-in leaves check immediate local capacity, including without a run
+  deadline. When the limiter lacks a delay estimate, it returns `:unknown`
+  and durable Jobs retain the claim for host recovery.
   All-leaf refusals before the first intent keep the shortest certified
   retry delay for durable Jobs.
   [Migration](guides/migration.md#route-fallback-around-quota-refusals)
 
 - Attach a Gemini-hosted PDF with `Message.Part.User.file_reference/4`.
+  `ModelProfile.file_references` declares supported provider and MIME pairs.
+  ReqLLM qualifies Gemini PDFs with catalogue PDF input. Custom models and
+  TestModel can declare their own pairs. Reference MIME values are canonical
+  lowercase.
   History and C7 retain the versioned metadata. An incompatible model or
   Fallback leaf fails before dispatch. Handoffs require the destination's
   `share_file_references: true` grant. The host owns file validity and access.
@@ -647,7 +654,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 - Observed Fallback requests have an internal `exagent.model_request`
   span for the logical accounting and a client `chat {model}` span per
-  dispatched leaf. The integrated ReqLLM bridge enriches each leaf's span.
+  observed leaf. Count attempts with the boolean
+  `exagent.attempt.dispatched=true`, set at model callback entry. A
+  redactor can exhaust the deadline before entry. The integrated ReqLLM
+  bridge enriches each dispatched leaf's span.
   [Migration](guides/migration.md#query-fallback-traces-by-request-or-attempt)
 
 - Stop, Server attach/detach, Jobs cancel and MCP server close accept the

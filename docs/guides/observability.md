@@ -421,10 +421,13 @@ The default tracer resolves the live provider for each span. If you pass a
 ### Fallback requests and provider attempts
 
 An admitted Fallback request has an internal `exagent.model_request` span
-under its run. Each dispatched leaf, including a retry, has its own client
-`chat {model}` span under that request. The request ID is shared by the
-parent and its attempts. Each attempt identifies its provider and requested
-model and carries its own response metadata, reported usage and quality.
+under its run. Each leaf that enters observation, including a retry, has
+its own client `chat {model}` span. The request ID is shared by the parent
+and its leaves. Count dispatched attempts by filtering for the boolean
+`exagent.attempt.dispatched=true`. It becomes true on entry to the model
+callback. It remains false if a redactor consumes the remaining deadline.
+A dispatched span identifies its provider and model, and carries its own
+response metadata, reported usage and quality when available.
 Preflight skips, quota refusals and fixture replays produce no attempt span.
 With content enabled, each attempt uses the same redactor and limits for
 its input and output. A request without Fallback keeps its single client span.

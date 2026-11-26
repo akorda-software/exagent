@@ -13,8 +13,9 @@ defmodule ExAgent.ReqLLMGeminiTest do
   alias ExAgent.Message.Part
   alias ExAgent.Message.Part.User
   alias ExAgent.Models.Fallback
+  alias ExAgent.Models.Test, as: TestModel
   alias ExAgent.Models.ReqLLM, as: Adapter
-  alias ExAgent.Test.{MCPHTTPServer, WAV}
+  alias ExAgent.Test.{MCPHTTPServer, NamedModel, WAV}
 
   @modes [:buffered, :stream, :fragmented]
   @model_id "gemini-3.5-flash-lite"
@@ -385,9 +386,10 @@ defmodule ExAgent.ReqLLMGeminiTest do
       url = serve(@file_reference_mode, [final("read"), final("read again")])
       agent = ExAgent.new(model: model(url))
       stream? = @file_reference_mode == :stream
+      reference = %{@pdf_reference | "media_type" => "Application/PDF"}
 
       assert {:ok, %{output: "read", messages: history}} =
-               ExAgent.run(agent, [@pdf_reference],
+               ExAgent.run(agent, [reference],
                  stream_text: stream?,
                  max_history_bytes: 8192
                )
@@ -418,7 +420,7 @@ defmodule ExAgent.ReqLLMGeminiTest do
       version: 1,
       provider: :google,
       file_id: @pdf_uri,
-      media_type: "application/pdf",
+      media_type: "application/PDF",
       size_bytes: 40_000_000
     }
 
@@ -435,6 +437,7 @@ defmodule ExAgent.ReqLLMGeminiTest do
   test "file references are versioned and spend the retained metadata budget" do
     agent = ExAgent.new(model: model(serve(:buffered, [])))
     assert User.file_reference(:google, @pdf_uri, "application/pdf", 40_000_000) == @pdf_reference
+    assert User.file_reference(:google, @pdf_uri, "Application/PDF", 40_000_000) == @pdf_reference
 
     atoms = %{@pdf_reference | "type" => :file_reference, "provider" => :google}
     assert {:ok, [@pdf_reference]} = User.normalize_content([atoms])
@@ -444,6 +447,7 @@ defmodule ExAgent.ReqLLMGeminiTest do
           %{@pdf_reference | "provider" => nil},
           %{@pdf_reference | "file_id" => "private\nURI"},
           %{@pdf_reference | "media_type" => "invalid"},
+          %{@pdf_reference | "media_type" => "application/PDF; charset=utf-8"},
           %{@pdf_reference | "size_bytes" => 0},
           %{@pdf_reference | "size_bytes" => 9_007_199_254_740_992},
           Map.put(@pdf_reference, "data", "cGRm"),
@@ -467,6 +471,90 @@ defmodule ExAgent.ReqLLMGeminiTest do
     end
 
     assert [] = requests()
+  end
+
+  @tag :file_reference
+  test "custom adapters declare file references for their own system in both modes" do
+    pairs = [{"google", "application/pdf"}]
+    default = Model.profile(%TestModel{})
+    profile = %{default | file_references: pairs}
+    owner = self()
+
+    google = %NamedModel{
+      provider: "google",
+      profile: profile,
+      script: [
+        fn messages, _ ->
+          send(owner, {:custom_reference, messages})
+          "read by custom adapter"
+        end
+      ]
+    }
+
+    gemini = model(serve(:buffered, []))
+    group = Fallback.new(models: [google, Fallback.new(models: [gemini, google])])
+    undeclared = %{google | profile: nil}
+    incompatible = Fallback.new(models: [google, Fallback.new(models: [gemini, undeclared])])
+
+    for stream? <- [false, true] do
+      for selected <- [google, group] do
+        assert {:ok, %{output: "read by custom adapter", request_count: 1}} =
+                 ExAgent.run(ExAgent.new(model: selected), [@pdf_reference], stream_text: stream?)
+
+        assert_received {:custom_reference,
+                         [%Message.Request{parts: [%User{content: [@pdf_reference]}]}]}
+      end
+
+      for {selected, reason} <- [
+            {incompatible, {:unsupported, :file_reference}},
+            {%{google | provider: "other"}, :file_reference_provider_mismatch}
+          ] do
+        assert {:error,
+                %{
+                  reason: {:model_request_failed, %RequestError{reason: ^reason}},
+                  partial: %{request_count: 0}
+                }} =
+                 ExAgent.run(ExAgent.new(model: selected), [@pdf_reference], stream_text: stream?)
+
+        refute_received {:custom_reference, _}
+      end
+    end
+
+    assert Model.profile(gemini).file_references == pairs
+    assert Model.profile(group).file_references == pairs
+    assert Model.profile(incompatible).file_references == []
+
+    history = [Message.new_request([%User{content: [@pdf_reference]}])]
+    params = %ModelRequestParameters{}
+    assert :ok = Model.validate_resume(group, history, nil, params)
+
+    assert {:error, %RequestError{reason: {:unsupported, :file_reference}}} =
+             Model.validate_resume(incompatible, history, nil, params)
+
+    assert [] = requests()
+  end
+
+  @tag :file_reference
+  test "TestModel admits only declared MIME types for test references" do
+    pdf = User.file_reference(:test, "files/fixture", "application/pdf", 17)
+    default = Model.profile(%TestModel{})
+    profile = %{default | file_references: [{"test", "application/pdf"}]}
+    agent = ExAgent.new(model: %TestModel{label: "read", profile: profile})
+
+    assert {:ok, %{output: "read", request_count: 1}} =
+             ExAgent.run(agent, [pdf], stream_text: true)
+
+    for {candidate, prompt} <- [
+          {%TestModel{}, [pdf]},
+          {agent.model, [pdf, %{pdf | "media_type" => "text/plain"}]}
+        ] do
+      assert {:error,
+              %{
+                reason:
+                  {:model_request_failed, %RequestError{reason: {:unsupported, :file_reference}}},
+                partial: %{request_count: 0}
+              }} = ExAgent.run(ExAgent.new(model: candidate), prompt)
+    end
   end
 
   @tag :file_reference

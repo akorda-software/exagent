@@ -82,7 +82,8 @@ defmodule ExAgent.RunError do
 
   A quota refusal gives `{:rate_limited, key, wait}`. The wait is a
   delay in milliseconds, `:infinity` for an impossible reservation or
-  unschedulable cooldown, or `:queue_full`. A stopped limiter gives
+  unschedulable cooldown, `:queue_full`, or `:unknown` when immediate local
+  admission is blocked and the limiter cannot estimate the wait. A stopped limiter gives
   `:rate_limiter_unavailable`. An unacknowledged shared permit gives the same
   error while there is time left on the attempt. A confirmed missing PostgreSQL
   quota schema gives `{:rate_limiter_migration_required, 1}`. Apply the quota

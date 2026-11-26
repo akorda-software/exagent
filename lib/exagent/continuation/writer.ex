@@ -1266,7 +1266,8 @@ defmodule ExAgent.Continuation.Writer do
     if s.config[:job_result] == true and execution["attempt_id"] == attempt and
          execution["run_id"] == run_id and JobAdmission.job?(s.record) do
       cond do
-        certified_preparation? and JobAdmission.initial?(s.record) ->
+        certified_preparation? and JobAdmission.initial?(s.record) and
+            JobAdmission.refusal?(refusal) ->
           budget = Budget.refund(execution["progress"], elapsed(s))["active_budget"]
           payload = worker(s, %{"refusal" => refusal, "active_budget" => budget})
           {reply, s} = write(s, "job_refuse_request", payload)

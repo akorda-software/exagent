@@ -200,6 +200,8 @@ defmodule ExAgent.Observability.ReqLLMBridgeTest do
       assert logical.parent == run.id
       assert first.parent == logical.id and second.parent == logical.id
       assert first.trace == run.trace and second.trace == run.trace
+      assert first.attrs["exagent.attempt.dispatched"] == true
+      assert second.attrs["exagent.attempt.dispatched"] == true
       assert first.attrs["error.status"] == 429
       assert first.attrs["exagent.status"] == "failed"
       assert second.attrs["gen_ai.response.model"] == "backup-fixture"

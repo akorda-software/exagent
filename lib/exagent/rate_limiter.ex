@@ -16,6 +16,8 @@ defmodule ExAgent.RateLimiter do
   The default limiter coordinates a FIFO queue on this node. The one-minute
   window rounds expiry up to the next second. The queue holds at most
   `:max_queue` waiters per key (default 1024).
+  Fallback's `:fallback_on_quota_denial` policy requests immediate admission.
+  It leaves queued callers in order and returns a refusal if capacity is busy.
   A zero-argument `:clock` can supply monotonic milliseconds for quota time.
   Reservation, authorization and settlement replies share the run deadline
   on the VM monotonic clock. An unused permit expires at that deadline.
@@ -155,14 +157,14 @@ defmodule ExAgent.RateLimiter do
   defp label?(s), do: is_binary(s) and byte_size(s) in 1..256 and String.valid?(s)
 
   @doc false
-  def reserve(name, identity, input, output, deadline) do
+  def reserve(name, identity, input, output, deadline, mode \\ :wait) do
     if remaining(deadline) == 0,
       do: @deadline_error,
-      else: reserve_before_deadline(name, identity, input, output, deadline)
+      else: reserve_before_deadline(name, identity, input, output, deadline, mode)
   end
 
-  defp reserve_before_deadline(name, identity, input, output, deadline) do
-    case call(name, {:reserve, identity, input, output, deadline}, deadline) do
+  defp reserve_before_deadline(name, identity, input, output, deadline, mode) do
+    case call(name, {:reserve, identity, input, output, deadline, mode}, deadline) do
       {:shared, shared, key, limits, tokens} ->
         {:ok, Shared.permit(shared, key, limits, tokens, deadline)}
 
@@ -310,7 +312,11 @@ defmodule ExAgent.RateLimiter do
   def init(state), do: {:ok, state}
 
   @impl true
-  def handle_call({:reserve, {provider, _} = identity, input, output, deadline}, from, state) do
+  def handle_call(
+        {:reserve, {provider, _} = identity, input, output, deadline, mode},
+        from,
+        state
+      ) do
     key = if Map.has_key?(state.buckets, identity), do: identity, else: provider
     bucket = state.buckets[key]
 
@@ -331,6 +337,7 @@ defmodule ExAgent.RateLimiter do
         now = state.clock.()
         bucket = prune(bucket, now)
         wait = delay(bucket, tokens, now)
+        queue_empty? = :gb_trees.is_empty(bucket.queue)
 
         cond do
           error = refusal(key, wait, remaining(deadline)) ->
@@ -339,12 +346,16 @@ defmodule ExAgent.RateLimiter do
           :gb_trees.size(bucket.queue) >= state.max_queue ->
             {:reply, reject(key, :queue_full), state}
 
+          mode == :immediate and (wait != 0 or not queue_empty?) ->
+            refusal_wait = if wait == 0, do: :unknown, else: wait
+            {:reply, reject(key, refusal_wait), put_in(state.buckets[key], bucket)}
+
           true ->
             ref = Process.monitor(elem(from, 0))
             item = %{from: from, ref: ref, tokens: tokens, deadline: deadline}
             state = track_deadline(state, deadline, ref)
 
-            if wait == 0 and :gb_trees.is_empty(bucket.queue) do
+            if wait == 0 and queue_empty? do
               {state, bucket} = grant(state, key, bucket, item)
               {:noreply, put_in(state.buckets[key], bucket)}
             else

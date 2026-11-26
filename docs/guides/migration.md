@@ -95,11 +95,15 @@ To observe background settlement retries, subscribe to
 ### Route Fallback around quota refusals
 
 Set `fallback_on_quota_denial: true` when building a Fallback group to
-continue after a confirmed local or shared refusal. The default stops on the
-first refusal. An initial refusal from every compatible leaf reports the
-shortest certified delay in the existing `{:rate_limited, key, wait}` tuple.
-The key can identify a backup. Eligible durable Jobs defer using that
-delay. Use the existing continuation definitions and database schema.
+continue after a confirmed local or shared refusal. Opted-in leaves check
+immediate local capacity even without a run deadline. Keep the default
+policy for FIFO waiting and a stop at the first refusal. An initial refusal
+from every compatible leaf reports the shortest certified delay in
+`{:rate_limited, key, wait}`. The key can identify a backup. Handle
+`:unknown` when immediate local admission lacks a delay estimate.
+Eligible durable Jobs defer using a schedulable wait. A held claim with
+an unknown wait records `wait_ms: "unknown"` and a null `retry_at` in the
+existing diagnostic. Upgrade readers before writing it.
 [Fallback quota configuration](models-and-limits.md#fall-back-after-a-confirmed-quota-refusal)
 
 ### Emit explicit model finishes
@@ -1442,9 +1446,10 @@ or `:drop`; see [Observability](observability.md#3-privacy-before-export).
 For logical request counts and totals, query `exagent.model_request` and its
 `exagent.usage.*` and `exagent.cost.*` attributes. Group the child
 `chat {model}` spans by parent or `exagent.model_request_id` for provider
-attempts. Their GenAI attributes describe each leaf. Expect multiple client
-spans after a retry and zero for a fixture replay. Non-Fallback requests
-keep the existing `chat {model}` span.
+attempts. Include leaves with boolean `exagent.attempt.dispatched=true`
+in attempt counts. A false value records a leaf that stopped before the
+model callback. Expect multiple client spans after a retry and zero for
+a fixture replay. Non-Fallback requests keep the existing `chat {model}` span.
 [Fallback span hierarchy](observability.md#fallback-requests-and-provider-attempts)
 
 ### Link paused and resumed traces
@@ -1802,6 +1807,13 @@ in any Fallback leaf fails before dispatch with
 `RequestError.reason == :file_reference_provider_mismatch`. Apply the host's
 file permission and expiry checks for active credentials on every run and
 resume.
+
+Custom adapters that handle references declare `file_references` on
+`ModelProfile`. Use pairs of strings such as `{"google", "application/pdf"}`
+with the adapter's own system and the lowercase MIME. TestModel uses
+`"test"` and its existing `:profile` option. ExAgent lowercases MIME from
+new reference parts. Match core admission errors on `RequestError.reason`.
+These errors carry `provider: nil`.
 
 Use `share_file_references: true` to allow forwarding to an authorized
 destination. Upgrade history and C7 readers before writing these parts or

@@ -402,8 +402,9 @@ ExAgent.run(agent, [%{type: :text, text: "Summarize the report."}, reference])
 The part is a portable map with `type: "file_reference"`, `version: 1`,
 `provider`, `file_id`, `media_type` and `size_bytes`. ExAgent bounds
 and validates the metadata. The ID is an opaque URI or ID of up to 2,048
-UTF-8 bytes. The host supplies the positive declared size in bytes. Gemini
-receives the URI and MIME in `fileData`.
+UTF-8 bytes. The host supplies the positive declared size in bytes. MIME
+types are case-insensitive and stored in lowercase. Parameters are invalid.
+Gemini receives the URI and MIME in `fileData`.
 
 Verify ownership, validity, file size and access for the effective
 credential scope before running or resuming. Keep the file available under
@@ -412,11 +413,17 @@ history budget, handoff budget and C7 storage account for the retained
 metadata. Provider usage depends on the document. Restoring a history or
 continuation reads the reference from the record. The PDF stays at Gemini.
 
-`RequestError.reason` is `:file_reference_provider_mismatch` if the effective
-model or any Fallback leaf has a different provider. `{:unsupported,
-:file_reference}` identifies an unqualified transport, input modality or MIME.
-Both failures precede model dispatch. `foreign_history: :portable` does not
-change the ownership of a file reference.
+Check `Model.profile(model).file_references` when selecting attachments.
+Custom adapters declare accepted pairs as `file_references: [{"google",
+"application/pdf"}]` in their `ModelProfile`, using their own `system/1` and
+lowercase MIME strings. The default is an empty list. Fallback exposes the
+intersection of its leaves.
+
+Admission checks the effective request and its history before writing a
+model intent. A leaf with a different owning provider returns
+`RequestError.reason == :file_reference_provider_mismatch`. A leaf missing the
+pair returns `{:unsupported, :file_reference}`. Portable response history
+still preserves the file's original owner.
 
 Keep the full JSON history and C7 records in the host's trust boundary.
 Text projections omit the ID. Export events with `ExAgent.Event.strip_content/1`.
@@ -1043,22 +1050,27 @@ model =
   )
 
 agent = ExAgent.new(model: model, rate_limiter: MyApp.ModelQuota)
+deadline = System.monotonic_time(:millisecond) + 5_000
+ExAgent.run(agent, "Summarize the report.", deadline: deadline)
 ```
 
 Assign independent quota keys to the candidates. Buffered and streamed
 requests skip remaining retries on a leaf when the limiter confirms a
 refusal. The option applies throughout the group's subtree. A local queue
-still waits according to its configured policy. A lost acknowledgement,
-unavailable limiter or expired deadline ends selection.
+continues to serve its waiters in order. Opted-in leaves request immediate
+capacity, with or without `deadline:`. The example uses a deadline to bound
+the run and its quota acknowledgements. A lost acknowledgement, unavailable
+limiter or expired deadline ends selection.
 
 If all compatible leaves refuse before a dispatch, the run returns
-`{:rate_limited, key, wait}` for the shortest finite delay. If no leaf
-supplies a finite delay, a full queue takes precedence over `:infinity`.
+`{:rate_limited, key, wait}` for the shortest finite delay. When all waits
+are nonnumeric, the order is `:queue_full`, `:unknown`, then `:infinity`.
 If a provider attempt already failed and the rest are refused or
 incompatible, the run keeps the last provider error and its usage evidence.
 Refused leaves consume no permit and add no unknown model usage. The
-first granted permit still precedes the logical request and C7 intent, so
-an eligible durable Job can defer an initial all-leaf refusal.
+first granted permit still precedes the logical request and C7 intent. An
+eligible durable Job can defer an initial all-leaf refusal with a
+schedulable wait. An unknown wait leaves the claim for host recovery.
 
 ### Quota errors and deadlines
 
@@ -1066,6 +1078,8 @@ A known quota delay that cannot fit the run deadline gives
 `{:rate_limited, key, wait_ms}` immediately. A request larger than the entire
 TPM budget gives `:infinity`. A full queue gives `:queue_full`. The
 `:max_queue` child option defaults to 1024 waiting callers per key.
+Immediate local admission returns `:unknown` if blocked by running
+attempts or queued callers without a known delay.
 A configured limiter that is down gives `:rate_limiter_unavailable`.
 
 Reservation, authorization and terminal settlement share the remaining run

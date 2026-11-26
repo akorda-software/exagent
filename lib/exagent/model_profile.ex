@@ -11,6 +11,9 @@ defmodule ExAgent.ModelProfile do
   - `supports_image_input` — user image attachments, used when projecting a handoff.
   - `supports_audio_input` — user audio attachments. The adapter checks each
     attachment against its supported MIME types and limits.
+  - `file_references` — pairs of provider and MIME strings accepted for user
+    file references. Use the model's `c:ExAgent.Model.system/1` as the provider
+    and lowercase MIME strings such as `"application/pdf"`. The default is empty.
   - `supports_image_tool_results` — inline images inside a tool response.
   - `supports_json_schema_output` — `output_mode: :native`. It does not disable
     Ecto output through a tool.
@@ -26,20 +29,29 @@ defmodule ExAgent.ModelProfile do
   defstruct supports_tools: false,
             supports_image_input: false,
             supports_audio_input: false,
+            file_references: [],
             supports_image_tool_results: false,
             supports_json_schema_output: false,
             accounting_quality: :unknown
 
   @type accounting_quality :: :exact | :normalized | :estimated | :unknown
+  @type file_reference :: {provider :: String.t(), media_type :: String.t()}
 
   @type t :: %__MODULE__{
           supports_tools: boolean(),
           supports_image_input: boolean(),
           supports_audio_input: boolean(),
+          file_references: [file_reference()],
           supports_image_tool_results: boolean(),
           supports_json_schema_output: boolean(),
           accounting_quality: accounting_quality()
         }
+
+  @doc false
+  def file_references(%__MODULE__{file_references: references}) when is_list(references),
+    do: if(List.improper?(references), do: [], else: references)
+
+  def file_references(_), do: []
 
   @doc false
   def check_request(%__MODULE__{supports_json_schema_output: supported}, _, %{

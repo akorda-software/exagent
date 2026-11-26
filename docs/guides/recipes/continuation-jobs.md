@@ -239,6 +239,8 @@ A full local queue (`:queue_full`) uses one second. An unschedulable wait
 (`:infinity`) waits for expiry. The wait also stops scheduling attempts if
 the C7 journal has only enough receipts left to close. A snooze preserves
 the job's request allowance and remaining active-time budget.
+An immediate local refusal with an unknown delay keeps the claim for host
+recovery and records the refusal with no quota retry time.
 
 A certified `:deadline_exceeded` or exhaustion of the job's active-time
 budget closes the first attempt as `:expired`. If the job's wall deadline

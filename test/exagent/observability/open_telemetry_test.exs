@@ -526,6 +526,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
         assert attempt.kind == :client
         assert attempt.parent_id == logical.id and attempt.trace_id == run.trace_id
         assert attempt.attrs["gen_ai.operation.name"] == "chat"
+        assert attempt.attrs["exagent.attempt.dispatched"] == true
 
         assert attempt.attrs["exagent.model_request_id"] ==
                  logical.attrs["exagent.model_request_id"]
@@ -551,6 +552,48 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
       assert second.attrs["exagent.status"] == "succeeded"
       refute Map.has_key?(second.attrs, "gen_ai.usage.cache_read.input_tokens")
       assert OpenTelemetry.current_model_span() == nil
+    end
+
+    @tag stream?: stream?
+    test "Fallback marks the leaf span when input redaction exhausts its deadline (stream: #{stream?})",
+         %{tracing: tracing, stream?: stream?} do
+      owner = self()
+
+      leaf = %TestModel{
+        script: [
+          fn _, _ ->
+            send(owner, :adapter_invoked)
+            "unexpected reply"
+          end
+        ]
+      }
+
+      deadline = System.monotonic_time(:millisecond) + 750
+
+      redact = fn field, _ ->
+        if field == :input_messages and OpenTelemetry.current_model_span() do
+          send(owner, :redacting_leaf)
+          Process.sleep(max(0, deadline - System.monotonic_time(:millisecond)) + 1)
+        end
+
+        :drop
+      end
+
+      tracing = %{tracing | content: true, redact: redact}
+      agent = ExAgent.new(model: Fallback.new(models: [leaf]), observability: tracing)
+
+      assert {:error, %RunError{reason: :deadline_exceeded}} =
+               ExAgent.run(agent, "request", stream_text: stream?, deadline: deadline)
+
+      assert_received :redacting_leaf
+      refute_received :adapter_invoked
+      spans = collect(3)
+      [logical] = kind(spans, :model_request)
+      [leaf_span] = kind(spans, :model)
+      assert leaf_span.parent_id == logical.id
+      assert leaf_span.name == "chat test"
+      assert leaf_span.attrs["exagent.attempt.dispatched"] == false
+      refute Enum.any?(Map.keys(leaf_span.attrs), &String.starts_with?(&1, "gen_ai.usage."))
     end
   end
 
