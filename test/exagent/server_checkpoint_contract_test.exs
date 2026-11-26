@@ -143,6 +143,7 @@ defmodule ExAgent.ServerCheckpointContractTest do
 
     assert_receive :validated
     assert_receive {:save_attempt, :agent, ^server, snapshot}
+    assert snapshot.accepted_rows == [[1, "accepted"]]
 
     assert {:ok, %{items: ["ask", nil], head: cursor}} =
              Server.history_page(server, projection: :chat)
@@ -163,6 +164,12 @@ defmodule ExAgent.ServerCheckpointContractTest do
       assert {:ok, %{items: ["ask", "accepted"]}} =
                Server.history_page(server, projection: projection)
     end
+
+    {:ok, restored} =
+      Server.start_link([agent: agent, agent_id: snapshot.agent_id] ++ opts(store))
+
+    assert {:ok, %{items: ["ask", "accepted"]}} = Server.history_page(restored, projection: :chat)
+    refute_received :validated
   end
 
   test "a snapshot save conflict returns the completed outcome and stops the Server" do

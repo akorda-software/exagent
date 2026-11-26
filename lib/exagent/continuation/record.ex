@@ -103,11 +103,17 @@ defmodule ExAgent.Continuation.Record do
   def snapshot(_, _), do: {:error, :invalid_snapshot}
 
   @doc false
-  def validate_decoded_snapshot(%Snapshot{message_history: history} = snapshot, id) do
+  def validate_decoded_snapshot(%Snapshot{} = snapshot, id) do
     # deserialize/1 already checked these exact history bytes. The normalized
     # fields (including the UTC timestamp) still need to survive a round trip.
-    with {:ok, checked} <- Snapshot.validate(%{snapshot | message_history: nil}, id) do
-      {:ok, %{checked | message_history: history}}
+    with {:ok, checked} <-
+           Snapshot.validate(%{snapshot | message_history: nil, accepted_rows: nil}, id) do
+      {:ok,
+       %{
+         checked
+         | message_history: snapshot.message_history,
+           accepted_rows: snapshot.accepted_rows
+       }}
     end
   end
 

@@ -221,11 +221,14 @@ encoding of the accepted value. It shares the terminal event's projection,
 including declared encoders on embedded structs. The encoded value must fit
 the run's `max_payload_bytes` and the owner's `max_history_bytes`. Values
 outside those limits or without a valid UTF-8 text or JSON representation are
-hidden. Snapshots of Server conversations carry their
-presentation policy. Reopening a protected conversation or a nonempty
-snapshot without the policy hides historical assistant candidates, including
-when the new definition uses plain text. Reset adopts the active policy with
-an empty history. Accepted display values are cached in the live owner.
+hidden. With a Store, the same snapshot stores bounded accepted values and
+the presentation policy. C7 confirms them with its terminal checkpoint.
+The writer can omit the display values to fit its checkpoint limits. A
+protected conversation or a nonempty snapshot with an unknown policy hides
+assistant rows without acceptance evidence, including when the new definition
+uses plain text. Reset adopts the active policy with an empty history.
+Evicting older accepted rows or changing an existing projection expires
+previous history cursors.
 
 After a failed snapshot save, a successful `Server.checkpoint/2` makes the
 validated value visible and expires cursors that might already cover that

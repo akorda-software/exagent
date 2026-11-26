@@ -4,13 +4,15 @@ defmodule ExAgent.Server.Snapshot do
 
   Restores confirmed history and usage, not live models, tasks or external effects.
   `output_guarded` records the Server's history presentation policy. A missing
-  value leaves the policy unknown. The owner keeps accepted display values in memory.
-  The app supplies the live template. JSON rejects non-encodable values but does
-  not redact secrets contained in messages, metadata or provider data.
+  value leaves the policy unknown. A guarded snapshot can include
+  `accepted_rows`, ordered pairs of zero-based message positions and accepted
+  display text. A missing field has no evidence of acceptance.
+  The app supplies the live template. The checkpoint can contain application
+  data in its messages, accepted rows, metadata and provider data.
   """
   alias ExAgent.{Message, SnapshotData}
+  alias ExAgent.Server.AcceptedRows
 
-  @derive Jason.Encoder
   @enforce_keys [:agent_id]
   defstruct version: 4,
             agent_id: nil,
@@ -18,6 +20,7 @@ defmodule ExAgent.Server.Snapshot do
             usage: Message.Usage.to_map(nil),
             metadata: %{},
             output_guarded: nil,
+            accepted_rows: nil,
             provider_state: nil,
             saved_at: nil,
             revision: 0
@@ -36,6 +39,7 @@ defmodule ExAgent.Server.Snapshot do
         :usage,
         :metadata,
         :output_guarded,
+        :accepted_rows,
         :provider_state,
         :revision
       ],
@@ -53,6 +57,7 @@ defmodule ExAgent.Server.Snapshot do
       "usage" => SnapshotData.usage_map(opts[:usage]),
       "metadata" => SnapshotData.json(Keyword.get(opts, :metadata, %{})),
       "output_guarded" => opts[:output_guarded],
+      "accepted_rows" => opts[:accepted_rows],
       "provider_state" => SnapshotData.json(opts[:provider_state]),
       "revision" => Keyword.get(opts, :revision, 0),
       "saved_at" => DateTime.utc_now()
@@ -135,6 +140,9 @@ defmodule ExAgent.Server.Snapshot do
       map["output_guarded"] not in [nil, true, false] ->
         {:error, :invalid_snapshot}
 
+      not is_nil(map["accepted_rows"]) and (version != 4 or map["output_guarded"] != true) ->
+        {:error, :invalid_snapshot}
+
       not (is_nil(map["provider_state"]) or is_map(map["provider_state"])) ->
         {:error, :invalid_provider_state}
 
@@ -146,13 +154,29 @@ defmodule ExAgent.Server.Snapshot do
             usage: usage |> SnapshotData.usage_struct() |> SnapshotData.usage_map(),
             metadata: Map.get(map, "metadata", %{}),
             output_guarded: map["output_guarded"],
+            accepted_rows: map["accepted_rows"],
             provider_state: map["provider_state"],
             saved_at: saved_at,
             revision: revision
           }
 
-          with {:ok, _} <- messages(snapshot), do: {:ok, snapshot}
+          with {:ok, history} <- messages(snapshot),
+               true <- AcceptedRows.valid?(snapshot.accepted_rows, history) do
+            {:ok, snapshot}
+          else
+            false -> {:error, :invalid_snapshot}
+            {:error, _} = error -> error
+          end
         end
     end
   end
+end
+
+defimpl Jason.Encoder, for: ExAgent.Server.Snapshot do
+  def encode(%{accepted_rows: nil} = snapshot, opts) do
+    fields = snapshot |> Map.from_struct() |> Map.delete(:accepted_rows)
+    Jason.Encode.map(fields, opts)
+  end
+
+  def encode(snapshot, opts), do: Jason.Encode.map(Map.from_struct(snapshot), opts)
 end

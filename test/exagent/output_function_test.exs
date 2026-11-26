@@ -267,7 +267,7 @@ defmodule ExAgent.OutputFunctionTest do
     {:ok, restored} = Server.start_link(opts)
     assert {:ok, ^messages} = Server.history(restored)
     assert {:ok, %{items: rows}} = Server.history_page(restored, projection: :visible_text)
-    assert Enum.reject(rows, &is_nil/1) == ["review"]
+    assert Enum.reject(rows, &is_nil/1) == ["review", ~s({"accepted":12})]
     refute_received {:review, _}
   end
 

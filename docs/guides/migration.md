@@ -373,12 +373,13 @@ and acknowledge the notice after applying the page's event cursor. The
 snapshot covers the active draft
 and the history available to the view. [Demand reads](runtime-and-events.md#read-conversation-events-on-demand)
 
-When preserving snapshots in a custom Store, round-trip the optional
-`output_guarded` field as part of the snapshot. Older snapshots and
-continuations keep their existing format and restore without a rewrite.
-Assistant rows from snapshots without a recorded policy stay hidden in the
-visible projections. Hosts can persist `result.output` on success to retain
-accepted finals across restarts.
+Round-trip the optional `output_guarded` and `accepted_rows` fields in
+custom Stores. New checkpoints restore retained accepted finals after an
+owner restart. Older snapshots and continuations load without a rewrite.
+When acceptance evidence is absent, a protected or unknown policy hides
+assistant rows. A recorded unguarded policy keeps the text view with a
+plain agent. Check both `projection: :chat` and canonical history in your
+upgrade test.
 
 Assert that private instructions and reasoning are absent from the DOM after a
 turn and after remount. Port the colocated admission hook and its handlers to

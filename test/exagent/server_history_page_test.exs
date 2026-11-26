@@ -5,6 +5,7 @@ defmodule ExAgent.ServerHistoryPageTest do
   alias ExAgent.Server.Snapshot
 
   @snapshot_store {Store.ETS, Store.ETS}
+  @published_chat Path.expand("../fixtures/published-2.3.0/server_snapshot.json", __DIR__)
   @count_schema %{
     "type" => "object",
     "properties" => %{"count" => %{"type" => "integer"}},
@@ -139,16 +140,21 @@ defmodule ExAgent.ServerHistoryPageTest do
     {:ok, _} = Server.chat(server, "first")
     assert {:error, _} = Server.chat(server, "second", stream_text: true)
 
-    assert {:ok, %{items: items, output_guarded?: true}} =
+    assert {:ok, %{items: items, output_guarded?: true, head: old_head}} =
              Server.history_page(server, projection: :visible_text)
 
     assert "published" in items
     refute "denied" in items or "candidate" in items
     GenServer.stop(server)
     {:ok, restored} = Server.start_link(opts)
-    assert {:ok, %{items: items}} = Server.history_page(restored, projection: :visible_text)
-    refute "candidate" in items
-    assert "first" in items
+
+    assert {:error, :cursor_expired} =
+             Server.history_page(restored, since: old_head, projection: :chat)
+
+    for projection <- [:chat, :visible_text] do
+      assert {:ok, %{items: ["first", "published"], output_guarded?: true}} =
+               Server.history_page(restored, projection: projection)
+    end
   end
 
   test "local history pages release the backing binary of raw and visible rows" do
@@ -213,7 +219,7 @@ defmodule ExAgent.ServerHistoryPageTest do
     assert {:ok, %{items: restored_items}} =
              Server.history_page(restored, projection: :visible_text)
 
-    assert Enum.reject(restored_items, &is_nil/1) == ["first", "second"]
+    assert Enum.reject(restored_items, &is_nil/1) == ["first", "published", "second"]
   end
 
   test "non-displayable validator results do not fall back to the candidate" do
@@ -303,12 +309,12 @@ defmodule ExAgent.ServerHistoryPageTest do
     plain = ExAgent.new(model: %Test{label: "new answer"})
     {:ok, restored} = Server.start_link([agent: plain] ++ opts)
 
-    assert {:ok, %{items: ["first", nil], output_guarded?: true}} =
+    assert {:ok, %{items: ["first", "accepted"], output_guarded?: true}} =
              Server.history_page(restored, projection: :chat)
 
     assert {:ok, %{output: "new answer"}} = Server.chat(restored, "second")
 
-    assert {:ok, %{items: ["first", nil, "second", "new answer"], output_guarded?: true}} =
+    assert {:ok, %{items: ["first", "accepted", "second", "new answer"], output_guarded?: true}} =
              Server.history_page(restored, projection: :chat)
 
     assert :ok = Server.reset(restored)
@@ -325,20 +331,106 @@ defmodule ExAgent.ServerHistoryPageTest do
              Server.history_page(restarted, projection: :chat)
   end
 
-  test "a legacy snapshot without presentation evidence restores canonical history privately" do
-    id = "history-page-legacy-policy"
-    history = [Message.new_response([%Part.Text{content: "unattested response"}])]
+  test "the published 2.3.0 codec restores its transcript privately and can accept new turns" do
+    bytes = File.read!(@published_chat)
+    id = "published-chat"
+    key = {:agent, id}
+    assert :ets.insert(Store.ETS, {key, bytes})
+    on_exit(fn -> :ets.delete(Store.ETS, key) end)
 
-    legacy = Snapshot.new(agent_id: id, history: history)
-    assert :ok = Store.save_agent_snapshot(@snapshot_store, legacy)
+    agent = ExAgent.new(model: %Test{label: "Next answer"})
+    opts = [agent: agent, agent_id: id, store: :ets]
+    {:ok, server} = Server.start_link(opts)
 
-    server =
-      start_supervised!({Server, agent: ExAgent.new(model: %Test{}), agent_id: id, store: :ets})
+    assert {:ok, history} = Server.history(server)
 
-    assert {:ok, ^history} = Server.history(server)
+    assert for(%Message.Response{} = response <- history, do: Message.Response.text(response)) ==
+             ["Order desk ready", "Order desk ready"]
 
-    assert {:ok, %{items: [nil], output_guarded?: true}} =
-             Server.history_page(server, projection: :visible_text)
+    prior = ["Legacy chat", nil, "Legacy asynchronous turn", nil]
+
+    assert {:ok, %{items: ^prior, output_guarded?: true}} =
+             Server.history_page(server, projection: :chat)
+
+    assert {:ok, %{output: "Next answer"}} = Server.chat(server, "Next question")
+    assert :ok = GenServer.stop(server)
+    {:ok, reopened} = Server.start_link(opts)
+    assert {:ok, %{items: rows}} = Server.history_page(reopened, projection: :chat)
+    assert rows == prior ++ ["Next question", "Next answer"]
+  end
+
+  test "a candidate snapshot with an explicit policy and no accepted rows uses that policy" do
+    history = [
+      Message.new_request([%Part.User{content: "previous question"}]),
+      Message.new_response([%Part.Text{content: "previous answer"}])
+    ]
+
+    for {guarded, answer} <- [{true, nil}, {false, "previous answer"}] do
+      id = "history-page-previous-policy-#{guarded}"
+      snapshot = Snapshot.new(agent_id: id, history: history, output_guarded: guarded)
+      refute Map.has_key?(Jason.decode!(Snapshot.serialize(snapshot)), "accepted_rows")
+      assert :ok = Store.save_agent_snapshot(@snapshot_store, snapshot)
+
+      {:ok, server} =
+        Server.start_link(agent: ExAgent.new(model: %Test{}), agent_id: id, store: :ets)
+
+      assert {:ok, %{items: ["previous question", ^answer], output_guarded?: ^guarded}} =
+               Server.history_page(server, projection: :chat)
+    end
+  end
+
+  test "accepted text evicts oldest first and expires a cursor that covered an evicted row" do
+    first = String.duplicate("é", 1900)
+    second = String.duplicate("ö", 1900)
+
+    agent =
+      ExAgent.new(
+        model: %Test{script: ["one", "two"]},
+        output_validators: [
+          fn
+            "one", _ -> {:ok, first}
+            "two", _ -> {:ok, second}
+          end
+        ]
+      )
+
+    opts = [
+      agent: agent,
+      agent_id: "history-page-retention",
+      store: :ets,
+      max_history_bytes: 4096
+    ]
+
+    {:ok, server} = Server.start_link(opts)
+    assert {:ok, %{output: ^first}} = Server.chat(server, "first")
+
+    assert {:ok, %{items: ["first", ^first], head: old_head}} =
+             Server.history_page(server, projection: :chat)
+
+    assert {:ok, %{output: ^second}} = Server.chat(server, "second")
+    assert {:error, :cursor_expired} = Server.history_page(server, since: old_head)
+    assert {:ok, history} = Server.history(server)
+
+    assert {:ok, %Snapshot{accepted_rows: [[3, ^second]]}} =
+             Store.load_agent_snapshot(@snapshot_store, opts[:agent_id])
+
+    :ok = GenServer.stop(server)
+    {:ok, reopened} = Server.start_link(opts)
+
+    assert {:ok, %{items: ["second", ^second], before: before}} =
+             Server.history_page(reopened, projection: :chat, limit: 2)
+
+    assert {:ok, %{items: ["first", nil]}} =
+             Server.history_page(reopened, projection: :chat, before: before)
+
+    :ok = GenServer.stop(reopened)
+    limit = :erlang.external_size(history)
+    assert limit < byte_size(second)
+    {:ok, limited} = Server.start_link(Keyword.put(opts, :max_history_bytes, limit))
+    assert {:ok, ^history} = Server.history(limited)
+
+    assert {:ok, %{items: ["first", nil, "second", nil]}} =
+             Server.history_page(limited, projection: :chat)
   end
 
   test "the replay buffer retains only the delta slice it charges" do

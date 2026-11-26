@@ -178,11 +178,20 @@ defmodule ExAgent.ContinuationHandoffTest do
     assert length(result.messages) == 6
     refute Message.to_json(result.messages) =~ "specialist instructions"
 
+    assert {:ok, %{items: ["initial", nil, nil, nil, nil, "successor answer"]}} =
+             Server.history_page(server, projection: :chat)
+
     stop_supervised!(:runtime)
     server = start_supervised!({Server, opts}, id: :runtime)
 
+    assert {:ok, %{items: ["initial", nil, nil, nil, nil, "successor answer"]}} =
+             Server.history_page(server, projection: :chat)
+
     assert {:ok, %{output: "source answers a new turn", handoff_target: nil}} =
              Server.chat(server, "next")
+
+    assert {:ok, %{items: ["successor answer", "next", "source answers a new turn"]}} =
+             Server.history_page(server, projection: :chat, limit: 3)
   end
 
   test "a changed or removed catalog rejects a saved decision before a new claim", %{store: store} do

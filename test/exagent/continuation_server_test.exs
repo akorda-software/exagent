@@ -65,6 +65,11 @@ defmodule ExAgent.ContinuationServerTest do
 
                   send(caller, {ref, result})
                   send(owner, {:deferred_ack, command["operation"]})
+
+                :lose_ack ->
+                  result = Store.ETS.transition(table, key, revision, command)
+                  send(owner, {:committed_without_ack, command["operation"], result})
+                  send(caller, {ref, {:error, :ack_lost}})
               end
             end)
 
@@ -195,7 +200,8 @@ defmodule ExAgent.ContinuationServerTest do
     {:ok, server} = Server.start_link([agent: protected] ++ opts)
     assert {:ok, %{output: "accepted"}} = Server.chat(server, "first")
 
-    assert {:ok, %{"snapshot" => %{"output_guarded" => true}}} =
+    assert {:ok,
+            %{"snapshot" => %{"output_guarded" => true, "accepted_rows" => [[1, "accepted"]]}}} =
              Store.load_record(Store.scoped(store, namespace), :agent, id)
 
     assert {:ok, %{items: ["first", "accepted"]}} = Server.history_page(server, projection: :chat)
@@ -203,8 +209,151 @@ defmodule ExAgent.ContinuationServerTest do
 
     {:ok, restored} = Server.start_link([agent: ExAgent.new(model: model)] ++ opts)
 
-    assert {:ok, %{items: ["first", nil], output_guarded?: true}} =
+    assert {:ok, %{items: ["first", "accepted"], output_guarded?: true}} =
              Server.history_page(restored, projection: :chat)
+
+    seed = ExAgent.Message.new_request([%Part.User{content: "replacement prefix"}])
+
+    assert {:ok, %{output: "unpublished candidate"}} =
+             Server.chat(restored, "different turn", message_history: [seed])
+
+    assert {:ok, %{items: ["replacement prefix", "different turn", "unpublished candidate"]}} =
+             Server.history_page(restored, projection: :chat)
+
+    assert :ok = Server.reset(restored)
+    assert :ok = GenServer.stop(restored)
+    {:ok, cleared} = Server.start_link([agent: ExAgent.new(model: model)] ++ opts)
+
+    assert {:ok, %{items: [], output_guarded?: false}} =
+             Server.history_page(cleared, projection: :chat)
+  end
+
+  test "a finish CAS adds acceptance once and retry adopts it after a lost acknowledgement", %{
+    store: {_, table}
+  } do
+    owner = self()
+    control = start_supervised!({Agent, fn -> %{owner: owner, block: nil} end})
+
+    agent =
+      ExAgent.new(
+        model: %ExAgent.Models.Test{script: ["first candidate", "second candidate"]},
+        output_validators: [
+          fn value, _ ->
+            send(owner, {:validated, value})
+            {:ok, String.replace(value, "candidate", "accepted")}
+          end
+        ]
+      )
+
+    opts = [
+      agent: agent,
+      agent_id: "guarded-finish-ack",
+      namespace: "server-c7",
+      store: {DeferredCommitStore, {table, control}},
+      continuation: config()
+    ]
+
+    store = Store.scoped(opts[:store], opts[:namespace])
+    {:ok, server} = Server.start_link(opts)
+    assert {:ok, _} = Server.chat(server, "one")
+    assert_received {:validated, "first candidate"}
+
+    Agent.update(control, &%{&1 | block: "finish"})
+    caller = Task.async(fn -> Server.chat(server, "two") end)
+    assert_receive {:deferred_commit, "finish", external, _}, 1_000
+    on_exit(fn -> if Process.alive?(external), do: Process.exit(external, :kill) end)
+    assert_received {:validated, "second candidate"}
+
+    assert {:ok, %{"snapshot" => %{"accepted_rows" => [[1, "first accepted"]]} = unfinished}} =
+             Store.load_record(store, :agent, opts[:agent_id])
+
+    assert {:ok, %{items: ["one", "first accepted"]}} =
+             Server.history_page(server, projection: :chat)
+
+    send(external, :lose_ack)
+
+    assert_receive {:committed_without_ack, "finish", {:ok, %{record: committed}}}
+    assert committed["snapshot"]["revision"] == unfinished["revision"]
+
+    assert committed["snapshot"]["accepted_rows"] == [
+             [1, "first accepted"],
+             [3, "second accepted"]
+           ]
+
+    assert {:error, %ExAgent.RunError{reason: {:continuation_checkpoint_failed, :ack_lost}}} =
+             Task.await(caller)
+
+    assert {:ok, %{items: ["one", "first accepted", "two", nil], head: old_head}} =
+             Server.history_page(server, projection: :chat)
+
+    {:ok, reopened} = Server.start_link(opts)
+
+    for owner <- [reopened, server] do
+      if owner == server, do: assert(:ok = Server.checkpoint(owner))
+
+      assert {:error, :cursor_expired} =
+               Server.history_page(owner, since: old_head, projection: :chat)
+
+      assert {:ok, %{items: ["one", "first accepted", "two", "second accepted"]}} =
+               Server.history_page(owner, projection: :chat)
+    end
+
+    assert {:ok, ^committed} = Store.load_record(store, :agent, opts[:agent_id])
+    refute_received {:validated, _}
+  end
+
+  test "a display value that does not fit the C7 checkpoint leaves the completed turn usable", %{
+    store: store
+  } do
+    owner = self()
+    large = String.duplicate("accepted", 32_000)
+    namespace = "server-c7"
+    id = "guarded-display-capacity"
+
+    agent =
+      ExAgent.new(
+        model: %ExAgent.Models.Test{
+          script: [
+            fn ->
+              send(owner, :requested)
+              "large"
+            end,
+            "small"
+          ]
+        },
+        output_validators: [
+          fn
+            "large", _ -> {:ok, large}
+            "small", _ -> {:ok, "small final"}
+          end
+        ]
+      )
+
+    server =
+      start_supervised!(
+        {Server,
+         agent: agent,
+         agent_id: id,
+         namespace: namespace,
+         store: store,
+         continuation: Map.put(config(), :max_checkpoint_bytes, 131_072)}
+      )
+
+    assert {:ok, %{status: :succeeded, output: ^large}} = Server.chat(server, "one")
+    assert_received :requested
+    assert {:ok, %{items: ["one", nil]}} = Server.history_page(server, projection: :chat)
+
+    assert {:ok, %{"snapshot" => snapshot, "execution" => %{"state" => "completed"}}} =
+             Store.load_record(Store.scoped(store, namespace), :agent, id)
+
+    refute Map.has_key?(snapshot, "accepted_rows")
+
+    assert {:ok, %{output: "small final"}} = Server.chat(server, "two")
+
+    assert {:ok, %{items: ["one", nil, "two", "small final"]}} =
+             Server.history_page(server, projection: :chat)
+
+    refute_received :requested
   end
 
   for admission <- [:after_commit, :racing_create] do

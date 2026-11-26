@@ -416,6 +416,57 @@ defmodule ChatHostWeb.ChatLiveTest do
     end)
   end
 
+  test "demand recovery and a new owner render the accepted transcript", %{
+    conn: conn,
+    scope: scope
+  } do
+    response =
+      ExAgent.Message.new_response(
+        [%ExAgent.Message.Part.Text{content: "private candidate"}],
+        finish_reason: :stop
+      )
+
+    stream =
+      Test.stream(List.duplicate({:text_delta, "private candidate"}, 1100), {:finish, response})
+
+    use_test_agent(
+      ExAgent.new(
+        model: %Test{script: [stream]},
+        output_validators: [fn _, _ -> {:ok, "Published final"} end]
+      )
+    )
+
+    row = Chat.create(scope)
+    key = {row.owner_id, row.id}
+    path = ~p"/chat/#{row.id}"
+    {:ok, view, _} = live(conn, path)
+    owner = Conversations.whereis(Agents.Conversations, key)
+    {:ok, %{event_cursor: cursor}} = Server.history_page(owner)
+
+    :ok = :sys.suspend(view.pid)
+
+    try do
+      assert {:ok, %{output: "Published final"}} = Server.chat(owner, "Review", stream_text: true)
+      assert [{:exagent_events_ready, ^owner, _}] = event_messages(view.pid)
+      assert {:error, {:cursor_expired, _}} = Server.events_since(owner, cursor)
+    after
+      :sys.resume(view.pid)
+    end
+
+    assert eventually(fn -> has_element?(view, "#messages p", "Published final") end)
+    refute render(view) =~ "private candidate"
+
+    :ok = Conversations.stop(Agents.Conversations, key)
+    assert_redirect(view, path)
+    {:ok, remounted, _} = live(conn, path)
+    refute Conversations.whereis(Agents.Conversations, key) == owner
+    assert has_element?(remounted, "#messages p", "Review")
+    assert has_element?(remounted, "#messages p", "Published final")
+    refute render(remounted) =~ "private candidate"
+    assert has_element?(remounted, "#draft:empty")
+    :ok = Conversations.stop(Agents.Conversations, key)
+  end
+
   defp reviewed_agent(:validator, review) do
     ExAgent.new(
       model: %Test{script: ["PRIVATE_FIRST", "PRIVATE_SECOND"]},

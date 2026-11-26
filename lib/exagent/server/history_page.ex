@@ -3,11 +3,11 @@ defmodule ExAgent.Server.HistoryPage do
   alias ExAgent.{Message, Options, Retention}
   alias ExAgent.Event.Buffer
   alias ExAgent.Message.Part
-  alias ExAgent.Server.Draft
+  alias ExAgent.Server.{AcceptedRows, Draft}
 
   # The tuple shares message terms with the canonical list. Rebuild on writer
   # transitions so a reader only visits its own window.
-  defstruct messages: {}, revision: nil, accepted: :gb_trees.empty(), accepted_bytes: 0
+  defstruct messages: {}, revision: nil, accepted: :gb_trees.empty()
 
   def options!(opts) do
     label = "Server.history_page"
@@ -63,12 +63,22 @@ defmodule ExAgent.Server.HistoryPage do
     {ExAgent.CallTimeout.validate!(opts[:timeout]), Map.new(opts)}
   end
 
-  def new(messages),
+  def new(messages, rows \\ []),
     do: %__MODULE__{
       messages: List.to_tuple(messages),
       revision: make_ref(),
-      accepted: :gb_trees.empty()
+      accepted: index_rows(rows)
     }
+
+  defp index_rows(rows) do
+    rows
+    |> Enum.map(fn [pos, text] -> {pos, Retention.detach_slices(text)} end)
+    |> :gb_trees.from_orddict()
+  end
+
+  def accepted_rows(state) do
+    for {pos, text} <- :gb_trees.to_list(state.history_index.accepted), do: [pos, text]
+  end
 
   def restored_guarded?(%{output_guarded: guarded}) when is_boolean(guarded), do: guarded
   def restored_guarded?(%{history: history}), do: history != []
@@ -94,64 +104,39 @@ defmodule ExAgent.Server.HistoryPage do
     end
   end
 
-  # Keep final output separately: a validator can transform the model's text
-  # and intermediate responses were never approved. This cache is owner-local.
-  def accept(
+  # Project the accepted output before building a snapshot. Keep using the
+  # confirmed rows in the page until the Store acknowledges this candidate.
+  def candidate(
         %{output_guarded?: true} = state,
-        {:ok, %{status: :succeeded, output: output} = result}
+        {:ok, %{status: :succeeded, output: output, new_messages: [_ | _]} = result}
       ) do
+    AcceptedRows.add(
+      accepted_rows(state),
+      tuple_size(state.history_index.messages) - 1,
+      output,
+      result,
+      state.max_history_bytes
+    )
+  end
+
+  def candidate(state, _), do: accepted_rows(state)
+
+  def publish(state, rows, previous_count) do
     index = state.history_index
-    pos = tuple_size(index.messages) - 1
+    previous = accepted_rows(state)
 
-    text =
-      if is_binary(output),
-        do: output,
-        else: structured_text(output, result, state.max_history_bytes)
-
-    if pos >= 0 and is_binary(text) and byte_size(text) <= state.max_history_bytes and
-         String.valid?(text) do
-      old_bytes =
-        case :gb_trees.lookup(pos, index.accepted) do
-          {:value, old} -> byte_size(old)
-          :none -> 0
-        end
-
-      accepted = :gb_trees.enter(pos, :binary.copy(text), index.accepted)
-      bytes = index.accepted_bytes - old_bytes + byte_size(text)
-
-      %{
-        state
-        | history_index:
-            trim(%{index | accepted: accepted, accepted_bytes: bytes}, state.max_history_bytes)
-      }
-    else
+    if previous == rows do
       state
+    else
+      before = fn [pos, _] -> pos < previous_count end
+
+      revision =
+        if Enum.take_while(previous, before) == Enum.take_while(rows, before),
+          do: index.revision,
+          else: make_ref()
+
+      %{state | history_index: %{index | accepted: index_rows(rows), revision: revision}}
     end
-  end
-
-  def accept(state, _), do: state
-
-  def confirm(state, outcome) do
-    old_index = state.history_index
-
-    case accept(state, outcome) do
-      %{history_index: ^old_index} = state -> state
-      %{history_index: index} = state -> %{state | history_index: %{index | revision: make_ref()}}
-    end
-  end
-
-  defp structured_text(output, result, limit) do
-    case ExAgent.OutputSchema.Projection.project(output, result, limit) do
-      {:ok, _, json} -> json
-      :error -> nil
-    end
-  end
-
-  defp trim(%{accepted_bytes: bytes} = index, limit) when bytes <= limit, do: index
-
-  defp trim(index, limit) do
-    {_, text, tree} = :gb_trees.take_smallest(index.accepted)
-    trim(%{index | accepted: tree, accepted_bytes: index.accepted_bytes - byte_size(text)}, limit)
   end
 
   def read(state, opts) do

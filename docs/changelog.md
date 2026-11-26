@@ -9,6 +9,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- Guarded `Server.history_page/2` projections restore bounded accepted
+  output from the conversation's checkpoint. C7 adds this data to the
+  existing finish CAS. A protected or unknown legacy policy still hides
+  assistant rows without acceptance evidence. Custom Stores should
+  round-trip the optional `accepted_rows` snapshot field.
+  [Migration](guides/migration.md#phoenix-chat-and-job-integrations)
+
 ### Agent, models and tools
 
 - MCP discovery imports object `outputSchema` declarations. A successful

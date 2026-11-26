@@ -99,7 +99,7 @@ defmodule ExAgent.Server do
   alias ExAgent.Message.Part.JobNotice
   alias ExAgent.Options
   alias ExAgent.Event.Buffer
-  alias ExAgent.Server.{Admission, Draft, HistoryPage, Snapshot}
+  alias ExAgent.Server.{AcceptedRows, Admission, Draft, HistoryPage, Snapshot}
   alias ExAgent.Observability.OpenTelemetry, as: Observability
 
   @start_options ~w(agent agent_id name store pubsub namespace metadata max_pending
@@ -454,7 +454,8 @@ defmodule ExAgent.Server do
   changes within the window. If its start exceeds the old count, reload the
   window. Items are chronological. `:start` is the first zero-based offset,
   `:total` the current count and `:revision` stays valid across appends. Reset,
-  replacement or owner restart expires previous cursors with `{:error, :cursor_expired}`.
+  replacement, a change to the public projection of existing rows or owner
+  restart expires previous cursors with `{:error, :cursor_expired}`.
 
   `:limit` defaults to 40 (1..1024) and `:max_bytes` to 65536 (64..67108864).
   The byte limit covers the uncompressed ETF items list. An item too large
@@ -462,10 +463,12 @@ defmodule ExAgent.Server do
 
   `:projection` defaults to `:messages`. With `:visible_text` each item is
   display text, nil (hidden) or `:omitted`. Structured output, an output
-  guardrail or any output validator sets the page's
+  guardrail, an output validator or a handoff catalog sets the page's
   `:output_guarded?` flag. Display only successful final output for these agents
-  and suppress provisional text from both live and replayed events. The owner remembers
-  these values up to `:max_history_bytes` in UTF-8 bytes, evicting oldest first.
+  and suppress provisional text from both live and replayed events. The owner retains
+  these values up to `:max_history_bytes` in UTF-8 bytes, evicting oldest first,
+  and includes them in the same checkpoint as the conversation when a Store is set.
+  The continuation writer can omit these values to fit its checkpoint limits.
   Structured values use the terminal event's JSON projection and run payload
   byte limit. The owner hides values that fail this projection.
   After restart, protected history and history from snapshots with no recorded
@@ -943,7 +946,8 @@ defmodule ExAgent.Server do
          agent_id: id,
          namespace: prepared.namespace,
          history: history,
-         history_index: HistoryPage.new(history),
+         history_index:
+           HistoryPage.new(history, restored_rows(restored, limits.max_history_bytes)),
          guarded_history?: guards != [] or agent.handoffs != [],
          definition_output_guarded?: definition_output_guarded?,
          output_guarded?: definition_output_guarded? or HistoryPage.restored_guarded?(restored),
@@ -1282,9 +1286,20 @@ defmodule ExAgent.Server do
   end
 
   def handle_call(:checkpoint, _from, state) do
-    pending_result = state.checkpoint_error && state.checkpoint_error.result
-    {result, state} = RuntimeCheckpoint.retry(state, &snapshot/1)
-    state = if result == :ok, do: HistoryPage.confirm(state, pending_result), else: state
+    rows =
+      case state.checkpoint_snapshot do
+        %Snapshot{accepted_rows: saved} ->
+          saved || []
+
+        nil ->
+          HistoryPage.candidate(state, state.checkpoint_error && state.checkpoint_error.result)
+      end
+
+    {result, state} = RuntimeCheckpoint.retry(state, &snapshot(&1, rows))
+
+    state =
+      if result == :ok, do: HistoryPage.publish(state, rows, length(state.history)), else: state
+
     snapshot_reply(result, drain(state))
   end
 
@@ -1567,8 +1582,17 @@ defmodule ExAgent.Server do
   def handle_call(_request, _from, state), do: {:reply, {:error, :unsupported_request}, state}
 
   @impl true
-  def handle_info({:snapshot_fence, token, fence}, %{current: %{owner_token: token}} = state),
-    do: {:noreply, %{state | snapshot_fence: fence}}
+  def handle_info(
+        {:snapshot_fence, token, fence, projection},
+        %{current: %{owner_token: token}} = state
+      ),
+      do:
+        {:noreply,
+         %{
+           state
+           | snapshot_fence: fence,
+             current: Map.put(state.current, :projection, projection)
+         }}
 
   def handle_info({ref, result}, %{current: %{ref: ref}} = state),
     do: finish_info(finish(state, result))
@@ -1742,12 +1766,13 @@ defmodule ExAgent.Server do
         config =
           state.continuation_config
           |> Map.put(:snapshot_fence, state.snapshot_fence)
-          |> Map.put(:on_snapshot_fence, fn fence ->
-            send(parent, {:snapshot_fence, owner_token, fence})
+          |> Map.put(:on_snapshot_fence, fn fence, projection ->
+            send(parent, {:snapshot_fence, owner_token, fence, projection})
           end)
           |> Map.put(:snapshot_base_usage, base_usage)
           |> Map.put(:snapshot_metadata, ExAgent.SnapshotData.snapshot_metadata(state))
           |> Map.put(:snapshot_output_guarded, state.output_guarded?)
+          |> Map.put(:snapshot_history_limit, state.max_history_bytes)
           |> Map.put(:request_id, id)
           |> Map.put(:on_writer, fn writer ->
             GenServer.call(parent, {:continuation_writer, run_id, owner_token, writer}, :infinity)
@@ -1892,7 +1917,6 @@ defmodule ExAgent.Server do
       end
 
     {outcome, state, status} = apply_run_outcome(state, outcome, observation_source)
-    state = HistoryPage.accept(state, outcome)
     state = activity(reconcile.(%{state | current: nil, status: status}))
 
     Observability.run_result(cur.observation, outcome, observation_source)
@@ -2092,6 +2116,7 @@ defmodule ExAgent.Server do
 
   defp apply_run_outcome(state, outcome, _source) do
     cur = state.current
+    previous_count = tuple_size(state.history_index.messages)
 
     progress =
       case outcome do
@@ -2115,6 +2140,7 @@ defmodule ExAgent.Server do
     {outcome, state} =
       if state.continuation_config do
         token = Map.get(progress, :continuation_checkpoint) || state.continuation_checkpoint
+        state = publish_confirmed_rows(state, cur[:projection], previous_count)
 
         {outcome,
          %{
@@ -2124,10 +2150,20 @@ defmodule ExAgent.Server do
              continuation_checkpoint_error: token && run_checkpoint_error(token, outcome)
          }}
       else
-        RuntimeCheckpoint.commit(state, :agent, outcome, &snapshot/1,
-          observability: cur.observability,
-          trace_context: Observability.context(cur.observation)
-        )
+        rows = HistoryPage.candidate(state, outcome)
+
+        {reply, state} =
+          RuntimeCheckpoint.commit(state, :agent, outcome, &snapshot(&1, rows),
+            observability: cur.observability,
+            trace_context: Observability.context(cur.observation)
+          )
+
+        state =
+          if is_nil(state.checkpoint_error),
+            do: HistoryPage.publish(state, rows, previous_count),
+            else: state
+
+        {reply, state}
       end
 
     status =
@@ -2140,6 +2176,17 @@ defmodule ExAgent.Server do
       end
 
     {outcome, state, status}
+  end
+
+  defp publish_confirmed_rows(state, nil, _), do: state
+
+  defp publish_confirmed_rows(state, {history, rows}, previous_count) do
+    rows =
+      rows
+      |> AcceptedRows.matching(history, state.history)
+      |> AcceptedRows.trim(state.max_history_bytes)
+
+    HistoryPage.publish(state, rows, previous_count)
   end
 
   defp integrate(state, progress, outcome) do
@@ -2209,13 +2256,16 @@ defmodule ExAgent.Server do
     end
   end
 
-  defp snapshot(state) do
+  defp snapshot(state), do: snapshot(state, HistoryPage.accepted_rows(state))
+
+  defp snapshot(state, rows) do
     Snapshot.new(
       agent_id: state.agent_id,
       history: state.history,
       usage: state.usage,
       metadata: ExAgent.SnapshotData.snapshot_metadata(state),
       output_guarded: state.output_guarded?,
+      accepted_rows: if(rows != [], do: rows),
       revision: state.revision
     )
   end
@@ -2310,6 +2360,7 @@ defmodule ExAgent.Server do
        %{
          history: messages,
          output_guarded: snapshot.output_guarded,
+         accepted_rows: snapshot.accepted_rows,
          usage: Snapshot.usage_struct(snapshot),
          model: model,
          revision: snapshot.revision,
@@ -2323,7 +2374,15 @@ defmodule ExAgent.Server do
   defp state_from_record(state, record) do
     case restore_record(record, state.continuation_config, state.agent) do
       {:ok, restored} ->
+        previous_count = tuple_size(state.history_index.messages)
         state = HistoryPage.update(state, restored.history)
+
+        state =
+          HistoryPage.publish(
+            state,
+            restored_rows(restored, state.max_history_bytes),
+            previous_count
+          )
 
         %{
           state
@@ -2547,6 +2606,7 @@ defmodule ExAgent.Server do
            %{
              history: history,
              output_guarded: snapshot.output_guarded,
+             accepted_rows: snapshot.accepted_rows,
              usage: Snapshot.usage_struct(snapshot),
              revision: snapshot.revision
            }}
@@ -2559,6 +2619,9 @@ defmodule ExAgent.Server do
         error
     end
   end
+
+  defp restored_rows(restored, limit),
+    do: AcceptedRows.trim(Map.get(restored, :accepted_rows) || [], limit)
 
   # The item is checked against this Server before any Store IO.
   defp own_item(_state, :run), do: :ok

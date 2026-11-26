@@ -7,6 +7,7 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
     Jobs.Durable,
     Message,
     RuntimeIdentity,
+    Server,
     Session,
     Store,
     TestRepo,
@@ -334,6 +335,70 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
       assert :ok = Store.save_agent_snapshot(store, successor)
       assert {:error, :superseded} = Store.save_agent_snapshot(store, first)
       assert {:ok, ^successor} = Store.load_agent_snapshot(store, "chat")
+    end
+  end
+
+  test "segmented snapshots and C7 restore accepted rows with their conversation revision", c do
+    migrate(c, :up)
+    accepted = String.duplicate("published only ñ ", 240)
+    owner = self()
+    ref = %{"id" => "segmented-chat", "version" => "1"}
+
+    agent =
+      ExAgent.new(
+        model: %TestModel{label: "private candidate"},
+        output_validators: [
+          fn _, _ ->
+            send(owner, :validated)
+            {:ok, accepted}
+          end
+        ]
+      )
+
+    continuation = %{
+      durability: :durable,
+      lease_ms: 60_000,
+      expires_at: nil,
+      definition: ref,
+      policy: ref,
+      model_ref: ref,
+      model_codec: %{
+        dump: fn m -> {:ok, %{"index" => m.index}} end,
+        load: fn m, %{"index" => i} -> {:ok, %{m | index: i}} end
+      }
+    }
+
+    for {namespace, config} <- [{"snapshot", nil}, {"continuation", continuation}] do
+      key = key(namespace, :agent, "chat")
+
+      opts = [
+        agent: agent,
+        agent_id: "chat",
+        store: c.segmented,
+        namespace: namespace,
+        continuation: config,
+        pubsub: :none
+      ]
+
+      {:ok, server} = Server.start_link(opts)
+      assert {:ok, %{output: ^accepted}} = Server.chat(server, "question")
+      assert_received :validated
+      assert Enum.any?(fragments(c, key), fn [_, _, data] -> data =~ "published only" end)
+      assert :ok = GenServer.stop(server)
+
+      {:ok, reopened} = Server.start_link(opts)
+
+      assert {:ok, %{items: ["question", ^accepted], output_guarded?: true}} =
+               Server.history_page(reopened, projection: :chat)
+
+      assert {:ok, [_, %Message.Response{parts: [%Part.Text{content: "private candidate"}]}]} =
+               Server.history(reopened)
+
+      refute_received :validated
+
+      assert :ok = Server.reset(reopened)
+      refute Enum.any?(fragments(c, key), fn [_, _, data] -> data =~ "published only" end)
+      assert :ok = GenServer.stop(reopened)
     end
   end
 

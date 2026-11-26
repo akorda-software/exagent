@@ -60,9 +60,9 @@ This recovers deltas that fell out of the event buffer before the reader
 resumed. The 1 MiB draft limit applies during live delivery and recovery.
 Structured output, an output guardrail or any output validator sets the flag
 for the whole root run. Both readers see progress during validation
-and retries, then see the accepted value on success. A remount against the
-same owner can display cached finals. After an owner restart, protected
-assistant rows without acceptance evidence are hidden. The
+and retries, then see the accepted value on success. A remount restores
+retained accepted rows from the conversation snapshot. Protected assistant
+rows without acceptance evidence stay hidden. The
 generated durable configuration supports root input guards. For output guards
 configure a live Server with `continuation: nil` in the host's bindings.
 

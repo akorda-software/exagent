@@ -954,8 +954,10 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
 - `ExAgent.Server.Snapshot`: checkpoint JSON v4 de la conversación, con lectores v1–v3.
   `output_guarded` guarda la política de presentación. Restaurar un historial
   protegido o sin política registrada mantiene oculta la respuesta bruta
-  incluso si cambia la definición. Reset limpia esa procedencia. Los valores
-  aceptados se conservan en la caché local del dueño.
+  incluso si cambia la definición. `accepted_rows` guarda opcionalmente pares
+  ordenados de posición y texto aceptado en el mismo checkpoint. Reset limpia
+  la política anterior y sus filas. Una política explícitamente abierta
+  conserva la vista de texto cuando la definición activa también es abierta.
 - `ExAgent.Session`: único escritor de `shared_state` y del roster. El orden de turnos lo delega en un `TurnPolicy`.
 - `Session.Participant`, `Session.TurnPolicy` (+ RoundRobin, Initiative, SupervisorPolicy), `Session.SharedState`
   (handle en `deps` para proponer cambios), `Session.StateCodec`, `Session.Snapshot` (v2; v3 con bindings).
@@ -1207,7 +1209,10 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
 
 **Límites conocidos.**
 - El replay de eventos se limita al buffer acotado de la encarnación del Server (`events_since/2`); Session no tiene buffer ni log durable (3.x). No hay replay de la cola ni una API para listar o cancelar una petición encolada concreta.
-- La evidencia de salida aceptada es local y acotada. La vista protegida oculta los candidatos del historial importado, restaurado o cuya evidencia ya se ha descartado.
+- La evidencia de aceptación se acota a `max_history_bytes` de texto UTF-8.
+  Al alcanzar el límite se descartan primero las filas más antiguas. Una
+  expulsión o confirmación tardía que cambia una fila previa caduca el cursor.
+  La vista protegida oculta las respuestas importadas o sin evidencia.
 - Un Store síncrono puede agotar la espera de los controles (`:timeout`, 5 s por defecto) mientras la operación termina.
 - Las cotas de bytes se miden tras materializar el término del llamante.
   La cota de avisos de demanda cubre ese canal. PubSub directo puede acumular
@@ -1504,6 +1509,11 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
 
 **Decisiones vigentes.**
 - Una fila CAS por ejecución con un reducer cerrado, solo datos, sin callbacks — descartados event sourcing, una tabla por frame y un motor de workflows.
+- En Server, Frame 3 confirma la salida aceptada en el snapshot del
+  `finish`. La misma valla y el mismo acuse cubren historia y proyección.
+  Las transiciones siguientes conservan las posiciones del prefijo
+  confirmado. El Writer puede omitir las filas si falta espacio para el
+  checkpoint. Un reintento usa el mismo comando despachado.
 - PostgreSQL puede activar el esquema v3 y `segments: true`. La fila CAS
   conserva un manifiesto ordenado con SHA-256 del JSON completo. Cada
   referencia pertenece a la clave física del padre. El mismo commit escribe
@@ -2080,6 +2090,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
   El formato persistido se conserva.
 - **Evidencia.** Tests de reserva, autorización y liquidación demoradas,
   caducidad, Fallback con varios intentos, stream, runtimes y recuperación C7.
+
+### 2026-11-26 — Historial de chat aceptado después de reiniciar (ola 16)
+
+- **Problema.** ETS y C7 perdían el texto publicado por el validador al reabrir. La página devolvía `nil` en la misma posición.
+- **Decisión.** Añadir `accepted_rows` al snapshot v4 protegido. Los pares de posición y texto UTF-8 siguen el mismo checkpoint y la valla de C7. Solo se publica con acuse o al restaurar una revisión confirmada.
+- **Alternativas.** Reconstruir desde la respuesta bruta revela candidatos. Reejecutar la validación puede repetir efectos. Otro almacén separaría las dos confirmaciones.
+- **Impacto y migración.** Los lectores conservan los cursores existentes. Los snaps sin evidencia siguen la política registrada o la regla conservadora si se desconoce. Un Store propio debe conservar el campo opcional. PostgreSQL v3 usa su manifiesto actual.
+- **Evidencia.** Pruebas de checkpoint exacto, retención, candidatos, traspaso, snapshot 2.3.0, SQL segmentado y recuperación por demanda en `gen-live`.
 
 ### 2026-11-26 — Informes de texto Eval sin contenido por defecto (ola 15)
 

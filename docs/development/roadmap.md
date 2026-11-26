@@ -13,6 +13,13 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Historial aceptado de chat (ola 16, punto 2).** El snapshot v4
+  guarda filas aceptadas acotadas. C7 confirma la proyección en
+  `finish` y recupera el mismo comando tras perder el acuse. La vista
+  sigue ocultando candidatos sin evidencia. Las pruebas cubren retención,
+  traspaso, restauración 2.3.0, PostgreSQL segmentado y LiveView generado.
+  [Migración](../guides/migration.md#phoenix-chat-and-job-integrations)
+
 - **Correcciones de QA (ola 15).** El texto de Eval pide opt-in de
   contenido. El chat guarda y recupera la clave en la pestaña antes de
   admitir otro turno. El reenvío con clave respeta el presupuesto de

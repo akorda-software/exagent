@@ -21,7 +21,7 @@ defmodule ExAgent.Continuation.Writer do
   }
 
   alias ExAgent.Message.Usage
-  alias ExAgent.Server.Snapshot
+  alias ExAgent.Server.{AcceptedRows, Snapshot}
 
   # Documented agent configuration keys (see the durability guide).
   @agent_keys ~w(store id durability definition policy model_ref model_codec expires_at
@@ -29,7 +29,7 @@ defmodule ExAgent.Continuation.Writer do
                  rehydrate_tools)a
   # Set by ExAgent.Server for the runs it owns; its `:continuation` option rejects them.
   @runtime_keys ~w(on_writer on_snapshot_fence snapshot_fence request_id snapshot_base_usage
-                   snapshot_metadata snapshot_output_guarded job_result)a
+                   snapshot_metadata snapshot_output_guarded snapshot_history_limit job_result)a
 
   def config(nil), do: {:ok, nil}
 
@@ -92,12 +92,14 @@ defmodule ExAgent.Continuation.Writer do
 
   defp runtime_values?(config) do
     (is_nil(config[:on_writer]) or is_function(config[:on_writer], 1)) and
-      (is_nil(config[:on_snapshot_fence]) or is_function(config[:on_snapshot_fence], 1)) and
+      (is_nil(config[:on_snapshot_fence]) or is_function(config[:on_snapshot_fence], 2)) and
       valid_fence?(config[:snapshot_fence]) and
       config[:job_result] in [nil, true] and
       (is_nil(config[:request_id]) or Record.text?(config[:request_id])) and
       (is_nil(config[:snapshot_base_usage]) or match?(%Usage{}, config[:snapshot_base_usage])) and
       (is_nil(config[:snapshot_metadata]) or is_map(config[:snapshot_metadata])) and
+      (is_nil(config[:snapshot_history_limit]) or
+         Retention.limit?(config[:snapshot_history_limit])) and
       config[:snapshot_output_guarded] in [nil, true, false]
   end
 
@@ -123,9 +125,9 @@ defmodule ExAgent.Continuation.Writer do
 
   def check_fence(_, _), do: :ok
 
-  def close(pid, %{on_snapshot_fence: notify}) when is_pid(pid) and is_function(notify, 1) do
-    case call(pid, :snapshot_fence) do
-      %{record_id: _} = fence -> notify.(fence)
+  def close(pid, %{on_snapshot_fence: notify}) when is_pid(pid) and is_function(notify, 2) do
+    case call(pid, :confirmed_snapshot) do
+      {%{record_id: _} = fence, projection} -> notify.(fence, projection)
       _ -> :ok
     end
 
@@ -799,7 +801,17 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   def handle_call(:reference, _, s), do: {:reply, ref(s.record, s.config), s}
-  def handle_call(:snapshot_fence, _, s), do: {:reply, snapshot_fence(s.record), s}
+
+  def handle_call(:confirmed_snapshot, _, s) do
+    projection =
+      case s.record && s.record["snapshot"] do
+        %{"accepted_rows" => [_ | _] = rows, "message_history" => history} -> {history, rows}
+        _ -> {nil, []}
+      end
+
+    {:reply, {snapshot_fence(s.record), projection}, s}
+  end
+
   def handle_call(:confirmed_record, _, s), do: {:reply, s.record, s}
 
   def handle_call(:pending, _, s) do
@@ -1652,7 +1664,10 @@ defmodule ExAgent.Continuation.Writer do
             s,
             run,
             "finish",
-            worker(s, %{"snapshot" => snapshot(run, s), "progress" => progress})
+            worker(s, %{
+              "snapshot" => capture_snapshot(run, s, {:accepted, output}),
+              "progress" => progress
+            })
           )
 
         {:reply, ok(reply), s}
@@ -2892,7 +2907,13 @@ defmodule ExAgent.Continuation.Writer do
     key = {s.config.store.namespace, :agent, s.config.id}
     now = System.system_time(:millisecond)
 
-    with :ok <- OutcomeReservation.check(s.record, command, key, checkpoint_limit(s), now) do
+    {command, capacity} =
+      fit_accepted_rows(
+        command,
+        &OutcomeReservation.check(s.record, &1, key, checkpoint_limit(s), now)
+      )
+
+    with :ok <- capacity do
       case write_command(s, s.record["revision"], command) do
         {{:ok, %{replayed: false}}, s} -> {:ok, s}
         {{:ok, _}, s} -> {:error, :stale_receipt, s}
@@ -2953,7 +2974,19 @@ defmodule ExAgent.Continuation.Writer do
   defp write_node(s, _, operation, payload), do: write(s, operation, payload)
 
   defp write(s, expected, operation, payload, lifetime) do
-    write_command(s, expected, Checkpoint.runtime_command(lifetime, operation, payload))
+    command = Checkpoint.runtime_command(lifetime, operation, payload)
+
+    command =
+      case payload do
+        %{"snapshot" => %{"accepted_rows" => [_ | _]}} ->
+          {fitted, _} = fit_accepted_rows(command, &check_command_capacity(s, expected, &1))
+          fitted
+
+        _ ->
+          command
+      end
+
+    write_command(s, expected, command)
   end
 
   defp write_command(s, expected, command) do
@@ -2987,9 +3020,16 @@ defmodule ExAgent.Continuation.Writer do
   defp command_capacity(s, operation, payload) do
     candidate = Checkpoint.runtime_command(s.record["record_id"], operation, payload)
 
+    {_, result} =
+      fit_accepted_rows(candidate, &check_command_capacity(s, s.record["revision"], &1))
+
+    result
+  end
+
+  defp check_command_capacity(s, expected, candidate) do
     with :ok <-
            Retention.check(
-             token(s.config, s.record["revision"], candidate),
+             token(s.config, expected, candidate),
              checkpoint_limit(s),
              :checkpoint
            ),
@@ -2997,7 +3037,7 @@ defmodule ExAgent.Continuation.Writer do
            Transition.apply(
              s.record,
              {s.config.store.namespace, :agent, s.config.id},
-             s.record["revision"],
+             expected,
              candidate,
              System.system_time(:millisecond)
            ) do
@@ -3006,6 +3046,40 @@ defmodule ExAgent.Continuation.Writer do
       {:error, reason} -> {:error, reason}
     end
   end
+
+  # Display data is optional. Resolve a local sizing failure before handing
+  # the command to CAS, so retry can always reuse the exact dispatched payload.
+  defp fit_accepted_rows(command, check) do
+    result = check.(command)
+
+    case command do
+      %{"payload" => %{"snapshot" => %{"accepted_rows" => [_ | _]} = snapshot}} ->
+        if projection_capacity_error?(result, command) do
+          command =
+            put_in(command, ["payload", "snapshot"], Map.delete(snapshot, "accepted_rows"))
+
+          {command, check.(command)}
+        else
+          {command, result}
+        end
+
+      _ ->
+        {command, result}
+    end
+  end
+
+  defp projection_capacity_error?({:error, :record_limit}, _), do: true
+
+  defp projection_capacity_error?(
+         {:error, {:retention_limit_exceeded, %{boundary: :checkpoint}}},
+         _
+       ),
+       do: true
+
+  defp projection_capacity_error?({:error, :invalid_command}, command),
+    do: byte_size(Jason.encode!(command)) > Record.max_bytes()
+
+  defp projection_capacity_error?(_, _), do: false
 
   defp model_without_frame(s, run, reason) do
     # The request returned successfully; retain that fact even if its continuation
@@ -3061,7 +3135,7 @@ defmodule ExAgent.Continuation.Writer do
     if run.parent_run_id, do: s.record["snapshot"], else: capture_snapshot(run, s)
   end
 
-  defp capture_snapshot(run, s) do
+  defp capture_snapshot(run, s, terminal \\ nil) do
     progress = if s.record, do: s.record["execution"]["progress"], else: %{}
 
     base =
@@ -3079,16 +3153,45 @@ defmodule ExAgent.Continuation.Writer do
     usage = if base && is_nil(run.parent_run_id), do: Usage.add(base, usage), else: usage
     {usage, _} = Retention.usage(usage)
 
+    history = ExAgent.Run.Handoff.messages(run)
+    saved = if s.record && is_nil(run.parent_run_id), do: s.record["snapshot"]
+
+    guarded =
+      case saved do
+        %{"output_guarded" => true} -> true
+        _ -> s.config[:snapshot_output_guarded]
+      end
+
+    rows = accepted_rows(saved, history, run, s.config, terminal, guarded)
+
     Snapshot.new(
       agent_id: s.config.id,
-      history: ExAgent.Run.Handoff.messages(run),
+      history: history,
       usage: usage,
       revision: Map.get(progress, "snapshot_revision_base", 0) + run.run_step,
       metadata: Map.get(s.config, :snapshot_metadata, %{}),
-      output_guarded: s.config[:snapshot_output_guarded]
+      output_guarded: guarded,
+      accepted_rows: if(rows != [], do: rows)
     )
     |> Record.snapshot_data()
   end
+
+  defp accepted_rows(saved, history, run, config, terminal, true) do
+    limit = config[:snapshot_history_limit] || ExAgent.Run.Handoff.history_limit(run)
+    rows = if saved, do: saved["accepted_rows"] || [], else: []
+    rows = AcceptedRows.matching(rows, saved && saved["message_history"], history)
+
+    case terminal do
+      {:accepted, output} ->
+        result = %{retention: %{max_payload_bytes: run.max_payload_bytes}}
+        AcceptedRows.add(rows, length(history) - 1, output, result, limit)
+
+      nil ->
+        AcceptedRows.trim(rows, limit)
+    end
+  end
+
+  defp accepted_rows(_, _, _, _, _, _), do: []
 
   defp worker(s, payload),
     do: Map.merge(Map.take(s.record["execution"], ~w(owner_id attempt_id fence)), payload)

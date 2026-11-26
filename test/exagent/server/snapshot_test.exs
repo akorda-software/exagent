@@ -141,6 +141,41 @@ defmodule ExAgent.Server.SnapshotTest do
   end
 
   describe "versioned data validation" do
+    test "accepted rows are optional and use ordered displayable slots of a guarded snapshot" do
+      history = [
+        ExAgent.Message.new_request([%Part.User{content: "question"}]),
+        ExAgent.Message.new_response([%Part.Text{content: "candidate"}])
+      ]
+
+      snap = Snapshot.new(agent_id: "accepted", history: history, output_guarded: true)
+      map = Jason.decode!(Snapshot.serialize(snap))
+      refute Map.has_key?(map, "accepted_rows")
+
+      rows = [[1, "approved\u0000value"]]
+      data = Map.put(map, "accepted_rows", rows)
+      assert {:ok, %{accepted_rows: ^rows}} = Snapshot.deserialize(Jason.encode!(data))
+
+      for malformed <- [
+            %{},
+            [[-1, "A"]],
+            [[0, "A"]],
+            [[2, "A"]],
+            [[1, nil]],
+            [[1, "A"], [1, "B"]]
+          ] do
+        assert {:error, :invalid_snapshot} =
+                 Snapshot.deserialize(Jason.encode!(%{data | "accepted_rows" => malformed}))
+      end
+
+      for guarded <- [nil, false] do
+        assert {:error, :invalid_snapshot} =
+                 Snapshot.deserialize(Jason.encode!(%{data | "output_guarded" => guarded}))
+      end
+
+      assert {:error, :invalid_snapshot} =
+               Snapshot.deserialize(Jason.encode!(%{data | "version" => 3}))
+    end
+
     test "history roots and parts form a Request/Response protocol tree" do
       user = %{"__type__" => "user", "content" => "hello"}
       text = %{"__type__" => "text", "content" => "orphan"}
