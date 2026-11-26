@@ -23,6 +23,11 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   conserva v1 y C7 exige el terminal. Regresiones de previews estrictas,
   aprobación y reanudación en ETS y PostgreSQL, y chat generado.
   [Migración](../guides/migration.md#replay-exact-stream-sequences)
+- **Enlaces de traza C7 (ola 19, punto 6).** El host puede guardar los IDs
+  del span en el CAS de pausa. La reanudación tiene su propio padre y un
+  enlace al span pausado. Las pruebas cubren agente, stream, Server,
+  Composition y Flow con SDK local, OTLP controlado y PostgreSQL privado.
+  [Migración](../guides/migration.md#link-paused-and-resumed-traces)
 
 - **Guardrails en destinos C7 (ola 18).** El CAS de traspaso liga
   el destino a su política y a la decisión sobre la vista de entrada.

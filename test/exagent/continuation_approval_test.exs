@@ -81,6 +81,68 @@ defmodule ExAgent.ContinuationApprovalTest do
     assert {:error, :execution_uncertain} = Transition.apply(r, key(), 3, pause(r), 1_003)
   end
 
+  test "the pause CAS admits only two valid span identifiers and replays its receipt", %{
+    store: store
+  } do
+    r = store_claimed(store)
+    ids = %{"trace_id" => String.duplicate("a", 32), "span_id" => String.duplicate("b", 16)}
+    p = put_in(pause(r), ["payload", "pause_trace"], ids)
+
+    invalid_ids = [
+      nil,
+      Map.put(ids, "tracestate", "vendor=private"),
+      Map.put(ids, "flags", 1),
+      %{ids | "trace_id" => String.duplicate("0", 32)},
+      %{ids | "span_id" => String.duplicate("0", 16)},
+      %{ids | "trace_id" => String.duplicate("A", 32)},
+      %{ids | "span_id" => "b"},
+      %{ids | "span_id" => String.duplicate("x", 16)}
+    ]
+
+    for bad <- invalid_ids do
+      assert {:error, :invalid_command} =
+               Store.transition(
+                 store,
+                 :agent,
+                 "conversation",
+                 r["revision"],
+                 put_in(p, ["payload", "pause_trace"], bad)
+               )
+    end
+
+    assert {:error, :invalid_command} =
+             Store.transition(store, :agent, "conversation", r["revision"], %{
+               p
+               | "operation" => "checkpoint"
+             })
+
+    assert {:ok, %{record: pending, receipt: receipt, replayed: false}} =
+             Store.transition(store, :agent, "conversation", r["revision"], p)
+
+    assert {:ok, ^pending} = Store.load_record(store, :agent, "conversation")
+    assert pending["revision"] == r["revision"] + 1
+    assert pending["execution"]["pause_trace"] == ids
+
+    for bad <- invalid_ids do
+      assert {:error, :invalid_record} =
+               Record.validate(put_in(pending, ["execution", "pause_trace"], bad), key())
+    end
+
+    assert {:ok, %{record: cancelled}} =
+             Store.transition(
+               store,
+               :agent,
+               "conversation",
+               pending["revision"],
+               command("cancel")
+             )
+
+    refute Map.has_key?(cancelled["execution"], "pause_trace")
+
+    assert {:ok, %{record: ^cancelled, receipt: ^receipt, replayed: true}} =
+             Store.transition(store, :agent, "conversation", r["revision"], p)
+  end
+
   test "operator details expose the stored body only for diagnostics", %{store: store} do
     record = store_pending(store)
     id = "conversation"

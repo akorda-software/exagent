@@ -260,7 +260,15 @@ defmodule ExAgent.Coordination.Flow do
                          Writer.delegate_definitions(writer, opts[:delegate_definitions] || []),
                        {:ok, restored} <-
                          safe_restore(writer, root, record, config, d, opts) do
-                    execute(d, root, writer, config, opts, restored)
+                    execute(
+                      d,
+                      root,
+                      writer,
+                      config,
+                      opts,
+                      restored,
+                      baseline["execution"]["pause_trace"]
+                    )
                   else
                     {:restore_error, reason} ->
                       failure(d, writer, config, reason, nil, :prepare)
@@ -331,13 +339,16 @@ defmodule ExAgent.Coordination.Flow do
     kind, reason -> {:restore_error, {:composition_step_failed, Retention.reason({kind, reason})}}
   end
 
-  defp execute(d, root, writer, config, opts, restored) do
+  defp execute(d, root, writer, config, opts, restored, pause_trace \\ nil) do
     Observability.around(
       Observability.configuration(nil, opts),
       :run,
       Observability.ids(%{run_id: root.run_id, root_run_id: root.run_id}),
       opts[:trace_context],
+      pause_trace,
       fn operation ->
+        Writer.observe_attempt(writer, operation)
+
         result =
           with :ok <- select(d, writer),
                {:ok, failed} <- branches(d, root, writer, opts, restored, operation),

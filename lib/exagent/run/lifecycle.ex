@@ -144,6 +144,7 @@ defmodule ExAgent.Run.Lifecycle do
             :run,
             Observability.ids(state),
             opts[:trace_context],
+            get_in(opts[:continuation_record], ["execution", "pause_trace"]),
             fn operation ->
               run_observed(state, opts, operation)
             end

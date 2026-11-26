@@ -5,9 +5,12 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
   import ExAgent.TestSupport.Read, only: [read_ok!: 1]
   require Record
   Record.defrecordp(:span, Record.extract(:span, from_lib: "opentelemetry/include/otel_span.hrl"))
+  Record.defrecordp(:link, Record.extract(:link, from_lib: "opentelemetry/include/otel_span.hrl"))
 
   alias ExAgent.Observability.{OpenTelemetry, BoundedProcessor}
-  alias ExAgent.{Server, Session, Tool, RunError}
+  alias ExAgent.Coordination.{Composition, Flow}
+  alias ExAgent.{Server, Session, Store, Tool, RunError}
+  alias ExAgent.Test.ContinuationTraceFixture, as: TraceFixture
   alias ExAgent.Models.Test, as: TestModel
   alias ExAgent.Message.{Response, Usage, Part}
 
@@ -125,6 +128,171 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
       global: global,
       resource: resource
     }
+  end
+
+  test "a C7 resume links to the paused span under the new worker's parent", %{tracer: tracer} do
+    assert_linked_resume(trace_config(), tracer)
+  end
+
+  for segments <- [false, true] do
+    @tag :postgres
+    test "PostgreSQL persists the pause link and consumes it on claim (segments=#{segments})", %{
+      tracer: tracer
+    } do
+      namespace = "c7-trace-#{System.unique_integer([:positive])}"
+      repo = ExAgent.TestRepo
+
+      descriptor =
+        if unquote(segments) do
+          table = String.replace(namespace, "-", "_")
+          :ok = Store.Postgres.migrate(repo, table)
+
+          for stmt <- Store.Postgres.migration_sql(:up, version: 3, table: table),
+              do: repo.query!(stmt, [], log: false)
+
+          on_exit(fn ->
+            for version <- [4, 2, 1],
+                stmt <- Store.Postgres.migration_sql(:down, version: version, table: table),
+                do: repo.query!(stmt, [], log: false)
+          end)
+
+          {Store.Postgres, {repo, table: table, segments: true}}
+        else
+          {Store.Postgres, repo}
+        end
+
+      assert_linked_resume(
+        TraceFixture.config(Store.scoped(descriptor, namespace), :durable),
+        tracer
+      )
+    end
+  end
+
+  test "a pause with default tracing uses the prior record format and resumes with linked tracing enabled",
+       %{tracer: tracer, tracing: tracing} do
+    c = trace_config()
+    {agent, tool} = TraceFixture.agent(self())
+    opts = [continuation: c, observability: tracing, permissions: TraceFixture.ask()]
+
+    assert tracing.link_continuations == false
+
+    assert_raise ArgumentError, ~r/link_continuations/, fn ->
+      OpenTelemetry.new(link_continuations: "true")
+    end
+
+    assert {:ok, %{status: :paused}} = ExAgent.run(agent, "review request", opts)
+    assert {:ok, pending} = Store.load_record(c.store, :agent, c.id)
+    refute Map.has_key?(pending["execution"], "pause_trace")
+    reference = TraceFixture.approve(c, tool)
+
+    opts =
+      Keyword.put(
+        opts,
+        :observability,
+        OpenTelemetry.new(tracer: tracer, link_continuations: true)
+      )
+
+    assert {:ok, %{status: :succeeded}} = ExAgent.resume(agent, reference, opts)
+    assert_received :trace_fixture_effect
+    assert [first, second] = trace_runs()
+    assert first.links == [] and second.links == []
+  end
+
+  test "successive stream pauses link to the immediately preceding attempt", %{tracer: tracer} do
+    c = trace_config()
+    {agent, tool} = TraceFixture.agent(self(), 2)
+    tracing = OpenTelemetry.new(tracer: tracer, link_continuations: true)
+    opts = [continuation: c, observability: tracing, permissions: TraceFixture.ask()]
+
+    assert {:result, %{status: :paused, run_id: run_id}} =
+             agent |> ExAgent.run_stream("review request", opts) |> Enum.at(-1)
+
+    refute_received :trace_fixture_effect
+    reference = TraceFixture.approve(c, tool)
+
+    assert {:result, %{status: :paused, run_id: ^run_id}} =
+             agent |> ExAgent.resume_stream(reference, opts) |> Enum.at(-1)
+
+    assert {:ok, pending} = Store.load_record(c.store, :agent, c.id)
+    assert_received :trace_fixture_effect
+    refute_received :trace_fixture_effect
+    reference = TraceFixture.approve(c, tool)
+
+    assert {:result, %{status: :succeeded, run_id: ^run_id}} =
+             agent |> ExAgent.resume_stream(reference, opts) |> Enum.at(-1)
+
+    assert_received :trace_fixture_effect
+    refute_received :trace_fixture_effect
+    assert [first, second, third] = trace_runs()
+    assert first.links == []
+    assert_link(second, first)
+    assert_link(third, second)
+    assert pending["execution"]["pause_trace"] == span_ids(second)
+  end
+
+  test "resuming with linking disabled consumes the saved IDs without creating a link", %{
+    tracer: tracer,
+    tracing: tracing
+  } do
+    c = trace_config()
+    {agent, tool} = TraceFixture.agent(self())
+    linked = OpenTelemetry.new(tracer: tracer, link_continuations: true)
+    opts = [continuation: c, permissions: TraceFixture.ask()]
+
+    assert {:ok, %{status: :paused}} =
+             ExAgent.run(agent, "review", [observability: linked] ++ opts)
+
+    reference = TraceFixture.approve(c, tool)
+    assert {:ok, ready} = Store.load_record(c.store, :agent, c.id)
+    assert map_size(ready["execution"]["pause_trace"]) == 2
+
+    assert {:ok, %{status: :succeeded}} =
+             ExAgent.resume(agent, reference, [observability: tracing] ++ opts)
+
+    assert {:ok, terminal} = Store.load_record(c.store, :agent, c.id)
+    refute Map.has_key?(terminal["execution"], "pause_trace")
+    assert [first, second] = trace_runs()
+    assert first.links == [] and second.links == []
+  end
+
+  for {workflow, kind_opts} <- [{Composition, []}, {Flow, [kind: :parallel]}] do
+    test "#{inspect(workflow)} links only its structural attempt span", %{tracer: tracer} do
+      c = trace_config()
+      {agent, tool} = TraceFixture.agent(self())
+      tracing = OpenTelemetry.new(tracer: tracer, link_continuations: true)
+      module = unquote(workflow)
+
+      step =
+        Map.take(c, [:definition, :policy, :model_ref, :model_codec])
+        |> Map.merge(%{id: "step", agent: agent, output_ref: TraceFixture.ref("text")})
+
+      definition = module.new([id: "workflow", version: "1", steps: [step]] ++ unquote(kind_opts))
+
+      opts = [
+        continuation: Map.drop(c, [:definition, :model_ref, :model_codec]),
+        observability: tracing,
+        step_options: %{"step" => [permissions: TraceFixture.ask()]}
+      ]
+
+      assert {:ok, %{status: :paused, run_id: run_id}} =
+               module.run(definition, "review request", opts)
+
+      assert {:ok, pending} = Store.load_record(c.store, :agent, c.id)
+      reference = TraceFixture.approve(c, tool)
+
+      assert {:ok, %{status: :succeeded, run_id: ^run_id}} =
+               module.resume(definition, reference, opts)
+
+      assert_received :trace_fixture_effect
+      refute_received :trace_fixture_effect
+
+      [first, leaf, second, resumed_leaf] = trace_runs()
+      assert pending["execution"]["pause_trace"] == span_ids(first)
+      assert_link(second, first)
+      assert leaf.parent_id == first.id
+      assert resumed_leaf.parent_id == second.id
+      assert Enum.all?([first, leaf, resumed_leaf], &(&1.links == []))
+    end
   end
 
   test "native hierarchy spans parallel tools, a delegated run and explicit retry without duplicate accounting",
@@ -1010,6 +1178,64 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     end
   end
 
+  defp trace_config do
+    start_supervised!({Store.ETS, name: __MODULE__})
+    TraceFixture.config(Store.scoped({Store.ETS, __MODULE__}, "trace-pause"))
+  end
+
+  defp assert_linked_resume(c, tracer) do
+    {agent, tool} = TraceFixture.agent(self())
+    tracing = OpenTelemetry.new(tracer: tracer, link_continuations: true)
+    opts = [continuation: c, observability: tracing, permissions: TraceFixture.ask()]
+
+    {{:ok, %{status: :paused} = paused}, first_parent} =
+      in_app_span(tracer, fn _ -> ExAgent.run(agent, "review request", opts) end)
+
+    refute_received :trace_fixture_effect
+    assert {:ok, pending} = Store.load_record(c.store, :agent, c.id)
+    assert pending["revision"] == paused.continuation.revision
+    reference = TraceFixture.approve(c, tool)
+    assert {:ok, ready} = Store.load_record(c.store, :agent, c.id)
+    assert ready["execution"]["pause_trace"] == pending["execution"]["pause_trace"]
+
+    {{:ok, %{status: :succeeded, output: "complete"} = resumed}, second_parent} =
+      Task.async(fn ->
+        in_app_span(tracer, fn _ -> ExAgent.resume(agent, reference, opts) end)
+      end)
+      |> Task.await()
+
+    assert_received :trace_fixture_effect
+    refute_received :trace_fixture_effect
+    assert resumed.run_id == paused.run_id
+    assert resumed.attempt_id != paused.attempt_id
+    assert {:ok, terminal} = Store.load_record(c.store, :agent, c.id)
+    refute Map.has_key?(terminal["execution"], "pause_trace")
+
+    [first, second] = trace_runs()
+    assert first.attrs["exagent.status"] == "paused"
+    assert first.trace_id == :otel_span.trace_id(first_parent)
+    assert first.parent_id == :otel_span.span_id(first_parent)
+    assert second.trace_id == :otel_span.trace_id(second_parent)
+    assert second.parent_id == :otel_span.span_id(second_parent)
+    assert first.trace_id != second.trace_id
+    assert first.links == []
+    assert_link(second, first)
+    assert pending["execution"]["pause_trace"] == span_ids(first)
+  end
+
+  defp trace_runs do
+    collect(BoundedProcessor.stats(@processor).accepted)
+    |> kind(:run)
+    |> Enum.sort_by(& &1.start_time)
+  end
+
+  defp assert_link(current, previous) do
+    assert [link] = current.links
+    assert {link.trace_id, link.span_id} == {previous.trace_id, previous.id}
+    assert link.attributes == %{}
+    assert link.tracestate == ""
+  end
+
   defp assert_synthetic_terminal(tracing, completed_requests, terminal) do
     parent = self()
     estimate_calls = :atomics.new(1, [])
@@ -1349,11 +1575,28 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
       id: span(record, :span_id),
       trace_id: span(record, :trace_id),
       parent_id: span(record, :parent_span_id),
+      links: Enum.map(:otel_links.list(span(record, :links)), &decode_link/1),
       name: span(record, :name),
       kind: span(record, :kind),
       attrs: :otel_attributes.map(span(record, :attributes)),
       start_time: span(record, :start_time),
       end_time: span(record, :end_time)
+    }
+  end
+
+  defp decode_link(link) do
+    %{
+      trace_id: link(link, :trace_id),
+      span_id: link(link, :span_id),
+      attributes: :otel_attributes.map(link(link, :attributes)),
+      tracestate: :otel_tracestate.encode_header(link(link, :tracestate))
+    }
+  end
+
+  defp span_ids(span) do
+    %{
+      "trace_id" => Base.encode16(<<span.trace_id::128>>, case: :lower),
+      "span_id" => Base.encode16(<<span.id::64>>, case: :lower)
     }
   end
 

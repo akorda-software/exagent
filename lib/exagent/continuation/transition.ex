@@ -15,6 +15,7 @@ defmodule ExAgent.Continuation.Transition do
   }
 
   alias ExAgent.Tool.JSON
+  alias ExAgent.Observability.OpenTelemetry
 
   @operations ~w(create create_cancelled start claim release_claim checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call recover reconcile reconcile_model retry_effect acknowledge_history finish expire cancel delete pause decide supply_result reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete node_fail frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed handoff)
   @command_fields ~w(record_id operation operation_id actor_id payload)
@@ -356,7 +357,7 @@ defmodule ExAgent.Continuation.Transition do
            put_execution(
              r,
              Map.merge(
-               effective,
+               Map.delete(effective, "pause_trace"),
                Map.merge(Map.take(p, ~w(owner_id attempt_id lease_until)), %{
                  "state" => "claimed",
                  "fence" => e["fence"] + 1,
@@ -410,7 +411,7 @@ defmodule ExAgent.Continuation.Transition do
   defp reduce(r, "pause", p, now) do
     deferred? = Deferral.count(r["execution"]) > 0
 
-    with :ok <- worker(r, p, ~w(snapshot progress), now),
+    with :ok <- worker(r, p, pause_fields(p, ~w(snapshot progress)), now),
          :ok <- no_running(r),
          false <- expired?(r["execution"], now),
          true <- is_map(p["progress"]),
@@ -426,7 +427,7 @@ defmodule ExAgent.Continuation.Transition do
         |> Map.put("snapshot", p["snapshot"])
         |> put_in(["execution", "progress"], Budget.confirm_refund(p["progress"], now))
 
-      {:ok, put_execution(r, release(r["execution"], "pending"))}
+      {:ok, pause_execution(r, p)}
     else
       {:error, _} = error -> error
       _ -> {:error, :invalid_pause}
@@ -949,7 +950,10 @@ defmodule ExAgent.Continuation.Transition do
         "step_output" ->
           ~w(node_id elapsed_ms)
 
-        op when op in ~w(pause finish) ->
+        "pause" ->
+          pause_fields(p, ~w(elapsed_ms))
+
+        "finish" ->
           ~w(elapsed_ms)
 
         "frontier_open" ->
@@ -1917,7 +1921,7 @@ defmodule ExAgent.Continuation.Transition do
       |> Budget.refund(p["elapsed_ms"])
       |> Budget.confirm_refund(now)
 
-    {:ok, put_execution(r, release(%{r["execution"] | "progress" => progress}, "pending"))}
+    {:ok, pause_execution(put_in(r, ["execution", "progress"], progress), p)}
   end
 
   defp mutate10(r, "frontier_open", _p, _now) do
@@ -2486,6 +2490,17 @@ defmodule ExAgent.Continuation.Transition do
     end
   end
 
+  defp pause_fields(payload, fields) do
+    if OpenTelemetry.valid_span_ids?(payload["pause_trace"]),
+      do: ["pause_trace" | fields],
+      else: fields
+  end
+
+  defp pause_execution(r, payload) do
+    execution = Map.merge(release(r["execution"], "pending"), Map.take(payload, ["pause_trace"]))
+    put_execution(r, execution)
+  end
+
   defp expired?(e, now),
     do: Enum.any?(~w(deadline_at expires_at), &(is_integer(e[&1]) and e[&1] <= now))
 
@@ -2533,8 +2548,10 @@ defmodule ExAgent.Continuation.Transition do
       else: r
   end
 
-  defp release(e, state),
-    do: %{
+  defp release(e, state) do
+    e = if state in ~w(pending ready), do: e, else: Map.delete(e, "pause_trace")
+
+    %{
       e
       | "state" => state,
         "owner_id" => nil,
@@ -2542,6 +2559,7 @@ defmodule ExAgent.Continuation.Transition do
         "lease_until" => nil,
         "fence" => e["fence"] + 1
     }
+  end
 
   defp put_execution(r, e), do: %{r | "execution" => e}
 end

@@ -524,6 +524,32 @@ pause emits `[:exagent, :run, :exception]`.
 Validated continuation references expose only version, IDs, revision and optional
 attempt ID. Actors, decision tokens, stored records and payloads are not exported.
 
+### Link paused and resumed attempts
+
+Enable the option on the host that pauses the run and on the worker that resumes it.
+
+```elixir
+tracing = ExAgent.Observability.OpenTelemetry.new(link_continuations: true)
+agent = ExAgent.new(model: model, observability: tracing)
+```
+
+Pass the configuration as `observability: tracing` on the agent or the run.
+For a Server use its instrumentation configuration or the options on the
+individual chat and resume calls. For Composition and Flow use the workflow's
+top-level `observability:` option.
+
+The pause transition stores the recording attempt's trace ID and span ID as
+fixed-width, lowercase hexadecimal strings. The journal retains one pair until
+the next claim, cancellation or expiry. The resumed attempt creates one OTel
+Link pointing to that span. Its parent comes from the current caller or the
+supplied `trace_context:`. Descendant spans follow the resumed attempt.
+[OpenTelemetry trace links](https://opentelemetry.io/docs/specs/otel/trace/api/#link)
+
+The option defaults to `false`. Older checkpoints, pauses without a recording span
+and pauses at the checkpoint limit can resume using the logical `run_id` for
+correlation. A link may point to a span the exporter dropped. MCP propagation
+and Eval correlation use the active tracing context of their operations.
+
 ## 3. Privacy before export
 
 Prompts, responses and tool arguments/results are off by default. ExAgent exports

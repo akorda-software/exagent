@@ -1278,6 +1278,17 @@ redactor now matches a field and returns the same kind of data, for example
 `fn :tool_result, _value -> {:ok, "[withheld]"}; _field, data -> {:ok, data} end`
 or `:drop`; see [Observability](observability.md#3-privacy-before-export).
 
+### Link paused and resumed traces
+
+Upgrade every process that reads or writes the shared C7 Store before enabling
+`OpenTelemetry.new(link_continuations: true)`. Existing records restore with the
+new reader. The opt-in adds an optional `execution.pause_trace` pair to the
+journal JSON. Custom atomic Stores must round-trip it with the rest of the
+record. The same SQL schema supports it in the inline and segmented layouts.
+The claim, cancel and expiry transitions remove the pair. Enable the option on
+both attempts to export a link.
+[Traced attempts](observability.md#link-paused-and-resumed-attempts)
+
 ### Error reasons and outcome statuses
 
 Each error below now has one reason across models, transports and entry points,

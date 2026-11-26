@@ -22,6 +22,7 @@ defmodule ExAgent.Continuation.Writer do
   }
 
   alias ExAgent.Message.Usage
+  alias ExAgent.Observability.OpenTelemetry
   alias ExAgent.Server.{AcceptedRows, Snapshot}
 
   # Documented agent configuration keys (see the durability guide).
@@ -528,6 +529,12 @@ defmodule ExAgent.Continuation.Writer do
 
   def bind_composition_scope(pid, root), do: call(pid, {:bind_composition_scope, root})
 
+  # The structural attempt's span is owned by the workflow, outside its leaves.
+  def observe_attempt(pid, operation) do
+    if ids = OpenTelemetry.pause_trace(operation), do: call(pid, {:observe_attempt, ids})
+    :ok
+  end
+
   def attempt_deadline(pid), do: call(pid, :attempt_deadline)
 
   # Data-only restore inspection. It intentionally does not reconstruct Scope
@@ -620,6 +627,7 @@ defmodule ExAgent.Continuation.Writer do
        pending: %{},
        guardrail_checks: %{},
        scope: nil,
+       pause_trace: nil,
        nodes: %{},
        delegate_definitions: [],
        workers: %{},
@@ -687,6 +695,9 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   def handle_call(:attempt_deadline, _, s), do: {:reply, {:ok, s.attempt_deadline}, s}
+
+  def handle_call({:observe_attempt, ids}, {owner, _}, %{owner: owner} = s),
+    do: {:reply, :ok, %{s | pause_trace: ids}}
 
   def handle_call({:bind_composition_scope, root}, {owner, _}, s) do
     with true <- owner == s.owner,
@@ -920,7 +931,7 @@ defmodule ExAgent.Continuation.Writer do
                 write10(s, "finish", %{"elapsed_ms" => elapsed(s)})
 
               root["frontier"]["reason"] == "approval" ->
-                write10(s, "pause", %{"elapsed_ms" => elapsed(s)})
+                write_pause10(s)
 
               Frame.terminal_branches11?(root) ->
                 {:ok, s}
@@ -1611,13 +1622,7 @@ defmodule ExAgent.Continuation.Writer do
                c["status"] == "running"
              end),
            do: {{:error, :continuation_tree_not_quiescent}, s},
-           else:
-             write_node(
-               s,
-               run,
-               operation,
-               worker(s, %{"snapshot" => snapshot(run, s), "progress" => progress})
-             )
+           else: write_pause_node(s, run, operation, progress)
 
       reply =
         case reply do
@@ -2390,6 +2395,25 @@ defmodule ExAgent.Continuation.Writer do
 
   defp worker10(s, data), do: worker(s, Map.put(data, "epoch", root10(s)["frontier"]["epoch"]))
 
+  defp with_pause_trace(data, nil), do: data
+  defp with_pause_trace(data, ids), do: Map.put(data, "pause_trace", ids)
+
+  defp write_pause_node(s, run, operation, progress) do
+    data = %{"snapshot" => snapshot(run, s), "progress" => progress}
+
+    data =
+      if operation == "pause",
+        do: with_pause_trace(data, OpenTelemetry.pause_trace(run.trace_context)),
+        else: data
+
+    write_node(s, run, operation, worker(s, data))
+  end
+
+  defp write_pause10(s) do
+    data = with_pause_trace(%{"elapsed_ms" => elapsed(s)}, s.pause_trace)
+    write10(s, "pause", data)
+  end
+
   defp write10(s, operation, data) do
     payload = worker10(s, data)
 
@@ -2673,7 +2697,7 @@ defmodule ExAgent.Continuation.Writer do
     {reply, next} =
       if reply == :ok and root10(s)["children"][run.run_id]["link"]["kind"] == "step" and
            next.workers == %{} and root10(s)["frame_version"] == 10,
-         do: write10(next, "pause", %{"elapsed_ms" => elapsed(s)}),
+         do: write_pause10(next),
          else: {reply, next}
 
     {:reply, if(reply == :ok, do: {:ok, ref(next.record, next.config)}, else: reply), next}
@@ -3200,13 +3224,12 @@ defmodule ExAgent.Continuation.Writer do
     command = Checkpoint.runtime_command(lifetime, operation, payload)
 
     command =
-      case payload do
-        %{"snapshot" => %{"accepted_rows" => [_ | _]}} ->
-          {fitted, _} = fit_accepted_rows(command, &check_command_capacity(s, expected, &1))
-          fitted
-
-        _ ->
-          command
+      if Map.has_key?(payload, "pause_trace") or
+           match?(%{"snapshot" => %{"accepted_rows" => [_ | _]}}, payload) do
+        {fitted, _} = fit_checkpoint_data(command, &check_command_capacity(s, expected, &1))
+        fitted
+      else
+        command
       end
 
     write_command(s, expected, command)
@@ -3244,7 +3267,7 @@ defmodule ExAgent.Continuation.Writer do
     candidate = Checkpoint.runtime_command(s.record["record_id"], operation, payload)
 
     {_, result} =
-      fit_accepted_rows(candidate, &check_command_capacity(s, s.record["revision"], &1))
+      fit_checkpoint_data(candidate, &check_command_capacity(s, s.record["revision"], &1))
 
     result
   end
@@ -3270,8 +3293,18 @@ defmodule ExAgent.Continuation.Writer do
     end
   end
 
-  # Display data is optional. Resolve a local sizing failure before handing
-  # the command to CAS, so retry can always reuse the exact dispatched payload.
+  # Resolve sizing failures for optional data before CAS so retries reuse the
+  # exact dispatched payload.
+  defp fit_checkpoint_data(%{"payload" => %{"pause_trace" => _} = payload} = command, check) do
+    result = check.(command)
+
+    if projection_capacity_error?(result, command),
+      do: fit_accepted_rows(%{command | "payload" => Map.delete(payload, "pause_trace")}, check),
+      else: {command, result}
+  end
+
+  defp fit_checkpoint_data(command, check), do: fit_accepted_rows(command, check)
+
   defp fit_accepted_rows(command, check) do
     result = check.(command)
 

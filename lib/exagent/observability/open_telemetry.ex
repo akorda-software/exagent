@@ -56,9 +56,13 @@ defmodule ExAgent.Observability.OpenTelemetry do
   instead of claiming a GenAI total. Run aggregates retain the existing ledger's
   provider-native token semantics.
   A durable pause ends its run span with `exagent.status=paused`, without an OTel
-  error. Resume creates a new attempt/span under the same run identity. Run usage
-  and host request/tool counts are cumulative lifetime snapshots, not attempt
-  deltas or successful-effect counts; do not sum them across resumed attempts.
+  error. Resume creates a new attempt/span under the same run identity.
+  With `link_continuations: true` on both attempts, the pause stores the
+  recording run span's trace ID and span ID. The resumed span uses its current
+  parent context and links to the saved span. The option defaults to `false`.
+  Run usage and host request/tool counts are cumulative lifetime snapshots.
+  Use the latest snapshot for the run's totals and the effect journal for
+  confirmed effects.
   `exagent.continuation.*` contains only the validated public reference identity
   and numeric version/revision, never approval actors, tokens or stored records.
   A Server terminal synthesized after abort/worker loss has only its last
@@ -124,7 +128,8 @@ defmodule ExAgent.Observability.OpenTelemetry do
             redact: nil,
             max_content_bytes: 4096,
             max_content_input_bytes: 65_536,
-            tracer: nil
+            tracer: nil,
+            link_continuations: false
 
   @type t :: %__MODULE__{}
   @key {__MODULE__, :configuration}
@@ -143,11 +148,18 @@ defmodule ExAgent.Observability.OpenTelemetry do
     tool_result: "gen_ai.tool.call.result"
   }
   @compile {:no_warn_undefined,
-            [:otel_ctx, :otel_tracer, :otel_span, :opentelemetry, :otel_tracer_provider]}
+            [
+              :otel_ctx,
+              :otel_tracer,
+              :otel_span,
+              :opentelemetry,
+              :otel_tracer_provider,
+              :otel_tracestate
+            ]}
 
   defmodule Context do
     @moduledoc false
-    defstruct [:native, :config, :model_span]
+    defstruct [:native, :config, :model_span, capture_pause_trace?: false]
   end
 
   defmodule Operation do
@@ -160,6 +172,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
   Unknown or duplicate options and invalid values raise `ArgumentError`, which
   names the option without its value.
   """
+  @spec new(keyword()) :: t()
   def new(opts \\ []) do
     label = "Observability.OpenTelemetry"
     config = ExAgent.Options.struct!(__MODULE__, opts, label)
@@ -173,6 +186,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
     input? = is_integer(input) and input in 1..1_048_576
     check.(input?, :max_content_input_bytes, "an integer from 1 to 1048576")
     check.(is_nil(config.tracer) or is_tuple(config.tracer), :tracer, "nil or a native tracer")
+    check.(is_boolean(config.link_continuations), :link_continuations, "a boolean")
     config
   end
 
@@ -220,6 +234,32 @@ defmodule ExAgent.Observability.OpenTelemetry do
   end
 
   def valid_trace_identifiers?(_), do: false
+
+  @doc false
+  def pause_trace(%Operation{kind: :run, context: context}), do: pause_trace(context)
+
+  def pause_trace(%Context{capture_pause_trace?: true, native: native}) do
+    safely(:context, nil, fn ->
+      span = :otel_tracer.current_span_ctx(native)
+
+      if :otel_span.is_recording(span) do
+        ids = %{
+          "trace_id" => :otel_span.hex_trace_id(span),
+          "span_id" => :otel_span.hex_span_id(span)
+        }
+
+        if valid_span_ids?(ids), do: ids
+      end
+    end)
+  end
+
+  def pause_trace(_), do: nil
+
+  @doc false
+  def valid_span_ids?(%{"trace_id" => trace, "span_id" => span} = ids),
+    do: map_size(ids) == 2 and valid_hex_id?(trace, 16) and valid_hex_id?(span, 8)
+
+  def valid_span_ids?(_), do: false
 
   defp valid_hex_id?(hex, size) when is_binary(hex) and byte_size(hex) == 2 * size do
     case Base.decode16(hex, case: :lower) do
@@ -298,10 +338,10 @@ defmodule ExAgent.Observability.OpenTelemetry do
   end
 
   @doc false
-  def start(config, kind, attributes, context \\ nil)
-  def start(nil, _kind, _attributes, _context), do: nil
+  def start(config, kind, attributes, context \\ nil, pause_trace \\ nil)
+  def start(nil, _kind, _attributes, _context, _pause_trace), do: nil
 
-  def start(%__MODULE__{} = config, kind, attributes, context) do
+  def start(%__MODULE__{} = config, kind, attributes, context, pause_trace) do
     safely(:start, nil, fn ->
       if Code.ensure_loaded?(:otel_tracer) do
         parent = context || capture_context()
@@ -310,7 +350,8 @@ defmodule ExAgent.Observability.OpenTelemetry do
 
         start_operation(config, kind, native, span_name(kind, attributes), %{
           kind: if(kind == :model, do: :client, else: :internal),
-          attributes: attributes
+          attributes: attributes,
+          links: continuation_links(config, kind, pause_trace)
         })
       else
         diagnostic(:failure, :api_unavailable)
@@ -318,6 +359,18 @@ defmodule ExAgent.Observability.OpenTelemetry do
       end
     end)
   end
+
+  defp continuation_links(%__MODULE__{link_continuations: true}, :run, ids) do
+    if valid_span_ids?(ids) do
+      trace = String.to_integer(ids["trace_id"], 16)
+      span = String.to_integer(ids["span_id"], 16)
+      [:opentelemetry.link(trace, span, %{}, :otel_tracestate.new())]
+    else
+      []
+    end
+  end
+
+  defp continuation_links(_, _, _), do: []
 
   @doc false
   def start_mcp(name, opts, parent) do
@@ -339,7 +392,11 @@ defmodule ExAgent.Observability.OpenTelemetry do
     context = %Context{
       native: :otel_tracer.set_current_span(%{}, span),
       config: config,
-      model_span: if(kind == :model, do: span)
+      model_span: if(kind == :model, do: span),
+      # The API-only tracer may return its parent instead of starting a span.
+      capture_pause_trace?:
+        kind == :run and match?(%__MODULE__{link_continuations: true}, config) and
+          span != :otel_tracer.current_span_ctx(native)
     }
 
     owner = self()
@@ -390,8 +447,12 @@ defmodule ExAgent.Observability.OpenTelemetry do
   end
 
   @doc false
-  def around(config, kind, attrs, context, fun) do
-    operation = start(config, kind, attrs, context)
+  def around(config, kind, attrs, context, fun),
+    do: around(config, kind, attrs, context, nil, fun)
+
+  @doc false
+  def around(config, kind, attrs, context, pause_trace, fun) do
+    operation = start(config, kind, attrs, context, pause_trace)
 
     within(operation, fn ->
       try do

@@ -618,6 +618,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   Declare pure validators and version their chain in the branch's
   `:output_ref`. [Migration](guides/migration.md#certify-flow-output-vetoes)
 
+- Opt in to OpenTelemetry links across C7 pause and resume with
+  `OpenTelemetry.new(link_continuations: true)`. The pause CAS stores just
+  the recording span's identifiers. The next attempt uses its current
+  parent context and links to that span. Existing records restore as before.
+  Upgrade every reader and writer of the shared Store before opting in.
+  [Migration](guides/migration.md#link-paused-and-resumed-traces)
+
 - `Server.send_message/3`, `steer/3` and `receipt/3` accept a caller
   `:timeout` (default 5,000 ms). The run deadline governs execution.
   A keyed submission can change its caller timeout across attempts and

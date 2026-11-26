@@ -1,7 +1,7 @@
 # Compiled project/support paths, disposable VM, no Mix/dependency mutation:
 # EXAGENT_OFFLINE=1 elixir --erl '+S 2:2' -pa '_build/test/lib/*/ebin' \
 #   test/support/native_otlp_scenario_probe.exs composed
-# Scenarios: composed | queued_failures | privacy
+# Scenarios: composed | queued_failures | privacy | continuation
 # Reuses the frozen N01 TCP receiver and C6's deterministic Test model, public
 # capabilities, delegation and runtime APIs. No second transport implementation.
 
@@ -9,9 +9,10 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
   import ExUnit.Assertions
   alias ExAgent.Observability.{BoundedProcessor, OpenTelemetry}
   alias ExAgent.Test.NativeOTLPReceiver, as: Receiver
+  alias ExAgent.Test.ContinuationTraceFixture, as: TraceFixture
   alias ExAgent.Models.Test, as: TestModel
   alias ExAgent.Message.{Part, Request, Response, Usage}
-  alias ExAgent.{Server, Tool, RunError}
+  alias ExAgent.{Server, Store, Tool, RunError}
 
   @provider :native_otlp_scenario_provider
   @processor :native_otlp_scenario_processor
@@ -1151,6 +1152,70 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
 
   defp parts(messages), do: Enum.flat_map(messages, & &1.parts)
 
+  def continuation do
+    with_fixture(fn fixture ->
+      {:ok, _} = Store.ETS.start_link(name: __MODULE__)
+      store = Store.scoped({Store.ETS, __MODULE__}, "native-pause")
+      c = TraceFixture.config(store)
+      {agent, tool} = TraceFixture.agent(self())
+
+      options = [
+        agent: agent,
+        agent_id: c.id,
+        namespace: store.namespace,
+        store: store,
+        pubsub: :local,
+        observability: OpenTelemetry.new(tracer: fixture.tracer, link_continuations: true),
+        continuation: Map.drop(c, [:id, :store])
+      ]
+
+      {:ok, server} = Server.start_link(options)
+
+      {{:ok, %{status: :paused} = paused}, first_parent} =
+        in_caller(fixture.tracer, "pause", fn _ ->
+          Server.chat(server, sentinel(:prompt), permissions: TraceFixture.ask())
+        end)
+
+      :ok = GenServer.stop(server)
+      refute_received :trace_fixture_effect
+      TraceFixture.approve(c, tool)
+      {:ok, restored} = Server.start_link(options)
+
+      {{:ok, %{status: :succeeded} = resumed}, second_parent} =
+        in_caller(fixture.tracer, "resume", fn _ -> Server.resume(restored) end)
+
+      :ok = GenServer.stop(restored)
+      assert_received :trace_fixture_effect
+      refute_received :trace_fixture_effect
+      assert paused.run_id == resumed.run_id
+      assert paused.attempt_id != resumed.attempt_id
+
+      spans = collect(fixture, 8)
+      [first, second] = spans |> kind(:run) |> Enum.sort_by(& &1.start_time)
+      assert first.attrs["exagent.status"] == "paused"
+      assert second.attrs["exagent.status"] == "succeeded"
+      assert first.trace_id == trace_id(first_parent) and first.parent_id == span_id(first_parent)
+
+      assert second.trace_id == trace_id(second_parent) and
+               second.parent_id == span_id(second_parent)
+
+      assert first.trace_id != second.trace_id
+      assert first.links == []
+
+      assert [%{trace_id: linked_trace, span_id: linked_span} = link] = second.links
+      assert {linked_trace, linked_span} == {first.trace_id, first.id}
+      assert Map.get(link, :trace_state, "") == ""
+      assert Map.get(link, :attributes, []) == []
+      [waiting, completed] = spans |> kind(:tool) |> Enum.sort_by(& &1.start_time)
+      assert waiting.attrs["exagent.status"] == "pending"
+      assert waiting.parent_id == first.id and waiting.trace_id == first.trace_id
+      assert completed.attrs["exagent.status"] == "succeeded"
+      assert completed.parent_id == second.id and completed.trace_id == second.trace_id
+      assert waiting.links == [] and completed.links == []
+      assert_private_diagnostics()
+    end)
+  end
+
   defp assert_user(messages, content),
     do: assert(Enum.any?(parts(messages), &match?(%Part.User{content: ^content}, &1)))
 
@@ -1290,6 +1355,7 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
           id: &1.span_id,
           trace_id: &1.trace_id,
           parent_id: &1.parent_span_id,
+          links: Map.get(&1, :links, []),
           name: &1.name,
           attrs: attrs(&1),
           types: types(&1),
@@ -1387,6 +1453,7 @@ case scenario do
   "composed" -> ExAgent.Test.NativeOTLPScenarioProbe.composed()
   "queued_failures" -> ExAgent.Test.NativeOTLPScenarioProbe.queued_failures()
   "privacy" -> ExAgent.Test.NativeOTLPScenarioProbe.privacy()
+  "continuation" -> ExAgent.Test.NativeOTLPScenarioProbe.continuation()
 end
 
 IO.puts("NATIVE_OTLP_SCENARIO_OK #{scenario}")

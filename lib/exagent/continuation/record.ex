@@ -15,6 +15,7 @@ defmodule ExAgent.Continuation.Record do
   alias ExAgent.Server.Snapshot
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
   alias ExAgent.Continuation.{Approval, Budget, Frame, GuardrailEvidence, Outcome}
+  alias ExAgent.Observability.OpenTelemetry
 
   @max_bytes 8 * 1024 * 1024
   @max_timestamp 9_223_372_036_854_775_807
@@ -740,7 +741,7 @@ defmodule ExAgent.Continuation.Record do
       when durable_version in [10, 11] do
     fields = (@execution_fields -- ~w(request_id model_ref)) ++ ["kind"]
 
-    exact?(e, fields) and Enum.all?(~w(continuation_id run_id), &text?(e[&1])) and
+    execution_fields?(e, fields) and Enum.all?(~w(continuation_id run_id), &text?(e[&1])) and
       Enum.all?(~w(definition policy), &reference?(e[&1])) and
       e["state"] in ~w(ready claimed pending uncertain expired cancelled completed failed) and
       counter?(e["fence"]) and
@@ -773,7 +774,7 @@ defmodule ExAgent.Continuation.Record do
   def execution?(%{"execution_version" => 2}), do: false
 
   def execution?(e) when is_map(e) do
-    exact?(e, @execution_fields) and e["execution_version"] == 1 and
+    execution_fields?(e, @execution_fields) and e["execution_version"] == 1 and
       Enum.all?(~w(continuation_id run_id request_id), &text?(e[&1])) and
       Enum.all?(~w(definition policy model_ref), &reference?(e[&1])) and
       e["state"] in @states and counter?(e["fence"]) and
@@ -785,6 +786,13 @@ defmodule ExAgent.Continuation.Record do
   end
 
   def execution?(_), do: false
+
+  defp execution_fields?(%{"pause_trace" => ids} = e, fields) do
+    e["state"] in ~w(pending ready) and OpenTelemetry.valid_span_ids?(ids) and
+      exact?(e, ["pause_trace" | fields])
+  end
+
+  defp execution_fields?(e, fields), do: exact?(e, fields)
 
   defp owner_fields?(%{"state" => "claimed"} = e),
     do:

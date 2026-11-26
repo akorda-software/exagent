@@ -1272,7 +1272,11 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
 - Los bytes guardados nunca eligen módulos: la política, el códec y la plantilla los suministra el host, y `decode` se ejecuta después de validar la estructura, el roster y los bindings.
 - Un terminal sintetizado tras un abort o la pérdida del worker usa el último progreso marcado como `usage_status: :partial`, con coste desconocido. Así el retorno, el Event y la traza expresan la misma incertidumbre.
 - PubSub es de mejor esfuerzo: un fallo del bus se registra como warning y nunca interrumpe una transición ya confirmada. Una suscripción sin confirmar no se repite sola, para no duplicar entregas.
-- OTel no persiste contexto ni crea spans por token o por toda la vida del Server. El contenido está desactivado por defecto: activarlo exige un redactor y no deja salir prefijos sin redactar. El bootstrap del processor no debe llevar secretos, porque OTP guarda sus argumentos.
+- El contexto OTel se mantiene en memoria. Con `link_continuations: true`,
+  C7 guarda solo los dos IDs del span de la pausa. La reanudación conserva
+  su propio contexto padre y crea el enlace al abrir el span. Se registra
+  un span por intento. El contenido exige un redactor para activarse.
+  El bootstrap del processor debe excluir secretos porque OTP guarda sus argumentos.
 - BoundedProcessor descarta sin reintentar y acota spans (no bytes). `exported` solo significa que el callback del exporter tuvo éxito, no que el destino los recibiera.
 
 **Decisiones vigentes.**
@@ -1599,6 +1603,11 @@ solo guardan snapshots de Session; el envelope atómico no admite la clase `:ses
   `updated_at`. `execution` contiene `continuation_id`, `run_id`, `request_id`,
   `definition`/`policy`/`model_ref`, `state`, `owner_id`, `attempt_id`, `fence`,
   `lease_until`, `deadline_at`, `expires_at`, `progress` y `effects`.
+- `execution.pause_trace` admite solo `trace_id` y `span_id` hexadecimales
+  minúsculos de 32 y 16 caracteres con valor distinto de cero. Solo el
+  CAS de pausa puede añadir el par. Persiste en estados `pending` y `ready`.
+  Un reclamo, cancelación o expiración lo retira. Si excedería el presupuesto
+  del checkpoint, el Writer lo omite antes de enviar el CAS.
 - Comando: `record_id`, `operation`, `operation_id`, `actor_id` y `payload`. El digest es
   SHA-256 del JSON canónico v1 (claves ordenadas; 1 ≠ 1.0) de `{key, expected, command}`.
   El recibo guarda `digest`, `revision`, `operation`, `actor_id`, `attempt_id`,
@@ -2485,6 +2494,24 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Las pruebas verifican secuencia, previews en modo estricto,
   redacción, versiones, límites y autoridad del terminal en ETS y PostgreSQL.
   El arnés Phoenix comprueba el borrador y la restauración del chat generado.
+
+### 2026-11-26 — Enlaces de traza entre intentos C7 (ola 19)
+
+- **Problema.** Tras una pausa, la reanudación tuvo el mismo `run_id` y una
+  traza distinta. El backend necesitaba consultar atributos para unirlas.
+- **Decisión.** El host activa `link_continuations: true` en su configuración
+  OTel. El CAS de pausa incluye solo los IDs del span de intento. Al
+  reanudar, el span usa el nuevo contexto padre y un Link al intento anterior.
+- **Alternativas.** Los atributos siguen sirviendo para consultas.
+  Reusar el contexto anterior perdería la paternidad del worker nuevo y
+  ampliaría el alcance de la información persistida.
+- **Impacto y migración.** El Store sigue leyendo registros sin el par
+  opcional. Actualizar los lectores y escritores compartidos antes de
+  activarlo. Una pausa sin span grabado o espacio sigue siendo válida.
+  [Migración](../guides/migration.md#link-paused-and-resumed-traces)
+- **Evidencia.** La base exportaba dos spans sin enlace. Las regresiones
+  comprueban el CAS y los enlaces con ETS, PostgreSQL inline y segmentado,
+  el SDK local y el receptor OTLP controlado.
 
 ### 2026-11-26 — Correcciones de QA de la ola 18
 

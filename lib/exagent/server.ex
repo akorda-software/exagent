@@ -1283,8 +1283,9 @@ defmodule ExAgent.Server do
         end
 
       opts = Keyword.put(opts, :request_id, record["execution"]["request_id"])
+      pause_trace = record["execution"]["pause_trace"]
 
-      {:noreply, start_run(state, nil, opts, {:call, from}, {:resume, ref, base})}
+      {:noreply, start_run(state, nil, opts, {:call, from}, {:resume, ref, base, pause_trace})}
     else
       {:ok, record, state} ->
         {:reply,
@@ -1782,11 +1783,11 @@ defmodule ExAgent.Server do
     prompt = detach_prompt(prompt)
     id = request_id(opts)
 
-    {reference, run_id, base_usage} =
+    {reference, run_id, base_usage, pause_trace} =
       case run do
-        :new -> {nil, generate_id("run_"), state.usage}
-        {:admitted, run_id} -> {nil, run_id, state.usage}
-        {:resume, reference, base_usage} -> {reference, reference.run_id, base_usage}
+        :new -> {nil, generate_id("run_"), state.usage, nil}
+        {:admitted, run_id} -> {nil, run_id, state.usage, nil}
+        {:resume, ref, base, pause_trace} -> {ref, ref.run_id, base, pause_trace}
       end
 
     parent = self()
@@ -1804,7 +1805,8 @@ defmodule ExAgent.Server do
           agent_id: state.agent_id,
           request_id: id
         }),
-        opts[:trace_context]
+        opts[:trace_context],
+        pause_trace
       )
 
     run_opts =

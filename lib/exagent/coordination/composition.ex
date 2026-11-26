@@ -206,6 +206,7 @@ defmodule ExAgent.Coordination.Composition do
                       attempt_id: record["execution"]["attempt_id"]
                     }),
                     opts[:trace_context],
+                    baseline["execution"]["pause_trace"],
                     fn operation ->
                       restore =
                         if status,
@@ -427,6 +428,8 @@ defmodule ExAgent.Coordination.Composition do
   end
 
   defp execute_steps(definition, config, writer, opts, operation, opened, restore \\ nil) do
+    Writer.observe_attempt(writer, operation)
+
     completed =
       opened["execution"]["progress"]["runtime"]["children"]
       |> Map.values()

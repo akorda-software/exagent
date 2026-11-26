@@ -403,6 +403,10 @@ request and decision: the Store replays the original receipt
 (`replayed: true`). If the request is unavailable, read `get/2` or `pending/2`
 before deciding again.
 
+The host can enable OpenTelemetry links between confirmed pauses and the next
+attempt. The pause CAS records two validated span identifiers. The resumed
+worker uses its own tracing context. [Trace configuration](observability.md#link-paused-and-resumed-attempts)
+
 ### Review decisions
 
 A request's `:decisions` lists what it accepts:

@@ -15,6 +15,10 @@ defmodule ExAgent.Observability.NativeOTLPScenarioTest do
     probe("privacy")
   end
 
+  test "the Server C7 resume link crosses the native protobuf transport" do
+    probe("continuation")
+  end
+
   defp probe(scenario) do
     paths = :code.get_path() |> Enum.flat_map(&["-pa", to_string(&1)])
     script = Path.expand("../../support/native_otlp_scenario_probe.exs", __DIR__)
