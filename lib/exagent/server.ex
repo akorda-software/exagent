@@ -177,6 +177,8 @@ defmodule ExAgent.Server do
               continuation_checkpoint_error: nil,
               continuation_abort: nil,
               continuation_watch: nil,
+              conversation_gate: nil,
+              conversation_drain: nil,
               # a cluster registry kept another owner while a run was active
               superseded_by: nil,
               stopped?: false,
@@ -235,7 +237,10 @@ defmodule ExAgent.Server do
   Canonical history is never silently truncated. These checks apply to
   already materialized terms. Caller timeout does not cancel work.
   """
-  def start_link(opts) do
+  def start_link(opts), do: start_managed_link(opts, nil)
+
+  @doc false
+  def start_managed_link(opts, gate) do
     unless Keyword.keyword?(opts),
       do: raise(ArgumentError, "Server options must be a keyword list")
 
@@ -249,7 +254,7 @@ defmodule ExAgent.Server do
       end
 
     hibernate = ExAgent.CallTimeout.validate!(Keyword.get(opts, :hibernate_after, :infinity))
-    prepared = prepare!(opts)
+    prepared = opts |> prepare!() |> Map.put(:conversation_gate, gate)
 
     with :ok <- continuation_definition(prepared.agent, prepared.continuation),
          do: GenServer.start_link(__MODULE__, prepared, name: name, hibernate_after: hibernate)
@@ -418,8 +423,8 @@ defmodule ExAgent.Server do
   exits without a reply returns `{:error, {:delivery_unconfirmed, request_id}}`.
   An unconfirmed Store admission uses the same reply. Check `receipt/2` with
   the original key or correlate events for that request. `{:error, :unavailable}`
-  means there was no reachable owner or the owner explicitly discarded the
-  request unread. An invalid `:request_id` returns
+  means there was no reachable owner or the owner rejected the request
+  before admitting it. An invalid `:request_id` returns
   `{:error, :invalid_request_id}` without sending.
   """
   @spec send_message(GenServer.server(), term(), keyword()) ::
@@ -918,11 +923,21 @@ defmodule ExAgent.Server do
 
   # A continuation Server persists :ask decisions for decide/4, so a callback
   # is a configuration error of the call, raised in the caller like the others.
-  defp approve_admission(%{continuation_config: config}, opts) when not is_nil(config) do
-    if is_nil(opts[:approve]), do: :ok, else: {:error, :approve_with_continuation}
+  defp approve_admission(state, opts) do
+    cond do
+      conversation_draining?(state) ->
+        {:error, :unavailable}
+
+      not is_nil(state.continuation_config) and not is_nil(opts[:approve]) ->
+        {:error, :approve_with_continuation}
+
+      true ->
+        :ok
+    end
   end
 
-  defp approve_admission(_state, _opts), do: :ok
+  defp conversation_draining?(state),
+    do: ExAgent.Conversations.Activation.draining?(state.conversation_gate)
 
   defp call!(server, request, timeout, unconfirmed) do
     case ServerCall.call(server, request, timeout, unconfirmed) do
@@ -1127,6 +1142,7 @@ defmodule ExAgent.Server do
          snapshot_fence: Map.get(restored, :snapshot_fence, :absent),
          status: Map.get(restored, :status, :idle),
          continuation_config: prepared.continuation,
+         conversation_gate: prepared.conversation_gate,
          continuation_reference: Map.get(restored, :continuation),
          continuation_request_id: Map.get(restored, :continuation_request_id),
          topic: Event.agent_topic(id, prepared.namespace),
@@ -1158,6 +1174,14 @@ defmodule ExAgent.Server do
 
   def handle_call({:activity, command}, from, state),
     do: handle_call(command, from, activity(state))
+
+  def handle_call(:conversation_drain, from, state) do
+    if conversation_draining?(state) do
+      {:noreply, await_turn_boundary(%{state | conversation_drain: from})}
+    else
+      {:reply, {:error, :unsupported_request}, state}
+    end
+  end
 
   def handle_call({:attach, pid}, from, state) when is_pid(pid),
     do: handle_call({:attach, pid, :none}, from, state)
@@ -1523,9 +1547,11 @@ defmodule ExAgent.Server do
         %{current: %{run_id: id, steering: handle}} = state
       ) do
     reply =
-      if bytes <= state.max_input_bytes,
-        do: {:ok, handle},
-        else: {:error, {:input_too_large, %{bytes: bytes, limit: state.max_input_bytes}}}
+      cond do
+        conversation_draining?(state) -> {:error, :unavailable}
+        bytes <= state.max_input_bytes -> {:ok, handle}
+        true -> {:error, {:input_too_large, %{bytes: bytes, limit: state.max_input_bytes}}}
+      end
 
     {:reply, reply, state}
   end
@@ -1867,11 +1893,23 @@ defmodule ExAgent.Server do
     {:noreply, drop_attachment(state, pid, Map.delete(attachments, pid))}
   end
 
+  def handle_info(:conversation_drained, %{current: nil, conversation_drain: from} = state)
+      when not is_nil(from) do
+    {state, cancellations} = cancel_queue(state, :stopped)
+    result = with :ok <- cancellations, do: drain_persistence(state)
+    state = stopped(state, :stopped)
+    GenServer.reply(from, result)
+    {:stop, {:shutdown, :drained}, state}
+  end
+
   def handle_info({:timeout, ref, :idle}, %{idle_timer: ref} = state) do
     state = %{state | idle_timer: nil}
     remaining = state.idle_timeout - idle_ms(state)
 
     cond do
+      conversation_draining?(state) ->
+        {:noreply, state}
+
       # Queued turns wait for a decision; recheck that this Server still owns them.
       continuation_wait?(state) and not :queue.is_empty(state.pending) ->
         case fenced_record(state) do
@@ -1939,6 +1977,30 @@ defmodule ExAgent.Server do
   defp stopped(state, reason),
     do:
       broadcast(%{state | stopped?: true}, :server_stopped, %{request_id: nil}, %{reason: reason})
+
+  defp await_turn_boundary(%{current: nil, conversation_drain: from} = state)
+       when not is_nil(from) do
+    send(self(), :conversation_drained)
+    state
+  end
+
+  defp await_turn_boundary(state), do: state
+
+  defp drain_persistence(%{checkpoint_error: error, continuation_checkpoint: token})
+       when not is_nil(error) or not is_nil(token),
+       do: {:error, :result_unconfirmed}
+
+  defp drain_persistence(%{continuation_config: config, status: :blocked} = state)
+       when not is_nil(config) do
+    case Store.load_record(state.store, :agent, state.agent_id) do
+      {:ok, %{"execution" => %{"state" => "claimed"}}} -> {:error, :result_unconfirmed}
+      {:ok, _} -> :ok
+      {:error, :not_found} -> :ok
+      {:error, _} -> {:error, :result_unconfirmed}
+    end
+  end
+
+  defp drain_persistence(_), do: :ok
 
   defp finish_info(state) do
     if superseded?(state),
@@ -2619,14 +2681,21 @@ defmodule ExAgent.Server do
     )
   end
 
-  defp drain(%{checkpoint_error: error} = state) when not is_nil(error), do: state
+  defp drain(state) do
+    if conversation_draining?(state),
+      do: await_turn_boundary(state),
+      else: dispatch_pending(state)
+  end
 
-  defp drain(%{status: status} = state) when status in [:paused, :blocked, :reset_required],
-    do: state
+  defp dispatch_pending(%{checkpoint_error: error} = state) when not is_nil(error), do: state
 
-  defp drain(%{current: current} = state) when not is_nil(current), do: state
+  defp dispatch_pending(%{status: status} = state)
+       when status in [:paused, :blocked, :reset_required],
+       do: state
 
-  defp drain(state), do: drain_queue(state, state.pending, :queue.new())
+  defp dispatch_pending(%{current: current} = state) when not is_nil(current), do: state
+
+  defp dispatch_pending(state), do: drain_queue(state, state.pending, :queue.new())
 
   defp drain_queue(state, pending, deferred) do
     case :queue.out(pending) do
@@ -2643,17 +2712,21 @@ defmodule ExAgent.Server do
               drain_queue(state, rest, :queue.in(entry, deferred))
           end
         else
-          start_run(
-            %{
-              state
-              | pending: :queue.join(deferred, rest),
-                pending_bytes: state.pending_bytes - bytes
-            },
-            prompt,
-            opts,
-            :event,
-            {:admitted, run_id}
-          )
+          if conversation_draining?(state) do
+            await_turn_boundary(%{state | pending: :queue.join(deferred, pending)})
+          else
+            start_run(
+              %{
+                state
+                | pending: :queue.join(deferred, rest),
+                  pending_bytes: state.pending_bytes - bytes
+              },
+              prompt,
+              opts,
+              :event,
+              {:admitted, run_id}
+            )
+          end
         end
     end
   end

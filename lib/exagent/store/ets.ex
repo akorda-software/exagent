@@ -227,6 +227,14 @@ defmodule ExAgent.Store.ETS do
     end
   end
 
+  @impl true
+  def recovery_clock(table) do
+    case record_owner(table) do
+      nil -> {:error, :unsupported_store_capability}
+      owner -> GenServer.call(owner, :recovery_clock)
+    end
+  end
+
   # Raw ETS tids are an existing snapshot-only consumer (framework evals). They
   # do not gain atomic continuation capabilities without our serialized owner.
   # Compare-and-swap preserves their snapshot API without a check/write gap that
@@ -381,6 +389,9 @@ defmodule ExAgent.Store.ETS do
     rows = read_headers(headers, namespace, {namespace, after_key || 0}, count)
     {:reply, {:ok, rows}, state}
   end
+
+  def handle_call(:recovery_clock, _from, {_, _, clock} = state),
+    do: {:reply, {:ok, clock.()}, state}
 
   def handle_call(
         {:maintain_run_header, {:agent, id} = physical, mode},

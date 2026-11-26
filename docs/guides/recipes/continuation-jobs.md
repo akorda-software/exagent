@@ -261,6 +261,11 @@ can complete a pending notice for a terminal job.
    or input, wait for the authorized decision and use the usual wake path.
    Terminal jobs can be woken for any remaining notice.
 
+A host can supervise recovery for the scoped Store returned by
+`Durable.store/1`. Once the policy makes a Job ready, the host calls
+`Durable.wake/2` with its original ID.
+[Supervised recovery](../durability-and-approvals.md#supervise-recovery-for-a-namespace)
+
 If the job has a first-start reservation but C7 returns `:not_found`, stop
 the original worker and verify its external effects. Once the reservation
 expires, use `Durable.retire_start/2` to close the admission. Investigate the

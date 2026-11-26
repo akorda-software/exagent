@@ -1,7 +1,7 @@
 defmodule ExAgent.Conversations.Activation do
   @moduledoc false
   use GenServer
-  alias ExAgent.{CallTimeout, RuntimeTask}
+  alias ExAgent.{CallTimeout, RuntimeTask, Server}
 
   @unconfirmed {:error, :result_unconfirmed}
   @factory_timeout {:error, {:start_failed, :factory_timeout}}
@@ -13,9 +13,12 @@ defmodule ExAgent.Conversations.Activation do
   @settled 2
   @cancelled 3
 
-  def start_link({name, partitions, limits, prepare}) do
-    GenServer.start_link(__MODULE__, {partitions, limits, prepare}, name: name)
+  def start_link({name, partitions, limits, gate, prepare}) do
+    GenServer.start_link(__MODULE__, {partitions, limits, gate, prepare}, name: name)
   end
+
+  def draining?(nil), do: false
+  def draining?(gate), do: :atomics.get(gate, 1) == 1
 
   def await(name, key, create, deadline) do
     with pid when is_pid(pid) <- Process.whereis(name),
@@ -30,11 +33,15 @@ defmodule ExAgent.Conversations.Activation do
   end
 
   @impl true
-  def init({partitions, limits, prepare}) do
+  def init({partitions, limits, gate, prepare}) do
     {:ok,
      Map.merge(Map.new(limits), %{
        partitions: partitions,
        prepare: prepare,
+       gate: gate,
+       drain_task: nil,
+       drain_waiters: %{},
+       drain_result: nil,
        flights: %{},
        refs: %{}
      })}
@@ -45,6 +52,9 @@ defmodule ExAgent.Conversations.Activation do
     flight = state.flights[key]
 
     cond do
+      draining?(state.gate) ->
+        reject(:draining, {:error, :unavailable}, state)
+
       expired?(deadline) ->
         reject(:wait_timeout, @unconfirmed, state)
 
@@ -72,13 +82,37 @@ defmodule ExAgent.Conversations.Activation do
     end
   end
 
+  def handle_call({:drain, _}, _from, %{drain_result: result} = state) when not is_nil(result),
+    do: {:reply, result, state}
+
+  def handle_call({:drain, deadline}, {pid, _} = from, state) do
+    partitions = state.partitions
+    :atomics.put(state.gate, 1, 1)
+    task = state.drain_task || RuntimeTask.start(fn -> drain_owners(partitions) end)
+
+    waiters =
+      state.drain_waiters
+      |> Map.reject(fn {_, {_, deadline}} -> expired?(deadline) end)
+      |> Map.put(pid, {from, deadline})
+
+    {:noreply, %{state | drain_task: task, drain_waiters: waiters}}
+  end
+
   @impl true
+  def handle_info({ref, result}, %{drain_task: %Task{ref: ref}} = state) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, finish_drain(state, result)}
+  end
+
   def handle_info({ref, result}, state) when is_reference(ref) do
     case state.refs do
       %{^ref => {:task, key}} -> {:noreply, settle(state, key, result)}
       _ -> {:noreply, state}
     end
   end
+
+  def handle_info({:DOWN, ref, :process, _, _}, %{drain_task: %Task{ref: ref}} = state),
+    do: {:noreply, finish_drain(state, @unconfirmed)}
 
   def handle_info({:DOWN, ref, :process, _, _}, state) do
     case state.refs do
@@ -116,6 +150,44 @@ defmodule ExAgent.Conversations.Activation do
   end
 
   def handle_info(_, state), do: {:noreply, state}
+
+  defp finish_drain(state, result) do
+    for {_, {from, _}} <- state.drain_waiters, do: GenServer.reply(from, result)
+    %{state | drain_task: nil, drain_waiters: %{}, drain_result: result}
+  end
+
+  defp drain_owners(partitions) do
+    for {_, partition, _, _} <- PartitionSupervisor.which_children(partitions),
+        is_pid(partition),
+        {_, owner, _, _} <- DynamicSupervisor.which_children(partition),
+        is_pid(owner) do
+      owner
+    end
+    |> Task.async_stream(&drain_owner/1, ordered: false, timeout: :infinity, max_concurrency: 32)
+    |> Enum.reduce(:ok, fn
+      {:ok, :ok}, result -> result
+      _, _ -> @unconfirmed
+    end)
+  catch
+    :exit, _ -> @unconfirmed
+  end
+
+  defp drain_owner(pid) do
+    ref = Process.monitor(pid)
+
+    try do
+      result = GenServer.call(pid, :conversation_drain, :infinity)
+
+      receive do
+        {:DOWN, ^ref, :process, ^pid, {:shutdown, :drained}} -> result
+        {:DOWN, ^ref, :process, ^pid, _} -> @unconfirmed
+      end
+    catch
+      :exit, _ -> @unconfirmed
+    after
+      Process.demonitor(ref, [:flush])
+    end
+  end
 
   defp start_task(state, key, waiters, operation, work, attrs \\ %{}) do
     task = RuntimeTask.start(fn -> run(work) end)
@@ -223,6 +295,7 @@ defmodule ExAgent.Conversations.Activation do
 
       partition ->
         manager = self()
+        gate = state.gate
         permit = :atomics.new(1, [])
         partition_ref = Process.monitor(partition)
         state = put_in(state.refs[partition_ref], {:partition, key})
@@ -236,7 +309,7 @@ defmodule ExAgent.Conversations.Activation do
             launch.(create, fn spec ->
               spec = %{
                 spec
-                | start: {__MODULE__, :guarded_start, [permit, manager, key, spec.start]}
+                | start: {__MODULE__, :guarded_start, [permit, manager, key, gate, spec.start]}
               }
 
               DynamicSupervisor.start_child(partition, spec)
@@ -256,11 +329,16 @@ defmodule ExAgent.Conversations.Activation do
   end
 
   @doc false
-  def guarded_start(permit, manager, key, {mod, fun, args}) do
+  def guarded_start(permit, manager, key, gate, {Server, :start_link, [opts]}) do
     case :atomics.compare_exchange(permit, 1, @pending, @starting) do
       :ok ->
         try do
-          apply(mod, fun, args)
+          # This check runs inside the partition, just before initialization.
+          # After the gate closes, the partition's inventory includes every
+          # owner that passed this point before the drain.
+          if draining?(gate),
+            do: {:error, :unavailable},
+            else: Server.start_managed_link(opts, gate)
         after
           :atomics.put(permit, 1, @settled)
           send(manager, {:start_settled, key, permit})

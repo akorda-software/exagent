@@ -240,6 +240,26 @@ An unkeyed asynchronous submission can also read the C7 fence while paused,
 blocked or reset-required if `:idle_timeout` is infinite. Resume uses the persisted history and
 rejects `:message_history`, `:request_id` and `:idempotency_key`.
 
+### Drain a conversation manager
+
+Call `ExAgent.Conversations.drain(MyApp.Chats, timeout: 30_000)` while the
+Store and conversation manager are still running. The drain closes admission
+on this node. The manager returns `{:error, :unavailable}` for new requests
+so callers can use their normal retry path. An active turn runs to its usual
+persistence boundary. The owner cancels queued turns through their original
+admission receipts and exits.
+A confirmed C7 checkpoint releases the run claim so another replica can
+restore immediately. A paused or uncertain turn keeps its recorded status.
+
+`:ok` confirms the local owner exits and cleanup. The drain continues after a
+caller timeout. Call `drain/2` again to await the same drain. A failed cleanup
+also returns `{:error, :result_unconfirmed}`. Inspect the original key after
+reopening to resolve a queued cancellation. Use normal continuation recovery
+for an unconfirmed C7 checkpoint. Start a new manager to reopen admission locally.
+
+Use the drain before the supervisor stops during deployment. It covers
+owners supervised by the local manager, including when the registry is shared.
+
 ## Read a conversation window
 
 Server and Session queries accept `timeout:` (5000 ms by default). Match

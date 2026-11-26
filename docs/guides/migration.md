@@ -981,6 +981,18 @@ state it wrote. Read the current claim's UTC horizon in milliseconds from
 The Store uses its own clock to decide whether the claim expired.
 [Durability and approvals](durability-and-approvals.md#recover-uncertainty-explicitly)
 
+### Adopt supervised continuation recovery
+
+Add `Continuation.Recovery` to the supervisor for each trusted namespace
+that should revoke expired claims. Configure the existing authorizer to
+recognize the system actor and grant its specific recovery operations. Give
+the policy a version and return `:leave` for effects that need an operator.
+The worker uses the current journal and Store schema.
+Before stopping a conversation supervisor, use `Conversations.drain/2`
+to finish running turns and confirm queued cancellations.
+[Recovery setup](durability-and-approvals.md#supervise-recovery-for-a-namespace) ·
+[Drain setup](runtime-and-events.md#drain-a-conversation-manager)
+
 ### Resume jobs queued by 2.3
 
 Keep the copied Oban worker's module name and argument shape. A job stored

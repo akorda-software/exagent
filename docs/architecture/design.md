@@ -155,7 +155,7 @@ changelog. Los contratos públicos nuevos parten como candidatos.
 | Tools y extensiones | `Tool`, `Tools`, `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest` | `Guardrail`, `Judge`, `Classifier` y sus adaptadores, `Tool.Advisor`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore` y sus adaptadores |
 | Runtime y eventos | `Server` y `Server.Snapshot`, `AgentSupervisor`, `Conversations` y `Conversations.Registry`, `Runtime`, `PubSub` y sus adaptadores, `Event`, `Telemetry` | `Steering` |
 | Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy` y sus políticas, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
-| Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Store.ContractCase`, `Continuation.DeferredCall` |
+| Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Store.ContractCase`, `Continuation.DeferredCall`, `Continuation.Recovery` |
 | Contexto | `Memory`, `Memory.ETS`, `Memory.Postgres`, `Skill`, `Skills`, `Skills.Gate`, `Skills.Restore` | `Compaction`, `Compaction.Summary`, `Compaction.Memo`, `Compaction.ClearToolResults`, `Plan`, `Workspace` y sus backends |
 | MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory` |
 | Pruebas, evaluación y observabilidad | `Eval.Online` con su cola local, `Observability.BoundedProcessor` | `Eval` y sus demás submódulos, `Fixture`, `Testing`, `Observability.OpenTelemetry`, `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
@@ -1251,6 +1251,14 @@ y la búsqueda acotada se limpia. Perder el acuse tras enviar da
 `:result_unconfirmed`. El presupuesto de ejecución y el diario C7 conservan
 sus propios plazos y transiciones.
 
+`Conversations.drain/2` cierra la admisión local de forma compartida
+entre el gestor, la activación y los Servers. La partición comprueba la
+valla antes de iniciar un dueño. Los dueños esperan la frontera del turno,
+confirman la cancelación de la cola y salen. El gestor devuelve `:ok` tras
+recibir los acuses y observar las salidas. Si se agota la espera del
+llamante, el drenaje continúa. Un checkpoint sin acuse o un claim aún
+abierto queda para la recuperación de C7.
+
 Con `registry: :global`, o un adaptador `{módulo, opts}` de
 `ExAgent.Conversations.Registry`, el nombre del dueño vale en todo el clúster
 conectado y `ensure/3` arranca el dueño en el nodo que llama. El registro es
@@ -1824,6 +1832,17 @@ mutaciones ven ese horizonte junto al diario bajo MVCC o el bloqueo de la
 raíz. El cuerpo inline, sus fragmentos y las cabeceras conservan sus bytes
 durante el latido. Las filas anteriores siguen exponiendo su horizonte
 original hasta el primer latido autorizado.
+
+*Recuperación supervisada.* `Continuation.Recovery` recorre una página
+por intervalo, dentro de un ámbito confiable. Lee las cabeceras confirmadas
+y carga detalles de los candidatos. La comparación usa el horizonte
+efectivo y el reloj del Store. El CAS vuelve a comprobar ambos bajo el
+bloqueo. El host aporta el actor, el autorizador y la política versionada.
+El ID de operación liga la política, la revisión y el efecto. Una decisión
+puede cerrar incertidumbre de modelo, aportar evidencia, preparar otro
+intento autorizado o consultar el conciliador de una escritura. El host
+despacha la reanudación. Las mutaciones usan los comandos y recibos C7
+existentes.
 
 *Traspaso de agente.* El CAS `handoff` exige el lote cerrado y la valla del
 dueño. Verifica el terminal del modelo y los resultados de las llamadas.
@@ -3058,8 +3077,7 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Sin fork ni parche de ReqLLM** (principio 6).
 - **A2A y distribución entre nodos:** el registro de Conversations en el
   clúster (F3.4) y la cuota de proveedor optativa coordinan réplicas. La
-  colocación por hash, la recuperación automática tras caer un nodo, el
-  reparto de Jobs y A2A quedan para una fase posterior.
+  colocación por hash, el reparto de Jobs y A2A quedan para una fase posterior.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
@@ -3120,6 +3138,23 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Migración](../guides/migration.md#adopt-decision-classifiers)
 - **Evidencia.** `classifier_test.exs` cubre el transporte stock contra
   loopback, los límites del run, el veredicto y el efecto C7.
+
+### 2026-11-26 — Recuperación supervisada y drenaje local (ola 26, propuesta 3)
+
+- **Problema.** Los hosts debían recorrer y recuperar claims a mano. La
+  parada de un dueño interrumpía su turno y podía dejar el claim pendiente.
+- **Decisión.** Supervisar la recuperación por ámbito y aplicar las
+  decisiones del host mediante los comandos C7 autorizados. Drenar
+  los dueños locales cerrando la admisión y esperando sus checkpoints.
+- **Alternativas.** Inferir el vencimiento del reloj local permite
+  decisiones prematuras si los relojes divergen. Reejecutar desde el
+  escáner duplicaría el camino de despacho del runtime.
+- **Impacto y migración.** Añadir el recuperador como hijo del host y llamar
+  al drenaje antes de parar el gestor. Ambos usan el diario y los acuses
+  existentes. [Migración](../guides/migration.md#adopt-supervised-continuation-recovery)
+- **Evidencia.** Las pruebas usan ETS y PostgreSQL privado con ambos
+  layouts. Cubren el horizonte renovado, dos recuperadores, la conciliación
+  de escrituras, el rechazo del replay y una adopción tras el drenaje.
 
 ### 2026-11-26 — Latidos C7 con PostgreSQL bajo carga (ola 25, carga 4)
 

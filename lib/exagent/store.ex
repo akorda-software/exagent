@@ -144,7 +144,8 @@ defmodule ExAgent.Store do
     load_record: 2,
     transition: 4,
     turn_admission: 4,
-    scan_records: 3
+    scan_records: 3,
+    recovery_clock: 1
   ]
 
   @typedoc false
@@ -182,6 +183,9 @@ defmodule ExAgent.Store do
   # The query defaults to full records. With projection: :headers it returns
   # the committed summaries under :headers for the same physical page.
   @callback scan_records(term(), String.t(), map()) :: {:ok, map()} | {:error, term()}
+
+  @doc false
+  @callback recovery_clock(term()) :: {:ok, non_neg_integer()} | {:error, term()}
 
   @doc "Optional atomic capability; unknown or malformed declarations fail closed."
   def capabilities(%Scope{store: store}), do: capabilities(store)
@@ -249,6 +253,18 @@ defmodule ExAgent.Store do
 
   @doc false
   def scan_run_headers(scope, opts, query), do: scan(scope, opts, query, :headers)
+
+  @doc false
+  def recovery_clock(%Scope{store: {mod, config}} = scope) do
+    with %{continuation: :atomic} <- capabilities(scope),
+         true <- function_exported?(mod, :recovery_clock, 1),
+         {:ok, now} <- protect(fn -> mod.recovery_clock(config) end, :load) do
+      if Record.timestamp?(now), do: {:ok, now}, else: {:error, :invalid_store_clock}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :unsupported_store_capability}
+    end
+  end
 
   defp scan(
          %Scope{store: {mod, config} = store, namespace: namespace} = scope,

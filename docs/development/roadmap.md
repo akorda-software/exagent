@@ -52,6 +52,13 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   La entrega durable verifica la recuperación de Jobs con Oban.
   [Migración](../guides/migration.md#migrate-continuation-recovery-calls)
 
+- **Recuperación supervisada (ola 26, propuesta 3).**
+  Worker optativo por ámbito con reloj del Store, política versionada y
+  comandos C7 autorizados. El drenaje local espera el turno activo y
+  confirma la cancelación de la cola. Pruebas con ETS y PostgreSQL privado
+  inline y segmentado. La reanudación queda a cargo del host.
+  [Migración](../guides/migration.md#adopt-supervised-continuation-recovery)
+
 - **Contabilidad de uso (ola 25, puntos 5–7).** La petición lógica, el
   intento, el run, Jobs y Event v2 comparten cobertura. C7 proyecta las
   admisiones y el uso del frame al confirmar una cancelación con el dueño

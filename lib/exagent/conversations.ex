@@ -123,15 +123,21 @@ defmodule ExAgent.Conversations do
 
   @impl true
   def init({name, partitions, activation, {_, _, adapter} = config, adapter_opts}) do
+    gate = :atomics.new(1, [])
+
     children =
       [
         {Registry,
-         keys: :unique, name: registry(name), partitions: partitions, meta: [server: config]}
+         keys: :unique,
+         name: registry(name),
+         partitions: partitions,
+         meta: [server: config, drain_gate: gate]}
       ] ++
         adapter.child_specs(name, adapter_opts) ++
         [
           {Activation,
-           {activations_name(name), partitions_name(name), activation, &prepare_owner(name, &1)}},
+           {activations_name(name), partitions_name(name), activation, gate,
+            &prepare_owner(name, &1)}},
           {PartitionSupervisor,
            child_spec: DynamicSupervisor, name: partitions_name(name), partitions: partitions}
         ]
@@ -216,7 +222,7 @@ defmodule ExAgent.Conversations do
   with `whereis/2`. A start with an unconfirmed acknowledgement keeps its
   reservation while the supervisor may still initialize the owner.
 
-  A missing manager returns `{:error, :unavailable}`. A new key at
+  A missing or draining manager returns `{:error, :unavailable}`. A new key at
   capacity returns `{:error, {:start_failed, :activation_capacity}}`.
   A full wait queue for the key returns
   `{:error, {:start_failed, :activation_queue_full}}` immediately.
@@ -241,6 +247,21 @@ defmodule ExAgent.Conversations do
   end
 
   defp ensure_owner(name, key, create, deadline, immediate?) do
+    with :ok <- admission_open(name) do
+      find_or_activate(name, key, create, deadline, immediate?)
+    end
+  end
+
+  defp admission_open(name) do
+    case Registry.meta(registry(name), :drain_gate) do
+      {:ok, gate} -> if Activation.draining?(gate), do: {:error, :unavailable}, else: :ok
+      :error -> {:error, :unavailable}
+    end
+  rescue
+    ArgumentError -> {:error, :unavailable}
+  end
+
+  defp find_or_activate(name, key, create, deadline, immediate?) do
     result =
       case ready_owner(name, key, :infinity, deadline) do
         nil -> Activation.await(activations_name(name), key, create, deadline)
@@ -315,6 +336,7 @@ defmodule ExAgent.Conversations do
 
     case launch.(spec) do
       {:ok, pid} -> {:ok, pid}
+      {:error, :unavailable} = error -> error
       {:error, {:already_started, pid}} -> existing_owner(pid)
       {:error, :not_found} = error -> error
       {:error, {:restore_failed, _}} = error -> error
@@ -452,6 +474,35 @@ defmodule ExAgent.Conversations do
 
     timeout = CallTimeout.validate!(opts[:timeout])
     ServerCall.stop(&ready_owner(name, key, &1), opts[:reason], timeout)
+  end
+
+  @doc """
+  Drain this node's conversation manager before stopping its supervisor.
+
+  The manager refuses new operations through `ensure/3` and `call/4` with
+  `{:error, :unavailable}`. Local owners stop taking new turns, finish the
+  current one, and cancel queued turns with the usual receipts. A successful
+  turn releases its C7 claim at its regular checkpoint. The node scope
+  applies with both local and cluster registries.
+
+  `:ok` confirms the local owners exited with their persistence and queued
+  cancellations confirmed. A missing manager returns
+  `{:error, :unavailable}`. If the relative `:timeout` (default 5,000 ms)
+  expires after dispatch, or an owner cannot confirm cleanup, the caller
+  receives `{:error, :result_unconfirmed}`. A dispatched drain continues
+  after the caller stops waiting. Repeat the call to await the same drain.
+  Start a new manager to reopen admission.
+  """
+  @spec drain(atom(), keyword()) :: :ok | {:error, :unavailable | :result_unconfirmed}
+  def drain(name, opts \\ []) do
+    timeout = CallTimeout.from_opts!(opts, "Conversations.drain")
+
+    ServerCall.call(
+      activations_name(name),
+      {:drain, CallTimeout.deadline(timeout)},
+      timeout,
+      :result_unconfirmed
+    )
   end
 
   defp registry(name), do: Module.concat(name, Registry)

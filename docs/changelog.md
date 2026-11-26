@@ -1196,6 +1196,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   readers accept the same C7 documents.
   [Measurements](guides/observability.md#continuation-transition-load)
 
+- Hosts can supervise `Continuation.Recovery` for a Store namespace.
+  It scans by Store time and applies authorized C7 recovery with a versioned
+  policy. `Conversations.drain/2` closes local admission, finishes the current
+  turn and confirms queued cancellations before exit.
+  [Migration](guides/migration.md#adopt-supervised-continuation-recovery)
+
 - C7 staggers the first heartbeat by claim. PostgreSQL uses four
   statements for a warm renewal, with a fresh projection and clock
   sample after the root lock. [Measurements](guides/observability.md#continuation-lease-renewals)

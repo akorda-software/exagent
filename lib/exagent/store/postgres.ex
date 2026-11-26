@@ -1048,6 +1048,12 @@ defmodule ExAgent.Store.Postgres do
     end
   end
 
+  @impl true
+  def recovery_clock(config) do
+    {repo, _, _} = conf(config)
+    clock(repo)
+  end
+
   defp clock(repo) do
     case private_query(repo, "SELECT " <> @clock_sql, []) do
       {:ok, %{rows: [[now]]}} when is_integer(now) -> {:ok, now}

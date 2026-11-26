@@ -744,6 +744,40 @@ new revision.
 A model intent needs its saved request data to appear in `:retryable_effects`.
 The retry decision checks authorization, the captured request, expiry and capacity.
 
+### Supervise recovery for a namespace
+
+Add `ExAgent.Continuation.Recovery` to the host's supervision tree after the
+Store. Supply the trusted scoped Store and the host's continuation authorizer.
+This example revokes expired claims and leaves unresolved effects available
+for review.
+
+```elixir
+child =
+  {ExAgent.Continuation.Recovery,
+   store: store,
+   actor: :system,
+   authorize: authorize,
+   policy: %{"id" => "conversation-recovery", "version" => "1"},
+   decide: fn _run -> :leave end}
+```
+
+The worker visits one page of headers per interval. It reads current details
+for claimed and uncertain runs. It compares the effective lease horizon with
+the Store's clock. The Store rechecks the horizon during the authorized CAS.
+Each mutation binds the exact run revision, action and recovery policy
+version. Replicas can observe the same work and replay a confirmed receipt.
+For several namespaces under one supervisor, give each worker a unique
+child specification ID.
+
+The policy can close model-only uncertainty, supply confirmed model evidence,
+authorize a linked attempt for a model or declared read, or query the
+declared reconciler for a write. The host explicitly accepts duplicate risk
+for model retries. The worker leaves other effects in the recovery inbox.
+The host resumes ready records using their new continuation references.
+`Recovery.sweep/2` reports fresh writes and receipt replays separately.
+The `[:exagent, :continuation, :recovery]` event carries an operation and
+status without application content.
+
 ### Reconcile an effect
 
 After owner loss, recover an expired claim with `ExAgent.Continuation.recover/3`.
