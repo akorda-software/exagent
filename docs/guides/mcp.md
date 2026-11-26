@@ -518,6 +518,35 @@ scalar or explicit null also renders as JSON over `2026-07-28`, which can
 advertise schemas with other root types. The earlier revisions require an
 object and return `:invalid_tool_result` for those values with empty content.
 
+## Cache tool catalogues
+
+The client can reuse declarations for unbound `tools/1` calls on either
+transport and for routing direct calls over July HTTP. Every page must
+advertise a positive integer `ttlMs` and the same `cacheScope`, either
+`"private"` or `"public"`. The client retains one complete catalogue per
+endpoint, negotiated revision and client session, up to 256 declarations
+and 1 MiB measured in external term format. It starts again from the first
+page after the earliest page deadline. Catalogues without usable hints or
+over the cache budget are read from the server each time.
+
+Both scopes stay local to the client. The header provider still resolves
+the current credentials before reuse. A new principal or a change in its
+headers clears the previous catalogue. The server authorizes each
+`tools/call` with the headers that accompany that request.
+
+A confirmed unknown-tool rejection or a `notifications/tools/list_changed`
+notification received over stdio or an active HTTP response stream clears
+the catalogue. The client also refreshes after a confirmed invalid-parameter,
+method, or routing-header rejection. Subsequent calls discover again. If
+credentials or catalogue freshness change before a cached route can be
+sent, the client can refresh the route once before upload. A second
+invalidation returns `:session_invalidated` before upload.
+
+For C7, call `tools/1` with your continuation-bound client to obtain live
+declarations when rebuilding the agent. C7 compares the resulting tool
+fingerprints before dispatching approved calls.
+[MCP cache hints](https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/caching)
+
 ## Supply an HTTP pool
 
 For Streamable HTTP with static headers, the application starts its own Finch instance with

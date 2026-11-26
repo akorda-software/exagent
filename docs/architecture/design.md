@@ -2380,6 +2380,19 @@ permisos y continuación.
     rutas `x-mcp-header` inválidas en el catálogo compartido. El cliente
     omite las tools con rutas inválidas de catálogos remotos de julio.
 - `tools/1` sigue `nextCursor` hasta 32 páginas; en HTTP, `max_tools` (256) acota el catálogo total. Errores: `:invalid_tools`, `:discovery_limit` y `:session_invalidated`. Nunca devuelve un catálogo truncado.
+- El cliente conserva un catálogo completo con hasta 256 declaraciones y
+  1 MiB en formato externo de términos. Cada página aporta un `ttlMs`
+  entero positivo y el mismo `cacheScope`. Rige la fecha de caducidad
+  más próxima. La clave liga el endpoint, la revisión y la sesión del
+  cliente al contexto de credencial. El worker HTTP identifica al
+  principal y las cabeceras validadas mediante un HMAC local al cliente.
+  El cambio de credencial, sesión o catálogo descarta el conjunto.
+  Los rechazos correlacionados `-32602`, `-32601` y `-32020` de la tool
+  también lo invalidan. Las declaraciones solo resuelven rutas o crean
+  tools. El servidor conserva la autorización de cada llamada. La
+  relectura de routing previa a la subida puede ocurrir una vez. C7
+  construye tools desde un catálogo en vivo al descubrir con un binding.
+  [Guía](../guides/mcp.md#cache-tool-catalogues)
 - `call_tool/3` realiza IO directo por nombre y proyecta texto o imágenes optativas.
   Julio descubre las cabeceras de parámetros en el catálogo. `reconnect/1`
   repite el intercambio inicial HTTP y `close/1` envía un DELETE acotado si hay sesión.
@@ -2595,6 +2608,26 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** TestModel comprueba roles y orden, bytes UTF-8, compactación,
   fixtures y traspasos. ETS y PostgreSQL comprueban aprobación, deriva de
   política y restauración. Un retry autorizado conserva la petición exacta.
+
+### 2026-11-26 — Caché de declaraciones MCP (ola 21, punto 7)
+
+- **Problema.** Dos llamadas directas de julio vuelven a leer las tres
+  páginas para resolver las cabeceras declaradas, aunque el catálogo
+  anuncie 60 s de frescura privada.
+- **Decisión.** Guardar el catálogo completo con el menor TTL por página.
+  Aislarlo por cliente, endpoint, versión, sesión y credencial. Confirmar
+  la credencial al usar una ruta cacheada. Invalidar con cambios recibidos
+  por stdio o SSE, rechazos protocolarios confirmados y fin de sesión.
+- **Alternativas.** Una caché por página puede combinar declaraciones de
+  distintos listados. Una caché compartida por principal no distingue dos
+  credenciales con el mismo identificador del host.
+- **Impacto y migración.** Los hints positivos permiten reducir los
+  `tools/list`. El binding C7 exige redescubrimiento en vivo para obtener
+  nuevas definiciones. El `tools/call` conserva su autorización y su acuse.
+  [Migración](../guides/migration.md#use-mcp-tool-catalogue-caching)
+- **Evidencia.** Loopback HTTP y un proceso stdio cubren el TTL,
+  los límites, la rotación, el cambio de sesión y la invalidación. ETS
+  y PostgreSQL privado ejercen la detección de cambios de esquema en C7.
 
 ### 2026-11-26 — Diagnóstico de cuota y controles OTP (ola 20)
 

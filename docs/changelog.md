@@ -85,6 +85,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   authenticating the peer. Propagation excludes baggage.
   [Migration](guides/migration.md#rotate-mcp-credentials-and-propagate-trace-context)
 
+- MCP clients cache bounded tool catalogues when every page advertises a
+  positive TTL and matching cache scope. Direct July HTTP calls reuse
+  routing declarations in the same session and credential context. Credential
+  changes, received list changes and confirmed protocol rejections expire
+  cached declarations. Continuation-bound discovery reads live schemas.
+  [Migration](guides/migration.md#use-mcp-tool-catalogue-caching)
+
 - MCP servers accept a deadline-bound `:catalog_policy` per authenticated
   principal for tools, resources and prompts. Both HTTP revisions filter
   before pagination, lookup and tool dispatch. Hidden and absent entries

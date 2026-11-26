@@ -124,6 +124,14 @@ defmodule ExAgent.MCP.Protocol do
 
   defp decode_message(message) do
     case message do
+      %{"method" => "notifications/tools/list_changed"} = notification ->
+        params = Map.get(notification, "params", %{})
+
+        if notification["jsonrpc"] == "2.0" and is_map(params) and
+             not Enum.any?(["id", "result", "error"], &Map.has_key?(notification, &1)),
+           do: {:notification, "notifications/tools/list_changed", params},
+           else: :ignore
+
       %{"method" => "ping", "id" => id} ->
         if message["jsonrpc"] == "2.0" and
              (is_integer(id) or (is_binary(id) and String.valid?(id))) and

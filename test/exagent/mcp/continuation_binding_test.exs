@@ -178,6 +178,67 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     })
   end
 
+  for backend <- [:ets, :postgres] do
+    if backend == :postgres, do: @tag(:postgres)
+
+    test "a warm routing catalogue cannot hide MCP schema drift from C7 in #{backend}", ctx do
+      advertise = fn type ->
+        HTTPServer.handler(ctx.first, fn %{json: %{"id" => id, "method" => method}} ->
+          result =
+            case method do
+              "server/discover" ->
+                %{"supportedVersions" => [Modern.version()], "capabilities" => %{}}
+
+              "tools/list" ->
+                %{
+                  "ttlMs" => 60_000,
+                  "cacheScope" => "private",
+                  "tools" => [
+                    %{
+                      "name" => "echo",
+                      "inputSchema" => %{
+                        "type" => "object",
+                        "properties" => %{"text" => %{"type" => type}}
+                      }
+                    }
+                  ]
+                }
+
+              "tools/call" ->
+                %{"content" => [%{"type" => "text", "text" => "effect"}]}
+            end
+
+          HTTPServer.json(id, Modern.result(result))
+        end)
+      end
+
+      advertise.("string")
+
+      {client, original} =
+        tool(ctx.first, identity(), "first-secret", protocol_version: Modern.version())
+
+      assert {:ok, "effect"} = Client.call_tool(client, "echo", %{"text" => "warm"})
+      assert {:ok, "effect"} = Client.call_tool(client, "echo", %{"text" => "warm again"})
+      {store, durability} = catalogue_store(ctx, unquote(backend))
+      config = put_in(opts(store), [:continuation, :durability], durability)
+      assert {:ok, %{status: :paused} = paused} = ExAgent.run(agent(original), "go", config)
+      reference = approve(store, paused)
+
+      advertise.("integer")
+      assert {:ok, [changed]} = Client.tools(client)
+      refute Frame.fingerprint(changed) == Frame.fingerprint(original)
+
+      assert {:error, %{reason: :continuation_tools_changed}} =
+               ExAgent.resume(agent(changed), reference, config)
+
+      assert length(effects(ctx.first)) == 2
+
+      lists = Enum.count(HTTPServer.journal(ctx.first), &(&1.json["method"] == "tools/list"))
+      assert lists == 3
+      refute_received :model_second
+    end
+  end
+
   test "review binds both the final name and the original remote identity", ctx do
     alias ExAgent.Toolset
 
@@ -695,16 +756,15 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     end
   end
 
-  defp catalogue_approval(ctx, backend, version) do
-    {store, durability} =
-      case backend do
-        :ets ->
-          {ctx.store, :ephemeral}
+  defp catalogue_store(ctx, :ets), do: {ctx.store, :ephemeral}
 
-        :postgres ->
-          namespace = Run.new_id("mcp-catalogue")
-          {Store.scoped({Store.Postgres, ExAgent.TestRepo}, namespace), :durable}
-      end
+  defp catalogue_store(_ctx, :postgres) do
+    namespace = Run.new_id("mcp-catalogue")
+    {Store.scoped({Store.Postgres, ExAgent.TestRepo}, namespace), :durable}
+  end
+
+  defp catalogue_approval(ctx, backend, version) do
+    {store, durability} = catalogue_store(ctx, backend)
 
     owner = self()
     authority = start_supervised!({Agent, fn -> {"synthetic-initial", :allowed} end}, id: :acl)

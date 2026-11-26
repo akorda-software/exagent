@@ -54,6 +54,10 @@ defmodule ExAgent.MCP.StreamableHTTP.Message do
       not valid ->
         {:error, :invalid_jsonrpc}
 
+      message["method"] == "notifications/tools/list_changed" and
+          not Map.has_key?(message, "id") ->
+        :catalogue_changed
+
       not Map.has_key?(message, "id") ->
         :notification
 

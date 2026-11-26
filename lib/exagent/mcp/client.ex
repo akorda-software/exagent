@@ -70,7 +70,7 @@ defmodule ExAgent.MCP.Client do
   use GenServer
 
   alias ExAgent.{ServerCall, Tool}
-  alias ExAgent.MCP.{Binding, Modern, Protocol, Routing, Trace}
+  alias ExAgent.MCP.{Binding, CatalogueCache, Modern, Protocol, Routing, Trace}
   alias ExAgent.MCP.StreamableHTTP, as: HTTP
   alias ExAgent.MCP.StreamableHTTP.Message, as: HTTPMessage
   import ExAgent.CallTimeout, only: [is_finite_timeout: 1]
@@ -100,6 +100,8 @@ defmodule ExAgent.MCP.Client do
             http: nil,
             session: nil,
             generation: 0,
+            catalogue_cache: %CatalogueCache{},
+            catalogue_key: nil,
             workers: %{},
             controls: %{},
             execution_binding: :unbound,
@@ -402,26 +404,43 @@ defmodule ExAgent.MCP.Client do
   discovery returns `{:error, :session_invalidated}`. Call `tools/1` again on
   the ready client to read the catalogue from the first page. Streamable HTTP
   discovery can also return the session errors described in `call_tool/3`.
+
+  For an unbound client, a complete catalogue with positive `ttlMs` and matching
+  `cacheScope` hints on every page can be reused until the earliest page expiry.
+  The local cache admits up to 256 declarations and 1 MiB of external term
+  bytes. A continuation-bound client discovers live definitions for C7 fingerprints.
   """
   @spec tools(GenServer.server()) :: {:ok, [ExAgent.Tool.t()]} | {:error, term()}
   def tools(client) do
-    with {:ok, entries} <- tool_catalogue(client, &discovered_tool/2) do
-      {:ok, for({_, %Tool{} = tool} <- entries, do: tool)}
+    result =
+      case tool_catalogue(client, &discovered_tool/2, :discover) do
+        :catalogue_stale -> tool_catalogue(client, &discovered_tool/2, :discover)
+        reply -> reply
+      end
+
+    case result do
+      {:ok, entries, _} -> {:ok, for({_, %Tool{} = tool} <- entries, do: tool)}
+      :catalogue_stale -> {:error, :session_invalidated}
+      {:error, _} = error -> error
     end
   end
 
   @max_tool_pages 32
 
-  defp tool_catalogue(client, prepare),
-    do: tool_pages(client, prepare, nil, [], MapSet.new(), MapSet.new())
+  defp tool_catalogue(client, prepare, mode),
+    do: tool_pages(client, prepare, mode, nil, [], MapSet.new(), MapSet.new(), :first)
 
-  defp tool_pages(client, prepare, cursor, acc, names, cursors) do
-    case ServerCall.read(client, {:tools, cursor, Trace.capture()}, :infinity) do
-      {:ok, specs, next, limit, discovery} ->
+  defp tool_pages(client, prepare, mode, cursor, acc, names, cursors, candidate) do
+    case ServerCall.read(client, {:tools, cursor, mode, Trace.capture()}, :infinity) do
+      {:cached_tools, specs, discovery, revision} ->
+        with {:ok, tools} <- map_tools(specs, discovery, prepare), do: {:ok, tools, revision}
+
+      {:ok, specs, next, limit, discovery, hint} ->
         with {:ok, tools} <- map_tools(specs, discovery, prepare) do
           page_names = Enum.map(tools, &elem(&1, 0))
           names_after = MapSet.union(names, MapSet.new(page_names))
           acc = [tools | acc]
+          candidate = CatalogueCache.collect(candidate, hint, specs)
 
           cond do
             MapSet.size(names_after) != MapSet.size(names) + length(page_names) ->
@@ -431,7 +450,10 @@ defmodule ExAgent.MCP.Client do
               {:error, :discovery_limit}
 
             next == nil ->
-              {:ok, acc |> Enum.reverse() |> Enum.concat()}
+              remember_catalogue(discovery.client, candidate)
+
+              {:ok, acc |> Enum.reverse() |> Enum.concat(),
+               candidate && {candidate.revision, nil}}
 
             MapSet.member?(cursors, next) ->
               {:error, :invalid_tools}
@@ -440,14 +462,28 @@ defmodule ExAgent.MCP.Client do
               {:error, :discovery_limit}
 
             true ->
-              tool_pages(client, prepare, next, acc, names_after, MapSet.put(cursors, next))
+              tool_pages(
+                client,
+                prepare,
+                mode,
+                next,
+                acc,
+                names_after,
+                MapSet.put(cursors, next),
+                candidate
+              )
           end
         end
 
-      {:error, _} = error ->
-        error
+      reply ->
+        reply
     end
   end
+
+  defp remember_catalogue(_client, nil), do: :ok
+
+  defp remember_catalogue(client, candidate),
+    do: ServerCall.read(client, {:remember_catalogue, candidate}, :infinity)
 
   @doc """
   Call a tool on the server by name. A successful reply returns `{:ok, text}`
@@ -483,8 +519,13 @@ defmodule ExAgent.MCP.Client do
   With a name listed in `:image_tools`, an image reply returns
   `{:content, parts}` using the shapes in `ExAgent.Tool.Content`.
   With the HTTP `2026-07-28` profile, direct calls read the catalogue first
-  to obtain any declared parameter headers. Generated tools use the routing
-  and result declarations from their own discovery result.
+  to obtain any declared parameter headers. They can reuse fresh declarations
+  from the same session and credentials. The server authorizes every tool call.
+  A confirmed catalogue rejection or list-change notification clears the
+  cache for subsequent requests. Generated tools use the routing and result
+  declarations from their own discovery result. If the route becomes stale
+  again after one fresh lookup, the direct call returns
+  `{:error, :session_invalidated}` before uploading.
   """
   @spec call_tool(GenServer.server(), String.t(), map()) ::
           {:ok, String.t()}
@@ -494,13 +535,21 @@ defmodule ExAgent.MCP.Client do
   def call_tool(client, name, arguments) do
     case request_tool(client, {:call_tool, name, arguments}) do
       {:discover_routing, owner} ->
-        with {:ok, schemas} <- tool_catalogue(owner, &routing_schema/2),
-             {:ok, routing} <- call_routing(schemas, name) do
-          tool_receipt(request_tool(owner, {:call_known_tool, name, arguments, routing, nil}))
+        case call_routed_tool(owner, name, arguments, :route) do
+          :catalogue_stale -> call_routed_tool(owner, name, arguments, :refresh_route)
+          reply -> reply
         end
+        |> tool_receipt()
 
       reply ->
         tool_receipt(reply)
+    end
+  end
+
+  defp call_routed_tool(client, name, arguments, mode) do
+    with {:ok, schemas, revision} <- tool_catalogue(client, &routing_schema/2, mode),
+         {:ok, routing} <- call_routing(schemas, name) do
+      request_tool(client, {:call_known_tool, name, arguments, routing, nil, revision})
     end
   end
 
@@ -525,6 +574,7 @@ defmodule ExAgent.MCP.Client do
     if code == Protocol.unconfirmed_effect_code(), do: {:error, :result_unconfirmed}, else: reply
   end
 
+  defp tool_receipt(:catalogue_stale), do: {:error, :session_invalidated}
   defp tool_receipt(reply), do: reply
 
   @doc """
@@ -577,6 +627,7 @@ defmodule ExAgent.MCP.Client do
           {:ok,
            %__MODULE__{
              http: config,
+             catalogue_key: if(config.headers_provider, do: :crypto.strong_rand_bytes(32)),
              image_tools: MapSet.new(Keyword.get(opts, :image_tools, [])),
              execution_binding: binding,
              trace?: Keyword.get(opts, :trace, false),
@@ -816,18 +867,61 @@ defmodule ExAgent.MCP.Client do
     {:stop, :normal, :ok, fail_all(state, :closed)}
   end
 
-  def handle_call({:tools, page, trace}, from, %{ready: true, generation: generation} = state) do
+  def handle_call(
+        {:tools, page, mode, trace},
+        from,
+        %{ready: true, generation: generation} = state
+      ) do
     case page do
       nil ->
-        {:noreply, async_request(state, "tools/list", %{}, from, trace)}
+        list_tools(state, from, trace, %{}, catalogue_mode(state, mode, :first))
 
       {client, ^generation, cursor} when client == self() and is_binary(cursor) ->
-        {:noreply, async_request(state, "tools/list", %{"cursor" => cursor}, from, trace)}
+        list_tools(
+          state,
+          from,
+          trace,
+          %{"cursor" => cursor},
+          catalogue_mode(state, mode, :next)
+        )
 
       _ ->
         {:reply, {:error, :session_invalidated}, state}
     end
   end
+
+  def handle_call({:remember_catalogue, candidate}, _from, %{ready: true} = state) do
+    cache = CatalogueCache.remember(state.catalogue_cache, candidate, HTTP.now())
+    {:reply, :ok, %{state | catalogue_cache: cache}}
+  end
+
+  def handle_call(
+        {:mcp_catalogue_access, generation, id, credential},
+        {worker, _},
+        %{ready: true, generation: generation} = state
+      ) do
+    case state.pending[id] do
+      %{worker: ^worker, method: "tools/list", catalogue_mode: mode} = request ->
+        state = observe_catalogue(state, credential)
+        request = %{request | catalogue_revision: mode && state.catalogue_cache.revision}
+        state = %{state | pending: Map.put(state.pending, id, request)}
+
+        reply =
+          if mode == :reuse and state.catalogue_cache.snapshot, do: :catalogue_hit, else: :ok
+
+        {:reply, reply, state}
+
+      %{worker: ^worker, method: "tools/call", route_scope: scope} ->
+        state = observe_catalogue(state, credential)
+        {:reply, check_route_scope(state, scope), state}
+
+      _ ->
+        {:reply, {:error, :session_invalidated}, state}
+    end
+  end
+
+  def handle_call({:mcp_catalogue_access, _, _, _}, _from, state),
+    do: {:reply, {:error, :session_invalidated}, state}
 
   def handle_call(
         {{:call_tool, name, arguments}, trace},
@@ -843,7 +937,7 @@ defmodule ExAgent.MCP.Client do
         {:reply, {:discover_routing, self()}, state}
 
       true ->
-        call_http(state, from, trace, name, arguments, %{}, nil)
+        call_http(state, from, trace, name, arguments, %{}, nil, nil)
     end
   end
 
@@ -852,20 +946,20 @@ defmodule ExAgent.MCP.Client do
   end
 
   def handle_call(
-        {{:call_known_tool, name, arguments, routing, validator}, trace},
+        {{:call_known_tool, name, arguments, routing, validator, scope}, trace},
         from,
         %{ready: true, http: http} = state
       )
       when not is_nil(http) do
     if http_tool_args?(name, arguments) do
-      call_http(state, from, trace, name, arguments, routing, validator)
+      call_http(state, from, trace, name, arguments, routing, validator, scope)
     else
       {:reply, {:error, :invalid_request}, state}
     end
   end
 
   def handle_call(
-        {{:call_known_tool, name, arguments, _routing, validator}, trace},
+        {{:call_known_tool, name, arguments, _routing, validator, nil}, trace},
         from,
         %{ready: true, http: nil} = state
       ) do
@@ -875,18 +969,62 @@ defmodule ExAgent.MCP.Client do
   def handle_call(_call, _from, %__MODULE__{ready: false} = state),
     do: {:reply, {:error, :not_ready}, state}
 
-  defp call_stdio(state, from, trace, name, arguments, validator) do
-    params = %{"name" => name, "arguments" => arguments || %{}}
-    {:noreply, stdio_request(state, "tools/call", params, from, trace, validator)}
+  # A bound discovery creates executable definitions for C7. It always reads
+  # the peer; only direct routing on that client can use the catalogue cache.
+  defp catalogue_mode(%{execution_binding: binding}, :discover, _) when binding != :unbound,
+    do: nil
+
+  defp catalogue_mode(_state, :refresh_route, _), do: :fill
+  defp catalogue_mode(_state, _mode, :first), do: :reuse
+  defp catalogue_mode(_state, _mode, :next), do: :fill
+
+  defp list_tools(%{http: nil} = state, from, trace, params, mode) do
+    state = observe_catalogue(state, :fixed)
+
+    if mode == :reuse and state.catalogue_cache.snapshot do
+      {:reply, cached_tools(state), state}
+    else
+      revision = mode && state.catalogue_cache.revision
+      {:noreply, stdio_request(state, "tools/list", params, from, trace, catalogue: revision)}
+    end
   end
 
-  defp call_http(state, from, trace, name, arguments, routing, validator) do
+  defp list_tools(state, from, trace, params, mode),
+    do: {:noreply, http_request(state, "tools/list", params, from, trace, catalogue: mode)}
+
+  defp observe_catalogue(state, credential) do
+    endpoint = if state.http, do: state.http.url, else: state.transport_ref
+    identity = {endpoint, state.protocol_version, state.session, state.generation, credential}
+
+    cache =
+      state.catalogue_cache
+      |> CatalogueCache.observe(identity)
+      |> CatalogueCache.expire(HTTP.now())
+
+    %{state | catalogue_cache: cache}
+  end
+
+  defp check_route_scope(_state, nil), do: :ok
+
+  defp check_route_scope(%{catalogue_cache: %{revision: revision}}, {revision, expires_at}) do
+    if is_nil(expires_at) or expires_at > HTTP.now(), do: :ok, else: :catalogue_stale
+  end
+
+  defp check_route_scope(_state, _scope), do: :catalogue_stale
+
+  defp call_stdio(state, from, trace, name, arguments, validator) do
+    params = %{"name" => name, "arguments" => arguments || %{}}
+    {:noreply, stdio_request(state, "tools/call", params, from, trace, validator: validator)}
+  end
+
+  defp call_http(state, from, trace, name, arguments, routing, validator, scope) do
     params = %{"name" => name, "arguments" => arguments}
 
     {:noreply,
      http_request(state, "tools/call", params, from, trace,
        routing: routing,
-       validator: validator
+       validator: validator,
+       route_scope: scope
      )}
   end
 
@@ -923,11 +1061,21 @@ defmodule ExAgent.MCP.Client do
   def handle_info({:mcp_http, _, _, _, _}, state), do: {:noreply, state}
 
   def handle_info(
+        {:mcp_catalogue_changed, generation, id, worker},
+        %{generation: generation} = state
+      ) do
+    case state.pending[id] do
+      %{worker: ^worker} -> {:noreply, invalidate_catalogue(state)}
+      _ -> {:noreply, state}
+    end
+  end
+
+  def handle_info(
         {ref, {:data, chunk}},
         %__MODULE__{http: nil, transport_ref: ref, ready: true} = state
       ) do
     {lines, state, frame_error} = receive_frames(state, chunk)
-    {state, send_error} = dispatch_lines(lines, state, state, &finish_pending/3)
+    {state, send_error} = dispatch_lines(lines, state, state, &dispatch_stdio_event/2)
 
     if reason = send_error || frame_error do
       close_transport(state)
@@ -1055,15 +1203,8 @@ defmodule ExAgent.MCP.Client do
     result
   end
 
-  # An async request from a GenServer.call: store `from`, send, reply later when
-  # the response arrives (in handle_info/handle_line). Returns the new state.
-  defp async_request(state, method, params, from, trace) do
-    if state.http,
-      do: http_request(state, method, params, from, trace),
-      else: stdio_request(state, method, params, from, trace)
-  end
-
-  defp stdio_request(state, method, params, from, trace, validator \\ nil) do
+  # Store the caller and send. Replies arrive later in handle_info/2.
+  defp stdio_request(state, method, params, from, trace, contract) do
     if map_size(state.pending) >= state.max_pending do
       GenServer.reply(from, {:error, :busy})
       state
@@ -1083,7 +1224,8 @@ defmodule ExAgent.MCP.Client do
         timer: timer,
         span: owned_span,
         image?: image_request?(state, method, params),
-        result_validator: validator
+        result_validator: contract[:validator],
+        catalogue_revision: contract[:catalogue]
       }
 
       state = %{
@@ -1135,8 +1277,8 @@ defmodule ExAgent.MCP.Client do
           # Keep reading the complete lines after initialize in case the peer
           # sent a ping in the same chunk as its response.
           case dispatch_lines(lines, state, :none, fn
-                 :none, ^id, reply -> reply
-                 found, _, _ -> found
+                 :none, {:reply, ^id, reply} -> reply
+                 found, _ -> found
                end) do
             {_, reason} when reason != nil -> {:error, reason}
             {{:ok, result}, nil} -> {:ok, result, state, frame_error}
@@ -1181,10 +1323,15 @@ defmodule ExAgent.MCP.Client do
         end
 
       {:response, id, result} ->
-        dispatch_lines(rest, state, on_reply.(acc, id, {:ok, result}), on_reply, send_error)
+        event = {:reply, id, {:ok, result}}
+        dispatch_lines(rest, state, on_reply.(acc, event), on_reply, send_error)
 
       {:error_response, id, error} ->
-        dispatch_lines(rest, state, on_reply.(acc, id, error_reply(error)), on_reply, send_error)
+        event = {:reply, id, error_reply(error)}
+        dispatch_lines(rest, state, on_reply.(acc, event), on_reply, send_error)
+
+      {:notification, "notifications/tools/list_changed", _} ->
+        dispatch_lines(rest, state, on_reply.(acc, :catalogue_changed), on_reply, send_error)
 
       _ ->
         dispatch_lines(rest, state, acc, on_reply, send_error)
@@ -1195,6 +1342,9 @@ defmodule ExAgent.MCP.Client do
   defp error_reply(%{"code" => code}), do: {:error, {:jsonrpc_error, code}}
   defp error_reply(reason), do: {:error, reason}
 
+  defp dispatch_stdio_event(state, {:reply, id, reply}), do: finish_pending(state, id, reply)
+  defp dispatch_stdio_event(state, :catalogue_changed), do: invalidate_catalogue(state)
+
   defp finish_pending(%{pending: pending} = state, id, reply) do
     case Map.pop(pending, id) do
       {nil, _} ->
@@ -1203,6 +1353,7 @@ defmodule ExAgent.MCP.Client do
       {%{from: from, method: method, timer: timer, monitor: monitor} = request, pending} ->
         Process.cancel_timer(timer)
         Process.demonitor(monitor, [:flush])
+        state = maybe_invalidate_catalogue(state, method, reply)
 
         reply_to_caller =
           if reply == :no_reply, do: :no_reply, else: map_reply(method, reply, state, request)
@@ -1232,10 +1383,24 @@ defmodule ExAgent.MCP.Client do
 
   defp image_request?(_, _, _), do: false
 
+  # The protocol uses -32602 for both unknown tools and invalid parameters.
+  # Refresh conservatively after a confirmed rejection, without retaining the
+  # peer's error text or retrying a tool effect.
+  defp maybe_invalidate_catalogue(state, "tools/call", {:error, {:jsonrpc_error, code}})
+       when code in [-32602, -32601, -32020],
+       do: invalidate_catalogue(state)
+
+  defp maybe_invalidate_catalogue(state, _method, _reply), do: state
+
+  defp invalidate_catalogue(state),
+    do: %{state | catalogue_cache: CatalogueCache.invalidate(state.catalogue_cache)}
+
+  defp map_reply("tools/call", :catalogue_stale, _state, _request), do: :catalogue_stale
+
   defp map_reply(method, reply, state, request) do
     case method do
       "tools/list" ->
-        map_tools_reply(reply, state)
+        map_tools_reply(reply, state, request)
 
       "tools/call" ->
         reply
@@ -1254,37 +1419,45 @@ defmodule ExAgent.MCP.Client do
       end
   end
 
-  defp map_tools_reply({:ok, %{"tools" => tools} = result}, state) when is_list(tools) do
+  defp cached_tools(state) do
+    cache = state.catalogue_cache
+
+    {:cached_tools, cache.snapshot.specs, discovery(state),
+     {cache.revision, cache.snapshot.expires_at}}
+  end
+
+  defp discovery(state) do
+    %{
+      client: self(),
+      binding: state.execution_binding,
+      image_tools: state.image_tools,
+      modern?: state.protocol_version == Modern.version(),
+      trace:
+        if(state.trace?, do: {state.protocol_version, if(state.http, do: :http, else: :stdio)})
+    }
+  end
+
+  defp map_tools_reply({:ok, %{"tools" => tools} = result}, state, request) when is_list(tools) do
     case result["nextCursor"] do
       next when is_nil(next) or is_binary(next) ->
         # The caller bounds the whole catalogue across pages.
         page = if is_binary(next), do: {self(), state.generation, next}
-
-        discovery = %{
-          client: self(),
-          binding: state.execution_binding,
-          image_tools: state.image_tools,
-          modern?: state.protocol_version == Modern.version(),
-          trace:
-            if(state.trace?,
-              do: {state.protocol_version, if(state.http, do: :http, else: :stdio)}
-            )
-        }
+        hint = CatalogueCache.page_hint(result, request.catalogue_revision)
 
         {:ok, ExAgent.Retention.detach_slices(tools), page, state.http && state.http.max_tools,
-         discovery}
+         discovery(state), hint}
 
       _ ->
         {:error, :invalid_tools}
     end
   end
 
-  defp map_tools_reply({:ok, _}, _state), do: {:error, :invalid_tools}
+  defp map_tools_reply({:ok, _}, _state, _request), do: {:error, :invalid_tools}
 
-  defp map_tools_reply({:error, {:result_unconfirmed, reason}}, _state),
+  defp map_tools_reply({:error, {:result_unconfirmed, reason}}, _state, _request),
     do: {:error, reason}
 
-  defp map_tools_reply({:error, _} = e, _state), do: e
+  defp map_tools_reply(reply, _state, _request), do: reply
 
   defp tools_call_reply({:ok, result}, request, modern?),
     do: Protocol.project_tool_result(result, request.image?, modern?, request.result_validator)
@@ -1376,7 +1549,7 @@ defmodule ExAgent.MCP.Client do
 
   defp call_discovered_tool(client, name, args, routing, validator, trace) do
     Trace.tool_call(trace, name, fn span ->
-      request_tool(client, {:call_known_tool, name, args, routing, validator}, span)
+      request_tool(client, {:call_known_tool, name, args, routing, validator, nil}, span)
     end)
     |> tool_receipt()
     |> case do
@@ -1388,7 +1561,7 @@ defmodule ExAgent.MCP.Client do
   end
 
   defp fail_all(state, reason) do
-    state = %{state | ready: false, buffer: ""}
+    state = %{state | ready: false, buffer: "", catalogue_cache: %CatalogueCache{}}
 
     Enum.reduce(Map.keys(state.pending), state, fn id, state ->
       finish_pending(state, id, {:error, {:result_unconfirmed, reason}})
@@ -1407,6 +1580,17 @@ defmodule ExAgent.MCP.Client do
 
       config =
         state.http |> HTTP.request_config(state.execution_binding) |> Map.put(:trace, trace)
+
+      config =
+        if method in ["tools/list", "tools/call"] do
+          Map.put(
+            config,
+            :catalogue_observer,
+            {self(), state.generation, id, state.catalogue_key}
+          )
+        else
+          config
+        end
 
       session = state.session
       routing = Keyword.get(contract, :routing, %{})
@@ -1428,6 +1612,9 @@ defmodule ExAgent.MCP.Client do
         method: method,
         image?: image_request?(state, method, params),
         result_validator: contract[:validator],
+        catalogue_mode: contract[:catalogue],
+        catalogue_revision: nil,
+        route_scope: contract[:route_scope],
         timer: timer,
         monitor: monitor,
         worker: worker,
@@ -1452,6 +1639,21 @@ defmodule ExAgent.MCP.Client do
        do: state |> finish_pending(id, error) |> invalidate_session()
 
   defp http_result(state, id, {:error, _} = error), do: finish_pending(state, id, error)
+
+  defp http_result(state, id, :catalogue_hit) do
+    revision = state.pending[id].catalogue_revision
+    cache = CatalogueCache.expire(state.catalogue_cache, HTTP.now())
+    state = %{state | catalogue_cache: cache}
+
+    reply =
+      if cache.revision == revision and cache.snapshot,
+        do: cached_tools(state),
+        else: :catalogue_stale
+
+    finish_pending(state, id, reply)
+  end
+
+  defp http_result(state, id, :catalogue_stale), do: finish_pending(state, id, :catalogue_stale)
 
   defp http_result(state, id, {:ok, result, session}) do
     case state.pending[id].method do

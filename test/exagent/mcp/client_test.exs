@@ -610,7 +610,7 @@ defmodule ExAgent.MCP.ClientTest do
       for winner <- [:response, :timeout] do
         {client, ref} = controlled_client()
         tag = make_ref()
-        send(client, {:"$gen_call", {self(), tag}, {:tools, nil, nil}})
+        send(client, {:"$gen_call", {self(), tag}, {:tools, nil, :discover, nil}})
         assert_receive {:outbound, ^client, ^ref, %{"id" => id}}, 1_000
         entry = Map.fetch!(:sys.get_state(client).pending, id)
 
@@ -624,7 +624,7 @@ defmodule ExAgent.MCP.ClientTest do
         terminal.(:timeout)
 
         if winner == :response do
-          assert_receive {^tag, {:ok, [], nil, nil, %{client: ^client}}}, 1_000
+          assert_receive {^tag, {:ok, [], nil, nil, %{client: ^client}, nil}}, 1_000
         else
           assert_receive {^tag, {:error, :timeout}}, 1_000
         end
@@ -659,8 +659,8 @@ defmodule ExAgent.MCP.ClientTest do
 
       caller =
         spawn(fn ->
-          send(client, {:"$gen_call", {self(), make_ref()}, {:tools, nil, nil}})
-          send(client, {:"$gen_call", {self(), make_ref()}, {:tools, nil, nil}})
+          send(client, {:"$gen_call", {self(), make_ref()}, {:tools, nil, :discover, nil}})
+          send(client, {:"$gen_call", {self(), make_ref()}, {:tools, nil, :discover, nil}})
 
           receive do
             :stop -> :ok

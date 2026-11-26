@@ -790,6 +790,16 @@ A malformed declaration now raises at startup with the tool name and cause.
 Published `:result_schema` values still require an explicit object root.
 [Stateless HTTP](mcp.md#serve-stateless-http-across-replicas)
 
+### Use MCP tool catalogue caching
+
+Existing clients automatically use positive `ttlMs` and matching
+`cacheScope` hints on every `tools/list` page. Use `ttlMs: 0` on the server
+to request a fresh listing each time. For C7, rediscover with the
+continuation-bound client before rebuilding the agent for resume. A schema
+change can require a new approval. The server still authorizes every
+`tools/call`, including calls routed from cached declarations.
+[MCP catalogue caching](mcp.md#cache-tool-catalogues)
+
 ### Scope MCP catalogues to authenticated principals
 
 Set `:catalog_policy` on `ExAgent.MCP.Server` to filter tools, resources and

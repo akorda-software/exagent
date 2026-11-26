@@ -123,7 +123,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
 
   def abandon(config_gate), do: Direct.abandon(config_gate)
 
-  defp host_headers(%{headers_provider: nil, headers: headers}, _), do: {:ok, headers}
+  defp host_headers(%{headers_provider: nil, headers: headers}, _), do: {:ok, nil, headers}
 
   defp host_headers(config, deadline) do
     case config.headers_provider.(%{deadline: deadline, principal: config.principal}) do
@@ -136,7 +136,8 @@ defmodule ExAgent.MCP.StreamableHTTP do
             {:error, {:mcp_headers, :principal_mismatch}}
 
           true ->
-            provider_headers(headers, config.max_header_bytes)
+            with {:ok, headers} <- provider_headers(headers, config.max_header_bytes),
+                 do: {:ok, principal, headers}
         end
 
       {:error, _} ->
@@ -170,6 +171,23 @@ defmodule ExAgent.MCP.StreamableHTTP do
   end
 
   defp provider_headers(_, _, _, _), do: {:error, {:mcp_headers, :invalid}}
+
+  defp catalogue_access(nil, _principal, _headers), do: :ok
+
+  defp catalogue_access({owner, generation, id, key}, principal, headers) do
+    credential =
+      if key do
+        identity = :erlang.term_to_binary({principal, Enum.sort(headers)}, [:deterministic])
+        :crypto.mac(:hmac, :sha256, key, identity)
+      else
+        :fixed
+      end
+
+    GenServer.call(owner, {:mcp_catalogue_access, generation, id, credential}, :infinity)
+  end
+
+  defp notification_sink(nil), do: nil
+  defp notification_sink({owner, generation, id, _key}), do: {owner, generation, id}
 
   # A separately monitored guardian survives an untrappable owner :kill. Both
   # owner and worker death release it; the total deadline also kills stalled IO.
@@ -308,13 +326,15 @@ defmodule ExAgent.MCP.StreamableHTTP do
   defp exchange(config, method, value, id, session, deadline, phase, routing \\ %{}) do
     # Finch can include the response accumulator in telemetry. Only the encoded
     # MCP metadata goes on the request, never the host's tracing configuration.
+    {observer, config} = Map.pop(config, :catalogue_observer)
     config = Map.delete(config, :trace)
 
     with {:ok, body} <- encode(value),
          true <- byte_size(body) <= config.max_request_bytes,
          true <- phase != :control or byte_size(body) <= config.max_control_bytes,
          true <- now() < deadline,
-         {:ok, host_headers} <- host_headers(config, deadline),
+         {:ok, principal, host_headers} <- host_headers(config, deadline),
+         :ok <- catalogue_access(observer, principal, host_headers),
          {:ok, headers} <- request_headers(config, value, phase, session, routing, host_headers),
          true <- now() < deadline do
       acc = %{
@@ -332,6 +352,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
         result: nil,
         controls: 0,
         control_bytes: 0,
+        notification_sink: notification_sink(observer),
         error: nil,
         sse: SSE.new(config.max_line_bytes, config.max_event_bytes)
       }
@@ -593,6 +614,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
       {:result, result} -> {:halt, %{acc | result: result}}
       {:error, error} -> {:halt, %{acc | error: error}}
       :notification -> control_event(rest, acc, byte_size(event), nil)
+      :catalogue_changed -> control_event(rest, acc, byte_size(event), :catalogue_changed)
       {:control, response} -> control_event(rest, acc, byte_size(event), response)
     end
   end
@@ -608,6 +630,10 @@ defmodule ExAgent.MCP.StreamableHTTP do
         {:halt, %{acc | error: :control_byte_limit}}
 
       is_nil(response) ->
+        events(rest, acc)
+
+      response == :catalogue_changed ->
+        notify_catalogue_changed(acc.notification_sink)
         events(rest, acc)
 
       modern?(acc.config) ->
@@ -626,6 +652,11 @@ defmodule ExAgent.MCP.StreamableHTTP do
         end
     end
   end
+
+  defp notify_catalogue_changed(nil), do: :ok
+
+  defp notify_catalogue_changed({owner, generation, id}),
+    do: send(owner, {:mcp_catalogue_changed, generation, id, self()})
 
   defp response_result(_acc, {:error, {:result_unconfirmed, _}} = error), do: error
 
