@@ -1,23 +1,25 @@
 defmodule <%= @web %>.ChatLive.Show do
   use <%= @web %>, :live_view
   alias <%= @host %>.{Agents, Chat}
-  alias ExAgent.{Conversations, Event, Server}
+  alias ExAgent.{Conversations, Server}
+  alias ExAgent.Chat, as: ChatView
+  alias ExAgent.Chat.Reader
 
   @max_admission_expiry 9_223_372_036_854_775_807
   @event_retry_ms 250
   @cancellation_salt "exagent chat cancellation"
-  @terminal_events [:run_finished, :run_paused, :run_failed, :server_request_cancelled]
-  @turn_events [:run_started, :server_request_queued]
-
-  defguardp root_event?(event) when is_nil(event.parent_run_id) and
-    is_binary(event.run_id) and event.run_id == event.root_run_id
 
   @impl true
   def mount(%{"id" => id} = params, _, socket) do
     scope = <%= if @auth, do: "socket.assigns.current_scope", else: ":local" %>
     row = Chat.get!(scope, id)
     {uncertain_id, admission_key} = restore_admission(params)
-    socket = socket |> assign(scope: scope, key: {row.owner_id, row.id}, server: nil, draft: "", draft_limit: 0, approvals: [], turns: [], cancellation: nil, cursor: nil, uncertain_id: uncertain_id, admission_key: admission_key, admission_ready?: false, prepared_admission: nil, before: nil, history_revision: nil, message_count: 0, emitter: nil, guarded?: true, busy?: false, blocked: nil) |> stream(:messages, [])
+    socket =
+      socket
+      |> assign(scope: scope, key: {row.owner_id, row.id}, server: nil,
+        view: ChatView.new(row.owner_id, row.id), cancellation: nil, uncertain_id: uncertain_id,
+        admission_key: admission_key, admission_ready?: false, prepared_admission: nil)
+      |> stream(:messages, [])
     if connected?(socket) do
       case Conversations.call(Agents.Conversations, socket.assigns.key, fn pid ->
         with :ok <- Server.attach(pid, self(), delivery: :demand), do: {:ok, pid}
@@ -79,92 +81,33 @@ defmodule <%= @web %>.ChatLive.Show do
   end
 
   defp read_history(socket, mode) do
-    opts = case mode do
-      :older -> [before: socket.assigns.before]
-      :latest when is_reference(socket.assigns.history_revision) ->
-        [since: {socket.assigns.history_revision, socket.assigns.message_count}]
-      _ -> []
-    end
-    case Server.history_page(socket.assigns.server, [projection: :chat, include_draft: mode != :older] ++ opts) do
-      {:ok, page} when mode == :older -> {:ok, apply_page(socket, page, :older)}
-      {:ok, page} ->
-        with {:ok, socket} <- read_pending(socket, page.status),
-             {:ok, socket} <- read_turns(socket),
-             do: {:ok, apply_page(socket, page, mode)}
-      {:error, :cursor_expired} -> read_history(socket, :reload)
-      {:error, :unavailable} = error -> error
-    end
+    mode = if mode == :mount, do: :latest, else: mode
+    with {:ok, view, rows} <- Reader.history(socket.assigns.server, socket.assigns.view, mode),
+      do: {:ok, apply_view(socket, view, rows)}
   end
 
-  defp apply_page(socket, page, :older) do
-    socket |> stream(:messages, Enum.reverse(rows(page)), at: 0) |> assign(:before, page.before)
-  end
-  defp apply_page(socket, page, _mode) do
-    count = socket.assigns.message_count
-    reset? = socket.assigns.history_revision != page.revision or page.start > count
-    socket = if reset? do
-      socket |> stream(:messages, rows(page), reset: true) |> assign(:before, page.before)
-    else
-      stream(socket, :messages, Enum.filter(rows(page), &(&1.id >= count)))
-    end
-    assign(socket, history_revision: page.revision, message_count: page.total,
-      emitter: page.emitter_id, guarded?: page.output_guarded?, busy?: page.status == :running,
-      blocked: blocked_reason(socket.assigns.server, page.status),
-      cursor: page.event_cursor, draft: page.draft || "", draft_limit: page.draft_limit)
-  end
-
-  defp blocked_reason(server, :blocked) do
-    with {:ok, %{persistence: %{status: :confirmed}}} <- Server.health(server),
-         {:ok, %{status: status}} <- Server.continuation(server) do
-      if status in [:claimed, :executing], do: :lease, else: :recovery
-    else
-      {:ok, %{persistence: %{status: :unconfirmed}}} -> :checkpoint
-      _ -> :recovery
-    end
-  end
-  defp blocked_reason(_, _), do: nil
-
-  defp rows(page) do
-    for {item, i} <- Enum.with_index(page.items, page.start), item != nil do
-      case item do
-        {:job_notice, notice} -> %{id: i, kind: :activity, text: "Background job #{notice.tool_name} (#{notice.job_id}) #{notice.status}"}
-        :omitted -> %{id: i, kind: :message, text: "Message exceeds the display limit"}
-        text -> %{id: i, kind: :message, text: text}
-      end
+  defp apply_view(socket, view, rows) do
+    socket = assign(socket, :view, view)
+    case rows do
+      {:reset, rows} -> stream(socket, :messages, rows, reset: true)
+      {:append, rows} -> stream(socket, :messages, rows)
+      {:prepend, rows} -> stream(socket, :messages, Enum.reverse(rows), at: 0)
+      nil -> socket
     end
   end
 
   defp unavailable(socket) do
+    {namespace, id} = socket.assigns.key
     socket
-    |> assign(emitter: nil, draft: "", busy?: false, turns: [])
+    |> assign(:view, ChatView.new(namespace, id))
     |> put_flash(:error, "Conversation unavailable. Reload to reconnect.")
   end
 
   defp pending(socket) do
-    case read_pending(socket) do
-      {:ok, socket} -> socket
+    case Reader.approvals(socket.assigns.server, socket.assigns.view) do
+      {:ok, view} -> assign(socket, :view, view)
       {:error, :unavailable} -> socket
     end
-  end
-
-  defp read_pending(socket, status \\ nil) do
-    case Server.pending(socket.assigns.server) do
-      {:ok, items} -> {:ok, assign(socket, :approvals, Enum.filter(items, &is_struct(&1, ExAgent.Continuation.ApprovalRequest)))}
-      {:error, :unavailable} when status == :blocked -> {:ok, assign(socket, :approvals, [])}
-      {:error, :unavailable} = error -> error
-      {:error, _} -> {:ok, assign(socket, :approvals, [])}
-    end
-  end
-
-  defp read_turns(socket) do
-    with {:ok, turns} <- Server.turns(socket.assigns.server),
-         do: {:ok, assign(socket, :turns, turns)}
-  end
-
-  defp refresh_turns(socket, events) do
-    if Enum.any?(events, &(root_event?(&1) and &1.type in @turn_events)),
-      do: read_turns(socket),
-      else: {:ok, socket}
   end
 
   @impl true
@@ -189,19 +132,19 @@ defmodule <%= @web %>.ChatLive.Show do
   def handle_info({:ack_events, _, _, _}, socket), do: {:noreply, socket}
 
   defp consume_notice(socket, pid, notice) do
-    result =
-      case Server.events_since(pid, socket.assigns.cursor, notice: notice) do
-        {:ok, %{items: events, cursor: cursor}} ->
-          apply_events(socket, events, cursor)
-        {:error, {reason, _}} when reason in [:cursor_expired, :event_too_large] ->
-          rebuild_from_history(socket, [])
-        {:error, _} = error -> error
-      end
-
-    case result do
-      {:ok, applied} ->
-        send(self(), {:ack_events, pid, notice, applied.assigns.cursor})
-        applied
+    case Reader.notice(pid, socket.assigns.view, notice) do
+      {:ok, view, rows, events} ->
+        socket = apply_view(socket, view, rows)
+        socket = if rows do
+          socket
+          |> reconcile_admission(if is_list(events), do: events, else: [])
+          |> reconcile_cancellation(if events == [], do: :replay, else: events)
+        else
+          if socket.assigns.uncertain_id && Enum.any?(events, &(&1.request_id == socket.assigns.uncertain_id)),
+            do: reconcile_admission(socket, events), else: socket
+        end
+        send(self(), {:ack_events, pid, notice, view.cursor})
+        socket
       {:error, :unavailable} ->
         retry_notice(pid, notice)
         socket
@@ -212,96 +155,18 @@ defmodule <%= @web %>.ChatLive.Show do
   defp retry_notice(pid, notice),
     do: Process.send_after(self(), {:exagent_events_ready, pid, notice}, @event_retry_ms)
 
-  defp apply_events(socket, events, cursor) do
-    if is_nil(socket.assigns.emitter) or Enum.any?(events, &(root_event?(&1) and &1.type in @terminal_events)) do
-      rebuild_from_history(socket, events)
-    else
-      with {:ok, socket} <- refresh_turns(socket, events) do
-        socket = if socket.assigns.uncertain_id && Enum.any?(events, &(&1.request_id == socket.assigns.uncertain_id)),
-          do: reconcile_admission(socket), else: socket
-        {:ok, socket |> apply_deltas(events) |> assign(:cursor, cursor)}
-      end
-    end
-  end
-
-  defp rebuild_from_history(socket, events) do
-    with {:ok, socket} <- read_history(socket, :latest) do
-      socket = case admission_terminal(socket, events) do
-        nil -> reconcile_admission(socket)
-        status -> socket |> track_delivery(nil) |> show_admission(status)
-      end
-      {:ok, reconcile_cancellation(socket, if(events == [], do: :replay, else: events))}
-    end
-  end
-
-  defp apply_deltas(socket, events) do
-    %{draft: draft, busy?: busy?, guarded?: guarded?, draft_limit: limit} = socket.assigns
-    draft = if is_binary(draft), do: {[draft], byte_size(draft)}, else: :omitted
-    {draft, busy?} = Enum.reduce(events, {draft, busy?}, fn
-      event, acc when not root_event?(event) -> acc
-      %Event{type: :run_started}, _ -> {{[], 0}, true}
-      %Event{type: :text_delta, payload: %{text: text}}, {draft, _}
-          when not guarded? and is_binary(text) -> {append_delta(draft, text, limit), true}
-      %Event{type: :text_delta}, {draft, _} -> {draft, true}
-      _, acc -> acc
-    end)
-    draft = case draft do
-      :omitted -> :omitted
-      {reversed, _} -> IO.iodata_to_binary(Enum.reverse(reversed))
-    end
-    assign(socket, draft: draft, busy?: busy?)
-  end
-
-  defp append_delta({reversed, bytes}, text, limit) when bytes + byte_size(text) <= limit,
-    do: {[text | reversed], bytes + byte_size(text)}
-  defp append_delta(_, _, _), do: :omitted
-
-  defp reconcile_admission(%{assigns: %{server: pid, emitter: emitter, uncertain_id: id}} = socket)
+  defp reconcile_admission(socket, events \\ [])
+  defp reconcile_admission(%{assigns: %{server: pid, view: %{emitter_id: emitter}, uncertain_id: id}} = socket, events)
       when is_pid(pid) and is_binary(emitter) and is_binary(id) do
-    case admission_evidence(socket) do
+    case admission_evidence(socket, events) do
       {:ok, status} -> socket |> track_delivery(nil) |> show_admission(status)
       {:error, _} -> socket
     end
   end
-  defp reconcile_admission(socket), do: socket
+  defp reconcile_admission(socket, _), do: socket
 
-  defp admission_evidence(%{assigns: %{server: pid, admission_key: key}} = socket) do
-    case Server.receipt(pid, key) do
-      {:ok, %{status: status}} ->
-        {:ok, status}
-
-      {:error, :idempotency_expired} = expired ->
-        with {:ok, %{items: events}} <- Server.events_since(pid, nil),
-             status when not is_nil(status) <- admission_terminal(socket, events) do
-          {:ok, status}
-        else
-          _ -> expired
-        end
-
-      {:error, _} = error ->
-        error
-    end
-  end
-
-  defp admission_terminal(%{assigns: %{key: {namespace, agent_id}, emitter: emitter, uncertain_id: id}}, events)
-      when is_binary(emitter) and is_binary(id) do
-    Enum.find_value(events, fn
-      %Event{emitter_id: ^emitter, namespace: ^namespace, agent_id: ^agent_id, request_id: ^id, type: type} = event
-          when root_event?(event) and type in @terminal_events ->
-        if type == :server_request_cancelled,
-          do: confirmed_cancellation(event.payload),
-          else: :admitted
-
-      _ -> nil
-    end)
-  end
-  defp admission_terminal(_, _), do: nil
-
-  defp confirmed_cancellation(%{status: status, persistence: %{mode: mode, status: :confirmed, revision: revision}})
-      when status in [:cancelled_before_start, :cancelled, :uncertain] and is_integer(revision) and
-           ((mode == :atomic and revision > 0) or
-              (mode in [:disabled, :snapshot] and revision >= 0 and status != :uncertain)), do: status
-  defp confirmed_cancellation(_), do: nil
+  defp admission_evidence(%{assigns: a}, events \\ []),
+    do: Reader.admission(a.server, a.view, a.admission_key, a.uncertain_id, events)
 
   defp cancellation_reference(socket, token) when is_binary(token) and byte_size(token) <= 4096 do
     conversation = socket.assigns.key
@@ -317,10 +182,7 @@ defmodule <%= @web %>.ChatLive.Show do
     case socket.assigns.cancellation do
       nil -> socket
       %{token: token, run_id: run_id, admission_key: key} = ref ->
-        status = cancellation_event(socket, run_id, events) || cancellation_receipt(socket, run_id, key)
-        status = if events == :replay and status in [nil, :uncertain],
-          do: cancellation_record(socket, run_id) || status,
-          else: status
+        status = Reader.cancellation(socket.assigns.server, socket.assigns.view, run_id, key, events)
         case status do
           nil -> socket
           :uncertain -> assign(socket, :cancellation, %{ref | status: :uncertain})
@@ -335,35 +197,6 @@ defmodule <%= @web %>.ChatLive.Show do
 
   defp settle_cancellation(socket, token) do
     socket |> assign(:cancellation, nil) |> push_event("cancellation-settled", %{token: token})
-  end
-
-  defp cancellation_event(%{assigns: %{server: pid}} = socket, run_id, :replay) do
-    with {:ok, %{items: events}} <- Server.events_since(pid, nil),
-         do: cancellation_event(socket, run_id, events),
-         else: (_ -> nil)
-  end
-  defp cancellation_event(%{assigns: %{key: {namespace, agent_id}, emitter: emitter}}, run_id, events) do
-    events |> Enum.reverse() |> Enum.find_value(fn
-      %Event{emitter_id: ^emitter, namespace: ^namespace, agent_id: ^agent_id, run_id: ^run_id,
-        type: :server_request_cancelled} = event when root_event?(event) ->
-        confirmed_cancellation(event.payload)
-      _ -> nil
-    end)
-  end
-
-  defp cancellation_receipt(_, _, nil), do: nil
-  defp cancellation_receipt(socket, run_id, key) do
-    case Server.receipt(socket.assigns.server, key) do
-      {:ok, %{run_id: ^run_id, status: :cancelled_before_start}} -> :cancelled_before_start
-      _ -> nil
-    end
-  end
-
-  defp cancellation_record(socket, run_id) do
-    case Server.continuation(socket.assigns.server) do
-      {:ok, %{run_id: ^run_id, status: status}} when status in [:cancelled, :uncertain] -> status
-      _ -> nil
-    end
   end
 
   defp turn_status(:queued, nil), do: "Queued"
@@ -386,7 +219,7 @@ defmodule <%= @web %>.ChatLive.Show do
   defp show_admission(socket, :admitted), do: socket
 
   @impl true
-  def handle_event("older", _, %{assigns: %{before: nil}} = socket), do: {:noreply, socket}
+  def handle_event("older", _, %{assigns: %{view: %{before: nil}}} = socket), do: {:noreply, socket}
   def handle_event("older", _, socket), do: {:noreply, history(socket, :older)}
   def handle_event("check-recovery", _, socket), do: {:noreply, history(socket, :latest)}
 
@@ -401,14 +234,14 @@ defmodule <%= @web %>.ChatLive.Show do
     end
   end
 
-  def handle_event("prepare-admission", _, %{assigns: %{admission_ready?: true, emitter: emitter, uncertain_id: nil, blocked: nil}} = socket)
+  def handle_event("prepare-admission", _, %{assigns: %{admission_ready?: true, uncertain_id: nil, view: %{emitter_id: emitter, blocked: nil}}} = socket)
       when is_binary(emitter) do
     key = Server.new_admission_key()
     {:reply, %{admission: admission_params(key)}, assign(socket, :prepared_admission, key)}
   end
   def handle_event("prepare-admission", _, socket), do: {:reply, %{}, socket}
 
-  def handle_event("send", %{"prompt" => text} = params, %{assigns: %{admission_ready?: true, emitter: emitter, uncertain_id: nil, prepared_admission: key, blocked: blocked}} = socket)
+  def handle_event("send", %{"prompt" => text} = params, %{assigns: %{admission_ready?: true, uncertain_id: nil, prepared_admission: key, view: %{emitter_id: emitter, blocked: blocked}}} = socket)
       when is_binary(emitter) and not is_nil(key) do
     case restore_admission(params) do
       {id, ^key} when is_nil(blocked) -> {:noreply, send_prompt(socket, key, id, text)}
@@ -419,7 +252,7 @@ defmodule <%= @web %>.ChatLive.Show do
   def handle_event("send", _, socket), do: {:noreply, socket}
 
   def handle_event("prepare-cancellation", %{"run_id" => run_id}, socket) do
-    case Enum.find(socket.assigns.turns, &(&1.run_id == run_id)) do
+    case Enum.find(socket.assigns.view.turns, &(&1.run_id == run_id)) do
       nil -> {:noreply, socket}
       turn ->
         token = Phoenix.Token.encrypt(socket, @cancellation_salt,
@@ -463,7 +296,7 @@ defmodule <%= @web %>.ChatLive.Show do
     end
   end
   def handle_event("decide", %{"operation" => op} = params, socket) do
-    with %{} = request <- Enum.find(socket.assigns.approvals, &(&1.operation_id == op)),
+    with %{} = request <- Enum.find(socket.assigns.view.approvals, &(&1.operation_id == op)),
          {:ok, decision} <- decision(params, request),
          {:ok, _} <- Agents.decide(socket.assigns.scope, socket.assigns.key, request, decision) do
       {:noreply, pending(socket)}
@@ -478,6 +311,11 @@ defmodule <%= @web %>.ChatLive.Show do
       {:ok, %{status: status}} -> socket |> settle_admission(key) |> show_admission(status)
       {:error, reason} when reason in [{:delivery_unconfirmed, id}, :result_unconfirmed] -> track_delivery(socket, key)
       {:error, :idempotency_expired} -> socket |> track_delivery(key) |> put_flash(:error, "Admission key expired. Review the conversation before sending another message.")
+      {:error, reason} when reason in [:continuation_pending, :checkpoint_pending] ->
+        socket
+        |> settle_admission(key)
+        |> history(:latest)
+        |> update(:view, &ChatView.admission_refused(&1, reason))
       {:error, _} -> socket |> settle_admission(key) |> put_flash(:error, "Message could not be admitted")
     end
   end
@@ -502,6 +340,9 @@ defmodule <%= @web %>.ChatLive.Show do
   end
   defp decision(_, _), do: :error
 
+  defp draft_text(:omitted), do: "Draft exceeds the display limit"
+  defp draft_text(text), do: text
+
   @impl true
   def render(assigns) do
     ~H"""
@@ -509,16 +350,17 @@ defmodule <%= @web %>.ChatLive.Show do
       <h1>Chat</h1>
       <p :if={Phoenix.Flash.get(@flash, :error)} id="admission-error" role="alert">{Phoenix.Flash.get(@flash, :error)}</p>
       <p :if={Phoenix.Flash.get(@flash, :info)} id="admission-status" role="status">{Phoenix.Flash.get(@flash, :info)}</p>
-      <button :if={@before} id="older" phx-click="older">Load earlier messages</button>
+      <button :if={@view.before} id="older" phx-click="older">Load earlier messages</button>
       <div id="messages" phx-update="stream"><p :for={{id, row} <- @streams.messages} id={id} data-kind={row.kind}><strong :if={row.kind == :activity}>Activity · </strong>{row.text}</p></div>
-      <p :if={@guarded? and @busy?} id="progress" role="status">Working…</p>
-      <p id="draft">{if @draft == :omitted, do: "Draft exceeds the display limit", else: @draft}</p>
-      <p :if={@blocked} id="conversation-blocked" role="status">Conversation blocked. {blocked_message(@blocked)}</p>
-      <button :if={@blocked} type="button" phx-click="check-recovery">Check recovery</button>
-      <ul :if={@turns != []} id="turns" aria-label="Current and queued turns">
-        <li :for={turn <- @turns} id={"turn-" <> turn.run_id} data-status={turn.status}>
-          <span>{turn_status(turn.status, @blocked)}</span>
-          <button :if={turn.status != :blocked or @blocked == :lease} type="button" phx-click="prepare-cancellation" phx-value-run_id={turn.run_id}>Cancel turn</button>
+      <p :if={@view.guarded? and @view.status == :running} id="progress" role="status">Working…</p>
+      <p :if={ChatView.draft(@view, :commentary) != ""} id="commentary" role="status">{draft_text(ChatView.draft(@view, :commentary))}</p>
+      <p id="draft">{draft_text(ChatView.draft(@view))}</p>
+      <p :if={@view.blocked} id="conversation-blocked" role="status">Conversation blocked. {blocked_message(@view.blocked)}</p>
+      <button :if={@view.blocked} type="button" phx-click="check-recovery">Check recovery</button>
+      <ul :if={@view.turns != []} id="turns" aria-label="Current and queued turns">
+        <li :for={turn <- @view.turns} id={"turn-" <> turn.run_id} data-status={turn.status}>
+          <span>{turn_status(turn.status, @view.blocked)}</span>
+          <button :if={turn.status != :blocked or @view.blocked == :lease} type="button" phx-click="prepare-cancellation" phx-value-run_id={turn.run_id}>Cancel turn</button>
         </li>
       </ul>
       <p :if={@cancellation} id="cancellation" role="status">
@@ -529,7 +371,7 @@ defmodule <%= @web %>.ChatLive.Show do
       <button :if={@uncertain_id} phx-click="check-admission">Check admission</button>
       <form id="prompt" method="post" phx-hook=".Admission" data-conversation={elem(@key, 1)}>
         <label>Message <input name="prompt" required /></label>
-        <button type="submit" disabled={!@admission_ready? or @uncertain_id != nil or @emitter == nil or @blocked != nil}>Send</button>
+        <button type="submit" disabled={!@admission_ready? or @uncertain_id != nil or @view.emitter_id == nil or @view.blocked != nil}>Send</button>
       </form>
       <script :type={Phoenix.LiveView.ColocatedHook} name=".Admission">
         const encode = ({unconfirmed, expires}) => JSON.stringify([unconfirmed, expires]);
@@ -629,7 +471,7 @@ defmodule <%= @web %>.ChatLive.Show do
           }
         };
       </script>
-      <form :for={request <- @approvals} id={"review-" <> request.operation_id} phx-submit="decide">
+      <form :for={request <- @view.approvals} id={"review-" <> request.operation_id} phx-submit="decide">
         <h2>Review {request.tool_name}</h2>
         <pre>{Jason.encode!(request.args)}</pre>
         <input type="hidden" name="operation" value={request.operation_id}/>

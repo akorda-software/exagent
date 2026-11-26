@@ -104,12 +104,14 @@ defmodule ChatHostWeb.StreamReplayTest do
 
         # The demand reader and the topic observer get their notices independently.
         assert eventually(fn -> has_element?(view, "#draft", "alpha beta") end)
+        assert has_element?(view, "#commentary", commentary)
         refute render(view) =~ "private thought"
-        refute render(view) =~ commentary
+        refute has_element?(view, "#draft", commentary)
+        refute has_element?(view, "#messages p", commentary)
         refute has_element?(view, "#messages p", "Approved answer")
         {:ok, remounted, _} = live(conn, path)
         assert has_element?(remounted, "#draft", "alpha beta")
-        refute render(remounted) =~ commentary
+        assert has_element?(remounted, "#commentary", commentary)
       after
         send(worker, :finish_replay)
       end

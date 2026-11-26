@@ -63,45 +63,71 @@ def qualify(args, root):
         command("unknown-repo", ["mix", "exagent.install", "--repo", "Unknown.Repo", "--yes"],
                 expected=1, diagnostic="Unknown Ecto Repo: Unknown.Repo")
         command("install", ["mix", "exagent.install", "--yes"])
+        directories = ("config", "lib", "test", "priv")
+        installed = work / "installed"
+        for directory in directories:
+            shutil.copytree(consumer / directory, installed / directory)
+
         generate = ["mix", "exagent.gen.live", "Chat", "--model", "test", "--yes"]
-        command("generate", generate)
+
         def sources():
-            return {str(p.relative_to(consumer)): checksum(p) for directory in ("config", "lib", "test", "priv")
+            return {str(p.relative_to(consumer)): checksum(p) for directory in directories
                     for p in (consumer / directory).rglob("*") if p.is_file()}
+
+        def verify_paths(variant, generated):
+            golden = root / "test/fixtures/gen_live/golden" / variant
+            expected = {rename_host(str(path.relative_to(golden).with_suffix("")))
+                        for directory in ("lib", "test") for path in (golden / directory).rglob("*.source")}
+            missing = sorted(expected - generated.keys())
+            misplaced = sorted(path for path in generated
+                               if Path(path).parts[1] in ("support_saa_s", "support_saa_s_web"))
+            if missing or misplaced:
+                raise ValueError(f"{variant} paths differ: missing={missing}, misplaced={misplaced}")
+
+        def exercise(suffix="", no_auth=False):
+            for name in ("admission_remount_test.exs", "stream_replay_test.exs"):
+                test = root / "test/support/framework_integrations" / (name + ".source")
+                source = rename_host(test.read_text())
+                if no_auth:
+                    source = source.replace("setup :register_and_log_in_user", "setup do\n    %{scope: :local}\n  end")
+                (consumer / "test/support_saas_web" / name).write_text(source)
+            command("compile" + suffix, ["mix", "compile", "--force", "--warnings-as-errors"])
+            hooks = consumer / "_build/test/phoenix-colocated/support_saas/SupportSaaSWeb.ChatLive.Show"
+            (admission_hook,) = hooks.glob("*.js")
+            command("browser-admission" + suffix, ["node", root / "test/support/framework_integrations/admission_hook_test.mjs",
+                                                   admission_hook])
+            command("tests" + suffix, ["mix", "test", "--warnings-as-errors", "--seed", "0"])
+
+        command("generate", generate)
         report["generated"] = sources()
-        golden = root / "test/fixtures/gen_live/golden/auth"
-        expected = {rename_host(str(path.relative_to(golden).with_suffix("")))
-                    for directory in ("lib", "test") for path in (golden / directory).rglob("*.source")}
-        missing = sorted(expected - report["generated"].keys())
-        misplaced = sorted(path for path in report["generated"]
-                           if Path(path).parts[1] in ("support_saa_s", "support_saa_s_web"))
-        if missing or misplaced:
-            raise ValueError(f"generated paths differ: missing={missing}, misplaced={misplaced}")
+        verify_paths("auth", report["generated"])
         command("repeat-install", ["mix", "exagent.install", "--yes"])
         command("repeat-generate", generate)
         if sources() != report["generated"]:
             raise ValueError("repeated generation changed the consumer")
-        for name in ("admission_remount_test.exs", "stream_replay_test.exs"):
-            test = root / "test/support/framework_integrations" / (name + ".source")
-            (consumer / "test/support_saas_web" / name).write_text(rename_host(test.read_text()))
-        command("compile", ["mix", "compile", "--force", "--warnings-as-errors"])
-        hooks = consumer / "_build/test/phoenix-colocated/support_saas/SupportSaaSWeb.ChatLive.Show"
-        (admission_hook,) = hooks.glob("*.js")
-        command("browser-admission", ["node", root / "test/support/framework_integrations/admission_hook_test.mjs",
-                                      admission_hook])
+        (consumer / "lib/support_saas_web/chat_live/show.ex").rename(work / "previous-show.ex")
+        command("regenerate-show", generate)
+        if sources() != report["generated"]:
+            raise ValueError("regeneration changed other host sources")
+
         command("postgres-version", [pg / "postgres", "--version"])
         command("initdb", [pg / "initdb", "-D", data, "--auth=trust", "--no-locale", "--encoding=UTF8"])
         command("postgres-start", [pg / "pg_ctl", "-D", data, "-l", work / "postgres.log", "-w",
                                    "-o", "-c listen_addresses='' -c unix_socket_directories=. -c unix_socket_permissions=0700", "start"])
-        command("tests", ["mix", "test", "--warnings-as-errors", "--seed", "0"])
-        # Compile the no-auth golden with the production guard in a separate VM.
-        local_agent = root / "test/fixtures/gen_live/golden/no_auth/lib/chat_host/agents/chat.ex.source"
-        local_source = work / "no-auth-chat.ex"
-        local_source.write_text(rename_host(local_agent.read_text()))
+        exercise()
+
+        for directory in directories:
+            shutil.rmtree(consumer / directory)
+            shutil.copytree(installed / directory, consumer / directory)
+        env["MIX_TEST_PARTITION"] = "noauth"
+        command("generate-no-auth", generate + ["--no-auth"])
+        report["generated_no_auth"] = sources()
+        verify_paths("no_auth", report["generated_no_auth"])
+        exercise("-no-auth", no_auth=True)
         command("no-auth-production", ["mix", "run", "--no-start", "-e", """
           Mix.env(:prod)
           Code.compiler_options(ignore_module_conflict: true)
-          Code.compile_file(hd(System.argv()))
+          Code.compile_file("lib/support_saas/agents/chat.ex")
           blocked = try do
             SupportSaaS.Agents.Chat.namespace(:local)
           rescue
@@ -110,7 +136,7 @@ def qualify(args, root):
           "Unauthenticated chat is disabled in production" = blocked
           Application.put_env(:support_saas, :allow_unauthenticated_chat, true)
           "local" = SupportSaaS.Agents.Chat.namespace(:local)
-        """, "--", local_source])
+        """])
         report["passed"] = True
     finally:
         if (data / "postmaster.pid").exists():

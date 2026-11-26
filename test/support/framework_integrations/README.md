@@ -12,10 +12,10 @@ python3 test/support/framework_integrations/run.py --profile gen-live \
 The runner prepares locked consumer dependencies in the `:support_saas` app
 with modules under `SupportSaaS`. It checks the generated paths against
 the host layout, exercises failed CLI commands and reruns generation to
-check idempotence. It compiles and exercises the generated
-`--model test` chat and its restored C7 state on private PostgreSQL.
-It also tests the compiled admission hook, remount after losing the first
-LiveView before acknowledgement and the production guard on the local-only
-variant.
+check idempotence. It regenerates a removed Show module in the existing host.
+It compiles and exercises both auth variants with `--model test` and private
+PostgreSQL. Both run the compiled admission hook, lost-ack remount, narration
+and accepted transcript replay. The local variant also checks the production
+guard.
 Inspect command logs, generated file hashes and cleanup in `report.json`.
 Dependency preparation needs package access. No model endpoint is involved.

@@ -843,6 +843,28 @@ emitter, conversation and request ID. Keep the form blocked while the outcome
 is unconfirmed. For a Jobs notice use its notification key to recover the same
 receipt. Port the lost-reply, expired-receipt and duplicate-job tests.
 
+#### Adopt the shared chat view
+
+New `mix exagent.gen.live Chat` output uses `ExAgent.Chat` and
+`ExAgent.Chat.Reader`. To regenerate an existing chat, move the
+`ChatLive.Show` source to a backup outside the application's compiled source
+directories. Run `mix exagent.gen.live Chat` with the same auth and scope
+options originally used. Preview with `--dry-run` if needed. The generator
+recreates the missing module and preserves the existing generated modules
+and routes. Reapply any application-specific changes to the new LiveView.
+Reuse the existing database schema and stored records.
+
+For a custom view, apply `Server.history_page/2` with
+`projection: :chat, include_draft: true`. `Chat.apply_page/2` emits the row
+update. Use `Chat.reduce/2` for live or retained batches and resume at
+`chat.cursor`. `Chat.draft/1` reads provisional answer text and
+`Chat.draft(chat, :commentary)` reads provisional narration.
+Use approved history pages for final display. Both channels stay hidden
+while the owner protects output. The draft page now includes
+`:active_run_id`, `:commentary` and `:checkpoint_pending?`. Server text and
+narration deltas include the boolean `payload.output_guarded?`.
+[LiveView and HTTP integrations](recipes/framework-integrations.md#liveview-events-and-reconnect)
+
 ### Bind queued chat resumes to their approval
 
 Call `Server.resume(server, reference, opts)` with the version 1

@@ -6,7 +6,7 @@ defmodule ExAgent.ServerDemandTest do
 
   test "one notice survives 4,096 deltas and the terminal in a stalled reader's mailbox" do
     parent = self()
-    text = String.duplicate("piece ", 4_096)
+    text = String.duplicate("piece ", 4_095)
 
     wait = fn ->
       send(parent, {:draft_ready, self()})
@@ -22,7 +22,8 @@ defmodule ExAgent.ServerDemandTest do
 
     script =
       Test.stream(
-        List.duplicate({:text_delta, "piece "}, 4_096) ++ [await: wait],
+        [commentary_delta: "Looking it up"] ++
+          List.duplicate({:text_delta, "piece "}, 4_095) ++ [await: wait],
         {:finish, response}
       )
 
@@ -35,8 +36,18 @@ defmodule ExAgent.ServerDemandTest do
     assert_receive {:draft_ready, worker}, 10_000
     assert [{:exagent_events_ready, ^server, notice}] = notices(server)
 
-    assert {:ok, %{draft: ^text, status: :running, event_cursor: active, items: []}} =
+    assert {:ok,
+            %{
+              draft: ^text,
+              commentary: "Looking it up",
+              active_run_id: id,
+              status: :running,
+              event_cursor: active,
+              items: []
+            }} =
              Server.history_page(server, projection: :chat, include_draft: true)
+
+    assert is_binary(id)
 
     assert {:error, {:cursor_expired, ^active}} = Server.events_since(server, start)
 
@@ -48,7 +59,15 @@ defmodule ExAgent.ServerDemandTest do
     assert {:error, {:cursor_expired, terminal}} =
              Server.events_since(server, start, notice: notice)
 
-    assert {:ok, %{status: :idle, draft: nil, items: ["Stream", ^text], event_cursor: ^terminal}} =
+    assert {:ok,
+            %{
+              status: :idle,
+              draft: nil,
+              commentary: nil,
+              active_run_id: nil,
+              items: ["Stream", ^text],
+              event_cursor: ^terminal
+            }} =
              Server.history_page(server, projection: :chat, include_draft: true)
 
     assert {:ok, %{items: retained, cursor: ^terminal}} = Server.events_since(server, nil)
@@ -276,7 +295,12 @@ defmodule ExAgent.ServerDemandTest do
     response =
       Message.new_response([%Part.Text{content: "hidden candidate"}], finish_reason: :stop)
 
-    script = Test.stream([text_delta: "hidden candidate"], {:finish, response})
+    script =
+      Test.stream(
+        [commentary_delta: "hidden narration", text_delta: "hidden candidate"],
+        {:finish, response}
+      )
+
     agent = ExAgent.new(model: %Test{script: [script]}, output_validators: [validator])
     server = start_supervised!({Server, agent: agent, event_buffer: [max_events: 1]})
     assert :ok = Server.attach(server, self(), delivery: :demand)
@@ -286,7 +310,8 @@ defmodule ExAgent.ServerDemandTest do
     assert_receive {:exagent_events_ready, ^server, notice}
     assert {:error, {:cursor_expired, head}} = Server.events_since(server, start, notice: notice)
 
-    assert {:ok, %{draft: nil, items: [], output_guarded?: true, event_cursor: ^head}} =
+    assert {:ok,
+            %{draft: nil, commentary: nil, items: [], output_guarded?: true, event_cursor: ^head}} =
              Server.history_page(server, projection: :chat, include_draft: true)
 
     assert :ok = Server.ack_events(server, notice, head)

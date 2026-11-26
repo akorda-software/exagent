@@ -179,22 +179,29 @@ defmodule ExAgent.Server.HistoryPage do
   end
 
   defp include_draft(page, state) do
-    draft =
+    {draft, commentary} =
       case state do
         %{
           output_guarded?: false,
           status: :running,
           event_buffer: buffer,
-          current: %{draft: draft}
+          current: %{draft: draft, commentary: commentary}
         }
         when not is_nil(buffer) ->
-          Draft.read(draft)
+          {Draft.read(draft), Draft.read(commentary)}
 
         _ ->
-          nil
+          {nil, nil}
       end
 
-    Map.merge(page, %{draft: draft, draft_limit: Draft.max_bytes()})
+    Map.merge(page, %{
+      active_run_id: if(state.status == :running, do: state.current[:run_id]),
+      checkpoint_pending?:
+        not is_nil(state.checkpoint_error) or not is_nil(state.continuation_checkpoint),
+      draft: draft,
+      commentary: commentary,
+      draft_limit: Draft.max_bytes()
+    })
   end
 
   defp collect(_, pos, limit, _, _, acc) when pos == 0 or limit == 0, do: {acc, pos}

@@ -320,6 +320,9 @@ defmodule ExAgent.Event do
   of the run it starts. For job activity this is a map with type
   `"job_notice"`, job ID, terminal status and tool name. A value that cannot be projected to JSON becomes
   `%{serialization_error: true}`.
+  Server `:text_delta` and `:commentary_delta` events also carry a boolean
+  `payload.output_guarded?` sampled at publication. A browser-facing replay
+  uses this flag to keep earlier guarded drafts private after a policy change.
   """
   @spec payload(atom(), map()) :: map()
   def payload(:run_started, %{prompt: %ExAgent.Message.Part.JobNotice{} = notice} = data) do

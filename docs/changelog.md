@@ -1418,6 +1418,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   [Testing guide](guides/testing.md#turn-a-production-failure-into-a-ci-case)
   · [Migration](guides/migration.md#turn-a-production-incident-into-a-regression)
 
+- `ExAgent.Chat` reduces scoped Server pages and events into a chat view.
+  Generated LiveViews share its replay, approval and turn projection.
+  Unguarded answer and narration have independent bounded drafts. Server
+  deltas declare their display policy at publication. The optional
+  `ExAgent.Chat.SSE` Plug serves bounded replay, keyed admission and per-run
+  cancellation. `ExAgent.Chat.AISDK` encodes Vercel AI SDK 7 UI streams.
+  [Migration](guides/migration.md#adopt-the-shared-chat-view)
+
 - `Server.resume(server, reference, opts)` requires a version 1 reference to
   the ready record, run and revision. Generated chats enqueue that reference
   in the approval transaction. Stale and conversation-only jobs are cancelled.

@@ -1,0 +1,418 @@
+defmodule ExAgent.Chat do
+  @moduledoc stability: :candidate
+  @moduledoc """
+  Pure view state for one authorized `ExAgent.Server` conversation.
+
+  **Stability — Candidate.**
+
+  Start with `new/2` and apply a `Server.history_page/2` with
+  `projection: :chat, include_draft: true`. Reduce ordered replay batches from
+  the page's cursor. On an expired cursor or a root terminal, apply a fresh
+  page to refresh the accepted transcript and the active draft. Read turns and
+  pending reviews from the same owner and pass them to `put_controls/4`.
+
+  For example, after resolving an authorized owner:
+
+      chat = ExAgent.Chat.new(namespace, conversation_id)
+      {:ok, page} = ExAgent.Server.history_page(owner, projection: :chat, include_draft: true)
+      {chat, {:reset, rows}} = ExAgent.Chat.apply_page(chat, page)
+      {:ok, batch} = ExAgent.Server.events_since(owner, chat.cursor)
+      chat = ExAgent.Chat.reduce(chat, batch)
+      answer = ExAgent.Chat.draft(chat)
+
+  Row updates can be applied directly to a UI stream. They carry stable history
+  offsets within the current revision. The reducer retains only the cursors,
+  active drafts and controls. The caller owns authorization, subscriptions and
+  any acknowledgement of a batch.
+  """
+
+  alias ExAgent.{Event, Options, RuntimeIdentity, Server}
+  alias ExAgent.Continuation.ApprovalRequest
+  alias ExAgent.Server.Draft
+
+  @terminal_events [:run_finished, :run_paused, :run_failed, :server_request_cancelled]
+  @turn_events [:server_request_queued, :run_started]
+  @review_events [:approval_requested, :approval_decided, :deferred_result_supplied]
+
+  @enforce_keys [:namespace, :agent_id]
+  defstruct [
+    :namespace,
+    :agent_id,
+    :emitter_id,
+    :cursor,
+    :head,
+    :before,
+    :active_run_id,
+    :blocked,
+    :cancellation,
+    status: :unavailable,
+    guarded?: true,
+    turns: [],
+    approvals: [],
+    answer_draft: %Draft{},
+    commentary_draft: %Draft{}
+  ]
+
+  @type row :: %{id: non_neg_integer(), kind: :message | :activity, text: String.t()}
+  @type row_update :: {:reset | :append | :prepend, [row()]}
+  @type blockage :: :lease | :checkpoint | :recovery | nil
+  @type cancellation :: :cancelled_before_start | :cancelled | :uncertain | :unconfirmed
+  @type t :: %__MODULE__{
+          namespace: String.t() | nil,
+          agent_id: String.t(),
+          emitter_id: String.t() | nil,
+          cursor: Event.cursor() | nil,
+          head: {reference(), non_neg_integer()} | nil,
+          before: {reference(), non_neg_integer()} | nil,
+          active_run_id: String.t() | nil,
+          blocked: blockage(),
+          cancellation: %{run_id: String.t(), status: cancellation()} | nil,
+          status:
+            :idle | :running | :paused | :blocked | :reset_required | :superseded | :unavailable,
+          guarded?: boolean(),
+          turns: [Server.turn()],
+          approvals: [ApprovalRequest.t()],
+          answer_draft: struct() | :omitted,
+          commentary_draft: struct() | :omitted
+        }
+
+  @doc "Initialize an empty view for the Server's trusted namespace and agent ID."
+  @spec new(String.t() | nil, String.t()) :: t()
+  def new(namespace, agent_id) do
+    case RuntimeIdentity.validate(namespace, agent_id) do
+      :ok ->
+        %__MODULE__{namespace: namespace, agent_id: agent_id}
+
+      {:error, :invalid_namespace} ->
+        Options.invalid!("Chat.new", :namespace, "nil or a nonempty UTF-8 string")
+
+      {:error, _} ->
+        Options.invalid!("Chat.new", :agent_id, "a UTF-8 Server identity")
+    end
+  end
+
+  @doc """
+  Apply an authorized chat history page. Latest pages return a reset or append.
+  Older pages return a prepend in chronological order and leave the active
+  view and event cursor at the latest position.
+  """
+  @spec apply_page(t(), map(), :latest | :older) :: {t(), row_update()}
+  def apply_page(chat, page, mode \\ :latest)
+
+  def apply_page(%__MODULE__{head: {revision, _}} = chat, %{revision: revision} = page, :older),
+    do: {%{chat | before: page.before}, {:prepend, rows(page)}}
+
+  def apply_page(%__MODULE__{} = chat, page, :latest) do
+    {before, update} =
+      case chat.head do
+        {revision, count} when revision == page.revision and page.start <= count ->
+          {chat.before, {:append, Enum.filter(rows(page), &(&1.id >= count))}}
+
+        _ ->
+          {page.before, {:reset, rows(page)}}
+      end
+
+    chat = %{
+      chat
+      | emitter_id: page.emitter_id,
+        cursor: page.event_cursor,
+        head: page.head,
+        before: before,
+        active_run_id: page.active_run_id,
+        guarded?: page.output_guarded?,
+        status: page.status,
+        blocked: blockage(chat, page),
+        cancellation: if(chat.emitter_id == page.emitter_id, do: chat.cancellation),
+        answer_draft: restore_draft(page, :draft),
+        commentary_draft: restore_draft(page, :commentary)
+    }
+
+    {chat, update}
+  end
+
+  @doc "Update turns, authorized approval requests and the current blockage from owner reads."
+  @spec put_controls(t(), [Server.turn()], [term()], blockage()) :: t()
+  def put_controls(%__MODULE__{} = chat, turns, pending, blocked) do
+    %{chat | turns: turns, blocked: blocked, approvals: approvals(chat, pending)}
+  end
+
+  @doc """
+  Reduce an ordered Server replay batch. Covered events, child runs and events
+  from other emitters or scopes cannot change the view. A batch cursor from
+  another emitter requires a fresh page.
+  """
+  @spec reduce(t(), %{items: [Event.t()], cursor: Event.cursor()}) :: t()
+  def reduce(%__MODULE__{emitter_id: emitter} = chat, %{items: events, cursor: cursor}) do
+    with {:ok, ^emitter, last} <- Event.parse_cursor(chat.cursor),
+         {:ok, ^emitter, head} when head >= last <- Event.parse_cursor(cursor) do
+      {chat, _} = Enum.reduce(events, {chat, last}, &reduce_event(&1, &2, head))
+      %{chat | cursor: cursor}
+    else
+      _ -> chat
+    end
+  end
+
+  @doc "Read a provisional channel as text, or `:omitted` on overflow."
+  @spec draft(t(), :answer | :commentary) :: String.t() | :omitted
+  def draft(chat, channel \\ :answer)
+  def draft(%__MODULE__{answer_draft: draft}, :answer), do: Draft.read(draft)
+  def draft(%__MODULE__{commentary_draft: draft}, :commentary), do: Draft.read(draft)
+
+  @doc "Reflect a Server admission refusal that requires checkpoint confirmation or recovery."
+  @spec admission_refused(t(), :checkpoint_pending | :continuation_pending) :: t()
+  def admission_refused(%__MODULE__{} = chat, :checkpoint_pending),
+    do: %{chat | blocked: :checkpoint}
+
+  def admission_refused(%__MODULE__{} = chat, :continuation_pending),
+    do: %{chat | blocked: chat.blocked || :recovery}
+
+  @doc false
+  def source(%__MODULE__{} = chat) do
+    %__MODULE__{
+      namespace: chat.namespace,
+      agent_id: chat.agent_id,
+      emitter_id: chat.emitter_id,
+      cursor: chat.cursor,
+      guarded?: chat.guarded?
+    }
+  end
+
+  @doc false
+  def approvals(chat, pending) do
+    Enum.filter(pending, fn
+      %ApprovalRequest{id: id, namespace: namespace} ->
+        id == chat.agent_id and namespace == chat.namespace
+
+      _ ->
+        false
+    end)
+  end
+
+  @doc false
+  def refresh(%__MODULE__{emitter_id: nil}, _events), do: :history
+
+  def refresh(chat, events) do
+    {:ok, _, last} = Event.parse_cursor(chat.cursor)
+
+    Enum.reduce_while(events, nil, fn event, refresh ->
+      cond do
+        not (root_event?(chat, event) and event.seq > last) -> {:cont, refresh}
+        event.type in @terminal_events -> {:halt, :history}
+        event.type in @review_events -> {:cont, :reviews}
+        event.type in @turn_events -> {:cont, refresh || :turns}
+        true -> {:cont, refresh}
+      end
+    end)
+  end
+
+  @doc false
+  def root_event?(
+        %__MODULE__{emitter_id: emitter, namespace: namespace, agent_id: agent},
+        %Event{
+          emitter_id: emitter,
+          namespace: namespace,
+          agent_id: agent,
+          run_id: run,
+          root_run_id: run,
+          parent_run_id: nil
+        }
+      )
+      when is_binary(emitter) and is_binary(run),
+      do: true
+
+  def root_event?(_chat, _event), do: false
+
+  @doc false
+  def delta(%__MODULE__{guarded?: false}, %Event{
+        type: type,
+        payload: %{text: text, output_guarded?: false}
+      })
+      when type in [:text_delta, :commentary_delta] and is_binary(text),
+      do: if(type == :text_delta, do: {:answer, text}, else: {:commentary, text})
+
+  def delta(_chat, _event), do: nil
+
+  @doc false
+  def cancellation_confirmation(%{
+        status: status,
+        persistence: %{mode: mode, status: :confirmed, revision: revision}
+      })
+      when status in [:cancelled_before_start, :cancelled, :uncertain] and is_integer(revision) and
+             ((mode == :atomic and revision > 0) or
+                (mode in [:disabled, :snapshot] and revision >= 0 and status != :uncertain)),
+      do: status
+
+  def cancellation_confirmation(_payload), do: nil
+
+  @doc false
+  def admission_evidence(chat, request_id, events) do
+    latest(chat, events, fn
+      %Event{request_id: ^request_id, type: :server_request_cancelled, payload: payload} ->
+        cancellation_confirmation(payload)
+
+      %Event{request_id: ^request_id, type: type} when type in @terminal_events ->
+        :admitted
+
+      _ ->
+        nil
+    end)
+  end
+
+  @doc false
+  def cancellation_evidence(chat, run_id, events) do
+    latest(chat, events, fn
+      %Event{run_id: ^run_id, type: :server_request_cancelled, payload: payload} ->
+        cancellation_confirmation(payload)
+
+      _ ->
+        nil
+    end)
+  end
+
+  defp latest(chat, events, evidence) do
+    events
+    |> Enum.reverse()
+    |> Enum.find_value(fn event -> if root_event?(chat, event), do: evidence.(event) end)
+  end
+
+  defp reduce_event(%Event{seq: seq} = event, {chat, last} = acc, head)
+       when seq > last and seq <= head,
+       do: if(root_event?(chat, event), do: {reduce_root(chat, event), seq}, else: acc)
+
+  defp reduce_event(_event, acc, _head), do: acc
+
+  defp reduce_root(chat, %Event{type: :server_request_queued} = event) do
+    at = if event.payload[:position] == :front, do: :queue_front, else: :last
+    put_turn(chat, event, :queued, at)
+  end
+
+  defp reduce_root(chat, %Event{type: :run_started} = event) do
+    chat
+    |> clear_drafts()
+    |> Map.merge(%{active_run_id: event.run_id, status: :running, blocked: nil})
+    |> put_turn(event, :running, :first)
+  end
+
+  defp reduce_root(chat, %Event{type: :approval_decided, payload: %{approval_id: id}}) do
+    %{chat | approvals: Enum.reject(chat.approvals, &(&1.approval_id == id))}
+  end
+
+  defp reduce_root(chat, %Event{type: :server_request_cancelled} = event) do
+    cancellation = cancellation_confirmation(event.payload) || :unconfirmed
+    chat = %{chat | cancellation: %{run_id: event.run_id, status: cancellation}}
+
+    case cancellation do
+      :uncertain ->
+        chat
+        |> finish_turn(event, :blocked)
+        |> put_turn(event, :blocked, :first)
+        |> admission_refused(:continuation_pending)
+
+      :unconfirmed ->
+        update_turn(chat, event.run_id, :cancellation_unconfirmed)
+
+      :cancelled_before_start ->
+        drop_turn(chat, event.run_id)
+
+      :cancelled ->
+        finish_turn(chat, event, :idle)
+    end
+  end
+
+  defp reduce_root(chat, %Event{type: :run_paused} = event),
+    do: chat |> finish_turn(event, :paused) |> put_turn(event, :paused, :first)
+
+  defp reduce_root(chat, %Event{type: type} = event) when type in [:run_finished, :run_failed],
+    do: finish_turn(chat, event, :idle)
+
+  defp reduce_root(%{active_run_id: id} = chat, %Event{run_id: id} = event) do
+    case delta(chat, event) do
+      {:answer, text} -> %{chat | answer_draft: Draft.append(chat.answer_draft, text)}
+      {:commentary, text} -> %{chat | commentary_draft: Draft.append(chat.commentary_draft, text)}
+      nil -> chat
+    end
+  end
+
+  defp reduce_root(chat, _event), do: chat
+
+  defp finish_turn(chat, event, status) do
+    active? =
+      event.run_id == chat.active_run_id or
+        Enum.any?(chat.turns, &(&1.run_id == event.run_id and &1.status in [:paused, :blocked]))
+
+    chat = drop_turn(chat, event.run_id)
+    chat = %{chat | approvals: Enum.reject(chat.approvals, &(&1.run_id == event.run_id))}
+
+    if active? do
+      chat |> clear_drafts() |> Map.merge(%{active_run_id: nil, status: status, blocked: nil})
+    else
+      chat
+    end
+  end
+
+  defp put_turn(chat, event, status, at) do
+    previous = Enum.find(chat.turns, &(&1.run_id == event.run_id))
+    key = if previous, do: previous.admission_key
+
+    turn = %{
+      run_id: event.run_id,
+      request_id: event.request_id,
+      status: status,
+      admission_key: key
+    }
+
+    %{turns: turns} = chat = drop_turn(chat, event.run_id)
+    %{chat | turns: insert_turn(turns, turn, at, chat.active_run_id)}
+  end
+
+  defp insert_turn([first | rest], turn, :queue_front, active)
+       when first.run_id == active or first.status in [:running, :paused, :blocked],
+       do: [first, turn | rest]
+
+  defp insert_turn(turns, turn, :last, _active), do: turns ++ [turn]
+  defp insert_turn(turns, turn, _at, _active), do: [turn | turns]
+
+  defp update_turn(chat, id, status) do
+    turns =
+      Enum.map(chat.turns, fn turn ->
+        if turn.run_id == id, do: %{turn | status: status}, else: turn
+      end)
+
+    %{chat | turns: turns}
+  end
+
+  defp drop_turn(chat, id), do: %{chat | turns: Enum.reject(chat.turns, &(&1.run_id == id))}
+
+  defp clear_drafts(chat), do: %{chat | answer_draft: %Draft{}, commentary_draft: %Draft{}}
+
+  defp restore_draft(%{status: :running, output_guarded?: false} = page, key) do
+    case Map.fetch!(page, key) do
+      :omitted -> :omitted
+      text when is_binary(text) -> Draft.append(%Draft{}, text)
+      nil -> %Draft{}
+    end
+  end
+
+  defp restore_draft(_page, _key), do: %Draft{}
+
+  defp blockage(_chat, %{checkpoint_pending?: true}), do: :checkpoint
+  defp blockage(%{blocked: :lease}, %{status: :blocked}), do: :lease
+  defp blockage(_chat, %{status: :blocked}), do: :recovery
+  defp blockage(_chat, _page), do: nil
+
+  defp rows(page) do
+    for {item, id} <- Enum.with_index(page.items, page.start), not is_nil(item) do
+      case item do
+        {:job_notice, notice} ->
+          text = "Background job #{notice.tool_name} (#{notice.job_id}) #{notice.status}"
+          %{id: id, kind: :activity, text: text}
+
+        :omitted ->
+          %{id: id, kind: :message, text: "Message exceeds the display limit"}
+
+        text when is_binary(text) ->
+          %{id: id, kind: :message, text: text}
+      end
+    end
+  end
+end

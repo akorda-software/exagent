@@ -599,12 +599,13 @@ defmodule ExAgent.Server do
   row and expire old cursors.
   The `:chat` projection also returns `{:job_notice, %ExAgent.Message.Part.JobNotice{}}`
   for host activity. The page reports the owner, event cursor and status at the same instant.
-  With `include_draft: true`, it also returns `:draft` and `:draft_limit` for
-  rebuilding a streaming view at that cursor. The draft contains the active
-  root run's text deltas, including those evicted from the event buffer. It is
-  `nil` outside an active run, with guarded output or with replay disabled. The
-  separate byte limit is 1 MiB. The value becomes `:omitted` if the draft exceeds
-  that limit.
+  With `include_draft: true`, it also returns `:active_run_id`, `:draft`,
+  `:commentary` and `:draft_limit` for rebuilding a streaming view at that cursor.
+  The drafts contain the active root run's answer and narration respectively,
+  including deltas evicted from the event buffer. Both are `nil` outside an active
+  run, with guarded output or with replay disabled. Each channel has a 1 MiB
+  byte limit and becomes `:omitted` on overflow. The page also reports
+  `:checkpoint_pending?` when a mutation must wait for a confirmed save.
   """
   @spec history_page(GenServer.server(), keyword()) ::
           {:ok, map()} | {:error, :unavailable | :cursor_expired}
@@ -2081,6 +2082,7 @@ defmodule ExAgent.Server do
           admission_key: turn_key(opts[:idempotency_key]),
           progress: partial,
           draft: %Draft{},
+          commentary: %Draft{},
           base_usage: base_usage,
           observation: operation,
           observability: config
@@ -3481,7 +3483,7 @@ defmodule ExAgent.Server do
         parent_run_id: lineage.parent_run_id,
         namespace: state.namespace,
         request_id: cur.request_id,
-        payload: payload,
+        payload: draft_policy(state, type, payload),
         metadata: if(type == :server_stopped, do: %{}, else: state.metadata)
       )
 
@@ -3496,18 +3498,24 @@ defmodule ExAgent.Server do
     |> notify_readers()
   end
 
+  defp draft_policy(state, type, payload) when type in [:text_delta, :commentary_delta],
+    do: Map.put(payload, :output_guarded?, state.output_guarded?)
+
+  defp draft_policy(_state, _type, payload), do: payload
+
   defp remember_draft(
          %{output_guarded?: false, event_buffer: buffer, current: %{run_id: id} = current} = state,
          %Event{
-           type: :text_delta,
+           type: type,
            run_id: id,
            root_run_id: id,
            parent_run_id: nil,
            payload: %{text: text}
          }
        )
-       when not is_nil(buffer) and is_binary(text) do
-    %{state | current: %{current | draft: Draft.append(current.draft, text)}}
+       when type in [:text_delta, :commentary_delta] and not is_nil(buffer) and is_binary(text) do
+    field = if type == :text_delta, do: :draft, else: :commentary
+    %{state | current: Map.update!(current, field, &Draft.append(&1, text))}
   end
 
   defp remember_draft(state, _event), do: state

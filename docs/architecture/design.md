@@ -1085,7 +1085,11 @@ conserva la receta `job_dispatch.ex`.
 El chat generado se adjunta al dueño con `delivery: :demand`. Lee
 `history_page/2` al montar, ante un hueco o un terminal, y al pedir filas
 anteriores. Historial, replay y borrador desacoplan las porciones binarias.
-El borrador solo incorpora deltas con ID de run igual al de raíz y sin padre. El
+LiveView usa `ExAgent.Chat` para reducir eventos y emitir operaciones de
+filas. `Chat.Reader` lee páginas y resuelve acuses. Respuesta y narración
+tienen cada una un borrador acotado de 1 MiB. Ambos exigen el ámbito,
+emisor y run raíz de la vista. La protección de salida se toma de la página
+y de la marca del delta publicada por el Server. El
 valor estructurado aceptado usa la proyección JSON de los terminales, con el
 límite de payload del run y de la caché del dueño. Si falla, la fila queda oculta.
 La revisión local cambia al reemplazar el prefijo, reiniciar, resetear o
@@ -1115,6 +1119,15 @@ la restauración del dueño. Runtime.pending lee la
 caducidad del registro que aporta cada item. Cada item lleva el ID de la
 conversación, el `call_ref` estable y un `operation_id` nuevo por lectura.
 `Continuation.pending/2` entrega el objetivo de decisión con su ID original.
+
+El Plug opcional `Chat.SSE` autoriza cada petición con un callback del host.
+El cursor HTTP identifica la posición del dueño. Un hueco reconstruye
+la vista con el historial aceptado. Los acuses de demanda siguen a una
+escritura completa de las páginas. El GET de streaming solo proyecta
+contenido de chat. El POST usa la clave de admisión serializada y el
+DELETE cancela por ID de turno. `Chat.AISDK` codifica un run raíz desde el
+inicio según UI Message Stream v1 de AI SDK 7. El host conecta el encoder
+a su transporte.
 
 El constructor de Conversations valida el nombre registrado local y la
 factoría `:server` en el llamante mediante `ArgumentError`.
@@ -2953,6 +2966,27 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - Las regresiones cubren privacidad, resultados de run y stream, una
   muestra Online y lectura C7. La sonda de guía reproduce la respuesta
   incorrecta y el arreglo de aplicación con el mismo cassette v4.
+
+### 2026-11-26 — Reductor de chat y streaming HTTP (ola 25, propuesta 5)
+
+- **Problema.** Cada host generado copiaba la lógica del cursor, del
+  historial y de los acuses. El remontaje solo recuperaba la respuesta
+  provisional. La receta SSE exigía escribir el transporte en cada host.
+- **Decisión.** `ExAgent.Chat` reduce páginas y eventos por ámbito y emisor.
+  `Chat.Reader` aplica las lecturas del dueño. Server conserva respuesta
+  y narración por separado. Cada delta lleva su política de salida. La vista
+  guarda el cursor y entrega operaciones de filas. El Plug SSE opcional
+  usa demanda y el encoder AI SDK v7 emite UI Message Stream v1.
+- **Alternativas.** Mantener la proyección copiada obliga a regenerar para
+  cada corrección. Consumir eventos crudos abre contenido de tools y de
+  candidatos protegidos. La recuperación usa páginas y acuses existentes.
+- **Impacto y migración.** Regenerar `ChatLive.Show` desde el mismo host y
+  portar sus personalizaciones. Las páginas y deltas ganan campos
+  aditivos. El formato persistido de la conversación sigue vigente.
+  [Migración](../guides/migration.md#adopt-the-shared-chat-view)
+- **Evidencia.** Particiones de replay, proyección de privados, desconexión
+  y cancelación con recibos en las pruebas de chat. Consumidores generados
+  con y sin auth en `gen-live` con PostgreSQL privado y TestModel.
 
 ### 2026-11-26 — Referencia de decisión para reanudaciones del Server (ola 24, punto 1)
 

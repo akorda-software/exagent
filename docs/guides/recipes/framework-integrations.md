@@ -88,6 +88,8 @@ root terminal, including `:server_request_cancelled`, the view refreshes from
 history and shows the current draft and progress. The **Load earlier
 messages** button prepends older rows. A replacement reloads the latest window
 even if the message count stays the same. A Server restart remounts the view.
+`ExAgent.Chat` supplies the view and row updates. `Chat.Reader` handles
+history reads, replay and receipt correlation for LiveView and custom UIs.
 
 The chat reads `Server.turns/2` on connected mount and refreshes it when a
 root turn queues, starts, pauses or ends. Each row shows its status and a
@@ -117,11 +119,11 @@ On a local 2,002-message idle conversation, eight concurrent readers made
 to 55/79 µs. These are process reads on one host, excluding browser rendering
 and transport. Reproduce with `mix run test/support/history_remount_probe.exs`.
 
-When `page.output_guarded?` is false, the chat displays provisional text from
-the root run. It requires a matching run and root ID and an absent parent ID.
-`include_draft: true` provides the current draft at the history page's cursor.
-This recovers deltas that fell out of the event buffer before the reader
-resumed. The 1 MiB draft limit applies during live delivery and recovery.
+When `page.output_guarded?` is false, the chat displays provisional answer
+and narration from the root run in separate regions. It matches scope, emitter
+and root lineage. `include_draft: true` provides both channels at the history
+page's cursor, including deltas evicted from the event buffer. Each channel has
+its own 1 MiB limit during live delivery and recovery.
 Structured output, an output guardrail or any output validator sets the flag
 for the whole root run. Both readers see progress during validation
 and retries, then see the accepted value on success. A remount restores
@@ -160,8 +162,8 @@ cancellation. A missing acknowledgement leaves Send disabled.
 On completion, a replay gap or remount, read `Server.history_page/2` with
 `projection: :chat` and refresh pending approvals.
 Render `{:job_notice, notice}` as host activity with the job ID, status and name.
-Tool results, reasoning, provider metadata and raw messages
-stay out of the transcript DOM. The authorized review card separately shows
+Tool results, reasoning, provider metadata, narration and raw messages
+stay out of the transcript. The authorized review card separately shows
 the proposed tool arguments.
 
 With a stopped local reader, 4,096 synthetic deltas and an eight-event buffer,
@@ -171,57 +173,60 @@ before completion and the retained terminal and transcript afterwards.
 
 ## Serve a conversation over HTTP and SSE
 
-Authorize the conversation and derive its tenant namespace from the authenticated
-identity on every request. Mint the idempotency key on the host before the
-client submits a turn. Send it as a string in the response, and have the
-client retain it for POST retries and receipt reads.
+Add `{:plug, "~> 1.18"}` to a Plug application and forward from an authenticated
+route. The host's callback resolves the authorized conversation to a concrete
+owner PID on every request. Derive the namespace from the authenticated
+identity. Keep the host's CSRF protection on cookie-authenticated mutations.
+
+```elixir
+forward "/api/chat",
+  to: ExAgent.Chat.SSE,
+  init_opts: [authorize: &MyApp.ChatEndpoint.authorized_owner/1]
+```
+
+Mint an admission key on the host before the first submission and return its
+encoded string to the client.
 
 ```elixir
 key = ExAgent.Server.new_admission_key()
 client_key = ExAgent.Server.encode_admission_key(key)
-
-with {:ok, key} <- ExAgent.Server.decode_admission_key(client_key) do
-  ExAgent.Server.send_message(owner, prompt, idempotency_key: key)
-end
 ```
 
-Reuse the decoded tuple with `Server.receipt/3` if the admission reply is
-lost. The key grants no access and keeps its original expiry. Use the same
-prompt and options when retrying the submission. C7 retains receipts across
-owner replacement.
+| Request | Behavior |
+| --- | --- |
+| GET | Opens SSE. Pass the last applied cursor as `Last-Event-ID` when reconnecting. |
+| POST with `Idempotency-Key` | Admits `{"prompt":"…"}`. Retain the header and reuse the same prompt on retry. |
+| GET with `Idempotency-Key` | Reads the receipt, including a confirmed cancellation before start. |
+| DELETE with `run_id` in the query string | Requests cancellation of that turn. Watch for the matching `:server_request_cancelled` event or receipt. |
 
-Resolve the concrete owner PID with `Conversations.ensure/3`, monitor it
-with `Process.monitor/1`, then call
-`Server.attach(owner, self(), delivery: :demand)`. A reader on a different
-connected node can attach to the same owner. On a new connection, send the
-bounded chat history page and start at its `:event_cursor`. On reconnect
-use the HTTP `Last-Event-ID` header value as the starting cursor, after
-checking that it has the `emitter_id:seq` form. Reject a malformed cursor or
-start again from the history page.
+The host authorizes each request independently of the key. C7 retains receipts across an owner
+change until the key expires. A `delivery_unconfirmed` response carries the
+request ID. A cancellation response of `acknowledged` confirms receipt of the
+control call. A matching event can still report an uncertain effect.
 
-On `{:exagent_events_ready, ^owner, notice}`, call
-`Server.events_since(owner, cursor, notice: notice)`. Project only the
-payload fields the client is allowed to see. Write each event with its
-cursor as the SSE `id:`, the event type as `event:`, and a JSON value as
-`data:`. For instance, a status feed can use the content-free projection:
+Apply a `snapshot` event as a replacement for the bounded transcript,
+current drafts, turns and approval summaries. The other events carry
+root deltas or status. A `cursor` event advances the position alone. The
+Plug acknowledges after writing the batch and recovers a snapshot on a
+gap. When the owner changes, reconnect through the same authorization
+callback. A stream disconnect leaves the turn running. The host controls
+admission, cancellation and review permissions through the route.
 
-```elixir
-def sse_frame(%ExAgent.Event{} = event) do
-  cursor = ExAgent.Event.cursor(event)
-  data = event |> ExAgent.Event.strip_content() |> Jason.encode!()
-  ["id: ", cursor, "\nevent: ", Atom.to_string(event.type), "\ndata: ", data, "\n\n"]
-end
-```
+### Encode a Vercel AI SDK stream
 
-After writing the full batch successfully, acknowledge its returned cursor
-with `Server.ack_events(owner, notice, cursor)`. If an acknowledgement times
-out, retry it without sending the batch again. When the cursor expires or
-the emitter changes, send a fresh history page and apply its cursor before
-acknowledging. A monitored `:DOWN` or node disconnection ends the stream
-or triggers a fresh owner lookup and attachment. A dead owner cannot send a
-final notice. Detach and demonitor when closing a live connection. The
-cursor identifies a position in an owner's retained buffer. History and
-receipts remain the recovery source across owner changes.
+`ExAgent.Chat.AISDK` implements AI SDK 7's UI Message Stream Protocol v1.
+For a single-turn UI response, take the authorized chat page before sending
+the turn, retain its cursor and use the returned `run_id`. Set the response
+headers with `Chat.AISDK.headers/0` and write the iodata from each
+`Chat.AISDK.push/2` in cursor order. End after `Chat.AISDK.finished?/1`.
+Narration arrives through transient `data-exagent-commentary` parts.
+`data-exagent-status` carries reviews, pause and cancellation status.
+A confirmed success delivers the accepted answer, including a structured
+value as JSON text. The host's transport can use the Plug for admission,
+receipts and cancellation. Start a fresh SDK stream at the beginning of
+the selected turn. The conversation stream's `Last-Event-ID` is used
+with the native SSE feed.
+[AI SDK 7 stream protocol](https://ai-sdk.dev/docs/ai-sdk-ui/stream-protocol)
 
 ## Queue delivery
 

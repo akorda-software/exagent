@@ -30,6 +30,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   tienen la misma cota. Pasaron 82 casos con PostgreSQL privado, incluidas
   cancelaciones vivas en ETS, PostgreSQL inline y segmentado.
   [Migración](../guides/migration.md#handle-durable-workflow-tool-batches-and-cancellation)
+- **Reductor de chat y transportes de UI (ola 25, propuesta 5).**
+  Las API candidatas `ExAgent.Chat` y `Chat.Reader` sustentan el chat generado. Respuesta y
+  narración se recuperan con el cursor del dueño y el mismo guard de
+  salida. SSE reproduce páginas retenidas y vincula admisión y cancelación
+  con los recibos del Server. AI SDK 7 tiene un encoder de UI Message
+  Stream v1. Pruebas por particiones, Plug local y gen-live con y sin auth
+  sobre PostgreSQL privado. [Migración](../guides/migration.md#adopt-the-shared-chat-view)
+
 - **Suite de contrato para Stores propios (ola 24, punto 8).**
   `ExAgent.Store.ContractCase` verifica snapshots, namespaces, borrado,
   colisiones CAS y cabeceras con cursor según el descriptor.
