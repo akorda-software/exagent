@@ -259,6 +259,9 @@ error.
 
 Agent, Flow, Composition and durable Jobs renew while the current owner holds
 the claim. Renewals stop at the earlier of `:deadline_at` and `:expires_at`.
+The first heartbeat is scheduled up to an eighth of the window before the
+midpoint, based on the claim identity. After the first confirmed renewal,
+the writer schedules each heartbeat at the midpoint of the new window.
 Choose a window that covers Store latency and runtime scheduling delays.
 The generated Phoenix chat uses 30,000 ms. A model request can run longer
 while the writer keeps renewing. Use `:deadline_at` or the run's `:deadline`
@@ -278,6 +281,14 @@ For an interrupted Server turn, an operator can use `Server.abort/2` after
 the stored horizon. A tool or other unconfirmed effect can still need
 reconciliation before the queue can advance.
 [Cancel and checkpoint](runtime-and-events.md#cancel-and-checkpoint)
+
+PostgreSQL writes a compact lease row under the journal lock. In a local
+PostgreSQL 17.4 probe, each of 500 active writers persisted 196 B of JSON
+in one lease row per heartbeat. The journal, fragments and receipts
+retained their bytes. With a pool of 32, the first burst took about 91 ms
+at p95 and wrote 366–503 kB of WAL. The warm burst took 41–52 ms at p95
+and wrote 120–178 kB.
+[Renewal latency and WAL](observability.md#continuation-lease-renewals)
 
 If a limit, deadline or provider quota refuses the first request of a claimed
 agent, inspect `RunError.reason` and `error.partial.continuation`. The record

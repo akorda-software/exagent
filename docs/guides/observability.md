@@ -269,6 +269,35 @@ to change the default three conversation waves. With no scenario names the
 probe runs all five. Jobs and ResultStore age disposable rows to exercise
 cleanup. Jobs tombstones keep the retired ID fenced across clock rollback.
 
+### Continuation lease renewals
+
+The wave 25 probe held 500 C7 runs at a Test model on PostgreSQL 17.4 with
+fsync enabled, four BEAM schedulers, a 32-connection pool and a 20 s lease.
+It released 500 writers together for each burst. Latency includes pool
+checkout and excludes the wait imposed by the probe's barrier.
+
+| Layout and heartbeat | p95 before | p95 after | WAL before | WAL after |
+|---|---:|---:|---:|---:|
+| Inline, first | 82.5 ms | 91.2 ms | 370.6 kB | 366.0 kB |
+| Inline, warm | 64.6 ms | 52.3 ms | 120.2 kB | 120.0 kB |
+| Segmented, first | 85.9 ms | 90.9 ms | 507.1 kB | 503.3 kB |
+| Segmented, warm | 52.7 ms | 41.2 ms | 190.0 kB | 177.6 kB |
+
+Each burst wrote one 196 B JSON lease row per writer. WAL covers the
+whole burst. The earlier sequential fixture used short IDs and wrote
+132 B per row and 229–240 B of WAL per heartbeat. In the paired comparison,
+the first-heartbeat p95 rose. The warm path went from seven statements
+to four, excluding the transaction boundaries. Pool checkout still
+accounted for most of the measured latency in the warm bursts. The journal
+and its fragments retained their bytes. A separate pass injected a rollback
+into one warm renewal. Its retry confirmed 253–257 ms after rejection.
+
+The arrival probe grouped first renewals in 250 ms intervals by time since
+each writer entered the claim. The largest group fell from 498 to 59 in
+inline and from 500 to 65 in segmented storage. With a 20 s lease, the
+first renewals arrived about 7.5–10 s after entering the claim. Subsequent
+renewals use the midpoint of each newly granted window.
+
 ## LiveDashboard and Telemetry.Metrics reporters
 
 Add `{:telemetry_metrics, "~> 1.1"}` to the application dependencies when

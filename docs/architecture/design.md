@@ -1763,14 +1763,19 @@ o `:load` si falta en el mapa `:model_codec`. El diagnóstico usa solo los nombr
 *Lease del claim.* El writer solicita `lease_ms` en el claim y en cada
 latido. El Store suma la duración a su reloj bajo el CAS y acota el
 horizonte por `deadline_at` y `expires_at`. PostgreSQL lee
-`clock_timestamp()` tras bloquear la raíz. ETS lee la hora del nodo
-propietario dentro de su GenServer. La renovación compara `record_id`,
+`clock_timestamp()` tras bloquear la raíz. En el latido caliente, la
+lectura de la proyección, del reloj y del esquema usa una sentencia nueva.
+Así ve el horizonte que haya escrito el dueño del bloqueo anterior.
+La espera del bloqueo se acota antes con el reloj de PostgreSQL. ETS lee la
+hora del nodo propietario dentro de su GenServer. La renovación compara `record_id`,
 dueño, intento, fence y horizonte anterior. El acuse nuevo trae el horizonte
 UTC y los milisegundos de vigencia. El writer los proyecta desde el envío
 en su reloj monotónico, con un milisegundo de margen de redondeo. La
 espera de escritura o entrega consume esa vigencia. El tiempo activo y
-los plazos de ejecución se controlan aparte. El ámbito comprueba
-el último lease confirmado antes del despacho. Si vence, da
+los plazos de ejecución se controlan aparte. El writer distribuye el
+primer latido hasta un octavo de ventana antes del punto medio según el
+registro y el intento. Tras el primer acuse renueva a mitad de ventana.
+El ámbito comprueba el último lease confirmado antes del despacho. Si vence, da
 `:continuation_lease_expired`. Los rechazos sin commit se reintentan
 solo dentro del horizonte confirmado. Si se pierde el acuse del latido, da
 `:continuation_lease_unconfirmed` y cesan los latidos. Los dos usan
@@ -3012,6 +3017,24 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-26 — Latidos C7 con PostgreSQL bajo carga (ola 25, carga 4)
+
+- **Problema.** Una ráfaga de renovaciones sincronizadas ocupaba el pool
+  mientras cada latido caliente ejecutaba siete sentencias.
+- **Decisión.** Derivar los timeouts de una muestra del reloj de SQL.
+  Tras bloquear la raíz, leer juntos la proyección, el esquema y el
+  reloj en una sentencia nueva. Adelantar el primer latido por registro
+  e intento y conservar la cadencia posterior de media ventana.
+- **Alternativas.** Leer la proyección en la misma sentencia del bloqueo
+  puede omitir el horizonte confirmado durante la espera. Escalonar cada
+  latido por adelantado añadiría carga sostenida.
+- **Impacto y migración.** La temporización se deriva del claim. La
+  misma fila y el mismo protocolo CAS sirven para registros existentes.
+- **Evidencia.** La sonda de 500 escritores con ambos layouts mide las
+  ráfagas y toma la hora de llegada al Store. Las pruebas fuerzan
+  un lock en disputa y el vencimiento tras adquirirlo.
+  [Mediciones](../guides/observability.md#continuation-lease-renewals)
 
 ### 2026-11-26 — Niveles de estabilidad de la API (ola 25, punto 2)
 

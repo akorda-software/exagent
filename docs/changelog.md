@@ -1169,6 +1169,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Persistence and host operation
 
+- C7 staggers the first heartbeat by claim. PostgreSQL uses four
+  statements for a warm renewal, with a fresh projection and clock
+  sample after the root lock. [Measurements](guides/observability.md#continuation-lease-renewals)
+
 - **Custom Store checks and Jobs admission.** ContractCase rejects a broken
   atomic declaration and verifies divergent Session writes. Header adapters
   can filter physical keys with `Store.agent_key_in_namespace?/2`. Durable

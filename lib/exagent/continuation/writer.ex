@@ -28,6 +28,8 @@ defmodule ExAgent.Continuation.Writer do
   alias ExAgent.Observability.OpenTelemetry
   alias ExAgent.Server.{AcceptedRows, Snapshot}
 
+  @max_renewal_timer_ms 86_400_000
+
   # Documented agent configuration keys (see the durability guide).
   @agent_keys ~w(store id durability definition policy model_ref model_codec expires_at
                  lease_ms deadline_at active_time_limit_ms max_checkpoint_bytes
@@ -698,7 +700,7 @@ defmodule ExAgent.Continuation.Writer do
   @impl true
   def handle_info({:DOWN, ref, :process, _, _}, %{monitor: ref} = s), do: {:stop, :normal, s}
 
-  def handle_info(:renew_lease, s), do: {:noreply, renew_lease(s)}
+  def handle_info({:renew_lease, advance_ms}, s), do: {:noreply, renew_lease(s, advance_ms)}
 
   def handle_info({:DOWN, ref, :process, _, _}, %{step_ticket: %{monitor: ref}} = s),
     do: {:noreply, %{s | step_ticket: nil}}
@@ -3272,7 +3274,10 @@ defmodule ExAgent.Continuation.Writer do
         reply =
           with :ok <- bind_scope_lease(s.scope, lease), do: {:ok, s.record}
 
-        if match?({:ok, _}, reply) and Lease.check(lease) == :ok, do: schedule_renewal(s)
+        if match?({:ok, _}, reply) and Lease.check(lease) == :ok do
+          schedule_renewal(s, initial_renewal_advance(s))
+        end
+
         {reply, s}
 
       {:ok, _} ->
@@ -3310,24 +3315,34 @@ defmodule ExAgent.Continuation.Writer do
     with :ok <- Lease.check(lease), do: ExecutionScope.bind_continuation_lease(scope, lease)
   end
 
-  defp schedule_renewal(s) do
+  # Spread claims granted together without spending the retry margin or
+  # increasing the steady rate of renewals.
+  defp initial_renewal_advance(s) do
+    spread = min(div(s.config.lease_ms, 8), @max_renewal_timer_ms)
+    identity = {s.record["record_id"], s.record["execution"]["attempt_id"]}
+    if spread > 0, do: :erlang.phash2(identity, spread) + 1, else: 0
+  end
+
+  defp schedule_renewal(s, advance_ms) do
     execution = s.record["execution"]
     limit = Lease.limit(execution)
 
     if is_nil(limit) or execution["lease_until"] < limit do
-      Process.send_after(self(), :renew_lease, renewal_delay(s) |> max(1) |> min(86_400_000))
+      delay = renewal_delay(s, advance_ms) |> max(1) |> min(@max_renewal_timer_ms)
+      Process.send_after(self(), {:renew_lease, advance_ms}, delay)
     end
   end
 
-  defp renewal_delay(s) do
-    Lease.remaining(s.lease) - max(div(s.config.lease_ms, 2), 1)
+  defp renewal_delay(s, advance_ms) do
+    Lease.remaining(s.lease) - max(div(s.config.lease_ms, 2), 1) - advance_ms
   end
 
-  defp retry_renewal(s) do
+  defp retry_renewal(s, advance_ms) do
     remaining = Lease.remaining(s.lease)
     delay = s.config.lease_ms |> div(8) |> max(10) |> min(250)
 
-    if remaining > 1, do: Process.send_after(self(), :renew_lease, min(delay, remaining - 1))
+    if remaining > 1,
+      do: Process.send_after(self(), {:renew_lease, advance_ms}, min(delay, remaining - 1))
   end
 
   defp renew_lease(
@@ -3335,14 +3350,15 @@ defmodule ExAgent.Continuation.Writer do
            record: %{"execution" => %{"state" => "claimed"}},
            checkpoint: %{pending: nil},
            lease: %Lease{limit: limit} = lease
-         } = s
+         } = s,
+         advance_ms
        ) do
     cond do
       not Process.alive?(s.owner) or Lease.check(lease) != :ok ->
         s
 
-      renewal_delay(s) > 0 ->
-        schedule_renewal(s)
+      renewal_delay(s, advance_ms) > 0 ->
+        schedule_renewal(s, advance_ms)
         s
 
       true ->
@@ -3353,13 +3369,13 @@ defmodule ExAgent.Continuation.Writer do
           {:ok, %{lease_until: until_ms} = grant} when is_nil(limit) or until_ms <= limit ->
             Lease.refresh(lease, grant, sent_at)
             s = %{s | record: Lease.put_until(s.record, until_ms)}
-            schedule_renewal(s)
+            schedule_renewal(s, 0)
             s
 
           {:error, reason} when reason in [:unavailable, :lease_not_extended] ->
             # The adapter confirmed this renewal did not commit. The old
             # horizon is still the only one that authorizes work.
-            retry_renewal(s)
+            retry_renewal(s, advance_ms)
             s
 
           result ->
@@ -3379,7 +3395,7 @@ defmodule ExAgent.Continuation.Writer do
     end
   end
 
-  defp renew_lease(s), do: s
+  defp renew_lease(s, _advance_ms), do: s
 
   defp checkpoint(s, run, cursor) do
     with {:ok, progress} <- frame_progress(s, run, cursor) do

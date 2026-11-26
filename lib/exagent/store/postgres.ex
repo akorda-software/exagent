@@ -69,6 +69,8 @@ defmodule ExAgent.Store.Postgres do
   alias ExAgent.Store.Postgres.{Admissions, Leases, Segments}
 
   @default_table "exagent_snapshots"
+  @transaction_timeout_ms 5_000
+  @renewal_lock_timeout_ms 4_000
   @clock_sql "floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint"
   @run_header_schema """
   EXISTS (
@@ -604,12 +606,9 @@ defmodule ExAgent.Store.Postgres do
       physical = Storage.physical(physical)
       horizon = command["payload"]["lease_until"]
 
-      transaction(repo, fn ->
-        with {:ok, remaining} <- renewal_time_left(repo, horizon),
-             :ok <- Leases.lock_root(repo, table, physical, min(remaining, 4_000)),
-             {:ok, bytes} <- Leases.read(repo, table, physical),
-             {:ok, lease} <- lease_projection(bytes, db, physical, key),
-             {:ok, now} <- run_header_clock(repo, table),
+      transaction(repo, horizon, fn ->
+        with :ok <- Leases.lock_root(repo, table, physical),
+             {:ok, {lease, now}} <- locked_lease(db, physical, key),
              {:ok, until_ms} <- Lease.extend(lease, command, now),
              :ok <- Leases.write(repo, table, physical, %{lease | "lease_until" => until_ms}) do
           {:ok, Lease.acknowledgement(until_ms, now)}
@@ -634,12 +633,6 @@ defmodule ExAgent.Store.Postgres do
     end
   end
 
-  defp renewal_time_left(repo, horizon) do
-    with {:ok, now} <- clock(repo) do
-      if now < horizon, do: {:ok, horizon - now}, else: {:error, :lease_expired}
-    end
-  end
-
   # These SQL errors confirm rejection of the transaction. Connection failures
   # can also lose the commit acknowledgement, so preserve those errors.
   defp renewal_result(
@@ -653,8 +646,8 @@ defmodule ExAgent.Store.Postgres do
               :deadlock_detected,
               :serialization_failure
             ] do
-    case renewal_time_left(repo, horizon) do
-      {:error, :lease_expired} = error -> error
+    case clock(repo) do
+      {:ok, now} when now >= horizon -> {:error, :lease_expired}
       _ -> {:error, :unavailable}
     end
   end
@@ -662,13 +655,32 @@ defmodule ExAgent.Store.Postgres do
   defp renewal_result({:error, :not_found}, _repo, _horizon), do: {:error, :stale_owner}
   defp renewal_result(result, _repo, _horizon), do: result
 
-  defp lease_projection(nil, db, physical, key) do
-    with {:ok, bytes} <- load_document(db, physical),
-         {:ok, record} <- Storage.record(bytes, key),
-         do: {:ok, Lease.project(record)}
+  defp locked_lease({repo, table, _} = db, physical, key) do
+    # The lock can wait behind a renewal that changes only the projection.
+    # Read it with a fresh snapshot and sample the clock after obtaining the lock.
+    sql = """
+    SELECT data, #{@clock_sql}, #{@run_header_schema}
+    FROM #{table} WHERE key = $3
+    """
+
+    case private_query(repo, sql, [table, run_header_index(table), Leases.key(physical)]) do
+      {:ok, %{rows: [[bytes, now, schema?]]}} ->
+        with {:ok, lease} <- lease_projection(bytes),
+             {:ok, now} <- checked_clock(now, schema?),
+             do: {:ok, {lease, now}}
+
+      {:ok, %{rows: []}} ->
+        with {:ok, bytes} <- load_document(db, physical),
+             {:ok, record} <- Storage.record(bytes, key),
+             {:ok, now} <- run_header_clock(repo, table),
+             do: {:ok, {Lease.project(record), now}}
+
+      {:error, _} = error ->
+        error
+    end
   end
 
-  defp lease_projection(bytes, _, _, _) do
+  defp lease_projection(bytes) do
     case Jason.decode(bytes) do
       {:ok, lease} when is_map(lease) -> {:ok, lease}
       _ -> {:error, :invalid_record}
@@ -1049,25 +1061,55 @@ defmodule ExAgent.Store.Postgres do
     sql = "SELECT #{@clock_sql}, #{@run_header_schema}"
 
     case private_query(repo, sql, [table, run_header_index(table)]) do
-      {:ok, %{rows: [[now, true]]}} when is_integer(now) -> {:ok, now}
-      {:ok, %{rows: [[_, false]]}} -> {:error, {:store_migration_required, 4}}
+      {:ok, %{rows: [[now, schema?]]}} -> checked_clock(now, schema?)
       {:error, _} = error -> error
       _ -> {:error, :invalid_store_clock}
     end
   end
 
-  defp transaction(repo, fun) do
+  defp checked_clock(now, true) when is_integer(now), do: {:ok, now}
+  defp checked_clock(_, false), do: {:error, {:store_migration_required, 4}}
+  defp checked_clock(_, _), do: {:error, :invalid_store_clock}
+
+  defp transaction(repo, fun), do: transaction(repo, nil, fun)
+
+  defp transaction(repo, renewal_horizon, fun) do
     repo.transaction(
       fn ->
-        result =
-          with {:ok, _} <- repo.query("SET LOCAL statement_timeout = '5000ms'", []), do: fun.()
+        result = with :ok <- transaction_timeouts(repo, renewal_horizon), do: fun.()
 
         case result do
           {:ok, value} -> value
           {:error, reason} -> repo.rollback(reason)
         end
       end,
-      timeout: 5_000
+      timeout: @transaction_timeout_ms
     )
+  end
+
+  defp transaction_timeouts(repo, nil) do
+    with {:ok, _} <-
+           repo.query("SET LOCAL statement_timeout = '#{@transaction_timeout_ms}ms'", []),
+         do: :ok
+  end
+
+  defp transaction_timeouts(repo, horizon) do
+    # Set the timeouts before the lock statement. Derive the lock wait from
+    # PostgreSQL's clock so skew on the calling node cannot change it.
+    sql = """
+    SELECT set_config('statement_timeout', '#{@transaction_timeout_ms}ms', true),
+           set_config('lock_timeout',
+             (least($1::bigint, now_ms + #{@renewal_lock_timeout_ms}) - now_ms)::text || 'ms',
+             true)
+    FROM (SELECT #{@clock_sql} AS now_ms) AS store_clock
+    WHERE now_ms < $1
+    """
+
+    case private_query(repo, sql, [horizon]) do
+      {:ok, %{rows: [[_, _]]}} -> :ok
+      {:ok, %{rows: []}} -> {:error, :lease_expired}
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_store_clock}
+    end
   end
 end

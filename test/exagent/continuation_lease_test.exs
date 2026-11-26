@@ -45,6 +45,19 @@ defmodule ExAgent.ContinuationLeaseTest do
     end
   end
 
+  defmodule ObservedRepo do
+    def query(sql, params, opts \\ []) do
+      observer = Process.get(__MODULE__)
+      if observer, do: observer.(:before, sql)
+      result = TestRepo.query(sql, params, opts)
+      if observer, do: observer.(:after, sql)
+      result
+    end
+
+    defdelegate transaction(fun, opts), to: TestRepo
+    defdelegate rollback(reason), to: TestRepo
+  end
+
   defmodule FaultStore do
     def capabilities({table, _}), do: Store.ETS.capabilities(table)
     def load_record({table, _}, key), do: Store.ETS.load_record(table, key)
@@ -146,7 +159,7 @@ defmodule ExAgent.ContinuationLeaseTest do
       repo =
         case offset do
           @offset -> AheadRepo
-          0 -> TestRepo
+          0 -> Map.get(context, :repo, TestRepo)
           _ -> BehindRepo
         end
 
@@ -158,6 +171,150 @@ defmodule ExAgent.ContinuationLeaseTest do
 
       %{store: store, config: config(store, :durable), table: table}
     end
+  end
+
+  @tag :postgres
+  @tag backend: :inline
+  @tag repo: ObservedRepo
+  test "a warm PostgreSQL renewal uses four statements and checks the run header schema", c do
+    claimed = warm_lease(c.store, 10_000, 12_000)
+    body = journal_rows(c.table)
+
+    Process.put(ObservedRepo, fn
+      :before, sql -> send(self(), {:renewal_sql, sql})
+      :after, _ -> :ok
+    end)
+
+    next = Lease.command(claimed, 15_000)
+
+    assert {:ok, %{lease_until: until_ms, lease_remaining_ms: 15_000}} =
+             Store.transition(c.store, :agent, "run", 2, next)
+
+    Process.delete(ObservedRepo)
+
+    assert_received {:renewal_sql, timeouts}
+    assert timeouts =~ "statement_timeout"
+    assert timeouts =~ "lock_timeout"
+    assert_received {:renewal_sql, lock}
+    assert lock =~ "FOR UPDATE"
+    assert_received {:renewal_sql, read}
+    assert read =~ "clock_timestamp()"
+    assert read =~ "pg_catalog.pg_attribute"
+    assert_received {:renewal_sql, upsert}
+    assert upsert =~ "ON CONFLICT"
+    refute_received {:renewal_sql, _}
+
+    [drop_index | _] = Store.Postgres.migration_sql(:down, version: 4, table: c.table)
+    TestRepo.query!(drop_index)
+    renewed = Lease.put_until(claimed, until_ms)
+
+    assert {:error, {:store_migration_required, 4}} =
+             Store.transition(c.store, :agent, "run", 2, Lease.command(renewed, 20_000))
+
+    assert {:ok, ^renewed} = Store.load_record(c.store, :agent, "run")
+    assert journal_rows(c.table) == body
+    assert lease_rows(c.table) == 1
+  end
+
+  @tag :postgres
+  @tag backend: :segmented
+  @tag repo: ObservedRepo
+  test "a waiting PostgreSQL renewal sees the projection committed under the root lock", c do
+    claimed = warm_lease(c.store, 10_000, 12_000)
+    command = Lease.command(claimed, 20_000)
+    parent = self()
+
+    winner =
+      Task.async(fn ->
+        hold_after_query(parent, "ON CONFLICT")
+        Store.transition(c.store, :agent, "run", 2, command)
+      end)
+
+    winner_pid = winner.pid
+    assert_receive {:held_renewal, ^winner_pid}, @wait
+
+    waiter =
+      Task.async(fn ->
+        Process.put(ObservedRepo, fn
+          :before, sql ->
+            if sql =~ "FOR UPDATE" do
+              [[pid]] = TestRepo.query!("SELECT pg_backend_pid()").rows
+              send(parent, {:waiting_renewal, pid})
+            end
+
+          :after, _ ->
+            :ok
+        end)
+
+        Store.transition(c.store, :agent, "run", 2, command)
+      end)
+
+    assert_receive {:waiting_renewal, backend_pid}, @wait
+    await_renewal_lock(backend_pid, System.monotonic_time(:millisecond) + 2_000)
+    send(winner.pid, :continue_renewal)
+
+    assert {:ok, %{lease_until: until_ms}} = Task.await(winner, @wait)
+    assert {:error, :conflict} = Task.await(waiter, @wait)
+    assert {:ok, record} = Store.load_record(c.store, :agent, "run")
+    assert record == Lease.put_until(claimed, until_ms)
+  end
+
+  @tag :postgres
+  @tag backend: :inline
+  @tag repo: ObservedRepo
+  test "a warm PostgreSQL renewal rechecks expiry after acquiring the root lock", c do
+    claimed = warm_lease(c.store, @lease, @lease * 2)
+    command = Lease.command(claimed, 20_000)
+    parent = self()
+
+    task =
+      Task.async(fn ->
+        hold_after_query(parent, "FOR UPDATE")
+        Store.transition(c.store, :agent, "run", 2, command)
+      end)
+
+    pid = task.pid
+    assert_receive {:held_renewal, ^pid}, @wait
+    wait_past(claimed["execution"]["lease_until"])
+    send(pid, :continue_renewal)
+
+    assert {:error, :lease_expired} = Task.await(task, @wait)
+    assert {:ok, ^claimed} = Store.load_record(c.store, :agent, "run")
+  end
+
+  test "a live writer staggers its first renewal and then schedules at the midpoint", c do
+    observer = self()
+    timer = {:erlang, :send_after, 4}
+    :erlang.trace_pattern(timer, true, [:local])
+    on_exit(fn -> :erlang.trace_pattern(timer, false, [:local]) end)
+
+    config =
+      Map.put(c.config, :on_writer, fn writer ->
+        :erlang.trace(writer, true, [:call, {:tracer, observer}])
+        send(observer, {:writer, writer})
+        :ok
+      end)
+
+    task = start_run(:agent, config, observer)
+    assert_receive {:writer, writer}, @wait
+    assert_receive {:in_model, model}, @wait
+
+    assert_receive {:trace, ^writer, :call,
+                    {:erlang, :send_after, [delay, ^writer, {:renew_lease, advance}, []]}},
+                   @wait
+
+    assert {:ok, %{record: record}} = details(c.store)
+    identity = {record["record_id"], record["execution"]["attempt_id"]}
+    assert advance == :erlang.phash2(identity, div(@lease, 8)) + 1
+    assert delay in 1..(div(@lease, 2) - advance)
+
+    assert_receive {:trace, ^writer, :call,
+                    {:erlang, :send_after, [delay, ^writer, {:renew_lease, 0}, []]}},
+                   @wait
+
+    assert delay in 1..div(@lease, 2)
+    send(model, :answer)
+    assert {:ok, %{status: :succeeded}} = Task.await(task, @wait)
   end
 
   for backend <- [:ets, :inline, :segmented],
@@ -863,6 +1020,41 @@ defmodule ExAgent.ContinuationLeaseTest do
 
   defp details(store), do: Continuation.get(store, "run", diagnostics: true)
   defp wait_past(at), do: Process.sleep(max(at - System.system_time(:millisecond) + 30, 0))
+
+  defp warm_lease(store, initial, renewal) do
+    assert {:ok, _} = Store.transition(store, :agent, "run", :absent, Fixture.create("run"))
+    command = update_in(Fixture.claim(), ["payload"], &relative_claim(&1, initial))
+    assert {:ok, %{record: claimed}} = Store.transition(store, :agent, "run", 1, command)
+
+    assert {:ok, %{lease_until: until_ms}} =
+             Store.transition(store, :agent, "run", 2, Lease.command(claimed, renewal))
+
+    Lease.put_until(claimed, until_ms)
+  end
+
+  defp hold_after_query(observer, statement) do
+    Process.put(ObservedRepo, fn phase, sql ->
+      if phase == :after and sql =~ statement do
+        send(observer, {:held_renewal, self()})
+
+        receive do
+          :continue_renewal -> :ok
+        after
+          @wait -> flunk("renewal was never released")
+        end
+      end
+    end)
+  end
+
+  defp await_renewal_lock(backend_pid, deadline) do
+    query = "SELECT cardinality(pg_blocking_pids($1)) > 0"
+
+    if TestRepo.query!(query, [backend_pid]).rows != [[true]] do
+      assert System.monotonic_time(:millisecond) < deadline, "renewal did not wait for the root"
+      Process.sleep(5)
+      await_renewal_lock(backend_pid, deadline)
+    end
+  end
 
   defp journal_rows(nil), do: []
 

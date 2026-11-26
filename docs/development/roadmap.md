@@ -116,6 +116,13 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   sentidos con ETS y PostgreSQL 17.4 privado inline y segmentado.
   También verifican topes UTC, acuses tardíos y comandos históricos.
   [Migración](../guides/migration.md#use-independent-continuation-deadlines)
+- **Carga de latidos C7 (ola 25, carga 4).** PostgreSQL pasa de siete a
+  cuatro sentencias por latido caliente. Con 500 escritores y pool de 32,
+  el p95 caliente pasó de 64,6 a 52,3 ms en inline y de 52,7 a 41,2 ms en
+  segmentado. El primer latido se reparte según el claim y la cadencia
+  posterior es de media ventana. PostgreSQL 17.4 privado verificó la
+  visibilidad tras el lock, la caducidad y el rechazo confirmado.
+  [Mediciones](../guides/observability.md#continuation-lease-renewals)
 - **Carga de cuota y escritores C7 (ola 22, puntos 1 y 2).** La admisión
   SQL combina ocupación e inserción tras el lock. En cuatro pools y un
   bucket el p95 de adquisición pasó de 360,1 a 301,1 ms. La compactación

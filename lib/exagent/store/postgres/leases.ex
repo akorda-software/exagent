@@ -10,14 +10,11 @@ defmodule ExAgent.Store.Postgres.Leases do
     "(SELECT lease.data FROM #{table} AS lease WHERE lease.key = '#{@prefix}' || #{root}.key)"
   end
 
-  def lock_root(repo, table, physical, timeout) do
-    # A SQL lock timeout rolls back on the same connection, even close to expiry.
-    with {:ok, _} <- query(repo, "SELECT set_config('lock_timeout', $1, true)", ["#{timeout}ms"]) do
-      case query(repo, "SELECT key FROM #{table} WHERE key = $1 FOR UPDATE", [physical]) do
-        {:ok, %{rows: [[^physical]]}} -> :ok
-        {:ok, %{rows: []}} -> {:error, :not_found}
-        {:error, _} = error -> error
-      end
+  def lock_root(repo, table, physical) do
+    case query(repo, "SELECT key FROM #{table} WHERE key = $1 FOR UPDATE", [physical]) do
+      {:ok, %{rows: [[^physical]]}} -> :ok
+      {:ok, %{rows: []}} -> {:error, :not_found}
+      {:error, _} = error -> error
     end
   end
 
@@ -43,7 +40,7 @@ defmodule ExAgent.Store.Postgres.Leases do
          do: :ok
   end
 
-  defp key(physical), do: @prefix <> physical
+  def key(physical), do: @prefix <> physical
 
   defp query(repo, sql, params), do: repo.query(sql, params, log: false, telemetry_event: nil)
 end
