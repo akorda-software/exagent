@@ -323,12 +323,21 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   on HTTP `2026-07-28`. The peer can complete the original call or return a
   task handle. A live agent polls within the call deadline. A root C7 run
   stores the acknowledged ID in its deferral and reconciles it through the
-  tool's read-only lookup before resuming. `Client.start_tool/3`,
-  `get_task/2` and `cancel_task/2` expose the handle to the host.
+  tool's read-only lookup before resuming. Move host calls to `start_tool/3`,
+  `get_task/2` and `cancel_task/2` to the candidate module `MCP.Client.Tasks`.
   An arity-two `Tool.reconcile` receives the stored external deferral metadata.
   A lost creation acknowledgement remains uncertain. Enable Tasks for new runs
   and restore existing runs with their original tool discovery profile.
+  A rejected task ID returns `:mcp_task_unknown`. The operator recipe shows
+  how to settle the original deferral with independent evidence.
   [Migration](guides/migration.md#opt-in-to-mcp-tasks)
+
+- MCP HTTP returns `{:error, {:authorization_required, challenge}}` for a
+  401 or 403 with a Bearer challenge. Hosts can obtain a token, rotate it
+  via `:headers_provider` and explicitly retry a confirmed rejection once.
+  The server Plug's `:protected_resource` option serves RFC 9728 metadata
+  and uses the host's token verifier to emit Bearer challenges.
+  [Migration](guides/migration.md#handle-mcp-authorization-challenges)
 
 - MCP clients cache bounded tool catalogues when every page advertises a
   positive TTL and matching cache scope. Direct July HTTP calls reuse

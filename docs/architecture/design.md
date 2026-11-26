@@ -161,7 +161,7 @@ changelog. Los contratos públicos nuevos parten como candidatos.
 | Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy`, `Session.TurnPolicy.Initiative`, `Session.TurnPolicy.RoundRobin`, `Session.TurnPolicy.SupervisorPolicy`, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
 | Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Store.ContractCase`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Jobs.Durable.recovery/2` |
 | Contexto | `Memory`, `Memory.ETS`, `Memory.Postgres`, `Skill`, `Skills`, `Skills.Gate`, `Skills.Restore` | `Compaction`, `Compaction.Summary`, `Compaction.Memo`, `Compaction.ClearToolResults`, `Plan`, `Workspace`, `Workspace.Backend`, `Workspace.Directory`, `Workspace.Memory`, `Workspace.Results`, `Workspace.Scratch` |
-| MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory` |
+| MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `MCP.Client.Tasks`, `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory` |
 | Pruebas y evaluación | `Eval.Online` con su cola local | `Case`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Online.Durable`, `Eval.Report`, `Eval.Result`, `Eval.Scenario`, `Eval.Suite`, `Fixture`, `Testing` |
 | Observabilidad | `Observability.BoundedProcessor` | `Observability.OpenTelemetry`, `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
 | Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval` |
@@ -3139,6 +3139,14 @@ permisos y continuación.
     Junio solo envía cancelación si el envío pudo empezar. Los fallos del
     callback usan `{:mcp_headers, causa}`. Tras el claim C7, el fallo consume
     la aprobación aun sin POST. El host inicia y aprueba una ejecución nueva.
+  - Los 401 y 403 con un desafío Bearer válido devuelven
+    `{:error, {:authorization_required, %{resource_metadata: url, scope: cadena, error: código}}}`.
+    Un campo ausente o inválido da `nil`. Sin un desafío Bearer válido, el
+    rechazo conserva `:unauthorized` o `:forbidden`. Cuenta el bloque final
+    contra el límite de cabeceras y termina antes del cuerpo. El host
+    obtiene el token, lo entrega por `:headers_provider` y reintenta el
+    rechazo confirmado como máximo una vez. Un desafío en un control SSE o
+    en un sondeo de Tasks conserva la incertidumbre del efecto original.
   - `trace: true` toma el contexto del llamante para el span de cliente.
     Inyecta W3C Trace Context en `params._meta` conservando las claves de julio.
     El Plug aplica su opción `:trace` tras autenticar. `:local` usa el contexto
@@ -3183,11 +3191,22 @@ permisos y continuación.
 - `call_tool/3` realiza IO directo por nombre y proyecta texto o imágenes optativas.
   Julio descubre las cabeceras de parámetros en el catálogo. `reconnect/1`
   repite el intercambio inicial HTTP y `close/1` envía un DELETE acotado si hay sesión.
+- El Plug con `:protected_resource` sirve por GET el documento RFC 9728 en
+  la ruta well-known de la URL pública configurada. El documento indica
+  los emisores, el recurso, Bearer por cabecera y los scopes anunciados
+  cuando se configuran. El autorizador del host verifica el token antes de
+  despachar. Clasifica la falta de credenciales, token inválido (401) y
+  alcance insuficiente (403). El rechazo de Origin conserva su propio 403.
 - `tasks: true` habilita en julio la extensión candidata de Tasks si el
   servidor la anuncia en discovery. `tools/call` es el único despacho.
   El servidor decide si devuelve un resultado ordinario o un ID. El cliente
   recoge el resultado en `tasks/get`. El acuse de `tasks/cancel` es cooperativo.
   El ID queda en el host y en las cabeceras de routing de cada consulta.
+  Las operaciones por ID y de inicio explícito viven en `MCP.Client.Tasks`.
+  Un `-32602` en `tasks/get` o `tasks/cancel` da `:mcp_task_unknown`.
+  El sondeo automático conserva la incertidumbre de la escritura. El host
+  puede cerrar la deferral por el CAS existente con evidencia independiente.
+  [Conciliación](../guides/mcp.md#reconcile-a-task-the-peer-no-longer-knows)
 - La tool importada con Tasks declara escritura. Un C7 raíz persiste el ID en
   `DeferredCall` antes de cualquier sondeo. El callback `reconcile:` de aridad
   dos usa los metadatos guardados. `Continuation.reconcile_tool/4` autoriza
@@ -3353,6 +3372,37 @@ Reabrir uno exige una entrada en el registro de decisiones.
   fragmentado, pasan tras la corrección. G3 ejercita la tool por defecto con
   Search y Skills en Fable y con aprobación, WrapUp y CodeMode en los otros
   perfiles. [Roadmap](../development/roadmap.md)
+
+### 2026-11-26 — Desafíos HTTP de MCP y módulo candidato Tasks (ola 28)
+
+- **Problema.** Los 401 y 403 perdían el desafío antes de leer las cabeceras.
+  El Plug carecía de descubrimiento del recurso. Las tres operaciones
+  candidatas de Tasks estaban expuestas por el módulo cliente estable.
+  QA-w28a H1 reprodujo una deferral abierta tras perderse el ID en el peer.
+- **Decisión.** El cliente proyecta `resource_metadata`, `scope` y `error`
+  del desafío Bearer final. El Plug publica la URL well-known del recurso
+  y construye el desafío a partir del verificador del host. Las operaciones
+  de Tasks pasan a `MCP.Client.Tasks`. El rechazo del ID usa
+  `:mcp_task_unknown` para llevar al operador a una conciliación explícita.
+  [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) ·
+  [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728) ·
+  [RFC 6750](https://www.rfc-editor.org/rfc/rfc6750#section-3) ·
+  [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110#section-11.3)
+- **Alternativas.** Seguir OAuth dentro del transporte mezclaría
+  credenciales, sesión y autorización del host. Etiquetar funciones de
+  Tasks dentro de Client mantendría las dos superficies en el mismo módulo.
+- **Impacto y migración.** Añadir el desafío tipado a los matches HTTP.
+  El host rota el token y decide un único reintento tras un rechazo
+  confirmado. C7 conserva la reconciliación y los formatos persistidos.
+  Actualizar los tres nombres de módulo de Tasks y el match de `-32602`
+  al consultar o cancelar una tarea.
+  [Migración](../guides/migration.md#handle-mcp-authorization-challenges) ·
+  [Tasks](../guides/migration.md#opt-in-to-mcp-tasks)
+- **Evidencia.** Regresiones en Finch y Mint, metadatos y desafíos del Plug,
+  rotación explícita y control SSE y Tasks sin replay. El SDK oficial de
+  Python 2.2.0 sirve metadatos y los desafíos 401 y 403 en loopback. La
+  sonda M2 comprueba que cancelar deja abierta la deferral y que el host
+  puede cerrarla por CAS con evidencia independiente.
 
 ### 2026-11-26 — Fricciones de adopción de la ola 26
 

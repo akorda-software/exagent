@@ -158,9 +158,16 @@ defmodule ExAgent.RunError do
   the third position. Loss of an acknowledgement after dispatch remains an
   unknown effect and requires reconciliation.
 
+  A rejected MCP tool POST can carry
+  `{:tool_execution_failed, name, {:authorization_required, challenge}}`.
+  The third position can also carry this challenge for an unknown effect
+  after a rejected control POST or task poll. Check the tool return status
+  before retrying. See `t:ExAgent.MCP.Client.authorization_challenge/0`.
+
   A negotiated MCP task leaves its tool outcome unknown if polling times out,
   returns an invalid receipt or requires input. The third position can be
-  `:timeout`, `:invalid_task_result` or `:mcp_task_input_required`. A remote
+  `:timeout`, `:invalid_task_result`, `:mcp_task_unknown` or
+  `:mcp_task_input_required`. A remote
   cancellation observed by a live caller gives `:mcp_task_cancelled`. A
   cancellation acknowledgement by itself does not settle the tool outcome.
 

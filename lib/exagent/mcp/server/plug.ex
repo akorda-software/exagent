@@ -16,6 +16,25 @@ if Code.ensure_loaded?(Plug.Conn) do
     The server's optional `:catalog_policy` receives that actor on each
     catalogue request. POST responses use `Cache-Control: no-store`.
 
+    To publish OAuth Protected Resource Metadata, set `:protected_resource`
+    to a keyword list with the public `:resource` URL, a non-empty
+    `:authorization_servers` list of issuer URLs and optional
+    `:scopes_supported`. Mount this Plug for both the MCP endpoint and
+    its well-known GET path, for example `/mcp` and
+    `/.well-known/oauth-protected-resource/mcp`. Host-only resources use
+    `/.well-known/oauth-protected-resource`. URLs use HTTPS, with HTTP
+    accepted on loopback for local testing. The metadata GET is public.
+
+    For protected requests the host's `:authorize` verifies the Bearer
+    token, including its issuer, expiry, intended audience and scopes.
+    Return `{:ok, actor}` on success, `{:error, :unauthenticated}` for absent
+    credentials, `{:error, :invalid_token}` for an invalid token and
+    `{:error, {:insufficient_scope, scopes}}` for a valid token lacking
+    the listed scopes. Use `{:error, :insufficient_scope}` if the scope
+    names are unavailable. Either 401 reason can also be paired with a list of
+    required scopes, as in `{:error, {:unauthenticated, ["notes:read"]}}`.
+    The Plug sends the corresponding Bearer challenge before dispatch.
+
     Set `:trace` to `:local` for OpenTelemetry MCP server spans under the
     local context, `:trusted` to accept authenticated peers' W3C Trace Context,
     or a one-argument function returning true for trusted authenticated actors.
@@ -34,12 +53,12 @@ if Code.ensure_loaded?(Plug.Conn) do
     synchronous tools. Session quotas and live elicitation belong to the
     default `"2025-06-18"` profile. Mount each protocol at its own path
     to serve both. The host's authorizer validates credentials on every
-    request and may set authentication challenges in upstream middleware.
+    MCP request.
     """
     @behaviour Plug
     import Plug.Conn
     alias ExAgent.{Options, Retention, ServerCall, Tool}
-    alias ExAgent.MCP.{Modern, Protocol, Routing, Server, Trace}
+    alias ExAgent.MCP.{Authorization, Modern, Protocol, Routing, Server, Trace}
     alias ExAgent.MCP.Server.Exchange
 
     @impl true
@@ -54,6 +73,7 @@ if Code.ensure_loaded?(Plug.Conn) do
             origins: [],
             max_body_bytes: 1_048_576,
             trace: false,
+            protected_resource: nil,
             protocol_version: Protocol.http_protocol_version()
           ],
           [:server, :authorize]
@@ -105,7 +125,60 @@ if Code.ensure_loaded?(Plug.Conn) do
         "false, :local, :trusted or a function of the authenticated actor"
       )
 
-      config
+      %{config | protected_resource: protected_resource!(config.protected_resource)}
+    end
+
+    defp protected_resource!(nil), do: nil
+
+    defp protected_resource!(opts) do
+      label = "MCP.Server.Plug protected_resource"
+
+      opts =
+        Options.validate!(
+          opts,
+          label,
+          [:resource, :authorization_servers, scopes_supported: []],
+          [:resource, :authorization_servers]
+        )
+
+      resource = Authorization.resource_uri(opts[:resource])
+      issuers = opts[:authorization_servers]
+      scopes = opts[:scopes_supported]
+
+      Options.check!(resource, label, :resource, "an HTTPS or loopback HTTP resource URL")
+
+      Options.check!(
+        match?([_ | _], issuers) and not List.improper?(issuers) and
+          Enum.all?(issuers, &match?(%URI{query: nil}, Authorization.resource_uri(&1))),
+        label,
+        :authorization_servers,
+        "a non-empty list of HTTPS or loopback HTTP issuer URLs without queries"
+      )
+
+      Options.check!(
+        Authorization.scopes?(scopes),
+        label,
+        :scopes_supported,
+        "a list of OAuth scopes"
+      )
+
+      metadata = Authorization.metadata_uri(resource)
+
+      document = %{
+        "resource" => opts[:resource],
+        "authorization_servers" => issuers,
+        "bearer_methods_supported" => ["header"]
+      }
+
+      document =
+        if scopes == [], do: document, else: Map.put(document, "scopes_supported", scopes)
+
+      %{
+        path: metadata.path,
+        query: metadata.query || "",
+        url: URI.to_string(metadata),
+        document: document
+      }
     end
 
     defp origin?(value) when is_binary(value) do
@@ -124,13 +197,38 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     @impl true
     def call(conn, config) do
-      with :ok <- origin(conn, config.origins),
-           {:ok, actor} <- authorize(config.authorize, conn) do
-        if config.protocol_version == Modern.version(),
-          do: stateless(conn, config, actor),
-          else: legacy(conn, config, actor)
+      with :ok <- origin(conn, config.origins) do
+        case config[:protected_resource] do
+          %{path: path} = resource when path == conn.request_path ->
+            resource_metadata(conn, resource)
+
+          resource ->
+            serve_authorized(conn, config, resource)
+        end
       else
         {:error, status} -> send_resp(conn, status, "")
+      end
+    end
+
+    defp resource_metadata(%{query_string: query} = conn, %{query: expected})
+         when query != expected,
+         do: send_resp(conn, 404, "")
+
+    defp resource_metadata(%{method: "GET"} = conn, %{document: document}),
+      do: json(conn, 200, document)
+
+    defp resource_metadata(conn, _resource),
+      do: conn |> put_resp_header("allow", "GET") |> send_resp(405, "")
+
+    defp serve_authorized(conn, config, resource) do
+      case authorize(config.authorize, conn) do
+        {:ok, actor} ->
+          if config.protocol_version == Modern.version(),
+            do: stateless(conn, config, actor),
+            else: legacy(conn, config, actor)
+
+        {:error, reason} ->
+          denied(conn, resource, reason)
       end
     end
 
@@ -204,14 +302,38 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     defp authorize(fun, conn) do
       case fun.(conn) do
-        {:ok, _} = result -> result
-        _ -> {:error, 401}
+        {status, _} = result when status in [:ok, :error] -> result
+        _ -> {:error, :unauthenticated}
       end
     rescue
-      _ -> {:error, 401}
+      _ -> {:error, :unauthenticated}
     catch
-      _, _ -> {:error, 401}
+      _, _ -> {:error, :unauthenticated}
     end
+
+    defp denied(conn, nil, _reason), do: send_resp(conn, 401, "")
+
+    defp denied(conn, resource, reason) do
+      {status, error, scopes} = challenge(reason)
+
+      conn
+      |> put_resp_header("cache-control", "no-store")
+      |> put_resp_header("www-authenticate", Authorization.challenge(resource.url, error, scopes))
+      |> send_resp(status, "")
+    end
+
+    defp challenge({reason, scopes}) do
+      if Authorization.scopes?(scopes),
+        do: challenge(reason, scopes),
+        else: challenge(:unauthenticated, [])
+    end
+
+    defp challenge(reason), do: challenge(reason, [])
+
+    defp challenge(:unauthenticated, scopes), do: {401, nil, scopes}
+    defp challenge(:invalid_token, scopes), do: {401, "invalid_token", scopes}
+    defp challenge(:insufficient_scope, scopes), do: {403, "insufficient_scope", scopes}
+    defp challenge(_, _), do: {401, nil, []}
 
     defp serve(%{method: "POST"} = conn, config, actor, sid) do
       conn = put_resp_header(conn, "cache-control", "no-store")

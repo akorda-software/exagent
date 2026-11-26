@@ -372,6 +372,49 @@ legacy endpoint for live approval or review the call in the client's C7
 workflow before invoking a tool the server permits for that principal.
 Multi-round-trip elicitation, subscriptions and Tasks are outside this profile.
 
+### Publish OAuth protected resource metadata
+
+Set `:protected_resource` on the MCP Plug and mount it at the MCP endpoint
+and the matching [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728#section-3)
+well-known path. The resource URL is the public MCP endpoint. Pass at least
+one authorization server issuer URL. `:scopes_supported` advertises the
+scopes for basic access and can be omitted. A resource without an endpoint
+path uses `/.well-known/oauth-protected-resource` at the origin.
+
+```elixir
+defmodule MyApp.ProtectedMCPRouter do
+  use Plug.Router
+
+  @mcp [
+    server: MyApp.MCP,
+    authorize: &MyApp.TokenVerifier.authorize/1,
+    protected_resource: [
+      resource: "https://mcp.example/mcp",
+      authorization_servers: ["https://login.example"],
+      scopes_supported: ["notes:read"]
+    ]
+  ]
+
+  plug :match
+  plug :dispatch
+
+  forward "/mcp", to: ExAgent.MCP.Server.Plug, init_opts: @mcp
+  forward "/.well-known/oauth-protected-resource/mcp",
+    to: ExAgent.MCP.Server.Plug, init_opts: @mcp
+end
+```
+
+The metadata GET is public. The host's verifier reads the Bearer token from
+`Authorization` on every MCP request and checks the issuer, validity, audience
+and required scopes. Return `{:ok, actor}` with a stable principal ID.
+For missing credentials, `{:error, :unauthenticated}` yields a 401 with a
+Bearer challenge. For invalid credentials, `{:error, :invalid_token}` adds
+`error="invalid_token"`. If the token is valid and needs more permissions,
+return `{:error, {:insufficient_scope, ["notes:read", "notes:write"]}}` for a
+403 with the scopes needed together for the operation. Either 401 reason
+can also include a list of required scopes.
+[MCP authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)
+
 ## Combine servers
 
 ```elixir
@@ -650,7 +693,7 @@ and applies to control messages and session deletion. An out-of-range value
 raises `ArgumentError` before the first POST.
 
 Use the credential callback below for secrets. Finch includes static request
-headers in its telemetry.
+and response headers in its telemetry, including authorization challenges.
 
 Informational responses such as 100 and 103 leave the client waiting for the
 final response. Only final headers can select the MCP session and content type.
@@ -670,14 +713,14 @@ original tool result inside the `tasks/get` response.
 Direct `Client.call_tool/3` and imported tools in live runs poll within the
 original call deadline. Polling follows a suggested interval of at least 10 ms
 or defaults to 500 ms when the peer omits it. For work that can outlive that
-deadline, use `Client.start_tool/3` and retain the task handle in trusted host
-storage. This example assumes `client` is connected and the server offers
-the `render` tool.
+deadline, use `ExAgent.MCP.Client.Tasks.start_tool/3` and retain the task handle
+in trusted host storage. This example assumes `client` is connected and the
+server offers the `render` tool.
 
 ```elixir
-alias ExAgent.MCP.Client
+alias ExAgent.MCP.Client.Tasks
 
-case Client.start_tool(client, "render", %{"asset" => "intro"}) do
+case Tasks.start_tool(client, "render", %{"asset" => "intro"}) do
   {:task, %{"taskId" => task_id} = task} ->
     {:pending, task_id, Map.get(task, "pollIntervalMs", 500)}
 
@@ -686,10 +729,14 @@ case Client.start_tool(client, "render", %{"asset" => "intro"}) do
 end
 ```
 
-After the suggested interval, use `Client.get_task(client, task_id)`. The
-host can use `Client.cancel_task(client, task_id)` to signal cancellation.
+After the suggested interval, use `Tasks.get_task(client, task_id)`. The
+host can use `Tasks.cancel_task(client, task_id)` to signal cancellation.
 Its `:ok` acknowledges that request. Observe a terminal status with a
 separate read when cancellation is part of recovering an effect.
+`{:error, :mcp_task_unknown}` reports the peer's rejection of an invalid,
+forgotten or expired task ID. If automatic polling encounters that rejection,
+the tool call returns `{:error, {:result_unconfirmed, :mcp_task_unknown}}`.
+[MCP Tasks protocol errors](https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks#protocol-errors)
 
 ### Reconcile an MCP task in C7
 
@@ -735,6 +782,51 @@ unconfirmed. Keep task IDs private. They appear in the trusted inbox and the
 `Mcp-Name` routing header on `tasks/get` and `tasks/cancel`. ExAgent spans
 omit this header. The host owns any HTTP telemetry. The built-in MCP server
 serves its existing synchronous tools.
+
+### Reconcile a task the peer no longer knows
+
+When `Continuation.reconcile_tool/4` returns `:execution_uncertain`, inspect
+the task through `Tasks.get_task(client, call.meta["task_id"])` using the same
+endpoint and principal. If it returns `:mcp_task_unknown`, use independent
+evidence of the original write. For example, the service might have a business
+receipt keyed to the effect. Cancellation can leave the deferral open for that
+evidence. Keep the run uncertain while the outcome is unknown.
+
+Read the latest `DeferredCall` and use the same imported tool definition and
+binding. The following read-only reconciler accepts evidence that confirms
+failure for that effect and task. Here `lookup_terminal_evidence` is the
+host's lookup. Use a fresh administrative operation ID `operation_id`.
+
+```elixir
+alias ExAgent.Continuation
+
+evidence_tool = %{
+  tool
+  | reconcile: fn key, %{"task_id" => task_id} ->
+      case lookup_terminal_evidence.(key, task_id) do
+        {:ok, :failed} ->
+          {:confirmed, %{"status" => "failed", "data" => "External receipt confirms failure."}}
+
+        _ ->
+          :unknown
+      end
+    end
+}
+
+Continuation.reconcile_tool(store, call.id, call.deferral_id,
+  record_id: call.record_id,
+  revision: call.revision,
+  operation_id: operation_id,
+  actor: actor,
+  authorize: authorize,
+  tool: evidence_tool
+)
+```
+
+The CAS records the confirmed failure against that deferral. If cancellation
+already closed the run to new work, the settled run becomes `:cancelled`.
+This procedure reads evidence of the original write and sends no
+`tools/call`.
 
 ## Rotate HTTP credentials
 
@@ -811,6 +903,47 @@ spent even when the tool POST was never sent. The failure is recorded and
 the old approval cannot be resumed. After restoring credentials, start a
 new C7 run with a fresh continuation ID and approval-required permissions.
 Review and approve the new request before resuming.
+
+## Handle an HTTP authorization challenge
+
+A 401 or 403 with a valid Bearer challenge returns
+`{:error, {:authorization_required, %{resource_metadata: url, scope: scope, error: error}}}`.
+The scope is the peer's space-delimited string. The error is a string such as
+`"invalid_token"` or `"insufficient_scope"`. A missing or invalid field is
+`nil`. Without a valid Bearer challenge, the HTTP denial remains
+`:unauthorized` or `:forbidden`.
+
+Use the challenge as input to the host's OAuth implementation. Follow the MCP
+well-known lookup order if the metadata URL is absent. Apply the host's
+discovery trust checks and verify the metadata's `resource` against the MCP
+URL. Obtain an access token for that resource and add any required challenge
+scopes when requesting more permissions. Keep the same principal when updating
+the credential source that `:headers_provider` reads.
+[MCP discovery](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/authorization-server-discovery)
+· [Metadata validation](https://www.rfc-editor.org/rfc/rfc9728#section-3.3)
+
+Give the rejected operation one explicit retry after obtaining credentials.
+Here `operation` is a zero-argument function calling `Client.start_link/1`,
+`Client.tools/1` or `Client.call_tool/3`. The host function
+`authorize_for` updates the credential source and returns `:ok` or an error.
+The retry's receipt goes back to the caller, including a second challenge.
+
+```elixir
+case operation.() do
+  {:error, {:authorization_required, challenge}} ->
+    with :ok <- authorize_for.(url, challenge), do: operation.()
+
+  reply ->
+    reply
+end
+```
+
+A challenge during a legacy SSE control POST or a Tasks poll can arrive
+after the tool was dispatched. Its cause is nested under
+`:result_unconfirmed` for a direct tool call. Reconcile that effect. When
+you already hold a task ID, retry only `Tasks.get_task/2` once the token
+is available. A failed call that consumed a persisted approval requires a
+new run and approval before a new invocation.
 
 ## Trace MCP requests
 

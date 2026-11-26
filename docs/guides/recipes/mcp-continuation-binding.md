@@ -93,3 +93,6 @@ Binding validation does not authenticate the peer or establish your OAuth/TLS
 deployment. Verify those application transport boundaries separately. Use
 [MCP](../mcp.md) for ordinary connections and
 [Durability](../durability-and-approvals.md) for persisted execution.
+For a deferred MCP task that the peer no longer knows, settle the original
+effect with independent evidence.
+[Operator recovery](../mcp.md#reconcile-a-task-the-peer-no-longer-knows)

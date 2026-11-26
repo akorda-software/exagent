@@ -18,6 +18,16 @@ defmodule ExAgent.MCP.Client do
   continuation requires explicit trusted endpoint/principal references through
   `:continuation_binding`; ordinary tools work without those references.
 
+  An HTTP 401 or 403 with a Bearer challenge returns
+  `{:error, {:authorization_required, challenge}}`. See
+  `t:authorization_challenge/0` for the fields supplied by the peer.
+  The host discovers the authorization server, obtains a token and updates
+  the source read by `:headers_provider`. It can then retry the rejected
+  operation once. The client makes no OAuth requests or automatic retries.
+  An unconfirmed tool outcome must be reconciled before another invocation.
+  An HTTP denial with no valid Bearer challenge returns `:unauthorized` or
+  `:forbidden` as before.
+
   An MCP server is an external process that speaks JSON-RPC 2.0 over stdin/stdout
   (e.g. `npx -y @modelcontextprotocol/server-filesystem ./`). This client spawns
   it, performs the `initialize` handshake, lists its tools, and turns each into an
@@ -74,6 +84,7 @@ defmodule ExAgent.MCP.Client do
 
   alias ExAgent.{ServerCall, Tool}
   alias ExAgent.MCP.{Binding, CatalogueCache, Modern, Protocol, Routing, Trace}
+  alias ExAgent.MCP.Client.Tasks
   alias ExAgent.MCP.StreamableHTTP, as: HTTP
   alias ExAgent.MCP.StreamableHTTP.Message, as: HTTPMessage
   import ExAgent.CallTimeout, only: [is_finite_timeout: 1]
@@ -81,7 +92,6 @@ defmodule ExAgent.MCP.Client do
   @default_timeout 5_000
   @default_max_pending 128
   @default_max_frame_bytes 8_388_608
-  @default_task_poll_interval 500
   @task_methods ~w(tasks/get tasks/cancel)
   @stdio_unix_env ~w(HOME LANG LC_ALL LC_CTYPE LOGNAME PATH SHELL TERM TMPDIR USER)c
   @stdio_windows_env ~w(
@@ -120,13 +130,25 @@ defmodule ExAgent.MCP.Client do
 
   @type t :: GenServer.server()
 
+  @typedoc """
+  The peer's protected resource metadata URL, space-delimited OAuth scope
+  string and OAuth error code. Each absent or invalid field is `nil`.
+  Treat these values as untrusted input to the host's OAuth implementation.
+  """
+  @type authorization_challenge :: %{
+          resource_metadata: String.t() | nil,
+          scope: String.t() | nil,
+          error: String.t() | nil
+        }
+
   # ---------------------------------------------------------------------------
   # Public API
   # ---------------------------------------------------------------------------
 
   @doc """
   Start the client and negotiate its revision. Stdio spawns a server and
-  initializes it. HTTP uses the supplied application-owned Finch instance.
+  initializes it. HTTP uses the header provider or the supplied application-owned
+  Finch instance.
 
   ## Options
 
@@ -147,6 +169,7 @@ defmodule ExAgent.MCP.Client do
     * `:tasks` — opt in to the candidate MCP Tasks extension (default `false`).
       With the `2026-07-28` HTTP profile, the client checks server discovery before
       advertising Tasks on a tool call. Other peers receive the ordinary call.
+      See `ExAgent.MCP.Client.Tasks`.
     * `:max_pending` — maximum concurrent pending requests (default `128`).
     * `:image_tools` — names of tools whose successful MCP ImageContent should
       reach the model. Discovery declares them multimodal. Defaults to `[]`.
@@ -160,7 +183,7 @@ defmodule ExAgent.MCP.Client do
       Alternatively `:streamable_http` selects the HTTP adapter and requires
       `:url` and either `:headers_provider` or `:finch`. With Finch, `:headers`
       defaults to `[]` and is sent on each request. Finch telemetry contains
-      these headers. HTTP accepts `:protocol_version` as described below.
+      request and response headers. HTTP accepts `:protocol_version` as described below.
       Positive integer limits include `:max_request_bytes`
       and `:max_response_bytes` (1 MiB each), `:max_header_bytes` (16 KiB),
       `:max_session_bytes` (256), `:max_line_bytes` (64 KiB), `:max_event_bytes`
@@ -528,8 +551,9 @@ defmodule ExAgent.MCP.Client do
   against the discovered tool's object result schema.
 
   With negotiated Tasks, this call polls by ID until the result is ready or
-  the original request deadline elapses. Use `start_tool/3` to obtain the
-  handle for work that can outlive that deadline.
+  the original request deadline elapses. Use
+  `ExAgent.MCP.Client.Tasks.start_tool/3` to obtain the handle for work that
+  can outlive that deadline.
 
   A missing client returns `{:error, :unavailable}`. If the client exits after
   dispatch without replying, the result is `{:error, :result_unconfirmed}`.
@@ -545,6 +569,10 @@ defmodule ExAgent.MCP.Client do
   `{:error, :http_pre_dispatch_timeout}`. These receipts confirm that the tool
   POST did not start. A callback failure while answering an SSE control request
   can leave the original tool result unconfirmed.
+
+  A top-level `{:authorization_required, challenge}` is a confirmed HTTP
+  rejection. A challenge on an SSE control POST or on a task poll is nested
+  under `:result_unconfirmed` because the original tool was already dispatched.
 
   The request's own HTTP 404 returns `{:error, :session_expired}`. A pending tool
   interrupted by another request's 404 returns
@@ -572,78 +600,24 @@ defmodule ExAgent.MCP.Client do
           | {:tool_error, String.t()}
           | {:error, term()}
   def call_tool(client, name, arguments) do
-    client |> dispatch_tool(name, arguments) |> await_tool() |> tool_receipt()
+    client |> dispatch_tool(name, arguments) |> Tasks.complete(:wait)
   end
 
-  @doc """
-  Dispatch a tool and return its ordinary result or `{:task, task}`.
+  @doc false
+  def dispatch_tool(client, name, arguments) do
+    reply =
+      case request_tool(client, {:call_tool, name, arguments}) do
+        {:discover_routing, owner} ->
+          case call_routed_tool(owner, name, arguments, :route) do
+            :catalogue_stale -> call_routed_tool(owner, name, arguments, :refresh_route)
+            reply -> reply
+          end
 
-  **Stability — Candidate.** When both peers opt into Tasks, the server may
-  return a task with a server-generated `"taskId"` and a suggested
-  `"pollIntervalMs"`. Keep the handle in trusted host storage to follow it
-  with `get_task/2` or signal cancellation with `cancel_task/2`.
-  """
-  @spec start_tool(GenServer.server(), String.t(), map()) ::
-          {:task, map()}
-          | {:ok, String.t()}
-          | {:content, [map()]}
-          | {:tool_error, String.t()}
-          | {:error, term()}
-  def start_tool(client, name, arguments) do
-    case dispatch_tool(client, name, arguments) do
-      {:remote_task, _, task, _, _} -> {:task, task}
-      reply -> tool_receipt(reply)
-    end
-  end
+        reply ->
+          reply
+      end
 
-  @doc """
-  Read an existing task by ID through the negotiated Tasks extension.
-
-  **Stability — Candidate.** The returned map has `"status"` and includes
-  `"result"` for a completed task or the JSON-RPC error code for a failed one.
-  It is for the trusted host. A lookup error leaves the original tool outcome
-  unconfirmed. Honor the server's `"pollIntervalMs"` between reads.
-  """
-  @spec get_task(GenServer.server(), String.t()) :: {:ok, map()} | {:error, term()}
-  def get_task(client, id), do: get_task(client, id, nil)
-
-  @doc """
-  Signal cancellation of an existing task by ID.
-
-  **Stability — Candidate.** `:ok` acknowledges the request. The remote task
-  may still be working or may complete. Use `get_task/2` to observe its state.
-  """
-  @spec cancel_task(GenServer.server(), String.t()) :: :ok | {:error, term()}
-  def cancel_task(client, id) do
-    with {:ok, result} <- task_request(client, "tasks/cancel", id, nil),
-         do: Protocol.task_cancel_ack(result)
-  end
-
-  defp get_task(client, id, deadline) do
-    with {:ok, result} <- task_request(client, "tasks/get", id, deadline),
-         do: Protocol.task_state(result, id)
-  end
-
-  defp task_request(client, method, id, deadline) do
-    if Protocol.task_id?(id) do
-      request = {:task_request, method, id, deadline, Trace.capture()}
-      ServerCall.call(client, request, :infinity, :result_unconfirmed)
-    else
-      {:error, :invalid_request}
-    end
-  end
-
-  defp dispatch_tool(client, name, arguments) do
-    case request_tool(client, {:call_tool, name, arguments}) do
-      {:discover_routing, owner} ->
-        case call_routed_tool(owner, name, arguments, :route) do
-          :catalogue_stale -> call_routed_tool(owner, name, arguments, :refresh_route)
-          reply -> reply
-        end
-
-      reply ->
-        reply
-    end
+    tool_receipt(reply)
   end
 
   defp call_routed_tool(client, name, arguments, mode) do
@@ -1794,7 +1768,7 @@ defmodule ExAgent.MCP.Client do
     end
 
     reconcile = fn _key, %{"task_id" => id} ->
-      reconcile_task_result(client, id, {image?, validator})
+      Tasks.reconcile_result(client, id, {image?, validator})
     end
 
     tool = Protocol.to_tool(spec, call, binding, reconcile)
@@ -1855,7 +1829,7 @@ defmodule ExAgent.MCP.Client do
         {:call_known_tool, name, args, routing, validator, nil, mode != :sync},
         span
       )
-      |> complete_tool(mode)
+      |> Tasks.complete(mode)
     end)
     |> tool_receipt()
     |> case do
@@ -1865,96 +1839,6 @@ defmodule ExAgent.MCP.Client do
       reply -> reply
     end
   end
-
-  defp complete_tool({:remote_task, _, task, _, _}, :defer) do
-    {:defer, %{"task_id" => task["taskId"], "poll_interval_ms" => poll_interval(task)}}
-  end
-
-  defp complete_tool(reply, _mode), do: await_tool(reply)
-
-  defp await_tool({:remote_task, client, task, deadline, projection}),
-    do: poll_task(client, task, deadline, projection)
-
-  defp await_tool(reply), do: reply
-
-  defp poll_task(client, task, deadline, projection) do
-    delay = if task["status"] == "working", do: poll_interval(task), else: 0
-
-    if delay >= deadline - HTTP.now() do
-      {:error, {:result_unconfirmed, :timeout}}
-    else
-      if delay > 0, do: Process.sleep(delay)
-
-      case get_task(client, task["taskId"], deadline) do
-        {:ok, %{"status" => "working"} = next} ->
-          poll_task(client, next, deadline, projection)
-
-        {:ok, %{"status" => "input_required"}} ->
-          {:error, {:result_unconfirmed, :mcp_task_input_required}}
-
-        {:ok, terminal} ->
-          task_result(terminal, projection)
-
-        {:error, {:result_unconfirmed, _}} = error ->
-          error
-
-        {:error, reason} ->
-          {:error, {:result_unconfirmed, reason}}
-      end
-    end
-  end
-
-  defp poll_interval(task),
-    do: max(Map.get(task, "pollIntervalMs", @default_task_poll_interval), 10)
-
-  defp task_result(%{"status" => "completed", "result" => result}, {image?, validator}) do
-    case result
-         |> Protocol.project_tool_result(image?, true, validator)
-         |> Protocol.validate_tool_result() do
-      {:error, reason} -> {:error, {:result_unconfirmed, reason}}
-      reply -> reply
-    end
-  end
-
-  defp task_result(%{"status" => "failed", "error" => %{"code" => code}}, _) do
-    if code in [Modern.unconfirmed_effect_code(), Protocol.unconfirmed_effect_code()],
-      do: {:error, :result_unconfirmed},
-      else: {:error, {:jsonrpc_error, code}}
-  end
-
-  defp task_result(%{"status" => "cancelled"}, _), do: {:error, :mcp_task_cancelled}
-
-  defp reconcile_task_result(client, id, projection) do
-    with {:ok, %{"status" => status} = task} when status in ["completed", "failed", "cancelled"] <-
-           get_task(client, id) do
-      case task_result(task, projection) do
-        {:ok, value} ->
-          confirmed_task("succeeded", value)
-
-        {:content, parts} ->
-          confirmed_task("succeeded", %Tool.Content{parts: parts})
-
-        {:tool_error, text} ->
-          confirmed_task("tool_error", text)
-
-        {:tool_result_schema_error, _} ->
-          confirmed_task("tool_error", Tool.Result.schema_error())
-
-        {:error, {:jsonrpc_error, _}} ->
-          confirmed_task("failed", "The remote MCP task failed.")
-
-        {:error, :mcp_task_cancelled} ->
-          confirmed_task("failed", "The remote MCP task was cancelled.")
-
-        _ ->
-          :unknown
-      end
-    else
-      _ -> :unknown
-    end
-  end
-
-  defp confirmed_task(status, data), do: {:confirmed, %{"status" => status, "data" => data}}
 
   defp fail_all(state, reason) do
     state = %{state | ready: false, buffer: "", catalogue_cache: %CatalogueCache{}}

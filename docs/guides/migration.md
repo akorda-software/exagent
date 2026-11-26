@@ -1355,8 +1355,30 @@ tools become context-aware writes with a read-only reconciler. Restore
 existing runs with the discovery profile used to write their tool fingerprint.
 For a new root C7 run, use `Continuation.pending/2` and
 `Continuation.reconcile_tool/4` to resolve a stored task before resuming.
-For direct calls that need a handle, use `MCP.Client.start_tool/3`.
+Move direct calls to `start_tool/3`, `get_task/2` and `cancel_task/2` from
+`MCP.Client` to `MCP.Client.Tasks`. Pass the same client, arguments and task
+IDs. The client option and automatic polling through `MCP.Client.call_tool/3`
+keep their existing behaviour. A `-32602` response to a Task lookup or
+cancellation now returns `{:error, :mcp_task_unknown}`. Reconcile its original
+effect with independent evidence.
 [MCP Tasks](mcp.md#call-long-running-mcp-tools)
+· [Operator recovery](mcp.md#reconcile-a-task-the-peer-no-longer-knows)
+
+### Handle MCP authorization challenges
+
+Add a match for `{:error, {:authorization_required, challenge}}` to HTTP
+callers that handled only `:unauthorized` and `:forbidden`. Those atoms still
+cover responses without a valid Bearer challenge. The host gets a token
+using the challenge and updates the source read by `:headers_provider`.
+Retry the rejected operation once and return its receipt. Reconcile an
+unconfirmed effect before issuing another tool call.
+
+To publish RFC 9728 metadata on the server, add `:protected_resource` to
+the Plug options and mount its well-known route for public GETs. Update
+the host's `:authorize` to verify Bearer tokens for that resource and
+return the missing, invalid or insufficient-scope result.
+[Client recovery](mcp.md#handle-an-http-authorization-challenge)
+· [Protected resources](mcp.md#publish-oauth-protected-resource-metadata)
 
 ### Handle malformed MCP stdio requests
 

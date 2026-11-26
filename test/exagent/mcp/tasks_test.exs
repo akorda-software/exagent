@@ -5,8 +5,10 @@ defmodule ExAgent.MCP.TasksTest do
   alias ExAgent.Continuation.DeferredCall
   alias ExAgent.Coordination.{Composition, Flow}
   alias ExAgent.MCP.Client
+  alias ExAgent.MCP.Client.Tasks
   alias ExAgent.Message.Part.{ToolCall, ToolReturn}
   alias ExAgent.Models.Test, as: TestModel
+  alias ExAgent.Test.DocumentationSnippet
   alias ExAgent.Test.MCPHTTPServer, as: Peer
 
   @capability "io.modelcontextprotocol/tasks"
@@ -93,7 +95,7 @@ defmodule ExAgent.MCP.TasksTest do
     assert {:error, {:result_unconfirmed, :unsupported_result_type}} =
              Client.call_tool(client, "echo", %{"text" => "start"})
 
-    assert {:error, :mcp_tasks_unavailable} = Client.get_task(client, @task_id)
+    assert {:error, :mcp_tasks_unavailable} = Tasks.get_task(client, @task_id)
     assert ["tools/call"] == Enum.map(tool_requests(remote), &method/1)
   end
 
@@ -144,6 +146,14 @@ defmodule ExAgent.MCP.TasksTest do
          %{remote: remote, store: store} do
       verify_restart_and_recovery(remote, store)
     end
+
+    @tag backend: backend
+    if backend != :ets, do: @tag(:postgres)
+
+    test "a forgotten task on #{backend} requires independent evidence after cancellation",
+         %{remote: remote, store: store} do
+      verify_forgotten_task(remote, store)
+    end
   end
 
   defp verify_restart_and_recovery(remote, store) do
@@ -191,6 +201,66 @@ defmodule ExAgent.MCP.TasksTest do
     assert Enum.all?(tl(tool_requests(remote)), &(&1.json["params"]["taskId"] == @task_id))
   end
 
+  # QA-w28a M2: a lookup rejection leaves the original execution uncertain.
+  defp verify_forgotten_task(remote, store) do
+    install(remote, fn
+      "tools/call", id -> created(id)
+      "tasks/get", id -> rpc_error(id, -32602, "Unknown task")
+    end)
+
+    client = connect(remote)
+    {:ok, [tool]} = Client.tools(client)
+    assert {:ok, %{status: :paused}} = ExAgent.run(agent(tool), "render", continuation(store))
+    assert {:ok, [%DeferredCall{} = call]} = Continuation.pending(store, "run")
+    assert {:error, :mcp_task_unknown} = Tasks.get_task(client, call.meta["task_id"])
+    assert {:error, :execution_uncertain} = reconcile(store, call, admin(call, tool))
+    assert {:ok, [%DeferredCall{revision: revision}]} = Continuation.pending(store, "run")
+    assert revision == call.revision
+
+    assert {:ok, %{status: :uncertain, pending: 1}} =
+             Continuation.decide(store, "run", :cancel,
+               record_id: call.record_id,
+               revision: revision,
+               operation_id: "cancel-forgotten",
+               actor: :host,
+               authorize: fn :host, :cancel, _ -> {:ok, "host"} end
+             )
+
+    assert {:ok, [%DeferredCall{} = stuck]} = Continuation.pending(store, "run")
+    assert {:error, :execution_uncertain} = reconcile(store, stuck, admin(stuck, tool))
+
+    snippet =
+      DocumentationSnippet.block(
+        "docs/guides/mcp.md",
+        "### Reconcile a task the peer no longer knows"
+      )
+
+    bindings = [
+      store: store,
+      call: stuck,
+      tool: tool,
+      operation_id: "operator-evidence",
+      actor: :host,
+      authorize: admin(stuck, tool)[:authorize],
+      lookup_terminal_evidence: fn key, @task_id when is_binary(key) -> {:ok, :failed} end
+    ]
+
+    assert {{:error, :execution_uncertain}, _} =
+             DocumentationSnippet.eval(
+               snippet,
+               Keyword.put(bindings, :lookup_terminal_evidence, fn _, _ -> :unknown end)
+             )
+
+    assert {{:ok, %{status: :cancelled, continuation: nil, pending: 0}}, _} =
+             DocumentationSnippet.eval(snippet, bindings)
+
+    assert {{:ok, %{replayed: true}}, _} = DocumentationSnippet.eval(snippet, bindings)
+    assert {:ok, []} = Continuation.pending(store, "run")
+
+    assert ["tools/call", "tasks/get", "tasks/get", "tasks/get"] ==
+             Enum.map(tool_requests(remote), &method/1)
+  end
+
   test "a cut before the creation ack leaves no handle and does not dispatch a second call",
        %{remote: remote, store: store} do
     install(remote, fn "tools/call", id -> cut(created(id)) end)
@@ -219,17 +289,81 @@ defmodule ExAgent.MCP.TasksTest do
     client = connect(remote)
 
     assert {:task, %{"taskId" => @task_id}} =
-             Client.start_tool(client, "echo", %{"text" => "start"})
+             Tasks.start_tool(client, "echo", %{"text" => "start"})
 
-    assert :ok = Client.cancel_task(client, @task_id)
+    assert :ok = Tasks.cancel_task(client, @task_id)
 
     assert {:ok, %{"taskId" => @task_id, "status" => "completed", "result" => result}} =
-             Client.get_task(client, @task_id)
+             Tasks.get_task(client, @task_id)
 
     assert result == tool_result()
 
     assert ["tools/call", "tasks/cancel", "tasks/get"] ==
              Enum.map(tool_requests(remote), &method/1)
+  end
+
+  test "an authorization challenge while polling cannot confirm the original effect",
+       %{remote: remote} do
+    challenge = %{
+      resource_metadata: "https://mcp.example.test/.well-known/oauth-protected-resource",
+      scope: "task:read",
+      error: "insufficient_scope"
+    }
+
+    install(remote, fn
+      "tools/call", id ->
+        created(id)
+
+      "tasks/get", _ ->
+        {403,
+         [
+           {"www-authenticate",
+            ~s(Bearer resource_metadata="#{challenge.resource_metadata}", scope="task:read", error="insufficient_scope")}
+         ], ""}
+    end)
+
+    client = connect(remote)
+    assert {:error, {:authorization_required, ^challenge}} = Tasks.get_task(client, @task_id)
+
+    assert {:error, {:result_unconfirmed, {:authorization_required, ^challenge}}} =
+             Client.call_tool(client, "echo", %{"text" => "start"})
+
+    assert ["tasks/get", "tools/call", "tasks/get"] ==
+             Enum.map(tool_requests(remote), &method/1)
+  end
+
+  test "unknown task IDs are distinct from the task's own execution error", %{remote: remote} do
+    install(remote, fn
+      "tools/call", id -> created(id)
+      "tasks/get", id -> rpc_error(id, -32602, "Task has expired")
+      "tasks/cancel", id -> rpc_error(id, -32602, "Unknown task")
+    end)
+
+    client = connect(remote)
+    assert {:error, :mcp_task_unknown} = Tasks.cancel_task(client, @task_id)
+
+    assert {:error, {:result_unconfirmed, :mcp_task_unknown}} =
+             Client.call_tool(client, "echo", %{"text" => "start"})
+
+    assert ["tasks/cancel", "tools/call", "tasks/get"] ==
+             Enum.map(tool_requests(remote), &method/1)
+
+    install(remote, fn
+      "tools/call", id ->
+        created(id)
+
+      "tasks/get", id ->
+        result =
+          Map.put(task(@task_id, "failed"), "error", %{
+            "code" => -32602,
+            "message" => "Invalid args"
+          })
+
+        Peer.json(id, complete(result))
+    end)
+
+    assert {:error, {:jsonrpc_error, -32602}} =
+             Client.call_tool(client, "echo", %{"text" => "start"})
   end
 
   test "C7 leaves a cancelled run closed after the remote task settles", %{
@@ -256,7 +390,7 @@ defmodule ExAgent.MCP.TasksTest do
                authorize: fn :host, :cancel, _ -> {:ok, "host"} end
              )
 
-    assert :ok = Client.cancel_task(client, @task_id)
+    assert :ok = Tasks.cancel_task(client, @task_id)
     assert {:ok, [%DeferredCall{} = call]} = Continuation.pending(store, "run")
     assert {:error, :execution_uncertain} = reconcile(store, call, admin(call, tool))
 
@@ -406,6 +540,15 @@ defmodule ExAgent.MCP.TasksTest do
     }
 
   defp complete(result), do: Map.put(result, "resultType", "complete")
+
+  defp rpc_error(id, code, message) do
+    {200, [{"content-type", "application/json"}],
+     Jason.encode!(%{
+       "jsonrpc" => "2.0",
+       "id" => id,
+       "error" => %{"code" => code, "message" => message}
+     })}
+  end
 
   defp cut({200, _, bytes}) do
     {:plug,

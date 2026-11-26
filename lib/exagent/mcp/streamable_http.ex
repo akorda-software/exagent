@@ -1,7 +1,7 @@
 defmodule ExAgent.MCP.StreamableHTTP do
   @moduledoc false
   alias ExAgent.Continuation.Record
-  alias ExAgent.MCP.{Modern, Protocol, Routing, Trace}
+  alias ExAgent.MCP.{Authorization, Modern, Protocol, Routing, Trace}
   alias __MODULE__.{Direct, Message, SSE}
   import ExAgent.CallTimeout, only: [is_finite_timeout: 1]
 
@@ -477,8 +477,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
   defp receive_current({:status, status}, acc) do
     error =
       cond do
-        status == 401 -> :unauthorized
-        status == 403 -> :forbidden
+        status in [401, 403] -> nil
         status == 404 and not is_nil(acc.session) -> :session_expired
         acc.phase == :delete and status in [200, 202, 204, 405] -> nil
         acc.phase == :control and status == 202 -> nil
@@ -538,6 +537,9 @@ defmodule ExAgent.MCP.StreamableHTTP do
         {:halt, %{acc | error: :invalid_content_type}}
     end
   end
+
+  defp receive_final_headers(headers, %{status: status} = acc) when status in [401, 403],
+    do: {:halt, %{acc | error: Authorization.denial(status, headers)}}
 
   defp receive_final_headers(headers, acc) do
     types = for {k, v} <- headers, String.downcase(k) == "content-type", do: v
@@ -675,6 +677,11 @@ defmodule ExAgent.MCP.StreamableHTTP do
     do: send(owner, {:mcp_catalogue_changed, generation, id, self()})
 
   defp response_result(_acc, {:error, {:result_unconfirmed, _}} = error), do: error
+
+  # A status line alone does not acknowledge rejection. Both transports must
+  # deliver the final header block before we can return an authorization receipt.
+  defp response_result(%{status: status, error: nil}, _result) when status in [401, 403],
+    do: {:error, {:result_unconfirmed, :http_transport_error}}
 
   defp response_result(
          %{phase: phase, status: status, body_started?: started?} = acc,

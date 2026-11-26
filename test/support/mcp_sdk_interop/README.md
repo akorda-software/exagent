@@ -1,5 +1,19 @@
 # Official MCP SDK interoperability
 
+## HTTP authorization challenges
+
+Use the verified Python SDK `mcp==2.2.0` venv from the June 2025 harness.
+The probe starts the SDK's authenticated Streamable HTTP resource server on
+an ephemeral loopback listener. It reads the SDK's 401 and 403 challenges
+and metadata, then rotates synthetic credentials on the same client before a
+single explicit retry. The SDK emits `resource_metadata` and `error`. This
+version leaves `scope` absent in the challenge.
+
+```bash
+EXAGENT_OFFLINE=1 MIX_ENV=test MCP_SDK_PYTHON=/absolute/path/to/venv/bin/python \
+  mix test --warnings-as-errors test/support/mcp_sdk_interop/authorization_probe.exs
+```
+
 ## July 2026 Streamable HTTP
 
 The loopback probe uses the official TypeScript SDK 2.4.0 with Node.js.
