@@ -220,7 +220,9 @@ still own the initial frame with no effects. Jobs with dynamic instructions,
 capability instruction or request hooks, or a progress callback keep their
 claim for host recovery. Those callbacks can have effects before the quota gate.
 Once its lease expires, the held job reports `:recovery_required`.
-`Job.error` can show `"rate_limited (… ms), host recovery required"`.
+`Job.diagnostic` reports `%{type: "rate_limited", wait_ms: wait}`.
+`Job.error` provides display text for the same cause.
+An unknown delay is `:unknown` in the diagnostic and keeps the claim for recovery.
 Inspect the journal and verify the preparation effects before acting. If
 it is safe to repeat preparation, use authorized
 `Continuation.recover/3` with the expired claim's record ID and revision,
@@ -229,9 +231,17 @@ preparation must not be repeated, authorize a cancellation instead. Use
 the current journal revision and reconcile any unconfirmed intents.
 [C7 recovery](../durability-and-approvals.md#recover-uncertainty-explicitly)
 
+If the quota Repo is missing SQL 1, the claim stays held with
+`%{type: "rate_limiter_migration_required", version: 1}` in `Job.diagnostic`.
+The first request is refused before a model intent or dispatch. Held
+refusals have `retry_at: nil` and the delivery completes without snoozing.
+Apply the quota migration, recover the expired claim and wake the same ID.
+[Quota migration](../migration.md#share-provider-quotas-in-postgresql)
+
 After release the job is `:ready`. The worker returns `{:snooze, seconds}`
 to Oban, which keeps the delivery scheduled without spending an attempt.
-An integer wait is in milliseconds. The worker bounds it by the earlier of
+Read `Job.retry_at` for its scheduled UTC `DateTime`. An integer wait in
+the diagnostic is in milliseconds. The worker bounds it by the earlier of
 the job's ID expiry and the stored C7 deadline. The wake time uses the Store
 clock and survives a worker restart or an early duplicate delivery. The
 worker rounds the delay up to whole seconds, at most one day per snooze.
@@ -245,7 +255,7 @@ recovery and records the refusal with no quota retry time.
 A certified `:deadline_exceeded` or exhaustion of the job's active-time
 budget closes the first attempt as `:expired`. If the job's wall deadline
 arrives while it waits, the next delivery records expiry and delivers any
-configured terminal notice. Read `Job.error` for the bounded diagnostic,
+configured terminal notice. Read `Job.error` for display text,
 including `"rate_limited (… ms)"` while scheduled and `"deadline_exceeded"`
 on expiry. An expiry after a quota refusal also includes the refusal.
 An admitted model or tool intent requires the usual C7 recovery if its

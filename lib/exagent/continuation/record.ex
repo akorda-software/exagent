@@ -1010,7 +1010,8 @@ defmodule ExAgent.Continuation.Record do
             (effect["state"] == "running" or effect["outcome"]["data"]["phase"] == "raw")
         end)
 
-  defp tree_children(e) do
+  @doc false
+  def tree_children(e) do
     case get_in(e, ["progress", "runtime"]) do
       %{"frame_version" => version, "children" => children}
       when version in [3, 10, 11] and is_map(children) ->

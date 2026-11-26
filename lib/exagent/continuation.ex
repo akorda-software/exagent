@@ -20,10 +20,12 @@ defmodule ExAgent.Continuation do
   `:reconcile_model`, `:retry_effect` or `:acknowledge_history`, so a policy can
   approve without authorizing edits. `target` is a map with `:id`, `:record_id`,
   `:revision`, `:operation_id`, `:run_id`, `:call_id`, `:tool_name`,
-  `:definition`, `:policy`, `:original_args`, `:args`, `:message` and `:result`
+  `:definition`, `:policy`, `:leaf`, `:original_args`, `:args`, `:message` and `:result`
   (nil when they do not apply). `:record` is the current record for
   diagnostics only; its fields are not a compatibility contract. Recovery
-  operations also receive the exact data proposal as `:payload`. Only the
+  operations also receive the exact data proposal as `:payload`. The
+  `:leaf` of an effect comes from its saved node, and `:definition` and
+  `:policy` without a leaf qualifier retain their existing scope. Only the
   bounded string actor ID is persisted, never the actor context or callback.
   """
   alias ExAgent.{Options, Retention, Store, Tool}
@@ -76,11 +78,26 @@ defmodule ExAgent.Continuation do
           pending: non_neg_integer()
         }
 
+  @typedoc """
+  Versioned configuration of the agent node that owns an effect. The path
+  starts with the workflow step or branch ID, if applicable, followed by
+  delegation tool names in order. A root agent has an empty path. Repeated
+  invocations on the same path have distinct run IDs.
+  """
+  @type effect_leaf :: %{
+          path: [String.t()],
+          definition: versioned_reference(),
+          policy: versioned_reference(),
+          model_ref: versioned_reference(),
+          output_ref: versioned_reference() | nil
+        }
+
   @typedoc "Journal metadata for one effect."
   @type effect_summary :: %{
           effect_id: String.t(),
           kind: :tool | :model,
           run_id: String.t(),
+          leaf: effect_leaf() | nil,
           call_id: String.t() | nil,
           call_ref: String.t() | nil,
           tool_name: String.t() | nil,
@@ -346,11 +363,14 @@ defmodule ExAgent.Continuation do
   reference, including destinations the run has yet to visit.
 
   `:continuation` is the exact reference to pass to resume when the record
-  is `:ready` or `:approved`. It is `nil` in every other state. Resume still
-  checks the saved revision and the host's runtime bindings.
+  is `:ready` or `:approved`. Completed, failed, cancelled and expired
+  workflows also supply this reference for a read through their `resume/3`.
+  In other states it is `nil`. Resume checks the saved revision and the
+  host's runtime bindings.
 
   Effects summarize the journal without tool arguments or results. Each
-  carries the opaque `:call_ref` of its call. To inspect the stored body,
+  carries its owning `:leaf` when the journal identifies the node and the
+  opaque `:call_ref` of a tool call. To inspect the stored body,
   pass `diagnostics: true` and read `:record`. The body uses the internal
   persistence schema. Invalid options raise `ArgumentError`.
 
@@ -368,12 +388,14 @@ defmodule ExAgent.Continuation do
       e = record["execution"]
       summary = RunHeader.summary(record)
 
+      kind = kind(record)
+
       details =
         Map.merge(summary, %{
-          kind: kind(record),
+          kind: kind,
           record_id: record["record_id"],
           run_id: e["run_id"],
-          continuation: resumable_reference(record, id, summary.status),
+          continuation: read_reference(record, id, kind, summary.status),
           definition: e["definition"],
           policy: e["policy"],
           handoff_policies: HandoffJournal.policy_references(e["progress"]["runtime"]),
@@ -1017,10 +1039,15 @@ defmodule ExAgent.Continuation do
   defp invalid(operation) when operation in [:recover, :acknowledge_history], do: :invalid_command
 
   defp effect_fields(record, %{"effect_id" => effect_id} = payload) do
-    case record["execution"]["effects"][effect_id] do
+    execution = record["execution"]
+
+    case execution["effects"][effect_id] do
       %{"intent" => intent} ->
+        {leaf_run_id, _} = effect_identity(execution, effect_id, intent)
+
         %{
-          run_id: intent["payload"]["run_id"] || record["execution"]["run_id"],
+          run_id: intent["payload"]["run_id"] || execution["run_id"],
+          leaf: effect_leaf(execution, leaf_run_id),
           call_id: intent["call_id"],
           tool_name: intent["payload"]["tool_name"],
           result: if(intent["kind"] == "tool", do: payload["outcome"])
@@ -1057,8 +1084,9 @@ defmodule ExAgent.Continuation do
   In addition to the options of `recover/3`, pass the trusted target `:agent`
   and its `:continuation` references/model codec (both required). For a child
   or workflow step use that leaf's agent and its `:definition`, `:policy`,
-  `:model_ref` and `:model_codec`. For a workflow, first recover the expired
-  claim. The reply stays `:uncertain` while any other effect is unconfirmed.
+  `:model_ref` and `:model_codec`. Resolve them from the effect's `:leaf` in
+  `get/2`. For a workflow, first recover the expired claim. The reply stays
+  `:uncertain` while any other effect is unconfirmed.
   A closed workflow rejects new reconciliation with `:invalid_transition`.
   The authorizer receives a portable proposal after its data checks and before
   the codec, Model's no-IO resume preflight, and output profile checks. An
@@ -1189,6 +1217,12 @@ defmodule ExAgent.Continuation do
 
   defp resumable_reference(_, _, _), do: nil
 
+  defp read_reference(record, id, kind, state)
+       when kind in [:composition, :flow] and state in [:completed, :failed, :cancelled, :expired],
+       do: Record.runtime_reference(record, id)
+
+  defp read_reference(record, id, _, state), do: resumable_reference(record, id, state)
+
   defp binding?(opts),
     do:
       Record.text?(opts[:record_id]) and Record.text?(opts[:operation_id]) and
@@ -1243,6 +1277,7 @@ defmodule ExAgent.Continuation do
         tool_name: nil,
         definition: e["definition"],
         policy: e["policy"],
+        leaf: nil,
         original_args: nil,
         args: nil,
         message: nil,
@@ -1303,15 +1338,13 @@ defmodule ExAgent.Continuation do
       outcome = effect["outcome"]
       tool? = intent["kind"] == "tool"
 
-      {run_id, call_ref} =
-        if tool?,
-          do: ToolEvidence.effect_call_identity(e, id, intent),
-          else: {payload["run_id"] || e["run_id"], nil}
+      {run_id, call_ref} = effect_identity(e, id, intent)
 
       %{
         effect_id: id,
         kind: if(tool?, do: :tool, else: :model),
         run_id: run_id,
+        leaf: effect_leaf(e, run_id),
         call_id: intent["call_id"],
         call_ref: call_ref,
         tool_name: if(tool?, do: payload["tool_name"]),
@@ -1323,6 +1356,43 @@ defmodule ExAgent.Continuation do
           ),
         args_source: args_source(e, intent)
       }
+    end
+  end
+
+  defp effect_identity(execution, id, %{"kind" => "tool"} = intent),
+    do: ToolEvidence.effect_call_identity(execution, id, intent)
+
+  defp effect_identity(execution, _id, intent),
+    do: {intent["payload"]["run_id"] || execution["run_id"], nil}
+
+  defp effect_leaf(execution, run_id) do
+    root = execution["run_id"]
+    children = Record.tree_children(execution)
+    node = if run_id == root, do: execution, else: children[run_id]
+
+    with %{"definition" => definition, "policy" => policy, "model_ref" => model_ref} <- node,
+         path when is_list(path) <- effect_path(root, run_id, children, []) do
+      %{
+        path: path,
+        definition: definition,
+        policy: policy,
+        model_ref: model_ref,
+        output_ref: node["output_ref"]
+      }
+    else
+      _ -> nil
+    end
+  end
+
+  defp effect_path(root, root, _, path), do: path
+
+  defp effect_path(root, run_id, children, path) do
+    with {%{"parent_run_id" => parent} = child, remaining} <- Map.pop(children, run_id),
+         segment when is_binary(segment) <-
+           child["link"]["step_id"] || child["link"]["tool_name"] || child["call"]["tool_name"] do
+      effect_path(root, parent, remaining, [segment | path])
+    else
+      _ -> nil
     end
   end
 

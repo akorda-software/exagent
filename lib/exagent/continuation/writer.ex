@@ -1273,7 +1273,7 @@ defmodule ExAgent.Continuation.Writer do
           {reply, s} = write(s, "job_refuse_request", payload)
           {:reply, ok(reply), s}
 
-        JobAdmission.quota_wait?(refusal) ->
+        JobAdmission.hold?(refusal) ->
           payload = worker(s, %{"refusal" => refusal})
 
           # Keep the receipt capacity reserved for recovery and terminal writes.

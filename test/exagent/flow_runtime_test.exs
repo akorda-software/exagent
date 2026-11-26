@@ -153,7 +153,7 @@ defmodule ExAgent.FlowRuntimeTest do
 
       assert [%{status: :failed}] = result.steps
 
-      assert {:ok, %{effects: effects, status: :failed, record: record}} =
+      assert {:ok, %{effects: effects, status: :failed, record: record, continuation: reference}} =
                Continuation.get(c.store, "flow", diagnostics: true)
 
       refute Enum.any?(effects, &(&1.kind == :tool))
@@ -166,7 +166,7 @@ defmodule ExAgent.FlowRuntimeTest do
 
       assert {:error,
               %ExAgent.RunError{reason: {:workflow_failed, %{"code" => "tool_requires_deferral"}}}} =
-               module.resume(definition, result.continuation, continuation: c.config)
+               module.resume(definition, reference, continuation: c.config)
 
       refute_received {:effect, "render", _}
     end

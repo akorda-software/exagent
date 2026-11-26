@@ -2,7 +2,7 @@ defmodule ExAgent.DelegationRuntimeTest do
   use ExUnit.Case, async: true
   alias ExAgent.Coordination.Composition
   alias ExAgent.Continuation.Record
-  alias ExAgent.{Store, Tool}
+  alias ExAgent.{Continuation, Store, Tool}
   alias ExAgent.Message.Part.ToolCall
 
   defp ref(id), do: %{"id" => id, "version" => "1"}
@@ -197,6 +197,20 @@ defmodule ExAgent.DelegationRuntimeTest do
 
     assert Enum.all?(root["tool_batches"], fn {_, b} -> not is_nil(b["consumption"]) end)
 
+    assert {:ok, %{status: :completed, effects: effects, continuation: reference}} =
+             Continuation.get(c.store, "run")
+
+    delegated = %{
+      path: ["B", "delegate"],
+      definition: descriptor.definition,
+      policy: descriptor.policy,
+      model_ref: descriptor.model_ref,
+      output_ref: nil
+    }
+
+    assert Enum.count(effects, &(&1.leaf == delegated and &1.kind == :model)) == 2
+    assert Enum.count(effects, &(&1.leaf == delegated and &1.kind == :tool)) == 1
+
     # Terminal projection must not require the delegated host or reload any codec.
     closed_steps =
       Enum.map(definition.steps, fn step ->
@@ -210,7 +224,7 @@ defmodule ExAgent.DelegationRuntimeTest do
       end)
 
     assert {:ok, projected} =
-             Composition.resume(%{definition | steps: closed_steps}, result.continuation,
+             Composition.resume(%{definition | steps: closed_steps}, reference,
                continuation: c.config
              )
 

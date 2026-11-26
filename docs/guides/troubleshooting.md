@@ -62,8 +62,8 @@ nonzero in the same case.
 For shared provider quotas, set `quota_repo: MyApp.Repo` in the same
 configuration. Match the Repo and search path used by the limiter.
 Run `Mix.Tasks.Exagent.Doctor.run(["--check-quota", "--json"])` in the
-running host. The `quota.postgres` row checks the quota tables and columns
-without reading attempts or cooldowns. If the schema is missing, its
+running host. The `quota.postgres` row checks the quota tables, columns and
+indexes without reading attempts or cooldowns. If the schema is missing, its
 details contain `rate_limiter_migration_required` and version 1. Follow
 the quota migration and rerun the check on the same Repo.
 [Quota migration](migration.md#share-provider-quotas-in-postgresql)

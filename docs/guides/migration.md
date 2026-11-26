@@ -69,13 +69,20 @@ end
 
 If a run or cooldown reset reports `{:rate_limiter_migration_required, 1}`,
 apply that migration on the Repo's search path. Admission validates the
-same quota tables and columns as Doctor before granting a permit. If
-quota migration 1 is already recorded and `usage_quality` is missing,
-reapply the up statements in a new locked host migration. They add
-the nullable `usage_quality text` column if needed and preserve existing
-charges and cooldowns. Check the same Repo using Doctor's `:quota_repo`
-setting and `--check-quota`. An unconfirmed reset still requires
-reconciliation.
+same quota tables, columns and indexes as Doctor before granting a permit.
+If SQL 1 is already recorded, reapply the up statements in a new locked host
+migration. They rebuild missing schema objects and retain surviving evidence.
+Check the same Repo using Doctor's `:quota_repo` setting and `--check-quota`.
+An unconfirmed reset still requires reconciliation.
+
+Upgrade participating limiters before applying a repair. When `charged_until`
+is lost, it is restored to the surviving retention deadline. Missing token
+estimates without a surviving usage count block token-limited admission
+while those charges are live. A lost bucket has no recoverable attribution.
+The repair retains its rows under surrogate keys and holds admission across
+the quota tables until that evidence expires. A lost cooldown deadline
+defaults to infinity. Use trusted backup data or reconcile that cooldown
+before clearing it.
 Other versions, a missing version and unsupported directions raise
 `ArgumentError` in `migration_sql/2`.
 
@@ -1007,16 +1014,17 @@ acting again.
 
 `use ExAgent.Jobs.Durable` now schedules a quota refusal certified before
 the first model intent. A deferred job reads as `:ready` and retains its
-bounded cause in `Job.error`. A deadline closes it with `:expired` and
-`"deadline_exceeded"` in the diagnostic. Let the generated `perform/1`
-return its Oban snooze, and display the job state from `Durable.status/2`.
-The existing schema and job arguments work as-is.
+cause in `Job.diagnostic` along with its scheduled UTC `Job.retry_at`. Read
+`Job.error` for display text. A certified deadline closes the job as
+`:expired`. Let the generated `perform/1` return its Oban snooze, and
+display the job state from `Durable.status/2`.
 
-Use authorized C7 recovery on claims held by the earlier behavior. Inspect
-the record and host callbacks first, then wake the same ID if it is safe.
-New deliveries can defer a refusal when they can certify that preparation
-is safe to repeat. If preparation can have effects, the held claim reports
-the bounded quota cause in `Job.error`, with `"host recovery required"`.
+Held claims report the refusal and need authorized C7 recovery. Apply
+quota SQL 1 if `Job.diagnostic.type` is `"rate_limiter_migration_required"`.
+Inspect the record and host callbacks, recover the expired claim, then wake
+the same ID if repeating preparation is safe. Upgrade C7 readers before
+enabling these writes. The new reader accepts the earlier `job_refusal`
+shape, and the Job admission schema and arguments work as-is.
 [Quota handling in the Oban worker](recipes/continuation-jobs.md#handle-provider-quota-refusals)
 
 ### Declare a TestModel profile
@@ -1087,14 +1095,14 @@ direct step ID as `:step` to Eval's `judge` and `tool_called` evaluators.
 
 Use `Continuation.reconcile_model/5` after recovering a Flow or Composition
 claim if the host has the complete response and portable model state. Pass
-the affected leaf's agent and continuation binding. When the reply is ready,
-use its `:continuation` as the reference to `Flow.resume/3` or
-`Composition.resume/3`.
+the affected leaf's agent and continuation binding. Resolve them from
+`get/2` effects using `:leaf`. The authorizer can use the same projection
+from its target. When the reply is ready, use its `:continuation` to resume.
 
 If only model requests remain uncertain, `decide/4` can return `:cancelled`
-or `:expired` with no resume reference. Build the current reference from
-`get/2` using `:id`, `:record_id`, `:revision`, `:run_id` and `version: 1`.
-A terminal read returns `RunError.partial`
+or `:expired`. Take the terminal `:continuation` from `get/2` and pass it
+to `Flow.resume/3` or `Composition.resume/3`. A terminal read of a closure
+returns `RunError.partial`
 with the confirmed steps and marks unfinished started steps `:cancelled`.
 Archive any needed evidence before explicitly pruning the terminal.
 
@@ -1567,7 +1575,7 @@ Update administrative code:
 | `get/2` was `:approved` after `recover` or `reconcile` | `:ready`; `:approved` means the last write was a decision or a supplied result. |
 | `:record` in `Continuation.get/2` or `Server.continuation/1` | Read operator metadata by default. Use `Continuation.get(store, id, diagnostics: true)` or `Server.continuation(server, diagnostics: true)` for the body. |
 | `Server.decide(server, decision, opts)` by ID | `Server.pending(server)`, then `Server.decide(server, request, decision, opts)`, or `Server.decide(server, :run, :cancel \| :expire, opts)`. |
-| Reading `record["execution"]["effects"]` | `get/2` `:effects` (`effect_id`, `kind`, `run_id`, `call_id`, `tool_name`, `phase`, `state`, `status`, `args_source`). |
+| Reading `record["execution"]["effects"]` | Read `get/2` `:effects` for journal metadata, including each effect's owning `:leaf` when known. |
 | An unknown, duplicate or missing option returned an error tuple | `ArgumentError` before any read or authorization. |
 | A lost reply from an earlier run replayed its receipt | `:conflict` once the next `start` compacted that run's receipts; read `get/2`. |
 | `list_runs/2` entries with `:pending_approvals` | `:pending` (open approvals plus deferred calls). |

@@ -51,9 +51,9 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 - A confirmed missing shared quota schema reports
   `{:rate_limiter_migration_required, 1}` in the run error and cooldown reset.
-  Admission verifies all quota columns before granting a permit. Reapply
-  quota migration 1 up statements on the limiter Repo's search path to
-  restore a missing `usage_quality` column and preserve charges. Invalid
+  Admission verifies quota columns and indexes before granting a permit.
+  Reapply quota migration 1 up statements on the limiter Repo's search path
+  to restore missing objects while retaining surviving quota evidence. Invalid
   `migration_sql/2` versions raise `ArgumentError`. Doctor can check that
   schema with `--check-quota` and the configured `:quota_repo`.
   [Migration](guides/migration.md#share-provider-quotas-in-postgresql)
@@ -665,6 +665,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   remains available for receipt lookup. Event v2 and Store formats stay the same.
   [Migration](guides/migration.md#read-cancellation-and-orderly-stop-acknowledgements)
 
+- `Continuation.get/2` exposes the stored path and versioned references
+  of an effect's leaf. Effect authorizers receive the same `:leaf` in
+  their target. Pass a terminal workflow's `:continuation` directly to
+  `Flow.resume/3` or `Composition.resume/3` to read the stored result.
+  [Migration](guides/migration.md#recover-or-close-a-lost-workflow-model-request)
+
 - C7 confirms keyed queue cancellations by CAS on the admission receipt.
   `Server.receipt/3` and same-key retries return `:cancelled_before_start`
   until the original expiry. Its event shares the positive receipt revision.
@@ -1031,6 +1037,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   or expiry diagnostic. When preparation may have effects, the claim stays
   held and `Job.error` includes the quota cause and the need for host recovery.
   Existing SQL migrations and job arguments apply.
+  [Migration](guides/migration.md#defer-durable-jobs-on-provider-quota)
+
+- Durable Job snapshots expose `Job.diagnostic` and a UTC
+  `Job.retry_at` for certified quota waits. Missing quota SQL 1 records a
+  recovery diagnostic and keeps the claim. The worker completes a held
+  refusal without a quota snooze. C7 reads earlier refusal records.
   [Migration](guides/migration.md#defer-durable-jobs-on-provider-quota)
 
 - Partitioned `bin/check` accepts Hex packages with reordered TAR entries

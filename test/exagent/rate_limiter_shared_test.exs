@@ -2,6 +2,7 @@ defmodule ExAgent.RateLimiterSharedTest do
   use ExUnit.Case, async: false
 
   alias ExAgent.{Continuation, Message, RateLimiter, RequestError, Run, RunError, Store}
+  alias ExAgent.Continuation.{JobAdmission, Record}
   alias ExAgent.Coordination.Flow
   alias ExAgent.Message.Usage
   alias ExAgent.Models.{Fallback, Test}
@@ -146,6 +147,60 @@ defmodule ExAgent.RateLimiterSharedTest do
     assert {:error, @migration_required} = RateLimiter.reset_cooldown(name, "test")
   end
 
+  test "an initial Job records a confirmed quota schema refusal without releasing its claim" do
+    quota = Postgres.new(MissingQuotaRepo, scope: "missing")
+    name = limiter(:missing_job_schema, {Postgres, quota})
+    store = Store.scoped(ets_store().store, JobAdmission.scope("missing-quota"))
+
+    config =
+      Map.merge(continuation(store), %{
+        id: "job_schema",
+        expires_at: System.system_time(:millisecond) + 30_000,
+        job_result: true
+      })
+
+    agent = agent(name, model(self(), :forbidden, fn -> "unexpected" end))
+
+    assert {:error, %RunError{reason: @migration_required, partial: %{request_count: 0}}} =
+             ExAgent.run(agent, "input", continuation: config)
+
+    assert {:ok, %{status: :claimed, effects: [], record: record}} =
+             Continuation.get(store, config.id, diagnostics: true)
+
+    assert get_in(record, ~w(execution progress job_refusal)) ==
+             %{"reason" => "rate_limiter_migration_required", "version" => 1}
+
+    forged = put_in(record, ~w(execution progress job_refusal retry_at), record["updated_at"])
+    key = {store.namespace, :agent, config.id}
+
+    assert {:error, :invalid_record} = Record.validate(forged, key)
+
+    assert Enum.any?(record["receipts"], fn {_, receipt} ->
+             receipt["operation"] == "job_hold_request" and
+               receipt["revision"] == record["revision"] and receipt["state"] == "claimed"
+           end)
+
+    assert JobAdmission.refusal({:rate_limited, "test", :unknown}) == "unknown"
+    assert JobAdmission.hold?("unknown")
+    refute JobAdmission.refusal?("unknown")
+
+    unknown = put_in(record, ~w(execution progress job_refusal), JobAdmission.hold("unknown"))
+    assert :ok = Record.validate(unknown, key)
+    assert JobAdmission.confirmed_hold?(unknown)
+    assert JobAdmission.retry_at(unknown) == nil
+
+    assert JobAdmission.diagnostics(unknown, :running) ==
+             {%{type: "rate_limited", wait_ms: :unknown},
+              "rate_limited (unknown), host recovery required"}
+
+    forged_wake =
+      put_in(unknown, ~w(execution progress job_refusal retry_at), record["updated_at"])
+
+    assert {:error, :invalid_record} = Record.validate(forged_wake, key)
+
+    refute_received {:provider, _, _, _}
+  end
+
   @tag :postgres
   test "PostgreSQL distinguishes absent quota schema from a failed reset on a migrated schema" do
     start_private_quota_repo()
@@ -251,6 +306,129 @@ defmodule ExAgent.RateLimiterSharedTest do
                  original
                ]
              ).rows
+  end
+
+  @tag :postgres
+  test "migration 1 restores charged_until without discarding existing attempts" do
+    start_private_quota_repo()
+    statements = Postgres.migration_sql(:up, version: 1)
+    for sql <- statements, do: ReplicaRepo.query!(sql)
+    quota = Postgres.new(ReplicaRepo, scope: "charge-repair")
+    name = limiter(:missing_charge, {Postgres, quota})
+    agent = agent(name, model(self(), :provider, fn -> "confirmed" end))
+    assert {:ok, %{request_count: 1}} = ExAgent.run(agent, "before drift")
+    assert_received {:provider, _, _, _}
+
+    assert [[id, retained, true]] =
+             ReplicaRepo.query!("SELECT id, retain_until, settled FROM exagent_quota_attempts").rows
+
+    ReplicaRepo.query!("ALTER TABLE exagent_quota_attempts DROP COLUMN charged_until")
+    assert %{status: :missing} = quota_check()
+    assert {:error, @migration_required} = RateLimiter.reset_cooldown(name, "test")
+
+    assert {:error, %RunError{reason: @migration_required, partial: %{request_count: 0}}} =
+             ExAgent.run(agent, "blocked")
+
+    refute_received {:provider, _, _, _}
+    for _ <- 1..2, sql <- statements, do: ReplicaRepo.query!(sql)
+    assert %{status: :ok} = quota_check()
+
+    assert [[^id, ^retained, true]] =
+             ReplicaRepo.query!("SELECT id, charged_until, settled FROM exagent_quota_attempts").rows
+
+    assert :ok = RateLimiter.reset_cooldown(name, "test")
+    assert {:ok, %{request_count: 1}} = ExAgent.run(agent, "after repair")
+    assert [[2]] = ReplicaRepo.query!("SELECT count(*) FROM exagent_quota_attempts").rows
+  end
+
+  @tag :postgres
+  test "Doctor and admission detect missing quota columns and indexes that migration 1 restores" do
+    start_private_quota_repo()
+    up = Postgres.migration_sql(:up, version: 1)
+    for sql <- up, do: ReplicaRepo.query!(sql)
+
+    quota = Postgres.new(ReplicaRepo, scope: "schema-objects")
+    request = %{id: "probe", key: "test", limits: %{rpm: 1}, estimated_tokens: 1, ttl_ms: 30_000}
+
+    columns = [
+      {"exagent_quota_attempts",
+       ~w(bucket id expires_at charged_until retain_until estimated_tokens usage_tokens usage_quality settled)},
+      {"exagent_quota_cooldowns", ~w(bucket until_at)}
+    ]
+
+    drift =
+      for {table, fields} <- columns, field <- fields do
+        "ALTER TABLE #{table} DROP COLUMN #{field}"
+      end
+
+    drift =
+      drift ++
+        [
+          "ALTER TABLE exagent_quota_attempts DROP CONSTRAINT exagent_quota_attempts_pkey",
+          "ALTER TABLE exagent_quota_cooldowns DROP CONSTRAINT exagent_quota_cooldowns_pkey",
+          "DROP INDEX exagent_quota_bucket",
+          "DROP INDEX exagent_quota_expiry",
+          "DROP INDEX exagent_quota_cooldown_expiry"
+        ]
+
+    for sql <- drift do
+      ReplicaRepo.query!(sql)
+      assert %{status: :missing} = quota_check()
+      assert {:error, @migration_required} = Postgres.acquire(quota, request, 1_000)
+      for _ <- 1..2, ddl <- up, do: ReplicaRepo.query!(ddl)
+      assert %{status: :ok} = quota_check()
+    end
+
+    assert :ok = Postgres.acquire(quota, request, 1_000)
+  end
+
+  @tag :postgres
+  test "repair preserves unknown estimates and unattributed charges conservatively" do
+    start_private_quota_repo()
+    up = Postgres.migration_sql(:up, version: 1)
+    for sql <- up, do: ReplicaRepo.query!(sql)
+    quota = Postgres.new(ReplicaRepo, scope: "repair-evidence")
+
+    request = %{
+      id: "first",
+      key: "test",
+      limits: %{tpm: 100},
+      estimated_tokens: 20,
+      ttl_ms: 30_000
+    }
+
+    assert :ok = Postgres.acquire(quota, request, 1_000)
+
+    ReplicaRepo.query!("ALTER TABLE exagent_quota_attempts DROP COLUMN estimated_tokens")
+    for sql <- up, do: ReplicaRepo.query!(sql)
+
+    assert [["NaN"]] =
+             ReplicaRepo.query!("SELECT estimated_tokens::text FROM exagent_quota_attempts").rows
+
+    assert {:deny, delay} = Postgres.acquire(quota, %{request | id: "denied"}, 1_000)
+    assert delay > 0
+
+    assert :ok = Postgres.acquire(quota, %{request | id: "second", key: "another"}, 1_000)
+
+    assert :ok =
+             Postgres.settle(quota, "another", "second", {:attempted, :unknown, 120_000}, 1_000)
+
+    ReplicaRepo.query!("ALTER TABLE exagent_quota_attempts DROP COLUMN bucket")
+    ReplicaRepo.query!("ALTER TABLE exagent_quota_cooldowns DROP COLUMN bucket")
+    for _ <- 1..2, sql <- up, do: ReplicaRepo.query!(sql)
+    assert %{status: :ok} = quota_check()
+
+    assert [[2, 2]] =
+             ReplicaRepo.query!(
+               "SELECT count(*), count(DISTINCT bucket) FROM exagent_quota_attempts"
+             ).rows
+
+    assert :ok = Postgres.reset_cooldown(quota, "another", 1_000)
+
+    assert {:deny, delay} =
+             Postgres.acquire(quota, %{request | id: "held", key: "unrelated"}, 1_000)
+
+    assert delay > 0
   end
 
   @tag :postgres

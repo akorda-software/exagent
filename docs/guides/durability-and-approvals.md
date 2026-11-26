@@ -235,8 +235,9 @@ and `"version"`.
 `:handoff_policies` maps guarded destination paths such as `"returns"` or
 `"returns/refunds"` to their references. It is empty for runs without
 bound destination rules. For `:ready` and `:approved` the same read supplies
-the exact resume reference as `:continuation`. Other states return `nil`
-in that field. `Server.continuation/2` exposes the same details.
+the exact resume reference as `:continuation`. Completed, failed, cancelled
+and expired workflows also have a reference for a terminal read.
+`Server.continuation/2` exposes the same details for its agent runs.
 
 Keep a trusted host catalog keyed by those three fields. Each entry holds
 the configured agent, its destination catalog and the matching continuation
@@ -689,11 +690,12 @@ the host application before admitting new work that could repeat an effect.
 For a model intent in an agent run or a recovered workflow, use
 `ExAgent.Continuation.reconcile_model/5` with the effect ID and current
 record binding. Supply the complete effective response after model hooks
-and the portable model state from the codec for that request. Pass the
-trusted agent and continuation configuration for the affected leaf. In
-Composition or Flow, use that leaf's `:definition`, `:policy`, `:model_ref`
-and `:model_codec`. Provide workflow usage on the response itself. The
-response needs a `:stop` or `:tool_calls` finish and distinct UTF-8 IDs of
+and the portable model state from the codec for that request. Resolve
+the trusted agent and codec using the effect's `:leaf` from `get/2`. It
+contains the stored `:definition`, `:policy`, `:model_ref`, the optional
+`:output_ref` and the path through steps and delegation tools. The
+authorizer receives the same leaf in `target.leaf`. Provide workflow usage
+on the response itself. It needs a `:stop` or `:tool_calls` finish and distinct UTF-8 IDs of
 1 to 512 bytes for its tool calls. If only streamed deltas are available,
 leave the request uncertain.
 

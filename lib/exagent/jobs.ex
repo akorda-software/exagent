@@ -107,8 +107,9 @@ defmodule ExAgent.Jobs do
     Volatile Jobs include `started_at` and, on completion, `finished_at`.
     Durable Jobs include the persisted `notification` state (`"pending"`,
     `"sending"`, `"admitted"`, `"unconfirmed"`, `"disabled"` or `"abandoned"`).
-    A durable job can expose a bounded quota refusal or deadline in `:error`,
-    including when the refused attempt needs host recovery.
+    A durable job can expose a typed quota refusal or deadline in
+    `:diagnostic` and bounded text for display in `:error`. A ready job with
+    a certified quota wait has a UTC `:retry_at` timestamp.
     The other backend's fields are `nil`.
     """
     defstruct [
@@ -117,6 +118,8 @@ defmodule ExAgent.Jobs do
       :status,
       :result,
       :error,
+      :diagnostic,
+      :retry_at,
       :started_at,
       :finished_at,
       :notification,
@@ -140,6 +143,17 @@ defmodule ExAgent.Jobs do
             | :expired
             | :cancelled
     @type status :: volatile_status() | durable_status()
+    @typedoc """
+    A committed refusal has a `:type` of `"rate_limited"`,
+    `"rate_limiter_migration_required"` or `"deadline_exceeded"`. A rate limit
+    includes the requested wait in milliseconds or a wait category.
+    An unknown wait retains the claim for recovery.
+    """
+    @type diagnostic ::
+            %{type: String.t(), wait_ms: non_neg_integer() | :infinity | :queue_full | :unknown}
+            | %{type: String.t(), version: 1}
+            | %{type: String.t()}
+
     @type t :: %__MODULE__{
             id: String.t(),
             name: String.t(),
@@ -147,6 +161,8 @@ defmodule ExAgent.Jobs do
             status: status(),
             result: String.t() | nil,
             error: String.t() | nil,
+            diagnostic: diagnostic() | nil,
+            retry_at: DateTime.t() | nil,
             started_at: DateTime.t() | nil,
             finished_at: DateTime.t() | nil,
             notification: String.t() | nil

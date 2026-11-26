@@ -107,7 +107,8 @@ defmodule ExAgent.Coordination.Composition do
   def run(_, _, _), do: invalid_sequence()
 
   @doc """
-  Resume a ready durable sequence from its exact public continuation reference.
+  Resume a ready durable sequence or read its terminal result from the exact
+  `:continuation` reference returned by `ExAgent.Continuation.get/2`.
 
   Administrative recovery is explicit (`ExAgent.Continuation.recover/3`); this
   function never recovers an expired claim or refreshes a reference. Use

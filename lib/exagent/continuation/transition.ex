@@ -409,9 +409,8 @@ defmodule ExAgent.Continuation.Transition do
   # The refusal is known, but the host must recover the claim before retrying.
   defp reduce(r, "job_hold_request", p, now) do
     with :ok <- worker(r, p, ~w(refusal), now),
-         true <- JobAdmission.job?(r) and JobAdmission.quota_wait?(p["refusal"]) do
-      refusal = %{"wait_ms" => p["refusal"], "retry_at" => nil}
-      {:ok, put_in(r, ~w(execution progress job_refusal), refusal)}
+         true <- JobAdmission.job?(r) and JobAdmission.hold?(p["refusal"]) do
+      {:ok, put_in(r, ~w(execution progress job_refusal), JobAdmission.hold(p["refusal"]))}
     else
       {:error, _} = error -> error
       _ -> {:error, :invalid_transition}

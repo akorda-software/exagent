@@ -362,8 +362,8 @@ if Code.ensure_loaded?(Oban) do
     @doc """
     Read one `Jobs.Job` snapshot with the confirmed state, bounded result text
     and persisted Server notice receipt in `:notification`.
-    A confirmed quota refusal is reported in `:error` while the job waits or
-    needs host recovery. Expiry reports `"deadline_exceeded"`.
+    A confirmed refusal is reported in `:diagnostic` and `:error`. A ready job
+    with a certified quota wait also reports `:retry_at` as a UTC `DateTime`.
     Returns `{:error, :unavailable}` if the Repo could not serve the query.
     Returns `{:error, :missing_exagent_snapshots_table}` when the configured Repo
     cannot find the C7 table. Install the Store.Postgres migrations on that Repo.
@@ -375,6 +375,8 @@ if Code.ensure_loaded?(Oban) do
       with {:ok, _} <- expiry(id),
            {:ok, row} <- read_status_row(h, id),
            {:ok, status, record} <- inspect_run(h, row) do
+        {diagnostic, error} = JobAdmission.diagnostics(record, status)
+
         {:ok,
          %Job{
            backend: :durable,
@@ -382,11 +384,24 @@ if Code.ensure_loaded?(Oban) do
            name: row.spec["definition"]["id"],
            status: status,
            result: get_in(record, ["execution", "progress", "job_result"]),
-           error: JobAdmission.error(record, status),
+           error: error,
+           diagnostic: diagnostic,
+           retry_at: retry_at(record, status),
            notification: row.notice
          }}
       end
     end
+
+    defp retry_at(record, :ready) do
+      with at when is_integer(at) <- JobAdmission.retry_at(record),
+           {:ok, at} <- DateTime.from_unix(at, :millisecond) do
+        at
+      else
+        _ -> nil
+      end
+    end
+
+    defp retry_at(_, _), do: nil
 
     defp read_status_row(h, id) do
       case Store.protect(fn -> Storage.read(h, id) end, :load) do
@@ -627,7 +642,12 @@ if Code.ensure_loaded?(Oban) do
       end
     end
 
-    defp deliver(_h, _row, status, _) when status in [:starting, :running], do: {:snooze, 5}
+    defp deliver(_h, _row, :starting, _), do: {:snooze, 5}
+
+    defp deliver(_h, _row, :running, record) do
+      if JobAdmission.confirmed_hold?(record), do: :ok, else: {:snooze, 5}
+    end
+
     defp deliver(_h, _row, status, _) when status in [:recovery_required, :blocked], do: :ok
 
     defp deliver(_h, row, :pending, record),

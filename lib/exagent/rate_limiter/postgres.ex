@@ -37,6 +37,7 @@ if Code.ensure_loaded?(Ecto) do
     @label "RateLimiter.Postgres"
     @schema_version 1
     @max_timer_ms 4_294_967_295
+    @repair_bucket "''::bytea"
     @private_query [log: false, telemetry_event: nil]
     @unavailable {:error, :rate_limiter_unavailable}
     @unconfirmed {:error, :result_unconfirmed}
@@ -63,8 +64,10 @@ if Code.ensure_loaded?(Ecto) do
 
     @doc """
     Statements for host migration `version: 1`. An unsupported version or
-    direction raises `ArgumentError`. Reapplying the up statements can restore
-    the nullable settlement-quality column. Down deletes all quota evidence.
+    direction raises `ArgumentError`. Reapply the up statements in a locked
+    host migration to restore missing columns and indexes. Surviving charges
+    are retained, and missing data can extend quota waits conservatively.
+    Down deletes all quota evidence.
     """
     @spec migration_sql(:up | :down, keyword()) :: [String.t()]
     def migration_sql(direction, opts) do
@@ -90,15 +93,15 @@ if Code.ensure_loaded?(Ecto) do
           PRIMARY KEY (bucket, id)
         )
         """,
-        "ALTER TABLE exagent_quota_attempts ADD COLUMN IF NOT EXISTS usage_quality text",
-        "CREATE INDEX IF NOT EXISTS exagent_quota_bucket ON exagent_quota_attempts (bucket, retain_until)",
-        "CREATE INDEX IF NOT EXISTS exagent_quota_expiry ON exagent_quota_attempts (retain_until)",
         """
         CREATE TABLE IF NOT EXISTS exagent_quota_cooldowns (
           bucket bytea PRIMARY KEY,
           until_at timestamptz NOT NULL
         )
         """,
+        repair_columns_and_keys(),
+        "CREATE INDEX IF NOT EXISTS exagent_quota_bucket ON exagent_quota_attempts (bucket, retain_until)",
+        "CREATE INDEX IF NOT EXISTS exagent_quota_expiry ON exagent_quota_attempts (retain_until)",
         "CREATE INDEX IF NOT EXISTS exagent_quota_cooldown_expiry ON exagent_quota_cooldowns (until_at)"
       ]
     end
@@ -111,20 +114,133 @@ if Code.ensure_loaded?(Ecto) do
 
     defp migration_statements(_), do: raise(ArgumentError, "expected :up or :down for #{@label}")
 
+    defp repair_columns_and_keys do
+      """
+      DO $quota$
+      DECLARE
+        attempts regclass := 'exagent_quota_attempts'::regclass;
+        cooldowns regclass := 'exagent_quota_cooldowns'::regclass;
+        attempt_columns name[] := ARRAY(
+          SELECT attname FROM pg_catalog.pg_attribute
+          WHERE attrelid = attempts AND attnum > 0 AND NOT attisdropped
+        );
+        cooldown_columns name[] := ARRAY(
+          SELECT attname FROM pg_catalog.pg_attribute
+          WHERE attrelid = cooldowns AND attnum > 0 AND NOT attisdropped
+        );
+        latest_expiry timestamptz := statement_timestamp() + interval '#{@max_timer_ms} milliseconds';
+        lost_attempt_bucket_until timestamptz;
+        lost_cooldown_bucket_until timestamptz;
+      BEGIN
+        ALTER TABLE exagent_quota_attempts
+          ADD COLUMN IF NOT EXISTS bucket bytea,
+          ADD COLUMN IF NOT EXISTS id bytea,
+          ADD COLUMN IF NOT EXISTS expires_at timestamptz,
+          ADD COLUMN IF NOT EXISTS charged_until timestamptz,
+          ADD COLUMN IF NOT EXISTS retain_until timestamptz,
+          ADD COLUMN IF NOT EXISTS estimated_tokens numeric,
+          ADD COLUMN IF NOT EXISTS usage_tokens numeric,
+          ADD COLUMN IF NOT EXISTS usage_quality text,
+          ADD COLUMN IF NOT EXISTS settled boolean NOT NULL DEFAULT false;
+
+        ALTER TABLE exagent_quota_cooldowns
+          ADD COLUMN IF NOT EXISTS bucket bytea,
+          ADD COLUMN IF NOT EXISTS until_at timestamptz;
+
+        IF NOT attempt_columns @> ARRAY[
+          'bucket', 'id', 'expires_at', 'charged_until', 'retain_until', 'estimated_tokens'
+        ]::name[] THEN
+          -- Row-local surrogate keys preserve rows whose original keys are lost.
+          -- The tuple ID text is distinct within the table and shorter than a bucket hash.
+          UPDATE exagent_quota_attempts
+          SET bucket = coalesce(bucket, pg_catalog.convert_to(ctid::text, 'UTF8')),
+              id = coalesce(id, pg_catalog.convert_to(ctid::text, 'UTF8')),
+              expires_at = coalesce(expires_at, retain_until - interval '1 minute', latest_expiry),
+              charged_until = coalesce(charged_until, retain_until,
+                coalesce(expires_at, latest_expiry) + interval '1 minute'),
+              retain_until = coalesce(retain_until, coalesce(expires_at, latest_expiry) + interval '1 minute'),
+              estimated_tokens = coalesce(estimated_tokens, usage_tokens, 'NaN'::numeric)
+          WHERE bucket IS NULL OR id IS NULL OR expires_at IS NULL OR charged_until IS NULL
+            OR retain_until IS NULL OR estimated_tokens IS NULL;
+        END IF;
+
+        IF NOT cooldown_columns @> ARRAY['bucket', 'until_at']::name[] THEN
+          UPDATE exagent_quota_cooldowns
+          SET bucket = coalesce(bucket, pg_catalog.convert_to(ctid::text, 'UTF8')),
+              until_at = coalesce(until_at, 'infinity'::timestamptz)
+          WHERE bucket IS NULL OR until_at IS NULL;
+        END IF;
+
+        ALTER TABLE exagent_quota_attempts
+          ALTER COLUMN bucket SET NOT NULL,
+          ALTER COLUMN id SET NOT NULL,
+          ALTER COLUMN expires_at SET NOT NULL,
+          ALTER COLUMN charged_until SET NOT NULL,
+          ALTER COLUMN retain_until SET NOT NULL,
+          ALTER COLUMN estimated_tokens SET NOT NULL;
+
+        ALTER TABLE exagent_quota_cooldowns
+          ALTER COLUMN bucket SET NOT NULL,
+          ALTER COLUMN until_at SET NOT NULL;
+
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = attempts AND contype = 'p'
+        ) THEN
+          ALTER TABLE exagent_quota_attempts ADD PRIMARY KEY (bucket, id);
+        END IF;
+
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = cooldowns AND contype = 'p'
+        ) THEN
+          ALTER TABLE exagent_quota_cooldowns ADD PRIMARY KEY (bucket);
+        END IF;
+
+        -- A lost bucket cannot be attributed to a provider account. The reserved
+        -- empty key holds admission until the unattributed evidence expires.
+        IF NOT 'bucket'::name = ANY(attempt_columns) THEN
+          SELECT max(retain_until) INTO lost_attempt_bucket_until FROM exagent_quota_attempts;
+        END IF;
+        IF NOT 'bucket'::name = ANY(cooldown_columns) THEN
+          SELECT max(until_at) INTO lost_cooldown_bucket_until FROM exagent_quota_cooldowns;
+        END IF;
+
+        INSERT INTO exagent_quota_cooldowns (bucket, until_at)
+        SELECT #{@repair_bucket}, greatest(lost_attempt_bucket_until, lost_cooldown_bucket_until)
+        WHERE greatest(lost_attempt_bucket_until, lost_cooldown_bucket_until) > statement_timestamp()
+        ON CONFLICT (bucket) DO UPDATE
+          SET until_at = greatest(exagent_quota_cooldowns.until_at, EXCLUDED.until_at);
+      END;
+      $quota$
+      """
+    end
+
     @schema_check """
-    WITH quota_schema(relation, columns) AS (
+    WITH quota_schema(relation, columns, indexes) AS (
       VALUES
         (pg_catalog.to_regclass('exagent_quota_attempts'),
          ARRAY['bucket', 'id', 'expires_at', 'charged_until', 'retain_until',
-               'estimated_tokens', 'usage_tokens', 'usage_quality', 'settled']::pg_catalog.name[]),
+               'estimated_tokens', 'usage_tokens', 'usage_quality', 'settled']::pg_catalog.name[],
+         ARRAY['exagent_quota_bucket', 'exagent_quota_expiry']::pg_catalog.name[]),
         (pg_catalog.to_regclass('exagent_quota_cooldowns'),
-         ARRAY['bucket', 'until_at']::pg_catalog.name[])
+         ARRAY['bucket', 'until_at']::pg_catalog.name[],
+         ARRAY['exagent_quota_cooldown_expiry']::pg_catalog.name[])
     )
     SELECT NOT EXISTS (
       SELECT 1 FROM quota_schema CROSS JOIN LATERAL pg_catalog.unnest(columns) AS col(name)
       WHERE NOT EXISTS (
         SELECT 1 FROM pg_catalog.pg_attribute
         WHERE attrelid = relation AND attname = col.name AND attnum > 0 AND NOT attisdropped
+      )
+      UNION ALL
+      SELECT 1 FROM quota_schema WHERE NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_index WHERE indrelid = relation AND indisprimary
+      )
+      UNION ALL
+      SELECT 1 FROM quota_schema CROSS JOIN LATERAL pg_catalog.unnest(indexes) AS idx(name)
+      WHERE NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_index
+        JOIN pg_catalog.pg_class ON oid = indexrelid
+        WHERE indrelid = relation AND relname = idx.name
       )
     )
     """
@@ -143,11 +259,14 @@ if Code.ensure_loaded?(Ecto) do
     SELECT (#{@schema_check}), active, requests, tokens::text,
            coalesce(ceil(extract(epoch FROM next_slot - at) * 1000)::bigint, 0),
            coalesce(ceil(extract(epoch FROM next_charge - at) * 1000)::bigint, 0),
-           CASE WHEN until_at = 'infinity'::timestamptz THEN -1
-                WHEN until_at > at THEN ceil(extract(epoch FROM until_at - at) * 1000)::bigint
+           CASE WHEN effective.until_at = 'infinity'::timestamptz THEN -1
+                WHEN effective.until_at > at
+                  THEN ceil(extract(epoch FROM effective.until_at - at) * 1000)::bigint
                 ELSE 0 END
     FROM stamp CROSS JOIN occupancy
-    LEFT JOIN exagent_quota_cooldowns ON bucket = $1
+    LEFT JOIN exagent_quota_cooldowns AS cooldown ON cooldown.bucket = $1
+    LEFT JOIN exagent_quota_cooldowns AS repair ON repair.bucket = #{@repair_bucket}
+    CROSS JOIN LATERAL (SELECT greatest(cooldown.until_at, repair.until_at) AS until_at) AS effective
     """
 
     @impl true
@@ -181,7 +300,8 @@ if Code.ensure_loaded?(Ecto) do
 
       window =
         if (limits[:rpm] && requests >= limits.rpm) ||
-             (limits[:tpm] && String.to_integer(tokens) + estimate > limits.tpm),
+             (limits[:tpm] &&
+                (tokens == "NaN" or String.to_integer(tokens) + estimate > limits.tpm)),
            do: window_ms,
            else: 0
 

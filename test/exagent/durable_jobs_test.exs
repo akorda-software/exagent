@@ -315,7 +315,15 @@ defmodule ExAgent.DurableJobsTest do
       assert progress["active_budget"]["remaining_ms"] in 1..1_500
       assert is_nil(progress["active_budget"]["reserved_ms"])
       error = "rate_limited (#{wait} ms)"
-      assert {:ok, %Job{status: :ready, error: ^error}} = Durable.status(c.h, id)
+      wake_at = DateTime.from_unix!(retry_at, :millisecond)
+
+      assert {:ok,
+              %{
+                status: :ready,
+                error: ^error,
+                diagnostic: %{type: "rate_limited", wait_ms: ^wait},
+                retry_at: ^wake_at
+              }} = Durable.status(c.h, id)
 
       assert [["scheduled", 0, scheduled, %{"snoozed" => 1}]] =
                TestRepo.query!(
@@ -337,7 +345,10 @@ defmodule ExAgent.DurableJobsTest do
 
       wait_until(retry_at)
       assert %{success: 2, snoozed: 0} = drain(with_scheduled: true)
-      assert {:ok, %Job{status: :succeeded, error: nil, result: "done"}} = Durable.status(c.h, id)
+
+      assert {:ok,
+              %{status: :succeeded, error: nil, diagnostic: nil, retry_at: nil, result: "done"}} =
+               Durable.status(c.h, id)
 
       assert {:ok, %{status: :completed, effects: [%{kind: :model, state: :confirmed}]}} =
                Continuation.get(store, id)
@@ -503,12 +514,78 @@ defmodule ExAgent.DurableJobsTest do
       start_quota(c, limits: %{"test" => [tpm: 1]})
       id = Durable.new_id()
       assert {:ok, ^id} = Durable.start(c.h, id, @ref, "input")
-      assert {:snooze, 5} = perform(c, id)
+      assert :ok = perform(c, id)
 
       assert {:ok, %{status: :claimed, effects: []}} = Continuation.get(Durable.store(c.h), id)
-      assert {:snooze, 5} = perform(c, id)
+      assert :ok = perform(c, id)
       assert_received :prepared_request
       refute_received :prepared_request
+      refute_received :model_effect
+    end
+
+    test "a missing quota schema keeps the claim with an operator diagnostic and no snooze", c do
+      mode(c, :quota_instructions)
+      schema = "job_quota_#{System.unique_integer([:positive])}"
+      TestRepo.query!("CREATE SCHEMA #{schema}")
+      on_exit(fn -> TestRepo.query!("DROP SCHEMA #{schema} CASCADE") end)
+
+      start_supervised!(
+        {OtherRepo,
+         [parameters: [search_path: schema]] ++ Application.fetch_env!(:exagent, TestRepo)}
+      )
+
+      quota = QuotaPostgres.new(OtherRepo, scope: c.ns)
+      start_quota(c, limits: %{"test" => [rpm: 1]}, shared: [adapter: {QuotaPostgres, quota}])
+
+      id = Durable.new_id()
+      assert {:ok, ^id} = Durable.start(c.h, id, @ref, "input", lease_ms: 3_000)
+      assert %{success: 1, snoozed: 0} = drain()
+      assert_received :resolved
+      assert_received :prepared_instructions
+      refute_received :model_effect
+
+      store = Durable.store(c.h)
+
+      assert {:ok, %{status: :claimed, effects: [], record: record}} =
+               Continuation.get(store, id, diagnostics: true)
+
+      diagnostic = %{type: "rate_limiter_migration_required", version: 1}
+      error = "rate_limiter_migration_required (version 1), host recovery required"
+
+      assert {:ok, %{status: :running, diagnostic: ^diagnostic, retry_at: nil, error: ^error}} =
+               Durable.status(c.h, id)
+
+      assert {:ok, ^id} = Durable.wake(c.h, id)
+      assert %{success: 1, snoozed: 0} = drain()
+      assert {:ok, %{record: ^record}} = Continuation.get(store, id, diagnostics: true)
+      refute_received :resolved
+      refute_received :prepared_instructions
+      refute_received :model_effect
+
+      wait_until(record["execution"]["lease_until"])
+
+      assert {:ok, %{status: :recovery_required, diagnostic: ^diagnostic, retry_at: nil}} =
+               Durable.wait(c.h, id, 1_000)
+
+      for sql <- QuotaPostgres.migration_sql(:up, version: 1), do: OtherRepo.query!(sql)
+
+      assert {:ok, %{status: :ready}} =
+               Continuation.recover(store, id,
+                 record_id: record["record_id"],
+                 revision: record["revision"],
+                 operation_id: "recover-quota-schema",
+                 actor: :host,
+                 authorize: fn :host, :recover, _ -> {:ok, "operator"} end
+               )
+
+      assert {:ok, ^id} = Durable.wake(c.h, id)
+      assert %{success: 1, snoozed: 0} = drain()
+
+      assert {:ok, %{status: :succeeded, diagnostic: nil, retry_at: nil}} =
+               Durable.status(c.h, id)
+
+      assert_received :prepared_instructions
+      assert_received :model_effect
       refute_received :model_effect
     end
 
@@ -517,7 +594,7 @@ defmodule ExAgent.DurableJobsTest do
       shared_quota(c, tpm: 1)
       id = Durable.new_id()
       assert {:ok, ^id} = Durable.start(c.h, id, @ref, "private job input", lease_ms: 1_000)
-      assert {:snooze, 5} = perform(c, id)
+      assert :ok = perform(c, id)
       assert_received :prepared_instructions
 
       store = Durable.store(c.h)
@@ -528,9 +605,11 @@ defmodule ExAgent.DurableJobsTest do
       wait_until(record["execution"]["lease_until"])
 
       assert {:ok,
-              %Job{
+              %{
                 status: :recovery_required,
-                error: "rate_limited (infinity), host recovery required"
+                error: "rate_limited (infinity), host recovery required",
+                diagnostic: %{type: "rate_limited", wait_ms: :infinity},
+                retry_at: nil
               }} =
                Durable.status(c.h, id)
 
@@ -562,7 +641,7 @@ defmodule ExAgent.DurableJobsTest do
       shared_quota(c, rpm: 1)
       id = Durable.new_id()
       assert {:ok, ^id} = Durable.start(c.h, id, @ref, "input")
-      assert {:snooze, 5} = perform(c, id)
+      assert :ok = perform(c, id)
       assert_received :effect
 
       assert {:ok, %{status: :claimed, effects: effects}} =
@@ -573,7 +652,7 @@ defmodule ExAgent.DurableJobsTest do
                {:tool, :confirmed}
              ]
 
-      assert {:snooze, 5} = perform(c, id)
+      assert :ok = perform(c, id)
       refute_received :effect
     end
 

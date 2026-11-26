@@ -167,6 +167,10 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
     {stopped, opening, response} = stop_in_model(module, definition, cfg)
     {recovered, effect} = recover(cfg, stopped)
     assert opening.effect_id == effect.effect_id
+
+    assert effect.leaf ==
+             Map.put(Map.take(step, [:definition, :policy, :model_ref, :output_ref]), :path, ["B"])
+
     assert stopped.record["execution"]["effects"] == recovered.record["execution"]["effects"]
 
     assert {:error, %RunError{reason: {:continuation_not_ready, :uncertain}}} =
@@ -218,6 +222,12 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
     assert {:ok, %{status: :completed, continuation: nil, replayed: true}} =
              Continuation.reconcile_model(store, cfg.id, effect.effect_id, evidence, options)
 
+    assert {:ok, %{status: :completed, continuation: %{} = completed}} =
+             Continuation.get(store, cfg.id)
+
+    assert {:ok, %{steps: steps}} = module.resume(definition, completed, continuation: cfg)
+    assert steps == result.steps
+
     refute_received {:request, _, _}
     refute_received {:tool, _, _}
     if module == Composition, do: refute_received(:map_b)
@@ -227,8 +237,14 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
     id = effect.effect_id
 
     denied =
-      Keyword.put(options, :authorize, fn _, :reconcile_model, target ->
-        send(self(), {:proposal, target.run_id, target.payload})
+      options
+      |> Keyword.update!(:continuation, &%{&1 | definition: ref("untrusted")})
+      |> Keyword.put(:authorize, fn _, :reconcile_model, target ->
+        send(
+          self(),
+          {:proposal, Map.take(target, [:run_id, :definition, :policy, :leaf, :payload])}
+        )
+
         {:error, :forbidden}
       end)
 
@@ -236,7 +252,19 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
              Continuation.reconcile_model(cfg.store, cfg.id, id, evidence, denied)
 
     run = effect.run_id
-    assert_received {:proposal, ^run, %{"effect_id" => ^id}}
+    leaf = effect.leaf
+    root_definition = recovered.definition
+    root_policy = recovered.policy
+
+    assert_received {:proposal,
+                     %{
+                       run_id: ^run,
+                       leaf: ^leaf,
+                       definition: ^root_definition,
+                       policy: ^root_policy,
+                       payload: %{"effect_id" => ^id}
+                     }}
+
     refute_received {:codec_load, _, _}
     refute_received {:model_preflight, _}
 
@@ -318,10 +346,18 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
     assert {:ok, %{status: ^outcome, replayed: true, continuation: nil}} =
              Continuation.decide(store, cfg.id, decision, options)
 
-    assert %{status: ^outcome, effects: effects, retryable_effects: []} = closed = info(cfg)
+    assert %{status: ^outcome, effects: effects, retryable_effects: [], continuation: terminal} =
+             closed = info(cfg)
+
+    assert terminal == Record.runtime_reference(closed.record, cfg.id)
     assert effect in effects
     assert closed.record["execution"]["effects"] === stopped.record["execution"]["effects"]
     assert root(closed) === root(stopped)
+
+    assert {:error, %RunError{reason: :continuation_conflict}} =
+             module.resume(definition, %{terminal | revision: terminal.revision - 1},
+               continuation: cfg
+             )
 
     assert {:error, :invalid_transition} =
              Continuation.reconcile_model(
@@ -333,7 +369,9 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
              )
 
     assert {:error, %RunError{reason: ^outcome, partial: partial}} =
-             module.resume(definition, reference(closed), continuation: cfg)
+             module.resume(definition, terminal, continuation: cfg)
+
+    assert closed === info(cfg)
 
     assert partial.request_count == 3 and partial.tool_calls == 1
     assert partial.usage_status == :partial and partial.cost_status == :unknown

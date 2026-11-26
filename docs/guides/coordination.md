@@ -559,21 +559,18 @@ end
 
 The same reference works with `Composition.resume/3` for a sequence.
 Completed steps are read from the journal. If the workflow is `:uncertain`,
-inspect `Continuation.get/2` for its effects. For a model request with a
-verified terminal response and portable model state, use
-`Continuation.reconcile_model/5` with the agent and codec of the affected
-branch, step or delegate. Resume with the reference returned when
-reconciliation makes the run ready. [Reconciliation](durability-and-approvals.md#reconcile-an-effect)
+read the effect's `:leaf` from `Continuation.get/2`. Use its path and
+versioned references to resolve the agent and codec from the host catalog.
+With a verified terminal response and portable model state, call
+`Continuation.reconcile_model/5`. Resume with the reference it returns
+when the run is ready. [Reconciliation](durability-and-approvals.md#reconcile-an-effect)
 
 If only model intents remain unconfirmed, `:cancel` or `:expire` can close
 the workflow while retaining its confirmed steps. Expiry requires a passed
-deadline. To read the partial result after closure, get the current record
-and construct the full reference.
+deadline. Use the terminal reference from `get/2` to read the partial result.
 
 ```elixir
-{:ok, info} = Continuation.get(store, id)
-reference = %{version: 1, id: info.id, record_id: info.record_id,
-              revision: info.revision, run_id: info.run_id}
+{:ok, %{continuation: reference}} = Continuation.get(store, id)
 {:error, %ExAgent.RunError{partial: result}} =
   Flow.resume(flow, reference, continuation: config)
 ```

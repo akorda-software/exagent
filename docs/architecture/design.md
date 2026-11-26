@@ -698,13 +698,16 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   suelta concurrencia al vencer y conserva su cargo hasta un minuto más.
   El host usa la misma política en todas las réplicas y programa el barrido.
 
-  Antes de admitir o resetear, consulta el catálogo para comprobar todas
-  las columnas de cuota, incluidas las que solo usa la liquidación.
+  Antes de admitir o resetear, consulta el catálogo para comprobar las
+  tablas, columnas e índices de cuota, incluidos los de liquidación.
   Doctor usa la misma consulta con `--check-quota`. Si falta un objeto
   y la sentencia falla, vuelve a comprobar el esquema tras el rollback
   con el mismo search path y el plazo restante. Una ausencia confirmada
   devuelve `{:rate_limiter_migration_required, 1}`. Reaplicar la migración
-  1 repone `usage_quality` y conserva los cargos existentes.
+  1 restaura los objetos ausentes y conserva los datos que sobreviven.
+  Los cargos sin estimación ni uso conocido retienen TPM hasta su
+  caducidad. Perder la clave del bucket impone una espera común hasta
+  que caduquen los cargos o cooldowns sin atribución.
 - `ExAgent.Models.Test`: modelo guionizado sin red.
 
 - `ExAgent.Models.Test`: modelo guionizado sin red. El template puede incluir
@@ -1593,6 +1596,12 @@ Los cursores públicos ligan Store, namespace y consulta. La lista mantiene
 el filtro de estado. La poda mantiene el corte y actor. El tamaño de página
 puede variar. El adaptador recibe la posición física en su mapa interno.
 
+`get/2` proyecta `:leaf` con la ruta declarada, las referencias de
+definición, política y modelo y la referencia de salida cuando existe.
+El autorizador recibe la misma proyección al decidir sobre un efecto.
+Los terminales de Composition y Flow ofrecen la referencia pública
+`:continuation` para leer el resultado con `resume/3`.
+
 El listado y el dashboard leen cabeceras C7 v1. Cada cabecera liga la clave
 por ámbito, la vida del registro y la revisión. Proyecta estado, pendientes
 y hora del diario. ETS escribe ambas partes en una tupla bajo el dueño.
@@ -1863,7 +1872,7 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
 **Límites conocidos.**
 - No hay exactly-once ni rollback de efectos externos. Entre el ACK de `begin_effect` y la API externa puede perderse el fence: ese caso queda incierto.
 - Un run admite 1024 recibos. Entre runs solo se conserva el último recibo de los 64 anteriores más recientes: reutilizar IDs de un run más antiguo no se detecta, y el ACK perdido de una escritura de un run anterior compactado da `:conflict` (se resuelve con `get/2`).
-- Las raíces Composition y Flow admiten ediciones del checklist según la política de Plan del nodo. No admiten llamadas diferidas ni `reconcile`, `reconcile_model` o `retry_effect` (`:unsupported_operation`). Se borran en `completed`, `failed`, `cancelled` o `expired`.
+- Composition y Flow admiten ediciones del checklist según la política de Plan del nodo. La reconciliación de modelo se dirige a la hoja. Las llamadas diferidas, `reconcile` y `retry_effect` quedan fuera de su contrato. La poda admite `completed`, `failed`, `cancelled` y `expired`.
 - Tras borrar un registro ya no se garantiza la deduplicación: un job que encuentra `:not_found` arranca un run nuevo.
 - Las páginas observan los cambios entre lecturas. Un filtro de estado o
   snapshots clásicos en el ámbito pueden dejar una página vacía con cursor.
@@ -2013,16 +2022,18 @@ fence, lease y un Frame3 inicial sin efectos. La revisión guarda un
 vencido o presupuesto activo agotado cierra el registro como `:expired`. Solo
 se cobra el tiempo activo de la entrega. La espera fuera del worker conserva
 el resto del presupuesto. Oban aplaza las entregas tempranas. El primer intent
-admitido retira el diagnóstico. Ante una negativa de cuota con preparación
-sin certificar o efectos previos, el writer guarda la demora acotada sin
-hora de despertar. El CAS conserva el claim y su presupuesto. El host
-verifica los efectos antes de recuperar y despertar el mismo job.
+admitido retira el diagnóstico. Si falta SQL 1, la demora es desconocida,
+la preparación carece de certificación o ya hubo efectos, el CAS guarda
+la negativa y conserva el claim y su presupuesto. El lector acepta el `job_refusal` previo con
+`wait_ms` y `retry_at`. La falta de esquema guarda razón y versión. Una
+entrega con negativa confirmada y claim retenido termina sin aplazamiento.
+El host verifica los efectos antes de recuperar y despertar el mismo job.
 `Durable.status/2` y `Durable.wait/3` leen el trabajo confirmado sin tocar su
 aviso. La espera incluye la cola del pool y las consultas del recibo y C7 en
 un solo plazo en milisegundos. Al vencer, devuelve el último estado confirmado
-o `:timeout` si no se completó ninguna lectura. `Job.error` informa de la
-última negativa registrada, de la recuperación requerida o del plazo
-vencido. Un Repo ausente da
+o `:timeout` si no se completó ninguna lectura. `Job.diagnostic` tipa la
+negativa y `Job.error` ofrece texto acotado. Un aplazamiento certificado en
+`:ready` expone su `Job.retry_at` como `DateTime` UTC. Un Repo ausente da
 `:unavailable`.
 El worker se ejecuta fuera de transacciones externas. Cada alta nueva y cada
 reactivación inserta una entrega en el Repo y prefijo del handle con la unicidad
@@ -2717,6 +2728,48 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Las regresiones comparan evento y diario durante un efecto
   activo y comprueban la parada con y sin commit, la consulta al reabrir,
   el chat generado y el filtrado de Eval Online.
+
+### 2026-11-26 — Identidad de hoja y lectura terminal C7 (ola 22, auditoría 3)
+
+- **Problema.** El operador recibía un ID opaco y el binding raíz al
+  buscar el códec de una hoja. Para leer un terminal debía construir la
+  referencia desde campos sueltos.
+- **Decisión.** Proyectar la ruta y las referencias de la hoja desde el
+  diario en el efecto y en el destino del autorizador. `get/2` ofrece
+  la referencia de lectura que ya aceptan Composition y Flow.
+- **Alternativas.** Leer directamente el diario expone su gramática.
+  Guardar una segunda identidad del nodo duplicaría sus bindings.
+- **Impacto y migración.** La selección del códec usa `:leaf` y la
+  consulta terminal usa `:continuation`. Las validaciones y recibos
+  de revisión y los frames 10/11 conservan su contrato.
+  [Migración](../guides/migration.md#recover-or-close-a-lost-workflow-model-request)
+- **Evidencia.** ETS y PostgreSQL privado inline y segmentado cubren
+  recuperación de una hoja, autorización, lectura terminal y poda.
+  La prueba de delegación comprueba la ruta del paso a su descendiente.
+
+### 2026-11-26 — Diagnóstico de cuota de Jobs y reparación SQL 1 (ola 22, auditoría 4 y QA B P3)
+
+- **Problema.** Un Job retenía el claim sin registrar la falta de SQL 1.
+  El host leía el rechazo como texto. La reparación no reponía
+  `charged_until` y Doctor seguía señalando un esquema ausente.
+- **Decisión.** El CAS del writer guarda el rechazo de esquema con la
+  misma valla de los rechazos retenidos. Solo las esperas certificadas
+  se agendan por cuota. La migración repone los objetos de cuota ausentes
+  y conserva evidencia superviviente.
+- **Alternativas.** Una espera automática tras un error de esquema
+  repetiría preparación sin autorización. Reiniciar el esquema perdería
+  cargos y cooldowns. Inferir una estimación nula permitiría consumir
+  cuota sin evidencia.
+- **Impacto y migración.** `Job.diagnostic` tipa el rechazo y
+  `Job.retry_at` expone la hora UTC de un aplazamiento. Actualizar los
+  lectores C7 antes de escribir la causa nueva. Los lectores aceptan
+  el `job_refusal` previo. Aplicar SQL 1 con los limitadores actualizados
+  cuando Doctor detecte un objeto ausente.
+  [Jobs](../guides/migration.md#defer-durable-jobs-on-provider-quota) ·
+  [Cuota](../guides/migration.md#share-provider-quotas-in-postgresql)
+- **Evidencia.** ETS comprueba el rechazo antes del primer intent.
+  PostgreSQL 17.4 privado y Oban verifican lease, reanudación, espera
+  y reparación repetida con Doctor, índices y datos parciales.
 
 ### 2026-11-26 — Cancelación recuperable de un turno en cola (ola 21)
 
