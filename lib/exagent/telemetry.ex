@@ -56,10 +56,13 @@ defmodule ExAgent.Telemetry do
     * `[:exagent, :model, :attempt, :start | :stop]` emits one pair per model
       adapter dispatch in a run, including Fallback leaves and their retries.
       Start measures `system_time`. Both events carry `agent, run_id,
-      root_run_id, model_request_id, step, model, provider, stream, source,
-      fixture, telemetry_span_context`. Pair by the attempt's span context
-      and group by the logical request ID. Model and provider are bounded
-      labels from the selected adapter. Invalid labels map to `"other"`.
+      root_run_id, model_request_id, step, model, provider, operation,
+      conversation_compacted, stream, source, fixture, telemetry_span_context`.
+      The opaque span context matches the span's `exagent.attempt.id`.
+      Group by the logical request ID. The operation is `"chat"`.
+      `conversation_compacted` is `true` when the effective projection is
+      known to be compacted and `nil` otherwise. Model and GenAI provider
+      labels come from the selected adapter. Invalid labels map to `"other"`.
       Source is `:test` for `ExAgent.Models.Test` and `:adapter` for other
       callbacks. `fixture` is `:record` during cassette recording and `nil`
       otherwise. Replay bypasses dispatch and appears on the logical request

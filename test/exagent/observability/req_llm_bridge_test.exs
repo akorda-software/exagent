@@ -531,6 +531,31 @@ defmodule ExAgent.Observability.ReqLLMBridgeTest do
     assert child_span.attrs["gen_ai.tool.name"] == "search"
   end
 
+  test "standalone bridge projects the tagged cache attribute and provider label" do
+    span =
+      Integration.start_span(
+        "chat fixture",
+        %{
+          "gen_ai.provider.name" => "mistral_ai",
+          "gen_ai.input.messages" => "[]",
+          "gen_ai.request.top_k" => 4.25
+        },
+        []
+      )
+
+    :ok =
+      Integration.set_attributes(span, %{:"gen_ai.usage.cache_creation.input_tokens" => 3}, [])
+
+    :ok = Integration.end_span(span, [])
+    [chat] = collect(1)
+    assert chat.attrs["gen_ai.provider.name"] == "mistral"
+    assert chat.attrs["gen_ai.usage.cache_write.input_tokens"] == 3
+    assert chat.attrs["exagent.req_llm.content.input_messages"] == "[]"
+    refute Map.has_key?(chat.attrs, "gen_ai.usage.cache_creation.input_tokens")
+    refute Map.has_key?(chat.attrs, "gen_ai.input.messages")
+    refute Map.has_key?(chat.attrs, "gen_ai.request.top_k")
+  end
+
   test "concurrent ExAgent and standalone calls keep independent span ownership" do
     assert :ok == Integration.attach()
     {owned_url, owned_peer} = peer(:sync, barrier: true)

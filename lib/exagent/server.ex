@@ -1974,12 +1974,15 @@ defmodule ExAgent.Server do
       Observability.start(
         config,
         :run,
-        Observability.ids(%{
-          run_id: run_id,
-          root_run_id: run_id,
-          agent_id: state.agent_id,
-          request_id: id
-        }),
+        Map.merge(
+          Observability.ids(%{
+            run_id: run_id,
+            root_run_id: run_id,
+            agent_id: state.agent_id,
+            request_id: id
+          }),
+          Observability.agent_attributes(agent.name)
+        ),
         opts[:trace_context],
         pause_trace
       )

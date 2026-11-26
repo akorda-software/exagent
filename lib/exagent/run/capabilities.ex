@@ -378,16 +378,21 @@ defmodule ExAgent.Run.Capabilities do
   def before_model_request(caps, %ModelRequest{} = request, ctx) do
     inventory = Map.new(request.inventory, &{&1.name, &1})
 
-    Enum.reduce_while(caps, {:ok, request}, fn cap, {:ok, current} ->
+    Enum.reduce_while(caps, {:ok, request, false}, fn cap, {:ok, current, compacted?} ->
       case invoke(cap, :before_model_request, [cap, current, ctx]) do
         :skip ->
-          {:cont, {:ok, current}}
+          {:cont, {:ok, current, compacted?}}
 
         {:ok, {:ok, %ModelRequest{} = next}} ->
           # Only the writable fields carry over to the next hook.
           case check_request(next, current, inventory) do
-            :ok -> {:cont, {:ok, Map.merge(current, Map.take(next, ModelRequest.writable()))}}
-            {:error, reason} -> {:halt, failed(cap, :before_model_request, reason)}
+            :ok ->
+              request = Map.merge(current, Map.take(next, ModelRequest.writable()))
+              compacted? = compacted_projection?(cap, current.messages, next.messages, compacted?)
+              {:cont, {:ok, request, compacted?}}
+
+            {:error, reason} ->
+              {:halt, failed(cap, :before_model_request, reason)}
           end
 
         # The capability answers instead of the model; later hooks do not run.
@@ -403,6 +408,17 @@ defmodule ExAgent.Run.Capabilities do
       end
     end)
   end
+
+  # An append (for example a Plan reminder) retains the compacted view. A
+  # general rewrite can replace it, so omit the signal unless it is provable.
+  defp compacted_projection?(%ExAgent.Compaction.Capability{}, before, after_messages, _)
+       when before !== after_messages,
+       do: true
+
+  defp compacted_projection?(_, before, after_messages, true),
+    do: List.starts_with?(after_messages, before)
+
+  defp compacted_projection?(_, _, _, false), do: false
 
   # A response a capability supplies (skip or recover) is validated as a
   # model's final answer of text only: no admitted request could own a tool

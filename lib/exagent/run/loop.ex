@@ -193,8 +193,8 @@ defmodule ExAgent.Run.Loop do
 
   defp prepare_step(state) do
     with {:ok, state} <- attempt_context(state),
-         {:ok, request, skipped} <- request_hooks(state),
-         {:ok, state} <- apply_request(state, request) do
+         {:ok, request, skipped, compacted?} <- request_hooks(state),
+         {:ok, state} <- apply_request(state, request, compacted?) do
       request_step(final_step_projection(state), skipped)
     else
       {:error, reason} -> Run.fail(state, reason)
@@ -209,14 +209,14 @@ defmodule ExAgent.Run.Loop do
            model_request(state),
            Run.build_context(state)
          ) do
-      {:ok, request} ->
-        {:ok, request, nil}
+      {:ok, request, compacted?} ->
+        {:ok, request, nil, compacted?}
 
       {:skip, _response, _request} when not is_nil(state.continuation) ->
         {:error, {:unsupported, {:capability_skip, :continuation}}}
 
       {:skip, response, request} ->
-        {:ok, request, response}
+        {:ok, request, response, false}
 
       {:error, _reason} = error ->
         error
@@ -276,7 +276,7 @@ defmodule ExAgent.Run.Loop do
   defp output(params),
     do: %{mode: params.output_mode, tools: params.output_tools, object: params.output_object}
 
-  defp apply_request(state, request) do
+  defp apply_request(state, request, compacted?) do
     projection = if request.messages === state.messages, do: nil, else: request.messages
 
     with :ok <- Retention.check(projection || [], state.max_history_bytes, :projection),
@@ -285,6 +285,7 @@ defmodule ExAgent.Run.Loop do
        %{
          state
          | request_messages: projection,
+           request_compacted?: compacted?,
            model: request.model,
            settings: request.settings,
            params: %{state.params | function_tools: request.tools}

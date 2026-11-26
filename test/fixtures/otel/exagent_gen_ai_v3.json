@@ -1,9 +1,10 @@
 {
-  "profile": "exagent.gen_ai.v2",
+  "profile": "exagent.gen_ai.v3",
   "semconv": {
     "repository": "open-telemetry/semantic-conventions-genai",
-    "revision": "371eb36a5258cfef7d80328755d5ef65251c2145",
-    "date": "2026-11-05"
+    "revision": "d0e74ba6c48bcc4ded473b1828a8212f06b23753",
+    "tag": "v0.1.0",
+    "date": "2026-11-21"
   },
   "spans": {
     "run": {
@@ -23,6 +24,8 @@
         "gen_ai.provider.name": "{gen_ai.provider.name}",
         "gen_ai.request.model": "{gen_ai.request.model}",
         "gen_ai.request.stream": true,
+        "exagent.attempt.dispatched": true,
+        "exagent.attempt.id": "{exagent.attempt.id}",
         "gen_ai.usage.input_tokens": "{integer}",
         "gen_ai.usage.output_tokens": "{integer}"
       }
@@ -33,17 +36,17 @@
       "attributes": {
         "gen_ai.operation.name": "execute_tool",
         "gen_ai.tool.name": "{gen_ai.tool.name}",
-        "gen_ai.tool.call.id": "{gen_ai.tool.call.id}",
+        "gen_ai.agent.name": "{gen_ai.agent.name}",
         "gen_ai.tool.type": "function"
       }
     }
   },
   "content": {
-    "system_instructions": "gen_ai.system_instructions",
-    "input_messages": "gen_ai.input.messages",
-    "output_messages": "gen_ai.output.messages",
-    "tool_arguments": "gen_ai.tool.call.arguments",
-    "tool_result": "gen_ai.tool.call.result"
+    "system_instructions": "exagent.content.system_instructions",
+    "input_messages": "exagent.content.input_messages",
+    "output_messages": "exagent.content.output_messages",
+    "tool_arguments": "exagent.content.tool_arguments",
+    "tool_result": "exagent.content.tool_result"
   },
   "message_roles": ["system", "user", "assistant", "tool"],
   "part_types": {

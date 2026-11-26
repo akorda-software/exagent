@@ -35,6 +35,7 @@ defmodule ExAgent.Run do
             tool_guardrail_stop: nil,
             # transient override of messages sent to the model (set by capabilities)
             request_messages: nil,
+            request_compacted?: false,
             # prepared function tools of the agent, in inventory order
             inventory: [],
             # System instructions and memory data (nil until evaluated)

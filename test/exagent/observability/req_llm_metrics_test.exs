@@ -110,7 +110,7 @@ defmodule ExAgent.Observability.ReqLLMMetricsTest do
         do: p
   end
 
-  test "public reader exports all four histograms with normalized token units and finite dimensions",
+  test "public reader exports split token histograms and bounded timing series",
        %{reader: reader} do
     assert Metrics.metrics_available?()
 
@@ -129,24 +129,31 @@ defmodule ExAgent.Observability.ReqLLMMetricsTest do
         do: Integration.record_histogram(record, metrics: [models: ["fixture"]])
 
     metrics = collect(reader)
-    assert length(metrics) == 4
-    [operation] = points(metrics, :"gen_ai.client.operation.duration")
+    assert length(metrics) == 5
+    [operation] = points(metrics, :"gen_ai.client.inference.duration")
     assert point(operation, :count) == 1
     assert point(operation, :sum) == 1.0
-    [ttfc] = points(metrics, :"gen_ai.client.operation.time_to_first_chunk")
+    [ttfc] = points(metrics, :"gen_ai.client.inference.time_to_first_chunk")
     assert point(ttfc, :sum) == 0.25
-    [tpoc] = points(metrics, :"gen_ai.client.operation.time_per_output_chunk")
+    [tpoc] = points(metrics, :"exagent.req_llm.stream.estimated_seconds_per_output_token")
     assert point(tpoc, :sum) == 0.375
-    tokens = points(metrics, :"gen_ai.client.token.usage")
-    assert Enum.sort(Enum.map(tokens, &point(&1, :sum))) == [2, 3]
-    assert Enum.all?(tokens, &(point(&1, :count) == 1))
+    [input] = points(metrics, :"gen_ai.client.inference.operation.input_tokens")
+    [output] = points(metrics, :"gen_ai.client.inference.operation.output_tokens")
+    assert point(input, :sum) == 3
+    assert point(output, :sum) == 2
 
-    for p <- tokens do
+    for p <- [input, output] do
+      assert point(p, :count) == 1
       assert point(p, :attributes)["exagent.accounting.quality"] == "normalized"
       assert point(p, :attributes)["gen_ai.request.model"] == "fixture"
+      assert point(p, :attributes)["gen_ai.operation.name"] == "chat"
+      refute Map.has_key?(point(p, :attributes), "gen_ai.token.type")
     end
 
-    assert Enum.find(metrics, &(metric(&1, :name) == :"gen_ai.client.token.usage"))
+    assert Enum.find(
+             metrics,
+             &(metric(&1, :name) == :"gen_ai.client.inference.operation.input_tokens")
+           )
            |> metric(:unit) == "{token}"
   end
 
@@ -183,9 +190,16 @@ defmodule ExAgent.Observability.ReqLLMMetricsTest do
     end
 
     metrics = collect(reader)
-    [p] = points(metrics, :"gen_ai.client.operation.duration")
+    [p] = points(metrics, :"gen_ai.client.inference.duration")
     assert point(p, :count) == 100
-    assert point(p, :attributes) == %{"gen_ai.request.model" => "other", "error.type" => "error"}
+
+    assert point(p, :attributes) == %{
+             "gen_ai.request.model" => "other",
+             "gen_ai.operation.name" => "chat",
+             "gen_ai.provider.name" => "_OTHER",
+             "error.type" => "_OTHER"
+           }
+
     refute inspect(metrics) =~ "private-"
   end
 
@@ -205,93 +219,172 @@ defmodule ExAgent.Observability.ReqLLMMetricsTest do
     assert point(p, :count) == 1
   end
 
+  test "the bridge keeps embeddings separate and leaves unqualified zero absent", %{
+    reader: reader
+  } do
+    fixture = %{
+      provider: :openai,
+      model: %{id: "fixture"},
+      usage: %{input_tokens: 3, output_tokens: 0}
+    }
+
+    duration = System.convert_time_unit(1, :millisecond, :native)
+
+    records =
+      Mapper.stop(Map.put(fixture, :operation, :embedding), duration) ++
+        Mapper.stop(%{fixture | usage: %{input_tokens: 0, output_tokens: 0}}, duration)
+
+    for record <- records,
+        do: Integration.record_histogram(record, metrics: [models: ["fixture"]])
+
+    metrics = collect(reader)
+    assert [_] = points(metrics, :"gen_ai.client.embeddings.duration")
+    assert [input] = points(metrics, :"gen_ai.client.embeddings.operation.input_tokens")
+    assert point(input, :sum) == 3
+    assert [_] = points(metrics, :"gen_ai.client.inference.duration")
+    assert [] = points(metrics, :"gen_ai.client.inference.operation.input_tokens")
+    assert [] = points(metrics, :"gen_ai.client.inference.operation.output_tokens")
+  end
+
+  test "native Fallback histograms count dispatches and distinguish evidenced zero from unknown",
+       %{reader: reader} do
+    tracing =
+      ExAgent.Observability.OpenTelemetry.new(metrics: [models: ["test"], agents: ["planner"]])
+
+    alias ExAgent.Message.Usage
+    alias ExAgent.Models.{Fallback, Test}
+
+    failure = %ExAgent.RequestError{provider: :test, status: 429, reason: :busy}
+
+    group =
+      Fallback.new(
+        max_retries: 0,
+        models: [
+          %Test{script: [Test.stream([], {:error, failure})]},
+          %Test{script: ["done"], usage: %Usage{input_tokens: 0, output_tokens: 2}}
+        ]
+      )
+
+    agent = ExAgent.new(name: "planner", model: group, observability: tracing)
+    assert {:ok, %{output: "done", request_count: 1}} = ExAgent.run(agent, "private prompt")
+
+    metrics = collect(reader)
+    durations = points(metrics, :"gen_ai.client.inference.duration")
+    assert length(durations) == 2 and Enum.all?(durations, &(point(&1, :count) == 1))
+    assert Enum.any?(durations, &(point(&1, :attributes)["error.type"] == "request_error"))
+    assert [input] = points(metrics, :"gen_ai.client.inference.operation.input_tokens")
+    assert point(input, :sum) == 0 and point(input, :count) == 1
+    assert [output] = points(metrics, :"gen_ai.client.inference.operation.output_tokens")
+    assert point(output, :sum) == 2 and point(output, :count) == 1
+    refute Map.has_key?(point(input, :attributes), "error.type")
+    assert [run] = points(metrics, :"gen_ai.invoke_agent.duration")
+
+    assert point(run, :attributes) == %{
+             "gen_ai.operation.name" => "invoke_agent",
+             "gen_ai.agent.name" => "planner"
+           }
+
+    refute inspect(metrics) =~ "private prompt"
+  end
+
   def record_attempt(event, measurements, metadata, owner),
     do: send(owner, {:attempt, event, measurements, metadata})
 
-  test "the bridge and attempt reporter each record once under disjoint series names",
-       %{reader: reader} do
-    assert :ok == Integration.attach(metrics: [models: ["fixture"]])
-    owner = self()
-    attempt_stop = [:exagent, :model, :attempt, :stop]
-    handler = make_ref()
-    :ok = :telemetry.attach(handler, attempt_stop, &__MODULE__.record_attempt/4, owner)
-    on_exit(fn -> :telemetry.detach(handler) end)
+  for native? <- [false, true] do
+    @tag native?: native?
+    test "a ReqLLM dispatch contributes to one GenAI metric source (native: #{native?})",
+         %{reader: reader, native?: native?} do
+      assert :ok == Integration.attach(metrics: [models: ["fixture"]])
+      owner = self()
+      attempt_stop = [:exagent, :model, :attempt, :stop]
+      handler = make_ref()
+      :ok = :telemetry.attach(handler, attempt_stop, &__MODULE__.record_attempt/4, owner)
+      on_exit(fn -> :telemetry.detach(handler) end)
 
-    transport = fn request ->
-      send(owner, :request)
+      transport = fn request ->
+        send(owner, :request)
 
-      body =
-        Jason.encode!(%{
-          "id" => "fixture",
-          "model" => "fixture",
-          "choices" => [
-            %{
-              "index" => 0,
-              "message" => %{"role" => "assistant", "content" => "done"},
-              "finish_reason" => "stop"
-            }
-          ],
-          "usage" => %{"prompt_tokens" => 3, "completion_tokens" => 2, "total_tokens" => 5}
-        })
+        body =
+          Jason.encode!(%{
+            "id" => "fixture",
+            "model" => "fixture",
+            "choices" => [
+              %{
+                "index" => 0,
+                "message" => %{"role" => "assistant", "content" => "done"},
+                "finish_reason" => "stop"
+              }
+            ],
+            "usage" => %{"prompt_tokens" => 3, "completion_tokens" => 2, "total_tokens" => 5}
+          })
 
-      {request,
-       Req.Response.new(status: 200, headers: [{"content-type", "application/json"}], body: body)}
+        {request,
+         Req.Response.new(
+           status: 200,
+           headers: [{"content-type", "application/json"}],
+           body: body
+         )}
+      end
+
+      model =
+        ExAgent.Models.ReqLLM.new(
+          model: %{
+            provider: :openai,
+            id: "fixture",
+            capabilities: %{reasoning: %{enabled: false}, tools: %{enabled: true}},
+            extra: %{wire: %{protocol: "openai_chat"}}
+          },
+          api_key: "synthetic",
+          profile: :chat_tools_v1,
+          base_url: "https://fixture.invalid/v1",
+          http_options: [adapter: ExAgent.Test.ReqTransport.bind(transport)]
+        )
+
+      assert {:ok, %{request_count: 1} = result} =
+               ExAgent.run(
+                 ExAgent.new(
+                   model: model,
+                   observability:
+                     ExAgent.Observability.OpenTelemetry.new(
+                       metrics: if(native?, do: [models: ["fixture"]], else: false)
+                     )
+                 ),
+                 "PRIVATE_PROMPT"
+               )
+
+      assert result.output == "done"
+      assert result.usage.input_tokens == 3
+      assert_receive :request
+      refute_receive :request, 0
+
+      assert_received {:attempt, ^attempt_stop, %{duration: _, input_tokens: 3, output_tokens: 2},
+                       %{
+                         model: "fixture",
+                         provider: "openai",
+                         source: :adapter,
+                         outcome: :succeeded,
+                         usage_quality: "normalized"
+                       }}
+
+      refute_received {:attempt, ^attempt_stop, _, _}
+      metrics = collect(reader)
+      [duration] = points(metrics, :"gen_ai.client.inference.duration")
+      assert point(duration, :count) == 1
+
+      [input] = points(metrics, :"gen_ai.client.inference.operation.input_tokens")
+      [output] = points(metrics, :"gen_ai.client.inference.operation.output_tokens")
+      assert point(input, :sum) == 3 and point(output, :sum) == 2
+
+      names = MapSet.new(metrics, &Atom.to_string(metric(&1, :name)))
+      reporter_names = MapSet.new(ExAgent.Telemetry.metrics(), &Enum.join(&1.name, "."))
+      assert MapSet.disjoint?(names, reporter_names)
+      refute inspect(metrics) =~ "PRIVATE_PROMPT"
+
+      assert length(
+               :telemetry.list_handlers([:req_llm, :request, :start])
+               |> Enum.filter(&(&1.id == Integration))
+             ) == 1
     end
-
-    model =
-      ExAgent.Models.ReqLLM.new(
-        model: %{
-          provider: :openai,
-          id: "fixture",
-          capabilities: %{reasoning: %{enabled: false}, tools: %{enabled: true}},
-          extra: %{wire: %{protocol: "openai_chat"}}
-        },
-        api_key: "synthetic",
-        profile: :chat_tools_v1,
-        base_url: "https://fixture.invalid/v1",
-        http_options: [adapter: ExAgent.Test.ReqTransport.bind(transport)]
-      )
-
-    assert {:ok, %{request_count: 1} = result} =
-             ExAgent.run(
-               ExAgent.new(
-                 model: model,
-                 observability: ExAgent.Observability.OpenTelemetry.new()
-               ),
-               "PRIVATE_PROMPT"
-             )
-
-    assert result.output == "done"
-    assert result.usage.input_tokens == 3
-    assert_receive :request
-    refute_receive :request, 0
-
-    assert_received {:attempt, ^attempt_stop, %{duration: _, input_tokens: 3, output_tokens: 2},
-                     %{
-                       model: "fixture",
-                       provider: "openai",
-                       source: :adapter,
-                       outcome: :succeeded,
-                       usage_quality: "normalized"
-                     }}
-
-    refute_received {:attempt, ^attempt_stop, _, _}
-    metrics = collect(reader)
-    [duration] = points(metrics, :"gen_ai.client.operation.duration")
-    assert point(duration, :count) == 1
-
-    assert Enum.sort(Enum.map(points(metrics, :"gen_ai.client.token.usage"), &point(&1, :sum))) ==
-             [2, 3]
-
-    names = MapSet.new(metrics, &Atom.to_string(metric(&1, :name)))
-    reporter_names = MapSet.new(ExAgent.Telemetry.metrics(), &Enum.join(&1.name, "."))
-    assert MapSet.disjoint?(names, reporter_names)
-    refute inspect(metrics) =~ "PRIVATE_PROMPT"
-
-    assert length(
-             :telemetry.list_handlers([:req_llm, :request, :start])
-             |> Enum.filter(&(&1.id == Integration))
-           ) == 1
   end
 
   test "default ExAgent tracing follows a restarted application-owned SDK" do

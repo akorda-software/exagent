@@ -70,6 +70,7 @@ defmodule ExAgent.Memory do
   """
 
   alias ExAgent.Memory.Files
+  alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.{Options, Tool}
 
   @typedoc "A backend and its config, or `:ets` for the default ETS table."
@@ -304,7 +305,7 @@ defmodule ExAgent.Memory do
       call:
         Tool.JSON.with_string_keys(fn ctx, args ->
           with {:ok, scope} <- resolve_scope(scope, ctx) do
-            command(memory, scope, args, limits, policy)
+            command(memory, scope, args, limits, policy, ctx)
           end
         end)
     )
@@ -386,16 +387,69 @@ defmodule ExAgent.Memory do
   defp checked_scope(_other), do: {:error, {:invalid_memory_scope, :not_a_string}}
 
   # The tool outcome and the command's telemetry status serve different callers.
-  defp command(memory, scope, args, limits, policy) do
-    {status, result} = transact(memory, scope, &Files.run(&1, args, limits, policy))
+  defp command(memory, scope, args, limits, policy, ctx) do
+    command = command_name(args)
+    operation = memory_operation(command, policy)
 
-    ExAgent.Telemetry.execute([:memory, :command], %{count: 1}, %{
-      command: command_name(args),
-      status: status
-    })
+    observe_memory(ctx, operation, fn span ->
+      {status, result} =
+        transact(memory, scope, fn files ->
+          action = Files.run(files, args, limits, policy)
 
-    result
+          if span do
+            Observability.attributes(span, %{
+              "gen_ai.memory.record.count" => memory_record_count(command, args, files, action)
+            })
+          end
+
+          action
+        end)
+
+      ExAgent.Telemetry.execute([:memory, :command], %{count: 1}, %{
+        command: command,
+        status: status
+      })
+
+      result
+    end)
   end
+
+  defp memory_operation(:view, _), do: "search_memory"
+  defp memory_operation(:create, %{overwrite_on_create: true}), do: "upsert_memory"
+  defp memory_operation(:create, _), do: "create_memory"
+  defp memory_operation(:delete, _), do: "delete_memory"
+  defp memory_operation(:invalid, _), do: nil
+  defp memory_operation(_, _), do: "update_memory"
+
+  defp memory_record_count(:view, %{"path" => path}, files, {:read, _}) do
+    with {:ok, path} <- Files.path(path), true <- Map.has_key?(files, path) do
+      1
+    else
+      _ -> nil
+    end
+  end
+
+  defp memory_record_count(:delete, _, files, {:write, remaining, _}),
+    do: map_size(files) - map_size(remaining)
+
+  defp memory_record_count(:rename, %{"old_path" => path}, files, {:write, _, _}) do
+    {:ok, path} = Files.path(path)
+    prefix = path <> "/"
+    Enum.count(files, fn {key, _} -> key == path or String.starts_with?(key, prefix) end)
+  end
+
+  defp memory_record_count(_, _, _, {:write, _, _}), do: 1
+  defp memory_record_count(_, _, _, _), do: nil
+
+  defp observe_memory(_ctx, nil, fun), do: fun.(nil)
+  defp observe_memory(%{observability: nil}, _name, fun), do: fun.(nil)
+
+  defp observe_memory(%{observability: config, trace_context: context} = ctx, name, fun) do
+    attrs = Map.put(Observability.ids(ctx), "gen_ai.operation.name", name)
+    Observability.around(config, :memory, attrs, context, fun)
+  end
+
+  defp observe_memory(_, _, fun), do: fun.(nil)
 
   @commands %{
     "view" => :view,
@@ -555,9 +609,19 @@ defmodule ExAgent.Memory do
       end
 
     {status, snapshot} =
-      case load(memory, scope) do
-        {:ok, _version, files} -> {:ok, files}
-        {:error, _reason} -> {:unavailable, :unavailable}
+      observe_memory(ctx, "search_memory", fn span ->
+        case load(memory, scope) do
+          {:ok, _version, files} ->
+            Observability.attributes(span, %{"gen_ai.memory.record.count" => map_size(files)})
+            {:ok, files}
+
+          {:error, _reason} ->
+            {:error, :memory_unavailable}
+        end
+      end)
+      |> case do
+        {:ok, files} -> {:ok, files}
+        {:error, _} -> {:unavailable, :unavailable}
       end
 
     header = if mode == :data, do: @data_header, else: @system_header

@@ -195,7 +195,7 @@ defmodule ExAgent.Run.Output do
 
     attributes =
       Observability.ids(state)
-      |> Map.merge(Observability.tool_attributes(reference, branch))
+      |> Map.merge(Observability.tool_attributes(reference, branch, state.agent.name))
       |> Map.put("exagent.tool.kind", "output")
 
     validation =

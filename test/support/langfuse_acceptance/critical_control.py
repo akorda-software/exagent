@@ -133,6 +133,10 @@ def privacy(work, fixed):
         "expected_boolean_changed": lambda page: page["content"][0]["metadata"].update({"test.false": "false"}),
         "known_sentinel": lambda page: page["content"][0]["metadata"].update(
             {"exagent.content.prompt": "KNOWN_CONTENT_SENTINEL"}),
+        "projected_profile_content": lambda page: page["content"][0]["metadata"].update(
+            {"opik.metadata.exagent.content.input_messages": "SYNTHETIC_NEW_PRIVATE_CONTENT"}),
+        "projected_bridge_content": lambda page: page["content"][0]["metadata"].update(
+            {"opik.metadata.exagent.req_llm.content.input_messages": "SYNTHETIC_NEW_PRIVATE_CONTENT"}),
     }
     for label, mutation in mutations.items():
         page = copy.deepcopy(original)
@@ -149,6 +153,8 @@ def privacy(work, fixed):
     assert results[3]["status"] == ("native_api_not_qualified" if fixed else "native_api_rows_verified_only")
     assert results[4]["status"] == "native_api_not_qualified"
     assert results[5]["status"] == "native_api_not_qualified"
+    assert results[6]["status"] == ("native_api_not_qualified" if fixed else "native_api_rows_verified_only")
+    assert results[7]["status"] == ("native_api_not_qualified" if fixed else "native_api_rows_verified_only")
     assert not any(result["raw_in_diagnostics"] for result in results)
 
 

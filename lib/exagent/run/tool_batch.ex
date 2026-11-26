@@ -259,7 +259,7 @@ defmodule ExAgent.Run.ToolBatch do
                             attrs =
                               Map.merge(
                                 Observability.ids(state),
-                                Observability.tool_attributes(reference, tool)
+                                Observability.tool_attributes(reference, tool, state.agent.name)
                               )
 
                             Observability.around(

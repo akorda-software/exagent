@@ -17,9 +17,11 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
   @provider :native_otlp_scenario_provider
   @processor :native_otlp_scenario_processor
   @logger_keys [:otel_trace_id, :otel_span_id, :otel_trace_flags]
-  @gen_ai_revision "371eb36a5258cfef7d80328755d5ef65251c2145"
-  @content_attributes ~w(gen_ai.system_instructions gen_ai.input.messages gen_ai.output.messages
-                         gen_ai.tool.call.arguments gen_ai.tool.call.result)
+  @gen_ai_revision "d0e74ba6c48bcc4ded473b1828a8212f06b23753"
+  @legacy_content_attributes ~w(gen_ai.system_instructions gen_ai.input.messages gen_ai.output.messages
+                                 gen_ai.tool.call.arguments gen_ai.tool.call.result)
+  @content_attributes ~w(exagent.content.system_instructions exagent.content.input_messages exagent.content.output_messages
+                         exagent.content.tool_arguments exagent.content.tool_result)
   @sentinels Map.new(
                [
                  :prompt,
@@ -632,7 +634,7 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
               do: value
 
         refute Enum.any?(spans, fn span ->
-                 Enum.any?(Map.keys(span.attrs), &String.starts_with?(&1, "exagent.content."))
+                 Enum.any?(Map.keys(span.attrs), &(&1 in @legacy_content_attributes))
                end)
 
         seen = :ets.tab2list(observations)
@@ -1372,7 +1374,7 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
       assert span.start_time <= span.end_time
 
       if span.attrs["exagent.operation"] do
-        assert span.attrs["exagent.profile"] == "exagent.gen_ai.v2"
+        assert span.attrs["exagent.profile"] == "exagent.gen_ai.v3"
         assert span.attrs["exagent.gen_ai.revision"] == @gen_ai_revision
       end
     end

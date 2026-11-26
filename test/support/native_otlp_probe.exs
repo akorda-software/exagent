@@ -637,7 +637,7 @@ defmodule ExAgent.Test.NativeOTLPProbe do
     assert is_binary(request_id)
     reference = ExAgent.Tool.Identity.call_ref(run_id, request_id, "synthetic-call")
     assert attributes(tool)["exagent.call_ref"] == reference
-    assert attributes(tool)["gen_ai.tool.call.id"] == reference
+    refute Map.has_key?(attributes(tool), "gen_ai.tool.call.id")
     # Pinned semconv span names and kinds survive the native protobuf export.
     assert "invoke_agent" <> _ = run.name
     assert tool.name == "execute_tool record_effect"
@@ -649,8 +649,8 @@ defmodule ExAgent.Test.NativeOTLPProbe do
       refute span.span_id == <<0::64>>
       assert span.trace_id == run.trace_id
       assert span.end_time_unix_nano >= span.start_time_unix_nano
-      assert attrs["exagent.profile"] == "exagent.gen_ai.v2"
-      assert attrs["exagent.gen_ai.revision"] == "371eb36a5258cfef7d80328755d5ef65251c2145"
+      assert attrs["exagent.profile"] == "exagent.gen_ai.v3"
+      assert attrs["exagent.gen_ai.revision"] == "d0e74ba6c48bcc4ded473b1828a8212f06b23753"
       assert attrs["exagent.status"] == "succeeded"
       refute Enum.any?(Map.keys(attrs), &String.starts_with?(&1, "exagent.content."))
 

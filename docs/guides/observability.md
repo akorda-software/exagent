@@ -305,25 +305,27 @@ or run IDs.
 | --- | --- | --- |
 | `exagent.model.request.*` | The run's admitted logical request | One start per request. Its totals can cover several Fallback attempts or a cassette replay. |
 | `exagent.model.attempt.*` | Entry to and exit from the selected model callback | One start and stop per dispatch, including each Fallback leaf and retry. Each stop has a duration, outcome and qualified token counts when known. |
-| `gen_ai.client.*` | ReqLLM request telemetry through the optional bridge | ReqLLM's operation duration, normalized tokens and streaming timing. |
+| `gen_ai.client.inference.*` | Native ExAgent or the optional ReqLLM bridge | One duration sample per observed inference operation. Known input and output tokens have separate histograms. |
 
 Choose the request series for request volume and totals. Choose the attempt
 series for dispatch volume, latency and reported usage by callback. The
-series observe overlapping work, so use each as a separate total. The bridge
-alone publishes the `gen_ai.client.*` histograms. Include their chunk timing
-when a dashboard needs ReqLLM streaming diagnostics.
+series observe overlapping work, so query each at its own boundary. Use the
+ReqLLM timing series for streaming diagnostics.
 
 `[:exagent, :model, :attempt, :start]` shares the dispatch boundary with
-`exagent.attempt.dispatched=true` on Fallback spans. It works with tracing
+`exagent.attempt.dispatched=true` on model spans. It works with tracing
 disabled. Preflight skips, quota refusals and cassette replays produce zero
 attempts. The logical request's `fixture: :replay` identifies replay. A
 recording still invokes the adapter and carries `fixture: :record`. The
 scripted TestModel uses `source: :test`. For other models, `source: :adapter`
 records callback entry. A callback can still fail before opening a connection.
 
-Pair each start and stop by `telemetry_span_context`. Group them under their
-logical request by `model_request_id`. The event's `model` and `provider`
-identify the selected leaf. The labels are bounded to 256 bytes and invalid
+Pair each start and stop by `telemetry_span_context` and join to the model
+span's `exagent.attempt.id`. Group them by the logical `model_request_id`.
+The event's `operation`, `model` and `provider` match the GenAI inference
+attributes. `conversation_compacted` is true when the runtime can prove
+the projection was compacted. An unproven case has a nil event value and
+no span attribute. The labels are bounded to 256 bytes and invalid
 values map to `"other"`. Logical request events use the same rule for their
 `model` metadata. The built-in series use fixed tags for stream mode,
 source, outcome and usage coverage or quality. A host that groups by model
@@ -372,8 +374,8 @@ duration, the elapsed time covers the whole batch and can include slower calls.
 Telemetry metadata never carries prompts, messages, tool arguments or results.
 Run events carry the lineage `run_id`, `root_run_id`, `parent_run_id` and
 `attempt_id`, and tool stops carry `run_id` and the opaque `call_ref`.
-Events, Runtime pending items and the OTel attributes `gen_ai.tool.call.id`
-and `exagent.call_ref` use that same invocation reference. Each model request
+Events, Runtime pending items and the OTel attribute `exagent.call_ref`
+use that same invocation reference. Each model request
 of the run gets its own references. Telemetry's `tool_name` is
 the declared name or `"unknown_tool"`. The `reason` of
 `[:exagent, :run, :exception]` and `[:exagent, :model, :request, :exception]` is
@@ -483,7 +485,9 @@ A dispatched span identifies its provider and model, and carries its own
 response metadata, reported usage and quality when available.
 Preflight skips, quota refusals and fixture replays produce no attempt span.
 With content enabled, each attempt uses the same redactor and limits for
-its input and output. A request without Fallback keeps its single client span.
+its input and output. A direct model call uses one client span for the live
+call. Replay uses an internal `exagent.model_request` span for both direct
+and Fallback models.
 
 Use `exagent.usage.*` and the estimated cost on the internal span for the
 logical request totals. Use `gen_ai.usage.*` on the client spans for provider
@@ -507,7 +511,8 @@ stream flag and first-chunk time to the existing model span. It does not create
 another generation or overwrite ExAgent status, accounting, cost or content.
 For Fallback that span belongs to the active leaf. The logical parent carries
 the execution ledger totals.
-Standalone ReqLLM calls keep their ordinary spans and child callbacks.
+Standalone ReqLLM calls keep their own spans and child callbacks. The
+integrated bridge applies the current cache-write key and provider labels.
 
 `exagent.req_llm.request_id` identifies the upstream interaction.
 `gen_ai.response.time_to_first_chunk` is in seconds. Invalid or unknown values
@@ -524,25 +529,49 @@ handler reconfiguration require application coordination.
 
 Add `opentelemetry_api_experimental ~> 0.6.0` and
 `opentelemetry_experimental ~> 0.6.0`. Configure that SDK's `:readers` and start it
-before enabling measurements:
+before enabling measurements. Enable native ExAgent histograms as part of
+the tracing configuration.
+
+```elixir
+tracing =
+  ExAgent.Observability.OpenTelemetry.new(
+    metrics: [models: ["my-fixed-model"], agents: ["my-workflow"], tools: ["lookup"]]
+  )
+```
+
+Each allowlist accepts up to 32 unique names and defaults to empty.
+Unlisted models map to `"other"`. Unlisted agent and tool names are omitted.
 
 ```elixir
 :ok = ExAgent.Observability.ReqLLM.attach(metrics: [models: ["my-fixed-model"]])
 ```
 
-Provide 1–32 unique model labels; other models map to `"other"`. The instruments
-are operation duration, token usage, time to first chunk and time per output
-chunk. Durations use seconds and token usage uses `{token}` with normalized
-quality. Other dimensions are fixed input/output and error labels. IDs,
-endpoints, response model names and content do not become series dimensions.
-The bridge measures ReqLLM requests in the `:exagent_req_llm` meter. See
-[Model attempts and logical requests](#model-attempts-and-logical-requests)
-for the framework reporter series.
+The bridge takes a separate allowlist of 1–32 model names. Both settings
+default to off. The native meter is `:exagent`. It emits
+`gen_ai.invoke_agent.duration` for agents and workflows and
+`gen_ai.execute_tool.duration` for tool executions. It measures dispatched
+inference in `gen_ai.client.inference.duration` and uses
+`gen_ai.client.inference.operation.input_tokens` and
+`gen_ai.client.inference.operation.output_tokens` for available totals.
+Duration uses seconds and counts include failed dispatches. Tokens use
+`{token}` and preserve accounting quality. Partial or unknown dimensions
+stay absent from operation token histograms. Use attempt Telemetry for
+known partial subtotals. IDs, endpoints, response model names and content
+stay out of metric labels.
+
+The `:exagent_req_llm` meter measures ReqLLM requests outside the native
+metrics path. Embeddings use `gen_ai.client.embeddings.duration` and
+`gen_ai.client.embeddings.operation.input_tokens`. The bridge adds
+`gen_ai.client.inference.time_to_first_chunk` for streamed requests with
+a chunk. ReqLLM 1.31 estimates average time per output token, recorded as
+`exagent.req_llm.stream.estimated_seconds_per_output_token`. The tagged
+per-chunk histogram requires individual chunk intervals.
 
 The application owns views, aggregation, reader/exporter and their lifecycle.
 Choose a metric-capable destination separately from Langfuse/Opik trace ingestion.
 An absent or stopped metric SDK drops measurements. No instrument cache survives
-SDK restart. Normalized zeros do not establish actual zero consumption.
+SDK restart. The native input/output histograms can record evidenced zeros.
+The stock metric callback lacks availability evidence for normalized zeros.
 
 ### Tracking maintenance
 
@@ -669,11 +698,16 @@ tracing = OpenTelemetry.new(
 
 | Field | Attribute | Data |
 | --- | --- | --- |
-| `:system_instructions` | `gen_ai.system_instructions` | a list of parts |
-| `:input_messages` | `gen_ai.input.messages` | messages: the run prompt on `invoke_agent`, the projection sent on `chat` |
-| `:output_messages` | `gen_ai.output.messages` | messages: the response on `chat`, the final output on `invoke_agent` |
-| `:tool_arguments` | `gen_ai.tool.call.arguments` | the call's JSON arguments |
-| `:tool_result` | `gen_ai.tool.call.result` | the JSON result of a successful call |
+| `:system_instructions` | `exagent.content.system_instructions` | a list of parts |
+| `:input_messages` | `exagent.content.input_messages` | run prompt on `invoke_agent` or sent projection on `chat` |
+| `:output_messages` | `exagent.content.output_messages` | response on `chat` or final output on `invoke_agent` |
+| `:tool_arguments` | `exagent.content.tool_arguments` | the call's JSON arguments |
+| `:tool_result` | `exagent.content.tool_result` | the visible JSON result of a successful call |
+
+GenAI v0.1.0 requires structured values for its content attributes. The
+current Erlang span API limits attributes to scalars and homogeneous arrays.
+The opt-in redacted JSON uses ExAgent's namespace. Withheld tool returns
+keep their effect status and `exagent.tool.content_withheld=true`.
 
 A message is `%{"role" => role, "parts" => parts}` and a part is
 `%{"type" => "text", "content" => text}`,
@@ -729,12 +763,27 @@ by ExAgent. Each native subscriber controls what it exports.
 
 ## 4. Usage and cost
 
-The `exagent.gen_ai.v2` profile follows the
-[GenAI conventions](https://github.com/open-telemetry/semantic-conventions-genai/tree/371eb36a5258cfef7d80328755d5ef65251c2145)
-at the revision recorded in every span as `exagent.gen_ai.revision`. Spans are
-`invoke_agent {agent}`, `chat {model}` (kind client) and `execute_tool {tool}`;
-delegation, compaction, checkpoint and coordination spans keep `exagent.*` names.
-Request spans carry `gen_ai.usage.input_tokens`, `output_tokens`,
+The `exagent.gen_ai.v3` profile selects conventions from the tagged GenAI
+release. Spans report the commit in `exagent.gen_ai.revision`.
+[GenAI v0.1.0](https://github.com/open-telemetry/semantic-conventions-genai/releases/tag/v0.1.0)
+
+| Span | Operation |
+|---|---|
+| `invoke_agent {agent}` | Run or leaf run. |
+| `invoke_workflow {name}` | Flow or Composition, using its definition ID for `gen_ai.agent.name`. |
+| `chat {model}` | Model client call. Known compacted projections carry `gen_ai.conversation.compacted=true`. |
+| `execute_tool {tool}` | Function or output tool. Correlate with `exagent.call_ref`. |
+| `plan {agent}` | Validation and update of the explicit `write_todos` checklist. |
+| `search_memory`, `create_memory`, `upsert_memory`, `update_memory`, `delete_memory` | Memory tool and preload operations. A known file count is `gen_ai.memory.record.count`. |
+
+The plan tool receives a checklist from an ordinary inference request. Its
+span covers that local update. Memory spans carry operation metadata. For a
+preload, the count is the number of files read before applying the prompt
+budget. Memory scopes and paths stay private. Delegation, compactor work and
+checkpoints have internal diagnostic spans under `exagent.*`. Restored
+projections without compaction evidence omit the indicator.
+
+Model spans carry `gen_ai.usage.input_tokens`, `output_tokens`,
 `cache_read.input_tokens`, `cache_write.input_tokens` and
 `reasoning.output_tokens` only for the dimensions the provider reported.
 

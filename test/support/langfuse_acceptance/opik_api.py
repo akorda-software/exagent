@@ -21,8 +21,10 @@ BASE = "https://www.comet.com/opik"
 PROJECT = "exagent"
 MAX_BODY = 524_288
 PROJECTION = "opik_metadata_native_v1"
-# Opt-in content attributes of the exagent.gen_ai.v2 profile, plain or projected.
-CONTENT_KEYS = frozenset(prefix + key for prefix in ("", "opik.metadata.", "resource.") for key in (
+METADATA_PREFIXES = ("", "opik.metadata.", "resource.", "opik.metadata.resource.")
+CONTENT_PREFIXES = tuple(prefix + key for prefix in METADATA_PREFIXES for key in (
+    "exagent.content.", "exagent.req_llm.content."))
+LEGACY_CONTENT_KEYS = frozenset(prefix + key for prefix in METADATA_PREFIXES for key in (
     "gen_ai.system_instructions", "gen_ai.input.messages", "gen_ai.output.messages",
     "gen_ai.tool.call.arguments", "gen_ai.tool.call.result"))
 
@@ -158,8 +160,7 @@ def inspect_row(row, expected, trace, project_id, sentinels):
     check("metadata_object", isinstance(metadata, dict), "api_metadata_projection")
     metadata = metadata if isinstance(metadata, dict) else {}
     check("content_namespace_absent", not any(
-        k.startswith("exagent.content.") or k.startswith("resource.exagent.content.")
-        or k in CONTENT_KEYS for k in metadata),
+        k.startswith(CONTENT_PREFIXES) or k in LEGACY_CONTENT_KEYS for k in metadata),
         "api_content_not_absent")
     facts = []
     for key, wanted in expected["attributes"].items():

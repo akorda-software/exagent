@@ -19,8 +19,10 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
   @provider :exagent_instrumentation_test
   @processor :exagent_instrumentation_export
   @secret "synthetic_C6_SECRET_94e7"
-  @content_keys ~w(gen_ai.system_instructions gen_ai.input.messages gen_ai.output.messages
-                   gen_ai.tool.call.arguments gen_ai.tool.call.result)
+  @legacy_content_keys ~w(gen_ai.system_instructions gen_ai.input.messages gen_ai.output.messages
+                          gen_ai.tool.call.arguments gen_ai.tool.call.result)
+  @content_keys ~w(exagent.content.system_instructions exagent.content.input_messages exagent.content.output_messages
+                   exagent.content.tool_arguments exagent.content.tool_result)
 
   defmodule Exporter do
     def init(pid), do: {:ok, pid}
@@ -318,6 +320,15 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
       refute_received :trace_fixture_effect
 
       [first, leaf, second, resumed_leaf] = trace_runs()
+
+      for root <- [first, second] do
+        assert root.name == "invoke_workflow workflow"
+        assert root.attrs["gen_ai.operation.name"] == "invoke_workflow"
+        assert root.attrs["gen_ai.agent.name"] == "workflow"
+      end
+
+      assert leaf.attrs["gen_ai.operation.name"] == "invoke_agent"
+      assert resumed_leaf.attrs["gen_ai.operation.name"] == "invoke_agent"
       assert pending["execution"]["pause_trace"] == span_ids(first)
       assert_link(second, first)
       assert leaf.parent_id == first.id
@@ -469,6 +480,18 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     @tag stream?: stream?
     test "Fallback observes each physical attempt and keeps its logical total (stream: #{stream?})",
          %{tracing: tracing, stream?: stream?} do
+      handler = make_ref()
+
+      :ok =
+        :telemetry.attach(
+          handler,
+          [:exagent, :model, :attempt, :stop],
+          &__MODULE__.capture_attempt/4,
+          self()
+        )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+
       failed_usage =
         Usage.normalized(%{
           input_tokens: 2,
@@ -537,6 +560,14 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
 
         assert attempt.attrs["gen_ai.request.stream"] == if(stream?, do: true)
         refute Map.has_key?(attempt.attrs, "exagent.cost.cents")
+
+        id = attempt.attrs["exagent.attempt.id"]
+        assert is_binary(id)
+        assert_received {:attempt, %{telemetry_span_context: ^id} = event}
+        assert event.operation == attempt.attrs["gen_ai.operation.name"]
+        assert event.model == attempt.attrs["gen_ai.request.model"]
+        assert event.provider == attempt.attrs["gen_ai.provider.name"]
+        assert event.conversation_compacted == nil
       end
 
       assert first.attrs["gen_ai.provider.name"] == "anthropic"
@@ -613,6 +644,9 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     end
   end
 
+  def capture_attempt(_event, _measurements, metadata, owner),
+    do: send(owner, {:attempt, metadata})
+
   test "quota refusal creates no model attempt span and unknown usage has no counts",
        %{tracing: tracing} do
     limiter =
@@ -668,19 +702,21 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     refute_received {:provider_close, _}
   end
 
-  @tag :tmp_dir
-  test "Fallback fixture replay keeps the logical span with no provider attempt",
-       %{tmp_dir: dir, tracing: tracing} do
-    path = Path.join(dir, "fallback.json")
+  for fallback? <- [true, false] do
+    @tag fallback?: fallback?
+    @tag :tmp_dir
+    test "fixture replay emits one logical request with no client span (fallback: #{fallback?})",
+         %{tmp_dir: dir, tracing: tracing, fallback?: fallback?} do
+      assert_replay_trace(dir, tracing, fallback?)
+    end
+  end
 
-    group =
-      Fallback.new(
-        models: [
-          %TestModel{script: ["recorded"], usage: %Usage{input_tokens: 1, output_tokens: 1}}
-        ]
-      )
+  defp assert_replay_trace(dir, tracing, fallback?) do
+    path = Path.join(dir, "fixture.json")
+    leaf = %TestModel{script: ["recorded"], usage: %Usage{input_tokens: 1, output_tokens: 1}}
+    model = if fallback?, do: Fallback.new(models: [leaf]), else: leaf
 
-    agent = ExAgent.new(model: group)
+    agent = ExAgent.new(model: model)
     assert {:ok, record} = ExAgent.Fixture.open(path, mode: :record)
     assert {:ok, %{output: "recorded"}} = ExAgent.run(agent, "fixture", fixture: record)
     assert {:ok, _} = ExAgent.Fixture.close(record)
@@ -778,7 +814,10 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     ]
 
     assert {:ok, _} = ExAgent.run(agent, "active", message_history: history)
-    [compaction] = kind(collect(3), :compaction)
+    spans = collect(3)
+    [compaction] = kind(spans, :compaction)
+    [model] = kind(spans, :model)
+    refute Map.has_key?(model.attrs, "gen_ai.conversation.compacted")
     assert compaction.attrs["exagent.compaction.estimated_tokens_saved"] == 0
     assert compaction.attrs["exagent.status"] == "failed"
     assert compaction.attrs["error.type"] == "invalid_summary"
@@ -1248,7 +1287,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
 
       refute_receive {:content_redactor_called, :tool_arguments}
       [span] = collect(1)
-      refute Map.has_key?(span.attrs, "gen_ai.tool.call.arguments")
+      refute Map.has_key?(span.attrs, "exagent.content.tool_arguments")
     end
 
     for value <- [42, -42, 1.25, %{"n" => 42}] do
@@ -1258,7 +1297,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
 
       assert_receive {:content_redactor_called, :tool_arguments}
       [span] = collect(1)
-      assert span.attrs["gen_ai.tool.call.arguments"] == ~s("safe")
+      assert span.attrs["exagent.content.tool_arguments"] == ~s("safe")
     end
   end
 
@@ -1284,6 +1323,8 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     [run] = kind(spans, :run)
     assert compaction.parent_id == run.id
     assert compaction.attrs["exagent.compaction.changed"]
+    assert [model] = kind(spans, :model)
+    assert model.attrs["gen_ai.conversation.compacted"] == true
 
     session =
       start_supervised!(
@@ -1299,6 +1340,65 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     assert checkpoint.parent_id == :otel_span.span_id(app)
     assert checkpoint.attrs["exagent.checkpoint.operation"] == "session"
     assert clean_process_context?(session)
+  end
+
+  test "Memory and Plan export operation metadata for the work actually performed", %{
+    tracing: tracing
+  } do
+    scope = Run.new_id("private_memory")
+    on_exit(fn -> ExAgent.Memory.clear(:ets, scope) end)
+
+    capabilities = [
+      ExAgent.Memory.capability(:ets, scope: scope, preload: true),
+      ExAgent.Plan.capability()
+    ]
+
+    script = [
+      {:tool_calls,
+       [
+         call("memory", "create", %{
+           "command" => "create",
+           "path" => "/memories/private.md",
+           "file_text" => @secret
+         })
+       ]},
+      {:tool_calls,
+       [call("memory", "view", %{"command" => "view", "path" => "/memories/private.md"})]},
+      {:tool_calls,
+       [
+         call("write_todos", "plan", %{
+           "items" => [%{"id" => "item", "content" => @secret, "status" => "pending"}]
+         })
+       ]},
+      "done"
+    ]
+
+    agent =
+      ExAgent.new(
+        name: "notes",
+        model: %TestModel{script: script},
+        observability: tracing,
+        capabilities: capabilities
+      )
+
+    assert {:ok, %{output: "done"}} = ExAgent.run(agent, "start")
+    spans = collect(12)
+
+    [preload, view] =
+      Enum.filter(spans, &(&1.name == "search_memory")) |> Enum.sort_by(& &1.start_time)
+
+    assert preload.attrs["gen_ai.memory.record.count"] == 0
+    assert view.attrs["gen_ai.memory.record.count"] == 1
+    assert [write] = Enum.filter(spans, &(&1.name == "upsert_memory"))
+    assert write.attrs["gen_ai.memory.record.count"] == 1
+    assert write.kind == :client
+    assert [plan] = kind(spans, :plan)
+    assert plan.name == "plan notes" and plan.kind == :internal
+    assert plan.attrs["gen_ai.operation.name"] == "plan"
+    assert Enum.any?(kind(spans, :tool), &(&1.id == plan.parent_id))
+    refute inspect(spans) =~ @secret
+    refute inspect(spans) =~ scope
+    refute inspect(spans) =~ "private.md"
   end
 
   test "qualified exclusive cache and inclusive cache map without changing normalized usage",
@@ -1398,7 +1498,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
       request_id = request.attrs["exagent.model_request_id"]
       reference = ExAgent.Tool.Identity.call_ref(run_id, request_id, "out")
       assert tool.attrs["exagent.call_ref"] == reference
-      assert tool.attrs["gen_ai.tool.call.id"] == reference
+      refute Map.has_key?(tool.attrs, "gen_ai.tool.call.id")
     end
 
     refute first.attrs["exagent.call_ref"] == second.attrs["exagent.call_ref"]
@@ -1428,6 +1528,15 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
         step <- if(root == router, do: result.router.steps, else: result.parallel.steps),
         step.run_id != nil do
       assert by_run[step.run_id].parent_id == by_run[root].id
+    end
+
+    for root <- [router, parallel] do
+      workflow = by_run[root]
+      assert workflow.kind == :internal
+      assert "invoke_workflow " <> _ = workflow.name
+      assert workflow.attrs["gen_ai.operation.name"] == "invoke_workflow"
+      assert workflow.name == "invoke_workflow " <> workflow.attrs["gen_ai.agent.name"]
+      refute Map.has_key?(workflow.attrs, "gen_ai.workflow.name")
     end
 
     assert length(kind(spans, :model)) == 7 and length(kind(spans, :tool)) == 3
@@ -1627,7 +1736,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     assert Enum.count(kind(spans, :model), &(&1.attrs["exagent.usage.status"] == "partial")) == 1
   end
 
-  @fixture "test/fixtures/otel/exagent_gen_ai_v2.json" |> File.read!() |> Jason.decode!()
+  @fixture "test/fixtures/otel/exagent_gen_ai_v3.json" |> File.read!() |> Jason.decode!()
 
   defp lookup_agent(observability, secret \\ "q", call_id \\ "c1") do
     lookup =
@@ -1650,7 +1759,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     )
   end
 
-  test "gen_ai v2 spans match the pinned semconv fixture without content", %{tracing: tracing} do
+  test "GenAI v0.1.0 spans match the pinned fixture without content", %{tracing: tracing} do
     revision = @fixture["semconv"]["revision"]
     private_id = "synthetic-provider-call-value"
 
@@ -1668,7 +1777,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     for span <- spans do
       assert span.attrs["exagent.profile"] == @fixture["profile"]
       assert span.attrs["exagent.gen_ai.revision"] == revision
-      refute Enum.any?(Map.keys(span.attrs), &String.starts_with?(&1, "exagent.content."))
+      refute Enum.any?(Map.keys(span.attrs), &(&1 in @legacy_content_keys))
       refute Enum.any?(Map.keys(span.attrs), &(&1 in @content_keys))
     end
 
@@ -1701,7 +1810,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     assert [
              %{
                name: "execute_tool lookup",
-               attrs: %{"gen_ai.tool.call.id" => ^reference, "exagent.call_ref" => ^reference}
+               attrs: %{"exagent.call_ref" => ^reference}
              }
            ] =
              kind(spans, :tool)
@@ -1774,7 +1883,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     roles = @fixture["message_roles"]
 
     for span <- spans,
-        key <- ["gen_ai.input.messages", "gen_ai.output.messages"],
+        key <- ["exagent.content.input_messages", "exagent.content.output_messages"],
         json = span.attrs[key],
         json != nil do
       for message <- Jason.decode!(json) do
@@ -1790,15 +1899,15 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
 
     [first, second] = spans |> kind(:model) |> Enum.sort_by(& &1.start_time)
 
-    assert Jason.decode!(first.attrs["gen_ai.system_instructions"]) == [
+    assert Jason.decode!(first.attrs["exagent.content.system_instructions"]) == [
              %{"type" => "text", "content" => "be [redacted]"}
            ]
 
-    assert Jason.decode!(first.attrs["gen_ai.input.messages"]) == [
+    assert Jason.decode!(first.attrs["exagent.content.input_messages"]) == [
              %{"role" => "user", "parts" => [%{"type" => "text", "content" => "find [redacted]"}]}
            ]
 
-    assert Jason.decode!(first.attrs["gen_ai.output.messages"]) == [
+    assert Jason.decode!(first.attrs["exagent.content.output_messages"]) == [
              %{
                "role" => "assistant",
                "parts" => [
@@ -1822,16 +1931,16 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
                }
              ]
            } =
-             second.attrs["gen_ai.input.messages"] |> Jason.decode!() |> List.last()
+             second.attrs["exagent.content.input_messages"] |> Jason.decode!() |> List.last()
 
     [tool] = kind(spans, :tool)
-    assert Jason.decode!(tool.attrs["gen_ai.tool.call.arguments"]) == %{"q" => "[redacted]"}
-    refute Map.has_key?(tool.attrs, "gen_ai.tool.call.result")
+    assert Jason.decode!(tool.attrs["exagent.content.tool_arguments"]) == %{"q" => "[redacted]"}
+    refute Map.has_key?(tool.attrs, "exagent.content.tool_result")
     assert_received {:dropped, :tool_result}
 
     [run] = kind(spans, :run)
 
-    assert Jason.decode!(run.attrs["gen_ai.output.messages"]) == [
+    assert Jason.decode!(run.attrs["exagent.content.output_messages"]) == [
              %{
                "role" => "assistant",
                "parts" => [%{"type" => "text", "content" => "answer [redacted]"}]
@@ -1845,8 +1954,8 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     assert {:ok, _} = ExAgent.run(lookup_agent(config), "find q")
     spans = collect(4)
     [model | _] = kind(spans, :model)
-    refute Map.has_key?(model.attrs, "gen_ai.input.messages")
-    assert hd(kind(spans, :tool)).attrs["gen_ai.tool.call.arguments"] == ~s("flat")
+    refute Map.has_key?(model.attrs, "exagent.content.input_messages")
+    assert hd(kind(spans, :tool)).attrs["exagent.content.tool_arguments"] == ~s("flat")
     assert_received {:dropped, :input_messages}
   end
 
@@ -1882,7 +1991,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
           assert {:ok, _} = ExAgent.run(agent, "lookup")
           assert_received {:tool_capture, ^private}
           [span] = collect(4) |> kind(:tool)
-          assert Jason.decode!(span.attrs["gen_ai.tool.call.result"]) == private
+          assert Jason.decode!(span.attrs["exagent.content.tool_result"]) == private
 
         {:tripwire, nil} ->
           assert {:error, %RunError{reason: {:guardrail_tripped, _, :tool_output, _}}} =
@@ -1893,7 +2002,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
           [span] = kind(spans, :tool)
           assert span.attrs["exagent.status"] == "succeeded"
           assert span.attrs["exagent.tool.content_withheld"] == true
-          refute Map.has_key?(span.attrs, "gen_ai.tool.call.result")
+          refute Map.has_key?(span.attrs, "exagent.content.tool_result")
           refute :erlang.term_to_binary(spans) =~ private
       end
     end

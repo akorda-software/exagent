@@ -165,6 +165,7 @@ defmodule ExAgent.Run.ModelRequest do
         state
         | overflow_retry_used: true,
           request_messages: request.messages,
+          request_compacted?: true,
           model_request: request,
           pending_response: nil
       })
@@ -232,23 +233,32 @@ defmodule ExAgent.Run.ModelRequest do
       |> Map.put("exagent.run_step", state.run_step)
 
     {kind, span_attrs} =
-      if fallback? do
+      if fallback? or fixture_mode == :replay do
         {:model_request, attrs}
       else
         {:model,
          attrs
          |> Map.merge(Observability.model_attributes(state.observability, state.model))
+         |> Map.put("exagent.attempt.dispatched", false)
          |> Map.put("gen_ai.request.stream", if(state.stream_text, do: true))}
       end
 
     operation = Observability.start(state.observability, kind, span_attrs, state.trace_context)
-    trace = if fallback? and operation, do: {Observability.context(operation), attrs}
+
+    trace =
+      cond do
+        is_nil(operation) -> nil
+        fallback? -> {Observability.context(operation), attrs}
+        kind == :model -> operation
+        true -> nil
+      end
+
     {metadata, _} = telemetry = request_telemetry_start(state, fixture_mode)
-    attempts = %{trace: trace, metadata: metadata}
+    attempts = %{trace: trace, metadata: metadata, compacted?: state.request_compacted?}
 
     Observability.within(operation, fn ->
       try do
-        if operation && not fallback? do
+        if kind == :model do
           Observability.messages(operation, messages)
         end
 
@@ -293,7 +303,7 @@ defmodule ExAgent.Run.ModelRequest do
         accounting =
           case response do
             {:ok, %Response{} = result, _} ->
-              if not fallback?, do: Observability.response(operation, result)
+              if kind == :model, do: Observability.response(operation, result)
 
               ExecutionScope.record_usage(
                 state.execution_scope,
@@ -303,7 +313,7 @@ defmodule ExAgent.Run.ModelRequest do
               )
 
             {:stream_response, %Response{} = result, _, _, complete?} ->
-              if not fallback?, do: Observability.response(operation, result)
+              if kind == :model, do: Observability.response(operation, result)
 
               ExecutionScope.record_usage(
                 state.execution_scope,

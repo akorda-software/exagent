@@ -216,7 +216,7 @@ defmodule PackageAcceptance.Tracing do
       assert root.parent == ""
       for span <- own do
         assert span.trace == root.trace
-        assert span.attrs["exagent.profile"] == "exagent.gen_ai.v2"
+        assert span.attrs["exagent.profile"] == "exagent.gen_ai.v3"
         case span.attrs["exagent.operation"] do
           "run" -> assert span.name == "invoke_agent"
           "model" -> assert span.name == "chat test"
@@ -227,7 +227,7 @@ defmodule PackageAcceptance.Tracing do
         if span.attrs["exagent.operation"] == "tool" do
           reference = span.attrs["exagent.call_ref"]
           assert is_binary(reference) and reference != "typed-add"
-          assert span.attrs["gen_ai.tool.call.id"] == reference
+          refute Map.has_key?(span.attrs, "gen_ai.tool.call.id")
         end
         if span.attrs["exagent.operation"] == "checkpoint" do
           assert span.attrs["exagent.checkpoint.operation"] == "agent"

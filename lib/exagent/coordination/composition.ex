@@ -82,7 +82,7 @@ defmodule ExAgent.Coordination.Composition do
       Observability.around(
         Observability.configuration(nil, opts),
         :run,
-        Observability.ids(%{run_id: id, root_run_id: id}),
+        Observability.workflow_attributes(%{run_id: id, root_run_id: id}, definition.id),
         opts[:trace_context],
         fn operation ->
           result = open_scope(definition, input, config, root_opts, opts, id, operation)
@@ -192,11 +192,14 @@ defmodule ExAgent.Coordination.Composition do
                   Observability.around(
                     Observability.configuration(nil, opts),
                     :run,
-                    Observability.ids(%{
-                      run_id: root.run_id,
-                      root_run_id: root.run_id,
-                      attempt_id: record["execution"]["attempt_id"]
-                    }),
+                    Observability.workflow_attributes(
+                      %{
+                        run_id: root.run_id,
+                        root_run_id: root.run_id,
+                        attempt_id: record["execution"]["attempt_id"]
+                      },
+                      definition.id
+                    ),
                     opts[:trace_context],
                     baseline["execution"]["pause_trace"],
                     fn operation ->

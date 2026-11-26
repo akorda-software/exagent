@@ -1687,12 +1687,12 @@ Reference it with `{ExAgent.Dashboard, config: :operations}` in the router.
 | `[:exagent, :tool, :stop]` without run or call IDs | Adds `run_id` and `call_ref`. An undeclared tool has `tool_name: "unknown_tool"`. |
 | `[:exagent, :compaction, :stop]` without the agent | Adds `agent`. |
 | No per-request event | `[:exagent, :model, :request, :start \| :stop \| :exception]`; token measurements appear only when reported. |
-| OTel profile `exagent.gen_ai.v1` (revision `b5d8440`) | `exagent.gen_ai.v2`, revision `371eb36a5258cfef7d80328755d5ef65251c2145` in `exagent.gen_ai.revision`. |
+| OTel profile `exagent.gen_ai.v1` (revision `b5d8440`) | `exagent.gen_ai.v3` at the v0.1.0 tag. [Dashboard migration](#move-dashboards-to-genai-v0-1-0) |
 | Spans `exagent.run`, `exagent.model`, `exagent.tool` | `invoke_agent {agent}`, `chat {model}`, `execute_tool {tool}`. |
-| Raw provider tool call IDs in span attributes | `gen_ai.tool.call.id` and `exagent.call_ref` contain the same opaque reference as tool events. |
+| Raw provider tool call IDs in span attributes | Join with tool events by the opaque `exagent.call_ref`. |
 | `exagent.usage.reasoning_tokens` on requests | `gen_ai.usage.reasoning.output_tokens`. |
 | Redactor fields `:input` and `:output`, returning a binary | `:system_instructions`, `:input_messages`, `:output_messages`, `:tool_arguments`, `:tool_result`, returning data in the semconv message schema. |
-| Attributes `exagent.content.input` and `exagent.content.output` | `gen_ai.system_instructions`, `gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result`. |
+| Attributes `exagent.content.input` and `exagent.content.output` | Select the new JSON keys in [Content capture](observability.md#3-privacy-before-export). |
 
 Update dashboard filters on `reason` to include the typed Store, quota and
 handoff failures that now have their own series. For application events,
@@ -1740,7 +1740,8 @@ For logical request counts and totals, query `exagent.model_request` and its
 attempts. Include leaves with boolean `exagent.attempt.dispatched=true`
 in attempt counts. A false value records a leaf that stopped before the
 model callback. Expect multiple client spans after a retry and zero for
-a fixture replay. Non-Fallback requests keep the existing `chat {model}` span.
+a fixture replay. A direct live call has one `chat {model}` span. Direct
+fixture replay uses the internal `exagent.model_request` span.
 [Fallback span hierarchy](observability.md#fallback-requests-and-provider-attempts)
 
 ### Measure model attempts
@@ -1760,6 +1761,38 @@ known subtotals under `usage_status: :partial`. Use the ReqLLM bridge's
 `gen_ai.client.*` series for ReqLLM-specific measurements such as chunk timing.
 Report each scope as its own total to avoid counting overlapping samples twice.
 [Attempt event and metric scopes](observability.md#model-attempts-and-logical-requests)
+
+### Move dashboards to GenAI v0.1.0
+
+Filter ExAgent spans by `exagent.profile=exagent.gen_ai.v3`. The revision
+attribute contains `d0e74ba6c48bcc4ded473b1828a8212f06b23753`.
+Update selectors and units before queries cross the deployment boundary.
+[GenAI v0.1.0](https://github.com/open-telemetry/semantic-conventions-genai/releases/tag/v0.1.0)
+
+| Previous selector | Query on 3.0 |
+|---|---|
+| Workflow roots grouped under `invoke_agent` | Filter `gen_ai.operation.name=invoke_workflow` and group by `gen_ai.agent.name`, the Flow or Composition definition ID. Leaves use `invoke_agent`. |
+| Chat spans as a proxy for request count | Count `exagent.model.request.*` for logical requests, or `exagent.attempt.dispatched=true` for adapter attempts. Join the span's `exagent.attempt.id` to attempt Telemetry's `telemetry_span_context`. |
+| Compaction span counts | Filter inference spans by `gen_ai.conversation.compacted=true` to count calls that used a proven compacted projection. The `exagent.compaction` diagnostic still measures compactor work. |
+| `gen_ai.tool.call.id` for ExAgent tool joins | Use `exagent.call_ref`. A withheld result still carries `exagent.tool.content_withheld=true`. |
+| `gen_ai.client.operation.duration` | Use `gen_ai.client.inference.duration` for inference and `gen_ai.client.embeddings.duration` for ReqLLM embeddings. Enable native workflow and tool histograms with `OpenTelemetry.new(metrics: [...])`. |
+| `gen_ai.client.token.usage` by `gen_ai.token.type` | Query `gen_ai.client.inference.operation.input_tokens` and `gen_ai.client.inference.operation.output_tokens` separately. The bridge uses `gen_ai.client.embeddings.operation.input_tokens` for embeddings. All use `{token}`. |
+| `gen_ai.client.operation.time_to_first_chunk` and `gen_ai.client.operation.time_per_output_chunk` | Use `gen_ai.client.inference.time_to_first_chunk` and `exagent.req_llm.stream.estimated_seconds_per_output_token` from the bridge. The estimate is per token. |
+| JSON in the `gen_ai.*` content attributes | Point opt-in mappings at `exagent.content.system_instructions`, `exagent.content.input_messages`, `exagent.content.output_messages`, `exagent.content.tool_arguments` and `exagent.content.tool_result`. |
+
+For throughput use the inference duration histogram's count. The token
+histograms omit unavailable totals, including stock ReqLLM zeros without
+evidence. Native metrics can record an evidenced zero. Compare only the
+appropriate metric scope. When native metrics own a traced attempt, the
+bridge adds streaming timing for it.
+[Metric setup](observability.md#optional-metrics)
+
+Update exporter content filters for the new JSON keys. The Erlang span API
+currently accepts scalar values and homogeneous arrays. The tagged GenAI
+message attributes require nested values. ExAgent's opt-in capture continues
+using its bounded, redacted JSON. The integrated bridge uses
+`exagent.req_llm.content.*` for its separate standalone ReqLLM opt-in.
+[Privacy before export](observability.md#3-privacy-before-export)
 
 ### Link paused and resumed traces
 

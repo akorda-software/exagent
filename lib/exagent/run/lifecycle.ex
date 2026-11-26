@@ -146,7 +146,7 @@ defmodule ExAgent.Run.Lifecycle do
           Observability.around(
             config,
             :run,
-            Observability.ids(state),
+            Map.merge(Observability.ids(state), Observability.agent_attributes(agent.name)),
             opts[:trace_context],
             get_in(opts[:continuation_record], ["execution", "pause_trace"]),
             fn operation ->

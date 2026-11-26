@@ -15,6 +15,7 @@ defmodule ExAgent.Plan do
   use ExAgent.Capability
   alias ExAgent.{Options, Retention, Tool, WorkingData}
   alias ExAgent.Message.{Part, Request}
+  alias ExAgent.Observability.OpenTelemetry, as: Observability
 
   defstruct [:max_items, :max_bytes]
   @name "write_todos"
@@ -67,19 +68,33 @@ defmodule ExAgent.Plan do
           "Replace this run's checklist. Keep stable, unique IDs; send an empty list to clear it. Maximum #{cap.max_bytes} encoded bytes.",
         call:
           Tool.JSON.with_string_keys(fn ctx, %{"items" => items} ->
-            if valid?(cap, items) do
-              case WorkingData.put(ctx, :plan, detach(items)) do
-                :ok -> {:ok, "Plan updated."}
-                {:error, :conflict} -> {:tool_error, "A later plan update already settled."}
-                error -> error
-              end
-            else
-              {:tool_error,
-               "Use unique IDs and keep the checklist within the configured byte and item limits."}
-            end
+            observe_update(cap, ctx, items)
           end)
       )
     ]
+  end
+
+  defp observe_update(cap, %{observability: %Observability{} = config} = ctx, items) do
+    attrs = Map.merge(Observability.ids(ctx), Observability.agent_attributes(ctx.agent_name))
+
+    Observability.around(config, :plan, attrs, ctx.trace_context, fn _ ->
+      update(cap, ctx, items)
+    end)
+  end
+
+  defp observe_update(cap, ctx, items), do: update(cap, ctx, items)
+
+  defp update(cap, ctx, items) do
+    if valid?(cap, items) do
+      case WorkingData.put(ctx, :plan, detach(items)) do
+        :ok -> {:ok, "Plan updated."}
+        {:error, :conflict} -> {:tool_error, "A later plan update already settled."}
+        error -> error
+      end
+    else
+      {:tool_error,
+       "Use unique IDs and keep the checklist within the configured byte and item limits."}
+    end
   end
 
   @doc false

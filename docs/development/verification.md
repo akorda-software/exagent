@@ -111,6 +111,25 @@ del harness (C0, snippets, R3 con `-pa` sólo a OTel/telemetry, evals y load
 `--smoke`) están en ese script. La carga completa (sin `--smoke`) sólo se mide
 con un workload fijado antes.
 
+## Perfil GenAI por OTLP
+
+La prueba local usa el Collector oficial 0.162.0 y el receptor HTTP del repo.
+Reutiliza el lanzador que comprueba el SHA-256 del binario y cierra el grupo
+del proceso. El SDK exporta trazas y métricas por gRPC. El receptor verifica
+los dos protobufs que el Collector reenvía por HTTP.
+[Collector](../guides/recipes/otlp-collector-transport.md#prepare-the-collector)
+
+```bash
+mkdir -p .exagent-local/checks/gen-ai
+EXAGENT_OFFLINE=1 MIX_ENV=test mix run --no-start \
+  test/support/otlp_transport/gen_ai_profile_probe.exs \
+  /path/to/otelcol .exagent-local/checks/gen-ai
+```
+
+El caso usa TestModel, ETS y destinos de loopback. Comprueba Flow, Fallback,
+compactación, el veto de contenido y los histogramas tras el transporte.
+El backend del proveedor y los destinos externos quedan fuera de esta prueba.
+
 ## Documentación
 
 ```bash

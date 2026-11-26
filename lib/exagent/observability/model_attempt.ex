@@ -12,8 +12,8 @@ defmodule ExAgent.Observability.ModelAttempt do
   def buffered(observation, model, messages, admit, dispatch) do
     state = open(observation, model, false)
 
-    OTel.within(state.span, fn ->
-      OTel.messages(state.span, messages)
+    OTel.within(state.owned_span, fn ->
+      OTel.messages(state.owned_span, messages)
 
       {state, result} =
         case admit.() do
@@ -50,8 +50,8 @@ defmodule ExAgent.Observability.ModelAttempt do
       fn ->
         state = open(observation, model, true)
 
-        OTel.within(state.span, fn ->
-          OTel.messages(state.span, messages)
+        OTel.within(state.owned_span, fn ->
+          OTel.messages(state.owned_span, messages)
 
           {state, source} =
             case admit.() do
@@ -67,7 +67,7 @@ defmodule ExAgent.Observability.ModelAttempt do
     )
   end
 
-  defp open(%{trace: trace, metadata: request}, model, stream?) do
+  defp open(%{trace: trace, metadata: request} = observation, model, stream?) do
     identity = OTel.model_attributes(model)
 
     metadata =
@@ -77,12 +77,17 @@ defmodule ExAgent.Observability.ModelAttempt do
       |> Map.merge(%{
         model: identity["gen_ai.request.model"] || "other",
         provider: identity["gen_ai.provider.name"] || "other",
+        operation: "chat",
+        conversation_compacted: if(observation[:compacted?], do: true),
         source: if(is_struct(model, ExAgent.Models.Test), do: :test, else: :adapter),
         stream: stream?
       })
 
+    {span, owned_span} = spans(trace, identity, stream?)
+
     %{
-      span: start_span(trace, identity, stream?),
+      span: span,
+      owned_span: owned_span,
       model: model,
       metadata: metadata,
       started_at: nil,
@@ -91,21 +96,28 @@ defmodule ExAgent.Observability.ModelAttempt do
     }
   end
 
-  defp start_span(nil, _, _), do: nil
+  defp spans(nil, _, _), do: {nil, nil}
+  defp spans(%OTel.Operation{} = operation, _, _), do: {operation, nil}
 
-  defp start_span({parent, attrs}, identity, stream?) do
+  defp spans({parent, attrs}, identity, stream?) do
     attrs =
       attrs
       |> Map.merge(identity)
       |> Map.put("exagent.attempt.dispatched", false)
       |> Map.put("gen_ai.request.stream", if(stream?, do: true))
 
-    OTel.start(parent.config, :model, attrs, parent)
+    span = OTel.start(parent.config, :model, attrs, parent)
+    {span, span}
   end
 
   defp dispatched(state) do
-    OTel.attributes(state.span, %{"exagent.attempt.dispatched" => true})
     metadata = Map.put(state.metadata, :telemetry_span_context, Run.new_id("span"))
+
+    OTel.attributes(state.span, %{
+      "exagent.attempt.dispatched" => true,
+      "exagent.attempt.id" => metadata.telemetry_span_context,
+      "gen_ai.conversation.compacted" => metadata.conversation_compacted
+    })
 
     ExAgent.Telemetry.execute(
       [:model, :attempt, :start],
@@ -121,7 +133,7 @@ defmodule ExAgent.Observability.ModelAttempt do
   defp next(:done), do: {:halt, :done}
 
   defp next(state) do
-    OTel.within(state.span, fn ->
+    OTel.within(state.owned_span, fn ->
       case state.pull.({:cont, nil}) do
         {:suspended, event, continuation} ->
           {[event], observe(event, %{state | pull: continuation})}
@@ -161,7 +173,7 @@ defmodule ExAgent.Observability.ModelAttempt do
   defp failed(state, reason) do
     error = {:error, reason}
     state = %{state | pull: nil}
-    {[error], OTel.within(state.span, fn -> finish(state, error) end)}
+    {[error], OTel.within(state.owned_span, fn -> finish(state, error) end)}
   end
 
   defp finish(state, result) do
@@ -177,8 +189,10 @@ defmodule ExAgent.Observability.ModelAttempt do
       end
 
     emit_stop(state, result, response, usage)
-    OTel.attempt_result(state.span, state.model, response, available_report(usage))
-    OTel.finish(state.span, trace_result(result))
+
+    OTel.attempt_result(state.owned_span, state.model, response, available_report(usage))
+    OTel.finish(state.owned_span, trace_result(result))
+
     :done
   end
 
@@ -214,6 +228,8 @@ defmodule ExAgent.Observability.ModelAttempt do
       Map.put(tokens, :duration, duration),
       metadata
     )
+
+    OTel.attempt_metrics(state.span, metadata, duration, state.model, usage, trace_result(result))
   end
 
   defp retained_report(report) do
@@ -273,7 +289,7 @@ defmodule ExAgent.Observability.ModelAttempt do
   defp close(:done), do: :ok
 
   defp close(state),
-    do: OTel.within(state.span, fn -> finish(state, {:error, :cancelled}) end)
+    do: OTel.within(state.owned_span, fn -> finish(state, {:error, :cancelled}) end)
 
   defp halt(nil), do: :ok
 

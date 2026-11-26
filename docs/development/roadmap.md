@@ -733,6 +733,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | Unidad | Estado |
 |---|---|
 | Ola 25 · Casos de regresión desde producción (punto 10) | Implementado. `Eval.Case.from_run/2` proyecta el terminal confirmado con redactor explícito. `ExAgent.Case` usa TestModel y aserciones cualificadas. Las pruebas cubren run y stream, una muestra de Eval Online y un registro C7. La sonda de guía reproduce el fallo de aplicación y su corrección con el mismo cassette v4. [Guía](../guides/testing.md#turn-a-production-failure-into-a-ci-case) |
+| Ola 25 · OpenTelemetry GenAI v0.1.0 (propuesta 6) | Implementado. Pruebas de spans y métricas en memoria y OTLP por Collector 0.162.0 local cubren workflows, compactación, Fallback, recuento por despacho y privacidad. Memory y Plan tienen pruebas de spans. Los totales de tokens sin evidencia se omiten. [Migración](../guides/migration.md#move-dashboards-to-genai-v0-1-0) |
 | Ola 24 · Reanudación ligada a la aprobación (punto 1) | Implementado. La transacción encola la referencia v1 de la decisión. Server y el CAS del claim comprueban su identidad. ETS y PostgreSQL 17.4 privado inline y segmentado reproducen A después de aprobar B. Gen-live prueba el descarte de A y de jobs sin referencia con y sin autenticación. [Migración](../guides/migration.md#bind-queued-chat-resumes-to-their-approval) |
 | Ola 24 · Flow con manifiesto (punto 7) | Implementado. El CAS de creación confirma los elementos en orden. ETS y PostgreSQL 17.4 privado inline y segmentado reabren tras matar al dueño y reintentan solo la hoja perdida. Las pruebas cubren la pérdida del ACK de creación, IDs y tamaño inválidos, cassette v4, veto, cancelación y lectura de Frame11 previo. [Migración](../guides/migration.md#map-a-flow-over-a-list) |
 | Ola 24 · Telemetry por intento de modelo (punto 6) | Implementado. Las regresiones cubren hojas y reintentos en buffered, stream y C7 con ETS, además de cassette, disponibilidad del uso, cancelación y series con el reader OTel local. [Migración](../guides/migration.md#measure-model-attempts) |
@@ -1268,7 +1269,7 @@ Propuesta: [specs/K4-K5-capability-events.md](specs/K4-K5-capability-events.md)
 - **Telemetría:** sin `prompt`; linaje en `[:exagent, :run, *]`; `run_id` y
   `call_ref` en `[:tool, :stop]`; `[:exagent, :model, :request, *]` con
   tokens solo si se informaron; `agent` en `[:compaction, :stop]`.
-- **OTel `exagent.gen_ai.v2`:** semconv fijada al commit
+- **OTel de K5 (sustituido por el perfil de ola 25):** semconv fijada al commit
   `371eb36a5258cfef7d80328755d5ef65251c2145` (2026-11-05), spans
   `invoke_agent`/`chat`/`execute_tool`, contenido opt-in en los atributos
   `gen_ai.*` con datos del esquema de mensajes; sin `exagent.content.*` ni

@@ -719,6 +719,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   `:cancelled` with the confirmed partial.
   [Migration](guides/migration.md#handle-durable-workflow-tool-batches-and-cancellation)
 
+- Native OpenTelemetry pins `exagent.gen_ai.v3` to GenAI v0.1.0. Flow and
+  Composition emit `invoke_workflow`. Inference records proven compaction and
+  correlates each dispatch with Telemetry. Memory and Plan report their
+  operations. Optional metrics include split input and output token
+  histograms and workflow/tool durations. Opt-in redacted JSON now lives
+  under `exagent.content.*`. Trace joins use `exagent.call_ref`.
+  [Migration](guides/migration.md#move-dashboards-to-genai-v0-1-0)
+
 - If C7 finish commits before an active abort, the Server publishes the
   finish and returns `{:error, :run_not_active}` to the abort caller.
   The owner observes external cancellation and reconciliation, emits the
@@ -1121,7 +1129,7 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   `:tool_call_id` or `:call_id`. Older JSON exports omit the legacy tool
   fields. `Runtime.pending/2` reports `:call_ref` and a fresh per-read
   `:operation_id`. Telemetry tool stops use `:call_ref`. OTel puts that same
-  reference in `gen_ai.tool.call.id` and `exagent.call_ref`. Use the trusted
+  reference in `exagent.call_ref`. Use the trusted
   `Server.pending/2` or `Continuation.pending/2` request for decisions.
   Stored records and trusted model messages keep their original provider IDs.
 - The read-only `exagent_dashboard` 0.1.0 companion package in `dashboard/`

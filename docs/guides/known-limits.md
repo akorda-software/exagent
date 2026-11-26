@@ -82,7 +82,8 @@ configuration, results and failure handling.
 | LiveDashboard refresh | Runtime and Store reads share a one-second deadline. The Usage tab samples at most 500 live conversations. A refresh can show unknown values or a lower bound when some owners do not answer in time. [Runtime guide](runtime-and-events.md#inspect-running-processes) |
 | Durable job waits | A wait observes committed data from a separate checkout. A lock or pool queue can consume the budget before the first read, yielding `{:error, :timeout}`. |
 | Direct OTLP HTTP | Native exporter timeout/shutdown can retain profiles, atoms or sockets. Use an application-owned isolated VM/Collector when bounded cleanup is required. |
-| Metrics | The optional bridge needs an application-owned experimental 0.6 metric SDK/reader. Trace ingestion endpoints do not imply metric support. |
+| GenAI metrics | Native and ReqLLM bridge histograms require a host-owned experimental 0.6 metric SDK and reader. The histograms leave out unknown token totals. |
+| GenAI trace content | The Erlang span API accepts scalars and homogeneous arrays. Opt-in content uses bounded redacted JSON under `exagent.content.*`. |
 | Dependency warnings | Stock TOML/WebSockex/gproc can emit diagnostics. Review your graph; a functional integration does not imply warning-free dependencies. |
 
 For the corresponding application handling, see

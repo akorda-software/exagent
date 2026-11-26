@@ -6,110 +6,43 @@ defmodule ExAgent.Observability.ReqLLM.Metrics do
   **Stability — Candidate.**
 
   Enable through `ExAgent.Observability.ReqLLM.attach(metrics: [models: ["my-model"]])`.
-  The application supplies and starts its metric SDK, reader and exporter. This
-  module neither starts them nor adds another telemetry handler. Metrics default
-  to off. Models outside the host's fixed allowlist become `"other"`; the only
-  other dimensions are input/output token type and a fixed `"error"` label.
-  Request IDs, endpoints, response model names and content are never dimensions.
-  Token measurements retain ReqLLM's normalized accounting quality.
-
-  The `:exagent_req_llm` meter records these `gen_ai.client.*` instruments
-  from ReqLLM's own request telemetry. ExAgent's `exagent.model.attempt.*`
-  reporter series come from the model callback boundary. Use each series at
-  its own boundary, since an adapter callback and a ReqLLM request can observe
-  the same interaction.
-
-  Uses public get_meter/1, lookup_instrument/2, create_histogram/3 and record/5.
-  No instrument cache survives an SDK restart. Missing/stopped SDKs drop metrics;
-  failures in optional metrics never fail the request or detach tracing.
+  The application supplies and starts its metric SDK, reader and exporter.
+  The `:exagent_req_llm` meter projects stock ReqLLM records onto the GenAI
+  inference and embedding instruments. With native ExAgent attempt metrics
+  active, the bridge supplies streaming timings for the same request.
   """
-  @instruments %{
-    "gen_ai.client.operation.duration" => {:"gen_ai.client.operation.duration", "s"},
-    "gen_ai.client.token.usage" => {:"gen_ai.client.token.usage", "{token}"},
-    "gen_ai.client.operation.time_to_first_chunk" =>
-      {:"gen_ai.client.operation.time_to_first_chunk", "s"},
-    "gen_ai.client.operation.time_per_output_chunk" =>
-      {:"gen_ai.client.operation.time_per_output_chunk", "s"}
-  }
+  alias ExAgent.Observability.{Metrics, OpenTelemetry}
 
   @doc false
   def validate!(false), do: :ok
 
   def validate!(models: models) when is_list(models) and length(models) in 1..32 do
-    unless Enum.all?(models, &(is_binary(&1) and byte_size(&1) in 1..256 and String.valid?(&1))) and
-             length(models) == length(Enum.uniq(models)),
-           do: raise(ArgumentError, "metrics require a fixed model allowlist of 1..32 labels")
-
-    :ok
+    Metrics.validate_labels!(models)
   end
 
   def validate!(_), do: raise(ArgumentError, "metrics require false or models: [labels]")
 
   @doc false
-  def metrics_available? do
-    Enum.all?(
-      [
-        {:opentelemetry, :instrumentation_scope, 3},
-        {:otel_meter_provider, :get_meter, 1},
-        {:otel_meter, :lookup_instrument, 2},
-        {:otel_meter, :create_histogram, 3},
-        {:otel_histogram, :record, 5},
-        {:otel_ctx, :get_current, 0}
-      ],
-      fn {module, function, arity} ->
-        Code.ensure_loaded?(module) and function_exported?(module, function, arity)
-      end
-    )
-  end
+  defdelegate metrics_available?(), to: Metrics, as: :available?
 
   @doc false
   def record_histogram(%{name: name, value: value, attributes: attrs}, config)
       when is_map(attrs) do
     with [models: models] <- Keyword.get(config, :metrics, false),
-         {instrument, unit} <- Map.get(@instruments, name),
-         true <- valid_value?(value, unit),
-         true <- metrics_available?() do
-      scope =
-        apply(:opentelemetry, :instrumentation_scope, [
-          :exagent_req_llm,
-          "1",
-          "https://opentelemetry.io/schemas/1.37.0"
-        ])
-
-      meter = apply(:otel_meter_provider, :get_meter, [scope])
-
-      if apply(:otel_meter, :lookup_instrument, [meter, instrument]) == :undefined do
-        boundaries =
-          if unit == "s",
-            do: ReqLLM.OpenTelemetry.Metrics.duration_boundaries(),
-            else: ReqLLM.OpenTelemetry.Metrics.token_boundaries()
-
-        apply(:otel_meter, :create_histogram, [
-          meter,
-          instrument,
-          %{unit: unit, advisory_params: %{explicit_bucket_boundaries: boundaries}}
-        ])
-      end
-
-      model = Map.get(attrs, "gen_ai.request.model")
-      dimensions = %{"gen_ai.request.model" => if(model in models, do: model, else: "other")}
-
+         operation when is_binary(operation) <- operation(attrs["gen_ai.operation.name"]),
+         {instrument, kind} <- instrument(name, operation, attrs["gen_ai.token.type"]),
+         true <- permitted?(kind, value) do
       dimensions =
-        if Map.has_key?(attrs, "error.type"),
-          do: Map.put(dimensions, "error.type", "error"),
-          else: dimensions
+        Metrics.model_dimensions(
+          operation,
+          attrs["gen_ai.provider.name"],
+          attrs["gen_ai.request.model"],
+          models
+        )
+        |> Map.put("error.type", Metrics.error_type(attrs["error.type"]))
+        |> Map.put("exagent.accounting.quality", if(kind == :tokens, do: "normalized"))
 
-      dimensions = if unit == "{token}", do: token_dimensions(dimensions, attrs), else: dimensions
-
-      if dimensions do
-        apply(:otel_histogram, :record, [
-          apply(:otel_ctx, :get_current, []),
-          meter,
-          instrument,
-          value,
-          dimensions
-        ])
-      end
+      Metrics.record(:exagent_req_llm, instrument, value, dimensions)
     end
 
     :ok
@@ -121,15 +54,41 @@ defmodule ExAgent.Observability.ReqLLM.Metrics do
 
   def record_histogram(_, _), do: :ok
 
-  defp valid_value?(value, "{token}"), do: is_integer(value) and value in 0..9_007_199_254_740_991
-  defp valid_value?(value, "s"), do: is_number(value) and value >= 0 and value <= 1.0e12
+  defp operation(name) when name in ["chat", "generate_content", "embeddings"], do: name
+  defp operation(_), do: nil
 
-  defp token_dimensions(dimensions, %{"gen_ai.token.type" => type})
-       when type in ["input", "output"],
-       do:
-         dimensions
-         |> Map.put("gen_ai.token.type", type)
-         |> Map.put("exagent.accounting.quality", "normalized")
+  defp instrument("gen_ai.client.operation.duration", "embeddings", _),
+    do: {:"gen_ai.client.embeddings.duration", :duration}
 
-  defp token_dimensions(_, _), do: nil
+  defp instrument("gen_ai.client.operation.duration", _, _),
+    do: {:"gen_ai.client.inference.duration", :duration}
+
+  defp instrument("gen_ai.client.token.usage", "embeddings", "input"),
+    do: {:"gen_ai.client.embeddings.operation.input_tokens", :tokens}
+
+  defp instrument("gen_ai.client.token.usage", operation, type) when operation != "embeddings" do
+    case type do
+      "input" -> {:"gen_ai.client.inference.operation.input_tokens", :tokens}
+      "output" -> {:"gen_ai.client.inference.operation.output_tokens", :tokens}
+      _ -> nil
+    end
+  end
+
+  defp instrument("gen_ai.client.operation.time_to_first_chunk", operation, _)
+       when operation != "embeddings",
+       do: {:"gen_ai.client.inference.time_to_first_chunk", :timing}
+
+  # ReqLLM 1.31 divides elapsed time by output tokens. The per-chunk
+  # histogram requires intervals between actual consecutive chunks.
+  defp instrument("gen_ai.client.operation.time_per_output_chunk", operation, _)
+       when operation != "embeddings",
+       do: {:"exagent.req_llm.stream.estimated_seconds_per_output_token", :timing}
+
+  defp instrument(_, _, _), do: nil
+
+  defp permitted?(:timing, _), do: true
+
+  # The stock metric callback does not provide availability evidence for zero.
+  defp permitted?(:tokens, value) when not is_integer(value) or value <= 0, do: false
+  defp permitted?(_, _), do: not OpenTelemetry.native_attempt_metrics?()
 end

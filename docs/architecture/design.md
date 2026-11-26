@@ -1443,8 +1443,10 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   - `[:exagent, :model, :attempt, :start|:stop]`, uno por despacho de hoja
     o reintento. Comparte la frontera del atributo `exagent.attempt.dispatched`.
     El ID de petición agrupa los despachos y `telemetry_span_context` liga
-    el par de cada intento. Los labels del modelo y proveedor proceden del
-    adaptador elegido. El stop lleva resultado, duración y uso cualificado.
+    el par de cada intento con `exagent.attempt.id` del span. La operación,
+    el modelo y el proveedor nombran la hoja elegida. `conversation_compacted`
+    es true si se acreditó una proyección compactada. El stop lleva resultado,
+    duración y uso cualificado.
     Los subtotales llevan cobertura parcial. Un intento sin evidencia omite
     las dimensiones de uso. El replay queda en la petición lógica.
     El TestModel y la grabación tienen procedencia explícita.
@@ -1460,30 +1462,40 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   - `[:exagent, :observability, :processor|:failure|:content_dropped]`.
   - `system_time` es Unix nativo; `duration` es monotónica nativa.
 - *OpenTelemetry (opt-in).* `OpenTelemetry.new(content:, redact:, max_content_bytes: 4096,
-  max_content_input_bytes: 65536, tracer:)` en la definición, el run, el Server o la Session (`false` lo desactiva).
-  - Perfil `exagent.gen_ai.v2` (K5), fijado al commit `371eb36a5258cfef7d80328755d5ef65251c2145` de
-    `open-telemetry/semantic-conventions-genai` (2026-11-05) y registrado en `exagent.gen_ai.revision`; sin
-    emisión dual de los nombres v1. Spans `invoke_agent {agent}`, `chat {model}` (client) y
-    `execute_tool {tool}` con `gen_ai.operation.name agent.name conversation.id provider.name request.model
-    request.stream response.model response.finish_reasons tool.name tool.call.id tool.type`;
-    `exagent.{delegation,compaction,checkpoint}` y los de coordinación siguen siendo internos.
+  max_content_input_bytes: 65536, tracer:, metrics: false)` en la definición, el run,
+  el Server o la Session (`false` lo desactiva).
+  - Perfil `exagent.gen_ai.v3`, fijado a la etiqueta v0.1.0. Publica
+    `d0e74ba6c48bcc4ded473b1828a8212f06b23753` en `exagent.gen_ai.revision`.
+    Flow y Composition usan `invoke_workflow {id}` y `gen_ai.agent.name`.
+    Una hoja usa `invoke_agent {agent}`. El tool usa `execute_tool {tool}`
+    y une la ejecución con Event mediante `exagent.call_ref`.
+    `chat {model}` lleva `gen_ai.conversation.compacted=true` al despachar
+    una proyección con compactación acreditada. `exagent.compaction` mide el
+    compactor. Delegación y checkpoint mantienen su span de diagnóstico.
+    Memory traza las operaciones de tool y preload y su conteo disponible.
+    Plan traza la actualización explícita del checklist debajo de su tool.
   - Atributos `exagent.<id>` (etiquetas de 256 bytes como máximo), `exagent.status` (incluye `paused`) y `exagent.continuation.*`.
   - `gen_ai.usage.*` (incluido `usage.reasoning.output_tokens`) va solo en el span de request y solo para
     dimensiones informadas; `exagent.usage.*` en el run es inclusivo del árbol. `gen_ai.usage.input_tokens`
     exige semántica de input conocida (en Anthropic suma la cache leída y escrita informadas);
     `gen_ai.response.id` solo lo pone el bridge de ReqLLM.
-  - En Fallback, `exagent.model_request` conserva los totales lógicos.
+  - En Fallback y replay, `exagent.model_request` conserva los totales lógicos.
     La hoja observada tiene un `chat {model}` hijo. El booleano
     `exagent.attempt.dispatched` pasa a true justo antes del callback.
     Se comprueba el plazo tras el redactor. El conteo usa los hijos con
     true. Sus atributos recogen la identidad, el uso y la calidad propios.
     El bridge enriquece el span de la hoja.
-  - Contenido opt-in (`content: true` y `redact`): campos `:system_instructions :input_messages
-    :output_messages :tool_arguments :tool_result` → `gen_ai.system_instructions`, `gen_ai.input.messages`,
-    `gen_ai.output.messages`, `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result`. El redactor recibe y
-    devuelve datos con el esquema de mensajes de la semconv (`role` y `parts` `text`, `tool_call`,
-    `tool_call_response`, sin razonamiento) y se exportan como JSON; hasta 3 campos por span, y un campo
-    fuera del esquema o del límite se descarta entero. `exagent.content.*` desaparece.
+  - Contenido opt-in con `content: true` y `redact`. El SDK de Erlang no
+    admite los atributos anidados que exige v0.1.0. Los campos conservan su
+    forma de entrada al redactor y se exportan como JSON bajo
+    `exagent.content.*`. Un campo fuera del esquema o límite se descarta
+    entero. Un retorno vetado conserva `exagent.tool.content_withheld` y el
+    estado del efecto. Su contenido queda fuera del redactor.
+  - `metrics: [models: ..., agents: ..., tools: ...]` activa histogramas
+    nativos con listas de hasta 32 nombres. La duración por intento observa
+    el intervalo de Telemetry. Los histogramas de input y output contienen
+    solo totales disponibles. Agentes y workflows comparten
+    `gen_ai.invoke_agent.duration`. Los tools usan `gen_ai.execute_tool.duration`.
   - `capture_context/0` y `with_context/2` sirven para fronteras de proceso de la aplicación.
 - *BoundedProcessor.* Processor del SDK, propiedad de la aplicación. Opciones `name exporter max_queue_size(≤65536)
   max_export_batch_size scheduled_delay_ms exporting_timeout_ms shutdown_timeout_ms(≤4000)
@@ -1492,10 +1504,18 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     ráfaga y los ya retenidos. Cada intento físico de Fallback suma un span cliente.
   - `stats/1` da contadores numéricos; `force_flush/1` no es ACK; `shutdown/2` descarta lo pendiente.
 - *ReqLLM bridge.* `Observability.ReqLLM.attach(content:, langfuse:, metrics: [models: […≤32]])`.
+
   - El meter `:exagent_req_llm` publica los histogramas `gen_ai.client.*`
     desde ReqLLM. Las series `exagent.model.request.*` y `exagent.model.attempt.*`
     miden sus propias fronteras. Cada total se consulta por separado.
     Ambas acotan `model` a 256 bytes y usan `"other"` para valores inválidos.
+
+  - El meter `:exagent_req_llm` traduce histogramas stock de inferencia y
+    embeddings. Los tiempos de stream complementan los intentos con métricas
+    nativas. Cada intento tiene un productor de duración y tokens.
+    Solo el histograma de tiempo al primer chunk tiene equivalente directo
+    en la etiqueta. El promedio por token usa un nombre propio.
+
   - Si ya hay otro bridge activo, devuelve `{:error, :conflicting_req_llm_bridge}`. En la petición, el error es
     `{:observability_conflict, :req_llm_bridge}` y llega antes del IO.
   - `Maintenance` es un hijo opcional (`ttl_ms`, `interval_ms`) que poda el ETS del bridge.
@@ -2987,6 +3007,31 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Particiones de replay, proyección de privados, desconexión
   y cancelación con recibos en las pruebas de chat. Consumidores generados
   con y sin auth en `gen-live` con PostgreSQL privado y TestModel.
+
+### 2026-11-26 — Perfil OpenTelemetry GenAI v0.1.0 (ola 25, propuesta 6)
+
+- **Problema.** El pin K5 ya incluía convenciones de workflow, compactación,
+  Memory, Plan y separación de histogramas que ExAgent todavía no aplicaba.
+  La etiqueta publicada está 22 commits por delante. Entre ambos puntos
+  cambian el requisito de atributos estructurados, la invocación remota y
+  el estado JSON-RPC de MCP. Los spans de petición directa carecían del ID
+  del despacho.
+- **Decisión.** Fijar el perfil a `d0e74ba6c48bcc4ded473b1828a8212f06b23753`.
+  Flow y Composition usan `invoke_workflow`. Cada despacho se correlaciona
+  con Telemetry. Solo una proyección con compactación demostrada lleva el
+  indicador GenAI. Memory y Plan instrumentan sus operaciones reconocibles.
+  La opción `metrics` usa listas cerradas de nombres. El bridge traduce los
+  instrumentos stock y evita volver a medir un despacho ya instrumentado.
+- **Alternativas.** La doble emisión duplicaría series durante la migración.
+  La API Erlang 1.5 valida atributos escalares y listas homogéneas. El
+  contenido opt-in conserva su JSON acotado en atributos de ExAgent.
+  El uso sin evidencia permanece ausente.
+- **Impacto y migración.** Actualizar selectores de panel, métricas y redactores
+  de exportación. Se conservan los formatos persistidos.
+  [Migración](../guides/migration.md#move-dashboards-to-genai-v0-1-0)
+- **Evidencia.** La comparación parte de la etiqueta publicada y sus
+  definiciones YAML. Las pruebas recorren el SDK y el transporte OTLP local.
+  [Etiqueta v0.1.0](https://github.com/open-telemetry/semantic-conventions-genai/releases/tag/v0.1.0)
 
 ### 2026-11-26 — Referencia de decisión para reanudaciones del Server (ola 24, punto 1)
 

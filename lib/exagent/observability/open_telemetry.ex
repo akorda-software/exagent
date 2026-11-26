@@ -16,27 +16,29 @@ defmodule ExAgent.Observability.OpenTelemetry do
   performs network IO. `:tracer` may be an application-supplied native tracer;
   otherwise the instrumentation scope is `:exagent`, version `"1"`.
 
-  ## Profile `exagent.gen_ai.v2`
+  ## Profile `exagent.gen_ai.v3`
 
-  Spans follow the OpenTelemetry GenAI semantic conventions pinned to commit
-  `371eb36a5258cfef7d80328755d5ef65251c2145` of
-  `open-telemetry/semantic-conventions-genai`, recorded in every span as
-  `exagent.gen_ai.revision`; no schema URL is invented and no older names are
-  emitted alongside.
+  This profile uses OpenTelemetry GenAI semantic conventions
+  [v0.1.0](https://github.com/open-telemetry/semantic-conventions-genai/releases/tag/v0.1.0).
+  Spans record the tag's commit as `exagent.gen_ai.revision`.
 
   | Span | Kind | `gen_ai.*` |
   |---|---|---|
   | `invoke_agent {gen_ai.agent.name}` | internal | `operation.name`, `agent.name`, `conversation.id` (the Server `agent_id` or the Session `session_id`) |
-  | `chat {gen_ai.request.model}` | client | `operation.name`, `provider.name`, `request.model`, `request.stream`, `response.model`, `response.finish_reasons`, `usage.input_tokens`, `usage.output_tokens`, `usage.cache_read.input_tokens`, `usage.cache_write.input_tokens`, `usage.reasoning.output_tokens` |
-  | `execute_tool {gen_ai.tool.name}` | internal | `operation.name`, `tool.name`, `tool.call.id`, `tool.type` (`function`) |
+  | `invoke_workflow {gen_ai.agent.name}` | internal | `operation.name`, `agent.name` (the Flow or Composition definition ID) |
+  | `chat {gen_ai.request.model}` | client | `operation.name`, `provider.name`, `request.model`, `request.stream`, `response.model`, `response.finish_reasons`, `conversation.compacted`, `usage.input_tokens`, `usage.output_tokens`, `usage.cache_read.input_tokens`, `usage.cache_write.input_tokens`, `usage.reasoning.output_tokens` |
+  | `execute_tool {gen_ai.tool.name}` | internal | `operation.name`, `tool.name`, `tool.type` (`function`), `agent.name` |
+  | `plan {gen_ai.agent.name}` | internal | `operation.name`, `agent.name` |
+  | `search_memory`, `create_memory`, `upsert_memory`, `update_memory`, `delete_memory` | client | `operation.name`, `memory.record.count` when known |
 
   A failed span carries `error.type`. A name without a known agent, model or
   tool is the bare operation (`invoke_agent`). `exagent.delegation`,
-  `exagent.compaction`, `exagent.checkpoint` and the coordination spans stay
-  internal ExAgent spans. Fallback uses an internal `exagent.model_request`
-  span for the logical total and a client `chat` span for each observed
-  leaf. Count the leaves with `exagent.attempt.dispatched=true` as attempts.
-  The flag stays false if a redactor consumes the time before dispatch.
+  `exagent.compaction` and `exagent.checkpoint` are internal diagnostics. The
+  compacted-context indicator is true only on inference with evidence of
+  compaction. Fallback and cassette replay use `exagent.model_request` for the
+  logical total. Every dispatch has `exagent.attempt.dispatched=true` and an
+  `exagent.attempt.id` equal to the corresponding Telemetry span context.
+  A redactor can exhaust the deadline before dispatch.
   `exagent.*` keeps the IDs, `exagent.operation`,
   `exagent.status` (including `paused`), the inclusive run accounting and
   `exagent.continuation.*`. ExAgent responses carry no provider response
@@ -44,9 +46,10 @@ defmodule ExAgent.Observability.OpenTelemetry do
   `ExAgent.Observability.ReqLLM` bridge copies ReqLLM's bounded
   `gen_ai.response.id` onto the same model span.
 
-  `gen_ai.tool.call.id` and `exagent.call_ref` carry the same opaque invocation
-  reference as events. Function and output tool span names
-  use the declared tool name when one is available.
+  `exagent.call_ref` carries the opaque invocation reference used in events.
+  Function and output tool span names use the declared name. Memory spans
+  describe built-in tool commands and preload. Plan spans cover the checklist
+  update within `write_todos`. These spans report bounded metadata.
 
   `gen_ai.usage.*` appears on model requests only, and only for dimensions the
   request reported (unknown is absent, never zero). Run totals use
@@ -78,6 +81,13 @@ defmodule ExAgent.Observability.OpenTelemetry do
   monetary subtotal uses `exagent.cost.known_subtotal_cents` instead of claiming
   a complete `exagent.cost.cents`. Normal core results keep their reported status.
 
+  `metrics: [models: [...], agents: [...], tools: [...]]` enables native
+  histograms when the host supplies the experimental OTel meter SDK. Each
+  allowlist accepts up to 32 labels and defaults to empty. Other model labels
+  become `"other"`. Unlisted agent and tool names are omitted. Attempt duration
+  uses the Telemetry dispatch interval. Token histograms use qualified totals
+  when available. Run, workflow and tool duration use their span endpoints.
+
   ## Content
 
   Content is off by default. Opting in requires both `content: true` and
@@ -85,11 +95,11 @@ defmodule ExAgent.Observability.OpenTelemetry do
 
   | field | attribute | spans |
   |---|---|---|
-  | `:system_instructions` | `gen_ai.system_instructions` | `chat` |
-  | `:input_messages` | `gen_ai.input.messages` | `chat` (the projection sent), `invoke_agent` (the prompt) |
-  | `:output_messages` | `gen_ai.output.messages` | `chat` (the response), `invoke_agent` (the final output) |
-  | `:tool_arguments` | `gen_ai.tool.call.arguments` | `execute_tool` |
-  | `:tool_result` | `gen_ai.tool.call.result` | `execute_tool`, successful calls with visible content |
+  | `:system_instructions` | `exagent.content.system_instructions` | `chat` |
+  | `:input_messages` | `exagent.content.input_messages` | `chat` (the projection sent), `invoke_agent` (the prompt) |
+  | `:output_messages` | `exagent.content.output_messages` | `chat` (the response), `invoke_agent` (the final output) |
+  | `:tool_arguments` | `exagent.content.tool_arguments` | `execute_tool` |
+  | `:tool_result` | `exagent.content.tool_result` | `execute_tool`, successful calls with visible content |
 
   A withheld result carries `exagent.tool.content_withheld=true` on a completed
   tool span. Its status describes the effect. For Frame3 tool-output guards,
@@ -103,8 +113,10 @@ defmodule ExAgent.Observability.OpenTelemetry do
   "response" => value}`; system instructions are a list of parts; tool
   arguments and results are their JSON values. Hidden reasoning, signatures,
   binary attachments, model structs, dependencies, configuration, exceptions
-  and stacktraces never reach it. The returned data must keep that schema; it
-  is exported as JSON. Values over `max_content_input_bytes` (65536) are not
+  and stacktraces never reach it. The returned data must keep that shape.
+  The Erlang span API accepts scalar and homogeneous array attributes, so
+  the redacted JSON uses ExAgent's namespace. GenAI v0.1.0 requires
+  structured values for its message fields. Values over `max_content_input_bytes` (65536) are not
   sent to the redactor; a field whose JSON exceeds `max_content_bytes` (4096,
   up to three fields per span), an invalid or raising callback and a result
   outside the schema drop the entire field and emit `content_dropped`. No
@@ -133,6 +145,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
   """
 
   alias ExAgent.Message.{Part, Request, Response, Usage}
+  alias ExAgent.Observability.Metrics
   alias ExAgent.Retention
   require ExAgent.Model
 
@@ -141,23 +154,22 @@ defmodule ExAgent.Observability.OpenTelemetry do
             max_content_bytes: 4096,
             max_content_input_bytes: 65_536,
             tracer: nil,
+            metrics: false,
             link_continuations: false
 
   @type t :: %__MODULE__{}
   @key {__MODULE__, :configuration}
   @model_key {__MODULE__, :model_span}
   @logger_keys [:otel_trace_id, :otel_span_id, :otel_trace_flags]
-  @profile "exagent.gen_ai.v2"
-  # open-telemetry/semantic-conventions-genai, 2026-11-05: the newest revision at
-  # least two weeks old whose span content rules the Erlang API 1.x can satisfy
-  # (JSON strings; structured AnyValue attributes are not available there).
-  @gen_ai_revision "371eb36a5258cfef7d80328755d5ef65251c2145"
+  @profile "exagent.gen_ai.v3"
+  # open-telemetry/semantic-conventions-genai v0.1.0
+  @gen_ai_revision "d0e74ba6c48bcc4ded473b1828a8212f06b23753"
   @content_attributes %{
-    system_instructions: "gen_ai.system_instructions",
-    input_messages: "gen_ai.input.messages",
-    output_messages: "gen_ai.output.messages",
-    tool_arguments: "gen_ai.tool.call.arguments",
-    tool_result: "gen_ai.tool.call.result"
+    system_instructions: "exagent.content.system_instructions",
+    input_messages: "exagent.content.input_messages",
+    output_messages: "exagent.content.output_messages",
+    tool_arguments: "exagent.content.tool_arguments",
+    tool_result: "exagent.content.tool_result"
   }
   @compile {:no_warn_undefined,
             [
@@ -176,7 +188,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
 
   defmodule Operation do
     @moduledoc false
-    defstruct [:span, :context, :watcher, :kind]
+    defstruct [:span, :context, :watcher, :kind, :duration_metric, :started_at]
   end
 
   @doc """
@@ -199,10 +211,20 @@ defmodule ExAgent.Observability.OpenTelemetry do
     check.(input?, :max_content_input_bytes, "an integer from 1 to 1048576")
     check.(is_nil(config.tracer) or is_tuple(config.tracer), :tracer, "nil or a native tracer")
     check.(is_boolean(config.link_continuations), :link_continuations, "a boolean")
-    config
+    %{config | metrics: metrics_options!(config.metrics)}
   end
 
   defp redact, do: "a function of arity 2 (required with content: true)"
+
+  defp metrics_options!(false), do: false
+
+  defp metrics_options!(opts) do
+    opts =
+      ExAgent.Options.validate!(opts, "OpenTelemetry metrics", models: [], agents: [], tools: [])
+
+    for {_, labels} <- opts, do: Metrics.validate_labels!(labels)
+    Map.new(opts)
+  end
 
   @doc "Capture a runtime-only span context; baggage and arbitrary context values are excluded."
   def capture_context do
@@ -314,6 +336,11 @@ defmodule ExAgent.Observability.OpenTelemetry do
   @doc false
   def current_model_span, do: Process.get(@model_key)
 
+  @doc false
+  def native_attempt_metrics? do
+    match?(%__MODULE__{metrics: %{}}, Process.get(@key)) and not is_nil(current_model_span())
+  end
+
   defp restore_logger(previous) do
     current =
       case :logger.get_process_metadata() do
@@ -361,7 +388,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
         attributes = compact(Map.merge(base_attributes(kind, attributes), attributes))
 
         start_operation(config, kind, native, span_name(kind, attributes), %{
-          kind: if(kind == :model, do: :client, else: :internal),
+          kind: if(kind in [:model, :memory], do: :client, else: :internal),
           attributes: attributes,
           links: continuation_links(config, kind, pause_trace)
         })
@@ -399,6 +426,9 @@ defmodule ExAgent.Observability.OpenTelemetry do
     tracer =
       (config && config.tracer) || :otel_tracer_provider.get_tracer(:exagent, "1", :undefined)
 
+    duration_metric = duration_metric(config, kind, opts.attributes)
+    started_at = if duration_metric, do: System.monotonic_time()
+    opts = if started_at, do: Map.put(opts, :start_time, started_at), else: opts
     span = :otel_tracer.start_span(native, tracer, name, opts)
 
     context = %Context{
@@ -425,8 +455,37 @@ defmodule ExAgent.Observability.OpenTelemetry do
         end)
       end
 
-    %Operation{span: span, context: context, watcher: watcher, kind: kind}
+    %Operation{
+      span: span,
+      context: context,
+      watcher: watcher,
+      kind: kind,
+      duration_metric: duration_metric,
+      started_at: started_at
+    }
   end
+
+  defp duration_metric(%__MODULE__{metrics: %{agents: names}}, :run, attrs) do
+    {:"gen_ai.invoke_agent.duration",
+     %{
+       "gen_ai.operation.name" => attrs["gen_ai.operation.name"],
+       "gen_ai.agent.name" => allowed_name(attrs["gen_ai.agent.name"], names)
+     }}
+  end
+
+  defp duration_metric(%__MODULE__{metrics: %{agents: agents, tools: tools}}, :tool, attrs) do
+    {:"gen_ai.execute_tool.duration",
+     %{
+       "gen_ai.operation.name" => "execute_tool",
+       "gen_ai.agent.name" => allowed_name(attrs["gen_ai.agent.name"], agents),
+       "gen_ai.tool.name" => allowed_name(attrs["gen_ai.tool.name"], tools),
+       "gen_ai.tool.type" => attrs["gen_ai.tool.type"]
+     }}
+  end
+
+  defp duration_metric(_, _, _), do: nil
+
+  defp allowed_name(name, names), do: if(name in names, do: name)
 
   @doc false
   def context(nil), do: nil
@@ -439,21 +498,36 @@ defmodule ExAgent.Observability.OpenTelemetry do
   def finish(nil, _result), do: :ok
 
   def finish(%Operation{} = operation, result) do
-    safely(:finish, :ok, fn ->
-      {status, reason} = outcome(result)
-      attributes(operation, %{"exagent.status" => status})
-      if reason, do: record_error(operation, reason)
-    end)
+    error =
+      safely(:finish, nil, fn ->
+        {status, reason} = outcome(result)
+        attributes(operation, %{"exagent.status" => status})
+        if reason, do: record_error(operation, reason)
+      end)
 
-    close_operation(operation)
+    finished_at = if operation.duration_metric, do: System.monotonic_time()
+    close_operation(operation, finished_at)
+
+    if operation.duration_metric do
+      {instrument, attrs} = operation.duration_metric
+      duration = Metrics.seconds(finished_at - operation.started_at)
+      Metrics.record(:exagent, instrument, duration, Map.put(attrs, "error.type", error))
+    end
+
+    :ok
   end
 
   @doc false
   def finish_mcp(nil), do: :ok
   def finish_mcp(operation), do: close_operation(operation)
 
-  defp close_operation(operation) do
-    safely(:finish, :ok, fn -> end_native(operation.span) end)
+  defp close_operation(operation, finished_at \\ nil) do
+    safely(:finish, :ok, fn ->
+      if finished_at,
+        do: :otel_span.end_span(operation.span, finished_at),
+        else: end_native(operation.span)
+    end)
+
     if operation.watcher, do: send(operation.watcher, :finished)
     :ok
   end
@@ -508,9 +582,22 @@ defmodule ExAgent.Observability.OpenTelemetry do
   @doc false
   def agent_attributes(name), do: %{"gen_ai.agent.name" => label(name)}
 
-  defp span_name(:run, attrs), do: semconv_name("invoke_agent", attrs["gen_ai.agent.name"])
+  @doc false
+  def workflow_attributes(state, name) do
+    state
+    |> ids()
+    |> Map.merge(agent_attributes(name))
+    |> Map.put("gen_ai.operation.name", "invoke_workflow")
+  end
+
+  defp span_name(:run, attrs) do
+    semconv_name(attrs["gen_ai.operation.name"] || "invoke_agent", attrs["gen_ai.agent.name"])
+  end
+
   defp span_name(:model, attrs), do: semconv_name("chat", attrs["gen_ai.request.model"])
   defp span_name(:tool, attrs), do: semconv_name("execute_tool", attrs["gen_ai.tool.name"])
+  defp span_name(:plan, attrs), do: semconv_name("plan", attrs["gen_ai.agent.name"])
+  defp span_name(:memory, attrs), do: attrs["gen_ai.operation.name"]
   defp span_name(kind, _attrs), do: "exagent." <> Atom.to_string(kind)
 
   defp semconv_name(operation, nil), do: operation
@@ -545,10 +632,10 @@ defmodule ExAgent.Observability.OpenTelemetry do
   end
 
   @doc false
-  def tool_attributes(call_ref, declaration) do
+  def tool_attributes(call_ref, declaration, agent_name) do
     %{
       "exagent.call_ref" => call_ref,
-      "gen_ai.tool.call.id" => call_ref,
+      "gen_ai.agent.name" => label(agent_name),
       "gen_ai.tool.name" => label(declaration && declaration.name)
     }
   end
@@ -699,6 +786,50 @@ defmodule ExAgent.Observability.OpenTelemetry do
     end)
   end
 
+  @doc false
+  def attempt_metrics(
+        %Operation{context: %Context{config: %__MODULE__{metrics: %{models: models}}}},
+        metadata,
+        duration,
+        model,
+        usage,
+        result
+      ) do
+    {_, reason} = outcome(result)
+    error = reason && Metrics.error_type(ExAgent.ErrorProjection.diagnostic(reason).type)
+
+    attrs =
+      Metrics.model_dimensions(metadata.operation, metadata.provider, metadata.model, models)
+      |> Map.put("error.type", error)
+
+    Metrics.record(
+      :exagent,
+      :"gen_ai.client.inference.duration",
+      Metrics.seconds(duration),
+      attrs
+    )
+
+    available = Usage.available_measurements(usage)
+    attrs = Map.put(attrs, "exagent.accounting.quality", metadata.usage_quality)
+
+    input =
+      if Map.has_key?(available, :input_tokens) and
+           (usage_input_semantics(usage, model) != "exclusive_cache" or
+              match?(%{cache_read_tokens: _, cache_write_tokens: _}, available)),
+         do: input_tokens(usage, model)
+
+    Metrics.record(:exagent, :"gen_ai.client.inference.operation.input_tokens", input, attrs)
+
+    Metrics.record(
+      :exagent,
+      :"gen_ai.client.inference.operation.output_tokens",
+      available[:output_tokens],
+      attrs
+    )
+  end
+
+  def attempt_metrics(_, _, _, _, _, _), do: :ok
+
   defp model_usage_attributes(usage, model) do
     details = if match?(%Usage{}, usage), do: usage.details, else: %{}
 
@@ -785,9 +916,23 @@ defmodule ExAgent.Observability.OpenTelemetry do
     safely(:attributes, %{}, fn ->
       compact(%{
         "gen_ai.request.model" => label(ExAgent.Model.model_name(model)),
-        "gen_ai.provider.name" => label(ExAgent.Model.system(model))
+        "gen_ai.provider.name" => provider_name(ExAgent.Model.system(model))
       })
     end)
+  end
+
+  @doc false
+  def provider_name(provider) do
+    case label(provider) do
+      "mistral_ai" -> "mistral"
+      "amazon_bedrock" -> "aws.bedrock"
+      "azure" -> "azure.ai.openai"
+      "google" -> "gcp.gemini"
+      "google_vertex" -> "gcp.vertex_ai"
+      "openai_codex" -> "openai"
+      "xai" -> "x_ai"
+      name -> name
+    end
   end
 
   @doc false
@@ -905,7 +1050,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
       %Part.User{content: content} ->
         [{"user", user_parts(content)}]
 
-      %Part.ToolReturn{tool_call_id: id, content: value} ->
+      %Part.ToolReturn{tool_call_id: id, content: value, content_withheld: false} ->
         [{"tool", [tool_response_part(id, ExAgent.Tool.Content.preview(value))]}]
 
       %Part.Retry{tool_call_id: id, content: value} when is_binary(id) ->
@@ -1037,6 +1182,9 @@ defmodule ExAgent.Observability.OpenTelemetry do
 
   defp outcome({:error, reason}), do: {"failed", reason}
 
+  defp outcome({:tool_error, _}), do: {"failed", :tool_error}
+  defp outcome({:unknown, reason}), do: {"unknown", reason}
+
   defp outcome({:ok, %{status: :paused}}), do: {"paused", nil}
 
   defp outcome({:ok, %Response{finish_reason: reason}, _})
@@ -1063,6 +1211,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
     )
 
     :otel_span.set_status(operation.span, :error, diagnostic.type)
+    Metrics.error_type(diagnostic.type)
   end
 
   defp abandoned(span, kind) do
@@ -1095,6 +1244,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
         :run -> "invoke_agent"
         :model -> "chat"
         :tool -> "execute_tool"
+        :plan -> "plan"
         _ -> nil
       end
 
@@ -1105,7 +1255,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
       "gen_ai.operation.name" => operation,
       "gen_ai.tool.type" => if(kind == :tool, do: "function"),
       "gen_ai.conversation.id" =>
-        if(kind == :run,
+        if(kind in [:run, :tool, :model],
           do: attributes["exagent.session_id"] || attributes["exagent.agent_id"]
         )
     })

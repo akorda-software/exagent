@@ -1204,7 +1204,7 @@ defmodule DocumentationProbe do
       attrs = Enum.map(spans, &:otel_attributes.map(span(&1, :attributes)))
       # Content attributes are JSON strings in the semconv message schema: the
       # prompt on the run span and the projection on the request span.
-      inputs = for %{"gen_ai.input.messages" => json} <- attrs, do: Jason.decode!(json)
+      inputs = for %{"exagent.content.input_messages" => json} <- attrs, do: Jason.decode!(json)
       assert length(inputs) == 2
 
       assert Enum.all?(
@@ -1215,7 +1215,7 @@ defmodule DocumentationProbe do
                )
              )
 
-      outputs = for %{"gen_ai.output.messages" => json} <- attrs, do: json
+      outputs = for %{"exagent.content.output_messages" => json} <- attrs, do: json
       assert outputs != [] and Enum.all?(outputs, &(&1 =~ "[content withheld]"))
       refute inspect(attrs) =~ "fixture prompt"
       refute inspect(attrs) =~ "fixture output"

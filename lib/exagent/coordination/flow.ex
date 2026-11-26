@@ -442,7 +442,7 @@ defmodule ExAgent.Coordination.Flow do
     Observability.around(
       Observability.configuration(nil, opts),
       :run,
-      Observability.ids(%{run_id: root.run_id, root_run_id: root.run_id}),
+      Observability.workflow_attributes(%{run_id: root.run_id, root_run_id: root.run_id}, d.id),
       opts[:trace_context],
       pause_trace,
       fn operation ->

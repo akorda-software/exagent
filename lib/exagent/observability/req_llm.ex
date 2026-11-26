@@ -15,7 +15,9 @@ defmodule ExAgent.Observability.ReqLLM do
   It does not create or end another span,
   overwrite execution accounting/status, or capture provider content/errors.
   ReqLLM's optional metrics remain available when the host supplies its meter APIs.
-  Outside that context, all callbacks delegate to ReqLLM's stock OTel adapter.
+  Outside that context, callbacks use ReqLLM's stock OTel adapter with the
+  tagged attribute names. Opt-in JSON from the standalone mapper uses
+  `exagent.req_llm.content.*`.
 
   `:content` and `:langfuse` options apply to standalone ReqLLM calls. ExAgent's
   adapter always requests metadata-only telemetry; its own explicit redactor
@@ -40,6 +42,14 @@ defmodule ExAgent.Observability.ReqLLM do
   alias ExAgent.Observability.OpenTelemetry
 
   @handler __MODULE__
+  @standalone_content %{
+    "gen_ai.system_instructions" => "exagent.req_llm.content.system_instructions",
+    "gen_ai.input.messages" => "exagent.req_llm.content.input_messages",
+    "gen_ai.output.messages" => "exagent.req_llm.content.output_messages",
+    "gen_ai.tool.definitions" => "exagent.req_llm.content.tool_definitions",
+    "gen_ai.tool.call.arguments" => "exagent.req_llm.content.tool_arguments",
+    "gen_ai.tool.call.result" => "exagent.req_llm.content.tool_result"
+  }
   @fields [
     {:"req_llm.request_id", "exagent.req_llm.request_id", :label},
     {:"gen_ai.response.id", "gen_ai.response.id", :label},
@@ -47,6 +57,7 @@ defmodule ExAgent.Observability.ReqLLM do
     {:"server.address", "server.address", :label},
     {:"server.port", "server.port", :port},
     {:"gen_ai.request.max_tokens", "gen_ai.request.max_tokens", :integer},
+    {:"gen_ai.request.top_k", "gen_ai.request.top_k", :integer},
     {:"gen_ai.request.stream", "gen_ai.request.stream", :boolean},
     {:"gen_ai.response.time_to_first_chunk", "gen_ai.response.time_to_first_chunk", :seconds}
   ]
@@ -110,7 +121,7 @@ defmodule ExAgent.Observability.ReqLLM do
   def start_span(name, attrs, config) do
     case OpenTelemetry.current_model_span() do
       nil ->
-        Native.start_span(name, attrs, config)
+        Native.start_span(name, tagged_attributes(attrs), config)
 
       span ->
         owned = {:exagent_model, span}
@@ -134,11 +145,14 @@ defmodule ExAgent.Observability.ReqLLM do
     Native.set_attributes(span, selected, config)
   end
 
-  def set_attributes(span, attrs, config), do: Native.set_attributes(span, attrs, config)
+  def set_attributes(span, attrs, config),
+    do: Native.set_attributes(span, tagged_attributes(attrs), config)
 
   @impl true
   def add_event({:exagent_model, _}, _, _, _), do: :ok
-  def add_event(span, name, attrs, config), do: Native.add_event(span, name, attrs, config)
+
+  def add_event(span, name, attrs, config),
+    do: Native.add_event(span, name, tagged_attributes(attrs), config)
 
   @impl true
   def set_status({:exagent_model, _}, _, _, _), do: :ok
@@ -154,16 +168,40 @@ defmodule ExAgent.Observability.ReqLLM do
   def start_child_span({:exagent_model, _} = parent, _, _, _, _), do: parent
 
   def start_child_span(parent, name, attrs, opts, config),
-    do: Native.start_child_span(parent, name, attrs, opts, config)
+    do: Native.start_child_span(parent, name, tagged_attributes(attrs), opts, config)
 
   @impl true
   def end_span_at({:exagent_model, _}, _, _), do: :ok
   def end_span_at(span, time, config), do: Native.end_span_at(span, time, config)
 
+  # The integrated bridge accepts stock mapper output from older conventions.
+  defp tagged_attributes(attrs) do
+    attrs
+    |> Map.new(fn {key, value} ->
+      case to_string(key) do
+        "gen_ai.usage.cache_creation.input_tokens" ->
+          {"gen_ai.usage.cache_write.input_tokens", value}
+
+        "gen_ai.provider.name" ->
+          {"gen_ai.provider.name", OpenTelemetry.provider_name(value)}
+
+        "gen_ai.request.top_k" ->
+          {"gen_ai.request.top_k", scalar(value, :integer)}
+
+        key when is_map_key(@standalone_content, key) ->
+          {Map.fetch!(@standalone_content, key), value}
+
+        _ ->
+          {key, value}
+      end
+    end)
+    |> Map.reject(fn {_, value} -> is_nil(value) end)
+  end
+
   defp scalar(value, :label), do: OpenTelemetry.label(value)
   defp scalar(value, :port) when is_integer(value) and value in 1..65_535, do: value
   defp scalar(value, :integer) when is_integer(value) and value >= 0, do: value
-  defp scalar(value, :boolean) when is_boolean(value), do: value
+  defp scalar(true, :boolean), do: true
   defp scalar(value, :seconds) when is_number(value) and value >= 0, do: value
   defp scalar(_, _), do: nil
 end
