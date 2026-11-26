@@ -276,8 +276,9 @@ defmodule ExAgent.Fixture.Dispatch do
   defp deliver(:stream, r, m) do
     Stream.concat(
       Stream.flat_map(r.parts, fn
-        %Part.Text{content: text} ->
-          text |> String.split(~r/(?<=\s)/, trim: true) |> Enum.map(&{:text_delta, &1})
+        %Part.Text{content: text, phase: phase} ->
+          type = Part.Text.delta_type(phase)
+          text |> String.split(~r/(?<=\s)/, trim: true) |> Enum.map(&{type, &1})
 
         %Part.Thinking{content: text} ->
           [{:thinking_delta, text}]

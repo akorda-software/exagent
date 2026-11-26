@@ -281,12 +281,32 @@ defmodule ExAgent.Message do
     # Response parts
     # -------------------------------------------------------------------------
     defmodule Text do
-      @moduledoc "A plain text chunk returned by the model."
+      @moduledoc """
+      Assistant text with an optional provider phase. Narration has
+      phase `:commentary`. Answer text has phase `:final_answer` or `nil`.
+      """
       @derive [Jason.Encoder]
       @enforce_keys [:content]
-      defstruct [:content, :id, metadata: %{}]
+      defstruct [:content, :id, :phase, metadata: %{}]
 
-      @type t :: %__MODULE__{content: String.t(), id: String.t() | nil, metadata: map()}
+      @type phase :: :commentary | :final_answer | nil
+      @type t :: %__MODULE__{
+              content: String.t(),
+              id: String.t() | nil,
+              phase: phase(),
+              metadata: map()
+            }
+
+      @doc false
+      def valid_phase?(phase), do: phase in [nil, :commentary, :final_answer]
+
+      @doc false
+      def answer?(%__MODULE__{phase: phase}), do: phase in [nil, :final_answer]
+      def answer?(_), do: false
+
+      @doc false
+      def delta_type(:commentary), do: :commentary_delta
+      def delta_type(_), do: :text_delta
     end
 
     defmodule Thinking do
@@ -399,13 +419,24 @@ defmodule ExAgent.Message do
             citations: [Citation.t()]
           }
 
-    @doc "Concatenate all `TextPart` contents of the response."
+    @doc "Concatenate the answer text in the response."
     @spec text(t()) :: String.t()
     def text(%__MODULE__{parts: parts}) do
       parts
-      |> Enum.filter(&match?(%Part.Text{}, &1))
+      |> Enum.filter(&Part.Text.answer?/1)
       |> Enum.map_join(& &1.content)
     end
+
+    @doc false
+    def commentary_only?(%__MODULE__{} = response) do
+      Enum.any?(response.parts, &match?(%Part.Text{phase: :commentary}, &1)) and empty?(response)
+    end
+
+    @doc false
+    def text_result?(%__MODULE__{parts: [_ | _] = parts} = response),
+      do: Enum.all?(parts, &is_struct(&1, Part.Text)) and not commentary_only?(response)
+
+    def text_result?(_), do: false
 
     @doc "Citations of the model's original answer, in retained order."
     @spec citations(t()) :: [Citation.t()]
@@ -458,7 +489,7 @@ defmodule ExAgent.Message do
       end
     end
 
-    @doc "True if the response contains no tool calls and no text."
+    @doc "True if the response contains no tool calls or answer text."
     @spec empty?(t()) :: boolean()
     def empty?(%__MODULE__{} = resp) do
       tool_calls(resp) == [] and text(resp) == ""
@@ -703,7 +734,9 @@ defmodule ExAgent.Message do
   defp request_part?(%Part.User{} = p), do: timestamp?(p.timestamp)
 
   defp request_part?(_), do: false
-  defp response_part?(%Part.Text{} = p), do: text?(p.content) and optional_text?(p.id)
+
+  defp response_part?(%Part.Text{} = p),
+    do: text?(p.content) and optional_text?(p.id) and Part.Text.valid_phase?(p.phase)
 
   defp response_part?(%Part.Thinking{} = p),
     do: text?(p.content) and optional_text?(p.id) and optional_text?(p.signature)
@@ -790,8 +823,11 @@ defmodule ExAgent.Message do
       "tool_call_id" => id
     }
 
-  defp to_encodable(%Part.Text{content: c, id: id, metadata: metadata}),
-    do: maybe_put_id(%{"__type__" => "text", "content" => c}, id) |> put_metadata(metadata)
+  defp to_encodable(%Part.Text{content: c, id: id, phase: phase, metadata: metadata}) do
+    part = maybe_put_id(%{"__type__" => "text", "content" => c}, id)
+    part = if is_nil(phase), do: part, else: Map.put(part, "phase", Atom.to_string(phase))
+    put_metadata(part, metadata)
+  end
 
   defp to_encodable(%Part.Thinking{content: c, signature: s, id: id, metadata: metadata}),
     do:
@@ -906,6 +942,7 @@ defmodule ExAgent.Message do
     do: %Part.Text{
       content: p["content"],
       id: p["id"],
+      phase: decode_phase(p["phase"]),
       metadata: read_metadata(p)
     }
 
@@ -928,6 +965,11 @@ defmodule ExAgent.Message do
 
   defp decode_parts(parts) when is_list(parts), do: Enum.map(parts, &from_encodable/1)
   defp decode_parts(_), do: raise(ArgumentError, "message parts must be an array")
+
+  defp decode_phase(nil), do: nil
+  defp decode_phase("commentary"), do: :commentary
+  defp decode_phase("final_answer"), do: :final_answer
+  defp decode_phase(_), do: raise(ArgumentError, "invalid assistant text phase")
 
   defp read_metadata(part),
     do: ExAgent.Message.Continuation.metadata!(Map.get(part, "metadata", %{}))

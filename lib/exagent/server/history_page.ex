@@ -236,7 +236,11 @@ defmodule ExAgent.Server.HistoryPage do
   defp visible(%Message.Request{parts: parts}, _, _), do: visible_request(parts)
 
   defp visible(%Message.Response{parts: parts}, false, _) do
-    join(for %Part.Text{content: text} <- parts, is_binary(text), do: text)
+    join(
+      for %Part.Text{content: text} = part <- parts,
+          is_binary(text) and Part.Text.answer?(part),
+          do: text
+    )
   end
 
   defp visible(_, _, _), do: nil

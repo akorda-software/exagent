@@ -535,7 +535,7 @@ defmodule ExAgent do
   | `:run_step_started` | `step` |
   | `:steering_applied` | `step`, `correction_id` (the caller's receipt) |
   | `:run_handoff` | `step`, `from`, `to`, `call_ref` (destination identity and opaque call reference) |
-  | `:text_delta`, `:thinking_delta` | `step`, `text` (provisional, every request) |
+  | `:text_delta`, `:commentary_delta`, `:thinking_delta` | `step`, `text` (provisional, every request) |
   | `:tool_call_delta` | `step`, `index`, `tool`, `fragment` (only with `tool_call_deltas: true`) |
   | `:output_partial` | `step`, `output` (provisional string-keyed map or Ecto struct with completed fields) |
   | `:model_response` | `step`, `response` (the accepted `%ExAgent.Message.Response{}`) |

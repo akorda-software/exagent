@@ -10,14 +10,18 @@ defmodule ExAgent.Models.ReqLLM.Citations do
   @metadata_keys ~w(source sources citation citations annotation annotations)a
   @all_metadata_keys @metadata_keys ++ Enum.map(@metadata_keys, &Atom.to_string/1)
 
-  def project(:openai_responses_v1, response, _parts) do
+  def project(:openai_responses_v1, response, parts) do
     # Stock flattens both text and annotations, losing the part each offset
-    # refers to. Even a matching URL may belong to a different occurrence.
-    response
-    |> Response.annotations()
-    |> Stream.take(@scan_limit)
-    |> Stream.map(&openai/1)
-    |> Citation.retain()
+    # refers to. When there is narration the source may also belong to it.
+    if Enum.any?(parts, &match?(%Part.Text{phase: :commentary}, &1)) do
+      []
+    else
+      response
+      |> Response.annotations()
+      |> Stream.take(@scan_limit)
+      |> Stream.map(&openai/1)
+      |> Citation.retain()
+    end
   end
 
   def project(:anthropic_messages_v1, response, _parts) do

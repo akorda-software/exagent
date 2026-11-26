@@ -22,7 +22,7 @@ defmodule ExAgent.Continuation.Transition do
   alias ExAgent.Tool.JSON
   alias ExAgent.Observability.OpenTelemetry
 
-  @operations ~w(create create_cancelled start claim renew_lease release_claim job_refuse_request job_hold_request checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call recover reconcile reconcile_model retry_effect acknowledge_history finish expire cancel delete pause decide supply_result reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete node_fail frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed handoff)
+  @operations ~w(create create_cancelled start claim renew_lease release_claim job_refuse_request job_hold_request checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call recover reconcile reconcile_model retry_effect acknowledge_history finish expire cancel delete pause decide supply_result reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete node_fail frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed handoff commentary_consume)
   @command_fields ~w(record_id operation operation_id actor_id payload)
 
   # The adapter invokes this while holding its write boundary and supplies UTC ms.
@@ -1114,7 +1114,7 @@ defmodule ExAgent.Continuation.Transition do
         "output_resolution" ->
           ~w(run_id request_id resolution)
 
-        "output_consume" ->
+        op when op in ~w(output_consume commentary_consume) ->
           ~w(run_id request_id)
 
         "node_fail" ->
@@ -1787,6 +1787,19 @@ defmodule ExAgent.Continuation.Transition do
     {:ok, put_root10(r, put_in(root, ["children", p["run_id"]], node))}
   end
 
+  defp mutate10(r, "commentary_consume", p, _now) do
+    root = root10(r)
+    node = root["children"][p["run_id"]]
+    frame = node["frame"]
+    true = node["status"] == "running" and frame["cursor"] == "response"
+    true = frame["model_request_id"] === p["request_id"]
+    {:ok, messages} = Message.from_json(node["snapshot"]["message_history"])
+    true = Frame.commentary_response10?(root, p["run_id"], p["request_id"], List.last(messages))
+
+    root = put_in(root, ["children", p["run_id"], "frame", "cursor"], "request")
+    {:ok, put_root10(r, root)}
+  end
+
   defp mutate10(r, operation, p, now) when operation in ~w(node_complete step_output) do
     root = root10(r)
     node = root["children"][p["node_id"]]
@@ -1817,9 +1830,7 @@ defmodule ExAgent.Continuation.Transition do
 
     {result, omitted, messages} =
       if is_nil(entry) do
-        true =
-          response.parts != [] and
-            Enum.all?(response.parts, &match?(%ExAgent.Message.Part.Text{}, &1))
+        true = Message.Response.text_result?(response)
 
         {:ok, fingerprint} =
           Frame.output_fingerprint(%{

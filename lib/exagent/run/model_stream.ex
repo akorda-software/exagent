@@ -21,8 +21,9 @@ defmodule ExAgent.Run.ModelStream do
     }
 
     initial = %{
-      text: [],
-      thinking: [],
+      text_delta: [],
+      commentary_delta: [],
+      thinking_delta: [],
       usage: nil,
       preview: preview,
       scope_snapshot: state.scope_snapshot,
@@ -35,19 +36,26 @@ defmodule ExAgent.Run.ModelStream do
       model
       |> Model.request_stream(messages, settings, params)
       |> Enum.reduce_while(initial, fn
-        {:text_delta, chunk}, acc when is_binary(chunk) ->
+        {type, chunk}, acc
+        when type in [:text_delta, :commentary_delta, :thinking_delta] and is_binary(chunk) ->
           case stream_chunk(state, acc, chunk) do
             {:error, reason} ->
               {:halt, Run.fail(stream_partial(state, acc), reason)}
 
             :ok ->
-              acc = %{acc | text: [chunk | acc.text]}
+              acc = Map.update!(acc, type, &[chunk | &1])
               acc = %{acc | bytes: acc.bytes + byte_size(chunk), chunks: acc.chunks + 1}
               acc = stream_progress(state, acc)
 
               try do
-                Run.emit(state, :text_delta, %{text: chunk})
-                {:cont, %{acc | preview: OutputPreview.text(acc.preview, chunk, state)}}
+                Run.emit(state, type, %{text: chunk})
+
+                preview =
+                  if type == :text_delta,
+                    do: OutputPreview.text(acc.preview, chunk, state),
+                    else: acc.preview
+
+                {:cont, %{acc | preview: preview}}
               catch
                 :throw, :exagent_stream_cancelled ->
                   {:halt, Run.fail(stream_partial(state, acc), :cancelled)}
@@ -76,19 +84,6 @@ defmodule ExAgent.Run.ModelStream do
           ExecutionScope.record_usage(state.execution_scope, state.model_request_id, usage)
           acc = stream_progress(state, acc)
           if error, do: {:halt, Run.fail(stream_partial(state, acc), error)}, else: {:cont, acc}
-
-        {:thinking_delta, chunk}, acc when is_binary(chunk) ->
-          case stream_chunk(state, acc, chunk) do
-            {:error, reason} ->
-              {:halt, Run.fail(stream_partial(state, acc), reason)}
-
-            :ok ->
-              acc = %{acc | thinking: [chunk | acc.thinking]}
-              acc = %{acc | bytes: acc.bytes + byte_size(chunk), chunks: acc.chunks + 1}
-              acc = stream_progress(state, acc)
-              Run.emit(state, :thinking_delta, %{text: chunk})
-              {:cont, acc}
-          end
 
         {:response, %Response{} = resp, final_model}, acc ->
           OutputPreview.flush(acc.preview, state)
@@ -161,25 +156,29 @@ defmodule ExAgent.Run.ModelStream do
     %{acc | scope_snapshot: captured.scope_snapshot}
   end
 
-  defp stream_partial(state, %{text: [], thinking: [], usage: nil} = acc),
+  defp stream_partial(state, %{chunks: 0, usage: nil} = acc),
     do: %{state | usage_status: :partial, scope_snapshot: acc.scope_snapshot}
 
   defp stream_partial(state, acc) do
-    response = %Response{
-      parts:
-        [%Part.Text{content: acc.text |> Enum.reverse() |> IO.iodata_to_binary()}] ++
-          if(acc.thinking == [],
-            do: [],
-            else: [
-              %Part.Thinking{content: acc.thinking |> Enum.reverse() |> IO.iodata_to_binary()}
-            ]
-          ),
-      usage: acc.usage
-    }
+    parts =
+      for {kind, chunks} <- [
+            commentary: acc.commentary_delta,
+            text: acc.text_delta,
+            thinking: acc.thinking_delta
+          ],
+          chunks != [] or (kind == :text and acc.commentary_delta == []) do
+        content = chunks |> Enum.reverse() |> IO.iodata_to_binary()
+
+        case kind do
+          :commentary -> %Part.Text{content: content, phase: :commentary}
+          :text -> %Part.Text{content: content}
+          :thinking -> %Part.Thinking{content: content}
+        end
+      end
 
     %{
       state
-      | pending_response: response,
+      | pending_response: %Response{parts: parts, usage: acc.usage},
         scope_snapshot: acc.scope_snapshot,
         usage: Result.merge_usage(state.usage, acc.usage),
         usage_status: :partial

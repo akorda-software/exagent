@@ -436,6 +436,11 @@ substitutes and evaluators deterministic. A case is recorded
 when every model request succeeded, even if it fails deterministically; the
 pass-rate gate then decides on replay.
 
+Cassette v4 stores phased assistant text in the response. Exact stream capture
+also retains `:commentary_delta`. Earlier entries restore the terminal and the
+deltas available in their recording.
+[Assistant narration](models-and-limits.md#read-assistant-narration)
+
 An unmatched model request reports `fixture_miss`. Ambiguous matches report
 `fixture_ambiguous`, even when a target or evaluator handles the request
 error. Both report the case and attempt in text, JUnit and stderr. JSON puts

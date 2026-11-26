@@ -1,8 +1,10 @@
 defmodule ExAgent.Models.ReqLLMStream do
   @moduledoc false
   alias ExAgent.Model
+  alias ExAgent.Message.Part.Text
+  alias ExAgent.Models.ReqLLM.ResponsesPhase
   alias ExAgent.Observability.OpenTelemetry
-  alias ReqLLM.StreamResponse
+  alias ReqLLM.{StreamChunk, StreamResponse}
   require Model
 
   @chunk_bytes 65_536
@@ -21,7 +23,7 @@ defmodule ExAgent.Models.ReqLLMStream do
     )
   end
 
-  def process(stream, emit) do
+  def process(stream, emit, profile) do
     key = make_ref()
     Process.put(key, {0, 0, false})
 
@@ -37,8 +39,9 @@ defmodule ExAgent.Models.ReqLLMStream do
             bytes + size > @response_bytes -> fail!({:stream_limit, :response_bytes})
             true -> Process.put(key, {count + 1, bytes + size, finish? or finish_chunk?(chunk)})
           end
+
+          emit_content(chunk, emit, profile)
         end,
-        on_result: fn text -> emit.({:text_delta, text}) end,
         on_thinking: fn text -> emit.({:thinking_delta, text}) end,
         on_tool_call: fn chunk -> emit_tool_start(chunk, emit) end,
         on_meta: fn chunk -> emit_tool_fragment(chunk, emit) end
@@ -50,6 +53,14 @@ defmodule ExAgent.Models.ReqLLMStream do
       close_backend(stream)
     end
   end
+
+  defp emit_content(%StreamChunk{type: :content, text: text, metadata: meta}, emit, profile)
+       when is_binary(text) do
+    phase = if profile == :openai_responses_v1, do: ResponsesPhase.phase(meta)
+    emit.({Text.delta_type(phase), text})
+  end
+
+  defp emit_content(_, _, _), do: :ok
 
   # Stock can synthesize :stop on [DONE] without a model finish. Keep success
   # only when a public decoded chunk supplied a finish reason.

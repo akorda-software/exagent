@@ -23,6 +23,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   or an invalid ID with `-32600`. The response preserves a usable ID or uses null.
   [Migration](guides/migration.md#handle-malformed-mcp-stdio-requests)
 
+- OpenAI Responses retains assistant phases in `Message.Part.Text.phase`.
+  `Response.text/1`, validation and final output use answer text. Narration
+  publishes `:commentary_delta` and a narration-only step advances under
+  the same run limits. C7 and cassette v4 preserve the phase. Chat drafts
+  take answer deltas. Stock annotations without phase attribution are
+  omitted when the response contains narration.
+  [Migration](guides/migration.md#consume-assistant-narration-separately)
+
 - File reference construction names the invalid field. Pre-dispatch provider
   and capability errors identify the rejecting Fallback leaf and provider in
   `RequestError.details`.

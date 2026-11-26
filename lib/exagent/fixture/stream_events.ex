@@ -9,7 +9,7 @@ defmodule ExAgent.Fixture.StreamEvents do
 
   @max_events 4096
   @max_bytes 1_048_576
-  @text_types [:text_delta, :thinking_delta]
+  @text_types [:text_delta, :commentary_delta, :thinking_delta]
 
   def new, do: %{count: 0, bytes: 2, rows: []}
   def finish(state), do: Enum.reverse(state.rows)
@@ -130,6 +130,7 @@ defmodule ExAgent.Fixture.StreamEvents do
   defp encode(_), do: {:error, :invalid_fixture_stream_event}
 
   defp decode(["text_delta", text]), do: text_event(:text_delta, text)
+  defp decode(["commentary_delta", text]), do: text_event(:commentary_delta, text)
   defp decode(["thinking_delta", text]), do: text_event(:thinking_delta, text)
 
   defp decode(["tool_call_delta", index, name, fragment, codec])

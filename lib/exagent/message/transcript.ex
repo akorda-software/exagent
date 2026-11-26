@@ -139,6 +139,10 @@ defmodule ExAgent.Message.Transcript do
     # Provider IDs can repeat across responses. Number calls before truncating
     # and match only results from the current batch, including split requests.
     Enum.flat_map_reduce(parts, {count, %{}}, fn
+      %Part.Text{phase: :commentary, content: content}, state
+      when is_binary(content) and content != "" ->
+        {[{:commentary, content}], state}
+
       %Part.Text{content: content}, state when is_binary(content) and content != "" ->
         {[{:assistant, content}], state}
 
@@ -159,6 +163,10 @@ defmodule ExAgent.Message.Transcript do
   defp render_entry({:user, content}), do: "User: " <> bound(user_text(content), @entry_bytes)
   defp render_entry({:job_notice, notice}), do: bound(Part.JobNotice.text(notice), @entry_bytes)
   defp render_entry({:assistant, content}), do: "Assistant: " <> bound(content, @entry_bytes)
+
+  defp render_entry({:commentary, content}),
+    do: "Assistant commentary: " <> bound(content, @entry_bytes)
+
   defp render_entry({:return, part, number}), do: tool_return(part, number)
 
   defp render_entry({:retry, name, number, content}) do

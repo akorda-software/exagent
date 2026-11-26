@@ -66,7 +66,7 @@ defmodule ExAgent.Models.Test do
         }
 
   @type stream_event ::
-          {:text_delta | :thinking_delta, String.t()}
+          {:text_delta | :commentary_delta | :thinking_delta, String.t()}
           | {:tool_call_delta,
              %{
                optional(:name) => String.t() | nil,
@@ -114,7 +114,7 @@ defmodule ExAgent.Models.Test do
   def stream(_, _), do: raise(ArgumentError, "expected a list of Test.stream events")
 
   defp prepare_event({kind, text} = event, usage)
-       when kind in [:text_delta, :thinking_delta] and is_binary(text) do
+       when kind in [:text_delta, :commentary_delta, :thinking_delta] and is_binary(text) do
     if String.valid?(text), do: {event, usage}, else: invalid_event!()
   end
 
@@ -181,7 +181,7 @@ defmodule ExAgent.Models.Test do
         Stream.concat(previews, [stream_terminal(terminal, next)])
 
       {response, next} ->
-        chunks = Stream.map(word_chunks(Response.text(response)), &{:text_delta, &1})
+        chunks = response_chunks(response)
         Stream.concat(chunks, [{:response, response, next}])
     end
   rescue
@@ -199,6 +199,21 @@ defmodule ExAgent.Models.Test do
 
   defp stream_terminal({:finish, response}, next), do: {:response, response, next}
   defp stream_terminal({:error, _} = terminal, next), do: result(terminal, next)
+
+  defp response_chunks(%Response{parts: parts} = response) do
+    if Enum.any?(parts, &match?(%Part.Text{phase: :commentary}, &1)) do
+      Stream.flat_map(parts, fn
+        %Part.Text{content: text, phase: phase} ->
+          type = Part.Text.delta_type(phase)
+          Enum.map(word_chunks(text), &{type, &1})
+
+        _ ->
+          []
+      end)
+    else
+      Stream.map(word_chunks(Response.text(response)), &{:text_delta, &1})
+    end
+  end
 
   defp word_chunks(""), do: []
 

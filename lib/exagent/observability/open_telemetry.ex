@@ -920,7 +920,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
   defp response_messages(%Response{parts: parts}) do
     parts =
       Enum.flat_map(parts, fn
-        %Part.Text{content: text} when is_binary(text) ->
+        %Part.Text{content: text, phase: phase} when is_binary(text) and phase != :commentary ->
           [text_part(text)]
 
         %Part.ToolCall{tool_call_id: id, tool_name: name, args: args} ->

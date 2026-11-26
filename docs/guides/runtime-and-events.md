@@ -655,7 +655,8 @@ A run publishes the same elements as `ExAgent.run_stream/3`, projected to JSON
 by `ExAgent.Event.payload/2`: `:run_started` (with the prompt),
 `:run_step_started`, `:text_delta` and `:thinking_delta` (only with
 `stream_text: true`, and buffered for replay even without `:pubsub`), `:tool_call_delta` (only with `tool_call_deltas: true`),
-`:output_partial` (a provisional structured output), `:model_response`,
+`:commentary_delta` (assistant narration), `:output_partial`
+(a provisional structured output), `:model_response`,
 `:tool_call_started` (`tool`, `call_ref`, `args`, `args_source`),
 `:tool_call_finished` (`tool`, `call_ref`, `status`, `content`, `duration_ms`), `:tool_data`
 (transient data is published but not buffered),
@@ -664,6 +665,10 @@ terminal: `:run_finished`, `:run_paused` or `:run_failed`. A terminal result
 carries `new_messages`, never the whole history: read it with
 `Server.history/1`. Publishing is synchronous: the run waits while the Server
 broadcasts each event.
+
+Use `:commentary_delta` for optional progress. Answer drafts and structured
+previews use `:text_delta`. The generated chat uses answer text on remount.
+[Assistant narration](models-and-limits.md#read-assistant-narration)
 
 A `:run_finished` event for a tool output includes the selected branch in
 `payload.output_name`. It uses the name declared by the output tool.
@@ -827,7 +832,7 @@ terminal, `{:result, result}` (also for a durable pause) or
 | `:run_step_started` | `step` |
 | `:steering_applied` | `step`, `correction_id` |
 | `:run_handoff` | `step`, `from` (previous destination or nil), `to`, `call_ref` |
-| `:text_delta`, `:thinking_delta` | `step`, `text` |
+| `:text_delta`, `:commentary_delta`, `:thinking_delta` | `step`, `text` |
 | `:tool_call_delta` | `step`, `index`, `tool`, `fragment` (only with `tool_call_deltas: true`) |
 | `:output_partial` | `step`, `output` (a provisional string-keyed map or Ecto struct) |
 | `:model_response` | `step`, `response` (the accepted response) |

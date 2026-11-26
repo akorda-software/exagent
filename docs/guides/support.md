@@ -31,6 +31,7 @@ The general model backend uses official ReqLLM 1.31. Applications can implement
 | OpenRouter tool routing | `provider: :openrouter`, bounded `openrouter_provider:` | Provider routing, reasoning mode and effort are bound to the conversation. |
 | Amazon Bedrock Converse | `:amazon_bedrock` resolves to buffered `:text_v1`. | The offline Claude 3 Haiku fixtures ruled out tools, streaming tools and C7 tool approvals on stock ReqLLM 1.31.0. Live qualification is pending. [Converse evidence](models-and-limits.md#amazon-bedrock-converse) |
 | Reasoning with tools | `reasoning_mode: :enabled` on Anthropic, OpenAI Responses, OpenRouter or Gemini | Signed or encrypted reasoning is replayed unchanged; with Anthropic or OpenRouter thinking, tool choice is `auto`. `:disabled` does not promise zero thinking. |
+| Assistant narration | OpenAI Responses, `Part.Text.phase` and `:commentary_delta` | JSON and SSE loopback with stock ReqLLM 1.31.0. Native history retains the phase. Phase-aware G3 qualification is pending. [Narration](models-and-limits.md#read-assistant-narration) |
 | Tool timeouts and exclusive tools | `ExAgent.Tool` fields `timeout` and `concurrency` | Exclusive calls run alone; results keep call order. |
 | Tool result schemas | `Tool.new(result_schema: ...)` | JSV checks the effective JSON value before previews or offload, including recovery of a raw confirmation. Mismatches become confirmed tool errors. [Result contract](tools-and-output.md#validate-a-tool-s-result) |
 | Tools that require external completion | `Tool.new(requires_deferral: true, ...)` | Root agent and Server continuations support the inbox. Volatile runs, children and Composition/Flow leaves reject the call before dispatch. [Deferred results](durability-and-approvals.md#defer-a-tool-call) |
@@ -101,7 +102,7 @@ explicitly instead of silently falling back.
 
 | Profile | Offline citation evidence | Qualification |
 |---|---|---|
-| `:openai_responses_v1` | Buffered and streamed `url_citation` and `file_citation` retain the URL or attachment ID. Stock annotation flattening leaves answer ranges unset. | Offline, pending live qualification |
+| `:openai_responses_v1` | Buffered and streamed `url_citation` and `file_citation` retain the URL or attachment ID when the response has no identified commentary. Stock annotation flattening leaves answer ranges unset. | Offline, pending live qualification |
 | `:gemini_v1` | Buffered and streamed grounding web sources. Stock's retained grounding segment can supply a checked range in the leading part. | Offline, pending live qualification |
 | `:anthropic_messages_v1` | The normalized-source fixture retains document index, page, character or block coordinates, and excerpt. The native Messages fixtures demonstrate stock 1.31's loss of document citations in both modes. | Offline, pending live qualification and upstream citation retention |
 

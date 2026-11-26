@@ -520,12 +520,14 @@ defmodule ExAgent.Run.Capabilities do
     end)
   end
 
-  defp response_part?(%Part.Text{content: text}), do: is_binary(text)
+  defp response_part?(%Part.Text{content: text, phase: phase}),
+    do: is_binary(text) and Part.Text.valid_phase?(phase)
+
   defp response_part?(%Part.Thinking{content: text}), do: is_binary(text)
   defp response_part?(%Part.ToolCall{tool_name: name}), do: is_binary(name)
   defp response_part?(_), do: false
 
-  defp supplied_part?(%Part.Text{content: text}), do: is_binary(text)
+  defp supplied_part?(%Part.Text{} = part), do: response_part?(part)
   defp supplied_part?(_), do: false
 
   @doc false

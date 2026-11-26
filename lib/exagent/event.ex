@@ -39,7 +39,7 @@ defmodule ExAgent.Event do
   `:run` — the elements of `ExAgent.run_stream/3` (see `payload/2`) and the
   terminals that correspond to its `{:result, _}` or `{:error, _}`:
 
-      :run_started · :run_step_started · :text_delta · :thinking_delta
+      :run_started · :run_step_started · :text_delta · :commentary_delta · :thinking_delta
       :tool_call_delta · :output_partial · :model_response · :tool_call_started
       :tool_call_finished · :tool_data · :approval_requested
       :run_step_finished · :run_finished · :run_paused · :run_failed
@@ -301,7 +301,7 @@ defmodule ExAgent.Event do
   | `:run_handoff` | `step from to call_ref` | — |
   | `:guardrail_tripped` | `step name stage` | — |
   | `:context_compacted` | `step reason estimated_tokens_saved` | — |
-  | `:text_delta`, `:thinking_delta` | `step text` | `text` |
+  | `:text_delta`, `:commentary_delta`, `:thinking_delta` | `step text` | `text` |
   | `:tool_call_delta` | `step index tool fragment` | `fragment` |
   | `:output_partial` | `step output` | `output` |
   | `:model_response` | `step response` (`ExAgent.Message.to_json/1` of the effective response) | `response` |
@@ -341,7 +341,7 @@ defmodule ExAgent.Event do
   def payload(:context_compacted, data),
     do: Map.take(data, [:reason, :estimated_tokens_saved, :step])
 
-  def payload(type, data) when type in [:text_delta, :thinking_delta],
+  def payload(type, data) when type in [:text_delta, :commentary_delta, :thinking_delta],
     do: Map.take(data, [:step, :text])
 
   def payload(:tool_call_delta, data), do: Map.take(data, [:step, :index, :tool, :fragment])

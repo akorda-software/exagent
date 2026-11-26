@@ -574,6 +574,12 @@ defmodule ExAgent.Run.ModelRequest do
                              transformed
                            ) do
                         :ok ->
+                          if not transformed.stream_text and transformed.on_event do
+                            for %Part.Text{phase: :commentary, content: text} <- effective.parts do
+                              Run.emit(transformed, :commentary_delta, %{text: text})
+                            end
+                          end
+
                           Run.emit(transformed, :model_response, %{response: effective})
                           Loop.handle_response(effective, transformed)
 

@@ -4,7 +4,7 @@ defmodule ExAgent.Run.Loop do
   # limits and capability hooks, and dispatches each model response.
 
   alias ExAgent.{Model, ModelProfile, ModelRequestParameters, Tool}
-  alias ExAgent.Continuation.HandoffJournal
+  alias ExAgent.Continuation.{HandoffJournal, Writer}
   alias ExAgent.Memory.Capability, as: MemoryCapability
   alias ExAgent.Message.{Part, Request, Response}
   alias ExAgent.ExecutionScope
@@ -457,6 +457,9 @@ defmodule ExAgent.Run.Loop do
       tool_calls != [] ->
         ToolBatch.handle_tool_calls(tool_calls, state)
 
+      text == "" and Response.commentary_only?(response) ->
+        continue_commentary(state)
+
       state.params.output_mode == :native ->
         Output.finalize_native(text, state)
 
@@ -468,6 +471,22 @@ defmodule ExAgent.Run.Loop do
 
       true ->
         Output.retry_or_fail(state, Output.actionable_hint(state))
+    end
+  end
+
+  defp continue_commentary(state) do
+    result =
+      if state.continuation_version in [10, 11],
+        do: Writer.consume10(state.continuation, state, "commentary_consume"),
+        else: :ok
+
+    case result do
+      :ok ->
+        Run.finish_step(state, :continued)
+        {:next_step, state}
+
+      {:error, reason} ->
+        Run.fail(state, reason)
     end
   end
 end

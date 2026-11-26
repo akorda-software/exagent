@@ -13,6 +13,7 @@ defmodule ExAgent.Event.Export do
     guardrail_tripped: [:step, :name, :stage],
     context_compacted: [:step, :reason, :estimated_tokens_saved],
     text_delta: [:step, :text],
+    commentary_delta: [:step, :text],
     thinking_delta: [:step, :text],
     tool_call_delta: [:step, :index, :tool, :fragment],
     output_partial: [:step, :output],

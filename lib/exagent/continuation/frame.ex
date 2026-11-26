@@ -22,6 +22,7 @@ defmodule ExAgent.Continuation.Frame do
   alias ExAgent.Coordination.Flow.Manifest
   alias ExAgent.Server.Snapshot
   alias ExAgent.Tool.JSON
+  require Model
 
   @fields ~w(frame_version cursor run_id first_new_message_index run_step model_request_id tool_retries output_retries_used tool_return_bytes selected_tools model_data settings limits permissions scope outcomes output_fingerprint)
   @limits [:max_steps, :max_payload_bytes, :max_history_bytes, :tool_timeout]
@@ -1044,7 +1045,7 @@ defmodule ExAgent.Continuation.Frame do
           if index == 0 do
             is_nil(p["retry_of"]) and p["history_index"] === 1
           else
-            follows_model10?(p, Enum.at(models, index - 1), id, root)
+            follows_model10?(p, Enum.at(models, index - 1), id, root, messages)
           end
       end)
 
@@ -1097,6 +1098,11 @@ defmodule ExAgent.Continuation.Frame do
         true = Record.digest(frame["model_data"]) == {:ok, hash}
         batch = root["tool_batches"][ToolEvidence.key(id, model["intent"]["call_id"])]
         output = root["output_resolutions"][model["intent"]["call_id"]]
+        index = p["history_index"]
+        response = Enum.at(messages, index)
+
+        commentary? =
+          confirmed and commentary_response10?(root, id, model["intent"]["call_id"], response)
 
         cond do
           not confirmed ->
@@ -1116,7 +1122,7 @@ defmodule ExAgent.Continuation.Frame do
                      length(messages) == p["history_index"] + 2) or
                     ToolEvidence.terminal_retention10?(record, child))) or
                 (ToolEvidence.terminal_admission10?(record, child) and
-                   length(messages) == p["history_index"] + 2)
+                   length(messages) == index + if(commentary?, do: 1, else: 2))
 
             branch =
               root["frame_version"] == 11 and branch_failure11?(root, id, child) and
@@ -1128,13 +1134,10 @@ defmodule ExAgent.Continuation.Frame do
             terminal or branch
 
           child["status"] == "completed" ->
-            response = Enum.at(messages, p["history_index"])
-
             frame["cursor"] == "finish" and is_nil(batch) and
               if is_nil(output) do
-                length(messages) == p["history_index"] + 1 and
-                  response.parts != [] and
-                  Enum.all?(response.parts, &match?(%Message.Part.Text{}, &1)) and
+                length(messages) == index + 1 and
+                  Message.Response.text_result?(response) and
                   child["result"] === Message.Response.text(response)
               else
                 output["decision"] == "succeeded" and
@@ -1148,6 +1151,9 @@ defmodule ExAgent.Continuation.Frame do
           output["decision"] == "retry" and frame["cursor"] == "request" ->
             child["status"] in ~w(running suspended cancelled) and
               length(messages) == p["history_index"] + 2
+
+          commentary? and frame["cursor"] == "request" ->
+            child["status"] in ~w(running suspended cancelled) and length(messages) == index + 1
 
           not is_nil(batch) ->
             frame["cursor"] == "batch" and child["status"] in ~w(running suspended cancelled) and
@@ -1164,22 +1170,45 @@ defmodule ExAgent.Continuation.Frame do
          %{"retry_of" => original},
          %{"state" => "running", "intent" => prior},
          id,
-         _
+         _root,
+         _messages
        ) do
     request = prior["call_id"]
     original == journal_id(id, request, "model", request)
   end
 
-  defp follows_model10?(p, previous, id, root) do
+  defp follows_model10?(p, previous, id, root, messages) do
     prior = previous["intent"]
-    batch = root["tool_batches"][ToolEvidence.key(id, prior["call_id"])]
-    output = root["output_resolutions"][prior["call_id"]]
+    request = prior["call_id"]
+    index = prior["payload"]["history_index"]
+    batch = root["tool_batches"][ToolEvidence.key(id, request)]
+    output = root["output_resolutions"][request]
+
+    next =
+      cond do
+        not is_nil(batch["consumption"]) or output["decision"] == "retry" -> index + 2
+        commentary_response10?(root, id, request, Enum.at(messages, index)) -> index + 1
+        true -> nil
+      end
 
     previous["state"] == "confirmed" and
-      (not is_nil(batch["consumption"]) or output["decision"] == "retry") and
-      p["history_index"] === prior["payload"]["history_index"] + 2 and
+      p["history_index"] === next and
       p["request_data"]["model_state_hash"] === previous["outcome"]["data"]["model_state_hash"]
   end
+
+  @doc false
+  def commentary_response10?(
+        root,
+        run,
+        request,
+        %Message.Response{finish_reason: finish} = response
+      )
+      when Model.complete_finish?(finish) do
+    is_nil(root["tool_batches"][ToolEvidence.key(run, request)]) and
+      is_nil(root["output_resolutions"][request]) and Message.Response.commentary_only?(response)
+  end
+
+  def commentary_response10?(_, _, _, _), do: false
 
   # Preserve the established empty/absent snapshot projection; once any observed
   # usage exists, ScopeLedger owns the exact ancestral sum (including nil coverage).

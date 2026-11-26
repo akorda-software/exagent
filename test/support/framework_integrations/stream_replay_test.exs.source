@@ -51,8 +51,12 @@ defmodule ChatHostWeb.StreamReplayTest do
   test "the generated chat renders a replayed draft and restores only the confirmed result",
        %{conn: conn, scope: scope, tmp_dir: dir} do
     prompt = "Replay this turn"
-    deltas = [text_delta: "alp", thinking_delta: "private thought", text_delta: "ha beta"]
-    terminal = Message.new_response([%Part.Text{content: "Approved answer"}], finish_reason: :stop)
+    commentary = "I will look it up"
+    deltas = [commentary_delta: commentary, text_delta: "alp", thinking_delta: "private thought", text_delta: "ha beta"]
+    terminal = Message.new_response([
+      %Part.Text{content: commentary, phase: :commentary},
+      %Part.Text{content: "Approved answer", phase: :final_answer}
+    ], finish_reason: :stop)
     scripted = Test.stream(deltas, {:finish, terminal})
     agent = Agents.Chat.agent(Agents.namespace(scope))
     agent = %{agent | model: %Test{script: [scripted]}}
@@ -94,14 +98,18 @@ defmodule ChatHostWeb.StreamReplayTest do
       try do
         for expected <- deltas do
           assert_receive {:exagent_event, %Event{run_id: ^id, type: type, payload: %{text: text}}}
-                         when type in [:text_delta, :thinking_delta], 5000
+                         when type in [:text_delta, :commentary_delta, :thinking_delta], 5000
           assert {type, text} == expected
         end
 
         # The demand reader and the topic observer get their notices independently.
         assert eventually(fn -> has_element?(view, "#draft", "alpha beta") end)
         refute render(view) =~ "private thought"
+        refute render(view) =~ commentary
         refute has_element?(view, "#messages p", "Approved answer")
+        {:ok, remounted, _} = live(conn, path)
+        assert has_element?(remounted, "#draft", "alpha beta")
+        refute render(remounted) =~ commentary
       after
         send(worker, :finish_replay)
       end
@@ -109,6 +117,7 @@ defmodule ChatHostWeb.StreamReplayTest do
       assert_receive {:exagent_event, %Event{run_id: ^id, type: :run_finished}}, 5000
       assert eventually(fn -> has_element?(view, "#messages p", "Approved answer") end)
       assert has_element?(view, "#draft:empty")
+      refute render(view) =~ commentary
       assert {:ok, %{status: :completed}} = Server.continuation(owner)
       assert {:ok, %{hits: 1}} = Fixture.close(replay)
 
@@ -118,6 +127,7 @@ defmodule ChatHostWeb.StreamReplayTest do
       assert has_element?(restored, "#messages p", "Approved answer")
       refute render(restored) =~ "alpha beta"
       refute render(restored) =~ "private thought"
+      refute render(restored) =~ commentary
     after
       Conversations.stop(Agents.Conversations, key)
     end

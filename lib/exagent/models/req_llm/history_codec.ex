@@ -14,6 +14,7 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
   defguardp is_gemini_signature(signature) when is_binary(signature) and byte_size(signature) > 0
 
   @type target :: %{
+          optional(:responses?) => boolean(),
           provider: atom(),
           model: String.t(),
           endpoint: String.t() | nil,
@@ -94,10 +95,9 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
   end
 
   # One rule for every profile: a response is native when its continuation is
-  # valid and identifies this instance. Anything else is foreign, including a
-  # response without continuation, except plain text without one, which loses
-  # nothing. Tool-call history is encoded by the envelope rule alone, never
-  # revalidated against the current schemas.
+  # valid and identifies this instance. Unbound text-only responses use the
+  # portable projection. Other responses are foreign. The envelope rule
+  # encodes tool-call history without revalidating it against current schemas.
   defp message!(%Message.Response{} = response, target, foreign_history) do
     continuation = Continuation.validate!(response.continuation)
 
@@ -147,8 +147,8 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
     end
   end
 
-  # Another model's response, sent as plain text and tool calls. Its reasoning,
-  # signatures and provider metadata only make sense to the model that made it.
+  # Another model's response travels as answer text and tool calls. Reasoning,
+  # narration and provider metadata belong to its native history.
   defp portable_message!(response, continuation, target) do
     {parts, calls} = Enum.split_with(response.parts, &(not match?(%Part.ToolCall{}, &1)))
 
@@ -156,6 +156,7 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
 
     content =
       Enum.flat_map(parts, fn
+        %Part.Text{phase: :commentary} -> []
         %Part.Text{content: text} -> [Content.text(text)]
         %Part.Thinking{} -> []
         _ -> fail!({:unsupported, :request_part})
@@ -171,8 +172,15 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
         backend_call!(call, arguments, %{})
       end)
 
-    content = if content == [] and tool_calls == [], do: [Content.text("")], else: content
-    [%BackendMessage{role: :assistant, content: content, tool_calls: tool_calls}]
+    case {content, tool_calls} do
+      {[], []} ->
+        if Message.Response.commentary_only?(response),
+          do: [],
+          else: [%BackendMessage{role: :assistant, content: [Content.text("")], tool_calls: []}]
+
+      _ ->
+        [%BackendMessage{role: :assistant, content: content, tool_calls: tool_calls}]
+    end
   end
 
   defp portable_arguments!(call) do
@@ -210,7 +218,7 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
     content =
       Enum.flat_map(parts, fn
         %Part.Text{} = part ->
-          [Content.text(part.content, part.metadata |> metadata!() |> put_if(:id, part.id))]
+          [native_text(part, target)]
 
         %Part.Thinking{} ->
           []
@@ -334,7 +342,7 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
     content =
       Enum.map(parts, fn
         %Part.Text{} = part ->
-          Content.text(part.content, part.metadata |> metadata!() |> put_if(:id, part.id))
+          native_text(part, target)
 
         %Part.Thinking{} = part ->
           if chat? and not reasoning?, do: fail!({:unsupported, :request_part})
@@ -364,6 +372,17 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
           Enum.map(continuation["reasoning_details"], &reasoning!(&1, target.provider))
       }
     ]
+  end
+
+  defp native_text(part, target) do
+    metadata = part.metadata |> metadata!() |> put_if(:id, part.id)
+
+    metadata =
+      if part.phase && Map.get(target, :responses?, target.profile == :openai_responses_v1),
+        do: Map.put(metadata, :phase, Atom.to_string(part.phase)),
+        else: metadata
+
+    Content.text(part.content, metadata)
   end
 
   defp signed(metadata, nil), do: Map.delete(metadata, :thought_signature)

@@ -384,8 +384,7 @@ defmodule ExAgent.Continuation.ToolEvidence do
            Message.to_json([List.last(messages)]) === entry["parts"]}
       else
         {Message.Response.text(response),
-         length(messages) == index + 1 and response.parts != [] and
-           Enum.all?(response.parts, &match?(%Message.Part.Text{}, &1))}
+         length(messages) == index + 1 and Message.Response.text_result?(response)}
       end
 
     error = child_retention_error10(root, child, result)
@@ -438,9 +437,8 @@ defmodule ExAgent.Continuation.ToolEvidence do
     }
   end
 
-  # An initial request or a consumed prior tool batch / output retry is a
-  # request boundary. A running intent also has cursor "request", so the
-  # cursor alone is never permission to close the step.
+  # An initial request or a consumed prior response is a request boundary.
+  # A running intent also has cursor "request", so check that effects drained.
   @doc false
   def terminal_admission10?(
         record,
@@ -460,7 +458,8 @@ defmodule ExAgent.Continuation.ToolEvidence do
     boundary =
       (frame["run_step"] === 0 and is_nil(request)) or
         (is_map(batch["consumption"]) and is_nil(batch["resolution"]["error"]) and is_nil(output)) or
-        (is_nil(batch) and output["decision"] == "retry")
+        (is_nil(batch) and output["decision"] == "retry") or
+        commentary_boundary10?(root, child, request)
 
     refused =
       (frame["run_step"] >= limit and error === steps_error10(limit)) or
@@ -473,6 +472,11 @@ defmodule ExAgent.Continuation.ToolEvidence do
   end
 
   def terminal_admission10?(_, _), do: false
+
+  defp commentary_boundary10?(root, child, request) do
+    {:ok, messages} = Message.from_json(child["snapshot"]["message_history"])
+    Frame.commentary_response10?(root, child["frame"]["run_id"], request, List.last(messages))
+  end
 
   defp raw10(call, status, content, error) do
     %{

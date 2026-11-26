@@ -127,8 +127,9 @@ defmodule ExAgent.Model do
             ) :: {:ok, Message.Response.t(), model()} | {:error, term()}
 
   @doc """
-  Make a lazy streaming request. Events are `{:text_delta, binary}`, optional
-  `{:thinking_delta, binary}` (separate from output text), optional
+  Make a lazy streaming request. Events are `{:text_delta, binary}` for answer
+  text, optional `{:commentary_delta, binary}` for assistant narration,
+  optional `{:thinking_delta, binary}` for reasoning, optional
   `{:usage, cumulative_request_usage}`, and exactly one terminal
   `{:response, response, final_model}` or `{:error, reason}`. Usage snapshots
   replace earlier snapshots for this request; they are not additive deltas.
@@ -491,10 +492,8 @@ defmodule ExAgent.Model do
     case reduced do
       {:suspended, event, continuation} ->
         case event do
-          {:text_delta, text} when is_binary(text) ->
-            {[event], {:next, continuation}}
-
-          {:thinking_delta, text} when is_binary(text) ->
+          {type, text}
+          when type in [:text_delta, :commentary_delta, :thinking_delta] and is_binary(text) ->
             {[event], {:next, continuation}}
 
           {:usage, %Message.Usage{}} ->

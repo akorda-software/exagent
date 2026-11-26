@@ -147,7 +147,7 @@ defmodule ExAgent.Observability.ModelAttempt do
   defp observe({:error, _} = error, state), do: finish(state, error)
 
   defp observe({kind, text}, state)
-       when kind in [:text_delta, :thinking_delta] and is_binary(text),
+       when kind in [:text_delta, :commentary_delta, :thinking_delta] and is_binary(text),
        do: state
 
   defp observe({:tool_call_delta, %{index: i, fragment: f}}, state)

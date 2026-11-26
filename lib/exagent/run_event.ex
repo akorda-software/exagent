@@ -60,7 +60,7 @@ defmodule ExAgent.RunEvent do
       do: {:guardrail_tripped, %{name: name, stage: stage, step: step}}
 
   def element(%__MODULE__{type: type, step: step, data: %{text: text}})
-      when type in [:text_delta, :thinking_delta],
+      when type in [:text_delta, :commentary_delta, :thinking_delta],
       do: {type, %{step: step, text: text}}
 
   def element(%__MODULE__{type: :tool_call_delta, step: step, data: data}),

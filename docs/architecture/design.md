@@ -275,7 +275,7 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
 - Stream tipado (K5): elementos `{type, data}` con claves explícitas y un único
   terminal `{:result, result}` (succeeded o paused) o `{:error, %RunError{}}`.
   Antes: `run_started` (`run_id root_run_id parent_run_id attempt_id`),
-  `run_step_started` (`step`), `text_delta`/`thinking_delta` (`step text`,
+  `run_step_started` (`step`), `text_delta`/`commentary_delta`/`thinking_delta` (`step text`,
   provisionales, de todas las peticiones), `tool_call_delta` (`step index tool
   fragment`, solo con `tool_call_deltas: true`; nunca entra en historia),
   `model_response` (`step response`, la efectiva tras los hooks after),
@@ -753,13 +753,22 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 - `Message.new_response/2` indica el campo inválido de `Usage` en un
   `ArgumentError` sin copiar su valor. El ledger traduce la misma validación al
   motivo operativo `:invalid_model_usage`.
+- `Part.Text.phase` conserva `:commentary`, `:final_answer` o `nil`. La fase
+  ocupa un campo JSON opcional. `Response.text/1` concatena el texto de
+  respuesta. La validación, el resultado y las previews de salida consumen
+  ese canal. Una respuesta completa de solo narración cierra el paso con
+  `:continued`. La siguiente petición usa los mismos límites de uso, tiempo
+  y pasos. C7 conserva la fase en la respuesta confirmada de un frame pendiente.
+  Los frames 10 y 11 pueden consumir esa respuesta por CAS y abrir el cursor
+  de petición sin añadir mensajes ni gastar un reintento de salida.
 - `Message.Response.citations/1` devuelve citas tipadas con referencia HTTP(S),
   ID de adjunto o ID/índice de documento. Cada rango de respuesta usa bytes
   UTF-8 sobre el texto concatenado. Los rangos de fuente conservan las
   coordenadas del proveedor. Segmentos de salida reescritos pierden el anclaje.
   El despacho descarta citas inválidas de modelos sin cambiar el terminal ni
   su uso. Responses stock conserva referencias sin rangos de respuesta porque
-  pierde la procedencia. `Result.citations/1` requiere texto idéntico y
+  pierde la procedencia. Si hay narración identificada, se omiten las
+  anotaciones aplanadas. `Result.citations/1` requiere texto idéntico y
   `Result.output_mode == :text` para conservar rangos de respuesta. El códec
   comparte el campo opcional entre historial, snapshots y C7.
   Las proyecciones de eventos clasifican las citas como contenido. Se conservan
@@ -922,6 +931,12 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 - Unos `provider_options` por defecto no vacíos (en la config de la app o en `extra`) rechazan con `{:unsupported_options, :provider_defaults}`: eludirían la allowlist y el binding.
 - Anthropic reenvía `thinking` con su `signature` y `redacted_thinking` con su `data` byte a byte desde la continuación, con el mismo `tool_use.input`. `:text_v1` explícito sobre Anthropic conserva el guard 2.x (sin thinking ni historial con Response).
 - Responses: solo un `status: "completed"` autoriza tools u output; stock lee cualquier otro status como stop.
+- Responses conserva las fases visibles por las partes o los chunks
+  públicos de ReqLLM. El mismo destino las reenvía desde las partes
+  efectivas. El historial portable de otro destino omite la narración.
+  Si SSE expone la fase solo al terminar, el terminal usa la evidencia
+  normalizada que coincide con el texto decodificado. Los deltas
+  anteriores sin etiqueta conservan su carácter provisional.
 - En native, un refusal expuesto rechaza. No se promete detectar un refusal que stock haya borrado.
 - El accounting de ReqLLM es `normalized` porque la API pública no distingue ausente de cero en todos los contadores. Los límites strict lo rechazan antes del IO; los `:estimated` comparan el subtotal conocido con un `request_limit` finito obligatorio.
 - `Retry-After` es un mínimo y no se recorta al techo de backoff (RFC 9110). El plazo se comprueba antes de cada preflight y antes de despachar.
@@ -2361,7 +2376,7 @@ vuelta de la cola sin trabajo pendiente antes de verificar la plaza libre.
   que se solicita. V3 conserva sus rutas. `:record_missing` escribe en v4.
   Eval marca el error en target o grading y sale con 2.
 - `:stream_events` habilita la captura exacta. Una lista opcional
-  conserva texto, razonamiento, argumentos y uso normalizados antes del
+  conserva texto, narración, razonamiento, argumentos y uso normalizados antes del
   terminal. El lector valida la lista y exige un terminal completo con
   IDs de tool válidos. La lista vacía conserva la ausencia de deltas.
   Las entradas v1 y las grabadas en buffered sintetizan desde el terminal.
@@ -2838,6 +2853,29 @@ Reabrir uno exige una entrada en el registro de decisiones.
   el stop. [Migración](../guides/migration.md#measure-model-attempts)
 - **Evidencia.** Pruebas de Telemetry y del reader OTel local con uso parcial,
   cancelación de stream, reintentos de Fallback, redacción y cassette.
+
+### 2026-11-26 — Fases de asistente en OpenAI Responses (ola 24, prioridad 3)
+
+- **Problema.** JSON y SSE de loopback con ReqLLM 1.31.0 devolvieron
+  las fases. El run concatenaba ambas y podía finalizar tras una
+  narración sola. SSE publicaba ambas como texto de respuesta.
+- **Decisión.** Tipar la fase en `Part.Text`. Enviar narración por
+  `:commentary_delta` y reservar el texto de respuesta para output,
+  validación y previews. Solo el terminal completo puede avanzar el paso.
+  Los frames estructurales consumen el terminal confirmado con un CAS
+  sin añadir un prompt. El replay nativo usa el encoder de stock.
+- **Alternativas.** Separar solo los deltas dejaría contaminado el
+  terminal, incluso al restaurar C7. Interpretar el wire duplicaría la
+  autoridad de ReqLLM y la evidencia de R1.2.
+- **Impacto y migración.** Las vistas de texto filtran la fase. Los registros
+  sin el campo JSON conservan su interpretación. C7 conserva sus formatos.
+  Cassette v4 registra el nuevo delta. Stock aplana las anotaciones y solo
+  etiqueta deltas cuando conoce la fase a tiempo.
+  [Migración](../guides/migration.md#consume-assistant-narration-separately)
+- **Evidencia.** Regresiones JSON y SSE de loopback, schema native, replay
+  de cassette v4, restauración C7 en ETS y PostgreSQL 17.4 privado inline
+  y segmentado, y remontaje del LiveView generado. El caso G3 de fases con
+  `openai:gpt-6-luna` queda pendiente de pago.
 
 ### 2026-11-26 — Correcciones de QA de la ola 22
 

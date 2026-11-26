@@ -46,6 +46,23 @@ every C7 writer's table before switching writers.
 For keyed admission on PostgreSQL, also apply Store schema version 5 before
 switching writers. [Receipt migration](#postgresql-turn-admission-receipts)
 
+### Consume assistant narration separately
+
+For OpenAI Responses, read answer text with `Message.Response.text/1`.
+Hosts that concatenate `Part.Text` directly can filter on `phase`, keeping
+`nil` and `:final_answer`. Consume `:commentary_delta` separately for progress.
+The generated LiveView draft and history page use answer text. Stock
+annotations in an answer with narration are omitted because ReqLLM 1.31
+flattens their source parts.
+
+A completed narration-only response spends one model step and follows the
+existing deadline, usage and step limits. It spends no output retry. C7
+restores the saved phase at a pending response and advances from confirmed
+history. The optional JSON field uses the existing Store schema. Histories
+and cassette entries without that field retain their original interpretation,
+including old provider metadata. Re-record a cassette to capture phase-aware
+terminals and deltas. [Phase and streaming details](models-and-limits.md#read-assistant-narration)
+
 ### Register per-tenant limiters
 
 Applications can use `{:via, Registry, {registry, tenant_id}}` in the

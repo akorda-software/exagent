@@ -496,6 +496,29 @@ EXAGENT_LIVE_PROVIDERS=google EXAGENT_LIVE_GEMINI_AUDIO_HANDOFF=1 MIX_ENV=test \
   mix test test/exagent/scenarios/real_providers_test.exs --only gemini_audio_handoff
 ```
 
+## Read assistant narration
+
+OpenAI Responses can label assistant text `:commentary` or `:final_answer`.
+Read the label in `Message.Part.Text.phase`. Unlabelled text has phase `nil`
+and counts as answer text. `Message.Response.text/1`, structured validation
+and the run's output use answer text. The provider's usage includes its
+reported output across both phases.
+
+Streamed commentary uses `{:commentary_delta, %{step: step, text: text}}`.
+Use it for optional progress. `:text_delta` feeds answer drafts and
+structured previews. An event reader on a buffered run receives one
+`:commentary_delta` per accepted commentary part. A completed
+narration-only response advances the run within the existing limits.
+
+Native history resends the labelled text through ReqLLM. Portable foreign
+history drops commentary. If stock first exposes the phase when SSE
+completes, ExAgent can recover it in the terminal from the normalized
+metadata that matches the decoded text. Earlier unlabelled deltas use the
+usual provisional text channel and can appear briefly in a preview.
+In buffered Responses, stock can collapse identical adjacent commentary
+and final items into the final answer.
+[Runtime events](runtime-and-events.md#event-envelope-content-and-replay)
+
 ## Read citations from a response
 
 Use `ExAgent.Result.citations/1` when displaying an accepted answer. A citation
@@ -551,7 +574,8 @@ parts into responses or including citation metadata in the next model request.
 
 Stock ReqLLM Responses exposes URL and file annotations without the original
 part association. Display these citations as references without an answer
-range. The file citation exposes the attachment ID. Gemini
+range. A response with identified commentary omits those annotations because
+their phase is unknown. The file citation exposes the attachment ID. Gemini
 grounding exposes web sources, with an answer range where a leading-part
 segment matches the normalized answer exactly. Anthropic Messages document
 locations can be projected from normalized source metadata. Stock 1.31 drops

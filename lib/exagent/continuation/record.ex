@@ -530,9 +530,7 @@ defmodule ExAgent.Continuation.Record do
         is_nil(root["output_resolutions"][node["frame"]["model_request_id"]]),
         {:ok, messages} = ExAgent.Message.from_json(node["snapshot"]["message_history"]),
         response = List.last(messages),
-        match?(%ExAgent.Message.Response{}, response),
-        response.parts != [],
-        Enum.all?(response.parts, &match?(%ExAgent.Message.Part.Text{}, &1)),
+        ExAgent.Message.Response.text_result?(response),
         do: {node, ExAgent.Message.Response.text(response)}
   end
 

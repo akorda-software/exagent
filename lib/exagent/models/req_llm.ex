@@ -150,7 +150,7 @@ defmodule ExAgent.Models.ReqLLM do
 
   Streaming needs a tool profile and no `http_options[:adapter]`. It defaults to
   `max_tokens: 4096` and rejects values outside 1..4096. Deltas, including
-  `{:thinking_delta, text}`, are provisional: only the validated terminal
+  `{:thinking_delta, text}` and `{:commentary_delta, text}`, are provisional: only the validated terminal
   authorizes tools or output. The stream admits at most 4096 public chunks,
   65,536 bytes per chunk and 1,048,576 bytes in total, measured after decode with
   `:erlang.external_size/1`; this is not a predecode RAM limit or end-to-end
@@ -206,7 +206,7 @@ defmodule ExAgent.Models.ReqLLM do
   alias Backend.Message, as: BackendMessage
   alias Backend.Message.ContentPart, as: Content
   alias Backend.Message.ReasoningDetails
-  alias ExAgent.Models.ReqLLM.{Citations, HistoryCodec}
+  alias ExAgent.Models.ReqLLM.{Citations, HistoryCodec, ResponsesPhase}
   alias ExAgent.Models.ReqLLMEnvelope, as: Envelope
   alias ExAgent.Models.ReqLLMPromptCache, as: PromptCache
 
@@ -897,6 +897,7 @@ defmodule ExAgent.Models.ReqLLM do
       reasoning_mode: model.reasoning_mode,
       reasoning_effort: model.reasoning_effort,
       catalogue_reasoning?: reasoning?(resolved),
+      responses?: catalogue_profile(resolved) == :openai_responses_v1,
       tool_profile?: model.profile in @tool_profiles,
       image_tool_results?: image_results?(model, resolved),
       input_modalities: (resolved.modalities || %{})[:input] || []
@@ -1042,11 +1043,11 @@ defmodule ExAgent.Models.ReqLLM do
     )
   end
 
-  defp invoke(_, resolved, context, opts, _, {:stream, register, emit}) do
+  defp invoke(model, resolved, context, opts, _, {:stream, register, emit}) do
     case Backend.stream_text(resolved, context, Keyword.put(opts, :total_timeout, :infinity)) do
       {:ok, stream} ->
         register.(stream)
-        ExAgent.Models.ReqLLMStream.process(stream, emit)
+        ExAgent.Models.ReqLLMStream.process(stream, emit, model.profile)
 
       {:error, _} = error ->
         error
@@ -1702,10 +1703,17 @@ defmodule ExAgent.Models.ReqLLM do
             Enum.any?(message.content, &(&1.type == :thinking))),
        do: fail!({:unsupported, :anthropic_reasoning_continuation})
 
+    responses? = catalogue_profile(resolved) == :openai_responses_v1
+
     {parts, items} =
       if model.profile == :gemini_v1,
         do: gemini_content!(message, streamed?),
-        else: content!(model, message, output_mode)
+        else: content!(model, message, output_mode, responses?)
+
+    parts =
+      if responses? and streamed?,
+        do: ResponsesPhase.terminal(parts, message.metadata),
+        else: parts
 
     calls =
       Enum.map(Backend.Response.tool_calls(response), fn call ->
@@ -1743,7 +1751,7 @@ defmodule ExAgent.Models.ReqLLM do
       "reasoning_effort" => model.reasoning_effort,
       "routing" => routing_identity(model),
       "arguments_codec" => if(tools?, do: Envelope.codec()),
-      "message_metadata" => Continuation.metadata!(message_metadata(model, message)),
+      "message_metadata" => Continuation.metadata!(message_metadata(model, message, responses?)),
       "reasoning_details" => reasoning_details!(model, message),
       "reasoning" => items
     }
@@ -1761,14 +1769,21 @@ defmodule ExAgent.Models.ReqLLM do
 
   # Stock keeps a raw copy of a Gemini turn with native call ids, replayed only
   # with server-side tools; this profile replays from its own items instead.
-  defp message_metadata(%{profile: :gemini_v1}, message),
+  defp message_metadata(%{profile: :gemini_v1}, message, _),
     do: Citations.drop_metadata(Map.delete(message.metadata || %{}, "google_tool_history"))
 
-  defp message_metadata(%{profile: profile}, message)
-       when profile in [:anthropic_messages_v1, :openai_responses_v1],
-       do: Citations.drop_metadata(message.metadata)
+  defp message_metadata(_, message, true) do
+    # The effective text parts carry the phase. A second copy from the original
+    # model message would take precedence in ReqLLM after a hook rewrites text.
+    (message.metadata || %{})
+    |> Map.drop([:phase, :phase_items, "phase", "phase_items"])
+    |> Citations.drop_metadata()
+  end
 
-  defp message_metadata(_model, message), do: message.metadata
+  defp message_metadata(%{profile: :anthropic_messages_v1}, message, _),
+    do: Citations.drop_metadata(message.metadata)
+
+  defp message_metadata(_model, message, _), do: message.metadata
 
   # Stock fills counters a provider omitted with zero, so a dimension is
   # available only with evidence: the `usage_reported` flag stock sets
@@ -1952,7 +1967,7 @@ defmodule ExAgent.Models.ReqLLM do
 
   defp reasoning_details!(_model, _message), do: []
 
-  defp content!(%{profile: :anthropic_messages_v1}, message, _output_mode) do
+  defp content!(%{profile: :anthropic_messages_v1}, message, _output_mode, _) do
     {parts, blocks} =
       Enum.reduce(message.content, {[], []}, fn part, {parts, blocks} ->
         case part do
@@ -2009,14 +2024,14 @@ defmodule ExAgent.Models.ReqLLM do
     {Enum.reverse(parts), thinking ++ Enum.reverse(blocks)}
   end
 
-  defp content!(%{profile: :openai_responses_v1}, message, output_mode) do
+  defp content!(%{profile: :openai_responses_v1}, message, output_mode, true) do
     parts =
       Enum.map(message.content, fn
         %{type: :object, object: object} when output_mode == :native and is_map(object) ->
           %Part.Text{content: Jason.encode!(object)}
 
         %Content{type: :text} = part ->
-          text_part(part, true)
+          text_part(part, true, true)
 
         %Content{type: :thinking} = part ->
           thinking_part(part)
@@ -2061,7 +2076,7 @@ defmodule ExAgent.Models.ReqLLM do
     {parts, items}
   end
 
-  defp content!(model, message, output_mode) do
+  defp content!(model, message, output_mode, responses?) do
     chat? = model.profile in @chat_profiles
     reasoning? = model.reasoning_mode == :enabled
 
@@ -2072,7 +2087,7 @@ defmodule ExAgent.Models.ReqLLM do
           %Part.Text{content: Jason.encode!(object)}
 
         %Content{type: :text, text: text} = part when is_binary(text) ->
-          text_part(part)
+          text_part(part, responses?, responses?)
 
         %Content{type: :thinking} = part when not chat? or reasoning? ->
           thinking_part(part)
@@ -2134,16 +2149,18 @@ defmodule ExAgent.Models.ReqLLM do
     Enum.reverse(if(open, do: [{open, nil} | thoughts], else: thoughts))
   end
 
-  defp text_part(part, extract_citations? \\ false)
+  defp text_part(part, extract_citations?, responses? \\ false)
 
-  defp text_part(%Content{text: text, metadata: metadata}, extract_citations?)
+  defp text_part(%Content{text: text, metadata: metadata}, extract_citations?, responses?)
        when is_binary(text) do
+    phase = if responses?, do: ResponsesPhase.phase(metadata)
     metadata = if extract_citations?, do: Citations.drop_metadata(metadata), else: metadata
     metadata = Continuation.metadata!(metadata)
-    %Part.Text{content: text, id: metadata["id"], metadata: Map.delete(metadata, "id")}
+    extra = Map.drop(metadata, if(responses?, do: ["id", "phase"], else: ["id"]))
+    %Part.Text{content: text, id: metadata["id"], phase: phase, metadata: extra}
   end
 
-  defp text_part(_, _), do: fail!({:unsupported, :response_part})
+  defp text_part(_, _, _), do: fail!({:unsupported, :response_part})
 
   defp thinking_part(%Content{text: text, metadata: metadata}) do
     metadata = Continuation.metadata!(metadata)

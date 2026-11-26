@@ -41,6 +41,16 @@ como una caída interna del backend o sus logs explícitos siguen bajo la
 política de diagnósticos del host. Al actualizar ReqLLM, verificar el orden
 de cierre y los marcadores con `test/exagent/req_llm_stream_test.exs`.
 
+## Fases SSE y citas de OpenAI Responses
+
+ReqLLM 1.31 etiqueta los deltas cuando recibe la fase del ítem a tiempo.
+Un delta sin esa etiqueta sigue por el canal provisional de texto. El
+terminal puede recuperar las fases tardías cuando encajan con el texto
+normalizado. Las anotaciones aplanadas se omiten si hay narración
+identificada. En buffered, stock puede plegar dos ítems contiguos con
+contenido idéntico en la respuesta final.
+[Contrato](../guides/models-and-limits.md#read-assistant-narration)
+
 ## Exporter OTLP HTTP directo
 
 **Causa:** con `opentelemetry_exporter` 1.11.0, el shutdown HTTP no libera el
