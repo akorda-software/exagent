@@ -160,6 +160,7 @@ changelog. Los contratos públicos nuevos parten como candidatos.
 | MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory` |
 | Pruebas, evaluación y observabilidad | `Eval.Online` con su cola local, `Observability.BoundedProcessor` | `Eval` y sus demás submódulos, `Fixture`, `Testing`, `Observability.OpenTelemetry`, `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
 | Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval` |
+| Paquetes del checkout | — | `KinoExAgent` y `ExAgentAsh` |
 
 Son internos, entre otros, `ExAgent.Run` y `ExAgent.Run.*`,
 `ExecutionScope`, `RunEvent`, `Options`, `SnapshotData`, el transporte

@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<'HELP'
-Usage: ./bin/check [--partitions N] [--package-consumers]
+Usage: ./bin/check [--partitions N] [--integrations] [--package-consumers]
 
 Validate the checkout locally before committing and pushing:
   format, strict compilation, finite probes, complete offline suite, dashboard,
@@ -11,6 +11,9 @@ Validate the checkout locally before committing and pushing:
 
 --partitions N      Run the offline suite in N isolated project copies (N >= 2)
                     and compare the final package with one built from that snapshot.
+--integrations      Check the two candidate Mix projects in their own dependency graphs.
+                    Prepare dependencies inside integrations/kino_exagent and
+                    integrations/exagent_ash before running this stage.
 --package-consumers  Also install the TAR in four clean consumer graphs.
                     Downloads tooling/dependencies; retains strict dependency
                     diagnostics, which may fail independently of the tests.
@@ -24,6 +27,7 @@ HELP
 }
 
 package_consumers=false
+integrations=false
 partitions=1
 while (( $# )); do
   case "$1" in
@@ -37,6 +41,7 @@ while (( $# )); do
       fi
       ;;
     --package-consumers) package_consumers=true; shift ;;
+    --integrations) integrations=true; shift ;;
     --help|-h) usage; exit 0 ;;
     *) usage >&2; exit 64 ;;
   esac
@@ -93,6 +98,14 @@ run() {
 }
 
 source "$EXAGENT_CHECK_ROOT/bin/lib/mix-completion.sh"
+
+check_integration() (
+  local package=$1
+  cd -- "$EXAGENT_CHECK_ROOT/integrations/$package" || return
+  unset MIX_BUILD_PATH MIX_DEPS_PATH
+  mix_cli "$evidence/$package-format.done" format --check-formatted &&
+    mix_cli "$evidence/$package-test.done" test --warnings-as-errors --seed 37556
+)
 
 prepare_partition_trees() {
   local partition tree
@@ -190,6 +203,10 @@ run whitespace git diff --check
 run staged-whitespace git diff --cached --check
 run format mix_cli "$evidence/format.done" format --check-formatted
 run dashboard "$EXAGENT_CHECK_ROOT/bin/check-dashboard" --no-deps-get
+if "$integrations"; then
+  run kino_exagent check_integration kino_exagent
+  run exagent_ash check_integration exagent_ash
+fi
 # The finite harness compiles strictly once, then runs C0, snippets, isolated
 # observability, deterministic evals and load smoke. Its child logs are retained.
 run harness elixir test/support/testing_audit_harness_ci.exs harness "$evidence/harness"

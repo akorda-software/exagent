@@ -1,4 +1,4 @@
-# Phoenix, LiveView and Oban integrations
+# Framework integrations
 
 ## Generate a Phoenix chat
 
@@ -290,3 +290,130 @@ The `Jobs.Durable` worker uses [certified quota refusals](continuation-jobs.md#h
 to schedule the same job or record expiry before its first effect.
 If you copied the dispatcher in 2.3, port its
 [resume branch](../migration.md#resume-jobs-queued-by-2-3) before draining the queue.
+
+## Livebook and Ash
+
+Two candidate Mix projects are available from the checkout as path dependencies.
+KinoExAgent renders results, responses and events in Livebook. Its widget
+displays a conversation from an already authorized Server PID using the
+shared chat reducer. Every collaborator in that notebook shares the Server's
+scope. [Kino package](https://github.com/akorda-software/exagent/tree/main/integrations/kino_exagent)
+
+ExAgentAsh builds tools for selected public Ash actions. It derives the input schema from
+arguments and accepted attributes. Supply the authenticated actor and tenant
+in `deps:` when starting a run or rebuilding a durable run's options.
+[Ash package](https://github.com/akorda-software/exagent/tree/main/integrations/exagent_ash)
+
+## Ingest durable jobs with Broadway
+
+Use Broadway to limit demand from a broker and Oban to run the agents that
+were durably admitted. Add `{:broadway, "~> 1.3"}` to the host and install
+the Repo, Oban queue and schemas.
+[Broadway](https://broadway.hexdocs.pm/Broadway.html) ·
+[Durable Jobs](continuation-jobs.md#durable-background-agents-and-tools-with-oban)
+
+This example sizes ingestion for 40 of the provider's 60 RPM. A job
+can make five logical requests, so the producer forwards up to eight messages
+per minute. Four processors each ask for one in-flight message. Start the
+Oban `:enrichment` queue with concurrency four and supervise the quota
+limiter before starting the workers and the pipeline.
+
+```elixir
+defmodule MyApp.EnrichmentQuota do
+  def child_spec(_opts) do
+    ExAgent.RateLimiter.child_spec(
+      name: __MODULE__,
+      limits: %{"openai" => [rpm: 60, tpm: 100_000, concurrency: 4]}
+    )
+  end
+
+  def requests_per_job, do: 5
+  def messages_per_minute, do: div(40, requests_per_job())
+end
+
+defmodule MyApp.EnrichmentWorker do
+  use ExAgent.Jobs.Durable, queue: :enrichment
+
+  @impl ExAgent.Jobs.Durable
+  def resolve(_namespace, %{"id" => "enrich", "version" => "1"} = definition) do
+    model = "openai:gpt-6-luna"
+    agent = ExAgent.new(model: model, rate_limiter: MyApp.EnrichmentQuota)
+
+    {:ok, agent,
+     %{
+       definition: definition,
+       policy: %{"id" => "enrichment-policy", "version" => "1"},
+       model_ref: %{"id" => model, "version" => "1"}
+     }, []}
+  end
+
+  def resolve(_, _), do: {:error, :not_found}
+end
+
+defmodule MyApp.Ingest do
+  use Broadway
+
+  alias Broadway.Message
+  alias ExAgent.Jobs.Durable
+  alias MyApp.{EnrichmentQuota, EnrichmentWorker}
+
+  @definition %{"id" => "enrich", "version" => "1"}
+
+  def start_link(producer) do
+    Broadway.start_link(__MODULE__,
+      name: __MODULE__,
+      producer: [
+        module: producer,
+        concurrency: 1,
+        rate_limiting: [allowed_messages: EnrichmentQuota.messages_per_minute(), interval: 60_000]
+      ],
+      processors: [default: [concurrency: 4, min_demand: 0, max_demand: 1]]
+    )
+  end
+
+  @impl Broadway
+  def handle_message(
+        _,
+        %Message{data: %{namespace: namespace, job_id: id, prompt: prompt}} = message,
+        _
+      ) do
+    jobs = Durable.new(EnrichmentWorker, namespace)
+
+    case Durable.start(jobs, id, @definition, prompt,
+           request_limit: EnrichmentQuota.requests_per_job()
+         ) do
+      {:ok, ^id} ->
+        message
+
+      {:error, reason} when reason in [:conflict, :expired, :invalid_record_key] ->
+        Message.failed(message, reason)
+
+      {:error, {:delivery_unconfirmed, ^id}} ->
+        Message.failed(message, :admission_unconfirmed)
+
+      {:error, _} ->
+        Message.failed(message, :admission_failed)
+    end
+  end
+
+  def handle_message(_, message, _), do: Message.failed(message, :invalid_envelope)
+end
+```
+
+Pass the broker's producer as `{module, options}`. Its transformer should
+produce a trusted envelope with an authorized namespace and a bounded prompt.
+Mint `Durable.new_id/1` once at the source and persist it with the envelope.
+On broker redelivery or a lost reply, submit the same ID, prompt, definition
+and limits. Acknowledge success after `Durable.start/5` confirms the
+transaction. Configure the connector to retry temporary failures with the
+same envelope and dead-letter conflicts, expired IDs and invalid input.
+
+Broadway's producer rate is local sizing. Retries, fallback attempts and
+other traffic still compete for the same provider quota. ExAgent's limiter
+enforces RPM, estimated TPM, concurrency and cooldown at each dispatch.
+Across replicas, use a shared quota adapter and size aggregate producer
+demand for the shared budget. If arrivals can outpace completions, bound
+the outstanding durable backlog at the source. Broadway demand limits
+messages in flight through the pipeline. See
+[shared provider quotas](../models-and-limits.md#share-a-provider-quota-across-replicas)
+and [durable quota refusals](continuation-jobs.md#handle-provider-quota-refusals).

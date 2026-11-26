@@ -3,7 +3,14 @@
 ```elixir
 unless Code.ensure_loaded?(ExAgent) do
   checkout = System.get_env("EXAGENT_PATH") || Path.expand("..", __DIR__)
-  Mix.install([{:exagent, path: checkout}], config: [req_llm: [load_dotenv: false]])
+  kino = Path.join([checkout, "integrations", "kino_exagent"])
+
+  deps =
+    if File.exists?(Path.join(kino, "mix.exs")),
+      do: [{:kino_exagent, path: kino}],
+      else: [{:exagent, path: checkout}]
+
+  Mix.install(deps, config: [req_llm: [load_dotenv: false]])
 end
 ```
 
@@ -49,6 +56,8 @@ PostgreSQL and an application-owned Repo are needed for the bundled durable data
 backend. With ETS we explicitly admit ephemeral storage. The codec stores the script
 position so resuming uses the second model response.
 
+From the checkout, the paused result is rendered by the optional Kino package.
+
 ```elixir
 store = Store.scoped(:ets, "notebook")
 id = "note-#{System.unique_integer([:positive, :monotonic])}"
@@ -69,10 +78,13 @@ config = %{
   lease_ms: 30_000
 }
 
-{:ok, %{status: :paused}} = ExAgent.run(agent, "Publish the note", continuation: config)
+{:ok, %{status: :paused} = paused} =
+  ExAgent.run(agent, "Publish the note", continuation: config)
+
 {:ok, [request]} = Continuation.pending(store, id)
 %{"title" => "Draft"} = request.args
 [] = Agent.get(notes, & &1)
+if Code.ensure_loaded?(KinoExAgent), do: paused, else: %{status: paused.status}
 ```
 
 ## Edit and approve
@@ -110,8 +122,9 @@ deliver = fn ->
   end
 end
 
-{:ok, %{status: :succeeded, output: "Published"}} = deliver.()
+{:ok, %{status: :succeeded, output: "Published"} = result} = deliver.()
 :already_completed = deliver.()
 [^edited_title] = titles = Agent.get(notes, & &1)
+if Code.ensure_loaded?(KinoExAgent), do: apply(Kino, :render, [result])
 %{effects: length(titles), published: titles}
 ```

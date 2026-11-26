@@ -1750,6 +1750,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Adoption guides
 
+- The checkout includes candidate path packages for Livebook and Ash.
+  `kino_exagent` renders results, model responses and events and mounts a
+  chat over `ExAgent.Chat`. `exagent_ash` derives tool schemas from selected
+  actions and authorizes them with the host actor and tenant. The Broadway
+  recipe sizes producer demand against provider quotas and uses durable Job
+  admission for broker acknowledgements.
+  [Integrations guide](guides/recipes/framework-integrations.md#livebook-and-ash)
+
 - The MCP guide shows cache hints on a `tools/list` result page. The memory
   guide explains that resume rereads notes and shows how to version a fixed
   operator note with the agent definition.

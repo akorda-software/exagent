@@ -32,6 +32,7 @@ vuelve verde un diagnóstico estricto rojo: se registran por separado.
 ```bash
 ./bin/check                       # serie, referencia antes de una release
 ./bin/check --partitions 9        # suite offline en 9 copias aisladas
+./bin/check --integrations       # prueba los paquetes candidatos del checkout
 ./bin/check --package-consumers   # añade cuatro consumidores limpios del TAR
 ./bin/check && git commit && git push
 ```
@@ -45,7 +46,8 @@ Prepara las dependencias del núcleo y del dashboard con `mix deps.get` en la
 raíz y en `dashboard/`.
 
 Fases, en orden: `whitespace`, `staged-whitespace`, `format` (sin escribir),
-`dashboard`, `harness` (compilación estricta, C0, snippets, R3, evals y load smoke), `suite`
+`dashboard`, integraciones si se solicitan, `harness` (compilación estricta, C0,
+snippets, R3, evals y load smoke), `suite`
 (seed 37556), `docs` (ExDoc estricto), `docs-links`, `package` (`hex.build`),
 `package-match` (sólo con particiones), `package-isolation` y, si se pide,
 `package-consumers`. Un fallo detiene la rutina.
@@ -55,6 +57,11 @@ Fases, en orden: `whitespace`, `staged-whitespace`, `format` (sin escribir),
   dependencias del paquete hermano. Deja su recibo en
   `.exagent-local/checks/dashboard-*`. La etapa de tests exige `test.done`
   tras volver de Mix. Una salida cero prematura falla con código 70.
+- **`--integrations`.** Prepara las dependencias con `MIX_ENV=test mix deps.get`
+  dentro de `integrations/kino_exagent` y `integrations/exagent_ash`. Usa el
+  [tooling aislado](environment.md) de este host. Cada proyecto comprueba
+  formato y tests offline con sus propios `deps/` y `_build/`. El runner
+  conserva recibos separados y los paquetes se distribuyen desde el checkout.
 - **Particiones:** cada copia tiene proyecto, deps, build y temporales propios
   con las mismas fuentes, incluidos los cambios sin commit. `package-reference`
   construye un TAR desde la primera copia. Si los bytes difieren,

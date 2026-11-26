@@ -779,6 +779,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 | Unidad | Estado |
 |---|---|
+| Ola 26 · Integraciones Ash, Broadway y Livebook (propuesta 11) | Implementado en el checkout. `exagent_ash` adapta acciones públicas con actor y tenant del host. `kino_exagent` renderiza resultados y usa el reductor de chat. Broadway liga la demanda al presupuesto y confirma la admisión durable antes del ACK. Pruebas con Ash 3.38.1 y ETS, Kino 0.19.1 con Server y TestModel, y Broadway 1.3.1 con Oban y PostgreSQL 17.4 privado. Paquetes candidatos, pendientes de adopción. [Guía](../guides/recipes/framework-integrations.md#livebook-and-ash) |
 | Ola 25 · Casos de regresión desde producción (punto 10) | Implementado. `Eval.Case.from_run/2` proyecta el terminal confirmado con redactor explícito. `ExAgent.Case` usa TestModel y aserciones cualificadas. Las pruebas cubren run y stream, una muestra de Eval Online y un registro C7. La sonda de guía reproduce el fallo de aplicación y su corrección con el mismo cassette v4. [Guía](../guides/testing.md#turn-a-production-failure-into-a-ci-case) |
 | Ola 25 · OpenTelemetry GenAI v0.1.0 (propuesta 6) | Implementado. Pruebas de spans y métricas en memoria y OTLP por Collector 0.162.0 local cubren workflows, compactación, Fallback, recuento por despacho y privacidad. Memory y Plan tienen pruebas de spans. Los totales de tokens sin evidencia se omiten. [Migración](../guides/migration.md#move-dashboards-to-genai-v0-1-0) |
 | Ola 24 · Reanudación ligada a la aprobación (punto 1) | Implementado. La transacción encola la referencia v1 de la decisión. Server y el CAS del claim comprueban su identidad. ETS y PostgreSQL 17.4 privado inline y segmentado reproducen A después de aprobar B. Gen-live prueba el descarte de A y de jobs sin referencia con y sin autenticación. [Migración](../guides/migration.md#bind-queued-chat-resumes-to-their-approval) |
@@ -1752,7 +1753,7 @@ Ordenado por valor estimado; ninguno necesita romper contratos.
 - Guardrails con tripwire en entrada, salida y tools; depende de K4.
 - Catálogo declarativo de subagentes y dirigir el trabajo en curso
   (I:harnesses 6–7).
-- Livebook/Kino: `Kino.Render`, chat y smart cell.
+- Livebook/Kino: smart cell.
 - Baterías: tool de plan/todo y workspace virtual con backends enchufables
   (I:harnesses 3, 9).
 - Caché de prompt portable, evaluación online muestreada, simulación
