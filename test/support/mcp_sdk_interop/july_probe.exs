@@ -2,13 +2,24 @@ defmodule ExAgent.MCP.JulySDKProbe do
   use ExUnit.Case
 
   alias ExAgent.MCP.{Client, Server}
-  alias ExAgent.Test.{MCPHTTPServer, MCPServerEndpoint}
+  alias ExAgent.Test.{MCPHTTPServer, MCPServerEndpoint, MCPSpans}
   alias ExAgent.Tool
 
   @version "2026-07-28"
   @authorization {"authorization", "Bearer local-fixture"}
+  @trace "4bf92f3577b34da6a3ce929d0e0e4736"
+  @span "00f067aa0ba902b7"
+  @state "vendor=official-peer"
+  @principal %{"id" => "local-reader", "version" => "1"}
+
+  setup do
+    MCPSpans.start!()
+    :ok
+  end
 
   test "official TypeScript client discovers and uses a round-robin ExAgent endpoint" do
+    owner = self()
+
     routed =
       Tool.new(
         name: "routed",
@@ -22,6 +33,8 @@ defmodule ExAgent.MCP.JulySDKProbe do
           }
         },
         call: fn ctx, %{"nested" => %{"label" => label}} ->
+          span = :otel_span.hex_span_ctx(:otel_tracer.current_span_ctx())
+          send(owner, {:sdk_tool, span, :otel_baggage.get_all()})
           %{"actor" => ctx.deps, "label" => label}
         end
       )
@@ -38,7 +51,11 @@ defmodule ExAgent.MCP.JulySDKProbe do
             id: id
           )
 
-        MCPServerEndpoint.handler(server, protocol_version: @version, authorize: &authenticate/1)
+        MCPServerEndpoint.handler(server,
+          protocol_version: @version,
+          authorize: &authenticate/1,
+          trace: fn actor -> actor == "local-reader" end
+        )
       end
 
     counter = :atomics.new(1, [])
@@ -71,43 +88,68 @@ defmodule ExAgent.MCP.JulySDKProbe do
 
     call = Enum.find(journal, &(&1.json["method"] == "tools/call"))
     assert call.headers["mcp-param-label"] == "=?base64?#{Base.encode64(" café\n")}?="
+    assert call.json["params"]["_meta"]["traceparent"] == "00-#{@trace}-#{@span}-01"
+    assert_receive {:sdk_tool, %{otel_trace_id: @trace}, %{}}
+    accepted = MCPSpans.await(:server, "tools/call routed")
+    assert accepted.parent == String.to_integer(@span, 16)
+    assert accepted.tracestate == @state
   end
 
   for mode <- ["json", "sse"] do
     test "ExAgent client uses the official TypeScript server over #{mode}" do
       {peer, url} = server(unquote(mode))
 
-      start_supervised!({Finch, name: __MODULE__.Pool, pools: %{default: [protocols: [:http1]]}})
+      credentials = start_supervised!({Agent, fn -> @authorization end})
 
       config = [
         transport: :streamable_http,
-        finch: __MODULE__.Pool,
         url: url,
-        protocol_version: @version
+        protocol_version: @version,
+        trace: true
       ]
 
-      assert {:error, :unauthorized} = Client.start_link(config)
-      assert {:ok, client} = Client.start_link([headers: [@authorization]] ++ config)
+      assert {:error, :unauthorized} =
+               Client.start_link([headers_provider: fn _ -> {:ok, @principal, []} end] ++ config)
+
+      callback = fn _ -> {:ok, @principal, [Agent.get(credentials, & &1)]} end
+      assert {:ok, client} = Client.start_link([headers_provider: callback] ++ config)
       assert {:ok, [tool]} = Client.tools(client)
       assert tool.name == "routed"
       args = %{"nested" => %{"label" => "=?base64?literal?="}, "enabled" => false, "number" => -7}
 
-      assert {:ok, text} = tool.call.(args)
-      assert Jason.decode!(text) == ["=?base64?literal?=", false, -7]
+      MCPSpans.with_parent(
+        fn _ ->
+          assert {:ok, text} = tool.call.(args)
 
-      assert {:ok, text} =
-               Client.call_tool(client, "routed", %{
-                 nested: %{label: " café\n"},
-                 enabled: true,
-                 number: 42
-               })
+          assert Jason.decode!(text) ==
+                   ["=?base64?literal?=", false, -7, client_span_id(), false]
 
-      assert Jason.decode!(text) == [" café\n", true, 42]
+          Agent.update(credentials, fn _ -> {"authorization", "Bearer local-rotated"} end)
+
+          assert {:ok, text} =
+                   Client.call_tool(client, "routed", %{
+                     nested: %{label: " café\n"},
+                     enabled: true,
+                     number: 42
+                   })
+
+          assert Jason.decode!(text) == [" café\n", true, 42, client_span_id(), true]
+        end,
+        [{"traceparent", "00-#{@trace}-#{@span}-01"}, {"tracestate", @state}]
+      )
+
       assert :ok = Client.close(client)
 
       Port.command(peer, "stop\n")
       assert_receive {^peer, {:exit_status, 0}}, 5_000
     end
+  end
+
+  defp client_span_id do
+    MCPSpans.await(:client, "tools/call routed").id
+    |> Integer.to_string(16)
+    |> String.downcase()
+    |> String.pad_leading(16, "0")
   end
 
   defp authenticate(conn) do

@@ -6,8 +6,11 @@ The loopback probe uses the official TypeScript SDK 2.4.0 with Node.js.
 Its client discovers and uses a round-robin pair of ExAgent replicas. It
 reads paginated tools, calls a routed tool and reads a resource and a prompt
 with authentication on every POST. ExAgent calls the official server with
-its JSON and SSE response modes. The SDK checks nested parameter headers and
-their encoding. [TypeScript SDK release](https://github.com/modelcontextprotocol/typescript-sdk/releases/tag/v2.4.0)
+its JSON and SSE response modes and rotates the credentials on the same client.
+The SDK checks nested parameter headers and their encoding. Both peers verify
+W3C Trace Context in `params._meta` with the JavaScript W3C propagator and the
+SDK's metadata API. The harness wires the propagator explicitly for this release.
+[TypeScript SDK release](https://github.com/modelcontextprotocol/typescript-sdk/releases/tag/v2.4.0)
 
 From the repository root with the project tooling set up, install the SDK
 in a disposable directory. Only package preparation uses a registry.
@@ -17,7 +20,8 @@ sdk_dir=$(mktemp -d)
 npm install --prefix "$sdk_dir" --cache "$sdk_dir/npm-cache" \
   --no-save --ignore-scripts --no-audit --no-fund \
   @modelcontextprotocol/client@2.4.0 @modelcontextprotocol/server@2.4.0 \
-  @modelcontextprotocol/node@2.1.2 zod@4.6.7
+  @modelcontextprotocol/node@2.1.2 zod@4.6.7 \
+  @opentelemetry/api@1.9.0 @opentelemetry/core@2.2.0
 cp test/support/mcp_sdk_interop/july_peer.mjs "$sdk_dir/"
 EXAGENT_OFFLINE=1 MIX_ENV=test MCP_TS_NODE="$(command -v node)" \
   MCP_TS_PEER="$sdk_dir/july_peer.mjs" \

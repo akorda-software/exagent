@@ -1,7 +1,8 @@
 defmodule ExAgent.MCP.StreamableHTTP do
   @moduledoc false
-  alias ExAgent.MCP.{Modern, Protocol, Routing}
-  alias __MODULE__.{Message, SSE}
+  alias ExAgent.Continuation.Record
+  alias ExAgent.MCP.{Modern, Protocol, Routing, Trace}
+  alias __MODULE__.{Direct, Message, SSE}
   import ExAgent.CallTimeout, only: [is_finite_timeout: 1]
 
   @limits [
@@ -18,15 +19,18 @@ defmodule ExAgent.MCP.StreamableHTTP do
     control_timeout: 1_000
   ]
   @reserved ~w(accept content-type content-length host connection transfer-encoding mcp-session-id mcp-protocol-version last-event-id)
+  @provider_reserved ~w(expect te trailer upgrade proxy-authorization traceparent tracestate baggage)
 
   @doc false
-  def option_keys, do: [:url, :finch, :headers, :protocol_version | Keyword.keys(@limits)]
+  def option_keys,
+    do: [:url, :finch, :headers, :headers_provider, :protocol_version | Keyword.keys(@limits)]
 
   # Returns the first invalid key; Client.start_link/1 raises ArgumentError with it.
   @doc false
   def config(opts) do
     url = opts[:url]
     headers = Keyword.get(opts, :headers, [])
+    provider = opts[:headers_provider]
     version = Keyword.get(opts, :protocol_version, Protocol.http_protocol_version())
     config = Map.new(@limits, fn {key, default} -> {key, Keyword.get(opts, key, default)} end)
 
@@ -39,7 +43,16 @@ defmodule ExAgent.MCP.StreamableHTTP do
       not url?(url) ->
         invalid(:url)
 
-      not (is_atom(opts[:finch]) and not is_nil(opts[:finch])) ->
+      Keyword.has_key?(opts, :headers_provider) and not is_function(provider, 1) ->
+        invalid(:headers_provider)
+
+      provider && Keyword.has_key?(opts, :finch) ->
+        invalid(:finch)
+
+      provider && Keyword.has_key?(opts, :headers) ->
+        invalid(:headers)
+
+      is_nil(provider) and not (is_atom(opts[:finch]) and not is_nil(opts[:finch])) ->
         invalid(:finch)
 
       version not in Protocol.http_protocol_versions() ->
@@ -63,6 +76,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
            url: url,
            finch: opts[:finch],
            headers: headers,
+           headers_provider: provider,
            protocol_version: version
          })}
     end
@@ -85,18 +99,77 @@ defmodule ExAgent.MCP.StreamableHTTP do
   defp url?(_), do: false
 
   defp header?({name, value}, version) when is_binary(name) and is_binary(value) do
-    key = String.downcase(name)
-
     Regex.match?(~r/\A[!#$%&'*+.^_`|~0-9A-Za-z-]+\z/, name) and
-      key not in @reserved and (version != Modern.version() or not Routing.reserved?(key)) and
+      allowed_header?(String.downcase(name), version) and
       visible?(value)
   end
 
   defp header?(_, _), do: false
+
+  defp allowed_header?(key, version),
+    do: key not in @reserved and (version != Modern.version() or not Routing.reserved?(key))
+
   defp visible?(value), do: Enum.all?(:binary.bin_to_list(value), &(&1 in 32..126))
 
   defp headers_size(headers),
     do: Enum.reduce(headers, 0, fn {k, v}, n -> n + byte_size(k) + byte_size(v) end)
+
+  def request_config(%{headers_provider: nil} = config, _binding), do: config
+
+  def request_config(config, binding) do
+    principal = if is_map(binding), do: binding["principal"]
+    Map.merge(config, %{principal: principal, dispatch_gate: Direct.new_gate()})
+  end
+
+  def abandon(config_gate), do: Direct.abandon(config_gate)
+
+  defp host_headers(%{headers_provider: nil, headers: headers}, _), do: {:ok, headers}
+
+  defp host_headers(config, deadline) do
+    case config.headers_provider.(%{deadline: deadline, principal: config.principal}) do
+      {:ok, principal, headers} ->
+        cond do
+          not Record.reference?(principal) ->
+            {:error, {:mcp_headers, :invalid}}
+
+          config.principal && principal !== config.principal ->
+            {:error, {:mcp_headers, :principal_mismatch}}
+
+          true ->
+            provider_headers(headers, config.max_header_bytes)
+        end
+
+      {:error, _} ->
+        {:error, {:mcp_headers, :unavailable}}
+
+      _ ->
+        {:error, {:mcp_headers, :invalid}}
+    end
+  rescue
+    _ -> {:error, {:mcp_headers, :unavailable}}
+  catch
+    _, _ -> {:error, {:mcp_headers, :unavailable}}
+  end
+
+  defp provider_headers(headers, remaining),
+    do: provider_headers(headers, remaining, MapSet.new(), [])
+
+  defp provider_headers([], _, _, acc), do: {:ok, Enum.reverse(acc)}
+
+  defp provider_headers([{name, value} = pair | rest], remaining, seen, acc)
+       when is_binary(name) and is_binary(value) and
+              byte_size(name) + byte_size(value) <= remaining do
+    with true <- header?(pair, Modern.version()),
+         key = String.downcase(name),
+         false <- key in @provider_reserved or MapSet.member?(seen, key) do
+      bytes = byte_size(name) + byte_size(value)
+      provider_headers(rest, remaining - bytes, MapSet.put(seen, key), [{key, value} | acc])
+    else
+      _ -> {:error, {:mcp_headers, :invalid}}
+    end
+  end
+
+  defp provider_headers(_, _, _, _), do: {:error, {:mcp_headers, :invalid}}
 
   # A separately monitored guardian survives an untrappable owner :kill. Both
   # owner and worker death release it; the total deadline also kills stalled IO.
@@ -179,11 +252,13 @@ defmodule ExAgent.MCP.StreamableHTTP do
   @doc false
   def request(config, method, params, id, session, deadline, routing \\ %{}) do
     with {:ok, params} <- prepare_params(config, params) do
-      body = %{"jsonrpc" => "2.0", "id" => id, "method" => method, "params" => params}
       phase = if method == "initialize", do: :initialize, else: :request
-      result = exchange(config, :post, body, id, session, deadline, phase, routing)
 
-      if modern?(config), do: complete_modern(result), else: result
+      Trace.client(config[:trace], method, params, id, config.protocol_version, fn params ->
+        body = %{"jsonrpc" => "2.0", "id" => id, "method" => method, "params" => params}
+        result = exchange(config, :post, body, id, session, deadline, phase, routing)
+        if modern?(config), do: complete_modern(result), else: result
+      end)
     end
   end
 
@@ -212,8 +287,8 @@ defmodule ExAgent.MCP.StreamableHTTP do
   defp complete_modern(reply), do: reply
 
   @doc false
-  def notification(config, method, params, session, deadline),
-    do:
+  def notification(config, method, params, session, deadline) do
+    Trace.client(config[:trace], method, params, nil, config.protocol_version, fn params ->
       exchange(
         config,
         :post,
@@ -223,16 +298,24 @@ defmodule ExAgent.MCP.StreamableHTTP do
         deadline,
         :control
       )
+    end)
+  end
 
   @doc false
   def delete(config, session, deadline),
     do: exchange(config, :delete, nil, nil, session, deadline, :delete)
 
   defp exchange(config, method, value, id, session, deadline, phase, routing \\ %{}) do
+    # Finch can include the response accumulator in telemetry. Only the encoded
+    # MCP metadata goes on the request, never the host's tracing configuration.
+    config = Map.delete(config, :trace)
+
     with {:ok, body} <- encode(value),
          true <- byte_size(body) <= config.max_request_bytes,
          true <- phase != :control or byte_size(body) <= config.max_control_bytes,
-         {:ok, headers} <- request_headers(config, value, phase, session, routing),
+         true <- now() < deadline,
+         {:ok, host_headers} <- host_headers(config, deadline),
+         {:ok, headers} <- request_headers(config, value, phase, session, routing, host_headers),
          true <- now() < deadline do
       acc = %{
         config: config,
@@ -253,16 +336,9 @@ defmodule ExAgent.MCP.StreamableHTTP do
         sse: SSE.new(config.max_line_bytes, config.max_event_bytes)
       }
 
-      req = build_request(method, config.url, headers, body, phase)
-      remaining = max(deadline - now(), 1)
-
-      case Finch.stream_while(req, config.finch, acc, &receive_part/2,
-             receive_timeout: remaining,
-             pool_timeout: remaining,
-             request_timeout: remaining
-           ) do
+      case stream(method, config, headers, body, acc) do
         {:ok, acc} -> response_result(acc, complete(acc))
-        {:error, _, acc} -> response_result(acc, {:error, :http_transport_error})
+        {:error, acc} -> response_result(acc, {:error, :http_transport_error})
       end
     else
       false -> if(now() >= deadline, do: {:error, :timeout}, else: {:error, :request_byte_limit})
@@ -274,19 +350,41 @@ defmodule ExAgent.MCP.StreamableHTTP do
     _, _ -> {:error, {:result_unconfirmed, :http_transport_error}}
   end
 
-  defp request_headers(config, value, phase, session, routing) do
+  defp stream(method, %{headers_provider: nil} = config, headers, body, acc) do
+    req = build_request(method, config.url, headers, body, acc.phase)
+    remaining = max(acc.deadline - now(), 1)
+
+    case Finch.stream_while(req, config.finch, acc, &receive_part/2,
+           receive_timeout: remaining,
+           pool_timeout: remaining,
+           request_timeout: remaining
+         ) do
+      {:ok, acc} -> {:ok, acc}
+      {:error, _, acc} -> {:error, acc}
+    end
+  end
+
+  defp stream(method, config, headers, body, acc),
+    do: Direct.stream(method, config, headers, body, acc, &receive_part/2)
+
+  defp request_headers(config, value, phase, session, routing, host_headers) do
     headers =
       [{"accept", "application/json, text/event-stream"}, {"content-type", "application/json"}] ++
-        config.headers
+        host_headers
 
+    with {:ok, headers} <- protocol_headers(config, value, phase, session, routing, headers) do
+      if (modern?(config) or not is_nil(config.headers_provider)) and
+           headers_size(headers) > config.max_header_bytes,
+         do: {:error, :header_byte_limit},
+         else: {:ok, headers}
+    end
+  end
+
+  defp protocol_headers(config, value, phase, session, routing, headers) do
     if modern?(config) do
       with {:ok, mirrored} <-
              Routing.outgoing(value["method"], value["params"], config.protocol_version, routing) do
-        headers = mirrored ++ headers
-
-        if headers_size(headers) <= config.max_header_bytes,
-          do: {:ok, headers},
-          else: {:error, :header_byte_limit}
+        {:ok, mirrored ++ headers}
       end
     else
       headers =

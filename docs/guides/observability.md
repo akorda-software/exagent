@@ -400,6 +400,10 @@ an explicit `trace_context:` is supplied. Handles contain bounded span context
 and instrumentation settings, not arbitrary baggage. They are live runtime values,
 not snapshot data. Attachment restores the previous trace and owned Logger keys.
 
+MCP can pass W3C Trace Context to a peer and join the client and server spans
+across the transport. The MCP endpoint can accept remote parents for selected
+authenticated actors. [MCP tracing setup](mcp.md#trace-mcp-requests)
+
 ### Durable attempts
 
 A confirmed pause closes the attempt span with `exagent.status=paused` and no

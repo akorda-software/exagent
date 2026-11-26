@@ -3,9 +3,10 @@ defmodule ExAgent.MCP.Client do
   A client for [Model Context Protocol](https://modelcontextprotocol.io) servers
   over **stdio** or opt-in **Streamable HTTP**, exposing tools as `ExAgent.Tool`s.
 
-  For HTTP use `transport: :streamable_http, url: url, finch: MyFinch` and an
-  application-owned HTTP1-only pool. Allow at least two connections if the peer
-  sends requests during legacy SSE. HTTP defaults to MCP 2025-06-18. Set
+  For HTTP use `transport: :streamable_http, url: url` with either
+  `:headers_provider` or an application-owned HTTP1-only `:finch` pool. Allow
+  at least two pooled connections if the peer sends requests during legacy SSE.
+  HTTP defaults to MCP 2025-06-18. Set
   `protocol_version: "2026-07-28"` for stateless requests. HTTP never follows
   redirects or resumes a stream. Configure transport limits on `start_link/1`.
   After a session404, `reconnect/1` explicitly starts a new handshake. No tool
@@ -69,7 +70,7 @@ defmodule ExAgent.MCP.Client do
   use GenServer
 
   alias ExAgent.{ServerCall, Tool}
-  alias ExAgent.MCP.{Binding, Modern, Protocol, Routing}
+  alias ExAgent.MCP.{Binding, Modern, Protocol, Routing, Trace}
   alias ExAgent.MCP.StreamableHTTP, as: HTTP
   alias ExAgent.MCP.StreamableHTTP.Message, as: HTTPMessage
   import ExAgent.CallTimeout, only: [is_finite_timeout: 1]
@@ -104,6 +105,7 @@ defmodule ExAgent.MCP.Client do
             execution_binding: :unbound,
             image_tools: MapSet.new(),
             result_validators: %{},
+            trace?: false,
             # Negotiated MCP revision once initialize or discovery succeeds.
             protocol_version: nil,
             closing: false
@@ -145,14 +147,28 @@ defmodule ExAgent.MCP.Client do
       process is spawned; `send_fun.(ref, iodata)` must deliver bytes to the
       server and responses must arrive as `{ref, {:data, binary}}` messages.
       Alternatively `:streamable_http` selects the HTTP adapter and requires
-      `:url` and `:finch`. `:headers` defaults to `[]` and is sent on each
-      request. HTTP accepts `:protocol_version` as described below.
+      `:url` and either `:headers_provider` or `:finch`. With Finch, `:headers`
+      defaults to `[]` and is sent on each request. Finch telemetry contains
+      these headers. HTTP accepts `:protocol_version` as described below.
       Positive integer limits include `:max_request_bytes`
       and `:max_response_bytes` (1 MiB each), `:max_header_bytes` (16 KiB),
       `:max_session_bytes` (256), `:max_line_bytes` (64 KiB), `:max_event_bytes`
       (256 KiB), `:max_tools` (256), `:max_controls` (16), `:max_control_bytes`
-      (64 KiB) and `:max_control_workers` (4). Byte limits apply after Finch
-      delivers chunks. Keep raw headers out of application Finch telemetry.
+      (64 KiB) and `:max_control_workers` (4). Byte limits apply to decoded
+      HTTP data delivered to the client.
+    * `:headers_provider` — host function `fn %{deadline: ms, principal: expected} -> result end`.
+      It runs in the request worker for each HTTP exchange, including handshake,
+      control POSTs and DELETE. Return `{:ok, principal, [{name, value}]}` or
+      `{:error, reason}`. The deadline is absolute monotonic milliseconds.
+      The returned principal is a non-secret id/version reference, equal to
+      `expected` when a continuation binding is present. Otherwise `expected`
+      is `nil`. Use a source scoped to the client's principal. The credential
+      path opens one HTTP/1.1 connection per exchange with Mint's default TLS
+      verification for HTTPS. Omit `:finch` and `:headers` in this mode.
+    * `:trace` — opt in to OpenTelemetry client spans and W3C Trace Context in
+      `params._meta` for the configured peer (default `false`). This captures
+      the caller's span before dispatch and carries `traceparent` and optional
+      `tracestate` without baggage. The host owns the optional OTel SDK.
     * `:continuation_binding` — `%{endpoint: reference, principal: reference}`
       for persisted tool identity; each reference is a non-secret
       `%{"id" => stable_id, "version" => version}` supplied by the trusted host.
@@ -161,8 +177,9 @@ defmodule ExAgent.MCP.Client do
       command/args/environment's semantics without persisting those values.
       Transport and protocol are bound by the client. References do not
       authenticate the peer or prove the principal of supplied credentials;
-      the host must maintain that association. Credential rotation for the
-      same principal uses a newly constructed client with unchanged references.
+      the host must maintain that association. A header provider can rotate
+      credentials for the same principal on the existing client. A different
+      principal requires a different binding and approval for persisted work.
       Headers, credentials, Finch names, PIDs and session IDs are never in this
       binding. Missing binding leaves ordinary IO usable but durable execution
       fails before model/tool IO; invalid explicit binding rejects startup.
@@ -207,7 +224,9 @@ defmodule ExAgent.MCP.Client do
     values!(opts)
     name = Keyword.get(opts, :name)
 
-    with {:ok, client} <- GenServer.start_link(__MODULE__, opts, name: name) do
+    trace = if opts[:trace], do: Trace.capture()
+
+    with {:ok, client} <- GenServer.start_link(__MODULE__, {opts, trace}, name: name) do
       if opts[:transport] == :streamable_http, do: initialize_http(client), else: {:ok, client}
     end
   end
@@ -233,7 +252,7 @@ defmodule ExAgent.MCP.Client do
     end
   end
 
-  @common_options ~w(name transport timeout max_pending max_frame_bytes continuation_binding image_tools)a
+  @common_options ~w(name transport timeout max_pending max_frame_bytes continuation_binding image_tools trace)a
   @stdio_options ~w(command args env environment_policy cd)a
 
   # Each transport accepts its own options; one of the other transport is
@@ -245,7 +264,8 @@ defmodule ExAgent.MCP.Client do
     case Keyword.get(opts, :transport) do
       :streamable_http ->
         allowed = @common_options ++ HTTP.option_keys()
-        ExAgent.Options.validate!(opts, "MCP.Client (streamable_http)", allowed, [:url, :finch])
+        required = if Keyword.has_key?(opts, :headers_provider), do: [:url], else: [:url, :finch]
+        ExAgent.Options.validate!(opts, "MCP.Client (streamable_http)", allowed, required)
 
       nil ->
         allowed = @common_options ++ @stdio_options
@@ -267,6 +287,13 @@ defmodule ExAgent.MCP.Client do
   # checks for a process started without start_link/1.
   defp values!(opts) do
     names = Keyword.get(opts, :image_tools, [])
+
+    ExAgent.Options.check!(
+      is_boolean(Keyword.get(opts, :trace, false)),
+      "MCP.Client",
+      :trace,
+      "a boolean"
+    )
 
     ExAgent.Options.check!(
       is_list(names) and not List.improper?(names) and
@@ -325,12 +352,16 @@ defmodule ExAgent.MCP.Client do
   defp expectation(:url),
     do: "an http(s) URL of at most 8192 bytes without userinfo or fragment"
 
-  defp expectation(:finch), do: "the name of an application-owned Finch pool"
+  defp expectation(:finch),
+    do: "the name of an application-owned Finch pool, without :headers_provider"
 
   defp expectation(:protocol_version), do: ~s("2025-06-18" or "2026-07-28")
 
   defp expectation(:headers),
-    do: "a list of {name, value} binaries without reserved headers, within :max_header_bytes"
+    do:
+      "a list of {name, value} binaries that fits :max_header_bytes, without reserved headers or :headers_provider"
+
+  defp expectation(:headers_provider), do: "a function of arity 1"
 
   defp expectation(:binding),
     do:
@@ -347,7 +378,8 @@ defmodule ExAgent.MCP.Client do
   """
   @spec reconnect(GenServer.server()) :: :ok | {:error, term()}
   def reconnect(client),
-    do: ServerCall.call(client, :http_initialize, :infinity, :result_unconfirmed)
+    do:
+      ServerCall.call(client, {:http_initialize, Trace.capture()}, :infinity, :result_unconfirmed)
 
   @doc """
   List the server's tools as `ExAgent.Tool`s. Each tool's `call` forwards a
@@ -402,7 +434,7 @@ defmodule ExAgent.MCP.Client do
   @max_tool_pages 32
 
   defp tool_pages(client, cursor, acc, names, cursors) do
-    case ServerCall.read(client, {:tools, cursor}, :infinity) do
+    case ServerCall.read(client, {:tools, cursor, Trace.capture()}, :infinity) do
       {:ok, specs, next, limit, discovery} ->
         with {:ok, tools} <- map_tools(specs, discovery) do
           page_names = Enum.map(tools, &elem(&1, 0))
@@ -454,6 +486,12 @@ defmodule ExAgent.MCP.Client do
   `{:unknown, :result_unconfirmed}` without a cause). Reconcile the effect
   before another call. A caller linked to a failed client can receive its exit signal.
 
+  With a header provider, failure before upload returns
+  `{:error, {:mcp_headers, :unavailable | :invalid | :principal_mismatch}}` or
+  `{:error, :http_pre_dispatch_timeout}`. These receipts confirm that the tool
+  POST did not start. A callback failure while answering an SSE control request
+  can leave the original tool result unconfirmed.
+
   The request's own HTTP 404 returns `{:error, :session_expired}`. A pending tool
   interrupted by another request's 404 returns
   `{:error, {:result_unconfirmed, :session_invalidated}}`.
@@ -501,7 +539,7 @@ defmodule ExAgent.MCP.Client do
 
   defp request_tool(client, request) do
     client
-    |> ServerCall.call(request, :infinity, :result_unconfirmed)
+    |> ServerCall.call({request, Trace.capture()}, :infinity, :result_unconfirmed)
     |> Protocol.validate_tool_result()
   end
 
@@ -520,13 +558,15 @@ defmodule ExAgent.MCP.Client do
   # ---------------------------------------------------------------------------
 
   @impl true
-  def init(opts) do
+  def init(opts) when is_list(opts), do: init({opts, nil})
+
+  def init({opts, trace}) do
     with {:ok, binding} <- ExAgent.MCP.Binding.from_options(opts),
          {:ok, timeout} <- request_timeout(opts),
          {:ok, max_pending} <- positive_option(opts, :max_pending, @default_max_pending),
          {:ok, max_frame_bytes} <-
            positive_option(opts, :max_frame_bytes, @default_max_frame_bytes) do
-      init_transport(opts, timeout, max_pending, max_frame_bytes, binding)
+      init_transport(opts, timeout, max_pending, max_frame_bytes, binding, trace)
     else
       {:error, reason} -> {:stop, reason}
     end
@@ -546,7 +586,7 @@ defmodule ExAgent.MCP.Client do
     end
   end
 
-  defp init_transport(opts, timeout, max_pending, max_frame_bytes, binding) do
+  defp init_transport(opts, timeout, max_pending, max_frame_bytes, binding, trace) do
     if opts[:transport] == :streamable_http do
       case HTTP.config(opts) do
         {:ok, config} ->
@@ -555,6 +595,7 @@ defmodule ExAgent.MCP.Client do
              http: config,
              image_tools: MapSet.new(Keyword.get(opts, :image_tools, [])),
              execution_binding: binding,
+             trace?: Keyword.get(opts, :trace, false),
              parent: parent_pid(),
              timeout: timeout,
              max_pending: max_pending,
@@ -565,16 +606,17 @@ defmodule ExAgent.MCP.Client do
           {:stop, reason}
       end
     else
-      init_stdio(opts, timeout, max_pending, max_frame_bytes, binding)
+      init_stdio(opts, timeout, max_pending, max_frame_bytes, binding, trace)
     end
   end
 
-  defp init_stdio(opts, timeout, max_pending, max_frame_bytes, binding) do
+  defp init_stdio(opts, timeout, max_pending, max_frame_bytes, binding, trace) do
     with {:ok, ref, send_fun} <- stdio_transport(opts) do
       state = %__MODULE__{
         transport_ref: ref,
         image_tools: MapSet.new(Keyword.get(opts, :image_tools, [])),
         execution_binding: binding,
+        trace?: Keyword.get(opts, :trace, false),
         parent: parent_pid(),
         send_fun: send_fun,
         timeout: timeout,
@@ -582,7 +624,7 @@ defmodule ExAgent.MCP.Client do
         max_frame_bytes: max_frame_bytes
       }
 
-      initialize_stdio(state)
+      initialize_stdio(state, trace)
     else
       {:error, reason} -> {:stop, reason}
     end
@@ -604,12 +646,12 @@ defmodule ExAgent.MCP.Client do
     end
   end
 
-  defp initialize_stdio(state) do
+  defp initialize_stdio(state, trace) do
     # Consume initialize synchronously. A known response followed by a broken
     # frame still completes initialize, then leaves Client alive but not ready,
     # just as when those bytes arrive as separate chunks.
     with {:ok, result, state, frame_error} <-
-           request_sync(state, "initialize", handshake_params(state)),
+           request_sync(state, "initialize", handshake_params(state), trace),
          {:ok, version} <- stdio_initialize(state, result),
          :ok <- send_data(state, Protocol.encode_notification("notifications/initialized", %{})) do
       state = %{state | ready: true, protocol_version: version}
@@ -759,21 +801,25 @@ defmodule ExAgent.MCP.Client do
   defp port_string(_), do: :invalid
 
   @impl true
-  def handle_call(:http_initialize, from, %{http: http, ready: false, closing: false} = state)
+  def handle_call(
+        {:http_initialize, trace},
+        from,
+        %{http: http, ready: false, closing: false} = state
+      )
       when not is_nil(http) do
     if map_size(state.pending) == 0,
-      do: {:noreply, http_request(state, :initialize, %{}, from)},
+      do: {:noreply, http_request(state, :initialize, %{}, from, trace)},
       else: {:reply, {:error, :busy}, state}
   end
 
-  def handle_call(:http_initialize, _from, state),
+  def handle_call({:http_initialize, _}, _from, state),
     do: {:reply, {:error, :not_available}, state}
 
   def handle_call(:close, from, %{http: http, closing: false} = state) when not is_nil(http) do
     state = state |> fail_all(:closed) |> stop_controls()
 
     if state.session do
-      {:noreply, http_request(%{state | closing: true}, :delete, %{}, from)}
+      {:noreply, http_request(%{state | closing: true}, :delete, %{}, from, nil)}
     else
       {:stop, :normal, :ok, state}
     end
@@ -786,13 +832,13 @@ defmodule ExAgent.MCP.Client do
     {:stop, :normal, :ok, fail_all(state, :closed)}
   end
 
-  def handle_call({:tools, page}, from, %{ready: true, generation: generation} = state) do
+  def handle_call({:tools, page, trace}, from, %{ready: true, generation: generation} = state) do
     case page do
       nil ->
-        {:noreply, async_request(state, "tools/list", %{}, from)}
+        {:noreply, async_request(state, "tools/list", %{}, from, trace)}
 
       {client, ^generation, cursor} when client == self() and is_binary(cursor) ->
-        {:noreply, async_request(state, "tools/list", %{"cursor" => cursor}, from)}
+        {:noreply, async_request(state, "tools/list", %{"cursor" => cursor}, from, trace)}
 
       _ ->
         {:reply, {:error, :session_invalidated}, state}
@@ -809,7 +855,11 @@ defmodule ExAgent.MCP.Client do
 
   def handle_call({:remember_result_validators, _, _}, _from, state), do: {:reply, :ok, state}
 
-  def handle_call({:call_tool, name, arguments}, from, %{http: http, ready: true} = state)
+  def handle_call(
+        {{:call_tool, name, arguments}, trace},
+        from,
+        %{http: http, ready: true} = state
+      )
       when not is_nil(http) do
     cond do
       not http_tool_args?(name, arguments) ->
@@ -819,46 +869,51 @@ defmodule ExAgent.MCP.Client do
         {:reply, {:discover_routing, self()}, state}
 
       true ->
-        call_http(state, from, name, arguments, %{}, state.result_validators[name])
+        call_http(state, from, trace, name, arguments, %{}, state.result_validators[name])
     end
   end
 
-  def handle_call({:call_tool, name, arguments}, from, %__MODULE__{ready: true} = state) do
-    call_stdio(state, from, name, arguments, state.result_validators[name])
+  def handle_call({{:call_tool, name, arguments}, trace}, from, %__MODULE__{ready: true} = state) do
+    call_stdio(state, from, trace, name, arguments, state.result_validators[name])
   end
 
   def handle_call(
-        {:call_known_tool, name, arguments, routing, validator},
+        {{:call_known_tool, name, arguments, routing, validator}, trace},
         from,
         %{ready: true, http: http} = state
       )
       when not is_nil(http) do
     if http_tool_args?(name, arguments) do
-      call_http(state, from, name, arguments, routing, validator)
+      call_http(state, from, trace, name, arguments, routing, validator)
     else
       {:reply, {:error, :invalid_request}, state}
     end
   end
 
   def handle_call(
-        {:call_known_tool, name, arguments, _routing, validator},
+        {{:call_known_tool, name, arguments, _routing, validator}, trace},
         from,
         %{ready: true, http: nil} = state
       ) do
-    call_stdio(state, from, name, arguments, validator)
+    call_stdio(state, from, trace, name, arguments, validator)
   end
 
   def handle_call(_call, _from, %__MODULE__{ready: false} = state),
     do: {:reply, {:error, :not_ready}, state}
 
-  defp call_stdio(state, from, name, arguments, validator) do
+  defp call_stdio(state, from, trace, name, arguments, validator) do
     params = %{"name" => name, "arguments" => arguments || %{}}
-    {:noreply, stdio_request(state, "tools/call", params, from, validator)}
+    {:noreply, stdio_request(state, "tools/call", params, from, trace, validator)}
   end
 
-  defp call_http(state, from, name, arguments, routing, validator) do
+  defp call_http(state, from, trace, name, arguments, routing, validator) do
     params = %{"name" => name, "arguments" => arguments}
-    {:noreply, http_request(state, "tools/call", params, from, routing, validator)}
+
+    {:noreply,
+     http_request(state, "tools/call", params, from, trace,
+       routing: routing,
+       validator: validator
+     )}
   end
 
   defp http_tool_args?(name, args), do: is_binary(name) and name != "" and is_non_struct_map(args)
@@ -867,8 +922,8 @@ defmodule ExAgent.MCP.Client do
   @impl true
   def handle_info({:mcp_http, generation, id, worker, result}, %{generation: generation} = state) do
     case state.pending[id] do
-      %{worker: ^worker, deadline: deadline, method: method} ->
-        result = if HTTP.now() >= deadline, do: {:error, :timeout}, else: result
+      %{worker: ^worker, deadline: deadline, method: method} = request ->
+        result = if HTTP.now() >= deadline, do: http_timeout(request), else: result
         state = http_result(state, id, result)
         if method == :delete, do: {:stop, :normal, state}, else: {:noreply, state}
 
@@ -937,11 +992,11 @@ defmodule ExAgent.MCP.Client do
 
   def handle_info({:timeout, timer, {:request_timeout, id}}, state) do
     case Map.get(state.pending, id) do
-      %{timer: ^timer, method: :delete} ->
-        {:stop, :normal, finish_pending(state, id, {:error, :timeout})}
+      %{timer: ^timer, method: :delete} = request ->
+        {:stop, :normal, finish_pending(state, id, http_timeout(request))}
 
-      %{timer: ^timer} ->
-        {:noreply, finish_pending(state, id, {:error, :timeout})}
+      %{timer: ^timer} = request ->
+        {:noreply, finish_pending(state, id, http_timeout(request))}
 
       _ ->
         {:noreply, state}
@@ -952,8 +1007,15 @@ defmodule ExAgent.MCP.Client do
     cond do
       id = state.workers[monitor] ->
         pending = state.pending[id]
-        reason = if HTTP.now() >= pending.deadline, do: :timeout, else: :http_worker_down
-        state = finish_pending(state, id, {:error, reason})
+
+        result =
+          cond do
+            HTTP.now() >= pending.deadline -> http_timeout(pending)
+            HTTP.abandon(pending.dispatch_gate) -> {:error, :http_worker_down}
+            true -> {:error, :http_transport_error}
+          end
+
+        state = finish_pending(state, id, result)
         if pending.method == :delete, do: {:stop, :normal, state}, else: {:noreply, state}
 
       id = state.monitors[monitor] ->
@@ -970,6 +1032,12 @@ defmodule ExAgent.MCP.Client do
   end
 
   def handle_info(_msg, state), do: {:noreply, state}
+
+  defp http_timeout(request) do
+    if HTTP.abandon(Map.get(request, :dispatch_gate)),
+      do: {:error, :timeout},
+      else: {:error, :http_pre_dispatch_timeout}
+  end
 
   @impl true
   def terminate(reason, state) do
@@ -994,25 +1062,30 @@ defmodule ExAgent.MCP.Client do
 
   # A synchronous request used during init (before the GenServer loop is serving
   # calls): we send and then receive the matching response inline.
-  defp request_sync(state, method, params) do
+  defp request_sync(state, method, params, trace) do
     id = state.id
     deadline = System.monotonic_time(:millisecond) + state.timeout
+    span = Trace.start_client(trace, method, params, id, params["protocolVersion"], :stdio)
 
-    with {:ok, iod} <- encode_request(id, method, params),
-         :ok <- send_data(state, iod) do
-      await_response(%{state | id: id + 1}, id, deadline)
-    end
+    result =
+      with {:ok, iod} <- encode_request(id, method, Trace.inject(params, span)),
+           :ok <- send_data(state, iod) do
+        await_response(%{state | id: id + 1}, id, deadline)
+      end
+
+    Trace.finish_client(span, result)
+    result
   end
 
   # An async request from a GenServer.call: store `from`, send, reply later when
   # the response arrives (in handle_info/handle_line). Returns the new state.
-  defp async_request(state, method, params, from) do
+  defp async_request(state, method, params, from, trace) do
     if state.http,
-      do: http_request(state, method, params, from),
-      else: stdio_request(state, method, params, from)
+      do: http_request(state, method, params, from, trace),
+      else: stdio_request(state, method, params, from, trace)
   end
 
-  defp stdio_request(state, method, params, from, validator \\ nil) do
+  defp stdio_request(state, method, params, from, trace, validator \\ nil) do
     if map_size(state.pending) >= state.max_pending do
       GenServer.reply(from, {:error, :busy})
       state
@@ -1020,12 +1093,15 @@ defmodule ExAgent.MCP.Client do
       id = state.id
       monitor = Process.monitor(elem(from, 0))
       timer = :erlang.start_timer(state.timeout, self(), {:request_timeout, id})
+      trace = if state.trace?, do: trace
+      span = Trace.start_client(trace, method, params, id, state.protocol_version, :stdio)
 
       pending = %{
         from: from,
         method: method,
         monitor: monitor,
         timer: timer,
+        span: span,
         image?: image_request?(state, method, params),
         result_validator: validator
       }
@@ -1037,7 +1113,7 @@ defmodule ExAgent.MCP.Client do
           monitors: Map.put(state.monitors, monitor, id)
       }
 
-      with {:ok, iod} <- encode_request(id, method, params),
+      with {:ok, iod} <- encode_request(id, method, Trace.inject(params, span)),
            :ok <- send_data(state, iod) do
         state
       else
@@ -1148,19 +1224,22 @@ defmodule ExAgent.MCP.Client do
         Process.cancel_timer(timer)
         Process.demonitor(monitor, [:flush])
 
-        unless reply == :no_reply do
-          GenServer.reply(from, map_reply(method, reply, state, request))
-        end
+        reply_to_caller =
+          if reply == :no_reply, do: :no_reply, else: map_reply(method, reply, state, request)
+
+        Trace.finish_client(Map.get(request, :span), reply_to_caller)
+        if reply_to_caller != :no_reply, do: GenServer.reply(from, reply_to_caller)
 
         state = %{state | pending: pending, monitors: Map.delete(state.monitors, monitor)}
 
         if Map.has_key?(request, :worker) do
+          sent? = HTTP.abandon(request.dispatch_gate)
           Process.exit(request.worker, :kill)
           Process.demonitor(request.worker_monitor, [:flush])
           state = %{state | workers: Map.delete(state.workers, request.worker_monitor)}
 
-          if reply in [:no_reply, {:error, :timeout}] and is_binary(method),
-            do: cancel_request(state, id),
+          if sent? and reply in [:no_reply, {:error, :timeout}] and is_binary(method),
+            do: cancel_request(state, id, request.trace_context),
             else: state
         else
           state
@@ -1332,7 +1411,7 @@ defmodule ExAgent.MCP.Client do
     end)
   end
 
-  defp http_request(state, method, params, from, routing \\ %{}, validator \\ nil) do
+  defp http_request(state, method, params, from, trace, contract \\ []) do
     if map_size(state.pending) >= state.max_pending do
       GenServer.reply(from, {:error, :busy})
       state
@@ -1340,8 +1419,13 @@ defmodule ExAgent.MCP.Client do
       id = state.id
       timeout = if method == :delete, do: state.http.control_timeout, else: state.timeout
       deadline = HTTP.now() + timeout
-      config = state.http
+      trace = if state.trace?, do: trace
+
+      config =
+        state.http |> HTTP.request_config(state.execution_binding) |> Map.put(:trace, trace)
+
       session = state.session
+      routing = Keyword.get(contract, :routing, %{})
 
       fun = fn ->
         case method do
@@ -1359,11 +1443,13 @@ defmodule ExAgent.MCP.Client do
         from: from,
         method: method,
         image?: image_request?(state, method, params),
-        result_validator: validator,
+        result_validator: contract[:validator],
         timer: timer,
         monitor: monitor,
         worker: worker,
         worker_monitor: worker_monitor,
+        dispatch_gate: Map.get(config, :dispatch_gate),
+        trace_context: trace,
         deadline: deadline
       }
 
@@ -1408,12 +1494,15 @@ defmodule ExAgent.MCP.Client do
     %{state | session: nil, generation: state.generation + 1}
   end
 
-  defp cancel_request(state, request_id) do
+  defp cancel_request(state, request_id, trace) do
     if state.http.protocol_version != Modern.version() and
          map_size(state.controls) < state.http.max_control_workers do
       id = make_ref()
       deadline = HTTP.now() + state.http.control_timeout
-      config = state.http
+
+      config =
+        state.http |> HTTP.request_config(state.execution_binding) |> Map.put(:trace, trace)
+
       session = state.session
 
       {worker, monitor} =

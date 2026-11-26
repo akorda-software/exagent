@@ -35,8 +35,9 @@ defmodule ExAgent.MCP.Server do
   use GenServer
 
   alias ExAgent.{Options, Permissions, Retention, ServerCall, Tool, UsageLimits}
-  alias ExAgent.MCP.{Modern, Protocol, Routing}
+  alias ExAgent.MCP.{Modern, Protocol, Routing, Trace}
   alias ExAgent.MCP.Server.{Catalog, Exchange, Tools}
+  alias ExAgent.Observability.OpenTelemetry, as: OTel
   alias ExAgent.Run.Config
 
   @options [
@@ -168,17 +169,17 @@ defmodule ExAgent.MCP.Server do
   """
   @spec handle(GenServer.server(), session(), term(), term()) :: reply()
   def handle(server, session, message, actor),
-    do: GenServer.call(server, {:message, session, actor, message, nil}, :infinity)
+    do: handle_stream(server, session, message, actor, nil, nil)
 
   @doc false
-  def handle_stream(server, session, message, actor, stream),
-    do: GenServer.call(server, {:message, session, actor, message, stream}, :infinity)
+  def handle_stream(server, session, message, actor, stream, trace \\ nil),
+    do: GenServer.call(server, {:message, session, actor, message, stream, trace}, :infinity)
 
   @doc false
-  def handle_stateless(server, %{"id" => id} = message, actor, parameter_headers) do
+  def handle_stateless(server, %{"id" => id} = message, actor, parameter_headers, trace \\ nil) do
     case ServerCall.call(
            server,
-           {:stateless, actor, message, parameter_headers},
+           {:stateless, actor, message, parameter_headers, trace},
            :infinity,
            :result_unconfirmed
          ) do
@@ -336,12 +337,12 @@ defmodule ExAgent.MCP.Server do
     end
   end
 
-  def handle_call({:stateless, actor, msg, headers}, from, state) do
+  def handle_call({:stateless, actor, msg, headers, trace}, from, state) do
     %{"method" => method, "params" => params, "id" => id} = msg
 
     with :ok <- Retention.check(msg, state.config.max_payload_bytes, :input),
          :ok <- stateless_routing(method, params, headers, state) do
-      request(method, params, :stateless, {nil, id}, actor, {from, nil}, state)
+      request(method, params, :stateless, {nil, id}, actor, {from, nil, trace}, state)
     else
       {:error, {:retention_limit_exceeded, _}} ->
         reply(nil, error(id, -32602, "Request too large"), state)
@@ -351,10 +352,10 @@ defmodule ExAgent.MCP.Server do
     end
   end
 
-  def handle_call({:message, sid, actor, msg, stream}, from, state) do
+  def handle_call({:message, sid, actor, msg, stream, trace}, from, state) do
     with {:ok, phase} <- session(state, sid, actor),
          :ok <- Retention.check(msg, state.config.max_payload_bytes, :input) do
-      dispatch(msg, phase, sid, actor, {from, stream}, state)
+      dispatch(msg, phase, sid, actor, {from, stream, trace}, state)
     else
       {:error, {:retention_limit_exceeded, _}} ->
         reply(sid, error(nil, -32600, "Request too large"), state)
@@ -510,7 +511,7 @@ defmodule ExAgent.MCP.Server do
     reply(sid, response, state)
   end
 
-  defp request(method, params, phase, {sid, id}, _, _, state)
+  defp request(method, params, phase, {sid, id}, _, {_, _, trace}, state)
        when phase in [:ready, :stateless] and
               method in ~w(tools/list resources/list prompts/list resources/read prompts/get) do
     [kind, operation] = String.split(method, "/")
@@ -538,6 +539,9 @@ defmodule ExAgent.MCP.Server do
             do: charge(state, sid),
             else: state
 
+        if method == "prompts/get" and Map.has_key?(response, "result"),
+          do: Trace.target(trace, method, params["name"])
+
         reply(sid, response, state)
     end
   end
@@ -548,7 +552,7 @@ defmodule ExAgent.MCP.Server do
          phase,
          {sid, id},
          actor,
-         {from, stream},
+         {from, stream, trace},
          state
        )
        when phase in [:ready, :stateless] do
@@ -571,6 +575,7 @@ defmodule ExAgent.MCP.Server do
 
       true ->
         state = charge(state, sid)
+        Trace.target(trace, "tools/call", entry.tool.name)
         timeout = min(entry.tool.timeout || state.limits.timeout, state.limits.timeout)
         deadline = tool_deadline(state.sessions[sid], now() + timeout)
         progress = if stream, do: Exchange.progress(meta["progressToken"])
@@ -595,7 +600,12 @@ defmodule ExAgent.MCP.Server do
           })
 
         stream = if progress || is_function(approval, 3), do: stream
-        task = Task.async(fn -> Tools.call(entry, id, args, actor, config, deadline) end)
+
+        task =
+          Task.async(fn ->
+            OTel.within(trace, fn -> Tools.call(entry, id, args, actor, config, deadline) end)
+          end)
+
         timer = Process.send_after(self(), {:timeout, task.ref}, max(deadline - now(), 0))
 
         pending = %{

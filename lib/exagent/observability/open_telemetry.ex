@@ -306,44 +306,57 @@ defmodule ExAgent.Observability.OpenTelemetry do
       if Code.ensure_loaded?(:otel_tracer) do
         parent = context || capture_context()
         native = if parent, do: parent.native, else: %{}
-        # Consult the live public provider. The API's get_tracer cache can retain
-        # a tracer from an earlier SDK instance after an application restart.
-        tracer = config.tracer || :otel_tracer_provider.get_tracer(:exagent, "1", :undefined)
-
         attributes = compact(Map.merge(base_attributes(kind, attributes), attributes))
 
-        span =
-          :otel_tracer.start_span(native, tracer, span_name(kind, attributes), %{
-            kind: if(kind == :model, do: :client, else: :internal),
-            attributes: attributes
-          })
-
-        context = %Context{
-          native: :otel_tracer.set_current_span(%{}, span),
-          config: config,
-          model_span: if(kind == :model, do: span)
-        }
-
-        owner = self()
-
-        watcher =
-          if :otel_span.is_recording(span) do
-            spawn(fn ->
-              ref = Process.monitor(owner)
-
-              receive do
-                :finished -> Process.demonitor(ref, [:flush])
-                {:DOWN, ^ref, :process, ^owner, _} -> abandoned(span, kind)
-              end
-            end)
-          end
-
-        %Operation{span: span, context: context, watcher: watcher, kind: kind}
+        start_operation(config, kind, native, span_name(kind, attributes), %{
+          kind: if(kind == :model, do: :client, else: :internal),
+          attributes: attributes
+        })
       else
         diagnostic(:failure, :api_unavailable)
         nil
       end
     end)
+  end
+
+  @doc false
+  def start_mcp(name, opts, parent) do
+    if Code.ensure_loaded?(:otel_tracer) do
+      safely(:start, nil, fn ->
+        parent = parent || %Context{native: %{}}
+        start_operation(parent.config, :mcp, parent.native, name, opts)
+      end)
+    end
+  end
+
+  defp start_operation(config, kind, native, name, opts) do
+    # Consult the live public provider after an SDK application restart.
+    tracer =
+      (config && config.tracer) || :otel_tracer_provider.get_tracer(:exagent, "1", :undefined)
+
+    span = :otel_tracer.start_span(native, tracer, name, opts)
+
+    context = %Context{
+      native: :otel_tracer.set_current_span(%{}, span),
+      config: config,
+      model_span: if(kind == :model, do: span)
+    }
+
+    owner = self()
+
+    watcher =
+      if :otel_span.is_recording(span) do
+        spawn(fn ->
+          ref = Process.monitor(owner)
+
+          receive do
+            :finished -> Process.demonitor(ref, [:flush])
+            {:DOWN, ^ref, :process, ^owner, _} -> abandoned(span, kind)
+          end
+        end)
+      end
+
+    %Operation{span: span, context: context, watcher: watcher, kind: kind}
   end
 
   @doc false
@@ -363,8 +376,15 @@ defmodule ExAgent.Observability.OpenTelemetry do
       if reason, do: record_error(operation, reason)
     end)
 
-    safely(:finish, :ok, fn -> end_native(operation.span) end)
+    close_operation(operation)
+  end
 
+  @doc false
+  def finish_mcp(nil), do: :ok
+  def finish_mcp(operation), do: close_operation(operation)
+
+  defp close_operation(operation) do
+    safely(:finish, :ok, fn -> end_native(operation.span) end)
     if operation.watcher, do: send(operation.watcher, :finished)
     :ok
   end
@@ -917,12 +937,16 @@ defmodule ExAgent.Observability.OpenTelemetry do
 
   defp abandoned(span, kind) do
     safely(:finish, :ok, fn ->
-      :otel_span.set_attributes(span, %{
-        "exagent.status" => "cancelled",
-        "exagent.usage.status" => "partial",
-        "error.type" => "owner_down",
-        "exagent.operation" => Atom.to_string(kind)
-      })
+      if kind == :mcp do
+        :otel_span.set_attribute(span, "error.type", "owner_down")
+      else
+        :otel_span.set_attributes(span, %{
+          "exagent.status" => "cancelled",
+          "exagent.usage.status" => "partial",
+          "error.type" => "owner_down",
+          "exagent.operation" => Atom.to_string(kind)
+        })
+      end
 
       :otel_span.set_status(span, :error, "owner_down")
       end_native(span)

@@ -78,6 +78,13 @@ defmodule ExAgent.RunError do
   `{:tool_execution_failed, name, :result_unconfirmed}`. Its tool return has
   status `:unknown`. Reconcile the effect before resuming a durable run.
 
+  An MCP HTTP header provider can fail before the tool POST with
+  `{:tool_execution_failed, name, {:mcp_headers, cause}}`, where `cause` is
+  `:unavailable`, `:invalid` or `:principal_mismatch`. Dropping the credential
+  request before upload at its deadline gives `:http_pre_dispatch_timeout` in
+  the third position. Loss of an acknowledgement after dispatch remains an
+  unknown effect and requires reconciliation.
+
   Generated Sandbox tools report unconfirmed results with
   `{:tool_execution_failed, name, {tag, operation_id}}`. The tags are
   `:operation_exists`, `:unavailable` for a read, and `:result_unconfirmed`.

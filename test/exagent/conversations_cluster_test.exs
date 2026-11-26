@@ -268,7 +268,7 @@ defmodule ExAgent.ConversationsClusterTest do
 
     await(fn ->
       match?(
-        {:messages, [{:"$gen_call", _, {:call_tool, "record", %{}}}]},
+        {:messages, [{:"$gen_call", _, {{:call_tool, "record", %{}}, _trace}}]},
         call(right, Process, :info, [target, :messages])
       )
     end)

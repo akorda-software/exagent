@@ -146,14 +146,14 @@ defmodule ExAgent.MCP.FragmentationSequenceTest do
     caller =
       if separate_caller? do
         spawn(fn ->
-          send(client, {:"$gen_call", {self(), tag}, {:call_tool, "record", %{}}})
+          send(client, {:"$gen_call", {self(), tag}, {{:call_tool, "record", %{}}, nil}})
 
           receive do
             :stop -> :ok
           end
         end)
       else
-        send(client, {:"$gen_call", {self(), tag}, {:call_tool, "record", %{}}})
+        send(client, {:"$gen_call", {self(), tag}, {{:call_tool, "record", %{}}, nil}})
         self()
       end
 

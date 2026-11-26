@@ -11,6 +11,12 @@ if Code.ensure_loaded?(Plug.Conn) do
     authorization. Return a stable principal identifier as the actor. All
     operations, including cancellation and deletion, authenticate independently.
 
+    Set `:trace` to `:local` for OpenTelemetry MCP server spans under the
+    local context, `:trusted` to accept authenticated peers' W3C Trace Context,
+    or a one-argument function returning true for trusted authenticated actors.
+    The default is `false`. Propagation reads `params._meta` after authentication
+    and discards baggage. Missing or invalid context uses the local context.
+
     Tool calls return JSON or stream JSON-RPC over SSE on POST when progress
     or form elicitation is needed. Discovery and initialization return JSON.
     Notifications and approval replies receive 202. GET returns
@@ -28,7 +34,7 @@ if Code.ensure_loaded?(Plug.Conn) do
     @behaviour Plug
     import Plug.Conn
     alias ExAgent.{Options, Retention, Tool}
-    alias ExAgent.MCP.{Modern, Protocol, Routing, Server}
+    alias ExAgent.MCP.{Modern, Protocol, Routing, Server, Trace}
     alias ExAgent.MCP.Server.Exchange
 
     @impl true
@@ -42,6 +48,7 @@ if Code.ensure_loaded?(Plug.Conn) do
             :authorize,
             origins: [],
             max_body_bytes: 1_048_576,
+            trace: false,
             protocol_version: Protocol.http_protocol_version()
           ],
           [:server, :authorize]
@@ -84,6 +91,13 @@ if Code.ensure_loaded?(Plug.Conn) do
         "MCP.Server.Plug",
         :protocol_version,
         ~s("2025-06-18" or "2026-07-28")
+      )
+
+      Options.check!(
+        config.trace in [false, :local, :trusted] or is_function(config.trace, 1),
+        "MCP.Server.Plug",
+        :trace,
+        "false, :local, :trusted or a function of the authenticated actor"
       )
 
       config
@@ -132,31 +146,40 @@ if Code.ensure_loaded?(Plug.Conn) do
       decode(conn, config, fn conn, msg ->
         headers = Routing.received(conn.req_headers)
 
-        with :ok <- Modern.validate(msg, headers),
-             {:ok, response} <-
-               Server.handle_stateless(
-                 config.server,
-                 msg,
-                 actor,
-                 Routing.parameter_headers(headers)
-               ) do
-          status =
-            case response do
-              %{"error" => %{"code" => -32601}} -> 404
-              %{"error" => %{"code" => code}} when code in [-32020, -32602] -> 400
-              _ -> 200
-            end
+        case Modern.validate(msg, headers) do
+          :ok ->
+            Trace.server(config.trace, msg, actor, config.protocol_version, fn trace ->
+              config.server
+              |> Server.handle_stateless(msg, actor, Routing.parameter_headers(headers), trace)
+              |> stateless_reply(conn, trace)
+            end)
 
-          json(conn, status, response)
-        else
-          {:error, :unavailable} -> send_resp(conn, 503, "")
-          {:error, response} -> json(conn, 400, response)
+          {:error, response} ->
+            json(conn, 400, response)
         end
       end)
     end
 
     defp stateless(conn, _, _),
       do: conn |> put_resp_header("allow", "POST") |> send_resp(405, "")
+
+    defp stateless_reply({:ok, response}, conn, trace) do
+      Trace.server_reply(trace, response)
+
+      status =
+        case response do
+          %{"error" => %{"code" => -32601}} -> 404
+          %{"error" => %{"code" => code}} when code in [-32020, -32602] -> 400
+          _ -> 200
+        end
+
+      json(conn, status, response)
+    end
+
+    defp stateless_reply({:error, :unavailable} = error, conn, trace) do
+      Trace.server_reply(trace, error)
+      send_resp(conn, 503, "")
+    end
 
     defp header(conn, name) do
       case get_req_header(conn, name) do
@@ -186,7 +209,11 @@ if Code.ensure_loaded?(Plug.Conn) do
     end
 
     defp serve(%{method: "POST"} = conn, config, actor, sid) do
-      decode(conn, config, &dispatch(&1, config.server, sid, &2, actor))
+      decode(conn, config, fn conn, msg ->
+        Trace.server(config.trace, msg, actor, config.protocol_version, fn trace ->
+          dispatch(conn, config.server, sid, msg, actor, trace)
+        end)
+      end)
     end
 
     defp serve(%{method: "DELETE"} = conn, config, actor, sid) do
@@ -246,7 +273,7 @@ if Code.ensure_loaded?(Plug.Conn) do
       end
     end
 
-    defp dispatch(conn, server, sid, %{"method" => "tools/call", "id" => id} = msg, actor) do
+    defp dispatch(conn, server, sid, %{"method" => "tools/call", "id" => id} = msg, actor, trace) do
       # Monitor the exact server instance. The alias drops late traffic if
       # the socket closes or this Plug invocation returns.
       owner = GenServer.whereis(server)
@@ -255,7 +282,7 @@ if Code.ensure_loaded?(Plug.Conn) do
         stream = :erlang.monitor(:process, owner, [{:alias, :demonitor}])
 
         try do
-          case Server.handle_stream(owner, sid, msg, actor, stream) do
+          case Server.handle_stream(owner, sid, msg, actor, stream, trace) do
             {:stream, progress} ->
               conn =
                 conn
@@ -264,26 +291,28 @@ if Code.ensure_loaded?(Plug.Conn) do
                 |> send_chunked(200)
 
               case write_progress(conn, progress, -1) do
-                {:ok, conn, last} -> stream(conn, stream, id, progress, last)
+                {:ok, conn, last} -> stream(conn, stream, id, progress, last, trace)
                 {:error, _} -> conn
               end
 
             other ->
-              respond(conn, sid, other)
+              respond(conn, sid, other, trace)
           end
         after
           Process.demonitor(stream, [:flush])
           flush_stream(stream)
         end
       else
+        Trace.server_reply(trace, {:error, :unavailable})
         send_resp(conn, 503, "")
       end
     end
 
-    defp dispatch(conn, server, sid, msg, actor),
-      do: respond(conn, sid, Server.handle(server, sid, msg, actor))
+    defp dispatch(conn, server, sid, msg, actor, trace),
+      do: respond(conn, sid, Server.handle_stream(server, sid, msg, actor, nil, trace), trace)
 
-    defp respond(conn, sid, {:ok, next_sid, response}) do
+    defp respond(conn, sid, {:ok, next_sid, response}, trace) do
+      Trace.server_reply(trace, response)
       conn = version_header(conn)
 
       conn =
@@ -298,16 +327,16 @@ if Code.ensure_loaded?(Plug.Conn) do
       end
     end
 
-    defp respond(conn, _, {:error, reason}), do: session_error(conn, reason)
+    defp respond(conn, _, {:error, reason}, _trace), do: session_error(conn, reason)
 
     defp version_header(conn),
       do: put_resp_header(conn, "mcp-protocol-version", Protocol.http_protocol_version())
 
-    defp stream(conn, ref, id, progress, last) do
+    defp stream(conn, ref, id, progress, last, trace) do
       receive do
         {^ref, :message, msg} ->
           case event(conn, msg) do
-            {:ok, conn} -> stream(conn, ref, id, progress, last)
+            {:ok, conn} -> stream(conn, ref, id, progress, last, trace)
             {:error, _} -> conn
           end
 
@@ -315,27 +344,31 @@ if Code.ensure_loaded?(Plug.Conn) do
           conn
 
         {^ref, :done, response} ->
+          Trace.server_reply(trace, response)
+
           with {:ok, conn, _} <- write_progress(conn, progress, last),
                {:ok, conn} <- event(conn, response),
                do: conn,
                else: (_ -> conn)
 
         {:DOWN, ^ref, :process, _, _} ->
-          case event(
-                 conn,
-                 Server.error(
-                   id,
-                   Protocol.unconfirmed_effect_code(),
-                   "Server stopped. Outcome unconfirmed."
-                 )
-               ) do
+          response =
+            Server.error(
+              id,
+              Protocol.unconfirmed_effect_code(),
+              "Server stopped. Outcome unconfirmed."
+            )
+
+          Trace.server_reply(trace, response)
+
+          case event(conn, response) do
             {:ok, conn} -> conn
             _ -> conn
           end
       after
         if(progress, do: 250, else: :infinity) ->
           case write_progress(conn, progress, last) do
-            {:ok, conn, count} -> stream(conn, ref, id, progress, count)
+            {:ok, conn, count} -> stream(conn, ref, id, progress, count, trace)
             {:error, _} -> conn
           end
       end

@@ -7,8 +7,7 @@ continuation, give Client explicit, non-secret host identity references:
 {:ok, client} = ExAgent.MCP.Client.start_link(
   transport: :streamable_http,
   url: "https://mcp.example.invalid/service",
-  finch: MyHTTP1Pool,
-  headers: [{"authorization", "Bearer " <> credential}],
+  headers_provider: &MyApp.MCPCredentials.headers/1,
   continuation_binding: %{
     endpoint: %{"id" => "inventory-service", "version" => "1"},
     principal: %{"id" => "tenant-account-123", "version" => "1"}
@@ -19,8 +18,8 @@ continuation, give Client explicit, non-secret host identity references:
 agent = ExAgent.new(model: model, tools: tools)
 ```
 
-Configure Finch's application-owned HTTP1-only pools and the ordinary transport
-limits as before. Run/pause/get/decide/resume use the existing Continuation API and
+Implement the credential callback as in the [local recipe](../mcp.md#rotate-http-credentials).
+Run/pause/get/decide/resume use the existing Continuation API and
 host definition/policy/model refs and codecs. A committed approval is checked
 against the currently reconstructed tools before new model/tool IO. A changed
 endpoint, principal, transport, protocol or bound result schema rejects with
@@ -37,12 +36,12 @@ establish that credentials belong to that principal; the host must enforce those
 associations. Never put secrets in these references, infer a principal from an
 Authorization header, or strip the private Tool metadata.
 
-To rotate credentials for the same principal, start a new Client with the same
-endpoint URL and identity references and new headers, discover tools, reconstruct
-the trusted definition and resume with the existing reference. The new Client PID
-and HTTP session do not change the persisted fingerprint. If credentials now
-represent another principal, update its reference and obtain a new approval under
-a new execution. A completed or uncertain call is not automatically replayed.
+To rotate credentials for the same principal, update the callback's credential
+source. Continue using the existing client and trusted tool definition. The
+callback returns the reference of the selected credential and ExAgent checks
+it against the binding before sending. If credentials now represent another
+principal, use its own binding and obtain a new approval under a new execution.
+Reconcile an uncertain call before resuming.
 
 HTTP binds the effective public URL through SHA256 independently of the declared
 endpoint reference. It normalizes URI host case, default ports and an empty path

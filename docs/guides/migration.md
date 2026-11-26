@@ -614,6 +614,21 @@ A malformed declaration now raises at startup with the tool name and cause.
 Published `:result_schema` values still require an explicit object root.
 [Stateless HTTP](mcp.md#serve-stateless-http-across-replicas)
 
+### Rotate MCP credentials and propagate trace context
+
+For HTTP credential rotation, replace `:finch` and static `:headers` with a
+`:headers_provider` callback. It returns a host principal reference and headers
+within the request deadline. The existing client can use new credentials for
+the same principal. Preserve the endpoint, principal, protocol revision and
+tool schema when resuming an existing approval. A different principal requires a
+different binding and a new approval. Reconcile uncertain calls using the
+original execution before resuming.
+
+The optional OTel SDK remains application-owned. Set client `trace: true` to
+propagate trace context. Select `:local`, `:trusted` or a predicate of
+authenticated actors on the Plug. No persisted record migration is required.
+[MCP credentials and tracing](mcp.md#rotate-http-credentials)
+
 ### Configure MCP subprocesses
 
 Pass the absolute executable path as `:command`, or resolve a name on the

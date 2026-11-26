@@ -56,6 +56,28 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     {client, tool}
   end
 
+  defp rotating_tool(remote) do
+    binding = identity()
+    credentials = start_supervised!({Agent, fn -> {binding.principal, "synthetic-initial"} end})
+
+    {:ok, client} =
+      Client.start_link(
+        transport: :streamable_http,
+        url: HTTPServer.url(remote),
+        continuation_binding: binding,
+        headers_provider: fn %{principal: expected} ->
+          ^expected = binding.principal
+          {principal, token} = Agent.get(credentials, & &1)
+          {:ok, principal, [{"authorization", "Bearer " <> token}]}
+        end
+      )
+
+    Process.unlink(client)
+    on_exit(fn -> if Process.alive?(client), do: GenServer.stop(client, :normal) end)
+    {:ok, [tool]} = Client.tools(client)
+    {client, tool, credentials}
+  end
+
   defp agent(tool) do
     owner = self()
 
@@ -983,6 +1005,91 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
 
     assert_receive :model_second
     refute_received :model_first
+  end
+
+  test "a live credential source cannot change the approved principal", ctx do
+    {client, tool, credentials} = rotating_tool(ctx.first)
+    definition = agent(tool)
+    config = opts(ctx.store)
+
+    assert {:ok, %{status: :paused} = paused} = ExAgent.run(definition, "go", config)
+    ref = approve(ctx.store, paused)
+    before = HTTPServer.journal(ctx.first)
+
+    Agent.update(credentials, fn _ -> {identity("account-two").principal, "synthetic-other"} end)
+
+    assert {:error, {:mcp_headers, :principal_mismatch}} =
+             Client.call_tool(client, tool.name, %{"text" => "effect"})
+
+    assert HTTPServer.journal(ctx.first) == before
+    assert {:ok, %{status: :approved}} = Continuation.get(ctx.store, "conversation")
+
+    Agent.update(credentials, fn {_, _} -> {identity().principal, "synthetic-rotation"} end)
+    assert {:ok, [rediscovered]} = Client.tools(client)
+    assert Frame.fingerprint(rediscovered) == Frame.fingerprint(tool)
+    assert {:ok, %{output: "done"}} = ExAgent.resume(definition, ref, config)
+    assert [%{headers: %{"authorization" => "Bearer synthetic-rotation"}}] = effects(ctx.first)
+  end
+
+  test "a callback rotation after a lost tool receipt requires reconciliation", ctx do
+    {client, tool, credentials} = rotating_tool(ctx.first)
+    definition = agent(tool)
+    opts = opts(ctx.store)
+    config = Keyword.put(opts, :continuation, %{opts[:continuation] | active_time_limit_ms: nil})
+
+    HTTPServer.handler(ctx.first, fn
+      %{json: %{"method" => "tools/call"}} -> :disconnect
+      request -> HTTPServer.normal(request)
+    end)
+
+    assert {:ok, %{status: :paused} = paused} = ExAgent.run(definition, "go", config)
+    ref = approve(ctx.store, paused)
+    Agent.update(credentials, fn {principal, _} -> {principal, "synthetic-lost-ack"} end)
+
+    assert {:error,
+            %ExAgent.RunError{
+              reason: {:tool_execution_failed, "echo", :http_transport_error},
+              partial: partial
+            } = failure} = ExAgent.resume(definition, ref, config)
+
+    record = assert_tool_outcome(ctx.store, partial, :unknown, :uncertain)
+    assert [%{headers: %{"authorization" => "Bearer synthetic-lost-ack"}}] = effects(ctx.first)
+    refute_received :model_second
+
+    for value <- ["synthetic-lost-ack", "synthetic-initial", "fixture-session"] do
+      refute inspect(failure) =~ value
+      refute Jason.encode!(record) =~ value
+    end
+
+    [{effect_id, _}] =
+      Enum.filter(record["execution"]["effects"], fn {_, effect} ->
+        effect["intent"]["kind"] == "tool"
+      end)
+
+    Agent.update(credentials, fn {principal, _} -> {principal, "synthetic-next"} end)
+    assert {:ok, [_]} = Client.tools(client)
+
+    assert {:error, %ExAgent.RunError{}} =
+             ExAgent.resume(definition, partial.continuation, config)
+
+    assert length(effects(ctx.first)) == 1
+
+    assert {:ok, %{status: :ready, continuation: ready}} =
+             Continuation.reconcile(
+               ctx.store,
+               "conversation",
+               effect_id,
+               %{"status" => "succeeded", "data" => "recorded"},
+               record_id: record["record_id"],
+               revision: record["revision"],
+               operation_id: "verified",
+               actor: :host,
+               authorize: fn :host, :reconcile, _ -> {:ok, "operator"} end
+             )
+
+    assert {:ok, %{output: "done"}} = ExAgent.resume(definition, ready, config)
+    assert length(effects(ctx.first)) == 1
+    assert_receive :model_second
   end
 
   test "stateless approval binds the July revision and principal, and never replays a lost ack",

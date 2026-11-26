@@ -444,7 +444,7 @@ object and return `:invalid_tool_result` for those values with empty content.
 
 ## Supply an HTTP pool
 
-For Streamable HTTP, the application starts its own Finch instance with
+For Streamable HTTP with static headers, the application starts its own Finch instance with
 **HTTP1-only pools**. This child belongs in your supervision tree:
 
 ```elixir
@@ -484,11 +484,104 @@ HTTP also accepts `:control_timeout` in the same range. It defaults to 1,000 ms
 and applies to control messages and session deletion. An out-of-range value
 raises `ArgumentError` before the first POST.
 
+Use the credential callback below for secrets. Finch includes static request
+headers in its telemetry.
+
 Informational responses such as 100 and 103 leave the client waiting for the
 final response. Only final headers can select the MCP session and content type.
 The response header budget includes the names and values from each
 informational block plus three bytes for its status code, even without headers.
 Protocol switches (101) are rejected.
+
+## Rotate HTTP credentials
+
+Give the client a host-owned `:headers_provider` to read the current credential
+before each HTTP exchange. This includes discovery, tool calls and legacy
+initialized, cancellation and DELETE requests. The worker's absolute monotonic
+deadline covers both the callback and the exchange. The callback can use the
+remaining time as its own read timeout. ExAgent keeps returned headers in the
+worker and uses a direct Mint HTTP/1.1 connection so the values stay outside
+Finch telemetry. The direct connection uses Mint's verified TLS defaults for HTTPS.
+
+This local recipe uses an Agent to stand in for a credential store. Supply
+`url` for a loopback MCP Plug publishing an `echo` tool with an object result
+schema. Its authorizer accepts the two synthetic tokens as the same
+`inventory-reader` principal. Run the recipe with `protocol_version` set to
+`"2026-07-28"` or `"2025-06-18"`. The same client and discovered tool work
+after the rotation. The legacy endpoint keeps its existing session.
+
+```elixir
+alias ExAgent.MCP.Client
+
+principal = %{"id" => "inventory-reader", "version" => "1"}
+{:ok, credentials} = Agent.start_link(fn -> {principal, "local-first"} end)
+
+provider = fn %{deadline: deadline, principal: ^principal} ->
+  remaining = max(deadline - System.monotonic_time(:millisecond), 1)
+  {current_principal, token} = Agent.get(credentials, & &1, remaining)
+  {:ok, current_principal, [{"authorization", "Bearer " <> token}]}
+end
+
+{:ok, client} =
+  Client.start_link(
+    transport: :streamable_http,
+    url: url,
+    protocol_version: protocol_version,
+    headers_provider: provider,
+    continuation_binding: %{
+      endpoint: %{"id" => "inventory", "version" => "1"},
+      principal: principal
+    }
+  )
+
+try do
+  {:ok, [echo]} = Client.tools(client)
+  before = echo.call.(%{"text" => "before"})
+  Agent.update(credentials, fn _ -> {principal, "local-rotated"} end)
+  after_rotation = echo.call.(%{"text" => "after"})
+  {before, after_rotation}
+after
+  Client.close(client)
+  Agent.stop(credentials)
+end
+```
+
+The callback returns `{:ok, principal, headers}` or `{:error, reason}`.
+Use a non-secret id/version reference for the principal. Without a C7 binding,
+the callback receives `principal: nil`. With a binding, a mismatched reference
+fails before upload. The host verifies the credential's actual principal.
+For a different principal, create a client with its own binding and start a new
+approved execution.
+
+Names are case-insensitive. The callback's header list must contain unique
+names, valid HTTP tokens and printable ASCII values within `:max_header_bytes`.
+Transport, routing and trace headers are reserved. A callback error, exception,
+throw or exit maps to `{:mcp_headers, :unavailable}` without its diagnostic.
+Malformed data maps to `{:mcp_headers, :invalid}`. A changed principal maps to
+`{:mcp_headers, :principal_mismatch}`. Expiry before upload returns
+`:http_pre_dispatch_timeout`. Once the tool POST may have sent, loss of the
+acknowledgement still requires reconciliation. Rotating the token never retries an effect.
+
+## Trace MCP requests
+
+Install and configure OpenTelemetry in the host application. Set `trace: true`
+on a client for a peer that should receive your trace context. ExAgent captures
+the caller's active span before handing off the request. It writes
+`traceparent` and optional `tracestate` into `params._meta` on stdio or HTTP.
+The July HTTP profile keeps its required protocol and capability metadata.
+
+Set `trace: :local` on an MCP Plug to create spans using the local context. Set
+`trace: :trusted` to accept W3C trace context from all authenticated peers of
+that mount. For a mixed audience pass a function of the authenticated actor,
+such as `fn actor -> actor == "inventory-reader" end`. Returning true trusts
+that peer's trace context. Missing or invalid metadata uses the local context.
+The server tool worker runs under the resulting server span.
+
+The client and Plug default to `trace: false`. MCP propagation excludes
+baggage. Spans use MCP operation names and attributes. They exclude headers,
+session IDs, peer-supplied string IDs, arguments, results and error messages.
+The authenticated MCP trace is independent of any HTTP tracing set up by the
+host. [OTel MCP conventions](https://github.com/open-telemetry/semantic-conventions-genai/blob/v0.1.0/docs/gen-ai/mcp.md)
 
 ## Own failures and cleanup
 
@@ -508,6 +601,7 @@ automatically repeats an unconfirmed command.
 |---|---|---|
 | Missing owner before dispatch | `{:error, :unavailable}` | `{:error, :unavailable}` |
 | Owner lost after dispatch | `{:error, :result_unconfirmed}` | `{:unknown, :result_unconfirmed}` |
+| Rotating credential request times out before upload | `{:error, :http_pre_dispatch_timeout}` | `{:error, :http_pre_dispatch_timeout}` |
 | Request timed out after dispatch | `{:error, {:result_unconfirmed, :timeout}}` | `{:unknown, :timeout}` |
 | Complete, correlated reply violates the discovered result schema | `{:tool_error, notice}` | `{:tool_error, notice}` |
 | Malformed tool content | `{:error, {:result_unconfirmed, :invalid_tool_result}}` | `{:unknown, :invalid_tool_result}` |
@@ -556,9 +650,9 @@ approval boundary. Use generated tools in the agent for ordinary guarded calls.
 ## Resume an approved MCP call
 
 Persisted continuation requires explicit non-secret endpoint/principal references
-through `continuation_binding:`. These references bind identity; they neither
-authenticate the peer nor persist the credentials. On resume, reconnect the
-trusted client and rediscover the current inventory before validating the call.
+through `continuation_binding:`. These references bind the identity asserted by
+the host. On resume, use a ready trusted client and the current inventory.
+The existing client can use a rotated credential for that same principal.
 New approvals bind the discovered result schema. Older bindings that captured
 the tool's text or image projection still use that projection on resume.
 

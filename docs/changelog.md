@@ -25,6 +25,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   requires explicit opt-in.
   [Migration](guides/migration.md#models-one-line-form-profiles-and-reasoning)
 
+- MCP HTTP accepts a deadline-bound `:headers_provider` for rotating credentials
+  on the same client and session. The returned principal must match its C7 binding.
+  Callback headers stay in the worker's direct HTTP connection. Credential
+  failures before upload have fixed receipts. A lost acknowledgement still
+  requires reconciliation. The opt-in MCP client and Plug spans carry W3C Trace
+  Context through `params._meta`. The Plug applies its trust policy after
+  authenticating the peer. Propagation excludes baggage.
+  [Migration](guides/migration.md#rotate-mcp-credentials-and-propagate-trace-context)
+
 - MCP discovery imports object `outputSchema` declarations. A successful
   result returns the validated map. Invalid structured data in a complete,
   correlated result yields a confirmed `:tool_error`. Lost acknowledgements

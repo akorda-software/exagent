@@ -5,9 +5,16 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
 import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { z } from "zod";
+import { ROOT_CONTEXT, createTraceState, defaultTextMapGetter, defaultTextMapSetter, trace } from "@opentelemetry/api";
+import { W3CTraceContextPropagator } from "@opentelemetry/core";
 
 const version = "2026-07-28";
 const authorization = "Bearer local-fixture";
+const rotated = "Bearer local-rotated";
+const traceId = "4bf92f3577b34da6a3ce929d0e0e4736";
+const spanId = "00f067aa0ba902b7";
+const traceState = "vendor=official-peer";
+const propagator = new W3CTraceContextPropagator();
 const [role, location] = process.argv.slice(2);
 
 if (role === "client") {
@@ -27,7 +34,12 @@ if (role === "client") {
         assert.deepEqual(list.tools.map(tool => tool.name), ["routed", "echo"]);
 
         const label = " café\n";
-        const result = await client.callTool({ name: "routed", arguments: { nested: { label } } });
+        const span = trace.setSpanContext(ROOT_CONTEXT, {
+            traceId, spanId, traceFlags: 1, traceState: createTraceState(traceState),
+        });
+        const meta = { baggage: "credential=synthetic-peer-baggage" };
+        propagator.inject(span, meta, defaultTextMapSetter);
+        const result = await client.callTool({ name: "routed", arguments: { nested: { label } }, _meta: meta });
         assert.deepEqual(JSON.parse(result.content[0].text), { actor: "local-reader", label });
         const resource = await client.readResource({ uri: "memo:note" });
         assert.equal(resource.contents[0].text, "offline");
@@ -48,15 +60,23 @@ if (role === "client") {
                     number: z.int().meta({ "x-mcp-header": "Number" }),
                 }),
             },
-            ({ nested, enabled, number }) => ({
-                content: [{ type: "text", text: JSON.stringify([nested.label, enabled, number]) }],
-            }),
+            ({ nested, enabled, number }, ctx) => {
+                const meta = ctx.mcpReq._meta;
+                assert.equal(meta?.tracestate, traceState);
+                assert.equal(meta?.baggage, undefined);
+                const remote = trace.getSpanContext(propagator.extract(ROOT_CONTEXT, meta, defaultTextMapGetter));
+                assert.equal(remote?.traceId, traceId);
+                const token = ctx.http?.req?.headers?.get("authorization");
+                assert.ok([authorization, rotated].includes(token));
+                const observation = [nested.label, enabled, number, remote.spanId, token === rotated];
+                return { content: [{ type: "text", text: JSON.stringify(observation) }] };
+            },
         );
         return sdk;
     }, { legacy: "reject", responseMode: location });
     const serve = toNodeHandler(handler);
     const http = createServer((req, res) => {
-        if (req.headers.authorization !== authorization) {
+        if (![authorization, rotated].includes(req.headers.authorization)) {
             res.writeHead(401).end();
         } else if (req.method !== "POST" || req.headers["mcp-session-id"] !== undefined) {
             res.writeHead(405).end();

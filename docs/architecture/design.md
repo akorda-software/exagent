@@ -1995,12 +1995,27 @@ permisos y continuación.
 *MCP.*
 - `Client.start_link`:
   - stdio: `:command`, `:args`, `:env` y `:environment_policy` (`:isolated` por defecto, o `:inherit`), además de `:cd`. El cliente abre la ruta ejecutable directamente. El host resuelve un nombre con `System.find_executable/1` y comprueba la ruta y el directorio ante `{:stdio_spawn_failed, :enoent}`.
-  - HTTP: `transport: :streamable_http`, `:url`, `:finch` (HTTP/1, de la app), `:headers`, `:control_timeout` (1000) y límites `max_*`;
-  - comunes: `:timeout` (5000, 1..2³²-1), `:max_pending` (128), `:max_frame_bytes` (8 MiB, solo stdio) y `:continuation_binding`.
-  - Las claves se validan por transporte: una desconocida, repetida, del otro transporte o una obligatoria ausente (`:command`; `:url` y `:finch`) → `ArgumentError` antes de arrancar procesos.
+  - HTTP: `transport: :streamable_http`, `:url`, `:control_timeout` (1000) y límites `max_*`. El host elige `:finch` (HTTP/1, de la app) y `:headers` estáticas o `:headers_provider` con conexión directa Mint.
+  - comunes: `:timeout` (5000, 1..2³²-1), `:max_pending` (128), `:max_frame_bytes` (8 MiB, solo stdio), `:continuation_binding` y `:trace` (false).
+  - Una clave desconocida, repetida, ajena al transporte u obligatoria ausente da `ArgumentError` antes de arrancar procesos.
   - Un valor de opción inválido (también `:continuation_binding`) lanza `ArgumentError` en el llamante con la clave, en ambos transportes. `start_link` solo devuelve errores de ejecución: `{:stdio_spawn_failed, r}`, el fallo del handshake y `:mcp_protocol_binding_mismatch`.
   - Revisión por defecto `2025-06-18`. Stdio sin binding acepta también `2025-03-26` y `2024-11-05`. Ambos transportes validan `initialize` en el perfil por defecto (`capabilities` objeto y `serverInfo` con `name` y `version` texto). Un resultado inválido da `:invalid_initialize` y una revisión incompatible da `:unsupported_protocol_version`. Con binding, stdio pide y exige la revisión fijada. Para restaurar un registro 2.x, usar `"2024-11-05"` en el binding.
   - En HTTP, `protocol_version: "2026-07-28"` fija la revisión tras comprobar `server/discover`. El Plug puede servirla en otra ruta. Cada POST lleva versión y capacidades en `_meta`. El actor sale del autorizador. Las cabeceras estándar y las declaradas con `x-mcp-header` se cotejan con el cuerpo antes de ejecutar. El servidor responde con JSON y el cliente también acepta SSE de petición. Los límites de concurrencia se aplican por réplica.
+  - `:headers_provider` recibe `%{deadline, principal}` por intercambio en el
+    worker HTTP. Devuelve `{:ok, principal, headers}` o `{:error, detalle}`.
+    El principal devuelto debe coincidir con la referencia C7 si existe.
+    El cliente valida sintaxis, duplicados, nombres reservados y cuota antes
+    de enviar. Las cabeceras y el detalle del callback quedan fuera de la
+    telemetría, eventos, errores y diario. El timeout previo al envío da
+    `:http_pre_dispatch_timeout`; perder el acuse tras el envío sigue siendo
+    incierto. Los fallos del callback usan `{:mcp_headers, causa}`.
+  - `trace: true` toma el contexto del llamante para el span de cliente.
+    Inyecta W3C Trace Context en `params._meta` conservando las claves de julio.
+    El Plug aplica su opción `:trace` tras autenticar. `:local` usa el contexto
+    local. `:trusted` o un predicado del actor permiten un padre remoto válido
+    y enlazan el contexto ambiental. El span de servidor llega al worker
+    de la tool. No se propaga baggage. Los spans no copian cabeceras, ID de
+    sesión, IDs textuales del peer, argumentos, resultados ni mensajes de error.
   - Un `result_schema` publicado exige tipo raíz objeto. El arranque de
     Server señala la tool y el campo de esquema inválido. También rechaza
     rutas `x-mcp-header` inválidas en el catálogo compartido. El cliente
@@ -2075,7 +2090,9 @@ permisos y continuación.
 - MCP tiene cliente propio y no usa ExMCP ni Jido.MCP, para conservar los plazos, la incertidumbre y la integración con continuaciones.
 - El servidor `ExAgent.MCP.Server` procesa mensajes JSON-RPC decodificados y es dueño de sesiones y tareas. El Plug opcional añade autenticación por petición, validación de Origin, cabeceras de sesión y límites del cuerpo. Lee el cuerpo crudo antes de los parsers del host para comprobar los límites y las claves duplicadas. Expone el catálogo estático por `tools/list` y `tools/call`, con schemas de objeto y el actor en `ctx.deps`. Un agente exportado ejecuta un run de una sola vez con sus límites de uso y el plazo de la llamada.
 - El proceso de Plug envía SSE cuando la llamada necesita progreso o elicitación. Un contador atómico por petición con token evita acumular eventos en el buzón y oculta su contenido. La elicitación requiere la opción del host y la capacidad del cliente. Una respuesta autenticada consume una decisión pendiente de su sesión. Los catálogos opcionales de recursos y prompts sirven texto estático con los mismos límites de páginas y de bytes.
-- Streamable HTTP es opt-in sobre un Finch de la app: sin redirects, reintentos de POST, GET espontáneo ni reanudación SSE.
+- Streamable HTTP es opt-in. Permite un Finch de la app o una conexión
+  directa por intercambio para las credenciales. Se conserva la política de
+  una sola petición, sin redirects ni reanudación SSE.
 - Los bloques MCP no textuales se convierten en avisos, ni en payloads ni en rechazos, porque el efecto remoto ya ocurrió.
 - El binding usa referencias explícitas del host y no hashes de credenciales: permite rotarlas sin cambiar la huella y sin persistir secretos.
 
@@ -2210,6 +2227,25 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Las pruebas comparan las cabeceras con `get/2`, restauran
   2.3.0 y una candidata v3, y comprueban CAS, replay, rollback y poda.
   [Medición](../guides/durability-and-approvals.md#find-work-across-runs)
+
+### 2026-11-26 — Credenciales rotables y contexto de traza en MCP (ola 16)
+
+- **Problema.** Rotar un token requería otro cliente. El salto al GenServer
+  perdía el contexto de la llamada. Finch publica sus cabeceras en telemetría.
+- **Decisión.** Resolver y validar cabeceras por intercambio con el plazo
+  del worker en una conexión Mint directa. Verificar la referencia del
+  principal si hay binding. Propagar W3C Trace Context en `params._meta`
+  con opt-in en el cliente y una política del actor autenticado en el Plug.
+- **Alternativas.** El callback encima de Finch exponía credenciales.
+  Propagar solo en HTTP no enlazaba mensajes MCP individuales o stdio.
+- **Impacto y migración.** Sustituir pool y cabeceras estáticas por
+  `:headers_provider` cuando se requiere rotación. Preservar el binding
+  para el mismo principal. Adoptar trazas con `:trace`. El formato C7 se
+  conserva. [Migración](../guides/migration.md#rotate-mcp-credentials-and-propagate-trace-context)
+- **Evidencia.** Loopback ejecuta la receta en ambos perfiles. C7 prueba
+  el rechazo del principal cambiado y la reconciliación de un acuse perdido.
+  Los tests cubren plazos, confidencialidad y confianza remota. La sonda
+  TypeScript 2.4.0 verifica W3C mediante su API de metadata.
 
 ### 2026-11-26 — Informes de texto Eval sin contenido por defecto (ola 15)
 
