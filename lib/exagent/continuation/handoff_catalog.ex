@@ -1,7 +1,7 @@
 defmodule ExAgent.Continuation.HandoffCatalog do
   @moduledoc false
 
-  alias ExAgent.{Message, Model, UsageLimits}
+  alias ExAgent.{Handoff, Message, Model, UsageLimits}
   alias ExAgent.Continuation.{Frame, GuardrailEvidence, Record}
   alias ExAgent.Run.{Capabilities, Loop}
 
@@ -120,8 +120,8 @@ defmodule ExAgent.Continuation.HandoffCatalog do
       fingerprint
     ]
 
-    # A catalog without audio grants keeps its existing Frame3 identity.
-    if entry.share_audio, do: binding ++ [%{"share_audio" => true}], else: binding
+    grants = Handoff.attachment_grants(entry)
+    if map_size(grants) == 0, do: binding, else: binding ++ [grants]
   end
 
   defp usage(nil), do: nil

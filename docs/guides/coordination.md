@@ -123,6 +123,20 @@ full history, diagnostic records and content-enabled traces or fixtures
 as private data. Apply the host's expiry policy to snapshots, journals
 and backups.
 
+### Share provider file references with a destination
+
+Set `share_file_references: true` on each destination whose credentials
+may use the file. The grant defaults to false. Each hop can share
+references from its latest input within the shared attachment budget.
+Images and audio use that budget first. The text transcript uses
+`[file attachment]`. An ungranted destination receives the text view.
+
+The effective destination model and all its Fallback leaves must support
+the provider and MIME. C7 seals the grant and the selected references
+in the transfer view. Its canonical history retains the original parts.
+Verify permission and expiry for the destination credentials before
+running or resuming. [Reference setup](models-and-limits.md#attach-a-provider-hosted-pdf-to-a-gemini-turn)
+
 ### Resume a persisted transfer
 
 Root agent continuations, Server and Jobs.Durable accept handoff catalogs.

@@ -13,10 +13,18 @@ defmodule ExAgent.Run.ModelRequest do
   require Model
 
   def request_model(state) do
-    case ExAgent.Continuation.Writer.check_request_projection(state) do
-      :ok -> prepare_request(state)
+    with :ok <- ExAgent.Continuation.Writer.check_request_projection(state),
+         :ok <- check_file_references(state) do
+      prepare_request(state)
+    else
       {:error, reason} -> Run.fail(state, reason)
     end
+  end
+
+  defp check_file_references(state) do
+    with {:error, reason} <-
+           Model.validate_file_references(state.model, state.request_messages || state.messages),
+         do: {:error, {:model_request_failed, reason}}
   end
 
   defp prepare_request(state) do

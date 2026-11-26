@@ -14,11 +14,12 @@ defmodule ExAgent.Continuation.HandoffJournal do
     ToolEvidence
   }
 
-  alias ExAgent.Message.{Part, Request, Response}
+  alias ExAgent.Message.{FileReference, Part, Request, Response}
   alias ExAgent.Run.Handoff, as: Routing
 
   @journal_fields ~w(version catalog_hash history_limit origin_model transfers view)
-  @target_fields ~w(to fingerprint guardrail_policy share_audio)
+  @attachment_grants ~w(share_audio share_file_references)
+  @target_fields ~w(to fingerprint guardrail_policy) ++ @attachment_grants
   @transfer_fields ~w(to fingerprint step request_id call_id args index batch_hash view_hash)
   @invalid {:error, :invalid_continuation_handoff}
 
@@ -82,7 +83,7 @@ defmodule ExAgent.Continuation.HandoffJournal do
           Record.exact?(journal["origin_model"], ~w(model_binding model_data)) and
             byte_size(Jason.encode!(journal["origin_model"]["model_binding"])) <= 4096 and
             valid_view?(journal["view"], last["view_hash"]) and
-            valid_view_audio?(journal["view"], transfers)
+            valid_view_attachments?(journal["view"], transfers)
       end
     else
       _ -> false
@@ -135,13 +136,15 @@ defmodule ExAgent.Continuation.HandoffJournal do
   end
 
   defp valid_transfer?(entry) do
-    fields = @transfer_fields ++ optional(entry, ~w(guardrail_policy input_guardrail share_audio))
+    fields =
+      @transfer_fields ++
+        optional(entry, ~w(guardrail_policy input_guardrail) ++ @attachment_grants)
 
     Record.exact?(entry, fields) and Handoff.id?(entry["to"]) and
       Enum.all?(~w(fingerprint batch_hash view_hash), &Outcome.hash?(entry[&1])) and
       Enum.all?(~w(request_id call_id), &Record.text?(entry[&1])) and
       Record.positive?(entry["step"]) and is_integer(entry["index"]) and entry["index"] >= 3 and
-      valid_args?(entry["args"]) and valid_audio_grant?(entry)
+      valid_args?(entry["args"]) and valid_grants?(entry)
   end
 
   defp valid_input?(entry, binding) do
@@ -166,44 +169,41 @@ defmodule ExAgent.Continuation.HandoffJournal do
       Retention.bytes(view) <= 1_048_576 and Record.digest(view) == {:ok, hash}
   end
 
-  defp valid_audio_grant?(target),
-    do: not Map.has_key?(target, "share_audio") or target["share_audio"] === true
+  defp valid_grants?(target),
+    do: Enum.all?(@attachment_grants, &(not Map.has_key?(target, &1) or target[&1] === true))
 
-  defp valid_view_audio?(view, transfers) do
-    case Routing.audio_parts(view) do
-      [] ->
-        true
+  defp valid_view_attachments?(view, transfers) do
+    clips = Routing.audio_parts(view)
 
-      clips ->
-        Enum.all?(transfers, &(&1["share_audio"] === true)) and
-          Enum.all?(clips, &(not Map.has_key?(&1, "filename")))
-    end
+    granted?(clips, transfers, "share_audio") and
+      Enum.all?(clips, &(not Map.has_key?(&1, "filename"))) and
+      granted?(FileReference.parts(view), transfers, "share_file_references")
   end
 
-  defp audio_from_input?(view, prior_view, frame, messages) do
-    case Routing.audio_parts(view) do
-      [] ->
+  defp granted?([], _transfers, _key), do: true
+  defp granted?(_parts, transfers, key), do: Enum.all?(transfers, &(&1[key] === true))
+
+  defp attachments_from_input?(view, prior_view, frame, messages) do
+    case {Routing.audio_parts(view), FileReference.parts(view)} do
+      {[], []} ->
         true
 
-      clips ->
+      {clips, references} ->
         input =
-          if is_nil(prior_view) do
+          prior_view ||
             messages
             |> Enum.drop(frame["first_new_message_index"])
             |> Routing.latest_user_parts()
-            |> Routing.forwardable_audio()
-          else
-            Routing.audio_parts(prior_view)
-          end
 
-        audio_subsequence?(clips, input)
+        subsequence?(clips, Routing.forwardable_audio(input)) and
+          subsequence?(references, FileReference.parts(input))
     end
   end
 
-  defp audio_subsequence?([], _input), do: true
-  defp audio_subsequence?([clip | rest], [clip | input]), do: audio_subsequence?(rest, input)
-  defp audio_subsequence?(clips, [_ | input]), do: audio_subsequence?(clips, input)
-  defp audio_subsequence?(_clips, []), do: false
+  defp subsequence?([], _input), do: true
+  defp subsequence?([part | rest], [part | input]), do: subsequence?(rest, input)
+  defp subsequence?(parts, [_ | input]), do: subsequence?(parts, input)
+  defp subsequence?(_parts, []), do: false
 
   defp valid_args?(args) when args == %{}, do: true
 
@@ -301,8 +301,11 @@ defmodule ExAgent.Continuation.HandoffJournal do
   end
 
   def target_data(id, target) do
-    data = %{"to" => id, "fingerprint" => target.fingerprint}
-    data = if target.entry.share_audio, do: Map.put(data, "share_audio", true), else: data
+    data =
+      Map.merge(
+        %{"to" => id, "fingerprint" => target.fingerprint},
+        Handoff.attachment_grants(target.entry)
+      )
 
     if target.guardrail_policy,
       do: Map.put(data, "guardrail_policy", target.guardrail_policy),
@@ -354,7 +357,7 @@ defmodule ExAgent.Continuation.HandoffJournal do
          true <- returns === Enum.map(calls, &Frame.outcome(previous, &1.tool_call_id)),
          %{"to" => _} <- target,
          true <- valid_target?(target, journal),
-         true <- audio_from_input?(view, journal["view"], previous, history),
+         true <- attachments_from_input?(view, journal["view"], previous, history),
          {:ok, view_hash} <- Record.digest(view),
          entry =
            Map.merge(target, %{
@@ -391,10 +394,10 @@ defmodule ExAgent.Continuation.HandoffJournal do
     path = Enum.map(journal["transfers"], & &1["to"]) ++ [target["to"]]
     policy = journal["guardrail_catalog"][Enum.join(path, "/")]
     guards = if policy, do: ["guardrail_policy"], else: []
-    fields = ~w(to fingerprint) ++ guards ++ optional(target, ~w(share_audio))
+    fields = ~w(to fingerprint) ++ guards ++ optional(target, @attachment_grants)
 
     Record.exact?(target, fields) and target["guardrail_policy"] === policy and
-      valid_audio_grant?(target)
+      valid_grants?(target)
   end
 
   defp consecutive?(old, new) do
@@ -442,7 +445,7 @@ defmodule ExAgent.Continuation.HandoffJournal do
     case result do
       {:ok, _, _} ->
         if closed_transfers?(record, frame, transfers) and
-             audio_from_input?(journal["view"], nil, frame, messages),
+             attachments_from_input?(journal["view"], nil, frame, messages),
            do: :ok,
            else: @invalid
 

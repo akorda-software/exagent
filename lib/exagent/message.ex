@@ -53,18 +53,42 @@ defmodule ExAgent.Message do
         * `%{"type" => "file", "data" => base64, "media_type" => media_type}`,
           with an optional `"filename"`. Examples are `"application/pdf"` and
           `"audio/wav"`.
+        * A versioned provider file reference built with `file_reference/4`.
 
       The model decides at request time whether it accepts each modality.
       """
+      alias ExAgent.Message.FileReference
+
       @derive [Jason.Encoder]
       @enforce_keys [:content]
       defstruct [:content, :timestamp]
 
-      @type content_part :: %{required(String.t()) => String.t()}
+      @type content_part :: %{required(String.t()) => String.t() | pos_integer()}
       @type t :: %__MODULE__{
               content: String.t() | [content_part()],
               timestamp: DateTime.t() | nil
             }
+
+      @doc """
+      Build a v1 provider file reference for a prompt. For a PDF in Gemini,
+      pass `:google`, the URI returned by Gemini's Files API,
+      `"application/pdf"`, and the declared file size in bytes.
+
+      The host verifies ownership, permissions and validity for the model's
+      credentials on every run and resume. ExAgent stores the reference as
+      prompt content. Its metadata occupies the history budget. The file stays
+      at the provider.
+
+      Raises `ArgumentError` for invalid reference metadata.
+      """
+      @spec file_reference(atom() | String.t(), String.t(), String.t(), pos_integer()) ::
+              content_part()
+      def file_reference(provider, file_id, media_type, size_bytes) do
+        case FileReference.new(provider, file_id, media_type, size_bytes) do
+          {:ok, part} -> part
+          :error -> raise ArgumentError, "invalid provider file reference"
+        end
+      end
 
       @doc false
       # Canonical string-keyed parts, so history compares equal after JSON round trips.
@@ -90,6 +114,14 @@ defmodule ExAgent.Message do
       def normalize_content(_), do: {:error, :invalid_prompt}
 
       defp normalize_part(part) when is_map(part) and not is_struct(part) do
+        if FileReference.part?(part),
+          do: FileReference.normalize(part),
+          else: normalize_inline(part)
+      end
+
+      defp normalize_part(_), do: :error
+
+      defp normalize_inline(part) do
         keys? = Enum.all?(Map.keys(part), &(is_atom(&1) or is_binary(&1)))
         normalized = if keys?, do: Map.new(part, fn {key, value} -> {to_string(key), value} end)
 
@@ -106,8 +138,6 @@ defmodule ExAgent.Message do
           _ -> :error
         end
       end
-
-      defp normalize_part(_), do: :error
 
       defp valid_part?(%{"type" => "text", "text" => _} = part), do: map_size(part) == 2
 

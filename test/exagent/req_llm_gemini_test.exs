@@ -8,8 +8,11 @@ defmodule ExAgent.ReqLLMGeminiTest do
   # Stock's stream server crashes (logged) on a non-object `args`; the run still fails closed.
   @moduletag :capture_log
   alias ExAgent.{Continuation, Handoff, Message, Model, ModelRequestParameters, ModelSettings}
-  alias ExAgent.{Permissions, RequestError, Store, Tool}
+  alias ExAgent.{Event, Permissions, PubSub, RequestError, Server, Store, Tool}
+  alias ExAgent.Continuation.{Frame, Record}
   alias ExAgent.Message.Part
+  alias ExAgent.Message.Part.User
+  alias ExAgent.Models.Fallback
   alias ExAgent.Models.ReqLLM, as: Adapter
   alias ExAgent.Test.{MCPHTTPServer, WAV}
 
@@ -20,6 +23,15 @@ defmodule ExAgent.ReqLLMGeminiTest do
     audio/m4a audio/l16 audio/opus audio/alaw audio/mulaw audio/webm
   )
   @audio_limit 1_048_576
+  @pdf_uri "https://generativelanguage.googleapis.com/v1beta/files/private-fixture-pdf"
+  @pdf_reference %{
+    "type" => "file_reference",
+    "version" => 1,
+    "provider" => "google",
+    "file_id" => @pdf_uri,
+    "media_type" => "application/pdf",
+    "size_bytes" => 40_000_000
+  }
   @empty %{"type" => "object", "properties" => %{}, "additionalProperties" => false}
   @object %{
     "type" => "object",
@@ -54,6 +66,14 @@ defmodule ExAgent.ReqLLMGeminiTest do
     end
 
     def changeset(data, attrs), do: data |> cast(attrs, [:value]) |> validate_required([:value])
+  end
+
+  defmodule SelectReferenceModel do
+    use ExAgent.Capability
+    defstruct [:model]
+
+    @impl true
+    def before_model_request(cap, request, _ctx), do: {:ok, %{request | model: cap.model}}
   end
 
   # --- fixtures ---------------------------------------------------------------
@@ -355,6 +375,392 @@ defmodule ExAgent.ReqLLMGeminiTest do
   end
 
   defp accounting(result), do: List.last(result.messages).usage.accounting
+
+  # --- Provider file references -----------------------------------------------
+
+  for mode <- [:buffered, :stream] do
+    @file_reference_mode mode
+    @tag :file_reference
+    test "gemini #{mode}: the stock encoder accepts a hosted PDF reference" do
+      url = serve(@file_reference_mode, [final("read"), final("read again")])
+      agent = ExAgent.new(model: model(url))
+      stream? = @file_reference_mode == :stream
+
+      assert {:ok, %{output: "read", messages: history}} =
+               ExAgent.run(agent, [@pdf_reference],
+                 stream_text: stream?,
+                 max_history_bytes: 8192
+               )
+
+      assert [%Message.Request{parts: [%Part.User{content: [@pdf_reference]}]} | _] = history
+      assert {:ok, ^history} = history |> Message.to_json() |> Message.from_json()
+
+      assert {:ok, %{output: "read again"}} =
+               ExAgent.run(agent, "Read the same document.",
+                 message_history: history,
+                 stream_text: stream?,
+                 max_history_bytes: 8192
+               )
+
+      assert [{_, first, _}, {_, second, _}] = requests()
+
+      assert model_parts(first, "user") == [pdf_wire()]
+      assert model_parts(second, "user") == [pdf_wire(), %{"text" => "Read the same document."}]
+    end
+  end
+
+  @tag :file_reference
+  test "direct model dispatch canonicalizes atom labels in a projected reference" do
+    gemini = model(serve(:buffered, [final("read")]))
+
+    reference = %{
+      type: :file_reference,
+      version: 1,
+      provider: :google,
+      file_id: @pdf_uri,
+      media_type: "application/pdf",
+      size_bytes: 40_000_000
+    }
+
+    history = [Message.new_request([%User{content: [reference]}])]
+
+    assert {:ok, %Message.Response{}, ^gemini} =
+             Model.request(gemini, history, %ModelSettings{}, %ModelRequestParameters{})
+
+    assert [{_, request, _}] = requests()
+    assert model_parts(request, "user") == [pdf_wire()]
+  end
+
+  @tag :file_reference
+  test "file references are versioned and spend the retained metadata budget" do
+    agent = ExAgent.new(model: model(serve(:buffered, [])))
+    assert User.file_reference(:google, @pdf_uri, "application/pdf", 40_000_000) == @pdf_reference
+
+    atoms = %{@pdf_reference | "type" => :file_reference, "provider" => :google}
+    assert {:ok, [@pdf_reference]} = User.normalize_content([atoms])
+
+    for bad <- [
+          %{@pdf_reference | "version" => 2},
+          %{@pdf_reference | "provider" => nil},
+          %{@pdf_reference | "file_id" => "private\nURI"},
+          %{@pdf_reference | "media_type" => "invalid"},
+          %{@pdf_reference | "size_bytes" => 0},
+          %{@pdf_reference | "size_bytes" => 9_007_199_254_740_992},
+          Map.put(@pdf_reference, "data", "cGRm"),
+          Map.put(@pdf_reference, :provider, :google),
+          %{"type" => "file", "file_id" => @pdf_uri}
+        ] do
+      assert {:error, %{reason: {:invalid_prompt_part, 1}, partial: %{request_count: 0}}} =
+               ExAgent.run(agent, [%{"type" => "text", "text" => "Read it."}, bad])
+    end
+
+    history = [Message.new_request([%User{content: [@pdf_reference]}])]
+
+    for {prompt, options} <- [{[@pdf_reference], []}, {"Read it.", [message_history: history]}] do
+      assert {:error,
+              %{
+                reason: {:retention_limit_exceeded, %{boundary: :input, bytes: bytes, limit: 64}},
+                partial: %{request_count: 0}
+              }} = ExAgent.run(agent, prompt, [{:max_history_bytes, 64} | options])
+
+      assert bytes < @pdf_reference["size_bytes"]
+    end
+
+    assert [] = requests()
+  end
+
+  @tag :file_reference
+  test "file references reject the effective provider and mixed Fallback trees before dispatch" do
+    url = serve(:buffered, [])
+    gemini = model(url)
+    other = Adapter.new(model: "openai:gpt-6-luna", base_url: url <> "/v1", api_key: "synthetic")
+    mixed = Fallback.new(models: [gemini, Fallback.new(models: [gemini, other])])
+    mismatch = :file_reference_provider_mismatch
+
+    for candidate <- [other, mixed], streamed? <- [false, true] do
+      agent = ExAgent.new(model: gemini, capabilities: [%SelectReferenceModel{model: candidate}])
+
+      assert {:error,
+              %{
+                reason: {:model_request_failed, %RequestError{reason: ^mismatch}},
+                partial: %{request_count: 0}
+              }} = ExAgent.run(agent, [@pdf_reference], stream_text: streamed?)
+    end
+
+    history = [Message.new_request([%User{content: [@pdf_reference]}])]
+    params = %ModelRequestParameters{}
+
+    for candidate <- [other, mixed] do
+      assert {:error, %RequestError{reason: ^mismatch}} =
+               Model.request(candidate, history, %ModelSettings{}, params)
+
+      assert [{:error, %RequestError{reason: ^mismatch}}] =
+               candidate
+               |> Model.request_stream(history, %ModelSettings{}, params)
+               |> Enum.to_list()
+
+      assert {:error, %RequestError{reason: ^mismatch}} =
+               Model.validate_resume(candidate, history, %ModelSettings{}, params)
+    end
+
+    assert {:error, %RequestError{reason: ^mismatch}} =
+             Fallback.request(mixed, history, %ModelSettings{}, params)
+
+    assert [] = requests()
+  end
+
+  @tag :file_reference
+  test "a same-provider reference still requires a qualified profile, input modality and MIME" do
+    url = serve(:buffered, [])
+    gemini = model(url)
+    {:ok, resolved} = ReqLLM.model(gemini.model)
+    no_pdf = %{gemini | model: %{resolved | modalities: %{input: [:text], output: [:text]}}}
+
+    for {candidate, reference} <- [
+          {model(url, profile: :text_v1), @pdf_reference},
+          {no_pdf, @pdf_reference},
+          {gemini, %{@pdf_reference | "media_type" => "audio/wav"}}
+        ] do
+      assert {:error,
+              %{
+                reason:
+                  {:model_request_failed, %RequestError{reason: {:unsupported, :file_reference}}},
+                partial: %{request_count: 0}
+              }} = ExAgent.run(ExAgent.new(model: candidate), [reference])
+    end
+
+    assert [] = requests()
+  end
+
+  @tag :file_reference
+  test "a same-provider Fallback sends the reference and exported events redact it" do
+    gemini = model(serve(:buffered, [final("read")]))
+    fallback = Fallback.new(models: [gemini, Fallback.new(models: [gemini])])
+    agent = ExAgent.new(model: fallback)
+
+    server = start_supervised!({Server, agent: agent, pubsub: :local})
+    assert {:ok, %{agent_id: id, namespace: ns}} = Server.health(server)
+    :ok = PubSub.subscribe(PubSub.normalize(:local), Event.agent_topic(id, ns))
+
+    assert {:ok, %{output: "read", request_count: 1}} = Server.chat(server, [@pdf_reference])
+    assert_received {:exagent_event, %Event{type: :run_started} = started}
+    assert_received {:exagent_event, %Event{type: :run_finished} = finished}
+
+    for event <- [started, finished] do
+      assert Jason.encode!(event) =~ @pdf_uri
+      refute Jason.encode!(Event.strip_content(event)) =~ @pdf_uri
+    end
+
+    assert [%{"parts" => []}] =
+             ExAgent.Observability.OpenTelemetry.prompt_messages([@pdf_reference])
+
+    assert [{_, request, _}] = requests()
+    assert model_parts(request, "user") == [pdf_wire()]
+  end
+
+  @tag :file_reference
+  test "a handoff forwards only explicitly granted file references that fit the view" do
+    for {options, forwarded?} <- [
+          {[share_images: true, share_audio: true], false},
+          {[share_file_references: true, max_history_bytes: 256], false},
+          {[share_file_references: true], true}
+        ] do
+      gemini = model(serve(:buffered, [route_pdf(), final("read")]))
+      agent = pdf_router(gemini, ExAgent.new(model: gemini), options)
+
+      assert {:ok, %{output: "read", handoff_target: "pdf", request_count: 2}} =
+               ExAgent.run(agent, [@pdf_reference])
+
+      assert [{_, first, _}, {_, second, _}] = requests()
+      assert model_parts(first, "user") == [pdf_wire()]
+      assert [text | parts] = model_parts(second, "user")
+      assert text["text"] =~ "[file attachment]"
+      refute text["text"] =~ @pdf_uri
+      assert parts == if(forwarded?, do: [pdf_wire()], else: [])
+    end
+  end
+
+  @tag :file_reference
+  test "an authorized handoff checks a model substituted by the destination's hook" do
+    url = serve(:buffered, [route_pdf()])
+    gemini = model(url)
+    other = Adapter.new(model: "openai:gpt-6-luna", base_url: url <> "/v1", api_key: "synthetic")
+    target = ExAgent.new(model: gemini, capabilities: [%SelectReferenceModel{model: other}])
+    agent = pdf_router(gemini, target, share_file_references: true)
+
+    assert {:error,
+            %{
+              reason:
+                {:model_request_failed, %RequestError{reason: :file_reference_provider_mismatch}},
+              partial: %{request_count: 1}
+            }} = ExAgent.run(agent, [@pdf_reference])
+
+    assert [{_, first, _}] = requests()
+    assert model_parts(first, "user") == [pdf_wire()]
+  end
+
+  for backend <- [:ets, :postgres, :segments] do
+    @file_reference_store backend
+    @tag :file_reference
+    if backend != :ets, do: @tag(:postgres)
+
+    test "C7 #{backend}: authorized file references survive approval and restore" do
+      {store, durability} = pdf_store(@file_reference_store)
+
+      url =
+        serve(:buffered, [
+          route_pdf(),
+          turn(calls: [call(~s({"arguments":{"value":7}}), signature: "pdf-effect")]),
+          final("read")
+        ])
+
+      gemini = model(url)
+      target = ExAgent.new(model: gemini, tools: [%{tool() | requires_approval: true}])
+      agent = pdf_router(gemini, target, share_file_references: true)
+
+      reference =
+        User.file_reference(:google, url <> "/files/c7-private", "application/pdf", 40_000_000)
+
+      config = pdf_continuation(store, durability)
+      options = [continuation: config]
+
+      assert {:ok, %{status: :paused, handoff_target: "pdf", request_count: 2}} =
+               ExAgent.run(agent, [reference], options)
+
+      assert [{_, first, _}, {_, second, _}] = requests()
+      assert model_parts(first, "user") == [pdf_wire(reference)]
+      assert pdf_wire(reference) in model_parts(second, "user")
+      refute_received {:effect, _, _}
+
+      assert {:ok, [approval]} = Continuation.pending(store, config.id)
+
+      assert {:ok, %{continuation: ready}} =
+               Continuation.decide(store, approval, :approve,
+                 actor: :trusted,
+                 authorize: fn :trusted, :approve, _ -> {:ok, "human"} end
+               )
+
+      assert {:ok, saved} = Store.load_record(store, :agent, config.id)
+      history = saved["snapshot"]["message_history"]
+
+      assert {:ok, [%Message.Request{parts: [%User{content: [^reference]}]} | _]} =
+               Message.from_json(history)
+
+      frame_path = ~w(execution progress runtime)
+      frame = get_in(saved, frame_path)
+      journal = frame["handoff"]
+      assert [text, ^reference] = journal["view"]
+      assert [%{"share_file_references" => true} = transfer] = journal["transfers"]
+
+      # A matching digest alone cannot authorize a different reference.
+      forged_view = [text, %{reference | "file_id" => url <> "/files/forged"}]
+      {:ok, hash} = Record.digest(forged_view)
+
+      forged = %{
+        journal
+        | "view" => forged_view,
+          "transfers" => [%{transfer | "view_hash" => hash}]
+      }
+
+      altered = put_in(saved, frame_path ++ ["handoff"], forged)
+      assert :ok = Frame.validate(get_in(altered, frame_path))
+
+      assert {:error, :invalid_continuation_handoff} =
+               Frame.restore(ExAgent.Run.init_state(agent, nil, []), altered, config)
+
+      ungranted =
+        put_in(frame, ["handoff", "transfers"], [Map.delete(transfer, "share_file_references")])
+
+      assert {:error, _} = Frame.validate(ungranted)
+
+      changed = pdf_router(gemini, target, share_file_references: false)
+
+      assert {:error, %{reason: :continuation_handoff_catalog_changed}} =
+               ExAgent.resume(changed, ready, options)
+
+      {:ok, resolved} = ReqLLM.model(gemini.model)
+      without_pdf = update_in(resolved.modalities[:input], &List.delete(&1, :pdf))
+      target_without_pdf = %{target | model: %{gemini | model: without_pdf}}
+      incapable = pdf_router(gemini, target_without_pdf, share_file_references: true)
+
+      assert {:error,
+              %{
+                reason:
+                  {:model_request_failed, %RequestError{reason: {:unsupported, :file_reference}}}
+              }} = ExAgent.resume(incapable, ready, options)
+
+      assert {:ok, ^saved} = Store.load_record(store, :agent, config.id)
+      assert [] = requests()
+      refute_received {:effect, _, _}
+
+      assert {:ok, %{output: "read", handoff_target: "pdf", request_count: 3, tool_calls: 2}} =
+               ExAgent.resume(agent, ready, options)
+
+      assert_received {:effect, _, %{"value" => 7}}
+      assert [{_, resumed, _}] = requests()
+      assert pdf_wire(reference) in model_parts(resumed, "user")
+      assert {:error, %{reason: :continuation_conflict}} = ExAgent.resume(agent, ready, options)
+      assert [] = requests()
+      refute_received {:effect, _, _}
+    end
+  end
+
+  defp pdf_wire(reference \\ @pdf_reference) do
+    %{"fileData" => %{"fileUri" => reference["file_id"], "mimeType" => reference["media_type"]}}
+  end
+
+  defp route_pdf do
+    turn(calls: [call(~s({"arguments":{}}), name: "transfer_to_pdf", signature: "pdf-route")])
+  end
+
+  defp pdf_router(gemini, target, options) do
+    handoff =
+      Handoff.new([id: "pdf", description: "Read the attachment", agent: target] ++ options)
+
+    ExAgent.new(model: gemini, handoffs: [handoff])
+  end
+
+  defp pdf_store(:ets) do
+    start_supervised!({Store.ETS, name: __MODULE__})
+    {Store.scoped({Store.ETS, __MODULE__}, "gemini-pdf"), :ephemeral}
+  end
+
+  defp pdf_store(backend) do
+    repo = ExAgent.TestRepo
+    namespace = ExAgent.Run.new_id("gemini-pdf")
+
+    if backend == :segments do
+      table = String.replace(namespace, "-", "_")
+      :ok = Store.Postgres.migrate(repo, table)
+
+      for stmt <- Store.Postgres.migration_sql(:up, version: 3, table: table),
+          do: repo.query!(stmt, [], log: false)
+
+      on_exit(fn ->
+        for version <- [4, 2, 1],
+            stmt <- Store.Postgres.migration_sql(:down, version: version, table: table),
+            do: repo.query!(stmt, [], log: false)
+      end)
+
+      {Store.scoped({Store.Postgres, {repo, table: table, segments: true}}, namespace), :durable}
+    else
+      {Store.scoped({Store.Postgres, repo}, namespace), :durable}
+    end
+  end
+
+  defp pdf_continuation(store, durability) do
+    %{
+      store: store,
+      id: "pdf-reference",
+      durability: durability,
+      expires_at: nil,
+      lease_ms: 60_000,
+      definition: %{"id" => "pdf-fixture", "version" => "1"},
+      policy: %{"id" => "review", "version" => "1"},
+      model_ref: %{"id" => @model_id, "version" => "1"},
+      model_codec: Adapter.codec()
+    }
+  end
 
   # --- Inline audio input ------------------------------------------------------
 

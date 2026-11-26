@@ -95,7 +95,10 @@ defmodule ExAgent.Model do
   and explicit.
   """
 
-  alias ExAgent.{Message, ModelSettings, ModelRequestParameters}
+  alias ExAgent.{Message, ModelSettings, ModelRequestParameters, RequestError}
+  alias ExAgent.Message.FileReference
+  alias ExAgent.Models.Fallback
+  alias ExAgent.Models.ReqLLM, as: ReqAdapter
 
   @type model :: struct()
   @type messages :: [Message.t()]
@@ -245,19 +248,62 @@ defmodule ExAgent.Model do
 
   @doc false
   def validate_resume(%mod{} = model, messages, settings, params) do
-    if resume_preflight?(model) do
-      case mod.validate_resume(model, messages, settings, params) do
-        :ok -> :ok
-        {:error, _} = error -> error
-        _ -> {:error, :invalid_model_continuation_preflight}
+    with :ok <- validate_file_references(model, messages) do
+      if resume_preflight?(model) do
+        case mod.validate_resume(model, messages, settings, params) do
+          :ok -> :ok
+          {:error, _} = error -> error
+          _ -> {:error, :invalid_model_continuation_preflight}
+        end
+      else
+        {:error, :model_continuation_preflight_required}
       end
-    else
-      {:error, :model_continuation_preflight_required}
     end
   rescue
     _ -> {:error, :invalid_model_continuation_preflight}
   catch
     _, _ -> {:error, :invalid_model_continuation_preflight}
+  end
+
+  @doc false
+  def validate_file_references(model, messages) do
+    case FileReference.requirements(messages) do
+      {:ok, []} ->
+        :ok
+
+      {:ok, requirements} ->
+        with :ok <- validate_for_run(model), do: validate_file_targets(model, requirements)
+
+      :error ->
+        {:error, RequestError.wrap(:invalid_file_reference)}
+    end
+  end
+
+  # Unlike foreign response history, a user reference cannot be made portable
+  # by dropping provider-specific data or skipping an incompatible candidate.
+  defp validate_file_targets(%Fallback{models: models}, requirements) do
+    Enum.reduce_while(models, :ok, fn model, :ok ->
+      case validate_file_targets(model, requirements) do
+        :ok -> {:cont, :ok}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp validate_file_targets(%ReqAdapter{} = model, requirements),
+    do: ReqAdapter.validate_file_references(model, requirements)
+
+  defp validate_file_targets(model, requirements) do
+    provider = system(model)
+
+    reason =
+      if Enum.any?(requirements, fn {owner, _} -> owner != provider end),
+        do: :file_reference_provider_mismatch,
+        else: {:unsupported, :file_reference}
+
+    {:error, RequestError.wrap(reason)}
+  catch
+    _, _ -> {:error, RequestError.wrap(:invalid_model_identity)}
   end
 
   # --- dispatch ------------------------------------------------------------
@@ -298,25 +344,27 @@ defmodule ExAgent.Model do
   end
 
   def request(%mod{} = model, messages, settings, params) do
-    ExAgent.Fixture.Dispatch.run(:sync, model, messages, settings, params, fn ->
-      params = %{params | fixture: nil}
-      {observation, params} = attempt_observation(model, params)
+    with :ok <- validate_file_references(model, messages) do
+      ExAgent.Fixture.Dispatch.run(:sync, model, messages, settings, params, fn ->
+        params = %{params | fixture: nil}
+        {observation, params} = attempt_observation(model, params)
 
-      ModelAttempt.buffered(observation, model, messages, fn ->
-        with :ok <- check_observed_dispatch(observation, params.deadline) do
-          case mod.request(model, messages, settings, params) do
-            {:ok, %Message.Response{} = response, %_{} = updated} ->
-              {:ok, normalize_response(response), updated}
+        ModelAttempt.buffered(observation, model, messages, fn ->
+          with :ok <- check_observed_dispatch(observation, params.deadline) do
+            case mod.request(model, messages, settings, params) do
+              {:ok, %Message.Response{} = response, %_{} = updated} ->
+                {:ok, normalize_response(response), updated}
 
-            {:error, reason} ->
-              {:error, ExAgent.RequestError.wrap(reason)}
+              {:error, reason} ->
+                {:error, ExAgent.RequestError.wrap(reason)}
 
-            _ ->
-              {:error, ExAgent.RequestError.wrap(:invalid_model_result)}
+              _ ->
+                {:error, ExAgent.RequestError.wrap(:invalid_model_result)}
+            end
           end
-        end
+        end)
       end)
-    end)
+    end
   end
 
   @spec request_stream(model(), messages, ModelSettings.t() | nil, ModelRequestParameters.t()) ::
@@ -337,33 +385,37 @@ defmodule ExAgent.Model do
       fn ->
         {:open,
          fn ->
-           Code.ensure_loaded(mod)
+           with :ok <- validate_file_references(model, messages) do
+             Code.ensure_loaded(mod)
 
-           ExAgent.Fixture.Dispatch.run(:stream, model, messages, settings, params, fn ->
-             params = %{params | fixture: nil}
+             ExAgent.Fixture.Dispatch.run(:stream, model, messages, settings, params, fn ->
+               params = %{params | fixture: nil}
 
-             if function_exported?(mod, :request_stream, 4) do
-               {observation, params} = attempt_observation(model, params)
+               if function_exported?(mod, :request_stream, 4) do
+                 {observation, params} = attempt_observation(model, params)
 
-               ModelAttempt.stream(observation, model, messages, fn ->
-                 with :ok <- check_observed_dispatch(observation, params.deadline) do
-                   case mod.request_stream(model, messages, settings, params) do
-                     {:error, _} = error ->
-                       [error]
+                 ModelAttempt.stream(observation, model, messages, fn ->
+                   with :ok <- check_observed_dispatch(observation, params.deadline) do
+                     case mod.request_stream(model, messages, settings, params) do
+                       {:error, _} = error ->
+                         [error]
 
-                     stream ->
-                       if Enumerable.impl_for(stream),
-                         do: Stream.map(stream, &sanitize_terminal/1),
-                         else: [{:error, :invalid_model_result}]
+                       stream ->
+                         if Enumerable.impl_for(stream),
+                           do: Stream.map(stream, &sanitize_terminal/1),
+                           else: [{:error, :invalid_model_result}]
+                     end
+                   else
+                     {:error, _} = error -> [error]
                    end
-                 else
-                   {:error, _} = error -> [error]
-                 end
-               end)
-             else
-               [{:error, {:unsupported, :streaming}}]
-             end
-           end)
+                 end)
+               else
+                 [{:error, {:unsupported, :streaming}}]
+               end
+             end)
+           else
+             {:error, _} = error -> [error]
+           end
          end}
       end,
       &stream_next/1,

@@ -8,8 +8,8 @@ defmodule ExAgent.Handoff do
   tool name. The destination starts after the batch settles successfully.
 
   The destination receives a bounded, provider-neutral history view.
-  Set `:share_images` or `:share_audio` to grant the corresponding
-  attachment access to this destination. Both default to false.
+  Set `:share_images`, `:share_audio` or `:share_file_references` to grant
+  access to those attachments. Each grant defaults to false.
   """
 
   alias ExAgent.{Options, Tool}
@@ -17,9 +17,16 @@ defmodule ExAgent.Handoff do
   alias ExAgent.Run.Config
 
   @enforce_keys [:id, :agent, :description]
-  @derive {Inspect, only: [:id, :share_images, :share_audio, :max_history_bytes]}
+  @derive {Inspect,
+           only: [:id, :share_images, :share_audio, :share_file_references, :max_history_bytes]}
   defstruct @enforce_keys ++
-              [policy: nil, share_images: false, share_audio: false, max_history_bytes: 65_536]
+              [
+                policy: nil,
+                share_images: false,
+                share_audio: false,
+                share_file_references: false,
+                max_history_bytes: 65_536
+              ]
 
   @type t :: %__MODULE__{
           id: String.t(),
@@ -28,6 +35,7 @@ defmodule ExAgent.Handoff do
           policy: %{required(String.t()) => String.t()} | nil,
           share_images: boolean(),
           share_audio: boolean(),
+          share_file_references: boolean(),
           max_history_bytes: pos_integer()
         }
 
@@ -41,6 +49,11 @@ defmodule ExAgent.Handoff do
   Each transfer needs its own grant. The view omits audio filenames and
   keeps only clips that fit its attachment budget alongside any images.
   A request carrying audio requires support from the effective model.
+
+  `:share_file_references` grants provider file references from the latest
+  turn input under the same attachment budget. Grant access only when the
+  destination's credentials may use the file. The effective model still
+  has to support the owning provider and file type.
 
   In a root continuation, `:policy` versions this destination's guardrails.
   It is a map with string keys `"id"` and `"version"`. If omitted, the
@@ -59,6 +72,7 @@ defmodule ExAgent.Handoff do
           policy: nil,
           share_images: false,
           share_audio: false,
+          share_file_references: false,
           max_history_bytes: 65_536
         ],
         [:id, :agent, :description]
@@ -104,6 +118,13 @@ defmodule ExAgent.Handoff do
     Options.check!(is_boolean(entry.share_audio), "Handoff", :share_audio, "a boolean")
 
     Options.check!(
+      is_boolean(entry.share_file_references),
+      "Handoff",
+      :share_file_references,
+      "a boolean"
+    )
+
+    Options.check!(
       is_nil(entry.policy) or Record.reference?(entry.policy),
       "Handoff",
       :policy,
@@ -134,6 +155,13 @@ defmodule ExAgent.Handoff do
 
   @doc false
   def tools(entries), do: Enum.map(entries, &tool/1)
+
+  @doc false
+  def attachment_grants(%__MODULE__{} = entry) do
+    for key <- [:share_audio, :share_file_references], Map.fetch!(entry, key), into: %{} do
+      {Atom.to_string(key), true}
+    end
+  end
 
   @doc """
   Return the tool offered for this destination. Pass it as `:tool` to

@@ -203,6 +203,7 @@ defmodule ExAgent.Message.Transcript do
       case part[:type] || part["type"] do
         type when type in [:text, "text"] -> part[:text] || part["text"] || ""
         type when type in [:file, "file"] -> "[file #{part[:filename] || part["filename"] || ""}]"
+        type when type in [:file_reference, "file_reference"] -> "[file attachment]"
         _ -> "[image]"
       end
     end)

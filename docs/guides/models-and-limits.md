@@ -365,8 +365,8 @@ Prompt text and content-part fields, including filenames and URLs, must be
 valid UTF-8. Decode text in its source encoding or wrap binary files in a
 file part using `Base.encode64/1`.
 
-Parts are `text`, `image_url` (`http`, `https` or `data` URL), `image` and
-`file` (base64 data). The list is checked and stored with string keys before
+Parts are `text`, `image_url` (`http`, `https` or `data` URL), `image`,
+`file` (Base64 data) and `file_reference`. The list is checked and stored with string keys before
 any request; an invalid part fails with `{:invalid_prompt_part, index}` and an
 empty list with `:invalid_prompt`. The model then accepts or rejects each
 modality before IO: images need `:image` in the model's input modalities, and
@@ -384,6 +384,51 @@ Chat and the OpenAI `:text_v1` profile accept only images.
 
 Use the host's upload limit when reading a file. Base64 adds roughly one
 third to its byte size before history encoding.
+
+### Attach a provider-hosted PDF to a Gemini turn
+
+Use the URI returned by Gemini's Files API for a ready PDF. Pass the
+reference with a Google model on `:gemini_v1` whose catalogue lists
+`:pdf` as an input modality.
+
+```elixir
+alias ExAgent.Message.Part.User
+
+agent = ExAgent.new(model: "google:gemini-3.5-flash-lite")
+reference = User.file_reference(:google, pdf_uri, "application/pdf", pdf_size_bytes)
+ExAgent.run(agent, [%{type: :text, text: "Summarize the report."}, reference])
+```
+
+The part is a portable map with `type: "file_reference"`, `version: 1`,
+`provider`, `file_id`, `media_type` and `size_bytes`. ExAgent bounds
+and validates the metadata. The ID is an opaque URI or ID of up to 2,048
+UTF-8 bytes. The host supplies the positive declared size in bytes. Gemini
+receives the URI and MIME in `fileData`.
+
+Verify ownership, validity, file size and access for the effective
+credential scope before running or resuming. Keep the file available under
+that scope for later turns, Fallback attempts and authorized handoffs. The
+history budget, handoff budget and C7 storage account for the retained
+metadata. Provider usage depends on the document. Restoring a history or
+continuation reads the reference from the record. The PDF stays at Gemini.
+
+`RequestError.reason` is `:file_reference_provider_mismatch` if the effective
+model or any Fallback leaf has a different provider. `{:unsupported,
+:file_reference}` identifies an unqualified transport, input modality or MIME.
+Both failures precede model dispatch. `foreign_history: :portable` does not
+change the ownership of a file reference.
+
+Keep the full JSON history and C7 records in the host's trust boundary.
+Text projections omit the ID. Export events with `ExAgent.Event.strip_content/1`.
+When a cassette explicitly stores requests, use its `:redact_request` policy
+before sharing it. [Sharing with a specialist](coordination.md#share-provider-file-references-with-a-destination)
+
+Buffered and streamed requests were verified offline with stock ReqLLM 1.31.0.
+The live `:gemini_file_reference` test is opt-in. It expects a ready,
+synthetic PDF containing invoice number `INV-2026-0042` and its URI and size
+in `EXAGENT_LIVE_GEMINI_PDF_URI` and `EXAGENT_LIVE_GEMINI_PDF_SIZE_BYTES`.
+Select Google with `EXAGENT_LIVE_PROVIDERS=google` and enable the test with
+`EXAGENT_LIVE_GEMINI_PDF_REFERENCE=1`.
 
 ### Attach audio to a Gemini turn
 

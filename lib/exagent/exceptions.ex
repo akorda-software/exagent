@@ -27,6 +27,12 @@ defmodule ExAgent.RequestError do
   with `reason: {:attachment_limit, :audio}`. The profile, catalogue and MIME
   checks for audio use `reason: {:unsupported, :modality}`.
 
+  A provider file reference on a model or Fallback leaf of another provider
+  fails before dispatch with `reason: :file_reference_provider_mismatch`.
+  An unqualified transport, profile or MIME fails with
+  `reason: {:unsupported, :file_reference}`. Malformed reference metadata
+  in a model request projection fails with `reason: :invalid_file_reference`.
+
   An adapter reports a terminal response that is not `:stop` or `:tool_calls`
   as `reason: {:incomplete_response, finish_reason}` with the response in
   `partial_response`; the run turns it into

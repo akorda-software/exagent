@@ -258,8 +258,12 @@ defmodule ExAgent.Models.Fallback do
   end
 
   defp check_capabilities(model, messages, params) do
-    with {:error, reason} <- ModelProfile.check_request(profile(model), messages, params),
-         do: {:error, own_error(reason)}
+    with :ok <- Model.validate_file_references(model, messages),
+         :ok <- ModelProfile.check_request(profile(model), messages, params) do
+      :ok
+    else
+      {:error, reason} -> {:error, own_error(reason)}
+    end
   end
 
   defp preflight_tree?(%__MODULE__{models: [_ | _] = models}),

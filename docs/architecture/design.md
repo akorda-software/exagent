@@ -382,6 +382,8 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
 - Retención en bytes EFT post-decode (no tokens/JSON/RAM): P por payload, H por historia, 1 B..64 MiB.
   Los adjuntos de entrada forman parte del prompt canónico y consumen H en
   la admisión. El host controla formato y tamaño del archivo antes de crear el prompt.
+  Las referencias a archivos de proveedor consumen el tamaño del término
+  retenido. El tamaño declarado describe el archivo que conserva el proveedor.
 - Stream acotado: fragmento ≤ 64 KiB, acumulado ≤ min(P, 1 MiB), ≤ 4 096 fragmentos por petición.
 - Deadline absoluto monotónico; descendientes solo lo acortan; no interrumpe callbacks del host.
 - Instrucciones se anteponen a la historia canónica solo en el primer turno; `params.instructions` es metadata.
@@ -783,7 +785,7 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   - `total_timeout`: 120 000 ms por defecto en buffered y en stream, 1..300 000; no hereda `config :req_llm`.
   - El guardian aplica `min(deadline del run, plazo de la operación)`.
 - Stream: solo con perfil de tools, sin `http_options[:adapter]` y con `max_tokens` de 1..4096 (4096 por defecto). El `on_thinking` stock alimenta `{:thinking_delta, text}` dentro de los mismos límites.
-- Entrada: texto o partes `text`/`image_url`/`image`/`file`. Un `image_url` con URL `data:` base64 de imagen se envía como bytes (fuente base64 en Anthropic); otra URL `data:` falla con `:invalid_image_url` antes de IO. Una imagen exige la modalidad `:image`. Un PDF exige la modalidad `:pdf` y un transporte que envíe documentos: provider openrouter, anthropic o google, u openai con perfil `:openai_responses_v1` (`input_file` stock). OpenAI Chat y `:text_v1` sobre openai lo rechazan con `{:unsupported, :modality}`.
+- Entrada: texto o partes `text`/`image_url`/`image`/`file`/`file_reference`. Un `image_url` con URL `data:` base64 de imagen se envía como bytes (fuente base64 en Anthropic); otra URL `data:` falla con `:invalid_image_url` antes de IO. Una imagen exige la modalidad `:image`. Un PDF inline exige la modalidad `:pdf` y un transporte que envíe documentos: provider openrouter, anthropic o google, u openai con perfil `:openai_responses_v1` (`input_file` stock). OpenAI Chat y `:text_v1` sobre openai lo rechazan con `{:unsupported, :modality}`.
   - Solo `:gemini_v1` de Google con `:audio` en la entrada del catálogo
     admite audio. La parte portable `file` lleva Base64 y un MIME exacto
     de la lista `audio/wav`, `audio/mp3`, `audio/aiff`, `audio/aac`,
@@ -794,6 +796,14 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
     1 MiB exacto por archivo en buffered, stream y preflight C7. La historia y el
     checkpoint cuentan la parte Base64 completa. El host valida el formato
     del audio y su duración.
+  - `file_reference` v1 guarda proveedor, URI o ID, MIME y tamaño declarado.
+    `Message.Part.User.file_reference/4` construye la parte canónica.
+    El primer transporte admite PDF en Google con `:gemini_v1` y
+    `:pdf` en la entrada del catálogo. El códec usa
+    `ReqLLM.Message.ContentPart.owned_file_id/3`. Stock emite
+    `fileData` con `fileUri` y MIME. Historial y C7 leen y escriben la
+    referencia. El host comprueba vigencia y acceso para las credenciales
+    efectivas en cada uso y mantiene el archivo disponible en el proveedor.
 - `prompt_cache`:
   - OpenRouter: `true` o `[ttl: "5m" | "1h"]` añade `cache_control` al último mensaje system y al último mensaje.
   - OpenAI: `true` (caché automática) o `[key: k]` envía `prompt_cache_key`.
@@ -806,6 +816,12 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
     `{:unsupported, :modality}`. Un archivo excesivo da
     `{:attachment_limit, :audio}` y los datos vacíos o Base64 inválido
     dan `:invalid_file_data` en el códec del modelo.
+  - Una referencia de otro proveedor falla con
+    `:file_reference_provider_mismatch`. Un transporte, perfil, MIME o
+    modalidad sin soporte da `{:unsupported, :file_reference}`. Una
+    referencia mal formada en una proyección da `:invalid_file_reference`.
+    La admisión comprueba el modelo efectivo y todas las hojas Fallback.
+    El preflight C7 aplica el mismo control antes del claim o del intent.
   - Del proveedor: `reason: :model_request_failed` con `status`, `retry_after_ms` y `transport`, o bien `{:timeout, :total}`.
   - Un finish distinto de stop/tool_calls da `{:incomplete_response, finish}`, con `partial_response` validada o nil.
 
@@ -1470,11 +1486,12 @@ o `:load` si falta en el mapa `:model_codec`. El diagnóstico usa solo los nombr
 dueño. Verifica el terminal del modelo y los resultados de las llamadas.
 Conserva la instantánea canónica y anota destino, huella, argumentos
 autorizados, política y frontera del historial. La huella y el intent de
-la tool ligan el permiso de audio. El CAS comprueba que los clips sean
+la tool ligan los permisos de audio y de referencias a archivos. El CAS
+comprueba que los clips y las referencias sean
 una subsecuencia de la entrada de la fase. Guarda el hash de la vista y
 la decisión de entrada ligada a esa vista, si hay guardrail. Un veto cierra en
 `finish` sin petición al sucesor. Tras perder un acuse, la reanudación usa
-la vista y la decisión confirmadas. La lectura coteja el audio con la
+la vista y la decisión confirmadas. La lectura coteja los adjuntos concedidos con la
 entrada canónica y los permisos de la ruta. El modelo del origen queda
 en el mismo registro.
 La reanudación compara el catálogo y sus políticas antes del códec y del
@@ -1849,9 +1866,12 @@ vista acotada de texto y, por opt-in de la entrada y capacidad del modelo,
 imágenes del último input y del lote. `:share_audio` da permiso por salto
 a clips del último input. Los clips conservan MIME y Base64. La vista
 redacta los nombres de audio. El texto puede mostrar los nombres de otros
-archivos. La suma del tamaño codificado de cada adjunto ocupa como máximo
-la mitad del presupuesto de la vista, con prioridad de imágenes. Antes
-de enviar, se exige `supports_audio_input` al modelo efectivo tras los hooks. Fallback lo
+archivos. `:share_file_references` permite reenviar las referencias del
+último input por salto. Su texto dice `[file attachment]` y omite el URI.
+La suma del tamaño codificado de cada adjunto ocupa como máximo
+la mitad del presupuesto de la vista, con prioridad de imágenes y luego
+audio. Antes de enviar se exige `supports_audio_input` al modelo efectivo
+tras los hooks. Fallback lo
 exige en todas sus hojas. La vista omite firmas, razonamiento y argumentos
 de tools. Los diagnósticos se convierten en avisos por estado.
 El host conserva el historial nativo. `run/3`,
@@ -2628,6 +2648,25 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Loopback HTTP y un proceso stdio cubren el TTL,
   los límites, la rotación, el cambio de sesión y la invalidación. ETS
   y PostgreSQL privado ejercen la detección de cambios de esquema en C7.
+
+### 2026-11-26 — PDF por referencia de proveedor (ola 21, punto 8)
+
+- **Problema.** ReqLLM stock 1.31.0 codifica un PDF alojado con `fileData`.
+  La forma anterior con `file_id` se rechazaba en la admisión del prompt.
+- **Decisión.** Una parte `file_reference` v1 guarda el ID opaco y su
+  dueño, MIME y tamaño declarado. El control precede a la petición y
+  cubre el modelo efectivo y todas las hojas de Fallback. Cada destino
+  tiene su permiso y C7 certifica la vista admitida. La exportación sin
+  contenido omite la referencia.
+- **Alternativas.** Base64 obliga a materializar el archivo en cada historial.
+  Un ID sin dueño no permite validar el modelo o el traspaso antes del IO.
+- **Impacto y migración.** El host emite la referencia y verifica vigencia
+  y acceso bajo las credenciales activas. Los registros anteriores conservan
+  sus lectores y los catálogos sin el permiso nuevo conservan su huella.
+  [Migración](../guides/migration.md#use-gemini-provider-file-references)
+- **Evidencia.** Regresiones de HTTP y SSE contra el encoder stock,
+  admisión, privacidad y restauración con ETS y PostgreSQL privado.
+  El caso de Gemini real queda opt-in.
 
 ### 2026-11-26 — Diagnóstico de cuota y controles OTP (ola 20)
 

@@ -6,7 +6,7 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
   alias Backend.Message.ContentPart, as: Content
   alias Backend.Message.ReasoningDetails
   alias ExAgent.Message
-  alias ExAgent.Message.{Continuation, Part}
+  alias ExAgent.Message.{Continuation, FileReference, Part}
   alias ExAgent.Models.ReqLLMEnvelope, as: Envelope
 
   @envelope_instruction "All function calls must use one outer JSON object with an \"arguments\" object containing the declared parameters. For a function with no parameters, use {\"arguments\": {}}. Do not send declared parameters at the top level."
@@ -509,48 +509,52 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
 
   defp user_content!(parts, target) when is_list(parts) do
     Enum.map(parts, fn part ->
-      part = Continuation.metadata!(part)
-
-      case part do
-        %{"type" => "text", "text" => text} when is_binary(text) and map_size(part) == 2 ->
-          Content.text(text)
-
-        %{"type" => "image_url", "url" => url} when is_binary(url) and map_size(part) == 2 ->
-          image_allowed!(target)
-
-          case URI.parse(url).scheme do
-            scheme when scheme in ["http", "https"] -> Content.image_url(url)
-            "data" -> data_image!(url)
-            _ -> fail!(:invalid_image_url)
-          end
-
-        %{"type" => "image", "data" => data, "media_type" => media}
-        when is_binary(data) and is_binary(media) and map_size(part) == 3 ->
-          image_allowed!(target)
-          unless String.starts_with?(media, "image/"), do: fail!({:unsupported, :modality})
-
-          case Base.decode64(data) do
-            {:ok, bytes} -> Content.image(bytes, media)
-            :error -> fail!(:invalid_image_data)
-          end
-
-        %{"type" => "file", "data" => data, "media_type" => media} = file
-        when is_binary(data) and is_binary(media) ->
-          default_filename = if media == "application/pdf", do: "document.pdf", else: "audio"
-          {filename, rest} = Map.pop(file, "filename", default_filename)
-
-          unless map_size(rest) == 3 and is_binary(filename),
-            do: fail!({:unsupported, :request_part})
-
-          file_content!(data, filename, media, target)
-
-        _ ->
-          fail!({:unsupported, :request_part})
-      end
+      if FileReference.part?(part),
+        do: file_reference_content!(part, target),
+        else: inline_content!(Continuation.metadata!(part), target)
     end)
   end
 
   defp user_content!(_, _), do: fail!({:unsupported, :request_part})
+
+  defp inline_content!(part, target) do
+    case part do
+      %{"type" => "text", "text" => text} when is_binary(text) and map_size(part) == 2 ->
+        Content.text(text)
+
+      %{"type" => "image_url", "url" => url} when is_binary(url) and map_size(part) == 2 ->
+        image_allowed!(target)
+
+        case URI.parse(url).scheme do
+          scheme when scheme in ["http", "https"] -> Content.image_url(url)
+          "data" -> data_image!(url)
+          _ -> fail!(:invalid_image_url)
+        end
+
+      %{"type" => "image", "data" => data, "media_type" => media}
+      when is_binary(data) and is_binary(media) and map_size(part) == 3 ->
+        image_allowed!(target)
+        unless String.starts_with?(media, "image/"), do: fail!({:unsupported, :modality})
+
+        case Base.decode64(data) do
+          {:ok, bytes} -> Content.image(bytes, media)
+          :error -> fail!(:invalid_image_data)
+        end
+
+      %{"type" => "file", "data" => data, "media_type" => media} = file
+      when is_binary(data) and is_binary(media) ->
+        default_filename = if media == "application/pdf", do: "document.pdf", else: "audio"
+        {filename, rest} = Map.pop(file, "filename", default_filename)
+
+        unless map_size(rest) == 3 and is_binary(filename),
+          do: fail!({:unsupported, :request_part})
+
+        file_content!(data, filename, media, target)
+
+      _ ->
+        fail!({:unsupported, :request_part})
+    end
+  end
 
   # Stock sends an `image_url` as a URL source, and Anthropic rejects `data:` URLs
   # there (HTTP 400). Inline bytes take each provider's native form instead
@@ -583,6 +587,40 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
 
   def supports_audio_input?(:google, :gemini_v1, modalities), do: :audio in modalities
   def supports_audio_input?(_, _, _), do: false
+
+  def check_file_reference({owner, media_type}, provider, profile, modalities) do
+    cond do
+      owner != Atom.to_string(provider) ->
+        {:error, :file_reference_provider_mismatch}
+
+      provider == :google and profile == :gemini_v1 and media_type == "application/pdf" and
+          :pdf in modalities ->
+        :ok
+
+      true ->
+        {:error, {:unsupported, :file_reference}}
+    end
+  end
+
+  defp file_reference_content!(part, target) do
+    with {:ok, reference} <- FileReference.normalize(part),
+         media_type = reference["media_type"],
+         :ok <-
+           check_file_reference(
+             {reference["provider"], media_type},
+             target.provider,
+             target.profile,
+             target.input_modalities
+           ) do
+      Content.owned_file_id(reference["file_id"], target.provider,
+        media_type: media_type,
+        size: reference["size_bytes"]
+      )
+    else
+      :error -> fail!(:invalid_file_reference)
+      {:error, reason} -> fail!(reason)
+    end
+  end
 
   defp file_content!(data, filename, "application/pdf" = media, target) do
     unless document_transport?(target.provider, target.profile) and

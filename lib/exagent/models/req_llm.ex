@@ -686,6 +686,28 @@ defmodule ExAgent.Models.ReqLLM do
   def validate_resume(model, messages, settings, params),
     do: interaction(model, messages, settings, params, :preflight)
 
+  @doc false
+  def validate_file_references(model, requirements) do
+    with {:ok, resolved} <- Backend.model(model.model) do
+      profile = settle!(model).profile
+      modalities = (resolved.modalities || %{})[:input] || []
+
+      Enum.reduce_while(requirements, :ok, fn requirement, :ok ->
+        case HistoryCodec.check_file_reference(
+               requirement,
+               resolved.provider,
+               profile,
+               modalities
+             ) do
+          :ok -> {:cont, :ok}
+          {:error, reason} -> {:halt, {:error, RequestError.wrap(reason, resolved.provider)}}
+        end
+      end)
+    else
+      {:error, _} -> {:error, RequestError.wrap(:invalid_model, :req_llm)}
+    end
+  end
+
   # --- continuation binding --------------------------------------------------
 
   @impl true

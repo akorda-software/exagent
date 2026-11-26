@@ -3,7 +3,7 @@ defmodule ExAgent.Run.Handoff do
 
   alias ExAgent.{ExecutionScope, Handoff, Model, ModelProfile, Retention, Run}
   alias ExAgent.Continuation.{GuardrailEvidence, HandoffJournal, Record, Writer}
-  alias ExAgent.Message.{Part, Request, Response, Transcript}
+  alias ExAgent.Message.{FileReference, Part, Request, Response, Transcript}
   alias ExAgent.Run.{Capabilities, Config, Loop}
   alias ExAgent.Tool.{Content, Identity}
 
@@ -368,7 +368,7 @@ defmodule ExAgent.Run.Handoff do
 
   defp view(state, target, model, note, returns, limit) do
     user_parts =
-      if target.share_images or target.share_audio,
+      if target.share_images or target.share_audio or target.share_file_references,
         do: latest_user_parts(state.messages),
         else: []
 
@@ -378,7 +378,8 @@ defmodule ExAgent.Run.Handoff do
         else: []
 
     audio = if target.share_audio, do: forwardable_audio(user_parts), else: []
-    attachments = take_attachments(images ++ audio, div(limit, 2))
+    references = if target.share_file_references, do: FileReference.parts(user_parts), else: []
+    attachments = take_attachments(images ++ audio ++ references, div(limit, 2))
 
     text_bytes =
       case attachments do

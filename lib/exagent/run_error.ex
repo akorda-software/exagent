@@ -41,6 +41,10 @@ defmodule ExAgent.RunError do
   Offering an image-producing tool or replaying one of its image results on an
   unsupported model fails before dispatch with `{:unsupported, :image_tool_results}`.
 
+  A provider file reference with another owning provider fails before request
+  admission with `{:model_request_failed, %ExAgent.RequestError{reason: :file_reference_provider_mismatch}}`.
+  A Fallback checks every leaf. This rejection spends zero requests at that step.
+
   An invalid result schema in a tool definition fails before the model request
   with `{:invalid_tool_schema, name, errors}`. A returned value that violates a
   valid result schema produces a confirmed `:tool_error` and the run continues.

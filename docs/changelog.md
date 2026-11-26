@@ -25,6 +25,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   retry delay for durable Jobs.
   [Migration](guides/migration.md#route-fallback-around-quota-refusals)
 
+- Attach a Gemini-hosted PDF with `Message.Part.User.file_reference/4`.
+  History and C7 retain the versioned metadata. An incompatible model or
+  Fallback leaf fails before dispatch. Handoffs require the destination's
+  `share_file_references: true` grant. The host owns file validity and access.
+  [Migration](guides/migration.md#use-gemini-provider-file-references)
+
 - `%ExAgent.Models.Test{}` accepts a `:profile` for testing model capabilities
   such as audio input. Existing templates keep their defaults. A run returning
   `:model_continuation_preflight_required` now points to `validate_resume/4`.

@@ -188,6 +188,33 @@ defmodule ExAgent.Scenarios.RealProvidersTest do
 
           assert String.trim(answer) == "3"
         end
+
+        @tag :gemini_file_reference
+        if System.get_env("EXAGENT_LIVE_GEMINI_PDF_REFERENCE") != "1",
+          do: @tag(skip: "set EXAGENT_LIVE_GEMINI_PDF_REFERENCE=1 with a ready synthetic PDF")
+
+        test "streams the invoice number from a Gemini Files API PDF reference" do
+          uri = System.fetch_env!("EXAGENT_LIVE_GEMINI_PDF_URI")
+          size = System.fetch_env!("EXAGENT_LIVE_GEMINI_PDF_SIZE_BYTES") |> String.to_integer()
+          reference = Part.User.file_reference(:google, uri, "application/pdf", size)
+
+          prompt = [
+            %{type: :text, text: "Read the invoice number. Reply with only the invoice number."},
+            reference
+          ]
+
+          agent = direct_agent(@spec_data, usage_limits: %UsageLimits{request_limit: 1})
+
+          case ExAgent.run(agent, prompt, stream_text: true) do
+            {:ok, result} ->
+              assert result.request_count == 1
+              assert String.trim(result.output) == "INV-2026-0042"
+              assert_native_continuations(result.messages, @spec_data)
+
+            {:error, error} ->
+              flunk(Exception.message(error))
+          end
+        end
       end
 
       # The getting-started path: a catalogue string, the key read per request

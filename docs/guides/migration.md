@@ -1748,6 +1748,22 @@ grant changes on a fresh turn after upgrading all C7 readers. New
 grant-bearing records use the same Frame 3 and PostgreSQL schema.
 [Audio handoff setup](coordination.md#share-audio-with-a-destination)
 
+### Use Gemini provider file references
+
+For a hosted PDF use `Message.Part.User.file_reference/4` with `:google`,
+the provider-issued URI, `"application/pdf"` and its declared byte size.
+Choose `:gemini_v1` with catalogue PDF input. A different owning provider
+in any Fallback leaf fails before dispatch with
+`RequestError.reason == :file_reference_provider_mismatch`. Apply the host's
+file permission and expiry checks for active credentials on every run and
+resume.
+
+Use `share_file_references: true` to allow forwarding to an authorized
+destination. Upgrade history and C7 readers before writing these parts or
+grant-bearing transfers. Records without the new grant keep their catalog
+identity, and the PostgreSQL schema stays the same. Resume an open C7 run
+with its original catalog. [Reference setup](models-and-limits.md#attach-a-provider-hosted-pdf-to-a-gemini-turn)
+
 ## Older upgrades
 
 These steps take a 1.x application to 2.0 and describe the 2.0 contracts. Then
