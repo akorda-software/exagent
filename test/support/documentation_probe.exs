@@ -574,6 +574,23 @@ defmodule DocumentationProbe do
     apply(DocumentationAgentTest, :"test returns the validated final output", [%{}])
   end
 
+  @tag :tmp_dir
+  test "testing guide redacts an incident and replays the regression on cassette v4", %{
+    tmp_dir: dir
+  } do
+    {_, _, diagnostics} =
+      evaluate(block("docs/guides/testing.md", "## Turn a production failure into a CI case"))
+
+    clean!(diagnostics)
+    apply(DocumentationRegressionTest, :"test routes the order for review", [%{tmp_dir: dir}])
+
+    [path] = Path.wildcard(Path.join(dir, "*.json"))
+    json = File.read!(path)
+    assert %{"version" => 4} = Jason.decode!(json)
+    refute json =~ "incident-order-842"
+    assert json =~ "example-order"
+  end
+
   test "testing guide preserves one effect and failed progress when a script is exhausted" do
     {%{status: :failed, requests: 2, effects: 1}, bindings, diagnostics} =
       evaluate(block("docs/guides/testing.md", "## Script every expected request"))

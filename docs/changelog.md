@@ -1410,6 +1410,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   Choose an `--output` path distinct from the baseline file.
   [CI reports](guides/testing.md#replay-an-evaluation-suite-in-ci)
 
+- Build an offline regression case from a settled run result, agent
+  continuation or Online evaluation sample with `Eval.Case.from_run/2`.
+  Supply a redactor and record cassette v4 with a test model and tool
+  substitutes. `ExAgent.Case` provides ExUnit assertions for tool calls,
+  accepted output, qualified usage and cost, and events.
+  [Testing guide](guides/testing.md#turn-a-production-failure-into-a-ci-case)
+  · [Migration](guides/migration.md#turn-a-production-incident-into-a-regression)
+
 - `Server.resume(server, reference, opts)` requires a version 1 reference to
   the ready record, run and revision. Generated chats enqueue that reference
   in the approval transaction. Stale and conversation-only jobs are cancelled.

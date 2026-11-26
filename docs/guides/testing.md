@@ -248,6 +248,88 @@ changed inventory fails the binding check on resume. Version the host policy
 when callback behavior changes. Supply the original test policy each time.
 The persisted policy ID `exagent.strict_tools` belongs to the framework.
 
+## Turn a production failure into a CI case
+
+Call `Eval.Case.from_run/2` in a trusted application process with an explicit
+redactor. The redactor selects a replacement prompt, an expected answer and
+an observed answer. Supply the expected answer from the behavior you want to
+enforce. Use the observed answer to reconstruct the bug. Give the case a
+stable, non-secret name.
+
+Use the returned terminal from `ExAgent.run/3` or the last element of an agent
+stream. With `Continuation.get/2`, pass a separately authorized prompt as
+`input:`. A trusted read with `diagnostics: true` can recover the starting
+prompt if the current run's history retained it. With `Eval.Online`, call
+from the custom evaluator and use only the input, expected answer and output
+that the host authorized in its offer. Supply a separate prompt when one is
+absent.
+
+Run the redacted case against a local harness. A v4 cassette matches full model
+requests, so make a fresh recording with the test configuration and substitute
+every admitted tool. Here the cassette keeps the same model replies while a
+change to the application's output validator fixes the regression.
+
+```elixir
+defmodule DocumentationRegressionTest do
+  use ExAgent.Case, async: true
+  alias ExAgent.{Eval, Tool}
+  alias ExAgent.Message.Part.ToolCall
+
+  @tag :tmp_dir
+  test "routes the order for review", %{tmp_dir: dir} do
+    observed = ExAgent.new(model: test_model(["APPROVE incident-order-842"]))
+    terminal = ExAgent.run(observed, "Check incident-order-842")
+
+    {:ok, regression} =
+      Eval.Case.from_run(terminal,
+        name: "order-review",
+        expected: "Needs review",
+        redact: fn _, text -> {:ok, String.replace(text, "incident-order-842", "example-order")} end
+      )
+
+    lookup = Tool.new(
+      name: "lookup_order", takes_ctx: false,
+      call: fn _ -> flunk("use the local substitute") end
+    )
+    call = %ToolCall{tool_name: "lookup_order", tool_call_id: "lookup-1", args: %{}}
+    model = test_model([{:tool_calls, [call]}, regression.metadata.observed_output])
+    agent = ExAgent.new(model: model, tools: [lookup])
+    fixtures = [dir: dir, tool_stubs: %{"lookup_order" => fn _ -> "manual review" end}]
+    eval_opts = [evaluators: [Eval.equals()]]
+
+    before_fix =
+      Eval.run(agent, [regression], eval_opts ++ [fixtures: [mode: :record] ++ fixtures])
+
+    assert %{runs: 1, passed: 0, errors: 0} = before_fix.summary
+
+    corrected = %{agent |
+      model: test_model([fn _, _ -> flunk("the cassette must answer this request") end]),
+      output_validators: [fn "APPROVE example-order", _ -> {:ok, "Needs review"} end]
+    }
+
+    target = fn input, opts ->
+      events = corrected |> ExAgent.run_stream(input, opts) |> Enum.to_list()
+      {:result, result} = assert_event(events, :result)
+      assert_event(events, :tool_call_finished, &(&1.tool == "lookup_order"))
+      assert_tool_called(result, "lookup_order", times: 1, status: :succeeded)
+      assert_output(result, "Needs review")
+      assert_usage(result, input: {:unknown, nil}, output: {:unknown, nil})
+      assert_cost(result, :unknown)
+      {:ok, result}
+    end
+
+    replay = Eval.run(target, [regression], eval_opts ++ [fixtures: fixtures])
+    assert %{runs: 1, passed: 1, errors: 0} = replay.summary
+  end
+end
+```
+
+In your suite, keep the reviewed case and v4 file under its case name and use
+[CI replay](#replay-an-evaluation-suite-in-ci) with the same test setup.
+For a failure at model dispatch, use `ExAgent.Models.Test.stream/2` to script
+the error in ExUnit. A cassette needs a complete model response for each
+recorded request.
+
 ## Record and replay a stream
 
 Use a UTF-8 string for the `:case` option of `Fixture.open/2`.

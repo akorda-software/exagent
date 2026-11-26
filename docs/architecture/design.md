@@ -2331,6 +2331,25 @@ El informe agrega cada resultado acumulado de reanudación una sola vez.
 La selección se fija al lote de la revisión observada. El supervisor conserva
 subtotales de los turnos cerrados si se interrumpe el siguiente. El informe
 de conversación guarda los turnos en JSON v3 y permite proyectar a v1 y v2.
+
+`Eval.Case.from_run/2` proyecta un resultado de agente asentado, la lectura
+de un registro C7 de agente o la muestra que recibe un evaluador Online.
+El host proporciona un nombre sin datos privados y un redactor explícito
+para la entrada, la expectativa y la salida observada. El resumen C7
+necesita una entrada autorizada por separado. Con diagnósticos, el
+conversor puede recuperar la petición inicial retenida de ese mismo run.
+La proyección sólo lleva contenido devuelto por el redactor. La salida
+observada queda en metadatos. El oráculo procede de la expectativa
+declarada por el host o autorizada en la muestra.
+
+`ExAgent.Case` añade guiones de TestModel y aserciones ExUnit
+para llamadas, salida, eventos y contabilidad cualificada. Los conteos de
+tools reutilizan `Eval.tool_called/2`. El uso y coste usan la disponibilidad
+del run y distinguen los subtotales, estimaciones y valores desconocidos.
+El harness de prueba graba las peticiones completas en cassette v4 con
+sustitutos explícitos de tools. La reproducción usa el lector existente.
+[Guía](../guides/testing.md#turn-a-production-failure-into-a-ci-case)
+
 `Case.new(name, input, expected:, metadata:, run_opts:, version:)`. `evaluator(name, fun/1, threshold: 1.0, model:, version:)`
 recibe `outcome = %{case, output, result, error}` (con `:fixtures`, también `fixture`) y devuelve `true | false | 0..1 | :skip`,
 `{valor, razón}`, `{:error, texto}` o, con el uso de su modelo, `{valor, razón, uso}` y
@@ -2915,6 +2934,25 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Migración](../guides/migration.md#handle-durable-workflow-tool-batches-and-cancellation)
 - **Evidencia.** Regresiones de lotes, cancelación viva, CAS y namespaces,
   arranque en un proceso Mix nuevo, etiquetas y DDL de Jobs.
+
+### 2026-11-26 — Casos de regresión desde terminales de agente (ola 25, punto 10)
+
+- Los casos se escribían a mano y la copia del resultado podía arrastrar
+  contenido sensible, el estado del modelo y datos provisionales.
+- `Eval.Case.from_run/2` requiere un redactor antes de extraer datos. El
+  resultado conserva el estado del terminal, el origen y los campos
+  redactados. Los resultados provisionales y efectos no asentados quedan
+  fuera de la captura. `ExAgent.Case` usa la evidencia existente de Eval
+  y admite guiones deterministas.
+- Inferir un cassette del terminal perdería la configuración del modelo,
+  los parámetros efectivos y la secuencia de peticiones. El harness
+  redactado graba el v4 vigente. El lector C7 y el informe Eval conservan
+  sus formatos.
+- El cambio es aditivo. Para un nuevo caso, autoriza la entrada, redacta y
+  graba desde el harness de prueba. [Migración](../guides/migration.md#turn-a-production-incident-into-a-regression)
+- Las regresiones cubren privacidad, resultados de run y stream, una
+  muestra Online y lectura C7. La sonda de guía reproduce la respuesta
+  incorrecta y el arreglo de aplicación con el mismo cassette v4.
 
 ### 2026-11-26 — Referencia de decisión para reanudaciones del Server (ola 24, punto 1)
 

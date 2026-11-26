@@ -65,6 +65,24 @@ defmodule ExAgent.Eval.Online do
           | {:session, {:ok, term(), term()}, outcome() | {:continuation, map()}}
           | {:continuation, map()}
 
+  @typedoc """
+  The bounded outcome supplied to a custom Online evaluator. Its case input,
+  expected answer and output come from the content authorized in `offer/3`.
+  See `ExAgent.Eval.Case.from_run/2` to project it into a regression case.
+  """
+  @type sample :: %{
+          case: Eval.Case.t(),
+          output: String.t() | nil,
+          result: %{run_id: String.t(), status: atom()},
+          error: atom() | nil,
+          online: %{
+            budget: map(),
+            transcript: String.t() | nil,
+            tools: [map()],
+            tools_complete: boolean()
+          }
+        }
+
   @doc """
   Start a queue. Required options are `:scope` (a trusted identifier or nil)
   and `:evaluator`. The queue uses the evaluator's version by default.

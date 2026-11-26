@@ -6,6 +6,12 @@ defmodule ExAgent.Eval.Case do
   **Stability — Candidate.**
   """
 
+  alias ExAgent.{Continuation, Message, Options, Result, RunError}
+  alias ExAgent.Continuation.Record
+  alias ExAgent.Eval.Online
+  alias ExAgent.Message.{Part, Request}
+  alias ExAgent.Tool.JSON
+
   defstruct [:name, :input, :expected, :version, metadata: %{}, run_opts: []]
 
   @type t :: %__MODULE__{
@@ -16,6 +22,21 @@ defmodule ExAgent.Eval.Case do
           metadata: map(),
           run_opts: keyword()
         }
+
+  @type source ::
+          Result.t()
+          | RunError.t()
+          | {:ok, Result.t() | Continuation.run_details()}
+          | {:result, Result.t()}
+          | {:error, RunError.t()}
+          | Continuation.run_details()
+          | Online.sample()
+
+  @type redactor :: (:input | :expected | :output, term() -> {:ok, term()} | :drop)
+
+  @run_statuses [:succeeded, :failed, :cancelled]
+  @c7_statuses [:completed, :failed, :cancelled, :denied, :expired]
+  @online_statuses @run_statuses ++ [:cancelled_before_start, :denied, :expired]
 
   @doc """
   Build a case. Options: `:expected` (what evaluators compare against),
@@ -32,7 +53,7 @@ defmodule ExAgent.Eval.Case do
   """
   @spec new(String.t(), term(), keyword()) :: t()
   def new(name, input, opts \\ []) when is_binary(name) do
-    ExAgent.Options.validate!(opts, "Eval.Case", [:expected, :metadata, :run_opts, :version])
+    Options.validate!(opts, "Eval.Case", [:expected, :metadata, :run_opts, :version])
 
     %__MODULE__{
       name: name,
@@ -44,6 +65,214 @@ defmodule ExAgent.Eval.Case do
     }
     |> validate!()
   end
+
+  @doc """
+  Build a regression case from a settled agent terminal without running the agent.
+
+  The source can be a run result, a run error with a settled partial result,
+  a value from `ExAgent.run/3` or its stream terminal, an agent record read with
+  `ExAgent.Continuation.get/2`, or the sample passed to an
+  [Online evaluator](testing.md#sample-confirmed-terminals).
+
+  Supply a non-secret `:name` and an explicit `:redact` callback of arity two.
+  The callback receives `:input`, `:expected` or `:output` and the corresponding
+  value. Return `{:ok, replacement}` or `:drop`. The replacement input must be a
+  valid agent prompt. Expected and observed outputs must be JSON data. Object
+  keys are normalized to strings. Callback failures return
+  `{:error, {:redaction_failed, field}}` without the value or exception.
+
+  Pass `:input` to supply a prompt separately. A C7 summary needs this option.
+  With diagnostics enabled on the trusted C7 read, the retained prompt of
+  that run can supply it. A run needs an explicit prompt if its starting user
+  request is absent from the retained history. For an Online sample, an empty
+  input can also mean content was absent. Supply `input: ""` to use an empty prompt.
+  A missing or dropped input returns `{:error, :missing_input}`.
+
+  Pass `:expected` for the intended answer. An Online sample can supply it when
+  the offer authorized it. The observed answer goes to `metadata.observed_output`
+  after redaction. Metadata also records the source and terminal status.
+  The case carries no model, receipt, transcript, run options or callback.
+  Use `:version` as in `new/3`. Null or dropped optional values are omitted.
+
+  Pauses and unsettled attempts return `{:error, :unconfirmed_terminal}`.
+  A C7 workflow record returns `{:error, {:unsupported, :continuation_workflow}}`.
+  Invalid options raise `ArgumentError` before the redactor runs.
+
+  To reproduce offline, [record a v4 fixture](testing.md#turn-a-production-failure-into-a-ci-case)
+  with an explicit test model and tool substitutes. A terminal captures an
+  outcome and the retained history. Fixture matching needs the full model
+  requests made by the test harness.
+  """
+  @spec from_run(source(), keyword()) ::
+          {:ok, t()}
+          | {:error,
+             :unconfirmed_terminal
+             | :missing_input
+             | {:redaction_failed, :input | :expected | :output}
+             | {:unsupported, :continuation_workflow}}
+  def from_run(source, opts) do
+    label = "Eval.Case.from_run"
+
+    opts =
+      Options.validate!(opts, label, [:name, :redact, :input, :expected, :version], [
+        :name,
+        :redact
+      ])
+
+    redact = opts[:redact]
+    Options.check!(Record.text?(opts[:name]), label, :name, "1 to 512 UTF-8 bytes")
+    Options.check!(is_function(redact, 2), label, :redact, "a function of arity 2")
+    draft = new(:binary.copy(opts[:name]), nil, version: opts[:version])
+
+    with {:ok, kind, status, details} <- observe(source),
+         input = Keyword.get_lazy(opts, :input, fn -> content(:input, details) end),
+         {:ok, input} when not is_nil(input) <- redact(:input, input, redact),
+         expected = Keyword.get_lazy(opts, :expected, fn -> content(:expected, details) end),
+         {:ok, expected} <- redact(:expected, expected, redact),
+         {:ok, output} <- redact(:output, content(:output, details), redact) do
+      metadata = %{source: kind, status: status}
+
+      metadata =
+        if is_nil(output), do: metadata, else: Map.put(metadata, :observed_output, output)
+
+      {:ok,
+       %{
+         draft
+         | input: input,
+           expected: expected,
+           metadata: metadata,
+           version: copy_json(draft.version)
+       }}
+    else
+      {:ok, nil} -> {:error, :missing_input}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp observe({:ok, value}), do: observe(value)
+  defp observe({:result, %Result{} = value}), do: observe(value)
+  defp observe({:error, %RunError{} = value}), do: observe(value)
+
+  defp observe(%RunError{reason: reason, partial: %Result{status: status} = result})
+       when reason != :superseded and status in [:failed, :cancelled],
+       do: observe(result)
+
+  defp observe(
+         %Result{status: status, continuation_checkpoint: nil, continuation: continuation} =
+           result
+       )
+       when status in @run_statuses and (status == :succeeded or is_nil(continuation)) do
+    if status != :succeeded and unconfirmed_tool?(result.new_messages),
+      do: {:error, :unconfirmed_terminal},
+      else: {:ok, :run, status, result}
+  end
+
+  defp observe(%{kind: kind}) when kind in [:composition, :flow],
+    do: {:error, {:unsupported, :continuation_workflow}}
+
+  defp observe(%{kind: :agent, status: status, effects: effects, pending: 0} = details)
+       when status in @c7_statuses and is_list(effects) do
+    if not List.improper?(effects) and Enum.all?(effects, &settled_effect?/1),
+      do: {:ok, :continuation, if(status == :completed, do: :succeeded, else: status), details},
+      else: {:error, :unconfirmed_terminal}
+  end
+
+  defp observe(
+         %{case: %__MODULE__{}, result: %{status: status}, online: %{tools_complete: _}} = sample
+       )
+       when status in @online_statuses,
+       do: {:ok, :online, status, sample}
+
+  defp observe(_), do: {:error, :unconfirmed_terminal}
+
+  defp unconfirmed_tool?(messages) do
+    Enum.any?(messages, fn
+      %Request{parts: parts} -> Enum.any?(parts, &match?(%Part.ToolReturn{status: :unknown}, &1))
+      _ -> false
+    end)
+  end
+
+  defp settled_effect?(%{state: :retired}), do: true
+
+  defp settled_effect?(%{state: :confirmed, status: status}),
+    do: status not in [:unknown, :deferred]
+
+  defp settled_effect?(_), do: false
+
+  defp content(:input, %Result{new_messages: [request | _], run_id: id}),
+    do: prompt(request, id)
+
+  defp content(:input, %{
+         kind: :agent,
+         run_id: run,
+         record_id: record_id,
+         revision: revision,
+         record: %{
+           "record_id" => record_id,
+           "revision" => revision,
+           "execution" => %{
+             "run_id" => run,
+             "progress" => %{"runtime" => %{"first_new_message_index" => index}}
+           },
+           "snapshot" => %{"message_history" => history}
+         }
+       })
+       when is_integer(index) and index >= 0 do
+    case Message.from_json(history) do
+      {:ok, messages} -> prompt(Enum.at(messages, index), run)
+      _ -> nil
+    end
+  end
+
+  defp content(:input, %{case: %{input: input}}) when input != "", do: input
+  defp content(:expected, %{case: %{expected: expected}}), do: expected
+  defp content(:output, %Result{status: :succeeded, output: output}), do: output
+  defp content(:output, %{online: _, output: output}), do: output
+  defp content(_, _), do: nil
+
+  defp prompt(%Request{run_id: run_id, parts: parts}, run_id) do
+    case Enum.reject(parts, &is_struct(&1, Part.System)) do
+      [%Part.User{content: input}] -> input
+      _ -> nil
+    end
+  end
+
+  defp prompt(_, _), do: nil
+
+  defp redact(_, nil, _), do: {:ok, nil}
+
+  defp redact(field, value, fun) do
+    case fun.(field, value) do
+      :drop ->
+        {:ok, nil}
+
+      {:ok, replacement} ->
+        case normalize(field, replacement) do
+          {:ok, value} -> {:ok, copy_json(value)}
+          {:error, _} -> {:error, {:redaction_failed, field}}
+        end
+
+      _ ->
+        {:error, {:redaction_failed, field}}
+    end
+  rescue
+    _ -> {:error, {:redaction_failed, field}}
+  catch
+    _, _ -> {:error, {:redaction_failed, field}}
+  end
+
+  defp normalize(:input, value), do: Part.User.normalize_content(value)
+  defp normalize(_, value), do: JSON.normalize(value)
+
+  # A redactor may return slices of a larger binary. Detach those slices
+  # so the case retains only the bytes selected by the host.
+  defp copy_json(value) when is_binary(value), do: :binary.copy(value)
+  defp copy_json(value) when is_list(value), do: Enum.map(value, &copy_json/1)
+
+  defp copy_json(value) when is_map(value),
+    do: Map.new(value, fn {key, item} -> {copy_json(key), copy_json(item)} end)
+
+  defp copy_json(value), do: value
 
   @doc false
   def validate!(%__MODULE__{} = entry, position \\ 1) do
@@ -60,8 +289,8 @@ defmodule ExAgent.Eval.Case do
     unless is_map(entry.metadata),
       do: raise(ArgumentError, "metadata for case #{inspect(entry.name)} must be a map")
 
-    ExAgent.Options.check!(
-      is_nil(entry.version) or ExAgent.Continuation.Record.text?(entry.version),
+    Options.check!(
+      is_nil(entry.version) or Record.text?(entry.version),
       "Eval.Case",
       :version,
       "nil or a bounded identifier"

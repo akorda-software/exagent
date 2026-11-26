@@ -1399,6 +1399,14 @@ Programmatic callers should handle `:no_comparable_cases` and
 `ungraded_cases`.
 [Testing guide](testing.md#compare-runs-when-the-suite-changes)
 
+### Turn a production incident into a regression
+
+Use `Eval.Case.from_run/2` when building cases from settled run terminals.
+Supply an explicit redactor and pass the intended answer as `expected:`.
+For a C7 summary, pass the authorized prompt as `input:`. Record cassette v4
+against a deterministic test harness with tool substitutes.
+[Testing guide](testing.md#turn-a-production-failure-into-a-ci-case)
+
 ### Replay misses in evaluation reports
 
 An unmatched or ambiguous cassette request exits 2. Read `error.type`
