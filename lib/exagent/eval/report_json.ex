@@ -139,9 +139,7 @@ defmodule ExAgent.Eval.ReportJSON do
   defp diagnostic(nil), do: nil
 
   defp diagnostic(error) do
-    if Fixtures.miss?(error),
-      do: Fixtures.miss_diagnostic(),
-      else: ExAgent.ErrorProjection.diagnostic(error)
+    Fixtures.diagnostic(error) || ExAgent.ErrorProjection.diagnostic(error)
   end
 
   defp preview(nil, _), do: nil
@@ -213,7 +211,7 @@ defmodule ExAgent.Eval.ReportJSON do
         score = keys(if(s["error"], do: s, else: Map.delete(s, "error")), @score_keys)
 
         if Map.has_key?(score, :diagnostic),
-          do: %{score | diagnostic: Fixtures.miss_diagnostic()},
+          do: %{score | diagnostic: Fixtures.diagnostic(score.diagnostic)},
           else: score
       end
 
@@ -353,7 +351,8 @@ defmodule ExAgent.Eval.ReportJSON do
 
   defp score?(s, 3) when is_map_key(s, "diagnostic") do
     s["error"] == true and s["score"] == 0 and s["passed"] == false and
-      Fixtures.miss?(s["diagnostic"]) and score?(Map.delete(s, "diagnostic"), 3)
+      not is_nil(Fixtures.diagnostic(s["diagnostic"])) and
+      score?(Map.delete(s, "diagnostic"), 3)
   end
 
   defp score?(s, _version),

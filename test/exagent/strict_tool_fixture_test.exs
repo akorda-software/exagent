@@ -150,12 +150,17 @@ defmodule ExAgent.StrictToolFixtureTest do
 
     assert {:ok, denied} =
              ExAgent.run(agent(ctx.tool), "go",
-               fixture: f,
+               fixture: Fixture.with_label(f, "denied"),
                permissions: Permissions.new!(default: :deny)
              )
 
     assert [%{status: :denied}] = returns(denied)
-    assert {:ok, invalid} = ExAgent.run(agent(ctx.tool, %{"n" => "wrong"}), "go", fixture: f)
+
+    assert {:ok, invalid} =
+             ExAgent.run(agent(ctx.tool, %{"n" => "wrong"}), "go",
+               fixture: Fixture.with_label(f, "invalid")
+             )
+
     assert [%{status: :validation_error}] = returns(invalid)
     assert {:ok, _} = Fixture.close(f)
     assert :atomics.get(ctx.effects, 1) == 0

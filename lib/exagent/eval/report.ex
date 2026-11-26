@@ -499,9 +499,10 @@ defmodule ExAgent.Eval.Report do
       |> Enum.filter(&Result.failed?/1)
       |> Enum.map(fn r ->
         why =
-          if Fixtures.miss?(r),
-            do: Fixtures.miss_message(),
-            else: failure_detail(r, report.imported, include_content)
+          case Fixtures.diagnostic(r) do
+            nil -> failure_detail(r, report.imported, include_content)
+            diagnostic -> Fixtures.message(diagnostic)
+          end
 
         "  FAIL #{r.case} ##{r.attempt}: #{why}"
       end)

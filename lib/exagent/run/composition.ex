@@ -162,6 +162,9 @@ defmodule ExAgent.Run.Composition do
           leaf_config =
             Map.merge(config, Map.take(step, [:definition, :policy, :model_ref, :model_codec]))
 
+          path = ExAgent.Fixture.step_path(frame["binding"], step.id)
+          opts = Keyword.put(opts, :fixture_step_path, path)
+
           {:ok, step.agent, node["link"]["input"], opts, leaf_config, root}
         else
           {:error, :invalid_composition_restore}

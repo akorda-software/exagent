@@ -652,23 +652,25 @@ defmodule ExAgent.Eval do
 
   defp score_all(_failed, _evaluators), do: []
 
-  defp score_evaluators(evaluators, %{fixture: %Fixture{mode: :replay} = fixture} = view) do
+  defp score_evaluators(evaluators, %{fixture: %Fixture{} = fixture} = view) do
     {scores, _} =
-      Enum.map_reduce(evaluators, false, fn evaluator, found_miss? ->
+      Enum.map_reduce(evaluators, false, fn evaluator, found_failure? ->
         {scored, usage} = score(evaluator, view)
 
-        # The cassette records the first miss in this grading section, even
-        # when an evaluator handled the error and returned a grade.
-        if not found_miss? and
-             Fixtures.miss?(Fixture.status(fixture, fixture.attempt, fixture.section).failure) do
+        diagnostic =
+          unless found_failure? do
+            Fixtures.diagnostic(Fixture.status(fixture, fixture.attempt, fixture.section).failure)
+          end
+
+        if diagnostic do
           failed =
             evaluator
-            |> grading_error(Fixtures.miss_message())
-            |> Map.put(:diagnostic, Fixtures.miss_diagnostic())
+            |> grading_error(Fixtures.message(diagnostic))
+            |> Map.put(:diagnostic, diagnostic)
 
           {{failed, usage || unreported(evaluator, failed)}, true}
         else
-          {{scored, usage}, found_miss?}
+          {{scored, usage}, found_failure?}
         end
       end)
 

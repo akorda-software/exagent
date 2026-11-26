@@ -69,7 +69,7 @@ defmodule ExAgent.StreamFixtureTest do
 
     assert {results, _} = DocumentationSnippet.eval(snippet, path: path)
     assert length(results) == 2
-    assert document(path)["version"] == 2
+    assert document(path)["version"] == 3
   end
 
   test "captures normalized snapshots and honors the tool preview opt-in at replay", %{
@@ -120,7 +120,12 @@ defmodule ExAgent.StreamFixtureTest do
     {:ok, original} = Fixture.open(path, mode: :record)
     assert {:ok, %{output: "alpha beta"}} = ExAgent.run(agent, "old", fixture: original)
     assert {:ok, _} = Fixture.close(original)
-    assert %{"version" => 1} = document(path)
+
+    assert %{"version" => 3, "attempts" => [%{"interactions" => [entry]} = attempt]} =
+             doc = document(path)
+
+    legacy = %{attempt | "interactions" => [Map.drop(entry, ~w(path ordinal))]}
+    File.write!(path, Jason.encode!(%{doc | "version" => 1, "attempts" => [legacy]}))
 
     fresh =
       Test.stream([text_delta: "new", text_delta: " draft"], {:finish, response("new final")})
@@ -132,10 +137,11 @@ defmodule ExAgent.StreamFixtureTest do
     assert chunks(events) == [text_delta: "new", text_delta: " draft"]
     assert {:ok, %{hits: 1, recorded: 1}} = Fixture.close(mixed)
 
-    assert %{"version" => 2, "attempts" => [%{"interactions" => [legacy, captured]}]} =
+    assert %{"version" => 3, "attempts" => [%{"interactions" => [legacy, captured]}]} =
              document(path)
 
     refute Map.has_key?(legacy, "events")
+    assert %{"path" => [], "ordinal" => 1} = legacy
     assert captured["events"] == [["text_delta", "new"], ["text_delta", " draft"]]
 
     for mode <- [:replay, :record_missing] do
@@ -147,7 +153,7 @@ defmodule ExAgent.StreamFixtureTest do
 
       assert chunks(ExAgent.run_stream(offline, "new", fixture: replay)) == chunks(events)
       assert {:ok, %{hits: 2, recorded: 0}} = Fixture.close(replay)
-      assert document(path)["version"] == 2
+      assert document(path)["version"] == 3
     end
   end
 
@@ -412,7 +418,7 @@ defmodule ExAgent.StreamFixtureTest do
     File.write!(path, Jason.encode!(%{doc | "version" => 1}))
     assert {:error, :invalid_fixture} = Fixture.open(path)
 
-    duplicate = String.replace(Jason.encode!(doc), ~s("version":2), ~s("version":1,"version":2))
+    duplicate = String.replace(Jason.encode!(doc), ~s("version":3), ~s("version":1,"version":3))
     File.write!(path, duplicate)
     assert {:error, :invalid_fixture} = Fixture.open(path)
   end

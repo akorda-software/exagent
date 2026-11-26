@@ -120,12 +120,31 @@ Existing v1 cassettes remain readable and synthesize deltas from the terminal.
 To test exact chunks or argument previews, use `:record` with a streamed
 target and `stream_events: :verbatim` or a unary event redactor. Use an event
 redactor when the recording also uses `:redact_response`. Eval accepts the
-same option under `:fixtures`. Upgrade readers to 3.0 before sharing v2 files.
+same option under `:fixtures`.
 
-`:record_missing` retains existing hits in their original form. Use
+`:record_missing` retains the recorded payload of existing hits. Use
 `:record` to capture those streams or apply a new redaction policy to all
 the entries. C7 continues to confirm the validated terminal through the
 existing Store format. [Testing guide](testing.md#record-and-replay-a-stream)
+
+### Use stable cassette paths
+
+New cassette writes use v3, including buffered recordings and
+`:record_missing` updates. Upgrade readers before sharing v3 files.
+Each request records a path and a 1-based ordinal for that fingerprint
+on the path. Flow and Composition derive the path from the workflow ID,
+version and step ID. Keep those declarations stable to reuse the
+recordings. Keep the same open fixture through a pause and resume.
+
+Use `Fixture.with_label(fixture, "left")` and other distinct labels for
+independent roots with identical requests. Pass the same labels when
+recording and replaying. For workflows pass the view under `:root_options`.
+V1 and v2 entries with unique fingerprints still replay and a successful
+`:record_missing` adds their identities on write. Duplicate legacy
+fingerprints fail with `:fixture_ambiguous`. Assign stable labels if
+needed and replace the cassette with `:record` or
+`mix exagent.eval --record`.
+[Testing guide](testing.md#match-concurrent-cassette-requests)
 
 ### Correlate tool invocations
 
@@ -716,7 +735,7 @@ raise `ArgumentError` in the caller. Use the same options in a supervisor
 child specification.
 
 Pass a UTF-8 string as `:case` to `Fixture.open/2`, or omit it to use the
-file's basename. Both cassette versions use that string to match the case.
+file's basename. Cassettes use that string to match the case.
 If a custom cassette used a non-string JSON case, update its
 `"case"` field and the opener to use the same string.
 
@@ -1101,13 +1120,14 @@ Programmatic callers should handle `:no_comparable_cases` and
 
 ### Replay misses in evaluation reports
 
-An unmatched cassette request exits 2. Read `error.type` with value
-`"fixture_miss"` in the attempt row for a target request. In v3, accept
-the optional `scores[].diagnostic` carrying the same type for a grading
-request. The case and attempt are already in the row. Legacy v1 and v2
-exports carry the score's error flag. JUnit puts the type in `<failure>`.
-The text report and stderr identify the case and attempt and suggest
-`mix exagent.eval --record-missing` to refresh the recording.
+An unmatched or ambiguous cassette request exits 2. Read `error.type`
+with value `"fixture_miss"` or `"fixture_ambiguous"` in the attempt row for
+a target request. In v3, accept the optional `scores[].diagnostic` with
+the corresponding type for a grading request. Legacy v1 and v2 exports
+carry the score's error flag. JUnit puts the type in `<failure>`. The text
+report and stderr identify the case and attempt. They suggest
+`mix exagent.eval --record-missing` for a miss and `mix exagent.eval --record`
+for ambiguity.
 [Replay in CI](testing.md#replay-an-evaluation-suite-in-ci)
 
 ### Evaluation reviewers

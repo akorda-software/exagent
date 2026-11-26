@@ -7,8 +7,8 @@ defmodule ExAgent.Eval.Result do
   The attempt's `passed` is true when at least one evaluator issued a
   grade, every grade passed and neither the target nor any grader failed.
   Abstentions and grading errors supply no grade.
-  A missing grading recording adds `:diagnostic` with type `"fixture_miss"`
-  to the failing score.
+  A missing or ambiguous grading recording adds `:diagnostic` with type
+  `"fixture_miss"` or `"fixture_ambiguous"` to the failing score.
   A failed run keeps
   the usage its partial result reports; usage fields are `nil` when there is
   none (a timeout, a raise or a target without a result).

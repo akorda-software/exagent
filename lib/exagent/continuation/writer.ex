@@ -1188,7 +1188,9 @@ defmodule ExAgent.Continuation.Writer do
              else: root10(s)["cursor"] in ["empty", "between_steps"]
            ),
          {:ok, run, options} <- restrict_node10(s, s.scope.run_id, run, options),
-         {:ok, scope} <- join_run(s.scope, run, options, owner) do
+         path = ExAgent.Fixture.step_path(root10(s)["binding"], step.id),
+         {:ok, scope} <-
+           join_run(s.scope, run, Keyword.put(options, :fixture_step_path, path), owner) do
       case attach_step(
              %{s | flow_tickets: Map.delete(s.flow_tickets, ticket)},
              run,

@@ -2152,7 +2152,17 @@ vuelta de la cola sin trabajo pendiente antes de verificar la plaza libre.
 - En workflows, `judge` y `tool_called` exigen `:step`. Su ausencia falla la calificación antes de invocar al revisor.
 - La fixture cubre el árbol del run: `run_child`, los pasos de un workflow con `root_options: [fixture: f]` y las runs que `:approve` o el `summarize` de Compaction arrancan con `ExAgent.run/3` (fixture ambiente del proceso, `fixture: nil` la desactiva). Un miss o un `:live_model_denied` en una revisión falla cerrado: el approver no escala y `output_validator` no acepta. El primer miss de un intento es su error aunque un tool lo absorba. Motivo: replay no puede aprobar ni pasar nada que no se grabó.
 - La huella v1 incluye `Model.continuation_binding/1` (estático, sin secretos) y excluye `timeout`. Un fallo determinista con todos los requests correctos se graba y lo decide el gate; no se escribe un request fallido, un intento abortado ni un run con más requests admitidos que los que pasaron por la fixture (`:fixture_bypassed`).
-- `:stream_events` habilita el formato de cassette v2. Una lista opcional
+- Cassette v3 usa ruta, huella y ordinal por huella dentro de la ruta.
+  Flow y Composition reutilizan el tipo, ID y versión del binding y el ID
+  del paso. La restauración reconstruye la ruta. Una vista
+  `Fixture.with_label/2` distingue invocaciones raíz del arnés. El ordinal
+  se reserva en la petición antes de recibir el terminal.
+- Si dos runs independientes usan la misma ruta y huella, la operación
+  falla con `:fixture_ambiguous`. La captura simultánea de la misma
+  identidad también falla. El lector v1/v2 exige una sola fila por huella
+  que se solicita. `:record_missing` migra los aciertos únicos a v3.
+  Eval marca el error en target o grading y sale con 2.
+- `:stream_events` habilita la captura exacta. Una lista opcional
   conserva texto, razonamiento, argumentos y uso normalizados antes del
   terminal. El lector valida la lista y exige un terminal completo con
   IDs de tool válidos. La lista vacía conserva la ausencia de deltas.
@@ -2163,7 +2173,7 @@ vuelta de la cola sin trabajo pendiente antes de verificar la plaza libre.
   C7 solo confirma mediante el terminal y los controles del diario.
 - `Fixture.open/2` con `:tool_stubs` vincula callbacks por nombre al árbol de ejecución. Se eligen tras validar argumentos y permisos, antes del intent. Una delegación durable exige `:delegate` y ejecuta el hijo del binding de prueba. La política raíz C7 incluye la huella del inventario y de la referencia de política del host. En la reanudación se vuelve a suministrar la fixture.
 - `Fixture.open/2` exige un nombre `:case` UTF-8 antes de abrir el fichero o
-  iniciar el dueño. Los cassettes v1 y v2 usan el mismo nombre textual.
+  iniciar el dueño. Todos los formatos usan el mismo nombre textual.
 - `mix exagent.eval` sale con 2 ante opciones inválidas, errores de replay o
   grabación y un baseline sin pares comprobados. Sale con 1 por un gate
   ejecutado con resultado negativo. `Report.from_map/1` lee v1–v3 con tablas
@@ -2497,6 +2507,23 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Barreras de factoría y restore, expiración de llamantes,
   pérdida de acuse en cola y en ejecución, y recuperación del dueño
   registrado entre peers conectados.
+
+### 2026-11-26 — Identidad de petición en cassette v3 (ola 21)
+
+- **Problema.** Dos ramas con la misma huella recibían la salida y los
+  deltas de la otra al invertir el orden de terminación.
+- **Decisión.** Ligar cada entrada al tipo, ID y versión del workflow
+  y al ID del paso. Reservar un ordinal local por huella al solicitar.
+  Admitir una etiqueta del arnés para raíces independientes.
+- **Alternativas.** Ordenar por inicio conserva la dependencia del
+  scheduler. Incluir el ID aleatorio de la ejecución impide el replay.
+- **Impacto y migración.** Escribir v3 y leer v1/v2 con huellas únicas.
+  Grabar de nuevo los casos ambiguos. Eval sale con 2 ante
+  `:fixture_ambiguous`, incluso si el target o grader absorbe el error.
+  Las rutas se reconstruyen del binding y los enlaces de paso de C7.
+- **Evidencia.** Flow y streams raíz terminan B→A al grabar y A→B
+  al reproducir. Las pruebas cubren Composition, ordinales, v1/v2,
+  el gate de Eval y la ruta al restaurar una rama tras aprobación.
 
 ### 2026-11-26 — Diagnóstico de cuota y controles OTP (ola 20)
 

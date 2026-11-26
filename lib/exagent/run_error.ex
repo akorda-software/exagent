@@ -120,6 +120,10 @@ defmodule ExAgent.RunError do
   when an authorized callable has no substitute, or `:invalid_delegate_stub` in
   the third position for a mismatched durable delegation binding.
 
+  Ambiguous cassette requests fail with
+  `{:model_request_failed, %ExAgent.RequestError{provider: :fixture, reason: {:fixture_ambiguous, details}}}`.
+  See `ExAgent.Fixture.with_label/2` for independent roots with identical requests.
+
   The partial model is a live runtime value and may contain credentials. Use
   the message/snapshot codecs rather than exporting this struct as JSON.
 

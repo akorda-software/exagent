@@ -228,7 +228,7 @@ It defaults to the file's basename. The opener checks the name before
 reading a cassette or starting its recording process.
 
 Set `stream_events: :verbatim` when recording to save the exact sequence of
-normalized model events in a v2 cassette. Use a path in the test's temporary
+normalized model events in a v3 cassette. Use a path in the test's temporary
 directory. This example checks that replay delivers the same split inside
 the word `alpha`.
 
@@ -282,10 +282,38 @@ A failed, interrupted or incomplete recording keeps the previous file.
 Replay preserves the stored order and boundaries. Use
 `Models.Test.stream/2` for barriers, failures and cancellation timing.
 
-Replay detects v1 and v2 automatically. V1 and buffered-only entries
-synthesize deltas from the terminal. An empty v2 capture delivers the
+Replay detects v1, v2 and v3 automatically. V1 and buffered-only entries
+synthesize deltas from the terminal. An empty event capture delivers the
 terminal immediately. Existing `:record_missing` hits retain their recorded
-form. Re-record the streamed cases that need exact chunks.
+payload. Re-record the streamed cases that need exact chunks.
+
+## Match concurrent cassette requests
+
+V3 matches each request by path, request fingerprint and 1-based ordinal
+for that fingerprint on the path. Flow and Composition use the declared
+workflow ID, version and step ID. A step keeps its path on resume when
+given the same open cassette. Requests on separate paths can finish in
+either order.
+
+For independent roots that can send identical requests, give each root a
+stable label with `Fixture.with_label/2` in recording and replay. This
+includes multiple invocations of the same workflow in one case. The views
+share the same cassette and its lifetime. Labels are saved in the file.
+
+```elixir
+alias ExAgent.Fixture
+
+left = ExAgent.run_stream(agent, prompt, fixture: Fixture.with_label(fixture, "left"))
+right = ExAgent.run_stream(agent, prompt, fixture: Fixture.with_label(fixture, "right"))
+```
+
+Use a labeled view in `root_options: [fixture: view]` for a workflow. A
+path shared by independent runs with the same fingerprint fails with
+`:fixture_ambiguous`. Overlapping captures of the same request on one path
+also fail. A v1 or v2 request matches by fingerprint when it has a single
+recording. Re-record a case with duplicate legacy fingerprints using
+`:record` or `mix exagent.eval --record`. A failed `:record_missing` keeps
+the previous file.
 
 ## Test the external boundary separately
 
@@ -329,7 +357,7 @@ and cases, `--repeat N` records several attempts and `--fixtures DIR` overrides
 |---|---|
 | 0 | Every enabled gate passed. |
 | 1 | The candidate pass rate fell below `--min-pass-rate` (default 1.0), or the baseline gate found a regressed verdict or a significant regression on comparable cases. |
-| 2 | The suite had no emitted grades or target errors, an enabled baseline gate had no comparable pairs with evidence, the configuration was invalid, a cassette was missing, unreadable or unwritten, a replay missed, or the guard denied a live request. |
+| 2 | The suite had no emitted grades or target errors, an enabled baseline gate had no comparable pairs with evidence, the configuration was invalid, a cassette was missing, unreadable or unwritten, replay matching failed, or the guard denied a live request. |
 
 `--no-fail-on-regression` disables the baseline gate. The absolute pass-rate
 threshold still applies to the entire candidate suite. It measures the
@@ -359,11 +387,13 @@ substitutes and evaluators deterministic. A case is recorded
 when every model request succeeded, even if it fails deterministically; the
 pass-rate gate then decides on replay.
 
-An unmatched model request reports `fixture_miss` with its case and attempt
-in text, JUnit and stderr. JSON puts the type in the attempt's `error` for
-a target request, or in the score's `diagnostic` in v3 for a grader request.
-The text and JUnit messages suggest `mix exagent.eval --record-missing`.
-This mode records unmatched requests and prunes unused entries.
+An unmatched model request reports `fixture_miss`. Ambiguous matches report
+`fixture_ambiguous`, even when a target or evaluator handles the request
+error. Both report the case and attempt in text, JUnit and stderr. JSON puts
+the type in the attempt's `error` for a target request or in the score's
+`diagnostic` in v3 for a grader request. Use `mix exagent.eval --record-missing`
+for new requests. For ambiguity, assign independent roots stable labels
+and use `mix exagent.eval --record`.
 
 For offloaded tool results, the cassette numbers distinct references in order
 of first appearance in each request's tool-return headers. The fingerprint

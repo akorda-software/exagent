@@ -13,6 +13,13 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Identidad de cassettes (ola 21, punto 6).** V3 liga cada petición a
+  la ruta declarada y a un ordinal por huella. Las raíces independientes
+  admiten una etiqueta. V1 y v2 reproducen huellas únicas y Eval rechaza
+  ambigüedad. Pruebas con terminación invertida en Flow y streams raíz,
+  ruta de Composition y reanudación de una rama.
+  [Migración](../guides/migration.md#use-stable-cassette-paths)
+
 - **Operación y validación (ola 20, puntos 3, 6 y 8).** La admisión de cuota
   y el reset informan de una ausencia confirmada del esquema SQL 1. Doctor
   comprueba su Repo bajo petición. Los controles OTP comparten el plazo

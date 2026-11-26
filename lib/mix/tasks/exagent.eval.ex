@@ -8,8 +8,8 @@ defmodule Mix.Tasks.Exagent.Eval do
   Saved reports and JSON output omit output previews and evaluator reasons.
   Text reports omit reasons and show portable diagnostics. Pass
   `--include-content` to include report content. Cassette redaction is separate.
-  Replay misses identify the case and attempt as `fixture_miss`.
-  The terminal prints the `--record-missing` command on stderr.
+  Replay matching errors identify the case and attempt as `fixture_miss` or
+  `fixture_ambiguous`. The terminal prints the corresponding recording command.
 
   Exit codes:
 
@@ -122,13 +122,14 @@ defmodule Mix.Tasks.Exagent.Eval do
         do:
           Mix.shell().error("Replay denied #{denied} live model request(s) outside the fixtures")
 
-      misses = Enum.filter(report.results, &Fixtures.miss?/1)
+      matching_errors =
+        for result <- report.results, diagnostic = Fixtures.diagnostic(result) do
+          Mix.shell().error(
+            "#{inspect(result.case)} ##{result.attempt} #{Fixtures.message(diagnostic)}"
+          )
+        end
 
-      Enum.each(misses, fn result ->
-        Mix.shell().error("#{inspect(result.case)} ##{result.attempt} #{Fixtures.miss_message()}")
-      end)
-
-      if denied > 0 or misses != [] or Enum.any?(report.results, &fixture_error?/1) do
+      if denied > 0 or matching_errors != [] or Enum.any?(report.results, &fixture_error?/1) do
         2
       else
         gate = if opts[:fail_on_regression] != false, do: baseline_gate(baseline, report), else: 0
@@ -251,13 +252,15 @@ defmodule Mix.Tasks.Exagent.Eval do
 
     cases =
       Enum.map(report.results, fn r ->
+        diagnostic = Fixtures.diagnostic(r)
+
         status =
           cond do
             r.passed ->
               ""
 
-            Fixtures.miss?(r) ->
-              ~s|<failure type="fixture_miss" message="#{Fixtures.miss_message()}"/>|
+            diagnostic ->
+              ~s|<failure type="#{diagnostic.type}" message="#{Fixtures.message(diagnostic)}"/>|
 
             Result.failed?(r) ->
               "<failure/>"

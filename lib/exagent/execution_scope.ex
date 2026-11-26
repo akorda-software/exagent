@@ -3,7 +3,7 @@ defmodule ExAgent.ExecutionScope do
   @moduledoc false
   use GenServer
 
-  alias ExAgent.{CostGuard, Model, Permissions, UsageLimits, Retention}
+  alias ExAgent.{CostGuard, Fixture, Model, Permissions, UsageLimits, Retention}
   alias ExAgent.Message.Usage
 
   @enforce_keys [:pid, :token, :run_id, :root_run_id]
@@ -1071,7 +1071,12 @@ defmodule ExAgent.ExecutionScope do
       settled: %Totals{},
       open: MapSet.new(),
       rejected: false,
-      fixture: if(parent, do: parent.fixture, else: opts[:fixture]),
+      fixture:
+        Fixture.in_scope(
+          if(parent, do: parent.fixture, else: opts[:fixture]),
+          run_id,
+          opts[:fixture_step_path]
+        ),
       rate_limiter: (parent && parent.rate_limiter) || opts[:rate_limiter],
       parent_run_id: if(parent, do: parent.run_id),
       root_run_id: if(parent, do: parent.root_run_id, else: run_id),

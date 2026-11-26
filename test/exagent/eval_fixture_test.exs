@@ -164,10 +164,12 @@ defmodule ExAgent.EvalFixtureTest do
     [entry] = row["interactions"]
 
     for n <- [1023, 1024] do
+      entries = Enum.map(1..n, &%{entry | "ordinal" => &1})
+
       original =
         Jason.encode!(%{
           doc
-          | "attempts" => [%{row | "interactions" => [], "grading" => List.duplicate(entry, n)}]
+          | "attempts" => [%{row | "interactions" => [], "grading" => entries}]
         })
 
       File.write!(path, original)
@@ -618,6 +620,74 @@ defmodule ExAgent.EvalFixtureTest do
   end
 
   @tag :tmp_dir
+  test "legacy ambiguity fails the Eval gate even when the grader returns a pass", %{tmp_dir: dir} do
+    File.cd!(dir, fn ->
+      File.mkdir_p!("evals")
+
+      File.write!("evals/ambiguity_eval.exs", """
+      defmodule FixtureAmbiguitySuite do
+        use ExAgent.Eval.Suite, name: "ambiguity"
+        alias ExAgent.{Eval, Models.Test}
+
+        def cases, do: [Eval.Case.new("ambiguous", "target")]
+        def target(_), do: ExAgent.new(model: %Test{label: "answer"})
+
+        def evaluators do
+          grader = ExAgent.new(model: %Test{label: "pass"})
+
+          [Eval.evaluator("rubric", fn outcome ->
+            _ = ExAgent.run(grader, "grade", fixture: outcome.fixture)
+            true
+          end, version: "1")]
+        end
+      end
+      """)
+
+      runner = &mix_eval(&1, FixtureAmbiguitySuite)
+      assert runner.(~w(--record --allow-ci-record)) == 0
+      path = Eval.Fixtures.path("evals/fixtures", "ambiguous")
+      assert %{"attempts" => [attempt]} = doc = path |> File.read!() |> Jason.decode!()
+
+      legacy =
+        Map.new(attempt, fn
+          {"attempt", i} -> {"attempt", i}
+          {section, entries} -> {section, Enum.map(entries, &Map.drop(&1, ~w(path ordinal)))}
+        end)
+
+      for section <- ~w(interactions grading) do
+        [entry] = legacy[section]
+        attempt = Map.put(legacy, section, [entry, entry])
+        File.write!(path, Jason.encode!(%{doc | "version" => 2, "attempts" => [attempt]}))
+
+        {{2, json}, stderr} =
+          with_io(:stderr, fn ->
+            with_io(fn -> runner.(~w(--format json --min-pass-rate 0)) end)
+          end)
+
+        assert stderr =~ ~s("ambiguous" #1 fixture_ambiguous)
+        assert stderr =~ "mix exagent.eval --record."
+        report = Jason.decode!(json)
+        assert {:ok, restored} = Report.from_map(report)
+        assert Report.to_map(restored) == {:ok, report}
+        assert Report.format(restored) =~ "fixture_ambiguous"
+        assert %{"results" => [%{"passed" => false} = result]} = report
+        diagnostic = %{"type" => "fixture_ambiguous", "provider" => "fixture"}
+
+        case section do
+          "interactions" ->
+            assert %{"error" => ^diagnostic, "scores" => []} = result
+
+          "grading" ->
+            assert %{
+                     "error" => nil,
+                     "scores" => [%{"error" => true, "diagnostic" => ^diagnostic}]
+                   } = result
+        end
+      end
+    end)
+  end
+
+  @tag :tmp_dir
   test "Mix reports keep excerpts and judge reasons out of CI by default", %{tmp_dir: dir} do
     File.cd!(dir, fn ->
       File.mkdir_p!("evals")
@@ -755,7 +825,7 @@ defmodule ExAgent.EvalFixtureTest do
 
       # record_missing cannot read a cassette: a fixture error, not a gate failure.
       [path | _] = Path.wildcard("evals/fixtures/*.json")
-      File.write!(path, Jason.encode!(%{Jason.decode!(File.read!(path)) | "version" => 3}))
+      File.write!(path, Jason.encode!(%{Jason.decode!(File.read!(path)) | "version" => 4}))
 
       assert mix_eval(
                ~w(--record-missing --allow-ci-record --min-pass-rate 0.0 --save r.json),
@@ -893,6 +963,11 @@ defmodule ExAgent.EvalFixtureTest do
     assert {:ok, %{recorded: 2}} = Fixture.close(f)
     assert_received {:step, "A"}
     assert_received {:step, "B"}
+
+    assert %{"attempts" => [%{"interactions" => [a, b]}]} = Jason.decode!(File.read!(path))
+    assert %{"path" => ["composition", "wf", "1", "A"], "ordinal" => 1} = a
+    assert %{"path" => ["composition", "wf", "1", "B"], "ordinal" => 1} = b
+
     deny_all()
     {:ok, f} = Fixture.open(path)
 

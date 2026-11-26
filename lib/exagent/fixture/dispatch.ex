@@ -30,8 +30,8 @@ defmodule ExAgent.Fixture.Dispatch do
     {:ok, fp} = Record.digest(req)
 
     case Fixture.lookup(f, req, fp) do
-      :record ->
-        {:record, f, {req, refs}, fp}
+      {:record, identity} ->
+        {:record, f, {req, refs}, identity}
 
       {:ok, entry} ->
         {:replay, Map.update!(entry, "response", &ResultReferences.replay(&1, refs))}
@@ -91,8 +91,8 @@ defmodule ExAgent.Fixture.Dispatch do
     end
   end
 
-  defp apply_plan({:record, f, req, fp}, kind, model, live, tool_deltas?) do
-    record(kind, f, req, fp, guarded(kind, model, live), tool_deltas?)
+  defp apply_plan({:record, f, req, identity}, kind, model, live, tool_deltas?) do
+    record(kind, f, req, identity, guarded(kind, model, live), tool_deltas?)
   rescue
     error ->
       Fixture.abort(f)
@@ -148,11 +148,11 @@ defmodule ExAgent.Fixture.Dispatch do
     |> Jason.decode!()
   end
 
-  defp record(:stream, %Fixture{stream_events: policy} = f, req, fp, stream, tool_deltas?)
+  defp record(:stream, %Fixture{stream_events: policy} = f, req, identity, stream, tool_deltas?)
        when not is_nil(policy) do
     Stream.transform(stream, StreamEvents.new(), fn
       {:response, %Response{} = r, %_{} = m}, captured ->
-        case record_response(f, req, fp, r, m, StreamEvents.finish(captured)) do
+        case record_response(f, req, identity, r, m, StreamEvents.finish(captured)) do
           {:ok, r, m} -> {[{:response, r, m}], captured}
           error -> {[error], captured}
         end
@@ -176,10 +176,10 @@ defmodule ExAgent.Fixture.Dispatch do
     end)
   end
 
-  defp record(:stream, f, req, fp, stream, _) do
+  defp record(:stream, f, req, identity, stream, _) do
     Stream.flat_map(stream, fn
       {:response, r, m} ->
-        case record_response(f, req, fp, r, m, nil) do
+        case record_response(f, req, identity, r, m, nil) do
           {:ok, r, m} when is_function(f.redact_response) -> deliver(:stream, r, m)
           {:ok, r, m} -> [{:response, r, m}]
           error -> [error]
@@ -197,8 +197,8 @@ defmodule ExAgent.Fixture.Dispatch do
     end)
   end
 
-  defp record(:sync, f, req, fp, {:ok, r, m}, _),
-    do: record_response(f, req, fp, r, m, nil)
+  defp record(:sync, f, req, identity, {:ok, r, m}, _),
+    do: record_response(f, req, identity, r, m, nil)
 
   defp record(:sync, f, _, _, error, _) do
     Fixture.abort(f)
@@ -218,7 +218,7 @@ defmodule ExAgent.Fixture.Dispatch do
      }}
   end
 
-  defp record_response(f, {req, refs}, fp, r, m, rows) do
+  defp record_response(f, {req, refs}, identity, r, m, rows) do
     r = redact_response(r, f.redact_response)
 
     parts =
@@ -227,7 +227,7 @@ defmodule ExAgent.Fixture.Dispatch do
           %Part.ToolCall{tool_call_id: nil} ->
             %{
               p
-              | tool_call_id: deterministic_id(fp, i)
+              | tool_call_id: deterministic_id(identity["fingerprint"], i)
             }
 
           _ ->
@@ -238,10 +238,8 @@ defmodule ExAgent.Fixture.Dispatch do
     with {:ok, json} <- Message.checkpoint_response_json(%{r | parts: parts}),
          {:ok, [normalized]} <- Message.from_json(json),
          :ok <- validate_stream_terminal(rows, normalized),
-         entry = %{
-           "fingerprint" => fp,
-           "response" => ResultReferences.record(hd(Jason.decode!(json)), refs)
-         },
+         entry =
+           Map.put(identity, "response", ResultReferences.record(hd(Jason.decode!(json)), refs)),
          entry = if(rows, do: Map.put(entry, "events", rows), else: entry),
          entry = if(f.store_requests, do: Map.put(entry, "request", req), else: entry),
          :ok <- Fixture.save_entry(f, entry) do

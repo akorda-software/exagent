@@ -3,23 +3,35 @@ defmodule ExAgent.Eval.Fixtures do
   alias ExAgent.{Fixture, Options, RequestError}
   alias ExAgent.Eval.{Report, Result}
 
-  @miss_diagnostic %{type: "fixture_miss", provider: "fixture"}
-  @wire_miss %{"type" => "fixture_miss", "provider" => "fixture"}
+  @replay_errors [:fixture_miss, :fixture_ambiguous]
+  @replay_types Enum.map(@replay_errors, &Atom.to_string/1)
 
-  def miss_diagnostic, do: @miss_diagnostic
-
-  def miss_message,
+  def message(%{type: "fixture_miss"}),
     do: "fixture_miss (no recorded model request matched). Run mix exagent.eval --record-missing."
 
-  def miss?(%Result{error: error, scores: scores}),
-    do: miss?(error) or Enum.any?(scores, &miss?(&1[:diagnostic]))
+  def message(%{type: "fixture_ambiguous"}),
+    do:
+      "fixture_ambiguous (equal requests lack a unique recording). " <>
+        "Label independent roots and re-record with mix exagent.eval --record."
 
-  def miss?({:model_request_failed, %RequestError{provider: :fixture, reason: reason}}),
-    do: miss?(reason)
+  def diagnostic(%Result{error: error, scores: scores}),
+    do: diagnostic(error) || Enum.find_value(scores, &diagnostic(&1[:diagnostic]))
 
-  def miss?({:fixture_miss, _}), do: true
-  def miss?(diagnostic) when diagnostic in [@miss_diagnostic, @wire_miss], do: true
-  def miss?(_), do: false
+  def diagnostic({:model_request_failed, %RequestError{provider: :fixture, reason: reason}}),
+    do: diagnostic(reason)
+
+  def diagnostic({reason, _}) when reason in @replay_errors,
+    do: %{type: Atom.to_string(reason), provider: "fixture"}
+
+  def diagnostic(%{type: type, provider: "fixture"} = value)
+      when type in @replay_types and map_size(value) == 2,
+      do: value
+
+  def diagnostic(%{"type" => type, "provider" => "fixture"} = value)
+      when type in @replay_types and map_size(value) == 2,
+      do: %{type: type, provider: "fixture"}
+
+  def diagnostic(_), do: nil
 
   def path(dir, name) do
     slug = name |> String.replace(~r/[^A-Za-z0-9_-]+/, "-") |> String.slice(0, 80)
@@ -112,7 +124,7 @@ defmodule ExAgent.Eval.Fixtures do
     %{failure: failure, entries: entries} = Fixture.status(f, r.attempt)
 
     cond do
-      # The first replay miss explains what followed it in the attempt, also
+      # The first failed match explains what followed it in the attempt, also
       # when a tool, advisor or summarizer absorbed it.
       failure ->
         %{r | error: fixture_error(failure), passed: false}

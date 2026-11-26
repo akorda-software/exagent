@@ -1159,6 +1159,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Generated chat and evaluation
 
+- Cassette v3 matches requests by path, fingerprint and local ordinal.
+  Flow and Composition supply step paths. Use `Fixture.with_label/2`
+  for independent roots with identical requests. Readers accept v1 and
+  v2. Ambiguous matches produce `fixture_ambiguous` and exit 2 in Eval.
+  Re-record legacy duplicates after assigning any required labels.
+  [Migration](guides/migration.md#use-stable-cassette-paths)
+
 - `Fixture.open/2` requires a UTF-8 `:case` string in each mode. An invalid
   name raises `ArgumentError` before file or process IO.
   [Migration](guides/migration.md#validate-constructor-options)
@@ -1174,7 +1181,7 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   requests and in the v3 score diagnostic for grader requests.
   [Migration](guides/migration.md#replay-misses-in-evaluation-reports)
 
-- `Fixture.open/2` and Eval accept `:stream_events` for v2 cassettes.
+- `Fixture.open/2` and Eval accept `:stream_events` for exact stream replay.
   Captured requests replay bounded text, thinking, argument fragments and
   usage snapshots in order before the validated terminal. Existing v1
   recordings remain readable. Re-record streamed cases for exact chunks and
