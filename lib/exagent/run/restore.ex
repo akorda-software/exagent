@@ -171,7 +171,9 @@ defmodule ExAgent.Run.Restore do
                  parent.execution_scope,
                  id,
                  node.state.model,
-                 Keyword.put(node.options, :rate_limiter, node.state.agent.rate_limiter)
+                 node.options
+                 |> Keyword.put(:rate_limiter, node.state.agent.rate_limiter)
+                 |> Keyword.put(:spend_budget, node.state.agent.spend_budget)
                ) do
           node = %{node | state: %{node.state | execution_scope: scope}}
           join_restored_nodes(root, Map.delete(pending, id), Map.put(joined, id, node))

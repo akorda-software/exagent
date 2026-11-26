@@ -38,6 +38,7 @@ defmodule ExAgent.OutputSchemaContractTest do
                :output_retries,
                :output_validators,
                :rate_limiter,
+               :spend_budget,
                :tool_timeout,
                :tools,
                :usage_limits

@@ -453,6 +453,21 @@ read the result with `wait/3` or `wait_job`.
   precedence. Use `Server.resume(server, reference, opts)` with the ready
   reference from the decision.
 
+### Enable a shared spend budget
+
+- Apply `ExAgent.UsageLimits.Budget.Postgres.migration_sql(:up)` in a host
+  migration to enable the PostgreSQL adapter. Select an authorized tenant
+  account when building the agent. Use that account in the trusted definitions
+  for C7 restore, including the durable Job resolver.
+- Pass a candidate `ExAgent.UsageLimits.Budget` as `:spend_budget` on the
+  definition. Match `{:spend_budget_exceeded, wait}` and
+  `:spend_budget_unavailable` in the run error. A ready Job with a
+  confirmed delay has `retry_at` and a `"spend_budget_exceeded"` diagnostic.
+- Read pending attempt IDs from `Budget.Postgres.pending/2`. Apply verified
+  microcent amounts with `Budget.reconcile/3`. Size the reservation for each
+  model attempt, including retries. Keep any existing per-execution caps
+  you still need. [Budget setup](models-and-limits.md#reserve-a-shared-spend-budget)
+
 ### Validate public values and export events
 
 Use the same settings values in a keyword list, map or `%ExAgent.ModelSettings{}`.

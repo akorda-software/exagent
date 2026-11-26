@@ -4,22 +4,24 @@ defmodule ExAgent.Run.RateAdmission do
   alias ExAgent.Compaction.Estimate
   alias ExAgent.Message.{Response, Usage}
   alias ExAgent.Models.Fallback
+  alias ExAgent.UsageLimits.Budget
   require Model
 
   # Reserve the first actual leaf before the scope ledger and durable intent.
   # Fallback consumes the selected path once, then reserves every later leaf.
-  def prepare(_, _, nil), do: {:ok, nil}
+  def prepare(_, _, nil, nil), do: {:ok, nil}
 
-  def prepare(state, id, name) do
+  def prepare(state, id, name, budget) do
     messages = state.request_messages || state.messages
     scope = state.execution_scope
     params = ExAgent.Run.Output.model_params(%{state.params | deadline: scope.deadline})
 
     gate = %{
       name: name,
+      budget: budget,
       scope: scope,
       id: id,
-      input: Estimate.messages(messages) + Estimate.request_parameters(params),
+      input: if(name, do: Estimate.messages(messages) + Estimate.request_parameters(params)),
       output: state.settings.max_tokens,
       permit: nil,
       path: nil,
@@ -36,6 +38,8 @@ defmodule ExAgent.Run.RateAdmission do
     with {:ok, permit} <- authorize(gate, model), do: {:ok, %{gate | path: [], permit: permit}}
   end
 
+  defp reserve(%{name: nil}, _model), do: {:ok, nil}
+
   defp reserve(gate, model) do
     identity = {Model.system(model), Model.model_name(model)}
     mode = if gate.fallback?, do: :immediate, else: :wait
@@ -45,34 +49,44 @@ defmodule ExAgent.Run.RateAdmission do
   end
 
   def discard(nil), do: :ok
-  def discard(gate), do: RateLimiter.release(gate.permit)
+  def discard(gate), do: release(gate.permit)
 
-  # The quota ACK can block or the limiter can restart. Finish this handshake
-  # before the first durable intent; a granted first permit survives a restart.
+  # Confirm both reservations before the first durable intent.
   def authorize(gate, model) do
     with :ok <- ExAgent.RunStream.check_cancellation(),
-         {:ok, permit} <- reserve(gate, model) do
+         {:ok, quota} <- reserve(gate, model) do
       with :ok <- ExAgent.RunStream.check_cancellation(),
-           :ok <- RateLimiter.dispatch(permit),
-           :ok <- check_deadline(gate.scope.deadline) do
-        {:ok, permit}
+           :ok <- RateLimiter.dispatch(quota),
+           :ok <- check_deadline(gate.scope.deadline),
+           {:ok, budget} <- Budget.reserve(gate.budget, gate.id, gate.scope.deadline) do
+        permit = {quota, budget}
+
+        case ExAgent.RunStream.check_cancellation() do
+          :ok ->
+            {:ok, permit}
+
+          error ->
+            release(permit)
+            error
+        end
       else
         error ->
-          RateLimiter.release(permit)
+          RateLimiter.release(quota)
           error
       end
     end
   end
 
-  defp start_attempt(%{permit: permit} = gate) do
+  defp start_attempt(%{permit: {quota, budget} = permit} = gate) do
     with :ok <- ExAgent.RunStream.check_cancellation(),
          :ok <- ExecutionScope.check_reserved_request(gate.scope, gate.id),
          :ok <- check_deadline(gate.scope.deadline),
-         :ok <- RateLimiter.started(permit) do
+         :ok <- RateLimiter.started(quota),
+         :ok <- Budget.started(budget) do
       {:ok, permit}
     else
       error ->
-        RateLimiter.release(permit)
+        release(permit)
         error
     end
   end
@@ -87,44 +101,71 @@ defmodule ExAgent.Run.RateAdmission do
 
   def sync(model, settings, gate, dispatch) do
     case start_attempt(gate) do
-      {:ok, permit} ->
+      {:ok, {quota, _} = permit} ->
         try do
-          deadline = RateLimiter.attempt_deadline(permit, gate.scope.deadline)
+          deadline = RateLimiter.attempt_deadline(quota, gate.scope.deadline)
           result = dispatch.(Model.attempt_settings(model, settings, deadline), deadline)
           settle(permit, result)
         after
-          RateLimiter.release(permit)
+          release(permit)
         end
 
       {:error, reason} ->
-        {:error, RequestError.wrap(reason, :rate_limiter)}
+        {:error, request_error(reason)}
     end
   end
 
   def stream(model, settings, gate, dispatch) do
     Stream.flat_map([:open], fn _ ->
       case start_attempt(gate) do
-        {:ok, permit} ->
-          deadline = RateLimiter.attempt_deadline(permit, gate.scope.deadline)
+        {:ok, {quota, budget} = permit} ->
+          deadline = RateLimiter.attempt_deadline(quota, gate.scope.deadline)
 
           dispatch.(Model.attempt_settings(model, settings, deadline), deadline)
           |> Stream.transform(
-            fn -> permit end,
-            fn event, permit ->
-              {[settle(permit, event)], permit}
+            fn -> nil end,
+            fn
+              {:usage, usage} = event, subtotal when not is_nil(budget) ->
+                {[event], Budget.carry_subtotal(usage, subtotal)}
+
+              event, subtotal ->
+                {[settle(permit, event, subtotal)], subtotal}
             end,
-            &RateLimiter.release/1
+            fn subtotal ->
+              if is_integer(subtotal), do: Budget.finish(budget, nil, false, subtotal)
+              release(permit)
+            end
           )
 
         {:error, reason} ->
-          [{:error, RequestError.wrap(reason, :rate_limiter)}]
+          [{:error, request_error(reason)}]
       end
     end)
   end
 
-  defp settle(permit, {ok, %Response{} = response, model} = terminal)
+  def request_error({:spend_budget_exceeded, _} = reason),
+    do: RequestError.wrap(reason, :spend_budget)
+
+  def request_error(:spend_budget_unavailable),
+    do: RequestError.wrap(:spend_budget_unavailable, :spend_budget)
+
+  def request_error(reason), do: RequestError.wrap(reason, :rate_limiter)
+
+  defp release(nil), do: :ok
+
+  defp release({quota, budget}) do
+    RateLimiter.release(quota)
+    Budget.release(budget)
+  end
+
+  defp settle(permit, event, subtotal \\ nil)
+
+  defp settle({quota, budget}, {ok, %Response{} = response, model} = terminal, subtotal)
        when ok in [:ok, :response] do
-    case RateLimiter.finish(permit, {tokens(response.usage), nil}, response.usage) do
+    quota_receipt = RateLimiter.finish(quota, {tokens(response.usage), nil}, response.usage)
+    Budget.finish(budget, response.usage, true, subtotal)
+
+    case quota_receipt do
       {:error, :deadline_exceeded} when Model.complete_finish?(response.finish_reason) ->
         {:error,
          %RequestError{
@@ -140,8 +181,9 @@ defmodule ExAgent.Run.RateAdmission do
   end
 
   defp settle(
-         permit,
-         {:error, %RequestError{status: status, retry_after_ms: ms} = error} = terminal
+         {quota, budget},
+         {:error, %RequestError{status: status, retry_after_ms: ms} = error} = terminal,
+         subtotal
        ) do
     hint = if status in [429, 503] and is_integer(ms) and ms >= 0, do: ms
 
@@ -157,11 +199,17 @@ defmodule ExAgent.Run.RateAdmission do
           {nil, nil}
       end
 
-    RateLimiter.finish(permit, {total, hint}, usage)
+    RateLimiter.finish(quota, {total, hint}, usage)
+
+    case error.partial_response do
+      %Response{usage: usage} -> Budget.finish(budget, usage, false, subtotal)
+      _ -> Budget.finish(budget, nil, false, subtotal)
+    end
+
     terminal
   end
 
-  defp settle(_, event), do: event
+  defp settle(_, event, _), do: event
 
   defp rejection_tokens(%Usage{accounting: %{"source" => "req_llm"}} = usage) do
     if Usage.validate(usage) == :ok do

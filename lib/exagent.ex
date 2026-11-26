@@ -30,6 +30,7 @@ defmodule ExAgent do
             max_history_bytes: 8_388_608,
             usage_limits: nil,
             rate_limiter: nil,
+            spend_budget: nil,
             context_overflow: nil,
             capabilities: [],
             output_validators: [],
@@ -64,6 +65,7 @@ defmodule ExAgent do
           max_history_bytes: pos_integer(),
           usage_limits: ExAgent.UsageLimits.t() | nil,
           rate_limiter: ExAgent.RateLimiter.server() | nil,
+          spend_budget: ExAgent.UsageLimits.Budget.t() | nil,
           context_overflow: {module(), keyword()} | nil,
           capabilities: [module() | struct()],
           output_validators: [output_validator()],
@@ -76,7 +78,7 @@ defmodule ExAgent do
   @agent_options ~w(model instructions output output_mode tools model_settings
                     output_retries tool_timeout max_concurrent_tools max_steps on_max_steps max_payload_bytes
                     max_history_bytes usage_limits capabilities output_validators name
-                    observability skills rate_limiter context_overflow handoffs)a
+                    observability skills rate_limiter spend_budget context_overflow handoffs)a
   # -------------------------------------------------------------------------
   # Construction
   # -------------------------------------------------------------------------
@@ -128,6 +130,10 @@ defmodule ExAgent do
   `:rate_limiter` addresses a host-supervised local `ExAgent.RateLimiter`
   by registered atom, via name or PID. Delegated agents inherit it. A limiter
   configured with a shared adapter coordinates with other replicas.
+
+  `:spend_budget` takes an `ExAgent.UsageLimits.Budget` for a trusted tenant or
+  account. It reserves shared funds before dispatching model attempts.
+  Descendants inherit the budget from their execution scope.
 
   `:handoffs` is a list of `ExAgent.Handoff` destinations for volatile turns.
   A generated transfer tool lets the current model ask a specialist to
@@ -220,6 +226,7 @@ defmodule ExAgent do
       max_history_bytes: Keyword.get(opts, :max_history_bytes, defaults.max_history_bytes),
       usage_limits: Keyword.get(opts, :usage_limits),
       rate_limiter: opts[:rate_limiter],
+      spend_budget: opts[:spend_budget],
       context_overflow: opts[:context_overflow],
       capabilities: capabilities,
       output_validators: Keyword.get(opts, :output_validators, []),

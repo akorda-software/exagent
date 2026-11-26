@@ -298,7 +298,7 @@ defmodule ExAgent.Classifier do
   end
 
   defp reserve(classifier, scope, deadline) do
-    limiter = (scope && scope.rate_limiter) || classifier.rate_limiter
+    limiter = scope_limiter(scope) || classifier.rate_limiter
     %Identity{provider: provider, name: name} = classifier.identity
 
     if limiter,
@@ -306,6 +306,10 @@ defmodule ExAgent.Classifier do
         RateLimiter.reserve(limiter, {provider, name}, classifier.estimated_tokens, 0, deadline),
       else: {:ok, nil}
   end
+
+  # The scope carries the inherited model admission as {rate_limiter, spend_budget}.
+  defp scope_limiter(%ExAgent.ExecutionScope{admission: {limiter, _budget}}), do: limiter
+  defp scope_limiter(_), do: nil
 
   defp admit(classifier, scope, :guard) do
     id = Run.new_id("classification")

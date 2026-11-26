@@ -16,7 +16,7 @@ defmodule ExAgent.ExecutionScope do
     :parent_run_id,
     :deadline,
     :fixture,
-    :rate_limiter
+    :admission
   ]
 
   @type t :: %__MODULE__{
@@ -98,6 +98,16 @@ defmodule ExAgent.ExecutionScope do
 
   @doc false
   def limit_deadline(scope, deadline), do: %{scope | deadline: minimum(scope.deadline, deadline)}
+
+  @doc false
+  def inherit_model_admission(%__MODULE__{admission: nil}, agent), do: agent
+
+  def inherit_model_admission(%__MODULE__{admission: {limiter, budget}}, agent),
+    do: %{
+      agent
+      | rate_limiter: limiter || agent.rate_limiter,
+        spend_budget: budget || agent.spend_budget
+    }
 
   @doc false
   def check_lease(nil), do: :ok
@@ -1101,6 +1111,7 @@ defmodule ExAgent.ExecutionScope do
           else: Fixture.in_scope(opts[:fixture], run_id, opts[:fixture_step_path])
         ),
       rate_limiter: (parent && parent.rate_limiter) || opts[:rate_limiter],
+      spend_budget: (parent && parent.spend_budget) || opts[:spend_budget],
       parent_run_id: if(parent, do: parent.run_id),
       root_run_id: if(parent, do: parent.root_run_id, else: run_id),
       owner: owner,
@@ -1135,7 +1146,8 @@ defmodule ExAgent.ExecutionScope do
       parent_run_id: node.parent_run_id,
       deadline: node.deadline,
       fixture: node.fixture,
-      rate_limiter: node.rate_limiter
+      admission:
+        if(node.rate_limiter || node.spend_budget, do: {node.rate_limiter, node.spend_budget})
     }
   end
 
@@ -1567,6 +1579,7 @@ defmodule ExAgent.ExecutionScope do
             permission_floors: [],
             fixture: nil,
             rate_limiter: nil,
+            spend_budget: nil,
             owner: nil,
             monitor: nil,
             guardian: nil

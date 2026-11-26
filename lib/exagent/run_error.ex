@@ -117,6 +117,13 @@ defmodule ExAgent.RunError do
   usage and puts a complete provider reply in `partial.pending_response`. A confirmed
   incomplete terminal keeps its `{:incomplete_response, finish}` reason.
 
+  A shared spend refusal gives `{:spend_budget_exceeded, wait}`. The wait
+  is a delay in milliseconds, `:infinity` when the reservation exceeds the
+  ceiling, or `:unknown` when pending charges preclude a retry estimate.
+  A backend that cannot confirm the reservation gives `:spend_budget_unavailable`.
+  These errors prevent dispatch. Before the first attempt they leave the
+  request count and C7 effects unchanged.
+
   For a workflow step refused before its next intent, the step's portable
   error records the usage, deadline, quota or maximum-step reason. Rereading
   a failed workflow returns `{:workflow_failed, portable_error}`. A durable

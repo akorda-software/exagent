@@ -52,6 +52,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   tool batches. A timer expiry and an unconfirmed task kill retain distinct
   diagnostics. [Migration](guides/migration.md#set-tool-heap-thresholds-and-adopt-code-mode)
 
+- Candidate `UsageLimits.Budget` reserves shared tenant funds before each
+  physical model attempt. The first acknowledgement precedes C7 intent.
+  PostgreSQL keeps unpriced holds across billing windows and settles
+  qualified costs. An effect-free durable Job can wait for a confirmed
+  renewal. [Migration](guides/migration.md#enable-a-shared-spend-budget)
+
 - **Bounded logical model labels.** The `model` metadata on logical request
   events uses the same 256-byte bound and `"other"` fallback as model attempts.
   [Migration](guides/migration.md#measure-model-attempts)

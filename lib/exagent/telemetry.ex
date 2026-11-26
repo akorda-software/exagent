@@ -95,6 +95,9 @@ defmodule ExAgent.Telemetry do
       permit's terminal report. Measurements are `%{count: 1, delay_ms: delay}`
       and metadata contains the configured quota `:key`. A single late report
       uses a delay of zero.
+    * `[:exagent, :spend_budget, :settlement, :unconfirmed]` counts a settlement
+      whose retry could not be confirmed. Measurements are `%{count: 1}` and
+      metadata is empty.
     * `[:exagent, :conversations, :activation]` counts cold activation activity
       with `%{count: 1}`. Metadata contains only `:status`, one of `:waiting`,
       `:queue_full`, `:capacity`, `:wait_timeout`, `:factory_timeout`,
@@ -259,6 +262,7 @@ defmodule ExAgent.Telemetry do
       usage_limit_exceeded invalid_usage_limit accounting_unavailable cost_unknown
       cost_estimator_required estimated_accounting_requires_request_limit concurrency_limit_exceeded
       rate_limited rate_limiter_unavailable rate_limiter_migration_required
+      spend_budget_exceeded spend_budget_unavailable
       retention_limit_exceeded omitted_payload_history
       request_error model_request_failed incomplete_response unsupported invalid_model_profile
       duplicate_tool_call_id invalid_tool_call_id invalid_model_usage invalid_model_response_transform

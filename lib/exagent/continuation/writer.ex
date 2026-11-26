@@ -3067,7 +3067,11 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   defp join_run(parent, run, options, owner) do
-    options = Keyword.put(options, :rate_limiter, run.agent.rate_limiter)
+    options =
+      options
+      |> Keyword.put(:rate_limiter, run.agent.rate_limiter)
+      |> Keyword.put(:spend_budget, run.agent.spend_budget)
+
     ExecutionScope.join_for(parent, run.run_id, run.model, options, owner)
   end
 

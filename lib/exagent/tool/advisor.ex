@@ -50,7 +50,7 @@ defmodule ExAgent.Tool.Advisor do
   """
 
   alias ExAgent.Message.{Part, Request, Transcript}
-  alias ExAgent.Tool
+  alias ExAgent.{ExecutionScope, Tool}
 
   @options [
     :model,
@@ -145,7 +145,7 @@ defmodule ExAgent.Tool.Advisor do
     case ExAgent.ExecutionScope.independent_model_options(scope, opts) do
       {:ok, opts} ->
         consult_independently(
-          %{agent | rate_limiter: scope.rate_limiter || agent.rate_limiter},
+          ExecutionScope.inherit_model_admission(scope, agent),
           prompt,
           opts
         )

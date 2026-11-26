@@ -157,6 +157,9 @@ changelog. Los contratos públicos nuevos parten como candidatos.
 
 | Tools y extensiones | `Tool`, `Tools`, `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest` | `Guardrail`, `Judge`, `Tool.Advisor`, `Tool.CodeMode`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore` y sus adaptadores |
 
+| Presupuesto compartido | — | `UsageLimits.Budget`, `UsageLimits.Budget.Adapter`, `UsageLimits.Budget.Postgres` |
+| Tools y extensiones | `Tool`, `Tools`, `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest` | `Guardrail`, `Judge`, `Tool.Advisor`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore` y sus adaptadores |
+
 | Runtime y eventos | `Server` y `Server.Snapshot`, `AgentSupervisor`, `Conversations` y `Conversations.Registry`, `Runtime`, `PubSub` y sus adaptadores, `Event`, `Telemetry` | `Steering` |
 | Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy` y sus políticas, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
 | Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Store.ContractCase`, `Continuation.DeferredCall`, `Continuation.Recovery` |
@@ -845,6 +848,28 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   impone una espera común hasta que caduquen los cargos o cooldowns sin
   atribución.
 - `ExAgent.Models.Test`: modelo guionizado sin red.
+
+**Presupuesto monetario compartido.** El host configura `:spend_budget` en
+la definición del agente con un ámbito de tenant autorizado. El scope lo
+propaga a sus descendientes. Cada intento físico reserva microcéntimos,
+incluidos los reintentos y hojas de Fallback. El primer acuse precede al
+contador de petición y a la intención C7. Un replay de cassette omite la
+reserva. La liquidación usa el coste cualificado de la respuesta física.
+Un subtotal conserva al menos la reserva. El uso desconocido retiene el
+saldo hasta una conciliación verificada. Una respuesta sin precio final
+puede aportar el subtotal observado en el stream. Solo una reserva sin
+despacho probado se libera automáticamente. Un fallo de liquidación
+reintenta el mismo recibo con un plazo acotado.
+
+`UsageLimits.Budget.Postgres` serializa operaciones por cuenta y toma el
+reloj SQL después del lock. Los cargos confirmados corresponden a su
+ventana original. Las reservas pendientes cuentan en todas las ventanas.
+Un Job C7 sin efectos puede confirmar `retry_at` si la preparación es
+repetible y la renovación tiene demora conocida. Una demora desconocida
+o un acuse perdido conserva el claim para recuperación. El ledger
+monetario se instala en el Repo del host junto al esquema de cuotas. La
+admisión del saldo se basa en la cotización configurada. Una factura real
+puede superar esa cifra. [Guía](../guides/models-and-limits.md#reserve-a-shared-spend-budget)
 
   1 restaura los objetos ausentes y conserva los datos que sobreviven.
   Los cargos sin estimación ni uso conocido retienen TPM hasta su
@@ -3195,6 +3220,27 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Las pruebas cubren uso y plazas, inventario ofrecido,
   guardrails, referencias y terminación de tareas. La matriz C7 verifica
   los acuses de agente, Composition y Flow con ETS y PostgreSQL.
+
+### 2026-11-26 — Presupuesto monetario por tenant (ola 26, propuesta 8)
+
+- **Problema.** Dos turnos paralelos pueden pasar sus límites locales
+  retrospectivos y gastar el mismo saldo del tenant. Una respuesta perdida
+  impide saber cuánto se facturó.
+- **Decisión.** Un adaptador confirma una reserva por intento antes del
+  despacho. PostgreSQL serializa por cuenta y conserva las reservas
+  inciertas al renovar la ventana. Una conciliación autorizada puede
+  cerrar una reserva con un importe verificado.
+- **Alternativas.** El límite retrospectivo sigue acotando un árbol, pero
+  no comparte reservas. El TTL de cuotas protege la concurrencia y los
+  tokens por minuto. Dejar vencer un posible cargo perdería evidencia.
+- **Impacto y migración.** Configuración optativa en la definición del
+  agente. Las nuevas tablas de saldo pertenecen al host. C7 conserva su
+  versión y los Jobs pueden retener un rechazo de saldo tipado.
+  [Migración](../guides/migration.md#enable-a-shared-spend-budget)
+- **Evidencia.** Pruebas de orden C7, acuse perdido, sync, stream, Fallback,
+  liquidación parcial, pools concurrentes y aplazamiento Oban en
+  PostgreSQL privado. La factura de cada proveedor queda fuera de esta
+  cualificación.
 
 ### 2026-11-26 — Latidos C7 con PostgreSQL bajo carga (ola 25, carga 4)
 

@@ -22,6 +22,7 @@ defmodule ExAgent.DurableJobsTest do
   alias ExAgent.RateLimiter.Postgres, as: QuotaPostgres
   alias ExAgent.Test.DocumentationSnippet
   alias ExAgent.Test.NamedModel
+  alias ExAgent.UsageLimits.Budget
   @prefix "exagent_oban_test"
   @oban __MODULE__.Oban
   @limiter __MODULE__.Quota
@@ -34,6 +35,18 @@ defmodule ExAgent.DurableJobsTest do
 
   defmodule OtherRepo do
     use Ecto.Repo, otp_app: :exagent, adapter: Ecto.Adapters.Postgres
+  end
+
+  defmodule SpendProbe do
+    @behaviour ExAgent.UsageLimits.Budget.Adapter
+
+    @impl true
+    def reserve(renewed, _request, _timeout) do
+      if :atomics.get(renewed, 1) == 0, do: {:deny, 3_500}, else: :ok
+    end
+
+    @impl true
+    def settle(_renewed, _id, _amount, _timeout), do: :ok
   end
 
   defmodule ObserveRun do
@@ -97,6 +110,7 @@ defmodule ExAgent.DurableJobsTest do
                  :quota_deadline,
                  :quota_preparation,
                  :quota_instructions,
+                 :spend_budget,
                  :elapsed_deadline
                ] ->
             [
@@ -170,6 +184,7 @@ defmodule ExAgent.DurableJobsTest do
           model: model,
           tools: [tool],
           rate_limiter: host[:limiter],
+          spend_budget: host[:spend_budget],
           instructions: instructions,
           capabilities: capabilities
         )
@@ -459,6 +474,56 @@ defmodule ExAgent.DurableJobsTest do
 
       assert {:ok, %{status: :completed, effects: [%{kind: :model, state: :confirmed}]}} =
                Continuation.get(store, id)
+
+      assert_received :model_effect
+      refute_received :model_effect
+    end
+
+    test "Oban defers a spend refusal until renewal and dispatches the same initial job once",
+         c do
+      renewed = :atomics.new(1, [])
+      budget = Budget.new(adapter: {SpendProbe, renewed}, reservation_microcents: 100)
+
+      Agent.update(__MODULE__.Host, fn host ->
+        update_in(host, [c.ns], &Map.merge(&1, %{mode: :spend_budget, spend_budget: budget}))
+      end)
+
+      id = Durable.new_id()
+      assert {:ok, ^id} = Durable.start(c.h, id, @ref, "input", active_time_limit_ms: 2_500)
+      assert %{snoozed: 1, success: 0} = drain()
+      store = Durable.store(c.h)
+
+      assert {:ok, %{status: :ready, effects: [], record: record}} =
+               Continuation.get(store, id, diagnostics: true)
+
+      assert %{"reason" => "spend_budget_exceeded", "wait_ms" => 3_500, "retry_at" => at} =
+               get_in(record, ~w(execution progress job_refusal))
+
+      assert at == record["updated_at"] + 3_500
+      retry_at = DateTime.from_unix!(at, :millisecond)
+
+      assert {:ok,
+              %Job{
+                status: :ready,
+                retry_at: ^retry_at,
+                diagnostic: %{type: "spend_budget_exceeded", wait_ms: 3_500}
+              }} = Durable.status(c.h, id)
+
+      assert_received :resolved
+      refute_received :model_effect
+      :atomics.put(renewed, 1, 1)
+
+      assert {:ok, ^id} = Durable.wake(c.h, id)
+      assert %{snoozed: 1, success: 0} = drain()
+      assert {:ok, %{record: ^record}} = Continuation.get(store, id, diagnostics: true)
+      refute_received :resolved
+      refute_received :model_effect
+
+      wait_until(at)
+      assert %{success: 2, snoozed: 0} = drain(with_scheduled: true)
+
+      assert {:ok, %Job{status: :succeeded, result: "done", retry_at: nil}} =
+               Durable.status(c.h, id)
 
       assert_received :model_effect
       refute_received :model_effect

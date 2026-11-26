@@ -230,6 +230,7 @@ defmodule ExAgent.Run.Composition do
            opts
            |> Keyword.put(:usage_limits, state.usage_limits)
            |> Keyword.put(:rate_limiter, state.agent.rate_limiter)
+           |> Keyword.put(:spend_budget, state.agent.spend_budget)
            |> Keyword.update(:permission_floors, [floor], &(&1 ++ [floor])),
          {:ok, scope} <- ExecutionScope.join(parent, id, state.model, opts) do
       state = %{

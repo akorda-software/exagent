@@ -8,6 +8,8 @@ defmodule ExAgent.Continuation.JobAdmission do
   @queue_full_delay_ms 1_000
   @migration_required {:rate_limiter_migration_required, 1}
   @quota_schema_missing %{"reason" => "rate_limiter_migration_required", "version" => 1}
+  @spend_reason "spend_budget_exceeded"
+  @spend_unavailable %{"reason" => "spend_budget_unavailable"}
 
   def scope(digest), do: @scope_prefix <> digest
 
@@ -45,20 +47,32 @@ defmodule ExAgent.Continuation.JobAdmission do
   def refusal({:rate_limited, _, wait}) when wait in [:infinity, :queue_full, :unknown],
     do: Atom.to_string(wait)
 
+  def refusal({:spend_budget_exceeded, wait}) when is_integer(wait) and wait > 0,
+    do: spend_wait(if(Record.timestamp?(wait), do: wait, else: "infinity"))
+
+  def refusal({:spend_budget_exceeded, wait}) when wait in [:infinity, :unknown],
+    do: spend_wait(Atom.to_string(wait))
+
+  def refusal(:spend_budget_unavailable), do: @spend_unavailable
   def refusal(:deadline_exceeded), do: "deadline_exceeded"
   def refusal(@migration_required), do: @quota_schema_missing
   def refusal(_), do: nil
 
   def refusal?("deadline_exceeded"), do: true
+
+  def refusal?(%{"reason" => @spend_reason, "wait_ms" => wait} = refusal)
+      when map_size(refusal) == 2,
+      do: scheduled_spend?(wait)
+
   def refusal?(wait), do: schedulable_quota_wait?(wait)
 
   def settle(record, progress, refusal, now) do
     deadline = deadline(record["execution"])
-    wait = if refusal != "deadline_exceeded", do: refusal
+    wait = refusal_wait(refusal)
     exhausted? = get_in(progress, ~w(active_budget remaining_ms)) == 0
 
     if is_nil(wait) or now >= deadline or exhausted? do
-      {"expired", %{"wait_ms" => wait, "retry_at" => nil}}
+      {"expired", wait_record(refusal, wait, nil)}
     else
       retry_at =
         case wait do
@@ -71,16 +85,22 @@ defmodule ExAgent.Continuation.JobAdmission do
       # and reserves two for cleanup. Keep expiry possible at journal capacity.
       retry_at = if Record.remaining_receipts(record) >= 4, do: retry_at, else: deadline
 
-      {"ready", %{"wait_ms" => wait, "retry_at" => retry_at}}
+      {"ready", wait_record(refusal, wait, retry_at)}
     end
   end
 
   def retry_at(record), do: get_in(record, ~w(execution progress job_refusal retry_at))
 
-  def hold?(refusal), do: refusal === @quota_schema_missing or quota_wait?(refusal)
+  def hold?(refusal) when refusal in [@quota_schema_missing, @spend_unavailable], do: true
 
-  def hold(refusal) when refusal === @quota_schema_missing, do: refusal
-  def hold(wait), do: %{"wait_ms" => wait, "retry_at" => nil}
+  def hold?(%{"reason" => @spend_reason, "wait_ms" => wait} = refusal)
+      when map_size(refusal) == 2,
+      do: spend_wait?(wait)
+
+  def hold?(refusal), do: quota_wait?(refusal)
+
+  def hold(refusal) when refusal in [@quota_schema_missing, @spend_unavailable], do: refusal
+  def hold(refusal), do: wait_record(refusal, refusal_wait(refusal), nil)
 
   # A recovered claim can still show the previous refusal until a new intent.
   # Only the receipt of the current attempt proves that this delivery is held.
@@ -100,12 +120,18 @@ defmodule ExAgent.Continuation.JobAdmission do
         {ErrorProjection.diagnostic(@migration_required),
          refusal_error("rate_limiter_migration_required (version 1)", status, nil)}
 
+      @spend_unavailable ->
+        {%{type: "spend_budget_unavailable"},
+         refusal_error("spend_budget_unavailable", status, nil)}
+
       %{"wait_ms" => nil} ->
         deadline_diagnostic()
 
-      %{"wait_ms" => wait, "retry_at" => at} ->
-        {%{type: "rate_limited", wait_ms: wait_value(wait)},
-         refusal_error(quota_error(wait), status, at)}
+      %{"wait_ms" => wait, "retry_at" => at} = refusal ->
+        type = Map.get(refusal, "reason", "rate_limited")
+
+        {%{type: type, wait_ms: wait_value(wait)},
+         refusal_error(wait_error(type, wait), status, at)}
 
       _ when status == :expired ->
         deadline_diagnostic()
@@ -121,7 +147,18 @@ defmodule ExAgent.Continuation.JobAdmission do
 
   def valid?(_), do: true
 
-  defp valid_refusal?(refusal, _, _) when refusal === @quota_schema_missing, do: true
+  defp valid_refusal?(refusal, _, _) when refusal in [@quota_schema_missing, @spend_unavailable],
+    do: true
+
+  defp valid_refusal?(
+         %{"reason" => @spend_reason, "wait_ms" => wait, "retry_at" => at} = refusal,
+         record,
+         execution
+       )
+       when map_size(refusal) == 3 do
+    (is_nil(at) and spend_wait?(wait)) or
+      (initial?(record) and scheduled_spend?(wait) and valid_schedule?(execution, wait, at))
+  end
 
   defp valid_refusal?(%{"wait_ms" => wait, "retry_at" => at} = refusal, record, execution)
        when map_size(refusal) == 2 do
@@ -143,11 +180,28 @@ defmodule ExAgent.Continuation.JobAdmission do
   defp quota_wait?("unknown"), do: true
   defp quota_wait?(wait), do: schedulable_quota_wait?(wait)
 
+  defp spend_wait?("unknown"), do: true
+  defp spend_wait?(wait), do: scheduled_spend?(wait)
+
+  defp scheduled_spend?("infinity"), do: true
+  defp scheduled_spend?(wait), do: is_integer(wait) and wait > 0 and Record.timestamp?(wait)
+
   defp schedulable_quota_wait?(wait),
     do: wait in ["infinity", "queue_full"] or Record.timestamp?(wait)
 
-  defp quota_error(ms) when is_integer(ms), do: "rate_limited (#{ms} ms)"
-  defp quota_error(wait), do: "rate_limited (#{wait})"
+  defp spend_wait(wait), do: %{"reason" => @spend_reason, "wait_ms" => wait}
+
+  defp refusal_wait(%{"reason" => @spend_reason, "wait_ms" => wait}), do: wait
+  defp refusal_wait("deadline_exceeded"), do: nil
+  defp refusal_wait(wait), do: wait
+
+  defp wait_record(%{"reason" => @spend_reason}, wait, at),
+    do: Map.put(spend_wait(wait), "retry_at", at)
+
+  defp wait_record(_, wait, at), do: %{"wait_ms" => wait, "retry_at" => at}
+
+  defp wait_error(type, ms) when is_integer(ms), do: "#{type} (#{ms} ms)"
+  defp wait_error(type, wait), do: "#{type} (#{wait})"
 
   defp wait_value("infinity"), do: :infinity
   defp wait_value("queue_full"), do: :queue_full

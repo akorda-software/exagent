@@ -293,6 +293,7 @@ defmodule ExAgent.Run.Lifecycle do
       ])
       |> Keyword.put(:usage_limits, state.usage_limits)
       |> Keyword.put(:rate_limiter, Handoff.agent(state).rate_limiter)
+      |> Keyword.put(:spend_budget, Handoff.agent(state).spend_budget)
       |> Keyword.put(:deadline, ExAgent.Continuation.Writer.deadline(opts))
 
     opened =

@@ -55,6 +55,7 @@ defmodule ExAgent.Run.Config do
     check!(Retention.limit?(agent.max_payload_bytes), :max_payload_bytes, @retention)
     check!(Retention.limit?(agent.max_history_bytes), :max_history_bytes, @retention)
     usage_limits!(agent.usage_limits, @definition)
+    UsageLimits.Budget.validate!(agent.spend_budget, @definition)
 
     check!(
       is_nil(agent.rate_limiter) or ExAgent.RateLimiter.server?(agent.rate_limiter),
@@ -96,6 +97,7 @@ defmodule ExAgent.Run.Config do
   @doc false
   def leaf_definition!(agent) do
     tool_concurrency!(agent)
+    UsageLimits.Budget.validate!(agent.spend_budget, @definition)
     settings!(agent.model_settings)
     output_names!(agent)
     capability_package!(agent)

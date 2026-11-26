@@ -638,7 +638,7 @@ defmodule ExAgent.Models.Fallback do
         )
 
       {tag, reason} when tag in [:quota_denied, :rate_error] ->
-        error = {:error, RequestError.wrap(reason, :rate_limiter)}
+        error = {:error, RateAdmission.request_error(reason)}
         terminal_error(undispatched_error(error, previous_usage(last_error)), current)
 
       {:terminal_error, reason} ->
@@ -827,9 +827,10 @@ defmodule ExAgent.Models.Fallback do
   defp undispatched_error(error, _), do: error
 
   defp error_coverage(
-         {:error, %RequestError{provider: :rate_limiter, partial_response: nil}} = error,
+         {:error, %RequestError{provider: provider, partial_response: nil}} = error,
          previous
-       ),
+       )
+       when provider in [:rate_limiter, :spend_budget],
        do: undispatched_error(error, previous)
 
   defp error_coverage(

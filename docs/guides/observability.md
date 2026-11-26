@@ -381,6 +381,9 @@ refusals and cooldowns count and summarize `wait_ms` by the configured quota
 key, which can name a configured provider or provider/model pair.
 `[:exagent, :rate_limiter, :settlement_retry]` counts shared settlement
 retries and summarizes their backoff in `delay_ms` by quota key.
+The `[:exagent, :spend_budget, :settlement, :unconfirmed]` event records a
+failed settlement retry with `count: 1` and empty metadata. Read pending
+reservations in the authorized budget account to reconcile balances.
 No other definition tags model names, and none tags content, agent names
 or run IDs.
 

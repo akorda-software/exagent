@@ -317,11 +317,7 @@ defmodule ExAgent.Judge do
        )
        when not is_nil(writer) do
     with {:ok, opts} <- ExecutionScope.independent_model_options(scope, opts) do
-      ExAgent.run(
-        %{reviewer | rate_limiter: scope.rate_limiter || reviewer.rate_limiter},
-        prompt,
-        opts
-      )
+      ExAgent.run(ExecutionScope.inherit_model_admission(scope, reviewer), prompt, opts)
     end
   end
 
@@ -354,6 +350,7 @@ defmodule ExAgent.Judge do
        when reason in [
               :deadline_exceeded,
               :rate_limiter_unavailable,
+              :spend_budget_unavailable,
               :execution_scope_closed,
               :cancelled,
               :continuation_child_descriptor_required,
@@ -368,7 +365,11 @@ defmodule ExAgent.Judge do
        do: true
 
   defp run_limit?({reason, _})
-       when reason in [:concurrency_limit_exceeded, :cost_estimation_failed],
+       when reason in [
+              :concurrency_limit_exceeded,
+              :cost_estimation_failed,
+              :spend_budget_exceeded
+            ],
        do: true
 
   defp run_limit?({:rate_limiter_migration_required, 1}), do: true

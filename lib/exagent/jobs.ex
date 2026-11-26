@@ -162,8 +162,9 @@ defmodule ExAgent.Jobs do
     @type status :: volatile_status() | durable_status()
     @typedoc """
     A committed refusal has a `:type` of `"rate_limited"`,
-    `"rate_limiter_migration_required"` or `"deadline_exceeded"`. A rate limit
-    includes the requested wait in milliseconds or a wait category.
+    `"rate_limiter_migration_required"`, `"spend_budget_exceeded"`,
+    `"spend_budget_unavailable"` or `"deadline_exceeded"`. A rate or spend
+    limit includes the requested wait in milliseconds or a wait category.
     An unknown wait retains the claim for recovery. A job that lost its
     execution lease reports `"continuation_lease_expired"` when its claim
     becomes recoverable.
@@ -171,6 +172,7 @@ defmodule ExAgent.Jobs do
     @type diagnostic ::
             %{type: String.t(), wait_ms: non_neg_integer() | :infinity | :queue_full | :unknown}
             | %{type: String.t(), version: 1}
+            | %{type: String.t()}
             | %{type: String.t()}
 
     @type t :: %__MODULE__{

@@ -38,10 +38,12 @@ defmodule ExAgent.Run.ModelRequest do
         else: Run.new_id("model_request")
 
     fixture = state.execution_scope.fixture
-    name = state.execution_scope.rate_limiter || state.agent.rate_limiter
+
+    %{rate_limiter: name, spend_budget: budget} =
+      ExecutionScope.inherit_model_admission(state.execution_scope, state.agent)
 
     plan =
-      if name && fixture && fixture.mode == :record_missing,
+      if (name || budget) && fixture && fixture.mode == :record_missing,
         do: fixture_plan(state),
         else: :deferred
 
@@ -49,7 +51,10 @@ defmodule ExAgent.Run.ModelRequest do
       (fixture && fixture.mode == :replay) || match?({:replay, _}, plan) ||
         match?({:miss, _}, plan)
 
-    case RateAdmission.prepare(state, id, if(replay, do: nil, else: name)) do
+    admission =
+      if replay, do: {:ok, nil}, else: RateAdmission.prepare(state, id, name, budget)
+
+    case admission do
       {:ok, gate} ->
         try do
           admit(state, id, {gate, plan})
@@ -742,9 +747,9 @@ defmodule ExAgent.Run.ModelRequest do
 
   def request_failed(
         %{params: %{rate_admission: gate}} = state,
-        %ExAgent.RequestError{provider: :rate_limiter, reason: reason, model: model} = error
+        %ExAgent.RequestError{provider: provider, reason: reason, model: model} = error
       )
-      when not is_nil(gate) do
+      when not is_nil(gate) and provider in [:rate_limiter, :spend_budget] do
     state = if is_struct(model), do: %{state | model: model}, else: state
 
     state =

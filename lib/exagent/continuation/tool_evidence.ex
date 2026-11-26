@@ -503,12 +503,18 @@ defmodule ExAgent.Continuation.ToolEvidence do
     do: %{"reason" => "usage_limit_exceeded", "limit" => Atom.to_string(dimension)}
 
   def admission_cause({:rate_limited, _, _}), do: %{"reason" => "rate_limited"}
+  def admission_cause({:spend_budget_exceeded, _}), do: %{"reason" => "spend_budget_exceeded"}
+  def admission_cause(:spend_budget_unavailable), do: %{"reason" => "spend_budget_unavailable"}
   def admission_cause(:deadline_exceeded), do: %{"reason" => "deadline_exceeded"}
   def admission_cause(_), do: nil
 
   @admission_causes Enum.map(@usage_dimensions, fn dim ->
                       %{"reason" => "usage_limit_exceeded", "limit" => Atom.to_string(dim)}
-                    end) ++ [%{"reason" => "rate_limited"}, %{"reason" => "deadline_exceeded"}]
+                    end) ++
+                      Enum.map(
+                        ~w(rate_limited deadline_exceeded spend_budget_exceeded spend_budget_unavailable),
+                        &%{"reason" => &1}
+                      )
 
   def admission_error(cause) when cause in @admission_causes do
     %{

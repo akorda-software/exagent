@@ -1567,6 +1567,59 @@ subtotal. In-flight requests can exceed a threshold, and the provider's
 invoice can differ from the estimate. See `ExAgent.UsageLimits` and
 `ExAgent.CostGuard`.
 
+## Reserve a shared spend budget
+
+Attach a candidate `ExAgent.UsageLimits.Budget` to the agent definition.
+Choose the tenant in the host after authorization. The account can serve
+multiple agent definitions, conversations and background Jobs. An execution
+scope passes the budget to its descendants and to independent Judge and
+Advisor consultations inside C7.
+
+Install `Postgres.migration_sql(:up)` on the same PostgreSQL search path from
+every replica. Use an Ecto migration to execute the returned statements.
+
+```elixir
+alias ExAgent.UsageLimits.Budget
+alias ExAgent.UsageLimits.Budget.Postgres
+
+account =
+  Postgres.new(MyApp.Repo,
+    scope: tenant_id,
+    limit_microcents: 250_000_000,
+    window_ms: 86_400_000
+  )
+
+budget = Budget.new(adapter: {Postgres, account}, reservation_microcents: 2_000_000)
+agent = ExAgent.new(model: model, spend_budget: budget)
+```
+
+That account admits against 250 cents per UTC day. Each attempt initially
+holds two cents. Fallback candidates and retries acquire their own holds.
+Every replica uses the same ceiling and window for a given scope. Use the
+same account from trusted definitions when restoring a C7 run. Cassette
+replay uses no funds.
+
+Full qualified cost replaces the hold, including a measured zero. A subtotal
+can raise the hold. With no qualified final price, the hold carries forward
+until you reconcile it. Use `Postgres.pending(account)` to read a bounded
+page of pending IDs and their logical request IDs. After verifying billing,
+call `Budget.reconcile(budget, id, billed_microcents)`. An authorized operator
+can use zero for a confirmed no-charge outcome. Retrying the same settlement
+is idempotent. The database retains closed receipts for this purpose.
+
+An admission failure includes `{:spend_budget_exceeded, wait}` with the
+renewal delay in milliseconds or a category. `:unknown` means outstanding
+holds prevent a reliable renewal estimate. `:infinity` means the quote
+exceeds the ceiling. If the backend's receipt is missing, the run returns
+`:spend_budget_unavailable` and any committed hold remains. A first refusal
+adds no model effect or request count. A Job with a certified effect-free
+preparation and finite delay records `Job.retry_at`.
+
+A full estimate may differ from the invoice, and an attempt can cost more
+than its quote. Set the quote for the amount you intend to reserve.
+Media operations and host-owned IO are outside this model-attempt budget.
+Use `usage_limits:` for retrospective execution-tree thresholds.
+
 ## Track spend by tenant
 
 Logical requests, model attempts, run results, Jobs and terminal events use
