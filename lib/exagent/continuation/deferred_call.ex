@@ -7,10 +7,11 @@ defmodule ExAgent.Continuation.DeferredCall do
   continues outside the run (`:external`) or it waits for a datum (`:input`).
   Pass this value to `ExAgent.Continuation.supply_result/4` with the result.
 
-  `:deferral_id` is the effect ID of the call, `:meta` the JSON object the tool
-  returned for the host (never sent to the model) and `:deferred_hash` binds
-  the supplied result to this deferral. `:args` are the arguments the call was
-  dispatched with. Ordinary inspection omits `:args` and `:meta`.
+  `:call_ref` correlates this invocation with tool events. `:call_id` is the
+  provider ID and `:deferral_id` is the effect ID. `:meta` is the JSON
+  object the tool returned for the host. `:deferred_hash` binds the supplied
+  result to this deferral. `:args` are the arguments used at dispatch.
+  Ordinary inspection omits `:args` and `:meta`.
   """
   @derive {Inspect, except: [:args, :meta]}
   @enforce_keys [
@@ -29,7 +30,7 @@ defmodule ExAgent.Continuation.DeferredCall do
     :deferred_hash,
     :definition
   ]
-  defstruct @enforce_keys ++ [:expires_at]
+  defstruct @enforce_keys ++ [:expires_at, :call_ref]
 
   @type t :: %__MODULE__{
           id: String.t(),
@@ -41,6 +42,7 @@ defmodule ExAgent.Continuation.DeferredCall do
           deferral_id: String.t(),
           run_id: String.t(),
           call_id: String.t(),
+          call_ref: String.t() | nil,
           tool_name: String.t(),
           args: map(),
           kind: :external | :input,

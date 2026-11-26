@@ -8,6 +8,7 @@ defmodule ExAgent.PublishedContinuationRestoreTest do
   alias ExAgent.Coordination.{Composition, Flow}
   alias ExAgent.{Continuation, Server, Store}
   alias ExAgent.PublishedContinuationFixture, as: Fixture
+  alias ExAgent.Tool.Identity
 
   @fixtures Path.expand("../fixtures/published-2.3.0", __DIR__)
 
@@ -210,7 +211,13 @@ defmodule ExAgent.PublishedContinuationRestoreTest do
 
     assert {:ok, items} = ExAgent.Runtime.pending(server)
     assert Enum.map(items, & &1.tool) |> Enum.sort() == ["effect-a", "effect-b"]
-    assert Enum.all?(items, &ExAgent.Tool.Identity.call_ref?(&1.call_ref))
+    request_id = original["execution"]["progress"]["runtime"]["model_request_id"]
+
+    for request <- [a, b] do
+      assert request.call_ref == Identity.call_ref(request.run_id, request_id, request.call_id)
+      assert Enum.any?(items, &(&1.tool == request.tool_name and &1.call_ref == request.call_ref))
+    end
+
     refute inspect(items) =~ a.call_id
     refute inspect(items) =~ b.call_id
     assert {:ok, ^original} = Store.load_record(c.store, :agent, "agent")
@@ -230,7 +237,9 @@ defmodule ExAgent.PublishedContinuationRestoreTest do
              |> ExAgent.Message.parts()
              |> Enum.find(&match?(%{tool_name: "effect-a", status: :denied}, &1))
 
-    assert {:ok, %{status: :completed}} = Continuation.get(c.store, "agent")
+    assert {:ok, %{status: :completed, effects: effects}} = Continuation.get(c.store, "agent")
+    assert %{status: :denied, call_ref: call_ref} = Enum.find(effects, &(&1.call_id == a.call_id))
+    assert call_ref == a.call_ref
   end
 
   test "a delegated Frame 3 tree denies its child's call and completes", c do
@@ -244,6 +253,36 @@ defmodule ExAgent.PublishedContinuationRestoreTest do
              ExAgent.resume(root, ref, continuation: config)
 
     refute_receive {:effect, _}
+  end
+
+  test "C7 reads project a legacy reference when the request evidence is absent", c do
+    assert {:ok, original} = Store.load_record(c.store, :agent, "agent")
+    assert {:ok, [request | _]} = Continuation.pending(c.store, "agent")
+
+    effect = %{
+      "intent" => %{
+        "kind" => "tool",
+        "call_id" => request.call_id,
+        "payload" => %{"run_id" => request.run_id, "tool_name" => request.tool_name}
+      },
+      "state" => "confirmed",
+      "outcome" => %{"status" => "succeeded", "data" => nil}
+    }
+
+    record =
+      original
+      |> put_in(~w(execution progress runtime model_request_id), nil)
+      |> put_in(~w(execution effects), %{"legacy-effect" => effect})
+
+    {:ok, physical} = Continuation.Record.key({Fixture.namespace(), :agent, "agent"})
+    :ets.insert(__MODULE__, {physical, Jason.encode!(record)})
+
+    legacy = Identity.legacy_call_ref(request.run_id, request.call_id)
+    refute request.call_ref == legacy
+    assert {:ok, [%{call_ref: ^legacy} | _]} = Continuation.pending(c.store, "agent")
+
+    assert {:ok, %{effects: [%{call_ref: ^legacy, effect_id: "legacy-effect"}]}} =
+             Continuation.get(c.store, "agent")
   end
 
   test "a paused Frame 10 sequence denies its call with a message and finishes the step", c do

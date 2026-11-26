@@ -28,7 +28,7 @@ defmodule ExAgent.Continuation do
   """
   alias ExAgent.{Options, Retention, Store, Tool}
   alias ExAgent.Continuation.{ApprovalRequest, Approval, DeferredCall, Deferral, Frame}
-  alias ExAgent.Continuation.{ModelRecovery, Outcome, Record, Retry}
+  alias ExAgent.Continuation.{ModelRecovery, Outcome, Record, Retry, ToolEvidence}
 
   @stored_statuses [:pending, :uncertain, :completed, :failed, :denied, :expired, :cancelled]
   @run_statuses @stored_statuses ++ [:claimed, :executing, :ready, :approved]
@@ -173,9 +173,10 @@ defmodule ExAgent.Continuation do
   The review inbox of one run: undecided `%ApprovalRequest{}` items in
   approval-ID order followed by open `%DeferredCall{}` items in effect-ID order,
   all read from one revision because a batch can mix them and the run is ready
-  only when every item is resolved. Each item carries a fresh `:operation_id`;
-  keep the item server-side and pass it unchanged to `decide/4` or
-  `supply_result/4`, also when retrying after a lost reply.
+  only when every item is resolved. Each item carries a `:call_ref` for
+  correlation and a fresh `:operation_id`. Keep the item server-side and pass
+  it unchanged to `decide/4` or `supply_result/4`, also when retrying after a
+  lost reply.
 
   Returns `{:ok, []}` for a run with nothing to resolve. A deferred call that a
   cancellation left unconfirmed is listed while the run is `:uncertain`.
@@ -184,6 +185,8 @@ defmodule ExAgent.Continuation do
           {:ok, [ApprovalRequest.t() | DeferredCall.t()]} | {:error, term()}
   def pending(%Store.Scope{} = store, id) do
     with {:ok, record} <- Store.load_record(store, :agent, id) do
+      execution = record["execution"]
+
       approvals =
         for {key, approval} <- open_approvals(record) do
           %ApprovalRequest{
@@ -196,6 +199,7 @@ defmodule ExAgent.Continuation do
             payload_hash: approval["payload_hash"],
             operation_id: operation_id(),
             run_id: approval["run_id"],
+            call_ref: ToolEvidence.approval_call_ref(execution, approval),
             call_id: approval["call_id"],
             tool_name: approval["tool_name"],
             args: approval["args"],
@@ -207,7 +211,9 @@ defmodule ExAgent.Continuation do
       deferrals =
         for {effect_id, effect} <- open_deferrals(record) do
           data = effect["outcome"]["data"]
-          payload = effect["intent"]["payload"]
+          intent = effect["intent"]
+          payload = intent["payload"]
+          {run_id, call_ref} = ToolEvidence.effect_call_identity(execution, effect_id, intent)
           {:ok, hash} = Deferral.hash(effect)
 
           %DeferredCall{
@@ -218,8 +224,9 @@ defmodule ExAgent.Continuation do
             revision: record["revision"],
             operation_id: operation_id(),
             deferral_id: effect_id,
-            run_id: payload["run_id"],
-            call_id: effect["intent"]["call_id"],
+            run_id: run_id,
+            call_ref: call_ref,
+            call_id: intent["call_id"],
             tool_name: payload["tool_name"],
             args: payload["args"],
             kind: String.to_existing_atom(data["kind"]),
@@ -238,25 +245,27 @@ defmodule ExAgent.Continuation do
   # Argument-free summary of the open items, for the `:approval_requested` event.
   @doc false
   def inbox(record) do
+    execution = record["execution"]
+
     approvals =
       for {key, a} <- open_approvals(record),
           do: %{
             kind: :approval,
             id: key,
             run_id: a["run_id"],
-            call_ref: ExAgent.Tool.Identity.call_ref(a["run_id"], a["call_id"]),
+            call_ref: ToolEvidence.approval_call_ref(execution, a),
             tool: a["tool_name"]
           }
 
     deferrals =
       for {key, %{"intent" => intent}} <- open_deferrals(record) do
-        run_id = intent["payload"]["run_id"]
+        {run_id, call_ref} = ToolEvidence.effect_call_identity(execution, key, intent)
 
         %{
           kind: :deferred,
           id: key,
           run_id: run_id,
-          call_ref: ExAgent.Tool.Identity.call_ref(run_id, intent["call_id"]),
+          call_ref: call_ref,
           tool: intent["payload"]["tool_name"]
         }
       end
@@ -271,7 +280,7 @@ defmodule ExAgent.Continuation do
     * `:status` (see `t:run_status/0`), `:kind` (`:agent`, `:composition` or
       `:flow`), `:revision`, `:record_id`, `:run_id` and the `:pending` count;
     * `:effects`, one typed entry per journaled effect, without arguments:
-      `%{effect_id, kind: :tool | :model, run_id, call_id, tool_name,
+      `%{effect_id, kind: :tool | :model, run_id, call_id, call_ref, tool_name,
       phase: :intent | :raw | :deferred | :final,
       state: :running | :uncertain | :confirmed | :retired, status,
       args_source: :model | :reviewer | nil}`;
@@ -1220,13 +1229,20 @@ defmodule ExAgent.Continuation do
       intent = effect["intent"]
       payload = intent["payload"]
       outcome = effect["outcome"]
+      tool? = intent["kind"] == "tool"
+
+      {run_id, call_ref} =
+        if tool?,
+          do: ToolEvidence.effect_call_identity(e, id, intent),
+          else: {payload["run_id"] || e["run_id"], nil}
 
       %{
         effect_id: id,
-        kind: if(intent["kind"] == "model", do: :model, else: :tool),
-        run_id: payload["run_id"] || e["run_id"],
+        kind: if(tool?, do: :tool, else: :model),
+        run_id: run_id,
         call_id: intent["call_id"],
-        tool_name: if(intent["kind"] == "tool", do: payload["tool_name"]),
+        call_ref: call_ref,
+        tool_name: if(tool?, do: payload["tool_name"]),
         phase: effect_phase(effect),
         state: effect_state(e, id, effect),
         status:

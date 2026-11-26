@@ -472,6 +472,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - Flow's offline approval-drain tests synchronize branch progress explicitly.
   Checkpoint retry tests expire the fixture lease after replay.
 
+- Tool observations use one opaque `call_ref` per model request and provider
+  call in a run. Events, pending items, handoffs, telemetry, OTel, Eval and
+  the dashboard share it. C7 reconstructs it from stored request evidence
+  and uses the legacy projection when the evidence is absent.
+  [Migration](guides/migration.md#correlate-tool-invocations)
+
 - The generated LiveView reads Server events on demand. One ready notice per
   attached reader replaces per-event messages in the chat mailbox. Batches
   support event and ETF byte limits. On a gap the view reloads its history

@@ -319,7 +319,9 @@ defmodule ExAgent.HandoffTest do
 
     assert [{:run_started, %{run_id: id}} | _] = events
     assert {:result, %{run_id: ^id, handoff_target: "specialist"}} = List.last(events)
-    call_ref = Tool.Identity.call_ref(id, "raw-call-id")
+
+    assert {:tool_call_finished, %{call_ref: call_ref, return: %{tool_call_id: "raw-call-id"}}} =
+             List.keyfind(events, :tool_call_finished, 0)
 
     assert [
              {:run_step_finished, %{step: 1, outcome: :continued}},
@@ -427,10 +429,13 @@ defmodule ExAgent.HandoffTest do
     assert [%Event{run_id: ^id, root_run_id: ^id, payload: payload} = event] =
              Enum.filter(events, &(&1.type == :run_handoff))
 
+    assert [%Event{type: :tool_call_finished, payload: %{call_ref: call_ref}}] =
+             Enum.filter(events, &(&1.type == :tool_call_finished))
+
     assert payload == %{
              to: "specialist",
              from: nil,
-             call_ref: Tool.Identity.call_ref(id, "raw-call-id"),
+             call_ref: call_ref,
              step: 1
            }
 
@@ -560,6 +565,23 @@ defmodule ExAgent.HandoffTest do
 
   test "Session transfers its volatile actor before the specialist starts" do
     owner = self()
+    handler = {__MODULE__, make_ref()}
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:exagent, :tool, :stop],
+        fn
+          _, _, %{tool_name: @transfer, run_id: run_id, call_ref: ref}, _ ->
+            send(owner, {:transfer_tool_stop, run_id, ref})
+
+          _, _, _, _ ->
+            :ok
+        end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
 
     target =
       ExAgent.new(
@@ -596,7 +618,7 @@ defmodule ExAgent.HandoffTest do
                       payload: %{via: :model_handoff, call_ref: ref}
                     }}
 
-    assert ref == Tool.Identity.call_ref(run_id, "raw-call-id")
+    assert_received {:transfer_tool_stop, ^run_id, ^ref}
     send(pid, :finish)
 
     assert {:ok, %{run_id: ^run_id, output: "Specialist answer", request_count: 2} = result} =

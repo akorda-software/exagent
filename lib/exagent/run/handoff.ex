@@ -102,7 +102,7 @@ defmodule ExAgent.Run.Handoff do
     data = %{
       from: state.handoff_target,
       to: id,
-      call_ref: Identity.call_ref(state.run_id, call_id)
+      call_ref: Identity.call_ref(state.run_id, state.model_request_id, call_id)
     }
 
     with :ok <- supported(state),

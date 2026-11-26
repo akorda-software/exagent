@@ -342,6 +342,68 @@ defmodule ExAgent.EvalOnlineTest do
     refute_received {:discard, _}
   end
 
+  test "C7 evaluation exports the original references when a provider ID is reused", %{
+    scope: scope
+  } do
+    owner = self()
+    store = Store.scoped({Store.ETS, Store.ETS}, scope)
+    permissions = [permissions: Permissions.new!(default: :ask)]
+    reviewer = [actor: :host, authorize: fn :host, _, _ -> {:ok, "reviewer"} end]
+
+    server =
+      start_supervised!(
+        {Server,
+         agent: tool_agent(owner, 2),
+         agent_id: "reused-provider-id",
+         namespace: scope,
+         store: store,
+         continuation: continuation()}
+      )
+
+    assert {:ok, %{status: :paused}} = Server.chat(server, "go", permissions)
+    assert {:ok, [first]} = Server.pending(server)
+    assert {:ok, %{status: :approved}} = Server.decide(server, first, :approve, reviewer)
+    assert {:ok, %{status: :paused}} = Server.resume(server, permissions)
+    assert {:ok, [second]} = Server.pending(server)
+    assert first.call_id == second.call_id
+    assert first.run_id == second.run_id
+    assert first.approval_id != second.approval_id
+    refute first.call_ref == second.call_ref
+
+    assert {:ok, %{status: :approved}} = Server.decide(server, second, :deny, reviewer)
+    assert {:ok, %{status: :succeeded, continuation: ref}} = Server.resume(server, permissions)
+    assert_received :target_effect
+    refute_received :target_effect
+
+    assert {:ok, %{items: events}} = Server.events_since(server, nil)
+
+    assert [{first.call_ref, :succeeded}, {second.call_ref, :denied}] ==
+             for(
+               %Event{type: :tool_call_finished, payload: payload} <- events,
+               do: {payload.call_ref, payload.status}
+             )
+
+    {_, queue} =
+      queue(scope, Eval.tool_called("lookup", status: :succeeded),
+        store: store,
+        otel: fn log ->
+          send(owner, {:otel, log})
+          :ok
+        end
+      )
+
+    assert {:ok, :enqueued} = Online.offer(queue, {:continuation, ref})
+    assert_receive {:result, %{label: "pass", tools_complete: false, tools: tools}}
+
+    assert Map.new(tools, &{&1["call_ref"], &1["status"]}) ==
+             %{first.call_ref => "succeeded", second.call_ref => "denied"}
+
+    assert_receive {:otel, log}
+    encoded = Jason.encode!(log)
+    assert encoded =~ first.call_ref and encoded =~ second.call_ref
+    refute encoded =~ first.call_id
+  end
+
   test "the documented OTLP callback reports a 503 as unconfirmed", %{scope: scope} do
     {:ok, receiver} = Receiver.start_link()
     {export_logs, _} = documented_exporter("http://127.0.0.1:#{Receiver.port(receiver)}/v1/logs")
@@ -498,7 +560,7 @@ defmodule ExAgent.EvalOnlineTest do
     {pid, Online.handle(pid)}
   end
 
-  defp tool_agent(owner) do
+  defp tool_agent(owner, batch_count \\ 1) do
     tool =
       Tool.new(
         name: "lookup",
@@ -516,10 +578,8 @@ defmodule ExAgent.EvalOnlineTest do
       args: %{"value" => "target-private-args"}
     }
 
-    ExAgent.new(
-      model: %Test{script: [{:tool_calls, [call]}, "target-private-answer"]},
-      tools: [tool]
-    )
+    script = List.duplicate({:tool_calls, [call]}, batch_count) ++ ["target-private-answer"]
+    ExAgent.new(model: %Test{script: script}, tools: [tool])
   end
 
   defp continuation do

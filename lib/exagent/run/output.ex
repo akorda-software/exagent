@@ -190,11 +190,11 @@ defmodule ExAgent.Run.Output do
     branch =
       Enum.find(ExAgent.Output.branches!(state.agent.output), &(&1.name == call.tool_name))
 
+    reference = ExAgent.Tool.Identity.call_ref(state.run_id, state.model_request_id, id)
+
     attributes =
       Observability.ids(state)
-      |> Map.merge(
-        Observability.tool_attributes(ExAgent.Tool.Identity.call_ref(state.run_id, id), branch)
-      )
+      |> Map.merge(Observability.tool_attributes(reference, branch))
       |> Map.put("exagent.tool.kind", "output")
 
     validation =

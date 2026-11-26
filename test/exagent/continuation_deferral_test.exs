@@ -34,7 +34,14 @@ defmodule ExAgent.ContinuationDeferralTest do
 
     {:ok, %{status: :pending, pending: 1, effects: effects}} = Continuation.get(store, "run")
     assert [effect] = Enum.filter(effects, &(&1.kind == :tool))
-    assert %{tool_name: "render", phase: :deferred, state: :confirmed, status: :deferred} = effect
+
+    assert %{
+             tool_name: "render",
+             phase: :deferred,
+             state: :confirmed,
+             status: :deferred,
+             call_ref: ^reference
+           } = effect
 
     # Same bytes in a new table and Store process; new tool closures.
     start_supervised!(Supervisor.child_spec({Store.ETS, name: :c4a_restart}, id: :second))
@@ -46,6 +53,7 @@ defmodule ExAgent.ContinuationDeferralTest do
     assert %{
              tool_name: "render",
              call_id: "render-call",
+             call_ref: ^reference,
              kind: :external,
              meta: %{"job_id" => "job-1"},
              args: %{"script" => "intro"}
@@ -74,7 +82,7 @@ defmodule ExAgent.ContinuationDeferralTest do
 
     {:ok, %{status: :completed, effects: effects}} = Continuation.get(fresh, "run")
     assert [done] = Enum.filter(effects, &(&1.kind == :tool))
-    assert %{phase: :final, status: :succeeded, state: :confirmed} = done
+    assert %{phase: :final, status: :succeeded, state: :confirmed, call_ref: ^reference} = done
   end
 
   test "C4b: a different result conflicts and the same operation replays", %{store: store} do
@@ -351,13 +359,14 @@ defmodule ExAgent.ContinuationDeferralTest do
              Server.pending(durable)
 
     assert {:ok, [%{tool: "render", call_ref: reference}]} = ExAgent.Runtime.pending(durable)
+    assert reference == call.call_ref
     refute reference == call.call_id
     assert_received {:effect, "render"}
 
     assert {:ok, %{status: :approved}} =
              Server.supply_result(
                durable,
-               call,
+               %{call | call_ref: "caller-supplied"},
                {:succeeded, "result"},
                host(tool: hd(agent.tools))
              )

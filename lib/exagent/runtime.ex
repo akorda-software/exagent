@@ -87,7 +87,7 @@ defmodule ExAgent.Runtime do
 
   @doc """
   Read a Server's persisted pending items on demand. Each item has the
-  conversation `:id`, the held tool call's opaque, run-scoped `:call_ref`, the fresh
+  conversation `:id`, the held invocation's opaque `:call_ref`, the fresh
   per-read `:operation_id` of `ExAgent.Continuation.pending/2`, `:tool`,
   `:decisions`, `:expires_at` and `:args` under the content policy.
   To act on an item, read the trusted request with `ExAgent.Server.pending/2`.
@@ -137,7 +137,7 @@ defmodule ExAgent.Runtime do
              %{
                id: item.id,
                operation_id: item.operation_id,
-               call_ref: ExAgent.Tool.Identity.call_ref(item.run_id, item.call_id),
+               call_ref: item.call_ref,
                tool: item.tool_name,
                decisions: Map.get(item, :decisions, []),
                expires_at: item.expires_at,

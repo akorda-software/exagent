@@ -48,7 +48,7 @@ defmodule ExAgent.Telemetry do
       evidence (see its "Usage" section).
     * `[:exagent, :tool, :stop]` — `:duration` is in native time units.
       Metadata includes `:agent`, `:run_id`, the declared `:tool_name` (or
-      `"unknown_tool"`), the opaque run-scoped `:call_ref`, the
+      `"unknown_tool"`), the invocation's opaque `:call_ref`, the
       tool return's `:status`, `:success` (`status == :succeeded`) and
       `:duration_measured`.
       When the worker returns its elapsed time, `:duration_measured` is true.

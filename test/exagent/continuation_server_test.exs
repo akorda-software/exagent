@@ -1006,6 +1006,7 @@ defmodule ExAgent.ContinuationServerTest do
 
     # The observation reference correlates with the event and survives reads.
     assert item.id == request.id
+    assert item.call_ref == request.call_ref
     assert item.call_ref != request.call_id
     reference = item.call_ref
     assert is_binary(item.operation_id) and item.operation_id != request.operation_id
@@ -1032,7 +1033,10 @@ defmodule ExAgent.ContinuationServerTest do
     end
 
     assert {:ok, %{status: :approved, pending: 0, continuation: reference} = reply} =
-             Server.decide(server, request, {:deny, message: message},
+             Server.decide(
+               server,
+               %{request | call_ref: "caller-supplied"},
+               {:deny, message: message},
                actor: :host,
                authorize: fn :host, :deny, _ -> {:ok, "human"} end
              )

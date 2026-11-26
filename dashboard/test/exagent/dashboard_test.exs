@@ -260,18 +260,48 @@ defmodule ExAgent.DashboardTest do
   test "with content: false no message, argument or metadata text reaches the HTML", %{conn: conn} do
     store = {Store.ETS, Continuations.table()}
 
-    server =
-      server("held", [store: store, continuation: continuation()], %Model{call_id: @provider_id})
+    call = %Part.ToolCall{
+      tool_name: "effect",
+      tool_call_id: @provider_id,
+      args: %{"card" => @secret}
+    }
 
+    batch = {:tool_calls, [call]}
+    model = %Test{script: ["answer " <> @secret, batch, batch, "done"]}
+
+    config = %{
+      continuation()
+      | model_codec: %{
+          dump: fn model -> {:ok, %{"index" => model.index}} end,
+          load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
+        }
+    }
+
+    server = server("held", [store: store, continuation: config], model)
     assert {:ok, _} = Server.chat(server, "hello " <> @secret)
     ask = Permissions.new!(default: :ask)
-    assert {:ok, %{status: :paused}} = Server.chat(server, "hold " <> @secret, permissions: ask)
+
+    assert {:ok, %{status: :paused, run_id: run_id}} =
+             Server.chat(server, "hold " <> @secret, permissions: ask)
+
+    assert {:ok, [first]} = Server.pending(server)
+
+    assert {:ok, %{status: :approved}} =
+             Server.decide(server, first, :approve,
+               actor: :host,
+               authorize: fn :host, :approve, _ -> {:ok, "reviewer"} end
+             )
+
+    assert {:ok, %{status: :paused, run_id: ^run_id}} = Server.resume(server, permissions: ask)
 
     view = open(conn, "exagent", server)
     assert {:ok, [%{call_ref: reference}]} = Runtime.pending(server)
-    assert render(element(view, "#exagent-events")) =~ reference
+    refute reference == first.call_ref
+    events = render(element(view, "#exagent-events"))
+    assert events =~ reference and events =~ first.call_ref
     view |> element("#exagent-pending button") |> render_click()
     assert has_element?(view, "#exagent-pending td", reference)
+    refute has_element?(view, "#exagent-pending td", first.call_ref)
     html = render(view)
     assert html =~ "effect" and html =~ "redacted"
     assert html =~ "run_finished"

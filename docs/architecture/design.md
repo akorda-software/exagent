@@ -832,9 +832,10 @@ El sobre Event v2 valida tipos, correlación y posición al construir. Un evento
 
 El nombre `tool` en eventos sale de la declaración de la petición o del
 binding admitido en C7. Una llamada sin declaración se observa como
-`"unknown_tool"` y un fragmento sin nombre como `nil`. `call_ref` resume
-el par de ID de run e ID de llamada y se deriva en cada origen, también al
-restaurar. Eventos, Runtime, telemetría y OTel comparten esa referencia.
+`"unknown_tool"` y un fragmento sin nombre como `nil`. `call_ref` se deriva
+del run, la petición al modelo y el ID de llamada del proveedor. Eventos,
+revisiones, traspasos, Runtime, telemetría, OTel, Eval y dashboard comparten
+esa referencia. Cada petición tiene su propia identidad de invocación.
 El exportador de eventos antiguos descarta las claves de Tool sin procedencia.
 El proveedor, los mensajes y los registros de C7 conservan los IDs originales.
 
@@ -1243,6 +1244,8 @@ códecs y autorización; el registro solo contiene datos y evidencia.
   de supervisión es `{módulo, nombre}` y el nombre por defecto es el módulo.
 - `ExAgent.Continuation`: API administrativa pública (bandeja, consulta, decisiones, recuperación y poda).
 - `Continuation.ApprovalRequest` y `Continuation.DeferredCall`: structs públicos de la bandeja, una aprobación pendiente o una llamada diferida abierta (`Inspect` oculta `:args` y `:meta`).
+  C7 reconstruye `call_ref` desde el intent o el vínculo del ID persistido con
+  la petición. Si falta ese vínculo, proyecta la referencia heredada `call_…`.
 - `Continuation.Approval` y `Continuation.Deferral` (internos): binding y decisión v1 de una aprobación; llamadas diferidas abiertas o sin confirmar de un Frame3.
 - `Continuation.Record` (interno, `@moduledoc false`): envelope, validación, límites, JSON canónico v1 y digest.
 - `Continuation.Transition` (interno): reductor cerrado con recibos e idempotencia por `operation_id`.
@@ -2015,6 +2018,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Impacto y migración.** El cambio se aplica a la suite offline.
 - **Evidencia.** Un scheduler y tres procesos de carga en una CPU reprodujeron
   el timeout. La traza registró la suspensión y la notificación tardías.
+
+### 2026-11-26 — Identidad de invocación por petición (ola 14)
+
+- **Problema.** Dos peticiones de un run que reutilizaban el ID del proveedor producían el mismo `call_ref`.
+- **Decisión.** Derivar `call_v2_…` del run, la petición al modelo y la llamada. La referencia persiste entre intentos de ejecutar la misma invocación. Una nueva petición obtiene otra referencia.
+- **Alternativa.** Un contador de pasos requiere más contexto para reconstruir proyecciones parciales. C7 ya conserva el ID de petición y lo vincula a los IDs de aprobación y de efecto.
+- **Impacto y migración.** Los consumidores correlacionan por el valor completo. C7 proyecta la referencia nueva a partir de intents y vínculos verificables. Sin evidencia de petición, conserva la referencia heredada `call_…`. Los IDs de proveedor y de efectos conservan su significado y sus valores.
+- **Evidencia.** Peticiones con ID repetido en eventos, telemetría, spans de salida, Eval durable y dashboard. Las fixtures 2.3.0 verifican la reconstrucción al leer y restaurar.
 
 ### 2026-11-25 — Descriptores de lectura PostgreSQL v3 (adopción ola 13)
 

@@ -110,11 +110,18 @@ defmodule ExAgent.BeamHardeningTest do
       handler = make_ref()
 
       :ok =
-        :telemetry.attach(
+        :telemetry.attach_many(
           handler,
-          [:exagent, :tool, :stop],
-          fn _, measurements, meta, _ ->
-            if meta.agent == agent_id, do: send(owner, {:metric, measurements, meta})
+          [[:exagent, :tool, :stop], [:exagent, :model, :request, :start]],
+          fn
+            [:exagent, :tool, :stop], measurements, %{agent: ^agent_id} = meta, _ ->
+              send(owner, {:metric, measurements, meta})
+
+            [:exagent, :model, :request, :start], _, %{agent: ^agent_id} = meta, _ ->
+              send(owner, {:request, meta.model_request_id})
+
+            _, _, _, _ ->
+              :ok
           end,
           nil
         )
@@ -171,6 +178,7 @@ defmodule ExAgent.BeamHardeningTest do
                )
 
       elapsed = System.monotonic_time(:millisecond) - started
+      assert_received {:request, request_id}
 
       for {id, status, measured?} <- [
             {"fast", :succeeded, true},
@@ -178,7 +186,7 @@ defmodule ExAgent.BeamHardeningTest do
             {"slow", :unknown, false}
           ] do
         success? = status == :succeeded
-        reference = ExAgent.Tool.Identity.call_ref(run_id, id)
+        reference = ExAgent.Tool.Identity.call_ref(run_id, request_id, id)
 
         assert_received {:metric, %{duration: duration},
                          %{

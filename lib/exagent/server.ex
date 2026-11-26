@@ -91,7 +91,7 @@ defmodule ExAgent.Server do
     Store
   }
 
-  alias ExAgent.Continuation.Checkpoint
+  alias ExAgent.Continuation.{Checkpoint, ToolEvidence}
   alias ExAgent.Message.Usage
   alias ExAgent.Message.Part.JobNotice
   alias ExAgent.Options
@@ -1116,12 +1116,14 @@ defmodule ExAgent.Server do
            do: ExAgent.Continuation.supply_result(state.store, call, supplied, internal)
 
     administered(state, result, opts, fn record ->
-      intent = record["execution"]["effects"][call.deferral_id]["intent"]
+      execution = record["execution"]
+      intent = execution["effects"][call.deferral_id]["intent"]
+      {_, call_ref} = ToolEvidence.effect_call_identity(execution, call.deferral_id, intent)
 
       {:deferred_result_supplied,
        %{
          deferral_id: call.deferral_id,
-         call_ref: ExAgent.Tool.Identity.call_ref(intent["payload"]["run_id"], intent["call_id"]),
+         call_ref: call_ref,
          tool: intent["payload"]["tool_name"],
          status: elem(supplied, 0)
        }}
@@ -2531,7 +2533,8 @@ defmodule ExAgent.Server do
     do: %{action: decision, approval_id: nil, call_ref: nil, tool: nil}
 
   defp decided_payload(record, request, decision) do
-    stored = get_in(record, ["execution", "progress", "approvals", request.approval_id])
+    execution = record["execution"]
+    stored = get_in(execution, ["progress", "approvals", request.approval_id])
 
     action =
       case {decision, stored} do
@@ -2544,7 +2547,7 @@ defmodule ExAgent.Server do
     %{
       action: action,
       approval_id: request.approval_id,
-      call_ref: ExAgent.Tool.Identity.call_ref(stored["run_id"], stored["call_id"]),
+      call_ref: ToolEvidence.approval_call_ref(execution, stored),
       tool: stored["tool_name"]
     }
   end

@@ -2,13 +2,61 @@ defmodule ExAgent.Continuation.ToolEvidence do
   @moduledoc false
   alias ExAgent.{Message, Retention}
   alias ExAgent.Message.Usage
-  alias ExAgent.Continuation.{Frame, Outcome, Record}
-  alias ExAgent.Tool.JSON
+  alias ExAgent.Continuation.{Frame, Outcome, Record, Retry}
+  alias ExAgent.Tool.{Identity, JSON}
 
   def key(run, request), do: elem(Record.digest([run, request]), 1)
 
-  def effect_id(run, request, call),
-    do: "tool-" <> elem(Record.digest([run, request, "tool", call]), 1)
+  def effect_id(run, request, call), do: journal_id(run, request, "tool", call)
+
+  def approval_call_ref(execution, %{"id" => id, "run_id" => run, "call_id" => call}) do
+    case journal_location(execution, id, "approval", run, call) do
+      {^run, request} -> Identity.call_ref(run, request, call)
+      nil -> Identity.legacy_call_ref(run, call)
+    end
+  end
+
+  def approval_call_ref(_, nil), do: nil
+
+  def effect_call_identity(_execution, _id, %{
+        "call_id" => call,
+        "payload" => %{"run_id" => run, "model_request_id" => request}
+      })
+      when is_binary(run) and is_binary(request),
+      do: {run, Identity.call_ref(run, request, call)}
+
+  def effect_call_identity(execution, id, %{"call_id" => call, "payload" => payload}) do
+    run = payload["run_id"]
+    canonical_id = Retry.canonical_id(execution, id)
+
+    case journal_location(execution, canonical_id, "tool", run, call) do
+      {node, request} ->
+        {node, Identity.call_ref(node, request, call)}
+
+      nil ->
+        node = run || execution["run_id"]
+        {node, Identity.legacy_call_ref(node, call)}
+    end
+  end
+
+  # Approvals and pre-dispatch effects bind the request through their journal
+  # ID. The current frame can already point to a later use of the provider ID.
+  defp journal_location(execution, id, kind, run, call) do
+    Enum.find_value(execution["effects"], fn
+      {_, %{"intent" => %{"kind" => "model", "call_id" => request, "payload" => payload}}} ->
+        node = payload["run_id"] || run || execution["run_id"]
+
+        if (is_nil(run) or run == node) and Record.text?(node) and
+             id == journal_id(node, request, kind, call),
+           do: {node, request}
+
+      _ ->
+        nil
+    end)
+  end
+
+  defp journal_id(run, request, kind, call),
+    do: kind <> "-" <> elem(Record.digest([run, request, kind, call]), 1)
 
   # A name the request did not offer gets the default tool budget, so the model
   # can correct it once per name; it is never executed. Durable compositions

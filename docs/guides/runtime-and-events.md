@@ -561,10 +561,11 @@ can carry `handoff_target`. [Model-directed transfer](coordination.md#let-a-mode
 
 Tool observations use the declared name in `tool` and the fixed
 `"unknown_tool"` marker for an undeclared name. A preview fragment without
-a name has `tool: nil`. Match `call_ref` across tool events, pending items
-and observability for the same run. It is stable across a persisted resume.
-Use trusted message parts and continuation APIs for the original provider
-identifiers.
+a name has `tool: nil`. Match `call_ref` across tool events, pending items,
+handoffs and observability. It identifies one invocation in one model
+request, even if later requests reuse the provider ID. It is stable across
+a persisted resume. Use trusted message parts and continuation APIs for
+the original provider IDs. [Historical references](migration.md#correlate-tool-invocations)
 
 Events carry content (prompts, deltas, responses, tool arguments and results,
 outputs and citations) because they serve your own UI. Within this boundary,

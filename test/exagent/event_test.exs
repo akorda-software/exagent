@@ -2,6 +2,7 @@ defmodule ExAgent.EventTest do
   use ExUnit.Case, async: true
 
   alias ExAgent.Event
+  alias ExAgent.Tool.Identity
 
   describe "new/1" do
     test "fills id, occurred_at, version, payload and metadata defaults" do
@@ -64,14 +65,23 @@ defmodule ExAgent.EventTest do
       end
     end
 
-    test "recent tool references survive decoded payloads and repeated exports" do
-      reference = ExAgent.Tool.Identity.call_ref("run-1", "provider-id")
-      refute reference == ExAgent.Tool.Identity.call_ref("run-2", "provider-id")
-      wire = %{"call_ref" => reference, "tool" => "declared-tool", "args" => "private"}
-      event = Event.new(type: :tool_call_started, seq: 1, payload: wire)
-      stripped = Event.strip_content(event)
-      assert stripped.payload == %{wire | "args" => nil}
-      assert Event.strip_content(stripped) == stripped
+    test "current and legacy tool references survive decoded payloads and repeated exports" do
+      reference = Identity.call_ref("run-1", "request-1", "provider-id")
+      legacy = Identity.legacy_call_ref("run-1", "provider-id")
+      assert "call_v2_" <> _ = reference
+      assert "call_" <> _ = legacy
+      refute reference == legacy
+      refute reference == Identity.call_ref("run-2", "request-1", "provider-id")
+      refute reference == Identity.call_ref("run-1", "request-2", "provider-id")
+      refute reference == Identity.call_ref("run-1", "request-1", "other-provider-id")
+
+      for ref <- [reference, legacy] do
+        wire = %{"call_ref" => ref, "tool" => "declared-tool", "args" => "private"}
+        event = Event.new(type: :tool_call_started, seq: 1, payload: wire)
+        stripped = Event.strip_content(event)
+        assert stripped.payload == %{wire | "args" => nil}
+        assert Event.strip_content(stripped) == stripped
+      end
     end
 
     test "metadata is opt-in on ordinary, unknown and terminal events" do

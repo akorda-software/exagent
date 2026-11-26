@@ -9,6 +9,7 @@ defmodule ExAgent.Run do
   alias ExAgent.Retention
   alias __MODULE__
   alias ExAgent.Run.{Result, ToolExecution}
+  alias ExAgent.Tool.Identity
 
   defstruct agent: nil,
             model: nil,
@@ -191,8 +192,8 @@ defmodule ExAgent.Run do
 
   defp event_data(:tool_call_started, %{call: call} = data, state) do
     Map.merge(data, %{
-      tool: ExAgent.Tool.Identity.name(state.prepared_tools[call.tool_name]),
-      call_ref: ExAgent.Tool.Identity.call_ref(state.run_id, call.tool_call_id)
+      tool: Identity.name(state.prepared_tools[call.tool_name]),
+      call_ref: Identity.call_ref(state.run_id, state.model_request_id, call.tool_call_id)
     })
   end
 
@@ -291,8 +292,8 @@ defmodule ExAgent.Run do
         %{} = events ->
           Map.merge(events, %{
             call: tool_call_id,
-            tool: ExAgent.Tool.Identity.name(tool),
-            call_ref: ExAgent.Tool.Identity.call_ref(ctx.run_id, tool_call_id),
+            tool: Identity.name(tool),
+            call_ref: Identity.call_ref(ctx.run_id, ctx.model_request_id, tool_call_id),
             emitted: :atomics.new(1, [])
           })
 

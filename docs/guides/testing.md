@@ -670,8 +670,9 @@ the reviewer's single admitted request and deadline.
 and statuses in `:tools`. Pass `tools: {:complete, events}` for a complete set
 of the run's `:tool_call_finished` Events. Pass `:partial` when events were
 missed. An exact count needs sufficient evidence. The C7 journal supplies
-confirmed effects as partial evidence. Argument predicates and workflow steps
-are available in the offline evaluator.
+confirmed effects as partial evidence. Each effect uses the same invocation
+reference as the corresponding tool events. Argument predicates and workflow
+steps are available in the offline evaluator.
 
 ### Export evaluation logs
 

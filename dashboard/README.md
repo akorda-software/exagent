@@ -7,8 +7,8 @@ page for [ExAgent](https://hexdocs.pm/exagent) 3.0.
   summaries and history counts.
 - Recent events with request IDs. The cursor follows new events and the page
   marks gaps when the buffer advances.
-- Pending approvals and deferred calls on demand, with redacted arguments by
-  default.
+- Pending approvals and deferred calls on demand, with the invocation
+  reference from the events and redacted arguments by default.
 - Qualified usage and estimated cost. Token totals show the sources included,
   with mixed provenance when they differ. An entirely unknown value displays
   as `—`. A known subtotal with missing parts displays as a lower bound (`≥`).

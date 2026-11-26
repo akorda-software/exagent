@@ -225,7 +225,13 @@ defmodule ExAgent.Run.ToolBatch do
 
                         case watched do
                           {:ok, _guardian} ->
-                            reference = Identity.call_ref(state.run_id, call.tool_call_id)
+                            reference =
+                              Identity.call_ref(
+                                state.run_id,
+                                state.model_request_id,
+                                call.tool_call_id
+                              )
+
                             tool = ToolExecution.find_tool(state, call.tool_name)
 
                             attrs =
@@ -354,7 +360,7 @@ defmodule ExAgent.Run.ToolBatch do
 
         # A call waiting for approval finishes in the attempt that executes it.
         tool = Identity.name(ToolExecution.find_tool(state, call.tool_name))
-        reference = Identity.call_ref(state.run_id, call.tool_call_id)
+        reference = Identity.call_ref(state.run_id, state.model_request_id, call.tool_call_id)
 
         if part.status != :pending,
           do:

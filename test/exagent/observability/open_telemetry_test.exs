@@ -934,8 +934,8 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
       ExAgent.new(
         model: %TestModel{
           script: [
-            {:tool_calls, [call("final_result", "out-1", %{})]},
-            {:tool_calls, [call("final_result", "out-2", %{"answer" => "done"})]}
+            {:tool_calls, [call("final_result", "out", %{})]},
+            {:tool_calls, [call("final_result", "out", %{"answer" => "done"})]}
           ]
         },
         output: Output,
@@ -950,11 +950,21 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     tools = kind(spans, :tool)
     assert length(tools) == 2
     assert Enum.all?(tools, &(&1.parent_id == run.id))
-    reference = ExAgent.Tool.Identity.call_ref(run_id, "out-1")
-    first = Enum.find(tools, &(&1.attrs["exagent.call_ref"] == reference))
-    assert first.attrs["gen_ai.tool.call.id"] == reference
+
+    [first_request, second_request] =
+      Enum.sort_by(kind(spans, :model), & &1.attrs["exagent.run_step"])
+
+    [first, second] = Enum.sort_by(tools, & &1.start_time)
+
+    for {tool, request} <- [{first, first_request}, {second, second_request}] do
+      request_id = request.attrs["exagent.model_request_id"]
+      reference = ExAgent.Tool.Identity.call_ref(run_id, request_id, "out")
+      assert tool.attrs["exagent.call_ref"] == reference
+      assert tool.attrs["gen_ai.tool.call.id"] == reference
+    end
+
+    refute first.attrs["exagent.call_ref"] == second.attrs["exagent.call_ref"]
     assert first.attrs["exagent.status"] == "failed"
-    second_request = Enum.find(kind(spans, :model), &(&1.attrs["exagent.run_step"] == 2))
     assert first.end_time <= second_request.start_time
     assert second_request.parent_id == run.id
   end
@@ -1156,7 +1166,14 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     assert [%{name: "invoke_agent planner"}] = kind(spans, :run)
     assert Enum.map(kind(spans, :model), & &1.name) == ["chat test", "chat test"]
 
-    reference = ExAgent.Tool.Identity.call_ref(run_id, private_id)
+    request = Enum.find(kind(spans, :model), &(&1.attrs["exagent.run_step"] == 1))
+
+    reference =
+      ExAgent.Tool.Identity.call_ref(
+        run_id,
+        request.attrs["exagent.model_request_id"],
+        private_id
+      )
 
     assert [
              %{

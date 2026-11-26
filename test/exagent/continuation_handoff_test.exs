@@ -333,7 +333,13 @@ defmodule ExAgent.ContinuationHandoffTest do
     root = source(self(), target, [calls([call(@transfer, "transfer")])])
     events = ExAgent.run_stream(root, "go", continuation: config(store)) |> Enum.to_list()
 
-    assert [{:run_handoff, %{to: "specialist", step: 1}}] =
+    assert {:tool_call_started, %{call_ref: reference}} =
+             List.keyfind(events, :tool_call_started, 0)
+
+    assert {:tool_call_finished, %{call_ref: ^reference}} =
+             List.keyfind(events, :tool_call_finished, 0)
+
+    assert [{:run_handoff, %{to: "specialist", step: 1, call_ref: ^reference}}] =
              Enum.filter(events, &match?({:run_handoff, _}, &1))
 
     assert {:result, %{output: "answer", handoff_target: "specialist"}} = List.last(events)

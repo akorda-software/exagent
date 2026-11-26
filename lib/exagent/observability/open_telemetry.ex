@@ -37,8 +37,8 @@ defmodule ExAgent.Observability.OpenTelemetry do
   `ExAgent.Observability.ReqLLM` bridge copies ReqLLM's bounded
   `gen_ai.response.id` onto the same model span.
 
-  `gen_ai.tool.call.id` and `exagent.call_ref` carry the same opaque,
-  run-scoped reference used by events. Function and output tool span names
+  `gen_ai.tool.call.id` and `exagent.call_ref` carry the same opaque invocation
+  reference as events. Function and output tool span names
   use the declared tool name when one is available.
 
   `gen_ai.usage.*` appears on model requests only, and only for dimensions the
@@ -442,7 +442,11 @@ defmodule ExAgent.Observability.OpenTelemetry do
     )
     |> Map.put(
       "exagent.call_ref",
-      ExAgent.Tool.Identity.call_ref(Map.get(state, :run_id), Map.get(state, :tool_call_id))
+      ExAgent.Tool.Identity.call_ref(
+        Map.get(state, :run_id),
+        Map.get(state, :model_request_id),
+        Map.get(state, :tool_call_id)
+      )
     )
     |> compact()
   end

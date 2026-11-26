@@ -7,10 +7,11 @@ defmodule ExAgent.Continuation.ApprovalRequest do
   request server-side and pass that same value to `ExAgent.Continuation.decide/4`
   when submitting or retrying a decision. Its identity is not an authorization.
 
-  `:run_id` and `:call_id` identify the call inside the run, `:definition` is
-  the `%{"id", "version"}` reference of the agent that requested it and
-  `:decisions` lists what this request accepts: `:approve`, `:edit` (approve
-  with replacement arguments) and `:deny`. In Composition and Flow a Plan
+  `:call_ref` correlates this invocation with tool events. `:call_id` is the
+  provider ID. `:definition` refers to the requesting agent by
+  `%{"id", "version"}`. `:decisions` lists the accepted actions.
+  `:approve` keeps the arguments, `:edit` approves replacements and `:deny`
+  rejects the call. In Composition and Flow a Plan
   checklist offers edits when the node has no tool-input guardrail. Other
   structural calls accept `[:approve, :deny]`.
 
@@ -34,7 +35,7 @@ defmodule ExAgent.Continuation.ApprovalRequest do
     :definition,
     :decisions
   ]
-  defstruct @enforce_keys ++ [:expires_at]
+  defstruct @enforce_keys ++ [:expires_at, :call_ref]
 
   @type decision_kind :: :approve | :edit | :deny
   @type t :: %__MODULE__{
@@ -48,6 +49,7 @@ defmodule ExAgent.Continuation.ApprovalRequest do
           operation_id: String.t(),
           run_id: String.t(),
           call_id: String.t(),
+          call_ref: String.t() | nil,
           tool_name: String.t(),
           args: map(),
           definition: %{String.t() => String.t()},

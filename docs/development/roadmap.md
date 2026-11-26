@@ -13,6 +13,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Identidad de invocación (ola 14, punto 1).** `call_ref` liga run,
+  petición al modelo y llamada. Los eventos, el dashboard y la
+  observabilidad comparten la referencia. C7 reconstruye las referencias
+  desde el diario. Sin vínculo de petición, lee la referencia heredada.
+  Las pruebas cubren ID de proveedor repetido, revisión, traspasos, Eval y
+  restauración 2.3.0.
+  [Migración](../guides/migration.md#correlate-tool-invocations)
+
 - **Cuarto ensayo de adopción (ola 13).** El Store identifica un descriptor
   inline ante un cuerpo segmentado. El procedimiento comprueba escritura
   y lectura por réplica. MCP muestra el nombre y la causa al rechazar

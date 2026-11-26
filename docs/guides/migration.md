@@ -32,6 +32,22 @@ Re-record cassettes that lack finish evidence. A replay supplies a new reply.
 Old snapshots and confirmed C7 history still load with `nil` finishes.
 [Model terminal contract](models-and-limits.md#model-terminals)
 
+### Correlate tool invocations
+
+Use the full opaque `call_ref` to correlate tool events, reviews, deferrals,
+handoffs, telemetry, OTel spans, Eval tool evidence and dashboard rows. Each
+model request of a run has its own references, even when a provider reuses
+a call ID. The same invocation keeps its reference across C7 resume and
+reviewer edits.
+
+Current references start with `call_v2_`. Refresh cached review items after
+upgrading from a candidate with `call_` references. C7 derives the current
+reference from the stored request or its journal binding. If the journal
+lacks this evidence, it projects the old `call_` reference, which can be
+shared by calls in separate requests. Previously exported references retain
+their original values. Provider IDs, effect IDs and decision receipts keep
+their formats and roles.
+
 ### Read typed citations
 
 Use `ExAgent.Message.Response.citations/1` instead of provider citation keys
@@ -705,7 +721,7 @@ end)
 | Event `version: 1` | `version: 2` with `run_id`, `root_run_id` and `parent_run_id` in the envelope. |
 | `:tool_call_finished` `payload.success` | `payload.status == :succeeded`. |
 | Preview `name` and Event `tool_name` | `tool` shows a declared name or `"unknown_tool"`. A preview fragment without a name has `tool: nil`. |
-| Tool Event `tool_call_id` or approval `call_id` | Correlate events and `Runtime.pending/2` with the run-scoped `call_ref`. Fetch the original request with `Server.pending/2` or `Continuation.pending/2` for decisions. |
+| Tool Event `tool_call_id` or approval `call_id` | Correlate events and `Runtime.pending/2` with the invocation's `call_ref`. Fetch the original request with `Server.pending/2` or `Continuation.pending/2` for decisions. |
 | `:approval_requested` `payload.attempt_id` | `payload.continuation.attempt_id`. |
 | `:run_finished` `payload.messages` and `payload.steps` | `payload.new_messages` and `payload.run_step`; read the conversation with `Server.history/1`. |
 | `:run_step_finished` only on success | Once per step, with `outcome` `:continued`, `:retry`, `:succeeded`, `:paused` or `:failed`. |

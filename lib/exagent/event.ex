@@ -87,9 +87,9 @@ defmodule ExAgent.Event do
   replaces each error `reason` with its bounded `diagnostic`.
 
   Tool observations carry `:tool`, a declared name or `"unknown_tool"`, and
-  `:call_ref`, an opaque reference to the call in its run. A preview without a
-  name has `tool: nil`. Raw model names and provider call IDs can occur inside
-  content fields such as `:response` and `:new_messages`.
+  `:call_ref`, an opaque reference to the invocation in its model request.
+  A preview without a name has `tool: nil`. Raw model names and provider call
+  IDs can occur inside content fields such as `:response` and `:new_messages`.
 
   ## Cursor
 

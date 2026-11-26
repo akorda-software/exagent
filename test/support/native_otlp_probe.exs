@@ -632,7 +632,9 @@ defmodule ExAgent.Test.NativeOTLPProbe do
     assert attributes(run)["exagent.usage.request_count"] == 2
     assert attributes(run)["exagent.usage.tool_calls"] == 1
     refute Map.has_key?(attributes(run), "gen_ai.usage.input_tokens")
-    reference = ExAgent.Tool.Identity.call_ref(run_id, "synthetic-call")
+    request_id = attributes(tool)["exagent.model_request_id"]
+    assert is_binary(request_id)
+    reference = ExAgent.Tool.Identity.call_ref(run_id, request_id, "synthetic-call")
     assert attributes(tool)["exagent.call_ref"] == reference
     assert attributes(tool)["gen_ai.tool.call.id"] == reference
     # Pinned semconv span names and kinds survive the native protobuf export.

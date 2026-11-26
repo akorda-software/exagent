@@ -130,9 +130,8 @@ defmodule ExAgent.Eval.Online.Sample do
   defp confirmed_tools(%{"run_id" => run_id}, effects) do
     effects
     |> Stream.flat_map(fn
-      %{kind: :tool, state: :confirmed, run_id: ^run_id, status: status} = effect ->
+      %{kind: :tool, state: :confirmed, run_id: ^run_id, status: status, call_ref: ref} = effect ->
         tool = Identity.name(%{name: effect.tool_name})
-        ref = Identity.call_ref(run_id, effect.call_id)
         status = if status, do: Atom.to_string(status)
         if valid_tool?(tool, ref, status), do: [tool_row(tool, ref, status)], else: []
 

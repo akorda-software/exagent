@@ -361,7 +361,7 @@ defmodule ExAgent.EventStreamContractTest do
         kind: :deferred,
         id: "d",
         run_id: "r",
-        call_ref: Identity.call_ref("r", "c"),
+        call_ref: Identity.call_ref("r", "q", "c"),
         tool: "tool"
       }
 
@@ -384,7 +384,7 @@ defmodule ExAgent.EventStreamContractTest do
     end
 
     test "strip_content clears every content field of the catalog and keeps the rest" do
-      reference = Identity.call_ref("r", "c")
+      reference = Identity.call_ref("r", "q", "c")
       part = %Part.ToolReturn{tool_name: "t", tool_call_id: "c", content: @canary}
       tool_call = %Part.ToolCall{tool_name: "t", tool_call_id: "c", args: %{"q" => @canary}}
 
@@ -626,10 +626,64 @@ defmodule ExAgent.EventStreamContractTest do
       assert [%{run_id: ^run_id, call_ref: reference, tool_name: "echo"}] =
                for({[:exagent, :tool, :stop], _, md} <- observed, do: md)
 
-      assert reference == Identity.call_ref(run_id, "c1")
+      assert reference == Identity.call_ref(run_id, hd(starts).model_request_id, "c1")
 
       assert [%{agent: ^name, run_id: ^run_id} | _] =
                for({[:exagent, :compaction, :stop], _, md} <- observed, do: md)
+    end
+
+    test "a reused provider ID has one reference per model request across all tool events" do
+      name = "request-scoped-tool-observations"
+      observe(name)
+      provider_id = "reused-private-provider-id"
+      batch = {:tool_calls, [call("progress", provider_id)]}
+
+      progress =
+        Tool.new(
+          name: "progress",
+          call: fn ctx, _ ->
+            :ok = ExAgent.RunContext.emit(ctx, "progress", %{"done" => true})
+            "ok"
+          end
+        )
+
+      agent =
+        ExAgent.new(
+          name: name,
+          model: %TestModel{script: [batch, batch, "done"]},
+          tools: [progress]
+        )
+
+      pid = start_supervised!({Server, agent: agent})
+
+      assert {:ok, %{run_id: run_id, new_messages: messages}} =
+               Server.chat(pid, "go", stream_text: true)
+
+      observed = received()
+
+      [first, second, _last] =
+        for {[:exagent, :model, :request, :start], _, %{model_request_id: id}} <- observed, do: id
+
+      references = Enum.map([first, second], &Identity.call_ref(run_id, &1, provider_id))
+      assert [left, right] = references
+      refute left == right
+
+      assert ^references =
+               for({[:exagent, :tool, :stop], _, %{call_ref: ref}} <- observed, do: ref)
+
+      assert {:ok, %{items: raw}} = Server.events_since(pid, nil)
+      assert {:ok, %{events: %{items: exported}}} = ExAgent.Runtime.info(pid, events: 40)
+
+      for events <- [raw, exported],
+          type <- [:tool_call_started, :tool_data, :tool_call_finished] do
+        assert ^references =
+                 for(%Event{type: ^type, payload: %{call_ref: ref}} <- events, do: ref)
+      end
+
+      assert [^provider_id, ^provider_id] =
+               for(%Part.ToolReturn{tool_call_id: id} <- ExAgent.Message.parts(messages), do: id)
+
+      refute Jason.encode!(exported) =~ provider_id
     end
 
     test "completion events, Runtime and telemetry report undeclared tools with a fixed marker" do
@@ -648,6 +702,10 @@ defmodule ExAgent.EventStreamContractTest do
 
       assert {:ok, %{items: raw}} = Server.events_since(pid, nil)
       assert {:ok, %{events: %{items: exported}}} = ExAgent.Runtime.info(pid, events: 40)
+      observed = received()
+
+      [request, _] =
+        for {[:exagent, :model, :request, :start], _, %{model_request_id: id}} <- observed, do: id
 
       for events <- [raw, exported] do
         finished = for %Event{type: :tool_call_finished, payload: payload} <- events, do: payload
@@ -655,15 +713,15 @@ defmodule ExAgent.EventStreamContractTest do
         assert [%{tool: "unknown_tool", call_ref: unknown}, %{tool: "echo", call_ref: known}] =
                  Enum.sort_by(finished, &(&1.tool == "echo"))
 
-        assert unknown == Identity.call_ref(run_id, private_id)
-        assert known == Identity.call_ref(run_id, "known")
+        assert unknown == Identity.call_ref(run_id, request, private_id)
+        assert known == Identity.call_ref(run_id, request, "known")
         refute Enum.any?(finished, &Map.has_key?(&1, :tool_name))
         refute Enum.any?(finished, &Map.has_key?(&1, :tool_call_id))
       end
 
       refute Jason.encode!(exported) =~ private_name
       refute Jason.encode!(exported) =~ private_id
-      stops = for {[:exagent, :tool, :stop], _, metadata} <- received(), do: metadata
+      stops = for {[:exagent, :tool, :stop], _, metadata} <- observed, do: metadata
       assert Enum.any?(stops, &match?(%{tool_name: "unknown_tool", call_ref: _}, &1))
       refute inspect(stops) =~ private_name
       refute inspect(stops) =~ private_id
