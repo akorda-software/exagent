@@ -1337,18 +1337,23 @@ o `:load` si falta en el mapa `:model_codec`. El diagnóstico usa solo los nombr
 *Traspaso de agente.* El CAS `handoff` exige el lote cerrado y la valla del
 dueño. Verifica el terminal del modelo y los resultados de las llamadas.
 Conserva la instantánea canónica y anota destino, huella, argumentos
-autorizados y frontera del historial. El nuevo cursor espera la primera
-petición del sucesor. La vista portable acotada y el modelo del origen
-quedan en el mismo registro. La reanudación compara el catálogo y verifica
-la evidencia antes de reclamar. Las aprobaciones, la autoridad y el ledger
-mantienen los identificadores del run.
+autorizados, política y frontera del historial. Guarda también la decisión
+de entrada ligada a la vista acotada que vio el guardrail. Un veto cierra en
+`finish` sin petición al sucesor. Tras perder un acuse, la reanudación usa
+la decisión confirmada. El modelo del origen queda en el mismo registro.
+La reanudación compara el catálogo y sus políticas antes del códec y del
+claim. Las aprobaciones, la autoridad y el ledger mantienen los
+identificadores del run.
 
-*Guardrails del agente.* Frame3 registra el binding de la cadena ordenada de
-reglas y la referencia `:policy`. El host versiona el código y los datos de
-los checks. La reanudación verifica la huella antes de reclamar. Un destino
-con reglas necesita su propia vinculación y se rechaza con
-`{:unsupported, {:guardrail, stage, :agent_continuation_handoff}}`.
-Los destinos sin reglas heredan la política del origen.
+*Guardrails del agente.* Frame3 conserva el binding de origen y liga las
+reglas de cada destino a su referencia `:policy`. Por defecto usa la
+referencia de la continuación. El host versiona el código y los datos de
+los checks. La ruta del destino identifica su política en el catálogo.
+El binding de una fase combina sus reglas con las de tool y salida de
+las fases previas. Cada certificado se valida contra la fase de su
+petición. Los destinos sin reglas conservan el binding anterior.
+El catálogo activo con una política distinta devuelve
+`:continuation_guardrail_policy_changed`.
 
 La tool comprueba los argumentos aprobados antes del intent. El certificado
 liga la huella de la política al digest de los argumentos JSON exactos.
@@ -1363,6 +1368,8 @@ modelo y al valor que vio el guardrail. Un veto con los efectos asentados
 cierra como `:failed`. El snapshot recorta la historia al prefijo aceptado y
 retiene sus filas. La aceptación puede añadir la fila del resultado en el
 mismo CAS. El lector mantiene los Frame3 existentes sin los campos nuevos.
+Un Server que abre un registro terminal usa el modelo guardado del
+origen. Las políticas de los destinos se sellan en el siguiente run.
 
 *Resultado del run.* `status: :paused` no es final. `continuation` es la referencia
 `%{version: 1, id, record_id, revision, run_id, attempt_id}`; `attempt_id` cambia en cada claim.
@@ -1376,7 +1383,7 @@ referencia completa; si falta algún campo devuelve `:continuation_conflict` ant
 |---|---|---|
 | `list_runs(store, status:, limit: 1..100 (50), after:)` | Lee una página del ámbito con el mismo estado que `get/2`. Las opciones inválidas lanzan `ArgumentError` | `{:ok, %{items: [run_summary], cursor}}` |
 | `pending(store, id)` | Bandeja de un run leída de una sola revisión: aprobaciones sin decidir (orden de `approval_id`) y diferidas abiertas (orden de `effect_id`), cada una con un `operation_id` nuevo | `{:ok, [%ApprovalRequest{} \| %DeferredCall{}]}`; `[]` si no hay nada que resolver |
-| `get(store, id, diagnostics: false)` | Lee metadatos de un run y sus efectos. `diagnostics: true` incluye el cuerpo en `:record` | `{:ok, run_details}` |
+| `get(store, id, diagnostics: false)` | Lee metadatos, efectos y referencias `:definition`, `:policy` y `:handoff_policies` de una revisión. `diagnostics: true` incluye el cuerpo en `:record` | `{:ok, run_details}` |
 | `decide(store, %ApprovalRequest{}, decisión, actor:, authorize:, tool:)` | `:approve`, `{:approve, args: map}` (edición; exige `tool:`), `:deny`, `{:deny, message: texto}` o `:cancel` (solo si su aprobación sigue en el run vigente); antes de autorizar comprueba la solicitud frente al registro vigente | `admin_reply` |
 | `decide(store, id, :cancel \| :expire, opts)` | Forma por ID: `record_id`, `revision`, `operation_id`, `actor`, `authorize` | `admin_reply` |
 | `supply_result(store, %DeferredCall{}, {estado, contenido}, actor:, authorize:, tool:)` | Resultado de una diferida (`succeeded`, `failed`, `denied`, `not_executed`); no ejecuta el callable; tras la fecha límite, `:expired` | `admin_reply` |
@@ -2168,6 +2175,27 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-26 — Guardrails en destinos C7 (ola 18)
+
+- **Problema.** C7 rechazaba destinos con guardrails antes de arrancar el run.
+  Los acuses del origen y del destino necesitan conservar su propia política.
+- **Decisión.** Guardar las políticas ordenadas por ruta en el catálogo.
+  Sellar la del sucesor y el veredicto de entrada con el CAS del traspaso.
+  Validar los certificados de tool contra la fase de cada petición.
+- **Alternativas.** Un binding global cambiaría la autoridad de certificados
+  ya asentados. Comprobar la entrada después del CAS dejaría una ventana
+  de reanudación sin veredicto confirmado.
+- **Impacto y migración.** `Handoff.new/1` acepta una referencia `:policy`.
+  El lector admite Frame3 sin campos de destino. Server reabre un registro
+  terminal con cambios de política en el catálogo del siguiente run.
+  `Continuation.get/2` expone las referencias para elegir la configuración
+  en un catálogo del host. Las referencias de destino se proyectan por ruta.
+  Siguen los rechazos tipados de tool guards con delegación durable y
+  rehidratación personalizada.
+- **Evidencia.** Pruebas de ETS y PostgreSQL inline y segmentado. Cubren
+  los vetos, la deriva antes del códec, la pérdida del acuse, la restauración
+  de Frame3 y las filas aceptadas tras reiniciar Server.
 
 ### 2026-11-26 — Correcciones de QA de la ola 16 (ola 17)
 

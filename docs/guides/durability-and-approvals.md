@@ -204,12 +204,44 @@ Writer also checks the step cursor, earlier effects and worker drain.
 
 ### Bind guardrails to a continuation
 
-Put pure decision functions in the origin agent's `:capabilities`. For
-tool and output guards, C7 binds the continuation's `:policy` ID and version
-and the ordered guardrail stages and names. Give changed callback code or
-captured settings a new policy version. Resume a pending run with the
-definition and policy that created it. A mismatch returns
+Put pure decision functions in each agent's `:capabilities`. C7 binds the
+origin's tool and output guards to the continuation's `:policy` ID and
+version and the ordered guardrail stages and names. A destination's rules
+use its `Handoff.new/1` policy reference when supplied. Tool and output
+checks from earlier phases still apply in order. Give changed callback
+code or captured settings a new policy version. Resume a pending run
+with the definitions and policies that created it. A mismatch returns
 `:continuation_guardrail_policy_changed` before a claim or a model codec call.
+
+Use `Continuation.get/2` to choose what to load in a resume worker. The
+details contain the saved `:definition`, `:policy` and `:handoff_policies`
+from one revision. Each reference has string keys `"id"` and `"version"`.
+`:handoff_policies` maps guarded destination paths such as `"returns"` or
+`"returns/refunds"` to their references. It is empty for runs without
+bound destination rules. These fields carry references only.
+
+Keep a trusted host catalog keyed by those three fields. Each entry holds
+the configured agent, its destination catalog and the matching continuation
+options. After approval, use the returned resume reference to check that
+the details still describe the same run and revision.
+
+```elixir
+def resume_approved(store, ref, catalog) do
+  expected = Map.take(ref, [:record_id, :revision, :run_id])
+
+  with {:ok, saved} <- ExAgent.Continuation.get(store, ref.id),
+       true <- Map.take(saved, Map.keys(expected)) == expected,
+       key = {saved.definition, saved.policy, saved.handoff_policies},
+       {:ok, {agent, config}} <- Map.fetch(catalog, key) do
+    config = Map.merge(config, %{store: store, id: ref.id})
+    ExAgent.resume(agent, ref, continuation: config)
+  else
+    :error -> {:error, :saved_configuration_unavailable}
+    false -> {:error, :continuation_conflict}
+    {:error, _} = error -> error
+  end
+end
+```
 
 An approved tool edit goes through schema validation and the tool-input
 guard before the dispatch intent. A veto creates a `:not_executed` return.
@@ -236,10 +268,15 @@ can be recovered by retrying that exact checkpoint.
 ### Recover a persisted handoff
 
 A catalog-enabled Frame 3 keeps the authorized transfer and its batch
-evidence under the same run identity. Recover an expired owner and then
-resume the same run. If the handoff transition committed, the next cursor
-belongs to the destination. If the original batch is still awaiting review
-or reconciliation, resolve its pending or uncertain calls first. An
+evidence under the same run identity. The handoff transition binds the
+destination's policy and certifies its input decision on the bounded
+view. If the transition committed, recovery uses that decision. An input
+veto closes the run as `:failed` without a destination request and with
+the source batch's confirmed receipts intact. A pure input check can run
+again if its transition never committed.
+
+Recover an expired owner and resume the same run. Resolve pending
+decisions or uncertain calls before resuming the original batch. An
 interrupted result hook in a transfer batch can fail with
 `:continuation_handoff_control_unconfirmed`. The record keeps the confirmed
 raw effect and the recovery path never calls that tool or hook again.
@@ -247,8 +284,11 @@ raw effect and the recovery path never calls that tool or hook again.
 The origin and each destination use the run's trusted model codec, with
 their own model templates. Keep those templates and the catalog available
 for active records. On a resumed Server, later turns still start from the
-origin's saved model state. The optional segmented PostgreSQL store uses the
-same transition and receipt. [Handoff setup](coordination.md#let-a-model-hand-off-the-turn)
+origin's saved model state. Existing Frame 3 handoffs retain their saved
+policy on read. A Server can open settled history from an earlier catalog
+and apply the new destination guardrails on its next turn. The optional
+segmented PostgreSQL store uses the same transition and receipt.
+[Handoff setup](coordination.md#let-a-model-hand-off-the-turn)
 
 ## Use persisted approval
 

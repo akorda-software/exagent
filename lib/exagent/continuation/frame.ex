@@ -58,7 +58,7 @@ defmodule ExAgent.Continuation.Frame do
       frame =
         frame
         |> HandoffJournal.put(state.handoff_journal)
-        |> GuardrailEvidence.put(state.continuation_guardrail_policy)
+        |> GuardrailEvidence.put(ExAgent.Run.Handoff.origin_guardrail_policy(state))
 
       if state.parent_run_id do
         with :ok <- validate(frame), do: {:ok, frame}
@@ -1563,6 +1563,7 @@ defmodule ExAgent.Continuation.Frame do
          :ok <- children_valid(record, frame),
          :ok <- outcomes_valid(frame),
          true <- frame["run_id"] == record["execution"]["run_id"],
+         {:ok, handoff_catalog} <- HandoffCatalog.verify(state.agent, config, frame["handoff"]),
          true <-
            Enum.all?(
              [:definition, :policy, :model_ref],
@@ -1582,7 +1583,7 @@ defmodule ExAgent.Continuation.Frame do
              continuation_guardrail_policy: guardrail_policy,
              first_new_message_index: frame["first_new_message_index"]
          },
-         {:ok, state} <- HandoffJournal.restore(state, frame, record, config),
+         {:ok, state} <- HandoffJournal.restore(state, frame, record, config, handoff_catalog),
          {:ok, model} <- load_bound_model(state.agent.model, frame, config),
          :ok <- HandoffJournal.check_model(state, model),
          declared = state.agent.tools ++ ExAgent.Handoff.tools(state.agent.handoffs),
@@ -2441,8 +2442,7 @@ defmodule ExAgent.Continuation.Frame do
 
     with :ok <- validate(frame),
          :ok <- graph_evidence(record),
-         :ok <- check_active_guardrail_policy(agent, config, record, frame),
-         :ok <- HandoffJournal.check_server_catalog(agent, config, frame),
+         :ok <- check_active_policies(agent, config, record, frame),
          true <-
            Enum.all?(
              [:definition, :policy, :model_ref],
@@ -2461,16 +2461,18 @@ defmodule ExAgent.Continuation.Frame do
     _ -> {:error, :model_state_not_restorable}
   end
 
-  defp check_active_guardrail_policy(%ExAgent{} = agent, config, record, frame) do
+  defp check_active_policies(%ExAgent{} = agent, config, record, frame) do
     if record["execution"]["state"] in ~w(ready pending claimed uncertain) do
       rules = ExAgent.Run.Capabilities.guardrails!(agent.capabilities)
-      with {:ok, _} <- GuardrailEvidence.verify(rules, config.policy, frame), do: :ok
+
+      with {:ok, _} <- GuardrailEvidence.verify(rules, config.policy, frame),
+           do: HandoffJournal.check_server_catalog(agent, config, frame)
     else
       :ok
     end
   end
 
-  defp check_active_guardrail_policy(_, _, _, _), do: :ok
+  defp check_active_policies(_, _, _, _), do: :ok
 
   defp load_model(model, data, %{model_codec: %{load: load}}) when is_function(load, 2) do
     case load.(model, data) do

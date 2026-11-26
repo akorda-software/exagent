@@ -378,10 +378,21 @@ defmodule ExAgent.Continuation.Transition do
   end
 
   defp reduce(r, "handoff", p, now) do
-    with :ok <- worker(r, p, ~w(frame snapshot target call_id view), now),
+    fields = ~w(frame snapshot target call_id view)
+    fields = if is_map(p["input_guardrail"]), do: ["input_guardrail" | fields], else: fields
+
+    with :ok <- worker(r, p, fields, now),
          :ok <- no_running(r),
          false <- open?(r["execution"]) or expired?(r["execution"], now) do
-      HandoffJournal.consume(r, p["frame"], p["snapshot"], p["target"], p["call_id"], p["view"])
+      HandoffJournal.consume(
+        r,
+        p["frame"],
+        p["snapshot"],
+        p["target"],
+        p["call_id"],
+        p["view"],
+        p["input_guardrail"]
+      )
     else
       true -> {:error, :invalid_continuation_handoff}
       {:error, _} = error -> error

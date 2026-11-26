@@ -2,7 +2,7 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
   @moduledoc false
 
   alias ExAgent.{Guardrail, Message}
-  alias ExAgent.Continuation.{Approval, Deferral, Frame, Outcome, Record}
+  alias ExAgent.Continuation.{Approval, Deferral, Frame, HandoffJournal, Outcome, Record}
   alias ExAgent.Message.Part.ToolReturn
   alias ExAgent.Run.Capabilities
 
@@ -13,7 +13,10 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
 
   def support(agent, rules, config) do
     tool_rule = Enum.find(rules, &(&1.stage in @tool_stages))
+    support(agent, tool_rule, config, 16)
+  end
 
+  defp support(agent, tool_rule, config, remaining) do
     cond do
       tool_rule && Enum.any?(agent.tools, & &1.delegation) ->
         unsupported(tool_rule, :agent_continuation_delegation)
@@ -21,27 +24,23 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
       tool_rule && config[:rehydrate_tools] ->
         unsupported(tool_rule, :agent_continuation_rehydrate_tools)
 
+      remaining == 0 and agent.handoffs != [] ->
+        {:error, {:unsupported, :continuation_handoff}}
+
       true ->
-        targets(agent.handoffs, 16)
-    end
-  end
+        Enum.reduce_while(agent.handoffs, :ok, fn %{agent: child}, :ok ->
+          inherited =
+            tool_rule ||
+              child.capabilities
+              |> Capabilities.guardrails!()
+              |> Enum.find(&(&1.stage in @tool_stages))
 
-  defp targets([], _remaining), do: :ok
-  defp targets(_, 0), do: {:error, {:unsupported, :continuation_handoff}}
-
-  defp targets(entries, remaining) do
-    Enum.reduce_while(entries, :ok, fn %{agent: agent}, :ok ->
-      case Capabilities.guardrails!(agent.capabilities) do
-        [] ->
-          case targets(agent.handoffs, remaining - 1) do
+          case support(child, inherited, config, remaining - 1) do
             :ok -> {:cont, :ok}
             error -> {:halt, error}
           end
-
-        [rule | _] ->
-          {:halt, unsupported(rule, :agent_continuation_handoff)}
-      end
-    end)
+        end)
+    end
   end
 
   defp unsupported(rule, boundary),
@@ -53,10 +52,41 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
   # configuration. The ordered names/stages also catch inventory changes.
   def bind(rules, policy) do
     if guarded?(rules) do
-      inventory = Enum.map(rules, &[Atom.to_string(&1.stage), &1.name])
+      inventory = inventory(rules)
       {:ok, fingerprint} = Record.digest([1, policy, inventory])
       %{"version" => 1, "rules" => inventory, "fingerprint" => fingerprint}
     end
+  end
+
+  def destination([], _policy), do: nil
+  def destination(rules, policy), do: %{"policy" => policy, "rules" => inventory(rules)}
+
+  defp inventory(rules), do: Enum.map(rules, &[Atom.to_string(&1.stage), &1.name])
+
+  def destination?(descriptor) do
+    Record.exact?(descriptor, ~w(policy rules)) and Record.reference?(descriptor["policy"]) and
+      descriptor["rules"] != [] and rules?(descriptor["rules"])
+  end
+
+  # Previous tool and output checks remain in order. Input is checked only
+  # when entering the phase that declared it.
+  def bind_destination(%{"guardrail_policy" => descriptor} = transfer, previous) do
+    inherited = Enum.reject(previous["rules"] || [], &(hd(&1) == "input"))
+
+    {:ok, fingerprint} =
+      Record.digest([2, previous["fingerprint"], transfer["fingerprint"], descriptor])
+
+    %{"rules" => inherited ++ descriptor["rules"], "fingerprint" => fingerprint}
+  end
+
+  def bind_destination(_, previous), do: previous
+
+  def active_binding(frame) do
+    Enum.reduce(
+      frame["handoff"]["transfers"] || [],
+      frame["guardrail_policy"],
+      &bind_destination/2
+    )
   end
 
   def verify(rules, policy, frame) do
@@ -79,15 +109,19 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
   defp binding?(binding) do
     Record.exact?(binding, ~w(version rules fingerprint)) and
       binding["version"] === 1 and Outcome.hash?(binding["fingerprint"]) and
-      is_list(binding["rules"]) and
-      Enum.all?(binding["rules"], fn
+      rules?(binding["rules"]) and
+      Enum.any?(binding["rules"], &(hd(&1) != "input"))
+  end
+
+  defp rules?(rules) do
+    is_list(rules) and
+      Enum.all?(rules, fn
         [stage, name] ->
           stage in ~w(input tool_input tool_output output) and Guardrail.identifier?(name)
 
         _ ->
           false
-      end) and
-      Enum.any?(binding["rules"], &(hd(&1) != "input"))
+      end)
   end
 
   def preserve(_, :delete, _), do: :ok
@@ -156,10 +190,11 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
   end
 
   def dispatch_allowed?(execution) do
-    is_nil(execution["progress"]["runtime"]["guardrail_policy"]) or
+    is_nil(HandoffJournal.input_failure(execution["progress"]["runtime"]["handoff"])) and
       not Enum.any?(execution["effects"], fn {_, effect} -> effect_failure(effect) end)
   end
 
+  defp stage_atom("input"), do: :input
   defp stage_atom("tool_input"), do: :tool_input
   defp stage_atom("tool_output"), do: :tool_output
   defp stage_atom("output"), do: :output
@@ -185,6 +220,9 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
   def argument_certificate?(cert, binding, args) do
     certificate?(cert, binding, :tool_input) and Record.digest(args) == {:ok, cert["value_hash"]}
   end
+
+  def handoff_input_certificate?(cert, binding, view_hash),
+    do: certificate?(cert, binding, :input) and cert["value_hash"] === view_hash
 
   def tool_certificate(state, stage, part, decision) do
     {:ok, hash} = Outcome.hash(part)
@@ -215,7 +253,7 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
 
   def reconciled_phase(execution),
     do:
-      if(stage?(execution["progress"]["runtime"]["guardrail_policy"], :tool_output),
+      if(stage?(active_binding(execution["progress"]["runtime"]), :tool_output),
         do: "raw",
         else: "final"
       )
@@ -223,23 +261,92 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
   def valid_execution?(execution) do
     progress = execution["progress"]
     frame = progress["runtime"]
-    binding = frame["guardrail_policy"]
+    origin = frame["guardrail_policy"]
     terminal = progress["guardrail_terminal"]
 
-    if binding do
-      Frame.validate(frame) == :ok and
-        Record.digest([1, execution["policy"], binding["rules"]]) == {:ok, binding["fingerprint"]} and
-        Enum.all?(execution["effects"], fn {_, effect} -> effect?(execution, effect, binding) end) and
-        terminal?(execution, terminal, binding)
-    else
-      not (is_map(frame) and Map.has_key?(frame, "guardrail_policy")) and
-        execution["state"] != "failed" and not Map.has_key?(progress, "guardrail_terminal") and
-        Enum.all?(execution["effects"], fn {_, effect} ->
-          not Map.has_key?(effect["intent"]["payload"], "guardrail_input") and
-            not match?(%{"guardrail" => _}, effect["outcome"]["data"])
-        end)
+    cond do
+      origin || frame["handoff"]["guardrail_catalog"] ->
+        Frame.validate(frame) == :ok and
+          valid_origin?(execution, origin) and
+          rejected_handoff_position?(execution, frame) and
+          valid_effects?(execution, frame, origin) and
+          terminal?(execution, terminal, active_binding(frame))
+
+      true ->
+        not (is_map(frame) and Map.has_key?(frame, "guardrail_policy")) and
+          execution["state"] != "failed" and not Map.has_key?(progress, "guardrail_terminal") and
+          Enum.all?(execution["effects"], fn {_, effect} -> unbound_effect?(effect) end)
     end
   end
+
+  defp valid_origin?(_, nil), do: true
+
+  defp valid_origin?(execution, binding),
+    do: Record.digest([1, execution["policy"], binding["rules"]]) == {:ok, binding["fingerprint"]}
+
+  defp rejected_handoff_position?(execution, frame) do
+    journal = frame["handoff"]
+
+    if HandoffJournal.input_failure(journal) do
+      step = List.last(journal["transfers"])["step"]
+
+      frame["run_step"] === step and is_nil(frame["model_request_id"]) and
+        frame["cursor"] in ~w(request finish) and
+        Enum.all?(execution["effects"], fn
+          {_, %{"intent" => %{"kind" => "model", "payload" => %{"step" => request_step}}}} ->
+            Record.positive?(request_step) and request_step <= step
+
+          _ ->
+            true
+        end)
+    else
+      true
+    end
+  end
+
+  defp valid_effects?(execution, frame, origin) do
+    phases =
+      Enum.reduce(frame["handoff"]["transfers"] || [], [], fn
+        %{"guardrail_policy" => _} = entry, phases ->
+          previous = if phases == [], do: origin, else: elem(hd(phases), 1)
+          [{entry["step"], bind_destination(entry, previous)} | phases]
+
+        _, phases ->
+          phases
+      end)
+
+    steps =
+      if phases != [] do
+        for {_, %{"intent" => %{"kind" => "model", "call_id" => id, "payload" => payload}}} <-
+              execution["effects"],
+            into: %{},
+            do: {{payload["run_id"], id}, payload["step"]}
+      end
+
+    Enum.all?(execution["effects"], fn
+      {_, %{"intent" => %{"kind" => "tool", "payload" => payload}} = effect} when phases != [] ->
+        step = steps[{payload["run_id"], payload["model_request_id"]}]
+
+        Record.positive?(step) and step <= frame["run_step"] and
+          effect?(
+            execution,
+            effect,
+            Enum.find_value(phases, origin, fn {boundary, binding} ->
+              if step > boundary, do: binding
+            end)
+          )
+
+      {_, effect} ->
+        effect?(execution, effect, origin)
+    end)
+  end
+
+  defp unbound_effect?(effect) do
+    not Map.has_key?(effect["intent"]["payload"], "guardrail_input") and
+      not match?(%{"guardrail" => _}, effect["outcome"]["data"])
+  end
+
+  defp effect?(_, effect, nil), do: unbound_effect?(effect)
 
   defp effect?(
          execution,
@@ -371,6 +478,13 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
     }
   end
 
+  def handoff_input_terminal(execution) do
+    journal = execution["progress"]["runtime"]["handoff"]
+
+    if HandoffJournal.input_failure(journal),
+      do: %{"handoff_input" => List.last(journal["transfers"])["request_id"]}
+  end
+
   def tool_failure(execution, run, request) do
     execution["effects"]
     |> Enum.filter(fn {_, effect} ->
@@ -388,7 +502,7 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
 
   def finish_state(record, progress, snapshot) do
     execution = record["execution"]
-    binding = progress["runtime"]["guardrail_policy"]
+    binding = active_binding(progress["runtime"])
     terminal = progress["guardrail_terminal"]
 
     state =
@@ -410,7 +524,8 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
 
   defp terminal?(execution, nil, binding) do
     execution["state"] != "failed" and
-      (execution["state"] != "completed" or not stage?(binding, :output))
+      (execution["state"] != "completed" or
+         (not stage?(binding, :output) and is_nil(handoff_input_terminal(execution))))
   end
 
   defp terminal?(execution, terminal, binding) do
@@ -436,6 +551,9 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
             effect["state"] == "confirmed" and payload["run_id"] === frame["run_id"] and
             payload["model_request_id"] === frame["model_request_id"] and
             not is_nil(effect_failure(effect))
+
+        %{"handoff_input" => _} ->
+          execution["state"] == "failed" and terminal === handoff_input_terminal(execution)
 
         _ ->
           false

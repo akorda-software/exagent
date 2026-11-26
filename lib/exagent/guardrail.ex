@@ -26,6 +26,11 @@ defmodule ExAgent.Guardrail do
   check's code or captured configuration. A resumed run requires its original
   policy. An argument guard checks the effective approved arguments before
   dispatch, including any review edit.
+
+  A persisted handoff also binds the destination's rules. Set its
+  `:policy` with `ExAgent.Handoff.new/1` to version those rules separately.
+  A destination's input check receives the bounded handoff view. Earlier
+  tool and output checks continue to apply.
   """
   use ExAgent.Capability
   alias ExAgent.Options

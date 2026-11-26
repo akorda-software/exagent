@@ -4,6 +4,7 @@ defmodule ExAgent.Run.Loop do
   # limits and capability hooks, and dispatches each model response.
 
   alias ExAgent.{Model, ModelProfile, ModelRequestParameters, Tool}
+  alias ExAgent.Continuation.HandoffJournal
   alias ExAgent.Message.{Part, Request, Response}
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
@@ -34,6 +35,9 @@ defmodule ExAgent.Run.Loop do
   def prepare_run(state) do
     admission =
       cond do
+        reason = HandoffJournal.input_failure(state.handoff_journal) ->
+          {:guardrail_failed, reason}
+
         state.continuation && state.agent.handoffs != [] && is_nil(state.handoff_journal) ->
           {:error, {:unsupported, :continuation_handoff}}
 
@@ -58,6 +62,9 @@ defmodule ExAgent.Run.Loop do
         state |> prepare_inventory() |> advance()
       end)
     else
+      {:guardrail_failed, reason} ->
+        Run.fail_guardrail(state, reason, :handoff_input)
+
       {:error, reason} ->
         Run.fail(state, reason)
     end

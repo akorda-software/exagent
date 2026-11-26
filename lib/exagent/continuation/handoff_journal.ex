@@ -6,6 +6,7 @@ defmodule ExAgent.Continuation.HandoffJournal do
   alias ExAgent.Continuation.{
     Approval,
     Frame,
+    GuardrailEvidence,
     HandoffCatalog,
     Outcome,
     Record,
@@ -37,6 +38,11 @@ defmodule ExAgent.Continuation.HandoffJournal do
             "view" => nil
           }
 
+          journal =
+            if catalog.policies == %{},
+              do: journal,
+              else: Map.put(journal, "guardrail_catalog", catalog.policies)
+
           {:ok, %{state | handoff_catalog: catalog, handoff_journal: journal}}
         end
       else
@@ -48,17 +54,25 @@ defmodule ExAgent.Continuation.HandoffJournal do
   def put(frame, nil), do: frame
   def put(frame, journal), do: Map.put(frame, "handoff", journal)
 
-  def valid?(%{"handoff" => journal, "children" => children}) when children == %{},
-    do: valid_journal?(journal)
+  def policy_references(frame) do
+    Map.new(frame["handoff"]["guardrail_catalog"] || %{}, fn {path, descriptor} ->
+      {path, descriptor["policy"]}
+    end)
+  end
+
+  def valid?(%{"handoff" => journal, "children" => children} = frame) when children == %{},
+    do: valid_journal?(journal, frame["guardrail_policy"])
 
   def valid?(frame), do: not Map.has_key?(frame, "handoff")
 
-  defp valid_journal?(journal) do
-    with true <- Record.exact?(journal, @journal_fields),
+  defp valid_journal?(journal, origin) do
+    fields = @journal_fields ++ optional(journal, ~w(guardrail_catalog))
+
+    with true <- Record.exact?(journal, fields) and valid_catalog?(journal),
          true <- journal["version"] === 1 and Outcome.hash?(journal["catalog_hash"]),
          true <- Retention.limit?(journal["history_limit"]),
          transfers when is_list(transfers) and length(transfers) <= 256 <- journal["transfers"],
-         true <- Enum.all?(transfers, &valid_transfer?/1) do
+         true <- valid_transfers?(transfers, journal["guardrail_catalog"], origin) do
       case List.last(transfers) do
         nil ->
           is_nil(journal["origin_model"]) and is_nil(journal["view"])
@@ -73,12 +87,76 @@ defmodule ExAgent.Continuation.HandoffJournal do
     end
   end
 
+  defp optional(map, fields) when is_map(map), do: Enum.filter(fields, &Map.has_key?(map, &1))
+  defp optional(_, _), do: []
+
+  defp valid_catalog?(%{"guardrail_catalog" => policies}) do
+    is_map(policies) and map_size(policies) > 0 and
+      Enum.all?(policies, fn {path, descriptor} ->
+        is_binary(path) and
+          case String.split(path, "/") do
+            ids when length(ids) in 1..16 ->
+              Enum.all?(ids, &Handoff.id?/1) and GuardrailEvidence.destination?(descriptor)
+
+            _ ->
+              false
+          end
+      end)
+  end
+
+  defp valid_catalog?(_), do: true
+
+  defp valid_transfers?(transfers, catalog, origin) do
+    result =
+      Enum.reduce_while(transfers, {:ok, [], origin, 0}, fn
+        entry, {:ok, path, binding, step} ->
+          with true <- valid_transfer?(entry) and entry["step"] > step,
+               path = path ++ [entry["to"]],
+               policy = catalog[Enum.join(path, "/")],
+               true <-
+                 policy === entry["guardrail_policy"] and
+                   (not is_nil(policy) or not Map.has_key?(entry, "guardrail_policy")),
+               next = GuardrailEvidence.bind_destination(entry, binding),
+               true <- valid_input?(entry, next) do
+            if GuardrailEvidence.failure(entry["input_guardrail"]),
+              do: {:cont, :rejected},
+              else: {:cont, {:ok, path, next, entry["step"]}}
+          else
+            _ -> {:halt, :invalid}
+          end
+
+        _, :rejected ->
+          {:halt, :invalid}
+      end)
+
+    result != :invalid
+  end
+
   defp valid_transfer?(entry) do
-    Record.exact?(entry, @transfer_fields) and Handoff.id?(entry["to"]) and
+    fields = @transfer_fields ++ optional(entry, ~w(guardrail_policy input_guardrail))
+
+    Record.exact?(entry, fields) and Handoff.id?(entry["to"]) and
       Enum.all?(~w(fingerprint batch_hash view_hash), &Outcome.hash?(entry[&1])) and
       Enum.all?(~w(request_id call_id), &Record.text?(entry[&1])) and
       Record.positive?(entry["step"]) and is_integer(entry["index"]) and entry["index"] >= 3 and
       valid_args?(entry["args"])
+  end
+
+  defp valid_input?(entry, binding) do
+    if GuardrailEvidence.stage?(entry["guardrail_policy"], :input) do
+      GuardrailEvidence.handoff_input_certificate?(
+        entry["input_guardrail"],
+        binding,
+        entry["view_hash"]
+      )
+    else
+      not Map.has_key?(entry, "input_guardrail")
+    end
+  end
+
+  def input_failure(journal) do
+    transfer = List.last(journal["transfers"] || [])
+    GuardrailEvidence.failure(transfer["input_guardrail"])
   end
 
   defp valid_view?(view, hash) do
@@ -109,11 +187,10 @@ defmodule ExAgent.Continuation.HandoffJournal do
 
   defp journal(record), do: get_in(record, ~w(execution progress runtime handoff))
 
-  def restore(state, frame, record, config) do
+  def restore(state, frame, record, config, catalog) do
     journal = frame["handoff"]
 
-    with :ok <- validate_history(frame, record, state.messages),
-         {:ok, catalog} <- HandoffCatalog.verify(state.agent, config, journal) do
+    with :ok <- validate_history(frame, record, state.messages) do
       case journal do
         nil ->
           {:ok, state}
@@ -137,10 +214,10 @@ defmodule ExAgent.Continuation.HandoffJournal do
   defp restore_transfers(state, [], _frame, _config), do: Routing.prepare_history(state)
 
   defp restore_transfers(state, transfers, frame, config) do
-    with {:ok, model} <-
+    with {:ok, next} <- Enum.reduce_while(transfers, {:ok, state}, &restore_phase/2),
+         {:ok, model} <-
            Frame.load_bound_model(state.model, state.handoff_journal["origin_model"], config),
-         :ok <- HandoffCatalog.validate_model(state.model, model),
-         {:ok, next} <- Enum.reduce_while(transfers, {:ok, state}, &restore_phase/2) do
+         :ok <- HandoffCatalog.validate_model(state.model, model) do
       Routing.restore_history(
         state,
         next,
@@ -176,11 +253,19 @@ defmodule ExAgent.Continuation.HandoffJournal do
 
   def target(state, name) do
     with %Handoff{id: id} <- Routing.destination(state, name),
-         %{fingerprint: fingerprint} <- state.handoff_catalog.targets[id] do
-      %{"to" => id, "fingerprint" => fingerprint}
+         %{} = target <- state.handoff_catalog.targets[id] do
+      target_data(id, target)
     else
       _ -> nil
     end
+  end
+
+  def target_data(id, target) do
+    data = %{"to" => id, "fingerprint" => target.fingerprint}
+
+    if target.guardrail_policy,
+      do: Map.put(data, "guardrail_policy", target.guardrail_policy),
+      else: data
   end
 
   def transfer_batch?(%{handoff_journal: nil}), do: false
@@ -211,7 +296,7 @@ defmodule ExAgent.Continuation.HandoffJournal do
   # This reducer consumes exactly the confirmed tool batch and makes the next
   # cursor a fresh request belonging to the destination. No request is admitted
   # by this command, including when its receipt is replayed.
-  def consume(record, frame, snapshot, target, call_id, view) do
+  def consume(record, frame, snapshot, target, call_id, view, input) do
     previous = record["execution"]["progress"]["runtime"]
 
     with %{"cursor" => "batch", "handoff" => %{} = journal} <- previous,
@@ -226,18 +311,18 @@ defmodule ExAgent.Continuation.HandoffJournal do
              snapshot["revision"] === record["snapshot"]["revision"],
          calls = Response.tool_calls(response),
          true <- returns === Enum.map(calls, &Frame.outcome(previous, &1.tool_call_id)),
-         %{"to" => id, "fingerprint" => fingerprint} <- target,
-         true <- Record.exact?(target, ~w(to fingerprint)),
+         %{"to" => _} <- target,
+         true <- valid_target?(target, journal),
          {:ok, view_hash} <- Record.digest(view),
-         entry = %{
-           "to" => id,
-           "fingerprint" => fingerprint,
-           "step" => previous["run_step"],
-           "request_id" => previous["model_request_id"],
-           "call_id" => call_id,
-           "index" => length(updated),
-           "view_hash" => view_hash
-         },
+         entry =
+           Map.merge(target, %{
+             "step" => previous["run_step"],
+             "request_id" => previous["model_request_id"],
+             "call_id" => call_id,
+             "index" => length(updated),
+             "view_hash" => view_hash
+           }),
+         entry = if(is_nil(input), do: entry, else: Map.put(entry, "input_guardrail", input)),
          {:ok, args, hash, model_hash} <- proof(record, entry, response, returns),
          true <- Record.digest(previous["model_data"]) == {:ok, model_hash},
          entry = Map.merge(entry, %{"args" => args, "batch_hash" => hash}),
@@ -258,6 +343,13 @@ defmodule ExAgent.Continuation.HandoffJournal do
     end
   rescue
     _ -> @invalid
+  end
+
+  defp valid_target?(target, journal) do
+    path = Enum.map(journal["transfers"], & &1["to"]) ++ [target["to"]]
+    policy = journal["guardrail_catalog"][Enum.join(path, "/")]
+    fields = ~w(to fingerprint) ++ if(policy, do: ["guardrail_policy"], else: [])
+    Record.exact?(target, fields) and target["guardrail_policy"] === policy
   end
 
   defp consecutive?(old, new) do
@@ -361,7 +453,8 @@ defmodule ExAgent.Continuation.HandoffJournal do
            ),
          true <- target["call_id"] === entry["call_id"],
          payload = target["payload"],
-         true <- payload["handoff_target"] === Map.take(entry, ~w(to fingerprint)),
+         true <-
+           payload["handoff_target"] === Map.take(entry, ~w(to fingerprint guardrail_policy)),
          true <-
            payload["tool_name"] === "transfer_to_" <> entry["to"] and valid_args?(payload["args"]),
          {:ok, batch_hash} <- Record.digest([hash, Enum.map(effects, &elem(&1, 0))]) do

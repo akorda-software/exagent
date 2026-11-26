@@ -2,14 +2,21 @@ defmodule ExAgent.Run.Handoff do
   @moduledoc false
 
   alias ExAgent.{ExecutionScope, Handoff, Model, ModelProfile, Retention, Run}
-  alias ExAgent.Continuation.{HandoffJournal, Writer}
+  alias ExAgent.Continuation.{GuardrailEvidence, HandoffJournal, Record, Writer}
   alias ExAgent.Message.{Part, Request, Response, Transcript}
   alias ExAgent.Run.{Capabilities, Config, Loop}
   alias ExAgent.Tool.{Content, Identity}
 
   # The current model and its hooks see only this phase's history. Keep the
   # confirmed prefix for the host, with no duplicate synthetic seed in Result.
-  defstruct [:prefix, :origin_index, :history_limit, :origin_model, :origin_agent]
+  defstruct [
+    :prefix,
+    :origin_index,
+    :history_limit,
+    :origin_model,
+    :origin_agent,
+    :origin_guardrail_policy
+  ]
 
   def check_durable(%ExAgent{handoffs: [_ | _]}),
     do: {:error, {:unsupported, :continuation_handoff}}
@@ -113,27 +120,62 @@ defmodule ExAgent.Run.Handoff do
          :ok <- ExecutionScope.restrict_usage(next.execution_scope, target.agent.usage_limits),
          :ok <- ExecutionScope.check_request(next.execution_scope),
          :ok <- authorize_host(state, target, data),
-         {:ok, next} <- commit(state, next, target, call_id) do
+         {:ok, next, input} <- commit(state, next, target, call_id, guards) do
       Run.finish_step(state, :continued)
       Run.emit(state, :run_handoff, data)
 
-      case Capabilities.check_guardrails(%{next | guardrails: guards}, :input, next.prompt) do
-        :ok -> {:handoff, next}
-        {:error, reason} -> Run.fail(next, reason)
-      end
+      enter(next, guards, input)
     else
       {:error, reason} -> Run.fail(state, reason)
     end
   end
 
-  defp commit(%{continuation: nil}, next, _target, _call), do: {:ok, next}
+  defp enter(state, guards, :volatile) do
+    case check_input(state, guards) do
+      :ok -> {:handoff, state}
+      {:error, reason} -> Run.fail(state, reason)
+    end
+  end
 
-  defp commit(state, next, target, call) do
+  defp enter(state, _guards, :ok), do: {:handoff, state}
+
+  defp enter(state, _guards, {:error, reason}),
+    do: Run.fail_guardrail(state, reason, :handoff_input)
+
+  defp commit(%{continuation: nil}, next, _target, _call, _guards), do: {:ok, next, :volatile}
+
+  defp commit(state, next, target, call, guards) do
     target = HandoffJournal.target(state, Handoff.tool_name(target))
 
-    with {:ok, journal} <- Writer.handoff(state.continuation, next, target, call),
-         do: {:ok, %{next | handoff_journal: journal}}
+    with {:ok, cert, decision} <- certify_input(next, guards, target),
+         {:ok, journal} <- Writer.handoff(state.continuation, next, target, call, cert),
+         do: {:ok, %{next | handoff_journal: journal}, decision}
   end
+
+  defp certify_input(state, guards, target) do
+    if GuardrailEvidence.stage?(target["guardrail_policy"], :input) do
+      decision = check_input(state, guards)
+
+      with {:ok, hash} <- Record.digest(state.prompt),
+           %{} = cert <-
+             GuardrailEvidence.certificate(
+               state.continuation_guardrail_policy,
+               :input,
+               hash,
+               decision
+             ) do
+        {:ok, cert, decision}
+      else
+        nil -> decision
+        error -> error
+      end
+    else
+      {:ok, nil, :ok}
+    end
+  end
+
+  defp check_input(state, guards),
+    do: Capabilities.check_guardrails(%{state | guardrails: guards}, :input, state.prompt)
 
   defp supported(%{handoff_journal: %{}, continuation: pid}) when is_pid(pid), do: :ok
 
@@ -178,7 +220,8 @@ defmodule ExAgent.Run.Handoff do
   # active agent runs its output validators before previous phases' policies.
   def activate(state, target) do
     agent = Config.definition!(target.agent)
-    guards = Capabilities.guardrails!(agent.capabilities)
+    catalog = if state.handoff_journal, do: state.handoff_catalog.targets[target.id]
+    guards = if catalog, do: catalog.rules, else: Capabilities.guardrails!(agent.capabilities)
     max_steps = min(state.max_steps, state.run_step + agent.max_steps)
 
     on_max_steps =
@@ -219,10 +262,17 @@ defmodule ExAgent.Run.Handoff do
     }
 
     next =
-      if state.handoff_journal do
+      if catalog do
+        binding =
+          GuardrailEvidence.bind_destination(
+            HandoffJournal.target_data(target.id, catalog),
+            state.continuation_guardrail_policy
+          )
+
         %{
           next
-          | handoff_catalog: state.handoff_catalog.targets[target.id],
+          | handoff_catalog: catalog,
+            continuation_guardrail_policy: binding,
             handoff_usage_limits: state.handoff_usage_limits ++ List.wrap(agent.usage_limits)
         }
       else
@@ -248,7 +298,8 @@ defmodule ExAgent.Run.Handoff do
       prefix: prefix,
       origin_index: state.first_new_message_index,
       history_limit: state.max_history_bytes,
-      origin_agent: state.agent
+      origin_agent: state.agent,
+      origin_guardrail_policy: state.continuation_guardrail_policy
     }
   end
 
@@ -288,6 +339,11 @@ defmodule ExAgent.Run.Handoff do
 
   def agent(%{handoff_history: %{origin_agent: %ExAgent{} = agent}}), do: agent
   def agent(state), do: state.agent
+
+  def origin_guardrail_policy(%{handoff_history: %__MODULE__{} = history}),
+    do: history.origin_guardrail_policy
+
+  def origin_guardrail_policy(state), do: state.continuation_guardrail_policy
 
   # Hook projections can change the destination model. Check the actual model
   # before sending any attachments handed over to this phase.

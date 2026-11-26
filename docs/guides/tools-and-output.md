@@ -728,11 +728,10 @@ Tool output refusals retain the effect receipt and deliver only a fixed notice.
 A rejected final value has no accepted chat row.
 [C7 policy binding](durability-and-approvals.md#bind-guardrails-to-a-continuation)
 
-Guarded C7 handoff destinations fail before admission with
-`{:unsupported, {:guardrail, stage, :agent_continuation_handoff}}`. The origin's
-rules apply across guardless destinations. Frame3 delegated agents refuse all
-four stages with boundary `:agent_continuation_delegate`. Tool guardrails in a
-root with durable delegation or custom rehydration use the boundaries
+Persisted handoffs certify the destination's input decision and continue
+applying the earlier tool and output checks. Frame3 delegated agents refuse
+all four stages with boundary `:agent_continuation_delegate`. Tool guardrails
+with durable delegation or custom rehydration use the boundaries
 `:agent_continuation_delegation` and `:agent_continuation_rehydrate_tools`.
 Composition and Flow certify both tool stages through the call journal.
 Their input and final output policies return the same tuple with boundary

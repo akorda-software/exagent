@@ -83,8 +83,9 @@ when the participant is ready to advance the policy.
 Root agent continuations, Server and Jobs.Durable accept handoff catalogs.
 Use the same agent definition and a `:model_codec` that handles each model
 in its catalog. A handoff checkpoint binds the destination's fingerprint,
-the effective arguments and the settled batch. The successor starts after
-that checkpoint is acknowledged. If the acknowledgement is lost, use
+the effective arguments, the settled batch and any destination guardrail
+policy. The successor starts after that checkpoint is acknowledged and its
+input check allows the transfer. If the acknowledgement is lost, use
 `Continuation.retry_checkpoint/2` and recover the expired claim as usual.
 The cursor resumes at the successor, including when it has an approval in
 the inbox. The stream event is emitted on the attempt that observes the new
@@ -97,9 +98,26 @@ claiming the record. Version the continuation definition when changing
 opaque settings such as callback captures. The executable example above
 also demonstrates a C7 approval edit and resume.
 
+To version a specialist's guardrails independently, give its destination
+a policy reference.
+
+```elixir
+Handoff.new(
+  id: "returns",
+  description: "Handle a return",
+  agent: specialist,
+  policy: %{"id" => "returns-guardrails", "version" => "1"}
+)
+```
+
+Without `:policy` on the destination, the continuation's policy reference
+versions its rules. Keep the original references and ordered rules for
+pending runs. A change returns `:continuation_guardrail_policy_changed`
+before claiming the record or loading model state.
+
 Composition, Flow and persisted Session chat still reject model-directed
-transfer. A root catalog cannot contain a durable delegation, use custom
-tool rehydration or give a destination any guardrail. C7 also excludes
+transfer. C7 catalogs require static tools and exclude durable delegation,
+custom tool rehydration and
 context overflow recovery. Unconfirmed effects and result hooks can block
 the batch.
 [Recovery and limits](durability-and-approvals.md#recover-a-persisted-handoff)

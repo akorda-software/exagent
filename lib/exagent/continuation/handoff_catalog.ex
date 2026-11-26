@@ -2,17 +2,18 @@ defmodule ExAgent.Continuation.HandoffCatalog do
   @moduledoc false
 
   alias ExAgent.{Message, Model, UsageLimits}
-  alias ExAgent.Continuation.{Frame, Record}
+  alias ExAgent.Continuation.{Frame, GuardrailEvidence, Record}
   alias ExAgent.Run.{Capabilities, Loop}
 
   @unsupported {:error, {:unsupported, :continuation_handoff}}
+  @changed {:error, :continuation_handoff_catalog_changed}
 
   def bind(%ExAgent{handoffs: []} = agent, _config) do
     with :ok <- ExAgent.Run.Handoff.check_durable(agent), do: {:ok, nil}
   end
 
   def bind(agent, config) do
-    if config[:rehydrate_tools], do: @unsupported, else: definition(agent, 0)
+    if config[:rehydrate_tools], do: @unsupported, else: definition(agent, [], config.policy)
   rescue
     _ -> @unsupported
   catch
@@ -22,26 +23,34 @@ defmodule ExAgent.Continuation.HandoffCatalog do
   def verify(agent, config, journal) do
     case bind(agent, config) do
       {:ok, catalog} ->
-        if get_in(catalog, [:fingerprint]) === journal["catalog_hash"],
-          do: {:ok, catalog},
-          else: {:error, :continuation_handoff_catalog_changed}
+        cond do
+          is_nil(journal) and not is_nil(catalog) ->
+            @changed
+
+          (get_in(catalog, [:policies]) || %{}) !== (journal["guardrail_catalog"] || %{}) ->
+            {:error, :continuation_guardrail_policy_changed}
+
+          get_in(catalog, [:fingerprint]) !== journal["catalog_hash"] ->
+            @changed
+
+          true ->
+            {:ok, catalog}
+        end
 
       {:error, _} when not is_nil(journal) ->
-        {:error, :continuation_handoff_catalog_changed}
+        @changed
 
       error ->
         error
     end
   end
 
-  # A delegated run has its own restore semantics. A target's input guard
-  # cannot be recovered if its callback runs before a lost transition ACK.
-  defp definition(agent, depth) do
-    with true <- depth <= 16,
+  # A delegated run has its own restore semantics.
+  defp definition(agent, path, policy) do
+    with true <- length(path) <= 16,
          true <- is_nil(agent.context_overflow),
          true <- Enum.all?(agent.tools, &is_nil(&1.delegation)),
-         true <- depth == 0 or Capabilities.guardrails!(agent.capabilities) == [],
-         {:ok, targets} <- targets(agent.handoffs, depth),
+         {:ok, targets, policies} <- targets(agent.handoffs, path, policy),
          {:ok, tools} <- Frame.inventory(agent.tools),
          {:ok, output} <- Frame.output_fingerprint(Loop.parameters(agent, [])),
          {:ok, model} <- Model.continuation_binding(agent.model),
@@ -68,15 +77,17 @@ defmodule ExAgent.Continuation.HandoffCatalog do
              tools: Enum.map(agent.tools, &tool(&1, tools[&1.name])),
              handoffs: Enum.map(agent.handoffs, &targets[&1.id].fingerprint)
            }) do
-      {:ok, %{fingerprint: fingerprint, targets: targets}}
+      {:ok, %{fingerprint: fingerprint, targets: targets, policies: policies}}
     else
       _ -> @unsupported
     end
   end
 
-  defp targets(entries, depth) do
-    Enum.reduce_while(entries, {:ok, %{}}, fn entry, {:ok, targets} ->
-      with {:ok, child} <- definition(entry.agent, depth + 1),
+  defp targets(entries, path, policy) do
+    Enum.reduce_while(entries, {:ok, %{}, %{}}, fn entry, {:ok, targets, policies} ->
+      route = path ++ [entry.id]
+
+      with {:ok, child} <- definition(entry.agent, route, policy),
            {:ok, fingerprint} <-
              Record.digest([
                entry.id,
@@ -85,8 +96,22 @@ defmodule ExAgent.Continuation.HandoffCatalog do
                entry.max_history_bytes,
                child.fingerprint
              ]) do
-        target = %{child | fingerprint: fingerprint}
-        {:cont, {:ok, Map.put(targets, entry.id, Map.put(target, :entry, entry))}}
+        rules = Capabilities.guardrails!(entry.agent.capabilities)
+        descriptor = GuardrailEvidence.destination(rules, entry.policy || policy)
+        policies = Map.merge(policies, child.policies)
+
+        policies =
+          if descriptor, do: Map.put(policies, Enum.join(route, "/"), descriptor), else: policies
+
+        target =
+          Map.merge(child, %{
+            fingerprint: fingerprint,
+            entry: entry,
+            rules: rules,
+            guardrail_policy: descriptor
+          })
+
+        {:cont, {:ok, Map.put(targets, entry.id, target), policies}}
       else
         error -> {:halt, error}
       end

@@ -480,17 +480,180 @@ defmodule ExAgent.ContinuationHandoffTest do
     refute_received {:target_request, _}
   end
 
-  test "a destination input guard remains rejected before any effect", %{store: store} do
-    guard = Guardrail.input("external-policy", fn _ -> :ok end)
-    target = %{specialist(self(), ["answer"]) | capabilities: [guard]}
-    root = source(self(), target, [calls([call(@transfer, "transfer")])])
+  test "a destination input veto certifies the admitted view and preserves the source batch", %{
+    store: store
+  } do
+    owner = self()
+
+    guard =
+      Guardrail.input("external-policy", fn view ->
+        send(owner, {:checked_view, view})
+        {:tripwire, "private"}
+      end)
+
+    target = %{specialist(owner, ["answer"]) | capabilities: [guard]}
+    batch = calls([call(@transfer, "transfer"), call("sibling", "source-tool")])
+    root = source(owner, target, [batch], [effect("sibling", owner)])
     c = config(store)
 
-    assert {:error, %{reason: {:unsupported, {:guardrail, :input, :agent_continuation_handoff}}}} =
+    assert {:error,
+            %{
+              reason: {:guardrail_tripped, "external-policy", :input, "private"},
+              partial: %{handoff_target: "specialist", request_count: 1}
+            }} =
              ExAgent.run(root, "go", continuation: c)
 
-    assert {:error, :not_found} = Store.load_record(store, :agent, c.id)
-    refute_received :source_request
+    assert_received :source_request
+    assert_received {:effect, "sibling"}
+    assert_received {:checked_view, view}
+    assert view =~ "confirmed sibling"
+    refute_received {:target_request, _}
+
+    assert {:ok, record} = Store.load_record(store, :agent, c.id)
+    assert record["execution"]["state"] == "failed"
+    assert record["snapshot"]["message_history"] == "[]"
+    assert [%{"input_guardrail" => cert} = transfer] = frame(record)["handoff"]["transfers"]
+    assert cert["decision"] == "tripwire"
+    assert cert["value_hash"] == transfer["view_hash"]
+    assert {:ok, cert["value_hash"]} == Record.digest(view)
+    assert transfer["guardrail_policy"]["policy"] == c.policy
+    assert %{"handoff_input" => id} = record["execution"]["progress"]["guardrail_terminal"]
+    assert id == transfer["request_id"]
+    sibling = ToolEvidence.effect_id(record["execution"]["run_id"], id, "source-tool")
+    assert record["execution"]["effects"][sibling]["state"] == "confirmed"
+  end
+
+  test "recovery after a lost handoff acknowledgement honors the saved input veto", %{
+    table: table
+  } do
+    owner = self()
+
+    guard =
+      Guardrail.input("external-policy", fn _ ->
+        send(owner, :checked_input)
+        {:tripwire, "private"}
+      end)
+
+    target = %{specialist(owner, ["answer"]) | capabilities: [guard]}
+    root = source(owner, target, [calls([call(@transfer, "transfer")])])
+    fault = start_supervised!({Agent, fn -> {owner, :after} end})
+    store = Store.scoped({BoundaryStore, {table, fault}}, "guarded-ack-loss")
+    c = config(store, lease_ms: 1_500)
+
+    assert {:error, %{partial: %{continuation_checkpoint: token}}} =
+             ExAgent.run(root, "go", continuation: c)
+
+    assert_received :checked_input
+    assert_received {:handoff_boundary, _}
+    assert {:ok, %{replayed: true, record: record}} = Continuation.retry_checkpoint(store, token)
+    assert frame(record)["cursor"] == "request"
+
+    assert [%{"input_guardrail" => %{"decision" => "tripwire"}}] =
+             frame(record)["handoff"]["transfers"]
+
+    ref = recover(store, c.id, record)
+
+    assert {:error, %{reason: {:guardrail_tripped, "external-policy", :input, "private"}}} =
+             ExAgent.resume(root, ref, continuation: c)
+
+    refute_received :checked_input
+    refute_received {:target_request, _}
+    assert {:ok, %{status: :failed}} = Continuation.get(store, c.id)
+  end
+
+  test "destination policy drift rejects both paused phases before codec or claim", %{
+    store: store
+  } do
+    owner = self()
+    tool = effect("reserve", owner, requires_approval: true)
+    input = Guardrail.input("entry", fn _ -> send(owner, :checked_input) && :ok end)
+    output = Guardrail.output("delivery", fn _ -> :ok end)
+    target = specialist(owner, [calls([call("reserve", "target-tool")]), "answer"], [tool])
+    target = %{target | capabilities: [input, output]}
+    policy = %{"id" => "specialist", "version" => "1"}
+    root = source(owner, target, [calls([call(@transfer, "transfer")])])
+    root = %{root | handoffs: [entry(target, policy: policy)]}
+    c = config(store)
+    load = c.model_codec.load
+
+    c =
+      put_in(c.model_codec.load, fn model, data ->
+        send(owner, :codec_load) && load.(model, data)
+      end)
+
+    opts = [continuation: c, permissions: ExAgent.Permissions.new!(rules: [{@transfer, :ask}])]
+
+    assert {:ok, %{status: :paused, handoff_target: nil}} = ExAgent.run(root, "go", opts)
+    assert {:ok, [approval]} = Continuation.pending(store, c.id)
+    assert {:ok, %{continuation: ref}} = Continuation.decide(store, approval, :approve, @auth)
+    assert {:ok, saved} = Store.load_record(store, :agent, c.id)
+    changed = %{root | handoffs: [entry(target, policy: %{policy | "version" => "2"})]}
+
+    assert {:ok, details} = Continuation.get(store, c.id)
+    assert details.definition === c.definition
+    assert details.policy === c.policy
+    assert details.handoff_policies === %{"specialist" => policy}
+    refute Map.has_key?(details, :record)
+
+    assert {:error, %{reason: :continuation_guardrail_policy_changed}} =
+             ExAgent.resume(changed, ref, opts)
+
+    assert {:ok, ^saved} = Store.load_record(store, :agent, c.id)
+    refute_received :codec_load
+    refute_received :checked_input
+
+    assert {:ok, %{status: :paused, handoff_target: "specialist"}} =
+             ExAgent.resume(root, ref, opts)
+
+    assert_received :codec_load
+    assert_received :checked_input
+    assert_received {:target_request, _}
+    assert {:ok, [approval]} = Continuation.pending(store, c.id)
+    assert {:ok, %{continuation: ref}} = Continuation.decide(store, approval, :approve, @auth)
+    assert {:ok, saved} = Store.load_record(store, :agent, c.id)
+
+    assert {:ok, details} = Continuation.get(store, c.id)
+    assert details.handoff_policies === %{"specialist" => policy}
+    assert details.revision === ref.revision
+
+    assert [%{"input_guardrail" => cert, "guardrail_policy" => %{"policy" => ^policy}}] =
+             frame(saved)["handoff"]["transfers"]
+
+    assert cert["decision"] == "allow"
+
+    for candidate <- [
+          changed,
+          %{root | handoffs: [entry(%{target | capabilities: [output, input]}, policy: policy)]}
+        ] do
+      assert {:error, %{reason: :continuation_guardrail_policy_changed}} =
+               ExAgent.resume(candidate, ref, opts)
+
+      assert {:ok, ^saved} = Store.load_record(store, :agent, c.id)
+    end
+
+    Process.flag(:trap_exit, true)
+
+    assert {:error, {:restore_failed, :continuation_guardrail_policy_changed}} =
+             Server.start_link(
+               agent: changed,
+               agent_id: c.id,
+               namespace: store.namespace,
+               store: store,
+               continuation: Map.drop(c, [:store, :id])
+             )
+
+    refute_received :codec_load
+    refute_received :checked_input
+    refute_received {:effect, "reserve"}
+
+    catalog = %{{c.definition, c.policy, %{"specialist" => policy}} => {root, opts}}
+
+    assert {:ok, {agent, options}} =
+             Map.fetch(catalog, {details.definition, details.policy, details.handoff_policies})
+
+    assert {:ok, %{output: "answer"}} = ExAgent.resume(agent, ref, options)
+    assert_received {:effect, "reserve"}
+    refute_received :checked_input
   end
 
   defp recover(store, id, record) do

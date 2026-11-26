@@ -473,8 +473,8 @@ defmodule ExAgent.Continuation.Writer do
   def handoff_args(pid, run, call, target),
     do: call(pid, {:handoff_args, run, call, target})
 
-  def handoff(pid, next, target, call),
-    do: call(pid, {:handoff, next, target, call})
+  def handoff(pid, next, target, call, input),
+    do: call(pid, {:handoff, next, target, call, input})
 
   def reference(pid), do: call(pid, :reference)
   def confirmed_record(pid), do: call(pid, :confirmed_record)
@@ -1302,7 +1302,7 @@ defmodule ExAgent.Continuation.Writer do
     approval_id = effect_id(run, "approval", call.tool_call_id)
     previous = get_in(s.record, ["execution", "progress", "approvals", approval_id])
     frame = Frame.node(s.record["execution"]["progress"]["runtime"], run.run_id)
-    guardrail_binding = frame["guardrail_policy"]
+    guardrail_binding = GuardrailEvidence.active_binding(frame)
     {:ok, schema_hash} = Frame.fingerprint(tool, frame["selected_tools"][tool.name])
     {:ok, args} = ExAgent.Tool.JSON.normalize(call.args)
 
@@ -1671,7 +1671,7 @@ defmodule ExAgent.Continuation.Writer do
   def handle_call({:handoff_args, run, call, target}, {owner, _}, %{owner: owner} = s),
     do: {:reply, HandoffJournal.args(s.record, run, call, target), s}
 
-  def handle_call({:handoff, run, target, call}, {owner, _}, %{owner: owner} = s) do
+  def handle_call({:handoff, run, target, call, input}, {owner, _}, %{owner: owner} = s) do
     previous = s.record["execution"]["progress"]["runtime"]
 
     with true <- is_nil(run.parent_run_id),
@@ -1685,6 +1685,8 @@ defmodule ExAgent.Continuation.Writer do
              "call_id" => call,
              "view" => view
            }),
+         payload =
+           if(is_nil(input), do: payload, else: Map.put(payload, "input_guardrail", input)),
          :ok <- command_capacity(s, "handoff", payload) do
       {reply, next} = write(s, "handoff", payload)
 
@@ -1717,6 +1719,9 @@ defmodule ExAgent.Continuation.Writer do
       case verdict do
         :tool ->
           GuardrailEvidence.tool_failure(execution, run.run_id, run.model_request_id)
+
+        :handoff_input ->
+          GuardrailEvidence.handoff_input_terminal(execution)
 
         %{} ->
           GuardrailEvidence.output_terminal(execution, verdict)

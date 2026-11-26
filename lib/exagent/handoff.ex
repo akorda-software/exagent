@@ -13,16 +13,18 @@ defmodule ExAgent.Handoff do
   """
 
   alias ExAgent.{Options, Tool}
+  alias ExAgent.Continuation.Record
   alias ExAgent.Run.Config
 
   @enforce_keys [:id, :agent, :description]
   @derive {Inspect, only: [:id, :share_images, :max_history_bytes]}
-  defstruct @enforce_keys ++ [share_images: false, max_history_bytes: 65_536]
+  defstruct @enforce_keys ++ [policy: nil, share_images: false, max_history_bytes: 65_536]
 
   @type t :: %__MODULE__{
           id: String.t(),
           agent: ExAgent.t(),
           description: String.t(),
+          policy: %{required(String.t()) => String.t()} | nil,
           share_images: boolean(),
           max_history_bytes: pos_integer()
         }
@@ -32,6 +34,10 @@ defmodule ExAgent.Handoff do
   underscores or hyphens), a description of when to transfer, and an agent.
   `:max_history_bytes` limits the view including attachments (256 bytes to
   1 MiB, default 64 KiB). Invalid configuration raises `ArgumentError`.
+
+  In a root continuation, `:policy` versions this destination's guardrails.
+  It is a map with string keys `"id"` and `"version"`. If omitted, the
+  destination uses the continuation's policy reference for its own rules.
   """
   @spec new(keyword()) :: t()
   def new(opts) do
@@ -39,7 +45,7 @@ defmodule ExAgent.Handoff do
       Options.validate!(
         opts,
         "Handoff",
-        [:id, :agent, :description, share_images: false, max_history_bytes: 65_536],
+        [:id, :agent, :description, policy: nil, share_images: false, max_history_bytes: 65_536],
         [:id, :agent, :description]
       )
 
@@ -80,6 +86,13 @@ defmodule ExAgent.Handoff do
     )
 
     Options.check!(is_boolean(entry.share_images), "Handoff", :share_images, "a boolean")
+
+    Options.check!(
+      is_nil(entry.policy) or Record.reference?(entry.policy),
+      "Handoff",
+      :policy,
+      "nil or a map with string keys id and version and non-empty string values"
+    )
 
     Options.check!(
       is_integer(entry.max_history_bytes) and entry.max_history_bytes in 256..1_048_576,

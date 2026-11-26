@@ -1159,10 +1159,21 @@ before dispatch. A settled tool or output veto ends at `:failed`. The
 effect journal retains confirmed outcomes. Chat pages carry forward only
 accepted turns, including after restart.
 
-A C7 handoff destination with guardrails fails admission with
-`{:unsupported, {:guardrail, stage, :agent_continuation_handoff}}`. Root
-tool guards also reject durable delegation and custom tool rehydration
-with their own boundaries. [Durability guide](durability-and-approvals.md#bind-guardrails-to-a-continuation)
+C7 handoff destinations support their own guardrails. Set
+`Handoff.new(policy: %{"id" => id, "version" => version}, ...)` to version
+a destination independently. Otherwise, version its rules with the
+continuation's `:policy` reference. Upgrade all continuation readers before
+enabling destination guards. Earlier Frame 3 records with active runs
+resume under their original catalog. A Server can restore a settled
+legacy handoff and use the new policy on a fresh turn.
+
+`Continuation.get/2` now returns the saved `:definition`, `:policy` and
+`:handoff_policies`. Use these references to load the matching catalog
+entry when resuming. The destination map is empty on older journals.
+
+Tool guards with durable delegation or custom tool rehydration still
+return their typed admission errors.
+[Durability guide](durability-and-approvals.md#bind-guardrails-to-a-continuation)
 
 ### Approvals and continuation administration
 

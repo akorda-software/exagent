@@ -13,6 +13,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Guardrails en destinos C7 (ola 18).** El CAS de traspaso liga
+  el destino a su política y a la decisión sobre la vista de entrada.
+  Las pruebas ejercen los certificados por fase, la reanudación tras
+  perder el acuse, la deriva de política y las filas aceptadas.
+  `Continuation.get/2` permite elegir la configuración con las referencias.
+  Evidencia con ETS, PostgreSQL inline y segmentado y registros 2.3.0.
+  [Migración](../guides/migration.md#version-guardrail-policies-for-c7)
+
 - **Correcciones de QA (ola 17).** C7 raíz confirma el final validado.
   ETS lista cabeceras con el escritor ocupado. La admisión valida Base64
   sin decodificar. MCP espera evidencia de subida antes de informar
@@ -24,7 +32,6 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   retorno, conserva el acuse del efecto y certifica la salida en `finish`.
   Un veto conserva las filas anteriores del chat. Las pruebas cubren
   ediciones, recuperación, traspaso, compatibilidad 2.x y PostgreSQL privado.
-  Los destinos con guardrails requieren vinculación propia.
   [Migración](../guides/migration.md#version-guardrail-policies-for-c7)
 
 - **Historial aceptado de chat (ola 16, punto 2).** El snapshot v4

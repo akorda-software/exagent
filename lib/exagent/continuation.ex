@@ -28,7 +28,7 @@ defmodule ExAgent.Continuation do
   """
   alias ExAgent.{Options, Retention, Store, Tool}
   alias ExAgent.Continuation.{ApprovalRequest, Approval, DeferredCall, Deferral, Frame}
-  alias ExAgent.Continuation.{ModelRecovery, Outcome, Record, Retry, ToolEvidence}
+  alias ExAgent.Continuation.{HandoffJournal, ModelRecovery, Outcome, Record, Retry, ToolEvidence}
   alias ExAgent.Continuation.RunHeader
   alias ExAgent.Store.Cursor
 
@@ -118,7 +118,10 @@ defmodule ExAgent.Continuation do
           retention_acknowledged: boolean()
         }
 
-  @typedoc "Operator details from one revision. The record body requires diagnostics."
+  @typedoc ~s(A host-owned reference with string keys "id" and "version".)
+  @type versioned_reference :: %{required(String.t()) => String.t()}
+
+  @typedoc "Operator details and versioned configuration references from one revision."
   @type run_details :: %{
           required(:id) => String.t(),
           required(:status) => run_status(),
@@ -128,6 +131,9 @@ defmodule ExAgent.Continuation do
           required(:kind) => :agent | :composition | :flow,
           required(:record_id) => String.t(),
           required(:run_id) => String.t(),
+          required(:definition) => versioned_reference(),
+          required(:policy) => versioned_reference(),
+          required(:handoff_policies) => %{String.t() => versioned_reference()},
           required(:effects) => [effect_summary()],
           required(:retryable_effects) => [retry_binding()],
           required(:historical_uncertainty) => historical_uncertainty() | nil,
@@ -331,9 +337,13 @@ defmodule ExAgent.Continuation do
   @doc """
   Read one continuation from the trusted scoped Store, independently of its
   former runtime process. The `t:run_details/0` result includes run metadata,
-  effects, retry bindings and historical uncertainty. The effects summarize
-  the journal without tool arguments or results; each carries the opaque
-  `:call_ref` of its call. To inspect the stored body,
+  effects, retry bindings and historical uncertainty. `:definition` and
+  `:policy` are the origin's versioned references. `:handoff_policies` maps
+  each guarded destination's slash-delimited path to its saved policy
+  reference, including destinations the run has yet to visit.
+
+  Effects summarize the journal without tool arguments or results. Each
+  carries the opaque `:call_ref` of its call. To inspect the stored body,
   pass `diagnostics: true` and read `:record`. The body uses the internal
   persistence schema. Invalid options raise `ArgumentError`.
 
@@ -355,6 +365,9 @@ defmodule ExAgent.Continuation do
           kind: kind(record),
           record_id: record["record_id"],
           run_id: e["run_id"],
+          definition: e["definition"],
+          policy: e["policy"],
+          handoff_policies: HandoffJournal.policy_references(e["progress"]["runtime"]),
           effects: effects(record),
           retryable_effects: Retry.bindings(record),
           historical_uncertainty: Retry.summary(e)

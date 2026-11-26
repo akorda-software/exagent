@@ -33,6 +33,9 @@ defmodule ExAgent.PublishedContinuationRestoreTest do
     for summary <- items do
       assert {:ok, details} = Continuation.get(store, summary.id)
       assert Map.take(details, Map.keys(summary)) == summary
+      assert %{"id" => _, "version" => _} = details.definition
+      assert %{"id" => _, "version" => _} = details.policy
+      assert details.handoff_policies == %{}
       {:ok, physical} = ExAgent.Continuation.Record.key({Fixture.namespace(), :agent, summary.id})
 
       assert :ets.lookup_element(__MODULE__, physical, 2) ==

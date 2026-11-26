@@ -42,8 +42,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - Root Frame3 runs bind tool and output guardrails to the versioned policy.
   Tool checks cover approved arguments, including edits, and certified
   returns. A veto preserves any confirmed effect and leaves the chat
-  candidate unpublished. Settled vetoes close as `:failed`. Resume with
-  the original policy. Guarded handoff destinations return a typed error.
+  candidate unpublished. Settled vetoes close as `:failed`. A handoff
+  checkpoint now binds the destination's versioned rules and any input
+  verdict with the transfer. Tool and output certificates use the active
+  phase's policy. Resume under the saved policies. A settled legacy
+  handoff can reopen before a new turn enables destination guardrails.
+  `Continuation.get/2` returns the saved definition and policy references,
+  including policies by destination path, for host catalog lookup.
   [Migration](guides/migration.md#version-guardrail-policies-for-c7)
 
 - MCP discovery imports object `outputSchema` declarations. A successful
@@ -76,8 +81,7 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   [Migration](guides/migration.md#opt-in-to-isolated-code-execution)
 
 - Clarify that sandbox reservation deduplication lasts while the backend
-  retains the record. Host calls use a fresh operation ID. Persisted
-  handoff destinations must have an empty guardrail list.
+  retains the record. Host calls use a fresh operation ID.
 
 - Use `Sandbox.new_id/0` for new host operations. Rename the CPU limit
   to `:cpu_millicores` in configuration and custom adapters. Sandbox
