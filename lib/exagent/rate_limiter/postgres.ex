@@ -38,11 +38,16 @@ if Code.ensure_loaded?(Ecto) do
     @schema_version 1
     @max_timer_ms 4_294_967_295
     @repair_bucket "''::bytea"
+    @max_count 9_223_372_036_854_775_807
+    @max_numeric_digits 131_072
     @private_query [log: false, telemetry_event: nil]
     @unavailable {:error, :rate_limiter_unavailable}
     @unconfirmed {:error, :result_unconfirmed}
     @migration_required {:error, {:rate_limiter_migration_required, @schema_version}}
-    defguardp missing_schema(code) when code in [:undefined_table, :undefined_column]
+    # A missing primary key surfaces as invalid_column_reference when the
+    # single admission statement plans its ON CONFLICT clause.
+    defguardp missing_schema(code)
+              when code in [:undefined_table, :undefined_column, :invalid_column_reference]
 
     @doc "Builds a handle scoped to a nonempty provider account identifier."
     @spec new(module(), keyword()) :: t()
@@ -226,10 +231,10 @@ if Code.ensure_loaded?(Ecto) do
          ARRAY['exagent_quota_cooldown_expiry']::pg_catalog.name[])
     )
     SELECT NOT EXISTS (
-      SELECT 1 FROM quota_schema CROSS JOIN LATERAL pg_catalog.unnest(columns) AS col(name)
-      WHERE NOT EXISTS (
-        SELECT 1 FROM pg_catalog.pg_attribute
-        WHERE attrelid = relation AND attname = col.name AND attnum > 0 AND NOT attisdropped
+      SELECT 1 FROM quota_schema
+      WHERE pg_catalog.cardinality(columns) <> (
+        SELECT count(*) FROM pg_catalog.pg_attribute
+        WHERE attrelid = relation AND attname = ANY(columns) AND attnum > 0 AND NOT attisdropped
       )
       UNION ALL
       SELECT 1 FROM quota_schema WHERE NOT EXISTS (
@@ -245,7 +250,7 @@ if Code.ensure_loaded?(Ecto) do
     )
     """
 
-    @status """
+    @admission """
     WITH stamp AS (SELECT clock_timestamp() AS at), occupancy AS (
       SELECT count(*) FILTER (WHERE NOT settled AND expires_at > at) AS active,
              min(expires_at) FILTER (WHERE NOT settled AND expires_at > at) AS next_slot,
@@ -255,76 +260,88 @@ if Code.ensure_loaded?(Ecto) do
                FILTER (WHERE charged_until > at), 0) AS tokens
       FROM exagent_quota_attempts CROSS JOIN stamp
       WHERE bucket = $1 AND retain_until > at
+    ), decision AS (
+      SELECT (#{@schema_check}) AS schema_ready,
+             CASE WHEN $7::text::numeric = -1 OR effective.until_at = 'infinity'::timestamptz THEN -1
+                  ELSE greatest(
+                    CASE WHEN active >= $5::bigint
+                         THEN ceil(extract(epoch FROM next_slot - at) * 1000)::bigint ELSE 0 END,
+                    CASE WHEN requests >= $6::bigint OR tokens > $7::text::numeric
+                         THEN ceil(extract(epoch FROM next_charge - at) * 1000)::bigint ELSE 0 END,
+                    CASE WHEN effective.until_at > at
+                         THEN ceil(extract(epoch FROM effective.until_at - at) * 1000)::bigint ELSE 0 END
+                  ) END AS wait_ms
+      FROM stamp CROSS JOIN occupancy
+      LEFT JOIN exagent_quota_cooldowns AS cooldown ON cooldown.bucket = $1
+      LEFT JOIN exagent_quota_cooldowns AS repair ON repair.bucket = #{@repair_bucket}
+      CROSS JOIN LATERAL (SELECT greatest(cooldown.until_at, repair.until_at) AS until_at) AS effective
+    ), lease AS (
+      SELECT clock_timestamp() + $3::bigint * interval '1 millisecond' AS expiry,
+             $4::text AS estimated_tokens
+      FROM decision WHERE schema_ready AND wait_ms = 0
+    ), inserted AS (
+      INSERT INTO exagent_quota_attempts
+        (bucket, id, expires_at, charged_until, retain_until, estimated_tokens)
+      SELECT $1, $2, expiry, expiry + interval '1 minute', expiry + interval '1 minute',
+             estimated_tokens::numeric
+      FROM lease ON CONFLICT (bucket, id) DO NOTHING
+      RETURNING 1
     )
-    SELECT (#{@schema_check}), active, requests, tokens::text,
-           coalesce(ceil(extract(epoch FROM next_slot - at) * 1000)::bigint, 0),
-           coalesce(ceil(extract(epoch FROM next_charge - at) * 1000)::bigint, 0),
-           CASE WHEN effective.until_at = 'infinity'::timestamptz THEN -1
-                WHEN effective.until_at > at
-                  THEN ceil(extract(epoch FROM effective.until_at - at) * 1000)::bigint
-                ELSE 0 END
-    FROM stamp CROSS JOIN occupancy
-    LEFT JOIN exagent_quota_cooldowns AS cooldown ON cooldown.bucket = $1
-    LEFT JOIN exagent_quota_cooldowns AS repair ON repair.bucket = #{@repair_bucket}
-    CROSS JOIN LATERAL (SELECT greatest(cooldown.until_at, repair.until_at) AS until_at) AS effective
+    SELECT schema_ready, wait_ms, EXISTS(SELECT 1 FROM inserted) FROM decision
     """
 
     @impl true
     def acquire(%__MODULE__{} = handle, request, timeout) do
       transaction(handle, request.key, timeout, @unavailable, fn repo, bucket, opts ->
-        case repo.query(@status, [bucket], opts) do
-          {:ok, %{rows: [[true | status]]}} ->
-            case wait(status, request) do
-              0 -> insert(repo, bucket, request, opts)
-              delay -> {:ok, {:deny, delay}}
-            end
+        case repo.query(@admission, admission_params(bucket, request), opts) do
+          {:ok, %{rows: [[true, 0, true]]}} ->
+            {:ok, :ok}
 
-          {:ok, %{rows: [[false | _]]}} ->
+          {:ok, %{rows: [[true, -1, false]]}} ->
+            {:ok, {:deny, :infinity}}
+
+          {:ok, %{rows: [[true, delay, false]]}} when is_integer(delay) and delay > 0 ->
+            {:ok, {:deny, delay}}
+
+          {:ok, %{rows: [[false, _, false]]}} ->
             @migration_required
 
-          error ->
+          {:error, _} = error ->
             error
+
+          _ ->
+            @unavailable
         end
       end)
     end
 
-    defp wait(_, %{estimated_tokens: estimate, limits: %{tpm: tpm}})
-         when is_integer(tpm) and estimate > tpm,
-         do: :infinity
-
-    defp wait([_, _, _, _, _, -1], _), do: :infinity
-
-    defp wait([active, requests, tokens, slot_ms, window_ms, cooldown_ms], request) do
+    defp admission_params(bucket, request) do
       %{limits: limits, estimated_tokens: estimate} = request
-      slots = if limits[:concurrency] && active >= limits.concurrency, do: slot_ms, else: 0
+      # Compare occupied TPM with the headroom after this estimate. A negative
+      # headroom refuses the attempt even in an empty window.
+      headroom = if limits[:tpm], do: max(-1, limits.tpm - estimate)
 
-      window =
-        if (limits[:rpm] && requests >= limits.rpm) ||
-             (limits[:tpm] &&
-                (tokens == "NaN" or String.to_integer(tokens) + estimate > limits.tpm)),
-           do: window_ms,
-           else: 0
-
-      max(cooldown_ms, max(slots, window))
+      [
+        bucket,
+        request.id,
+        request.ttl_ms,
+        if(headroom != -1, do: Integer.to_string(estimate)),
+        count_limit(limits[:concurrency]),
+        count_limit(limits[:rpm]),
+        numeric_limit(headroom)
+      ]
     end
 
-    defp insert(repo, bucket, request, opts) do
-      sql = """
-      WITH lease AS (SELECT clock_timestamp() + $3::bigint * interval '1 millisecond' AS expiry)
-      INSERT INTO exagent_quota_attempts
-        (bucket, id, expires_at, charged_until, retain_until, estimated_tokens)
-      SELECT $1, $2, expiry, expiry + interval '1 minute', expiry + interval '1 minute',
-             ($4::text)::numeric
-      FROM lease ON CONFLICT (bucket, id) DO NOTHING
-      """
+    # Bounds above PostgreSQL's count and numeric ranges cannot be reached by
+    # its occupancy aggregates. Pass NULL for those and for unlimited ceilings.
+    defp count_limit(n) when is_integer(n) and n <= @max_count, do: n
+    defp count_limit(_), do: nil
 
-      params = [bucket, request.id, request.ttl_ms, Integer.to_string(request.estimated_tokens)]
+    defp numeric_limit(nil), do: nil
 
-      case repo.query(sql, params, opts) do
-        {:ok, %{num_rows: 1}} -> {:ok, :ok}
-        {:error, _} = error -> error
-        _ -> @unavailable
-      end
+    defp numeric_limit(n) do
+      digits = Integer.to_string(n)
+      if byte_size(digits) <= @max_numeric_digits, do: digits
     end
 
     @impl true

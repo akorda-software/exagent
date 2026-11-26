@@ -3238,6 +3238,10 @@ defmodule ExAgent.Continuation.Writer do
     else
       {:error, reason} -> {:error, reason, s}
     end
+  after
+    # The outcome projection and the intent validation both allocate temporary
+    # JSON. Reclaim their heap before the writer waits for the external effect.
+    :erlang.garbage_collect()
   end
 
   defp retry_intent(s, id, intent, supplied_key) do

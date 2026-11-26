@@ -23,6 +23,11 @@ raised the text run to 122 µs and 17.5k reductions. Handler IO adds its own cos
 | ETS / Frame3 | 1,000 snapshot save/load pairs at concurrency 32 took 27 µs per pair. 32 full pause/decide/resume cycles at concurrency eight took 17.8 ms per cycle. The table retained 1,032 records with 1.44 MB of JSON. Store lifetime and host cleanup determine how many independent records accumulate. |
 | 1,000 MCP sessions | At capacity the next initialize returned `:capacity`. The owner used 230 kB plus 43 kB of referenced binaries. After closing all sessions and collecting garbage it used 2.8 kB with zero referenced binary bytes. |
 
+| Wave 22 Server sample | VM memory above the pre-start baseline |
+|---|---:|
+| 100 / 1,000 new chats waiting in their models | 12.6 / 75.2 MB total |
+| 1,000 chats with 64 KiB of history and stalled demand readers | 205.7 kB per conversation |
+
 A separate offline workload ran 1,000 Server conversations with 64 KiB
 of history each. Demand readers stopped for 50 ms while the model waited at
 a barrier. Three later waves produced 3,000 streamed turns with 10 ms of
@@ -210,6 +215,19 @@ of an encoded history keeps the unchanged first message reusable when
 `finish` adds accepted rows to the snapshot. The writer persists the JSON
 already encoded by the transition validator. Journal reads still assemble
 and validate the complete document.
+
+In the wave 22 cancellation probe, each layout ran 64 pauses at concurrency
+eight with 200 accepted messages per run.
+
+| Layout | Median logical bytes per cancellation CAS | CAS p95 |
+|---|---:|---:|
+| Inline | 491,498 B | 45.49 ms |
+| Segmented | 8,245 B | 41.18 ms |
+
+At a model barrier with 1,000 waiting C7 writers, the original wave 22
+probe held 0.51–2.86 GB across writers. In a three-pass rerun, the median
+fell from 962 to 88.75 MB after reclaiming temporary reservation and
+intent-validation allocations. A forced GC at the barrier measured 34.57 MB.
 
 A separate inline comparison on PostgreSQL 18.6 measured 1,340 MB with PGLZ
 and 543 MB with LZ4. The whole-probe WAL was 1,508 MB and 701 MB respectively.
@@ -737,6 +755,24 @@ cleanup; it does not drain. Flush and wait for an application-defined barrier wh
 needed, then remove the route through the application's SDK/supervision lifecycle.
 Counters reset on restart. Slow custom processors, samplers or callbacks can
 still block their own callers.
+
+Size `max_queue_size` for the spans that can finish while the exporter is
+stalled, plus spans already queued or in flight. Count one span per run, one
+internal span per Fallback request and one client span per dispatched
+leaf, including retries. Add tool, checkpoint and other spans routed to
+the same processor. Exercise a representative burst with the host's
+sampler enabled and inspect `retained` and `dropped_queue_full`.
+
+| Offline burst, 200 runs with one Fallback request each | Completed spans |
+|---|---:|
+| One physical attempt per run | 600 |
+| Three physical attempts per run | 1,000 |
+
+With three attempts and all traces sampled, the probe dropped zero spans.
+Per run it measured 29.1 kB of extra VM memory at the model barrier versus
+tracing disabled, 14.8 kB of ETS with the completed spans buffered and
+7.21 kB exported in external term format. A parent-based sampler with a
+50% root ratio retained 480–510 spans across three repeats of the burst.
 
 ## 6. Send traces to Langfuse or Opik
 

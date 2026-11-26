@@ -19,6 +19,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- Shared PostgreSQL quota admission checks occupancy and inserts an eligible
+  permit in one statement after taking the bucket lock. The adapter confirms
+  the grant after commit. [Quota measurements](guides/models-and-limits.md#offline-limiter-measurements)
+
 - `Models.Fallback.new/1` accepts `fallback_on_quota_denial: true` for
   confirmed local and shared limiter refusals in buffered and streamed runs.
   Opted-in leaves check immediate local capacity, including without a run
@@ -1026,6 +1030,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Persistence and host operation
 
+- C7 writers reclaim temporary outcome-sizing and intent-validation memory
+  before waiting on external effects. Cleanup reserves count worst-case
+  identifier escapes arithmetically at the same byte boundary.
+
 - `Continuation.get/2` and `Server.continuation/2` expose
   `:continuation` for ready or approved runs. Use that revision's
   reference with the saved configuration when resuming.
@@ -1479,6 +1487,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   reports saved by 3.0 pre-releases.
 
 ### Adoption guides
+
+- The observability guide sizes the span buffer by physical Fallback attempts.
+  The MCP guide describes client affinity for stable credentials and shows
+  its effects on catalogue traffic and retained bytes.
 
 - `Flow.new/1` documents selector and merge versions, concurrency and the
   failure policy. The validator guide includes `{:retry, message}` for a

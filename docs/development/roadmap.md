@@ -13,6 +13,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Carga de cuota y escritores C7 (ola 22, puntos 1 y 2).** La admisión
+  SQL combina ocupación e inserción tras el lock. En cuatro pools y un
+  bucket el p95 de adquisición pasó de 360,1 a 301,1 ms. La compactación
+  antes de esperar al efecto bajó la mediana de 962 a 88,75 MB en 1.000
+  escritores. PostgreSQL 17.4 privado verificó visibilidad, caducidad,
+  liquidación y los límites certificados. Pico de 31 esperas en ambos
+  builds. [Cuota](../guides/models-and-limits.md#offline-limiter-measurements)
+  · [Memoria C7](../guides/observability.md#optional-segmented-store)
 - **Identidad de cassettes (ola 21, punto 6).** V3 liga cada petición a
   la ruta declarada y a un ordinal por huella. Las raíces independientes
   admiten una etiqueta. V1 y v2 reproducen huellas únicas y Eval rechaza

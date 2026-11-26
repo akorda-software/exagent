@@ -1,8 +1,11 @@
 defmodule ExAgent.ContinuationOutcomeReservationTest do
   use ExUnit.Case, async: true
 
+  alias ExAgent.Store
   alias ExAgent.Continuation.{Checkpoint, OutcomeReservation, Record, Transition}
   alias ExAgent.Message.Usage
+  alias ExAgent.Models.Test, as: TestModel
+  alias ExAgent.Test.ContinuationTraceFixture
   import ExAgent.Test.ContinuationFixtures, only: [worker: 2]
 
   @key {"published", :agent, "agent"}
@@ -41,6 +44,39 @@ defmodule ExAgent.ContinuationOutcomeReservationTest do
   } do
     running = transition(record, tool(record, "a"))
     assert_boundary(running, tool(running, "b"), 45_214)
+  end
+
+  test "the writer releases temporary reservation memory before waiting for the model" do
+    start_supervised!({Store.ETS, name: __MODULE__})
+    store = Store.scoped({Store.ETS, __MODULE__}, "reservation")
+    parent = self()
+
+    config =
+      Map.put(ContinuationTraceFixture.config(store), :on_writer, fn writer ->
+        send(parent, {:writer_started, writer})
+        :ok
+      end)
+
+    request = fn ->
+      send(parent, {:model_waiting, self()})
+
+      receive do
+        :release -> "done"
+      end
+    end
+
+    agent = ExAgent.new(model: %TestModel{script: [request]})
+    input = String.duplicate(<<1>>, 4_096)
+    run = Task.async(fn -> ExAgent.run(agent, input, continuation: config) end)
+
+    assert_receive {:writer_started, writer}, 5_000
+    assert_receive {:model_waiting, model}, 5_000
+    {:memory, held} = Process.info(writer, :memory)
+    assert :erlang.garbage_collect(writer)
+    {:memory, compacted} = Process.info(writer, :memory)
+    send(model, :release)
+    assert {:ok, %{output: "done"}} = Task.await(run)
+    assert held - compacted < 128 * 1024
   end
 
   test "an admitted model with unknown usage reserves the response and every ledger copy", %{

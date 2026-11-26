@@ -535,6 +535,21 @@ the current credentials before reuse. A new principal or a change in its
 headers clears the previous catalogue. The server authorizes each
 `tools/call` with the headers that accompany that request.
 
+For repeated calls, route the same stable credential and principal to the
+same client in the host. Group calls by credential when sharing a client.
+With interleaved credentials, a bounded set of dedicated clients preserves
+locality at the cost of holding more catalogues. The header provider still
+reads the current credential and rotation invalidates that client's cache.
+
+An offline July HTTP probe made 1,000 calls with 50 credentials and three
+pages per catalogue. The peer authorized every call.
+
+| Credential pattern | Cache hits | `tools/list` requests | Retained declarations / ETF bytes | Call p95 |
+|---|---:|---:|---:|---:|
+| Grouped on one client | 950 | 150 | 12 / 2,563 B | 1.20 ms |
+| Alternated on one client | 0 | 3,000 | 12 / 2,563 B | 3.35 ms |
+| 50 dedicated clients | 950 | 150 | 600 / 128,042 B | 1.78 ms |
+
 A confirmed unknown-tool rejection or a `notifications/tools/list_changed`
 notification received over stdio or an active HTTP response stream clears
 the catalogue. `MCP.Protocol.decode/1` accepts JSON-RPC 2.0 notifications with

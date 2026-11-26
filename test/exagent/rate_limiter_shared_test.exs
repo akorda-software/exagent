@@ -56,15 +56,21 @@ defmodule ExAgent.RateLimiterSharedTest do
     defdelegate in_transaction?(), to: ExAgent.TestRepo
     defdelegate transact(fun, opts), to: ExAgent.TestRepo
 
-    def query("WITH lease AS" <> _ = sql, params, opts) do
-      send(Process.get(__MODULE__), {:ready_to_insert, self()})
+    def query(sql, params, opts) do
+      owner = Process.get(__MODULE__)
+      send(owner, {:quota_statement, self(), sql})
+      result = ExAgent.TestRepo.query(sql, params, opts)
 
-      receive do
-        :insert -> ExAgent.TestRepo.query(sql, params, opts)
+      if String.contains?(sql, "INSERT INTO exagent_quota_attempts") do
+        send(owner, {:before_commit, self()})
+
+        receive do
+          :commit -> result
+        end
+      else
+        result
       end
     end
-
-    defdelegate query(sql, params, opts), to: ExAgent.TestRepo
   end
 
   defmodule MissingQuotaRepo do
@@ -1023,20 +1029,23 @@ defmodule ExAgent.RateLimiterSharedTest do
       refute_received {:provider, _, _, _}
     end
 
-    test "concurrent admissions read committed occupancy after the bucket lock", %{
+    test "one statement under the bucket lock reads committed occupancy and inserts the grant", %{
       b: b,
       scope: scope
     } do
       owner = self()
       a = Postgres.new(InsertBarrierRepo, scope: scope)
+      first_request = request(%{concurrency: 1})
 
       first =
         Task.async(fn ->
           Process.put(InsertBarrierRepo, owner)
-          Postgres.acquire(a, request(%{concurrency: 1}), @budget)
+          Postgres.acquire(a, first_request, @budget)
         end)
 
-      assert_receive {:ready_to_insert, worker}, @budget
+      assert_receive {:before_commit, worker}, @budget
+      assert [] = receipt(first_request)
+      assert Task.yield(first, 0) == nil
       second = Task.async(fn -> Postgres.acquire(b, request(%{concurrency: 1}), @budget) end)
 
       assert eventually(fn ->
@@ -1046,9 +1055,16 @@ defmodule ExAgent.RateLimiterSharedTest do
                @repo.query!(sql, [], log: false).rows == [[true]]
              end)
 
-      send(worker, :insert)
+      send(worker, :commit)
       assert :ok = Task.await(first)
       assert {:deny, _} = Task.await(second)
+      assert [[_, nil, nil, false]] = receipt(first_request)
+
+      assert_received {:quota_statement, ^worker, lock}
+      assert lock =~ "pg_advisory_xact_lock"
+      assert_received {:quota_statement, ^worker, admission}
+      assert admission =~ "INSERT INTO exagent_quota_attempts"
+      refute_received {:quota_statement, ^worker, _}
     end
 
     test "a refused fallback attempt cannot reuse the first provider permit", %{a: a} do
@@ -1160,6 +1176,18 @@ defmodule ExAgent.RateLimiterSharedTest do
       assert is_integer(wait) and wait > 0
       assert :ok = Postgres.settle(a, first.key, first.id, :unused, @budget)
       assert :ok = Postgres.acquire(b, request(first.limits), @budget)
+    end
+
+    test "shared admission preserves token and count ceilings larger than bigint", %{a: a, b: b} do
+      limit = 2 ** 128
+      limits = %{tpm: limit, rpm: limit, concurrency: limit}
+      first = request(limits, limit - 1)
+
+      assert :ok = Postgres.acquire(a, first, @budget)
+      assert {:deny, wait} = Postgres.acquire(b, request(limits, 2), @budget)
+      assert is_integer(wait) and wait > 0
+      assert {:deny, :infinity} = Postgres.acquire(b, request(limits, limit + 1), @budget)
+      assert :ok = Postgres.acquire(b, request(limits, 1), @budget)
     end
 
     test "bounded cleanup preserves live attempts and late settlement cannot recreate a receipt",

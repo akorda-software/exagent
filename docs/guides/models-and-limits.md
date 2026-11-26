@@ -1241,6 +1241,25 @@ All 5,000 dispatched attempts remained charged after owner death. In a
 separate expiry case, both revisions released all 256 unused permits by
 100 ms after their deadline while the owners were still alive.
 
+The wave 22 PostgreSQL baseline used 200 runs with a 10 ms scripted model,
+32 connections and PostgreSQL 17.4 on loopback. Each figure is the median
+across three passes.
+
+| Quota workload | Acquire p50 / p95 | Settle p50 / p95 |
+|---|---:|---:|
+| Two pools, one bucket | 215.6 / 377.0 ms | 229.9 / 357.9 ms |
+| Four pools, one bucket | 209.2 / 369.4 ms | 220.7 / 353.7 ms |
+| Four pools, separate accounts | 49.0 / 77.1 ms | 41.3 / 64.9 ms |
+
+One hot bucket had up to 31 waiting locks. In a separate release probe,
+the background acknowledgement took 6.3 / 12.4 ms at p50 / p95.
+A simulated lost settlement acknowledgement was confirmed on retry in 27.6 ms.
+
+A three-pass rerun of the four-pool hot bucket measured acquire p95 at
+360.1 ms before combining occupancy and insert, and 301.1 ms afterwards.
+The 400 lock statements accumulated 14.79 / 12.58 s of SQL time.
+Both builds peaked at 31 waiting locks.
+
 ## Bound requests and tool calls
 
 ```elixir

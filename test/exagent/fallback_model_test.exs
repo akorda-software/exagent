@@ -1404,8 +1404,10 @@ defmodule ExAgent.FallbackModelTest do
         start_supervised!({ExAgent.Test.MCPHTTPServer, owner: self(), handler: &history_reply/1})
 
       opts = [base_url: ExAgent.Test.MCPHTTPServer.url(server), http_options: []]
-      primary = adapter("model-a", nil, opts)
-      backup = adapter("model-b", nil, opts)
+      primary_id = "resume-history-primary"
+      backup_id = "resume-history-backup"
+      primary = adapter(primary_id, nil, opts)
+      backup = adapter(backup_id, nil, opts)
       params = %ModelRequestParameters{}
       initial = [Message.new_request([%Message.Part.User{content: "go"}])]
       assert {:ok, response, _} = Model.request(backup, initial, nil, params)
@@ -1427,9 +1429,12 @@ defmodule ExAgent.FallbackModelTest do
 
       assert final_model.models == [primary, backup]
       requests = ExAgent.Test.MCPHTTPServer.journal(server)
-      assert Enum.map(requests, & &1.json["model"]) == ["model-b", "model-b"]
+      assert Enum.map(requests, & &1.json["model"]) == [backup_id, backup_id]
       assert List.last(requests).json["stream"] == true == unquote(stream?)
-      refute_receive {[:exagent, :model, :retry], ^ref, _, _}, 0
+
+      for model_id <- [primary_id, backup_id] do
+        refute_received {[:exagent, :model, :retry], ^ref, _, %{model: ^model_id}}
+      end
 
       rejected = fallback([primary, primary])
 

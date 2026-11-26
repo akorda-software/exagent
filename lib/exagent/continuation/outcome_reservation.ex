@@ -17,7 +17,7 @@ defmodule ExAgent.Continuation.OutcomeReservation do
   # Reserve a concrete worst-case minimal outcome command before every owned IO.
   # Each pending tool gets its real IDs and marker. ToolReturn's existing history
   # codec omits contributed Usage: the ledger, not that encoded part, owns it.
-  # A 4096-control-byte placeholder dominates actual Usage EFT <=4096 and its JSON
+  # A 4096-control-byte placeholder dominates actual Usage ETF <=4096 and its JSON
   # expansion in each ledger contribution, aggregate and model-response slot.
   defp reserve_outcome(projected, effect_id, {namespace, :agent, id} = key, limit, now) do
     usage =

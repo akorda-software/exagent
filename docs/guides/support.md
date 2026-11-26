@@ -146,6 +146,7 @@ sockets after timeout/shutdown. For bounded transport ownership, use the
 [disposable VM](recipes/otlp-isolated-transport.md) or
 [Collector](recipes/otlp-collector-transport.md) recipe.
 A finite processor restart budget limits recreation but does not repair cleanup.
+Size the queue for sampled physical attempts, including Fallback retries.
 See [Observability](observability.md) for authentication, privacy and lifecycle.
 
 ## Dependency diagnostics

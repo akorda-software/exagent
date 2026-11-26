@@ -19,6 +19,7 @@ defmodule ExAgent.Continuation.Record do
 
   @max_bytes 8 * 1024 * 1024
   @max_timestamp 9_223_372_036_854_775_807
+  @max_text_bytes 512
   @fields ~w(record_version record_id key revision snapshot execution receipts created_at updated_at)
   @execution_fields ~w(execution_version continuation_id run_id request_id definition policy model_ref state owner_id attempt_id fence lease_until deadline_at expires_at progress effects)
   @states ~w(ready claimed pending uncertain completed failed denied expired cancelled)
@@ -669,8 +670,8 @@ defmodule ExAgent.Continuation.Record do
       # byte to six (e.g. U+0001). Bound new operation/actor IDs at that maximum;
       # retained execution IDs are charged at their actual encoded size. Cleanup
       # never claims a new owner, so its receipt's attempt_id is always null.
-      id = String.duplicate(<<1>>, 512)
-
+      # The empty key and actor value encode their quotes without allocating the
+      # escaped contents, which contribute 6 * @max_text_bytes each below.
       runtime? = runtime_resolution_pending?(e)
 
       receipt = %{
@@ -681,7 +682,7 @@ defmodule ExAgent.Continuation.Record do
             do: "delegation_outcome",
             else: if(runtime?, do: "finalize_call", else: "reconcile")
           ),
-        "actor_id" => id,
+        "actor_id" => "",
         "attempt_id" => nil,
         "continuation_id" => e["continuation_id"],
         "run_id" => e["run_id"],
@@ -722,13 +723,14 @@ defmodule ExAgent.Continuation.Record do
         end
 
       per_step =
-        byte_size(Jason.encode!(%{id => receipt})) + 128 + outcome_growth +
+        byte_size(Jason.encode!(%{"" => receipt})) + 2 * 6 * @max_text_bytes +
+          128 + outcome_growth +
           byte_size(Integer.to_string(e["fence"] + steps)) +
           byte_size(Integer.to_string(@max_timestamp))
 
       # A decision also grows its approval by a worst-case escaped actor ID,
       # action and UTC timestamp. Reserve that independently of its receipt.
-      decision_growth = Approval.pending_count(e["progress"]) * (6 * 512 + 128)
+      decision_growth = Approval.pending_count(e["progress"]) * (6 * @max_text_bytes + 128)
       steps * per_step + decision_growth
     end
   end
@@ -1103,7 +1105,10 @@ defmodule ExAgent.Continuation.Record do
 
   def reference?(_), do: false
   def exact?(map, keys), do: is_map(map) and Enum.sort(Map.keys(map)) == Enum.sort(keys)
-  def text?(value), do: is_binary(value) and byte_size(value) in 1..512 and String.valid?(value)
+
+  def text?(value),
+    do: is_binary(value) and byte_size(value) in 1..@max_text_bytes and String.valid?(value)
+
   def counter?(value), do: is_integer(value) and value >= 0
   def positive?(value), do: is_integer(value) and value > 0
   def timestamp?(value), do: is_integer(value) and value >= 0 and value <= @max_timestamp

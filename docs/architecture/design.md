@@ -694,7 +694,10 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   cuota y la demora programada.
 - `ExAgent.RateLimiter.Postgres`: serializa por ámbito y clave en el Repo del
   host. La admisión comprueba en una transacción RPM, TPM, concurrencia y
-  cooldown con reloj SQL. Informa el rechazo al momento. Un permiso huérfano
+  cooldown con reloj SQL. El lock adquiere la exclusión en una sentencia.
+  La siguiente usa un snapshot READ COMMITTED nuevo y combina ocupación,
+  decisión e inserción. El permiso solo se confirma tras el commit.
+  Informa el rechazo al momento. Un permiso huérfano
   suelta concurrencia al vencer y conserva su cargo hasta un minuto más.
   El host usa la misma política en todas las réplicas y programa el barrido.
 
@@ -1347,6 +1350,8 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
 - *BoundedProcessor.* Processor del SDK, propiedad de la aplicación. Opciones `name exporter max_queue_size(≤65536)
   max_export_batch_size scheduled_delay_ms exporting_timeout_ms shutdown_timeout_ms(≤4000)
   max_exporter_restarts(:infinity) resource`.
+  - El host dimensiona los slots según los spans terminados durante una
+    ráfaga y los ya retenidos. Cada intento físico de Fallback suma un span cliente.
   - `stats/1` da contadores numéricos; `force_flush/1` no es ACK; `shutdown/2` descarta lo pendiente.
 - *ReqLLM bridge.* `Observability.ReqLLM.attach(content:, langfuse:, metrics: [models: […≤32]])`.
   - Si ya hay otro bridge activo, devuelve `{:error, :conflicting_req_llm_bridge}`. En la petición, el error es
@@ -1491,7 +1496,10 @@ códecs y autorización; el registro solo contiene datos y evidencia.
 - `Continuation.Record` (interno, `@moduledoc false`): envelope, validación, límites, JSON canónico v1 y digest.
 - `Continuation.Transition` (interno): reductor cerrado con recibos e idempotencia por `operation_id`.
 - `Continuation.Writer` (interno): writer efímero por run, enlazado a la raíz. Serializa las transiciones y exige el recibo nuevo del intent antes del efecto.
-- `Continuation.OutcomeReservation` (interno): proyecta el intent y su resultado con el reductor y comprueba el espacio para los efectos pendientes.
+- `Continuation.OutcomeReservation` (interno): proyecta el intent y su
+  resultado con el reductor y comprueba el espacio para los efectos
+  pendientes. El Writer recoge el heap temporal de la proyección y la
+  validación del intent antes de devolver el permiso de despacho.
 - `Continuation.Checkpoint` (interno): conserva el comando CAS exacto pendiente de reintento del Writer y forma el token v1 que también usa Server.
 - `Continuation.Frame` (interno): captura, validación y restauración del cursor (agente Frame3, Composition Frame10, Flow Frame11 y abort frame 2).
 - `Continuation.HandoffCatalog` y `HandoffJournal` ligan la definición,
@@ -2463,9 +2471,14 @@ permisos y continuación.
   más próxima. La clave liga el endpoint, la revisión y la sesión del
   cliente al contexto de credencial. El worker HTTP identifica al
   principal y las cabeceras validadas mediante un HMAC local al cliente.
+
   Una sola lectura en frío sirve a los llamantes que acreditan la misma
   identidad. El dueño publica solo el catálogo completo con TTL válido.
   Un cambio de credencial, sesión o catálogo descarta la vista y su espera.
+
+  El cambio de credencial, sesión o catálogo descarta el conjunto.
+  La afinidad por credencial estable en el host conserva la localidad.
+
   Los rechazos correlacionados `-32602`, `-32601` y `-32020` de la tool
   también lo invalidan. Las declaraciones solo resuelven rutas o crean
   tools. El servidor conserva la autorización de cada llamada. La
@@ -2770,6 +2783,23 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** ETS comprueba el rechazo antes del primer intent.
   PostgreSQL 17.4 privado y Oban verifican lease, reanudación, espera
   y reparación repetida con Doctor, índices y datos parciales.
+
+### 2026-11-26 — Admisión de cuota y heap temporal de C7 (ola 22)
+
+- **Problema.** Los buckets calientes encadenan consultas bajo el lock.
+  Los escritores C7 retienen el heap de la proyección mientras esperan al modelo.
+- **Decisión.** Agrupar la ocupación y la inserción después de obtener el
+  lock. Contar el ancho de los IDs de limpieza y compactar el Writer al
+  concluir la reserva y la escritura del intent.
+- **Alternativas.** Meter el lock en la misma sentencia fijaría el snapshot
+  antes de esperar al dueño previo. Compactar justo tras la proyección
+  dejó 201 MB en 1.000 escritores por las asignaciones del intent real.
+- **Impacto y migración.** La concesión exige un commit en READ COMMITTED.
+  La migración de cuota 1 y los codecs C7 vigentes aplican. El reductor
+  sigue certificando byte a byte los límites de token y registro.
+- **Evidencia.** PostgreSQL 17.4 privado, 200 runs por escenario y censo de
+  1.000 escritores. [Cuota](../guides/models-and-limits.md#offline-limiter-measurements)
+  · [Memoria C7](../guides/observability.md#optional-segmented-store)
 
 ### 2026-11-26 — Cancelación recuperable de un turno en cola (ola 21)
 
