@@ -2,7 +2,6 @@ defmodule ExAgent.Fixture.StreamEvents do
   @moduledoc false
 
   alias ExAgent.{Model, Retention}
-  alias ExAgent.Continuation.Record
   alias ExAgent.Message.{Response, Usage}
   alias ExAgent.Tool.JSON
   require Model
@@ -10,6 +9,8 @@ defmodule ExAgent.Fixture.StreamEvents do
   @max_events 4096
   @max_bytes 1_048_576
   @text_types [:text_delta, :commentary_delta, :thinking_delta]
+  @usage_keys ~w(input_tokens output_tokens accounting details)
+  @usage_optional ~w(payload_omitted units)
 
   def new, do: %{count: 0, bytes: 2, rows: []}
   def finish(state), do: Enum.reverse(state.rows)
@@ -145,8 +146,8 @@ defmodule ExAgent.Fixture.StreamEvents do
   end
 
   defp decode(["usage", %{"accounting" => accounting} = map]) when is_map(accounting) do
-    if Record.exact?(map, ~w(input_tokens output_tokens accounting details)) or
-         Record.exact?(map, ~w(input_tokens output_tokens accounting details payload_omitted)) do
+    if Enum.all?(@usage_keys, &Map.has_key?(map, &1)) and
+         Enum.all?(Map.keys(map), &(&1 in (@usage_keys ++ @usage_optional))) do
       {:ok, {:usage, Usage.from_map!(map)}}
     else
       {:error, :invalid_fixture}

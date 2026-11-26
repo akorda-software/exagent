@@ -315,6 +315,7 @@ defmodule ExAgent.Retention do
         | input_tokens: nil,
           output_tokens: nil,
           details: %{},
+          units: Map.new(qualified.units, fn {name, _} -> {name, Usage.unavailable_unit()} end),
           accounting: accounting,
           payload_omitted: marker(:usage, size, @usage_bytes)
       }
@@ -360,6 +361,12 @@ defmodule ExAgent.Retention do
           else: bounded
 
       bounded = retain_if_fits(bounded, put_in(bounded.accounting["cost"], cost))
+
+      bounded =
+        Enum.reduce(qualified.units, bounded, fn {name, unit}, acc ->
+          retain_if_fits(acc, put_in(acc.units[name], unit))
+        end)
+
       {bounded, error(:usage, size, @usage_bytes)}
     end
   end

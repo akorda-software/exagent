@@ -610,6 +610,17 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
   def file_references(:google, :gemini_v1, modalities),
     do: if(:pdf in modalities, do: [{"google", "application/pdf"}], else: [])
 
+  def file_references(:anthropic, :anthropic_messages_v1, modalities) do
+    for {modality, media_types} <- [
+          {:pdf, ["application/pdf"]},
+          {:text, ["text/plain"]},
+          {:image, ~w(image/gif image/jpeg image/png image/webp)}
+        ],
+        modality in modalities,
+        media_type <- media_types,
+        do: {"anthropic", media_type}
+  end
+
   def file_references(_, _, _), do: []
 
   defp file_reference_content!(part, target) do

@@ -1482,6 +1482,10 @@ defmodule ExAgent.ExecutionScope do
 
   defp priced_usage(%{restored_usage: usage}, _token), do: usage
 
+  # External effects bring their own qualified usage. The chat model's
+  # estimator and the reserved-request quotes do not price this operation.
+  defp priced_usage(%{kind: :external, usage: usage}, _token), do: Usage.qualify(usage)
+
   defp priced_usage(%{priced_usages: usages}, token), do: Map.fetch!(usages, token)
 
   defp priced_usage(operation, token) do

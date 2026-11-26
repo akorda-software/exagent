@@ -1,0 +1,462 @@
+defmodule ExAgent.MediaTest do
+  use ExUnit.Case, async: true
+
+  alias ExAgent.{Continuation, Media, RateLimiter, Run, Store, Tool}
+  alias ExAgent.Coordination.{Composition, Flow}
+  alias ExAgent.Media.{Error, Images, OCR, Speech, Transcription}
+  alias ExAgent.Message.Part.ToolCall
+  alias ExAgent.Models.Test
+  alias ExAgent.Test.MCPHTTPServer
+  alias ExAgent.Tool.ResultStore
+
+  @transcription "openai:whisper-1"
+  @speech "openai:tts-1"
+  @image "openai:gpt-image-1"
+  @ocr %{provider: :google_vertex, id: "mistral-ocr-2505"}
+  @wave <<82, 73, 70, 70, 0, 255>>
+  @png <<137, 80, 78, 71, 13, 10, 26, 10, 255>>
+
+  test "stock transcription, speech, image generation and OCR retain their own evidence" do
+    {server, url} = serve()
+    opts = openai(url)
+
+    assert {:ok,
+            %Transcription{text: "hello", duration_in_seconds: 1.234, segments: [segment]} =
+              transcript} =
+             Media.transcribe(@transcription, {:binary, @wave, "Audio/WAV"}, opts)
+
+    assert segment == %{text: "hello", start_second: 0.0, end_second: 1.234}
+    assert unit(transcript, "audio_input_milliseconds", 1234, "normalized")
+    assert transcript.usage.input_tokens == nil
+    assert transcript.usage.output_tokens == nil
+
+    text = "é🌍"
+
+    assert {:ok,
+            %Speech{audio: @wave, media_type: "audio/wav", duration_in_seconds: nil} = speech} =
+             Media.speak(@speech, text, openai(url, output_format: :wav))
+
+    assert unit(speech, "input_characters", 2, "measured")
+    assert unit(speech, "audio_output_milliseconds", nil, "unknown")
+
+    assert {:ok, %Images{images: [%Media.Image{data: @png, media_type: "image/png"}]} = image} =
+             Media.generate_image(@image, "A tree", opts)
+
+    assert unit(image, "output_images", 1, "measured")
+    assert image.usage.input_tokens == nil
+
+    assert {:ok, %OCR{markdown: "A page", pages: [%{index: 0, markdown: "A page"}]} = ocr} =
+             Media.ocr(
+               @ocr,
+               {:base64, Base.encode64("%PDF-1.7 fixture"), "application/pdf"},
+               vertex(url)
+             )
+
+    assert unit(ocr, "output_pages", 1, "measured")
+    assert ocr.usage.input_tokens == nil
+
+    assert [a, b, c, d] = MCPHTTPServer.journal(server)
+    assert a.path == "/v1/audio/transcriptions"
+    assert a.headers["content-type"] =~ "multipart/form-data"
+    assert :binary.match(a.body, @wave) != :nomatch
+    assert a.body =~ "audio/wav"
+
+    assert {b.path, b.json["input"], b.json["response_format"]} ==
+             {"/v1/audio/speech", text, "wav"}
+
+    assert {c.path, c.json["prompt"]} == {"/v1/images/generations", "A tree"}
+    assert d.path == "/vertex:rawPredict"
+
+    assert d.json["document"]["document_url"] ==
+             "data:application/pdf;base64," <> Base.encode64("%PDF-1.7 fixture")
+
+    assert d.json["include_image_base64"] == false
+  end
+
+  test "input limits and an unquoted TPM bucket reject before dispatch" do
+    {server, url} = serve()
+    opts = openai(url)
+    name = {:via, Registry, {ExAgent.Test.ReqTransport.Registry, make_ref()}}
+    quota = start_supervised!({RateLimiter, name: name, limits: %{"openai" => [tpm: 5]}})
+
+    assert {:error, %Error{reason: :input_limit}} =
+             Media.transcribe(
+               @transcription,
+               {:base64, Base.encode64(@wave), "audio/wav"},
+               [max_input_bytes: byte_size(@wave) - 1] ++ opts
+             )
+
+    assert {:error, %Error{reason: :invalid_input}} =
+             Media.transcribe(@transcription, "a-local-path.wav", opts)
+
+    assert_raise ArgumentError, ~r/:max_retries/, fn ->
+      Media.speak(@speech, "frozen", openai(url, max_retries: 1))
+    end
+
+    assert {:error, %Error{reason: :token_estimate_required}} =
+             Media.speak(@speech, "hello", [rate_limiter: quota] ++ opts)
+
+    assert MCPHTTPServer.journal(server) == []
+    admitted = [timeout: 500, rate_limiter: quota, estimated_tokens: 5] ++ opts
+    assert {:ok, %Speech{}} = Media.speak(@speech, "hello", admitted)
+
+    assert {:error, %Error{reason: {:rate_limited, "openai", _}}} =
+             Media.speak(@speech, "hello", admitted)
+
+    assert [%{path: "/v1/audio/speech"}] = MCPHTTPServer.journal(server)
+  end
+
+  test "postdecode overflow preserves usage and a provider timeout or ambiguous rejection is not retried" do
+    {server, url} = serve()
+    opts = openai(url)
+
+    assert {:error, %Error{reason: :output_limit} = limited} =
+             Media.speak(@speech, "hello", [max_output_bytes: 64] ++ opts)
+
+    assert unit(limited, "input_characters", 5, "measured")
+
+    MCPHTTPServer.handler(server, fn _ ->
+      json(503, %{"error" => %{"message" => "raw payload"}})
+    end)
+
+    assert {:error, %Error{reason: :result_unconfirmed, status: 503} = failed} =
+             Media.speak(@speech, "hello", opts)
+
+    assert unit(failed, "input_characters", nil, "unknown")
+    refute inspect(failed) =~ "raw payload"
+
+    MCPHTTPServer.handler(server, fn _ -> :hold end)
+
+    assert {:error, %Error{reason: :result_unconfirmed}} =
+             Media.speak(@speech, "hello", [timeout: 1000] ++ opts)
+
+    assert length(MCPHTTPServer.journal(server)) == 3
+  end
+
+  test "audio preprocessing is explicit, capability-aware and preserves the user part order" do
+    {server, url} = serve()
+    a = %{"type" => "text", "text" => "before"}
+    b = %{"type" => "file", "data" => Base.encode64(@wave), "media_type" => "audio/wav"}
+    c = %{"type" => "text", "text" => "after"}
+
+    audio_model =
+      ExAgent.Models.ReqLLM.new(
+        model: %{
+          provider: :google,
+          id: "gemini-audio-fixture",
+          modalities: %{input: [:text, :audio]}
+        },
+        api_key: "offline-only",
+        base_url: url
+      )
+
+    assert {:ok, [^a, ^b, ^c], %{units: %{}}} =
+             Media.preprocess_audio(audio_model, [a, b, c], @transcription, openai(url))
+
+    assert {:error, %Error{reason: :input_limit}} =
+             Media.preprocess_audio(
+               %Test{},
+               [b, b],
+               @transcription,
+               [max_clips: 1] ++ openai(url)
+             )
+
+    larger = %{b | "data" => Base.encode64(@wave <> "a")}
+
+    assert {:error, %Error{reason: :input_limit}} =
+             Media.preprocess_audio(
+               %Test{},
+               [b, larger],
+               @transcription,
+               [max_input_bytes: byte_size(@wave)] ++ openai(url)
+             )
+
+    assert MCPHTTPServer.journal(server) == []
+
+    assert {:ok, [^a, %{"type" => "text", "text" => "Audio transcript:\nhello"}, ^c], usage} =
+             Media.preprocess_audio(%Test{}, [a, b, c], @transcription, openai(url))
+
+    assert usage.units["audio_input_milliseconds"]["value"] == 1234
+    assert [%{path: "/v1/audio/transcriptions"}] = MCPHTTPServer.journal(server)
+  end
+
+  test "tools store only scoped references in history and preserve accounting on store failure" do
+    {server, url} = serve()
+    store = {ResultStore.ETS, start_supervised!({ResultStore.ETS, []})}
+    tool = speaker(store, url)
+    agent = ExAgent.new(model: %Test{script: [speech_call(), "done"]}, tools: [tool])
+
+    assert {:ok, result} = ExAgent.run(agent, "send")
+    assert unit(result, "input_characters", 3, "measured")
+
+    assert [%{"ref" => ref, "bytes" => size} = reference] = tool_returns(result)
+    assert map_size(reference) == 2 and size > byte_size(@wave)
+
+    assert {:ok, %{"operation" => "speak", "result" => %{"audio" => encoded}}} =
+             Media.fetch(store, result.run_id, ref)
+
+    assert Base.decode64!(encoded) == @wave
+    assert {:error, :expired} = Media.fetch(store, Run.new_id("other"), ref)
+
+    tiny = {ResultStore.ETS, start_supervised!({ResultStore.ETS, max_bytes: 4}, id: :tiny)}
+    assert {:ok, failed} = ExAgent.run(%{agent | tools: [speaker(tiny, url)]}, "send")
+    assert unit(failed, "input_characters", 3, "measured")
+    assert [text] = tool_returns(failed)
+    assert text =~ "could not be retained"
+    assert length(MCPHTTPServer.journal(server)) == 2
+  end
+
+  test "input tools use the authorized resolver and shared RPM covers scope-independent calls" do
+    {server, url} = serve()
+    store = {ResultStore.ETS, start_supervised!({ResultStore.ETS, []})}
+    name = {:via, Registry, {ExAgent.Test.ReqTransport.Registry, make_ref()}}
+    quota = start_supervised!({RateLimiter, name: name, limits: %{"openai" => [rpm: 1]}})
+    owner = self()
+
+    tools =
+      Media.tools(
+        result_store: store,
+        transcribe: [model: @transcription, rate_limiter: quota] ++ openai(url),
+        resolve_input: fn ctx, ref ->
+          send(owner, {:resolved, ctx.run_id, ref})
+
+          if ref == "authorized",
+            do: {:ok, {:binary, @wave, "audio/wav"}},
+            else: {:error, :missing}
+        end
+      )
+
+    plan = fn ref ->
+      %Test{script: [call("media_transcribe", %{"input_ref" => ref}), "done"]}
+    end
+
+    agent = ExAgent.new(model: plan.("missing"), tools: tools)
+    assert {:ok, result} = ExAgent.run(agent, "transcribe")
+    assert_received {:resolved, _, "missing"}
+    assert [message] = tool_returns(result)
+    assert message =~ "unavailable"
+    assert MCPHTTPServer.journal(server) == []
+
+    assert {:ok, %{run_id: run_id} = result} =
+             ExAgent.run(%{agent | model: plan.("authorized")}, "transcribe")
+
+    assert_received {:resolved, ^run_id, "authorized"}
+    assert unit(result, "audio_input_milliseconds", 1234, "normalized")
+    assert [%{"ref" => ref}] = tool_returns(result)
+    assert {:ok, %{"result" => %{"text" => "hello"}}} = Media.fetch(store, run_id, ref)
+
+    assert {:error, %Error{reason: {:rate_limited, "openai", _}}} =
+             Media.speak(@speech, "hello", [rate_limiter: quota, timeout: 500] ++ openai(url))
+
+    assert length(MCPHTTPServer.journal(server)) == 1
+  end
+
+  test "a streamed tool delivers a reference and contributes the same run usage" do
+    {_server, url} = serve()
+    store = {ResultStore.ETS, start_supervised!({ResultStore.ETS, []})}
+
+    agent =
+      ExAgent.new(model: %Test{script: [speech_call(), "done"]}, tools: [speaker(store, url)])
+
+    stream = ExAgent.run_stream(agent, "send") |> Enum.to_list()
+
+    assert {:result, result} = List.last(stream)
+    assert unit(result, "input_characters", 3, "measured")
+    assert [%{"ref" => ref}] = tool_returns(result)
+    assert {:ok, %{"operation" => "speak"}} = Media.fetch(store, result.run_id, ref)
+  end
+
+  for backend <- [:ets, :postgres, :segments] do
+    @backend backend
+    if backend != :ets, do: @tag(:postgres)
+
+    test "C7 #{@backend}: media units and reference survive another tool's approval without replay" do
+      {server, url} = serve()
+      results = {ResultStore.ETS, start_supervised!({ResultStore.ETS, []})}
+      config = continuation(@backend)
+      review = Tool.new(name: "review", requires_approval: true, call: fn _, _ -> "reviewed" end)
+
+      agent =
+        ExAgent.new(
+          model: %Test{script: [speech_call(), call("review", %{}), "done"]},
+          tools: [speaker(results, url), review]
+        )
+
+      options = [continuation: config]
+      assert {:ok, %{status: :paused} = paused} = ExAgent.run(agent, "send", options)
+      assert [%{"ref" => ref}] = tool_returns(paused)
+      assert unit(paused, "input_characters", 3, "measured")
+      assert {:ok, %{"operation" => "speak"}} = Media.fetch(results, paused.run_id, ref)
+      assert {:ok, saved} = Store.load_record(config.store, :agent, config.id)
+      assert saved["snapshot"]["usage"]["units"] == paused.usage.units
+      assert {:ok, [pending]} = Continuation.pending(config.store, config.id)
+
+      assert {:ok, %{continuation: ready}} =
+               Continuation.decide(config.store, pending, :approve,
+                 actor: :host,
+                 authorize: fn :host, :approve, _ -> {:ok, "human"} end
+               )
+
+      assert {:ok, %{output: "done"} = result} = ExAgent.resume(agent, ready, options)
+      assert result.run_id == paused.run_id
+      assert unit(result, "input_characters", 3, "measured")
+      assert length(MCPHTTPServer.journal(server)) == 1
+    end
+  end
+
+  test "C7 keeps an ambiguous media request as an unresolved effect" do
+    {server, url} = serve()
+    :ok = MCPHTTPServer.handler(server, fn _ -> :disconnect end)
+    results = {ResultStore.ETS, start_supervised!({ResultStore.ETS, []})}
+    config = continuation(:ets)
+
+    agent =
+      ExAgent.new(model: %Test{script: [speech_call(), "done"]}, tools: [speaker(results, url)])
+
+    assert {:error,
+            %ExAgent.RunError{
+              reason: {:tool_execution_failed, "media_speak", :result_unconfirmed}
+            }} =
+             ExAgent.run(agent, "send", continuation: config)
+
+    assert {:ok, %{status: :uncertain, effects: effects}} =
+             Continuation.get(config.store, config.id)
+
+    assert [%{kind: :tool, status: :unknown, state: :uncertain}] =
+             Enum.filter(effects, &(&1.kind == :tool))
+
+    assert length(MCPHTTPServer.journal(server)) == 1
+  end
+
+  for workflow <- [Composition, Flow] do
+    @workflow workflow
+
+    test "#{inspect(@workflow)} certifies media usage in the leaf and the root" do
+      {server, url} = serve()
+      results = {ResultStore.ETS, start_supervised!({ResultStore.ETS, []})}
+      config = continuation(:ets)
+
+      agent =
+        ExAgent.new(model: %Test{script: [speech_call(), "done"]}, tools: [speaker(results, url)])
+
+      step =
+        config
+        |> Map.take([:definition, :policy, :model_ref, :model_codec])
+        |> Map.merge(%{id: "step", agent: agent, output_ref: %{"id" => "text", "version" => "1"}})
+
+      definition = [id: "media", version: "1", steps: [step]]
+      definition = if @workflow == Flow, do: [kind: :parallel] ++ definition, else: definition
+      workflow = @workflow.new(definition)
+      root = Map.take(config, [:store, :id, :durability, :expires_at, :lease_ms, :policy])
+      assert {:ok, result} = @workflow.run(workflow, "send", continuation: root)
+      assert unit(result, "input_characters", 3, "measured")
+      assert {:ok, restored} = @workflow.resume(workflow, result.continuation, continuation: root)
+      assert restored.usage == result.usage
+      assert length(MCPHTTPServer.journal(server)) == 1
+    end
+  end
+
+  defp continuation(backend) do
+    {store, durability} = continuation_store(backend)
+
+    %{
+      store: store,
+      id: "media",
+      durability: durability,
+      expires_at: nil,
+      lease_ms: 60_000,
+      definition: %{"id" => "media", "version" => "1"},
+      policy: %{"id" => "review", "version" => "1"},
+      model_ref: %{"id" => "test", "version" => "1"},
+      model_codec: %{
+        dump: fn model -> {:ok, %{"index" => model.index}} end,
+        load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
+      }
+    }
+  end
+
+  defp continuation_store(:ets) do
+    name = __MODULE__.Snapshots
+    start_supervised!({Store.ETS, name: name})
+    {Store.scoped({Store.ETS, name}, "media"), :ephemeral}
+  end
+
+  defp continuation_store(:postgres),
+    do: {Store.scoped({Store.Postgres, ExAgent.TestRepo}, Run.new_id("media")), :durable}
+
+  defp continuation_store(:segments) do
+    repo = ExAgent.TestRepo
+    table = Run.new_id("media") |> String.replace("-", "_")
+    :ok = Store.Postgres.migrate(repo, table)
+
+    for stmt <- Store.Postgres.migration_sql(:up, version: 3, table: table),
+        do: repo.query!(stmt, [], log: false)
+
+    on_exit(fn ->
+      for version <- [4, 2, 1],
+          stmt <- Store.Postgres.migration_sql(:down, version: version, table: table),
+          do: repo.query!(stmt, [], log: false)
+    end)
+
+    {Store.scoped({Store.Postgres, {repo, table: table, segments: true}}, "media"), :durable}
+  end
+
+  defp speaker(store, url),
+    do: hd(Media.tools(result_store: store, speak: [model: @speech] ++ openai(url)))
+
+  defp speech_call, do: call("media_speak", %{"text" => "one"})
+
+  defp call(name, args),
+    do: {:tool_calls, [%ToolCall{tool_name: name, tool_call_id: name, args: args}]}
+
+  defp tool_returns(result) do
+    for message <- result.new_messages || [],
+        %ExAgent.Message.Part.ToolReturn{content: c} <- message.parts,
+        do: c
+  end
+
+  defp openai(url, opts \\ []),
+    do: [req_llm: [api_key: "offline-only", base_url: url <> "/v1"] ++ opts]
+
+  defp vertex(url),
+    do: [
+      req_llm: [
+        provider_options: [
+          access_token: "offline-only",
+          project_id: "fixture",
+          region: "us-central1"
+        ],
+        req_http_options: [url: url <> "/vertex:rawPredict"]
+      ]
+    ]
+
+  defp serve do
+    server = start_supervised!({MCPHTTPServer, owner: self(), handler: &reply/1})
+    {server, String.replace_suffix(MCPHTTPServer.url(server), "/mcp", "")}
+  end
+
+  defp reply(%{path: "/v1/audio/transcriptions"}),
+    do:
+      json(200, %{
+        "text" => "hello",
+        "language" => "en",
+        "duration" => 1.234,
+        "segments" => [%{"text" => "hello", "start" => 0.0, "end" => 1.234}]
+      })
+
+  defp reply(%{path: "/v1/audio/speech"}), do: {200, [{"content-type", "audio/wav"}], @wave}
+
+  defp reply(%{path: "/v1/images/generations"}),
+    do: json(200, %{"created" => 1, "data" => [%{"b64_json" => Base.encode64(@png)}]})
+
+  defp reply(%{path: "/vertex:rawPredict"}),
+    do: json(200, %{"pages" => [%{"index" => 0, "markdown" => "A page"}]})
+
+  defp json(status, data),
+    do: {status, [{"content-type", "application/json"}], Jason.encode!(data)}
+
+  defp unit(%{usage: usage}, key, value, quality) do
+    availability = if is_nil(value), do: "unavailable", else: "available"
+    usage.units[key] == %{"value" => value, "quality" => quality, "availability" => availability}
+  end
+end

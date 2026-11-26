@@ -258,7 +258,9 @@ defmodule ExAgent.Event.Export do
   # Usage owns the closed accounting and omission schemas. Project the fixed
   # JSON keys first so host-built maps and decoded maps take the same path.
   defp export_usage(map) do
-    data = string_fields(map, ~w(input_tokens output_tokens details accounting payload_omitted)a)
+    data =
+      string_fields(map, ~w(input_tokens output_tokens details units accounting payload_omitted)a)
+
     details = Map.get(data, "details", %{})
 
     if Map.has_key?(data, "input_tokens") and Map.has_key?(data, "output_tokens") and

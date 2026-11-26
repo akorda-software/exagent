@@ -896,9 +896,11 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
     MIME con lista vacía por defecto. `Model.profile/1` devuelve el MIME
     en minúsculas. Fallback publica la intersección.
     ReqLLM declara PDF en Google con `:gemini_v1` y `:pdf` en la entrada
-    del catálogo. El códec usa la misma condición y llama a
-    `ReqLLM.Message.ContentPart.owned_file_id/3`. Stock emite
-    `fileData` con `fileUri` y MIME. Historial y C7 leen y escriben la
+    del catálogo. Anthropic Messages declara PDF, texto plano e imágenes
+    GIF, JPEG, PNG y WebP según las modalidades de entrada. Ambos pasan por
+    `ReqLLM.Message.ContentPart.owned_file_id/3`. Stock emite `fileData`
+    con URI y MIME para Gemini, y bloques `document` o `image` con
+    `source.file_id` para Anthropic. Historial y C7 leen y escriben la
     referencia. El host comprueba vigencia y acceso para las credenciales
     efectivas en cada uso y mantiene el archivo disponible en el proveedor.
 - `prompt_cache`:
@@ -1045,6 +1047,32 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 - Test simula usage, thinking y deltas de tools con eventos normalizados. Un
   snapshot de uso totalmente desconocido conserva el error sin parcial si el
   guion no trae otra evidencia. El transporte y la decodificación se prueban en el adaptador.
+
+### Operaciones multimedia y unidades de uso
+
+`ExAgent.Media` es API pública candidata. Ofrece cuatro llamadas buffered
+a ReqLLM stock. El host selecciona modelo y opciones. Transcripción y OCR leen bytes etiquetados
+con MIME. Voz e imagen reciben texto. El plazo incluye admisión de cuota
+y despacho. Un bucket TPM requiere una reserva explícita de tokens. Al
+liquidar se conserva la reserva de cuota sin convertirla en uso observado.
+Los límites de salida se aplican tras el decodificador stock.
+
+`Usage.units` contiene hasta cinco claves fijas. Los tiempos se guardan
+como milisegundos enteros. Cada entrada lleva valor, cobertura y
+calificación. Una unidad aplicable sin evidencia lleva valor nulo. Una
+clave ausente es neutra en la agregación. Una ausencia explícita convierte
+un subtotal conocido en parcial. Se mantienen separadas las medidas del
+host, los tokens y el coste estimado. El códec omite el mapa vacío y lee
+registros previos sin la clave. C7 conserva el uso aportado por el callback
+de la tool. Los estimadores del modelo de chat conservan su propio ámbito.
+
+`Media.tools/1` activa operaciones por nombre y usa las fronteras comunes
+de tools. El host autoriza el acceso a la entrada por referencia. Un
+resultado queda en `Tool.ResultStore` con el ID del run. El historial
+recibe un puntero y el ledger recibe el uso. Un desenlace incierto abre la
+reconciliación normal de C7. `Media.preprocess_audio/4` transforma las
+partes de audio en texto de usuario antes de que el host despache el turno.
+Con un modelo que admite audio conserva las partes.
 
 ## 7. Runtime con estado, eventos y observabilidad
 
@@ -3067,6 +3095,30 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Regresiones de rechazo, conciliación del intent, revisión de
   aprobación, codec anidado y horizonte desplazado en ETS y PostgreSQL 17.4
   privado inline y segmentado. La entrega de Jobs se prueba con Oban.
+
+### 2026-11-26 — Unidades de uso y multimedia sobre ReqLLM (ola 25, propuesta 9)
+
+- **Problema.** La gramática de uso solo cubría tokens. Stock ya expone
+  duración, artefactos y OCR, y codifica los IDs Files API de Anthropic.
+  Una duración inferida de segmentos tiene procedencia distinta de
+  los caracteres que cuenta el host.
+- **Decisión.** Mapa opcional con cinco claves y evidencia por unidad.
+  Los milisegundos enteros permiten sumar sin depender del orden.
+  Las tools escriben un sobre UTF-8 versionado en el ResultStore bajo el
+  run. La transcripción de adjuntos se invoca explícitamente. Anthropic usa
+  el constructor y los guards de referencias existentes.
+- **Alternativas.** Incluir estas medidas en `details` perdería procedencia
+  y cobertura al sumar, persistir o publicar eventos. Un mapa abierto
+  permitiría dimensiones sin unidad ni cardinalidad compartidas.
+- **Impacto y migración.** Los lectores con esquemas exhaustivos aceptan
+  `units` opcional. Los registros históricos conservan su forma y restauran
+  con mapa vacío. Los límites de tokens y coste conservan su semántica.
+  [Migración](../guides/migration.md#preserve-non-token-media-usage)
+- **Evidencia.** Audio binario y multipart, imágenes, OCR y referencias
+  Anthropic por loopback. Pruebas de uso en cassettes, restauración C7 y
+  control de cuota. La matriz G3 sigue pendiente.
+  [ReqLLM](https://req-llm.hexdocs.pm/ReqLLM.html) ·
+  [Files API](https://platform.claude.com/docs/en/build-with-claude/files)
 
 ### 2026-11-26 — Referencia de decisión para reanudaciones del Server (ola 24, punto 1)
 

@@ -89,6 +89,8 @@ defmodule ExAgent.Message do
       Build a v1 provider file reference for a prompt. For a PDF in Gemini,
       pass `:google`, the URI returned by Gemini's Files API,
       `"application/pdf"`, and the declared file size in bytes.
+      For Anthropic, pass `:anthropic` and the opaque `file_id` returned by
+      its Files API. The model profile declares which media types it accepts.
       Media types have no parameters and are stored in lowercase.
 
       The host verifies ownership, permissions and validity for the model's

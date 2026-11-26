@@ -1456,6 +1456,69 @@ defmodule ExAgent.ReqLLMProfilesTest do
     assert retry =~ "100"
   end
 
+  for mode <- [:buffered, :fragmented] do
+    @file_mode mode
+
+    test "Anthropic #{@file_mode} sends stock Files API IDs from v1 history" do
+      url = serve(:anthropic_messages_v1, @file_mode, [final("read"), final("read again")])
+      anthropic = model(:anthropic_messages_v1, url)
+
+      refs =
+        for mime <- ~w(application/pdf text/plain image/png) do
+          Part.User.file_reference(:anthropic, "file_fixture", mime, 71)
+        end
+
+      advertised = Model.profile(anthropic).file_references
+      assert Enum.all?(refs, &({"anthropic", &1["media_type"]} in advertised))
+
+      messages = [Message.new_request([%Part.User{content: refs}])]
+      assert {:ok, ^messages} = messages |> Message.to_json() |> Message.from_json()
+
+      agent = ExAgent.new(model: anthropic)
+      options = [stream_text: @file_mode != :buffered]
+      assert {:ok, first} = ExAgent.run(agent, refs, options)
+
+      assert {:ok, %{output: "read again"}} =
+               ExAgent.run(agent, "Read again", [message_history: first.messages] ++ options)
+
+      assert_receive {:wire, _, %{"messages" => [%{"content" => compact} | _]}}
+      assert_receive {:wire, _, %{"messages" => [%{"content" => replayed} | _]}}
+      assert compact == replayed
+
+      expected =
+        for type <- ~w(document document image) do
+          %{"type" => type, "source" => %{"type" => "file", "file_id" => "file_fixture"}}
+        end
+
+      assert compact == expected
+
+      for _ <- 1..2 do
+        assert_receive {:mcp_request, _, _, %{headers: %{"anthropic-beta" => features}}}
+        assert features =~ "files-api-2025-04-14"
+      end
+    end
+  end
+
+  test "Anthropic checks the reference provider, profile, MIME and catalogue before IO" do
+    url = serve(:anthropic_messages_v1, :buffered, [])
+    anthropic = model(:anthropic_messages_v1, url)
+    pdf = Part.User.file_reference(:anthropic, "file_fixture", "application/pdf", 71)
+    {:ok, resolved} = ReqLLM.model(anthropic.model)
+    text_only = put_in(resolved.modalities[:input], [:text])
+
+    for {adapter, ref, reason} <- [
+          {anthropic, %{pdf | "provider" => "google"}, :file_reference_provider_mismatch},
+          {anthropic, %{pdf | "media_type" => "video/mp4"}, {:unsupported, :file_reference}},
+          {%{anthropic | model: text_only}, pdf, {:unsupported, :file_reference}},
+          {%{anthropic | profile: :text_v1}, pdf, {:unsupported, :file_reference}}
+        ] do
+      assert {:error, %{reason: {:model_request_failed, %RequestError{reason: ^reason}}}} =
+               ExAgent.run(ExAgent.new(model: adapter), [ref])
+    end
+
+    refute_received {:wire, _, _}
+  end
+
   test "a data URL image is sent inline: Anthropic base64 source, Responses data URL" do
     png = <<137, 80, 78, 71, 13, 10, 26, 10>>
     data_url = "data:image/png;base64," <> Base.encode64(png)

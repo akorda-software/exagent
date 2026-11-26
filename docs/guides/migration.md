@@ -2239,6 +2239,28 @@ grant changes on a fresh turn after upgrading all C7 readers. New
 grant-bearing records use the same Frame 3 and PostgreSQL schema.
 [Audio handoff setup](coordination.md#share-audio-with-a-destination)
 
+### Preserve non-token media usage
+
+Readers of usage JSON can accept the optional `units` object. Each
+measurement has `value`, `availability` and `quality`. Audio duration
+uses integer milliseconds. Store implementations and cassette readers
+should round-trip the object through the existing usage codec. Older
+records restore with an empty map. The existing accounting version,
+Store migrations and cassette version cover both forms.
+
+Each media result carries usage, including partial evidence when available.
+Apply token and cost limits to their respective accounting fields. When a
+tool supplies an estimated cost, ledger totals retain it with its original
+coverage. Pin the media tool configuration and the result store to the
+application's continuation definition. After the store's TTL expires
+`Media.fetch/3` reports an expired reference even when its history remains.
+
+For Anthropic Messages use the same v1 file constructor with `:anthropic`
+and the Files API ID. The selected profile and catalogue must accept the
+MIME. Keep the file available to the credentials for the original run
+and its resumes.
+[Media and file references](models-and-limits.md#run-bounded-media-operations)
+
 ### Use Gemini provider file references
 
 For a hosted PDF use `Message.Part.User.file_reference/4` with `:google`,

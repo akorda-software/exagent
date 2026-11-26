@@ -330,6 +330,9 @@ defmodule ExAgent.RateLimiter do
       is_nil(bucket) ->
         {:reply, {:ok, nil}, state}
 
+      is_nil(input) and Map.has_key?(bucket.limits, :tpm) ->
+        {:reply, {:error, :token_estimate_required}, state}
+
       state.shared ->
         tokens = estimate_tokens(bucket.limits, input, output)
         {:reply, {:shared, state.shared, key, bucket.limits, tokens}, state}

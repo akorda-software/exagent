@@ -90,4 +90,30 @@ defmodule ExAgent.ToolEvidenceProducerTest do
     assert safe["code"] == "tool_hook_failed"
     assert safe["details"] == nil
   end
+
+  test "tool accounting retains the operation's qualified estimate at every ancestor" do
+    {:ok, root} = ExecutionScope.start_structural("media-root", [])
+    {:ok, leaf} = ExecutionScope.join(root, "media-leaf", %ExAgent.Models.Test{}, [])
+
+    try do
+      usage =
+        ExAgent.Message.Usage.with_cost(
+          %Message.Usage{input_tokens: nil, output_tokens: nil},
+          2.5,
+          "req_llm"
+        )
+
+      assert {:ok, observation, :ok} =
+               ExecutionScope.observe_tool(leaf, {"request", "media"}, usage)
+
+      assert observation["application"]["ancestors"] == %{
+               "media-root" => observation["usage"],
+               "media-leaf" => observation["usage"]
+             }
+
+      assert {:ok, %{cost_cents: 2.5, usage_status: :partial}} = ExecutionScope.snapshot(root)
+    after
+      ExecutionScope.stop(root)
+    end
+  end
 end

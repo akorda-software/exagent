@@ -16,20 +16,44 @@ defmodule ExAgent.Message.Usage do
   any unreported count. `ExAgent.Message.new_response/2` qualifies those
   counts as reported. Supply a complete version 1 map to describe normalized
   or partial usage. See [the usage example](models-and-limits.md#qualify-usage-in-an-adapter).
+
+  `units` optionally describes non-token measurements. It accepts only
+  `"audio_input_milliseconds"`, `"audio_output_milliseconds"`,
+  `"input_characters"`, `"output_images"` and `"output_pages"`. Each entry
+  has the string keys `"value"` (a non-negative integer or nil),
+  `"availability"` and `"quality"`. Values with coverage `"available"`
+  or `"partial"` carry a count with quality `"measured"`, `"reported"`,
+  `"normalized"` or `"mixed"`. An `"unavailable"` value is nil with
+  `"unknown"` quality. An omitted unit makes no claim and is neutral when
+  combining reports. Cost and token limits continue to use their own evidence.
   """
   @derive [Jason.Encoder]
   @enforce_keys [:input_tokens, :output_tokens]
-  defstruct [:input_tokens, :output_tokens, :accounting, :payload_omitted, details: %{}]
+  defstruct [
+    :input_tokens,
+    :output_tokens,
+    :accounting,
+    :payload_omitted,
+    details: %{},
+    units: %{}
+  ]
+
+  @type unit :: %{
+          required(String.t()) => non_neg_integer() | String.t() | nil
+        }
 
   @type t :: %__MODULE__{
           input_tokens: non_neg_integer() | nil,
           output_tokens: non_neg_integer() | nil,
           accounting: map() | nil,
-          details: map()
+          details: map(),
+          units: %{optional(String.t()) => unit()}
         }
 
   @dimensions ~w(input output cache_read cache_write reasoning)
   @availability ~w(available unavailable partial)
+  @units ~w(audio_input_milliseconds audio_output_milliseconds input_characters output_images output_pages)
+  @unit_qualities ~w(measured reported normalized mixed)
   @additive_details [
     {"total_tokens", ["total_tokens"]},
     {"cached_tokens", ["cached_tokens", "cache_read_input_tokens", "cached_input"]},
@@ -153,7 +177,8 @@ defmodule ExAgent.Message.Usage do
       output_tokens: usage.output_tokens,
       details: canonical_details(usage),
       accounting: usage.accounting,
-      payload_omitted: usage.payload_omitted
+      payload_omitted: usage.payload_omitted,
+      units: usage.units
     }
   end
 
@@ -265,6 +290,16 @@ defmodule ExAgent.Message.Usage do
     |> carry_count(previous, :input_tokens, "input")
     |> carry_count(previous, :output_tokens, "output")
     |> Map.replace!(:details, snapshot_details(previous.details, usage.details))
+    |> Map.replace!(:units, carry_units(previous.units, usage.units))
+  end
+
+  defp carry_units(previous, latest) do
+    previous
+    |> Map.new(fn {name, measurement} -> {name, partial_unit(measurement)} end)
+    |> Map.merge(latest, fn
+      _, previous, %{"availability" => "unavailable"} -> previous
+      _, _, latest -> latest
+    end)
   end
 
   defp carry_count(usage, previous, field, dimension) do
@@ -307,8 +342,21 @@ defmodule ExAgent.Message.Usage do
           if(cost["availability"] == "available", do: "partial", else: cost["availability"])
     }
 
-    %{usage | accounting: %{usage.accounting | "availability" => availability, "cost" => cost}}
+    %{
+      usage
+      | accounting: %{usage.accounting | "availability" => availability, "cost" => cost},
+        units: Map.new(usage.units, fn {name, unit} -> {name, partial_unit(unit)} end)
+    }
   end
+
+  defp partial_unit(%{"availability" => "available"} = unit),
+    do: %{unit | "availability" => "partial"}
+
+  defp partial_unit(unit), do: unit
+
+  @doc false
+  def unavailable_unit,
+    do: %{"value" => nil, "availability" => "unavailable", "quality" => "unknown"}
 
   @doc false
   def sum([]),
@@ -346,6 +394,7 @@ defmodule ExAgent.Message.Usage do
       input_tokens: add_number(left.input_tokens, right.input_tokens),
       output_tokens: add_number(left.output_tokens, right.output_tokens),
       details: add_details(left.details, right.details),
+      units: Map.merge(left.units, right.units, fn _, a, b -> add_unit(a, b) end),
       payload_omitted: left.payload_omitted || right.payload_omitted,
       accounting: %{
         "version" => 1,
@@ -370,6 +419,21 @@ defmodule ExAgent.Message.Usage do
 
   defp add_details(a, b) do
     Map.merge(additive_details(a), additive_details(b), fn _, x, y -> x + y end)
+  end
+
+  defp add_unit(a, b) do
+    quality =
+      case {a["quality"], b["quality"]} do
+        {"unknown", quality} -> quality
+        {quality, "unknown"} -> quality
+        {left, right} -> same(left, right, "mixed")
+      end
+
+    %{
+      "value" => add_number(a["value"], b["value"]),
+      "availability" => coverage(a["availability"], b["availability"]),
+      "quality" => quality
+    }
   end
 
   @doc false
@@ -404,6 +468,9 @@ defmodule ExAgent.Message.Usage do
       not is_map(usage.details) ->
         {"usage.details", "a map"}
 
+      not valid_units?(usage.units) ->
+        {"usage.units", "measurements for the documented non-token units"}
+
       is_nil(usage.accounting) ->
         nil
 
@@ -413,6 +480,23 @@ defmodule ExAgent.Message.Usage do
   end
 
   defp invalid_field(_), do: {"usage", "nil or a Message.Usage struct"}
+
+  defp valid_units?(units)
+       when is_map(units) and not is_struct(units) and map_size(units) <= length(@units),
+       do: Enum.all?(units, fn {name, unit} -> name in @units and valid_unit?(unit) end)
+
+  defp valid_units?(_), do: false
+
+  defp valid_unit?(unit)
+       when unit == %{"value" => nil, "availability" => "unavailable", "quality" => "unknown"},
+       do: true
+
+  defp valid_unit?(%{"value" => n, "availability" => availability, "quality" => quality} = unit),
+    do:
+      map_size(unit) == 3 and is_integer(n) and n >= 0 and
+        availability in ~w(available partial) and quality in @unit_qualities
+
+  defp valid_unit?(_), do: false
 
   defp valid_omission?(marker) do
     ExAgent.Retention.Marker.validate!(marker)
@@ -534,6 +618,8 @@ defmodule ExAgent.Message.Usage do
       "accounting" => usage.accounting
     }
 
+    map = if map_size(usage.units) > 0, do: Map.put(map, "units", usage.units), else: map
+
     if usage.payload_omitted,
       do: Map.put(map, "payload_omitted", usage.payload_omitted),
       else: map
@@ -545,6 +631,7 @@ defmodule ExAgent.Message.Usage do
       input_tokens: map["input_tokens"],
       output_tokens: map["output_tokens"],
       details: Map.get(map, "details", %{}),
+      units: Map.get(map, "units", %{}),
       accounting: map["accounting"],
       payload_omitted: ExAgent.Retention.Marker.validate!(map["payload_omitted"])
     }

@@ -32,6 +32,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   events uses the same 256-byte bound and `"other"` fallback as model attempts.
   [Migration](guides/migration.md#measure-model-attempts)
 
+- `Message.Usage.units` carries qualified audio milliseconds, input characters,
+  generated images and OCR output pages. C7, events and cassettes preserve
+  these measurements. Historical records restore with an empty map.
+  `ExAgent.Media` adds buffered transcription, speech, image generation and
+  text OCR over stock ReqLLM. Opt-in tools return scoped result-store references.
+  The explicit audio preprocessor prepares clips for text-only models.
+  Anthropic Messages accepts Files API IDs using v1 prompt references.
+  [Migration](guides/migration.md#preserve-non-token-media-usage)
+
 - MCP stdio answers recognizable server requests with invalid `params`
   or an invalid ID with `-32600`. The response preserves a usable ID or uses null.
   [Migration](guides/migration.md#handle-malformed-mcp-stdio-requests)

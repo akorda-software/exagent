@@ -155,7 +155,12 @@ defmodule ExAgent.Test.MCPHTTPServer do
         version: version,
         headers: headers,
         body: body,
-        json: if(body == "", do: nil, else: Jason.decode!(body))
+        json:
+          if(
+            body != "" and
+              not String.starts_with?(headers["content-type"] || "", "multipart/form-data"),
+            do: Jason.decode!(body)
+          )
       }
 
       response = GenServer.call(server, {:request, request, self()})

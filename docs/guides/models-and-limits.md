@@ -496,6 +496,99 @@ EXAGENT_LIVE_PROVIDERS=google EXAGENT_LIVE_GEMINI_AUDIO_HANDOFF=1 MIX_ENV=test \
   mix test test/exagent/scenarios/real_providers_test.exs --only gemini_audio_handoff
 ```
 
+## Run bounded media operations
+
+`ExAgent.Media` calls stock ReqLLM for transcription, speech synthesis,
+image generation and text OCR. It returns a typed result with `usage`.
+For transcription and OCR, pass `{:binary, bytes, mime}` or
+`{:base64, encoded, mime}` from an authorized source. Speech and image
+generation take UTF-8 text. OCR returns markdown and indexed pages.
+[ReqLLM API](https://req-llm.hexdocs.pm/ReqLLM.html)
+
+```elixir
+alias ExAgent.Media
+
+defmodule MyApp.Voice do
+  def transcript(bytes, quota) do
+    Media.transcribe("openai:whisper-1", {:binary, bytes, "audio/wav"},
+      rate_limiter: quota,
+      max_input_bytes: 500_000,
+      timeout: 10_000
+    )
+  end
+end
+```
+
+`req_llm:` holds host-supplied provider options such as `voice:` or
+`output_format:`. Input bytes, decoded result bytes and the number of
+segments, images or pages are bounded per call. The provider can allocate
+memory before stock decoding returns. A limiter shares RPM and concurrency.
+When its bucket uses TPM, pass a positive `estimated_tokens:` reservation.
+The quota window retains that estimate even when observed tokens are absent.
+
+`Usage.units` uses integer milliseconds for input and output audio.
+Transcription duration from stock is normalized because stock can infer it
+from segment endpoints. The speech input count measures Unicode graphemes.
+Image and OCR counts measure returned items. An applicable dimension with
+no evidence has a nil value and `"unavailable"` coverage. Available
+subtotals for dimensions with gaps are marked `"partial"`. Use the
+separate cost field when a stock estimate is available.
+
+Expose an operation to the model with `Media.tools/1`. Give the host a
+`Tool.ResultStore` and configure only the operations you want to expose.
+The example uses a host-supervised `MyApp.MediaResults` ETS store.
+
+```elixir
+media_tools =
+  ExAgent.Media.tools(
+    result_store: {ExAgent.Tool.ResultStore.ETS, MyApp.MediaResults},
+    speak: [model: "openai:tts-1", req_llm: [voice: "alloy"]],
+    requires_approval: true
+  )
+```
+
+The tool response returns a `ref` and byte count. Pass the originating
+`run_id` and the reference to `Media.fetch/3`. Speech bytes and inline
+image bytes in the fetched version 1 JSON envelope are Base64. The host's
+store policy governs access, capacity and TTL. For `transcribe:` or `ocr:`,
+supply `resolve_input: fn ctx, ref -> ... end` to resolve an authorized reference.
+
+Before starting a run with a target that lacks audio input, call
+`Media.preprocess_audio(target, parts, transcription_model, opts)`. Use the
+returned user prompt and account for the returned usage in the host. Original
+part order is preserved. A target that accepts audio keeps the supplied clips.
+
+### Attach an Anthropic-hosted file
+
+```elixir
+reference = ExAgent.Message.Part.User.file_reference(:anthropic, uploaded_id, "application/pdf", size_bytes)
+ExAgent.run(agent, [reference])
+```
+
+With `:anthropic_messages_v1`, the catalogue's modalities authorize
+PDF, plain text and JPEG, PNG, GIF and WebP references. Pass the upload's
+opaque ID and declared size. The host controls upload, authorization,
+retention and cleanup. Check `Model.profile(model).file_references` before
+changing models. [Anthropic Files API](https://platform.claude.com/docs/en/build-with-claude/files)
+
+### Qualify media providers
+
+The paid G3 cases are pending. Use small synthetic inputs and approved
+provider credentials for each case.
+
+- OpenAI Whisper with a short WAV. Check text, voiced duration evidence,
+  MIME and one request. Reuse the clip in the explicit preprocessing path
+  and pass the transcript to an agent without audio input.
+- OpenAI TTS with a short line and explicit WAV output. Call it as a media
+  tool and check the decoded artifact, scope isolation and character usage.
+- OpenAI GPT Image with one low-quality image. Check decodable output,
+  the returned image count and qualified stock pricing when available.
+- Vertex Mistral OCR with a one-page PDF and an authorized regional model.
+  Verify markdown and page indexes. Check the pages returned as usage.
+- Anthropic Messages with a hosted PDF, text file and PNG. Verify buffered
+  and streamed turns and referenced history across a C7 pause and resume.
+  Clean up the uploaded test files after qualification.
+
 ## Read assistant narration
 
 OpenAI Responses can label assistant text `:commentary` or `:final_answer`.
