@@ -6,6 +6,7 @@ defmodule ExAgent.Run.ToolExecution do
   alias ExAgent.Tool
   alias ExAgent.Message.{Part, Usage}
   alias ExAgent.ExecutionScope
+  alias ExAgent.Continuation.{GuardrailEvidence, HandoffJournal, Record, Writer}
   alias ExAgent.Retention
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run
@@ -41,67 +42,83 @@ defmodule ExAgent.Run.ToolExecution do
       %Part.ToolReturn{} = part ->
         {part, false, nil}
 
-      {:settled, part, retry, fatal} ->
-        reason = if fatal, do: :continuation_handoff_batch_failed
+      {:settled, part, retry, reason} ->
         {part, retry, reason}
 
       {:raw, part} ->
-        # A previous attempt may have entered any result hook. Check the saved
-        # value without replaying hooks or the confirmed effect, then reapply
-        # only the retention projection, without the host's truncation callback.
-        tool = find_tool(state, original.tool_name)
-
-        if ExAgent.Continuation.HandoffJournal.transfer_batch?(state) and
-             Enum.any?(
-               state.capabilities,
-               &function_exported?(Capabilities.impl(&1), :after_tool_call, 4)
-             ) do
-          {withhold_unchecked(part, tool), false, :continuation_handoff_control_unconfirmed}
-        else
-          retry = state.handoff_journal != nil and part.status == :validation_error
-
-          limits =
-            for %Tool.OutputLimit{} = cap <- state.capabilities, do: %{cap | on_truncate: nil}
-
-          {part, retry, nil}
-          |> Retention.tool_outcome(state.tool_return_bytes)
-          |> validate_outcome(tool)
-          |> project_result(limits, ctx, original, tool, :preview)
-          |> Retention.tool_outcome(state.tool_return_bytes)
-        end
+        restore_raw(part, state, ctx, original)
 
       # A host-supplied result of a deferred call: its after-hook runs once,
       # on the first attempt after the supply, before the call is finalized.
       {:supplied, part, args} ->
-        call = %{original | args: args}
-        # The supplied result is an effect that already happened.
-        ExAgent.Run.ToolBatch.dispatch(owner, batch_ref, call.tool_call_id)
-
-        case find_tool(state, call.tool_name) do
-          %Tool{} = tool ->
-            ctx =
-              Run.put_tool_info(
-                ctx,
-                call.tool_name,
-                call.tool_call_id,
-                Map.get(state.tool_retries, call.tool_name, 0),
-                max_retries(tool),
-                tool
-              )
-
-            {part, false, nil}
-            |> after_tool_outcome(state, ctx, call, tool)
-            |> Retention.tool_outcome(state.tool_return_bytes)
-
-          nil ->
-            {part, false, nil}
-        end
+        supplied_outcome(part, state, ctx, %{original | args: args}, owner, batch_ref)
 
       nil ->
         run_unsaved_tool(original, ctx, state, owner, batch_ref, operation)
 
       {:error, reason} ->
         {tool_return(original, :not_executed, reason_msg(reason)), false, reason}
+    end
+  end
+
+  # The raw receipt guarantees that the callable ran. Recheck pure guards on
+  # the same retained result when it can be reconstructed without host hooks.
+  defp restore_raw(part, state, ctx, call) do
+    tool = find_tool(state, call.tool_name)
+    guarded = GuardrailEvidence.active?(state, :tool_output)
+
+    cond do
+      guarded and result_hooks?(state.capabilities) ->
+        {GuardrailEvidence.withhold(part), false, :continuation_guardrail_control_unconfirmed}
+
+      HandoffJournal.transfer_batch?(state) and result_hooks?(state.capabilities) ->
+        {withhold_unchecked(part, tool), false, :continuation_handoff_control_unconfirmed}
+
+      true ->
+        retry =
+          (state.handoff_journal != nil or guarded) and
+            part.status == :validation_error
+
+        limits =
+          for %Tool.OutputLimit{} = cap <- state.capabilities, do: %{cap | on_truncate: nil}
+
+        {part, retry, nil}
+        |> Retention.tool_outcome(state.tool_return_bytes)
+        |> validate_outcome(tool)
+        |> recheck_tool_output(state, guarded)
+        |> project_result(limits, ctx, call, tool, :preview)
+        |> Retention.tool_outcome(state.tool_return_bytes)
+    end
+  end
+
+  defp result_hooks?(caps),
+    do: Enum.any?(caps, &function_exported?(Capabilities.impl(&1), :after_tool_call, 4))
+
+  defp recheck_tool_output(outcome, state, true), do: check_tool_output(outcome, state)
+  defp recheck_tool_output(outcome, _state, false), do: outcome
+
+  defp supplied_outcome(part, state, ctx, call, owner, batch_ref) do
+    # The supplied result is an effect that already happened.
+    ExAgent.Run.ToolBatch.dispatch(owner, batch_ref, call.tool_call_id)
+
+    case find_tool(state, call.tool_name) do
+      %Tool{} = tool ->
+        ctx =
+          Run.put_tool_info(
+            ctx,
+            call.tool_name,
+            call.tool_call_id,
+            Map.get(state.tool_retries, call.tool_name, 0),
+            max_retries(tool),
+            tool
+          )
+
+        {part, false, nil}
+        |> after_tool_outcome(state, ctx, call, tool)
+        |> Retention.tool_outcome(state.tool_return_bytes)
+
+      nil ->
+        {part, false, nil}
     end
   end
 
@@ -184,7 +201,7 @@ defmodule ExAgent.Run.ToolExecution do
         Observability.content(operation, :tool_arguments, args)
 
         {permission, call, args, source} =
-          with :ok <- Capabilities.check_tool_input(state, call),
+          with :ok <- check_initial_tool_input(state, call),
                :ok <- check_deferral(tool, state) do
             admit(call, tool, state)
           else
@@ -279,14 +296,14 @@ defmodule ExAgent.Run.ToolExecution do
               outcome =
                 cond do
                   match?({:error, _}, persistence) ->
-                    {withhold_unchecked(part, tool), false, elem(persistence, 1)}
+                    {provisional_return(part, tool, state), false, elem(persistence, 1)}
 
                   # A deferred call has no result yet: hooks run on the supplied one.
                   part.status == :deferred ->
                     outcome
 
                   part.payload_omitted || (part.usage && part.usage.payload_omitted) ->
-                    put_elem(outcome, 0, withhold_unchecked(part, tool))
+                    put_elem(outcome, 0, provisional_return(part, tool, state))
 
                   true ->
                     outcome
@@ -308,6 +325,12 @@ defmodule ExAgent.Run.ToolExecution do
   # reviewer's edit (persisted or from the synchronous callback) is revalidated
   # against the tool before execution; the durable writer then compares its
   # canonical bytes with the stored decision before journaling the intent.
+  defp check_initial_tool_input(state, call) do
+    if GuardrailEvidence.active?(state, :tool_input),
+      do: :ok,
+      else: Capabilities.check_tool_input(state, call)
+  end
+
   defp admit(call, tool, %Run{continuation: nil} = state) do
     with {:allow, effective, args, source} <- authorize_live(call, tool, state) do
       admitted =
@@ -323,26 +346,46 @@ defmodule ExAgent.Run.ToolExecution do
   end
 
   defp admit(call, tool, state) do
-    case ExAgent.Continuation.Writer.admit(state.continuation, state, call, tool) do
+    case Writer.admit(state.continuation, state, call, tool) do
       {:edit, edited} ->
         with {:ok, args} <- revalidate(call, tool, edited, state),
-             permission =
-               ExAgent.Continuation.Writer.admit_edited(
-                 state.continuation,
-                 state,
-                 call,
-                 tool,
-                 args
-               ) do
+             permission = Writer.admit_edited(state.continuation, state, call, tool, args),
+             permission = check_authorized_args(permission, state, call, tool, args) do
           {permission, %{call | args: args}, args, :reviewer}
         else
           {:error, reason} -> {{:error, reason}, call, call.args, :reviewer}
         end
 
       other ->
-        {other, call, call.args, :model}
+        permission = check_authorized_args(other, state, call, tool, nil)
+        {permission, call, call.args, :model}
     end
   end
+
+  defp check_authorized_args({:check_guardrail, args}, state, call, tool, edited) do
+    # The writer proposed the approved JSON object without an intent. It
+    # rechecks the approval and the bytes before accepting this verdict.
+    decision = Capabilities.check_guardrails(state, :tool_input, %{call | args: args})
+    {:ok, hash} = Record.digest(args)
+
+    case GuardrailEvidence.certificate(
+           state.continuation_guardrail_policy,
+           :tool_input,
+           hash,
+           decision
+         ) do
+      nil ->
+        decision
+
+      cert ->
+        case Writer.admit_checked(state.continuation, state, call, tool, edited, cert) do
+          :guardrail_rejected -> decision
+          permission -> permission
+        end
+    end
+  end
+
+  defp check_authorized_args(permission, _state, _call, _tool, _edited), do: permission
 
   defp authorize_live(call, tool, state) do
     case ExecutionScope.authorize(state.execution_scope, tool, call, state.model_request_id) do
@@ -622,14 +665,16 @@ defmodule ExAgent.Run.ToolExecution do
 
   def after_tool_outcome(
         {part, retry?, error},
-        _state,
+        state,
         _ctx,
         _call,
         %Tool{result_schema: schema},
         _projection
       )
-      when not is_nil(schema) and unportable_result?(part),
-      do: {schema_rejection(part), retry?, error}
+      when not is_nil(schema) and unportable_result?(part) do
+    {schema_rejection(part), retry?, error}
+    |> recheck_tool_output(state, GuardrailEvidence.active?(state, :tool_output))
+  end
 
   def after_tool_outcome({part, retry?, error}, state, ctx, call, tool, _projection) do
     case run_result_hooks(state.capabilities, ctx, call, part, tool) do
@@ -643,13 +688,36 @@ defmodule ExAgent.Run.ToolExecution do
   end
 
   defp check_tool_output({part, retry?, error} = outcome, state) when is_nil(error) or retry? do
-    case Capabilities.check_guardrails(state, :tool_output, part) do
-      :ok -> outcome
-      {:error, reason} -> {part, false, reason}
+    if GuardrailEvidence.active?(state, :tool_output) do
+      case Retention.tool_outcome(outcome, state.tool_return_bytes) do
+        {%{payload_omitted: nil} = part, retry?, error} = retained when is_nil(error) or retry? ->
+          certify_tool_output(retained, state, part)
+
+        retained ->
+          retained
+      end
+    else
+      case Capabilities.check_guardrails(state, :tool_output, part) do
+        :ok -> outcome
+        {:error, reason} -> {part, false, reason}
+      end
     end
   end
 
   defp check_tool_output(outcome, _state), do: outcome
+
+  defp certify_tool_output(outcome, state, part) do
+    decision = Capabilities.check_guardrails(state, :tool_output, part)
+
+    with %{} = cert <- GuardrailEvidence.tool_certificate(state, :tool_output, part, decision),
+         :ok <- Writer.tool_output_checked(state.continuation, state, part.tool_call_id, cert),
+         :ok <- decision do
+      outcome
+    else
+      {:error, reason} -> {GuardrailEvidence.withhold(part), false, reason}
+      nil -> {GuardrailEvidence.withhold(part), false, elem(decision, 1)}
+    end
+  end
 
   defp project_result(
          {%Part.ToolReturn{status: status, payload_omitted: nil} = part, false, nil},
@@ -712,6 +780,12 @@ defmodule ExAgent.Run.ToolExecution do
       do: %{part | content: nil}
 
   def withhold_unchecked(part, _tool), do: part
+
+  def provisional_return(part, tool, state) do
+    if GuardrailEvidence.active?(state, :tool_output) and part.status != :deferred,
+      do: GuardrailEvidence.withhold(part),
+      else: withhold_unchecked(part, tool)
+  end
 
   def tool_return(call, status, content),
     do: %Part.ToolReturn{

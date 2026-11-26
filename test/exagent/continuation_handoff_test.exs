@@ -486,7 +486,7 @@ defmodule ExAgent.ContinuationHandoffTest do
     root = source(self(), target, [calls([call(@transfer, "transfer")])])
     c = config(store)
 
-    assert {:error, %{reason: {:unsupported, :continuation_handoff}}} =
+    assert {:error, %{reason: {:unsupported, {:guardrail, :input, :agent_continuation_handoff}}}} =
              ExAgent.run(root, "go", continuation: c)
 
     assert {:error, :not_found} = Store.load_record(store, :agent, c.id)

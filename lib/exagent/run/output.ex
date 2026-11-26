@@ -6,6 +6,7 @@ defmodule ExAgent.Run.Output do
   alias ExAgent.Tool
   alias ExAgent.Message.Part
   alias ExAgent.ExecutionScope
+  alias ExAgent.Continuation.GuardrailEvidence
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run
   alias ExAgent.Run.ToolExecution
@@ -220,7 +221,7 @@ defmodule ExAgent.Run.Output do
     with {:ok, data} <- validation,
          {:ok, data} <- check_output(data, state),
          {:ok, data} <- output_function(branch, data, state),
-         :ok <- guard_output(data, state) do
+         {:ok, state} <- guard_output(data, state) do
       parts = [
         %Part.ToolReturn{tool_name: call.tool_name, content: "ok", tool_call_id: id}
         | Enum.map(siblings, &stub_return/1)
@@ -267,7 +268,7 @@ defmodule ExAgent.Run.Output do
       {:reject, reason} ->
         reject(state, call, siblings, "the output function", reason)
 
-      {:guard_failed, reason} ->
+      {:guard_failed, reason, state} ->
         reject(state, call, siblings, "a guardrail", reason)
 
       {:stop, reason} ->
@@ -296,7 +297,7 @@ defmodule ExAgent.Run.Output do
             | Enum.map(siblings, &stub_return/1)
           ])
 
-    Run.fail(state, reason)
+    Run.fail_guardrail(state, reason, state.output_guardrail_verdict)
   end
 
   # An output function runs once, on the output the validators accepted. Its
@@ -377,8 +378,11 @@ defmodule ExAgent.Run.Output do
     case check_output(output, state) do
       {:ok, output} ->
         case guard_output(output, state) do
-          :ok -> Run.succeed(output, mode, state)
-          {:guard_failed, reason} -> Run.fail(state, reason)
+          {:ok, state} ->
+            Run.succeed(output, mode, state)
+
+          {:guard_failed, reason, state} ->
+            Run.fail_guardrail(state, reason, state.output_guardrail_verdict)
         end
 
       {:error, message} ->
@@ -393,10 +397,37 @@ defmodule ExAgent.Run.Output do
   end
 
   defp guard_output(output, state) do
-    case ExAgent.Run.Capabilities.check_guardrails(state, :output, output) do
-      :ok -> :ok
-      {:error, reason} -> {:guard_failed, reason}
+    with :ok <- retain_guarded_output(output, state) do
+      decision = ExAgent.Run.Capabilities.check_guardrails(state, :output, output)
+
+      state =
+        if GuardrailEvidence.active?(state, :output) do
+          verdict =
+            GuardrailEvidence.certificate(
+              state.continuation_guardrail_policy,
+              :output,
+              GuardrailEvidence.output_hash(output),
+              decision
+            )
+
+          %{state | output_guardrail_verdict: verdict}
+        else
+          state
+        end
+
+      case decision do
+        :ok -> {:ok, state}
+        {:error, reason} -> {:guard_failed, reason, state}
+      end
+    else
+      {:error, reason} -> {:guard_failed, reason, state}
     end
+  end
+
+  defp retain_guarded_output(output, state) do
+    if GuardrailEvidence.active?(state, :output),
+      do: ExAgent.Retention.check(output, state.max_payload_bytes, :output),
+      else: :ok
   end
 
   # Host output validators: `{:ok, output}`, `{:error, retry_message}` (the

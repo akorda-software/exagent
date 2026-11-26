@@ -9,6 +9,7 @@ defmodule ExAgent.Continuation.Writer do
     Budget,
     Checkpoint,
     Frame,
+    GuardrailEvidence,
     HandoffJournal,
     Outcome,
     OutputResolution,
@@ -396,7 +397,13 @@ defmodule ExAgent.Continuation.Writer do
 
   # Second admission of an edited call, with the reviewer's arguments revalidated.
   def admit_edited(pid, state, call, tool, args),
-    do: call(pid, {:admit, state, call, tool, args})
+    do: call(pid, {:admit, state, call, tool, args, nil})
+
+  def admit_checked(pid, state, call, tool, edited, certificate),
+    do: call(pid, {:admit, state, call, tool, edited, certificate})
+
+  def tool_output_checked(pid, run, id, certificate),
+    do: call(pid, {:tool_output_checked, run, id, certificate})
 
   def outcome(nil, _, _), do: :ok
   def outcome(pid, state, part), do: call(pid, {:outcome, state, part})
@@ -407,6 +414,8 @@ defmodule ExAgent.Continuation.Writer do
     do: call(pid, {:finish, state, ExAgent.Jobs.result_text(output, 65_536)})
 
   def finish(pid, state, output), do: call(pid, {:finish, state, output})
+
+  def guardrail_failed(pid, run, verdict), do: call(pid, {:guardrail_failed, run, verdict})
   def failed(pid), do: call(pid, :failed)
 
   # Only call from a request gate that refused before begin_effect.
@@ -606,6 +615,7 @@ defmodule ExAgent.Continuation.Writer do
        checkpoint: checkpoint,
        record: nil,
        pending: %{},
+       guardrail_checks: %{},
        scope: nil,
        nodes: %{},
        delegate_definitions: [],
@@ -769,7 +779,7 @@ defmodule ExAgent.Continuation.Writer do
           )
 
         {:ok, %{"execution" => %{"state" => state}} = record}
-        when state in ~w(completed denied expired cancelled) ->
+        when state in ~w(completed failed denied expired cancelled) ->
           execution = execution_progress(execution, s.config, record["snapshot"]["revision"])
           write(%{s | record: record}, "start", %{"execution" => execution})
 
@@ -804,9 +814,19 @@ defmodule ExAgent.Continuation.Writer do
 
   def handle_call(:confirmed_snapshot, _, s) do
     projection =
-      case s.record && s.record["snapshot"] do
-        %{"accepted_rows" => [_ | _] = rows, "message_history" => history} -> {history, rows}
-        _ -> {nil, []}
+      case s.record do
+        %{
+          "record_version" => 1,
+          "execution" => %{"state" => "failed"},
+          "snapshot" => %{"message_history" => history} = snapshot
+        } ->
+          {:guardrail_failed, history, snapshot["accepted_rows"] || []}
+
+        %{"snapshot" => %{"accepted_rows" => [_ | _] = rows, "message_history" => history}} ->
+          {history, rows}
+
+        _ ->
+          {nil, []}
       end
 
     {:reply, {snapshot_fence(s.record), projection}, s}
@@ -1214,7 +1234,7 @@ defmodule ExAgent.Continuation.Writer do
          {:ok, intent} <- retry_intent(s, id, intent, run.params.idempotency_key),
          {:ok, s} <-
            begin_effect(s, id, intent, %{"snapshot" => snapshot(run, s), "progress" => progress}) do
-      {:reply, :ok, s}
+      {:reply, :ok, %{s | guardrail_checks: %{}}}
     else
       {:request_refused, _} = refusal -> {:reply, refusal, s}
       {:error, reason} -> {:reply, {:error, reason}, s}
@@ -1270,18 +1290,19 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   def handle_call({:admit, run, call, tool}, from, s),
-    do: handle_call({:admit, run, call, tool, nil}, from, s)
+    do: handle_call({:admit, run, call, tool, nil, nil}, from, s)
 
   # A persisted decision binds the call whatever the current policy says,
   # because the journal accepts a dispatch only for approved arguments: a denial
   # resolves the call without an effect and an edit dispatches the reviewer's
   # arguments, compared by canonical bytes after the loop revalidates them.
-  def handle_call({:admit, run, call, tool, edited}, _, s) do
+  def handle_call({:admit, run, call, tool, edited, certificate}, _, s) do
     budget = ExecutionScope.check_reserved_tools(run.execution_scope, run.model_request_id)
     action = ExecutionScope.decision(run.execution_scope, tool)
     approval_id = effect_id(run, "approval", call.tool_call_id)
     previous = get_in(s.record, ["execution", "progress", "approvals", approval_id])
     frame = Frame.node(s.record["execution"]["progress"]["runtime"], run.run_id)
+    guardrail_binding = frame["guardrail_policy"]
     {:ok, schema_hash} = Frame.fingerprint(tool, frame["selected_tools"][tool.name])
     {:ok, args} = ExAgent.Tool.JSON.normalize(call.args)
 
@@ -1300,6 +1321,9 @@ defmodule ExAgent.Continuation.Writer do
       match?({:error, _}, budget) ->
         {:reply, budget, s}
 
+      guardrail_stopped?(s, run) ->
+        {:reply, :guardrail_stopped, s}
+
       action == :deny ->
         {:reply, :deny, s}
 
@@ -1317,6 +1341,20 @@ defmodule ExAgent.Continuation.Writer do
 
       not edited_matches?(previous, edited) ->
         {:reply, {:error, :approval_payload_changed}, s}
+
+      GuardrailEvidence.stage?(guardrail_binding, :tool_input) and is_nil(certificate) ->
+        {:reply, {:check_guardrail, effective_args(previous, args)}, s}
+
+      GuardrailEvidence.stage?(guardrail_binding, :tool_input) and
+          not GuardrailEvidence.argument_certificate?(
+            certificate,
+            guardrail_binding,
+            effective_args(previous, args)
+          ) ->
+        {:reply, {:error, :invalid_continuation_guardrail_evidence}, s}
+
+      not is_nil(GuardrailEvidence.failure(certificate)) ->
+        {:reply, :guardrail_rejected, put_guardrail_check(s, run, call.tool_call_id, certificate)}
 
       error = stub_admission_error(run, tool) ->
         {:reply, error, s}
@@ -1361,6 +1399,11 @@ defmodule ExAgent.Continuation.Writer do
           |> put_in(["payload", "phase"], "dispatch")
 
         intent =
+          if certificate,
+            do: put_in(intent, ["payload", "guardrail_input"], certificate),
+            else: intent
+
+        intent =
           if target = HandoffJournal.target(run, tool.name),
             do: put_in(intent, ["payload", "handoff_target"], target),
             else: intent
@@ -1387,6 +1430,20 @@ defmodule ExAgent.Continuation.Writer do
           {:ok, s, key} -> {:reply, {:allow, key, id}, s}
           {:error, reason, s} -> {:reply, {:error, reason}, s}
         end
+    end
+  end
+
+  def handle_call({:tool_output_checked, run, id, certificate}, _, s) do
+    case frame3_effect(
+           s.record,
+           Frame.node(s.record["execution"]["progress"]["runtime"], run.run_id),
+           id
+         ) do
+      %{"state" => "confirmed", "outcome" => %{"data" => %{"phase" => "raw"}}} ->
+        {:reply, :ok, put_guardrail_check(s, run, id, certificate)}
+
+      _ ->
+        {:reply, {:error, :invalid_continuation_guardrail_evidence}, s}
     end
   end
 
@@ -1579,11 +1636,17 @@ defmodule ExAgent.Continuation.Writer do
           {:cont, acc}
 
         {part, control}, {:ok, current, replacements, error} ->
-          control = if run.handoff_journal, do: control
+          {checked, control, cert, check_error} =
+            guardrail_settlement(current, run, part, control)
 
-          case settle_part(current, run, part, control) do
+          replacements =
+            if checked === part,
+              do: replacements,
+              else: Map.put(replacements, part.tool_call_id, checked)
+
+          case settle_part(current, run, checked, {control, cert}) do
             {:ok, next} ->
-              {:cont, {:ok, next, replacements, error}}
+              {:cont, {:ok, next, replacements, error || check_error}}
 
             {:retained, retained, reason, next} ->
               {:cont,
@@ -1647,12 +1710,59 @@ defmodule ExAgent.Continuation.Writer do
   # Agent Frame3 keeps no batch resolution; Frame10/11 resolve batches in handle10.
   def handle_call({:tool_resolution, _, _, _, _}, _, s), do: {:reply, :ok, s}
 
+  def handle_call({:guardrail_failed, run, verdict}, {owner, _}, %{owner: owner} = s) do
+    execution = s.record["execution"]
+
+    terminal =
+      case verdict do
+        :tool ->
+          GuardrailEvidence.tool_failure(execution, run.run_id, run.model_request_id)
+
+        %{} ->
+          GuardrailEvidence.output_terminal(execution, verdict)
+      end
+
+    # Another call can already be in flight when a guard trips. Preserve its
+    # reconciliation or deferral path before closing this rejected turn.
+    if terminal && not Record.unresolved?(execution) &&
+         ExAgent.Continuation.Deferral.count(execution) == 0 do
+      with {:ok, progress} <- frame_progress(s, run, "finish") do
+        progress =
+          progress
+          |> Map.put("guardrail_terminal", terminal)
+          |> Budget.refund(elapsed(s))
+
+        history =
+          Enum.take(ExAgent.Run.Handoff.messages(run), ExAgent.Run.Handoff.origin_index(run))
+
+        snapshot = capture_snapshot(%{run | messages: history, handoff_history: nil}, s)
+
+        {reply, s} =
+          write(s, "finish", worker(s, %{"snapshot" => snapshot, "progress" => progress}))
+
+        {:reply, ok(reply), s}
+      else
+        {:error, reason} -> {:reply, {:error, reason}, s}
+      end
+    else
+      {:reply, :ok, s}
+    end
+  end
+
   def handle_call({:finish, run, output}, _, s) do
     with {:ok, progress} <- frame_progress(s, run, "finish") do
       if run.parent_run_id do
         finish_child(s, run, progress, output)
       else
         progress = Budget.refund(progress, elapsed(s))
+
+        progress =
+          if verdict = run.output_guardrail_verdict do
+            terminal = GuardrailEvidence.output_terminal(s.record["execution"], verdict)
+            Map.put(progress, "guardrail_terminal", terminal)
+          else
+            progress
+          end
 
         progress =
           if s.config[:job_result],
@@ -1903,7 +2013,7 @@ defmodule ExAgent.Continuation.Writer do
        when state != "claimed",
        do: {:error, :execution_not_claimed, s}
 
-  defp settle_part(s, run, part, control) do
+  defp settle_part(s, run, part, {control, cert}) do
     case Frame.child_for(
            s.record["execution"]["progress"]["runtime"],
            run.run_id,
@@ -1911,7 +2021,7 @@ defmodule ExAgent.Continuation.Writer do
            part.tool_call_id
          ) do
       nil ->
-        settle_tool_part(s, run, part, control)
+        settle_tool_part(s, run, part, control, cert)
 
       {id, _} ->
         case delegation_outcome(s, run, part, id, "final") do
@@ -1994,7 +2104,7 @@ defmodule ExAgent.Continuation.Writer do
     end
   end
 
-  defp settle_tool_part(s, run, part, control) do
+  defp settle_tool_part(s, run, part, control, cert) do
     effect_id = Retry.active_id(s.record["execution"], effect_id(run, "tool", part.tool_call_id))
     previous = s.record["execution"]["effects"][effect_id]
 
@@ -2024,7 +2134,7 @@ defmodule ExAgent.Continuation.Writer do
             call = original_call(run, part.tool_call_id)
             {:ok, call_hash} = Outcome.call_hash(call)
             {:ok, outcome} = Outcome.new(part, "final")
-            outcome = Outcome.with_control(outcome, control)
+            outcome = outcome |> Outcome.with_control(control) |> Outcome.with_guardrail(cert)
 
             intent = %{
               "kind" => "tool",
@@ -2037,6 +2147,20 @@ defmodule ExAgent.Continuation.Writer do
               }
             }
 
+            intent =
+              if cert do
+                Map.update!(
+                  intent,
+                  "payload",
+                  &Map.merge(&1, %{
+                    "run_id" => run.run_id,
+                    "model_request_id" => run.model_request_id
+                  })
+                )
+              else
+                intent
+              end
+
             resolved_payload = Map.merge(payload, %{"intent" => intent, "outcome" => outcome})
 
             case tool_command_capacity(s, "resolve_call", resolved_payload) do
@@ -2047,7 +2171,7 @@ defmodule ExAgent.Continuation.Writer do
 
         %{"state" => "confirmed", "outcome" => %{"data" => %{"phase" => "raw"} = data}} ->
           {:ok, outcome} = Outcome.new(part, "final", data["raw_hash"])
-          outcome = Outcome.with_control(outcome, control)
+          outcome = outcome |> Outcome.with_control(control) |> Outcome.with_guardrail(cert)
           final_payload = Map.put(payload, "outcome", outcome)
 
           case tool_command_capacity(s, "finalize_call", final_payload) do
@@ -2063,7 +2187,16 @@ defmodule ExAgent.Continuation.Writer do
               }
 
               {:ok, outcome} = Outcome.new(retained, "final", data["raw_hash"])
-              outcome = Outcome.with_control(outcome, if(control, do: {false, reason}))
+
+              cert =
+                if cert && cert["decision"] == "allow",
+                  do: %{cert | "decision" => "omitted"},
+                  else: cert
+
+              outcome =
+                outcome
+                |> Outcome.with_control(if(control, do: {false, reason}))
+                |> Outcome.with_guardrail(cert)
 
               progress =
                 Map.update!(progress, "runtime", &Frame.put_outcome(&1, run.run_id, retained))
@@ -2099,6 +2232,41 @@ defmodule ExAgent.Continuation.Writer do
       {{:ok, _}, next} -> {:ok, next}
       {{:retained, retained, reason}, next} -> {:retained, retained, reason, next}
       {{:error, reason}, next} -> {:error, reason, next}
+    end
+  end
+
+  defp put_guardrail_check(s, run, id, certificate) do
+    key = {run.run_id, run.model_request_id, id}
+    %{s | guardrail_checks: Map.put(s.guardrail_checks, key, certificate)}
+  end
+
+  defp guardrail_stopped?(s, run) do
+    run.continuation_guardrail_policy &&
+      (Enum.any?(s.guardrail_checks, fn {{run_id, request, _}, cert} ->
+         run.run_id == run_id and run.model_request_id == request and
+           not is_nil(GuardrailEvidence.failure(cert))
+       end) or
+         not is_nil(
+           GuardrailEvidence.tool_failure(s.record["execution"], run.run_id, run.model_request_id)
+         ))
+  end
+
+  defp guardrail_settlement(s, run, part, control) do
+    cert = s.guardrail_checks[{run.run_id, run.model_request_id, part.tool_call_id}]
+    frame = Frame.node(s.record["execution"]["progress"]["runtime"], run.run_id)
+    data = frame3_effect(s.record, frame, part.tool_call_id)["outcome"]["data"]
+
+    cond do
+      not is_nil(cert) ->
+        {part, control, cert, nil}
+
+      data["phase"] == "raw" and GuardrailEvidence.active?(run, :tool_output) ->
+        cert = GuardrailEvidence.unchecked_return(run, part, data["raw_hash"])
+        reason = GuardrailEvidence.failure(cert)
+        {GuardrailEvidence.withhold(part), {false, reason || elem(control, 1)}, cert, reason}
+
+      true ->
+        {part, if(run.handoff_journal, do: control), nil, nil}
     end
   end
 
@@ -2749,14 +2917,22 @@ defmodule ExAgent.Continuation.Writer do
           end
 
         cond do
-          Outcome.supplied?(data) and first_claim_after_supply?(record) ->
+          Outcome.supplied?(data) and first_claim_after_supply?(record, data) ->
             {:supplied, part, effect["intent"]["payload"]["args"]}
 
           data["phase"] == "raw" ->
             {:raw, part}
 
           control = data["control"] ->
-            {:settled, part, control["retry"], control["fatal"]}
+            reason =
+              GuardrailEvidence.failure(data["guardrail"]) ||
+                if control["fatal"] do
+                  if data["guardrail"],
+                    do: :continuation_guardrail_control_unconfirmed,
+                    else: :continuation_handoff_batch_failed
+                end
+
+            {:settled, part, control["retry"], reason}
 
           true ->
             part
@@ -2774,7 +2950,13 @@ defmodule ExAgent.Continuation.Writer do
 
   defp frame3_effect(_, _, _), do: nil
 
-  defp first_claim_after_supply?(record) do
+  defp first_claim_after_supply?(record, %{"supplied_revision" => revision}) do
+    Enum.count(record["receipts"], fn {_, receipt} ->
+      receipt["operation"] == "claim" and receipt["revision"] > revision
+    end) == 1
+  end
+
+  defp first_claim_after_supply?(record, _legacy) do
     receipts = Map.values(record["receipts"])
 
     supplied =
@@ -3158,8 +3340,14 @@ defmodule ExAgent.Continuation.Writer do
 
     guarded =
       case saved do
-        %{"output_guarded" => true} -> true
-        _ -> s.config[:snapshot_output_guarded]
+        %{"output_guarded" => true} ->
+          true
+
+        _ ->
+          if(run.continuation_guardrail_policy,
+            do: true,
+            else: s.config[:snapshot_output_guarded]
+          )
       end
 
     rows = accepted_rows(saved, history, run, s.config, terminal, guarded)

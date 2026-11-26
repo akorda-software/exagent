@@ -11,7 +11,8 @@ defmodule ExAgent.Continuation.ApprovalRequest do
   provider ID. `:definition` refers to the requesting agent by
   `%{"id", "version"}`. `:decisions` lists the accepted actions.
   `:approve` keeps the arguments, `:edit` approves replacements and `:deny`
-  rejects the call. In Composition and Flow a Plan
+  rejects the call. In a guarded root agent continuation an approval still
+  has to pass the tool-input guard before dispatch. In Composition and Flow a Plan
   checklist offers edits when the node has no tool-input guardrail. Other
   structural calls accept `[:approve, :deny]`.
 

@@ -1,0 +1,464 @@
+defmodule ExAgent.Continuation.GuardrailEvidence do
+  @moduledoc false
+
+  alias ExAgent.{Guardrail, Message}
+  alias ExAgent.Continuation.{Approval, Deferral, Frame, Outcome, Record}
+  alias ExAgent.Message.Part.ToolReturn
+  alias ExAgent.Run.Capabilities
+
+  @late_stages [:tool_input, :tool_output, :output]
+  @tool_stages [:tool_input, :tool_output]
+  @changed {:error, :continuation_guardrail_policy_changed}
+  @invalid {:error, :invalid_continuation_guardrail_evidence}
+
+  def support(agent, rules, config) do
+    tool_rule = Enum.find(rules, &(&1.stage in @tool_stages))
+
+    cond do
+      tool_rule && Enum.any?(agent.tools, & &1.delegation) ->
+        unsupported(tool_rule, :agent_continuation_delegation)
+
+      tool_rule && config[:rehydrate_tools] ->
+        unsupported(tool_rule, :agent_continuation_rehydrate_tools)
+
+      true ->
+        targets(agent.handoffs, 16)
+    end
+  end
+
+  defp targets([], _remaining), do: :ok
+  defp targets(_, 0), do: {:error, {:unsupported, :continuation_handoff}}
+
+  defp targets(entries, remaining) do
+    Enum.reduce_while(entries, :ok, fn %{agent: agent}, :ok ->
+      case Capabilities.guardrails!(agent.capabilities) do
+        [] ->
+          case targets(agent.handoffs, remaining - 1) do
+            :ok -> {:cont, :ok}
+            error -> {:halt, error}
+          end
+
+        [rule | _] ->
+          {:halt, unsupported(rule, :agent_continuation_handoff)}
+      end
+    end)
+  end
+
+  defp unsupported(rule, boundary),
+    do: {:error, {:unsupported, {:guardrail, rule.stage, boundary}}}
+
+  def guarded?(rules), do: Enum.any?(rules, &(&1.stage in @late_stages))
+
+  # The host's existing versioned policy reference covers code and captured
+  # configuration. The ordered names/stages also catch inventory changes.
+  def bind(rules, policy) do
+    if guarded?(rules) do
+      inventory = Enum.map(rules, &[Atom.to_string(&1.stage), &1.name])
+      {:ok, fingerprint} = Record.digest([1, policy, inventory])
+      %{"version" => 1, "rules" => inventory, "fingerprint" => fingerprint}
+    end
+  end
+
+  def verify(rules, policy, frame) do
+    binding = bind(rules, policy)
+    if binding === frame["guardrail_policy"], do: {:ok, binding}, else: @changed
+  end
+
+  def put(frame, nil), do: frame
+  def put(frame, binding), do: Map.put(frame, "guardrail_policy", binding)
+
+  def active?(%{continuation_guardrail_policy: binding}, stage), do: stage?(binding, stage)
+  def stage?(nil, _stage), do: false
+  def stage?(%{"rules" => rules}, stage), do: Enum.any?(rules, &(hd(&1) == Atom.to_string(stage)))
+
+  def frame?(%{"guardrail_policy" => binding, "children" => _}),
+    do: binding?(binding)
+
+  def frame?(frame), do: not Map.has_key?(frame, "guardrail_policy")
+
+  defp binding?(binding) do
+    Record.exact?(binding, ~w(version rules fingerprint)) and
+      binding["version"] === 1 and Outcome.hash?(binding["fingerprint"]) and
+      is_list(binding["rules"]) and
+      Enum.all?(binding["rules"], fn
+        [stage, name] ->
+          stage in ~w(input tool_input tool_output output) and Guardrail.identifier?(name)
+
+        _ ->
+          false
+      end) and
+      Enum.any?(binding["rules"], &(hd(&1) != "input"))
+  end
+
+  def preserve(_, :delete, _), do: :ok
+  def preserve(_, _, "start"), do: :ok
+
+  def preserve(previous, current, operation) do
+    before = previous["execution"]["progress"]
+    after_progress = current["execution"]["progress"]
+
+    if before["runtime"]["guardrail_policy"] === after_progress["runtime"]["guardrail_policy"] and
+         (operation == "finish" or
+            before["guardrail_terminal"] === after_progress["guardrail_terminal"]),
+       do: :ok,
+       else: @invalid
+  end
+
+  def certificate(binding, stage, hash, :ok),
+    do: certificate(binding, stage, hash, %{"decision" => "allow"})
+
+  def certificate(binding, stage, hash, {:error, {:guardrail_tripped, name, stage, info}}),
+    do:
+      certificate(binding, stage, hash, %{
+        "decision" => "tripwire",
+        "name" => name,
+        "info" => info
+      })
+
+  def certificate(binding, stage, hash, {:error, {:capability_failed, Guardrail, stage, _}}),
+    do: certificate(binding, stage, hash, %{"decision" => "check_failed"})
+
+  def certificate(
+        binding,
+        :tool_output,
+        hash,
+        {:error, :continuation_guardrail_control_unconfirmed}
+      ),
+      do: certificate(binding, :tool_output, hash, %{"decision" => "unconfirmed"})
+
+  def certificate(binding, :tool_output, hash, :omitted),
+    do: certificate(binding, :tool_output, hash, %{"decision" => "omitted"})
+
+  def certificate(binding, stage, hash, %{"decision" => _} = verdict) do
+    Map.merge(verdict, %{
+      "stage" => Atom.to_string(stage),
+      "policy_hash" => binding["fingerprint"],
+      "value_hash" => hash
+    })
+  end
+
+  def certificate(_binding, _stage, _hash, _other), do: nil
+
+  def failure(%{"decision" => "tripwire", "name" => name, "info" => info, "stage" => stage}),
+    do: {:guardrail_tripped, name, stage_atom(stage), info}
+
+  def failure(%{"decision" => "check_failed", "stage" => stage}),
+    do: {:capability_failed, Guardrail, stage_atom(stage), :guardrail_check_failed}
+
+  def failure(%{"decision" => "unconfirmed"}), do: :continuation_guardrail_control_unconfirmed
+  def failure(_), do: nil
+
+  defp effect_failure(effect) do
+    case effect["outcome"]["data"] do
+      %{"guardrail" => cert} -> failure(cert)
+      _ -> nil
+    end
+  end
+
+  def dispatch_allowed?(execution) do
+    is_nil(execution["progress"]["runtime"]["guardrail_policy"]) or
+      not Enum.any?(execution["effects"], fn {_, effect} -> effect_failure(effect) end)
+  end
+
+  defp stage_atom("tool_input"), do: :tool_input
+  defp stage_atom("tool_output"), do: :tool_output
+  defp stage_atom("output"), do: :output
+
+  defp certificate?(cert, binding, stage) do
+    fields = ~w(stage policy_hash value_hash decision)
+
+    stage?(binding, stage) and is_map(cert) and cert["stage"] == Atom.to_string(stage) and
+      cert["policy_hash"] === binding["fingerprint"] and Outcome.hash?(cert["value_hash"]) and
+      case cert["decision"] do
+        "tripwire" ->
+          Record.exact?(cert, fields ++ ~w(name info)) and
+            [cert["stage"], cert["name"]] in binding["rules"] and
+            (is_nil(cert["info"]) or Guardrail.identifier?(cert["info"]))
+
+        decision ->
+          Record.exact?(cert, fields) and
+            (decision in ~w(allow check_failed) or
+               (stage == :tool_output and decision in ~w(unconfirmed omitted)))
+      end
+  end
+
+  def argument_certificate?(cert, binding, args) do
+    certificate?(cert, binding, :tool_input) and Record.digest(args) == {:ok, cert["value_hash"]}
+  end
+
+  def tool_certificate(state, stage, part, decision) do
+    {:ok, hash} = Outcome.hash(part)
+    certificate(state.continuation_guardrail_policy, stage, hash, decision)
+  end
+
+  def unchecked_return(state, part, raw_hash) do
+    decision =
+      if part.payload_omitted,
+        do: :omitted,
+        else: {:error, :continuation_guardrail_control_unconfirmed}
+
+    certificate(state.continuation_guardrail_policy, :tool_output, raw_hash, decision)
+  end
+
+  def withhold(%ToolReturn{status: status} = part)
+      when status in [:succeeded, :tool_error, :validation_error] do
+    %{
+      part
+      | content: if(is_nil(part.payload_omitted), do: ExAgent.Tool.Result.withheld()),
+        status: if(status == :succeeded, do: :tool_error, else: status)
+    }
+  end
+
+  def withhold(part), do: %{part | content: nil}
+
+  defp withheld?(%ToolReturn{} = part), do: withhold(part) === part
+
+  def reconciled_phase(execution),
+    do:
+      if(stage?(execution["progress"]["runtime"]["guardrail_policy"], :tool_output),
+        do: "raw",
+        else: "final"
+      )
+
+  def valid_execution?(execution) do
+    progress = execution["progress"]
+    frame = progress["runtime"]
+    binding = frame["guardrail_policy"]
+    terminal = progress["guardrail_terminal"]
+
+    if binding do
+      Frame.validate(frame) == :ok and
+        Record.digest([1, execution["policy"], binding["rules"]]) == {:ok, binding["fingerprint"]} and
+        Enum.all?(execution["effects"], fn {_, effect} -> effect?(execution, effect, binding) end) and
+        terminal?(execution, terminal, binding)
+    else
+      not (is_map(frame) and Map.has_key?(frame, "guardrail_policy")) and
+        execution["state"] != "failed" and not Map.has_key?(progress, "guardrail_terminal") and
+        Enum.all?(execution["effects"], fn {_, effect} ->
+          not Map.has_key?(effect["intent"]["payload"], "guardrail_input") and
+            not match?(%{"guardrail" => _}, effect["outcome"]["data"])
+        end)
+    end
+  end
+
+  defp effect?(
+         execution,
+         %{"intent" => %{"kind" => "tool", "payload" => payload} = intent} = effect,
+         binding
+       ) do
+    data = effect["outcome"]["data"]
+    cert = data["guardrail"]
+
+    case payload["phase"] do
+      "dispatch" ->
+        input = payload["guardrail_input"]
+
+        input_ok =
+          if stage?(binding, :tool_input) do
+            argument_certificate?(input, binding, payload["args"]) and
+              input["decision"] == "allow" and
+              approved?(execution, intent, input)
+          else
+            is_nil(input)
+          end
+
+        input_ok and valid_dispatch_outcome?(effect, data) and
+          if data["phase"] == "final" and stage?(binding, :tool_output),
+            do: certified_outcome?(data, binding, :tool_output),
+            else: is_nil(cert)
+
+      "pre_dispatch" ->
+        is_nil(payload["guardrail_input"]) and
+          (is_nil(cert) or
+             (certified_outcome?(data, binding, :tool_input) and not is_nil(failure(cert)) and
+                approved?(execution, intent, cert)))
+
+      _ ->
+        false
+    end
+  end
+
+  defp effect?(_, %{"intent" => %{"kind" => "model", "payload" => payload}} = effect, _) do
+    not Map.has_key?(payload, "guardrail_input") and
+      (is_nil(effect["outcome"]) or Outcome.model_valid?(effect["outcome"]["data"]))
+  end
+
+  defp valid_dispatch_outcome?(%{"state" => "running", "outcome" => nil}, _), do: true
+
+  defp valid_dispatch_outcome?(_, data),
+    do: Outcome.valid?(data) or Outcome.deferred?(data) or Outcome.supplied?(data)
+
+  defp certified_outcome?(data, binding, stage) do
+    cert = data["guardrail"]
+    control = data["control"]
+
+    certificate?(cert, binding, stage) and is_map(control) and
+      (is_nil(failure(cert)) or control === %{"retry" => false, "fatal" => true})
+  end
+
+  defp approved?(execution, intent, cert) do
+    payload = intent["payload"]
+    run = payload["run_id"]
+    request = payload["model_request_id"]
+    {:ok, hash} = Record.digest([run, request, "approval", intent["call_id"]])
+
+    case execution["progress"]["approvals"]["approval-" <> hash] do
+      nil ->
+        true
+
+      approval ->
+        Approval.approved?(approval) and
+          Record.digest(Approval.approved_args(approval)) == {:ok, cert["value_hash"]}
+    end
+  end
+
+  def finalize?(previous, outcome, part) do
+    case outcome["data"]["guardrail"] do
+      nil ->
+        true
+
+      %{"stage" => "tool_output"} = cert ->
+        match?(%ToolReturn{}, part) and Atom.to_string(part.status) === outcome["status"] and
+          Outcome.hash(part) == {:ok, outcome["data"]["result_hash"]} and
+          case cert["decision"] do
+            "allow" ->
+              true
+
+            "omitted" ->
+              not is_nil(part.payload_omitted) and is_nil(part.content)
+
+            "unconfirmed" ->
+              withheld?(part) and cert["value_hash"] === previous["data"]["raw_hash"]
+
+            _ ->
+              withheld?(part)
+          end
+
+      _ ->
+        false
+    end
+  end
+
+  def reject_call?(outcome, intent, frame) do
+    case outcome["data"]["guardrail"] do
+      nil ->
+        true
+
+      %{"stage" => "tool_input"} ->
+        part = Frame.outcome(Frame.node(frame, intent["payload"]["run_id"]), intent["call_id"])
+
+        match?(%ToolReturn{status: :not_executed}, part) and
+          Outcome.hash(part) == {:ok, outcome["data"]["result_hash"]}
+
+      _ ->
+        false
+    end
+  end
+
+  def output_hash(value) do
+    :crypto.hash(:sha256, :erlang.term_to_binary(value, [:deterministic]))
+    |> Base.encode16(case: :lower)
+  end
+
+  def output_terminal(execution, verdict) do
+    frame = execution["progress"]["runtime"]
+    data = model_outcome(execution, frame)
+
+    %{
+      "output" => verdict,
+      "request_id" => frame["model_request_id"],
+      "response_hash" => data["response_hash"]
+    }
+  end
+
+  def tool_failure(execution, run, request) do
+    execution["effects"]
+    |> Enum.filter(fn {_, effect} ->
+      intent = effect["intent"]["payload"]
+
+      intent["run_id"] == run and intent["model_request_id"] == request and
+        not is_nil(effect_failure(effect))
+    end)
+    |> Enum.min_by(&elem(&1, 0), fn -> nil end)
+    |> case do
+      nil -> nil
+      {id, _} -> %{"effect_id" => id}
+    end
+  end
+
+  def finish_state(record, progress, snapshot) do
+    execution = record["execution"]
+    binding = progress["runtime"]["guardrail_policy"]
+    terminal = progress["guardrail_terminal"]
+
+    state =
+      case terminal do
+        %{"output" => %{"decision" => "allow"}} -> "completed"
+        nil -> "completed"
+        _ -> "failed"
+      end
+
+    if terminal?(%{execution | "state" => state, "progress" => progress}, terminal, binding) and
+         (state != "completed" or dispatch_allowed?(execution)) and
+         (state != "failed" or
+            rejected_snapshot?(record["snapshot"], snapshot, progress["runtime"])) do
+      {:ok, state}
+    else
+      @invalid
+    end
+  end
+
+  defp terminal?(execution, nil, binding) do
+    execution["state"] != "failed" and
+      (execution["state"] != "completed" or not stage?(binding, :output))
+  end
+
+  defp terminal?(execution, terminal, binding) do
+    frame = execution["progress"]["runtime"]
+
+    frame["cursor"] == "finish" and not is_nil(binding) and
+      execution["state"] in ~w(completed failed) and Deferral.count(execution) == 0 and
+      case terminal do
+        %{"output" => cert, "request_id" => id, "response_hash" => hash} ->
+          data = model_outcome(execution, frame)
+
+          Record.exact?(terminal, ~w(output request_id response_hash)) and
+            certificate?(cert, binding, :output) and id === frame["model_request_id"] and
+            Outcome.hash?(hash) and hash === data["response_hash"] and
+            data["state_available"] === true and
+            execution["state"] == "completed" == (cert["decision"] == "allow")
+
+        %{"effect_id" => id} ->
+          effect = execution["effects"][id]
+          payload = effect["intent"]["payload"]
+
+          Record.exact?(terminal, ~w(effect_id)) and execution["state"] == "failed" and
+            effect["state"] == "confirmed" and payload["run_id"] === frame["run_id"] and
+            payload["model_request_id"] === frame["model_request_id"] and
+            not is_nil(effect_failure(effect))
+
+        _ ->
+          false
+      end
+  end
+
+  defp model_outcome(execution, frame) do
+    run = frame["run_id"]
+    request = frame["model_request_id"]
+    {:ok, hash} = Record.digest([run, request, "model", request])
+    execution["effects"]["model-" <> hash]["outcome"]["data"]
+  end
+
+  defp rejected_snapshot?(previous, current, frame) do
+    with {:ok, original} <- Message.from_json(previous["message_history"]),
+         {:ok, saved} <- Message.from_json(current["message_history"]),
+         true <- saved === Enum.take(original, frame["first_new_message_index"]) do
+      MapSet.subset?(
+        MapSet.new(current["accepted_rows"] || []),
+        MapSet.new(previous["accepted_rows"] || [])
+      )
+    else
+      _ -> false
+    end
+  end
+end

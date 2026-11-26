@@ -945,7 +945,9 @@ defmodule ExAgent.Server do
 
       definition_output_guarded? =
         agent.output != :text or agent.output_validators != [] or agent.handoffs != [] or
-          Enum.any?(guards, &(&1.stage == :output))
+          Enum.any?(guards, &(&1.stage == :output)) or
+          (not is_nil(prepared.continuation) and
+             ExAgent.Continuation.GuardrailEvidence.guarded?(guards))
 
       history = Retention.detach_slices(restored.history)
 
@@ -1525,7 +1527,7 @@ defmodule ExAgent.Server do
         {:reply, :ok, clear_history(state)}
 
       {:ok, %{"execution" => %{"state" => terminal}} = record, state}
-      when terminal in ~w(completed denied expired cancelled) ->
+      when terminal in ~w(completed failed denied expired cancelled) ->
         candidate = %{clear_history(state) | revision: record["snapshot"]["revision"] + 1}
 
         command = %{
@@ -2141,7 +2143,8 @@ defmodule ExAgent.Server do
         _ -> cur.progress
       end
 
-    {state, retention_error} = integrate(state, progress, outcome)
+    projection = cur[:projection]
+    {state, retention_error} = integrate(state, confirmed_history(progress, projection), outcome)
 
     outcome =
       if retention_error,
@@ -2156,7 +2159,7 @@ defmodule ExAgent.Server do
     {outcome, state} =
       if state.continuation_config do
         token = Map.get(progress, :continuation_checkpoint) || state.continuation_checkpoint
-        state = publish_confirmed_rows(state, cur[:projection], previous_count)
+        state = publish_confirmed_rows(state, projection, previous_count)
 
         {outcome,
          %{
@@ -2187,6 +2190,7 @@ defmodule ExAgent.Server do
         match?({:error, %CheckpointError{reason: :superseded}}, outcome) -> :superseded
         state.continuation_checkpoint -> :blocked
         progress[:status] == :paused -> :paused
+        match?({:guardrail_failed, _, _}, projection) -> :idle
         state.continuation_config && match?({:error, _}, outcome) -> :blocked
         true -> :idle
       end
@@ -2194,7 +2198,17 @@ defmodule ExAgent.Server do
     {outcome, state, status}
   end
 
+  defp confirmed_history(progress, {:guardrail_failed, history, _rows}) do
+    {:ok, messages} = ExAgent.Message.from_json(history)
+    Map.put(progress, :messages, messages)
+  end
+
+  defp confirmed_history(progress, _projection), do: progress
+
   defp publish_confirmed_rows(state, nil, _), do: state
+
+  defp publish_confirmed_rows(state, {:guardrail_failed, history, rows}, previous_count),
+    do: publish_confirmed_rows(state, {history, rows}, previous_count)
 
   defp publish_confirmed_rows(state, {history, rows}, previous_count) do
     rows =
@@ -2514,7 +2528,7 @@ defmodule ExAgent.Server do
           same? ->
             {{:ok, record}, state}
 
-          status in ~w(completed denied expired cancelled) ->
+          status in ~w(completed failed denied expired cancelled) ->
             abort_transition(
               state,
               record["revision"],
@@ -2846,7 +2860,11 @@ defmodule ExAgent.Server do
   defp continuation_definition(_agent, nil), do: :ok
 
   defp continuation_definition(agent, config) do
-    with {:ok, _} <- ExAgent.Continuation.HandoffCatalog.bind(agent, config), do: :ok
+    rules = ExAgent.Run.Capabilities.guardrails!(agent.capabilities)
+
+    with :ok <- ExAgent.Continuation.GuardrailEvidence.support(agent, rules, config),
+         {:ok, _} <- ExAgent.Continuation.HandoffCatalog.bind(agent, config),
+         do: :ok
   end
 
   defp request_id(opts) do

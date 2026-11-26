@@ -219,9 +219,7 @@ defmodule ExAgent.Run.Restore do
         {:ok, state}
 
       config ->
-        with :ok <-
-               ExAgent.Run.Capabilities.durable_guardrails(state.guardrails, :agent_continuation),
-             :ok <- check_new_input(state),
+        with :ok <- check_new_input(state),
              {:ok, state} <- Handoff.prepare_history(state),
              {:ok, outputs} <- continuation_model_preflight_with_outputs(state),
              :ok <- check_restored_final_step(state),

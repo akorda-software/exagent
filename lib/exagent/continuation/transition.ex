@@ -8,6 +8,7 @@ defmodule ExAgent.Continuation.Transition do
     Deferral,
     Outcome,
     Frame,
+    GuardrailEvidence,
     HandoffJournal,
     Retry,
     ToolEvidence
@@ -136,6 +137,7 @@ defmodule ExAgent.Continuation.Transition do
              :ok <- budget_not_regressed(current, changed, c["operation"]),
              :ok <- approvals_not_regressed(current, changed, c["operation"]),
              :ok <- HandoffJournal.preserve(current, changed, c["operation"]),
+             :ok <- GuardrailEvidence.preserve(current, changed, c["operation"]),
              :ok <- snapshot_not_regressed(current, changed) do
           if changed == :delete,
             do: {:ok, %{record: nil, receipt: nil, replayed: false}},
@@ -291,7 +293,7 @@ defmodule ExAgent.Continuation.Transition do
   # values and an older command fails its revision CAS.
   defp reduce(r, "start", p, now) do
     with true <- Record.exact?(p, ~w(execution)),
-         true <- r["execution"]["state"] in ~w(completed denied expired cancelled),
+         true <- r["execution"]["state"] in ~w(completed failed denied expired cancelled),
          :ok <- retained_history(r["execution"]),
          {:ok, execution} <- initial_execution(p["execution"], now),
          false <-
@@ -475,6 +477,7 @@ defmodule ExAgent.Continuation.Transition do
 
     with :ok <- worker(r, p, fields, now),
          false <- expired?(r["execution"], now),
+         true <- GuardrailEvidence.dispatch_allowed?(r["execution"]),
          true <- Record.text?(p["effect_id"]) and Record.intent?(p["intent"]),
          false <- Map.has_key?(r["execution"]["effects"], p["effect_id"]) do
       effect = %{"intent" => p["intent"], "state" => "running", "outcome" => nil}
@@ -529,7 +532,9 @@ defmodule ExAgent.Continuation.Transition do
          true <-
            p["outcome"]["data"]["phase"] == "final" and
              p["outcome"]["data"]["raw_hash"] === p["outcome"]["data"]["result_hash"] and
-             is_map(p["progress"]) do
+             is_map(p["progress"]),
+         true <-
+           GuardrailEvidence.reject_call?(p["outcome"], p["intent"], p["progress"]["runtime"]) do
       effect = %{"intent" => p["intent"], "state" => "confirmed", "outcome" => p["outcome"]}
       r = put_in(r, ["execution", "effects", p["effect_id"]], effect)
       {:ok, save_outcome(r, p)}
@@ -554,8 +559,9 @@ defmodule ExAgent.Continuation.Transition do
          true <- is_map(p["progress"]),
          runtime = p["progress"]["runtime"],
          frame = Frame.node(runtime, intent["payload"]["run_id"] || runtime["run_id"]),
-         part = Frame.outcome(frame, intent["call_id"]),
-         true <- Outcome.final_status?(previous["status"], p["outcome"]["status"], part) do
+         part = Frame.outcome_evidence(frame, intent["call_id"]),
+         true <- Outcome.final_status?(previous["status"], p["outcome"]["status"], part),
+         true <- GuardrailEvidence.finalize?(previous, p["outcome"], part) do
       {:ok, save_outcome(r, p)}
     else
       {:error, _} = error -> error
@@ -607,7 +613,7 @@ defmodule ExAgent.Continuation.Transition do
          {:ok, [%ExAgent.Message.Request{parts: [%ExAgent.Message.Part.ToolReturn{} = part]}]} <-
            ExAgent.Message.from_json(p["result"]),
          true <- part.tool_call_id === call_id and part.tool_name === intent["tool_name"],
-         true <- Outcome.new(part, "final") == {:ok, outcome},
+         true <- Outcome.new(part, GuardrailEvidence.reconciled_phase(e)) == {:ok, outcome},
          runtime = e["progress"]["runtime"],
          run_id = Map.get(intent, "run_id", runtime["run_id"]),
          runtime = Frame.put_outcome(runtime, run_id, part),
@@ -679,13 +685,14 @@ defmodule ExAgent.Continuation.Transition do
   defp reduce(r, "finish", p, now) do
     with :ok <- worker(r, p, ~w(snapshot progress), now),
          :ok <- no_running(r),
-         true <- is_map(p["progress"]) do
+         true <- is_map(p["progress"]),
+         {:ok, state} <- GuardrailEvidence.finish_state(r, p["progress"], p["snapshot"]) do
       r =
         r
         |> Map.put("snapshot", p["snapshot"])
         |> put_in(["execution", "progress"], Budget.confirm_refund(p["progress"], now))
 
-      {:ok, put_execution(r, release(r["execution"], "completed"))}
+      {:ok, put_execution(r, release(r["execution"], state))}
     else
       false -> {:error, :invalid_command}
       {:error, _} = error -> error
@@ -727,6 +734,7 @@ defmodule ExAgent.Continuation.Transition do
          true <- Deferral.hash(effect) == {:ok, p["deferred_hash"]},
          true <-
            Record.outcome?(p["outcome"]) and Outcome.supplied?(p["outcome"]["data"]) and
+             not Map.has_key?(p["outcome"]["data"], "supplied_revision") and
              p["outcome"]["data"]["deferred_hash"] === p["deferred_hash"] and
              p["outcome"]["status"] in ~w(succeeded failed denied not_executed),
          true <-
@@ -747,10 +755,15 @@ defmodule ExAgent.Continuation.Transition do
          runtime =
            Frame.put_node(runtime, run_id, put_in(node, ["outcomes", call_id], p["result"])),
          :ok <- Frame.validate(runtime) do
+      outcome =
+        if GuardrailEvidence.reconciled_phase(e) == "raw",
+          do: put_in(p["outcome"], ~w(data supplied_revision), r["revision"] + 1),
+          else: p["outcome"]
+
       r =
         save_outcome(r, %{
           "effect_id" => p["effect_id"],
-          "outcome" => p["outcome"],
+          "outcome" => outcome,
           "snapshot" => r["snapshot"],
           "progress" => Map.put(e["progress"], "runtime", runtime)
         })
@@ -771,7 +784,7 @@ defmodule ExAgent.Continuation.Transition do
 
   defp reduce(r, "fence_admission", p, _now) do
     if Record.exact?(p, ~w(run_id)) and Record.text?(p["run_id"]) and
-         r["execution"]["state"] in ~w(completed denied expired cancelled) and
+         r["execution"]["state"] in ~w(completed failed denied expired cancelled) and
          not unresolved?(r["execution"]) and p["run_id"] != r["execution"]["run_id"] do
       {:ok,
        put_in(r, ["execution", "progress", "admission_fence"], %{
@@ -785,7 +798,7 @@ defmodule ExAgent.Continuation.Transition do
 
   defp reduce(r, "reset_snapshot", p, _now) do
     if Record.exact?(p, ~w(snapshot)) and
-         r["execution"]["state"] in ~w(completed denied expired cancelled) and
+         r["execution"]["state"] in ~w(completed failed denied expired cancelled) and
          not unresolved?(r["execution"]) and is_map(p["snapshot"]) and
          p["snapshot"]["message_history"] == "[]" and
          p["snapshot"]["revision"] === r["snapshot"]["revision"] + 1 do
@@ -798,9 +811,7 @@ defmodule ExAgent.Continuation.Transition do
   defp reduce(r, "delete", p, _now) do
     if Record.exact?(p, ~w(before)) and Record.timestamp?(p["before"]) and
          r["updated_at"] < p["before"] and
-         (r["execution"]["state"] in ~w(completed denied expired cancelled) or
-            (r["execution"]["state"] == "failed" and
-               r["execution"]["progress"]["runtime"]["frame_version"] in [10, 11])) and
+         r["execution"]["state"] in ~w(completed failed denied expired cancelled) and
          not unresolved?(r["execution"]) and not Retry.retention_blocked?(r["execution"]),
        do: {:ok, :delete},
        else: {:error, :active_or_retained}
@@ -2269,7 +2280,7 @@ defmodule ExAgent.Continuation.Transition do
   defp acknowledge_history(r, payload, actor, now) do
     with true <- Record.exact?(payload, ~w(evidence_hash allow_evidence_deletion)),
          true <- payload["allow_evidence_deletion"] === true,
-         true <- r["execution"]["state"] in ~w(completed denied expired cancelled),
+         true <- r["execution"]["state"] in ~w(completed failed denied expired cancelled),
          %{evidence_hash: hash} <- Retry.summary(r["execution"]),
          true <- hash === payload["evidence_hash"] do
       ack = %{"version" => 1, "evidence_hash" => hash, "actor_id" => actor, "at" => now}

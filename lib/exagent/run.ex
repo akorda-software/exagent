@@ -29,6 +29,8 @@ defmodule ExAgent.Run do
             capabilities: [],
             restored_working_data: %{},
             guardrails: [],
+            continuation_guardrail_policy: nil,
+            output_guardrail_verdict: nil,
             tool_guardrail_stop: nil,
             # transient override of messages sent to the model (set by capabilities)
             request_messages: nil,
@@ -414,10 +416,23 @@ defmodule ExAgent.Run do
           settled
 
         _ ->
-          ToolExecution.withhold_unchecked(part, ToolExecution.find_tool(state, call.tool_name))
+          ToolExecution.provisional_return(
+            part,
+            ToolExecution.find_tool(state, call.tool_name),
+            state
+          )
       end
     else
       _ -> ToolExecution.tool_return(call, :not_executed, message)
+    end
+  end
+
+  def fail_guardrail(state, reason, nil), do: fail(state, reason)
+
+  def fail_guardrail(state, reason, verdict) do
+    case ExAgent.Continuation.Writer.guardrail_failed(state.continuation, state, verdict) do
+      :ok -> fail(state, reason)
+      {:error, checkpoint_error} -> fail(state, checkpoint_error)
     end
   end
 

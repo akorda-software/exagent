@@ -1,0 +1,766 @@
+defmodule ExAgent.ContinuationGuardrailTest do
+  use ExUnit.Case, async: true
+
+  alias ExAgent.{
+    Continuation,
+    Guardrail,
+    Handoff,
+    Message,
+    Permissions,
+    RunError,
+    Server,
+    Store,
+    Tool
+  }
+
+  alias ExAgent.Continuation.{Outcome, Record}
+  alias ExAgent.Message.{Part, Request}
+  alias ExAgent.Models.Test, as: TestModel
+
+  @reviewer "reviewer"
+  @review [actor: @reviewer, authorize: &__MODULE__.authorize/3]
+  @ask Permissions.new!(default: :ask)
+  @output_rejection {:guardrail_tripped, "delivery", :output, "private"}
+  @tool_rejection {:guardrail_tripped, "receipt", :tool_output, "private"}
+
+  def authorize(@reviewer, _, _), do: {:ok, @reviewer}
+
+  defmodule Loss do
+    def capabilities(_), do: %{continuation: :atomic, durability: :ephemeral}
+    def load_record({table, _}, key), do: Store.ETS.load_record(table, key)
+
+    def scan_records({table, _}, namespace, query),
+      do: Store.ETS.scan_records(table, namespace, query)
+
+    def transition({table, fault}, key, revision, command) do
+      operation = command["operation"]
+
+      mode =
+        Agent.get_and_update(fault, fn
+          {^operation, mode} -> {mode, nil}
+          other -> {nil, other}
+        end)
+
+      case mode do
+        :before ->
+          {:error, :ack_lost}
+
+        :after ->
+          {:ok, _} = Store.ETS.transition(table, key, revision, command)
+          {:error, :ack_lost}
+
+        nil ->
+          Store.ETS.transition(table, key, revision, command)
+      end
+    end
+  end
+
+  defmodule Wrap do
+    use ExAgent.Capability
+    defstruct [:owner, content: "wrapped-private"]
+
+    @impl true
+    def after_tool_call(cap, part, _call, _ctx) do
+      send(cap.owner, :wrapped)
+      {:ok, %{part | content: cap.content}}
+    end
+  end
+
+  defmodule WaitInResultHook do
+    use ExAgent.Capability
+    defstruct [:owner]
+
+    @impl true
+    def after_tool_call(cap, part, _, _) do
+      send(cap.owner, :wrapping)
+      receive do: (:release -> {:ok, part})
+    end
+  end
+
+  setup do
+    start_supervised!({Store.ETS, name: __MODULE__})
+    %{config: config(Store.scoped({Store.ETS, __MODULE__}, "c7-guardrails"))}
+  end
+
+  test "only the schema-valid edited arguments are checked and bound to the intent", %{config: c} do
+    parent = self()
+    tool = pay(parent)
+
+    check =
+      Guardrail.tool_input("limit", fn %{args: %{"amount" => amount}} ->
+        send(parent, {:checked, amount})
+        if amount > 10, do: {:tripwire, "above_limit"}, else: :ok
+      end)
+
+    agent = agent([call(42), "done"], [tool], [check])
+    opts = [continuation: c, permissions: @ask]
+
+    assert {:ok, %{status: :paused}} = ExAgent.run(agent, "approve", opts)
+    refute_received {:checked, _}
+    refute_received {:paid, _}
+    ref = review(c, {:approve, args: %{"amount" => 4}}, tool)
+
+    assert {:ok, %{output: "done", request_count: 2}} = ExAgent.resume(agent, ref, opts)
+    assert_received {:checked, 4}
+    assert_received {:paid, %{"amount" => 4}}
+    refute_received {:checked, _}
+    refute_received {:paid, _}
+
+    record = load(c)
+    {id, effect} = tool_effect(record)
+    payload = effect["intent"]["payload"]
+    cert = payload["guardrail_input"]
+    assert cert["decision"] == "allow"
+    assert {:ok, cert["value_hash"]} == Record.digest(%{"amount" => 4})
+    assert cert["policy_hash"] === frame(record)["guardrail_policy"]["fingerprint"]
+
+    forged =
+      put_in(record, ["execution", "effects", id, "intent", "payload", "args"], %{"amount" => 5})
+
+    assert {:error, :invalid_record} = Record.validate(forged, key(c))
+  end
+
+  test "a veto of an approval edit closes the call without a dispatch intent", %{config: c} do
+    parent = self()
+    tool = pay(parent)
+
+    check =
+      Guardrail.tool_input("limit", fn
+        %{args: %{"amount" => n}} when n > 10 -> {:tripwire, "above_limit"}
+        _ -> :ok
+      end)
+
+    agent = agent([call(1), fn _, _ -> send(parent, :next_model) && "done" end], [tool], [check])
+    opts = [continuation: c, permissions: @ask]
+    assert {:ok, %{status: :paused}} = ExAgent.run(agent, "approve", opts)
+    ref = review(c, {:approve, args: %{"amount" => 40}}, tool)
+
+    assert {:error,
+            %RunError{
+              reason: {:guardrail_tripped, "limit", :tool_input, "above_limit"},
+              partial: %{request_count: 1, messages: messages}
+            }} = ExAgent.resume(agent, ref, opts)
+
+    assert [%{status: :not_executed}] = returns(messages)
+    refute_received {:paid, _}
+    refute_received :next_model
+
+    record = load(c)
+    assert record["execution"]["state"] == "failed"
+    {id, effect} = tool_effect(record)
+    assert effect["intent"]["payload"]["phase"] == "pre_dispatch"
+
+    assert %{"decision" => "tripwire", "stage" => "tool_input", "value_hash" => hash} =
+             effect["outcome"]["data"]["guardrail"]
+
+    assert {:ok, ^hash} = Record.digest(%{"amount" => 40})
+    assert %{"effect_id" => ^id} = terminal(record)
+  end
+
+  test "a changed ordered policy or version rejects resume without a claim or callback", %{
+    config: c
+  } do
+    parent = self()
+    tool = pay(parent)
+
+    checks = [
+      Guardrail.tool_input("a", fn _ -> send(parent, :checked) && :ok end),
+      Guardrail.output("b", fn _ -> send(parent, :checked) && :ok end)
+    ]
+
+    agent = agent([call(1), "done"], [tool], checks)
+    opts = [continuation: c, permissions: @ask]
+    assert {:ok, %{status: :paused}} = ExAgent.run(agent, "approve", opts)
+    ref = review(c, :approve, tool)
+    saved = load(c)
+
+    for {candidate, resume_opts} <- [
+          {%{agent | capabilities: Enum.reverse(checks)}, opts},
+          {%{agent | capabilities: []}, opts},
+          {agent, Keyword.put(opts, :continuation, put_in(c, [:policy, "version"], "2"))}
+        ] do
+      assert {:error, %RunError{reason: :continuation_guardrail_policy_changed}} =
+               ExAgent.resume(candidate, ref, resume_opts)
+
+      assert load(c) === saved
+    end
+
+    refute_received :checked
+    refute_received {:paid, _}
+    assert {:ok, %{output: "done"}} = ExAgent.resume(agent, ref, opts)
+  end
+
+  test "a wrapped tool return is withheld after confirmation and before delivery", %{config: c} do
+    parent = self()
+
+    guard =
+      Guardrail.tool_output("receipt", fn part ->
+        send(parent, {:checked, part.content})
+        {:tripwire, "private"}
+      end)
+
+    agent =
+      agent([call(8), fn _, _ -> send(parent, :next_model) && "done" end], [pay(parent)], [
+        guard,
+        %Wrap{owner: parent}
+      ])
+
+    assert {:error, %RunError{reason: @tool_rejection, partial: partial}} =
+             ExAgent.run_internal(agent, "pay",
+               continuation: c,
+               on_event: &send(parent, &1)
+             )
+
+    assert_received {:paid, %{"amount" => 8}}
+    assert_received :wrapped
+    assert_received {:checked, "wrapped-private"}
+    refute_received :next_model
+    assert [%{status: :tool_error, content: content}] = returns(partial.messages)
+    assert content == Tool.Result.withheld()
+
+    assert_received %ExAgent.RunEvent{
+      type: :tool_call_finished,
+      data: %{return: %{content: ^content}}
+    }
+
+    record = load(c)
+    {id, effect} = tool_effect(record)
+    assert effect["state"] == "confirmed"
+    assert effect["outcome"]["status"] == "tool_error"
+    assert effect["outcome"]["data"]["raw_hash"] != effect["outcome"]["data"]["result_hash"]
+    assert effect["outcome"]["data"]["guardrail"]["decision"] == "tripwire"
+    assert %{"effect_id" => ^id} = terminal(record)
+    assert {:ok, %{status: :failed}} = Continuation.get(c.store, c.id)
+    refute_received {:paid, _}
+  end
+
+  test "an owner lost after a raw receipt rechecks the pure policy, with no tool replay", %{
+    config: c
+  } do
+    parent = self()
+    seen = start_supervised!({Agent, fn -> false end})
+
+    guard =
+      Guardrail.tool_output("receipt", fn part ->
+        if Agent.get_and_update(seen, &{&1, true}) do
+          send(parent, {:rechecked, part.content})
+          {:tripwire, "private"}
+        else
+          send(parent, {:waiting, part.content})
+          receive do: (:finish -> {:tripwire, "private"})
+        end
+      end)
+
+    c = %{c | lease_ms: 1_500}
+    agent = agent([call(2), "done"], [pay(parent)], [guard])
+    opts = [continuation: c]
+    {pid, monitor} = spawn_monitor(fn -> ExAgent.run(agent, "pay", opts) end)
+    assert_receive {:waiting, "raw-private"}, 3_000
+    assert_received {:paid, %{"amount" => 2}}
+    raw = load(c)
+    {_, raw_effect} = tool_effect(raw)
+    assert %{"state" => "confirmed", "outcome" => %{"data" => %{"phase" => "raw"}}} = raw_effect
+
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
+    ref = recover(c, raw)
+    assert {:error, %RunError{reason: @tool_rejection}} = ExAgent.resume(agent, ref, opts)
+    assert_received {:rechecked, "raw-private"}
+    refute_received {:paid, _}
+    assert load(c)["execution"]["state"] == "failed"
+  end
+
+  test "a lost finalize acknowledgement preserves the rejection and skips both callbacks", %{
+    config: c
+  } do
+    parent = self()
+    fault = start_supervised!({Agent, fn -> {"finalize_call", :after} end})
+    c = with_loss(c, fault, lease_ms: 1_500)
+
+    guard =
+      Guardrail.tool_output("receipt", fn _ ->
+        send(parent, :checked) && {:tripwire, "private"}
+      end)
+
+    agent = agent([call(1), "done"], [pay(parent)], [guard])
+    opts = [continuation: c]
+    assert {:error, %RunError{partial: partial}} = ExAgent.run(agent, "pay", opts)
+    token = partial.continuation_checkpoint
+    assert is_map(token)
+    assert_received {:paid, _}
+    assert_received :checked
+
+    assert {:ok, %{replayed: true, record: finalized}} =
+             Continuation.retry_checkpoint(c.store, token)
+
+    assert {_, %{"outcome" => %{"data" => %{"phase" => "final", "guardrail" => %{}}}}} =
+             tool_effect(finalized)
+
+    ref = recover(c, finalized)
+    assert {:error, %RunError{reason: @tool_rejection}} = ExAgent.resume(agent, ref, opts)
+    refute_received {:paid, _}
+    refute_received :checked
+    assert load(c)["execution"]["state"] == "failed"
+  end
+
+  test "a raw receipt with interrupted result hooks closes without replay or disclosure", %{
+    config: c
+  } do
+    parent = self()
+    guard = Guardrail.tool_output("receipt", fn _ -> send(parent, :checked) && :ok end)
+    c = %{c | lease_ms: 1_500}
+    agent = agent([call(1), "done"], [pay(parent)], [guard, %WaitInResultHook{owner: parent}])
+    opts = [continuation: c]
+    {pid, monitor} = spawn_monitor(fn -> ExAgent.run(agent, "pay", opts) end)
+    assert_receive :wrapping, 3_000
+    assert_received {:paid, _}
+    raw = load(c)
+
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
+    ref = recover(c, raw)
+
+    assert {:error,
+            %RunError{reason: :continuation_guardrail_control_unconfirmed, partial: partial}} =
+             ExAgent.resume(agent, ref, opts)
+
+    assert [%{status: :tool_error, content: withheld}] = returns(partial.messages)
+    assert withheld == Tool.Result.withheld()
+    refute_received :wrapping
+    refute_received :checked
+    refute_received {:paid, _}
+    assert load(c)["execution"]["state"] == "failed"
+  end
+
+  test "a guarded return reaches the model and event only with a finalized certificate", %{
+    config: c
+  } do
+    parent = self()
+    guard = Guardrail.tool_output("receipt", fn %{content: "wrapped-private"} -> :ok end)
+
+    agent =
+      agent(
+        [
+          call(1),
+          fn messages, _ ->
+            send(parent, {:model_returns, returns(messages)})
+            "accepted"
+          end
+        ],
+        [pay(parent)],
+        [guard, %Wrap{owner: parent}]
+      )
+
+    on_event = fn
+      %ExAgent.RunEvent{type: :tool_call_finished, data: data} ->
+        send(parent, {:finished, data.return, tool_effect(load(c))})
+
+      _ ->
+        :ok
+    end
+
+    assert {:ok, %{output: "accepted"}} =
+             ExAgent.run_internal(agent, "pay", continuation: c, on_event: on_event)
+
+    assert_received {:finished, %{content: "wrapped-private"}, {id, effect}}
+
+    assert %{"phase" => "final", "guardrail" => %{"decision" => "allow"}} =
+             effect["outcome"]["data"]
+
+    assert_received {:model_returns, [%{content: "wrapped-private", status: :succeeded}]}
+    record = load(c)
+
+    forged =
+      update_in(
+        record,
+        ["execution", "effects", id, "outcome", "data"],
+        &Map.delete(&1, "guardrail")
+      )
+
+    assert {:error, :invalid_record} = Record.validate(forged, key(c))
+  end
+
+  test "a result hook cannot expand the value past the guardrail certification limit", %{
+    config: c
+  } do
+    parent = self()
+    guard = Guardrail.tool_output("receipt", fn _ -> send(parent, :checked) && :ok end)
+    wrap = %Wrap{owner: parent, content: String.duplicate("private", 4_000)}
+    agent = agent([call(9), "done"], [pay(parent)], [guard, wrap])
+    agent = %{agent | max_payload_bytes: 8_192}
+
+    assert {:error, %RunError{reason: {:retention_limit_exceeded, %{boundary: :tool_return}}}} =
+             ExAgent.run(agent, "pay", continuation: c)
+
+    assert_received {:paid, _}
+    assert_received :wrapped
+    refute_received :checked
+
+    assert {_,
+            %{
+              "state" => "confirmed",
+              "outcome" => %{"data" => %{"guardrail" => %{"decision" => "omitted"}}}
+            }} =
+             tool_effect(load(c))
+  end
+
+  test "reconciliation confirms the effect and leaves the returned value subject to its policy",
+       %{config: c} do
+    parent = self()
+    tool = %{pay(parent) | call: fn _ -> send(parent, :effect) && {:unknown, :lost_receipt} end}
+
+    guard =
+      Guardrail.tool_output("receipt", fn part ->
+        send(parent, {:checked, part.content}) && {:tripwire, "private"}
+      end)
+
+    agent = agent([call(3), "done"], [tool], [guard])
+    opts = [continuation: c]
+
+    assert {:error, %RunError{}} = ExAgent.run(agent, "pay", opts)
+    assert_received :effect
+    uncertain = load(c)
+    assert uncertain["execution"]["state"] == "uncertain"
+    {effect_id, _} = tool_effect(uncertain)
+    result = %{"status" => "succeeded", "data" => "host-private"}
+
+    assert {:ok, %{status: :ready, continuation: ref}} =
+             Continuation.reconcile(
+               c.store,
+               c.id,
+               effect_id,
+               result,
+               admin(uncertain, "reconcile")
+             )
+
+    assert {^effect_id, %{"outcome" => %{"data" => %{"phase" => "raw"}}}} = tool_effect(load(c))
+    assert {:error, %RunError{reason: @tool_rejection}} = ExAgent.resume(agent, ref, opts)
+    assert_received {:checked, "host-private"}
+    refute_received :effect
+  end
+
+  test "a deferred return is wrapped and checked on the first claim after supply", %{config: c} do
+    parent = self()
+
+    tool = %{
+      pay(parent)
+      | requires_deferral: true,
+        call: fn _ -> send(parent, :deferred_effect) && {:defer, %{"job" => "payment"}} end
+    }
+
+    guard =
+      Guardrail.tool_output("receipt", fn part ->
+        send(parent, {:checked, part.content})
+        {:tripwire, "private"}
+      end)
+
+    agent = agent([call(7), "done"], [tool], [guard, %Wrap{owner: parent}])
+    opts = [continuation: c]
+    assert {:ok, %{status: :paused}} = ExAgent.run(agent, "pay", opts)
+    assert_received :deferred_effect
+    refute_received :wrapped
+    assert {:ok, [%Continuation.DeferredCall{} = deferred]} = Continuation.pending(c.store, c.id)
+
+    assert {:ok, %{continuation: ref, revision: rev}} =
+             Continuation.supply_result(
+               c.store,
+               deferred,
+               {:succeeded, "supplied-private"},
+               [tool: tool] ++ @review
+             )
+
+    assert {_, %{"outcome" => %{"data" => %{"supplied_revision" => ^rev}}}} = tool_effect(load(c))
+    assert {:error, %RunError{reason: @tool_rejection}} = ExAgent.resume(agent, ref, opts)
+    assert_received :wrapped
+    assert_received {:checked, "wrapped-private"}
+    refute_received :deferred_effect
+  end
+
+  test "C7 chat publishes the validated output on finish and drops a vetoed turn across restarts",
+       %{config: c} do
+    parent = self()
+
+    guard =
+      Guardrail.output("delivery", fn value ->
+        send(parent, {:checked_output, value})
+        if value == "private", do: {:tripwire, "private"}, else: :ok
+      end)
+
+    model = %TestModel{
+      script: [
+        "candidate",
+        "second candidate",
+        fn messages, _ -> send(parent, {:next_request, messages}) && "safe" end
+      ]
+    }
+
+    agent =
+      ExAgent.new(
+        model: model,
+        capabilities: [guard],
+        output_validators: [
+          fn
+            "candidate", _ -> {:ok, "published"}
+            "second candidate", _ -> {:ok, "private"}
+            _, _ -> :ok
+          end
+        ]
+      )
+
+    opts = server_options(c, agent)
+    server = start_supervised!({Server, opts}, id: :chat)
+    assert {:ok, %{output: "published"}} = Server.chat(server, "first")
+    assert_received {:checked_output, "published"}
+    assert %{"output" => %{"decision" => "allow"}} = terminal(load(c))
+    assert load(c)["snapshot"]["accepted_rows"] == [[1, "published"]]
+
+    assert {:error, %RunError{reason: @output_rejection, partial: %{output: nil}}} =
+             Server.chat(server, "rejected")
+
+    assert_received {:checked_output, "private"}
+    record = load(c)
+    assert record["execution"]["state"] == "failed"
+    assert %{"output" => %{"decision" => "tripwire", "value_hash" => hash}} = terminal(record)
+    assert Outcome.hash?(hash)
+    refute record["snapshot"]["message_history"] =~ "second candidate"
+    assert record["snapshot"]["accepted_rows"] == [[1, "published"]]
+
+    assert {:ok, %{items: ["first", "published"]}} =
+             Server.history_page(server, projection: :chat)
+
+    stop_supervised!(:chat)
+    server = start_supervised!({Server, opts}, id: :chat)
+
+    assert {:ok, %{items: ["first", "published"]}} =
+             Server.history_page(server, projection: :chat)
+
+    assert {:ok, %{output: "safe"}} = Server.chat(server, "next")
+    assert_received {:next_request, messages}
+    refute Message.to_json(messages) =~ "second candidate"
+  end
+
+  test "retrying a guarded finish after a lost ACK never rechecks or exposes the candidate", %{
+    config: c
+  } do
+    parent = self()
+    fault = start_supervised!({Agent, fn -> {"finish", :after} end})
+    c = with_loss(c, fault)
+    guard = Guardrail.output("delivery", fn _ -> send(parent, :checked) && :ok end)
+    agent = agent(["visible"], [], [guard])
+    opts = server_options(c, agent)
+    server = start_supervised!({Server, opts}, id: :chat)
+
+    assert {:error, %RunError{partial: %{continuation_checkpoint: token}}} =
+             Server.chat(server, "first")
+
+    assert is_map(token)
+    assert_received :checked
+    assert {:ok, %{items: ["first", nil]}} = Server.history_page(server, projection: :chat)
+    assert :ok = Server.checkpoint(server)
+    assert {:ok, %{items: ["first", "visible"]}} = Server.history_page(server, projection: :chat)
+    refute_received :checked
+  end
+
+  test "handoff destination guards and tool policies over dynamic inventories fail before IO", %{
+    config: c
+  } do
+    parent = self()
+    model = %TestModel{script: [fn _, _ -> send(parent, :model_io) && "done" end]}
+
+    target =
+      ExAgent.new(model: model, capabilities: [Guardrail.output("target", fn _ -> :ok end)])
+
+    root =
+      ExAgent.new(
+        model: model,
+        handoffs: [Handoff.new(id: "target", description: "Target", agent: target)]
+      )
+
+    assert {:error,
+            %RunError{reason: {:unsupported, {:guardrail, :output, :agent_continuation_handoff}}}} =
+             ExAgent.run(root, "go", continuation: c)
+
+    root =
+      ExAgent.new(model: model, capabilities: [Guardrail.tool_output("tool", fn _ -> :ok end)])
+
+    rehydrate = fn _ -> send(parent, :tool_codec) && {:ok, []} end
+
+    assert {:error,
+            %RunError{
+              reason:
+                {:unsupported, {:guardrail, :tool_output, :agent_continuation_rehydrate_tools}}
+            }} =
+             ExAgent.run(root, "go", continuation: Map.put(c, :rehydrate_tools, rehydrate))
+
+    refute_received :model_io
+    refute_received :tool_codec
+    assert {:error, :not_found} = Store.load_record(c.store, :agent, c.id)
+  end
+
+  test "a guardless handoff inherits the originating output policy in a streamed run", %{
+    config: c
+  } do
+    parent = self()
+
+    guard =
+      Guardrail.output("delivery", fn value ->
+        send(parent, {:checked_output, value})
+        {:tripwire, "private"}
+      end)
+
+    transfer = %Part.ToolCall{
+      tool_name: "transfer_to_target",
+      tool_call_id: "transfer",
+      args: %{}
+    }
+
+    destination = agent(["target candidate"], [], [])
+    target = Handoff.new(id: "target", description: "Target", agent: destination)
+
+    origin =
+      ExAgent.new(
+        model: %TestModel{script: [{:tool_calls, [transfer]}]},
+        capabilities: [guard],
+        handoffs: [target]
+      )
+
+    events = origin |> ExAgent.run_stream("route", continuation: c) |> Enum.to_list()
+
+    assert {:error, %RunError{reason: @output_rejection, partial: %{handoff_target: "target"}}} =
+             List.last(events)
+
+    assert_received {:checked_output, "target candidate"}
+    record = load(c)
+    assert record["execution"]["state"] == "failed"
+    assert record["snapshot"]["message_history"] == "[]"
+
+    opts = server_options(c, origin)
+    server = start_supervised!({Server, opts})
+    assert {:ok, %{items: []}} = Server.history_page(server, projection: :chat)
+  end
+
+  @tag :postgres
+  test "PostgreSQL restores withheld effects and accepted chat rows across C7 turns", %{config: c} do
+    parent = self()
+    namespace = "c7-guardrails-pg-#{System.unique_integer([:positive])}"
+    store = Store.scoped({Store.Postgres, ExAgent.TestRepo}, namespace)
+    c = %{c | store: store, durability: :durable}
+    guard = Guardrail.tool_output("receipt", fn _ -> {:tripwire, "private"} end)
+    agent = agent(["published", call(4), "new answer"], [pay(parent)], [guard])
+    opts = server_options(c, agent)
+    server = start_supervised!({Server, opts}, id: :chat)
+    assert {:ok, %{output: "published"}} = Server.chat(server, "first")
+    assert {:ok, %{status: :paused}} = Server.chat(server, "approve", permissions: @ask)
+    review(c, :approve, pay(parent))
+    assert {:error, %RunError{reason: @tool_rejection}} = Server.resume(server)
+    assert_received {:paid, _}
+    record = load(c)
+
+    assert {_, %{"state" => "confirmed", "outcome" => %{"data" => %{"guardrail" => %{}}}}} =
+             tool_effect(record)
+
+    assert record["execution"]["state"] == "failed"
+
+    stop_supervised!(:chat)
+    server = start_supervised!({Server, opts}, id: :chat)
+
+    assert {:ok, %{items: ["first", "published"]}} =
+             Server.history_page(server, projection: :chat)
+
+    assert {:ok, %{output: "new answer"}} = Server.chat(server, "next")
+    refute_received {:paid, _}
+  end
+
+  defp agent(script, tools, capabilities),
+    do: ExAgent.new(model: %TestModel{script: script}, tools: tools, capabilities: capabilities)
+
+  defp call(amount),
+    do:
+      {:tool_calls,
+       [%Part.ToolCall{tool_name: "pay", tool_call_id: "payment", args: %{"amount" => amount}}]}
+
+  defp pay(owner) do
+    Tool.new(
+      name: "pay",
+      takes_ctx: false,
+      parameters_json_schema: %{
+        "type" => "object",
+        "properties" => %{"amount" => %{"type" => "integer"}},
+        "required" => ["amount"]
+      },
+      call: fn args -> send(owner, {:paid, args}) && "raw-private" end
+    )
+  end
+
+  defp config(store) do
+    %{
+      store: store,
+      id: "conversation",
+      durability: :ephemeral,
+      expires_at: nil,
+      lease_ms: 60_000,
+      definition: %{"id" => "agent", "version" => "1"},
+      policy: %{"id" => "payments", "version" => "1"},
+      model_ref: %{"id" => "test", "version" => "1"},
+      model_codec: %{
+        dump: fn m -> {:ok, %{"index" => m.index}} end,
+        load: fn m, %{"index" => i} -> {:ok, %{m | index: i}} end
+      }
+    }
+  end
+
+  defp server_options(c, agent),
+    do: [
+      agent: agent,
+      agent_id: c.id,
+      namespace: c.store.namespace,
+      store: c.store,
+      continuation: Map.drop(c, [:store, :id])
+    ]
+
+  defp with_loss(c, fault, opts \\ []) do
+    store = Store.scoped({Loss, {__MODULE__, fault}}, c.store.namespace)
+    c |> Map.put(:store, store) |> Map.merge(Map.new(opts))
+  end
+
+  defp review(c, action, tool) do
+    assert {:ok, [approval]} = Continuation.pending(c.store, c.id)
+
+    assert {:ok, %{continuation: ref}} =
+             Continuation.decide(c.store, approval, action, [tool: tool] ++ @review)
+
+    ref
+  end
+
+  defp admin(record, operation_id) do
+    [record_id: record["record_id"], revision: record["revision"], operation_id: operation_id] ++
+      @review
+  end
+
+  defp recover(c, record) do
+    Process.sleep(
+      max(0, record["execution"]["lease_until"] - System.system_time(:millisecond) + 1)
+    )
+
+    assert {:ok, %{status: :ready, continuation: ref}} =
+             Continuation.recover(c.store, c.id, admin(record, "recover"))
+
+    ref
+  end
+
+  defp key(c), do: {c.store.namespace, :agent, c.id}
+
+  defp load(c) do
+    assert {:ok, record} = Store.load_record(c.store, :agent, c.id)
+    record
+  end
+
+  defp frame(record), do: record["execution"]["progress"]["runtime"]
+  defp terminal(record), do: record["execution"]["progress"]["guardrail_terminal"]
+
+  defp tool_effect(record),
+    do: Enum.find(record["execution"]["effects"], fn {_, e} -> e["intent"]["kind"] == "tool" end)
+
+  defp returns(messages),
+    do: for(%Request{parts: parts} <- messages, %Part.ToolReturn{} = p <- parts, do: p)
+end

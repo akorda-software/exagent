@@ -571,7 +571,8 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   efectivos y el retorno confirmado tras los hooks. Se comprueban también las
   ediciones del aprobador vivo. El primer tripwire corta la cadena y produce
   un evento v2 y telemetría con nombre y etapa. El código de diagnóstico solo
-  se conserva en el error. Las llamadas ya despachadas conservan su resultado.
+  se conserva en el error y, en C7, en el veredicto acotado del diario.
+  Las llamadas ya despachadas conservan el acuse de su efecto.
 - Los checks de entrada de tool ven claves JSON string a toda profundidad.
   El owner consulta el cierre atómico al conceder cada despacho. Un Server
   vivo con guardrails solo incorpora al historial los turnos exitosos.
@@ -1335,6 +1336,27 @@ petición del sucesor. La vista portable acotada y el modelo del origen
 quedan en el mismo registro. La reanudación compara el catálogo y verifica
 la evidencia antes de reclamar. Las aprobaciones, la autoridad y el ledger
 mantienen los identificadores del run.
+
+*Guardrails del agente.* Frame3 registra el binding de la cadena ordenada de
+reglas y la referencia `:policy`. El host versiona el código y los datos de
+los checks. La reanudación verifica la huella antes de reclamar. Un destino
+con reglas necesita su propia vinculación y se rechaza con
+`{:unsupported, {:guardrail, stage, :agent_continuation_handoff}}`.
+Los destinos sin reglas heredan la política del origen.
+
+La tool comprueba los argumentos aprobados antes del intent. El certificado
+liga la huella de la política al digest de los argumentos JSON exactos.
+El outcome raw mantiene el acuse del efecto. La finalización de la call
+confirma el veredicto y el hash del retorno entregado. Una denegación de
+salida conserva el acuse y sustituye el contenido por un aviso fijo.
+Recuperar un raw vuelve a comprobar una política pura si puede reconstruir
+el valor sin hooks. Si no, el retorno queda vetado con control no confirmado.
+
+El CAS `finish` liga la decisión de salida a la respuesta confirmada del
+modelo y al valor que vio el guardrail. Un veto con los efectos asentados
+cierra como `:failed`. El snapshot recorta la historia al prefijo aceptado y
+retiene sus filas. La aceptación puede añadir la fila del resultado en el
+mismo CAS. El lector mantiene los Frame3 existentes sin los campos nuevos.
 
 *Resultado del run.* `status: :paused` no es final. `continuation` es la referencia
 `%{version: 1, id, record_id, revision, run_id, attempt_id}`; `attempt_id` cambia en cada claim.
@@ -2135,6 +2157,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-26 — Guardrails de tools y de salida en C7 (ola 16)
+
+- **Problema.** Frame3 rechazaba los tres stages tras la entrada. Composition y Flow ya certificaban los de tool.
+- **Decisión.** Usar la referencia `:policy` y la cadena de reglas como binding de Frame3. Ligar el intent a los argumentos aprobados. Certificar el retorno después del acuse. Confirmar la salida con `finish` y las filas aceptadas.
+- **Alternativas.** Persistir el cuerpo vetado como salida aceptada dejaría contenido disponible tras un restart. Repetir result hooks para comprobar un raw podría repetir sus efectos. El diario conserva el acuse y cierra con una proyección segura.
+- **Impacto y migración.** Campos opcionales en Frame3. Los registros anteriores conservan su política. Un cambio de binding da `:continuation_guardrail_policy_changed`. Rechazo tipado para destinos con reglas y para tool guards con delegación o rehidratación propia.
+- **Evidencia.** `continuation_guardrail_test.exs` cubre edición, veto, pérdida de acuse, pérdida de dueño, chat restaurado, traspaso y reconciliación.
 
 ### 2026-11-26 — Plazo de los acuses de cuota (ola 16)
 

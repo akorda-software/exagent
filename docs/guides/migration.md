@@ -1134,6 +1134,26 @@ A deadline can follow dispatch. Read the reported usage and any diagnostic
 reply from `error.partial`. Reconcile an open C7 intent before resuming.
 [Provider quotas](models-and-limits.md#share-a-provider-quota-across-runs)
 
+### Version guardrail policies for C7
+
+Root agent continuations now support `Guardrail.tool_input/2`,
+`Guardrail.tool_output/2` and `Guardrail.output/2`. Mark a code or configuration
+change with a new continuation `:policy` version. Keep the old policy and
+guardrail inventory available for outstanding runs. Resume detects a changed
+binding with `:continuation_guardrail_policy_changed`. Existing 2.x and
+candidate records restore under their original definitions. Enable the new
+stages on a fresh run.
+
+Persisted approval edits are checked against tool-input policy on resume,
+before dispatch. A settled tool or output veto ends at `:failed`. The
+effect journal retains confirmed outcomes. Chat pages carry forward only
+accepted turns, including after restart.
+
+A C7 handoff destination with guardrails fails admission with
+`{:unsupported, {:guardrail, stage, :agent_continuation_handoff}}`. Root
+tool guards also reject durable delegation and custom tool rehydration
+with their own boundaries. [Durability guide](durability-and-approvals.md#bind-guardrails-to-a-continuation)
+
 ### Approvals and continuation administration
 
 Persisted approvals have one review inbox, one reply and per-call decisions.

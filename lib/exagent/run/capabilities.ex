@@ -220,7 +220,6 @@ defmodule ExAgent.Run.Capabilities do
   def durable_guardrails(rules, boundary) do
     allowed =
       case boundary do
-        :agent_continuation -> [:input]
         :composition -> [:tool_input, :tool_output]
         :agent_continuation_delegate -> []
       end

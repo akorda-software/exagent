@@ -34,6 +34,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   authenticating the peer. Propagation excludes baggage.
   [Migration](guides/migration.md#rotate-mcp-credentials-and-propagate-trace-context)
 
+- Root Frame3 runs bind tool and output guardrails to the versioned policy.
+  Tool checks cover approved arguments, including edits, and certified
+  returns. A veto preserves any confirmed effect and leaves the chat
+  candidate unpublished. Settled vetoes close as `:failed`. Resume with
+  the original policy. Guarded handoff destinations return a typed error.
+  [Migration](guides/migration.md#version-guardrail-policies-for-c7)
+
 - MCP discovery imports object `outputSchema` declarations. A successful
   result returns the validated map. Invalid structured data in a complete,
   correlated result yields a confirmed `:tool_error`. Lost acknowledgements

@@ -682,7 +682,7 @@ agent = ExAgent.new(model: model, tools: [pay], capabilities: [limit])
 |---|---|---|
 | `Guardrail.input/2` | New user's normalized text or multipart content | Once per logical run, before the first model request. An input trip spends zero model requests. |
 | `Guardrail.output/2` | Final text, struct or output-function value | After schema checks, output validators and the output function have accepted the candidate. A trip fails delivery without a retry. |
-| `Guardrail.tool_input/2` | Function `ToolCall` with decoded arguments | After all preparation hooks and schema checks, before permissions, approval and dispatch. Changed arguments from a live reviewer are checked again. |
+| `Guardrail.tool_input/2` | Function `ToolCall` with decoded arguments | After preparation and schema checks. Live runs check before approval and again after an edit. Root C7 runs check the approved arguments, including any edit, before the dispatch intent. |
 | `Guardrail.tool_output/2` | Confirmed `ToolReturn` | After the tool and its after-hooks, before another model request. The effect stays confirmed. |
 
 Each stage runs in declaration order, including rules returned by a capability's
@@ -720,15 +720,23 @@ can complete. A dispatch still waiting for the batch owner's grant when the
 trip closes admission receives a `:not_executed` return. A trip suppresses
 subsequent model requests.
 
-With an agent continuation (Frame3), a root input check runs before opening
-the record. A resume continues the same input. The format has no failed-run
-certificate or tool-batch control journal. It refuses output and tool policies
-before opening the record. Frame3 delegated agents refuse all four stages.
-Composition and Flow support both tool stages through the call journal.
-Input and final output decisions have no durable step certificate there.
-Unsupported policies return `{:unsupported, {:guardrail, stage, boundary}}`,
-where the boundary is `:agent_continuation`, `:agent_continuation_delegate`
-or `:composition`. Version durable policy bindings when changing a check.
+Root agent continuations support all four stages. The input check runs before
+the record opens, once per logical run. The binding uses the configured
+`:policy` reference and the ordered stage and name of each rule.
+The host versions the policy when its code or settings change.
+Tool output refusals retain the effect receipt and deliver only a fixed notice.
+A rejected final value has no accepted chat row.
+[C7 policy binding](durability-and-approvals.md#bind-guardrails-to-a-continuation)
+
+Guarded C7 handoff destinations fail before admission with
+`{:unsupported, {:guardrail, stage, :agent_continuation_handoff}}`. The origin's
+rules apply across guardless destinations. Frame3 delegated agents refuse all
+four stages with boundary `:agent_continuation_delegate`. Tool guardrails in a
+root with durable delegation or custom rehydration use the boundaries
+`:agent_continuation_delegation` and `:agent_continuation_rehydrate_tools`.
+Composition and Flow certify both tool stages through the call journal.
+Their input and final output policies return the same tuple with boundary
+`:composition`.
 
 ## Keep tool results and loops in check
 

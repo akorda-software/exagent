@@ -13,6 +13,13 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Guardrails C7 (ola 16, punto 4).** Frame3 liga la política al intent y al
+  retorno, conserva el acuse del efecto y certifica la salida en `finish`.
+  Un veto conserva las filas anteriores del chat. Las pruebas cubren
+  ediciones, recuperación, traspaso, compatibilidad 2.x y PostgreSQL privado.
+  Los destinos con guardrails requieren vinculación propia.
+  [Migración](../guides/migration.md#version-guardrail-policies-for-c7)
+
 - **Historial aceptado de chat (ola 16, punto 2).** El snapshot v4
   guarda filas aceptadas acotadas. C7 confirma la proyección en
   `finish` y recupera el mismo comando tras perder el acuse. La vista

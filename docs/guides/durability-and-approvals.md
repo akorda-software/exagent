@@ -202,6 +202,37 @@ For a workflow step, only the sequence owner or the registered live Flow
 branch for the current attempt can certify its admission refusal. The
 Writer also checks the step cursor, earlier effects and worker drain.
 
+### Bind guardrails to a continuation
+
+Put pure decision functions in the origin agent's `:capabilities`. For
+tool and output guards, C7 binds the continuation's `:policy` ID and version
+and the ordered guardrail stages and names. Give changed callback code or
+captured settings a new policy version. Resume a pending run with the
+definition and policy that created it. A mismatch returns
+`:continuation_guardrail_policy_changed` before a claim or a model codec call.
+
+An approved tool edit goes through schema validation and the tool-input
+guard before the dispatch intent. A veto creates a `:not_executed` return.
+For output guards on tools, C7 records the raw effect before the result hooks.
+It certifies the checked return in the finalization CAS. The final return
+contains only a fixed notice if the guard trips. Reconciliation and deferral
+supply confirm the effect and leave its returned data subject to the guard.
+For a supplied result, the first claim after its own receipt can run the
+result hooks before the guard.
+
+Recovery can recheck a retained raw value when the run has no result hooks.
+If a hook's checked result is unavailable, the receipt stays confirmed and
+the run fails with `:continuation_guardrail_control_unconfirmed`. An already
+finalized guard verdict is recovered from the journal.
+
+The final output check receives the value after validation. `finish`
+certifies the decision and, on success, saves any bounded accepted chat row
+in the same revision. A settled veto ends the run with status `:failed`.
+The snapshot retains the previously accepted history and the journal
+retains the confirmed effects. If another effect is uncertain or deferred,
+resolve it before the failed run can close. A lost `finish` acknowledgement
+can be recovered by retrying that exact checkpoint.
+
 ### Recover a persisted handoff
 
 A catalog-enabled Frame 3 keeps the authorized transfer and its batch
@@ -343,6 +374,8 @@ written in either case. The model's tool call in the history is not
 rewritten: the model sees the result of the edited call. The authorizer
 receives `:edit` instead of `:approve`, with `:original_args` and `:args` in
 its target, so a policy can approve without allowing edits.
+In a root C7 run with a tool-input guard, approval records the reviewed
+arguments. Resume checks those exact arguments before writing the intent.
 
 A denial is per call. To stop the whole run, use `:cancel`. A request that no
 longer matches the record returns `{:error, :stale_request}`, including a

@@ -482,25 +482,17 @@ defmodule ExAgent.GuardrailTest do
   defp step(agent),
     do: Map.merge(refs(), %{id: "A", agent: agent, output_ref: %{id: "output", version: "1"}})
 
-  test "Frame3 guards the initial prompt before a claim and refuses unsupported stages before IO",
-       %{store: store} do
+  test "Frame3 guards the initial prompt before a claim", %{store: store} do
     config = Map.merge(config(store, "agent"), refs())
+    agent = ExAgent.new(model: model([]), capabilities: [Guardrail.input("bound", &trip/1)])
 
-    for stage <- [:input, :output, :tool_input, :tool_output] do
-      agent =
-        ExAgent.new(model: model([]), capabilities: [apply(Guardrail, stage, ["bound", &trip/1])])
+    assert {:error,
+            %RunError{
+              reason: {:guardrail_tripped, "bound", :input, "policy_code"},
+              partial: %{request_count: 0}
+            }} = ExAgent.run(agent, "go", continuation: config)
 
-      assert {:error, %RunError{reason: reason, partial: %{request_count: 0}}} =
-               ExAgent.run(agent, "go", continuation: config)
-
-      assert reason ==
-               if(stage == :input,
-                 do: {:guardrail_tripped, "bound", :input, "policy_code"},
-                 else: {:unsupported, {:guardrail, stage, :agent_continuation}}
-               )
-
-      refute match?({:ok, _}, Store.load_record(store, :agent, "agent"))
-    end
+    assert {:error, :not_found} = Store.load_record(store, :agent, "agent")
   end
 
   for stage <- [:tool_input, :tool_output] do

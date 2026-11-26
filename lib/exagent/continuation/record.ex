@@ -14,13 +14,13 @@ defmodule ExAgent.Continuation.Record do
   alias ExAgent.{RuntimeIdentity, Tool.JSON}
   alias ExAgent.Server.Snapshot
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
-  alias ExAgent.Continuation.{Approval, Budget, Frame, Outcome}
+  alias ExAgent.Continuation.{Approval, Budget, Frame, GuardrailEvidence, Outcome}
 
   @max_bytes 8 * 1024 * 1024
   @max_timestamp 9_223_372_036_854_775_807
   @fields ~w(record_version record_id key revision snapshot execution receipts created_at updated_at)
   @execution_fields ~w(execution_version continuation_id run_id request_id definition policy model_ref state owner_id attempt_id fence lease_until deadline_at expires_at progress effects)
-  @states ~w(ready claimed pending uncertain completed denied expired cancelled)
+  @states ~w(ready claimed pending uncertain completed failed denied expired cancelled)
 
   def max_bytes, do: @max_bytes
 
@@ -190,9 +190,6 @@ defmodule ExAgent.Continuation.Record do
          true <- handoff_frame?(record["execution"]["progress"]["runtime"]),
          true <- structural_consistent?(record),
          true <- receipts?(record["receipts"], record["revision"]),
-         true <-
-           record["execution"]["progress"]["runtime"]["frame_version"] in [10, 11] or
-             Enum.all?(record["receipts"], fn {_, receipt} -> receipt["state"] != "failed" end),
          true <- ExAgent.Continuation.Retry.authorizations_valid?(record),
          true <- receipt_capacity?(record),
          {:ok, normalized} <- JSON.normalize(record),
@@ -776,7 +773,7 @@ defmodule ExAgent.Continuation.Record do
       nullable_timestamp?(e["deadline_at"]) and nullable_timestamp?(e["expires_at"]) and
       is_map(e["progress"]) and Budget.valid?(e["progress"]["active_budget"]) and
       approvals?(e) and effects?(e["effects"]) and ExAgent.Continuation.Retry.valid?(e) and
-      tree_slots?(e) and owner_fields?(e) and
+      GuardrailEvidence.valid_execution?(e) and tree_slots?(e) and owner_fields?(e) and
       state_consistent?(e)
   end
 
@@ -842,7 +839,7 @@ defmodule ExAgent.Continuation.Record do
         positive?(r["revision"]) and r["revision"] <= revision and
         text?(r["operation"]) and text?(r["actor_id"]) and
         (is_nil(r["attempt_id"]) or text?(r["attempt_id"])) and
-        text?(r["continuation_id"]) and text?(r["run_id"]) and r["state"] in ["failed" | @states]
+        text?(r["continuation_id"]) and text?(r["run_id"]) and r["state"] in @states
     end)
   end
 
@@ -894,14 +891,9 @@ defmodule ExAgent.Continuation.Record do
 
   # Keep room to revoke an owner, reconcile every uncertain intent and close the
   # record. Admission must not use the receipts needed to save known outcomes.
-  def receipt_reserve(%{"state" => state}) when state in ~w(completed denied expired cancelled),
-    do: 0
-
-  def receipt_reserve(%{
-        "state" => "failed",
-        "progress" => %{"runtime" => %{"frame_version" => durable_version}}
-      })
-      when durable_version in [10, 11], do: 0
+  def receipt_reserve(%{"state" => state})
+      when state in ~w(completed failed denied expired cancelled),
+      do: 0
 
   def receipt_reserve(e) do
     pending =
@@ -1051,7 +1043,7 @@ defmodule ExAgent.Continuation.Record do
               Enum.any?(approvals, fn {_, a} -> a["decision"]["action"] == "deny" end)
 
             # 3.0 decisions are per call: a denial no longer ends the run.
-            state when state in ~w(ready claimed completed) ->
+            state when state in ~w(ready claimed completed failed) ->
               Enum.all?(approvals, fn {_, a} -> Approval.decided?(a) end)
 
             _ ->

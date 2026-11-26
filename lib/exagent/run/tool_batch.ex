@@ -7,7 +7,7 @@ defmodule ExAgent.Run.ToolBatch do
   alias ExAgent.Tool.Identity
   alias ExAgent.Message.Request
   alias ExAgent.ExecutionScope
-  alias ExAgent.Continuation.{HandoffJournal, Writer}
+  alias ExAgent.Continuation.{GuardrailEvidence, HandoffJournal, Writer}
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run
   alias ExAgent.Run.{Handoff, Loop, Output, Result, ToolExecution}
@@ -41,10 +41,18 @@ defmodule ExAgent.Run.ToolBatch do
   defp execute_tool_calls(fn_calls, state) do
     case check_tool_calls_limit(state, length(fn_calls)) do
       :ok ->
-        {parts, controls, transfer, state} = execute_function_tools(fn_calls, state)
+        {parts, controls, transfer, timing, state} = execute_function_tools(fn_calls, state)
 
         {parts, checkpoint_error} =
           Writer.settle(state.continuation, state, parts, controls)
+
+        parts =
+          if settlement_unconfirmed?(checkpoint_error) &&
+               GuardrailEvidence.active?(state, :tool_output),
+             do: withhold_unconfirmed(parts),
+             else: parts
+
+        if state.continuation_guardrail_policy, do: publish_returns(parts, timing, state)
 
         inputs =
           Enum.zip(parts, controls)
@@ -87,13 +95,15 @@ defmodule ExAgent.Run.ToolBatch do
 
         cond do
           error ->
-            Run.fail(
-              Run.append_returns(
-                state,
-                Enum.reject(parts, &(&1.status in [:pending, :deferred]))
-              ),
-              error
-            )
+            state =
+              Run.append_returns(state, Enum.reject(parts, &(&1.status in [:pending, :deferred])))
+
+            verdict =
+              if state.continuation_guardrail_policy &&
+                   not settlement_unconfirmed?(checkpoint_error),
+                 do: :tool
+
+            Run.fail_guardrail(state, error, verdict)
 
           # An approval or a deferred call waits; the batch resumes when all resolve.
           Enum.any?(parts, &(&1.status in [:pending, :deferred])) ->
@@ -113,6 +123,15 @@ defmodule ExAgent.Run.ToolBatch do
       {:error, reason} ->
         Run.fail_before_tools(state, fn_calls, reason)
     end
+  end
+
+  defp settlement_unconfirmed?(error),
+    do: error not in [nil, :continuation_guardrail_control_unconfirmed]
+
+  defp withhold_unconfirmed(parts) do
+    Enum.map(parts, fn part ->
+      if part.status in [:pending, :deferred], do: part, else: GuardrailEvidence.withhold(part)
+    end)
   end
 
   defp recover_transfer(%{handoff_journal: nil}, _parts, transfer), do: {:ok, transfer}
@@ -263,13 +282,14 @@ defmodule ExAgent.Run.ToolBatch do
 
                                 {part, _, _} = Handoff.outcome(outcome)
 
-                                if part.status == :succeeded,
-                                  do:
-                                    Observability.content(
-                                      operation,
-                                      :tool_result,
-                                      ExAgent.Tool.Content.preview(part.content)
-                                    )
+                                if part.status == :succeeded and
+                                     not GuardrailEvidence.active?(state, :tool_output),
+                                   do:
+                                     Observability.content(
+                                       operation,
+                                       :tool_result,
+                                       ExAgent.Tool.Content.preview(part.content)
+                                     )
 
                                 outcome
                               end
@@ -345,8 +365,9 @@ defmodule ExAgent.Run.ToolBatch do
 
     batch_duration = System.monotonic_time() - batch_started
 
-    {parts, controls, transfer} =
-      Enum.reduce(results, {[], [], nil}, fn {task_result, call}, {parts, controls, transfer} ->
+    {parts, controls, transfer, timing} =
+      Enum.reduce(results, {[], [], nil, []}, fn {task_result, call},
+                                                 {parts, controls, transfer, timing} ->
         {outcome, duration, duration_measured?} =
           case task_result do
             {:ok, {outcome, duration}} ->
@@ -357,39 +378,48 @@ defmodule ExAgent.Run.ToolBatch do
           end
 
         {part, retry?, error} = Handoff.outcome(outcome)
+        timing = [{duration, duration_measured?} | timing]
 
-        # A call waiting for approval finishes in the attempt that executes it.
-        tool = Identity.name(ToolExecution.find_tool(state, call.tool_name))
-        reference = Identity.call_ref(state.run_id, state.model_request_id, call.tool_call_id)
-
-        if part.status != :pending,
-          do:
-            Run.emit(state, :tool_call_finished, %{
-              tool: tool,
-              call_ref: reference,
-              return: %{
-                part
-                | content:
-                    if(part.status != :deferred, do: ExAgent.Tool.Content.preview(part.content))
-              },
-              duration_measured: duration_measured?,
-              duration_ms: System.convert_time_unit(duration, :native, :millisecond)
-            })
-
-        ExAgent.Telemetry.execute([:tool, :stop], %{duration: duration}, %{
-          tool_name: tool,
-          call_ref: reference,
-          run_id: state.run_id,
-          agent: state.agent.name,
-          status: part.status,
-          duration_measured: duration_measured?,
-          success: part.status == :succeeded
-        })
-
-        {[part | parts], [{retry?, error} | controls], Handoff.transfer(outcome) || transfer}
+        {[part | parts], [{retry?, error} | controls], Handoff.transfer(outcome) || transfer,
+         timing}
       end)
 
-    {Enum.reverse(parts), Enum.reverse(controls), transfer, state}
+    parts = Enum.reverse(parts)
+    timing = Enum.reverse(timing)
+    if is_nil(state.continuation_guardrail_policy), do: publish_returns(parts, timing, state)
+    {parts, Enum.reverse(controls), transfer, timing, state}
+  end
+
+  defp publish_returns(parts, timing, state) do
+    Enum.each(Enum.zip(parts, timing), fn {part, {duration, duration_measured?}} ->
+      # A call waiting for approval finishes in the attempt that executes it.
+      tool = Identity.name(ToolExecution.find_tool(state, part.tool_name))
+      reference = Identity.call_ref(state.run_id, state.model_request_id, part.tool_call_id)
+
+      if part.status != :pending,
+        do:
+          Run.emit(state, :tool_call_finished, %{
+            tool: tool,
+            call_ref: reference,
+            return: %{
+              part
+              | content:
+                  if(part.status != :deferred, do: ExAgent.Tool.Content.preview(part.content))
+            },
+            duration_measured: duration_measured?,
+            duration_ms: System.convert_time_unit(duration, :native, :millisecond)
+          })
+
+      ExAgent.Telemetry.execute([:tool, :stop], %{duration: duration}, %{
+        tool_name: tool,
+        call_ref: reference,
+        run_id: state.run_id,
+        agent: state.agent.name,
+        status: part.status,
+        duration_measured: duration_measured?,
+        success: part.status == :succeeded
+      })
+    end)
   end
 
   # The live worker reads request history only through the context of a tool
@@ -598,7 +628,11 @@ defmodule ExAgent.Run.ToolBatch do
           end
 
         provisional =
-          ToolExecution.withhold_unchecked(part, ToolExecution.find_tool(state, part.tool_name))
+          ToolExecution.provisional_return(
+            part,
+            ToolExecution.find_tool(state, part.tool_name),
+            state
+          )
 
         confirmed = Map.put(confirmed, part.tool_call_id, provisional)
         state = batch_progress(state, calls, confirmed)

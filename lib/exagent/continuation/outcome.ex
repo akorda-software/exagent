@@ -83,12 +83,14 @@ defmodule ExAgent.Continuation.Outcome do
 
   def valid?(%{"runtime_outcome_version" => 1} = data) do
     fields = ~w(runtime_outcome_version phase raw_hash result_hash)
-    fields = if Map.has_key?(data, "control"), do: ["control" | fields], else: fields
+    fields = fields ++ Enum.filter(~w(control guardrail), &Map.has_key?(data, &1))
 
     Record.exact?(data, fields) and
       data["phase"] in ~w(raw final) and hash?(data["raw_hash"]) and hash?(data["result_hash"]) and
       (data["phase"] == "final" or data["raw_hash"] === data["result_hash"]) and
-      control_valid?(data)
+      control_valid?(data) and
+      (not Map.has_key?(data, "guardrail") or
+         (data["phase"] == "final" and is_map(data["guardrail"])))
   end
 
   def valid?(_), do: false
@@ -101,6 +103,9 @@ defmodule ExAgent.Continuation.Outcome do
         "retry" => retry,
         "fatal" => not retry and not is_nil(error)
       })
+
+  def with_guardrail(outcome, nil), do: outcome
+  def with_guardrail(outcome, cert), do: put_in(outcome, ~w(data guardrail), cert)
 
   defp control_valid?(%{"control" => control, "phase" => "final"}) do
     Record.exact?(control, ~w(retry fatal)) and
@@ -163,7 +168,8 @@ defmodule ExAgent.Continuation.Outcome do
 
   def supplied?(data) do
     is_map(data) and hash?(data["deferred_hash"]) and data["phase"] == "raw" and
-      valid?(Map.delete(data, "deferred_hash"))
+      (not Map.has_key?(data, "supplied_revision") or Record.positive?(data["supplied_revision"])) and
+      valid?(Map.drop(data, ~w(deferred_hash supplied_revision)))
   end
 
   def tagged?(data), do: is_map(data) and Map.has_key?(data, "runtime_outcome_version")

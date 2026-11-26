@@ -19,6 +19,13 @@ defmodule ExAgent.Guardrail do
   Checks are trusted host functions. Keep them side-effect free. The output
   guard gates final delivery. Stream previews and partial histories can
   already contain the candidate. Tool output runs after a confirmed effect.
+
+  In a root agent continuation, checks for tool arguments, tool returns and
+  final output are bound to the continuation's versioned `:policy` and to
+  the ordered rule names and stages. Bump that version when changing a
+  check's code or captured configuration. A resumed run requires its original
+  policy. An argument guard checks the effective approved arguments before
+  dispatch, including any review edit.
   """
   use ExAgent.Capability
   alias ExAgent.Options

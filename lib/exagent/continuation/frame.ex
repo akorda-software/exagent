@@ -5,6 +5,7 @@ defmodule ExAgent.Continuation.Frame do
   alias ExAgent.Continuation.{
     Approval,
     Authority,
+    GuardrailEvidence,
     HandoffCatalog,
     HandoffJournal,
     Outcome,
@@ -54,7 +55,10 @@ defmodule ExAgent.Continuation.Frame do
         "output_fingerprint" => if(state.run_step == 0, do: nil, else: output_hash)
       }
 
-      frame = HandoffJournal.put(frame, state.handoff_journal)
+      frame =
+        frame
+        |> HandoffJournal.put(state.handoff_journal)
+        |> GuardrailEvidence.put(state.continuation_guardrail_policy)
 
       if state.parent_run_id do
         with :ok <- validate(frame), do: {:ok, frame}
@@ -203,6 +207,7 @@ defmodule ExAgent.Continuation.Frame do
            ) and frame["frame_version"] == 3,
          :ok <- scope_version(frame),
          true <- HandoffJournal.valid?(frame),
+         true <- GuardrailEvidence.frame?(frame),
          true <- frame["cursor"] in ~w(request response batch finish),
          true <- Record.text?(frame["run_id"]),
          true <-
@@ -234,7 +239,9 @@ defmodule ExAgent.Continuation.Frame do
 
   defp fields(%{"frame_version" => 3} = frame),
     do:
-      @fields ++ ["model_binding"] ++ Enum.filter(~w(children handoff), &Map.has_key?(frame, &1))
+      @fields ++
+        ["model_binding"] ++
+        Enum.filter(~w(children handoff guardrail_policy), &Map.has_key?(frame, &1))
 
   defp fields(_), do: @fields
 
@@ -1551,6 +1558,7 @@ defmodule ExAgent.Continuation.Frame do
     frame = record["execution"]["progress"]["runtime"]
 
     with :ok <- validate(frame),
+         {:ok, guardrail_policy} <- restore_guardrail_policy(state, record, config, frame),
          :ok <- restore_graph(record, frame),
          :ok <- children_valid(record, frame),
          :ok <- outcomes_valid(frame),
@@ -1571,6 +1579,7 @@ defmodule ExAgent.Continuation.Frame do
            | messages: messages,
              run_id: frame["run_id"],
              root_run_id: frame["run_id"],
+             continuation_guardrail_policy: guardrail_policy,
              first_new_message_index: frame["first_new_message_index"]
          },
          {:ok, state} <- HandoffJournal.restore(state, frame, record, config),
@@ -1650,6 +1659,12 @@ defmodule ExAgent.Continuation.Frame do
   rescue
     _ -> {:error, :invalid_continuation_frame}
   end
+
+  defp restore_guardrail_policy(_state, %{trusted_tree_record: _}, _config, _frame),
+    do: {:ok, nil}
+
+  defp restore_guardrail_policy(state, _record, config, frame),
+    do: GuardrailEvidence.verify(state.guardrails, config.policy, frame)
 
   defp validate_current_call_ids(%{"cursor" => cursor}, messages)
        when cursor in ["response", "batch"],
@@ -1990,19 +2005,27 @@ defmodule ExAgent.Continuation.Frame do
   end
 
   def outcome(frame, id) do
+    with %Message.Part.ToolReturn{} = part <- outcome_evidence(frame, id),
+         :ok <- executable([%Message.Request{parts: [part]}]),
+         do: part
+  end
+
+  # An omission can prove the effect even though its return cannot be replayed.
+  def outcome_evidence(frame, id) do
     case frame["outcomes"][id] do
       nil ->
         nil
 
       bytes ->
-        with {:ok,
-              [%Message.Request{parts: [%Message.Part.ToolReturn{tool_call_id: ^id} = part]}]} <-
-               Message.from_json(bytes),
-             :ok <- executable([%Message.Request{parts: [part]}]) do
-          part
-        else
-          {:error, _} = error -> error
-          _ -> {:error, :invalid_continuation_frame}
+        case Message.from_json(bytes) do
+          {:ok, [%Message.Request{parts: [%Message.Part.ToolReturn{tool_call_id: ^id} = part]}]} ->
+            part
+
+          {:error, _} = error ->
+            error
+
+          _ ->
+            {:error, :invalid_continuation_frame}
         end
     end
   end
@@ -2418,6 +2441,7 @@ defmodule ExAgent.Continuation.Frame do
 
     with :ok <- validate(frame),
          :ok <- graph_evidence(record),
+         :ok <- check_active_guardrail_policy(agent, config, record, frame),
          :ok <- HandoffJournal.check_server_catalog(agent, config, frame),
          true <-
            Enum.all?(
@@ -2436,6 +2460,17 @@ defmodule ExAgent.Continuation.Frame do
   rescue
     _ -> {:error, :model_state_not_restorable}
   end
+
+  defp check_active_guardrail_policy(%ExAgent{} = agent, config, record, frame) do
+    if record["execution"]["state"] in ~w(ready pending claimed uncertain) do
+      rules = ExAgent.Run.Capabilities.guardrails!(agent.capabilities)
+      with {:ok, _} <- GuardrailEvidence.verify(rules, config.policy, frame), do: :ok
+    else
+      :ok
+    end
+  end
+
+  defp check_active_guardrail_policy(_, _, _, _), do: :ok
 
   defp load_model(model, data, %{model_codec: %{load: load}}) when is_function(load, 2) do
     case load.(model, data) do

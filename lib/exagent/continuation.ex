@@ -51,7 +51,8 @@ defmodule ExAgent.Continuation do
   Status of a run as `get/2` and `list_runs/2` report it. `:executing` is a
   claimed record with an admitted intent or callback whose outcome is
   unconfirmed; `:approved` is a ready record whose current revision was written
-  by `decide/4` or `supply_result/4`. `:denied` is only read from 2.x records.
+  by `decide/4` or `supply_result/4`. A Frame3 guardrail failure with settled
+  effects is `:failed`. `:denied` is only read from 2.x records.
   """
   @type run_status ::
           :ready
@@ -853,7 +854,9 @@ defmodule ExAgent.Continuation do
   `"denied"`, `"failed"` or `"not_executed"`. `"tool_error"` confirms a domain
   failure the model sees, like a tool's `{:tool_error, message}`. A supplied
   success is checked against the result schema bound to a new tool intent.
-  A mismatch is recorded as a confirmed `"tool_error"`. The operation receipt
+  A mismatch is recorded as a confirmed `"tool_error"`. With a tool-output
+  guard the result stays at the raw boundary until resume can check it.
+  The operation receipt
   binds the normalized proposal, including one rejected by the schema. A retry
   with the same binding replays the receipt while the effect is retained. A
   changed proposal under the same operation ID returns `{:error, :operation_conflict}`.
@@ -888,7 +891,8 @@ defmodule ExAgent.Continuation do
         }
 
         part = reconcile_tool_result(part, intent["result_schema"])
-        {:ok, stored_outcome} = Outcome.new(part, "final")
+        phase = ExAgent.Continuation.GuardrailEvidence.reconciled_phase(record["execution"])
+        {:ok, stored_outcome} = Outcome.new(part, phase)
 
         {:ok,
          %{

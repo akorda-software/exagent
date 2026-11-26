@@ -23,6 +23,17 @@ defmodule ExAgent.RunError do
   A guardrail decision has the reason `{:guardrail_tripped, name, stage, info}`.
   `name` identifies the policy and `info` is its optional bounded code.
   A malfunctioning check returns `{:capability_failed, ExAgent.Guardrail, stage, reason}`.
+  On recovery a persisted malfunction uses the bounded reason `:guardrail_check_failed`.
+  A Frame3 run reports `:continuation_guardrail_policy_changed` if its bound
+  policy reference or ordered rules differ on resume.
+  `:continuation_guardrail_control_unconfirmed` means the tool effect was
+  confirmed and its checked return could not be recovered. The return is withheld.
+  `:invalid_continuation_guardrail_evidence` reports a certificate the writer or
+  reducer could not verify. Guarded handoff destinations fail admission with
+  `{:unsupported, {:guardrail, stage, :agent_continuation_handoff}}`.
+  Tool guards with durable delegation or custom tool rehydration return the
+  same tuple with `:agent_continuation_delegation` or
+  `:agent_continuation_rehydrate_tools` as the boundary.
 
   Offering an image-producing tool or replaying one of its image results on an
   unsupported model fails before dispatch with `{:unsupported, :image_tool_results}`.

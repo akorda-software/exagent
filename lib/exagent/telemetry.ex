@@ -204,6 +204,8 @@ defmodule ExAgent.Telemetry do
       capability_failed guardrail_tripped invalid_continuation_configuration
       continuation_conflict continuation_not_ready continuation_owner_lost
       continuation_model_binding_changed continuation_output_changed continuation_definition_changed
+      continuation_guardrail_policy_changed continuation_guardrail_control_unconfirmed
+      invalid_continuation_guardrail_evidence
       continuation_child_descriptor_required continuation_delegation_definition_missing
       model_continuation_preflight_required invalid_model_continuation_preflight
       invalid_delegation_definition composition_definition_changed workflow_failed
