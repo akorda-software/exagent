@@ -52,7 +52,11 @@ Adding a queue/batcher changes what a successful callback acknowledges.
 The maintained HTTP exporter can return success while recording an OTLP partial
 rejection as a structured `dropped_spans` warning. Consume the Collector's public
 metrics and loss logs alongside the host callback outcome; `sent_spans` alone
-does not establish full backend acceptance.
+does not establish full backend acceptance. The exporter receipt's accepted
+count is the Collector's acceptance. After a partial rejection, the receipt and
+the `sent`/`send_failed` metrics still show every span as sent. Only the
+Collector's `warn` log reports the dropped spans, so keep its log level at `warn`
+or lower.
 
 | Outcome | Application interpretation |
 |---|---|

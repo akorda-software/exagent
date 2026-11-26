@@ -78,8 +78,8 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   Los informes de mapa y la CLI requieren opt-in de contenido. Sandbox
   usa milinúcleos y errores etiquetados con huella C7 estable.
   Regresiones en `eval_online_test.exs`, `eval_online_durable_test.exs`,
-  `eval_fixture_test.exs` y `sandbox_test.exs`. Sigue pendiente un
-  Collector real.
+  `eval_fixture_test.exs` y `sandbox_test.exs`. Cualificado con un
+  Collector real el 2026-11-26 (ver la entrada de esa fecha).
 - **Lecturas C7 y descriptores v3 (ola 14, puntos 3 y 5).** Las páginas usan
   keywords y cursores ligados a Store, namespace y consulta. El cuerpo
   requiere diagnóstico explícito. PostgreSQL aplica el límite dentro del
@@ -108,8 +108,8 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   Plug 1.20.4. Eval exige `:ok` y la receta verifica HTTP 200 y 503 por
   loopback. PostgreSQL 17.4 verifica el descriptor y el acuse durable sin
   reenvío. Las guías aclaran cursores expirados, recompilación con Oban,
-  retención de IDs de Sandbox y guardas de destinos. Un Collector real
-  queda pendiente. [Migración](../guides/migration.md#upgrade-from-2x-to-30)
+  retención de IDs de Sandbox y guardas de destinos. El Collector real
+  quedó cualificado el 2026-11-26. [Migración](../guides/migration.md#upgrade-from-2x-to-30)
 
 - **Traspaso persistido (ola 13).** Frame3 confirma catálogo, destino,
   argumentos y evidencia del lote en el mismo CAS. Siguen el mismo run
@@ -136,7 +136,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   En PostgreSQL 17.4, `eval_online_durable_test.exs` verifica la migración
   de admisiones previas y una reserva de exportación por ID aun tras
   reinicios, dos colas o un fallo del callback. Una interrupción puede
-  dejar el envío incompleto. Pendiente la cualificación con un Collector real.
+  dejar el envío incompleto. Cualificado con un Collector real el 2026-11-26.
 - **Traspaso solicitado por el modelo (ola 12, punto 7).** El catálogo
   declara destinos y el especialista responde dentro del mismo run volátil.
   `handoff_test.exs` comprueba cierre de lote, permisos, plazo, ledger,
@@ -535,6 +535,21 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   en tres turnos sobre un prefijo de unas 1.500 palabras; stock lee
   `cachedContentTokenCount`, así que es comportamiento del proveedor, en
   known-limits). Evidencia en `.exagent-local/checks/g3-gemini-20261125T095803Z/`.
+- **G3 y Collector real sobre `68c65ab` (2026-11-26):** perfiles directos
+  aceptados con oráculos sin cambiar: `openai:gpt-6-luna` 14/14 (17
+  admisiones), `anthropic:claude-haiku-5-5` 12/12 y
+  `google:gemini-3.5-flash-lite` 12/12 (15 cada uno). `--suite integration`
+  con OpenAI, Anthropic y Google: 36/38; los dos fallos son de Gemini, un 503
+  del proveedor (repetido en serie, pasa) y la caché implícita sin lecturas
+  (0, 0 y 0, ya en known-limits). El caso `:gemini_audio` pasó 1/1. El
+  Collector oficial 0.162.0 (binario con SHA-256 verificado) cualificó la ruta
+  de spans de la receta y la exportación de logs de `Eval.Online`: éxito,
+  rechazo parcial, 503, timeout y parada con petición activa se interpretan
+  como documenta la receta, sin contenido por defecto y con la traza unida.
+  Las tres precisiones de documentación que dejó están en `testing.md` y en
+  la receta del Collector. Evidencia en
+  `.exagent-local/checks/g3-20261126-68c65ab/` y
+  `.exagent-local/checks/otelcol-real-20261126/`.
 - **Verificación conjunta de K6 y F4 en main (2026-11-24):**
   `bin/check --partitions 9` pasó con 2.371 pruebas y 36 exclusiones.
   ExDoc estricto, enlaces, comparación byte a byte del TAR y aislamiento
@@ -579,12 +594,12 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K6 Aprobación e interrupciones v2 | hecho, cortes C1–C6 |
 | Reserva previa al efecto C7 (ola 4) | Hecho. `continuation_outcome_reservation_test.exs` comprueba el límite de bytes, efectos simultáneos, incertidumbre y el token v1. |
 | K7 Modelos multiproveedor | hecho, K7.1–K7.6, K7.6b funciones de salida, native en Anthropic y salida `:prompted` (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; `:gemini_v1` cualificado contra la Gemini API (G3 12/12, reenvío de firmas 4/4) |
-| Audio por turnos (ola 16, punto 8) | `:gemini_v1` con `:audio` de entrada. `req_llm_gemini_test.exs` comprueba MIME y bytes en buffered y SSE, historial JSON, límites, R1.2 y C7 con aprobación y reconciliación. Cualificación real pendiente. `real_providers_test.exs` deja el caso `:gemini_audio` opt-in. |
+| Audio por turnos (ola 16, punto 8) | `:gemini_v1` con `:audio` de entrada. `req_llm_gemini_test.exs` comprueba MIME y bytes en buffered y SSE, historial JSON, límites, R1.2 y C7 con aprobación y reconciliación. `real_providers_test.exs` deja el caso `:gemini_audio` opt-in; cualificado contra la Gemini API el 2026-11-26 (1/1). |
 | Terminales de modelo (ola 12, punto 1) | Implementada la admisión común. Evidencia offline de run, stream, Server, Session, delegación, C7, cassettes y ReqLLM en `model_terminal_contract_test.exs`, `continuation_model_recovery_test.exs`, `req_llm_none_test.exs` y `req_llm_profiles_test.exs`. Restauración 2.3 cubierta. |
 | K8 Workflows | W1–W6 implementados; `unknown_tool` con una corrección en 10/11 (punto 7) |
 | K9 Runtime con estado | hecho |
 | F1–F5 Funciones de adopción | F1.1–F1.4 implementados; F1.4 medido con Luna y Haiku reales (G3). F2 (Runtime v1 y página `exagent_dashboard` 0.1 verificada con la candidata), F3.1–F3.4, F4 E1–E5 y F5 implementados |
-| G1–G4 Puertas de publicación | G1/F1.4 cerrado. G2 funcional: 8/8 en cada grafo; diagnóstico estricto con avisos upstream. G3 de proveedores hecho: perfiles de K7 y ChatApp (35 escenarios con Luna, 33 con Haiku y 2 no aplicables) contra OpenAI y Anthropic directos; chat generado con modelo real (F1.4); MCP stdio con dos servidores oficiales en sandbox y SDK oficial 5/5 (K2); OpenRouter con `:chat_tools_v1` (3/3) y `:openrouter_chat_tools_v1` (5/5). G4 pendiente de autorización. |
+| G1–G4 Puertas de publicación | G1/F1.4 cerrado. G2 funcional: 8/8 en cada grafo; diagnóstico estricto con avisos upstream. G3 de proveedores hecho: perfiles de K7 y ChatApp (35 escenarios con Luna, 33 con Haiku y 2 no aplicables) contra OpenAI y Anthropic directos; chat generado con modelo real (F1.4); MCP stdio con dos servidores oficiales en sandbox y SDK oficial 5/5 (K2); OpenRouter con `:chat_tools_v1` (3/3) y `:openrouter_chat_tools_v1` (5/5). Repetido el 2026-11-26 sobre `68c65ab`: Luna 14/14, Haiku 12/12, Gemini 12/12, audio Gemini 1/1 y Collector OTLP real. G4 pendiente de autorización. |
 
 ### Revisión final de la candidata (2026-11-24)
 

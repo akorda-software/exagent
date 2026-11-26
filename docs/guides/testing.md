@@ -760,6 +760,9 @@ evaluated operation and pass `trace_context: trace_context` to `offer/3`
 when the consumer runs in a different process. The body includes trace and
 span IDs when available.
 
+The body carries no OTLP `resource`, so it has no `service.name`. Add the
+resource in the callback, or with a `resource` processor in your Collector.
+
 For a Server turn, subscribe before submitting it. Capture the context in
 the root run's successful stop handler. Join it by `run_id` to the Server's
 persistence-confirmed event. Use a short-lived consumer for a selected turn.
@@ -813,6 +816,10 @@ Adapt the transport's reply to `:ok` when dispatch is confirmed. The queue
 emits `[:exagent, :eval, :online, :delivery]` with the same evaluation `:id`
 as the result. Its status is `:dispatched` after acknowledgement, or
 `:delivery_unconfirmed` on an error, timeout or other callback return.
+`:dispatched` records the receiver's acknowledgement, not backend ingestion.
+A Collector that receives an OTLP partial success still answers 200 and only
+logs the dropped records. When you post directly to a backend, treat a
+non-empty `partialSuccess` in its reply as an error.
 `:discard` describes a sample shed before evaluation. Queues without an
 OTLP callback produce no delivery event.
 
