@@ -30,7 +30,7 @@ defmodule ExAgent.ConversationsClusterTest do
     test "rejects an unknown registry and a cluster without durable continuations", ctx do
       for registry <- [:bogus, {Cluster, []}, {:not_loaded, []}] do
         assert_raise ArgumentError, fn ->
-          Conversations.init(name: @name, server: fn _ -> [] end, registry: registry)
+          Conversations.start_link(name: @name, server: fn _ -> [] end, registry: registry)
         end
       end
 

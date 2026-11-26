@@ -16,6 +16,7 @@ defmodule ExAgent.RateLimiter.Shared do
   @expired {:error, :deadline_exceeded}
   @unavailable {:error, :rate_limiter_unavailable}
   @unconfirmed {:error, :result_unconfirmed}
+  @migration_required {:error, {:rate_limiter_migration_required, 1}}
   @retry_initial_ms 25
   @retry_max_ms 1_000
 
@@ -99,6 +100,7 @@ defmodule ExAgent.RateLimiter.Shared do
     do: {:deny, wait}
 
   defp admission_receipt(@expired), do: @expired
+  defp admission_receipt(@migration_required), do: @migration_required
   defp admission_receipt(_), do: @unavailable
 
   def started(permit) do
@@ -147,6 +149,7 @@ defmodule ExAgent.RateLimiter.Shared do
          end) do
       :ok -> :ok
       @unavailable -> @unavailable
+      @migration_required -> @migration_required
       _ -> @unconfirmed
     end
   end

@@ -254,7 +254,8 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
 - Razones principales: `{:max_steps_exceeded, n}`, `{:usage_limit_exceeded, which, v}`
   (`:request_limit|:total_tokens|:input_tokens|:output_tokens|:budget_cents|:tool_calls`),
   `:cost_unknown`, `{:accounting_unavailable, dim, :unreported|:missing}`,
-  `{:rate_limited, clave, espera}`, `:rate_limiter_unavailable` (§6),
+  `{:rate_limited, clave, espera}`, `:rate_limiter_unavailable`,
+  `{:rate_limiter_migration_required, 1}` (§6),
   `:deadline_exceeded`, `{:concurrency_limit_exceeded, n}`, `:cancelled` (única
   razón de cancelación: stream parado, `Server.abort/1`, `abort_run/2`),
   `{:model_request_failed, %RequestError{}}` (siempre el struct, §6),
@@ -690,6 +691,11 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   cooldown con reloj SQL. Informa el rechazo al momento. Un permiso huérfano
   suelta concurrencia al vencer y conserva su cargo hasta un minuto más.
   El host usa la misma política en todas las réplicas y programa el barrido.
+  Si una sentencia de cuota encuentra una tabla o columna ausente, tras
+  confirmar el rollback se lee el catálogo con el mismo search path
+  y dentro del plazo de backend. La lectura confirmada de una ausencia
+  devuelve `{:rate_limiter_migration_required, 1}` en la admisión y el reset.
+  Doctor usa la misma consulta de solo esquema con `--check-quota`.
 - `ExAgent.Models.Test`: modelo guionizado sin red.
 - `ExAgent.Observability.ReqLLM` (+ `.Metrics` y `.Maintenance`): el bridge OTel integrado.
 
@@ -965,6 +971,8 @@ caducidad del registro que aporta cada item. Cada item lleva el ID de la
 conversación, el `call_ref` estable y un `operation_id` nuevo por lectura.
 `Continuation.pending/2` entrega el objetivo de decisión con su ID original.
 
+El constructor de Conversations valida el nombre registrado local y la
+factoría `:server` en el llamante mediante `ArgumentError`.
 Conversations busca primero un dueño inicializado. Cada gestor del nodo
 comparte una sola activación en frío por clave. `:max_activations` limita
 las claves activándose a la vez (16 por defecto, en `1..1024`).
@@ -983,6 +991,13 @@ con incertidumbre al turno activo y con un acuse explícito a cada petición
 todavía sin leer. Sin acuse, la muerte tras el despacho deja el resultado incierto. La parada del host emite la cancelación de
 la petición activa y de la cola, y `:server_stopped` con `:stopped`. Runtime v1
 expone el tiempo monotónico transcurrido en milisegundos y el número de adjuntos.
+Stop acepta `:reason` y `:timeout` como opciones. Stop, attach/detach, ACK
+de demanda, cancel de Jobs local y close de MCP comparten un plazo relativo
+de espera de 5 s por defecto. El plazo cubre la resolución y el envío al
+PID fijado. Si vence durante la resolución, el control sale `:unavailable`
+y la búsqueda acotada se limpia. Perder el acuse tras enviar da
+`:result_unconfirmed`. El presupuesto de ejecución y el diario C7 conservan
+sus propios plazos y transiciones.
 
 Con `registry: :global`, o un adaptador `{módulo, opts}` de
 `ExAgent.Conversations.Registry`, el nombre del dueño vale en todo el clúster
@@ -2075,6 +2090,8 @@ vuelta de la cola sin trabajo pendiente antes de verificar la plaza libre.
   admite 4.096 eventos de entrada y 1 MiB de JSON de eventos retenido.
   C7 solo confirma mediante el terminal y los controles del diario.
 - `Fixture.open/2` con `:tool_stubs` vincula callbacks por nombre al árbol de ejecución. Se eligen tras validar argumentos y permisos, antes del intent. Una delegación durable exige `:delegate` y ejecuta el hijo del binding de prueba. La política raíz C7 incluye la huella del inventario y de la referencia de política del host. En la reanudación se vuelve a suministrar la fixture.
+- `Fixture.open/2` exige un nombre `:case` UTF-8 antes de abrir el fichero o
+  iniciar el dueño. Los cassettes v1 y v2 usan el mismo nombre textual.
 - `mix exagent.eval` sale con 2 ante opciones inválidas, errores de replay o
   grabación y un baseline sin pares comprobados. Sale con 1 por un gate
   ejecutado con resultado negativo. `Report.from_map/1` lee v1–v3 con tablas
@@ -2391,6 +2408,30 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-26 — Diagnóstico de cuota y controles OTP (ola 20)
+
+- **Problema.** Una tabla de cuota ausente daba un fallo genérico de admisión
+  y un reset incierto. Stop podía esperar indefinidamente. Una búsqueda
+  `:via` bloqueada escapaba al plazo del ACK. El nombre de cassette y las
+  opciones requeridas del manager fallaban con excepciones tardías.
+- **Decisión.** Una consulta de catálogo tras el rollback confirma el error
+  de migración 1. Los controles comparten un plazo relativo para localizar
+  al dueño y esperar confirmación. Las opciones inválidas fallan en el
+  llamante mediante `ArgumentError`.
+- **Alternativas.** Un SQLSTATE por sí solo también puede venir de una
+  tabla ajena usada por un trigger. Un plazo nuevo tras resolver al dueño
+  aumenta la espera total. Un argumento posicional adicional para stop
+  impediría usar `timeout:` como en el ACK.
+- **Impacto y migración.** Usar `reason:` para una salida de stop personalizada.
+  Pasar una cadena UTF-8 como `:case`. Instalar SQL de cuota 1 en el search
+  path del Repo. Doctor comprueba ese esquema con `:quota_repo` y
+  `--check-quota`. La admisión fallida sigue precediendo al primer intent
+  C7. La migración genera el DDL de cuota SQL 1. Los cassettes v1 y v2
+  se leen con nombres textuales.
+- **Evidencia.** Regresiones de lookup y entrega, fallo en el llamante,
+  cassettes v1/v2 y C7 antes del intent. PostgreSQL privado prueba tablas
+  y columnas ausentes, fallos en triggers y políticas SQL, y Doctor tras migrar.
 
 ### 2026-11-26 — Verificación particionada estable (ola 19)
 

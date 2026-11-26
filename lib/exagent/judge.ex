@@ -368,6 +368,8 @@ defmodule ExAgent.Judge do
        when reason in [:concurrency_limit_exceeded, :cost_estimation_failed],
        do: true
 
+  defp run_limit?({:rate_limiter_migration_required, 1}), do: true
+
   defp run_limit?(_reason), do: false
 
   defp reviewer(model, settings, instructions),

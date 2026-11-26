@@ -238,11 +238,18 @@ defmodule ExAgent.RateLimiter do
   `:infinity` or an integer in `0..4_294_967_295` milliseconds. An absent limiter
   returns `{:error, :rate_limiter_unavailable}`. Without a reply after dispatch,
   returns `{:error, :result_unconfirmed}`. The limiter may still apply the reset.
+  A confirmed missing PostgreSQL quota schema returns
+  `{:error, {:rate_limiter_migration_required, 1}}`.
   With a shared adapter, the reset applies across replicas and also uses the
   configured backend timeout.
   """
   @spec reset_cooldown(server(), key(), keyword()) ::
-          :ok | {:error, :unknown_key | :rate_limiter_unavailable | :result_unconfirmed}
+          :ok
+          | {:error,
+             :unknown_key
+             | :rate_limiter_unavailable
+             | :result_unconfirmed
+             | ExAgent.RateLimiter.Adapter.migration_required()}
   def reset_cooldown(name, key, opts \\ []) do
     opts = Options.validate!(opts, "RateLimiter.reset_cooldown", timeout: CallTimeout.default())
     timeout = CallTimeout.validate!(opts[:timeout])

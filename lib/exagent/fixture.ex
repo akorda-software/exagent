@@ -164,7 +164,7 @@ defmodule ExAgent.Fixture do
     * `:mode` — `:replay` (default), `:record` or `:record_missing`. Replay and
       `:record_missing` read the file; `:record` ignores it and replaces it on
       `close/1`. A missing file is `{:error, :fixture_missing}` in replay.
-    * `:case` — the case name stored in the file and checked on reading
+    * `:case` — the UTF-8 string stored in the file as its case name and checked on reading
       (default `Path.basename(path)`). A file of another case is
       `{:error, :invalid_fixture}`.
     * `:tool_stubs` — opt in to strict tool dispatch for this fixture using a
@@ -241,6 +241,13 @@ defmodule ExAgent.Fixture do
     end
 
     name = Keyword.get(opts, :case, Path.basename(path))
+
+    Options.check!(
+      is_binary(name) and String.valid?(name),
+      "Fixture.open",
+      :case,
+      "a UTF-8 string"
+    )
 
     with {:ok, version, attempts} <- load_file(path, mode, name),
          {:ok, pid} <-

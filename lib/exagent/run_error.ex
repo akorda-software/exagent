@@ -80,7 +80,9 @@ defmodule ExAgent.RunError do
   delay in milliseconds, `:infinity` for an impossible reservation or
   unschedulable cooldown, or `:queue_full`. A stopped limiter gives
   `:rate_limiter_unavailable`. An unacknowledged shared permit gives the same
-  error while there is time left on the attempt. A quota reply that misses
+  error while there is time left on the attempt. A confirmed missing PostgreSQL
+  quota schema gives `{:rate_limiter_migration_required, 1}`. Apply the quota
+  migration on the Repo's search path. A quota reply that misses
   the deadline gives `:deadline_exceeded`. A refusal before the first intent
   adds no model request or cost. Settlement at the deadline preserves observed
   usage and puts a complete provider reply in `partial.pending_response`. A confirmed

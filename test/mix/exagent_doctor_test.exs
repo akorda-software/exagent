@@ -76,6 +76,7 @@ defmodule ExAgent.DoctorTest do
           "openai:gpt-4o",
           "--profile",
           "private-test-value",
+          "--check-quota",
           "--json"
         ],
         consumer
@@ -84,7 +85,12 @@ defmodule ExAgent.DoctorTest do
     assert status != 0
     refute out =~ "private-test-value"
     [json | _stderr] = String.split(out, "\n")
-    assert %{"status" => "missing"} = Jason.decode!(json)
+    assert %{"status" => "missing", "checks" => checks} = Jason.decode!(json)
+
+    assert %{"status" => "missing", "action" => action} =
+             Enum.find(checks, &(&1["id"] == "quota.postgres"))
+
+    assert action =~ ":quota_repo"
   end
 
   defp mix(args, consumer) do

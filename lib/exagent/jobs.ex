@@ -95,7 +95,7 @@ defmodule ExAgent.Jobs do
 
   use GenServer
 
-  alias ExAgent.{ErrorProjection, ServerCall, Tool}
+  alias ExAgent.{CallTimeout, ErrorProjection, ServerCall, Tool}
   alias ExAgent.Message.Part.JobNotice
 
   defmodule Job do
@@ -327,14 +327,17 @@ defmodule ExAgent.Jobs do
   @doc """
   Stop a running job. A finished job is returned unchanged.
 
-  Returns `{:error, :unavailable}` if the store was observed absent before
-  sending, or `{:error, :result_unconfirmed}` if the call exits without a
-  reply. The request may have stopped the job. Check `status/2` with the same
-  ID when the store is reachable.
+  The relative `:timeout` (5,000 ms by default) includes store lookup.
+  Absence or expiry before dispatch returns `{:error, :unavailable}`. A
+  dispatched request without its reply returns `{:error, :result_unconfirmed}`.
+  Check `status/2` with the same ID when the store is reachable.
   """
-  @spec cancel(server(), String.t()) ::
+  @spec cancel(server(), String.t(), keyword()) ::
           {:ok, Job.t()} | {:error, :not_found | :unavailable | :result_unconfirmed}
-  def cancel(jobs, id), do: ServerCall.call(jobs, {:cancel, id}, 5_000, :result_unconfirmed)
+  def cancel(jobs, id, opts \\ []) do
+    timeout = CallTimeout.from_opts!(opts, "Jobs.cancel")
+    ServerCall.call(jobs, {:cancel, id}, timeout, :result_unconfirmed)
+  end
 
   @doc """
   Running and retained finished jobs, newest first, as `{:ok, jobs}`.

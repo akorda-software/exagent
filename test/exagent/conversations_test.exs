@@ -26,7 +26,113 @@ defmodule ExAgent.ConversationsTest do
     def handle_call(:ping, _from, state), do: {:reply, :pong, state}
   end
 
+  defmodule SlowLookup do
+    @behaviour ExAgent.Conversations.Registry
+    alias ExAgent.Conversations.LocalRegistry
+
+    @impl true
+    defdelegate child_specs(name, opts), to: LocalRegistry
+    @impl true
+    defdelegate via(name, key), to: LocalRegistry
+    @impl true
+    defdelegate scope(), to: LocalRegistry
+
+    @impl true
+    def whereis(name, key) do
+      case Registry.meta(Conversations.registry_name(name), :stop_lookup) do
+        {:ok, {observer, owner}} ->
+          send(observer, {:lookup_started, self()})
+
+          receive do
+            :resolve -> owner
+          end
+
+        :error ->
+          LocalRegistry.whereis(name, key)
+      end
+    end
+  end
+
   def options(_key, model), do: [agent: ExAgent.new(model: model), pubsub: :local, store: :ets]
+
+  test "manager options are validated in the caller before any child is started" do
+    factory = fn _ -> flunk("must not invoke the factory") end
+
+    assert_raise ArgumentError, ~r/missing required Conversations options: \[:name\]/, fn ->
+      Conversations.start_link(server: factory)
+    end
+
+    assert_raise ArgumentError, ~r/missing required Conversations options: \[:server\]/, fn ->
+      Conversations.start_link(name: @name)
+    end
+
+    for {key, opts} <- [
+          {:name, [name: self(), server: factory]},
+          {:server, [name: @name, server: fn -> :invalid end]},
+          {:partitions, [name: @name, server: factory, partitions: 0]}
+        ] do
+      assert_raise ArgumentError, ~r/invalid Conversations option #{inspect(key)}/, fn ->
+        Conversations.start_link(opts)
+      end
+    end
+
+    assert_raise ArgumentError, ~r/missing required Conversations options/, fn ->
+      Conversations.child_spec([])
+    end
+
+    assert Process.whereis(@name) == nil
+  end
+
+  test "stop returns unavailable when lookup times out before finding an owner", context do
+    key = manager(context, %Test{}, registry: {SlowLookup, []})
+    assert {:ok, owner} = Conversations.ensure(@name, key)
+    registry = Conversations.registry_name(@name)
+    :ok = Registry.put_meta(registry, :stop_lookup, {self(), owner})
+
+    assert_raise ArgumentError, ~r/call timeout/, fn ->
+      Conversations.stop(@name, key, timeout: -1)
+    end
+
+    refute_received {:lookup_started, _}
+
+    caller = Task.async(fn -> Conversations.stop(@name, key, timeout: 100) end)
+    assert_receive {:lookup_started, lookup}, 1_000
+    monitor = Process.monitor(lookup)
+    assert {:error, :unavailable} = Task.await(caller, 1_000)
+    assert_receive {:DOWN, ^monitor, :process, ^lookup, _}
+    assert {:ok, _} = Server.health(owner)
+  end
+
+  test "stop may finish after its dispatched request exceeded the wait", context do
+    key = manager(context, %Test{})
+    assert {:ok, owner} = Conversations.ensure(@name, key)
+    observer = self()
+    monitor = Process.monitor(owner)
+    reason = {:shutdown, :timed_stop}
+
+    block =
+      Task.async(fn ->
+        :sys.replace_state(owner, fn state ->
+          send(observer, {:stopping_blocked, self()})
+
+          receive do
+            :release -> state
+          end
+        end)
+      end)
+
+    assert_receive {:stopping_blocked, ^owner}
+
+    try do
+      caller = Task.async(fn -> Conversations.stop(@name, key, reason: reason, timeout: 50) end)
+      assert {:ok, {:error, :result_unconfirmed}} = Task.yield(caller, 1_000)
+    after
+      send(owner, :release)
+    end
+
+    Task.await(block)
+    assert_receive {:DOWN, ^monitor, :process, ^owner, ^reason}
+  end
 
   test "attachment receipts distinguish an absent owner from a lost reply" do
     for command <- [&Server.attach/2, &Server.detach/2] do
@@ -448,7 +554,7 @@ defmodule ExAgent.ConversationsTest do
                  )
              end)
 
-      assert :ok = Conversations.stop(@name, key, @stop_reason)
+      assert :ok = Conversations.stop(@name, key, reason: @stop_reason)
       assert_receive {:DOWN, ^monitor, :process, ^owner, @stop_reason}
       assert {:error, :result_unconfirmed} = Task.await(run)
       assert :atomics.get(attempts, 1) == 1

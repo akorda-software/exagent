@@ -11,9 +11,11 @@ if Code.ensure_loaded?(Ecto) do
          shared: [adapter: {ExAgent.RateLimiter.Postgres, handle}]}
 
     Apply `migration_sql/2` in a locked host migration on the same search
-    path. Use one stable scope per account with identical key granularity
-    and limits on every replica. Start the Repo before accepting runs. The
-    adapter uses the Repo's registered pool and READ COMMITTED transactions.
+    path. A confirmed missing quota schema returns
+    `{:error, {:rate_limiter_migration_required, 1}}`. Use one stable scope per
+    account with identical key granularity and limits on every replica.
+    Start the Repo before accepting runs. The adapter uses the Repo's
+    registered pool and READ COMMITTED transactions.
 
     PostgreSQL serializes each bucket and sets expiry using its own clock.
     An unsettled permit occupies concurrency until expiry and charges RPM
@@ -27,15 +29,19 @@ if Code.ensure_loaded?(Ecto) do
     @behaviour ExAgent.RateLimiter.Adapter
 
     alias ExAgent.{CallTimeout, Options}
+    alias ExAgent.RateLimiter.Adapter
 
     @enforce_keys [:repo, :scope]
     defstruct @enforce_keys
     @opaque t :: %__MODULE__{}
     @label "RateLimiter.Postgres"
+    @schema_version 1
     @max_timer_ms 4_294_967_295
     @private_query [log: false, telemetry_event: nil]
     @unavailable {:error, :rate_limiter_unavailable}
     @unconfirmed {:error, :result_unconfirmed}
+    @migration_required {:error, {:rate_limiter_migration_required, @schema_version}}
+    defguardp missing_schema(code) when code in [:undefined_table, :undefined_column]
 
     @doc "Builds a handle scoped to a nonempty provider account identifier."
     @spec new(module(), keyword()) :: t()
@@ -55,9 +61,19 @@ if Code.ensure_loaded?(Ecto) do
       %__MODULE__{repo: repo, scope: :crypto.hash(:sha256, scope)}
     end
 
-    @doc "Versioned statements for a host migration. Down deletes all shared quota evidence."
+    @doc """
+    Statements for host migration `version: 1`. An unsupported version or
+    direction raises `ArgumentError`. Down deletes all shared quota evidence.
+    """
     @spec migration_sql(:up | :down, keyword()) :: [String.t()]
-    def migration_sql(:up, version: 1) do
+    def migration_sql(direction, opts) do
+      label = "#{@label}.migration_sql"
+      opts = Options.validate!(opts, label, [:version], [:version])
+      Options.check!(opts[:version] === @schema_version, label, :version, "1")
+      migration_statements(direction)
+    end
+
+    defp migration_statements(:up) do
       [
         """
         CREATE TABLE IF NOT EXISTS exagent_quota_attempts (
@@ -85,11 +101,13 @@ if Code.ensure_loaded?(Ecto) do
       ]
     end
 
-    def migration_sql(:down, version: 1),
+    defp migration_statements(:down),
       do: [
         "DROP TABLE IF EXISTS exagent_quota_cooldowns",
         "DROP TABLE IF EXISTS exagent_quota_attempts"
       ]
+
+    defp migration_statements(_), do: raise(ArgumentError, "expected :up or :down for #{@label}")
 
     @status """
     WITH stamp AS (SELECT clock_timestamp() AS at), occupancy AS (
@@ -157,6 +175,7 @@ if Code.ensure_loaded?(Ecto) do
 
       case repo.query(sql, params, opts) do
         {:ok, %{num_rows: 1}} -> {:ok, :ok}
+        {:error, _} = error -> error
         _ -> @unavailable
       end
     end
@@ -255,6 +274,41 @@ if Code.ensure_loaded?(Ecto) do
       :exit, _ -> @unavailable
     end
 
+    @doc false
+    @spec check_schema(module()) ::
+            :ok | {:error, :rate_limiter_unavailable | Adapter.migration_required()}
+    def check_schema(repo), do: check_schema(repo, query_opts(CallTimeout.default()))
+
+    defp check_schema(repo, opts) do
+      sql = """
+      WITH quota_schema(relation, columns) AS (
+        VALUES
+          (pg_catalog.to_regclass('exagent_quota_attempts'),
+           ARRAY['bucket', 'id', 'expires_at', 'charged_until', 'retain_until',
+                 'estimated_tokens', 'usage_tokens', 'usage_quality', 'settled']::pg_catalog.name[]),
+          (pg_catalog.to_regclass('exagent_quota_cooldowns'),
+           ARRAY['bucket', 'until_at']::pg_catalog.name[])
+      )
+      SELECT NOT EXISTS (
+        SELECT 1 FROM quota_schema CROSS JOIN LATERAL pg_catalog.unnest(columns) AS col(name)
+        WHERE NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_attribute
+          WHERE attrelid = relation AND attname = col.name AND attnum > 0 AND NOT attisdropped
+        )
+      )
+      """
+
+      case repo.query(sql, [], opts) do
+        {:ok, %{rows: [[true]]}} -> :ok
+        {:ok, %{rows: [[false]]}} -> @migration_required
+        _ -> @unavailable
+      end
+    rescue
+      _ -> @unavailable
+    catch
+      :exit, _ -> @unavailable
+    end
+
     defp transaction(%{repo: repo, scope: scope}, key, timeout, failure, operation) do
       bucket = :crypto.hash(:sha256, :erlang.term_to_binary({scope, key}, [:deterministic]))
       <<lock::signed-64, _::binary>> = bucket
@@ -266,8 +320,18 @@ if Code.ensure_loaded?(Ecto) do
         @unavailable
       else
         case repo.transact(fn -> locked(repo, bucket, lock, opts, operation) end, opts) do
-          {:ok, receipt} -> receipt
-          _ -> failure
+          {:ok, receipt} ->
+            receipt
+
+          {:error, :quota_statement_missing_schema} ->
+            # A policy or trigger can reference an unrelated missing relation.
+            # Confirm the quota schema in the catalogue after the rollback.
+            if check_schema(repo, opts) == @migration_required,
+              do: @migration_required,
+              else: failure
+
+          _ ->
+            failure
         end
       end
     rescue
@@ -280,8 +344,18 @@ if Code.ensure_loaded?(Ecto) do
       sql = "SELECT current_setting('transaction_isolation'), pg_advisory_xact_lock($1::bigint)"
 
       case repo.query(sql, [lock], opts) do
-        {:ok, %{rows: [["read committed", _]]}} -> operation.(repo, bucket, opts)
-        _ -> @unavailable
+        {:ok, %{rows: [["read committed", _]]}} ->
+          case operation.(repo, bucket, opts) do
+            {:error, %{__struct__: Postgrex.Error, postgres: %{code: code}}}
+            when missing_schema(code) ->
+              {:error, :quota_statement_missing_schema}
+
+            receipt ->
+              receipt
+          end
+
+        _ ->
+          @unavailable
       end
     end
 

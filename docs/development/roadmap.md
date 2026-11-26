@@ -13,6 +13,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Operación y validación (ola 20, puntos 3, 6 y 8).** La admisión de cuota
+  y el reset informan de una ausencia confirmada del esquema SQL 1. Doctor
+  comprueba su Repo bajo petición. Los controles OTP comparten el plazo
+  de espera. El manager y la fixture validan sus argumentos antes de
+  abrir recursos. Evidencia de no despacho, pérdida de acuse y C7 sin
+  intent en ETS y PostgreSQL 17.4 privado.
+  [Migración](../guides/migration.md#handle-process-and-mcp-acknowledgements)
+
 - **Veto de salida en Flow (ola 19, punto 1).** Una cadena pura versionada
   puede vetar la salida estructurada de una petición confirmada. El CAS
   cierra la rama drenada y conserva el error para `:collect`. `:fail_fast`

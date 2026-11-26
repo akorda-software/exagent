@@ -203,6 +203,10 @@ The persisted policy ID `exagent.strict_tools` belongs to the framework.
 
 ## Record and replay a stream
 
+Use a UTF-8 string for the `:case` option of `Fixture.open/2`.
+It defaults to the file's basename. The opener checks the name before
+reading a cassette or starting its recording process.
+
 Set `stream_events: :verbatim` when recording to save the exact sequence of
 normalized model events in a v2 cassette. Use a path in the test's temporary
 directory. This example checks that replay delivers the same split inside

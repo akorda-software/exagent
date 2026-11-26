@@ -11,6 +11,9 @@ defmodule ExAgent.ErrorProjection do
   def message({:store_migration_required, 4}),
     do: "Apply PostgreSQL Store migration 4 and rebuild run headers."
 
+  def message({:rate_limiter_migration_required, 1}),
+    do: "Apply PostgreSQL quota migration 1 on the limiter Repo's search path."
+
   def message(value), do: value |> reason() |> inspect()
 
   # Exportable diagnostics are stricter than the runtime/UI projection above:
@@ -23,6 +26,9 @@ defmodule ExAgent.ErrorProjection do
 
   def diagnostic({:store_migration_required, 4}),
     do: %{type: "store_migration_required", version: 4}
+
+  def diagnostic({:rate_limiter_migration_required, 1}),
+    do: %{type: "rate_limiter_migration_required", version: 1}
 
   def diagnostic(%ExAgent.RequestError{} = error) do
     %{

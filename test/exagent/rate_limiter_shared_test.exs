@@ -9,6 +9,7 @@ defmodule ExAgent.RateLimiterSharedTest do
 
   @repo ExAgent.TestRepo
   @budget 5_000
+  @migration_required {:rate_limiter_migration_required, 1}
 
   defmodule ReplicaRepo do
     use Ecto.Repo, otp_app: :exagent, adapter: Ecto.Adapters.Postgres
@@ -64,6 +65,20 @@ defmodule ExAgent.RateLimiterSharedTest do
     defdelegate query(sql, params, opts), to: ExAgent.TestRepo
   end
 
+  defmodule MissingQuotaRepo do
+    def in_transaction?, do: false
+    def transact(fun, _opts), do: fun.()
+
+    def query("SELECT current_setting" <> _, [_], _),
+      do: {:ok, %{rows: [["read committed", nil]]}}
+
+    def query("WITH quota_schema" <> _, [], deadline: _, log: false, telemetry_event: nil),
+      do: {:ok, %{rows: [[false]]}}
+
+    def query(_sql, _params, _opts),
+      do: {:error, %Postgrex.Error{postgres: %{code: :undefined_table}}}
+  end
+
   setup do
     start_supervised!({Registry, keys: :unique, name: __MODULE__.Registry})
     :ok
@@ -92,6 +107,156 @@ defmodule ExAgent.RateLimiterSharedTest do
     name = limiter(:unconfigured, {Probe, %{owner: self()}}, limits: %{"elsewhere" => [rpm: 1]})
     assert {:ok, %{request_count: 1}} = ExAgent.run(agent(name, "unlimited"), "input")
     refute_received {:quota_acquire, _, _, _, _}
+  end
+
+  test "quota migration SQL accepts only version 1 and a valid direction" do
+    for opts <- [[], [version: 2], [version: 1.0], [version: 1, version: 1]] do
+      assert_raise ArgumentError, fn -> Postgres.migration_sql(:up, opts) end
+    end
+
+    for direction <- [:unknown] do
+      assert_raise ArgumentError, fn -> Postgres.migration_sql(direction, version: 1) end
+    end
+
+    assert [_ | _] = Postgres.migration_sql(:up, version: 1)
+    assert [_ | _] = Postgres.migration_sql(:down, version: 1)
+  end
+
+  test "a confirmed missing quota schema reaches both run paths without a C7 intent" do
+    quota = Postgres.new(MissingQuotaRepo, scope: "missing")
+    name = limiter(:missing_schema, {Postgres, quota})
+    store = ets_store()
+    agent = agent(name, model(self(), :forbidden, fn -> "unexpected" end))
+
+    for stream? <- [false, true] do
+      config = continuation(store)
+
+      assert {:error, %RunError{reason: @migration_required, partial: %{request_count: 0}}} =
+               ExAgent.run(agent, "input", continuation: config, stream_text: stream?)
+
+      assert {:ok, %{effects: []}} = Continuation.get(store, config.id)
+      refute_received {:provider, _, _, _}
+    end
+  end
+
+  test "reset reports the missing quota schema when a SQL error confirms it" do
+    quota = Postgres.new(MissingQuotaRepo, scope: "missing")
+    name = limiter(:missing_schema, {Postgres, quota})
+    assert {:error, @migration_required} = RateLimiter.reset_cooldown(name, "test")
+  end
+
+  @tag :postgres
+  test "PostgreSQL distinguishes absent quota schema from a failed reset on a migrated schema" do
+    start_private_quota_repo()
+    quota = Postgres.new(ReplicaRepo, scope: "migration")
+    name = limiter(:missing_schema, {Postgres, quota})
+    store = Store.scoped({Store.Postgres, @repo}, Run.new_id("quota_migration"))
+    config = %{continuation(store) | durability: :durable}
+    agent = agent(name, model(self(), :provider, fn -> "healthy" end))
+
+    assert {:error, %RunError{reason: @migration_required, partial: %{request_count: 0}}} =
+             ExAgent.run(agent, "input", continuation: config, stream_text: true)
+
+    assert {:ok, %{effects: []}} = Continuation.get(store, config.id)
+    assert {:error, @migration_required} = RateLimiter.reset_cooldown(name, "test")
+    refute_received {:provider, _, _, _}
+
+    assert %{status: :unverified} = quota_check(false)
+
+    assert %{status: :missing, details: %{reason: :rate_limiter_migration_required, version: 1}} =
+             quota_check()
+
+    for sql <- Postgres.migration_sql(:up, version: 1), do: ReplicaRepo.query!(sql)
+    assert %{status: :ok} = quota_check()
+    assert :ok = RateLimiter.reset_cooldown(name, "test")
+    assert {:ok, %{request_count: 1, output: "healthy"}} = ExAgent.run(agent, "input")
+
+    ReplicaRepo.query!("""
+    CREATE FUNCTION fail_quota_reset() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      PERFORM 1 FROM unrelated_table;
+      RETURN NULL;
+    END;
+    $$
+    """)
+
+    ReplicaRepo.query!("""
+    CREATE TRIGGER fail_quota_reset BEFORE DELETE ON exagent_quota_cooldowns
+    FOR EACH STATEMENT EXECUTE FUNCTION fail_quota_reset()
+    """)
+
+    assert {:error, :result_unconfirmed} = RateLimiter.reset_cooldown(name, "test")
+    assert %{status: :ok} = quota_check()
+
+    ReplicaRepo.query!("ALTER TABLE exagent_quota_attempts RENAME COLUMN id TO old_id")
+
+    assert {:error, %RunError{reason: @migration_required, partial: %{request_count: 0}}} =
+             ExAgent.run(agent, "input")
+
+    assert %{status: :missing} = quota_check()
+  end
+
+  @tag :postgres
+  test "the quota schema probe reads the catalogue without executing row policies" do
+    schema = start_private_quota_repo()
+    role = schema <> "_reader"
+    @repo.query!("CREATE ROLE #{role}")
+
+    on_exit(fn ->
+      @repo.query!("DROP OWNED BY #{role}")
+      @repo.query!("DROP ROLE #{role}")
+    end)
+
+    for sql <- Postgres.migration_sql(:up, version: 1), do: ReplicaRepo.query!(sql)
+
+    ReplicaRepo.query!("""
+    CREATE FUNCTION broken_quota_policy() RETURNS boolean IMMUTABLE LANGUAGE plpgsql AS $$
+    BEGIN
+      RETURN EXISTS (SELECT 1 FROM missing_policy_table);
+    END;
+    $$
+    """)
+
+    ReplicaRepo.query!("ALTER TABLE exagent_quota_attempts ENABLE ROW LEVEL SECURITY")
+
+    ReplicaRepo.query!(
+      "CREATE POLICY probe ON exagent_quota_attempts USING (broken_quota_policy())"
+    )
+
+    ReplicaRepo.query!("GRANT USAGE ON SCHEMA #{schema} TO #{role}")
+    ReplicaRepo.query!("GRANT SELECT ON ALL TABLES IN SCHEMA #{schema} TO #{role}")
+
+    ReplicaRepo.checkout(fn ->
+      ReplicaRepo.query!("SET ROLE #{role}")
+
+      try do
+        assert {:error, %Postgrex.Error{postgres: %{code: :undefined_table}}} =
+                 ReplicaRepo.query("SELECT id FROM exagent_quota_attempts LIMIT 0")
+
+        assert %{status: :ok} = quota_check()
+        quota = Postgres.new(ReplicaRepo, scope: "policy")
+
+        assert {:error, :rate_limiter_unavailable} =
+                 Postgres.acquire(quota, request(%{}), @budget)
+      after
+        ReplicaRepo.query!("RESET ROLE")
+      end
+    end)
+  end
+
+  defp start_private_quota_repo do
+    schema = "quota_migration_#{System.unique_integer([:positive])}"
+    @repo.query!("CREATE SCHEMA #{schema}")
+    on_exit(fn -> @repo.query!("DROP SCHEMA #{schema} CASCADE") end)
+
+    opts = Keyword.take(@repo.config(), [:username, :password, :database, :hostname, :port])
+    start_supervised!({ReplicaRepo, [parameters: [search_path: schema], pool_size: 2] ++ opts})
+    schema
+  end
+
+  defp quota_check(probe? \\ true) do
+    ExAgent.Mix.Doctor.report(:exagent, quota_repo: ReplicaRepo, check_quota: probe?).checks
+    |> Enum.find(&(&1.id == "quota.postgres"))
   end
 
   test "first permit ACK orders the C7 intent and bounds the physical attempt" do

@@ -1,6 +1,6 @@
 defmodule ExAgent.Mix.Doctor do
   @moduledoc false
-  alias ExAgent.{Model, Models, Runtime, Store}
+  alias ExAgent.{Model, Models, RateLimiter, Runtime, Store}
 
   @optional [
     ecto: Ecto,
@@ -32,6 +32,7 @@ defmodule ExAgent.Mix.Doctor do
         optional_checks() ++
         store ++
         run_header_checks(opts[:store], store, check_run_headers?) ++
+        quota_checks(opts[:quota_repo], opts[:check_quota] == true) ++
         repo_checks(Application.get_env(app, :ecto_repos, []), running, store) ++
         [runtime(:server), conversations(opts[:conversations], running), runtime(:jobs)]
 
@@ -410,6 +411,62 @@ defmodule ExAgent.Mix.Doctor do
 
   defp run_header_rebuild_action(Store.ETS),
     do: "Run Store.ETS.rebuild_run_headers/1 on the owned table."
+
+  defp quota_checks(nil, false), do: []
+
+  defp quota_checks(repo, probe?) do
+    check =
+      cond do
+        not (is_atom(repo) and Code.ensure_loaded?(RateLimiter.Postgres) and
+               Code.ensure_loaded?(repo) and function_exported?(repo, :query, 3)) ->
+          row(
+            "quota.postgres",
+            :missing,
+            "Set :quota_repo to the PostgreSQL Repo used for shared quota."
+          )
+
+        not probe? ->
+          row(
+            "quota.postgres",
+            :unverified,
+            "Run --check-quota on the running host to read the quota schema."
+          )
+
+        not is_pid(Process.whereis(repo)) ->
+          row(
+            "quota.postgres",
+            :missing,
+            "Start the configured quota Repo before requesting --check-quota."
+          )
+
+        true ->
+          quota_read(repo)
+      end
+
+    [check]
+  end
+
+  defp quota_read(repo) do
+    case apply(RateLimiter.Postgres, :check_schema, [repo]) do
+      :ok ->
+        row("quota.postgres", :ok, "Retain the configured quota Repo and migration.")
+
+      {:error, {:rate_limiter_migration_required, 1}} ->
+        row(
+          "quota.postgres",
+          :missing,
+          "Apply PostgreSQL quota migration 1 on the configured Repo's search path.",
+          %{reason: :rate_limiter_migration_required, version: 1}
+        )
+
+      _ ->
+        row(
+          "quota.postgres",
+          :missing,
+          "Check the quota Repo's connectivity and read permissions."
+        )
+    end
+  end
 
   defp repo_checks([], _, store) do
     if Enum.any?(store, &(&1.id == "repo.process")),

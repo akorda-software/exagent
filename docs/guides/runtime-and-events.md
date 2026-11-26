@@ -92,6 +92,8 @@ If a shared restore finds no state, only callers that allow creation
 continue to a creation attempt. The factory can also be
 `{module, function, args}`, with the key prepended to the arguments. Its
 namespace and ID must match the key.
+Start the manager with a local registered atom `:name` and a `:server`
+factory. Invalid startup options raise `ArgumentError` in the caller.
 
 Use one Server operation per `call/4` callback. It can retry once after
 non-delivery or a pre-execution fence. Reconcile an unconfirmed reply or a
@@ -108,7 +110,7 @@ deadline passes is read first. A fenced owner emits the same event with
 reason `"stopped"` for the active turn and each queued request, replies
 `{:error, :result_unconfirmed}` to a waiting `chat/3` or `resume/2` caller,
 then emits `:server_stopped` with `:stopped` and exits with
-`{:shutdown, :stopped}` by default, or the caller’s chosen reason. It does no Store IO: the next owner restores the last
+`{:shutdown, :stopped}` by default, or the `:reason` option. It does no Store IO: the next owner restores the last
 confirmed snapshot or continuation transition, so an interrupted turn is lost
 or, with a continuation, restores blocked.
 On termination the owner explicitly acknowledges the calls still unread in
@@ -131,10 +133,15 @@ Use `Server.attach(pid, self())` to keep a viewer's conversation active and
 `Server.detach(pid, self())` when the viewer leaves. A viewer's death releases
 its attachment. Each owner admits up to 1024 distinct viewers. Runtime.info
 reports elapsed milliseconds since activity and the current attachment count.
-An absent owner returns `{:error, :unavailable}` for attach, detach and stop.
-An attachment that times out after five seconds returns `{:error, :result_unconfirmed}`.
-The owner can still process it. `Conversations.call/4` returns uncertainty to the
-caller without resending. A generated chat displays a reconnect notice.
+`Conversations.stop/3`, `Server.attach/3`, `Server.detach/3` and
+`Server.ack_events/4` share a relative `:timeout`. Pass milliseconds
+in `0..4_294_967_295` or `:infinity`. The default is 5,000 ms
+for lookup and confirmation together. A missing owner or an expired
+lookup returns `{:error, :unavailable}`. A dispatched control may
+still take effect after `{:error, :result_unconfirmed}`. This is a
+caller wait. The run retains its own execution deadline.
+`Conversations.call/4` returns uncertainty to the caller without
+resending. A generated chat displays a reconnect notice.
 Reading the projection or history leaves the idle deadline intact.
 
 For a cluster, start the manager with `registry: :global` on each node. An
@@ -977,6 +984,11 @@ arguments. Pass the tool to `Jobs.background/2`. `Jobs.tools/2` adds
 Both backends return a `%ExAgent.Jobs.Job{}` for a confirmed state.
 Volatile snapshots include timestamps. Durable snapshots include the
 persisted notice state in `:notification`.
+
+`Jobs.cancel/3` takes a relative `timeout:` for the local store control.
+The default is 5,000 ms, including lookup. A timed-out lookup returns
+`:unavailable`. If a dispatched cancellation loses its acknowledgement,
+it returns `:result_unconfirmed`. Check the same job with `Jobs.status/2`.
 
 `job_status` and `wait_job` return the same JSON fields in both backends.
 A confirmed snapshot includes `job_id`, `name` and `status`, with any

@@ -1068,6 +1068,13 @@ intent. An unacknowledged acquire returns `:rate_limiter_unavailable`, or
 `:deadline_exceeded` if the attempt's deadline elapsed. Only acknowledged
 attempts reach the provider. Resume follows the usual C7 recovery rules.
 
+A confirmed missing quota table or column returns
+`{:rate_limiter_migration_required, 1}` in `RunError.reason` or
+`RateLimiter.reset_cooldown/3`. Install quota migration 1 on the Repo's
+search path or repair the missing schema. A reset with an ambiguous
+acknowledgement still returns `:result_unconfirmed`.
+[Installation diagnostics](troubleshooting.md#inspect-an-installation)
+
 PostgreSQL releases unsettled concurrency when the lease expires. The RPM
 charge and the token estimate then last one more minute. An acknowledged
 terminal frees concurrency immediately and caps the remaining charge at
@@ -1393,7 +1400,7 @@ progress made so far. Its reasons, grouped by cause:
 |---|---|
 | Prompt data | `:invalid_prompt`, `{:invalid_prompt_part, index}` |
 | Limits and budgets | `{:max_steps_exceeded, n}`, `{:usage_limit_exceeded, which, value}`, `:cost_unknown`, `{:accounting_unavailable, dimension, why}`, `:deadline_exceeded`, `{:concurrency_limit_exceeded, n}`, `:cancelled` |
-| Shared provider quota | `{:rate_limited, key, milliseconds_or_cause}`, `:rate_limiter_unavailable`, `:deadline_exceeded` |
+| Shared provider quota | `{:rate_limited, key, milliseconds_or_cause}`, `:rate_limiter_unavailable`, `{:rate_limiter_migration_required, 1}`, `:deadline_exceeded` |
 | Retention | `{:retention_limit_exceeded, %{boundary, bytes, limit}}`, `:omitted_payload_history` |
 | Model and profile | `{:model_request_failed, %RequestError{}}`, `{:incomplete_response, finish}`, `{:unsupported, :tools}`, `{:unsupported, :native_output}`, `:invalid_model_profile` |
 | Model response | `:duplicate_tool_call_id`, `:invalid_tool_call_id`, `:invalid_model_usage`, `:invalid_model_response_transform` (an `after_model_request` result whose calls or size cannot be accepted) |

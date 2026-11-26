@@ -39,7 +39,7 @@ defmodule ExAgent.MCP.Server do
   """
   use GenServer
 
-  alias ExAgent.{Options, Permissions, Retention, ServerCall, Tool, UsageLimits}
+  alias ExAgent.{CallTimeout, Options, Permissions, Retention, ServerCall, Tool, UsageLimits}
   alias ExAgent.MCP.{Modern, Protocol, Routing, Trace}
   alias ExAgent.MCP.Server.{Catalog, Exchange, Tools}
   alias ExAgent.Observability.OpenTelemetry, as: OTel
@@ -238,15 +238,17 @@ defmodule ExAgent.MCP.Server do
   @doc """
   Close a principal's session, stopping any active calls.
 
-  An owner unavailable before dispatch returns `{:error, :unavailable}`.
-  Losing the acknowledgement after dispatch returns `{:error, :result_unconfirmed}`,
-  including when the five-second wait expires.
+  The relative `:timeout` (5,000 ms by default) includes owner lookup.
+  Absence or expiry before dispatch returns `{:error, :unavailable}`.
+  Losing the acknowledgement after dispatch returns `{:error, :result_unconfirmed}`.
   """
-  @spec close(GenServer.server(), binary(), term()) ::
+  @spec close(GenServer.server(), binary(), term(), keyword()) ::
           :ok
           | {:error, :unknown_session | :session_required | :unavailable | :result_unconfirmed}
-  def close(server, session, actor),
-    do: ServerCall.call(server, {:close, session, actor}, 5_000, :result_unconfirmed)
+  def close(server, session, actor, opts \\ []) do
+    timeout = CallTimeout.from_opts!(opts, "MCP.Server.close")
+    ServerCall.call(server, {:close, session, actor}, timeout, :result_unconfirmed)
+  end
 
   @doc false
   def check_session(server, sid, actor),

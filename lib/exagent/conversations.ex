@@ -15,54 +15,90 @@ defmodule ExAgent.Conversations do
   Owners that are already initialized bypass this budget.
   """
   use Supervisor
-  alias ExAgent.{CallTimeout, Options, Server}
+  alias ExAgent.{CallTimeout, Options, Server, ServerCall}
   alias ExAgent.Conversations.{Activation, GlobalRegistry, LocalRegistry}
 
   @type key :: {String.t() | nil, String.t()}
 
-  def child_spec(opts), do: super(opts) |> Map.put(:id, Keyword.fetch!(opts, :name))
+  @label "Conversations"
 
-  def start_link(opts),
-    do: Supervisor.start_link(__MODULE__, opts, name: Keyword.fetch!(opts, :name))
+  def child_spec(opts) do
+    opts = options!(opts)
+    super(opts) |> Map.put(:id, opts[:name])
+  end
 
-  @impl true
-  def init(opts) do
-    opts =
-      Keyword.validate!(opts, [
-        :name,
-        :server,
-        :registry,
-        :partitions,
-        :max_activations,
-        :idle_timeout,
-        :hibernate_after
-      ])
-
-    name = Keyword.fetch!(opts, :name)
-    factory = Keyword.fetch!(opts, :server)
-
-    unless is_function(factory, 1) or
-             match?({m, f, a} when is_atom(m) and is_atom(f) and is_list(a), factory),
-           do: raise(ArgumentError, "expected a unary :server function or MFA")
-
-    {adapter, adapter_opts} = registry!(Keyword.get(opts, :registry, :local))
+  @doc """
+  Start a manager with a local registered atom `:name` and a `:server` factory.
+  The factory is a unary function or an MFA that receives the key before its
+  extra arguments. Invalid options raise `ArgumentError` in the caller.
+  """
+  @spec start_link(keyword()) :: Supervisor.on_start()
+  def start_link(opts) do
+    opts = options!(opts)
+    name = opts[:name]
+    factory = opts[:server]
     partitions = Keyword.get(opts, :partitions, System.schedulers_online())
-    max_activations = Keyword.get(opts, :max_activations, 16)
+    max_activations = opts[:max_activations]
 
     Options.check!(
-      max_activations in 1..1024,
-      "Conversations",
-      :max_activations,
-      "an integer in 1..1024"
+      is_integer(partitions) and partitions > 0,
+      @label,
+      :partitions,
+      "a positive integer"
     )
 
-    config =
-      {factory,
-       [
-         idle_timeout: CallTimeout.validate!(Keyword.get(opts, :idle_timeout, 900_000)),
-         hibernate_after: CallTimeout.validate!(Keyword.get(opts, :hibernate_after, 15_000))
-       ], adapter}
+    Options.check!(max_activations in 1..1024, @label, :max_activations, "an integer in 1..1024")
 
+    lifecycle = [
+      idle_timeout: CallTimeout.validate!(opts[:idle_timeout]),
+      hibernate_after: CallTimeout.validate!(opts[:hibernate_after])
+    ]
+
+    {adapter, adapter_opts} = registry!(opts[:registry])
+    config = {factory, lifecycle, adapter}
+
+    Supervisor.start_link(__MODULE__, {name, partitions, max_activations, config, adapter_opts},
+      name: name
+    )
+  end
+
+  defp options!(opts) do
+    opts =
+      Options.validate!(
+        opts,
+        @label,
+        [
+          :name,
+          :server,
+          :partitions,
+          registry: :local,
+          max_activations: 16,
+          idle_timeout: 900_000,
+          hibernate_after: 15_000
+        ],
+        [:name, :server]
+      )
+
+    name = opts[:name]
+
+    Options.check!(
+      is_atom(name) and name not in [nil, false, true, :undefined],
+      @label,
+      :name,
+      "a local registered atom"
+    )
+
+    Options.check!(factory?(opts[:server]), @label, :server, "a unary function or MFA")
+    opts
+  end
+
+  defp factory?({module, fun, args}) when is_atom(module) and is_atom(fun) and is_list(args),
+    do: not List.improper?(args)
+
+  defp factory?(factory), do: is_function(factory, 1)
+
+  @impl true
+  def init({name, partitions, max_activations, {_, _, adapter} = config, adapter_opts}) do
     children =
       [
         {Registry,
@@ -337,19 +373,23 @@ defmodule ExAgent.Conversations do
   Stop the current owner in order. Each queued request and the active turn emit
   `:server_request_cancelled` with reason `"stopped"`, an active caller receives
   `{:error, :result_unconfirmed}`, then `:server_stopped` reports `:stopped` and
-  the owner exits with `reason` (default `{:shutdown, :stopped}`). The active
+  the owner exits with the `:reason` option (default `{:shutdown, :stopped}`). The active
   worker is terminated: a durable continuation restores as its Store left it.
-  An absent owner returns `{:error, :unavailable}`. A stop dispatched without
-  confirmation returns `{:error, :result_unconfirmed}`. The next ensure can
-  recreate a stopped temporary child.
+  The relative `:timeout` (5,000 ms by default) includes owner lookup. An absent
+  owner or a lookup that expires before dispatch returns `{:error, :unavailable}`.
+  A dispatched stop without confirmation returns `{:error, :result_unconfirmed}`.
+  The next ensure can recreate a stopped temporary child.
   """
-  def stop(name, key, reason \\ {:shutdown, :stopped}) do
-    case whereis(name, key) do
-      nil -> {:error, :unavailable}
-      pid -> GenServer.stop(pid, reason)
-    end
-  catch
-    :exit, _ -> {:error, :result_unconfirmed}
+  @spec stop(atom(), key(), keyword()) :: :ok | {:error, :unavailable | :result_unconfirmed}
+  def stop(name, key, opts \\ []) do
+    opts =
+      Options.validate!(opts, "Conversations.stop",
+        reason: {:shutdown, :stopped},
+        timeout: CallTimeout.default()
+      )
+
+    timeout = CallTimeout.validate!(opts[:timeout])
+    ServerCall.stop(&ready_owner(name, key, &1), opts[:reason], timeout)
   end
 
   defp registry(name), do: Module.concat(name, Registry)

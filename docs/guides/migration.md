@@ -67,6 +67,14 @@ def down do
 end
 ```
 
+If a run or cooldown reset reports `{:rate_limiter_migration_required, 1}`,
+apply that migration on the Repo's search path or repair its missing
+tables and columns. Check the same Repo using Doctor's `:quota_repo`
+setting and `--check-quota`. Handle the migration diagnostic distinctly
+from an unconfirmed reset, which still requires reconciliation.
+Other versions, a missing version and unsupported directions raise
+`ArgumentError` in `migration_sql/2`.
+
 For each account, drain local traffic and let its rolling charges and
 cooldowns expire before switching admission to shared mode. Start every
 participating limiter with the same database scope, keys and limits.
@@ -679,6 +687,15 @@ returns `:unavailable` if activation never reached its callback. Retry a
 dispatched command only on an explicit unread receipt or a pre-execution
 writer fence. An exit reason cannot establish non-delivery.
 
+Pass `timeout:` to `Conversations.stop/3`, `Server.attach/3`, `Server.detach/3`,
+`Jobs.cancel/3` or `MCP.Server.close/4` to set the same caller budget as
+`Server.ack_events/4`. The default is 5,000 ms, including owner lookup.
+Lookup expiry before dispatch returns `:unavailable`. Expiry while
+waiting for a dispatched command returns `:result_unconfirmed`.
+Change `Conversations.stop(manager, key, reason)` to
+`Conversations.stop(manager, key, reason: reason)` for a custom exit reason.
+Set `timeout: :infinity` for a caller that intentionally waits indefinitely.
+
 For a direct tool call, move matches on causes such as `{:error, :timeout}`
 or `{:error, :invalid_tool_result}` to `{:error, {:result_unconfirmed, cause}}`.
 The generated callback returns `{:unknown, cause}`. Valid JSON-RPC rejections
@@ -691,6 +708,18 @@ peers must include `"jsonrpc": "2.0"` and typed
 content blocks. Treat unknown HTTP 5xx responses after upload as uncertain
 and reconcile before another call. Use `MCP.Client.start_link(transport: :streamable_http, url: url,
 finch: pool)` for HTTP. The transport worker's functions are internal.
+
+### Validate constructor options
+
+Supply a local registered atom as `:name` and a unary function or MFA as
+`:server` to `Conversations.start_link/1`. Missing or invalid options
+raise `ArgumentError` in the caller. Use the same options in a supervisor
+child specification.
+
+Pass a UTF-8 string as `:case` to `Fixture.open/2`, or omit it to use the
+file's basename. Both cassette versions use that string to match the case.
+If a custom cassette used a non-string JSON case, update its
+`"case"` field and the opener to use the same string.
 
 ### Consume MCP structured results
 

@@ -545,6 +545,10 @@ defmodule ExAgent.Server do
   Attach before reading the initial history page so later events can wake the
   reader. Repeated attachments are idempotent. Use `detach/2` to stop receiving
   notices before the reader exits.
+
+  The relative `:timeout` (5,000 ms by default) includes owner lookup. Expiry
+  before dispatch returns `{:error, :unavailable}`. Losing the acknowledgement
+  after dispatch returns `{:error, :result_unconfirmed}`.
   """
   @spec attach(GenServer.server(), pid(), keyword()) ::
           :ok
@@ -552,19 +556,24 @@ defmodule ExAgent.Server do
              :event_buffer_disabled | :too_many_attachments | :unavailable | :result_unconfirmed}
   def attach(server, pid, opts \\ []) when is_pid(pid) do
     label = "Server.attach"
-    [delivery: delivery] = Options.validate!(opts, label, delivery: :none)
+    opts = Options.validate!(opts, label, delivery: :none, timeout: CallTimeout.default())
+    delivery = opts[:delivery]
     Options.check!(delivery in [:none, :demand], label, :delivery, ":none or :demand")
     request = if delivery == :demand, do: {:attach, pid, :demand}, else: {:attach, pid}
-    ServerCall.call(server, request, 5_000, :result_unconfirmed)
+    ServerCall.call(server, request, CallTimeout.validate!(opts[:timeout]), :result_unconfirmed)
   end
 
   @doc """
   Remove a process attachment and its demand subscription. Repeated detachments
   are harmless. A notice already sent can still be in the reader's mailbox.
+  The `:timeout` option and acknowledgement rules are the same as for `attach/3`.
   """
-  @spec detach(GenServer.server(), pid()) :: :ok | {:error, :unavailable | :result_unconfirmed}
-  def detach(server, pid) when is_pid(pid),
-    do: ServerCall.call(server, {:detach, pid}, 5_000, :result_unconfirmed)
+  @spec detach(GenServer.server(), pid(), keyword()) ::
+          :ok | {:error, :unavailable | :result_unconfirmed}
+  def detach(server, pid, opts \\ []) when is_pid(pid) do
+    timeout = CallTimeout.from_opts!(opts, "Server.detach")
+    ServerCall.call(server, {:detach, pid}, timeout, :result_unconfirmed)
+  end
 
   @doc "Report the server's agent ID, namespace, emitter, queue and persistence status."
   @spec health(GenServer.server(), keyword()) :: {:ok, map()} | {:error, :unavailable}
@@ -636,7 +645,7 @@ defmodule ExAgent.Server do
   An obsolete or foreign notice returns `{:error, :stale_notice}`. A cursor
   from another emitter, ahead of the head or behind the last acknowledged
   cursor returns `{:error, {:cursor_expired, head}}`. The caller's wait is
-  bounded by `:timeout` (5000 ms by default).
+  bounded by the relative `:timeout` (5,000 ms by default), including owner lookup.
   """
   @spec ack_events(GenServer.server(), reference(), Event.cursor(), keyword()) ::
           :ok
@@ -648,7 +657,8 @@ defmodule ExAgent.Server do
   def ack_events(server, notice, cursor, opts \\ []) do
     Options.check!(is_reference(notice), "Server.ack_events", :notice, "a notice reference")
     request = {:ack_events, notice, parse_event_cursor!(cursor)}
-    ServerCall.call(server, request, control_timeout!(opts, 5_000), :result_unconfirmed)
+    timeout = CallTimeout.from_opts!(opts, "Server.ack_events")
+    ServerCall.call(server, request, timeout, :result_unconfirmed)
   end
 
   defp parse_event_cursor!(cursor) do
@@ -799,18 +809,8 @@ defmodule ExAgent.Server do
   defp read(server, request, opts),
     do: ServerCall.read(server, request, control_timeout!(opts, CallTimeout.default()))
 
-  defp control_timeout!(opts, default) do
-    unless Keyword.keyword?(opts),
-      do: raise(ArgumentError, "Server control options must be a keyword list")
-
-    case Keyword.validate(opts, timeout: default) do
-      {:ok, validated} ->
-        ExAgent.CallTimeout.validate!(validated[:timeout])
-
-      {:error, invalid} ->
-        raise ArgumentError, "unknown or duplicate Server control options: #{inspect(invalid)}"
-    end
-  end
+  defp control_timeout!(opts, default),
+    do: CallTimeout.from_opts!(opts, "Server control", default)
 
   @doc """
   Clear the conversation history and usage.

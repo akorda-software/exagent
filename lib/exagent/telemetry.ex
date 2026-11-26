@@ -204,6 +204,7 @@ defmodule ExAgent.Telemetry do
       usage_limit_exceeded invalid_usage_limit accounting_unavailable cost_unknown
       cost_estimator_required estimated_accounting_requires_request_limit concurrency_limit_exceeded
       rate_limited rate_limiter_unavailable retention_limit_exceeded omitted_payload_history
+      rate_limiter_migration_required
       request_error model_request_failed incomplete_response unsupported invalid_model_profile
       duplicate_tool_call_id invalid_tool_call_id invalid_model_usage invalid_model_response_transform
       invalid_tool_schema duplicate_tool_name invalid_tool_callable invalid_tool_control

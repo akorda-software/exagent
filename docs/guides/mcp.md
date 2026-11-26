@@ -698,9 +698,12 @@ attempt.
 | Confirmed JSON-RPC rejection | `{:error, {:jsonrpc_error, code}}` | `{:error, {:jsonrpc_error, code}}` |
 | Confirmed wire-valid `isError: true` | `{:tool_error, text}` | `{:tool_error, text}` |
 
-`MCP.Server.handle/4` and `MCP.Server.close/3` also return
+`MCP.Server.handle/4` and `MCP.Server.close/4` also return
 `{:error, :unavailable}` before dispatch and
 `{:error, :result_unconfirmed}` if they lose a dispatched command's reply.
+Close accepts a relative `timeout:` (5,000 ms by default), including owner
+lookup. Expiry during lookup gives `:unavailable`. After dispatch, the
+session can still close if the caller times out.
 The Plug returns HTTP 503 for an unavailable owner. A legacy RPC with an ID
 receives `-32004` if its reply is lost. DELETE reports a lost acknowledgement
 as HTTP 500.

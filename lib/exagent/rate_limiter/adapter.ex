@@ -41,11 +41,18 @@ defmodule ExAgent.RateLimiter.Adapter do
   @typedoc "The evidence that closes a permit."
   @type outcome :: :unused | {:attempted, usage(), non_neg_integer() | nil}
 
+  @typedoc "The PostgreSQL quota schema was confirmed missing."
+  @type migration_required :: {:rate_limiter_migration_required, 1}
+
   @doc "Commits a fresh permit, or refuses it with a retry delay or an operational error."
   @callback acquire(handle :: term(), request(), timeout_ms :: pos_integer()) ::
               :ok
               | {:deny, pos_integer() | :infinity}
-              | {:error, :rate_limiter_unavailable | :deadline_exceeded | :result_unconfirmed}
+              | {:error,
+                 :rate_limiter_unavailable
+                 | :deadline_exceeded
+                 | :result_unconfirmed
+                 | migration_required()}
 
   @doc "Idempotently applies a terminal report to the committed attempt."
   @callback settle(
@@ -55,9 +62,15 @@ defmodule ExAgent.RateLimiter.Adapter do
               outcome(),
               timeout_ms :: pos_integer()
             ) ::
-              :ok | {:error, :rate_limiter_unavailable | :deadline_exceeded | :result_unconfirmed}
+              :ok
+              | {:error,
+                 :rate_limiter_unavailable
+                 | :deadline_exceeded
+                 | :result_unconfirmed
+                 | migration_required()}
 
   @doc "Clears the key's provider cooldown while preserving its reservations and usage."
   @callback reset_cooldown(handle :: term(), RateLimiter.key(), timeout_ms :: pos_integer()) ::
-              :ok | {:error, :rate_limiter_unavailable | :result_unconfirmed}
+              :ok
+              | {:error, :rate_limiter_unavailable | :result_unconfirmed | migration_required()}
 end

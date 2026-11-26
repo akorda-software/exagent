@@ -25,6 +25,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   writing the C7 intent. Local limiter configurations keep their FIFO queues.
   [Migration](guides/migration.md#share-provider-quotas-in-postgresql)
 
+- A confirmed missing shared quota schema reports
+  `{:rate_limiter_migration_required, 1}` in the run error and cooldown reset.
+  Apply quota migration 1 on the limiter Repo's search path. Invalid
+  `migration_sql/2` versions raise `ArgumentError`. Doctor can check that
+  schema with `--check-quota` and the configured `:quota_repo`.
+  [Migration](guides/migration.md#share-provider-quotas-in-postgresql)
+
 - Shared quota settlement errors and backend timeouts retry in the background
   with the original attempt ID and qualified outcome. Each retry emits
   `[:exagent, :rate_limiter, :settlement_retry]` with the configured quota key
@@ -604,6 +611,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Stateful runtime, events and workflows
 
+- Stop, Server attach/detach, Jobs cancel and MCP server close accept the
+  demand ACK's relative `timeout:`. The 5,000 ms default includes owner
+  lookup. Migrate positional stop reasons to `reason:`. Conversations
+  validates its required start options in the caller with `ArgumentError`.
+  [Migration](guides/migration.md#handle-process-and-mcp-acknowledgements)
+
 - `Server.abort_run/3` accepts the run ID from an admission receipt.
   Cancelling a queued turn frees its bytes and emits
   `:server_request_cancelled` with status `:cancelled_before_start`.
@@ -1099,6 +1112,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   fresh `EXAGENT_DEMO_DIR`: directories from the earlier demo are refused.
 
 ### Generated chat and evaluation
+
+- `Fixture.open/2` requires a UTF-8 `:case` string in each mode. An invalid
+  name raises `ArgumentError` before file or process IO.
+  [Migration](guides/migration.md#validate-constructor-options)
 
 - `Fixture.open/2` and Eval accept `:stream_events` for v2 cassettes.
   Captured requests replay bounded text, thinking, argument fragments and

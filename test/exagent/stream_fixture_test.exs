@@ -22,6 +22,25 @@ defmodule ExAgent.StreamFixtureTest do
     def request_stream(model, _, _, _), do: model.events
   end
 
+  test "case names must be UTF-8 strings before recording or replay", %{tmp_dir: dir} do
+    path = Path.join(dir, "named.json")
+
+    for mode <- [:record, :replay, :record_missing], name <- [self(), :example, <<255>>] do
+      assert_raise ArgumentError, ~r/Fixture.open option :case/, fn ->
+        Fixture.open(path, mode: mode, case: name)
+      end
+    end
+
+    refute File.exists?(path)
+
+    for opts <- [[], [stream_events: :verbatim]] do
+      assert {:ok, recording} = Fixture.open(path, [mode: :record, case: "cuóta"] ++ opts)
+      assert {:ok, _} = Fixture.close(recording)
+      assert {:ok, replay} = Fixture.open(path, case: "cuóta")
+      assert {:ok, _} = Fixture.close(replay)
+    end
+  end
+
   test "replay preserves the order and boundaries of streamed text and thinking", %{tmp_dir: dir} do
     path = Path.join(dir, "stream.json")
 
