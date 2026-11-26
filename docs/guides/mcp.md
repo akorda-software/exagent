@@ -526,8 +526,9 @@ advertise a positive integer `ttlMs` and the same `cacheScope`, either
 `"private"` or `"public"`. The client retains one complete catalogue per
 endpoint, negotiated revision and client session, up to 256 declarations
 and 1 MiB measured in external term format. It starts again from the first
-page after the earliest page deadline. Catalogues without usable hints or
-over the cache budget are read from the server each time.
+page after the earliest page deadline. Concurrent cold lookups for the same
+identity can share one complete traversal. Catalogues without usable hints
+or over the cache budget are read from the server each time.
 
 Both scopes stay local to the client. The header provider still resolves
 the current credentials before reuse. A new principal or a change in its
@@ -536,7 +537,10 @@ headers clears the previous catalogue. The server authorizes each
 
 A confirmed unknown-tool rejection or a `notifications/tools/list_changed`
 notification received over stdio or an active HTTP response stream clears
-the catalogue. The client also refreshes after a confirmed invalid-parameter,
+the catalogue. `MCP.Protocol.decode/1` accepts JSON-RPC 2.0 notifications with
+a string method and an object `params`, defaulting to `%{}` when omitted.
+Any `id` member makes the message ineligible as a notification. The client
+also refreshes after a confirmed invalid-parameter,
 method, or routing-header rejection. Subsequent calls discover again. If
 credentials or catalogue freshness change before a cached route can be
 sent, the client can refresh the route once before upload. A second

@@ -69,7 +69,7 @@ defmodule ExAgent.StreamFixtureTest do
 
     assert {results, _} = DocumentationSnippet.eval(snippet, path: path)
     assert length(results) == 2
-    assert document(path)["version"] == 3
+    assert document(path)["version"] == 4
   end
 
   test "captures normalized snapshots and honors the tool preview opt-in at replay", %{
@@ -121,7 +121,7 @@ defmodule ExAgent.StreamFixtureTest do
     assert {:ok, %{output: "alpha beta"}} = ExAgent.run(agent, "old", fixture: original)
     assert {:ok, _} = Fixture.close(original)
 
-    assert %{"version" => 3, "attempts" => [%{"interactions" => [entry]} = attempt]} =
+    assert %{"version" => 4, "attempts" => [%{"interactions" => [entry]} = attempt]} =
              doc = document(path)
 
     legacy = %{attempt | "interactions" => [Map.drop(entry, ~w(path ordinal))]}
@@ -137,7 +137,7 @@ defmodule ExAgent.StreamFixtureTest do
     assert chunks(events) == [text_delta: "new", text_delta: " draft"]
     assert {:ok, %{hits: 1, recorded: 1}} = Fixture.close(mixed)
 
-    assert %{"version" => 3, "attempts" => [%{"interactions" => [legacy, captured]}]} =
+    assert %{"version" => 4, "attempts" => [%{"interactions" => [legacy, captured]}]} =
              document(path)
 
     refute Map.has_key?(legacy, "events")
@@ -153,7 +153,7 @@ defmodule ExAgent.StreamFixtureTest do
 
       assert chunks(ExAgent.run_stream(offline, "new", fixture: replay)) == chunks(events)
       assert {:ok, %{hits: 2, recorded: 0}} = Fixture.close(replay)
-      assert document(path)["version"] == 3
+      assert document(path)["version"] == 4
     end
   end
 
@@ -418,7 +418,15 @@ defmodule ExAgent.StreamFixtureTest do
     File.write!(path, Jason.encode!(%{doc | "version" => 1}))
     assert {:error, :invalid_fixture} = Fixture.open(path)
 
-    duplicate = String.replace(Jason.encode!(doc), ~s("version":3), ~s("version":1,"version":3))
+    version = doc["version"]
+
+    duplicate =
+      String.replace(
+        Jason.encode!(doc),
+        ~s("version":#{version}),
+        ~s("version":1,"version":#{version})
+      )
+
     File.write!(path, duplicate)
     assert {:error, :invalid_fixture} = Fixture.open(path)
   end

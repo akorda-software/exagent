@@ -147,8 +147,8 @@ existing Store format. [Testing guide](testing.md#record-and-replay-a-stream)
 
 ### Use stable cassette paths
 
-New cassette writes use v3, including buffered recordings and
-`:record_missing` updates. Upgrade readers before sharing v3 files.
+New cassette writes use v4, including buffered recordings and
+`:record_missing` updates. Upgrade readers before sharing v4 files.
 Each request records a path and a 1-based ordinal for that fingerprint
 on the path. Flow and Composition derive the path from the workflow ID,
 version and step ID. Keep those declarations stable to reuse the
@@ -157,6 +157,9 @@ recordings. Keep the same open fixture through a pause and resume.
 Use `Fixture.with_label(fixture, "left")` and other distinct labels for
 independent roots with identical requests. Pass the same labels when
 recording and replaying. For workflows pass the view under `:root_options`.
+Children can use labeled views of the inherited fixture to add segments to
+their paths. Existing v3 cassettes replay paths without child labels.
+Re-record cases where you introduce child labels.
 V1 and v2 entries with unique fingerprints still replay and a successful
 `:record_missing` adds their identities on write. Duplicate legacy
 fingerprints fail with `:fixture_ambiguous`. Assign stable labels if
@@ -801,12 +804,19 @@ Published `:result_schema` values still require an explicit object root.
 ### Use MCP tool catalogue caching
 
 Existing clients automatically use positive `ttlMs` and matching
-`cacheScope` hints on every `tools/list` page. Use `ttlMs: 0` on the server
+`cacheScope` hints on every `tools/list` page. Concurrent cold lookups for
+the same identity share the completed catalogue when it is cacheable.
+Use `ttlMs: 0` on the server
 to request a fresh listing each time. For C7, rediscover with the
 continuation-bound client before rebuilding the agent for resume. A schema
 change can require a new approval. The server still authorizes every
 `tools/call`, including calls routed from cached declarations.
 [MCP catalogue caching](mcp.md#cache-tool-catalogues)
+
+When using `MCP.Protocol.decode/1` in a custom transport, send notifications
+as JSON-RPC 2.0 messages with a string method and an optional object `params`.
+Omitted params decode as `%{}`. Reserve `id` for requests and responses.
+A valid server ping yields `{:ping, id}`.
 
 ### Scope MCP catalogues to authenticated principals
 
@@ -1282,12 +1292,16 @@ An explicitly authorized model retry uses its captured request, including
 the original role on an older intent. Reconcile that intent if you need to
 avoid resending its captured content.
 
-New agent records with this capability save a versioned preload policy hash.
-The policy binds mode, byte limit, priority order and each handoff phase.
+New agent C7 records bind the preload policy even when Memory is absent.
+The policy binds presence, mode, byte limit, priority order and each handoff phase.
 Keep the matching configuration to resume. Use a new host definition version
 for future turns that change the policy or the scope's writers. Upgrade
 C7 readers before writing records with the new field. Published 2.x
 definitions can keep their existing tools and manually composed instructions.
+
+`Memory.preload/3` counts the entire rendered block against `:max_bytes`.
+Increase a budget sized for file text alone if you need the same content.
+A budget too small for the framing returns an empty string.
 
 Use `preload: false` for durable Composition and Flow. Re-record fixtures
 that captured the previous projection. Fixture matching includes role and

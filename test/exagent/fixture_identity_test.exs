@@ -1,12 +1,90 @@
 defmodule ExAgent.FixtureIdentityTest do
   use ExUnit.Case, async: true
 
-  alias ExAgent.{Continuation, Fixture, Message, Model, ModelRequestParameters, Models.Test}
+  alias ExAgent.{
+    Continuation,
+    ExecutionScope,
+    Fixture,
+    Message,
+    Model,
+    ModelRequestParameters,
+    Models.Test
+  }
+
   alias ExAgent.{RequestError, Run, Store, Tool}
   alias ExAgent.Message.{Part, Response}
   alias ExAgent.Coordination.Flow
 
   @moduletag :tmp_dir
+
+  test "child labels distinguish the same request under a labeled parent", %{tmp_dir: dir} do
+    path = Path.join(dir, "children.json")
+
+    for {mode, labels} <- [record: ~w(left right), replay: ~w(right left)] do
+      assert {:ok, fixture} = Fixture.open(path, mode: mode)
+      root = Fixture.with_label(fixture, "parent")
+      assert {:ok, scope} = ExecutionScope.start(Run.new_id("parent"), %Test{}, fixture: root)
+      parent = %{execution_scope: scope, run_id: scope.run_id, root_run_id: scope.root_run_id}
+
+      try do
+        for label <- labels do
+          model = if mode == :record, do: %Test{label: label}, else: %Test{script: [:invalid]}
+          agent = ExAgent.new(model: model)
+
+          assert {:ok, %{output: ^label}} =
+                   ExAgent.run_child(parent, agent, "same input",
+                     fixture: Fixture.with_label(fixture, label)
+                   )
+        end
+      after
+        ExecutionScope.stop(scope)
+      end
+
+      assert {:ok, stats} = Fixture.close(fixture)
+      assert stats[if(mode == :record, do: :recorded, else: :hits)] == 2
+    end
+
+    assert %{"version" => 4, "attempts" => [%{"interactions" => [left, right]}]} = document(path)
+    assert left["fingerprint"] == right["fingerprint"]
+    assert %{"path" => ["root", "parent", "child", "left"], "ordinal" => 1} = left
+    assert %{"path" => ["root", "parent", "child", "right"], "ordinal" => 1} = right
+  end
+
+  test "a nested child extends its inherited path and keeps the parent's harness", %{tmp_dir: dir} do
+    path = Path.join(dir, "nested.json")
+    assert {:ok, fixture} = Fixture.open(path, mode: :record)
+    assert {:ok, foreign} = Fixture.open(Path.join(dir, "foreign.json"), mode: :record)
+    assert {:ok, root} = ExecutionScope.start("root", %Test{}, fixture: fixture)
+
+    try do
+      assert {:ok, scope} =
+               ExecutionScope.join(root, "branch", %Test{},
+                 fixture_child_view: Fixture.with_label(fixture, "branch")
+               )
+
+      parent = %{execution_scope: scope, run_id: scope.run_id, root_run_id: scope.root_run_id}
+      agent = ExAgent.new(model: %Test{label: "recorded"})
+
+      assert {:ok, %{output: "recorded"}} =
+               ExAgent.run_child(parent, agent, "nested",
+                 fixture: Fixture.with_label(fixture, "branch")
+               )
+
+      assert {:ok, %{output: "recorded"}} =
+               ExAgent.run_child(parent, agent, "nested",
+                 fixture: Fixture.with_label(foreign, "foreign")
+               )
+    after
+      ExecutionScope.stop(root)
+    end
+
+    assert {:ok, %{recorded: 2}} = Fixture.close(fixture)
+    assert {:ok, %{recorded: 0}} = Fixture.close(foreign)
+    assert %{"attempts" => [%{"interactions" => entries}]} = document(path)
+
+    assert Enum.map(entries, & &1["path"]) ==
+             [["child", "branch", "child", "branch"], ["child", "branch"]]
+  end
 
   test "Flow replays equal requests by step when terminal order is reversed", %{tmp_dir: dir} do
     owner = self()
@@ -45,7 +123,7 @@ defmodule ExAgent.FixtureIdentityTest do
     assert {:ok, recorded} = Task.await(record, 5_000)
     assert {:ok, %{recorded: 2}} = Fixture.close(fixture)
 
-    assert %{"version" => 3, "attempts" => [%{"interactions" => [first, second]}]} =
+    assert %{"version" => 4, "attempts" => [%{"interactions" => [first, second]}]} =
              document(path)
 
     assert first["fingerprint"] == second["fingerprint"]
@@ -244,6 +322,32 @@ defmodule ExAgent.FixtureIdentityTest do
       write_attempt(path, doc, %{attempt | "interactions" => [entry, invalid]})
       assert {:error, :invalid_fixture} = Fixture.open(path)
     end
+  end
+
+  test "v3 retains exact paths and ordinals and can be rewritten as v4", %{tmp_dir: dir} do
+    path = Path.join(dir, "v3.json")
+    assert {:ok, record} = Fixture.open(path, mode: :record)
+    label = "legacy"
+    view = Fixture.with_label(record, label)
+    assert model_request(view, "first") == "first"
+    assert model_request(view, "second") == "second"
+    assert {:ok, _} = Fixture.close(record)
+
+    assert %{"attempts" => [%{"interactions" => [first, second]} = attempt]} =
+             doc = document(path)
+
+    v3 = %{doc | "version" => 3}
+    write_attempt(path, v3, %{attempt | "interactions" => [second, first]})
+
+    assert {:ok, old} = Fixture.open(path, mode: :record_missing)
+    assert model_request(Fixture.with_label(old, label), "never live") == "first"
+    assert model_request(Fixture.with_label(old, label), "never live") == "second"
+    assert {:ok, %{hits: 2, recorded: 0}} = Fixture.close(old)
+    assert %{"version" => 4} = document(path)
+
+    child = %{first | "path" => ["root", label, "child", "nested"]}
+    write_attempt(path, v3, %{attempt | "interactions" => [child]})
+    assert {:error, :invalid_fixture} = Fixture.open(path)
   end
 
   for backend <- [:ets, :postgres] do

@@ -24,6 +24,67 @@ defmodule ExAgent.MCP.CatalogueCacheTest do
     assert [%{"mcp-param-echo" => "value"}, %{"mcp-param-echo" => "value"}] = calls(peer)
   end
 
+  test "20 simultaneous cold direct calls share one full traversal" do
+    {peer, client} = open_http()
+
+    results =
+      1..20
+      |> Task.async_stream(fn _ -> Client.call_tool(client, "echo", @args) end,
+        max_concurrency: 20
+      )
+      |> Enum.to_list()
+
+    assert results == List.duplicate({:ok, {:ok, "value"}}, 20)
+    assert cursors(peer) == [nil, "p2", "p3"]
+
+    assert Enum.map(calls(peer), &Map.take(&1, ["mcp-param-echo"])) ==
+             List.duplicate(%{"mcp-param-echo" => "value"}, 20)
+  end
+
+  test "another credential can fill the cache while the previous cold read is in flight" do
+    credentials = start_supervised!({Agent, fn -> {@principal, "alpha"} end})
+
+    list = fn id, %{headers: %{"authorization" => "Bearer " <> token}} ->
+      if token == "alpha", do: :hold, else: complete(id, single_page(token))
+    end
+
+    {peer, client} = open_http(auth: [headers_provider: provider(credentials)], list: list)
+    alpha = Task.async(fn -> Client.tools(client) end)
+
+    assert_receive {:mcp_request, ^peer, worker,
+                    %{json: %{"method" => "tools/list", "id" => id}}},
+                   2_000
+
+    Agent.update(credentials, fn _ -> {@principal, "beta"} end)
+    assert {:ok, [%{description: "beta"}]} = Client.tools(client)
+    Peer.release(worker, complete(id, single_page("alpha")))
+    assert {:ok, [%{description: "alpha"}]} = Task.await(alpha)
+    assert {:ok, [%{description: "beta"}]} = Client.tools(client)
+    assert cursors(peer) == [nil, nil]
+  end
+
+  test "a waiter can discover after the cold leader dies" do
+    sequence = :atomics.new(1, [])
+
+    list = fn id, _ ->
+      if :atomics.add_get(sequence, 1, 1) == 1,
+        do: :hold,
+        else: complete(id, single_page("recovered"))
+    end
+
+    {peer, client} = open_http(list: list)
+    leader = spawn(fn -> Client.tools(client) end)
+    assert_receive {:mcp_request, ^peer, _, %{json: %{"method" => "tools/list"}}}, 2_000
+    waiter = Task.async(fn -> Client.tools(client) end)
+    await_waiter(client, waiter.pid)
+    Process.exit(leader, :kill)
+
+    assert {:ok, [%{description: "recovered"}]} = Task.await(waiter)
+    assert {:ok, [%{description: "recovered"}]} = Client.tools(client)
+    assert cursors(peer) == [nil, nil]
+    assert %{catalogue_flight: nil, pending: %{}} = :sys.get_state(client)
+  end
+
   test "the earliest page expiry refreshes from the first page" do
     hints = fn
       "p2" -> %{@ttl | "ttlMs" => 10}
@@ -316,6 +377,21 @@ defmodule ExAgent.MCP.CatalogueCacheTest do
 
   defp auth_pages(id, %{headers: %{"authorization" => "Bearer " <> token}} = request),
     do: pages(id, request, fn _ -> @ttl end, token)
+
+  defp single_page(description),
+    do: Map.put(@ttl, "tools", [%{spec("echo") | "description" => description}])
+
+  defp await_waiter(client, pid, attempts \\ 200)
+  defp await_waiter(_client, _pid, 0), do: flunk("cold lookup did not join the active traversal")
+
+  defp await_waiter(client, pid, attempts) do
+    unless Enum.any?(:sys.get_state(client).pending, fn {_, request} ->
+             elem(request.from, 0) == pid and Map.has_key?(request, :catalogue_waiter)
+           end) do
+      Process.sleep(5)
+      await_waiter(client, pid, attempts - 1)
+    end
+  end
 
   defp spec(name, suffix \\ "Echo") do
     %{

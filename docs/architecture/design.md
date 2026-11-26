@@ -1554,9 +1554,9 @@ mismo CAS. El lector mantiene los Frame3 existentes sin los campos nuevos.
 Un Server que abre un registro terminal usa el modelo guardado del
 origen. Las políticas de los destinos se sellan en el siguiente run.
 
-*Precarga de memoria.* Frame3 guarda un descriptor opcional `memory_preload`
-con versión y huella. La huella liga la política de proyección del origen y
-de sus destinos. El CAS conserva el descriptor durante el run. Al restaurar,
+*Precarga de memoria.* Los nuevos Frame3 de agente guardan `memory_preload`
+con versión y huella, incluso con la política vacía. La huella liga el origen y
+sus destinos. El CAS conserva el descriptor durante el run. Al restaurar,
 la deriva devuelve `:continuation_definition_changed` antes del claim.
 Los frames anteriores conservan su forma. El retry autorizado usa el intent
 capturado y las peticiones nuevas cargan el ámbito vigente.
@@ -2224,15 +2224,16 @@ vuelta de la cola sin trabajo pendiente antes de verificar la plaza libre.
 - En workflows, `judge` y `tool_called` exigen `:step`. Su ausencia falla la calificación antes de invocar al revisor.
 - La fixture cubre el árbol del run: `run_child`, los pasos de un workflow con `root_options: [fixture: f]` y las runs que `:approve` o el `summarize` de Compaction arrancan con `ExAgent.run/3` (fixture ambiente del proceso, `fixture: nil` la desactiva). Un miss o un `:live_model_denied` en una revisión falla cerrado: el approver no escala y `output_validator` no acepta. El primer miss de un intento es su error aunque un tool lo absorba. Motivo: replay no puede aprobar ni pasar nada que no se grabó.
 - La huella v1 incluye `Model.continuation_binding/1` (estático, sin secretos) y excluye `timeout`. Un fallo determinista con todos los requests correctos se graba y lo decide el gate; no se escribe un request fallido, un intento abortado ni un run con más requests admitidos que los que pasaron por la fixture (`:fixture_bypassed`).
-- Cassette v3 usa ruta, huella y ordinal por huella dentro de la ruta.
+- Cassette v4 usa ruta, huella y ordinal por huella dentro de la ruta.
   Flow y Composition reutilizan el tipo, ID y versión del binding y el ID
   del paso. La restauración reconstruye la ruta. Una vista
-  `Fixture.with_label/2` distingue invocaciones raíz del arnés. El ordinal
-  se reserva en la petición antes de recibir el terminal.
+  `Fixture.with_label/2` distingue invocaciones raíz del arnés. En
+  `run_child/4` una vista del mismo arnés añade `["child", etiqueta]` a la
+  ruta heredada. El ordinal se reserva antes de recibir el terminal.
 - Si dos runs independientes usan la misma ruta y huella, la operación
   falla con `:fixture_ambiguous`. La captura simultánea de la misma
   identidad también falla. El lector v1/v2 exige una sola fila por huella
-  que se solicita. `:record_missing` migra los aciertos únicos a v3.
+  que se solicita. V3 conserva sus rutas. `:record_missing` escribe en v4.
   Eval marca el error en target o grading y sale con 2.
 - `:stream_events` habilita la captura exacta. Una lista opcional
   conserva texto, razonamiento, argumentos y uso normalizados antes del
@@ -2332,7 +2333,11 @@ permisos y continuación.
   - `{:ok, "Error: …"}`: comando rechazado, lectura fallida (*unavailable*) o `:conflict` tras 8 intentos (*busy*).
   - `{:unknown, :memory_write_unconfirmed}`: cualquier otro fallo de `store`, incluidos throw, exit y raise. Para el run.
   - `{:error, {:memory_scope_failed, kind}}` o `{:error, {:invalid_memory_scope, kind}}`: estado `:failed`, antes de cualquier IO.
-- `preload(memory, scope, max_bytes: 8_000, priority_paths: [])` → `{:ok, texto}` dentro de `<memory>`. Incluye ficheros completos (primero los prioritarios, después por ruta) hasta el primero que no cabe; luego solo lista rutas. Escapa `</file` y `</memory`.
+- `preload(memory, scope, max_bytes: 8_000, priority_paths: [])` → `{:ok, texto}`.
+  El límite cubre todo el bloque. Incluye ficheros completos hasta el
+  primero que excede el espacio restante, primero los prioritarios y
+  después por ruta. Escapa `</file` y `</memory`. Si el marco o el
+  aviso de memoria vacía exceden el presupuesto, devuelve `{:ok, ""}`.
 - `capability(memory, opts)` aporta la misma tool que `tool/2`. El default
   `preload: false` usa `view` con su coste y retorno en la historia.
   `true` y la lista sin `:mode` añaden un `Part.User` de datos al turno
@@ -2443,13 +2448,18 @@ permisos y continuación.
   más próxima. La clave liga el endpoint, la revisión y la sesión del
   cliente al contexto de credencial. El worker HTTP identifica al
   principal y las cabeceras validadas mediante un HMAC local al cliente.
-  El cambio de credencial, sesión o catálogo descarta el conjunto.
+  Una sola lectura en frío sirve a los llamantes que acreditan la misma
+  identidad. El dueño publica solo el catálogo completo con TTL válido.
+  Un cambio de credencial, sesión o catálogo descarta la vista y su espera.
   Los rechazos correlacionados `-32602`, `-32601` y `-32020` de la tool
   también lo invalidan. Las declaraciones solo resuelven rutas o crean
   tools. El servidor conserva la autorización de cada llamada. La
   relectura de routing previa a la subida puede ocurrir una vez. C7
   construye tools desde un catálogo en vivo al descubrir con un binding.
   [Guía](../guides/mcp.md#cache-tool-catalogues)
+- `Protocol.decode/1` acepta notificaciones JSON-RPC 2.0 con método
+  de texto y `params` objeto. Si falta `params`, usa `%{}`. Los mensajes
+  con `id` son peticiones o respuestas. Un ping válido conserva `{:ping, id}`.
 - `call_tool/3` realiza IO directo por nombre y proyecta texto o imágenes optativas.
   Julio descubre las cabeceras de parámetros en el catálogo. `reconnect/1`
   repite el intercambio inicial HTTP y `close/1` envía un DELETE acotado si hay sesión.
@@ -2637,6 +2647,51 @@ Reabrir uno exige una entrada en el registro de decisiones.
   Exportador OTel local con redactor y bridge. Pruebas de FIFO y
   negativa sin plazo. ETS y PostgreSQL privado cubren el C7 existente
   y el claim sin espera certificada.
+
+### 2026-11-26 — Etiquetas de hijos en cassettes (ola 22, auditoría 5)
+
+- **Problema.** Dos hijos con la misma petición colisionaban aunque sus
+  vistas del mismo arnés tuvieran etiquetas diferentes.
+- **Decisión.** Cassette v4 añade segmentos de hijo a la ruta heredada.
+  El arnés y su intento y sección siguen siendo los del padre.
+- **Alternativas.** Usar la etiqueta como raíz perdería la identidad del
+  padre. Un ordinal compartido por hermanos dependería del orden de llegada.
+- **Impacto y migración.** Se leen v1–v3 y las rutas anteriores. Grabar
+  los casos que incorporan etiquetas de hijos. [Migración](../guides/migration.md#use-stable-cassette-paths)
+- **Evidencia.** TestModel reproduce hermanos en orden inverso y verifica
+  descendencia, un arnés ajeno, ordinales v3 y restauración de Flow.
+
+### 2026-11-26 — Gramática de notificaciones y lectura en frío MCP (ola 22, auditoría 9 y QA B)
+
+- **Problema.** El códec admitía parámetros de distintos tipos según el
+  método. Veinte llamadas directas concurrentes repetían el mismo listado.
+- **Decisión.** Una gramática para todas las notificaciones. Las lecturas
+  en frío de la misma identidad esperan un listado completo cacheable.
+  La pérdida del dueño permite a los lectores pendientes descubrir.
+- **Alternativas.** Compartir páginas por separado podría mezclar vistas.
+  Agrupar antes de resolver credenciales compartiría declaraciones entre
+  identidades.
+- **Impacto y migración.** Usar mensajes JSON-RPC 2.0 sin ID para notificar.
+  El servidor mantiene la autorización de cada llamada y sus hints de TTL.
+  [Migración](../guides/migration.md#use-mcp-tool-catalogue-caching)
+- **Evidencia.** Loopback completa veinte llamadas con una sola lectura
+  paginada. Pruebas de rotación en curso, muerte del dueño, stdio y códec.
+
+### 2026-11-26 — Cota de precarga y política vacía C7 (ola 22, auditoría 10 y QA A)
+
+- **Problema.** La API del host podía superar el límite con el marco.
+  Un Frame3 nuevo sin Memory se interpretaba como uno anterior a la política.
+- **Decisión.** Ambos renderizadores cuentan el bloque completo. Al crear
+  un Frame3 de agente se sella también la política vacía con una huella v1.
+- **Alternativas.** Cortar el texto después de renderizar puede dejar
+  markup o UTF-8 incompletos. Inferir la política anterior a partir de las
+  tools actuales permite deriva tras una aprobación.
+- **Impacto y migración.** La API del host puede devolver texto vacío.
+  Con una política sellada, usar la misma configuración al reanudar.
+  Los registros previos conservan sus intents y restauración.
+  [Migración](../guides/migration.md#preload-memory-at-user-authority)
+- **Evidencia.** Se prueban bytes completos, UTF-8, restauración publicada
+  y el rechazo antes de la tool aprobada en ETS y PostgreSQL 17.4 privado.
 
 ### 2026-11-26 — Cancelación recuperable de un turno en cola (ola 21)
 

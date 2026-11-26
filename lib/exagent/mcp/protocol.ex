@@ -102,7 +102,8 @@ defmodule ExAgent.MCP.Protocol do
     * a response with a malformed `error` or both members → `{:error_response, id, :invalid_jsonrpc}`
     * duplicate JSON keys in a response with a single valid ID → `{:error_response, id, :duplicate_json_key}`
     * a server ping request → `{:ping, id}`
-    * a notification (no `id`) → `{:notification, method, params}`
+    * a JSON-RPC 2.0 notification with a string method and no `id` →
+      `{:notification, method, params}`, with an object for `params` (default `%{}`)
     * a message with `method` and either response member → `:ignore`
     * anything unparseable / unrelated → `:ignore`
   """
@@ -124,14 +125,6 @@ defmodule ExAgent.MCP.Protocol do
 
   defp decode_message(message) do
     case message do
-      %{"method" => "notifications/tools/list_changed"} = notification ->
-        params = Map.get(notification, "params", %{})
-
-        if notification["jsonrpc"] == "2.0" and is_map(params) and
-             not Enum.any?(["id", "result", "error"], &Map.has_key?(notification, &1)),
-           do: {:notification, "notifications/tools/list_changed", params},
-           else: :ignore
-
       %{"method" => "ping", "id" => id} ->
         if message["jsonrpc"] == "2.0" and
              (is_integer(id) or (is_binary(id) and String.valid?(id))) and
@@ -158,8 +151,13 @@ defmodule ExAgent.MCP.Protocol do
       when id != nil and (is_map_key(message, "error") or is_map_key(message, "result")) ->
         {:error_response, id, :invalid_jsonrpc}
 
-      %{"method" => method, "params" => params} ->
-        {:notification, method, params || %{}}
+      %{"jsonrpc" => "2.0", "method" => method}
+      when is_binary(method) and not is_map_key(message, "id") ->
+        params = Map.get(message, "params", %{})
+
+        if is_map(params) and String.valid?(method),
+          do: {:notification, method, params},
+          else: :ignore
 
       _ ->
         :ignore

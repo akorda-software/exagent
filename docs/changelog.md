@@ -107,6 +107,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   cached declarations. Continuation-bound discovery reads live schemas.
   [Migration](guides/migration.md#use-mcp-tool-catalogue-caching)
 
+- Cold MCP catalogue reads share one traversal per client and current
+  identity when its result can be cached. All JSON-RPC 2.0 notifications
+  decode with object params, defaulting to `%{}`. Messages with an ID
+  are requests or responses. Server ping keeps its own result.
+  [Migration](guides/migration.md#use-mcp-tool-catalogue-caching)
+
 - MCP servers accept a deadline-bound `:catalog_policy` per authenticated
   principal for tools, resources and prompts. Both HTTP revisions filter
   before pagination, lookup and tool dispatch. Hidden and absent entries
@@ -606,6 +612,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   a read-only tool and an operator-managed scope. New agent C7 records bind
   the versioned projection policy. Earlier records keep their original tool
   schema and captured intents. [Migration](guides/migration.md#preload-memory-at-user-authority)
+- `Memory.preload/3` applies `:max_bytes` to the full block, like the
+  capability. It returns an empty string when the framing cannot fit.
+  New agent C7 records also bind an absent Memory capability. Adding
+  Memory before resume requires a new definition for future runs.
+  Existing records can still restore. [Migration](guides/migration.md#preload-memory-at-user-authority)
 - `Memory.Postgres` disables Ecto query logging and query telemetry on scope
   reads and writes. Count commands with `[:exagent, :memory, :command]`,
   which exposes only the command and status.
@@ -1214,11 +1225,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Generated chat and evaluation
 
-- Cassette v3 matches requests by path, fingerprint and local ordinal.
-  Flow and Composition supply step paths. Use `Fixture.with_label/2`
-  for independent roots with identical requests. Readers accept v1 and
-  v2. Ambiguous matches produce `fixture_ambiguous` and exit 2 in Eval.
-  Re-record legacy duplicates after assigning any required labels.
+- Cassette v4 appends child labels to the path inherited by `run_child/4`.
+  Label sibling calls with `Fixture.with_label/2` on the inherited fixture.
+  Readers accept v1 through v3. Re-record cases that introduce child labels
+  and cases with duplicate legacy fingerprints. Ambiguous matches still
+  produce `fixture_ambiguous` and exit 2 in Eval.
   [Migration](guides/migration.md#use-stable-cassette-paths)
 
 - `Fixture.open/2` requires a UTF-8 `:case` string in each mode. An invalid

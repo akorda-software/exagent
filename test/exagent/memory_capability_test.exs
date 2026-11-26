@@ -160,13 +160,21 @@ defmodule ExAgent.MemoryCapabilityTest do
     )
   end
 
-  defp continuation(id, version) do
-    start_supervised!({Store.ETS, name: __MODULE__})
+  defp continuation(id, version, backend \\ :ets) do
+    {store, durability} =
+      case backend do
+        :ets ->
+          start_supervised!({Store.ETS, name: __MODULE__})
+          {{Store.ETS, __MODULE__}, :ephemeral}
+
+        :postgres ->
+          {{Store.Postgres, ExAgent.TestRepo}, :durable}
+      end
 
     %{
       id: id,
-      store: Store.scoped({Store.ETS, __MODULE__}, "memory-upgrade"),
-      durability: :ephemeral,
+      store: Store.scoped(store, "memory-upgrade"),
+      durability: durability,
       expires_at: nil,
       lease_ms: 60_000,
       definition: %{"id" => "memory", "version" => version},
@@ -221,6 +229,66 @@ defmodule ExAgent.MemoryCapabilityTest do
                      ], ["memory"]}
 
     refute_received {:request, _, _}
+  end
+
+  for backend <- [:ets, :postgres] do
+    if backend == :postgres, do: @tag(:postgres)
+
+    test "C7 on #{backend} refuses to add Memory to a new run paused without it", %{
+      memory: memory
+    } do
+      config = continuation("no-memory", "1", unquote(backend))
+      seed(memory, %{"/memories/n" => "note added before resume"})
+      owner = self()
+      ping = %Part.ToolCall{tool_name: "ping", tool_call_id: "p1", args: %{}}
+
+      tool =
+        ExAgent.Tool.new(
+          name: "ping",
+          takes_ctx: false,
+          call: fn _ -> send(owner, :ping) && "pong" end
+        )
+
+      build = fn caps ->
+        ExAgent.new(
+          model: observing([{:tool_calls, [ping]}, "done"]),
+          tools: [tool],
+          capabilities: caps
+        )
+      end
+
+      agent = build.([])
+
+      opts = [
+        continuation: config,
+        permissions: Permissions.new!(rules: [{"ping", :ask}]),
+        deps: %{user: "1"}
+      ]
+
+      assert {:ok, %{status: :paused}} = ExAgent.run(agent, "hi", opts)
+      assert_received {:request, _, ["ping"]}
+      assert {:ok, [approval]} = Continuation.pending(config.store, config.id)
+
+      assert {:ok, %{continuation: ref}} =
+               Continuation.decide(config.store, approval, :approve,
+                 actor: "host",
+                 authorize: fn a, _, _ -> {:ok, a} end
+               )
+
+      for preload <- [false, true, [mode: :system]] do
+        modified = build.([cap(memory, read_only: true, preload: preload)])
+
+        assert {:error, %RunError{reason: :continuation_definition_changed}} =
+                 ExAgent.resume(modified, ref, opts)
+
+        refute_received :ping
+        refute_received {:request, _, _}
+      end
+
+      assert {:ok, %{output: "done"}} = ExAgent.resume(agent, ref, opts)
+      assert_received :ping
+      refute_received :ping
+    end
   end
 
   # Capture the typed parts passed to the model, including their order and role.

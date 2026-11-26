@@ -32,14 +32,9 @@ defmodule ExAgent.Continuation.MemoryPolicy do
   def verify(_agent, _frame), do: {:ok, nil}
 
   defp policy(agent) do
-    case descriptor(agent) do
-      nil ->
-        nil
-
-      descriptor ->
-        {:ok, hash} = Record.digest(descriptor)
-        %{"version" => @version, "hash" => hash}
-    end
+    # Bind an empty policy too. An absent field is reserved for legacy frames.
+    {:ok, hash} = Record.digest(descriptor(agent) || [[], []])
+    %{"version" => @version, "hash" => hash}
   end
 
   # Include every destination under its declared route. Tool execution

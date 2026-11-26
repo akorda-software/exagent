@@ -101,6 +101,7 @@ defmodule ExAgent.MCP.Client do
             session: nil,
             generation: 0,
             catalogue_cache: %CatalogueCache{},
+            catalogue_flight: nil,
             catalogue_key: nil,
             workers: %{},
             controls: %{},
@@ -407,6 +408,7 @@ defmodule ExAgent.MCP.Client do
 
   For an unbound client, a complete catalogue with positive `ttlMs` and matching
   `cacheScope` hints on every page can be reused until the earliest page expiry.
+  Concurrent lookups for the same identity can wait for one cold traversal.
   The local cache admits up to 256 declarations and 1 MiB of external term
   bytes. A continuation-bound client discovers live definitions for C7 fingerprints.
   """
@@ -427,11 +429,27 @@ defmodule ExAgent.MCP.Client do
 
   @max_tool_pages 32
 
-  defp tool_catalogue(client, prepare, mode),
-    do: tool_pages(client, prepare, mode, nil, [], MapSet.new(), MapSet.new(), :first)
+  defp tool_catalogue(client, prepare, mode) do
+    first = read_tool_page(client, mode, nil)
 
-  defp tool_pages(client, prepare, mode, cursor, acc, names, cursors, candidate) do
-    case ServerCall.read(client, {:tools, cursor, mode, Trace.capture()}, :infinity) do
+    try do
+      tool_pages(client, prepare, mode, first, [], MapSet.new(), MapSet.new(), :first)
+    after
+      case first do
+        {:ok, _, _, _, %{client: owner, flight: flight}, _} ->
+          GenServer.cast(owner, {:catalogue_finished, flight})
+
+        _ ->
+          :ok
+      end
+    end
+  end
+
+  defp read_tool_page(client, mode, cursor),
+    do: ServerCall.read(client, {:tools, cursor, mode, Trace.capture()}, :infinity)
+
+  defp tool_pages(client, prepare, mode, reply, acc, names, cursors, candidate) do
+    case reply do
       {:cached_tools, specs, discovery, revision} ->
         with {:ok, tools} <- map_tools(specs, discovery, prepare), do: {:ok, tools, revision}
 
@@ -466,7 +484,7 @@ defmodule ExAgent.MCP.Client do
                 client,
                 prepare,
                 mode,
-                next,
+                read_tool_page(client, mode, next),
                 acc,
                 names_after,
                 MapSet.put(cursors, next),
@@ -897,7 +915,7 @@ defmodule ExAgent.MCP.Client do
 
   def handle_call(
         {:mcp_catalogue_access, generation, id, credential},
-        {worker, _},
+        {worker, _} = from,
         %{ready: true, generation: generation} = state
       ) do
     case state.pending[id] do
@@ -906,10 +924,16 @@ defmodule ExAgent.MCP.Client do
         request = %{request | catalogue_revision: mode && state.catalogue_cache.revision}
         state = %{state | pending: Map.put(state.pending, id, request)}
 
-        reply =
-          if mode == :reuse and state.catalogue_cache.snapshot, do: :catalogue_hit, else: :ok
+        case mode do
+          :reuse when not is_nil(state.catalogue_cache.snapshot) ->
+            {:reply, :catalogue_hit, state}
 
-        {:reply, reply, state}
+          :reuse ->
+            join_catalogue_flight(state, id, {:http, from})
+
+          _ ->
+            {:reply, :ok, state}
+        end
 
       %{worker: ^worker, method: "tools/call", route_scope: scope} ->
         state = observe_catalogue(state, credential)
@@ -969,6 +993,10 @@ defmodule ExAgent.MCP.Client do
   def handle_call(_call, _from, %__MODULE__{ready: false} = state),
     do: {:reply, {:error, :not_ready}, state}
 
+  @impl true
+  def handle_cast({:catalogue_finished, id}, state),
+    do: {:noreply, complete_catalogue_flight(state, id)}
+
   # A bound discovery creates executable definitions for C7. It always reads
   # the peer; only direct routing on that client can use the catalogue cache.
   defp catalogue_mode(%{execution_binding: binding}, :discover, _) when binding != :unbound,
@@ -985,7 +1013,12 @@ defmodule ExAgent.MCP.Client do
       {:reply, cached_tools(state), state}
     else
       revision = mode && state.catalogue_cache.revision
-      {:noreply, stdio_request(state, "tools/list", params, from, trace, catalogue: revision)}
+
+      {:noreply,
+       stdio_request(state, "tools/list", params, from, trace,
+         catalogue: revision,
+         single_flight: mode == :reuse
+       )}
     end
   end
 
@@ -1001,7 +1034,75 @@ defmodule ExAgent.MCP.Client do
       |> CatalogueCache.observe(identity)
       |> CatalogueCache.expire(HTTP.now())
 
-    %{state | catalogue_cache: cache}
+    set_catalogue(state, cache)
+  end
+
+  defp set_catalogue(state, cache) do
+    changed? = state.catalogue_cache.revision != cache.revision
+    state = %{state | catalogue_cache: cache}
+    if changed?, do: release_catalogue_flight(state, :catalogue_stale), else: state
+  end
+
+  # The owner admits waiters after the transport proves its identity. They keep
+  # their own caller monitor and request timer while the leader traverses pages.
+  defp join_catalogue_flight(state, id, waiter) do
+    {caller, _} = state.pending[id].from
+
+    case state.catalogue_flight do
+      nil ->
+        flight = %{id: id, caller: caller, monitor: Process.monitor(caller)}
+        state = put_in(state.pending[id][:catalogue_flight], id)
+        {:reply, :ok, %{state | catalogue_flight: flight}}
+
+      %{caller: ^caller} ->
+        {:reply, :ok, state}
+
+      _ ->
+        {:noreply, put_in(state.pending[id][:catalogue_waiter], waiter)}
+    end
+  end
+
+  defp complete_catalogue_flight(%{catalogue_flight: %{id: id}} = state, id) do
+    cache = CatalogueCache.expire(state.catalogue_cache, HTTP.now())
+    reply = if cache.snapshot, do: :catalogue_hit, else: :ok
+    release_catalogue_flight(%{state | catalogue_cache: cache}, reply)
+  end
+
+  defp complete_catalogue_flight(state, _id), do: state
+
+  defp release_catalogue_flight(%{catalogue_flight: nil} = state, _reply), do: state
+
+  defp release_catalogue_flight(state, reply) do
+    state = clear_catalogue_flight(state)
+
+    Enum.reduce(state.pending, state, fn {id, request}, state ->
+      case request[:catalogue_waiter] do
+        {:http, from} ->
+          GenServer.reply(from, reply)
+          update_in(state.pending[id], &Map.delete(&1, :catalogue_waiter))
+
+        {:stdio, trace} when reply == :ok ->
+          if Process.read_timer(request.timer),
+            do: dispatch_stdio_request(state, id, %{}, trace),
+            else: finish_pending(state, id, {:error, :timeout})
+
+        {:stdio, _trace} when reply == :catalogue_hit ->
+          finish_pending(state, id, cached_tools(state))
+
+        {:stdio, _trace} ->
+          finish_pending(state, id, reply)
+
+        nil ->
+          state
+      end
+    end)
+  end
+
+  defp clear_catalogue_flight(%{catalogue_flight: nil} = state), do: state
+
+  defp clear_catalogue_flight(state) do
+    Process.demonitor(state.catalogue_flight.monitor, [:flush])
+    %{state | catalogue_flight: nil}
   end
 
   defp check_route_scope(_state, nil), do: :ok
@@ -1149,6 +1250,16 @@ defmodule ExAgent.MCP.Client do
         state = finish_pending(state, id, :no_reply)
         if method == :delete, do: {:stop, :normal, state}, else: {:noreply, state}
 
+      match?(%{monitor: ^monitor}, state.catalogue_flight) ->
+        id = state.catalogue_flight.id
+
+        state =
+          if is_map_key(state.pending, id),
+            do: finish_pending(state, id, :no_reply),
+            else: complete_catalogue_flight(state, id)
+
+        {:noreply, state}
+
       true ->
         case Enum.find(state.controls, fn {_, control} -> control.monitor == monitor end) do
           {id, _} -> {:noreply, remove_control(state, id)}
@@ -1212,17 +1323,12 @@ defmodule ExAgent.MCP.Client do
       id = state.id
       monitor = Process.monitor(elem(from, 0))
       timer = :erlang.start_timer(state.timeout, self(), {:request_timeout, id})
-      trace = if state.trace?, do: trace
-
-      {span, owned_span} =
-        Trace.dispatch_client(trace, method, params, id, state.protocol_version, :stdio)
 
       pending = %{
         from: from,
         method: method,
         monitor: monitor,
         timer: timer,
-        span: owned_span,
         image?: image_request?(state, method, params),
         result_validator: contract[:validator],
         catalogue_revision: contract[:catalogue]
@@ -1235,12 +1341,35 @@ defmodule ExAgent.MCP.Client do
           monitors: Map.put(state.monitors, monitor, id)
       }
 
-      with {:ok, iod} <- encode_request(id, method, Trace.inject(params, span)),
-           :ok <- send_data(state, iod) do
-        state
+      if contract[:single_flight] do
+        case join_catalogue_flight(state, id, {:stdio, trace}) do
+          {:reply, :ok, state} -> dispatch_stdio_request(state, id, params, trace)
+          {:noreply, state} -> state
+        end
       else
-        {:error, reason} -> finish_pending(state, id, {:error, reason})
+        dispatch_stdio_request(state, id, params, trace)
       end
+    end
+  end
+
+  defp dispatch_stdio_request(state, id, params, trace) do
+    method = state.pending[id].method
+    trace = if state.trace?, do: trace
+
+    {span, owned_span} =
+      Trace.dispatch_client(trace, method, params, id, state.protocol_version, :stdio)
+
+    state =
+      update_in(
+        state.pending[id],
+        &(&1 |> Map.delete(:catalogue_waiter) |> Map.put(:span, owned_span))
+      )
+
+    with {:ok, iod} <- encode_request(id, method, Trace.inject(params, span)),
+         :ok <- send_data(state, iod) do
+      state
+    else
+      {:error, reason} -> finish_pending(state, id, {:error, reason})
     end
   end
 
@@ -1342,7 +1471,13 @@ defmodule ExAgent.MCP.Client do
   defp error_reply(%{"code" => code}), do: {:error, {:jsonrpc_error, code}}
   defp error_reply(reason), do: {:error, reason}
 
-  defp dispatch_stdio_event(state, {:reply, id, reply}), do: finish_pending(state, id, reply)
+  defp dispatch_stdio_event(state, {:reply, id, reply}) do
+    case state.pending[id] do
+      %{catalogue_waiter: {:stdio, _}} -> state
+      _ -> finish_pending(state, id, reply)
+    end
+  end
+
   defp dispatch_stdio_event(state, :catalogue_changed), do: invalidate_catalogue(state)
 
   defp finish_pending(%{pending: pending} = state, id, reply) do
@@ -1353,6 +1488,7 @@ defmodule ExAgent.MCP.Client do
       {%{from: from, method: method, timer: timer, monitor: monitor} = request, pending} ->
         Process.cancel_timer(timer)
         Process.demonitor(monitor, [:flush])
+        state = %{state | pending: pending, monitors: Map.delete(state.monitors, monitor)}
         state = maybe_invalidate_catalogue(state, method, reply)
 
         reply_to_caller =
@@ -1361,22 +1497,26 @@ defmodule ExAgent.MCP.Client do
         Trace.finish_client(Map.get(request, :span), reply_to_caller)
         if reply_to_caller != :no_reply, do: GenServer.reply(from, reply_to_caller)
 
-        state = %{state | pending: pending, monitors: Map.delete(state.monitors, monitor)}
+        state = finish_http_worker(state, id, request, reply)
 
-        if Map.has_key?(request, :worker) do
-          sent? = HTTP.abandon(request.dispatch_gate)
-          Process.exit(request.worker, :kill)
-          Process.demonitor(request.worker_monitor, [:flush])
-          state = %{state | workers: Map.delete(state.workers, request.worker_monitor)}
-
-          if sent? and reply in [:no_reply, {:error, :timeout}] and is_binary(method),
-            do: cancel_request(state, id, request.trace_context),
-            else: state
-        else
-          state
-        end
+        if not match?({:ok, _, _, _, %{flight: ^id}, _}, reply_to_caller),
+          do: complete_catalogue_flight(state, id),
+          else: state
     end
   end
+
+  defp finish_http_worker(state, id, %{worker: worker} = request, reply) do
+    sent? = HTTP.abandon(request.dispatch_gate)
+    Process.exit(worker, :kill)
+    Process.demonitor(request.worker_monitor, [:flush])
+    state = %{state | workers: Map.delete(state.workers, request.worker_monitor)}
+
+    if sent? and reply in [:no_reply, {:error, :timeout}] and is_binary(request.method),
+      do: cancel_request(state, id, request.trace_context),
+      else: state
+  end
+
+  defp finish_http_worker(state, _id, _request, _reply), do: state
 
   defp image_request?(state, "tools/call", %{"name" => name}),
     do: MapSet.member?(state.image_tools, name)
@@ -1393,7 +1533,7 @@ defmodule ExAgent.MCP.Client do
   defp maybe_invalidate_catalogue(state, _method, _reply), do: state
 
   defp invalidate_catalogue(state),
-    do: %{state | catalogue_cache: CatalogueCache.invalidate(state.catalogue_cache)}
+    do: set_catalogue(state, CatalogueCache.invalidate(state.catalogue_cache))
 
   defp map_reply("tools/call", :catalogue_stale, _state, _request), do: :catalogue_stale
 
@@ -1443,9 +1583,15 @@ defmodule ExAgent.MCP.Client do
         # The caller bounds the whole catalogue across pages.
         page = if is_binary(next), do: {self(), state.generation, next}
         hint = CatalogueCache.page_hint(result, request.catalogue_revision)
+        discovery = discovery(state)
+
+        discovery =
+          if hint && request[:catalogue_flight],
+            do: Map.put(discovery, :flight, request.catalogue_flight),
+            else: discovery
 
         {:ok, ExAgent.Retention.detach_slices(tools), page, state.http && state.http.max_tools,
-         discovery(state), hint}
+         discovery, hint}
 
       _ ->
         {:error, :invalid_tools}
@@ -1562,6 +1708,7 @@ defmodule ExAgent.MCP.Client do
 
   defp fail_all(state, reason) do
     state = %{state | ready: false, buffer: "", catalogue_cache: %CatalogueCache{}}
+    state = clear_catalogue_flight(state)
 
     Enum.reduce(Map.keys(state.pending), state, fn id, state ->
       finish_pending(state, id, {:error, {:result_unconfirmed, reason}})

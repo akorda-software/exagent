@@ -69,6 +69,32 @@ defmodule ExAgent.MCP.ProtocolTest do
       assert Protocol.decode(line) == {:notification, "notifications/cancelled", %{"x" => 1}}
     end
 
+    test "notifications share the same JSON-RPC grammar across methods" do
+      for method <- ["notifications/tools/list_changed", "notifications/cancelled", "custom"] do
+        message = %{"jsonrpc" => "2.0", "method" => method}
+        assert {:notification, ^method, %{}} = Protocol.decode(Jason.encode!(message))
+
+        for invalid <- [
+              %{"id" => nil},
+              %{"id" => 3, "params" => %{}},
+              %{"params" => nil},
+              %{"params" => [1]},
+              %{"params" => true},
+              %{"result" => nil},
+              %{"error" => nil},
+              %{"jsonrpc" => "1.0", "params" => %{}}
+            ] do
+          assert :ignore = Protocol.decode(Jason.encode!(Map.merge(message, invalid)))
+        end
+      end
+
+      assert :ignore =
+               Protocol.decode(~s([{"jsonrpc":"1.0","method":"custom","params":[]}]))
+
+      assert {:ping, "probe"} =
+               Protocol.decode(~s({"jsonrpc":"2.0","method":"ping","id":"probe"}))
+    end
+
     test "duplicate JSON keys in a server request or a message without a terminal are ignored" do
       assert Protocol.decode(~s({"jsonrpc":"2.0","id":3,"method":"ping","result":{},"result":{}})) ==
                :ignore

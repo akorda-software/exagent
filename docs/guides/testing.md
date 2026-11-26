@@ -228,7 +228,7 @@ It defaults to the file's basename. The opener checks the name before
 reading a cassette or starting its recording process.
 
 Set `stream_events: :verbatim` when recording to save the exact sequence of
-normalized model events in a v3 cassette. Use a path in the test's temporary
+normalized model events in a v4 cassette. Use a path in the test's temporary
 directory. This example checks that replay delivers the same split inside
 the word `alpha`.
 
@@ -282,14 +282,14 @@ A failed, interrupted or incomplete recording keeps the previous file.
 Replay preserves the stored order and boundaries. Use
 `Models.Test.stream/2` for barriers, failures and cancellation timing.
 
-Replay detects v1, v2 and v3 automatically. V1 and buffered-only entries
+Replay detects v1 through v4 automatically. V1 and buffered-only entries
 synthesize deltas from the terminal. An empty event capture delivers the
 terminal immediately. Existing `:record_missing` hits retain their recorded
 payload. Re-record the streamed cases that need exact chunks.
 
 ## Match concurrent cassette requests
 
-V3 matches each request by path, request fingerprint and 1-based ordinal
+V3 and v4 match each request by path, request fingerprint and 1-based ordinal
 for that fingerprint on the path. Flow and Composition use the declared
 workflow ID, version and step ID. A step keeps its path on resume when
 given the same open cassette. Requests on separate paths can finish in
@@ -307,11 +307,15 @@ left = ExAgent.run_stream(agent, prompt, fixture: Fixture.with_label(fixture, "l
 right = ExAgent.run_stream(agent, prompt, fixture: Fixture.with_label(fixture, "right"))
 ```
 
-Use a labeled view in `root_options: [fixture: view]` for a workflow. A
-path shared by independent runs with the same fingerprint fails with
+Use a labeled view in `root_options: [fixture: view]` for a workflow.
+For two `ExAgent.run_child/4` calls under the same parent, pass views of the
+inherited fixture with distinct labels. V4 appends each label to the inherited
+path. Use the same labels in recording and replay. A path shared by independent
+runs with the same fingerprint fails with
 `:fixture_ambiguous`. Overlapping captures of the same request on one path
-also fail. A v1 or v2 request matches by fingerprint when it has a single
-recording. Re-record a case with duplicate legacy fingerprints using
+also fail. V3 cassettes replay their original paths. A v1 or v2 request matches
+by fingerprint when it has a single recording. Re-record duplicate legacy
+fingerprints or cases that gain child labels using
 `:record` or `mix exagent.eval --record`. A failed `:record_missing` keeps
 the previous file.
 

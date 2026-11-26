@@ -17,9 +17,10 @@ defmodule ExAgent.Fixture do
   definitions, output configuration and every model setting except `:timeout`.
   Stream and buffered requests share recordings. Enable `:stream_events`
   when recording to replay the captured sequence as well as the terminal.
-  A v3 entry also has a path and a 1-based ordinal for that fingerprint on
-  that path. Flow and Composition supply the workflow identity and step ID.
-  Use `with_label/2` for independent roots with identical requests.
+  Since v3, each entry also has a path and a 1-based ordinal for that
+  fingerprint on that path. Flow and Composition supply the workflow identity
+  and step ID. In v4, `with_label/2` distinguishes independent roots and
+  appends child labels to the inherited path in `ExAgent.run_child/4`.
 
   `:replay` never calls a model. An unrecorded request fails with
   `%ExAgent.RequestError{provider: :fixture, reason: {:fixture_miss, %{fingerprint: fp, nearest: pointer}}}`.
@@ -38,7 +39,8 @@ defmodule ExAgent.Fixture do
   alias ExAgent.Fixture.StreamEvents
   alias ExAgent.Message.Response
   alias ExAgent.Tool.JSON
-  @version 3
+  @version 4
+  @identity_version 3
   @limit 32 * 1024 * 1024
   @max_entries 1024
   @guard {__MODULE__, :allowed}
@@ -53,7 +55,9 @@ defmodule ExAgent.Fixture do
     :tool_stubs,
     :label,
     :owner,
+    :root_label,
     path: [],
+    child_path: [],
     attempt: 1,
     section: "interactions"
   ]
@@ -75,13 +79,14 @@ defmodule ExAgent.Fixture do
   def valid?(_), do: false
 
   @doc """
-  Return a view of an open fixture for a named root run.
+  Return a labeled view of an open fixture.
 
-  Use distinct, stable labels for roots that may issue identical requests.
-  Pass the view as `fixture:` or in a workflow's `:root_options` in both
-  recording and replay. Views share the file, attempt and lifetime. The label
-  is written to the cassette and must be a non-empty UTF-8 string of at most
-  512 bytes.
+  Use stable labels for roots or sibling runs that may issue identical
+  requests. Pass the view as `fixture:` in recording and replay, or in a
+  workflow's `:root_options` to label its root. `ExAgent.run_child/4` appends
+  the label when the view belongs to the fixture inherited from its parent.
+  The label is written to the cassette and must be a non-empty UTF-8 string
+  of at most 512 bytes.
   """
   @spec with_label(t(), String.t()) :: t()
   def with_label(f, label) do
@@ -92,7 +97,28 @@ defmodule ExAgent.Fixture do
 
   @doc false
   def in_scope(nil, _, _), do: nil
-  def in_scope(f, run_id, step_path), do: %{f | owner: run_id, path: step_path || f.path}
+
+  def in_scope(f, run_id, step_path) do
+    %{
+      f
+      | owner: run_id,
+        path: step_path || f.path,
+        root_label: f.label || f.root_label,
+        label: nil
+    }
+  end
+
+  @doc false
+  def child_scope(
+        %__MODULE__{pid: pid} = parent,
+        %__MODULE__{pid: pid, label: label},
+        run_id,
+        nil
+      )
+      when is_binary(label),
+      do: %{parent | owner: run_id, child_path: parent.child_path ++ ["child", label]}
+
+  def child_scope(parent, _view, run_id, step_path), do: in_scope(parent, run_id, step_path)
 
   @doc false
   def step_path(%{"flow_definition_version" => 1, "id" => id, "version" => version}, step),
@@ -222,8 +248,8 @@ defmodule ExAgent.Fixture do
       snapshots. Tool fragments require the usual preview opt-in. The
       callback runs before the recording run receives the event. If you
       also set `:redact_response`, supply a callback for `:stream_events`.
-      By default, recordings contain only terminals. Writes use format v3.
-      Replay reads v1, v2 and v3 and uses the stored events when present.
+      By default, recordings contain only terminals. Writes use format v4.
+      Replay reads v1 through v4 and uses the stored events when present.
 
   Other errors: `{:unsupported_fixture_version, v}`, `{:fixture_limit, :bytes}`
   above 32 MiB, `{:fixture_limit, :interactions}` above 1,024 entries per attempt.
@@ -348,7 +374,7 @@ defmodule ExAgent.Fixture do
          {:ok, %{"format" => "exagent.fixture", "version" => v} = doc} <-
            JSON.unique_value(objects) do
       cond do
-        v not in [1, 2, @version] ->
+        v not in [1, 2, @identity_version, @version] ->
           {:error, {:unsupported_fixture_version, v}}
 
         not Record.exact?(doc, ~w(format version exagent recorded_at case attempts)) or
@@ -383,9 +409,10 @@ defmodule ExAgent.Fixture do
 
   defp validate_section(entries, version) do
     with :ok <- validate_entries(entries, version) do
-      if version == @version and length(Enum.uniq_by(entries, &entry_key/1)) != length(entries),
-        do: {:error, :invalid_fixture},
-        else: :ok
+      if version >= @identity_version and
+           length(Enum.uniq_by(entries, &entry_key/1)) != length(entries),
+         do: {:error, :invalid_fixture},
+         else: :ok
     end
   end
 
@@ -399,10 +426,10 @@ defmodule ExAgent.Fixture do
        when is_binary(fp) do
     optional = if version >= 2, do: ~w(request events), else: ~w(request)
     keys = ~w(fingerprint response) ++ Map.keys(Map.take(entry, optional))
-    keys = if version == @version, do: keys ++ ~w(path ordinal), else: keys
+    keys = if version >= @identity_version, do: keys ++ ~w(path ordinal), else: keys
 
     with true <- Record.exact?(entry, keys),
-         true <- version < @version or valid_identity?(entry),
+         true <- version < @identity_version or valid_identity?(entry, version),
          true <- not Map.has_key?(entry, "request") or is_map(entry["request"]),
          true <- Regex.match?(~r/\A[a-f0-9]{64}\z/, fp),
          {:ok, [%Response{} = response]} <- Message.from_json(Jason.encode!([response])) do
@@ -417,20 +444,26 @@ defmodule ExAgent.Fixture do
   defp entry_key(%{"path" => path, "fingerprint" => fp, "ordinal" => ordinal}),
     do: {path, fp, ordinal}
 
-  defp valid_identity?(%{"path" => path, "ordinal" => ordinal}),
-    do: ordinal in 1..@max_entries and valid_path?(path)
+  defp valid_identity?(%{"path" => path, "ordinal" => ordinal}, version),
+    do: ordinal in 1..@max_entries and valid_path?(path, version)
 
-  defp valid_path?(["root", label | step]),
-    do: Record.text?(label) and valid_step_path?(step)
+  defp valid_path?(["root", label | path], version),
+    do: Record.text?(label) and valid_step_path?(path, version)
 
-  defp valid_path?(step), do: valid_step_path?(step)
+  defp valid_path?(path, version), do: valid_step_path?(path, version)
 
-  defp valid_step_path?([]), do: true
+  defp valid_step_path?([kind, id, version, step | path], cassette)
+       when kind in ["flow", "composition"],
+       do: Enum.all?([id, version, step], &Record.text?/1) and valid_child_path?(path, cassette)
 
-  defp valid_step_path?([kind, id, version, step]) when kind in ["flow", "composition"],
-    do: Enum.all?([id, version, step], &Record.text?/1)
+  defp valid_step_path?(path, version), do: valid_child_path?(path, version)
 
-  defp valid_step_path?(_), do: false
+  defp valid_child_path?([], _), do: true
+
+  defp valid_child_path?(["child", label | path], @version),
+    do: Record.text?(label) and valid_child_path?(path, @version)
+
+  defp valid_child_path?(_, _), do: false
 
   defp validate_events(%{"events" => events}, response) do
     case StreamEvents.validate_terminal(response) do
@@ -532,7 +565,9 @@ defmodule ExAgent.Fixture do
 
   @doc false
   def lookup(f, req, fp) do
-    path = if f.label, do: ["root", f.label | f.path], else: f.path
+    path = f.path ++ f.child_path
+    label = f.label || f.root_label
+    path = if label, do: ["root", label | path], else: path
     owner = f.owner || self()
     key = {f.attempt, f.section, path, fp}
 
@@ -579,7 +614,7 @@ defmodule ExAgent.Fixture do
     end
   end
 
-  defp match_index(@version, entries, _, identity) do
+  defp match_index(version, entries, _, identity) when version >= @identity_version do
     key = entry_key(identity)
     Enum.find_index(entries, &(entry_key(&1) == key))
   end

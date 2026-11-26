@@ -127,7 +127,7 @@ defmodule ExAgent.RunError do
 
   Ambiguous cassette requests fail with
   `{:model_request_failed, %ExAgent.RequestError{provider: :fixture, reason: {:fixture_ambiguous, details}}}`.
-  See `ExAgent.Fixture.with_label/2` for independent roots with identical requests.
+  See `ExAgent.Fixture.with_label/2` for roots or siblings with identical requests.
 
   The partial model is a live runtime value and may contain credentials. Use
   the message/snapshot codecs rather than exporting this struct as JSON.

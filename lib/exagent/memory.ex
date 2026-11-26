@@ -517,11 +517,11 @@ defmodule ExAgent.Memory do
 
   At the first file that does not fit in `:max_bytes` (default `8_000`),
   preloading switches to listing the remaining paths in the same order.
-  The budget counts escaped file text and its markup. The
-  path listing uses the remaining space. The surrounding instructions and
-  separators add bytes to the returned string. Preload only scopes whose
-  writers you trust as much as the agent itself, because their notes reach
-  the system prompt.
+  The budget covers the entire block, including the surrounding instructions,
+  separators, escaped file text and any listing. Returns `{:ok, ""}` if the
+  framing or the empty-memory notice cannot fit. Preload only scopes whose
+  writers you trust as much as the agent itself, because their notes reach the
+  system prompt.
 
   Unknown or duplicate options raise `ArgumentError` before loading memory.
   """
@@ -533,7 +533,7 @@ defmodule ExAgent.Memory do
     {max_bytes, ranks} = preload_options!(opts, "Memory.preload")
 
     with {:ok, files} <- files(memory, scope) do
-      {:ok, render(files, max_bytes, ranks, @static_intro)}
+      {:ok, render(files, max_bytes, ranks) || ""}
     end
   end
 
@@ -615,17 +615,15 @@ defmodule ExAgent.Memory do
   @file_suffix "\n</file>"
   @file_frame_bytes byte_size(@file_prefix <> @file_path_end <> @file_suffix)
 
-  defp render(files, _max_bytes, _ranks, _intro) when files == %{} do
-    "<memory>\nYour memory directory /memories is empty.\n</memory>"
-  end
+  defp render(files, budget, _ranks) when files == %{},
+    do: fit("<memory>\nYour memory directory /memories is empty." <> @footer, budget)
 
-  defp render(files, max_bytes, ranks, intro) do
-    {shown, rest, budget} = render_files(files, max_bytes, ranks, :legacy)
+  defp render(files, budget, ranks) do
+    header =
+      "<memory>\n" <>
+        @static_intro <> " You do not need to view these files again before editing them."
 
-    "<memory>\n" <>
-      intro <>
-      " You do not need to view these files again before editing them.\n" <>
-      Enum.join(shown, "\n") <> listing(rest, budget, :legacy) <> @footer
+    render_block(files, budget, ranks, header, :legacy)
   end
 
   defp render_projection(:unavailable, budget, _ranks, header),
@@ -634,12 +632,15 @@ defmodule ExAgent.Memory do
   defp render_projection(files, budget, _ranks, header) when files == %{},
     do: fit(header <> "\nMemory is empty." <> @footer, budget)
 
-  defp render_projection(files, budget, ranks, header) do
+  defp render_projection(files, budget, ranks, header),
+    do: render_block(files, budget, ranks, header, :projection)
+
+  defp render_block(files, budget, ranks, header, format) do
     available = budget - byte_size(header) - byte_size(@footer)
 
     if available >= 0 do
-      {shown, rest, left} = render_files(files, available, ranks, :projection)
-      omitted = fit(listing(rest, left, :projection), left) || ""
+      {shown, rest, left} = render_files(files, available, ranks, format)
+      omitted = fit(listing(rest, left, format), left) || ""
       header <> Enum.map_join(shown, &("\n" <> &1)) <> omitted <> @footer
     end
   end
@@ -648,17 +649,15 @@ defmodule ExAgent.Memory do
   defp fit(_, _), do: nil
 
   defp render_files(files, max_bytes, ranks, format) do
-    separator_bytes = if format == :projection, do: 1, else: 0
-
     {shown, rest, budget} =
       files
       |> ordered_files(ranks)
       |> Enum.reduce({[], [], max_bytes}, fn {path, text}, {shown, rest, budget} ->
-        minimum = byte_size(text) + byte_size(path) + @file_frame_bytes + separator_bytes
+        minimum = byte_size(text) + byte_size(path) + @file_frame_bytes + 1
 
         if rest == [] and minimum <= budget do
           entry = file_entry(path, text, format)
-          size = byte_size(entry) + separator_bytes
+          size = byte_size(entry) + 1
 
           if size <= budget,
             do: {[entry | shown], rest, budget - size},

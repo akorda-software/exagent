@@ -293,6 +293,8 @@ defmodule ExAgent.Run.Lifecycle do
           ExecutionScope.start(state.run_id, Handoff.model(state), scope_options)
 
         %{execution_scope: %ExecutionScope{} = parent} ->
+          {view, scope_options} = Keyword.pop(scope_options, :fixture)
+          scope_options = Keyword.put(scope_options, :fixture_child_view, view)
           ExecutionScope.join(parent, state.run_id, state.model, scope_options)
 
         _ ->

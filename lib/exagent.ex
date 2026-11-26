@@ -411,6 +411,9 @@ defmodule ExAgent do
   cannot replace the inherited scope. Child limits/policies add restrictions to
   all ancestors. Child progress is not forwarded as parent conversation history.
 
+  Pass `fixture: Fixture.with_label(fixture, label)` on the inherited harness
+  to append a stable label to the child's cassette path.
+
   Inside a run with a persisted continuation, a child without a durable
   descriptor cannot reserve its requests in the journal: the call returns
   `{:error, %ExAgent.RunError{reason: :continuation_child_descriptor_required}}`

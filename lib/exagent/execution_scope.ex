@@ -1072,10 +1072,15 @@ defmodule ExAgent.ExecutionScope do
       open: MapSet.new(),
       rejected: false,
       fixture:
-        Fixture.in_scope(
-          if(parent, do: parent.fixture, else: opts[:fixture]),
-          run_id,
-          opts[:fixture_step_path]
+        if(parent,
+          do:
+            Fixture.child_scope(
+              parent.fixture,
+              opts[:fixture_child_view],
+              run_id,
+              opts[:fixture_step_path]
+            ),
+          else: Fixture.in_scope(opts[:fixture], run_id, opts[:fixture_step_path])
         ),
       rate_limiter: (parent && parent.rate_limiter) || opts[:rate_limiter],
       parent_run_id: if(parent, do: parent.run_id),

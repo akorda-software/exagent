@@ -735,10 +735,27 @@ defmodule ExAgent.MCP.ClientTest do
       end
     end
 
-    test "close replies to outstanding callers before the client terminates" do
+    test "close replies to the catalogue leader and waiters before the client terminates" do
       {client, ref} = controlled_client()
       {first, ^ref, _id, first_entry} = pending_request(client)
-      {second, ^ref, _id, second_entry} = pending_request(client)
+      :erlang.trace(client, true, [:receive])
+      second = Task.async(fn -> Client.tools(client) end)
+      second_pid = second.pid
+
+      assert_receive {:trace, ^client, :receive,
+                      {:"$gen_call", {^second_pid, _}, {:tools, nil, :discover, _}}},
+                     1_000
+
+      :erlang.trace(client, false, [:receive])
+
+      assert [{second_id, second_entry}] =
+               Enum.filter(:sys.get_state(client).pending, fn {_, request} ->
+                 elem(request.from, 0) == second_pid
+               end)
+
+      refute_receive {:outbound, ^client, ^ref, %{"id" => ^second_id}}, 0
+      send_resp(ref, client, second_id, %{"tools" => []})
+      assert Map.has_key?(:sys.get_state(client).pending, second_id)
       monitor = Process.monitor(client)
       assert :ok = Client.close(client)
       assert {:error, :closed} = Task.await(first)

@@ -142,7 +142,7 @@ the agent even when an archive comes first alphabetically, name it in
 ```elixir
 {:ok, notes} =
   ExAgent.Memory.preload(:ets, "user:42",
-    max_bytes: 160,
+    max_bytes: 512,
     priority_paths: ["/memories/preferences.md"]
   )
 ```
@@ -152,10 +152,10 @@ files in path order. A missing file or a directory in the list is skipped.
 Paths follow the memory tool's normalization rules. Duplicate paths after
 normalization raise `ArgumentError`.
 
-Whole files are included while their escaped text and per-file markup fit
-in `:max_bytes`. At the first file that exceeds the remaining budget,
+The entire returned block fits in `:max_bytes`, including instructions,
+separators and escapes. At the first file that exceeds the remaining budget,
 preload switches to listing paths, including when that file has priority.
-The enclosing instructions and separators add bytes to the returned string.
+It returns `{:ok, ""}` if the framing or the empty-memory notice cannot fit.
 Unknown or duplicate options raise `ArgumentError` before loading memory.
 Use operator-controlled scopes when placing the text in system instructions.
 
