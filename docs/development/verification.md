@@ -32,6 +32,7 @@ vuelve verde un diagnóstico estricto rojo: se registran por separado.
 ```bash
 ./bin/check                       # serie, referencia antes de una release
 ./bin/check --partitions 9        # suite offline en 9 copias aisladas
+./bin/check --chaos               # añade una ronda corta con tres nodos y PostgreSQL privado
 ./bin/check --integrations       # prueba los paquetes candidatos del checkout
 ./bin/check --package-consumers   # añade cuatro consumidores limpios del TAR
 ./bin/check && git commit && git push
@@ -47,8 +48,8 @@ raíz y en `dashboard/`.
 
 Fases, en orden: `whitespace`, `staged-whitespace`, `format` (sin escribir),
 `dashboard`, integraciones si se solicitan, `harness` (compilación estricta, C0,
-snippets, R3, evals y load smoke), `suite`
-(seed 37556), `docs` (ExDoc estricto), `docs-links`, `package` (`hex.build`),
+snippets, R3, evals y load smoke), `suite` (semilla 37556), `chaos` si se
+solicita, `docs` (ExDoc estricto), `docs-links`, `package` (`hex.build`),
 `package-match` (sólo con particiones), `package-isolation` y, si se pide,
 `package-consumers`. Un fallo detiene la rutina.
 
@@ -75,6 +76,49 @@ snippets, R3, evals y load smoke), `suite`
 - **`--package-consumers`:** instala el TAR en los grafos none/API/SDK/exporter,
   con los ocho casos de [`package_manifest/1`](../../examples/testing_audit_harness.exs)
   (incluido C7) en cada uno, en destinos aislados. Descarga tooling y deps.
+
+### Criterio de publicación
+
+La candidata necesita tres ejecuciones completas y consecutivas en verde de
+`./bin/check --partitions 9` sobre las mismas fuentes. Ejecuta una de ellas
+con `ERL_FLAGS='+S 2:2' ./bin/check --partitions 9`. Registra los tres
+`exits.txt`, los schedulers en `runtime.txt` y las huellas de la suite.
+Un fallo reinicia la secuencia.
+
+### Pruebas con reloj real
+
+Usa barreras de mensajes, monitores o un reloj controlado cuando se comprueben
+orden, caducidad o idempotencia. Reserva `@tag :wall_clock` para pruebas cuyo
+resultado requiere que venza un plazo real. La etiqueta permite seleccionarlas
+con `mix test --only wall_clock`. Los topes de espera que detectan un bloqueo
+en una barrera son guardas del arnés.
+
+`@tag wall_clock: :opt_in` reserva las sondas de integración que necesitan
+medir un plazo real y ya tienen una regresión determinista en la suite. Las
+dos pruebas de la espera de un memo suspendido usan este perfil.
+
+### Caos de clúster
+
+`./bin/check --chaos` añade una ronda con semilla 37556. Requiere PostgreSQL
+nativo con `initdb`, `pg_ctl` y `createdb` en el mismo directorio. Configura
+`EXAGENT_CHAOS_PG_BIN` si `initdb` queda fuera del PATH. El perfil crea una
+base efímera por socket Unix privado y la borra al terminar. Usa un
+`TMPDIR` corto si la ruta por defecto excede el límite del socket.
+
+Para reproducir una semilla o ejecutar de una a doce rondas, selecciona
+la etiqueta excluida por defecto.
+
+```bash
+EXAGENT_OFFLINE=1 MIX_ENV=test EXAGENT_CHAOS_ROUNDS=6 \
+  mix test --only cluster_chaos --seed 37556 test/exagent/cluster_chaos_test.exs
+```
+
+El arnés imprime semilla, ronda, orden de fallos y desfase. Interrumpe los
+enlaces de distribución entre tres VMs, suspende al dueño y al escritor C7
+y reemplaza la VM de Oban tras forzar su salida. Controla el reloj SQL del Store y
+desplaza la marca `attempted_at` que Lifeline compara con su reloj local.
+Coteja los efectos con un registro SQL, las revisiones del diario, la
+cobertura de uso y el rechazo de la época anterior al sanar la partición.
 
 ## Canario de ReqLLM main
 

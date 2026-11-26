@@ -246,7 +246,14 @@ defmodule ExAgent.UsageLimits.WrapUpTest do
   end
 
   test "a reconciled closing request does not permit a new request after invalid output" do
-    config = %{continuation() | lease_ms: 300}
+    config = continuation()
+    clock_offset = :atomics.new(1, [])
+
+    :sys.replace_state(__MODULE__.Snapshots, fn {table, headers, _} ->
+      clock = fn -> System.system_time(:millisecond) + :atomics.get(clock_offset, 1) end
+      {table, headers, clock}
+    end)
+
     owner = self()
     agent = tool_agent(owner)
     [first, _] = agent.model.script
@@ -278,16 +285,17 @@ defmodule ExAgent.UsageLimits.WrapUpTest do
       assert_receive {:in_flight, ^runner, []}, 2_000
       monitor = Process.monitor(runner)
       Process.exit(runner, :kill)
-      assert_receive {:DOWN, ^monitor, :process, ^runner, :killed}
+      assert_receive {:DOWN, ^monitor, :process, ^runner, :killed}, 5_000
 
-      assert {:ok, %{record: running, lease_until: lease}} =
+      # Advance the Store past the pending claim, including any last renewal
+      # that finished after the owner died.
+      :atomics.add(clock_offset, 1, 2 * config.lease_ms)
+
+      assert {:ok, %{record: running}} =
                Continuation.get(config.store, config.id, diagnostics: true)
 
-      Process.sleep(max(lease - System.system_time(:millisecond) + 1, 0))
-
-      # A renewal submitted before the owner died may commit after the read;
-      # wait for that later horizon instead of racing the heartbeat.
-      assert {:ok, %{record: recovered}} = recover_after_lease(config, running)
+      assert {:ok, %{record: recovered}} =
+               Continuation.recover(config.store, config.id, admin(running, "recover"))
 
       assert {:ok, %{effects: effects}} = Continuation.get(config.store, config.id)
 
@@ -389,19 +397,5 @@ defmodule ExAgent.UsageLimits.WrapUpTest do
         load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
       }
     }
-  end
-
-  defp recover_after_lease(config, running, attempts \\ 5) do
-    case Continuation.recover(config.store, config.id, admin(running, "recover")) do
-      {:error, :invalid_transition} when attempts > 0 ->
-        {:ok, %{record: current, lease_until: lease}} =
-          Continuation.get(config.store, config.id, diagnostics: true)
-
-        Process.sleep(max(lease - System.system_time(:millisecond) + 1, 1))
-        recover_after_lease(config, current, attempts - 1)
-
-      result ->
-        result
-    end
   end
 end

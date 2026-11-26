@@ -77,7 +77,9 @@ moduledocs sin alterar el comportamiento publicado. Nunca se usa `--replace`.
 ## Lanzar la versión oficial
 
 1. Antes de cerrar el commit de release, validar los cambios localmente.
-   `./bin/check` es la rutina completa; un delta causal posterior conserva el
+   Para 3.0, aplica las tres pasadas consecutivas de
+   [verificación](verification.md#criterio-de-publicación).
+   Un delta causal posterior conserva el
    alcance y los bytes de la referencia anterior y verifica sus contratos
    afectados. Para versión/prosa/workflow, ejecutar guards, formato, docs y TAR.
    Documentar qué pruebas cubren cada fuente. No reabrir R9 ni añadir proveedores

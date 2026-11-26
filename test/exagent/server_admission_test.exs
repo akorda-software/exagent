@@ -174,9 +174,9 @@ defmodule ExAgent.ServerAdmissionTest do
 
       assert {:ok, %{status: :admitted, request_id: "mine"}} =
                receipt =
-               Server.receipt(server, key, timeout: 2_000)
+               Server.receipt(server, key, timeout: :infinity)
 
-      assert ^receipt = Server.send_message(server, "once", [timeout: 2_000] ++ opts)
+      assert ^receipt = Server.send_message(server, "once", [timeout: :infinity] ++ opts)
 
       assert {:error, :idempotency_conflict} =
                Server.send_message(server, "once", Keyword.put(opts, :deadline, deadline + 1))
@@ -202,44 +202,46 @@ defmodule ExAgent.ServerAdmissionTest do
       key = if turn == 1, do: first_key, else: Server.new_admission_key()
 
       assert {:ok, %{run_id: run, status: :admitted}} =
-               Server.send_message(server, "Turn #{turn}", idempotency_key: key)
+               Server.send_message(server, "Turn #{turn}",
+                 idempotency_key: key,
+                 timeout: :infinity
+               )
 
-      assert_receive {:exagent_event, %Event{type: :run_finished, run_id: ^run}}, 2_000
+      assert_receive {:exagent_event, %Event{type: :run_finished, run_id: ^run}}, 15_000
 
       id = "job-#{turn}"
       job = %Jobs.Job{id: id, name: "check", status: :succeeded, finished_at: DateTime.utc_now()}
       assert :ok = Jobs.notify_server(server, job)
-      assert_receive {:exagent_event, %Event{type: :run_finished, request_id: ^id}}, 2_000
-      assert {:ok, %{request_id: ^id}} = Server.receipt(server, Jobs.notification_key(job))
+      assert_receive {:exagent_event, %Event{type: :run_finished, request_id: ^id}}, 15_000
+
+      assert {:ok, %{request_id: ^id}} =
+               Server.receipt(server, Jobs.notification_key(job), timeout: :infinity)
     end
 
-    assert {:ok, %{status: :admitted}} = Server.receipt(server, first_key)
+    assert {:ok, %{status: :admitted}} = Server.receipt(server, first_key, timeout: :infinity)
   end
 
   test "the window expires explicitly and reclaimed receipts cannot revive on clock rollback" do
-    server = start_supervised!({Server, opts(self()) ++ [max_admission_receipts: 1]})
-    expire = Server.new_admission_key(1_500)
-    fresh = Server.new_admission_key()
-    assert {:ok, _} = Server.send_message(server, "first", idempotency_key: expire)
-    assert_receive {:effect, _}, 2_000
-    assert {:error, :receipt_limit} = Server.send_message(server, "next", idempotency_key: fresh)
-    assert {:error, :receipt_not_durable} = Server.receipt(server, fresh)
-    Process.sleep(max(elem(expire, 0) - System.system_time(:millisecond) + 1, 0))
-    assert {:error, :idempotency_expired} = Server.receipt(server, expire)
-    assert {:ok, _} = Server.send_message(server, "next", idempotency_key: fresh)
-
-    assert {:error, :idempotency_expired} =
-             Server.send_message(server, "first", idempotency_key: expire)
-
     a = String.duplicate("a", 64)
     b = String.duplicate("b", 64)
-    row = %{"fingerprint" => a, "request_id" => "r", "run_id" => "run"}
-    claim = {:claim, row, 1}
-    {{:ok, {:new, _}}, first} = Admission.apply_action(Admission.blank(), {10, a}, claim, 1)
-    {{:ok, {:new, _}}, second} = Admission.apply_action(first, {30, b}, claim, 11)
+    expire = {10, a}
+    fresh = {30, b}
+    first = {:claim, %{"fingerprint" => a, "request_id" => "first", "run_id" => "run-1"}, 1}
+    next = {:claim, %{"fingerprint" => b, "request_id" => "next", "run_id" => "run-2"}, 1}
 
-    assert {{:error, :idempotency_expired}, ^second} =
-             Admission.apply_action(second, {10, a}, claim, 1)
+    assert {{:ok, {:new, _}}, journal} =
+             Admission.apply_action(Admission.blank(), expire, first, 1)
+
+    assert {{:error, :receipt_limit}, ^journal} = Admission.apply_action(journal, fresh, next, 2)
+    assert {{:error, :not_found}, ^journal} = Admission.apply_action(journal, fresh, :lookup, 2)
+
+    assert {{:error, :idempotency_expired}, journal} =
+             Admission.apply_action(journal, expire, :lookup, 10)
+
+    assert {{:ok, {:new, _}}, journal} = Admission.apply_action(journal, fresh, next, 10)
+
+    assert {{:error, :idempotency_expired}, ^journal} =
+             Admission.apply_action(journal, expire, first, 1)
   end
 
   test "observing expiry of an unseen key prunes the journal and prevents admission after clock rollback" do

@@ -32,7 +32,9 @@ pg_ready =
 #   * :integration — real-provider calls (opt in with --include integration)
 #   * :mcp_e2e — real stdio MCP server spawn (auto-skip when python3 is absent)
 #   * :docker — local sandbox runtime (opt in with --include docker)
-exclude = [:integration, :docker]
+#   * :cluster_chaos — three BEAM peers and a fresh, test-owned PostgreSQL cluster
+#   * wall_clock: :opt_in — elapsed-time probes with a deterministic core test
+exclude = [:integration, :docker, :cluster_chaos, wall_clock: :opt_in]
 exclude = if pg_ready, do: exclude, else: [:postgres | exclude]
 
 exclude =

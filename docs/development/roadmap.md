@@ -1787,6 +1787,10 @@ plantillas coinciden con main. Recibo en
   gates hasta aislamiento del TAR (`.exagent-local/checks/20261124T125805Z-1821679/`).
 - **G2. Verificación offline.** `bin/check` completo, el paquete con su TAR
   verificado y las integraciones de framework.
+  El perfil `--chaos` verifica la partición real de tres nodos, la valla C7 y
+  el rescate de la entrega con Lifeline sobre PostgreSQL privado.
+  La [verificación de publicación](verification.md#criterio-de-publicación)
+  exige tres pasadas consecutivas de nueve particiones, una con dos schedulers.
   El perfil gen-live de estas fuentes pasó sus seis pruebas con Models.Test y
   PostgreSQL 17.4, incluida la regeneración idéntica y el cierre del clúster
   (`.exagent-local/checks/g2-framework/gen-live-js9n2p5z/report.json`).

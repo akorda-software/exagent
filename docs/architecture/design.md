@@ -2354,6 +2354,11 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
 - **Presupuesto activo conservador.** Cada intento debita el saldo antes de IO y solo un checkpoint confirmado devuelve el remanente. La espera humana no consume tiempo activo, pero el plazo UTC y el TTL sí corren.
 - **Exclusión mutua de formatos.** Las mutaciones clásicas rechazan un envelope (`:atomic_record_required`) y los listados clásicos lo omiten. Motivo: un runtime no integrado no puede ejecutar el snapshot embebido.
 - **Validación antes de escribir.** Los adaptadores del paquete validan los bytes candidatos con su propio lector antes de sustituir la revisión. Motivo: no perder la revisión anterior.
+
+El [perfil de caos](../development/verification.md) contrasta las revisiones,
+la incertidumbre de los efectos y la valla de época durante una partición
+real de `:global`. Un segundo dueño puede restaurar la conversación durante
+el corte. Tras sanar, el dueño elegido necesita un claim vigente en PostgreSQL.
 - ETS y PostgreSQL pasan al reducer el diario validado bajo el bloqueo.
   La proyección SQL del lease comprueba su época y carga el cambio de
   anchura del timestamp contra la capacidad restante. El Store coteja

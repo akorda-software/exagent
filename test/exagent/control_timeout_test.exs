@@ -80,13 +80,11 @@ defmodule ExAgent.ControlTimeoutTest do
     owner = self()
     address = {:via, SlowVia, {owner, owner}}
     request = {:detach, owner}
-    time_left = :atomics.new(1, signed: false)
-    :atomics.put(time_left, 1, 60_000)
+    budget = make_ref()
 
     remaining = fn ->
-      left = :atomics.get(time_left, 1)
-      send(owner, {time_left, :read, left})
-      left
+      send(owner, {budget, :read})
+      receive do: ({^budget, remaining} -> remaining)
     end
 
     caller =
@@ -94,12 +92,17 @@ defmodule ExAgent.ControlTimeoutTest do
         ServerCall.call(address, request, 60_000, :result_unconfirmed, remaining)
       end)
 
+    assert_receive {^budget, :read}, 5_000
+    send(caller.pid, {budget, 60_000})
     assert_receive {:lookup_started, lookup}, 5_000
-    assert_receive {^time_left, :read, 60_000}, 5_000
-    assert_receive {^time_left, :read, 60_000}, 5_000
+    assert_receive {^budget, :read}, 5_000
+    send(caller.pid, {budget, 60_000})
     refute_received {:"$gen_call", _, ^request}
-    :atomics.put(time_left, 1, 1)
     send(lookup, :resolve)
+    assert_receive {^budget, :read}, 5_000
+    send(caller.pid, {budget, 1})
+    assert_receive {^budget, :read}, 5_000
+    send(caller.pid, {budget, 0})
     assert_receive {:"$gen_call", _, ^request}, 5_000
     assert {:error, :result_unconfirmed} = Task.await(caller)
   end

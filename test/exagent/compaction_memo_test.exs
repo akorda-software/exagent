@@ -272,8 +272,25 @@ defmodule ExAgent.CompactionMemoTest do
              compact(turns(4), opts("not a server"))
   end
 
+  test "an expired deadline neither reads nor writes a suspended memo" do
+    memo = start_supervised!(Memo)
+    :ok = :sys.suspend(memo)
+
+    try do
+      expired = System.monotonic_time(:millisecond) - 1
+      assert Memo.fetch(memo, :key, expired) == nil
+      assert Memo.store(memo, :key, %{summary: "too late"}, expired) == :ok
+      assert Process.info(memo, :messages) == {:messages, []}
+    after
+      :ok = :sys.resume(memo)
+    end
+
+    assert Memo.size(memo) == 0
+  end
+
   for operation <- [:read, :write] do
     @operation operation
+    @tag wall_clock: :opt_in
     test "a run can reach its deadline while a memo #{operation} is suspended" do
       memo = start_supervised!(Memo)
       owner = self()

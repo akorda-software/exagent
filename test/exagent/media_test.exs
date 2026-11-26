@@ -6,7 +6,7 @@ defmodule ExAgent.MediaTest do
   alias ExAgent.Media.{Error, Images, OCR, Speech, Transcription}
   alias ExAgent.Message.Part.ToolCall
   alias ExAgent.Models.Test
-  alias ExAgent.Test.MCPHTTPServer
+  alias ExAgent.Test.{MCPHTTPServer, ReqTransport}
   alias ExAgent.Tool.ResultStore
   alias ExAgent.UsageLimits.Budget
 
@@ -212,8 +212,16 @@ defmodule ExAgent.MediaTest do
   end
 
   test "input limits and an unquoted TPM bucket reject before dispatch" do
-    {server, url} = serve()
-    opts = openai(url)
+    test = self()
+
+    opts =
+      speech_transport(fn req ->
+        send(test, {:speech_request, req.url.path})
+
+        {req,
+         Req.Response.new(status: 200, headers: [{"content-type", "audio/wav"}], body: @wave)}
+      end)
+
     name = {:via, Registry, {ExAgent.Test.ReqTransport.Registry, make_ref()}}
 
     quota =
@@ -232,23 +240,24 @@ defmodule ExAgent.MediaTest do
              Media.transcribe(@transcription, "a-local-path.wav", opts)
 
     assert_raise ArgumentError, ~r/:max_retries/, fn ->
-      Media.speak(@speech, "frozen", openai(url, max_retries: 1))
+      Media.speak(@speech, "frozen", openai("http://127.0.0.1:1", max_retries: 1))
     end
 
     assert {:error, %Error{reason: :token_estimate_required}} =
              Media.speak(@speech, "hello", [rate_limiter: quota] ++ opts)
 
-    assert MCPHTTPServer.journal(server) == []
+    refute_received {:speech_request, _}
     admitted = [rate_limiter: quota, estimated_tokens: 5] ++ opts
     assert {:ok, %Speech{}} = Media.speak(@speech, "hello", admitted)
 
     assert {:error, %Error{reason: {:rate_limited, "openai", 60_000}}} =
              Media.speak(@speech, "hello", admitted)
 
-    assert [%{path: "/v1/audio/speech"}] = MCPHTTPServer.journal(server)
+    assert_received {:speech_request, "/v1/audio/speech"}
+    refute_received {:speech_request, _}
   end
 
-  test "postdecode overflow preserves usage and a provider timeout or ambiguous rejection is not retried" do
+  test "postdecode overflow preserves usage and an ambiguous rejection is not retried" do
     {server, url} = serve()
     opts = openai(url)
 
@@ -267,12 +276,24 @@ defmodule ExAgent.MediaTest do
     assert unit(failed, "input_characters", nil, "unknown")
     refute inspect(failed) =~ "raw payload"
 
-    MCPHTTPServer.handler(server, fn _ -> :hold end)
+    assert length(MCPHTTPServer.journal(server)) == 2
+  end
 
-    assert {:error, %Error{reason: :result_unconfirmed}} =
-             Media.speak(@speech, "hello", [timeout: 1000] ++ opts)
+  test "a dispatched transport timeout remains unconfirmed and is not retried" do
+    test = self()
 
-    assert length(MCPHTTPServer.journal(server)) == 3
+    opts =
+      speech_transport(fn req ->
+        send(test, {:speech_request, req.url.path})
+        {req, %Req.TransportError{reason: :timeout}}
+      end)
+
+    assert {:error, %Error{reason: :result_unconfirmed} = result} =
+             Media.speak(@speech, "hello", opts)
+
+    assert unit(result, "input_characters", nil, "unknown")
+    assert_received {:speech_request, "/v1/audio/speech"}
+    refute_received {:speech_request, _}
   end
 
   test "audio preprocessing is explicit, capability-aware and preserves the user part order" do
@@ -564,6 +585,10 @@ defmodule ExAgent.MediaTest do
 
   defp openai(url, opts \\ []),
     do: [req_llm: [api_key: "offline-only", base_url: url <> "/v1"] ++ opts]
+
+  defp speech_transport(callback) do
+    openai("http://127.0.0.1:1", req_http_options: [adapter: ReqTransport.bind(callback)])
+  end
 
   defp vertex(url),
     do: [

@@ -12,6 +12,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - ReqLLM accepts the default empty tool parameter schema (`%{}`) as an
   open object inside the required arguments envelope.
   [Migration](guides/migration.md#declare-closed-tools-explicitly)
+
+- Maintainers can run seeded C7 and durable Jobs fault scenarios with
+  `bin/check --chaos` on three BEAM peers and private PostgreSQL. The
+  suite uses controlled clocks and barriers for admission and recovery.
+
 - CodeMode binds nested arguments and reports the affected step when a
   program stops. A failed batch exposes confirmed step effects in the host
   run error. Durable Servers reject CodeMode at startup. Doctor's

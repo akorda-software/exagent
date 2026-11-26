@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<'HELP'
-Usage: ./bin/check [--partitions N] [--integrations] [--package-consumers]
+Usage: ./bin/check [--partitions N] [--chaos] [--integrations] [--package-consumers]
 
 Validate the checkout locally before committing and pushing:
   format, strict compilation, finite probes, complete offline suite, dashboard,
@@ -11,6 +11,8 @@ Validate the checkout locally before committing and pushing:
 
 --partitions N      Run the offline suite in N isolated project copies (N >= 2)
                     and compare the final package with one built from that snapshot.
+--chaos             Add one seeded run with three BEAM peers and a private PostgreSQL.
+                    Set EXAGENT_CHAOS_PG_BIN when initdb isn't on PATH.
 --integrations      Check the two candidate Mix projects in their own dependency graphs.
                     Prepare dependencies inside integrations/kino_exagent and
                     integrations/exagent_ash before running this stage.
@@ -22,12 +24,13 @@ Logs and generated files: .exagent-local/checks/<timestamp>-<pid>/
 Optional per-host shell configuration: .exagent-local/check-env.sh
 Requires the canonical Elixir 1.20.0 formatter, compatible OTP, Hex and Rebar.
 Prepare both dependency graphs with mix deps.get and (cd dashboard && mix deps.get).
-Real provider and PostgreSQL tests remain separate opt-in acceptance gates.
+Real provider and regular PostgreSQL tests remain separate opt-in acceptance gates.
 HELP
 }
 
 package_consumers=false
 integrations=false
+chaos=false
 partitions=1
 while (( $# )); do
   case "$1" in
@@ -42,6 +45,7 @@ while (( $# )); do
       ;;
     --package-consumers) package_consumers=true; shift ;;
     --integrations) integrations=true; shift ;;
+    --chaos) chaos=true; shift ;;
     --help|-h) usage; exit 0 ;;
     *) usage >&2; exit 64 ;;
   esac
@@ -122,7 +126,8 @@ prepare_partition_trees() {
     # Hex records file modes. Keep the captured modes even under a restrictive umask.
     tar -xpf "$evidence/suite-sources.tar" -C "$tree"
     (cd -- "$tree" && sha256sum --quiet --check "$evidence/suite-sources.sha256")
-    cp -a -- "$MIX_DEPS_PATH" "$tree/deps"
+    # Copy the dependency directory even when the checkout uses a symlink.
+    cp -a -- "$MIX_DEPS_PATH/." "$tree/deps"
     cp -a -- "$MIX_BUILD_PATH" "$tree/_build/test"
   done
   rm -- "$evidence/suite-sources.tar"
@@ -214,6 +219,10 @@ if (( partitions == 1 )); then
   run suite mix_cli "$evidence/suite.done" test --warnings-as-errors --seed 37556
 else
   run_partitioned_suite
+fi
+if "$chaos"; then
+  EXAGENT_CHAOS_ROUNDS=1 run chaos mix_cli "$evidence/chaos.done" test \
+    --warnings-as-errors --seed 37556 --only cluster_chaos test/exagent/cluster_chaos_test.exs
 fi
 
 # ExDoc is a dev-only dependency. Use a separate build from the test VM.
