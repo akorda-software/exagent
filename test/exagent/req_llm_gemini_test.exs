@@ -7,13 +7,19 @@ defmodule ExAgent.ReqLLMGeminiTest do
   use ExUnit.Case, async: false
   # Stock's stream server crashes (logged) on a non-object `args`; the run still fails closed.
   @moduletag :capture_log
-  alias ExAgent.{Message, Model, ModelRequestParameters, ModelSettings, RequestError, Tool}
+  alias ExAgent.{Continuation, Message, Model, ModelRequestParameters, ModelSettings}
+  alias ExAgent.{Permissions, RequestError, Store, Tool}
   alias ExAgent.Message.Part
   alias ExAgent.Models.ReqLLM, as: Adapter
-  alias ExAgent.Test.MCPHTTPServer
+  alias ExAgent.Test.{MCPHTTPServer, WAV}
 
   @modes [:buffered, :stream, :fragmented]
   @model_id "gemini-3.5-flash-lite"
+  @audio_mimes ~w(
+    audio/wav audio/mp3 audio/aiff audio/aac audio/ogg audio/flac audio/mpeg
+    audio/m4a audio/l16 audio/opus audio/alaw audio/mulaw audio/webm
+  )
+  @audio_limit 1_048_576
   @empty %{"type" => "object", "properties" => %{}, "additionalProperties" => false}
   @object %{
     "type" => "object",
@@ -349,6 +355,410 @@ defmodule ExAgent.ReqLLMGeminiTest do
   end
 
   defp accounting(result), do: List.last(result.messages).usage.accounting
+
+  # --- Inline audio input ------------------------------------------------------
+
+  defp audio_file(bytes \\ WAV.mono(<<128, 131, 132, 126>>), mime \\ "audio/wav"),
+    do: %{"type" => "file", "media_type" => mime, "data" => Base.encode64(bytes)}
+
+  defp audio_prompt(file),
+    do: [%{"type" => "text", "text" => "Listen to the attachment."}, file]
+
+  defp audio_wire(file),
+    do: %{"inline_data" => %{"mime_type" => file["media_type"], "data" => file["data"]}}
+
+  for mode <- @modes do
+    @mode mode
+
+    @tag :audio_input
+    test "gemini #{mode}: audio survives tool turns and portable history restoration" do
+      args = %{"value" => 7}
+      signature = "audio-call-signature"
+      first = turn(calls: [call(Jason.encode!(%{"arguments" => args}), signature: signature)])
+      url = serve(@mode, [first, final(), final("continued")])
+      agent = ExAgent.new(model: model(url), tools: [tool()])
+      file = Map.put(audio_file(), "filename", "recording.wav")
+      prompt = audio_prompt(file)
+      opts = [stream_text: @mode != :buffered]
+
+      assert {:ok, %{output: "done", tool_calls: 1, messages: messages}} =
+               ExAgent.run(agent, prompt, opts)
+
+      assert_receive {:effect, _, ^args}
+      assert {:ok, restored_history} = messages |> Message.to_json() |> Message.from_json()
+      assert restored_history == messages
+      assert [%Message.Request{parts: [%Part.User{content: ^prompt}]} | _] = restored_history
+
+      assert {:ok, %{output: "continued", tool_calls: 0}} =
+               ExAgent.run(
+                 agent,
+                 "Continue.",
+                 Keyword.put(opts, :message_history, restored_history)
+               )
+
+      method = if @mode == :buffered, do: ":generateContent", else: ":streamGenerateContent"
+
+      first_turn = %{
+        "role" => "user",
+        "parts" => [%{"text" => hd(prompt)["text"]}, audio_wire(file)]
+      }
+
+      assert [{path, first, _}, {_, followup, _}, {_, restored, _}] = requests()
+      assert path =~ method
+      assert first["contents"] == [first_turn]
+
+      for body <- [followup, restored] do
+        assert hd(body["contents"]) == first_turn
+
+        assert [
+                 %{
+                   "functionCall" => %{"name" => "effect", "args" => %{"arguments" => ^args}},
+                   "thoughtSignature" => ^signature
+                 }
+                 | _
+               ] = model_parts(body)
+
+        assert Enum.any?(model_parts(body, "user"), fn part ->
+                 match?(%{"functionResponse" => %{"name" => "effect"}}, part)
+               end)
+      end
+
+      refute_received {:effect, _, _}
+    end
+
+    @tag :audio_input
+    test "gemini #{mode}: an audio turn still rejects a function call outside R1.2" do
+      unwrapped = call("{}", signature: "s")
+      url = serve(@mode, [turn(calls: [unwrapped]), final()])
+      agent = ExAgent.new(model: model(url), tools: [tool(@empty)])
+      file = audio_file()
+
+      assert {:error,
+              %{reason: {:model_request_failed, %RequestError{reason: :invalid_tool_arguments}}}} =
+               ExAgent.run(agent, audio_prompt(file), stream_text: @mode != :buffered)
+
+      assert [{_, body, _}] = requests()
+      assert audio_wire(file) in model_parts(body, "user")
+      assert [%{"functionDeclarations" => [%{"parametersJsonSchema" => schema}]}] = body["tools"]
+      assert schema["required"] == ["arguments"]
+      refute_received {:effect, _, _}
+    end
+  end
+
+  for mode <- [:buffered, :stream] do
+    @mode mode
+
+    @tag :audio_input
+    test "gemini #{mode}: each allowed MIME and its bytes reach stock unchanged" do
+      url = serve(@mode, [final()])
+      agent = ExAgent.new(model: model(url))
+
+      # Opaque payloads isolate the byte-preservation assertion from the format
+      # of a specific codec. The tool round-trip fixture uses a PCM WAV.
+      files =
+        for {mime, index} <- Enum.with_index(@audio_mimes),
+            do: audio_file(<<index, 0, 255>>, mime)
+
+      assert {:ok, %{output: "done"}} =
+               ExAgent.run(agent, files, stream_text: @mode != :buffered)
+
+      assert [{_, body, _}] = requests()
+      assert model_parts(body, "user") == Enum.map(files, &audio_wire/1)
+    end
+  end
+
+  @tag :audio_input
+  test "gemini: audio requires the profile, input catalogue modality and exact MIME" do
+    url = serve(:buffered, [final()])
+    file = audio_file()
+    [text, _] = audio_prompt(file)
+    history = [Message.new_request([%Part.User{content: [text, file]}])]
+    gemini = model(url)
+    {:ok, resolved} = ReqLLM.model(gemini.model)
+    assert :audio in resolved.modalities.input
+    output_only = %{resolved | modalities: %{input: [:text], output: [:text, :audio]}}
+
+    non_google = [
+      {:openai, "openai_chat", :chat_tools_v1},
+      {:openai, "openai_responses", :openai_responses_v1},
+      {:openrouter, "openai_chat", :openrouter_chat_tools_v1},
+      {:anthropic, "anthropic_messages", :anthropic_messages_v1}
+    ]
+
+    candidates =
+      Enum.map(non_google, fn {provider, wire, profile} ->
+        candidate =
+          model(url,
+            model: %{
+              provider: provider,
+              id: "fixture-audio",
+              extra: %{wire: %{protocol: wire}},
+              modalities: %{input: [:text, :audio], output: [:text]}
+            }
+          )
+
+        assert candidate.profile == profile
+        candidate
+      end)
+
+    error = %RequestError{provider: :req_llm, reason: {:unsupported, :modality}}
+
+    for candidate <- [model(url, profile: :text_v1), model(url, model: output_only) | candidates] do
+      assert {:error, ^error} = Model.validate_resume(candidate, history, nil, params([]))
+      assert {:error, ^error} = Model.request(candidate, history, nil, params([]))
+
+      if candidate.profile != :text_v1 do
+        assert Enum.to_list(Model.request_stream(candidate, history, nil, params([]))) == [
+                 {:error, error}
+               ]
+      end
+    end
+
+    for mime <- ["audio/x-wav", "audio/unknown", "audio/wav;rate=8000", "Audio/wav"] do
+      bad = Map.merge(file, %{"media_type" => mime, "filename" => "recording.wav"})
+
+      assert {:error, %{reason: {:model_request_failed, ^error}}} =
+               ExAgent.run(ExAgent.new(model: gemini), audio_prompt(bad))
+    end
+
+    # The low-level model API also rejects a file mislabeled as an image part.
+    image = Map.put(file, "type", "image")
+    history = [Message.new_request([%Part.User{content: [image]}])]
+    assert {:error, ^error} = Model.request(gemini, history, nil, params([]))
+    assert [] = requests()
+  end
+
+  @tag :audio_input
+  test "gemini: invalid or empty base64 in restored file parts fails before wire encoding" do
+    url = serve(:buffered, [])
+
+    for data <- ["", "not base64!"] do
+      file = Map.put(audio_file(), "data", data)
+      history = [Message.new_request([%Part.User{content: [file]}])]
+      assert {:ok, restored} = history |> Message.to_json() |> Message.from_json()
+
+      assert {:error, %RequestError{reason: :invalid_file_data}} =
+               Model.validate_resume(model(url), restored, nil, params([]))
+    end
+
+    assert [] = requests()
+  end
+
+  @tag :audio_input
+  test "gemini: the per-file audio limit measures decoded bytes" do
+    url = serve(:buffered, [final()])
+    model = model(url)
+    agent = ExAgent.new(model: model)
+    samples = :binary.copy(<<128>>, @audio_limit - 44)
+    file = audio_file(WAV.mono(samples))
+    assert {:ok, %{output: "done"}} = ExAgent.run(agent, [file])
+    assert [{_, body, _}] = requests()
+    assert model_parts(body, "user") == [audio_wire(file)]
+
+    # Both files round to the same base64 size, but this one is 2 bytes over.
+    oversized = audio_file(WAV.mono(samples <> <<128, 128>>))
+    assert byte_size(oversized["data"]) == byte_size(file["data"])
+    error = %RequestError{provider: :req_llm, reason: {:attachment_limit, :audio}}
+
+    for stream? <- [false, true] do
+      assert {:error, %{reason: {:model_request_failed, ^error}}} =
+               ExAgent.run(agent, [oversized], stream_text: stream?)
+    end
+
+    larger = audio_file(WAV.mono(samples <> <<128, 128, 128, 128>>))
+
+    for file <- [oversized, larger] do
+      history = [Message.new_request([%Part.User{content: [file]}])]
+      assert {:error, ^error} = Model.validate_resume(model, history, nil, params([]))
+    end
+
+    assert [] = requests()
+  end
+
+  @tag :audio_input
+  test "gemini: both new and restored audio spend the encoded history budget" do
+    url = serve(:buffered, [])
+    agent = ExAgent.new(model: model(url))
+    bytes = WAV.mono(:binary.copy(<<128>>, 4096))
+    file = audio_file(bytes)
+    limit = byte_size(bytes)
+    history = [Message.new_request([%Part.User{content: [file]}])]
+    assert {:ok, restored} = history |> Message.to_json() |> Message.from_json()
+
+    for {prompt, options} <- [{[file], []}, {"Continue.", [message_history: restored]}] do
+      assert {:error,
+              %{
+                reason:
+                  {:retention_limit_exceeded, %{boundary: :input, bytes: size, limit: ^limit}},
+                partial: %{request_count: 0}
+              }} = ExAgent.run(agent, prompt, [{:max_history_bytes, limit} | options])
+
+      assert size > byte_size(file["data"])
+    end
+
+    assert [] = requests()
+  end
+
+  @tag :audio_input
+  test "gemini C7: approved tool resumes with its WAV history and cannot execute twice" do
+    url =
+      serve(:fragmented, [
+        turn(calls: [call(~s({"arguments":{"value":7}}), signature: "s")]),
+        final()
+      ])
+
+    gemini = model(url)
+    agent = ExAgent.new(model: gemini, tools: [tool()])
+    file = audio_file()
+    config = audio_continuation()
+
+    options = [
+      continuation: config,
+      permissions: Permissions.new!(default: :ask),
+      stream_text: true
+    ]
+
+    assert {:ok, %{status: :paused, request_count: 1}} =
+             ExAgent.run(agent, audio_prompt(file), options)
+
+    assert [{_, first, _}] = requests()
+    assert audio_wire(file) in model_parts(first, "user")
+    refute_received {:effect, _, _}
+
+    assert {:ok, [approval]} = Continuation.pending(config.store, config.id)
+
+    assert {:ok, %{status: :approved, continuation: reference}} =
+             Continuation.decide(config.store, approval, :approve,
+               actor: :trusted,
+               authorize: fn :trusted, :approve, _ -> {:ok, "human"} end
+             )
+
+    {:ok, resolved} = ReqLLM.model(gemini.model)
+
+    without_audio = %{
+      gemini
+      | model: %{resolved | modalities: %{input: [:text], output: [:text]}}
+    }
+
+    assert Model.continuation_binding(gemini) == Model.continuation_binding(without_audio)
+
+    assert {:error,
+            %{reason: {:model_request_failed, %RequestError{reason: {:unsupported, :modality}}}}} =
+             ExAgent.resume(%{agent | model: without_audio}, reference, options)
+
+    assert [] = requests()
+    refute_received {:effect, _, _}
+
+    assert {:ok, %{output: "done", request_count: 2, tool_calls: 1}} =
+             ExAgent.resume(agent, reference, options)
+
+    assert_receive {:effect, _, %{"value" => 7}}
+    assert [{_, replay, _}] = requests()
+    assert hd(replay["contents"]) == hd(first["contents"])
+
+    assert [
+             %{
+               "functionCall" => %{"args" => %{"arguments" => %{"value" => 7}}},
+               "thoughtSignature" => "s"
+             }
+           ] =
+             model_parts(replay)
+
+    assert {:error, %{reason: :continuation_conflict}} = ExAgent.resume(agent, reference, options)
+    assert {:ok, %{status: :completed}} = Continuation.get(config.store, config.id)
+    assert [] = requests()
+    refute_received {:effect, _, _}
+  end
+
+  @tag :audio_input
+  test "gemini C7: unconfirmed effects require reconciliation before replaying the WAV turn" do
+    url =
+      serve(:buffered, [
+        turn(calls: [call(~s({"arguments":{}}), signature: "s")]),
+        final()
+      ])
+
+    owner = self()
+
+    effect = %{
+      tool(@empty)
+      | call: fn _, _ ->
+          send(owner, :audio_effect)
+          {:unknown, "synthetic lost acknowledgement"}
+        end
+    }
+
+    agent = ExAgent.new(model: model(url), tools: [effect])
+    file = audio_file()
+    config = audio_continuation()
+    options = [continuation: config]
+
+    assert {:error,
+            %{reason: {:tool_execution_failed, "effect", "synthetic lost acknowledgement"}}} =
+             ExAgent.run(agent, [file], options)
+
+    assert_received :audio_effect
+    assert [{_, first, _}] = requests()
+    assert audio_wire(file) in model_parts(first, "user")
+
+    assert {:ok, %{status: :uncertain, record: record}} =
+             Continuation.get(config.store, config.id, diagnostics: true)
+
+    reference = %{id: config.id, record_id: record["record_id"], revision: record["revision"]}
+    assert {:error, %{reason: :continuation_conflict}} = ExAgent.resume(agent, reference, options)
+    assert [] = requests()
+    refute_received :audio_effect
+
+    assert [effect_id] =
+             for(
+               {id, %{"intent" => %{"kind" => "tool"}}} <- record["execution"]["effects"],
+               do: id
+             )
+
+    assert {:ok, %{status: :ready, continuation: reconciled}} =
+             Continuation.reconcile(
+               config.store,
+               config.id,
+               effect_id,
+               %{"status" => "succeeded", "data" => %{"done" => true}},
+               record_id: reference.record_id,
+               revision: reference.revision,
+               operation_id: "confirm-audio-effect",
+               actor: :trusted,
+               authorize: fn :trusted, :reconcile, _ -> {:ok, "human"} end
+             )
+
+    assert {:ok, %{output: "done", request_count: 2, tool_calls: 1}} =
+             ExAgent.resume(agent, reconciled, options)
+
+    assert [{_, replay, _}] = requests()
+    assert hd(replay["contents"]) == hd(first["contents"])
+
+    assert Enum.any?(model_parts(replay, "user"), fn part ->
+             match?(%{"functionResponse" => %{"name" => "effect"}}, part)
+           end)
+
+    refute_received :audio_effect
+  end
+
+  defp audio_continuation do
+    start_supervised!({Store.ETS, name: __MODULE__})
+
+    %{
+      store: Store.scoped({Store.ETS, __MODULE__}, "gemini-audio"),
+      id: "recording",
+      durability: :ephemeral,
+      expires_at: nil,
+      lease_ms: 60_000,
+      definition: %{"id" => "audio-fixture", "version" => "1"},
+      policy: %{"id" => "review", "version" => "1"},
+      model_ref: %{"id" => @model_id, "version" => "1"},
+      model_codec: %{
+        dump: fn _ -> {:ok, %{}} end,
+        load: fn template, %{} -> {:ok, template} end
+      }
+    }
+  end
 
   # --- R1.2 (K7.5a) -------------------------------------------------------------
 

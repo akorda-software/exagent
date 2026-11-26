@@ -527,6 +527,7 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
         %{"type" => "image", "data" => data, "media_type" => media}
         when is_binary(data) and is_binary(media) and map_size(part) == 3 ->
           image_allowed!(target)
+          unless String.starts_with?(media, "image/"), do: fail!({:unsupported, :modality})
 
           case Base.decode64(data) do
             {:ok, bytes} -> Content.image(bytes, media)
@@ -535,17 +536,13 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
 
         %{"type" => "file", "data" => data, "media_type" => media} = file
         when is_binary(data) and is_binary(media) ->
-          {filename, rest} = Map.pop(file, "filename", "document.pdf")
+          default_filename = if media == "application/pdf", do: "document.pdf", else: "audio"
+          {filename, rest} = Map.pop(file, "filename", default_filename)
 
           unless map_size(rest) == 3 and is_binary(filename),
             do: fail!({:unsupported, :request_part})
 
-          document_allowed!(target, media)
-
-          case Base.decode64(data) do
-            {:ok, bytes} -> Content.file(bytes, filename, media)
-            :error -> fail!(:invalid_file_data)
-          end
+          file_content!(data, filename, media, target)
 
         _ ->
           fail!({:unsupported, :request_part})
@@ -576,10 +573,46 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
   # OpenAI-compatible transports accept only image attachments.
   @document_providers [:openrouter, :anthropic, :google]
 
-  defp document_allowed!(target, media) do
-    unless media == "application/pdf" and document_transport?(target.provider, target.profile) and
+  # Exact MIME types qualified through Gemini's stock inline file encoder.
+  @gemini_audio_types ~w(
+    audio/wav audio/mp3 audio/aiff audio/aac audio/ogg audio/flac audio/mpeg
+    audio/m4a audio/l16 audio/opus audio/alaw audio/mulaw audio/webm
+  )
+  @max_audio_bytes 1_048_576
+  @max_audio_base64_bytes 4 * div(@max_audio_bytes + 2, 3)
+
+  defp file_content!(data, filename, "application/pdf" = media, target) do
+    unless document_transport?(target.provider, target.profile) and
              :pdf in target.input_modalities,
            do: fail!({:unsupported, :modality})
+
+    Content.file(file_data!(data), filename, media)
+  end
+
+  defp file_content!(data, filename, media, %{provider: :google, profile: :gemini_v1} = target)
+       when media in @gemini_audio_types do
+    unless :audio in target.input_modalities, do: fail!({:unsupported, :modality})
+
+    # Bound the allocation here, then check the exact size after base64 padding.
+    check_audio_size!(data, @max_audio_base64_bytes)
+    bytes = file_data!(data)
+    check_audio_size!(bytes, @max_audio_bytes)
+    if bytes == "", do: fail!(:invalid_file_data)
+
+    Content.file(bytes, filename, media)
+  end
+
+  defp file_content!(_, _, _, _), do: fail!({:unsupported, :modality})
+
+  defp file_data!(data) do
+    case Base.decode64(data) do
+      {:ok, bytes} -> bytes
+      :error -> fail!(:invalid_file_data)
+    end
+  end
+
+  defp check_audio_size!(bytes, limit) do
+    if byte_size(bytes) > limit, do: fail!({:attachment_limit, :audio})
   end
 
   defp document_transport?(:openai, profile), do: profile == :openai_responses_v1

@@ -385,6 +385,36 @@ Chat and the OpenAI `:text_v1` profile accept only images.
 Use the host's upload limit when reading a file. Base64 adds roughly one
 third to its byte size before history encoding.
 
+### Attach audio to a Gemini turn
+
+Use `:gemini_v1` with a model whose catalogue lists `:audio` under input
+modalities. Pass the clip as a `file` part. With `stream_text: true` the
+reply streams while the clip goes inline in the turn's request.
+
+```elixir
+agent = ExAgent.new(model: "google:gemini-3.5-flash-lite")
+
+ExAgent.run(agent, [
+  %{type: "text", text: "Summarize this recording."},
+  %{type: "file", data: Base.encode64(wav), media_type: "audio/wav", filename: "clip.wav"}
+], stream_text: true)
+```
+
+The exact MIME labels are `audio/wav`, `audio/mp3`, `audio/aiff`, `audio/aac`,
+`audio/ogg`, `audio/flac`, `audio/mpeg`, `audio/m4a`, `audio/l16`,
+`audio/opus`, `audio/alaw`, `audio/mulaw` and `audio/webm`. The optional filename stays in
+portable history. Gemini receives the declared MIME and bytes, including
+when replaying the turn with tool history. The host checks the file format
+and duration before building a prompt. [Gemini audio formats](https://aistudio.google.com/docs/file-input-methods#audio-file-types)
+
+Each clip may contain up to 1,048,576 decoded bytes. Oversized clips fail
+before IO with `%RequestError{reason: {:attachment_limit, :audio}}`. An
+unqualified MIME, model or profile fails with
+`%RequestError{reason: {:unsupported, :modality}}`. The full Base64 history
+still spends `:max_history_bytes` and the persisted continuation limits.
+The audio wire is verified offline with ReqLLM 1.31.0. A real WAV probe is
+available as the opt-in `:gemini_audio` integration test.
+
 ## Read citations from a response
 
 Use `ExAgent.Result.citations/1` when displaying an accepted answer. A citation

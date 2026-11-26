@@ -730,6 +730,15 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   - El guardian aplica `min(deadline del run, plazo de la operación)`.
 - Stream: solo con perfil de tools, sin `http_options[:adapter]` y con `max_tokens` de 1..4096 (4096 por defecto). El `on_thinking` stock alimenta `{:thinking_delta, text}` dentro de los mismos límites.
 - Entrada: texto o partes `text`/`image_url`/`image`/`file`. Un `image_url` con URL `data:` base64 de imagen se envía como bytes (fuente base64 en Anthropic); otra URL `data:` falla con `:invalid_image_url` antes de IO. Una imagen exige la modalidad `:image`. Un PDF exige la modalidad `:pdf` y un transporte que envíe documentos: provider openrouter, anthropic o google, u openai con perfil `:openai_responses_v1` (`input_file` stock). OpenAI Chat y `:text_v1` sobre openai lo rechazan con `{:unsupported, :modality}`.
+  - Solo `:gemini_v1` de Google con `:audio` en la entrada del catálogo
+    admite audio. La parte portable `file` lleva Base64 y un MIME exacto
+    de la lista `audio/wav`, `audio/mp3`, `audio/aiff`, `audio/aac`,
+    `audio/ogg`, `audio/flac`, `audio/mpeg`, `audio/m4a`, `audio/l16`,
+    `audio/opus`, `audio/alaw`, `audio/mulaw` y `audio/webm`. Stock envía `inline_data`
+    con el MIME y los bytes. El códec comprueba la cota de 1 MiB decodificado
+    por archivo en buffered, stream y preflight C7. La historia y el
+    checkpoint cuentan la parte Base64 completa. El host valida el formato
+    del audio y su duración.
 - `prompt_cache`:
   - OpenRouter: `true` o `[ttl: "5m" | "1h"]` añade `cache_control` al último mensaje system y al último mensaje.
   - OpenAI: `true` (caché automática) o `[key: k]` envía `prompt_cache_key`.
@@ -738,6 +747,10 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   - `new/1` rechaza con `ArgumentError` el resto de providers y las opciones que el provider no admite; la petición repite la comprobación como guard (`{:unsupported | :invalid_option | :unsupported_options, :prompt_cache}`) para structs cambiados después. No forma parte del binding.
 - Errores: siempre `%RequestError{}`.
   - Antes del IO, `provider: :req_llm` con `reason` del vocabulario `{:invalid_option, f}`, `{:unsupported_options, kind}`, `{:unsupported, what}` (`what` incluye `:streaming`, `:profile`, `:request_part`, `:modality` y `:thinking_budget`), `:missing_credentials`, `:invalid_base_url`, `:invalid_tool_arguments`, `{:continuation_mismatch, :target | :routing | :mode}`, `{:stream_limit, :chunks | :chunk_bytes | :response_bytes}` o `{:observability_conflict, :req_llm_bridge}`.
+  - Para audio, MIME, perfil o modalidad sin cualificar dan
+    `{:unsupported, :modality}`. Un archivo excesivo da
+    `{:attachment_limit, :audio}` y los datos vacíos o Base64 inválido
+    dan `:invalid_file_data` en el códec del modelo.
   - Del proveedor: `reason: :model_request_failed` con `status`, `retry_after_ms` y `transport`, o bien `{:timeout, :total}`.
   - Un finish distinto de stop/tool_calls da `{:incomplete_response, finish}`, con `partial_response` validada o nil.
 
@@ -2121,6 +2134,24 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** `server_admission_test.exs` cubre ausencia local, restauración
   y deduplicación C7. La sonda de la guía ejecuta el envío y la reanudación
   desde la vista pública de `Continuation.get/2`.
+
+### 2026-11-26 — Audio inline en Gemini por turnos (ola 16)
+
+- **Problema.** El perfil rechazaba WAV antes del transporte. El catálogo de
+  Gemini 3.5 Flash Lite y el encoder de ReqLLM 1.31.0 ya lo admitían.
+- **Decisión.** Usar la parte `file` y admitir MIME exactos verificados
+  en ambos transportes. Exigir `:audio` de entrada y acotar cada archivo
+  a 1 MiB decodificado.
+- **Alternativa.** Un comodín `audio/*` aceptaría etiquetas por la mera
+  capacidad de stock de reenviarlas. Las referencias de Files API
+  necesitarían un contrato de propiedad y caducidad.
+- **Impacto y migración.** Pasar Base64 más `media_type` en una parte `file`
+  con `:gemini_v1`. Los mismos codecs conservan la parte en los mensajes,
+  snapshots y frames C7. El destino de un handoff recibe la vista acotada
+  de texto e imágenes.
+- **Evidencia.** Loopback buffered y SSE, replay de firmas y sobre R1.2,
+  presupuesto de historial y aprobación y conciliación C7. El caso real
+  `:gemini_audio` queda opt-in.
 
 ### 2026-11-26 — Informes de texto Eval sin contenido por defecto (ola 15)
 

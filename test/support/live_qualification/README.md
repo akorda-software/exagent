@@ -75,7 +75,16 @@ or else from `--dotenv`, which must be mode 0600 and define each key once. The
 file is read in memory and never copied; the child environment is an allowlist
 and every key is redacted from the captured output.
 
-**`--live` is the explicit paid opt-in.** It does not enable paid default tests:
+For a targeted audio qualification, select only the Gemini WAV integration
+test with `GOOGLE_API_KEY` in the environment. It makes one streamed request
+and checks the count of beeps in a synthesized clip.
+
+```sh
+EXAGENT_LIVE_PROVIDERS=google EXAGENT_OFFLINE=1 MIX_ENV=test \
+  mix test --only gemini_audio test/exagent/scenarios/real_providers_test.exs
+```
+
+The runner requires **`--live` as the explicit paid opt-in**.
 `MIX_ENV=test` and `EXAGENT_OFFLINE=1` stay set and this command selects its own
 live cases. Without an opt-in it exits 64 before key reads, artifact creation,
 Mix or network IO; a missing key or a loose dotenv fails before any of them.

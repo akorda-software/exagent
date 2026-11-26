@@ -23,6 +23,10 @@ defmodule ExAgent.RequestError do
   continuation history that belongs to another target, routing or mode is
   `reason: {:continuation_mismatch, :target | :routing | :mode}`.
 
+  A ReqLLM audio attachment larger than 1 MiB decoded fails before transport
+  with `reason: {:attachment_limit, :audio}`. The profile, catalogue and MIME
+  checks for audio use `reason: {:unsupported, :modality}`.
+
   An adapter reports a terminal response that is not `:stop` or `:tool_calls`
   as `reason: {:incomplete_response, finish_reason}` with the response in
   `partial_response`; the run turns it into

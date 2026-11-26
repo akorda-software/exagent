@@ -50,8 +50,9 @@ defmodule ExAgent.Message do
         * `%{"type" => "text", "text" => text}`
         * `%{"type" => "image_url", "url" => url}` — `http`, `https` or `data` URL
         * `%{"type" => "image", "data" => base64, "media_type" => "image/png"}`
-        * `%{"type" => "file", "data" => base64, "media_type" => "application/pdf"}`,
-          with an optional `"filename"`
+        * `%{"type" => "file", "data" => base64, "media_type" => media_type}`,
+          with an optional `"filename"`. Examples are `"application/pdf"` and
+          `"audio/wav"`.
 
       The model decides at request time whether it accepts each modality.
       """

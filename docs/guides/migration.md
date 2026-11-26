@@ -1164,6 +1164,12 @@ continue it the same way, with `profile: :text_v1` or `foreign_history:
 :portable`. Remove `presence_penalty` and `frequency_penalty` from Gemini
 settings: stock never sent them, and they now reject.
 
+To attach audio, use `:gemini_v1` with catalogue `:audio` input and pass a
+Base64 `file` part such as `media_type: "audio/wav"`. Use an exact supported
+MIME and keep each clip within 1 MiB decoded. The existing message and
+continuation codecs retain the attachment as a file part, including its
+optional filename. [Audio input](models-and-limits.md#attach-audio-to-a-gemini-turn)
+
 Finish pending Chat tool runs that lack endpoint evidence using the original
 release and endpoint before upgrading. This includes OpenAI `:chat_tools_v1`
 records with `reasoning_mode: nil` and no binding, and OpenAI `:none` or

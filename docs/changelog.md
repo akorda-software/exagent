@@ -18,6 +18,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- Attach audio to a `:gemini_v1` turn using a portable Base64 file part.
+  The profile requires catalogue audio input, an allowed MIME and at most
+  1 MiB decoded per clip. Offline fixtures verify buffered and streamed
+  encoding, tool history and C7 replay. The Gemini WAV integration test
+  requires explicit opt-in.
+  [Migration](guides/migration.md#models-one-line-form-profiles-and-reasoning)
+
 - MCP discovery imports object `outputSchema` declarations. A successful
   result returns the validated map. Invalid structured data in a complete,
   correlated result yields a confirmed `:tool_error`. Lost acknowledgements

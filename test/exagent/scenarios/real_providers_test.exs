@@ -29,7 +29,7 @@ defmodule ExAgent.Scenarios.RealProvidersTest do
 
   alias ExAgent.{Message, Models, Tool}
   alias ExAgent.Message.Part
-  alias ExAgent.Test.TestingAuditCore
+  alias ExAgent.Test.{TestingAuditCore, WAV}
 
   @moduletag :integration
 
@@ -135,6 +135,35 @@ defmodule ExAgent.Scenarios.RealProvidersTest do
         assert result.usage.accounting["quality"] == "normalized"
         assert result.usage.input_tokens > 0 and result.usage.output_tokens > 0
         assert_native_continuations(result.messages, @spec_data)
+      end
+
+      if spec.provider == "google" do
+        @tag :gemini_audio
+        test "streams the number of beeps in a synthetic WAV attachment" do
+          tone =
+            for sample <- 0..6_399, into: <<>> do
+              <<round(128 + 80 * :math.sin(2 * :math.pi() * 600 * sample / 8_000))>>
+            end
+
+          gap = :binary.copy(<<128>>, 6_400)
+          wav = WAV.mono(tone <> gap <> tone <> gap <> tone)
+
+          prompt = [
+            %{
+              type: "text",
+              text: "Count the separate beeps in the attached clip. Reply with just the digit."
+            },
+            %{type: "file", data: Base.encode64(wav), media_type: "audio/wav"}
+          ]
+
+          agent = direct_agent(@spec_data, usage_limits: %ExAgent.UsageLimits{request_limit: 1})
+
+          assert {:ok, %{output: answer, request_count: 1} = result} =
+                   ExAgent.run(agent, prompt, stream_text: true)
+
+          assert String.trim(answer) == "3"
+          assert_native_continuations(result.messages, @spec_data)
+        end
       end
 
       # The getting-started path: a catalogue string, the key read per request
