@@ -226,7 +226,8 @@ if Code.ensure_loaded?(Oban) do
     A committed receipt remains readable during an Oban restart. A new delivery
     requires the handle's configured Repo and prefix or returns `{:error, :unavailable}`.
     A missing Jobs table returns `{:error, :missing_exagent_jobs_table}`.
-    An incompatible admission statement returns `{:error, :jobs_migration_required}`.
+    An incompatible Jobs schema returns `{:error, :jobs_migration_required}`
+    using the same check as `check_schema/1`.
     Check the configured Repo and install `migration_sql/0` in a host migration.
     """
     @spec start(t(), String.t(), definition_ref(), String.t(), keyword()) ::
@@ -280,7 +281,7 @@ if Code.ensure_loaded?(Oban) do
         "lease_ms" => opts[:lease_ms]
       }
 
-      with {:ok, expires} <- expiry(id), :ok <- Storage.fixed_repo(h) do
+      with {:ok, expires} <- expiry(id), :ok <- check_schema(h.repo) do
         h.repo.transact(fn -> admit(h, id, spec, expires, admission) end)
       end
     rescue

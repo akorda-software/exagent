@@ -3229,7 +3229,7 @@ defmodule ExAgent.Server do
     if is_nil(resume) or
          (resume.record_id == record["record_id"] and
             own_or_unclaimed_resume?(record, resume, attempt)),
-       do: close_evidence(record)
+       do: Record.cancellation_evidence(record)
   end
 
   defp external_cancellation_evidence(
@@ -3239,7 +3239,7 @@ defmodule ExAgent.Server do
          },
          %{"record_id" => id, "execution" => %{"run_id" => run, "state" => "cancelled"}} = record
        ) do
-    case close_evidence(record) do
+    case Record.cancellation_evidence(record) do
       {^run, _, revision} = evidence when revision > seen -> evidence
       _ -> nil
     end
@@ -3260,27 +3260,6 @@ defmodule ExAgent.Server do
       _ -> false
     end
   end
-
-  defp close_evidence(%{"execution" => %{"run_id" => run, "state" => status}} = record)
-       when status in ["cancelled", "uncertain"] do
-    operations =
-      if status == "cancelled",
-        do: ~w(cancel create_cancelled reconcile supply_result reconcile_model),
-        else: ~w(cancel)
-
-    revisions =
-      for {_, %{"run_id" => ^run, "state" => ^status, "operation" => op, "revision" => revision}} <-
-            record["receipts"],
-          op in operations,
-          do: revision
-
-    case Enum.max(revisions, fn -> nil end) do
-      nil -> nil
-      revision -> {run, status, revision}
-    end
-  end
-
-  defp close_evidence(_), do: nil
 
   defp publish_cancellation(state, _record, nil), do: state
 

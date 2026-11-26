@@ -13,9 +13,9 @@ defmodule Mix.Tasks.Exagent.Eval do
   `--include-content` to include report content. Cassette redaction is separate.
   Replay matching errors identify the case and attempt as `fixture_miss` or
   `fixture_ambiguous`. The terminal prints the corresponding recording command.
-  `--format json|junit` writes the report to stdout and sends task diagnostics
-  and console logs to stderr. Pass `--output PATH` to write the selected format
-  to a file. `--save PATH` continues to write a JSON baseline independently.
+  `--format json|junit` writes the report to stdout and sends host startup,
+  task diagnostics and console logs to stderr. Pass `--output PATH` to write
+  the selected format to a file. `--save PATH` writes a separate JSON baseline.
 
   Exit codes:
 
@@ -73,6 +73,10 @@ defmodule Mix.Tasks.Exagent.Eval do
     if opts[:save] && opts[:output] && Path.expand(opts[:save]) == Path.expand(opts[:output]),
       do: raise(ArgumentError, "--save and --output must use distinct paths")
 
+    if opts[:baseline] && opts[:output] &&
+         Path.expand(opts[:baseline]) == Path.expand(opts[:output]),
+       do: raise(ArgumentError, "--baseline and --output must use distinct paths")
+
     case format do
       "text" -> evaluate(opts, format, Process.group_leader())
       _ -> machine_output(fn device -> evaluate(opts, format, device) end)
@@ -122,47 +126,9 @@ defmodule Mix.Tasks.Exagent.Eval do
     denials = Fixture.denials()
 
     try do
-      Mix.Task.run("app.start")
-      plans = plans(opts, mode)
-      if mode == :replay, do: Enum.each(plans, &preflight/1)
-
-      reports =
-        Enum.map(plans, fn {m, cases, options} ->
-          report = Eval.run(m.target(opts), cases, options)
-          %{report | suite: m.__eval_suite__()}
-        end)
-
-      report = combine(reports)
-      include_content = Keyword.get(opts, :include_content, false)
-      {:ok, json} = Report.to_map(report, include_content: include_content)
-      if opts[:save], do: File.write!(opts[:save], Jason.encode!(json))
-      rendered = render_report(format, report, json, include_content)
-
-      cond do
-        opts[:output] -> File.write!(opts[:output], [rendered, "\n"])
-        format == "text" -> Mix.shell().info(rendered)
-        true -> IO.puts(device, rendered)
-      end
-
-      denied = Fixture.denials() - denials
-
-      if denied > 0,
-        do:
-          Mix.shell().error("Replay denied #{denied} live model request(s) outside the fixtures")
-
-      matching_errors =
-        for result <- report.results, diagnostic = Fixtures.diagnostic(result) do
-          Mix.shell().error(
-            "#{inspect(result.case)} ##{result.attempt} #{Fixtures.message(diagnostic)}"
-          )
-        end
-
-      if denied > 0 or matching_errors != [] or Enum.any?(report.results, &fixture_error?/1) do
-        2
-      else
-        gate = if opts[:fail_on_regression] != false, do: baseline_gate(baseline, report), else: 0
-        if gate == 0, do: pass_rate_gate(report.summary, min_rate), else: gate
-      end
+      with_started_app(format, fn ->
+        reports(opts, format, device, mode, min_rate, baseline, denials)
+      end)
     after
       if mode == :replay do
         if guard, do: Fixture.deny_live_models(allow: guard), else: Fixture.allow_live_models()
@@ -170,16 +136,113 @@ defmodule Mix.Tasks.Exagent.Eval do
     end
   end
 
+  defp reports(opts, format, device, mode, min_rate, baseline, denials) do
+    plans = plans(opts, mode)
+    if mode == :replay, do: Enum.each(plans, &preflight/1)
+
+    reports =
+      Enum.map(plans, fn {m, cases, options} ->
+        report = Eval.run(m.target(opts), cases, options)
+        %{report | suite: m.__eval_suite__()}
+      end)
+
+    report = combine(reports)
+    include_content = Keyword.get(opts, :include_content, false)
+    {:ok, json} = Report.to_map(report, include_content: include_content)
+    if opts[:save], do: File.write!(opts[:save], Jason.encode!(json))
+    rendered = render_report(format, report, json, include_content)
+
+    cond do
+      opts[:output] -> File.write!(opts[:output], [rendered, "\n"])
+      format == "text" -> Mix.shell().info(rendered)
+      true -> IO.puts(device, rendered)
+    end
+
+    denied = Fixture.denials() - denials
+
+    if denied > 0,
+      do: Mix.shell().error("Replay denied #{denied} live model request(s) outside the fixtures")
+
+    matching_errors =
+      for result <- report.results, diagnostic = Fixtures.diagnostic(result) do
+        Mix.shell().error(
+          "#{inspect(result.case)} ##{result.attempt} #{Fixtures.message(diagnostic)}"
+        )
+      end
+
+    if denied > 0 or matching_errors != [] or Enum.any?(report.results, &fixture_error?/1) do
+      2
+    else
+      gate = if opts[:fail_on_regression] != false, do: baseline_gate(baseline, report), else: 0
+      if gate == 0, do: pass_rate_gate(report.summary, min_rate), else: gate
+    end
+  end
+
+  defp with_started_app("text", run) do
+    Mix.Task.run("app.start")
+    run.()
+  end
+
+  defp with_started_app(_, run) do
+    start_app_on_stderr()
+    stderr_console(stdout_handlers(), run)
+  end
+
+  defp start_app_on_stderr do
+    # Mix starts Logger again after loading the host's configuration. Point
+    # the handler it will install at stderr before any application starts.
+    Mix.Task.run("app.config")
+    previous = Application.fetch_env(:logger, :default_handler)
+
+    handler =
+      case previous do
+        :error ->
+          if :console in Application.get_env(:logger, :backends, [:console]) do
+            Keyword.take(Application.get_env(:logger, :console, []) || [], [:level])
+          end
+
+        {:ok, handler} ->
+          handler
+      end
+
+    redirect = stderr_default(handler)
+    if redirect, do: Application.put_env(:logger, :default_handler, redirect, persistent: true)
+
+    # Start callbacks inherit their IO device from the application controller.
+    controller = Process.whereis(:application_controller)
+    {:group_leader, leader} = Process.info(controller, :group_leader)
+    Process.group_leader(controller, Process.group_leader())
+
+    try do
+      Mix.Task.run("app.start")
+    after
+      Process.group_leader(controller, leader)
+
+      if redirect do
+        case previous do
+          :error -> Application.delete_env(:logger, :default_handler, persistent: true)
+          {:ok, old} -> Application.put_env(:logger, :default_handler, old, persistent: true)
+        end
+      end
+    end
+  end
+
+  defp stderr_default(handler) when is_list(handler) do
+    config = handler |> Keyword.get(:config, []) |> Map.new()
+
+    if Keyword.get(handler, :module, :logger_std_h) == :logger_std_h and
+         Map.get(config, :type, :standard_io) == :standard_io and not Map.has_key?(config, :file) do
+      Keyword.put(handler, :config, Map.put(config, :type, :standard_error))
+    end
+  end
+
+  defp stderr_default(_), do: nil
+
   defp machine_output(fun) do
     device = Process.group_leader()
     stderr = Process.whereis(:standard_error)
 
-    console_handlers =
-      for %{module: :logger_std_h, config: %{type: :standard_io}} = handler <-
-            :logger.get_handler_config(),
-          do: handler
-
-    stderr_console(console_handlers, fn ->
+    stderr_console(stdout_handlers(), fn ->
       Process.group_leader(self(), stderr)
 
       try do
@@ -189,6 +252,12 @@ defmodule Mix.Tasks.Exagent.Eval do
         Logger.flush()
       end
     end)
+  end
+
+  defp stdout_handlers do
+    for %{module: :logger_std_h, config: %{type: :standard_io}} = handler <-
+          :logger.get_handler_config(),
+        do: handler
   end
 
   defp stderr_console([], run), do: run.()
@@ -202,6 +271,7 @@ defmodule Mix.Tasks.Exagent.Eval do
 
       stderr_console(rest, run)
     after
+      Logger.flush()
       _ = :logger.remove_handler(id)
       :ok = :logger.add_handler(id, module, handler)
     end

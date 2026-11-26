@@ -168,12 +168,18 @@ release it with ExUnit supervision or `on_exit/1`. The same descriptor must
 be usable by the test process and its concurrent tasks.
 
 The suite checks snapshot contents, inventory, explicit deletion and namespace
-isolation. It exercises stale and divergent revisions, exact retries and
-concurrent collisions when the Store advertises `snapshot_cas: true`. It
-checks Session persistence when the save and load callbacks are exported
-and deletion when its callback is present. Header pagination runs when
+isolation. It exercises stale and divergent revisions and exact retries
+for agents and Sessions when the Store advertises `snapshot_cas: true`.
+The agent tests also exercise concurrent collisions. Setup rejects an
+atomic continuation declaration without the required callbacks. The suite
+checks Session deletion when its callback is present. Header pagination runs when
 `ExAgent.Store.list_agent_headers/2` supports the descriptor. A descriptor
 without header pagination returns `{:error, :unsupported_store_capability}`.
+
+For `list_agent_headers/4`, filter the stored physical IDs with
+`Store.agent_key_in_namespace?(physical_id, namespace)`. Pass the ID
+supplied to the snapshot callbacks before adding a backend-specific prefix.
+Use `nil` to select unscoped keys. Sort and seek by the physical ID.
 
 Test backend-specific TTL and failure recovery with your adapter's own tests.
 Atomic C7 continuations use the bundled ETS or PostgreSQL adapter and their

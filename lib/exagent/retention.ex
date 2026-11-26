@@ -374,10 +374,8 @@ defmodule ExAgent.Retention do
 
   def usage_error(_), do: :ok
 
-  # Frame10 retains four independently escaped JSON result projections. A 1 MiB
-  # ordinary slot would reserve 24 MiB before even one effect, beyond Record's
-  # 8 MiB bound. Keep a stable 64 KiB durable ceiling; actual batch/tree capacity
-  # is still checked before dispatch, independently of this retention ceiling.
+  # Structural workflows keep a 64 KiB ceiling on each encoded tool result.
+  # Record validates the aggregate reservation before any tool can dispatch.
   def durable_slots(messages, response, run_id, history_limit, payload_limit),
     do: slots(messages, response, run_id, history_limit, slot_limit(10, payload_limit))
 

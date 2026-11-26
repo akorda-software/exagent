@@ -27,6 +27,43 @@ defmodule ExAgent.Observability.ModelAttemptTest do
     def request_stream(_, _, _, _), do: Stream.map([1], fn _ -> raise("private model error") end)
   end
 
+  defmodule LabelModel do
+    @behaviour ExAgent.Model
+    defstruct [:name]
+
+    @impl true
+    def model_name(model), do: model.name
+
+    @impl true
+    def system(_), do: "custom"
+
+    @impl true
+    def request(model, _, _, _) do
+      {:ok, %Response{parts: [%Part.Text{content: "done"}], finish_reason: :stop}, model}
+    end
+
+    @impl true
+    def request_stream(_, _, _, _), do: []
+  end
+
+  test "logical requests and attempts export the same bounded model label", %{agent: name} do
+    for {label, expected} <- [
+          {"model-1.0", "model-1.0"},
+          {String.duplicate("m", 400), "other"},
+          {<<0xFF, 0xFE>>, "other"}
+        ] do
+      model = %LabelModel{name: label}
+      assert {:ok, _} = ExAgent.run(ExAgent.new(name: name, model: model), "request")
+
+      assert [
+               {@request_start, _, %{model: ^expected}},
+               {@attempt_start, _, %{model: ^expected}},
+               {@attempt_stop, _, %{model: ^expected}},
+               {@request_stop, _, %{model: ^expected}}
+             ] = observed()
+    end
+  end
+
   setup do
     agent = "attempts-#{System.unique_integer([:positive])}"
     handler = make_ref()

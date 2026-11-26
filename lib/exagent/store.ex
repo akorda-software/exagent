@@ -98,10 +98,26 @@ defmodule ExAgent.Store do
   Optional body-free read. Return at most `count` agent headers from the requested
   namespace in ascending **physical ID byte order**, strictly after the supplied
   physical ID (nil starts the scan). Include the physical ID in each header.
-  Omit continuations and internal records. Return a tagged backend error on failure.
+  Use `agent_key_in_namespace?/2` to match the callback's namespace against
+  an ID previously passed to the adapter. Omit continuations and internal
+  records. Return a tagged backend error on failure.
   """
   @callback list_agent_headers(term(), String.t() | nil, String.t() | nil, pos_integer()) ::
               {:ok, [agent_header()]} | {:error, term()}
+
+  @doc """
+  Match a physical agent snapshot ID against the requested namespace.
+
+  Pass the ID supplied to the snapshot callbacks, before adding any
+  adapter-specific key prefix. Pass `nil` to match unscoped IDs.
+  """
+  @spec agent_key_in_namespace?(String.t(), String.t() | nil) :: boolean()
+  def agent_key_in_namespace?(physical_id, namespace)
+      when is_binary(physical_id) and (is_nil(namespace) or is_binary(namespace)) do
+    match?({:ok, _}, ExAgent.Store.Inventory.logical_id(namespace, physical_id))
+  end
+
+  def agent_key_in_namespace?(_, _), do: false
 
   @doc "Delete an agent snapshot by `agent_id`."
   @callback delete_agent_snapshot(config :: term(), agent_id :: String.t()) ::

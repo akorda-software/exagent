@@ -324,7 +324,8 @@ records callback entry. A callback can still fail before opening a connection.
 Pair each start and stop by `telemetry_span_context`. Group them under their
 logical request by `model_request_id`. The event's `model` and `provider`
 identify the selected leaf. The labels are bounded to 256 bytes and invalid
-values map to `"other"`. The built-in series use fixed tags for stream mode,
+values map to `"other"`. Logical request events use the same rule for their
+`model` metadata. The built-in series use fixed tags for stream mode,
 source, outcome and usage coverage or quality. A host that groups by model
 can project its configured labels through an allowlist in its reporter.
 

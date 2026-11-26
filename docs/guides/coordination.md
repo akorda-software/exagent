@@ -687,6 +687,26 @@ a definition over that limit, use shorter stable identifiers.
 See the options table in `ExAgent.Coordination.Flow` for `Flow.new/1`.
 Use a direct step ID with Eval’s `tool_called` and `judge` to grade its retained history.
 
+### Budget durable tool batches
+
+Composition and Flow reserve enough journal space to close every call in a
+batch before dispatching it. The reservation covers the result copies, error
+controls and cleanup receipts. It shares the checkpoint budget with retained
+history and other branches. A tool result slot is at most 64 KiB. Smaller
+`:max_payload_bytes` or less remaining history space yield smaller slots.
+
+If the batch exceeds the byte budget, the run returns
+`{:workflow_tool_batch_checkpoint_limit, required_bytes, limit_bytes}`.
+Raise `continuation: %{..., max_checkpoint_bytes: bytes}` up to 8 MiB.
+Use a lower `:max_payload_bytes` in the step options to reserve less for each
+call, or lower Flow's `:max_concurrency` to reduce overlapping reservations.
+The `:max_concurrent_tools` option controls live dispatch within each leaf.
+Map leaves use the step options of their template.
+
+When an external cancel wins the continuation CAS, the live run returns
+`%ExAgent.RunError{reason: :cancelled}` with the confirmed terminal partial.
+Completed steps remain visible and queued branches stay `:not_started`.
+
 ### Run a Flow over a manifest
 
 Use `kind: :map` when every item follows the same versioned branch template.

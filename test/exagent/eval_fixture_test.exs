@@ -455,9 +455,27 @@ defmodule ExAgent.EvalFixtureTest do
       assert stderr =~ "host evaluation log"
       assert stderr =~ "host evaluation progress"
       assert File.read!("results.xml") =~ ~r/\A<testsuite .*<\/testsuite>\n\z/
-      assert %{"results" => [_]} = File.read!("baseline.json") |> Jason.decode!()
+      baseline = File.read!("baseline.json")
+      assert %{"results" => [_]} = Jason.decode!(baseline)
 
       for format <- ~w(json junit) do
+        assert {{2, ""}, stderr} =
+                 with_io(:stderr, fn ->
+                   with_io(fn ->
+                     runner.([
+                       "--format",
+                       format,
+                       "--baseline",
+                       "baseline.json",
+                       "--output",
+                       "./baseline.json"
+                     ])
+                   end)
+                 end)
+
+        assert stderr =~ "--baseline and --output must use distinct paths"
+        assert File.read!("baseline.json") == baseline
+
         assert {{0, stdout}, stderr} =
                  with_io(:stderr, fn -> with_io(fn -> runner.(["--format", format]) end) end)
 
@@ -469,6 +487,90 @@ defmodule ExAgent.EvalFixtureTest do
           else: assert(stdout =~ ~r/\A<testsuite .*<\/testsuite>\n\z/)
       end
     end)
+  end
+
+  @tag :tmp_dir
+  test "machine stdout contains only the report when Mix starts the host", %{tmp_dir: dir} do
+    File.mkdir!(Path.join(dir, "evals"))
+    File.mkdir!(Path.join(dir, "lib"))
+
+    File.write!(Path.join(dir, "mix.exs"), """
+    defmodule ColdEvalHost.MixProject do
+      use Mix.Project
+      def project, do: [app: :cold_eval_host, version: "0.0.0"]
+      def application, do: [mod: {ColdEvalHost, []}, extra_applications: [:logger, :exagent]]
+    end
+    """)
+
+    File.write!(Path.join(dir, "lib/cold_eval_host.ex"), """
+    defmodule ColdEvalHost do
+      use Application
+      require Logger
+      def start(_, _) do
+        IO.puts("host boot progress")
+        Logger.warning("host boot log")
+        Supervisor.start_link([], strategy: :one_for_one)
+      end
+    end
+    """)
+
+    File.write!(Path.join(dir, "evals/cold_eval.exs"), """
+    defmodule ColdEvalSuite do
+      use ExAgent.Eval.Suite, name: "cold"
+      require Logger
+      def cases, do: [ExAgent.Eval.Case.new("ok", "task", expected: "ok")]
+      def evaluators, do: [ExAgent.Eval.equals()]
+      def target(_) do
+        IO.puts("host evaluation progress")
+        Logger.warning("host evaluation log")
+        ExAgent.new(model: %ExAgent.Models.Test{label: "ok"})
+      end
+    end
+    """)
+
+    paths =
+      Path.join([Mix.Project.build_path(), "lib", "*", "ebin"])
+      |> Path.wildcard()
+      |> Enum.flat_map(&["-pa", &1])
+
+    script = ~S"""
+    Mix.start()
+    ExUnit.start(autorun: false)
+    [format] = System.argv()
+
+    {code, diagnostics} = ExUnit.CaptureIO.with_io(:stderr, fn ->
+      Mix.Project.in_project(:cold_eval_host, File.cwd!(), [], fn _ ->
+        false = Enum.any?(Application.started_applications(), &match?({:cold_eval_host, _, _}, &1))
+        Mix.Tasks.Exagent.Eval.execute(["--record", "--allow-ci-record", "--format", format])
+      end)
+    end)
+
+    File.write!("diagnostics.log", diagnostics)
+    System.halt(code)
+    """
+
+    for format <- ~w(json junit) do
+      {stdout, code} =
+        System.cmd(System.find_executable("elixir"), paths ++ ["-e", script, "--", format],
+          cd: dir,
+          env: [{"MIX_BUILD_PATH", nil}, {"MIX_DEPS_PATH", nil}, {"ERL_FLAGS", "+S 2:2"}]
+        )
+
+      diagnostics = File.read!(Path.join(dir, "diagnostics.log"))
+      assert code == 0, diagnostics
+
+      for message <- [
+            "host boot progress",
+            "host boot log",
+            "host evaluation progress",
+            "host evaluation log"
+          ],
+          do: assert(diagnostics =~ message)
+
+      if format == "json",
+        do: assert(%{"results" => [_]} = Jason.decode!(stdout)),
+        else: assert(stdout =~ ~r/\A<testsuite .*<\/testsuite>\n\z/)
+    end
   end
 
   @tag :tmp_dir

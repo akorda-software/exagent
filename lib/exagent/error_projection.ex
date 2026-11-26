@@ -23,6 +23,12 @@ defmodule ExAgent.ErrorProjection do
   def message({:flow_manifest_bytes_limit, limit}) when is_integer(limit),
     do: "Flow manifest exceeds the limit of #{limit} JSON bytes."
 
+  def message({:workflow_tool_batch_checkpoint_limit, bytes, limit}) do
+    "Durable tool batch needs #{bytes} checkpoint bytes including closure reserve " <>
+      "(limit #{limit}). Increase continuation.max_checkpoint_bytes up to 8388608, " <>
+      "lower the step's max_payload_bytes or reduce concurrent Flow branches."
+  end
+
   def message({:invalid_flow_manifest, :invalid_list}),
     do: "Flow manifest must be a proper list."
 

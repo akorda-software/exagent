@@ -369,6 +369,7 @@ read the result with `wait/3` or `wait_job`.
   compared the entire tool response.
 - Configure `:jobs_repo` for Doctor's `--check-jobs` and handle
   `:missing_exagent_jobs_table` or `:jobs_migration_required` at submission.
+  Submission checks the same table shape as Doctor before admitting the job.
   Apply `Jobs.Durable.migration_sql/0` on the same Repo. To recover after a node
   exits, use the [Jobs runbook](recipes/continuation-jobs.md#recover-a-job-after-node-loss).
 - Reserve a tenant balance in the host and supply tighter `:usage_limits`
@@ -383,8 +384,8 @@ read the result with `wait/3` or `wait_job`.
   For display, read the message, hint and bounded `:output_failure` details.
   JSV reports actionable validation errors without intermediary errors.
 - In Eval CI, use `--format junit --output eval-junit.xml` for the artifact.
-  `--save` continues to write a JSON baseline. Keep stderr if you collect
-  diagnostics from a machine-format invocation.
+  Keep the report path distinct from `--baseline` and `--save`. Machine
+  formats send startup and evaluation diagnostics to stderr.
 - Keep the established Elixir key tuple for stored receipts. Use
   `Server.encode_admission_key/1` and `Server.decode_admission_key/1` for
   HTTP clients. [HTTP and SSE recipe](recipes/framework-integrations.md#serve-a-conversation-over-http-and-sse)
@@ -717,7 +718,25 @@ or use `ExAgent.Server.continuation/2` with that option for a live Server.
 
 Use `ExAgent.Store.ContractCase` to exercise your existing descriptor from
 ExUnit. The case takes a fresh test Store in setup and uses the public
-snapshot API. [Contract suite setup](durability-and-approvals.md#test-a-custom-store)
+snapshot API. Repair an invalid `continuation: :atomic` declaration before
+running the suite. It checks divergent Session revisions when
+`snapshot_cas: true`. Custom header callbacks can match physical keys with
+`Store.agent_key_in_namespace?/2`.
+[Contract suite setup](durability-and-approvals.md#test-a-custom-store)
+
+### Handle durable workflow tool batches and cancellation
+
+Match `{:workflow_tool_batch_checkpoint_limit, required_bytes, limit_bytes}`
+for a batch that cannot reserve journal space. Raise
+`:max_checkpoint_bytes` in the continuation up to 8 MiB or set a smaller
+`:max_payload_bytes` for the step. For a Flow with overlapping batches,
+reduce `:max_concurrency`. The journal keeps its existing format.
+[Workflow tool batches](coordination.md#budget-durable-tool-batches)
+
+An agent, Composition or Flow whose live writer loses to a confirmed
+`Continuation.decide(:cancel)` returns a `RunError` with reason `:cancelled`.
+Read its confirmed continuation reference and partial. Continue to
+reconcile uncertain effects using the journal.
 
 ### Runtime reads
 
@@ -1701,6 +1720,9 @@ Keep the `exagent.model.request.*` series for admitted logical requests. Use
 Fallback retry and leaf. A replay contributes only to the logical request
 series. Filter `source: :adapter` to exclude the scripted TestModel from
 attempt dashboards.
+
+For logical requests, read `model` as a bounded string of up to 256 bytes.
+An invalid model name maps to `"other"` as in the attempt series.
 
 Correlate starts and stops by their attempt `telemetry_span_context`. Group
 them by `model_request_id` for the logical request. Token sums may include

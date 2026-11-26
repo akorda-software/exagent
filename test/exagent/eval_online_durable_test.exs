@@ -328,8 +328,11 @@ defmodule ExAgent.EvalOnlineDurableTest do
                """)
 
                TestRepo.query!("SET LOCAL search_path TO pg_temp, public")
-               TestRepo.query!("ALTER TABLE exagent_jobs DROP COLUMN result_export")
+               TestRepo.query!(Durable.migration_sql())
                assert {:ok, ^id} = Durable.start(ctx.jobs, id, definition, "legacy prompt")
+
+               TestRepo.query!("ALTER TABLE exagent_jobs DROP COLUMN result_export")
+               TestRepo.query!("DROP INDEX pg_temp.exagent_jobs_scope_nonce")
                assert {:ok, %{status: :queued} = original} = Durable.status(ctx.jobs, id)
 
                for _ <- 1..2, do: TestRepo.query!(Durable.migration_sql())

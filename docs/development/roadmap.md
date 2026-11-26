@@ -22,6 +22,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   Eval.Online.Durable quedan en nivel candidato con evidencia parcial.
   [Política](../guides/support.md#api-stability)
 
+- **QA de la ola 24 (ola 25).** La admisión de tools en workflows mide
+  la reserva JSON del diario y explica su cota. Los dueños C7 adoptan el
+  cierre confirmado por un operador. Eval separa el informe incluso
+  durante el arranque. La suite de Store comprueba la CAS de Session y
+  Jobs comparte la verificación de Doctor. Las etiquetas de modelo
+  tienen la misma cota. Pasaron 82 casos con PostgreSQL privado, incluidas
+  cancelaciones vivas en ETS, PostgreSQL inline y segmentado.
+  [Migración](../guides/migration.md#handle-durable-workflow-tool-batches-and-cancellation)
 - **Suite de contrato para Stores propios (ola 24, punto 8).**
   `ExAgent.Store.ContractCase` verifica snapshots, namespaces, borrado,
   colisiones CAS y cabeceras con cursor según el descriptor.
@@ -776,10 +784,8 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K7 Modelos multiproveedor | hecho, K7.1–K7.6, K7.6b funciones de salida, native en Anthropic y salida `:prompted` (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; `:gemini_v1` cualificado contra la Gemini API (G3 12/12, reenvío de firmas 4/4) |
 | Audio por turnos (ola 16, punto 8) | `:gemini_v1` con `:audio` de entrada. `req_llm_gemini_test.exs` comprueba MIME y bytes en buffered y SSE, historial JSON, límites, R1.2 y C7 con aprobación y reconciliación. `real_providers_test.exs` deja el caso `:gemini_audio` opt-in; cualificado contra la Gemini API el 2026-11-26 (1/1). |
 | Terminales de modelo (ola 12, punto 1) | Implementada la admisión común. Evidencia offline de run, stream, Server, Session, delegación, C7, cassettes y ReqLLM en `model_terminal_contract_test.exs`, `continuation_model_recovery_test.exs`, `req_llm_none_test.exs` y `req_llm_profiles_test.exs`. Restauración 2.3 cubierta. |
-| K8 Workflows | W1–W6 implementados; `unknown_tool` con una corrección en 10/11 (punto 7) |
-| K9 Runtime con estado | hecho, incluida la cancelación observable y la lectura de reanudación C7 |
 | K8 Workflows | W1–W6 implementados. `unknown_tool` con una corrección en 10/11 (punto 7). Recuperación y cierre de peticiones de modelo perdidas (ola 20). |
-| K9 Runtime con estado | hecho |
+| K9 Runtime con estado | hecho, incluida la cancelación observable y la lectura de reanudación C7 |
 | F1–F5 Funciones de adopción | F1.1–F1.4 implementados; F1.4 medido con Luna y Haiku reales (G3). F2 (Runtime v1 y página `exagent_dashboard` 0.1 verificada con la candidata), F3.1–F3.4, F4 E1–E5 y F5 implementados |
 | G1–G4 Puertas de publicación | G1/F1.4 cerrado. G2 funcional: 8/8 en cada grafo; diagnóstico estricto con avisos upstream. G3 de proveedores hecho: perfiles de K7 y ChatApp (35 escenarios con Luna, 33 con Haiku y 2 no aplicables) contra OpenAI y Anthropic directos; chat generado con modelo real (F1.4); MCP stdio con dos servidores oficiales en sandbox y SDK oficial 5/5 (K2); OpenRouter con `:chat_tools_v1` (3/3) y `:openrouter_chat_tools_v1` (5/5). Repetido el 2026-11-26 sobre `68c65ab`: Luna 14/14, Haiku 12/12, Gemini 12/12, audio Gemini 1/1 y Collector OTLP real. G4 pendiente de autorización. |
 

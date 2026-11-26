@@ -52,3 +52,38 @@ defmodule ExAgent.Store.SnapshotOnlyContractTest do
     {:ok, store: {ExAgent.Test.BlindSnapshotStore, {table, false}}}
   end
 end
+
+defmodule ExAgent.Store.ContractDeclarationTest do
+  use ExUnit.Case, async: true
+
+  alias ExAgent.Store
+
+  defmodule BrokenAtomicStore do
+    def capabilities(_), do: %{snapshot_cas: true, continuation: :atomic, durability: :durable}
+  end
+
+  test "rejects an atomic declaration without its callbacks" do
+    assert_raise ArgumentError,
+                 ~r/continuation: :atomic.*load_record\/2.*transition\/4.*scan_records\/3/,
+                 fn ->
+                   Store.ContractCase.check_declaration!({BrokenAtomicStore, nil})
+                 end
+  end
+
+  test "the namespace helper operates on the physical IDs supplied to a custom adapter" do
+    table = :ets.new(:header_keys, [:public])
+    adapter = {ExAgent.Test.BlindSnapshotStore, {table, false}}
+    namespace = "tenant_%/α"
+    scoped = Store.scoped(adapter, namespace)
+
+    snapshot = ExAgent.Server.Snapshot.new(agent_id: "shared/雪")
+    assert :ok = Store.save_agent_snapshot(adapter, snapshot)
+    assert :ok = Store.save_agent_snapshot(scoped, snapshot)
+    assert {:ok, rows} = ExAgent.Test.BlindSnapshotStore.list_agent_snapshots(elem(adapter, 1))
+    assert Enum.count(rows, &Store.agent_key_in_namespace?(&1.agent_id, nil)) == 1
+    assert Enum.count(rows, &Store.agent_key_in_namespace?(&1.agent_id, namespace)) == 1
+    refute Enum.any?(rows, &Store.agent_key_in_namespace?(&1.agent_id, "tenant_%/β"))
+    assert Store.agent_key_in_namespace?(snapshot.agent_id, nil)
+    refute Store.agent_key_in_namespace?(snapshot.agent_id, namespace)
+  end
+end

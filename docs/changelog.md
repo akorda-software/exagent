@@ -28,6 +28,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- **Bounded logical model labels.** The `model` metadata on logical request
+  events uses the same 256-byte bound and `"other"` fallback as model attempts.
+  [Migration](guides/migration.md#measure-model-attempts)
+
 - MCP stdio answers recognizable server requests with invalid `params`
   or an invalid ID with `-32600`. The response preserves a usable ID or uses null.
   [Migration](guides/migration.md#handle-malformed-mcp-stdio-requests)
@@ -708,6 +712,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Stateful runtime, events and workflows
 
+- **Durable tool batches and confirmed cancellation.** Composition and Flow
+  use the bound for escaped canonical JSON in the journal reservation. A
+  rejected batch reports required bytes and the configured checkpoint cap.
+  If an operator wins cancellation, the live C7 agent or workflow returns
+  `:cancelled` with the confirmed partial.
+  [Migration](guides/migration.md#handle-durable-workflow-tool-batches-and-cancellation)
+
 - If C7 finish commits before an active abort, the Server publishes the
   finish and returns `{:error, :run_not_active}` to the abort caller.
   The owner observes external cancellation and reconciliation, emits the
@@ -1125,6 +1136,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Persistence and host operation
 
+- **Custom Store checks and Jobs admission.** ContractCase rejects a broken
+  atomic declaration and verifies divergent Session writes. Header adapters
+  can filter physical keys with `Store.agent_key_in_namespace?/2`. Durable
+  Jobs submission reports the same schema mismatch as Doctor before enqueueing.
+  [Store migration](guides/migration.md#use-the-public-store-apis) ·
+  [Jobs migration](guides/migration.md#operate-tenant-jobs-and-http-turns)
+
 - C7 claims and renewals use the Store's clock to grant `:lease_ms`
   and enforce UTC deadlines. The writer projects the acknowledged duration
   from send time on its monotonic clock. Historical absolute claims and
@@ -1386,6 +1404,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   fresh `EXAGENT_DEMO_DIR`: directories from the earlier demo are refused.
 
 ### Generated chat and evaluation
+
+- **Machine Eval reports.** JSON and JUnit can be redirected from stdout
+  while host startup and evaluation diagnostics stay on stderr.
+  Choose an `--output` path distinct from the baseline file.
+  [CI reports](guides/testing.md#replay-an-evaluation-suite-in-ci)
 
 - `Server.resume(server, reference, opts)` requires a version 1 reference to
   the ready record, run and revision. Generated chats enqueue that reference

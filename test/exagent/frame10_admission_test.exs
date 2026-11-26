@@ -150,14 +150,14 @@ defmodule ExAgent.Frame10AdmissionTest do
         "index" => 0,
         "input" => "root input"
       })
-      |> put_in(["frame", "tool_return_bytes"], 300_000)
+      |> put_in(["frame", "tool_return_bytes"], 600_000)
 
     r =
       F.op(store, r, "step_input", %{"node_id" => "B", "node" => n, "authority" => F.authority()})
 
     r = F.model(store, r, "B", "request", [F.call("plain", "one"), F.call("plain", "two")], false)
 
-    assert {:error, :record_limit} =
+    assert {:error, {:workflow_tool_batch_checkpoint_limit, required, limit}} =
              Store.transition(
                store,
                :agent,
@@ -166,6 +166,8 @@ defmodule ExAgent.Frame10AdmissionTest do
                F.worker(r, "batch_begin", F.target("B", "request"))
              )
 
+    assert required > limit
+    assert limit == Record.max_bytes()
     assert {:ok, ^r} = Store.load_record(store, :agent, "conversation")
     assert F.root(r)["tool_batches"] == %{}
     assert length(F.root(r)["scope"]["batches"]) == 0

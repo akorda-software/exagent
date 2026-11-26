@@ -431,9 +431,11 @@ mix exagent.eval --baseline evals/baseline.json --min-pass-rate 0.9 --format jun
   --output eval-junit.xml 2> eval-gate.log
 ```
 
-With no `--output`, the JSON or JUnit report goes to stdout and Mix routes
-evaluation diagnostics and console logs to stderr. `--save` can also write
-a JSON baseline to a separate path.
+With no `--output`, stdout carries the JSON or JUnit report. Mix sends host
+startup output, evaluation diagnostics and console logs to stderr.
+`--save` can also write a JSON baseline to a separate path.
+Choose an `--output` path distinct from the files given to `--baseline` and
+`--save`.
 
 Replay answers each model request from the recorded cassette and blocks live
 model dispatch across the VM. It checks the model, its static configuration,

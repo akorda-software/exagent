@@ -401,7 +401,7 @@ defmodule ExAgent.Run do
   end
 
   def fail(state, reason, missing) do
-    reason = ExAgent.Continuation.Writer.lease_reason(state.continuation, reason)
+    reason = ExAgent.Continuation.Writer.failure_reason(state.continuation, reason)
     reason = Retention.reason(reason)
 
     if state.continuation_version in [10, 11],
@@ -415,8 +415,7 @@ defmodule ExAgent.Run do
       end
 
     state = Result.refresh_scope(state)
-    status = if reason == :cancelled, do: :cancelled, else: :failed
-    partial = Result.result(nil, state, status)
+    partial = Result.failure(state, reason)
     Result.notify_progress(state, partial)
 
     {:error,

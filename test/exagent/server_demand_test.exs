@@ -153,7 +153,10 @@ defmodule ExAgent.ServerDemandTest do
 
     try do
       assert {:error, :unavailable} =
-               Server.events_since(server, start, notice: notice, limit: 1, timeout: 1)
+               Server.events_since(server, start, notice: notice, limit: 1, timeout: 0)
+
+      assert {:messages, inbox} = Process.info(server, :messages)
+      assert Enum.any?(inbox, &match?({:"$gen_call", _, {:events_since, _, 1, _, ^notice}}, &1))
     after
       :ok = :sys.resume(server)
     end
@@ -165,7 +168,11 @@ defmodule ExAgent.ServerDemandTest do
     :ok = :sys.suspend(server)
 
     try do
-      assert {:error, :result_unconfirmed} = Server.ack_events(server, notice, next, timeout: 1)
+      # A zero wait on a pinned PID still dispatches. A positive deadline can
+      # expire during owner lookup and legitimately return :unavailable.
+      assert {:error, :result_unconfirmed} = Server.ack_events(server, notice, next, timeout: 0)
+      assert {:messages, inbox} = Process.info(server, :messages)
+      assert Enum.any?(inbox, &match?({:"$gen_call", _, {:ack_events, ^notice, _}}, &1))
     after
       :ok = :sys.resume(server)
     end

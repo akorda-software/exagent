@@ -4,6 +4,7 @@ defmodule ExAgent.Run.Result do
   # retention measurements), progress snapshots and the scope accounting refresh.
 
   alias ExAgent.Message.Usage
+  alias ExAgent.Continuation.{ScopeLedger, Writer}
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
   alias ExAgent.Run
@@ -66,6 +67,53 @@ defmodule ExAgent.Run.Result do
   end
 
   def refresh_scope(state), do: state
+
+  def failure(state, :cancelled) do
+    # A late provider reply can have reached the live accumulator. The
+    # cancellation closed the durable turn at the last confirmed snapshot.
+    run_id = state.run_id
+
+    with pid when is_pid(pid) <- state.continuation,
+         %{
+           "record_version" => 1,
+           "execution" => %{
+             "state" => "cancelled",
+             "run_id" => ^run_id,
+             "progress" => %{"runtime" => %{"scope" => scope} = frame}
+           },
+           "snapshot" => %{"message_history" => history}
+         } <- Writer.confirmed_record(pid),
+         {:ok, messages} <- ExAgent.Message.from_json(history) do
+      counts = scope["nodes"][run_id] || scope
+
+      usage =
+        case ScopeLedger.usage(scope, run_id) do
+          {:ok, confirmed} -> Usage.partial(confirmed)
+          {:error, _} -> Usage.qualify(nil)
+        end
+
+      result(
+        nil,
+        %{
+          state
+          | messages: messages,
+            handoff_history: nil,
+            first_new_message_index: frame["first_new_message_index"],
+            pending_response: nil,
+            scope_snapshot: nil,
+            admitted_requests: counts["requests"],
+            tool_calls: counts["tools"],
+            usage: usage,
+            usage_status: :partial
+        },
+        :cancelled
+      )
+    else
+      _ -> result(nil, state, :cancelled)
+    end
+  end
+
+  def failure(state, _), do: result(nil, state, :failed)
 
   def result(output, %Run{} = state, status) do
     messages = Handoff.messages(state)

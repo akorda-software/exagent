@@ -461,13 +461,20 @@ defmodule ExAgent.Coordination.Flow do
             end
           else
             {:branch_error, id, reason} ->
-              {:error, error} = failure(d, writer, config, reason)
+              case failure(d, writer, config, reason) do
+                {:error, %RunError{reason: :cancelled}} = cancelled ->
+                  cancelled
 
-              {:error,
-               %{
-                 error
-                 | partial: %{error.partial | error_step_id: error.partial.error_step_id || id}
-               }}
+                {:error, error} ->
+                  {:error,
+                   %{
+                     error
+                     | partial: %{
+                         error.partial
+                         | error_step_id: error.partial.error_step_id || id
+                       }
+                   }}
+              end
 
             {:error, reason} ->
               failure(d, writer, config, reason)
@@ -776,22 +783,27 @@ defmodule ExAgent.Coordination.Flow do
          fallback_phase \\ nil,
          claim_pending \\ nil
        ) do
-    confirmed = if writer, do: Writer.confirmed_record(writer), else: record
-    record = if is_map(confirmed), do: confirmed, else: record
-    pending = if writer, do: Writer.pending(writer), else: claim_pending
-
     {reason, hint} =
       case reason do
         %RunError{reason: cause, hint: hint} -> {cause, hint}
         cause -> {cause, nil}
       end
 
-    lease_reason = Writer.lease_reason(writer, reason)
-    hint = if lease_reason == reason, do: hint, else: nil
-    reason = lease_reason
+    resolved = Writer.failure_reason(writer, reason)
+    hint = if resolved == reason, do: hint, else: nil
+    confirmed = if writer, do: Writer.confirmed_record(writer), else: record
+    record = if is_map(confirmed), do: confirmed, else: record
 
-    partial = project(d, record, config, pending)
+    if writer && record["execution"]["state"] == "cancelled" do
+      ExAgent.Coordination.Result.terminal(d, record, config)
+    else
+      pending = if writer, do: Writer.pending(writer), else: claim_pending
+      partial = project(d, record, config, pending)
+      failure_result(partial, writer, resolved, hint, fallback_phase)
+    end
+  end
 
+  defp failure_result(partial, writer, reason, hint, fallback_phase) do
     phase =
       cond do
         partial.continuation_checkpoint || reason == :continuation_frame_limit -> :checkpoint

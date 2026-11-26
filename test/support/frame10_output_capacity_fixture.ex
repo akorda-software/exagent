@@ -21,6 +21,18 @@ defmodule ExAgent.Frame10OutputCapacityFixture do
   def op(s, r, name, payload), do: commit(s, r, F.worker(r, name, payload))
   def cost(r), do: byte_size(Jason.encode!(r)) + Record.cleanup_reserve_bytes(r)
 
+  # A smaller limit can use fewer digits in the row being measured.
+  def boundary(r) do
+    root = F.root(r)["run_id"]
+
+    r
+    |> put_in(
+      ["execution", "progress", "runtime", "authority", root, "checkpoint_limit"],
+      cost(r)
+    )
+    |> cost()
+  end
+
   def attached(s, limit, ids \\ ["D"]) do
     c =
       put_in(

@@ -319,13 +319,30 @@ defmodule ExAgent.DurableJobsTest do
             {"ALTER TABLE exagent_jobs RENAME TO exagent_jobs_hidden",
              :missing_exagent_jobs_table},
             {"ALTER TABLE exagent_jobs RENAME COLUMN phase TO old_phase",
-             :jobs_migration_required}
+             :jobs_migration_required},
+            {"DROP INDEX exagent_jobs_scope_nonce", :jobs_migration_required},
+            {"ALTER TABLE exagent_jobs DROP CONSTRAINT exagent_jobs_pkey",
+             :jobs_migration_required},
+            {"ALTER TABLE exagent_jobs ALTER COLUMN expires_at TYPE numeric",
+             :jobs_migration_required},
+            {"ALTER TABLE exagent_jobs ALTER COLUMN notice DROP DEFAULT",
+             :jobs_migration_required},
+            {"ALTER TABLE exagent_jobs DROP COLUMN result_export", :jobs_migration_required}
           ] do
         TestRepo.transaction(fn ->
           TestRepo.query!(ddl)
           assert %{status: :missing, details: %{reason: ^reason}, action: action} = check.()
           assert action =~ "Jobs.Durable.migration_sql/0"
           assert {:error, ^reason} = Durable.start(c.h, Durable.new_id(), @ref, "go")
+
+          assert {:ok, %{rows: [[0]]}} =
+                   TestRepo.query(
+                     "SELECT count(*) FROM #{@prefix}.oban_jobs WHERE args->>'namespace' = $1",
+                     [
+                       c.ns
+                     ]
+                   )
+
           TestRepo.rollback(:restore_schema)
         end)
 

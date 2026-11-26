@@ -54,6 +54,11 @@ defmodule ExAgent.Frame10OutputExhaustionTest do
     assert byte_size(Jason.encode!(ToolEvidence.reservation_error())) == 4096
     assert final["execution"]["state"] == "failed"
     assert {_, ^threshold} = Capacity.peak()
+    # Re-measure with the narrowed limit's own encoded width.
+    narrowed = %{store | namespace: String.pad_trailing("capacity-narrow", 32, "x")}
+    {_, {narrowed_command, threshold}} = X.run(narrowed, ["D", "E"], [:node, :call], threshold)
+    assert narrowed_command["operation_id"] == source_command["operation_id"]
+    assert narrowed_command["operation"] == source_command["operation"]
     IO.puts("exhaustion source MAX=#{threshold} op=#{source_command["operation"]}")
 
     for delta <- [-1, 0, 1] do

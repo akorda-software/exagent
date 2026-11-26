@@ -455,11 +455,14 @@ defmodule ExAgent.Coordination.Composition do
 
       {outcome, record, pending} = step_confirmation(writer, outcome, confirmed)
 
-      case outcome do
-        {:ok, %{status: :paused}} ->
+      case {record["execution"]["state"], outcome} do
+        {"cancelled", _} ->
+          {:halt, Result.terminal(definition, record, config)}
+
+        {_, {:ok, %{status: :paused}}} ->
           {:halt, {:ok, project(definition, record, config, pending)}}
 
-        {:ok, _} ->
+        {_, {:ok, _}} ->
           result = project(definition, record, config, pending)
           omitted = Enum.find(result.steps, & &1.output_omitted)
 
@@ -478,7 +481,7 @@ defmodule ExAgent.Coordination.Composition do
             {:cont, {{:ok, result}, record}}
           end
 
-        {:error, error} ->
+        {_, {:error, error}} ->
           phase = error_phase(record, step.id, pending, error)
 
           phase =
@@ -494,9 +497,11 @@ defmodule ExAgent.Coordination.Composition do
     end
   end
 
-  # Keep only records actually received from Writer. Owner loss cannot authorize
-  # a Store read or reconstruction of a pending command/token from live output.
+  # Keep only records actually received from Writer. It can adopt the
+  # confirmed cancellation before projecting the step outcome.
   defp step_confirmation(writer, outcome, confirmed) do
+    outcome = confirmed_failure(writer, outcome)
+
     case Writer.confirmed_record(writer) do
       {:error, reason} ->
         {{:error, reason}, confirmed, nil}
@@ -504,16 +509,18 @@ defmodule ExAgent.Coordination.Composition do
       record ->
         case Writer.pending(writer) do
           {:error, reason} -> {{:error, reason}, record, nil}
-          pending -> {lease_outcome(writer, outcome), record, pending}
+          pending -> {outcome, record, pending}
         end
     end
   end
 
-  defp lease_outcome(writer, {:error, %RunError{reason: reason} = error}),
-    do: {:error, %{error | reason: Writer.lease_reason(writer, reason)}}
+  defp confirmed_failure(writer, {:error, %RunError{reason: reason} = error}),
+    do: {:error, %{error | reason: Writer.failure_reason(writer, reason)}}
 
-  defp lease_outcome(writer, {:error, reason}), do: {:error, Writer.lease_reason(writer, reason)}
-  defp lease_outcome(_, outcome), do: outcome
+  defp confirmed_failure(writer, {:error, reason}),
+    do: {:error, Writer.failure_reason(writer, reason)}
+
+  defp confirmed_failure(_, outcome), do: outcome
 
   defp safe_step(writer, definition, id, opts) do
     ExAgent.run_composition_step(writer, definition, id, opts)

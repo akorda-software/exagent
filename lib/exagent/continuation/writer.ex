@@ -561,20 +561,25 @@ defmodule ExAgent.Continuation.Writer do
   def attempt_deadline(pid), do: call(pid, :attempt_deadline)
   def check_lease(pid), do: call(pid, :lease_status)
 
-  def lease_reason(_, :cancelled), do: :cancelled
-  def lease_reason(_, {:continuation_checkpoint_failed, _} = reason), do: reason
+  def failure_reason(_, :cancelled), do: :cancelled
 
-  def lease_reason(pid, reason) when is_pid(pid) do
-    case check_lease(pid) do
-      {:error, lease_error} ->
+  def failure_reason(pid, reason) when is_pid(pid) do
+    case {call(pid, :failure_status), reason} do
+      {{:error, :cancelled}, _} ->
+        :cancelled
+
+      {_, {:continuation_checkpoint_failed, _}} ->
+        reason
+
+      {{:error, lease_error}, _} ->
         if Lease.failure?(lease_error), do: lease_error, else: reason
 
-      :ok ->
+      {:ok, _} ->
         reason
     end
   end
 
-  def lease_reason(_, reason), do: reason
+  def failure_reason(_, reason), do: reason
 
   # Data-only restore inspection. It intentionally does not reconstruct Scope
   # authority or turn an in-flight model intent into permission to repeat IO.
@@ -741,7 +746,13 @@ defmodule ExAgent.Continuation.Writer do
     {:reply, reply, s}
   end
 
+  def handle_call(:lease_status, _, %{record: %{"execution" => %{"state" => "cancelled"}}} = s),
+    do: {:reply, {:error, :cancelled}, s}
+
   def handle_call(:lease_status, _, s), do: {:reply, Lease.check(s.lease), s}
+
+  def handle_call(:failure_status, from, s),
+    do: handle_call(:lease_status, from, observe_cancellation(s))
 
   def handle_call({:observe_attempt, ids}, {owner, _}, %{owner: owner} = s),
     do: {:reply, :ok, %{s | pause_trace: ids}}
@@ -3283,7 +3294,7 @@ defmodule ExAgent.Continuation.Writer do
             if reason == :stale_owner and s.config[:on_stale_lease],
               do: s.config.on_stale_lease.()
 
-            s
+            if reason in [:stale_owner, :conflict], do: observe_cancellation(s), else: s
         end
     end
   end
@@ -3482,10 +3493,41 @@ defmodule ExAgent.Continuation.Writer do
           {{:error, reason}, %{s | checkpoint: %{checkpoint | pending: nil}}}
 
         {:error, reason} ->
-          {{:error, {:continuation_checkpoint_failed, Retention.reason(reason)}}, s}
+          s = if reason in [:conflict, :stale_owner], do: observe_cancellation(s), else: s
+
+          if s.record["execution"]["state"] == "cancelled",
+            do: {{:error, :cancelled}, s},
+            else: {{:error, {:continuation_checkpoint_failed, Retention.reason(reason)}}, s}
       end
     end
   end
+
+  # A failed CAS can be superseded by an operator's confirmed cancellation of
+  # this run. Discard the rejected command only after checking the close receipt.
+  defp observe_cancellation(
+         %{
+           record: %{
+             "record_id" => id,
+             "revision" => previous,
+             "execution" => %{"run_id" => run, "state" => "claimed"}
+           },
+           checkpoint: %{error: error}
+         } = s
+       )
+       when error in [nil, :conflict, :stale_owner] do
+    # An invalid acknowledgment or an unresolved persistence failure still
+    # needs its exact retry token, even if a later read finds a terminal run.
+    with {:ok, %{"record_id" => ^id} = record} <-
+           Store.load_record(s.config.store, :agent, s.config.id),
+         {^run, "cancelled", revision} when revision > previous <-
+           Record.cancellation_evidence(record) do
+      %{s | record: record, checkpoint: %{s.checkpoint | pending: nil, error: nil}}
+    else
+      _ -> s
+    end
+  end
+
+  defp observe_cancellation(s), do: s
 
   defp tool_command_capacity(s, operation, payload) do
     with :ok <- command_capacity(s, operation, payload), do: {:ok, s}

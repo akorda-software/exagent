@@ -4,6 +4,7 @@ defmodule ExAgent.Frame10ClosureControlTest do
   alias ExAgent.Continuation.{Record, Outcome, ToolEvidence, RequestData}
   alias ExAgent.Message.Part
   alias ExAgent.Frame10OperationsFixture, as: F
+  alias ExAgent.Frame10OutputCapacityFixture, as: C
 
   setup do
     start_supervised!({Store.ETS, name: __MODULE__})
@@ -85,7 +86,7 @@ defmodule ExAgent.Frame10ClosureControlTest do
     # Only JSON result slots consume closure reserve, not arbitrary row growth.
     credit = byte_size(Jason.encode!(bytes)) - 4
     assert Record.cleanup_reserve_bytes(next) < Record.cleanup_reserve_bytes(r) - credit + 1024
-    assert Record.cleanup_reserve_bytes(next) >= 24 * 65_536 + 16_384 - credit
+    assert Record.cleanup_reserve_bytes(next) >= 8 * 65_536 + 16_384 - credit
     assert {:ok, encoded} = Record.encode(next, {other.namespace, :agent, "conversation"})
     assert {:ok, ^next} = Record.decode(encoded, {other.namespace, :agent, "conversation"})
     next = F.op(other, next, "call_wrap", F.target("B", "request", "call"))
@@ -297,8 +298,8 @@ defmodule ExAgent.Frame10ClosureControlTest do
     credit = byte_size(Jason.encode!(bytes)) - 4
 
     for {row, copies} <- [{raw, 1}, {wrapped, 1}, {settled, 3}, {resolved, 3}] do
-      assert Record.cleanup_reserve_bytes(row) >= 24 * 65_536 + 16_384 - copies * credit
-      threshold = byte_size(Jason.encode!(row)) + Record.cleanup_reserve_bytes(row)
+      assert Record.cleanup_reserve_bytes(row) >= 8 * 65_536 + 16_384 - copies * credit
+      threshold = C.boundary(row)
 
       for delta <- [-1, 0, 1] do
         bounded =
@@ -308,7 +309,7 @@ defmodule ExAgent.Frame10ClosureControlTest do
             threshold + delta
           )
 
-        assert byte_size(Jason.encode!(bounded)) == byte_size(Jason.encode!(row))
+        assert C.cost(bounded) == threshold
         expected = if delta < 0, do: {:error, :record_limit}, else: :ok
         assert Record.validate(bounded, {store.namespace, :agent, "conversation"}) == expected
       end
@@ -320,8 +321,6 @@ defmodule ExAgent.Frame10ClosureControlTest do
   # Fixed-width receipts and equal-width namespaces make the actual CAS row costs
   # comparable. Include every admission prefix, not just the final dispatched row.
   defp raw_boundary_admission(store, limit) do
-    alias ExAgent.Frame10OutputCapacityFixture, as: C
-
     create =
       put_in(
         F.create(),
@@ -399,12 +398,11 @@ defmodule ExAgent.Frame10ClosureControlTest do
   end
 
   test "raw byte boundary closes completely or rejects atomically" do
-    alias ExAgent.Frame10OutputCapacityFixture, as: C
     reference = Store.scoped({Store.ETS, __MODULE__}, "raw-boundary-zz")
     {prepared, peak, command} = raw_boundary_admission(reference, Record.max_bytes())
     dispatched = F.commit(reference, prepared, command)
-    cost = max(peak, C.cost(dispatched))
-    limit = cost - byte_size(to_string(Record.max_bytes())) + byte_size(to_string(cost))
+    assert peak <= C.cost(dispatched)
+    limit = C.boundary(dispatched)
     part = %Part.ToolReturn{tool_name: "plain", tool_call_id: "call", content: ""}
     overhead = byte_size(Outcome.encode(part))
 
@@ -414,7 +412,12 @@ defmodule ExAgent.Frame10ClosureControlTest do
       {prepared, peak, command} = raw_boundary_admission(other, limit)
       r = F.commit(other, prepared, command)
       assert max(peak, C.cost(r)) <= limit
-      bytes = Outcome.encode(%{part | content: String.duplicate("x", 65_536 + delta - overhead)})
+      available = 65_536 + delta - overhead
+
+      content =
+        String.duplicate("\"", div(available, 2)) <> String.duplicate("x", rem(available, 2))
+
+      bytes = Outcome.encode(%{part | content: content})
       assert byte_size(bytes) == 65_536 + delta
       target = F.target("B", "request", "call")
 
@@ -439,9 +442,14 @@ defmodule ExAgent.Frame10ClosureControlTest do
     end
   end
 
-  test "original raw boundary budget rejects precisely before tool dispatch" do
-    store = Store.scoped({Store.ETS, __MODULE__}, "raw-boundary-old")
-    {prepared, _, command} = raw_boundary_admission(store, 1_714_951)
+  test "one byte below the raw boundary rejects precisely before tool dispatch" do
+    reference = Store.scoped({Store.ETS, __MODULE__}, "raw-boundary-ref")
+    {prepared, peak, command} = raw_boundary_admission(reference, Record.max_bytes())
+    dispatched = F.commit(reference, prepared, command)
+    assert peak < C.cost(dispatched)
+
+    store = Store.scoped({Store.ETS, __MODULE__}, "raw-boundary-low")
+    {prepared, _, command} = raw_boundary_admission(store, C.boundary(dispatched) - 1)
     call = F.root(prepared)["tool_batches"][ToolEvidence.key("B", "request")]["calls"]["call"]
     assert call["state"] == "prepared"
     assert is_nil(call["source"])

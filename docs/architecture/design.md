@@ -1482,6 +1482,7 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   - El meter `:exagent_req_llm` publica los histogramas `gen_ai.client.*`
     desde ReqLLM. Las series `exagent.model.request.*` y `exagent.model.attempt.*`
     miden sus propias fronteras. Cada total se consulta por separado.
+    Ambas acotan `model` a 256 bytes y usan `"other"` para valores inválidos.
   - Si ya hay otro bridge activo, devuelve `{:error, :conflicting_req_llm_bridge}`. En la petición, el error es
     `{:observability_conflict, :req_llm_bridge}` y llega antes del IO.
   - `Maintenance` es un hijo opcional (`ttl_ms`, `interval_ms`) que poda el ETS del bridge.
@@ -1591,10 +1592,13 @@ códecs y autorización; el registro solo contiene datos y evidencia.
 - `ExAgent.Store.ContractCase`: suite ExUnit para el contrato público de
   snapshots. Cada test recibe un descriptor vacío y sin ámbito. La suite
   comprueba aislamiento, borrado, CAS anunciado y las operaciones opcionales
-  de Session y cabeceras. C7 se verifica en las suites de los Stores integrados.
+  de Session y cabeceras. Prueba revisiones divergentes en agentes y Session.
+  El setup rechaza `:atomic` sin los callbacks requeridos. Las suites de los
+  Stores integrados verifican C7.
 - `ExAgent.Store.ETS`: un GenServer propietario de una tabla `ordered_set` serializa las mutaciones. Es efímero (`durability: :ephemeral`). Un tid sin propietario solo admite snapshots mediante un CAS limitado.
 - `ExAgent.Store.Postgres`: una tabla (`key text PK, data text, updated_at`) que crea `migrate/2`. Las migraciones Ecto del host pueden ejecutar la DDL fija de `migration_sql(:up | :down, version: 1)`. Transacción con `FOR UPDATE` y el reloj de SQL. `durability: :durable`.
 - `Store.Scope` (interno): namespace confiable. La clave canónica de `RuntimeIdentity` es un prefijo reservado seguido de base64url(JSON `[ns, kind, id]`).
+  Un adaptador valida el namespace de un ID físico con `Store.agent_key_in_namespace?/2`.
 
 - `Store.list_agent_headers/2` proyecta ID lógico, revisión y hora de actualización del Store. El cursor liga posición, almacén, namespace y consulta. ETS serializa las cabeceras con las escrituras del propietario. La migración SQL v2 deriva la revisión en la misma fila e indexa las claves candidatas. La página sin ámbito recorre dos rangos de ese índice a los lados del prefijo reservado. Cada lectura trae como máximo el límite más una cabecera.
   La consulta toma opciones keyword `:limit` y `:after`. Las opciones inválidas
@@ -1683,6 +1687,11 @@ solo dentro del horizonte confirmado. Si se pierde el acuse del latido, da
 `:recover_continuation_lease`. Los Jobs mantienen el cierre certificado de
 una negativa inicial sin efectos al llegar al plazo. El CAS de cierre no
 amplía el lease.
+
+Si un operador gana el CAS de cancelación, el writer adopta el cierre solo
+con un recibo del mismo registro y run. El agente devuelve `:cancelled`
+con el historial aceptado y las admisiones confirmadas. Composition y Flow
+usan la misma proyección que la lectura terminal.
 
 El latido conserva la revisión y los recibos. PostgreSQL crea una fila
 pequeña con el primer latido y la borra al liberar el claim. Lecturas y
@@ -2166,6 +2175,12 @@ no fija el workflow (`:deps`, `:model_settings`, retención, `:on_progress`, `:p
 `:approve`, `:estimate_cost`, `:deadline`, `:max_concurrent_requests`), validadas con
 `Run.Config` como en `run/3`; las opciones inválidas del workflow lanzan `ArgumentError` y un resultado inválido de loader da `:invalid_delegation_definition`.
 Los `usage_limits` de cada paso se configuran en su agente, no en `:step_options`.
+El CAS de admisión de tools reserva hasta cuatro copias del resultado más
+controles y recibos. El resultado canónico ya escapa sus caracteres de control.
+Cada proyección como cadena JSON cuesta hasta el doble del slot de la hoja.
+Si se supera el presupuesto compartido del diario, el rechazo indica bytes
+requeridos y cota. Se aplican el límite de checkpoint y la retención de la hoja
+también al ejecutar sobre un manifiesto.
 
 *Flow.* `new(id:, version:, kind:, steps:, ...)`. Cada rama usa el descriptor de paso de
 Composition sin mapper: todas reciben el input raíz. El router necesita `select/1` (devuelve
@@ -2253,7 +2268,8 @@ negativa y `Job.error` ofrece texto acotado. Un aplazamiento certificado en
 `:unavailable`.
 Los Jobs terminales exponen el uso cualificado y su coste estimado.
 Los estados sin evidencia de coste conservan `cost_cents: nil`. Doctor
-comprueba el esquema de `exagent_jobs` en el Repo fijo con `--check-jobs`.
+con `--check-jobs` y el alta comprueban el mismo esquema
+de `exagent_jobs` en el Repo fijo.
 Una entrega rescatada por Lifeline vuelve a leer la fila y el diario.
 La recuperación de efectos inciertos mantiene el flujo autorizado de C7.
 El worker se ejecuta fuera de transacciones externas. Cada alta nueva y cada
@@ -2355,6 +2371,10 @@ Si hay nombres en común pero ningún par, el veredicto es
 `Report.format/1` produce el texto
 de consola o CI sin razones del evaluador ni errores detallados.
 `Report.format/2` los incluye con `include_content: true`.
+Para JSON o JUnit por stdout, Mix envía a stderr el arranque del host y
+las salidas de consola de la evaluación. La redirección cubre el handler
+que Logger instala al volver a arrancar.
+`--output` exige una ruta distinta de `--baseline` y `--save`.
 El replay identifica `fixture_miss` por caso e intento. Los informes JSON
 lo guardan en el error del intento para peticiones del target. En v3 el
 diagnóstico de la nota identifica peticiones del grader. La salida de
@@ -2874,6 +2894,27 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** `ADOPTION-w*.md`, `EVIDENCE-w*.txt` y G3 sustentan el mapa
   de §3. El test comprueba las etiquetas públicas a partir de los módulos
   compilados y ExDoc forma los grupos con esos metadatos.
+
+### 2026-11-26 — Admisión y desenlaces tras el QA de la ola 24
+
+- **Problema.** El presupuesto del diario rechazaba lotes pequeños por el
+  factor de escape. Un dueño directo devolvía conflicto tras un cancel
+  confirmado. Logger se reinstalaba sobre stdout al arrancar el host. El QA
+  encontró huecos en CAS de Session, descriptores Store, etiquetas y Jobs.
+- **Decisión.** Medir las proyecciones del resultado JSON canónico con su cota
+  real de escape y mantener las reservas. Compartir la comprobación del
+  recibo de cancelación. Redirigir la consola también al arrancar. Cotejar
+  los descriptores y usar el mismo diagnóstico de esquema en Doctor y Jobs.
+- **Alternativas.** Un límite por número de llamadas ignora su retención.
+  Traducir todo conflicto a cancelación perdería la causa de otros rechazos.
+  Redirigir Logger tras el arranque deja escapar los avisos de inicio.
+- **Impacto y migración.** Cambian el diagnóstico de lotes y el resultado
+  de cancelación confirmado. Ajustar el presupuesto o la retención de la
+  hoja. La etiqueta inválida de modelo pasa a `"other"`. Los adaptadores
+  de cabeceras pueden usar el predicado público del Store.
+  [Migración](../guides/migration.md#handle-durable-workflow-tool-batches-and-cancellation)
+- **Evidencia.** Regresiones de lotes, cancelación viva, CAS y namespaces,
+  arranque en un proceso Mix nuevo, etiquetas y DDL de Jobs.
 
 ### 2026-11-26 — Referencia de decisión para reanudaciones del Server (ola 24, punto 1)
 

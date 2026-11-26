@@ -33,7 +33,7 @@ defmodule ExAgent.Frame10OutputCapacityTest do
       s = store("measure")
       before = prepare(s, Record.max_bytes())
       admitted = C.commit(s, before, C.resolution(before, decision, padding))
-      boundary = C.cost(admitted)
+      boundary = C.boundary(admitted)
       # All namespaces and checkpoint numbers have equal encoded widths; all
       # receipt IDs have fixed widths. Derive the limit from the actual reserve.
       for {suffix, delta} <- [{"minus01", -1}, {"exact00", 0}, {"plus001", 1}] do
@@ -80,18 +80,15 @@ defmodule ExAgent.Frame10OutputCapacityTest do
     end
   end
 
-  test "the original fixed limits reject precisely attestation with unchanged baseline" do
+  test "attestation and consumption fit the previous fixed limits" do
     for {decision, limit, suffix} <- [
           {"retry", 1_788_510, "retry"},
           {"succeeded", 1_788_564, "typed"}
         ] do
       s = store(suffix)
       r = prepare(s, limit)
-      reject(s, r, C.resolution(r, decision, String.duplicate("x", 60_000)))
-      positive = store(suffix <> "-positive")
-      r = prepare(positive, Record.max_bytes())
-      r = C.commit(positive, r, C.resolution(r, decision, String.duplicate("x", 60_000)))
-      next = C.consume(positive, r, decision)
+      r = C.commit(s, r, C.resolution(r, decision, String.duplicate("x", 60_000)))
+      next = C.consume(s, r, decision)
       assert F.root(next)["scope"] === F.root(r)["scope"]
     end
   end

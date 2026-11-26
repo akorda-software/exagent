@@ -495,11 +495,19 @@ defmodule ExAgent.Frame10AccountingTest do
 
   test "valid usage exceeding actual checkpoint capacity rejects CAS with zero partial mutations",
        %{store: store} do
-    r = started_limits(store, %ExAgent.UsageLimits{}, 1_750_000)
-    r = F.model(store, r, "B", "B1", [F.call("plain", "one")], true, priced(1))
     target = F.target("B", "B1", "one")
-    r = F.prepare(store, r, target, %{})
-    r = F.op(store, r, "begin_effect", target)
+
+    dispatch = fn store, limit ->
+      r = started_limits(store, %ExAgent.UsageLimits{}, limit)
+      r = F.model(store, r, "B", "B1", [F.call("plain", "one")], true, priced(1))
+      r = F.prepare(store, r, target, %{})
+      F.op(store, r, "begin_effect", target)
+    end
+
+    admitted = dispatch.(%{store | namespace: "accounting00"}, Record.max_bytes())
+    # Room for ordinary usage, with the worst-case usage still over capacity.
+    limit = byte_size(Jason.encode!(admitted)) + Record.cleanup_reserve_bytes(admitted) + 1000
+    r = dispatch.(store, limit)
     command = F.worker(r, "outcome", payload(target, ToolEvidence.reservation_usage()))
 
     assert {:error, :record_limit} =

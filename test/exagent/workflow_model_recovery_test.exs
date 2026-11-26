@@ -389,6 +389,71 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
     refute_received {:tool, _, _}
   end
 
+  for backend <- [:ets, :inline, :segmented], target <- [:agent, :sequence, :parallel, :map] do
+    @tag backend: backend
+    if backend != :ets, do: @tag(:postgres)
+
+    test "live #{target} on #{backend} returns the confirmed external cancellation", %{
+      store: store
+    } do
+      cfg = %{config(store, "live-cancel", nil) | lease_ms: 60_000}
+      held = step("held", [{:block, text("late output")}])
+      queued = step("queued", [text("must not run")])
+      {module, definition, input, cfg} = live_workflow(unquote(target), held, queued, cfg)
+      owner = Task.async(fn -> module.run(definition, input, continuation: cfg) end)
+
+      assert_receive {:inside_model, "held", model_worker, _}, 5_000
+      opened = info(cfg)
+
+      assert {:ok, %{status: :cancelled, revision: revision}} =
+               Continuation.decide(store, cfg.id, :cancel, admin(opened, "live-cancel"))
+
+      send(model_worker, :release)
+      assert {:error, %RunError{reason: :cancelled, partial: partial}} = Task.await(owner)
+      assert %{status: :cancelled, request_count: 1, cost_status: :unknown, output: nil} = partial
+      assert partial.continuation.revision == revision
+      assert partial.continuation_checkpoint == nil
+      assert %{status: :cancelled, revision: ^revision} = closed = info(cfg)
+      assert closed.record["execution"]["effects"] == opened.record["execution"]["effects"]
+      assert_received {:request, "held", 0}
+      refute_received {:request, _, _}
+
+      assert_cancelled_partial(module, definition, partial, closed, cfg)
+    end
+  end
+
+  defp assert_cancelled_partial(ExAgent, _agent, partial, _closed, _cfg) do
+    refute Enum.any?(partial.messages, &match?(%Response{}, &1))
+    assert partial.usage.input_tokens == nil
+    assert partial.usage.output_tokens == nil
+  end
+
+  defp assert_cancelled_partial(module, definition, partial, closed, cfg) do
+    assert [%{status: :cancelled}, %{status: :not_started}] = partial.steps
+
+    assert {:error, %RunError{reason: :cancelled, partial: ^partial}} =
+             module.resume(definition, closed.continuation, continuation: cfg)
+  end
+
+  defp live_workflow(:agent, held, _queued, cfg),
+    do:
+      {ExAgent, held.agent, "prompt",
+       Map.merge(cfg, Map.take(held, [:definition, :model_ref, :model_codec]))}
+
+  defp live_workflow(:sequence, held, queued, cfg),
+    do:
+      {Composition,
+       Composition.new(id: "live", version: "1", kind: :sequence, steps: [held, queued]),
+       "prompt", cfg}
+
+  defp live_workflow(:parallel, held, queued, cfg),
+    do: {Flow, flow([held, queued], 1), "prompt", cfg}
+
+  defp live_workflow(:map, held, _queued, cfg) do
+    flow = Flow.new(id: "live", version: "1", kind: :map, template: held, max_concurrency: 1)
+    {Flow, flow, [%{id: "first", input: "prompt"}, %{id: "second", input: "queued"}], cfg}
+  end
+
   defp assert_reconciled(module, store, falsify_inputs?) do
     cfg = config(store, "resume", nil)
     {definition, step} = workflow(module)

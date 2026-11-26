@@ -15,6 +15,7 @@ defmodule ExAgent.Store.ContractCase do
   isolation. They check revision rejection and competing writes when
   `ExAgent.Store.capabilities/1` reports `snapshot_cas: true`. They exercise Session
   when the save and load callbacks are exported, and deletion when available.
+  Setup rejects an atomic continuation declaration without the required callbacks.
   Header pagination runs when the descriptor supports `ExAgent.Store.list_agent_headers/2`.
   An explicit `{:error, :unsupported_store_capability}` means headers are unavailable.
 
@@ -35,9 +36,8 @@ defmodule ExAgent.Store.ContractCase do
       describe "ExAgent.Store contract" do
         setup context do
           case context do
-            %{store: {module, _config}} when is_atom(module) ->
-              Code.ensure_loaded!(module)
-              :ok
+            %{store: {module, _config} = store} when is_atom(module) ->
+              ExAgent.Store.ContractCase.check_declaration!(store)
 
             _ ->
               raise ArgumentError,
@@ -168,8 +168,11 @@ defmodule ExAgent.Store.ContractCase do
 
             if Store.capabilities(scope)[:snapshot_cas] == true do
               assert :ok = Store.save_session_snapshot(scope, next)
-              assert {:error, :superseded} = Store.save_session_snapshot(scope, first)
-              assert {:ok, ^next} = Store.load_session_snapshot(scope, id)
+
+              for candidate <- [first, %{first | revision: 2}] do
+                assert {:error, :superseded} = Store.save_session_snapshot(scope, candidate)
+                assert {:ok, ^next} = Store.load_session_snapshot(scope, id)
+              end
             end
 
             if function_exported?(module, :delete_session_snapshot, 2) do
@@ -300,5 +303,20 @@ defmodule ExAgent.Store.ContractCase do
                  Store.list_agent_headers(scope, after: next_cursor, limit: 2)
       end
     end
+  end
+
+  @doc false
+  def check_declaration!({module, config} = store) do
+    Code.ensure_loaded!(module)
+
+    if Store.capabilities(store).continuation != :atomic and
+         function_exported?(module, :capabilities, 1) and
+         match?(%{continuation: :atomic}, module.capabilities(config)) do
+      raise ArgumentError,
+            "#{inspect(module)} declares continuation: :atomic. " <>
+              "Supply load_record/2, transition/4 and scan_records/3 and a valid durability."
+    end
+
+    :ok
   end
 end

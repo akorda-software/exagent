@@ -116,6 +116,8 @@ defmodule ExAgent.RunError do
   `{:invalid_flow_manifest, {:duplicate_id, index}}` point to a zero-based item.
   `{:flow_manifest_limit, limit}` reports the configured item limit.
   `{:flow_manifest_bytes_limit, limit}` reports the JSON byte limit.
+  `{:workflow_tool_batch_checkpoint_limit, required_bytes, limit_bytes}` reports
+  the journal size including closure reserves before any tool in the batch starts.
 
   A workspace backend which cannot acknowledge a write returns
   `{:tool_execution_failed, name, :result_unconfirmed}`. Its tool return has

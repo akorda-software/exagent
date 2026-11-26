@@ -349,7 +349,7 @@ defmodule ExAgent.Run.ModelRequest do
       namespace: ExAgent.Telemetry.namespace(state.namespace),
       model_request_id: state.model_request_id,
       step: state.run_step,
-      model: model_identity(&Model.model_name/1, state.model),
+      model: Observability.label(model_identity(&Model.model_name/1, state.model)) || "other",
       provider: model_identity(&Model.system/1, state.model),
       fixture: fixture_mode,
       stream: state.stream_text,

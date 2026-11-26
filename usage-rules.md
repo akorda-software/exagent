@@ -42,6 +42,10 @@ that match the installed version.
   event is ready for Eval Online. C7 `:uncertain` requires effect
   reconciliation. After an unconfirmed `Conversations.stop/3`, use
   `Server.receipt/3` with the original key after reopening.
+- Apply PostgreSQL Store migration 5 before using keyed operations on C7
+  Servers, including Jobs notices. A missing schema can return
+  `{:error, {:store_migration_required, 5}}`.
+  [Turn admission migration](docs/guides/migration.md#postgresql-turn-admission-receipts)
 - Apply the PostgreSQL v3 migration before enabling `segments: true` on the
   Store descriptor. Use that descriptor on every reader of segmented records.
   See `deps/exagent/docs/guides/migration.md`.

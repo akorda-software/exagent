@@ -124,6 +124,13 @@ defmodule ExAgent.Continuation.ScopeLedger do
     _ -> {:error, :invalid_reconciled_accounting}
   end
 
+  def usage(%{"scope_version" => 1, "run_id" => run_id, "operations" => operations}, run_id) do
+    total = Enum.map(operations, &decode_usage(&1["usage"])) |> Usage.sum()
+    with :ok <- Retention.usage_error(total), do: {:ok, total}
+  rescue
+    _ -> {:error, :invalid_scope_checkpoint}
+  end
+
   def usage(data, run_id) do
     tree = as_tree(data)
 

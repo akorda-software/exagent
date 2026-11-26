@@ -99,6 +99,27 @@ defmodule ExAgent.Continuation.Record do
       record["execution"]["run_id"] === reference.run_id
   end
 
+  def cancellation_evidence(%{"execution" => %{"run_id" => run, "state" => status}} = record)
+      when status in ["cancelled", "uncertain"] do
+    operations =
+      if status == "cancelled",
+        do: ~w(cancel create_cancelled reconcile supply_result reconcile_model),
+        else: ~w(cancel)
+
+    revisions =
+      for {_, %{"run_id" => ^run, "state" => ^status, "operation" => op, "revision" => revision}} <-
+            record["receipts"],
+          op in operations,
+          do: revision
+
+    case Enum.max(revisions, fn -> nil end) do
+      nil -> nil
+      revision -> {run, status, revision}
+    end
+  end
+
+  def cancellation_evidence(_), do: nil
+
   # Atomic records are agent-keyed; session snapshots never use this envelope.
   def key({namespace, :agent, id}) do
     with true <- text?(namespace) and text?(id),
@@ -267,18 +288,21 @@ defmodule ExAgent.Continuation.Record do
 
   defp encode_within_limit(record) do
     reserve = cleanup_reserve_bytes(record)
-    root = record["execution"]["progress"]["runtime"]
-
-    limit =
-      if root["frame_version"] in [10, 11],
-        do: min(@max_bytes, root["authority"][root["run_id"]]["checkpoint_limit"]),
-        else: @max_bytes
+    limit = checkpoint_limit(record)
 
     case Jason.encode(record) do
       {:ok, json} when byte_size(json) + reserve <= limit -> {:ok, json}
       {:ok, _} -> {:error, :record_limit}
       _ -> {:error, :invalid_record}
     end
+  end
+
+  def checkpoint_limit(record) do
+    root = record["execution"]["progress"]["runtime"]
+
+    if root["frame_version"] in [10, 11],
+      do: min(@max_bytes, root["authority"][root["run_id"]]["checkpoint_limit"]),
+      else: @max_bytes
   end
 
   @doc false
@@ -625,7 +649,9 @@ defmodule ExAgent.Continuation.Record do
        when durable_version in [10, 11] do
     Enum.reduce(root["tool_batches"], 0, fn {_, batch}, total ->
       if is_nil(batch["consumption"]) do
-        # Four result projections, each bounded by 6*limit under JSON escaping.
+        # Four projections of a canonical JSON result. The inner encoder has
+        # already escaped control characters. Embedding its bytes as a JSON
+        # string can at most double the size (quotes and backslashes).
         # Credit ONLY bytes already materialized in the three pre-consumption
         # result slots. The final control's share of the fixed metadata allowance
         # is reserved independently of the success/cancellation alternative below.
@@ -664,7 +690,7 @@ defmodule ExAgent.Continuation.Record do
         )
       )
 
-    24 * limit + 16_384 - final_control_limit10() - materialized
+    8 * limit + 16_384 - final_control_limit10() - materialized
   end
 
   # JSON error <=4096 plus {retry:false,error:...}, replacing null: 4116 bytes.
@@ -691,7 +717,7 @@ defmodule ExAgent.Continuation.Record do
   defp final_control_bytes10(_), do: 0
 
   defp materialized_result_bytes10(bytes, limit) when is_binary(bytes),
-    do: min(6 * limit, max(0, byte_size(Jason.encode!(bytes)) - 4))
+    do: min(2 * limit, max(0, byte_size(Jason.encode!(bytes)) - 4))
 
   defp materialized_result_bytes10(_, _), do: 0
 

@@ -354,7 +354,7 @@ defmodule ExAgent.Continuation.Transition do
     if not Record.receipt_capacity?(record) do
       {:error, :receipt_limit}
     else
-      with {:ok, bytes} <- Record.encode(record, key) do
+      with {:ok, bytes} <- encode_commit(record, key, command["operation"]) do
         result = %{record: record, receipt: receipt, replayed: false}
 
         result =
@@ -368,6 +368,19 @@ defmodule ExAgent.Continuation.Transition do
 
         {:ok, {result, bytes}}
       end
+    end
+  end
+
+  defp encode_commit(record, key, operation) do
+    case Record.encode(record, key) do
+      {:error, :record_limit} when operation == "batch_begin" ->
+        required = byte_size(Jason.encode!(record)) + Record.cleanup_reserve_bytes(record)
+
+        {:error,
+         {:workflow_tool_batch_checkpoint_limit, required, Record.checkpoint_limit(record)}}
+
+      result ->
+        result
     end
   end
 

@@ -50,32 +50,28 @@ defmodule ExAgent.ContinuationOutcomeReservationTest do
     start_supervised!({Store.ETS, name: __MODULE__})
     store = Store.scoped({Store.ETS, __MODULE__}, "reservation")
     parent = self()
+    sample = make_ref()
 
     config =
       Map.put(ContinuationTraceFixture.config(store), :on_writer, fn writer ->
-        send(parent, {:writer_started, writer})
+        Process.put(sample, writer)
         :ok
       end)
 
     request = fn ->
-      send(parent, {:model_waiting, self()})
-
-      receive do
-        :release -> "done"
-      end
+      # Sample synchronously at dispatch, immediately after the intent ACK.
+      writer = Process.delete(sample)
+      {:memory, held} = Process.info(writer, :memory)
+      true = :erlang.garbage_collect(writer)
+      {:memory, compacted} = Process.info(writer, :memory)
+      send(parent, {sample, held, compacted})
+      "done"
     end
 
     agent = ExAgent.new(model: %TestModel{script: [request]})
     input = String.duplicate(<<1>>, 4_096)
-    run = Task.async(fn -> ExAgent.run(agent, input, continuation: config) end)
-
-    assert_receive {:writer_started, writer}, 5_000
-    assert_receive {:model_waiting, model}, 5_000
-    {:memory, held} = Process.info(writer, :memory)
-    assert :erlang.garbage_collect(writer)
-    {:memory, compacted} = Process.info(writer, :memory)
-    send(model, :release)
-    assert {:ok, %{output: "done"}} = Task.await(run)
+    assert {:ok, %{output: "done"}} = ExAgent.run(agent, input, continuation: config)
+    assert_received {^sample, held, compacted}
     assert held - compacted < 128 * 1024
   end
 
