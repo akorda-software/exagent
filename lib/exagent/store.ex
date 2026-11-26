@@ -36,6 +36,7 @@ defmodule ExAgent.Store do
   Use the matching `ExAgent.Server.Snapshot.validate/2` or
   `ExAgent.Session.Snapshot.validate/2` to check a decoded snapshot against its
   storage key. JSON preserves application strings, including secrets.
+  Use `ExAgent.Store.ContractCase` to check the snapshot contract in ExUnit.
 
    The bundled ETS and Postgres adapters validate the serialized candidate
    with their snapshot reader before replacing the stored revision.

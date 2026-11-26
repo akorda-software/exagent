@@ -643,6 +643,10 @@ Store record loader with `ExAgent.Continuation.get/3` and `diagnostics: true`,
 or use `ExAgent.Server.continuation/2` with that option for a live Server.
 [Custom Store guide](durability-and-approvals.md#implement-a-custom-snapshot-store)
 
+Use `ExAgent.Store.ContractCase` to exercise your existing descriptor from
+ExUnit. The case takes a fresh test Store in setup and uses the public
+snapshot API. [Contract suite setup](durability-and-approvals.md#test-a-custom-store)
+
 ### Runtime reads
 
 Change callers of `Store.list_agent_snapshots/1` to enumerate the snapshots

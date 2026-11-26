@@ -142,6 +142,42 @@ secret detection.
 
 A tool returning `nil` stores JSON `null` in the history.
 
+### Test a custom Store
+
+Add `use ExAgent.Store.ContractCase` after `use ExUnit.Case` and any
+`@moduletag` declarations. Return an empty, unscoped Store descriptor
+as `:store` from the case's setup.
+
+```elixir
+defmodule MyApp.SnapshotContractTest do
+  use ExUnit.Case, async: true
+  use ExAgent.Store.ContractCase
+
+  setup do
+    name = __MODULE__.Snapshots
+    start_supervised!({ExAgent.Store.ETS, name: name})
+    {:ok, store: {ExAgent.Store.ETS, name}}
+  end
+end
+```
+
+For your adapter, start its test backend in setup and return
+`{:ok, store: {MyApp.Store, config}}`. Allocate isolated storage per test and
+release it with ExUnit supervision or `on_exit/1`. The same descriptor must
+be usable by the test process and its concurrent tasks.
+
+The suite checks snapshot contents, inventory, explicit deletion and namespace
+isolation. It exercises stale and divergent revisions, exact retries and
+concurrent collisions when the Store advertises `snapshot_cas: true`. It
+checks Session persistence when the save and load callbacks are exported
+and deletion when its callback is present. Header pagination runs when
+`ExAgent.Store.list_agent_headers/2` supports the descriptor. A descriptor
+without header pagination returns `{:error, :unsupported_store_capability}`.
+
+Test backend-specific TTL and failure recovery with your adapter's own tests.
+Atomic C7 continuations use the bundled ETS or PostgreSQL adapter and their
+separate suites.
+
 ## Handle a failed save
 
 ETS and PostgreSQL advertise `snapshot_cas: true` for agent and session

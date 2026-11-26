@@ -13,6 +13,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Suite de contrato para Stores propios (ola 24, punto 8).**
+  `ExAgent.Store.ContractCase` verifica snapshots, namespaces, borrado,
+  colisiones CAS y cabeceras con cursor según el descriptor.
+  ETS, PostgreSQL 17.4 privado y el Store mínimo sin CAS pasan los casos.
+  El doble con CAS anunciado falla al aceptar una revisión obsoleta y dos
+  candidatos concurrentes. C7 se cualifica en los adaptadores integrados.
+  [Guía](../guides/durability-and-approvals.md#test-a-custom-store)
+
 - **Cancelación de modelo y reintento de Flow (ola 23, adopción 1 y 3).**
   Server cierra turnos con incertidumbre solo de modelo y conserva la
   historia aceptada. Flow reintenta una rama con aceptación expresa y

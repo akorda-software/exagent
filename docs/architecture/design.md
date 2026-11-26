@@ -1481,6 +1481,10 @@ códecs y autorización; el registro solo contiene datos y evidencia.
 
 **Módulos.**
 - `ExAgent.Store`: behaviour y dispatcher. Callbacks de snapshot (`save/load/list/delete_agent_snapshot`, `*_session_snapshot`) y callbacks atómicos opcionales `capabilities/1`, `load_record/2`, `transition/4`, `scan_records/3`, que solo implementan los adaptadores incluidos. Además `normalize/1`, `scoped/2`, `require_continuation/2` y la validación de acuses.
+- `ExAgent.Store.ContractCase`: suite ExUnit para el contrato público de
+  snapshots. Cada test recibe un descriptor vacío y sin ámbito. La suite
+  comprueba aislamiento, borrado, CAS anunciado y las operaciones opcionales
+  de Session y cabeceras. C7 se verifica en las suites de los Stores integrados.
 - `ExAgent.Store.ETS`: un GenServer propietario de una tabla `ordered_set` serializa las mutaciones. Es efímero (`durability: :ephemeral`). Un tid sin propietario solo admite snapshots mediante un CAS limitado.
 - `ExAgent.Store.Postgres`: una tabla (`key text PK, data text, updated_at`) que crea `migrate/2`. Las migraciones Ecto del host pueden ejecutar la DDL fija de `migration_sql(:up | :down, version: 1)`. Transacción con `FOR UPDATE` y el reloj de SQL. `durability: :durable`.
 - `Store.Scope` (interno): namespace confiable. La clave canónica de `RuntimeIdentity` es un prefijo reservado seguido de base64url(JSON `[ns, kind, id]`).
@@ -2699,6 +2703,25 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-26 — Suite de contrato de snapshots para Stores propios (ola 24, punto 8)
+
+- **Problema.** Un adaptador que anunciaba `snapshot_cas: true` sobrescribió
+  la revisión 2 con la 1. Las pruebas de aislamiento y páginas requerían
+  fixtures internas del repositorio.
+- **Decisión.** Distribuir `ExAgent.Store.ContractCase` en `lib/`. La macro
+  registra pruebas ExUnit sobre la API pública con un descriptor por test.
+  CAS respeta el anuncio de `Store.capabilities/1`. Session y cabeceras
+  usan los callbacks disponibles. La limpieza cubre el borrado explícito.
+- **Alternativas.** Copiar casos de ETS y PostgreSQL obliga al consumidor a
+  mantener fixtures de ambos backends. Exigir una interfaz de reloj para la
+  suite añadiría un contrato de caducidad que el Store de snapshots no ofrece.
+- **Impacto y migración.** API aditiva. El autor aporta su descriptor de prueba
+  en el setup de ExUnit. La cualificación de C7 corresponde a los integrados.
+- **Evidencia.** La suite se ejecuta con ETS, PostgreSQL 17.4 privado y un
+  Store mínimo sin CAS. La sonda con CAS anunciado falla en revisión obsoleta
+  y colisión concurrente.
+  [Guía](../guides/durability-and-approvals.md#test-a-custom-store)
 
 ### 2026-11-26 — Correcciones de QA de la ola 22
 

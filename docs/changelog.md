@@ -1053,6 +1053,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Persistence and host operation
 
+- Use `ExAgent.Store.ContractCase` in ExUnit to check a custom Store's snapshot
+  round-trips, namespace isolation and deletion. The suite exercises advertised
+  CAS, optional Session callbacks and supported header cursors.
+  [Store guide](guides/durability-and-approvals.md#test-a-custom-store)
+
 - The owner of an agent, Flow, Composition or durable Job claim renews its
   lease while running. `:lease_ms` is the recovery window. Run deadlines
   and expiry still apply. Lease loss reports `:continuation_lease_expired`

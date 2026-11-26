@@ -606,6 +606,8 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
 
   defp recover(cfg, stopped) do
     wait_until(stopped.record["execution"]["lease_until"])
+    # A renewal sent just before the kill can still land after `stopped` was read.
+    wait_until(info(cfg).record["execution"]["lease_until"])
 
     assert {:ok, %{status: :uncertain, continuation: nil}} =
              Continuation.recover(cfg.store, cfg.id, admin(stopped, "recover"))
