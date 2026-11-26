@@ -260,6 +260,12 @@ for an unconfirmed C7 checkpoint. Start a new manager to reopen admission locall
 Use the drain before the supervisor stops during deployment. It covers
 owners supervised by the local manager, including when the registry is shared.
 
+In a two-node offline PostgreSQL 17.4 probe, draining 1,000 owners with
+100 active model calls took 317 ms. The harness released the models
+25 ms after admission closed. The second node adopted the 1,000 keys in
+890 ms with 16 concurrent activations and confirmed the 100 queued
+cancellation receipts.
+
 ## Read a conversation window
 
 Server and Session queries accept `timeout:` (5000 ms by default). Match
@@ -952,6 +958,11 @@ complete binary prefixes as the stream advances.
 Custom streaming adapters should honor the request deadline and release their
 resources when enumeration halts.
 [Offline stream measurements](observability.md#model-attempt-and-stream-load)
+
+With a stream guard, the first published draft also waits for review.
+In the offline 1,024 B window probe, a 32 B delta arrived every step
+with a 2 ms pause every eight deltas. The median first delta took about
+9 ms longer to reach publication. [Guarded load](observability.md#reviewed-stream-load)
 
 ### Track a delegation in the stream
 

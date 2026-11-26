@@ -288,7 +288,15 @@ in one lease row per heartbeat. The journal, fragments and receipts
 retained their bytes. With a pool of 32, the first burst took about 91 ms
 at p95 and wrote 366–503 kB of WAL. The warm burst took 41–52 ms at p95
 and wrote 120–178 kB.
-[Renewal latency and WAL](observability.md#continuation-lease-renewals)
+[Integrated load repeat](observability.md#continuation-lease-renewals)
+
+In the wave 26 offline budget comparison, 32 pooled connections handled
+both checkpoints and reservations. At 64 simultaneous `Server.resume/3`
+calls, p95 was 565–585 ms without budget and 583–610 ms with budget.
+At 256 it was 2.47–2.57 s without budget and 2.46 s with budget, with
+`queue_target: 1_000` in both arms. At 50 ms one burst at 256 dropped 66
+checkpoint checkouts without budget. A pilot also dropped checkouts
+with budget. [Per-attempt measurements](models-and-limits.md#reserve-a-shared-spend-budget)
 
 If a limit, deadline or provider quota refuses the first request of a claimed
 agent, inspect `RunError.reason` and `error.partial.continuation`. The record
@@ -812,6 +820,12 @@ The host resumes ready records using their new continuation references.
 `Recovery.sweep/2` reports fresh writes and receipt replays separately.
 The `[:exagent, :continuation, :recovery]` event carries an operation and
 status without application content.
+
+The wave 26 offline recovery probe used three replicas, 10,000 claims
+and 100 expired leases on PostgreSQL 17.4. Across 600 pages of 50, each
+page averaged 55.1 SQL statements. The p50 and p95 page times were 30.3
+and 49.7 ms, and the sweep took 8.27 s. It applied 100 recoveries and
+replayed 108 receipts. Each expired claim had one confirmed recovery receipt.
 
 ### Reconcile an effect
 

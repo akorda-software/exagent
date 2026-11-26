@@ -146,6 +146,49 @@ before and 49–55 ns afterward. The stalled receiver held 60,000 messages
 in both builds. Its process used 46.4 MB before and 42.8 MB after. The
 corresponding VM increases were 53.5 and 49.9 MB.
 
+The integrated wave 26 repeat retained 30,000 pairs with p95 of
+6.32–6.71 ms across the four handler variants. The stopped sink held
+60,000 messages and used 42.8 MB. The comparable wave 25 load report
+recorded 6.18–6.22 ms and 44.0 MB.
+
+The wave 26 demand stream repeat took 49.7–51.3 ms for 4,096 phased
+deltas and 66.3–67.5 ms for 5,000 across two requests. The latter sampled
+a 4.12 MB peak VM increase. A stalled demand reader had zero messages
+waiting, and the per-request limit admitted 4,096 deltas.
+
+### Reviewed stream load
+
+Three alternating passes per build exercised 1,000 TestModel Server
+chats per arm with 32 active turns. Each model emitted 64 deltas of
+32 B and simulated a 2 ms wait every eight. The wave 27 comparison
+used the same Elixir 1.20.0, OTP 29 and four schedulers on both builds.
+Publication times end at the Server's synchronous fanout call.
+
+| Workload | Turn p95, before → after | Delta emission to publication p95, before → after |
+| --- | ---: | ---: |
+| No guard | 33.3–34.1 → 33.4–33.9 ms | 228–238 → 222–237 µs |
+| Input classifier | 36.4–38.2 → 36.7–37.3 ms | 237–264 → 226–243 µs |
+| Stream guard, 1,024 B | 34.4–35.8 → 31.2–37.2 ms | 9.70–9.88 → 9.54–9.73 ms |
+| Stream guard, 32 B | 40.1–40.8 → 36.3–37.7 ms | 314–337 → 278–289 µs |
+
+The median first published delta with the 1,024 B guard took about
+9 ms longer than the unguarded median in each pass. The guard performs
+one digest update per nonempty phase in an accepted window. That
+fixture checked two windows per turn, plus a comparison against the
+terminal. The 32 B arm checked 64 windows.
+
+Across 16 direct turns, the 1,024 B arm went from 1,040 to 48 SHA-256
+updates. The guard's traced BEAM heap allocations fell from 333,554 to
+269,842 words. The 32 B arm still made 1,040 updates. Its allocations
+fell from 388,601 to 331,827 words.
+
+Wave 26 reported a +594–607 MB VM increase when guarded chats closed,
+versus +299–350 MB for its plain arm. On the wave 27 base, the 1,024 B
+guard sample measured +317–320 MB before forced GC and +151–156 MB after.
+The updated build measured +312–320 MB and +144–151 MB, respectively.
+The before-GC ranges overlap. These are VM snapshots at trial completion
+and include the harness and resident Server owners.
+
 ### Online evaluation under load
 
 The offline wave 18 probe used TestModel on the same host with four BEAM
@@ -337,6 +380,12 @@ inline and from 500 to 65 in segmented storage. With a 20 s lease, the
 first renewals arrived about 7.5–10 s after entering the claim. Subsequent
 renewals use the midpoint of each newly granted window.
 
+Two integrated wave 26 passes measured first-burst p95 of 78–81 ms
+inline and 85–113 ms segmented. Warm p95 was 41–46 ms inline and
+37–38 ms segmented. Warm WAL was 123–125 and 181–207 kB per burst,
+respectively. Each heartbeat still wrote a 196 B lease row, and a
+rejected renewal confirmed on retry in 253–255 ms.
+
 ### Continuation transition load
 
 The wave 26 offline probe used local Test models and four BEAM schedulers.
@@ -353,6 +402,30 @@ across the batch. In a separate instrumented batch of 256 turns, the p95
 of the finish transaction went from 28.9 to 21.9 ms. These timings describe
 the measured fixture. Each model and tool effect has its own intent and
 outcome commits.
+
+The integrated wave 26 run measured resume p95 of 318 ms and active
+cancellation p95 of 15.1 ms with the same 1,000-conversation fixture.
+The wave 27 pair used that fixture and a held-worker census.
+
+| C7 Server at the model barrier | Before | After |
+| --- | ---: | ---: |
+| VM growth before / after a census-wide GC | 167.6 / 58.5 MB | 130.8 / 58.2 MB |
+| Median run worker, before / after the census GC | 55.5 / 22.0 kB | 22.0 / 22.0 kB |
+| Median scope, before / after the census GC | 18.6 / 5.8 kB | 13.7 / 5.8 kB |
+
+The staged census of 96 held workers grew from 4,435 to 17,730
+median allocated BEAM words when the writer replied to the open-claim
+call. The worker only needed the confirmed attempt ID. The updated
+writer projects that ID before replying. The 1,000-conversation probe
+first collects the Server owners and model workers, then samples and
+collects all conversation processes. Its C7 VM totals include the
+writers and scope processes. The earlier
+[Server census](#model-attempt-and-stream-load) exercised ordinary chats.
+
+In the wave 27 pair, resume p95 was 343 ms before and 337 ms after.
+Active cancellation p95 was 17.7 ms before and 15.2 ms after. Resume
+used two journal reads and seven updates per turn, with about 45.7 MB
+of WAL across the batch.
 
 ## LiveDashboard and Telemetry.Metrics reporters
 

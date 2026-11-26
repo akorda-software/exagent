@@ -46,6 +46,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- C7 run workers receive the confirmed attempt ID from their writer when
+  opening a claim. Scope checks reuse the empty usage aggregate. Stream
+  guardrails hash accepted windows by phase and reuse intact deltas.
+  [Offline measurements](guides/observability.md#continuation-transition-load)
+
 - C7 admission uses one internal capability matrix. The
   [frame support table](guides/support.md#persistent-execution-by-frame)
   describes the existing contract. Transition properties exercise ETS and

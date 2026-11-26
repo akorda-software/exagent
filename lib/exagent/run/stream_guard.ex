@@ -24,11 +24,18 @@ defmodule ExAgent.Run.StreamGuard do
       [] ->
         nil
 
-      rules ->
+      [first | rest] = rules ->
+        %{max_bytes: bytes, max_ms: ms} = first.window
+
+        {bytes, ms} =
+          Enum.reduce(rest, {bytes, ms}, fn %{window: window}, {bytes, ms} ->
+            {min(bytes, window.max_bytes), min(ms, window.max_ms)}
+          end)
+
         %{
           checks: %{guardrails: rules, execution_scope: state.execution_scope},
-          bytes: rules |> Enum.map(& &1.window.max_bytes) |> Enum.min(),
-          ms: rules |> Enum.map(& &1.window.max_ms) |> Enum.min(),
+          bytes: bytes,
+          ms: ms,
           payload_limit: state.max_payload_bytes
         }
     end
@@ -147,7 +154,7 @@ defmodule ExAgent.Run.StreamGuard do
       done?: false,
       chunk: nil,
       window: empty(),
-      digest: Map.new(@channels, &{&1, :crypto.hash_init(:sha256)})
+      digest: {nil, nil}
     }
   end
 
@@ -192,22 +199,17 @@ defmodule ExAgent.Run.StreamGuard do
   end
 
   defp pull(%{ref: ref, monitor: monitor} = state, timeout) do
-    state =
-      if state.waiting? do
-        state
-      else
-        send(state.pid, {ref, :pull})
-        %{state | waiting?: true}
-      end
+    unless state.waiting?, do: send(state.pid, {ref, :pull})
 
     receive do
       {^ref, :event, event} ->
-        event(event, %{state | waiting?: false})
+        state = if state.waiting?, do: %{state | waiting?: false}, else: state
+        event(event, state)
 
       {:DOWN, ^monitor, :process, _, _} ->
         event({:error, :incomplete_stream}, %{state | monitor: nil})
     after
-      timeout -> flush(state)
+      timeout -> flush(%{state | waiting?: true})
     end
   end
 
@@ -223,8 +225,6 @@ defmodule ExAgent.Run.StreamGuard do
         {[], state}
 
       true ->
-        text = Retention.detach_binary(text)
-        state = %{state | digest: Map.update!(state.digest, type, &:crypto.hash_update(&1, text))}
         buffer(state, type, text)
     end
   end
@@ -232,9 +232,9 @@ defmodule ExAgent.Run.StreamGuard do
   defp event({:response, %Response{} = response, _model} = terminal, state) do
     deliver_terminal(
       state,
-      fn ->
+      fn accepted ->
         with :ok <- Retention.check(response, state.guard.payload_limit, :response),
-             :ok <- check_terminal(state, response) do
+             :ok <- check_terminal(state.guard, digest_window(state.digest, accepted), response) do
           terminal
         else
           {:error, reason} -> rejected(reason, response, true)
@@ -251,44 +251,37 @@ defmodule ExAgent.Run.StreamGuard do
     complete? =
       match?({:incomplete_response, _}, error.reason) or error.reason == :context_overflow
 
-    deliver_terminal(state, fn -> check_error(state.guard, error) end, response, complete?)
+    deliver_terminal(state, fn _ -> check_error(state.guard, error) end, response, complete?)
   end
 
   defp event(other, state), do: {[other], state}
 
   defp deliver_terminal(state, terminal, response, complete? \\ true) do
-    case check(state.guard, state.window) do
-      :ok ->
-        %{window: window} = state
-        terminate(state, terminal.(), Enum.reverse(window.events))
+    case review(state.guard, state.window) do
+      {:ok, value} ->
+        terminate(state, terminal.(value), Enum.reverse(state.window.events))
 
       {:error, reason} ->
         terminate(state, rejected(reason, response, complete?))
     end
   end
 
-  defp check_terminal(state, response) do
+  defp check_terminal(guard, digest, response) do
     # Adapters can coalesce deltas or replace the terminal entirely. Compare
     # each phase without retaining a second copy of the earlier windows.
-    initial = Map.new(@channels, &{&1, :crypto.hash_init(:sha256)})
-
-    with {:ok, digests} <- digest_parts(response.parts, initial) do
-      if Enum.all?(
-           @channels,
-           &(:crypto.hash_final(digests[&1]) == :crypto.hash_final(state.digest[&1]))
-         ),
-         do: :ok,
-         else: response(state.guard, response)
+    with {:ok, terminal_digest} <- digest_parts(response.parts) do
+      if same_digest?(digest, terminal_digest), do: :ok, else: response(guard, response)
     end
   end
 
-  defp digest_parts(parts, initial) do
-    Enum.reduce_while(parts, {:ok, initial}, fn
-      %Part.Text{content: content, phase: phase}, {:ok, digests} when is_binary(content) ->
-        next =
-          Map.update!(digests, Part.Text.delta_type(phase), &:crypto.hash_update(&1, content))
+  defp digest_parts(parts) do
+    Enum.reduce_while(parts, {:ok, {nil, nil}}, fn
+      %Part.Text{phase: :commentary, content: content}, {:ok, {text, commentary}}
+      when is_binary(content) ->
+        {:cont, {:ok, {text, hash_update(commentary, content)}}}
 
-        {:cont, {:ok, next}}
+      %Part.Text{content: content}, {:ok, {text, commentary}} when is_binary(content) ->
+        {:cont, {:ok, {hash_update(text, content), commentary}}}
 
       %Part.Text{}, _ ->
         {:halt, {:error, :invalid_stream_event}}
@@ -298,12 +291,29 @@ defmodule ExAgent.Run.StreamGuard do
     end)
   end
 
+  # The checker already materializes a binary per phase. Hash those accepted
+  # bytes once per window, keeping the phase streams and boundaries independent.
+  defp digest_window({text, commentary}, value),
+    do: {hash_update(text, value.text), hash_update(commentary, value.commentary)}
+
+  defp hash_update(digest, ""), do: digest
+  defp hash_update(nil, bytes), do: :crypto.hash_update(:crypto.hash_init(:sha256), bytes)
+  defp hash_update(digest, bytes), do: :crypto.hash_update(digest, bytes)
+
+  defp same_digest?({text_a, commentary_a}, {text_b, commentary_b}),
+    do:
+      hash_final(text_a) == hash_final(text_b) and
+        hash_final(commentary_a) == hash_final(commentary_b)
+
+  defp hash_final(nil), do: nil
+  defp hash_final(digest), do: :crypto.hash_final(digest)
+
   defp buffer(state, type, text) do
     if remaining(state.window.deadline) == 0 do
-      flush(%{state | chunk: {type, text}})
+      flush(%{state | chunk: pending_chunk(type, text)})
     else
       {window, rest} = add(state.guard, state.window, type, text)
-      state = %{state | window: window, chunk: if(rest != "", do: {type, rest})}
+      state = %{state | window: window, chunk: pending_chunk(type, rest)}
 
       if rest != "" or window.bytes == state.guard.bytes,
         do: flush(state),
@@ -311,10 +321,25 @@ defmodule ExAgent.Run.StreamGuard do
     end
   end
 
+  defp pending_chunk(_type, ""), do: nil
+
+  defp pending_chunk(type, text) do
+    # The remainder may share a single admitted delta across pulls. It must
+    # release a larger adapter buffer before downstream demand can suspend us.
+    text =
+      if :binary.referenced_byte_size(text) > @chunk_limit, do: :binary.copy(text), else: text
+
+    {type, text}
+  end
+
   defp flush(state) do
-    case check(state.guard, state.window) do
-      :ok -> {Enum.reverse(state.window.events), %{state | window: empty()}}
-      {:error, reason} -> terminate(state, rejected(reason))
+    case review(state.guard, state.window) do
+      {:ok, value} ->
+        {Enum.reverse(state.window.events),
+         %{state | window: empty(), digest: digest_window(state.digest, value)}}
+
+      {:error, reason} ->
+        terminate(state, rejected(reason))
     end
   end
 
@@ -352,6 +377,9 @@ defmodule ExAgent.Run.StreamGuard do
 
   defp add(_guard, window, _type, ""), do: {window, ""}
 
+  defp add(guard, window, type, text) when byte_size(text) <= guard.bytes - window.bytes,
+    do: {append(guard, window, type, text), ""}
+
   defp add(guard, window, type, text) do
     size = utf8_prefix(text, guard.bytes - window.bytes)
 
@@ -359,17 +387,18 @@ defmodule ExAgent.Run.StreamGuard do
       {window, text}
     else
       {part, rest} = :erlang.split_binary(text, size)
-      part = Retention.detach_binary(part)
-
-      {%{
-         bytes: window.bytes + size,
-         deadline: window.deadline || now() + guard.ms,
-         events: [{type, part} | window.events]
-       }, rest}
+      {append(guard, window, type, part), rest}
     end
   end
 
-  defp utf8_prefix(text, limit) when byte_size(text) <= limit, do: byte_size(text)
+  defp append(guard, window, type, text) do
+    %{
+      bytes: window.bytes + byte_size(text),
+      deadline: window.deadline || now() + guard.ms,
+      events: [{type, Retention.detach_binary(text)} | window.events]
+    }
+  end
+
   defp utf8_prefix(_text, 0), do: 0
 
   defp utf8_prefix(text, limit) do
@@ -399,18 +428,19 @@ defmodule ExAgent.Run.StreamGuard do
     end
   end
 
-  defp check(_guard, %{bytes: 0}), do: :ok
+  defp check(guard, window) do
+    with {:ok, _} <- review(guard, window), do: :ok
+  end
 
-  defp check(guard, %{events: events}) do
-    {text, commentary} =
-      Enum.reduce(events, {[], []}, fn
-        {:text_delta, chunk}, {text, commentary} -> {[chunk | text], commentary}
-        {:commentary_delta, chunk}, {text, commentary} -> {text, [chunk | commentary]}
-      end)
+  defp review(_guard, %{bytes: 0}), do: {:ok, %{text: "", commentary: ""}}
 
-    value = %{text: IO.iodata_to_binary(text), commentary: IO.iodata_to_binary(commentary)}
+  defp review(guard, %{events: events}) do
+    value = window_value(events, [], [])
 
     case Capabilities.check_guardrails(guard.checks, :stream, value, false) do
+      :ok ->
+        {:ok, value}
+
       {:error, {:guardrail_tripped, _, :stream, _} = reason} ->
         {:error, %Rejection{reason: reason, hash: GuardrailEvidence.output_hash(value)}}
 
@@ -422,4 +452,17 @@ defmodule ExAgent.Run.StreamGuard do
         decision
     end
   end
+
+  defp window_value([{:text_delta, chunk} | events], text, commentary),
+    do: window_value(events, [chunk | text], commentary)
+
+  defp window_value([{:commentary_delta, chunk} | events], text, commentary),
+    do: window_value(events, text, [chunk | commentary])
+
+  defp window_value([], text, commentary),
+    do: %{text: join(text), commentary: join(commentary)}
+
+  defp join([]), do: ""
+  defp join([chunk]), do: chunk
+  defp join(chunks), do: IO.iodata_to_binary(chunks)
 end

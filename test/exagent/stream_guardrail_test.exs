@@ -168,6 +168,69 @@ defmodule ExAgent.StreamGuardrailTest do
     end
   end
 
+  test "terminal equivalence covers each phase across accepted windows" do
+    parent = self()
+
+    rule =
+      Guardrail.stream(
+        "phases",
+        fn value ->
+          send(parent, {:window, value})
+          if value.commentary == "okSECRET", do: {:tripwire, nil}, else: :ok
+        end,
+        max_bytes: 8,
+        max_ms: 1_000
+      )
+
+    deltas = [
+      commentary_delta: "ok",
+      text_delta: "SECRET",
+      commentary_delta: "tail",
+      text_delta: "end"
+    ]
+
+    matching =
+      Message.new_response(
+        [
+          %Part.Text{phase: :commentary, content: "oktail"},
+          %Part.Text{content: "SEC"},
+          %Part.Text{content: "RETend"}
+        ],
+        finish_reason: :stop
+      )
+
+    changed =
+      Message.new_response(
+        [%Part.Text{phase: :commentary, content: "okSECRET"}, %Part.Text{content: "SECRETend"}],
+        finish_reason: :stop
+      )
+
+    for {terminal, expected} <- [{matching, :result}, {changed, :error}] do
+      events =
+        fn _, _ -> Test.stream(deltas, {:finish, terminal}) end
+        |> agent([rule])
+        |> ExAgent.run_stream("say it")
+        |> Enum.to_list()
+
+      assert_receive {:window, %{text: "SECRET", commentary: "ok"}}
+      assert_receive {:window, %{text: "end", commentary: "tail"}}
+
+      case expected do
+        :result ->
+          assert {:result, %{output: "SECRETend"}} = List.last(events)
+
+        :error ->
+          assert_receive {:window, %{text: "", commentary: "okSECRET"}}
+
+          assert {:error, %RunError{reason: {:guardrail_tripped, "phases", :stream, nil}}} =
+                   List.last(events)
+      end
+
+      refute_received {:window, _}
+      refute inspect(events) =~ "okSECRET"
+    end
+  end
+
   @tag :tmp_dir
   test "a recorded terminal is reviewed in both modes and on replay", %{tmp_dir: dir} do
     path = Path.join(dir, "stream.json")

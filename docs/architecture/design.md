@@ -693,10 +693,15 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   y cancela la petición si hay un veto. Los cassettes reciben texto ya
   revisado. La captura de contenido de intentos de modelo queda suprimida
   bajo este guard y se mantienen las métricas y el estado del intento.
+
   C7 revisa las ventanas buffered de una respuesta conciliada al reanudar.
   El Server y el progreso ocultan la respuesta pendiente. El guard de
   salida conserva el control del valor final. Un veto confirma el cierre
   con la decisión del guard, el desenlace del proveedor y su uso.
+
+  El guard acumula una huella por fase después de aprobar cada ventana.
+  Comprobar la huella del terminal permite aceptar las mismas fases con
+  otros cortes. Un terminal que difiere vuelve a pasar por el guard.
 
 - `Classifier` devuelve una etiqueta de un conjunto cerrado, confianza
   opcional y uso cualificado. Usa una pregunta de elección de ReqLLM stock
@@ -1880,6 +1885,8 @@ códecs y autorización; el registro solo contiene datos y evidencia.
 - `Continuation.Record` (interno, `@moduledoc false`): envelope, validación, límites, JSON canónico v1 y digest.
 - `Continuation.Transition` (interno): reductor cerrado con recibos e idempotencia por `operation_id`.
 - `Continuation.Writer` (interno): writer efímero por run, enlazado a la raíz. Serializa las transiciones y exige el recibo nuevo del intent antes del efecto.
+  Al abrir un claim Frame3, conserva el diario y devuelve al run el ID
+  confirmado del intento. El run consulta el plazo vigente antes de seguir.
 - `Continuation.OutcomeReservation` (interno): proyecta el intent y su
   resultado con el reductor y comprueba el espacio para los efectos
   pendientes. El Writer recoge el heap temporal de la proyección y la
@@ -3433,6 +3440,26 @@ Reabrir uno exige una entrada en el registro de decisiones.
   en creación y sondeo. ETS y PostgreSQL privados comprueban la recuperación
   por ID tras reconstruir el cliente. La cualificación con un peer externo
   queda pendiente.
+
+### 2026-11-26 — Asignaciones de C7 y guardrails de stream (LOAD-w26, 3 y 4)
+
+- **Problema.** Abrir un claim pasaba el diario al worker para proyectar el
+  ID del intento. El guard de stream procesaba un hash por delta y dividía
+  el binario completo aunque cupiera en la ventana.
+- **Decisión.** Proyectar el ID en el writer, reutilizar el uso vacío en el
+  ámbito y evitar atributos de spans desactivados al preparar el turno.
+  Usar los binarios que aprobó el guard para actualizar el hash por fase.
+  Conservar los fragmentos y apartar de un buffer mayor cualquier resto
+  que pueda quedar retenido al suspender la lectura.
+- **Alternativas.** La recolección forzada añade trabajo a cada apertura.
+  Cambiar el tamaño de la ventana alteraría el texto que valida el host.
+- **Impacto.** Los recibos y los checks de plazo y lease conservan el orden
+  de admisión. La huella diferencia fases, nunca certifica contenido vetado
+  y cualquier terminal distinto vuelve a pasar por el guard.
+- **Evidencia.** En 1.000 conversaciones C7, el worker mediano en la barrera
+  bajó de 55,5 a 22,0 kB y el scope de 18,6 a 13,7 kB antes del GC del
+  censo. Una regresión comprueba un cambio en la fase de narración que
+  conserva la respuesta válida. [Carga](../guides/observability.md#reviewed-stream-load)
 
 ### 2026-11-26 — Cualificación G3 de multimedia (ola 26)
 

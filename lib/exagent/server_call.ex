@@ -2,15 +2,20 @@ defmodule ExAgent.ServerCall do
   @moduledoc false
 
   alias ExAgent.{CallTimeout, RuntimeTask}
-  import CallTimeout, only: [remaining: 1]
 
   def read(server, request, timeout), do: call(server, request, timeout, :unavailable)
 
   def owner(server), do: resolve(server, :infinity, :result_unconfirmed)
 
   def call(server, request, timeout, unconfirmed) do
+    call(server, request, timeout, unconfirmed, CallTimeout.deadline(timeout))
+  end
+
+  # A remaining-time function can advance the shared budget at a lookup barrier.
+  def call(server, request, timeout, unconfirmed, deadline) do
     with_owner(
       timeout,
+      deadline,
       &resolve(server, &1, unconfirmed),
       &call_owner(&1, request, &2),
       unconfirmed
@@ -20,15 +25,14 @@ defmodule ExAgent.ServerCall do
   def stop(lookup, reason, timeout) do
     with_owner(
       timeout,
+      CallTimeout.deadline(timeout),
       fn deadline -> bounded_lookup(fn -> lookup.(remaining(deadline)) end, deadline) end,
       &stop_owner(&1, reason, &2),
       :result_unconfirmed
     )
   end
 
-  defp with_owner(timeout, lookup, dispatch, unconfirmed) do
-    deadline = CallTimeout.deadline(timeout)
-
+  defp with_owner(timeout, deadline, lookup, dispatch, unconfirmed) do
     # Resolve on the owning node before dispatch. A name can be reassigned
     # between the lookup and the call, so only ever send to the pinned PID.
     with pid when is_pid(pid) and pid != self() <- lookup.(deadline),
@@ -176,4 +180,7 @@ defmodule ExAgent.ServerCall do
   catch
     :error, {:erpc, _} -> nil
   end
+
+  defp remaining(clock) when is_function(clock, 0), do: clock.()
+  defp remaining(deadline), do: CallTimeout.remaining(deadline)
 end

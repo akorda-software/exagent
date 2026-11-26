@@ -305,29 +305,28 @@ defmodule ExAgent.Run.Restore do
              :ok <- check_restored_final_step(state),
              {:ok, prepared} <- Loop.prepare_agent_tools(state.agent.tools, outputs),
              tools = Enum.map(state.agent.tools, &Map.fetch!(prepared, &1.name)),
-             {:ok, pid, data} <-
+             {:ok, pid, claim} <-
                Writer.open(
                  state,
                  config,
                  opts[:continuation_record],
                  opts[:continuation_reference]
                ) do
-          {scope, error} =
-            case data do
+          {scope, error, attempt} =
+            case claim do
               {:error, reason} ->
-                {state.execution_scope, reason}
+                {state.execution_scope, reason, nil}
 
-              _ ->
+              attempt_id ->
                 case Writer.attempt_deadline(pid) do
                   {:ok, deadline} ->
-                    {ExecutionScope.limit_deadline(state.execution_scope, deadline), nil}
+                    {ExecutionScope.limit_deadline(state.execution_scope, deadline), nil,
+                     attempt_id}
 
                   {:error, reason} ->
-                    {state.execution_scope, reason}
+                    {state.execution_scope, reason, attempt_id}
                 end
             end
-
-          attempt = if is_map(data), do: data["execution"]["attempt_id"]
 
           {:ok,
            %{

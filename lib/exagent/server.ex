@@ -127,6 +127,7 @@ defmodule ExAgent.Server do
   @submit_options @chat_options ++ [:idempotency_key]
   @resume_options @request_base ++ ~w(timeout)a
   @payload_limits [:max_input_bytes, :max_pending_bytes, :max_history_bytes]
+  @empty_usage Usage.sum([])
 
   defmodule State do
     @moduledoc false
@@ -2028,25 +2029,32 @@ defmodule ExAgent.Server do
     owner_token = make_ref()
     # A claim can commit before the Server receives its revision from the writer.
     attempt_id = if state.continuation_config, do: ExAgent.Run.new_id("attempt")
-    agent = %{state.agent | model: state.model}
+
+    agent =
+      if state.agent.model === state.model,
+        do: state.agent,
+        else: %{state.agent | model: state.model}
+
     config = Observability.configuration(state.observability, opts)
 
     operation =
-      Observability.start(
-        config,
-        :run,
-        Map.merge(
-          Observability.ids(%{
-            run_id: run_id,
-            root_run_id: run_id,
-            agent_id: state.agent_id,
-            request_id: id
-          }),
-          Observability.agent_attributes(agent.name)
-        ),
-        opts[:trace_context],
-        pause_trace
-      )
+      if config do
+        Observability.start(
+          config,
+          :run,
+          Map.merge(
+            Observability.ids(%{
+              run_id: run_id,
+              root_run_id: run_id,
+              agent_id: state.agent_id,
+              request_id: id
+            }),
+            Observability.agent_attributes(agent.name)
+          ),
+          opts[:trace_context],
+          pause_trace
+        )
+      end
 
     run_opts =
       build_run_opts(state, run_id, opts)
@@ -2086,7 +2094,7 @@ defmodule ExAgent.Server do
       output: nil,
       messages: run_opts[:message_history],
       new_messages: [],
-      usage: Usage.sum([]),
+      usage: @empty_usage,
       model: state.model,
       run_step: 0,
       run_id: run_id,

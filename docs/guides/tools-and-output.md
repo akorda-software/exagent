@@ -271,6 +271,12 @@ and a heap threshold. Each nested task still uses its own execution controls,
 within the program and run deadlines. The supported steps are ordinary
 JSON function tools. Persisted continuations reject code mode at admission.
 
+The wave 26 offline probe timed 20 sequential tool steps. The program
+took 50.2 ms at p95 and an ordinary batch with known arguments took 48.5 ms.
+Both used two model requests. Running the steps across ordinary tool rounds
+took 106.5 ms at p95 and 21 model requests. Each simulated model request
+waited 2 ms and each tool step waited 1 ms.
+
 ## Run code in an isolated sandbox
 
 `ExAgent.Sandbox` generates ordinary tools over an adapter selected by your
@@ -864,6 +870,14 @@ Keep callbacks prompt and side-effect free. Time covers accumulation before
 review. Check execution, scheduling and consumer demand affect delivery
 time. Windows are disjoint, so a match rule sees only text within its
 window. Use `Guardrail.output/2` for policy on the whole delivered value.
+
+In the offline 1,000-chat probe with 32 concurrent turns, the default
+1,024 B window delivered deltas 9.7–9.9 ms after model emission at p95
+in the original wave 27 sample. A 32 B window delivered deltas in
+0.31–0.34 ms at p95 in the same sample. After reducing guard allocations,
+the ranges were 9.5–9.7 ms and 0.28–0.29 ms. The provider cadence and
+window size determine how long the draft accumulates.
+[Full timing and memory sample](observability.md#reviewed-stream-load)
 
 A tripwire stops the model stream and discards the current window.
 Previously released text remains provisional. Error and progress responses

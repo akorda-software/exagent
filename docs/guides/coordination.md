@@ -787,6 +787,11 @@ The writer commits each intent and outcome in order. At 32 concurrent
 branches, an offline ETS probe took 9.7 s to fill the model slots and 50 s
 to finish all 32 items. [Load measurements](observability.md#continuation-transition-load)
 
+The integrated wave 26 repeat split 1,000 items into batches of 32.
+Two observed batches per setting filled eight slots in 0.28–0.35 s
+or 32 slots in 9.42–9.44 s. Wave 25 measured 0.57–0.77 s and
+34.24–34.46 s, respectively, on the same workload.
+
 API: `ExAgent.Coordination`,
 `ExAgent.Session`,
 `ExAgent.Coordination.Composition`,

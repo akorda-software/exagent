@@ -124,7 +124,7 @@ defmodule ExAgent.ServerAdmissionTest do
     send(worker, :release)
     assert {:ok, %ExAgent.Result{status: :succeeded, output: "done"}} = Task.await(chat)
 
-    assert {:error, :result_unconfirmed} = Server.chat(server, "once", timeout: 10)
+    assert {:error, :result_unconfirmed} = Server.chat(server, "once", timeout: 0)
     assert_receive {:effect, worker}, 2_000
     assert {:error, :busy} = Server.chat(server, "must wait for idle")
     send(worker, :release)
@@ -165,9 +165,9 @@ defmodule ExAgent.ServerAdmissionTest do
 
       try do
         assert {:error, {:delivery_unconfirmed, "mine"}} =
-                 Server.send_message(server, "once", [timeout: 1] ++ opts)
+                 Server.send_message(server, "once", [timeout: 0] ++ opts)
 
-        assert {:error, :unavailable} = Server.receipt(server, key, timeout: 1)
+        assert {:error, :unavailable} = Server.receipt(server, key, timeout: 0)
       after
         :ok = :sys.resume(server)
       end

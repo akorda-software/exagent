@@ -253,7 +253,7 @@ defmodule ExAgent.Continuation.Writer do
       case register_owner(pid, config) do
         :ok ->
           case GenServer.call(pid, {:open, state, frame, record, reference}, :infinity) do
-            {:ok, data} -> {:ok, pid, data}
+            {:ok, attempt_id} -> {:ok, pid, attempt_id}
             {:error, reason} -> {:ok, pid, {:error, reason}}
           end
 
@@ -903,7 +903,7 @@ defmodule ExAgent.Continuation.Writer do
 
     {reply, s} = if match?({:ok, _}, reply), do: claim(s), else: {reply, s}
     {reply, s} = admission_conflict(reply, s)
-    {:reply, reply, s}
+    {:reply, open_attempt(reply), s}
   end
 
   def handle_call({:open, run, _frame, record, reference}, _, s) do
@@ -921,7 +921,7 @@ defmodule ExAgent.Continuation.Writer do
 
     {reply, s} = admission_conflict(reply, s)
 
-    {:reply, reply, s}
+    {:reply, open_attempt(reply), s}
   end
 
   def handle_call(:reference, _, s), do: {:reply, ref(s.record, s.config), s}
@@ -3912,6 +3912,10 @@ defmodule ExAgent.Continuation.Writer do
        when reason in [:conflict, :record_mismatch, :not_found], do: {{:error, :superseded}, s}
 
   defp admission_conflict(reply, s), do: {reply, s}
+
+  # The run needs the attempt identity. The writer owns the confirmed journal.
+  defp open_attempt({:ok, %{"execution" => %{"attempt_id" => id}}}), do: {:ok, id}
+  defp open_attempt({:error, _} = error), do: error
 
   defp ref(nil, _), do: nil
   defp ref(record, config), do: Record.runtime_reference(record, config.id)

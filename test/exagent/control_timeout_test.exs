@@ -1,7 +1,7 @@
 defmodule ExAgent.ControlTimeoutTest do
   use ExUnit.Case, async: true
 
-  alias ExAgent.{Jobs, Server}
+  alias ExAgent.{Jobs, Server, ServerCall}
   alias ExAgent.MCP.Server, as: MCPServer
 
   defmodule SlowVia do
@@ -14,57 +14,52 @@ defmodule ExAgent.ControlTimeoutTest do
     end
   end
 
-  test "expiry during owner lookup proves no control was dispatched" do
+  test "a zero budget skips a custom registry lookup for every control" do
+    address = {:via, SlowVia, {self(), self()}}
+
     for {module, operation, args, request} <- controls() do
-      observer = self()
+      assert {:error, :unavailable} = apply(module, operation, [address | args] ++ [[timeout: 0]])
+      refute_received {:"$gen_call", _, ^request}
+    end
 
-      owner =
-        spawn(fn ->
-          receive do
-            {:"$gen_call", _, ^request} -> send(observer, :dispatched)
-          end
-        end)
+    refute_received {:lookup_started, _}
+  end
 
-      try do
-        address = {:via, SlowVia, {observer, owner}}
+  test "expiry during a blocked lookup kills it without dispatching" do
+    address = {:via, SlowVia, {self(), self()}}
+    budget = make_ref()
+    request = {:detach, self()}
 
-        caller =
-          Task.async(fn -> apply(module, operation, [address | args] ++ [[timeout: 100]]) end)
-
-        assert_receive {:lookup_started, lookup}, 1_000
-        monitor = Process.monitor(lookup)
-        assert {:error, :unavailable} = Task.await(caller, 1_000)
-        assert_receive {:DOWN, ^monitor, :process, ^lookup, _}
-        refute_received :dispatched
-      after
-        Process.exit(owner, :kill)
+    remaining = fn ->
+      # Start the lookup with time left, then expire it only once it is waiting.
+      if Process.get(budget) do
+        receive do: ({^budget, :expire} -> 0)
+      else
+        Process.put(budget, true)
+        60_000
       end
     end
+
+    caller =
+      Task.async(fn ->
+        ServerCall.call(address, request, 60_000, :result_unconfirmed, remaining)
+      end)
+
+    assert_receive {:lookup_started, lookup}, 5_000
+    monitor = Process.monitor(lookup)
+    send(caller.pid, {budget, :expire})
+    assert {:error, :unavailable} = Task.await(caller)
+    assert_receive {:DOWN, ^monitor, :process, ^lookup, :killed}, 5_000
+    refute_received {:"$gen_call", _, ^request}
   end
 
   test "expiry after dispatch leaves all five control results unconfirmed" do
+    owner = self()
+
     for {module, operation, args, request} <- controls() do
-      observer = self()
-
-      owner =
-        spawn(fn ->
-          receive do
-            {:"$gen_call", _, ^request} -> send(observer, {:dispatched, self()})
-          end
-
-          receive do
-            :release -> :ok
-          end
-        end)
-
-      try do
-        assert {:error, :result_unconfirmed} =
-                 apply(module, operation, [owner | args] ++ [[timeout: 30]])
-
-        assert_receive {:dispatched, ^owner}
-      after
-        send(owner, :release)
-      end
+      caller = Task.async(fn -> apply(module, operation, [owner | args] ++ [[timeout: 0]]) end)
+      assert_receive {:"$gen_call", _, ^request}, 5_000
+      assert {:error, :result_unconfirmed} = Task.await(caller)
     end
   end
 
@@ -82,35 +77,31 @@ defmodule ExAgent.ControlTimeoutTest do
   end
 
   test "the dispatched control uses the time remaining after lookup" do
-    observer = self()
-    owner = spawn(fn -> hold_detach(observer) end)
-    address = {:via, SlowVia, {observer, owner}}
+    owner = self()
+    address = {:via, SlowVia, {owner, owner}}
+    request = {:detach, owner}
+    time_left = :atomics.new(1, signed: false)
+    :atomics.put(time_left, 1, 60_000)
 
-    try do
-      caller = Task.async(fn -> Server.detach(address, observer, timeout: 1_200) end)
-
-      assert_receive {:lookup_started, lookup}, 500
-      refute_receive {:dispatched, ^owner}, 600
-      send(lookup, :resolve)
-      assert_receive {:dispatched, ^owner}, 300
-      assert {:ok, {:error, :result_unconfirmed}} = Task.yield(caller, 900)
-    after
-      send(owner, :release)
-    end
-  end
-
-  defp hold_detach(observer) do
-    receive do
-      {:"$gen_call", _, {:detach, ^observer}} ->
-        send(observer, {:dispatched, self()})
-
-      :release ->
-        exit(:normal)
+    remaining = fn ->
+      left = :atomics.get(time_left, 1)
+      send(owner, {time_left, :read, left})
+      left
     end
 
-    receive do
-      :release -> :ok
-    end
+    caller =
+      Task.async(fn ->
+        ServerCall.call(address, request, 60_000, :result_unconfirmed, remaining)
+      end)
+
+    assert_receive {:lookup_started, lookup}, 5_000
+    assert_receive {^time_left, :read, 60_000}, 5_000
+    assert_receive {^time_left, :read, 60_000}, 5_000
+    refute_received {:"$gen_call", _, ^request}
+    :atomics.put(time_left, 1, 1)
+    send(lookup, :resolve)
+    assert_receive {:"$gen_call", _, ^request}, 5_000
+    assert {:error, :result_unconfirmed} = Task.await(caller)
   end
 
   defp controls do

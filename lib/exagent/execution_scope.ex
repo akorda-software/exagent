@@ -7,6 +7,9 @@ defmodule ExAgent.ExecutionScope do
   alias ExAgent.Continuation.Lease
   alias ExAgent.Message.Usage
 
+  @empty_usage Usage.sum([])
+  @empty_accounting UsageCoverage.project(@empty_usage)
+
   @enforce_keys [:pid, :token, :run_id, :root_run_id]
   defstruct [
     :pid,
@@ -495,7 +498,8 @@ defmodule ExAgent.ExecutionScope do
       with {:ok, node} <- active_node(state, token),
            do:
              check_ancestors(state, node, fn ancestor ->
-               Retention.usage_error(totals(state, ancestor.token).usage)
+               {usage, _} = totals(state, ancestor)
+               Retention.usage_error(usage)
              end)
 
     {:reply, reply, state}
@@ -853,17 +857,29 @@ defmodule ExAgent.ExecutionScope do
   end
 
   def handle_call({:snapshot, token}, _, state) do
-    if Map.has_key?(state.nodes, token) do
-      total = totals(state, token)
+    case Map.fetch(state.nodes, token) do
+      {:ok, node} ->
+        {usage, complete?} = totals(state, node)
 
-      accounting =
-        if state.nodes[token].rejected,
-          do: UsageCoverage.incomplete(total.usage),
-          else: UsageCoverage.project(total.usage, total.complete)
+        accounting =
+          cond do
+            node.rejected -> UsageCoverage.incomplete(usage)
+            complete? and usage === @empty_usage -> @empty_accounting
+            true -> UsageCoverage.project(usage, complete?)
+          end
 
-      {:reply, {:ok, Map.merge(Map.delete(total, :complete), accounting)}, state}
-    else
-      {:reply, {:error, :invalid_execution_scope}, state}
+        snapshot =
+          Map.merge(accounting, %{
+            request_count: node.requests,
+            tool_calls: node.tools,
+            root_run_id: node.root_run_id,
+            parent_run_id: node.parent_run_id
+          })
+
+        {:reply, {:ok, snapshot}, state}
+
+      :error ->
+        {:reply, {:error, :invalid_execution_scope}, state}
     end
   end
 
@@ -872,7 +888,15 @@ defmodule ExAgent.ExecutionScope do
       with {:ok, node} <- active_node(state, token) do
         reason =
           Enum.find_value(node.ancestors, fn token ->
-            total = totals(state, token)
+            node = state.nodes[token]
+            {usage, complete} = totals(state, node)
+
+            total = %{
+              usage: usage,
+              complete: complete,
+              request_count: node.requests,
+              tool_calls: node.tools
+            }
 
             Enum.find_value(limit_policies(state.nodes[token]), fn limits ->
               ExAgent.UsageLimits.WrapUp.near_limit(limits, total, margins)
@@ -1199,16 +1223,16 @@ defmodule ExAgent.ExecutionScope do
   defp admission_check(state, token) do
     with {:ok, node} <- effect_node(state, token) do
       check_ancestors(state, node, fn ancestor ->
-        total = totals(state, ancestor.token)
+        {usage, _} = totals(state, ancestor)
 
-        with :ok <- Retention.usage_error(total.usage) do
+        with :ok <- Retention.usage_error(usage) do
           check_limits(ancestor, fn limits ->
             with :ok <-
                    if(ancestor.requests == 0,
                      do: :ok,
-                     else: UsageLimits.check_accounting(limits, total.usage)
+                     else: UsageLimits.check_accounting(limits, usage)
                    ) do
-              UsageLimits.check_ledger_request(limits, total.usage, ancestor.requests)
+              UsageLimits.check_ledger_request(limits, usage, ancestor.requests)
             end
           end)
         end
@@ -1227,12 +1251,12 @@ defmodule ExAgent.ExecutionScope do
 
   defp resource_check(state, node, exclude \\ nil) do
     check_ancestors(state, node, fn ancestor ->
-      total = totals(state, ancestor.token, exclude)
+      {usage, _} = totals(state, ancestor, exclude)
 
-      with :ok <- Retention.usage_error(total.usage) do
+      with :ok <- Retention.usage_error(usage) do
         check_limits(ancestor, fn limits ->
-          with :ok <- UsageLimits.check_accounting(limits, total.usage) do
-            UsageLimits.check_ledger_request(%{limits | request_limit: nil}, total.usage, 0)
+          with :ok <- UsageLimits.check_accounting(limits, usage) do
+            UsageLimits.check_ledger_request(%{limits | request_limit: nil}, usage, 0)
           end
         end)
       end
@@ -1307,9 +1331,7 @@ defmodule ExAgent.ExecutionScope do
     end)
   end
 
-  defp totals(state, token, exclude \\ nil) do
-    node = state.nodes[token]
-
+  defp totals(state, %{token: token} = node, exclude \\ nil) do
     sum =
       Enum.reduce(node.open, node.settled, fn id, acc ->
         if id == exclude do
@@ -1339,19 +1361,15 @@ defmodule ExAgent.ExecutionScope do
           {put_in(usage.accounting["cost"], corrected), sum.complete}
 
         %Totals{} ->
-          {sum.usage || Usage.sum([]), sum.complete}
+          {sum.usage || @empty_usage, sum.complete}
       end
 
-    {usage, _} = Retention.usage(usage)
-
-    %{
-      usage: usage,
-      complete: complete,
-      request_count: node.requests,
-      tool_calls: node.tools,
-      root_run_id: node.root_run_id,
-      parent_run_id: node.parent_run_id
-    }
+    if usage === @empty_usage do
+      {usage, complete}
+    else
+      {usage, _} = Retention.usage(usage)
+      {usage, complete}
+    end
   end
 
   # Keep one value per scope process, with no references to operations or

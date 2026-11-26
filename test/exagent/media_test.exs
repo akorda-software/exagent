@@ -215,7 +215,11 @@ defmodule ExAgent.MediaTest do
     {server, url} = serve()
     opts = openai(url)
     name = {:via, Registry, {ExAgent.Test.ReqTransport.Registry, make_ref()}}
-    quota = start_supervised!({RateLimiter, name: name, limits: %{"openai" => [tpm: 5]}})
+
+    quota =
+      start_supervised!(
+        {RateLimiter, name: name, limits: %{"openai" => [tpm: 5]}, clock: fn -> 0 end}
+      )
 
     assert {:error, %Error{reason: :input_limit}} =
              Media.transcribe(
@@ -235,10 +239,10 @@ defmodule ExAgent.MediaTest do
              Media.speak(@speech, "hello", [rate_limiter: quota] ++ opts)
 
     assert MCPHTTPServer.journal(server) == []
-    admitted = [timeout: 500, rate_limiter: quota, estimated_tokens: 5] ++ opts
+    admitted = [rate_limiter: quota, estimated_tokens: 5] ++ opts
     assert {:ok, %Speech{}} = Media.speak(@speech, "hello", admitted)
 
-    assert {:error, %Error{reason: {:rate_limited, "openai", _}}} =
+    assert {:error, %Error{reason: {:rate_limited, "openai", 60_000}}} =
              Media.speak(@speech, "hello", admitted)
 
     assert [%{path: "/v1/audio/speech"}] = MCPHTTPServer.journal(server)
@@ -348,7 +352,12 @@ defmodule ExAgent.MediaTest do
     {server, url} = serve()
     store = {ResultStore.ETS, start_supervised!({ResultStore.ETS, []})}
     name = {:via, Registry, {ExAgent.Test.ReqTransport.Registry, make_ref()}}
-    quota = start_supervised!({RateLimiter, name: name, limits: %{"openai" => [rpm: 1]}})
+
+    quota =
+      start_supervised!(
+        {RateLimiter, name: name, limits: %{"openai" => [rpm: 1]}, clock: fn -> 0 end}
+      )
+
     owner = self()
 
     tools =
@@ -383,8 +392,8 @@ defmodule ExAgent.MediaTest do
     assert [%{"ref" => ref}] = tool_returns(result)
     assert {:ok, %{"result" => %{"text" => "hello"}}} = Media.fetch(store, run_id, ref)
 
-    assert {:error, %Error{reason: {:rate_limited, "openai", _}}} =
-             Media.speak(@speech, "hello", [rate_limiter: quota, timeout: 500] ++ openai(url))
+    assert {:error, %Error{reason: {:rate_limited, "openai", 60_000}}} =
+             Media.speak(@speech, "hello", [rate_limiter: quota] ++ openai(url))
 
     assert length(MCPHTTPServer.journal(server)) == 1
   end
