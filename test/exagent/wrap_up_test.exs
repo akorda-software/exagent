@@ -237,8 +237,9 @@ defmodule ExAgent.UsageLimits.WrapUpTest do
 
       Process.sleep(max(lease - System.system_time(:millisecond) + 1, 0))
 
-      assert {:ok, %{record: recovered}} =
-               Continuation.recover(config.store, config.id, admin(running, "recover"))
+      # A renewal submitted before the owner died may commit after the read;
+      # wait for that later horizon instead of racing the heartbeat.
+      assert {:ok, %{record: recovered}} = recover_after_lease(config, running)
 
       assert {:ok, %{effects: effects}} = Continuation.get(config.store, config.id)
 
@@ -340,5 +341,19 @@ defmodule ExAgent.UsageLimits.WrapUpTest do
         load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
       }
     }
+  end
+
+  defp recover_after_lease(config, running, attempts \\ 5) do
+    case Continuation.recover(config.store, config.id, admin(running, "recover")) do
+      {:error, :invalid_transition} when attempts > 0 ->
+        {:ok, %{record: current, lease_until: lease}} =
+          Continuation.get(config.store, config.id, diagnostics: true)
+
+        Process.sleep(max(lease - System.system_time(:millisecond) + 1, 1))
+        recover_after_lease(config, current, attempts - 1)
+
+      result ->
+        result
+    end
   end
 end
