@@ -1192,6 +1192,11 @@ un lote abierto por 2.x conserva su 0 porque el run lee los límites persistidos
 Evidencia offline en `durable_unknown_tool_test.exs` (Composition y Flow) y cuatro
 sondas; `bin/check --partitions 9`: 2565 pruebas, 73 exclusiones, todos los pasos en verde.
 
+Las pruebas de drenaje de Flow (ola 14) ordenan las dos ramas mediante señales
+de progreso. El reintento de checkpoint precede al vencimiento explícito del
+lease en el Store de prueba. La reproducción y la traza bajo contención de CPU
+están en `.exagent-local/checks/lane-deflake14/`.
+
 ### K9. Runtime con estado — hecho
 
 **Hecho (2026-11-23):**

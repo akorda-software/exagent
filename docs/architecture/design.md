@@ -1737,6 +1737,8 @@ Una nueva oferta conserva esa reserva y evita repetir el envío.
 - El selector y el merge tienen un ACK de admisión previo al callback y otro de resultado. Una caída entre ambos deja el estado incierto y nunca vuelve a ejecutar el callback.
 - Al reanudar, la autoridad es la intersección de la original y la actual. Los plazos y presupuestos no se amplían, y un presupuesto finito abandonado sigue agotado.
 - La pausa solo se publica tras el ACK y el DOWN de todos los workers. Una aprobación abre un drenaje común: no arranca ramas en cola y termina las ya admitidas.
+  `flow_approval_drain_test.exs` comprueba el drenaje con ambas ramas admitidas.
+  Retiene una rama hasta observar la pausa o el fallo de la otra.
 - Los outcomes de Flow siguen el orden de la definición. Cada rama envía una confirmación de tamaño fijo etiquetada con el PID del Writer. Motivo: no copiar resultados grandes ni consumir mensajes ajenos del buzón del llamante.
 - `fail_fast` deja de admitir ramas tras el primer fatal confirmado y drena las admitidas. No deshace los efectos de las hermanas. `:collect` puede terminar en `:succeeded` con ramas fallidas.
 - Un rechazo de admisión del modelo por uso, plazo de paso o cuota, o el agotamiento de pasos, puede cerrar un paso adjunto por `node_fail`. El CAS certifica la posición inicial o el consumo del lote o reintento anterior, los efectos confirmados y los controles de la rama. Un fatal de tool, salida agotada o retención tiene su propio certificado. Un intento de modelo abierto o un efecto incierto exige recuperación explícita.
@@ -2001,6 +2003,18 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-25 — Sincronización de las pruebas de drenaje de Flow
+
+- **Problema.** Bajo contención de CPU, la rama A seguía confirmando transiciones
+  al vencer la espera de cinco segundos. La barrera de B caducaba y el runtime
+  absorbía la excepción lanzada por el callback de progreso.
+- **Decisión.** Las ramas esperan señales explícitas. La fixture caduca el
+  lease después de verificar el reintento exacto del checkpoint.
+- **Alternativas.** Un plazo fijo más largo seguiría dependiendo de la carga.
+- **Impacto y migración.** El cambio se aplica a la suite offline.
+- **Evidencia.** Un scheduler y tres procesos de carga en una CPU reprodujeron
+  el timeout. La traza registró la suspensión y la notificación tardías.
 
 ### 2026-11-25 — Descriptores de lectura PostgreSQL v3 (adopción ola 13)
 

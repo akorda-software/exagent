@@ -91,13 +91,8 @@ defmodule ExAgent.FlowApprovalDrainTest do
   defp definition(owner, opts \\ []) do
     initial = fn name, tool_call ->
       fn _, _ ->
-        send(owner, {:initial_model, name, self()})
-
-        receive do
-          :release -> {:tool_calls, [tool_call]}
-        after
-          5000 -> raise("initial Model barrier expired")
-        end
+        hold(owner, {:initial_model, name})
+        {:tool_calls, [tool_call]}
       end
     end
 
@@ -170,37 +165,65 @@ defmodule ExAgent.FlowApprovalDrainTest do
       step_options: %{"A" => [permissions: c.permissions], "B" => [permissions: c.permissions]}
     ]
 
+  defp hold(owner, signal) do
+    ref = Process.monitor(owner)
+    send(owner, {signal, {self(), ref}})
+
+    receive do
+      {:release, ^ref} -> Process.demonitor(ref, [:flush])
+      {:DOWN, ^ref, :process, ^owner, _} -> Process.exit(self(), :kill)
+    end
+  end
+
+  defp release({pid, ref}), do: send(pid, {:release, ref})
+
+  # ExUnit bounds the test as a whole. A completed Flow cannot send more signals.
+  defp await_signal(%Task{ref: ref}, signal) do
+    receive do
+      {^signal, value} ->
+        value
+
+      {^ref, {:ok, result}} ->
+        flunk("Flow reached #{result.status} before #{inspect(signal)}")
+
+      {^ref, {:error, error}} ->
+        flunk("Flow failed before #{inspect(signal)} (#{inspect(error.reason)})")
+    end
+  end
+
   defp first_round(c, flow, opts) do
     task = Task.async(fn -> Flow.run(flow, "input", opts) end)
-    assert_receive {:initial_model, "A", a}, 5000
-    assert_receive {:initial_model, "B", b}, 5000
-    send(a, :release)
-    send(b, :release)
+    {a_pid, _} = a = await_signal(task, {:initial_model, "A"})
+    {b_pid, _} = b = await_signal(task, {:initial_model, "B"})
+    release(a)
+    release(b)
     assert {:ok, %{status: :paused, request_count: 2, tool_calls: 2}} = Task.await(task, 15_000)
-    refute Process.alive?(a)
-    refute Process.alive?(b)
+    refute Process.alive?(a_pid)
+    refute Process.alive?(b_pid)
     refute_receive {:effect, _, _}
     record = stored(c)
     assert map_size(record["execution"]["progress"]["approvals"]) == 2
     approve_all(c, record)
   end
 
+  defp gate_progress(owner, signal, observe \\ fn _ -> :ok end) do
+    started = :atomics.new(1, [])
+
+    fn progress ->
+      if :atomics.exchange(started, 1, 1) == 0, do: hold(owner, signal)
+      observe.(progress)
+    end
+  end
+
   defp gated_resume(c, flow, ready, opts, event \\ :paused) do
     owner = self()
-    gate = start_supervised!({Agent, fn -> true end}, id: :resume_gate)
-    a_progress = fn result -> if result.status == event, do: send(owner, :a_drained) end
 
-    b_progress = fn _ ->
-      if Agent.get_and_update(gate, fn once -> {once, false} end) do
-        send(owner, {:b_waiting, self()})
+    a_progress =
+      gate_progress(owner, :a_waiting, fn %{status: status} ->
+        if status != :running, do: send(owner, {:a_terminal, status})
+      end)
 
-        receive do
-          :release -> :ok
-        after
-          5000 -> raise("resume progress barrier expired")
-        end
-      end
-    end
+    b_progress = gate_progress(owner, :b_waiting)
 
     step_options =
       opts[:step_options]
@@ -212,21 +235,27 @@ defmodule ExAgent.FlowApprovalDrainTest do
         Flow.resume(flow, reference(ready), Keyword.put(opts, :step_options, step_options))
       end)
 
-    assert_receive {:b_waiting, pid}, 5000
-    assert_receive :a_drained, 5000
+    # Both workers must be admitted before A can open the new drain.
+    a = await_signal(task, :a_waiting)
+    b = await_signal(task, :b_waiting)
+    release(a)
+    assert ^event = await_signal(task, :a_terminal)
     assert_receive {:effect, "a1", effect_pid}
     refute Process.alive?(effect_pid)
     middle = stored(c)
     assert middle["execution"]["lease_until"] > System.system_time(:millisecond)
     assert middle["execution"]["progress"]["runtime"]["frontier"]["state"] == "draining"
-    {task, pid, middle}
+    {task, b, middle}
   end
 
   defp recover(c, stopped) do
-    receive do
-    after
-      max(stopped["execution"]["lease_until"] - System.system_time(:millisecond) + 1, 0) -> :ok
-    end
+    # The writer and workers have stopped. Expire the lease in the private
+    # journal after exercising the checkpoint retry with a live claim.
+    key = {c.store.namespace, :agent, "flow"}
+    {:ok, physical} = Record.key(key)
+    expired = put_in(stopped, ["execution", "lease_until"], stopped["updated_at"])
+    {:ok, bytes} = Record.encode(expired, key)
+    true = :ets.insert(__MODULE__, {physical, bytes})
 
     {:ok, %{record: ready}} =
       Continuation.recover(c.store, "flow",
@@ -265,11 +294,11 @@ defmodule ExAgent.FlowApprovalDrainTest do
     flow = definition(self())
     opts = options(c)
     ready = first_round(c, flow, opts)
-    {task, b, _} = gated_resume(c, flow, ready, opts)
-    send(b, :release)
+    {task, {b_pid, _} = b, _} = gated_resume(c, flow, ready, opts)
+    release(b)
     assert {:ok, second} = Task.await(task, 15_000)
     assert second.status == :paused and second.request_count == 4 and second.tool_calls == 3
-    refute Process.alive?(b)
+    refute Process.alive?(b_pid)
     assert_receive {:effect, "b1", effect_pid}
     refute Process.alive?(effect_pid)
     refute_receive {:effect, _, _}
@@ -306,7 +335,7 @@ defmodule ExAgent.FlowApprovalDrainTest do
       })
 
     {task, b, _} = gated_resume(c, flow, ready, deny_opts)
-    send(b, :release)
+    release(b)
     assert {:ok, %{status: :paused}} = Task.await(task, 15_000)
     refute_receive {:effect, "b1", _}
     pending = stored(c)
@@ -329,7 +358,7 @@ defmodule ExAgent.FlowApprovalDrainTest do
     opts = options(c)
     ready = first_round(c, flow, opts)
     {task, b, _} = gated_resume(c, flow, ready, opts)
-    send(b, :release)
+    release(b)
     assert {:ok, %{status: :paused}} = Task.await(task, 15_000)
     {current, key, revision, command} = Agent.get(c.control, & &1.capture)
     now = current["updated_at"]
@@ -399,12 +428,12 @@ defmodule ExAgent.FlowApprovalDrainTest do
     flow = definition(self(), fatal: true)
     opts = options(c)
     ready = first_round(c, flow, opts)
-    {task, b, middle} = gated_resume(c, flow, ready, opts, :failed)
+    {task, {b_pid, _} = b, middle} = gated_resume(c, flow, ready, opts, :failed)
     assert middle["execution"]["progress"]["runtime"]["frontier"]["reason"] == "fatal"
-    send(b, :release)
+    release(b)
     assert {:error, %ExAgent.RunError{partial: partial}} = Task.await(task, 15_000)
     assert partial.status == :failed
-    refute Process.alive?(b)
+    refute Process.alive?(b_pid)
     refute_receive {:effect, _, _}
     closed = stored(c)
     assert closed["execution"]["state"] == "failed"
@@ -429,13 +458,10 @@ defmodule ExAgent.FlowApprovalDrainTest do
       ready = first_round(c, flow, opts)
       Agent.update(c.control, &Map.merge(&1, %{operation: c.operation, mode: c.fault_mode}))
 
-      resume_opts =
-        Keyword.put(opts, :continuation, Map.put(opts[:continuation], :lease_ms, 6_000))
-
-      {task, b, _} = gated_resume(c, flow, ready, resume_opts)
-      send(b, :release)
+      {task, {b_pid, _} = b, _} = gated_resume(c, flow, ready, opts)
+      release(b)
       assert {:error, %ExAgent.RunError{partial: partial}} = Task.await(task, 15_000)
-      refute Process.alive?(b)
+      refute Process.alive?(b_pid)
       operation = c.operation
       token = partial.continuation_checkpoint
 
@@ -532,10 +558,10 @@ defmodule ExAgent.FlowApprovalDrainTest do
     flow = definition(owner, b_tool: delegate, b_args: %{"task" => "D input"})
     opts = Keyword.put(options(c), :delegate_definitions, catalog)
     ready = first_round(c, flow, opts)
-    {task, b, _} = gated_resume(c, flow, ready, opts)
-    send(b, :release)
+    {task, {b_pid, _} = b, _} = gated_resume(c, flow, ready, opts)
+    release(b)
     assert {:ok, %{status: :paused, request_count: 4, tool_calls: 4}} = Task.await(task, 15_000)
-    refute Process.alive?(b)
+    refute Process.alive?(b_pid)
     refute_receive {:effect, _, _}
     pending = stored(c)
     assert map_size(pending["execution"]["progress"]["approvals"]) == 4

@@ -469,6 +469,9 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Stateful runtime, events and workflows
 
+- Flow's offline approval-drain tests synchronize branch progress explicitly.
+  Checkpoint retry tests expire the fixture lease after replay.
+
 - The generated LiveView reads Server events on demand. One ready notice per
   attached reader replaces per-event messages in the chat mailbox. Batches
   support event and ETF byte limits. On a gap the view reloads its history
