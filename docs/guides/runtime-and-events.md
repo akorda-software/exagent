@@ -103,12 +103,15 @@ only observes the owner's death after dispatch, it keeps its unconfirmed
 receipt regardless of the exit reason. For `Server.steer_run/3`, a lost
 handle lookup returns `:unavailable` because no correction was sent.
 
-The generated LiveView keeps an unconfirmed admission ID in the chat URL
-when reconnecting. Send stays disabled and the reference remains visible
-until the scoped receipt or a matching root terminal confirms admission.
-The view can use a terminal retained by the owner after the receipt expires.
-It matches the owner emitter, conversation and request ID. When neither
-source confirms the admission, use the displayed ID to reconcile it.
+The generated LiveView gets a key and expiry when the form is submitted.
+Its browser hook saves the pair in `sessionStorage` for this tab and
+conversation before dispatching the message. The stored pair contains no
+prompt. An unconfirmed reply also puts the pair in the chat URL.
+On remount, Send stays disabled until the hook checks storage and the view
+recovers any pending admission. The view checks `Server.receipt/2` and can
+use a retained root terminal after the receipt expires. It matches the
+owner emitter, conversation and request ID. If no evidence is available,
+the view keeps Send disabled and shows the ID for reconciliation.
 Use `Server.attach(pid, self())` to keep a viewer's conversation active and
 `Server.detach(pid, self())` when the viewer leaves. A viewer's death releases
 its attachment. Each owner admits up to 1024 distinct viewers. Runtime.info
@@ -403,7 +406,9 @@ Reconcile with the application's evidence before issuing a new key.
 are still live. For example, 65 recent user turns with one notice each use
 130 slots. Shorter client windows leave room for more traffic. New keys return
 `{:error, :receipt_limit}` when every slot is live. Retries by existing key
-still resolve at capacity.
+still resolve at capacity when the resend passes `:max_input_bytes`. That
+limit includes the prompt and request options, including `:request_id`.
+Use `Server.receipt/2` to look up the key without resending the input.
 The expiry for a new receipt can be at most 4,381,367,295 milliseconds ahead of
 the admission clock. C7 uses the Store clock. A later expiry returns
 `{:error, :idempotency_expiry_out_of_range}`. Existing receipts keep their
@@ -428,9 +433,6 @@ notice. The respective expiries are one day after completion or one day after
 the durable job ID expires. The horizon includes the longest lifetime minted
 by `Jobs.Durable.new_id/1` plus that extra day. Query the **destination** Server.
 This confirms admission of the notice independently of the job's execution.
-Generated chat forms keep a
-submission nonce and expiry in the URL while delivery is unconfirmed and can
-check the original receipt after remount.
 
 A terminal event's `payload.persistence` and the `:persistence` field of a successful health read share one shape,
 `%{mode: mode, status: status, revision: revision, error: error}`. `mode` is

@@ -29,6 +29,20 @@ defmodule ChatHostWeb.ChatLiveTest do
     :ok
   end
 
+  defp submit_prompt(view, text) do
+    render_hook(view, "restore-admission")
+    submit_prompt(view, prepare_prompt(view), text)
+  end
+
+  defp prepare_prompt(view) do
+    render_hook(view, "prepare-admission")
+    assert_reply(view, %{admission: admission})
+    admission
+  end
+
+  defp submit_prompt(view, admission, text),
+    do: render_hook(view, "send", Map.put(admission, :prompt, text))
+
   test "streams a message to completion", %{conn: conn, scope: scope} do
     alias ExAgent.Jobs
     alias ExAgent.Message.{Part, Request, Response}
@@ -50,7 +64,7 @@ defmodule ChatHostWeb.ChatLiveTest do
 
     {:ok, _} = Server.chat(server, "First", message_history: [seed])
     assert_receive {:exagent_event, %Event{type: :run_finished}}, 5000
-    form(view, "#prompt", prompt: "Visible question") |> render_submit()
+    submit_prompt(view, "Visible question")
     assert_receive {:exagent_event, %Event{type: :text_delta}}, 5000
     assert_receive {:exagent_event, %Event{type: :run_finished}}, 5000
     jobs = start_supervised!(Jobs)
@@ -201,6 +215,7 @@ defmodule ChatHostWeb.ChatLiveTest do
     row = Chat.create(scope)
     key = {row.owner_id, row.id}
     {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
+    render_hook(view, "restore-admission")
     owner = Conversations.whereis(Agents.Conversations, key)
     :ok = :sys.suspend(view.pid)
 
@@ -281,7 +296,7 @@ defmodule ChatHostWeb.ChatLiveTest do
     row = Chat.create(scope)
     :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
     {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
-    form(view, "#prompt", prompt: "Start") |> render_submit()
+    submit_prompt(view, "Start")
     assert_receive {:draft_ready, worker}, 5000
 
     assert_receive {:exagent_event,
@@ -330,7 +345,7 @@ defmodule ChatHostWeb.ChatLiveTest do
       row = Chat.create(scope)
       :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
       {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
-      form(view, "#prompt", prompt: "Stop while streaming") |> render_submit()
+      submit_prompt(view, "Stop while streaming")
       assert_receive :cancel_draft_ready, 5000
       assert_receive {:exagent_event, %Event{type: :text_delta, run_id: run_id}}, 5000
 
@@ -474,7 +489,7 @@ defmodule ChatHostWeb.ChatLiveTest do
             {"PRIVATE_FIRST", :replace, :run_finished},
             {"PRIVATE_SECOND", :reject, :run_failed}
           ] do
-        form(view, "#prompt", prompt: "Review this") |> render_submit()
+        submit_prompt(view, "Review this")
         assert_receive {:checking, worker}, 5000
 
         assert_receive {:exagent_event, %Event{type: :text_delta, payload: %{text: ^candidate}}},
@@ -645,17 +660,19 @@ defmodule ChatHostWeb.ChatLiveTest do
     key = {row.owner_id, row.id}
     :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
     {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
+    render_hook(view, "restore-admission")
+    admission = prepare_prompt(view)
     owner = Conversations.whereis(Agents.Conversations, key)
     :ok = :sys.suspend(owner)
 
     {id, path} =
       try do
-        html = form(view, "#prompt", prompt: "Once") |> render_submit()
+        html = submit_prompt(view, admission, "Once")
         [_, id] = Regex.run(~r/Delivery unconfirmed for (req_[^.]+)\./, html)
         path = assert_patch(view)
         assert has_element?(view, "#prompt button[disabled]")
         assert has_element?(view, "button[phx-click=check-admission]")
-        render_submit(view, "send", %{"prompt" => "Duplicate"})
+        submit_prompt(view, admission, "Duplicate")
         send(view.pid, {:exagent_events_ready, self(), make_ref()})
         assert has_element?(view, "#admission", id)
         {id, path}
@@ -668,20 +685,20 @@ defmodule ChatHostWeb.ChatLiveTest do
     refute has_element?(view, "#admission")
     assert eventually(fn -> has_element?(view, "#messages p", "Delivered once") end)
     refute has_element?(view, "#messages p", "Duplicate")
-    old_nonce = String.replace_prefix(id, "req_", "")
     assert_received {:exagent_event, %Event{type: :run_started, request_id: ^id}}
-    render_submit(view, "send", %{"prompt" => "Once", "submission" => old_nonce})
+    submit_prompt(view, admission, "Once")
     refute_receive {:exagent_event, %Event{type: :run_started, request_id: ^id}}, 100
-    render_submit(view, "send", %{"prompt" => %{"invalid" => "part"}})
+    submit_prompt(view, %{"invalid" => "part"})
     assert has_element?(view, "#admission-error", "Message could not be admitted")
     refute has_element?(view, "#admission")
 
     :ok = Conversations.stop(Agents.Conversations, key)
     {:ok, remounted, _} = live(conn, path)
     assert_patch(remounted, ~p"/chat/#{row.id}", 2000)
+    render_hook(remounted, "restore-admission")
     refute has_element?(remounted, "#admission")
     refute has_element?(remounted, "#prompt button[disabled]")
-    render_submit(remounted, "send", %{"prompt" => "Once", "submission" => old_nonce})
+    submit_prompt(remounted, admission, "Once")
     assert has_element?(remounted, "#messages p", "Delivered once")
     refute_receive {:exagent_event, %Event{type: :run_started, request_id: ^id}}, 100
     :ok = Conversations.stop(Agents.Conversations, key)
@@ -695,20 +712,23 @@ defmodule ChatHostWeb.ChatLiveTest do
     row = Chat.create(scope)
     key = {row.owner_id, row.id}
     {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
+    render_hook(view, "restore-admission")
+    admission = prepare_prompt(view)
     owner = Conversations.whereis(Agents.Conversations, key)
     :ok = :sys.suspend(owner)
 
     try do
-      html = form(view, "#prompt", prompt: "Once") |> render_submit()
+      html = submit_prompt(view, admission, "Once")
       [_, id] = Regex.run(~r/Delivery unconfirmed for (req_[A-Za-z0-9_-]+)\./, html)
       path = assert_patch(view)
       assert path =~ "unconfirmed=" <> String.replace_prefix(id, "req_", "")
       Process.exit(owner, :kill)
       assert_redirect(view, path)
       {:ok, remounted, _} = live(conn, path)
+      render_hook(remounted, "restore-admission", admission)
       assert has_element?(remounted, "#admission", id)
       assert has_element?(remounted, "#prompt button[disabled]")
-      render_submit(remounted, "send", %{"prompt" => "Duplicate"})
+      submit_prompt(remounted, admission, "Duplicate")
       restored = Conversations.whereis(Agents.Conversations, key)
       assert {:ok, []} = Server.history(restored)
     after
@@ -768,10 +788,16 @@ defmodule ChatHostWeb.ChatLiveTest do
       assert_patch(remounted, ~p"/chat/#{row.id}", 2000)
 
       for reader <- [view, remounted] do
+        render_hook(reader, "restore-admission")
         assert has_element?(reader, "#messages p", "Delivered answer")
         refute has_element?(reader, "#admission")
         refute has_element?(reader, "#prompt button[disabled]")
-        render_submit(reader, "send", %{"prompt" => "Duplicate", "submission" => nonce})
+
+        submit_prompt(
+          reader,
+          %{unconfirmed: nonce, expires: Integer.to_string(expires)},
+          "Duplicate"
+        )
       end
 
       {_, other_nonce} = Server.new_admission_key()
@@ -799,6 +825,7 @@ defmodule ChatHostWeb.ChatLiveTest do
     {_, nonce} = Server.new_admission_key()
     query = [unconfirmed: nonce, expires: "9223372036854775808"]
     {:ok, view, _} = live(conn, ~p"/chat/#{row.id}?#{query}")
+    render_hook(view, "restore-admission")
     refute has_element?(view, "#admission")
     refute has_element?(view, "#prompt button[disabled]")
     :ok = Conversations.stop(Agents.Conversations, {row.owner_id, row.id})
@@ -834,7 +861,7 @@ defmodule ChatHostWeb.ChatLiveTest do
       key = {row.owner_id, row.id}
       :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
       {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
-      form(view, "#prompt", prompt: "Review") |> render_submit()
+      submit_prompt(view, "Review")
       assert_receive {:exagent_event, %Event{type: :run_paused}}, 5000
       assert eventually(fn -> has_element?(view, "h2", "Review review_note") end)
       :ok = Conversations.stop(Agents.Conversations, key)
@@ -883,7 +910,7 @@ defmodule ChatHostWeb.ChatLiveTest do
     :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
     # Ecto.UUID accepts any letter case. The view opens the canonical conversation.
     {:ok, view, _} = live(conn, ~p"/chat/#{String.upcase(row.id)}")
-    form(view, "#prompt", prompt: "Review") |> render_submit()
+    submit_prompt(view, "Review")
     assert_receive {:exagent_event, %Event{type: :run_paused}}, 5000
     assert eventually(fn -> has_element?(view, "h2", "Review review_note") end)
     form(view, "form[id^=review-]", message: "") |> render_submit(%{"action" => "approve"})

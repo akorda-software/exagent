@@ -197,10 +197,13 @@ defmodule ExAgent.FlowApprovalDrainTest do
     {b_pid, _} = b = await_signal(task, {:initial_model, "B"})
     release(a)
     release(b)
-    assert {:ok, %{status: :paused, request_count: 2, tool_calls: 2}} = Task.await(task, 15_000)
+
+    assert {:ok, %{status: :paused, request_count: 2, tool_calls: 2}} =
+             Task.await(task, :infinity)
+
     refute Process.alive?(a_pid)
     refute Process.alive?(b_pid)
-    refute_receive {:effect, _, _}
+    refute_received {:effect, _, _}
     record = stored(c)
     assert map_size(record["execution"]["progress"]["approvals"]) == 2
     approve_all(c, record)
@@ -236,11 +239,21 @@ defmodule ExAgent.FlowApprovalDrainTest do
       end)
 
     # Both workers must be admitted before A can open the new drain.
-    a = await_signal(task, :a_waiting)
+    {a_pid, _} = a = await_signal(task, :a_waiting)
     b = await_signal(task, :b_waiting)
+    a_monitor = Process.monitor(a_pid)
     release(a)
     assert ^event = await_signal(task, :a_terminal)
-    assert_receive {:effect, "a1", effect_pid}
+
+    receive do
+      {:DOWN, ^a_monitor, :process, ^a_pid, :normal} ->
+        :ok
+
+      {:DOWN, ^a_monitor, :process, ^a_pid, reason} ->
+        flunk("Branch A exited: #{inspect(reason)}")
+    end
+
+    assert_received {:effect, "a1", effect_pid}
     refute Process.alive?(effect_pid)
     middle = stored(c)
     assert middle["execution"]["lease_until"] > System.system_time(:millisecond)
@@ -296,12 +309,12 @@ defmodule ExAgent.FlowApprovalDrainTest do
     ready = first_round(c, flow, opts)
     {task, {b_pid, _} = b, _} = gated_resume(c, flow, ready, opts)
     release(b)
-    assert {:ok, second} = Task.await(task, 15_000)
+    assert {:ok, second} = Task.await(task, :infinity)
     assert second.status == :paused and second.request_count == 4 and second.tool_calls == 3
     refute Process.alive?(b_pid)
-    assert_receive {:effect, "b1", effect_pid}
+    assert_received {:effect, "b1", effect_pid}
     refute Process.alive?(effect_pid)
-    refute_receive {:effect, _, _}
+    refute_received {:effect, _, _}
     pending = stored(c)
     approvals = pending["execution"]["progress"]["approvals"]
     assert map_size(approvals) == 3
@@ -313,13 +326,13 @@ defmodule ExAgent.FlowApprovalDrainTest do
              Flow.resume(flow, reference(pending), opts)
 
     assert stored(c) === pending
-    refute_receive {:effect, _, _}
+    refute_received {:effect, _, _}
     ready = approve_all(c, pending)
     assert {:ok, result} = Flow.resume(flow, reference(ready), opts)
     assert result.status == :succeeded and result.request_count == 5 and result.tool_calls == 3
-    assert_receive {:effect, "a2", pid}
+    assert_received {:effect, "a2", pid}
     refute Process.alive?(pid)
-    refute_receive {:effect, _, _}
+    refute_received {:effect, _, _}
     assert stored(c)["execution"]["state"] == "completed"
   end
 
@@ -336,8 +349,8 @@ defmodule ExAgent.FlowApprovalDrainTest do
 
     {task, b, _} = gated_resume(c, flow, ready, deny_opts)
     release(b)
-    assert {:ok, %{status: :paused}} = Task.await(task, 15_000)
-    refute_receive {:effect, "b1", _}
+    assert {:ok, %{status: :paused}} = Task.await(task, :infinity)
+    refute_received {:effect, "b1", _}
     pending = stored(c)
     frame = pending["execution"]["progress"]["runtime"]
 
@@ -347,8 +360,8 @@ defmodule ExAgent.FlowApprovalDrainTest do
     assert batch["calls"]["b1"]["source"] == %{"kind" => "host", "reason" => "permission_denied"}
     ready = approve_all(c, pending)
     assert {:ok, %{status: :succeeded}} = Flow.resume(flow, reference(ready), deny_opts)
-    assert_receive {:effect, "a2", _}
-    refute_receive {:effect, _, _}
+    assert_received {:effect, "a2", _}
+    refute_received {:effect, _, _}
     stored(c)
   end
 
@@ -359,7 +372,7 @@ defmodule ExAgent.FlowApprovalDrainTest do
     ready = first_round(c, flow, opts)
     {task, b, _} = gated_resume(c, flow, ready, opts)
     release(b)
-    assert {:ok, %{status: :paused}} = Task.await(task, 15_000)
+    assert {:ok, %{status: :paused}} = Task.await(task, :infinity)
     {current, key, revision, command} = Agent.get(c.control, & &1.capture)
     now = current["updated_at"]
     assert :ok = Record.validate(current, key)
@@ -405,12 +418,12 @@ defmodule ExAgent.FlowApprovalDrainTest do
                pending["updated_at"]
              )
 
-    assert_receive {:effect, "b1", _}
-    refute_receive {:effect, _, _}
+    assert_received {:effect, "b1", _}
+    refute_received {:effect, _, _}
     ready = approve_all(c, pending)
     assert {:ok, %{status: :succeeded}} = Flow.resume(flow, reference(ready), opts)
-    assert_receive {:effect, "a2", _}
-    refute_receive {:effect, _, _}
+    assert_received {:effect, "a2", _}
+    refute_received {:effect, _, _}
     closed = stored(c)
     closed_command = Map.put(command, "operation_id", "closed-unauthorized")
 
@@ -431,10 +444,10 @@ defmodule ExAgent.FlowApprovalDrainTest do
     {task, {b_pid, _} = b, middle} = gated_resume(c, flow, ready, opts, :failed)
     assert middle["execution"]["progress"]["runtime"]["frontier"]["reason"] == "fatal"
     release(b)
-    assert {:error, %ExAgent.RunError{partial: partial}} = Task.await(task, 15_000)
+    assert {:error, %ExAgent.RunError{partial: partial}} = Task.await(task, :infinity)
     assert partial.status == :failed
     refute Process.alive?(b_pid)
-    refute_receive {:effect, _, _}
+    refute_received {:effect, _, _}
     closed = stored(c)
     assert closed["execution"]["state"] == "failed"
     assert Enum.all?(closed["execution"]["effects"], fn {_, e} -> e["state"] == "confirmed" end)
@@ -460,7 +473,7 @@ defmodule ExAgent.FlowApprovalDrainTest do
 
       {task, {b_pid, _} = b, _} = gated_resume(c, flow, ready, opts)
       release(b)
-      assert {:error, %ExAgent.RunError{partial: partial}} = Task.await(task, 15_000)
+      assert {:error, %ExAgent.RunError{partial: partial}} = Task.await(task, :infinity)
       refute Process.alive?(b_pid)
       operation = c.operation
       token = partial.continuation_checkpoint
@@ -470,10 +483,10 @@ defmodule ExAgent.FlowApprovalDrainTest do
 
       stopped = stored(c)
       assert stopped["execution"]["state"] == "claimed"
-      refute_receive {:effect, _, _}
+      refute_received {:effect, _, _}
       assert {:ok, _} = Continuation.retry_checkpoint(c.store, token)
       replayed = stored(c)
-      refute_receive {:effect, _, _}
+      refute_received {:effect, _, _}
 
       if c.operation == "begin_effect" do
         assert Record.unresolved?(replayed["execution"])
@@ -488,7 +501,7 @@ defmodule ExAgent.FlowApprovalDrainTest do
                  Flow.resume(flow, reference(recovered), opts)
 
         assert stored(c) === recovered
-        refute_receive {:effect, _, _}
+        refute_received {:effect, _, _}
       else
         refute Record.unresolved?(replayed["execution"])
         recovered = recover(c, replayed)
@@ -498,17 +511,17 @@ defmodule ExAgent.FlowApprovalDrainTest do
         assert {:ok, %{status: :paused, request_count: 4, tool_calls: 3}} =
                  Flow.resume(flow, reference(recovered), opts)
 
-        assert_receive {:effect, "b1", pid}
+        assert_received {:effect, "b1", pid}
         refute Process.alive?(pid)
-        refute_receive {:effect, _, _}
+        refute_received {:effect, _, _}
         pending = stored(c)
         ready = approve_all(c, pending)
 
         assert {:ok, %{status: :succeeded, request_count: 5, tool_calls: 3}} =
                  Flow.resume(flow, reference(ready), opts)
 
-        assert_receive {:effect, "a2", _}
-        refute_receive {:effect, _, _}
+        assert_received {:effect, "a2", _}
+        refute_received {:effect, _, _}
         closed = stored(c)
 
         assert Map.take(closed["execution"]["effects"], Map.keys(stopped["execution"]["effects"])) ===
@@ -560,9 +573,12 @@ defmodule ExAgent.FlowApprovalDrainTest do
     ready = first_round(c, flow, opts)
     {task, {b_pid, _} = b, _} = gated_resume(c, flow, ready, opts)
     release(b)
-    assert {:ok, %{status: :paused, request_count: 4, tool_calls: 4}} = Task.await(task, 15_000)
+
+    assert {:ok, %{status: :paused, request_count: 4, tool_calls: 4}} =
+             Task.await(task, :infinity)
+
     refute Process.alive?(b_pid)
-    refute_receive {:effect, _, _}
+    refute_received {:effect, _, _}
     pending = stored(c)
     assert map_size(pending["execution"]["progress"]["approvals"]) == 4
     ready = approve_all(c, pending)
@@ -570,11 +586,11 @@ defmodule ExAgent.FlowApprovalDrainTest do
     assert {:ok, %{status: :succeeded, request_count: 7, tool_calls: 4}} =
              Flow.resume(flow, reference(ready), opts)
 
-    assert_receive {:effect, "a2", pid_a}
-    assert_receive {:effect, "d1", pid_d}
+    assert_received {:effect, "a2", pid_a}
+    assert_received {:effect, "d1", pid_d}
     refute Process.alive?(pid_a)
     refute Process.alive?(pid_d)
-    refute_receive {:effect, _, _}
+    refute_received {:effect, _, _}
     stored(c)
   end
 end

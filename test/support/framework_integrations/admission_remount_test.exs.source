@@ -1,0 +1,118 @@
+defmodule ChatHostWeb.AdmissionRemountTest do
+  use ChatHostWeb.ConnCase, async: false
+
+  import Phoenix.LiveViewTest
+  alias ChatHost.{Agents, Chat}
+  alias ExAgent.{Conversations, Event, Models.Test, PubSub, Server}
+
+  setup :register_and_log_in_user
+
+  test "remount recovers the stored key when the first LiveView dies before replying", %{
+    conn: conn,
+    scope: scope
+  } do
+    Process.flag(:trap_exit, true)
+    test_pid = self()
+
+    first = fn ->
+      send(test_pid, {:first_request, self()})
+
+      receive do
+        :finish -> "first reply"
+      end
+    end
+
+    for {key, value} <- [
+          chat_model: %Test{script: [first, "second reply"]},
+          chat_codec: %{
+            dump: fn model -> {:ok, %{"index" => model.index}} end,
+            load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
+          }
+        ] do
+      previous = Application.fetch_env(:chat_host, key)
+      Application.put_env(:chat_host, key, value)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:chat_host, key, value)
+          :error -> Application.delete_env(:chat_host, key)
+        end
+      end)
+    end
+
+    row = Chat.create(scope)
+    conversation = {row.owner_id, row.id}
+    path = ~p"/chat/#{row.id}"
+    :ok = PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
+    {:ok, view, _} = live(conn, path)
+    render_hook(view, "restore-admission")
+    render_hook(view, "prepare-admission")
+    assert_reply(view, %{admission: %{unconfirmed: nonce, expires: expires} = stored})
+    key = {String.to_integer(expires), nonce}
+    id = "req_" <> nonce
+    payload = Map.put(stored, :prompt, "Process once")
+
+    owner = Conversations.whereis(Agents.Conversations, conversation)
+    view_pid = view.pid
+
+    try do
+      :ok = :sys.suspend(owner)
+
+      try do
+        # The send trace arrives as soon as the call is in flight. The
+        # suspended owner cannot reply, so the browser still has its old URL.
+        1 = :erlang.trace(view_pid, true, [:send])
+
+        spawn(fn ->
+          try do
+            render_hook(view, "send", payload)
+          catch
+            :exit, _ -> :ok
+          end
+        end)
+
+        assert_receive {:trace, ^view_pid, :send,
+                        {:"$gen_call", _, {:keyed, :send_message, "Process once", opts}}, ^owner},
+                       3_000
+
+        assert opts[:idempotency_key] === key
+        assert opts[:request_id] === id
+
+        monitor = Process.monitor(view_pid)
+        Process.exit(view_pid, :kill)
+        assert_receive {:DOWN, ^monitor, :process, ^view_pid, :killed}
+      after
+        :ok = :sys.resume(owner)
+      end
+
+      assert_receive {:first_request, worker}, 3_000
+      {:ok, remounted, _} = live(conn, path)
+      assert has_element?(remounted, "#prompt button[disabled]")
+      render_hook(remounted, "prepare-admission")
+      assert_reply(remounted, skipped)
+      assert skipped == %{}
+      render_hook(remounted, "send", payload)
+
+      # The new socket consults the exact receipt before it enables Send.
+      render_hook(remounted, "restore-admission", stored)
+      assert_push_event(remounted, "admission-settled", ^stored)
+      refute has_element?(remounted, "#admission")
+      refute has_element?(remounted, "#prompt button[disabled]")
+      render_hook(remounted, "send", payload)
+
+      send(worker, :finish)
+
+      assert_receive {:exagent_event, %Event{type: :run_finished, request_id: ^id, run_id: run}},
+                     3_000
+
+      assert {:ok, %{run_id: ^run, request_id: ^id}} = Server.receipt(owner, key)
+
+      assert {:ok, %{items: ["Process once", "first reply"], status: :idle}} =
+               Server.history_page(owner, projection: :chat)
+
+      refute_received {:exagent_event, %Event{type: :run_finished}}
+    after
+      Conversations.stop(Agents.Conversations, conversation)
+    end
+  end
+end

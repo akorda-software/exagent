@@ -425,16 +425,27 @@ defmodule ExAgent.Eval.Report do
 
   @doc """
   A plain-text summary and the failed runs, for a console or CI log.
+  Pass `:include_content` as `true` to include evaluator reasons and detailed
+  target errors. By default, failures show evaluator names or a portable
+  error diagnostic.
+
   When an evaluator skips, the summary lists its name and number of skips.
   A total below 0.01 cents keeps its reported precision. Integer totals
   are shown exactly, and larger floating-point totals are rounded to two decimals.
   Invalid UTF-8 is replaced in the formatted text. Results retain the original values.
   """
-  @spec format(t()) :: String.t()
-  def format(%__MODULE__{} = report), do: format(report, true)
+  @spec format(t(), keyword()) :: String.t()
+  def format(%__MODULE__{results: results, summary: s, mode: mode} = report, opts \\ []) do
+    [include_content: include_content] =
+      ExAgent.Options.validate!(opts, "Report.format", include_content: false)
 
-  @doc false
-  def format(%__MODULE__{results: results, summary: s, mode: mode} = report, include_content) do
+    ExAgent.Options.check!(
+      is_boolean(include_content),
+      "Report.format",
+      :include_content,
+      "a boolean"
+    )
+
     coverage = s.token_coverage
     skipped = s.all_skipped_runs
     paused = s.paused_runs

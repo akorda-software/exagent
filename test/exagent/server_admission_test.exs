@@ -107,6 +107,30 @@ defmodule ExAgent.ServerAdmissionTest do
     send(worker, :release)
   end
 
+  test "a keyed retry still has an input budget and receipt lookup does not resend the input" do
+    agent = ExAgent.new(model: %ExAgent.Models.Test{})
+
+    server =
+      start_supervised!({Server, agent: agent, max_input_bytes: 512, max_admission_receipts: 1})
+
+    key = Server.new_admission_key()
+
+    assert {:ok, receipt} =
+             Server.send_message(server, "one", idempotency_key: key, request_id: "original")
+
+    assert {:ok, ^receipt} =
+             Server.send_message(server, "one", idempotency_key: key, request_id: "retry")
+
+    assert {:error, {:input_too_large, %{bytes: bytes, limit: 512}}} =
+             Server.send_message(server, "one",
+               idempotency_key: key,
+               request_id: String.duplicate("x", 512)
+             )
+
+    assert bytes > 512
+    assert {:ok, ^receipt} = Server.receipt(server, key)
+  end
+
   test "a default conversation admits 65 recent prompts and their Jobs notices" do
     agent = ExAgent.new(model: %ExAgent.Models.Test{label: "done"})
     opts = Keyword.replace!(opts(self()), :agent, agent)

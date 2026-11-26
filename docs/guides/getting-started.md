@@ -146,7 +146,8 @@ mix test
 ```
 
 Use `mix ecto.migrate` for an existing database. The generated tests use
-`ExAgent.Models.Test`. To run the chat interactively, configure the selected
+`ExAgent.Models.Test`. Keep the Phoenix 1.8 colocated hooks import in the
+host's JavaScript. To run the chat interactively, configure the selected
 model's credentials, start `mix phx.server` and open `/chat` as a signed-in
 user. For local development without accounts, skip auth generation and use
 `mix exagent.gen.live Chat --no-auth`. See the

@@ -15,7 +15,7 @@ defmodule <%= @web %>.ChatLive.Show do
     scope = <%= if @auth, do: "socket.assigns.current_scope", else: ":local" %>
     row = Chat.get!(scope, id)
     {uncertain_id, admission_key} = restore_admission(params)
-    socket = socket |> assign(scope: scope, key: {row.owner_id, row.id}, server: nil, draft: "", draft_limit: 0, approvals: [], cursor: nil, uncertain_id: uncertain_id, admission_key: admission_key, submission: new_submission(), before: nil, history_revision: nil, message_count: 0, emitter: nil, guarded?: true, busy?: false) |> stream(:messages, [])
+    socket = socket |> assign(scope: scope, key: {row.owner_id, row.id}, server: nil, draft: "", draft_limit: 0, approvals: [], cursor: nil, uncertain_id: uncertain_id, admission_key: admission_key, admission_ready?: false, prepared_admission: nil, before: nil, history_revision: nil, message_count: 0, emitter: nil, guarded?: true, busy?: false) |> stream(:messages, [])
     if connected?(socket) do
       case Conversations.call(Agents.Conversations, socket.assigns.key, fn pid ->
         with :ok <- Server.attach(pid, self(), delivery: :demand), do: {:ok, pid}
@@ -35,8 +35,7 @@ defmodule <%= @web %>.ChatLive.Show do
     end
   end
 
-  # Live patches mirror an unconfirmed admission key in the URL. Only mount
-  # restores it, and confirmation clears it.
+  # The URL also carries a key when the server reports uncertainty.
   @impl true
   def handle_params(_params, _uri, socket), do: {:noreply, socket}
 
@@ -54,9 +53,19 @@ defmodule <%= @web %>.ChatLive.Show do
   defp chat_path(socket, nil), do: ~p"/chat/#{elem(socket.assigns.key, 1)}"
   defp chat_path(socket, {expires, nonce}), do: ~p"/chat/#{elem(socket.assigns.key, 1)}?#{[unconfirmed: nonce, expires: expires]}"
 
-  defp track_delivery(socket, nil), do: socket |> clear_flash(:error) |> next_submission() |> push_patch(to: chat_path(socket, nil), replace: true)
+  defp admission_params({expires, nonce}), do: %{unconfirmed: nonce, expires: Integer.to_string(expires)}
+
+  defp settle_admission(socket, key) do
+    socket
+    |> assign(uncertain_id: nil, admission_key: nil, prepared_admission: nil)
+    |> push_event("admission-settled", admission_params(key))
+  end
+
+  defp track_delivery(socket, nil) do
+    socket |> clear_flash(:error) |> settle_admission(socket.assigns.admission_key) |> push_patch(to: chat_path(socket, nil), replace: true)
+  end
   defp track_delivery(socket, {_, nonce} = key) do
-    socket |> assign(uncertain_id: "req_" <> nonce, admission_key: key) |> push_patch(to: chat_path(socket, key), replace: true)
+    socket |> assign(uncertain_id: "req_" <> nonce, admission_key: key, prepared_admission: nil) |> push_patch(to: chat_path(socket, key), replace: true)
   end
 
   defp history(socket, mode) do
@@ -257,23 +266,34 @@ defmodule <%= @web %>.ChatLive.Show do
   @impl true
   def handle_event("older", _, %{assigns: %{before: nil}} = socket), do: {:noreply, socket}
   def handle_event("older", _, socket), do: {:noreply, history(socket, :older)}
-  def handle_event("send", _, %{assigns: %{emitter: nil}} = socket), do: {:noreply, socket}
-  def handle_event("send", _, %{assigns: %{uncertain_id: id}} = socket) when is_binary(id), do: {:noreply, socket}
-  def handle_event("send", %{"submission" => nonce, "prompt" => text}, %{assigns: %{submission: nonce}} = socket) do
-    socket = clear_flash(socket, :error)
-    # The retry window starts with the submission and reuses the form's nonce.
-    {expires, _} = Server.new_admission_key()
-    key = {expires, nonce}
-    id = "req_" <> nonce
-    case Conversations.call(Agents.Conversations, socket.assigns.key, &Server.send_message(&1, text, stream_text: true, request_id: id, idempotency_key: key)) do
-      {:ok, %{status: :admitted}} -> {:noreply, next_submission(socket)}
-      {:error, {:delivery_unconfirmed, ^id}} -> {:noreply, track_delivery(socket, key)}
-      {:error, :idempotency_expired} -> {:noreply, socket |> track_delivery(key) |> put_flash(:error, "Admission key expired. Review the conversation before sending another message.")}
-      {:error, _} -> {:noreply, put_flash(socket, :error, "Message could not be admitted")}
+
+  def handle_event("restore-admission", params, socket) when map_size(params) == 0,
+    do: {:noreply, assign(socket, :admission_ready?, true)}
+  def handle_event("restore-admission", params, socket) do
+    case restore_admission(params) do
+      {nil, nil} ->
+        {:noreply, socket |> assign(admission_ready?: false, prepared_admission: nil) |> put_flash(:error, "Browser storage is unavailable. Reload to reconnect.")}
+      {id, key} ->
+        {:noreply, socket |> assign(admission_ready?: true, uncertain_id: id, admission_key: key, prepared_admission: nil) |> reconcile_admission()}
     end
   end
-  def handle_event("send", %{"submission" => _stale}, socket), do: {:noreply, socket}
-  def handle_event("send", _, socket), do: {:noreply, put_flash(socket, :error, "Message could not be admitted")}
+
+  def handle_event("prepare-admission", _, %{assigns: %{admission_ready?: true, emitter: emitter, uncertain_id: nil}} = socket)
+      when is_binary(emitter) do
+    key = Server.new_admission_key()
+    {:reply, %{admission: admission_params(key)}, assign(socket, :prepared_admission, key)}
+  end
+  def handle_event("prepare-admission", _, socket), do: {:reply, %{}, socket}
+
+  def handle_event("send", %{"prompt" => text} = params, %{assigns: %{admission_ready?: true, emitter: emitter, uncertain_id: nil, prepared_admission: key}} = socket)
+      when is_binary(emitter) and not is_nil(key) do
+    case restore_admission(params) do
+      {id, ^key} -> {:noreply, send_prompt(socket, key, id, text)}
+      _ -> {:noreply, socket}
+    end
+  end
+  def handle_event("send", _, socket), do: {:noreply, socket}
+
   def handle_event("check-admission", _, %{assigns: %{uncertain_id: nil}} = socket), do: {:noreply, socket}
   def handle_event("check-admission", _, %{assigns: %{server: nil}} = socket), do: {:noreply, unavailable(socket)}
   def handle_event("check-admission", _, socket) do
@@ -292,6 +312,17 @@ defmodule <%= @web %>.ChatLive.Show do
       _ -> {:noreply, socket |> put_flash(:error, "Review the pending request and try again") |> pending()}
     end
   end
+
+  defp send_prompt(socket, key, id, text) do
+    socket = clear_flash(socket, :error)
+    case Conversations.call(Agents.Conversations, socket.assigns.key, &Server.send_message(&1, text, stream_text: true, request_id: id, idempotency_key: key)) do
+      {:ok, %{status: :admitted}} -> settle_admission(socket, key)
+      {:error, reason} when reason in [{:delivery_unconfirmed, id}, :result_unconfirmed] -> track_delivery(socket, key)
+      {:error, :idempotency_expired} -> socket |> track_delivery(key) |> put_flash(:error, "Admission key expired. Review the conversation before sending another message.")
+      {:error, _} -> socket |> settle_admission(key) |> put_flash(:error, "Message could not be admitted")
+    end
+  end
+
   defp decision(%{"action" => "approve"}, _), do: {:ok, :approve}
   defp decision(%{"action" => "deny"} = params, _) do
     case String.trim(params["message"] || "") do
@@ -303,9 +334,6 @@ defmodule <%= @web %>.ChatLive.Show do
     with true <- :edit in request.decisions, {:ok, args} when is_map(args) <- Jason.decode(json), do: {:ok, {:approve, args: args}}
   end
   defp decision(_, _), do: :error
-
-  defp new_submission, do: Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
-  defp next_submission(socket), do: assign(socket, uncertain_id: nil, admission_key: nil, submission: new_submission())
 
   @impl true
   def render(assigns) do
@@ -319,7 +347,85 @@ defmodule <%= @web %>.ChatLive.Show do
       <p id="draft">{if @draft == :omitted, do: "Draft exceeds the display limit", else: @draft}</p>
       <p :if={@uncertain_id} id="admission" role="status">Delivery unconfirmed for {@uncertain_id}. Waiting for confirmation.</p>
       <button :if={@uncertain_id} phx-click="check-admission">Check admission</button>
-      <form id="prompt" phx-submit="send"><input type="hidden" name="submission" value={@submission}/><label>Message <input name="prompt" required /></label><button disabled={@uncertain_id != nil or @emitter == nil}>Send</button></form>
+      <form id="prompt" method="post" phx-hook=".Admission" data-conversation={elem(@key, 1)}>
+        <label>Message <input name="prompt" required /></label>
+        <button type="submit" disabled={!@admission_ready? or @uncertain_id != nil or @emitter == nil}>Send</button>
+      </form>
+      <script :type={Phoenix.LiveView.ColocatedHook} name=".Admission">
+        const encode = ({unconfirmed, expires}) => JSON.stringify([unconfirmed, expires]);
+
+        export default {
+          mounted() {
+            this.storageKey = "exagent:admission:" + this.el.dataset.conversation;
+            this.onSubmit = event => {
+              event.preventDefault();
+              return this.submitPrompt();
+            };
+            this.el.addEventListener("submit", this.onSubmit);
+            this.handleEvent("admission-settled", admission => {
+              try {
+                if (sessionStorage.getItem(this.storageKey) === encode(admission)) {
+                  sessionStorage.removeItem(this.storageKey);
+                }
+              } catch {
+                return this.storageUnavailable();
+              }
+            });
+            return this.restoreAdmission();
+          },
+
+          disconnected() { this.submitting = null; },
+          reconnected() { return this.restoreAdmission(); },
+          destroyed() {
+            this.submitting = null;
+            this.el.removeEventListener("submit", this.onSubmit);
+          },
+
+          restoreAdmission() {
+            let payload = {};
+            try {
+              const stored = sessionStorage.getItem(this.storageKey);
+              if (stored !== null) {
+                const [unconfirmed, expires] = JSON.parse(stored);
+                if (typeof unconfirmed !== "string" || typeof expires !== "string") {
+                  throw new Error("Invalid stored admission");
+                }
+                payload = {unconfirmed, expires};
+              }
+            } catch {
+              return this.storageUnavailable();
+            }
+            return this.pushEvent("restore-admission", payload).catch(() => {});
+          },
+
+          storageUnavailable() {
+            return this.pushEvent("restore-admission", {unavailable: true}).catch(() => {});
+          },
+
+          async submitPrompt() {
+            if (this.submitting || this.el.querySelector("button[type=submit]").disabled) return;
+            const attempt = {};
+            this.submitting = attempt;
+            try {
+              if (sessionStorage.getItem(this.storageKey) !== null) return await this.restoreAdmission();
+              const prompt = new FormData(this.el).get("prompt");
+              const {admission} = await this.pushEvent("prepare-admission", {});
+              if (!admission || this.submitting !== attempt) return;
+              try {
+                sessionStorage.setItem(this.storageKey, encode(admission));
+              } catch {
+                await this.storageUnavailable();
+                return;
+              }
+              await this.pushEvent("send", {...admission, prompt});
+            } catch {
+              if (this.submitting === attempt) await this.restoreAdmission();
+            } finally {
+              if (this.submitting === attempt) this.submitting = null;
+            }
+          }
+        };
+      </script>
       <form :for={request <- @approvals} id={"review-" <> request.operation_id} phx-submit="decide">
         <h2>Review {request.tool_name}</h2>
         <pre>{Jason.encode!(request.args)}</pre>

@@ -32,7 +32,22 @@ defmodule ExAgent.FlowAdmissionTest do
 
   defmodule Journal do
     def capabilities(_), do: %{continuation: :atomic, durability: :ephemeral}
-    def load_record(c, k), do: Store.ETS.load_record(c.table, k)
+
+    def load_record(c, k) do
+      result = Store.ETS.load_record(c.table, k)
+
+      if Agent.get(c.control, &(&1 == :gate_claim)) do
+        {:ok, %{"revision" => revision}} = result
+        send(c.owner, {:claim_preflight, self(), revision})
+
+        receive do
+          :claim -> :ok
+        end
+      end
+
+      result
+    end
+
     def scan_records(c, ns, q), do: Store.ETS.scan_records(c.table, ns, q)
 
     def transition(c, k, revision, command) do
@@ -40,7 +55,6 @@ defmodule ExAgent.FlowAdmissionTest do
 
       mode =
         Agent.get_and_update(c.control, fn
-          {^operation, :barrier} -> {:barrier, {operation, :barrier}}
           {^operation, mode} -> {mode, nil}
           value -> {nil, value}
         end)
@@ -48,7 +62,7 @@ defmodule ExAgent.FlowAdmissionTest do
       result =
         if mode == :before,
           do: {:error, :before_commit},
-          else: commit(c, k, revision, command, mode)
+          else: Store.ETS.transition(c.table, k, revision, command)
 
       if mode == :late do
         send(c.owner, {:late_ack, self()})
@@ -60,17 +74,6 @@ defmodule ExAgent.FlowAdmissionTest do
 
       if mode == :after, do: {:error, :lost_ack}, else: result
     end
-
-    defp commit(c, k, revision, command, :barrier) do
-      send(c.owner, {:claim_waiting, self()})
-
-      receive do
-        :commit -> Store.ETS.transition(c.table, k, revision, command)
-      end
-    end
-
-    defp commit(c, k, revision, command, _),
-      do: Store.ETS.transition(c.table, k, revision, command)
   end
 
   defp ref(id), do: %{"id" => id, "version" => "1"}
@@ -202,15 +205,14 @@ defmodule ExAgent.FlowAdmissionTest do
     next
   end
 
-  defp wait_until(until) do
-    receive do
-    after
-      max(until - System.system_time(:millisecond) + 1, 0) -> :ok
-    end
-  end
-
   defp recover(c, record) do
-    wait_until(record["execution"]["lease_until"])
+    # Recovery tests observe a stopped writer. Expire its private lease
+    # without making the test wait for the wall clock.
+    key = {c.store.namespace, :agent, "flow"}
+    {:ok, physical} = Record.key(key)
+    expired = put_in(record, ["execution", "lease_until"], record["updated_at"])
+    {:ok, bytes} = Record.encode(expired, key)
+    true = :ets.insert(__MODULE__, {physical, bytes})
 
     {:ok, %{record: next}} =
       Continuation.recover(c.store, "flow",
@@ -244,7 +246,7 @@ defmodule ExAgent.FlowAdmissionTest do
         policy: ref("policy"),
         durability: :ephemeral,
         expires_at: nil,
-        lease_ms: 1500
+        lease_ms: 30_000
       }
     }
   end
@@ -405,26 +407,45 @@ defmodule ExAgent.FlowAdmissionTest do
     assert {:error, %ExAgent.RunError{reason: :composition_definition_changed}} =
              Flow.resume(changed, reference(ready), opts)
 
-    refute_receive :codec_load
-    refute_receive {:effect, _}
+    refute_received :codec_load
+    refute_received {:effect, _}
     assert {:ok, ^ready} = Store.load_record(c.store, :agent, "flow")
-    Agent.update(c.control, fn _ -> {"claim", :barrier} end)
+    revision = ready["revision"]
+    # Both contenders read the exact baseline before the Writer mints a
+    # lease. Neither spends its lease held at the test barrier.
+    Agent.update(c.control, fn _ -> :gate_claim end)
     tasks = for _ <- 1..2, do: Task.async(fn -> Flow.resume(d, reference(ready), opts) end)
-    assert_receive {:claim_waiting, a}, 5000
-    assert_receive {:claim_waiting, b}, 5000
-    refute_receive :codec_load
+
+    for %{pid: pid, ref: ref} <- tasks do
+      receive do
+        {:claim_preflight, ^pid, ^revision} ->
+          :ok
+
+        {^ref, result} ->
+          flunk("Flow returned before reading the claim baseline: #{inspect(result)}")
+      end
+    end
+
+    refute_received :codec_load
     Agent.update(c.control, fn _ -> nil end)
-    send(a, :commit)
-    send(b, :commit)
-    results = Enum.map(tasks, &Task.await(&1, 30_000))
+    Enum.each(tasks, &send(&1.pid, :claim))
+    results = Enum.map(tasks, &Task.await(&1, :infinity))
     assert Enum.count(results, &match?({:ok, %{status: :succeeded}}, &1)) == 1
-    assert Enum.count(results, &match?({:error, %ExAgent.RunError{}}, &1)) == 1
-    assert_receive :codec_load
-    refute_receive :codec_load
-    for id <- ~w(one two), do: assert_receive({:effect, ^id})
-    refute_receive {:effect, _}
-    assert_receive :after_approval_model
-    refute_receive :after_approval_model
+
+    assert Enum.any?(
+             results,
+             &match?(
+               {:error, %ExAgent.RunError{reason: {:continuation_checkpoint_failed, :conflict}}},
+               &1
+             )
+           )
+
+    assert_received :codec_load
+    refute_received :codec_load
+    for id <- ~w(one two), do: assert_received({:effect, ^id})
+    refute_received {:effect, _}
+    assert_received :after_approval_model
+    refute_received :after_approval_model
     {:ok, closed} = Store.load_record(c.store, :agent, "flow")
     assert :ok = Record.validate(closed, {c.store.namespace, :agent, "flow"})
   end

@@ -490,6 +490,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Stateful runtime, events and workflows
 
+- The keyed resend still checks `:max_input_bytes` before receipt lookup.
+  Request options and the request ID count toward the limit. Query
+  `Server.receipt/2` with the key alone to recover the admission.
+  [Migration](guides/migration.md#recover-a-turn-admission)
+- Flow's concurrent resume tests synchronize before minting the claim lease.
+  The approval-drain tests observe branch exit before releasing its sibling.
+  Auxiliary PostgreSQL test repos use the configured test connection.
+
 - Flow's offline approval-drain tests synchronize branch progress explicitly.
   Checkpoint retry tests expire the fixture lease after replay.
 
@@ -887,6 +895,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   fresh `EXAGENT_DEMO_DIR`: directories from the earlier demo are refused.
 
 ### Generated chat and evaluation
+
+- The generated chat saves the admission key and expiry in tab storage
+  before dispatch. On remount it recovers the original admission before
+  enabling Send. Hosts can port the colocated hook and the LiveView handlers.
+  [Migration](guides/migration.md#phoenix-chat-and-job-integrations)
+- `Eval.Report.format/1` omits evaluator reasons and uses portable error
+  diagnostics. Pass `include_content: true` for detailed text.
+  [Migration](guides/migration.md#evaluation-reviewers)
 
 - An Eval OTLP callback explicitly acknowledges dispatch with `:ok`.
   A raw transport reply such as `{:ok, %Req.Response{status: 503}}` emits

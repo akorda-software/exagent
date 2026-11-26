@@ -359,6 +359,10 @@ report =
 IO.puts(Eval.Report.format(report))
 ```
 
+The text summary shows failure names and portable error diagnostics.
+Pass `include_content: true` to `Eval.Report.format/2` to print evaluator
+reasons and detailed target errors.
+
 An evaluator is a named function of the run's outcome that returns `true`,
 `false` or a score from 0 to 1 (`Eval.evaluator/3`). The built-ins check the
 text, the tools called, or ask a reviewer model, which sees the run's tool

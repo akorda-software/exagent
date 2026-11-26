@@ -635,15 +635,8 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
     sql("CREATE SCHEMA #{schema}")
     on_exit(fn -> sql("DROP SCHEMA #{schema} CASCADE") end)
 
-    start_supervised!(
-      {LostFinishRepo,
-       hostname: "127.0.0.1",
-       port: String.to_integer(System.get_env("EXAGENT_PG_PORT", "55433")),
-       username: "postgres",
-       database: "exagent_test",
-       log: false,
-       parameters: [search_path: schema]}
-    )
+    opts = Keyword.take(TestRepo.config(), [:hostname, :port, :database, :username, :password])
+    start_supervised!({LostFinishRepo, opts ++ [log: false, parameters: [search_path: schema]]})
 
     assert :ok = Store.Postgres.migrate(LostFinishRepo)
     for stmt <- Store.Postgres.migration_sql(:up, version: 3), do: LostFinishRepo.query!(stmt)

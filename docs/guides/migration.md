@@ -71,6 +71,8 @@ replace candidate uses of `Server.chat/3` with `idempotency_key:` by
 `Server.send_message/3` with `idempotency_key:` and `queue: false`. Drop the
 `:timeout` option from that submission. This mode preserves the earlier
 `chat` fingerprint. Retry with the original key, prompt and run options.
+The resend is subject to `:max_input_bytes`, including request options
+and any request ID. Use `Server.receipt/2` for a key-only lookup.
 
 For every `send_message/3` and `steer/3` success, match
 `{:ok, %{request_id: request_id, run_id: run_id, status: :admitted}}`.
@@ -95,9 +97,7 @@ commit the watermark and pruning before confirming expiry. Existing receipt
 journals restore with their recorded expiries.
 
 Follow `run_id` on the queued and cancellation events of all async turns, using
-the run ID from the admission receipt. When porting the generated chat's
-remount behavior, preserve both URL parameters and validate the expiry as a
-positive signed 64-bit integer before asking for the receipt.
+the run ID from the admission receipt.
 [Runtime contract and example](runtime-and-events.md#recover-a-turn-admission-after-losing-the-reply)
 
 ### Job queries, retry measurements and Mix arguments
@@ -372,17 +372,17 @@ Assistant rows from snapshots without a recorded policy stay hidden in the
 visible projections. Hosts can persist `result.output` on success to retain
 accepted finals across restarts.
 
-Assert that private instructions and reasoning are absent from the DOM after a turn
-and after remount. Handle `{:delivery_unconfirmed, request_id}` in the submit
-handler. Mint the key's expiry when submitting the form. Preserve the key in
-the chat URL and block repeated submits until the
-scoped receipt or the retained root terminal confirms admission. Match the
-terminal to the owner emitter, conversation and request ID. Check the receipt
-on a related event, after cursor expiry and on remount. If the receipt expired,
-read the owner's retained events for the matching terminal. Keep the form
-blocked if confirmation is unavailable. For a Jobs notice use its notification
-key to recover the same admission receipt. Port the lost-reply, expired-receipt
-and duplicate-job tests to your LiveView and worker.
+Assert that private instructions and reasoning are absent from the DOM after a
+turn and after remount. Port the colocated admission hook and its handlers to
+`ChatLive.Show`. Keep the Phoenix 1.8 colocated hooks import in the host.
+Mint the key when the form is submitted. Save the pair in the tab's
+`sessionStorage` before dispatch. Keep the original nonce and expiry in the
+URL for a reported `{:delivery_unconfirmed, request_id}`.
+On remount, check the stored pair before enabling Send. Confirm it with the
+scoped receipt or a retained root terminal. Match the terminal to the owner
+emitter, conversation and request ID. Keep the form blocked while the outcome
+is unconfirmed. For a Jobs notice use its notification key to recover the same
+receipt. Port the lost-reply, expired-receipt and duplicate-job tests.
 
 ### Handle process and MCP acknowledgements
 
@@ -632,6 +632,10 @@ Reading a failed sequence or Flow returns `{:workflow_failed, portable_error}`. 
 direct step ID as `:step` to Eval's `judge` and `tool_called` evaluators.
 
 ### Evaluation reviewers
+
+`Eval.Report.format/1` now omits evaluator reasons and uses portable
+error diagnostics. Use `Eval.Report.format(report, include_content: true)`
+to restore the detailed text when the output can contain review content.
 
 Update scripted Eval reviewers to put their reasoning first and finish with
 `VERDICT: PASS` or `VERDICT: FAIL` on its own line. Existing label-first

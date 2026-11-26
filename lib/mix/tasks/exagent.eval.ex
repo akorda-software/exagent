@@ -225,7 +225,10 @@ defmodule Mix.Tasks.Exagent.Eval do
   end
 
   defp print_report("text", report, _json, include_content),
-    do: Mix.shell().info("#{report.mode} evaluation\n" <> Report.format(report, include_content))
+    do:
+      Mix.shell().info(
+        "#{report.mode} evaluation\n" <> Report.format(report, include_content: include_content)
+      )
 
   defp print_report("json", _, json, _include_content), do: Mix.shell().info(Jason.encode!(json))
 

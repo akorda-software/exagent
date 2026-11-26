@@ -67,11 +67,12 @@ generated durable configuration supports root input guards. For output guards
 configure a live Server with `continuation: nil` in the host's bindings.
 
 The LiveView reads only from the PID of the authorized conversation.
-If admission returns `{:error, {:delivery_unconfirmed, id}}`, it displays
-the ID, disables Send and guards the submit handler. The URL carries the nonce
-and expiry minted at submission. The view checks its receipt on a matching event, on remount and
-when recovering an expired event cursor. A missing acknowledgement is
-insufficient evidence to resend.
+The browser hook saves the nonce and expiry in tab storage before dispatch.
+A reported `{:error, {:delivery_unconfirmed, id}}` also exposes the ID
+and puts the pair in the URL. On remount, the view checks the stored pair
+before enabling Send. It checks the receipt or a matching root terminal
+on a related event or when recovering an expired event cursor. A missing
+acknowledgement leaves Send disabled.
 On completion, a replay gap or remount, read `Server.history_page/2` with
 `projection: :chat` and refresh pending approvals.
 Render `{:job_notice, notice}` as host activity with the job ID, status and name.

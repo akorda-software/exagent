@@ -61,7 +61,13 @@ def qualify(args, root):
         command("repeat-generate", ["mix", "exagent.gen.live", "Chat", "--yes"])
         if sources() != report["generated"]:
             raise ValueError("repeated generation changed the consumer")
+        shutil.copy2(root / "test/support/framework_integrations/admission_remount_test.exs.source",
+                     consumer / "test/chat_host_web/admission_remount_test.exs")
         command("compile", ["mix", "compile", "--force", "--warnings-as-errors"])
+        hooks = consumer / "_build/test/phoenix-colocated/chat_host/ChatHostWeb.ChatLive.Show"
+        (admission_hook,) = hooks.glob("*.js")
+        command("browser-admission", ["node", root / "test/support/framework_integrations/admission_hook_test.mjs",
+                                      admission_hook])
         command("postgres-version", [pg / "postgres", "--version"])
         command("initdb", [pg / "initdb", "-D", data, "--auth=trust", "--no-locale", "--encoding=UTF8"])
         command("postgres-start", [pg / "pg_ctl", "-D", data, "-l", work / "postgres.log", "-w",

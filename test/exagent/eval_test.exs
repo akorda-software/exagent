@@ -6,6 +6,8 @@ defmodule ExAgent.EvalTest do
   alias ExAgent.Message
   alias ExAgent.Message.Part
   alias ExAgent.Models.Test, as: TestModel
+  alias ExAgent.Test.DocumentationSnippet
+  import ExUnit.CaptureIO
   import ExUnit.CaptureLog, only: [with_log: 1]
 
   # Answers from the user's text: "capital of X" -> fixed answers.
@@ -65,7 +67,30 @@ defmodule ExAgent.EvalTest do
 
     text = Report.format(report)
     assert text =~ "Eval: 2/3 passed (67%)"
-    assert text =~ "FAIL peru #1: contains (missing: Lima); matches"
+    assert text =~ "FAIL peru #1: contains; matches"
+    refute text =~ "Lima"
+    assert Report.format(report, include_content: false) == text
+
+    assert Report.format(report, include_content: true) =~
+             "FAIL peru #1: contains (missing: Lima); matches"
+  end
+
+  test "the case scoring guide omits reviewer text unless the report opts in" do
+    snippet = DocumentationSnippet.block("docs/guides/testing.md", "### Score a set of cases")
+    marker = "QA_PRIVATE_REVIEW_TEXT"
+    agent = ExAgent.new(model: %TestModel{label: "fixture answer"})
+    reviewer = %TestModel{label: marker <> "\nVERDICT: FAIL"}
+
+    text =
+      capture_io(fn ->
+        assert {_, bindings} =
+                 DocumentationSnippet.eval(snippet, agent: agent, reviewer_model: reviewer)
+
+        assert Report.format(bindings[:report], include_content: true) =~ marker
+      end)
+
+    assert text =~ "FAIL total #1"
+    refute text =~ marker
   end
 
   test "format keeps later failures readable after a non-UTF-8 evaluator reason" do
@@ -87,6 +112,12 @@ defmodule ExAgent.EvalTest do
     assert [%{error: ^stderr}, %{scores: [%{reason: ^stderr}]}, _] = report.results
 
     text = Report.format(report)
+    assert String.valid?(text)
+    assert text =~ "operation_failed"
+    refute text =~ "receipt ("
+    refute text =~ "missing total"
+
+    text = Report.format(report, include_content: true)
     assert String.valid?(text)
 
     assert text =~

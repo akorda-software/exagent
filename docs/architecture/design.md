@@ -876,10 +876,12 @@ publicar una fila al confirmar un snapshot antes fallido. Toda salida
 estructurada, un guardrail de salida o un validador activa
 `output_guarded?`. La vista muestra progreso hasta el éxito y después
 presenta el valor aceptado. La cancelación del run raíz limpia el borrador,
-el progreso y refresca la vista. Si pierde el ACK de admisión, el chat conserva
-la clave en la URL y bloquea otro envío hasta confirmar el turno. El recibo
-identifica la admisión. Un terminal raíz retenido del mismo emisor, ámbito
-y solicitud también la confirma. Ante una caducidad al reconstruir o remontar,
+el progreso y refresca la vista. El hook del chat guarda nonce y caducidad
+en `sessionStorage` antes de despachar. La vista también refleja en la URL
+la entrega que el servidor declara incierta. Al remontar, bloquea Send hasta
+comprobar la admisión pendiente. El recibo identifica la admisión. Un terminal
+raíz retenido del mismo emisor, ámbito y solicitud también la confirma.
+Ante una caducidad al reconstruir o remontar,
 el chat busca ese terminal en el buffer del dueño. Abre
 el dueño desde el ámbito y el ID canónico de la fila autorizada. Denegar sin
 motivo registra el mensaje por defecto. El instalador arranca
@@ -996,7 +998,9 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   - La conversación comparte hasta 256 recibos vigentes entre chat y avisos
     de Jobs. El host puede reducir `:max_admission_receipts`. Las claves nuevas
     de chat duran 15 minutos por defecto. Jobs conserva sus vencimientos.
-    `:receipt_limit` rechaza altas nuevas. Los recibos vigentes se pueden reintentar.
+    `:receipt_limit` rechaza altas nuevas. El reenvío comprueba `:max_input_bytes`
+    antes de consultar el recibo. Las opciones y el ID cuentan en ese límite.
+    `Server.receipt/2` lee el acuse sin reenviar la entrada.
   - Un alta nueva admite caducidades hasta 4.381.367.295 ms por delante del
     reloj de admisión (el del Store si hay C7). Una caducidad posterior devuelve
     `:idempotency_expiry_out_of_range`. El máximo cubre el día adicional al
@@ -1730,8 +1734,10 @@ recibe `outcome = %{case, output, result, error}` (con `:fixtures`, también `fi
 modelo de un target `%ExAgent{}`, o de cualquier modelo de su `Fallback`). `Report.compare/2` devuelve `regressed`, `improved`,
 `added`, `removed`, `pass_rate_delta`, `common_case_count` y `common_case_pass_rate_delta`
 (cambios puntuales) y el juicio `beta_paired_v1`: `pass_rate_delta_interval`, `verdict`,
-`significant_regressions`, `changed_cases` y `method`. `Report.format/1` produce el texto de
-consola o CI. `mix exagent.eval --baseline` falla con un `verdict` `:regressed` o una regresión
+`significant_regressions`, `changed_cases` y `method`. `Report.format/1` produce el texto
+de consola o CI sin razones del evaluador ni errores detallados.
+`Report.format/2` los incluye con `include_content: true`.
+`mix exagent.eval --baseline` falla con un `verdict` `:regressed` o una regresión
 significativa, no con una bajada puntual. `Eval.calibration(report, evaluador, etiquetas)` cruza
 los scores con etiquetas humanas por caso o por `{caso, intento}` y devuelve `{:ok, %{n, tp, fp,
 tn, fn, tpr, tnr, balanced_accuracy, tpr_interval, tnr_interval, abstained, grading_errors,
@@ -2048,6 +2054,46 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-26 — Informes de texto Eval sin contenido por defecto (ola 15)
+
+- **Problema.** El ejemplo de puntuación imprimía el texto del revisor. Los mapas
+  y la CLI ya exigían opt-in.
+- **Decisión.** `Report.format/1` muestra nombres de evaluador y diagnósticos
+  portables. `Report.format/2` acepta `include_content: true`.
+- **Alternativa.** Cambiar solo el ejemplo dejaría la fuga en otros consumidores.
+- **Impacto y migración.** Pedir detalle explícitamente. Los informes
+  guardados conservan su formato.
+- **Evidencia.** `eval_test.exs` ejecuta el bloque literal y comprueba ambas
+  opciones. Conserva la prueba de texto inválido al pedir detalle.
+
+### 2026-11-26 — Recuperación del chat antes del acuse de admisión (ola 15)
+
+- **Problema.** Si el navegador perdía el primer LiveView, la URL podía
+  quedarse sin la clave de una admisión ya despachada.
+- **Decisión.** El servidor prepara la clave. El hook guarda nonce y caducidad
+  por conversación en la pestaña antes del envío. El remonte consulta el
+  recibo o el terminal raíz correlacionado antes de habilitar Send.
+- **Alternativa.** Esperar al error para escribir la URL deja ese intervalo
+  sin evidencia en el navegador.
+- **Impacto y migración.** Portar el hook y sus handlers al chat generado.
+  El presupuesto de entrada sigue aplicándose al reenvío con clave.
+  Consultar `Server.receipt/2` evita reenviar los bytes de la petición.
+- **Evidencia.** `gen-live` corta el LiveView antes del acuse y comprueba un
+  único turno. La sonda del hook comprueba la escritura previa al envío.
+  `server_admission_test.exs` contrasta el reenvío y la consulta.
+
+### 2026-11-26 — Barreras de admisión y drenaje de Flow (ola 15)
+
+- **Problema.** Retener dos comandos de claim hasta expirar sus leases
+  reproduce cero ganadores. El Store rechaza los dos y conserva la revisión.
+- **Decisión.** Ambos resumidores leen la misma revisión antes de emitir el
+  lease. El drenaje espera la salida de A antes de liberar B. La fixture
+  simula la caducidad al probar la recuperación de un escritor detenido.
+- **Alternativa.** Aumentar la espera de las barreras no establece causalidad.
+- **Impacto y migración.** Cambia la sincronización de la suite offline.
+- **Evidencia.** Las pruebas exigen un éxito, un conflicto CAS y una sola
+  serie de callbacks. En drenaje comprueban el terminal y el cierre de A.
 
 ### 2026-11-25 — Sincronización de las pruebas de drenaje de Flow
 

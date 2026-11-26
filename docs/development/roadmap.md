@@ -13,6 +13,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Correcciones de QA (ola 15).** El texto de Eval pide opt-in de
+  contenido. El chat guarda y recupera la clave en la pestaña antes de
+  admitir otro turno. El reenvío con clave respeta el presupuesto de
+  entrada. Flow sincroniza los claims antes de emitir su lease y observa
+  el fin de la rama drenada. Los Repos de prueba heredan la conexión
+  configurada. Evidencia en `eval_test.exs`, `server_admission_test.exs`,
+  las dos suites de Flow, PostgreSQL privado y `gen-live`.
+
 - **Identidad de invocación (ola 14, punto 1).** `call_ref` liga run,
   petición al modelo y llamada. Los eventos, el dashboard y la
   observabilidad comparten la referencia. C7 reconstruye las referencias
