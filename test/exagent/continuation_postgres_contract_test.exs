@@ -55,15 +55,25 @@ defmodule ExAgent.ContinuationPostgresContractTest do
      end, {:ok, %{rows: rows}}}
   end
 
-  defp transaction_prefix(rows, now),
+  defp subject_step(phase \\ "open") do
+    {:ok, id} = RuntimeIdentity.key("tenant-a", :agent, "conversation")
+    digest = :crypto.hash(:sha256, id) |> Base.encode16(case: :lower)
+    marker = "retention_subject:" <> digest
+
+    {fn sql, params -> sql =~ "FOR SHARE" and params == [marker] end, {:ok, %{rows: [[phase]]}}}
+  end
+
+  defp locked_root(rows),
     do: [
       step("SET LOCAL statement_timeout", []),
-      step("FOR UPDATE", rows),
-      schema_step([[now, true]])
+      subject_step(),
+      step("FOR UPDATE", rows)
     ]
 
+  defp transaction_prefix(rows, now), do: locked_root(rows) ++ [schema_step([[now, true]])]
+
   test "missing SQL 4 stops both interfaces before an update or a page read" do
-    Repo.script([step("SET LOCAL", []), step("FOR UPDATE", []), schema_step([[1_000, false]])])
+    Repo.script(locked_root([]) ++ [schema_step([[1_000, false]])])
 
     assert {:error, {:store_migration_required, 4}} =
              Store.transition(store(), :agent, "conversation", :absent, create())
@@ -76,6 +86,18 @@ defmodule ExAgent.ContinuationPostgresContractTest do
     assert {:error, {:store_migration_required, 4}} = Continuation.list_runs(store())
     assert Repo.remaining() == []
     refute_received {:sql, "SELECT key, continuation_header" <> _, _}
+  end
+
+  test "a sealed subject rejects a new record before locking the journal" do
+    Repo.script([step("SET LOCAL statement_timeout", []), subject_step("sealed")])
+
+    assert {:error, :subject_erased} =
+             Store.transition(store(), :agent, "conversation", :absent, create())
+
+    assert_receive {:rolled_back, :subject_erased}
+    refute_received {:sql, "INSERT" <> _, _}
+    refute_received :commit
+    assert Repo.remaining() == []
   end
 
   test "unscoped listing sends the physical reserved prefix as a query parameter" do
@@ -318,7 +340,7 @@ defmodule ExAgent.ContinuationPostgresContractTest do
   test "legacy writes and deletes protect an atomic record under the row lock" do
     {:ok, bytes} = Record.encode(ready(), key())
 
-    Repo.script([step("SET LOCAL", []), step("FOR UPDATE", [[bytes]])])
+    Repo.script(locked_root([[bytes]]))
 
     assert {:error, :atomic_record_required} =
              Store.save_agent_snapshot(
@@ -329,7 +351,7 @@ defmodule ExAgent.ContinuationPostgresContractTest do
     assert_receive {:rolled_back, :atomic_record_required}
     refute_receive {:sql, "UPDATE" <> _, _}
 
-    Repo.script([step("SET LOCAL", []), step("FOR UPDATE", [[bytes]])])
+    Repo.script(locked_root([[bytes]]))
 
     assert {:error, :atomic_record_required} =
              Store.delete_agent_snapshot(store(), "conversation")
@@ -341,15 +363,16 @@ defmodule ExAgent.ContinuationPostgresContractTest do
   test "legacy delete of initially absent row cannot erase a concurrently created envelope" do
     {:ok, bytes} = Record.encode(ready(), key())
 
-    Repo.script([
-      step("SET LOCAL", []),
-      step("FOR UPDATE", []),
-      {fn sql, [_, nil] ->
-         sql =~ "DELETE" and sql =~ ~s|data COLLATE "C" = $2| and
-           sql =~ "RETURNING key"
-       end, {:ok, %{rows: []}}},
-      step("FOR UPDATE", [[bytes]])
-    ])
+    Repo.script(
+      locked_root([]) ++
+        [
+          {fn sql, [_, nil] ->
+             sql =~ "DELETE" and sql =~ ~s|data COLLATE "C" = $2| and
+               sql =~ "RETURNING key"
+           end, {:ok, %{rows: []}}},
+          step("FOR UPDATE", [[bytes]])
+        ]
+    )
 
     assert {:error, :atomic_record_required} =
              Store.delete_agent_snapshot(store(), "conversation")

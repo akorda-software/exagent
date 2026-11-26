@@ -85,6 +85,19 @@ defmodule ExAgent.Memory.Postgres do
   def store(config, scope, expected, files),
     do: compare_and_swap(conf(config), scope, expected, files)
 
+  @impl true
+  @doc false
+  def erase_scope(config, scope) do
+    {repo, table, _} = conf(config)
+
+    if repo.in_transaction?() do
+      {:error, :transactional_erasure}
+    else
+      with {:ok, _} <- private_query(repo, "DELETE FROM #{table} WHERE scope = $1", [scope]),
+           do: :deleted
+    end
+  end
+
   defp compare_and_swap(_config, _scope, expected, _files)
        when is_integer(expected) and expected > @max_bigint,
        do: {:error, :conflict}

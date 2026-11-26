@@ -24,6 +24,10 @@ defmodule ExAgent.Tool.ResultStore do
   @callback fetch(term(), scope(), ref_id()) ::
               {:ok, String.t()} | {:error, :expired | :unavailable}
 
+  @doc "Erase all results for one run in this store for `ExAgent.Retention.erase/3`."
+  @callback erase_run(term(), scope()) :: ExAgent.Retention.outcome() | {:error, term()}
+  @optional_callbacks erase_run: 2
+
   @doc false
   def valid?({mod, _}) when is_atom(mod),
     do:

@@ -1652,6 +1652,68 @@ defmodule ExAgent.DurableJobsTest do
       assert %{success: 0} = drain()
       refute_received :effect
     end
+
+    test "subject erasure redacts the admission and fences a queued Oban delivery", c do
+      id = Durable.new_id()
+      assert {:ok, ^id} = Durable.start(c.h, id, @ref, "private input")
+      s = Store.scoped(:ets, c.ns)
+
+      assert {:ok, %{jobs: [:deleted], tombstone: :sealed}} =
+               ExAgent.Retention.erase(s, "chat", jobs: [{{Durable, c.h}, id}])
+
+      assert {:cancel, :subject_erased} = perform(c, id)
+      assert %{cancelled: 1, success: 0} = drain()
+      assert {:error, :subject_erased} = Durable.wake(c.h, id)
+      assert {:error, :subject_erased} = Durable.start(c.h, id, @ref, "late input")
+      assert {:error, :not_found} = Continuation.get(Durable.store(c.h), id)
+
+      assert [["pruned", 0, ""]] =
+               TestRepo.query!(
+                 "SELECT phase, octet_length(spec), token FROM exagent_jobs WHERE scope=$1 AND id=$2",
+                 [c.h.scope, id]
+               ).rows
+
+      refute_received :resolved
+      refute_received :effect
+      refute_received :notified
+    end
+
+    test "a job notice with an unconfirmed send retains its receipt for manual resolution", c do
+      id = Durable.new_id()
+      assert {:ok, ^id} = Durable.start(c.h, id, @ref, "private input")
+
+      TestRepo.query!("UPDATE exagent_jobs SET notice='unconfirmed' WHERE scope=$1 AND id=$2", [
+        c.h.scope,
+        id
+      ])
+
+      s = Store.scoped(:ets, c.ns)
+      results = start_supervised!(ExAgent.Tool.ResultStore.ETS)
+      result_scope = "associated-job-run"
+      assert :ok = ExAgent.Tool.ResultStore.ETS.put(results, result_scope, "ref", "private")
+
+      options = [
+        jobs: [{{Durable, c.h}, id}],
+        result_store: [{{ExAgent.Tool.ResultStore.ETS, results}, result_scope}]
+      ]
+
+      assert {:ok,
+              %{
+                jobs: [{:retained, :job_delivery_unconfirmed}],
+                result_store: [{:retained, :job_delivery_unconfirmed}]
+              }} =
+               ExAgent.Retention.erase(s, "chat", options)
+
+      assert {:cancel, :subject_erased} = perform(c, id)
+      assert {:ok, %{notification: "unconfirmed"}} = Durable.status(c.h, id)
+      assert {:ok, "private"} = ExAgent.Tool.ResultStore.ETS.fetch(results, result_scope, "ref")
+      assert :ok = Durable.reconcile_notice(c.h, id, :abandon)
+
+      assert {:ok, %{jobs: [:deleted], result_store: [:deleted]}} =
+               ExAgent.Retention.erase(s, "chat", options)
+
+      assert {:error, :not_found} = Durable.status(c.h, id)
+    end
   end
 
   def observe_query(_, _, meta, {owner, marker}) do

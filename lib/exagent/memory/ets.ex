@@ -69,6 +69,10 @@ defmodule ExAgent.Memory.ETS do
     GenServer.call(table, {:store, scope, expected, files})
   end
 
+  @impl ExAgent.Memory
+  @doc false
+  def erase_scope(table, scope), do: GenServer.call(table, {:erase_scope, scope})
+
   @impl GenServer
   def handle_call({:store, scope, expected, files}, _from, table) do
     current =
@@ -90,5 +94,10 @@ defmodule ExAgent.Memory.ETS do
         :ets.insert(table, {scope, version, files})
         {:reply, {:ok, version}, table}
     end
+  end
+
+  def handle_call({:erase_scope, scope}, _from, table) do
+    :ets.delete(table, scope)
+    {:reply, :deleted, table}
   end
 end

@@ -19,6 +19,18 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   Casos offline de shell, SQL y HTTP, restauración de 2.3 y matriz de
   reanudación con dos nodos, ETS y PostgreSQL privado.
   [Migración](../guides/migration.md#adopt-argument-based-permission-rules)
+- **Borrado por sujeto y diagnóstico de leases (ola 28, propuesta 8 y QA H2).**
+  La API candidata confirma una lápida, drena el dueño y emite un recibo por
+  almacén. La incertidumbre C7 se conserva para conciliación. ETS y
+  PostgreSQL inline y segmentado ejercitan la limpieza y el rechazo de
+  escrituras tardías. Oban cancela entregas retiradas. Recovery avanza
+  después de una proyección huérfana y Doctor identifica su clave.
+  [Migración](../guides/migration.md#erase-a-conversation-by-subject)
+- **Doctor y sobre de contenido (ola 28, propuestas 9 y 10).** Doctor
+  presenta la versión, fecha, antigüedad y redirecciones conocidas de
+  proveedor. La receta del canario conserva los SHAs probados. §8
+  inventaría el control que SQL necesita para un códec del host en 3.x.
+  El códec queda en diseño. [Verificación](verification.md#canario-de-reqllm-main)
 
 - **Matriz C7 y propiedades del reductor (ola 26, riesgo 2).**
   La admisión de agente, delegado, Composition y Flow comparte

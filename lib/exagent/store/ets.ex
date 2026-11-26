@@ -36,6 +36,7 @@ defmodule ExAgent.Store.ETS do
   alias ExAgent.Server.Snapshot
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
   alias ExAgent.Continuation.{Record, RecoveryIndex, RunHeader, Storage, Transition}
+  alias ExAgent.Retention.Subject
   alias ExAgent.RuntimeIdentity
   alias ExAgent.Store.ETS.Admissions
 
@@ -220,6 +221,23 @@ defmodule ExAgent.Store.ETS do
   end
 
   @impl true
+  @doc false
+  def retention_subject(table, {namespace, id}, :status) do
+    with {:ok, encoded} <- RuntimeIdentity.key(namespace, :agent, id),
+         do: {:ok, subject_phase(table, encoded)}
+  end
+
+  def retention_subject(table, {namespace, id}, action) do
+    with owner when is_pid(owner) <- record_owner(table),
+         {:ok, encoded} <- RuntimeIdentity.key(namespace, :agent, id) do
+      GenServer.call(owner, {:retention_subject, {namespace, :agent, id}, encoded, action})
+    else
+      nil -> {:error, :unsupported_store_capability}
+      {:error, _} = error -> error
+    end
+  end
+
+  @impl true
   def transition(table, key, expected, command) do
     case record_owner(table) do
       nil -> {:error, :unsupported_store_capability}
@@ -381,11 +399,22 @@ defmodule ExAgent.Store.ETS do
 
   @impl true
   def handle_call(
-        {:turn_admission, physical, key, action},
+        {:turn_admission, {:admission, id} = physical, key, action},
         _from,
         {table, _headers, _clock} = state
       ) do
-    {:reply, Admissions.access(table, physical, key, action), state}
+    reply =
+      with :ok <- Subject.allow(subject_phase(table, id), {:admission, action}),
+           do: Admissions.access(table, physical, key, action)
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:retention_subject, key, id, action}, _from, {table, headers, _} = state) do
+    reply =
+      ExAgent.Store.protect(fn -> retain_subject(table, headers, key, id, action) end, :load)
+
+    {:reply, reply, state}
   end
 
   def handle_call(
@@ -452,7 +481,8 @@ defmodule ExAgent.Store.ETS do
     reply =
       ExAgent.Store.protect(
         fn ->
-          with :ok <- snapshot_writable(lookup(table, key), binary) do
+          with :ok <- snapshot_subject(table, key),
+               :ok <- snapshot_writable(lookup(table, key), binary) do
             write(table, key, binary, if(match?({:agent, _}, key), do: :snapshot))
             update_header(headers, key, revision)
             :ok
@@ -473,6 +503,12 @@ defmodule ExAgent.Store.ETS do
       ExAgent.Store.protect(
         fn ->
           with {:ok, physical} <- Record.key(key),
+               {:agent, id} = physical,
+               :ok <-
+                 Subject.allow(
+                   subject_phase(table, id),
+                   {:transition, Subject.operation(command)}
+                 ),
                {:ok, current} <- Storage.checked_record(lookup(table, physical), key),
                {:ok, {result, binary}} <-
                  Transition.apply_checked(
@@ -502,6 +538,42 @@ defmodule ExAgent.Store.ETS do
       )
 
     {:reply, reply, state}
+  end
+
+  defp snapshot_subject(table, {:agent, id}),
+    do: Subject.allow(subject_phase(table, id), :snapshot)
+
+  defp snapshot_subject(_, _), do: :ok
+
+  defp subject_phase(table, id) do
+    if RuntimeIdentity.reserved?(id) do
+      :ets.lookup_element(table, {:retention, Subject.key(id)}, 2, :open)
+    else
+      :open
+    end
+  end
+
+  defp retain_subject(table, _, _, id, :fence) do
+    phase = if subject_phase(table, id) == :sealed, do: :sealed, else: :closing
+    :ets.insert(table, {{:retention, Subject.key(id)}, phase})
+    {:ok, phase}
+  end
+
+  defp retain_subject(table, headers, {namespace, :agent, _} = key, id, :erase) do
+    physical = {:agent, id}
+
+    with true <- subject_phase(table, id) in [:closing, :sealed] or {:error, :missing_fence},
+         {:ok, outcome, phase, record} <- Subject.erasure(lookup(table, physical), key, id) do
+      if outcome == :deleted do
+        :ets.delete(table, physical)
+        Admissions.erase(table, id)
+        update_header(headers, physical, nil)
+        update_recovery(headers, namespace, physical, record, nil)
+      end
+
+      :ets.insert(table, {{:retention, Subject.key(id)}, phase})
+      {:ok, %{phase: phase, outcome: outcome}}
+    end
   end
 
   defp update_header(headers, {:agent, key}, revision) do

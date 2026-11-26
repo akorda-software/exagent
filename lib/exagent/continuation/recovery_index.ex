@@ -3,6 +3,7 @@ defmodule ExAgent.Continuation.RecoveryIndex do
 
   alias ExAgent.Continuation.{Record, RunHeader, Storage}
   alias ExAgent.RuntimeIdentity
+  alias ExAgent.Store.Postgres.Leases
 
   # A pass picks up ready and uncertain states created by a previous pass.
   # Only callers asking to wake recovered revisions read the ready range.
@@ -39,15 +40,32 @@ defmodule ExAgent.Continuation.RecoveryIndex do
   def page(rows, namespace, limit, now, segments?) do
     {page, lookahead} = Enum.split(rows, limit)
 
-    with {:ok, items} <- ExAgent.Store.Inventory.collect(page, &header(&1, namespace, segments?)) do
+    with {:ok, entries} <-
+           ExAgent.Store.Inventory.collect(page, &header(&1, namespace, segments?)) do
+      {issues, items} = Enum.split_with(entries, &is_map_key(&1, :reason))
+
       cursor =
         if lookahead != [] do
           {at, key, _} = List.last(page)
           {at, key}
         end
 
-      {:ok, %{items: items, cursor: cursor, now: now}}
+      {:ok, %{items: items, issues: issues, cursor: cursor, now: now}}
     end
+  end
+
+  def lease_issue(key, "orphan_lease"), do: %{key: key, reason: :orphan_lease}
+  def lease_issue(key, "unexpected_lease"), do: %{key: key, reason: :unexpected_lease}
+
+  def valid_issue?(%{key: "continuation_lease:" <> root, reason: reason} = issue, namespace)
+      when reason in [:orphan_lease, :unexpected_lease],
+      do: map_size(issue) == 2 and Storage.scan_position?(root, namespace)
+
+  def valid_issue?(_, _), do: false
+
+  defp header({at, key, {:lease_issue, issue}}, namespace, _) when at >= 0 do
+    report = lease_issue(Leases.key(key), issue)
+    if valid_issue?(report, namespace), do: {:ok, report}, else: {:error, :invalid_record}
   end
 
   defp header({at, "agent:" <> id, bytes}, namespace, segments?) do

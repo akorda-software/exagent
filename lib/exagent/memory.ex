@@ -107,7 +107,12 @@ defmodule ExAgent.Memory do
   """
   @callback validate(config :: term()) :: :ok | {:error, term()}
 
-  @optional_callbacks validate: 1
+  @doc "Erase an exact storage scope for `ExAgent.Retention.erase/3` after its writers quiesce."
+  @doc stability: :candidate
+  @callback erase_scope(config :: term(), scope()) ::
+              ExAgent.Retention.outcome() | {:error, term()}
+
+  @optional_callbacks validate: 1, erase_scope: 2
 
   @attempts 8
 

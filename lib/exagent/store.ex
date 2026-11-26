@@ -144,6 +144,7 @@ defmodule ExAgent.Store do
     load_record: 2,
     transition: 4,
     turn_admission: 4,
+    retention_subject: 3,
     scan_records: 3,
     scan_recovery: 5,
     recovery_clock: 1
@@ -167,6 +168,20 @@ defmodule ExAgent.Store do
   @doc false
   @callback turn_admission(term(), {String.t(), String.t()}, {integer(), binary()}, term()) ::
               {:ok, {:new | :existing, map()}} | {:error, term()}
+
+  @doc """
+  Implement the candidate subject erasure protocol for `ExAgent.Retention.erase/3`.
+  `:status` reads the phase. `:fence` commits a closing tombstone before replying and
+  refuses new execution and admissions while allowing already admitted work to finish.
+  `:erase` atomically checks the journal and removes the snapshot, journal, segments
+  and turn receipts that share the subject. It retains active claims and unconfirmed
+  effects. A sealed subject allows only administrative reconciliation and closure.
+  """
+  @doc stability: :candidate
+  @callback retention_subject(term(), {String.t(), String.t()}, :status | :fence | :erase) ::
+              {:ok, :open | :closing | :sealed}
+              | {:ok, %{phase: :closing | :sealed, outcome: ExAgent.Retention.outcome()}}
+              | {:error, term()}
 
   # Confirm both the record and the receipt in one transaction. Each advances
   # the expected revision by one. Replay returns the original receipt and the
@@ -280,18 +295,21 @@ defmodule ExAgent.Store do
            function_exported?(mod, :scan_recovery, 5) or {:error, :unsupported_store_capability},
          {:ok, position} <- Cursor.decode(cursor, store, namespace, query),
          {:ok, after_key} <- RecoveryIndex.decode(position, namespace),
-         {:ok, %{items: items, cursor: next, now: now}} <-
+         {:ok, %{items: items, cursor: next, now: now} = page} <-
            protect(
              fn -> mod.scan_recovery(config, namespace, limit, after_key, include_ready?) end,
              :load
            ),
          true <- is_list(items) and length(items) <= limit,
+         issues = Map.get(page, :issues, []),
+         true <- is_list(issues) and length(items) + length(issues) <= limit,
          true <- RecoveryIndex.position?(next, namespace),
          true <- is_nil(next) or (is_nil(after_key) or next > after_key),
          true <- Record.timestamp?(now),
-         true <- Enum.all?(items, &RunHeader.valid_summary?/1) do
+         true <- Enum.all?(items, &RunHeader.valid_summary?/1),
+         true <- Enum.all?(issues, &RecoveryIndex.valid_issue?(&1, namespace)) do
       cursor = Cursor.encode(RecoveryIndex.encode(next), store, namespace, query)
-      {:ok, %{items: items, cursor: cursor, now: now}}
+      {:ok, %{items: items, issues: issues, cursor: cursor, now: now}}
     else
       {:error, _} = error -> error
       %{continuation: :none} -> {:error, :unsupported_store_capability}

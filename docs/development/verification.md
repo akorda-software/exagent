@@ -134,6 +134,34 @@ ExUnit. Devuelve un código distinto de cero ante cualquier fallo. Descarta la
 copia al salir y deja los logs en la ruta impresa. La conexión de red sirve
 para resolver dependencias. Las pruebas omiten proveedores reales y PostgreSQL.
 
+Para programarlo semanalmente, usa una copia de verificación con tooling
+preparado y guarda el siguiente script como `/srv/ci/exagent/run-reqllm-canary`.
+El planificador puede ejecutar `bash /srv/ci/exagent/run-reqllm-canary` los
+lunes con `0 6 * * 1`. Conserva los recibos de éxito y de fallo.
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+cd /srv/ci/exagent/checkout
+archive=/srv/ci/exagent/canary-receipts
+mkdir -p -- "$archive"
+run=$(mktemp -d "$archive/$(date -u +%F).XXXXXXXX")
+exit_code=0
+bin/check-req-llm-main > "$run/canary.log" 2>&1 || exit_code=$?
+logs=$(sed -n 's/^ReqLLM main canary\. Logs in //p' "$run/canary.log")
+if [[ -n "$logs" && -d "$logs" ]]; then
+  cp -a -- "$logs/." "$run/"
+fi
+printf '%s\n' "$exit_code" > "$run/exit.txt"
+exit "$exit_code"
+```
+
+El archivo `req-llm-main.txt` identifica el commit upstream que el canario
+resolvió y `exagent-head.txt` el commit del checkout. Usa una copia limpia
+para que ese SHA identifique las fuentes probadas. Si la resolución falla
+antes de obtener el SHA upstream, el log y el código de salida conservan
+el fallo de la ejecución.
+
 ## Cómo leer el resultado
 
 Cada ejecución deja su evidencia en `.exagent-local/checks/<timestamp>-<pid>/`:

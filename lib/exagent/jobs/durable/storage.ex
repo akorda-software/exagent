@@ -226,6 +226,26 @@ if Code.ensure_loaded?(Oban) do
       )
     end
 
+    def erase_admission(h, id, expires) do
+      # Invalidate the job token together with its contents. An in-flight notice
+      # must either acquire its send receipt first or observe this retirement.
+      sql = """
+      INSERT INTO exagent_jobs AS job (scope, id, token, spec, expires_at, phase, notice)
+      VALUES ($1, $2, '', ''::bytea, $3, 'pruned', '')
+      ON CONFLICT (scope, id) DO UPDATE
+      SET phase = 'pruned', spec = ''::bytea, token = '', starting_until = NULL,
+          held_revision = NULL, notice = '', result_export = NULL
+      WHERE job.notice NOT IN ('sending', 'unconfirmed')
+        AND job.result_export IS DISTINCT FROM 'sending'
+      """
+
+      case query(h, sql, [h.scope, id, expires]) do
+        {:ok, %{num_rows: 1}} -> :deleted
+        {:ok, %{num_rows: 0}} -> {:retained, :job_delivery_unconfirmed}
+        {:error, _} = error -> error
+      end
+    end
+
     defp update(h, row, assignment, condition, args) do
       sql =
         "UPDATE exagent_jobs SET #{assignment} WHERE scope = $1 AND id = $2 AND token = $3 AND #{condition}"

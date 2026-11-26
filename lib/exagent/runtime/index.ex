@@ -17,6 +17,19 @@ defmodule ExAgent.Runtime.Index do
     end
   end
 
+  def track_server(nil, _id), do: :ok
+
+  def track_server(namespace, id) do
+    {:ok, _} = Registry.register(ExAgent.Runtime.Registry, {:retention_owner, namespace, id}, nil)
+    :ok
+  end
+
+  def server_owners(namespace, id) do
+    for {pid, _} <-
+          Registry.lookup(ExAgent.Runtime.Registry, {:retention_owner, namespace, id}),
+        do: pid
+  end
+
   def list(kinds, opts) do
     namespace =
       if Keyword.has_key?(opts, :namespace),
@@ -50,7 +63,7 @@ defmodule ExAgent.Runtime.Index do
   def init(_) do
     :ets.new(__MODULE__, [:named_table, :protected, read_concurrency: true])
     # The Registry owns membership across a restart of the bounded query index.
-    for {kind, pid, entry} <-
+    for {kind, pid, {_, _, _} = entry} <-
           Registry.select(ExAgent.Runtime.Registry, [{{:_, :_, :_}, [], [:"$_"]}]) do
       insert(pid, kind, entry)
     end

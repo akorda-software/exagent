@@ -218,6 +218,7 @@ defmodule ExAgent.Server.Admission do
               :idempotency_expiry_out_of_range,
               :idempotency_conflict,
               :receipt_limit,
+              :subject_erased,
               :invalid_record
             ],
        do: error

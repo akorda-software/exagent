@@ -23,6 +23,17 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   still restore. Upgrade readers before writing the new formats.
   [Migration](guides/migration.md#adopt-argument-based-permission-rules)
 
+- The candidate `ExAgent.Retention.erase/3` drains a scoped conversation,
+  fences redelivery and returns per-store outcomes. Uncertain effects keep
+  their journal for reconciliation. PostgreSQL Recovery skips invalid lease
+  projections and reports their keys. Doctor detects them on demand.
+  [Migration](guides/migration.md#erase-a-conversation-by-subject)
+- Doctor reports the installed LLMDB version, snapshot date and a configurable
+  age warning. Known Google Gemini Developer API redirects have their own row.
+  The ReqLLM main canary recipe archives the tested SHAs. The persistence
+  design records which control fields a future host content codec must expose.
+  [Migration](guides/migration.md#read-doctors-catalogue-and-redirect-checks)
+
 - CodeMode binds nested arguments and reports the affected step when a
   program stops. A failed batch exposes confirmed step effects in the host
   run error. Durable Servers reject CodeMode at startup. Doctor's

@@ -14,6 +14,60 @@ defmodule ExAgent.DoctorTest do
 
   defp check(report, id), do: Enum.find(report.checks, &(&1.id == id))
 
+  test "reports the catalogue generation date and configurable age warning" do
+    report = Doctor.report(:exagent, model: "openai:gpt-4o", catalogue_max_age_days: 0)
+
+    assert %{
+             required: false,
+             status: status,
+             details: %{version: version, generated_at: date, age_days: age, max_age_days: 0}
+           } =
+             check(report, "model.catalogue")
+
+    assert version == to_string(Application.spec(:llm_db, :vsn))
+    assert {:ok, generated, _} = DateTime.from_iso8601(date)
+    assert age == Date.diff(Date.utc_today(), DateTime.to_date(generated))
+    assert status == if(age > 0, do: :warning, else: :ok)
+    assert report.status == :ok
+
+    assert_raise Mix.Error, ~r/nonnegative integer/, fn ->
+      Doctor.report(:exagent, catalogue_max_age_days: -1)
+    end
+  end
+
+  test "reports known Google Developer API redirects without selecting a different model" do
+    for {id, replacement} <- [
+          {"gemini-2.5-pro", "gemini-3.8-flash"},
+          {"gemini-2.5-flash", "gemini-3.5-flash-lite"}
+        ] do
+      report = Doctor.report(:exagent, model: "google:" <> id)
+      state = if Date.before?(Date.utc_today(), ~D[2026-12-01]), do: :scheduled, else: :effective
+
+      assert %{
+               status: :warning,
+               required: false,
+               details: %{
+                 provider: :google,
+                 model: ^id,
+                 replacement: ^replacement,
+                 effective_at: "2026-12-01",
+                 state: ^state
+               }
+             } =
+               check(report, "model.provider_redirect")
+    end
+
+    refute check(
+             Doctor.report(:exagent, model: "google_vertex:gemini-2.5-pro"),
+             "model.provider_redirect"
+           )
+
+    refute check(
+             Doctor.report(:exagent, model: "google:gemini-2.5-flash-lite"),
+             "model.provider_redirect"
+           )
+  end
+
   test "an unlisted model stays unverified without echoing the argument in a running VM" do
     private = "unlisted-private-test-id"
 
@@ -69,7 +123,13 @@ defmodule ExAgent.DoctorTest do
     File.rename!(source <> "s", source)
 
     assert {_, 0} = mix(["compile", "--no-deps-check", "--no-listeners"], consumer)
-    {out, 0} = mix(["exagent.doctor", "--model", "openai:gpt-4o", "--json"], consumer)
+
+    {out, 0} =
+      mix(
+        ["exagent.doctor", "--model", "openai:gpt-4o", "--catalogue-max-age-days", "5", "--json"],
+        consumer
+      )
+
     refute out =~ "private-test-value"
     %{"schema_version" => 1, "status" => "ok", "checks" => checks} = Jason.decode!(out)
     rows = Map.new(checks, &{&1["id"], &1})
@@ -85,6 +145,7 @@ defmodule ExAgent.DoctorTest do
 
     assert rows["model.r1_2"]["status"] == "unverified"
     assert rows["model.credentials"]["status"] == "ok"
+    assert rows["model.catalogue"]["details"]["max_age_days"] == 5
     refute rows["model.lifecycle"]
     assert rows["req_llm.finch.configuration"]["status"] == "ok"
     assert rows["req_llm.finch.runtime"]["status"] == "unverified"

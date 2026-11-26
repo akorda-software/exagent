@@ -70,8 +70,9 @@ defmodule ExAgent.Store.Postgres do
   alias ExAgent.Server.{Admission, Snapshot}
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
   alias ExAgent.Continuation.{Lease, Record, RunHeader, Storage, Transition}
+  alias ExAgent.Retention.Subject
   alias ExAgent.RuntimeIdentity
-  alias ExAgent.Store.Postgres.{Admissions, Leases, Segments}
+  alias ExAgent.Store.Postgres.{Admissions, Leases, Retention, Segments}
   alias ExAgent.Store.Postgres.Recovery, as: RecoveryScan
 
   @default_table "exagent_snapshots"
@@ -118,6 +119,12 @@ defmodule ExAgent.Store.Postgres do
   def validate_config!(config) do
     {_, _, segments?} = conf(config)
     if segments?, do: :segments, else: :inline
+  end
+
+  @doc false
+  def same_storage?(a, b) do
+    {repo, table, _} = conf(a)
+    match?({^repo, ^table, _}, conf(b))
   end
 
   # ----- agents -------------------------------------------------------------
@@ -454,7 +461,8 @@ defmodule ExAgent.Store.Postgres do
     physical = Storage.physical({kind, id})
 
     transaction(repo, fn ->
-      with {:ok, {current, refs}} <- lock_snapshot(db, physical, binary),
+      with :ok <- Retention.admit(db, physical, :snapshot),
+           {:ok, {current, refs}} <- lock_snapshot(db, physical, binary),
            :ok <- snapshot_successor(current, binary, kind, id, revision) do
         if is_nil(current) and not segments? do
           {:ok, :ok}
@@ -497,7 +505,8 @@ defmodule ExAgent.Store.Postgres do
 
   defp delete_legacy({repo, table, segments?} = db, key) do
     transaction(repo, fn ->
-      with {:ok, {binary, _}} <- lock_document(db, key),
+      with :ok <- Retention.admit(db, key, :snapshot),
+           {:ok, {binary, _}} <- lock_document(db, key),
            :ok <- Storage.legacy_writable(binary),
            {:ok, %{rows: rows}} <- delete_snapshot_row(repo, table, key, binary, segments?) do
         case rows do
@@ -542,6 +551,38 @@ defmodule ExAgent.Store.Postgres do
     do: %{continuation: :atomic, durability: :durable, snapshot_cas: true}
 
   @impl true
+  @doc false
+  def retention_subject(config, {namespace, id}, action) do
+    db = conf(config)
+
+    with {:ok, encoded} <- RuntimeIdentity.key(namespace, :agent, id) do
+      case action do
+        :status -> Retention.status(db, encoded)
+        _ -> mutate_retention(db, {namespace, :agent, id}, encoded, action)
+      end
+    end
+  end
+
+  defp mutate_retention({repo, _, _} = db, key, id, action) do
+    if repo.in_transaction?() do
+      {:error, {:unsupported, :transactional_delivery}}
+    else
+      transaction(repo, fn ->
+        case action do
+          :fence ->
+            Retention.fence(db, id)
+
+          :erase ->
+            with :ok <- Retention.lock_fence(db, id),
+                 {:ok, {bytes, _}} <- lock_document(db, agent_key(id)),
+                 {:ok, outcome, phase, _} <- Subject.erasure(bytes, key, id),
+                 do: Retention.finish(db, id, outcome, phase)
+        end
+      end)
+    end
+  end
+
+  @impl true
   def load_record(config, key) do
     {repo, table, segments?} = conf(config)
     {source, fields} = record_projection(table, segments?)
@@ -576,34 +617,45 @@ defmodule ExAgent.Store.Postgres do
 
   @impl true
   def turn_admission(config, {namespace, id}, key, action) do
-    {repo, table, _} = conf(config)
+    db = conf(config)
 
     with true <- Admission.valid_request?(key, action),
          {:ok, encoded} <- RuntimeIdentity.key(namespace, :agent, id) do
-      admission_action(repo, table, "admission:" <> encoded, key, action)
+      admission_action(db, encoded, key, action)
     else
       false -> {:error, :invalid_command}
       {:error, _} = error -> error
     end
   end
 
-  defp admission_action(repo, table, physical, key, :lookup) do
-    case Admissions.lookup(repo, table, physical, key) do
-      {:advance, now} -> update_admission(repo, table, physical, key, :lookup, now)
-      reply -> reply
+  defp admission_action({repo, table, _} = db, id, key, :lookup) do
+    with {:ok, phase} <- Retention.status(db, id),
+         :ok <- Subject.allow(phase, {:admission, :lookup}) do
+      case Admissions.lookup(repo, table, "admission:" <> id, key) do
+        {:advance, now} -> update_admission(db, id, key, :lookup, now)
+        reply -> reply
+      end
     end
   end
 
-  defp admission_action(repo, table, physical, key, action),
-    do: update_admission(repo, table, physical, key, action, 0)
+  defp admission_action(db, id, key, action), do: update_admission(db, id, key, action, 0)
 
-  defp update_admission(repo, table, physical, key, action, observed) do
+  defp update_admission({repo, table, _} = db, id, key, action, observed) do
     # A new receipt, cancellation or higher expiry floor must survive the reply.
     if repo.in_transaction?() do
       {:error, {:unsupported, :transactional_delivery}}
     else
       case transaction(repo, fn ->
-             Admissions.locked_action(repo, table, physical, key, action, observed)
+             with :ok <- Retention.admit(db, agent_key(id), {:admission, action}),
+                  do:
+                    Admissions.locked_action(
+                      repo,
+                      table,
+                      "admission:" <> id,
+                      key,
+                      action,
+                      observed
+                    )
            end) do
         {:ok, reply} -> reply
         {:error, _} = error -> error
@@ -621,7 +673,8 @@ defmodule ExAgent.Store.Postgres do
       horizon = command["payload"]["lease_until"]
 
       transaction(repo, horizon, fn ->
-        with :ok <- Leases.lock_root(repo, table, physical),
+        with :ok <- Retention.admit(db, physical, {:transition, "renew_lease"}),
+             :ok <- Leases.lock_root(repo, table, physical),
              {:ok, {lease, now}} <- locked_lease(db, physical, key),
              {:ok, until_ms} <- Lease.extend(lease, command, now),
              :ok <- Leases.write(repo, table, physical, %{lease | "lease_until" => until_ms}) do
@@ -639,7 +692,8 @@ defmodule ExAgent.Store.Postgres do
       physical = Storage.physical(physical)
 
       transaction(repo, fn ->
-        with {:ok, {binary, refs}} <- lock_document(db, physical),
+        with :ok <- Retention.admit(db, physical, {:transition, Subject.operation(command)}),
+             {:ok, {binary, refs}} <- lock_document(db, physical),
              {:ok, {current, lease?}} <- locked_record(db, physical, binary, key) do
           transition_locked(db, physical, key, current, refs, expected, command, lease?)
         end
@@ -890,8 +944,9 @@ defmodule ExAgent.Store.Postgres do
   end
 
   @doc """
-  Verify SQL migration 6 and that claimed runs have lease projections.
-  This read-only check uses run headers and lease keys.
+  Verify SQL migration 6 and matching claimed roots and lease projections.
+  This read-only check uses run headers and lease keys. It reports the first
+  orphaned or unexpected lease's physical key.
   """
   @spec check_recovery_schema(module() | {module(), keyword()}) :: :ok | {:error, term()}
   def check_recovery_schema(config) do

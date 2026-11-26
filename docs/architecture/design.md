@@ -160,7 +160,7 @@ changelog. Los contratos públicos nuevos parten como candidatos.
 | Runtime y eventos | `Server`, `Server.Snapshot`, `AgentSupervisor`, `Conversations`, `Conversations.Registry`, `Runtime`, `PubSub`, `PubSub.Local`, `PubSub.None`, `PubSub.Phoenix`, `Event`, `Telemetry` | `Steering` |
 | Chat y transportes | — | `Chat`, `Chat.Reader`, `Chat.SSE`, `Chat.AISDK` |
 | Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy`, `Session.TurnPolicy.Initiative`, `Session.TurnPolicy.RoundRobin`, `Session.TurnPolicy.SupervisorPolicy`, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
-| Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Store.ContractCase`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Jobs.Durable.recovery/2` |
+| Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Store.ContractCase`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Jobs.Durable.recovery/2`, `Retention` |
 | Contexto | `Memory`, `Memory.ETS`, `Memory.Postgres`, `Skill`, `Skills`, `Skills.Gate`, `Skills.Restore` | `Compaction`, `Compaction.Summary`, `Compaction.Memo`, `Compaction.ClearToolResults`, `Plan`, `Workspace`, `Workspace.Backend`, `Workspace.Directory`, `Workspace.Memory`, `Workspace.Results`, `Workspace.Scratch` |
 | MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `MCP.Client.Tasks`, `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory` |
 | Pruebas y evaluación | `Eval.Online` con su cola local | `Case`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Online.Durable`, `Eval.Report`, `Eval.Result`, `Eval.Scenario`, `Eval.Suite`, `Fixture`, `Testing` |
@@ -825,6 +825,14 @@ También informa de un modelo deprecado sin fecha y de fechas inválidas.
 La fila es opcional. Proyecta el ID canónico, el estado, la fecha y el reemplazo
 cuando constan. El resultado general conserva el dictamen de las comprobaciones
 obligatorias. Un modelo ajeno al catálogo carece de evidencia de retirada.
+
+`model.catalogue` muestra la versión instalada de LLMDB y cuándo se generó su
+snapshot local. La edad usa días UTC y el aviso es opcional. El umbral por
+defecto es 30 días y admite configuración del host y un override en CLI.
+`model.provider_redirect` identifica el destino y la fecha de una redirección
+documentada por el proveedor. Los datos de admisión siguen siendo los del perfil
+seleccionado. Doctor puede avisar de un ID de redirección conocido aunque ya no
+aparezca en el catálogo instalado. [Notas de Google AI Studio](https://aistudio.google.com/docs/changelog)
 
 **Responsabilidad.** Frontera de *una* interacción con el proveedor: el core entrega
 mensajes canónicos y `ModelRequestParameters` y recibe una `Message.Response`
@@ -1961,7 +1969,8 @@ códecs y autorización; el registro solo contiene datos y evidencia.
   la frontera entre agentes y los resultados confirmados del lote en Frame3.
 - `Authority`, `Budget`, `ScopeLedger` (internos): autoridad capturada (límites, políticas, concurrencia y deadline) e intersección con la actual; presupuesto activo; ledger2 por ancestro.
 - `ToolEvidence`, `Outcome`, `OutputResolution`, `ModelRecovery`, `Retry`, `Delegation`, `CompositionRestore` (internos): evidencia raw/final, reconciliación, reintentos y restauración de árboles y composiciones.
-- `ExAgent.Retention` (interno): cotas de bytes y marcador de omisión `version: 1`.
+- `ExAgent.Retention` (candidata): borrado por sujeto. Conserva internamente
+  las cotas de bytes y el marcador de omisión `version: 1`.
 - `ExAgent.CheckpointError`: snapshot no confirmado (`operation`, `reason`, `result`, `revision`).
 
 **Contrato público.**
@@ -2500,6 +2509,80 @@ el corte. Tras sanar, el dueño elegido necesita un claim vigente en PostgreSQL.
   responsabilidad de la aplicación.
 - Las copias en memoria y la serialización son posteriores a la materialización; no hay una cota dura de RAM antes de decodificar.
 - Los callbacks del host que ya han empezado no se interrumpen. Tampoco hay CAS global entre la fila de Session y la del agente.
+
+### Borrado de una conversación por sujeto
+
+El host autoriza `Retention.erase/3` con el Store de la conversación y su ID
+lógico dentro de un namespace. Proporciona el inventario de almacenes
+adicionales con sus claves exactas. Para resultados se usa el ID de run,
+para memoria el ámbito real de almacenamiento y para Jobs el ID del job
+del ámbito autorizado. Las opciones enumeran los almacenes en el orden
+del recibo. La identificación de notas compartidas, runs previos, datos de
+la aplicación y consumidores con copias de eventos pertenece al host.
+
+1. El Store confirma una lápida `:closing` para el sujeto. Impide una
+   nueva activación y un nuevo claim o turno. Las transiciones del dueño
+   actual pueden terminar el trabajo admitido y confirmar cancelaciones.
+2. La operación identifica Servers locales con ese Store y acepta PIDs
+   de dueños remotos conocidos. Cada dueño usa el drenaje por límite de
+   turno, confirma sus cancelaciones y libera su búfer al salir. Una
+   espera sin confirmación conserva los datos con `:drain_unconfirmed`.
+3. Bajo el mismo límite de escritura que el resto del Store, la operación
+   comprueba el diario. Borra raíz, proyecciones de lease, fragmentos y
+   recibos de admisión en una sola mutación del backend. Un claim pendiente
+   deja `:closing`. Una incertidumbre activa o histórica sin reconocer
+   deja el diario, su snapshot y los recibos retenidos. En `:sealed`, se
+   permiten comandos administrativos de conciliación y cierre. La
+   ejecución nueva sigue bloqueada después de un borrado confirmado.
+4. Los backends asociados borran por clave cuando la eliminación primaria
+   está confirmada. Un callback ausente devuelve `:unsupported`. Los
+   Jobs durables mantienen una lápida para la admisión y para su diario.
+   Una notificación o exportación con acuse pendiente conserva su
+   evidencia. Si un Job sigue retenido, sus posibles resultados y notas
+   también esperan. Una entrega Oban que observa la lápida cancela sin
+   resolver la definición ni recrear el run.
+
+PostgreSQL guarda un marcador por clave física en la misma tabla, con una
+huella del identificador. Los escritores con ámbito toman un bloqueo
+compartido sobre el marcador y el borrado lo toma exclusivo. Los vínculos
+de SQL 3 y 5 eliminan fragmentos y filas de recibos. ETS guarda el marcador
+y muta el resto bajo su GenServer. Su duración cubre la vida de la tabla.
+Actualizar todos los escritores antes de activar el borrado protege contra
+versiones que aún no respetan el marcador. Conservar la lápida mientras
+pueda llegar una referencia antigua. El recibo se puede repetir con las
+mismas claves y puede contener resultados parciales. La limpieza de
+copias, backups y otros almacenes de la aplicación tiene su propio alcance.
+
+Una edición manual de PostgreSQL puede dejar proyecciones sin raíz o con
+una raíz fuera de claim. SQL 6 mantiene el orden de página y devuelve esas
+filas con su clave y motivo bajo `:issues`. Recovery las cuenta como
+rechazadas, avanza el cursor y procesa el resto de la página. Doctor
+`--check-recovery` detecta la primera proyección inválida, incluso si aún
+no ha vencido. La verificación usa claves y cabeceras.
+
+### Sobre sellado para el contenido (diseño 3.x)
+
+La futura versión del frame separará un encabezado de control de un payload
+opaco producido por un códec opcional del host. El formato actual se sigue
+escribiendo y leyendo en esta ola. SQL debe poder consultar los siguientes
+campos sin abrir el contenido.
+
+| Consulta | Control en claro |
+|---|---|
+| Inventario, locks y CAS | Clave física del Store con clase, namespace e ID de raíz. Reloj de actualización y discriminador de formato. SQL 2 lee hoy la presencia de `record_version`, el `agent_id` físico y la `revision` del snapshot en `data`. El nuevo encabezado debe cubrir esas lecturas y ligar el cuerpo al CAS. |
+| Listados y Recovery | `continuation_header` contiene versión de cabecera, clave de sujeto, `record_id`, revisión, fecha, estado, pendientes y marca de segmentos. SQL 6 usa el estado en la posición 5 y el namespace derivado de la clave. Un censo por definición usa las referencias versionadas de definición, política y modelo, el tipo de nodo y el estado abierto. |
+| Lease y receipts | SQL 6 lee `lease_until` y la clave de la proyección. El runtime conserva también versión, `record_id`, `owner_id`, `attempt_id`, `fence` y límite para validar la concesión. SQL 5 usa clave de ámbito, clave del recibo, `admission_scope`, `admission_expires_at` y el discriminador del watermark. |
+| Fragmentos y borrado | Padre, referencias ordenadas, clave e ID de cada fragmento, digest y discriminador de manifiesto. SQL junta los bytes por referencia y posición. El marcador de borrado usa la huella de la clave de sujeto y su fase. |
+| Jobs y almacenes asociados | Jobs usa ámbito, ID, token y metadatos de admisión, expiry, fase, lease de inicio, revisión retenida y estados de entrega y exportación. Memory compara ámbito y versión. ResultStore usa huellas de ámbito, run y referencia, expiración y longitud almacenada. |
+
+El payload incluye historial, prompts, instrucciones, razonamiento,
+argumentos, resultados, evidencia de callbacks, metadatos del host y
+datos de ejecución que sólo consume Elixir. El códec y el formato deberán
+autenticar la unión entre cabecera, identidad y payload. El digest de
+fragmentos y la comparación del cuerpo deberán operar sobre los bytes
+sellados. La migración futura requiere lectura de los frames previos,
+pruebas de CAS y recuperación con ambos formatos y una estrategia de
+rotación de claves del host.
 
 ### Respuestas de modelo diferidas (future)
 
@@ -3491,6 +3574,44 @@ Reabrir uno exige una entrada en el registro de decisiones.
   Rerank real queda pendiente de una credencial compatible.
   [Cualificación](../guides/models-and-limits.md#qualify-embeddings-and-rerank)
   [OTel GenAI v0.1.0](https://github.com/open-telemetry/semantic-conventions-genai/blob/v0.1.0/docs/gen-ai/client-embeddings.md)
+
+### 2026-11-26 — Borrado por sujeto y lease huérfano (ola 28, propuesta 8 y QA H2)
+
+- **Problema.** El borrado de snapshots y la poda por fecha dejaban contenido
+  en otros almacenes. Una proyección de lease huérfana bloqueaba su página
+  completa y Doctor seguía confirmando la cobertura.
+- **Decisión.** Confirmar una lápida por sujeto, drenar el Server y borrar
+  bajo la valla del Store con recibo por almacén. Conservar la incertidumbre
+  C7 para resolverla explícitamente. Aislar y diagnosticar las proyecciones
+  de lease inválidas por clave. El intento directo de borrar sólo la raíz
+  SQL perdería garantías de efectos y dejaría referencias.
+- **Impacto y migración.** API candidata, sin DDL adicional para el borrado.
+  Los escritores con ámbito deben respetar la lápida. Los consumidores del
+  sweep pueden leer `:issues` en la página. El operador repite el borrado
+  tras la conciliación. [Migración](../guides/migration.md#erase-a-conversation-by-subject)
+- **Evidencia.** Regresiones de drenaje, admisión tardía, conciliación y
+  limpieza física en ETS y PostgreSQL inline y segmentado. La sonda H2
+  comprueba el avance del cursor y el diagnóstico de Doctor en SQL 6.
+
+### 2026-11-26 — Vigencia del catálogo en Doctor (ola 28, propuesta 9)
+
+- **Problema.** La versión instalada puede preceder un anuncio del proveedor.
+  La fecha de generación del catálogo separa ambos momentos.
+- **Decisión.** Doctor muestra la versión y edad con un límite configurable.
+  Reporta redirecciones documentadas en una fila separada del retiro de
+  LLMDB. El canario periódico guarda ambos SHAs y el código de salida.
+- **Impacto y evidencia.** Filas opcionales en JSON v1 y texto. Las pruebas
+  cubren la configuración, los IDs de Google y el aislamiento de Vertex.
+  [Receta del canario](../development/verification.md#canario-de-reqllm-main)
+
+### 2026-11-26 — Frontera de un códec de contenido del host (ola 28, propuesta 10)
+
+- **Problema.** SQL usa proyecciones de snapshots, cabeceras y leases para
+  inventario, CAS y recuperación. Un códec aplicado a toda la columna
+  impediría esas consultas.
+- **Decisión e impacto.** El inventario de §8 fija el control que debe quedar
+  consultable. El códec y la versión del frame se diseñarán en 3.x. La
+  decisión actual es documentación, con los formatos existentes operativos.
 
 ### 2026-11-26 — Fricciones de adopción de la ola 26
 

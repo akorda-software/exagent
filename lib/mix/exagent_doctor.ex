@@ -10,9 +10,20 @@ defmodule ExAgent.Mix.Doctor do
     opentelemetry: :opentelemetry_sup,
     igniter: Igniter
   ]
+  @catalogue_max_age_days 30
+  # Google Gemini Developer API, Google AI Studio release notes 2026-11-02.
+  @google_redirects %{
+    "gemini-2.5-pro" => {"gemini-3.8-flash", ~D[2026-12-01]},
+    "gemini-2.5-flash" => {"gemini-3.5-flash-lite", ~D[2026-12-01]}
+  }
 
   @spec report(atom(), keyword()) :: map()
   def report(app, opts) do
+    max_age = Keyword.get(opts, :catalogue_max_age_days, @catalogue_max_age_days)
+
+    unless is_integer(max_age) and max_age >= 0,
+      do: Mix.raise("Doctor catalogue_max_age_days must be a nonnegative integer.")
+
     running = Enum.any?(Application.started_applications(), fn {name, _, _} -> name == app end)
     check_run_headers? = opts[:check_run_headers] == true
 
@@ -27,6 +38,7 @@ defmodule ExAgent.Mix.Doctor do
 
     checks =
       model_checks(opts[:model], opts[:profile]) ++
+        [catalogue(max_age)] ++
         stock_transport() ++
         mcp(opts[:mcp_finch], running) ++
         [json_decimal()] ++
@@ -45,6 +57,51 @@ defmodule ExAgent.Mix.Doctor do
 
   defp row(id, status, action, details \\ %{}, required \\ true),
     do: %{id: id, status: status, required: required, action: action, details: details}
+
+  defp catalogue(max_age) do
+    _ = Application.load(:llm_db)
+    version = Application.spec(:llm_db, :vsn)
+
+    generated_at =
+      case LLMDB.Store.snapshot() do
+        %{meta: meta} -> meta[:source_generated_at]
+        nil -> (LLMDB.Packaged.snapshot() || %{})["generated_at"]
+      end
+
+    age = catalogue_age(generated_at)
+
+    {status, action} =
+      cond do
+        is_nil(age) -> {:unverified, "Check when the local LLMDB snapshot was generated."}
+        age > max_age -> {:warning, "Refresh LLMDB and requalify the configured model profiles."}
+        true -> {:ok, "Use the local snapshot date when checking provider changes."}
+      end
+
+    row(
+      "model.catalogue",
+      status,
+      action,
+      %{
+        version: version && to_string(version),
+        generated_at: if(is_binary(generated_at), do: generated_at),
+        age_days: age,
+        max_age_days: max_age
+      },
+      false
+    )
+  end
+
+  defp catalogue_age(generated_at) when is_binary(generated_at) do
+    with {:ok, timestamp, _} <- DateTime.from_iso8601(generated_at),
+         age = Date.diff(Date.utc_today(), DateTime.to_date(timestamp)),
+         true <- age >= 0 do
+      age
+    else
+      _ -> nil
+    end
+  end
+
+  defp catalogue_age(_), do: nil
 
   defp json_decimal do
     json = ExAgent.Tool.JSON
@@ -98,7 +155,7 @@ defmodule ExAgent.Mix.Doctor do
             if(present, do: :ok, else: :unverified),
             "Supply the provider key through the environment or the host adapter; validity requires a separate provider check."
           )
-        ] ++ lifecycle_checks(resolved)
+        ] ++ lifecycle_checks(resolved) ++ redirect_checks(resolved)
 
       :unlisted ->
         [
@@ -107,13 +164,47 @@ defmodule ExAgent.Mix.Doctor do
             :unverified,
             "Qualify this model separately or select an entry in the local catalogue."
           )
-        ]
+        ] ++ redirect_checks(spec)
 
       _ ->
         invalid_profile()
     end
   rescue
     _ -> invalid_profile()
+  end
+
+  defp redirect_checks(%LLMDB.Model{provider: :google} = model),
+    do: google_redirect(model.provider_model_id || model.id)
+
+  defp redirect_checks("google:" <> id), do: google_redirect(id)
+  defp redirect_checks({:google, id, []}), do: google_redirect(id)
+  defp redirect_checks({:google, [{_, id}]}), do: google_redirect(id)
+  defp redirect_checks(_), do: []
+
+  defp google_redirect(id) do
+    case @google_redirects do
+      %{^id => {replacement, date}} ->
+        state = if Date.before?(Date.utc_today(), date), do: :scheduled, else: :effective
+
+        [
+          row(
+            "model.provider_redirect",
+            :warning,
+            "Select the replacement explicitly and qualify its capabilities and pricing.",
+            %{
+              provider: :google,
+              model: id,
+              replacement: replacement,
+              effective_at: Date.to_iso8601(date),
+              state: state
+            },
+            false
+          )
+        ]
+
+      _ ->
+        []
+    end
   end
 
   defp lifecycle_checks(%LLMDB.Model{provider: provider, id: id}) do
@@ -511,6 +602,14 @@ defmodule ExAgent.Mix.Doctor do
             :missing,
             "Update the Store writers and apply PostgreSQL Store migration 6 to this table.",
             %{reason: :store_migration_required, version: 6}
+          )
+
+        {:error, {:invalid_lease_projection, issue}} ->
+          row(
+            "store.recovery",
+            :missing,
+            "Inspect the lease projection and its claimed root in the configured table.",
+            issue
           )
 
         {:error, _} ->

@@ -87,7 +87,9 @@ defmodule ExAgent.Continuation.Recovery do
   @doc """
   Sweep the next page immediately and return its counts. This shares the
   worker's cursor with scheduled sweeps. With `:on_ready`, counts include
-  `:woken` for acknowledged deliveries. A timeout after dispatch returns
+  `:woken` for acknowledged deliveries. Invalid PostgreSQL lease rows count
+  as rejected and appear under `:issues` with their physical keys and reasons.
+  Other candidates in the page are still processed. A timeout after dispatch returns
   `{:error, :result_unconfirmed}`. The sweep may still finish.
   """
   @spec sweep(GenServer.server(), keyword()) ::
@@ -97,7 +99,8 @@ defmodule ExAgent.Continuation.Recovery do
              required(:replayed) => non_neg_integer(),
              required(:left) => non_neg_integer(),
              required(:rejected) => non_neg_integer(),
-             optional(:woken) => non_neg_integer()
+             optional(:woken) => non_neg_integer(),
+             optional(:issues) => [%{key: String.t(), reason: :orphan_lease | :unexpected_lease}]
            }}
           | {:error, term()}
   def sweep(worker, opts \\ []) do
@@ -286,9 +289,11 @@ defmodule ExAgent.Continuation.Recovery do
   defp counts(_), do: Map.put(@counts, :woken, 0)
 
   defp sweep_scope(state) do
-    with {:ok, %{items: headers, cursor: cursor, now: now}} <- recovery_page(state) do
+    with {:ok, %{items: headers, cursor: cursor, now: now} = page} <- recovery_page(state) do
+      counts = scan_counts(state, Map.get(page, :issues, []))
+
       counts =
-        Enum.reduce(headers, counts(state), fn header, counts ->
+        Enum.reduce(headers, counts, fn header, counts ->
           case visit(header, now, state) do
             :skip -> counts
             {:rejected, _, _} -> Map.update!(counts, :rejected, &(&1 + 1))
@@ -302,6 +307,13 @@ defmodule ExAgent.Continuation.Recovery do
         event(:scan, :rejected)
         {error, state}
     end
+  end
+
+  defp scan_counts(state, []), do: counts(state)
+
+  defp scan_counts(state, issues) do
+    Enum.each(issues, fn _ -> event(:scan, :rejected) end)
+    Map.merge(counts(state), %{rejected: length(issues), issues: issues})
   end
 
   defp recovery_page(state) do

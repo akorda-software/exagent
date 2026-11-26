@@ -180,7 +180,7 @@ defmodule ExAgent.Server do
               continuation_abort: nil,
               continuation_watch: nil,
               conversation_gate: nil,
-              conversation_drain: nil,
+              conversation_drain: [],
               # a cluster registry kept another owner while a run was active
               superseded_by: nil,
               stopped?: false,
@@ -937,12 +937,14 @@ defmodule ExAgent.Server do
         {:error, :approve_with_continuation}
 
       true ->
-        :ok
+        Retention.Subject.open?(state.store, state.agent_id)
     end
   end
 
   defp conversation_draining?(state),
-    do: ExAgent.Conversations.Activation.draining?(state.conversation_gate)
+    do:
+      state.conversation_drain != [] or
+        ExAgent.Conversations.Activation.draining?(state.conversation_gate)
 
   defp call!(server, request, timeout, unconfirmed) do
     case ServerCall.call(server, request, timeout, unconfirmed) do
@@ -1113,8 +1115,12 @@ defmodule ExAgent.Server do
   @impl true
   def init(prepared) do
     %{store: store, agent_id: id, agent: agent, limits: limits} = prepared
+    # Retention can enumerate this owner before its first durable read. An
+    # initializer registered after the fence refuses to load the subject.
+    :ok = ExAgent.Runtime.Index.track_server(prepared.namespace, id)
 
-    with {:ok, restored} <- load_runtime_state(store, id, prepared.continuation, agent),
+    with :ok <- Retention.Subject.open?(store, id),
+         {:ok, restored} <- load_runtime_state(store, id, prepared.continuation, agent),
          false <- prepared.missing == :error and Map.get(restored, :absent, false),
          :ok <- size_limit(restored.history, limits.max_history_bytes, :history_too_large),
          :ok <- ExAgent.Retention.check(restored.usage, ExAgent.Retention.usage_bytes(), :usage) do
@@ -1182,9 +1188,18 @@ defmodule ExAgent.Server do
 
   def handle_call(:conversation_drain, from, state) do
     if conversation_draining?(state) do
-      {:noreply, await_turn_boundary(%{state | conversation_drain: from})}
+      start_drain(state, from)
     else
       {:reply, {:error, :unsupported_request}, state}
+    end
+  end
+
+  def handle_call({:retention_drain, store, id}, from, state) do
+    if state.namespace == store.namespace and state.agent_id == id and
+         Retention.Subject.same_store?(state.store, store) do
+      start_drain(state, from)
+    else
+      {:reply, :different_owner, state}
     end
   end
 
@@ -1898,12 +1913,12 @@ defmodule ExAgent.Server do
     {:noreply, drop_attachment(state, pid, Map.delete(attachments, pid))}
   end
 
-  def handle_info(:conversation_drained, %{current: nil, conversation_drain: from} = state)
-      when not is_nil(from) do
+  def handle_info(:conversation_drained, %{current: nil, conversation_drain: waiters} = state)
+      when waiters != [] do
     {state, cancellations} = cancel_queue(state, :stopped)
     result = with :ok <- cancellations, do: drain_persistence(state)
     state = stopped(state, :stopped)
-    GenServer.reply(from, result)
+    Enum.each(waiters, &GenServer.reply(&1, result))
     {:stop, {:shutdown, :drained}, state}
   end
 
@@ -1983,8 +1998,13 @@ defmodule ExAgent.Server do
     do:
       broadcast(%{state | stopped?: true}, :server_stopped, %{request_id: nil}, %{reason: reason})
 
-  defp await_turn_boundary(%{current: nil, conversation_drain: from} = state)
-       when not is_nil(from) do
+  defp start_drain(state, from) do
+    {:noreply,
+     await_turn_boundary(%{state | conversation_drain: [from | state.conversation_drain]})}
+  end
+
+  defp await_turn_boundary(%{current: nil, conversation_drain: waiters} = state)
+       when waiters != [] do
     send(self(), :conversation_drained)
     state
   end

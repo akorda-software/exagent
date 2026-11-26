@@ -29,6 +29,13 @@ defmodule ExAgent.Store.ETS.Admissions do
 
   defp clock, do: System.system_time(:millisecond)
 
+  def erase(table, scope) do
+    :ets.delete(table, {:admission, scope})
+    :ets.match_delete(table, {{:admission_receipt, scope, :_}, :_, :_})
+    :ets.match_delete(table, {{:admission_expiry, scope, :_, :_}})
+    :ok
+  end
+
   defp legacy(table, scope, bytes, key, action, clock) do
     case Admission.decode_state(bytes, scope) do
       {:ok, {:legacy, journal}} ->

@@ -70,6 +70,11 @@ defmodule ExAgent.Tool.ResultStore.ETS do
     :exit, _ -> {:error, :unavailable}
   end
 
+  @impl true
+  @doc false
+  def erase_run(store, scope),
+    do: GenServer.call(store, {:erase_run, :crypto.hash(:sha256, scope)})
+
   # The entry cap bounds index overhead even with application-supplied scopes.
   defp key(scope, ref), do: {:crypto.hash(:sha256, scope), :crypto.hash(:sha256, ref)}
 
@@ -124,6 +129,24 @@ defmodule ExAgent.Tool.ResultStore.ETS do
       end
 
     {:reply, reply, state}
+  end
+
+  def handle_call({:erase_run, scope}, _, state) do
+    {removed, retained} =
+      state.order
+      |> :queue.to_list()
+      |> Enum.split_with(fn {_, {run, _}, _} -> run == scope end)
+
+    for {_, key, _} <- removed, do: :ets.delete(state.table, key)
+    removed_bytes = Enum.reduce(removed, 0, fn {_, _, size}, total -> total + size end)
+
+    {:reply, :deleted,
+     %{
+       state
+       | order: :queue.from_list(retained),
+         count: state.count - length(removed),
+         bytes: state.bytes - removed_bytes
+     }}
   end
 
   @impl true

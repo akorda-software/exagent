@@ -107,8 +107,6 @@ if Code.ensure_loaded?(Ecto) do
       do: {:error, :too_large}
 
     def put(%__MODULE__{repo: repo, scope: scope} = store, run, ref, text) do
-      <<lock::signed-64, _::binary>> = scope
-
       insert = """
       INSERT INTO exagent_tool_results (scope, run, ref, body, expires_at)
       VALUES ($1, $2, $3, $4, statement_timestamp() + $5::bigint * interval '1 millisecond')
@@ -119,11 +117,7 @@ if Code.ensure_loaded?(Ecto) do
       # preceding writer's commit. A repeatable snapshot cannot guarantee this.
       transaction = fn ->
         with {:ok, %{rows: [["read committed", _]]}} <-
-               query(
-                 repo,
-                 "SELECT current_setting('transaction_isolation'), pg_advisory_xact_lock($1::bigint)",
-                 [lock]
-               ),
+               scope_lock(repo, scope),
              {:ok, %{num_rows: 1}} <-
                query(
                  repo,
@@ -198,6 +192,40 @@ if Code.ensure_loaded?(Ecto) do
             {:ok, non_neg_integer()} | {:error, :unavailable}
     def delete_run(%__MODULE__{repo: repo, scope: scope}, run, limit \\ 100) do
       cleanup(repo, "scope = $2 AND run = $3 ORDER BY id", [scope, digest(run)], limit)
+    end
+
+    @impl true
+    @doc false
+    def erase_run(%__MODULE__{repo: repo, scope: scope}, run) do
+      if repo.in_transaction?() do
+        {:error, :transactional_erasure}
+      else
+        transaction = fn ->
+          with {:ok, %{rows: [["read committed", _]]}} <- scope_lock(repo, scope),
+               {:ok, _} <-
+                 query(repo, "DELETE FROM exagent_tool_results WHERE scope = $1 AND run = $2", [
+                   scope,
+                   digest(run)
+                 ]) do
+            {:ok, :deleted}
+          else
+            _ -> {:error, :unavailable}
+          end
+        end
+
+        case repo.transact(transaction, @private_query) do
+          {:ok, :deleted} -> :deleted
+          {:error, _} = error -> error
+        end
+      end
+    end
+
+    defp scope_lock(repo, <<lock::signed-64, _::binary>>) do
+      query(
+        repo,
+        "SELECT current_setting('transaction_isolation'), pg_advisory_xact_lock($1::bigint)",
+        [lock]
+      )
     end
 
     defp cleanup(repo, where, params, limit) do

@@ -33,6 +33,7 @@ if Code.ensure_loaded?(Oban) do
     alias ExAgent.Jobs.Durable.Storage
     alias ExAgent.Message.Usage
     alias ExAgent.Message.Part.JobNotice
+    alias ExAgent.Retention.Subject
     import Ecto.Query, only: [from: 2]
 
     @enforce_keys [:namespace, :scope, :worker, :oban, :repo, :prefix]
@@ -308,7 +309,9 @@ if Code.ensure_loaded?(Oban) do
         "lease_ms" => opts[:lease_ms]
       }
 
-      with {:ok, expires} <- expiry(id), :ok <- check_schema(h.repo) do
+      with {:ok, expires} <- expiry(id),
+           :ok <- check_schema(h.repo),
+           :ok <- subject_open(h, id) do
         h.repo.transact(fn -> admit(h, id, spec, expires, admission) end)
       end
     rescue
@@ -377,7 +380,9 @@ if Code.ensure_loaded?(Oban) do
     @doc "Enqueue a fresh read of an admitted job, e.g. after approval or recovery."
     @spec wake(t(), String.t()) :: {:ok, String.t()} | {:error, term()}
     def wake(h, id) do
-      with {:ok, _} <- expiry(id), :ok <- Storage.fixed_repo(h) do
+      with {:ok, _} <- expiry(id),
+           :ok <- Storage.fixed_repo(h),
+           :ok <- subject_open(h, id) do
         h.repo.transact(fn ->
           with {:ok, row} <- Storage.read(h, id, :lock),
                {:ok, _} <- Storage.clear_hold(h, row),
@@ -660,6 +665,7 @@ if Code.ensure_loaded?(Oban) do
 
       with {:ok, _} <- expiry(id),
            false <- h.repo.in_transaction?(),
+           :ok <- subject_open(h, id),
            {:ok, row} <- Storage.read(h, id),
            {:ok, status, run} <- inspect_run(h, row) do
         deliver(h, row, status, run)
@@ -667,7 +673,8 @@ if Code.ensure_loaded?(Oban) do
         true ->
           {:error, {:unsupported, :transactional_delivery}}
 
-        {:error, reason} when reason in [:not_found, :invalid_record_key, :record_mismatch] ->
+        {:error, reason}
+        when reason in [:not_found, :invalid_record_key, :record_mismatch, :subject_erased] ->
           {:cancel, reason}
 
         error ->
@@ -678,6 +685,15 @@ if Code.ensure_loaded?(Oban) do
       _ -> {:error, :delivery_failed}
     catch
       _, _ -> {:error, :delivery_failed}
+    end
+
+    defp subject_open(h, id) do
+      case Subject.open?(store(h), id) do
+        # Admission can queue work before the C7 table exists. Delivery uses
+        # inspect_run/2 for the actionable missing-table error in that case.
+        {:error, %{__struct__: Postgrex.Error, postgres: %{code: :undefined_table}}} -> :ok
+        reply -> reply
+      end
     end
 
     defp deliver(
@@ -970,6 +986,9 @@ if Code.ensure_loaded?(Oban) do
               :ok ->
                 with {:ok, _} <- Storage.notice(h, row, "sending", "admitted"), do: :ok
 
+              {:error, :subject_erased} ->
+                with {:ok, _} <- Storage.notice(h, row, "sending", "abandoned"), do: :ok
+
               {:error, {:delivery_unconfirmed, _}} ->
                 with {:ok, _} <- Storage.notice(h, row, "sending", "unconfirmed"), do: :ok
 
@@ -1043,6 +1062,22 @@ if Code.ensure_loaded?(Oban) do
              row.notice in ["disabled", "admitted", "abandoned"] and row.expires <= row.now,
            do: Storage.prune_expired(h, row),
            else: {:error, :active_or_retained}
+      end
+    end
+
+    @doc false
+    def erase_job(h, id) do
+      store = store(h)
+
+      with {:ok, expires} <- expiry(id),
+           :ok <- Storage.fixed_repo(h),
+           :ok <- check_schema(h.repo),
+           {:ok, phase} when phase in [:closing, :sealed] <- Subject.access(store, id, :fence),
+           {:ok, %{outcome: outcome}} <- Subject.access(store, id, :erase) do
+        case outcome do
+          :deleted -> Storage.erase_admission(h, id, expires)
+          {:retained, _} = retained -> retained
+        end
       end
     end
   end

@@ -17,6 +17,10 @@ defmodule ExAgent.RunError do
   A missing receipt on a Server without continuations returns
   `{:error, :receipt_not_durable}`. Reconcile after owner loss before resubmitting.
 
+  A subject fenced by `ExAgent.Retention` rejects a new turn with
+  `:subject_erased`. A C7 run can wrap that cause in
+  `{:continuation_checkpoint_failed, :subject_erased}`.
+
   A PostgreSQL Store error `{:store_option_required, :segments, true}` means
   the operation reached a segmented record with an inline descriptor. Set
   `segments: true` on that Store after applying migration 3.

@@ -48,6 +48,48 @@ until its open records have been resolved. Match `permission_rule` as an
 optional field in review and event consumers.
 [Argument rules](tools-and-output.md#match-permissions-against-tool-arguments)
 
+### Erase a conversation by subject
+
+Upgrade all Store writers and Oban workers before exposing the candidate
+`ExAgent.Retention.erase/3` to an authorized operator. Use the same scoped
+Store as the Server. The erasure uses the existing schema. PostgreSQL
+installations that use segments or durable receipts still need their
+existing migrations.
+
+```elixir
+ExAgent.Retention.erase(store, conversation_id,
+  owners: remote_owner_pids,
+  memory: [{memory_descriptor, memory_scope}],
+  result_store: [{result_store_descriptor, historical_run_id}],
+  jobs: [{{ExAgent.Jobs.Durable, job_handle}, durable_job_id}]
+)
+```
+
+The host supplies the exact scopes and historical IDs, including IDs no
+longer referenced in conversation history. Stop other writers to associated
+stores. Local Servers are discovered by the framework. Pass the remote
+owners you have identified. Each associated outcome follows the input order.
+Reconcile retained evidence and repeat the erasure with the same mappings.
+For a new conversation, allocate a new ID. Keep the tombstone for old deliveries.
+A fenced subject rejects new work with `:subject_erased`. An attempt already
+starting can report this cause in `{:continuation_checkpoint_failed, :subject_erased}`.
+
+`Recovery.sweep/2` includes `:issues` when it encounters a PostgreSQL lease
+whose root is missing or outside a claim. These rows count as rejected and
+the worker continues through the page. A sweep and Doctor
+`--check-recovery` report the physical key. Check the owning record and its
+evidence before repairing the projection. The host can partition its
+authorized namespace lists across recovery workers to reduce duplicate
+authorization checks.
+
+### Read Doctor's catalogue and redirect checks
+
+The optional `model.catalogue` and `model.provider_redirect` rows appear in
+text and JSON schema version 1. Set `:catalogue_max_age_days` in
+`:exagent_doctor` or pass `--catalogue-max-age-days`. The default is 30 days.
+Use the provider's replacement model ID explicitly after qualifying it.
+[ReqLLM compatibility canary](https://github.com/akorda-software/exagent/blob/main/docs/development/verification.md#canario-de-reqllm-main)
+
 ### Apply the wave 26 adoption fixes
 
 - Refresh generated chat integrations. Forward the chat module's optional

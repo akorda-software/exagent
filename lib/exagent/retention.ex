@@ -1,37 +1,95 @@
 defmodule ExAgent.Retention do
-  @moduledoc false
+  @moduledoc stability: :candidate
+  @moduledoc """
+  Permanent erasure of one conversation in an authenticated Store namespace.
+
+  **Stability — Candidate.**
+  """
+
   alias ExAgent.Message.{Part, Request, Response, Usage}
+
+  @type outcome :: :deleted | :unsupported | {:retained, atom()}
+  @type receipt :: %{
+          snapshot: outcome(),
+          journal: outcome(),
+          admission_receipts: outcome(),
+          event_buffer: outcome(),
+          result_store: [outcome()],
+          memory: [outcome()],
+          jobs: [outcome()],
+          tombstone: :closing | :sealed | :unsupported | {:retained, atom()}
+        }
+
+  @doc """
+  Erase the logical agent ID in the given `ExAgent.Store.scoped/2` descriptor.
+  The host authorizes the operation and supplies its mappings to other stores.
+
+  The Store fences new admissions before draining matching local Server owners.
+  Pass known remote owner PIDs in `:owners`. The drain finishes the current turn,
+  cancels queued turns and waits for owner exit, which frees the event buffer.
+  Use `:timeout` (default 5000 ms) to bound the drain wait. Repeat the call
+  after a drain timeout or after reconciling retained C7 evidence.
+
+  Each of `:result_store`, `:memory` and `:jobs` takes a list of `{store, key}`
+  pairs. Keys are run IDs, memory scopes and job IDs respectively. Jobs descriptors
+  use `{:volatile, server}` or `{ExAgent.Jobs.Durable, handle}`. The receipt lists
+  outcomes in input order. Use the host's subject index for historical runs and
+  select dedicated scopes. Quiesce other writers to these stores before erasure.
+
+  The primary Store erases the snapshot, C7 journal (including its segments)
+  and persisted turn receipts together. It keeps uncertain effects and active
+  claims. Dependent stores wait for a later call when the primary data can be
+  erased. Memory and offloaded results also wait while an associated job is
+  retained. Missing callbacks report `:unsupported`. Backend or drain
+  failures can leave a partial receipt. An absent key counts as deleted. A tombstone
+  blocks reuse of this conversation ID in the same Store. Use a fresh opaque
+  ID for a new conversation.
+  """
+  @spec erase(ExAgent.Store.scoped(), String.t(), keyword()) :: {:ok, receipt()}
+  defdelegate erase(store, id, opts), to: ExAgent.Retention.Erasure
 
   @usage_bytes 4096
   @control_bytes 65_536
   @history_cache {__MODULE__, :history_cache}
 
+  @doc false
   def max_measurement, do: 18_446_744_073_709_551_615
+  @doc false
   def usage_bytes, do: @usage_bytes
+  @doc false
   def control_bytes, do: @control_bytes
+  @doc false
   def bytes(term), do: :erlang.external_size(term)
 
+  @doc false
   def limit?(n), do: is_integer(n) and n > 0 and n <= 67_108_864
 
+  @doc false
   def check(value, limit, boundary) do
     check_bytes(bytes(value), limit, boundary)
   end
 
+  @doc false
   def check_bytes(size, limit, boundary) do
     if size <= limit, do: :ok, else: {:error, error(boundary, size, limit)}
   end
 
+  @doc false
   def error(boundary, size, limit),
     do: {:retention_limit_exceeded, %{boundary: boundary, bytes: size, limit: limit}}
 
+  @doc false
   def marker(boundary, size, limit),
     do: %{"version" => 1, "boundary" => to_string(boundary), "bytes" => size, "limit" => limit}
 
+  @doc false
   defdelegate marker!(marker), to: ExAgent.Retention.Marker, as: :validate!
 
+  @doc false
   def content_omitted?(%{"boundary" => "usage"}), do: false
   def content_omitted?(marker), do: not is_nil(marker)
 
+  @doc false
   def executable?(messages) do
     case Process.get(@history_cache) do
       {^messages, _, _, ok} when is_boolean(ok) -> ok
@@ -56,6 +114,7 @@ defmodule ExAgent.Retention do
   # The cache is local to this attempt's process. Every lookup compares the
   # actual immutable list, so hooks, recovery, nested runs and direct Model
   # callers cannot reuse a verdict for different content.
+  @doc false
   def with_history_cache(messages, fun) do
     previous = Process.put(@history_cache, history_entry(messages))
 
@@ -66,6 +125,7 @@ defmodule ExAgent.Retention do
     end
   end
 
+  @doc false
   def history_bytes(messages) do
     case Process.get(@history_cache) do
       {^messages, size, _, _} -> size
@@ -74,9 +134,11 @@ defmodule ExAgent.Retention do
   end
 
   # Admission measures the candidate without making it the retained history.
+  @doc false
   def appended_history_bytes(messages, message),
     do: appended_bytes(history_bytes(messages), message)
 
+  @doc false
   def image_returns?(messages) do
     case Process.get(@history_cache) do
       {^messages, _, images, _} -> images
@@ -84,6 +146,7 @@ defmodule ExAgent.Retention do
     end
   end
 
+  @doc false
   def append_message(messages, message) do
     appended = messages ++ [message]
 
@@ -130,6 +193,7 @@ defmodule ExAgent.Retention do
 
   # A rejected response has no executable calls/continuation. Its usage is
   # accounted independently; never preserve the oversized original in an error.
+  @doc false
   def omit_response(response, limit, boundary \\ :response) do
     %Response{
       parts: [],
@@ -139,6 +203,7 @@ defmodule ExAgent.Retention do
     }
   end
 
+  @doc false
   def tool_outcome({part, retry?, reason}, limit) do
     {usage, usage_error} = usage(part.usage)
     original_bytes = bytes(part)
@@ -160,6 +225,7 @@ defmodule ExAgent.Retention do
 
   defp detach_content(%{content: content} = part), do: %{part | content: detach_slices(content)}
 
+  @doc false
   def detach_slices(value) when is_binary(value), do: detach_binary(value)
 
   def detach_slices(value) do
@@ -210,6 +276,7 @@ defmodule ExAgent.Retention do
   defp replace_slices(value, _copies), do: value
 
   # A retained slice can otherwise keep its entire source buffer alive.
+  @doc false
   def detach_binary(value) when is_binary(value) do
     if references_larger_binary?(value), do: :binary.copy(value), else: value
   end
@@ -219,6 +286,7 @@ defmodule ExAgent.Retention do
   defp references_larger_binary?(value),
     do: :binary.referenced_byte_size(value) > byte_size(value)
 
+  @doc false
   def durable_tool_outcome(outcome, limit) do
     {part, retry, reason} = tool_outcome(outcome, limit)
     bytes = byte_size(ExAgent.Continuation.Outcome.encode(%{part | usage: nil}))
@@ -231,6 +299,7 @@ defmodule ExAgent.Retention do
     end
   end
 
+  @doc false
   def reason(nil), do: nil
 
   # Incomplete Model output already has its own bounded pending_response in
@@ -264,6 +333,7 @@ defmodule ExAgent.Retention do
     end
   end
 
+  @doc false
   def usage(nil), do: {nil, nil}
 
   def usage(%Usage{} = usage) do
@@ -278,6 +348,7 @@ defmodule ExAgent.Retention do
 
   # Own the bytes once, when an external report enters the ledger. Internal
   # pricing and totals can then reuse its details without walking them again.
+  @doc false
   def retain_usage(report) do
     {bounded, error} = usage(report)
     {detach_slices(bounded), error}
@@ -374,6 +445,7 @@ defmodule ExAgent.Retention do
   defp retain_if_fits(previous, candidate),
     do: if(bytes(candidate) <= @usage_bytes, do: candidate, else: previous)
 
+  @doc false
   def usage_error(%Usage{
         payload_omitted: %{"boundary" => boundary, "bytes" => bytes, "limit" => limit}
       }),
@@ -383,14 +455,17 @@ defmodule ExAgent.Retention do
 
   # Structural workflows keep a 64 KiB ceiling on each encoded tool result.
   # Record validates the aggregate reservation before any tool can dispatch.
+  @doc false
   def durable_slots(messages, response, run_id, history_limit, payload_limit),
     do: slots(messages, response, run_id, history_limit, slot_limit(10, payload_limit))
 
+  @doc false
   def slot_limit(version, limit) when version in [10, 11], do: min(limit, 65_536)
   def slot_limit(_, limit), do: limit
 
   # Each call owns a deterministic serialized slot, independent of completion
   # order. The outer Request/list overhead is charged before admitting effects.
+  @doc false
   def slots(messages, response, run_id, history_limit, payload_limit) do
     size = appended_bytes(bytes(messages), response)
     slots_for_size(size, response, run_id, history_limit, payload_limit)
@@ -398,9 +473,11 @@ defmodule ExAgent.Retention do
 
   # A proper non-empty list of message structs shares one ETF version byte,
   # LIST_EXT header and NIL_EXT tail. An element has no nested version byte.
+  @doc false
   def appended_bytes(2, message), do: bytes([message])
   def appended_bytes(size, message), do: size + bytes(message) - 1
 
+  @doc false
   def slots_for_size(response_history_bytes, response, run_id, history_limit, payload_limit) do
     calls = Response.tool_calls(response)
     request = %Request{parts: [], run_id: run_id, timestamp: DateTime.utc_now()}

@@ -16,6 +16,11 @@ defmodule Mix.Tasks.Exagent.Doctor do
   For the selected model, an optional `model.lifecycle` warning reports retirement
   or a scheduled retirement date from the installed LLMDB catalogue.
   The required `json.jason_decimal` check exercises Jason's installed Decimal decoder.
+  The optional `model.catalogue` row reports the installed LLMDB version and
+  local snapshot generation date. It warns when the snapshot is older than
+  `--catalogue-max-age-days` (default 30). Set `:catalogue_max_age_days` in the
+  host configuration for a persistent threshold. A `model.provider_redirect`
+  warning names a known provider-side redirect of the selected model.
   Declare per-host targets under `config :my_app, :exagent_doctor`, using the same
   `:store` descriptor, `:conversations` supervisor name and `:mcp_finch` child
   options as the application. Compile the host before running the CLI.
@@ -47,6 +52,7 @@ defmodule Mix.Tasks.Exagent.Doctor do
   @switches [
     model: [:string, :keep],
     profile: [:string, :keep],
+    catalogue_max_age_days: [:integer, :keep],
     json: [:boolean, :keep],
     check_store: [:boolean, :keep],
     check_run_headers: [:boolean, :keep],
@@ -62,7 +68,7 @@ defmodule Mix.Tasks.Exagent.Doctor do
     unless rest == [] and invalid == [] and Keyword.keys(cli) == Enum.uniq(Keyword.keys(cli)),
       do:
         Mix.raise(
-          "Use --model MODEL, --profile PROFILE, --json, --check-store, --check-run-headers, --check-recovery, --check-jobs or --check-quota."
+          "Use --model MODEL, --profile PROFILE, --catalogue-max-age-days DAYS, --json, --check-store, --check-run-headers, --check-recovery, --check-jobs or --check-quota."
         )
 
     app = Mix.Project.config()[:app] || Mix.raise("Run mix exagent.doctor in a consumer project.")
@@ -71,7 +77,16 @@ defmodule Mix.Tasks.Exagent.Doctor do
 
     unless Keyword.keyword?(host) and
              Keyword.keys(host) --
-               [:model, :profile, :store, :conversations, :mcp_finch, :quota_repo, :jobs_repo] ==
+               [
+                 :model,
+                 :profile,
+                 :catalogue_max_age_days,
+                 :store,
+                 :conversations,
+                 :mcp_finch,
+                 :quota_repo,
+                 :jobs_repo
+               ] ==
                [],
            do: Mix.raise("Check the host's :exagent_doctor configuration keys.")
 

@@ -61,6 +61,60 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
     %{store: Store.scoped(adapter, "tenant-a"), clock: clock, adapter: adapter, table: table}
   end
 
+  @tag :postgres
+  @tag backend: :inline
+  test "an orphan lease reports its key and recovery proceeds past it",
+       %{store: store, clock: clock, adapter: adapter, table: table} do
+    claim(store, "real")
+    claim(store, "ghost", 1_500)
+    {:ok, encoded} = ExAgent.RuntimeIdentity.key(store.namespace, :agent, "ghost")
+    root = "agent:" <> encoded
+    lease = Store.Postgres.Leases.key(root)
+    TestRepo.query!("DELETE FROM #{table} WHERE key = $1", [root])
+    time(clock, 2_500)
+
+    issue = %{key: lease, reason: :orphan_lease}
+
+    assert {:ok, %{items: [], issues: [^issue], cursor: cursor}} =
+             Store.scan_recovery(store, 1, nil)
+
+    assert is_binary(cursor)
+    assert {:ok, %{items: [%{id: "real"}], cursor: nil}} = Store.scan_recovery(store, 1, cursor)
+
+    assert {:ok, %{applied: 1, rejected: 1, issues: [^issue]}} =
+             Recovery.sweep(worker(store, []))
+
+    assert {:ok, %{status: :ready}} = Continuation.get(store, "real")
+    assert {:error, :not_found} = Continuation.get(store, "ghost")
+
+    report = ExAgent.Mix.Doctor.report(:exagent, store: adapter, check_recovery: true)
+
+    assert %{status: :missing, details: %{key: ^lease, reason: :orphan_lease}} =
+             Enum.find(report.checks, &(&1.id == "store.recovery"))
+
+    # A lease against a terminal root is reported even before its horizon.
+    TestRepo.query!("DELETE FROM #{table} WHERE key = $1", [lease])
+    claim(store, "closed", 5_000)
+    assert {:ok, _} = Store.transition(store, :agent, "closed", 2, Fixture.command("cancel"))
+    {:ok, terminal} = ExAgent.RuntimeIdentity.key(store.namespace, :agent, "closed")
+    terminal_lease = Store.Postgres.Leases.key("agent:" <> terminal)
+
+    TestRepo.query!("INSERT INTO #{table} (key, data) VALUES ($1, $2)", [
+      terminal_lease,
+      Jason.encode!(%{"lease_until" => 5_000})
+    ])
+
+    report = ExAgent.Mix.Doctor.report(:exagent, store: adapter, check_recovery: true)
+
+    assert %{status: :missing, details: %{key: ^terminal_lease, reason: :unexpected_lease}} =
+             Enum.find(report.checks, &(&1.id == "store.recovery"))
+
+    time(clock, 5_001)
+
+    assert {:ok, %{items: [], issues: [%{key: ^terminal_lease, reason: :unexpected_lease}]}} =
+             Store.scan_recovery(store, 50, nil)
+  end
+
   for backend <- [nil, :inline, :segmented] do
     @tag backend: backend
     if backend, do: @tag(:postgres)

@@ -339,6 +339,9 @@ defmodule ExAgent.Jobs do
   @spec status(server(), String.t()) :: {:ok, Job.t()} | {:error, :not_found | :unavailable}
   def status(jobs, id), do: ServerCall.call(jobs, {:status, id}, 5_000, :unavailable)
 
+  @doc false
+  def erase_job(jobs, id), do: ServerCall.call(jobs, {:erase_job, id}, 5_000, :result_unconfirmed)
+
   @doc """
   Wait for a job to finish and return its state. Supply a positive
   `timeout` in milliseconds. Use `status/2` for a single read.
@@ -1008,6 +1011,24 @@ defmodule ExAgent.Jobs do
 
   def handle_call({:status, id}, _from, state), do: {:reply, fetch(state, id), state}
 
+  def handle_call({:erase_job, id}, _from, state) do
+    cond do
+      match?(%Job{status: :running}, state.jobs[id]) ->
+        {:reply, {:retained, :active_job}, state}
+
+      Enum.any?(state.notices, fn {_, job_id} -> job_id == id end) ->
+        {:reply, {:retained, :job_delivery_unconfirmed}, state}
+
+      true ->
+        {:reply, :deleted,
+         %{
+           state
+           | jobs: Map.delete(state.jobs, id),
+             finished: :queue.filter(&(&1 != id), state.finished)
+         }}
+    end
+  end
+
   def handle_call({:wait, id, timeout, deadline}, {pid, _} = from, state) do
     timeout =
       if is_integer(deadline) and node(pid) == node() do
@@ -1276,7 +1297,7 @@ defmodule ExAgent.Jobs do
     case Task.Supervisor.start_child(state.sup, fn -> notify.(job) end) do
       {:ok, pid} ->
         ref = Process.monitor(pid, tag: :job_notice_down)
-        put_in(state.notices[ref], true)
+        put_in(state.notices[ref], job.id)
 
       {:error, _reason} ->
         state

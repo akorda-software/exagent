@@ -21,7 +21,8 @@ defmodule ExAgent.Store.Postgres.Recovery do
 
     sql = """
     WITH sample AS MATERIALIZED (SELECT #{clock} AS now, #{index_ready(table)} AS ready)
-    SELECT sample.now, sample.ready, candidate.horizon, root.key, root.continuation_header
+    SELECT sample.now, sample.ready, candidate.horizon, indexed.key, root.continuation_header,
+           CASE WHEN candidate.horizon >= 0 THEN #{lease_issue("root")} END
     FROM sample
     LEFT JOIN LATERAL (
       SELECT key, #{horizon()} AS horizon
@@ -32,21 +33,28 @@ defmodule ExAgent.Store.Postgres.Recovery do
       ORDER BY horizon, key COLLATE "C"
       LIMIT $4
     ) AS candidate ON true
-    LEFT JOIN #{table} AS root ON root.key =
+    LEFT JOIN LATERAL (SELECT
       CASE WHEN candidate.horizon >= 0 THEN substr(candidate.key, #{byte_size(@lease) + 1})
-           ELSE candidate.key END
+           ELSE candidate.key END AS key
+    ) AS indexed ON true
+    LEFT JOIN #{table} AS root ON root.key = indexed.key
     ORDER BY candidate.horizon, candidate.key COLLATE "C"
     """
 
     case query(repo, sql, [scope, at, key, limit + 1]) do
-      {:ok, %{rows: [[_, false, nil, nil, nil]]}} ->
+      {:ok, %{rows: [[_, false, nil, nil, nil, nil]]}} ->
         {:error, {:store_migration_required, 6}}
 
-      {:ok, %{rows: [[now, true, nil, nil, nil]]}} ->
+      {:ok, %{rows: [[now, true, nil, nil, nil, nil]]}} ->
         RecoveryIndex.page([], namespace, limit, now, segments?)
 
-      {:ok, %{rows: [[now, true, _, _, _] | _] = rows}} ->
-        rows = Enum.map(rows, fn [^now, true, at, key, header] -> {at, key, header} end)
+      {:ok, %{rows: [[now, true, _, _, _, _] | _] = rows}} ->
+        rows =
+          Enum.map(rows, fn
+            [^now, true, at, key, header, nil] -> {at, key, header}
+            [^now, true, at, key, _, issue] -> {at, key, {:lease_issue, issue}}
+          end)
+
         RecoveryIndex.page(rows, namespace, limit, now, segments?)
 
       {:error, %{__struct__: Postgrex.Error, postgres: %{code: :undefined_function}}} ->
@@ -62,6 +70,7 @@ defmodule ExAgent.Store.Postgres.Recovery do
 
   def check_schema(repo, table) do
     with {:ok, %{rows: [[true]]}} <- query(repo, "SELECT " <> index_ready(table), []),
+         :ok <- verify_leases(repo, table),
          {:ok, %{rows: [[false]]}} <- query(repo, "SELECT EXISTS (#{missing_lease(table)})", []) do
       :ok
     else
@@ -116,6 +125,38 @@ defmodule ExAgent.Store.Postgres.Recovery do
   end
 
   defp query(repo, sql, params), do: repo.query(sql, params, log: false, telemetry_event: nil)
+
+  defp verify_leases(repo, table) do
+    sql = """
+    SELECT lease.key, #{lease_issue("root")} AS issue
+    FROM #{table} AS lease
+    LEFT JOIN #{table} AS root ON root.key = substr(lease.key, #{byte_size(@lease) + 1})
+    WHERE left(lease.key, #{byte_size(@lease_root)}) = '#{@lease_root}'
+      AND (root.key IS NULL OR (#{claimed_status("root")}) IS NOT TRUE)
+    ORDER BY lease.key COLLATE "C" LIMIT 1
+    """
+
+    case query(repo, sql, []) do
+      {:ok, %{rows: []}} ->
+        :ok
+
+      {:ok, %{rows: [[key, reason]]}} ->
+        {:error, {:invalid_lease_projection, RecoveryIndex.lease_issue(key, reason)}}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp lease_issue(root) do
+    """
+    CASE WHEN #{root}.key IS NULL THEN 'orphan_lease'
+         WHEN (#{claimed_status(root)}) IS NOT TRUE THEN 'unexpected_lease' END
+    """
+  end
+
+  defp claimed_status(root),
+    do: "#{json("#{root}.continuation_header")}->>5 IN ('claimed', 'executing')"
 
   defp missing_lease(table) do
     """
