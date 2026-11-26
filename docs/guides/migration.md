@@ -229,8 +229,7 @@ operator summaries and exported events.
 
 Write a report with `{:ok, map} = ExAgent.Eval.Report.to_map(report)` and
 `Jason.encode!(map)`. Read the bytes with `Jason.decode/1` and pass the
-decoded map to `ExAgent.Eval.Report.from_map/1`. Existing baseline files
-use the same v1 or v2 representation. Replace the candidate's
+decoded map to `ExAgent.Eval.Report.from_map/1`. Replace the candidate's
 `Report.to_json/2` and `Report.from_json/1` aliases with these map functions.
 If your programmatic export needs previews or reasons, pass
 `include_content: true` to `to_map/2`. The CLI uses `--include-content`.
@@ -749,6 +748,25 @@ of `model`, `messages`, `new_messages`, `parent_run_id` and `branches`.
 Flow's default output remains the stored list of JSON outcomes.
 Reading a failed sequence or Flow returns `{:workflow_failed, portable_error}`. Pass a
 direct step ID as `:step` to Eval's `judge` and `tool_called` evaluators.
+
+### Evaluation baselines
+
+Update report consumers to read JSON v3. Versions 1 and 2 load with their
+attempts and summaries, with incomplete comparison provenance. Export with
+`version: 1` or `version: 2` for a legacy reader.
+
+Use `version: "rubric-1"` on each custom `Eval.evaluator/3` used by a baseline
+gate. Advance it whenever scoring behavior changes. Use the same option on
+`Eval.tool_called/2` for argument filters, `Eval.judge/1` for opaque reviewer
+configuration, and `Eval.Case.new/3` for opaque case setup. `Eval.Online`
+can use the evaluator's version when the queue's `:version` is omitted.
+
+Re-run your baseline target with the versioned suite and save the v3 report.
+The paired comparison excludes changed and unverified cases. An enabled
+`mix exagent.eval --baseline` gate exits 2 if no comparable pairs are
+available. Use `--no-fail-on-regression` to run the absolute pass-rate gate
+on its own. Programmatic callers should handle `:no_comparable_cases`.
+[Testing guide](testing.md#compare-runs-when-the-suite-changes)
 
 ### Evaluation reviewers
 

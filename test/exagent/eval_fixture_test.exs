@@ -278,7 +278,7 @@ defmodule ExAgent.EvalFixtureTest do
     assert loaded.results == replay.results
     assert loaded.summary == replay.summary
     assert {:error, _} = Report.from_map(Map.put(json, "summary", %{}))
-    assert {:error, {:unsupported_report_version, 3}} = Report.from_map(%{json | "version" => 3})
+    assert {:error, {:unsupported_report_version, 4}} = Report.from_map(%{json | "version" => 4})
   end
 
   @tag :tmp_dir
@@ -291,9 +291,14 @@ defmodule ExAgent.EvalFixtureTest do
       File.write!("evals/example_eval.exs", """
       defmodule ExampleFixtureSuite do
         use ExAgent.Eval.Suite, name: "example"
-        def cases, do: [ExAgent.Eval.Case.new("case", "task")]
-        def evaluators, do: [ExAgent.Eval.judge(model: %ExAgent.Models.Test{label: Process.get(:verdict, "VERDICT: PASS")}, criteria: "correct")]
-        def target(_), do: ExAgent.new(model: %ExAgent.Models.Test{label: "answer"})
+        alias ExAgent.Eval
+        alias ExAgent.Models.Test
+
+        def cases, do: [Eval.Case.new("case", "task", expected: Process.get(:expected, "answer"))]
+        def evaluators do
+          [Eval.equals(), Eval.judge(model: %Test{label: "VERDICT: PASS"}, criteria: "correct")]
+        end
+        def target(_), do: ExAgent.new(model: %Test{label: Process.get(:answer, "answer")})
       end
       """)
 
@@ -320,7 +325,7 @@ defmodule ExAgent.EvalFixtureTest do
       five = ["--repeat", "5"]
       assert runner.(["--record", "--allow-ci-record", "--save", "base.json"] ++ five) == 0
       assert runner.(["--baseline", "base.json", "--format", "junit"] ++ five) == 0
-      Process.put(:verdict, "VERDICT: FAIL")
+      Process.put(:answer, "other")
       assert runner.(["--record", "--allow-ci-record", "--min-pass-rate", "0.0"] ++ five) == 0
       # 5/5 to 0/5 is a significant regression; 1/1 to 0/1 is not.
       assert runner.(["--baseline", "base.json", "--min-pass-rate", "0.0"] ++ five) == 1
@@ -334,6 +339,75 @@ defmodule ExAgent.EvalFixtureTest do
       assert runner.(["--min-pass-rate", "0.0", "--save", "missing.json"]) == 2
       assert {:ok, report} = File.read!("missing.json") |> Jason.decode!() |> Report.from_map()
       assert report.summary.grading_error_runs == 1
+
+      # Changing the expected answer leaves no comparable pairs, even with ten attempts.
+      Process.delete(:answer)
+      ten = ~w(--repeat 10 --record --allow-ci-record)
+      assert runner.(ten ++ ~w(--save original.json)) == 0
+      Process.put(:expected, "other")
+      drift = ten ++ ~w(--min-pass-rate 0.0 --baseline original.json)
+
+      assert capture_io(:stderr, fn -> assert runner.(drift) == 2 end) =~
+               "Baseline gate has no comparable case pairs (1 changed, 0 unverified)"
+
+      assert runner.(drift ++ ~w(--no-fail-on-regression)) == 0
+
+      assert {:ok, original} = File.read!("original.json") |> Jason.decode!() |> Report.from_map()
+      assert {:ok, legacy} = Report.to_map(original, version: 1)
+      File.write!("legacy.json", Jason.encode!(legacy))
+
+      assert capture_io(:stderr, fn ->
+               assert runner.(~w(--baseline legacy.json --min-pass-rate 0.0 --repeat 10)) == 2
+             end) =~ "Baseline gate has no comparable case pairs (0 changed, 1 unverified)"
+    end)
+  end
+
+  @tag :tmp_dir
+  test "combined suites retain evaluator versions and gate on their comparable subset", %{
+    tmp_dir: dir
+  } do
+    runner = &mix_eval(&1, [FirstEvalSuite, SecondEvalSuite])
+
+    File.cd!(dir, fn ->
+      File.mkdir_p!("evals")
+
+      File.write!("evals/multi_eval.exs", """
+      defmodule FirstEvalSuite do
+        use ExAgent.Eval.Suite, name: "first"
+        alias ExAgent.Eval
+        def cases, do: [Eval.Case.new("first", "task", expected: "answer")]
+        def evaluators, do: [Eval.equals(name: "matches")]
+        def target(_), do: ExAgent.new(model: %ExAgent.Models.Test{label: "answer"})
+      end
+
+      defmodule SecondEvalSuite do
+        use ExAgent.Eval.Suite, name: "second"
+        alias ExAgent.Eval
+        def cases, do: [Eval.Case.new("second", "task", expected: Process.get(:expected, "answer"))]
+        def evaluators, do: [Eval.contains(name: "matches")]
+        def target(_), do: ExAgent.new(model: %ExAgent.Models.Test{label: "answer"})
+      end
+      """)
+
+      assert runner.(~w(--record --allow-ci-record --save both.json --repeat 5)) == 0
+      assert {:ok, baseline} = File.read!("both.json") |> Jason.decode!() |> Report.from_map()
+
+      assert [%{name: "matches", version: first}, %{name: "matches", version: second}] =
+               baseline.evaluators
+
+      assert is_binary(first) and is_binary(second) and first != second
+      assert %{comparable_case_count: 2} = Report.compare(baseline, baseline)
+
+      assert runner.(~w(--suite first --save first.json)) == 0
+
+      assert capture_io(:stderr, fn ->
+               assert runner.(~w(--suite second --baseline first.json)) == 2
+             end) =~ "Baseline gate has no shared case names"
+
+      Process.put(:expected, "other")
+      gate = ~w(--baseline both.json --repeat 5)
+      assert runner.(gate ++ ~w(--min-pass-rate 0.0)) == 0
+      assert runner.(gate ++ ~w(--min-pass-rate 0.9)) == 1
     end)
   end
 
@@ -425,11 +499,13 @@ defmodule ExAgent.EvalFixtureTest do
     end)
   end
 
-  defp mix_eval(args, suite) do
+  defp mix_eval(args, suites) do
     Mix.Tasks.Exagent.Eval.execute(args)
   after
-    :code.delete(suite)
-    :code.purge(suite)
+    for suite <- List.wrap(suites) do
+      :code.delete(suite)
+      :code.purge(suite)
+    end
   end
 
   defp deny_all do

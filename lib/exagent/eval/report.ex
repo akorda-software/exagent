@@ -66,7 +66,7 @@ defmodule ExAgent.Eval.Report do
   individual coverage was unknown.
   """
 
-  alias ExAgent.Eval.{Accounting, Result, Statistics}
+  alias ExAgent.Eval.{Accounting, Provenance, Result, Statistics}
 
   defstruct results: [],
             summary: %{},
@@ -81,14 +81,11 @@ defmodule ExAgent.Eval.Report do
   Project an evaluation report to its versioned JSON representation
   (`"format": "exagent.eval_report"`).
 
-  Inputs are not stored: each case is identified by name and a digest of its
-  input, expectation and evaluators. Errors keep only their portable diagnostic.
-  For a scenario the digest includes its script and turn limit. Scenario
-  rows use version 2 with `turn_count` and `incomplete_turn`. Other reports
-  default to version 1. Pass `version: 1` for a strict v1 reader. This omits
-  turn metadata and clears interrupted request and tool-call subtotals,
-  whose partial coverage v1 cannot express. Reviewer credentials and turn
-  transcripts stay outside this representation.
+  Version 3 stores case digests, provenance flags and evaluator versions.
+  It omits the underlying inputs and reviewer configuration. Errors keep
+  only their portable diagnostic. Pass `version: 1` or `version: 2` to export
+  to a legacy reader with incomplete comparison provenance. Version 1
+  also omits turn metadata and interrupted request and tool-call subtotals.
 
   By default, the map omits output previews and writes score reasons as
   `null`. Pass `include_content: true` to include both, as with the Eval
@@ -103,44 +100,22 @@ defmodule ExAgent.Eval.Report do
   @doc """
   Load a versioned report, recalculating its summary. Reading is strict: an
   unknown key or value is `{:error, :invalid_report}` and another version is
-  `{:error, {:unsupported_report_version, v}}`. It works in a fresh VM, before
-  the application starts.
+  `{:error, {:unsupported_report_version, v}}`. Versions 1 and 2 retain
+  the attempts and aggregates with incomplete comparison provenance. The
+  reader works in a fresh VM, before the application starts.
   """
   @spec from_map(term()) ::
           {:ok, %__MODULE__{}} | {:error, :invalid_report | {:unsupported_report_version, term()}}
   defdelegate from_map(map), to: ExAgent.Eval.ReportJSON
 
   @doc false
-  def describe(report, cases, evaluators, fixtures) do
-    evaluators = Enum.map(evaluators, &Map.take(&1, [:name, :threshold]))
-
-    cases =
-      Enum.map(cases, fn c ->
-        input =
-          case c.input do
-            %ExAgent.Eval.Scenario{} = s -> {:scenario, s.max_turns, s.turns}
-            input -> input
-          end
-
-        data = [input, c.expected, evaluators]
-
-        digest =
-          case Jason.encode(data, maps: :strict) do
-            {:ok, json} ->
-              {:ok, digest} = ExAgent.Continuation.Record.digest(Jason.decode!(json))
-              digest
-
-            _ ->
-              :crypto.hash(:sha256, :erlang.term_to_binary(data, [:deterministic]))
-              |> Base.encode16(case: :lower)
-          end
-
-        %{name: c.name, digest: digest}
-      end)
+  def describe(report, cases, evaluators, opts) do
+    evaluators = Enum.map(evaluators, &Map.take(&1, [:name, :threshold, :version]))
+    fixtures = opts[:fixtures]
 
     %{
       report
-      | cases: cases,
+      | cases: Enum.map(cases, &Provenance.describe_case(&1, evaluators, opts)),
         evaluators: evaluators,
         created_at: DateTime.to_iso8601(DateTime.utc_now()),
         mode: if(fixtures, do: Keyword.get(fixtures, :mode, :replay), else: :live)
@@ -288,35 +263,37 @@ defmodule ExAgent.Eval.Report do
   end
 
   @doc """
-  Compare a candidate report with a baseline: cases whose pass rate dropped
-  (`regressed`) or rose (`improved`), cases only in the candidate (`added`) or
-  only in the baseline (`removed`), and the change in overall pass rate.
+  Compare a candidate report with a baseline. `added` and `removed` list
+  cases unique to one side. `pass_rate_delta` compares all attempts in each
+  suite. `common_case_pass_rate_delta` averages the change across all shared
+  case names, weighted equally. It is nil when `common_case_count` is zero.
+  These suite and shared-name deltas are descriptive.
 
-  `pass_rate_delta` compares all runs in each suite. To control for changes
-  in the case mix, `common_case_pass_rate_delta` averages the change in pass
-  rate over names present in both suites, weighting each shared case equally.
-  For reports from `ExAgent.Eval.run/3`, it uses integer pass counts before
-  the final division, so equal averages give an exact zero.
-  It is nil when `common_case_count` is zero. Keep the input, expectations and
-  evaluators for each name comparable across experiments.
+  Comparable cases have attempts and matching, verified digests in both
+  reports. The digest binds the input, expectations, case metadata, run
+  options, execution and grading timeouts, and versioned evaluators. A
+  scenario also binds its review configuration. The target may change. See
+  `ExAgent.Eval.Case.new/3` and `ExAgent.Eval.evaluator/3` for host versions.
+  `comparable_case_count` counts the eligible pairs. `changed_cases` lists
+  shared names with verified but different digests. `unverified_cases`
+  lists shared names for which evidence is incomplete on either side.
 
-  `regressed` and `improved` list point changes, which noise alone produces.
-  The judgement is `verdict` (`method: "beta_paired_v1"`). Each shared case
-  with `c` passes in `n` attempts has the posterior
+  `regressed` and `improved` list point changes on comparable cases.
+  The judgement is `verdict` (`method: "beta_paired_v1"`). Each comparable
+  case with `c` passes in `n` attempts has the posterior
   `Beta(1 + c, 1 + n - c)` in each report. `pass_rate_delta_interval` is the
   95% interval `{low, high}` of the mean change in those posterior means over
-  the shared cases (normal approximation of a sum of independent cases;
-  `nil` without shared cases). `verdict` is `:regressed` when `high < 0`,
-  `:improved` when `low > 0`, `:no_common_cases` without shared cases and
-  `:inconclusive` otherwise. `significant_regressions` lists, as
-  `{name, before, after, probability}`, the shared cases whose candidate is
+  those pairs (normal approximation of a sum of independent cases). The
+  interval is nil without comparable cases. `verdict` is `:regressed` when
+  `high < 0`, `:improved` when `low > 0`, and `:inconclusive` when the
+  interval includes zero. `:no_common_cases` means no shared names and
+  `:no_comparable_cases` means none of the shared cases could be paired.
+  `significant_regressions` lists, as
+  `{name, before, after, probability}`, the comparable cases whose candidate is
   worse with posterior probability `P(p_candidate < p_base) >= 0.95`,
   computed exactly: a single pass that becomes a failure with one attempt
   each gives 5/6 and is not significant. A failed run counts as a failed
-  attempt. `changed_cases` names the shared cases whose digest (input,
-  expectation and evaluators) differs between the reports: they are compared,
-  but they no longer measure the same thing. The inference is about this
-  fixed suite, not about the population of tasks it samples.
+  attempt. The inference applies to this fixed subset of the suite.
   """
   @spec compare(t(), t()) :: %{
           regressed: [{String.t(), float(), float()}],
@@ -325,11 +302,14 @@ defmodule ExAgent.Eval.Report do
           removed: [String.t()],
           pass_rate_delta: float(),
           common_case_count: non_neg_integer(),
+          comparable_case_count: non_neg_integer(),
           common_case_pass_rate_delta: float() | nil,
           pass_rate_delta_interval: {float(), float()} | nil,
-          verdict: :improved | :regressed | :inconclusive | :no_common_cases,
+          verdict:
+            :improved | :regressed | :inconclusive | :no_common_cases | :no_comparable_cases,
           significant_regressions: [{String.t(), float(), float(), float()}],
           changed_cases: [String.t()],
+          unverified_cases: [String.t()],
           method: String.t()
         }
   def compare(%__MODULE__{summary: base} = before, %__MODULE__{summary: candidate} = later) do
@@ -339,55 +319,66 @@ defmodule ExAgent.Eval.Report do
           do: {name, before_rate, Map.fetch!(candidate.cases, name)}
 
     count = length(shared)
-    base_counts = Statistics.counts(before.results)
-    candidate_counts = Statistics.counts(later.results)
-
-    pairs =
-      for {name, b, a} <- shared,
-          Map.has_key?(base_counts, name) and Map.has_key?(candidate_counts, name),
-          do: {name, b, a, Map.fetch!(base_counts, name), Map.fetch!(candidate_counts, name)}
-
+    {pairs, changed, unverified} = comparable_cases(shared, before, later)
     interval = pairs |> Enum.map(fn {_, _, _, b, c} -> {b, c} end) |> Statistics.delta_interval()
 
     %{
-      regressed: shared |> Enum.filter(fn {_, b, a} -> a < b end) |> Enum.sort(),
-      improved: shared |> Enum.filter(fn {_, b, a} -> a > b end) |> Enum.sort(),
+      regressed: for({name, b, a, _, _} <- pairs, a < b, do: {name, b, a}),
+      improved: for({name, b, a, _, _} <- pairs, a > b, do: {name, b, a}),
       added: Enum.sort(Map.keys(candidate.cases) -- Map.keys(base.cases)),
       removed: Enum.sort(Map.keys(base.cases) -- Map.keys(candidate.cases)),
       pass_rate_delta: candidate.pass_rate - base.pass_rate,
       common_case_count: count,
+      comparable_case_count: length(pairs),
       common_case_pass_rate_delta: common_delta(shared, count, base, candidate),
       pass_rate_delta_interval: interval,
-      verdict: verdict(interval),
+      verdict: verdict(interval, count),
       significant_regressions: significant_regressions(pairs),
-      changed_cases: changed_cases(before.cases, later.cases, shared),
+      changed_cases: Enum.sort(changed),
+      unverified_cases: Enum.sort(unverified),
       method: "beta_paired_v1"
     }
   end
 
-  defp verdict(nil), do: :no_common_cases
-  defp verdict({_low, high}) when high < 0, do: :regressed
-  defp verdict({low, _high}) when low > 0, do: :improved
-  defp verdict(_interval), do: :inconclusive
+  defp comparable_cases(shared, before, later) do
+    base_digests = verified_digests(before)
+    candidate_digests = verified_digests(later)
+    base_counts = Statistics.counts(before.results)
+    candidate_counts = Statistics.counts(later.results)
+
+    {pairs, changed, unverified} =
+      Enum.reduce(shared, {[], [], []}, fn {name, b, a}, {pairs, changed, unverified} ->
+        case {base_digests[name], candidate_digests[name], base_counts[name],
+              candidate_counts[name]} do
+          {digest, digest, {_, _} = baseline, {_, _} = candidate} when is_binary(digest) ->
+            {[{name, b, a, baseline, candidate} | pairs], changed, unverified}
+
+          {left, right, _, _} when is_binary(left) and is_binary(right) and left != right ->
+            {pairs, [name | changed], unverified}
+
+          _ ->
+            {pairs, changed, [name | unverified]}
+        end
+      end)
+
+    {Enum.sort(pairs), changed, unverified}
+  end
+
+  defp verified_digests(report) do
+    Map.new(for %{verified: true, name: name, digest: digest} <- report.cases, do: {name, digest})
+  end
+
+  defp verdict(nil, 0), do: :no_common_cases
+  defp verdict(nil, _count), do: :no_comparable_cases
+  defp verdict({_low, high}, _count) when high < 0, do: :regressed
+  defp verdict({low, _high}, _count) when low > 0, do: :improved
+  defp verdict(_interval, _count), do: :inconclusive
 
   defp significant_regressions(pairs) do
-    for {name, b, a, base, candidate} <- Enum.sort(pairs),
+    for {name, b, a, base, candidate} <- pairs,
         {num, den} = probability = Statistics.regression_probability(base, candidate),
         Statistics.significant?(probability),
         do: {name, b, a, num / den}
-  end
-
-  defp changed_cases(before, later, shared) do
-    digests = Map.new(before, &{&1.name, &1.digest})
-    names = MapSet.new(shared, &elem(&1, 0))
-
-    changed =
-      for %{name: name, digest: digest} <- later,
-          MapSet.member?(names, name),
-          Map.has_key?(digests, name) and Map.fetch!(digests, name) != digest,
-          do: name
-
-    Enum.sort(changed)
   end
 
   defp common_delta([], 0, _base, _candidate), do: nil

@@ -3,10 +3,13 @@ defmodule ExAgent.EvalStatisticsTest do
   use ExUnit.Case, async: true
 
   alias ExAgent.Eval
-  alias ExAgent.Eval.{Case, Report, Result, Statistics}
+  alias ExAgent.Eval.{Case, Report, Result, Scenario, Statistics}
+  alias ExAgent.Models.Test
 
   # `spec` maps a case name to its attempts' outcomes.
   defp report(spec) do
+    cases = Enum.map(spec, fn {name, _} -> Case.new(name, name) end)
+
     spec
     |> Enum.flat_map(fn {name, outcomes} ->
       outcomes
@@ -16,6 +19,7 @@ defmodule ExAgent.EvalStatisticsTest do
       end)
     end)
     |> Report.new()
+    |> Report.describe(cases, [], run_opts: [])
   end
 
   defp error(:error), do: :timeout
@@ -76,13 +80,213 @@ defmodule ExAgent.EvalStatisticsTest do
     assert p == 69 / 70
   end
 
-  test "changed cases are compared but named" do
-    target = fn input, _ -> {:ok, %{output: input}} end
-    base = Eval.run(target, [Case.new("a", "x", expected: "x"), Case.new("b", "y")])
-    candidate = Eval.run(target, [Case.new("a", "x", expected: "other"), Case.new("b", "y")])
+  test "changing only the expected answer cannot produce a baseline regression" do
+    baseline = evaluate(Case.new("answer", "task", expected: "answer"), Eval.equals())
+    candidate = evaluate(Case.new("answer", "task", expected: "other"), Eval.equals())
 
-    assert %{changed_cases: ["a"], common_case_count: 2} = Report.compare(base, candidate)
-    assert Report.compare(base, base).changed_cases == []
+    assert %{
+             verdict: :no_comparable_cases,
+             comparable_case_count: 0,
+             common_case_count: 1,
+             common_case_pass_rate_delta: -1.0,
+             pass_rate_delta_interval: nil,
+             changed_cases: ["answer"],
+             unverified_cases: [],
+             regressed: [],
+             significant_regressions: []
+           } = Report.compare(baseline, candidate)
+  end
+
+  test "a shared name and threshold need an evaluator version on both sides" do
+    entry = Case.new("answer", "task")
+    passing = fn _ -> true end
+    failing = fn _ -> false end
+
+    base = evaluate(entry, Eval.evaluator("criterion", passing, version: "rubric-1"))
+    candidate = evaluate(entry, Eval.evaluator("criterion", failing, version: "rubric-2"))
+
+    assert %{
+             verdict: :no_comparable_cases,
+             changed_cases: ["answer"],
+             significant_regressions: [],
+             unverified_cases: []
+           } = Report.compare(base, candidate)
+
+    old = evaluate(entry, Eval.evaluator("criterion", passing))
+    unknown = evaluate(entry, Eval.evaluator("criterion", failing))
+
+    for {left, right} <- [{old, unknown}, {old, candidate}, {base, unknown}] do
+      assert %{
+               verdict: :no_comparable_cases,
+               pass_rate_delta_interval: nil,
+               significant_regressions: [],
+               changed_cases: [],
+               unverified_cases: ["answer"]
+             } = Report.compare(left, right)
+    end
+  end
+
+  test "only comparable cases contribute to the paired statistics" do
+    target = fn _, _ -> {:ok, %{output: "answer"}} end
+    stable = Case.new("stable", "task", expected: "answer")
+    uncertain = Case.new("uncertain", "task", expected: "answer", metadata: %{owner: self()})
+    changed = Case.new("changed", "task", expected: "answer")
+    opts = [evaluators: [Eval.equals()], repeat: 10]
+    baseline = Eval.run(target, [stable, changed, uncertain], opts)
+
+    candidate =
+      Eval.run(
+        target,
+        [stable, %{changed | expected: "other"}, %{uncertain | expected: "other"}],
+        opts
+      )
+
+    stable_only = Eval.run(target, [stable], opts)
+
+    assert %{
+             verdict: :inconclusive,
+             comparable_case_count: 1,
+             common_case_count: 3,
+             pass_rate_delta_interval: interval,
+             changed_cases: ["changed"],
+             unverified_cases: ["uncertain"],
+             regressed: [],
+             significant_regressions: []
+           } = Report.compare(baseline, candidate)
+
+    assert interval == Report.compare(stable_only, stable_only).pass_rate_delta_interval
+
+    regression = Eval.run(fn _, _ -> {:error, :failed} end, [stable], opts)
+
+    assert %{
+             verdict: :regressed,
+             significant_regressions: [{"stable", 1.0, +0.0, _}]
+           } = Report.compare(baseline, regression)
+  end
+
+  test "case fingerprints bind input, metadata, options and scenario scripts" do
+    target = fn _, _ -> {:ok, %{output: "answer"}} end
+    entry = Case.new("answer", "task", metadata: %{rule: :strict}, run_opts: [limit: 2])
+    baseline = Eval.run(target, [entry], run_opts: [context: :first])
+
+    for {changed, defaults} <- [
+          {%{entry | input: "other"}, [context: :first]},
+          {%{entry | metadata: %{"rule" => :strict}}, [context: :first]},
+          {%{entry | run_opts: [limit: 3]}, [context: :first]},
+          {entry, [context: :second]}
+        ] do
+      assert %{verdict: :no_comparable_cases, changed_cases: ["answer"]} =
+               Report.compare(baseline, Eval.run(target, [changed], run_opts: defaults))
+    end
+
+    agent = ExAgent.new(model: %Test{label: "answer"})
+    scenario = fn turns -> Eval.run(agent, [Case.new("script", Scenario.new(turns))]) end
+
+    assert %{changed_cases: ["script"], comparable_case_count: 0} =
+             Report.compare(scenario.(["task", "follow up"]), scenario.(["task", "replace"]))
+  end
+
+  test "host case versions cover opaque values, with portable expectations still checked" do
+    entry = fn rule, opts ->
+      Case.new("answer", "task", [metadata: %{ref: make_ref(), rule: rule}] ++ opts)
+    end
+
+    evaluator = Eval.equals()
+    unverified = evaluate(entry.(:strict, []), evaluator)
+    baseline = evaluate(entry.(:strict, version: "setup-1"), evaluator)
+    same = evaluate(entry.(:strict, version: "setup-1"), evaluator)
+    changed = evaluate(entry.(:strict, version: "setup-2"), evaluator)
+
+    assert %{unverified_cases: ["answer"], comparable_case_count: 0} =
+             Report.compare(unverified, baseline)
+
+    assert %{changed_cases: [], comparable_case_count: 1} = Report.compare(baseline, same)
+
+    assert %{changed_cases: ["answer"], comparable_case_count: 0} =
+             Report.compare(baseline, changed)
+
+    assert %{changed_cases: ["answer"], comparable_case_count: 0} =
+             Report.compare(
+               baseline,
+               evaluate(entry.(:strict, version: "setup-1", expected: "other"), evaluator)
+             )
+
+    assert %{changed_cases: ["answer"], comparable_case_count: 0} =
+             Report.compare(baseline, evaluate(entry.(:relaxed, version: "setup-1"), evaluator))
+  end
+
+  test "configured built-ins carry versions that bind their scoring behavior" do
+    test_model = %Test{label: "VERDICT: PASS"}
+
+    judge = fn opts ->
+      Eval.judge(Keyword.merge([model: test_model, criteria: "Correct"], opts))
+    end
+
+    for {left, right} <- [
+          {Eval.equals(name: "match"), Eval.contains(name: "match")},
+          {Eval.equals(), Eval.equals(trim: false)},
+          {Eval.contains(), Eval.contains(case_sensitive: true)},
+          {Eval.matches(~r/answer/), Eval.matches(~r/answer/i)},
+          {Eval.tool_called("lookup"), Eval.tool_called("lookup", times: 2)},
+          {judge.([]), judge.(criteria: "Only use the supplied evidence")},
+          {judge.([]), judge.(model: %Test{label: "VERDICT: FAIL"})}
+        ] do
+      assert is_binary(left.version) and is_binary(right.version)
+      refute left.version == right.version
+    end
+
+    assert Eval.equals().version == Eval.equals(trim: true, case_sensitive: true).version
+    filter = fn args -> args != %{} end
+    assert is_nil(Eval.tool_called("lookup", args: filter).version)
+    assert is_binary(Eval.tool_called("lookup", args: filter, version: "filter-1").version)
+    opaque_judge = judge.(model: %Test{script: [fn _, _ -> "VERDICT: PASS" end]})
+    assert is_nil(opaque_judge.version)
+  end
+
+  test "legacy reports cannot establish provenance even with matching digests" do
+    report = evaluate(Case.new("answer", "private task"), Eval.matches(~r/answer/))
+
+    assert {:ok, %{"version" => 3, "cases" => [%{"verified" => true}]} = v3} =
+             Report.to_map(report)
+
+    assert {:ok, current} = Report.from_map(v3)
+    assert %{comparable_case_count: 1, verdict: :inconclusive} = Report.compare(current, report)
+    refute Jason.encode!(v3) =~ "private task"
+
+    for version <- [1, 2] do
+      assert {:ok, doc} = Report.to_map(report, version: version)
+      assert {:ok, old} = Report.from_map(doc)
+      assert old.summary == report.summary
+      assert hd(old.cases).digest == hd(report.cases).digest
+      assert {:ok, reexport} = Report.to_map(old)
+      assert {:ok, reloaded} = Report.from_map(reexport)
+
+      for baseline <- [old, reloaded] do
+        assert %{
+                 comparable_case_count: 0,
+                 verdict: :no_comparable_cases,
+                 changed_cases: [],
+                 unverified_cases: ["answer"]
+               } = Report.compare(baseline, current)
+      end
+    end
+
+    [row] = v3["cases"]
+
+    assert {:error, :invalid_report} =
+             Report.from_map(%{v3 | "cases" => [Map.delete(row, "verified")]})
+
+    [evaluator] = v3["evaluators"]
+
+    assert {:error, :invalid_report} =
+             Report.from_map(%{v3 | "evaluators" => [%{evaluator | "version" => ""}]})
+  end
+
+  defp evaluate(entry, evaluator) do
+    Eval.run(ExAgent.new(model: %Test{label: "answer"}), [entry],
+      evaluators: [evaluator],
+      repeat: 10
+    )
   end
 
   test "pass@k and pass^k average the exact per-case values" do

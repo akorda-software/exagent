@@ -64,7 +64,7 @@ defmodule ExAgent.Eval do
   `calibration/3` measures an evaluator against human labels.
   """
 
-  alias ExAgent.Eval.{Accounting, Case, Evaluator, Report, Result, Scenario}
+  alias ExAgent.Eval.{Accounting, Case, Evaluator, Provenance, Report, Result, Scenario}
   alias ExAgent.Message
   alias ExAgent.Message.{Part, Response}
   alias ExAgent.Tool.OutputLimit
@@ -128,10 +128,16 @@ defmodule ExAgent.Eval do
   target's model (`summary.warnings`). Unknown or duplicate keys and a model
   that does not resolve raise `ArgumentError` when the evaluator is
   constructed.
+
+  Set `:version` to a non-secret UTF-8 identifier of 1 to 512 bytes for
+  baseline comparisons or `ExAgent.Eval.Online`. Change it when the scoring
+  code or configuration changes. Evaluators without a version can score cases and
+  contribute to pass-rate summaries, with incomplete comparison provenance.
   """
   @spec evaluator(String.t(), (outcome() -> score()), keyword()) :: Evaluator.t()
   def evaluator(name, fun, opts \\ []) when is_binary(name) and is_function(fun, 1) do
-    validate_options!(opts, "Eval.evaluator", [:threshold, :model])
+    validate_options!(opts, "Eval.evaluator", [:threshold, :model, :version])
+    version = evaluator_version!(opts, "Eval.evaluator")
 
     model =
       case Keyword.fetch(opts, :model) do
@@ -149,7 +155,8 @@ defmodule ExAgent.Eval do
       name: name,
       fun: fun,
       threshold: Keyword.get(opts, :threshold, 1.0),
-      model: model
+      model: model,
+      version: version
     }
 
     unless valid_evaluator?(evaluator),
@@ -189,7 +196,8 @@ defmodule ExAgent.Eval do
   Before either kind of target runs, every case must have a unique binary name,
   map metadata and a keyword list of run options. Evaluator names identify metrics in the report.
   Before starting any attempts, Eval checks that each evaluator has a binary
-  name, a one-argument function and a numeric threshold from 0 through 1.
+  name, a one-argument function, a numeric threshold from 0 through 1 and
+  a valid identifier when versioned.
   Invalid evaluator definitions and repeated evaluator names raise
   `ArgumentError`: give each criterion its own `:name`.
 
@@ -266,7 +274,12 @@ defmodule ExAgent.Eval do
           )
 
         ExAgent.Eval.Fixtures.finish(report, fixtures, opts[:fixtures] || [])
-        |> Report.describe(cases, evaluators, opts[:fixtures])
+        |> Report.describe(cases, evaluators,
+          fixtures: opts[:fixtures],
+          run_opts: run_opts,
+          timeout: timeout,
+          evaluator_timeout: evaluator_timeout
+        )
         |> put_warnings(target, evaluators)
       end)
     after
@@ -436,9 +449,9 @@ defmodule ExAgent.Eval do
   end
 
   @doc false
-  def valid_evaluator?(%Evaluator{name: name, fun: fun, threshold: threshold}) do
+  def valid_evaluator?(%Evaluator{name: name, fun: fun, threshold: threshold, version: version}) do
     is_binary(name) and is_function(fun, 1) and
-      is_number(threshold) and threshold >= 0 and threshold <= 1
+      is_number(threshold) and threshold >= 0 and threshold <= 1 and valid_version?(version)
   end
 
   def valid_evaluator?(_), do: false
@@ -809,6 +822,35 @@ defmodule ExAgent.Eval do
 
   # ----- built-in evaluators -------------------------------------------------
 
+  defp valid_version?(version),
+    do: is_nil(version) or ExAgent.Continuation.Record.text?(version)
+
+  defp evaluator_version!(opts, caller) do
+    version = opts[:version]
+
+    ExAgent.Options.check!(
+      valid_version?(version),
+      caller,
+      :version,
+      "nil or a bounded identifier"
+    )
+
+    version
+  end
+
+  # Advance a built-in's revision when its scoring behavior changes.
+  defp builtin_evaluator(name, fun, kind, dimensions, opts \\ []) do
+    version =
+      Provenance.evaluator_version(
+        kind,
+        dimensions,
+        opts[:version],
+        Keyword.get(opts, :opaque?, false)
+      )
+
+    evaluator(name, fun, Keyword.put(Keyword.take(opts, [:threshold, :model]), :version, version))
+  end
+
   defp validate_text_options!(opts, caller, keys) do
     validate_options!(opts, caller, keys)
 
@@ -833,13 +875,18 @@ defmodule ExAgent.Eval do
   def equals(opts \\ []) do
     validate_text_options!(opts, "Eval.equals", [:name, :trim, :case_sensitive])
 
-    evaluator(Keyword.get(opts, :name, "equals"), fn
+    score = fn
       %{online: _, output: nil} ->
         :skip
 
       %{case: c, output: output} ->
         if expected?(c), do: equal_output?(output, c.expected, opts), else: :skip
-    end)
+    end
+
+    builtin_evaluator(Keyword.get(opts, :name, "equals"), score, {:equals, 1}, [
+      Keyword.get(opts, :trim, true),
+      Keyword.get(opts, :case_sensitive, true)
+    ])
   end
 
   defp equal_output?(output, expected, opts) when is_binary(output) and is_binary(expected) do
@@ -865,27 +912,31 @@ defmodule ExAgent.Eval do
     validate_text_options!(opts, "Eval.contains", [:name, :trim, :case_sensitive, :threshold])
     opts = Keyword.put_new(opts, :case_sensitive, false)
 
-    evaluator(
+    score = fn
+      %{online: _, output: nil} ->
+        :skip
+
+      %{case: c, output: output} ->
+        expected = List.wrap(c.expected)
+
+        cond do
+          not expected?(c) ->
+            :skip
+
+          not Enum.all?(expected, &(is_binary(&1) or is_number(&1))) ->
+            {:error, "expected must be text, a number or a list of them"}
+
+          true ->
+            contains_score(output, expected, opts)
+        end
+    end
+
+    builtin_evaluator(
       Keyword.get(opts, :name, "contains"),
-      fn
-        %{online: _, output: nil} ->
-          :skip
-
-        %{case: c, output: output} ->
-          expected = List.wrap(c.expected)
-
-          cond do
-            not expected?(c) ->
-              :skip
-
-            not Enum.all?(expected, &(is_binary(&1) or is_number(&1))) ->
-              {:error, "expected must be text, a number or a list of them"}
-
-            true ->
-              contains_score(output, expected, opts)
-          end
-      end,
-      Keyword.take(opts, [:threshold])
+      score,
+      {:contains, 1},
+      [Keyword.get(opts, :trim, true), opts[:case_sensitive]],
+      opts
     )
   end
 
@@ -926,10 +977,15 @@ defmodule ExAgent.Eval do
   def matches(%Regex{} = regex, opts \\ []) do
     validate_options!(opts, "Eval.matches", [:name])
 
-    evaluator(Keyword.get(opts, :name, "matches"), fn
+    score = fn
       %{online: _, output: nil} -> :skip
       %{output: output} -> is_binary(output) and Regex.match?(regex, output)
-    end)
+    end
+
+    builtin_evaluator(Keyword.get(opts, :name, "matches"), score, {:matches, 1}, [
+      Regex.source(regex),
+      Regex.opts(regex)
+    ])
   end
 
   @doc """
@@ -937,6 +993,7 @@ defmodule ExAgent.Eval do
   arguments or failed execution. If an `:args` filter is supplied, only calls
   whose arguments decode to a map and pass the filter count. Absent arguments
   give the filter `%{}`. Supply a one-argument function for `:args`.
+  Supply `:version` to identify that filter for baseline comparisons.
   With `:status`, count only calls whose first matching reply in the same
   response batch is a tool return with that status. A retry prompt consumes
   the call without recording a status. A user part closes the current batch.
@@ -959,7 +1016,8 @@ defmodule ExAgent.Eval do
   """
   @spec tool_called(String.t(), keyword()) :: Evaluator.t()
   def tool_called(name, opts \\ []) when is_binary(name) do
-    validate_options!(opts, "Eval.tool_called", [:name, :times, :args, :status, :step])
+    validate_options!(opts, "Eval.tool_called", [:name, :times, :args, :status, :step, :version])
+    version = evaluator_version!(opts, "Eval.tool_called")
     times = Keyword.get(opts, :times)
     step = step_option!(opts, "Eval.tool_called")
 
@@ -987,7 +1045,7 @@ defmodule ExAgent.Eval do
          ],
        do: raise(ArgumentError, "Eval.tool_called :status must be a ToolReturn status")
 
-    evaluator(Keyword.get(opts, :name, "tool_called:" <> name), fn
+    score = fn
       %{online: %{tools: tools, tools_complete: complete?}} ->
         observed_calls(tools, complete?, name, times, args_filter, status, step)
 
@@ -1001,7 +1059,15 @@ defmodule ExAgent.Eval do
         else
           {call_count_matches?(count, times), reason}
         end
-    end)
+    end
+
+    builtin_evaluator(
+      Keyword.get(opts, :name, "tool_called:" <> name),
+      score,
+      {:tool_called, 1},
+      [name, times, args_filter, status, step],
+      version: version
+    )
   end
 
   defp observed_calls(_tools, _complete?, _name, _times, filter, _status, step)
@@ -1174,7 +1240,8 @@ defmodule ExAgent.Eval do
   Set `reasoning: false` for the label-first format.
 
   Options: `:model` and `:criteria` (required), `:model_settings`,
-  `:max_transcript_bytes` (default `16_000`, at least `1_024`), `:step`, `:name`.
+  `:max_transcript_bytes` (default `16_000`, at least `1_024`), `:step`, `:name`
+  and `:version` for opaque or changing reviewer configuration.
   An unusable reply scores `0` with the error as reason. The reviewer's runs,
   including a format reminder or a failed review, count in the attempt's
   `grading`, not in the target's usage. Their agent is named
@@ -1186,8 +1253,20 @@ defmodule ExAgent.Eval do
   @spec judge(keyword()) :: Evaluator.t()
   def judge(opts) do
     label = "Eval.judge"
-    keys = [:model, :criteria, :model_settings, :max_transcript_bytes, :step, :name, :reasoning]
+
+    keys = [
+      :model,
+      :criteria,
+      :model_settings,
+      :max_transcript_bytes,
+      :step,
+      :name,
+      :reasoning,
+      :version
+    ]
+
     ExAgent.Options.validate!(opts, label, keys, [:model, :criteria])
+    version = evaluator_version!(opts, label)
 
     reasoning = Keyword.get(opts, :reasoning, true)
     ExAgent.Options.check!(is_boolean(reasoning), label, :reasoning, "a boolean")
@@ -1221,7 +1300,7 @@ defmodule ExAgent.Eval do
 
     name = Keyword.get(opts, :name, "judge")
 
-    evaluator(name, fn
+    score = fn
       %{online: _, output: nil} ->
         :skip
 
@@ -1267,9 +1346,34 @@ defmodule ExAgent.Eval do
           {:error, reason} ->
             {:error, "reviewer failed: " <> inspect(reason, limit: 5), runs}
         end
-    end)
-    |> Map.put(:model, reviewer.model)
+    end
+
+    {model_config, opaque?} = reviewer_configuration(reviewer.model)
+
+    builtin_evaluator(
+      name,
+      score,
+      {:judge, 1},
+      [criteria, reviewer.model_settings, max_bytes, step, reasoning, model_config],
+      model: reviewer.model,
+      version: version,
+      opaque?: opaque?
+    )
   end
+
+  defp reviewer_configuration(%ExAgent.Models.ReqLLM{} = model) do
+    # A custom HTTP configuration can contain credentials and callbacks.
+    {Map.drop(model, [:api_key, :auth_token, :http_options]), model.http_options != []}
+  end
+
+  defp reviewer_configuration(%ExAgent.Models.Test{} = model), do: {model, false}
+
+  defp reviewer_configuration(%ExAgent.Models.Fallback{} = model) do
+    {models, opaque} = model.models |> Enum.map(&reviewer_configuration/1) |> Enum.unzip()
+    {%{model | models: models}, Enum.any?(opaque)}
+  end
+
+  defp reviewer_configuration(%module{}), do: {module, true}
 
   defp review_answer(reviewer, prompt, reasoning, %{online: %{budget: budget}}) do
     settings = reviewer.model_settings

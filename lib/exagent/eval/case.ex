@@ -1,12 +1,13 @@
 defmodule ExAgent.Eval.Case do
   @moduledoc "One evaluation case: a name, the input and what to expect."
 
-  defstruct [:name, :input, :expected, metadata: %{}, run_opts: []]
+  defstruct [:name, :input, :expected, :version, metadata: %{}, run_opts: []]
 
   @type t :: %__MODULE__{
           name: String.t(),
           input: term(),
           expected: term(),
+          version: String.t() | nil,
           metadata: map(),
           run_opts: keyword()
         }
@@ -18,15 +19,21 @@ defmodule ExAgent.Eval.Case do
   options raise `ArgumentError`. An agent target takes an `ExAgent` prompt.
   Pass an `ExAgent.Eval.Scenario` for a scripted conversation.
   A function target defines its own input type.
+
+  Supply a non-secret `:version` when case data or configuration contains
+  opaque values such as callbacks or process references. Change the version
+  whenever those values' behavior changes. Without it, the case can still run
+  and score, but its provenance is incomplete for baseline comparisons.
   """
   @spec new(String.t(), term(), keyword()) :: t()
   def new(name, input, opts \\ []) when is_binary(name) do
-    ExAgent.Options.validate!(opts, "Eval.Case", [:expected, :metadata, :run_opts])
+    ExAgent.Options.validate!(opts, "Eval.Case", [:expected, :metadata, :run_opts, :version])
 
     %__MODULE__{
       name: name,
       input: input,
       expected: Keyword.get(opts, :expected),
+      version: Keyword.get(opts, :version),
       metadata: Keyword.get(opts, :metadata, %{}),
       run_opts: Keyword.get(opts, :run_opts, [])
     }
@@ -47,6 +54,13 @@ defmodule ExAgent.Eval.Case do
 
     unless is_map(entry.metadata),
       do: raise(ArgumentError, "metadata for case #{inspect(entry.name)} must be a map")
+
+    ExAgent.Options.check!(
+      is_nil(entry.version) or ExAgent.Continuation.Record.text?(entry.version),
+      "Eval.Case",
+      :version,
+      "nil or a bounded identifier"
+    )
 
     entry
   end

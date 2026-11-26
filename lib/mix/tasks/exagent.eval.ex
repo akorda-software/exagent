@@ -9,13 +9,15 @@ defmodule Mix.Tasks.Exagent.Eval do
   Text reports omit reasons and show portable diagnostics. Pass
   `--include-content` to include report content. Cassette redaction is separate.
 
-  Exit codes: 0 when every gate passes; 1 when the pass rate is below
-  `--min-pass-rate` (default 1.0) or, against `--baseline`, the comparison's
-  `verdict` is `:regressed` or a shared case regressed significantly (see
-  `ExAgent.Eval.Report.compare/2`; `--no-fail-on-regression` disables this
-  gate); 2 for a configuration error (including a repeated switch), a missing, unreadable or unwritten
-  cassette, a replay miss (also inside an approval, output or grading review)
-  or a live model request the replay guard denied.
+  Exit codes:
+
+  * 0 when every enabled gate passes.
+  * 1 when the pass rate is below `--min-pass-rate` (default 1.0) or
+    `--baseline` finds a regressed verdict or a significant regression on
+    comparable cases. `--no-fail-on-regression` disables the baseline gate.
+  * 2 when an enabled baseline gate has no comparable case pairs, a configuration
+    is invalid, a cassette is missing, unreadable or unwritten, a replay misses
+    (including nested reviews), or the replay guard denies a live model request.
   """
   alias ExAgent.{Eval, Fixture}
   alias ExAgent.Eval.{Fixtures, Report}
@@ -107,20 +109,17 @@ defmodule Mix.Tasks.Exagent.Eval do
       if opts[:save], do: File.write!(opts[:save], Jason.encode!(json))
       print_report(format, report, json, include_content)
 
-      regression =
-        baseline && Keyword.get(opts, :fail_on_regression, true) &&
-          regressed?(Report.compare(baseline, report))
-
       denied = Fixture.denials() - denials
 
       if denied > 0,
         do:
           Mix.shell().error("Replay denied #{denied} live model request(s) outside the fixtures")
 
-      cond do
-        denied > 0 or Enum.any?(report.results, &fixture_error?/1) -> 2
-        regression || report.summary.pass_rate < min_rate -> 1
-        true -> 0
+      if denied > 0 or Enum.any?(report.results, &fixture_error?/1) do
+        2
+      else
+        gate = if opts[:fail_on_regression] != false, do: baseline_gate(baseline, report), else: 0
+        if gate == 0 and report.summary.pass_rate < min_rate, do: 1, else: gate
       end
     after
       if mode == :replay do
@@ -220,7 +219,7 @@ defmodule Mix.Tasks.Exagent.Eval do
       | mode: first.mode,
         created_at: first.created_at,
         cases: Enum.flat_map(reports, & &1.cases),
-        evaluators: reports |> Enum.flat_map(& &1.evaluators) |> Enum.uniq_by(& &1.name)
+        evaluators: reports |> Enum.flat_map(& &1.evaluators) |> Enum.uniq()
     }
   end
 
@@ -252,7 +251,30 @@ defmodule Mix.Tasks.Exagent.Eval do
     )
   end
 
-  # A point drop is noise until the paired comparison supports it.
-  defp regressed?(comparison),
-    do: comparison.verdict == :regressed or comparison.significant_regressions != []
+  defp baseline_gate(nil, _report), do: 0
+
+  defp baseline_gate(baseline, report) do
+    case Report.compare(baseline, report) do
+      %{verdict: :no_common_cases} ->
+        Mix.shell().error("Baseline gate has no shared case names")
+        2
+
+      %{verdict: :no_comparable_cases, changed_cases: changed, unverified_cases: unverified} ->
+        Mix.shell().error(
+          "Baseline gate has no comparable case pairs " <>
+            "(#{length(changed)} changed, #{length(unverified)} unverified)"
+        )
+
+        2
+
+      %{verdict: :regressed} ->
+        1
+
+      %{significant_regressions: [_ | _]} ->
+        1
+
+      _ ->
+        0
+    end
+  end
 end

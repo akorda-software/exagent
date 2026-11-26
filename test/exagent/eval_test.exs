@@ -260,7 +260,10 @@ defmodule ExAgent.EvalTest do
     assert base.summary.all_skipped_runs == 0
     assert candidate.summary.pass_rate == 1.0
     assert candidate.summary.all_skipped_runs == 2
-    assert Report.compare(base, candidate).improved == [{"answer", 0.0, 1.0}]
+
+    assert %{common_case_pass_rate_delta: 1.0, changed_cases: ["answer"], improved: []} =
+             Report.compare(base, candidate)
+
     assert Report.format(candidate) =~ "Runs where every evaluator skipped: 2"
   end
 

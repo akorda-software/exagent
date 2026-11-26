@@ -1747,8 +1747,8 @@ mensajes nuevos y la contabilidad cualificada de cada turno para los evaluadores
 El informe agrega cada resultado acumulado de reanudación una sola vez.
 La selección se fija al lote de la revisión observada. El supervisor conserva
 subtotales de los turnos cerrados si se interrumpe el siguiente. El informe
-de conversación usa JSON v2 y permite proyección estricta a v1.
-`Case.new(name, input, expected:, metadata:, run_opts:)`. `evaluator(name, fun/1, threshold: 1.0, model:)`
+de conversación guarda los turnos en JSON v3 y permite proyectar a v1 y v2.
+`Case.new(name, input, expected:, metadata:, run_opts:, version:)`. `evaluator(name, fun/1, threshold: 1.0, model:, version:)`
 recibe `outcome = %{case, output, result, error}` (con `:fixtures`, también `fixture`) y devuelve `true | false | 0..1 | :skip`,
 `{valor, razón}`, `{:error, texto}` o, con el uso de su modelo, `{valor, razón, uso}` y
 `{:error, texto, uso}` (`uso`: `%ExAgent.Result{}`, `%RunError{}`, `%Message.Usage{}` o una lista).
@@ -1767,14 +1767,24 @@ recibe `outcome = %{case, output, result, error}` (con `:fixtures`, también `fi
 `known_cost_cents`, `reliability` (`%{k => %{pass_at_k, pass_hat_k}}`, media por caso para
 `k` de 1 al menor número de intentos), `grading` (la suma de los `grading`, o `nil`) y `warnings`
 (`{:judge_same_model, evaluador}` si el modelo del evaluador tiene el `{system, name}` del
-modelo de un target `%ExAgent{}`, o de cualquier modelo de su `Fallback`). `Report.compare/2` devuelve `regressed`, `improved`,
-`added`, `removed`, `pass_rate_delta`, `common_case_count` y `common_case_pass_rate_delta`
-(cambios puntuales) y el juicio `beta_paired_v1`: `pass_rate_delta_interval`, `verdict`,
-`significant_regressions`, `changed_cases` y `method`. `Report.format/1` produce el texto
+modelo de un target `%ExAgent{}`, o de cualquier modelo de su `Fallback`).
+`Report.compare/2` conserva deltas descriptivos de suite y nombres comunes.
+Exige una huella verificada e igual en ambos lados para calcular cambios
+puntuales, el intervalo y las regresiones significativas de `beta_paired_v1`.
+La huella liga el input, expectativa, metadatos, opciones originales y
+efectivas, plazos, guion, revisor y evaluadores con versión. El target se puede
+cambiar. El host versiona el comportamiento opaco y los evaluadores propios.
+Un dato opaco sin versión deja la procedencia incompleta.
+`comparable_case_count` mide los pares usados. `changed_cases` y
+`unverified_cases` explican exclusiones por cambio verificado o falta de
+evidencia. Si hay nombres en común pero ningún par, el veredicto es
+`:no_comparable_cases`. Sin nombres comunes es `:no_common_cases`.
+`Report.format/1` produce el texto
 de consola o CI sin razones del evaluador ni errores detallados.
 `Report.format/2` los incluye con `include_content: true`.
-`mix exagent.eval --baseline` falla con un `verdict` `:regressed` o una regresión
-significativa, no con una bajada puntual. `Eval.calibration(report, evaluador, etiquetas)` cruza
+`mix exagent.eval --baseline` sale 1 por un veredicto de regresión o una
+regresión significativa y sale 2 si faltan pares comprobados.
+`Eval.calibration(report, evaluador, etiquetas)` cruza
 los scores con etiquetas humanas por caso o por `{caso, intento}` y devuelve `{:ok, %{n, tp, fp,
 tn, fn, tpr, tnr, balanced_accuracy, tpr_interval, tnr_interval, abstained, grading_errors,
 unscored, disagreements, method}}` o `{:error, {:unknown_evaluator, _} | {:unknown_labels, _}}`.
@@ -1790,6 +1800,8 @@ runtime como scope de la cola cuando coteja ambos.
 La admisión local reserva una plaza y la clave de deduplicación en una
 operación ETS. La capacidad incluye la tarea activa. Los recibos recientes
 forman una ventana acotada. La identidad reúne ámbito, run, evaluador y versión.
+La cola puede reutilizar la versión del evaluador si el host omite su
+propia opción `:version`.
 El evaluador recibe un estado terminal y observaciones de tool con nombre
 declarado y `call_ref`. El texto se toma solo de los campos autorizados por el
 host. El juez tiene plazo, un intento y límite de salida propios. Sus
@@ -1842,7 +1854,11 @@ Una nueva oferta conserva esa reserva y evita repetir el envío.
 - La fixture cubre el árbol del run: `run_child`, los pasos de un workflow con `root_options: [fixture: f]` y las runs que `:approve` o el `summarize` de Compaction arrancan con `ExAgent.run/3` (fixture ambiente del proceso, `fixture: nil` la desactiva). Un miss o un `:live_model_denied` en una revisión falla cerrado: el approver no escala y `output_validator` no acepta. El primer miss de un intento es su error aunque un tool lo absorba. Motivo: replay no puede aprobar ni pasar nada que no se grabó.
 - La huella v1 incluye `Model.continuation_binding/1` (estático, sin secretos) y excluye `timeout`. Un fallo determinista con todos los requests correctos se graba y lo decide el gate; no se escribe un request fallido, un intento abortado ni un run con más requests admitidos que los que pasaron por la fixture (`:fixture_bypassed`).
 - `Fixture.open/2` con `:tool_stubs` vincula callbacks por nombre al árbol de ejecución. Se eligen tras validar argumentos y permisos, antes del intent. Una delegación durable exige `:delegate` y ejecuta el hijo del binding de prueba. La política raíz C7 incluye la huella del inventario y de la referencia de política del host. En la reanudación se vuelve a suministrar la fixture.
-- `mix exagent.eval` sale con 2 ante una opción repetida, cassette ausente, ilegible o no escrita, miss anidado o rechazos del guard (`Fixture.denials/0`); con 1 solo por el gate. `Report.from_map/1` lee v1/v2 con tablas explícitas, sin átomos previos.
+- `mix exagent.eval` sale con 2 ante opciones inválidas, errores de replay o
+  grabación y un baseline sin pares comprobados. Sale con 1 por un gate
+  ejecutado con resultado negativo. `Report.from_map/1` lee v1–v3 con tablas
+  explícitas y recalcula los agregados desde los intentos. v1 y v2 carecen
+  de procedencia suficiente para el juicio.
 - `Report.to_map/2` omite extractos y escribe razones nulas por defecto.
   `include_content: true` habilita esos campos. El informe acota cada
   extracto a 1 KiB y cada razón a 2 KiB. La CLI comparte la proyección y
@@ -2152,6 +2168,22 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Loopback buffered y SSE, replay de firmas y sobre R1.2,
   presupuesto de historial y aprobación y conciliación C7. El caso real
   `:gemini_audio` queda opt-in.
+
+### 2026-11-26 — Comparabilidad del baseline Eval (ola 16)
+
+- **Problema.** Diez intentos podían dar `:regressed` tras cambiar solo
+  la respuesta esperada o reemplazar un evaluador bajo el mismo nombre.
+- **Decisión.** JSON v3 identifica cada caso por la huella de sus entradas y
+  evaluadores versionados. El juicio pareado y el gate usan los pares con
+  huellas verificadas e iguales. El host versiona datos y callbacks opacos.
+- **Alternativa.** Avisar mediante `changed_cases` dejaba esos casos dentro
+  de la estadística. El nombre y el umbral del evaluador no fijaban su conducta.
+- **Impacto y migración.** Leer v1 y v2 para estadísticas descriptivas.
+  Reejecutar el baseline con la suite versionada. La CLI sale 2 cuando el
+  gate carece de pares. `Eval.Online` admite la versión del evaluador.
+- **Evidencia.** `eval_statistics_test.exs` cubre cambios de expectativa,
+  evaluador y contexto, pares mixtos y procedencia heredada. Las pruebas de
+  fixture distinguen errores de comparabilidad, replay y regresiones reales.
 
 ### 2026-11-26 — Informes de texto Eval sin contenido por defecto (ola 15)
 

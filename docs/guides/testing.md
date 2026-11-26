@@ -237,14 +237,18 @@ Repeated switches exit with code 2 before suite discovery. In CI run
 `mix exagent.eval --baseline evals/baseline.json --min-pass-rate 0.9 --format junit`.
 The task discovers `evals/**/*_eval.exs`; `--suite` and `--only` select suites
 and cases, `--repeat N` records several attempts and `--fixtures DIR` overrides
-`evals/fixtures`. Exit 1 means a failed gate: a pass rate below the threshold
-(1.0 by default) or, against the baseline, a comparison whose `verdict` is
-`:regressed` or that lists a `significant_regressions` entry, unless you pass
-`--no-fail-on-regression`. A single attempt that turns from pass to fail is not
-significant on its own, so record `--repeat 3` or more for a regression gate
-that can trip on one case. Exit 2 means a configuration error, a missing or
-unwritable cassette, a replay miss or a live request the replay guard denied, at
-any threshold.
+`evals/fixtures`.
+
+| Exit | Meaning |
+|---|---|
+| 0 | Every enabled gate passed. |
+| 1 | The candidate pass rate fell below `--min-pass-rate` (default 1.0), or the baseline gate found a regressed verdict or a significant regression on comparable cases. |
+| 2 | The enabled baseline gate had no comparable pairs, the configuration was invalid, a cassette was missing, unreadable or unwritten, a replay missed, or the guard denied a live request. |
+
+`--no-fail-on-regression` disables the baseline gate. The absolute pass-rate
+threshold still applies to the entire candidate suite. The baseline gate can
+run on a comparable subset. Record `--repeat 3` or more for a gate that can
+detect a regression on a single case.
 
 Replay answers each model request from the recorded cassette and blocks live
 model dispatch across the VM. It checks the model, its static configuration,
@@ -292,10 +296,12 @@ For programmatic export, use `ExAgent.Eval.Report.to_map(report)` and encode
 the map with `Jason.encode!/1`. Pass `include_content: true` to opt in to
 previews and reasons. Use `:output_preview` and `:reasons` to restrict those
 fields further.
-The JSON written by `--save`, `--format json` and `to_map/1` stores per-attempt
-`results`. Load the report to reconstruct `summary`, including pass rate and
-per-evaluator aggregates. The reader accepts both detailed and content-free
-reports before the application starts.
+The v3 JSON written by `--save`, `--format json` and `to_map/1` stores
+per-attempt `results` and comparison provenance. Load the report to
+reconstruct `summary`, including pass rate and per-evaluator aggregates.
+The reader accepts detailed and content-free reports before the application
+starts. Version 1 and 2 reports retain their summaries. Re-run the baseline
+target with the versioned suite to create comparable evidence.
 
 ```elixir
 map = report_path |> File.read!() |> Jason.decode!()
@@ -353,8 +359,9 @@ turns' subtotals and marks the row `incomplete_turn`. Token, request and tool
 coverage reflect the missing turn. The total cost is unknown. Replay runs tools
 and authorization against fresh records.
 
-Conversation reports default to JSON v2. To exchange one with a v1 reader,
-use `ExAgent.Eval.Report.to_map(report, version: 1)`. This projection omits
+Conversation reports carry turn metadata in JSON v3. For a legacy reader,
+pass `version: 2` or `version: 1` to `ExAgent.Eval.Report.to_map/2`.
+Both legacy projections omit comparison provenance. Version 1 also omits
 turn metadata and uses null for interrupted request and tool-call counts.
 
 Run the reference case with `EXAGENT_OFFLINE=1 MIX_ENV=test mix run
@@ -531,43 +538,53 @@ describes every field.
 
 ### Compare runs when the suite changes
 
-`ExAgent.Eval.Report.compare(baseline, candidate)` reports `pass_rate_delta`
-over each whole suite and `common_case_pass_rate_delta` over the case names
-both share, each case weighted equally. Removing a failing case raises the
-suite pass rate without changing the agent, so inspect the removed and added
-cases it names. With no shared names the common delta is `nil`:
+Reports pair cases by name and a verified digest. The digest binds
+the case input, expected answer, metadata, run options, timeouts and evaluator
+definitions. A scenario binds its script, turn limit and reviewer settings.
+You can compare different target definitions under the same case and rubric.
+Repeats can differ between reports.
 
 ```elixir
-comparison = ExAgent.Eval.Report.compare(baseline, candidate)
-delta = comparison.common_case_pass_rate_delta
-assert is_number(delta) and delta >= 0.0
+evaluator = ExAgent.Eval.evaluator("final status", &(&1.result.status == :succeeded),
+  version: "final-status-v1"
+)
 ```
 
-The type check matters because Elixir evaluates `nil >= 0.0` as `true`. One case
-can regress while another improves by the same amount; to require every shared
-case to hold its pass rate, also assert `comparison.regressed == []`.
+Change a custom evaluator's `:version` whenever its scoring code or
+configuration changes. Built-ins derive versions from their configuration.
+Pass `:version` to identify a tool argument callback or an opaque judge
+configuration. Use `Eval.Case.new/3`'s `:version` for opaque case data such as
+callbacks or process references. Change it when that setup changes.
+Use non-secret identifiers. Unversioned callbacks can still score attempts.
+
+`compare/2` returns `comparable_case_count` and two lists of excluded names.
+`changed_cases` lists shared cases with different verified digests.
+`unverified_cases` lists shared cases with incomplete evidence, including
+cases from legacy reports. Use `added` and `removed` to track changes in
+suite membership. The whole-suite `pass_rate_delta` and the equally weighted
+`common_case_pass_rate_delta` describe the observed rates. The common delta
+includes all shared case names and is `nil` when there are none.
 
 ### Tell a regression from noise
 
-`regressed` lists every drop, and with few attempts most drops are noise.
+`regressed` and `improved` list point changes on comparable cases.
 `compare/2` also judges the change (`method: "beta_paired_v1"`). For each
-shared case, the passes `c` in `n` attempts give the posterior
+comparable case, the passes `c` in `n` attempts give the posterior
 `Beta(1 + c, 1 + n - c)` in each report:
 
 - `pass_rate_delta_interval` is the 95% interval of the mean change over the
-  shared cases, and `verdict` reads it: `:regressed` when the whole interval
-  is below zero, `:improved` when it is above, `:inconclusive` otherwise and
-  `:no_common_cases` without shared names.
+  comparable cases. The verdict is `:regressed` when the whole interval
+  is below zero, `:improved` when it is above and `:inconclusive` when it
+  contains zero. The interval is `nil` for `:no_common_cases` (no shared
+  names) and `:no_comparable_cases` (no verified pairs among shared names).
 - `significant_regressions` lists `{name, before, after, probability}` for each
-  case whose candidate is worse with probability at least 0.95, computed
-  exactly. One pass that becomes a failure with one attempt each gives 5/6;
-  three passes that become three failures give 69/70.
-- `changed_cases` names shared cases whose input, expectation or evaluators
-  changed: their comparison no longer measures the same thing.
+  comparable case whose candidate is worse with probability at least 0.95.
+  The calculation is exact. One pass that becomes a failure gives 5/6.
+  Three passes that become three failures give 69/70.
 
 ```elixir
 comparison = ExAgent.Eval.Report.compare(baseline, candidate)
-assert comparison.verdict != :regressed
+assert comparison.verdict in [:improved, :inconclusive]
 assert comparison.significant_regressions == []
 ```
 
@@ -653,9 +670,9 @@ handler = make_ref()
   send(pid, {handler, metadata})
 end, owner)
 
-evaluator = Eval.evaluator("finished", &(&1.result.status == :succeeded))
+evaluator = Eval.evaluator("finished", &(&1.result.status == :succeeded), version: "1")
 {:ok, pid} = Online.start_link(
-  scope: "support", evaluator: evaluator, version: "1", sample_rate: 1.0
+  scope: "support", evaluator: evaluator, sample_rate: 1.0
 )
 
 try do

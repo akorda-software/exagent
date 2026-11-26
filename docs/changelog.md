@@ -923,6 +923,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Generated chat and evaluation
 
+- Eval baseline comparisons require a verified case digest on both sides.
+  Use `:version` for custom evaluators and opaque case or built-in evaluator
+  configuration. `Eval.Online` can reuse the evaluator's version. JSON v3
+  carries this evidence. Versions 1 and 2 still load with incomplete
+  provenance. `Report.compare/2` lists changed and unverified cases.
+  `mix exagent.eval --baseline` exits 2 when no comparable pairs exist.
+  Re-run the baseline target with the versioned suite to save a v3 baseline.
+  [Migration](guides/migration.md#evaluation-baselines)
+
 - The generated chat saves the admission key and expiry in tab storage
   before dispatch. On remount it recovers the original admission before
   enabling Send. Hosts can port the colocated hook and the LiveView handlers.
@@ -1022,8 +1031,8 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   one complete conversation. Tool checks and judges use the trajectory and
   report usage counts each logical turn once. Decisions bind to the observed
   pause and retain the batch identities until resume. An interruption retains
-  finished turns' subtotals with partial coverage. Conversation rows use JSON
-  v2 for `turn_count` and `incomplete_turn`. Export with `version: 1` for a
+  finished turns' subtotals with partial coverage. Conversation rows carry
+  `turn_count` and `incomplete_turn`. Export with `version: 1` for a
   strict v1 reader. This omits turn metadata and interrupted host counters.
   Existing single-input cases and saved baselines need no migration.
 
@@ -1032,7 +1041,7 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   filters transcript fields and holds uncertain admission IDs. Port both fixes
   and their tests into previously generated modules. The generated chat
   replaces the LiveView and Oban example macros; standalone job dispatch remains.
-- Fixture recording/replay, CI evaluation and baseline gates use a portable v1
+- Fixture recording/replay, CI evaluation and baseline gates use a portable
   report. Target and grading entries share the 1,024-entry attempt limit.
   Judge fixture failure exits Mix eval with code 2 regardless of pass threshold.
 - `mix exagent.install` starts `ExAgent.Conversations` after the Repo and
@@ -1056,7 +1065,8 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   tolerates Markdown emphasis, case and a final period.
 - `Eval.Report.compare/2` judges a change with paired Beta statistics
   (`method: "beta_paired_v1"`): `pass_rate_delta_interval`, `verdict`
-  (`:improved`, `:regressed`, `:inconclusive` or `:no_common_cases`),
+  (`:improved`, `:regressed`, `:inconclusive`, `:no_comparable_cases` or
+  `:no_common_cases`),
   `significant_regressions` (exact `P(p_candidate < p_base) >= 0.95`) and
   `changed_cases`. `regressed` and `improved` keep listing point changes.
   `summary.reliability` adds `pass_at_k` and `pass_hat_k` (pass^k) for each

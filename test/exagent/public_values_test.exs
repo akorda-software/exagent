@@ -161,7 +161,7 @@ defmodule ExAgent.PublicValuesTest do
   end
 
   test "report export checks the selected version even when invalid fields encode as JSON" do
-    for version <- [1, 2] do
+    for version <- [1, 2, 3] do
       assert {:error, :invalid_report} =
                Report.to_map(%{Report.new([]) | suite: 17}, version: version)
 

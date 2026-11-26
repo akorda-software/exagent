@@ -3,6 +3,7 @@ defmodule ExAgent.Eval.ReportJSON do
   alias ExAgent.Eval.{Report, Result}
   alias ExAgent.Continuation.Record
   @top ~w(format version exagent created_at suite mode evaluators cases results warnings)
+  @versions [1, 2, 3]
   @fields ~w(case attempt fixture run_status continuation_id error duration_ms input_tokens output_tokens requests tool_calls cost_cents known_cost_cents token_coverage grading scores passed)
   @grading ~w(input_tokens output_tokens token_coverage requests request_coverage cost_cents known_cost_cents)
   @grading_keys Map.new(@grading, &{&1, String.to_atom(&1)})
@@ -11,8 +12,8 @@ defmodule ExAgent.Eval.ReportJSON do
   # (String.to_existing_atom/1 would reject a valid report).
   @result_keys Map.new(["incomplete_turn", "turn_count" | @fields], &{&1, String.to_atom(&1)})
   @score_keys Map.new(~w(name score passed reason error), &{&1, String.to_atom(&1)})
-  @case_keys %{"name" => :name, "digest" => :digest}
-  @evaluator_keys %{"name" => :name, "threshold" => :threshold}
+  @case_keys %{"name" => :name, "digest" => :digest, "verified" => :verified}
+  @evaluator_keys %{"name" => :name, "threshold" => :threshold, "version" => :version}
   @coverage_keys %{"input" => :input, "output" => :output}
   @coverage_values %{"complete" => :complete, "partial" => :partial, "unknown" => :unknown}
   @modes %{"live" => :live, "record" => :record, "replay" => :replay}
@@ -36,12 +37,8 @@ defmodule ExAgent.Eval.ReportJSON do
         reasons: true
       ])
 
-    version =
-      Keyword.get_lazy(opts, :version, fn ->
-        if Enum.any?(report.results, & &1.turn_count), do: 2, else: 1
-      end)
-
-    ExAgent.Options.check!(version in [1, 2], "Report.to_map", :version, "1 or 2")
+    version = Keyword.get(opts, :version, 3)
+    ExAgent.Options.check!(version in @versions, "Report.to_map", :version, "1, 2 or 3")
     include_content = opts[:include_content]
     preview_limit = opts[:output_preview]
     reasons = opts[:reasons]
@@ -101,8 +98,8 @@ defmodule ExAgent.Eval.ReportJSON do
       created_at: report.created_at,
       suite: report.suite,
       mode: if(report.mode == :record_missing, do: :record, else: report.mode),
-      evaluators: report.evaluators,
-      cases: report.cases,
+      evaluators: encode_evaluators(report.evaluators, version),
+      cases: encode_cases(report.cases, version),
       results: rows,
       warnings:
         for(
@@ -113,6 +110,14 @@ defmodule ExAgent.Eval.ReportJSON do
 
     portable_map(doc)
   end
+
+  defp encode_evaluators(evaluators, 3), do: evaluators
+
+  defp encode_evaluators(evaluators, _version),
+    do: evaluators |> Enum.map(&Map.delete(&1, :version)) |> Enum.uniq_by(& &1.name)
+
+  defp encode_cases(cases, 3), do: cases
+  defp encode_cases(cases, _version), do: Enum.map(cases, &Map.delete(&1, :verified))
 
   defp portable_map(doc) do
     with {:ok, json} <- Jason.encode(doc, maps: :strict),
@@ -141,7 +146,7 @@ defmodule ExAgent.Eval.ReportJSON do
     end
   end
 
-  def from_map(%{"format" => "exagent.eval_report", "version" => v}) when v not in [1, 2],
+  def from_map(%{"format" => "exagent.eval_report", "version" => v}) when v not in @versions,
     do: {:error, {:unsupported_report_version, v}}
 
   def from_map(%{"format" => "exagent.eval_report", "version" => version} = doc) do
@@ -163,8 +168,9 @@ defmodule ExAgent.Eval.ReportJSON do
                else: value(@modes, doc["mode"])
              ),
            created_at: doc["created_at"],
-           cases: Enum.map(doc["cases"], &keys(&1, @case_keys)),
-           evaluators: Enum.map(doc["evaluators"], &keys(&1, @evaluator_keys))
+           cases: Enum.map(doc["cases"], &Map.put_new(keys(&1, @case_keys), :verified, false)),
+           evaluators:
+             Enum.map(doc["evaluators"], &Map.put_new(keys(&1, @evaluator_keys), :version, nil))
        }}
     else
       {:error, :invalid_report}
@@ -177,7 +183,8 @@ defmodule ExAgent.Eval.ReportJSON do
     Record.exact?(doc, @top) and is_binary(doc["exagent"]) and nullable_text?(doc["suite"]) and
       nullable_text?(doc["created_at"]) and
       (is_nil(doc["mode"]) or Map.has_key?(@modes, doc["mode"])) and
-      unique_rows?(doc["evaluators"], &evaluator?/1) and unique_rows?(doc["cases"], &case?/1) and
+      evaluators?(doc["evaluators"], version) and
+      unique_rows?(doc["cases"], &case?(&1, version)) and
       is_list(doc["results"]) and Enum.all?(doc["results"], &result?(&1, version)) and
       is_list(doc["warnings"]) and Enum.all?(doc["warnings"], &warning?/1)
   end
@@ -230,13 +237,28 @@ defmodule ExAgent.Eval.ReportJSON do
   defp unique_rows?(rows, fun),
     do: is_list(rows) and Enum.all?(rows, fun) and Enum.uniq_by(rows, & &1["name"]) == rows
 
-  defp evaluator?(m),
+  defp evaluators?(rows, 3),
+    do: is_list(rows) and Enum.all?(rows, &evaluator?(&1, 3)) and Enum.uniq(rows) == rows
+
+  defp evaluators?(rows, version), do: unique_rows?(rows, &evaluator?(&1, version))
+
+  defp evaluator?(%{"version" => version} = m, 3),
+    do: (is_nil(version) or Record.text?(version)) and evaluator?(Map.delete(m, "version"), 2)
+
+  defp evaluator?(m, version) when version in [1, 2],
     do: Record.exact?(m, ~w(name threshold)) and is_binary(m["name"]) and rate?(m["threshold"])
 
-  defp case?(m),
+  defp evaluator?(_, _), do: false
+
+  defp case?(%{"verified" => verified} = m, 3),
+    do: is_boolean(verified) and case?(Map.delete(m, "verified"), 2)
+
+  defp case?(m, version) when version in [1, 2],
     do:
       Record.exact?(m, ~w(name digest)) and is_binary(m["name"]) and is_binary(m["digest"]) and
         Regex.match?(~r/\A[a-f0-9]{64}\z/, m["digest"])
+
+  defp case?(_, _), do: false
 
   defp rate?(n), do: is_number(n) and n >= 0 and n <= 1
   defp nullable_text?(s), do: is_nil(s) or is_binary(s)
@@ -261,11 +283,12 @@ defmodule ExAgent.Eval.ReportJSON do
       is_list(r["scores"]) and Enum.all?(r["scores"], &score?/1)
   end
 
-  defp row_fields?(%{"turn_count" => turns, "incomplete_turn" => incomplete} = row, 2),
-    do:
-      Record.positive?(turns) and is_boolean(incomplete) and
-        (not incomplete or not is_nil(row["error"])) and
-        Record.exact?(Map.drop(row, ["turn_count", "incomplete_turn"]), @fields)
+  defp row_fields?(%{"turn_count" => turns, "incomplete_turn" => incomplete} = row, version)
+       when version in [2, 3],
+       do:
+         Record.positive?(turns) and is_boolean(incomplete) and
+           (not incomplete or not is_nil(row["error"])) and
+           Record.exact?(Map.drop(row, ["turn_count", "incomplete_turn"]), @fields)
 
   # Accept turn counts emitted by the pre-release v1 writer.
   defp row_fields?(%{"turn_count" => turns} = row, 1),

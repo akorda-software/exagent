@@ -145,8 +145,9 @@ defmodule ExAgent.EvalScenarioTest do
         report
       end
 
-    assert record.cases == replay.cases
-    assert Report.compare(record, replay).changed_cases == []
+    assert %{verdict: :no_comparable_cases, unverified_cases: ["conversation"]} =
+             Report.compare(record, replay)
+
     assert_received :model_ran
     assert_received :model_ran
     refute_received :model_ran
@@ -276,11 +277,16 @@ defmodule ExAgent.EvalScenarioTest do
              Report.to_map(report, version: 1)
   end
 
-  test "conversation reports version the extended row and keep v1 available to strict readers" do
+  test "conversation reports retain turn data in v3 and project it for legacy readers" do
     report = Eval.run(ExAgent.new(model: "test"), [Case.new("script", Scenario.new(["hi"]))])
 
-    assert {:ok, %{"version" => 2, "results" => [%{"turn_count" => 1}]} = extended} =
+    assert {:ok, %{"version" => 3, "results" => [%{"turn_count" => 1}]} = extended} =
              Report.to_map(report)
+
+    assert {:ok, %{"version" => 2, "results" => [%{"turn_count" => 1}]} = v2} =
+             Report.to_map(report, version: 2)
+
+    assert {:ok, _} = Report.from_map(v2)
 
     assert {:ok, %{"version" => 1, "results" => [legacy]} = doc} =
              Report.to_map(report, version: 1)
@@ -291,7 +297,9 @@ defmodule ExAgent.EvalScenarioTest do
     assert {:ok, %{results: [%{turn_count: 1, incomplete_turn: false}]}} =
              Report.from_map(%{doc | "results" => [Map.put(legacy, "turn_count", 1)]})
 
-    assert {:error, :invalid_report} = Report.from_map(%{extended | "version" => 1})
+    assert {:error, :invalid_report} = Report.from_map(%{v2 | "version" => 1})
+    assert {:ok, loaded} = Report.from_map(extended)
+    assert %{comparable_case_count: 1} = Report.compare(report, loaded)
   end
 
   test "authorization, invalid edits and duplicate resume never dispatch an extra effect", ctx do

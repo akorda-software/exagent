@@ -62,8 +62,10 @@ defmodule ExAgent.Eval.Online do
           | {:continuation, map()}
 
   @doc """
-  Start a queue. Required options are `:scope` (a trusted identifier or nil),
-  `:evaluator` and `:version` (change it whenever evaluator behavior changes).
+  Start a queue. Required options are `:scope` (a trusted identifier or nil)
+  and `:evaluator`. The queue uses the evaluator's version by default.
+  Pass `:version` to set it explicitly or to use an unversioned evaluator.
+  Change the version whenever evaluator behavior changes.
 
   * `:sample_rate` defaults to `0.01`. Use `1.0` for every run in the scope.
   * `:capacity` defaults to 64, including the active sample.
@@ -105,10 +107,10 @@ defmodule ExAgent.Eval.Online do
             delivery: :memory,
             otel: nil
           ],
-        [:scope, :evaluator, :version]
+        [:scope, :evaluator]
       )
 
-    validate_options!(opts)
+    opts = validate_options!(opts)
     GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
   end
 
@@ -437,6 +439,7 @@ defmodule ExAgent.Eval.Online do
       "an Eval evaluator with a bounded name"
     )
 
+    opts = Keyword.put_new(opts, :version, opts[:evaluator].version)
     Options.check!(Record.text?(opts[:version]), @label, :version, "a bounded identifier")
     range!(opts, :capacity, 1..256, @label)
     range!(opts, :seen_capacity, 1..65_536, @label)
@@ -465,6 +468,7 @@ defmodule ExAgent.Eval.Online do
     )
 
     Durable.validate_delivery!(opts[:delivery], scope)
+    opts
   end
 
   defp range!(opts, key, range, label),

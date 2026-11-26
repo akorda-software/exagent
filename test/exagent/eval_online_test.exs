@@ -175,6 +175,20 @@ defmodule ExAgent.EvalOnlineTest do
     refute other_id == %{"stringValue" => one_id}
   end
 
+  test "the queue can reuse the offline evaluator's version", %{scope: scope} do
+    evaluator = Eval.evaluator("status", fn _ -> true end, version: "rubric-1")
+    pid = start_supervised!({Online, scope: scope, evaluator: evaluator, sample_rate: 1.0})
+
+    assert {:ok, :enqueued} = Online.offer(Online.handle(pid), {:run, run()})
+    assert_receive {:result, %{evaluator_version: "rubric-1"}}
+
+    for version <- ["", 1, String.duplicate("v", 513), <<255>>] do
+      assert_raise ArgumentError, ~r/version/, fn ->
+        Eval.evaluator("status", fn _ -> true end, version: version)
+      end
+    end
+  end
+
   test "default content never reaches the reviewer or exports", %{scope: scope} do
     owner = self()
 
