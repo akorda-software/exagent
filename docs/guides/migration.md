@@ -1227,7 +1227,7 @@ or runs the configuration.
 | `Models.ReqLLM.new/1` accepted any value until the first request | Types and enumerations are checked in `new/1`, offline. |
 | `prompt_cache` on a provider without caching (Google, Groq…) returned `{:unsupported, :prompt_cache}` from the first request | `ArgumentError` from `Models.ReqLLM.new/1`, also for an option the provider cannot honour. |
 | `%Compaction.Capability{compactor: Compaction.Summary, opts: opts}` | `Compaction.capability(Compaction.Summary, opts)`; the struct is private. |
-| `Memory.preload/3` concatenated into `:instructions` stayed fixed at the first `Server` turn | For a host-trusted scope, `Memory.capability(memory, scope: scope, preload: true)` renders it again for each run. Remove the memory tool from `:tools` when installing the capability. |
+| `Memory.preload/3` concatenated into `:instructions` stayed fixed at the first `Server` turn | Use `Memory.capability(memory, scope: scope, preload: true)` to refresh notes as user data each attempt. Remove the memory tool from `:tools` when installing the capability. |
 | `MCP.Client.start_link/1` returned `{:invalid_option, key}` for a missing `:command` or a repeated key; stdio accepted `:protocol_version` | `ArgumentError`, also for another transport's key. There is no `:protocol_version` option. |
 | Stdio requested MCP `2024-11-05` and accepted any `initialize` result | It requests `2025-06-18` and accepts `2025-06-18`, `2025-03-26` or `2024-11-05`. A result without a `capabilities` object or a `serverInfo` with string `name` and `version` gives `:invalid_initialize`; another revision gives `:unsupported_protocol_version`. |
 | A 2.x record with bound MCP stdio tools restored with `continuation_binding: %{endpoint: e, principal: p}` | Start the client with `continuation_binding: %{endpoint: e, principal: p, protocol_version: "2024-11-05"}`, using the original endpoint and principal references. Rediscover the tools with this client and rebuild the agent before resuming. The `2025-06-18` default changes the tool fingerprint. |
@@ -1245,21 +1245,36 @@ the default table. A custom table takes exactly one option, as in
 `{Repo, table: "archive"}`. If the table name comes from the environment,
 check that it is set before constructing this tuple.
 
+### Preload memory at user authority
+
+`Memory.capability/2` keeps `preload: false` as its default. A `view` takes a
+tool call and a follow-up model request. Explicit `preload: true` or a list
+without `:mode` now supplies notes as a user part. The byte budget covers
+the complete block. Review small budgets if they previously held a whole file.
+Move deliberate system guidance to a separate operator-managed scope and set
+`read_only: true, preload: [mode: :system]`.
+
+Keep the original definition and policy references and tool options for
+pending C7 records. For earlier previews that implicitly preloaded notes, set
+`preload: true` explicitly to continue reading them on fresh requests at
+user authority. Keep `preload: false` for tool-only definitions. Pending
+records with a writable memory tool still require that tool when resuming.
+An explicitly authorized model retry uses its captured request, including
+the original role on an older intent. Reconcile that intent if you need to
+avoid resending its captured content.
+
+New agent records with this capability save a versioned preload policy hash.
+The policy binds mode, byte limit, priority order and each handoff phase.
+Keep the matching configuration to resume. Use a new host definition version
+for future turns that change the policy or the scope's writers. Upgrade
+C7 readers before writing records with the new field. Published 2.x
+definitions can keep their existing tools and manually composed instructions.
+
+Use `preload: false` for durable Composition and Flow. Re-record fixtures
+that captured the previous projection. Fixture matching includes role and
+rendered notes.
+
 ### Capability v2: phase hooks and a package
-
-The 3.0 preview initially preloaded editable notes into system instructions.
-`Memory.capability/2` now defaults to tool reads. Allow for a tool call per
-`view` and a follow-up model request. To preload a scope whose writers can
-supply instructions, set `preload: true` or pass the desired preload options.
-
-Before upgrading a host with pending C7 runs, pin the policy in the factory
-for each active definition version. Use `preload: true` where the old preview
-omitted the option, keep any explicit budget and priority paths, and retain
-`false` for tool-only definitions. Restore each record with that version.
-Use a new definition version for runs adopting a different policy. C7 binds
-the tool schema and the host definition reference. The schema fingerprint
-alone cannot recover a host's preload policy. Published 2.x definitions using
-`Memory.tool/2` or manually composed instructions can keep that configuration.
 
 `Memory.Postgres` disables Ecto query logging and query telemetry for reads
 and writes. Move command counters to `[:exagent, :memory, :command]`.

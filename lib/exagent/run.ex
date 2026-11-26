@@ -36,8 +36,8 @@ defmodule ExAgent.Run do
             request_messages: nil,
             # prepared function tools of the agent, in inventory order
             inventory: [],
-            # capability instructions/2 of this attempt (nil until evaluated)
-            capability_instructions: nil,
+            # System instructions and memory data (nil until evaluated)
+            attempt_context: nil,
             # the ExAgent.ModelRequest sent by the current model request
             model_request: nil,
             # the run's settings, where every model request starts
@@ -71,6 +71,7 @@ defmodule ExAgent.Run do
             continuation_nodes: %{},
             continuation_retry: nil,
             continuation_error: nil,
+            continuation_memory_policy: :new,
             handoff_catalog: nil,
             handoff_journal: nil,
             handoff_usage_limits: [],

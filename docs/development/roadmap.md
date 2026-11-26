@@ -19,6 +19,12 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   ambigüedad. Pruebas con terminación invertida en Flow y streams raíz,
   ruta de Composition y reanudación de una rama.
   [Migración](../guides/migration.md#use-stable-cassette-paths)
+- **Autoridad de la precarga (ola 21, punto 4).** Las notas editables se
+  proyectan como datos si se habilita la precarga. La guía de sistema usa
+  un ámbito del operador y una tool de solo lectura. TestModel verifica
+  roles, presupuesto, compactación, fixtures y traspasos. ETS y PostgreSQL
+  privado verifican la política C7 v1 y la restauración con aprobación.
+  [Migración](../guides/migration.md#preload-memory-at-user-authority)
 
 - **Operación y validación (ola 20, puntos 3, 6 y 8).** La admisión de cuota
   y el reset informan de una ausencia confirmada del esquema SQL 1. Doctor
@@ -662,7 +668,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K1 Frontera de configuración | hecho (callbacks de streaming en `deps` retirados en K5) |
 | K2 Vocabulario de resultados y errores | hecho (errores administrativos de Continuation: hechos en K6; MCP stdio en `2025-06-18` con `initialize` validado y servidores oficiales reales, G3) |
 | K3 Contrato de tools y validación | hecho, C4 incluido (admisión con plazo propio antes del despacho) |
-| K4 Capability v2 | hecho, cortes 1–4, 10–11 y `Memory.capability/2` |
+| K4 Capability v2 | hecho, cortes 1–4, 10–11 y precarga acotada de `Memory.capability/2` en datos u operador (ola 21) |
 | K5 Event v2, stream tipado y telemetría | hecho, cortes 5–11 y métricas, observador terminal, previews estructuradas e identidad de tools proyectada en origen (ola 11) |
 | K6 Aprobación e interrupciones v2 | hecho, cortes C1–C6 |
 | Reserva previa al efecto C7 (ola 4) | Hecho. `continuation_outcome_reservation_test.exs` comprueba el límite de bytes, efectos simultáneos, incertidumbre y el token v1. |

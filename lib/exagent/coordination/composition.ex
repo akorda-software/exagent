@@ -67,7 +67,7 @@ defmodule ExAgent.Coordination.Composition do
 
   def run(%__MODULE__{} = definition, input, opts) do
     with :ok <- check_handoffs(definition),
-         :ok <- check_overflow(definition),
+         :ok <- check_projections(definition),
          identity = binding(definition),
          :ok <- run_options(definition, opts),
          {:ok, config} <- run_config(definition, identity, opts[:continuation]) do
@@ -120,7 +120,7 @@ defmodule ExAgent.Coordination.Composition do
 
   def resume(%__MODULE__{} = definition, reference, opts) do
     with :ok <- check_handoffs(definition),
-         :ok <- check_overflow(definition),
+         :ok <- check_projections(definition),
          identity = binding(definition),
          :ok <- run_options(definition, opts),
          {:ok, config} <- run_config(definition, identity, opts[:continuation]),
@@ -338,13 +338,20 @@ defmodule ExAgent.Coordination.Composition do
 
   # Scan declarations before binding: binding can evaluate capability packages.
   @doc false
-  def check_overflow(%{steps: steps}) when is_list(steps) do
-    if Enum.any?(steps, &match?(%{agent: %ExAgent{context_overflow: p}} when not is_nil(p), &1)),
-      do: {:error, {:unsupported, :composition_request_projection}},
-      else: :ok
+  def check_projections(%{steps: steps}) when is_list(steps) do
+    Enum.reduce_while(steps, :ok, fn
+      %{agent: %ExAgent{} = agent}, :ok ->
+        case ExAgent.Run.Loop.check_structural_projection(agent) do
+          :ok -> {:cont, :ok}
+          error -> {:halt, error}
+        end
+
+      _, :ok ->
+        {:cont, :ok}
+    end)
   end
 
-  def check_overflow(_), do: :ok
+  def check_projections(_), do: :ok
 
   @doc false
   def check_handoffs(%{steps: steps}) when is_list(steps) do

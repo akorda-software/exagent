@@ -287,6 +287,25 @@ defmodule ExAgent.Run.Capabilities do
   # -------------------------------------------------------------------------
 
   @doc false
+  def memory_preload(caps, ctx) do
+    Enum.reduce_while(caps, {:ok, []}, fn
+      %ExAgent.Memory.Capability{preload: {:data, _}} = cap, {:ok, acc} ->
+        case invoke(cap, :preload, [cap, ctx]) do
+          {:ok, nil} -> {:cont, {:ok, acc}}
+          {:ok, text} -> {:cont, {:ok, [%Part.User{content: text} | acc]}}
+          {:raised, reason} -> {:halt, failed(cap, :preload, reason)}
+        end
+
+      _, acc ->
+        {:cont, acc}
+    end)
+    |> case do
+      {:ok, parts} -> {:ok, Enum.reverse(parts)}
+      error -> error
+    end
+  end
+
+  @doc false
   # instructions/2 of every capability, once per attempt, as System parts.
   def instructions(caps, ctx) do
     Enum.reduce_while(caps, {:ok, []}, fn cap, {:ok, acc} ->

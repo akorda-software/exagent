@@ -245,7 +245,7 @@ defmodule ExAgent.Run.Handoff do
         max_steps: max_steps,
         max_payload_bytes: min(state.max_payload_bytes, agent.max_payload_bytes),
         capabilities: agent.capabilities,
-        capability_instructions: nil,
+        attempt_context: nil,
         guardrails: state.guardrails ++ guards,
         tool_guardrail_stop: nil,
         model_request: nil,

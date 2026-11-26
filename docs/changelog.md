@@ -578,12 +578,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - Capability v2 replaces state callbacks with phase hooks and a model-request
   projection. Migrate custom hooks and handle confirmed tool returns separately
   from failures and uncertain outcomes.
-- `Memory.capability/2` now serves editable notes through the memory tool by
-  default. A `view` spends a tool call and returns the note as tool data.
-  Enable `preload: true` or pass preload options only for scopes trusted
-  to supply system instructions. For pending preview continuations, pin the
-  former default with `preload: true` in their versioned host definitions.
-  [Migration](guides/migration.md#capability-v2-phase-hooks-and-a-package)
+- `Memory.capability/2` reads through the tool by default. `preload: true`
+  and preload options without a mode now place bounded notes in the user
+  projection once per attempt. System preload requires `mode: :system`,
+  a read-only tool and an operator-managed scope. New agent C7 records bind
+  the versioned projection policy. Earlier records keep their original tool
+  schema and captured intents. [Migration](guides/migration.md#preload-memory-at-user-authority)
 - `Memory.Postgres` disables Ecto query logging and query telemetry on scope
   reads and writes. Count commands with `[:exagent, :memory, :command]`,
   which exposes only the command and status.

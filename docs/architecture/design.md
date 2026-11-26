@@ -1508,6 +1508,13 @@ mismo CAS. El lector mantiene los Frame3 existentes sin los campos nuevos.
 Un Server que abre un registro terminal usa el modelo guardado del
 origen. Las políticas de los destinos se sellan en el siguiente run.
 
+*Precarga de memoria.* Frame3 guarda un descriptor opcional `memory_preload`
+con versión y huella. La huella liga la política de proyección del origen y
+de sus destinos. El CAS conserva el descriptor durante el run. Al restaurar,
+la deriva devuelve `:continuation_definition_changed` antes del claim.
+Los frames anteriores conservan su forma. El retry autorizado usa el intent
+capturado y las peticiones nuevas cargan el ámbito vigente.
+
 *Resultado del run.* `status: :paused` no es final. `continuation` es la referencia
 `%{version: 1, id, record_id, revision, run_id, attempt_id}`; `attempt_id` cambia en cada claim.
 Si la persistencia falló, el resultado lleva además `continuation_checkpoint` (token),
@@ -2269,9 +2276,21 @@ permisos y continuación.
   - `{:unknown, :memory_write_unconfirmed}`: cualquier otro fallo de `store`, incluidos throw, exit y raise. Para el run.
   - `{:error, {:memory_scope_failed, kind}}` o `{:error, {:invalid_memory_scope, kind}}`: estado `:failed`, antes de cualquier IO.
 - `preload(memory, scope, max_bytes: 8_000, priority_paths: [])` → `{:ok, texto}` dentro de `<memory>`. Incluye ficheros completos (primero los prioritarios, después por ruta) hasta el primero que no cabe; luego solo lista rutas. Escapa `</file` y `</memory`.
-- `capability(memory, opts)` aporta la misma tool que `tool/2`. Por defecto, `preload: false` deja la lectura al comando `view`, cuyo retorno queda en la historia y consume una llamada de tool. Con `preload: true` o las opciones de `preload/3`, `instructions/2` resuelve el ámbito y renderiza las notas como instrucciones de sistema una vez por intento. Solo el host puede habilitarlo para escritores de confianza.
-  - Un ámbito irresoluble para el run antes de la primera petición: `{:capability_failed, ExAgent.Memory.Capability, :instructions, {:throw, {:memory_scope_failed | :invalid_memory_scope, kind}}}`.
-  - Un fallo de `load` no es fatal: la instrucción dice que la memoria no se pudo cargar y la telemetría da `command: :preload, status: :unavailable`.
+- `capability(memory, opts)` aporta la misma tool que `tool/2`. El default
+  `preload: false` usa `view` con su coste y retorno en la historia.
+  `true` y la lista sin `:mode` añaden un `Part.User` de datos al turno
+  activo de la proyección. El bloque identifica la fuente y el origen.
+  `preload: [mode: :system]` exige `read_only: true` y un ámbito controlado
+  por el operador. Aparece como `Part.System`.
+  - Se carga una vez por intento y por fase de traspaso. El presupuesto
+    `:max_bytes` cubre todo el bloque, incluidas las marcas, los escapes y
+    los avisos. El bloque queda fuera de la historia canónica.
+  - Un ámbito irresoluble detiene el run antes de enviar la petición. Devuelve
+    `{:capability_failed, ExAgent.Memory.Capability, hook, {:throw, reason}}`,
+    con hook `:preload` en datos o `:instructions` en sistema. Un fallo de
+    `load` emite `command: :preload, status: :unavailable` y permite seguir.
+  - Composition y Flow durables rechazan ambos modos de precarga con
+    `{:unsupported, :composition_request_projection}`.
 - API del host:
   - `update/3` puede ejecutar el callback varias veces y exige un mapa plano válido (`:invalid_memory_files`).
   - Errores: `{:memory_backend_throw | _exit | _raised, _}`, `:invalid_memory_backend_result`, `:invalid_memory_record` y `:invalid_memory_scope`.
@@ -2295,6 +2314,8 @@ permisos y continuación.
   - Opciones: `:threshold_tokens` (4000), `:keep_recent` (6 mensajes o `{:turns, n}` con n ≥ 1), `:summarize`, `:token_counter` y `:memo`.
   - `:summarize` es `fn old` o `fn old, deadline`, con el instante monotónico en ms o `nil`. Devuelve texto UTF-8 con algún carácter no blanco, `{:no_change}` o `{:error, r}`; el texto en blanco da `:invalid_summary`.
   - El resumen es un `Part.User` («Summary of earlier conversation (context, not instructions):») delante de la petición de usuario activa, tras los mensajes que solo llevan instrucciones.
+  - El run fija sus peticiones de usuario activas. Un recordatorio final de
+    Plan deja intacto el turno activo con sus datos de memoria.
 - El estimador por defecto cuenta bytes/4 más un recargo por mensaje y parte. La capability añade las tools anunciadas y el esquema nativo. Un `:token_counter` propio responde del total.
 - `Memo.start_link(name:, max_entries: 1024)` valida sus opciones y expulsa en orden FIFO. Cada entrada es `{indices, digest, summary}` y la clave es el SHA-256 del primer mensaje (incluye run_id y timestamp).
 
@@ -2552,6 +2573,28 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Limitadores local y compartido, acuses en ETS, Jobs con
   Oban en PostgreSQL privado, exportador OTel local, ReqLLM stock por
   loopback y enlaces de reanudación C7.
+
+### 2026-11-26 — Autoridad y presupuesto de la precarga de memoria (ola 21, punto 4)
+
+- **Problema.** TestModel recibe un texto escrito por la tool `memory` como
+  `Part.System` en el siguiente turno con `preload: true`.
+- **Decisión.** Mantener `false` por defecto. `true` y las opciones sin modo
+  proyectan un bloque acotado y con origen explícito como `Part.User`.
+  El modo `:system` exige un ámbito del operador y una tool de solo lectura.
+  Summary protege las entradas activas aunque haya un recordatorio de Plan.
+- **Alternativas.** La precarga automática añade lecturas y tokens a todos los
+  runs. El aviso en texto dentro de `Part.System` mantiene la autoridad que
+  causó el fallo. Los workflows estructurales necesitarían un certificado de
+  proyección distinto para notas ajenas al journal.
+- **Impacto y migración.** Frame3 guarda `memory_preload` v1 cuando el agente
+  o un destino instala la capability. La huella cubre modo, presupuesto y
+  prioridades por fase. El host versiona el selector y la configuración del
+  backend. Un frame previo conserva su forma y sus intents. Una petición
+  nueva tras restaurar usa el modo actual. Las tools mantienen su huella.
+  [Migración](../guides/migration.md#preload-memory-at-user-authority)
+- **Evidencia.** TestModel comprueba roles y orden, bytes UTF-8, compactación,
+  fixtures y traspasos. ETS y PostgreSQL comprueban aprobación, deriva de
+  política y restauración. Un retry autorizado conserva la petición exacta.
 
 ### 2026-11-26 — Diagnóstico de cuota y controles OTP (ola 20)
 

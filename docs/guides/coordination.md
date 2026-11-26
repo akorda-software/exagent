@@ -609,8 +609,8 @@ fails the call before the child runs.
 A durable step certifies each model request against the step's history and
 one set of tools and settings for all its requests. A step capability that
 rewrites the request therefore fails the run before the model is called.
-Projecting the messages (`instructions/2`, an instruction function, compaction, or the notice of
-`on_max_steps: :final` at the last step) fails with
+Projecting the messages (`instructions/2`, an instruction function, memory preload,
+compaction, or the notice of `on_max_steps: :final` at the last step) fails with
 `{:unsupported, :composition_request_projection}`. Offering other tools or
 settings than the step's earlier requests, as `Tool.Search` does, fails with
 `{:unsupported, :composition_request_change}`. As with any failure before

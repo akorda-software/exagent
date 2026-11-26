@@ -149,6 +149,7 @@ defmodule ExAgent.Continuation.Transition do
              :ok <- approvals_not_regressed(current, changed, c["operation"]),
              :ok <- HandoffJournal.preserve(current, changed, c["operation"]),
              :ok <- GuardrailEvidence.preserve(current, changed, c["operation"]),
+             :ok <- ExAgent.Continuation.MemoryPolicy.preserve(current, changed, c["operation"]),
              :ok <- snapshot_not_regressed(current, changed) do
           if changed == :delete,
             do: {:ok, {%{record: nil, receipt: nil, replayed: false}, nil}},

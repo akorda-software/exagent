@@ -75,10 +75,9 @@ true = note =~ "Delivery moved to Friday."
 
 ## Start with the memory already loaded
 
-If the host trusts **every writer of a scope to supply system instructions**,
-it can opt into preloading those files at the start of each run. A read-only
-tool only restricts writes through that tool. Check who can populate the
-scope through other agents, application code and imports.
+Use `preload: true` to include stored notes as background data on the active
+user turn. The block identifies `exagent.memory` as its source. The capability
+takes every option of `Memory.tool/2`. Register the tool once.
 
 ```elixir
 memory = ExAgent.Memory.capability(:ets,
@@ -89,26 +88,51 @@ memory = ExAgent.Memory.capability(:ets,
 agent = ExAgent.new(model: model, instructions: base_instructions, capabilities: [memory])
 ```
 
-The capability takes every option of `Memory.tool/2`. Set `preload: true`
-for the usual rendering budget, or pass a keyword list to enable preloading
-with the options of `Memory.preload/3` below. Register the tool only once.
+One read supplies the projection for each attempt, including each
+`ExAgent.Server` turn. Edits during an attempt reach the model through tool
+results. A handoff starts a projection with the destination's own scope.
+The block stays outside canonical history. A C7 model intent records its
+exact request, and a fixture with request capture enabled can contain the block.
 
-The text is rendered again for each run attempt and never enters the
-history. Each `ExAgent.Server` turn therefore starts with the edits of the
-earlier turns. Edits during a run reach the model through their tool results,
-not through the preload. If the scope function fails, the run stops before
-its first model request with
-`{:capability_failed, ExAgent.Memory.Capability, :instructions, {:throw, {:memory_scope_failed, kind}}}`.
-If the backend cannot load the scope, the run continues. The instructions
-say that memory could not be loaded, and telemetry reports
-`command: :preload, status: :unavailable`.
+The full block fits in `:max_bytes` (default `8_000`). The limit covers
+framing, escaped text, path listings and notices. Whole files are included
+until the first that exceeds the remaining space. The remaining files can be
+read with the tool. `:priority_paths` lists exact files to visit first. If the
+framing or a notice cannot fit, the projection omits that block.
 
-To place the text yourself, render it with `Memory.preload/3`. That text is
-fixed when you build the agent:
+A failed scope function stops the run before dispatch with
+`{:capability_failed, ExAgent.Memory.Capability, :preload, {:throw, {:memory_scope_failed, kind}}}`.
+If the backend cannot load the scope, the run continues with a notice when
+it fits. Telemetry reports `command: :preload, status: :unavailable`.
+Use tool-only memory in durable Composition and Flow. Both preload modes
+return `{:unsupported, :composition_request_projection}` there.
+
+### Load operator guidance
+
+Use `preload: [mode: :system]` with `read_only: true` for an operator-managed
+scope. Keep it separate from scopes populated by agents, imports or end users.
+The block is identified as operator guidance and appears alongside the host's
+system instructions. A scope resolution failure uses the `:instructions` hook
+in the error.
 
 ```elixir
-{:ok, notes} = ExAgent.Memory.preload(:ets, "user:42", max_bytes: 8_000)
-agent = ExAgent.new(model: model, instructions: base_instructions <> "\n\n" <> notes, tools: [tool])
+guidance = ExAgent.Memory.capability(:ets,
+  scope: "operator:policy",
+  read_only: true,
+  preload: [mode: :system]
+)
+
+agent = ExAgent.new(model: model, instructions: base_instructions, capabilities: [guidance])
+```
+
+### Render a fixed block
+
+`Memory.preload/3` renders text for placement by the host. This example
+fixes operator guidance when building the agent.
+
+```elixir
+{:ok, guidance} = ExAgent.Memory.preload(:ets, "operator:policy", max_bytes: 8_000)
+agent = ExAgent.new(model: model, instructions: base_instructions <> "\n\n" <> guidance)
 ```
 
 By default, preload visits files in path order. If a short note should reach
@@ -133,9 +157,7 @@ in `:max_bytes`. At the first file that exceeds the remaining budget,
 preload switches to listing paths, including when that file has priority.
 The enclosing instructions and separators add bytes to the returned string.
 Unknown or duplicate options raise `ArgumentError` before loading memory.
-File text is escaped inside the `<memory>` frame. Preload only scopes whose
-writers you trust as much as the agent itself, because the text reaches the
-system prompt.
+Use operator-controlled scopes when placing the text in system instructions.
 
 ## Store memory durably
 

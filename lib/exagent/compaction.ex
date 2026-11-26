@@ -514,8 +514,10 @@ defmodule ExAgent.Compaction.Capability do
 
     context = %{deadline: ctx.deadline, params: params, run_id: ctx.run_id, step: req.step}
 
+    # A Plan reminder may be the last user part of a projection. The current
+    # turn still holds the active input and any attempt-local memory data.
     context =
-      if reason == :context_overflow and mod == ExAgent.Compaction.Summary,
+      if mod == ExAgent.Compaction.Summary,
         do: Map.put(context, :pin_user_run, ctx.run_id),
         else: context
 

@@ -5,6 +5,7 @@ defmodule ExAgent.Run.Loop do
 
   alias ExAgent.{Model, ModelProfile, ModelRequestParameters, Tool}
   alias ExAgent.Continuation.HandoffJournal
+  alias ExAgent.Memory.Capability, as: MemoryCapability
   alias ExAgent.Message.{Part, Request, Response}
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
@@ -32,6 +33,12 @@ defmodule ExAgent.Run.Loop do
     error -> {:error, {:execution_failed, error}}
   end
 
+  def check_structural_projection(agent) do
+    if agent.context_overflow || Enum.any?(agent.capabilities, &MemoryCapability.preloads?/1),
+      do: {:error, {:unsupported, :composition_request_projection}},
+      else: :ok
+  end
+
   def prepare_run(state) do
     admission =
       cond do
@@ -41,13 +48,12 @@ defmodule ExAgent.Run.Loop do
         state.continuation && state.agent.handoffs != [] && is_nil(state.handoff_journal) ->
           {:error, {:unsupported, :continuation_handoff}}
 
-        state.continuation && state.agent.context_overflow ->
-          reason =
-            if state.continuation_version in [10, 11],
-              do: :composition_request_projection,
-              else: :context_overflow_recovery
+        state.continuation_version in [10, 11] &&
+            check_structural_projection(state.agent) != :ok ->
+          {:error, {:unsupported, :composition_request_projection}}
 
-          {:error, {:unsupported, reason}}
+        state.continuation && state.agent.context_overflow ->
+          {:error, {:unsupported, :context_overflow_recovery}}
 
         is_nil(state.continuation) ->
           Capabilities.check_guardrails(state, :input, state.prompt)
@@ -186,7 +192,7 @@ defmodule ExAgent.Run.Loop do
   end
 
   defp prepare_step(state) do
-    with {:ok, state} <- attempt_instructions(state),
+    with {:ok, state} <- attempt_context(state),
          {:ok, request, skipped} <- request_hooks(state),
          {:ok, state} <- apply_request(state, request) do
       request_step(final_step_projection(state), skipped)
@@ -217,26 +223,28 @@ defmodule ExAgent.Run.Loop do
     end
   end
 
-  # The agent's instruction functions, then capability instructions, are
-  # evaluated once per attempt, before its first fresh request, and enter only
-  # the projection, followed by the schema instruction of `:prompted` output.
-  defp attempt_instructions(%Run{capability_instructions: nil} = state) do
+  # Evaluate projection-only context before the attempt's first fresh request.
+  defp attempt_context(%Run{attempt_context: nil} = state) do
     ctx = Run.build_context(state)
 
     with {:ok, own} <- Capabilities.agent_instructions(state.agent.instructions, ctx),
-         {:ok, parts} <- Capabilities.instructions(state.capabilities, ctx) do
-      output = Output.prompted_instructions(state)
-      {:ok, %{state | capability_instructions: own ++ parts ++ output}}
+         {:ok, parts} <- Capabilities.instructions(state.capabilities, ctx),
+         {:ok, data} <- Capabilities.memory_preload(state.capabilities, ctx) do
+      instructions = own ++ parts ++ Output.prompted_instructions(state)
+      {:ok, %{state | attempt_context: {instructions, data}}}
     end
   end
 
-  defp attempt_instructions(state), do: {:ok, state}
+  defp attempt_context(state), do: {:ok, state}
 
   # Every request starts from the whole inventory and the run's settings; a
   # hook's selection never carries over to the next request.
-  defp model_request(state) do
+  defp model_request(%{attempt_context: {instructions, data}} = state) do
+    messages =
+      state.messages |> Capabilities.project(instructions) |> MemoryCapability.project(data)
+
     %ExAgent.ModelRequest{
-      messages: Capabilities.project(state.messages, state.capability_instructions || []),
+      messages: messages,
       tools: state.inventory,
       settings: state.base_settings || state.settings,
       model: state.model,

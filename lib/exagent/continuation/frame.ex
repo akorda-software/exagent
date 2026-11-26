@@ -8,6 +8,7 @@ defmodule ExAgent.Continuation.Frame do
     GuardrailEvidence,
     HandoffCatalog,
     HandoffJournal,
+    MemoryPolicy,
     Outcome,
     OutputResolution,
     PlanProjection,
@@ -59,6 +60,7 @@ defmodule ExAgent.Continuation.Frame do
         frame
         |> HandoffJournal.put(state.handoff_journal)
         |> GuardrailEvidence.put(ExAgent.Run.Handoff.origin_guardrail_policy(state))
+        |> MemoryPolicy.put(state)
 
       if state.parent_run_id do
         with :ok <- validate(frame), do: {:ok, frame}
@@ -208,6 +210,7 @@ defmodule ExAgent.Continuation.Frame do
          :ok <- scope_version(frame),
          true <- HandoffJournal.valid?(frame),
          true <- GuardrailEvidence.frame?(frame),
+         true <- MemoryPolicy.valid?(frame),
          true <- frame["cursor"] in ~w(request response batch finish),
          true <- Record.text?(frame["run_id"]),
          true <-
@@ -241,7 +244,10 @@ defmodule ExAgent.Continuation.Frame do
     do:
       @fields ++
         ["model_binding"] ++
-        Enum.filter(~w(children handoff guardrail_policy), &Map.has_key?(frame, &1))
+        Enum.filter(
+          ~w(children handoff guardrail_policy memory_preload),
+          &Map.has_key?(frame, &1)
+        )
 
   defp fields(_), do: @fields
 
@@ -1564,6 +1570,7 @@ defmodule ExAgent.Continuation.Frame do
 
     with :ok <- validate(frame),
          {:ok, guardrail_policy} <- restore_guardrail_policy(state, record, config, frame),
+         {:ok, memory_policy} <- MemoryPolicy.verify(state.agent, frame),
          :ok <- restore_graph(record, frame),
          :ok <- children_valid(record, frame),
          :ok <- outcomes_valid(frame),
@@ -1586,6 +1593,7 @@ defmodule ExAgent.Continuation.Frame do
              run_id: frame["run_id"],
              root_run_id: frame["run_id"],
              continuation_guardrail_policy: guardrail_policy,
+             continuation_memory_policy: memory_policy,
              first_new_message_index: frame["first_new_message_index"]
          },
          {:ok, state} <- HandoffJournal.restore(state, frame, record, config, handoff_catalog),
@@ -2471,6 +2479,7 @@ defmodule ExAgent.Continuation.Frame do
       rules = ExAgent.Run.Capabilities.guardrails!(agent.capabilities)
 
       with {:ok, _} <- GuardrailEvidence.verify(rules, config.policy, frame),
+           {:ok, _} <- MemoryPolicy.verify(agent, frame),
            do: HandoffJournal.check_server_catalog(agent, config, frame)
     else
       :ok

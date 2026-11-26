@@ -4,8 +4,10 @@ defmodule ExAgent.MemoryPostgresTest do
   # Skipped with the rest of :postgres when no database is available.
   @moduletag :postgres
 
-  alias ExAgent.Memory
+  alias ExAgent.{Continuation, Memory, Message, Permissions, RunError, Store}
   alias ExAgent.Memory.Postgres
+  alias ExAgent.Message.Part
+  alias ExAgent.Models.Test, as: TestModel
 
   @repo ExAgent.TestRepo
   @memory {Postgres, @repo}
@@ -70,6 +72,85 @@ defmodule ExAgent.MemoryPostgresTest do
 
   def observe(event, measurements, metadata, owner),
     do: send(owner, {event, measurements, metadata})
+
+  test "C7 restores a bounded data projection after a PostgreSQL approval", %{scope: scope} do
+    store = Store.scoped({Store.Postgres, @repo}, "memory-preload")
+    ref = %{"id" => "memory", "version" => "1"}
+
+    config = %{
+      id: scope,
+      store: store,
+      durability: :durable,
+      expires_at: nil,
+      lease_ms: 60_000,
+      definition: ref,
+      policy: ref,
+      model_ref: ref,
+      model_codec: ExAgent.PublishedContinuationFixture.codec()
+    }
+
+    path = "/memories/note"
+    owner = self()
+
+    call = %Part.ToolCall{
+      tool_name: "memory",
+      tool_call_id: "view",
+      args: %{"command" => "view", "path" => path}
+    }
+
+    model = %TestModel{
+      script: [
+        {:tool_calls, [call]},
+        fn messages, _ ->
+          send(owner, {:sent, Message.parts(messages)})
+          "restored"
+        end
+      ]
+    }
+
+    build = fn preload ->
+      capability = Memory.capability(@memory, scope: scope, read_only: true, preload: preload)
+      ExAgent.new(model: model, capabilities: [capability])
+    end
+
+    opts = [continuation: config, permissions: Permissions.new!(default: :ask)]
+
+    assert {:ok, _} = Memory.update(@memory, scope, fn _ -> {:ok, %{path => "old"}} end)
+    assert {:ok, %{status: :paused}} = ExAgent.run(build.(true), "read", opts)
+    assert {:ok, record} = Store.load_record(store, :agent, scope)
+    frame = record["execution"]["progress"]["runtime"]
+    assert %{"version" => 1, "hash" => hash} = frame["memory_preload"]
+    assert byte_size(hash) == 64
+
+    assert {:ok, [request]} = Continuation.pending(store, scope)
+
+    assert {:ok, %{continuation: resume}} =
+             Continuation.decide(store, request, :approve,
+               actor: "host",
+               authorize: fn a, _, _ -> {:ok, a} end
+             )
+
+    assert {:error, %RunError{reason: :continuation_definition_changed}} =
+             ExAgent.resume(build.(false), resume, opts)
+
+    refute_received {:sent, _}
+    assert {:ok, _} = Memory.update(@memory, scope, fn _ -> {:ok, %{path => "new"}} end)
+
+    assert {:ok, %{output: "restored", request_count: 2, tool_calls: 1}} =
+             ExAgent.resume(build.(mode: :data, max_bytes: 8_000), resume, opts)
+
+    assert_received {:sent,
+                     [
+                       %Part.User{content: notes},
+                       %Part.User{content: "read"},
+                       ^call,
+                       %Part.ToolReturn{status: :succeeded, content: viewed}
+                     ]}
+
+    assert notes =~ "<memory source=\"exagent.memory\" origin=\"persistent-notes\">"
+    assert notes =~ "\nnew\n"
+    assert viewed =~ "new"
+  end
 
   test "reading one note does not retain the entire scope's JSON buffer", %{scope: scope} do
     note = String.duplicate("n", 128)

@@ -100,7 +100,7 @@ defmodule ExAgent.Continuation.Delegation do
          {:ok, %ExAgent{} = agent, opts, %{model_codec: codec} = codecs} <-
            entry.load.(context, args),
          :ok <- ExAgent.Run.Handoff.check_durable(agent),
-         :ok <- check_loaded_projection(agent),
+         :ok <- ExAgent.Run.Loop.check_structural_projection(agent),
          %ExAgent{} <- ExAgent.Run.Config.leaf_definition!(agent),
          :ok <- ExAgent.Run.Output.structural_mode(agent),
          :ok <- guardrail_boundary(agent, :composition),
@@ -123,9 +123,6 @@ defmodule ExAgent.Continuation.Delegation do
   catch
     _, _ -> {:error, :invalid_delegation_definition}
   end
-
-  defp check_loaded_projection(%ExAgent{context_overflow: nil}), do: :ok
-  defp check_loaded_projection(_), do: {:error, {:unsupported, :composition_request_projection}}
 
   defp guardrail_boundary(agent, boundary) do
     agent.capabilities

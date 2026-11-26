@@ -1,6 +1,6 @@
 defmodule ExAgent.ContinuationRetryTest do
   use ExUnit.Case, async: false
-  alias ExAgent.{Continuation, Store, Tool}
+  alias ExAgent.{Continuation, Memory, Store, Tool}
   alias ExAgent.Message.{Part, Request, Response, Usage}
 
   defmodule SelectRequest do
@@ -9,11 +9,13 @@ defmodule ExAgent.ContinuationRetryTest do
 
     def before_model_request(hook, req, _ctx) do
       send(hook.owner, :before_model)
+      [%Request{parts: parts}] = req.messages
+      parts = List.replace_at(parts, -1, %Part.User{content: "projected"})
 
       {:ok,
        %{
          req
-         | messages: [%Request{parts: [%Part.User{content: "projected"}]}],
+         | messages: [%Request{parts: parts}],
            settings: %{req.settings | temperature: 0.7}
        }}
     end
@@ -24,7 +26,7 @@ defmodule ExAgent.ContinuationRetryTest do
     defstruct [:owner, :journal, index: 0]
     def model_name(_), do: "retry-model"
     def system(_), do: "synthetic"
-    def profile(_), do: %ExAgent.ModelProfile{supports_tools: false}
+    def profile(_), do: %ExAgent.ModelProfile{supports_tools: true}
     def validate_resume(_, _, _, _), do: :ok
 
     def request(model, messages, settings, params) do
@@ -193,11 +195,19 @@ defmodule ExAgent.ContinuationRetryTest do
        %{store: store} do
     owner = self()
     journal = start_supervised!({Agent, fn -> 0 end})
+    scope = "retry:#{System.unique_integer([:positive])}"
+    on_exit(fn -> Memory.clear(:ets, scope) end)
+
+    assert {:ok, _} =
+             Memory.update(:ets, scope, fn _ -> {:ok, %{"/memories/n" => "original"}} end)
 
     agent =
       ExAgent.new(
         model: %RetryModel{owner: owner, journal: journal},
-        capabilities: [%SelectRequest{owner: owner}]
+        capabilities: [
+          Memory.capability(:ets, scope: scope, preload: true),
+          %SelectRequest{owner: owner}
+        ]
       )
 
     config = config(store)
@@ -210,8 +220,12 @@ defmodule ExAgent.ContinuationRetryTest do
     # has none and the host supplies one with retry_effect/4.
     assert_receive {:model_attempt, ^runner, 1, nil, messages, instructions}, 2_000
 
-    assert ExAgent.Message.from_json(messages) ==
-             {:ok, [%Request{parts: [%Part.User{content: "projected"}]}]}
+    assert {:ok,
+            [%Request{parts: [%Part.User{content: notes}, %Part.User{content: "projected"}]}]} =
+             ExAgent.Message.from_json(messages)
+
+    assert notes =~ "<memory source=\"exagent.memory\""
+    assert notes =~ "\noriginal\n"
 
     assert {:ok, %{status: :executing, retryable_effects: [], record: live}} =
              Continuation.get(store, "conversation", diagnostics: true)
@@ -253,6 +267,7 @@ defmodule ExAgent.ContinuationRetryTest do
              )
 
     assert {:ok, ^authorized} = Store.load_record(store, :agent, "conversation")
+    assert {:ok, _} = Memory.update(:ets, scope, fn _ -> {:ok, %{"/memories/n" => "changed"}} end)
 
     price = fn _ ->
       send(owner, :priced_retry)
