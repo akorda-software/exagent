@@ -126,7 +126,10 @@ defmodule ExAgent.PostgresAcceptance do
     assert paused.status == :paused
     assert paused.request_count == 1
     assert paused.tool_calls == 1
-    assert {:ok, %{status: :pending, record: record}} = Continuation.get(store(), "runtime")
+
+    assert {:ok, %{status: :pending, record: record}} =
+             Continuation.get(store(), "runtime", diagnostics: true)
+
     assert record["execution"]["owner_id"] == nil
     assert effects() == []
     assert Record.validate(record, {@namespace, :agent, "runtime"}) == :ok
@@ -191,7 +194,9 @@ defmodule ExAgent.PostgresAcceptance do
   end
 
   defp execute("resume", _) do
-    assert {:ok, %{status: :pending, record: record}} = Continuation.get(store(), "runtime")
+    assert {:ok, %{status: :pending, record: record}} =
+             Continuation.get(store(), "runtime", diagnostics: true)
+
     [_] = Map.to_list(record["execution"]["progress"]["approvals"])
 
     {:ok, [request]} = Continuation.pending(store(), "runtime")
@@ -238,7 +243,9 @@ defmodule ExAgent.PostgresAcceptance do
                permissions: Permissions.new!(default: :ask)
              )
 
-    assert {:ok, %{status: :pending, record: record}} = Continuation.get(store(), "two-resumers")
+    assert {:ok, %{status: :pending, record: record}} =
+             Continuation.get(store(), "two-resumers", diagnostics: true)
+
     [_] = Map.to_list(record["execution"]["progress"]["approvals"])
 
     {:ok, [request]} = Continuation.pending(store(), "two-resumers")
@@ -306,7 +313,7 @@ defmodule ExAgent.PostgresAcceptance do
     assert effects() == [["two-resumers"]]
 
     assert {:ok, %{status: :completed, record: record}} =
-             Continuation.get(store(), "two-resumers")
+             Continuation.get(store(), "two-resumers", diagnostics: true)
 
     assert Record.validate(record, {@namespace, :agent, "two-resumers"}) == :ok
 
@@ -335,7 +342,10 @@ defmodule ExAgent.PostgresAcceptance do
              )
 
     assert result.status == :paused and result.request_count == 4 and result.tool_calls == 6
-    assert {:ok, %{status: :pending, record: record}} = Continuation.get(store(), "flow-a8")
+
+    assert {:ok, %{status: :pending, record: record}} =
+             Continuation.get(store(), "flow-a8", diagnostics: true)
+
     assert record["execution"]["owner_id"] == nil
     assert record["execution"]["progress"]["runtime"]["frame_version"] == 11
     assert Record.validate(record, {@namespace, :agent, "flow-a8"}) == :ok
@@ -362,7 +372,9 @@ defmodule ExAgent.PostgresAcceptance do
   defp execute("flow-a8-resume", artifacts) do
     load_flow_fixture()
     path = Path.join(artifacts, "flow-effects.log")
-    assert {:ok, %{status: :pending, record: initial}} = Continuation.get(store(), "flow-a8")
+
+    assert {:ok, %{status: :pending, record: initial}} =
+             Continuation.get(store(), "flow-a8", diagnostics: true)
 
     approved =
       Enum.reduce(
@@ -404,7 +416,10 @@ defmodule ExAgent.PostgresAcceptance do
 
     assert result.status == :succeeded and result.request_count == 6 and result.tool_calls == 6
     assert Enum.map(result.output, & &1["status"]) == ~w(failed succeeded succeeded)
-    assert {:ok, %{status: :completed, record: completed}} = Continuation.get(store(), "flow-a8")
+
+    assert {:ok, %{status: :completed, record: completed}} =
+             Continuation.get(store(), "flow-a8", diagnostics: true)
+
     assert Record.validate(completed, {@namespace, :agent, "flow-a8"}) == :ok
     lines = File.read!(path) |> String.split("\n", trim: true)
 
@@ -441,7 +456,7 @@ defmodule ExAgent.PostgresAcceptance do
   end
 
   defp execute("recover", _) do
-    assert {:ok, %{record: before}} = Continuation.get(store(), "crash")
+    assert {:ok, %{record: before}} = Continuation.get(store(), "crash", diagnostics: true)
 
     assert Enum.any?(before["execution"]["effects"], fn {_, effect} ->
              is_nil(effect["outcome"])

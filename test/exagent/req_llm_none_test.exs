@@ -275,7 +275,9 @@ defmodule ExAgent.ReqLLMNoneTest do
       assert {:ok, %{status: :paused} = paused} = ExAgent.run(agent, "go", opts)
       assert_receive {:request, ^peer, 0, _}
       refute_receive {:effect, _, _}, 0
-      {:ok, %{record: record}} = ExAgent.Continuation.get(store, "conversation")
+
+      {:ok, %{record: record}} =
+        ExAgent.Continuation.get(store, "conversation", diagnostics: true)
 
       assert record["execution"]["progress"]["runtime"]["model_binding"]["reasoning_mode"] ==
                "disabled"
@@ -321,7 +323,9 @@ defmodule ExAgent.ReqLLMNoneTest do
       monitor = Process.monitor(runner)
       Process.exit(runner, :kill)
       assert_receive {:DOWN, ^monitor, :process, ^runner, :killed}
-      {:ok, %{record: record}} = ExAgent.Continuation.get(store, "conversation")
+
+      {:ok, %{record: record}} =
+        ExAgent.Continuation.get(store, "conversation", diagnostics: true)
 
       Process.sleep(
         max(record["execution"]["lease_until"] - System.system_time(:millisecond) + 1, 0)
@@ -376,7 +380,9 @@ defmodule ExAgent.ReqLLMNoneTest do
         assert {:error, %ExAgent.RunError{reason: :continuation_model_binding_changed}} =
                  ExAgent.resume(%{agent | model: changed}, reference, continuation: config)
 
-        assert {:ok, %{record: ^authorized}} = ExAgent.Continuation.get(store, "conversation")
+        assert {:ok, %{record: ^authorized}} =
+                 ExAgent.Continuation.get(store, "conversation", diagnostics: true)
+
         refute_receive :none_codec_load, 0
         assert MCPHTTPServer.journal(other_peer) == []
       end
@@ -444,7 +450,9 @@ defmodule ExAgent.ReqLLMNoneTest do
       assert {:error, _} =
                ExAgent.resume(%{agent | model: changed}, reference, continuation: config)
 
-      {:ok, %{record: unchanged}} = ExAgent.Continuation.get(store, "conversation")
+      {:ok, %{record: unchanged}} =
+        ExAgent.Continuation.get(store, "conversation", diagnostics: true)
+
       assert unchanged == record
       refute_receive :none_codec_load, 0
       refute_receive {:effect, _, _}, 0

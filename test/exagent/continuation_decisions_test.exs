@@ -392,7 +392,7 @@ defmodule ExAgent.ContinuationDecisionsTest do
       authorize: fn :host, _, _ -> {:ok, "operator"} end
     ]
 
-  defp get(store), do: Continuation.get(store, "run")
+  defp get(store), do: Continuation.get(store, "run", diagnostics: true)
 
   defp edited(decision, args) do
     {:ok, hash} = Record.digest(args)

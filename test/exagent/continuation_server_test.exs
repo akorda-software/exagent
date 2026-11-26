@@ -255,7 +255,7 @@ defmodule ExAgent.ContinuationServerTest do
       assert_received {:model, 0}
       assert_received :effect
       assert_received {:model, 1}
-      assert {:ok, record} = Server.continuation(winner)
+      assert {:ok, record} = Server.continuation(winner, diagnostics: true)
 
       if waiter do
         {task, writer} = waiter
@@ -278,7 +278,7 @@ defmodule ExAgent.ContinuationServerTest do
                       %Event{type: :server_stopped, payload: %{reason: :superseded}}}
 
       assert_receive {:DOWN, ^mon, :process, ^other, {:shutdown, :superseded}}
-      assert {:ok, ^record} = Server.continuation(winner)
+      assert {:ok, ^record} = Server.continuation(winner, diagnostics: true)
       refute_received {:model, _}
       refute_received :effect
     end
@@ -331,7 +331,7 @@ defmodule ExAgent.ContinuationServerTest do
     mon = Process.monitor(server)
     opts = [permissions: Permissions.new!(default: :ask)]
     assert {:ok, %{status: :paused}} = Server.chat(server, "first", opts)
-    {:ok, %{record: record}} = Server.continuation(server)
+    {:ok, %{record: record}} = Server.continuation(server, diagnostics: true)
 
     {:ok, %{continuation: reference}} =
       ExAgent.Test.Review.server_decide(server, :approve, decision(record))
@@ -372,7 +372,7 @@ defmodule ExAgent.ContinuationServerTest do
 
       opts = [permissions: Permissions.new!(default: :ask)]
       assert {:ok, %{status: :paused}} = Server.chat(server, "first", opts)
-      {:ok, %{record: record}} = Server.continuation(server)
+      {:ok, %{record: record}} = Server.continuation(server, diagnostics: true)
 
       {:ok, %{continuation: reference}} =
         ExAgent.Test.Review.server_decide(server, :approve, decision(record))
@@ -473,7 +473,7 @@ defmodule ExAgent.ContinuationServerTest do
     assert {:ok, %{output: "done", request_count: 1}} = Server.chat(server, "valid")
 
     assert {:ok, %{record: %{"snapshot" => %{"metadata" => %{"group" => "fixture"}}}}} =
-             Server.continuation(server)
+             Server.continuation(server, diagnostics: true)
 
     refute_received :encoded_snapshot_metadata
   end
@@ -584,7 +584,11 @@ defmodule ExAgent.ContinuationServerTest do
     assert {:ok, first} = Server.chat(server, "begin")
     {:ok, usage} = Server.usage(server)
     reference = read_ok!(Server.health(server)).continuation
-    assert {:ok, %{status: :completed} = record} = Server.continuation(server)
+    assert {:ok, %{status: :completed} = summary} = Server.continuation(server)
+    refute Map.has_key?(summary, :record)
+
+    assert {:ok, %{status: :completed, record: _} = record} =
+             Server.continuation(server, diagnostics: true)
 
     :atomics.put(gate, 1, 1)
 
@@ -597,7 +601,7 @@ defmodule ExAgent.ContinuationServerTest do
     assert {:ok, %{status: :idle, continuation: ^reference}} = Server.health(server)
     assert Server.history(server) == {:ok, first.messages}
     assert Server.usage(server) == {:ok, usage}
-    assert {:ok, ^record} = Server.continuation(server)
+    assert {:ok, ^record} = Server.continuation(server, diagnostics: true)
     :atomics.put(gate, 1, 0)
     assert {:ok, %{output: "second"} = next} = Server.chat(server, "continue")
     assert next.messages == first.messages ++ next.new_messages
@@ -643,9 +647,12 @@ defmodule ExAgent.ContinuationServerTest do
     assert_receive {:model, 0}
     refute_receive {:model, 1}
     refute_receive :effect
-    assert {:ok, %{status: :pending, record: r}} = Server.continuation(server)
+    assert {:ok, %{status: :pending, record: r}} = Server.continuation(server, diagnostics: true)
     assert {:ok, _} = ExAgent.Test.Review.server_decide(server, :approve, decision(r))
-    assert {:ok, %{status: :approved, record: ready}} = Server.continuation(server)
+
+    assert {:ok, %{status: :approved, record: ready}} =
+             Server.continuation(server, diagnostics: true)
+
     assert {:ok, %{status: :paused, continuation: reference}} = Server.health(server)
     assert reference.revision == ready["revision"]
     {:ok, history} = Server.history(server)
@@ -664,7 +671,9 @@ defmodule ExAgent.ContinuationServerTest do
     assert {:ok, %{status: :blocked, pending: 1, continuation: ^reference}} =
              Server.health(server)
 
-    assert {:ok, %{status: :approved, record: ^ready}} = Server.continuation(server)
+    assert {:ok, %{status: :approved, record: ^ready}} =
+             Server.continuation(server, diagnostics: true)
+
     assert {:error, :continuation_pending} = Server.chat(server, "still waiting")
     :atomics.put(gate, 1, 0)
 
@@ -715,7 +724,7 @@ defmodule ExAgent.ContinuationServerTest do
 
     {:ok, restored} = Server.start_link(opts)
     assert read_ok!(Server.health(restored)).status == :paused
-    assert {:ok, %{record: r}} = Server.continuation(restored)
+    assert {:ok, %{record: r}} = Server.continuation(restored, diagnostics: true)
     assert {:ok, [%{call_ref: ^reference}]} = ExAgent.Runtime.pending(restored)
     assert {:ok, [%{call_id: "call"}]} = Server.pending(restored)
     refute_receive {:model, _}
@@ -751,7 +760,7 @@ defmodule ExAgent.ContinuationServerTest do
     assert_receive {:model, 0}
     GenServer.stop(server)
     {:ok, restored} = Server.start_link(opts)
-    {:ok, %{record: r}} = Server.continuation(restored)
+    {:ok, %{record: r}} = Server.continuation(restored, diagnostics: true)
     assert r["execution"]["request_id"] == notice.job_id
     assert {:ok, _} = ExAgent.Test.Review.server_decide(restored, :approve, decision(r))
     assert {:ok, %{status: :succeeded, messages: history}} = Server.resume(restored, run_opts)
@@ -777,11 +786,11 @@ defmodule ExAgent.ContinuationServerTest do
     {:ok, server} = Server.start_link(opts)
     assert {:ok, %{status: :succeeded}} = Server.chat(server, "first")
     assert_receive :effect
-    {:ok, %{record: before}} = Server.continuation(server)
+    {:ok, %{record: before}} = Server.continuation(server, diagnostics: true)
     assert :ok = Server.reset(server)
     assert Server.history(server) == {:ok, []}
     assert read_ok!(Server.usage(server)).input_tokens == 0
-    {:ok, %{record: after_reset}} = Server.continuation(server)
+    {:ok, %{record: after_reset}} = Server.continuation(server, diagnostics: true)
     assert after_reset["record_id"] == before["record_id"]
     assert after_reset["execution"] == before["execution"]
     assert after_reset["revision"] > before["revision"]
@@ -814,7 +823,7 @@ defmodule ExAgent.ContinuationServerTest do
       assert_receive :effect
       assert_receive {:model, 0}
       assert_receive {:model, 1}
-      {:ok, %{record: original}} = Server.continuation(server)
+      {:ok, %{record: original}} = Server.continuation(server, diagnostics: true)
       pending = original["revision"] + 1
 
       assert {:error, %ExAgent.CheckpointError{result: :ok, revision: ^pending}} =
@@ -842,10 +851,10 @@ defmodule ExAgent.ContinuationServerTest do
       ]
 
       assert {:error, :checkpoint_pending} = Server.decide(server, :run, :cancel, cancel)
-      {:ok, %{record: inspected}} = Server.continuation(server)
+      {:ok, %{record: inspected}} = Server.continuation(server, diagnostics: true)
       assert inspected["revision"] == original["revision"] + if(mode == :after, do: 1, else: 0)
       assert :ok = Server.checkpoint(server)
-      {:ok, %{record: saved}} = Server.continuation(server)
+      {:ok, %{record: saved}} = Server.continuation(server, diagnostics: true)
       # The pending command applies once, whether or not its first attempt committed.
       assert saved["revision"] == pending
       assert map_size(saved["receipts"]) == map_size(original["receipts"]) + 1
@@ -857,7 +866,7 @@ defmodule ExAgent.ContinuationServerTest do
                read_ok!(Server.health(server)).persistence
 
       assert :ok = Server.checkpoint(server)
-      {:ok, %{record: ^saved}} = Server.continuation(server)
+      {:ok, %{record: ^saved}} = Server.continuation(server, diagnostics: true)
       refute_receive :effect
       refute_receive {:model, _}
       GenServer.stop(server)
@@ -881,7 +890,7 @@ defmodule ExAgent.ContinuationServerTest do
              Server.chat(server, "first", permissions: Permissions.new!(default: :ask))
 
     scoped = Store.scoped(store, "server-c7")
-    {:ok, %{record: pending}} = Server.continuation(server)
+    {:ok, %{record: pending}} = Server.continuation(server, diagnostics: true)
 
     reject = fn record ->
       snapshot =
@@ -970,7 +979,7 @@ defmodule ExAgent.ContinuationServerTest do
                Server.chat(server, "hold", permissions: Permissions.new!(default: :ask))
 
       assert {:ok, %{record: %{"execution" => %{"expires_at" => ^expiry}}}} =
-               Server.continuation(server)
+               Server.continuation(server, diagnostics: true)
 
       assert {:ok, [%{expires_at: ^expiry, args: :redacted}]} = ExAgent.Runtime.pending(server)
       GenServer.stop(server)
@@ -1092,7 +1101,7 @@ defmodule ExAgent.ContinuationServerTest do
 
       assert_receive {:model, 0}
       assert {:ok, _} = Server.send_message(server, "queued")
-      {:ok, %{record: pending}} = Server.continuation(server)
+      {:ok, %{record: pending}} = Server.continuation(server, diagnostics: true)
 
       options =
         decision(pending)
@@ -1138,7 +1147,7 @@ defmodule ExAgent.ContinuationServerTest do
              Server.chat(server, "first", permissions: Permissions.new!(default: :ask))
 
     assert_receive {:model, 0}
-    {:ok, %{record: pending}} = Server.continuation(server)
+    {:ok, %{record: pending}} = Server.continuation(server, diagnostics: true)
 
     options =
       decision(pending)
@@ -1218,7 +1227,7 @@ defmodule ExAgent.ContinuationServerTest do
 
     {:ok, _} = Server.chat(server, "go")
     :ok = Server.reset(server)
-    {:ok, %{record: base}} = Server.continuation(server)
+    {:ok, %{record: base}} = Server.continuation(server, diagnostics: true)
     GenServer.stop(server)
     key = {"server-c7", :agent, "reset-record-cap"}
     now = System.system_time(:millisecond)
@@ -1276,15 +1285,18 @@ defmodule ExAgent.ContinuationServerTest do
     {:ok, %{status: :paused}} =
       Server.chat(server, "go", permissions: Permissions.new!(default: :ask))
 
-    assert {:ok, %{record: paused}} = Server.continuation(server)
+    assert {:ok, %{record: paused}} = Server.continuation(server, diagnostics: true)
     assert {:error, :run_not_active} = Server.abort_run(server, paused["execution"]["run_id"])
-    assert {:ok, %{record: ^paused}} = Server.continuation(server)
+    assert {:ok, %{record: ^paused}} = Server.continuation(server, diagnostics: true)
 
     assert :ok = Server.abort(server)
-    assert {:ok, %{status: :cancelled, record: cancelled}} = Server.continuation(server)
+
+    assert {:ok, %{status: :cancelled, record: cancelled}} =
+             Server.continuation(server, diagnostics: true)
+
     assert read_ok!(Server.health(server)).status == :reset_required
     assert :ok = Server.abort(server)
-    assert {:ok, %{record: ^cancelled}} = Server.continuation(server)
+    assert {:ok, %{record: ^cancelled}} = Server.continuation(server, diagnostics: true)
     refute_receive :effect
     GenServer.stop(server)
   end
@@ -1327,7 +1339,10 @@ defmodule ExAgent.ContinuationServerTest do
     assert :ok = Server.abort(server)
     assert {:error, %ExAgent.RunError{reason: :cancelled}} = Task.await(caller)
     assert_receive {:DOWN, ^monitor, :process, ^effect, _}, 1_000
-    assert {:ok, %{status: :uncertain, record: record}} = Server.continuation(server)
+
+    assert {:ok, %{status: :uncertain, record: record}} =
+             Server.continuation(server, diagnostics: true)
+
     assert_receive {:exagent_event, %Event{type: :server_request_cancelled, payload: cancelled}}
     assert cancelled.persistence == read_ok!(Server.health(server)).persistence
     assert cancelled.persistence.revision == record["revision"]
@@ -1382,7 +1397,10 @@ defmodule ExAgent.ContinuationServerTest do
     assert :ok = Server.abort(server)
     assert {:error, %ExAgent.RunError{reason: :cancelled}} = Task.await(caller)
     assert_receive {:DOWN, ^monitor, :process, ^writer, _}, 1_000
-    assert {:ok, %{status: :cancelled, record: cancelled}} = Server.continuation(server)
+
+    assert {:ok, %{status: :cancelled, record: cancelled}} =
+             Server.continuation(server, diagnostics: true)
+
     assert cancelled["execution"]["effects"] == %{}
     assert cancelled["execution"]["progress"]["runtime"]["abort_frame_version"] == 2
     assert cancelled["execution"]["progress"]["runtime"]["model_binding"] == %{"mode" => "none"}
@@ -1469,12 +1487,15 @@ defmodule ExAgent.ContinuationServerTest do
       assert :ok = Server.abort(server)
       assert {:error, %ExAgent.RunError{partial: %{run_id: run_id}}} = Task.await(caller)
       assert_receive {:DOWN, ^monitor, :process, ^writer, _}, 1_000
-      assert {:ok, %{status: :cancelled, record: record}} = Server.continuation(server)
+
+      assert {:ok, %{status: :cancelled, record: record}} =
+               Server.continuation(server, diagnostics: true)
+
       assert record["execution"]["run_id"] == run_id
       assert record["execution"]["effects"] == %{}
       send(external, :release_ack)
       assert_receive {:deferred_ack, ^operation}
-      assert {:ok, %{record: ^record}} = Server.continuation(server)
+      assert {:ok, %{record: ^record}} = Server.continuation(server, diagnostics: true)
       refute_receive {:model, _}
       refute_receive :effect
       GenServer.stop(server)
@@ -1509,7 +1530,7 @@ defmodule ExAgent.ContinuationServerTest do
           assert_receive {:model, 0}
           assert_receive {:model, 1}
           assert_receive :effect
-          {:ok, %{record: record}} = Server.continuation(server)
+          {:ok, %{record: record}} = Server.continuation(server, diagnostics: true)
           record
         end
 
@@ -1529,7 +1550,7 @@ defmodule ExAgent.ContinuationServerTest do
       assert_receive {:deferred_result, ^operation, result}, 1_000
       assert {:error, reason} = result
       assert reason in [:conflict, :record_mismatch]
-      assert {:ok, %{record: fenced}} = Server.continuation(server)
+      assert {:ok, %{record: fenced}} = Server.continuation(server, diagnostics: true)
 
       if previous do
         assert fenced["snapshot"] == previous["snapshot"]
@@ -1612,7 +1633,10 @@ defmodule ExAgent.ContinuationServerTest do
 
     run_opts = [permissions: Permissions.new!(default: :ask)]
     assert {:ok, %{status: :paused}} = Server.chat(server, "approve once", run_opts)
-    assert {:ok, %{status: :pending, record: pending}} = Server.continuation(server)
+
+    assert {:ok, %{status: :pending, record: pending}} =
+             Server.continuation(server, diagnostics: true)
+
     approval = decision(pending)
 
     Agent.update(control, &%{&1 | block: "decide"})
@@ -1626,7 +1650,9 @@ defmodule ExAgent.ContinuationServerTest do
     send(external, :release_ack)
     assert_receive {:deferred_ack, "decide"}, 1_000
 
-    assert {:ok, %{status: :approved, record: ^approved}} = ExAgent.Continuation.get(store, id)
+    assert {:ok, %{status: :approved, record: ^approved}} =
+             ExAgent.Continuation.get(store, id, diagnostics: true)
+
     assert approved["revision"] == pending["revision"] + 1
 
     restored = start_supervised!({Server, opts})
@@ -1679,12 +1705,12 @@ defmodule ExAgent.ContinuationServerTest do
       assert {:error, :checkpoint_pending} = Server.chat(server, "blocked")
       assert {:error, :checkpoint_pending} = Server.reset(server)
       assert :ok = Server.checkpoint(server)
-      {:ok, %{record: record}} = Server.continuation(server)
+      {:ok, %{record: record}} = Server.continuation(server, diagnostics: true)
       assert read_ok!(Server.health(server)).persistence.revision == record["revision"]
       assert :ok = Server.checkpoint(server)
       send(external, :commit)
       assert_receive {:deferred_result, ^operation, {:error, _}}, 1_000
-      assert {:ok, %{record: ^record}} = Server.continuation(server)
+      assert {:ok, %{record: ^record}} = Server.continuation(server, diagnostics: true)
       refute_receive {:model, _}
       refute_receive :effect
       GenServer.stop(server)
@@ -1720,7 +1746,7 @@ defmodule ExAgent.ContinuationServerTest do
                    2_000
 
     assert read_ok!(Server.health(server)).status == :paused
-    {:ok, %{record: record}} = Server.continuation(server)
+    {:ok, %{record: record}} = Server.continuation(server, diagnostics: true)
     assert {:ok, _} = ExAgent.Test.Review.server_decide(server, :approve, decision(record))
 
     assert {:ok, %{status: :succeeded, run_id: ^run_id}} =
@@ -1953,7 +1979,7 @@ defmodule ExAgent.ContinuationServerTest do
 
     assert read_ok!(Server.health(server)).status == :blocked
     assert {:error, :checkpoint_pending} = Server.chat(server, "must not skip")
-    {:ok, %{record: record}} = Server.continuation(server)
+    {:ok, %{record: record}} = Server.continuation(server, diagnostics: true)
     scoped = Store.scoped({Store.ETS, table}, "server-c7")
     assert record["execution"]["run_id"] == target
 

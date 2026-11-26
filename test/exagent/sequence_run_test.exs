@@ -473,7 +473,9 @@ defmodule ExAgent.SequenceRunTest do
                  ]
                )
 
-      assert {:ok, %{status: :claimed, record: saved}} = Continuation.get(store, config.id)
+      assert {:ok, %{status: :claimed, record: saved}} =
+               Continuation.get(store, config.id, diagnostics: true)
+
       assert %{"frame_version" => 10, "cursor" => unquote(cursor)} = frame(saved)
 
       {confirmed, remaining} = Enum.split(~w(A B C), unquote(confirmed_requests))
@@ -522,7 +524,9 @@ defmodule ExAgent.SequenceRunTest do
       refute_received {:io, _, _}
       for id <- confirmed, do: refute_received({:priced, ^id})
 
-      assert {:ok, %{status: :completed, record: completed}} = Continuation.get(store, config.id)
+      assert {:ok, %{status: :completed, record: completed}} =
+               Continuation.get(store, config.id, diagnostics: true)
+
       prefix = frame(saved)["children"]
       assert Map.take(frame(completed)["children"], Map.keys(prefix)) == prefix
     end

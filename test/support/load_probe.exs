@@ -400,7 +400,7 @@ defmodule ExAgent.LoadProbe do
 
           opts = [continuation: config, permissions: ExAgent.Permissions.new!(default: :ask)]
           {:ok, %{status: :paused}} = ExAgent.run(agent, "go", opts)
-          {:ok, %{record: record}} = Continuation.get(store, id)
+          {:ok, %{record: record}} = Continuation.get(store, id, diagnostics: true)
           3 = get_in(record, ["execution", "progress", "runtime", "frame_version"])
           {:ok, [approval]} = Continuation.pending(store, id)
 

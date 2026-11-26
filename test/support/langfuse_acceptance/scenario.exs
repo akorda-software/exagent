@@ -197,7 +197,7 @@ defmodule LangfuseAcceptance.Scenario do
     try do
       assert {:ok, paused} = ExAgent.run(make.(), "LF015_PRIVATE_PROMPT", options)
       assert paused.status == :paused and :atomics.get(counts, 3) == 0
-      {:ok, %{record: record}} = ExAgent.Continuation.get(store, "approval")
+      {:ok, %{record: record}} = ExAgent.Continuation.get(store, "approval", diagnostics: true)
       [_] = Map.to_list(record["execution"]["progress"]["approvals"])
 
       {:ok, [request]} = ExAgent.Continuation.pending(store, "approval")

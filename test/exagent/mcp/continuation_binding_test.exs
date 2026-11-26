@@ -100,7 +100,9 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     ]
 
   defp approve(store, paused) do
-    {:ok, %{status: :pending, record: record}} = Continuation.get(store, "conversation")
+    {:ok, %{status: :pending, record: record}} =
+      Continuation.get(store, "conversation", diagnostics: true)
+
     [{id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
 
     {:ok, %{record: approved}} =
@@ -232,7 +234,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
              ExAgent.run(agent(tool), "go", Keyword.delete(opts(ctx.store), :permissions))
 
     assert {:ok, %{status: :uncertain, record: record}} =
-             Continuation.get(ctx.store, "conversation")
+             Continuation.get(ctx.store, "conversation", diagnostics: true)
 
     assert [%{"state" => "confirmed", "outcome" => %{"status" => "unknown"}}] =
              for({_, e} <- record["execution"]["effects"], e["intent"]["kind"] == "tool", do: e)
@@ -457,7 +459,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
              )
 
     assert {:ok, %{status: ^record_status, record: record}} =
-             Continuation.get(store, "conversation")
+             Continuation.get(store, "conversation", diagnostics: true)
 
     encoded_outcome = Atom.to_string(outcome)
 
@@ -769,7 +771,10 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     assert {:ok, %{status: :paused} = paused} = ExAgent.run(agent(original_tool), "go", opts)
     assert_receive :model_first
     reference = approve(ctx.store, paused)
-    {:ok, %{record: before_record}} = Continuation.get(ctx.store, "conversation")
+
+    {:ok, %{record: before_record}} =
+      Continuation.get(ctx.store, "conversation", diagnostics: true)
+
     bytes = Jason.encode!(before_record)
 
     for private <- [
@@ -790,7 +795,10 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
 
     assert length(HTTPServer.journal(ctx.first)) == before
     refute_received :model_second
-    assert {:ok, %{record: ^before_record}} = Continuation.get(ctx.store, "conversation")
+
+    assert {:ok, %{record: ^before_record}} =
+             Continuation.get(ctx.store, "conversation", diagnostics: true)
+
     assert :ok = GenServer.stop(client, :normal)
 
     assert {:ok, %{status: :succeeded, request_count: 2, tool_calls: 1}} =
@@ -802,7 +810,10 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     refute_received :model_first
     assert {:error, _} = ExAgent.resume(agent(rotated), reference, opts)
     assert length(effects(ctx.first)) == 1
-    {:ok, %{status: :completed, record: complete}} = Continuation.get(ctx.store, "conversation")
+
+    {:ok, %{status: :completed, record: complete}} =
+      Continuation.get(ctx.store, "conversation", diagnostics: true)
+
     refute Jason.encode!(complete) =~ "rotated-secret"
   end
 

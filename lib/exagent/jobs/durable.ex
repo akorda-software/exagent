@@ -90,11 +90,24 @@ if Code.ensure_loaded?(Oban) do
     @doc "Define the host Oban worker. Options are passed to Oban.Worker."
     defmacro __using__(opts) do
       quote do
+        @exagent_store_options ExAgent.Options.validate!(
+                                 Keyword.take(unquote(opts), [:segments]),
+                                 "Jobs.Durable",
+                                 segments: false
+                               )
+
+        ExAgent.Options.check!(
+          is_boolean(@exagent_store_options[:segments]),
+          "Jobs.Durable",
+          :segments,
+          "a boolean"
+        )
+
         use Oban.Worker, Keyword.delete(unquote(opts), :segments)
         @behaviour ExAgent.Jobs.Durable
 
         @doc false
-        def __exagent_store_segments__, do: Keyword.get(unquote(opts), :segments, false)
+        def __exagent_store_segments__, do: @exagent_store_options[:segments]
 
         @impl Oban.Worker
         def perform(job), do: ExAgent.Jobs.Durable.perform(__MODULE__, job)
@@ -140,7 +153,7 @@ if Code.ensure_loaded?(Oban) do
           do: worker.__exagent_store_segments__(),
           else: false
 
-      Options.check!(is_boolean(segments), "Jobs.Durable", :segments, "a boolean")
+      Store.Postgres.validate_config!({conf.repo, segments: segments})
 
       %__MODULE__{
         worker: worker,
@@ -156,7 +169,7 @@ if Code.ensure_loaded?(Oban) do
     @doc "Scoped C7 Store on `exagent_snapshots` for authorized decisions and reconciliation."
     @spec store(t()) :: Store.scoped()
     def store(h) do
-      config = if h.segments, do: {h.repo, segments: true}, else: h.repo
+      config = if h.segments == false, do: h.repo, else: {h.repo, segments: h.segments}
       Store.scoped({Store.Postgres, config}, h.scope)
     end
 
@@ -335,6 +348,8 @@ if Code.ensure_loaded?(Oban) do
     and persisted Server notice receipt in `:notification`.
     Returns `{:error, :missing_exagent_snapshots_table}` when the configured Repo
     cannot find the C7 table. Install the Store.Postgres migrations on that Repo.
+    A segmented body read with an inline descriptor returns
+    `{:error, {:store_option_required, :segments, true}}`. Enable segments on the worker.
     """
     @spec status(t(), String.t()) :: {:ok, Job.t()} | {:error, term()}
     def status(h, id) do
@@ -438,6 +453,8 @@ if Code.ensure_loaded?(Oban) do
     @doc """
     Build tenant-scoped `job_status` and `wait_job` tools. `:max_wait_seconds`
     caps one model wait (default 60). Both tools observe the committed state.
+    A missing Store option is reported as `%{"error" => "store_option_required",
+    "option" => "segments", "required" => true}`.
     """
     @spec tools(t(), keyword()) :: [ExAgent.Tool.t()]
     def tools(h, opts \\ []),
@@ -454,8 +471,11 @@ if Code.ensure_loaded?(Oban) do
 
     defp report({:error, reason}) when is_atom(reason), do: %{"error" => Atom.to_string(reason)}
 
+    defp report({:error, {:store_option_required, :segments, true}}),
+      do: %{"error" => "store_option_required", "option" => "segments", "required" => true}
+
     defp inspect_run(h, row) do
-      case Continuation.get(store(h), row.id) do
+      case Continuation.get(store(h), row.id, diagnostics: true) do
         {:ok, %{status: status, record: record}} ->
           e = record["execution"]
 
@@ -472,6 +492,9 @@ if Code.ensure_loaded?(Oban) do
 
         {:error, %{__struct__: Postgrex.Error, postgres: %{code: :undefined_table}}} ->
           {:error, :missing_exagent_snapshots_table}
+
+        {:error, {:store_option_required, :segments, true}} = error ->
+          error
 
         {:error, _} ->
           {:error, :unavailable}

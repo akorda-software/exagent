@@ -95,7 +95,7 @@ defmodule ExAgent.ContinuationStoreTest do
     assert {:error, :invalid_store_return} =
              Store.transition(scope, :agent, "conversation", 1, claim())
 
-    assert {:error, :invalid_store_return} = Store.scan_records(scope)
+    assert {:error, :invalid_store_return} = Continuation.list_runs(scope)
   end
 
   test "a transition receipt must identify the revision committed by its command" do
@@ -161,7 +161,7 @@ defmodule ExAgent.ContinuationStoreTest do
     assert :ok = Store.save_session_snapshot(store, snapshot)
     assert {:ok, %ExAgent.Session.Snapshot{}} = Store.load_session_snapshot(store, "conversation")
 
-    assert {:ok, %{runs: [%{id: "conversation", status: :ready}]}} =
+    assert {:ok, %{items: [%{id: "conversation", status: :ready}]}} =
              Continuation.list_runs(store)
 
     assert {:ok, _} = Store.load_record(store, :agent, "conversation")
@@ -211,7 +211,7 @@ defmodule ExAgent.ContinuationStoreTest do
         ] do
       :ets.insert(__MODULE__, {physical, bytes})
       assert Store.load_record(store, :agent, "conversation") == read
-      assert Store.scan_records(store) == scan
+      assert Store.ETS.scan_records(__MODULE__, "tenant-a", %{}) == scan
     end
   end
 
@@ -394,47 +394,88 @@ defmodule ExAgent.ContinuationStoreTest do
       )
 
     {:ok, _} = Store.transition(store, :agent, "terminal", 2, finish)
-    assert {:ok, %{records: [], cursor: cursor}} = Store.scan_records(store, %{limit: 2})
-    assert is_binary(cursor)
-
-    assert {:ok, %{records: records, cursor: nil}} =
-             Store.scan_records(store, %{limit: 2, after: cursor})
-
-    assert Enum.sort(Enum.map(records, & &1["key"])) ==
-             [["tenant-a", "agent", "active"], ["tenant-a", "agent", "terminal"]]
+    assert {:ok, %{items: runs, cursor: nil}} = Continuation.list_runs(store, limit: 2)
+    assert Enum.sort(Enum.map(runs, & &1.id)) == ["active", "terminal"]
 
     assert {:ok, pruned} =
              Continuation.prune_page(store, System.system_time(:millisecond) + 1, "admin")
 
-    assert Enum.count(pruned.results, &match?({_, {:ok, _}}, &1)) == 1
+    assert %{id: "terminal", outcome: :deleted} in pruned.items
     assert {:ok, _} = Store.load_record(store, :agent, "active")
     assert {:error, :not_found} = Store.load_record(store, :agent, "terminal")
     assert {:ok, _} = Store.load_record(other, :agent, "terminal")
 
-    assert {:ok, %{results: [{["tenant-a", "agent", "active"], {:error, :active_or_retained}}]}} =
+    assert {:ok, %{items: [%{id: "active", outcome: {:error, :active_or_retained}}]}} =
              Continuation.prune_page(store, System.system_time(:millisecond) + 1, "admin")
 
     {:ok, encoded} = RuntimeIdentity.key("tenant-a", :agent, "active")
     :ets.insert(__MODULE__, {{:agent, encoded}, "{broken"})
-    assert {:error, :invalid_record} = Store.scan_records(store)
+    assert {:error, :invalid_record} = Continuation.list_runs(store)
     assert {:error, :invalid_record} = Store.transition(store, :agent, "active", 1, claim())
+
+    :ets.insert(__MODULE__, {{:agent, encoded}, "{}", :unexpected_field})
+    assert {:error, :invalid_record} = Continuation.list_runs(store)
   end
 
   test "a page can resume after a long legacy key even when that snapshot has been deleted", %{
     store: store
   } do
-    legacy = {Store.ETS, __MODULE__}
     id = String.duplicate("a", 4091)
     snapshot = Snapshot.new(agent_id: id, history: [], revision: 1)
-    assert :ok = Store.save_agent_snapshot(legacy, snapshot)
+    assert :ok = Store.save_agent_snapshot(store, snapshot)
     assert {:ok, _} = Store.transition(store, :agent, "later", :absent, create("later"))
 
-    assert {:ok, %{runs: [], cursor: cursor}} = Continuation.list_runs(store, limit: 1)
-    assert byte_size(cursor) == 4097
-    assert :ok = Store.delete_agent_snapshot(legacy, id)
+    assert {:ok, %{items: [], cursor: cursor}} = Continuation.list_runs(store, limit: 1)
+    assert byte_size(cursor) > 4096
+    assert :ok = Store.delete_agent_snapshot(store, id)
 
-    assert {:ok, %{runs: [%{id: "later"}], cursor: nil}} =
+    assert {:ok, %{items: [%{id: "later"}], cursor: nil}} =
              Continuation.list_runs(store, limit: 1, after: cursor)
+  end
+
+  test "opaque run and prune cursors follow the descriptor, namespace and query", %{store: store} do
+    start_supervised!({Store.ETS, name: __MODULE__.Other})
+    other_store = Store.scoped({Store.ETS, __MODULE__.Other}, "tenant-a")
+    other_scope = Store.scoped({Store.ETS, __MODULE__}, "tenant-b")
+
+    for id <- ["a", "b"] do
+      assert {:ok, _} = Store.transition(store, :agent, id, :absent, create(id))
+      assert {:ok, _} = Store.transition(store, :agent, id, 1, command("cancel"))
+    end
+
+    assert {:ok, %{items: [%{id: first}], cursor: cursor}} =
+             Continuation.list_runs(store, status: :cancelled, limit: 1)
+
+    assert {:ok, %{items: [%{id: second}], cursor: nil}} =
+             Continuation.list_runs(store, status: :cancelled, limit: 2, after: cursor)
+
+    refute first == second
+
+    for scope <- [other_store, other_scope] do
+      assert {:error, :invalid_scan} =
+               Continuation.list_runs(scope, status: :cancelled, after: cursor)
+    end
+
+    assert {:error, :invalid_scan} = Continuation.list_runs(store, after: cursor)
+    assert {:error, :invalid_scan} = Continuation.list_runs(store, after: cursor <> "!")
+    assert {:error, :invalid_scan} = Store.list_agent_headers(store, after: cursor)
+    before = System.system_time(:millisecond) + 1
+
+    assert {:error, :invalid_scan} =
+             Continuation.prune_page(store, before, "admin", after: cursor)
+
+    assert {:ok, %{items: [%{id: ^first, outcome: :deleted}], cursor: prune_cursor}} =
+             Continuation.prune_page(store, before, "admin", limit: 1)
+
+    assert {:error, :invalid_scan} = Continuation.list_runs(store, after: prune_cursor)
+
+    for {cutoff, actor} <- [{before + 1, "admin"}, {before, "another-admin"}] do
+      assert {:error, :invalid_scan} =
+               Continuation.prune_page(store, cutoff, actor, after: prune_cursor)
+    end
+
+    assert {:ok, %{items: [%{id: ^second, outcome: :deleted}], cursor: nil}} =
+             Continuation.prune_page(store, before, "admin", after: prune_cursor)
   end
 
   test "table-owner loss actually loses ETS continuation data", %{store: store, owner: owner} do

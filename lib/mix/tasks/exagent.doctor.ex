@@ -16,7 +16,10 @@ defmodule Mix.Tasks.Exagent.Doctor do
   An optional `--check-store` checks the snapshot and header columns through
   an already running PostgreSQL Repo. It also checks the segment columns and
   cascading reference for a Store configured with `segments: true`. These
-  queries inspect the schema without reading any stored documents.
+  queries validate the schema for the configured descriptor without probing
+  stored bodies. A successful check covers that descriptor on the connected
+  Repo. Verify that every Server, Session and durable Jobs worker with access
+  to a table that holds segmented bodies enables `segments: true`.
   See the troubleshooting guide.
 
   A missing required check exits nonzero. Optional packages and unverified

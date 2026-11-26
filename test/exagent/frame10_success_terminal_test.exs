@@ -134,7 +134,7 @@ defmodule ExAgent.Frame10SuccessTerminalTest do
     r = S.complete_step(store, r, "B")
 
     assert {:ok, %{status: :completed, record: ^r}} =
-             ExAgent.Continuation.get(store, "conversation")
+             ExAgent.Continuation.get(store, "conversation", diagnostics: true)
 
     assert ExAgent.Coordination.Composition.validate_binding(definition, F.root(r)["binding"]) ==
              :ok
@@ -209,7 +209,7 @@ defmodule ExAgent.Frame10SuccessTerminalTest do
     assert F.root(r)["children"]["B"]["snapshot"]["usage"]["output_tokens"] == 2
 
     assert {:ok, %{status: :completed, record: ^r, retryable_effects: []}} =
-             ExAgent.Continuation.get(store, "conversation")
+             ExAgent.Continuation.get(store, "conversation", diagnostics: true)
 
     key = {store.namespace, :agent, "conversation"}
     root_path = ~w(execution progress runtime)

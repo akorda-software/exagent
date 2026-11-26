@@ -156,7 +156,7 @@ defmodule ExAgent.StructuralRootPersistenceTest do
     assert {:ok, json} = Record.encode(record, key)
     assert {:ok, ^record} = Record.decode(json, key)
     assert {:ok, ^record} = Store.load_record(c.store, :agent, "root")
-    assert {:ok, %{record: ^record}} = Continuation.get(c.store, "root")
+    assert {:ok, %{record: ^record}} = Continuation.get(c.store, "root", diagnostics: true)
     assert Writer.reference(writer).revision == 2
     assert Writer.pending(writer).token == nil
     assert {:error, _} = Record.snapshot(record["snapshot"], key)

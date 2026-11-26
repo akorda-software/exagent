@@ -28,9 +28,9 @@ defmodule ExAgent.StructuralAdminTest do
     assert {:ok, %{status: :uncertain, continuation: nil}} =
              Continuation.decide(store, "conversation", :cancel, admin(r, "cancel"))
 
-    {:ok, %{record: uncertain}} = Continuation.get(store, "conversation")
+    {:ok, %{record: uncertain}} = Continuation.get(store, "conversation", diagnostics: true)
     {:ok, page} = Continuation.prune_page(store, uncertain["updated_at"] + 1, "host")
-    assert [{_, {:error, :active_or_retained}}] = page.results
+    assert [%{id: "conversation", outcome: {:error, :active_or_retained}}] = page.items
   end
 
   test "a paused composition takes approve or deny with a message per call, never an edit", %{
@@ -56,7 +56,7 @@ defmodule ExAgent.StructuralAdminTest do
     assert {:ok, %{status: :approved, pending: 0, continuation: %{id: "conversation"}}} =
              Continuation.decide(store, two, :approve, host())
 
-    {:ok, %{record: ready}} = Continuation.get(store, "conversation")
+    {:ok, %{record: ready}} = Continuation.get(store, "conversation", diagnostics: true)
     decision = ready["execution"]["progress"]["approvals"][one.approval_id]["decision"]
     assert %{"action" => "deny", "message" => "Not this one."} = decision
   end

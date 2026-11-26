@@ -564,10 +564,25 @@ defmodule ExAgent.Server do
 
   @doc """
   Query the persisted continuation independently of PubSub delivery.
+  Pass `diagnostics: true` to include the stored body as in
+  `ExAgent.Continuation.get/3`. The `:timeout` option bounds the read.
   Returns `{:error, :unavailable}` if the Server does not reply.
   """
-  @spec continuation(GenServer.server(), keyword()) :: {:ok, map()} | {:error, term()}
-  def continuation(server, opts \\ []), do: read(server, :continuation, opts)
+  @spec continuation(GenServer.server(), keyword()) ::
+          {:ok, ExAgent.Continuation.run_details()} | {:error, term()}
+  def continuation(server, opts \\ []) do
+    opts = Options.validate!(opts, "Server.continuation", [:diagnostics, :timeout])
+    {diagnostics, control} = Keyword.split(opts, [:diagnostics])
+
+    Options.check!(
+      diagnostics[:diagnostics] in [nil, true, false],
+      "Server.continuation",
+      :diagnostics,
+      "a boolean"
+    )
+
+    read(server, {:continuation, diagnostics}, control)
+  end
 
   @doc """
   Read the review inbox of the Server's continuation: the
@@ -1072,11 +1087,11 @@ defmodule ExAgent.Server do
   def handle_call(:checkpoint, _from, %{current: current} = state) when not is_nil(current),
     do: {:reply, {:error, :busy}, state}
 
-  def handle_call(:continuation, _from, %{continuation_config: nil} = state),
+  def handle_call({:continuation, _}, _from, %{continuation_config: nil} = state),
     do: {:reply, {:error, :continuation_not_configured}, state}
 
-  def handle_call(:continuation, _from, state),
-    do: {:reply, ExAgent.Continuation.get(state.store, state.agent_id), state}
+  def handle_call({:continuation, opts}, _from, state),
+    do: {:reply, ExAgent.Continuation.get(state.store, state.agent_id, opts), state}
 
   def handle_call(:pending, _from, %{continuation_config: nil} = state),
     do: {:reply, {:error, :continuation_not_configured}, state}

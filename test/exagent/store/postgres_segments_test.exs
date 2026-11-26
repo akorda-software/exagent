@@ -235,7 +235,8 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
     assert length(fragments(c, key(namespace, :agent, "tree"))) > 1
     wrong_layout = {:error, {:store_option_required, :segments, true}}
     assert ^wrong_layout = Store.load_record(inline, :agent, "tree")
-    assert ^wrong_layout = Store.scan_records(inline)
+    assert ^wrong_layout = Continuation.get(inline, "tree")
+    assert ^wrong_layout = Continuation.list_runs(inline)
 
     assert ^wrong_layout =
              Store.transition(
@@ -485,18 +486,15 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
     assert {:ok, ^claimed} = Store.load_record(store, kind, id)
     assert fragments(c, physical) === before
 
-    assert {:ok, %{results: [{_, {:error, :active_or_retained}}]}} =
+    assert {:ok, %{items: [%{id: ^id, outcome: {:error, :active_or_retained}}]}} =
              Continuation.prune_page(store, claimed["updated_at"] + 1, "host")
 
     assert {:ok, %{record: cancelled}} = Store.transition(store, kind, id, 2, cancel)
 
-    assert {:ok, %{records: [^cancelled], cursor: cursor}} =
-             Store.scan_records(store, %{limit: 1})
+    assert {:ok, %{items: [%{id: ^id, status: :cancelled}], cursor: nil}} =
+             Continuation.list_runs(store, limit: 1)
 
-    assert {:ok, %{records: [], cursor: nil}} =
-             Store.scan_records(store, %{limit: 1, after: cursor})
-
-    assert {:ok, %{results: [{_, {:ok, %{record: nil}}}]}} =
+    assert {:ok, %{items: [%{id: ^id, outcome: :deleted}]}} =
              Continuation.prune_page(store, cancelled["updated_at"] + 1, "host")
 
     assert [] = fragments(c, physical)
@@ -533,6 +531,18 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
              ]).rows
 
     assert is_list(refs) and length(refs) > 1
+
+    inline = %{jobs | segments: false}
+    wrong_layout = {:error, {:store_option_required, :segments, true}}
+    assert ^wrong_layout = Durable.status(inline, id)
+    assert ^wrong_layout = Durable.wait(inline, id, 5_000)
+    assert ^wrong_layout = Durable.retire_start(inline, id)
+    assert ^wrong_layout = Durable.prune(inline, id)
+
+    [status, wait] = Durable.tools(inline)
+    diagnostic = %{"error" => "store_option_required", "option" => "segments", "required" => true}
+    assert ^diagnostic = status.call.(%{"job_id" => id})
+    assert ^diagnostic = wait.call.(%{"job_id" => id, "seconds" => 2})
 
     assert :ok = Worker.perform(delivery)
     assert {:ok, %{status: :succeeded}} = Durable.status(jobs, id)

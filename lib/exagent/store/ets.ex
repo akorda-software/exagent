@@ -283,18 +283,11 @@ defmodule ExAgent.Store.ETS do
 
   @impl true
   def scan_records(table, namespace, query) do
-    with {:ok, {limit, cursor}} <- Storage.scan_query(query),
-         :ok <- ExAgent.RuntimeIdentity.validate(namespace, "") do
-      case cursor && Storage.physical_parts(cursor) do
-        nil when not is_nil(cursor) ->
-          {:error, :invalid_scan}
-
-        after_key ->
-          first = if after_key, do: :ets.next(table, after_key), else: :ets.first(table)
-          prefix = ExAgent.RuntimeIdentity.namespace_prefix(namespace)
-          {rows, next} = scan(table, first, limit, [], nil, prefix)
-          Storage.page(rows, namespace, next)
-      end
+    with {:ok, {limit, cursor}} <- Storage.scan_query(namespace, query),
+         prefix = ExAgent.RuntimeIdentity.namespace_prefix(namespace),
+         "agent:" <> id = cursor || "agent:" <> prefix,
+         {:ok, rows, next} <- scan(table, {:agent, id}, limit, [], prefix) do
+      Storage.page(rows, namespace, next)
     end
   end
 
@@ -417,21 +410,28 @@ defmodule ExAgent.Store.ETS do
   defp write(table, key, nil), do: :ets.delete(table, key)
   defp write(table, key, binary), do: :ets.insert(table, {key, binary})
 
-  defp scan(_table, :"$end_of_table", _left, acc, _last, _prefix), do: {Enum.reverse(acc), nil}
-  defp scan(_table, _key, 0, acc, last, _prefix), do: {Enum.reverse(acc), last}
+  defp scan(table, previous, left, acc, prefix) do
+    case :ets.next_lookup(table, previous) do
+      {{:agent, id} = key, rows} when is_binary(id) ->
+        cond do
+          not String.starts_with?(id, prefix) ->
+            {:ok, Enum.reverse(acc), nil}
 
-  defp scan(table, {_, id} = key, left, acc, _last, prefix) do
-    next = :ets.next(table, key)
-    last = Storage.physical(key)
+          left == 0 ->
+            {:ok, Enum.reverse(acc), Storage.physical(previous)}
 
-    row =
-      if (elem(key, 0) != :admission and prefix) && String.starts_with?(id, prefix),
-        do: :ets.lookup(table, key),
-        else: []
+          true ->
+            case rows do
+              [{_, bytes}] ->
+                scan(table, key, left - 1, [{Storage.physical(key), bytes} | acc], prefix)
 
-    case row do
-      [{_, binary}] -> scan(table, next, left - 1, [{last, binary} | acc], last, prefix)
-      [] -> scan(table, next, left - 1, acc, last, prefix)
+              _ ->
+                {:error, :invalid_record}
+            end
+        end
+
+      _ ->
+        {:ok, Enum.reverse(acc), nil}
     end
   end
 end

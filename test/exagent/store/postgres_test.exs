@@ -8,7 +8,7 @@ defmodule ExAgent.Store.PostgresTest do
 
   alias ExAgent.Message.Usage
   alias ExAgent.Server.Snapshot
-  alias ExAgent.Store
+  alias ExAgent.{Continuation, RuntimeIdentity, Store}
 
   @repo ExAgent.TestRepo
   @store {ExAgent.Store.Postgres, @repo}
@@ -116,7 +116,7 @@ defmodule ExAgent.Store.PostgresTest do
              end)
   end
 
-  test "a physical scan advances over foreign rows without transferring their payloads" do
+  test "run pages seek within one scope before the SQL limit" do
     table = "exagent_scan_projection_test"
     namespace = "review_\"á"
     other = namespace <> "x"
@@ -132,28 +132,28 @@ defmodule ExAgent.Store.PostgresTest do
 
                payload = String.duplicate("x", 131_072)
 
-               foreign_keys =
-                 for n <- 1..8 do
-                   id = "foreign-#{n}"
+               for n <- 1..8 do
+                 :ok =
+                   Store.save_agent_snapshot(
+                     foreign,
+                     Snapshot.new(agent_id: "foreign-#{n}", metadata: %{body: payload})
+                   )
+               end
 
-                   :ok =
-                     Store.save_agent_snapshot(
-                       foreign,
-                       Snapshot.new(agent_id: id, metadata: %{body: payload})
+               own_keys =
+                 for id <- ["first", "second"] do
+                   {:ok, _} =
+                     Store.transition(
+                       writer,
+                       :agent,
+                       id,
+                       :absent,
+                       ExAgent.Test.ContinuationFixtures.create(id)
                      )
 
-                   {:ok, encoded} = ExAgent.RuntimeIdentity.key(other, :agent, id)
-                   "agent:" <> encoded
+                   {:ok, encoded} = RuntimeIdentity.key(namespace, :agent, id)
+                   {id, "agent:" <> encoded}
                  end
-
-               {:ok, _} =
-                 Store.transition(
-                   writer,
-                   :agent,
-                   "own",
-                   :absent,
-                   ExAgent.Test.ContinuationFixtures.create("own")
-                 )
 
                snapshot = %ExAgent.Session.Snapshot{
                  session_id: "session",
@@ -164,63 +164,37 @@ defmodule ExAgent.Store.PostgresTest do
                  policy_state: %{}
                }
 
-               # A same-namespace session snapshot row is scanned over, never a record.
                :ok = Store.save_session_snapshot(writer, snapshot)
 
-               pages =
-                 Stream.unfold(:first, fn
-                   nil ->
-                     nil
+               [{first, first_key}, {second, second_key}] = Enum.sort_by(own_keys, &elem(&1, 1))
 
-                   cursor ->
-                     after_key = if cursor == :first, do: nil, else: cursor
+               assert {:ok, %{items: [%{id: ^first, status: :ready}], cursor: cursor}} =
+                        Continuation.list_runs(reader, limit: 1)
 
-                     {:ok, page} =
-                       Store.scan_records(reader, %{
-                         limit: 2,
-                         after: after_key
-                       })
+               assert is_binary(cursor) and cursor != first_key
+               assert_received :scan_query
+               assert_received {:scan_row, ^first_key, _}
+               assert_received {:scan_row, ^second_key, _}
+               refute_received {:scan_row, _, _}
 
-                     %{rows: rows} =
-                       @repo.query!(
-                         "SELECT key, data FROM #{table} WHERE key > $1 ORDER BY key LIMIT $2",
-                         [after_key || "", 2]
-                       )
+               wrong_store = Store.scoped({Store.Postgres, {ScanRepo, table: table}}, other)
+               assert {:error, :invalid_scan} = Continuation.list_runs(wrong_store, after: cursor)
+               assert {:error, :invalid_scan} = Continuation.list_runs(reader, after: first_key)
+               refute_received :scan_query
 
-                     expected_cursor = if length(rows) == 2, do: hd(List.last(rows))
-                     original = Enum.map(rows, fn [key, bytes] -> {key, bytes} end)
+               assert {:ok, %{items: [%{id: ^second}], cursor: nil}} =
+                        Continuation.list_runs(reader, limit: 1, after: cursor)
 
-                     assert {:ok, ^page} =
-                              ExAgent.Continuation.Storage.page(
-                                original,
-                                namespace,
-                                expected_cursor
-                              )
-
-                     {page, page.cursor}
-                 end)
-                 |> Enum.take(6)
-
-               assert List.last(pages).cursor == nil
-               assert Enum.any?(pages, &(&1.records == [] and is_binary(&1.cursor)))
-               keys = for page <- pages, record <- page.records, do: record["key"]
-               assert keys == [[namespace, "agent", "own"]]
-
-               foreign_bytes =
-                 for key <- foreign_keys do
-                   assert_receive {:scan_row, ^key, bytes}
-                   bytes
-                 end
-
-               assert Enum.sum(foreign_bytes) == 0
-               {:ok, own} = ExAgent.RuntimeIdentity.key(namespace, :agent, "own")
+               assert_received :scan_query
+               assert_received {:scan_row, ^second_key, _}
+               refute_received {:scan_row, _, _}
 
                @repo.query!("UPDATE #{table} SET data = $1 WHERE key = $2", [
                  "{broken",
-                 "agent:" <> own
+                 second_key
                ])
 
-               assert {:error, :invalid_record} = Store.scan_records(reader)
+               assert {:error, :invalid_record} = Continuation.list_runs(reader)
                :done
              end)
   end

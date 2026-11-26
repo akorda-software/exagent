@@ -339,7 +339,7 @@ defmodule ExAgent.DurableJobsTest do
       Process.exit(pid, :kill)
       assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
       store = Durable.store(c.h)
-      {:ok, run} = Continuation.get(store, id)
+      {:ok, run} = Continuation.get(store, id, diagnostics: true)
       assert run.status == :executing
 
       Process.sleep(
@@ -375,7 +375,7 @@ defmodule ExAgent.DurableJobsTest do
       Process.exit(pid, :kill)
       assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
       store = Durable.store(c.h)
-      {:ok, run} = Continuation.get(store, id)
+      {:ok, run} = Continuation.get(store, id, diagnostics: true)
 
       Process.sleep(
         max(0, run.record["execution"]["lease_until"] - System.system_time(:millisecond) + 5)
@@ -394,7 +394,7 @@ defmodule ExAgent.DurableJobsTest do
 
       assert :ok = perform(c, id)
       assert {:ok, %{status: :recovery_required}} = Durable.status(c.h, id)
-      {:ok, state} = Continuation.get(store, id)
+      {:ok, state} = Continuation.get(store, id, diagnostics: true)
       assert [%{kind: :model}] = state.effects
 
       assert %{"limit_ms" => 20_000, "remaining_ms" => 0, "reserved_ms" => nil} =
@@ -423,7 +423,7 @@ defmodule ExAgent.DurableJobsTest do
       assert {:ok, %{status: :recovery_required, result: nil}} = Durable.wait(c.h, id, 3_000)
 
       assert {:ok, %{record: record, effects: [%{kind: :model, phase: :intent, state: :running}]}} =
-               Continuation.get(Durable.store(c.h), id)
+               Continuation.get(Durable.store(c.h), id, diagnostics: true)
 
       assert {:ok, [%Message.Request{}]} =
                Message.from_json(record["snapshot"]["message_history"])
@@ -439,7 +439,7 @@ defmodule ExAgent.DurableJobsTest do
       assert {:ok, %{status: :pending}} = Durable.status(c.h, id)
       refute_received :effect
       store = Durable.store(c.h)
-      {:ok, run} = Continuation.get(store, id)
+      {:ok, run} = Continuation.get(store, id, diagnostics: true)
       assert %{"limit_ms" => 15_000} = get_in(run.record, ~w(execution progress active_budget))
       {:ok, [item]} = Continuation.pending(store, id)
 
@@ -720,7 +720,7 @@ defmodule ExAgent.DurableJobsTest do
       assert {:snooze, seconds} = perform(c, id)
       assert seconds in 1..2
       store = Durable.store(c.h)
-      {:ok, run} = Continuation.get(store, id)
+      {:ok, run} = Continuation.get(store, id, diagnostics: true)
       {:ok, [item]} = Continuation.pending(store, id)
 
       Process.sleep(

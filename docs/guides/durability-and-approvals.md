@@ -70,8 +70,8 @@ body when a reader opens the conversation.
 ```elixir
 alias ExAgent.Store
 store = Store.scoped(:ets, "docs-workspace")
-{:ok, %{items: headers, cursor: cursor}} = Store.list_agent_headers(store, %{limit: 20})
-if cursor, do: Store.list_agent_headers(store, %{limit: 20, after: cursor})
+{:ok, %{items: headers, cursor: cursor}} = Store.list_agent_headers(store, limit: 20)
+if cursor, do: Store.list_agent_headers(store, limit: 20, after: cursor)
 for %{agent_id: id} <- Enum.take(headers, 1), do: Store.load_agent_snapshot(store, id)
 ```
 
@@ -80,9 +80,9 @@ default page size is 50, with an allowed range of 1–100. A nil cursor ends the
 scan. It seeks by physical ID in ascending byte order, so deleting the boundary
 row still allows the next page. A scan across requests sees concurrent updates
 and can miss a new ID inserted before the cursor. A cursor grants no access.
-On `{:error, reason}`, report the failed read. A malformed cursor or limit
-returns `:invalid_scan`. Pass page options as a map to avoid
-`{:invalid_scan, :expected_map}`. Custom adapters may implement the optional
+On `{:error, reason}`, report the failed read. A malformed cursor returns
+`:invalid_scan`. Page options are keywords and invalid options raise
+`ArgumentError`. Custom adapters may implement the optional
 `list_agent_headers/4` callback. Unmanaged ETS tables and adapters without it
 return `:unsupported_store_capability`.
 
@@ -462,7 +462,8 @@ To prune earlier, retire the queue reference in durable host state and let
 deliveries already admitted finish before deleting the record.
 `Continuation.prune_page/4` chooses a delete ID unused in the revision it
 reads. If another writer changes the record before deletion, inspect the
-per-record result and scan again for the current revision.
+per-record outcome in `:items` and scan again for the current revision.
+Resume a prune page with the same cutoff and actor.
 
 ## Recover uncertainty explicitly
 
@@ -472,7 +473,7 @@ An operator authorized for a namespace can call
 `ExAgent.Continuation.list_runs(store, status: :pending, limit: 20)` to
 discover agent executions waiting for human decisions. Use `:uncertain` to
 find executions awaiting reconciliation. The result is
-`{:ok, %{runs: summaries, cursor: next}}`. Each summary carries the logical
+`{:ok, %{items: summaries, cursor: next}}`. Each summary carries the logical
 ID, current status, revision, update time in UTC milliseconds, and the
 number of open approvals and deferred calls (`:pending`). A record status
 (`:pending`, `:ready`, `:completed`, `:failed`, `:denied`, `:expired`,
@@ -483,19 +484,19 @@ Follow a non-nil cursor by passing
 `list_runs/2` and `prune_page/4` take keyword options (`:limit` 1–100, `:after`,
 and `:status` for `list_runs/2`) and raise `ArgumentError` for an unknown key or
 an invalid value.
-Keep cursors in trusted host state because the underlying Store can use a
-physical storage key as its cursor. Pass the complete value back, including
-when it exceeds 4,096 bytes. Applications that accept client-supplied cursors
-must apply their own input policy before invoking the Store.
+Keep opaque cursors in host state. Pass the complete value to the same
+Store, namespace and query. The page size may change. A malformed or
+mismatched cursor returns `{:error, :invalid_scan}`.
 
-PostgreSQL reads keys in physical page order and omits the bodies of canonical
-rows belonging to other namespaces from the database reply. Keys from other
-namespaces still count toward the page limit. Matching rows go through the
-usual identity and record validation.
+PostgreSQL applies the limit within the namespace in physical key order.
+Standalone snapshots and status filtering can produce an empty page with
+a next cursor. Matching records go through identity and record validation.
 
 Multiple operators can discover the same work. After selecting an ID, load
 fresh requests with `pending/2` or inspect `get/2` for the current
-recovery evidence. Use `:executing` to find claimed records with an unresolved
+recovery evidence. Use `get(store, id, diagnostics: true)` to include the
+raw stored body under `:record`. `Server.continuation/2` has the same option.
+Use `:executing` to find claimed records with an unresolved
 intent or an admitted host callback whose outcome is unconfirmed. This includes
 Flow selection and merge and durable tool preparation and wrapping. The status
 can outlive a worker, and the callback may still have been waiting for its

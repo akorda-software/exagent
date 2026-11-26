@@ -150,7 +150,7 @@ defmodule ExAgent.DurableUnknownToolTest do
   end
 
   defp approve(store, reference) do
-    {:ok, %{record: record}} = Continuation.get(store, "flow")
+    {:ok, %{record: record}} = Continuation.get(store, "flow", diagnostics: true)
     [{approval_id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
 
     {:ok, %{record: approved}} =

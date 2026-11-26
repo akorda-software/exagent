@@ -163,7 +163,7 @@ defmodule ExAgent.DelegationRuntimeFailureTest do
       assert root["cursor"] == "failed" and root["frontier"]["state"] == "quiescent"
       assert :ok = Record.validate(record, {"delegation-failure", :agent, "run"})
       assert Enum.all?(record["execution"]["effects"], fn {_, e} -> e["state"] == "confirmed" end)
-      assert {:ok, inspected} = ExAgent.Continuation.get(c.store, "run")
+      assert {:ok, inspected} = ExAgent.Continuation.get(c.store, "run", diagnostics: true)
       assert inspected.record["execution"]["state"] == "failed"
       portable = root["frontier"]["fatal"]["error"]
 
@@ -278,7 +278,9 @@ defmodule ExAgent.DelegationRuntimeFailureTest do
 
       refute_receive :effect
       assert :ok = Record.validate(record, {c.store.namespace, :agent, "run"})
-      assert {:ok, %{record: ^record}} = ExAgent.Continuation.get(c.store, "run")
+
+      assert {:ok, %{record: ^record}} =
+               ExAgent.Continuation.get(c.store, "run", diagnostics: true)
     end
   end
 

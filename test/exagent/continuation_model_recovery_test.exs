@@ -95,7 +95,7 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
                Continuation.reconcile_model(store, "conversation", effect_id, evidence, opts)
 
       refute_receive :binding_codec_load, 0
-      {:ok, %{record: unchanged}} = Continuation.get(store, "conversation")
+      {:ok, %{record: unchanged}} = Continuation.get(store, "conversation", diagnostics: true)
       assert unchanged == record
       refute_receive {:model_effect, _, _, _}, 0
     end
@@ -188,7 +188,7 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
              ExAgent.run(ExAgent.new(model: original), "input", continuation: config(store))
 
     assert_receive {:model_effect, _, 0, _}
-    assert {:ok, %{record: record}} = Continuation.get(store, "conversation")
+    assert {:ok, %{record: record}} = Continuation.get(store, "conversation", diagnostics: true)
     assert record["execution"]["progress"]["runtime"]["model_binding"] == exact
     assert record["execution"]["progress"]["runtime"]["frame_version"] == 3
   end
@@ -240,7 +240,9 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
       assert {:error, {:incomplete_response, ^finish}} =
                Continuation.reconcile_model(store, config.id, effect_id, invalid, opts)
 
-      assert {:ok, %{status: :uncertain, record: ^record}} = Continuation.get(store, config.id)
+      assert {:ok, %{status: :uncertain, record: ^record}} =
+               Continuation.get(store, config.id, diagnostics: true)
+
       refute_received :receipt
     end
 
@@ -251,7 +253,8 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
       assert {:error, :invalid_model_reconciliation} =
                Continuation.reconcile_model(store, config.id, effect_id, invalid, opts)
 
-      assert {:ok, %{status: :uncertain, record: ^record}} = Continuation.get(store, config.id)
+      assert {:ok, %{status: :uncertain, record: ^record}} =
+               Continuation.get(store, config.id, diagnostics: true)
     end
 
     for args <- [
@@ -265,7 +268,9 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
       assert {:error, :invalid_model_reconciliation} =
                Continuation.reconcile_model(store, config.id, effect_id, invalid, opts)
 
-      assert {:ok, %{status: :uncertain, record: ^record}} = Continuation.get(store, config.id)
+      assert {:ok, %{status: :uncertain, record: ^record}} =
+               Continuation.get(store, config.id, diagnostics: true)
+
       refute_received :receipt
     end
 
@@ -302,7 +307,11 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
                ExAgent.resume(agent, reference, continuation: config)
 
       if reason == :duplicate_tool_call_id,
-        do: assert({:ok, %{status: :ready, record: ^legacy}} = Continuation.get(store, config.id))
+        do:
+          assert(
+            {:ok, %{status: :ready, record: ^legacy}} =
+              Continuation.get(store, config.id, diagnostics: true)
+          )
 
       refute_received :receipt
     end
@@ -397,7 +406,7 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
       assert {:error, _} =
                Continuation.reconcile_model(store, "conversation", effect_id, bad, bad_opts)
 
-      {:ok, %{record: unchanged}} = Continuation.get(store, "conversation")
+      {:ok, %{record: unchanged}} = Continuation.get(store, "conversation", diagnostics: true)
       assert unchanged["revision"] == record["revision"]
       refute_receive {:model_effect, _, _, _}
       refute_receive :after_model
@@ -587,7 +596,7 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
   end
 
   defp recover(store) do
-    {:ok, %{record: record}} = Continuation.get(store, "conversation")
+    {:ok, %{record: record}} = Continuation.get(store, "conversation", diagnostics: true)
 
     Process.sleep(
       max(record["execution"]["lease_until"] - System.system_time(:millisecond) + 1, 0)

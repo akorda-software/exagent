@@ -317,7 +317,7 @@ defmodule ExAgent.Session.Continuations do
   end
 
   defp inspect_binding(id, binding) do
-    case Continuation.get(binding.store, binding.id) do
+    case Continuation.get(binding.store, binding.id, diagnostics: true) do
       {:ok, %{status: status, record: record}} ->
         reference = %{
           "version" => 1,

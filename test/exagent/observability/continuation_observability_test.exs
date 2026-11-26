@@ -133,7 +133,7 @@ defmodule ExAgent.Observability.ContinuationObservabilityTest do
       assert first.attrs["exagent.continuation.revision"] == paused.continuation.revision
       assert first.attrs["exagent.continuation.id"] == "conversation"
 
-      {:ok, %{record: pending}} = Continuation.get(ctx.store, "conversation")
+      {:ok, %{record: pending}} = Continuation.get(ctx.store, "conversation", diagnostics: true)
 
       {:ok, %{record: approved}} =
         ExAgent.Test.Review.decide(ctx.store, "conversation", :approve, decision(pending))

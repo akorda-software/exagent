@@ -38,6 +38,7 @@ defmodule ExAgent.Store.Postgres do
   of that table together before enabling fragmented writes. An inline
   descriptor returns `{:error, {:store_option_required, :segments, true}}`
   when it encounters a segmented document body.
+  Server and Session validate descriptor options before starting.
 
   ## Why not own the database?
 
@@ -62,7 +63,7 @@ defmodule ExAgent.Store.Postgres do
 
   defp conf(repo) when is_atom(repo), do: conf({repo, []})
 
-  defp conf({repo, opts}) when is_atom(repo) do
+  defp conf({repo, opts}) when is_atom(repo) and repo not in [nil, true, false] do
     opts =
       ExAgent.Options.validate!(opts, "Store.Postgres", table: @default_table, segments: false)
 
@@ -159,11 +160,7 @@ defmodule ExAgent.Store.Postgres do
   def list_agent_headers(config, namespace, after_key, count) when count in 1..101 do
     {repo, table, _} = conf(config)
     prefix = agent_key(RuntimeIdentity.namespace_prefix(namespace) || "")
-
-    {op, lower} =
-      if is_nil(after_key) or agent_key(after_key) < prefix,
-        do: {">=", prefix},
-        else: {">", agent_key(after_key)}
+    {op, lower} = keyset_start(prefix, if(after_key, do: agent_key(after_key)))
 
     {sql, params} = header_query(table, namespace, op, lower, prefix_upper(prefix), count)
 
@@ -183,6 +180,11 @@ defmodule ExAgent.Store.Postgres do
       _ -> {:error, :invalid_store_return}
     end
   end
+
+  defp keyset_start(prefix, after_key) when is_nil(after_key) or after_key < prefix,
+    do: {">=", prefix}
+
+  defp keyset_start(_prefix, after_key), do: {">", after_key}
 
   defp header_query(table, nil, op, lower, upper, count) do
     reserved = agent_key(RuntimeIdentity.reserved_prefix())
@@ -664,39 +666,37 @@ defmodule ExAgent.Store.Postgres do
 
   @impl true
   def scan_records(config, namespace, query) do
-    {repo, table, segments?} = conf(config)
-    {source, fields} = document_projection(table, segments?)
+    with {:ok, {limit, after_key}} <- Storage.scan_query(namespace, query) do
+      {repo, table, segments?} = conf(config)
+      {source, fields} = document_projection(table, segments?)
+      prefix = agent_key(RuntimeIdentity.namespace_prefix(namespace))
+      {op, lower} = keyset_start(prefix, after_key)
+      roots = if segments?, do: " AND segment_parent IS NULL", else: ""
 
-    # Other namespaces still advance the cursor. Only matching roots project
-    # their bodies, and the internal fragment keys stay outside the scan.
-    scope = ~s|left(key, length($3)) COLLATE "C" = $3 OR left(key, length($4)) COLLATE "C" = $4|
-    projected = Enum.map_join(fields, ", ", &"CASE WHEN #{scope} THEN #{&1} END")
-    roots = if segments?, do: " AND segment_parent IS NULL", else: ""
-    sql = "SELECT key, #{projected} FROM #{source} WHERE key > $1#{roots} ORDER BY key LIMIT $2"
+      # Seek only agent roots in this namespace before applying the limit.
+      sql = """
+      SELECT key, #{Enum.join(fields, ", ")} FROM #{source}
+      WHERE key COLLATE "C" #{op} $1 AND key COLLATE "C" < $2#{roots}
+      ORDER BY key COLLATE "C" LIMIT $3
+      """
 
-    with {:ok, {limit, after_key}} <- Storage.scan_query(query),
-         :ok <- ExAgent.RuntimeIdentity.validate(namespace, ""),
-         prefix = ExAgent.RuntimeIdentity.namespace_prefix(namespace),
-         {:ok, %{rows: rows}} <-
-           private_query(repo, sql, [
-             after_key || "",
-             limit,
-             prefix && Storage.physical({:agent, prefix}),
-             prefix && Storage.physical({:session, prefix})
-           ]),
-         {:ok, documents} <- ExAgent.Store.Inventory.collect(rows, &scan_document/1) do
-      cursor = if length(rows) == limit, do: rows |> List.last() |> hd(), else: nil
-
-      Storage.page(documents, namespace, cursor)
+      with {:ok, %{rows: rows}} <-
+             private_query(repo, sql, [lower, prefix_upper(prefix), limit + 1]),
+           {page, lookahead} <- Enum.split(rows, limit),
+           {:ok, documents} <- ExAgent.Store.Inventory.collect(page, &scan_document/1) do
+        cursor = if lookahead != [], do: documents |> List.last() |> elem(0)
+        Storage.page(documents, namespace, cursor)
+      end
     end
   end
 
-  defp scan_document([key, nil]), do: {:ok, {key, :not_projected}}
-  defp scan_document([key, nil, nil]), do: {:ok, {key, :not_projected}}
+  defp scan_document([_, nil]), do: {:error, :invalid_record}
 
-  defp scan_document([key | fields]) do
+  defp scan_document([key | fields]) when is_binary(key) do
     with {:ok, bytes} <- decode_document(fields), do: {:ok, {key, bytes}}
   end
+
+  defp scan_document(_), do: {:error, :invalid_store_return}
 
   defp locked_row(repo, table, key) do
     case private_query(repo, "SELECT data FROM #{table} WHERE key = $1 FOR UPDATE", [key]) do

@@ -226,7 +226,9 @@ case phase do
     IO.puts("PAUSED_ACK")
 
   "resume" ->
-    {:ok, %{status: :pending, record: r}} = ExAgent.Continuation.get(store, "conversation")
+    {:ok, %{status: :pending, record: r}} =
+      ExAgent.Continuation.get(store, "conversation", diagnostics: true)
+
     [_] = Map.to_list(r["execution"]["progress"]["approvals"])
 
     {:ok, [request]} = ExAgent.Continuation.pending(store, "conversation")
@@ -250,12 +252,14 @@ case phase do
       ExAgent.run(agent, "tree", opts)
 
     10 = result.usage.accounting["cost"]["subtotal_cents"]
-    {:ok, %{record: record}} = ExAgent.Continuation.get(store, "conversation")
+    {:ok, %{record: record}} = ExAgent.Continuation.get(store, "conversation", diagnostics: true)
     3 = map_size(record["execution"]["progress"]["runtime"]["children"])
     IO.puts("TREE_PAUSED_ACK")
 
   "tree-resume" ->
-    {:ok, %{status: :pending, record: record}} = ExAgent.Continuation.get(store, "conversation")
+    {:ok, %{status: :pending, record: record}} =
+      ExAgent.Continuation.get(store, "conversation", diagnostics: true)
+
     [_] = Map.to_list(record["execution"]["progress"]["approvals"])
 
     {:ok, [request]} = ExAgent.Continuation.pending(store, "conversation")

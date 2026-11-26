@@ -2,7 +2,7 @@ defmodule ExAgent.Store.Scope do
   @moduledoc false
   alias ExAgent.{RuntimeIdentity, Store}
   alias ExAgent.Server.Snapshot
-  alias ExAgent.Store.Inventory
+  alias ExAgent.Store.{Cursor, Inventory}
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
 
   @enforce_keys [:store, :namespace]
@@ -47,12 +47,10 @@ defmodule ExAgent.Store.Scope do
     end
   end
 
-  def headers(_store, _namespace, query) when not is_map(query),
-    do: {:error, {:invalid_scan, :expected_map}}
+  def headers({mod, config} = store, namespace, opts) do
+    limit = opts[:limit]
 
-  def headers({mod, config} = store, namespace, query) do
-    with {:ok, {limit, cursor}} <- ExAgent.Continuation.Storage.scan_query(query),
-         {:ok, after_key} <- decode_cursor(cursor, store, namespace),
+    with {:ok, after_key} <- Cursor.decode(opts[:after], store, namespace, :agent_headers_v1),
          true <- Code.ensure_loaded?(mod) and function_exported?(mod, :list_agent_headers, 4),
          {:ok, rows} <-
            Store.protect(
@@ -75,7 +73,7 @@ defmodule ExAgent.Store.Scope do
       cursor =
         if rest != [] do
           id = List.last(current).agent_id
-          Base.url_encode64(cursor_digest(store, namespace, id) <> id, padding: false)
+          Cursor.encode(id, store, namespace, :agent_headers_v1)
         end
 
       {:ok, %{items: items, cursor: cursor}}
@@ -106,25 +104,6 @@ defmodule ExAgent.Store.Scope do
   end
 
   defp logical_header(_, _), do: {:error, :invalid_store_return}
-
-  defp decode_cursor(nil, _, _), do: {:ok, nil}
-
-  defp decode_cursor(cursor, store, namespace) do
-    with {:ok, <<digest::binary-size(32), id::binary>>} <-
-           Base.url_decode64(cursor, padding: false),
-         true <- digest == cursor_digest(store, namespace, id) do
-      {:ok, id}
-    else
-      _ -> {:error, :invalid_scan}
-    end
-  end
-
-  defp cursor_digest(store, namespace, id),
-    do:
-      :crypto.hash(
-        :sha256,
-        :erlang.term_to_binary({:agent_headers_v1, store, namespace, id}, [:deterministic])
-      )
 
   defp load_listed(store, namespace, %Snapshot{agent_id: key} = row) do
     with {:ok, id} <- Inventory.logical_id(namespace, key),

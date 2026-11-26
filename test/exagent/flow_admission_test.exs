@@ -285,13 +285,15 @@ defmodule ExAgent.FlowAdmissionTest do
       assert :ok = Record.validate(retried, {c.store.namespace, :agent, "flow"})
       status = c.expected_status
       revision = retried["revision"]
-      assert {:ok, %{status: ^status, record: ^retried}} = Continuation.get(c.store, "flow")
 
-      assert {:ok, %{runs: [%{id: "flow", status: ^status, revision: ^revision}]}} =
+      assert {:ok, %{status: ^status, record: ^retried}} =
+               Continuation.get(c.store, "flow", diagnostics: true)
+
+      assert {:ok, %{items: [%{id: "flow", status: ^status, revision: ^revision}]}} =
                Continuation.list_runs(c.store, status: status)
 
       if status == :executing do
-        assert {:ok, %{runs: []}} = Continuation.list_runs(c.store, status: :claimed)
+        assert {:ok, %{items: []}} = Continuation.list_runs(c.store, status: :claimed)
       end
 
       refute_receive :selected

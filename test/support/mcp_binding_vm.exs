@@ -49,7 +49,9 @@ end
 store = ExAgent.Store.scoped({MCPBindingDisk, disk}, "mcp-vm")
 
 if phase == "approve" do
-  {:ok, %{status: :pending, record: record}} = ExAgent.Continuation.get(store, "conversation")
+  {:ok, %{status: :pending, record: record}} =
+    ExAgent.Continuation.get(store, "conversation", diagnostics: true)
+
   [_] = Map.to_list(record["execution"]["progress"]["approvals"])
 
   {:ok, [request]} = ExAgent.Continuation.pending(store, "conversation")
@@ -150,7 +152,7 @@ else
 
       phase when phase in ["wrong-target", "wrong-principal", "resume"] ->
         {:ok, %{status: :approved, record: record}} =
-          ExAgent.Continuation.get(store, "conversation")
+          ExAgent.Continuation.get(store, "conversation", diagnostics: true)
 
         reference = %{
           id: "conversation",
@@ -176,7 +178,8 @@ else
             {:error, %{reason: :continuation_tools_changed}} =
               ExAgent.resume(agent, reference, opts)
 
-            {:ok, %{record: ^record}} = ExAgent.Continuation.get(store, "conversation")
+            {:ok, %{record: ^record}} =
+              ExAgent.Continuation.get(store, "conversation", diagnostics: true)
 
             %{
               status: "rejected",

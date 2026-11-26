@@ -119,7 +119,7 @@ defmodule ExAgent.Eval.Online.Sample do
 
   def confirm(%{"run_id" => run_id} = sample, {id, record_id, rev}, store) do
     with {:ok, %{record_id: ^record_id, run_id: ^run_id, revision: ^rev} = info} <-
-           Continuation.get(store, id),
+           Continuation.get(store, id, diagnostics: true),
          status when not is_nil(status) <- durable_status(info.status),
          false <- Record.unresolved?(info.record["execution"]) do
       # The journal only proves actual effects. The host can supply complete

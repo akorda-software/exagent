@@ -224,7 +224,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
         assert_received :model_first
       end
 
-      before = Continuation.get(store, id)
+      before = Continuation.get(store, id, diagnostics: true)
 
       if existing?,
         do: assert({:ok, %{status: :completed}} = before),
@@ -239,7 +239,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
         "duplicate-name" -> assert reason == {:duplicate_tool_name, "effect"}
       end
 
-      assert Continuation.get(store, id) == before
+      assert Continuation.get(store, id, diagnostics: true) == before
       refute_received :model_first
       refute_received :effect
 
@@ -290,7 +290,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
               partial: %{request_count: 1, tool_calls: 0}
             }} = ExAgent.run(ExAgent.new(model: model, tools: [tool]), "go", continuation: config)
 
-    assert {:ok, %{record: record}} = Continuation.get(store, config.id)
+    assert {:ok, %{record: record}} = Continuation.get(store, config.id, diagnostics: true)
     assert [%{"intent" => %{"kind" => "model"}}] = Map.values(record["execution"]["effects"])
     refute_received :effect
   end
@@ -341,7 +341,8 @@ defmodule ExAgent.ContinuationRuntimeTest do
       assert %Response{parts: [], payload_omitted: %{"boundary" => "checkpoint"}} =
                partial.pending_response
 
-      assert {:ok, %{status: :executing, record: record}} = Continuation.get(store, id)
+      assert {:ok, %{status: :executing, record: record}} =
+               Continuation.get(store, id, diagnostics: true)
 
       assert [%{"intent" => %{"kind" => "model"}, "outcome" => nil}] =
                Map.values(record["execution"]["effects"])
@@ -460,7 +461,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
              ExAgent.run(agent, "synthetic", opts)
 
     assert_received :model_first
-    assert {:ok, %{record: pending}} = Continuation.get(store, "conversation")
+    assert {:ok, %{record: pending}} = Continuation.get(store, "conversation", diagnostics: true)
     reference = approve(store, pending, reference)
     assert {:ok, ready} = Store.load_record(store, :agent, "conversation")
 
@@ -500,11 +501,17 @@ defmodule ExAgent.ContinuationRuntimeTest do
     assert {:error, %{reason: {:tool_execution_failed, "effect", "declined"}}} = dispatch.()
     assert_received :model_first
     assert_received :effect
-    assert {:ok, %{status: :claimed, record: record}} = Continuation.get(store, cfg.id)
+
+    assert {:ok, %{status: :claimed, record: record}} =
+             Continuation.get(store, cfg.id, diagnostics: true)
+
     assert {:error, :attempt_in_progress} = dispatch.()
     wait_until(record["execution"]["lease_until"])
     assert {:error, :host_recovery_required} = dispatch.()
-    assert {:ok, %{status: :claimed, record: ^record}} = Continuation.get(store, cfg.id)
+
+    assert {:ok, %{status: :claimed, record: ^record}} =
+             Continuation.get(store, cfg.id, diagnostics: true)
+
     refute_received :model_first
     refute_received :model_second
     refute_received :effect
@@ -582,7 +589,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
              ExAgent.run(agent, "synthetic", opts)
 
     assert_receive :model_first
-    assert {:ok, %{record: pending}} = Continuation.get(store, "conversation")
+    assert {:ok, %{record: pending}} = Continuation.get(store, "conversation", diagnostics: true)
     reference = approve(store, pending, reference)
     assert {:ok, ready} = Store.load_record(store, :agent, "conversation")
 
@@ -612,9 +619,11 @@ defmodule ExAgent.ContinuationRuntimeTest do
              ExAgent.run(agent, "prepare", opts)
 
     assert_received :model_first
-    assert {:ok, %{record: pending}} = Continuation.get(store, reference.id)
+    assert {:ok, %{record: pending}} = Continuation.get(store, reference.id, diagnostics: true)
     reference = approve(store, pending, reference)
-    assert {:ok, %{status: :approved, record: ready}} = Continuation.get(store, reference.id)
+
+    assert {:ok, %{status: :approved, record: ready}} =
+             Continuation.get(store, reference.id, diagnostics: true)
 
     allow = Permissions.new!(default: :allow)
     deny = Permissions.new!(default: :deny)
@@ -636,7 +645,10 @@ defmodule ExAgent.ContinuationRuntimeTest do
           fn -> ExAgent.resume_stream(agent, reference, invalid ++ config) end
         ] do
       assert_raise ArgumentError, message, invoke
-      assert {:ok, %{status: :approved, record: ^ready}} = Continuation.get(store, reference.id)
+
+      assert {:ok, %{status: :approved, record: ^ready}} =
+               Continuation.get(store, reference.id, diagnostics: true)
+
       refute_received :model_first
       refute_received :model_second
       refute_received :effect
@@ -740,7 +752,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     assert {:ok, %ExAgent.Result{status: :paused, continuation: reference}} =
              ExAgent.run(build.("count"), "ask", opts)
 
-    {:ok, %{record: record}} = Continuation.get(store, "conversation")
+    {:ok, %{record: record}} = Continuation.get(store, "conversation", diagnostics: true)
     reference = approve(store, record, reference)
 
     assert {:error, %ExAgent.RunError{reason: :continuation_output_changed}} =
@@ -768,7 +780,10 @@ defmodule ExAgent.ContinuationRuntimeTest do
     assert_receive :model_first
     refute_receive :effect
     refute Process.alive?(task.pid)
-    assert {:ok, %{status: :pending, record: record}} = Continuation.get(store, "conversation")
+
+    assert {:ok, %{status: :pending, record: record}} =
+             Continuation.get(store, "conversation", diagnostics: true)
+
     assert record["execution"]["progress"]["runtime"]["frame_version"] == 3
     assert record["execution"]["progress"]["runtime"]["scope"]["scope_version"] == 2
     assert record["execution"]["owner_id"] == nil
@@ -840,14 +855,14 @@ defmodule ExAgent.ContinuationRuntimeTest do
     agent = %{agent(owner) | rate_limiter: name}
     opts = [continuation: config(store), permissions: Permissions.new!(default: :ask)]
     assert {:ok, %{status: :paused} = paused} = ExAgent.run(agent, "synthetic", opts)
-    assert {:ok, %{record: record}} = Continuation.get(store, "conversation")
+    assert {:ok, %{record: record}} = Continuation.get(store, "conversation", diagnostics: true)
     reference = approve(store, record, paused.continuation)
     :atomics.put(clock, 1, 59_000)
     resumed = Task.async(fn -> ExAgent.resume(agent, reference, opts) end)
     assert_receive {[:exagent, :rate_limiter, :wait], ^ref, _, %{key: "test"}}
     assert_receive :effect
     refute_received :model_second
-    assert {:ok, %{record: waiting}} = Continuation.get(store, "conversation")
+    assert {:ok, %{record: waiting}} = Continuation.get(store, "conversation", diagnostics: true)
     refute Jason.encode!(waiting) =~ inspect(name)
 
     assert [confirmed] =
@@ -873,7 +888,10 @@ defmodule ExAgent.ContinuationRuntimeTest do
 
     assert partial.request_count == 0
     assert_received :request_hook
-    assert {:ok, %{status: :claimed, record: record}} = Continuation.get(store, "conversation")
+
+    assert {:ok, %{status: :claimed, record: record}} =
+             Continuation.get(store, "conversation", diagnostics: true)
+
     assert record["revision"] == partial.continuation.revision
     assert record["execution"]["effects"] == %{}
     refute_received :model_first
@@ -897,7 +915,10 @@ defmodule ExAgent.ContinuationRuntimeTest do
     assert_received :model_first
     assert_received :effect
     refute_received :model_second
-    assert {:ok, %{status: :claimed, record: record}} = Continuation.get(store, "conversation")
+
+    assert {:ok, %{status: :claimed, record: record}} =
+             Continuation.get(store, "conversation", diagnostics: true)
+
     execution = record["execution"]
     payload = Map.take(execution, ~w(owner_id attempt_id fence))
 
@@ -992,9 +1013,9 @@ defmodule ExAgent.ContinuationRuntimeTest do
     opts = [continuation: config(store), permissions: Permissions.new!(default: :ask)]
     {:ok, paused} = ExAgent.run(agent(owner), "synthetic", opts)
     assert_receive :model_first
-    {:ok, %{record: pending}} = Continuation.get(store, "conversation")
+    {:ok, %{record: pending}} = Continuation.get(store, "conversation", diagnostics: true)
     reference = approve(store, pending, paused.continuation)
-    {:ok, %{record: record}} = Continuation.get(store, "conversation")
+    {:ok, %{record: record}} = Continuation.get(store, "conversation", diagnostics: true)
     scope = record["execution"]["progress"]["runtime"]["scope"]
     [operation] = scope["operations"]
     root = scope["root_run_id"]
@@ -1043,7 +1064,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     agent = agent(self())
     opts = [continuation: config(store), permissions: Permissions.new!(default: :ask)]
     {:ok, paused} = ExAgent.run(agent, "synthetic", opts)
-    {:ok, %{record: record}} = Continuation.get(store, "conversation")
+    {:ok, %{record: record}} = Continuation.get(store, "conversation", diagnostics: true)
     reference = approve(store, record, paused.continuation)
     changed = put_in(opts, [:continuation, :definition, "version"], "2")
 
@@ -1063,7 +1084,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     refute_receive :effect
 
     assert {:ok, %{status: :approved, record: after_record}} =
-             Continuation.get(store, "conversation")
+             Continuation.get(store, "conversation", diagnostics: true)
 
     assert after_record["revision"] == reference.revision
   end
@@ -1088,16 +1109,16 @@ defmodule ExAgent.ContinuationRuntimeTest do
     assert {run_id, attempt_id, requested} ==
              {paused.run_id, paused.attempt_id, paused.continuation}
 
-    {:ok, %{record: r}} = Continuation.get(store, "conversation")
+    {:ok, %{record: r}} = Continuation.get(store, "conversation", diagnostics: true)
     reference = approve(store, r, paused.continuation)
-    assert {:ok, approved} = Continuation.get(store, "conversation")
+    assert {:ok, approved} = Continuation.get(store, "conversation", diagnostics: true)
 
     for unusable <- [nil, paused.continuation] do
       assert [{:error, %ExAgent.RunError{reason: :continuation_conflict}}] =
                Enum.to_list(ExAgent.resume_stream(agent, unusable, opts))
     end
 
-    assert {:ok, ^approved} = Continuation.get(store, "conversation")
+    assert {:ok, ^approved} = Continuation.get(store, "conversation", diagnostics: true)
     next = ExAgent.resume_stream(agent, reference, opts)
     refute_receive :effect
     events = Enum.to_list(next)
@@ -1153,7 +1174,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     cfg = config(store)
     opts = [continuation: cfg, permissions: Permissions.new!(default: :ask)]
     {:ok, paused} = ExAgent.run(agent, "synthetic", opts)
-    {:ok, %{record: r}} = Continuation.get(store, "conversation")
+    {:ok, %{record: r}} = Continuation.get(store, "conversation", diagnostics: true)
     reference = approve(store, r, paused.continuation)
     load = cfg.model_codec.load
 
@@ -1188,7 +1209,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     agent = agent(self())
     opts = [continuation: config(store), permissions: Permissions.new!(default: :ask)]
     {:ok, paused} = ExAgent.run(agent, "synthetic", opts)
-    {:ok, %{record: r}} = Continuation.get(store, "conversation")
+    {:ok, %{record: r}} = Continuation.get(store, "conversation", diagnostics: true)
     reference = approve(store, r, paused.continuation)
 
     assert {:ok, result} =
@@ -1300,7 +1321,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     assert {:ok, %{status: :paused} = paused} = ExAgent.run(agent, "batch", opts)
     assert_receive :first_effect
     refute_receive :second_effect
-    {:ok, %{record: r}} = Continuation.get(store, "conversation")
+    {:ok, %{record: r}} = Continuation.get(store, "conversation", diagnostics: true)
     assert map_size(r["execution"]["progress"]["runtime"]["outcomes"]) == 1
     ref = approve(store, r, paused.continuation)
     assert {:ok, result} = ExAgent.resume(agent, ref, opts)
@@ -1352,7 +1373,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
 
     assert {:ok, %{status: :paused} = paused} = ExAgent.run(agent, "batch", opts)
     assert_receive :first_effect
-    {:ok, %{record: r}} = Continuation.get(store, "conversation")
+    {:ok, %{record: r}} = Continuation.get(store, "conversation", diagnostics: true)
     ref = approve(store, r, paused.continuation)
 
     assert {:ok, %{status: :succeeded, output: "done"} = result} =
@@ -1395,7 +1416,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     Process.exit(pid, :kill)
     assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
     assert_receive {:DOWN, ^task_monitor, :process, ^task, _}, 2_000
-    {:ok, %{record: r}} = Continuation.get(store, "conversation")
+    {:ok, %{record: r}} = Continuation.get(store, "conversation", diagnostics: true)
     wait_until(r["execution"]["lease_until"])
 
     assert {:ok, %{record: uncertain}} =
@@ -1471,7 +1492,9 @@ defmodule ExAgent.ContinuationRuntimeTest do
 
       assert_received {:effect, "first"}
       assert_received {:effect, "receipt"}
-      assert {:ok, %{status: :uncertain, record: record}} = Continuation.get(store, id)
+
+      assert {:ok, %{status: :uncertain, record: record}} =
+               Continuation.get(store, id, diagnostics: true)
 
       [{effect_id, _}] =
         for {_, %{"intent" => %{"kind" => "tool", "call_id" => "receipt"}}} = effect <-
@@ -1511,7 +1534,10 @@ defmodule ExAgent.ContinuationRuntimeTest do
 
       assert :erlang.external_size(partial.messages) <= history_limit
       assert partial.request_count == 1
-      assert {:ok, %{status: :ready, record: ^ready}} = Continuation.get(store, id)
+
+      assert {:ok, %{status: :ready, record: ^ready}} =
+               Continuation.get(store, id, diagnostics: true)
+
       refute_received {:effect, _}
     end
   end
@@ -1533,9 +1559,12 @@ defmodule ExAgent.ContinuationRuntimeTest do
                ExAgent.run(agent, "save", opts)
 
       assert_received :model_first
-      assert {:ok, %{record: paused}} = Continuation.get(store, id)
+      assert {:ok, %{record: paused}} = Continuation.get(store, id, diagnostics: true)
       reference = approve(store, paused, reference)
-      assert {:ok, %{status: :approved, record: ready}} = Continuation.get(store, id)
+
+      assert {:ok, %{status: :approved, record: ready}} =
+               Continuation.get(store, id, diagnostics: true)
+
       assert ready["execution"]["progress"]["active_budget"]["remaining_ms"] > 0
 
       assert {:error, %ExAgent.RunError{reason: {:max_steps_exceeded, 1}, partial: partial}} =
@@ -1546,7 +1575,9 @@ defmodule ExAgent.ContinuationRuntimeTest do
 
       if mode == :final do
         refute_received :effect
-        assert {:ok, %{status: :approved, record: ^ready}} = Continuation.get(store, id)
+
+        assert {:ok, %{status: :approved, record: ^ready}} =
+                 Continuation.get(store, id, diagnostics: true)
 
         assert {:ok, %{status: :succeeded, output: "done"}} =
                  ExAgent.resume(agent, reference, opts)
@@ -1589,9 +1620,12 @@ defmodule ExAgent.ContinuationRuntimeTest do
                ExAgent.run(agent, "save", opts)
 
       assert_received :model_first
-      assert {:ok, %{record: paused}} = Continuation.get(store, id)
+      assert {:ok, %{record: paused}} = Continuation.get(store, id, diagnostics: true)
       reference = approve(store, paused, reference)
-      assert {:ok, %{status: :approved, record: ready}} = Continuation.get(store, id)
+
+      assert {:ok, %{status: :approved, record: ready}} =
+               Continuation.get(store, id, diagnostics: true)
+
       assert ready["execution"]["progress"]["active_budget"]["remaining_ms"] > 0
 
       {resume_agent, resume_config} =
@@ -1608,7 +1642,9 @@ defmodule ExAgent.ContinuationRuntimeTest do
                  Keyword.put(opts, :continuation, resume_config)
                )
 
-      assert {:ok, %{status: :approved, record: ^ready}} = Continuation.get(store, id)
+      assert {:ok, %{status: :approved, record: ^ready}} =
+               Continuation.get(store, id, diagnostics: true)
+
       refute_received :effect
       refute_received :shadow_effect
       refute_received :model_second
@@ -1655,9 +1691,11 @@ defmodule ExAgent.ContinuationRuntimeTest do
                ExAgent.run(agent, "save", opts)
 
       assert_received :model_first
-      assert {:ok, %{record: paused}} = Continuation.get(store, id)
+      assert {:ok, %{record: paused}} = Continuation.get(store, id, diagnostics: true)
       reference = approve(store, paused, reference)
-      assert {:ok, %{status: :approved, record: ready}} = Continuation.get(store, id)
+
+      assert {:ok, %{status: :approved, record: ready}} =
+               Continuation.get(store, id, diagnostics: true)
 
       restored_config = Map.put(config, :rehydrate_tools, fn _ -> [restored] end)
       restored_opts = Keyword.put(opts, :continuation, restored_config)
@@ -1665,7 +1703,8 @@ defmodule ExAgent.ContinuationRuntimeTest do
       assert {:error, %ExAgent.RunError{reason: ^reason, partial: partial}} =
                ExAgent.resume(agent, reference, restored_opts)
 
-      assert {:ok, %{status: :approved, record: ^ready}} = Continuation.get(store, id)
+      assert {:ok, %{status: :approved, record: ^ready}} =
+               Continuation.get(store, id, diagnostics: true)
 
       if id == "wrong-arity" do
         refute ExAgent.Message.to_json(partial.messages) =~ private
@@ -1765,7 +1804,9 @@ defmodule ExAgent.ContinuationRuntimeTest do
       refute ExAgent.Message.to_json(partial.messages) =~ private
 
       if durable? do
-        assert {:ok, %{status: ^record_status, record: record}} = Continuation.get(store, id)
+        assert {:ok, %{status: ^record_status, record: record}} =
+                 Continuation.get(store, id, diagnostics: true)
+
         refute Jason.encode!(record) =~ private
       end
 
@@ -1807,7 +1848,8 @@ defmodule ExAgent.ContinuationRuntimeTest do
       refute ExAgent.Message.to_json(partial.messages) =~ private
 
       if durable? do
-        assert {:ok, %{status: :claimed, record: record}} = Continuation.get(store, id)
+        assert {:ok, %{status: :claimed, record: record}} =
+                 Continuation.get(store, id, diagnostics: true)
 
         tool_effects =
           for {_, %{"intent" => %{"kind" => "tool"}} = effect} <- record["execution"]["effects"],
@@ -1921,7 +1963,9 @@ defmodule ExAgent.ContinuationRuntimeTest do
       refute json =~ Integer.to_string(private_number)
 
       if durable? do
-        assert {:ok, %{status: status, record: record}} = Continuation.get(store, id)
+        assert {:ok, %{status: status, record: record}} =
+                 Continuation.get(store, id, diagnostics: true)
+
         assert status == if(retries > 0, do: :completed, else: :claimed)
         bytes = Jason.encode!(record)
         refute bytes =~ private
@@ -1976,7 +2020,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
                   reason: %{"code" => "retention_limit_exceeded", "omitted" => ^marker}
                 }} = Composition.run(composition, "input", opts)
 
-        assert {:ok, %{record: record}} = Continuation.get(store, id)
+        assert {:ok, %{record: record}} = Continuation.get(store, id, diagnostics: true)
 
         assert [%{"source" => %{"reason" => "preparation_retention"}, "raw" => raw}] =
                  for(
@@ -2006,7 +2050,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
         refute ExAgent.Message.to_json(result.messages) =~ private
 
         if mode == :durable do
-          assert {:ok, %{record: record}} = Continuation.get(store, id)
+          assert {:ok, %{record: record}} = Continuation.get(store, id, diagnostics: true)
           refute Jason.encode!(record) =~ private
         end
       end
@@ -2058,7 +2102,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     opts = [continuation: cfg, permissions: Permissions.new!(default: :ask)]
     agent = agent(self())
     {:ok, paused} = ExAgent.run(agent, "wait", opts)
-    {:ok, %{record: before_wait}} = Continuation.get(store, "conversation")
+    {:ok, %{record: before_wait}} = Continuation.get(store, "conversation", diagnostics: true)
     balance = before_wait["execution"]["progress"]["active_budget"]["remaining_ms"]
     assert balance > 0 and balance <= 1_000
     # Deliberate human-wait stimulus exceeds the entire active-time allocation.
@@ -2067,11 +2111,11 @@ defmodule ExAgent.ContinuationRuntimeTest do
       1_100 -> :ok
     end
 
-    {:ok, %{record: after_wait}} = Continuation.get(store, "conversation")
+    {:ok, %{record: after_wait}} = Continuation.get(store, "conversation", diagnostics: true)
     assert after_wait["execution"]["progress"]["active_budget"]["remaining_ms"] == balance
     ref = approve(store, after_wait, paused.continuation)
     assert {:ok, %{status: :succeeded}} = ExAgent.resume(agent, ref, opts)
-    {:ok, %{record: finished}} = Continuation.get(store, "conversation")
+    {:ok, %{record: finished}} = Continuation.get(store, "conversation", diagnostics: true)
     assert finished["execution"]["progress"]["active_budget"]["remaining_ms"] <= balance
   end
 
@@ -2100,7 +2144,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     assert_receive :claimed_before_io, 2_000
     Process.exit(pid, :kill)
     assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
-    {:ok, %{record: r}} = Continuation.get(store, "conversation")
+    {:ok, %{record: r}} = Continuation.get(store, "conversation", diagnostics: true)
     assert r["execution"]["effects"] == %{}
     assert r["execution"]["progress"]["active_budget"]["remaining_ms"] == 0
     wait_until(r["execution"]["lease_until"])
@@ -2154,7 +2198,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     {:ok, paused} = ExAgent.run(a, "accounting", opts)
     assert paused.cost_cents == 1.25
     assert Agent.get(prices, & &1) == 1
-    {:ok, %{record: r}} = Continuation.get(store, "conversation")
+    {:ok, %{record: r}} = Continuation.get(store, "conversation", diagnostics: true)
     ref = approve(store, r, paused.continuation)
 
     {:ok, result} =
@@ -2175,7 +2219,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     assert {:ok, %{status: :paused, continuation: reference}} =
              ExAgent.run(agent, "consult", opts)
 
-    assert {:ok, %{record: record}} = Continuation.get(store, reference.id)
+    assert {:ok, %{record: record}} = Continuation.get(store, reference.id, diagnostics: true)
     reference = approve(store, record, reference)
     relaxed = %{agent | usage_limits: nil}
 
@@ -2326,7 +2370,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
              }
            ] = returns
 
-    {:ok, %{record: r}} = Continuation.get(store, "conversation")
+    {:ok, %{record: r}} = Continuation.get(store, "conversation", diagnostics: true)
 
     assert Enum.any?(r["execution"]["effects"], fn {_, e} ->
              e["intent"]["kind"] == "tool" and e["outcome"]["status"] == "succeeded"
@@ -2363,7 +2407,8 @@ defmodule ExAgent.ContinuationRuntimeTest do
     token = error.partial.continuation_checkpoint
     assert token["command"]["operation"] == "begin_effect"
 
-    assert {:ok, %{status: :uncertain, record: current}} = Continuation.get(store, cfg.id)
+    assert {:ok, %{status: :uncertain, record: current}} =
+             Continuation.get(store, cfg.id, diagnostics: true)
 
     assert {:ok, %{replayed: true, record: ^current, receipt: receipt}} =
              Continuation.retry_checkpoint(faulty, token)
@@ -2585,7 +2630,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     assert {:ok, %{status: :paused} = paused} = ExAgent.run(a, "stock", opts)
     assert Agent.get(count, & &1) == 1
     refute_receive :effect
-    {:ok, %{record: r}} = Continuation.get(store, "conversation")
+    {:ok, %{record: r}} = Continuation.get(store, "conversation", diagnostics: true)
     refute Jason.encode!(r) =~ "synthetic-key"
     reference = approve(store, r, paused.continuation)
     changed = %{a | model: %{model | base_url: "https://another.invalid/v1"}}
@@ -2633,7 +2678,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
       opts = [continuation: config(scoped), permissions: Permissions.new!(default: :ask)]
       {:ok, paused} = ExAgent.run(a, "binding", opts)
       assert_receive :model_first
-      {:ok, %{record: r}} = Continuation.get(scoped, "conversation")
+      {:ok, %{record: r}} = Continuation.get(scoped, "conversation", diagnostics: true)
       ref = approve(scoped, r, paused.continuation)
       result = ExAgent.resume(%{a | capabilities: [%EffectiveArgs{args: changed}]}, ref, opts)
 
@@ -2657,9 +2702,9 @@ defmodule ExAgent.ContinuationRuntimeTest do
       opts = [continuation: config(scoped), permissions: Permissions.new!(default: :ask)]
       {:ok, paused} = ExAgent.run(a, "corrupt", opts)
       assert_receive :model_first
-      {:ok, %{record: r}} = Continuation.get(scoped, "conversation")
+      {:ok, %{record: r}} = Continuation.get(scoped, "conversation", diagnostics: true)
       ref = approve(scoped, r, paused.continuation)
-      {:ok, %{record: approved}} = Continuation.get(scoped, "conversation")
+      {:ok, %{record: approved}} = Continuation.get(scoped, "conversation", diagnostics: true)
 
       forged =
         ExAgent.Message.to_json([
@@ -2701,7 +2746,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
       opts = [continuation: config(scoped), permissions: Permissions.new!(default: :ask)]
       {:ok, paused} = ExAgent.run(a, "limit", opts)
       assert_receive :model_first
-      {:ok, %{record: r}} = Continuation.get(scoped, "conversation")
+      {:ok, %{record: r}} = Continuation.get(scoped, "conversation", diagnostics: true)
       ref = approve(scoped, r, paused.continuation)
 
       result =
@@ -2758,7 +2803,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
       opts = [continuation: config(scoped), permissions: Permissions.new!(default: :ask)]
       assert {:ok, %{status: :paused} = paused} = ExAgent.run(a, "typed", opts)
       assert_receive {:native_request, 0}
-      {:ok, %{record: r}} = Continuation.get(scoped, "conversation")
+      {:ok, %{record: r}} = Continuation.get(scoped, "conversation", diagnostics: true)
       ref = approve(scoped, r, paused.continuation)
 
       assert {:ok, %{output: %TypedOutput{count: 7}, request_count: 3, tool_calls: 1}} =
@@ -2828,7 +2873,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
 
       opts = [continuation: config(scoped), permissions: permissions]
       assert {:ok, %{status: :paused} = paused} = ExAgent.run(a, "resolutions", opts)
-      {:ok, %{record: r}} = Continuation.get(scoped, "conversation")
+      {:ok, %{record: r}} = Continuation.get(scoped, "conversation", diagnostics: true)
       [resolution] = for {_, e} <- r["execution"]["effects"], e["intent"]["kind"] == "tool", do: e
       assert resolution["intent"]["payload"]["phase"] == "pre_dispatch"
       assert resolution["outcome"]["data"]["phase"] == "final"
@@ -2898,7 +2943,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     {:ok, paused} = ExAgent.run(a, "after", opts)
     assert_receive :first_effect
     assert_receive :after_first
-    {:ok, %{record: r}} = Continuation.get(store, "conversation")
+    {:ok, %{record: r}} = Continuation.get(store, "conversation", diagnostics: true)
     [effect] = for {_, e} <- r["execution"]["effects"], e["intent"]["kind"] == "tool", do: e
     assert effect["outcome"]["data"]["phase"] == "final"
     assert effect["outcome"]["data"]["raw_hash"] != effect["outcome"]["data"]["result_hash"]
@@ -2917,7 +2962,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
       result = ExAgent.run(after_agent(self(), mode), "after", continuation: cfg)
       assert_receive :first_effect
       assert_receive :after_first
-      {:ok, %{record: record}} = Continuation.get(scoped, "conversation")
+      {:ok, %{record: record}} = Continuation.get(scoped, "conversation", diagnostics: true)
 
       [effect] =
         for {_, e} <- record["execution"]["effects"], e["intent"]["kind"] == "tool", do: e
@@ -2982,7 +3027,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
       assert {:ok, _} = messages |> ExAgent.Message.to_json() |> ExAgent.Message.from_json()
 
       if opts != [] do
-        assert {:ok, %{record: record}} = Continuation.get(store, id)
+        assert {:ok, %{record: record}} = Continuation.get(store, id, diagnostics: true)
 
         assert [%{"state" => "confirmed", "outcome" => %{"status" => "succeeded"}}] =
                  for(
@@ -3006,7 +3051,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     {pid, monitor} = spawn_monitor(fn -> ExAgent.run(a, "raw", continuation: cfg) end)
     assert_receive :first_effect
     assert_receive :after_first
-    {:ok, %{record: raw}} = Continuation.get(store, "conversation")
+    {:ok, %{record: raw}} = Continuation.get(store, "conversation", diagnostics: true)
     [effect] = for {_, e} <- raw["execution"]["effects"], e["intent"]["kind"] == "tool", do: e
     assert effect["outcome"]["data"]["phase"] == "raw"
     Process.exit(pid, :kill)

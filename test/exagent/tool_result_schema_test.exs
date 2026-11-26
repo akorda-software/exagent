@@ -440,7 +440,7 @@ defmodule ExAgent.ToolResultSchemaTest do
     assert_received :effect
 
     assert {:ok, %{record: record, status: :uncertain, effects: effects}} =
-             Continuation.get(store, "run")
+             Continuation.get(store, "run", diagnostics: true)
 
     effect = Enum.find(effects, &(&1.kind == :tool))
     proposal = %{"status" => "succeeded", "data" => @invalid}
@@ -554,7 +554,10 @@ defmodule ExAgent.ToolResultSchemaTest do
     on_exit(fn -> Process.exit(pid, :kill) end)
     assert_receive :effect, config.lease_ms
     assert_receive :hook_entered, config.lease_ms
-    assert {:ok, %{record: raw, effects: effects}} = Continuation.get(store, "run")
+
+    assert {:ok, %{record: raw, effects: effects}} =
+             Continuation.get(store, "run", diagnostics: true)
+
     assert Enum.any?(effects, &match?(%{kind: :tool, phase: :raw, state: :confirmed}, &1))
     Process.exit(pid, :kill)
     assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, config.lease_ms

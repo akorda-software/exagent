@@ -814,7 +814,9 @@ defmodule ExAgent.WorkspaceAndPlanTest do
       ]
 
       assert {:ok, %{status: :uncertain}} = Continuation.recover(store, "run", admin)
-      assert {:ok, %{record: uncertain, retryable_effects: []}} = Continuation.get(store, "run")
+
+      assert {:ok, %{record: uncertain, retryable_effects: []}} =
+               Continuation.get(store, "run", diagnostics: true)
 
       assert {:error, _} =
                engine.resume(

@@ -1224,10 +1224,10 @@ códecs y autorización; el registro solo contiene datos y evidencia.
 - `ExAgent.Store.Postgres`: una tabla (`key text PK, data text, updated_at`) que crea `migrate/2`. Las migraciones Ecto del host pueden ejecutar la DDL fija de `migration_sql(:up | :down, version: 1)`. Transacción con `FOR UPDATE` y el reloj de SQL. `durability: :durable`.
 - `Store.Scope` (interno): namespace confiable. La clave canónica de `RuntimeIdentity` es un prefijo reservado seguido de base64url(JSON `[ns, kind, id]`).
 
-- `Store.list_agent_headers/2` proyecta ID lógico, revisión y hora de actualización del Store. El cursor liga posición, almacén y namespace. ETS serializa las cabeceras con las escrituras del propietario. La migración SQL v2 deriva la revisión en la misma fila e indexa las claves candidatas. La página sin ámbito recorre dos rangos de ese índice a los lados del prefijo reservado. Cada lectura trae como máximo el límite más una cabecera.
-  La consulta usa un mapa con `:limit` y `:after` opcionales, como `Store.scan_records/2`.
-  Para una consulta de otro tipo devuelve `{:error, {:invalid_scan, :expected_map}}` antes de acceder al adaptador.
-  Un mapa o cursor inválido conserva `{:error, :invalid_scan}`. El esquema SQL v1 devuelve
+- `Store.list_agent_headers/2` proyecta ID lógico, revisión y hora de actualización del Store. El cursor liga posición, almacén, namespace y consulta. ETS serializa las cabeceras con las escrituras del propietario. La migración SQL v2 deriva la revisión en la misma fila e indexa las claves candidatas. La página sin ámbito recorre dos rangos de ese índice a los lados del prefijo reservado. Cada lectura trae como máximo el límite más una cabecera.
+  La consulta toma opciones keyword `:limit` y `:after`. Las opciones inválidas
+  lanzan `ArgumentError` antes del acceso. Un cursor inválido devuelve
+  `{:error, :invalid_scan}`. El esquema SQL v1 devuelve
   `:undefined_column` para `snapshot_revision`. La misma consulta, tras el DDL v2,
   devuelve `{:ok, %{items: items, cursor: cursor}}`.
   La página cubre snapshots independientes. El host mantiene el inventario de
@@ -1236,12 +1236,11 @@ códecs y autorización; el registro solo contiene datos y evidencia.
   paradas. Con el Repo ya activo, `--check-store` comprueba lectura de las
   columnas de snapshots y cabeceras en una consulta que devuelve cero filas.
   Con `segments: true` verifica en `pg_attribute` las tres columnas y sus
-  tipos. Exige la referencia validada al padre con borrado en cascada.
+  tipos. Exige la referencia validada al padre con borrado en cascada. La
+  comprobación cubre el esquema que exige el descriptor consultado.
 - El borrado de snapshots en PostgreSQL valida el cuerpo de texto bajo bloqueo
   y condiciona el DELETE a ese mismo cuerpo. Las consultas que leen, comparan
   o borran el cuerpo se ejecutan sin log ni telemetría de Ecto.
-
-- `Store.list_agent_headers/2` proyecta ID lógico, revisión y hora de actualización del Store. El cursor liga posición, almacén y namespace. ETS serializa las cabeceras con las escrituras del propietario. La migración SQL v2 deriva la revisión en la misma fila e indexa las claves candidatas. La consulta sin namespace combina dos rangos acotados del índice y salta el prefijo reservado. Cada lectura trae como máximo el límite más una cabecera.
 
 - El inventario de snapshots devuelve `{:ok, snapshots} | {:error, motivo}`. ETS
   y PostgreSQL seleccionan el ámbito antes de leer los datos y comprueban el ID
@@ -1303,9 +1302,9 @@ referencia completa; si falta algún campo devuelve `:continuation_conflict` ant
 *API administrativa (`ExAgent.Continuation`, siempre sobre un `Store.Scope`).*
 | Función | Efecto | Retorno |
 |---|---|---|
-| `list_runs(store, status:, limit: 1..100 (50), after:)` | Lee una página física con el mismo estado que `get/2`; opciones keyword (`ArgumentError` ante clave o valor inválido) | `{:ok, %{runs: [%{id, status, revision, updated_at, pending}], cursor}}` |
+| `list_runs(store, status:, limit: 1..100 (50), after:)` | Lee una página del ámbito con el mismo estado que `get/2`. Las opciones inválidas lanzan `ArgumentError` | `{:ok, %{items: [run_summary], cursor}}` |
 | `pending(store, id)` | Bandeja de un run leída de una sola revisión: aprobaciones sin decidir (orden de `approval_id`) y diferidas abiertas (orden de `effect_id`), cada una con un `operation_id` nuevo | `{:ok, [%ApprovalRequest{} \| %DeferredCall{}]}`; `[]` si no hay nada que resolver |
-| `get(store, id)` | Consulta de datos; no autoriza nada | `{:ok, %{status, kind, revision, record_id, run_id, pending, effects, retryable_effects, historical_uncertainty, record}}` |
+| `get(store, id, diagnostics: false)` | Lee metadatos de un run y sus efectos. `diagnostics: true` incluye el cuerpo en `:record` | `{:ok, run_details}` |
 | `decide(store, %ApprovalRequest{}, decisión, actor:, authorize:, tool:)` | `:approve`, `{:approve, args: map}` (edición; exige `tool:`), `:deny`, `{:deny, message: texto}` o `:cancel` (solo si su aprobación sigue en el run vigente); antes de autorizar comprueba la solicitud frente al registro vigente | `admin_reply` |
 | `decide(store, id, :cancel \| :expire, opts)` | Forma por ID: `record_id`, `revision`, `operation_id`, `actor`, `authorize` | `admin_reply` |
 | `supply_result(store, %DeferredCall{}, {estado, contenido}, actor:, authorize:, tool:)` | Resultado de una diferida (`succeeded`, `failed`, `denied`, `not_executed`); no ejecuta el callable; tras la fecha límite, `:expired` | `admin_reply` |
@@ -1315,7 +1314,11 @@ referencia completa; si falta algún campo devuelve `:continuation_conflict` ant
 | `reconcile_model(store, id, effect_id, %{response, model_data}, opts + agent/continuation)` | Respuesta efectiva tras los hooks y estado portable; sin IO de modelo | ídem |
 | `retry_effect(store, id, binding, opts + accept_duplicate_risk: true, idempotency_key)` | Autoriza un intento nuevo enlazado; no ejecuta | ídem |
 | `acknowledge_history(store, id, opts + evidence_hash, allow_evidence_deletion: true)` | Permite borrar más tarde la incertidumbre histórica; no la resuelve | ídem |
-| `prune_page(store, before_ms, actor_id, limit:, after:)` | Borra los terminales elegibles de una página; opciones keyword como `list_runs` | `{:ok, %{results: [{key, result}], cursor}}` |
+| `prune_page(store, before_ms, actor_id, limit:, after:)` | Borra los terminales elegibles de una página. Usa opciones keyword como `list_runs` | `{:ok, %{items: [%{id, outcome}], cursor}}` |
+
+Los cursores públicos ligan Store, namespace y consulta. La lista mantiene
+el filtro de estado. La poda mantiene el corte y actor. El tamaño de página
+puede variar. El adaptador recibe la posición física en su mapa interno.
 
 Cada mutación devuelve el mismo `admin_reply`: `%{status, revision, replayed, continuation, pending}`,
 con `record` y `receipt` solo si `diagnostics: true`. `continuation` es la referencia para reanudar
@@ -1494,8 +1497,11 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
   bloqueo de tabla. Para snapshots inline y segmentados, el mismo lector
   JSON coteja la revisión bajo bloqueo de fila y admite NUL escapado.
   El descriptor inline detecta el manifiesto antes del códec y devuelve
-  `{:store_option_required, :segments, true}`. Doctor comprueba DDL. El
-  ensayo de despliegue escribe un documento segmentado y lo lee por réplica.
+  `{:store_option_required, :segments, true}`. Server, Session y Jobs validan
+  la forma del descriptor antes de iniciar el runtime. Jobs conserva ese
+  error al leer o esperar el estado y lo proyecta en sus tools de operación.
+  Doctor comprueba el DDL para el descriptor configurado. El ensayo de
+  despliegue escribe un documento segmentado y lo lee por réplica.
 - Writer efímero enlazado a la raíz que desaparece mientras espera al humano — el callback `ask` bloqueado no sobrevive a una VM nueva.
 - `decide` solo persiste datos; reanudar es otro paso (`resume` o un job) — permite encolar en la misma transacción SQL que la decisión.
 - Bandeja `pending/2` + `decide(request)`/`supply_result(call)`, con binding por item y no por revisión — evita que cada consumidor reconstruya la identidad desde el JSON persistido y permite decidir un lote leído una vez.
@@ -1503,14 +1509,14 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
 - Deny por llamada que no termina el run; para parar, `:cancel` — el modelo puede adaptarse, como con un deny de política.
 - La decisión persistida liga la llamada aunque cambie la política vigente; la edición se revalida al reanudar — un registro alterado no puede ejecutar args sin digest ni saltarse la validación.
 - Compactación de recibos en `start` con ventana anti-reuso de 64 runs — una conversación duradera no tiene fin por recibos y la deduplicación sigue cubriendo los runs recientes.
-- `list_runs/2` filtra después de una página física, sin índice secundario — no hay que mantener consistencia al restaurar; un ámbito poco frecuente puede exigir muchas páginas.
+- `list_runs/2` filtra el estado después de leer candidatos del ámbito.
+  PostgreSQL acota el rango de claves por namespace antes del límite.
 - `:executing` y `:claimed` comparten el predicado con `recover` — un solo cálculo de estado para la consulta y el listado.
 - Las raíces Composition/Flow exponen `retryable_effects: []` — sus transiciones no admiten retry ni reconcile, y se evita ofrecer una acción inviable.
 - La clave de idempotencia se entrega en `RunContext.idempotency_key`/`ModelRequestParameters.idempotency_key` (cabecera `Idempotency-Key` en el perfil Chat de ReqLLM) — la deduplicación depende del proveedor.
 - `prune_page` busca el primer `delete-N` libre a partir de la revisión leída — un recibo del host podía ocupar `delete-<rev>`.
 - `reset_snapshot` mantiene la ejecución y los recibos; un terminal con historia abierta exige reset (`:reset_required`) — no se cierra un batch inventando outcomes.
 - `create_cancelled` y `fence_admission` actúan como barrera del abort de Server — matar al writer no cancela un create que ya se envió.
-- El cursor de paginación es la clave física completa, aunque supere 4 KiB — truncarla perdería la posición.
 - La reconciliación de modelo autoriza la propuesta portable y después ejecuta el códec y el preflight — una política que deniega no ejecuta código del host.
 - `max_checkpoint_bytes` (J) mide el token completo; la cota pública es 2H+P+J+64 KiB — el comando del checkpoint contiene historia y frame.
 - El fallo de un códec (`raise`/`throw`/`exit`) se captura en `Frame` y se informa como `:model_state_not_persistable`/`:model_state_not_restorable` — el writer no cae y el registro sigue íntegro.
@@ -1520,7 +1526,8 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
 - Un run admite 1024 recibos. Entre runs solo se conserva el último recibo de los 64 anteriores más recientes: reutilizar IDs de un run más antiguo no se detecta, y el ACK perdido de una escritura de un run anterior compactado da `:conflict` (se resuelve con `get/2`).
 - Las raíces Composition y Flow admiten ediciones del checklist según la política de Plan del nodo. No admiten llamadas diferidas ni `reconcile`, `reconcile_model` o `retry_effect` (`:unsupported_operation`). Se borran en `completed`, `failed`, `cancelled` o `expired`.
 - Tras borrar un registro ya no se garantiza la deduplicación: un job que encuentra `:not_found` arranca un run nuevo.
-- `list_runs` no es un snapshot consistente. Las claves de otros namespaces cuentan para el límite de página.
+- Las páginas observan los cambios entre lecturas. Un filtro de estado o
+  snapshots clásicos en el ámbito pueden dejar una página vacía con cursor.
 - Postgres usa `statement_timeout` y un timeout de transacción de 5 s fijos (`postgres.ex:406,413`). La DDL, los backups y la disponibilidad son responsabilidad de la aplicación.
 - Las copias en memoria y la serialización son posteriores a la materialización; no hay una cota dura de RAM antes de decodificar.
 - Los callbacks del host que ya han empezado no se interrumpen. Tampoco hay CAS global entre la fila de Session y la del agente.
@@ -2083,6 +2090,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Aceptar ambas grafías deja dos claves para una cuota. Confirmar una reserva duplicada como fallo definitivo impediría conciliar un efecto previo.
 - **Impacto y migración.** Renombrar la clave en configuración y backends. Cotejar los nuevos tags al consultar el ID original. La huella de política C7 conserva su clave canónica y el ID de efecto sigue compartido.
 - **Evidencia.** `sandbox_test.exs` cubre los acuses, el ID, una huella fija de candidata y la conciliación sin replay. La suite Docker coteja la cuota de milinúcleos en cgroup v2.
+
+### 2026-11-26 — Lecturas de operador C7 y validación de descriptores v3 (ola 14)
+
+- **Problema.** `get/2` exponía el cuerpo. Las páginas C7 podían devolver una posición ajena. Un descriptor inválido llegaba a restauración y Jobs ocultaba el error de layout.
+- **Decisión.** Proyectar metadatos tipados y exigir `diagnostics: true` para el cuerpo. Usar keywords y `%{items, cursor}`. Ligar el cursor a Store, ámbito y parámetros de consulta. Acotar el rango SQL antes del límite. Validar los descriptores al configurar el runtime y conservar el motivo de lectura en Jobs.
+- **Alternativas.** Filtrar al recibir la página SQL dejaba claves ajenas en la paginación. Una comprobación de DDL por arranque exigiría el Repo activo y no comprobaría qué cuerpos leerá cada réplica.
+- **Impacto y migración.** Migrar los llamantes a `:items`, reiniciar las páginas C7 y usar diagnósticos explícitos para leer `:record`. Los formatos persistidos, el DDL y los CAS conservan su contrato.
+- **Evidencia.** Pruebas de cursores y privacidad en ETS, validación previa a IO con Repo guionado, y perfiles reales de paginación y Jobs en PostgreSQL 17.4.
 
 ### 2026-11-25 — Descriptores de lectura PostgreSQL v3 (adopción ola 13)
 

@@ -82,7 +82,7 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
                    2_000
 
     assert read_ok!(Server.health(server)).status == :paused
-    {:ok, %{status: :pending, record: record}} = Server.continuation(server)
+    {:ok, %{status: :pending, record: record}} = Server.continuation(server, diagnostics: true)
     assert map_size(record["execution"]["progress"]["runtime"]["children"]) == 1
     assert_receive {:effect, "sibling"}
     refute_receive {:effect, "child-effect"}
@@ -152,7 +152,7 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
     refute_receive {:effect, _}
     assert :ok = Session.pause(session)
     assert :ok = Session.resume(session)
-    {:ok, %{record: record}} = Server.continuation(server)
+    {:ok, %{record: record}} = Server.continuation(server, diagnostics: true)
     {:ok, _} = ExAgent.Test.Review.server_decide(server, :approve, decision(record))
     assert {:ok, %{status: :succeeded}} = Server.resume(server)
     {:ok, %{reference: reference, status: :completed}} = Session.continuation(session, "worker")
@@ -196,7 +196,7 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
     assert_receive {:model, :root, 0}
     assert_receive {:model, :child, 0}
     assert_receive {:native_mode, :native}
-    {:ok, %{record: record}} = Continuation.get(store, "agent")
+    {:ok, %{record: record}} = Continuation.get(store, "agent", diagnostics: true)
 
     {:ok, %{record: approved}} =
       ExAgent.Test.Review.decide(store, "agent", :approve, decision(record))
@@ -220,7 +220,7 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
           do: Jason.decode!(Jason.encode!(value))
 
     assert returns == [%{"count" => 1}]
-    {:ok, %{record: completed}} = Continuation.get(store, "agent")
+    {:ok, %{record: completed}} = Continuation.get(store, "agent", diagnostics: true)
     [{_, child}] = Map.to_list(completed["execution"]["progress"]["runtime"]["children"])
     assert child["frame"]["output_retries_used"] == 1
     refute_receive {:effect, "child-effect"}
@@ -238,7 +238,7 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
       assert_receive {:model, :child, 0}
       assert_receive {:effect, "sibling"}
       {:ok, _} = Server.send_message(server, "volatile queue")
-      {:ok, %{record: record}} = Server.continuation(server)
+      {:ok, %{record: record}} = Server.continuation(server, diagnostics: true)
 
       command =
         decision(record)

@@ -29,6 +29,7 @@ defmodule ExAgent.Continuation do
   alias ExAgent.{Options, Retention, Store, Tool}
   alias ExAgent.Continuation.{ApprovalRequest, Approval, DeferredCall, Deferral, Frame}
   alias ExAgent.Continuation.{ModelRecovery, Outcome, Record, Retry, ToolEvidence}
+  alias ExAgent.Store.Cursor
 
   @stored_statuses [:pending, :uncertain, :completed, :failed, :denied, :expired, :cancelled]
   @run_statuses @stored_statuses ++ [:claimed, :executing, :ready, :approved]
@@ -65,6 +66,76 @@ defmodule ExAgent.Continuation do
           | :denied
           | :expired
           | :cancelled
+
+  @typedoc "Operator metadata for one continuation run."
+  @type run_summary :: %{
+          id: String.t(),
+          status: run_status(),
+          revision: pos_integer(),
+          updated_at: non_neg_integer(),
+          pending: non_neg_integer()
+        }
+
+  @typedoc "Journal metadata for one effect."
+  @type effect_summary :: %{
+          effect_id: String.t(),
+          kind: :tool | :model,
+          run_id: String.t(),
+          call_id: String.t() | nil,
+          call_ref: String.t() | nil,
+          tool_name: String.t() | nil,
+          phase: :intent | :raw | :deferred | :final,
+          state: :running | :uncertain | :confirmed | :retired,
+          status:
+            :succeeded
+            | :tool_error
+            | :validation_error
+            | :denied
+            | :failed
+            | :not_executed
+            | :unknown
+            | :deferred
+            | nil,
+          args_source: :model | :reviewer | nil
+        }
+
+  @typedoc "The revision and intent binding used by `retry_effect/4`."
+  @type retry_binding :: %{
+          version: 1,
+          record_id: String.t(),
+          revision: pos_integer(),
+          run_id: String.t(),
+          node_id: String.t(),
+          effect_id: String.t(),
+          intent_hash: String.t()
+        }
+
+  @typedoc "The retained evidence binding used by `acknowledge_history/3`."
+  @type historical_uncertainty :: %{
+          version: 1,
+          count: pos_integer(),
+          evidence_hash: String.t(),
+          retention_acknowledged: boolean()
+        }
+
+  @typedoc "Operator details from one revision. The record body requires diagnostics."
+  @type run_details :: %{
+          required(:id) => String.t(),
+          required(:status) => run_status(),
+          required(:revision) => pos_integer(),
+          required(:updated_at) => non_neg_integer(),
+          required(:pending) => non_neg_integer(),
+          required(:kind) => :agent | :composition | :flow,
+          required(:record_id) => String.t(),
+          required(:run_id) => String.t(),
+          required(:effects) => [effect_summary()],
+          required(:retryable_effects) => [retry_binding()],
+          required(:historical_uncertainty) => historical_uncertainty() | nil,
+          optional(:record) => map()
+        }
+
+  @typedoc "The result of a prune attempt for one logical ID."
+  @type prune_result :: %{id: String.t(), outcome: :deleted | {:error, term()}}
 
   @typedoc """
   The single return of every administrative mutation.
@@ -107,31 +178,31 @@ defmodule ExAgent.Continuation do
       {[:evidence_hash, :allow_evidence_deletion | @id_options], @binding_required}
   }
   @supplied_statuses [:succeeded, :failed, :denied, :not_executed]
-  @scan_options [:limit, :after]
 
   @doc """
-  Read one page of agent runs in a trusted scoped Store. Each entry contains
-  the logical `:id`, current `:status` (as in `get/2`), `:revision`,
-  `:updated_at` (UTC milliseconds) and the `:pending` count of open approvals
-  and deferred calls.
+  Read one page of `t:run_summary/0` items in a trusted scoped Store.
+  `:updated_at` is in UTC milliseconds. `:pending` counts open approvals and
+  deferred calls.
 
   The `:executing` filter finds claimed records with an admitted intent or
   callback whose outcome is unconfirmed. That status can outlive the worker.
 
   Options are `:status` (one of `t:run_status/0`), `:limit` (1–100, default 50)
   and `:after` (the previous page's cursor, or nil). An unknown option or an
-  invalid value raises `ArgumentError`. The limit bounds physical rows
-  examined. Even an empty page can have a next cursor. Keep the complete Store
-  cursor on the server and pass it back unchanged. Its size is adapter-defined.
-  Pages reflect successive reads, not a consistent snapshot.
+  invalid value raises `ArgumentError`. The limit bounds candidate rows in the
+  namespace. Even an empty page can have a next cursor after status filtering
+  or skipping standalone snapshots. Pass the opaque cursor to the same Store,
+  namespace and status filter. The page size may change. A mismatched or
+  malformed cursor returns `{:error, :invalid_scan}`. Writes between pages
+  are visible.
 
   Authorize the operator for the namespace before listing. Use `pending/2`
   for fresh review items on the selected run.
   """
-  def list_runs(store, opts \\ [])
-
-  def list_runs(%Store.Scope{} = store, opts) do
-    opts = Options.validate!(opts, "Continuation.list_runs", @scan_options ++ [:status])
+  @spec list_runs(Store.scoped(), keyword()) ::
+          {:ok, Store.page(run_summary())} | {:error, term()}
+  def list_runs(store, opts \\ []) do
+    opts = Cursor.options!(opts, "Continuation.list_runs", status: nil)
     wanted = opts[:status]
 
     Options.check!(
@@ -141,32 +212,27 @@ defmodule ExAgent.Continuation do
       "a run status"
     )
 
-    with {:ok, page} <- Store.scan_records(store, scan_query(opts, "Continuation.list_runs")) do
-      runs =
-        for %{"key" => [_, "agent", id]} = record <- page.records,
+    with {:ok, %{items: records, cursor: cursor}} <-
+           Store.scan_records(store, opts, {:continuation_runs_v1, wanted}) do
+      items =
+        for record <- records,
             state = status(record),
             is_nil(wanted) or state == wanted do
-          %{
-            id: id,
-            status: state,
-            revision: record["revision"],
-            updated_at: record["updated_at"],
-            pending: pending_count(record)
-          }
+          run_summary(record, state)
         end
 
-      {:ok, %{runs: runs, cursor: page.cursor}}
+      {:ok, %{items: items, cursor: cursor}}
     end
   end
 
-  def list_runs(_, _), do: {:error, :invalid_scan}
-
-  defp scan_query(opts, label) do
-    limit = Keyword.get(opts, :limit, 50)
-    cursor = opts[:after]
-    Options.check!(is_integer(limit) and limit in 1..100, label, :limit, "an integer in 1..100")
-    Options.check!(is_nil(cursor) or is_binary(cursor), label, :after, "a cursor binary or nil")
-    if is_nil(cursor), do: %{limit: limit}, else: %{limit: limit, after: cursor}
+  defp run_summary(%{"key" => [_, "agent", id]} = record, status) do
+    %{
+      id: id,
+      status: status,
+      revision: record["revision"],
+      updated_at: record["updated_at"],
+      pending: pending_count(record)
+    }
   end
 
   @doc """
@@ -275,43 +341,37 @@ defmodule ExAgent.Continuation do
 
   @doc """
   Read one continuation from the trusted scoped Store, independently of its
-  former runtime process. Returns data only:
-
-    * `:status` (see `t:run_status/0`), `:kind` (`:agent`, `:composition` or
-      `:flow`), `:revision`, `:record_id`, `:run_id` and the `:pending` count;
-    * `:effects`, one typed entry per journaled effect, without arguments:
-      `%{effect_id, kind: :tool | :model, run_id, call_id, call_ref, tool_name,
-      phase: :intent | :raw | :deferred | :final,
-      state: :running | :uncertain | :confirmed | :retired, status,
-      args_source: :model | :reviewer | nil}`;
-    * `:retryable_effects`, the bindings `retry_effect/4` accepts (only while
-      an agent run is `:uncertain`; empty for Composition and Flow);
-    * `:historical_uncertainty`, the summary `acknowledge_history/3` binds;
-    * `:record`, the stored data for diagnostics. Its fields are not a
-      compatibility contract.
+  former runtime process. The `t:run_details/0` result includes run metadata,
+  effects, retry bindings and historical uncertainty. The effects summarize
+  the journal without tool arguments or results; each carries the opaque
+  `:call_ref` of its call. To inspect the stored body,
+  pass `diagnostics: true` and read `:record`. The body uses the internal
+  persistence schema. Invalid options raise `ArgumentError`.
 
   A claimed record with an admitted intent or callback whose outcome is
   unconfirmed reports `:executing`, even after the worker exits and until
   recovery. This query never authorizes execution or resolves executable
   configuration.
   """
-  def get(store, id) do
+  @spec get(Store.scoped(), String.t(), keyword()) :: {:ok, run_details()} | {:error, term()}
+  def get(store, id, opts \\ []) do
+    opts = Options.validate!(opts, "Continuation.get", [:diagnostics])
+    diagnostics!(opts, "Continuation.get")
+
     with {:ok, record} <- Store.load_record(store, :agent, id) do
       e = record["execution"]
 
-      {:ok,
-       %{
-         status: status(record),
-         kind: kind(record),
-         revision: record["revision"],
-         record_id: record["record_id"],
-         run_id: e["run_id"],
-         pending: pending_count(record),
-         effects: effects(record),
-         retryable_effects: Retry.bindings(record),
-         historical_uncertainty: Retry.summary(e),
-         record: record
-       }}
+      details =
+        Map.merge(run_summary(record, status(record)), %{
+          kind: kind(record),
+          record_id: record["record_id"],
+          run_id: e["run_id"],
+          effects: effects(record),
+          retryable_effects: Retry.bindings(record),
+          historical_uncertainty: Retry.summary(e)
+        })
+
+      {:ok, if(opts[:diagnostics] == true, do: Map.put(details, :record, record), else: details)}
     end
   end
 
@@ -1285,28 +1345,29 @@ defmodule ExAgent.Continuation do
 
   @doc """
   Delete eligible terminal records from one bounded page in the trusted namespace.
-  Returns deleted and retained/conflicted identities plus the next scan cursor.
+  Returns one `t:prune_result/0` per considered record and the next cursor.
   Active/uncertain records are never deleted. Stop admissions and writers before
   using this for namespace removal; this is not a namespace-wide atomic operation.
   `before` is an exclusive UTC-millisecond retention cutoff. Actor is host supplied.
   Each delete uses an operation ID that is free in the scanned revision. Options
   are `:limit` (1–100, default 50) and `:after` (the previous page's cursor), as
-  in `list_runs/2`; an unknown option or an invalid value raises
-  `ArgumentError`.
+  in `list_runs/2`. Resume with the same cutoff and actor. An unknown option
+  or an invalid value raises `ArgumentError`.
 
   If queue delivery starts a run when its ID is absent, keep its terminal record
   through the last possible redelivery or manual retry. To prune earlier, first
   retire the queue reference durably and drain deliveries already admitted.
   """
+  @spec prune_page(Store.scoped(), non_neg_integer(), String.t(), keyword()) ::
+          {:ok, Store.page(prune_result())} | {:error, term()}
   def prune_page(store, before, actor_id, opts \\ []) do
-    opts = Options.validate!(opts, "Continuation.prune_page", @scan_options)
+    opts = Cursor.options!(opts, "Continuation.prune_page")
 
     with true <- Record.timestamp?(before) and Record.text?(actor_id),
-         {:ok, page} <- Store.scan_records(store, scan_query(opts, "Continuation.prune_page")) do
-      results =
-        Enum.map(page.records, fn record ->
-          [_, "agent", id] = record["key"]
-
+         {:ok, %{items: records, cursor: cursor}} <-
+           Store.scan_records(store, opts, {:continuation_prune_v1, before, actor_id}) do
+      items =
+        for %{"key" => [_, "agent", id]} = record <- records do
           command = %{
             "record_id" => record["record_id"],
             "operation" => "delete",
@@ -1315,10 +1376,16 @@ defmodule ExAgent.Continuation do
             "payload" => %{"before" => before}
           }
 
-          {record["key"], Store.transition(store, :agent, id, record["revision"], command)}
-        end)
+          outcome =
+            case Store.transition(store, :agent, id, record["revision"], command) do
+              {:ok, _receipt} -> :deleted
+              {:error, _} = error -> error
+            end
 
-      {:ok, %{results: results, cursor: page.cursor}}
+          %{id: id, outcome: outcome}
+        end
+
+      {:ok, %{items: items, cursor: cursor}}
     else
       false -> {:error, :invalid_retention}
       {:error, _} = error -> error

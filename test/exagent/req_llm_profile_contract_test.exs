@@ -519,7 +519,7 @@ defmodule ExAgent.ReqLLMProfileContractTest do
     {:ok, bytes} = Continuation.Record.encode(put_in(record, path, v1), key)
     :ets.insert(table, {physical, bytes})
 
-    {:ok, %{record: record}} = Continuation.get(store, "conversation")
+    {:ok, %{record: record}} = Continuation.get(store, "conversation", diagnostics: true)
     assert get_in(record, path) == v1
     {:ok, [request]} = Continuation.pending(store, "conversation")
 
@@ -539,7 +539,9 @@ defmodule ExAgent.ReqLLMProfileContractTest do
           adapter(@chat, base_url: url, profile: :text_v1)
         ] do
       assert {:error, _} = ExAgent.resume(%{agent | model: changed}, reference, opts)
-      assert {:ok, %{record: ^approved}} = Continuation.get(store, "conversation")
+
+      assert {:ok, %{record: ^approved}} =
+               Continuation.get(store, "conversation", diagnostics: true)
     end
 
     assert {:ok, %{status: :succeeded, output: "continued", tool_calls: 1}} =

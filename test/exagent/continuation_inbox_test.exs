@@ -43,7 +43,7 @@ defmodule ExAgent.ContinuationInboxTest do
     Process.exit(runner, :kill)
     assert_receive {:DOWN, ^monitor, :process, ^runner, :killed}
     assert_receive {:DOWN, ^task_monitor, :process, ^task, _}, 2_000
-    {:ok, %{record: claimed}} = Continuation.get(store, "run")
+    {:ok, %{record: claimed}} = Continuation.get(store, "run", diagnostics: true)
     wait_until(claimed["execution"]["lease_until"])
 
     assert {:ok, %{status: :uncertain, continuation: nil} = reply} =
@@ -54,7 +54,7 @@ defmodule ExAgent.ContinuationInboxTest do
     # C5 (d): the unconfirmed intent is projected without its arguments.
     {:ok,
      %{status: :uncertain, effects: effects, retryable_effects: retryable, record: uncertain}} =
-      Continuation.get(store, "run")
+      Continuation.get(store, "run", diagnostics: true)
 
     assert [effect] = Enum.filter(effects, &(&1.kind == :tool))
 
@@ -73,7 +73,8 @@ defmodule ExAgent.ContinuationInboxTest do
 
     assert Map.keys(reply) |> Enum.sort() == @reply
     # Approvals remain decided, but the last receipt is a reconcile.
-    assert {:ok, %{status: :ready, record: ready}} = Continuation.get(store, "run")
+    assert {:ok, %{status: :ready, record: ready}} =
+             Continuation.get(store, "run", diagnostics: true)
 
     assert {:ok, %{status: :cancelled, continuation: nil} = reply} =
              Continuation.decide(store, "run", :cancel, admin(ready, "cancel"))
@@ -97,7 +98,7 @@ defmodule ExAgent.ContinuationInboxTest do
       assert {:ok, %{output: "turn"}} = Server.chat(server, "next", message_history: [])
     end
 
-    {:ok, %{record: record}} = Server.continuation(server)
+    {:ok, %{record: record}} = Server.continuation(server, diagnostics: true)
     runs = record["receipts"] |> Map.values() |> Enum.map(& &1["run_id"]) |> Enum.uniq()
     assert length(runs) <= 65
     assert map_size(record["receipts"]) < 64 + 16
@@ -174,7 +175,7 @@ defmodule ExAgent.ContinuationInboxTest do
       ExAgent.resume(agent, ref, continuation: config)
 
     assert_received :refunded
-    {:ok, %{record: record}} = Continuation.get(config.store, "order-42")
+    {:ok, %{record: record}} = Continuation.get(config.store, "order-42", diagnostics: true)
     [approval] = Map.values(record["execution"]["progress"]["approvals"])
     assert approval["decision"]["actor_id"] == "alice"
   end

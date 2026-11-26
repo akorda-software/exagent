@@ -135,7 +135,7 @@ defmodule ExAgent.ContinuationTreeBoundariesTest do
     {:ok, %{status: :paused}} =
       ExAgent.run(agent(ctx.control, true), "input", continuation: config(ctx.store))
 
-    {:ok, %{record: record}} = Continuation.get(ctx.store, "agent")
+    {:ok, %{record: record}} = Continuation.get(ctx.store, "agent", diagnostics: true)
     record = put_in(record, ["snapshot", "metadata", "padding"], "")
     reserve = Record.cleanup_reserve_bytes(record)
     padding = Record.max_bytes() - byte_size(Jason.encode!(record)) - reserve
@@ -184,7 +184,7 @@ defmodule ExAgent.ContinuationTreeBoundariesTest do
     {:ok, %{status: :paused}} =
       ExAgent.run(agent(ctx.control, true), "input", continuation: config(ctx.store))
 
-    {:ok, %{record: record}} = Continuation.get(ctx.store, "agent")
+    {:ok, %{record: record}} = Continuation.get(ctx.store, "agent", diagnostics: true)
     count = 1024 - Record.receipt_reserve(record["execution"])
     template = record["receipts"] |> Map.values() |> hd()
     receipts = Map.new(1..count, fn n -> {"receipt-#{n}", %{template | "revision" => n}} end)
@@ -455,7 +455,7 @@ defmodule ExAgent.ContinuationTreeBoundariesTest do
   end
 
   defp recover(store) do
-    {:ok, %{record: record}} = Continuation.get(store, "agent")
+    {:ok, %{record: record}} = Continuation.get(store, "agent", diagnostics: true)
 
     Process.sleep(
       max(record["execution"]["lease_until"] - System.system_time(:millisecond) + 1, 0)

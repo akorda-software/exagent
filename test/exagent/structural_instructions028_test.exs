@@ -112,7 +112,7 @@ defmodule ExAgent.StructuralInstructions028Test do
       end
 
       assert {:ok, %{status: :completed, record: record}} =
-               Continuation.get(context.store, "record")
+               Continuation.get(context.store, "record", diagnostics: true)
 
       assert :ok = Record.validate(record, {context.store.namespace, :agent, "record"})
       assert {:ok, again} = module.resume(definition, result.continuation, options)

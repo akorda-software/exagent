@@ -549,7 +549,7 @@ defmodule ExAgent.DelegationRuntimeMatrixTest do
     assert hd(final.parts).payload_omitted["limit"] == 4_096
     assert phase["control"]["error"]["code"] == "retention_limit_exceeded"
     assert :ok = Record.validate(record, {c.store.namespace, :agent, "run"})
-    assert {:ok, %{record: ^record}} = Continuation.get(c.store, "run")
+    assert {:ok, %{record: ^record}} = Continuation.get(c.store, "run", diagnostics: true)
   end
 
   for typed <- [false, true] do
@@ -636,7 +636,7 @@ defmodule ExAgent.DelegationRuntimeMatrixTest do
       assert child["status"] == "failed" and child["error"]["code"] == "retention_limit_exceeded"
       assert child["error"]["omitted"]["limit"] == 65_536
       assert :ok = Record.validate(record, {c.store.namespace, :agent, "run"})
-      assert {:ok, %{record: ^record}} = Continuation.get(c.store, "run")
+      assert {:ok, %{record: ^record}} = Continuation.get(c.store, "run", diagnostics: true)
       child_id = child["frame"]["run_id"]
 
       corrupted =

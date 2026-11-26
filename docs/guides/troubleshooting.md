@@ -40,7 +40,8 @@ owners, the Conversations registry, the ETS table owner and registered SQL
 Repos. For PostgreSQL, add `"--check-store"` to verify read access to the
 snapshot and header columns through the running Repo. A Store with
 `segments: true` also checks the fragment columns and the cascading
-reference. These checks read only the schema. Apply the DDL for
+reference. These checks read only the schema required by the supplied
+descriptor. Apply the DDL for
 [snapshot headers](migration.md#postgresql-snapshot-headers) and, for that
 configuration, [segments](migration.md#optional-postgresql-segments).
 When enabling segments across replicas, run the round-trip check in the

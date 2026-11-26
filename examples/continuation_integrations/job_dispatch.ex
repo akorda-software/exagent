@@ -2,7 +2,7 @@ defmodule ExAgent.Examples.ContinuationJob do
   alias ExAgent.Continuation
 
   def dispatch(agent, prompt, config, options \\ []) do
-    case Continuation.get(config.store, config.id) do
+    case Continuation.get(config.store, config.id, diagnostics: true) do
       {:error, :not_found} ->
         ExAgent.run(agent, prompt, Keyword.put(options, :continuation, config))
 

@@ -64,7 +64,9 @@ defmodule ExAgent.ContinuationApprovalTest do
     assert pending["execution"]["state"] == "pending"
     assert pending["execution"]["owner_id"] == nil
     assert pending["execution"]["fence"] > r["execution"]["fence"]
-    assert {:ok, %{status: :pending, record: ^pending}} = Continuation.get(store, "conversation")
+
+    assert {:ok, %{status: :pending, record: ^pending}} =
+             Continuation.get(store, "conversation", diagnostics: true)
 
     assert {:error, :invalid_transition} =
              Store.transition(store, :agent, "conversation", 3, claim(now() + 60_000, "new"))
@@ -77,6 +79,23 @@ defmodule ExAgent.ContinuationApprovalTest do
     r = claimed()
     {:ok, %{record: r}} = Transition.apply(r, key(), 2, begin_effect(r), 1_002)
     assert {:error, :execution_uncertain} = Transition.apply(r, key(), 3, pause(r), 1_003)
+  end
+
+  test "operator details expose the stored body only for diagnostics", %{store: store} do
+    record = store_pending(store)
+    id = "conversation"
+
+    assert {:ok, %{id: ^id, status: :pending, pending: 1, effects: _} = summary} =
+             Continuation.get(store, id)
+
+    refute Map.has_key?(summary, :record)
+    assert {:ok, ^summary} = Continuation.get(store, id, diagnostics: false)
+    assert {:ok, %{record: ^record} = diagnostic} = Continuation.get(store, id, diagnostics: true)
+    assert Map.delete(diagnostic, :record) == summary
+
+    for opts <- [%{}, [diagnostics: :wrong], [diagnostics: true, diagnostics: false]] do
+      assert_raise ArgumentError, fn -> Continuation.get(store, id, opts) end
+    end
   end
 
   test "an operator discovers pending work across bounded pages without disclosing other runs or tool data",
@@ -106,9 +125,9 @@ defmodule ExAgent.ContinuationApprovalTest do
       |> Enum.take(5)
 
     assert List.last(pages).cursor == nil
-    assert Enum.any?(pages, &(&1.runs == []))
+    assert Enum.any?(pages, &(&1.items == []))
 
-    assert Enum.flat_map(pages, & &1.runs) == [
+    assert Enum.flat_map(pages, & &1.items) == [
              %{
                id: "conversation",
                status: :pending,
@@ -118,14 +137,14 @@ defmodule ExAgent.ContinuationApprovalTest do
              }
            ]
 
-    assert {:ok, %{runs: runs}} = Continuation.list_runs(store)
+    assert {:ok, %{items: runs}} = Continuation.list_runs(store)
     assert Enum.sort(Enum.map(runs, & &1.id)) == ["conversation", "unstarted"]
     assert {:ok, [request]} = Continuation.pending(store, "conversation")
     assert {:ok, _} = Continuation.decide(store, request, :deny, host())
-    assert {:ok, %{runs: []}} = Continuation.list_runs(store, status: :pending)
+    assert {:ok, %{items: []}} = Continuation.list_runs(store, status: :pending)
 
     # A denial resolves the call; the run itself continues.
-    assert {:ok, %{runs: [%{id: "conversation", status: :approved, pending: 0}]}} =
+    assert {:ok, %{items: [%{id: "conversation", status: :approved, pending: 0}]}} =
              Continuation.list_runs(store, status: :approved)
 
     invalid = [[status: "pending"], [limit: 101], [after: 1], [order: :desc], %{limit: 1}]
@@ -399,7 +418,7 @@ defmodule ExAgent.ContinuationApprovalTest do
              Continuation.decide(store, second, {:deny, message: "Use the test account."}, host())
 
     assert {:ok, []} = Continuation.pending(store, id)
-    {:ok, %{record: ready}} = Continuation.get(store, id)
+    {:ok, %{record: ready}} = Continuation.get(store, id, diagnostics: true)
     decision = ready["execution"]["progress"]["approvals"][second.approval_id]["decision"]
     assert decision["message"] == "Use the test account."
   end

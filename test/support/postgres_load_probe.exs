@@ -643,21 +643,21 @@ defmodule ExAgent.PostgresLoadProbe do
     end
 
     TestRepo.query!("ANALYZE pg_load_headers")
-    explain_page("headers_unscoped", store, %{limit: 50}, 50)
-    explain_page("headers_scoped", scoped, %{limit: 50}, 50)
+    explain_page("headers_unscoped", store, [limit: 50], 50)
+    explain_page("headers_scoped", scoped, [limit: 50], 50)
 
     deep = div(cfg.headers * 3, 8 * 100)
 
     cursor =
       Enum.reduce(1..max(1, deep), nil, fn _, cursor ->
         {:ok, %{items: [_ | _], cursor: next}} =
-          Store.list_agent_headers(scoped, %{after: cursor, limit: 100})
+          Store.list_agent_headers(scoped, after: cursor, limit: 100)
 
         true = is_binary(next)
         next
       end)
 
-    explain_page("headers_scoped_deep", scoped, %{after: cursor, limit: 50}, 50)
+    explain_page("headers_scoped_deep", scoped, [after: cursor, limit: 50], 50)
   end
 
   defp explain_page(name, store, opts, count) do

@@ -227,7 +227,7 @@ for a custom table).
 
 ```elixir
 store = ExAgent.Store.scoped({ExAgent.Store.Postgres, repo_config}, workspace)
-ExAgent.Store.list_agent_headers(store, %{limit: 10})
+ExAgent.Store.list_agent_headers(store, limit: 10)
 ```
 
 - **Schema v1** returns `{:error, %Postgrex.Error{postgres: %{code: :undefined_column}}}`
@@ -235,11 +235,12 @@ ExAgent.Store.list_agent_headers(store, %{limit: 10})
   restores can already work at this point.
 - **Schema v2** returns `{:ok, %{items: items, cursor: cursor}}` on success.
   Each item has `:agent_id`, `:revision` and `:updated_at`. For the next page
-  pass `%{limit: 10, after: cursor}` to the same scoped Store. A nil cursor
+  pass `limit: 10, after: cursor` to the same scoped Store. A nil cursor
   ends the scan.
 
-Pass options as a map. A keyword list such as `[limit: 10]` returns
-`{:error, {:invalid_scan, :expected_map}}` before querying the Repo.
+Use keyword options. An option map from an earlier 3.0 candidate raises
+`ArgumentError` before querying the Repo. An invalid cursor returns
+`{:error, :invalid_scan}`.
 After migrating, run `Mix.Tasks.Exagent.Doctor.run(["--json", "--check-store"])`
 in the running Mix application with the same table configured. It checks
 column read access, including the version 2 projection. Use the host
@@ -270,7 +271,9 @@ the same Store descriptor and run
 
 Doctor checks `segment_parent text`, `segment_refs bigint[]`,
 `segment_digest bytea` and the validated cascading foreign key to the
-parent. The version 3 migration rejects preexisting segment columns with
+parent for the supplied segmented descriptor. Server, Session and durable
+Jobs reject invalid descriptor options before starting with them.
+The version 3 migration rejects preexisting segment columns with
 other types. Correct an incompatible layout in a host migration before
 enabling fragmented writes.
 
@@ -283,7 +286,8 @@ a test continuation and `Store.load_record/3`. Doctor checks the schema.
 The round trip checks that readers and writers use the same layout.
 
 An inline descriptor that encounters a segmented body returns
-`{:error, {:store_option_required, :segments, true}}`. Switch the descriptor
+`{:error, {:store_option_required, :segments, true}}`, including through
+`Jobs.Durable.status/2` and `wait/3`. Switch the descriptor
 to `segments: true` before retrying the read or mutation. The segmented
 Store reads earlier inline rows and can convert each row on its next
 successful write. Include the complete table in backup and restore.
@@ -867,12 +871,15 @@ Update administrative code:
 | A denial ended the run as `denied` | On resume the tool return has status `:denied` and the model sees the reviewer's message, including for pending 2.x records. Pass `:cancel` to `decide/4` with the approval request if the run should stop. |
 | `{:ok, %{record: record, receipt: receipt, replayed: r}}`, then `record["execution"]["state"]` | `{:ok, %{status: s, continuation: ref, pending: n, revision: rev, replayed: r}}`; pass `diagnostics: true` for `:record` and `:receipt`. |
 | `get/2` was `:approved` after `recover` or `reconcile` | `:ready`; `:approved` means the last write was a decision or a supplied result. |
+| `:record` in `Continuation.get/2` or `Server.continuation/1` | Read operator metadata by default. Use `Continuation.get(store, id, diagnostics: true)` or `Server.continuation(server, diagnostics: true)` for the body. |
 | `Server.decide(server, decision, opts)` by ID | `Server.pending(server)`, then `Server.decide(server, request, decision, opts)`, or `Server.decide(server, :run, :cancel \| :expire, opts)`. |
 | Reading `record["execution"]["effects"]` | `get/2` `:effects` (`effect_id`, `kind`, `run_id`, `call_id`, `tool_name`, `phase`, `state`, `status`, `args_source`). |
 | An unknown, duplicate or missing option returned an error tuple | `ArgumentError` before any read or authorization. |
 | A lost reply from an earlier run replayed its receipt | `:conflict` once the next `start` compacted that run's receipts; read `get/2`. |
 | `list_runs/2` entries with `:pending_approvals` | `:pending` (open approvals plus deferred calls). |
 | `list_runs(store, %{status: s, limit: n, after: c})` and `prune_page(store, before, actor, %{limit: n, after: c})`; a bad query returned `{:error, :invalid_scan}` | Keyword options: `list_runs(store, status: s, limit: n, after: c)`, `prune_page(store, before, actor, limit: n, after: c)`; an unknown key or invalid value raises `ArgumentError`. |
+| `:runs` from `list_runs/2` and `:results` from `prune_page/4` | Both return `%{items: items, cursor: cursor}`. Pruning items contain `:id` and `:outcome` (`:deleted` or `{:error, reason}`). |
+| `Store.scan_records/2` with a physical map and cursor | Use `Continuation.list_runs/2` for operator pages. Start from the first page after upgrading. Keep subsequent cursors with the Store, namespace and filter or retention query that issued them. |
 | After a cancel or expire left an external effect uncertain, reconciling it made the run `:ready` again, also past its deadline | The run ends `:cancelled` or `:expired` (`:expired` past its deadline) with no continuation, and `retry_effect/4` returns `:invalid_transition` after a cancel or expire. |
 | In durable compositions, deny, cancel and expire returned `:unsupported_structural_operation` or `:invalid_frame10_transition` | Supported per call and per run; `reconcile`, `reconcile_model` and `retry_effect` return `:unsupported_operation`. |
 | A durable Server conversation ended in `:receipt_limit` after 1024 lifetime receipts | Receipts are bounded per run; the next turn of a 2.3 record at the limit starts. |

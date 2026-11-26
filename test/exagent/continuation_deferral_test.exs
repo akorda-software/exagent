@@ -147,7 +147,7 @@ defmodule ExAgent.ContinuationDeferralTest do
           {:input, "input", :cancelled}
         ] do
       {:ok, %{status: :paused}} = ExAgent.run(agent(owner, kind), "ask", options(store, id))
-      {:ok, %{record: record}} = Continuation.get(store, id)
+      {:ok, %{record: record}} = Continuation.get(store, id, diagnostics: true)
 
       assert {:ok, %{status: ^expected, continuation: nil}} =
                Continuation.decide(store, id, :cancel,
@@ -194,7 +194,7 @@ defmodule ExAgent.ContinuationDeferralTest do
     assert {:error, _} = ExAgent.run(pay, "pay", put_in(opts, [:continuation, :id], "lost"))
     Process.sleep(max(expires - System.system_time(:millisecond) + 1, 0))
     {:ok, [call]} = Continuation.pending(store, "run")
-    {:ok, %{record: record}} = Continuation.get(store, "run")
+    {:ok, %{record: record}} = Continuation.get(store, "run", diagnostics: true)
 
     assert {:error, :expired} = supply(store, call, {:succeeded, "rendered"}, agent)
     assert {:ok, %{revision: revision}} = Continuation.get(store, "run")
@@ -210,7 +210,9 @@ defmodule ExAgent.ContinuationDeferralTest do
 
     # Nothing left open: resolving the last uncertainty past the deadline
     # expires the run instead of offering a continuation that cannot run.
-    {:ok, %{status: :uncertain, effects: effects, record: lost}} = Continuation.get(store, "lost")
+    {:ok, %{status: :uncertain, effects: effects, record: lost}} =
+      Continuation.get(store, "lost", diagnostics: true)
+
     effect = Enum.find(effects, &(&1.tool_name == "pay"))
     outcome = %{"status" => "succeeded", "data" => "paid"}
 
@@ -229,7 +231,7 @@ defmodule ExAgent.ContinuationDeferralTest do
     assert_received {:effect, "pay"}
 
     {:ok, %{status: :uncertain, effects: effects, record: record}} =
-      Continuation.get(store, "run")
+      Continuation.get(store, "run", diagnostics: true)
 
     pay = Enum.find(effects, &(&1.tool_name == "pay"))
 
@@ -412,7 +414,9 @@ defmodule ExAgent.ContinuationDeferralTest do
       refute_received {:effect, "render"}
     end
 
-    assert {:ok, %{effects: effects, record: record}} = Continuation.get(store, "run")
+    assert {:ok, %{effects: effects, record: record}} =
+             Continuation.get(store, "run", diagnostics: true)
+
     assert Enum.count(effects, &(&1.kind == :model)) == 2
 
     assert [%{status: :not_executed, effect_id: id}] =

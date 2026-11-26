@@ -348,7 +348,7 @@ defmodule ExAgent.PublishedContinuationRestoreTest do
 
   test "a paused Frame 11 flow is cancelled and pruned; effect recovery does not exist", c do
     {:ok, %{status: :pending, effects: effects, record: record}} =
-      Continuation.get(c.store, "flow")
+      Continuation.get(c.store, "flow", diagnostics: true)
 
     id_options = [
       record_id: record["record_id"],
@@ -371,9 +371,9 @@ defmodule ExAgent.PublishedContinuationRestoreTest do
     assert {:ok, %{status: :cancelled, continuation: nil, pending: 0}} =
              Continuation.decide(c.store, "flow", :cancel, id_options ++ [operation_id: "cancel"])
 
-    {:ok, %{record: cancelled}} = Continuation.get(c.store, "flow")
+    {:ok, %{record: cancelled}} = Continuation.get(c.store, "flow", diagnostics: true)
     {:ok, page} = Continuation.prune_page(c.store, cancelled["updated_at"] + 1, "host")
-    assert {_, {:ok, _}} = Enum.find(page.results, &match?({[_, "agent", "flow"], _}, &1))
+    assert %{id: "flow", outcome: :deleted} in page.items
     assert {:error, :not_found} = Continuation.get(c.store, "flow")
   end
 
@@ -382,7 +382,7 @@ defmodule ExAgent.PublishedContinuationRestoreTest do
     assert map_size(stuck["receipts"]) == 1020
     server = start_supervised!({Server, Fixture.receipts_options({Store.ETS, __MODULE__})})
     assert {:ok, %{output: "turn"}} = Server.chat(server, "next", message_history: [])
-    {:ok, %{record: record}} = Server.continuation(server)
+    {:ok, %{record: record}} = Server.continuation(server, diagnostics: true)
     previous = Enum.max_by(stuck["receipts"], fn {_, r} -> r["revision"] end)
 
     assert [^previous] =
@@ -401,7 +401,10 @@ defmodule ExAgent.PublishedContinuationRestoreTest do
     assert record["execution"]["progress"]["runtime"]["abort_frame_version"] == 2
     opts = Fixture.server_options(self(), {Store.ETS, __MODULE__}, "abort")
     server = start_supervised!({Server, opts})
-    assert {:ok, %{status: :cancelled, record: ^record}} = Server.continuation(server)
+
+    assert {:ok, %{status: :cancelled, record: ^record}} =
+             Server.continuation(server, diagnostics: true)
+
     assert {:ok, %{output: "done"}} = Server.chat(server, "after abort")
   end
 

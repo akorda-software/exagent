@@ -142,7 +142,7 @@ defmodule ExAgent.CapabilityV2Test do
     }
 
   defp approve(store, reference) do
-    {:ok, %{record: record}} = Continuation.get(store, reference.id)
+    {:ok, %{record: record}} = Continuation.get(store, reference.id, diagnostics: true)
     [{id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
 
     {:ok, %{record: approved}} =
@@ -488,7 +488,7 @@ defmodule ExAgent.CapabilityV2Test do
       end
 
       assert_received {:invoked, "echo", %{}}
-      {:ok, %{record: record}} = Continuation.get(store, "dynamic")
+      {:ok, %{record: record}} = Continuation.get(store, "dynamic", diagnostics: true)
       assert Jason.encode!(record["execution"]["effects"]) =~ "Run #{run_id}."
       refute record["snapshot"]["message_history"] =~ "Run #{run_id}."
       refute inspect(result.messages) =~ "Run #{run_id}."

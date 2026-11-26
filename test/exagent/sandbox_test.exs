@@ -429,7 +429,7 @@ defmodule ExAgent.SandboxTest do
     assert {:ok, %{id: ^id, status: :succeeded}} = Jobs.wait(jobs, id, 2_000)
 
     assert {:ok, %{status: :uncertain, retryable_effects: [], effects: effects, record: record}} =
-             Continuation.get(store, config.id)
+             Continuation.get(store, config.id, diagnostics: true)
 
     assert [%{effect_id: ^id, state: :uncertain}] = Enum.filter(effects, &(&1.kind == :tool))
 

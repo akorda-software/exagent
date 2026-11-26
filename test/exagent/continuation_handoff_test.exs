@@ -299,7 +299,10 @@ defmodule ExAgent.ContinuationHandoffTest do
     assert_received :source_request
     assert_received {:target_request, _}
     _ = recover(store, c.id, claimed)
-    assert {:ok, %{status: :uncertain, record: uncertain}} = Continuation.get(store, c.id)
+
+    assert {:ok, %{status: :uncertain, record: uncertain}} =
+             Continuation.get(store, c.id, diagnostics: true)
+
     e = uncertain["execution"]
     id = ToolEvidence.effect_id(e["run_id"], frame(uncertain)["model_request_id"], "apply")
 

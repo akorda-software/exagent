@@ -704,6 +704,20 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Persistence and host operation
 
+- `Continuation.get/2` and `Server.continuation/1` return typed operator
+  metadata. Pass `diagnostics: true` to include `:record`. Both C7 page APIs
+  return `%{items: items, cursor: cursor}`. Pruning reports a logical ID and
+  outcome for each attempt. Opaque cursors bind the Store, namespace and
+  query. Start a fresh page after upgrading. PostgreSQL filters keys by
+  namespace before applying the page limit.
+  [Migration](guides/migration.md#approvals-and-continuation-administration)
+
+- PostgreSQL Store descriptors are checked before Server or Session startup
+  and when configuring durable Jobs. Job status and wait preserve
+  `{:store_option_required, :segments, true}`. The Job tools report the
+  required option. Doctor checks the schema of the supplied descriptor.
+  [Migration](guides/migration.md#optional-postgresql-segments)
+
 - Inline PostgreSQL descriptors return
   `{:error, {:store_option_required, :segments, true}}` for a segmented
   body. Enable segments on all replicas and verify a segmented round trip.
@@ -751,10 +765,9 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 - Browse scoped conversation metadata with `Store.list_agent_headers/2`.
   Supervised ETS and PostgreSQL return bounded pages of IDs, revisions and
-  update times without loading histories. Pass `%{limit: 10}` and match
-  `{:ok, %{items: items, cursor: cursor}}`. A keyword list or other non-map
-  query returns `{:error, {:invalid_scan, :expected_map}}` in place of
-  `{:error, :invalid_scan}`. On PostgreSQL schema v1 a valid query fails with
+  update times without loading histories. Pass `limit: 10` and match
+  `{:ok, %{items: items, cursor: cursor}}`. Invalid options raise
+  `ArgumentError`. On PostgreSQL schema v1 a valid query fails with
   `:undefined_column` for `snapshot_revision`. Apply schema migration 2 before
   enabling reads. It indexes existing rows and preserves the full integrity
   inventory. Existing custom stores may implement the optional callback.

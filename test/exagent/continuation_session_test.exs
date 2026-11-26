@@ -89,7 +89,7 @@ defmodule ExAgent.ContinuationSessionTest do
   end
 
   defp approve(server) do
-    {:ok, %{record: record}} = Server.continuation(server)
+    {:ok, %{record: record}} = Server.continuation(server, diagnostics: true)
     [{id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
 
     assert {:ok, _} =
@@ -136,7 +136,7 @@ defmodule ExAgent.ContinuationSessionTest do
                flunk("still-current consumed run replayed")
              end)
 
-    assert {:ok, %{results: [{_, {:ok, _}}]}} =
+    assert {:ok, %{items: [%{id: "agent", outcome: :deleted}]}} =
              ExAgent.Continuation.prune_page(
                ctx.store,
                System.system_time(:millisecond) + 1_000,
@@ -592,7 +592,7 @@ defmodule ExAgent.ContinuationSessionTest do
 
       if mode == :durable do
         assert {:ok, %{status: :uncertain, record: record}} =
-                 ExAgent.Continuation.get(ctx.store, id)
+                 ExAgent.Continuation.get(ctx.store, id, diagnostics: true)
 
         statuses =
           for {_, %{"intent" => %{"kind" => "tool"}, "outcome" => outcome}} <-

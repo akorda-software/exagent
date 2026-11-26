@@ -98,26 +98,26 @@ defmodule ExAgent.Store.HeadersTest do
 
       for target <- [own, store] do
         assert {:ok, %{items: [first, second], cursor: cursor}} =
-                 Store.list_agent_headers(target, %{limit: 2})
+                 Store.list_agent_headers(target, limit: 2)
 
         assert is_binary(cursor)
 
         assert {:error, :invalid_scan} =
-                 Store.list_agent_headers(Store.scoped({HeaderAdapter, {:ok, []}}, "%_Ŀ"), %{
+                 Store.list_agent_headers(Store.scoped({HeaderAdapter, {:ok, []}}, "%_Ŀ"),
                    after: cursor
-                 })
+                 )
 
         assert Map.keys(first) |> Enum.sort() == [:agent_id, :revision, :updated_at]
         assert %DateTime{} = first.updated_at
         assert first.revision == 7
-        assert {:error, :invalid_scan} = Store.list_agent_headers(other, %{after: cursor})
-        assert {:error, :invalid_scan} = Store.list_agent_headers(target, %{after: cursor <> "!"})
+        assert {:error, :invalid_scan} = Store.list_agent_headers(other, after: cursor)
+        assert {:error, :invalid_scan} = Store.list_agent_headers(target, after: cursor <> "!")
 
         # Deleting the exact cursor row still permits the next keyset seek.
         assert :ok = Store.delete_agent_snapshot(target, second.agent_id)
 
         assert {:ok, %{items: [third, fourth], cursor: nil}} =
-                 Store.list_agent_headers(target, %{after: cursor, limit: 2})
+                 Store.list_agent_headers(target, after: cursor, limit: 2)
 
         assert Enum.sort([first.agent_id, second.agent_id, third.agent_id, fourth.agent_id]) ==
                  Enum.sort(["", "same", "é", "page"])
@@ -153,7 +153,7 @@ defmodule ExAgent.Store.HeadersTest do
 
       reader = Store.scoped(probe_store(store), "load")
 
-      page = measure(fn -> Store.list_agent_headers(reader, %{limit: 2}) end)
+      page = measure(fn -> Store.list_agent_headers(reader, limit: 2) end)
       full = measure(fn -> Store.list_agent_snapshots(reader) end)
       assert page.result_bytes < 2_048
       assert full.result_bytes > 8 * 256 * 1024
@@ -193,9 +193,9 @@ defmodule ExAgent.Store.HeadersTest do
     TestRepo.query!("ANALYZE #{table}")
     reader = {Store.Postgres, {ExplainingRepo, table: table}}
     scoped = Store.scoped(reader, "populated")
-    assert {:ok, %{items: [_]}} = Store.list_agent_headers(scoped, %{limit: 1})
+    assert {:ok, %{items: [_]}} = Store.list_agent_headers(scoped, limit: 1)
     assert_received {:header_plan, scoped_plan}
-    assert {:ok, %{items: [], cursor: nil}} = Store.list_agent_headers(reader, %{limit: 1})
+    assert {:ok, %{items: [], cursor: nil}} = Store.list_agent_headers(reader, limit: 1)
     assert_received {:header_plan, empty_plan}
 
     left = "exagent.scope.v1"
@@ -206,12 +206,12 @@ defmodule ExAgent.Store.HeadersTest do
     end
 
     assert {:ok, %{items: [%{agent_id: ^left}], cursor: cursor}} =
-             Store.list_agent_headers(reader, %{limit: 1})
+             Store.list_agent_headers(reader, limit: 1)
 
     assert_received {:header_plan, first_plan}
 
     assert {:ok, %{items: [%{agent_id: ^right}], cursor: nil}} =
-             Store.list_agent_headers(reader, %{limit: 1, after: cursor})
+             Store.list_agent_headers(reader, limit: 1, after: cursor)
 
     assert_received {:header_plan, second_plan}
 
@@ -271,20 +271,24 @@ defmodule ExAgent.Store.HeadersTest do
     assert length(normal) == 50
 
     assert {:ok, %{items: largest, cursor: cursor}} =
-             Store.list_agent_headers(store, %{limit: 100})
+             Store.list_agent_headers(store, limit: 100)
 
     assert length(largest) == 100
-    assert {:ok, %{items: [_], cursor: nil}} = Store.list_agent_headers(store, %{after: cursor})
+    assert {:ok, %{items: [_], cursor: nil}} = Store.list_agent_headers(store, after: cursor)
   end
 
   test "invalid scans and unavailable or unsupported reads never return an empty success" do
-    for query <- [[], [limit: 10], nil] do
-      assert {:error, {:invalid_scan, :expected_map}} =
-               Store.list_agent_headers({__MODULE__, nil}, query)
-    end
-
-    for query <- [%{limit: 0}, %{limit: 101}, %{limit: 1.0}, %{after: false}, %{other: true}] do
-      assert {:error, :invalid_scan} = Store.list_agent_headers({__MODULE__, nil}, query)
+    for opts <- [
+          %{limit: 10},
+          nil,
+          [limit: 0],
+          [limit: 101],
+          [limit: 1.0],
+          [after: false],
+          [other: true],
+          [limit: 1, limit: 2]
+        ] do
+      assert_raise ArgumentError, fn -> Store.list_agent_headers({__MODULE__, nil}, opts) end
     end
 
     assert {:error, :unsupported_store_capability} = Store.list_agent_headers({__MODULE__, nil})
@@ -395,19 +399,19 @@ defmodule ExAgent.Store.HeadersTest do
     reader = probe_store(writer)
 
     assert {:ok, %{items: [%{agent_id: ^before}], cursor: cursor}} =
-             Store.list_agent_headers(reader, %{limit: 1})
+             Store.list_agent_headers(reader, limit: 1)
 
     Process.put(:explain_header, true)
 
     assert {:ok, %{items: [%{agent_id: ^after_gap}, %{agent_id: "z"}], cursor: next}} =
-             Store.list_agent_headers(reader, %{after: cursor, limit: 2})
+             Store.list_agent_headers(reader, after: cursor, limit: 2)
 
     Process.delete(:explain_header)
     plan = Process.delete(:header_plan)
     assert plan["Shared Hit Blocks"] + plan["Shared Read Blocks"] <= 32
 
     assert {:ok, %{items: [%{agent_id: "zz"}], cursor: nil}} =
-             Store.list_agent_headers(reader, %{after: next})
+             Store.list_agent_headers(reader, after: next)
   end
 
   @tag :postgres

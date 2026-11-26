@@ -1023,7 +1023,10 @@ defmodule ExAgent.ReqLLMStreamTest do
     refute_receive {:script_request, ^peer, _, _}, 0
     refute_receive {:effect, _, _}, 0
     assert Message.from_json(Message.to_json(paused.messages)) == {:ok, paused.messages}
-    assert {:ok, %{record: record}} = ExAgent.Continuation.get(store, "conversation")
+
+    assert {:ok, %{record: record}} =
+             ExAgent.Continuation.get(store, "conversation", diagnostics: true)
+
     [{id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
 
     assert {:ok, %{record: approved}} =

@@ -410,7 +410,7 @@ defmodule OTLPTransportProbe.IsolatedProbe do
     assert attributes(first_run)["exagent.status"] == "paused"
     assert attributes(first_run)["exagent.attempt_id"] == paused.attempt_id
     refute attributes(first_run)["error.type"]
-    {:ok, %{record: record}} = ExAgent.Continuation.get(store, "conversation")
+    {:ok, %{record: record}} = ExAgent.Continuation.get(store, "conversation", diagnostics: true)
     [_] = Map.to_list(record["execution"]["progress"]["approvals"])
 
     {:ok, [request]} = ExAgent.Continuation.pending(store, "conversation")

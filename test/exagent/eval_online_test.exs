@@ -632,7 +632,7 @@ defmodule ExAgent.EvalOnlineTest do
     assert_receive {:discard, %{reason: :unconfirmed_terminal, projection_version: 1}}
     refute_receive :target_effect, 20
 
-    {:ok, %{record: record}} = Server.continuation(server)
+    {:ok, %{record: record}} = Server.continuation(server, diagnostics: true)
     [{id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
 
     assert {:ok, _} =

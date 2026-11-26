@@ -395,7 +395,7 @@ defmodule ExAgent.OutputFunctionTest do
     }
 
   defp approve(store, id, reference) do
-    {:ok, %{record: record}} = Continuation.get(store, id)
+    {:ok, %{record: record}} = Continuation.get(store, id, diagnostics: true)
     [{approval_id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
 
     {:ok, %{record: approved}} =

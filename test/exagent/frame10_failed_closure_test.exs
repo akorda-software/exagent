@@ -88,7 +88,9 @@ defmodule ExAgent.Frame10FailedClosureTest do
     assert r["execution"]["effects"] == before["execution"]["effects"]
     assert r["execution"]["progress"]["active_budget"]["remaining_ms"] == 59_983
     assert is_nil(r["execution"]["owner_id"])
-    assert {:ok, %{status: :failed, record: ^r}} = Continuation.get(store, "conversation")
+
+    assert {:ok, %{status: :failed, record: ^r}} =
+             Continuation.get(store, "conversation", diagnostics: true)
 
     assert {:ok, %{replayed: true}} =
              Store.transition(store, :agent, "conversation", before["revision"], command)
@@ -128,7 +130,7 @@ defmodule ExAgent.Frame10FailedClosureTest do
     stale = F.worker(r, "finish", %{"elapsed_ms" => 3})
     r = F.op(store, r, "call_settle", payload("fatal", ToolEvidence.error(:failure)))
     reject(store, r, F.worker(r, "finish", %{"elapsed_ms" => 3}))
-    assert {:ok, %{record: ^r}} = Continuation.get(store, "conversation")
+    assert {:ok, %{record: ^r}} = Continuation.get(store, "conversation", diagnostics: true)
     r = F.op(store, r, "outcome", payload("effect"))
     reject(store, r, stale)
     reject(store, r, F.worker(r, "call_wrap", target))
@@ -186,7 +188,7 @@ defmodule ExAgent.Frame10FailedClosureTest do
     r = F.op(store, r, "call_prepare", F.target("B", "request-B", "ambiguous"))
     r = F.op(store, r, "call_settle", payload("fatal", ToolEvidence.error(:failure)))
     reject(store, r, F.worker(r, "finish", %{"elapsed_ms" => 0}))
-    assert {:ok, %{record: ^r}} = Continuation.get(store, "conversation")
+    assert {:ok, %{record: ^r}} = Continuation.get(store, "conversation", diagnostics: true)
   end
 
   test "completed child and raw remain immutable; an unstarted child and prepared call cancel without outcomes",

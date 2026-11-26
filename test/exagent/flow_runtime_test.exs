@@ -154,7 +154,7 @@ defmodule ExAgent.FlowRuntimeTest do
       assert [%{status: :failed}] = result.steps
 
       assert {:ok, %{effects: effects, status: :failed, record: record}} =
-               Continuation.get(c.store, "flow")
+               Continuation.get(c.store, "flow", diagnostics: true)
 
       refute Enum.any?(effects, &(&1.kind == :tool))
       [batch] = Map.values(record["execution"]["progress"]["runtime"]["tool_batches"])
@@ -1460,7 +1460,7 @@ defmodule ExAgent.FlowRuntimeTest do
         assert uncertain["execution"]["progress"]["active_budget"]["remaining_ms"] == 0
 
         assert {:ok, %{status: :uncertain, retryable_effects: [], record: ^uncertain}} =
-                 Continuation.get(c.store, "flow")
+                 Continuation.get(c.store, "flow", diagnostics: true)
 
         {:ok, binding} = ExAgent.Continuation.Retry.binding(uncertain, effect_id)
         admin = Keyword.put(admin, :revision, uncertain["revision"])

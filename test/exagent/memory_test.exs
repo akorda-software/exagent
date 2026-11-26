@@ -1246,7 +1246,7 @@ defmodule ExAgent.MemoryTest do
                )
 
       assert {:ok, %{status: :uncertain, record: record}} =
-               ExAgent.Continuation.get(store, "write")
+               ExAgent.Continuation.get(store, "write", diagnostics: true)
 
       assert {:ok, %{"/memories/note" => "saved"}} = Memory.files(memory, "team")
       assert_received :memory_write_committed

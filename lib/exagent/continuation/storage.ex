@@ -46,12 +46,9 @@ defmodule ExAgent.Continuation.Storage do
     with {:ok, _} <- snapshot(binary, kind, id), do: {:ok, binary}
   end
 
-  def scan_row(kind, id, binary, namespace) do
+  defp scan_row(id, binary, namespace) do
     case RuntimeIdentity.decode(id) do
-      {:ok, {^namespace, ^kind, _}} when binary == :not_projected ->
-        {:error, :invalid_record}
-
-      {:ok, {^namespace, ^kind, _} = key} ->
+      {:ok, {^namespace, :agent, _} = key} ->
         case record(binary, key) do
           {:error, :legacy_snapshot} -> {:ok, nil}
           result -> result
@@ -62,42 +59,40 @@ defmodule ExAgent.Continuation.Storage do
     end
   end
 
-  def scan_query(query) when is_map(query) do
+  def scan_query(namespace, query) when is_binary(namespace) and is_map(query) do
     limit = Map.get(query, :limit, 50)
     after_key = Map.get(query, :after)
 
     if Enum.all?(Map.keys(query), &(&1 in [:limit, :after])) and
          is_integer(limit) and limit in 1..100 and
-         (is_nil(after_key) or is_binary(after_key)),
+         RuntimeIdentity.validate(namespace, "") == :ok and scan_position?(after_key, namespace),
        do: {:ok, {limit, after_key}},
        else: {:error, :invalid_scan}
   end
 
-  def scan_query(_), do: {:error, :invalid_scan}
+  def scan_query(_, _), do: {:error, :invalid_scan}
 
   def physical({kind, id}), do: Atom.to_string(kind) <> ":" <> id
-  def physical_parts("agent:" <> id), do: {:agent, id}
-  def physical_parts("session:" <> id), do: {:session, id}
-  def physical_parts("admission:" <> id), do: {:admission, id}
-  def physical_parts(_), do: nil
+  def scan_position?(nil, _), do: true
+
+  def scan_position?("agent:" <> id, namespace),
+    do: match?({:ok, {^namespace, :agent, _}}, RuntimeIdentity.decode(id))
+
+  def scan_position?(_, _), do: false
 
   def page(rows, namespace, cursor) do
-    Enum.reduce_while(rows, {:ok, []}, fn {physical, binary}, {:ok, acc} ->
-      case physical_parts(physical) do
-        {kind, id} ->
-          case scan_row(kind, id, binary, namespace) do
-            {:ok, nil} -> {:cont, {:ok, acc}}
-            {:ok, record} -> {:cont, {:ok, [record | acc]}}
-            {:error, _} = error -> {:halt, error}
-          end
+    with {:ok, records} <-
+           ExAgent.Store.Inventory.collect(rows, fn
+             {"agent:" <> id, binary} ->
+               case scan_row(id, binary, namespace) do
+                 {:ok, nil} -> :skip
+                 result -> result
+               end
 
-        nil ->
-          {:cont, {:ok, acc}}
-      end
-    end)
-    |> case do
-      {:ok, records} -> {:ok, %{records: Enum.reverse(records), cursor: cursor}}
-      error -> error
+             _ ->
+               {:error, :invalid_store_return}
+           end) do
+      {:ok, %{records: records, cursor: cursor}}
     end
   end
 end

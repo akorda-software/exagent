@@ -155,7 +155,7 @@ defmodule ExAgent.ContinuationRetryTest do
     refute_receive {:tool_attempt, _, _, _}
 
     {:ok, %{record: completed, historical_uncertainty: risk}} =
-      Continuation.get(store, "conversation")
+      Continuation.get(store, "conversation", diagnostics: true)
 
     assert completed["execution"]["effects"][binding.effect_id] === original
 
@@ -169,7 +169,7 @@ defmodule ExAgent.ContinuationRetryTest do
 
     refute_receive {:tool_attempt, _, _, _}
     {:ok, page} = Continuation.prune_page(store, completed["updated_at"] + 1, "host")
-    assert [{_, {:error, :active_or_retained}}] = page.results
+    assert [%{id: "conversation", outcome: {:error, :active_or_retained}}] = page.items
     assert {:error, _} = ExAgent.run(agent, "new run", continuation: config)
     refute_receive {:tool_attempt, _, _, _}
 
@@ -183,7 +183,7 @@ defmodule ExAgent.ContinuationRetryTest do
 
     assert acknowledged["execution"]["effects"][binding.effect_id] === original
     {:ok, page} = Continuation.prune_page(store, acknowledged["updated_at"] + 1, "host")
-    assert [{_, {:ok, _}}] = page.results
+    assert [%{id: "conversation", outcome: :deleted}] = page.items
     assert {:error, :not_found} = Continuation.get(store, "conversation")
   end
 
@@ -214,7 +214,7 @@ defmodule ExAgent.ContinuationRetryTest do
              {:ok, [%Request{parts: [%Part.User{content: "projected"}]}]}
 
     assert {:ok, %{status: :executing, retryable_effects: [], record: live}} =
-             Continuation.get(store, "conversation")
+             Continuation.get(store, "conversation", diagnostics: true)
 
     assert [%{"state" => "running", "intent" => %{"kind" => "model"}}] =
              Map.values(live["execution"]["effects"])
@@ -280,7 +280,7 @@ defmodule ExAgent.ContinuationRetryTest do
     refute_receive :priced_retry
     refute_receive :before_model
     refute_receive {:model_attempt, _, _, _, _, _}
-    {:ok, %{record: completed}} = Continuation.get(store, "conversation")
+    {:ok, %{record: completed}} = Continuation.get(store, "conversation", diagnostics: true)
     assert completed["execution"]["effects"][binding.effect_id] === original
 
     assert {:ok, %{replayed: true}} =
@@ -504,7 +504,7 @@ defmodule ExAgent.ContinuationRetryTest do
     assert result.historical_uncertainty.count == 2 and result.usage_status == :partial
     assert_receive {:counted_tool, _, 3, "stable-key", %{"n" => 1}}
     assert Agent.get(journal, & &1) == 3
-    {:ok, %{record: completed}} = Continuation.get(store, "conversation")
+    {:ok, %{record: completed}} = Continuation.get(store, "conversation", diagnostics: true)
 
     assert completed["execution"]["effects"][binding.effect_id] ===
              record["execution"]["effects"][binding.effect_id]
@@ -534,7 +534,7 @@ defmodule ExAgent.ContinuationRetryTest do
       assert Agent.get(journal, & &1) == 1
     end
 
-    {:ok, %{record: unchanged}} = Continuation.get(store, "conversation")
+    {:ok, %{record: unchanged}} = Continuation.get(store, "conversation", diagnostics: true)
     assert unchanged["revision"] == authorized["revision"]
   end
 
@@ -627,7 +627,7 @@ defmodule ExAgent.ContinuationRetryTest do
   end
 
   defp recover(store) do
-    {:ok, %{record: record}} = Continuation.get(store, "conversation")
+    {:ok, %{record: record}} = Continuation.get(store, "conversation", diagnostics: true)
 
     Process.sleep(
       max(record["execution"]["lease_until"] - System.system_time(:millisecond) + 1, 0)

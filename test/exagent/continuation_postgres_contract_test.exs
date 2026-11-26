@@ -1,6 +1,6 @@
 defmodule ExAgent.ContinuationPostgresContractTest do
   use ExUnit.Case, async: true
-  alias ExAgent.{Store, RuntimeIdentity}
+  alias ExAgent.{Continuation, Server, Session, Store, RuntimeIdentity}
   alias ExAgent.Continuation.Record
   import ExAgent.Test.ContinuationFixtures
 
@@ -265,48 +265,84 @@ defmodule ExAgent.ContinuationPostgresContractTest do
   end
 
   test "scan bounds physical rows and never turns DB error into empty success" do
+    prefix = "agent:" <> RuntimeIdentity.namespace_prefix("tenant-a")
+    range_end = binary_part(prefix, 0, byte_size(prefix) - 1) <> <<:binary.last(prefix) + 1>>
+    order = ~s|ORDER BY key COLLATE "C" LIMIT $3|
+
     Repo.script([
-      {fn sql, ["", 2, "agent:" <> prefix, "session:" <> session_prefix] ->
-         sql =~ "ORDER BY key LIMIT $2" and prefix == session_prefix and
-           String.starts_with?(physical(), "agent:" <> prefix)
+      {fn sql, [^prefix, ^range_end, 3] ->
+         sql =~ order and sql =~ ~s|key COLLATE "C" >= $1 AND key COLLATE "C" < $2|
        end, {:error, :synthetic_db_failure}}
     ])
 
-    assert {:error, :synthetic_db_failure} = Store.scan_records(store(), %{limit: 2})
+    assert {:error, :synthetic_db_failure} = Continuation.list_runs(store(), limit: 2)
     {:ok, bytes} = Record.encode(ready(), key())
-    Repo.script([step("ORDER BY key LIMIT $2", [[physical(), bytes]])])
-    assert {:ok, %{records: [record], cursor: nil}} = Store.scan_records(store(), %{limit: 2})
-    assert record["key"] == ["tenant-a", "agent", "conversation"]
-    Repo.script([step("ORDER BY key LIMIT $2", [[physical(), nil]])])
-    assert {:error, :invalid_record} = Store.scan_records(store(), %{limit: 2})
-    assert {:error, :invalid_scan} = Store.scan_records(store(), %{limit: 101})
-    assert {:error, :invalid_scan} = Store.scan_records(store(), %{after: 42})
+    Repo.script([step(order, [[physical(), bytes]])])
+
+    assert {:ok, %{items: [%{id: "conversation", status: :ready}], cursor: nil}} =
+             Continuation.list_runs(store(), limit: 2)
+
+    Repo.script([step(order, [[physical(), nil]])])
+    assert {:error, :invalid_record} = Continuation.list_runs(store(), limit: 2)
+    assert Repo.remaining() == []
   end
 
   test "the next SQL page uses the complete key returned by the previous page" do
-    long_key = "agent:" <> String.duplicate("a", 4091)
+    {:ok, encoded} = RuntimeIdentity.key("tenant-a", :agent, String.duplicate("a", 4091))
+    long_key = "agent:" <> encoded
+    order = ~s|ORDER BY key COLLATE "C" LIMIT $3|
 
     Repo.script([
-      step("ORDER BY key LIMIT $2", [[long_key, nil]]),
-      {fn sql, [after_key, 1, _, _] -> sql =~ "key > $1" and after_key == long_key end,
-       {:ok, %{rows: []}}}
+      step(order, [[long_key, "{}"], [physical(), "{}"]]),
+      {fn sql, [^long_key, _, 2] -> sql =~ ~s|key COLLATE "C" > $1| end, {:ok, %{rows: []}}}
     ])
 
-    assert {:ok, %{records: [], cursor: ^long_key}} = Store.scan_records(store(), %{limit: 1})
+    assert {:ok, %{items: [], cursor: cursor}} = Continuation.list_runs(store(), limit: 1)
+    assert byte_size(cursor) > 4096 and cursor != long_key
+    assert {:error, :invalid_scan} = Continuation.list_runs(store(), limit: 1, after: long_key)
 
-    assert {:ok, %{records: [], cursor: nil}} =
-             Store.scan_records(store(), %{limit: 1, after: long_key})
+    assert {:ok, %{items: [], cursor: nil}} =
+             Continuation.list_runs(store(), limit: 1, after: cursor)
 
     assert Repo.remaining() == []
   end
 
-  test "configured table identifier is validated before Repo IO" do
-    bad = Store.scoped({Store.Postgres, {Repo, table: "table;DROP TABLE x"}}, "tenant-a")
+  test "PostgreSQL descriptor options are validated before runtime startup" do
+    agent = ExAgent.new(model: %ExAgent.Models.Test{})
 
-    assert {:error, {:exception, %ArgumentError{}}} =
-             Store.load_record(bad, :agent, "conversation")
+    for {config, message} <- [
+          {{Repo, table: "invalid table"}, ~r/table identifier/},
+          {{Repo, segments: :wrong}, ~r/:segments/},
+          {{Repo, segments: true, segments: false}, ~r/:segments/},
+          {{Repo, segements: true}, ~r/:segements/},
+          {{nil, segments: true}, ~r/expected Repo/}
+        ] do
+      store = {Store.Postgres, config}
 
-    refute_receive {:sql, _, _}
+      assert_raise ArgumentError, message, fn -> Store.scoped(store, "tenant-a") end
+      assert_raise ArgumentError, message, fn -> Server.start_link(agent: agent, store: store) end
+
+      # Startup also checks a scoped descriptor passed as a value.
+      scoped = %Store.Scope{store: store, namespace: "tenant-a"}
+
+      assert_raise ArgumentError, message, fn ->
+        Session.start_link(namespace: "tenant-a", store: scoped)
+      end
+    end
+
+    refute_received {:sql, _, _}
+  end
+
+  test "durable workers reject invalid segment settings when defined" do
+    for opts <- ["segments: :wrong", "segments: true, segments: false"] do
+      assert_raise ArgumentError, ~r/Jobs.Durable.*:segments/, fn ->
+        Code.compile_string("""
+        defmodule #{inspect(__MODULE__)}.InvalidWorker do
+          use ExAgent.Jobs.Durable, #{opts}
+        end
+        """)
+      end
+    end
   end
 
   test "create revalidates UTC expiry after INSERT may have waited on a unique conflict" do

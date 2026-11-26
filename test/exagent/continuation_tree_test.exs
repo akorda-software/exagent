@@ -151,7 +151,10 @@ defmodule ExAgent.ContinuationTreeTest do
     assert_receive {:effect, "sibling"}
     refute_receive {:effect, "child-effect"}
     refute_receive :parent_callable
-    {:ok, %{record: record, status: :pending}} = Continuation.get(store, "conversation")
+
+    {:ok, %{record: record, status: :pending}} =
+      Continuation.get(store, "conversation", diagnostics: true)
+
     frame = record["execution"]["progress"]["runtime"]
     assert frame["frame_version"] == 3
     assert map_size(frame["children"]) == 1
@@ -187,7 +190,10 @@ defmodule ExAgent.ContinuationTreeTest do
     bad_delegate = %{delegate | delegation: %{delegate.delegation | delegate: bad_child}}
     bad_root = %{root | tools: [bad_delegate, tool(owner, "sibling")]}
     assert {:error, _} = ExAgent.resume(bad_root, reference, continuation: config)
-    assert {:ok, %{record: unchanged}} = Continuation.get(store, "conversation")
+
+    assert {:ok, %{record: unchanged}} =
+             Continuation.get(store, "conversation", diagnostics: true)
+
     assert unchanged == approved
     refute_receive {:model, _, _}, 0
     refute_receive {:effect, _}, 0
@@ -237,7 +243,7 @@ defmodule ExAgent.ContinuationTreeTest do
     assert_receive {:effect, "right-effect"}
     assert_receive {:effect, "sibling"}
     refute_receive {:effect, "leaf-effect"}
-    {:ok, %{record: pending}} = Continuation.get(store, "conversation")
+    {:ok, %{record: pending}} = Continuation.get(store, "conversation", diagnostics: true)
     assert map_size(pending["execution"]["progress"]["runtime"]["children"]) == 3
     reference = approve(store, pending, paused.continuation)
 
@@ -259,7 +265,10 @@ defmodule ExAgent.ContinuationTreeTest do
     assert_receive {:effect, "leaf-effect"}
     refute_receive {:effect, "right-effect"}
     refute_receive {:effect, "sibling"}
-    {:ok, %{record: completed, status: :completed}} = Continuation.get(store, "conversation")
+
+    {:ok, %{record: completed, status: :completed}} =
+      Continuation.get(store, "conversation", diagnostics: true)
+
     children = completed["execution"]["progress"]["runtime"]["children"]
 
     assert Enum.all?(children, fn {_, node} ->
@@ -276,7 +285,7 @@ defmodule ExAgent.ContinuationTreeTest do
   } do
     {root, config} = deep_tree(self(), store)
     {:ok, paused} = ExAgent.run(root, "tree", continuation: config)
-    {:ok, %{record: record}} = Continuation.get(store, "conversation")
+    {:ok, %{record: record}} = Continuation.get(store, "conversation", diagnostics: true)
     reference = approve(store, record, paused.continuation)
 
     variants = [
@@ -297,7 +306,7 @@ defmodule ExAgent.ContinuationTreeTest do
 
       refute_receive {:effect, "leaf-effect"}
       refute_receive {:model, :leaf, 1}
-      {:ok, %{record: unchanged}} = Continuation.get(store, "conversation")
+      {:ok, %{record: unchanged}} = Continuation.get(store, "conversation", diagnostics: true)
       assert unchanged["revision"] == reference.revision
     end
 
@@ -311,9 +320,9 @@ defmodule ExAgent.ContinuationTreeTest do
        %{store: store} do
     {root, config} = deep_tree(self(), store)
     {:ok, paused} = ExAgent.run(root, "tree", continuation: config)
-    {:ok, %{record: pending}} = Continuation.get(store, "conversation")
+    {:ok, %{record: pending}} = Continuation.get(store, "conversation", diagnostics: true)
     reference = approve(store, pending, paused.continuation)
-    {:ok, %{record: record}} = Continuation.get(store, "conversation")
+    {:ok, %{record: record}} = Continuation.get(store, "conversation", diagnostics: true)
     frame = record["execution"]["progress"]["runtime"]
 
     {right, right_node} =
@@ -362,7 +371,7 @@ defmodule ExAgent.ContinuationTreeTest do
       refute Process.alive?(pid)
     end
 
-    {:ok, %{record: record}} = Continuation.get(store, "conversation")
+    {:ok, %{record: record}} = Continuation.get(store, "conversation", diagnostics: true)
 
     assert Enum.all?(record["execution"]["progress"]["runtime"]["children"], fn {_, node} ->
              is_nil(node["deadline_at"])
@@ -379,9 +388,9 @@ defmodule ExAgent.ContinuationTreeTest do
     {root, config} = deep_tree(self(), store)
     {:ok, paused} = ExAgent.run(root, "tree", continuation: config)
     assert_receive {:model, :leaf, 0}
-    {:ok, %{record: pending}} = Continuation.get(store, "conversation")
+    {:ok, %{record: pending}} = Continuation.get(store, "conversation", diagnostics: true)
     reference = approve(store, pending, paused.continuation)
-    {:ok, %{record: record}} = Continuation.get(store, "conversation")
+    {:ok, %{record: record}} = Continuation.get(store, "conversation", diagnostics: true)
     frame = record["execution"]["progress"]["runtime"]
     {leaf, node} = Enum.find(frame["children"], fn {_, n} -> n["definition"]["id"] == "leaf" end)
     middle = node["parent_run_id"]
@@ -442,7 +451,7 @@ defmodule ExAgent.ContinuationTreeTest do
 
     {root, config} = deep_tree(owner, store, leaf_call: leaf_call)
     {:ok, paused} = ExAgent.run(root, "tree", continuation: config)
-    {:ok, %{record: pending}} = Continuation.get(store, "conversation")
+    {:ok, %{record: pending}} = Continuation.get(store, "conversation", diagnostics: true)
     reference = approve(store, pending, paused.continuation)
     first = Task.async(fn -> ExAgent.resume(root, reference, continuation: config) end)
     assert_receive {:leaf_entered, leaf, _, _}, 2_000
@@ -474,7 +483,7 @@ defmodule ExAgent.ContinuationTreeTest do
     {root, config} = deep_tree(owner, store, leaf_call: leaf_call)
     config = %{config | lease_ms: 1_000, active_time_limit_ms: nil}
     {:ok, paused} = ExAgent.run(root, "tree", continuation: config)
-    {:ok, %{record: pending}} = Continuation.get(store, "conversation")
+    {:ok, %{record: pending}} = Continuation.get(store, "conversation", diagnostics: true)
     reference = approve(store, pending, paused.continuation)
     {:ok, runner} = Task.start(fn -> ExAgent.resume(root, reference, continuation: config) end)
     assert_receive {:leaf_entered, leaf, writer, scope}, 2_000
@@ -484,7 +493,7 @@ defmodule ExAgent.ContinuationTreeTest do
     for {pid, monitor} <- monitors,
         do: assert_receive({:DOWN, ^monitor, :process, ^pid, _}, 2_000)
 
-    {:ok, %{record: abandoned}} = Continuation.get(store, "conversation")
+    {:ok, %{record: abandoned}} = Continuation.get(store, "conversation", diagnostics: true)
 
     Process.sleep(
       max(abandoned["execution"]["lease_until"] - System.system_time(:millisecond) + 1, 0)

@@ -28,6 +28,12 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   Regresiones en `eval_online_test.exs`, `eval_online_durable_test.exs`,
   `eval_fixture_test.exs` y `sandbox_test.exs`. Sigue pendiente un
   Collector real.
+- **Lecturas C7 y descriptores v3 (ola 14, puntos 3 y 5).** Las páginas usan
+  keywords y cursores ligados a Store, namespace y consulta. El cuerpo
+  requiere diagnóstico explícito. PostgreSQL aplica el límite dentro del
+  ámbito. Server, Session y Jobs validan el descriptor en su configuración.
+  Las pruebas de Store cubren cursores y SQL privado. Las pruebas de Jobs
+  comprueban el diagnóstico en lecturas y tools de operación.
 
 - **Cuarto ensayo de adopción (ola 13).** El Store identifica un descriptor
   inline ante un cuerpo segmentado. El procedimiento comprueba escritura

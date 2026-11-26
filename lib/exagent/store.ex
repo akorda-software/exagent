@@ -47,21 +47,24 @@ defmodule ExAgent.Store do
    provide distributed locking or replay of external effects. Adapter IO must
    be bounded: a synchronous blocked adapter also blocks its runtime owner.
 
-  A store is referenced as `{module, config}` where `config` is opaque to
-  ExAgent (e.g. an ETS table name). `normalize/1` turns friendly forms into that
-  tuple; `nil` means "no store" (the default — one-shot friendly).
+  A store is referenced as `{module, config}` (for example, with an ETS table
+  name). `normalize/1` resolves friendly forms and validates the bundled
+  PostgreSQL descriptor. Custom Store config is opaque. `nil` means "no store".
   """
 
   alias ExAgent.Server.Snapshot
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
-  alias ExAgent.Store.Scope
+  alias ExAgent.Store.{Cursor, Postgres, Scope}
   alias ExAgent.RuntimeIdentity
-  alias ExAgent.Continuation.{Record, Transition}
+  alias ExAgent.Continuation.{Record, Storage, Transition}
 
   @type agent_snapshot :: Snapshot.t()
   @type session_snapshot :: SessionSnapshot.t()
   @type t :: {module(), term()} | scoped()
   @opaque scoped :: %Scope{store: {module(), term()}, namespace: String.t()}
+  @typedoc "An opaque position in a page query. Pass it back to the same Store and query."
+  @opaque cursor :: binary()
+  @type page(item) :: %{items: [item], cursor: cursor() | nil}
 
   @doc "Persist an agent snapshot, keyed by its `agent_id`."
   @callback save_agent_snapshot(config :: term(), snapshot :: agent_snapshot()) ::
@@ -83,7 +86,7 @@ defmodule ExAgent.Store do
           revision: non_neg_integer(),
           updated_at: DateTime.t()
         }
-  @type header_page :: %{items: [agent_header()], cursor: binary() | nil}
+  @type header_page :: page(agent_header())
 
   @doc """
   Optional body-free read. Return at most `count` agent headers from the requested
@@ -148,6 +151,8 @@ defmodule ExAgent.Store do
   """
   @callback transition(term(), record_key(), :absent | pos_integer(), map()) ::
               {:ok, map()} | {:error, term()}
+
+  @doc false
   @callback scan_records(term(), String.t(), map()) :: {:ok, map()} | {:error, term()}
 
   @doc "Optional atomic capability; unknown or malformed declarations fail closed."
@@ -216,22 +221,41 @@ defmodule ExAgent.Store do
     end
   end
 
-  @doc """
-  Scan a bounded number of physical rows. An empty page can have a next cursor.
-  Pass the complete binary cursor as `:after`. Its size is adapter-defined.
-  """
-  def scan_records(%Scope{store: {mod, config}, namespace: namespace} = scope, query \\ %{}) do
-    with %{continuation: :atomic} <- capabilities(scope),
-         {:ok, {limit, _}} <- ExAgent.Continuation.Storage.scan_query(query),
-         {:ok, %{records: records, cursor: cursor} = page} <-
-           protect(fn -> mod.scan_records(config, namespace, query) end, :load),
-         true <-
-           is_list(records) and length(records) <= limit and (is_nil(cursor) or is_binary(cursor)),
+  @doc false
+  def scan_records(
+        %Scope{store: {mod, config} = store, namespace: namespace} = scope,
+        opts,
+        query
+      ) do
+    limit = opts[:limit]
+
+    with {:ok, after_key} <- scan_position(opts[:after], store, namespace, query),
+         %{continuation: :atomic} <- capabilities(scope),
+         {:ok, %{records: records, cursor: position}} <-
+           protect(
+             fn -> mod.scan_records(config, namespace, %{limit: limit, after: after_key}) end,
+             :load
+           ),
+         true <- is_list(records) and length(records) <= limit,
+         true <- Storage.scan_position?(position, namespace),
+         true <- is_nil(position) or is_nil(after_key) or position > after_key,
          true <- Enum.all?(records, &valid_scanned?(&1, namespace)) do
-      {:ok, page}
+      {:ok, %{items: records, cursor: Cursor.encode(position, store, namespace, query)}}
     else
       {:error, _} = error -> error
+      %{continuation: :none} -> {:error, :unsupported_store_capability}
       _ -> {:error, :invalid_store_return}
+    end
+  end
+
+  def scan_records(_, _, _), do: {:error, :invalid_scan}
+
+  defp scan_position(cursor, store, namespace, query) do
+    with {:ok, position} <- Cursor.decode(cursor, store, namespace, query),
+         true <- Storage.scan_position?(position, namespace) do
+      {:ok, position}
+    else
+      _ -> {:error, :invalid_scan}
     end
   end
 
@@ -289,13 +313,27 @@ defmodule ExAgent.Store do
 
     * `nil`        → `nil` (no persistence — default).
     * `:ets`       → `{ExAgent.Store.ETS, ExAgent.Store.ETS}` (default table).
-    * `{mod, cfg}` → as-is.
+    * `{mod, cfg}` → as-is. PostgreSQL checks Repo shape, table name and options
+      before any IO. An invalid descriptor raises `ArgumentError`.
     * `mod`        → `{mod, []}`.
   """
   @spec normalize(term()) :: t() | nil
   def normalize(nil), do: nil
+
+  def normalize(%Scope{store: {Postgres, config}} = scope) do
+    Postgres.validate_config!(config)
+    scope
+  end
+
   def normalize(%Scope{} = scope), do: scope
   def normalize(:ets), do: {ExAgent.Store.ETS, ExAgent.Store.ETS}
+
+  def normalize({Postgres, config} = store) do
+    Postgres.validate_config!(config)
+    store
+  end
+
+  def normalize(Postgres), do: normalize({Postgres, []})
   def normalize({mod, config}) when is_atom(mod), do: {mod, config}
   def normalize(mod) when is_atom(mod), do: {mod, []}
 
@@ -358,23 +396,25 @@ defmodule ExAgent.Store do
   Page standalone agent snapshot IDs, revisions and store update times.
   The page omits session snapshots and continuation records, including those
   written by a Server configured with `:continuation`.
-  Use `%{limit: 1..100, after: cursor}`; the default limit is 50. Pass the opaque
-  cursor back to the same store and namespace until it is nil. Rows follow
+  Use `limit: 1..100` and `after: cursor` in a keyword list. The default limit
+  is 50. Pass the opaque cursor back to the same Store and namespace. Rows follow
   physical key order. Changes between pages are visible.
 
   Returns `{:ok, %{items: headers, cursor: cursor_or_nil}}` or `{:error, reason}`.
-  A query that is not a map returns `{:error, {:invalid_scan, :expected_map}}`.
-  Invalid map options or cursors return `{:error, :invalid_scan}`.
+  Invalid options raise `ArgumentError`. A malformed cursor or a cursor from
+  a different query returns `{:error, :invalid_scan}`.
   A store without this optional read returns `:unsupported_store_capability`.
   Use `list_agent_snapshots/1` for a full integrity check.
   """
-  @spec list_agent_headers(t(), map()) :: {:ok, header_page()} | {:error, term()}
-  def list_agent_headers(store, query \\ %{})
+  @spec list_agent_headers(t(), keyword()) :: {:ok, header_page()} | {:error, term()}
+  def list_agent_headers(store, opts \\ []) do
+    opts = Cursor.options!(opts, "Store.list_agent_headers")
 
-  def list_agent_headers(%Scope{store: store, namespace: namespace}, query),
-    do: Scope.headers(store, namespace, query)
-
-  def list_agent_headers({_mod, _config} = store, query), do: Scope.headers(store, nil, query)
+    case store do
+      %Scope{store: adapter, namespace: namespace} -> Scope.headers(adapter, namespace, opts)
+      {_mod, _config} -> Scope.headers(store, nil, opts)
+    end
+  end
 
   @doc "Delete an agent snapshot via the resolved tuple."
   @spec delete_agent_snapshot(t(), String.t()) :: :ok | {:error, term()}

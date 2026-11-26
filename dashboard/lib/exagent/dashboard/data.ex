@@ -493,7 +493,7 @@ defmodule ExAgent.Dashboard.Data do
 
   defp inventory_page(:conversations, scope, limit, _status, cursor) do
     with {:ok, %{items: headers, cursor: next}} <-
-           Store.list_agent_headers(scope, %{limit: limit, after: cursor}) do
+           Store.list_agent_headers(scope, limit: limit, after: cursor) do
       rows =
         for header <- headers do
           %{id: header.agent_id, revision: header.revision, updated_at: time(header.updated_at)}
@@ -506,7 +506,7 @@ defmodule ExAgent.Dashboard.Data do
   defp inventory_page(:continuations, scope, limit, status, cursor) do
     opts = [limit: limit, after: cursor] ++ if(status, do: [status: status], else: [])
 
-    with {:ok, %{runs: runs, cursor: next}} <- Continuation.list_runs(scope, opts) do
+    with {:ok, %{items: runs, cursor: next}} <- Continuation.list_runs(scope, opts) do
       {:ok, Enum.map(runs, &run_row/1), next}
     end
   end

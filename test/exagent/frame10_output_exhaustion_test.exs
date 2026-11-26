@@ -41,7 +41,9 @@ defmodule ExAgent.Frame10OutputExhaustionTest do
       assert F.root(r)["scope"] == F.root(drained)["scope"]
       assert r["execution"]["effects"] == drained["execution"]["effects"]
       assert r["execution"]["progress"]["active_budget"]["remaining_ms"] == 59_971
-      assert {:ok, %{record: ^r, status: :failed}} = Continuation.get(store, "conversation")
+
+      assert {:ok, %{record: ^r, status: :failed}} =
+               Continuation.get(store, "conversation", diagnostics: true)
     end
   end
 
@@ -127,7 +129,7 @@ defmodule ExAgent.Frame10OutputExhaustionTest do
       F.worker(r, "call_prepared", Map.put(F.target("E", "request-E", "admitted"), "args", %{}))
     )
 
-    assert {:ok, %{record: ^r}} = Continuation.get(store, "conversation")
+    assert {:ok, %{record: ^r}} = Continuation.get(store, "conversation", diagnostics: true)
   end
 
   test "multiple pending exhaustion frontiers with large IDs consume only their own history/receipts",
@@ -214,7 +216,9 @@ defmodule ExAgent.Frame10OutputExhaustionTest do
     reject(store, r, F.claim("closed"))
     reject(store, r, F.worker(r, "cancel", %{}))
     reject(store, r, F.worker(r, "recover", %{}))
-    assert {:ok, %{status: :failed, record: ^r}} = Continuation.get(store, "conversation")
+
+    assert {:ok, %{status: :failed, record: ^r}} =
+             Continuation.get(store, "conversation", diagnostics: true)
   end
 
   for limit <- [0, 1, 3] do
@@ -273,7 +277,10 @@ defmodule ExAgent.Frame10OutputExhaustionTest do
       assert parent["raw"]["control"]["error"] == child["error"]
       reject(store, r, F.worker(r, "call_wrap", F.target("B", "request-B", "delegate")))
       r = F.op(store, r, "finish", %{"elapsed_ms" => 17})
-      assert {:ok, %{status: :failed, record: ^r}} = Continuation.get(store, "conversation")
+
+      assert {:ok, %{status: :failed, record: ^r}} =
+               Continuation.get(store, "conversation", diagnostics: true)
+
       assert r["execution"]["progress"]["active_budget"]["remaining_ms"] == 59_983
       assert F.root(r)["children"]["D"] == child
 
