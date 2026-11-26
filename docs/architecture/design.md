@@ -943,6 +943,14 @@ caducidad del registro que aporta cada item. Cada item lleva el ID de la
 conversación, el `call_ref` estable y un `operation_id` nuevo por lectura.
 `Continuation.pending/2` entrega el objetivo de decisión con su ID original.
 
+Conversations busca primero un dueño inicializado. Cada gestor del nodo
+comparte una sola activación en frío por clave. `:max_activations` limita
+las claves activándose a la vez (16 por defecto, en `1..1024`).
+Una clave nueva al llegar al cupo recibe `:unavailable`.
+Cada llamante tiene su propio plazo y su salida libera su espera.
+El intento sigue hasta concluir. Si una restauración no encuentra estado,
+solo los llamantes con `create: true` pasan a crear con las mismas opciones.
+
 Conversations activa un Server temporal por clave local. Por defecto hiberna
 tras 15 segundos y para tras 15 minutos de inactividad confirmada en idle o
 paused. Trabajo actual o en cola, checkpoints pendientes y pids adjuntos
@@ -1077,8 +1085,10 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     `:idempotency_expired` avanzan la marca de reloj y podan recibos expirados
     de forma atómica. Un retroceso del reloj conserva el vencimiento observado.
 
-- *Server: controles.* `abort/2` cancela el trabajo actual (con continuación, también la pendiente) y
-  `abort_run/3` solo el `run_id` activo (`:run_not_active`). También `set_model/3`, `reset/2`, `checkpoint/2`
+- *Server: controles.* `abort/2` cancela el trabajo actual (con continuación, también la pendiente).
+  `abort_run/3` apunta al `run_id` de un turno en cola, activo o pausado en C7.
+  Sin un turno cancelable para ese ID, devuelve `:run_not_active`.
+  También `set_model/3`, `reset/2`, `checkpoint/2`
   (reintenta solo el guardado: `:ok | {:error, %CheckpointError{}} | {:error, :busy}`), `pending/1`,
   `decide/4`, `supply_result/4` y
   `resume/2` (requieren `continuation:`; `:continuation_not_configured`, `{:continuation_not_ready, state}`).
@@ -1094,8 +1104,8 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   `reset/2` o `abort/2`. La tabla está en el moduledoc y en la guía de runtime.
 - *Persistencia.* `health.persistence` y `payload.persistence` tienen una sola forma en Server y Session:
   `%{mode: :disabled | :snapshot | :atomic, status: :confirmed | :unconfirmed, revision, error}`. La operación
-  cuyo guardado falla devuelve `{:error, %CheckpointError{}}`; después, toda mutación devuelve
-  `{:error, :checkpoint_pending}` en ambos modos hasta que `checkpoint/2` confirma.
+  cuyo guardado falla devuelve `{:error, %CheckpointError{}}`. `:checkpoint_pending`
+  bloquea mutaciones hasta que `checkpoint/2` confirma. Se puede retirar un turno de la cola local por recibo.
 - *Retornos sin acuse.* Cuando la llamada sale sin respuesta, Server, Session, Jobs, `BoundedProcessor.shutdown/2`
   y `Maintenance.stats/0` devuelven una tupla en vez de propagar el exit de OTP:
   `:unavailable` (no había proceso con ese pid o nombre: no se envió), `{:delivery_unconfirmed, request_id}`
@@ -1241,7 +1251,10 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
 - Ante un exit, Server y Session devuelven una tupla, nunca el exit de OTP. El exit llevaba el prompt, las deps o el modelo al llamante y daba una señal falsa cuando el turno ya se había completado.
 - No hay replay: restaurar recupera datos confirmados y nunca repite tools, cola ni callbacks. `checkpoint/2` reintenta solo el guardado. Un efecto externo no se deshace.
 - Un éxito con Store sigue a un checkpoint confirmado. Si el guardado falla, el estado nuevo se queda en memoria y las mutaciones se bloquean; no se vuelve a ejecutar la función de cambio.
-- `abort_run/2` compara el `run_id` dentro del mismo callback del GenServer. Leer el estado y llamar después a `abort/1` deja tiempo para que empiece otro turno.
+- `abort_run/2` compara el `run_id` dentro del mismo callback del GenServer.
+  Si está en cola, libera su cargo en bytes y emite `:server_request_cancelled` con
+  `:cancelled_before_start`. El recibo sigue confirmando la admisión. Si el
+  arranque ya ganó, el comando sigue apuntando al mismo run.
 - El abort con continuación espera a que el writer esté quieto antes de tocar el Store y usa la barrera `create_cancelled`/`fence_admission` sobre la misma fila. Matar al writer no cancela un commit ya enviado.
 - Las tareas de Server usan `brutal_kill` y un guardián que mata al worker si muere el dueño, incluso por `:kill`. Así una tarea que atrapa `:shutdown` no bloquea el supervisor compartido.
 - La identidad lógica viene de la especificación y la autoridad del namespace la aporta el host; nunca se toma de metadata, del LLM ni del snapshot. Los IDs con el prefijo `exagent.scope.v1:` quedan reservados cuando no hay namespace.
@@ -1679,6 +1692,11 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
 - `prune_page` busca el primer `delete-N` libre a partir de la revisión leída — un recibo del host podía ocupar `delete-<rev>`.
 - `reset_snapshot` mantiene la ejecución y los recibos; un terminal con historia abierta exige reset (`:reset_required`) — no se cierra un batch inventando outcomes.
 - `create_cancelled` y `fence_admission` actúan como barrera del abort de Server — matar al writer no cancela un create que ya se envió.
+- En un C7 pausado, `abort_run/3` usa un `cancel` con el ID de run.
+  El reductor acepta el objetivo solo en `pending` o `ready`. La comparación
+  de lifetime y revisión usa la referencia observada por Server.
+  Un conflicto devuelve `:continuation_abort_conflict`. Si el ACK se pierde,
+  `checkpoint/2` reintenta el mismo comando y revisión.
 - La reconciliación de modelo autoriza la propuesta portable y después ejecuta el códec y el preflight — una política que deniega no ejecuta código del host.
 - `max_checkpoint_bytes` (J) mide el token completo; la cota pública es 2H+P+J+64 KiB — el comando del checkpoint contiene historia y frame.
 - El fallo de un códec (`raise`/`throw`/`exit`) se captura en `Frame` y se informa como `:model_state_not_persistable`/`:model_state_not_restorable` — el writer no cae y el registro sigue íntegro.
@@ -2312,6 +2330,25 @@ Reabrir uno exige una entrada en el registro de decisiones.
   PostgreSQL privado inline y segmentado comprueban grant, aprobación,
   vista e historial. Se cubren cambios de modelo, límites y acuse perdido.
   El caso real `:gemini_audio_handoff` queda opt-in.
+
+### 2026-11-26 — Cancelación dirigida y activación en frío (ola 19, puntos 3 y 4)
+
+- **Problema.** `abort_run/3` rechazaba turnos en cola y C7 pausados.
+  En un remonte simultáneo, varios llamantes ejecutaban el mismo factory.
+- **Decisión.** Usar el ID reservado para retirar el turno en el callback
+  que también arbitra su arranque. En pausa, el CAS compara lifetime,
+  revisión y run. Compartir la activación local por clave, con esperas
+  individuales y un cupo para claves nuevas.
+- **Alternativas.** Leer el activo y lanzar `abort/2` abre una carrera
+  con el siguiente turno. El registro del Server arbitra demasiado tarde
+  para ahorrar el factory. Un cerrojo distribuido duplicaría el CAS del Store.
+- **Impacto y migración.** Correlacionar la cancelación con el ID del recibo.
+  Tratar `:continuation_abort_conflict` como conflicto confirmado y
+  `:unavailable` al arrancar como posible saturación. Los formatos de Store
+  conservan su versión. [Migración](../guides/migration.md#cancel-turns-by-receipt-and-bound-cold-activation)
+- **Evidencia.** Pruebas de ambos órdenes entre cancelación y desencolado,
+  de revisión rival y ACK perdido en C7, de PostgreSQL inline y segmentado,
+  y de 24 esperas concurrentes sobre un solo factory.
 
 ### 2026-11-26 — Correcciones de QA de la ola 18
 

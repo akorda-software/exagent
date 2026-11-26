@@ -836,7 +836,10 @@ defmodule ExAgent.Continuation.Transition do
   end
 
   defp reduce(r, "cancel", p, _now) do
-    if p == %{} and r["execution"]["state"] in ~w(ready claimed pending) do
+    %{"run_id" => run, "state" => status} = r["execution"]
+
+    if (p == %{} and status in ~w(ready claimed pending)) or
+         (p == %{"run_id" => run} and status in ~w(ready pending)) do
       r = put_execution(r, close_deferrals(r["execution"]))
       state = if unresolved?(r["execution"]), do: "uncertain", else: "cancelled"
 

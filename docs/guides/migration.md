@@ -1419,6 +1419,25 @@ request went.
 ExAgent 3.0 uses ReqLLM 1.31. Check estimated budgets against provider charges:
 a reported USD charge, including zero, takes precedence over the catalogue estimate.
 
+### Cancel turns by receipt and bound cold activation
+
+Keep the `run_id` returned by `Server.send_message/3` and `Server.steer/3`.
+Pass it to `Server.abort_run/3` to cancel that turn by identity. The command
+now covers queued and paused C7 turns as well as active turns. Handle
+`:server_request_cancelled` with status `:cancelled_before_start` for a queued
+discard. The admission key still identifies its original receipt, so issuing
+another turn requires a fresh key. After `:continuation_abort_conflict`,
+inspect the current C7 revision. For an unconfirmed checkpoint, retry
+`Server.checkpoint/2` with the live owner. Existing Stores use the same
+schemas and record formats.
+
+`Conversations` now admits at most 16 distinct cold keys per manager and
+node by default. To change this, set `max_activations:` in its supervisor
+child options. A new key at capacity receives `{:error, :unavailable}` before
+factory dispatch. Handle that receipt as pre-callback backpressure. Concurrent
+callers for one key share a factory and each keeps its own timeout.
+[Runtime guide](runtime-and-events.md#start-a-conversation)
+
 ### Conversation lifecycle
 
 Applications can adopt the local manager per conversation using their existing

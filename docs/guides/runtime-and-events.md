@@ -74,10 +74,25 @@ key = {"docs-workspace", "docs-conversation"}
 ExAgent.Conversations.call(MyApp.Chats, key, &ExAgent.Server.chat(&1, "Hello!"))
 ```
 
-Concurrent callers get the same local owner. A crashed or evicted owner is
-restored on the next activation. Pass `create: false` to require an existing
-owner or stored conversation. The factory can also be `{module, function, args}`,
-with the key prepended to the arguments. Its namespace and ID must match the key.
+The manager looks up an initialized owner first. Cold callers for the same
+key share one activation on the node. `max_activations:` sets the number of
+distinct cold keys it can activate at once (16 by default, in `1..1024`).
+A new key at capacity returns `{:error, :unavailable}`. Callers can still
+use existing owners and join keys already activating.
+
+Each caller has its own `timeout:` (5,000 ms by default). After
+`{:error, :result_unconfirmed}` from `ensure/3`, use `whereis/2` to check if
+the owner finished starting. A timeout leaves the shared attempt running.
+`call/4` reports `{:error, :unavailable}` if activation timed out before it
+could invoke the callback.
+
+A crashed or evicted owner is restored on the next activation. Pass
+`create: false` to use an existing owner or restore from the Store.
+If a shared restore finds no state, only callers that allow creation
+continue to a creation attempt. The factory can also be
+`{module, function, args}`, with the key prepended to the arguments. Its
+namespace and ID must match the key.
+
 Use one Server operation per `call/4` callback. It can retry once after
 non-delivery or a pre-execution fence. Reconcile an unconfirmed reply or a
 snapshot conflict before issuing another operation.
@@ -311,15 +326,15 @@ answers `{:error, :superseded}` instead of admitting a turn that cannot start.
 | --- | --- | --- |
 | `:idle` | No run is active; queued turns start in order. | a submission |
 | `:running` | One owned worker runs. `chat/3`, `set_model/3` and `reset/2` return `{:error, :busy}`; `send_message/3` and `steer/3` queue. | the run's terminal |
-| `:paused` | A durable continuation waits for a decision or a deferred result. | `decide/4` or `supply_result/4`, then `resume/2`, or `abort/2` |
+| `:paused` | A durable continuation waits for a decision or a deferred result. | `decide/4` or `supply_result/4`, then `resume/2`, or `abort_run/3` or `abort/2` |
 | `:blocked` | The durable continuation needs recovery: its record is claimed or uncertain, its save is unconfirmed or a continuation run failed. | `checkpoint/2`, `resume/2` on a ready record, or `abort/2` |
 | `:reset_required` | The restored history ends in an unanswered tool batch. | `reset/2` or `abort/2` |
 
 In `:paused`, `:blocked` and `:reset_required`, `chat/3` and
 `set_model/3` return `{:error, :continuation_pending}` and queued turns wait;
-`reset/2` returns the same error in `:paused` and `:blocked`. Independently of
-the status, an unconfirmed save makes every mutation return
-`{:error, :checkpoint_pending}` until `checkpoint/2` confirms it.
+`reset/2` returns the same error in `:paused` and `:blocked`. An unconfirmed
+save blocks mutations until `checkpoint/2` confirms it. Removing a queued
+turn by receipt remains available.
 To require an idle owner for a new asynchronous submission, pass `queue: false`
 to `send_message/3`. It uses the same admission rules as `chat/3`.
 
@@ -1006,9 +1021,25 @@ value, the timeout and result-encoding rules, and failure texts.
 
 ## Cancel and checkpoint
 
-`Server.abort_run(server, run_id)` targets the active run shown in a
-`:run_started` event. If that run has finished or paused, it returns
-`{:error, :run_not_active}`. A resumed continuation keeps its run ID.
+Keep the `run_id` from an admission receipt to cancel that specific turn.
+Use the same command with the ID from a `:run_started` event or a
+paused continuation reference.
+
+```elixir
+ExAgent.Server.abort_run(server, receipt.run_id)
+```
+
+If the turn is queued, cancellation releases its bytes and emits
+`:server_request_cancelled` with `payload.status: :cancelled_before_start`.
+The event carries the reserved run and request IDs. A retry with the same
+admission key still returns the original receipt. If the turn starts first,
+the command cancels the active turn with that ID.
+
+If a C7 turn is paused, the Store compares the run ID, record lifetime and
+journal revision observed by the Server. A competing write returns
+`{:error, :continuation_abort_conflict}`. Inspect the current journal before
+issuing another command. A resumed continuation keeps its run ID.
+
 `Server.abort/2` acts on the Server's current work, so repeating it can cancel
 the next queued turn once it starts. Tool effects already performed remain in
 effect. The Server forcibly stops its direct run task and waits for it to
@@ -1016,20 +1047,20 @@ exit. Owned descendants are cleaned up by their own monitors. A remote
 operation may still complete, and a native call that cannot be interrupted
 can delay local task termination.
 
-With a Store configured, the operation whose save fails returns
-`ExAgent.CheckpointError` and the new state stays in memory. Every later
-mutation returns `{:error, :checkpoint_pending}` in both persistence modes.
-Retry `Server.checkpoint/2` to save that state, rather than submitting the
-prompt again. It returns `:ok` once nothing is pending, or another
-`CheckpointError` if the save fails again.
+With a Store configured, an unconfirmed save returns
+`ExAgent.CheckpointError`. The Server retains the pending checkpoint in
+memory and blocks further persistent mutations with
+`{:error, :checkpoint_pending}`. Retry the exact save with
+`Server.checkpoint/2`. It returns `:ok` once nothing is pending, or another
+`CheckpointError` if the save is still unconfirmed.
 
 `abort/2`, `abort_run/3`, `reset/2`, `checkpoint/2` and `set_model/3` return
 `{:error, :unavailable}` when no Server process exists and
 `{:error, :result_unconfirmed}` when the call exits without a reply.
 
-- For cancellation, check terminal events for the original run ID or inspect its
-  continuation record. Use `abort_run/3` to target the intended run. A
-  `:run_not_active` reply only establishes that the run is no longer active.
+- For cancellation, check terminal events for the original run ID or inspect
+  its continuation record. `:run_not_active` means the owner had no
+  cancellable turn for that run ID when it handled the command.
 - Check the history and revision before repeating `reset/2`. A later turn may
   already have added new history.
 - Use `checkpoint/2` to retry the pending save on a live Server. After a restart,

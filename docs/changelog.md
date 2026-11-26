@@ -584,6 +584,18 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Stateful runtime, events and workflows
 
+- `Server.abort_run/3` accepts the run ID from an admission receipt.
+  Cancelling a queued turn frees its bytes and emits
+  `:server_request_cancelled` with status `:cancelled_before_start`.
+  A paused C7 turn cancels against the observed journal revision and run ID.
+  [Migration](guides/migration.md#cancel-turns-by-receipt-and-bound-cold-activation)
+
+- `Conversations` shares one cold activation per key and node. Each caller
+  has its own wait deadline. `max_activations:` limits concurrent cold keys
+  per manager (default 16). Initialized owners bypass the limit, and a new
+  key at capacity returns `{:error, :unavailable}`.
+  [Migration](guides/migration.md#cancel-turns-by-receipt-and-bound-cold-activation)
+
 - `Server.send_message/3`, `steer/3` and `receipt/3` accept a caller
   `:timeout` (default 5,000 ms). The run deadline governs execution.
   A keyed submission can change its caller timeout across attempts and

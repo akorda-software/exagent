@@ -13,6 +13,7 @@ defmodule ExAgent.ConversationsTest do
 
       receive do
         :fail -> {:error, :offline}
+        :missing -> {:error, :not_found}
         {:DOWN, ^ref, :process, ^owner, _} -> {:error, :offline}
       end
     end
@@ -147,6 +148,156 @@ defmodule ExAgent.ConversationsTest do
     assert Server.history(next) == {:ok, history}
     assert :ok = Conversations.stop(@name, key)
     assert {:error, :unavailable} = Conversations.stop(@name, key)
+  end
+
+  test "24 callers share one cold factory, with independent wait timeouts", context do
+    parent = self()
+
+    key =
+      manager(context, %Test{},
+        server: fn key ->
+          send(parent, {:factory, key, self()})
+
+          receive do
+            :release -> options(key, %Test{})
+          end
+        end
+      )
+
+    long = Task.async(fn -> Conversations.ensure(@name, key, timeout: 5_000) end)
+    assert_receive {:factory, ^key, factory}, 2_000
+
+    short =
+      for _ <- 1..24 do
+        Task.async(fn ->
+          send(parent, {self(), Conversations.ensure(@name, key, timeout: 100)})
+
+          receive do
+            :finish -> :ok
+          end
+        end)
+      end
+
+    for %{pid: pid} <- short, do: assert_receive({^pid, {:error, :result_unconfirmed}}, 2_000)
+    refute_received {:factory, ^key, _}
+    assert Process.alive?(factory)
+
+    # The activation drops timed-out callers while they are still alive.
+    assert Enum.any?(1..100, fn _ ->
+             %{flights: %{^key => %{waiters: waiters}}, refs: refs} =
+               :sys.get_state(Module.concat(@name, Activations))
+
+             if map_size(waiters) == 1 and map_size(refs) == 2 do
+               true
+             else
+               Process.sleep(5)
+               false
+             end
+           end)
+
+    for %{pid: pid} = task <- short do
+      send(pid, :finish)
+      assert :ok = Task.await(task)
+    end
+
+    send(factory, :release)
+    assert {:ok, owner} = Task.await(long)
+    assert Conversations.whereis(@name, key) == owner
+  end
+
+  test "a cold activation limit preserves existing-owner lookups and releases its slot",
+       context do
+    parent = self()
+    blocked = {"lifecycle", "blocked"}
+    other = {"lifecycle", "other"}
+
+    warm =
+      manager(context, %Test{},
+        max_activations: 1,
+        server: fn key ->
+          send(parent, {:factory, key, self()})
+
+          if key == blocked do
+            receive do
+              :release -> :ok
+            end
+          end
+
+          options(key, %Test{})
+        end
+      )
+
+    assert {:ok, warm_owner} = Conversations.ensure(@name, warm)
+    assert_received {:factory, ^warm, _}
+    assert {:error, :result_unconfirmed} = Conversations.ensure(@name, blocked, timeout: 100)
+    assert_receive {:factory, ^blocked, factory}, 2_000
+    assert {:ok, ^warm_owner} = Conversations.ensure(@name, warm)
+    assert {:error, :unavailable} = Conversations.ensure(@name, other)
+    refute_received {:factory, ^other, _}
+
+    send(factory, :release)
+    assert {:ok, _} = Conversations.ensure(@name, blocked)
+    assert {:ok, _} = Conversations.ensure(@name, other)
+    assert_received {:factory, ^other, _}
+    refute_received {:factory, ^blocked, _}
+  end
+
+  test "a creation waiter can continue a restore-only miss without a second factory", context do
+    parent = self()
+
+    key =
+      manager(context, %Test{},
+        server: fn key ->
+          send(parent, {:factory, key})
+          [agent: ExAgent.new(model: %Test{}), store: {SlowStore, parent}]
+        end
+      )
+
+    strict = Task.async(fn -> Conversations.ensure(@name, key, create: false) end)
+    assert_receive {:factory, ^key}, 2_000
+    assert_receive {:restoring, restoring}, 2_000
+
+    gate = Process.whereis(Module.concat(@name, Activations))
+    :sys.suspend(gate)
+    creator = Task.async(fn -> Conversations.ensure(@name, key) end)
+
+    try do
+      assert await_mailbox(gate, 1)
+    after
+      :sys.resume(gate)
+    end
+
+    send(restoring, :missing)
+    assert Task.await(strict) == {:error, :not_found}
+    assert_receive {:restoring, creating}, 2_000
+    send(creating, :missing)
+    assert {:ok, owner} = Task.await(creator)
+    assert Conversations.whereis(@name, key) == owner
+    refute_received {:factory, ^key}
+  end
+
+  test "a worker death releases activation capacity", context do
+    parent = self()
+    blocked = {"lifecycle", "blocked"}
+
+    warm =
+      manager(context, %Test{},
+        max_activations: 1,
+        server: fn key ->
+          if key == blocked do
+            send(parent, {:factory, self()})
+            Process.sleep(:infinity)
+          end
+
+          options(key, %Test{})
+        end
+      )
+
+    waiter = Task.async(fn -> Conversations.ensure(@name, blocked) end)
+    assert_receive {:factory, worker}, 2_000
+    Process.exit(worker, :kill)
+    assert Task.await(waiter) == {:error, :result_unconfirmed}
+    assert {:ok, _} = Conversations.ensure(@name, warm)
   end
 
   test "owned work, queued work and attachments prevent eviction", context do
@@ -427,14 +578,7 @@ defmodule ExAgent.ConversationsTest do
 
     send(pid, :fail)
     assert {:error, {:restore_failed, _}} = Task.await(waiter)
-    # A queued supervisor start can finish after the caller stopped waiting.
-    for _ <- 1..2 do
-      receive do
-        {:restoring, next} -> send(next, :fail)
-      after
-        100 -> :ok
-      end
-    end
+    refute_receive {:restoring, _}
   end
 
   test "attachment limit is per distinct pid", context do

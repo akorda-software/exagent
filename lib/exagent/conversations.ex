@@ -9,10 +9,14 @@ defmodule ExAgent.Conversations do
   `ExAgent.Conversations.Registry`. A cluster registry requires durable,
   atomic continuations; see that behaviour for the netsplit guarantees.
   Owners start on the node that calls `ensure/3`.
+
+  Each manager on a node shares one cold activation per key and accepts up to
+  `:max_activations` distinct cold keys at a time (16 by default, in 1..1024).
+  Owners that are already initialized bypass this budget.
   """
   use Supervisor
-  alias ExAgent.{CallTimeout, Server}
-  alias ExAgent.Conversations.{GlobalRegistry, LocalRegistry}
+  alias ExAgent.{CallTimeout, Options, Server}
+  alias ExAgent.Conversations.{Activation, GlobalRegistry, LocalRegistry}
 
   @type key :: {String.t() | nil, String.t()}
 
@@ -29,6 +33,7 @@ defmodule ExAgent.Conversations do
         :server,
         :registry,
         :partitions,
+        :max_activations,
         :idle_timeout,
         :hibernate_after
       ])
@@ -42,6 +47,14 @@ defmodule ExAgent.Conversations do
 
     {adapter, adapter_opts} = registry!(Keyword.get(opts, :registry, :local))
     partitions = Keyword.get(opts, :partitions, System.schedulers_online())
+    max_activations = Keyword.get(opts, :max_activations, 16)
+
+    Options.check!(
+      max_activations in 1..1024,
+      "Conversations",
+      :max_activations,
+      "an integer in 1..1024"
+    )
 
     config =
       {factory,
@@ -57,6 +70,7 @@ defmodule ExAgent.Conversations do
       ] ++
         adapter.child_specs(name, adapter_opts) ++
         [
+          {Activation, {activations_name(name), max_activations, &start_owner(name, &1, &2)}},
           {PartitionSupervisor,
            child_spec: DynamicSupervisor, name: partitions_name(name), partitions: partitions}
         ]
@@ -89,10 +103,12 @@ defmodule ExAgent.Conversations do
   end
 
   @doc "Look up an initialized owner, on this node or, with a cluster registry, another."
-  def whereis(name, key) do
+  def whereis(name, key), do: ready_owner(name, key, 5_000)
+
+  defp ready_owner(name, key, timeout) do
     with {:ok, {_, _, adapter}} <- configuration(name),
          pid when is_pid(pid) <- adapter.whereis(name, key),
-         :server <- kind(pid) do
+         :server <- kind(pid, timeout) do
       pid
     else
       _ -> nil
@@ -101,11 +117,11 @@ defmodule ExAgent.Conversations do
     ArgumentError -> nil
   end
 
-  defp kind(pid) when node(pid) == node(), do: owner_kind(pid)
+  defp kind(pid, _timeout) when node(pid) == node(), do: owner_kind(pid)
 
   # A cluster registry can name an owner on another node.
-  defp kind(pid) do
-    :erpc.call(node(pid), __MODULE__, :owner_kind, [pid], 5_000)
+  defp kind(pid, timeout) do
+    :erpc.call(node(pid), __MODULE__, :owner_kind, [pid], min(5_000, timeout))
   catch
     _, _ -> nil
   end
@@ -117,9 +133,16 @@ defmodule ExAgent.Conversations do
   def registry_name(name), do: registry(name)
 
   @doc """
-  Return the current owner, or start one. Set `create: false` to require stored state.
-  If activation loses its reply, returns `{:error, :result_unconfirmed}`. The owner
-  may still finish starting. Look it up with `whereis/2`.
+  Return the current owner, or share a cold activation of the key.
+  Set `create: false` to restore only. It can use an owner initialized by
+  another caller, but it cannot start a conversation without stored state.
+  When a restore-only activation finds no state, only callers that allow
+  creation continue to the creation attempt.
+
+  `:timeout` (5,000 ms) bounds each caller's wait. A timeout returns
+  `{:error, :result_unconfirmed}` and the owner may still start. Look it up
+  with `whereis/2`. A missing manager or a full activation budget for a new
+  key returns `{:error, :unavailable}`. Calls can still join an in-flight key.
   """
   @spec ensure(atom(), key(), keyword()) :: {:ok, pid()} | {:error, term()}
   def ensure(name, {namespace, id} = key, opts \\ []) do
@@ -130,34 +153,29 @@ defmodule ExAgent.Conversations do
     unless ExAgent.RuntimeIdentity.validate(namespace, id) == :ok,
       do: raise(ArgumentError, "invalid conversation key")
 
-    case whereis(name, key) do
-      nil -> activate(name, key, opts[:create], timeout)
-      pid -> {:ok, pid}
-    end
-  end
+    started = System.monotonic_time(:millisecond)
 
-  defp activate(name, key, create, timeout) do
-    task =
-      Task.Supervisor.async_nolink(ExAgent.TaskSupervisor, fn ->
-        try do
-          start_owner(name, key, create)
-        rescue
-          e in ArgumentError -> {:invalid, e}
-          error -> {:error, {:start_failed, error}}
+    case ready_owner(name, key, timeout) do
+      nil ->
+        wait = if timeout == :infinity, do: timeout, else: remaining(started, timeout)
+
+        case Activation.await(activations_name(name), key, opts[:create], wait) do
+          {:invalid, error} -> raise error
+          result -> result
         end
-      end)
 
-    case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
-      {:ok, {:invalid, error}} -> raise error
-      {:ok, result} -> result
-      _ -> {:error, :result_unconfirmed}
+      pid ->
+        {:ok, pid}
     end
-  catch
-    :exit, _ -> {:error, :unavailable}
   end
+
+  defp remaining(started, timeout),
+    do: max(0, timeout - (System.monotonic_time(:millisecond) - started))
 
   defp start_owner(name, {namespace, id} = key, create) do
-    with {:ok, {factory, lifecycle, adapter}} <- configuration(name) do
+    # A previous activation may have completed between lookup and reservation.
+    with nil <- whereis(name, key),
+         {:ok, {factory, lifecycle, adapter}} <- configuration(name) do
       opts =
         case factory do
           {m, f, args} -> apply(m, f, [key | args])
@@ -192,23 +210,50 @@ defmodule ExAgent.Conversations do
         |> Keyword.merge(
           agent_id: id,
           namespace: namespace,
-          name: adapter.via(name, key),
-          missing: if(create, do: :create, else: :error)
+          name: adapter.via(name, key)
         )
 
-      spec = Supervisor.child_spec({Server, options}, restart: :temporary)
-      supervisor = {:via, PartitionSupervisor, {partitions_name(name), key}}
+      case start_child(name, key, options, create) do
+        {:error, :not_found} when not create ->
+          {:missing, fn -> start_child(name, key, options, true) end}
 
-      case DynamicSupervisor.start_child(supervisor, spec) do
-        {:ok, pid} -> {:ok, pid}
-        {:error, {:already_started, pid}} -> {:ok, pid}
-        {:error, :not_found} = error -> error
-        {:error, {:restore_failed, _}} = error -> error
-        {:error, reason} -> {:error, {:start_failed, reason}}
+        result ->
+          result
       end
+    else
+      pid when is_pid(pid) -> {:ok, pid}
+      error -> error
+    end
+  end
+
+  defp start_child(name, key, options, create) do
+    options = Keyword.put(options, :missing, if(create, do: :create, else: :error))
+    spec = Supervisor.child_spec({Server, options}, restart: :temporary)
+    supervisor = {:via, PartitionSupervisor, {partitions_name(name), key}}
+
+    case DynamicSupervisor.start_child(supervisor, spec) do
+      {:ok, pid} -> {:ok, pid}
+      {:error, {:already_started, pid}} -> existing_owner(pid)
+      {:error, :not_found} = error -> error
+      {:error, {:restore_failed, _}} = error -> error
+      {:error, reason} -> {:error, {:start_failed, reason}}
     end
   catch
     :exit, _ -> {:error, :result_unconfirmed}
+  end
+
+  defp existing_owner(pid) do
+    # Another node may have registered its name while still restoring.
+    if kind(pid, 5_000) == :server do
+      {:ok, pid}
+    else
+      with {:ok, _} <- Server.health(pid),
+           :server <- kind(pid, 5_000) do
+        {:ok, pid}
+      else
+        _ -> {:error, :result_unconfirmed}
+      end
+    end
   end
 
   defp configuration(name) do
@@ -308,5 +353,6 @@ defmodule ExAgent.Conversations do
   end
 
   defp registry(name), do: Module.concat(name, Registry)
+  defp activations_name(name), do: Module.concat(name, Activations)
   defp partitions_name(name), do: Module.concat(name, Partitions)
 end

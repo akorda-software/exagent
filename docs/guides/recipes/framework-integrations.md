@@ -89,6 +89,12 @@ history and shows the current draft and progress. The **Load earlier
 messages** button prepends older rows. A replacement reloads the latest window
 even if the message count stays the same. A Server restart remounts the view.
 
+For a per-turn cancel control, keep the reserved `run_id` from
+`Server.send_message/3` or `Server.receipt/2` after checking conversation
+ownership. Pass it to `Server.abort_run/3` on the owner. Correlate the
+queued cancellation event by that ID when updating pending turns.
+[Cancellation](../runtime-and-events.md#cancel-and-checkpoint)
+
 On a local 2,002-message idle conversation, eight concurrent readers made
 160 reads per path. The content replies per remount fell from 1,897,222 to
 20,511 uncompressed ETF bytes. Median and p95 read times fell from 1,618/3,302 µs

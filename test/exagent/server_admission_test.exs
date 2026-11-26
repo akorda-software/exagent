@@ -482,6 +482,99 @@ defmodule ExAgent.ServerAdmissionTest do
     refute_received {:exagent_event, %Event{type: :run_started, run_id: ^run}}
   end
 
+  test "aborting a queued receipt frees its bytes and keeps other turns with the same request ID" do
+    opts = opts(self())
+
+    :ok =
+      PubSub.subscribe({PubSub.Local, []}, Event.agent_topic(opts[:agent_id], opts[:namespace]))
+
+    server = start_supervised!({Server, opts ++ [max_pending_bytes: 1_700]})
+    assert {:ok, _} = Server.send_message(server, "hold")
+    assert_receive {:effect, first}, 2_000
+
+    request = "shared"
+    assert {:ok, %{run_id: kept}} = Server.send_message(server, "kept", request_id: request)
+    assert {:ok, %{pending: 1, pending_bytes: kept_bytes}} = Server.health(server)
+
+    key = Server.new_admission_key()
+    prompt = String.duplicate("x", 1_000)
+    submit = fn -> Server.steer(server, prompt, request_id: request, idempotency_key: key) end
+    assert {:ok, %{run_id: cancelled} = receipt} = submit.()
+    assert {:error, :queue_full} = Server.send_message(server, prompt)
+
+    snippet =
+      DocumentationSnippet.block(
+        "docs/guides/runtime-and-events.md",
+        "## Cancel and checkpoint",
+        1
+      )
+
+    assert {:ok, _} = DocumentationSnippet.eval(snippet, server: server, receipt: receipt)
+
+    assert_receive {:exagent_event,
+                    %Event{
+                      type: :server_request_cancelled,
+                      request_id: ^request,
+                      run_id: ^cancelled,
+                      root_run_id: ^cancelled,
+                      payload: %{
+                        reason: "cancelled",
+                        status: :cancelled_before_start,
+                        persistence: %{status: :confirmed}
+                      }
+                    }},
+                   2_000
+
+    assert {:ok, %{status: :running, pending: 1, pending_bytes: ^kept_bytes}} =
+             Server.health(server)
+
+    assert {:ok, ^receipt} = Server.receipt(server, key)
+    assert submit.() == {:ok, receipt}
+    assert {:error, :run_not_active} = Server.abort_run(server, cancelled)
+
+    assert {:ok, _} = Server.send_message(server, prompt)
+    send(first, :release)
+    assert_receive {:effect, next}, 2_000
+    assert_receive {:exagent_event, %Event{type: :run_started, run_id: ^kept}}, 2_000
+    send(next, :release)
+    assert_receive {:exagent_event, %Event{type: :run_finished, run_id: ^kept}}, 2_000
+    refute_received {:exagent_event, %Event{type: :run_started, run_id: ^cancelled}}
+    refute_received {:exagent_event, %Event{type: :server_request_cancelled, run_id: ^cancelled}}
+  end
+
+  test "aborting the queued receipt after dequeue cancels the matching active turn" do
+    opts = opts(self())
+
+    :ok =
+      PubSub.subscribe({PubSub.Local, []}, Event.agent_topic(opts[:agent_id], opts[:namespace]))
+
+    server = start_supervised!({Server, opts})
+    assert {:ok, %{run_id: first_run}} = Server.send_message(server, "first")
+    assert_receive {:effect, first}, 2_000
+    assert {:ok, %{run_id: second_run}} = Server.send_message(server, "second")
+    assert {:ok, %{pending: 1}} = Server.health(server)
+
+    send(first, :release)
+    assert_receive {:effect, second}, 2_000
+    assert_receive {:exagent_event, %Event{type: :run_finished, run_id: ^first_run}}, 2_000
+    assert_receive {:exagent_event, %Event{type: :run_started, run_id: ^second_run}}, 2_000
+
+    assert {:error, :run_not_active} = Server.abort_run(server, first_run)
+    monitor = Process.monitor(second)
+    assert :ok = Server.abort_run(server, second_run)
+    assert_receive {:DOWN, ^monitor, :process, ^second, _}, 2_000
+
+    assert_receive {:exagent_event,
+                    %Event{
+                      type: :server_request_cancelled,
+                      run_id: ^second_run,
+                      payload: %{partial: %{status: :cancelled, run_id: ^second_run}}
+                    }},
+                   2_000
+
+    assert {:ok, %{status: :idle, pending: 0, pending_bytes: 0}} = Server.health(server)
+  end
+
   test "a misplaced journal fails closed and differently scoped keys are independent" do
     opts = opts(self()) ++ [continuation: config(:ephemeral), store: :ets]
     {:ok, first} = Server.start_link(opts)

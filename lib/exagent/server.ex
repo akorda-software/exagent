@@ -38,9 +38,10 @@ defmodule ExAgent.Server do
 
   With an opt-in Store, terminal success follows a confirmed checkpoint. A failed
   save returns `ExAgent.CheckpointError`, preserving the execution outcome and
-  new state in memory. Until `checkpoint/2` confirms it, every mutation returns
-  `{:error, :checkpoint_pending}` and queued turns wait. `checkpoint/2` retries
-  only saving. Adapter IO is synchronous and must be bounded by the adapter.
+  new state in memory. Until `checkpoint/2` confirms it, mutations return
+  `{:error, :checkpoint_pending}` and queued turns wait. A queued turn may still
+  be removed by its receipt with `abort_run/3`. `checkpoint/2` retries only saving.
+  Adapter IO is synchronous and must be bounded by the adapter.
   Recovery restores conversation data, never replays tools or queued work.
 
   `health/1` and terminal event payloads carry the same `:persistence` map:
@@ -423,7 +424,7 @@ defmodule ExAgent.Server do
   `:timeout` (5000 ms) bounds the caller's wait, including Store IO.
   A call that exits without a reply returns `{:error, :result_unconfirmed}`.
   Repeating this call can cancel the next queued run once it starts.
-  Use `abort_run/3` to target a specific active run.
+  Use `abort_run/3` to target a specific turn.
   """
   def abort(server, opts \\ []),
     do:
@@ -435,11 +436,23 @@ defmodule ExAgent.Server do
       )
 
   @doc """
-  Cancel the active run identified by the `run_id` from its `:run_started` event.
-  Returns `{:error, :run_not_active}` if that run is no longer active.
-  Accepts `:timeout` like `abort/2`.
-  A resumed continuation uses the same run ID. Cancellation cannot undo tool effects.
+  Cancel a queued, active or paused turn by `run_id`. Use the ID from its
+  admission receipt, run event or continuation reference.
+
+  Removing a queued turn releases its bytes and emits
+  `:server_request_cancelled` with status `:cancelled_before_start`.
+  A keyed admission receipt still acknowledges the original admission.
+
+  A paused C7 turn uses the Server's observed record lifetime and revision.
+  A competing transition returns `{:error, :continuation_abort_conflict}`.
+  If its checkpoint is unconfirmed, recover it with `checkpoint/2`.
+  Existing effects remain in the journal. A resumed continuation uses the
+  same run ID.
+
+  Returns `{:error, :run_not_active}` when the ID has no cancellable turn.
+  Accepts `:timeout` and the same delivery receipts as `abort/2`.
   """
+  @spec abort_run(GenServer.server(), String.t(), keyword()) :: :ok | {:error, term()}
   def abort_run(server, run_id, opts \\ []) do
     timeout = control_timeout!(opts, 5_000)
 
@@ -1338,6 +1351,13 @@ defmodule ExAgent.Server do
   def handle_call({:abort_run, id}, from, %{current: %{run_id: id}} = state) when is_binary(id),
     do: handle_call(:abort, from, state)
 
+  def handle_call({:abort_run, id}, _from, state) when is_binary(id) do
+    case cancel_queued(state, id) do
+      {:ok, state} -> {:reply, :ok, state}
+      :not_found -> abort_paused(state, id)
+    end
+  end
+
   def handle_call({:abort_run, _}, _from, state),
     do: {:reply, {:error, :run_not_active}, state}
 
@@ -2026,22 +2046,42 @@ defmodule ExAgent.Server do
 
   defp cancel_superseded(state), do: cancel_queue(state, :superseded) |> stopped(:superseded)
 
+  defp cancel_queued(state, run_id) do
+    case Enum.split_while(:queue.to_list(state.pending), fn {_, _, id} -> id != run_id end) do
+      {before, [{_, bytes, _} = entry | rest]} ->
+        state = %{
+          state
+          | pending: :queue.from_list(before ++ rest),
+            pending_bytes: state.pending_bytes - bytes
+        }
+
+        {:ok, broadcast_queued_cancellation(state, entry, queued_cancellation(state, :cancelled))}
+
+      {_, []} ->
+        :not_found
+    end
+  end
+
   defp cancel_queue(state, reason) do
-    payload =
-      Map.merge(Event.error_payload(reason), %{
-        status: :cancelled_before_start,
-        persistence: persistence(state)
-      })
+    payload = queued_cancellation(state, reason)
 
     Enum.reduce(
       :queue.to_list(state.pending),
       %{state | pending: :queue.new(), pending_bytes: 0},
-      fn
-        {{_, opts}, _, run_id}, acc ->
-          request = %{run_id: run_id, request_id: opts[:request_id]}
-          broadcast(acc, :server_request_cancelled, request, payload)
-      end
+      &broadcast_queued_cancellation(&2, &1, payload)
     )
+  end
+
+  defp queued_cancellation(state, reason) do
+    Map.merge(Event.error_payload(reason), %{
+      status: :cancelled_before_start,
+      persistence: persistence(state)
+    })
+  end
+
+  defp broadcast_queued_cancellation(state, {{_, opts}, _, run_id}, payload) do
+    request = %{run_id: run_id, request_id: opts[:request_id]}
+    broadcast(state, :server_request_cancelled, request, payload)
   end
 
   # A caller may choose the same exit reason as an internal idle or fenced
@@ -2487,6 +2527,35 @@ defmodule ExAgent.Server do
 
   defp reconcile_abort(state, {:error, _}), do: %{state | status: :blocked}
 
+  defp abort_paused(
+         %{continuation_reference: %{run_id: id}, continuation_checkpoint: token} = state,
+         id
+       )
+       when not is_nil(token),
+       do: {:reply, {:error, :checkpoint_pending}, state}
+
+  defp abort_paused(%{status: :paused, continuation_reference: %{run_id: id} = ref} = state, id) do
+    case abort_transition(
+           state,
+           ref.revision,
+           ref.record_id,
+           "cancel",
+           %{"run_id" => id},
+           :paused
+         ) do
+      {{:ok, _} = result, state} ->
+        {:reply, :ok, drain(reconcile_abort(state, result))}
+
+      {{:error, _} = error, %{continuation_checkpoint: nil} = state} ->
+        {:reply, error, state}
+
+      {error, state} ->
+        {:reply, error, reconcile_abort(state, error)}
+    end
+  end
+
+  defp abort_paused(state, _id), do: {:reply, {:error, :run_not_active}, state}
+
   defp cancel_continuation(state, attempts \\ 3)
   defp cancel_continuation(state, 0), do: {{:error, :continuation_abort_conflict}, state}
 
@@ -2613,6 +2682,10 @@ defmodule ExAgent.Server do
       case ExAgent.Continuation.retry_checkpoint(state.store, token) do
         {:ok, %{record: record}} ->
           {{:ok, record}, state}
+
+        {:error, reason}
+        when attempts == :paused and reason in [:conflict, :record_mismatch, :not_found] ->
+          {{:error, :continuation_abort_conflict}, state}
 
         {:error, reason} when reason in [:conflict, :record_mismatch] ->
           cancel_continuation(state, attempts - 1)

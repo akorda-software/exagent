@@ -1486,19 +1486,154 @@ defmodule ExAgent.ContinuationServerTest do
       Server.chat(server, "go", permissions: Permissions.new!(default: :ask))
 
     assert {:ok, %{record: paused}} = Server.continuation(server, diagnostics: true)
-    assert {:error, :run_not_active} = Server.abort_run(server, paused["execution"]["run_id"])
+    run = paused["execution"]["run_id"]
+    assert {:error, :run_not_active} = Server.abort_run(server, "different-run")
     assert {:ok, %{record: ^paused}} = Server.continuation(server, diagnostics: true)
 
-    assert :ok = Server.abort(server)
+    assert :ok = Server.abort_run(server, run)
 
     assert {:ok, %{status: :cancelled, record: cancelled}} =
              Server.continuation(server, diagnostics: true)
 
     assert read_ok!(Server.health(server)).status == :reset_required
+    assert {:error, :run_not_active} = Server.abort_run(server, run)
     assert :ok = Server.abort(server)
     assert {:ok, %{record: ^cancelled}} = Server.continuation(server, diagnostics: true)
     refute_receive :effect
     GenServer.stop(server)
+  end
+
+  for backend <- [:ets, :inline, :segmented] do
+    if backend != :ets, do: @tag(:postgres)
+    @backend backend
+    test "a targeted paused cancellation never adopts a newer C7 revision (#{backend})", ctx do
+      namespace = "server-abort-cas-#{System.unique_integer([:positive])}"
+      {store, durability} = abort_store(@backend, namespace, ctx.store)
+
+      opts = [
+        agent: agent(self()),
+        agent_id: "first",
+        namespace: namespace,
+        store: store,
+        continuation: %{config() | durability: durability}
+      ]
+
+      stale = start_supervised!({Server, opts}, id: :stale)
+
+      assert {:ok, %{run_id: run, status: :paused}} =
+               Server.chat(stale, "first", permissions: Permissions.new!(default: :ask))
+
+      assert {:ok, %{record: paused}} = Server.continuation(stale, diagnostics: true)
+      current = start_supervised!({Server, opts}, id: :current)
+      assert {:ok, %{status: :paused}} = Server.health(current)
+
+      assert {:ok, %{record: ready}} =
+               ExAgent.Test.Review.server_decide(current, :approve, decision(paused))
+
+      assert {:error, :continuation_abort_conflict} = Server.abort_run(stale, run)
+      assert {:ok, %{record: ^ready}} = Server.continuation(current, diagnostics: true)
+
+      # Even at the exact revision, a different run cannot match the reducer.
+      wrong_target = %{
+        "record_id" => ready["record_id"],
+        "operation" => "cancel",
+        "operation_id" => "wrong-target",
+        "actor_id" => "test",
+        "payload" => %{"run_id" => "different-run"}
+      }
+
+      assert {:error, :invalid_transition} =
+               Store.transition(
+                 Store.scoped(store, namespace),
+                 :agent,
+                 "first",
+                 ready["revision"],
+                 wrong_target
+               )
+
+      key = Server.new_admission_key()
+      submit = fn pid -> Server.send_message(pid, "queued", idempotency_key: key) end
+      assert {:ok, %{run_id: queued}} = receipt = submit.(current)
+      assert :ok = Server.abort_run(current, queued)
+      assert {:ok, %{status: :paused, pending: 0, pending_bytes: 0}} = Server.health(current)
+      assert Server.receipt(current, key) == receipt
+
+      assert :ok = Server.abort_run(current, run)
+
+      revision = ready["revision"] + 1
+
+      assert {:ok, %{run_id: ^run, revision: ^revision, status: :cancelled}} =
+               Server.continuation(current)
+
+      restored = start_supervised!({Server, opts}, id: :restored)
+      assert {:ok, %{status: :reset_required}} = Server.health(restored)
+      assert Server.receipt(restored, key) == receipt
+      assert submit.(restored) == receipt
+      assert {:error, :run_not_active} = Server.abort_run(restored, run)
+      refute_received {:model, 1}
+      refute_received :effect
+    end
+  end
+
+  test "a targeted paused cancellation retries only its exact checkpoint after a lost ACK",
+       %{store: {_, table}} do
+    owner = self()
+    {:ok, control} = Agent.start_link(fn -> %{owner: owner, block: "cancel"} end)
+    store = {DeferredCommitStore, {table, control}}
+
+    server =
+      start_supervised!(
+        {Server,
+         agent: agent(owner),
+         agent_id: "pause-lost-ack",
+         namespace: "server-c7",
+         store: store,
+         continuation: config()}
+      )
+
+    assert {:ok, %{status: :paused, run_id: run, continuation: %{revision: revision}}} =
+             Server.chat(server, "first", permissions: Permissions.new!(default: :ask))
+
+    caller = Task.async(fn -> Server.abort_run(server, run) end)
+    assert_receive {:deferred_commit, "cancel", commit, ^server}, 2_000
+    on_exit(fn -> if Process.alive?(commit), do: Process.exit(commit, :kill) end)
+    send(commit, :lose_ack)
+
+    assert_receive {:committed_without_ack, "cancel", {:ok, %{record: cancelled}}}, 2_000
+    assert {:error, %ExAgent.CheckpointError{reason: :ack_lost}} = Task.await(caller)
+
+    assert {:ok, %{status: :blocked, persistence: %{status: :unconfirmed}}} =
+             Server.health(server)
+
+    assert {:error, :checkpoint_pending} = Server.abort_run(server, run)
+    assert :ok = Server.checkpoint(server)
+
+    assert {:ok, %{record: ^cancelled, status: :cancelled}} =
+             Server.continuation(server, diagnostics: true)
+
+    assert cancelled["revision"] == revision + 1
+    assert {:error, :run_not_active} = Server.abort_run(server, run)
+    refute_received :effect
+  end
+
+  defp abort_store(:ets, _, store), do: {store, :ephemeral}
+  defp abort_store(:inline, _, _), do: {{Store.Postgres, ExAgent.TestRepo}, :durable}
+
+  defp abort_store(:segmented, namespace, _) do
+    repo = ExAgent.TestRepo
+    table = String.replace(namespace, "-", "_")
+    :ok = Store.Postgres.migrate(repo, table)
+
+    for stmt <- Store.Postgres.migration_sql(:up, version: 3, table: table),
+        do: repo.query!(stmt, [], log: false)
+
+    on_exit(fn ->
+      for version <- [4, 2, 1],
+          stmt <- Store.Postgres.migration_sql(:down, version: version, table: table),
+          do: repo.query!(stmt, [], log: false)
+    end)
+
+    {{Store.Postgres, {repo, table: table, segments: true}}, :durable}
   end
 
   test "abort during effect preserves uncertainty and cleans the owned tool", %{store: store} do

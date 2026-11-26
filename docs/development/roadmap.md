@@ -1357,6 +1357,13 @@ el check de la sección Estado.
 - Ocultar `Continuation.Record` y `Checkpoint`, quitar «experimental» de Store
   y Postgres, y exponer o declarar el reducer para Stores atómicos propios (A5).
 
+**Ola 19, puntos 3 y 4.** `abort_run/3` cancela por el ID reservado, libera bytes
+de cola y coteja run y revisión en la pausa C7. `Conversations` agrupa las
+activaciones en frío, preserva el lookup previo y limita las claves nuevas.
+Las regresiones cubren ambos órdenes de arranque y cancelación, pérdida de
+ACK, CAS en ETS y PostgreSQL inline y segmentado, y 24 esperas concurrentes.
+[Migración](../guides/migration.md#cancel-turns-by-receipt-and-bound-cold-activation)
+
 ## Fase F — Funciones de adopción
 
 La investigación coincide en que adoptar ExAgent cuesta más que su calidad. Lo
