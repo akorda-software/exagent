@@ -15,12 +15,13 @@ defmodule Mix.Tasks.Exagent.Eval do
   * 1 when the pass rate is below `--min-pass-rate` (default 1.0) or
     `--baseline` finds a regressed verdict or a significant regression on
     comparable cases. `--no-fail-on-regression` disables the baseline gate.
-  * 2 when an enabled baseline gate has no comparable case pairs, a configuration
-    is invalid, a cassette is missing, unreadable or unwritten, a replay misses
-    (including nested reviews), or the replay guard denies a live model request.
+  * 2 when the suite has no eligible attempts, an enabled baseline gate has
+    no comparable case pairs, the configuration is invalid, a cassette is
+    missing, unreadable or unwritten, a replay misses (including nested
+    reviews), or the replay guard denies a live model request.
   """
   alias ExAgent.{Eval, Fixture}
-  alias ExAgent.Eval.{Fixtures, Report}
+  alias ExAgent.Eval.{Fixtures, Report, Result}
 
   @switches [
     suite: :string,
@@ -81,7 +82,11 @@ defmodule Mix.Tasks.Exagent.Eval do
              {:ok, report} <- Report.from_map(map) do
           report
         else
-          _ -> raise ArgumentError, "invalid baseline"
+          {:error, {:duplicate_attempt, _}} ->
+            raise ArgumentError, "invalid baseline: duplicate case attempt"
+
+          _ ->
+            raise ArgumentError, "invalid baseline"
         end
       end
 
@@ -119,7 +124,7 @@ defmodule Mix.Tasks.Exagent.Eval do
         2
       else
         gate = if opts[:fail_on_regression] != false, do: baseline_gate(baseline, report), else: 0
-        if gate == 0 and report.summary.pass_rate < min_rate, do: 1, else: gate
+        if gate == 0, do: pass_rate_gate(report.summary, min_rate), else: gate
       end
     after
       if mode == :replay do
@@ -232,9 +237,18 @@ defmodule Mix.Tasks.Exagent.Eval do
   defp print_report("json", _, json, _include_content), do: Mix.shell().info(Jason.encode!(json))
 
   defp print_report("junit", report, _json, _include_content) do
+    summary = report.summary
+    skipped = summary.grading_coverage.total - summary.grading_coverage.scored
+    failures = summary.runs - summary.passed - skipped
+
     cases =
       Enum.map(report.results, fn r ->
-        failure = if r.passed, do: "", else: "<failure/>"
+        status =
+          cond do
+            r.passed -> ""
+            Result.evidence?(r) -> "<failure/>"
+            true -> "<skipped/>"
+          end
 
         name =
           r.case
@@ -243,11 +257,11 @@ defmodule Mix.Tasks.Exagent.Eval do
           |> String.replace("<", "&lt;")
           |> String.replace(">", "&gt;")
 
-        "<testcase name=\"#{name} ##{r.attempt}\">#{failure}</testcase>"
+        "<testcase name=\"#{name} ##{r.attempt}\">#{status}</testcase>"
       end)
 
     Mix.shell().info(
-      "<testsuite tests=\"#{report.summary.runs}\" failures=\"#{report.summary.runs - report.summary.passed}\">#{Enum.join(cases)}</testsuite>"
+      "<testsuite tests=\"#{summary.runs}\" failures=\"#{failures}\" skipped=\"#{skipped}\">#{Enum.join(cases)}</testsuite>"
     )
   end
 
@@ -259,10 +273,12 @@ defmodule Mix.Tasks.Exagent.Eval do
         Mix.shell().error("Baseline gate has no shared case names")
         2
 
-      %{verdict: :no_comparable_cases, changed_cases: changed, unverified_cases: unverified} ->
+      %{verdict: :no_comparable_cases} = comparison ->
         Mix.shell().error(
           "Baseline gate has no comparable case pairs " <>
-            "(#{length(changed)} changed, #{length(unverified)} unverified)"
+            "(#{length(comparison.changed_cases)} changed, " <>
+            "#{length(comparison.unverified_cases)} unverified, " <>
+            "#{length(comparison.ungraded_cases)} ungraded)"
         )
 
         2
@@ -277,4 +293,12 @@ defmodule Mix.Tasks.Exagent.Eval do
         0
     end
   end
+
+  defp pass_rate_gate(%{errors: 0, grading_coverage: %{scored: 0}}, _min_rate) do
+    Mix.shell().error("Pass-rate gate has no evaluated attempts or target errors")
+    2
+  end
+
+  defp pass_rate_gate(%{pass_rate: rate}, min_rate) when rate < min_rate, do: 1
+  defp pass_rate_gate(_summary, _min_rate), do: 0
 end

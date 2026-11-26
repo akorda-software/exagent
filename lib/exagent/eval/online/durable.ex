@@ -26,19 +26,20 @@ defmodule ExAgent.Eval.Online.Durable do
   `policy` is a versioned policy reference for the evaluation tool. The
   evaluator has its own wall-time and reviewer token budget. The same
   scoring options as `ExAgent.Eval.Online.start_link/1` apply, including a
-  separate `:content` opt-in for the worker. Configure the same budgets at
-  admission and resolution.
+  separate `:content` opt-in for the worker. The reference must match the
+  evaluator's name and version. Pass the same `:version` here if the queue
+  explicitly sets it. Configure the same budgets at admission and resolution.
   """
   @spec resolve(String.t(), map(), Eval.Evaluator.t(), map(), keyword()) ::
           {:ok, ExAgent.t(), map(), keyword()} | {:error, :unsupported_store_capability}
   def resolve(namespace, ref, evaluator, policy, opts \\ []) do
-    opts = Options.validate!(opts, @label, Online.scoring_options())
+    opts = Options.validate!(opts, @label, [:version | Online.scoring_options()])
     Online.validate_scoring_options!(opts, @label)
 
     Options.check!(Record.text?(namespace), @label, :scope, "a bounded identifier")
 
     Options.check!(
-      Record.reference?(ref) and Eval.valid_evaluator?(evaluator) and ref["id"] == evaluator.name,
+      ref == Online.evaluator_reference!(evaluator, opts, @label),
       @label,
       :evaluator,
       "the evaluator matching the versioned definition"
@@ -77,66 +78,87 @@ defmodule ExAgent.Eval.Online.Durable do
   end
 
   @doc false
-  def validate_delivery!(:memory, _scope), do: :ok
+  def validate_grading_backend!(:memory, _scope), do: :ok
 
-  def validate_delivery!({:durable, %{__struct__: Jobs, namespace: scope}, expires}, scope) do
+  def validate_grading_backend!({:durable, %{__struct__: Jobs, namespace: scope}, expires}, scope) do
     now = System.system_time(:millisecond)
 
     Options.check!(
       Code.ensure_loaded?(Jobs) and is_integer(expires) and expires > now and
         expires <= now + 4_294_967_295,
       "Eval.Online",
-      :delivery,
-      "a Jobs.Durable handle in the queue's scope and a fixed future expiry"
+      :grading_backend,
+      "a Jobs.Durable handle in the queue's scope and a future expiry"
     )
   end
 
-  def validate_delivery!(_, _),
-    do: Options.invalid!("Eval.Online", :delivery, ":memory or {:durable, jobs, expires_at_ms}")
+  def validate_grading_backend!(_, _),
+    do:
+      Options.invalid!(
+        "Eval.Online",
+        :grading_backend,
+        ":memory or {:durable, jobs, expires_at_ms} in the queue's scope"
+      )
 
   @doc false
   def evaluate(jobs, expires, <<nonce::binary-size(16), _::binary>>, sample, opts) do
     evaluator = opts[:evaluator]
     ref = %{"id" => evaluator.name, "version" => opts[:version]}
-    id = Jobs.stable_id(nonce, expires)
     prompt = Jason.encode!(%{"sample" => sample})
 
-    admitted =
-      Scoring.timed(
-        fn ->
-          Jobs.start_bounded(jobs, id, ref, prompt,
-            request_limit: 2,
-            active_time_limit_ms: opts[:timeout_ms] + 10_000
-          )
-        end,
-        opts[:timeout_ms]
+    admit = fn ->
+      Jobs.start_evaluation(jobs, nonce, expires, ref, prompt,
+        request_limit: 2,
+        active_time_limit_ms: opts[:timeout_ms] + 10_000
       )
+    end
 
-    result =
-      case admitted do
-        {:ok, {:ok, ^id}} -> await(jobs, id, expires, false)
-        {:ok, {:error, :conflict}} -> await(jobs, id, expires, false)
-        {:ok, {:error, {:delivery_unconfirmed, ^id}}} -> await(jobs, id, expires, true)
-        {:exit, _} -> await(jobs, id, expires, true)
+    reservation =
+      case Scoring.timed(admit, opts[:timeout_ms]) do
+        {:ok, {:ok, _} = result} -> result
         {:ok, {:error, :full}} -> {:discard, :full}
+        {:ok, {:error, {:delivery_unconfirmed, _}}} -> await_reservation(jobs, nonce, expires)
+        {:exit, _} -> await_reservation(jobs, nonce, expires)
         _ -> {:discard, :job_failed}
       end
 
-    case result do
-      {:ok, result} ->
-        {terminal, grade} = confirmed_grade(result, sample, evaluator)
-        {terminal, grade, {jobs, id}}
-
-      {:discard, _} = discard ->
-        discard
+    with {:ok, {id, reserved_expiry}} <- reservation,
+         {:ok, result} <- await(jobs, id, reserved_expiry) do
+      {terminal, grade} = confirmed_grade(result, sample, evaluator)
+      {terminal, grade, {jobs, id}}
+    else
+      {:ok, :export_reserved} -> :export_reserved
+      {:discard, _} = discard -> discard
     end
   end
 
-  defp await(jobs, id, expires, uncertain?) do
+  # With a lost admission reply, even the original ID may be unknown.
+  # Read by evaluation identity without submitting another admission.
+  defp await_reservation(jobs, nonce, expires) do
     budget = expires - System.system_time(:millisecond)
 
     if budget <= 0 do
-      {:discard, if(uncertain?, do: :delivery_unconfirmed, else: :job_failed)}
+      {:discard, :delivery_unconfirmed}
+    else
+      case Scoring.timed(fn -> Jobs.evaluation_reservation(jobs, nonce) end, min(budget, 1_000)) do
+        {:ok, {:ok, _} = result} ->
+          result
+
+        {:ok, {:error, :expired}} ->
+          {:discard, :job_failed}
+
+        _ ->
+          Process.sleep(100)
+          await_reservation(jobs, nonce, expires)
+      end
+    end
+  end
+
+  defp await(jobs, id, expires) do
+    budget = expires - System.system_time(:millisecond)
+
+    if budget <= 0 do
+      {:discard, :job_failed}
     else
       case Jobs.wait(jobs, id, min(budget, 1_000)) do
         {:ok, %{status: :succeeded, result: result}} ->
@@ -146,15 +168,13 @@ defmodule ExAgent.Eval.Online.Durable do
           {:ok, nil}
 
         {:ok, %{status: status}} when status in @active ->
-          wait_again(jobs, id, expires, false)
+          wait_again(jobs, id, expires)
 
         {:ok, %{status: :recovery_required}} ->
           {:discard, :delivery_unconfirmed}
 
-        {:error, reason}
-        when reason in [:timeout, :unavailable] or
-               (reason == :not_found and uncertain?) ->
-          wait_again(jobs, id, expires, uncertain?)
+        {:error, reason} when reason in [:timeout, :unavailable] ->
+          wait_again(jobs, id, expires)
 
         _ ->
           {:discard, :job_failed}
@@ -162,9 +182,9 @@ defmodule ExAgent.Eval.Online.Durable do
     end
   end
 
-  defp wait_again(jobs, id, expires, uncertain?) do
+  defp wait_again(jobs, id, expires) do
     Process.sleep(100)
-    await(jobs, id, expires, uncertain?)
+    await(jobs, id, expires)
   end
 
   defp confirmed_grade(result, %{"scope" => scope, "run_id" => id} = sample, evaluator) do

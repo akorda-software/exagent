@@ -864,9 +864,16 @@ direct step ID as `:step` to Eval's `judge` and `tool_called` evaluators.
 
 ### Evaluation baselines
 
-Update report consumers to read JSON v3. Versions 1 and 2 load with their
-attempts and summaries, with incomplete comparison provenance. Export with
+Update report consumers to read JSON v3. Versions 1 and 2 load with
+incomplete comparison provenance. Export with
 `version: 1` or `version: 2` for a legacy reader.
+
+All three readers recompute passes and grading coverage from the scores.
+Remove duplicate `{case, attempt}` rows from legacy reports or regenerate
+them. `Report.from_map/1` returns `{:error, {:duplicate_attempt, {case, attempt}}}`.
+Attempts without a target error and without numeric grades have
+`passed: false`. Read `summary.grading_coverage` for scored and total
+attempts without target errors. JUnit marks ungraded attempts as skipped.
 
 Use `version: "rubric-1"` on each custom `Eval.evaluator/3` used by a baseline
 gate. Advance it whenever scoring behavior changes. Use the same option on
@@ -875,10 +882,13 @@ configuration, and `Eval.Case.new/3` for opaque case setup. `Eval.Online`
 can use the evaluator's version when the queue's `:version` is omitted.
 
 Re-run your baseline target with the versioned suite and save the v3 report.
-The paired comparison excludes changed and unverified cases. An enabled
+The paired comparison excludes changed and unverified cases and uses
+only numeric grades and target errors as evidence. An enabled
 `mix exagent.eval --baseline` gate exits 2 if no comparable pairs are
 available. Use `--no-fail-on-regression` to run the absolute pass-rate gate
-on its own. Programmatic callers should handle `:no_comparable_cases`.
+on its own. It also exits 2 if the suite contains no grades or target errors.
+Programmatic callers should handle `:no_comparable_cases` and
+`ungraded_cases`.
 [Testing guide](testing.md#compare-runs-when-the-suite-changes)
 
 ### Evaluation reviewers
@@ -903,7 +913,8 @@ Move evaluation off the terminal path if a callback currently grades inline.
 For text grading, explicitly authorize each text field you pass. Existing
 offline evaluation suites can continue to use the same evaluators.
 Offer the native `Session.chat/4` reply as `{:session, reply}`. Use the
-runtime namespace for the queue scope when the integration compares them.
+runtime namespace as the scope for Server terminal Events. C7 uses the
+authorized source Store's namespace.
 Include `"cancelled_before_start"` in result telemetry consumers that
 enumerate terminal statuses.
 [Online evaluation](testing.md#sample-confirmed-terminals)
@@ -923,8 +934,18 @@ projection version, independently of the evaluator version.
 
 For an existing `exagent_jobs` table, run
 `execute(ExAgent.Jobs.Durable.migration_sql())` in a new host migration.
-Upgrade all collectors for the same worker and evaluator version together.
-Existing jobs and grades remain readable. A result from a candidate that
+The migration adds the reservation index and preserves existing job rows
+and export marks. Upgrade all collectors for the same grading worker
+together. Rename the queue option `:delivery` to `:grading_backend`.
+Use the same effective evaluator version in the queue and in
+`Online.Durable.resolve/5`. When the old queue used an explicit
+`:version`, supply it at resolution too. This keeps the identities of
+existing job reservations. Use the tenant as the queue's `:scope` and
+the grading worker's namespace. Configure `store: Jobs.Durable.store(source)`
+for a source Jobs worker on the same tenant.
+
+Use a refreshed expiry for new evaluation identities. A repeat offer uses
+the first reservation and its original deadline. A result from a candidate that
 already exported its grade can have an empty marker. When reoffering such a
 result during upgrade, deduplicate at the receiver by evaluation ID.
 [Durable evaluation](testing.md#deliver-grading-with-jobs-durable)

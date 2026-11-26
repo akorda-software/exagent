@@ -122,7 +122,8 @@ defmodule ExAgent.Eval.ReportJSON do
   defp portable_map(doc) do
     with {:ok, json} <- Jason.encode(doc, maps: :strict),
          {:ok, map} <- Jason.decode(json),
-         true <- valid_document?(map, map["version"]) do
+         true <- valid_document?(map, map["version"]),
+         :ok <- unique_attempts(map["results"]) do
       {:ok, map}
     else
       _ -> {:error, :invalid_report}
@@ -150,7 +151,8 @@ defmodule ExAgent.Eval.ReportJSON do
     do: {:error, {:unsupported_report_version, v}}
 
   def from_map(%{"format" => "exagent.eval_report", "version" => version} = doc) do
-    if valid_document?(doc, version) do
+    with true <- valid_document?(doc, version),
+         :ok <- unique_attempts(doc["results"]) do
       report = doc["results"] |> Enum.map(&decode_result/1) |> Report.new()
       warnings = for w <- doc["warnings"], do: {:judge_same_model, w["evaluator"]}
       report = put_in(report.summary.warnings, warnings)
@@ -173,7 +175,8 @@ defmodule ExAgent.Eval.ReportJSON do
              Enum.map(doc["evaluators"], &Map.put_new(keys(&1, @evaluator_keys), :version, nil))
        }}
     else
-      {:error, :invalid_report}
+      false -> {:error, :invalid_report}
+      {:error, _} = error -> error
     end
   end
 
@@ -213,6 +216,7 @@ defmodule ExAgent.Eval.ReportJSON do
         run_status: value(@run_statuses, row["run_status"]),
         output: row["output_preview"],
         scores: scores,
+        passed: Result.passed?(row["error"], scores),
         token_coverage: coverage,
         grading: decode_grading(row["grading"])
       })
@@ -236,6 +240,20 @@ defmodule ExAgent.Eval.ReportJSON do
 
   defp unique_rows?(rows, fun),
     do: is_list(rows) and Enum.all?(rows, fun) and Enum.uniq_by(rows, & &1["name"]) == rows
+
+  defp unique_attempts(rows) do
+    Enum.reduce_while(rows, MapSet.new(), fn row, seen ->
+      key = {row["case"], row["attempt"]}
+
+      if MapSet.member?(seen, key),
+        do: {:halt, {:error, {:duplicate_attempt, key}}},
+        else: {:cont, MapSet.put(seen, key)}
+    end)
+    |> case do
+      %MapSet{} -> :ok
+      error -> error
+    end
+  end
 
   defp evaluators?(rows, 3),
     do: is_list(rows) and Enum.all?(rows, &evaluator?(&1, 3)) and Enum.uniq(rows) == rows

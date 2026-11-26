@@ -949,7 +949,8 @@ defmodule ExAgent.ContinuationRuntimeTest do
     cases = [Eval.Case.new("approval", "review", run_opts: opts), Eval.Case.new("text", "finish")]
     report = Eval.run(target, cases)
 
-    assert report.summary.pass_rate == 1.0
+    assert report.summary.pass_rate == 0.0
+    assert report.summary.grading_coverage == %{scored: 0, total: 2}
     assert report.summary.paused_runs == 1
     assert Enum.map(report.results, & &1.run_status) == [:paused, :succeeded]
     assert Eval.Report.format(report) =~ "approval #1"

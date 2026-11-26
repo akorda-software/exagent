@@ -1825,6 +1825,7 @@ recibe `outcome = %{case, output, result, error}` (con `:fixtures`, también `fi
 `known_cost_cents` y `grading` (uso de los modelos de calificación del intento: `input_tokens`,
 `output_tokens`, `token_coverage`, `requests`, `request_coverage`, `cost_cents` y
 `known_cost_cents`, o `nil`). `Report.summary` incluye `runs`, `passed`, `pass_rate`, `errors`,
+`grading_coverage` (`%{scored, total}` entre runs sin error de target),
 `grading_error_runs`, `all_skipped_runs`, `paused_runs`, `evaluators` (`scored`, `errors`,
 `mean`, `pass_rate`), `cases`, `duration_ms` (p50/p95/max), los tokens y su cobertura,
 `requests`/`request_coverage`, `tool_calls`/`tool_call_coverage`, `cost_cents`,
@@ -1840,14 +1841,16 @@ efectivas, plazos, guion, revisor y evaluadores con versión. El target se puede
 cambiar. El host versiona el comportamiento opaco y los evaluadores propios.
 Un dato opaco sin versión deja la procedencia incompleta.
 `comparable_case_count` mide los pares usados. `changed_cases` y
-`unverified_cases` explican exclusiones por cambio verificado o falta de
-evidencia. Si hay nombres en común pero ningún par, el veredicto es
+`unverified_cases` indican cambios verificados y falta de procedencia.
+`ungraded_cases` indica huellas verificadas e iguales sin intentos
+elegibles en alguno de los lados. Si hay nombres en común pero ningún par, el veredicto es
 `:no_comparable_cases`. Sin nombres comunes es `:no_common_cases`.
 `Report.format/1` produce el texto
 de consola o CI sin razones del evaluador ni errores detallados.
 `Report.format/2` los incluye con `include_content: true`.
 `mix exagent.eval --baseline` sale 1 por un veredicto de regresión o una
-regresión significativa y sale 2 si faltan pares comprobados.
+regresión significativa y sale 2 si faltan pares comprobados. El gate
+absoluto sale 2 cuando la suite carece de notas y errores de target.
 `Eval.calibration(report, evaluador, etiquetas)` cruza
 los scores con etiquetas humanas por caso o por `{caso, intento}` y devuelve `{:ok, %{n, tp, fp,
 tn, fn, tpr, tnr, balanced_accuracy, tpr_interval, tnr_interval, abstained, grading_errors,
@@ -1859,8 +1862,10 @@ turno gestionado por separado aporta su acuse. Server marca una cancelación
 de cola con `:cancelled_before_start`. Eval requiere su ID reservado y la
 persistencia confirmada. Un run activo requiere el parcial cancelado o
 el registro C7 confirmado. El worker coteja las referencias C7 por ID, run
-y revisión y exige un cierre sin efectos abiertos. Usa el namespace del
-runtime como scope de la cola cuando coteja ambos.
+y revisión y exige un cierre sin efectos abiertos. El descriptor de origen
+autoriza el namespace C7. Los eventos terminales de Server usan el ámbito
+de la cola. Jobs durables pueden compartir un tenant y tener particiones
+C7 independientes por worker.
 La admisión local reserva una plaza y la clave de deduplicación en una
 operación ETS. La capacidad incluye la tarea activa. Los recibos recientes
 forman una ventana acotada. La identidad reúne ámbito, run, evaluador y versión.
@@ -1871,10 +1876,14 @@ declarado y `call_ref`. El texto se toma solo de los campos autorizados por el
 host. El juez tiene plazo, un intento y límite de salida propios. Sus
 contadores se publican en `grading` con cobertura y calidad.
 
-Opcionalmente `Jobs.Durable` admite el dato observado con una identidad
-derivada de la misma clave y de la caducidad fija de la versión. El evaluador
-se resuelve en el worker del host. Una transacción limita la entrega a un
-job abierto por worker y ámbito, también tras reiniciar la cola.
+`:grading_backend` elige memoria o `Jobs.Durable`. La admisión durable
+reserva una clave derivada de la identidad de evaluación y guarda su primer
+vencimiento. El índice extrae la parte estable de los IDs de Jobs existentes.
+El resolver coteja el nombre y la versión efectiva. Una transacción limita
+la entrega a un job abierto por worker y ámbito, también tras reiniciar
+la cola. La reserva o lápida impide una segunda admisión del mismo ID
+tras vencer. Un acuse de admisión incierto se consulta por la clave
+de evaluación.
 El resultado confirmado alimenta
 `[:exagent, :eval, :online, :result]` y el LogRecord OTLP
 `gen_ai.evaluation.result`. Ambos usan una versión de proyección de ExAgent.
@@ -1913,7 +1922,7 @@ Una nueva oferta conserva esa reserva y evita repetir el envío.
 - El resultado se convierte en texto acotado dentro del proceso del job. JSON inválido, claves duplicadas o un fallo del codificador producen texto `inspect` y mantienen el éxito. Los errores se limitan a 2 048 bytes y los bytes UTF-8 inválidos se sustituyen por `?`. Los binarios que son trozos de otro se copian. El nombre del job debe ser UTF-8 válido.
 - `notify_server` acepta terminales volátiles y usa `job.id` como `:request_id`. Cada lector recibe su resultado y el callback configurado conserva su aviso. Una cancelación efectiva omite el callback.
 - Eval separa la fase de runs y la de puntuación, cada una con su propio plazo, en tasks sin enlace bajo su propio supervisor. Motivo: un evaluador lento no descarta un run terminado y un target que cae no tumba al llamante.
-- Un run fallido no se puntúa, pero conserva el uso de su parcial. Un error de calificación puntúa 0, lleva `error: true` y falla con cualquier umbral; una abstención es `nil`. Un par anidado también es un error.
+- Un run fallido conserva el uso de su parcial y no se puntúa. Un error de calificación puntúa 0, lleva `error: true` y falla con cualquier umbral. Una abstención es `nil`. Un intento sin ninguna nota ni error de target no pasa y queda fuera de la estadística pareada. Un par anidado es un error.
 - En workflows, `judge` y `tool_called` exigen `:step`. Su ausencia falla la calificación antes de invocar al revisor.
 - La fixture cubre el árbol del run: `run_child`, los pasos de un workflow con `root_options: [fixture: f]` y las runs que `:approve` o el `summarize` de Compaction arrancan con `ExAgent.run/3` (fixture ambiente del proceso, `fixture: nil` la desactiva). Un miss o un `:live_model_denied` en una revisión falla cerrado: el approver no escala y `output_validator` no acepta. El primer miss de un intento es su error aunque un tool lo absorba. Motivo: replay no puede aprobar ni pasar nada que no se grabó.
 - La huella v1 incluye `Model.continuation_binding/1` (estático, sin secretos) y excluye `timeout`. Un fallo determinista con todos los requests correctos se graba y lo decide el gate; no se escribe un request fallido, un intento abortado ni un run con más requests admitidos que los que pasaron por la fixture (`:fixture_bypassed`).
@@ -1921,8 +1930,8 @@ Una nueva oferta conserva esa reserva y evita repetir el envío.
 - `mix exagent.eval` sale con 2 ante opciones inválidas, errores de replay o
   grabación y un baseline sin pares comprobados. Sale con 1 por un gate
   ejecutado con resultado negativo. `Report.from_map/1` lee v1–v3 con tablas
-  explícitas y recalcula los agregados desde los intentos. v1 y v2 carecen
-  de procedencia suficiente para el juicio.
+  explícitas, exige unicidad de `{case, attempt}` y recalcula los pases y
+  agregados. v1 y v2 carecen de procedencia suficiente para el juicio.
 - `Report.to_map/2` omite extractos y escribe razones nulas por defecto.
   `include_content: true` habilita esos campos. El informe acota cada
   extracto a 1 KiB y cada razón a 2 KiB. La CLI comparte la proyección y
@@ -2274,6 +2283,29 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Sondas antes y después con stdio y ambas revisiones HTTP.
   Las regresiones cubren dueño perdido, proyección, trazas sin contenido y
   conciliación con un solo efecto en ETS y PostgreSQL privado.
+
+### 2026-11-26 — Identidad durable y evidencia de Eval (ola 18)
+
+- **Problema.** La caducidad creaba varios Jobs para una evaluación. El
+  resolver aceptaba una versión distinta. Un tenant común no permitía usar
+  la partición C7 de su worker de origen. Las abstenciones contaban como
+  pases y el lector JSON admitía intentos duplicados.
+- **Decisión.** La versión efectiva se comprueba al admitir y resolver.
+  `:grading_backend` configura el cómputo y `:delivery` informa del despacho.
+  La reserva existente fija el vencimiento. El descriptor autorizado fija
+  la partición C7. El gate absoluto mide pases demostrados, con cobertura
+  explícita. La estadística pareada usa notas y fallos de target.
+- **Alternativas.** Una tabla de reservas obligaría a copiar claves y
+  conciliar marcas con los Jobs existentes. El índice reutiliza el nonce
+  de su ID y reconoce sus lápidas. Una abstención como fallo pareado
+  aportaría evidencia que el evaluador no observó.
+- **Impacto y migración.** Reaplicar la DDL de Jobs, actualizar colectores
+  juntos y configurar la misma versión efectiva en el resolver. Se
+  conservan filas, marcas y el diario C7. JSON v1–v3 derivan los pases
+  de sus notas y rechazan claves de intento duplicadas.
+- **Evidencia.** Pruebas de Eval, CLI y ETS en la suite offline. PostgreSQL
+  17.4 privado verificó reservas con plazos distintos, marcas heredadas
+  y terminales de dos workers del mismo tenant.
 
 ### 2026-11-26 — Correcciones de QA de la ola 16 (ola 17)
 

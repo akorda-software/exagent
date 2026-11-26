@@ -1,7 +1,8 @@
 defmodule ExAgent.EvalOnlineDurableTest do
   use ExUnit.Case, async: false
 
-  alias ExAgent.{Eval, Store, TestRepo}
+  alias ExAgent.{Continuation, Eval, Store, TestRepo, Tool}
+  alias ExAgent.Continuation.Record
   alias ExAgent.Eval.Online
   alias ExAgent.Jobs.Durable
   alias ExAgent.Models.Test
@@ -25,8 +26,25 @@ defmodule ExAgent.EvalOnlineDurableTest do
     def resolve(namespace, %{"id" => "judge", "version" => "v1"} = ref) do
       evaluator = Agent.get(ExAgent.EvalOnlineDurableTest.Host, &Map.fetch!(&1, namespace))
       policy = %{"id" => "online-eval", "version" => "1"}
-      Online.Durable.resolve(namespace, ref, evaluator, policy, content: true)
+      Online.Durable.resolve(namespace, ref, evaluator, policy, version: "v1", content: true)
     end
+  end
+
+  defmodule SourceA do
+    use ExAgent.Jobs.Durable, queue: :exagent_eval_source
+
+    @impl ExAgent.Jobs.Durable
+    def resolve(_namespace, ref) do
+      tool = Tool.new(name: "source", takes_ctx: false, call: fn _ -> "confirmed" end)
+      Durable.tool(ref, tool, ref)
+    end
+  end
+
+  defmodule SourceB do
+    use ExAgent.Jobs.Durable, queue: :exagent_eval_source
+
+    @impl ExAgent.Jobs.Durable
+    defdelegate resolve(namespace, ref), to: SourceA
   end
 
   setup do
@@ -166,7 +184,11 @@ defmodule ExAgent.EvalOnlineDurableTest do
     stop_supervised!(:recovered)
     stop_supervised!(:oban)
     start_oban()
-    restarted = start_supervised!({Online, opts}, id: :restarted)
+
+    rotated_opts =
+      Keyword.put(opts, :grading_backend, {:durable, ctx.jobs, future_expiry() + 5_000})
+
+    restarted = start_supervised!({Online, rotated_opts}, id: :restarted)
     assert {:ok, :enqueued} = Online.offer(Online.handle(restarted), terminal, content: approved)
     await_seen(restarted)
 
@@ -204,7 +226,8 @@ defmodule ExAgent.EvalOnlineDurableTest do
     assert_receive {:result, %{id: id, score: 1.0}}, 3_000
     assert_receive {:exporting, exporter, ^id}
 
-    concurrent = start_supervised!({Online, opts}, id: :concurrent)
+    rotated = Keyword.put(opts, :grading_backend, {:durable, ctx.jobs, future_expiry() + 5_000})
+    concurrent = start_supervised!({Online, rotated}, id: :concurrent)
     assert {:ok, :enqueued} = Online.offer(Online.handle(concurrent), terminal)
     await_seen(concurrent)
     refute_received {:result, _}
@@ -228,14 +251,17 @@ defmodule ExAgent.EvalOnlineDurableTest do
     refute_received {:delivery, _}
   end
 
-  test "the jobs migration installs the export marker on an existing admission", ctx do
+  test "the jobs migration installs the export marker and reservation index on existing rows",
+       ctx do
     id = Durable.new_id()
     definition = %{"id" => "judge", "version" => "v1"}
 
     assert {:ok, :done} =
              TestRepo.transaction(fn ->
                TestRepo.query!("""
-               CREATE TEMP TABLE exagent_jobs (LIKE public.exagent_jobs INCLUDING ALL)
+               CREATE TEMP TABLE exagent_jobs
+               (LIKE public.exagent_jobs INCLUDING DEFAULTS INCLUDING CONSTRAINTS,
+                PRIMARY KEY (scope, id))
                ON COMMIT DROP
                """)
 
@@ -246,11 +272,101 @@ defmodule ExAgent.EvalOnlineDurableTest do
 
                for _ <- 1..2, do: TestRepo.query!(Durable.migration_sql())
 
+               assert [[true]] =
+                        TestRepo.query!(
+                          "SELECT to_regclass('pg_temp.exagent_jobs_scope_nonce') IS NOT NULL"
+                        ).rows
+
                assert {:ok, ^original} = Durable.status(ctx.jobs, id)
                assert export_state(ctx.jobs, id) == nil
                assert {:ok, ^id} = Durable.start(ctx.jobs, id, definition, "legacy prompt")
                :done
              end)
+  end
+
+  test "a timed-out admission reads the committed reservation under a different deadline", ctx do
+    terminal = {:run, ExAgent.run(ExAgent.new(model: %Test{label: "ok"}), "task")}
+    opts = options(ctx)
+    first = start_supervised!({Online, opts}, id: :first)
+
+    assert {:ok, :enqueued} =
+             Online.offer(Online.handle(first), terminal, content: %{output: "ok"})
+
+    assert [[%{"job_id" => job} = args]] = admitted(ctx.namespace)
+    stop_supervised!(:first)
+    assert %{success: 1} = Oban.drain_queue(@oban, queue: :exagent_eval_test)
+    assert_receive {:reviewed, _}
+    assert export_state(ctx.jobs, job) == nil
+
+    rotated =
+      Keyword.merge(opts,
+        grading_backend: {:durable, ctx.jobs, future_expiry() + 5_000},
+        timeout_ms: 300
+      )
+
+    collector = start_supervised!({Online, rotated}, id: :rotated)
+
+    assert {:ok, :done} =
+             TestRepo.transact(fn ->
+               TestRepo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+                 ctx.jobs.scope
+               ])
+
+               assert {:ok, :enqueued} = Online.offer(Online.handle(collector), terminal)
+               assert_receive {:result, %{label: "pass"}}, 3_000
+               assert [[^args]] = admitted(ctx.namespace)
+               {:ok, :done}
+             end)
+
+    await_seen(collector)
+    assert export_state(ctx.jobs, job) == "dispatched"
+    refute_received {:reviewed, _}
+  end
+
+  test "legacy reservations with overlapping deadlines preserve any committed export claim",
+       ctx do
+    assert {:ok, %{run_id: run_id}} =
+             outcome = ExAgent.run(ExAgent.new(model: %Test{label: "ok"}), "task")
+
+    ref = %{"id" => "judge", "version" => "v1"}
+
+    <<nonce::binary-size(16), _::binary>> =
+      :crypto.hash(:sha256, :erlang.term_to_binary({ctx.namespace, run_id, "judge", "v1"}))
+
+    sample = %{
+      scope: ctx.namespace,
+      run_id: run_id,
+      source: "run",
+      status: "succeeded",
+      content: %{output: "ok"},
+      tools: [],
+      tools_complete: false,
+      trace: nil,
+      response_id: nil
+    }
+
+    prompt = Jason.encode!(%{sample: sample})
+    expiry = future_expiry()
+    first = Durable.stable_id(nonce, expiry)
+    later = Durable.stable_id(nonce, expiry + 500)
+    for id <- [first, later], do: assert({:ok, ^id} = Durable.start(ctx.jobs, id, ref, prompt))
+
+    assert %{success: 2} = Oban.drain_queue(@oban, queue: :exagent_eval_test)
+    assert_receive {:reviewed, _}
+    assert_receive {:reviewed, _}
+    assert {:ok, :claimed} = Durable.claim_result_export(ctx.jobs, later)
+
+    opts = Keyword.put(options(ctx), :grading_backend, {:durable, ctx.jobs, expiry + 1_000})
+    collector = start_supervised!({Online, opts})
+    assert {:ok, :enqueued} = Online.offer(Online.handle(collector), {:run, outcome})
+    await_seen(collector)
+
+    assert Enum.sort(for [%{"job_id" => id}] <- admitted(ctx.namespace), do: id) ==
+             Enum.sort([first, later])
+
+    refute_received {:result, _}
+    assert export_state(ctx.jobs, first) == nil
+    assert export_state(ctx.jobs, later) == "sending"
   end
 
   test "a raw transport reply cannot acknowledge a durable export", ctx do
@@ -285,6 +401,58 @@ defmodule ExAgent.EvalOnlineDurableTest do
     refute_received {:delivery, _}
   end
 
+  test "two source workers use their authorized C7 partitions and a shared grading scope", ctx do
+    ref = %{"id" => "source", "version" => "1"}
+
+    origins =
+      for worker <- [SourceA, SourceB] do
+        source = Durable.new(worker, ctx.namespace, oban: @oban)
+        id = Durable.new_id()
+        assert {:ok, ^id} = Durable.start(source, id, ref, "{}")
+        {Durable.store(source), id}
+      end
+
+    assert %{success: 2} = Oban.drain_queue(@oban, queue: :exagent_eval_source)
+
+    [{store_a, receipt_a}, {store_b, receipt_b}] =
+      for {store, id} <- origins do
+        assert {:ok, %{status: :completed, record: record}} =
+                 Continuation.get(store, id, diagnostics: true)
+
+        {store, record |> Record.runtime_reference(id) |> Map.put(:namespace, store.namespace)}
+      end
+
+    refute store_a.namespace == store_b.namespace
+    refute store_a.namespace == ctx.namespace
+
+    assert_raise ArgumentError, ~r/grading_backend/, fn ->
+      Online.start_link(Keyword.merge(options(ctx), scope: store_a.namespace, store: store_a))
+    end
+
+    for {{store, receipt}, elsewhere} <- [
+          {{store_a, receipt_a}, receipt_b},
+          {{store_b, receipt_b}, receipt_a}
+        ] do
+      opts = Keyword.put(options(ctx), :store, store)
+      collector = start_supervised!({Online, opts}, id: store.namespace)
+      queue = Online.handle(collector)
+
+      assert {:error, :scope_mismatch} = Online.offer(queue, {:continuation, elsewhere})
+
+      assert {:ok, :enqueued} =
+               Online.offer(queue, {:continuation, receipt}, content: %{output: "ok"})
+
+      assert %{success: 1} = drain_grades()
+
+      run_id = receipt.run_id
+      scope = ctx.namespace
+
+      assert_receive {:result,
+                      %{scope: ^scope, source: "continuation", run_id: ^run_id, label: "pass"}},
+                     3_000
+    end
+  end
+
   defp start_oban do
     start_supervised!({Oban, name: @oban, repo: TestRepo, prefix: @prefix, testing: :manual},
       id: :oban
@@ -299,8 +467,24 @@ defmodule ExAgent.EvalOnlineDurableTest do
       sample_rate: 1.0,
       capacity: 1,
       content: true,
-      delivery: {:durable, ctx.jobs, System.system_time(:millisecond) + 15_000}
+      grading_backend: {:durable, ctx.jobs, future_expiry()}
     ]
+  end
+
+  defp future_expiry, do: System.system_time(:millisecond) + 15_000
+
+  defp drain_grades(attempts \\ 50)
+  defp drain_grades(0), do: flunk("grading job was not admitted")
+
+  defp drain_grades(attempts) do
+    case Oban.drain_queue(@oban, queue: :exagent_eval_test) do
+      %{success: 0, failure: 0} ->
+        Process.sleep(20)
+        drain_grades(attempts - 1)
+
+      stats ->
+        stats
+    end
   end
 
   defp log_id(%{"resourceLogs" => [%{"scopeLogs" => [%{"logRecords" => [log]}]}]}) do

@@ -48,8 +48,10 @@ defmodule ExAgent.Eval do
   evaluator's threshold (default `1.0`, so a boolean must be `true`). Build one
   with `evaluator/3` or use the built-ins: `equals/1`, `contains/1`,
   `matches/2`, `tool_called/2` and `judge/1`. A case whose run fails, raises or
-  times out gets no scores and does not pass; an evaluator that raises scores
-  `0`.
+  times out gets no scores and does not pass. An evaluator that raises scores
+  `0`. A successful attempt passes when it has at least one numeric score
+  and every numeric score passes. Coverage is available in
+  `report.summary.grading_coverage`.
 
   ## Grading usage
 
@@ -668,7 +670,7 @@ defmodule ExAgent.Eval do
       output: outcome.output,
       error: outcome.error,
       scores: scores,
-      passed: is_nil(outcome.error) and Enum.all?(scores, &(&1.passed != false)),
+      passed: Result.passed?(outcome.error, scores),
       duration_ms: outcome.duration_ms,
       tool_calls: count(Map.get(result, :tool_calls)),
       grading: scored |> Enum.map(&elem(&1, 1)) |> Enum.reject(&is_nil/1) |> Accounting.combine()

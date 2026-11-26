@@ -2,6 +2,10 @@ if Code.ensure_loaded?(Oban) do
   defmodule ExAgent.Jobs.Durable.Storage do
     @moduledoc false
 
+    # Durable IDs encode eight expiry bytes followed by the admission nonce.
+    # Index the nonce in existing receipts too, including pruned tombstones.
+    @job_nonce "substring(decode(translate(substring(id from 5), '-_', '+/'), 'base64') from 9)"
+
     # A queue row may be pruned independently of the C7 record. This small
     # admission receipt outlives both Oban retries and a Server process.
     def migration_sql do
@@ -22,6 +26,8 @@ if Code.ensure_loaded?(Oban) do
         );
         ALTER TABLE exagent_jobs ADD COLUMN IF NOT EXISTS result_export text
           CHECK (result_export IN ('sending', 'dispatched'));
+        CREATE INDEX IF NOT EXISTS exagent_jobs_scope_nonce
+          ON exagent_jobs (scope, (#{@job_nonce}));
       END;
       $jobs$
       """
@@ -35,6 +41,26 @@ if Code.ensure_loaded?(Oban) do
       with {:ok, _} <-
              query(h, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [h.scope]),
            do: :ok
+    end
+
+    def evaluation_reservation(h, nonce) do
+      # Older collectors could admit the same evaluation with different
+      # deadlines. Honor any export mark. Otherwise select the earliest expiry
+      # consistently, even once it expires. A pruned receipt still owns its ID.
+      sql = """
+      SELECT id, expires_at, phase <> 'pruned' AND expires_at > #{@now},
+             result_export IS NOT NULL AS export_reserved
+      FROM exagent_jobs WHERE scope = $1 AND #{@job_nonce} = $2
+      ORDER BY export_reserved DESC, expires_at, id LIMIT 1
+      """
+
+      case query(h, sql, [h.scope, nonce]) do
+        {:ok, %{rows: [[_, _, _, true]]}} -> {:ok, :export_reserved}
+        {:ok, %{rows: [[id, expires, true, false]]}} -> {:ok, {id, expires}}
+        {:ok, %{rows: [[_, _, false, false]]}} -> {:error, :expired}
+        {:ok, %{rows: []}} -> {:error, :not_found}
+        error -> error
+      end
     end
 
     def insert(h, id, spec, expires) do

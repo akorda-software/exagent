@@ -212,11 +212,12 @@ defmodule ExAgent.EvalTest do
       check = Eval.evaluator("grade", & &1.output, threshold: threshold)
       report = Eval.run(target, cases ++ controls, evaluators: [check])
 
-      assert %{passed: 2, errors: 0, all_skipped_runs: 1} = report.summary
+      assert %{passed: 1, errors: 0, all_skipped_runs: 1} = report.summary
       assert %{scored: 5, errors: 4} = report.summary.evaluators["grade"]
       assert Report.format(report) =~ "grading errors 4"
 
       {invalid, [skip, pass]} = Enum.split(report.results, length(cases))
+      refute skip.passed
       assert [%{passed: nil, score: nil, reason: "missing reference"}] = skip.scores
       assert [%{passed: true, score: 1.0, reason: nil}] = pass.scores
 
@@ -258,10 +259,10 @@ defmodule ExAgent.EvalTest do
     candidate = Eval.run(target, [Case.new("answer", "A?")], options)
 
     assert base.summary.all_skipped_runs == 0
-    assert candidate.summary.pass_rate == 1.0
+    assert candidate.summary.pass_rate == 0.0
     assert candidate.summary.all_skipped_runs == 2
 
-    assert %{common_case_pass_rate_delta: 1.0, changed_cases: ["answer"], improved: []} =
+    assert %{common_case_pass_rate_delta: +0.0, changed_cases: ["answer"], improved: []} =
              Report.compare(base, candidate)
 
     assert Report.format(candidate) =~ "Runs where every evaluator skipped: 2"
@@ -554,7 +555,10 @@ defmodule ExAgent.EvalTest do
     :erlang.garbage_collect(runner.pid)
     {:binary, refs} = Process.info(runner.pid, :binary)
     send(worker, :finish)
-    assert Task.await(runner).summary.passed == 14
+
+    assert %{runs: 14, errors: 0, grading_coverage: %{scored: 0, total: 14}} =
+             Task.await(runner).summary
+
     refute Enum.any?(refs, fn {_, size, _} -> size == bytes end)
   end
 
@@ -595,7 +599,7 @@ defmodule ExAgent.EvalTest do
     report = Task.await(runner)
 
     refute Enum.any?(refs, fn {_, size, _} -> size == bytes end)
-    assert report.summary.passed == 24
+    assert %{runs: 24, errors: 0, grading_coverage: %{scored: 0, total: 24}} = report.summary
     assert Enum.map(report.results, & &1.output) == Enum.map(suite, & &1.input)
 
     assert Enum.all?(report.results, fn r ->
@@ -730,7 +734,7 @@ defmodule ExAgent.EvalTest do
              )
 
     assert Enum.all?(report.results, &(&1.scores == []))
-    assert report.summary.passed == 2
+    assert %{passed: 0, grading_coverage: %{scored: 0, total: 2}} = report.summary
     assert report.summary.errors == 12
     assert report.summary.input_tokens == 16
   end
@@ -1739,9 +1743,10 @@ defmodule ExAgent.EvalTest do
 
       for evaluators <- [[], [original]] do
         report = Eval.run(target, cases, evaluators: evaluators)
+        passed = if evaluators == [], do: 0, else: 3
 
         assert %{
-                 passed: 3,
+                 passed: ^passed,
                  errors: 0,
                  input_tokens: 5,
                  output_tokens: 7,
@@ -1983,7 +1988,8 @@ defmodule ExAgent.EvalTest do
     test "all shared cases count, including unchanged cases and failed attempts" do
       target = fn input, _ -> {:ok, %{output: input}} end
       cases = [Case.new("variable", "sometimes"), Case.new("stable", "always")]
-      base = Eval.run(target, cases)
+      evaluators = [Eval.matches(~r/\S/)]
+      base = Eval.run(target, cases, evaluators: evaluators)
       attempts = :atomics.new(1, [])
 
       candidate =
@@ -1998,6 +2004,7 @@ defmodule ExAgent.EvalTest do
               target.(input, opts)
           end,
           cases,
+          evaluators: evaluators,
           repeat: 2
         )
 
@@ -2012,11 +2019,14 @@ defmodule ExAgent.EvalTest do
       shared = for name <- ~w(a b c), do: Case.new(name, name)
       ok = {:ok, %{output: "ok"}}
       miss = {:error, :miss}
+      evaluators = [Eval.matches(~r/ok/)]
 
       base =
-        Eval.run(fn input, _ -> if input == "a", do: ok, else: miss end, [
-          Case.new("old", "old") | shared
-        ])
+        Eval.run(
+          fn input, _ -> if input == "a", do: ok, else: miss end,
+          [Case.new("old", "old") | shared],
+          evaluators: evaluators
+        )
 
       attempts = :atomics.new(1, [])
 
@@ -2027,6 +2037,7 @@ defmodule ExAgent.EvalTest do
             _, _ -> if rem(:atomics.add_get(attempts, 1, 1), 3) == 1, do: ok, else: miss
           end,
           shared ++ [Case.new("new", "new")],
+          evaluators: evaluators,
           repeat: 3,
           concurrency: 1
         )
@@ -2089,7 +2100,9 @@ defmodule ExAgent.EvalTest do
       end
 
       report =
-        Eval.run(target, [Case.new("linked", "linked"), Case.new("ok", "Capital of France?")])
+        Eval.run(target, [Case.new("linked", "linked"), Case.new("ok", "Capital of France?")],
+          evaluators: [Eval.matches(~r/Paris/)]
+        )
 
       assert [%{error: {:exit, :boom}, passed: false}, %{error: nil, passed: true}] =
                report.results
@@ -2141,7 +2154,15 @@ defmodule ExAgent.EvalTest do
 
       cases = for name <- ~w(target ungraded wrong skip ok), do: Case.new(name, name)
       report = Eval.run(target, cases, evaluators: checks, repeat: 2)
-      assert %{runs: 10, errors: 2, passed: 4, grading_error_runs: 2} = report.summary
+
+      assert %{
+               runs: 10,
+               errors: 2,
+               passed: 2,
+               grading_error_runs: 2,
+               grading_coverage: %{scored: 6, total: 8}
+             } = report.summary
+
       assert Report.format(report) =~ "target errors: 2, runs with grading errors: 2"
     end
 
@@ -2444,7 +2465,13 @@ defmodule ExAgent.EvalTest do
     end
 
     fixed = Case.new("override", "ok", run_opts: [message_history: []])
-    report = Eval.run(agent, [fixed], run_opts: [message_history: ["overridden"]])
+
+    report =
+      Eval.run(agent, [fixed],
+        run_opts: [message_history: ["overridden"]],
+        evaluators: [grader]
+      )
+
     assert report.summary.passed == 1
     assert_received :model_request
   end

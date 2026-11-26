@@ -566,7 +566,8 @@ defmodule ExAgent.SequenceRunTest do
       resume = fn reference, opts -> Composition.resume(definition, reference, opts) end
       cases = [ExAgent.Eval.Case.new("completed sequence", result.continuation)]
       report = ExAgent.Eval.run(resume, cases, run_opts: [continuation: c.config])
-      assert [%{passed: true, output: "B", requests: 2, run_status: :succeeded}] = report.results
+      assert [%{passed: false, output: "B", requests: 2, run_status: :succeeded}] = report.results
+      assert report.summary.grading_coverage == %{scored: 0, total: 1}
       assert report.summary.token_coverage == %{input: :complete, output: :partial}
       assert report.summary.cost_cents == unquote(total)
       assert report.summary.known_cost_cents == unquote(known)

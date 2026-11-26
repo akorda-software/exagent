@@ -985,6 +985,21 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Generated chat and evaluation
 
+- Eval counts an attempt as passing only with a numeric grade and no
+  failed criterion or target error. Read `summary.grading_coverage` for
+  scored and total attempts without target errors. JUnit marks ungraded
+  attempts as skipped. Paired comparisons exclude them, and the CLI exits 2
+  when the active gate lacks evidence. JSON v1–v3 derive passes from scores
+  and reject duplicate `{case, attempt}` rows. Regenerate reports with
+  duplicate rows. [Migration](guides/migration.md#evaluation-baselines)
+
+- Eval Online uses `:grading_backend` to select Jobs or in-memory grading.
+  Set the same effective evaluator version in the queue and its resolver.
+  Reapply `Jobs.Durable.migration_sql/0` to index existing reservations.
+  They retain their original deadline and export claim. Use the tenant for
+  the grading scope and the authorized source Store for C7 references.
+  [Migration](guides/migration.md#durable-evaluation-exports)
+
 - Eval baseline comparisons require a verified case digest on both sides.
   Use `:version` for custom evaluators and opaque case or built-in evaluator
   configuration. `Eval.Online` can reuse the evaluator's version. JSON v3
@@ -1028,8 +1043,8 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - Offer the native `Session.chat/4` reply as `{:session, reply}`. Server
   queued cancellations carry `payload.status: :cancelled_before_start`.
   Eval samples that terminal when it has a reserved run ID and confirmed
-  persistence. Use the runtime namespace as the evaluation scope when
-  correlating events and C7 references. [Migration](guides/migration.md#evaluation-reviewers)
+  persistence. Server terminal Events use the evaluation scope. C7
+  references use the source Store namespace. [Migration](guides/migration.md#evaluation-reviewers)
 
 - Durable `Eval.Online` reserves telemetry and OTLP dispatch once per job,
   including after restart. Reapply `Jobs.Durable.migration_sql/0` in a host

@@ -348,7 +348,7 @@ defmodule ExAgent.EvalFixtureTest do
       drift = ten ++ ~w(--min-pass-rate 0.0 --baseline original.json)
 
       assert capture_io(:stderr, fn -> assert runner.(drift) == 2 end) =~
-               "Baseline gate has no comparable case pairs (1 changed, 0 unverified)"
+               "Baseline gate has no comparable case pairs (1 changed, 0 unverified, 0 ungraded)"
 
       assert runner.(drift ++ ~w(--no-fail-on-regression)) == 0
 
@@ -358,7 +358,8 @@ defmodule ExAgent.EvalFixtureTest do
 
       assert capture_io(:stderr, fn ->
                assert runner.(~w(--baseline legacy.json --min-pass-rate 0.0 --repeat 10)) == 2
-             end) =~ "Baseline gate has no comparable case pairs (0 changed, 1 unverified)"
+             end) =~
+               "Baseline gate has no comparable case pairs (0 changed, 1 unverified, 0 ungraded)"
     end)
   end
 
@@ -416,6 +417,43 @@ defmodule ExAgent.EvalFixtureTest do
     on_exit(fn -> if old, do: System.put_env("CI", old), else: System.delete_env("CI") end)
     System.put_env("CI", "true")
     assert Mix.Tasks.Exagent.Eval.execute(["--record"]) == 2
+  end
+
+  @tag :tmp_dir
+  test "the CLI exits 2 when every evaluation abstains", %{tmp_dir: dir} do
+    File.cd!(dir, fn ->
+      File.mkdir_p!("evals")
+
+      File.write!("evals/abstention_eval.exs", """
+      defmodule AbstentionEvalSuite do
+        use ExAgent.Eval.Suite, name: "abstention"
+        alias ExAgent.{Eval, Models.Test}
+        def cases, do: [Eval.Case.new("answer", "task")]
+        def target(_), do: ExAgent.new(model: %Test{label: "answer"})
+        def evaluators, do: [Eval.equals()]
+      end
+      """)
+
+      runner = &mix_eval(&1, AbstentionEvalSuite)
+
+      assert capture_io(:stderr, fn ->
+               assert runner.(
+                        ~w(--record --allow-ci-record --min-pass-rate 0.0 --save abstentions.json)
+                      ) == 2
+             end) =~ "Pass-rate gate has no evaluated attempts or target errors"
+
+      assert capture_io(:stderr, fn ->
+               assert runner.(~w(--baseline abstentions.json --format junit)) == 2
+             end) =~ "1 ungraded"
+
+      junit =
+        capture_io(fn ->
+          assert runner.(~w(--min-pass-rate 0.0 --format junit)) == 2
+        end)
+
+      assert junit =~ ~s(tests="1" failures="0" skipped="1")
+      assert junit =~ "<skipped/>"
+    end)
   end
 
   @tag :tmp_dir
@@ -551,6 +589,8 @@ defmodule ExAgent.EvalFixtureTest do
       assert length(Path.wildcard("evals/fixtures/*.json")) == 3
       assert mix_eval(~w(--min-pass-rate 0.3), FailingCasesSuite) == 0
       assert mix_eval([], FailingCasesSuite) == 1
+      assert mix_eval(~w(--only bad), FailingCasesSuite) == 1
+      assert mix_eval(~w(--only ungraded), FailingCasesSuite) == 1
 
       # record_missing cannot read a cassette: a fixture error, not a gate failure.
       [path | _] = Path.wildcard("evals/fixtures/*.json")
@@ -841,7 +881,9 @@ defmodule ExAgent.EvalFixtureTest do
         Eval.run(target, [Case.new("absorbed", "go")], fixtures: [dir: dir, mode: mode])
       end
 
-    assert [[%{passed: true}], [%{passed: false, error: error}]] = Enum.map(runs, & &1.results)
+    assert [[%{error: nil, output: "done"}], [%{passed: false, error: error}]] =
+             Enum.map(runs, & &1.results)
+
     assert fixture_miss?(error)
   end
 

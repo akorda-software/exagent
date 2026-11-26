@@ -174,9 +174,9 @@ if Code.ensure_loaded?(Oban) do
     end
 
     @doc """
-    Idempotent SQL for the host's admission table. Before enabling durable
-    online evaluation on an existing installation, run it in a host migration
-    to add the result export marker to existing job rows.
+    Idempotent SQL for the host's admission table. Run it in a host migration
+    before upgrading durable online evaluation. It installs the export
+    marker and the index used to find reservations by evaluation identity.
     """
     @spec migration_sql() :: String.t()
     defdelegate migration_sql(), to: Storage
@@ -215,8 +215,11 @@ if Code.ensure_loaded?(Oban) do
     def start(h, id, ref, prompt, opts \\ []), do: start_job(h, id, ref, prompt, opts, :unbounded)
 
     @doc false
-    def start_bounded(h, id, ref, prompt, opts),
-      do: start_job(h, id, ref, prompt, opts, :one_outstanding)
+    def start_evaluation(h, nonce, expires, ref, prompt, opts),
+      do: start_job(h, stable_id(nonce, expires), ref, prompt, opts, {:evaluation, nonce})
+
+    @doc false
+    defdelegate evaluation_reservation(h, nonce), to: Storage
 
     defp start_job(h, id, ref, prompt, opts, admission) do
       opts =
@@ -259,22 +262,35 @@ if Code.ensure_loaded?(Oban) do
       }
 
       with {:ok, expires} <- expiry(id), :ok <- Storage.fixed_repo(h) do
-        h.repo.transact(fn ->
-          with :ok <- serialize_admission(h, admission) do
-            case Storage.insert(h, id, spec, expires) do
-              {:ok, :existing} -> {:ok, id}
-              {:ok, :new} -> with :ok <- check_room(h, admission), do: enqueue(h, id)
-              error -> error
-            end
-          end
-        end)
+        h.repo.transact(fn -> admit(h, id, spec, expires, admission) end)
       end
     rescue
       DBConnection.ConnectionError -> {:error, {:delivery_unconfirmed, id}}
     end
 
-    defp serialize_admission(_h, :unbounded), do: :ok
-    defp serialize_admission(h, :one_outstanding), do: Storage.lock_scope(h)
+    defp admit(h, id, spec, expires, {:evaluation, nonce}) do
+      with :ok <- Storage.lock_scope(h) do
+        case evaluation_reservation(h, nonce) do
+          {:error, :not_found} ->
+            with {:ok, ^id} <- insert_and_enqueue(h, id, spec, expires, :one_outstanding),
+                 do: {:ok, {id, expires}}
+
+          reservation ->
+            reservation
+        end
+      end
+    end
+
+    defp admit(h, id, spec, expires, :unbounded),
+      do: insert_and_enqueue(h, id, spec, expires, :unbounded)
+
+    defp insert_and_enqueue(h, id, spec, expires, admission) do
+      case Storage.insert(h, id, spec, expires) do
+        {:ok, :existing} -> {:ok, id}
+        {:ok, :new} -> with :ok <- check_room(h, admission), do: enqueue(h, id)
+        error -> error
+      end
+    end
 
     defp check_room(_h, :unbounded), do: :ok
 

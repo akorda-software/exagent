@@ -11,7 +11,8 @@ that match the installed version.
   `deps/exagent/docs/guides/memory.md` for a tool-call script. Keep tests offline.
 - For bounded conversation updates, attach with `Server.attach/3` and
   `delivery: :demand` before reading the history page. Read batches using
-  `Server.events_since/3` and follow the notice and cursor contract in
+  `Server.events_since/3` and acknowledge the applied cursor and notice with
+  `Server.ack_events/4`. Follow the notice and cursor contract in
   `deps/exagent/docs/guides/runtime-and-events.md`. Pass `stream_text: true`
   to receive provisional text. Keep the admission receipt before following its
   run. `Server.resume/2` uses the stored input and run identity.
@@ -31,9 +32,14 @@ that match the installed version.
 - Use `Sandbox.tools/2` with a host-selected backend and scope. Review
   execution tools through the ordinary approval flow. See
   `deps/exagent/docs/guides/tools-and-output.md`.
-- Offer confirmed terminals to `Eval.Online`. Use `Eval.Online.Durable`
-  when resolving evaluators through durable Jobs. See
+- Offer confirmed terminals to `Eval.Online`. Set `:grading_backend`
+  for durable Jobs and bind the effective version in `Eval.Online.Durable`.
+  For C7, configure the authorized source Store. See
   `deps/exagent/docs/guides/testing.md`.
 - Apply the PostgreSQL v3 migration before enabling `segments: true` on the
   Store descriptor. Use that descriptor on every reader of segmented records.
   See `deps/exagent/docs/guides/migration.md`.
+- Apply PostgreSQL Store migration 4 before C7 writes or run listings. Use
+  `ExAgent.Store.Postgres.rebuild_run_headers/1` for existing journals.
+  Inspect an authorized run with `ExAgent.Continuation.get/3` and
+  `diagnostics: true` when you need its stored body.

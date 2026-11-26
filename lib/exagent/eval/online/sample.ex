@@ -12,20 +12,22 @@ defmodule ExAgent.Eval.Online.Sample do
   @tool_limit 64
   @fields ~w(input output expected transcript)
 
-  def terminal({:run, outcome}, _scope), do: from_result(outcome, "run")
+  def terminal({:run, outcome}, _queue), do: from_result(outcome, "run")
 
-  def terminal({:server, %Event{} = event}, scope), do: from_event(event, scope)
-  def terminal({:server, outcome}, _scope), do: from_result(outcome, "server")
+  def terminal({:server, %Event{} = event}, queue), do: from_event(event, queue.scope)
+  def terminal({:server, outcome}, _queue), do: from_result(outcome, "server")
 
-  def terminal({:session, outcome}, _scope), do: from_result(outcome, "session")
+  def terminal({:session, outcome}, _queue), do: from_result(outcome, "session")
 
-  def terminal({:session, {:ok, _shared, _next}, {:continuation, ref}}, scope),
-    do: pending(ref, scope, "session")
+  def terminal({:session, {:ok, _shared, _next}, {:continuation, ref}}, queue),
+    do: pending(ref, queue.store_namespace, "session")
 
-  def terminal({:session, {:ok, _shared, _next}, outcome}, _scope),
+  def terminal({:session, {:ok, _shared, _next}, outcome}, _queue),
     do: from_result(outcome, "session")
 
-  def terminal({:continuation, ref}, scope), do: pending(ref, scope, "continuation")
+  def terminal({:continuation, ref}, queue),
+    do: pending(ref, queue.store_namespace, "continuation")
+
   def terminal(_, _), do: {:error, :unconfirmed_terminal}
 
   defp from_result(
@@ -93,23 +95,26 @@ defmodule ExAgent.Eval.Online.Sample do
       else: {:error, :unconfirmed_terminal}
   end
 
-  defp pending(ref, scope, source) when is_map(ref) do
+  defp pending(ref, namespace, source) when is_map(ref) do
     id = value(ref, :id)
     record_id = value(ref, :record_id)
     run_id = value(ref, :run_id)
     revision = value(ref, :revision)
 
     cond do
-      value(ref, :namespace) not in [nil, scope] ->
+      value(ref, :version) != 1 or not Enum.all?([id, record_id, run_id], &Record.text?/1) or
+          revision not in 1..9_223_372_036_854_775_807 ->
+        {:error, :unconfirmed_terminal}
+
+      is_nil(namespace) ->
+        {:error, :no_continuation_store}
+
+      value(ref, :namespace) not in [nil, namespace] ->
         {:error, :scope_mismatch}
 
-      value(ref, :version) == 1 and Enum.all?([id, record_id, run_id], &Record.text?/1) and
-          revision in 1..9_223_372_036_854_775_807 ->
+      true ->
         {:ok, %{"run_id" => :binary.copy(run_id), "source" => source},
          {:binary.copy(id), :binary.copy(record_id), revision}}
-
-      true ->
-        {:error, :unconfirmed_terminal}
     end
   end
 
@@ -154,10 +159,12 @@ defmodule ExAgent.Eval.Online.Sample do
 
   defp durable_status(_), do: nil
 
-  def build(sample, scope, opts, config) do
+  def build(sample, receipt, opts, config) do
+    namespace = if receipt, do: config.store_namespace, else: config.scope
+
     with {:ok, response_id} <- response_id(opts[:response_id]),
          {:ok, content} <- content(opts[:content], config.content, config.max_content_bytes),
-         {:ok, {tools, complete?}} <- tools(opts[:tools], scope, sample["run_id"]) do
+         {:ok, {tools, complete?}} <- tools(opts[:tools], namespace, sample["run_id"]) do
       trace =
         opts
         |> Keyword.get_lazy(:trace_context, &OpenTelemetry.capture_context/0)
@@ -167,7 +174,7 @@ defmodule ExAgent.Eval.Online.Sample do
        sample
        |> Map.put_new("status", nil)
        |> Map.merge(%{
-         "scope" => scope,
+         "scope" => config.scope,
          "response_id" => response_id,
          "content" => content,
          "tools" => tools,

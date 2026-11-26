@@ -15,7 +15,13 @@ defmodule ExAgent.EvalStatisticsTest do
       outcomes
       |> Enum.with_index(1)
       |> Enum.map(fn {passed, attempt} ->
-        %Result{case: name, attempt: attempt, passed: passed == :pass, error: error(passed)}
+        %Result{
+          case: name,
+          attempt: attempt,
+          passed: passed == :pass,
+          error: error(passed),
+          scores: score(passed)
+        }
       end)
     end)
     |> Report.new()
@@ -24,6 +30,10 @@ defmodule ExAgent.EvalStatisticsTest do
 
   defp error(:error), do: :timeout
   defp error(_), do: nil
+
+  defp score(:pass), do: [%{name: "criterion", passed: true, score: 1.0, reason: nil}]
+  defp score(:fail), do: [%{name: "criterion", passed: false, score: 0.0, reason: nil}]
+  defp score(:error), do: []
 
   defp cases(n, outcomes), do: for(i <- 1..n, do: {"case-#{i}", outcomes})
 
@@ -164,6 +174,83 @@ defmodule ExAgent.EvalStatisticsTest do
            } = Report.compare(baseline, regression)
   end
 
+  test "an abstention leaves no paired evidence and cannot add a pass" do
+    entry = Case.new("answer", "task")
+    criterion = Eval.evaluator("criterion", & &1.output, version: "rubric-1")
+
+    eval = fn answer ->
+      Eval.run(fn _, _ -> {:ok, %{output: answer}} end, [entry], evaluators: [criterion])
+    end
+
+    skipped = eval.(:skip)
+    assert [%{passed: false}] = skipped.results
+
+    assert %{passed: 0, pass_rate: +0.0, grading_coverage: %{scored: 0, total: 1}} =
+             skipped.summary
+
+    assert %{
+             comparable_case_count: 0,
+             ungraded_cases: ["answer"],
+             verdict: :no_comparable_cases,
+             pass_rate_delta_interval: nil,
+             significant_regressions: []
+           } = Report.compare(eval.(true), skipped)
+
+    for version <- 1..3 do
+      assert {:ok, doc} = Report.to_map(skipped, version: version)
+      [row] = doc["results"]
+      legacy = %{row | "passed" => true}
+
+      assert {:ok, restored} = Report.from_map(%{doc | "results" => [legacy]})
+      assert restored.summary == skipped.summary
+      assert [%{passed: false}] = restored.results
+    end
+  end
+
+  test "all supported report versions reject repeated case and attempt keys" do
+    original = evaluate(Case.new("answer", "task", expected: "answer"), Eval.equals())
+
+    for version <- 1..3 do
+      assert {:ok, doc} = Report.to_map(original, version: version)
+      [first | rest] = doc["results"]
+      duplicate = %{first | "duration_ms" => 50}
+      message = %{doc | "results" => [first | rest] ++ [duplicate]}
+
+      assert {:error, {:duplicate_attempt, {"answer", 1}}} = Report.from_map(message)
+    end
+  end
+
+  test "a partly graded case uses only eligible attempts for paired point changes" do
+    entry = Case.new("answer", "task")
+    criterion = Eval.evaluator("criterion", & &1.output, version: "rubric-1")
+
+    eval = fn outputs ->
+      attempts = :atomics.new(1, [])
+
+      target = fn _, _ ->
+        {:ok, %{output: Enum.at(outputs, :atomics.add_get(attempts, 1, 1) - 1)}}
+      end
+
+      Eval.run(target, [entry], evaluators: [criterion], repeat: length(outputs))
+    end
+
+    baseline = eval.([true])
+    candidate = eval.([true, :skip])
+
+    assert %{passed: 1, pass_rate: 0.5, grading_coverage: %{scored: 1, total: 2}} =
+             candidate.summary
+
+    assert %{
+             comparable_case_count: 1,
+             common_case_pass_rate_delta: -0.5,
+             regressed: [],
+             improved: [],
+             pass_rate_delta_interval: interval
+           } = Report.compare(baseline, candidate)
+
+    assert interval == Report.compare(baseline, baseline).pass_rate_delta_interval
+  end
+
   test "case fingerprints bind input, metadata, options and scenario scripts" do
     target = fn _, _ -> {:ok, %{output: "answer"}} end
     entry = Case.new("answer", "task", metadata: %{rule: :strict}, run_opts: [limit: 2])
@@ -188,7 +275,8 @@ defmodule ExAgent.EvalStatisticsTest do
 
   test "host case versions cover opaque values, with portable expectations still checked" do
     entry = fn rule, opts ->
-      Case.new("answer", "task", [metadata: %{ref: make_ref(), rule: rule}] ++ opts)
+      opts = Keyword.merge([expected: "answer", metadata: %{ref: make_ref(), rule: rule}], opts)
+      Case.new("answer", "task", opts)
     end
 
     evaluator = Eval.equals()

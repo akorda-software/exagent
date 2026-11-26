@@ -586,6 +586,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 | Unidad | Estado |
 |---|---|
+| Ola 18 · Identidad y evidencia de Eval | Implementado. El gate usa notas y errores confirmados. Las pruebas de estadística y CLI cubren abstenciones y JSON v1–v3. ETS y PostgreSQL 17.4 verifican la partición C7 de origen, la rotación de caducidad y las reservas de exportación heredadas. Migraciones y límites en la guía. |
 | Ola 16 · Plazo de cuota | Implementado en el scope común. Pruebas de limitador suspendido, permisos vencidos, liquidación tardía, varios intentos de Fallback y recuperación C7 en `rate_limiter_test.exs`, `flow_runtime_test.exs` y `continuation_model_recovery_test.exs`. Cuota local al nodo. |
 | Ola 16 · Comparabilidad de Eval | Hecho. JSON v3 vincula casos y evaluadores versionados. El gate usa pares comprobados y distingue falta de evidencia de una regresión. Tests de estadística, fixtures, escenarios y Eval.Online cubren cambios de criterio, pares parciales y baselines heredados. Migración en la guía de evaluación. |
 | Ola 14 · Espera y aviso de Jobs | Ambos backends publican `Jobs.Job`. El host elige los avisos y los lectores observan el resultado. `jobs_test.exs` cubre lectores concurrentes. PostgreSQL 17.4 privado verifica el recibo y la entrega por Oban en 35 pruebas de Jobs, Store segmentado y Eval durable. `gen-live` pasa 21 pruebas con actividad del aviso en el chat. |

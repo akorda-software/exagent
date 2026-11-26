@@ -48,7 +48,7 @@ defmodule ExAgent.Eval.Online do
     :capacity,
     :content,
     :max_content_bytes,
-    :continuations
+    :store_namespace
   ]
   defstruct @enforce_keys
   @opaque handle :: %__MODULE__{}
@@ -74,11 +74,13 @@ defmodule ExAgent.Eval.Online do
     one reviewer attempt and a `:judge_max_tokens` output limit (512 by default).
   * `:content` defaults to false. Authorized text has a combined
     `:max_content_bytes` limit (16384 by default).
-  * `:store` is the scoped Store to use for C7 receipts.
-  * `:delivery` defaults to `:memory`. For Jobs use
-    `{:durable, jobs, expires_at_ms}` with a fixed absolute Unix millisecond
-    expiry for this version. Apply `ExAgent.Jobs.Durable.migration_sql/0`
-    to install the export marker for durable grades. See `ExAgent.Eval.Online.Durable`.
+  * `:store` is the authorized source Store for C7 receipts. A namespace
+    supplied by the receipt must match this descriptor.
+  * `:grading_backend` defaults to `:memory`. For Jobs use
+    `{:durable, jobs, expires_at_ms}` with the queue's scope as the Jobs
+    namespace and an absolute Unix millisecond expiry. The first admission
+    fixes the deadline for this evaluation. Apply
+    `ExAgent.Jobs.Durable.migration_sql/0` for durable grading.
   * `:otel` optionally receives an OTLP/HTTP JSON logs request with
     the named evaluation event. The callback runs in a background task.
     Return `:ok` after confirming dispatch and `{:error, reason}` otherwise.
@@ -104,7 +106,7 @@ defmodule ExAgent.Eval.Online do
             capacity: 64,
             seen_capacity: 4096,
             store: nil,
-            delivery: :memory,
+            grading_backend: :memory,
             otel: nil
           ],
         [:scope, :evaluator]
@@ -142,9 +144,10 @@ defmodule ExAgent.Eval.Online do
     captured in the evaluated operation when enqueueing across a process boundary.
     `:response_id` can carry an explicitly authorized provider completion ID.
 
-  Call from the trusted host. Use the runtime `:namespace` as the queue
-  `:scope` when the integration checks both. For typed results without an
-  intrinsic scope, bind the receipt and tool telemetry to this scope.
+  Call from the trusted host. Server terminal Events must use the queue's
+  `:scope`. A C7 receipt and any accompanying tool Events use the namespace
+  of the configured source Store. Bind native results and tool-stop telemetry
+  to the correct scope before offering them.
   """
   @spec offer(handle(), terminal(), keyword()) ::
           {:ok, :enqueued | :not_sampled | :duplicate} | {:error, atom()}
@@ -157,19 +160,13 @@ defmodule ExAgent.Eval.Online do
         :response_id
       ])
 
-    with {:ok, sample, receipt} <- Sample.terminal(terminal, queue.scope),
-         :ok <- continuation_store(queue, receipt),
+    with {:ok, sample, receipt} <- Sample.terminal(terminal, queue),
          {seed, key} <- identity(queue, sample["run_id"]),
          :ok <- eligible(queue, seed, key),
-         {:ok, sample} <- Sample.build(sample, queue.scope, opts, queue) do
+         {:ok, sample} <- Sample.build(sample, receipt, opts, queue) do
       enqueue(queue, key, seed, sample, receipt)
     end
   end
-
-  defp continuation_store(%{continuations: false}, {_id, _record, _revision}),
-    do: {:error, :no_continuation_store}
-
-  defp continuation_store(_, _), do: :ok
 
   defp identity(queue, run_id) do
     seed =
@@ -234,7 +231,7 @@ defmodule ExAgent.Eval.Online do
       capacity: opts[:capacity],
       content: opts[:content],
       max_content_bytes: opts[:max_content_bytes],
-      continuations: opts[:store] != nil
+      store_namespace: detach(opts[:store] && opts[:store].namespace)
     }
 
     poll()
@@ -326,6 +323,9 @@ defmodule ExAgent.Eval.Online do
         start = System.monotonic_time()
 
         case score(confirmed, seed, evaluator, opts) do
+          :export_reserved ->
+            :remember
+
           {:discard, reason} ->
             discard(confirmed, evaluator, version, reason, opts[:timeout_ms])
 
@@ -404,7 +404,7 @@ defmodule ExAgent.Eval.Online do
   end
 
   defp score(sample, seed, evaluator, opts) do
-    case opts[:delivery] do
+    case opts[:grading_backend] do
       :memory -> {sample, Scoring.evaluate(sample, evaluator, opts), :memory}
       {:durable, jobs, expires_at_ms} -> Durable.evaluate(jobs, expires_at_ms, seed, sample, opts)
     end
@@ -412,6 +412,20 @@ defmodule ExAgent.Eval.Online do
 
   @doc false
   def scoring_options, do: @scoring_options
+
+  @doc false
+  def evaluator_reference!(evaluator, opts, label) do
+    Options.check!(
+      Eval.valid_evaluator?(evaluator) and Record.text?(evaluator.name),
+      label,
+      :evaluator,
+      "an Eval evaluator with a bounded name"
+    )
+
+    version = Keyword.get(opts, :version, evaluator.version)
+    Options.check!(Record.text?(version), label, :version, "a bounded identifier")
+    %{"id" => evaluator.name, "version" => version}
+  end
 
   @doc false
   def validate_scoring_options!(opts, label) do
@@ -432,15 +446,8 @@ defmodule ExAgent.Eval.Online do
       "nil or a bounded identifier"
     )
 
-    Options.check!(
-      Eval.valid_evaluator?(opts[:evaluator]) and Record.text?(opts[:evaluator].name),
-      @label,
-      :evaluator,
-      "an Eval evaluator with a bounded name"
-    )
-
-    opts = Keyword.put_new(opts, :version, opts[:evaluator].version)
-    Options.check!(Record.text?(opts[:version]), @label, :version, "a bounded identifier")
+    ref = evaluator_reference!(opts[:evaluator], opts, @label)
+    opts = Keyword.put(opts, :version, ref["version"])
     range!(opts, :capacity, 1..256, @label)
     range!(opts, :seen_capacity, 1..65_536, @label)
 
@@ -461,13 +468,14 @@ defmodule ExAgent.Eval.Online do
     )
 
     Options.check!(
-      is_nil(opts[:store]) or match?(%Store.Scope{namespace: ^scope}, opts[:store]),
+      is_nil(opts[:store]) or
+        (match?(%Store.Scope{}, opts[:store]) and Record.text?(opts[:store].namespace)),
       @label,
       :store,
-      "a Store scoped to the queue's namespace"
+      "an authorized scoped Store for C7 receipts"
     )
 
-    Durable.validate_delivery!(opts[:delivery], scope)
+    Durable.validate_grading_backend!(opts[:grading_backend], scope)
     opts
   end
 

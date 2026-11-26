@@ -4,6 +4,9 @@ defmodule ExAgent.Eval.Result do
   evaluator (`score` and `passed` are `nil` when it skipped). A grading
   error adds the optional key `error: true` and records zero and a failed
   check. Use `Map.get(score, :error) == true` to identify these scores.
+  The attempt's `passed` is true when there is no target error, at least one
+  evaluator scored it and every numeric score passed. An ungraded attempt
+  has `passed: false` and no numeric scores or target error.
   A failed run keeps
   the usage its partial result reports; usage fields are `nil` when there is
   none (a timeout, a raise or a target without a result).
@@ -65,4 +68,18 @@ defmodule ExAgent.Eval.Result do
   ]
 
   @type t :: %__MODULE__{}
+
+  @doc false
+  def passed?(nil, scores) do
+    scored?(scores) and Enum.all?(scores, &(is_nil(&1.score) or &1.passed == true))
+  end
+
+  def passed?(_error, _scores), do: false
+
+  @doc false
+  def scored?(scores), do: Enum.any?(scores, &is_number(&1.score))
+
+  @doc false
+  def evidence?(%__MODULE__{error: error, scores: scores}),
+    do: not is_nil(error) or scored?(scores)
 end

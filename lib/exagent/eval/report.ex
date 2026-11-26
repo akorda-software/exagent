@@ -100,12 +100,18 @@ defmodule ExAgent.Eval.Report do
   @doc """
   Load a versioned report, recalculating its summary. Reading is strict: an
   unknown key or value is `{:error, :invalid_report}` and another version is
-  `{:error, {:unsupported_report_version, v}}`. Versions 1 and 2 retain
-  the attempts and aggregates with incomplete comparison provenance. The
-  reader works in a fresh VM, before the application starts.
+  `{:error, {:unsupported_report_version, v}}`. A repeated attempt returns
+  `{:error, {:duplicate_attempt, {case_name, attempt}}}`. The reader
+  derives passes and grading coverage from the scores in versions 1–3.
+  Versions 1 and 2 have incomplete comparison provenance. The reader works
+  in a fresh VM, before the application starts.
   """
   @spec from_map(term()) ::
-          {:ok, %__MODULE__{}} | {:error, :invalid_report | {:unsupported_report_version, term()}}
+          {:ok, %__MODULE__{}}
+          | {:error,
+             :invalid_report
+             | {:unsupported_report_version, term()}
+             | {:duplicate_attempt, {String.t(), pos_integer()}}}
   defdelegate from_map(map), to: ExAgent.Eval.ReportJSON
 
   @doc false
@@ -139,6 +145,7 @@ defmodule ExAgent.Eval.Report do
       passed: passed,
       pass_rate: ratio(passed, runs),
       errors: runs - length(ok),
+      grading_coverage: %{scored: Enum.count(ok, &Result.scored?(&1.scores)), total: length(ok)},
       grading_error_runs: grading_error_runs(results),
       all_skipped_runs: all_skipped_runs(results),
       paused_runs: Enum.count(results, &paused?/1),
@@ -269,14 +276,17 @@ defmodule ExAgent.Eval.Report do
   case names, weighted equally. It is nil when `common_case_count` is zero.
   These suite and shared-name deltas are descriptive.
 
-  Comparable cases have attempts and matching, verified digests in both
-  reports. The digest binds the input, expectations, case metadata, run
+  Comparable cases have scoring evidence and matching, verified digests in
+  both reports. An attempt contributes a numeric grade or a target error.
+  The digest binds the input, expectations, case metadata, run
   options, execution and grading timeouts, and versioned evaluators. A
   scenario also binds its review configuration. The target may change. See
   `ExAgent.Eval.Case.new/3` and `ExAgent.Eval.evaluator/3` for host versions.
   `comparable_case_count` counts the eligible pairs. `changed_cases` lists
   shared names with verified but different digests. `unverified_cases`
-  lists shared names for which evidence is incomplete on either side.
+  lists shared names with incomplete provenance. `ungraded_cases` lists
+  shared names with matching verified digests and no eligible attempts on
+  one or both sides.
 
   `regressed` and `improved` list point changes on comparable cases.
   The judgement is `verdict` (`method: "beta_paired_v1"`). Each comparable
@@ -310,6 +320,7 @@ defmodule ExAgent.Eval.Report do
           significant_regressions: [{String.t(), float(), float(), float()}],
           changed_cases: [String.t()],
           unverified_cases: [String.t()],
+          ungraded_cases: [String.t()],
           method: String.t()
         }
   def compare(%__MODULE__{summary: base} = before, %__MODULE__{summary: candidate} = later) do
@@ -319,7 +330,7 @@ defmodule ExAgent.Eval.Report do
           do: {name, before_rate, Map.fetch!(candidate.cases, name)}
 
     count = length(shared)
-    {pairs, changed, unverified} = comparable_cases(shared, before, later)
+    {pairs, changed, unverified, ungraded} = comparable_cases(shared, before, later)
     interval = pairs |> Enum.map(fn {_, _, _, b, c} -> {b, c} end) |> Statistics.delta_interval()
 
     %{
@@ -336,6 +347,7 @@ defmodule ExAgent.Eval.Report do
       significant_regressions: significant_regressions(pairs),
       changed_cases: Enum.sort(changed),
       unverified_cases: Enum.sort(unverified),
+      ungraded_cases: Enum.sort(ungraded),
       method: "beta_paired_v1"
     }
   end
@@ -343,25 +355,30 @@ defmodule ExAgent.Eval.Report do
   defp comparable_cases(shared, before, later) do
     base_digests = verified_digests(before)
     candidate_digests = verified_digests(later)
-    base_counts = Statistics.counts(before.results)
-    candidate_counts = Statistics.counts(later.results)
+    base_counts = before.results |> Enum.filter(&Result.evidence?/1) |> Statistics.counts()
+    candidate_counts = later.results |> Enum.filter(&Result.evidence?/1) |> Statistics.counts()
 
-    {pairs, changed, unverified} =
-      Enum.reduce(shared, {[], [], []}, fn {name, b, a}, {pairs, changed, unverified} ->
+    {pairs, changed, unverified, ungraded} =
+      Enum.reduce(shared, {[], [], [], []}, fn {name, _, _},
+                                               {pairs, changed, unverified, ungraded} ->
         case {base_digests[name], candidate_digests[name], base_counts[name],
               candidate_counts[name]} do
-          {digest, digest, {_, _} = baseline, {_, _} = candidate} when is_binary(digest) ->
-            {[{name, b, a, baseline, candidate} | pairs], changed, unverified}
+          {digest, digest, {b, bn} = baseline, {c, cn} = candidate} when is_binary(digest) ->
+            pair = {name, b / bn, c / cn, baseline, candidate}
+            {[pair | pairs], changed, unverified, ungraded}
+
+          {digest, digest, _, _} when is_binary(digest) ->
+            {pairs, changed, unverified, [name | ungraded]}
 
           {left, right, _, _} when is_binary(left) and is_binary(right) and left != right ->
-            {pairs, [name | changed], unverified}
+            {pairs, [name | changed], unverified, ungraded}
 
           _ ->
-            {pairs, changed, [name | unverified]}
+            {pairs, changed, [name | unverified], ungraded}
         end
       end)
 
-    {Enum.sort(pairs), changed, unverified}
+    {Enum.sort(pairs), changed, unverified, ungraded}
   end
 
   defp verified_digests(report) do
@@ -455,6 +472,7 @@ defmodule ExAgent.Eval.Report do
     header =
       "Eval: #{s.passed}/#{s.runs} passed (#{percent(s.pass_rate)}), target errors: #{s.errors}" <>
         format_grading_errors(s) <>
+        ", graded: #{s.grading_coverage.scored}/#{s.grading_coverage.total}" <>
         ", " <>
         "p50 #{s.duration_ms.p50 || "-"} ms, p95 #{s.duration_ms.p95 || "-"} ms, " <>
         "#{format_tokens(s.input_tokens, coverage.input)} in / #{format_tokens(s.output_tokens, coverage.output)} out tokens" <>
@@ -470,7 +488,7 @@ defmodule ExAgent.Eval.Report do
 
     failures =
       results
-      |> Enum.reject(& &1.passed)
+      |> Enum.filter(&(Result.evidence?(&1) and not &1.passed))
       |> Enum.map(fn r ->
         why = failure_detail(r, report.imported, include_content)
 

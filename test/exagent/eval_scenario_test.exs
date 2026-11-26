@@ -190,7 +190,9 @@ defmodule ExAgent.EvalScenarioTest do
     assert :ets.info(ctx.effects, :size) == 1
 
     assert %{passed: true, run_status: :paused, continuation_id: id} =
-             row(agent, Scenario.new(["start"]), ctx.config)
+             row(agent, Scenario.new(["start"]), ctx.config, [
+               Eval.evaluator("awaits approval", &(&1.result.status == :paused))
+             ])
 
     assert {:ok, [_, _]} = Continuation.pending(ctx.config.store, id)
 
@@ -278,7 +280,12 @@ defmodule ExAgent.EvalScenarioTest do
   end
 
   test "conversation reports retain turn data in v3 and project it for legacy readers" do
-    report = Eval.run(ExAgent.new(model: "test"), [Case.new("script", Scenario.new(["hi"]))])
+    evaluator = Eval.evaluator("one turn", &(length(&1.trajectory) == 1), version: "1")
+
+    report =
+      Eval.run(ExAgent.new(model: "test"), [Case.new("script", Scenario.new(["hi"]))],
+        evaluators: [evaluator]
+      )
 
     assert {:ok, %{"version" => 3, "results" => [%{"turn_count" => 1}]} = extended} =
              Report.to_map(report)

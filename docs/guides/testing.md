@@ -243,12 +243,13 @@ and cases, `--repeat N` records several attempts and `--fixtures DIR` overrides
 |---|---|
 | 0 | Every enabled gate passed. |
 | 1 | The candidate pass rate fell below `--min-pass-rate` (default 1.0), or the baseline gate found a regressed verdict or a significant regression on comparable cases. |
-| 2 | The enabled baseline gate had no comparable pairs, the configuration was invalid, a cassette was missing, unreadable or unwritten, a replay missed, or the guard denied a live request. |
+| 2 | The suite had no grades or target errors, an enabled baseline gate had no comparable pairs, the configuration was invalid, a cassette was missing, unreadable or unwritten, a replay missed, or the guard denied a live request. |
 
 `--no-fail-on-regression` disables the baseline gate. The absolute pass-rate
-threshold still applies to the entire candidate suite. The baseline gate can
-run on a comparable subset. Record `--repeat 3` or more for a gate that can
-detect a regression on a single case.
+threshold still applies to the entire candidate suite. It measures the
+fraction of attempts with a documented pass. JUnit marks ungraded attempts
+as skipped. The baseline gate can run on a comparable subset. Record
+`--repeat 3` or more for a gate that can detect a regression on a single case.
 
 Replay answers each model request from the recorded cassette and blocks live
 model dispatch across the VM. It checks the model, its static configuration,
@@ -298,10 +299,12 @@ previews and reasons. Use `:output_preview` and `:reasons` to restrict those
 fields further.
 The v3 JSON written by `--save`, `--format json` and `to_map/1` stores
 per-attempt `results` and comparison provenance. Load the report to
-reconstruct `summary`, including pass rate and per-evaluator aggregates.
-The reader accepts detailed and content-free reports before the application
-starts. Version 1 and 2 reports retain their summaries. Re-run the baseline
-target with the versioned suite to create comparable evidence.
+reconstruct `summary`, including pass rate and grading coverage, from the
+scores. The reader accepts detailed and content-free reports before the
+application starts. It reads versions 1–3 and rejects repeated
+`{case, attempt}` keys with `{:error, {:duplicate_attempt, {case, attempt}}}`.
+Re-run a v1 or v2 baseline target with the versioned suite to create
+comparable evidence.
 
 ```elixir
 map = report_path |> File.read!() |> Jason.decode!()
@@ -403,7 +406,7 @@ Pass `include_content: true` to `Eval.Report.format/2` to print evaluator
 reasons and detailed target errors.
 
 An evaluator is a named function of the run's outcome that returns `true`,
-`false` or a score from 0 to 1 (`Eval.evaluator/3`). The built-ins check the
+`false`, a score from 0 to 1 or `:skip` (`Eval.evaluator/3`). The built-ins check the
 text, the tools called, or ask a reviewer model, which sees the run's tool
 results and treats `:expected` as key content rather than exact wording.
 `repeat` shows how stable the agent is. Evals call real models and cost money;
@@ -420,8 +423,8 @@ For a CI gate, combine the pass-rate threshold with these summary checks:
 
 - `report.summary.errors == 0`: every target run succeeded.
 - `report.summary.grading_error_runs == 0`: every grader finished.
-- `report.summary.all_skipped_runs == 0`: no successful run went unscored, for
-  example because a case lacks its expected answer.
+- `report.summary.grading_coverage.scored == report.summary.grading_coverage.total`
+  checks whether every attempt without a target error received a numeric score.
 - `report.summary.paused_runs == 0`: no workflow stopped for approval.
 
 For one required criterion, check that it produced a grade for every attempt:
@@ -435,6 +438,11 @@ A wrong answer counts as scored; an unavailable grader counts as a scored zero
 and increments `errors`. `ExAgent.Eval` documents each built-in, including
 Unicode case folding in `equals/1` and `contains/1`, and the `{:error, reason}`
 and `{:skip, reason}` returns of custom evaluators.
+
+An attempt passes when at least one criterion supplies a score and every
+scored criterion passes. If all criteria abstain or none is configured, the
+attempt has `passed: false` and no numeric scores. `all_skipped_runs` counts
+abstentions when the attempt had evaluators.
 
 ### Repeat a case that pauses for approval
 
@@ -557,10 +565,12 @@ configuration. Use `Eval.Case.new/3`'s `:version` for opaque case data such as
 callbacks or process references. Change it when that setup changes.
 Use non-secret identifiers. Unversioned callbacks can still score attempts.
 
-`compare/2` returns `comparable_case_count` and two lists of excluded names.
+`compare/2` returns `comparable_case_count` and the excluded names.
 `changed_cases` lists shared cases with different verified digests.
-`unverified_cases` lists shared cases with incomplete evidence, including
-cases from legacy reports. Use `added` and `removed` to track changes in
+`unverified_cases` lists shared cases with incomplete provenance, including
+cases from legacy reports. `ungraded_cases` lists shared cases with matching
+digests and no eligible attempts in one or both reports. Use `added` and
+`removed` to track changes in
 suite membership. The whole-suite `pass_rate_delta` and the equally weighted
 `common_case_pass_rate_delta` describe the observed rates. The common delta
 includes all shared case names and is `nil` when there are none.
@@ -569,7 +579,7 @@ includes all shared case names and is `nil` when there are none.
 
 `regressed` and `improved` list point changes on comparable cases.
 `compare/2` also judges the change (`method: "beta_paired_v1"`). For each
-comparable case, the passes `c` in `n` attempts give the posterior
+comparable case, the passes `c` in `n` eligible attempts give the posterior
 `Beta(1 + c, 1 + n - c)` in each report:
 
 - `pass_rate_delta_interval` is the 95% interval of the mean change over the
@@ -588,8 +598,9 @@ assert comparison.verdict in [:improved, :inconclusive]
 assert comparison.significant_regressions == []
 ```
 
-A failed run is a failed attempt. The interval treats cases as independent and
-speaks about this fixed suite, not about every task your users will bring.
+A target error or a grading error counts as a failed attempt. An attempt
+with only abstentions or without evaluators contributes no paired evidence.
+The interval treats cases as independent and applies to this fixed suite.
 
 With `repeat: n`, `report.summary.reliability[k]` holds the mean over cases of
 `pass_at_k` (at least one of `k` attempts passes) and `pass_hat_k` (all `k`
@@ -705,9 +716,11 @@ Use the acknowledgement from the layer that owns the outcome.
 | Session | `{:session, reply}` with the native result of `Session.chat/4`. Use `{:session, reply, terminal}` when `Session.take_turn/4` separately confirms the host's turn. For `Session.complete_turn/5`, use `{:continuation, reference}` as the terminal. |
 | C7 | Set `store: scoped_store` on the queue and pass `{:continuation, reference}`. The worker reads the exact ID, run and revision and requires a terminal with settled effects. |
 
-Use the same value for the queue's `:scope` and the runtime's `:namespace`
-when passing events or reading the runtime's scoped Store. For a native
-Session or Server result, the host binds the reply to the originating scope.
+Use the same value for the queue's `:scope` and Server's `:namespace` when
+passing a Server terminal Event. For C7, the queue's `:store` specifies the
+authorized source partition. A namespace supplied on the receipt and any
+tool Events must match the Store's namespace. The host binds native replies
+and unscoped telemetry to the authorized origin.
 A confirmed queued cancellation with a reserved run ID has status
 `:cancelled_before_start`. A confirmed cancellation of an active run has
 status `:cancelled` and requires the matching partial or a settled C7 record.
@@ -834,28 +847,58 @@ system time in native units. See `ExAgent.Telemetry` for metadata fields.
 
 Use the [Durable Jobs migrations](recipes/continuation-jobs.md) and a dedicated
 Oban worker. Run `Jobs.Durable.migration_sql/0` in a new host migration if
-the admission table already exists. This adds the export marker to existing
-job rows. In the worker's `resolve/2`, match the exact evaluator name
+the admission table already exists. It adds the export marker and indexes
+existing reservations by identity. In the worker's `resolve/2`, match the exact evaluator name
 and version and return
 `Online.Durable.resolve(namespace, reference, evaluator, policy, scoring_opts)`.
-Supply the same scoring configuration as the queue. Enable `content: true`
-on both sides if the worker may review approved text.
+Supply the same scoring configuration as the queue. Both calls use
+`evaluator.version` by default. If the queue sets `:version` explicitly,
+give the resolver the same configured version. Enable `content: true` on
+both sides if the worker may review approved text.
 
-Start the queue with `delivery: {:durable, jobs, expires_at_ms}`. Keep this
-absolute Unix millisecond expiry fixed for the evaluator version across
-restarts. Keep the Repo and worker identity fixed too. Start a new version
-for a new expiry. The worker grades the portable sample. The confirmed job
-result is the source for export.
+Set `grading_backend: {:durable, jobs, expires_at_ms}` with an absolute Unix
+millisecond expiry. The first committed reservation fixes the job ID and
+deadline for the scope, run and evaluator name and version. Later offers use
+that reservation. A refreshed deadline applies to new evaluation IDs.
+An expired reservation or its tombstone prevents another job for the same
+evaluation. Keep the Repo and grading worker identity fixed. The worker
+grades the portable sample and the confirmed result is the source for export.
 Admission allows one outstanding Oban job per worker and namespace, including
 after a restart of the local queue. Use PostgreSQL's default READ COMMITTED
 isolation. A full job queue emits an evaluation discard with reason `:full`.
+
+Jobs in the same tenant can use different worker modules. Use the tenant as
+`:scope` and the Jobs namespace for the grading worker. Configure one
+collector per authorized source Store. For example, given an authorized
+source worker and evaluation worker in `tenant`:
+
+```elixir
+alias ExAgent.Eval.Online
+alias ExAgent.Jobs.Durable
+
+source = Durable.new(MyApp.SourceWorker, tenant)
+grader = Durable.new(MyApp.GradingWorker, tenant)
+
+{:ok, collector} =
+  Online.start_link(
+    scope: tenant,
+    store: Durable.store(source),
+    evaluator: evaluator,
+    grading_backend: {:durable, grader, expires_at_ms}
+  )
+
+Online.offer(Online.handle(collector), {:continuation, reference})
+```
 
 Local pending samples can be lost at restart. To recover an already admitted
 sample, offer the same receipt again. The first admission supplies the text
 and trace correlation. The export uses a stable evaluation ID in telemetry
 and the OTLP attribute `exagent.evaluation.id`. A committed claim in the job
 row gives one queue permission to emit both signals. Later offers skip the
-export even across restarts or competing queues.
+export even across restarts or competing queues. When older collectors
+admitted several jobs for the same identity, any existing export mark
+prevents another export. With no mark the collector follows the earliest
+reserved deadline.
 
 The job records `result_export = 'dispatched'` after telemetry and an
 optional exporter acknowledgement of `:ok`. A failure or interruption can

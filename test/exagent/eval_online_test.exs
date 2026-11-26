@@ -189,6 +189,24 @@ defmodule ExAgent.EvalOnlineTest do
     end
   end
 
+  test "the durable resolver requires the effective evaluator version", %{scope: scope} do
+    evaluator = Eval.evaluator("status", fn _ -> true end, version: "rubric-1")
+    ref = %{"id" => "status", "version" => "rubric-1"}
+    policy = %{"id" => "grading", "version" => "1"}
+
+    assert {:ok, _, %{definition: ^ref}, _} =
+             Online.Durable.resolve(scope, ref, evaluator, policy)
+
+    other = %{ref | "version" => "rubric-2"}
+
+    assert_raise ArgumentError, ~r/evaluator/, fn ->
+      Online.Durable.resolve(scope, other, evaluator, policy)
+    end
+
+    assert {:ok, _, %{definition: ^other}, _} =
+             Online.Durable.resolve(scope, other, evaluator, policy, version: "rubric-2")
+  end
+
   test "default content never reaches the reviewer or exports", %{scope: scope} do
     owner = self()
 
@@ -623,7 +641,8 @@ defmodule ExAgent.EvalOnlineTest do
   test "waits for exact C7 evidence and an acknowledged Session turn without replay", %{
     scope: scope
   } do
-    store = Store.scoped({Store.ETS, Store.ETS}, scope)
+    origin = "origin-" <> scope
+    store = Store.scoped({Store.ETS, Store.ETS}, origin)
     {_, queue} = queue(scope, Eval.tool_called("lookup"), store: store)
     permissions = Permissions.new!(default: :ask)
 
@@ -632,7 +651,7 @@ defmodule ExAgent.EvalOnlineTest do
         {Server,
          agent: tool_agent(self()),
          agent_id: "conversation",
-         namespace: scope,
+         namespace: origin,
          store: store,
          continuation: continuation()}
       )
@@ -640,7 +659,7 @@ defmodule ExAgent.EvalOnlineTest do
     session =
       start_supervised!(
         {Session,
-         namespace: scope,
+         namespace: origin,
          store: store,
          participants: [Participant.new(id: "worker", kind: :agent, ref: server)],
          continuations: %{"worker" => %{store: store, id: "conversation"}}}
@@ -653,6 +672,10 @@ defmodule ExAgent.EvalOnlineTest do
              Server.chat(server, "target-private-task", permissions: permissions)
 
     assert {:error, :unconfirmed_terminal} = Online.offer(queue, {:server, pause})
+
+    assert {:error, :scope_mismatch} =
+             Online.offer(queue, {:continuation, Map.put(ref, :namespace, scope)})
+
     assert {:ok, :enqueued} = Online.offer(queue, {:continuation, ref})
     assert_receive {:discard, %{reason: :unconfirmed_terminal, projection_version: 1}}
     refute_receive :target_effect, 20
