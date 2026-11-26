@@ -4,6 +4,7 @@ defmodule <%= @web %>.ChatLive.Show do
   alias ExAgent.{Conversations, Event, Server}
 
   @max_admission_expiry 9_223_372_036_854_775_807
+  @event_retry_ms 250
   @terminal_events [:run_finished, :run_paused, :run_failed, :server_request_cancelled]
 
   defguardp root_event?(event) when is_nil(event.parent_run_id) and
@@ -14,7 +15,7 @@ defmodule <%= @web %>.ChatLive.Show do
     scope = <%= if @auth, do: "socket.assigns.current_scope", else: ":local" %>
     row = Chat.get!(scope, id)
     {uncertain_id, admission_key} = restore_admission(params)
-    socket = socket |> assign(scope: scope, key: {row.owner_id, row.id}, server: nil, draft: "", draft_limit: 0, approvals: [], cursor: nil, uncertain_id: uncertain_id, admission_key: admission_key, before: nil, history_revision: nil, message_count: 0, emitter: nil, guarded?: true, busy?: false) |> stream(:messages, [])
+    socket = socket |> assign(scope: scope, key: {row.owner_id, row.id}, server: nil, draft: "", draft_limit: 0, approvals: [], cursor: nil, uncertain_id: uncertain_id, admission_key: admission_key, submission: new_submission(), before: nil, history_revision: nil, message_count: 0, emitter: nil, guarded?: true, busy?: false) |> stream(:messages, [])
     if connected?(socket) do
       case Conversations.call(Agents.Conversations, socket.assigns.key, fn pid ->
         with :ok <- Server.attach(pid, self(), delivery: :demand), do: {:ok, pid}
@@ -45,20 +46,28 @@ defmodule <%= @web %>.ChatLive.Show do
          {ms, ""} when ms in 1..@max_admission_expiry <- Integer.parse(expires) do
       {"req_" <> nonce, {ms, nonce}}
     else
-      _ -> {nil, Server.new_admission_key()}
+      _ -> {nil, nil}
     end
   end
-  defp restore_admission(_), do: {nil, Server.new_admission_key()}
+  defp restore_admission(_), do: {nil, nil}
 
   defp chat_path(socket, nil), do: ~p"/chat/#{elem(socket.assigns.key, 1)}"
   defp chat_path(socket, {expires, nonce}), do: ~p"/chat/#{elem(socket.assigns.key, 1)}?#{[unconfirmed: nonce, expires: expires]}"
 
   defp track_delivery(socket, nil), do: socket |> clear_flash(:error) |> next_submission() |> push_patch(to: chat_path(socket, nil), replace: true)
   defp track_delivery(socket, {_, nonce} = key) do
-    socket |> assign(:uncertain_id, "req_" <> nonce) |> push_patch(to: chat_path(socket, key), replace: true)
+    socket |> assign(uncertain_id: "req_" <> nonce, admission_key: key) |> push_patch(to: chat_path(socket, key), replace: true)
   end
 
   defp history(socket, mode) do
+    case read_history(socket, mode) do
+      {:ok, socket} when mode in [:mount, :older] -> socket
+      {:ok, socket} -> reconcile_admission(socket)
+      {:error, :unavailable} -> unavailable(socket)
+    end
+  end
+
+  defp read_history(socket, mode) do
     opts = case mode do
       :older -> [before: socket.assigns.before]
       :latest when is_reference(socket.assigns.history_revision) ->
@@ -66,12 +75,11 @@ defmodule <%= @web %>.ChatLive.Show do
       _ -> []
     end
     case Server.history_page(socket.assigns.server, [projection: :chat, include_draft: mode != :older] ++ opts) do
-      {:ok, page} when mode == :older -> apply_page(socket, page, :older)
+      {:ok, page} when mode == :older -> {:ok, apply_page(socket, page, :older)}
       {:ok, page} ->
-        socket = socket |> apply_page(page, mode) |> pending()
-        if mode == :mount, do: socket, else: reconcile_admission(socket)
-      {:error, :cursor_expired} -> history(socket, :reload)
-      {:error, :unavailable} -> unavailable(socket)
+        with {:ok, socket} <- read_pending(socket), do: {:ok, apply_page(socket, page, mode)}
+      {:error, :cursor_expired} -> read_history(socket, :reload)
+      {:error, :unavailable} = error -> error
     end
   end
 
@@ -108,9 +116,17 @@ defmodule <%= @web %>.ChatLive.Show do
   end
 
   defp pending(socket) do
+    case read_pending(socket) do
+      {:ok, socket} -> socket
+      {:error, :unavailable} -> socket
+    end
+  end
+
+  defp read_pending(socket) do
     case Server.pending(socket.assigns.server) do
-      {:ok, items} -> assign(socket, :approvals, Enum.filter(items, &is_struct(&1, ExAgent.Continuation.ApprovalRequest)))
-      {:error, _} -> assign(socket, :approvals, [])
+      {:ok, items} -> {:ok, assign(socket, :approvals, Enum.filter(items, &is_struct(&1, ExAgent.Continuation.ApprovalRequest)))}
+      {:error, :unavailable} = error -> error
+      {:error, _} -> {:ok, assign(socket, :approvals, [])}
     end
   end
 
@@ -118,28 +134,61 @@ defmodule <%= @web %>.ChatLive.Show do
   def handle_info({:DOWN, _, :process, pid, _}, %{assigns: %{server: pid}} = socket), do: {:noreply, redirect(socket, to: chat_path(socket, socket.assigns.uncertain_id && socket.assigns.admission_key))}
   def handle_info(:reconcile_admission, socket), do: {:noreply, reconcile_admission(socket)}
   def handle_info({:exagent_events_ready, pid, notice}, %{assigns: %{server: pid}} = socket)
-      when is_pid(pid) and is_reference(notice) do
-    case Server.events_since(pid, socket.assigns.cursor, ack: notice) do
-      {:ok, %{items: events, cursor: cursor}} ->
-        {:noreply, apply_events(assign(socket, :cursor, cursor), events)}
-      {:error, {reason, _}} when reason in [:cursor_expired, :event_too_large] ->
-        {:noreply, history(socket, :latest)}
+      when is_pid(pid) and is_reference(notice),
+      do: {:noreply, consume_notice(socket, pid, notice)}
+  def handle_info({:exagent_events_ready, _, _}, socket), do: {:noreply, socket}
+  def handle_info({:ack_events, pid, notice, cursor}, %{assigns: %{server: pid}} = socket)
+      when is_pid(pid) and is_reference(notice) and is_binary(cursor) do
+    case Server.ack_events(pid, notice, cursor) do
+      :ok -> :ok
+      {:error, :stale_notice} -> :ok
+      {:error, reason} when reason in [:unavailable, :result_unconfirmed] ->
+        Process.send_after(self(), {:ack_events, pid, notice, cursor}, @event_retry_ms)
+      {:error, {:cursor_expired, _}} ->
+        retry_notice(pid, notice)
+    end
+    {:noreply, socket}
+  end
+  def handle_info({:ack_events, _, _, _}, socket), do: {:noreply, socket}
+
+  defp consume_notice(socket, pid, notice) do
+    result =
+      case Server.events_since(pid, socket.assigns.cursor, notice: notice) do
+        {:ok, %{items: events, cursor: cursor}} ->
+          apply_events(socket, events, cursor)
+        {:error, {reason, _}} when reason in [:cursor_expired, :event_too_large] ->
+          rebuild_from_history(socket, [])
+        {:error, _} = error -> error
+      end
+
+    case result do
+      {:ok, applied} ->
+        send(self(), {:ack_events, pid, notice, applied.assigns.cursor})
+        applied
       {:error, :unavailable} ->
-        {:noreply, unavailable(socket)}
+        retry_notice(pid, notice)
+        socket
+      {:error, :stale_notice} -> socket
     end
   end
-  def handle_info({:exagent_events_ready, _, _}, socket), do: {:noreply, socket}
 
-  defp apply_events(%{assigns: %{emitter: nil}} = socket, _events), do: history(socket, :latest)
-  defp apply_events(socket, events) do
-    socket = if admission_terminal?(socket, events), do: track_delivery(socket, nil), else: socket
+  defp retry_notice(pid, notice),
+    do: Process.send_after(self(), {:exagent_events_ready, pid, notice}, @event_retry_ms)
 
-    if Enum.any?(events, &(root_event?(&1) and &1.type in @terminal_events)) do
-      history(socket, :latest)
+  defp apply_events(socket, events, cursor) do
+    if is_nil(socket.assigns.emitter) or Enum.any?(events, &(root_event?(&1) and &1.type in @terminal_events)) do
+      rebuild_from_history(socket, events)
     else
       socket = if socket.assigns.uncertain_id && Enum.any?(events, &(&1.request_id == socket.assigns.uncertain_id)),
         do: reconcile_admission(socket), else: socket
-      apply_deltas(socket, events)
+      {:ok, socket |> apply_deltas(events) |> assign(:cursor, cursor)}
+    end
+  end
+
+  defp rebuild_from_history(socket, events) do
+    with {:ok, socket} <- read_history(socket, :latest) do
+      socket = if admission_terminal?(socket, events), do: track_delivery(socket, nil), else: reconcile_admission(socket)
+      {:ok, socket}
     end
   end
 
@@ -210,13 +259,15 @@ defmodule <%= @web %>.ChatLive.Show do
   def handle_event("older", _, socket), do: {:noreply, history(socket, :older)}
   def handle_event("send", _, %{assigns: %{emitter: nil}} = socket), do: {:noreply, socket}
   def handle_event("send", _, %{assigns: %{uncertain_id: id}} = socket) when is_binary(id), do: {:noreply, socket}
-  def handle_event("send", %{"submission" => nonce, "prompt" => text}, %{assigns: %{admission_key: {_, nonce} = key}} = socket) do
+  def handle_event("send", %{"submission" => nonce, "prompt" => text}, %{assigns: %{submission: nonce}} = socket) do
     socket = clear_flash(socket, :error)
+    # The retry window starts with the submission and reuses the form's nonce.
+    {expires, _} = Server.new_admission_key()
+    key = {expires, nonce}
     id = "req_" <> nonce
     case Conversations.call(Agents.Conversations, socket.assigns.key, &Server.send_message(&1, text, stream_text: true, request_id: id, idempotency_key: key)) do
-      {:ok, _} -> {:noreply, next_submission(socket)}
+      {:ok, %{status: :admitted}} -> {:noreply, next_submission(socket)}
       {:error, {:delivery_unconfirmed, ^id}} -> {:noreply, track_delivery(socket, key)}
-      {:error, :result_unconfirmed} -> {:noreply, track_delivery(socket, key)}
       {:error, :idempotency_expired} -> {:noreply, socket |> track_delivery(key) |> put_flash(:error, "Admission key expired. Review the conversation before sending another message.")}
       {:error, _} -> {:noreply, put_flash(socket, :error, "Message could not be admitted")}
     end
@@ -253,7 +304,8 @@ defmodule <%= @web %>.ChatLive.Show do
   end
   defp decision(_, _), do: :error
 
-  defp next_submission(socket), do: assign(socket, uncertain_id: nil, admission_key: Server.new_admission_key())
+  defp new_submission, do: Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
+  defp next_submission(socket), do: assign(socket, uncertain_id: nil, admission_key: nil, submission: new_submission())
 
   @impl true
   def render(assigns) do
@@ -267,7 +319,7 @@ defmodule <%= @web %>.ChatLive.Show do
       <p id="draft">{if @draft == :omitted, do: "Draft exceeds the display limit", else: @draft}</p>
       <p :if={@uncertain_id} id="admission" role="status">Delivery unconfirmed for {@uncertain_id}. Waiting for confirmation.</p>
       <button :if={@uncertain_id} phx-click="check-admission">Check admission</button>
-      <form id="prompt" phx-submit="send"><input type="hidden" name="submission" value={elem(@admission_key, 1)}/><label>Message <input name="prompt" required /></label><button disabled={@uncertain_id != nil or @emitter == nil}>Send</button></form>
+      <form id="prompt" phx-submit="send"><input type="hidden" name="submission" value={@submission}/><label>Message <input name="prompt" required /></label><button disabled={@uncertain_id != nil or @emitter == nil}>Send</button></form>
       <form :for={request <- @approvals} id={"review-" <> request.operation_id} phx-submit="decide">
         <h2>Review {request.tool_name}</h2>
         <pre>{Jason.encode!(request.args)}</pre>

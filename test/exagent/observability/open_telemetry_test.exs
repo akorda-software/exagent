@@ -467,7 +467,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     {_, app_a} = in_app_span(tracer, fn _ -> Server.send_message(server, "first") end)
     assert_receive {:working, worker}, 2000
 
-    {{:ok, queued}, app_b} =
+    {{:ok, %{request_id: queued}}, app_b} =
       in_app_span(tracer, fn _ -> Server.send_message(server, "second") end)
 
     send(worker, :continue)

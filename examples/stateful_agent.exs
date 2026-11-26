@@ -72,7 +72,7 @@ IO.inspect(length(history), label: "messages")
 
 # Async dispatch: returns immediately, result arrives as a :run_finished event.
 IO.puts("\n=== send_message (async) ===")
-{:ok, request_id} = Server.send_message(pid, "anything")
+{:ok, %{request_id: request_id}} = Server.send_message(pid, "anything")
 IO.puts("queued request #{request_id}, waiting for the event...")
 
 receive do

@@ -40,6 +40,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   huellas C7 anteriores con esquema ausente o nulo. ExDoc y las reglas de
   uso enlazan las APIs públicas.
   [Migración](../guides/migration.md#consume-mcp-structured-results)
+- **Admisión y demanda (ola 14, puntos 2 y 6).** `chat` espera el resultado.
+  `send_message` y `steer` devuelven un recibo uniforme. Los 256 recibos
+  vigentes cubren chat y avisos. Las nuevas claves de chat duran 15 minutos
+  por defecto. `server_admission_test.exs` comprueba 65 turnos con sus avisos
+  y el reintento de un `chat` histórico. `server_demand_test.exs` comprueba
+  lectura expirada, acuse repetido y recuperación por página. `gen-live`
+  comprueba recuperación de lectura sin actividad nueva. El buffer sigue
+  siendo volátil. [Migración](../guides/migration.md#recover-a-turn-admission)
 
 - **Cuarto ensayo de adopción (ola 13).** El Store identifica un descriptor
   inline ante un cuerpo segmentado. El procedimiento comprueba escritura

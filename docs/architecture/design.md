@@ -974,23 +974,29 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   especificación (`restart: :transient`), así que un reinicio OTP conserva la identidad y genera `emitter_id` nuevo.
 - *Server: peticiones.* Base `deps model_settings stream_text tool_call_deltas child_events estimate_cost deadline
   max_concurrent_requests permissions approve observability trace_context`. `chat/3` añade
-  `message_history timeout request_id idempotency_key`. `send_message/3` y `steer/3` añaden
-  `message_history request_id idempotency_key`. `resume/2` acepta la base y `timeout`.
+  `message_history timeout request_id`. `send_message/3` y `steer/3` añaden
+  `message_history request_id idempotency_key`. Solo `send_message/3` admite `queue: false`.
+  `resume/2` acepta la base y `timeout`.
   C7 usa `decide/4` para la aprobación. Una opción ajena a la función lanza `ArgumentError` en el llamante.
-  - `chat/3` espera el turno (`:timeout`, `:infinity` por defecto). Devuelve `{:error, :busy}` si hay un run activo.
-  - `send_message/3` y `steer/3` (frente de la cola) devuelven `{:ok, request_id}` al admitir. Superados
-    `max_pending` o `max_pending_bytes` → `:queue_full`. `Server.stream/3` se retiró en 3.0: el texto
-    provisional llega como Events `:text_delta` con `stream_text: true`.
+  - `chat/3` espera el resultado (`:timeout`, `:infinity` por defecto).
+    Devuelve `{:error, :busy}` si hay un run activo.
+  - `send_message/3` y `steer/3` (frente de la cola) devuelven
+    `{:ok, %{status: :admitted, run_id: run_id, request_id: request_id}}`.
+    Con `queue: false`, `send_message/3` exige el mismo estado que `chat/3`.
+    En la cola, los límites `max_pending` o `max_pending_bytes` dan `:queue_full`.
+    El texto provisional llega como `:text_delta` con `stream_text: true`.
   - Rechazos previos a la admisión: `:invalid_prompt`, `{:invalid_prompt_part, i}`, `:invalid_request_id`
     (UTF-8 de 1–512 bytes; `nil` o `false` generan uno), `{:input_too_large | :history_too_large, %{bytes, limit}}`.
   - Al desencolar se revalidan entrada e historia: un fallo produce un terminal `:run_failed` sin request al modelo.
-  - Con `idempotency_key: {caducidad_utc_ms, id_cliente}`, los tres envíos devuelven
-    el recibo de admisión con `run_id` reservado y `request_id`. `Server.receipt/2`
-    lo consulta por conversación. Repetir la misma operación y entrada devuelve
-
-    el recibo existente. Solo el ganador del alta puede encolar o iniciar el run.
-    Los eventos de encolado y cancelación de un turno con clave proyectan el ID
-    reservado en `run_id` y `root_run_id`.
+  - `idempotency_key: {caducidad_utc_ms, id_cliente}` conserva la admisión
+    asíncrona para `Server.receipt/2` y los reintentos de la misma entrada y modo.
+    C7 reclama el recibo en el Store del ámbito. Solo el ganador del alta
+    puede encolar o iniciar el run. Los eventos de cola y cancelación
+    incluyen el ID reservado en `run_id` y `root_run_id`.
+  - La conversación comparte hasta 256 recibos vigentes entre chat y avisos
+    de Jobs. El host puede reducir `:max_admission_receipts`. Las claves nuevas
+    de chat duran 15 minutos por defecto. Jobs conserva sus vencimientos.
+    `:receipt_limit` rechaza altas nuevas. Los recibos vigentes se pueden reintentar.
   - Un alta nueva admite caducidades hasta 4.381.367.295 ms por delante del
     reloj de admisión (el del Store si hay C7). Una caducidad posterior devuelve
     `:idempotency_expiry_out_of_range`. El máximo cubre el día adicional al
@@ -998,10 +1004,6 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     escritos se leen con su caducidad original. Un alta y una observación de
     `:idempotency_expired` avanzan la marca de reloj y podan recibos expirados
     de forma atómica. Un retroceso del reloj conserva el vencimiento observado.
-
-    el recibo existente. Los errores `:idempotency_conflict`, `:idempotency_expired`
-    y `:receipt_limit` conservan los efectos previos. C7 reclama el recibo en el
-    Store del ámbito. Solo el ganador del alta puede encolar o iniciar ese run.
 
 - *Server: controles.* `abort/2` cancela el trabajo actual (con continuación, también la pendiente) y
   `abort_run/3` solo el `run_id` activo (`:run_not_active`). También `set_model/3`, `reset/2`, `checkpoint/2`
@@ -1025,7 +1027,7 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
 - *Retornos sin acuse.* Cuando la llamada sale sin respuesta, Server, Session, Jobs, `BoundedProcessor.shutdown/2`
   y `Maintenance.stats/0` devuelven una tupla en vez de propagar el exit de OTP:
   `:unavailable` (no había proceso con ese pid o nombre: no se envió), `{:delivery_unconfirmed, request_id}`
-  (admisión sin acuse de send_message/steer o `Jobs.submit`; el ID se genera en el llamante) o
+  (admisión sin acuse de send_message/steer, incluido el Store, o `Jobs.submit`) o
   `:result_unconfirmed` (el efecto pudo ocurrir: chat, resume, decide, controles, mutaciones de Session,
   `Jobs.cancel` y `shutdown/2`). Las lecturas de Jobs devuelven `:unavailable` para cualquier exit.
   `attach/2` y `detach/2` siguen la misma regla. La pérdida de acuse tras resolver un propietario vivo
@@ -1062,7 +1064,7 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     `transient`, fuera del buffer de `events_since/2`), y los terminales `run_finished run_paused run_failed`.
     Un elemento `{:child, linaje, elemento}` se publica como un Event del tipo del elemento con el linaje
     del hijo en el sobre.
-  - `:server`: `server_request_queued` (`run_id: nil`, `payload.position` `:front`/`:back`),
+  - `:server`: `server_request_queued` (run reservado, `payload.position` `:front`/`:back`),
     `server_request_cancelled` y `approval_decided`.
   - `:session`: `session_started session_paused session_resumed session_done session_closed participant_joined
     participant_left session_turn_changed shared_state_updated`.
@@ -1090,11 +1092,12 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     buffer. La entrega al buffer y a PubSub es síncrona dentro del callback del Server.
   - Demanda. `Server.attach/3` admite `delivery: :demand` con buffer activo.
     El dueño monitoriza al lector y envía un solo `{:exagent_events_ready, pid, ref}`
-    pendiente. Al leer con `ack: ref`, solo ese lector rearma el aviso. El
-    lote admite `limit:` y `max_bytes:`, por defecto 64 eventos y 256 KiB ETF en
-    demanda. Un evento que no cabe en un lote vacío informa su tamaño sin
-    avanzar el cursor. El hueco se recupera con `history_page/2`, `pending/1`
-    y el recibo de admisión si corresponde. El cursor de la página incluye
+    pendiente. El lector lee con `notice: ref` y acusa tras aplicar el cursor
+    con `ack_events/4`. Puede repetir ese acuse. Una lectura expirada deja
+    pendiente el mismo aviso. `limit:` y `max_bytes:` acotan el lote de demanda.
+    Por defecto son 64 eventos y 256 KiB ETF. Un evento demasiado grande
+    informa su tamaño. El hueco se recupera con `history_page/2`, `pending/1`
+    y el recibo de admisión si corresponde. La página incluye
     un borrador raíz optativo en curso de hasta 1 MiB, mientras vive el dueño
     y permite texto provisional. Las partes `JobNotice` se leen en `:chat`.
     El transcript y el estado del dueño no restituyen un terminal expulsado.
@@ -1159,7 +1162,8 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   - `Maintenance` es un hijo opcional (`ttl_ms`, `interval_ms`) que poda el ETS del bridge.
 
 **Invariantes y guards.**
-- La admisión no es ejecución: `{:ok, request_id}` reconoce una entrada en una cola volátil. Un reinicio pierde la cola sin emitir eventos; así se evita prometer durabilidad que no hay.
+- Un recibo reconoce la admisión de un run. La cola es volátil. Tras un
+  reinicio, el recibo C7 puede seguir disponible y requerir conciliación.
 - Ante un exit, Server y Session devuelven una tupla, nunca el exit de OTP. El exit llevaba el prompt, las deps o el modelo al llamante y daba una señal falsa cuando el turno ya se había completado.
 - No hay replay: restaurar recupera datos confirmados y nunca repite tools, cola ni callbacks. `checkpoint/2` reintenta solo el guardado. Un efecto externo no se deshace.
 - Un éxito con Store sigue a un checkpoint confirmado. Si el guardado falla, el estado nuevo se queda en memoria y las mutaciones se bloquean; no se vuelve a ejecutar la función de cambio.
@@ -2120,6 +2124,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativa.** Mantener opciones para cachés o bindings permitiría eludir sus constructores y volvería estable su representación.
 - **Impacto y migración.** Usar `Tool.new/1` con los campos públicos y los constructores de cada integración. Usar las validaciones públicas para comprobar valores.
 - **Evidencia.** Validación de opciones, generación ExDoc estricta y material de descubrimiento alineado con las guías.
+
+### 2026-11-26 — Admisión de turnos y acuse de demanda (ola 14)
+
+- **Problema.** La clave hacía que `chat/3` devolviera un recibo inmediato. El tipo de éxito de `send_message/3` también dependía de la clave. La sonda bloqueó el turno 65 con la configuración por defecto. Una lectura de demanda expirada podía consumir su aviso.
+- **Decisión.** `chat/3` siempre espera el resultado tras admitir. `send_message/3` y `steer/3` devuelven el mismo recibo. `queue: false` conserva la admisión en reposo. La incertidumbre de admisión lleva el ID de petición. El límite común de 256 recibos cubre chat y avisos. Las claves de chat nuevas duran 15 minutos por defecto. El lector acusa aviso y cursor después de aplicar el lote.
+- **Alternativas.** Cachear resultados de `chat/3` exigiría otro registro de terminales y reglas de retención. Evictar claves vigentes permitiría repetir efectos. Confirmar al servir la lectura pierde el aviso si el lector agota su espera.
+- **Impacto y migración.** Portar el chat con clave a `send_message/3` con `queue: false`. Leer con `notice:` y acusar explícitamente con `ack_events/4`. Los recibos ya escritos conservan caducidad y huella, incluidos los avisos de Jobs y el modo `chat`. El aviso y el cursor son propios del dueño en ejecución.
+- **Evidencia.** `server_admission_test.exs` cubre 65 pares de turnos y avisos, un recibo histórico y un commit sin acuse. `server_demand_test.exs` comprueba reintentos sin perder aviso, ACK repetido y recuperación por página. El arnés de LiveView comprueba la recuperación sin actividad nueva.
 
 ### 2026-11-25 — Descriptores de lectura PostgreSQL v3 (adopción ola 13)
 

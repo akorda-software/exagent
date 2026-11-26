@@ -180,10 +180,14 @@ defmodule ExAgent.ServerTest do
 
       :ok = PubSub.subscribe({ExAgent.PubSub.Local, []}, Event.agent_topic("async-agent"))
 
-      {:ok, request_id} = Server.send_message(server, "hi")
+      {:ok, %{request_id: request_id, run_id: run_id, status: :admitted}} =
+        Server.send_message(server, "hi")
 
-      assert_receive {:exagent_event, %Event{type: :run_started, request_id: ^request_id}}
-      assert_receive {:exagent_event, %Event{type: :run_finished, request_id: ^request_id}}
+      assert_receive {:exagent_event,
+                      %Event{type: :run_started, request_id: ^request_id, run_id: ^run_id}}
+
+      assert_receive {:exagent_event,
+                      %Event{type: :run_finished, request_id: ^request_id, run_id: ^run_id}}
     end
 
     test "asynchronous calls name the request of an unconfirmed delivery without its data" do
@@ -228,7 +232,9 @@ defmodule ExAgent.ServerTest do
       refute_received {:exagent_event, _}
 
       for id <- [String.duplicate("é", 256), "注文-7", nil, false] do
-        assert {:ok, admitted} = Server.send_message(server, "valid", request_id: id)
+        assert {:ok, %{request_id: admitted}} =
+                 Server.send_message(server, "valid", request_id: id)
+
         if id, do: assert(admitted == id), else: assert("req_" <> _ = admitted)
         assert %Event{request_id: ^admitted} = List.last(collect_until_finished())
       end
@@ -267,7 +273,7 @@ defmodule ExAgent.ServerTest do
 
       :ok = PubSub.subscribe({ExAgent.PubSub.Local, []}, Event.agent_topic("abort-agent"))
 
-      {:ok, request_id} = Server.send_message(server, "block")
+      {:ok, %{request_id: request_id}} = Server.send_message(server, "block")
       assert_receive {:model_waiting, worker}, 1000
       monitor = Process.monitor(worker)
 
@@ -295,14 +301,18 @@ defmodule ExAgent.ServerTest do
 
     :ok = PubSub.subscribe({PubSub.Local, []}, Event.agent_topic("scoped-abort"))
 
-    assert {:ok, "shared"} = Server.send_message(server, "first", request_id: "shared")
-    assert_receive {:exagent_event, %Event{type: :run_started, run_id: first}}, 1000
+    assert {:ok, %{request_id: "shared", run_id: first}} =
+             Server.send_message(server, "first", request_id: "shared")
+
+    assert_receive {:exagent_event, %Event{type: :run_started, run_id: ^first}}, 1000
     assert_receive {:model_waiting, _}, 1000
-    assert {:ok, "shared"} = Server.send_message(server, "second", request_id: "shared")
+
+    assert {:ok, %{request_id: "shared", run_id: second}} =
+             Server.send_message(server, "second", request_id: "shared")
 
     assert :ok = Server.abort_run(server, first)
     assert_receive {:exagent_event, %Event{type: :server_request_cancelled, run_id: ^first}}, 1000
-    assert_receive {:exagent_event, %Event{type: :run_started, run_id: second}}, 1000
+    assert_receive {:exagent_event, %Event{type: :run_started, run_id: ^second}}, 1000
     assert_receive {:model_waiting, worker}, 1000
     assert first != second
     assert {:error, :run_not_active} = Server.abort_run(server, first)
@@ -334,9 +344,11 @@ defmodule ExAgent.ServerTest do
       first = read_field.("a")
       second = read_field.("b")
       assert {:ok, _} = Server.send_message(server, first)
-      assert {:ok, last_id} = Server.send_message(server, [%{type: :text, text: second}])
 
-      [{{queued_text, _}, _}, {{[%{type: :text, text: queued_part}], _}, _}] =
+      assert {:ok, %{request_id: last_id}} =
+               Server.send_message(server, [%{type: :text, text: second}])
+
+      [{{queued_text, _}, _, _}, {{[%{type: :text, text: queued_part}], _}, _, _}] =
         server |> :sys.get_state() |> Map.fetch!(:pending) |> :queue.to_list()
 
       assert :binary.referenced_byte_size(queued_text) == 200
@@ -393,7 +405,7 @@ defmodule ExAgent.ServerTest do
       {:ok, server} = start_server(model: model, max_pending: 2, pubsub: :local, agent_id: id)
       :ok = PubSub.subscribe({PubSub.Local, []}, Event.agent_topic(id))
 
-      assert {:ok, first_id} = Server.send_message(server, "rear-1")
+      assert {:ok, %{request_id: first_id}} = Server.send_message(server, "rear-1")
       assert_receive {:model_waiting, worker}, 1000
 
       assert {:error, :invalid_request_id} =
@@ -401,17 +413,23 @@ defmodule ExAgent.ServerTest do
 
       assert {:ok, %{pending: 0, pending_bytes: 0}} = Server.health(server)
 
-      assert {:ok, rear_id} = Server.send_message(server, "rear-2")
-      assert {:ok, front_id} = Server.steer(server, "front")
+      assert {:ok, %{request_id: rear_id, run_id: rear_run}} =
+               Server.send_message(server, "rear-2")
+
+      assert {:ok, %{request_id: front_id, run_id: front_run}} = Server.steer(server, "front")
       assert {:error, :queue_full} = Server.send_message(server, "full")
 
       [rear_seq, front_seq] =
-        for {request_id, position} <- [{rear_id, :back}, {front_id, :front}] do
+        for {request_id, run_id, position} <- [
+              {rear_id, rear_run, :back},
+              {front_id, front_run, :front}
+            ] do
           assert_receive {:exagent_event,
                           %Event{
                             type: :server_request_queued,
                             source: :server,
-                            run_id: nil,
+                            run_id: ^run_id,
+                            root_run_id: ^run_id,
                             request_id: ^request_id,
                             seq: seq,
                             payload: payload
@@ -454,7 +472,8 @@ defmodule ExAgent.ServerTest do
 
       :ok = PubSub.subscribe({ExAgent.PubSub.Local, []}, Event.agent_topic("stream-agent"))
 
-      assert {:ok, request_id} = Server.send_message(server, "hi", stream_text: true)
+      assert {:ok, %{request_id: request_id}} =
+               Server.send_message(server, "hi", stream_text: true)
 
       events = collect_until_finished()
       deltas = for %Event{type: :text_delta, payload: %{step: 1, text: t}} <- events, do: t
@@ -469,7 +488,9 @@ defmodule ExAgent.ServerTest do
     test "without :pubsub the deltas are kept for events_since/2" do
       {:ok, server} = start_server(model: %Test{label: "hello world"})
 
-      assert {:ok, request_id} = Server.send_message(server, "hi", stream_text: true)
+      assert {:ok, %{request_id: request_id}} =
+               Server.send_message(server, "hi", stream_text: true)
+
       events = buffered_until_finished(server, request_id)
 
       deltas =

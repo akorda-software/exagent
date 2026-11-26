@@ -189,7 +189,7 @@ defmodule ExAgent.ServerRunOptionsTest do
         Event.agent_topic(:sys.get_state(server).agent_id)
       )
 
-    assert {:ok, first} = Server.send_message(server, "block")
+    assert {:ok, %{request_id: first}} = Server.send_message(server, "block")
     assert_receive {:blocked, worker}, 1000
     before = Map.take(read_ok!(Server.health(server)), [:pending, :pending_bytes])
 
@@ -215,8 +215,8 @@ defmodule ExAgent.ServerRunOptionsTest do
     assert {:error, {:invalid_prompt_part, 0}} = Server.steer(server, [%{type: :video}])
     assert before == %{pending: 0, pending_bytes: 0}
     assert Map.take(read_ok!(Server.health(server)), [:pending, :pending_bytes]) == before
-    assert {:ok, queued} = Server.send_message(server, "queued", permissions: deny)
-    assert {:ok, steered} = Server.steer(server, "steered", permissions: deny)
+    assert {:ok, %{request_id: queued}} = Server.send_message(server, "queued", permissions: deny)
+    assert {:ok, %{request_id: steered}} = Server.steer(server, "steered", permissions: deny)
     send(worker, :go)
 
     finished =

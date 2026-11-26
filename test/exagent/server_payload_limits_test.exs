@@ -45,10 +45,13 @@ defmodule ExAgent.ServerPayloadLimitsTest do
     opts = [trace_context: nil, request_id: "queued"]
     bytes = :erlang.external_size({"queued", opts})
     server = server(model, max_pending: 4, max_pending_bytes: bytes)
-    assert {:ok, "active"} = Server.send_message(server, "first", request_id: "active")
+
+    assert {:ok, %{request_id: "active"}} =
+             Server.send_message(server, "first", request_id: "active")
+
     # This is a readiness barrier, not a 100ms latency contract under async load.
     assert_receive {:ready, _}, 1000
-    assert {:ok, "queued"} = Server.send_message(server, "queued", opts)
+    assert {:ok, %{request_id: "queued"}} = Server.send_message(server, "queued", opts)
     assert {:ok, %{pending: 1, pending_bytes: ^bytes}} = Server.health(server)
     assert {:error, :queue_full} = Server.steer(server, "queued", opts)
     assert :ok = Server.abort(server)
@@ -79,10 +82,13 @@ defmodule ExAgent.ServerPayloadLimitsTest do
     }
 
     server = server(model)
-    assert {:ok, "active"} = Server.send_message(server, "first", request_id: "active")
+
+    assert {:ok, %{request_id: "active"}} =
+             Server.send_message(server, "first", request_id: "active")
+
     assert_receive {:ready, worker}
 
-    assert {:ok, "expired"} =
+    assert {:ok, %{request_id: "expired"}} =
              Server.send_message(server, "second",
                request_id: "expired",
                deadline: System.monotonic_time(:millisecond) - 1
@@ -119,7 +125,7 @@ defmodule ExAgent.ServerPayloadLimitsTest do
 
     exact = server(model, max_history_bytes: bytes)
 
-    assert {:ok, "first"} =
+    assert {:ok, %{request_id: "first"}} =
              Server.send_message(exact, "first", message_history: history, request_id: "first")
 
     # R3.4 now includes the current prompt/instructions in H. Exact prior history
@@ -130,7 +136,7 @@ defmodule ExAgent.ServerPayloadLimitsTest do
 
     growing = server(model, max_history_bytes: 10_000)
 
-    assert {:ok, "growing"} =
+    assert {:ok, %{request_id: "growing"}} =
              Server.send_message(growing, "first",
                message_history: history,
                request_id: "growing"
@@ -138,7 +144,7 @@ defmodule ExAgent.ServerPayloadLimitsTest do
 
     assert_receive {:ready, worker}
 
-    assert {:ok, "second"} =
+    assert {:ok, %{request_id: "second"}} =
              Server.send_message(growing, String.duplicate("q", 2000), request_id: "second")
 
     send(worker, :release)

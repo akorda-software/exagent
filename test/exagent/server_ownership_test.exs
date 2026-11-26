@@ -37,7 +37,7 @@ defmodule ExAgent.ServerOwnershipTest do
           Event.agent_topic(:sys.get_state(server).agent_id)
         )
 
-      assert {:ok, request_id} = Server.send_message(server, "go")
+      assert {:ok, %{request_id: request_id}} = Server.send_message(server, "go")
       # Readiness took 155ms under the full async suite; cancellation is measured
       # only after this barrier, with the unchanged DOWN assertions below.
       assert_receive {:working, worker}, 1000

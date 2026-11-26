@@ -9,6 +9,7 @@ defmodule ExAgent.RunError do
 
   A keyed Server turn can return `:idempotency_conflict`, `:idempotency_expired`,
   `:idempotency_expiry_out_of_range` or `:receipt_limit` directly at admission.
+  An indeterminate submission returns `{:error, {:delivery_unconfirmed, request_id}}`.
   The caller can query the original intent with `ExAgent.Server.receipt/2`.
 
   A PostgreSQL Store error `{:store_option_required, :segments, true}` means

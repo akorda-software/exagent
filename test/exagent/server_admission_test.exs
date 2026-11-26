@@ -1,6 +1,6 @@
 defmodule ExAgent.ServerAdmissionTest do
   use ExUnit.Case, async: true
-  alias ExAgent.{Event, PubSub, Server, Store}
+  alias ExAgent.{Event, Jobs, PubSub, Server, Store}
   alias ExAgent.Server.Admission
 
   defmodule LostCommitAck do
@@ -51,7 +51,7 @@ defmodule ExAgent.ServerAdmissionTest do
     }
   end
 
-  test "simultaneous keyed chats reserve one run and preserve the terminal event identity" do
+  test "simultaneous idle-only submissions reserve one run and preserve terminal identity" do
     opts = opts(self())
 
     :ok =
@@ -59,17 +59,33 @@ defmodule ExAgent.ServerAdmissionTest do
 
     server = start_supervised!({Server, opts})
     key = Server.new_admission_key()
-    caller = fn -> Server.chat(server, "once", idempotency_key: key) end
+    caller = fn -> Server.send_message(server, "once", queue: false, idempotency_key: key) end
     a = Task.async(caller)
     b = Task.async(caller)
     assert {:ok, %{run_id: run, status: :admitted}} = ack = Task.await(a)
     assert Task.await(b) == ack
     assert_receive {:effect, worker}, 2_000
     assert Server.receipt(server, key) == ack
-    assert {:error, :idempotency_conflict} = Server.chat(server, "changed", idempotency_key: key)
 
     assert {:error, :idempotency_conflict} =
-             Server.chat(server, "once", deps: %{a: 1}, idempotency_key: key)
+             Server.send_message(server, "changed", queue: false, idempotency_key: key)
+
+    assert {:error, :idempotency_conflict} =
+             Server.send_message(server, "once",
+               queue: false,
+               deps: %{a: 1},
+               idempotency_key: key
+             )
+
+    assert {:error, :idempotency_conflict} =
+             Server.send_message(server, "once", idempotency_key: key)
+
+    next = Server.new_admission_key()
+
+    assert {:error, :busy} =
+             Server.send_message(server, "fresh", queue: false, idempotency_key: next)
+
+    assert {:error, :not_found} = Server.receipt(server, next)
 
     send(worker, :release)
     assert_receive {:exagent_event, %Event{type: :run_finished, run_id: ^run}}, 2_000
@@ -77,20 +93,48 @@ defmodule ExAgent.ServerAdmissionTest do
     refute_received {:effect, _}
   end
 
-  test "lost ACK can be queried or retried with a different call timeout" do
+  test "chat waits for the outcome and an expired wait preserves the in-flight turn" do
     server = start_supervised!({Server, opts(self())})
-    key = Server.new_admission_key()
-    :sys.suspend(server)
-
-    assert {:error, :result_unconfirmed} =
-             Server.chat(server, "once", timeout: 1, idempotency_key: key)
-
-    :sys.resume(server)
+    chat = Task.async(fn -> Server.chat(server, "wait") end)
     assert_receive {:effect, worker}, 2_000
-    assert {:ok, _} = ack = Server.receipt(server, key)
-    assert Server.chat(server, "once", idempotency_key: key, timeout: 500) == ack
+    assert Task.yield(chat, 0) == nil
     send(worker, :release)
-    refute_received {:effect, _}
+    assert {:ok, %ExAgent.Result{status: :succeeded, output: "done"}} = Task.await(chat)
+
+    assert {:error, :result_unconfirmed} = Server.chat(server, "once", timeout: 10)
+    assert_receive {:effect, worker}, 2_000
+    assert {:error, :busy} = Server.chat(server, "must wait for idle")
+    send(worker, :release)
+  end
+
+  test "a default conversation admits 65 recent prompts and their Jobs notices" do
+    agent = ExAgent.new(model: %ExAgent.Models.Test{label: "done"})
+    opts = Keyword.replace!(opts(self()), :agent, agent)
+
+    :ok =
+      PubSub.subscribe({PubSub.Local, []}, Event.agent_topic(opts[:agent_id], opts[:namespace]))
+
+    server = start_supervised!({Server, opts ++ [continuation: config(:ephemeral), store: :ets]})
+    minted_before = System.system_time(:millisecond)
+    {expiry, _} = first_key = Server.new_admission_key()
+    assert expiry in (minted_before + 900_000)..(System.system_time(:millisecond) + 900_000)
+
+    for turn <- 1..65 do
+      key = if turn == 1, do: first_key, else: Server.new_admission_key()
+
+      assert {:ok, %{run_id: run, status: :admitted}} =
+               Server.send_message(server, "Turn #{turn}", idempotency_key: key)
+
+      assert_receive {:exagent_event, %Event{type: :run_finished, run_id: ^run}}, 2_000
+
+      id = "job-#{turn}"
+      job = %Jobs.Job{id: id, name: "check", status: :succeeded, finished_at: DateTime.utc_now()}
+      assert :ok = Jobs.notify_server(server, job)
+      assert_receive {:exagent_event, %Event{type: :run_finished, request_id: ^id}}, 2_000
+      assert {:ok, %{request_id: ^id}} = Server.receipt(server, Jobs.notification_key(job))
+    end
+
+    assert {:ok, %{status: :admitted}} = Server.receipt(server, first_key)
   end
 
   test "the window expires explicitly and reclaimed receipts cannot revive on clock rollback" do
@@ -198,7 +242,7 @@ defmodule ExAgent.ServerAdmissionTest do
     key = Server.new_admission_key()
 
     assert {:ok, %{status: :admitted}} =
-             receipt = Server.chat(server, "keyed turn", idempotency_key: key)
+             receipt = Server.send_message(server, "keyed turn", idempotency_key: key)
 
     assert Server.receipt(server, key) == receipt
   end
@@ -207,17 +251,68 @@ defmodule ExAgent.ServerAdmissionTest do
     opts = opts(self()) ++ [continuation: config(:ephemeral), store: {LostCommitAck, Store.ETS}]
     key = Server.new_admission_key()
     {:ok, first} = Server.start_link(opts)
-    assert {:error, :result_unconfirmed} = Server.chat(first, "once", idempotency_key: key)
+
+    assert {:error, {:delivery_unconfirmed, "original-request"}} =
+             Server.send_message(first, "once",
+               idempotency_key: key,
+               request_id: "original-request"
+             )
+
     GenServer.stop(first)
     {:ok, restored} = Server.start_link(opts)
-    assert {:ok, %{status: :admitted}} = ack = Server.receipt(restored, key)
-    assert Server.chat(restored, "once", idempotency_key: key) == ack
+
+    assert {:ok, %{status: :admitted, request_id: "original-request"}} =
+             ack = Server.receipt(restored, key)
+
+    assert Server.send_message(restored, "once", idempotency_key: key) == ack
 
     assert {:error, :not_found} =
              Store.load_record(Store.scoped(:ets, opts[:namespace]), :agent, opts[:agent_id])
 
     refute_received {:effect, _}
     GenServer.stop(restored)
+  end
+
+  test "a persisted keyed chat retries with idle-only admission and its original expiry" do
+    opts = opts(self()) ++ [continuation: config(:ephemeral), store: :ets]
+    {expiry, nonce} = key = Server.new_admission_key(86_400_000)
+    key_id = :crypto.hash(:sha256, <<expiry::64, nonce::binary>>) |> Base.encode16(case: :lower)
+    scope = {opts[:namespace], opts[:agent_id]}
+
+    # v1 hash for {:chat, "legacy turn", [stream_text: true]}.
+    row = %{
+      "fingerprint" => "263e60de117cf2fc905178fb9697b53a980d171b9a050afaf69b53c98f681808",
+      "run_id" => "legacy-run",
+      "request_id" => "legacy-request"
+    }
+
+    assert {:ok, {:new, %{"expires" => ^expiry} = persisted}} =
+             Store.ETS.turn_admission(Store.ETS, scope, {expiry, key_id}, {:claim, row, 64})
+
+    server = start_supervised!({Server, opts})
+    receipt = {:ok, %{status: :admitted, run_id: "legacy-run", request_id: "legacy-request"}}
+    assert Server.receipt(server, key) == receipt
+
+    assert Server.send_message(server, "legacy turn",
+             stream_text: true,
+             idempotency_key: key,
+             queue: false
+           ) == receipt
+
+    assert {:error, :idempotency_conflict} =
+             Server.send_message(server, "legacy turn", idempotency_key: key, stream_text: true)
+
+    assert {:error, :idempotency_conflict} =
+             Server.send_message(server, "legacy turn", idempotency_key: key, queue: false)
+
+    assert {:ok, {:existing, ^persisted}} =
+             Store.ETS.turn_admission(Store.ETS, scope, {expiry, key_id}, :lookup)
+
+    legacy_request = {:keyed, :chat, "fresh", [idempotency_key: Server.new_admission_key()]}
+    assert {:error, :unsupported_request} = GenServer.call(server, legacy_request)
+
+    assert {:ok, %{status: :idle}} = Server.health(server)
+    refute_received {:effect, _}
   end
 
   test "a keyed steer uses its reserved run ID once when dequeued" do
@@ -245,7 +340,7 @@ defmodule ExAgent.ServerAdmissionTest do
     refute_received {:effect, _}
   end
 
-  test "queue and cancellation events carry the keyed run even when request IDs are shared" do
+  test "queue and cancellation events carry each reserved run even when request IDs are shared" do
     opts = opts(self())
 
     :ok =
@@ -261,7 +356,10 @@ defmodule ExAgent.ServerAdmissionTest do
     assert {:ok, %{run_id: run, request_id: ^request}} =
              Server.steer(server, "keyed", request_id: request, idempotency_key: key)
 
-    assert {:ok, ^request} = Server.send_message(server, "unkeyed", request_id: request)
+    assert {:ok, %{run_id: unkeyed_run, request_id: ^request, status: :admitted}} =
+             Server.send_message(server, "unkeyed", request_id: request)
+
+    assert is_binary(unkeyed_run) and unkeyed_run != run
 
     assert_receive {:exagent_event,
                     %Event{
@@ -272,7 +370,12 @@ defmodule ExAgent.ServerAdmissionTest do
                     }}
 
     assert_receive {:exagent_event,
-                    %Event{type: :server_request_queued, request_id: ^request, run_id: nil}}
+                    %Event{
+                      type: :server_request_queued,
+                      request_id: ^request,
+                      run_id: ^unkeyed_run,
+                      root_run_id: ^unkeyed_run
+                    }}
 
     :ok = GenServer.stop(server)
 
@@ -285,7 +388,12 @@ defmodule ExAgent.ServerAdmissionTest do
                     }}
 
     assert_receive {:exagent_event,
-                    %Event{type: :server_request_cancelled, request_id: ^request, run_id: nil}}
+                    %Event{
+                      type: :server_request_cancelled,
+                      request_id: ^request,
+                      run_id: ^unkeyed_run,
+                      root_run_id: ^unkeyed_run
+                    }}
 
     refute_received {:exagent_event, %Event{type: :run_started, run_id: ^run}}
   end
@@ -295,9 +403,9 @@ defmodule ExAgent.ServerAdmissionTest do
     {:ok, first} = Server.start_link(opts)
     {:ok, other} = Server.start_link(Keyword.put(opts, :namespace, "other"))
     key = Server.new_admission_key()
-    assert {:ok, _} = Server.chat(first, "one", idempotency_key: key)
+    assert {:ok, _} = Server.send_message(first, "one", idempotency_key: key)
     assert {:error, :not_found} = Server.receipt(other, key)
-    assert {:ok, _} = Server.chat(other, "two", idempotency_key: key)
+    assert {:ok, _} = Server.send_message(other, "two", idempotency_key: key)
     {:ok, one_id} = ExAgent.RuntimeIdentity.key(opts[:namespace], :agent, opts[:agent_id])
     {:ok, other_id} = ExAgent.RuntimeIdentity.key("other", :agent, opts[:agent_id])
     [{{:admission, ^one_id}, bytes}] = :ets.lookup(Store.ETS, {:admission, one_id})
@@ -305,7 +413,7 @@ defmodule ExAgent.ServerAdmissionTest do
     assert {:error, :invalid_record} = Server.receipt(other, key)
 
     assert {:error, :invalid_record} =
-             Server.chat(other, "three", idempotency_key: Server.new_admission_key())
+             Server.send_message(other, "three", idempotency_key: Server.new_admission_key())
 
     GenServer.stop(first)
     GenServer.stop(other)
@@ -321,8 +429,13 @@ defmodule ExAgent.ServerAdmissionTest do
       {:ok, a} = Server.start_link(opts)
       {:ok, b} = Server.start_link(opts)
       key = Server.new_admission_key()
-      a_call = Task.async(fn -> Server.chat(a, "once", idempotency_key: key) end)
-      b_call = Task.async(fn -> Server.chat(b, "once", idempotency_key: key) end)
+
+      submit = fn server ->
+        Server.send_message(server, "once", idempotency_key: key, queue: false)
+      end
+
+      a_call = Task.async(fn -> submit.(a) end)
+      b_call = Task.async(fn -> submit.(b) end)
       assert {:ok, %{run_id: run}} = ack = Task.await(a_call)
       assert Task.await(b_call) == ack
       assert_receive {:effect, _}, 2_000
@@ -344,11 +457,11 @@ defmodule ExAgent.ServerAdmissionTest do
       GenServer.stop(b)
       {:ok, restored} = Server.start_link(opts)
       assert Server.receipt(restored, key) == ack
-      assert Server.chat(restored, "once", idempotency_key: key) == ack
+      assert submit.(restored) == ack
       assert Server.send_message(restored, "queued", idempotency_key: queued_key) == queued
 
       assert {:error, :idempotency_conflict} =
-               Server.chat(restored, "other", idempotency_key: key)
+               Server.send_message(restored, "other", idempotency_key: key, queue: false)
 
       refute_received {:effect, _}
       GenServer.stop(restored)
@@ -398,13 +511,21 @@ defmodule ExAgent.ServerAdmissionTest do
     opts = opts(self())
     {:ok, first} = Server.start_link(opts)
     key = Server.new_admission_key()
-    assert {:ok, _} = Server.chat(first, "once", idempotency_key: key)
+    assert {:ok, _} = Server.send_message(first, "once", idempotency_key: key)
     GenServer.stop(first)
     {:ok, second} = Server.start_link(opts)
     assert {:error, :not_found} = Server.receipt(second, key)
 
     assert_raise ArgumentError, ~r/idempotency_key/, fn ->
-      Server.chat(:absent, "once", idempotency_key: "bad")
+      Server.send_message(:absent, "once", idempotency_key: "bad")
+    end
+
+    assert_raise ArgumentError, ~r/idempotency_key/, fn ->
+      Server.chat(:absent, "once", idempotency_key: key)
+    end
+
+    assert_raise ArgumentError, ~r/:queue/, fn ->
+      Server.send_message(:absent, "once", queue: :idle)
     end
 
     GenServer.stop(second)

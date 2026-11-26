@@ -300,7 +300,7 @@ defmodule ExAgent.RuntimeSequenceTest do
             )
           )
         else
-          assert {:ok, ^id} = submit(ctx, command, id)
+          assert {:ok, %{request_id: ^id}} = submit(ctx, command, id)
         end
 
         expected = activate(expected, {id, command})
@@ -315,7 +315,7 @@ defmodule ExAgent.RuntimeSequenceTest do
         {ctx, expected}
 
       true ->
-        assert {:ok, ^id} = submit(ctx, command, id)
+        assert {:ok, %{request_id: ^id}} = submit(ctx, command, id)
         entry = {id, command}
 
         queue =

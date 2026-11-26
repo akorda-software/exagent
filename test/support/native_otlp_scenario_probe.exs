@@ -327,7 +327,7 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
       :ok = ExAgent.PubSub.Local.subscribe([], ExAgent.Event.agent_topic(id))
       {:ok, server} = Server.start_link(agent: agent, agent_id: id, pubsub: :local, store: :ets)
 
-      {{:ok, first_id}, first_caller} =
+      {{:ok, %{request_id: first_id}}, first_caller} =
         in_caller(fixture.tracer, "caller_a", fn parent ->
           Server.send_message(server, sentinel(:prompt),
             deps:
@@ -348,7 +348,7 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
       assert before_abort.usage.output_tokens == 2
       assert_in_delta before_abort.cost_cents, 0.12, 0.000001
 
-      {{:ok, second_id}, second_caller} =
+      {{:ok, %{request_id: second_id}}, second_caller} =
         in_caller(fixture.tracer, "caller_b", fn parent ->
           Server.send_message(server, sentinel(:prompt) <> " B",
             deps:

@@ -77,12 +77,12 @@ defmodule ExAgent.Scenarios.StatefulRuntimeTest do
       :ok = PubSub.subscribe({PubSub.Local, []}, topic)
 
       # 1. Start the slow run (becomes :running).
-      {:ok, first} = Server.send_message(server, "slow")
+      {:ok, %{request_id: first}} = Server.send_message(server, "slow")
       assert_receive {:queue_barrier, worker}, 1000
 
       # 2. While busy, enqueue a rear item then a steer (front) item.
-      {:ok, rear} = Server.send_message(server, "rear")
-      {:ok, front} = Server.steer(server, "front")
+      {:ok, %{request_id: rear}} = Server.send_message(server, "rear")
+      {:ok, %{request_id: front}} = Server.steer(server, "front")
       assert read_ok!(Server.health(server)).pending == 2
       send(worker, :release_queue)
 

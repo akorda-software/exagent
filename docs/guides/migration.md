@@ -66,16 +66,27 @@ consumers and use `ExAgent.Event.strip_content/1` for exports. [Citation contrac
 
 ### Recover a turn admission
 
-Keep using `request_id:` for correlation and unkeyed `Server.chat/3` to await
-the result. To recover an uncertain submission, persist a client admission key
-alongside its input and opt into receipt replies. Existing snapshots and C7
-records are readable. Include the new `admission:` rows of the existing table
+Use `Server.chat/3` to await the result. For a recoverable idle-only admission,
+replace candidate uses of `Server.chat/3` with `idempotency_key:` by
+`Server.send_message/3` with `idempotency_key:` and `queue: false`. Drop the
+`:timeout` option from that submission. This mode preserves the earlier
+`chat` fingerprint. Retry with the original key, prompt and run options.
+
+For every `send_message/3` and `steer/3` success, match
+`{:ok, %{request_id: request_id, run_id: run_id, status: :admitted}}`.
+Persist the key alongside the input for recoverable submissions. Handle
+`{:error, {:delivery_unconfirmed, request_id}}` for both a lost process reply
+and indeterminate Store admission. Existing snapshots and C7 records are
+readable. Include the new `admission:` rows of the existing table
 in PostgreSQL backup and restore. A custom atomic Store without turn admission
 support returns `{:error, {:unsupported, :turn_admission}}`. Jobs callers can
 query the destination receipt before reconciling an uncertain notice. Hand-built
 Jobs snapshots with no finish timestamp retain their previous unkeyed delivery.
 
-Generate new client keys with `Server.new_admission_key/1`. Hand-built keys
+Generate new client keys with `Server.new_admission_key/1`. The default retry
+window is 15 minutes and the default conversation capacity is 256 live keys.
+Count live Jobs notice keys alongside recent user keys. Jobs key expiries
+continue to use the original timestamps. Hand-built keys
 more than 4,381,367,295 milliseconds ahead of the admission clock return
 `{:error, :idempotency_expiry_out_of_range}` when creating a receipt. Use a
 shorter expiry for new submissions and keep the original key for retries.
@@ -83,7 +94,7 @@ C7 uses the Store clock. A custom Store that implements turn admission must
 commit the watermark and pruning before confirming expiry. Existing receipt
 journals restore with their recorded expiries.
 
-Follow `run_id` on the queued and cancellation events of keyed turns, using
+Follow `run_id` on the queued and cancellation events of all async turns, using
 the run ID from the admission receipt. When porting the generated chat's
 remount behavior, preserve both URL parameters and validate the expiry as a
 positive signed 64-bit integer before asking for the receipt.
@@ -339,15 +350,19 @@ The host owns the files the generator writes. If you generated the chat with a
 the same auth variant in a disposable host. Change the connected mount from
 `PubSub.subscribe/2` and `Server.attach/2` to
 `Server.attach(pid, self(), delivery: :demand)`. Replace the per-event handler
-with a handler for `{:exagent_events_ready, pid, notice}`. Read
-`Server.events_since(pid, cursor, ack: notice)` once per notice.
+with a handler for `{:exagent_events_ready, pid, notice}`. Replace the earlier
+`ack: notice` read option with `notice: notice`. Apply the batch, then call
+`Server.ack_events(pid, notice, applied_cursor)`. Retry a timed-out read with
+the same notice and previous cursor. Retry a timed-out ACK with the same
+notice and applied cursor.
 Use paged `:chat` reads for mount, earlier messages and root terminals,
 including `:server_request_cancelled`. Render
 `{:job_notice, %ExAgent.Message.Part.JobNotice{}}` as activity. Use
 `output_guarded?` for progress-only rendering in replay and live delivery,
 including all structured output. On event cursor expiry or an oversized
 event, rebuild with `Server.history_page(pid, projection: :chat, include_draft: true)`
-and continue from the page's event cursor. The snapshot covers the active draft
+and acknowledge the notice after applying the page's event cursor. The
+snapshot covers the active draft
 and the history available to the view. [Demand reads](runtime-and-events.md#read-conversation-events-on-demand)
 
 When preserving snapshots in a custom Store, round-trip the optional
@@ -359,7 +374,8 @@ accepted finals across restarts.
 
 Assert that private instructions and reasoning are absent from the DOM after a turn
 and after remount. Handle `{:delivery_unconfirmed, request_id}` in the submit
-handler. Preserve the key in the chat URL and block repeated submits until the
+handler. Mint the key's expiry when submitting the form. Preserve the key in
+the chat URL and block repeated submits until the
 scoped receipt or the retained root terminal confirms admission. Match the
 terminal to the owner emitter, conversation and request ID. Check the receipt
 on a related event, after cursor expiry and on remount. If the receipt expired,
@@ -1205,7 +1221,7 @@ pubsub = PubSub.normalize(:local)
   store: :ets,
   max_pending: 2
 )
-{:ok, request_id} = Server.send_message(server, "Hello")
+{:ok, %{request_id: request_id}} = Server.send_message(server, "Hello")
 %{server: server, namespace: namespace, request_id: request_id,
   cancel: fn run_id -> Server.abort_run(server, run_id) end}
 ```

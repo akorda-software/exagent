@@ -193,6 +193,46 @@ defmodule ChatHostWeb.ChatLiveTest do
     end
   end
 
+  test "retries a timed-out demand read without waiting for another turn", %{
+    conn: conn,
+    scope: scope
+  } do
+    Application.put_env(:chat_host, :chat_model, %Test{label: "Applied after retry"})
+    row = Chat.create(scope)
+    key = {row.owner_id, row.id}
+    {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
+    owner = Conversations.whereis(Agents.Conversations, key)
+    :ok = :sys.suspend(view.pid)
+
+    try do
+      assert {:ok, _} = Server.chat(owner, "Only turn")
+      assert [{:exagent_events_ready, ^owner, notice}] = event_messages(view.pid)
+      :ok = :sys.suspend(owner)
+      :ok = :sys.resume(view.pid)
+
+      assert eventually(fn ->
+               {:messages, messages} = Process.info(owner, :messages)
+
+               Enum.any?(
+                 messages,
+                 &match?({:"$gen_call", _, {:events_since, _, _, _, ^notice}}, &1)
+               )
+             end)
+
+      # The view cannot handle this system message until its pending read times out.
+      :sys.get_state(view.pid, 7000)
+      :ok = :sys.resume(owner)
+      assert eventually(fn -> has_element?(view, "#messages p", "Applied after retry") end)
+      assert has_element?(view, "#messages p", "Only turn")
+      refute has_element?(view, "#admission-error")
+      refute has_element?(view, "#prompt button[disabled]")
+    after
+      if Process.alive?(view.pid), do: :sys.resume(view.pid)
+      if Process.alive?(owner), do: :sys.resume(owner)
+      Conversations.stop(Agents.Conversations, key)
+    end
+  end
+
   defp event_messages(pid) do
     {:messages, messages} = Process.info(pid, :messages)
 

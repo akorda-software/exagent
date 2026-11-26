@@ -59,7 +59,8 @@ start standalone with `ExAgent.Server.start_link/1` (same opts).
 ### 3. Observe an asynchronous turn
 
 Subscribe once per process to the conversation topic before calling `Server.send_message/3`
-(pass `stream_text: true` for `:text_delta` events). Match the namespace, agent ID and returned request ID when
+(pass `stream_text: true` for `:text_delta` events). Match the namespace,
+agent ID and the run and request IDs from the admission receipt when
 waiting for a terminal event. If the wait expires, check `Server.history/1` and
 `Server.health/1` before resubmitting because a tool may already have acted.
 [Subscribe before asynchronous admission](../../docs/guides/runtime-and-events.md#subscribe-before-asynchronous-admission)
@@ -78,8 +79,9 @@ waiting for a terminal event. If the wait expires, check `Server.history/1` and
 
 `chat/3`, `send_message/3` and `steer/3` forward run options
 (`:deps`, `:model_settings`, …) to `ExAgent.run/3`.
-With `idempotency_key:`, the reply is an admission receipt with reserved run
-and request IDs. C7 claims it in the scoped Store before returning it.
+`send_message/3` and `steer/3` return an admission receipt with reserved run
+and request IDs. With `idempotency_key:`, C7 claims it in the scoped Store.
+Pass `queue: false` to `send_message/3` to require an idle owner.
 [Recover an admission receipt](../../docs/guides/runtime-and-events.md#recover-a-turn-admission-after-losing-the-reply)
 
 ## Concurrency model & backpressure
@@ -95,9 +97,10 @@ stays responsive during long runs.
 
 ## Wiring into LiveView
 
-Configure `pubsub: {ExAgent.PubSub.Phoenix, MyApp.PubSub}` with the registered
-name of your application's bus. Subscribe on connected mount and match the
-authorized conversation and request before displaying deltas. [LiveView events and reconnect](../../docs/guides/recipes/framework-integrations.md#liveview-events-and-reconnect)
+Attach on connected mount with `delivery: :demand`. Read a bounded batch when
+the owner sends a notice. Call `Server.ack_events/4` after applying its cursor.
+Match the authorized conversation and request before displaying deltas.
+[LiveView events and reconnect](../../docs/guides/recipes/framework-integrations.md#liveview-events-and-reconnect)
 
 Keep an unconfirmed admission ID across reconnects. Display it and disable
 submission until a matching event or host reconciliation confirms delivery.

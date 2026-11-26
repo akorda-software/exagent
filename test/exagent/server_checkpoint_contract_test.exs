@@ -257,9 +257,9 @@ defmodule ExAgent.ServerCheckpointContractTest do
 
     server = server(store, model)
     subscribe(server)
-    assert {:ok, first} = Server.send_message(server, "first")
+    assert {:ok, %{request_id: first}} = Server.send_message(server, "first")
     assert_receive {:first_worker, worker}
-    assert {:ok, second} = Server.send_message(server, "second")
+    assert {:ok, %{request_id: second}} = Server.send_message(server, "second")
     send(worker, :release)
     assert_receive {:exagent_event, %Event{type: :run_failed, request_id: ^first}}
 
@@ -338,7 +338,7 @@ defmodule ExAgent.ServerCheckpointContractTest do
 
     server = server(store, %Test{script: [response]})
     subscribe(server)
-    assert {:ok, id} = Server.send_message(server, "go", stream_text: true)
+    assert {:ok, %{request_id: id}} = Server.send_message(server, "go", stream_text: true)
 
     assert_receive {:exagent_event,
                     %Event{type: :run_finished, request_id: ^id, payload: payload}}
@@ -454,7 +454,7 @@ defmodule ExAgent.ServerCheckpointContractTest do
 
       server = server(store, model)
       subscribe(server)
-      assert {:ok, request_id} = Server.send_message(server, "go")
+      assert {:ok, %{request_id: request_id}} = Server.send_message(server, "go")
       assert_receive {:working, worker}
       worker_ref = Process.monitor(worker)
       tag = make_ref()

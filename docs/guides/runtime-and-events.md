@@ -164,8 +164,9 @@ Each Server function accepts only the options that apply to it and raises
 
 | Function | Options besides the run options |
 | --- | --- |
-| `chat/3` | `:timeout` (`:infinity`), `:request_id`, `:message_history`, `:idempotency_key` |
-| `send_message/3`, `steer/3` | `:request_id`, `:message_history`, `:idempotency_key` |
+| `chat/3` | `:timeout` (`:infinity`), `:request_id`, `:message_history` |
+| `send_message/3` | `:request_id`, `:message_history`, `:idempotency_key`, `:queue` (`true`) |
+| `steer/3` | `:request_id`, `:message_history`, `:idempotency_key` |
 | `resume/2` | `:timeout` (`:infinity`) |
 | `abort/2`, `abort_run/3`, `set_model/3`, `reset/2` | only `:timeout` (5000 ms) |
 | `checkpoint/2` | only `:timeout` (`:infinity`) |
@@ -176,8 +177,8 @@ The run options are `:deps`, `:model_settings`, `:stream_text`,
 `:trace_context`. Usage limits come from the agent definition. C7 records
 approval through `Server.decide/4` and rejects an `:approve` callback.
 
-Keyed submissions reply with the admission receipt before the turn finishes.
-A C7 Server claims the receipt in its scoped Store before returning it.
+Asynchronous submissions reply with an admission receipt before the turn
+finishes. A C7 Server claims keyed receipts in the scoped Store before dispatch.
 An unkeyed asynchronous submission can also read the C7 fence while paused,
 blocked or reset-required if `:idle_timeout` is infinite. `send_message/3`
 and `steer/3` accept no `:timeout`. Resume uses the persisted history and
@@ -312,6 +313,8 @@ In `:paused`, `:blocked` and `:reset_required`, `chat/3` and
 `reset/2` returns the same error in `:paused` and `:blocked`. Independently of
 the status, an unconfirmed save makes every mutation return
 `{:error, :checkpoint_pending}` until `checkpoint/2` confirms it.
+To require an idle owner for a new asynchronous submission, pass `queue: false`
+to `send_message/3`. It uses the same admission rules as `chat/3`.
 
 ## Subscribe before asynchronous admission
 
@@ -328,10 +331,11 @@ conversation_id = "docs-conversation"
 topic = Event.agent_topic(conversation_id, namespace)
 
 with :ok <- PubSub.subscribe(pubsub, topic),
-     {:ok, request_id} <- Server.send_message(server, "Continue asynchronously.", stream_text: true) do
+     {:ok, %{request_id: request_id, run_id: run_id}} <-
+       Server.send_message(server, "Continue asynchronously.", stream_text: true) do
   receive do
     {:exagent_event, %Event{namespace: ^namespace, agent_id: ^conversation_id,
-      request_id: ^request_id, type: type, payload: payload}}
+      request_id: ^request_id, run_id: ^run_id, type: type, payload: payload}}
     when type in [:run_finished, :run_failed, :run_paused, :server_request_cancelled] ->
       {type, payload}
   after
@@ -340,7 +344,7 @@ with :ok <- PubSub.subscribe(pubsub, topic),
 end
 ```
 
-Match the namespace, conversation and request ID for the authenticated screen or job. On
+Match the namespace, conversation and receipt IDs for the authenticated screen or job. On
 `:run_paused`, this attempt has stopped and `payload.continuation` identifies
 the saved execution. Load its pending approvals from the authorized store.
 Resuming can emit further events with the same request ID. If the receive
@@ -361,25 +365,32 @@ a distinct ID for each submission you need to track separately.
 Mint one key per logical turn and save it with the input before sending. The key
 is a pair of an immutable UTC expiry in milliseconds and a client ID of 1–512
 UTF-8 bytes. `Server.new_admission_key/1` supplies a random ID and defaults to
-one day. Every retry must reuse **both** values.
+15 minutes. Every retry must reuse **both** values.
 
 ```elixir
 key = ExAgent.Server.new_admission_key(60_000)
-submit = fn pid -> ExAgent.Server.chat(pid, "Summarize the incident", idempotency_key: key) end
+submit = fn pid ->
+  ExAgent.Server.send_message(pid, "Summarize the incident", queue: false, idempotency_key: key)
+end
 {:ok, receipt} = ExAgent.Conversations.call(manager, conversation, submit)
 {:ok, ^receipt} = ExAgent.Conversations.call(manager, conversation, submit)
 {:ok, ^receipt} = ExAgent.Conversations.call(manager, conversation, &ExAgent.Server.receipt(&1, key))
 ```
 
-With `idempotency_key:`, `chat/3`, `send_message/3` and `steer/3` acknowledge
-admission with `{:ok, %{status: :admitted, run_id: run, request_id: request}}`.
-A keyed chat returns before completion. Follow the run ID in events or in the
-C7 execution. Queued and cancelled keyed turns carry the reserved run ID in
-`run_id` and `root_run_id`, including cancellation before dispatch. The
-fingerprint covers the operation, exact supplied prompt and explicit run options
-in key order. Timeout, tracing, observability, request ID and the admission key
-are excluded. Use stable input terms across retries. Rebuilding a closure or
-using a new pid in `:deps` can change the fingerprint.
+`send_message/3` and `steer/3` always acknowledge admission with
+`{:ok, %{status: :admitted, run_id: run, request_id: request}}`.
+Add `idempotency_key:` to make that receipt recoverable. Follow the run ID in
+events or in the C7 execution. Queue and cancellation events carry the reserved
+ID in `run_id` and `root_run_id`, including cancellation before dispatch.
+The fingerprint covers the admission mode, exact supplied prompt and explicit
+run options in key order. Timeout, tracing, observability, request ID and the
+admission key are excluded. Rebuilding a closure or using a new pid in `:deps`
+can change the fingerprint. `chat/3` waits for the run outcome.
+
+On `{:error, {:delivery_unconfirmed, request_id}}`, check the original key or
+correlate the request's events. A Store admission can lose its acknowledgement
+even when the Server replies. Loss of a synchronous `chat/3` result returns
+`{:error, :result_unconfirmed}`.
 
 Within the same namespace and agent ID, a changed fingerprint returns
 `{:error, :idempotency_conflict}`. A fresh key with no admission returns
@@ -387,8 +398,12 @@ Within the same namespace and agent ID, a changed fingerprint returns
 can race. Resubmit only with the original key and input. Once the expiry
 passes, even a first submission returns `{:error, :idempotency_expired}`.
 Reconcile with the application's evidence before issuing a new key.
-`:max_admission_receipts` bounds entries per conversation (default 64, range
-1–256). New keys return `{:error, :receipt_limit}` when every slot is live.
+`:max_admission_receipts` bounds entries per conversation (default 256, range
+1–256). Size this window for recent chat keys plus the Jobs notice keys that
+are still live. For example, 65 recent user turns with one notice each use
+130 slots. Shorter client windows leave room for more traffic. New keys return
+`{:error, :receipt_limit}` when every slot is live. Retries by existing key
+still resolve at capacity.
 The expiry for a new receipt can be at most 4,381,367,295 milliseconds ahead of
 the admission clock. C7 uses the Store clock. A later expiry returns
 `{:error, :idempotency_expiry_out_of_range}`. Existing receipts keep their
@@ -614,8 +629,8 @@ discard duplicates. The topic bus has no mailbox bound for its listeners.
 ### Read conversation events on demand
 
 After authorizing the conversation, attach to its Server before taking the
-initial history snapshot. The calling reader consumes the notice and passes
-its reference as `ack:`. This example reads one page from a Test model.
+initial history snapshot. The reader passes the reference as `notice:`. The
+example applies one page from a Test model and acknowledges its cursor.
 
 ```elixir
 alias ExAgent.Server
@@ -624,28 +639,39 @@ agent = ExAgent.new(model: %ExAgent.Models.Test{label: "Ready"})
 {:ok, server} = Server.start_link(agent: agent)
 :ok = Server.attach(server, self(), delivery: :demand)
 {:ok, page} = Server.history_page(server, projection: :chat, include_draft: true)
-{:ok, _request_id} = Server.send_message(server, "Start", stream_text: true)
+{:ok, _receipt} = Server.send_message(server, "Start", stream_text: true)
 
 receive do
   {:exagent_events_ready, ^server, notice} ->
-    Server.events_since(server, page.event_cursor, ack: notice, limit: 64, max_bytes: 262_144)
+    with {:ok, %{items: items, cursor: cursor}} <-
+           Server.events_since(server, page.event_cursor, notice: notice),
+         view = %{items: items, cursor: cursor},
+         :ok <- Server.ack_events(server, notice, view.cursor) do
+      {:ok, view}
+    end
 after
   2000 -> {:error, :event_not_observed}
 end
 ```
 
-In a LiveView or GenServer, save the returned cursor and process one batch per
-notice. The Server sends another if buffered events are still waiting or new
-activity arrives. The default demand batch holds 64 events and up to 256 KiB
-of uncompressed ETF items. An event that cannot fit even in an empty batch
-returns `{:error, {:event_too_large, required_bytes}}`. Poll immediately with
-a larger limit or take a new snapshot. Use `Server.detach/2` when switching
+In a LiveView or GenServer, keep the last applied cursor. If a read times out,
+retry with the same notice and cursor. Once the batch applies, acknowledge the
+new cursor with `Server.ack_events/4`. If the ACK reply is lost, retry just the
+same acknowledgement. A valid ACK sends another notice if events remain, or
+arms the reader for new activity. `:stale_notice` means that reference is
+obsolete or belongs to another reader.
+
+The default demand batch holds 64 events and up to 256 KiB of uncompressed
+ETF items. An event that cannot fit even in an empty batch returns
+`{:error, {:event_too_large, required_bytes}}`. Retry the same notice with a
+larger limit or take a new history page. Use `Server.detach/2` when switching
 conversations, and match notices against the current owner's PID.
 
 A cursor from another owner, ahead of the head or behind the retention floor
 returns `{:error, {:cursor_expired, current}}`. Read
-`Server.history_page(server, projection: :chat, include_draft: true)` and
-continue from that page's `event_cursor`. The snapshot includes the active
+`Server.history_page(server, projection: :chat, include_draft: true)`.
+Apply it and acknowledge the outstanding notice with the page's
+`event_cursor`. The snapshot includes the active
 unguarded root draft up to 1 MiB, even when some deltas have expired. The
 draft is provisional and becomes `:omitted` if it exceeds the limit. The
 page recovers the visible transcript and current owner status. An idle owner

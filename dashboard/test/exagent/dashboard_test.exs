@@ -387,7 +387,8 @@ defmodule ExAgent.DashboardTest do
              )
 
     assert {:ok, receipt} =
-             Server.chat(server, notice,
+             Server.send_message(server, notice,
+               queue: false,
                stream_text: true,
                tool_call_deltas: true,
                request_id: job_id,
@@ -401,7 +402,8 @@ defmodule ExAgent.DashboardTest do
     assert {:ok, ^receipt} = Server.receipt(server, key)
 
     assert {:ok, ^receipt} =
-             Server.chat(server, notice,
+             Server.send_message(server, notice,
+               queue: false,
                stream_text: true,
                tool_call_deltas: true,
                request_id: job_id,

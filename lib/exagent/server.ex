@@ -4,11 +4,11 @@ defmodule ExAgent.Server do
 
   Runs execute in owned supervised tasks. Stopping or killing the Server kills
   its active worker; external effects and detached user processes cannot be undone.
-  `chat/3` waits for completion; `send_message/3` and `steer/3` return an
-  admission id for volatile work, not a durable execution acknowledgement.
-  All three accept `:idempotency_key` to return an immediate admission receipt
-  from a bounded window (`:max_admission_receipts`, default 64, range 1..256).
-  Use `receipt/2` to check that key after losing the acknowledgement.
+  After admission, `chat/3` waits for the run outcome. `send_message/3` and
+  `steer/3` return an admission receipt with the reserved run and request IDs.
+  Both accept an optional `:idempotency_key` for retry and `receipt/2` lookup
+  after a lost reply. A receipt acknowledges admission. Execution and
+  completion have their own outcomes.
   Each request function accepts only its own options, as a keyword list with
   known, unique keys. Invalid options raise `ArgumentError` before submission.
   A malformed prompt fails admission with `{:error, :invalid_prompt}` or
@@ -20,7 +20,8 @@ defmodule ExAgent.Server do
 
     * `:idle`: no run is active; queued turns start in order.
     * `:running`: one owned worker executes a run. `chat/3`, `set_model/3` and
-      `reset/2` return `{:error, :busy}`; `send_message/3` and `steer/3` queue.
+      `reset/2` return `{:error, :busy}`. `send_message/3` and `steer/3` queue
+      by default. Pass `queue: false` to `send_message/3` to require an idle Server.
     * `:paused`: a durable continuation waits for `decide/4` or
       `supply_result/4`, then `resume/2`.
     * `:blocked`: the durable continuation needs recovery because its record is
@@ -51,8 +52,9 @@ defmodule ExAgent.Server do
   ## Calls without a reply
 
   `{:error, :unavailable}` means dispatch could not reach an owner or the
-  stopping owner explicitly acknowledged that it discarded the request unread. `{:error, {:delivery_unconfirmed, request_id}}` means a submission was
-  sent without an admission reply; the id was generated before sending.
+  stopping owner explicitly acknowledged that it discarded the request unread.
+  `{:error, {:delivery_unconfirmed, request_id}}` means admission could not
+  be confirmed. The ID was assigned before sending.
   `{:error, :result_unconfirmed}` means a request was sent and its effect may
   have happened. Reads return `{:ok, value}` or `{:error, :unavailable}` on
   loss of the owner or timeout (default 5000 ms). Cursor and Store errors retain their reasons.
@@ -65,8 +67,9 @@ defmodule ExAgent.Server do
   `tool_call_deltas: true` for `:tool_call_delta`, and `child_events: :all` for
   the elements of children started with `ExAgent.run_child/4`, published with
   the child's lineage. UI readers use `attach/3` with `delivery: :demand` and
-  acknowledge each notice with a bounded `events_since/3` read. Each attached
-  reader has at most one pending notice. Read `history_page/2` and check
+  read a bounded batch with `events_since/3`. After applying it, acknowledge
+  its notice and cursor with `ack_events/4`. Each attached reader has at most
+  one pending notice. Read `history_page/2` and check
   `receipt/2` for any unconfirmed submission when a cursor expires.
 
   Each event is published synchronously to the optional `:pubsub` and kept
@@ -107,7 +110,7 @@ defmodule ExAgent.Server do
                                 estimate_cost deadline max_concurrent_requests permissions
                                 approve)a
   @request_base @forwarded_request_options ++ ~w(observability trace_context)a
-  @chat_options @request_base ++ ~w(message_history timeout request_id idempotency_key)a
+  @chat_options @request_base ++ ~w(message_history timeout request_id)a
   @submit_options @request_base ++ ~w(message_history request_id idempotency_key)a
   @resume_options @request_base ++ ~w(timeout)a
   @payload_limits [:max_input_bytes, :max_pending_bytes, :max_history_bytes]
@@ -131,10 +134,10 @@ defmodule ExAgent.Server do
               idle_timer: nil,
               attachments: %{},
               event_waiters: MapSet.new(),
-              event_notices: %{},
+              event_readers: %{},
               pending: :queue.new(),
               max_pending: 8,
-              max_admission_receipts: 64,
+              max_admission_receipts: Admission.default_limit(),
               admissions: Admission.blank(),
               pending_bytes: 0,
               max_input_bytes: 1_048_576,
@@ -204,6 +207,11 @@ defmodule ExAgent.Server do
   and history when dequeued. Pending count or bytes can return `:queue_full`.
   Health exposes charged pending bytes.
 
+  `:max_admission_receipts` (256 by default, in 1..256) bounds live keyed
+  receipts per conversation. Submissions and Jobs notices share this window.
+  A new key at capacity returns `{:error, :receipt_limit}`. Live receipts keep
+  their original expiries and remain readable and retryable at capacity.
+
   The owner checks existing or supplied history at admission and restore.
   The run uses the smaller of the Server and agent history limits. A
   `RunError` with `{:retention_limit_exceeded, details}` reports `boundary: :input`
@@ -248,10 +256,10 @@ defmodule ExAgent.Server do
   end
 
   @doc """
-  Execute a run. Options are `:deps`, `:model_settings`, `:stream_text`,
+  Execute a run and wait for its outcome. Options are `:deps`, `:model_settings`, `:stream_text`,
   `:tool_call_deltas`, `:child_events`, `:estimate_cost`, `:deadline`, `:max_concurrent_requests`, `:permissions`,
   `:approve`, `:observability`, `:trace_context`, `:message_history`, `:timeout`,
-  `:request_id` and `:idempotency_key`. Usage limits come from the agent definition.
+  and `:request_id`. Usage limits come from the agent definition.
   Explicit `:message_history` overrides accumulated context. The Server owns
   the run ID, event and progress callbacks, and instruction management.
 
@@ -270,28 +278,30 @@ defmodule ExAgent.Server do
   The Server may still complete the turn. A supplied `:request_id` lets the
   caller correlate its events after a timeout.
 
-  With an explicit `:idempotency_key`, returns the admission receipt before
-  waiting for completion. A continuation Server claims it in the scoped Store.
-  A retry with the same key and input returns the same receipt. See `receipt/2`.
+  Use `send_message/3` with `queue: false` for a recoverable admission that
+  also requires an idle Server.
   """
+  @spec chat(GenServer.server(), term(), keyword()) ::
+          {:ok, ExAgent.Result.t()} | {:error, term()}
   def chat(server, prompt, opts \\ []) do
     opts = request_options!(opts, @chat_options)
     timeout = ExAgent.CallTimeout.validate!(Keyword.get(opts, :timeout, :infinity))
-    call!(server, turn_request(:chat, prompt, opts), timeout, :result_unconfirmed)
+    call!(server, {:chat, prompt, opts}, timeout, :result_unconfirmed)
   end
 
   @typedoc "Immutable UTC expiry in milliseconds (0..9223372036854775807) and a UTF-8 client ID of 1..512 bytes."
   @type admission_key :: {non_neg_integer(), String.t()}
+  @typedoc "Admission of a turn with its reserved run and request IDs."
   @type admission_receipt :: %{run_id: String.t(), request_id: String.t(), status: :admitted}
 
   @doc """
-  Mint a key before sending a logical turn. The default retry window is one day.
+  Mint a key before sending a logical turn. The default retry window is 15 minutes.
   The TTL is in `1..4_294_967_295` milliseconds. A new receipt requires an expiry
   at most `4_381_367_295` milliseconds ahead of the admission clock (the Store
   clock for C7). A later expiry returns `{:error, :idempotency_expiry_out_of_range}`.
   """
   @spec new_admission_key(pos_integer()) :: admission_key()
-  def new_admission_key(ttl_ms \\ 86_400_000), do: Admission.new_key(ttl_ms)
+  def new_admission_key(ttl_ms \\ 900_000), do: Admission.new_key(ttl_ms)
 
   @doc """
   Read the admission intent within this conversation. A receipt confirms the run ID
@@ -312,25 +322,42 @@ defmodule ExAgent.Server do
   @doc """
   Submit a turn and acknowledge admission before waiting for completion.
 
-  Accepts the options of `chat/3` except `:timeout`. The reply contains the request
-  ID, or with `:idempotency_key`, the admission receipt with the reserved run and
-  request IDs. A continuation Server claims the keyed receipt in the scoped Store
-  before admission. With an infinite `:idle_timeout`, a paused, blocked or
-  reset-required continuation Server reads its fence before admitting a queued
-  turn. It stops and returns `{:error, :superseded}` if another writer advanced
-  the conversation.
+  Accepts the options of `chat/3` except `:timeout`, plus `:idempotency_key` and
+  `:queue` (default `true`). The receipt always includes the reserved run ID
+  and request ID. A continuation Server claims a keyed receipt in the scoped
+  Store before dispatch. A retry with the same key, admission mode and input
+  returns that receipt. With `queue: false`, a fresh submission follows the
+  idle-only admission rules of `chat/3`.
+
+  With an infinite `:idle_timeout`, a paused, blocked or reset-required
+  continuation Server reads its fence before admitting a queued turn.
+  It stops and returns `{:error, :superseded}` if another writer advanced it.
 
   A missing `:request_id` is generated before sending, so a call that
-  exits without a reply returns `{:error, {:delivery_unconfirmed, request_id}}`
-  and the caller can correlate the turn's events. `{:error, :unavailable}` means
+  exits without a reply returns `{:error, {:delivery_unconfirmed, request_id}}`.
+  An unconfirmed Store admission uses the same reply. Check `receipt/2` with
+  the original key or correlate events for that request. `{:error, :unavailable}` means
   the request was never read: no process had that pid or name, or the owner
   stopped before reading it. An invalid `:request_id` returns
   `{:error, :invalid_request_id}` without sending.
   """
-  def send_message(server, prompt, opts \\ []), do: submit(server, :send_message, prompt, opts)
+  @spec send_message(GenServer.server(), term(), keyword()) ::
+          {:ok, admission_receipt()} | {:error, term()}
+  def send_message(server, prompt, opts \\ []) do
+    opts = request_options!(opts, [:queue | @submit_options])
+    {queue?, opts} = Keyword.pop(opts, :queue, true)
+    Options.check!(is_boolean(queue?), "Server.send_message", :queue, "a boolean")
+    submit(server, if(queue?, do: :send_message, else: :send_if_idle), prompt, opts)
+  end
 
-  @doc "Submit a turn at the front of the queue, with the same admission reply as `send_message/3`."
-  def steer(server, prompt, opts \\ []), do: submit(server, :steer, prompt, opts)
+  @doc """
+  Submit a turn at the front of the queue. Accepts the same options as
+  `send_message/3` except `:queue` and returns the same admission receipt.
+  """
+  @spec steer(GenServer.server(), term(), keyword()) ::
+          {:ok, admission_receipt()} | {:error, term()}
+  def steer(server, prompt, opts \\ []),
+    do: submit(server, :steer, prompt, request_options!(opts, @submit_options))
 
   @doc """
   Correct the volatile root run identified by its `:run_started` event.
@@ -351,7 +378,6 @@ defmodule ExAgent.Server do
   def steer_run(_, _, _), do: {:error, :invalid_prompt}
 
   defp submit(server, kind, prompt, opts) do
-    opts = request_options!(opts, @submit_options)
     id = request_id(opts)
 
     if ExAgent.Continuation.Record.text?(id) do
@@ -471,9 +497,10 @@ defmodule ExAgent.Server do
 
   With `delivery: :demand`, the process receives
   `{:exagent_events_ready, server_pid, notice}` when there is activity to read.
-  The notice is a reference. Pass it as `ack:` to `events_since/3` after receiving
-  it. The Server waits for that acknowledgement before sending another notice to
-  the reader. Demand requires an enabled event buffer.
+  Pass the reference as `notice:` to `events_since/3` to read a bounded batch.
+  After applying the batch, call `ack_events/4` with the notice and applied
+  cursor. Only that acknowledgement rearms the reader. Demand requires an
+  enabled event buffer.
 
   Attach before reading the initial history page so later events can wake the
   reader. Repeated attachments are idempotent. Use `detach/2` to stop receiving
@@ -515,13 +542,12 @@ defmodule ExAgent.Server do
   the first event cannot fit, the read returns `{:error, {:event_too_large, bytes}}`
   with the minimum required size. Retry with a larger limit or rebuild from history.
 
-  For a demand attachment, use `ack: notice` after receiving the ready message.
-  The default batch then holds up to 64 events and 262144 bytes. The Server
-  sends another notice when the read leaves events behind or new events arrive.
-  A gap or size error consumes the notice and rearms future activity. Rebuild
-  immediately or poll again with revised limits until reaching the head.
-  Only the matching reader and outstanding notice rearm delivery, so retries
-  and ordinary polling cannot acknowledge a different notice.
+  For a demand attachment, use `notice: notice` after receiving the ready
+  message. The default batch then holds up to 64 events and 262144 bytes.
+  An obsolete notice or a notice for another reader returns
+  `{:error, :stale_notice}`. A read leaves the notice pending regardless of its
+  result. Retry from the last applied cursor after a timeout. When a batch
+  applies, use `ack_events/4` with its notice and cursor.
 
   A cursor of another emitter (the Server restarted), one ahead of the Server
   or one older than the buffer returns `{:error, {:cursor_expired, current}}`
@@ -533,11 +559,14 @@ defmodule ExAgent.Server do
   @spec events_since(GenServer.server(), Event.cursor() | nil, keyword()) ::
           {:ok, %{items: [Event.t()], cursor: Event.cursor()}}
           | {:error,
-             {:cursor_expired, Event.cursor()} | {:event_too_large, pos_integer()} | :unavailable}
+             {:cursor_expired, Event.cursor()}
+             | {:event_too_large, pos_integer()}
+             | :stale_notice
+             | :unavailable}
   def events_since(server, cursor, opts \\ []) do
     label = "Server.events_since"
-    opts = Options.validate!(opts, label, [:limit, :max_bytes, :ack, timeout: 5_000])
-    ack = opts[:ack]
+    opts = Options.validate!(opts, label, [:limit, :max_bytes, :notice, timeout: 5_000])
+    notice = opts[:notice]
 
     for {key, range} <- [limit: 1..65_536, max_bytes: 64..67_108_870],
         Keyword.has_key?(opts, key) do
@@ -545,21 +574,48 @@ defmodule ExAgent.Server do
       Options.check!(is_integer(value) and value in range, label, key, inspect(range))
     end
 
-    if Keyword.has_key?(opts, :ack),
-      do: Options.check!(is_reference(ack), label, :ack, "a notice reference")
+    if Keyword.has_key?(opts, :notice),
+      do: Options.check!(is_reference(notice), label, :notice, "a notice reference")
 
-    parsed =
-      case cursor do
-        nil -> nil
-        cursor -> Event.parse_cursor(cursor)
-      end
-
-    if parsed == :error, do: raise(ArgumentError, "invalid event cursor")
-
-    limit = opts[:limit] || if(ack, do: 64)
-    max_bytes = opts[:max_bytes] || if(ack, do: 262_144)
+    parsed = if is_nil(cursor), do: nil, else: parse_event_cursor!(cursor)
+    limit = opts[:limit] || if(notice, do: 64)
+    max_bytes = opts[:max_bytes] || if(notice, do: 262_144)
     timeout = ExAgent.CallTimeout.validate!(opts[:timeout])
-    ServerCall.read(server, {:events_since, parsed, limit, max_bytes, ack}, timeout)
+    ServerCall.read(server, {:events_since, parsed, limit, max_bytes, notice}, timeout)
+  end
+
+  @doc """
+  Acknowledge the calling reader's outstanding notice up to an applied cursor.
+
+  Use the cursor returned by an applied batch or a rebuilt history page.
+  The Server sends a fresh notice if events remain beyond that cursor.
+  If the acknowledgement reply is lost, retry the same notice and cursor
+  without applying the batch again. The reader's most recent acknowledgement
+  can be repeated without rearming delivery twice.
+
+  An obsolete or foreign notice returns `{:error, :stale_notice}`. A cursor
+  from another emitter, ahead of the head or behind the last acknowledged
+  cursor returns `{:error, {:cursor_expired, head}}`. The caller's wait is
+  bounded by `:timeout` (5000 ms by default).
+  """
+  @spec ack_events(GenServer.server(), reference(), Event.cursor(), keyword()) ::
+          :ok
+          | {:error,
+             {:cursor_expired, Event.cursor()}
+             | :stale_notice
+             | :unavailable
+             | :result_unconfirmed}
+  def ack_events(server, notice, cursor, opts \\ []) do
+    Options.check!(is_reference(notice), "Server.ack_events", :notice, "a notice reference")
+    request = {:ack_events, notice, parse_event_cursor!(cursor)}
+    ServerCall.call(server, request, control_timeout!(opts, 5_000), :result_unconfirmed)
+  end
+
+  defp parse_event_cursor!(cursor) do
+    case Event.parse_cursor(cursor) do
+      :error -> raise ArgumentError, "invalid event cursor"
+      parsed -> parsed
+    end
   end
 
   @doc """
@@ -669,7 +725,7 @@ defmodule ExAgent.Server do
     if Keyword.has_key?(opts, :idempotency_key),
       do: Admission.validate_key!(opts[:idempotency_key])
 
-    run = Keyword.drop(opts, [:timeout, :request_id, :idempotency_key])
+    run = Keyword.drop(opts, [:timeout, :request_id, :idempotency_key, :queue])
 
     if Keyword.get(run, :message_history, []) == nil,
       do: ExAgent.run_options!(Keyword.delete(run, :message_history)),
@@ -808,7 +864,8 @@ defmodule ExAgent.Server do
       metadata: metadata,
       snapshot_metadata: snapshot_metadata,
       max_pending: max_pending,
-      max_admission_receipts: Admission.limit!(Keyword.get(opts, :max_admission_receipts, 64)),
+      max_admission_receipts:
+        Admission.limit!(Keyword.get(opts, :max_admission_receipts, Admission.default_limit())),
       limits: limits,
       observability: observability,
       event_buffer: event_buffer,
@@ -1023,7 +1080,8 @@ defmodule ExAgent.Server do
 
   # Check for a retry before busy, checkpoint and queue gates. A positive
   # result never authorizes dispatch. Fresh claims below recheck atomically.
-  def handle_call({:keyed, kind, prompt, opts}, from, state) do
+  def handle_call({:keyed, kind, prompt, opts}, from, state)
+      when kind in [:send_message, :send_if_idle, :steer] do
     with :ok <- valid_request_id(opts[:request_id]),
          :ok <- size_limit({prompt, opts}, state.max_input_bytes, :input_too_large) do
       digest = Admission.fingerprint(kind, prompt, opts)
@@ -1042,6 +1100,9 @@ defmodule ExAgent.Server do
             |> Keyword.put(:admission_intent, {digest, generate_id("run_")})
 
           handle_call({kind, prompt, opts}, from, state)
+
+        {{:error, :unavailable}, state} ->
+          {:reply, {:error, {:delivery_unconfirmed, request_id(opts)}}, state}
 
         {error, state} ->
           {:reply, error, state}
@@ -1079,10 +1140,16 @@ defmodule ExAgent.Server do
       }}, state}
   end
 
-  def handle_call({:events_since, cursor, limit, max_bytes, ack}, {pid, _}, state) do
-    reply = Buffer.page(state, cursor, limit || state.event_count, max_bytes)
-    {:reply, reply, acknowledge_events(state, pid, ack, reply)}
+  def handle_call({:events_since, cursor, limit, max_bytes, notice}, {pid, _}, state) do
+    if is_nil(notice) or match?({^notice, _}, state.event_readers[pid]) do
+      {:reply, Buffer.page(state, cursor, limit || state.event_count, max_bytes), state}
+    else
+      {:reply, {:error, :stale_notice}, state}
+    end
   end
+
+  def handle_call({:ack_events, notice, cursor}, {pid, _}, state),
+    do: acknowledge_events(state, pid, notice, cursor)
 
   def handle_call(:checkpoint, _from, %{current: current} = state) when not is_nil(current),
     do: {:reply, {:error, :busy}, state}
@@ -1168,7 +1235,7 @@ defmodule ExAgent.Server do
 
       opts = Keyword.put(opts, :request_id, record["execution"]["request_id"])
 
-      {:noreply, start_run(state, nil, opts, {:call, from}, {ref, base})}
+      {:noreply, start_run(state, nil, opts, {:call, from}, {:resume, ref, base})}
     else
       {:ok, record, state} ->
         {:reply,
@@ -1323,11 +1390,12 @@ defmodule ExAgent.Server do
   def handle_call(_mutation, _from, %{checkpoint_error: error} = state) when not is_nil(error),
     do: {:reply, {:error, :checkpoint_pending}, state}
 
-  def handle_call({:chat, _, _}, _from, %{status: :running} = state),
-    do: {:reply, {:error, :busy}, state}
+  def handle_call({kind, _, _}, _from, %{status: :running} = state)
+      when kind in [:chat, :send_if_idle],
+      do: {:reply, {:error, :busy}, state}
 
-  def handle_call({:chat, _, _} = request, from, %{status: status} = state)
-      when status in [:paused, :blocked, :reset_required] do
+  def handle_call({kind, _, _} = request, from, %{status: status} = state)
+      when kind in [:chat, :send_if_idle] and status in [:paused, :blocked, :reset_required] do
     case fenced_record(state) do
       {:error, :superseded} -> stop_superseded(state)
       {:ok, _, %{status: status} = adopted} -> continuation_wait(request, from, status, adopted)
@@ -1345,13 +1413,7 @@ defmodule ExAgent.Server do
   def handle_call({:chat, prompt, opts}, from, state) do
     case request_admission(state, {prompt, opts}, opts[:request_id]) do
       :ok ->
-        reserve_turn(state, opts, fn state, receipt ->
-          if receipt do
-            {:reply, {:ok, receipt}, start_run(state, prompt, opts, :event)}
-          else
-            {:noreply, start_run(state, prompt, opts, {:call, from})}
-          end
-        end)
+        {:noreply, start_run(state, prompt, opts, {:call, from})}
 
       {:error, _} = error ->
         {:reply, error, state}
@@ -1359,12 +1421,12 @@ defmodule ExAgent.Server do
   end
 
   def handle_call({kind, prompt, opts}, _from, %{status: :idle} = state)
-      when kind in [:send_message, :steer] do
+      when kind in [:send_message, :send_if_idle, :steer] do
     case request_admission(state, {prompt, opts}, opts[:request_id]) do
       :ok ->
         reserve_turn(state, opts, fn state, receipt ->
-          state = start_run(state, prompt, opts, :event)
-          {:reply, {:ok, receipt || state.current.request_id}, state}
+          state = start_run(state, prompt, opts, :event, {:admitted, receipt.run_id})
+          {:reply, {:ok, receipt}, state}
         end)
 
       {:error, _} = error ->
@@ -1395,14 +1457,14 @@ defmodule ExAgent.Server do
               handle_call({kind, prompt, opts}, from, adopted)
 
             {:ok, _, adopted} ->
-              queue_request(adopted, kind, prompt, queued_opts, bytes, id)
+              queue_request(adopted, kind, prompt, queued_opts, bytes)
 
             _ ->
-              queue_request(state, kind, prompt, queued_opts, bytes, id)
+              queue_request(state, kind, prompt, queued_opts, bytes)
           end
 
         true ->
-          queue_request(state, kind, prompt, queued_opts, bytes, id)
+          queue_request(state, kind, prompt, queued_opts, bytes)
       end
     else
       {:error, _} = error -> {:reply, error, state}
@@ -1639,15 +1701,16 @@ defmodule ExAgent.Server do
 
   defp superseded?(state), do: state.status == :superseded or is_pid(state.superseded_by)
 
-  defp start_run(state, prompt, opts, reply_to, resume \\ nil) do
+  defp start_run(state, prompt, opts, reply_to, run \\ :new) do
     state = activity(state)
     prompt = detach_prompt(prompt)
     id = request_id(opts)
 
     {reference, run_id, base_usage} =
-      case resume do
-        nil -> {nil, reserved_run_id(opts) || generate_id("run_"), state.usage}
-        {reference, base_usage} -> {reference, reference.run_id, base_usage}
+      case run do
+        :new -> {nil, generate_id("run_"), state.usage}
+        {:admitted, run_id} -> {nil, run_id, state.usage}
+        {:resume, reference, base_usage} -> {reference, reference.run_id, base_usage}
       end
 
     parent = self()
@@ -1867,9 +1930,9 @@ defmodule ExAgent.Server do
   defp stop_superseded(state),
     do: {:stop, {:shutdown, :superseded}, {:error, :superseded}, cancel_superseded(state)}
 
-  defp queue_request(state, kind, prompt, queued_opts, bytes, id) do
+  defp queue_request(state, kind, prompt, queued_opts, bytes) do
     reserve_turn(state, queued_opts, fn state, receipt ->
-      enqueue(state, kind, prompt, queued_opts, bytes, id, receipt)
+      enqueue(state, kind, prompt, queued_opts, bytes, receipt)
     end)
   end
 
@@ -1881,29 +1944,21 @@ defmodule ExAgent.Server do
         {error, state} -> {:reply, error, state}
       end
     else
-      dispatch.(state, nil)
+      dispatch.(state, Admission.receipt(generate_id("run_"), request_id(opts)))
     end
   end
 
-  defp reserved_run_id(opts) do
-    case opts[:admission_intent] do
-      {_, run_id} -> run_id
-      nil -> nil
-    end
-  end
-
-  defp enqueue(state, kind, prompt, queued_opts, bytes, id, receipt) do
-    entry = {detach_prompt(prompt), queued_opts}
+  defp enqueue(state, kind, prompt, queued_opts, bytes, receipt) do
+    entry = {{detach_prompt(prompt), queued_opts}, bytes, receipt.run_id}
 
     {pending, position} =
       if kind == :steer,
-        do: {:queue.in_r({entry, bytes}, state.pending), :front},
-        else: {:queue.in({entry, bytes}, state.pending), :back}
+        do: {:queue.in_r(entry, state.pending), :front},
+        else: {:queue.in(entry, state.pending), :back}
 
     state = activity(%{state | pending: pending, pending_bytes: state.pending_bytes + bytes})
-    request = %{run_id: reserved_run_id(queued_opts), request_id: id}
-    state = broadcast(state, :server_request_queued, request, %{position: position})
-    {:reply, {:ok, receipt || id}, state}
+    state = broadcast(state, :server_request_queued, receipt, %{position: position})
+    {:reply, {:ok, receipt}, state}
   end
 
   defp continuation_wait(request, from, status, state)
@@ -1926,8 +1981,8 @@ defmodule ExAgent.Server do
       :queue.to_list(state.pending),
       %{state | pending: :queue.new(), pending_bytes: 0},
       fn
-        {{_, opts}, _}, acc ->
-          request = %{run_id: reserved_run_id(opts), request_id: opts[:request_id]}
+        {{_, opts}, _, run_id}, acc ->
+          request = %{run_id: run_id, request_id: opts[:request_id]}
           broadcast(acc, :server_request_cancelled, request, payload)
       end
     )
@@ -2143,12 +2198,13 @@ defmodule ExAgent.Server do
       {:empty, _} ->
         %{state | status: :idle}
 
-      {{:value, {{prompt, opts}, bytes}}, rest} ->
+      {{:value, {{prompt, opts}, bytes, run_id}}, rest} ->
         start_run(
           %{state | pending: rest, pending_bytes: state.pending_bytes - bytes},
           prompt,
           opts,
-          :event
+          :event,
+          {:admitted, run_id}
         )
     end
   end
@@ -2641,9 +2697,12 @@ defmodule ExAgent.Server do
   defp remember_draft(state, _event), do: state
 
   defp attach_reader(state, pid, :demand) do
-    if MapSet.member?(state.event_waiters, pid) or Map.has_key?(state.event_notices, pid),
-      do: state,
-      else: arm_reader(state, pid, state.seq > 0)
+    if Map.has_key?(state.event_readers, pid) do
+      state
+    else
+      state = %{state | event_readers: Map.put(state.event_readers, pid, {nil, nil})}
+      arm_reader(state, pid, state.seq > 0)
+    end
   end
 
   defp attach_reader(state, _pid, :none), do: state
@@ -2653,41 +2712,46 @@ defmodule ExAgent.Server do
       state
       | attachments: attachments,
         event_waiters: MapSet.delete(state.event_waiters, pid),
-        event_notices: Map.delete(state.event_notices, pid)
+        event_readers: Map.delete(state.event_readers, pid)
     })
   end
 
-  defp acknowledge_events(%{event_notices: notices} = state, pid, ack, reply) do
-    case notices do
-      %{^pid => ^ack} ->
-        more? =
-          case reply do
-            {:ok, %{cursor: cursor}} -> cursor != Buffer.head(state)
-            _ -> false
-          end
+  # Track one outstanding notice and the last accepted {notice, seq} per
+  # demand reader. No event pages are retained for acknowledgement.
+  defp acknowledge_events(state, pid, notice, {:ok, emitter, seq}) do
+    case state.event_readers[pid] do
+      {_, {^notice, ^seq}} when emitter == state.emitter_id ->
+        {:reply, :ok, state}
 
-        arm_reader(%{state | event_notices: Map.delete(notices, pid)}, pid, more?)
+      {^notice, previous}
+      when emitter == state.emitter_id and seq <= state.seq and
+             (is_nil(previous) or seq >= elem(previous, 1)) ->
+        readers = Map.put(state.event_readers, pid, {nil, {notice, seq}})
+        {:reply, :ok, arm_reader(%{state | event_readers: readers}, pid, seq < state.seq)}
+
+      {^notice, _} ->
+        {:reply, {:error, {:cursor_expired, Buffer.head(state)}}, state}
 
       _ ->
-        state
+        {:reply, {:error, :stale_notice}, state}
     end
   end
 
   defp arm_reader(state, pid, true),
-    do: %{state | event_notices: notify_reader(pid, state.event_notices)}
+    do: %{state | event_readers: notify_reader(pid, state.event_readers)}
 
   defp arm_reader(state, pid, false),
     do: %{state | event_waiters: MapSet.put(state.event_waiters, pid)}
 
   defp notify_readers(state) do
-    notices = Enum.reduce(state.event_waiters, state.event_notices, &notify_reader/2)
-    %{state | event_waiters: MapSet.new(), event_notices: notices}
+    readers = Enum.reduce(state.event_waiters, state.event_readers, &notify_reader/2)
+    %{state | event_waiters: MapSet.new(), event_readers: readers}
   end
 
-  defp notify_reader(pid, notices) do
+  defp notify_reader(pid, readers) do
     ref = make_ref()
     send(pid, {:exagent_events_ready, self(), ref})
-    Map.put(notices, pid, ref)
+    Map.update!(readers, pid, fn {nil, previous} -> {ref, previous} end)
   end
 
   @impl true

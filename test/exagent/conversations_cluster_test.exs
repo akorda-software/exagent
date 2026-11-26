@@ -96,7 +96,7 @@ defmodule ExAgent.ConversationsClusterTest do
       :ok = Cluster.close_gate()
       :ok = Cluster.async_chat(@name, @key, "one")
       await(fn -> read_ok!(Server.health(owner)).status == :running end)
-      assert {:ok, "q1"} = Server.send_message(owner, "queued", request_id: "q1")
+      assert {:ok, %{request_id: "q1"}} = Server.send_message(owner, "queued", request_id: "q1")
 
       send(owner, {:exagent_conversation_superseded, self()})
       Process.sleep(50)
@@ -210,7 +210,9 @@ defmodule ExAgent.ConversationsClusterTest do
     await(fn -> running(b) != nil end)
     owner_b = running(b)
     :ok = call(b, Cluster, :watch, [owner_b])
-    assert {:ok, "q1"} = call(b, Server, :send_message, [owner_b, "queued", [request_id: "q1"]])
+
+    assert {:ok, %{request_id: "q1", run_id: queued_run}} =
+             call(b, Server, :send_message, [owner_b, "queued", [request_id: "q1"]])
 
     # Heal: :global keeps A's owner (its node sorts first) and tells B's.
     connect(a, b, b_node)
@@ -226,7 +228,11 @@ defmodule ExAgent.ConversationsClusterTest do
     events = call(b, Cluster, :events, [])
 
     assert [%Event{payload: %{reason: "superseded"}}] =
-             for(%Event{type: :server_request_cancelled, request_id: "q1"} = e <- events, do: e)
+             for(
+               %Event{type: :server_request_cancelled, request_id: "q1", run_id: ^queued_run} =
+                 event <- events,
+               do: event
+             )
 
     assert counts(b) == {2, 1}
 

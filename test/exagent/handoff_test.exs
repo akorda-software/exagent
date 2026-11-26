@@ -424,7 +424,11 @@ defmodule ExAgent.HandoffTest do
              Server.chat(server, "Original prompt", stream_text: true)
 
     assert_receive {:exagent_events_ready, ^server, notice}
-    assert {:ok, %{items: events}} = Server.events_since(server, cursor, ack: notice)
+
+    assert {:ok, %{items: events, cursor: head}} =
+             Server.events_since(server, cursor, notice: notice)
+
+    assert :ok = Server.ack_events(server, notice, head)
 
     assert [%Event{run_id: ^id, root_run_id: ^id, payload: payload} = event] =
              Enum.filter(events, &(&1.type == :run_handoff))

@@ -590,7 +590,7 @@ defmodule ExAgent.ReqLLMTextRuntimeTest do
     server = start_supervised!({Server, agent: agent, agent_id: aid, pubsub: :local})
     :ok = ExAgent.PubSub.subscribe({ExAgent.PubSub.Local, []}, ExAgent.Event.agent_topic(aid))
 
-    assert {:ok, request_id} =
+    assert {:ok, %{request_id: request_id}} =
              Server.send_message(server, "restricted-parent",
                stream_text: true,
                permissions:

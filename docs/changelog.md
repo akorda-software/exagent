@@ -563,15 +563,20 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   diagnostics. Treat unrecognized HTTP 5xx responses and a forwarded direct
   `{:error, {:jsonrpc_error, -32004}}` as unconfirmed effects to reconcile.
 
-- Opt into a turn admission receipt with `idempotency_key:` on Server chat,
-  send and steer. A keyed chat returns the reserved run ID before completion.
-  Preserve the key and input across retries or query `Server.receipt/2`.
-  Finished Jobs notifications reuse their key. C7 Servers persist the scoped
-  intent in the existing Store before dispatch. [Migration](guides/migration.md#recover-a-turn-admission)
+- `Server.chat/3` waits for the run outcome. `send_message/3` and `steer/3`
+  always return the same receipt shape with the reserved run and request IDs.
+  Replace keyed chats from earlier candidates with `send_message/3` and
+  `queue: false` to preserve idle-only admission and the stored fingerprint.
+  Keep the original key and input for retries or `Server.receipt/2`.
+  Process and Store admission uncertainty return
+  `{:delivery_unconfirmed, request_id}`. The default conversation window
+  holds 256 live chat and Jobs keys. New chat keys default to 15 minutes.
+  Stored key expiries and Jobs notice keys are preserved.
+  [Migration](guides/migration.md#recover-a-turn-admission)
 
 - New receipts require an expiry at most 4,381,367,295 ms ahead of the admission
   clock. Handle `:idempotency_expiry_out_of_range` for hand-built keys. Expiry
-  responses commit the clock watermark and prune expired entries. Keyed queue
+  responses commit the clock watermark and prune expired entries. Queue
   and cancellation events carry the reserved run ID. A supervised ETS table
   identifier supports keyed C7 admission, and generated chats validate the key's
   timestamp when restoring it from the URL. [Migration](guides/migration.md#recover-a-turn-admission)
@@ -890,7 +895,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   LogRecord identify projection version 1 independently of evaluator
   version. A durable export keeps its reservation.
   [Migration](guides/migration.md#durable-evaluation-exports)
-- A chat cursor gap recovers the transcript and current owner state.
+- A demand reader passes `notice:` to `Server.events_since/3` and calls
+  `Server.ack_events/4` after applying the batch or recovery page. Reads
+  leave the notice pending and the most recent ACK is idempotent. The
+  generated chat retries timed-out reads and ACKs without waiting for new
+  events. A chat cursor gap recovers the transcript and current owner state.
   A host can record observed root terminals by request ID for later lookup.
   [Demand reads](guides/runtime-and-events.md#read-conversation-events-on-demand)
 

@@ -38,8 +38,10 @@ cover chats persisted in snapshot mode.
 activating the conversation. On connected mount it attaches to the Server,
 using `delivery: :demand`, and loads the newest 40 positions with a 64 KiB
 items budget. An attached reader gets one pending `:exagent_events_ready`
-notice and acknowledges it with a bounded `Server.events_since/3` read. The
-page carries an event cursor and history revision from the same owner. On a
+notice. The view reads a bounded batch with `Server.events_since/3` and then
+acknowledges the applied cursor with `Server.ack_events/4`. It retries a
+timed-out read or acknowledgement without waiting for new activity. The page
+carries an event cursor and history revision from the same owner. On a
 root terminal, including `:server_request_cancelled`, the view refreshes from
 history and shows the current draft and progress. The **Load earlier
 messages** button prepends older rows. A replacement reloads the latest window
@@ -67,7 +69,7 @@ configure a live Server with `continuation: nil` in the host's bindings.
 The LiveView reads only from the PID of the authorized conversation.
 If admission returns `{:error, {:delivery_unconfirmed, id}}`, it displays
 the ID, disables Send and guards the submit handler. The URL carries the nonce
-and expiry. The view checks its receipt on a matching event, on remount and
+and expiry minted at submission. The view checks its receipt on a matching event, on remount and
 when recovering an expired event cursor. A missing acknowledgement is
 insufficient evidence to resend.
 On completion, a replay gap or remount, read `Server.history_page/2` with

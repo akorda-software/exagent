@@ -9,6 +9,7 @@ defmodule ExAgent.Server.Admission do
   @max_horizon @max_key_ttl + @day
   @max_entries 256
   def blank, do: %{"version" => 1, "floor" => 0, "entries" => %{}}
+  def default_limit, do: @max_entries
 
   def new_key(ttl) do
     Options.check!(
@@ -61,6 +62,10 @@ defmodule ExAgent.Server.Admission do
         "an {expiry_in_utc_milliseconds, client_id} pair"
       )
 
+  # Idle-only submission replaces keyed chat. Keep its stored fingerprint
+  # distinct from that of submissions that can queue.
+  def fingerprint(:send_if_idle, prompt, opts), do: fingerprint(:chat, prompt, opts)
+
   def fingerprint(kind, prompt, opts) do
     input =
       opts
@@ -89,7 +94,10 @@ defmodule ExAgent.Server.Admission do
     access(state, opts[:idempotency_key], {:claim, row, state.max_admission_receipts})
   end
 
-  def receipt(row), do: %{run_id: row["run_id"], request_id: row["request_id"], status: :admitted}
+  def receipt(row), do: receipt(row["run_id"], row["request_id"])
+
+  def receipt(run_id, request_id),
+    do: %{run_id: run_id, request_id: request_id, status: :admitted}
 
   defp access(%{continuation_config: nil} = state, {expires, _} = key, action) do
     {reply, journal} =
@@ -143,7 +151,9 @@ defmodule ExAgent.Server.Admission do
 
   defp store_reply(_, action, _), do: unknown(action)
   defp unknown(:lookup), do: {:error, :unavailable}
-  defp unknown(_), do: {:error, :result_unconfirmed}
+
+  defp unknown({:claim, %{"request_id" => id}, _}),
+    do: {:error, {:delivery_unconfirmed, id}}
 
   defp valid_reply?(:existing, row, :lookup, expires),
     do: valid_row?(row) and row["expires"] == expires

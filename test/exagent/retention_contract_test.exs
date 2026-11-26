@@ -848,7 +848,7 @@ defmodule ExAgent.RetentionContractTest do
     ]
 
     {:ok, server} = Server.start_link(opts)
-    assert {:ok, id} = Server.send_message(server, "go", stream_text: true)
+    assert {:ok, %{request_id: id}} = Server.send_message(server, "go", stream_text: true)
 
     assert_receive {:retention_event,
                     %ExAgent.Event{type: :run_failed, request_id: ^id, payload: payload}},

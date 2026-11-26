@@ -250,12 +250,17 @@ defmodule ExAgent.PostgresLoadProbe do
             Conversations.call(@conversations, {namespace, id}, fn server ->
               prompt = "#{id}/#{wave}/#{body}"
               key = Server.new_admission_key(600_000)
-              opts = [idempotency_key: key, permissions: Permissions.new!(default: :ask)]
+
+              opts = [
+                idempotency_key: key,
+                queue: false,
+                permissions: Permissions.new!(default: :ask)
+              ]
 
               {:ok, %{status: :admitted, run_id: run_id}} =
-                receipt = Server.chat(server, prompt, opts)
+                receipt = Server.send_message(server, prompt, opts)
 
-              ^receipt = Server.chat(server, prompt, opts)
+              ^receipt = Server.send_message(server, prompt, opts)
               ^receipt = Server.receipt(server, key)
 
               wait_for_pause(run_id)

@@ -583,11 +583,11 @@ defmodule ExAgent.Jobs do
   with `ExAgent.Server.receipt/2` after a lost acknowledgement.
 
   Admission errors such as `{:error, :queue_full}` are returned directly, as
-  are the replies of `ExAgent.Server.send_message/3` without an admission:
+  are the replies of `ExAgent.Server.send_message/3` without a confirmed receipt:
   `{:error, :unavailable}` when no Server process exists, and
-  `{:error, {:delivery_unconfirmed, job.id}}` when the call exits after
-  sending. The Server may then still process the message. Check conversation
-  history or observed events before resending it. The finished job remains
+  `{:error, {:delivery_unconfirmed, job.id}}` when admission cannot be
+  confirmed. The Server may then still process the message. Check the receipt,
+  conversation history or observed events before retrying. The finished job remains
   available under its retention policy.
 
   A durable snapshot returns `{:error, {:unsupported, :durable_notification}}`.
@@ -620,7 +620,7 @@ defmodule ExAgent.Jobs do
         else: [request_id: notice.job_id]
 
     case ExAgent.Server.send_message(server, notice, opts) do
-      {:ok, _id} -> :ok
+      {:ok, _receipt} -> :ok
       {:error, _} = error -> error
     end
   end

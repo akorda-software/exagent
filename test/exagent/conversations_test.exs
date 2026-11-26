@@ -240,7 +240,7 @@ defmodule ExAgent.ConversationsTest do
     sender = Task.async(fn -> Conversations.call(@name, key, send) end)
     :ok = await_mailbox(pid, 2)
     :ok = :sys.resume(pid)
-    assert {:ok, "kept"} = Task.await(sender)
+    assert {:ok, %{request_id: "kept"}} = Task.await(sender)
 
     assert_receive {:exagent_event,
                     %Event{type: :run_finished, request_id: "kept", emitter_id: ^emitter}}
@@ -368,7 +368,7 @@ defmodule ExAgent.ConversationsTest do
       Task.async(fn -> GenServer.call(pid, {:chat, "first", [request_id: "a"]}, :infinity) end)
 
     assert_receive {:model, _}
-    assert {:ok, "b"} = Server.send_message(pid, "second", request_id: "b")
+    assert {:ok, %{request_id: "b"}} = Server.send_message(pid, "second", request_id: "b")
     :ok = :sys.suspend(pid)
     reader = Task.async(fn -> Conversations.call(@name, key, &Server.history/1) end)
     send = &Server.send_message(&1, "third", request_id: "c")
@@ -390,7 +390,7 @@ defmodule ExAgent.ConversationsTest do
     assert_receive {:exagent_event, %Event{type: :server_stopped, payload: %{reason: :stopped}}}
     assert {:ok, history} = Task.await(reader)
     assert is_list(history)
-    assert {:ok, "c"} = Task.await(sender)
+    assert {:ok, %{request_id: "c"}} = Task.await(sender)
     assert_receive {:model, worker}
     assert Conversations.whereis(@name, key) not in [nil, pid]
     send(worker, :release)

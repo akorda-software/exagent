@@ -245,7 +245,8 @@ defmodule ExAgent.ContinuationServerTest do
           for request <- ["one", "two"],
               do:
                 assert(
-                  {:ok, ^request} = Server.send_message(other, "queued", request_id: request)
+                  {:ok, %{request_id: ^request}} =
+                    Server.send_message(other, "queued", request_id: request)
                 )
 
           {task, writer}
@@ -384,7 +385,8 @@ defmodule ExAgent.ContinuationServerTest do
         assert {:error, :superseded} = Server.send_message(server, "late", request_id: "late")
       else
         # Admission stays Store-free; the idle recheck runs despite the attachment.
-        assert {:ok, "late"} = Server.send_message(server, "late", request_id: "late")
+        assert {:ok, %{request_id: "late"}} =
+                 Server.send_message(server, "late", request_id: "late")
 
         assert_receive {:exagent_event,
                         %Event{
@@ -1739,7 +1741,9 @@ defmodule ExAgent.ContinuationServerTest do
       )
 
     opts = [permissions: Permissions.new!(default: :ask)]
-    assert {:ok, request_id} = Server.send_message(server, "go", [stream_text: true] ++ opts)
+
+    assert {:ok, %{request_id: request_id}} =
+             Server.send_message(server, "go", [stream_text: true] ++ opts)
 
     assert_receive {:exagent_event,
                     %Event{type: :run_paused, request_id: ^request_id, run_id: run_id}},

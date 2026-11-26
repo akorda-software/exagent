@@ -52,7 +52,7 @@ defmodule ExAgent.Scenarios.ServerConcurrencyTest do
         )
 
       :ok = PubSub.subscribe({PubSub.Local, []}, Event.agent_topic(id))
-      assert {:ok, request_a} = Server.send_message(server, "a")
+      assert {:ok, %{request_id: request_a}} = Server.send_message(server, "a")
       assert_receive {:run_waiting, "a", worker_a}, 1000
       old = :sys.get_state(server).current
       send(worker_a, :release)
@@ -65,7 +65,7 @@ defmodule ExAgent.Scenarios.ServerConcurrencyTest do
       assert observed_state(server) == baseline
       refute_received {:exagent_event, _}
 
-      assert {:ok, request_b} = Server.send_message(server, "b")
+      assert {:ok, %{request_id: request_b}} = Server.send_message(server, "b")
       assert_receive {:run_waiting, "b", worker_b}, 1000
       current = :sys.get_state(server).current
       refute current.run_id == old.run_id
