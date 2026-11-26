@@ -1006,12 +1006,20 @@ factoría `:server` en el llamante mediante `ArgumentError`.
 Conversations busca primero un dueño inicializado. Cada gestor del nodo
 comparte una activación en frío por clave. `:max_activations` limita las
 claves activándose a la vez (16 por defecto, en `1..1024`). Una clave
-nueva al llegar al cupo recibe `:unavailable`. `:max_activation_waiters`
+nueva al llegar al cupo recibe `{:error, {:start_failed, :activation_capacity}}`.
+Un gestor ausente devuelve `{:error, :unavailable}`. `:max_activation_waiters`
 limita los llamantes retenidos por clave contando el primero (128 por
 defecto, en `1..1024`). El exceso recibe
 `{:error, {:start_failed, :activation_queue_full}}`. El vencimiento o la
 muerte del llamante libera su monitor. Tras un miss de restauración, solo
 los llamantes vigentes con `create: true` pasan a crear con las mismas opciones.
+
+`ensure/3` fija un plazo monotónico antes de consultar el dueño. Los
+registros propios con plazo finito se consultan en un worker cancelable.
+La comprobación de un dueño remoto y la espera de activación reciben el
+tiempo restante. `call/4` usa el mismo plazo al esperar a un dueño
+superado y al buscar o activar su reemplazo. El callback se ejecuta en
+el llamante con el plazo de su operación Server.
 
 `:factory_timeout` (5.000 ms por defecto, en `1..4294967295`) acota la
 preparación de las opciones del Server. Al vencer termina el worker y
@@ -2572,6 +2580,26 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-26 — Plazo y saturación de activación (ola 22, auditoría 6)
+
+- **Problema.** Un registro de 100 ms agotaba un plazo de 10 ms antes de
+  que `ensure/3` o `call/4` devolvieran el control. El reintento podía
+  iniciar otro plazo. El cupo de claves devolvía el recibo de gestor ausente.
+- **Decisión.** Compartir un solo plazo para consulta, activación y
+  reintento. Comunicar el cupo de claves con `:activation_capacity`
+  dentro de `:start_failed`.
+- **Alternativas.** Un plazo por fase acumula esperas en el llamante.
+  Resolver consultas de host de forma cancelable conserva el contrato
+  de los adaptadores. Un motivo de saturación permite aplicar backoff
+  cuando el gestor sigue disponible.
+- **Impacto y migración.** Ajustar los patrones que trataban
+  `:unavailable` como saturación. El cambio afecta a los acuses y
+  plazos del gestor en memoria.
+  [Migración](../guides/migration.md#handle-conversation-activation-limits-and-deadlines)
+- **Evidencia.** Una consulta bloqueada verifica la caducidad y limpieza.
+  Una restauración detenida permite comprobar el plazo del reintento.
+  Las pruebas de cupos distinguen la saturación y el gestor ausente.
 
 ### 2026-11-26 — Cancelación recuperable de un turno en cola (ola 21)
 

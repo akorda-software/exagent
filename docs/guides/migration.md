@@ -714,7 +714,7 @@ Replace exit handlers for `Server.attach/2`, `Server.detach/2`, `MCP.Client.tool
 `:client_not_running` from `call_tool/3` and `:not_found` from
 `Conversations.stop/3`. A dispatched command without a reply returns
 `{:error, :result_unconfirmed}`. An activation timeout from `ensure/3` also
-returns this receipt because startup may finish later. `Conversations.call/4`
+returns this receipt. A start already requested may finish later. `Conversations.call/4`
 returns `:unavailable` if activation never reached its callback. Retry a
 dispatched command only on an explicit unread receipt or a pre-execution
 writer fence. An exit reason cannot establish non-delivery.
@@ -1727,14 +1727,24 @@ When `Server.supply_result/4` settles a cancelled turn, a second event with
 `reset/2` calls after cancelling a paused or resumed turn to preserve earlier
 history. The C7 continuation record keeps its existing schema.
 
+### Handle conversation activation limits and deadlines
+
 `Conversations` defaults to 16 distinct cold keys per manager and node
 (`max_activations:`) and 128 waiting callers per key
-(`max_activation_waiters:`, including the first). Treat `:unavailable` for
-a new key and `{:start_failed, :activation_queue_full}` for a full key as
-pre-callback backpressure. The `factory_timeout:` supervisor child option
+(`max_activation_waiters:`, including the first). Match
+`{:error, {:start_failed, :activation_capacity}}` for a new key at capacity
+and `{:error, {:start_failed, :activation_queue_full}}` for a full key.
+Both receipts report backpressure before a callback runs. An absent manager
+still reports `{:error, :unavailable}`. The `factory_timeout:` supervisor child option
 defaults to 5,000 ms for option preparation. A caller still waiting then
 receives `{:start_failed, :factory_timeout}`. Tune each limit in the manager's
 child options. Use `Conversations.whereis/2` to check an unconfirmed startup.
+
+Choose `timeout:` for the full lookup and activation wait. A retry in
+`Conversations.call/4` spends the time left on that deadline. Set a separate
+timeout on the Server operation inside the callback. With a finite
+activation timeout, a host registry adapter's `whereis/2` may run in a
+separate process.
 [Runtime guide](runtime-and-events.md#start-a-conversation)
 
 ### Conversation lifecycle

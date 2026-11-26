@@ -700,6 +700,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   the registered owner. Activation metrics tag only a fixed status.
   [Migration](guides/migration.md#cancel-turns-by-receipt-and-bound-cold-activation)
 
+- `Conversations.ensure/3` and `call/4` share one caller deadline across
+  owner lookup and activation. `call/4` uses the remainder when it waits
+  for a superseded owner or retries on a replacement. A new key at
+  `max_activations:` returns `{:error, {:start_failed, :activation_capacity}}`.
+  A missing manager returns `{:error, :unavailable}`.
+  [Migration](guides/migration.md#handle-conversation-activation-limits-and-deadlines)
+
 - A durable Flow branch can certify a pure validator's veto of a confirmed
   output-tool response. The branch closes after its subtree drains.
   `:collect` retains the failure for merge and `:fail_fast` stops admitting

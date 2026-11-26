@@ -19,4 +19,10 @@ defmodule ExAgent.CallTimeout do
     raise ArgumentError,
           "call timeout must be :infinity or an integer in 0..4294967295 milliseconds"
   end
+
+  def deadline(:infinity), do: :infinity
+  def deadline(timeout), do: System.monotonic_time(:millisecond) + timeout
+
+  def remaining(:infinity), do: :infinity
+  def remaining(deadline), do: max(0, deadline - System.monotonic_time(:millisecond))
 end

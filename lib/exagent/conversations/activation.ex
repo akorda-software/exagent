@@ -1,10 +1,11 @@
 defmodule ExAgent.Conversations.Activation do
   @moduledoc false
   use GenServer
-  alias ExAgent.RuntimeTask
+  alias ExAgent.{CallTimeout, RuntimeTask}
 
   @unconfirmed {:error, :result_unconfirmed}
   @factory_timeout {:error, {:start_failed, :factory_timeout}}
+  @capacity {:error, {:start_failed, :activation_capacity}}
   @queue_full {:error, {:start_failed, :activation_queue_full}}
 
   @pending 0
@@ -17,9 +18,12 @@ defmodule ExAgent.Conversations.Activation do
   end
 
   def await(name, key, create, deadline) do
-    case Process.whereis(name) do
+    with pid when is_pid(pid) <- Process.whereis(name),
+         timeout when timeout != 0 <- CallTimeout.remaining(deadline) do
+      GenServer.call(pid, {:activate, key, create, deadline}, timeout)
+    else
       nil -> {:error, :unavailable}
-      pid -> GenServer.call(pid, {:activate, key, create, deadline}, remaining(deadline))
+      0 -> @unconfirmed
     end
   catch
     :exit, _ -> @unconfirmed
@@ -54,14 +58,14 @@ defmodule ExAgent.Conversations.Activation do
         {:noreply, add_waiter(state, key, create, deadline, from)}
 
       map_size(state.flights) >= state.max_activations ->
-        reject(:capacity, {:error, :unavailable}, state)
+        reject(:capacity, @capacity, state)
 
       true ->
         prepare = state.prepare
 
         state =
           start_task(state, key, %{}, {:prepare, create}, fn -> prepare.(key) end, %{
-            deadline: now() + state.factory_timeout
+            deadline: CallTimeout.deadline(state.factory_timeout)
           })
 
         {:noreply, add_waiter(state, key, create, deadline, from)}
@@ -333,8 +337,5 @@ defmodule ExAgent.Conversations.Activation do
   defp timer(_, :infinity), do: nil
   defp timer(message, deadline), do: Process.send_after(self(), message, deadline, abs: true)
 
-  defp expired?(deadline), do: remaining(deadline) == 0
-  defp remaining(:infinity), do: :infinity
-  defp remaining(deadline), do: max(0, deadline - now())
-  defp now, do: System.monotonic_time(:millisecond)
+  defp expired?(deadline), do: CallTimeout.remaining(deadline) == 0
 end

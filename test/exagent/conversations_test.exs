@@ -142,6 +142,53 @@ defmodule ExAgent.ConversationsTest do
     assert_receive {:DOWN, ^monitor, :process, ^owner, ^reason}
   end
 
+  for {operation, timeout_reason} <- [ensure: :result_unconfirmed, call: :unavailable] do
+    test "#{operation} bounds a blocked registry lookup and cleans up the lookup process",
+         context do
+      parent = self()
+
+      key =
+        manager(context, %Test{},
+          registry: {SlowLookup, []},
+          server: fn key ->
+            send(parent, :factory_invoked)
+            options(key, %Test{})
+          end
+        )
+
+      :ok = Registry.put_meta(Conversations.registry_name(@name), :stop_lookup, {parent, nil})
+
+      caller =
+        Task.async(fn ->
+          case unquote(operation) do
+            :ensure ->
+              Conversations.ensure(@name, key, timeout: 100)
+
+            :call ->
+              Conversations.call(@name, key, fn _ -> flunk("callback was dispatched") end,
+                timeout: 100
+              )
+          end
+        end)
+
+      assert_receive {:lookup_started, lookup}, 1_000
+      monitor = Process.monitor(lookup)
+      assert {:ok, {:error, unquote(timeout_reason)}} = Task.yield(caller, 1_000)
+      assert_receive {:DOWN, ^monitor, :process, ^lookup, _}
+      refute_received :factory_invoked
+    end
+  end
+
+  test "a zero timeout can use a ready local owner", context do
+    key = manager(context, %Test{})
+
+    assert {:error, :result_unconfirmed} = Conversations.ensure(@name, key, timeout: 0)
+    assert Conversations.whereis(@name, key) == nil
+    assert {:ok, owner} = Conversations.ensure(@name, key)
+    assert {:ok, ^owner} = Conversations.ensure(@name, key, timeout: 0)
+    assert ^owner = Conversations.call(@name, key, &Function.identity/1, timeout: 0)
+  end
+
   test "attachment receipts distinguish an absent owner from a lost reply" do
     for command <- [&Server.attach/2, &Server.detach/2] do
       viewer = self()
@@ -340,7 +387,16 @@ defmodule ExAgent.ConversationsTest do
     assert {:error, :result_unconfirmed} = Conversations.ensure(@name, blocked, timeout: 100)
     assert_receive {:factory, ^blocked, factory}, 2_000
     assert {:ok, ^warm_owner} = Conversations.ensure(@name, warm)
-    assert {:error, :unavailable} = Conversations.ensure(@name, other)
+    assert {:error, {:start_failed, :activation_capacity}} = Conversations.ensure(@name, other)
+
+    assert {:error, {:start_failed, :activation_capacity}} =
+             Conversations.call(@name, other, fn _ -> flunk("callback was dispatched") end)
+
+    assert {:error, :unavailable} =
+             Conversations.call(__MODULE__.Missing, other, fn _ ->
+               flunk("callback was dispatched")
+             end)
+
     refute_received {:factory, ^other, _}
 
     send(factory, :release)
@@ -501,7 +557,10 @@ defmodule ExAgent.ConversationsTest do
 
     assert Task.await(first) == {:error, :result_unconfirmed}
     assert {:error, :result_unconfirmed} = Conversations.ensure(@name, key)
-    assert {:error, :unavailable} = Conversations.ensure(@name, {"lifecycle", "next"})
+
+    assert {:error, {:start_failed, :activation_capacity}} =
+             Conversations.ensure(@name, {"lifecycle", "next"})
+
     refute_received {:factory, ^key}
     refute_received {:restoring, _}
 
@@ -530,6 +589,8 @@ defmodule ExAgent.ConversationsTest do
                       ^partition},
                      2_000
 
+      # The send trace can arrive before the request reaches the partition.
+      :ok = await_mailbox(partition, 1)
       assert {:messages, messages} = Process.info(partition, :messages)
       assert request in messages
       Process.exit(launcher, :kill)
@@ -680,6 +741,88 @@ defmodule ExAgent.ConversationsTest do
 
     assert_receive :model_call
     refute_receive :model_call, 200
+  end
+
+  test "call gives a replacement owner the remainder of the original deadline", context do
+    parent = self()
+
+    key =
+      manager(context, %Test{},
+        registry: {SlowLookup, []},
+        server: fn _key -> [agent: ExAgent.new(model: %Test{}), store: {SlowStore, parent}] end
+      )
+
+    initial = Task.async(fn -> Conversations.ensure(@name, key) end)
+    assert_receive {:restoring, first}, 1_000
+    send(first, :missing)
+    assert {:ok, ^first} = Task.await(initial)
+    registry = Conversations.registry_name(@name)
+    :ok = Registry.put_meta(registry, :stop_lookup, {parent, first})
+    gate = observe_activation()
+    timeout = 1_000
+
+    caller =
+      Task.async(fn ->
+        send(parent, {:call_started, System.monotonic_time(:millisecond)})
+
+        Conversations.call(
+          @name,
+          key,
+          fn
+            ^first ->
+              # This fence proves that the operation can be retried.
+              :ok = GenServer.stop(first, {:shutdown, :superseded})
+              {:error, :superseded}
+
+            pid ->
+              {:ok, pid}
+          end,
+          timeout: timeout
+        )
+      end)
+
+    assert_receive {:call_started, started_at}
+    assert_receive {:lookup_started, lookup}, 1_000
+    refute_receive {:activation, _, %{status: :waiting}}, 250
+    :ok = Registry.delete_meta(registry, :stop_lookup)
+    send(lookup, :resolve)
+
+    assert_receive {:activation, %{count: 1}, %{status: :waiting}}, 1_000
+    assert_receive {:restoring, replacement}, 1_000
+
+    try do
+      assert %{flights: %{^key => %{waiters: waiters}}} = :sys.get_state(gate)
+      assert [%{deadline: deadline}] = Map.values(waiters)
+      assert deadline in (started_at + timeout)..(started_at + timeout + 150)
+    after
+      send(replacement, :missing)
+    end
+
+    assert {:ok, ^replacement} = Task.await(caller)
+    refute replacement == first
+  end
+
+  test "call does not open a fresh wait for a superseded owner", context do
+    key = manager(context, %Test{})
+    assert {:ok, owner} = Conversations.ensure(@name, key)
+    timeout = 450
+
+    assert {:error, :superseded} =
+             Conversations.call(
+               @name,
+               key,
+               fn ^owner ->
+                 Process.sleep(timeout + 25)
+                 send(self(), {:fenced_at, System.monotonic_time(:millisecond)})
+                 {:error, :superseded}
+               end,
+               timeout: timeout
+             )
+
+    returned_at = System.monotonic_time(:millisecond)
+    assert_received {:fenced_at, fenced_at}
+    assert returned_at - fenced_at < 250
+    assert Process.alive?(owner)
   end
 
   test "owner death alone is unconfirmed and idle eviction checks the mailbox", context do

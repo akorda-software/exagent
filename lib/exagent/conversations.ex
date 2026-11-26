@@ -163,10 +163,10 @@ defmodule ExAgent.Conversations do
   @doc "Look up an initialized owner, on this node or, with a cluster registry, another."
   def whereis(name, key), do: ready_owner(name, key, 5_000)
 
-  defp ready_owner(name, key, timeout) do
+  defp ready_owner(name, key, timeout, deadline \\ :infinity) do
     with {:ok, {_, _, adapter}} <- configuration(name),
-         pid when is_pid(pid) <- adapter.whereis(name, key),
-         :server <- kind(pid, timeout) do
+         pid when is_pid(pid) <- registered_owner(adapter, name, key, deadline),
+         :server <- kind(pid, min(timeout, CallTimeout.remaining(deadline))) do
       pid
     else
       _ -> nil
@@ -175,7 +175,17 @@ defmodule ExAgent.Conversations do
     ArgumentError -> nil
   end
 
+  # Both built-in registries look up the owner in local ETS.
+  defp registered_owner(adapter, name, key, deadline)
+       when adapter in [LocalRegistry, GlobalRegistry] or deadline == :infinity,
+       do: adapter.whereis(name, key)
+
+  defp registered_owner(adapter, name, key, deadline) do
+    ServerCall.bounded_lookup(fn -> adapter.whereis(name, key) end, deadline)
+  end
+
   defp kind(pid, _timeout) when node(pid) == node(), do: owner_kind(pid)
+  defp kind(_pid, 0), do: nil
 
   # A cluster registry can name an owner on another node.
   defp kind(pid, timeout) do
@@ -197,38 +207,54 @@ defmodule ExAgent.Conversations do
   When a restore-only activation finds no state, only callers that allow
   creation continue to the creation attempt.
 
-  `:timeout` (5,000 ms) bounds each caller's wait. A timeout returns
-  `{:error, :result_unconfirmed}` and the owner may still start. Look it up
+  `:timeout` (5,000 ms) bounds owner lookup and the wait for activation
+  with one deadline. Expiry returns `{:error, :result_unconfirmed}`.
+  An activation already requested may still finish. Look up its owner
   with `whereis/2`. A start with an unconfirmed acknowledgement keeps its
   reservation while the supervisor may still initialize the owner.
 
-  A missing manager or a full activation budget for a new key returns
-  `{:error, :unavailable}`. A full wait queue for the key returns
+  A missing manager returns `{:error, :unavailable}`. A new key at
+  capacity returns `{:error, {:start_failed, :activation_capacity}}`.
+  A full wait queue for the key returns
   `{:error, {:start_failed, :activation_queue_full}}` immediately.
   If option preparation exceeds the manager's `:factory_timeout`, callers
   receive `{:error, {:start_failed, :factory_timeout}}`.
   """
   @spec ensure(atom(), key(), keyword()) :: {:ok, pid()} | {:error, term()}
-  def ensure(name, {namespace, id} = key, opts \\ []) do
-    opts = Keyword.validate!(opts, create: true, timeout: 5_000)
+  def ensure(name, {_, _} = key, opts \\ []) do
+    {create, timeout} = activation_options!(key, opts)
+    ensure_owner(name, key, create, CallTimeout.deadline(timeout), timeout == 0)
+  end
+
+  defp activation_options!({namespace, id}, opts) do
+    opts = Keyword.validate!(opts, create: true, timeout: CallTimeout.default())
     timeout = CallTimeout.validate!(opts[:timeout])
     unless is_boolean(opts[:create]), do: raise(ArgumentError, "expected boolean :create")
 
     unless ExAgent.RuntimeIdentity.validate(namespace, id) == :ok,
       do: raise(ArgumentError, "invalid conversation key")
 
-    deadline =
-      if timeout == :infinity, do: timeout, else: System.monotonic_time(:millisecond) + timeout
+    {opts[:create], timeout}
+  end
 
-    case ready_owner(name, key, timeout) do
-      nil ->
-        case Activation.await(activations_name(name), key, opts[:create], deadline) do
-          {:invalid, error} -> raise error
-          result -> result
-        end
+  defp ensure_owner(name, key, create, deadline, immediate?) do
+    result =
+      case ready_owner(name, key, :infinity, deadline) do
+        nil -> Activation.await(activations_name(name), key, create, deadline)
+        pid -> {:ok, pid}
+      end
 
-      pid ->
-        {:ok, pid}
+    case result do
+      {:invalid, error} ->
+        raise error
+
+      {:ok, _} ->
+        if immediate? or CallTimeout.remaining(deadline) != 0,
+          do: result,
+          else: {:error, :result_unconfirmed}
+
+      _ ->
+        result
     end
   end
 
@@ -325,10 +351,15 @@ defmodule ExAgent.Conversations do
   To submit a keyed turn, mint its `Server.new_admission_key/1` before building
   the callback and capture it in the closure. The callback and any caller retry
   then identify the same logical turn.
-  The timeout option bounds activation and waiting for a superseded owner.
+  One `:timeout` (5,000 ms) covers lookup, activation and any wait or retry
+  for a replacement owner. An expired budget skips the retry. The callback
+  runs in the caller and uses the Server operation's own timeout.
   """
   def call(name, key, fun, opts \\ []) when is_function(fun, 1) do
-    with {:ok, pid} <- owner_for_call(name, key, opts) do
+    {create, timeout} = activation_options!(key, opts)
+    deadline = CallTimeout.deadline(timeout)
+
+    with {:ok, pid} <- owner_for_call(name, key, create, deadline, timeout == 0) do
       ref = Process.monitor(pid)
 
       try do
@@ -336,12 +367,12 @@ defmodule ExAgent.Conversations do
           {:error, :unavailable} = unavailable ->
             receive do
               {:DOWN, ^ref, :process, ^pid, reason} when reason != :noconnection ->
-                retry(name, key, fun, opts)
+                retry(name, key, fun, create, deadline, unavailable)
             after
               0 ->
                 # Local death can be visible before this monitor's signal arrives.
                 if node(pid) == node() and not Process.alive?(pid),
-                  do: retry(name, key, fun, opts),
+                  do: retry(name, key, fun, create, deadline, unavailable),
                   else: unavailable
             end
 
@@ -350,12 +381,12 @@ defmodule ExAgent.Conversations do
                  (is_struct(reason, ExAgent.RunError) and reason.reason == :superseded) ->
             receive do
               {:DOWN, ^ref, :process, ^pid, {:shutdown, :superseded}} ->
-                retry(name, key, fun, opts)
+                retry(name, key, fun, create, deadline, error)
 
               {:DOWN, ^ref, :process, ^pid, _} ->
                 error
             after
-              Keyword.get(opts, :timeout, 5_000) -> error
+              CallTimeout.remaining(deadline) -> error
             end
 
           other ->
@@ -367,16 +398,20 @@ defmodule ExAgent.Conversations do
     end
   end
 
-  defp owner_for_call(name, key, opts) do
-    case ensure(name, key, opts) do
+  defp owner_for_call(name, key, create, deadline, immediate?) do
+    case ensure_owner(name, key, create, deadline, immediate?) do
       # Activation may finish later, but the callback has not been invoked.
       {:error, :result_unconfirmed} -> {:error, :unavailable}
       other -> other
     end
   end
 
-  defp retry(name, key, fun, opts) do
-    with {:ok, pid} <- owner_for_call(name, key, opts), do: invoke(fun, pid)
+  defp retry(name, key, fun, create, deadline, previous) do
+    if CallTimeout.remaining(deadline) == 0 do
+      previous
+    else
+      with {:ok, pid} <- owner_for_call(name, key, create, deadline, false), do: invoke(fun, pid)
+    end
   end
 
   # Server operations return their own receipts. A raw OTP exit from the

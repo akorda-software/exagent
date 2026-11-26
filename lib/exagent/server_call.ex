@@ -2,6 +2,7 @@ defmodule ExAgent.ServerCall do
   @moduledoc false
 
   alias ExAgent.{CallTimeout, RuntimeTask}
+  import CallTimeout, only: [remaining: 1]
 
   def read(server, request, timeout), do: call(server, request, timeout, :unavailable)
 
@@ -26,7 +27,7 @@ defmodule ExAgent.ServerCall do
   end
 
   defp with_owner(timeout, lookup, dispatch, unconfirmed) do
-    deadline = if timeout == :infinity, do: :infinity, else: now() + timeout
+    deadline = CallTimeout.deadline(timeout)
 
     # Resolve on the owning node before dispatch. A name can be reassigned
     # between the lookup and the call, so only ever send to the pinned PID.
@@ -112,11 +113,11 @@ defmodule ExAgent.ServerCall do
 
   defp whereis(server, _deadline), do: GenServer.whereis(server)
 
-  defp bounded_lookup(lookup, :infinity), do: lookup.()
+  def bounded_lookup(lookup, :infinity), do: lookup.()
 
   # OTP gives custom registry callbacks no timeout. Bound just the lookup,
   # so cancelling it cannot hide a dispatched command or repeat one.
-  defp bounded_lookup(lookup, deadline) do
+  def bounded_lookup(lookup, deadline) do
     if remaining(deadline) > 0 do
       task =
         RuntimeTask.start(fn ->
@@ -159,8 +160,4 @@ defmodule ExAgent.ServerCall do
   catch
     :error, {:erpc, _} -> nil
   end
-
-  defp now, do: System.monotonic_time(:millisecond)
-  defp remaining(:infinity), do: :infinity
-  defp remaining(deadline), do: max(0, deadline - now())
 end

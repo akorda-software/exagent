@@ -32,7 +32,12 @@ defmodule ExAgent.Conversations.Registry do
   @doc "The `:via` name an owner registers with."
   @callback via(name :: atom(), key()) :: {:via, module(), term()}
 
-  @doc "The registered owner, local or remote, or `nil`."
+  @doc """
+  Find the registered owner, local or remote, or return `nil`.
+  With a finite timeout, `ExAgent.Conversations.ensure/3` and
+  `ExAgent.Conversations.call/4` can run a host adapter's lookup in a separate
+  process that is stopped at the deadline.
+  """
   @callback whereis(name :: atom(), key()) :: pid() | nil
 
   @doc "`:node` for a registry local to each node, `:cluster` for one shared by connected nodes."
