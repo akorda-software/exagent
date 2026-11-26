@@ -2078,10 +2078,25 @@ permisos y continuación.
     rutas `x-mcp-header` inválidas en el catálogo compartido. El cliente
     omite las tools con rutas inválidas de catálogos remotos de julio.
 - `tools/1` sigue `nextCursor` hasta 32 páginas; en HTTP, `max_tools` (256) acota el catálogo total. Errores: `:invalid_tools`, `:discovery_limit` y `:session_invalidated`. Nunca devuelve un catálogo truncado.
-- `Client` es la interfaz pública de ambos transportes. `call_tool/3` realiza IO directo y devuelve un mapa validado, texto, contenido multimodal o un error. `reconnect/1` repite el intercambio inicial del perfil HTTP y `close/1` envía un DELETE acotado si hay sesión.
-- Un PID o nombre ausente devuelve `:unavailable`. Un comando que pierde el acuse devuelve `:result_unconfirmed`, o `{:result_unconfirmed, causa}` con diagnóstico. La tool devuelve `{:unknown, causa}`. El código remoto confirmado `-32004` conserva la forma JSON-RPC directa y la tool lo traduce a `{:unknown, :result_unconfirmed}`. Una tool del host que propaga el error directo también deja el efecto incierto. Ningún comando se reenvía automáticamente.
-- `tools/1` importa un `outputSchema` con raíz objeto como `result_schema`. Prepara el validador fuera del dueño del transporte. Un esquema de objeto inválido rechaza el catálogo. El callback conserva el esquema de su descubrimiento. La llamada directa usa el último catálogo completo de su sesión o lee el catálogo en julio.
-- Un éxito correlacionado con esquema valida `structuredContent` y devuelve `{:ok, mapa}`. Un valor ausente, de otro tipo o inválido produce `{:tool_error, aviso_fijo}`. El resultado de negocio sigue confirmado. `isError: true` entrega el texto del error.
+- `call_tool/3` realiza IO directo por nombre y proyecta texto o imágenes optativas.
+  Julio descubre las cabeceras de parámetros en el catálogo. `reconnect/1`
+  repite el intercambio inicial HTTP y `close/1` envía un DELETE acotado si hay sesión.
+- Un dueño ausente antes del despacho devuelve `:unavailable`. Un comando
+  despachado que pierde el acuse devuelve `:result_unconfirmed`, con una causa
+  si hay diagnóstico. `Server.handle/4` y `Server.close/3` resuelven el dueño
+  antes de despachar y distinguen ambos acuses. El Plug devuelve 503 si falta el
+  dueño y el código de incertidumbre de su revisión para un RPC correlacionado.
+  Un DELETE con acuse perdido devuelve HTTP 500.
+- Los clientes directos traducen `-32004` legado y `10001` de julio a
+  `{:error, :result_unconfirmed}`. El callback devuelve `{:unknown, :result_unconfirmed}`.
+  Una tool del host que propaga el error directo deja el efecto incierto.
+- `tools/1` importa un `outputSchema` con raíz objeto como `result_schema`.
+  Prepara el validador fuera del dueño del transporte. Un esquema de objeto
+  inválido rechaza el catálogo. El callback conserva el esquema de su descubrimiento.
+- Un éxito correlacionado con esquema valida `structuredContent` en el llamante.
+  Devuelve `{:ok, mapa}` o un `{:tool_error, aviso_fijo}` con efecto confirmado.
+  El span del callback registra `error.type` y una causa fija de validación.
+  `isError: true` entrega el texto del error del peer.
 - Taxonomía común stdio/HTTP. Un rechazo JSON-RPC confirmado conserva `{:jsonrpc_error, code}` sin mensaje ni datos del servidor. Una respuesta JSON-RPC ilegible y un resultado de tool ilegible conservan como causas `:invalid_jsonrpc` e `:invalid_tool_result`. Un catálogo ilegible devuelve `:invalid_tools`.
   - `{:unknown, r}` si hubo timeout, cierre, EOF, caída del servidor, del puerto o del cliente, `:session_invalidated`, `:http_worker_down` o `:result_unconfirmed`.
   - También `{:unknown, r}` si el sobre o los bloques correlacionados son ilegibles, y en HTTP ante un 2xx sin respuesta, un 5xx (salvo los rechazos 501 y 522) o un cuerpo enviado sin status final.
@@ -2129,7 +2144,8 @@ permisos y continuación.
   - el IO va fuera del GenServer, con un guardián y un deadline absoluto;
   - solo cuenta el status final (101 se rechaza);
   - en el perfil con sesiones, un 404 propio da `:session_expired` y uno ajeno `:session_invalidated`;
-  - en julio se exige `resultType: "complete"` y el código `10001` se convierte en `:result_unconfirmed`. La detección de un resultado intermedio carece de autoridad para reintentar la operación.
+  - en julio se exige `resultType: "complete"`. La detección de un resultado
+    intermedio carece de autoridad para reintentar la operación.
 - El entorno stdio está aislado por defecto. Las credenciales, la URL literal, command/args/env, el PID y el session-id nunca entran en el descriptor ni en los errores. `format_status` oculta estado, mensaje y log del cliente en informes OTP de ambos transportes.
 - Una tool sin binding (`:unbound`) se rechaza en una ejecución persistida con `:tool_continuation_binding_required`, antes de cualquier IO. Si cambian el destino, el principal o la revisión, el error es `:continuation_tools_changed`.
 
@@ -2238,6 +2254,26 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Regresiones de columna, índice y backfill en PostgreSQL
   privado. Restauración ETS de 2.3, diagnóstico de Server y Doctor,
   errores accionables del panel y sonda de la frontera publicada.
+
+### 2026-11-26 — Acuses y proyección de llamadas MCP (ola 18)
+
+- **Problema.** El acuse directo de un efecto incierto variaba por transporte.
+  `MCP.Server` salía ante un dueño ausente. El retorno directo variaba según
+  el descubrimiento. El span terminaba antes de validar el esquema de salida.
+- **Decisión.** Unificar los acuses directos y fijar el dueño antes de despachar
+  los comandos del servidor. Proyectar texto o imágenes por nombre. El callback
+  que descubre un esquema valida el valor en el llamante y registra una causa
+  fija en su span. Julio descubre la ruta por separado del esquema de salida.
+- **Alternativas.** Precargar el catálogo con cada llamada por nombre añadiría
+  IO y haría depender la proyección de anuncios ajenos. Validar en el dueño
+  del transporte retrasaría sus otras peticiones y sus plazos.
+- **Impacto y migración.** Cambian los patrones del acuse directo y del
+  resultado por nombre. Los códigos de wire y las causas previas a la subida
+  se conservan, al igual que los registros, huellas y conciliación C7.
+  [Migración](../guides/migration.md#handle-process-and-mcp-acknowledgements)
+- **Evidencia.** Sondas antes y después con stdio y ambas revisiones HTTP.
+  Las regresiones cubren dueño perdido, proyección, trazas sin contenido y
+  conciliación con un solo efecto en ETS y PostgreSQL privado.
 
 ### 2026-11-26 — Correcciones de QA de la ola 16 (ola 17)
 

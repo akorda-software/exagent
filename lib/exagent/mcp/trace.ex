@@ -23,6 +23,29 @@ defmodule ExAgent.MCP.Trace do
     OTel.start_mcp(span_name(method, name), %{kind: :client, attributes: attrs}, parent)
   end
 
+  # Discovered callbacks own their span in the caller so validation can run
+  # after a correlated reply, without taking time from the transport owner.
+  def tool_call(nil, _name, fun), do: fun.(nil)
+
+  def tool_call({version, transport}, name, fun) do
+    parent = capture()
+    span = start_client(parent, "tools/call", %{"name" => name}, nil, version, transport)
+    record_call(span, fn -> fun.({:client_span, span, parent}) end)
+  end
+
+  def dispatch_client({:client_span, span, _}, _method, _params, id, _version, _transport) do
+    OTel.attributes(span, request_id(id))
+    {span, nil}
+  end
+
+  def dispatch_client(parent, method, params, id, version, transport) do
+    span = start_client(parent, method, params, id, version, transport)
+    {span, span}
+  end
+
+  def parent_context({:client_span, _, parent}), do: parent
+  def parent_context(parent), do: parent
+
   def inject(params, nil), do: params
 
   def inject(params, operation) do
@@ -43,18 +66,24 @@ defmodule ExAgent.MCP.Trace do
 
   def client(nil, _method, params, _id, _version, fun), do: fun.(params)
 
-  def client(parent, method, params, id, version, fun) do
-    operation = start_client(parent, method, params, id, version, :http)
+  def client(trace, method, params, id, version, fun) do
+    {span, owned_span} = dispatch_client(trace, method, params, id, version, :http)
 
-    OTel.within(operation, fn ->
-      try do
-        result = fun.(inject(params, operation))
-        record_client(operation, result)
-        result
-      after
-        OTel.finish_mcp(operation)
-      end
+    OTel.within(span, fn ->
+      record_call(owned_span, fn -> fun.(inject(params, span)) end)
     end)
+  end
+
+  defp record_call(nil, fun), do: fun.()
+
+  defp record_call(span, fun) do
+    try do
+      result = fun.()
+      record_client(span, result)
+      result
+    after
+      OTel.finish_mcp(span)
+    end
   end
 
   def finish_client(operation, result) do
@@ -66,6 +95,11 @@ defmodule ExAgent.MCP.Trace do
   defp record_client(op, {:ok, result, _}), do: record_result(op, result)
   defp record_client(op, {:tool_error, _}), do: fail(op, "tool_error")
   defp record_client(op, {:error, {:jsonrpc_error, code}}), do: rpc_error(op, code, :client)
+
+  defp record_client(op, {:tool_result_schema_error, reason}) do
+    OTel.attributes(op, %{"mcp.tool.result_schema.reason" => Atom.to_string(reason)})
+    fail(op, "tool_result_schema_mismatch")
+  end
 
   defp record_client(op, {:error, {:result_unconfirmed, cause}}),
     do: record_client(op, {:error, cause})
@@ -165,7 +199,10 @@ defmodule ExAgent.MCP.Trace do
   def server_reply(nil, _), do: :ok
   def server_reply(op, %{"error" => %{"code" => code}}), do: rpc_error(op, code, :server)
   def server_reply(op, %{"result" => result}), do: record_result(op, result)
-  def server_reply(op, {:error, :unavailable}), do: fail(op, "unavailable")
+
+  def server_reply(op, {:error, reason}) when reason in [:unavailable, :result_unconfirmed],
+    do: fail(op, Atom.to_string(reason))
+
   def server_reply(_, _), do: :ok
 
   defp record_result(op, %{"isError" => true}), do: fail(op, "tool_error")
@@ -197,16 +234,18 @@ defmodule ExAgent.MCP.Trace do
         do: Map.put(attrs, "network.protocol.name", "http"),
         else: Map.put(attrs, "network.transport", "pipe")
 
-    # A peer-chosen textual ID or session identifier can carry arbitrary data.
-    attrs =
-      if is_integer(id) and id in -9_007_199_254_740_991..9_007_199_254_740_991,
-        do: Map.put(attrs, "jsonrpc.request.id", Integer.to_string(id)),
-        else: attrs
+    attrs = Map.merge(attrs, request_id(id))
 
     if method == "tools/call",
       do: Map.put(attrs, "gen_ai.operation.name", "execute_tool"),
       else: attrs
   end
+
+  # A peer-chosen textual ID or session identifier can carry arbitrary data.
+  defp request_id(id) when is_integer(id) and id in -9_007_199_254_740_991..9_007_199_254_740_991,
+    do: %{"jsonrpc.request.id" => Integer.to_string(id)}
+
+  defp request_id(_), do: %{}
 
   defp label(name) when is_binary(name) and byte_size(name) in 1..128,
     do: if(String.valid?(name), do: name)

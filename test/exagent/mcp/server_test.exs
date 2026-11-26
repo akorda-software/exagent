@@ -165,6 +165,44 @@ defmodule ExAgent.MCP.ServerTest do
     assert sid != ready(server)
   end
 
+  test "handle and close return unavailable if the owner cannot receive the command" do
+    dead = spawn(fn -> :ok end)
+    monitor = Process.monitor(dead)
+    assert_receive {:DOWN, ^monitor, :process, ^dead, _}
+
+    for address <- [
+          dead,
+          self(),
+          __MODULE__.MissingOwner,
+          {:via, Registry, {__MODULE__.Absent, :mcp}}
+        ] do
+      assert {:error, :unavailable} = handle(address, nil, req("initialize", @init))
+      assert {:error, :unavailable} = Server.close(address, "fixture", "alice")
+    end
+  end
+
+  test "handle and close return unconfirmed when a dispatched command has no reply" do
+    observer = self()
+    message = req("initialize", @init)
+
+    for {command, expected} <- [
+          {&handle(&1, nil, message), {:message, nil, "alice", message, nil, nil}},
+          {&Server.close(&1, "fixture", "alice"), {:close, "fixture", "alice"}}
+        ] do
+      owner =
+        spawn(fn ->
+          receive do
+            {:"$gen_call", _, request} ->
+              send(observer, {:dispatched, self(), request})
+              exit(:noproc)
+          end
+        end)
+
+      assert {:error, :result_unconfirmed} = command.(owner)
+      assert_received {:dispatched, ^owner, ^expected}
+    end
+  end
+
   test "paginates, validates transformed arguments and structured results, and threads the actor" do
     parent = self()
 

@@ -333,6 +333,101 @@ defmodule ExAgent.MCP.TraceTest do
     assert :ok = Client.close(client)
   end
 
+  for profile <- [:stdio, "2025-06-18", @july] do
+    test "records bounded client schema diagnostics over #{profile}" do
+      {:ok, client} = schema_client(unquote(profile))
+      assert {:ok, [tool]} = Client.tools(client)
+      notice = Tool.Result.schema_error()
+
+      for {variant, diagnostic} <- [
+            {"mismatch", "schema_mismatch"},
+            {"missing", "missing_structured_content"},
+            {"non_object", "invalid_structured_content"}
+          ] do
+        assert {:tool_error, ^notice} =
+                 tool.call.(%{"variant" => variant, "arg" => "private arg"})
+
+        span = MCPSpans.await(:client, "tools/call validate")
+        assert span.attributes["error.type"] == "tool_result_schema_mismatch"
+        assert span.attributes["mcp.tool.result_schema.reason"] == diagnostic
+        assert span.attributes["jsonrpc.request.id"] =~ ~r/^\d+$/
+        assert span.status == {:status, :error, ""}
+        refute inspect(span) =~ "private"
+      end
+
+      assert :ok = Client.close(client)
+    end
+  end
+
+  defp schema_client(:stdio) do
+    ref = make_ref()
+
+    send_stdio = fn ^ref, bytes ->
+      case Jason.decode!(bytes) do
+        %{"method" => method, "id" => id, "params" => params} ->
+          reply = %{"jsonrpc" => "2.0", "id" => id, "result" => schema_fixture(method, params)}
+          send(self(), {ref, {:data, Jason.encode!(reply) <> "\n"}})
+
+        _ ->
+          :ok
+      end
+    end
+
+    Client.start_link(transport: {send_stdio, ref}, trace: true)
+  end
+
+  defp schema_client(version) do
+    handler = fn
+      %{json: %{"method" => "initialize", "id" => id}} ->
+        MCPHTTPServer.initialize(id)
+
+      %{json: %{"method" => method, "id" => id, "params" => params}} ->
+        result = schema_fixture(method, params)
+        MCPHTTPServer.json(id, if(version == @july, do: Modern.result(result), else: result))
+
+      %{method: "DELETE"} ->
+        {204, [], ""}
+
+      request ->
+        MCPHTTPServer.normal(request)
+    end
+
+    peer = start_supervised!({MCPHTTPServer, owner: self(), handler: handler})
+
+    Client.start_link(
+      transport: :streamable_http,
+      url: MCPHTTPServer.url(peer),
+      headers_provider: fn _ -> {:ok, @actor, []} end,
+      protocol_version: version,
+      trace: true
+    )
+  end
+
+  defp schema_fixture("initialize", _), do: ExAgent.Test.MCPInitialize.result()
+
+  defp schema_fixture("server/discover", _),
+    do: %{"supportedVersions" => [@july], "capabilities" => %{"tools" => %{}}}
+
+  defp schema_fixture("tools/list", _) do
+    output = %{
+      "type" => "object",
+      "required" => ["private property"],
+      "properties" => %{"private property" => %{"type" => "integer"}}
+    }
+
+    %{"tools" => [%{"name" => "validate", "inputSchema" => %{}, "outputSchema" => output}]}
+  end
+
+  defp schema_fixture("tools/call", %{"arguments" => %{"variant" => variant}}) do
+    result = %{"content" => [%{"type" => "text", "text" => "private fallback"}]}
+
+    case variant do
+      "missing" -> result
+      "non_object" -> Map.put(result, "structuredContent", "private scalar")
+      "mismatch" -> Map.put(result, "structuredContent", %{"private property" => "private value"})
+    end
+  end
+
   defp current do
     case :otel_tracer.current_span_ctx() do
       :undefined -> :undefined

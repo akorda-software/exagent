@@ -56,10 +56,12 @@ defmodule ExAgent.MCPRealServers.Probe do
     assert {:ok, "The sum of 2 and 3 is 5."} =
              Client.call_tool(client, "get-sum", %{"a" => 2, "b" => 3})
 
-    {:ok, weather} =
-      Client.call_tool(client, "get-structured-content", %{"location" => "Chicago"})
+    location = %{"location" => "Chicago"}
+    assert {:ok, weather_text} = Client.call_tool(client, "get-structured-content", location)
+    assert %{"temperature" => _, "conditions" => _} = Jason.decode!(weather_text)
 
-    assert %{"temperature" => _, "conditions" => _} = weather
+    assert {:ok, %{"temperature" => _, "conditions" => _}} =
+             tools["get-structured-content"].call.(location)
 
     # A non-text block becomes a notice, never inlined base64.
     {:ok, image} = Client.call_tool(client, "get-tiny-image", %{})

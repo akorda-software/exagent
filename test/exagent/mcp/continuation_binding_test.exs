@@ -348,12 +348,9 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
       if @version == :absent_schema, do: omit_schema_from_record(ctx.store, previous)
 
       advertise_output(ctx.first, @output_schema, &structured_receipt/1)
-      {client, current} = tool(ctx.first)
+      {_, current} = tool(ctx.first)
       assert current.result_schema == @output_schema
 
-      # The legacy callable must not consult the direct-call cache for the new
-      # schema. It receives both wire fields and retains the originally bound text.
-      assert Map.has_key?(:sys.get_state(client).result_validators, "echo")
       ref = approve(ctx.store, paused)
       assert {:ok, %{output: "done"} = result} = ExAgent.resume(agent(current), ref, config)
       record = assert_tool_outcome(ctx.store, result, :succeeded, :completed)
@@ -728,52 +725,73 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     end
   end
 
-  test "host tool forwarding an MCP uncertainty code leaves a reconcilable effect", ctx do
-    client = stdio_client(:unconfirmed_effect)
+  for backend <- [:ets, :postgres] do
+    if backend == :postgres, do: @tag(:postgres)
+    @backend backend
 
-    tool =
-      ExAgent.Tool.new(
-        name: "direct",
-        takes_ctx: false,
-        call: fn args -> Client.call_tool(client, "echo", args) end
-      )
+    test "a host tool forwarding the direct MCP receipt requires reconciliation in #{backend}",
+         ctx do
+      client = stdio_client(:unconfirmed_effect)
 
-    definition = agent(tool)
-    # Losing the effect consumes its active-time reservation. This fixture
-    # tests a host resume after reconciliation with no active-time limit.
-    run_opts = [continuation: %{opts(ctx.store)[:continuation] | active_time_limit_ms: nil}]
+      {store, durability} =
+        case @backend do
+          :ets ->
+            {ctx.store, :ephemeral}
 
-    assert {:error,
-            %ExAgent.RunError{
-              reason: {:tool_execution_failed, "direct", {:jsonrpc_error, -32004}},
-              partial: partial
-            }} =
-             ExAgent.run(definition, "go", run_opts)
+          :postgres ->
+            namespace = "mcp-receipt-#{System.unique_integer([:positive])}"
+            {Store.scoped({Store.Postgres, ExAgent.TestRepo}, namespace), :durable}
+        end
 
-    record = assert_tool_outcome(ctx.store, partial, :unknown, :uncertain)
-    assert_received :effect_recorded
-    refute_received :effect_recorded
-    refute_received :model_second
+      tool =
+        ExAgent.Tool.new(
+          name: "direct",
+          takes_ctx: false,
+          call: fn args -> Client.call_tool(client, "echo", args) end
+        )
 
-    [{effect_id, _}] =
-      Enum.filter(record["execution"]["effects"], fn {_, effect} ->
-        effect["intent"]["kind"] == "tool"
-      end)
+      definition = agent(tool)
+      # Reconciliation resumes without an active-time limit after the lost receipt.
+      run_opts = [
+        continuation: %{
+          opts(store)[:continuation]
+          | active_time_limit_ms: nil,
+            durability: durability
+        }
+      ]
 
-    receipt = %{"status" => "succeeded", "data" => "recorded"}
+      assert {:error,
+              %ExAgent.RunError{
+                reason: {:tool_execution_failed, "direct", :result_unconfirmed},
+                partial: partial
+              }} =
+               ExAgent.run(definition, "go", run_opts)
 
-    assert {:ok, %{status: :ready, continuation: ref}} =
-             Continuation.reconcile(ctx.store, "conversation", effect_id, receipt,
-               record_id: record["record_id"],
-               revision: record["revision"],
-               operation_id: "verified",
-               actor: :host,
-               authorize: fn :host, :reconcile, _ -> {:ok, "operator"} end
-             )
+      record = assert_tool_outcome(store, partial, :unknown, :uncertain)
+      assert_received :effect_recorded
+      refute_received :effect_recorded
+      refute_received :model_second
 
-    assert {:ok, %{output: "done"}} = ExAgent.resume(definition, ref, run_opts)
-    refute_received :effect_recorded
-    assert :ok = Client.close(client)
+      [{effect_id, _}] =
+        Enum.filter(record["execution"]["effects"], fn {_, effect} ->
+          effect["intent"]["kind"] == "tool"
+        end)
+
+      receipt = %{"status" => "succeeded", "data" => "recorded"}
+
+      assert {:ok, %{status: :ready, continuation: ref}} =
+               Continuation.reconcile(store, "conversation", effect_id, receipt,
+                 record_id: record["record_id"],
+                 revision: record["revision"],
+                 operation_id: "verified",
+                 actor: :host,
+                 authorize: fn :host, :reconcile, _ -> {:ok, "operator"} end
+               )
+
+      assert {:ok, %{output: "done"}} = ExAgent.resume(definition, ref, run_opts)
+      refute_received :effect_recorded
+      assert :ok = Client.close(client)
+    end
   end
 
   defp stdio_client(source) do

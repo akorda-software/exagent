@@ -240,10 +240,16 @@ defmodule ExAgent.MCP.ServerPlugTest do
       )
 
     try do
-      assert {:ok, [%ExAgent.Tool{name: "echo", result_schema: %{"type" => "object"}}, deferred]} =
+      args = %{"text" => "á\n🙂"}
+      expected = Map.put(args, "actor", "local")
+      assert {:ok, before_discovery} = Client.call_tool(client, "echo", args)
+      assert Jason.decode!(before_discovery) == expected
+
+      assert {:ok,
+              [%ExAgent.Tool{name: "echo", result_schema: %{"type" => "object"}} = echo, deferred]} =
                Client.tools(client)
 
-      assert {:error, {:jsonrpc_error, -32004}} = Client.call_tool(client, "deferred", %{})
+      assert {:error, :result_unconfirmed} = Client.call_tool(client, "deferred", %{})
       assert {:unknown, :result_unconfirmed} = deferred.call.(%{})
       call = %ExAgent.Message.Part.ToolCall{tool_name: "deferred", tool_call_id: "d", args: %{}}
 
@@ -256,17 +262,53 @@ defmodule ExAgent.MCP.ServerPlugTest do
       assert {:error, %ExAgent.RunError{} = error} = ExAgent.run(agent, "submit")
       assert ExAgent.RunError.unconfirmed_effect?(error)
 
-      assert {:ok, %{"text" => "á\n🙂", "actor" => "local"}} =
-               Client.call_tool(client, "echo", %{"text" => "á\n🙂"})
+      assert {:ok, ^before_discovery} = Client.call_tool(client, "echo", args)
+      assert {:ok, ^expected} = echo.call.(args)
 
       document = String.duplicate("a", 70_000)
 
-      assert {:ok, %{"text" => ^document}} =
+      assert {:ok, text} =
                Client.call_tool(client, "echo", %{"text" => document})
+
+      assert %{"text" => ^document} = Jason.decode!(text)
     after
       assert :ok = Client.close(client)
     end
 
     assert Enum.any?(MCPHTTPServer.journal(peer), &(&1.method == "DELETE"))
+  end
+
+  test "a legacy mount returns HTTP 503 for an absent owner and preserves the unconfirmed wire code",
+       %{
+         config: config
+       } do
+    call = %{@init | "method" => "tools/call", "params" => %{"name" => "echo"}}
+    headers = [{"mcp-session-id", "fixture"} | @headers]
+
+    for address <- [__MODULE__.MissingOwner, {:via, Registry, {__MODULE__.Absent, :mcp}}] do
+      dead = %{config | server: address}
+      assert send_req(dead, "POST", @init).status == 503
+      assert send_req(dead, "POST", call, headers).status == 503
+      assert send_req(dead, "GET", "", headers).status == 503
+      assert send_req(dead, "DELETE", "", headers).status == 503
+    end
+
+    for {method, request} <- [{"POST", @init}, {"POST", call}, {"DELETE", ""}] do
+      owner =
+        spawn(fn ->
+          receive do
+            {:"$gen_call", _, _} -> exit(:noproc)
+          end
+        end)
+
+      response = send_req(%{config | server: owner}, method, request, headers)
+
+      if method == "POST" do
+        assert response.status == 200
+        assert %{"id" => 1, "error" => %{"code" => -32004}} = Jason.decode!(response.resp_body)
+      else
+        assert response.status == 500
+      end
+    end
   end
 end

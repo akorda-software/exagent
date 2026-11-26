@@ -33,7 +33,7 @@ if Code.ensure_loaded?(Plug.Conn) do
     """
     @behaviour Plug
     import Plug.Conn
-    alias ExAgent.{Options, Retention, Tool}
+    alias ExAgent.{Options, Retention, ServerCall, Tool}
     alias ExAgent.MCP.{Modern, Protocol, Routing, Server, Trace}
     alias ExAgent.MCP.Server.Exchange
 
@@ -276,7 +276,7 @@ if Code.ensure_loaded?(Plug.Conn) do
     defp dispatch(conn, server, sid, %{"method" => "tools/call", "id" => id} = msg, actor, trace) do
       # Monitor the exact server instance. The alias drops late traffic if
       # the socket closes or this Plug invocation returns.
-      owner = GenServer.whereis(server)
+      owner = ServerCall.owner(server)
 
       if owner do
         stream = :erlang.monitor(:process, owner, [{:alias, :demonitor}])
@@ -296,22 +296,22 @@ if Code.ensure_loaded?(Plug.Conn) do
               end
 
             other ->
-              respond(conn, sid, other, trace)
+              respond(conn, sid, other, msg, trace)
           end
         after
           Process.demonitor(stream, [:flush])
           flush_stream(stream)
         end
       else
-        Trace.server_reply(trace, {:error, :unavailable})
-        send_resp(conn, 503, "")
+        respond(conn, sid, {:error, :unavailable}, msg, trace)
       end
     end
 
     defp dispatch(conn, server, sid, msg, actor, trace),
-      do: respond(conn, sid, Server.handle_stream(server, sid, msg, actor, nil, trace), trace)
+      do:
+        respond(conn, sid, Server.handle_stream(server, sid, msg, actor, nil, trace), msg, trace)
 
-    defp respond(conn, sid, {:ok, next_sid, response}, trace) do
+    defp respond(conn, sid, {:ok, next_sid, response}, _msg, trace) do
       Trace.server_reply(trace, response)
       conn = version_header(conn)
 
@@ -327,7 +327,14 @@ if Code.ensure_loaded?(Plug.Conn) do
       end
     end
 
-    defp respond(conn, _, {:error, reason}, _trace), do: session_error(conn, reason)
+    defp respond(conn, sid, {:error, :result_unconfirmed}, %{"id" => id} = msg, trace)
+         when is_integer(id) or is_binary(id),
+         do: respond(conn, sid, {:ok, sid, unconfirmed(id)}, msg, trace)
+
+    defp respond(conn, _, {:error, reason} = error, _msg, trace) do
+      Trace.server_reply(trace, error)
+      session_error(conn, reason)
+    end
 
     defp version_header(conn),
       do: put_resp_header(conn, "mcp-protocol-version", Protocol.http_protocol_version())
@@ -352,13 +359,7 @@ if Code.ensure_loaded?(Plug.Conn) do
                else: (_ -> conn)
 
         {:DOWN, ^ref, :process, _, _} ->
-          response =
-            Server.error(
-              id,
-              Protocol.unconfirmed_effect_code(),
-              "Server stopped. Outcome unconfirmed."
-            )
-
+          response = unconfirmed(id)
           Trace.server_reply(trace, response)
 
           case event(conn, response) do
@@ -373,6 +374,14 @@ if Code.ensure_loaded?(Plug.Conn) do
           end
       end
     end
+
+    defp unconfirmed(id),
+      do:
+        Server.error(
+          id,
+          Protocol.unconfirmed_effect_code(),
+          "Server stopped. Outcome unconfirmed."
+        )
 
     defp flush_stream(ref) do
       receive do
@@ -443,6 +452,8 @@ if Code.ensure_loaded?(Plug.Conn) do
         |> send_resp(status, Jason.encode!(value, maps: :strict))
 
     defp session_error(conn, :capacity), do: send_resp(conn, 503, "")
+    defp session_error(conn, :unavailable), do: send_resp(conn, 503, "")
+    defp session_error(conn, :result_unconfirmed), do: send_resp(conn, 500, "")
     defp session_error(conn, :session_required), do: send_resp(conn, 400, "")
     defp session_error(conn, :unknown_session), do: send_resp(conn, 404, "")
   end

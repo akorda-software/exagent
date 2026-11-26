@@ -3,6 +3,8 @@ defmodule ExAgent.ServerCall do
 
   def read(server, request, timeout), do: call(server, request, timeout, :unavailable)
 
+  def owner(server), do: resolve(server, :infinity, :result_unconfirmed)
+
   def call(server, request, timeout, unconfirmed) do
     deadline = if timeout == :infinity, do: :infinity, else: now() + timeout
 

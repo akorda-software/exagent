@@ -583,7 +583,8 @@ effect count stays the same.
 ### Handle process and MCP acknowledgements
 
 Replace exit handlers for `Server.attach/2`, `Server.detach/2`, `MCP.Client.tools/1`,
-`reconnect/1` and `close/1` with error tuple matching. Match
+`MCP.Client.reconnect/1`, `MCP.Client.close/1`, `MCP.Server.handle/4` and
+`MCP.Server.close/3` with error tuple matching. Match
 `{:error, :unavailable}` for an absent PID or name, including the old
 `:client_not_running` from `call_tool/3` and `:not_found` from
 `Conversations.stop/3`. A dispatched command without a reply returns
@@ -596,10 +597,12 @@ writer fence. An exit reason cannot establish non-delivery.
 For a direct tool call, move matches on causes such as `{:error, :timeout}`
 or `{:error, :invalid_tool_result}` to `{:error, {:result_unconfirmed, cause}}`.
 The generated callback returns `{:unknown, cause}`. Valid JSON-RPC rejections
-keep their existing tuple. A peer that explicitly reports uncertainty with
-`-32004` yields `{:error, {:jsonrpc_error, -32004}}` directly and
-`{:unknown, :result_unconfirmed}` through a generated tool. Forwarding that direct error from a host tool also leaves the
-continuation uncertain. Stdio peers must include `"jsonrpc": "2.0"` and typed
+keep their existing tuple. Replace matches on `{:error, {:jsonrpc_error, -32004}}`
+from a direct tool call with `{:error, :result_unconfirmed}`. It also covers
+July's wire code `10001`. The discovered callback returns
+`{:unknown, :result_unconfirmed}` in both cases. Forwarding the direct
+receipt from a host tool also leaves the continuation uncertain. Stdio
+peers must include `"jsonrpc": "2.0"` and typed
 content blocks. Treat unknown HTTP 5xx responses after upload as uncertain
 and reconcile before another call. Use `MCP.Client.start_link(transport: :streamable_http, url: url,
 finch: pool)` for HTTP. The transport worker's functions are internal.
@@ -607,7 +610,7 @@ finch: pool)` for HTTP. The transport worker's functions are internal.
 ### Consume MCP structured results
 
 Discover MCP tools with `MCP.Client.tools/1`. An advertised object
-`outputSchema` is imported as `Tool.result_schema`. A successful call
+`outputSchema` is imported as `Tool.result_schema`. A successful callback
 returns `{:ok, map}`. Update callers that decoded the accompanying text
 as JSON or parsed a text label.
 
@@ -615,9 +618,11 @@ as JSON or parsed a text label.
 |---|---|
 | `{:ok, stock_text}`, with text like `"stock: 17"`. | `{:ok, %{"stock" => available}}` |
 
-For direct calls on stdio or sessionful HTTP, read the catalogue first.
-Stateless HTTP resolves tool metadata before the direct call. Echo and
-other text-only tools still return text.
+`MCP.Client.call_tool/3` always uses the text or opted-in image projection.
+If a direct caller currently uses a result schema learned from the catalogue,
+switch it to the callback of the validated tool. Stateless HTTP still
+resolves routing metadata before a named call. To enforce agent approval and
+permission checks, supply the discovered tool to the agent.
 
 Handle `{:tool_error, notice}` for a complete, correlated success with
 missing or invalid structured data. The notice confirms execution and

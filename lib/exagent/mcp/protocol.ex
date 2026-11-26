@@ -272,14 +272,17 @@ defmodule ExAgent.MCP.Protocol do
   defp structured_result(%{"structuredContent" => value}, validator) when is_map(value),
     do: {:structured, ExAgent.Retention.detach_slices(value), validator}
 
-  defp structured_result(_, _), do: {:tool_error, Tool.Result.schema_error()}
+  defp structured_result(%{"structuredContent" => _}, _),
+    do: {:tool_result_schema_error, :invalid_structured_content}
+
+  defp structured_result(_, _), do: {:tool_result_schema_error, :missing_structured_content}
 
   # Validation runs in the caller after the transport owner has matched the ID.
   @doc false
   def validate_tool_result({:structured, value, validator}) do
     case Tool.Validator.validate(value, validator) do
       {:ok, value} -> {:ok, value}
-      {:error, _} -> {:tool_error, Tool.Result.schema_error()}
+      {:error, _} -> {:tool_result_schema_error, :schema_mismatch}
     end
   end
 

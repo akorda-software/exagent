@@ -157,6 +157,20 @@ defmodule ExAgent.MCP.ClientTest do
   end
 
   describe "generated tool outcomes" do
+    test "the confirmed wire code for an uncertain effect is an unconfirmed receipt" do
+      {client, ref} = controlled_client()
+      {call, ^ref, id, entry} = pending_request(client, {:call, "receipt"})
+
+      send(ref, client, id, "error", %{
+        "code" => -32004,
+        "message" => "private remote error",
+        "data" => %{"receipt" => "private"}
+      })
+
+      assert {:error, :result_unconfirmed} = Task.await(call)
+      assert_clean(client, [entry])
+    end
+
     test "missing owners are unavailable for direct calls and pinned discovered tools" do
       {client, ref} = controlled_client(name: __MODULE__.MissingOwner)
       {listing, ^ref, id, _} = pending_request(client)
@@ -1373,6 +1387,13 @@ defmodule ExAgent.MCP.ClientTest do
 
     test "discovered object results take precedence and are checked before returning to the caller" do
       {client, ref} = controlled_client(image_tools: ["lookup"])
+      text = [%{"type" => "text", "text" => "different text and private fallback"}]
+      success = %{"content" => text, "structuredContent" => %{"count" => 2}}
+      notice = ExAgent.Tool.Result.schema_error()
+
+      {direct, ^ref, id, _} = pending_request(client, {:call, "lookup"})
+      send_resp(ref, client, id, success)
+      assert {:ok, "different text and private fallback"} = Task.await(direct)
 
       schema = %{
         "type" => "object",
@@ -1389,9 +1410,17 @@ defmodule ExAgent.MCP.ClientTest do
 
       refute Map.has_key?(Tool.definition(tool), :result_schema)
 
-      text = [%{"type" => "text", "text" => "different text and private fallback"}]
-      success = %{"content" => text, "structuredContent" => %{"count" => 2}}
-      notice = ExAgent.Tool.Result.schema_error()
+      {direct, ^ref, id, entry} = pending_request(client, {:call, "lookup"})
+      send_resp(ref, client, id, success)
+      assert {:ok, "different text and private fallback"} = Task.await(direct)
+      assert_clean(client, [entry])
+
+      png = ExAgent.Test.Image.png_base64()
+      image = %{"type" => "image", "mimeType" => "image/png", "data" => png}
+      {direct, ^ref, id, entry} = pending_request(client, {:call, "lookup"})
+      send_resp(ref, client, id, %{success | "content" => text ++ [image]})
+      assert {:content, [_, %{"type" => "image", "data" => ^png}]} = Task.await(direct)
+      assert_clean(client, [entry])
 
       snippet =
         DocumentationSnippet.block("docs/guides/mcp.md", "## Connect a stdio server", 1, "json")
@@ -1399,24 +1428,20 @@ defmodule ExAgent.MCP.ClientTest do
       assert %{"jsonrpc" => "2.0", "id" => 7, "result" => documented} =
                Jason.decode!(snippet.code)
 
-      generated = Task.async(fn -> tool.call.(%{}) end)
-      assert_receive {:outbound, ^client, ^ref, %{"id" => id, "method" => "tools/call"}}, 1_000
-      send_resp(ref, client, id, success)
-      assert {:ok, %{"count" => 2}} = Task.await(generated)
-
       for {result, expected} <- [
             {documented, {:ok, %{"count" => 2}}},
-            {Map.delete(documented, "content"),
-             {:error, {:result_unconfirmed, :invalid_tool_result}}},
+            {Map.delete(documented, "content"), {:unknown, :invalid_tool_result}},
             {success, {:ok, %{"count" => 2}}},
             {%{"content" => text}, {:tool_error, notice}},
             {%{success | "structuredContent" => [2]}, {:tool_error, notice}},
             {%{documented | "structuredContent" => %{"count" => "private value"}},
              {:tool_error, notice}},
             {Map.put(success, "isError", true), {:tool_error, hd(text)["text"]}},
-            {%{success | "content" => nil}, {:error, {:result_unconfirmed, :invalid_tool_result}}}
+            {%{success | "content" => nil}, {:unknown, :invalid_tool_result}}
           ] do
-        {task, ^ref, id, entry} = pending_request(client, {:call, "lookup"})
+        task = Task.async(fn -> tool.call.(%{}) end)
+        assert_receive {:outbound, ^client, ^ref, %{"id" => id, "method" => "tools/call"}}, 1_000
+        entry = Map.fetch!(:sys.get_state(client).pending, id)
         send_resp(ref, client, id, result)
         assert Task.await(task) == expected
         assert_clean(client, [entry])

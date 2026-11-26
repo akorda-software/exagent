@@ -400,12 +400,14 @@ defmodule ExAgent.MCP.ModernHTTPTest do
 
     start_finch()
     assert {:ok, client} = connect(peer)
-    assert {:ok, %{"amount" => 42}} = Client.call_tool(client, "receipt", %{"amount" => 42})
+    assert {:ok, "legacy receipt"} = Client.call_tool(client, "receipt", %{"amount" => 42})
 
     assert {:ok,
             [ask, stream, missing, structured, uncertain, %Tool{result_schema: ^output} = tool]} =
              Client.tools(client)
 
+    assert {:ok, "legacy receipt"} = Client.call_tool(client, "receipt", %{"amount" => "wrong"})
+    assert {:error, :result_unconfirmed} = Client.call_tool(client, "uncertain", %{})
     assert {:unknown, :unsupported_result_type} = ask.call.(%{})
     assert {:unknown, :unexpected_server_request} = stream.call.(%{})
     assert {:error, {:jsonrpc_error, -32601}} = missing.call.(%{})
@@ -421,7 +423,10 @@ defmodule ExAgent.MCP.ModernHTTPTest do
              "server/discover",
              "tools/list",
              "tools/call",
-             "tools/list" | List.duplicate("tools/call", 7)
+             "tools/list",
+             "tools/list",
+             "tools/call",
+             "tools/list" | List.duplicate("tools/call", 8)
            ]
 
     assert Enum.all?(journal, fn req ->
@@ -430,6 +435,38 @@ defmodule ExAgent.MCP.ModernHTTPTest do
                req.headers["mcp-method"] == req.json["method"] and
                req.json["params"]["_meta"][@caps] == %{}
            end)
+  end
+
+  test "a named July call reads routing declarations with an invalid advertised output schema" do
+    input = %{
+      "type" => "object",
+      "properties" => %{"order" => %{"type" => "string", "x-mcp-header" => "Order"}}
+    }
+
+    spec = %{
+      "name" => "receipt",
+      "inputSchema" => input,
+      "outputSchema" => %{"type" => "object", "required" => "invalid-schema"}
+    }
+
+    handler = fn %{json: %{"id" => id, "method" => method}} ->
+      result =
+        case method do
+          "server/discover" -> %{"supportedVersions" => [@version], "capabilities" => %{}}
+          "tools/list" -> %{"tools" => [spec]}
+          "tools/call" -> %{"content" => [%{"type" => "text", "text" => "received"}]}
+        end
+
+      HTTPPeer.json(id, Modern.result(result))
+    end
+
+    peer = start_supervised!({HTTPPeer, owner: self(), handler: handler})
+    start_finch()
+    assert {:ok, client} = connect(peer)
+    assert {:error, :invalid_tools} = Client.tools(client)
+    assert {:ok, "received"} = Client.call_tool(client, "receipt", %{"order" => "42"})
+    assert List.last(HTTPPeer.journal(peer)).headers["mcp-param-order"] == "42"
+    assert :ok = Client.close(client)
   end
 
   defp start_finch do

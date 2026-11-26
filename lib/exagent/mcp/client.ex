@@ -104,7 +104,6 @@ defmodule ExAgent.MCP.Client do
             controls: %{},
             execution_binding: :unbound,
             image_tools: MapSet.new(),
-            result_validators: %{},
             trace?: false,
             # Negotiated MCP revision once initialize or discovery succeeds.
             protocol_version: nil,
@@ -388,10 +387,10 @@ defmodule ExAgent.MCP.Client do
   `structuredContent` map. Other tools return text or the opted-in image
   result. Discovery rejects an invalid object schema with `{:error, :invalid_tools}`.
 
-  A JSON-RPC error returns `{:error, {:jsonrpc_error, code}}` from the generated callback,
-  except ExAgent's unconfirmed-effect code `-32004`, which returns
-  `{:unknown, :result_unconfirmed}`. Discovery returns `{:error, :unavailable}`
-  if its client process cannot be reached or exits without replying.
+  Confirmed JSON-RPC rejections return `{:error, {:jsonrpc_error, code}}`.
+  A peer reporting an uncertain effect returns `{:unknown, :result_unconfirmed}`
+  from the generated callback. Discovery returns `{:error, :unavailable}` if
+  the client process cannot be reached or exits without replying.
 
   Paginated catalogues are followed through `nextCursor`, up to
   32 pages; Streamable HTTP's `:max_tools` bounds the whole catalogue. A
@@ -406,37 +405,20 @@ defmodule ExAgent.MCP.Client do
   """
   @spec tools(GenServer.server()) :: {:ok, [ExAgent.Tool.t()]} | {:error, term()}
   def tools(client) do
-    with {:ok, entries, discovery} <- tool_catalogue(client) do
-      remember_result_validators(entries, discovery)
-      {:ok, for({_, %Tool{} = tool, _} <- entries, do: tool)}
+    with {:ok, entries} <- tool_catalogue(client, &discovered_tool/2) do
+      {:ok, for({_, %Tool{} = tool} <- entries, do: tool)}
     end
   end
 
-  defp remember_result_validators(_, %{modern?: true}), do: :ok
-
-  defp remember_result_validators(entries, discovery) do
-    validators =
-      for {name, %Tool{prepared_result_validator: {_, validator}}, _} <- entries,
-          into: %{},
-          do: {name, validator}
-
-    # The catalogue was read already. A later transport loss must not replace
-    # that confirmed response with the outcome of this local update.
-    ServerCall.read(
-      discovery.client,
-      {:remember_result_validators, discovery.generation, validators},
-      :infinity
-    )
-  end
-
-  defp tool_catalogue(client), do: tool_pages(client, nil, [], MapSet.new(), MapSet.new())
-
   @max_tool_pages 32
 
-  defp tool_pages(client, cursor, acc, names, cursors) do
+  defp tool_catalogue(client, prepare),
+    do: tool_pages(client, prepare, nil, [], MapSet.new(), MapSet.new())
+
+  defp tool_pages(client, prepare, cursor, acc, names, cursors) do
     case ServerCall.read(client, {:tools, cursor, Trace.capture()}, :infinity) do
       {:ok, specs, next, limit, discovery} ->
-        with {:ok, tools} <- map_tools(specs, discovery) do
+        with {:ok, tools} <- map_tools(specs, discovery, prepare) do
           page_names = Enum.map(tools, &elem(&1, 0))
           names_after = MapSet.union(names, MapSet.new(page_names))
           acc = [tools | acc]
@@ -449,7 +431,7 @@ defmodule ExAgent.MCP.Client do
               {:error, :discovery_limit}
 
             next == nil ->
-              {:ok, acc |> Enum.reverse() |> Enum.concat(), discovery}
+              {:ok, acc |> Enum.reverse() |> Enum.concat()}
 
             MapSet.member?(cursors, next) ->
               {:error, :invalid_tools}
@@ -458,7 +440,7 @@ defmodule ExAgent.MCP.Client do
               {:error, :discovery_limit}
 
             true ->
-              tool_pages(client, next, acc, names_after, MapSet.put(cursors, next))
+              tool_pages(client, prepare, next, acc, names_after, MapSet.put(cursors, next))
           end
         end
 
@@ -468,14 +450,11 @@ defmodule ExAgent.MCP.Client do
   end
 
   @doc """
-  Call a tool on the server by name. A known object result schema makes a
-  successful reply `{:ok, map}`. On stdio and sessionful HTTP, call `tools/1`
-  to load the result schemas for direct calls. Name-only calls without a known
-  schema return their text or opted-in image projection.
-  A reply with `isError: true` returns `{:tool_error, text}`. A complete,
-  correlated success with missing or invalid structured data returns
-  `{:tool_error, notice}`. The notice omits the rejected data and validation
-  diagnostics.
+  Call a tool on the server by name. A successful reply returns `{:ok, text}`
+  or the opted-in image projection. Empty content can project structured
+  data as JSON text. A valid reply with `isError: true` returns
+  `{:tool_error, text}`. Use a callback from `tools/1` for a map validated
+  against the discovered tool's object result schema.
 
   A missing client returns `{:error, :unavailable}`. If the client exits after
   dispatch without replying, the result is `{:error, :result_unconfirmed}`.
@@ -495,53 +474,58 @@ defmodule ExAgent.MCP.Client do
   The request's own HTTP 404 returns `{:error, :session_expired}`. A pending tool
   interrupted by another request's 404 returns
   `{:error, {:result_unconfirmed, :session_invalidated}}`.
-  Valid JSON-RPC rejections return `{:error, {:jsonrpc_error, code}}` without
-  the peer's message or data. This includes `-32004`: the peer explicitly
-  reports an uncertain effect. A generated tool returns `{:unknown, :result_unconfirmed}`.
+  Confirmed JSON-RPC rejections return `{:error, {:jsonrpc_error, code}}` with
+  just the integer code. A peer reporting an uncertain effect, with wire
+  code `-32004` or July's `10001`, gives `{:error, :result_unconfirmed}` on
+  all transports. A generated tool returns `{:unknown, :result_unconfirmed}`.
   A host tool forwarding the direct error also records an unknown outcome.
 
-  With a name listed in `:image_tools` and no known result schema, an image reply returns
+  With a name listed in `:image_tools`, an image reply returns
   `{:content, parts}` using the shapes in `ExAgent.Tool.Content`.
   With the HTTP `2026-07-28` profile, direct calls read the catalogue first
-  to obtain any declared parameter headers and result schema. Generated tools
-  use the declarations from their own discovery result.
+  to obtain any declared parameter headers. Generated tools use the routing
+  and result declarations from their own discovery result.
   """
   @spec call_tool(GenServer.server(), String.t(), map()) ::
-          {:ok, String.t() | map()}
+          {:ok, String.t()}
           | {:content, [map()]}
           | {:tool_error, String.t()}
           | {:error, term()}
   def call_tool(client, name, arguments) do
     case request_tool(client, {:call_tool, name, arguments}) do
       {:discover_routing, owner} ->
-        with {:ok, tools, _} <- tool_catalogue(owner),
-             {:ok, routing, validator} <- call_contract(tools, name) do
-          request_tool(owner, {:call_known_tool, name, arguments, routing, validator})
+        with {:ok, schemas} <- tool_catalogue(owner, &routing_schema/2),
+             {:ok, routing} <- call_routing(schemas, name) do
+          tool_receipt(request_tool(owner, {:call_known_tool, name, arguments, routing, nil}))
         end
 
       reply ->
-        reply
+        tool_receipt(reply)
     end
   end
 
-  defp call_contract(tools, name) do
-    case List.keyfind(tools, name, 0) do
-      {^name, nil, :invalid} ->
-        {:error, :invalid_request}
+  defp routing_schema(spec, _discovery), do: {:ok, spec["inputSchema"]}
 
-      {^name, %Tool{prepared_result_validator: prepared}, routing} ->
-        {:ok, routing, prepared && elem(prepared, 1)}
+  defp call_routing(schemas, name) do
+    {^name, schema} = List.keyfind(schemas, name, 0, {name, nil})
 
-      nil ->
-        {:ok, %{}, nil}
+    case Routing.declarations(schema) do
+      {:ok, routing} -> {:ok, routing}
+      {:error, _} -> {:error, :invalid_request}
     end
   end
 
-  defp request_tool(client, request) do
+  defp request_tool(client, request, trace \\ Trace.capture()) do
     client
-    |> ServerCall.call({request, Trace.capture()}, :infinity, :result_unconfirmed)
+    |> ServerCall.call({request, trace}, :infinity, :result_unconfirmed)
     |> Protocol.validate_tool_result()
   end
+
+  defp tool_receipt({:error, {:jsonrpc_error, code}} = reply) do
+    if code == Protocol.unconfirmed_effect_code(), do: {:error, :result_unconfirmed}, else: reply
+  end
+
+  defp tool_receipt(reply), do: reply
 
   @doc """
   Shut down. HTTP makes a bounded DELETE when sessionful. A missing client returns
@@ -846,16 +830,6 @@ defmodule ExAgent.MCP.Client do
   end
 
   def handle_call(
-        {:remember_result_validators, generation, validators},
-        _from,
-        %{ready: true, generation: generation} = state
-      ) do
-    {:reply, :ok, %{state | result_validators: validators}}
-  end
-
-  def handle_call({:remember_result_validators, _, _}, _from, state), do: {:reply, :ok, state}
-
-  def handle_call(
         {{:call_tool, name, arguments}, trace},
         from,
         %{http: http, ready: true} = state
@@ -869,12 +843,12 @@ defmodule ExAgent.MCP.Client do
         {:reply, {:discover_routing, self()}, state}
 
       true ->
-        call_http(state, from, trace, name, arguments, %{}, state.result_validators[name])
+        call_http(state, from, trace, name, arguments, %{}, nil)
     end
   end
 
   def handle_call({{:call_tool, name, arguments}, trace}, from, %__MODULE__{ready: true} = state) do
-    call_stdio(state, from, trace, name, arguments, state.result_validators[name])
+    call_stdio(state, from, trace, name, arguments, nil)
   end
 
   def handle_call(
@@ -1098,14 +1072,16 @@ defmodule ExAgent.MCP.Client do
       monitor = Process.monitor(elem(from, 0))
       timer = :erlang.start_timer(state.timeout, self(), {:request_timeout, id})
       trace = if state.trace?, do: trace
-      span = Trace.start_client(trace, method, params, id, state.protocol_version, :stdio)
+
+      {span, owned_span} =
+        Trace.dispatch_client(trace, method, params, id, state.protocol_version, :stdio)
 
       pending = %{
         from: from,
         method: method,
         monitor: monitor,
         timer: timer,
-        span: span,
+        span: owned_span,
         image?: image_request?(state, method, params),
         result_validator: validator
       }
@@ -1286,10 +1262,13 @@ defmodule ExAgent.MCP.Client do
 
         discovery = %{
           client: self(),
-          generation: state.generation,
           binding: state.execution_binding,
           image_tools: state.image_tools,
-          modern?: state.protocol_version == Modern.version()
+          modern?: state.protocol_version == Modern.version(),
+          trace:
+            if(state.trace?,
+              do: {state.protocol_version, if(state.http, do: :http, else: :stdio)}
+            )
         }
 
         {:ok, ExAgent.Retention.detach_slices(tools), page, state.http && state.http.max_tools,
@@ -1330,10 +1309,10 @@ defmodule ExAgent.MCP.Client do
 
   defp transport_receipt(reply), do: reply
 
-  defp map_tools(specs, discovery) do
+  defp map_tools(specs, discovery, prepare) do
     Enum.reduce_while(specs, {:ok, []}, fn %{"name" => name} = spec, {:ok, acc} ->
-      case discovered_tool(spec, discovery) do
-        {:ok, tool, routing} -> {:cont, {:ok, [{name, tool, routing} | acc]}}
+      case prepare.(spec, discovery) do
+        {:ok, value} -> {:cont, {:ok, [{name, value} | acc]}}
         {:error, :invalid_tools} = error -> {:halt, error}
       end
     end)
@@ -1350,12 +1329,11 @@ defmodule ExAgent.MCP.Client do
       {:ok, routing} ->
         with {:ok, validator} <- result_validator(spec, discovery.modern?) do
           image? = MapSet.member?(discovery.image_tools, name)
-          tool = build_tool(spec, discovery, routing, validator, image?)
-          {:ok, tool, routing}
+          {:ok, build_tool(spec, discovery, routing, validator, image?)}
         end
 
       {:error, _} ->
-        {:ok, nil, :invalid}
+        {:ok, nil}
     end
   end
 
@@ -1373,15 +1351,15 @@ defmodule ExAgent.MCP.Client do
   defp result_validator(_, _), do: {:ok, nil}
 
   defp build_tool(spec, discovery, routing, validator, image?) do
-    client = discovery.client
+    %{client: client, trace: trace} = discovery
     legacy_spec = Map.delete(spec, "outputSchema")
-    legacy_call = &call_discovered_tool(client, &1, &2, routing, nil)
+    legacy_call = &call_discovered_tool(client, &1, &2, routing, nil, trace)
 
     legacy = Protocol.to_tool(legacy_spec, legacy_call, discovery.binding)
     legacy = if image?, do: %{legacy | result_mode: :multimodal}, else: legacy
 
     if validator do
-      call = &call_discovered_tool(client, &1, &2, routing, validator)
+      call = &call_discovered_tool(client, &1, &2, routing, validator, trace)
       tool = Protocol.to_tool(spec, call, discovery.binding)
       schema = tool.result_schema
 
@@ -1396,11 +1374,13 @@ defmodule ExAgent.MCP.Client do
     end
   end
 
-  defp call_discovered_tool(client, name, args, routing, validator) do
-    uncertain_code = Protocol.unconfirmed_effect_code()
-
-    case request_tool(client, {:call_known_tool, name, args, routing, validator}) do
-      {:error, {:jsonrpc_error, ^uncertain_code}} -> {:unknown, :result_unconfirmed}
+  defp call_discovered_tool(client, name, args, routing, validator, trace) do
+    Trace.tool_call(trace, name, fn span ->
+      request_tool(client, {:call_known_tool, name, args, routing, validator}, span)
+    end)
+    |> tool_receipt()
+    |> case do
+      {:tool_result_schema_error, _} -> {:tool_error, Tool.Result.schema_error()}
       {:error, {:result_unconfirmed, cause}} -> {:unknown, cause}
       {:error, :result_unconfirmed} -> {:unknown, :result_unconfirmed}
       reply -> reply
@@ -1408,7 +1388,7 @@ defmodule ExAgent.MCP.Client do
   end
 
   defp fail_all(state, reason) do
-    state = %{state | ready: false, buffer: "", result_validators: %{}}
+    state = %{state | ready: false, buffer: ""}
 
     Enum.reduce(Map.keys(state.pending), state, fn id, state ->
       finish_pending(state, id, {:error, {:result_unconfirmed, reason}})
@@ -1453,7 +1433,7 @@ defmodule ExAgent.MCP.Client do
         worker: worker,
         worker_monitor: worker_monitor,
         dispatch_gate: Map.get(config, :dispatch_gate),
-        trace_context: trace,
+        trace_context: Trace.parent_context(trace),
         deadline: deadline
       }
 

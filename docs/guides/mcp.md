@@ -154,7 +154,7 @@ JSON-RPC parse error (`-32700`).
   returns the same flag with a fixed message and no structured value. An unknown tool or
   malformed `tools/call` uses JSON-RPC `-32602`. A failed result hook,
   withheld confirmed result or response over the budget returns `-32603`.
-  ExAgent reserves `-32004` for an unconfirmed outcome, including deferral,
+  The legacy wire code `-32004` marks an unconfirmed outcome, including deferral,
   a tool reporting uncertainty, worker loss, or a deadline after admission.
   A deadline or session expiry while waiting for elicitation ends the call
   before invocation with `-32603`.
@@ -397,10 +397,10 @@ session expired and the client is still `:not_ready`, call `reconnect/1` first.
 An advertised `outputSchema` with `"type": "object"` becomes the discovered
 tool's `result_schema`. A successful callback returns `{:ok, map}` after
 validating the peer's `structuredContent`. The structured value takes
-precedence over accompanying text and the `:image_tools` setting. On stdio
-and sessionful HTTP, call `Client.tools/1` before using `Client.call_tool/3`
-with the learned schemas. The July HTTP profile reads the catalogue for
-direct calls. A discovered callback keeps the schema from its own discovery.
+precedence over accompanying text and the `:image_tools` setting. The
+callback keeps the schema from its own discovery. A direct `Client.call_tool/3`
+projects text or opted-in images before and after discovery. The July HTTP
+profile reads the catalogue to resolve parameter headers for a named call.
 
 For MCP `2025-06-18` over stdio, a structured-only reply still includes a
 `content` array. Here the tool's `outputSchema` requires an integer
@@ -417,19 +417,22 @@ For MCP `2025-06-18` over stdio, a structured-only reply still includes a
 }
 ```
 
-After discovery, this returns `{:ok, %{"count" => 2}}`. Without
-`content`, the reply is incomplete. The direct call returns
+The discovered callback returns `{:ok, %{"count" => 2}}`. A call by name
+returns `{:ok, ~s({"count":2})}`. Without `content`, the reply is incomplete.
+The direct call returns
 `{:error, {:result_unconfirmed, :invalid_tool_result}}`. Reconcile the
 remote outcome before repeating an effect.
 [Reconcile a persisted effect](durability-and-approvals.md#reconcile-an-effect)
 
-With a declared schema, a complete success with missing, non-object or
-invalid structured data produces a confirmed `{:tool_error, notice}`.
-The fixed notice omits the payload and validation errors. A valid remote
-`isError: true` response returns the peer's error text. Discovery returns
-`{:error, :invalid_tools}` for an invalid advertised object schema.
+For a discovered tool with a declared object schema, a complete success
+with missing, non-object or invalid structured data produces a confirmed
+`{:tool_error, notice}`. The fixed notice omits the payload and validation
+errors. A valid remote `isError: true` response returns the peer's error
+text. Discovery returns `{:error, :invalid_tools}` for an invalid advertised
+object schema.
 
-Without a known object schema, tool results reach the model as text. Images, audio, binary
+Calls by name and discovered tools without an object schema use the text
+projection by default. Images, audio, binary
 resources and resource links become short notices with their type, size or
 URI. Embedded text resources keep their text. The `:image_tools` option
 preserves successful text and image blocks for the named tools.
@@ -587,6 +590,10 @@ The server tool worker runs under the resulting server span.
 The client and Plug default to `trace: false`. MCP propagation excludes
 baggage. Spans use MCP operation names and attributes. They exclude headers,
 session IDs, peer-supplied string IDs, arguments, results and error messages.
+For a discovered tool's local result schema rejection, the client span
+sets `error.type` to `tool_result_schema_mismatch`. The
+`mcp.tool.result_schema.reason` attribute is one of `missing_structured_content`,
+`invalid_structured_content` or `schema_mismatch`.
 The authenticated MCP trace is independent of any HTTP tracing set up by the
 host. [OTel MCP conventions](https://github.com/open-telemetry/semantic-conventions-genai/blob/v0.1.0/docs/gen-ai/mcp.md)
 
@@ -600,22 +607,30 @@ can also receive its exit signal.
 
 For `call_tool/3`, a known cause of uncertainty is part of the receipt.
 The discovered tool translates the same receipt into an unknown outcome.
-A host tool forwarding the direct error code `-32004` also records an unknown
-effect in its continuation. Reconcile the remote effect before another attempt. Neither transport
-automatically repeats an unconfirmed command.
+A host tool forwarding a direct uncertainty receipt also records an unknown
+effect in its continuation. Reconcile the remote effect before another
+attempt.
 
 | Observation | Direct tool call | Discovered tool callback |
 |---|---|---|
 | Missing owner before dispatch | `{:error, :unavailable}` | `{:error, :unavailable}` |
 | Owner lost after dispatch | `{:error, :result_unconfirmed}` | `{:unknown, :result_unconfirmed}` |
+| Rotating credential request rejected before upload | `{:error, {:mcp_headers, cause}}` | `{:error, {:mcp_headers, cause}}` |
 | Rotating credential request times out before upload | `{:error, :http_pre_dispatch_timeout}` | `{:error, :http_pre_dispatch_timeout}` |
 | Request timed out after dispatch | `{:error, {:result_unconfirmed, :timeout}}` | `{:unknown, :timeout}` |
-| Complete, correlated reply violates the discovered result schema | `{:tool_error, notice}` | `{:tool_error, notice}` |
+| Complete, correlated success with a valid object result | Text or opted-in images | `{:ok, map}` with a discovered object schema |
+| Complete, correlated success with nonempty valid content and invalid data for the discovered object schema | Text or opted-in images | `{:tool_error, notice}` |
 | Malformed tool content | `{:error, {:result_unconfirmed, :invalid_tool_result}}` | `{:unknown, :invalid_tool_result}` |
-| Legacy peer reports an uncertain effect (ExAgent code `-32004`) | `{:error, {:jsonrpc_error, -32004}}` | `{:unknown, :result_unconfirmed}` |
-| July peer reports an uncertain effect (ExAgent code `10001`) | `{:error, :result_unconfirmed}` | `{:unknown, :result_unconfirmed}` |
+| Peer reports an uncertain effect (legacy wire code `-32004` or July wire code `10001`) | `{:error, :result_unconfirmed}` | `{:unknown, :result_unconfirmed}` |
 | Confirmed JSON-RPC rejection | `{:error, {:jsonrpc_error, code}}` | `{:error, {:jsonrpc_error, code}}` |
-| Confirmed `isError: true` | `{:tool_error, text}` | `{:tool_error, text}` |
+| Confirmed wire-valid `isError: true` | `{:tool_error, text}` | `{:tool_error, text}` |
+
+`MCP.Server.handle/4` and `MCP.Server.close/3` also return
+`{:error, :unavailable}` before dispatch and
+`{:error, :result_unconfirmed}` if they lose a dispatched command's reply.
+The Plug returns HTTP 503 for an unavailable owner. A legacy RPC with an ID
+receives `-32004` if its reply is lost. DELETE reports a lost acknowledgement
+as HTTP 500.
 
 The same uncertainty tag covers an unreadable matching JSON-RPC response,
 duplicate keys, interrupted stdio writes, EOF, oversized frames, client
@@ -651,8 +666,9 @@ A stale pooled connection can fail after upload starts. A suitable Finch
 - `Client.close/1` closes owned transport resources. The application owns the
   external server, credentials and any external effects.
 
-Calling `Client.call_tool/3` directly is transport IO and bypasses the agent's
-approval boundary. Use generated tools in the agent for ordinary guarded calls.
+Calling `Client.call_tool/3` or a discovered callback directly is transport
+IO. Use discovered tools through the agent for its approval and permission
+checks.
 
 ## Resume an approved MCP call
 

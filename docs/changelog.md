@@ -52,11 +52,20 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   [Migration](guides/migration.md#version-guardrail-policies-for-c7)
 
 - MCP discovery imports object `outputSchema` declarations. A successful
-  result returns the validated map. Invalid structured data in a complete,
+  discovered tool callback returns the validated map. Invalid structured data in a complete,
   correlated result yields a confirmed `:tool_error`. Lost acknowledgements
   remain uncertain. New C7 bindings include the schema. Earlier MCP bindings
   retain their text or image projection.
   [Migration](guides/migration.md#consume-mcp-structured-results)
+
+- MCP clients return `{:error, :result_unconfirmed}` for a peer's uncertain
+  effect in stdio and both Streamable HTTP profiles. Match this receipt in
+  place of the legacy `-32004` error. Server `handle/4` and `close/3` return
+  typed receipts for owner absence or acknowledgement loss. Named calls
+  always project text or opted-in images. Use the discovered callback for a
+  schema-validated map. Its client span records a bounded schema rejection.
+  [Acknowledgement migration](guides/migration.md#handle-process-and-mcp-acknowledgements)
+  [Result migration](guides/migration.md#consume-mcp-structured-results)
 
 - `Tool.new/1` accepts only public fields. Use the MCP, Sandbox and
   delegation constructors for adapter bindings. HexDocs and usage rules

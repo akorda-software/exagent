@@ -61,7 +61,8 @@ defmodule ExAgent.MCP.Server do
   @type session :: binary() | nil
   @type reply ::
           {:ok, session(), map() | nil}
-          | {:error, :session_required | :unknown_session | :capacity}
+          | {:error,
+             :session_required | :unknown_session | :capacity | :unavailable | :result_unconfirmed}
 
   @doc "Start the session and call owner. Invalid options raise before the process starts."
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -166,6 +167,10 @@ defmodule ExAgent.MCP.Server do
   Handle one decoded message. Pass `nil` for the first session ID and use the
   returned ID on subsequent calls. A nil response acknowledges a notification
   or a cancelled request. Supply the authenticated principal on every call.
+
+  If the owner cannot receive the message, returns `{:error, :unavailable}`.
+  Losing the owner after dispatch returns `{:error, :result_unconfirmed}`.
+  Reconcile any possible effect before sending another command.
   """
   @spec handle(GenServer.server(), session(), term(), term()) :: reply()
   def handle(server, session, message, actor),
@@ -173,7 +178,13 @@ defmodule ExAgent.MCP.Server do
 
   @doc false
   def handle_stream(server, session, message, actor, stream, trace \\ nil),
-    do: GenServer.call(server, {:message, session, actor, message, stream, trace}, :infinity)
+    do:
+      ServerCall.call(
+        server,
+        {:message, session, actor, message, stream, trace},
+        :infinity,
+        :result_unconfirmed
+      )
 
   @doc false
   def handle_stateless(server, %{"id" => id} = message, actor, parameter_headers, trace \\ nil) do
@@ -194,13 +205,22 @@ defmodule ExAgent.MCP.Server do
     end
   end
 
-  @doc "Close a principal's session, stopping any active calls."
+  @doc """
+  Close a principal's session, stopping any active calls.
+
+  An owner unavailable before dispatch returns `{:error, :unavailable}`.
+  Losing the acknowledgement after dispatch returns `{:error, :result_unconfirmed}`,
+  including when the five-second wait expires.
+  """
   @spec close(GenServer.server(), binary(), term()) ::
-          :ok | {:error, :unknown_session | :session_required}
-  def close(server, session, actor), do: GenServer.call(server, {:close, session, actor})
+          :ok
+          | {:error, :unknown_session | :session_required | :unavailable | :result_unconfirmed}
+  def close(server, session, actor),
+    do: ServerCall.call(server, {:close, session, actor}, 5_000, :result_unconfirmed)
 
   @doc false
-  def check_session(server, sid, actor), do: GenServer.call(server, {:check_session, sid, actor})
+  def check_session(server, sid, actor),
+    do: ServerCall.read(server, {:check_session, sid, actor}, 5_000)
 
   @doc """
   Export a one-shot agent as a function tool accepting a string `prompt`.
