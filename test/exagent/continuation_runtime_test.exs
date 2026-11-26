@@ -2408,7 +2408,8 @@ defmodule ExAgent.ContinuationRuntimeTest do
     token = error.partial.continuation_checkpoint
     assert token["command"]["operation"] == "begin_effect"
 
-    assert {:ok, %{status: :uncertain, record: current}} =
+    assert {:ok,
+            %{status: :cancelled, record: current, effects: [%{kind: :model, state: :uncertain}]}} =
              Continuation.get(store, cfg.id, diagnostics: true)
 
     assert {:ok, %{replayed: true, record: ^current, receipt: receipt}} =

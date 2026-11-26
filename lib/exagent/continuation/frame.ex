@@ -735,11 +735,12 @@ defmodule ExAgent.Continuation.Frame do
 
   @doc false
   def host_closable11?(record) do
-    root = record["execution"]["progress"]["runtime"]
+    execution = record["execution"]
+    root = execution["progress"]["runtime"]
 
     root["frame_version"] == 11 and
-      Enum.all?(record["execution"]["effects"], fn {_, e} ->
-        e["state"] == "confirmed" and e["outcome"]["status"] != "unknown"
+      not Enum.any?(execution["effects"], fn {id, effect} ->
+        Retry.active_uncertain?(execution, id, effect)
       end) and
       Enum.all?(root["tool_batches"], fn {_, b} ->
         Enum.all?(b["calls"], fn {_, c} -> c["state"] in ~w(settled blocked) end)
@@ -780,12 +781,13 @@ defmodule ExAgent.Continuation.Frame do
 
   @doc false
   def branch_drained?(record, branch) do
-    root = record["execution"]["progress"]["runtime"]
+    execution = record["execution"]
+    root = execution["progress"]["runtime"]
 
     root["frame_version"] in [10, 11] and
-      Enum.all?(record["execution"]["effects"], fn {_, e} ->
-        branch_id11(root, e["intent"]["payload"]["run_id"]) != branch or
-          (e["state"] == "confirmed" and e["outcome"]["status"] != "unknown")
+      not Enum.any?(execution["effects"], fn {id, effect} ->
+        branch_id11(root, effect["intent"]["payload"]["run_id"]) == branch and
+          Retry.active_uncertain?(execution, id, effect)
       end) and
       Enum.all?(root["tool_batches"], fn {_, b} ->
         branch_id11(root, b["run_id"]) != branch or
@@ -849,12 +851,13 @@ defmodule ExAgent.Continuation.Frame do
   # Trusted CAS inputs certify persisted phases, not a live worker/PID drain.
   @doc false
   def call_fatal_closable10?(record) do
-    root = record["execution"]["progress"]["runtime"]
+    execution = record["execution"]
+    root = execution["progress"]["runtime"]
 
     root["frame_version"] in [10, 11] and root["frontier"]["reason"] == "fatal" and
       is_map(ToolEvidence.selected_call_fatal10(record)) and
-      Enum.all?(record["execution"]["effects"], fn {_, effect} ->
-        effect["state"] == "confirmed" and effect["outcome"]["status"] != "unknown"
+      not Enum.any?(execution["effects"], fn {id, effect} ->
+        Retry.active_uncertain?(execution, id, effect)
       end) and
       Enum.all?(root["tool_batches"], fn {_, batch} ->
         Enum.all?(batch["calls"], fn {_, call} ->
@@ -905,7 +908,8 @@ defmodule ExAgent.Continuation.Frame do
   end
 
   defp node_evidence10?(record, id, child) do
-    root = record["execution"]["progress"]["runtime"]
+    execution = record["execution"]
+    root = execution["progress"]["runtime"]
     frame = child["frame"]
 
     true =
@@ -972,18 +976,9 @@ defmodule ExAgent.Continuation.Frame do
 
         model_accounting10?(op, model, Enum.at(messages, p["history_index"])) and
           if index == 0 do
-            p["history_index"] === 1
+            is_nil(p["retry_of"]) and p["history_index"] === 1
           else
-            previous = Enum.at(models, index - 1)
-            prior = previous["intent"]
-            batch = root["tool_batches"][ToolEvidence.key(id, prior["call_id"])]
-            output = root["output_resolutions"][prior["call_id"]]
-
-            previous["state"] == "confirmed" and
-              (not is_nil(batch["consumption"]) or output["decision"] == "retry") and
-              p["history_index"] === prior["payload"]["history_index"] + 2 and
-              p["request_data"]["model_state_hash"] ===
-                previous["outcome"]["data"]["model_state_hash"]
+            follows_model10?(p, Enum.at(models, index - 1), id, root)
           end
       end)
 
@@ -994,7 +989,14 @@ defmodule ExAgent.Continuation.Frame do
         p = model["intent"]["payload"]
         data = p["request_data"]
 
-        Record.exact?(p, ~w(phase run_id step history_index request_data)) and
+        retry_fields =
+          if is_binary(p["retry_of"]) and
+               Retry.plans(execution)[p["retry_of"]]["new_request_id"] ===
+                 model["intent"]["call_id"],
+             do: ~w(retry_of idempotency_key),
+             else: []
+
+        Record.exact?(p, ~w(phase run_id step history_index request_data) ++ retry_fields) and
           ExAgent.Continuation.RequestData.valid10?(data) and
           data["model_ref"] === child["model_ref"] and
           ExAgent.Retention.executable?(Enum.take(messages, p["history_index"])) and
@@ -1031,6 +1033,16 @@ defmodule ExAgent.Continuation.Frame do
         output = root["output_resolutions"][model["intent"]["call_id"]]
 
         cond do
+          not confirmed ->
+            status = child["status"]
+
+            (status == "running" or
+               (not is_nil(Retry.model_plan(execution, frame)) and
+                  (status == "cancelled" or
+                     (status == "failed" and branch_failure11?(root, id, child))))) and
+              frame["cursor"] == "request" and p["history_index"] == length(messages) and
+              is_nil(batch)
+
           child["status"] == "failed" ->
             terminal =
               (is_nil(batch) and
@@ -1047,12 +1059,12 @@ defmodule ExAgent.Continuation.Frame do
                    (frame["cursor"] == "response" and is_nil(batch) and
                       length(messages) in [p["history_index"] + 1, p["history_index"] + 2]))
 
-            confirmed and (terminal or branch)
+            terminal or branch
 
           child["status"] == "completed" ->
             response = Enum.at(messages, p["history_index"])
 
-            confirmed and frame["cursor"] == "finish" and is_nil(batch) and
+            frame["cursor"] == "finish" and is_nil(batch) and
               if is_nil(output) do
                 length(messages) == p["history_index"] + 1 and
                   response.parts != [] and
@@ -1062,10 +1074,6 @@ defmodule ExAgent.Continuation.Frame do
                 output["decision"] == "succeeded" and
                   length(messages) == p["history_index"] + 2
               end
-
-          not confirmed ->
-            child["status"] == "running" and frame["cursor"] == "request" and
-              p["history_index"] == length(messages) and is_nil(batch)
 
           not is_nil(batch["consumption"]) ->
             frame["cursor"] == "request" and child["status"] in ~w(running suspended cancelled) and
@@ -1084,6 +1092,27 @@ defmodule ExAgent.Continuation.Frame do
               length(messages) == p["history_index"] + 1
         end
     end
+  end
+
+  defp follows_model10?(
+         %{"retry_of" => original},
+         %{"state" => "running", "intent" => prior},
+         id,
+         _
+       ) do
+    request = prior["call_id"]
+    original == journal_id(id, request, "model", request)
+  end
+
+  defp follows_model10?(p, previous, id, root) do
+    prior = previous["intent"]
+    batch = root["tool_batches"][ToolEvidence.key(id, prior["call_id"])]
+    output = root["output_resolutions"][prior["call_id"]]
+
+    previous["state"] == "confirmed" and
+      (not is_nil(batch["consumption"]) or output["decision"] == "retry") and
+      p["history_index"] === prior["payload"]["history_index"] + 2 and
+      p["request_data"]["model_state_hash"] === previous["outcome"]["data"]["model_state_hash"]
   end
 
   # Preserve the established empty/absent snapshot projection; once any observed

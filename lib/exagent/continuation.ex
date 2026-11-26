@@ -376,7 +376,7 @@ defmodule ExAgent.Continuation do
 
   A claimed record with an admitted intent or callback whose outcome is
   unconfirmed reports `:executing`, even after the worker exits and until
-  recovery. A closed workflow can still show a model intent as `:uncertain`
+  recovery. A closed run can still show a model intent as `:uncertain`
   in `:effects`. The run itself reports `:cancelled` or `:expired`.
   """
   @spec get(Store.scoped(), String.t(), keyword()) :: {:ok, run_details()} | {:error, term()}
@@ -434,17 +434,17 @@ defmodule ExAgent.Continuation do
 
   With a logical ID, the decision is `:cancel` or `:expire` and the options
   are `:record_id`, `:revision`, `:operation_id`, `:actor`, `:authorize`
-  (required) and `:diagnostics`. Cancel closes a ready, claimed or pending run
-  (`:uncertain` when an intent, callback or external deferral is still
-  unconfirmed); expire closes a ready or pending run whose deadline passed.
+  (required) and `:diagnostics`. Cancel can fence a ready, claimed or pending run.
+  It can also close a recovered run with only model requests unconfirmed.
+  Unconfirmed tools, callbacks and external deferrals keep the run `:uncertain`.
+  Expire closes a ready or pending run whose deadline passed.
   A run that cancel or expire left `:uncertain` ends `:cancelled` or `:expired`
   once its uncertainty is resolved: it is never offered for resume again.
 
-  A Composition or Flow can also close when its only unconfirmed work is
-  model requests. Cancel accepts an executing or recovered run. Expire
-  requires a passed deadline and, for an executing run, prior recovery.
-  The journal retains the uncertain intents and the confirmed steps. The
-  workflow's `resume/3` reads the terminal and its partial result.
+  Cancellation retains the uncertain model intents and their unknown cost.
+  In a conversation it removes the provisional turn. A Composition or Flow
+  can also expire from recovered model-only uncertainty after its deadline.
+  A workflow's `resume/3` reads the terminal and its confirmed steps.
 
   Requests read by one `pending/2` call can be decided in any order: each binds
   its record ID, approval ID and payload hash rather than the whole revision,
@@ -1025,10 +1025,13 @@ defmodule ExAgent.Continuation do
     _ -> {:error, invalid(operation)}
   end
 
-  # Workflows accept terminal model evidence. Tool and callback recovery use
-  # different journal boundaries and cannot be submitted as model evidence.
-  defp administrative_kind(%{"record_version" => 2}, operation)
-       when operation in [:reconcile, :retry_effect, :acknowledge_history],
+  defp administrative_kind(%{"record_version" => 2}, :reconcile),
+    do: {:error, :unsupported_operation}
+
+  defp administrative_kind(
+         %{"execution" => %{"progress" => %{"runtime" => %{"frame_version" => 10}}}},
+         :acknowledge_history
+       ),
        do: {:error, :unsupported_operation}
 
   defp administrative_kind(_, _), do: :ok
@@ -1133,7 +1136,15 @@ defmodule ExAgent.Continuation do
   A key's delivery to the tool context or Model callback/provider is not a claim
   that the external service deduplicates it, especially if the first call had no
   key. Context-free tools and unsupported Model transports reject retry before IO.
+
+  Flow also supports this operation for recovered branch model intents. Pass
+  the ready reply's reference to `ExAgent.Coordination.Flow.resume/3`. It sends
+  the saved request through a new intent, with prior confirmed work restored.
+  Composition and Flow tool intent retries return `{:error, :unsupported_operation}`
+  for a valid effect binding.
   """
+  @spec retry_effect(Store.scoped(), String.t(), retry_binding(), keyword()) ::
+          {:ok, admin_reply()} | {:error, term()}
   def retry_effect(store, id, binding, opts) do
     {allowed, required} = @administrative_options.retry_effect
     opts = Options.validate!(opts, "Continuation.retry_effect", allowed, required)
@@ -1428,8 +1439,9 @@ defmodule ExAgent.Continuation do
   @doc """
   Delete eligible terminal records from one bounded page in the trusted namespace.
   Returns one `t:prune_result/0` per considered record and the next cursor.
-  Active and `:uncertain` runs are retained. A cancelled or expired workflow
-  with only unconfirmed model intents is eligible. Stop admissions and writers
+  Active and `:uncertain` runs are retained. A cancelled run or an expired
+  workflow with only unconfirmed model intents is eligible unless a retry's
+  historical uncertainty is still retained. Stop admissions and writers
   before using this to remove a namespace, since writes are per record.
   `before` is an exclusive UTC-millisecond retention cutoff. Actor is host supplied.
   Each delete uses an operation ID that is free in the scanned revision. Options

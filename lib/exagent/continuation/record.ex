@@ -772,8 +772,7 @@ defmodule ExAgent.Continuation.Record do
       nullable_timestamp?(e["deadline_at"]) and nullable_timestamp?(e["expires_at"]) and
       exact?(
         e["progress"],
-        ~w(runtime active_budget) ++
-          if(Map.has_key?(e["progress"], "approvals"), do: ["approvals"], else: [])
+        ~w(runtime active_budget) ++ structural_progress_keys(e["progress"], durable_version)
       ) and
       is_map(e["progress"]["active_budget"]) and Budget.valid?(e["progress"]["active_budget"]) and
       approvals?(e) and effects?(e["effects"]) and no_deferrals?(e["effects"]) and
@@ -810,6 +809,15 @@ defmodule ExAgent.Continuation.Record do
   end
 
   def execution?(_), do: false
+
+  defp structural_progress_keys(progress, version) do
+    optional =
+      if version == 11,
+        do: ~w(approvals effect_retries historical_retention_ack),
+        else: ["approvals"]
+
+    Enum.filter(optional, &Map.has_key?(progress, &1))
+  end
 
   defp execution_fields?(%{"pause_trace" => ids} = e, fields) do
     e["state"] in ~w(pending ready) and OpenTelemetry.valid_span_ids?(ids) and
@@ -916,11 +924,11 @@ defmodule ExAgent.Continuation.Record do
           ExAgent.Continuation.Retry.active_uncertain?(e, id, effect)
         end)
 
-  # Closing a workflow may retain model intents as evidence. An unconfirmed
-  # tool, selector, merge or tool callback still blocks closure and deletion.
-  def model_only_uncertainty?(%{"execution_version" => 2} = e) do
+  # Closing a run may retain model intents as evidence. An unconfirmed tool,
+  # selector, merge or tool callback still blocks closure and deletion.
+  def model_only_uncertainty?(%{"effects" => effects} = e) when is_map(effects) do
     not callback_uncertain?(e) and
-      case Enum.filter(e["effects"], fn {id, effect} ->
+      case Enum.filter(effects, fn {id, effect} ->
              ExAgent.Continuation.Retry.active_uncertain?(e, id, effect)
            end) do
         [] -> false
@@ -929,6 +937,16 @@ defmodule ExAgent.Continuation.Record do
   end
 
   def model_only_uncertainty?(_), do: false
+
+  def recovered_model_uncertainty?(%{"state" => "uncertain"} = e), do: model_only_uncertainty?(e)
+  def recovered_model_uncertainty?(_), do: false
+
+  def closed_effects?(e) do
+    not unresolved?(e) or
+      ((e["state"] == "cancelled" or
+          (e["state"] == "expired" and e["execution_version"] == 2)) and
+         model_only_uncertainty?(e))
+  end
 
   defp callback_uncertain?(%{
          "progress" => %{"runtime" => %{"frame_version" => durable_version} = root}
@@ -1115,10 +1133,7 @@ defmodule ExAgent.Continuation.Record do
           not ExAgent.Continuation.Retry.retired?(e, id)
       end)
 
-  defp state_consistent?(%{"state" => state} = e) when state in ~w(cancelled expired),
-    do: not unresolved?(e) or model_only_uncertainty?(e)
-
-  defp state_consistent?(e), do: not unresolved?(e)
+  defp state_consistent?(e), do: closed_effects?(e)
 
   def reference?(r) when is_map(r),
     do: exact?(r, ~w(id version)) and text?(r["id"]) and text?(r["version"])

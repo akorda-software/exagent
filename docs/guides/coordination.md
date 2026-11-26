@@ -565,6 +565,36 @@ With a verified terminal response and portable model state, call
 `Continuation.reconcile_model/5`. Resume with the reference it returns
 when the run is ready. [Reconciliation](durability-and-approvals.md#reconcile-an-effect)
 
+If the response is unavailable, Flow can retry one eligible branch model
+intent. Select its binding from `Continuation.get/2` after recovery.
+Choose a fresh operation ID and a nonsecret idempotency key for the retry.
+Reuse the key if a prior attempt carried one. The operator accepts that
+the first request may also have incurred a charge.
+
+```elixir
+{:ok, info} = Continuation.get(store, id)
+binding = Enum.find(info.retryable_effects, &(&1.effect_id == effect_id))
+
+case Continuation.retry_effect(store, id, binding,
+       operation_id: retry_id,
+       actor: actor,
+       authorize: authorize,
+       idempotency_key: key,
+       accept_duplicate_risk: true
+     ) do
+  {:ok, %{status: :ready, continuation: reference}} ->
+    Flow.resume(flow, reference, continuation: config)
+
+  other ->
+    other
+end
+```
+
+Resume sends the saved request once under a new intent and claim. Confirmed
+branches and tool results remain in the journal. The retired attempt counts
+as an admitted request and its cost remains unknown. Before pruning that
+journal, use `Continuation.acknowledge_history/3` with the evidence hash.
+
 If only model intents remain unconfirmed, `:cancel` or `:expire` can close
 the workflow while retaining its confirmed steps. Expiry requires a passed
 deadline. Use the terminal reference from `get/2` to read the partial result.

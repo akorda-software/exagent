@@ -1730,12 +1730,15 @@ exige `:stop` o `:tool_calls` antes de actualizar el registro.
 `reconcile` es `:ready`). El claim solo parte de `ready`. Una decisión parcial mantiene `pending`
 y la última pasa a `ready`. Un deny es por llamada y no termina el run, tampoco en registros 2.x
 pendientes: la llamada reanudada devuelve `:denied` con el mensaje y el modelo continúa; `denied`
-solo se lee de registros 2.x. `cancel` puede cerrar `ready`, `claimed` o
-`pending`. `expire` requiere una fecha límite vencida y parte de `ready`
-o `pending`. Una tool, un callback o una diferida `:external` sin confirmar
-deja el registro incierto. Frame10/11 permite terminar además un registro
-recuperado con incertidumbre solo de modelo. Conserva los intents abiertos,
-el uso desconocido y los pasos confirmados. En Frame3, una diferida
+solo se lee de registros 2.x. `cancel` puede cerrar `ready`, `claimed`,
+`pending` o `uncertain` cuando solo faltan respuestas de modelo. `expire`
+requiere una fecha límite vencida y parte de `ready` o `pending`. Frame10/11
+también admite expirar con incertidumbre solo de modelo tras recuperar el
+claim. Una tool, un callback o una diferida `:external` sin confirmar
+deja el registro incierto. El cierre conserva los intents de modelo y su
+uso desconocido. El CAS del Server recorta el turno provisional y preserva
+las filas aceptadas, incluso si el outcome de modelo confirma antes del
+cierre. En Frame3, una diferida
 `:external` cancelada o caducada aún admite `supply_result`, que la
 confirma. Ese cierre es definitivo para el run: el último recibo `cancel`/`expire` del run vigente
 sin un `claim` posterior (`Record.closing/1`) hace que `reconcile`, `reconcile_model` y
@@ -1743,6 +1746,12 @@ sin un `claim` posterior (`Record.closing/1`) hace que `reconcile`, `reconcile_m
 `retry_effect` devuelva `:invalid_transition` sin bindings. Resolver la incertidumbre con una
 diferida abierta deja el run `pending` (pasada la fecha límite, `expire` la cierra); sin nada
 abierto y pasada la fecha límite, `expired`, como `recover`.
+
+En Flow, `retry_effect` liga la revisión, el nodo y el hash del intent al
+acuse de autorización. La nueva admisión reutiliza el request efectivo
+guardado, con otro ID y la clave aprobada. El intento retirado conserva
+su asiento de uso desconocido. Los pasos confirmados se leen del diario.
+La poda exige reconocer la evidencia histórica del reintento.
 
 *Errores frecuentes.* `:conflict` (revisión), `:operation_conflict` (mismo `operation_id`
 con otro digest), `:record_mismatch` (otro lifetime), `:not_found`, `:invalid_command`,
@@ -2735,6 +2744,25 @@ Reabrir uno exige una entrada en el registro de decisiones.
   se conservan. [Migración](../guides/migration.md#use-gemini-provider-file-references)
 - **Evidencia.** Fallback anidado, buffered y stream, con cero peticiones
   y validación de los cuatro campos en el constructor.
+
+### 2026-11-26 — Cancelación de modelo en agente y reintento de Flow (ola 23)
+
+- **Problema.** Cancelar el chat durante una petición bloqueaba la cola.
+  Flow no ofrecía salida para reintentar una rama si se perdía su respuesta.
+- **Decisión.** Cancelar con incertidumbre solo de modelo cierra el
+  turno. El CAS retira el turno provisional. Flow aplica a sus hojas
+  el vínculo de reintento existente, con aceptación expresa de doble cargo.
+- **Alternativas.** Reiniciar el chat borraba el historial aceptado.
+  Ejecutar otro Flow repetía los pasos confirmados. Conciliar requiere la
+  respuesta completa, que no siempre está disponible.
+- **Impacto y migración.** El evento de Server lleva `:cancelled` al cerrar
+  el turno. Flow expone el binding de la rama tras recuperar. Actualizar
+  lectores antes de generar esos estados y evidencias.
+  [Cancelación](../guides/migration.md#cancel-an-agent-turn-with-a-lost-model-response) ·
+  [Reintento](../guides/migration.md#retry-a-lost-flow-branch-request)
+- **Evidencia.** Regresiones de cola, historia y la carrera con el outcome
+  de modelo en ETS y PostgreSQL 17.4 privado inline y segmentado. Reintento
+  de petición proyectada con Plan y conservación del asiento incierto.
 
 ### 2026-11-26 — Recibos indexados y recorte C7 bajo el CAS (ola 22, carga 3–4)
 

@@ -1109,8 +1109,8 @@ when the cancellation is settled. Active events include partial accounting
 in `payload.partial`. Its observed counters can be incomplete and its cost
 can be unknown.
 
-If a C7 turn is paused, the Store compares the run ID, record lifetime and
-journal revision observed by the Server. A competing write returns
+For a paused or recovered C7 turn, the Store compares the run ID, record
+lifetime and journal revision observed by the Server. A competing write returns
 `{:error, :continuation_abort_conflict}`. Inspect the current journal before
 issuing another command. A resumed continuation keeps its run ID.
 The Server stops the resumed worker and compares either the ready revision
@@ -1118,9 +1118,10 @@ or the claim of that worker before committing cancellation.
 
 Once the Store confirms a C7 cancellation, PubSub and
 demand readers receive the same root `:server_request_cancelled` event with
-the original run ID, request ID and confirmed atomic revision. For paused
-and resumed turns, the CAS retires the unfinished turn from history and
-preserves earlier accepted messages. With
+the original run ID, request ID and confirmed atomic revision. The CAS
+retires the unfinished turn from history and preserves earlier accepted
+messages. An unconfirmed model request leaves its intent and unknown cost
+in the journal. With
 `payload.status: :cancelled`, the Server can accept and drain turns without
 a reset, even after restart. Render `:uncertain` as pending reconciliation
 and inspect the effect through `Server.continuation/2`. An admitted tool

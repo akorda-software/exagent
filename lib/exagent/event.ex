@@ -58,8 +58,8 @@ defmodule ExAgent.Event do
   reserved ID from the admission receipt in both `run_id` and `root_run_id`,
   even if they never start. Read the status from `payload.status` on
   `:server_request_cancelled`. It is `:cancelled_before_start` for a queued turn,
-  `:cancelled` for an active or paused turn, or `:uncertain` when the C7 journal
-  confirms an outstanding effect needs reconciliation. An active turn's
+  `:cancelled` for a settled turn, or `:uncertain` when the C7 journal
+  confirms a tool or callback still needs reconciliation. An active turn's
   `payload.partial` carries accounting and omits the status.
 
   A confirmed C7 cancellation carries the journal revision, or the

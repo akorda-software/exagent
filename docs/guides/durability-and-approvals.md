@@ -647,7 +647,7 @@ admission acknowledgement. An expired lease can appear as `:claimed` or
 
 While a run is `:executing`, inspect its intents in the `:effects` of
 `get/2`. After recovering the claim, read `get/2` again.
-An `:uncertain` agent run can now offer retry bindings for the new revision.
+An `:uncertain` agent run or Flow can now offer retry bindings for the new revision.
 A model intent needs its saved request data to appear in `:retryable_effects`.
 The retry decision still checks authorization, expiry and capacity.
 
@@ -683,17 +683,26 @@ If a restored batch stops before dispatch, its error history preserves confirmed
 tool returns when the batch fits the history limit. Consult the stored receipts
 with `ExAgent.Continuation.get/2` if the limit leaves the batch out of the partial.
 
-For `Composition` and `Flow` executions, `recover/3` revokes an expired claim
-and `get/2` exposes the stored evidence. Their approvals take `:approve` or
-`:deny` per call. When the only unconfirmed work is model requests, an
-authorized operator can close the workflow with `:cancel` or, after its
-deadline, `:expire`. Cancel can also fence a claimed workflow before
-recovery. Expire requires recovery first if the workflow still holds a
-claim. The closed workflow keeps the uncertain model intents and confirmed
-steps until an operator prunes it. `reconcile/5` and `retry_effect/4` return
-`{:error, :unsupported_operation}` for these workflows. Uncertain tools and
-admitted host callbacks block closure and pruning. Use external receipts in
-the host application before admitting new work that could repeat an effect.
+When only model requests are unconfirmed, an authorized operator can
+close the run with `decide/4` and `:cancel`. This works on a claimed or
+recovered run. A Server's `abort_run/3` also closes that turn and advances
+the queue. Earlier accepted messages remain. The journal retains the
+model intent with unknown cost while it describes the cancelled turn.
+A subsequent turn uses the ordinary C7 receipt retention below.
+
+Composition and Flow can also close with `:expire` after their deadline.
+Recover any claim first. Closed workflows keep the uncertain intents and
+confirmed steps until pruning. Uncertain tools and admitted host callbacks
+keep a run blocked. For an agent, supply external deferrals or reconcile
+tools with verified outcomes. Workflows require external receipts in the
+host application before admitting work that could repeat an effect.
+
+`reconcile/5` returns `{:error, :unsupported_operation}` for either workflow.
+`retry_effect/4` accepts recovered Flow branch model bindings and requires
+`accept_duplicate_risk: true`. Composition and Flow tool retries return
+`{:error, :unsupported_operation}` for a valid effect binding. Malformed
+bindings or missing acceptance on a supported effect return
+`{:error, :invalid_effect_retry}`.
 
 For a model intent in an agent run or a recovered workflow, use
 `ExAgent.Continuation.reconcile_model/5` with the effect ID and current

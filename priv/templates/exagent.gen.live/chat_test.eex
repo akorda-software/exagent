@@ -279,6 +279,56 @@ defmodule <%= @web %>.ChatLiveTest do
     end
   end
 
+  test "cancelling a durable model request removes its draft and allows another turn", %{conn: conn, scope: scope} do
+    parent = self()
+    wait = fn ->
+      send(parent, :durable_draft_ready)
+      receive do
+        :finish -> :ok
+      after
+        5000 -> raise "test did not cancel the model request"
+      end
+    end
+    final = ExAgent.Message.new_response([%ExAgent.Message.Part.Text{content: "late reply"}], finish_reason: :stop)
+    request = Test.stream([text_delta: "provisional reply", await: wait], {:finish, final})
+    model = %Test{script: ["Earlier reply", fn messages, _ ->
+      if Enum.any?(ExAgent.Message.parts(messages), &match?(%ExAgent.Message.Part.User{content: "Discard this"}, &1)),
+        do: request,
+        else: "Next reply"
+    end]}
+    Application.put_env(:<%= @app %>, :chat_model, model)
+
+    row = Chat.create(scope)
+    key = {row.owner_id, row.id}
+    :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
+    {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
+    server = Conversations.whereis(Agents.Conversations, key)
+    assert {:ok, _} = Server.chat(server, "Earlier question")
+    submit_prompt(view, "Discard this")
+    assert_receive :durable_draft_ready, 5000
+    assert_receive {:exagent_event, %Event{type: :text_delta, run_id: run_id, request_id: "req_" <> nonce}}, 5000
+    assert eventually(fn -> has_element?(view, "#draft", "provisional reply") end)
+
+    assert :ok = Server.abort_run(server, run_id)
+    assert_receive {:exagent_event, %Event{type: :server_request_cancelled, run_id: ^run_id, payload: %{status: :cancelled}}}, 5000
+    assert {:ok, %{status: :idle}} = Server.health(server)
+
+    params = [unconfirmed: nonce, expires: System.system_time(:millisecond) - 1]
+    {:ok, remounted, _} = live(conn, ~p"/chat/#{row.id}?#{params}")
+    assert_patch(remounted, ~p"/chat/#{row.id}", 2000)
+    assert has_element?(remounted, "#admission-status", "Message cancelled.")
+
+    submit_prompt(view, "Next question")
+    for chat <- [view, remounted] do
+      assert eventually(fn -> has_element?(chat, "#messages p", "Next reply") end)
+      assert has_element?(chat, "#messages p", "Earlier reply")
+      assert has_element?(chat, "#draft:empty")
+      refute has_element?(chat, "#messages p", "Discard this")
+      refute has_element?(chat, "#messages p", "provisional reply")
+    end
+    Conversations.stop(Agents.Conversations, key)
+  end
+
   test "an unacknowledged attachment shows a warning and leaves sending disabled", %{conn: conn, scope: scope} do
     Application.put_env(:<%= @app %>, :chat_model, %Test{})
     row = Chat.create(scope)

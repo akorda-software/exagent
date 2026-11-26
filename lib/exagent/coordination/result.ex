@@ -3,7 +3,7 @@ defmodule ExAgent.Coordination.Result do
   Confirmed workflow result. Per-agent messages and errors belong to the declared
   steps. A step's `output_name` is its selected output tool, as in `ExAgent.Result`.
   """
-  alias ExAgent.Continuation.{ScopeLedger, ToolEvidence}
+  alias ExAgent.Continuation.{Retry, ScopeLedger, ToolEvidence}
   alias ExAgent.Message.Usage
   alias ExAgent.Message.Part.ToolReturn
 
@@ -198,6 +198,7 @@ defmodule ExAgent.Coordination.Result do
       cost_status: if(is_number(cost), do: :known, else: :unknown),
       continuation: reference,
       continuation_checkpoint: if(is_map(pending), do: pending[:token]),
+      historical_uncertainty: if(record, do: Retry.summary(record["execution"])),
       attempt_id: attempt,
       error_step_id: if(phase == :execute, do: failed_id),
       error_phase: phase

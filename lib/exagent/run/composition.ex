@@ -220,7 +220,7 @@ defmodule ExAgent.Run.Composition do
            ),
          :ok <- CompositionRestore.check_deadline(opts[:deadline]),
          {:ok, state, leaf, floor} <- Frame.restore_composition_node(initial, record, config, id),
-         state = %{state | continuation_frame: leaf},
+         state = %{state | continuation_frame: leaf, continuation_version: root["frame_version"]},
          :ok <- CompositionRestore.check_deadline(opts[:deadline]),
          :ok <- Restore.continuation_model_preflight(state),
          :ok <- Run.retention_input(state),
@@ -235,7 +235,6 @@ defmodule ExAgent.Run.Composition do
         state
         | execution_scope: scope,
           continuation: writer,
-          continuation_version: root["frame_version"],
           root_run_id: root["run_id"],
           parent_run_id: root["children"][id]["parent_run_id"],
           attempt_id: record["execution"]["attempt_id"]

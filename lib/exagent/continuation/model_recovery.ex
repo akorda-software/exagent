@@ -6,7 +6,8 @@ defmodule ExAgent.Continuation.ModelRecovery do
   require Model
 
   def payload(%{"record_version" => 2} = record, effect_id, evidence) do
-    with %{"intent" => %{"kind" => "model"}} <- record["execution"]["effects"][effect_id],
+    with false <- Retry.retired?(record["execution"], effect_id),
+         %{"intent" => %{"kind" => "model"}} <- record["execution"]["effects"][effect_id],
          %{} <- evidence,
          true <- Enum.sort(Map.keys(evidence)) == [:model_data, :response],
          {:ok, json} <- response_json(evidence[:response]),

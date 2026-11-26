@@ -542,7 +542,7 @@ defmodule ChatHostWeb.ChatLive.Show do
     do: put_flash(socket, :info, "Message cancelled.")
 
   defp show_admission(socket, :uncertain),
-    do: put_flash(socket, :error, "Cancellation needs reconciliation.")
+    do: put_flash(socket, :error, "Cancellation is waiting on an unresolved effect.")
 
   defp show_admission(socket, :admitted), do: socket
 

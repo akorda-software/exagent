@@ -25,23 +25,34 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
          else: :ok
     end
 
-    def request(model, _, _, _) do
+    def request(model, messages, _, params) do
       send(model.owner, {:request, model.id, model.index})
 
       response =
         case Enum.fetch!(model.script, model.index) do
-          {:block, response} ->
-            send(model.owner, {:inside_model, model.id, self(), response})
+          {:block, response, key} when params.idempotency_key == key ->
+            send(model.owner, {:retried_model, model.id, key, messages})
+            response
 
-            receive do
-              :release -> response
-            end
+          {:block, response, _key} ->
+            block(model, response)
+
+          {:block, response} ->
+            block(model, response)
 
           response ->
             response
         end
 
       {:ok, response, %{model | index: model.index + 1}}
+    end
+
+    defp block(model, response) do
+      send(model.owner, {:inside_model, model.id, self(), response})
+
+      receive do
+        :release -> response
+      end
     end
   end
 
@@ -95,6 +106,128 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
     end
   end
 
+  for backend <- [:ets, :inline, :segmented] do
+    @tag backend: backend
+    if backend != :ets, do: @tag(:postgres)
+
+    test "Flow on #{backend} retries just the lost branch request with explicit acceptance",
+         %{store: store} do
+      cfg = config(store, "retry", nil)
+      key = "retry-lost-model"
+      {definition, step} = workflow(Flow, key)
+      {stopped, _opening, response} = stop_in_model(Flow, definition, cfg)
+      {recovered, effect} = recover(cfg, stopped)
+
+      assert [binding] = recovered.retryable_effects
+      assert binding.effect_id == effect.effect_id
+      assert binding.node_id == effect.run_id
+
+      leaf = effect.leaf
+
+      retry = [
+        operation_id: "retry-model",
+        idempotency_key: key,
+        actor: "operator",
+        authorize: fn actor, :retry_effect, %{leaf: ^leaf} -> {:ok, actor} end
+      ]
+
+      assert {:error, :invalid_effect_retry} =
+               Continuation.retry_effect(store, cfg.id, binding, retry)
+
+      retry = Keyword.put(retry, :accept_duplicate_risk, true)
+
+      assert {:error, :invalid_effect_retry} =
+               Continuation.retry_effect(store, cfg.id, %{binding | node_id: cfg.id}, retry)
+
+      assert recovered === info(cfg)
+      refute_received {:request, _, _}
+      refute_received {:tool, _, _}
+
+      assert {:ok, %{status: :ready, continuation: resume_ref, replayed: false}} =
+               Continuation.retry_effect(store, cfg.id, binding, retry)
+
+      assert {:ok, %{status: :ready, continuation: ^resume_ref, replayed: true}} =
+               Continuation.retry_effect(store, cfg.id, binding, retry)
+
+      ready = info(cfg)
+      refute_received {:request, _, _}
+      evidence = %{response: response, model_data: %{"index" => 2}}
+
+      assert {:error, :invalid_model_reconciliation} =
+               Continuation.reconcile_model(
+                 store,
+                 cfg.id,
+                 effect.effect_id,
+                 evidence,
+                 model_admin(ready, step, "late-model")
+               )
+
+      assert {:ok, result} = Flow.resume(definition, resume_ref, continuation: cfg)
+      assert result.request_count == 4
+      assert result.tool_calls == 2
+      assert result.usage_status == :partial
+      assert result.cost_status == :unknown
+      assert result.cost_cents == nil
+      assert result.usage.accounting["cost"]["subtotal_cents"] == 6
+      assert %{count: 1} = result.historical_uncertainty
+      assert result.usage.input_tokens == 6 and result.usage.output_tokens == 9
+      assert [%{id: "A", output: "A done"}, %{id: "B", output: "B done"}] = result.steps
+
+      assert_received {:request, "B", 1}
+      assert_received {:retried_model, "B", ^key, messages}
+      old_intent = stopped.record["execution"]["effects"][effect.effect_id]["intent"]
+      assert Message.to_json(messages) == old_intent["payload"]["request_data"]["messages"]
+      assert List.last(messages).parts |> hd() |> Map.fetch!(:content) =~ "Current run checklist"
+      refute_received {:request, _, _}
+      refute_received {:tool, _, _}
+
+      assert %{
+               status: :completed,
+               historical_uncertainty: %{count: 1, evidence_hash: hash}
+             } = completed = info(cfg)
+
+      assert step_node(completed, "A") === step_node(stopped, "A")
+      assert %{effect | state: :retired} in completed.effects
+      assert completed.record["execution"]["effects"][effect.effect_id]["intent"] === old_intent
+
+      plan = ready.record["execution"]["progress"]["effect_retries"][effect.effect_id]
+
+      assert Enum.any?(
+               completed.effects,
+               &(&1.effect_id == plan["new_effect_id"] and &1.state == :confirmed)
+             )
+
+      assert Enum.find(
+               root(completed)["scope"]["operations"],
+               &(&1["id"] == ["model", effect.call_id])
+             ) ==
+               Enum.find(
+                 root(stopped)["scope"]["operations"],
+                 &(&1["id"] == ["model", effect.call_id])
+               )
+
+      assert {:ok, %{steps: steps, request_count: 4}} =
+               Flow.resume(definition, completed.continuation, continuation: cfg)
+
+      assert steps == result.steps
+      refute_received {:request, _, _}
+
+      assert {:ok, %{items: [%{outcome: {:error, :active_or_retained}}]}} =
+               Continuation.prune_page(store, completed.updated_at + 1, "operator")
+
+      assert {:ok, %{status: :completed}} =
+               Continuation.acknowledge_history(
+                 store,
+                 cfg.id,
+                 admin(completed, "acknowledge-history") ++
+                   [evidence_hash: hash, allow_evidence_deletion: true]
+               )
+
+      assert {:ok, %{items: [%{outcome: :deleted}]}} =
+               Continuation.prune_page(store, info(cfg).updated_at + 1, "operator")
+    end
+  end
+
   @tag backend: :ets
   test "cancel also fences the claimed workflow before recover", %{store: store} do
     cfg = config(store, "claim", nil)
@@ -123,6 +256,18 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
     kill(run, [tool_worker, model_worker])
     stopped = info(cfg)
     {recovered, model_effect} = recover(cfg, stopped)
+    tool_effect = Enum.find(recovered.effects, &(&1.kind == :tool))
+    assert {:ok, binding} = Retry.binding(recovered.record, tool_effect.effect_id)
+
+    assert {:error, :unsupported_operation} =
+             Continuation.retry_effect(store, cfg.id, binding,
+               operation_id: "retry-tool",
+               idempotency_key: "key",
+               accept_duplicate_risk: true,
+               actor: "operator",
+               authorize: &authorize/3
+             )
+
     wait_until(cfg.expires_at)
 
     for decision <- [:cancel, :expire] do
@@ -178,7 +323,7 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
 
     evidence = %{response: response, model_data: %{"index" => 2}}
     options = model_admin(recovered, step, "confirm-response")
-    if falsify_inputs?, do: assert_rejected(cfg, recovered, effect, evidence, options)
+    if falsify_inputs?, do: assert_rejected(module, cfg, recovered, effect, evidence, options)
 
     assert {:ok, %{status: :ready, continuation: resume_ref, replayed: false}} =
              Continuation.reconcile_model(store, cfg.id, effect.effect_id, evidence, options)
@@ -233,7 +378,7 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
     if module == Composition, do: refute_received(:map_b)
   end
 
-  defp assert_rejected(cfg, recovered, effect, evidence, options) do
+  defp assert_rejected(module, cfg, recovered, effect, evidence, options) do
     id = effect.effect_id
 
     denied =
@@ -322,8 +467,10 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
       authorize: &authorize/3
     ]
 
-    assert {:error, :unsupported_operation} =
-             Continuation.retry_effect(cfg.store, cfg.id, binding, retry)
+    if module == Composition do
+      assert {:error, :unsupported_operation} =
+               Continuation.retry_effect(cfg.store, cfg.id, binding, retry)
+    end
 
     assert recovered === info(cfg)
     refute_received {:request, _, _}
@@ -461,7 +608,7 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
     assert {:ok, %{status: :uncertain, continuation: nil}} =
              Continuation.recover(cfg.store, cfg.id, admin(stopped, "recover"))
 
-    assert %{status: :uncertain, retryable_effects: [], effects: effects} = recovered = info(cfg)
+    assert %{status: :uncertain, effects: effects} = recovered = info(cfg)
 
     assert [%{state: :uncertain} = effect] =
              Enum.filter(effects, &(&1.kind == :model and &1.state == :uncertain))
@@ -469,10 +616,33 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
     {recovered, effect}
   end
 
-  defp workflow(module) do
+  defp workflow(module, retry_key \\ nil) do
     owner = self()
     a = step("A", [text("A done")])
-    b = step("B", [tool_response(), {:block, text("B done")}], [write_tool(owner, :return)])
+    lost = if retry_key, do: {:block, text("B done"), retry_key}, else: {:block, text("B done")}
+    b = step("B", [tool_response(), lost], [write_tool(owner, :return)])
+
+    b =
+      if retry_key do
+        todo = %ToolCall{
+          tool_name: "write_todos",
+          tool_call_id: "plan-1",
+          args: %{"items" => [%{"id" => "one", "content" => "Review", "status" => "pending"}]}
+        }
+
+        update_in(b.agent, fn agent ->
+          [first, lost] = agent.model.script
+          first = %{first | parts: first.parts ++ [todo]}
+
+          ExAgent.new(
+            capabilities: [ExAgent.Plan.capability()],
+            tools: agent.tools,
+            model: %{agent.model | script: [first, lost]}
+          )
+        end)
+      else
+        b
+      end
 
     definition =
       case module do
@@ -555,7 +725,7 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
     %Response{
       finish_reason: finish_reason,
       parts: parts,
-      usage: Usage.qualify(%Usage{input_tokens: 2, output_tokens: 3})
+      usage: Usage.with_cost(%Usage{input_tokens: 2, output_tokens: 3}, 2, "estimator")
     }
   end
 

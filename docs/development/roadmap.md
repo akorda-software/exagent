@@ -13,6 +13,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Cancelación de modelo y reintento de Flow (ola 23, adopción 1 y 3).**
+  Server cierra turnos con incertidumbre solo de modelo y conserva la
+  historia aceptada. Flow reintenta una rama con aceptación expresa y
+  conserva trabajo confirmado y coste desconocido. Cobertura de la
+  carrera del outcome y del reintento en ETS y PostgreSQL 17.4 privado
+  inline y segmentado. [Cancelación](../guides/migration.md#cancel-an-agent-turn-with-a-lost-model-response) ·
+  [Reintento](../guides/migration.md#retry-a-lost-flow-branch-request)
+
 - **Carga de cuota y escritores C7 (ola 22, puntos 1 y 2).** La admisión
   SQL combina ocupación e inserción tras el lock. En cuatro pools y un
   bucket el p95 de adquisición pasó de 360,1 a 301,1 ms. La compactación

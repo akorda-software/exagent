@@ -671,6 +671,17 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Stateful runtime, events and workflows
 
+- C7 closes an agent turn when cancellation leaves only unconfirmed model
+  requests. The journal keeps their unknown cost. The Server removes the
+  provisional turn, emits `payload.status: :cancelled` and drains the queue.
+  Unconfirmed tools and callbacks still require reconciliation.
+  [Migration](guides/migration.md#cancel-an-agent-turn-with-a-lost-model-response)
+
+- A recovered Flow exposes retry bindings for eligible branch model
+  intents. An authorized retry requires explicit acceptance of possible
+  duplicate cost. Resume sends the saved request and reuses confirmed work.
+  [Migration](guides/migration.md#retry-a-lost-flow-branch-request)
+
 - Read every `:server_request_cancelled` from `payload.status`. Active
   turns keep partial accounting. C7 reports `:uncertain` at the journal
   revision when an effect still needs reconciliation. Eval Online grades

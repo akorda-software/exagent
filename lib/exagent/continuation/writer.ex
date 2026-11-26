@@ -2932,13 +2932,17 @@ defmodule ExAgent.Continuation.Writer do
   # one tools and settings binding across all its requests.
   defp request_binding10(run, s) do
     frame = Frame.node(root10(s), run.run_id)
+    retry = Retry.model_plan(s.record["execution"], frame)
 
     earlier? =
       Enum.any?(s.record["execution"]["effects"], fn {_, e} ->
         e["intent"]["kind"] == "model" and e["intent"]["payload"]["run_id"] == run.run_id
       end)
 
-    with :ok <- ExAgent.Continuation.PlanProjection.check_live(run) do
+    with :ok <- ExAgent.Continuation.PlanProjection.check_live(run),
+         true <-
+           run.params.idempotency_key === get_in(retry, ["plan", "idempotency_key"]) or
+             {:error, :retry_payload_changed} do
       if earlier? do
         settings = Map.from_struct(run.settings) |> Map.delete(:timeout)
 

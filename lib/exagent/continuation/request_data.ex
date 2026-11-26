@@ -94,18 +94,15 @@ defmodule ExAgent.Continuation.RequestData do
          true <-
            root["children"][state.continuation_frame["run_id"]]["frame"] ===
              state.continuation_frame,
-         # A structural Plan proof needs the node's effect journal. Only the
-         # full-record restore certifies it; structural model retries stay closed.
-         false <- Map.has_key?(data, "plan_projection"),
-         true <- valid10?(data),
-         {:ok, current} <- descriptors(Map.values(state.prepared_tools), data["tools"]),
-         true <- current === data["tool_descriptors"] do
-      restore(state, data |> Map.delete("tool_descriptors") |> Map.put("request_version", 1))
+         # A Plan proof can only be certified against the effect journal.
+         false <- Map.has_key?(data, "plan_projection") do
+      restore_structural(state, data)
     else
       _ -> {:error, :retry_model_request_changed}
     end
   end
 
+  def restore(_state, %{"request_version" => 2}, _), do: {:error, :retry_model_request_changed}
   def restore(state, data, _), do: restore(state, data)
 
   def capture(run, frame, config) do
@@ -131,12 +128,13 @@ defmodule ExAgent.Continuation.RequestData do
     _ -> {:error, :unrepresentable_model_request}
   end
 
+  # Frame.restore_composition_node has already certified this leaf's request
+  # and any Plan projection against the complete journal.
+  def restore(%{continuation_version: 11} = state, %{"request_version" => 2} = data),
+    do: restore_structural(state, data)
+
   def restore(state, data) do
-    with true <-
-           Record.exact?(
-             data,
-             ~w(request_version messages instructions settings tools output_fingerprint model_state_hash model_ref)
-           ) and data["request_version"] == 1,
+    with true <- Record.exact?(data, @fields) and data["request_version"] == 1,
          {:ok, messages} <- Message.from_json(data["messages"]),
          true <- ExAgent.Retention.executable?(messages),
          {:ok, [%Message.Request{parts: instructions}]} <- Message.from_json(data["instructions"]),
@@ -154,6 +152,19 @@ defmodule ExAgent.Continuation.RequestData do
            settings: settings,
            params: %{state.params | instructions: instructions}
        }}
+    else
+      _ -> {:error, :retry_model_request_changed}
+    end
+  end
+
+  defp restore_structural(state, data) do
+    with true <- valid10?(data),
+         {:ok, current} <- descriptors(Map.values(state.prepared_tools), data["tools"]),
+         true <- current === data["tool_descriptors"] do
+      restore(
+        state,
+        data |> Map.drop(~w(tool_descriptors plan_projection)) |> Map.put("request_version", 1)
+      )
     else
       _ -> {:error, :retry_model_request_changed}
     end

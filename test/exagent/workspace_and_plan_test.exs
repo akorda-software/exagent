@@ -815,10 +815,16 @@ defmodule ExAgent.WorkspaceAndPlanTest do
 
       assert {:ok, %{status: :uncertain}} = Continuation.recover(store, "run", admin)
 
-      assert {:ok, %{record: uncertain, retryable_effects: []}} =
+      assert {:ok, %{record: uncertain, retryable_effects: retryable}} =
                Continuation.get(store, "run", diagnostics: true)
 
-      assert {:error, _} =
+      if engine == ExAgent.Coordination.Flow do
+        assert [%{effect_id: _}] = retryable
+      else
+        assert retryable == []
+      end
+
+      assert {:error, %ExAgent.RunError{reason: {:continuation_not_ready, :uncertain}}} =
                engine.resume(
                  definition,
                  ExAgent.SequenceApprovalFixture.reference(uncertain),

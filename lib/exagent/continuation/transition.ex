@@ -87,11 +87,14 @@ defmodule ExAgent.Continuation.Transition do
   defp current_history(nil, _, _), do: {:ok, nil}
 
   defp current_history(
-         %{"execution" => %{"progress" => %{"runtime" => %{"frame_version" => 3}}}} = current,
+         %{"execution" => %{"progress" => %{"runtime" => %{"frame_version" => 3}}} = e} = current,
          key,
-         %{"operation" => "cancel", "payload" => %{"run_id" => _}}
-       ),
-       do: Record.validate_with_history(current, key)
+         %{"operation" => "cancel", "payload" => payload}
+       ) do
+    if Map.has_key?(payload, "run_id") or Record.model_only_uncertainty?(e),
+      do: Record.validate_with_history(current, key),
+      else: current_history(current, key, nil)
+  end
 
   defp current_history(current, key, _) do
     with :ok <- Record.validate(current, key), do: {:ok, nil}
@@ -208,9 +211,14 @@ defmodule ExAgent.Continuation.Transition do
       "reconcile_model" ->
         reconcile_workflow_model(r, command["payload"], now)
 
-      # Effect recovery does not exist on structural roots.
+      "retry_effect" ->
+        retry_effect(r, command["payload"], command["actor_id"], now, command["operation_id"])
+
+      "acknowledge_history" when version == 11 ->
+        acknowledge_history(r, command["payload"], command["actor_id"], now)
+
       operation
-      when operation in ~w(reset_snapshot reconcile retry_effect job_refuse_request job_hold_request) ->
+      when operation in ~w(reset_snapshot reconcile job_refuse_request job_hold_request) ->
         {:error, :unsupported_operation}
 
       operation ->
@@ -787,7 +795,8 @@ defmodule ExAgent.Continuation.Transition do
         {:error, :invalid_command}
 
       not expired?(e, now) or
-          (e["state"] not in ~w(ready pending) and not closable_workflow_uncertainty?(e)) ->
+          (e["state"] not in ~w(ready pending) and
+             not (e["execution_version"] == 2 and Record.recovered_model_uncertainty?(e))) ->
         {:error, :invalid_transition}
 
       true ->
@@ -868,7 +877,7 @@ defmodule ExAgent.Continuation.Transition do
   defp reduce(r, "fence_admission", p, _now) do
     if Record.exact?(p, ~w(run_id)) and Record.text?(p["run_id"]) and
          r["execution"]["state"] in ~w(completed failed denied expired cancelled) and
-         not unresolved?(r["execution"]) and p["run_id"] != r["execution"]["run_id"] do
+         Record.closed_effects?(r["execution"]) and p["run_id"] != r["execution"]["run_id"] do
       {:ok,
        put_in(r, ["execution", "progress", "admission_fence"], %{
          "version" => 1,
@@ -882,7 +891,7 @@ defmodule ExAgent.Continuation.Transition do
   defp reduce(r, "reset_snapshot", p, _now) do
     if Record.exact?(p, ~w(snapshot)) and
          r["execution"]["state"] in ~w(completed failed denied expired cancelled) and
-         not unresolved?(r["execution"]) and is_map(p["snapshot"]) and
+         Record.closed_effects?(r["execution"]) and is_map(p["snapshot"]) and
          p["snapshot"]["message_history"] == "[]" and
          p["snapshot"]["revision"] === r["snapshot"]["revision"] + 1 do
       {:ok, Map.put(r, "snapshot", p["snapshot"])}
@@ -895,9 +904,7 @@ defmodule ExAgent.Continuation.Transition do
     if Record.exact?(p, ~w(before)) and Record.timestamp?(p["before"]) and
          r["updated_at"] < p["before"] and
          r["execution"]["state"] in ~w(completed failed denied expired cancelled) and
-         (not unresolved?(r["execution"]) or
-            (r["execution"]["state"] in ~w(cancelled expired) and
-               Record.model_only_uncertainty?(r["execution"]))) and
+         Record.closed_effects?(r["execution"]) and
          not Retry.retention_blocked?(r["execution"]),
        do: {:ok, :delete},
        else: {:error, :active_or_retained}
@@ -918,11 +925,11 @@ defmodule ExAgent.Continuation.Transition do
   end
 
   defp cancellable?(_, %{"state" => state} = e, p) when p == %{},
-    do: state in ~w(ready claimed pending) or closable_workflow_uncertainty?(e)
+    do: state in ~w(ready claimed pending) or Record.recovered_model_uncertainty?(e)
 
-  defp cancellable?(_, %{"state" => state, "run_id" => run}, %{"run_id" => run} = p)
+  defp cancellable?(_, %{"state" => state, "run_id" => run} = e, %{"run_id" => run} = p)
        when map_size(p) == 1,
-       do: state in ~w(ready pending)
+       do: state in ~w(ready pending) or Record.recovered_model_uncertainty?(e)
 
   defp cancellable?(
          r,
@@ -955,8 +962,8 @@ defmodule ExAgent.Continuation.Transition do
 
   defp owned_resume?(_, _, _), do: false
 
-  # The Server's targeted cancellation retires the unfinished turn from the
-  # conversation. Its frame and effect receipts remain the recovery evidence.
+  # Keep accepted history when closing a Server turn or a lost model request.
+  # The frame and effect receipts remain the evidence for the unfinished turn.
   defp discard_provisional_turn(
          %{
            "snapshot" => %{"message_history" => encoded} = snapshot,
@@ -1350,16 +1357,32 @@ defmodule ExAgent.Continuation.Transition do
     {:ok, messages} = ExAgent.Message.from_json(node["snapshot"]["message_history"])
     true = ExAgent.Retention.executable?(messages)
 
+    payload = %{
+      "run_id" => p["run_id"],
+      "phase" => "model_dispatch",
+      "step" => step,
+      "history_index" => length(messages),
+      "request_data" => p["request_data"]
+    }
+
+    payload =
+      case Retry.model_plan(r["execution"], node["frame"]) do
+        nil ->
+          payload
+
+        %{"plan" => plan, "data" => data} ->
+          true = p["request_id"] === plan["new_request_id"] and p["request_data"] === data
+
+          Map.merge(payload, %{
+            "retry_of" => plan["original_effect_id"],
+            "idempotency_key" => plan["idempotency_key"]
+          })
+      end
+
     intent = %{
       "kind" => "model",
       "call_id" => p["request_id"],
-      "payload" => %{
-        "run_id" => p["run_id"],
-        "phase" => "model_dispatch",
-        "step" => step,
-        "history_index" => length(messages),
-        "request_data" => p["request_data"]
-      }
+      "payload" => payload
     }
 
     id =
@@ -1940,6 +1963,7 @@ defmodule ExAgent.Continuation.Transition do
 
   defp mutate10(r, "node_suspend", p, _now) do
     root = root10(r)
+    execution = r["execution"]
     true = root["frontier"]["state"] == "draining" and root["frontier"]["reason"] == "approval"
     true = root["children"][p["node_id"]]["status"] == "running"
 
@@ -1950,8 +1974,9 @@ defmodule ExAgent.Continuation.Transition do
       end)
 
     true =
-      Enum.all?(r["execution"]["effects"], fn {_, e} ->
-        e["intent"]["payload"]["run_id"] != p["node_id"] or e["state"] == "confirmed"
+      Enum.all?(execution["effects"], fn {id, effect} ->
+        effect["intent"]["payload"]["run_id"] != p["node_id"] or
+          effect["state"] == "confirmed" or Retry.retired?(execution, id)
       end)
 
     true =
@@ -2201,6 +2226,7 @@ defmodule ExAgent.Continuation.Transition do
 
     with true <- Record.exact?(p, ~w(effect_id response model_data)),
          true <- e["state"] == "uncertain" or {:error, :invalid_transition},
+         false <- Retry.retired?(e, p["effect_id"]),
          %{"state" => "running", "intent" => %{"kind" => "model"}} <-
            e["effects"][p["effect_id"]],
          {:ok, [%ExAgent.Message.Response{} = response]} <-
@@ -2667,11 +2693,8 @@ defmodule ExAgent.Continuation.Transition do
   defp expired?(e, now),
     do: Enum.any?(~w(deadline_at expires_at), &(is_integer(e[&1]) and e[&1] <= now))
 
-  defp closable_workflow_uncertainty?(e),
-    do: e["state"] == "uncertain" and Record.model_only_uncertainty?(e)
-
   defp close_state(e, terminal) do
-    if unresolved?(e) and not Record.model_only_uncertainty?(e), do: "uncertain", else: terminal
+    if Record.closed_effects?(%{e | "state" => terminal}), do: terminal, else: "uncertain"
   end
 
   defp earlier(nil, b), do: b

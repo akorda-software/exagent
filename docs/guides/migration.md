@@ -1163,6 +1163,18 @@ without SQL or data conversion. Upgrade all readers before closing a
 workflow with a retained uncertain model intent. Older readers reject
 that terminal journal. [Recovery example](coordination.md#recover-a-workflow-after-an-owner-crash)
 
+#### Retry a lost Flow branch request
+
+After recovering a Flow claim, read `:retryable_effects` from `get/2`.
+Pass the model effect's binding to `retry_effect/4` with
+`accept_duplicate_risk: true`. Resume with the returned ready reference.
+Confirmed work and its accounting stay in the same workflow.
+Callers that previously treated all workflow retries as
+`:unsupported_operation` can use this path for model intents in Flow.
+Upgrade all readers before using it. The existing Frame 11 schema reads
+earlier records and adds optional retry evidence. No SQL migration is
+required. [Retry example](coordination.md#recover-a-workflow-after-an-owner-crash)
+
 #### Certify Flow output vetoes
 
 Declare each validator on a direct Flow branch as `{:pure, fn output -> ... end}`
@@ -1830,6 +1842,20 @@ When `Server.supply_result/4` settles a cancelled turn, a second event with
 `:cancelled` carries the reconciliation revision. Remove automatic
 `reset/2` calls after cancelling a paused or resumed turn to preserve earlier
 history. The C7 continuation record keeps its existing schema.
+
+### Cancel an agent turn with a lost model response
+
+Use `Server.abort_run/3` with the original run ID. If only model requests
+are unconfirmed, the confirmed event now carries `payload.status: :cancelled`.
+Keep accepted messages, remove the provisional turn and allow the queue to
+advance. Keep the cost unknown. Reserve the reconciliation state for an
+unconfirmed tool or callback.
+
+For an already recovered model-only turn, pass the current record ID and
+revision to `Continuation.decide/4` with `:cancel`. A running Server can
+also close it with `abort_run/3`. Upgrade every reader before writing a
+cancelled agent record with a retained unconfirmed model intent. Earlier
+records restore with the same schema. [Cancellation](runtime-and-events.md#cancel-and-checkpoint)
 
 ### Handle conversation activation limits and deadlines
 

@@ -470,8 +470,9 @@ defmodule ExAgent.Server do
       )
 
   @doc """
-  Cancel a queued, active or paused turn by `run_id`. Use the ID from its
-  admission receipt, run event or continuation reference.
+  Cancel a queued, active or paused turn by `run_id`, or close a recovered
+  continuation with only model requests unconfirmed. Use the ID from its
+  admission receipt, run event or continuation details.
 
   Removing a queued turn releases its bytes and emits
   `:server_request_cancelled` with status `:cancelled_before_start`.
@@ -492,8 +493,9 @@ defmodule ExAgent.Server do
   resumed worker's claim after the Server has stopped that worker.
   A competing transition returns `{:error, :continuation_abort_conflict}`.
   After the Store confirms the cancellation, the Server emits
-  `:server_request_cancelled` with the original run and request IDs. Its
-  `payload.status` is `:uncertain` when an effect still needs reconciliation.
+  `:server_request_cancelled` with the original run and request IDs.
+  A lost model response leaves its intent in the journal and its cost unknown.
+  `payload.status` is `:uncertain` when a tool or callback still needs reconciliation.
   Both confirmed cancellation states return `:ok`. If the save is
   unconfirmed, retry it with `checkpoint/2`.
   That retry emits the event once it confirms the original transition.
@@ -1448,7 +1450,7 @@ defmodule ExAgent.Server do
     case cancel_queued(state, id) do
       {:ok, state} -> {:reply, :ok, drain(state)}
       {:error, reason, state} -> {:reply, {:error, reason}, state}
-      :not_found -> abort_paused(state, id)
+      :not_found -> abort_stored(state, id)
     end
   end
 
@@ -1486,7 +1488,7 @@ defmodule ExAgent.Server do
         _from,
         %{status: :paused, continuation_reference: %{run_id: id}} = state
       ),
-      do: abort_paused(state, id)
+      do: abort_stored(state, id)
 
   def handle_call(:abort, _from, %{continuation_config: config} = state)
       when not is_nil(config) do
@@ -1895,7 +1897,7 @@ defmodule ExAgent.Server do
     parent = self()
     owner_token = make_ref()
     # A claim can commit before the Server receives its revision from the writer.
-    attempt_id = reference && ExAgent.Run.new_id("attempt")
+    attempt_id = if state.continuation_config, do: ExAgent.Run.new_id("attempt")
     agent = %{state.agent | model: state.model}
     config = Observability.configuration(state.observability, opts)
 
@@ -2754,34 +2756,59 @@ defmodule ExAgent.Server do
 
   defp reconcile_abort(state, {:error, _}), do: %{state | status: :blocked}
 
-  defp abort_paused(
+  defp abort_stored(
          %{continuation_reference: %{run_id: id}, continuation_checkpoint: token} = state,
          id
        )
        when not is_nil(token),
        do: {:reply, {:error, :checkpoint_pending}, state}
 
-  defp abort_paused(%{status: :paused, continuation_reference: %{run_id: id} = ref} = state, id) do
+  defp abort_stored(%{status: :paused, continuation_reference: %{run_id: id} = ref} = state, id),
+    do: abort_reference(state, ref)
+
+  defp abort_stored(
+         %{status: :blocked, continuation_checkpoint: nil, continuation_config: config} = state,
+         id
+       )
+       when not is_nil(config) do
+    with {:ok, %{"execution" => %{"run_id" => ^id} = execution} = record, state} <-
+           fenced_record(state),
+         true <- Record.recovered_model_uncertainty?(execution) do
+      abort = %{run_id: id, request_id: execution["request_id"]}
+
+      abort_reference(
+        %{state | continuation_abort: abort},
+        Record.runtime_reference(record, state.agent_id)
+      )
+    else
+      {:error, :superseded} -> stop_superseded(state)
+      {:error, :not_found} -> {:reply, {:error, :run_not_active}, state}
+      {:error, reason} -> {:reply, {:error, reason}, state}
+      _ -> {:reply, {:error, :run_not_active}, state}
+    end
+  end
+
+  defp abort_stored(state, _id), do: {:reply, {:error, :run_not_active}, state}
+
+  defp abort_reference(state, ref) do
     case abort_transition(
            state,
            ref.revision,
            ref.record_id,
            "cancel",
-           %{"run_id" => id},
-           :paused
+           %{"run_id" => ref.run_id},
+           :observed
          ) do
       {{:ok, _} = result, state} ->
         {:reply, :ok, drain(reconcile_abort(state, result))}
 
       {{:error, _} = error, %{continuation_checkpoint: nil} = state} ->
-        {:reply, error, state}
+        {:reply, error, %{state | continuation_abort: nil}}
 
       {error, state} ->
         {:reply, error, reconcile_abort(state, error)}
     end
   end
-
-  defp abort_paused(state, _id), do: {:reply, {:error, :run_not_active}, state}
 
   defp cancel_continuation(state, attempts \\ 3)
   defp cancel_continuation(state, 0), do: {{:error, :continuation_abort_conflict}, state}
@@ -2853,16 +2880,31 @@ defmodule ExAgent.Server do
         state = %{state | continuation_abort: abort}
         target = abort.run_id
         same? = target == record["execution"]["run_id"]
-        status = record["execution"]["state"]
+        execution = record["execution"]
+        status = execution["state"]
 
         cond do
-          same? and status in ~w(ready pending claimed) ->
+          same? and
+              (status in ~w(ready pending claimed) or
+                 Record.recovered_model_uncertainty?(execution)) ->
+            payload =
+              case {state.current, status} do
+                {%{attempt_id: attempt}, "claimed"} ->
+                  %{"run_id" => target, "attempt_id" => attempt}
+
+                {%{}, _} ->
+                  %{"run_id" => target}
+
+                {nil, _} ->
+                  %{}
+              end
+
             abort_transition(
               state,
               record["revision"],
               record["record_id"],
               "cancel",
-              %{},
+              payload,
               attempts
             )
 
@@ -2942,7 +2984,7 @@ defmodule ExAgent.Server do
           {{:ok, record}, publish_cancellation(state, token, receipt)}
 
         {:error, reason}
-        when attempts == :paused and reason in [:conflict, :record_mismatch, :not_found] ->
+        when attempts == :observed and reason in [:conflict, :record_mismatch, :not_found] ->
           {{:error, :continuation_abort_conflict}, state}
 
         {:error, :invalid_transition}
