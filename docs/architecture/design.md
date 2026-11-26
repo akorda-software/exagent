@@ -249,7 +249,8 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
 - `ExAgent.Message` (+ `Part.*`, `to_json/1`, `from_json/1`) — historia canónica y codec. `Message.Usage` define la contabilidad en un archivo independiente del codec. Ambos validan el marcador de omisión con `Retention.Marker` (interno). `Message.Transcript` (interno) genera la transcripción acotada para revisores.
 - `ExAgent.UsageLimits` + `ExAgent.CostGuard` — umbrales puros y estimador de coste plano.
 - `ExAgent.ExecutionScope` — ledger/admisión del árbol (GenServer efímero, opaco).
-- `ExAgent.Permissions` — reglas glob allow/ask/deny, última coincidencia gana.
+- `ExAgent.Permissions` — globs por tool y argumentos de texto. Comparte las
+  acciones de `Verdict`. Gana la última coincidencia.
 - `ExAgent.ModelSettings` (settings.ex) — settings por petición; merge de no-nil.
 - Internos: `RunStream` (puente lazy con una entrega por demanda), `RunEvent` (evento vivo del sink `:on_event` y su elemento de stream), `Options` (helper único de opciones), `CallTimeout`, `SnapshotData`;
   `ExAgent.run_internal/3`, `resume_internal/3`, `run_stream_internal/3` y `resume_stream_internal/3` (`@doc false`) son la
@@ -685,6 +686,13 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 - El callback recibe el mapa original. Las tools integradas normalizan a claves string con `with_string_keys`. Motivo: compatibilidad con callbacks del host.
 - El conjunto ejecutable es el ofrecido en cada petición, ya preparado tras los hooks. El inventario completo no autoriza una tool omitida. Motivo: Search y la selección por capability no deben abrir autoridad.
 - `before_tool_call` no puede cambiar la identidad de la call (id, nombre, kind, metadata): intentarlo es `{:capability_failed, mod, :before_tool_call, {:read_only, campo}}`. Los argumentos efectivos se revalidan y la autoridad (Permissions, ancestros, `:approve` o la continuación) decide sobre la call efectiva tras todos los hooks. Si se rechazan, el modelo ve un aviso fijo.
+- Las reglas de argumentos comprueban todos los globs de texto por nombre
+  JSON o por ruta de claves de objeto. Un campo ausente o de otro tipo no
+  casa. La admisión y el verificador de C7 usan los argumentos efectivos.
+  Una edición aprobada sigue sujeta a las denegaciones de cada política
+  y a las exigencias de revisión que no se autorizaron en la llamada original.
+  C7 guarda el suelo de permisos y la huella de la regla explícita que
+  provocó la revisión.
 - Las capabilities aportan reglas con `guardrails/1`. Cada etapa
   mantiene el orden de declaración. El guardrail de entrada precede al modelo,
   el de salida recibe el valor final y los de tool comprueban los argumentos
@@ -3408,6 +3416,33 @@ Reabrir uno exige una entrada en el registro de decisiones.
   Python 2.2.0 sirve metadatos y los desafíos 401 y 403 en loopback. La
   sonda M2 comprueba que cancelar deja abierta la deferral y que el host
   puede cerrarla por CAS con evidencia independiente.
+
+### 2026-11-26 — Permisos por argumento (ola 28, propuesta 5)
+
+- **Problema.** El permiso por nombre daba la misma decisión a consultas
+  de lectura y escritura ofrecidas por una misma tool. El aprobador no
+  veía la regla que había provocado la solicitud.
+- **Decisión.** Añadir condiciones de texto a la regla ordenada. Evaluar
+  las claves JSON efectivas después de hooks y schema. Una revisión no
+  supera una denegación ni sustituye una revisión que otra política
+  exija sobre los argumentos editados. Si varias políticas piden
+  revisión, se identifica la primera regla explícita en el orden de
+  autoridad. El evento conserva la referencia sin copiar los patrones.
+- **Alternativas.** Un callback por regla obligaría a restaurar código
+  del host para comprobar el suelo. Guardar las condiciones en campos
+  que no entiende el lector anterior permitiría perder restricciones.
+  Los globs y sus rutas quedan como datos comparables.
+- **Impacto y migración.** En Frame 3 el suelo guarda un mapa de permiso
+  con `"version": 2` cuando hay condiciones. Frame 10 y 11 usan el mismo
+  códec en `authority.policies`. Cada nueva regla guarda tool, acción y
+  pares ordenados de ruta y glob. Los suelos anteriores se leen como
+  triples de patrón, opciones y acción. `ApprovalRequest.permission_rule`
+  es opcional. La aprobación v2 incluye la referencia en su hash.
+  Los lectores anteriores dan un error de registro o frame ante los
+  formatos nuevos. [Migración](../guides/migration.md#adopt-argument-based-permission-rules)
+- **Evidencia.** Regresiones con shell, SQL y HTTP usan tools sintéticas.
+  Cubren run, stream y MCP, edición revisada y eventos. La matriz de
+  restauración incluye ETS, PostgreSQL inline y segmentado y dos nodos.
 
 ### 2026-11-26 — Fricciones de adopción de la ola 26
 

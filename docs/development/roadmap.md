@@ -13,6 +13,13 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Permisos por argumento (ola 28, propuesta 5).** Admisión por globs de
+  argumentos validados, última coincidencia y referencia de la regla
+  que solicitó aprobación. El suelo versionado se conserva en C7.
+  Casos offline de shell, SQL y HTTP, restauración de 2.3 y matriz de
+  reanudación con dos nodos, ETS y PostgreSQL privado.
+  [Migración](../guides/migration.md#adopt-argument-based-permission-rules)
+
 - **Matriz C7 y propiedades del reductor (ola 26, riesgo 2).**
   La admisión de agente, delegado, Composition y Flow comparte
   disponibilidad y códigos. Un test coteja la tabla publicada. Las
@@ -899,7 +906,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | N2 Higiene del código | hecho |
 | K1 Frontera de configuración | hecho (callbacks de streaming en `deps` retirados en K5) |
 | K2 Vocabulario de resultados y errores | hecho (errores administrativos de Continuation: hechos en K6; MCP stdio en `2025-06-18` con `initialize` validado y servidores oficiales reales, G3) |
-| K3 Contrato de tools y validación | hecho, C4 incluido (admisión con plazo propio antes del despacho) |
+| K3 Contrato de tools y validación | hecho, C4 incluido (admisión con plazo propio antes del despacho). Globs por argumento validado y suelo C7 (ola 28). |
 | K4 Capability v2 | hecho, cortes 1–4, 10–11 y precarga acotada de `Memory.capability/2` en datos u operador (ola 21) |
 | K5 Event v2, stream tipado y telemetría | hecho, cortes 5–11 y métricas, observador terminal, previews estructuradas e identidad de tools proyectada en origen (ola 11). Progreso incremental de stream y asignaciones de intentos (ola 25). |
 | K6 Aprobación e interrupciones v2 | hecho, cortes C1–C6. Claim y renovación C7 con el reloj del Store (ola 24). |

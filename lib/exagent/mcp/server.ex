@@ -18,7 +18,7 @@ defmodule ExAgent.MCP.Server do
   `structuredContent` alongside JSON text. Invalid `x-mcp-header` declarations
   in the input schema raise at startup. Supply `:capabilities` for before-
   and after-tool hooks (including `ExAgent.Tool.OutputLimit`), `ExAgent.Guardrail`
-  tool stages and `:permissions` for name-based admission. A tool-input tripwire
+  tool stages and `:permissions` for admission by name and validated arguments. A tool-input tripwire
   returns `isError` without running the tool; a tool-output tripwire withholds a
   confirmed result behind a JSON-RPC error. Input and output guardrails raise. The authenticated actor becomes `RunContext.deps`.
   With `:elicitation` enabled, the authenticated MCP client may authorize a
@@ -676,7 +676,7 @@ defmodule ExAgent.MCP.Server do
     progress = if stream, do: Exchange.progress(meta["progressToken"])
 
     approval =
-      if entry.permission == :ask and phase == :ready do
+      if entry.may_ask? and phase == :ready do
         Exchange.approval(
           state.config.elicitation,
           state.sessions[sid].elicitation,
@@ -684,7 +684,7 @@ defmodule ExAgent.MCP.Server do
           self()
         )
       else
-        entry.permission
+        :ask
       end
 
     config =

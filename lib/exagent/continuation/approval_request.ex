@@ -19,6 +19,10 @@ defmodule ExAgent.Continuation.ApprovalRequest do
   checklist offers edits when the node has no tool-input guardrail. Other
   structural calls accept `[:approve, :deny]`.
 
+  `:permission_rule` identifies the winning permission rule when a rule
+  requested the review. The default action, a tool's own approval requirement
+  and requests written before rule attribution can leave it `nil`.
+
   Ordinary inspection omits `:args`. An authorized review interface can read
   them through `request.args`. Run histories and stored records can also
   contain the original arguments.
@@ -39,7 +43,7 @@ defmodule ExAgent.Continuation.ApprovalRequest do
     :definition,
     :decisions
   ]
-  defstruct @enforce_keys ++ [:expires_at, :call_ref]
+  defstruct @enforce_keys ++ [:expires_at, :call_ref, :permission_rule]
 
   @type decision_kind :: :approve | :edit | :deny
   @type t :: %__MODULE__{
@@ -56,6 +60,7 @@ defmodule ExAgent.Continuation.ApprovalRequest do
           call_ref: String.t() | nil,
           tool_name: String.t(),
           args: map(),
+          permission_rule: String.t() | nil,
           definition: %{String.t() => String.t()},
           decisions: [decision_kind()]
         }

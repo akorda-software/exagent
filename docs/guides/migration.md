@@ -32,6 +32,22 @@ keys on a zero-argument tool, use
 `%{type: "object", properties: %{}, additionalProperties: false}` as its
 `:parameters_json_schema`.
 
+### Adopt argument-based permission rules
+
+Existing `{tool_glob, action}` rules and `Permissions.decide/2` still work.
+Add `args: %{key => glob}` to match validated text fields. Use
+`Permissions.decide/3` when checking a call with arguments.
+
+Deploy readers and workers that support the new formats before enabling
+new writers in the same Store namespace. Permission floors with argument
+predicates use policy format 2. Approvals attributed to an explicit rule
+use approval format 2. Older binaries reject these records at load or
+resume. The new readers accept existing floors and approvals in place, and
+the Store schema stays the same. Keep the compatible executable available
+until its open records have been resolved. Match `permission_rule` as an
+optional field in review and event consumers.
+[Argument rules](tools-and-output.md#match-permissions-against-tool-arguments)
+
 ### Apply the wave 26 adoption fixes
 
 - Refresh generated chat integrations. Forward the chat module's optional

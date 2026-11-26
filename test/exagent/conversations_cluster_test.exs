@@ -4,7 +4,9 @@ defmodule ExAgent.ConversationsClusterTest do
   use ExUnit.Case, async: false
   import ExAgent.TestSupport.Read, only: [read_ok!: 1]
 
-  alias ExAgent.{Conversations, Event, Permissions, Server, Store}
+  alias ExAgent.{Continuation, Conversations, Event, Message, Permissions, Server, Store}
+  alias ExAgent.Message.Part.{ToolCall, ToolReturn}
+  alias ExAgent.Models.Test, as: TestModel
   alias ExAgent.Test.ConversationCluster, as: Cluster
 
   @moduletag timeout: 120_000
@@ -240,6 +242,57 @@ defmodule ExAgent.ConversationsClusterTest do
     assert call(b, Cluster, :prompts, [restored]) == ["previous", "next"]
     assert counts(a) == {5, 2}
     assert counts(b) == {0, 0}
+  end
+
+  @tag :distributed
+  test "another node resumes a persisted argument approval and keeps the original floor" do
+    {origin, origin_node} = peer("argument_origin")
+    {resumer, resumer_node} = peer("argument_resumer")
+    connect(origin, resumer, resumer_node)
+
+    for peer <- [origin, resumer] do
+      assert {:ok, _} = call(peer, Application, :ensure_all_started, [:exagent])
+      assert :ok = call(peer, Cluster, :setup_node, [])
+    end
+
+    store = Store.scoped({Cluster.RemoteStore, {origin_node, Store.ETS}}, "cluster")
+    safe = %{"command" => "git status"}
+    blocked = %{"command" => "rm -rf /tmp/example"}
+    request = &{:tool_calls, [%ToolCall{tool_name: "effect", tool_call_id: &1, args: &2}]}
+    model = %TestModel{script: [request.("a", safe), request.("b", blocked), "done"]}
+    agent = %{Cluster.server_options(@key, store)[:agent] | model: model}
+    config = Cluster.argument_continuation(store)
+
+    rules = [{"effect", :deny}, {"effect", :ask, args: %{"command" => "git *"}}]
+    policy = Permissions.new!(rules: rules)
+    opts = [continuation: config]
+
+    assert {:ok, %{status: :paused, run_id: run}} =
+             call(origin, Cluster, :run_with_permissions, [agent, opts, rules])
+
+    assert call(origin, Cluster, :counted, [:effect]) == 0
+
+    assert {:ok, [%{args: ^safe, permission_rule: rule} = pending]} =
+             call(resumer, Continuation, :pending, [store, config.id])
+
+    assert {:ask, ^rule} = Permissions.match_rule(policy, "effect", safe)
+
+    review = [actor: "reviewer", authorize: &Cluster.authorize_review/3]
+
+    assert {:ok, %{continuation: reference}} =
+             call(resumer, Continuation, :decide, [store, pending, :approve, review])
+
+    assert {:ok, %{output: "done", run_id: ^run, messages: messages}} =
+             call(resumer, ExAgent, :resume, [agent, reference, opts])
+
+    assert [{"a", :succeeded}, {"b", :denied}] =
+             for(
+               %ToolReturn{} = part <- Message.parts(messages),
+               do: {part.tool_call_id, part.status}
+             )
+
+    assert call(origin, Cluster, :counted, [:effect]) == 0
+    assert call(resumer, Cluster, :counted, [:effect]) == 1
   end
 
   @tag :distributed

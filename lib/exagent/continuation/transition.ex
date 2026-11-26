@@ -1807,9 +1807,7 @@ defmodule ExAgent.Continuation.Transition do
         "call_wait" ->
           true = call["state"] == "prepared"
 
-          true =
-            Frame.permission10(r, p["run_id"], p["request_id"], call["binding"]["tool_name"]) ==
-              :ask
+          {:ask, _} = Frame.permission10(r, p["run_id"], p["request_id"], call["binding"])
 
           frontier =
             if root["frontier"]["state"] == "open",
@@ -1868,20 +1866,22 @@ defmodule ExAgent.Continuation.Transition do
     prepared = p["reason"] in ~w(permission_denied admission_error reviewer_denied)
     denial = reviewer_denial10(r, p, call)
 
+    allowed? =
+      p["reason"] == "permission_denied" and
+        match?({:allow, _}, Frame.permission10(r, p["run_id"], p["request_id"], call["binding"]))
+
     true =
       (call["state"] == if(prepared, do: "prepared", else: "preparing") and
          p["reason"] != "reviewer_denied") or
         (call["state"] == "approval" and p["reason"] == "permission_denied" and
-           Frame.permission10(r, p["run_id"], p["request_id"], original.tool_name) != :allow) or
+           not allowed?) or
         (call["state"] == "approval" and p["reason"] == "reviewer_denied" and
            is_nil(p["error"]) and not is_nil(denial))
 
     data = Frame.request_data10(r, p["run_id"], p["request_id"])
     true = p["reason"] != "unknown_tool" or is_nil(data["tool_descriptors"][original.tool_name])
 
-    true =
-      p["reason"] != "permission_denied" or
-        Frame.permission10(r, p["run_id"], p["request_id"], original.tool_name) != :allow
+    false = allowed?
 
     {:ok, raw} =
       if p["reason"] == "reviewer_denied",
@@ -2252,17 +2252,22 @@ defmodule ExAgent.Continuation.Transition do
         aid =
           "approval-" <> elem(Record.digest([b["run_id"], b["request_id"], "approval", id]), 1)
 
-        {:ok, approval} =
-          Approval.new(
-            Map.merge(Map.take(c["binding"], ~w(tool_name args schema_hash)), %{
-              "id" => aid,
-              "run_id" => b["run_id"],
-              "call_id" => id,
-              "definition" => child["definition"],
-              "policy" => child["policy"],
-              "requested_revision" => r["revision"] + 1
-            })
-          )
+        {:ask, rule} = Frame.permission10(r, b["run_id"], b["request_id"], c["binding"])
+
+        binding =
+          c["binding"]
+          |> Map.take(~w(tool_name args schema_hash))
+          |> Map.merge(%{
+            "id" => aid,
+            "run_id" => b["run_id"],
+            "call_id" => id,
+            "definition" => child["definition"],
+            "policy" => child["policy"],
+            "requested_revision" => r["revision"] + 1
+          })
+          |> Approval.bind_rule(rule)
+
+        {:ok, approval} = Approval.new(binding)
 
         {aid, approval}
       end

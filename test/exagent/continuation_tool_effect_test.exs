@@ -1,7 +1,7 @@
 defmodule ExAgent.ContinuationToolEffectTest do
   use ExUnit.Case, async: false
 
-  alias ExAgent.{Continuation, Event, PubSub, Server, Store, TestRepo, Tool}
+  alias ExAgent.{Continuation, Event, Permissions, PubSub, Server, Store, TestRepo, Tool}
   alias ExAgent.Continuation.Record
   alias ExAgent.Coordination.{Composition, Flow}
   alias ExAgent.Message.Part.{ToolCall, ToolReturn}
@@ -29,6 +29,14 @@ defmodule ExAgent.ContinuationToolEffectTest do
     test "#{inspect(runtime)} on #{backend} uses an authorized lookup and never calls the write again",
          %{store: store} do
       verify_write_lookup(store, unquote(runtime))
+    end
+
+    @tag backend: backend
+    if backend != :ets, do: @tag(:postgres)
+
+    test "#{inspect(runtime)} on #{backend} restores the argument rule and confirms only its approved call",
+         %{store: store} do
+      verify_argument_approval(store, unquote(runtime))
     end
   end
 
@@ -338,6 +346,10 @@ defmodule ExAgent.ContinuationToolEffectTest do
     script = [{:tool_calls, [call("keep")]}, {:tool_calls, [call("effect")]}, answer]
     agent = ExAgent.new(model: %TestModel{script: script, usage: usage()}, tools: [kept, tool])
 
+    definition_for(runtime, agent)
+  end
+
+  defp definition_for(runtime, agent) do
     case runtime do
       ExAgent ->
         agent
@@ -347,6 +359,59 @@ defmodule ExAgent.ContinuationToolEffectTest do
         kind = if workflow == Composition, do: :sequence, else: :parallel
         workflow.new(kind: kind, id: "effect-recovery", version: "1", steps: [step])
     end
+  end
+
+  defp verify_argument_approval(store, runtime) do
+    owner = self()
+    safe = %{"query" => "SELECT 1"}
+    denied = %{"query" => "DELETE FROM sample"}
+
+    tool =
+      Tool.new(
+        name: "sql",
+        call: fn _, args ->
+          send(owner, {:sql, args})
+          "ok"
+        end
+      )
+
+    script = [
+      {:tool_calls, [%ToolCall{tool_name: "sql", tool_call_id: "a", args: safe}]},
+      {:tool_calls, [%ToolCall{tool_name: "sql", tool_call_id: "b", args: denied}]},
+      "done"
+    ]
+
+    agent = ExAgent.new(model: %TestModel{script: script, usage: usage()}, tools: [tool])
+    definition = definition_for(runtime, agent)
+    config = %{config(store, runtime) | lease_ms: 60_000}
+    opts = [continuation: config]
+
+    policy =
+      Permissions.new!(rules: [{"sql", :deny}, {"sql", :ask, args: %{"query" => "SELECT *"}}])
+
+    run_opts =
+      if runtime == ExAgent,
+        do: [permissions: policy],
+        else: [root_options: [permissions: policy]]
+
+    assert {:ok, %{status: :paused}} = runtime.run(definition, "start", opts ++ run_opts)
+    refute_received {:sql, _}
+
+    assert {:ok, [%{args: ^safe, permission_rule: rule} = request]} =
+             Continuation.pending(store, config.id)
+
+    assert {:ask, ^rule} = Permissions.match_rule(policy, "sql", safe)
+    assert is_binary(rule)
+
+    assert {:ok, %{continuation: reference}} =
+             Continuation.decide(store, request, :approve,
+               actor: "host",
+               authorize: fn actor, :approve, _ -> {:ok, actor} end
+             )
+
+    assert {:ok, %{status: :succeeded}} = runtime.resume(definition, reference, opts)
+    assert_received {:sql, ^safe}
+    refute_received {:sql, _}
   end
 
   defp config(store, runtime) do

@@ -442,9 +442,21 @@ defmodule ExAgent.Run.ToolExecution do
             edited = %{call | args: args}
 
             decision =
-              if args === call.args,
-                do: :ok,
-                else: Capabilities.check_tool_input(state, edited)
+              cond do
+                args === call.args ->
+                  :ok
+
+                ExecutionScope.permits_edit?(
+                  state.execution_scope,
+                  call.tool_name,
+                  call.args,
+                  args
+                ) ->
+                  Capabilities.check_tool_input(state, edited)
+
+                true ->
+                  :deny
+              end
 
             {if(decision == :ok, do: :allow, else: decision), edited, args, :reviewer}
 

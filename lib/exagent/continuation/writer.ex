@@ -1529,7 +1529,7 @@ defmodule ExAgent.Continuation.Writer do
   # arguments, compared by canonical bytes after the loop revalidates them.
   def handle_call({:admit, run, call, tool, edited, certificate, reserved?}, _, s) do
     budget = ExecutionScope.check_reserved_tools(run.execution_scope, run.model_request_id)
-    action = ExecutionScope.decision(run.execution_scope, tool)
+    {action, rule} = ExecutionScope.decision(run.execution_scope, tool, call.args)
     approval_id = effect_id(run, "approval", call.tool_call_id)
     previous = get_in(s.record, ["execution", "progress", "approvals", approval_id])
     frame = Frame.node(s.record["execution"]["progress"]["runtime"], run.run_id)
@@ -1565,13 +1565,18 @@ defmodule ExAgent.Continuation.Writer do
         {:reply, {:denied, Approval.denial_message(previous)}, s}
 
       action == :ask and not (is_map(previous) and Approval.approved?(previous)) ->
-        {:reply, :pending, %{s | pending: Map.put(s.pending, approval_id, binding)}}
+        pending = Map.put(s.pending, approval_id, Approval.bind_rule(binding, rule))
+        {:reply, :pending, %{s | pending: pending}}
 
       is_map(previous) and Approval.edited?(previous) and is_nil(edited) ->
         {:reply, {:edit, Approval.approved_args(previous)}, s}
 
       not edited_matches?(previous, edited) ->
         {:reply, {:error, :approval_payload_changed}, s}
+
+      not is_nil(edited) and
+          not ExecutionScope.permits_edit?(run.execution_scope, call.tool_name, call.args, edited) ->
+        {:reply, :deny, s}
 
       GuardrailEvidence.stage?(guardrail_binding, :tool_input) and is_nil(certificate) ->
         {:reply, {:check_guardrail, effective_args(previous, args)}, s}
@@ -2772,16 +2777,9 @@ defmodule ExAgent.Continuation.Writer do
       ]
 
     current = batch["calls"][call.tool_call_id]
-    action = ExecutionScope.decision(run.execution_scope, tool)
-
-    approved =
-      Frame.authorized10?(
-        s.record,
-        run.run_id,
-        run.model_request_id,
-        call.tool_call_id,
-        current["binding"]
-      )
+    binding = current["binding"]
+    original = binding["args"]
+    {action, _} = ExecutionScope.decision(run.execution_scope, tool, original)
 
     cond do
       ExecutionScope.check_reserved_tools(run.execution_scope, run.model_request_id) != :ok ->
@@ -2790,11 +2788,29 @@ defmodule ExAgent.Continuation.Writer do
       action == :deny ->
         {:reply, :deny, s}
 
+      call.args !== original and
+          not ExecutionScope.permits_edit?(run.execution_scope, tool.name, original, call.args) ->
+        {:reply, :deny, s}
+
       action == :ask and current["state"] == "approval" and
-          reviewer_denied10?(s.record, run, call.tool_call_id, current["binding"]) ->
+          reviewer_denied10?(s.record, run, call.tool_call_id, binding) ->
         {:reply, :reviewer_denied, s}
 
-      action == :ask and not approved ->
+      action == :ask and
+          not match?(
+            {:ask, _},
+            Frame.permission10(s.record, run.run_id, run.model_request_id, binding)
+          ) ->
+        {:reply, {:error, :approval_mismatch}, s}
+
+      action == :ask and
+          not Frame.authorized10?(
+            s.record,
+            run.run_id,
+            run.model_request_id,
+            call.tool_call_id,
+            binding
+          ) ->
         {reply, next} =
           if root["frame_version"] == 11 and current["state"] == "approval" and
                root["frontier"]["state"] == "draining" and
@@ -2810,7 +2826,7 @@ defmodule ExAgent.Continuation.Writer do
             run.run_id,
             run.model_request_id,
             call.tool_call_id,
-            current["binding"]
+            binding
           )["args"] ->
         {:reply, {:error, :approval_mismatch}, s}
 
@@ -3372,7 +3388,12 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   defp approval_matches?(previous, binding) do
-    case Approval.new(Map.put(binding, "requested_revision", previous["requested_revision"])) do
+    binding =
+      binding
+      |> Map.put("requested_revision", previous["requested_revision"])
+      |> Approval.bind_rule(previous["permission_rule"])
+
+    case Approval.new(binding) do
       {:ok, candidate} -> candidate["payload_hash"] === previous["payload_hash"]
       _ -> false
     end

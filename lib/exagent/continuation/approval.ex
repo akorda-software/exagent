@@ -1,17 +1,19 @@
 defmodule ExAgent.Continuation.Approval do
   @moduledoc false
+  alias ExAgent.Permissions
   alias ExAgent.Continuation.Record
   alias ExAgent.Tool.JSON
 
   @binding ~w(approval_version id run_id call_id tool_name args schema_hash definition policy requested_revision)
-  @fields @binding ++ ~w(payload_hash decision)
+  @outcome ~w(payload_hash decision)
 
   @default_denial "The reviewer denied this tool call."
   @max_message_bytes 4096
 
   def new(attributes) do
-    with {:ok, attributes} <- JSON.normalize(attributes),
-         binding = Map.put(attributes, "approval_version", 1),
+    with {:ok, attributes} when is_map(attributes) <- JSON.normalize(attributes),
+         version = if(Map.has_key?(attributes, "permission_rule"), do: 2, else: 1),
+         binding = Map.put(attributes, "approval_version", version),
          true <- binding?(binding),
          {:ok, hash} <- Record.digest(binding) do
       {:ok, Map.merge(binding, %{"payload_hash" => hash, "decision" => nil})}
@@ -20,10 +22,14 @@ defmodule ExAgent.Continuation.Approval do
     end
   end
 
-  def valid?(approval) when is_map(approval) do
-    binding = Map.take(approval, @binding)
+  def bind_rule(attributes, nil), do: attributes
+  def bind_rule(attributes, rule), do: Map.put(attributes, "permission_rule", rule)
 
-    Record.exact?(approval, @fields) and binding?(binding) and
+  def valid?(approval) when is_map(approval) do
+    keys = binding_keys(approval)
+    binding = Map.take(approval, keys)
+
+    Record.exact?(approval, keys ++ @outcome) and binding?(binding) and
       Record.digest(binding) == {:ok, approval["payload_hash"]} and
       decision?(approval["decision"])
   end
@@ -89,13 +95,23 @@ defmodule ExAgent.Continuation.Approval do
   def decision(action, actor_id, at, extra) when extra == %{},
     do: {:ok, %{"action" => action, "actor_id" => actor_id, "at" => at}}
 
+  defp binding_keys(%{"approval_version" => 2}), do: ["permission_rule" | @binding]
+  defp binding_keys(_), do: @binding
+
   defp binding?(b) do
-    Record.exact?(b, @binding) and b["approval_version"] == 1 and
+    Record.exact?(b, binding_keys(b)) and rule_binding?(b) and
       Enum.all?(~w(id run_id call_id tool_name), &Record.text?(b[&1])) and
       is_map(b["args"]) and Record.reference?(b["definition"]) and
       Record.reference?(b["policy"]) and Record.positive?(b["requested_revision"]) and
       is_binary(b["schema_hash"]) and Regex.match?(~r/\A[0-9a-f]{64}\z/, b["schema_hash"])
   end
+
+  defp rule_binding?(%{"approval_version" => 1}), do: true
+
+  defp rule_binding?(%{"approval_version" => 2, "permission_rule" => rule}),
+    do: Permissions.rule_ref?(rule)
+
+  defp rule_binding?(_), do: false
 
   defp decision?(nil), do: true
 

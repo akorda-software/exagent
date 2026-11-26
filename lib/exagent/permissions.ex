@@ -1,8 +1,8 @@
 defmodule ExAgent.Permissions do
   @moduledoc stability: :stable
   @moduledoc """
-  Per-tool admission control: `:allow`, `:ask` or `:deny`, matched against tool
-  names with glob patterns — the same model opencode uses for tool safety.
+  Per-tool admission control with `:allow`, `:ask` and `:deny`. Rules match tool
+  names and can also require glob matches on validated text arguments.
 
   **Stability — Stable.**
 
@@ -53,7 +53,7 @@ defmodule ExAgent.Permissions do
       ExAgent.Permissions.decide(perms, "write")       #=> :deny
   """
 
-  @type action :: :allow | :ask | :deny
+  @type action :: ExAgent.Verdict.t()
 
   @typedoc "A reviewer decision for an `:ask` tool call."
   @type decision ::
@@ -61,18 +61,28 @@ defmodule ExAgent.Permissions do
 
   defstruct rules: [], default: :allow
   @actions [:allow, :ask, :deny]
+  @rules_description "a list of {tool_glob, action} or {tool_glob, action, args: %{path => glob}} rules"
+
+  @typep path :: [String.t(), ...]
+  @typep compiled_rule ::
+           {Regex.t(), action()}
+           | {Regex.t(), action(), String.t(), [{path(), String.t(), Regex.t()}]}
 
   @type t :: %__MODULE__{
-          # compiled {Regex.t(), action()} pairs, in evaluation order
-          rules: [{Regex.t(), action()}],
+          rules: [compiled_rule()],
           default: action()
         }
 
   @doc """
-  Build a permissions set from `rules` (`[{glob_string, action}]`) and a
-  `:default` action. Globs support `*` (any run of characters) and `?` (one byte).
-  In both allow and deny rules, use the exact tool name when matching a specific
-  multibyte character, for example `read_é`.
+  Build a permissions set from `:rules` and a `:default` action. A rule is
+  `{tool_glob, action}` or `{tool_glob, action, args: %{path => glob}}`. Use a
+  string for a top-level argument key and a list of strings for a nested
+  object path. All paths must lead to text and match their respective globs.
+
+  Argument globs match the entire string. `*` matches zero or more bytes
+  and `?` matches one byte, including line breaks. Use literal text to match
+  a specific multibyte character. Tool-name globs also support `*` and `?`.
+  Rules use the JSON names of argument keys.
 
   Raises `ArgumentError` for unknown or duplicate options, malformed rules, or
   actions other than `:allow`, `:ask` and `:deny`. The message names the option,
@@ -86,31 +96,144 @@ defmodule ExAgent.Permissions do
     rules = Keyword.get(opts, :rules, [])
 
     ExAgent.Options.check!(
-      is_list(rules) and
-        Enum.all?(rules, &match?({glob, action} when is_binary(glob) and action in @actions, &1)),
+      is_list(rules) and not List.improper?(rules),
       "Permissions",
       :rules,
-      "a list of {glob_string, :allow | :ask | :deny} pairs"
+      @rules_description
     )
 
-    %__MODULE__{rules: Enum.map(rules, &compile_rule/1), default: default}
+    %__MODULE__{rules: Enum.map(rules, &compile_rule!/1), default: default}
   end
 
   @doc """
-  Decide the action for a tool name (last matching rule wins, else default).
+  Decide the action for a tool name with no arguments.
 
   An unknown selected action in a manually constructed or modified struct is
   treated as `:deny`. Prefer `new!/1` to reject invalid configuration up front.
   """
   @spec decide(t(), String.t()) :: action()
-  def decide(%__MODULE__{rules: rules, default: default}, tool_name) when is_binary(tool_name) do
-    action =
-      Enum.reduce(rules, default, fn {regex, action}, acc ->
-        if Regex.match?(regex, tool_name), do: action, else: acc
-      end)
+  def decide(permissions, tool_name), do: decide(permissions, tool_name, %{})
 
-    if action in [:allow, :ask, :deny], do: action, else: :deny
+  @doc """
+  Decide the action for a tool name and its validated argument map. The last
+  matching rule wins. Use the default when no rule matches.
+  """
+  @spec decide(t(), String.t(), map()) :: action()
+  def decide(%__MODULE__{} = permissions, tool_name, args)
+      when is_binary(tool_name) and is_map(args) do
+    case select(permissions, tool_name, args) do
+      nil -> checked_action(permissions.default)
+      :match_failed -> :deny
+      {rule, _} -> checked_action(elem(rule, 1))
+    end
   end
+
+  @doc """
+  Return the decision and the winning rule's reference. References use
+  `rule-<position>-<hash>` with a one-based position and a lowercase
+  SHA-256 hash of the rule. The reference is `nil` when no rule decided.
+  """
+  @spec match_rule(t(), String.t(), map()) :: {action(), String.t() | nil}
+  def match_rule(%__MODULE__{} = permissions, tool_name, args)
+      when is_binary(tool_name) and is_map(args) do
+    case select(permissions, tool_name, args) do
+      nil ->
+        {checked_action(permissions.default), nil}
+
+      {rule, index} when elem(rule, 1) in @actions ->
+        {:ok, hash} = ExAgent.Continuation.Record.digest(rule_data(rule))
+        {elem(rule, 1), "rule-#{index}-#{hash}"}
+
+      _ ->
+        {:deny, nil}
+    end
+  end
+
+  @doc false
+  def rule_ref?(value),
+    do: is_binary(value) and Regex.match?(~r/\Arule-[1-9][0-9]{0,17}-[0-9a-f]{64}\z/, value)
+
+  @doc false
+  def intersect(matches, requires_approval?) do
+    cond do
+      Enum.any?(matches, &match?({:deny, _}, &1)) ->
+        {:deny, nil}
+
+      rule = Enum.find_value(matches, fn {action, rule} -> action == :ask && rule end) ->
+        {:ask, rule}
+
+      requires_approval? or {:ask, nil} in matches ->
+        {:ask, nil}
+
+      true ->
+        {:allow, nil}
+    end
+  end
+
+  @doc false
+  def permits_edit?(%__MODULE__{} = permissions, name, original, edited) do
+    case decide(permissions, name, edited) do
+      :allow -> true
+      :ask -> decide(permissions, name, original) == :ask
+      :deny -> false
+    end
+  end
+
+  @doc false
+  def possible?(%__MODULE__{rules: rules} = permissions, name, action) do
+    decide(permissions, name) == action or
+      Enum.any?(rules, fn
+        {regex, ^action, _, _} -> Regex.match?(regex, name)
+        _ -> false
+      end)
+  end
+
+  defp select(%__MODULE__{rules: rules}, name, args) do
+    rules
+    |> Enum.with_index(1)
+    |> Enum.reduce(nil, fn {rule, _} = entry, selected ->
+      if matches?(rule, name, args), do: entry, else: selected
+    end)
+  catch
+    :permission_glob_failed -> :match_failed
+  end
+
+  defp checked_action(action) when action in @actions, do: action
+  defp checked_action(_), do: :deny
+
+  defp matches?({regex, _}, name, _args), do: Regex.match?(regex, name)
+
+  defp matches?({regex, _, _, predicates}, name, args) do
+    Regex.match?(regex, name) and
+      Enum.all?(predicates, fn {path, _, pattern} ->
+        text = argument(args, path)
+        is_binary(text) and String.valid?(text) and text_matches?(pattern, text)
+      end)
+  end
+
+  defp text_matches?(pattern, text) do
+    case :re.run(text, Regex.re_pattern(pattern), [:report_errors, {:capture, :none}]) do
+      :match -> true
+      :nomatch -> false
+      {:error, _} -> throw(:permission_glob_failed)
+    end
+  end
+
+  defp argument(value, []), do: value
+
+  defp argument(map, [key | rest]) when is_map(map) and not is_struct(map) do
+    case Map.fetch(map, key) do
+      {:ok, value} ->
+        argument(value, rest)
+
+      :error ->
+        Enum.find_value(map, fn {candidate, value} ->
+          if is_atom(candidate) and Atom.to_string(candidate) == key, do: argument(value, rest)
+        end)
+    end
+  end
+
+  defp argument(_, _), do: nil
 
   @doc """
   Resolve an `:ask` decision through an optional `approve` callback.
@@ -146,9 +269,82 @@ defmodule ExAgent.Permissions do
 
   def resolve(_action, _tool_call, _approve), do: :deny
 
-  defp compile_rule({glob, action}), do: {compile_glob(glob), action}
+  @doc false
+  def dump(%__MODULE__{} = permissions) do
+    rules = Enum.map(permissions.rules, &rule_data/1)
+    data = %{"default" => Atom.to_string(permissions.default), "rules" => rules}
+    if Enum.any?(rules, &is_map/1), do: Map.put(data, "version", 2), else: data
+  end
 
-  defp compile_glob(glob) when is_binary(glob) do
+  @doc false
+  def load!(%{"version" => 2} = data) do
+    permissions = load_policy!(data, &load_rule!/1)
+    true = dump(permissions) === data
+    permissions
+  end
+
+  def load!(data) when map_size(data) == 2, do: load_policy!(data, &load_name_rule!/1)
+
+  defp load_policy!(%{"default" => default, "rules" => rules}, load_rule) when is_list(rules) do
+    %__MODULE__{default: action!(default), rules: Enum.map(rules, load_rule)}
+  end
+
+  defp rule_data({regex, action}),
+    do: [Regex.source(regex), Regex.opts(regex), Atom.to_string(action)]
+
+  defp rule_data({_, action, tool, predicates}),
+    do: %{
+      "tool" => tool,
+      "action" => Atom.to_string(action),
+      "args" => Enum.map(predicates, fn {path, glob, _} -> [path, glob] end)
+    }
+
+  defp load_rule!(%{"tool" => tool, "action" => action, "args" => args}) when is_list(args) do
+    args = Map.new(args, fn [path, glob] -> {path, glob} end)
+    compile_rule!({tool, action!(action), args: args})
+  end
+
+  defp load_rule!(rule), do: load_name_rule!(rule)
+
+  defp load_name_rule!([pattern, opts, action]),
+    do: {Regex.compile!(pattern, opts), action!(action)}
+
+  defp action!("allow"), do: :allow
+  defp action!("ask"), do: :ask
+  defp action!("deny"), do: :deny
+
+  defp compile_rule!({glob, action}) when is_binary(glob) and action in @actions,
+    do: {compile_glob!(glob), action}
+
+  defp compile_rule!({glob, action, [args: args]})
+       when is_binary(glob) and action in @actions and is_map(args) and not is_struct(args) and
+              map_size(args) > 0 do
+    predicates =
+      args
+      |> Enum.map(fn {path, pattern} -> {path!(path), pattern} end)
+      |> Enum.sort()
+
+    if predicates |> Enum.uniq_by(&elem(&1, 0)) |> length() != map_size(args),
+      do: invalid_rules!()
+
+    {compile_glob!(glob), action, glob,
+     Enum.map(predicates, fn {path, pattern} -> {path, pattern, compile_text_glob!(pattern)} end)}
+  end
+
+  defp compile_rule!(_), do: invalid_rules!()
+
+  defp path!(key) when is_binary(key), do: path!([key])
+
+  defp path!([_ | _] = keys) do
+    if not List.improper?(keys) and Enum.all?(keys, &key?/1), do: keys, else: invalid_rules!()
+  end
+
+  defp path!(_), do: invalid_rules!()
+  defp key?(key), do: is_binary(key) and key != "" and String.valid?(key)
+
+  defp compile_glob!(glob) do
+    if not String.valid?(glob), do: invalid_rules!()
+
     pattern =
       glob
       |> Regex.escape()
@@ -156,6 +352,33 @@ defmodule ExAgent.Permissions do
       |> String.replace("\\?", ".")
       |> then(&"^#{&1}$")
 
-    Regex.compile!(pattern)
+    compile_regex!(pattern, "")
   end
+
+  defp compile_text_glob!(glob) do
+    if not (is_binary(glob) and String.valid?(glob)), do: invalid_rules!()
+    [first | rest] = String.split(glob, "*")
+    pattern = IO.iodata_to_binary(["\\A", text_fragment(first), text_wildcards(rest), "\\z"])
+    compile_regex!(pattern, "s")
+  end
+
+  # Interior fragments have a fixed width. Keeping their earliest match avoids
+  # retrying the same suffix for different allocations of the preceding stars.
+  defp text_wildcards([]), do: []
+  defp text_wildcards([last]), do: [".*", text_fragment(last)]
+  defp text_wildcards(["" | rest]), do: text_wildcards(rest)
+
+  defp text_wildcards([next | rest]),
+    do: ["(?>.*?", text_fragment(next), ")", text_wildcards(rest)]
+
+  defp text_fragment(fragment), do: fragment |> Regex.escape() |> String.replace("\\?", ".")
+
+  defp compile_regex!(pattern, opts) do
+    case Regex.compile(pattern, opts) do
+      {:ok, regex} -> regex
+      {:error, _} -> invalid_rules!()
+    end
+  end
+
+  defp invalid_rules!, do: ExAgent.Options.invalid!("Permissions", :rules, @rules_description)
 end

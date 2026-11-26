@@ -17,6 +17,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   `bin/check --chaos` on three BEAM peers and private PostgreSQL. The
   suite uses controlled clocks and barriers for admission and recovery.
 
+- `Permissions` can match validated text arguments with globs. C7 retains
+  argument rules in its permission floor across resumes. Explicit approval
+  rules publish a reference in the request and event. Existing journals
+  still restore. Upgrade readers before writing the new formats.
+  [Migration](guides/migration.md#adopt-argument-based-permission-rules)
+
 - CodeMode binds nested arguments and reports the affected step when a
   program stops. A failed batch exposes confirmed step effects in the host
   run error. Durable Servers reject CodeMode at startup. Doctor's

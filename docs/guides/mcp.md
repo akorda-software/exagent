@@ -140,8 +140,11 @@ JSON-RPC parse error (`-32700`).
   `-32602`. Use a shorter ID for that page. A structured success emits the validated JSON
   object in `structuredContent` and its JSON encoding as text. Schema-free
   tools emit text. `before_tool_call` runs before JSV validates the effective
-  arguments and `:permissions` authorizes the call. The server runs result
-  hooks after checking retention and validates the resulting output again.
+  arguments and `:permissions` authorizes the call by name and any configured
+  text argument rules. With elicitation enabled, a tool that can need
+  approval may open an SSE response before its argument checks complete.
+  The server runs result hooks after checking retention and validates the
+  resulting output again.
   `ExAgent.Guardrail.tool_input/2` and `tool_output/2` capabilities apply too:
   an input tripwire answers `isError` without running the tool, and an output
   tripwire withholds a confirmed result behind a JSON-RPC error (the effect is

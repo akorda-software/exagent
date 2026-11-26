@@ -12,12 +12,15 @@ defmodule ExAgent.MCP.Server.Tools do
     by_name =
       Map.new(entries, fn entry ->
         tool = entry.tool
-        action = Permissions.decide(permissions, tool.name)
-        action = if action == :allow and tool.requires_approval, do: :ask, else: action
+
+        may_ask? =
+          Permissions.possible?(permissions, tool.name, :ask) or
+            (tool.requires_approval and Permissions.possible?(permissions, tool.name, :allow))
 
         {tool.name,
          Map.merge(entry, %{
-           permission: action,
+           permissions: permissions,
+           may_ask?: may_ask?,
            routing: routing!(tool.name, entry.spec["inputSchema"])
          })}
       end)
@@ -155,7 +158,7 @@ defmodule ExAgent.MCP.Server.Tools do
          {:ok, effective} <- validate(tool, effective, call.args !== args, config),
          :ok <- Capabilities.check_tool_input(state, %{call | args: effective}),
          :ok <- ToolExecution.check_deferral(tool, state),
-         :allow <- admit(tool, config, args, effective),
+         :allow <- admit(entry, config, args, effective),
          true <- System.monotonic_time(:millisecond) < deadline do
       call = %{call | args: effective}
       Exchange.advance(config.progress)
@@ -233,7 +236,17 @@ defmodule ExAgent.MCP.Server.Tools do
     _, _ -> :ok
   end
 
-  defp admit(tool, config, original, effective) do
+  defp admit(entry, config, original, effective) do
+    tool = entry.tool
+
+    case Permissions.decide(entry.permissions, tool.name, effective) do
+      :allow when not tool.requires_approval -> :allow
+      :deny -> :deny
+      _ -> ask(tool, config, original, effective)
+    end
+  end
+
+  defp ask(tool, config, original, effective) do
     case config.approval do
       ask when is_function(ask, 3) ->
         # Hooks may add credentials or change the operation. Never send new

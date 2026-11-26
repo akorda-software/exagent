@@ -1187,6 +1187,112 @@ defmodule ExAgent.ContinuationRuntimeTest do
     refute_receive :effect
   end
 
+  test "C7 retains an argument rule and its approval evidence across a new attempt", %{
+    store: store
+  } do
+    owner = self()
+    safe = %{"command" => "git status"}
+    blocked = %{"command" => "rm -rf /tmp/example"}
+    call = &{:tool_calls, [%Part.ToolCall{tool_name: "shell", tool_call_id: &1, args: &2}]}
+
+    shell =
+      Tool.new(
+        name: "shell",
+        call: fn _, args ->
+          send(owner, {:shell, args})
+          "done"
+        end
+      )
+
+    agent =
+      ExAgent.new(
+        model: %ExAgent.Models.Test{
+          script: [call.("review", safe), call.("deny", blocked), "done"]
+        },
+        tools: [shell]
+      )
+
+    permissions =
+      Permissions.new!(rules: [{"shell", :deny}, {"shell", :ask, args: %{"command" => "git *"}}])
+
+    opts = [continuation: config(store)]
+
+    events = ExAgent.run_stream(agent, "go", [permissions: permissions] ++ opts) |> Enum.to_list()
+    assert {:result, %{status: :paused}} = List.last(events)
+    assert {:ok, [request]} = Continuation.pending(store, "conversation")
+    assert %{args: ^safe, permission_rule: "rule-2-" <> _ = rule} = request
+    assert {:ask, ^rule} = Permissions.match_rule(permissions, "shell", safe)
+
+    assert Enum.any?(events, fn
+             {:approval_requested, %{pending: [%{permission_rule: ^rule}] = pending}} ->
+               not String.contains?(inspect(pending), "git")
+
+             _ ->
+               false
+           end)
+
+    {:ok, record} = Store.load_record(store, :agent, "conversation")
+
+    assert %{
+             "version" => 2,
+             "rules" => [_, %{"tool" => "shell", "args" => [[["command"], "git *"]]}]
+           } =
+             get_in(record, ~w(execution progress runtime permissions))
+
+    assert {:ok, %{continuation: reference}} =
+             Continuation.decide(store, request, :approve,
+               actor: :host,
+               authorize: fn :host, :approve, _ -> {:ok, "reviewer"} end
+             )
+
+    assert {:ok, %{output: "done"}} = ExAgent.resume(agent, reference, opts)
+    assert_received {:shell, ^safe}
+    refute_received {:shell, ^blocked}
+  end
+
+  test "a persisted reviewer edit cannot override an argument denial", %{store: store} do
+    owner = self()
+    original = %{"method" => "GET"}
+    edited = %{"method" => "POST"}
+
+    tool =
+      Tool.new(
+        name: "http",
+        call: fn _, args ->
+          send(owner, {:executed, args})
+          "ok"
+        end
+      )
+
+    call = %Part.ToolCall{tool_name: "http", tool_call_id: "review", args: original}
+    model = %ExAgent.Models.Test{script: [{:tool_calls, [call]}, "done"]}
+    agent = ExAgent.new(model: model, tools: [tool])
+
+    permissions =
+      Permissions.new!(rules: [{"http", :ask}, {"http", :deny, args: %{"method" => "POST"}}])
+
+    opts = [continuation: config(store)]
+
+    assert {:ok, %{status: :paused}} =
+             ExAgent.run(agent, "go", [permissions: permissions] ++ opts)
+
+    assert {:ok, [request]} = Continuation.pending(store, "conversation")
+
+    assert {:ok, %{continuation: reference}} =
+             Continuation.decide(store, request, {:approve, args: edited},
+               tool: tool,
+               actor: :host,
+               authorize: fn :host, :edit, _ -> {:ok, "reviewer"} end
+             )
+
+    assert {:ok, result} = ExAgent.resume(agent, reference, opts)
+
+    assert [%Part.ToolReturn{status: :denied}] =
+             Enum.filter(ExAgent.Message.parts(result.messages), &is_struct(&1, Part.ToolReturn))
+
+    refute_received {:executed, _}
+  end
+
   test "a missing or incomplete resume reference cannot start a run", %{store: store} do
     agent = agent(self())
     opts = [continuation: config(store)]

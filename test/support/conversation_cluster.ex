@@ -170,6 +170,24 @@ defmodule ExAgent.Test.ConversationCluster do
       model_codec: %{dump: fn _ -> {:ok, %{}} end, load: fn m, _ -> {:ok, m} end}
     }
 
+  def argument_continuation(store) do
+    Map.merge(continuation(), %{
+      id: "argument-run",
+      store: store,
+      model_codec: %{
+        dump: fn model -> {:ok, %{"index" => model.index}} end,
+        load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
+      }
+    })
+  end
+
+  def authorize_review(actor, :approve, _), do: {:ok, actor}
+
+  def run_with_permissions(agent, opts, rules) do
+    permissions = ExAgent.Permissions.new!(rules: rules)
+    ExAgent.run(agent, "review", [permissions: permissions] ++ opts)
+  end
+
   @doc "Start Conversations under a holder process that outlives the caller."
   def start_conversations(name, store, opts \\ []) do
     parent = self()

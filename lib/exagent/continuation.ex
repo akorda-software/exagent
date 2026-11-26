@@ -292,6 +292,7 @@ defmodule ExAgent.Continuation do
             call_id: approval["call_id"],
             tool_name: approval["tool_name"],
             args: approval["args"],
+            permission_rule: approval["permission_rule"],
             definition: approval["definition"],
             decisions: decisions(record, approval)
           }
@@ -337,14 +338,17 @@ defmodule ExAgent.Continuation do
     execution = record["execution"]
 
     approvals =
-      for {key, a} <- open_approvals(record),
-          do: %{
-            kind: :approval,
-            id: key,
-            run_id: a["run_id"],
-            call_ref: ToolEvidence.approval_call_ref(execution, a),
-            tool: a["tool_name"]
-          }
+      for {key, a} <- open_approvals(record) do
+        item = %{
+          kind: :approval,
+          id: key,
+          run_id: a["run_id"],
+          call_ref: ToolEvidence.approval_call_ref(execution, a),
+          tool: a["tool_name"]
+        }
+
+        if rule = a["permission_rule"], do: Map.put(item, :permission_rule, rule), else: item
+      end
 
     deferrals =
       for {key, %{"intent" => intent}} <- open_deferrals(record) do

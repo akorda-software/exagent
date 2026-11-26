@@ -1,7 +1,8 @@
 defmodule ExAgent.Verdict do
   @moduledoc stability: :candidate
   @moduledoc """
-  A policy decision shared by judges, classifier-backed guards and evaluators.
+  A policy decision shared by permissions, judges, classifier-backed guards
+  and evaluators.
 
   **Stability — Candidate.**
 

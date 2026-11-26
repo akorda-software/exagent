@@ -282,17 +282,32 @@ defmodule ExAgent.ExecutionScope do
     do: call(scope.pid, {:restore_composition_tree, scope.token, frame})
 
   @doc false
-  def decision(scope, tool) do
-    with {:ok, policies} <- call(scope.pid, {:policies, scope.token}) do
-      actions = Enum.map(tool_decisions(policies, tool), &elem(&1, 0))
+  def decision(scope, tool), do: elem(decision(scope, tool, %{}), 0)
 
-      cond do
-        :deny in actions -> :deny
-        :ask in actions -> :ask
-        true -> :allow
-      end
+  @doc false
+  def decision(scope, tool, args) do
+    with {:ok, policies} <- call(scope.pid, {:policies, scope.token}) do
+      matches =
+        Enum.map(policies, fn
+          {nil, _} -> {:allow, nil}
+          {permissions, _} -> Permissions.match_rule(permissions, tool.name, args)
+        end)
+
+      Permissions.intersect(matches, tool.requires_approval)
     else
-      _ -> :deny
+      _ -> {:deny, nil}
+    end
+  end
+
+  @doc false
+  def permits_edit?(scope, name, original, edited) do
+    with {:ok, policies} <- call(scope.pid, {:policies, scope.token}) do
+      Enum.all?(policies, fn
+        {nil, _} -> true
+        {permissions, _} -> Permissions.permits_edit?(permissions, name, original, edited)
+      end)
+    else
+      _ -> false
     end
   end
 
@@ -319,7 +334,7 @@ defmodule ExAgent.ExecutionScope do
   @doc false
   def authorize(scope, tool, tool_call, request_id) do
     with {:ok, policies} <- call(scope.pid, {:policies, scope.token}) do
-      decisions = tool_decisions(policies, tool)
+      decisions = tool_decisions(policies, tool, tool_call.args)
 
       if Enum.any?(decisions, fn {action, _} -> action not in [:allow, :ask] end) do
         :deny
@@ -338,10 +353,11 @@ defmodule ExAgent.ExecutionScope do
     end
   end
 
-  defp tool_decisions(policies, tool) do
+  defp tool_decisions(policies, tool, args) do
     decisions =
       Enum.map(policies, fn {permissions, approve} ->
-        {if(permissions, do: Permissions.decide(permissions, tool.name), else: :allow), approve}
+        {if(permissions, do: Permissions.decide(permissions, tool.name, args), else: :allow),
+         approve}
       end)
 
     if tool.requires_approval and Enum.all?(decisions, &(elem(&1, 0) == :allow)) do

@@ -6,6 +6,16 @@ defmodule ExAgent.PermissionsTest do
   alias ExAgent.Models.Test
   alias ExAgent.{Permissions, Tool}
 
+  defmodule PrepareQuery do
+    use ExAgent.Capability
+    defstruct []
+
+    def before_tool_call(_, %{tool_name: "sql", args: %{"query" => "prepared"}} = call, _),
+      do: {:ok, %{call | args: %{"query" => "SELECT 1"}}}
+
+    def before_tool_call(_, call, _), do: {:ok, call}
+  end
+
   describe "new!/1 validates permission configuration" do
     test "rejects unsupported default actions instead of allowing tools" do
       for action <- [:approve, :alow, nil, "deny", true] do
@@ -77,6 +87,209 @@ defmodule ExAgent.PermissionsTest do
 
       permissions = %Permissions{rules: [{~r/^delete$/, :approve}], default: :allow}
       assert Permissions.decide(permissions, "delete") == :deny
+    end
+  end
+
+  describe "argument rules" do
+    test "the last matching rule wins and absent or non-text arguments fall through" do
+      rules = [{"shell", :deny}, {"shell", :allow, args: %{"command" => "git *"}}]
+      policy = Permissions.new!(rules: rules)
+
+      assert Permissions.decide(policy, "shell", %{"command" => "git status"}) == :allow
+
+      assert Permissions.decide(policy, "shell", %{"command" => "rm -rf /tmp/example"}) ==
+               :deny
+
+      assert Permissions.decide(policy, "shell") == :deny
+
+      both =
+        Permissions.new!(rules: [{"shell", :deny}, {"shell", :allow, args: %{"command" => "*"}}])
+
+      for args <- [
+            %{},
+            %{"command" => 1},
+            %{"command" => nil},
+            %{"command" => true},
+            %{"command" => ["git status"]},
+            %{"command" => <<255>>}
+          ] do
+        assert Permissions.decide(both, "shell", args) == :deny
+      end
+
+      assert Permissions.decide(both, "shell", %{"command" => ""}) == :allow
+    end
+
+    test "requires all HTTP conditions and matches the entire text" do
+      policy =
+        Permissions.new!(
+          default: :deny,
+          rules: [
+            {"http", :allow,
+             args: %{["request", "method"] => "GET", "url" => "https://example.test/items/?"}}
+          ]
+        )
+
+      url = "https://example.test/items/a"
+
+      assert Permissions.decide(policy, "http", %{request: %{method: "GET"}, url: url}) ==
+               :allow
+
+      for args <- [
+            %{"request" => %{"method" => "POST"}, "url" => url},
+            %{"request" => [%{"method" => "GET"}], "url" => url},
+            %{"request.method" => "GET", "url" => url},
+            %{"request" => %{"method" => "GET\n"}, "url" => url},
+            %{"request" => %{"method" => "GET"}, "url" => url <> "b"}
+          ] do
+        assert Permissions.decide(policy, "http", args) == :deny
+      end
+    end
+
+    test "rejects malformed argument predicates without exposing them" do
+      for args <- [
+            %{},
+            %{command: "*"},
+            %{"command" => fn -> :allow end},
+            %{"query" => 1},
+            %{[] => "*"},
+            %{["request", :method] => "*"},
+            %{"x" => "*", ["x"] => "y"}
+          ] do
+        assert_raise ArgumentError, ~r/invalid Permissions option :rules/, fn ->
+          Permissions.new!(rules: [{"shell", :allow, args: args}])
+        end
+      end
+    end
+
+    test "sync and stream admit the same validated SQL and HTTP arguments" do
+      owner = self()
+
+      tools =
+        for {name, param} <- [{"sql", "query"}, {"http", "method"}] do
+          Tool.new(
+            name: name,
+            parameters_json_schema: %{
+              "type" => "object",
+              "properties" => %{param => %{"type" => "string"}},
+              "required" => [param]
+            },
+            call: fn _, args ->
+              send(owner, {:executed, name, args})
+              "ok"
+            end
+          )
+        end
+
+      calls = [
+        %Part.ToolCall{tool_name: "sql", tool_call_id: "read", args: %{"query" => "prepared"}},
+        %Part.ToolCall{
+          tool_name: "sql",
+          tool_call_id: "write",
+          args: %{"query" => "DELETE FROM demo"}
+        },
+        %Part.ToolCall{tool_name: "http", tool_call_id: "get", args: %{"method" => "GET"}},
+        %Part.ToolCall{tool_name: "http", tool_call_id: "post", args: %{"method" => "POST"}},
+        %Part.ToolCall{tool_name: "http", tool_call_id: "invalid", args: %{"method" => 11}}
+      ]
+
+      policy =
+        Permissions.new!(
+          default: :deny,
+          rules: [
+            {"sql", :allow, args: %{"query" => "SELECT *"}},
+            {"http", :allow, args: %{"method" => "GET"}},
+            {"http", :ask, args: %{"method" => "POST"}}
+          ]
+        )
+
+      agent =
+        ExAgent.new(
+          model: %Test{script: [{:tool_calls, calls}, "done"]},
+          capabilities: [%PrepareQuery{}],
+          tools: tools
+        )
+
+      opts = [
+        permissions: policy,
+        approve: fn call ->
+          send(owner, {:reviewed, call.tool_call_id, call.args})
+          :deny
+        end
+      ]
+
+      for mode <- [:sync, :stream] do
+        result =
+          case mode do
+            :sync ->
+              assert {:ok, result} = ExAgent.run(agent, "go", opts)
+              result
+
+            :stream ->
+              assert {:result, result} =
+                       ExAgent.run_stream(agent, "go", opts) |> Enum.take(-1) |> hd()
+
+              result
+          end
+
+        assert Map.new(
+                 for %Part.ToolReturn{} = part <- Message.parts(result.messages),
+                     do: {part.tool_call_id, part.status}
+               ) == %{
+                 "read" => :succeeded,
+                 "write" => :denied,
+                 "get" => :succeeded,
+                 "post" => :denied,
+                 "invalid" => :validation_error
+               }
+
+        assert_received {:executed, "sql", %{"query" => "SELECT 1"}}
+        assert_received {:executed, "http", %{"method" => "GET"}}
+        assert_received {:reviewed, "post", %{"method" => "POST"}}
+        refute_received {:executed, _, _}
+        refute_received {:reviewed, _, _}
+      end
+    end
+
+    test "a reviewer edit still passes hard argument permissions" do
+      owner = self()
+      original = %{"command" => "git status"}
+
+      tool =
+        Tool.new(
+          name: "shell",
+          call: fn _, args ->
+            send(owner, {:shell, args})
+            "ok"
+          end
+        )
+
+      model = %Test{
+        script: [
+          {:tool_calls,
+           [%Part.ToolCall{tool_name: "shell", tool_call_id: "review", args: original}]},
+          "done"
+        ]
+      }
+
+      agent = ExAgent.new(model: model, tools: [tool])
+
+      policy =
+        Permissions.new!(default: :deny, rules: [{"shell", :ask, args: %{"command" => "git *"}}])
+
+      for {command, status} <- [{"git diff", :succeeded}, {"rm -rf /tmp/example", :denied}] do
+        opts = [
+          permissions: policy,
+          approve: fn %{args: ^original} -> {:approve, args: %{"command" => command}} end
+        ]
+
+        assert {:ok, result} = ExAgent.run(agent, "go", opts)
+
+        assert [%Part.ToolReturn{status: ^status}] =
+                 Enum.filter(Message.parts(result.messages), &is_struct(&1, Part.ToolReturn))
+      end
+
+      assert_received {:shell, %{"command" => "git diff"}}
+      refute_received {:shell, _}
     end
   end
 

@@ -420,8 +420,18 @@ inbox. It approves the call, resumes the reserved run and prints both IDs.
 [Example source](https://github.com/akorda-software/exagent/blob/main/examples/supervised_approval.exs)
 
 A tool marked with `requires_approval: true` pauses for review even when
-the run's permissions allow its name. A deny still prevents dispatch. Restore
+the run's permissions allow the call. A deny still prevents dispatch. Restore
 the same tool definition and review flag to resume the approved call.
+
+The run retains its original permission floor, including
+[argument rules](tools-and-output.md#match-permissions-against-tool-arguments).
+The resume worker applies the floor even when its options omit `:permissions`.
+If an explicit permission rule requested approval, the inbox item and its
+`:approval_requested` event entry carry the same `:permission_rule` reference.
+Use `ExAgent.Permissions.match_rule/3` to correlate the reference with the
+trusted policy. The event carries the reference without the arguments or
+patterns. Older requests and approvals triggered by a default or the tool
+itself can have an empty rule reference.
 
 ExAgent checks the names and schemas of the agent's declared tools before
 opening a continuation. If this check fails, correct the definition and retry

@@ -126,7 +126,7 @@ defmodule ExAgent.Event.Export do
     if not List.improper?(items) do
       for item <- items,
           is_non_struct_map(item),
-          do: project(item, ~w(kind id run_id call_ref tool)a)
+          do: project(item, ~w(kind id run_id call_ref tool permission_rule)a)
     end
   end
 
@@ -178,6 +178,8 @@ defmodule ExAgent.Event.Export do
   end
 
   defp field(:call_ref, value), do: if(ExAgent.Tool.Identity.call_ref?(value), do: value)
+
+  defp field(:permission_rule, value), do: if(ExAgent.Permissions.rule_ref?(value), do: value)
 
   defp field(:output_name, value), do: if(ExAgent.Output.tool_name?(value), do: value)
 

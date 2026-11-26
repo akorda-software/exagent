@@ -360,6 +360,46 @@ defmodule ExAgent.MCP.ServerTest do
     refute msg =~ "private cause"
   end
 
+  test "MCP applies argument rules after rewriting and validation" do
+    owner = self()
+
+    http =
+      tool(
+        "http",
+        fn args ->
+          send(owner, {:http, args})
+          "ok"
+        end,
+        parameters_json_schema: @schema
+      )
+
+    policy =
+      Permissions.new!(
+        rules: [
+          {"http", :deny},
+          {"http", :allow, args: %{"text" => "GET"}},
+          {"http", :ask, args: %{"text" => "POST"}}
+        ]
+      )
+
+    server = server(tools: [http], permissions: policy, capabilities: [Prepare])
+    sid = ready(server)
+
+    assert %{"result" => %{"isError" => false}} =
+             call(server, sid, "http", %{"native" => "GET"})
+
+    assert_received {:http, %{text: "GET"}}
+
+    for {arg, notice} <- [{"POST", "approval"}, {"DELETE", "denied"}, {1, "rejected"}] do
+      assert %{"result" => %{"isError" => true, "content" => [%{"text" => reason}]}} =
+               call(server, sid, "http", %{"rewrite" => arg})
+
+      assert reason =~ notice
+    end
+
+    refute_received {:http, _}
+  end
+
   test "checks hard retention before an output hook and applies its soft limit" do
     parent = self()
 

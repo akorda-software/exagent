@@ -875,7 +875,7 @@ terminal, `{:result, result}` (also for a durable pause) or
 | `:tool_call_started` | `step`, `tool`, `call_ref`, `call` (validated and authorized), `args_source` (`:model` or `:reviewer`) |
 | `:tool_call_finished` | `step`, `tool`, `call_ref`, `return`, `duration_ms`, `duration_measured` |
 | `:tool_data` | `step`, `call_ref`, `tool`, `part_id`, `name`, `data`, `transient` |
-| `:approval_requested` | `continuation`, `pending` (item identifiers) |
+| `:approval_requested` | `continuation`, `pending` (item identifiers and optional `permission_rule`) |
 | `:run_step_finished` | `step`, `outcome`: `:continued`, `:retry`, `:succeeded`, `:paused` or `:failed` |
 | `{:child, lineage, element}` | a child's element, with `child_events: :all` |
 

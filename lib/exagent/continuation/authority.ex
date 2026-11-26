@@ -21,29 +21,9 @@ defmodule ExAgent.Continuation.Authority do
 
   def policy(nil), do: %{"default" => "allow", "rules" => []}
 
-  def policy(%Permissions{} = p),
-    do: %{
-      "default" => Atom.to_string(p.default),
-      "rules" =>
-        Enum.map(p.rules, fn {r, a} -> [Regex.source(r), Regex.opts(r), Atom.to_string(a)] end)
-    }
+  def policy(%Permissions{} = p), do: Permissions.dump(p)
 
-  def policy_load(p) do
-    true = Record.exact?(p, ~w(default rules)) and p["default"] in ~w(allow ask deny)
-    true = is_list(p["rules"])
-
-    rules =
-      Enum.map(p["rules"], fn [pattern, opts, action] ->
-        true = action in ~w(allow ask deny)
-        {Regex.compile!(pattern, opts), action(action)}
-      end)
-
-    %Permissions{default: action(p["default"]), rules: rules}
-  end
-
-  defp action("allow"), do: :allow
-  defp action("ask"), do: :ask
-  defp action("deny"), do: :deny
+  def policy_load(data), do: Permissions.load!(data)
 
   def limits_load(data) do
     keys = Map.keys(Map.from_struct(%UsageLimits{}))

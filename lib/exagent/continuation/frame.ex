@@ -52,7 +52,7 @@ defmodule ExAgent.Continuation.Frame do
         "model_data" => model_data,
         "settings" => settings,
         "limits" => limits,
-        "permissions" => permissions(state.permissions),
+        "permissions" => Authority.policy(state.permissions),
         "scope" => scope,
         "outcomes" => %{},
         "output_fingerprint" => if(state.run_step == 0, do: nil, else: output_hash)
@@ -1344,43 +1344,42 @@ defmodule ExAgent.Continuation.Frame do
       end)
   end
 
-  def permission10(record, run, request, name) do
-    actions =
-      Enum.map(record["execution"]["progress"]["runtime"]["authority"][run]["policies"], fn p ->
-        p |> Authority.policy_load() |> ExAgent.Permissions.decide(name)
-      end)
-
-    cond do
-      :deny in actions ->
-        :deny
-
-      :ask in actions ->
-        :ask
-
-      request_data10(record, run, request)["tool_descriptors"][name]["requires_approval"] == true ->
-        :ask
-
-      true ->
-        :allow
-    end
+  def permission10(record, run, request, %{"tool_name" => name, "args" => args}) do
+    matches = Enum.map(policies10(record, run), &Permissions.match_rule(&1, name, args))
+    descriptor = request_data10(record, run, request)["tool_descriptors"][name]
+    Permissions.intersect(matches, descriptor["requires_approval"] == true)
   end
 
   def authorized10?(record, run, request, id, binding) do
-    case permission10(record, run, request, binding["tool_name"]) do
-      :allow ->
+    case permission10(record, run, request, binding) do
+      {:allow, _} ->
         true
 
-      :deny ->
+      {:deny, _} ->
         false
 
-      :ask ->
+      {:ask, _} ->
         key = journal_id(run, request, "approval", id)
         approval = record["execution"]["progress"]["approvals"][key]
 
-        ExAgent.Continuation.Approval.approved?(approval) and
+        Approval.approved?(approval) and
           Map.take(approval, ~w(tool_name args schema_hash)) ===
-            Map.take(binding, ~w(tool_name args schema_hash))
+            Map.take(binding, ~w(tool_name args schema_hash)) and
+          (not Approval.edited?(approval) or
+             Enum.all?(policies10(record, run), fn permissions ->
+               Permissions.permits_edit?(
+                 permissions,
+                 binding["tool_name"],
+                 binding["args"],
+                 Approval.approved_args(approval)
+               )
+             end))
     end
+  end
+
+  defp policies10(record, run) do
+    record["execution"]["progress"]["runtime"]["authority"][run]["policies"]
+    |> Enum.map(&Authority.policy_load/1)
   end
 
   # The batch and the approval keep the original prepared binding. Only the
@@ -1473,6 +1472,9 @@ defmodule ExAgent.Continuation.Frame do
           c = batch["calls"][a["call_id"]]
 
           approval_binding?(record, batch, id, a) and c["binding"]["args"] === a["args"] and
+            (is_nil(a["permission_rule"]) or
+               permission10(record, batch["run_id"], batch["request_id"], c["binding"]) ===
+                 {:ask, a["permission_rule"]}) and
             (c["state"] in ~w(approval blocked) or ExAgent.Continuation.Approval.approved?(a) or
                (ExAgent.Continuation.Approval.denied?(a) and c["state"] == "settled" and
                   c["source"]["reason"] == "reviewer_denied"))
@@ -1742,6 +1744,7 @@ defmodule ExAgent.Continuation.Frame do
     frame = record["execution"]["progress"]["runtime"]
 
     with :ok <- validate(frame),
+         permission_floor = Authority.policy_load(frame["permissions"]),
          {:ok, guardrail_policy} <- restore_guardrail_policy(state, record, config, frame),
          {:ok, memory_policy} <- MemoryPolicy.verify(state.agent, frame),
          :ok <- restore_graph(record, frame),
@@ -1776,7 +1779,6 @@ defmodule ExAgent.Continuation.Frame do
          {:ok, tools} <- restore_tools(declared, frame["selected_tools"], config),
          {:ok, working_data} <-
            ExAgent.WorkingData.restore(state.capabilities, record, frame["run_id"], messages),
-         {:ok, permission_floor} <- restore_permissions(frame["permissions"]),
          {:ok, usage_limits} <- restore_limits(state.usage_limits, frame["limits"]["usage"]) do
       state =
         Enum.reduce(@limits, state, fn key, acc ->
@@ -2757,30 +2759,6 @@ defmodule ExAgent.Continuation.Frame do
   defp restore_limits(current, stored) do
     old = ExAgent.Continuation.Authority.limits_load(stored)
     {:ok, UsageLimits.intersect(current, old)}
-  end
-
-  defp permissions(nil), do: %{"default" => "allow", "rules" => []}
-
-  defp permissions(%Permissions{} = p),
-    do: %{
-      "default" => Atom.to_string(p.default),
-      "rules" =>
-        Enum.map(p.rules, fn {r, action} ->
-          [Regex.source(r), Regex.opts(r), Atom.to_string(action)]
-        end)
-    }
-
-  defp restore_permissions(data) do
-    true = Record.exact?(data, ~w(default rules)) and data["default"] in ~w(allow ask deny)
-    action = fn name -> Enum.find([:allow, :ask, :deny], &(Atom.to_string(&1) == name)) end
-
-    rules =
-      Enum.map(data["rules"], fn [pattern, options, name] ->
-        true = name in ~w(allow ask deny)
-        {Regex.compile!(pattern, options), action.(name)}
-      end)
-
-    {:ok, %Permissions{default: action.(data["default"]), rules: rules}}
   end
 
   defp minimum(nil, b), do: b

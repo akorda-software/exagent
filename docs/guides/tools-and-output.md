@@ -568,6 +568,42 @@ stays in `RunError`. When a tool calls
 Use [persisted approvals](durability-and-approvals.md) when a decision must survive
 process loss or wait for a human.
 
+## Match permissions against tool arguments
+
+Add `args:` to a permission rule to match validated arguments as well as the
+tool name. In this example `git status` matches the approval rule and other
+shell calls reach the preceding denial.
+
+```elixir
+permissions =
+  ExAgent.Permissions.new!(
+    rules: [
+      {"shell", :deny},
+      {"shell", :ask, args: %{"command" => "git *"}},
+      {"sql", :ask, args: %{"query" => "SELECT *"}},
+      {"http", :allow, args: %{["request", "method"] => "GET", "url" => "https://api.example.test/*"}}
+    ],
+    default: :deny
+  )
+
+ExAgent.Permissions.decide(permissions, "shell", %{"command" => "git status"})
+#=> :ask
+```
+
+All predicates in an argument rule must match. A string key selects an
+argument by its JSON name. A list of keys follows nested objects.
+A missing or non-text value skips that rule. The last matching rule wins.
+The argument glob covers the entire string. `*` matches zero or more bytes
+and `?` matches one byte. The tool's callable can enforce the semantics of
+the operation, such as which shell commands or SQL queries it can execute.
+
+Pass `permissions: permissions` to `ExAgent.run/3` or `ExAgent.run_stream/3`.
+Permissions see the arguments after the preparation hooks and schema
+validation. Reviewer edits need to pass schema validation and permissions
+again. An edit cannot cross a denial or introduce a new policy requiring
+approval. Use [persisted approval](durability-and-approvals.md#use-persisted-approval)
+when the review must outlive the current process.
+
 ## Control how tool calls run
 
 When one model response requests several parallel tool calls, the number of

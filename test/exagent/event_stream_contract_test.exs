@@ -366,9 +366,13 @@ defmodule ExAgent.EventStreamContractTest do
       }
 
       private = %{args: @canary, message: @canary, meta: @canary, result: @canary}
+      rule = "rule-2-" <> String.duplicate("a", 64)
+      approval = %{item | kind: :approval, id: "a"} |> Map.put(:permission_rule, rule)
 
       for {type, data, expected} <- [
             {:approval_requested, %{pending: [Map.merge(item, private)]}, %{pending: [item]}},
+            {:approval_requested, %{pending: [Map.merge(approval, private)]},
+             %{pending: [approval]}},
             {:approval_decided, %{action: :edit, approval_id: "a"},
              %{action: :edit, approval_id: "a"}},
             {:deferred_result_supplied, %{deferral_id: "d", status: :succeeded},
