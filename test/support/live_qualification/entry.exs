@@ -160,6 +160,7 @@ end
 
 Code.require_file("g2.exs", __DIR__)
 Code.require_file("input_budget.exs", __DIR__)
+Code.require_file("source.exs", __DIR__)
 
 # Load the selected optional helper before compiling its consumer.
 if (not live and (is_nil(direct) or direct.profile == :openai_responses_v1)) or text_only do
@@ -176,28 +177,6 @@ if (not live and (is_nil(direct) or direct.profile == :openai_responses_v1)) or 
 end
 
 defmodule PortableQualification do
-  def fingerprint do
-    paths =
-      ["mix.exs", "mix.lock", "README.md"] ++
-        Path.wildcard("{lib,config}/**/*.{ex,exs}") ++
-        Path.wildcard("test/support/live_qualification/*.{ex,exs,md,py}")
-
-    files =
-      Map.new(Enum.sort(paths), fn p ->
-        {p, Base.encode16(:crypto.hash(:sha256, File.read!(p)), case: :lower)}
-      end)
-
-    digest =
-      files
-      |> Enum.sort()
-      |> Enum.map(&Tuple.to_list/1)
-      |> Jason.encode!()
-      |> then(&:crypto.hash(:sha256, &1))
-      |> Base.encode16(case: :lower)
-
-    %{sha256: digest, files: files}
-  end
-
   if Code.ensure_loaded?(G2.TextProbe) do
     def text(model_id, key, url) do
       model = G2.TextProbe.model(model_id, :openrouter, key, url)
@@ -232,7 +211,7 @@ defmodule PortableQualification do
   end
 end
 
-fingerprint = PortableQualification.fingerprint()
+fingerprint = G3.Source.fingerprint()
 
 direct_model =
   if direct do
@@ -378,7 +357,7 @@ records =
       else: {:halt, acc ++ [record]}
   end)
 
-true = PortableQualification.fingerprint() == fingerprint
+true = G3.Source.fingerprint() == fingerprint
 
 # With `--reasoning-effort`, at least one tools case must evidence replay; a
 # case whose model chose not to reason is recorded, never counted as replay.

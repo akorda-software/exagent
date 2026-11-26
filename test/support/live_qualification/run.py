@@ -4,6 +4,7 @@ Suites:
   qualification (default)  per-profile cases of entry.exs for one --model
   integration              test/exagent/scenarios/real_providers_test.exs for --providers
   citations                only the document citation cases for --providers
+  media                    bounded OpenAI media and Anthropic Files API cases
 
 Only the keys of the selected providers reach the child, and they are redacted
 from everything it prints. Without --live or --offline-check nothing runs.
@@ -23,6 +24,12 @@ KEYS = {
     "anthropic": "ANTHROPIC_API_KEY",
     "google": "GOOGLE_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
+}
+MEDIA_PROVIDERS = {
+    "whisper": "openai",
+    "tts": "openai",
+    "gpt_image": "openai",
+    "anthropic_files": "anthropic",
 }
 ALLOWED = [
     "EXAGENT_LIVE_OPENROUTER_MODELS",
@@ -70,7 +77,9 @@ def main():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--dotenv")
     parser.add_argument(
-        "--suite", choices=["qualification", "integration", "citations"], default="qualification"
+        "--suite",
+        choices=["qualification", "integration", "citations", "media"],
+        default="qualification",
     )
     parser.add_argument("--providers", default="openai")
     opts, args = parser.parse_known_args()
@@ -88,6 +97,17 @@ def main():
         providers = [p.strip() for p in opts.providers.split(",") if p.strip()]
         assert providers and all(p in supported for p in providers), f"--providers from {sorted(supported)}"
         assert args in (["--live"], ["--offline-check"]), f"{opts.suite} takes no other arguments"
+    elif opts.suite == "media":
+        cases = (
+            args[args.index("--cases") + 1].split(",")
+            if "--cases" in args
+            else list(MEDIA_PROVIDERS)
+        )
+        assert cases and all(case in MEDIA_PROVIDERS for case in cases), (
+            f"--cases from {', '.join(MEDIA_PROVIDERS)}"
+        )
+        assert live is False or opts.dotenv, "live media requires --dotenv"
+        providers = sorted({MEDIA_PROVIDERS[case] for case in cases})
     else:
         assert "--model" in args, "--model is required"
         providers = [provider_of(args[args.index("--model") + 1])]
@@ -98,7 +118,9 @@ def main():
     secrets = []
     if live:
         names = [KEYS[p] for p in providers]
-        values = {n: os.environ[n] for n in names if os.environ.get(n)}
+        values = {} if opts.suite == "media" else {
+            n: os.environ[n] for n in names if os.environ.get(n)
+        }
         missing = [n for n in names if n not in values]
         if missing and opts.dotenv:
             values.update({n: v for n, v in read_dotenv(opts.dotenv, missing).items() if v})
@@ -121,7 +143,8 @@ def main():
             "test/exagent/scenarios/real_providers_test.exs",
         ]
     else:
-        command = ["mix", "run", str(ROOT / "entry.exs"), *args]
+        entry = "media.exs" if opts.suite == "media" else "entry.exs"
+        command = ["mix", "run", str(ROOT / entry), *args]
 
     result = subprocess.run(
         command, cwd=REPO, env=env, capture_output=True, text=True, timeout=1800

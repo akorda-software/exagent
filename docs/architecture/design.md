@@ -1166,6 +1166,12 @@ reconciliación normal de C7. `Media.preprocess_audio/4` transforma las
 partes de audio en texto de usuario antes de que el host despache el turno.
 Con un modelo que admite audio conserva las partes.
 
+G3 cualificó Whisper, TTS-1, GPT-Image-2 y los archivos alojados de
+Anthropic en la ola 26. TTS conserva los bytes del proveedor. En WAV
+con longitudes RIFF abiertas, el host completa las longitudes si su
+decodificador las exige. Vertex Mistral OCR tiene evidencia de loopback.
+[Cualificación](../guides/models-and-limits.md#qualify-media-providers)
+
 ## 7. Runtime con estado, eventos y observabilidad
 
 El sobre Event v2 valida tipos, correlación y posición al construir. Un evento sin emisor tiene cursor `nil`. El exportador selecciona los campos del tipo tanto en memoria como tras decodificar JSON. En diagnósticos, persistencia y resultados parciales aplica el esquema anidado. El uso exportado por Event y Runtime.info conserva las dimensiones numéricas conocidas y su disponibilidad.
@@ -3129,6 +3135,22 @@ Reabrir uno exige una entrada en el registro de decisiones.
 
 ## 12. Registro de decisiones
 
+### 2026-11-26 — Cualificación G3 de multimedia (ola 26)
+
+- **Problema.** La matriz de la ola 25 usaba respuestas simuladas. TTS-1 real
+  entregó WAV con longitudes RIFF y de datos abiertas.
+- **Decisión.** Mantener los bytes recibidos en el artefacto de la tool.
+  El arnés valida una copia con las dos longitudes completas y conserva el
+  WAV original. Los IDs Files API se comparan en memoria y se borran al cerrar.
+- **Alternativas.** Completar las longitudes en `Media` modificaría el payload
+  de stock y requeriría mantener tratamiento específico de contenedores.
+- **Impacto.** Los hosts que entreguen WAV a decodificadores estrictos
+  pueden finalizar las longitudes en su copia.
+- **Evidencia.** Cuatro casos contra OpenAI y Anthropic con ReqLLM 1.31.0,
+  once peticiones de modelo y media. Files API confirma tres borrados.
+  Vertex OCR requiere un proyecto regional habilitado.
+  [Matriz](../guides/models-and-limits.md#qualify-media-providers)
+
 ### 2026-11-26 — Asignaciones de Telemetry y prefijos de stream (LOAD-w25, 2, 3 y 6)
 
 - **Problema.** Los intentos de modelo añadían asignaciones antes del
@@ -3431,7 +3453,8 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Migración](../guides/migration.md#preserve-non-token-media-usage)
 - **Evidencia.** Audio binario y multipart, imágenes, OCR y referencias
   Anthropic por loopback. Pruebas de uso en cassettes, restauración C7 y
-  control de cuota. La matriz G3 sigue pendiente.
+  control de cuota. La cualificación real de la ola 26 consta en la misma
+  [matriz](../guides/models-and-limits.md#qualify-media-providers).
   [ReqLLM](https://req-llm.hexdocs.pm/ReqLLM.html) ·
   [Files API](https://platform.claude.com/docs/en/build-with-claude/files)
 

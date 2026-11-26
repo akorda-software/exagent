@@ -786,6 +786,17 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   la receta del Collector. Evidencia en
   `.exagent-local/checks/g3-20261126-68c65ab/` y
   `.exagent-local/checks/otelcol-real-20261126/`.
+- **G3 multimedia (ola 26, 2026-11-26).** Cuatro casos live sobre ReqLLM
+  1.31.0. Whisper y el preprocesador enviaron un WAV de 1.570 ms por vía.
+  TTS-1 devolvió 22 caracteres medidos y WAV por referencia aislada; el
+  arnés finalizó las longitudes RIFF para la decodificación estricta. GPT-Image-2
+  produjo un PNG de baja calidad con coste stock estimado de USD 0,00596.
+  Haiku 5.5 reenvió PDF, texto y PNG alojados tras la pausa C7 en buffered y
+  stream y confirmó los tres borrados. Vertex Mistral OCR queda sin verificar
+  en vivo por falta de credenciales regionales. La corrida final estimó
+  USD 0,0076579 en once peticiones de modelo y media.
+  Recibos en `.exagent-local/checks/lane-g3media26/runs/`.
+  [Casos](../guides/models-and-limits.md#qualify-media-providers)
 - **Verificación conjunta de K6 y F4 en main (2026-11-24):**
   `bin/check --partitions 9` pasó con 2.371 pruebas y 36 exclusiones.
   ExDoc estricto, enlaces, comparación byte a byte del TAR y aislamiento
@@ -866,7 +877,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | Reserva previa al efecto C7 (ola 4) | Hecho. `continuation_outcome_reservation_test.exs` comprueba el límite de bytes, efectos simultáneos, incertidumbre y el token v1. |
 | K7 Modelos multiproveedor | hecho, K7.1–K7.6, K7.6b funciones de salida, native en Anthropic y salida `:prompted` (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; `:gemini_v1` cualificado contra la Gemini API (G3 12/12, reenvío de firmas 4/4) |
 | Audio por turnos (ola 16, punto 8) | `:gemini_v1` con `:audio` de entrada. `req_llm_gemini_test.exs` comprueba MIME y bytes en buffered y SSE, historial JSON, límites, R1.2 y C7 con aprobación y reconciliación. `real_providers_test.exs` deja el caso `:gemini_audio` opt-in; cualificado contra la Gemini API el 2026-11-26 (1/1). |
-| Multimedia y uso (ola 25, propuesta 9) | Implementados `Media`, unidades en `Usage`, referencias de salida en ResultStore y Files API de Anthropic. Loopback cubre cuatro operaciones, cuota, preprocesamiento y codificación Messages en JSON y SSE. C7 y cassette conservan las unidades. Cualificación G3 pendiente. [Casos](../guides/models-and-limits.md#qualify-media-providers) |
+| Multimedia y uso (ola 25, propuesta 9) | `Media`, unidades en `Usage`, referencias de salida en ResultStore y Files API de Anthropic. G3 cualificó Whisper, TTS-1, GPT-Image-2 y Files API con C7 en Messages el 2026-11-26. Vertex Mistral OCR queda en loopback. [Casos](../guides/models-and-limits.md#qualify-media-providers) |
 | Terminales de modelo (ola 12, punto 1) | Implementada la admisión común. Evidencia offline de run, stream, Server, Session, delegación, C7, cassettes y ReqLLM en `model_terminal_contract_test.exs`, `continuation_model_recovery_test.exs`, `req_llm_none_test.exs` y `req_llm_profiles_test.exs`. Restauración 2.3 cubierta. |
 | K8 Workflows | W1–W6 implementados. `unknown_tool` con una corrección en 10/11 (punto 7). Recuperación y cierre de peticiones de modelo perdidas (ola 20). |
 | K9 Runtime con estado | hecho, incluida la cancelación observable y la lectura de reanudación C7 |
@@ -1765,6 +1776,9 @@ plantillas coinciden con main. Recibo en
   Requiere la autorización del usuario porque tiene coste. Por defecto usa las
   APIs directas: OpenAI `openai:gpt-6-luna` y, opcional, Anthropic
   `anthropic:claude-haiku-5-5`; las claves van en el `.env` de la raíz (0600).
+  La suite opt-in de multimedia cualificó tres operaciones OpenAI y Files API
+  de Anthropic. Vertex OCR necesita credenciales regionales.
+  [Matriz multimedia](../guides/models-and-limits.md#qualify-media-providers)
 - **G4. Publicación.** `bin/release-check v3.0.0 --prepare`, y luego commit,
   tag, push y Hex como pasos separados, cada uno con autorización expresa.
 

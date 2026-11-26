@@ -71,6 +71,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   Anthropic Messages accepts Files API IDs using v1 prompt references.
   [Migration](guides/migration.md#preserve-non-token-media-usage)
 
+- The opt-in media G3 suite qualified OpenAI Whisper, TTS-1 and GPT-Image-2
+  on 2026-11-26. It also qualified hosted PDF, plain text and PNG in
+  buffered and streamed Anthropic Messages across C7 approval and resume.
+  Strict WAV decoders need finalized lengths on open-ended TTS-1 files.
+  Vertex Mistral OCR remains covered by loopback and requires regional
+  credentials for live verification.
+  [Media qualification](guides/models-and-limits.md#qualify-media-providers)
+
 - Logical requests, model attempts, runs, Jobs and terminal events share
   usage coverage. `:unknown` means there are no measured counts, `:partial`
   carries a subtotal and explicit zero is preserved. Price coverage is

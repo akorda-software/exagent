@@ -1,9 +1,8 @@
 # Live qualification gate (per profile)
 
 `test/support/live_qualification/` qualifies the K7 model profiles against real
-APIs (gate G3, roadmap K7.7). Its executable files are `run.py`, `entry.exs`,
-`g2.exs`, `phases.exs`, `input_budget.exs`, `synthetic.exs` and `text_probe.exs`; they use only
-Python 3, Elixir and the project's stock ReqLLM 1.31 graph. The entry checks the
+APIs (gate G3, roadmap K7.7). The runner uses Python 3, Elixir and the
+project's stock ReqLLM 1.31 graph. The entry checks the
 exact ReqLLM release before Model IO and records the runtime in the manifest.
 
 | `--model` | Provider and profile | Key | Cases |
@@ -179,6 +178,44 @@ The runner requires **`--live` as the explicit paid opt-in**.
 live cases. Without an opt-in it exits 64 before key reads, artifact creation,
 Mix or network IO; a missing key or a loose dotenv fails before any of them.
 Never delete or reset an old ledger to rerun.
+
+## Media operations and hosted files
+
+The media suite requires FFmpeg to decode the fixtures and provider artifacts.
+It loads only the selected OpenAI and Anthropic keys directly from the
+mode-0600 file supplied with `--dotenv`. A full run reserves US$0.19 for at
+most 11 model and media requests with zero retries. The Files API allows
+three uploads and three deletes at no charge. Its uploads expire after
+one hour as a fallback if deletion is interrupted.
+[Anthropic Files API](https://platform.claude.com/docs/en/build-with-claude/files#usage-and-billing)
+
+```sh
+python3 test/support/live_qualification/run.py \
+  --suite media --live --dotenv .env --budget-usd 0.19 \
+  --artifacts /tmp/exagent-g3/media-01
+```
+
+`--cases whisper,tts,gpt_image,anthropic_files` selects a subset by name.
+Each case produces a receipt with checks, HTTP counts and estimated spend.
+The overall summary records unpriced requests and leaves observed billing
+unknown. It uses stock estimates when available, standard uncached rates
+for short chat requests with reported tokens, and the published rates for
+Whisper duration and TTS-1 characters. For GPT Image the receipt carries
+the stock cost and its coverage. Artifacts include the synthetic outputs
+`speech.wav` and `image.png`. When TTS-1 returns open-ended RIFF sizes, the
+runner saves a second `speech-finalized.wav` with the lengths filled in
+and decodes it. Request payloads, file IDs and keys stay out of the receipts.
+[Whisper](https://developers.openai.com/api/docs/models/whisper-1) ·
+[TTS-1](https://developers.openai.com/api/docs/models/tts-1)
+
+`--suite media --offline-check --artifacts /tmp/exagent-g3/media-preflight`
+loads the scripts, resolves the models and decodes the local media fixtures
+without provider IO. The 1.57-second fixture was synthesized with
+`ffmpeg -f lavfi -i 'flite=text=The lantern is green.:voice=slt' -ar 16000 -ac 1 -c:a pcm_s16le lantern.wav`.
+The hosted files contain two synthetic codes and a picture of three blue circles.
+The Vertex OCR case needs a regional Google Cloud project and authorized
+credentials. Stock OCR uses the Vertex route.
+[Google Cloud Mistral models](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/mistral)
 
 ## OpenRouter profiles
 

@@ -573,21 +573,32 @@ changing models. [Anthropic Files API](https://platform.claude.com/docs/en/build
 
 ### Qualify media providers
 
-The paid G3 cases are pending. Use small synthetic inputs and approved
-provider credentials for each case.
+G3 qualified these paths on 2026-11-26 with stock ReqLLM 1.31.0 and
+small synthetic inputs.
 
-- OpenAI Whisper with a short WAV. Check text, voiced duration evidence,
-  MIME and one request. Reuse the clip in the explicit preprocessing path
-  and pass the transcript to an agent without audio input.
-- OpenAI TTS with a short line and explicit WAV output. Call it as a media
-  tool and check the decoded artifact, scope isolation and character usage.
-- OpenAI GPT Image with one low-quality image. Check decodable output,
-  the returned image count and qualified stock pricing when available.
-- Vertex Mistral OCR with a one-page PDF and an authorized regional model.
-  Verify markdown and page indexes. Check the pages returned as usage.
-- Anthropic Messages with a hosted PDF, text file and PNG. Verify buffered
-  and streamed turns and referenced history across a C7 pause and resume.
-  Clean up the uploaded test files after qualification.
+| Provider and model | Live evidence |
+|---|---|
+| OpenAI `whisper-1` | Transcribed a 1.57-second WAV with voiced timing evidence, `audio/wav` and one request. Explicit preprocessing made one request with the same clip, preserved the part order and passed transcript text to `gpt-6-luna`, which lacks audio input. |
+| OpenAI `tts-1`, called by `gpt-6-luna` | The media tool requested WAV explicitly and reported 22 measured input characters in `Usage.units`. The originating run could fetch the artifact, and another run scope was denied. The PCM audio decoded after finalizing the RIFF sizes. |
+| OpenAI `gpt-image-2` | One low-quality 1024 × 1024 PNG decoded successfully. Usage reported one measured output image and a stock estimate of US$0.00596. |
+| Anthropic Messages `claude-haiku-5-5` | Read a hosted PDF, plain-text file and PNG in buffered and streamed C7 runs. Both resumed with the same three file IDs and one approved tool effect. All three uploads were deleted. |
+
+TTS-1 can return a WAV with open-ended RIFF and data lengths. Media
+preserves the provider's bytes. A strict file decoder needs the lengths
+filled in by the host. The runner retains the original and decodes a
+copy with finalized lengths.
+
+Vertex Mistral OCR (`google_vertex:mistral-ocr-2505`) has loopback evidence.
+Live verification needs credentials for a regional Google Cloud project
+with the partner model enabled. The Gemini Developer API has no stock
+ReqLLM OCR route. The live case should verify markdown, page indexes and
+the returned page count in usage.
+[Google Cloud Mistral models](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/mistral) ·
+[Gemini API model catalogue](https://aistudio.google.com/docs/models)
+
+From a source checkout, `test/support/live_qualification/run.py --suite media`
+accepts `--live`, `--dotenv` and an explicit budget. The four live cases
+reserve US$0.19 for eleven model and media requests.
 
 ## Classify with a decision model
 
