@@ -1289,8 +1289,11 @@ defmodule ExAgent.ReqLLMGeminiTest do
     assert {:ok, %{status: :uncertain, record: record}} =
              Continuation.get(config.store, config.id, diagnostics: true)
 
-    reference = %{id: config.id, record_id: record["record_id"], revision: record["revision"]}
-    assert {:error, %{reason: :continuation_conflict}} = ExAgent.resume(agent, reference, options)
+    reference = Record.runtime_reference(record, config.id)
+
+    assert {:error, %{reason: {:continuation_not_ready, :uncertain}}} =
+             ExAgent.resume(agent, reference, options)
+
     assert [] = requests()
     refute_received :audio_effect
 

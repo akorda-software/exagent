@@ -898,6 +898,37 @@ authorized recovery. The current approval by itself cannot establish which
 approval produced a legacy job. Reconcile uncertain effects before any new
 resume. [Continuation recovery](durability-and-approvals.md#recover-uncertainty-explicitly)
 
+### Migrate continuation recovery calls
+
+Pass the full version 1 `:continuation` from `decide/4`, `supply_result/4`
+or the recovery that makes the run ready. The decision replaces the pause
+reference. Keep `:version`, `:id`, `:record_id`, `:run_id` and `:revision`
+when serializing it for a worker. `:attempt_id` is optional metadata.
+
+`ExAgent.resume/3` and `ExAgent.resume_stream/3` also require this shape.
+For a stored reference with only the ID, lifetime and revision, fetch the
+full reference from the authorized Store. Verify that it identifies the
+original decision and revision before resuming. If you cannot verify that
+binding, handle the run through explicit recovery. An invalid or stale
+reference returns `:continuation_conflict`. A matching record whose state
+blocks resume returns `{:continuation_not_ready, status}`. Workflows still
+support reading a confirmed terminal through `resume/3`.
+
+When authorizing a new model retry with `Continuation.retry_effect/4`,
+pass the trusted `:agent` and its `:continuation` binding with the leaf's
+`:definition`, `:policy`, `:model_ref` and `:model_codec`. Resolve the leaf
+through the effect details and use the configuration that will resume it.
+ExAgent checks the captured request with the proposed key after authorization.
+A failed check leaves the original intent eligible for reconciliation.
+Existing authorized plans and receipts remain usable.
+
+Return both `dump/1` and `load/2` from every `Models.Fallback.codec/1` leaf
+selector. If a journal already exists, supply a `load/2` that can read the
+state it wrote. Read the current claim's UTC horizon in milliseconds from
+`:lease_until` in `Continuation.get/2` or `Server.continuation/2`.
+The Store uses its own clock to decide whether the claim expired.
+[Durability and approvals](durability-and-approvals.md#recover-uncertainty-explicitly)
+
 ### Resume jobs queued by 2.3
 
 Keep the copied Oban worker's module name and argument shape. A job stored

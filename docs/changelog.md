@@ -1151,6 +1151,17 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   [Store migration](guides/migration.md#use-the-public-store-apis) ·
   [Jobs migration](guides/migration.md#operate-tenant-jobs-and-http-turns)
 
+- C7 validates a captured model request with the trusted leaf agent and
+  codec after authorization and before committing a new `retry_effect/4`.
+  Pass `:agent` and `:continuation` for new model retries. A failed check
+  leaves the original intent available for reconciliation.
+  Agent, Server, Flow and Composition use the full v1 resume reference
+  and distinguish a stale reference from a matching revision whose state
+  blocks resume. Fallback leaf codecs require `dump/1` and `load/2` before
+  writing. Continuation details expose the Store's UTC `:lease_until` in
+  milliseconds.
+  [Migration](guides/migration.md#migrate-continuation-recovery-calls)
+
 - C7 claims and renewals use the Store's clock to grant `:lease_ms`
   and enforce UTC deadlines. The writer projects the acknowledged duration
   from send time on its monotonic clock. Historical absolute claims and

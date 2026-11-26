@@ -370,7 +370,7 @@ defmodule ExAgent.ContinuationHandoffTest do
     e = uncertain["execution"]
     id = ToolEvidence.effect_id(e["run_id"], frame(uncertain)["model_request_id"], "apply")
 
-    assert {:error, %{reason: :continuation_conflict}} =
+    assert {:error, %{reason: {:continuation_not_ready, :uncertain}}} =
              ExAgent.resume(root, Record.runtime_reference(uncertain, c.id), continuation: c)
 
     assert {:ok, %{continuation: ref}} =
@@ -787,6 +787,8 @@ defmodule ExAgent.ContinuationHandoffTest do
         operation_id: "retry-audio",
         idempotency_key: "stable-audio-key",
         accept_duplicate_risk: true,
+        agent: root,
+        continuation: c,
         diagnostics: true
       ] ++ @auth
 

@@ -100,6 +100,9 @@ defmodule ExAgent.Coordination.Composition do
   @doc """
   Resume a ready durable sequence or read its terminal result from the exact
   `:continuation` reference returned by `ExAgent.Continuation.get/2`.
+  A stale or invalid reference gives a run error with reason
+  `:continuation_conflict`. A matching revision that cannot resume gives
+  `{:continuation_not_ready, status}`.
 
   Administrative recovery is explicit (`ExAgent.Continuation.recover/3`); this
   function never recovers an expired claim or refreshes a reference. Use

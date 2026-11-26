@@ -177,9 +177,10 @@ defmodule ExAgent.Models.Fallback do
   @doc """
   Compose a continuation codec for this Fallback tree. Pass a leaf codec such
   as `ExAgent.Models.ReqLLM.codec/0` or a function that selects the codec from
-  the supplied leaf model. The codec stores each leaf's portable state in
-  candidate order. Restore uses the matching host-configured tree for
-  credentials, policies and other static options.
+  the supplied leaf model. Each selected codec must provide `dump/1` and
+  `load/2` before its state can be stored. The codec stores each leaf's portable
+  state in candidate order. Restore uses the matching host-configured tree
+  for credentials, policies and other static options.
   """
   @spec codec(leaf_codec() | (Model.model() -> leaf_codec())) :: leaf_codec()
   def codec(%{dump: dump, load: load} = codec) when is_function(dump, 1) and is_function(load, 2),
@@ -201,7 +202,8 @@ defmodule ExAgent.Models.Fallback do
   end
 
   defp dump_state(%module{} = model, resolve) do
-    with %{dump: dump} when is_function(dump, 1) <- resolve.(model),
+    with %{dump: dump, load: load} when is_function(dump, 1) and is_function(load, 2) <-
+           resolve.(model),
          {:ok, value} <- dump.(model),
          {:ok, portable} <- ExAgent.Tool.JSON.normalize(value) do
       {:ok, portable}

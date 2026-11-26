@@ -344,6 +344,8 @@ defmodule ExAgent.ReqLLMNoneTest do
         authorize: fn :host, _, _ -> {:ok, "operator"} end,
         idempotency_key: "none-key",
         accept_duplicate_risk: true,
+        agent: agent,
+        continuation: config,
         diagnostics: true
       ]
 
@@ -355,14 +357,10 @@ defmodule ExAgent.ReqLLMNoneTest do
                  Keyword.put(retry_opts, :authorize, fn _, _, _ -> :deny end)
                )
 
-      {:ok, %{record: authorized}} =
+      {:ok, %{record: authorized, continuation: reference}} =
         ExAgent.Continuation.retry_effect(store, "conversation", binding, retry_opts)
 
-      reference = %{
-        id: "conversation",
-        record_id: authorized["record_id"],
-        revision: authorized["revision"]
-      }
+      assert_received :none_codec_load
 
       other_peer = start_supervised!({MCPHTTPServer, owner: self()})
       other_url = MCPHTTPServer.url(other_peer)

@@ -308,7 +308,9 @@ defmodule ExAgent.Coordination.Flow do
   Resume from an exact continuation reference or read a confirmed terminal
   result. Use the `:continuation` returned by a successful recovery or
   reconciliation, or read the current reference with
-  `ExAgent.Continuation.get/2`.
+  `ExAgent.Continuation.get/2`. A stale or invalid reference gives a run error
+  with reason `:continuation_conflict`. A matching revision that cannot resume
+  gives `{:continuation_not_ready, status}`.
   """
   @spec resume(t(), ExAgent.Continuation.continuation_reference(), keyword()) ::
           {:ok, ExAgent.Coordination.result()} | {:error, RunError.t()}

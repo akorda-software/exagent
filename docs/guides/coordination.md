@@ -531,7 +531,7 @@ Once it is ready, pass the `:continuation` from the recovery reply or a fresh
 
 ### Recover a workflow after an owner crash
 
-Read the current record and recover it after the claim's lease expires.
+Read `:lease_until` in the current details and recover after the claim expires.
 Use the original workflow definition and continuation configuration. Here
 `recovery_id` is the host's stable operation ID for this recovery attempt.
 
@@ -569,6 +569,9 @@ when the run is ready. [Reconciliation](durability-and-approvals.md#reconcile-an
 
 If the response is unavailable, Flow can retry one eligible branch model
 intent. Select its binding from `Continuation.get/2` after recovery.
+Resolve `leaf_agent` and `leaf_binding` from the host catalog using the
+effect's `:leaf`. The binding includes `:definition`, `:policy`, `:model_ref`
+and `:model_codec`.
 Choose a fresh operation ID and a nonsecret idempotency key for the retry.
 Reuse the key if a prior attempt carried one. The operator accepts that
 the first request may also have incurred a charge.
@@ -582,7 +585,9 @@ case Continuation.retry_effect(store, id, binding,
        actor: actor,
        authorize: authorize,
        idempotency_key: key,
-       accept_duplicate_risk: true
+       accept_duplicate_risk: true,
+       agent: leaf_agent,
+       continuation: leaf_binding
      ) do
   {:ok, %{status: :ready, continuation: reference}} ->
     Flow.resume(flow, reference, continuation: config)
@@ -592,7 +597,9 @@ case Continuation.retry_effect(store, id, binding,
 end
 ```
 
-Resume sends the saved request once under a new intent and claim. Confirmed
+The codec and the model check the captured request after authorization.
+If the check fails, the original intent is still available for reconciliation.
+Resume sends the saved request under a new intent and claim. Confirmed
 branches and tool results remain in the journal. The retired attempt counts
 as an admitted request and its cost remains unknown. Before pruning that
 journal, use `Continuation.acknowledge_history/3` with the evidence hash.

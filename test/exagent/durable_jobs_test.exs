@@ -1017,6 +1017,81 @@ defmodule ExAgent.DurableJobsTest do
       refute_received :model_effect
     end
 
+    test "a retry rejected by the model codec leaves a lost job request reconcilable", c do
+      mode(c, :hold_model)
+      id = Durable.new_id()
+      assert {:ok, ^id} = Durable.start(c.h, id, @ref, "work", lease_ms: 900)
+      {pid, monitor} = spawn_monitor(fn -> perform(c, id) end)
+      assert_receive :model_effect, 2_000
+      Process.exit(pid, :kill)
+      assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
+
+      store = Durable.store(c.h)
+
+      assert {:ok, %{status: :executing, lease_until: horizon} = run} =
+               Continuation.get(store, id)
+
+      Process.sleep(max(0, horizon - System.system_time(:millisecond) + 5))
+      auth = [actor: :host, authorize: fn :host, _, _ -> {:ok, "operator"} end]
+
+      assert {:ok, %{status: :uncertain}} =
+               Continuation.recover(
+                 store,
+                 id,
+                 auth ++
+                   [record_id: run.record_id, revision: run.revision, operation_id: "recover"]
+               )
+
+      assert {:ok, %{retryable_effects: [binding]} = original} = Continuation.get(store, id)
+      assert {:ok, agent, leaf, _} = Worker.resolve(c.ns, @ref)
+      bad_leaf = put_in(leaf.model_codec.load, fn _, _ -> {:error, :broken_codec} end)
+
+      assert {:error, :model_state_not_restorable} =
+               Continuation.retry_effect(
+                 store,
+                 id,
+                 binding,
+                 auth ++
+                   [
+                     operation_id: "retry-model",
+                     idempotency_key: "job-key",
+                     accept_duplicate_risk: true,
+                     agent: agent,
+                     continuation: bad_leaf
+                   ]
+               )
+
+      assert {:ok, ^original} = Continuation.get(store, id)
+      assert :ok = perform(c, id)
+      assert {:ok, %{status: :recovery_required}} = Durable.status(c.h, id)
+      refute_received :model_effect
+
+      response =
+        Message.new_response([%Message.Part.Text{content: "original reply"}],
+          finish_reason: :stop
+        )
+
+      assert {:ok, %{status: :ready}} =
+               Continuation.reconcile_model(
+                 store,
+                 id,
+                 binding.effect_id,
+                 %{response: response, model_data: %{"index" => 1}},
+                 auth ++
+                   [
+                     record_id: original.record_id,
+                     revision: original.revision,
+                     operation_id: "confirm-original",
+                     agent: agent,
+                     continuation: leaf
+                   ]
+               )
+
+      assert :ok = perform(c, id)
+      assert {:ok, %{status: :succeeded, result: "original reply"}} = Durable.status(c.h, id)
+      refute_received :model_effect
+    end
+
     test "an incomplete model terminal leaves a recoverable intent and no tool effects", c do
       mode(c, :incomplete_terminal)
       id = Durable.new_id()

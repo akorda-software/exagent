@@ -1335,7 +1335,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
       Agent.update(source, fn _ -> {identity().principal, "synthetic-restored"} end)
       current = Record.runtime_reference(record, "conversation")
 
-      assert {:error, %ExAgent.RunError{reason: :continuation_conflict}} =
+      assert {:error, %ExAgent.RunError{reason: {:continuation_not_ready, :claimed}}} =
                ExAgent.resume(definition, current, config)
 
       fresh = put_in(config, [:continuation, :id], "fresh-execution")

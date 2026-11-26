@@ -214,7 +214,7 @@ defmodule ExAgent.ContinuationTreeBoundariesTest do
     {:ok, %{record: approved}} =
       ExAgent.Test.Review.decide(ctx.store, "agent", :approve, decision(exact))
 
-    reference = %{id: "agent", record_id: approved["record_id"], revision: approved["revision"]}
+    reference = Record.runtime_reference(approved, "agent")
 
     assert {:error, _} =
              ExAgent.resume(agent(ctx.control, true), reference, continuation: config(ctx.store))
@@ -252,7 +252,7 @@ defmodule ExAgent.ContinuationTreeBoundariesTest do
 
       assert Agent.get(ctx.control, & &1.calls) == before
       ready = recover(ctx.store)
-      reference = %{id: "agent", record_id: ready["record_id"], revision: ready["revision"]}
+      reference = Record.runtime_reference(ready, "agent")
 
       assert {:ok, %{request_count: 3, tool_calls: 1} = result} =
                ExAgent.resume(agent, reference, continuation: config)
@@ -293,29 +293,24 @@ defmodule ExAgent.ContinuationTreeBoundariesTest do
       uncertain = recover(ctx.store)
       assert uncertain["execution"]["state"] == "uncertain"
 
-      reference = %{
-        id: "agent",
-        record_id: uncertain["record_id"],
-        revision: uncertain["revision"]
-      }
+      reference = Record.runtime_reference(uncertain, "agent")
 
       assert {:error, _} = ExAgent.resume(agent, reference, continuation: config)
       {:ok, %{retryable_effects: [binding]}} = Continuation.get(ctx.store, "agent")
 
-      {:ok, %{record: ready}} =
+      {:ok, %{continuation: ready}} =
         Continuation.retry_effect(ctx.store, "agent", binding,
           operation_id: "explicit-retry",
           actor: :host,
           authorize: fn :host, _, _ -> {:ok, "human"} end,
           idempotency_key: "model-key",
           accept_duplicate_risk: true,
-          diagnostics: true
+          agent: agent,
+          continuation: config
         )
 
       assert {:ok, %{request_count: 4, historical_uncertainty: %{count: 1}}} =
-               ExAgent.resume(agent, %{reference | revision: ready["revision"]},
-                 continuation: config
-               )
+               ExAgent.resume(agent, ready, continuation: config)
 
       calls = Agent.get(ctx.control, & &1.calls)
       assert calls[{:model, :root, 0}] == 1 and calls[{:model, :child, 0}] == 1
@@ -331,7 +326,7 @@ defmodule ExAgent.ContinuationTreeBoundariesTest do
       record = %{original | "revision" => count, "receipts" => receipts}
       import_record(ctx.store, record)
       {:ok, %{retryable_effects: [binding]}} = Continuation.get(ctx.store, "agent")
-      result = Continuation.retry_effect(ctx.store, "agent", binding, retry_options())
+      result = Continuation.retry_effect(ctx.store, "agent", binding, retry_options(ctx))
 
       case expected do
         :rejected ->
@@ -357,7 +352,7 @@ defmodule ExAgent.ContinuationTreeBoundariesTest do
     {:ok, %{retryable_effects: [binding]}} = Continuation.get(ctx.store, "agent")
 
     {:ok, %{record: sample}} =
-      Continuation.retry_effect(ctx.store, "agent", binding, retry_options())
+      Continuation.retry_effect(ctx.store, "agent", binding, retry_options(ctx))
 
     command = Agent.get(ctx.control, & &1.last_command)
     key = {ctx.store.namespace, :agent, "agent"}
@@ -404,7 +399,7 @@ defmodule ExAgent.ContinuationTreeBoundariesTest do
     import_record(ctx.store, exact)
 
     assert {:ok, %{record: authorized}} =
-             Continuation.retry_effect(ctx.store, "agent", binding, retry_options())
+             Continuation.retry_effect(ctx.store, "agent", binding, retry_options(ctx))
 
     assert {:ok, _} =
              Continuation.decide(ctx.store, "agent", :cancel, admin(authorized, "cancel"))
@@ -433,13 +428,15 @@ defmodule ExAgent.ContinuationTreeBoundariesTest do
     record
   end
 
-  defp retry_options,
+  defp retry_options(ctx),
     do: [
       operation_id: "retry-capacity",
       actor: :host,
       authorize: fn :host, _, _ -> {:ok, "human"} end,
       idempotency_key: "key",
       accept_duplicate_risk: true,
+      agent: agent(ctx.control, false),
+      continuation: config(ctx.store),
       diagnostics: true
     ]
 

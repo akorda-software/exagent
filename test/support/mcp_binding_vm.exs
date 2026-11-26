@@ -151,14 +151,8 @@ else
         }
 
       phase when phase in ["wrong-target", "wrong-principal", "resume"] ->
-        {:ok, %{status: :approved, record: record}} =
+        {:ok, %{status: :approved, continuation: reference, record: record}} =
           ExAgent.Continuation.get(store, "conversation", diagnostics: true)
-
-        reference = %{
-          id: "conversation",
-          record_id: record["record_id"],
-          revision: record["revision"]
-        }
 
         case phase do
           "resume" ->

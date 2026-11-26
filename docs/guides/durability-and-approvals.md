@@ -270,9 +270,10 @@ expires. An ambiguous acknowledgement stops renewal immediately.
 `:continuation_lease_expired` means the current claim lost its lease.
 `:continuation_lease_unconfirmed` means the writer could not confirm a
 renewal and stopped using its claim. Both give
-`hint: :recover_continuation_lease` on the `RunError`. Read the current
-`record["execution"]["lease_until"]` with `Continuation.get/3` and
-`diagnostics: true`. Recover after that time and reconcile any open effects.
+`hint: :recover_continuation_lease` on the `RunError`. Read `:lease_until`
+with `Continuation.get/2` or `Server.continuation/2`. It is the stored
+horizon in UTC milliseconds, or `nil` without a claim. The Store decides
+when it has elapsed on its own clock. Recover then and reconcile any open effects.
 For an interrupted Server turn, an operator can use `Server.abort/2` after
 the stored horizon. A tool or other unconfirmed effect can still need
 reconciliation before the queue can advance.
@@ -464,7 +465,11 @@ from fields of the request, so a policy can trust it.
 Every administrative call returns the same reply,
 `%{status, revision, replayed, continuation, pending}`. When the write made the
 current revision ready, `:continuation` is the reference to resume with the
-trusted template and resume options; `:pending` counts the items still open.
+trusted template and resume options. It replaces the reference from the pause.
+`:pending` counts the items still open.
+Pass the full v1 reference to resume. A stale or invalid reference gives
+`:continuation_conflict`. A matching revision whose state cannot resume gives
+`{:continuation_not_ready, status}`.
 Pass `diagnostics: true` to also receive the stored `:record` and `:receipt`,
 whose fields are not a compatibility contract. Read evidence from `get/2`
 instead: its `:effects` list one typed entry per journaled effect, without
@@ -717,13 +722,13 @@ While a run is `:executing`, inspect its intents in the `:effects` of
 `get/2`. After recovering the claim, read `get/2` again.
 An `:uncertain` agent run or Flow can now offer retry bindings for the new revision.
 A model intent needs its saved request data to appear in `:retryable_effects`.
-The retry decision still checks authorization, expiry and capacity.
+The retry decision checks authorization, the captured request, expiry and capacity.
 
 ### Reconcile an effect
 
 After owner loss, recover an expired claim with `ExAgent.Continuation.recover/3`.
-Pass `:record_id` and `:revision` from `get/2`, along with `:operation_id`,
-`:actor` and `:authorize`. Choose a stable operation ID for each write and
+Check `:lease_until` and pass `:record_id` and `:revision` from `get/2`, along
+with `:operation_id`, `:actor` and `:authorize`. Choose a stable operation ID for each write and
 reuse it with the original revision if the reply is lost. Set
 `diagnostics: true` to include the record and receipt.
 It reports `:uncertain` while an effect is unconfirmed, otherwise `:expired`
@@ -770,8 +775,13 @@ tools with verified outcomes. Workflows require external receipts in the
 host application before admitting work that could repeat an effect.
 
 `reconcile/5` returns `{:error, :unsupported_operation}` for either workflow.
-`retry_effect/4` accepts recovered Flow branch model bindings and requires
-`accept_duplicate_risk: true`. Composition and Flow tool retries return
+`retry_effect/4` accepts recovered agent and Flow branch model bindings and
+requires `accept_duplicate_risk: true`. For a new model retry, pass the trusted
+leaf agent as `:agent` and its versioned configuration and codec as
+`:continuation`, as for `reconcile_model/5`. After authorization, ExAgent
+checks the stored request with the proposed key before committing. A rejected
+retry leaves the original intent available for reconciliation.
+Composition and Flow tool retries return
 `{:error, :unsupported_operation}` for a valid effect binding. Malformed
 bindings or missing acceptance on a supported effect return
 `{:error, :invalid_effect_retry}`.

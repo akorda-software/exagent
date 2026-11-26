@@ -233,14 +233,11 @@ case phase do
 
     {:ok, [request]} = ExAgent.Continuation.pending(store, "conversation")
 
-    {:ok, %{record: approved}} =
+    {:ok, %{continuation: ref}} =
       ExAgent.Continuation.decide(store, %{request | operation_id: "approval"}, :approve,
         actor: :host,
-        authorize: fn :host, :approve, _ -> {:ok, "human"} end,
-        diagnostics: true
+        authorize: fn :host, :approve, _ -> {:ok, "human"} end
       )
-
-    ref = %{id: "conversation", record_id: approved["record_id"], revision: approved["revision"]}
 
     {:ok, %{status: :succeeded, output: "done", request_count: 2, tool_calls: 1}} =
       ExAgent.resume(agent, ref, opts)
@@ -264,14 +261,11 @@ case phase do
 
     {:ok, [request]} = ExAgent.Continuation.pending(store, "conversation")
 
-    {:ok, %{record: approved}} =
+    {:ok, %{continuation: ref}} =
       ExAgent.Continuation.decide(store, %{request | operation_id: "tree-approval"}, :approve,
         actor: :host,
-        authorize: fn :host, :approve, _ -> {:ok, "human"} end,
-        diagnostics: true
+        authorize: fn :host, :approve, _ -> {:ok, "human"} end
       )
-
-    ref = %{id: "conversation", record_id: approved["record_id"], revision: approved["revision"]}
 
     {:ok, %{status: :succeeded, output: "root done", request_count: 8, tool_calls: 6} = result} =
       ExAgent.resume(agent, ref, opts)

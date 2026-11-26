@@ -151,6 +151,7 @@ defmodule ExAgent.Continuation do
           required(:kind) => :agent | :composition | :flow,
           required(:record_id) => String.t(),
           required(:run_id) => String.t(),
+          required(:lease_until) => non_neg_integer() | nil,
           required(:continuation) => continuation_reference() | nil,
           required(:definition) => versioned_reference(),
           required(:policy) => versioned_reference(),
@@ -200,7 +201,8 @@ defmodule ExAgent.Continuation do
     reconcile: {@id_options, @binding_required},
     reconcile_model: {[:agent, :continuation | @id_options], [:agent, :continuation]},
     retry_effect:
-      {[:idempotency_key, :accept_duplicate_risk | @id_options], [:operation_id | @actor]},
+      {[:agent, :continuation, :idempotency_key, :accept_duplicate_risk | @id_options],
+       [:operation_id | @actor]},
     acknowledge_history:
       {[:evidence_hash, :allow_evidence_deletion | @id_options], @binding_required}
   }
@@ -365,6 +367,10 @@ defmodule ExAgent.Continuation do
   each guarded destination's slash-delimited path to its saved policy
   reference, including destinations the run has yet to visit.
 
+  `:lease_until` is the current claim's horizon as a UTC timestamp in
+  milliseconds, or `nil` without a claim. The Store compares it with its own
+  clock when deciding whether `recover/3` can revoke the claim.
+
   `:continuation` is the exact reference to pass to resume when the record
   is `:ready` or `:approved`. Completed, failed, cancelled and expired
   workflows also supply this reference for a read through their `resume/3`.
@@ -398,6 +404,7 @@ defmodule ExAgent.Continuation do
           kind: kind,
           record_id: record["record_id"],
           run_id: e["run_id"],
+          lease_until: e["lease_until"],
           continuation: read_reference(record, id, kind, summary.status),
           definition: e["definition"],
           policy: e["policy"],
@@ -992,12 +999,12 @@ defmodule ExAgent.Continuation do
 
   defp reconcile_tool_result(part, _schema), do: part
 
-  defp administrative(store, id, operation, opts, payload, validate \\ fn _, _ -> :ok end) do
+  defp administrative(store, id, operation, opts, payload) do
     {allowed, required} = Map.fetch!(@administrative_options, operation)
     label = "Continuation.#{operation}"
     opts = Options.validate!(opts, label, allowed, required)
     diagnostics!(opts, label)
-    administrative_validated(store, id, operation, opts, payload, validate)
+    administrative_validated(store, id, operation, opts, payload)
   end
 
   defp administrative_validated(
@@ -1020,9 +1027,16 @@ defmodule ExAgent.Continuation do
              |> target(id, opts[:revision], opts[:operation_id], effect_fields(record, payload))
              |> Map.put(:payload, payload)
            ),
-         :ok <- validate.(record, payload) do
-      command(opts[:record_id], opts[:operation_id], Atom.to_string(operation), actor_id, payload)
-      |> then(&Store.transition(store, :agent, id, opts[:revision], &1))
+         command =
+           command(
+             opts[:record_id],
+             opts[:operation_id],
+             Atom.to_string(operation),
+             actor_id,
+             payload
+           ),
+         :ok <- validate.(record, command) do
+      Store.transition(store, :agent, id, opts[:revision], command)
       |> reply(id, opts)
     else
       false -> {:error, invalid(operation)}
@@ -1121,7 +1135,7 @@ defmodule ExAgent.Continuation do
           :reconcile_model,
           opts,
           &ModelRecovery.payload(&1, effect_id, evidence),
-          &ModelRecovery.validate(&1, &2, opts)
+          fn record, command -> ModelRecovery.validate(record, command["payload"], opts) end
         )
 
       _ ->
@@ -1138,11 +1152,18 @@ defmodule ExAgent.Continuation do
   both keys are present in a shared option list. A malformed binding, key or
   acceptance returns `{:error, :invalid_effect_retry}`.
 
-  This only records the decision; resume still needs a new claim and intent ACK.
+  For a new model retry, pass `:agent` and its `:continuation` binding as
+  for `reconcile_model/5`. Use the trusted definition, policy, model reference
+  and codec for the effect's `:leaf` from `get/2`. After authorization, the
+  codec and no-IO model preflight check the captured request with the proposed
+  key. A rejection preserves the uncertain intent for reconciliation.
+  Replaying a confirmed receipt works without the agent and codec.
+
+  Resume needs a new claim and intent acknowledgement before dispatch.
   The original intent/outcome stays literally uncertain in historical evidence.
   A key's delivery to the tool context or Model callback/provider is not a claim
   that the external service deduplicates it, especially if the first call had no
-  key. Context-free tools and unsupported Model transports reject retry before IO.
+  key. Context-free tools reject retry before dispatch.
 
   Flow also supports this operation for recovered branch model intents. Pass
   the ready reply's reference to `ExAgent.Coordination.Flow.resume/3`. It sends
@@ -1164,15 +1185,20 @@ defmodule ExAgent.Continuation do
         |> Keyword.put(:record_id, data["record_id"])
         |> Keyword.put(:revision, data["revision"])
 
-      administrative_validated(store, id, :retry_effect, opts, fn record ->
-        Retry.command_payload(
-          record,
+      administrative_validated(
+        store,
+        id,
+        :retry_effect,
+        opts,
+        &Retry.command_payload(
+          &1,
           data,
           opts[:idempotency_key],
           opts[:operation_id],
           opts[:accept_duplicate_risk]
-        )
-      end)
+        ),
+        &Retry.preflight(&1, &2, opts, store, id)
+      )
     else
       _ -> {:error, :invalid_effect_retry}
     end

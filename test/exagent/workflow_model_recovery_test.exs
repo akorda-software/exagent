@@ -1,7 +1,7 @@
 defmodule ExAgent.WorkflowModelRecoveryTest do
   use ExUnit.Case, async: false
 
-  alias ExAgent.{Continuation, Message, RunError, Store, TestRepo, Tool}
+  alias ExAgent.{Continuation, Message, RequestError, RunError, Store, TestRepo, Tool}
   alias ExAgent.Continuation.{Record, Retry}
   alias ExAgent.Coordination.{Composition, Flow}
   alias ExAgent.Message.{Response, Usage}
@@ -16,6 +16,11 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
     def system(_), do: "fixture"
     def profile(_), do: %ExAgent.ModelProfile{supports_tools: true}
     def continuation_binding(model), do: {:ok, %{"id" => model.binding}}
+
+    def validate_resume(model, messages, _, %{idempotency_key: "unsupported-key"}) do
+      send(model.owner, {:retry_preflight, model.id, Message.to_json(messages)})
+      {:error, {:unsupported, :idempotency_transport}}
+    end
 
     def validate_resume(model, messages, _, _) do
       send(model.owner, {:model_preflight, model.id})
@@ -111,6 +116,57 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
     @tag backend: backend
     if backend != :ets, do: @tag(:postgres)
 
+    test "Flow leaves a rejected model retry reconcilable on #{backend}", %{store: store} do
+      cfg = config(store, "retry-rejected", nil)
+      {definition, step} = workflow(Flow)
+      {stopped, _opening, response} = stop_in_model(Flow, definition, cfg)
+      {recovered, effect} = recover(cfg, stopped)
+      assert [binding] = recovered.retryable_effects
+
+      retry = [
+        operation_id: "retry-model",
+        idempotency_key: "unsupported-key",
+        accept_duplicate_risk: true,
+        actor: "operator",
+        authorize: &authorize/3,
+        agent: step.agent,
+        continuation: Map.take(step, [:definition, :policy, :model_ref, :model_codec])
+      ]
+
+      assert {:error,
+              {:model_request_failed,
+               %RequestError{reason: {:unsupported, :idempotency_transport}}}} =
+               Continuation.retry_effect(store, cfg.id, binding, retry)
+
+      messages =
+        recovered.record["execution"]["effects"][effect.effect_id]["intent"]["payload"][
+          "request_data"
+        ]["messages"]
+
+      assert_received {:codec_load, "B", 1}
+      assert_received {:retry_preflight, "B", ^messages}
+      assert recovered === info(cfg)
+      refute_received {:request, _, _}
+
+      assert {:ok, %{status: :ready, continuation: reference}} =
+               Continuation.reconcile_model(
+                 store,
+                 cfg.id,
+                 effect.effect_id,
+                 %{response: response, model_data: %{"index" => 2}},
+                 model_admin(recovered, step, "confirm-original")
+               )
+
+      assert {:ok, %{request_count: 3, tool_calls: 1}} =
+               Flow.resume(definition, reference, continuation: cfg)
+
+      refute_received {:request, _, _}
+      refute_received {:tool, _, _}
+    end
+
+    @tag backend: backend
+    if backend != :ets, do: @tag(:postgres)
+
     test "Flow on #{backend} retries just the lost branch request with explicit acceptance",
          %{store: store} do
       cfg = config(store, "retry", nil)
@@ -129,7 +185,9 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
         operation_id: "retry-model",
         idempotency_key: key,
         actor: "operator",
-        authorize: fn actor, :retry_effect, %{leaf: ^leaf} -> {:ok, actor} end
+        authorize: fn actor, :retry_effect, %{leaf: ^leaf} -> {:ok, actor} end,
+        agent: step.agent,
+        continuation: Map.take(step, [:definition, :policy, :model_ref, :model_codec])
       ]
 
       assert {:error, :invalid_effect_retry} =
@@ -147,8 +205,19 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
       assert {:ok, %{status: :ready, continuation: resume_ref, replayed: false}} =
                Continuation.retry_effect(store, cfg.id, binding, retry)
 
+      assert_received {:codec_load, "B", 1}
+      assert_received {:model_preflight, "B"}
+
       assert {:ok, %{status: :ready, continuation: ^resume_ref, replayed: true}} =
-               Continuation.retry_effect(store, cfg.id, binding, retry)
+               Continuation.retry_effect(
+                 store,
+                 cfg.id,
+                 binding,
+                 Keyword.drop(retry, [:agent, :continuation])
+               )
+
+      refute_received {:codec_load, _, _}
+      refute_received {:model_preflight, _}
 
       ready = info(cfg)
       refute_received {:request, _, _}
@@ -247,12 +316,16 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
       assert [binding] = recovered.retryable_effects
       assert binding.effect_id == effect.effect_id
 
+      [step] = flow.steps
+
       retry = [
         operation_id: "retry-map",
         idempotency_key: key,
         accept_duplicate_risk: true,
         actor: "operator",
-        authorize: &authorize/3
+        authorize: &authorize/3,
+        agent: step.agent,
+        continuation: Map.take(step, [:definition, :policy, :model_ref, :model_codec])
       ]
 
       assert {:ok, %{status: :ready, continuation: reference}} =
@@ -468,6 +541,11 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
 
     assert {:error, %RunError{reason: {:continuation_not_ready, :uncertain}}} =
              module.resume(definition, reference(recovered), continuation: cfg)
+
+    assert {:error, %RunError{reason: :continuation_conflict}} =
+             module.resume(definition, Map.take(recovered, [:id, :record_id, :revision]),
+               continuation: cfg
+             )
 
     evidence = %{response: response, model_data: %{"index" => 2}}
     options = model_admin(recovered, step, "confirm-response")
@@ -685,6 +763,10 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
              Continuation.prune_page(store, closed.updated_at + 1, "operator")
 
     assert {:error, :not_found} = Continuation.get(store, cfg.id)
+
+    assert {:error, %RunError{reason: :continuation_conflict}} =
+             module.resume(definition, terminal, continuation: cfg)
+
     refute_received {:codec_load, _, _}
     refute_received {:model_preflight, _}
     refute_received {:request, _, _}
@@ -761,7 +843,7 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
   end
 
   defp recover(cfg, stopped) do
-    lease_until = stopped.record["execution"]["lease_until"]
+    lease_until = stopped.lease_until
     opts = admin(stopped, "recover")
     wait_until(lease_until)
 
@@ -770,7 +852,7 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
         {:error, :invalid_transition} ->
           # A renewal submitted before the writer died may have committed after our read.
           current = info(cfg)
-          current_lease = current.record["execution"]["lease_until"]
+          current_lease = current.lease_until
           assert without_lease(current) === without_lease(stopped)
           assert current_lease > lease_until or current_lease > now()
           wait_until(current_lease)
@@ -1007,8 +1089,11 @@ defmodule ExAgent.WorkflowModelRecoveryTest do
     info
   end
 
-  defp without_lease(info),
-    do: update_in(info.record["execution"], &Map.delete(&1, "lease_until"))
+  defp without_lease(info) do
+    info
+    |> Map.delete(:lease_until)
+    |> update_in([:record, "execution"], &Map.delete(&1, "lease_until"))
+  end
 
   defp root(info), do: info.record["execution"]["progress"]["runtime"]
 

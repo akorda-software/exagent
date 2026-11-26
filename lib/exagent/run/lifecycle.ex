@@ -95,20 +95,14 @@ defmodule ExAgent.Run.Lifecycle do
     with :ok <- steering_supported(opts),
          :ok <- durable_definition(state, opts),
          {:ok, config} when not is_nil(config) <- continuation_config(opts),
-         true <- match?(%{id: _, record_id: _, revision: _}, reference),
-         true <- reference.id == config.id and Map.get(reference, :version, 1) === 1,
-         {:ok, record} <- ExAgent.Store.load_record(config.store, :agent, config.id),
+         {:ok, record} <- Record.load_resume_record(config.store, config.id, reference),
          :ok <- ExAgent.Continuation.Writer.check_fence(config, record),
-         reference = Map.put_new(reference, :run_id, record["execution"]["run_id"]),
-         true <- Record.matches_runtime_reference?(record, reference),
-         true <- record["execution"]["state"] == "ready",
+         :ok <- Record.resume_ready(record),
          {:ok, state, frame, floor} <- ExAgent.Continuation.Frame.restore(state, record, config),
          state = %{state | continuation_frame: frame},
          {:ok, state} <- Restore.restore_children(state, record, config),
          :ok <- Restore.continuation_model_preflight(state),
          :ok <- Run.retention_input(state) do
-      state = %{state | continuation_frame: frame}
-
       opts =
         Keyword.merge(opts,
           continuation_record: record,
@@ -118,7 +112,6 @@ defmodule ExAgent.Run.Lifecycle do
 
       run_retained(state, opts, observer, admitted)
     else
-      false -> Run.fail(state, :continuation_conflict)
       {:error, reason} -> Run.fail(state, reason)
       _ -> Run.fail(state, :invalid_continuation_configuration)
     end

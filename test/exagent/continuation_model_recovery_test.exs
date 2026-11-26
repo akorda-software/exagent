@@ -1,6 +1,7 @@
 defmodule ExAgent.ContinuationModelRecoveryTest do
   use ExUnit.Case, async: false
   alias ExAgent.{Continuation, RateLimiter, RunError, Store}
+  alias ExAgent.Continuation.Record
   alias ExAgent.Message.{Part, Response, Usage}
 
   defmodule JournalModel do
@@ -241,14 +242,8 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
 
     assert {:ok, ^record} = Store.load_record(store, :agent, "conversation")
 
-    assert {:ok, %{record: reconciled}} =
+    assert {:ok, %{continuation: reference}} =
              Continuation.reconcile_model(store, "conversation", effect_id, evidence, opts)
-
-    reference = %{
-      id: "conversation",
-      record_id: reconciled["record_id"],
-      revision: reconciled["revision"]
-    }
 
     assert {:ok, %{output: "raw", request_count: 1}} =
              ExAgent.resume(agent, reference, continuation: config)
@@ -372,7 +367,7 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
     assert {:ok, %{record: ready}} =
              Continuation.reconcile_model(store, config.id, effect_id, evidence, opts)
 
-    reference = %{id: config.id, record_id: ready["record_id"], revision: ready["revision"]}
+    reference = Record.runtime_reference(ready, config.id)
 
     # Restore the shape an older reconciliation could commit, with an attested
     # response containing two calls carrying the same ID.
@@ -526,11 +521,7 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
 
     assert reconciled["execution"]["state"] == "ready"
 
-    reference = %{
-      id: "conversation",
-      record_id: reconciled["record_id"],
-      revision: reconciled["revision"]
-    }
+    reference = reference(reconciled)
 
     assert {:ok, result} = ExAgent.resume(agent, reference, continuation: config)
     assert result.output == "effective"
@@ -571,7 +562,7 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
       model_data: %{"index" => 1}
     }
 
-    assert {:ok, %{record: reconciled}} =
+    assert {:ok, %{continuation: reference}} =
              Continuation.reconcile_model(
                store,
                "conversation",
@@ -579,12 +570,6 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
                evidence,
                admin(record, "restore-model-data") ++ [agent: agent, continuation: config]
              )
-
-    reference = %{
-      id: "conversation",
-      record_id: reconciled["record_id"],
-      revision: reconciled["revision"]
-    }
 
     assert {:ok, %{output: "effective", request_count: 1}} =
              ExAgent.resume(agent, reference, continuation: config)
@@ -678,11 +663,7 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
         reconciled
       end)
 
-    reference = %{
-      id: "conversation",
-      record_id: record["record_id"],
-      revision: record["revision"]
-    }
+    reference = reference(record)
 
     assert {:ok, %{output: "done", request_count: 4, tool_calls: 2}} =
              ExAgent.resume(root, reference, continuation: config)
@@ -724,7 +705,7 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
   defp quota_probe_deadline, do: System.monotonic_time(:millisecond) + 2_000
 
   defp reference(record),
-    do: %{id: "conversation", record_id: record["record_id"], revision: record["revision"]}
+    do: Record.runtime_reference(record, "conversation")
 
   defp config(store),
     do: %{

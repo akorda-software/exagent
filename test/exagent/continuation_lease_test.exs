@@ -175,7 +175,10 @@ defmodule ExAgent.ContinuationLeaseTest do
       task = start_run(c.target, %{c.config | lease_ms: duration}, self())
       assert_receive {:in_model, model}, 3_000
       assert {:ok, first} = details(c.store)
-      horizon = first.record["execution"]["lease_until"]
+      horizon = first.lease_until
+      assert horizon == first.record["execution"]["lease_until"]
+      assert {:ok, %{lease_until: ^horizon} = public} = Continuation.get(c.store, "run")
+      refute Map.has_key?(public, :record)
       assert_in_delta horizon - first.record["updated_at"], duration, 250
 
       if c.backend == :segmented do
@@ -189,7 +192,8 @@ defmodule ExAgent.ContinuationLeaseTest do
       wait_past(horizon - c.clock_offset)
 
       assert {:ok, renewed} = details(c.store)
-      assert renewed.record["execution"]["lease_until"] > horizon
+      assert renewed.lease_until == renewed.record["execution"]["lease_until"]
+      assert renewed.lease_until > horizon
       assert renewed.revision == first.revision
       assert renewed.record["receipts"] == first.record["receipts"]
       assert journal_rows(c.table) == body
@@ -207,6 +211,8 @@ defmodule ExAgent.ContinuationLeaseTest do
 
       assert {:ok, %{status: :succeeded, output: "done", request_count: 1}} =
                Task.await(task, @wait)
+
+      assert {:ok, %{status: :completed, lease_until: nil}} = Continuation.get(c.store, "run")
     end
   end
 

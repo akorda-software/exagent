@@ -37,6 +37,12 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   con los recibos del Server. AI SDK 7 tiene un encoder de UI Message
   Stream v1. Pruebas por particiones, Plug local y gen-live con y sin auth
   sobre PostgreSQL privado. [Migración](../guides/migration.md#adopt-the-shared-chat-view)
+- **Recuperación C7 (auditoría de la ola 25, puntos 1–4).** Retry de modelo
+  con preflight posterior a la autorización, referencia v1 común, códec
+  completo por hoja de Fallback y horizonte público del lease. ETS y
+  PostgreSQL 17.4 privado inline y segmentado cubren las regresiones.
+  La entrega durable verifica la recuperación de Jobs con Oban.
+  [Migración](../guides/migration.md#migrate-continuation-recovery-calls)
 
 - **Suite de contrato para Stores propios (ola 24, punto 8).**
   `ExAgent.Store.ContractCase` verifica snapshots, namespaces, borrado,

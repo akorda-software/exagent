@@ -201,14 +201,11 @@ defmodule ExAgent.PostgresAcceptance do
 
     {:ok, [request]} = Continuation.pending(store(), "runtime")
 
-    assert {:ok, %{record: approved}} =
+    assert {:ok, %{continuation: reference}} =
              Continuation.decide(store(), %{request | operation_id: "approve-runtime"}, :approve,
                actor: :synthetic,
-               authorize: fn :synthetic, :approve, _ -> {:ok, "synthetic-human"} end,
-               diagnostics: true
+               authorize: fn :synthetic, :approve, _ -> {:ok, "synthetic-human"} end
              )
-
-    reference = %{id: "runtime", record_id: approved["record_id"], revision: approved["revision"]}
 
     assert {:ok, result} =
              ExAgent.resume(agent(), reference,
@@ -250,21 +247,14 @@ defmodule ExAgent.PostgresAcceptance do
 
     {:ok, [request]} = Continuation.pending(store(), "two-resumers")
 
-    assert {:ok, %{record: approved}} =
+    assert {:ok, %{continuation: reference}} =
              Continuation.decide(
                store(),
                %{request | operation_id: "approve-two-resumers"},
                :approve,
                actor: :synthetic,
-               authorize: fn :synthetic, :approve, _ -> {:ok, "synthetic-human"} end,
-               diagnostics: true
+               authorize: fn :synthetic, :approve, _ -> {:ok, "synthetic-human"} end
              )
-
-    reference = %{
-      id: "two-resumers",
-      record_id: approved["record_id"],
-      revision: approved["revision"]
-    }
 
     File.write!(Path.join(artifacts, "two-resumers-reference.json"), Jason.encode!(reference))
     assert request_observations() == 1
@@ -274,7 +264,15 @@ defmodule ExAgent.PostgresAcceptance do
 
   defp execute(phase, artifacts) when phase in ["two-resumers-a", "two-resumers-b"] do
     data = Path.join(artifacts, "two-resumers-reference.json") |> File.read!() |> Jason.decode!()
-    reference = %{id: data["id"], record_id: data["record_id"], revision: data["revision"]}
+
+    reference = %{
+      version: data["version"],
+      id: data["id"],
+      record_id: data["record_id"],
+      revision: data["revision"],
+      run_id: data["run_id"]
+    }
+
     assert {:ok, %{status: :approved}} = Continuation.get(store(), "two-resumers")
     File.write!(Path.join(artifacts, phase <> "-ready"), "ready")
     barrier = Path.join(artifacts, "two-resumers-go")
@@ -473,7 +471,7 @@ defmodule ExAgent.PostgresAcceptance do
              )
 
     assert {:ok, %{status: :uncertain}} = Continuation.get(store(), "crash")
-    reference = %{id: "crash", record_id: recovered["record_id"], revision: recovered["revision"]}
+    reference = Record.runtime_reference(recovered, "crash")
     assert {:error, _} = ExAgent.resume(agent("crash"), reference, continuation: config("crash"))
     assert Enum.count(effects(), &(&1 == ["crash"])) == 1
 

@@ -11,10 +11,11 @@ defmodule ExAgent.Continuation.Record do
   # most recent earlier runs (their anti-reuse window); otherwise receipts live
   # until the whole terminal record is explicitly deleted, and reaching a bound
   # rejects a write rather than evicting idempotency evidence.
-  alias ExAgent.{RuntimeIdentity, Tool.JSON}
+  alias ExAgent.{RuntimeIdentity, Store, Tool.JSON}
   alias ExAgent.Server.Snapshot
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
   alias ExAgent.Continuation.{Approval, Budget, Frame, GuardrailEvidence, JobAdmission, Outcome}
+  alias ExAgent.Continuation.RunHeader
   alias ExAgent.Observability.OpenTelemetry
 
   @max_bytes 8 * 1024 * 1024
@@ -93,10 +94,25 @@ defmodule ExAgent.Continuation.Record do
 
   def runtime_reference?(_), do: false
 
-  def matches_runtime_reference?(record, reference) do
-    record["record_id"] === reference.record_id and
-      record["revision"] === reference.revision and
-      record["execution"]["run_id"] === reference.run_id
+  def load_resume_record(store, id, reference) do
+    with true <- runtime_reference?(reference) and reference.id === id,
+         {:ok, record} <- Store.load_record(store, :agent, id),
+         true <-
+           record["record_id"] === reference.record_id and
+             record["revision"] === reference.revision and
+             record["execution"]["run_id"] === reference.run_id do
+      {:ok, record}
+    else
+      false -> {:error, :continuation_conflict}
+      {:error, :not_found} -> {:error, :continuation_conflict}
+      {:error, _} = error -> error
+    end
+  end
+
+  def resume_ready(%{"execution" => %{"state" => state}}, allowed \\ ["ready"]) do
+    if state in allowed,
+      do: :ok,
+      else: {:error, {:continuation_not_ready, RunHeader.stored_status(state)}}
   end
 
   def cancellation_evidence(%{"execution" => %{"run_id" => run, "state" => status}} = record)

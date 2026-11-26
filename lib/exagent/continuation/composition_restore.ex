@@ -3,19 +3,15 @@ defmodule ExAgent.Continuation.CompositionRestore do
   alias ExAgent.Continuation.{Authority, Record, Writer}
   alias ExAgent.Coordination.Flow
 
+  @resumable ~w(ready completed failed cancelled expired)
+
   def flow_preflight(definition, reference, config, opts) do
-    with :ok <- public_reference(reference),
-         true <- reference.id == config.id,
-         {:ok, record} <- ExAgent.Store.load_record(config.store, :agent, config.id),
-         true <-
-           record["record_id"] == reference.record_id and record["revision"] == reference.revision and
-             record["execution"]["run_id"] == reference.run_id,
-         :ok <- Record.validate(record, {config.store.namespace, :agent, config.id}),
+    with {:ok, record} <- Record.load_resume_record(config.store, config.id, reference),
          root = record["execution"]["progress"]["runtime"],
          true <- root["frame_version"] == 11,
          :ok <- ExAgent.Coordination.Composition.validate_binding(definition, root["binding"]),
          true <- record["execution"]["policy"] === config.policy,
-         :ok <- checked(readiness(record), record, config),
+         :ok <- checked(Record.resume_ready(record, @resumable), record, config),
          terminal = record["execution"]["state"] in ~w(completed failed cancelled expired),
          :ok <-
            if(
@@ -94,18 +90,11 @@ defmodule ExAgent.Continuation.CompositionRestore do
   end
 
   def sequence_preflight(definition, reference, config, opts) do
-    with :ok <- public_reference(reference),
-         true <- reference.id == config.id,
-         {:ok, record} <- ExAgent.Store.load_record(config.store, :agent, config.id),
-         true <-
-           record["record_id"] == reference.record_id and
-             record["revision"] == reference.revision and
-             record["execution"]["run_id"] == reference.run_id,
-         :ok <- Record.validate(record, {config.store.namespace, :agent, config.id}),
+    with {:ok, record} <- Record.load_resume_record(config.store, config.id, reference),
          frame = record["execution"]["progress"]["runtime"],
          :ok <- ExAgent.Coordination.Composition.validate_binding(definition, frame["binding"]),
          true <- record["execution"]["policy"] === config.policy,
-         :ok <- checked(readiness(record), record, config),
+         :ok <- checked(Record.resume_ready(record, @resumable), record, config),
          {:ok, boundary} <- checked(structural_boundary(record), record, config),
          :ok <- checked(structural_catalog(record, boundary, opts), record, config),
          step_count = Enum.count(frame["children"], fn {_, c} -> c["link"]["kind"] == "step" end),
@@ -168,25 +157,6 @@ defmodule ExAgent.Continuation.CompositionRestore do
       do: :ok,
       else: {:error, :checkpoint_limit}
   end
-
-  defp public_reference(ref) when is_map(ref) and not is_struct(ref) do
-    keys = [:version, :id, :record_id, :revision, :run_id]
-
-    if Enum.sort(Map.keys(ref)) in [Enum.sort(keys), Enum.sort([:attempt_id | keys])] and
-         ref.version === 1 and is_integer(ref.revision) and ref.revision > 0 and
-         Enum.all?([ref.id, ref.record_id, ref.run_id], &Record.text?/1) and
-         (is_nil(ref[:attempt_id]) or Record.text?(ref.attempt_id)),
-       do: :ok,
-       else: {:error, :continuation_conflict}
-  end
-
-  defp public_reference(_), do: {:error, :continuation_conflict}
-
-  defp readiness(%{"execution" => %{"state" => state}})
-       when state in ~w(claimed pending uncertain),
-       do: {:error, {:continuation_not_ready, ExAgent.Continuation.stored_status(state)}}
-
-  defp readiness(_), do: :ok
 
   defp structural_boundary(%{
          "execution" => %{

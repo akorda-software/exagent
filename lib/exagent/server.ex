@@ -777,7 +777,8 @@ defmodule ExAgent.Server do
   @doc """
   Query the persisted continuation independently of PubSub delivery.
   For a `:ready` or `:approved` run, `:continuation` is the exact revision's
-  resume reference. In other states it is `nil`.
+  resume reference. In other states it is `nil`. The claim's `:lease_until`
+  is a UTC timestamp in milliseconds, or `nil` without a claim.
   Pass `diagnostics: true` to include the stored body as in
   `ExAgent.Continuation.get/3`. The `:timeout` option bounds the read.
   Returns `{:error, :unavailable}` if the Server does not reply.
@@ -1421,26 +1422,25 @@ defmodule ExAgent.Server do
 
   def handle_call({:resume, reference, opts}, from, state) do
     with :ok <- approve_admission(state, opts),
-         {:ok, %{"execution" => %{"state" => "ready"}} = record, state} <-
-           fenced_record(state, reference) do
-      base =
-        case record["execution"]["progress"]["conversation_usage"] do
-          nil -> Usage.sum([])
-          data -> Usage.from_map!(data)
-        end
+         {:ok, record, state} <- fenced_record(state, reference) do
+      case Record.resume_ready(record) do
+        :ok ->
+          base =
+            case record["execution"]["progress"]["conversation_usage"] do
+              nil -> Usage.sum([])
+              data -> Usage.from_map!(data)
+            end
 
-      opts = Keyword.put(opts, :request_id, record["execution"]["request_id"])
-      pause_trace = record["execution"]["pause_trace"]
+          opts = Keyword.put(opts, :request_id, record["execution"]["request_id"])
+          pause_trace = record["execution"]["pause_trace"]
 
-      {:noreply,
-       start_run(state, nil, opts, {:call, from}, {:resume, reference, base, pause_trace})}
+          {:noreply,
+           start_run(state, nil, opts, {:call, from}, {:resume, reference, base, pause_trace})}
+
+        {:error, _} = error ->
+          {:reply, error, state}
+      end
     else
-      {:ok, record, state} ->
-        {:reply,
-         {:error,
-          {:continuation_not_ready,
-           ExAgent.Continuation.stored_status(record["execution"]["state"])}}, state}
-
       {:error, :superseded} ->
         stop_superseded(state)
 
@@ -2426,12 +2426,14 @@ defmodule ExAgent.Server do
   # advanced it and then ended without reporting (a crashed worker or a failed
   # abort). That attempt's claim is unique, so adopt the stored state.
   defp fenced_record(state, reference \\ nil) do
-    case Store.load_record(state.store, :agent, state.agent_id) do
+    loaded =
+      if reference,
+        do: Record.load_resume_record(state.store, state.agent_id, reference),
+        else: Store.load_record(state.store, :agent, state.agent_id)
+
+    case loaded do
       {:ok, record} ->
         cond do
-          reference && not Record.matches_runtime_reference?(record, reference) ->
-            {:error, :continuation_conflict}
-
           reference && state.current ->
             {:error, :busy}
 
@@ -2444,9 +2446,6 @@ defmodule ExAgent.Server do
           true ->
             {:error, :superseded}
         end
-
-      {:error, :not_found} when not is_nil(reference) ->
-        {:error, :continuation_conflict}
 
       {:error, :not_found} when state.snapshot_fence != :absent ->
         {:error, :superseded}

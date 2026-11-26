@@ -1,6 +1,7 @@
 defmodule ExAgent.ContinuationRetryTest do
   use ExUnit.Case, async: false
-  alias ExAgent.{Continuation, Memory, Store, Tool}
+  alias ExAgent.{Continuation, Memory, RequestError, Store, TestRepo, Tool}
+  alias ExAgent.Continuation.Record
   alias ExAgent.Message.{Part, Request, Response, Usage}
 
   defmodule SelectRequest do
@@ -27,6 +28,16 @@ defmodule ExAgent.ContinuationRetryTest do
     def model_name(_), do: "retry-model"
     def system(_), do: "synthetic"
     def profile(_), do: %ExAgent.ModelProfile{supports_tools: true}
+
+    def validate_resume(model, messages, settings, %{idempotency_key: "unsupported-key"}) do
+      send(
+        model.owner,
+        {:retry_preflight, ExAgent.Message.to_json(messages), settings.temperature}
+      )
+
+      {:error, {:unsupported, :idempotency_transport}}
+    end
+
     def validate_resume(_, _, _, _), do: :ok
 
     def request(model, messages, settings, params) do
@@ -61,9 +72,120 @@ defmodule ExAgent.ContinuationRetryTest do
     def before_tool_call(_, call, _), do: {:ok, %{call | args: %{"n" => 1.0}}}
   end
 
-  setup do
-    start_supervised!({Store.ETS, name: __MODULE__})
-    %{store: Store.scoped({Store.ETS, __MODULE__}, "retry")}
+  setup context do
+    store =
+      case Map.get(context, :backend, :ets) do
+        :ets ->
+          start_supervised!({Store.ETS, name: __MODULE__})
+          {Store.ETS, __MODULE__}
+
+        backend ->
+          table = "retry_" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
+          :ok = Store.Postgres.migrate(TestRepo, table)
+
+          if backend == :segmented do
+            for sql <- Store.Postgres.migration_sql(:up, version: 3, table: table),
+                do: TestRepo.query!(sql)
+          end
+
+          on_exit(fn -> TestRepo.query!("DROP TABLE #{table}") end)
+          {Store.Postgres, {TestRepo, table: table, segments: backend == :segmented}}
+      end
+
+    %{store: Store.scoped(store, "retry")}
+  end
+
+  for backend <- [:ets, :inline, :segmented] do
+    @tag backend: backend
+    if backend != :ets, do: @tag(:postgres)
+
+    test "a rejected model retry leaves the original effect reconcilable on #{backend}",
+         %{store: store} do
+      owner = self()
+      journal = start_supervised!({Agent, fn -> 0 end})
+
+      agent =
+        ExAgent.new(
+          model: %RetryModel{owner: owner, journal: journal},
+          capabilities: [%SelectRequest{owner: owner}]
+        )
+
+      config = %{config(store) | lease_ms: 900}
+
+      {:ok, runner} =
+        Task.start(fn -> ExAgent.run(agent, "original", continuation: config) end)
+
+      assert_receive :before_model, 2_000
+      assert_receive {:model_attempt, ^runner, 1, nil, messages, _}, 2_000
+      kill(runner)
+      record = recover(store)
+      assert {:ok, %{retryable_effects: [binding]}} = Continuation.get(store, config.id)
+
+      load = config.model_codec.load
+
+      observed_codec = %{
+        config.model_codec
+        | load: fn template, data ->
+            send(owner, :loaded_retry)
+            load.(template, data)
+          end
+      }
+
+      retry =
+        retry_options("retry-model", "unsupported-key") ++
+          [agent: agent, continuation: %{config | model_codec: observed_codec}]
+
+      assert {:error, :unauthorized} =
+               Continuation.retry_effect(
+                 store,
+                 config.id,
+                 binding,
+                 Keyword.put(retry, :authorize, fn _, _, _ -> :deny end)
+               )
+
+      refute_received :loaded_retry
+      refute_received {:retry_preflight, _, _}
+
+      assert {:error, :invalid_effect_retry} =
+               Continuation.retry_effect(
+                 store,
+                 config.id,
+                 binding,
+                 Keyword.drop(retry, [:agent, :continuation])
+               )
+
+      assert {:error,
+              {:model_request_failed,
+               %RequestError{reason: {:unsupported, :idempotency_transport}}}} =
+               Continuation.retry_effect(store, config.id, binding, retry)
+
+      assert_received :loaded_retry
+      assert_received {:retry_preflight, ^messages, 0.7}
+      assert {:ok, ^record} = Store.load_record(store, :agent, config.id)
+
+      assert {:ok, %{retryable_effects: [^binding], historical_uncertainty: nil}} =
+               Continuation.get(store, config.id)
+
+      evidence = %{
+        response: %Response{finish_reason: :stop, parts: [%Part.Text{content: "original reply"}]},
+        model_data: %{"index" => 1}
+      }
+
+      assert {:ok, %{status: :ready, continuation: reference}} =
+               Continuation.reconcile_model(
+                 store,
+                 config.id,
+                 binding.effect_id,
+                 evidence,
+                 admin(record, "confirm-original") ++ [agent: agent, continuation: config]
+               )
+
+      assert {:ok, %{output: "original reply", request_count: 1}} =
+               ExAgent.resume(agent, reference, continuation: config)
+
+      assert Agent.get(journal, & &1) == 1
+      refute_received :before_model
+    end
   end
 
   test "explicit tool retry delivers key, counts a new reservation, retains unknown cost and requires retention acknowledgement",
@@ -245,6 +367,8 @@ defmodule ExAgent.ContinuationRetryTest do
       authorize: &authorize/3,
       idempotency_key: "stable-model-key",
       accept_duplicate_risk: true,
+      agent: agent,
+      continuation: config,
       diagnostics: true
     ]
 
@@ -299,7 +423,12 @@ defmodule ExAgent.ContinuationRetryTest do
     assert completed["execution"]["effects"][binding.effect_id] === original
 
     assert {:ok, %{replayed: true}} =
-             Continuation.retry_effect(store, "conversation", binding, opts)
+             Continuation.retry_effect(
+               store,
+               "conversation",
+               binding,
+               Keyword.drop(opts, [:agent, :continuation])
+             )
 
     refute_receive {:model_attempt, _, _, _, _, _}
   end
@@ -460,7 +589,7 @@ defmodule ExAgent.ContinuationRetryTest do
     uncertain = recover(store)
     assert uncertain["execution"]["state"] == "uncertain"
 
-    assert {:error, %{reason: :continuation_conflict}} =
+    assert {:error, %{reason: {:continuation_not_ready, :uncertain}}} =
              ExAgent.resume(agent, reference(uncertain), continuation: config)
 
     {:ok, %{retryable_effects: [second], historical_uncertainty: %{count: 1}}} =
@@ -655,7 +784,7 @@ defmodule ExAgent.ContinuationRetryTest do
   end
 
   defp reference(record),
-    do: %{id: "conversation", record_id: record["record_id"], revision: record["revision"]}
+    do: Record.runtime_reference(record, "conversation")
 
   defp authorize(:host, _, _), do: {:ok, "human"}
 
@@ -673,7 +802,7 @@ defmodule ExAgent.ContinuationRetryTest do
     do: %{
       store: store,
       id: "conversation",
-      durability: :ephemeral,
+      durability: Store.capabilities(store).durability,
       expires_at: nil,
       deadline_at: nil,
       lease_ms: 300,

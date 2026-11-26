@@ -240,8 +240,9 @@ can complete a pending notice for a terminal job.
 1. Read `Durable.status(jobs, id)`. For `:running`, check the worker and the
    stored lease. The live owner can renew it. If it expires, the Job reports
    `:recovery_required` and can include `continuation_lease_expired`.
-2. Read `Continuation.get(Durable.store(jobs), id, diagnostics: true)`.
-   Recover an expired claim with the returned `record_id` and `revision`,
+2. Read `Continuation.get(Durable.store(jobs), id)`. The Store decides expiry
+   using its clock and the returned `:lease_until` in UTC milliseconds.
+   Recover an expired claim with the returned `:record_id` and `:revision`,
    an operator identity, an authorizer and a stable operation ID.
    Reuse that operation ID with the same binding after an unconfirmed reply.
 3. If recovery returns `:uncertain`, find the provider or tool outcome using
@@ -249,10 +250,12 @@ can complete a pending notice for a terminal job.
    `Continuation.reconcile/5` with the evidence. When a provider response is
    lost and the operator accepts possible duplicate spend, obtain a fresh
    `:retryable_effects` binding from `Continuation.get/2`. Agent jobs also
-   support `Continuation.retry_effect/4` with that binding,
+   support `Continuation.retry_effect/4` with that binding, the trusted
+   `:agent` and `:continuation` (including the leaf codec), and
    `accept_duplicate_risk: true`, a stable idempotency key and an authorized
-   operation ID. A provider may charge both attempts, even when the new
-   attempt carries the key.
+   operation ID. If the captured request fails preflight, the Job still
+   needs recovery and the original intent can be reconciled. A provider may
+   charge both attempts, even when the new attempt carries the key.
 4. After confirming a ready record, call `Durable.wake(jobs, id)`. Use the same
    ID even when Lifeline discarded the old delivery. For pending approval
    or input, wait for the authorized decision and use the usual wake path.

@@ -4,7 +4,7 @@ defmodule ExAgent.Run.Restore do
   # rejoining, model/output preflight, writer opening and model reconciliation.
 
   alias ExAgent.{Model, ModelRequestParameters, Tool}
-  alias ExAgent.Continuation.{Frame, Writer}
+  alias ExAgent.Continuation.{Frame, RequestData, Writer}
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
   alias ExAgent.Run
@@ -53,6 +53,66 @@ defmodule ExAgent.Run.Restore do
   end
 
   defp validate_reconciled_model(_, _, _), do: {:error, :invalid_model_reconciliation}
+
+  def validate_model_retry(
+        %ExAgent{} = agent,
+        record,
+        %{model_codec: %{dump: dump, load: load}} = config,
+        run_id,
+        effect_id
+      )
+      when is_function(dump, 1) and is_function(load, 2) do
+    initial = Run.init_state(ExAgent.Run.Config.definition!(agent), nil, [])
+
+    with {:ok, state, frame, _} <- restore_retry_leaf(initial, record, config, run_id),
+         %{"plan" => %{"original_effect_id" => ^effect_id}, "data" => data} <-
+           state.continuation_retry,
+         true <- data["model_ref"] === config.model_ref,
+         {:ok, model_data} <- Frame.dump_model(state.model, config),
+         true <- model_data === frame["model_data"] do
+      validate_retry_request(%{state | continuation_frame: frame})
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :retry_model_request_changed}
+    end
+  rescue
+    _ -> {:error, :invalid_effect_retry}
+  end
+
+  def validate_model_retry(_, _, _, _, _), do: {:error, :invalid_effect_retry}
+
+  defp restore_retry_leaf(state, %{"record_version" => 2} = record, config, run_id) do
+    with {:ok, state, frame, floor} <-
+           Frame.restore_composition_node(state, record, config, run_id) do
+      version = record["execution"]["progress"]["runtime"]["frame_version"]
+      {:ok, %{state | continuation_version: version}, frame, floor}
+    end
+  end
+
+  defp restore_retry_leaf(
+         state,
+         %{"execution" => %{"run_id" => run_id}} = record,
+         config,
+         run_id
+       ),
+       do: Frame.restore(state, record, config)
+
+  defp restore_retry_leaf(state, record, config, run_id),
+    do: Frame.restore(state, Frame.child_record(record, run_id), config)
+
+  defp validate_retry_request(%{run_step: step, max_steps: max}) when step >= max,
+    do: {:error, {:max_steps_exceeded, max}}
+
+  defp validate_retry_request(state) do
+    with {:ok, state} <- continuation_request(state),
+         :ok <- Run.retention_input(state),
+         {:ok, state} <- Output.prepare_request_output(state),
+         :ok <- Loop.check_model_requirements(state) do
+      final_step = Loop.final_step?(%{state | run_step: state.run_step + 1})
+      params = %{state.params | final_step: final_step}
+      model_preflight(state.model, state.request_messages, state.settings, params)
+    end
+  end
 
   def restore_scope(%{continuation_frame: nil} = state), do: {:ok, state}
 
@@ -291,14 +351,27 @@ defmodule ExAgent.Run.Restore do
   end
 
   defp continuation_model_preflight_with_outputs(state, preflight \\ &model_preflight/4) do
-    if state.handoff_journal do
-      preflight_outputs(state, preflight)
-    else
-      with :ok <- Handoff.check_durable(state.agent), do: preflight_outputs(state, preflight)
+    with {:ok, state} <- continuation_request(state),
+         :ok <-
+           preflight.(
+             state.model,
+             state.request_messages || state.messages,
+             state.settings,
+             Output.model_params(state.params)
+           ) do
+      {:ok, state.params.output_tools}
     end
   end
 
-  defp preflight_outputs(state, preflight) do
+  defp continuation_request(state) do
+    if state.handoff_journal do
+      preflight_request(state)
+    else
+      with :ok <- Handoff.check_durable(state.agent), do: preflight_request(state)
+    end
+  end
+
+  defp preflight_request(state) do
     {mode, outputs, allow_text, object} = Output.output_config(state.agent)
 
     tools =
@@ -318,38 +391,20 @@ defmodule ExAgent.Run.Restore do
       instructions: state.agent.instructions
     }
 
-    restored =
-      if state.continuation_retry,
-        do:
-          ExAgent.Continuation.RequestData.restore(
-            %{state | params: params},
-            state.continuation_retry["data"]
-          ),
-        else: {:ok, %{state | params: params}}
-
     with :ok <- ExAgent.Continuation.Frame.validate_output(state.continuation_frame, params),
-         {:ok, state} <- restored,
-         :ok <- if(state.continuation_retry, do: Handoff.check_audio_input(state), else: :ok) do
-      params =
-        if state.continuation_retry,
-          do: %{
-            state.params
-            | idempotency_key: state.continuation_retry["plan"]["idempotency_key"]
-          },
-          else: state.params
-
-      case preflight.(
-             state.model,
-             state.request_messages || state.messages,
-             state.settings,
-             Output.model_params(params)
-           ) do
-        :ok -> {:ok, outputs}
-        {:error, _} = error -> error
-      end
-    end
+         do: restore_retry_request(%{state | params: params})
   rescue
     _ -> {:error, :invalid_continuation_configuration}
+  end
+
+  defp restore_retry_request(%{continuation_retry: nil} = state), do: {:ok, state}
+
+  defp restore_retry_request(%{continuation_retry: retry} = state) do
+    with {:ok, state} <- RequestData.restore(state, retry["data"]),
+         :ok <- Handoff.check_audio_input(state) do
+      {:ok,
+       %{state | params: %{state.params | idempotency_key: retry["plan"]["idempotency_key"]}}}
+    end
   end
 
   # The continuation preflight of a run's model, before resuming and before each

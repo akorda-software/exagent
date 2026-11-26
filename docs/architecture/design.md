@@ -1314,7 +1314,9 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   También `set_model/3`, `reset/2`, `checkpoint/2`
   (reintenta solo el guardado: `:ok | {:error, %CheckpointError{}} | {:error, :busy}`), `pending/1`,
   `decide/4`, `supply_result/4` y
-  `resume/2` (requieren `continuation:`; `:continuation_not_configured`, `{:continuation_not_ready, state}`).
+  `resume/2` con referencia v1 de la decisión. Requieren `continuation:` y pueden
+  devolver `:continuation_not_configured`, `:continuation_conflict` o
+  `{:continuation_not_ready, state}`.
   Los controles de IO aceptan solo `:timeout` (5 s; `:infinity` en `checkpoint/2`); `resume/2` nunca
   sobrescribe el `request_id` del run.
   Las lecturas de Server y Session devuelven `{:ok, valor}` y aceptan `timeout:`
@@ -1789,13 +1791,13 @@ intent capturado y las peticiones nuevas cargan el ámbito vigente.
 Si la persistencia falló, el resultado lleva además `continuation_checkpoint` (token),
 `max_checkpoint_bytes`, `continuation_retention` y `effect_attempts`, y también
 `historical_uncertainty` cuando existe. `run!/3` lanza `ExAgent.RunPaused` con el resultado.
-`Server.resume/3` exige la referencia v1 de la decisión o del resultado
-suministrado. Coteja conversación, vida del registro, run y revisión antes de
-admitir el worker. `attempt_id` es metadato opcional. El claim del agente
-reanuda bajo el CAS de esa vida y revisión y coteja su `run_id` en el Store.
-Un desacuerdo devuelve `:continuation_conflict` en admisión. El dueño que
-pierde el CAS conserva la valla `:superseded`. Los resumers directos que
-usaban los tres campos `id`, `record_id` y `revision` conservan esa forma.
+Agente, Server, Flow y Composition exigen la referencia v1. La decisión
+o el suministro sustituye la referencia de pausa. La admisión coteja ID
+lógico, vida del registro, run y revisión. `attempt_id` es metadato opcional.
+Un desacuerdo devuelve `:continuation_conflict`. Una revisión vigente en un
+estado que bloquea la reanudación devuelve `{:continuation_not_ready, state}`.
+El claim del agente comprueba vida, revisión y `run_id` bajo el CAS. El dueño
+del Server conserva la valla `:superseded`.
 
 *API administrativa (`ExAgent.Continuation`, siempre sobre un `Store.Scope`).*
 | Función | Efecto | Retorno |
@@ -1810,7 +1812,7 @@ usaban los tres campos `id`, `record_id` y `revision` conservan esa forma.
 | `recover(store, id, opts)` | Revoca un claim con el lease vencido. Exige `record_id` y `revision` de `get/2`, `operation_id` de la escritura, `actor` y `authorize`. Vencido el plazo cierra las diferidas como `expire` | intents sin resolver → `uncertain`; si no → `expired`, `pending` (diferida abierta) o `ready` |
 | `reconcile(store, id, effect_id, %{"status","data"}, opts)` | Resultado de tool confirmado por el host (`succeeded`, `tool_error`, `validation_error`, `denied`, `failed`, `not_executed`) | `admin_reply` |
 | `reconcile_model(store, id, effect_id, %{response, model_data}, opts + agent/continuation)` | Confirma la respuesta efectiva y el estado portable de la hoja en Frame3/10/11. Exige una terminal completa | ídem |
-| `retry_effect(store, id, binding, opts + accept_duplicate_risk: true, idempotency_key)` | Autoriza un intento nuevo enlazado; no ejecuta | ídem |
+| `retry_effect(store, id, binding, opts + accept_duplicate_risk: true, idempotency_key)` | Autoriza un intento nuevo enlazado. Un intento de modelo requiere `agent` y `continuation` de la hoja | ídem |
 | `acknowledge_history(store, id, opts + evidence_hash, allow_evidence_deletion: true)` | Permite borrar más tarde la incertidumbre histórica; no la resuelve | ídem |
 | `prune_page(store, before_ms, actor_id, limit:, after:)` | Borra los terminales elegibles de una página. Usa opciones keyword como `list_runs` | `{:ok, %{items: [%{id, outcome}], cursor}}` |
 
@@ -1821,6 +1823,8 @@ puede variar. El adaptador recibe la posición física en su mapa interno.
 `get/2` proyecta `:leaf` con la ruta declarada, las referencias de
 definición, política y modelo y la referencia de salida cuando existe.
 El autorizador recibe la misma proyección al decidir sobre un efecto.
+Los detalles incluyen `:lease_until` en ms UTC. El Store arbitra la
+caducidad del claim con su propio reloj.
 Los terminales de Composition y Flow ofrecen la referencia pública
 `:continuation` para leer el resultado con `resume/3`.
 
@@ -1932,10 +1936,17 @@ diferida abierta deja el run `pending` (pasada la fecha límite, `expire` la cie
 abierto y pasada la fecha límite, `expired`, como `recover`.
 
 En Flow, `retry_effect` liga la revisión, el nodo y el hash del intent al
-acuse de autorización. La nueva admisión reutiliza el request efectivo
+acuse de autorización. Para un modelo de agente, Job o Flow, tras autorizar
+se proyecta el mismo comando de CAS en memoria. Con ese plan y acuse se
+restaura la hoja con el agente y códec confiables y se valida la petición
+capturada con la clave aprobada. El rechazo deja disponible el intent para
+conciliación. La nueva admisión reutiliza el request efectivo
 guardado, con otro ID y la clave aprobada. El intento retirado conserva
 su asiento de uso desconocido. Los pasos confirmados se leen del diario.
 La poda exige reconocer la evidencia histórica del reintento.
+
+Al guardar el estado de un Fallback, cada selector debe devolver `dump/1`
+y `load/2`. El códec conserva el estado v1 en orden de hojas.
 
 *Errores frecuentes.* `:conflict` (revisión), `:operation_conflict` (mismo `operation_id`
 con otro digest), `:record_mismatch` (otro lifetime), `:not_found`, `:invalid_command`,
@@ -3032,6 +3043,30 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** La comparación parte de la etiqueta publicada y sus
   definiciones YAML. Las pruebas recorren el SDK y el transporte OTLP local.
   [Etiqueta v0.1.0](https://github.com/open-telemetry/semantic-conventions-genai/releases/tag/v0.1.0)
+
+### 2026-11-26 — Admisión de recuperación C7 (auditoría de la ola 25, puntos 1–4)
+
+- **Problema.** El retry retiraba un intent aunque el adaptador rechazara
+  la clave. El agente admitía referencias abreviadas y confundía una
+  revisión pendiente con una obsoleta. Fallback podía persistir una hoja
+  sin lector. Para consultar el lease se exponía el diario completo.
+- **Decisión.** Tras autorizar un retry de modelo, validar la petición
+  capturada y el códec de la hoja usando la proyección del comando. El Store
+  arbitra el CAS y el tiempo. Compartir la validación y el cotejo v1 con
+  Server, Flow y Composition. Proyectar el horizonte del Store en
+  `:lease_until` y comprobar ambas aridades al grabar cada hoja de Fallback.
+- **Alternativas.** Validar al reanudar deja retirado el intent ante un
+  rechazo. Deducir el run actual de una referencia abreviada pierde el
+  vínculo con la decisión original. Leer el cuerpo interno del diario acopla
+  al operador a su formato.
+- **Impacto y migración.** Resolver las referencias abreviadas contra la
+  decisión autorizada. Proporcionar la hoja confiable en los retries nuevos
+  y un lector compatible para diarios de Fallback existentes. Los planes y
+  acuses anteriores siguen siendo utilizables.
+  [Migración](../guides/migration.md#migrate-continuation-recovery-calls)
+- **Evidencia.** Regresiones de rechazo, conciliación del intent, revisión de
+  aprobación, codec anidado y horizonte desplazado en ETS y PostgreSQL 17.4
+  privado inline y segmentado. La entrega de Jobs se prueba con Oban.
 
 ### 2026-11-26 — Referencia de decisión para reanudaciones del Server (ola 24, punto 1)
 

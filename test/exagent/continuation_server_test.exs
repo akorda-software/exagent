@@ -1638,12 +1638,21 @@ defmodule ExAgent.ContinuationServerTest do
       ]
 
       server = start_supervised!({Server, opts})
+      scope = Store.scoped(opts[:store], namespace)
+
+      direct_options = [
+        continuation: Map.merge(opts[:continuation], %{store: scope, id: "reviews"})
+      ]
 
       approve = fn prompt ->
         assert {:ok, %{status: :paused, run_id: run, continuation: paused}} =
                  Server.chat(server, prompt, permissions: Permissions.new!(default: :ask))
 
         assert {:error, {:continuation_not_ready, :pending}} = Server.resume(server, paused)
+
+        assert {:error, %{reason: {:continuation_not_ready, :pending}}} =
+                 ExAgent.resume(agent, paused, direct_options)
+
         assert_receive {:model, 0}
         assert {:ok, [request]} = Server.pending(server)
 
@@ -1653,11 +1662,19 @@ defmodule ExAgent.ContinuationServerTest do
                    authorize: fn :host, :approve, _ -> {:ok, "human"} end
                  )
 
+        assert {:error, :continuation_conflict} = Server.resume(server, paused)
+
+        assert {:error, %{reason: :continuation_conflict}} =
+                 ExAgent.resume(agent, paused, direct_options)
+
         reference
       end
 
       a = approve.("review A")
-      assert {:ok, %{run_id: run, output: "done"}} = Server.resume(server, a)
+
+      assert {:ok, %{run_id: run, output: "done"}} =
+               Server.resume(server, Map.delete(a, :attempt_id))
+
       assert run == a.run_id
       assert_received :effect
       assert_received {:model, 1}
@@ -1677,10 +1694,20 @@ defmodule ExAgent.ContinuationServerTest do
             %{b | record_id: "different-lifetime"},
             %{b | id: "different-conversation"},
             %{b | version: 2},
-            Map.delete(b, :run_id)
+            Map.delete(b, :run_id),
+            Map.take(b, [:id, :record_id, :revision]),
+            Map.put(b, :extra, true)
           ] do
         assert {:error, :continuation_conflict} = Server.resume(server, stale)
+
+        assert {:error, %{reason: :continuation_conflict}} =
+                 ExAgent.resume(agent, stale, direct_options)
       end
+
+      assert [error: %{reason: :continuation_conflict}] =
+               agent
+               |> ExAgent.resume_stream(Map.take(b, [:id, :record_id, :revision]), direct_options)
+               |> Enum.to_list()
 
       assert {:ok, ^current} = Server.continuation(server)
       assert {:ok, ^events} = Server.events_since(server, nil)
@@ -1724,6 +1751,59 @@ defmodule ExAgent.ContinuationServerTest do
       assert {:ok, %{run_id: ^run_b, output: "done"}} = Task.await(caller)
       assert_received :effect
       assert_received {:model, 1}
+      refute_received :effect
+    end
+
+    if backend != :ets, do: @tag(:postgres)
+    @backend backend
+    test "Fallback rejects an incomplete nested leaf codec before the first write (#{backend})",
+         ctx do
+      namespace = Run.new_id("fallback-leaf-codec")
+      {store, durability} = abort_store(@backend, namespace, ctx.store)
+      store = Store.scoped(store, namespace)
+      cfg = Map.merge(config(), %{store: store, id: "fallback", durability: durability})
+      agent = agent(self())
+      leaf = %ExAgent.Models.Test{label: "secondary"}
+      fallback = ExAgent.Models.Fallback.new(models: [leaf])
+      group = ExAgent.Models.Fallback.new(models: [agent.model, fallback])
+      agent = %{agent | model: group}
+      codec = cfg.model_codec
+      options = [permissions: Permissions.new!(default: :ask)]
+
+      for invalid <- [Map.delete(codec, :load), %{codec | load: fn _ -> :error end}] do
+        bad_codec =
+          ExAgent.Models.Fallback.codec(fn
+            %{label: "secondary"} -> invalid
+            _ -> codec
+          end)
+
+        assert {:error, %{reason: {:model_state_not_persistable, ExAgent.Models.Test}}} =
+                 ExAgent.run(
+                   agent,
+                   "review",
+                   [continuation: %{cfg | model_codec: bad_codec}] ++ options
+                 )
+
+        assert {:error, :not_found} = Continuation.get(store, cfg.id)
+        refute_received {:model, _}
+        refute_received :effect
+      end
+
+      cfg = %{cfg | model_codec: ExAgent.Models.Fallback.codec(codec)}
+
+      assert {:ok, %{status: :paused}} =
+               ExAgent.run(agent, "review", [continuation: cfg] ++ options)
+
+      assert {:ok, [pending]} = Continuation.pending(store, cfg.id)
+
+      assert {:ok, %{continuation: ref}} =
+               Continuation.decide(store, pending, :approve,
+                 actor: :host,
+                 authorize: fn _, _, _ -> {:ok, "human"} end
+               )
+
+      assert {:ok, %{output: "done"}} = ExAgent.resume(agent, ref, continuation: cfg)
+      assert_received :effect
       refute_received :effect
     end
 
@@ -3553,9 +3633,9 @@ defmodule ExAgent.ContinuationServerTest do
     }
 
     assert {:error, :invalid_transition} = Store.transition(scoped, :agent, id, 1, claim)
-    ref = %{id: id, record_id: base["record_id"], revision: 1}
+    ref = Record.runtime_reference(base, id)
 
-    assert {:error, %ExAgent.RunError{}} =
+    assert {:error, %ExAgent.RunError{reason: {:continuation_not_ready, :cancelled}}} =
              ExAgent.resume(agent(self()), ref,
                continuation: Map.merge(cfg, %{store: scoped, id: id})
              )

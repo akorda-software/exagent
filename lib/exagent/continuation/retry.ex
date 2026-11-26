@@ -1,6 +1,6 @@
 defmodule ExAgent.Continuation.Retry do
   @moduledoc false
-  alias ExAgent.Continuation.{Frame, Record}
+  alias ExAgent.Continuation.{Frame, Record, Transition}
 
   @fields ~w(retry_version original_effect_id new_effect_id node_id kind request_id new_request_id idempotency_key intent_hash actor_id at operation_id authorized_revision)
   @binding ~w(version record_id revision run_id node_id effect_id intent_hash)
@@ -133,6 +133,40 @@ defmodule ExAgent.Continuation.Retry do
        }}
     else
       {:error, :unsupported_operation} = error -> error
+      _ -> {:error, :invalid_effect_retry}
+    end
+  end
+
+  def preflight(record, command, opts, store, id) do
+    binding = command["payload"]["binding"]
+
+    case record["execution"]["effects"][binding["effect_id"]] do
+      %{"intent" => %{"kind" => "model"}} ->
+        preflight_model(record, command, binding, opts, store, id)
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp preflight_model(record, command, binding, opts, store, id) do
+    key = {store.namespace, :agent, id}
+
+    # Restore the exact projected retry, including its plan and receipt. Use
+    # the last confirmed Store time here; the CAS supplies the live time.
+    with {:ok, %{record: candidate, replayed: false}} <-
+           Transition.apply(record, key, binding["revision"], command, record["updated_at"]),
+         %{} = config <- opts[:continuation] do
+      ExAgent.Run.Restore.validate_model_retry(
+        opts[:agent],
+        candidate,
+        Map.merge(config, %{store: store, id: id}),
+        binding["node_id"],
+        binding["effect_id"]
+      )
+    else
+      {:ok, %{replayed: true}} -> :ok
+      {:error, _} = error -> error
       _ -> {:error, :invalid_effect_retry}
     end
   end

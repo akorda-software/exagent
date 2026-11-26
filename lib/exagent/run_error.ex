@@ -28,9 +28,14 @@ defmodule ExAgent.RunError do
 
   `:continuation_lease_expired` means the execution lost its claim. A failed
   acknowledgement of a renewal returns `:continuation_lease_unconfirmed`.
-  Both give `hint: :recover_continuation_lease`. Read the current continuation
-  and recover after its stored lease elapses. Resolve any unconfirmed effects
-  before resuming.
+  Both give `hint: :recover_continuation_lease`. Read `:lease_until` with
+  `ExAgent.Continuation.get/2` and recover after the Store's clock reaches
+  that UTC timestamp in milliseconds. Resolve any unconfirmed effects before
+  resuming.
+
+  Resume admission reports `:continuation_conflict` for a stale or invalid
+  v1 reference. A matching revision whose stored state cannot resume gives
+  `{:continuation_not_ready, status}`.
 
   A guardrail decision has the reason `{:guardrail_tripped, name, stage, info}`.
   `name` identifies the policy and `info` is its optional bounded code.

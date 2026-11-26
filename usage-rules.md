@@ -15,8 +15,14 @@ that match the installed version.
   `Server.ack_events/4`. Follow the notice and cursor contract in
   `deps/exagent/docs/guides/runtime-and-events.md`. Pass `stream_text: true`
   to receive provisional text. Keep the admission receipt before following its
-  run. Pass the exact `:continuation` from the approval or result to
-  `Server.resume/3`. Keep it with any queued delivery.
+  run.
+- Use the exact v1 `:continuation` from the decision or supplied result to
+  resume an agent, Server, Flow or Composition. The decision replaces the
+  pause reference. Keep the new reference with any queued delivery. To migrate
+  a reference that contains only `:id`, `:record_id` and `:revision`, recover
+  the full reference for that authorized revision. Verify the original
+  decision before resuming a queued delivery.
+  See `deps/exagent/docs/guides/migration.md#migrate-continuation-recovery-calls`.
 - Give each scope its own Jobs process. Bind `Jobs.tools/2` to it and send
   notices to the active `Conversations.via/2` address. The model uses the
   notice's job ID with `job_status` to fetch the result.

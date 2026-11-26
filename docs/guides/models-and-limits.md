@@ -940,6 +940,9 @@ Retry policies apply to eligible provider errors.
 For C7 with ReqLLM candidates, pass
 `model_codec: ExAgent.Models.Fallback.codec(ExAgent.Models.ReqLLM.codec())`.
 For a mixed tree, pass a function that selects the codec for each leaf.
+Every selected codec needs `dump/1` and `load/2`, including an unused backup.
+An incomplete codec fails before persisting with
+`{:model_state_not_persistable, leaf_module}`.
 Stateful leaves must store their state, such as a TestModel script index.
 Keep the same versioned definition and ordered tree on restore.
 

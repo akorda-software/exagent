@@ -403,10 +403,14 @@ defmodule ExAgent do
   Set usage limits on the supplied agent. `:continuation` is required. Invalid
   options raise `ArgumentError` before accessing the record, as in `run/3`,
   including at stream construction for `resume_stream/3`.
-  With valid configuration, a reference missing `:id`, `:record_id` or `:revision`
-  returns a run error with reason `:continuation_conflict`. A supplied version
-  and run ID must match the current reference.
+
+  Pass the full v1 `:continuation` from the decision or authorized recovery
+  for the run. An invalid or stale reference returns a run error with reason
+  `:continuation_conflict`. A matching record that cannot resume gives
+  `{:continuation_not_ready, status}` as the reason.
   """
+  @spec resume(t(), ExAgent.Continuation.continuation_reference(), keyword()) ::
+          {:ok, result()} | {:error, ExAgent.RunError.t()}
   def resume(agent, reference, opts \\ []) do
     opts = Config.run_options!(opts, "run", [:continuation])
     Lifecycle.resume(Config.definition!(agent), reference, opts)
@@ -592,6 +596,8 @@ defmodule ExAgent do
   @doc """
   Open a new lazy stream for a persisted continuation. The earlier paused
   stream stays terminal. Options are checked at construction as in `run_stream/3`.
+  Use the same v1 reference as `resume/3`. Reference and readiness failures
+  are emitted as `{:error, %ExAgent.RunError{}}`.
   """
   def resume_stream(agent, reference, opts \\ []) do
     opts = Config.run_options!(opts, "run", [:continuation])

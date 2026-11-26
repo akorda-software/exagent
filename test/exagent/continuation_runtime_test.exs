@@ -5,6 +5,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
 
   @invalid_deadline "invalid run option :deadline: expected absolute monotonic milliseconds"
   alias ExAgent.{Continuation, Jobs, Permissions, Store, Tool}
+  alias ExAgent.Continuation.Record
   alias ExAgent.Coordination.Composition
   alias ExAgent.Message.{Part, Response}
 
@@ -898,7 +899,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     :ok = stop_supervised(name)
     start_supervised!({ExAgent.RateLimiter, name: name, limits: %{"test" => [tpm: 100_000]}})
 
-    assert {:error, %{reason: :continuation_conflict}} =
+    assert {:error, %{reason: {:continuation_not_ready, :claimed}}} =
              ExAgent.resume(agent, partial.continuation, opts)
 
     refute_received :request_hook
@@ -1439,7 +1440,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
                administrative(uncertain, "reconcile")
              )
 
-    ref = %{id: "conversation", record_id: ready["record_id"], revision: ready["revision"]}
+    ref = Record.runtime_reference(ready, "conversation")
     assert {:ok, %{status: :succeeded}} = ExAgent.resume(original, ref, opts)
     assert Agent.get(journal, & &1) == 1
     Agent.stop(journal)
@@ -2155,7 +2156,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
       Continuation.recover(store, "conversation", administrative(r, "recover"))
 
     assert ready["execution"]["state"] == "ready"
-    ref = %{id: "conversation", record_id: ready["record_id"], revision: ready["revision"]}
+    ref = Record.runtime_reference(ready, "conversation")
 
     assert {:error, %{reason: {:continuation_checkpoint_failed, :active_budget_exhausted}}} =
              ExAgent.resume(agent(owner), ref, continuation: cfg)
@@ -3069,11 +3070,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     {:ok, %{record: recovered}} =
       Continuation.recover(store, "conversation", administrative(raw, "recover-raw"))
 
-    reference = %{
-      id: "conversation",
-      record_id: recovered["record_id"],
-      revision: recovered["revision"]
-    }
+    reference = Record.runtime_reference(recovered, "conversation")
 
     assert {:ok, %{status: :succeeded, tool_calls: 1, request_count: 2}} =
              ExAgent.resume(a, reference, continuation: cfg)
@@ -3101,11 +3098,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     {:ok, %{record: recovered}} =
       Continuation.recover(store, "conversation", administrative(committed, "recover-final"))
 
-    reference = %{
-      id: "conversation",
-      record_id: recovered["record_id"],
-      revision: recovered["revision"]
-    }
+    reference = Record.runtime_reference(recovered, "conversation")
 
     assert {:ok, result} = ExAgent.resume(a, reference, continuation: cfg)
 
