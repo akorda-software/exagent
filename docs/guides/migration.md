@@ -103,6 +103,19 @@ Re-record cassettes that lack finish evidence. A replay supplies a new reply.
 Old snapshots and confirmed C7 history still load with `nil` finishes.
 [Model terminal contract](models-and-limits.md#model-terminals)
 
+### Replay exact stream sequences
+
+Existing v1 cassettes remain readable and synthesize deltas from the terminal.
+To test exact chunks or argument previews, use `:record` with a streamed
+target and `stream_events: :verbatim` or a unary event redactor. Use an event
+redactor when the recording also uses `:redact_response`. Eval accepts the
+same option under `:fixtures`. Upgrade readers to 3.0 before sharing v2 files.
+
+`:record_missing` retains existing hits in their original form. Use
+`:record` to capture those streams or apply a new redaction policy to all
+the entries. C7 continues to confirm the validated terminal through the
+existing Store format. [Testing guide](testing.md#record-and-replay-a-stream)
+
 ### Correlate tool invocations
 
 Use the full opaque `call_ref` to correlate tool events, reviews, deferrals,

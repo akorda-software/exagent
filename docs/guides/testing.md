@@ -201,6 +201,68 @@ changed inventory fails the binding check on resume. Version the host policy
 when callback behavior changes. Supply the original test policy each time.
 The persisted policy ID `exagent.strict_tools` belongs to the framework.
 
+## Record and replay a stream
+
+Set `stream_events: :verbatim` when recording to save the exact sequence of
+normalized model events in a v2 cassette. Use a path in the test's temporary
+directory. This example checks that replay delivers the same split inside
+the word `alpha`.
+
+```elixir
+alias ExAgent.{Fixture, Message, Models.Test}
+alias ExAgent.Message.Part
+
+terminal = Message.new_response([%Part.Text{content: "alpha beta"}], finish_reason: :stop)
+chunks = [text_delta: "alp", text_delta: "ha beta"]
+model = %Test{script: [Test.stream(chunks, {:finish, terminal})]}
+
+for {mode, model} <- [{:record, model}, {:replay, %Test{script: [:invalid]}}] do
+  agent = ExAgent.new(model: model)
+  {:ok, fixture} = Fixture.open(path, mode: mode, stream_events: :verbatim, tool_stubs: %{})
+  try do
+    events = Enum.to_list(ExAgent.run_stream(agent, "Continue", fixture: fixture))
+    ["alp", "ha beta"] = for {:text_delta, %{text: text}} <- events, do: text
+    {:result, %{output: "alpha beta"}} = List.last(events)
+  after
+    {:ok, _} = Fixture.close(fixture)
+  end
+end
+```
+
+The sequence contains text, thinking, tool argument fragments and cumulative
+usage snapshots. Use the same preview options in both runs. Request raw tool
+fragments with `tool_call_deltas: true`. The structured output preview can
+request its own fragments and still validates complete fields locally on
+replay. The validated terminal supplies the tool calls and final output.
+C7 confirms effects through its usual journal and approval checks.
+
+Choose the capture policy for the content in the file. `:verbatim` retains
+thinking, provisional text, tool argument fragments and portable usage
+details. A unary `:stream_events` callback receives each normalized event.
+Return a replacement of the same type or `:drop`. The recording run and
+the file both receive the replacement. For example, drop thinking and
+tool argument previews if those can contain private context or temporary
+result references. A secret can span several fragments, so drop all
+affected fragments. Keep usage snapshots when asserting on usage or budgets.
+
+When you use `:redact_response`, provide a separate event callback as the
+stream policy. Inspect both the provisional content and the terminal before
+sharing the file. In `:record_missing`, the redactors apply to new
+recordings. Use `:record` to replace previously saved sensitive content.
+
+Each captured request can receive 4,096 provisional events before redaction
+and retain 1 MiB of event JSON, including escaping. Limits fail the request
+with `{:fixture_limit, :stream_events}` or `{:fixture_limit, :stream_bytes}`.
+The file limit is 32 MiB and each attempt can contain 1,024 requests.
+A failed, interrupted or incomplete recording keeps the previous file.
+Replay preserves the stored order and boundaries. Use
+`Models.Test.stream/2` for barriers, failures and cancellation timing.
+
+Replay detects v1 and v2 automatically. V1 and buffered-only entries
+synthesize deltas from the terminal. An empty v2 capture delivers the
+terminal immediately. Existing `:record_missing` hits retain their recorded
+form. Re-record the streamed cases that need exact chunks.
+
 ## Test the external boundary separately
 
 | Your application uses | Verify |
@@ -296,7 +358,9 @@ citations in the redacted response. Re-record any existing cassettes that
 could contain inherited private excerpts.
 
 `ExAgent.Fixture` covers programmatic suites, function and workflow targets,
-and the runs that inherit the fixture.
+and the runs that inherit the fixture. Put `:stream_events` in the suite's
+`:fixtures` options and use a streamed target to
+[capture the sequence](#record-and-replay-a-stream).
 
 `--save` and `--format json` omit output previews and set evaluator reasons
 to JSON `null`. The default text report omits reasons and shows portable

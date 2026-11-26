@@ -2038,6 +2038,15 @@ Una nueva oferta conserva esa reserva y evita repetir el envío.
 - En workflows, `judge` y `tool_called` exigen `:step`. Su ausencia falla la calificación antes de invocar al revisor.
 - La fixture cubre el árbol del run: `run_child`, los pasos de un workflow con `root_options: [fixture: f]` y las runs que `:approve` o el `summarize` de Compaction arrancan con `ExAgent.run/3` (fixture ambiente del proceso, `fixture: nil` la desactiva). Un miss o un `:live_model_denied` en una revisión falla cerrado: el approver no escala y `output_validator` no acepta. El primer miss de un intento es su error aunque un tool lo absorba. Motivo: replay no puede aprobar ni pasar nada que no se grabó.
 - La huella v1 incluye `Model.continuation_binding/1` (estático, sin secretos) y excluye `timeout`. Un fallo determinista con todos los requests correctos se graba y lo decide el gate; no se escribe un request fallido, un intento abortado ni un run con más requests admitidos que los que pasaron por la fixture (`:fixture_bypassed`).
+- `:stream_events` habilita el formato de cassette v2. Una lista opcional
+  conserva texto, razonamiento, argumentos y uso normalizados antes del
+  terminal. El lector valida la lista y exige un terminal completo con
+  IDs de tool válidos. La lista vacía conserva la ausencia de deltas.
+  Las entradas v1 y las grabadas en buffered sintetizan desde el terminal.
+  El opt-in elige `:verbatim` o un redactor previo a entregar y guardar.
+  Con `:redact_response` se exige el redactor de eventos. Cada captura
+  admite 4.096 eventos de entrada y 1 MiB de JSON de eventos retenido.
+  C7 solo confirma mediante el terminal y los controles del diario.
 - `Fixture.open/2` con `:tool_stubs` vincula callbacks por nombre al árbol de ejecución. Se eligen tras validar argumentos y permisos, antes del intent. Una delegación durable exige `:delegate` y ejecuta el hijo del binding de prueba. La política raíz C7 incluye la huella del inventario y de la referencia de política del host. En la reanudación se vuelve a suministrar la fixture.
 - `mix exagent.eval` sale con 2 ante opciones inválidas, errores de replay o
   grabación y un baseline sin pares comprobados. Sale con 1 por un gate
@@ -2457,6 +2466,25 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** `rate_limiter_shared_test.exs` comprueba dos pools y dos
   limitadores Registry en PostgreSQL 17.4 privado, C7 con ETS y PostgreSQL,
   expiración, ACK y liquidación. Fallback usa un permiso por intento en ambos modos.
+
+### 2026-11-26 — Cassettes v2 para reproducir streams en CI
+
+- **Problema.** La grabación entregó `"alp"` y `"ha beta"`. El replay v1
+  entregó `"alpha "` y `"beta"` y perdió los eventos intercalados.
+- **Decisión.** Grabar de forma optativa los eventos normalizados en orden.
+  Acotar eventos y bytes, exigir una política para su contenido y conservar
+  un único terminal completo y validado por petición. La captura falla
+  cerrada ante un evento inválido. C7 confirma el terminal con su CAS habitual.
+- **Alternativas.** Los chunks por palabras pierden los límites y los
+  argumentos. Guardar el transporte ampliaría el formato y la superficie
+  de contenido fuera del contrato Model.
+- **Impacto y migración.** Mantener el lector v1 y el modo de grabación
+  predeterminado. Regrabar de forma explícita los casos de stream exacto y
+  elegir su redacción. Los registros del Store conservan su formato.
+  [Migración](../guides/migration.md#replay-exact-stream-sequences)
+- **Evidencia.** Las pruebas verifican secuencia, previews en modo estricto,
+  redacción, versiones, límites y autoridad del terminal en ETS y PostgreSQL.
+  El arnés Phoenix comprueba el borrador y la restauración del chat generado.
 
 ### 2026-11-26 — Correcciones de QA de la ola 18
 

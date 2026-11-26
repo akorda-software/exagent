@@ -183,7 +183,8 @@ defmodule ExAgent.Eval do
     * `:repeat` — runs per case (default `1`).
     * `:fixtures` — per-case cassette options including required `:dir`, optional
       `:mode` (defaults to `:replay`), `:tool_stubs` for strict tool dispatch,
-      and redaction callbacks for `ExAgent.Fixture.open/2`.
+      `:stream_events` for exact sequence capture and redaction callbacks for
+      `ExAgent.Fixture.open/2`.
     * `:run_opts` — options for every run, merged under each case's own.
 
   Unknown or duplicate suite options raise `ArgumentError` before any target

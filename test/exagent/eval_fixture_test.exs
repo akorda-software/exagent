@@ -594,7 +594,7 @@ defmodule ExAgent.EvalFixtureTest do
 
       # record_missing cannot read a cassette: a fixture error, not a gate failure.
       [path | _] = Path.wildcard("evals/fixtures/*.json")
-      File.write!(path, Jason.encode!(%{Jason.decode!(File.read!(path)) | "version" => 2}))
+      File.write!(path, Jason.encode!(%{Jason.decode!(File.read!(path)) | "version" => 3}))
 
       assert mix_eval(
                ~w(--record-missing --allow-ci-record --min-pass-rate 0.0 --save r.json),

@@ -2,7 +2,7 @@ defmodule ExAgent.Fixture.Dispatch do
   @moduledoc false
   alias ExAgent.{Fixture, Message, Model, RequestError, Tool}
   alias ExAgent.Continuation.Record
-  alias ExAgent.Fixture.ResultReferences
+  alias ExAgent.Fixture.{ResultReferences, StreamEvents}
   alias ExAgent.Message.{Part, Response}
   alias ExAgent.Models.Fallback
   require Model
@@ -60,31 +60,39 @@ defmodule ExAgent.Fixture.Dispatch do
     end
 
     if ExAgent.Retention.executable?(messages) do
-      case params.fixture do
-        %Fixture{} = f ->
-          apply_plan(prepare(f, model, messages, settings, params), kind, model, dispatch)
+      plan =
+        case params.fixture do
+          %Fixture{} = f -> prepare(f, model, messages, settings, params)
+          plan -> plan
+        end
 
-        plan ->
-          apply_plan(plan, kind, model, dispatch)
-      end
+      apply_plan(plan, kind, model, dispatch, params.tool_call_deltas)
     else
       failure(kind, :omitted_payload_history, nil)
     end
   end
 
-  defp apply_plan(nil, kind, model, live), do: guarded(kind, model, live)
-  defp apply_plan({:invalid_request, error}, :sync, _, _), do: {:error, error}
-  defp apply_plan({:invalid_request, error}, :stream, _, _), do: [{:error, error}]
-  defp apply_plan({:miss, reason}, kind, _, _), do: failure(kind, reason, :fixture)
+  defp apply_plan(nil, kind, model, live, _), do: guarded(kind, model, live)
+  defp apply_plan({:invalid_request, error}, :sync, _, _, _), do: {:error, error}
+  defp apply_plan({:invalid_request, error}, :stream, _, _, _), do: [{:error, error}]
+  defp apply_plan({:miss, reason}, kind, _, _, _), do: failure(kind, reason, :fixture)
 
-  defp apply_plan({:replay, entry}, kind, model, _) do
+  defp apply_plan({:replay, entry}, kind, model, _, tool_deltas?) do
     {:ok, [response]} = Message.from_json(Jason.encode!([entry["response"]]))
     response = %{response | finish_reason: Model.normalize_finish(response.finish_reason)}
-    deliver(kind, response, model)
+
+    case {kind, entry} do
+      {:stream, %{"events" => rows}} ->
+        events = rows |> StreamEvents.replay() |> select_tool_deltas(tool_deltas?)
+        Stream.concat(events, [{:response, response, model}])
+
+      _ ->
+        deliver(kind, response, model)
+    end
   end
 
-  defp apply_plan({:record, f, req, fp}, kind, model, live) do
-    record(kind, f, req, fp, guarded(kind, model, live))
+  defp apply_plan({:record, f, req, fp}, kind, model, live, tool_deltas?) do
+    record(kind, f, req, fp, guarded(kind, model, live), tool_deltas?)
   rescue
     error ->
       Fixture.abort(f)
@@ -140,10 +148,38 @@ defmodule ExAgent.Fixture.Dispatch do
     |> Jason.decode!()
   end
 
-  defp record(:stream, f, req, fp, stream) do
+  defp record(:stream, %Fixture{stream_events: policy} = f, req, fp, stream, tool_deltas?)
+       when not is_nil(policy) do
+    Stream.transform(stream, StreamEvents.new(), fn
+      {:response, %Response{} = r, %_{} = m}, captured ->
+        case record_response(f, req, fp, r, m, StreamEvents.finish(captured)) do
+          {:ok, r, m} -> {[{:response, r, m}], captured}
+          error -> {[error], captured}
+        end
+
+      {:error, _} = error, captured ->
+        Fixture.abort(f)
+        {[error], captured}
+
+      event, captured ->
+        event_policy =
+          if not tool_deltas? and match?({:tool_call_delta, _}, event), do: :drop, else: policy
+
+        case StreamEvents.capture(captured, event, event_policy) do
+          {:ok, events, captured} ->
+            {events, captured}
+
+          {:error, reason} ->
+            Fixture.abort(f)
+            {failure(:stream, reason, :fixture), captured}
+        end
+    end)
+  end
+
+  defp record(:stream, f, req, fp, stream, _) do
     Stream.flat_map(stream, fn
       {:response, r, m} ->
-        case record(:sync, f, req, fp, {:ok, r, m}) do
+        case record_response(f, req, fp, r, m, nil) do
           {:ok, r, m} when is_function(f.redact_response) -> deliver(:stream, r, m)
           {:ok, r, m} -> [{:response, r, m}]
           error -> [error]
@@ -161,7 +197,15 @@ defmodule ExAgent.Fixture.Dispatch do
     end)
   end
 
-  defp record(:sync, f, _, _, {:ok, %Response{finish_reason: finish} = response, model})
+  defp record(:sync, f, req, fp, {:ok, r, m}, _),
+    do: record_response(f, req, fp, r, m, nil)
+
+  defp record(:sync, f, _, _, error, _) do
+    Fixture.abort(f)
+    error
+  end
+
+  defp record_response(f, _, _, %Response{finish_reason: finish} = response, model, _)
        when not Model.complete_finish?(finish) do
     Fixture.abort(f)
 
@@ -174,7 +218,7 @@ defmodule ExAgent.Fixture.Dispatch do
      }}
   end
 
-  defp record(:sync, f, {req, refs}, fp, {:ok, r, m}) do
+  defp record_response(f, {req, refs}, fp, r, m, rows) do
     r = redact_response(r, f.redact_response)
 
     parts =
@@ -193,12 +237,14 @@ defmodule ExAgent.Fixture.Dispatch do
 
     with {:ok, json} <- Message.checkpoint_response_json(%{r | parts: parts}),
          {:ok, [normalized]} <- Message.from_json(json),
-         e = %{
+         :ok <- validate_stream_terminal(rows, normalized),
+         entry = %{
            "fingerprint" => fp,
            "response" => ResultReferences.record(hd(Jason.decode!(json)), refs)
          },
-         :ok <-
-           Fixture.save_entry(f, if(f.store_requests, do: Map.put(e, "request", req), else: e)) do
+         entry = if(rows, do: Map.put(entry, "events", rows), else: entry),
+         entry = if(f.store_requests, do: Map.put(entry, "request", req), else: entry),
+         :ok <- Fixture.save_entry(f, entry) do
       {:ok, normalized, m}
     else
       {:error, reason} ->
@@ -207,12 +253,13 @@ defmodule ExAgent.Fixture.Dispatch do
     end
   end
 
-  defp record(:sync, f, _, _, error),
-    do:
-      (
-        Fixture.abort(f)
-        error
-      )
+  defp validate_stream_terminal(nil, _), do: :ok
+  defp validate_stream_terminal(_rows, response), do: StreamEvents.validate_terminal(response)
+
+  defp select_tool_deltas(stream, true), do: stream
+
+  defp select_tool_deltas(stream, false),
+    do: Stream.reject(stream, &match?({:tool_call_delta, _}, &1))
 
   defp redact_response(response, nil), do: response
 

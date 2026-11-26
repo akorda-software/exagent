@@ -15,8 +15,9 @@ defmodule ExAgent.Fixture do
   ReqLLM: endpoint, profile, reasoning mode and effort, routing), the messages
   without timestamps, identifiers of the run or usage, the instructions, tool
   definitions, output configuration and every model setting except `:timeout`.
-  Stream and buffered requests share recordings. Equal fingerprints are
-  consumed in recorded order; different ones in any order.
+  Stream and buffered requests share recordings. Enable `:stream_events`
+  when recording to replay the captured sequence as well as the terminal.
+  Equal fingerprints are consumed in recorded order; different ones in any order.
 
   `:replay` never calls a model. An unrecorded request fails with
   `%ExAgent.RequestError{provider: :fixture, reason: {:fixture_miss, %{fingerprint: fp, nearest: pointer}}}`.
@@ -29,7 +30,9 @@ defmodule ExAgent.Fixture do
   """
   alias ExAgent.{Message, Options}
   alias ExAgent.Continuation.Record
+  alias ExAgent.Fixture.StreamEvents
   alias ExAgent.Message.Response
+  alias ExAgent.Tool.JSON
   @limit 32 * 1024 * 1024
   @max_entries 1024
   @guard {__MODULE__, :allowed}
@@ -40,6 +43,7 @@ defmodule ExAgent.Fixture do
     :redact_request,
     :redact_response,
     :store_requests,
+    :stream_events,
     :tool_stubs,
     attempt: 1,
     section: "interactions"
@@ -175,9 +179,23 @@ defmodule ExAgent.Fixture do
       response keeps the model's finish reason. Inherited
       citation excerpts and ranges are cleared before the callback. It may
       return citations with redacted excerpts and ranges for the replacement.
+    * `:stream_events` — opt in to format v2 when recording. Use `:verbatim`
+      to keep normalized model events as delivered, or a unary callback
+      that returns a replacement of the same event type or `:drop`.
+      This includes text, thinking, tool argument fragments and usage
+      snapshots. Tool fragments require the usual preview opt-in. The
+      callback runs before the recording run receives the event. If you
+      also set `:redact_response`, supply a callback for `:stream_events`.
+      By default, recordings contain only terminals (v1). Replay reads
+      either version and uses the stored events when present.
 
   Other errors: `{:unsupported_fixture_version, v}`, `{:fixture_limit, :bytes}`
   above 32 MiB, `{:fixture_limit, :interactions}` above 1,024 entries per attempt.
+  Each captured stream accepts up to 4,096 provisional events before redaction
+  and up to 1 MiB of retained event JSON. Exceeding these bounds returns
+  `{:fixture_limit, :stream_events}` or `{:fixture_limit, :stream_bytes}`.
+  Malformed events and invalid event redactor returns fail the request with
+  `:invalid_fixture_stream_event`. An aborted recording keeps the previous file.
   Unknown options or invalid values raise `ArgumentError`.
   """
   @spec open(Path.t(), keyword()) :: {:ok, t()} | {:error, term()}
@@ -187,6 +205,7 @@ defmodule ExAgent.Fixture do
       :redact_request,
       :redact_response,
       :store_requests,
+      :stream_events,
       :tool_stubs,
       :case
     ])
@@ -209,14 +228,27 @@ defmodule ExAgent.Fixture do
 
     store = Keyword.get(opts, :store_requests, false)
     Options.check!(is_boolean(store), "Fixture.open", :store_requests, "a boolean")
+    stream_events = opts[:stream_events]
+
+    if Keyword.has_key?(opts, :stream_events) do
+      Options.check!(
+        is_function(stream_events, 1) or
+          (stream_events == :verbatim and not Keyword.has_key?(opts, :redact_response)),
+        "Fixture.open",
+        :stream_events,
+        "a unary redactor, or :verbatim without :redact_response"
+      )
+    end
+
     name = Keyword.get(opts, :case, Path.basename(path))
 
-    with {:ok, attempts} <- load_file(path, mode, name),
+    with {:ok, version, attempts} <- load_file(path, mode, name),
          {:ok, pid} <-
            Agent.start_link(fn ->
              %{
                path: path,
                name: name,
+               version: if(stream_events, do: 2, else: version),
                original: attempts,
                remaining: attempts,
                used: %{},
@@ -233,6 +265,7 @@ defmodule ExAgent.Fixture do
          pid: pid,
          mode: mode,
          store_requests: store,
+         stream_events: stream_events,
          tool_stubs: opts[:tool_stubs],
          redact_request: opts[:redact_request],
          redact_response: opts[:redact_response]
@@ -240,7 +273,7 @@ defmodule ExAgent.Fixture do
     end
   end
 
-  defp load_file(_, :record, _), do: {:ok, %{}}
+  defp load_file(_, :record, _), do: {:ok, 1, %{}}
 
   defp load_file(path, mode, name) do
     with {:ok, io} <- File.open(path, [:read, :binary]) do
@@ -259,16 +292,18 @@ defmodule ExAgent.Fixture do
         File.close(io)
       end
     else
-      {:error, :enoent} when mode == :record_missing -> {:ok, %{}}
+      {:error, :enoent} when mode == :record_missing -> {:ok, 1, %{}}
       {:error, :enoent} -> {:error, :fixture_missing}
       error -> error
     end
   end
 
   defp decode(data, name) do
-    with {:ok, %{"format" => "exagent.fixture", "version" => v} = doc} <- Jason.decode(data) do
+    with {:ok, objects} <- Jason.decode(data, objects: :ordered_objects, strings: :copy),
+         {:ok, %{"format" => "exagent.fixture", "version" => v} = doc} <-
+           JSON.unique_value(objects) do
       cond do
-        v !== 1 ->
+        v !== 1 and v !== 2 ->
           {:error, {:unsupported_fixture_version, v}}
 
         not Record.exact?(doc, ~w(format version exagent recorded_at case attempts)) or
@@ -277,34 +312,60 @@ defmodule ExAgent.Fixture do
           {:error, :invalid_fixture}
 
         true ->
-          decode_attempts(doc["attempts"])
+          with {:ok, attempts} <- decode_attempts(doc["attempts"], v),
+               do: {:ok, v, attempts}
       end
     else
       _ -> {:error, :invalid_fixture}
     end
   end
 
-  defp decode_attempts(rows) do
+  defp decode_attempts(rows, version) do
     Enum.reduce_while(Enum.with_index(rows, 1), {:ok, %{}}, fn {row, i}, {:ok, acc} ->
       with true <- Record.exact?(row, ~w(attempt interactions grading)) and row["attempt"] === i,
            true <- is_list(row["interactions"]) and is_list(row["grading"]),
            entries = row["interactions"] ++ row["grading"],
-           true <- length(entries) <= @max_entries || {:limit, :interactions},
-           true <- Enum.all?(entries, &valid_entry?/1) do
+           true <- length(entries) <= @max_entries || {:error, {:fixture_limit, :interactions}},
+           :ok <- validate_entries(entries, version) do
         {:cont, {:ok, Map.put(acc, i, Map.delete(row, "attempt"))}}
       else
-        {:limit, key} -> {:halt, {:error, {:fixture_limit, key}}}
+        {:error, _} = error -> {:halt, error}
         _ -> {:halt, {:error, :invalid_fixture}}
       end
     end)
   end
 
-  defp valid_entry?(e) do
-    (Record.exact?(e, ~w(fingerprint response)) or
-       (Record.exact?(e, ~w(fingerprint response request)) and is_map(e["request"]))) and
-      is_binary(e["fingerprint"]) and Regex.match?(~r/\A[a-f0-9]{64}\z/, e["fingerprint"]) and
-      match?({:ok, [%Response{}]}, Message.from_json(Jason.encode!([e["response"]])))
+  defp validate_entries([], _), do: :ok
+
+  defp validate_entries([entry | entries], version) do
+    with :ok <- validate_entry(entry, version), do: validate_entries(entries, version)
   end
+
+  defp validate_entry(%{"fingerprint" => fp, "response" => response} = entry, version)
+       when is_binary(fp) do
+    optional = if version == 2, do: ~w(request events), else: ~w(request)
+    keys = ~w(fingerprint response) ++ Map.keys(Map.take(entry, optional))
+
+    with true <- Record.exact?(entry, keys),
+         true <- not Map.has_key?(entry, "request") or is_map(entry["request"]),
+         true <- Regex.match?(~r/\A[a-f0-9]{64}\z/, fp),
+         {:ok, [%Response{} = response]} <- Message.from_json(Jason.encode!([response])) do
+      validate_events(entry, response)
+    else
+      _ -> {:error, :invalid_fixture}
+    end
+  end
+
+  defp validate_entry(_, _), do: {:error, :invalid_fixture}
+
+  defp validate_events(%{"events" => events}, response) do
+    case StreamEvents.validate_terminal(response) do
+      :ok -> StreamEvents.validate(events)
+      {:error, _} -> {:error, :invalid_fixture}
+    end
+  end
+
+  defp validate_events(_, _), do: :ok
 
   defp empty, do: %{"interactions" => [], "grading" => []}
   @doc false
@@ -375,7 +436,7 @@ defmodule ExAgent.Fixture do
 
     doc = %{
       format: "exagent.fixture",
-      version: 1,
+      version: s.version,
       exagent: to_string(Application.spec(:exagent, :vsn)),
       recorded_at: DateTime.to_iso8601(DateTime.utc_now()),
       case: s.name,
@@ -447,24 +508,25 @@ defmodule ExAgent.Fixture do
 
   defp append(s, f, e, reply) do
     row = Map.get(s.used, f.attempt, empty())
+    bytes = if f.mode == :replay, do: s.bytes, else: s.bytes + encoded_size(e)
 
-    if length(row["interactions"]) + length(row["grading"]) >= @max_entries do
-      {{:error, {:fixture_limit, :interactions}}, %{s | failed: true}}
-    else
-      {reply, %{s | used: Map.put(s.used, f.attempt, Map.update!(row, f.section, &(&1 ++ [e])))}}
+    cond do
+      length(row["interactions"]) + length(row["grading"]) >= @max_entries ->
+        {{:error, {:fixture_limit, :interactions}}, %{s | failed: true}}
+
+      bytes > @limit ->
+        {{:error, {:fixture_limit, :bytes}}, %{s | failed: true}}
+
+      true ->
+        row = Map.update!(row, f.section, &(&1 ++ [e]))
+        {reply, %{s | used: Map.put(s.used, f.attempt, row), bytes: bytes}}
     end
   end
 
+  defp encoded_size(entry), do: IO.iodata_length(Jason.encode_to_iodata!(entry))
+
   @doc false
   def save_entry(f, e) do
-    Agent.get_and_update(f.pid, fn s ->
-      bytes = s.bytes + IO.iodata_length(Jason.encode_to_iodata!(e))
-
-      if bytes > @limit do
-        {{:error, {:fixture_limit, :bytes}}, %{s | failed: true}}
-      else
-        append(%{s | recorded: s.recorded + 1, bytes: bytes}, f, e, :ok)
-      end
-    end)
+    Agent.get_and_update(f.pid, &append(%{&1 | recorded: &1.recorded + 1}, f, e, :ok))
   end
 end

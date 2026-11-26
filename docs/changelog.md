@@ -1077,6 +1077,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Generated chat and evaluation
 
+- `Fixture.open/2` and Eval accept `:stream_events` for v2 cassettes.
+  Captured requests replay bounded text, thinking, argument fragments and
+  usage snapshots in order before the validated terminal. Existing v1
+  recordings remain readable. Re-record streamed cases for exact chunks and
+  supply an event redactor when using `:redact_response`.
+  [Migration](guides/migration.md#replay-exact-stream-sequences)
+
 - A failed or timed-out durable Eval export claim emits one `:discard` with
   reason `:delivery_unconfirmed`. The queue remembers that sample in its
   bounded duplicate window. [Migration](guides/migration.md#durable-evaluation-exports)

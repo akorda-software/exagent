@@ -81,9 +81,9 @@ def qualify(args, root):
         command("repeat-generate", generate)
         if sources() != report["generated"]:
             raise ValueError("repeated generation changed the consumer")
-        admission_test = root / "test/support/framework_integrations/admission_remount_test.exs.source"
-        (consumer / "test/support_saas_web/admission_remount_test.exs").write_text(
-            rename_host(admission_test.read_text()))
+        for name in ("admission_remount_test.exs", "stream_replay_test.exs"):
+            test = root / "test/support/framework_integrations" / (name + ".source")
+            (consumer / "test/support_saas_web" / name).write_text(rename_host(test.read_text()))
         command("compile", ["mix", "compile", "--force", "--warnings-as-errors"])
         hooks = consumer / "_build/test/phoenix-colocated/support_saas/SupportSaaSWeb.ChatLive.Show"
         (admission_hook,) = hooks.glob("*.js")

@@ -1,0 +1,136 @@
+defmodule ChatHostWeb.StreamReplayTest do
+  use ChatHostWeb.ConnCase, async: false
+
+  import Phoenix.LiveViewTest
+  alias ChatHost.{Agents, Chat}
+  alias ExAgent.{Conversations, Event, Fixture, Message, Models.Test, PubSub, Server}
+  alias ExAgent.Message.Part
+
+  setup :register_and_log_in_user
+
+  defmodule ReplayModel do
+    @behaviour ExAgent.Model
+    alias ExAgent.Model
+    defstruct [:fixture, :observer]
+
+    @impl true
+    def model_name(_), do: Test.model_name(%Test{})
+    @impl true
+    def system(_), do: Test.system(%Test{})
+    @impl true
+    def profile(_), do: Test.profile(%Test{})
+
+    @impl true
+    def validate_resume(_, messages, settings, params),
+      do: Test.validate_resume(%Test{}, messages, settings, params)
+
+    @impl true
+    def request(_, _, _, _), do: {:error, :stream_required}
+
+    @impl true
+    def request_stream(model, messages, settings, params) do
+      %Test{script: [:invalid]}
+      |> Model.request_stream(messages, settings, %{params | fixture: model.fixture})
+      |> Stream.map(fn
+        {:response, response, _} ->
+          send(model.observer, {:replay_preview, self()})
+          receive do
+            :finish_replay -> :ok
+          after
+            5000 -> raise "test did not release the replay terminal"
+          end
+          {:response, response, model}
+
+        event ->
+          event
+      end)
+    end
+  end
+
+  @tag :tmp_dir
+  test "the generated chat renders a replayed draft and restores only the confirmed result",
+       %{conn: conn, scope: scope, tmp_dir: dir} do
+    prompt = "Replay this turn"
+    deltas = [text_delta: "alp", thinking_delta: "private thought", text_delta: "ha beta"]
+    terminal = Message.new_response([%Part.Text{content: "Approved answer"}], finish_reason: :stop)
+    scripted = Test.stream(deltas, {:finish, terminal})
+    agent = Agents.Chat.agent(Agents.namespace(scope))
+    agent = %{agent | model: %Test{script: [scripted]}}
+    cassette = Path.join(dir, "chat-stream.json")
+    {:ok, fixture} = Fixture.open(cassette, mode: :record, stream_events: :verbatim)
+    assert {:result, %{output: "Approved answer"}} =
+             agent |> ExAgent.run_stream(prompt, fixture: fixture) |> Enum.at(-1)
+    assert {:ok, %{recorded: 1}} = Fixture.close(fixture)
+
+    {:ok, replay} = Fixture.open(cassette)
+    codec = %{dump: fn %ReplayModel{} -> {:ok, %{}} end,
+              load: fn %ReplayModel{} = model, %{} -> {:ok, model} end}
+    for {key, value} <- [chat_model: %ReplayModel{fixture: replay, observer: self()}, chat_codec: codec] do
+      previous = Application.fetch_env(:chat_host, key)
+      Application.put_env(:chat_host, key, value)
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:chat_host, key, value)
+          :error -> Application.delete_env(:chat_host, key)
+        end
+      end)
+    end
+
+    row = Chat.create(scope)
+    key = {row.owner_id, row.id}
+    path = ~p"/chat/#{row.id}"
+    :ok = PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
+    {:ok, view, _} = live(conn, path)
+    owner = Conversations.whereis(Agents.Conversations, key)
+
+    try do
+      render_hook(view, "restore-admission")
+      render_hook(view, "prepare-admission")
+      assert_reply(view, %{admission: admission})
+      render_hook(view, "send", Map.put(admission, :prompt, prompt))
+      assert_receive {:exagent_event, %Event{type: :run_started, run_id: id}}, 5000
+      assert_receive {:replay_preview, worker}, 5000
+
+      try do
+        for expected <- deltas do
+          assert_receive {:exagent_event, %Event{run_id: ^id, type: type, payload: %{text: text}}}
+                         when type in [:text_delta, :thinking_delta], 5000
+          assert {type, text} == expected
+        end
+
+        # The demand reader and the topic observer get their notices independently.
+        assert eventually(fn -> has_element?(view, "#draft", "alpha beta") end)
+        refute render(view) =~ "private thought"
+        refute has_element?(view, "#messages p", "Approved answer")
+      after
+        send(worker, :finish_replay)
+      end
+
+      assert_receive {:exagent_event, %Event{run_id: ^id, type: :run_finished}}, 5000
+      assert eventually(fn -> has_element?(view, "#messages p", "Approved answer") end)
+      assert has_element?(view, "#draft:empty")
+      assert {:ok, %{status: :completed}} = Server.continuation(owner)
+      assert {:ok, %{hits: 1}} = Fixture.close(replay)
+
+      :ok = Conversations.stop(Agents.Conversations, key)
+      {:ok, restored, _} = live(conn, path)
+      assert has_element?(restored, "#messages p", prompt)
+      assert has_element?(restored, "#messages p", "Approved answer")
+      refute render(restored) =~ "alpha beta"
+      refute render(restored) =~ "private thought"
+    after
+      Conversations.stop(Agents.Conversations, key)
+    end
+  end
+
+  defp eventually(check, remaining \\ 200)
+  defp eventually(check, 0), do: check.()
+  defp eventually(check, remaining) do
+    if check.() do
+      true
+    else
+      Process.sleep(10)
+      eventually(check, remaining - 1)
+    end
+  end
+end

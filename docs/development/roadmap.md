@@ -18,6 +18,11 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   cierra la rama drenada y conserva el error para `:collect`. `:fail_fast`
   frena la admisión desde el veto. Reinicio probado en ETS y PostgreSQL
   privado inline y segmentado. [Migración](../guides/migration.md#certify-flow-output-vetoes)
+- **Replay exacto de streams (ola 19, punto 7).** Cassette v2 optativa
+  con eventos normalizados, límites y política de contenido. El lector
+  conserva v1 y C7 exige el terminal. Regresiones de previews estrictas,
+  aprobación y reanudación en ETS y PostgreSQL, y chat generado.
+  [Migración](../guides/migration.md#replay-exact-stream-sequences)
 
 - **Guardrails en destinos C7 (ola 18).** El CAS de traspaso liga
   el destino a su política y a la decisión sobre la vista de entrada.
