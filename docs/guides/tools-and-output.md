@@ -809,6 +809,25 @@ can retain that reviewed prefix. A missing provider terminal leaves cost
 unknown and preserves any observed usage as partial. Stream check failures
 use the fixed `:guardrail_check_failed` diagnostic.
 
+### Check a value with a classifier
+
+Use `Classifier.guardrail/4` with a classifier whose labels express your
+policy. The `:input` option projects the value sent to that classifier.
+Keep the projection limited to content the classifier can receive.
+
+```elixir
+guard = ExAgent.Classifier.guardrail(classifier, :input, "intake", allow: ["support"])
+agent = ExAgent.new(model: "test", capabilities: [guard])
+```
+
+The first label outside `:allow` trips the guard with a content-free
+diagnostic. A backend error fails the run with `:capability_failed`.
+Live run and stream classifiers use the run's request budget, provider
+quota and deadline. Final output requires the normal guardrail delivery
+checks. For C7, use a classifier tool to record the external call or
+classify before admitting the run with an application-controlled decision.
+[Decision models and usage](models-and-limits.md#classify-with-a-decision-model)
+
 ## Keep tool results and loops in check
 
 A tool result stays in the conversation and is sent again on every later step.

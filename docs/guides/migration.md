@@ -24,6 +24,16 @@ the integration before upgrading to a new minor. Replace calls to internal
 modules or hidden functions with a documented public API.
 [Support policy](support.md#api-stability)
 
+### Adopt decision classifiers
+
+Use `Classifier.new/1` with a stock Decisions or Nx Serving adapter when
+the application needs one label from a fixed list. Optional entry points
+cover live guardrails, Eval grading and routing a Flow from an already
+confirmed label. Add `Classifier.tool/2` to a versioned definition for
+calls that need C7 accounting and effect receipts. Keep the classifier
+policy and adapter identity bound to that definition while runs are open.
+[Decision classifiers](models-and-limits.md#classify-with-a-decision-model)
+
 ### Rehearse before cutover
 
 Use scripted models and fixture tools. Work through the same boundaries the

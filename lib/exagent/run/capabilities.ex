@@ -206,7 +206,7 @@ defmodule ExAgent.Run.Capabilities do
           []
 
         {:ok, rules} when is_list(rules) ->
-          if not List.improper?(rules) and Enum.all?(rules, &ExAgent.Guardrail.valid?/1),
+          if not List.improper?(rules) and Enum.all?(rules, &valid_guardrail?/1),
             do: rules,
             else: invalid_package!(:guardrails)
 
@@ -216,6 +216,11 @@ defmodule ExAgent.Run.Capabilities do
     end)
   end
 
+  defp valid_guardrail?(%ExAgent.Classifier.Guard{} = rule),
+    do: ExAgent.Classifier.Guard.valid?(rule)
+
+  defp valid_guardrail?(rule), do: ExAgent.Guardrail.valid?(rule)
+
   @doc false
   def durable_guardrails(rules, boundary) do
     allowed =
@@ -224,7 +229,7 @@ defmodule ExAgent.Run.Capabilities do
         :agent_continuation_delegate -> []
       end
 
-    case Enum.find(rules, &(&1.stage not in allowed)) do
+    case Enum.find(rules, &(is_struct(&1, ExAgent.Classifier.Guard) or &1.stage not in allowed)) do
       nil -> :ok
       rule -> {:error, {:unsupported, {:guardrail, rule.stage, boundary}}}
     end
@@ -244,8 +249,8 @@ defmodule ExAgent.Run.Capabilities do
   @doc false
   def check_guardrails(state, stage, value, notify? \\ true) do
     Enum.reduce_while(state.guardrails, :ok, fn
-      %{stage: ^stage, name: name, check: check}, :ok ->
-        case call(check, value) do
+      %{stage: ^stage, name: name} = rule, :ok ->
+        case check_guardrail(rule, value, state.execution_scope) do
           {:ok, :ok} when is_nil(state.execution_scope) ->
             {:cont, :ok}
 
@@ -286,6 +291,11 @@ defmodule ExAgent.Run.Capabilities do
 
     ExAgent.Run.emit(state, :guardrail_tripped, data)
   end
+
+  defp check_guardrail(%ExAgent.Classifier.Guard{} = rule, value, scope),
+    do: call(&ExAgent.Classifier.Guard.check(rule, &1, scope), value)
+
+  defp check_guardrail(%ExAgent.Guardrail{check: check}, value, _scope), do: call(check, value)
 
   # -------------------------------------------------------------------------
   # Run attempt

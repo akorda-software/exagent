@@ -36,6 +36,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   continues to control delivery.
   [Migration](guides/migration.md#enable-reviewed-stream-drafts)
 
+- `ExAgent.Classifier` adds bounded choice classification with stock
+  `ReqLLM.evaluate/4` and host-owned Nx Serving. Live guardrails contribute
+  a request and qualified usage, Eval records grading usage, and Flow can
+  select from a confirmed input label. A durable classifier tool journals
+  its result and retains an uncertain outcome for reconciliation.
+  [Migration](guides/migration.md#adopt-decision-classifiers)
+
 - **Bounded logical model labels.** The `model` metadata on logical request
   events uses the same 256-byte bound and `"other"` fallback as model attempts.
   [Migration](guides/migration.md#measure-model-attempts)

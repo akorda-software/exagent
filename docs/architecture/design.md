@@ -152,7 +152,7 @@ changelog. Los contratos públicos nuevos parten como candidatos.
 | Núcleo | `ExAgent`, `Result`, `RunContext`, `RunError`, `RunPaused`, `RequestError`, `ModelRetry`, `UsageLimits`, `CostGuard` | — |
 | Mensajes | `Message`, `Message.Request`, `Message.Response`, `Message.Usage`, `Message.Part` y sus partes. El historial y su códec JSON son portables y versionados. | `Message.Citation` y `Message.Citation.Range` |
 | Modelos y cuotas | `Model`, `ModelProfile`, `ModelSettings`, `ModelRequestParameters`, `Models.ReqLLM`, `Models.Fallback`, `Models.Test`, `RateLimiter`, `RateLimiter.Adapter`, `RateLimiter.Postgres`. Los perfiles ReqLLM tienen la cobertura indicada en la [guía de modelos](../guides/models-and-limits.md). | — |
-| Tools y extensiones | `Tool`, `Tools`, `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest` | `Guardrail`, `Judge`, `Tool.Advisor`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore` y sus adaptadores |
+| Tools y extensiones | `Tool`, `Tools`, `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest` | `Guardrail`, `Judge`, `Classifier` y sus adaptadores, `Tool.Advisor`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore` y sus adaptadores |
 | Runtime y eventos | `Server` y `Server.Snapshot`, `AgentSupervisor`, `Conversations` y `Conversations.Registry`, `Runtime`, `PubSub` y sus adaptadores, `Event`, `Telemetry` | `Steering` |
 | Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy` y sus políticas, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
 | Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Store.ContractCase`, `Continuation.DeferredCall` |
@@ -653,7 +653,7 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 - El callback recibe el mapa original. Las tools integradas normalizan a claves string con `with_string_keys`. Motivo: compatibilidad con callbacks del host.
 - El conjunto ejecutable es el ofrecido en cada petición, ya preparado tras los hooks. El inventario completo no autoriza una tool omitida. Motivo: Search y la selección por capability no deben abrir autoridad.
 - `before_tool_call` no puede cambiar la identidad de la call (id, nombre, kind, metadata): intentarlo es `{:capability_failed, mod, :before_tool_call, {:read_only, campo}}`. Los argumentos efectivos se revalidan y la autoridad (Permissions, ancestros, `:approve` o la continuación) decide sobre la call efectiva tras todos los hooks. Si se rechazan, el modelo ve un aviso fijo.
-- Las capabilities aportan decisiones puras con `guardrails/1`. Cada etapa
+- Las capabilities aportan reglas con `guardrails/1`. Cada etapa
   mantiene el orden de declaración. El guardrail de entrada precede al modelo,
   el de salida recibe el valor final y los de tool comprueban los argumentos
   efectivos y el retorno confirmado tras los hooks. Se comprueban también las
@@ -661,6 +661,7 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   un evento v2 y telemetría con nombre y etapa. El código de diagnóstico solo
   se conserva en el error y, en C7, en el veredicto acotado del diario.
   Las llamadas ya despachadas conservan el acuse de su efecto.
+
 - `Guardrail.stream/3` retiene ventanas de respuesta y narración. Ambas
   comparten la cota de bytes y el plazo desde el primer delta. El run
   comprueba al alcanzar un límite o recibir el terminal. Puede revisar la
@@ -668,6 +669,16 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   y cancela la petición si hay un veto. Los cassettes reciben texto ya
   revisado. La captura de contenido de intentos de modelo queda suprimida
   bajo este guard y se mantienen las métricas y el estado del intento.
+
+- `Classifier` devuelve una etiqueta de un conjunto cerrado, confianza
+  opcional y uso cualificado. Usa una pregunta de elección de ReqLLM stock
+  o un Nx Serving del host. El guard clasificador de un run vivo ocupa una
+  admisión y su uso entra en el árbol. Eval lleva el uso al informe del
+  evaluador. Flow consume una etiqueta confirmada por el host.
+  En C7, `Classifier.tool/2` registra el intento y el resultado como efecto
+  de tool. La admisión rechaza guards clasificadores inline. Un efecto
+  incierto requiere conciliación.
+
 - Una sola proyección del retorno guardado oculta el valor antes del veredicto
   de tool y tras un veto o un veredicto sin confirmar. Mantiene identidad, estado
   y uso disponible en parciales, eventos y trazas. `content_withheld` distingue
@@ -3095,6 +3106,20 @@ Reabrir uno exige una entrada en el registro de decisiones.
   plazas en 9,7 s frente a 40,1 s en la base. La de PostgreSQL inline
   registra siete UPDATE por turno y un p95 de 380 ms frente a 418 ms.
   [Mediciones](../guides/observability.md#continuation-transition-load)
+
+### 2026-11-26 — Clasificadores de decisión (ola 26, propuesta 7)
+
+- **Problema.** Una clasificación con `Judge` requiere un run de agente.
+  ReqLLM stock ofrece protocolos de decisión con una salida tipada.
+- **Decisión.** Admitir una clase acotada con uso cualificado. Compartir los
+  límites del árbol en guards vivos y la contabilidad de Eval en grading.
+- **Alternativas.** Clasificar en un guard C7 requeriría intents propios.
+  Una tool usa los recibos existentes. El selector de Flow sigue siendo puro.
+- **Impacto y migración.** API candidata aditiva. Los hosts versionan la
+  configuración de la tool y preparan la etiqueta antes de iniciar Flow.
+  [Migración](../guides/migration.md#adopt-decision-classifiers)
+- **Evidencia.** `classifier_test.exs` cubre el transporte stock contra
+  loopback, los límites del run, el veredicto y el efecto C7.
 
 ### 2026-11-26 — Latidos C7 con PostgreSQL bajo carga (ola 25, carga 4)
 

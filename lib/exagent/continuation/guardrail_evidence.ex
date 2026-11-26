@@ -13,12 +13,17 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
   @invalid {:error, :invalid_continuation_guardrail_evidence}
 
   def support(agent, rules, config) do
-    tool_rule = Enum.find(rules, &(&1.stage in @tool_stages))
-    support(agent, tool_rule, config, 16)
+    support(agent, rules, nil, config, 16)
   end
 
-  defp support(agent, tool_rule, config, remaining) do
+  defp support(agent, rules, inherited, config, remaining) do
+    classifier = Enum.find(rules, &is_struct(&1, ExAgent.Classifier.Guard))
+    tool_rule = inherited || Enum.find(rules, &(&1.stage in @tool_stages))
+
     cond do
+      classifier ->
+        unsupported(classifier, :classifier_continuation)
+
       tool_rule && Enum.any?(agent.tools, & &1.delegation) ->
         unsupported(tool_rule, :agent_continuation_delegation)
 
@@ -30,13 +35,9 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
 
       true ->
         Enum.reduce_while(agent.handoffs, :ok, fn %{agent: child}, :ok ->
-          inherited =
-            tool_rule ||
-              child.capabilities
-              |> Capabilities.guardrails!()
-              |> Enum.find(&(&1.stage in @tool_stages))
+          child_rules = Capabilities.guardrails!(child.capabilities)
 
-          case support(child, inherited, config, remaining - 1) do
+          case support(child, child_rules, tool_rule, config, remaining - 1) do
             :ok -> {:cont, :ok}
             error -> {:halt, error}
           end

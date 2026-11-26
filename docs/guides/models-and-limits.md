@@ -589,6 +589,67 @@ provider credentials for each case.
   and streamed turns and referenced history across a C7 pause and resume.
   Clean up the uploaded test files after qualification.
 
+## Classify with a decision model
+
+Use `ExAgent.Classifier` when a decision fits a closed set of labels.
+Stock ReqLLM sends a single choice question. The confirmed result contains
+the label, optional confidence and qualified usage. Use
+`ReqLLM.evaluation_models/0` for the supported catalog.
+[ReqLLM evaluation API](https://req-llm.hexdocs.pm/ReqLLM.html#evaluate/4)
+
+```elixir
+alias ExAgent.Classifier
+
+classifier =
+  Classifier.new(
+    adapter: Classifier.ReqLLM.new("openai:gpt-6-luna"),
+    instructions: "Which team should handle this request?",
+    labels: %{"billing" => "Payments or refunds", "support" => "Other requests"}
+  )
+
+{:ok, decision} = Classifier.classify(classifier, "Can you refund my last payment?")
+decision.label
+```
+
+State can be UTF-8 text or an object or array of JSON data. The default input
+limit is 65,536 bytes and the call deadline is 30 seconds. A configured
+provider quota can reserve RPM and concurrency. Supply `:estimated_tokens`
+for a matching TPM bucket. The estimate is used for admission. Returned
+usage preserves reported zero, available subtotals and unknown dimensions.
+
+For local inference, build the adapter with
+`Classifier.NxServing.new(MyServing, decode: fn %{label: label, score: score} -> {label, score} end)`.
+The host serving handles preprocessing, batching and distribution. The
+decode function projects its response into a string label or a label and
+confidence pair. The built-in Nx adapter reports unknown token usage.
+[Nx Serving](https://hexdocs.pm/nx/Nx.Serving.html)
+
+Use `Classifier.evaluator/3` to score a case. The `:input` callback picks
+the content the evaluator sees. A backend error fails grading and preserves
+available usage in the report.
+
+```elixir
+evaluator =
+  Classifier.evaluator(classifier, "billing response",
+    input: & &1.output,
+    pass: ["billing"],
+    version: "1"
+  )
+```
+
+Use `Classifier.selector(%{"billing" => "billing_step", "support" => "support_step"})`
+as a router's versioned `:select` callback. The host classifies before
+`Flow.run/3` and supplies a trusted input such as
+`%{"label" => decision.label, "prompt" => prompt}`. The host owns that
+preflight usage. The Flow checkpoints the selected branch using its
+existing selection journal.
+[Flow routing](coordination.md#add-durable-orchestration)
+
+Use `Classifier.tool(classifier, requires_approval: true)` to call a
+classifier as a durable effect. C7 records the confirmed label and usage
+in the ordinary tool receipt. An ambiguous result blocks for reconciliation.
+[Live classifier guardrails](tools-and-output.md#check-a-value-with-a-classifier)
+
 ## Read assistant narration
 
 OpenAI Responses can label assistant text `:commentary` or `:final_answer`.

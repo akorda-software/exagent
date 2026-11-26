@@ -13,6 +13,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Clasificadores de decisión (ola 26, propuesta 7).** La API candidata
+  usa ReqLLM stock y Nx Serving opcional. Un guard vivo consume una
+  admisión y su uso entra en el árbol. Eval conserva el uso de evaluación.
+  Flow recibe una etiqueta confirmada. C7 registra los intentos a través de
+  la tool y conserva los efectos inciertos. Evidencia offline con OpenAI y
+  Gemini en loopback, ETS y PostgreSQL privado. Pendiente G3 de proveedor.
+  [Guía](../guides/models-and-limits.md#classify-with-a-decision-model)
+
 - **Estabilidad de la API (ola 25, punto 2).** §3, la guía de soporte y
   los moduledocs distinguen estable, candidata e interna. ExDoc agrupa las
   dos superficies públicas mediante los metadatos del módulo. Una prueba

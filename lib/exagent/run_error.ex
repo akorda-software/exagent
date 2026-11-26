@@ -53,6 +53,8 @@ defmodule ExAgent.RunError do
   tuple `{:unsupported, {:guardrail, stage, boundary}}` with
   `:agent_continuation_delegation` or
   `:agent_continuation_rehydrate_tools` as the boundary.
+  Classifier guards use `:classifier_continuation` for root agent runs and
+  handoffs. Workflows and durable delegates report their existing boundary.
 
   Offering an image-producing tool or replaying one of its image results on an
   unsupported model fails before dispatch with `{:unsupported, :image_tool_results}`.
