@@ -83,9 +83,9 @@ defmodule ExAgent.Telemetry do
       emit only the result.
     * `[:exagent, :eval, :online, :discard]` — measurements: `%{count: 1}`.
       Metadata includes `projection_version: 1`, `scope`, `run_id`, `source`,
-      `evaluator`, `evaluator_version` and `reason`. It describes a sample dropped
-      before evaluation, for example when a C7 receipt could not be verified or
-      the durable job queue was full.
+      `evaluator`, `evaluator_version` and `reason`. It reports an admitted
+      sample that yielded no published grade, for example when a C7 receipt
+      could not be verified or a durable export claim was unconfirmed.
     * `[:exagent, :memory, :command]` — `ExAgent.Memory.tool/2` and the preload of
       `ExAgent.Memory.capability/2` (`command: :preload`); measurements:
       `%{count: 1}`, metadata: `%{command, status}` (no scope or content)

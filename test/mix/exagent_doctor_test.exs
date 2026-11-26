@@ -8,7 +8,7 @@ defmodule ExAgent.DoctorTest do
     def query(sql, params) do
       {observer, response} = Agent.get(__MODULE__, & &1)
       send(observer, {:query, sql, params})
-      response
+      if params == [], do: response, else: {:ok, %{rows: [[true]]}}
     end
   end
 
@@ -149,6 +149,10 @@ defmodule ExAgent.DoctorTest do
                      ~s(SELECT key, data, updated_at, snapshot_revision FROM "custom_snapshots" LIMIT 0),
                      []}
 
+    assert_received {:query, catalog_sql, [~s("custom_snapshots"), _index]}
+    assert catalog_sql =~ "pg_catalog.pg_attribute"
+    assert catalog_sql =~ "pg_catalog.pg_index"
+    refute catalog_sql =~ ~s(FROM "custom_snapshots")
     refute_received {:query, _, _}
 
     Agent.update(FixtureRepo, fn {owner, _} -> {owner, {:error, "private-test-value"}} end)
@@ -158,16 +162,14 @@ defmodule ExAgent.DoctorTest do
   end
 
   @tag :postgres
-  test "check-store fails on a v1 table and passes after the v2 migration" do
+  test "check-store reports the missing migration on a v1 or v2 table" do
     table = "doctor_snapshots_#{System.unique_integer([:positive])}"
     opts = [store: {Store.Postgres, {TestRepo, table: table}}, check_store: true]
     [create] = Store.Postgres.migration_sql(:up, version: 1, table: table)
     TestRepo.query!(create)
 
     on_exit(fn ->
-      for version <- [2, 1],
-          sql <- Store.Postgres.migration_sql(:down, version: version, table: table),
-          do: TestRepo.query!(sql)
+      TestRepo.query!("DROP TABLE #{table}")
     end)
 
     before = Doctor.report(:doctor_consumer, opts)
@@ -176,6 +178,17 @@ defmodule ExAgent.DoctorTest do
     assert action =~ "version 2"
 
     for sql <- Store.Postgres.migration_sql(:up, version: 2, table: table),
+        do: TestRepo.query!(sql)
+
+    assert %{
+             status: :missing,
+             action: action,
+             details: %{reason: :store_migration_required, version: 4}
+           } = check(Doctor.report(:doctor_consumer, opts), "store.postgres")
+
+    assert action =~ "Apply PostgreSQL Store migration 4"
+
+    for sql <- Store.Postgres.migration_sql(:up, version: 4, table: table),
         do: TestRepo.query!(sql)
 
     migrated = Doctor.report(:doctor_consumer, opts)
@@ -206,6 +219,15 @@ defmodule ExAgent.DoctorTest do
              } = check(report, "store.run_headers")
 
       assert action =~ "Apply PostgreSQL Store migration 4"
+
+      assert %{
+               status: :missing,
+               details: %{reason: :store_migration_required, version: 4}
+             } =
+               check(
+                 Doctor.report(:exagent, store: {Store.Postgres, config}, check_store: true),
+                 "store.postgres"
+               )
     end
   end
 

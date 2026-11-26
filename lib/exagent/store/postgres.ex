@@ -270,6 +270,10 @@ defmodule ExAgent.Store.Postgres do
       (not segments? or Segments.schema_readable?(repo, table))
   end
 
+  @doc false
+  @spec check_run_header_schema(module() | {module(), keyword()}) :: :ok | {:error, term()}
+  def check_run_header_schema(config), do: require_run_header_schema(conf(config))
+
   @doc """
   Install the snapshot table and the schema for snapshot and continuation
   headers (versions 1, 2 and 4). Use `rebuild_run_headers/1` for preexisting

@@ -110,10 +110,11 @@ Handoff.new(
 )
 ```
 
-Without `:policy` on the destination, the continuation's policy reference
-versions its rules. Keep the original references and ordered rules for
-pending runs. A change returns `:continuation_guardrail_policy_changed`
-before claiming the record or loading model state.
+Every destination without `:policy` uses the root continuation's policy
+reference, including destinations nested under a specialist with its own
+policy. Keep the original references and ordered rules for pending runs.
+A change returns `:continuation_guardrail_policy_changed` before claiming the
+record or loading model state.
 
 Composition, Flow and persisted Session chat still reject model-directed
 transfer. C7 catalogs require static tools and exclude durable delegation,

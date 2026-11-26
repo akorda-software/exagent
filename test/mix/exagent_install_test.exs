@@ -129,7 +129,7 @@ defmodule ExAgent.InstallTest do
 
     project = test_project(app_name: :support_saas, files: files)
     installed = project |> compose_task("exagent.install", []) |> apply_igniter!()
-    agents = "lib/support_saa_s/agents.ex"
+    agents = "lib/support_saas/agents.ex"
     assert installed.assigns.test_files[agents] =~ "defmodule SupportSaaS.Agents"
     installed |> compose_task("exagent.install", []) |> assert_unchanged()
 
@@ -138,15 +138,48 @@ defmodule ExAgent.InstallTest do
 
     assert generated.assigns.test_files["lib/support_saas_web/router.ex"] =~ ~s|live("/chat"|
 
-    assert generated.assigns.test_files["lib/support_saa_s/agents/chat.ex"] =~
+    assert generated.assigns.test_files["lib/support_saas/agents/chat.ex"] =~
              ~s|Application.get_env(:support_saas, :chat_model, "test")|
 
+    for path <- Path.wildcard(Path.join(@fixtures, "gen_live/golden/auth/{lib,test}/**/*.source")) do
+      relative = Path.relative_to(path, Path.join(@fixtures, "gen_live/golden/auth"))
+      target = relative |> Path.rootname(".source") |> String.replace("chat_host", "support_saas")
+
+      expected =
+        path
+        |> File.read!()
+        |> String.replace("ChatHost", "SupportSaaS")
+        |> String.replace("chat_host", "support_saas")
+        |> String.replace("anthropic:claude-sonnet-5-5", "test")
+
+      actual = Map.fetch!(generated.assigns.test_files, target)
+
+      assert Macro.to_string(Code.string_to_quoted!(actual)) ==
+               Macro.to_string(Code.string_to_quoted!(expected)),
+             target
+    end
+
     generated |> compose_task("exagent.gen.live", ~w(Chat --model test)) |> assert_unchanged()
+
+    # Earlier candidates placed newly generated modules in a separate directory tree.
+    legacy_files =
+      for {path, contents} <- generated.assigns.test_files, into: %{} do
+        path =
+          if Map.has_key?(files, path),
+            do: path,
+            else: String.replace(path, "support_saas", "support_saa_s")
+
+        {path, contents}
+      end
+
+    test_project(app_name: :support_saas, files: legacy_files)
+    |> compose_task("exagent.gen.live", ~w(Chat --model test))
+    |> assert_unchanged()
   end
 
   test "finds the existing Agents and router by module in host-owned paths" do
-    agents = "lib/chat_host/runtime.ex"
-    router = "lib/chat_host_web/routes.ex"
+    agents = "lib/domain/runtime.ex"
+    router = "lib/ui/routes.ex"
 
     files =
       skeleton()
@@ -171,6 +204,10 @@ defmodule ExAgent.InstallTest do
     generated = installed |> compose_task("exagent.gen.live", ["Chat"]) |> apply_igniter!()
     assert generated.assigns.test_files[router] =~ ~s|live("/chat"|
     assert generated.assigns.test_files[agents] == files[agents]
+    assert Map.has_key?(generated.assigns.test_files, "lib/domain/agents/chat.ex")
+    assert Map.has_key?(generated.assigns.test_files, "lib/ui/chat_live/show.ex")
+    assert Map.has_key?(generated.assigns.test_files, "test/domain/agents/resume_worker_test.exs")
+    assert Map.has_key?(generated.assigns.test_files, "test/ui/chat_live_test.exs")
   end
 
   test "without Repo install is ephemeral and live generation refuses" do

@@ -69,12 +69,20 @@ def qualify(args, root):
             return {str(p.relative_to(consumer)): checksum(p) for directory in ("config", "lib", "test", "priv")
                     for p in (consumer / directory).rglob("*") if p.is_file()}
         report["generated"] = sources()
+        golden = root / "test/fixtures/gen_live/golden/auth"
+        expected = {rename_host(str(path.relative_to(golden).with_suffix("")))
+                    for directory in ("lib", "test") for path in (golden / directory).rglob("*.source")}
+        missing = sorted(expected - report["generated"].keys())
+        misplaced = sorted(path for path in report["generated"]
+                           if Path(path).parts[1] in ("support_saa_s", "support_saa_s_web"))
+        if missing or misplaced:
+            raise ValueError(f"generated paths differ: missing={missing}, misplaced={misplaced}")
         command("repeat-install", ["mix", "exagent.install", "--yes"])
         command("repeat-generate", generate)
         if sources() != report["generated"]:
             raise ValueError("repeated generation changed the consumer")
         admission_test = root / "test/support/framework_integrations/admission_remount_test.exs.source"
-        (consumer / "test/support_saa_s_web/admission_remount_test.exs").write_text(
+        (consumer / "test/support_saas_web/admission_remount_test.exs").write_text(
             rename_host(admission_test.read_text()))
         command("compile", ["mix", "compile", "--force", "--warnings-as-errors"])
         hooks = consumer / "_build/test/phoenix-colocated/support_saas/SupportSaaSWeb.ChatLive.Show"

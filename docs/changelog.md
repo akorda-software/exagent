@@ -19,6 +19,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- Sandbox read and capture tools bound each lookup to 5,000 ms or half the
+  remaining tool budget, whichever is shorter. A timeout is a confirmed
+  query error in C7. [Migration](guides/migration.md#opt-in-to-isolated-code-execution)
+
 - Use local via names for dynamically supervised rate limiters and local PIDs
   to address a specific owner. Registry names support one limiter per tenant.
   Queue cancellation and expiry are indexed, and one timer follows the
@@ -901,9 +905,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   successor in either layout. Existing rows need no rewrite.
 
 - Doctor loads compiled consumer modules without starting the host. On a
-  running host, `--check-store` checks PostgreSQL snapshot and header columns
-  in one query that returns zero rows. Apply Store schema version 2 before
-  requiring this check to pass. [Migration](guides/migration.md#postgresql-snapshot-headers)
+  running host, `--check-store` checks the snapshot columns and the SQL 4
+  column and index without reading stored bodies. A missing SQL 4 schema
+  reports `store_migration_required` with version 4. Apply the migration
+  before requiring the check to pass. `--check-run-headers` also verifies
+  header contents. [Migration](guides/migration.md#postgresql-continuation-run-headers)
 - Durable job reads and delivery report `:missing_exagent_snapshots_table`
   when the Oban Repo cannot find the C7 table. Migrate `exagent_snapshots`
   even if the host uses another table for conversations. Wake the same job
@@ -1029,6 +1035,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Generated chat and evaluation
 
+- A failed or timed-out durable Eval export claim emits one `:discard` with
+  reason `:delivery_unconfirmed`. The queue remembers that sample in its
+  bounded duplicate window. [Migration](guides/migration.md#durable-evaluation-exports)
+
+- Phoenix generators place new chat files alongside the host modules and
+  preserve existing generated paths. Igniter applies `--yes` without a TTY.
+  Use `--dry-run` to preview. [Migration](guides/migration.md#phoenix-chat-and-job-integrations)
+
 - Eval Online indexes free ETS slots and reserves the slot, identity and
   sample atomically. Result telemetry, OTLP export and delivery telemetry
   share a bounded publishing task. A task exit before delivery uses a
@@ -1104,7 +1118,8 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - Durable `Eval.Online` reserves telemetry and OTLP dispatch once per job,
   including after restart. Reapply `Jobs.Durable.migration_sql/0` in a host
   migration to add the dispatch marker. An interrupted dispatch leaves its
-  reservation in place. `:discard` reports samples shed before evaluation.
+  reservation in place. `:discard` reports admitted samples without a
+  published grade.
   [Migration](guides/migration.md#durable-evaluation-exports)
 
 - A cassette's `:redact_response` callback receives citations with inherited

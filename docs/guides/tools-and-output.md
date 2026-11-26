@@ -304,9 +304,10 @@ An unconfirmed mutation or retained uncertain result returns
 reservation or lost acknowledgement as `{:unknown, reason}`.
 
 `sandbox_read` and `sandbox_capture` return a fixed `:tool_error` message for
-an unavailable backend or an unconfirmed execution. The model can continue,
-and C7 records the query's confirmed error. The original execution remains
-open for reconciliation.
+an unavailable backend or an unconfirmed execution. Each lookup has up to
+5,000 ms or half the remaining tool budget, whichever is shorter. A timeout
+also records a confirmed query error in C7 so the model can continue. The
+original execution remains open for reconciliation.
 
 For an uncertain `sandbox_execute` in a Frame 3 run, obtain its
 `effect_id` from `Continuation.get/2` and look up

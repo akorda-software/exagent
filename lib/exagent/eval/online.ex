@@ -131,6 +131,8 @@ defmodule ExAgent.Eval.Online do
   `:full` means this sample was shed. `:unconfirmed_terminal` means the input
   was a pause, provisional failure or missing acknowledgement. A later C7
   read can discard an enqueued sample when its receipt cannot be confirmed.
+  Durable grading also emits a discard if it cannot confirm an export claim.
+  The queue remembers that sample in its bounded duplicate window.
 
   * `:content` optionally supplies a map of authorized UTF-8
     `:input`, `:output`, `:expected` and `:transcript` strings.
@@ -364,7 +366,8 @@ defmodule ExAgent.Eval.Online do
         :remember
 
       _ ->
-        :release
+        Scoring.timed(fn -> Export.discard(event, :delivery_unconfirmed) end, timeout)
+        :remember
     end
   end
 

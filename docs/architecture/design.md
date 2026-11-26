@@ -430,6 +430,8 @@ lecturas y `{:result_unconfirmed, id}`. Las mutaciones generan
 `{:unknown, reason}` si existe una reserva o falta su acuse. Las consultas
 informan un backend indisponible o una ejecución incierta con un
 `:tool_error` de texto fijo. C7 confirma ese resultado de la consulta.
+La tarea de consulta tiene hasta 5 s o la mitad del tiempo restante de la
+tool si es menor. Al vencer, confirma la consulta como indisponible.
 La ejecución consultada queda pendiente de conciliación. Destrucción,
 expulsión, caducidad o reinicio pueden liberar el ID local.
 
@@ -901,7 +903,10 @@ lote en curso, el resultado puede ser `:result_unconfirmed`.
 
 La integración Phoenix recomendada es el chat generado, propiedad del host.
 El instalador y el generador buscan `Agents` por módulo con Igniter.
-El generador localiza el router del mismo modo. Cada task conserva el
+El generador localiza el router del mismo modo. Los nuevos archivos siguen
+los directorios de esos módulos. El instalador usa el del módulo de aplicación
+al crear `Agents`. Los archivos regenerados se buscan por módulo para conservar
+las rutas del host. Cada task conserva el
 diagnóstico de Igniter y falla en la CLI ante un issue o un rechazo. Con
 Models.Test, el binding guarda el índice del guion y restaura el modelo
 que aporta el host. Un codec configurado por el host tiene prioridad.
@@ -1382,7 +1387,8 @@ identificadores del run.
 
 *Guardrails del agente.* Frame3 conserva el binding de origen y liga las
 reglas de cada destino a su referencia `:policy`. Por defecto usa la
-referencia de la continuación. El host versiona el código y los datos de
+referencia de la continuación raíz incluso en destinos anidados.
+El host versiona el código y los datos de
 los checks. La ruta del destino identifica su política en el catálogo.
 El binding de una fase combina sus reglas con las de tool y salida de
 las fases previas. Cada certificado se valida contra la fase de su
@@ -1447,7 +1453,9 @@ comprueba ambos objetos en el catálogo para la tabla configurada. Si falta
 la columna o el índice utilizable, escrituras C7, páginas y mantenimiento
 devuelven `{:store_migration_required, 4}`. En una transición se comprueba
 al tomar el reloj después del bloqueo de la raíz. La página sigue acotando
-la proyección al rango de claves. Doctor compara en una pasada de solo lectura.
+la proyección al rango de claves. Doctor con `--check-store` comprueba SQL 4
+en una consulta de catálogo. Con `--check-run-headers` también compara las
+cabeceras y los diarios en una pasada de solo lectura.
 Si un diario carece de cabecera, `verify_run_headers/1` incluye su namespace
 e ID lógico validados en `{:run_header_missing, %{namespace, id}}`.
 La página de runs conserva `:run_header_missing`. El panel y Server indican
@@ -1947,7 +1955,9 @@ comparte el ID del resultado e informa `:dispatched` o
 `:delivery_unconfirmed`. Resultado, callback, confirmación durable y acuse
 comparten el plazo de publicación. Si la tarea cae antes de iniciar el
 acuse, otra tarea acotada informa la incertidumbre. `:discard` describe un
-descarte previo a evaluar.
+descarte tras admitir una muestra. Si falla o vence el reclamo de
+exportación, la cola emite `:discard` con `:delivery_unconfirmed` y conserva
+la identidad en la ventana local de deduplicación.
 Un fallo intermedio puede dejar una reserva sin despacho completo.
 Una nueva oferta conserva esa reserva y evita repetir el envío.
 
@@ -2270,6 +2280,27 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-26 — Correcciones de QA de la ola 18
+
+- **Problema.** Eval perdía la muestra al fallar el reclamo de exportación.
+  Un backend lento dejaba una consulta Sandbox en ejecución en C7.
+  El generador duplicaba el árbol del host cuando app y módulo diferían.
+  Doctor daba verde con SQL 4 ausente.
+- **Decisión.** Emitir un descarte acotado y recordar la identidad localmente.
+  Acotar la consulta Sandbox dentro del plazo de la tool para confirmar el error.
+  Usar las rutas localizadas de la aplicación, `Agents` y el router para
+  generar archivos. Comprobar SQL 4 con la consulta de catálogo existente.
+- **Alternativas.** Reintentar el reclamo sin acuse puede repetir trabajo.
+  Ampliar el plazo de la tool cambia el presupuesto del host.
+  Forzar las rutas por módulo vuelve a separar los archivos del host.
+- **Impacto y migración.** Contar los reclamos no confirmados en `:discard`.
+  Ajustar los backends de consulta al plazo documentado. Conservar las
+  ubicaciones de módulos ya generados. Aplicar SQL 4 para que el chequeo
+  de esquema pase. Se aclaran las abstenciones de Eval y la política
+  por defecto de destinos anidados.
+- **Evidencia.** Regresiones de timeout y rechazo en Eval con PostgreSQL
+  privado, C7 con Sandbox suspendido, generadores y catálogo de SQL 4.
 
 ### 2026-11-26 — Reutilización de bytes en C7 protegido (ola 18)
 

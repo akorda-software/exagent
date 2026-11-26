@@ -24,6 +24,12 @@ defmodule ExAgent.Sandbox.Backend do
   `{:unknown, :result_unconfirmed}` when a retained operation has an
   uncertain outcome. The generated query tools report either response as a
   `:tool_error` and leave the execution's reconciliation open.
+
+  Keep `read/2` and `capture/2` free of execution side effects. The generated
+  tools allow these callbacks up to 5,000 ms or half the remaining tool budget,
+  whichever is shorter. When the wait expires the tool stops its query task
+  and reports an unavailable query. Backend work that outlives the calling
+  process needs its own deadline and cleanup, including for direct host reads.
   """
 
   @type operation :: %{scope: String.t(), id: String.t()}

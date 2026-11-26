@@ -547,16 +547,30 @@ defmodule ExAgent.Run.ToolBatch do
   # A kill stops the task even when it traps exits. A later wave may have spent
   # part of its deadline waiting for a slot.
   defp execute_timed_tool(call, execute_call, scope, timeout) do
-    {:ok, timer} = :timer.kill_after(ExecutionScope.remaining_timeout(scope, timeout))
-    Process.put(@phase, {:admission, timer, scope, timeout})
+    arm_timer(:admission, scope, timeout)
 
     try do
       execute_call.(call)
     after
       case Process.delete(@phase) do
-        {_, timer, _, _} -> :timer.cancel(timer)
+        {_, timer, _, _, _} -> :timer.cancel(timer)
         nil -> :ok
       end
+    end
+  end
+
+  defp arm_timer(phase, scope, timeout) do
+    remaining = ExecutionScope.remaining_timeout(scope, timeout)
+    deadline = System.monotonic_time(:millisecond) + remaining
+    {:ok, timer} = :timer.kill_after(remaining)
+    Process.put(@phase, {phase, timer, scope, timeout, deadline})
+  end
+
+  @doc false
+  def remaining_tool_time do
+    case Process.get(@phase) do
+      {_, _, _, _, deadline} -> max(deadline - System.monotonic_time(:millisecond), 0)
+      nil -> :infinity
     end
   end
 
@@ -566,14 +580,13 @@ defmodule ExAgent.Run.ToolBatch do
   # (`:not_executed`), and one stopped later may have (`:unknown`).
   def dispatch(owner, batch_ref, call_id) do
     case Process.get(@phase) do
-      {:admission, timer, scope, timeout} ->
+      {:admission, timer, scope, timeout, _deadline} ->
         send(owner, {:exagent_tool_dispatched, batch_ref, self(), call_id})
 
         receive do
           {^batch_ref, :dispatched, ^call_id} ->
             :timer.cancel(timer)
-            {:ok, timer} = :timer.kill_after(ExecutionScope.remaining_timeout(scope, timeout))
-            Process.put(@phase, {:effect, timer, scope, timeout})
+            arm_timer(:effect, scope, timeout)
             :ok
 
           {^batch_ref, :stopped, ^call_id} ->
@@ -585,7 +598,7 @@ defmodule ExAgent.Run.ToolBatch do
     end
   end
 
-  defp dispatched?, do: match?({:effect, _, _, _}, Process.get(@phase))
+  defp dispatched?, do: match?({:effect, _, _, _, _}, Process.get(@phase))
 
   defp tool_timeout(%Tool{timeout: timeout}, _default) when is_integer(timeout) and timeout > 0,
     do: timeout

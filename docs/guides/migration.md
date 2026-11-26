@@ -359,8 +359,8 @@ mix run -e 'Mix.Tasks.Exagent.Doctor.run(["--json", "--check-store", "--model", 
 ```
 
 Check for `store.postgres` with status `ok`. Doctor checks column read access,
-including the version 2 projection. Use the host conversation inventory for
-continuation-backed chats.
+including the version 2 projection, and the version 4 column and index.
+Use the host conversation inventory for continuation-backed chats.
 
 ### Optional PostgreSQL segments
 
@@ -450,11 +450,11 @@ intact. A malformed journal stops the backfill. Use the host's normal
 journal recovery procedure for that record. Stage enough time for one
 full read of the eligible C7 journals for each pass.
 
-To verify with Doctor, configure the running host with the same descriptor
-and run `Mix.Tasks.Exagent.Doctor.run(["--json", "--check-run-headers"])`.
-It checks the migration 4 column and index, then compares the headers with
-their validated journals across the table. Run it before resuming the writers
-for a complete migration check.
+To verify the schema with Doctor, configure the running host with the same
+descriptor and pass `--check-store`. A missing or unusable SQL 4 schema now
+fails this check. Pass `--check-run-headers` to also compare headers with
+their validated journals across the table. Run this before resuming the
+writers for a complete migration check.
 
 - A missing column or missing or invalid index returns
   `{:error, {:store_migration_required, 4}}` from C7 writes, run pages and header
@@ -518,10 +518,12 @@ and continuation domain errors separately. Persisted records require no rewrite.
 ### Phoenix chat and job integrations
 
 The installer and chat generator locate the installed `Agents` module by
-name. Keep an existing `Agents` module in its host-owned path. Generation
-locates the router by module too. Both Mix tasks now exit nonzero when
-Igniter reports issues or the user declines its changes. Check the exit code
-before continuing to migrations or other setup steps.
+name. Generation locates the router by module too and places new chat files
+alongside those modules. Generated tests mirror the host's directories.
+Existing generated modules can stay where they are. Both Mix tasks exit
+nonzero when Igniter reports issues or the user declines its changes. In a
+shell without a TTY, use `--dry-run` for a preview. Check the exit code before
+continuing to migrations or other setup steps.
 
 For a previously generated chat that uses TestModel, port the default codec
 selection in `Agents.Chat` from fresh output generated with `--model test`.
@@ -794,7 +796,9 @@ Match `{:error, {:operation_exists, id}}` for an existing reservation,
 mutation tools can forward an existing reservation or lost acknowledgement
 as `{:unknown, reason}`. Custom query tools can return a fixed
 `{:tool_error, message}` for an unavailable or unconfirmed observation,
-like `sandbox_read` and `sandbox_capture`.
+like `sandbox_read` and `sandbox_capture`. The generated queries cut off a
+slow backend at 5,000 ms or half the remaining tool budget, whichever is
+shorter. Keep custom backend reads within that budget.
 
 Use the original ID when reconciling. Destruction, eviction, expiry or
 restart can remove the local receipt and allow an ID to be reserved again.
@@ -972,8 +976,10 @@ Map successful HTTP statuses to `:ok` and failures to `{:error, reason}`.
 A raw `{:ok, response}` leaves delivery unconfirmed. Listen to
 `[:exagent, :eval, :online, :delivery]` for `:dispatched` and
 `:delivery_unconfirmed`, correlated to the grade by `:id`. Use
-`:discard` to count samples dropped before evaluation. Consume
-`:projection_version` in telemetry and
+`:discard` to count admitted samples that yield no published grade.
+The event uses `reason: :delivery_unconfirmed` when an export claim fails or
+times out. The queue keeps that identity in its bounded duplicate window.
+Consume `:projection_version` in telemetry and
 `exagent.evaluation.projection_version` in the LogRecord as the ExAgent
 projection version, independently of the evaluator version.
 [OTLP callback](testing.md#export-evaluation-logs)
@@ -1259,8 +1265,8 @@ accepted turns, including after restart.
 
 C7 handoff destinations support their own guardrails. Set
 `Handoff.new(policy: %{"id" => id, "version" => version}, ...)` to version
-a destination independently. Otherwise, version its rules with the
-continuation's `:policy` reference. Upgrade all continuation readers before
+a destination independently. Otherwise, version its rules with the root
+continuation's `:policy` reference at every depth. Upgrade all continuation readers before
 enabling destination guards. Earlier Frame 3 records with active runs
 resume under their original catalog. A Server can restore a settled
 legacy handoff and use the new policy on a fresh turn.

@@ -3,7 +3,7 @@ if Code.ensure_loaded?(Igniter) do
     @moduledoc false
     alias Igniter.Code.{Common, Function}
     alias Igniter.Libs.Ecto
-    alias Igniter.Project.{Application, Config, Deps}
+    alias Igniter.Project.{Application, Config, Deps, IgniterConfig}
     alias Igniter.Project.Module, as: ProjectModule
     alias Sourceror.Zipper
 
@@ -123,9 +123,14 @@ if Code.ensure_loaded?(Igniter) do
             bus: bus
           ]
 
-          template(i, "agents", ProjectModule.proper_location(i, agents), assigns,
-            on_exists: :error
-          )
+          {i, dir} = module_directory(i, Application.app_module(i))
+
+          path =
+            if dir,
+              do: Path.join(dir, "agents.ex"),
+              else: ProjectModule.proper_location(i, agents)
+
+          template(i, "agents", path, assigns, on_exists: :error)
         else
           i
         end
@@ -151,16 +156,15 @@ if Code.ensure_loaded?(Igniter) do
       host = ProjectModule.module_name_prefix(i)
 
       with "Chat" <- i.args.positional[:Chat],
-           {:ok, {i, _source, agents}} <- find_agents(i, host) do
-        generate_installed(i, host, agents, opts)
+           {:ok, {i, source, agents}} <- find_agents(i, host) do
+        generate_installed(i, host, Path.dirname(source.path), agents, opts)
       else
         {:error, i} -> Igniter.add_issue(i, "Run mix exagent.install first")
         _ -> Igniter.add_issue(i, "Expected mix exagent.gen.live Chat")
       end
     end
 
-    defp generate_installed(i, host, agents, opts) do
-      app = Application.app_name(i)
+    defp generate_installed(i, host, host_dir, agents, opts) do
       auth = Keyword.get(opts, :auth, true)
       scope = Module.concat([opts[:scope] || "#{inspect(host)}.Accounts.Scope"])
       {i, repos} = Ecto.list_repos(i)
@@ -177,7 +181,7 @@ if Code.ensure_loaded?(Igniter) do
           Igniter.add_issue(i, "Generate authentication first or explicitly pass --no-auth")
 
         repo = installed_repo(agents, repos) ->
-          generate(i, app, host, repo, auth, scope, opts)
+          generate(i, host, host_dir, repo, auth, scope, opts)
 
         true ->
           Igniter.add_issue(i, "Configure the installed Agents.repo/0 with a PostgreSQL Repo")
@@ -191,8 +195,10 @@ if Code.ensure_loaded?(Igniter) do
       end
     end
 
-    defp generate(i, app, host, repo, auth, scope, opts) do
+    defp generate(i, host, host_dir, repo, auth, scope, opts) do
+      app = Application.app_name(i)
       web = Igniter.Libs.Phoenix.web_module(i)
+      router = Module.concat(web, Router)
 
       assigns = [
         app: app,
@@ -204,48 +210,88 @@ if Code.ensure_loaded?(Igniter) do
         model: inspect(opts[:model] || "anthropic:claude-sonnet-5-5")
       ]
 
+      case module_directory(i, router) do
+        {i, nil} ->
+          Igniter.add_issue(i, "Could not find the Phoenix router #{inspect(router)}")
+
+        {i, web_dir} ->
+          i
+          |> chat_templates(host, web, host_dir, web_dir, assigns)
+          |> chat_migration(repo)
+          |> Config.configure_new(
+            "config.exs",
+            app,
+            [:exagent_chat],
+            Module.concat(host, Agents.Chat)
+          )
+          |> routes(router, auth)
+      end
+    end
+
+    defp module_directory(i, nil), do: {i, nil}
+
+    defp module_directory(i, module) do
+      case ProjectModule.find_module(i, module) do
+        {:ok, {i, source, _}} -> {i, Path.dirname(source.path)}
+        {:error, i} -> {i, nil}
+      end
+    end
+
+    defp chat_templates(i, host, web, host_dir, web_dir, assigns) do
+      host_tests = test_directory(i, host_dir)
+      web_tests = test_directory(i, web_dir)
+
       modules = [
-        {"chat", Module.concat(host, Chat)},
-        {"conversation", Module.concat(host, Chat.Conversation)},
-        {"agent", Module.concat(host, Agents.Chat)},
-        {"worker", Module.concat(host, Agents.ResumeWorker)},
-        {"index", Module.concat(web, ChatLive.Index)},
-        {"show", Module.concat(web, ChatLive.Show)},
-        {"chat_test", Module.concat(web, ChatLiveTest)},
-        {"worker_test", Module.concat(host, Agents.ResumeWorkerTest)}
+        {"chat", Module.concat(host, Chat), host_dir, "chat.ex"},
+        {"conversation", Module.concat(host, Chat.Conversation), host_dir,
+         "chat/conversation.ex"},
+        {"agent", Module.concat(host, Agents.Chat), host_dir, "agents/chat.ex"},
+        {"worker", Module.concat(host, Agents.ResumeWorker), host_dir, "agents/resume_worker.ex"},
+        {"index", Module.concat(web, ChatLive.Index), web_dir, "chat_live/index.ex"},
+        {"show", Module.concat(web, ChatLive.Show), web_dir, "chat_live/show.ex"},
+        {"chat_test", Module.concat(web, ChatLiveTest), web_tests, "chat_live_test.exs"},
+        {"worker_test", Module.concat(host, Agents.ResumeWorkerTest), host_tests,
+         "agents/resume_worker_test.exs"}
       ]
 
-      i =
-        Enum.reduce(modules, i, fn {name, module}, acc ->
-          kind = if String.ends_with?(name, "_test"), do: :test, else: :source_folder
-          template(acc, name, ProjectModule.proper_location(acc, module, kind), assigns)
-        end)
+      Enum.reduce(modules, i, fn {name, module, dir, file}, acc ->
+        case ProjectModule.find_module(acc, module) do
+          {:ok, {acc, _, _}} -> acc
+          {:error, acc} -> template(acc, name, Path.join(dir, file), assigns)
+        end
+      end)
+    end
 
-      i =
-        Ecto.gen_migration(i, repo, "create_exagent_chat_conversations",
-          on_exists: :skip,
-          timestamp: migration_timestamp(i, repo),
-          body: """
-          def change do
-            create table(:exagent_chat_conversations, primary_key: false) do
-              add :id, :uuid, primary_key: true
-              add :owner_id, :text, null: false
-              add :title, :text, null: false
-              timestamps()
-            end
-            create index(:exagent_chat_conversations, [:owner_id])
+    defp test_directory(i, dir) do
+      source_root =
+        i
+        |> IgniterConfig.get(:source_folders)
+        |> Enum.filter(&(dir == &1 or String.starts_with?(dir, &1 <> "/")))
+        |> Enum.max_by(&byte_size/1, fn -> nil end)
+
+      case source_root do
+        ^dir -> "test"
+        nil -> Path.join("test", dir)
+        root -> Path.join("test", Path.relative_to(dir, root))
+      end
+    end
+
+    defp chat_migration(i, repo) do
+      Ecto.gen_migration(i, repo, "create_exagent_chat_conversations",
+        on_exists: :skip,
+        timestamp: migration_timestamp(i, repo),
+        body: """
+        def change do
+          create table(:exagent_chat_conversations, primary_key: false) do
+            add :id, :uuid, primary_key: true
+            add :owner_id, :text, null: false
+            add :title, :text, null: false
+            timestamps()
           end
-          """
-        )
-
-      i
-      |> Config.configure_new(
-        "config.exs",
-        app,
-        [:exagent_chat],
-        Module.concat(host, Agents.Chat)
+          create index(:exagent_chat_conversations, [:owner_id])
+        end
+        """
       )
-      |> routes(Module.concat(web, Router), auth)
     end
 
     defp migration_timestamp(i, repo) do
@@ -328,10 +374,17 @@ if Code.ensure_loaded?(Igniter) do
     defp route_block?(_, _), do: false
 
     defp template(i, name, path, assigns, opts \\ [on_exists: :skip]) do
+      # Igniter relocates new modules during the write. Keep the host's paths
+      # for these templates without changing its .igniter.exs.
+      fixed_paths = [path | IgniterConfig.get(i, :dont_move_files)]
+      config = Keyword.put(i.assigns[:igniter_exs] || [], :dont_move_files, fixed_paths)
+
       template =
         :exagent |> :code.priv_dir() |> Path.join("templates/exagent.gen.live/#{name}.eex")
 
-      Igniter.copy_template(i, template, path, assigns, opts)
+      i
+      |> Igniter.assign(:igniter_exs, config)
+      |> Igniter.copy_template(template, path, assigns, opts)
     end
   end
 else

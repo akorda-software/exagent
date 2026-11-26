@@ -862,8 +862,8 @@ a fallback has up to `:timeout_ms` to report `:delivery_unconfirmed`.
 A Collector that receives an OTLP partial success still answers 200 and only
 logs the dropped records. When you post directly to a backend, treat a
 non-empty `partialSuccess` in its reply as an error.
-`:discard` describes a sample shed before evaluation. Queues without an
-OTLP callback produce no delivery event.
+`:discard` counts admitted samples that yield no published grade. Queues
+without an OTLP callback produce no delivery event.
 
 Telemetry uses `projection_version: 1` and the LogRecord uses the integer
 attribute `exagent.evaluation.projection_version`. The separate
@@ -931,10 +931,13 @@ reserved deadline.
 
 The job records `result_export = 'dispatched'` after telemetry and an
 optional exporter acknowledgement of `:ok`. A failure or interruption can
-leave the job in `sending` with telemetry or OTLP incomplete. The durable claim prevents
-automatic replay. The host's exporter owns Collector acceptance. A job that
-cannot confirm a grade can emit a discard. An unconfirmed dispatch after
-grading emits a delivery event and keeps its reservation.
+leave the job in `sending` with telemetry or OTLP incomplete. The durable claim
+prevents automatic replay. The host's exporter owns Collector acceptance.
+A job whose grade cannot be confirmed can emit a discard such as `:job_failed`.
+If the collector cannot confirm the export claim, it emits a discard with
+`reason: :delivery_unconfirmed`. The queue remembers the identity for its
+bounded duplicate window. An unconfirmed dispatch after a confirmed claim
+emits a delivery event and keeps the durable claim.
 
 See [Supported features and limits](support.md) for the supported configurations.
 

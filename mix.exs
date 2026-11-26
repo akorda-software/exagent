@@ -171,7 +171,7 @@ defmodule ExAgent.MixProject do
       groups_for_docs: [
         "Demand event delivery":
           &(&1.module == ExAgent.Server and &1.kind == :function and
-              &1.name in [:attach, :detach, :events_since]),
+              &1.name in [:attach, :detach, :events_since, :ack_events]),
         "PostgreSQL migrations":
           &(&1.module == ExAgent.Store.Postgres and &1.name in [:migrate, :migration_sql])
       ],

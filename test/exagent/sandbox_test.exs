@@ -352,6 +352,23 @@ defmodule ExAgent.SandboxTest do
     assert_confirmed_queries(continuation(start_store()))
   end
 
+  test "C7 confirms a timed-out read and capture with the reference backend" do
+    config = continuation(start_store())
+    backend = fake(self())
+    reader = %{query_agent(sandbox(backend), Sandbox.new_id()) | tool_timeout: 1_000}
+    :sys.suspend(backend)
+
+    try do
+      assert_query_errors(
+        reader,
+        config,
+        "The sandbox is unavailable. Try this query again later."
+      )
+    after
+      :sys.resume(backend)
+    end
+  end
+
   @tag :postgres
   test "C7 confirms sandbox query failures with PostgreSQL" do
     scope = "sandbox-queries-#{System.unique_integer([:positive])}"
@@ -431,26 +448,29 @@ defmodule ExAgent.SandboxTest do
           {sandbox, "unconfirmed",
            "The execution outcome is unconfirmed. Ask the host to reconcile this operation."}
         ] do
-      run = %{config | id: label}
       reader = query_agent(sandbox, id)
-
-      assert {:ok, %{output: "done"} = result} = ExAgent.run(reader, "look", continuation: run)
-
-      for tool <- ~w(sandbox_read sandbox_capture) do
-        assert %{status: :tool_error, content: ^message} =
-                 Enum.find(returns(result), &(&1.tool_name == tool))
-      end
-
-      assert {:ok, %{status: :completed, effects: effects}} = Continuation.get(run.store, run.id)
-
-      assert Enum.sort(for %{kind: :tool} = e <- effects, do: {e.tool_name, e.state, e.status}) ==
-               [
-                 {"sandbox_capture", :confirmed, :tool_error},
-                 {"sandbox_read", :confirmed, :tool_error}
-               ]
+      assert_query_errors(reader, %{config | id: label}, message)
     end
 
     assert {:error, {:result_unconfirmed, ^id}} = Sandbox.read(sandbox, id)
+  end
+
+  defp assert_query_errors(reader, config, message) do
+    assert {:ok, %{output: "done"} = result} = ExAgent.run(reader, "look", continuation: config)
+
+    for tool <- ~w(sandbox_read sandbox_capture) do
+      assert %{status: :tool_error, content: ^message} =
+               Enum.find(returns(result), &(&1.tool_name == tool))
+    end
+
+    assert {:ok, %{status: :completed, effects: effects}} =
+             Continuation.get(config.store, config.id)
+
+    assert Enum.sort(for %{kind: :tool} = e <- effects, do: {e.tool_name, e.state, e.status}) ==
+             [
+               {"sandbox_capture", :confirmed, :tool_error},
+               {"sandbox_read", :confirmed, :tool_error}
+             ]
   end
 
   defp query_agent(sandbox, id) do

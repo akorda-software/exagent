@@ -57,15 +57,26 @@ defmodule ExAgent.Eval.Online.Export do
   end
 
   def discard(sample, evaluator, version, reason) do
-    ExAgent.Telemetry.execute([:eval, :online, :discard], %{count: 1}, %{
-      projection_version: @projection_version,
-      scope: sample["scope"],
-      run_id: sample["run_id"],
-      source: sample["source"],
-      evaluator: evaluator.name,
-      evaluator_version: version,
-      reason: reason
-    })
+    discard(
+      %{
+        projection_version: @projection_version,
+        scope: sample["scope"],
+        run_id: sample["run_id"],
+        source: sample["source"],
+        evaluator: evaluator.name,
+        evaluator_version: version
+      },
+      reason
+    )
+  end
+
+  def discard(event, reason) do
+    metadata =
+      event
+      |> Map.take([:projection_version, :scope, :run_id, :source, :evaluator, :evaluator_version])
+      |> Map.put(:reason, reason)
+
+    ExAgent.Telemetry.execute([:eval, :online, :discard], %{count: 1}, metadata)
   end
 
   # OTLP/HTTP JSON LogRecord. The host owns the transport and resource

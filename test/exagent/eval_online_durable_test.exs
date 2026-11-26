@@ -251,6 +251,68 @@ defmodule ExAgent.EvalOnlineDurableTest do
     refute_received {:delivery, _}
   end
 
+  for delay <- [0, 3] do
+    @claim_delay delay
+
+    test "a failed export claim emits one discard and remembers the sample (delay=#{delay})",
+         ctx do
+      owner = self()
+
+      opts =
+        Keyword.merge(options(ctx),
+          timeout_ms: 1_000,
+          otel: fn _ -> send(owner, :export_attempted) end
+        )
+
+      pid = start_supervised!({Online, opts})
+      queue = Online.handle(pid)
+      agent = ExAgent.new(model: %Test{label: "confirmed"})
+      {:ok, %{run_id: run_id}} = result = ExAgent.run(agent, "task")
+      terminal = {:run, result}
+      assert {:ok, :enqueued} = Online.offer(queue, terminal)
+      assert [[%{"job_id" => job} = args]] = admitted(ctx.namespace)
+      refuse_export_claim(ctx.jobs, job, @claim_delay)
+      assert %{success: 1} = Oban.drain_queue(@oban, queue: :exagent_eval_test)
+      assert {:ok, %{status: :succeeded}} = Durable.status(ctx.jobs, job)
+
+      assert_receive {:discard, %{reason: :delivery_unconfirmed, run_id: ^run_id, source: "run"}},
+                     4_000
+
+      await_seen(pid)
+      assert {:ok, :duplicate} = Online.offer(queue, terminal)
+      assert [[^args]] = admitted(ctx.namespace)
+      assert is_nil(export_state(ctx.jobs, job))
+      refute_received {:discard, _}
+      refute_received {:result, _}
+      refute_received {:delivery, _}
+      refute_received :export_attempted
+    end
+  end
+
+  defp refuse_export_claim(jobs, id, delay) do
+    name = "refuse_eval_export_#{System.unique_integer([:positive])}"
+
+    TestRepo.query!("""
+    CREATE FUNCTION #{name}() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      PERFORM pg_sleep(#{delay});
+      RAISE EXCEPTION 'export claim refused';
+    END
+    $$
+    """)
+
+    TestRepo.query!("""
+    CREATE TRIGGER #{name} BEFORE UPDATE OF result_export ON exagent_jobs
+    FOR EACH ROW WHEN (NEW.scope = '#{jobs.scope}' AND NEW.id = '#{id}')
+    EXECUTE FUNCTION #{name}()
+    """)
+
+    on_exit(fn ->
+      TestRepo.query!("DROP TRIGGER #{name} ON exagent_jobs")
+      TestRepo.query!("DROP FUNCTION #{name}()")
+    end)
+  end
+
   test "the jobs migration installs the export marker and reservation index on existing rows",
        ctx do
     id = Durable.new_id()

@@ -9,6 +9,12 @@ authentication with `mix phx.gen.auth Accounts User users --live` if the app nee
 The authenticated routes live under `/chat`. Run the generated tests with
 `mix test` and configure the selected provider before starting a real chat.
 
+In a shell without a TTY, Igniter applies `--yes` automatically. Pass
+`--dry-run` to preview the changes. New chat modules follow the directories
+of the installed `Agents` module and the Phoenix router. The generated tests
+mirror those directories under `test/`. Rerunning the generator keeps existing
+modules in their current paths.
+
 The installer accepts `--repo`, `--pubsub` and `--table`. Without `--pubsub`,
 the generated `Agents.pubsub/0` reads the Endpoint's `:pubsub_server` from the
 application environment at runtime. The installer starts `ExAgent.Conversations`

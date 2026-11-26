@@ -37,20 +37,21 @@ The CLI loads the compiled host modules and leaves the host stopped.
 In an existing `iex -S mix` session, run
 `Mix.Tasks.Exagent.Doctor.run(["--json"])` to see local Server and Jobs
 owners, the Conversations registry, the ETS table owner and registered SQL
-Repos. For PostgreSQL, add `"--check-store"` to verify read access to the
-snapshot and header columns through the running Repo. A Store with
-`segments: true` also checks the fragment columns and the cascading
-reference. These checks read only the schema required by the supplied
-descriptor. Apply the DDL for
-[snapshot headers](migration.md#postgresql-snapshot-headers) and, for that
-configuration, [segments](migration.md#optional-postgresql-segments).
+Repos. For PostgreSQL, add `"--check-store"` to verify the snapshot schema
+and the SQL 4 column and index through the running Repo. A Store with
+`segments: true` also checks the fragment columns and the cascading reference.
+These checks use the supplied descriptor and read no stored bodies.
+`store.postgres` reports `store_migration_required` with version 4 when
+the C7 schema is missing.
+[Snapshot headers](migration.md#postgresql-snapshot-headers) ·
+[Segments](migration.md#optional-postgresql-segments) ·
+[Run header migration](migration.md#postgresql-continuation-run-headers)
 When enabling segments across replicas, run the round-trip check in the
 [migration guide](migration.md#optional-postgresql-segments).
-For C7, add `"--check-run-headers"` after the header backfill. This read-only
-check verifies the SQL 4 column and index and compares run headers with
-their journals. If `store.run_headers` reports `store_migration_required`,
-apply the version in its details. If it reports `run_header_missing` for
-a journal, its details locate that journal by namespace and logical ID.
+For C7, use `"--check-run-headers"` after the header backfill. This check also
+compares run headers with their journals and reports migration 4 issues in
+`store.run_headers`. If that row reports `run_header_missing`, its details
+locate the journal by namespace and logical ID.
 [Run header migration](migration.md#postgresql-continuation-run-headers)
 No model requests are made. Credential checks inspect environment presence.
 

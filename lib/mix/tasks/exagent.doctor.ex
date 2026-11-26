@@ -13,16 +13,15 @@ defmodule Mix.Tasks.Exagent.Doctor do
   Declare per-host targets under `config :my_app, :exagent_doctor`, using the same
   `:store` descriptor, `:conversations` supervisor name and `:mcp_finch` child
   options as the application. Compile the host before running the CLI.
-  An optional `--check-store` checks the snapshot and header columns through
-  an already running PostgreSQL Repo. It also checks the segment columns and
-  cascading reference for a Store configured with `segments: true`. These
-  queries validate the schema for the configured descriptor without probing
-  stored bodies. A successful check covers that descriptor on the connected
-  Repo. Verify that every Server, Session and durable Jobs worker with access
-  to a table that holds segmented bodies enables `segments: true`.
-  For C7, `--check-run-headers` verifies the PostgreSQL migration 4 column and
-  index, then compares stored headers with their journals across namespaces.
-  This check is read-only and its cost depends on the journal sizes.
+  An optional `--check-store` checks the snapshot schema and PostgreSQL
+  migration 4 column and index through an already running Repo. It also
+  checks the segment columns and cascading reference when `segments: true`.
+  These checks cover the configured descriptor without reading stored bodies.
+  Verify that every Server, Session and durable Jobs worker with access to a
+  table that holds segmented bodies enables `segments: true`.
+  For C7, `--check-run-headers` also compares stored headers with their journals
+  across namespaces. This check is read-only and its cost depends on the
+  journal sizes.
   See the troubleshooting guide.
 
   A missing required check exits nonzero. Optional packages and unverified

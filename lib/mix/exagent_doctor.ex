@@ -15,7 +15,15 @@ defmodule ExAgent.Mix.Doctor do
   def report(app, opts) do
     running = Enum.any?(Application.started_applications(), fn {name, _, _} -> name == app end)
     check_run_headers? = opts[:check_run_headers] == true
-    store = store_checks(opts[:store], opts[:check_store] == true or check_run_headers?, running)
+
+    probe =
+      cond do
+        check_run_headers? -> :run_headers
+        opts[:check_store] == true -> :store
+        true -> nil
+      end
+
+    store = store_checks(opts[:store], probe, running)
 
     checks =
       model_checks(opts[:model], opts[:profile]) ++
@@ -232,7 +240,7 @@ defmodule ExAgent.Mix.Doctor do
     [
       row(
         "store.ets",
-        availability(ready, running or probe),
+        availability(ready, running or not is_nil(probe)),
         "Supervise the Store.ETS owner for this table.",
         %{durability: :ephemeral}
       )
@@ -261,11 +269,11 @@ defmodule ExAgent.Mix.Doctor do
             "Use a Repo or {Repo, table: name, segments: boolean} with a valid table identifier."
           )
 
-        not probe ->
+        is_nil(probe) ->
           row(
             "store.postgres",
             :unverified,
-            "Run --check-store on the running host to check the configured snapshot and header columns."
+            "Run --check-store on the running host to verify the configured Store schema."
           )
 
         reachable.status != :ok ->
@@ -276,7 +284,7 @@ defmodule ExAgent.Mix.Doctor do
           )
 
         true ->
-          postgres_read(config, layout)
+          postgres_read(config, layout, probe)
       end
 
     [reachable, store]
@@ -311,15 +319,21 @@ defmodule ExAgent.Mix.Doctor do
     ArgumentError -> :invalid
   end
 
-  defp postgres_read(config, layout) do
-    if Store.Postgres.snapshot_schema_readable?(config) do
+  defp postgres_read(config, layout, probe) do
+    with true <- Store.Postgres.snapshot_schema_readable?(config),
+         :ok <- postgres_header_schema(config, probe) do
       row("store.postgres", :ok, "Retain the configured Repo and Store migrations.")
     else
-      failed_read(layout)
+      {:error, {:store_migration_required, 4}} -> missing_run_header_schema("store.postgres")
+      _ -> failed_read(layout)
     end
   catch
     _, _ -> failed_read(layout)
   end
+
+  # Explicit journal verification checks this same schema before reading rows.
+  defp postgres_header_schema(_config, :run_headers), do: :ok
+  defp postgres_header_schema(config, :store), do: Store.Postgres.check_run_header_schema(config)
 
   defp failed_read(layout) do
     migration =
@@ -362,14 +376,8 @@ defmodule ExAgent.Mix.Doctor do
   defp run_header_result(:ok, _),
     do: row("store.run_headers", :ok, "Keep writing continuations through the Store.")
 
-  defp run_header_result({:error, {:store_migration_required, 4}}, Store.Postgres) do
-    row(
-      "store.run_headers",
-      :missing,
-      "Apply PostgreSQL Store migration 4, then run Store.Postgres.rebuild_run_headers/1.",
-      %{reason: :store_migration_required, version: 4}
-    )
-  end
+  defp run_header_result({:error, {:store_migration_required, 4}}, Store.Postgres),
+    do: missing_run_header_schema("store.run_headers")
 
   defp run_header_result({:error, {:run_header_missing, %{namespace: namespace, id: id}}}, mod) do
     row("store.run_headers", :missing, run_header_rebuild_action(mod), %{
@@ -387,6 +395,15 @@ defmodule ExAgent.Mix.Doctor do
 
   defp run_header_result({:error, _}, _),
     do: row("store.run_headers", :missing, "Check journal readability and the configured Store.")
+
+  defp missing_run_header_schema(id) do
+    row(
+      id,
+      :missing,
+      "Apply PostgreSQL Store migration 4, then run Store.Postgres.rebuild_run_headers/1.",
+      %{reason: :store_migration_required, version: 4}
+    )
+  end
 
   defp run_header_rebuild_action(Store.Postgres),
     do: "Run Store.Postgres.rebuild_run_headers/1 with the configured descriptor."

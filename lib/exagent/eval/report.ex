@@ -29,8 +29,8 @@ defmodule ExAgent.Eval.Report do
   grading errors once. `summary.errors` counts failed target runs.
 
   `summary.all_skipped_runs` counts successful target runs in which at least
-  one evaluator was configured and every evaluator skipped. These runs count
-  toward `passed`.
+  one evaluator was configured and every evaluator skipped. These runs neither
+  pass nor count toward `grading_coverage.scored`.
 
   `summary.paused_runs` counts attempts that returned successfully with status
   `:paused`. Their evaluators can score whether the pause was expected.

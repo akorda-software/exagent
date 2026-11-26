@@ -2,6 +2,7 @@ defmodule ExAgent.Sandbox.Tools do
   @moduledoc false
   alias ExAgent.{Jobs, Model, Options, Sandbox, Tool}
   alias ExAgent.Continuation.ToolEvidence
+  alias ExAgent.Run.ToolBatch
   alias ExAgent.Sandbox.Binding
 
   @operation_id %{"type" => "string", "pattern" => "^tool-[0-9a-f]{64}$", "maxLength" => 69}
@@ -12,6 +13,7 @@ defmodule ExAgent.Sandbox.Tools do
     "truncated" => %{"type" => "boolean"}
   }
   @result_wait_overhead 12_000
+  @query_timeout 5_000
 
   def build(sandbox, opts) do
     opts = Options.validate!(opts, "Sandbox.tools", jobs: nil, model: nil)
@@ -49,7 +51,7 @@ defmodule ExAgent.Sandbox.Tools do
         description: "Get a confirmed execution's bounded text and exit status in this scope.",
         parameters_json_schema: ref,
         result_schema: object(Map.put(@receipt, "text", %{"type" => "string"})),
-        call: fn _, %{"operation_id" => id} -> tool_result(Sandbox.read(sandbox, id)) end
+        call: fn _, %{"operation_id" => id} -> query(sandbox, :read, id) end
       )
     ]
 
@@ -151,8 +153,40 @@ defmodule ExAgent.Sandbox.Tools do
 
   defp capture(sandbox, model, id) do
     if images?(model),
-      do: tool_result(Sandbox.capture(sandbox, id)),
+      do: query(sandbox, :capture, id),
       else: {:tool_error, "The model profile does not accept image tool results."}
+  end
+
+  defp query(sandbox, action, id) do
+    timeout =
+      case ToolBatch.remaining_tool_time() do
+        :infinity -> @query_timeout
+        # Leave time to confirm the query outcome before the tool task expires.
+        remaining -> min(@query_timeout, div(remaining, 2))
+      end
+
+    result =
+      if timeout > 0 do
+        [reply] =
+          Task.Supervisor.async_stream_nolink(
+            ExAgent.TaskSupervisor,
+            [id],
+            &apply(Sandbox, action, [sandbox, &1]),
+            max_concurrency: 1,
+            timeout: timeout,
+            on_timeout: :kill_task
+          )
+          |> Enum.to_list()
+
+        case reply do
+          {:ok, result} -> result
+          {:exit, _} -> {:error, {:unavailable, id}}
+        end
+      else
+        {:error, {:unavailable, id}}
+      end
+
+    tool_result(result)
   end
 
   defp images?(%_{} = model), do: Model.profile(model).supports_image_tool_results == true
