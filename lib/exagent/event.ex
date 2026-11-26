@@ -54,9 +54,9 @@ defmodule ExAgent.Event do
       :server_request_queued · :server_request_cancelled · :server_stopped
       :approval_decided · :deferred_result_supplied
 
-  Queued and cancelled keyed turns carry the reserved ID from the admission
-  receipt in both `run_id` and `root_run_id`. These fields are nil for unkeyed
-  turns that have never started. A queued cancellation carries
+  Queued and cancelled turns, with or without an idempotency key, carry the
+  reserved ID from the admission receipt in both `run_id` and `root_run_id`,
+  even if they never start. A queued cancellation carries
   `payload.status: :cancelled_before_start`.
 
   `:session`

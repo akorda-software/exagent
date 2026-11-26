@@ -451,9 +451,9 @@ without a reply. The ID is the one you supplied or the one generated before
 sending, so it matches the turn's events if it runs. Check correlated events or
 confirmed state before resending.
 When a request enters the queue, subscribers receive `:server_request_queued`
-with its `request_id`, a nil `run_id` and `payload.position` (`:back` for
-`send_message/3`, `:front` for `steer/3`). The same `request_id` identifies
-the run when it starts. After reconnecting, replay the missed events with
+with its `request_id`, the reserved `run_id` and `payload.position` (`:back` for
+`send_message/3`, `:front` for `steer/3`). The same `request_id` and `run_id`
+identify the run when it starts. After reconnecting, replay the missed events with
 `Server.events_since/2` (below) or read `Server.history/1`,
 `Server.health/1` or confirmed Store data.
 
