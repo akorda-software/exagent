@@ -111,7 +111,10 @@ defmodule ExAgent.ToolEvidenceProducerTest do
                "media-leaf" => observation["usage"]
              }
 
-      assert {:ok, %{cost_cents: 2.5, usage_status: :partial}} = ExecutionScope.snapshot(root)
+      # Price coverage is independent of token coverage (UsageCoverage): a known
+      # estimate with no reported counters keeps usage unknown and cost known.
+      assert {:ok, %{cost_cents: 2.5, cost_status: :known, usage_status: :unknown}} =
+               ExecutionScope.snapshot(root)
     after
       ExecutionScope.stop(root)
     end
