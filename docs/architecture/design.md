@@ -129,7 +129,7 @@ Criterios para congelar la 3.0.0:
 | `Tool`, `Tools`/`deftool`, `RunContext`, `Permissions`, `UsageLimits` | Pública estable. |
 | `Capability` (v2, K4), `ModelRequest` y las piezas incluidas (`Tool.Search`, `OutputLimit`, `RepeatGuard`, `Judge`, `Advisor`) | Pública estable. |
 | `Server`, `Session`, `PubSub`, `Event`, `Session.TurnPolicy` | Pública estable. La entrega por demanda se apoya en `Server.attach/3`, lectura por cursor y recuperación de historia. [Guía](../guides/runtime-and-events.md#read-conversation-events-on-demand) |
-| `Store`, `Store.ETS`, `Store.Postgres` | Pública estable para snapshots y operaciones de administración documentadas. La migración v3 y `segments: true` activan el layout segmentado. SQL 4 habilita escrituras C7 y páginas de runs. [Migración](../guides/migration.md#postgresql-continuation-run-headers) |
+| `Store`, `Store.ETS`, `Store.Postgres` | Pública estable para snapshots y operaciones de administración documentadas. La migración v3 y `segments: true` activan el layout segmentado. SQL 4 habilita escrituras C7 y páginas de runs. SQL 5 habilita los recibos indexados. [Migración](../guides/migration.md#postgresql-turn-admission-receipts) |
 | `Continuation`, `Continuation.ApprovalRequest`, `Continuation.DeferredCall` | Pública estable. Bandeja, decisiones y reconciliación. |
 | `Jobs`, `Jobs.Durable`, `Memory`, `Compaction`, `Skills` | Pública estable. Jobs durables requieren la integración Oban y PostgreSQL. |
 | `MCP.Client`, `MCP.Server`, `MCP.Server.Plug`, códec de `MCP.Protocol` | Pública estable en los perfiles descritos por la [guía MCP](../guides/mcp.md). |
@@ -1478,6 +1478,14 @@ códecs y autorización; el registro solo contiene datos y evidencia.
   Con `segments: true` verifica en `pg_attribute` las tres columnas y sus
   tipos. Exige la referencia validada al padre con borrado en cascada. La
   comprobación cubre el esquema que exige el descriptor consultado.
+- SQL 5 reserva una fila de watermark por conversación y una fila por
+  recibo, con índice de vencimiento. El escritor bloquea el watermark y
+  lee el recibo en una sentencia posterior. Confirma la escritura y la
+  poda en la misma transacción. Una consulta sin expiración usa una sola
+  sentencia y lee el watermark y el recibo en la misma vista MVCC.
+  ETS indexa las filas por clave y los vencimientos bajo su propietario.
+  Los dos lectores admiten diarios v1/v2 y los convierten en la primera
+  mutación. Doctor verifica las columnas, el índice y el vínculo de SQL 5.
 - El borrado de snapshots en PostgreSQL valida el cuerpo de texto bajo bloqueo
   y condiciona el DELETE a ese mismo cuerpo. Las consultas que leen, comparan
   o borran el cuerpo se ejecutan sin log ni telemetría de Ecto.
@@ -1815,6 +1823,10 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
   Las transiciones siguientes conservan las posiciones del prefijo
   confirmado. El Writer puede omitir las filas si falta espacio para el
   checkpoint. Un reintento usa el mismo comando despachado.
+- El CAS de cancelación dirigida de Frame 3 recorta el turno con la historia
+  decodificada durante la validación del registro. Conserva las filas
+  aceptadas del prefijo y el diario de efectos. Valida el snapshot candidato
+  antes de confirmar la revisión y su recibo.
 - PostgreSQL puede activar el esquema v3 y `segments: true`. La fila CAS
   conserva un manifiesto ordenado con SHA-256 del JSON completo. Cada
   referencia pertenece a la clave física del padre. El mismo commit escribe
@@ -2627,6 +2639,25 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-26 — Recibos indexados y recorte C7 bajo el CAS (ola 22, carga 3–4)
+
+- **Problema.** El coste de lectura y escritura crecía con todo el diario
+  de admisión. Cancelar un turno de Frame 3 volvía a decodificar la historia.
+- **Decisión.** Una fila por recibo y un watermark por conversación.
+  PostgreSQL los confirma en la misma transacción. El reductor reutiliza
+  la historia validada para retirar el sufijo provisional.
+- **Alternativas.** Un diario en la fila raíz arrastra el coste proporcional
+  a todos los recibos. Separar el sufijo en el snapshot requiere una
+  representación nueva. El recorte dentro del CAS usa el snapshot vigente.
+- **Impacto y migración.** Aplicar SQL 5 antes del corte de escritores.
+  Los diarios v1/v2 se leen y se convierten en su primera mutación.
+  La cancelación conserva el historial previo y el acuse de los efectos.
+  [Migración](../guides/migration.md#postgresql-turn-admission-receipts)
+- **Evidencia.** PostgreSQL 17.4 privado y ETS cubren el CAS y los recibos
+  legados. La sonda de 32 conversaciones mide 398 B de JSON por
+  cancelación con 1 o 128 recibos vivos. La sonda C7 aísla el decode repetido
+  y mide el CAS inline y segmentado con 200 mensajes aceptados.
 
 ### 2026-11-26 — Plazo y saturación de activación (ola 22, auditoría 6)
 

@@ -497,6 +497,13 @@ recorded expiry. Successful new admissions, queued cancellations and expiry resp
 atomically advance the clock watermark and reclaim expired entries. The
 watermark also applies if the clock moves backwards.
 
+In an offline PostgreSQL 17.4 probe with 32 conversations and a pool of 16,
+an indexed cancellation wrote 398 B of JSON with either 1 or 128 live
+receipts per conversation (previously 478 B and 37,308 B). The median
+p95 for abort and receipt lookup was 5.37/0.80 ms with one live receipt
+and 2.90/1.02 ms with 128, compared with 5.48/0.84 and 13.22/4.66 ms.
+[PostgreSQL receipt migration](migration.md#postgresql-turn-admission-receipts)
+
 Without a continuation, receipts live in the Server process, including when a
 snapshot Store saves history. A missing process-local receipt returns
 `{:error, :receipt_not_durable}`. Reusing the key after owner replacement can

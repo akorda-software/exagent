@@ -43,6 +43,9 @@ run headers before enabling the new operator pages. Apply the schema to
 every C7 writer's table before switching writers.
 [Run header migration](#postgresql-continuation-run-headers)
 
+For keyed admission on PostgreSQL, also apply Store schema version 5 before
+switching writers. [Receipt migration](#postgresql-turn-admission-receipts)
+
 ### Register per-tenant limiters
 
 Applications can use `{:via, Registry, {registry, tenant_id}}` in the
@@ -409,7 +412,7 @@ def down do
 end
 ```
 
-The single-task `Store.Postgres.migrate/2` helper installs versions 1, 2 and 4. Version 2 builds a
+The single-task `Store.Postgres.migrate/2` helper installs versions 1, 2, 4 and 5. Version 2 builds a
 stored generated revision column and a partial B-tree over physical keys. Allow
 time and disk space for a locked table rewrite and index build. Existing
 snapshot bytes, revision values and database timestamps stay intact. The
@@ -574,6 +577,34 @@ run `ExAgent.Store.ETS.rebuild_run_headers(table)` on the owner and use
 `verify_run_headers/1` or Doctor to check them. The ETS verifier uses the same
 identity-bearing error for a journal without its header. Point reads and
 recovery continue to use the journal formats from 2.x and earlier 3.0 candidates.
+
+### PostgreSQL turn admission receipts
+
+Apply Store schema version 5 to each table used by a PostgreSQL C7 Server
+that accepts keyed turns or Jobs notices. Rerun `mix exagent.install` with
+the existing Repo and table options, or use the following in a locked Ecto
+migration.
+
+```elixir
+def up do
+  Enum.each(ExAgent.Store.Postgres.migration_sql(:up, version: 5, table: @table), &execute/1)
+end
+
+def down do
+  Enum.each(ExAgent.Store.Postgres.migration_sql(:down, version: 5, table: @table), &execute/1)
+end
+```
+
+Run Doctor with `--check-store` against the running Repo. It checks the receipt
+columns, expiry index and cascading reference without reading receipts.
+Receipt operations return `{:error, {:store_migration_required, 5}}` if the
+columns are missing.
+
+Switch all owners of the table together. The Store reads v1 and v2 admission
+journals directly. Its first mutation for a conversation moves live receipts
+into individual rows and commits the watermark in the same transaction.
+Include the whole table in backups. The version 5 down migration rejects
+tables that hold indexed receipts or their watermarks.
 
 ### Use the public Store APIs
 

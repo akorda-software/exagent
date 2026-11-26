@@ -273,7 +273,9 @@ defmodule ExAgent.ServerAdmissionTest do
       "entries" => %{elem(key, 1) => Map.put(row, "expires", 10)}
     }
 
-    assert {:ok, ^legacy} = Admission.decode(Admission.encode(legacy, "scope"), "scope")
+    assert {:ok, {:legacy, ^legacy}} =
+             Admission.decode_state(Admission.encode(legacy, "scope"), "scope")
+
     wrong = {:cancel, %{row | "run_id" => "different"}, :cancelled}
 
     assert {{:error, :idempotency_conflict}, ^legacy} =
@@ -285,10 +287,11 @@ defmodule ExAgent.ServerAdmissionTest do
     assert %{"expires" => 10, "cancellation" => %{"reason" => "cancelled", "revision" => 2}} =
              cancelled
 
-    assert {:ok, ^next} = Admission.decode(Admission.encode(next, "scope"), "scope")
+    assert {:ok, {:legacy, ^next}} =
+             Admission.decode_state(Admission.encode(next, "scope"), "scope")
 
     assert {:error, :invalid_record} =
-             Admission.decode(Admission.encode(%{next | "version" => 1}, "scope"), "scope")
+             Admission.decode_state(Admission.encode(%{next | "version" => 1}, "scope"), "scope")
 
     assert {{:ok, {:existing, ^cancelled}}, ^next} =
              Admission.apply_action(next, key, {:cancel, row, :superseded}, 9)
@@ -981,8 +984,83 @@ defmodule ExAgent.ServerAdmissionTest do
     persistence
   end
 
+  test "ETS upgrades a v2 admission and indexes each live receipt without rewriting its siblings" do
+    table = __MODULE__.IndexedReceipts
+    start_supervised!({Store.ETS, name: table})
+    scope = {"tenant", "conversation"}
+    {:ok, physical} = ExAgent.RuntimeIdentity.key("tenant", :agent, "conversation")
+    now = System.system_time(:millisecond)
+    expires = now + 86_400_000
+    first = String.duplicate("a", 64)
+    second = String.duplicate("b", 64)
+    identity = %{"fingerprint" => first, "request_id" => "request", "run_id" => "run"}
+    claim = {:claim, identity, 3}
+    row = Map.put(identity, "expires", expires)
+    cancelled = Map.put(row, "cancellation", %{"reason" => "stopped", "revision" => 2})
+    legacy = %{"version" => 2, "floor" => now, "entries" => %{first => cancelled, second => row}}
+    :ets.insert(table, {{:admission, physical}, Admission.encode(legacy, physical)})
+
+    assert {:ok, {:existing, ^cancelled}} =
+             Store.ETS.turn_admission(table, scope, {expires, first}, :lookup)
+
+    assert {:ok, {:existing, closed_second}} =
+             Store.ETS.turn_admission(
+               table,
+               scope,
+               {expires, second},
+               {:cancel, identity, :cancelled}
+             )
+
+    assert closed_second["cancellation"] == %{"reason" => "cancelled", "revision" => 2}
+
+    assert [{{:admission_receipt, ^physical, ^first}, ^expires, ^cancelled}] =
+             :ets.lookup(table, {:admission_receipt, physical, first})
+
+    assert [{{:admission_receipt, ^physical, ^second}, ^expires, ^closed_second}] =
+             :ets.lookup(table, {:admission_receipt, physical, second})
+
+    assert {:ok, {:existing, ^cancelled}} =
+             Store.ETS.turn_admission(
+               table,
+               scope,
+               {expires, first},
+               {:cancel, identity, :cancelled}
+             )
+
+    assert {:error, :receipt_limit} =
+             Store.ETS.turn_admission(
+               table,
+               scope,
+               {expires, String.duplicate("c", 64)},
+               put_elem(claim, 2, 2)
+             )
+  end
+
+  test "an indexed ETS receipt expires with its watermark across a clock rewind" do
+    table = :ets.new(:admission_expiry, [:ordered_set])
+    digest = String.duplicate("a", 64)
+    key = {10, digest}
+    identity = %{"fingerprint" => digest, "request_id" => "r", "run_id" => "run"}
+    claim = {:claim, identity, 1}
+
+    access = fn key, action, now ->
+      Store.ETS.Admissions.access(table, {:admission, "chat"}, key, action, fn -> now end)
+    end
+
+    assert {:ok, {:new, _}} = access.(key, claim, 1)
+    assert {:ok, {:existing, terminal}} = access.(key, {:cancel, identity, :cancelled}, 2)
+    assert {:ok, {:existing, ^terminal}} = access.(key, :lookup, 9)
+
+    assert {:error, :idempotency_expired} =
+             access.({10, String.duplicate("b", 64)}, :lookup, 10)
+
+    assert :ets.lookup(table, {:admission_receipt, "chat", digest}) == []
+    assert {:error, :idempotency_expired} = access.(key, claim, 9)
+    assert {:ok, {:new, _}} = access.({12, digest}, claim, 11)
+  end
+
   @tag :postgres
-  test "Postgres commits the expiry watermark and pruning before answering a lookup" do
+  test "Postgres indexes the live v1 receipt and commits the watermark before answering expiry" do
     opts =
       opts(self()) ++ [continuation: config(:durable), store: {Store.Postgres, ExAgent.TestRepo}]
 
@@ -1015,9 +1093,102 @@ defmodule ExAgent.ServerAdmissionTest do
                physical
              ])
 
-    assert {:ok, %{"floor" => floor, "entries" => entries}} = Admission.decode(bytes, scope)
+    assert %{"version" => 3, "conversation" => ^scope, "floor" => floor} = Jason.decode!(bytes)
     assert floor >= elem(expired, 0)
-    assert Map.keys(entries) == [live]
+
+    assert [[^live_expiry, stored]] =
+             ExAgent.TestRepo.query!(
+               "SELECT admission_expires_at, data FROM exagent_snapshots WHERE admission_scope = $1",
+               [physical]
+             ).rows
+
+    assert Jason.decode!(stored) == Map.put(row, "expires", live_expiry)
+  end
+
+  @tag :postgres
+  test "Postgres keeps a legacy terminal, races one fresh claimant, and rejects a receipt rollback" do
+    repo = ExAgent.TestRepo
+    table = "indexed_admissions_#{System.unique_integer([:positive])}"
+    :ok = Store.Postgres.migrate(repo, table)
+    on_exit(fn -> repo.query!("DROP TABLE #{table}") end)
+    config = {repo, table: table}
+    scope = {"tenant", "conversation"}
+    {:ok, encoded} = ExAgent.RuntimeIdentity.key("tenant", :agent, "conversation")
+    physical = "admission:" <> encoded
+    expires = System.system_time(:millisecond) + 86_400_000
+    first = String.duplicate("a", 64)
+    second = String.duplicate("b", 64)
+    identity = %{"fingerprint" => first, "request_id" => "request", "run_id" => "run"}
+    admitted = Map.put(identity, "expires", expires)
+    cancelled = Map.put(admitted, "cancellation", %{"reason" => "stopped", "revision" => 2})
+    prior = %{"version" => 2, "floor" => 0, "entries" => %{first => cancelled}}
+
+    repo.query!("INSERT INTO #{table} (key, data) VALUES ($1, $2)", [
+      physical,
+      Admission.encode(prior, encoded)
+    ])
+
+    assert {:ok, {:existing, ^cancelled}} =
+             Store.Postgres.turn_admission(config, scope, {expires, first}, :lookup)
+
+    claim = fn ->
+      Store.Postgres.turn_admission(config, scope, {expires, second}, {:claim, identity, 2})
+    end
+
+    a = Task.async(claim)
+    b = Task.async(claim)
+
+    assert Enum.sort([Task.await(a), Task.await(b)]) ==
+             [{:ok, {:existing, admitted}}, {:ok, {:new, admitted}}]
+
+    before =
+      repo.query!("SELECT key, data, xmin::text FROM #{table} WHERE admission_scope = $1", [
+        physical
+      ]).rows
+      |> Map.new(fn [key, bytes, xmin] -> {key, {Jason.decode!(bytes), xmin}} end)
+
+    assert map_size(before) == 2
+
+    assert {:error, :idempotency_conflict} =
+             Store.Postgres.turn_admission(config, scope, {expires, second}, {
+               :cancel,
+               %{identity | "run_id" => "different-run"},
+               :cancelled
+             })
+
+    assert {:ok, {:existing, new_terminal}} =
+             Store.Postgres.turn_admission(
+               config,
+               scope,
+               {expires, second},
+               {:cancel, identity, :cancelled}
+             )
+
+    assert new_terminal["cancellation"] == %{"reason" => "cancelled", "revision" => 2}
+
+    assert {:ok, {:existing, ^cancelled}} =
+             Store.Postgres.turn_admission(config, scope, {expires, first}, :lookup)
+
+    for [key, bytes, xmin] <-
+          repo.query!("SELECT key, data, xmin::text FROM #{table} WHERE admission_scope = $1", [
+            physical
+          ]).rows,
+        Jason.decode!(bytes) == cancelled do
+      assert before[key] == {cancelled, xmin}
+    end
+
+    [down] = Store.Postgres.migration_sql(:down, version: 5, table: table)
+    assert {:error, %{postgres: %{message: message}}} = repo.query(down, [])
+    assert message =~ "still holds admission data"
+
+    repo.query!("DELETE FROM #{table} WHERE key = $1", [physical])
+    assert [[0]] = repo.query!("SELECT count(*) FROM #{table}").rows
+
+    assert {:error, :idempotency_expired} =
+             Store.Postgres.turn_admission(config, scope, {0, first}, :lookup)
+
+    assert [[nil]] = repo.query!("SELECT admission_scope FROM #{table}").rows
+    assert {:error, %{postgres: %{message: ^message}}} = repo.query(down, [])
   end
 
   test "snapshot history restores but a missing process receipt cannot establish non-delivery" do

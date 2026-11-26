@@ -38,12 +38,12 @@ defmodule ExAgent.Continuation.Transition do
          {:ok, command} <- command(command),
          true <- Record.timestamp?(now),
          {:ok, digest} <- digest(key, expected, command),
-         :ok <- current_valid(current, key),
+         {:ok, history} <- current_history(current, key, command),
          :ok <- lifetime(current, command) do
       case receipt(current, command, digest) do
         {:ok, receipt} -> {:ok, {%{record: current, receipt: receipt, replayed: true}, nil}}
         {:error, _} = error -> error
-        :new -> change(current, key, expected, command, digest, now)
+        :new -> change(current, key, expected, command, digest, now, history)
       end
     else
       false -> {:error, :invalid_time}
@@ -84,8 +84,19 @@ defmodule ExAgent.Continuation.Transition do
     do:
       if(current["record_id"] == command["record_id"], do: :ok, else: {:error, :record_mismatch})
 
-  defp current_valid(nil, _), do: :ok
-  defp current_valid(current, key), do: Record.validate(current, key)
+  defp current_history(nil, _, _), do: {:ok, nil}
+
+  defp current_history(
+         %{"execution" => %{"progress" => %{"runtime" => %{"frame_version" => 3}}}} = current,
+         key,
+         %{"operation" => "cancel", "payload" => %{"run_id" => _}}
+       ),
+       do: Record.validate_with_history(current, key)
+
+  defp current_history(current, key, _) do
+    with :ok <- Record.validate(current, key), do: {:ok, nil}
+  end
+
   defp receipt(nil, _, _), do: :new
 
   defp receipt(current, command, digest) do
@@ -96,7 +107,7 @@ defmodule ExAgent.Continuation.Transition do
     end
   end
 
-  defp change(nil, key, :absent, %{"operation" => operation, "payload" => p} = c, digest, now)
+  defp change(nil, key, :absent, %{"operation" => operation, "payload" => p} = c, digest, now, _)
        when operation in ~w(create create_cancelled) do
     with true <- Record.exact?(p, ~w(snapshot execution)),
          {:ok, execution} <-
@@ -127,9 +138,9 @@ defmodule ExAgent.Continuation.Transition do
     end
   end
 
-  defp change(nil, _, _, _, _, _), do: {:error, :not_found}
+  defp change(nil, _, _, _, _, _, _), do: {:error, :not_found}
 
-  defp change(current, key, expected, c, digest, now) do
+  defp change(current, key, expected, c, digest, now, history) do
     cond do
       current["revision"] !== expected ->
         {:error, :conflict}
@@ -144,7 +155,7 @@ defmodule ExAgent.Continuation.Transition do
         {:error, :receipt_limit}
 
       true ->
-        with {:ok, changed} <- reduce_command(current, c, now),
+        with {:ok, changed} <- reduce_command(current, c, now, history),
              :ok <- budget_not_regressed(current, changed, c["operation"]),
              :ok <- approvals_not_regressed(current, changed, c["operation"]),
              :ok <- HandoffJournal.preserve(current, changed, c["operation"]),
@@ -157,6 +168,12 @@ defmodule ExAgent.Continuation.Transition do
         end
     end
   end
+
+  defp reduce_command(r, %{"operation" => "cancel", "payload" => payload}, _, history)
+       when is_list(history),
+       do: cancel(r, payload, history)
+
+  defp reduce_command(r, command, now, _history), do: reduce_command(r, command, now)
 
   defp reduce_command(
          %{"execution" => %{"progress" => %{"runtime" => %{"frame_version" => version}}}} = r,
@@ -886,19 +903,19 @@ defmodule ExAgent.Continuation.Transition do
        else: {:error, :active_or_retained}
   end
 
-  defp reduce(r, "cancel", p, _now) do
+  defp reduce(r, "cancel", p, _now), do: cancel(r, p, nil)
+  defp reduce(_, _, _, _), do: {:error, :invalid_transition}
+
+  defp cancel(r, p, history) do
     if cancellable?(r, r["execution"], p) do
-      with {:ok, r} <- discard_provisional_turn(r, p) do
-        e = close_deferrals(r["execution"])
-        e = put_in(e["progress"], Budget.abandon(e["progress"]))
-        {:ok, put_execution(r, release(e, close_state(e, "cancelled")))}
-      end
+      r = discard_provisional_turn(r, history)
+      e = close_deferrals(r["execution"])
+      e = put_in(e["progress"], Budget.abandon(e["progress"]))
+      {:ok, put_execution(r, release(e, close_state(e, "cancelled")))}
     else
       {:error, :invalid_transition}
     end
   end
-
-  defp reduce(_, _, _, _), do: {:error, :invalid_transition}
 
   defp cancellable?(_, %{"state" => state} = e, p) when p == %{},
     do: state in ~w(ready claimed pending) or closable_workflow_uncertainty?(e)
@@ -949,39 +966,37 @@ defmodule ExAgent.Continuation.Transition do
              }
            }
          } = record,
-         %{"run_id" => _}
+         messages
        )
-       when is_binary(encoded) and is_integer(index) and index >= 0 do
-    with {:ok, messages} <- Message.from_json(encoded) do
-      case Enum.split(messages, index) do
-        {_, []} ->
-          {:ok, record}
+       when is_list(messages) and is_binary(encoded) and is_integer(index) and index >= 0 do
+    case Enum.split(messages, index) do
+      {_, []} ->
+        record
 
-        {accepted, _} ->
-          snapshot =
-            snapshot
-            |> Map.put("message_history", Message.to_json(accepted))
-            |> Map.update("revision", 1, &(&1 + 1))
+      {accepted, _} ->
+        snapshot =
+          snapshot
+          |> Map.put("message_history", Message.to_json(accepted))
+          |> Map.update("revision", 1, &(&1 + 1))
 
-          snapshot =
-            case snapshot["accepted_rows"] do
-              [_ | _] = rows ->
-                Map.put(
-                  snapshot,
-                  "accepted_rows",
-                  Enum.take_while(rows, fn [pos, _] -> pos < index end)
-                )
+        snapshot =
+          case snapshot["accepted_rows"] do
+            [_ | _] = rows ->
+              Map.put(
+                snapshot,
+                "accepted_rows",
+                Enum.take_while(rows, fn [pos, _] -> pos < index end)
+              )
 
-              _ ->
-                snapshot
-            end
+            _ ->
+              snapshot
+          end
 
-          {:ok, %{record | "snapshot" => snapshot}}
-      end
+        %{record | "snapshot" => snapshot}
     end
   end
 
-  defp discard_provisional_turn(record, _), do: {:ok, record}
+  defp discard_provisional_turn(record, _), do: record
 
   # An open external deferral may still take effect: closing its run leaves the
   # effect unconfirmed. An input deferral only waited for a datum.

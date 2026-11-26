@@ -12,6 +12,8 @@ defmodule ExAgent.Server.Admission do
   @cancellation_reasons [:cancelled, :stopped, :superseded]
   @encoded_cancellation_reasons Enum.map(@cancellation_reasons, &Atom.to_string/1)
   @identity_fields ~w(fingerprint run_id request_id)
+  @encoded_limit 1_048_576
+  @watermark_prefix ~s({"version":3,)
 
   def blank, do: %{"version" => 1, "floor" => 0, "entries" => %{}}
   def default_limit, do: @max_entries
@@ -198,6 +200,8 @@ defmodule ExAgent.Server.Admission do
             ],
        do: error
 
+  defp store_reply({:error, {:store_migration_required, 5}} = error, _, _), do: error
+
   defp store_reply(_, action, _), do: unknown(action)
   defp unknown(:lookup), do: {:error, :unavailable}
   defp unknown({:cancel, _, _}), do: {:error, :result_unconfirmed}
@@ -222,43 +226,86 @@ defmodule ExAgent.Server.Admission do
 
   # The floor survives reclamation even when a host clock moves backwards.
   # Only the fresh claimant receives authority to dispatch the reserved run.
-  def apply_action(journal, {expires, key}, action, now) do
-    floor = max(now, journal["floor"])
+  def apply_action(journal, {_, key} = request, action, now) do
+    entries = journal["entries"]
 
-    cond do
-      not (Record.timestamp?(expires) and digest?(key) and valid_action?(action)) ->
-        {{:error, :invalid_command}, journal}
+    count_live = fn floor ->
+      {:ok, Enum.count(entries, fn {_, row} -> row["expires"] > floor end)}
+    end
 
-      expires <= floor ->
-        {{:error, :idempotency_expired}, prune(journal, floor)}
+    case evaluate(request, action, now, journal["floor"], entries[key], count_live) do
+      {reply, :keep} ->
+        {reply, journal}
 
-      true ->
-        case {journal["entries"][key], action} do
-          {nil, :lookup} ->
-            {{:error, :not_found}, journal}
+      {reply, {:commit, floor, row}} ->
+        next = prune(journal, floor)
 
-          {row, :lookup} ->
-            {{:ok, {:existing, row}}, journal}
+        next =
+          case row do
+            %{"cancellation" => _} -> put_in(%{next | "version" => 2}, ["entries", key], row)
+            %{} -> put_in(next, ["entries", key], row)
+            nil -> next
+          end
 
-          {nil, {:claim, _, _}} when expires > now + @max_horizon ->
-            {{:error, :idempotency_expiry_out_of_range}, journal}
-
-          {nil, {:claim, candidate, limit}} ->
-            insert(journal, floor, key, expires, candidate, limit)
-
-          {%{"fingerprint" => fp} = row, {:claim, %{"fingerprint" => fp}, _}} ->
-            {{:ok, {:existing, row}}, journal}
-
-          {row, {:cancel, expected, reason}} ->
-            cancel_row(journal, floor, {expires, key}, row, expected, reason)
-
-          _ ->
-            {{:error, :idempotency_conflict}, journal}
-        end
+        {reply, next}
     end
   end
 
   def apply_action(journal, _, _, _), do: {{:error, :invalid_command}, journal}
+
+  def valid_request?({expires, key}, action),
+    do: Record.timestamp?(expires) and digest?(key) and valid_action?(action)
+
+  def valid_request?(_, _), do: false
+
+  # Indexed stores supply only the matching row. Capacity is queried only for a
+  # fresh claim, under the same write boundary as the watermark and the row.
+  def evaluate({expires, _} = request, action, now, watermark, row, count_live) do
+    floor = max(now, watermark)
+
+    cond do
+      not valid_request?(request, action) ->
+        {{:error, :invalid_command}, :keep}
+
+      expires <= floor ->
+        change = if floor == watermark, do: :keep, else: {:commit, floor, nil}
+        {{:error, :idempotency_expired}, change}
+
+      true ->
+        case {row, action} do
+          {nil, :lookup} ->
+            {{:error, :not_found}, :keep}
+
+          {row, :lookup} ->
+            {{:ok, {:existing, row}}, :keep}
+
+          {nil, {:claim, _, _}} when expires > now + @max_horizon ->
+            {{:error, :idempotency_expiry_out_of_range}, :keep}
+
+          {nil, {:claim, candidate, limit}} ->
+            case count_live.(floor) do
+              {:ok, count} when count < limit ->
+                row = Map.put(candidate, "expires", expires)
+                {{:ok, {:new, row}}, {:commit, floor, row}}
+
+              {:ok, _} ->
+                {{:error, :receipt_limit}, :keep}
+
+              {:error, _} = error ->
+                {error, :keep}
+            end
+
+          {%{"fingerprint" => fp} = row, {:claim, %{"fingerprint" => fp}, _}} ->
+            {{:ok, {:existing, row}}, :keep}
+
+          {row, {:cancel, expected, reason}} ->
+            cancel_row(row, expires, expected, reason, floor)
+
+          _ ->
+            {{:error, :idempotency_conflict}, :keep}
+        end
+    end
+  end
 
   defp valid_action?(:lookup), do: true
 
@@ -276,35 +323,20 @@ defmodule ExAgent.Server.Admission do
   defp matches?(row, expected, expires),
     do: row["expires"] == expires and Map.take(row, @identity_fields) === expected
 
-  defp cancel_row(journal, _floor, _key, nil, _expected, _reason),
-    do: {{:error, :not_found}, journal}
+  defp cancel_row(nil, _, _, _, _), do: {{:error, :not_found}, :keep}
 
-  defp cancel_row(journal, floor, {expires, key}, row, expected, reason) do
+  defp cancel_row(row, expires, expected, reason, floor) do
     cond do
       not matches?(row, expected, expires) ->
-        {{:error, :idempotency_conflict}, journal}
+        {{:error, :idempotency_conflict}, :keep}
 
       Map.has_key?(row, "cancellation") ->
-        {{:ok, {:existing, row}}, journal}
+        {{:ok, {:existing, row}}, :keep}
 
       true ->
         result = %{"reason" => Atom.to_string(reason), "revision" => @cancelled_revision}
         row = Map.put(row, "cancellation", result)
-        journal = prune(journal, floor)
-        next = %{journal | "version" => 2, "entries" => Map.put(journal["entries"], key, row)}
-        {{:ok, {:existing, row}}, next}
-    end
-  end
-
-  defp insert(journal, floor, key, expires, candidate, limit) do
-    pruned = prune(journal, floor)
-    live = pruned["entries"]
-
-    if map_size(live) < limit do
-      row = Map.put(candidate, "expires", expires)
-      {{:ok, {:new, row}}, %{pruned | "entries" => Map.put(live, key, row)}}
-    else
-      {{:error, :receipt_limit}, journal}
+        {{:ok, {:existing, row}}, {:commit, floor, row}}
     end
   end
 
@@ -317,31 +349,64 @@ defmodule ExAgent.Server.Admission do
 
   def encode(journal, scope), do: Jason.encode!(Map.put(journal, "conversation", scope))
 
-  def decode(bytes, scope) when is_binary(bytes) and byte_size(bytes) <= 1_048_576 do
+  def watermark_prefix, do: @watermark_prefix
+
+  def encode_watermark(floor, scope) do
+    <<"{", rest::binary>> = Jason.encode!(%{"conversation" => scope, "floor" => floor})
+    @watermark_prefix <> rest
+  end
+
+  def decode_state(nil, _), do: {:ok, {:indexed, 0}}
+
+  def decode_state(bytes, scope) when is_binary(bytes) and byte_size(bytes) <= @encoded_limit do
     with {:ok, ordered} <- ExAgent.Tool.JSON.decode_ordered(bytes),
-         {:ok,
-          %{
-            "conversation" => ^scope,
-            "version" => version,
-            "floor" => floor,
-            "entries" => entries
-          } =
-            journal} <- ExAgent.Tool.JSON.unique_value(ordered),
-         true <-
-           version in [1, 2] and map_size(journal) == 4 and Record.timestamp?(floor) and
-             is_map(entries) and
-             map_size(entries) <= @max_entries,
-         true <-
-           Enum.all?(entries, fn {key, row} ->
-             digest?(key) and valid_stored_row?(version, row) and row["expires"] > floor
-           end) do
-      {:ok, Map.delete(journal, "conversation")}
+         {:ok, %{"conversation" => ^scope, "floor" => floor} = data} <-
+           ExAgent.Tool.JSON.unique_value(ordered),
+         true <- Record.timestamp?(floor) do
+      decode_layout(data, floor)
     else
       _ -> {:error, :invalid_record}
     end
   end
 
-  def decode(_, _), do: {:error, :invalid_record}
+  def decode_state(_, _), do: {:error, :invalid_record}
+
+  defp decode_layout(%{"version" => 3} = header, floor) when map_size(header) == 3,
+    do: {:ok, {:indexed, floor}}
+
+  defp decode_layout(%{"version" => version, "entries" => entries} = journal, floor)
+       when version in [1, 2] and map_size(journal) == 4 and is_map(entries) and
+              map_size(entries) <= @max_entries do
+    if Enum.all?(entries, fn {key, row} ->
+         digest?(key) and valid_stored_row?(version, row) and row["expires"] > floor
+       end) do
+      {:ok, {:legacy, Map.delete(journal, "conversation")}}
+    else
+      {:error, :invalid_record}
+    end
+  end
+
+  defp decode_layout(_, _), do: {:error, :invalid_record}
+
+  def decode_receipt(nil, nil), do: {:ok, nil}
+
+  def decode_receipt(bytes, expires)
+      when is_binary(bytes) and byte_size(bytes) <= @encoded_limit do
+    with {:ok, ordered} <- ExAgent.Tool.JSON.decode_ordered(bytes),
+         {:ok, row} <- ExAgent.Tool.JSON.unique_value(ordered) do
+      validate_receipt(row, expires)
+    else
+      _ -> {:error, :invalid_record}
+    end
+  end
+
+  def decode_receipt(_, _), do: {:error, :invalid_record}
+
+  def validate_receipt(row, expires) do
+    if valid_row?(row) and row["expires"] === expires,
+      do: {:ok, row},
+      else: {:error, :invalid_record}
+  end
 
   defp valid_stored_row?(1, row), do: valid_admitted_row?(row)
   defp valid_stored_row?(2, row), do: valid_row?(row)

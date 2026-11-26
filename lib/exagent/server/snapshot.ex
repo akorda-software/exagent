@@ -80,7 +80,12 @@ defmodule ExAgent.Server.Snapshot do
 
   @doc "Decode stored JSON as a validated Server snapshot."
   @spec deserialize(binary()) :: {:ok, t()} | {:error, term()}
-  def deserialize(binary), do: SnapshotData.decode(binary, &from_map/1)
+  def deserialize(binary) do
+    with {:ok, {snapshot, _}} <- deserialize_with_history(binary), do: {:ok, snapshot}
+  end
+
+  @doc false
+  def deserialize_with_history(binary), do: SnapshotData.decode(binary, &from_map_with_history/1)
 
   @doc "Validate a snapshot and check its agent ID against the storage key."
   @spec validate(t(), String.t()) :: {:ok, t()} | {:error, term()}
@@ -114,6 +119,10 @@ defmodule ExAgent.Server.Snapshot do
 
   @doc false
   def from_map(map) do
+    with {:ok, {snapshot, _}} <- from_map_with_history(map), do: {:ok, snapshot}
+  end
+
+  defp from_map_with_history(map) do
     version = Map.get(map, "version", 1)
     usage = Map.get(map, "usage", %{})
 
@@ -169,7 +178,7 @@ defmodule ExAgent.Server.Snapshot do
 
           with {:ok, history} <- messages(snapshot),
                true <- AcceptedRows.valid?(snapshot.accepted_rows, history) do
-            {:ok, snapshot}
+            {:ok, {snapshot, history}}
           else
             false -> {:error, :invalid_snapshot}
             {:error, _} = error -> error

@@ -30,10 +30,11 @@ defmodule ExAgent.Store.ETS do
 
   @behaviour ExAgent.Store
 
-  alias ExAgent.Server.{Admission, Snapshot}
+  alias ExAgent.Server.Snapshot
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
   alias ExAgent.Continuation.{Record, RunHeader, Storage, Transition}
   alias ExAgent.RuntimeIdentity
+  alias ExAgent.Store.ETS.Admissions
 
   # ---------------------------------------------------------------------------
   # GenServer (owns the table)
@@ -361,28 +362,11 @@ defmodule ExAgent.Store.ETS do
 
   @impl true
   def handle_call(
-        {:turn_admission, {:admission, scope} = physical, key, action},
+        {:turn_admission, physical, key, action},
         _from,
         {table, _headers} = state
       ) do
-    stored =
-      case :ets.lookup(table, physical) do
-        [] -> {:ok, Admission.blank()}
-        [{^physical, bytes}] -> Admission.decode(bytes, scope)
-        _ -> {:error, :invalid_record}
-      end
-
-    reply =
-      with {:ok, journal} <- stored do
-        {reply, next} =
-          Admission.apply_action(journal, key, action, System.system_time(:millisecond))
-
-        if next != journal, do: write(table, physical, Admission.encode(next, scope))
-
-        reply
-      end
-
-    {:reply, reply, state}
+    {:reply, Admissions.access(table, physical, key, action), state}
   end
 
   def handle_call({:headers, namespace, after_key, count}, _from, {_table, headers} = state) do
@@ -446,15 +430,14 @@ defmodule ExAgent.Store.ETS do
         fn ->
           with {:ok, physical} <- Record.key(key),
                {:ok, current} <- Storage.record(lookup(table, physical), key),
-               {:ok, result} <-
-                 Transition.apply(
+               {:ok, {result, binary}} <-
+                 Transition.apply_encoded(
                    current,
                    key,
                    expected,
                    command,
                    System.system_time(:millisecond)
-                 ),
-               {:ok, binary} <- encode_result(result, key) do
+                 ) do
             unless result.replayed do
               header = if result.record, do: RunHeader.encode(result.record, false)
               write(table, physical, binary, header)
@@ -502,12 +485,8 @@ defmodule ExAgent.Store.ETS do
     end
   end
 
-  defp encode_result(%{record: nil}, _), do: {:ok, nil}
-  defp encode_result(%{record: record}, key), do: Record.encode(record, key)
-
   defp lookup(table, key), do: :ets.lookup_element(table, key, 2, nil)
 
-  defp write(table, key, binary, header \\ nil)
   defp write(table, key, nil, _), do: :ets.delete(table, key)
   defp write(table, key, binary, nil), do: :ets.insert(table, {key, binary})
   defp write(table, key, binary, header), do: :ets.insert(table, {key, binary, header})

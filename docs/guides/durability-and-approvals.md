@@ -53,6 +53,14 @@ history has a stable first fragment, so adding accepted public rows in
 `finish` can reuse the first stored message.
 [Migration](migration.md#optional-postgresql-segments) · [Load measurements](observability.md#optional-segmented-store)
 
+In an offline PostgreSQL 17.4 probe, 64 paused cancellations per layout
+retired a provisional turn after 200 accepted messages. Reusing the
+validated history removed one decode under the CAS. The median CAS p95
+was 43.26 ms inline and 40.19 ms segmented (before: 49.21 and 47.58 ms).
+The control without retirement moved from 45.22 to 37.25 ms inline and
+from 48.71 to 37.49 ms segmented. The targeted CAS wrote 491,603 B inline
+and 8,253 B segmented per operation in both revisions.
+
 To supervise a separate ETS inventory, add `{ExAgent.Store.ETS, name: MyApp.Snapshots}`
 to your children and use `{ExAgent.Store.ETS, MyApp.Snapshots}` as the Store.
 Call `ExAgent.Store.list_agent_snapshots(store)` with the resolved Store tuple

@@ -45,6 +45,11 @@ defmodule ExAgent.Store.Postgres do
   `{:error, {:store_migration_required, 4}}`. Apply the migration, then rebuild
   the derived headers on existing tables with `rebuild_run_headers/1`.
 
+  Durable turn admission requires SQL migration 5. It indexes one row per
+  receipt, with the expiry watermark and receipt committed together. The Store
+  reads v1/v2 journals and migrates a conversation's live receipts on its next
+  admission mutation.
+
   ## Why not own the database?
 
   A library shouldn't own your connection pool, credentials or migrations. The
@@ -58,7 +63,7 @@ defmodule ExAgent.Store.Postgres do
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
   alias ExAgent.Continuation.{Record, RunHeader, Storage, Transition}
   alias ExAgent.RuntimeIdentity
-  alias ExAgent.Store.Postgres.Segments
+  alias ExAgent.Store.Postgres.{Admissions, Segments}
 
   @default_table "exagent_snapshots"
   @clock_sql "floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint"
@@ -274,9 +279,15 @@ defmodule ExAgent.Store.Postgres do
   @spec check_run_header_schema(module() | {module(), keyword()}) :: :ok | {:error, term()}
   def check_run_header_schema(config), do: require_run_header_schema(conf(config))
 
+  @doc false
+  def check_admission_schema(config) do
+    {repo, table, _} = conf(config)
+    Admissions.check_schema(repo, table)
+  end
+
   @doc """
   Install the snapshot table and the schema for snapshot and continuation
-  headers (versions 1, 2 and 4). Use `rebuild_run_headers/1` for preexisting
+  headers and turn admission (versions 1, 2, 4 and 5). Use `rebuild_run_headers/1` for preexisting
   continuation rows. Version 2 computes snapshot headers under a table lock.
 
   Call this from a versioned Ecto migration with migration locking enabled, or
@@ -286,7 +297,8 @@ defmodule ExAgent.Store.Postgres do
   """
   @spec migrate(module(), String.t()) :: :ok | {:error, term()}
   def migrate(repo, table \\ @default_table) do
-    statements = for v <- [1, 2, 4], sql <- migration_sql(:up, version: v, table: table), do: sql
+    statements =
+      for v <- [1, 2, 4, 5], sql <- migration_sql(:up, version: v, table: table), do: sql
 
     Enum.reduce_while(statements, :ok, fn sql, :ok ->
       case repo.query(sql, []) do
@@ -307,6 +319,9 @@ defmodule ExAgent.Store.Postgres do
 
   Version 4 adds a continuation header column and a scoped key index. Apply
   it after version 2. Its rollback removes only the derived objects.
+
+  Version 5 adds indexed receipt rows. Its rollback requires a table with
+  no indexed admission data, including expiry watermarks.
   """
   @spec migration_sql(:up | :down, keyword()) :: [String.t()]
   def migration_sql(direction, opts) do
@@ -331,6 +346,9 @@ defmodule ExAgent.Store.Postgres do
 
       {4, direction} when direction in [:up, :down] ->
         run_header_migration(direction, table)
+
+      {5, direction} when direction in [:up, :down] ->
+        Admissions.migration_sql(direction, table)
 
       _ ->
         raise ArgumentError, "unsupported Store.Postgres migration"
@@ -528,74 +546,36 @@ defmodule ExAgent.Store.Postgres do
   def turn_admission(config, {namespace, id}, key, action) do
     {repo, table, _} = conf(config)
 
-    with {:ok, encoded} <- RuntimeIdentity.key(namespace, :agent, id) do
-      admission_row(repo, table, "admission:" <> encoded, key, action)
+    with true <- Admission.valid_request?(key, action),
+         {:ok, encoded} <- RuntimeIdentity.key(namespace, :agent, id) do
+      admission_action(repo, table, "admission:" <> encoded, key, action)
+    else
+      false -> {:error, :invalid_command}
+      {:error, _} = error -> error
     end
   end
 
-  defp admission_row(repo, table, "admission:" <> scope = physical, key, :lookup) do
-    sql =
-      "SELECT (SELECT data FROM #{table} WHERE key = $1), #{@clock_sql}"
-
-    with {:ok, %{rows: [[bytes, now]]}} <- private_query(repo, sql, [physical]),
-         {:ok, journal} <-
-           if(is_nil(bytes), do: {:ok, Admission.blank()}, else: Admission.decode(bytes, scope)) do
-      case Admission.apply_action(journal, key, :lookup, now) do
-        {reply, ^journal} -> reply
-        {_, _} -> update_admission(repo, table, physical, key, :lookup, now)
-      end
+  defp admission_action(repo, table, physical, key, :lookup) do
+    case Admissions.lookup(repo, table, physical, key) do
+      {:advance, now} -> update_admission(repo, table, physical, key, :lookup, now)
+      reply -> reply
     end
   end
 
-  defp admission_row(repo, table, physical, key, action),
+  defp admission_action(repo, table, physical, key, action),
     do: update_admission(repo, table, physical, key, action, 0)
 
-  defp update_admission(repo, table, "admission:" <> scope = physical, key, action, observed_at) do
+  defp update_admission(repo, table, physical, key, action, observed) do
     # A new receipt, cancellation or higher expiry floor must survive the reply.
     if repo.in_transaction?() do
       {:error, {:unsupported, :transactional_delivery}}
     else
-      result =
-        transaction(repo, fn ->
-          with {:ok, _} <-
-                 private_query(
-                   repo,
-                   "INSERT INTO #{table} (key, data) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
-                   [physical, Admission.encode(Admission.blank(), scope)]
-                 ),
-               {:ok, bytes} <- locked_row(repo, table, physical),
-               {:ok, journal} <- Admission.decode(bytes, scope),
-               {:ok, now} <- clock(repo) do
-            # Keep the time observed by the initial lookup if the clock moved
-            # backwards while acquiring the lock.
-            case Admission.apply_action(journal, key, action, max(now, observed_at)) do
-              {{:error, _} = error, ^journal} ->
-                error
-
-              {reply, ^journal} ->
-                {:ok, reply}
-
-              {reply, next} ->
-                write_admission(repo, table, physical, Admission.encode(next, scope), reply)
-            end
-          end
-        end)
-
-      case result do
+      case transaction(repo, fn ->
+             Admissions.locked_action(repo, table, physical, key, action, observed)
+           end) do
         {:ok, reply} -> reply
         {:error, _} = error -> error
       end
-    end
-  end
-
-  defp write_admission(repo, table, physical, bytes, reply) do
-    sql =
-      "UPDATE #{table} SET data = $2, updated_at = clock_timestamp() WHERE key = $1 RETURNING key"
-
-    case private_query(repo, sql, [physical, bytes]) do
-      {:ok, %{rows: [[^physical]]}} -> {:ok, reply}
-      {:error, _} = error -> error
-      _ -> {:error, :invalid_store_return}
     end
   end
 

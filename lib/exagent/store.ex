@@ -5,7 +5,7 @@ defmodule ExAgent.Store do
   ExAgent delegates persistence to the configured Store. `ExAgent.Store.ETS`
   keeps snapshots in ETS for development and tests. `ExAgent.Store.Postgres`
   uses the application's Repo and requires Store SQL migration 4 for
-  continuation writes and run pages.
+  continuation writes and run pages, and migration 5 for keyed admission.
 
   Atomic continuation operations are optional and data-only. They require a
   trusted `scoped/2` descriptor and explicit durability admission. Legacy

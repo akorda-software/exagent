@@ -1034,6 +1034,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   before waiting on external effects. Cleanup reserves count worst-case
   identifier escapes arithmetically at the same byte boundary.
 
+- Keyed PostgreSQL turns use Store migration 5. PostgreSQL and ETS index
+  receipts by key and commit a queued cancellation and the expiry watermark
+  together. Earlier v1/v2 receipts remain readable through their TTL.
+  Targeted C7 cancellation reuses the validated history when retiring the
+  provisional turn. `mix exagent.install` generates migration 5 and Doctor
+  checks it with `--check-store`.
+  [Migration](guides/migration.md#postgresql-turn-admission-receipts)
+
 - `Continuation.get/2` and `Server.continuation/2` expose
   `:continuation` for ready or approved runs. Use that revision's
   reference with the saved configuration when resuming.

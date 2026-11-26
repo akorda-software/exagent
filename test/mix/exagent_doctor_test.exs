@@ -159,6 +159,11 @@ defmodule ExAgent.DoctorTest do
     assert catalog_sql =~ "pg_catalog.pg_attribute"
     assert catalog_sql =~ "pg_catalog.pg_index"
     refute catalog_sql =~ ~s(FROM "custom_snapshots")
+    assert_received {:query, admission_sql, [~s("custom_snapshots"), admission_index]}
+    assert admission_sql =~ "admission_expires_at"
+    assert admission_sql =~ "pg_catalog.pg_index"
+    assert admission_index =~ "exagent_admission_expiry_v5"
+    refute admission_sql =~ ~s(FROM "custom_snapshots")
     refute_received {:query, _, _}
 
     Agent.update(FixtureRepo, fn {owner, _} -> {owner, {:error, "private-test-value"}} end)
@@ -197,6 +202,25 @@ defmodule ExAgent.DoctorTest do
     for sql <- Store.Postgres.migration_sql(:up, version: 4, table: table),
         do: TestRepo.query!(sql)
 
+    missing_admissions = %{reason: :store_migration_required, version: 5}
+
+    assert %{status: :missing, action: action, details: ^missing_admissions} =
+             check(Doctor.report(:doctor_consumer, opts), "store.postgres")
+
+    assert action =~ "Apply PostgreSQL Store migration 5"
+    key = {System.system_time(:millisecond) + 1_000, String.duplicate("a", 64)}
+    config = {TestRepo, table: table}
+
+    assert {:error, {:store_migration_required, 5}} =
+             Store.Postgres.turn_admission(config, {"doctor", "chat"}, key, :lookup)
+
+    [columns, expiry_index] = Store.Postgres.migration_sql(:up, version: 5, table: table)
+    TestRepo.query!(columns)
+
+    assert %{status: :missing, details: ^missing_admissions} =
+             check(Doctor.report(:doctor_consumer, opts), "store.postgres")
+
+    TestRepo.query!(expiry_index)
     migrated = Doctor.report(:doctor_consumer, opts)
     assert migrated.status == :ok
     assert check(migrated, "store.postgres").status == :ok

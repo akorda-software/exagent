@@ -1518,6 +1518,13 @@ defmodule ExAgent.ContinuationServerTest do
     assert {:ok, %{status: :cancelled, record: cancelled}} =
              Server.continuation(server, diagnostics: true)
 
+    assert_receive {:exagent_event,
+                    %Event{
+                      type: :server_request_cancelled,
+                      run_id: ^run,
+                      payload: %{status: :cancelled}
+                    }}
+
     assert cancelled["snapshot"]["revision"] == paused["snapshot"]["revision"] + 1
     assert cancelled["execution"]["effects"] == paused["execution"]["effects"]
     assert {:ok, ^history} = Server.history(server)
@@ -1535,6 +1542,7 @@ defmodule ExAgent.ContinuationServerTest do
     assert {:ok, %{status: :idle, items: ["previous", "accepted", "next", "done"]}} =
              Server.history_page(server, projection: :chat)
 
+    refute_received {:exagent_event, %Event{type: :server_request_cancelled, run_id: ^run}}
     refute_received :effect
     GenServer.stop(server)
   end

@@ -237,7 +237,7 @@ defmodule ExAgent.Event.Export do
       project(map, [:type, :provider, :status, :version], fn
         :provider, value -> if token?(value, 64), do: value
         :status, value -> if value in 100..599, do: value
-        :version, 4 when type == "store_migration_required" -> 4
+        :version, value when type == "store_migration_required" and value in [4, 5] -> value
         :version, 1 when type == "rate_limiter_migration_required" -> 1
         :version, _ -> nil
         :type, value -> value

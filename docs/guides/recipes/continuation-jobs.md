@@ -20,8 +20,9 @@ Use the same layout for operator reads and decisions.
 with an inline descriptor. The corresponding tool reply carries
 `error: "store_option_required"`, `option: "segments"` and `required: true`.
 Both tables use the Repo's default schema. If chats use `saas_snapshots`,
-migrate both `saas_snapshots` and `exagent_snapshots`. Apply version 2 to
-tables used for header pages or Doctor's `--check-store`.
+migrate both `saas_snapshots` and `exagent_snapshots`. Apply Store version 5
+to the conversation table for keyed turns and Jobs notices.
+[Receipt migration](../migration.md#postgresql-turn-admission-receipts)
 Use a fixed PostgreSQL Repo on every node,
 with Oban's normal persisted engine in production and `testing: :manual` in tests.
 Keep the Repo and Oban prefix stable. A cached handle returns `{:error, :unavailable}`

@@ -66,7 +66,8 @@ if Code.ensure_loaded?(Igniter) do
           migrations = [
             {1, "add_exagent"},
             {2, "add_exagent_snapshot_headers"},
-            {4, "add_exagent_run_headers"}
+            {4, "add_exagent_run_headers"},
+            {5, "add_exagent_admission_receipts"}
           ]
 
           Enum.reduce(migrations, i, fn {version, name}, acc ->

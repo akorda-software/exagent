@@ -13,8 +13,8 @@ defmodule Mix.Tasks.Exagent.Doctor do
   Declare per-host targets under `config :my_app, :exagent_doctor`, using the same
   `:store` descriptor, `:conversations` supervisor name and `:mcp_finch` child
   options as the application. Compile the host before running the CLI.
-  An optional `--check-store` checks the snapshot schema and PostgreSQL
-  migration 4 column and index through an already running Repo. It also
+  An optional `--check-store` checks the snapshot, continuation and admission
+  receipt schemas through an already running Repo. It also
   checks the segment columns and cascading reference when `segments: true`.
   These checks cover the configured descriptor without reading stored bodies.
   Verify that every Server, Session and durable Jobs worker with access to a

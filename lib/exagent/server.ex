@@ -343,6 +343,7 @@ defmodule ExAgent.Server do
   C7 Servers retain receipts in the scoped atomic Store. A lookup with no
   matching live receipt there returns `{:error, :not_found}`. Recovery across
   owner replacement requires that the same Store and its data survive.
+  PostgreSQL receipt operations require Store migration 5.
 
   Without C7, receipts last for the lifetime of the Server process, including
   when snapshot persistence is enabled. A missing receipt in this mode returns

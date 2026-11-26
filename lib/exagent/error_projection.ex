@@ -11,6 +11,9 @@ defmodule ExAgent.ErrorProjection do
   def message({:store_migration_required, 4}),
     do: "Apply PostgreSQL Store migration 4 and rebuild run headers."
 
+  def message({:store_migration_required, 5}),
+    do: "Apply PostgreSQL Store migration 5 to the configured table."
+
   def message({:rate_limiter_migration_required, 1}),
     do: "Apply PostgreSQL quota migration 1 on the limiter Repo's search path."
 
@@ -24,8 +27,8 @@ defmodule ExAgent.ErrorProjection do
   def diagnostic({:continuation_checkpoint_failed, {:store_migration_required, 4} = reason}),
     do: diagnostic(reason)
 
-  def diagnostic({:store_migration_required, 4}),
-    do: %{type: "store_migration_required", version: 4}
+  def diagnostic({:store_migration_required, version}) when version in [4, 5],
+    do: %{type: "store_migration_required", version: version}
 
   def diagnostic({:rate_limiter_migration_required, 1}),
     do: %{type: "rate_limiter_migration_required", version: 1}

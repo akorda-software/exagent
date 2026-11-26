@@ -96,14 +96,20 @@ defmodule ExAgent.Continuation.Record do
 
   def snapshot_data(%Snapshot{} = snapshot), do: Jason.decode!(Snapshot.serialize(snapshot))
 
-  def snapshot(data, {_, :agent, id}) when is_map(data) do
-    with {:ok, snapshot} <- Snapshot.deserialize(Jason.encode!(data)),
-         do: validate_decoded_snapshot(snapshot, id)
+  def snapshot(data, key) do
+    with {:ok, {snapshot, _}} <- snapshot_with_history(data, key), do: {:ok, snapshot}
+  end
+
+  defp snapshot_with_history(data, {_, :agent, id}) when is_map(data) do
+    with {:ok, {snapshot, history}} <- Snapshot.deserialize_with_history(Jason.encode!(data)),
+         {:ok, snapshot} <- validate_decoded_snapshot(snapshot, id) do
+      {:ok, {snapshot, history}}
+    end
   rescue
     _ -> {:error, :invalid_snapshot}
   end
 
-  def snapshot(_, _), do: {:error, :invalid_snapshot}
+  defp snapshot_with_history(_, _), do: {:error, :invalid_snapshot}
 
   @doc false
   def validate_decoded_snapshot(%Snapshot{} = snapshot, id) do
@@ -130,7 +136,7 @@ defmodule ExAgent.Continuation.Record do
   def execution_snapshot(data, key, _), do: snapshot(data, key)
 
   def encode(record, key) do
-    with {:ok, json} <- validate_and_encode(record, key),
+    with {:ok, json, _} <- validate_and_encode(record, key, :snapshot),
          true <- byte_size(json) <= @max_bytes do
       {:ok, json}
     else
@@ -177,10 +183,14 @@ defmodule ExAgent.Continuation.Record do
   defp decode_envelope(_, _, _), do: {:error, :invalid_record}
 
   def validate(record, key) do
-    with {:ok, _json} <- validate_and_encode(record, key), do: :ok
+    with {:ok, _, _} <- validate_and_encode(record, key, :snapshot), do: :ok
   end
 
-  defp validate_and_encode(record, key) when is_map(record) do
+  def validate_with_history(record, key) do
+    with {:ok, _, history} <- validate_and_encode(record, key, :history), do: {:ok, history}
+  end
+
+  defp validate_and_encode(record, key, mode) when is_map(record) do
     with {:ok, _} <- key(key),
          true <- exact?(record, @fields),
          true <- record_version?(record) and record["key"] == key_data(key),
@@ -188,7 +198,7 @@ defmodule ExAgent.Continuation.Record do
          true <- positive?(record["revision"]),
          true <- timestamp?(record["created_at"]) and timestamp?(record["updated_at"]),
          true <- record["updated_at"] >= record["created_at"],
-         {:ok, _} <- execution_snapshot(record["snapshot"], key, record["execution"]),
+         {:ok, history} <- validate_snapshot(record, key, mode),
          true <- execution?(record["execution"]),
          true <- JobAdmission.valid?(record),
          true <- handoff_frame?(record["execution"]["progress"]["runtime"]),
@@ -198,13 +208,23 @@ defmodule ExAgent.Continuation.Record do
          true <- receipt_capacity?(record),
          {:ok, normalized} <- JSON.normalize(record),
          true <- normalized === record do
-      encode_within_limit(record)
+      with {:ok, json} <- encode_within_limit(record), do: {:ok, json, history}
     else
       _ -> {:error, :invalid_record}
     end
   end
 
-  defp validate_and_encode(_, _), do: {:error, :invalid_record}
+  defp validate_and_encode(_, _, _), do: {:error, :invalid_record}
+
+  defp validate_snapshot(%{"record_version" => 1} = record, key, :history) do
+    with {:ok, {_, history}} <- snapshot_with_history(record["snapshot"], key),
+         do: {:ok, history}
+  end
+
+  defp validate_snapshot(record, key, _) do
+    with {:ok, _} <- execution_snapshot(record["snapshot"], key, record["execution"]),
+         do: {:ok, nil}
+  end
 
   defp handoff_frame?(%{"handoff" => _} = frame), do: Frame.validate(frame) == :ok
   defp handoff_frame?(_), do: true

@@ -21,6 +21,13 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   liquidación y los límites certificados. Pico de 31 esperas en ambos
   builds. [Cuota](../guides/models-and-limits.md#offline-limiter-measurements)
   · [Memoria C7](../guides/observability.md#optional-segmented-store)
+- **Recibos y cancelación C7 (ola 22, carga 3–4).** SQL 5 y ETS
+  indexan los recibos con watermark y TTL bajo el mismo CAS. Los diarios
+  v1/v2 siguen restaurando. La cancelación reutiliza el historial validado.
+  PostgreSQL 17.4 privado mide 398 B de JSON por cancelación con 1 o 128
+  recibos y verifica el upgrade con Doctor.
+  [Migración](../guides/migration.md#postgresql-turn-admission-receipts) ·
+  [Medición C7](../guides/durability-and-approvals.md#add-a-conversation-checkpoint)
 - **Identidad de cassettes (ola 21, punto 6).** V3 liga cada petición a
   la ruta declarada y a un ordinal por huella. Las raíces independientes
   admiten una etiqueta. V1 y v2 reproducen huellas únicas y Eval rechaza

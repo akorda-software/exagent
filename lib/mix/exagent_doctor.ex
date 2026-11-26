@@ -18,8 +18,8 @@ defmodule ExAgent.Mix.Doctor do
 
     probe =
       cond do
-        check_run_headers? -> :run_headers
         opts[:check_store] == true -> :store
+        check_run_headers? -> :run_headers
         true -> nil
       end
 
@@ -322,10 +322,11 @@ defmodule ExAgent.Mix.Doctor do
 
   defp postgres_read(config, layout, probe) do
     with true <- Store.Postgres.snapshot_schema_readable?(config),
-         :ok <- postgres_header_schema(config, probe) do
+         :ok <- postgres_schema(config, probe) do
       row("store.postgres", :ok, "Retain the configured Repo and Store migrations.")
     else
       {:error, {:store_migration_required, 4}} -> missing_run_header_schema("store.postgres")
+      {:error, {:store_migration_required, 5}} -> missing_admission_schema()
       _ -> failed_read(layout)
     end
   catch
@@ -333,8 +334,12 @@ defmodule ExAgent.Mix.Doctor do
   end
 
   # Explicit journal verification checks this same schema before reading rows.
-  defp postgres_header_schema(_config, :run_headers), do: :ok
-  defp postgres_header_schema(config, :store), do: Store.Postgres.check_run_header_schema(config)
+  defp postgres_schema(_config, :run_headers), do: :ok
+
+  defp postgres_schema(config, :store) do
+    with :ok <- Store.Postgres.check_run_header_schema(config),
+         do: Store.Postgres.check_admission_schema(config)
+  end
 
   defp failed_read(layout) do
     migration =
@@ -403,6 +408,15 @@ defmodule ExAgent.Mix.Doctor do
       :missing,
       "Apply PostgreSQL Store migration 4, then run Store.Postgres.rebuild_run_headers/1.",
       %{reason: :store_migration_required, version: 4}
+    )
+  end
+
+  defp missing_admission_schema do
+    row(
+      "store.postgres",
+      :missing,
+      "Apply PostgreSQL Store migration 5 to the configured table.",
+      %{reason: :store_migration_required, version: 5}
     )
   end
 
