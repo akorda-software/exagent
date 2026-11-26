@@ -2,13 +2,13 @@
 
 `test/support/live_qualification/` qualifies the K7 model profiles against real
 APIs (gate G3, roadmap K7.7). Its executable files are `run.py`, `entry.exs`,
-`g2.exs`, `input_budget.exs`, `synthetic.exs` and `text_probe.exs`; they use only
+`g2.exs`, `phases.exs`, `input_budget.exs`, `synthetic.exs` and `text_probe.exs`; they use only
 Python 3, Elixir and the project's stock ReqLLM 1.31 graph. The entry checks the
 exact ReqLLM release before Model IO and records the runtime in the manifest.
 
 | `--model` | Provider and profile | Key | Cases |
 |---|---|---|---|
-| `openai:gpt-6-luna` (**G3 default**) | OpenAI direct, `:openai_responses_v1`, reasoning `:enabled` with effort `low` | `OPENAI_API_KEY` | 14 |
+| `openai:gpt-6-luna` (**G3 default**) | OpenAI direct, `:openai_responses_v1`, reasoning `:enabled` with effort `low` | `OPENAI_API_KEY` | 18 (four phase cases) |
 | `anthropic:claude-haiku-5-5` (optional) | Anthropic direct, `:anthropic_messages_v1`, reasoning `:disabled` | `ANTHROPIC_API_KEY` | 12 (no native) |
 | `google:gemini-3.5-flash-lite` (optional) | Gemini API direct, `:gemini_v1`, reasoning `:enabled` with effort `low` | `GOOGLE_API_KEY` | 12 (no native) |
 | `openai/gpt-6-luna`, `openai/gpt-4o-mini` | OpenRouter, Chat profiles below | `OPENROUTER_API_KEY` | 14 |
@@ -30,7 +30,8 @@ Run from any directory with the project's verified toolchain and isolated
 Mix/Hex/Rebar environment (`docs/development/environment.md`); the child runs
 from the repository root and compiles normally through `mix run`. Use a stable
 worktree while the gate runs. Every execution computes and rechecks its own
-source fingerprint over lib/config/mix/lock/README; `--source-id` is only a label.
+source fingerprint over the library, configuration, mix files, README and
+qualification scripts and docs. `--source-id` is only a label.
 
 Choose a **new** artifact directory each time:
 
@@ -43,6 +44,45 @@ python3 test/support/live_qualification/run.py \
   --live --dotenv .env --model anthropic:claude-haiku-5-5 \
   --artifacts /tmp/exagent-g3/anthropic-haiku-01 --max-admissions 40 --budget-usd 1.0
 ```
+
+## OpenAI Responses assistant phases
+
+Select the four phase cases on direct Luna with the default reasoning effort.
+Only the Responses profile offers these cases.
+
+```sh
+python3 test/support/live_qualification/run.py \
+  --live --dotenv .env --model openai:gpt-6-luna \
+  --cases phase_tools_sync,phase_tools_stream,phase_continue_sync,phase_continue_stream \
+  --artifacts /tmp/exagent-g3/openai-phases-01 --max-admissions 8 --budget-usd 0.10
+```
+
+- `phase_tools_sync` and `phase_tools_stream` require provider-labeled
+  `commentary` in the first response alongside one call to `record_marker`.
+  They check one local effect and a matching tool receipt.
+- `phase_continue_sync` and `phase_continue_stream` require a complete
+  commentary-only response to advance to the second request in the same run.
+  The run allows two steps, two requests and zero tools.
+- All four cases check the encoded second request for stateless
+  `commentary` replay and require an accepted native result made up of
+  the exact final JSON object. The SSE cases also check the ordered step
+  events and the separation of commentary and answer deltas. The runner reads
+  Finch request telemetry in memory and records the check results.
+
+The model controls its response phases. If it returns a final answer
+immediately in a continuation case, the case reports
+`phase_evidence: "no_evidence"` with `commentary_only_terminal_absent`.
+An otherwise successful tool case without first-step commentary also lacks
+evidence. The same applies if the final JSON arrives without a
+`final_answer` phase. The runner proceeds to the next selected case, records
+the reason in the summary and exits 1 if any case lacks evidence.
+
+Allow up to eight admissions with 1,024 output tokens per request and a
+total reservation of US$0.08. The invocation caps the ledger at US$0.10
+and permits one effect per tool case. Actual billing is recorded as unknown.
+Real phase evidence is pending. See the offline loopback command below.
+
+## Additional selections
 
 `--reasoning-effort low|medium|high|xhigh|max` qualifies reasoning replay on a
 direct profile: reasoning is enabled at that effort (Anthropic turns adaptive
@@ -171,13 +211,14 @@ not permission to classify every short response or HTTP error as truncation.
 
 ## Results and stopping
 
-All model/output/tool retries remain0 and execution concurrency is1. Any failed
-oracle stops the selection with exit1, preserving its result and reserved admission;
-no automatic paid rerun or assertion weakening. A successful HTTP status is not
-an oracle. Failed/pre-IO attempts reach the admission ledger before the inspection
-hook; the hook rejects excess input without rewriting messages or arguments.
+All model, output and tool retries stay at zero. Execution concurrency is one.
+A failed case stops the selection and exits 1 with its result and reservation.
+A phase case that lacks evidence also fails the gate and allows the remaining
+selected cases to run. The gate checks accepted terminals and behavior.
+Failed and pre-IO attempts reach the admission ledger before the input budget
+hook. The hook rejects excess input and preserves messages and arguments.
 
-The current Luna evidence is **13/14**, with length_stream unqualified:
+An earlier Luna run yielded **13/14**, with length_stream unqualified:
 ExAgent safely returned invalid_tool_arguments rather than a consumable length
 terminal. A separate diagnostic exposed tool_calls+args_lost. The portable gate
 keeps the real-length assertion and can still exit1 on this scenario; it does not
@@ -217,9 +258,13 @@ suite integration should only check opt-in/fixtures, never invoke `--live` silen
 python3 test/support/live_qualification/run.py
 # expected exit64, zero Model/network/key IO
 
-# Direct profiles: plan every case (agents build, nothing is sent).
+# Responses phase cases use loopback JSON and SSE with a synthetic credential.
 python3 test/support/live_qualification/run.py \
-  --offline-check --model openai:gpt-6-luna --artifacts /tmp/exagent-g3/plan-openai
+  --offline-check --model openai:gpt-6-luna \
+  --cases phase_tools_sync,phase_tools_stream,phase_continue_sync,phase_continue_stream \
+  --artifacts /tmp/exagent-g3/offline-phases-01 --max-admissions 8 --budget-usd 0.10
+
+# Other direct cases validate agent definitions without Model IO.
 python3 test/support/live_qualification/run.py \
   --offline-check --model anthropic:claude-haiku-5-5 --artifacts /tmp/exagent-g3/plan-anthropic
 

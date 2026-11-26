@@ -31,6 +31,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   omitted when the response contains narration.
   [Migration](guides/migration.md#consume-assistant-narration-separately)
 
+- The provider qualification runner checks OpenAI Responses phases in
+  buffered and streamed runs. The cases cover a local tool round trip and
+  advancement after a commentary-only terminal. Loopback passes and live
+  phase evidence is pending.
+
 - `max_concurrent_tools:` sets a positive limit per parallel tool group. A run
   override takes precedence over the agent default and is retained on resume.
   Queued calls use the remaining run deadline. Exclusive calls still run alone.

@@ -161,10 +161,8 @@ end
 Code.require_file("g2.exs", __DIR__)
 Code.require_file("input_budget.exs", __DIR__)
 
-# Load the selected optional helper before compiling its consumer. Direct
-# profiles have no synthetic wire here: offline they only plan each case (the
-# per-profile wire suites are `test/exagent/req_llm_profiles_test.exs`).
-if (not live and is_nil(direct)) or text_only do
+# Load the selected optional helper before compiling its consumer.
+if (not live and (is_nil(direct) or direct.profile == :openai_responses_v1)) or text_only do
   System.put_env("G2_TCP_LIBRARY", "1")
   System.put_env("G2_SYNTHETIC_NAME", "offline-fixture")
   Code.require_file("synthetic.exs", __DIR__)
@@ -179,7 +177,10 @@ end
 
 defmodule PortableQualification do
   def fingerprint do
-    paths = ["mix.exs", "mix.lock", "README.md"] ++ Path.wildcard("{lib,config}/**/*.{ex,exs}")
+    paths =
+      ["mix.exs", "mix.lock", "README.md"] ++
+        Path.wildcard("{lib,config}/**/*.{ex,exs}") ++
+        Path.wildcard("test/support/live_qualification/*.{ex,exs,md,py}")
 
     files =
       Map.new(Enum.sort(paths), fn p ->
@@ -287,10 +288,10 @@ end
 if text_only, do: true = target["reasoning"]["default_enabled"] == true
 File.write!(G2.path("catalog-targets.json"), Jason.encode!(%{models: [target]}, pretty: true))
 
-# A profile without native output (Anthropic Messages) has no native cases.
 available =
   Enum.filter(G2.cases(), fn {_, kind, _} ->
-    kind != :native or is_nil(direct) or direct.native
+    (kind != :native or is_nil(direct) or direct.native) and
+      G2.Phases.available?(kind, direct_model)
   end)
 
 selection =
@@ -346,12 +347,15 @@ File.write!(G2.path("manifest.json"), Jason.encode!(manifest, pretty: true))
 
 records =
   Enum.reduce_while(selection, [], fn name, acc ->
-    c = Enum.find(G2.cases(), &(elem(&1, 0) == name))
+    {_, kind, _} = c = Enum.find(available, &(elem(&1, 0) == name))
 
     record =
       cond do
         direct && live ->
           G2.one(c, direct_model)
+
+        G2.Phases.case?(kind) ->
+          G2.TCP.run_phase(c, direct_model)
 
         direct ->
           G2.plan(c, direct_model)
@@ -369,7 +373,9 @@ records =
           record
       end
 
-    if record.accepted, do: {:cont, acc ++ [record]}, else: {:halt, acc ++ [record]}
+    if record.accepted or Map.get(record, :phase_evidence) == :no_evidence,
+      do: {:cont, acc ++ [record]},
+      else: {:halt, acc ++ [record]}
   end)
 
 true = PortableQualification.fingerprint() == fingerprint
@@ -383,7 +389,18 @@ summary = %{
     length(records) == length(selection) and Enum.all?(records, & &1.accepted) and
       (is_nil(effort) or not live or replay_cases != []),
   replay_evidence_cases: replay_cases,
-  cases: Enum.map(records, &Map.take(&1, [:name, :accepted, :effects, :admissions])),
+  cases:
+    Enum.map(
+      records,
+      &Map.take(&1, [
+        :name,
+        :accepted,
+        :effects,
+        :admissions,
+        :phase_evidence,
+        :phase_evidence_reason
+      ])
+    ),
   ledger: Agent.get(G2.Ledger, & &1),
   live: live,
   observed_billing_usd: nil

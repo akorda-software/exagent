@@ -158,7 +158,8 @@ con proveedores, SQL, Langfuse u Opik. Publicar: ver [releasing](releasing.md).
 **Proveedores (G3).** `test/support/live_qualification/` (su README detalla
 perfiles y oráculos) no forma parte de `mix test` ni es un fallback para obtener
 verde. Cualifica cada perfil de K7 contra su API: por defecto OpenAI directo con
-`openai:gpt-6-luna` (`:openai_responses_v1`, 14 casos); Anthropic directo con
+`openai:gpt-6-luna` (`:openai_responses_v1`, 18 casos con los cuatro de fases);
+Anthropic directo con
 `anthropic:claude-haiku-5-5` (`:anthropic_messages_v1`, 12 casos sin native) es
 opcional, y los perfiles de OpenRouter (`openai/gpt-4o-mini`, `openai/gpt-6-luna`
 con 14 casos; `z-ai/glm-5.3-flash` y `deepseek/deepseek-v4.1-flash`, sólo
@@ -187,8 +188,12 @@ resueltos. Un directorio reutilizado se rechaza: no borrar un ledger para
 repetir, ni cambiar oráculos o presupuesto tras un rojo. `--suite integration`
 ejecuta `real_providers_test.exs` (`EXAGENT_LIVE_PROVIDERS`, por defecto
 `openai,anthropic`; OpenRouter sólo si se lista), sin el ledger de la puerta;
-sin clave, cada caso se salta. En modo offline, los perfiles directos sólo
-planifican cada caso: construyen el agente y no envían nada.
+sin clave, cada caso se salta. En modo offline, los cuatro casos de fases
+de Responses envían JSON y SSE a loopback con una credencial sintética.
+Los demás casos directos construyen el agente sin enviar peticiones.
+El [README del runner](../../test/support/live_qualification/README.md#openai-responses-assistant-phases)
+recoge la selección y el presupuesto de las fases. La falta de evidencia
+de fase deja el gate pendiente.
 `--reasoning-effort <nivel>` activa el reasoning en un perfil directo y exige
 que al menos un caso de tools reenvíe reasoning reproducible (cifrado en
 Responses, firmado en Anthropic) aceptado por el proveedor.

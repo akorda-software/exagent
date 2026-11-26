@@ -34,8 +34,9 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   desde la fase guardada en ETS y PostgreSQL 17.4 privado. Cassette
   v4 y LiveView generado cubren el replay y los borradores de
   respuesta. Las anotaciones sin atribución y las
-  fases tardías tienen límites documentados. Falta la cualificación
-  G3 con fases observadas en `openai:gpt-6-luna`.
+  fases tardías tienen límites documentados. Cuatro casos G3 pasan en
+  loopback y registran la falta de evidencia si el proveedor omite la fase.
+  Pendiente la cualificación con `openai:gpt-6-luna` real.
   [Migración](../guides/migration.md#consume-assistant-narration-separately)
 - **Acuses de tools y plazas por lote (ola 24, puntos 2 y 5).** Un veto
   de tool conserva estado y uso con `content_withheld`. La sonda cubre

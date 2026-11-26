@@ -2910,8 +2910,10 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Migración](../guides/migration.md#consume-assistant-narration-separately)
 - **Evidencia.** Regresiones JSON y SSE de loopback, schema native, replay
   de cassette v4, restauración C7 en ETS y PostgreSQL 17.4 privado inline
-  y segmentado, y remontaje del LiveView generado. El caso G3 de fases con
-  `openai:gpt-6-luna` queda pendiente de pago.
+  y segmentado, y remontaje del LiveView generado. El runner G3 verifica
+  por loopback el replay nativo y el avance de un terminal de solo narración
+  en buffered y SSE. La aceptación de fases con `openai:gpt-6-luna` real
+  sigue pendiente.
 
 ### 2026-11-26 — Acuses de tool con contenido vetado (ola 24)
 

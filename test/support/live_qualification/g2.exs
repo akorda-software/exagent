@@ -27,6 +27,8 @@ defmodule G2.Empty do
   def changeset(data, attrs), do: Ecto.Changeset.cast(data, attrs, [])
 end
 
+Code.require_file("phases.exs", __DIR__)
+
 defmodule G2.Admission do
   use ExAgent.Capability
 
@@ -112,7 +114,10 @@ defmodule G2 do
         {"empty_ecto_sync", :empty, :sync},
         {"length_sync", :length, :sync},
         {"length_stream", :length, :stream}
-      ]
+      ] ++
+      for surface <- [:sync, :stream], kind <- [:phase_tools, :phase_continue] do
+        {"#{kind}_#{surface}", kind, surface}
+      end
   end
 
   def tool(counter) do
@@ -162,6 +167,8 @@ defmodule G2 do
 
   @doc "The agent and prompt of one case; `ExAgent.new/1` validates it without IO."
   def build({_name, kind, _surface}, model, counter) do
+    phased = G2.Phases.case?(kind)
+
     common = [
       model: model,
       capabilities:
@@ -179,7 +186,10 @@ defmodule G2 do
             else: String.to_integer(System.get_env("G2_MAX_TOKENS") || "256")
           )
       ],
-      usage_limits: %ExAgent.UsageLimits{request_limit: 3, tool_calls_limit: 1},
+      usage_limits: %ExAgent.UsageLimits{
+        request_limit: if(phased, do: 2, else: 3),
+        tool_calls_limit: if(kind == :phase_continue, do: 0, else: 1)
+      },
       instructions: "Follow the synthetic user instruction exactly. Be concise."
     ]
 
@@ -212,6 +222,14 @@ defmodule G2 do
         :length ->
           {[tools: [tool(counter)]],
            "Do not call any tools. Write one paragraph of at least 120 words explaining why plants need sunlight, water and soil."}
+
+        :phase_tools ->
+          {[tools: [tool(counter)], output: G2.Output, output_mode: :native, max_steps: 2],
+           "Send a short progress update in the commentary channel before calling record_marker exactly once with marker seven. After getting its receipt, emit the final answer as a JSON object with label accepted and count 7."}
+
+        :phase_continue ->
+          {[output: G2.Output, output_mode: :native, max_steps: 2],
+           "This is a protocol check. If the conversation does not yet contain an assistant commentary message, emit one short progress update in the commentary channel and end the response immediately, leaving the final answer for your next request. If your commentary is already in the conversation, emit the final answer as a JSON object with label accepted and count 7."}
       end
 
     {ExAgent.new(common ++ extra), prompt}
@@ -248,19 +266,31 @@ defmodule G2 do
   end
 
   def one({name, kind, surface} = c, model) do
+    true = G2.Phases.available?(kind, model)
+    phased = G2.Phases.case?(kind)
     {:ok, counter} = Agent.start_link(fn -> 0 end)
     before = Agent.get(G2.Ledger, & &1.count)
-
-    if before + 3 > Agent.get(G2.Ledger, &Map.get(&1, :max_count, 30)),
-      do: raise("insufficient remaining request reservation")
-
     {agent, prompt} = build(c, model, counter)
+
+    if before + agent.usage_limits.request_limit >
+         Agent.get(G2.Ledger, &Map.get(&1, :max_count, 30)),
+       do: raise("insufficient remaining request reservation")
+
     started = System.monotonic_time(:millisecond)
-    {result, events} = execute(agent, prompt, surface)
+
+    {result, events, requests} =
+      if phased do
+        G2.Phases.capture(fn -> execute(agent, prompt, surface) end)
+      else
+        {result, events} = execute(agent, prompt, surface)
+        {result, events, []}
+      end
+
     elapsed = System.monotonic_time(:millisecond) - started
     effects = Agent.get(counter, & &1)
     Agent.stop(counter)
     after_count = Agent.get(G2.Ledger, & &1.count)
+    admissions = after_count - before
     summary = summarize(result)
     checks = check(kind, result, effects)
 
@@ -276,6 +306,16 @@ defmodule G2 do
         checks
       end
 
+    {checks, gap} =
+      if phased do
+        {phase_checks, gap} =
+          G2.Phases.check(kind, surface, result, effects, admissions, events, requests)
+
+        {Map.merge(checks, phase_checks), if(Enum.all?(Map.values(checks)), do: gap)}
+      else
+        {checks, nil}
+      end
+
     record = %{
       name: name,
       kind: kind,
@@ -283,16 +323,30 @@ defmodule G2 do
       time_utc: DateTime.utc_now() |> DateTime.to_iso8601(),
       elapsed_ms: elapsed,
       effects: effects,
-      admissions: after_count - before,
+      admissions: admissions,
       cumulative_admissions: after_count,
       conservative_reserved_usd:
         Agent.get(G2.Ledger, &Map.get(&1, :reserved_usd, after_count * 0.025)),
       event_tags: Enum.map(events, fn {tag, _} -> tag end),
       checks: checks,
       replay_evidence: replay_evidence?(kind, result),
-      accepted: Enum.all?(Map.values(checks)),
+      accepted: is_nil(gap) and Enum.all?(Map.values(checks)),
       result: summary
     }
+
+    record =
+      if phased do
+        evidence =
+          cond do
+            record.accepted -> :qualified
+            gap -> :no_evidence
+            true -> :failed
+          end
+
+        Map.merge(record, %{phase_evidence: evidence, phase_evidence_reason: gap})
+      else
+        record
+      end
 
     File.write!(path("results.jsonl"), Jason.encode!(record) <> "\n", [:append])
 
@@ -306,7 +360,9 @@ defmodule G2 do
           :admissions,
           :elapsed_ms,
           :cumulative_admissions,
-          :replay_evidence
+          :replay_evidence,
+          :phase_evidence,
+          :phase_evidence_reason
         ])
       )
     )
@@ -460,6 +516,9 @@ defmodule G2 do
             empty_logical_args: length(calls) == 1 and hd(calls).args == %{},
             zero_effects: effects == 0
           }
+
+        kind when kind in [:phase_tools, :phase_continue] ->
+          %{}
       end
 
     Map.merge(common, specific)
@@ -508,7 +567,12 @@ defmodule G2 do
     )
 
     selection = System.argv()
-    cases = Enum.filter(cases(), fn {name, _, _} -> name in selection end)
+
+    cases =
+      Enum.filter(cases(), fn {name, kind, _} ->
+        name in selection and G2.Phases.available?(kind, nil)
+      end)
+
     if cases == [], do: raise("explicit nonempty case selection required")
     records = Enum.map(cases, &one(&1, model(key)))
     if Enum.any?(records, &(not &1.accepted)), do: System.halt(1)

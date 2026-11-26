@@ -40,6 +40,31 @@ defmodule G2.TCP do
     %{index: 0, id: id, type: "function", function: f}
   end
 
+  def wire(payload, %{responses: items, id: id}) do
+    response = %{
+      "id" => id,
+      "object" => "response",
+      "model" => "gpt-6-luna",
+      "status" => "completed",
+      "output" => items,
+      "usage" => %{"input_tokens" => 20, "output_tokens" => 10, "total_tokens" => 30}
+    }
+
+    if payload["stream"] do
+      created = %{"id" => id, "object" => "response", "status" => "in_progress"}
+
+      frames = [
+        sse("response.created", %{"response" => created}),
+        Enum.with_index(items, &responses_item/2),
+        sse("response.completed", %{"response" => response})
+      ]
+
+      {"text/event-stream", IO.iodata_to_binary(frames)}
+    else
+      {"application/json", Jason.encode!(response)}
+    end
+  end
+
   def wire(payload, spec) do
     finish = Map.get(spec, :finish, "tool_calls")
 
@@ -93,7 +118,88 @@ defmodule G2.TCP do
     end
   end
 
-  def start(specs) do
+  defp responses_item(%{"type" => "function_call"} = item, index) do
+    sse("response.output_item.done", %{"output_index" => index, "item" => item})
+  end
+
+  defp responses_item(%{"content" => [%{"text" => text}]} = item, index) do
+    {head, tail} = String.split_at(text, div(String.length(text), 2))
+
+    [
+      sse("response.output_item.added", %{
+        "output_index" => index,
+        "item" => %{item | "content" => [], "status" => "in_progress"}
+      }),
+      Enum.map([head, tail], fn fragment ->
+        sse("response.output_text.delta", %{
+          "item_id" => item["id"],
+          "output_index" => index,
+          "content_index" => 0,
+          "delta" => fragment
+        })
+      end),
+      sse("response.output_item.done", %{"output_index" => index, "item" => item})
+    ]
+  end
+
+  defp sse(type, data),
+    do: "event: #{type}\ndata: #{Jason.encode!(Map.put(data, "type", type))}\n\n"
+
+  defp assistant(id, phase, text) do
+    %{
+      "id" => id,
+      "type" => "message",
+      "role" => "assistant",
+      "phase" => phase,
+      "status" => "completed",
+      "content" => [%{"type" => "output_text", "text" => text, "annotations" => []}]
+    }
+  end
+
+  def phase_specs(kind) do
+    narration = assistant("msg_1", "commentary", "I will check the marker.")
+
+    first =
+      case kind do
+        :phase_continue ->
+          [narration]
+
+        :phase_tools ->
+          [
+            narration,
+            %{
+              "id" => "fc_fixture",
+              "type" => "function_call",
+              "call_id" => "call_fixture",
+              "name" => "record_marker",
+              "arguments" => ~s({"arguments":{"marker":"seven"}}),
+              "status" => "completed"
+            }
+          ]
+      end
+
+    [
+      %{id: "resp_1", responses: first},
+      %{
+        id: "resp_2",
+        responses: [
+          assistant("msg_2", "commentary", "The check is complete."),
+          assistant("msg_3", "final_answer", ~s({"label":"accepted","count":7}))
+        ]
+      }
+    ]
+  end
+
+  def run_phase({_, kind, surface} = c, model) do
+    {model, peer} = start(phase_specs(kind), &%{model | base_url: &1})
+    record = G2.one(c, model)
+    payloads = finish(peer)
+    true = length(payloads) == record.admissions
+    true = Enum.all?(payloads, &(&1["stream"] == true == (surface == :stream)))
+    record
+  end
+
+  def start(specs, model \\ &G2.model("synthetic-not-a-credential", &1)) do
     owner = self()
     ref = make_ref()
 
@@ -109,7 +215,10 @@ defmodule G2.TCP do
           {payload, bytes} = request(socket)
 
           if System.get_env("G2_BOUNDED_INPUT") == "1" do
-            true = bytes <= 16_384 and length(payload["messages"]) <= 10
+            messages =
+              if Map.has_key?(spec, :responses), do: payload["input"], else: payload["messages"]
+
+            true = bytes <= 16_384 and length(messages) <= 10
 
             File.write!(
               G2.path("wire-payloads.jsonl"),
@@ -133,8 +242,7 @@ defmodule G2.TCP do
         :gen_tcp.close(listener)
       end)
 
-    {G2.model("synthetic-not-a-credential", "http://127.0.0.1:#{port}/v1"),
-     {listener, pid, mon, ref}}
+    {model.("http://127.0.0.1:#{port}/v1"), {listener, pid, mon, ref}}
   end
 
   def finish({listener, pid, mon, ref}) do
@@ -187,7 +295,7 @@ defmodule G2.TCP do
     {:ok, ledger} = Agent.start_link(fn -> %{count: 0} end, name: G2.Ledger)
 
     records =
-      for {name, kind, _} = c <- G2.cases() do
+      for {name, kind, _} = c <- G2.cases(), G2.Phases.available?(kind, nil) do
         Agent.update(ledger, fn _ -> %{count: 0} end)
         {model, peer} = start(specs(kind))
         r = G2.one(c, model)
