@@ -637,17 +637,26 @@ defmodule ExAgent.Run.ModelRequest do
         %ExAgent.RequestError{provider: :rate_limiter, reason: reason, model: model} = error
       )
       when not is_nil(gate) do
-    # A later Fallback candidate can be denied after an earlier leaf reported usage.
-    if match?(%Response{usage: %Usage{}}, error.partial_response) do
-      ExecutionScope.record_usage(
-        state.execution_scope,
-        state.model_request_id,
-        error.partial_response.usage,
-        true
-      )
-    end
-
     state = if is_struct(model), do: %{state | model: model}, else: state
+
+    state =
+      case error.partial_response do
+        %Response{finish_reason: finish} = raw when Model.complete_finish?(finish) ->
+          # The provider answered before the settlement ACK was abandoned.
+          {state, _} = retain_failed_response(state, raw)
+          response = state.pending_response
+          record_rate_usage(state, response.usage)
+          %{state | pending_response: snapshot_usage(state, response)}
+
+        %Response{usage: %Usage{} = usage} ->
+          # A later Fallback leaf can be refused after an earlier leaf reported usage.
+          record_rate_usage(state, usage)
+          state
+
+        _ ->
+          state
+      end
+
     Run.fail(state, reason)
   end
 
@@ -665,22 +674,8 @@ defmodule ExAgent.Run.ModelRequest do
 
     case reason.partial_response do
       %Response{} = raw ->
-        # A terminal bill can arrive without echoing the delivered stream.
-        raw =
-          if raw.parts == [] and raw.payload_omitted == nil and state.pending_response,
-            do: %{raw | parts: state.pending_response.parts},
-            else: raw
-
-        {bounded_usage, usage_error} = Retention.usage(raw.usage)
-
-        response =
-          if Retention.check(raw, state.max_payload_bytes, :response) == :ok,
-            do: %{raw | usage: bounded_usage},
-            else: Retention.omit_response(raw, state.max_payload_bytes)
-
-        previous = if state.pending_response, do: state.pending_response.usage, else: nil
-        usage = replace_request_usage(state.usage, previous, response.usage)
-        state = %{state | pending_response: response, usage: usage}
+        {state, usage_error} = retain_failed_response(state, raw)
+        response = state.pending_response
 
         fail_model_request(
           state,
@@ -698,6 +693,28 @@ defmodule ExAgent.Run.ModelRequest do
   # model failure shape of a run.
   def request_failed(state, reason),
     do: request_failed(state, ExAgent.RequestError.wrap(reason))
+
+  defp record_rate_usage(state, usage),
+    do: ExecutionScope.record_usage(state.execution_scope, state.model_request_id, usage, true)
+
+  defp retain_failed_response(state, raw) do
+    # A terminal bill can arrive without echoing the delivered stream.
+    raw =
+      if raw.parts == [] and raw.payload_omitted == nil and state.pending_response,
+        do: %{raw | parts: state.pending_response.parts},
+        else: raw
+
+    {bounded_usage, usage_error} = Retention.usage(raw.usage)
+
+    response =
+      if Retention.check(raw, state.max_payload_bytes, :response) == :ok,
+        do: %{raw | usage: bounded_usage},
+        else: Retention.omit_response(raw, state.max_payload_bytes)
+
+    previous = if state.pending_response, do: state.pending_response.usage, else: nil
+    usage = replace_request_usage(state.usage, previous, response.usage)
+    {%{state | pending_response: response, usage: usage}, usage_error}
+  end
 
   # The accounting result is the one an accepted response would get: it
   # decides only when a capability recovers the request.

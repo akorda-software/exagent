@@ -1,6 +1,6 @@
 defmodule ExAgent.ContinuationModelRecoveryTest do
   use ExUnit.Case, async: false
-  alias ExAgent.{Continuation, Store}
+  alias ExAgent.{Continuation, RateLimiter, RunError, Store}
   alias ExAgent.Message.{Part, Response, Usage}
 
   defmodule JournalModel do
@@ -55,6 +55,80 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
   setup do
     start_supervised!({Store.ETS, name: __MODULE__})
     %{store: Store.scoped({Store.ETS, __MODULE__}, "model-recovery")}
+  end
+
+  test "an expired quota ACK before the model intent leaves the C7 journal empty", %{store: store} do
+    {pid, agent} = limited_agent(mode: :return)
+    config = %{config(store) | lease_ms: 900}
+    :ok = :sys.suspend(pid)
+
+    task = Task.async(fn -> ExAgent.run(agent, "input", continuation: config) end)
+
+    try do
+      assert {:error, %RunError{reason: :deadline_exceeded, partial: %{request_count: 0}}} =
+               Task.await(task, 2_000)
+
+      assert {:ok, %{effects: []}} = Continuation.get(store, config.id)
+      refute_received {:model_effect, _, _, _}
+    after
+      :ok = :sys.resume(pid)
+    end
+
+    assert {:ok, %{output: "raw"}} =
+             ExAgent.run(agent, "new run", deadline: quota_probe_deadline())
+
+    assert_receive {:model_effect, worker, 0, _}
+    assert worker == self()
+    refute_received {:model_effect, _, _, _}
+  end
+
+  test "a settlement deadline after dispatch requires C7 reconciliation without replay",
+       %{store: store} do
+    {pid, agent} = limited_agent([])
+    config = %{config(store) | lease_ms: 900}
+    task = Task.async(fn -> ExAgent.run(agent, "input", continuation: config) end)
+
+    assert_receive {:model_effect, provider, 0, response}, 2_000
+
+    assert {:ok, %{effects: [%{kind: :model, phase: :intent, state: :running}]}} =
+             Continuation.get(store, config.id)
+
+    :ok = :sys.suspend(pid)
+
+    try do
+      send(provider, :release_model)
+
+      assert {:error, %RunError{reason: :deadline_exceeded, partial: partial}} =
+               Task.await(task, 2_000)
+
+      assert partial.request_count == 1
+      assert partial.pending_response.parts == response.parts
+      assert %Usage{input_tokens: 2, output_tokens: 3} = partial.usage
+      assert {:ok, %{status: :executing}} = Continuation.get(store, config.id)
+    after
+      :ok = :sys.resume(pid)
+    end
+
+    record = recover(store)
+
+    assert {:ok, %{status: :uncertain, effects: [%{effect_id: id, state: :uncertain}]}} =
+             Continuation.get(store, config.id)
+
+    assert {:error, %RunError{}} =
+             ExAgent.resume(agent, reference(record), continuation: config)
+
+    refute_received {:model_effect, _, _, _}
+
+    evidence = %{response: response, model_data: %{"index" => 1}}
+    opts = admin(record, "settle-response") ++ [agent: agent, continuation: config]
+
+    assert {:ok, %{record: ready}} =
+             Continuation.reconcile_model(store, config.id, id, evidence, opts)
+
+    assert {:ok, %{output: "raw", request_count: 1}} =
+             ExAgent.resume(agent, reference(ready), continuation: config)
+
+    refute_received {:model_effect, _, _, _}
   end
 
   test "first uncertain request binds current template before codec can conceal a changed configuration",
@@ -617,6 +691,18 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
       authorize: fn :host, _, _ -> {:ok, "operator"} end,
       diagnostics: true
     ]
+
+  defp limited_agent(opts) do
+    name = __MODULE__.Quota
+    pid = start_supervised!({RateLimiter, name: name, limits: %{"synthetic" => [rpm: 1]}})
+    model = struct!(JournalModel, [{:owner, self()} | opts])
+    {pid, ExAgent.new(model: model, rate_limiter: name)}
+  end
+
+  defp quota_probe_deadline, do: System.monotonic_time(:millisecond) + 2_000
+
+  defp reference(record),
+    do: %{id: "conversation", record_id: record["record_id"], revision: record["revision"]}
 
   defp config(store),
     do: %{

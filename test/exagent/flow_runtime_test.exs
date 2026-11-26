@@ -799,7 +799,8 @@ defmodule ExAgent.FlowRuntimeTest do
     end
   end
 
-  for mode <- [:sequence, :fail_fast, :collect], cause <- [:usage, :deadline, :quota] do
+  for mode <- [:sequence, :fail_fast, :collect],
+      cause <- [:usage, :deadline, :quota, :quota_deadline] do
     @tag mode: mode, cause: cause
     test "#{mode} persists a #{cause} refusal before dispatch and reads it without replay",
          %{mode: mode, cause: cause} = c do
@@ -833,6 +834,14 @@ defmodule ExAgent.FlowRuntimeTest do
 
             {%{blocked | rate_limiter: name}, [], {:rate_limited, "test", :infinity},
              %{"reason" => "rate_limited"}}
+
+          :quota_deadline ->
+            name = __MODULE__.Quota
+            start_supervised!({ExAgent.RateLimiter, name: name, limits: %{"test" => [rpm: 1]}})
+            deadline = System.monotonic_time(:millisecond) + 900
+
+            {%{blocked | rate_limiter: name}, [deadline: deadline], :deadline_exceeded,
+             %{"reason" => "deadline_exceeded"}}
         end
 
       sibling =
@@ -851,7 +860,24 @@ defmodule ExAgent.FlowRuntimeTest do
           else: {Flow, [kind: :parallel, failure_policy: mode, max_concurrency: 1]}
 
       d = module.new([id: "admission", version: "1", steps: steps] ++ opts)
-      outcome = module.run(d, "root", continuation: c.config, step_options: %{"A" => options})
+
+      run = fn ->
+        module.run(d, "root", continuation: c.config, step_options: %{"A" => options})
+      end
+
+      outcome =
+        if cause == :quota_deadline do
+          limiter = Process.whereis(blocked.rate_limiter)
+          :ok = :sys.suspend(limiter)
+
+          try do
+            Task.await(Task.async(run), 2_500)
+          after
+            :ok = :sys.resume(limiter)
+          end
+        else
+          run.()
+        end
 
       result =
         case mode do

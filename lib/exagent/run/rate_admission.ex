@@ -4,6 +4,7 @@ defmodule ExAgent.Run.RateAdmission do
   alias ExAgent.Compaction.Estimate
   alias ExAgent.Message.{Response, Usage}
   alias ExAgent.Models.Fallback
+  require Model
 
   # Reserve the first actual leaf before the scope ledger and durable intent.
   # Fallback consumes the selected path once, then reserves every later leaf.
@@ -48,7 +49,7 @@ defmodule ExAgent.Run.RateAdmission do
   end
 
   def discard(nil), do: :ok
-  def discard(gate), do: RateLimiter.finish(gate.permit, :unused)
+  def discard(gate), do: RateLimiter.release(gate.permit)
 
   # The quota ACK can block or the limiter can restart. Finish this handshake
   # before the first durable intent; a granted first permit survives a restart.
@@ -60,7 +61,7 @@ defmodule ExAgent.Run.RateAdmission do
         {:ok, permit}
       else
         error ->
-          RateLimiter.finish(permit, :unused)
+          RateLimiter.release(permit)
           error
       end
     end
@@ -72,12 +73,12 @@ defmodule ExAgent.Run.RateAdmission do
     with {:ok, permit} <- reservation do
       with :ok <- ExAgent.RunStream.check_cancellation(),
            :ok <- ExecutionScope.check_reserved_request(gate.scope, gate.id),
-           :ok <- check_deadline(gate.scope.deadline) do
-        :ok = RateLimiter.started(permit)
+           :ok <- check_deadline(gate.scope.deadline),
+           :ok <- RateLimiter.started(permit) do
         {:ok, permit}
       else
         error ->
-          RateLimiter.finish(permit, :unused)
+          RateLimiter.release(permit)
           error
       end
     end
@@ -97,9 +98,8 @@ defmodule ExAgent.Run.RateAdmission do
         try do
           result = dispatch.(Model.attempt_settings(model, settings, gate.scope.deadline))
           settle(permit, result)
-          result
         after
-          RateLimiter.finish(permit, :unknown)
+          RateLimiter.release(permit)
         end
 
       {:error, reason} ->
@@ -115,10 +115,9 @@ defmodule ExAgent.Run.RateAdmission do
           |> Stream.transform(
             fn -> permit end,
             fn event, permit ->
-              settle(permit, event)
-              {[event], permit}
+              {[settle(permit, event)], permit}
             end,
-            fn permit -> RateLimiter.finish(permit, :unknown) end
+            &RateLimiter.release/1
           )
 
         {:error, reason} ->
@@ -127,10 +126,27 @@ defmodule ExAgent.Run.RateAdmission do
     end)
   end
 
-  defp settle(permit, {ok, %Response{usage: usage}, _}) when ok in [:ok, :response],
-    do: RateLimiter.finish(permit, {tokens(usage), nil})
+  defp settle(permit, {ok, %Response{} = response, model} = terminal)
+       when ok in [:ok, :response] do
+    case RateLimiter.finish(permit, {tokens(response.usage), nil}) do
+      {:error, :deadline_exceeded} when Model.complete_finish?(response.finish_reason) ->
+        {:error,
+         %RequestError{
+           provider: :rate_limiter,
+           reason: :deadline_exceeded,
+           partial_response: response,
+           model: model
+         }}
 
-  defp settle(permit, {:error, %RequestError{status: status, retry_after_ms: ms} = error}) do
+      _ ->
+        terminal
+    end
+  end
+
+  defp settle(
+         permit,
+         {:error, %RequestError{status: status, retry_after_ms: ms} = error} = terminal
+       ) do
     hint = if status in [429, 503] and is_integer(ms) and ms >= 0, do: ms
 
     total =
@@ -146,9 +162,10 @@ defmodule ExAgent.Run.RateAdmission do
       end
 
     RateLimiter.finish(permit, {total, hint})
+    terminal
   end
 
-  defp settle(_, _), do: :ok
+  defp settle(_, event), do: event
 
   defp rejection_tokens(%Usage{accounting: %{"source" => "req_llm"}} = usage) do
     if Usage.validate(usage) == :ok do

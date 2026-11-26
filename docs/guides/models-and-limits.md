@@ -930,13 +930,18 @@ compatible candidate in selection order. A quota refusal ends selection.
 Earlier attempts already dispatched remain accounted for. The run ledger
 counts the Fallback group as one logical request.
 
-When a wait cannot fit the run deadline, `RunError.reason` is
-`{:rate_limited, key, wait_ms}`. An occupied slot with no known release time
-gives `:unknown` when its wait expires. A request larger than the entire TPM
-budget gives `:infinity`. A full queue gives `:queue_full`; the
-`:max_queue` child option defaults to 1024 waiting callers per key. A
-configured limiter that is down gives `:rate_limiter_unavailable`. Refusing
-the first attempt leaves the admitted request count and cost unchanged.
+A known quota delay that cannot fit the run deadline gives
+`{:rate_limited, key, wait_ms}` immediately. A request larger than the entire
+TPM budget gives `:infinity`. A full queue gives `:queue_full`. The
+`:max_queue` child option defaults to 1024 waiting callers per key.
+A configured limiter that is down gives `:rate_limiter_unavailable`.
+
+Reservation, authorization and terminal settlement share the remaining run
+deadline. If a queue wait or quota reply misses it, `RunError.reason` is
+`:deadline_exceeded`. This is the run deadline passed through Server, Session,
+Composition, Flow or a background agent's options. It can be tightened by a
+parent scope or a continuation lease. Refusal before the first intent adds no
+model request or cost.
 
 A delay above 4,294,967,295 ms cannot fit a VM timer. The limiter rejects
 new and queued callers immediately with `{:rate_limited, key, :infinity}`.
@@ -944,13 +949,18 @@ After the provider confirms that calls can resume, clear that key's cooldown
 with `ExAgent.RateLimiter.reset_cooldown(MyApp.ModelQuota, "test")`. Other
 keys, rolling usage and concurrency reservations keep their current values.
 
-The limiter monitors waiting callers and active leases so cancellation frees
-capacity. A durable run writes its model intent after the initial quota ACK.
-Loss of this ACK leaves no model intent or counted request. A granted permit
-survives a limiter restart. Dispatch still requires the durable ACK and time
-remaining on the run deadline. Resume uses the host's current limiter. A limiter restart resets
-quota history and cooldowns. Other nodes, direct SDK calls and other processes
-that bypass this limiter consume upstream quota independently.
+Unused permits expire at the run deadline. The limiter also monitors their
+owners for cleanup. A durable run writes its first model intent after the
+quota authorization reply. Dispatch checks the deadline again after the
+durable acknowledgement. If settlement times out, the limiter still applies
+the terminal report when it processes it. Observed usage stays in the run's
+partial result. A complete provider reply is diagnostic in
+`partial.pending_response`. An incomplete terminal keeps its own reason.
+An open durable intent requires reconciliation before resuming.
+
+A granted permit survives a limiter restart. Resume uses the host's current
+limiter, and a restart resets quota history and cooldowns. Other nodes and
+processes that bypass the limiter consume upstream quota independently.
 
 ## Bound requests and tool calls
 
@@ -1200,7 +1210,7 @@ progress made so far. Its reasons, grouped by cause:
 |---|---|
 | Prompt data | `:invalid_prompt`, `{:invalid_prompt_part, index}` |
 | Limits and budgets | `{:max_steps_exceeded, n}`, `{:usage_limit_exceeded, which, value}`, `:cost_unknown`, `{:accounting_unavailable, dimension, why}`, `:deadline_exceeded`, `{:concurrency_limit_exceeded, n}`, `:cancelled` |
-| Shared provider quota | `{:rate_limited, key, milliseconds_or_cause}`, `:rate_limiter_unavailable` |
+| Shared provider quota | `{:rate_limited, key, milliseconds_or_cause}`, `:rate_limiter_unavailable`, `:deadline_exceeded` |
 | Retention | `{:retention_limit_exceeded, %{boundary, bytes, limit}}`, `:omitted_payload_history` |
 | Model and profile | `{:model_request_failed, %RequestError{}}`, `{:incomplete_response, finish}`, `{:unsupported, :tools}`, `{:unsupported, :native_output}`, `:invalid_model_profile` |
 | Model response | `:duplicate_tool_call_id`, `:invalid_tool_call_id`, `:invalid_model_usage`, `:invalid_model_response_transform` (an `after_model_request` result whose calls or size cannot be accepted) |

@@ -15,7 +15,10 @@ defmodule ExAgent.RateLimiter do
 
   The queue holds at most `:max_queue` waiters per key (default 1024).
   A zero-argument `:clock` can supply monotonic milliseconds for quota time.
-  Run deadlines always use the VM monotonic clock.
+  Reservation, authorization and settlement replies share the run deadline
+  on the VM monotonic clock. An unused permit expires at that deadline.
+  The limiter still applies a dispatched attempt's settlement if it receives
+  the report late. Missing terminal usage leaves the estimate charged.
   """
   use GenServer
   alias ExAgent.Options
@@ -23,6 +26,10 @@ defmodule ExAgent.RateLimiter do
   @type key :: String.t() | {String.t(), String.t()}
   @window 60_000
   @max_timer_ms 4_294_967_295
+  @deadline_error {:error, :deadline_exceeded}
+  @pending 0
+  @started 1
+  @expired 2
 
   @doc "Builds a supervisor child specification and validates its configuration."
   @spec child_spec(keyword()) :: Supervisor.child_spec()
@@ -100,30 +107,63 @@ defmodule ExAgent.RateLimiter do
     max_queue = Keyword.get(opts, :max_queue, 1024)
     check!(is_function(clock, 0), :clock, "a zero-argument monotonic millisecond clock")
     check!(is_integer(max_queue) and max_queue > 0, :max_queue, "a positive integer")
-    {opts[:name], %{buckets: buckets, leases: %{}, clock: clock, max_queue: max_queue}}
+
+    {opts[:name],
+     %{
+       buckets: buckets,
+       leases: %{},
+       clock: clock,
+       vm_clock?: not Keyword.has_key?(opts, :clock),
+       max_queue: max_queue
+     }}
   end
 
   defp check!(valid, key, expected), do: Options.check!(valid, "RateLimiter", key, expected)
   defp label?(s), do: is_binary(s) and byte_size(s) in 1..256 and String.valid?(s)
 
   @doc false
-  def reserve(name, identity, input, output, deadline),
-    do: call(name, {:reserve, identity, input, output, deadline})
+  def reserve(name, identity, input, output, deadline) do
+    if remaining(deadline) == 0,
+      do: @deadline_error,
+      else: call(name, {:reserve, identity, input, output, deadline}, deadline)
+  end
 
   @doc false
   def dispatch(nil), do: :ok
-  def dispatch({pid, ref}), do: call(pid, {:dispatch, ref})
 
-  # Starting an acknowledged permit cannot fail after a durable intent. Keep
-  # the reservation pending through the writer ACK, then start the window
-  # from the actual attempt. The sender's terminal call follows this cast.
+  def dispatch({pid, ref, deadline, _}) do
+    if remaining(deadline) == 0,
+      do: @deadline_error,
+      else: call(pid, {:dispatch, ref}, deadline)
+  end
+
+  # Acknowledged permits need no server round trip after the intent. The
+  # shared marker orders the local dispatch against expiry even when the
+  # limiter is suspended and processes the expiry before the start cast.
   @doc false
   def started(nil), do: :ok
-  def started({pid, ref}), do: GenServer.cast(pid, {:started, ref})
+
+  def started({pid, ref, deadline, marker}) do
+    with false <- remaining(deadline) == 0,
+         :ok <- :atomics.compare_exchange(marker, 1, @pending, @started),
+         now = System.monotonic_time(:millisecond),
+         true <- is_nil(deadline) or now < deadline do
+      GenServer.cast(pid, {:started, ref, now})
+    else
+      _ -> @deadline_error
+    end
+  end
 
   @doc false
   def finish(nil, _), do: :ok
-  def finish({pid, ref}, outcome), do: call(pid, {:finish, ref, outcome})
+
+  # Always send the terminal. Abandoning its reply does not withdraw the
+  # report, and the start cast and terminal arrive in sender order.
+  def finish({pid, ref, deadline, _}, outcome), do: call(pid, {:finish, ref, outcome}, deadline)
+
+  @doc false
+  def release(nil), do: :ok
+  def release({pid, ref, _, _}), do: GenServer.cast(pid, {:finish, ref, :unknown})
 
   @doc """
   Clears a configured key's provider cooldown and wakes its queue. RPM, TPM
@@ -133,10 +173,36 @@ defmodule ExAgent.RateLimiter do
   @spec reset_cooldown(atom(), key()) :: :ok | {:error, :unknown_key | :rate_limiter_unavailable}
   def reset_cooldown(name, key), do: call(name, {:reset_cooldown, key})
 
-  defp call(server, message) do
-    GenServer.call(server, message, :infinity)
-  catch
-    :exit, _ -> {:error, :rate_limiter_unavailable}
+  defp call(server, message, deadline \\ nil) do
+    ack =
+      case GenServer.whereis(server) do
+        pid when is_pid(pid) and pid != self() ->
+          pid |> :gen_server.send_request(message) |> receive_ack(deadline)
+
+        _ ->
+          :unavailable
+      end
+
+    case {ack, remaining(deadline)} do
+      {_, 0} -> @deadline_error
+      {:timeout, _} -> @deadline_error
+      {{:reply, reply}, _} -> reply
+      _ -> {:error, :rate_limiter_unavailable}
+    end
+  end
+
+  defp receive_ack(request, nil), do: :gen_server.receive_response(request, :infinity)
+
+  defp receive_ack(request, deadline) do
+    if remaining(deadline) > @max_timer_ms do
+      case :gen_server.wait_response(request, @max_timer_ms) do
+        :timeout -> receive_ack(request, deadline)
+        ack -> ack
+      end
+    else
+      # receive_response removes the reply alias when the deadline expires.
+      :gen_server.receive_response(request, {:abs, deadline})
+    end
   end
 
   @impl true
@@ -145,12 +211,16 @@ defmodule ExAgent.RateLimiter do
   @impl true
   def handle_call({:reserve, {provider, _} = identity, input, output, deadline}, from, state) do
     key = if Map.has_key?(state.buckets, identity), do: identity, else: provider
+    bucket = state.buckets[key]
 
-    case state.buckets[key] do
-      nil ->
+    cond do
+      remaining(deadline) == 0 ->
+        {:reply, @deadline_error, state}
+
+      is_nil(bucket) ->
         {:reply, {:ok, nil}, state}
 
-      bucket ->
+      true ->
         tokens =
           if bucket.limits[:tpm],
             do: input + (output || bucket.limits[:default_output_tokens] || 4096),
@@ -161,8 +231,8 @@ defmodule ExAgent.RateLimiter do
         wait = delay(bucket, tokens, now)
 
         cond do
-          reject?(wait, deadline) ->
-            {:reply, reject(key, wait), put_in(state.buckets[key], bucket)}
+          error = refusal(key, wait, remaining(deadline)) ->
+            {:reply, error, put_in(state.buckets[key], bucket)}
 
           :queue.len(bucket.queue) >= state.max_queue ->
             {:reply, reject(key, :queue_full), state}
@@ -190,11 +260,11 @@ defmodule ExAgent.RateLimiter do
 
   def handle_call({:dispatch, ref}, _, state) do
     case state.leases[ref] do
-      {key, {:reserved, tokens, deadline}} ->
-        if remaining(deadline) == 0 do
-          {:reply, {:error, :deadline_exceeded}, finish_lease(state, ref, :unused)}
+      {key, {:reserved, lease}} ->
+        if remaining(lease.deadline) == 0 do
+          {:reply, @deadline_error, finish_lease(state, ref, :unused)}
         else
-          state = put_in(state.leases[ref], {key, {:authorized, tokens}})
+          state = put_in(state.leases[ref], {key, {:authorized, lease}})
           {:reply, :ok, drain(state, key, state.buckets[key], state.clock.())}
         end
 
@@ -204,30 +274,54 @@ defmodule ExAgent.RateLimiter do
   end
 
   @impl true
-  def handle_cast({:started, ref}, state) do
+  def handle_cast({:started, ref, at}, state) do
     case state.leases[ref] do
-      {key, {:authorized, tokens}} -> {:noreply, start_window(state, key, ref, tokens)}
+      {key, {:authorized, lease}} -> {:noreply, start_window(state, key, ref, lease, at)}
       _ -> {:noreply, state}
     end
   end
 
-  defp start_window(state, key, ref, tokens) do
+  def handle_cast({:finish, ref, outcome}, state),
+    do: {:noreply, finish_lease(state, ref, outcome)}
+
+  defp start_window(state, key, ref, lease, at) do
+    cancel_timer(lease.timer)
     now = state.clock.()
-    expiry = now + @window + Integer.mod(-now, 1000)
+    at = if state.vm_clock?, do: at, else: now
+    expiry = at + @window + Integer.mod(-at, 1000)
 
     bucket =
       state.buckets[key]
       |> prune(now)
-      |> unreserve(tokens)
-      |> change_window(expiry, 1, tokens)
+      |> unreserve(lease.tokens)
+      |> change_window(expiry, 1, lease.tokens)
 
-    state = put_in(state.leases[ref], {key, {expiry, tokens}})
+    state = put_in(state.leases[ref], {key, {expiry, lease.tokens}})
     drain(state, key, bucket, now)
   end
 
   @impl true
   def handle_info({:DOWN, ref, :process, _, _}, state),
     do: {:noreply, finish_lease(state, ref, :unknown)}
+
+  def handle_info({:expire, ref}, state) do
+    case state.leases[ref] do
+      {key, {phase, lease}} when phase in [:reserved, :authorized] ->
+        case remaining(lease.deadline) do
+          0 ->
+            if :atomics.compare_exchange(lease.marker, 1, @pending, @expired) == :ok,
+              do: {:noreply, finish_lease(state, ref, :unused)},
+              else: {:noreply, state}
+
+          left ->
+            lease = %{lease | timer: expiry_timer(ref, left)}
+            {:noreply, put_in(state.leases[ref], {key, {phase, lease}})}
+        end
+
+      _ ->
+        {:noreply, state}
+    end
+  end
 
   def handle_info({:wake, key, tag}, state) do
     bucket = state.buckets[key]
@@ -261,11 +355,9 @@ defmodule ExAgent.RateLimiter do
             :waiting ->
               %{bucket | queue: :queue.filter(&(&1.ref != ref), bucket.queue)}
 
-            {:reserved, tokens, _deadline} ->
-              %{unreserve(bucket, tokens) | active: bucket.active - 1}
-
-            {:authorized, tokens} ->
-              %{unreserve(bucket, tokens) | active: bucket.active - 1}
+            {phase, lease} when phase in [:reserved, :authorized] ->
+              cancel_timer(lease.timer)
+              %{unreserve(bucket, lease.tokens) | active: bucket.active - 1}
 
             {expiry, tokens} ->
               bucket = %{bucket | active: bucket.active - 1}
@@ -307,8 +399,8 @@ defmodule ExAgent.RateLimiter do
         wait = delay(bucket, item.tokens, now)
 
         cond do
-          reject?(wait, item.deadline) ->
-            GenServer.reply(item.from, reject(key, wait))
+          error = refusal(key, wait, remaining(item.deadline)) ->
+            GenServer.reply(item.from, error)
             Process.demonitor(item.ref, [:flush])
 
             advance(
@@ -325,8 +417,15 @@ defmodule ExAgent.RateLimiter do
                 pending_requests: bucket.pending_requests + 1
             }
 
-            state = put_in(state.leases[item.ref], {key, {:reserved, item.tokens, item.deadline}})
-            GenServer.reply(item.from, {:ok, {self(), item.ref}})
+            lease = %{
+              deadline: item.deadline,
+              tokens: item.tokens,
+              marker: :atomics.new(1, signed: false),
+              timer: expiry_timer(item.ref, remaining(item.deadline))
+            }
+
+            state = put_in(state.leases[item.ref], {key, {:reserved, lease}})
+            GenServer.reply(item.from, {:ok, {self(), item.ref, item.deadline, lease.marker}})
             advance(state, key, %{bucket | queue: rest, active: bucket.active + 1}, now)
 
           true ->
@@ -356,7 +455,7 @@ defmodule ExAgent.RateLimiter do
         left = remaining(item.deadline)
 
         if left == 0 do
-          GenServer.reply(item.from, reject(key, wait))
+          GenServer.reply(item.from, refusal(key, wait, left))
           Process.demonitor(item.ref, [:flush])
           {queue, %{state | leases: Map.delete(state.leases, item.ref)}, wake}
         else
@@ -370,12 +469,24 @@ defmodule ExAgent.RateLimiter do
 
   defp remaining(nil), do: :infinity
   defp remaining(deadline), do: max(0, deadline - System.monotonic_time(:millisecond))
-  defp reject?(:infinity, _), do: true
 
-  defp reject?(wait, deadline) do
-    left = remaining(deadline)
-    left == 0 or (is_integer(wait) and wait >= left)
+  defp refusal(key, wait, 0) do
+    event(:reject, key, wait)
+    @deadline_error
   end
+
+  defp refusal(key, wait, left) when wait == :infinity or (is_integer(wait) and wait >= left),
+    do: reject(key, wait)
+
+  defp refusal(_, _, _), do: nil
+
+  defp expiry_timer(_, :infinity), do: nil
+
+  defp expiry_timer(ref, left),
+    do: Process.send_after(self(), {:expire, ref}, min(left, @max_timer_ms))
+
+  defp cancel_timer(nil), do: :ok
+  defp cancel_timer(timer), do: Process.cancel_timer(timer)
 
   defp reject(key, wait) do
     event(:reject, key, wait)

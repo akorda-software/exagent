@@ -514,6 +514,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 | Unidad | Estado |
 |---|---|
+| Ola 16 · Plazo de cuota | Implementado en el scope común. Pruebas de limitador suspendido, permisos vencidos, liquidación tardía, varios intentos de Fallback y recuperación C7 en `rate_limiter_test.exs`, `flow_runtime_test.exs` y `continuation_model_recovery_test.exs`. Cuota local al nodo. |
 | Ola 14 · Espera y aviso de Jobs | Ambos backends publican `Jobs.Job`. El host elige los avisos y los lectores observan el resultado. `jobs_test.exs` cubre lectores concurrentes. PostgreSQL 17.4 privado verifica el recibo y la entrega por Oban en 35 pruebas de Jobs, Store segmentado y Eval durable. `gen-live` pasa 21 pruebas con actividad del aviso en el chat. |
 | Ola 12 · MCP HTTP sin sesión | Perfil opt-in `2026-07-28` con discovery, actor por petición, cabeceras cotejadas y versión ligada a C7. `modern_http_test.exs`, `continuation_binding_test.exs` y la sonda TypeScript 2.4.0 cubren dos réplicas y ambos sentidos. Tasks queda en diseño hasta poder consultar el mismo ID tras perder el acuse y cancelar desde el estado confirmado. |
 | Ola 12 · QA funcional | Corregidos los seis hallazgos en resultados de Composition/Flow, recuperación y reconciliación C7, guardrails, chat generado y terminales documentados. Regresiones en esquema, demanda, Jobs, restauración publicada y el arnés `gen-live` con PostgreSQL privado. |

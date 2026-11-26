@@ -321,6 +321,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   Google quota errors also expose a bounded, typed RetryInfo delay. Existing
   definitions and persisted continuations require no migration.
 
+- Quota reservation, authorization and settlement replies share the effective
+  run deadline. Handle `:deadline_exceeded` when a reply or queue wait expires,
+  including waits formerly reported as `{:rate_limited, key, :unknown}`.
+  Unused permits expire. Late settlement preserves dispatched quota, reported
+  usage and open C7 intents.
+  [Migration](guides/migration.md#handle-provider-quota-deadlines)
+
 - `Tool.OutputLimit.new(offload: {module, handle})` stores large callable results
   by run and contributes `read_result` and `grep_result`. The included
   `Tool.ResultStore.ETS` enforces byte, entry and TTL limits. Durable records

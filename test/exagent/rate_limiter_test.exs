@@ -1,6 +1,6 @@
 defmodule ExAgent.RateLimiterTest do
   use ExUnit.Case, async: true
-  alias ExAgent.{Message, RateLimiter, RequestError, RunError}
+  alias ExAgent.{Jobs, Message, RateLimiter, RequestError, RunError, Server, Session}
   alias ExAgent.Message.{Response, Usage}
   alias ExAgent.Models.Fallback
 
@@ -26,6 +26,7 @@ defmodule ExAgent.RateLimiterTest do
         if model.reply == :hold do
           receive do
             :release -> :ok
+            {:release, result} -> result
           end
         else
           model.reply
@@ -318,6 +319,80 @@ defmodule ExAgent.RateLimiterTest do
     refute_received {:io, _, _}
   end
 
+  test "a suspended limiter cannot retain a run waiting for its reservation", %{clock: clock} do
+    pid = start(clock, %{"provider" => [rpm: 1, concurrency: 1]})
+    a = agent(model("new", :ok))
+    owner = self()
+    :ok = :sys.suspend(pid)
+
+    task =
+      Task.async(fn ->
+        send(owner, {:run_result, run(a, deadline: soon())})
+
+        receive do
+          :run_again -> run(a, deadline: deadline())
+        end
+      end)
+
+    try do
+      assert_receive {:run_result,
+                      {:error,
+                       %RunError{reason: :deadline_exceeded, partial: %{request_count: 0}}}},
+                     2_000
+
+      refute_received {:io, _, _}
+    after
+      :ok = :sys.resume(pid)
+    end
+
+    send(task.pid, :run_again)
+    assert {:ok, %{request_count: 1}} = Task.await(task)
+    assert_receive {:io, "new", _}
+    refute_received {:io, _, _}
+  end
+
+  test "Server, Session and a background agent use their run deadline while quota is suspended",
+       %{clock: clock} do
+    pid = start(clock, %{"provider" => [concurrency: 1]})
+    a = agent(model("new", :ok))
+    server = start_supervised!({Server, agent: a})
+    participant = Session.Participant.new(id: "agent", kind: :agent, ref: a)
+    session = start_supervised!({Session, participants: [participant]})
+    assert {:ok, "agent"} = Session.start(session)
+    jobs = start_supervised!(Jobs)
+    :ok = :sys.suspend(pid)
+
+    try do
+      server_turn = Task.async(fn -> Server.chat(server, "go", deadline: soon()) end)
+      session_turn = Task.async(fn -> Session.chat(session, "agent", "go", deadline: soon()) end)
+
+      tool =
+        Jobs.agent_tool(
+          jobs: jobs,
+          name: "background",
+          description: "Run the agent",
+          agent: a,
+          run_opts: fn _ -> [deadline: soon()] end
+        )
+
+      %{"job_id" => id} = tool.call.(%ExAgent.RunContext{}, %{"prompt" => "go"})
+
+      for turn <- [server_turn, session_turn] do
+        assert {:error, %RunError{reason: :deadline_exceeded, partial: %{request_count: 0}}} =
+                 Task.await(turn, 2_000)
+      end
+
+      assert {:ok, %Jobs.Job{status: :failed, error: ":deadline_exceeded"}} =
+               Jobs.wait(jobs, id, 1_000)
+
+      refute_received {:io, _, _}
+    after
+      :ok = :sys.resume(pid)
+    end
+
+    assert {:ok, %{request_count: 1}} = run(a, deadline: deadline())
+  end
+
   test "expiry while the quota ACK is held releases the quota before scope admission" do
     owner = self()
 
@@ -340,26 +415,181 @@ defmodule ExAgent.RateLimiterTest do
       )
 
     a = agent(model("a", :ok))
-    limit = System.monotonic_time(:millisecond) + 500
-    task = Task.async(fn -> run(a, deadline: limit) end)
+    task = Task.async(fn -> run(a, deadline: soon()) end)
     assert_receive {:quota_ack, ^pid}, 2_000
-    Process.sleep(max(0, limit - System.monotonic_time(:millisecond)) + 1)
-    send(pid, :release)
 
-    assert {:error, %{reason: :deadline_exceeded, partial: %{request_count: 0}}} =
-             Task.await(task)
+    try do
+      assert {:error, %{reason: :deadline_exceeded, partial: %{request_count: 0}}} =
+               Task.await(task, 2_000)
+    after
+      send(pid, :release)
+    end
 
     refute_received {:io, _, _}
     assert {:ok, _} = run(a, deadline: deadline())
   end
 
-  test "an expired reservation cannot start its rolling window", %{clock: clock} do
-    start(clock, %{"provider" => [rpm: 1]})
-    limit = System.monotonic_time(:millisecond) + 200
-    assert {:ok, permit} = RateLimiter.reserve(__MODULE__, {"provider", "a"}, 1, 1, limit)
+  test "unused reserved and authorized permits expire with their owner still alive",
+       %{clock: clock} do
+    start(clock, %{"provider" => [rpm: 2, concurrency: 2]})
+    limit = soon()
+    assert {:ok, reserved} = RateLimiter.reserve(__MODULE__, {"provider", "a"}, 1, 1, limit)
+    assert {:ok, authorized} = RateLimiter.reserve(__MODULE__, {"provider", "a"}, 1, 1, limit)
+    assert :ok = RateLimiter.dispatch(authorized)
     Process.sleep(max(0, limit - System.monotonic_time(:millisecond)) + 1)
-    assert {:error, :deadline_exceeded} = RateLimiter.dispatch(permit)
-    assert {:ok, _} = run(agent(model("new", :ok)), deadline: deadline())
+
+    for _ <- 1..2 do
+      assert {:ok, _} = RateLimiter.reserve(__MODULE__, {"provider", "a"}, 1, 1, deadline())
+    end
+
+    assert {:error, :deadline_exceeded} = RateLimiter.dispatch(reserved)
+    assert {:error, :deadline_exceeded} = RateLimiter.started(authorized)
+  end
+
+  test "delayed start and terminal survive an earlier expiry message for their permit", %{
+    clock: clock
+  } do
+    pid = start(clock, %{"provider" => [rpm: 1, concurrency: 1]})
+    limit = soon()
+
+    assert {:ok, {^pid, ref, _, _} = permit} =
+             RateLimiter.reserve(__MODULE__, {"provider", "a"}, 1, 1, limit)
+
+    assert :ok = RateLimiter.dispatch(permit)
+    :ok = :sys.suspend(pid)
+
+    try do
+      # Force the expiry to be handled first when the limiter wakes after the deadline.
+      send(pid, {:expire, ref})
+      assert :ok = RateLimiter.started(permit)
+      assert {:error, :deadline_exceeded} = RateLimiter.finish(permit, :unknown)
+    after
+      :ok = :sys.resume(pid)
+    end
+
+    assert {:error, {:rate_limited, "provider", 60_000}} =
+             RateLimiter.reserve(__MODULE__, {"provider", "a"}, 1, 1, deadline())
+  end
+
+  for mode <- [:buffered, :stream], known? <- [true, false] do
+    @tag mode: mode, known?: known?
+    test "#{mode} settlement reports the deadline and keeps dispatched usage (known: #{known?})",
+         %{clock: clock, mode: mode, known?: known?} do
+      pid = start(clock, %{"provider" => [tpm: 100, concurrency: 1]})
+      a = agent(model("waiting", :hold))
+      usage = if known?, do: %Usage{input_tokens: 2, output_tokens: 1}
+
+      task =
+        Task.async(fn ->
+          if mode == :stream,
+            do: a |> ExAgent.run_stream("x", deadline: soon()) |> Enum.to_list(),
+            else: run(a, deadline: soon())
+        end)
+
+      assert_receive {:io, "waiting", provider}, 2_000
+      :ok = :sys.suspend(pid)
+
+      try do
+        send(provider, {:release, usage})
+        result = Task.await(task, 2_000)
+
+        outcome =
+          case result do
+            events when is_list(events) ->
+              assert {:text_delta, %{text: "ok"}} =
+                       Enum.find(events, &(elem(&1, 0) == :text_delta))
+
+              List.last(events)
+
+            buffered ->
+              buffered
+          end
+
+        assert {:error, %RunError{reason: :deadline_exceeded, partial: partial}} = outcome
+        assert partial.request_count == 1
+
+        assert %{finish_reason: :stop, parts: [%Message.Part.Text{content: "ok"}]} =
+                 partial.pending_response
+
+        refute Enum.any?(partial.messages, &is_struct(&1, Response))
+
+        expected = if known?, do: {2, 1, :complete}, else: {nil, nil, :partial}
+
+        assert {partial.usage.input_tokens, partial.usage.output_tokens, partial.usage_status} ==
+                 expected
+      after
+        :ok = :sys.resume(pid)
+      end
+
+      # Late settlement clears concurrency. TPM retains the bill or the estimate.
+      {refused, accepted} = if known?, do: {98, 97}, else: {81, 1}
+
+      assert {:error, {:rate_limited, "provider", 60_000}} =
+               RateLimiter.reserve(__MODULE__, {"provider", "next"}, refused, 0, deadline())
+
+      assert {:ok, _} =
+               RateLimiter.reserve(__MODULE__, {"provider", "next"}, accepted, 0, deadline())
+    end
+  end
+
+  for stream? <- [false, true] do
+    @tag stream?: stream?
+    test "a late backup reservation preserves both earlier attempts (stream: #{stream?})",
+         %{clock: clock, stream?: stream?} do
+      name = "primary-before-quota-deadline"
+      pid = start(clock, %{{"provider", name} => [rpm: 2], {"provider", "backup"} => [rpm: 1]})
+      owner = self()
+      handler = make_ref()
+
+      :ok =
+        :telemetry.attach(
+          handler,
+          [:exagent, :model, :retry],
+          fn
+            _, _, %{model: ^name, fallback: true}, _ ->
+              :ok = :sys.suspend(pid)
+              send(owner, :backup_wait)
+
+            _, _, _, _ ->
+              :ok
+          end,
+          nil
+        )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+
+      bill = %Response{parts: [], usage: %Usage{input_tokens: 7, output_tokens: 3}}
+      retry = %RequestError{provider: :provider, reason: :busy, status: 500}
+      updated = model(name, %{retry | partial_response: bill})
+      primary = model(name, %{retry | model: updated})
+      backup = model("backup", :ok)
+      group = Fallback.new(models: [primary, backup], max_retries: 1, backoff_ms: 0)
+      task = Task.async(fn -> run(agent(group), stream_text: stream?, deadline: soon()) end)
+
+      assert_receive {:io, ^name, _}, 2_000
+      assert_receive {:io, ^name, _}, 2_000
+      assert_receive :backup_wait, 2_000
+
+      try do
+        assert {:error, %RunError{reason: :deadline_exceeded, partial: partial}} =
+                 Task.await(task, 2_000)
+
+        assert partial.request_count == 1
+        assert partial.usage_status == :partial
+        assert %Usage{input_tokens: 7, output_tokens: 3} = partial.usage
+        assert partial.usage.accounting["availability"]["input"] == "partial"
+        refute_received {:io, "backup", _}
+      after
+        :ok = :sys.resume(pid)
+      end
+
+      assert {:error, {:rate_limited, {"provider", ^name}, 60_000}} =
+               RateLimiter.reserve(__MODULE__, {"provider", name}, 1, 1, deadline())
+
+      assert {:ok, %{request_count: 1}} = run(agent(backup), deadline: deadline())
+      assert_receive {:io, "backup", _}
+      refute_received {:io, _, _}
+    end
   end
 
   test "an unschedulable provider cooldown fails immediately until its key is reset", %{
@@ -433,8 +663,7 @@ defmodule ExAgent.RateLimiterTest do
     two = Task.async(fn -> run(a) end)
     assert_receive {[:exagent, :rate_limiter, :wait], ^ref, _, _}
 
-    assert {:error,
-            %RunError{reason: {:rate_limited, "provider", :unknown}, partial: %{request_count: 0}}} =
+    assert {:error, %RunError{reason: :deadline_exceeded, partial: %{request_count: 0}}} =
              run(a, deadline: System.monotonic_time(:millisecond) + 300)
 
     refute_received {:io, _, _}
@@ -444,4 +673,6 @@ defmodule ExAgent.RateLimiterTest do
     send(pid, :release)
     assert {:ok, _} = Task.await(two)
   end
+
+  defp soon, do: System.monotonic_time(:millisecond) + 600
 end

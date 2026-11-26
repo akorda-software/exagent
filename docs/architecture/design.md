@@ -647,14 +647,16 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 - `Message.Continuation` (privado): valida los datos de continuación persistidos en `Response.continuation`.
 - `ExAgent.Models.Fallback`: reintentos y respaldo expuestos como un único Model.
 - `ExAgent.RateLimiter`: admisión FIFO local al nodo, compartida por nombre
-  desde la definición. La primera hoja reserva antes de contar la petición o
-  escribir el intent durable. En el despacho se comprueba la reserva del scope.
-  Cada intento posterior del Fallback reserva por su propia clave. La ventana
-  móvil cuenta RPM y TPM por despacho, la concurrencia se libera al terminal,
-  halt o caída y el uso desconocido conserva la reserva de tokens.
-  La primera hoja recibe el ACK de cuota antes de la admisión del scope y del
-  intent. La reserva cubre la espera del escritor y la ventana empieza en el
-  despacho. Un permiso concedido sigue siendo válido si cae el limitador.
+  desde la definición. Reserva, autorización y liquidación usan el plazo
+  efectivo del scope. Al vencer la espera, el run devuelve `:deadline_exceeded`.
+  Un retraso de cuota conocido que no cabe se rechaza en la admisión.
+  La primera hoja obtiene el permiso antes de contar la petición y escribir
+  el intent C7. Cada intento posterior de Fallback obtiene su propio permiso.
+  El despacho comprueba la reserva del scope y el plazo. La caducidad del
+  permiso libera cupo si aún no se despachó. El inicio local preserva la
+  imputación del intento aunque el limitador procese tarde su aviso. La
+  liquidación tardía libera concurrencia y conserva el uso reportado o la
+  estimación. Un permiso concedido sigue siendo válido si cae el limitador.
 - `ExAgent.Models.Test`: modelo guionizado sin red.
 - `ExAgent.Observability.ReqLLM` (+ `.Metrics` y `.Maintenance`): el bridge OTel integrado.
 
@@ -2061,6 +2063,23 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-26 — Plazo de los acuses de cuota (ola 16)
+
+- **Problema.** Un limitador suspendido retuvo un run de 75 ms hasta que volvió
+  a procesar mensajes. Reserva, autorización y liquidación esperaban sin plazo.
+- **Decisión.** Los tres usan el plazo monotónico del scope. OTP abandona el
+  acuse tardío. El permiso no despachado caduca por referencia. Una marca
+  compartida ordena el inicio frente a la caducidad y preserva el cobro.
+- **Alternativa.** Un timeout de la llamada por sí solo dejaría cupo reservado
+  tras perder el acuse. Un nuevo acuse de inicio después del intent abriría
+  otra espera antes del IO.
+- **Impacto y migración.** El vencimiento devuelve `:deadline_exceeded`, incluso
+  para una espera antes tipada como `{:rate_limited, key, :unknown}`. Un reporte
+  terminal conocido conserva su uso. Un intent C7 abierto requiere reconciliación.
+  El formato persistido se conserva.
+- **Evidencia.** Tests de reserva, autorización y liquidación demoradas,
+  caducidad, Fallback con varios intentos, stream, runtimes y recuperación C7.
 
 ### 2026-11-26 — Informes de texto Eval sin contenido por defecto (ola 15)
 

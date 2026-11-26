@@ -913,6 +913,20 @@ Records persisted by 2.0–2.3 keep restoring: none of these reasons is stored,
 and records keep their own `"completed"` states. A Flow result saved by 2.x
 keeps the `"completed"` branch statuses it stored.
 
+### Handle provider quota deadlines
+
+Match `%RunError{reason: :deadline_exceeded}` when an outstanding quota
+reservation, authorization or settlement reaches the run deadline. This
+includes the case previously reported as `{:rate_limited, key, :unknown}`
+when a queued reservation expired. Keep matching `{:rate_limited, key, wait}`
+for immediate quota refusals. Use the run's `:deadline` option to bound
+execution through a host runtime. The caller-wait option `:timeout` on
+`Server.chat/3` or `Session.chat/4` controls reply delivery.
+
+A deadline can follow dispatch. Read the reported usage and any diagnostic
+reply from `error.partial`. Reconcile an open C7 intent before resuming.
+[Provider quotas](models-and-limits.md#share-a-provider-quota-across-runs)
+
 ### Approvals and continuation administration
 
 Persisted approvals have one review inbox, one reply and per-call decisions.
