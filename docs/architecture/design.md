@@ -2178,12 +2178,18 @@ códecs y autorización; el registro solo contiene datos y evidencia.
 - `Continuation.Record` (interno, `@moduledoc false`): envelope, validación, límites, JSON canónico v1 y digest.
 - `Continuation.Transition` (interno): reductor cerrado con recibos e idempotencia por `operation_id`.
 - `Continuation.Writer` (interno): writer efímero por run, enlazado a la raíz. Serializa las transiciones y exige el recibo nuevo del intent antes del efecto.
-  Al abrir un claim Frame3, conserva el diario y devuelve al run el ID
-  confirmado del intento. El run consulta el plazo vigente antes de seguir.
+  Al reanudar un Frame3 recibe el diario validado, la referencia, el scope
+  y los nodos delegados. Conserva el diario del claim y devuelve al run el
+  ID confirmado del intento. El run consulta el plazo antes de seguir.
+  Server y worker conservan las proyecciones que necesita el intento y
+  recogen el heap temporal tras comprobar la admisión y abrir el claim,
+  respectivamente. La restauración reutiliza el historial que validó el
+  lector del snapshot.
 - `Continuation.OutcomeReservation` (interno): proyecta el intent y su
   resultado con el reductor y comprueba el espacio para los efectos
-  pendientes. El Writer recoge el heap temporal de la proyección y la
-  validación del intent antes de devolver el permiso de despacho.
+  pendientes. El Writer hiberna al salir de la admisión de intents Frame3
+  de modelo y tool. La pila de la llamada y las asignaciones temporales de
+  la proyección y de la escritura quedan disponibles para el recolector.
 - `Continuation.Checkpoint` (interno): conserva el comando CAS exacto pendiente de reintento del Writer y forma el token v1 que también usa Server.
 - `Continuation.Frame` (interno): captura, validación y restauración del cursor (agente Frame3, Composition Frame10, Flow Frame11 y abort frame 2).
 - `Continuation.Capabilities` (interno): matriz de admisión y diagnósticos

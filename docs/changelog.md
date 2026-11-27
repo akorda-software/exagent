@@ -9,6 +9,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- Persisted resumes reuse the history decoded during snapshot validation
+  and release temporary journal allocations before dispatch. Frame3
+  writers compact their heaps after tool and model intent admission.
+
 - Wave 32 QA fixes. Budget operations on SQL Sandbox Repos bypass local
   admission so the lock owner can write again. Budget checks for an explicit
   Repo transaction before handing a PostgreSQL write to a task. The catalogue

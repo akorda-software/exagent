@@ -1829,9 +1829,11 @@ defmodule ExAgent.Continuation.Frame do
              [:definition, :policy, :model_ref],
              &(config[&1] == record["execution"][Atom.to_string(&1)])
            ),
-         {:ok, snapshot} <-
-           Record.snapshot(record["snapshot"], {config.store.namespace, :agent, config.id}),
-         {:ok, messages} <- Snapshot.messages(snapshot),
+         {:ok, {snapshot, messages}} <-
+           Record.snapshot_with_history(
+             record["snapshot"],
+             {config.store.namespace, :agent, config.id}
+           ),
          :ok <- executable(messages),
          :ok <- restore_position(record, frame, messages),
          :ok <- validate_current_call_ids(frame, messages),
@@ -2153,8 +2155,8 @@ defmodule ExAgent.Continuation.Frame do
 
     with true <- is_nil(child["result_omitted"]),
          :ok <- validate_child_binding(record, id),
-         {:ok, snapshot} <- Record.snapshot(child_record["snapshot"], {namespace, :agent, key}),
-         {:ok, messages} <- Snapshot.messages(snapshot),
+         {:ok, {_, messages}} <-
+           Record.snapshot_with_history(child_record["snapshot"], {namespace, :agent, key}),
          :ok <- executable(messages),
          :ok <- restore_position(child_record, frame, messages) do
       :ok

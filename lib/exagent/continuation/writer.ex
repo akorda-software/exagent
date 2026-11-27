@@ -263,7 +263,7 @@ defmodule ExAgent.Continuation.Writer do
          {:ok, pid} <- GenServer.start_link(__MODULE__, {self(), config, checkpoint}) do
       case register_owner(pid, config) do
         :ok ->
-          case GenServer.call(pid, {:open, state, frame, record, reference}, :infinity) do
+          case GenServer.call(pid, open_request(state, frame, record, reference), :infinity) do
             {:ok, attempt_id} -> {:ok, pid, attempt_id}
             {:error, reason} -> {:ok, pid, {:error, reason}}
           end
@@ -274,6 +274,11 @@ defmodule ExAgent.Continuation.Writer do
       end
     end
   end
+
+  defp open_request(state, frame, nil, nil), do: {:open, state, frame}
+
+  defp open_request(state, _frame, record, reference),
+    do: {:open_resume, state.execution_scope, state.continuation_nodes, record, reference}
 
   defp structural_binding(nil, _, config) do
     case Store.load_record(config.store, :agent, config.id) do
@@ -894,10 +899,13 @@ defmodule ExAgent.Continuation.Writer do
     {:reply, reply, s}
   end
 
-  def handle_call({:open, _, _, _, _}, _, %{config: %{kind: :composition}} = s),
+  def handle_call({:open, _, _}, _, %{config: %{kind: :composition}} = s),
     do: {:reply, {:error, :unsupported_operation}, s}
 
-  def handle_call({:open, run, frame, nil, nil}, _, s) do
+  def handle_call({:open_resume, _, _, _, _}, _, %{config: %{kind: :composition}} = s),
+    do: {:reply, {:error, :unsupported_operation}, s}
+
+  def handle_call({:open, run, frame}, _, s) do
     progress = %{
       "runtime" => frame,
       "active_budget" => Budget.new(s.config[:active_time_limit_ms])
@@ -942,14 +950,11 @@ defmodule ExAgent.Continuation.Writer do
     {:reply, open_attempt(reply), s}
   end
 
-  def handle_call({:open, run, _frame, record, reference}, _, s) do
+  def handle_call({:open_resume, scope, nodes, record, reference}, _, s) do
     {reply, s} =
       case check_fence(s.config, record) do
         :ok ->
-          claim(
-            %{s | record: record, scope: run.execution_scope, nodes: run.continuation_nodes},
-            reference
-          )
+          claim(%{s | record: record, scope: scope, nodes: nodes}, reference)
 
         error ->
           {error, s}
@@ -1481,11 +1486,12 @@ defmodule ExAgent.Continuation.Writer do
          {:ok, intent} <- retry_intent(s, id, intent, run.params.idempotency_key),
          {:ok, s} <-
            begin_effect(s, id, intent, %{"snapshot" => snapshot(run, s), "progress" => progress}) do
-      {:reply, :ok, %{s | guardrail_checks: %{}}}
+      # Compact with the committed journal after unwinding the call.
+      {:reply, :ok, %{s | guardrail_checks: %{}}, :hibernate}
     else
       {:request_refused, _} = refusal -> {:reply, refusal, s}
       {:error, reason} -> {:reply, {:error, reason}, s}
-      {:error, reason, s} -> {:reply, {:error, reason}, s}
+      {:error, reason, s} -> {:reply, {:error, reason}, s, :hibernate}
     end
   end
 
@@ -1704,9 +1710,9 @@ defmodule ExAgent.Continuation.Writer do
         id = Retry.active_id(s.record["execution"], effect_id(run, "tool", call.tool_call_id))
 
         case admit_tool_attempt(s, run, id, intent, tool) do
-          {:ok, s, nil} -> {:reply, :allow, s}
-          {:ok, s, key} -> {:reply, {:allow, key, id}, s}
-          {:error, reason, s} -> {:reply, {:error, reason}, s}
+          {:ok, s, nil} -> {:reply, :allow, s, :hibernate}
+          {:ok, s, key} -> {:reply, {:allow, key, id}, s, :hibernate}
+          {:error, reason, s} -> {:reply, {:error, reason}, s, :hibernate}
         end
     end
   end
@@ -3673,10 +3679,6 @@ defmodule ExAgent.Continuation.Writer do
     else
       {:error, reason} -> {:error, reason, s}
     end
-  after
-    # The outcome projection and the intent validation both allocate temporary
-    # JSON. Reclaim their heap before the writer waits for the external effect.
-    :erlang.garbage_collect()
   end
 
   defp retry_intent(s, id, intent, supplied_key) do

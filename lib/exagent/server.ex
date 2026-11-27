@@ -1705,15 +1705,21 @@ defmodule ExAgent.Server do
       do: {:reply, {:error, :checkpoint_pending}, state}
 
   def handle_call({:resume, reference, opts}, from, state) do
-    with :ok <- approve_admission(state, opts),
-         {:ok, record, state} <- fenced_record(state, reference) do
-      resume_owned(state, record, reference, opts, from)
-    else
+    case prepare_resume(state, reference, opts) do
+      {:ok, state, opts, run} ->
+        # The journal and its validation buffers are no longer needed once
+        # admission has produced the run options.
+        :erlang.garbage_collect()
+        {:noreply, start_run(state, nil, opts, {:call, from}, run)}
+
       {:error, :superseded} ->
         stop_superseded(state)
 
       {:error, _} = error ->
         {:reply, error, state}
+
+      {:reply, _, _} = reply ->
+        reply
     end
   end
 
@@ -2264,7 +2270,14 @@ defmodule ExAgent.Server do
 
   defp superseded?(state), do: state.status == :superseded or is_pid(state.superseded_by)
 
-  defp resume_owned(state, record, reference, opts, from) do
+  defp prepare_resume(state, reference, opts) do
+    with :ok <- approve_admission(state, opts),
+         {:ok, record, state} <- fenced_record(state, reference) do
+      prepare_owned_resume(state, record, reference, opts)
+    end
+  end
+
+  defp prepare_owned_resume(state, record, reference, opts) do
     %{continuation_config: config, catalog: catalog} = state
 
     with :ok <- Record.resume_ready(record),
@@ -2279,7 +2292,7 @@ defmodule ExAgent.Server do
 
       opts = Keyword.put(opts, :request_id, execution["request_id"])
       run = {:resume, reference, base, execution["pause_trace"], historical}
-      {:noreply, start_run(state, nil, opts, {:call, from}, run)}
+      {:ok, state, opts, run}
     else
       {:error, _} = error -> {:reply, error, state}
     end
@@ -2364,6 +2377,7 @@ defmodule ExAgent.Server do
       end
 
     admission = admission(state, prompt, opts)
+    catalog = state.catalog
 
     partial = %{
       output: nil,
@@ -2393,7 +2407,7 @@ defmodule ExAgent.Server do
               reference ->
                 agent
                 |> ExAgent.resume_internal(reference, run_opts)
-                |> Catalog.classify(state.catalog)
+                |> Catalog.classify(catalog)
 
               is_struct(prompt, JobNotice) ->
                 ExAgent.run_internal(
@@ -3135,12 +3149,11 @@ defmodule ExAgent.Server do
   end
 
   defp restore_record(record, config, agent, catalog) do
-    with {:ok, snapshot} <-
-           ExAgent.Continuation.Record.snapshot(
+    with {:ok, {snapshot, messages}} <-
+           Record.snapshot_with_history(
              record["snapshot"],
              {config.store.namespace, :agent, config.id}
            ),
-         {:ok, messages} <- Snapshot.messages(snapshot),
          {:ok, model, adoption_required?} <-
            agent |> restore_run_model(config, catalog, record) |> Catalog.classify(catalog) do
       messages =

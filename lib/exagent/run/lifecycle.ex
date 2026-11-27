@@ -215,6 +215,7 @@ defmodule ExAgent.Run.Lifecycle do
   defp run_observed(state, opts, operation) do
     agent = state.agent
     state = %{state | trace_context: Observability.context(operation)}
+    host_operation = opts[:observability_operation]
 
     if operation do
       Observability.attributes(operation, Observability.agent_attributes(agent.name))
@@ -295,7 +296,7 @@ defmodule ExAgent.Run.Lifecycle do
         )
     end
 
-    unless opts[:observability_operation], do: Observability.run_result(operation, result)
+    unless host_operation, do: Observability.run_result(operation, result)
     result
   end
 
@@ -336,6 +337,10 @@ defmodule ExAgent.Run.Lifecycle do
   end
 
   defp execute_scoped(state, opts) do
+    continuation = opts[:continuation]
+    on_steering = opts[:on_steering]
+    job_notice = opts[:job_notice]
+
     scope_options =
       opts
       |> Keyword.take([
@@ -379,9 +384,13 @@ defmodule ExAgent.Run.Lifecycle do
           with {:ok, state} <- Restore.restore_scope(state),
                {:ok, state} <- Restore.open_continuation(state, opts) do
             try do
-              ExAgent.Steering.with_mailbox(state, opts[:on_steering], fn state ->
+              # A resumed run has finished using the decoded journal. Collect
+              # its validation buffers before the next external effect.
+              if state.continuation_frame, do: :erlang.garbage_collect()
+
+              ExAgent.Steering.with_mailbox(state, on_steering, fn state ->
                 state = Result.progress(state)
-                Run.emit(state, :run_started, %{prompt: opts[:job_notice] || state.prompt})
+                Run.emit(state, :run_started, %{prompt: job_notice || state.prompt})
 
                 case state.continuation_error do
                   nil -> Run.protect(state, fn -> Loop.prepare_run(state) end)
@@ -389,7 +398,7 @@ defmodule ExAgent.Run.Lifecycle do
                 end
               end)
             after
-              ExAgent.Continuation.Writer.close(state.continuation, opts[:continuation])
+              ExAgent.Continuation.Writer.close(state.continuation, continuation)
             end
           else
             {:error, reason} -> Run.fail(state, reason)
