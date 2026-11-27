@@ -2272,7 +2272,11 @@ consumida y compara el saldo del Budget con el uso y el coste estimado.
   con el mismo comando. La inferencia es externa al run pausado y una
   inferencia incierta queda en la bandeja para resolución explícita.
 - `Continuation.Record` (interno, `@moduledoc false`): envelope, validación, límites, JSON canónico v1 y digest.
-- `Continuation.Transition` (interno): reductor cerrado con recibos e idempotencia por `operation_id`.
+- `Continuation.Transition` (interno): valida el comando, comprueba los recibos
+  antes del CAS y certifica el registro resultante. `Lifecycle`, `Checkpoints`,
+  `Inbox` y `Effects` reúnen las transiciones de Frame3 y las comprobaciones
+  de propiedad que comparte con Frame10/11. `Workflow` valida la época y la
+  frontera antes de ejecutar transiciones de nodos, modelo, tools y Flow.
 - `Continuation.Writer` (interno): writer efímero por run, enlazado a la raíz. Serializa las transiciones y exige el recibo nuevo del intent antes del efecto.
   Al reanudar un Frame3 recibe el diario validado, la referencia, el scope
   y los nodos delegados. Conserva el diario del claim y devuelve al run el
@@ -2295,6 +2299,11 @@ consumida y compara el saldo del Budget con el uso y el coste estimado.
   la proyección y de la escritura quedan disponibles para el recolector.
 - `Continuation.Checkpoint` (interno): conserva el comando CAS exacto pendiente de reintento del Writer y forma el token v1 que también usa Server.
 - `Continuation.Frame` (interno): captura, validación y restauración del cursor (agente Frame3, Composition Frame10, Flow Frame11 y abort frame 2).
+  `Node` captura y restaura los nodos de agente. `Delegation` comprueba los
+  enlaces del hijo Frame3 con la llamada del padre y `Position` verifica el
+  cursor con su historial y outcomes. `Tree` comprueba los vínculos entre
+  nodos, efectos y ledger. `Workflow` valida la gramática estructural y
+  `WorkflowEvidence` certifica Frame10/11 contra el diario.
 - `Continuation.Capabilities` (interno): matriz de admisión y diagnósticos
   de Frame3 raíz, Frame3 delegado, Frame10 y Frame11. La comprueba un test
   contra la [tabla publicada](../guides/support.md#persistent-execution-by-frame).
@@ -4370,6 +4379,18 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - La verificación focal regenera el manifiesto y ejecuta las pruebas
   existentes de continuación, MCP y PostgreSQL. El cierre en `main` incluye
   la suite particionada y el caos de clúster.
+
+### 2026-11-27 — División interna de Transition y Frame (ola 38, U7)
+
+- `Transition` conserva el orden de recibo, revisión, reducción, verificación
+  y codificación. Los reductores de la bandeja Frame3 quedan junto a la
+  pausa, la decisión y el suministro de resultados o input.
+- `Frame` despacha la gramática por versión. Las comprobaciones del enlace
+  del hijo y de su cursor son reutilizables desde la restauración. El
+  certificado estructural de Frame10/11 sigue comprobando el árbol completo.
+- La unidad cubre el refactor. La propagación de diferidas e input en
+  delegados Frame3 se aborda en P2 sobre el recorrido de aprobación
+  delegada que ya existe.
 
 ### 2026-11-27 — Correcciones de QA-w34a
 

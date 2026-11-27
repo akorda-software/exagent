@@ -9,6 +9,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- C7 groups its Store reducers by transition phase and its frame code by
+  delegation, cursor restoration and workflow validation.
+
 - Candidate `Tool.CodeMode` checks the entire program against the current
   tool offer before dispatch and refuses tools that require durable
   deferrals. Intermediate values needed by bindings share the effective
