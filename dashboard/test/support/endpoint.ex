@@ -24,8 +24,10 @@ defmodule ExAgent.DashboardTest.Router do
         exagent_raising: {ExAgent.Dashboard, config: :raising_redactor},
         inspector: {ExAgent.Dashboard, config: :inspector},
         inspector_redacted: {ExAgent.Dashboard, config: :inspector_redacted},
+        inspector_actions: {ExAgent.Dashboard, config: :inspector_actions},
         inspector_disabled: {ExAgent.Dashboard, config: :inspector_disabled}
-      ]
+      ],
+      on_mount: [ExAgent.DashboardTest.InspectorFixture]
     )
   end
 end

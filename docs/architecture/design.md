@@ -1757,6 +1757,13 @@ los estados `:executing` y `:uncertain` del Store. El refresco comparte un
 plazo monotónico de un segundo y marca los resúmenes pendientes como
 desconocidos. Los totales de tokens conservan la calidad por fuente.
 
+El inspector candidato puede bifurcar un turno guardado mediante
+`Conversations.fork/3` y capturar un run C7 asentado con
+`Eval.Capture.from_run/3`. El host habilita y autoriza cada acción. El
+servidor conserva la selección ligada al Store, la revisión y el turno.
+La captura lee el diagnóstico autorizado y requiere su propio redactor.
+La vista del historial sigue apagada por defecto.
+
 **Responsabilidad.** Dar dueño supervisado a una conversación (`Server`) y a una
 coordinación entre participantes (`Session`), con admisión acotada, checkpoint
 opcional y avisos versionados por PubSub. La observabilidad técnica (`:telemetry` y
@@ -4365,6 +4372,23 @@ lista al callback. El backfill conservó bytes y timestamps de las raíces.
   celdas del TAR del núcleo e instala ambos paquetes desde sus TARs
   desempaquetados. ETS conserva el estado durante la caída del Server
   dentro de la VM.
+
+### 2026-11-27 — Bifurcación y captura desde el inspector (ola 39, P3)
+
+- **Decisión.** La página liga las acciones de una línea temporal guardada
+  al Store resuelto, el turno y la revisión. La autorización del host
+  identifica la conversación de origen y, al bifurcar, el ID de destino.
+  Se usa `Conversations.fork/3` para guardar la rama sin arrancar un run.
+  Los snapshots con retornos desconocidos solo ofrecen cortes previos.
+  La captura usa el diagnóstico de la revisión autorizada, con el agente
+  de prueba, el destino y el redactor que aporta el host.
+- **Impacto y migración.** La opción candidata `:inspector_actions` es
+  optativa y el historial conserva `content: false` por defecto.
+  [Configuración](../guides/migration.md#enable-the-run-inspector)
+- **Evidencia.** LiveViewTest compara los bytes de origen en ETS y
+  PostgreSQL y carga la captura redactada en Eval. Incluye revocación,
+  cambio de Store o run, estados inciertos y fallo de redacción. El
+  consumidor aislado ejecuta la misma prueba desde ambos TARs.
 
 ### 2026-11-27 — Inspector de runs en LiveDashboard (ola 37, P3)
 

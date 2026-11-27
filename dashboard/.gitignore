@@ -2,5 +2,6 @@
 /deps/
 /doc/
 /cover/
+/tmp/
 exagent_dashboard-*.tar
 erl_crash.dump

@@ -12,11 +12,11 @@ defmodule ExAgent.Dashboard.Inspection do
   @preview_bytes 4_096
   @changed {:error, "The selected run changed. Open it again to inspect the current run."}
 
-  def saved(kind, scope, id, content, binding) do
+  def saved(kind, scope, id, content, binding, fork?) do
     if binding && elem(binding, 0) != scope do
       @changed
     else
-      with {:ok, identity, view} <- read_saved(kind, scope, id, content),
+      with {:ok, identity, view} <- read_saved(kind, scope, id, content, fork?),
            true <- is_nil(binding) or binding == identity do
         {:ok, identity, view}
       else
@@ -26,23 +26,22 @@ defmodule ExAgent.Dashboard.Inspection do
     end
   end
 
-  defp read_saved(:conversations, scope, id, content) do
+  defp read_saved(:conversations, scope, id, content, fork?) do
     case Store.load_agent_snapshot(scope, id) do
       {:ok, snapshot} ->
         with {:ok, messages} <- Snapshot.messages(snapshot) do
-          recent = messages |> Enum.with_index() |> Enum.take(-@history_limit)
-          {:ok, {scope, id}, snapshot_view(snapshot, recent, content)}
+          {:ok, {scope, id}, snapshot_view(snapshot, messages, content, fork?)}
         end
 
       {:error, :atomic_record_required} ->
-        read_saved(:continuations, scope, id, content)
+        read_saved(:continuations, scope, id, content, fork?)
 
       {:error, _} = error ->
         error
     end
   end
 
-  defp read_saved(:continuations, scope, id, content) do
+  defp read_saved(:continuations, scope, id, content, _fork?) do
     with {:ok, run} <- Continuation.get(scope, id, timeline: if(content, do: content, else: true)) do
       {:ok, {scope, run.record_id, run.run_id}, journal_view(run)}
     end
@@ -102,7 +101,17 @@ defmodule ExAgent.Dashboard.Inspection do
       groups,
       timeline.history
     )
+    |> Map.merge(%{
+      source: Map.take(run, [:kind, :record_id, :run_id, :revision]),
+      fork_point: if(run.kind == :agent and run.status == :completed, do: run.run_id),
+      export_point: if(exportable?(run), do: run.run_id)
+    })
   end
+
+  defp exportable?(%{kind: :agent, pending: 0, status: status}),
+    do: status in [:completed, :failed, :cancelled, :denied, :expired]
+
+  defp exportable?(_), do: false
 
   defp journal_row(%{kind: :model} = entry) do
     row(
@@ -174,8 +183,10 @@ defmodule ExAgent.Dashboard.Inspection do
     ]
   end
 
-  defp snapshot_view(snapshot, recent, content) do
-    rows = Enum.flat_map(recent, fn {message, _} -> snapshot_rows(message) end)
+  defp snapshot_view(snapshot, messages, content, fork?) do
+    recent = messages |> Enum.with_index() |> Enum.take(-@history_limit)
+    points = if fork?, do: snapshot_fork_points(messages), else: MapSet.new()
+    rows = Enum.flat_map(recent, fn {message, _} -> snapshot_rows(message, points) end)
 
     groups = [group("Retained conversation messages", rows)]
 
@@ -188,15 +199,59 @@ defmodule ExAgent.Dashboard.Inspection do
       groups,
       snapshot_history(recent, snapshot, content)
     )
+    |> Map.put(:source, %{
+      kind: :snapshot,
+      revision: snapshot.revision,
+      saved_at: snapshot.saved_at
+    })
   end
 
-  defp snapshot_rows(%Request{parts: parts} = message) do
+  # The core also checks the selected turn's closure inside the fork transaction.
+  # Here we exclude prefixes carrying an unknown historical return in a standalone snapshot.
+  defp snapshot_fork_points(messages) do
+    {last, settled} = Enum.reduce_while(messages, {nil, MapSet.new()}, &snapshot_point/2)
+    MapSet.put(settled, last)
+  end
+
+  defp snapshot_point(%Request{parts: parts, run_id: id}, {last, settled}) do
+    {last, settled} =
+      if Enum.any?(parts, &turn_input?/1) and (id != last or is_nil(id)),
+        do: {id, MapSet.put(settled, last)},
+        else: {last, settled}
+
+    if Enum.any?(parts, &unconfirmed_return?/1),
+      do: {:halt, {nil, settled}},
+      else: {:cont, {last, settled}}
+  end
+
+  defp snapshot_point(_, state), do: {:cont, state}
+
+  defp turn_input?(%Part.User{}), do: true
+  defp turn_input?(%Part.JobNotice{}), do: true
+  defp turn_input?(_), do: false
+
+  defp unconfirmed_return?(%Part.ToolReturn{status: status}), do: status in [:unknown, :deferred]
+  defp unconfirmed_return?(_), do: false
+
+  defp snapshot_rows(%Request{parts: parts} = message, points) do
+    point = if MapSet.member?(points, message.run_id), do: message.run_id
+
     Enum.flat_map(parts, fn
       %Part.User{} ->
-        [row(:turn, "Turn", nil, [{"Run", message.run_id}], at: message.timestamp)]
+        [
+          row(:turn, "Turn", nil, [{"Run", message.run_id}],
+            at: message.timestamp,
+            fork_point: point
+          )
+        ]
 
       %Part.JobNotice{} ->
-        [row(:turn, "Job turn", nil, [{"Run", message.run_id}], at: message.timestamp)]
+        [
+          row(:turn, "Job turn", nil, [{"Run", message.run_id}],
+            at: message.timestamp,
+            fork_point: point
+          )
+        ]
 
       %Part.ToolReturn{status: status} ->
         [row(:tool, "Tool return", status, [], at: message.timestamp)]
@@ -206,7 +261,7 @@ defmodule ExAgent.Dashboard.Inspection do
     end)
   end
 
-  defp snapshot_rows(%Response{} = message) do
+  defp snapshot_rows(%Response{} = message, _points) do
     model =
       row(:model, "Model response", nil, [],
         at: message.timestamp,
@@ -441,7 +496,10 @@ defmodule ExAgent.Dashboard.Inspection do
       usage: Data.usage_fields(usage),
       groups: groups,
       history: history,
-      notice: nil
+      notice: nil,
+      source: nil,
+      fork_point: nil,
+      export_point: nil
     }
   end
 
@@ -459,7 +517,8 @@ defmodule ExAgent.Dashboard.Inspection do
       status: if(status, do: Data.show(status)),
       at: if(opts[:at], do: Data.time(opts[:at])),
       fields: facts(fields),
-      usage: Keyword.get(opts, :usage, [])
+      usage: Keyword.get(opts, :usage, []),
+      fork_point: opts[:fork_point]
     }
   end
 

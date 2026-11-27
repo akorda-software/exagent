@@ -68,6 +68,9 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   attempts, tools, approval actors and reconciliation receipts. Candidate
   `Continuation.get/3` option `:timeline` reads the projection from one
   revision, with qualified usage and optional redacted history.
+  Candidate `:inspector_actions` opts in to forking from saved turns and
+  exporting a settled C7 agent run as a redacted Eval case and cassette.
+  The host authorizes each action over the selected Store and namespace.
   [Migration](guides/migration.md#enable-the-run-inspector)
 
 - Candidate `mix exagent.eval.capture --run ID --suite NAME` and

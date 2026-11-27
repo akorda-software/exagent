@@ -1,11 +1,12 @@
 defmodule ExAgent.Dashboard do
   @moduledoc """
-  A read-only [Phoenix LiveDashboard](https://hexdocs.pm/phoenix_live_dashboard)
+  A [Phoenix LiveDashboard](https://hexdocs.pm/phoenix_live_dashboard)
   page for the processes of ExAgent: Servers, Sessions and Jobs on the selected
   node, their current run, recent events without content, qualified usage
   and cost, pending approvals and, when configured, paged conversation
   headers or continuation runs by namespace. The candidate inspector reads
-  the timeline of a selected run or conversation.
+  the timeline of a selected run or conversation. The host can enable actions
+  to fork a saved turn or export a settled C7 run to Eval.
 
       live_dashboard "/dashboard",
         additional_pages: [exagent: {ExAgent.Dashboard, config: :operations}]
@@ -35,6 +36,11 @@ defmodule ExAgent.Dashboard do
     * `:inspector` - candidate option. Set it to `true` to offer a run
       or conversation timeline. Enable at least one scoped inventory and
       authorize the namespace on every inspection. Defaults to `false`.
+    * `:inspector_actions` - candidate option, off by default. Configure a
+      host `:authorize` MFA and enable `:fork` with `true` or `:export` with
+      `:target` and `:redact` MFAs. The authorization callback receives
+      `socket.assigns[:exagent_operator]`, the operation and the selected
+      resource. It must return `:ok` to permit the action.
     * `:spend_budget` - a host `{module, function, args}` that returns the
       authorized `ExAgent.UsageLimits.Budget` for the Usage tab. It runs on
       the dashboard node within the refresh deadline.
@@ -52,7 +58,7 @@ defmodule ExAgent.Dashboard do
   """
   use Phoenix.LiveDashboard.PageBuilder
 
-  alias ExAgent.Dashboard.Data
+  alias ExAgent.Dashboard.{Data, InspectorActions}
 
   @runtime_tabs ~w(conversations sessions jobs usage)
   @store_tabs %{"saved" => :conversations, "continuations" => :continuations}
@@ -78,6 +84,9 @@ defmodule ExAgent.Dashboard do
        inventory: nil,
        inspection_target: nil,
        inspection: nil,
+       inspection_offers: %{},
+       inspection_work: nil,
+       inspection_feedback: nil,
        usage: nil,
        spend_budget: nil
      )}
@@ -183,7 +192,14 @@ defmodule ExAgent.Dashboard do
       when is_map_key(@store_tabs, nav) do
     socket =
       if Enum.any?(page.rows, &(&1.id == id)) do
-        target = %{kind: @store_tabs[nav], namespace: page.namespace, id: id, binding: nil}
+        target = %{
+          kind: @store_tabs[nav],
+          namespace: page.namespace,
+          id: id,
+          binding: nil,
+          selection: :crypto.strong_rand_bytes(16)
+        }
+
         open_inspector(socket, target)
       else
         socket
@@ -207,7 +223,53 @@ defmodule ExAgent.Dashboard do
 
   def handle_event("exagent_inspect_close", _, socket), do: {:noreply, close_inspector(socket)}
 
+  def handle_event(
+        "exagent_inspector_action",
+        %{"token" => token},
+        %{assigns: %{inspection: {:ok, view}, inspection_work: nil} = assigns} = socket
+      )
+      when is_binary(token) do
+    case Enum.find(assigns.inspection_offers, fn {_, offered} -> offered == token end) do
+      nil ->
+        {:noreply, socket}
+
+      offer ->
+        %{config: config, inspection_target: target} = assigns
+        operator = assigns[:exagent_operator]
+        parent = self()
+
+        # Let an authorized Store write or bundle publication settle if the view closes.
+        {pid, ref} =
+          spawn_monitor(fn ->
+            result = Data.inspector_action(config, target, view.source, operator, offer)
+            send(parent, {:exagent_inspector_result, self(), result})
+          end)
+
+        work = %{pid: pid, ref: ref, selection: target.selection}
+        {:noreply, assign(socket, inspection_work: work, inspection_feedback: nil)}
+    end
+  end
+
   def handle_event(_event, _params, socket), do: {:noreply, socket}
+
+  @impl true
+  def handle_info(
+        {:exagent_inspector_result, pid, result},
+        %{assigns: %{inspection_work: %{pid: pid, ref: ref, selection: selection}}} = socket
+      ) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, finish_inspector_action(socket, selection, InspectorActions.feedback(result))}
+  end
+
+  def handle_info(
+        {:DOWN, ref, :process, pid, _},
+        %{assigns: %{inspection_work: %{pid: pid, ref: ref, selection: selection}}} = socket
+      ) do
+    feedback = {:error, "The inspector action result could not be confirmed."}
+    {:noreply, finish_inspector_action(socket, selection, feedback)}
+  end
+
+  def handle_info(_, socket), do: {:noreply, socket}
 
   defp tabs(config) do
     @runtime_tabs ++ for {nav, kind} <- @store_tabs, config[kind], do: nav
@@ -254,11 +316,30 @@ defmodule ExAgent.Dashboard do
 
   defp open_inspector(socket, target) do
     socket
-    |> assign(inspection_target: target, deadline: Data.deadline())
+    |> assign(inspection_target: target, inspection_feedback: nil, deadline: Data.deadline())
     |> read_inspector()
   end
 
-  defp close_inspector(socket), do: assign(socket, inspection_target: nil, inspection: nil)
+  defp close_inspector(socket) do
+    assign(socket,
+      inspection_target: nil,
+      inspection: nil,
+      inspection_offers: %{},
+      inspection_feedback: nil
+    )
+  end
+
+  defp finish_inspector_action(socket, selection, feedback) do
+    socket = assign(socket, inspection_work: nil)
+
+    case socket.assigns do
+      %{inspection_target: %{selection: ^selection}, inspection: {:ok, _}} ->
+        assign(socket, inspection_feedback: feedback)
+
+      _ ->
+        socket
+    end
+  end
 
   defp read_inspector(%{assigns: %{inspection_target: nil}} = socket), do: socket
 
@@ -273,10 +354,17 @@ defmodule ExAgent.Dashboard do
     case result do
       {:ok, binding, inspection} ->
         target = if target == :live, do: target, else: %{target | binding: binding}
-        assign(socket, inspection_target: target, inspection: {:ok, inspection})
+        selection = if target != :live, do: target.selection
+        offers = InspectorActions.offers(inspection, config.inspector_actions, selection)
+
+        assign(socket,
+          inspection_target: target,
+          inspection: {:ok, inspection},
+          inspection_offers: offers
+        )
 
       {:error, _} = error ->
-        assign(socket, inspection: error)
+        assign(socket, inspection: error, inspection_offers: %{}, inspection_feedback: nil)
     end
   end
 
@@ -294,7 +382,13 @@ defmodule ExAgent.Dashboard do
       <:item :if={@config.continuations} name="continuations" label="Continuations"></:item>
       <:item name="usage" label="Usage"></:item>
     </.live_nav_bar>
-    <.inspector :if={@inspection} result={@inspection} />
+    <.inspector
+      :if={@inspection}
+      result={@inspection}
+      offers={@inspection_offers}
+      busy={@inspection_work != nil}
+      feedback={@inspection_feedback}
+    />
     <div :if={@nav == "conversations"} id="exagent-tab-conversations">
       <.live_table
         id="exagent-servers"
@@ -571,6 +665,9 @@ defmodule ExAgent.Dashboard do
   end
 
   attr :result, :any, required: true
+  attr :offers, :map, required: true
+  attr :busy, :boolean, required: true
+  attr :feedback, :any, required: true
 
   defp inspector(assigns) do
     ~H"""
@@ -592,6 +689,23 @@ defmodule ExAgent.Dashboard do
             <p id="exagent-inspector-error" class="text-danger mb-0">{message}</p>
           <% {:ok, view} -> %>
             <.inspector_facts fields={view.fields} />
+            <div :if={map_size(@offers) > 0 or @feedback} class="mb-3">
+              <.inspector_action token={@offers[{:fork, view.fork_point}]} busy={@busy}>
+                Fork after this turn
+              </.inspector_action>
+              <.inspector_action token={@offers[{:export, view.export_point}]} busy={@busy}>
+                Save as Eval case
+              </.inspector_action>
+              <p :if={@busy} class="text-muted mb-0" role="status">Working…</p>
+              <p
+                :if={@feedback}
+                id="exagent-inspector-feedback"
+                class={["mb-0", elem(@feedback, 0) == :error && "text-danger"]}
+                role="status"
+              >
+                {elem(@feedback, 1)}
+              </p>
+            </div>
             <h6>{view.usage_title}</h6>
             <.inspector_facts fields={view.usage} />
             <.spend_budget budget={view.budget} />
@@ -615,6 +729,9 @@ defmodule ExAgent.Dashboard do
                     <time :if={row.at} datetime={row.at} class="text-muted ml-2">{row.at}</time>
                   </div>
                   <.inspector_facts fields={row.fields ++ row.usage} />
+                  <.inspector_action token={@offers[{:fork, row.fork_point}]} busy={@busy}>
+                    Fork after this turn
+                  </.inspector_action>
                 </li>
               </ol>
             </div>
@@ -628,6 +745,25 @@ defmodule ExAgent.Dashboard do
         <% end %>
       </div>
     </section>
+    """
+  end
+
+  attr :token, :string, required: true
+  attr :busy, :boolean, required: true
+  slot :inner_block, required: true
+
+  defp inspector_action(assigns) do
+    ~H"""
+    <button
+      :if={@token}
+      type="button"
+      class="btn btn-outline-secondary btn-sm"
+      phx-click="exagent_inspector_action"
+      phx-value-token={@token}
+      disabled={@busy}
+    >
+      {render_slot(@inner_block)}
+    </button>
     """
   end
 

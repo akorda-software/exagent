@@ -2765,6 +2765,14 @@ Applications that need the C7 timeline directly can pass `timeline: true`
 to `Continuation.get/3` with the authorized Store scope.
 [Dashboard setup](https://github.com/akorda-software/exagent/tree/main/dashboard#inspect-a-run)
 
+To add actions to saved timelines, configure the candidate
+`:inspector_actions` option with the host's `:authorize` callback. Enable
+`:fork` to save a branch through a selected settled turn. Configure
+`:export` with the Eval target and a mandatory redactor to save an
+authorized C7 agent run as a case and cassette on the dashboard node.
+Both actions are off by default and work with `content: false`.
+[Dashboard action setup](https://github.com/akorda-software/exagent/tree/main/dashboard#fork-a-turn-or-save-an-eval-case)
+
 ### Telemetry and traces without content
 
 | 2.x | 3.0 |

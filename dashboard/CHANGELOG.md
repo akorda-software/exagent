@@ -4,8 +4,8 @@
 
 First version, for `exagent ~> 3.0` and `phoenix_live_dashboard ~> 0.9`.
 
-- `ExAgent.Dashboard`, a read-only LiveDashboard page with tabs for live
-  conversations, Sessions, Jobs and Usage.
+- `ExAgent.Dashboard`, a LiveDashboard page with tabs for live conversations,
+  Sessions, Jobs and Usage. The default page is read-only.
 - Optional Saved conversations and Continuations tabs with server-side Store
   cursors. Saved conversations page IDs, revisions and update times through
   `Store.list_agent_headers/2`. The Continuations tab distinguishes executing
@@ -33,6 +33,10 @@ First version, for `exagent ~> 3.0` and `phoenix_live_dashboard ~> 0.9`.
   scoped operators. Durable details show per-attempt use, exact host counts,
   unconfirmed outcomes, approval actors and reconciliation receipts.
   `:content` also controls redacted history when the inspector is enabled.
+- Candidate `:inspector_actions` enables forking saved turns and capturing
+  settled C7 agent runs for Eval. Every action rechecks the namespace and
+  Store and calls the host's authorizer. Export requires a redactor, and
+  transcript display remains off by default.
 - The Hex profile ships a versioned ExAgent requirement. The archive consumer
   check mounts the shipped page and exercises the inspector over ETS and an
   opt-in local PostgreSQL database.

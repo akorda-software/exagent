@@ -2,7 +2,7 @@ defmodule ExAgent.DashboardDataTest do
   use ExUnit.Case, async: false
 
   alias ExAgent.{AgentSupervisor, Server, Store}
-  alias ExAgent.Dashboard.Data
+  alias ExAgent.Dashboard.{Data, InspectorActions}
   alias ExAgent.Message.{Part, Response}
   alias ExAgent.Models.Test
 
@@ -11,6 +11,18 @@ defmodule ExAgent.DashboardDataTest do
     def load_record(_, _), do: {:error, :not_found}
     def transition(reason, _, _, _), do: {:error, reason}
     def scan_records(reason, _, %{projection: :headers}), do: {:error, reason}
+  end
+
+  test "enabling an inspector action requires authorization and export requires a redactor" do
+    callback = {__MODULE__, :callback, []}
+
+    assert_raise ArgumentError, ~r/:authorize/, fn ->
+      InspectorActions.config!(fork: true)
+    end
+
+    assert_raise ArgumentError, ~r/:redact/, fn ->
+      InspectorActions.config!(authorize: callback, export: [target: callback])
+    end
   end
 
   test "continuation inventory directs operators to the schema migration or the row rebuild" do

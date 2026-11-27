@@ -4,7 +4,7 @@ defmodule ExAgent.Dashboard.Data do
   # public runtime queries or scoped Store inventories.
 
   alias ExAgent.{Continuation, Runtime, Store}
-  alias ExAgent.Dashboard.Inspection
+  alias ExAgent.Dashboard.{Inspection, InspectorActions}
   alias ExAgent.UsageLimits.Budget
 
   @list_limit 10_000
@@ -57,6 +57,7 @@ defmodule ExAgent.Dashboard.Data do
         conversations: nil,
         continuations: nil,
         inspector: false,
+        inspector_actions: nil,
         spend_budget: nil
       )
 
@@ -65,6 +66,7 @@ defmodule ExAgent.Dashboard.Data do
       conversations: listing!(opts[:conversations], :conversations),
       continuations: listing!(opts[:continuations], :continuations),
       inspector: opts[:inspector],
+      inspector_actions: InspectorActions.config!(opts[:inspector_actions]),
       spend_budget: budget_accessor!(opts[:spend_budget])
     }
 
@@ -72,6 +74,9 @@ defmodule ExAgent.Dashboard.Data do
 
     if config.inspector and is_nil(config.conversations) and is_nil(config.continuations),
       do: invalid!(:inspector, "configured with :conversations or :continuations")
+
+    if config.inspector_actions && !config.inspector,
+      do: invalid!(:inspector_actions, "configured with inspector: true")
 
     config
   end
@@ -592,8 +597,10 @@ defmodule ExAgent.Dashboard.Data do
 
   def inspect_run(config, %{kind: kind, namespace: namespace, id: id} = target, deadline) do
     authorized_inspection(config[kind], namespace, deadline, fn scope ->
+      fork? = config.inspector_actions != nil and config.inspector_actions.fork
+
       with {:ok, identity, inspection} <-
-             Inspection.saved(kind, scope, id, config.content, target.binding) do
+             Inspection.saved(kind, scope, id, config.content, target.binding, fork?) do
         {:ok, identity, Map.put(inspection, :budget, spend_budget(config.spend_budget, deadline))}
       end
     end)
@@ -610,6 +617,28 @@ defmodule ExAgent.Dashboard.Data do
 
   def inspect_live(_config, _detail, _deadline), do: {:error, "The conversation is unavailable."}
 
+  def inspector_action(config, target, source, operator, offer) do
+    with {:ok, scope} <- inspection_scope(config[target.kind], target.namespace),
+         true <- scope == elem(target.binding, 0) do
+      InspectorActions.run(config.inspector_actions, scope, target, source, operator, offer)
+    else
+      :error -> {:error, :denied}
+      false -> {:error, :selection_changed}
+    end
+  catch
+    _, _ -> {:error, :action_failed}
+  end
+
+  defp inspection_scope(config, namespace) do
+    with {:ok, allowed} <- namespaces(config),
+         true <- namespace in allowed,
+         {:ok, scope} <- resolve_scope(config, namespace) do
+      {:ok, scope}
+    else
+      _ -> :error
+    end
+  end
+
   defp authorized_inspection(config, namespace, deadline, read) do
     fallback = {:error, "The inspector did not answer in time."}
 
@@ -617,12 +646,9 @@ defmodule ExAgent.Dashboard.Data do
       deadline,
       fn ->
         try do
-          with {:ok, allowed} <- namespaces(config),
-               true <- namespace in allowed,
-               {:ok, scope} <- resolve_scope(config, namespace) do
-            read.(scope)
-          else
-            _ -> {:error, "This namespace is unavailable for inspection."}
+          case inspection_scope(config, namespace) do
+            {:ok, scope} -> read.(scope)
+            :error -> {:error, "This namespace is unavailable for inspection."}
           end
         catch
           _, _ -> {:error, "Could not read the selected run or conversation."}
