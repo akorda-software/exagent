@@ -29,9 +29,10 @@ defmodule ExAgent.Chat.AGUI do
   `"tool"`. A `"decided"` status carries the `"action"` and any available
   `"approvalId"`, `"callRef"` and `"tool"`.
 
-  On resume, use a fresh AG-UI run ID and the same Server run ID. Read
-  after the previous attempt's terminal and include decisions published
-  by the Server before resuming.
+  On resume, initialize a new encoder with the same Server run ID. Each
+  encoder generates a fresh AG-UI run ID by default. Read after the previous
+  attempt's terminal and include decisions published by the Server before
+  resuming.
   """
 
   alias ExAgent.{Chat, Event, Options}
@@ -65,14 +66,15 @@ defmodule ExAgent.Chat.AGUI do
   @doc """
   Initialize an encoder for one attempt of a root Server run.
 
-  `:thread_id` defaults to the chat's agent ID and `:run_id` defaults to the
-  Server run ID. Pass both IDs from the authorized AG-UI request when serving
-  an AG-UI transport. Each attempt on a thread requires a distinct wire run ID.
+  `:thread_id` defaults to the chat's agent ID. With no explicit `:run_id`,
+  the encoder generates a new opaque wire ID for this attempt. Pass both IDs
+  when they come from an authorized AG-UI request. Each attempt on a thread
+  requires a distinct wire run ID.
   """
   @spec new(Chat.t(), String.t(), keyword()) :: t()
   def new(%Chat{} = chat, server_run_id, opts \\ []) do
     label = "Chat.AGUI.new"
-    opts = Options.validate!(opts, label, thread_id: chat.agent_id, run_id: server_run_id)
+    opts = Options.validate!(opts, label, [:run_id, thread_id: chat.agent_id])
     Options.check!(id?(chat.emitter_id), label, :chat, "an initialized chat")
     Options.check!(id?(server_run_id), label, :server_run_id, "a nonempty UTF-8 string")
 
@@ -83,7 +85,10 @@ defmodule ExAgent.Chat.AGUI do
     %__MODULE__{
       chat: Chat.source(chat),
       server_run_id: server_run_id,
-      ids: %{"threadId" => opts[:thread_id], "runId" => opts[:run_id]}
+      ids: %{
+        "threadId" => opts[:thread_id],
+        "runId" => opts[:run_id] || ExAgent.Run.new_id("agui")
+      }
     }
   end
 

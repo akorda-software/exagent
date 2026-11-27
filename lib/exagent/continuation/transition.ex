@@ -1042,6 +1042,7 @@ defmodule ExAgent.Continuation.Transition do
              not Map.has_key?(p["outcome"]["data"], "supplied_revision") and
              p["outcome"]["data"]["deferred_hash"] === p["deferred_hash"] and
              p["outcome"]["status"] in statuses,
+         :ok <- Deferral.allow_supplied_status(effect, p["outcome"]["status"]),
          true <-
            is_binary(p["result"]) and
              Outcome.hash(p["result"]) == {:ok, p["outcome"]["data"]["result_hash"]},

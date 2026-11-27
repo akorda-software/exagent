@@ -100,9 +100,10 @@ defmodule ExAgent.MCP.Server.InputApproval do
 
   defp continue(config, request, principal, digest, rpc_id, name, args, decision) do
     token = request["requestState"]
+    principal = encode(principal)
 
     with {:ok, claims} <- verify(config, token),
-         true <- claims["principal"] === encode(principal) and claims["request"] === digest,
+         true <- claims["principal"] === principal and claims["request"] === digest,
          true <- claims["rpc_id"] !== rpc_id,
          true <- claims["expires"] > System.system_time(:millisecond) do
       case input_decision(request["inputResponses"]) do
@@ -113,19 +114,31 @@ defmodule ExAgent.MCP.Server.InputApproval do
           invalid()
 
         answer ->
-          claim(config, {claims["expires"], claims["approval"]}, digest, decision, answer)
+          key = {claims["expires"], claims["approval"]}
+          claim(config, key, digest, principal, decision, answer)
       end
     else
       _ -> invalid()
     end
   end
 
-  defp claim(config, key, digest, decision, answer) do
-    case Admission.claim_once(config.store, config.id, key, digest) do
-      :ok when answer == :allow and decision != :deny -> :allow
-      :ok -> {:deny, "Human approval was not granted."}
-      {:error, reason} when reason in [:already_used, :idempotency_expired] -> invalid()
-      {:error, _} -> {:reject, -32603, "MCP approval could not be consumed.", nil}
+  defp claim(config, key, digest, principal, decision, answer) do
+    case Admission.claim_once(config.store, config.id, key, digest, principal) do
+      :ok when answer == :allow and decision != :deny ->
+        :allow
+
+      :ok ->
+        {:deny, "Human approval was not granted."}
+
+      {:error, reason} when reason in [:already_used, :idempotency_expired] ->
+        invalid()
+
+      {:error, {:receipt_limit, scope}} ->
+        {:reject, Modern.approval_capacity_code(), "MCP approval receipt limit reached.",
+         %{"scope" => Atom.to_string(scope), "retryable" => true}}
+
+      {:error, _} ->
+        {:reject, -32603, "MCP approval could not be consumed.", nil}
     end
   end
 

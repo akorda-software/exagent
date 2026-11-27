@@ -6,7 +6,8 @@ defmodule ExAgent.MCP.OAuthTest do
   @metadata %{
     "issuer" => @issuer,
     "authorization_endpoint" => "https://login.example.test/authorize?provider=blue",
-    "token_endpoint" => "https://auth.example.test/token"
+    "token_endpoint" => "https://auth.example.test/token",
+    "code_challenge_methods_supported" => ["S256"]
   }
 
   test "discovers RFC 8414 and OIDC metadata URLs in MCP priority order" do
@@ -62,6 +63,29 @@ defmodule ExAgent.MCP.OAuthTest do
 
     assert {:error, :missing_issuer} = OAuth.validate_issuer(required, %{"code" => "synthetic"})
     assert :ok = OAuth.validate_issuer(required, %{"iss" => @issuer, "code" => "synthetic"})
+  end
+
+  test "requires metadata to advertise S256 as a PKCE method" do
+    field = "code_challenge_methods_supported"
+
+    assert {:error, :pkce_unsupported} =
+             OAuth.validate_metadata(@issuer, Map.delete(@metadata, field))
+
+    for methods <- [
+          [],
+          ["plain"],
+          "S256",
+          nil,
+          %{"S256" => true},
+          ["S256", 42],
+          ["S256" | :invalid]
+        ] do
+      assert {:error, :pkce_unsupported} =
+               OAuth.validate_metadata(@issuer, Map.put(@metadata, field, methods))
+    end
+
+    assert {:ok, _} =
+             OAuth.validate_metadata(@issuer, Map.put(@metadata, field, ["plain", "S256"]))
   end
 
   test "computes PKCE S256 from the RFC 7636 known-answer vector" do

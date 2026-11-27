@@ -10,6 +10,9 @@ defmodule ExAgent.Server.Admission do
   # Durable Jobs notices expire a day after the expiry minted by new_id/1.
   @max_horizon @max_key_ttl + @day
   @max_entries 256
+  @max_principal_approvals 256
+  @max_endpoint_approvals 1_024
+  @approval_principal_prefix "mcp-principal:"
   @cancelled_revision 2
   @cancellation_reasons [:cancelled, :stopped, :superseded]
   @encoded_cancellation_reasons Enum.map(@cancellation_reasons, &Atom.to_string/1)
@@ -117,16 +120,26 @@ defmodule ExAgent.Server.Admission do
 
   # Approvals use the same bounded, expiring CAS as keyed turns. A receipt that
   # already exists never grants authority to dispatch.
-  def claim_once(store, id, key, fingerprint) do
+  def claim_once(store, id, key, fingerprint, principal) do
     request = request_id(key)
-    identity = %{"fingerprint" => fingerprint, "run_id" => request, "request_id" => request}
 
-    case durable_access(store, id, key, {:claim, identity, default_limit()}) do
+    # An approval has no run. Use its authenticated principal's MAC as a
+    # synthetic run ID and keep the receipt key and fingerprint compatible.
+    identity = %{
+      "fingerprint" => fingerprint,
+      "run_id" => @approval_principal_prefix <> principal,
+      "request_id" => request
+    }
+
+    case durable_access(store, id, key, {:claim, identity, :approval}) do
       {:ok, {:new, _}} -> :ok
       {:ok, {:existing, _}} -> {:error, :already_used}
       {:error, _} = error -> error
     end
   end
+
+  def approval_group({:claim, %{"run_id" => group}, :approval}), do: group
+  def approval_group(_), do: nil
 
   def cancel(state, opts, reason) do
     {expires, _} = key = Keyword.fetch!(opts, :idempotency_key)
@@ -241,6 +254,10 @@ defmodule ExAgent.Server.Admission do
 
   defp store_reply({:error, {:store_migration_required, 5}} = error, _, _), do: error
 
+  defp store_reply({:error, {:receipt_limit, scope}} = error, {:claim, _, :approval}, _)
+       when scope in [:principal, :endpoint],
+       do: error
+
   defp store_reply(_, action, _), do: unknown(action)
   defp unknown(:lookup), do: {:error, :unavailable}
   defp unknown({:cancel, _, _}), do: {:error, :result_unconfirmed}
@@ -268,9 +285,7 @@ defmodule ExAgent.Server.Admission do
   def apply_action(journal, {_, key} = request, action, now) do
     entries = journal["entries"]
 
-    count_live = fn floor ->
-      {:ok, Enum.count(entries, fn {_, row} -> row["expires"] > floor end)}
-    end
+    count_live = fn floor -> count_journal(entries, floor, approval_group(action)) end
 
     case evaluate(request, action, now, journal["floor"], entries[key], count_live) do
       {reply, :keep} ->
@@ -291,6 +306,14 @@ defmodule ExAgent.Server.Admission do
   end
 
   def apply_action(journal, _, _, _), do: {{:error, :invalid_command}, journal}
+
+  defp count_journal(entries, floor, nil),
+    do: {:ok, Enum.count(entries, fn {_, row} -> row["expires"] > floor end)}
+
+  defp count_journal(entries, floor, group) do
+    live = Enum.filter(entries, fn {_, row} -> row["expires"] > floor end)
+    {:ok, {length(live), Enum.count(live, fn {_, row} -> row["run_id"] == group end)}}
+  end
 
   def valid_request?({expires, key}, action),
     do: Record.timestamp?(expires) and digest?(key) and valid_action?(action)
@@ -322,13 +345,10 @@ defmodule ExAgent.Server.Admission do
             {{:error, :idempotency_expiry_out_of_range}, :keep}
 
           {nil, {:claim, candidate, limit}} ->
-            case count_live.(floor) do
-              {:ok, count} when count < limit ->
+            case capacity(limit, count_live.(floor)) do
+              :ok ->
                 row = Map.put(candidate, "expires", expires)
                 {{:ok, {:new, row}}, {:commit, floor, row}}
-
-              {:ok, _} ->
-                {{:error, :receipt_limit}, :keep}
 
               {:error, _} = error ->
                 {error, :keep}
@@ -346,10 +366,29 @@ defmodule ExAgent.Server.Admission do
     end
   end
 
+  defp capacity(_, {:error, _} = error), do: error
+
+  defp capacity(:approval, {:ok, {total, principal}}) do
+    cond do
+      principal >= @max_principal_approvals -> {:error, {:receipt_limit, :principal}}
+      total >= @max_endpoint_approvals -> {:error, {:receipt_limit, :endpoint}}
+      true -> :ok
+    end
+  end
+
+  defp capacity(limit, {:ok, count}) when is_integer(limit),
+    do: if(count < limit, do: :ok, else: {:error, :receipt_limit})
+
   defp valid_action?(:lookup), do: true
 
   defp valid_action?({:claim, %{} = candidate, limit}) when limit in 1..@max_entries,
     do: valid_identity?(candidate)
+
+  defp valid_action?(
+         {:claim, %{"run_id" => @approval_principal_prefix <> mac} = candidate, :approval}
+       )
+       when byte_size(mac) == 43,
+       do: valid_identity?(candidate)
 
   defp valid_action?({:cancel, %{} = candidate, reason}) when reason in @cancellation_reasons,
     do: valid_identity?(candidate)

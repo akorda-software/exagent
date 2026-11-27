@@ -61,11 +61,13 @@ defmodule ExAgent.Catalog do
   and optional `:rehydrate_tools` when they are configured.
 
   The version hashes a canonical JSON description of the declared inventory
-  (including capability tools), output, handoffs, policy, model binding and
-  codec. It uses module, name and arity for functions. Keep the versioned
-  policy or model reference current for behavior changes inside the same
-  function, including changes to captured values. The fingerprint does not
-  call tools, output functions or the codec, or send model requests.
+  (including capability tools), output, handoffs, agent name, model settings,
+  rate limiter, usage limits, step and retry limits, tool timeout, retention
+  limits, policy, model binding and codec. Model settings use JSON-portable
+  data. Functions contribute their module, name and arity. Keep the
+  versioned policy or model reference current for behavior changes inside the
+  same function, including changes to captured values. The fingerprint does
+  not call tools, output functions or the codec, or send model requests.
 
       codec = ExAgent.Models.ReqLLM.codec()
       policy = %{"id" => "review-policy", "version" => "1"}

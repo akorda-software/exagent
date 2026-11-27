@@ -1,7 +1,7 @@
 defmodule ExAgent.CatalogFingerprintTest do
   use ExUnit.Case, async: true
 
-  alias ExAgent.{Catalog, Handoff, Output, Permissions, Tool}
+  alias ExAgent.{Catalog, Handoff, ModelSettings, Output, Permissions, Tool, UsageLimits}
   alias ExAgent.Models.Test, as: TestModel
 
   defmodule BoundModel do
@@ -69,6 +69,32 @@ defmodule ExAgent.CatalogFingerprintTest do
     early = Permissions.new!(rules: [{"review_*", :allow}])
     late = Permissions.new!(rules: [{"review_*", :ask}])
     assert reference(first, permissions: early) != reference(first, permissions: late)
+  end
+
+  test "the same settings bind the root definition and handoff destinations" do
+    agent = ExAgent.new(model: "test")
+
+    for {field, value} <- [
+          name: "renamed",
+          model_settings: %ModelSettings{temperature: 0.9},
+          rate_limiter: :review_limiter,
+          usage_limits: %UsageLimits{input_tokens_limit: 10},
+          max_steps: agent.max_steps + 1,
+          on_max_steps: :final,
+          tool_timeout: agent.tool_timeout + 1,
+          max_payload_bytes: 32_000,
+          max_history_bytes: 32_000,
+          output_retries: agent.output_retries + 1
+        ] do
+      changed = Map.replace!(agent, field, value)
+      assert reference(changed) != reference(agent), "root #{field} must bind the definition"
+
+      assert reference(with_handoff("review", changed)) !=
+               reference(with_handoff("review", agent))
+    end
+
+    assert reference(%{agent | model_settings: %ModelSettings{timeout: :infinity}}) !=
+             reference(agent)
   end
 
   test "the portable model binding and codec matter while runtime state and map order do not" do

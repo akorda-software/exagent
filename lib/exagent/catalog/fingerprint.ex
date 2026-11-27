@@ -5,14 +5,19 @@ defmodule ExAgent.Catalog.Fingerprint do
   alias ExAgent.Continuation.{Authority, Frame, GuardrailEvidence, HandoffCatalog, Record}
   alias ExAgent.Run.{Capabilities, Loop}
 
-  def reference(agent, config) do
+  def reference(agent, config), do: reference(agent, config, 2)
+
+  # A schema-1 deployment lock can still contain a pre-settings fingerprint.
+  def legacy_reference(agent, config), do: reference(agent, config, 1)
+
+  defp reference(agent, config, version) do
     with {:ok, data} <- definition(agent, config.policy),
          {:ok, handoffs} <- HandoffCatalog.fingerprint(agent, config),
          {:ok, version} <-
            Record.digest([
              "exagent.catalog",
-             1,
-             data,
+             version,
+             root_definition(agent, data, version),
              handoffs,
              config.policy,
              config.model_ref,
@@ -23,6 +28,20 @@ defmodule ExAgent.Catalog.Fingerprint do
            ]) do
       {:ok, %{"id" => config.id, "version" => version}}
     end
+  end
+
+  defp root_definition(_agent, data, 1), do: data
+
+  defp root_definition(agent, data, 2) do
+    settings = HandoffCatalog.agent_settings(agent)
+
+    settings =
+      case agent.model_settings.timeout do
+        :infinity -> put_in(settings, [:settings, :timeout], "infinity")
+        _ -> settings
+      end
+
+    Map.merge(data, settings)
   end
 
   def definition(agent, policy) do

@@ -329,7 +329,8 @@ defmodule ExAgent.Continuation.Retry do
 
     with true <- Record.exact?(payload, ~w(effect_id deferred_hash input_responses)),
          false <- retired?(e, id),
-         true <- mcp_deferral?(effect) and effect["intent"]["payload"]["run_id"] == e["run_id"],
+         true <-
+           Deferral.mcp_input?(effect) and effect["intent"]["payload"]["run_id"] == e["run_id"],
          {:ok, hash} <- Deferral.hash(effect),
          true <- hash === payload["deferred_hash"],
          {:ok, responses} <-
@@ -392,7 +393,7 @@ defmodule ExAgent.Continuation.Retry do
   end
 
   defp valid_mode?(%{"execution_version" => 1}, %{"retry_version" => 2} = plan, effect) do
-    Record.exact?(plan, @input_fields) and mcp_deferral?(effect) and
+    Record.exact?(plan, @input_fields) and Deferral.mcp_input?(effect) and
       Deferral.hash(effect) == {:ok, plan["deferred_hash"]} and
       Outcome.meta?(plan["input_responses"])
   end
@@ -408,12 +409,6 @@ defmodule ExAgent.Continuation.Retry do
   end
 
   defp valid_mode?(_, _, _), do: false
-
-  defp mcp_deferral?(effect) do
-    Deferral.deferred?(effect) and effect["outcome"]["status"] == "deferred" and
-      effect["outcome"]["data"]["kind"] == "input" and
-      Input.bound?(effect["intent"]["payload"]["mcp_input"])
-  end
 
   defp path_valid?(links, id, seen) do
     not MapSet.member?(seen, id) and

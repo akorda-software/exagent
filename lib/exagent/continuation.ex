@@ -946,7 +946,7 @@ defmodule ExAgent.Continuation do
   defp normalize_decision(:cancel), do: {:ok, :cancel}
   defp normalize_decision(_), do: {:error, :invalid_decision}
 
-  @doc candidate_variants: [:mcp_input_responses]
+  @doc candidate_variants: [:mcp_input_responses, :mcp_input_required]
   @doc """
   Record the result of a deferred call listed by `pending/2`, without resuming
   the run. Supply `{:succeeded, value}` with JSON or declared multimodal
@@ -957,7 +957,11 @@ defmodule ExAgent.Continuation do
   The candidate MCP input form accepts `{:input, input_responses}` with the
   form responses keyed by the peer's request IDs. A subsequent
   `ExAgent.resume/3` sends a new round of the original tool call. The journal
-  keeps the prior round's confirmed input request.
+  keeps the prior round's confirmed input request. Only the peer can report
+  success or failure for the remote call. For this deferral, a supplied
+  `{:succeeded, value}` or `{:failed, content}` returns
+  `{:error, :mcp_input_required}`. To settle locally without sending another
+  round, supply `{:denied, content}` or `{:not_executed, content}`.
 
   Options are `:actor`, `:authorize` and `:tool` (required: the tool that
   deferred, with the same name and schema fingerprint, or
@@ -1028,6 +1032,11 @@ defmodule ExAgent.Continuation do
          {:ok, record} <- Store.load_record(store, :agent, call.id),
          :ok <- deferral_presentation(record, call),
          :ok <- supplied_tool(record, call, tool),
+         :ok <-
+           Deferral.allow_supplied_status(
+             record["execution"]["effects"][call.deferral_id],
+             Atom.to_string(status)
+           ),
          {:ok, payload, part, intent} <- supplied_payload(record, call, status, content),
          {:ok, actor_id} <-
            authorize(

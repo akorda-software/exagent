@@ -28,6 +28,10 @@ defmodule ExAgent.MCP.Server do
   `:id`, at least 32 secret bytes as `:key`, and optional `:ttl_ms` (300,000).
   Replicas share these settings. The Store's admission CAS allows a fresh
   approval receipt to authorize one dispatch. Use a durable Store across nodes.
+  Each principal has 256 live receipts within an endpoint, and the endpoint
+  has a ceiling of 1,024. At capacity the Plug returns HTTP 400 with JSON-RPC
+  `-32040` and `data.scope` (`"principal"` or `"endpoint"`) plus
+  `data.retryable: true`. Capacity expires with the receipts' signed states.
   Supply static text `:resources` and `:prompts` to publish their catalogues.
   Set `:catalog_policy` to a host callback that returns the names or resource
   URIs visible to the authenticated principal for each catalogue request.

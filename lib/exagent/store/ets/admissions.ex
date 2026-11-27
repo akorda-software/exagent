@@ -55,10 +55,8 @@ defmodule ExAgent.Store.ETS.Admissions do
 
   defp indexed(table, scope, floor, {_, digest} = key, action, clock) do
     with {:ok, row} <- lookup(table, scope, digest) do
-      count_live = fn cutoff ->
-        pattern = {{:admission_expiry, scope, :"$1", :_}}
-        {:ok, :ets.select_count(table, [{pattern, [{:>, :"$1", cutoff}], [true]}])}
-      end
+      group = Admission.approval_group(action)
+      count_live = fn cutoff -> count_live(table, scope, cutoff, group) end
 
       case Admission.evaluate(key, action, clock.(), floor, row, count_live) do
         {reply, :keep} ->
@@ -69,6 +67,18 @@ defmodule ExAgent.Store.ETS.Admissions do
           reply
       end
     end
+  end
+
+  defp count_live(table, scope, cutoff, nil) do
+    pattern = {{:admission_expiry, scope, :"$1", :_}}
+    {:ok, :ets.select_count(table, [{pattern, [{:>, :"$1", cutoff}], [true]}])}
+  end
+
+  defp count_live(table, scope, cutoff, group) do
+    {:ok, total} = count_live(table, scope, cutoff, nil)
+    pattern = {{:admission_receipt, scope, :_}, :"$1", %{"run_id" => group}}
+    principal = :ets.select_count(table, [{pattern, [{:>, :"$1", cutoff}], [true]}])
+    {:ok, {total, principal}}
   end
 
   defp lookup(table, scope, digest) do

@@ -392,11 +392,25 @@ principal for each caller across requests and replicas.
 
 Use a dedicated scope and ID. The Store needs the atomic turn-admission
 capability. PostgreSQL uses the existing SQL 5 admission tables and keeps
-the claim across restarts. The journal permits 256 live receipts per endpoint.
+the claim across restarts. The journal permits 256 live receipts per principal
+and 1,024 per endpoint across all replicas. Both approvals and declines use a
+receipt until the signed state expires. The TTL starts when the form is issued
+and defaults to five minutes. Set `:ttl_ms` to a short window that gives users
+time to review.
+
 When the tool requires approval, the Plug returns a form in `inputRequests`
 and a signed `requestState`. A follow-up must authenticate as the same
 principal and carry the original method, tool and arguments. A fresh Store
-receipt admits one dispatch. Declining also consumes the approval.
+receipt admits one dispatch. Reusing a consumed state returns `-32602`.
+
+A fresh answer at capacity returns HTTP 400 and JSON-RPC `-32040` with
+`error.data` containing `scope` (`"principal"` or `"endpoint"`) and
+`retryable: true`. The server rejects the answer before tool dispatch and
+leaves the signed state unconsumed.
+Wait for a receipt to expire before attempting another answer. Retry with a
+fresh JSON-RPC ID while the signed state is valid. If it has expired, request
+a new approval form. ExAgent's MCP client exposes the confirmed rejection
+as `{:error, {:jsonrpc_error, -32040}}`.
 [Multi Round-Trip Requests](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr)
 
 ### Publish OAuth protected resource metadata
@@ -777,6 +791,12 @@ round keeps its effect ID and shares the logical `call_ref`. If the next
 acknowledgement is lost, reconcile that intent with independent evidence.
 The Store keeps form contents and answers with the run's existing retention.
 
+Use `{:denied, content}` or `{:not_executed, content}` to settle the tool
+locally without sending a round. Use `Continuation.decide/4` with `:cancel`
+to cancel the run. Supplying `{:succeeded, value}` or `{:failed, content}`
+for an open MCP input round returns `{:error, :mcp_input_required}` and
+leaves it pending. The final remote result comes from the peer.
+
 ## Call long-running MCP tools
 
 Enable `tasks: true` on the `2026-07-28` Streamable HTTP client to use
@@ -1014,9 +1034,14 @@ the credential source that `:headers_provider` reads.
 Select an issuer from the validated protected resource metadata.
 `ExAgent.MCP.OAuth.metadata_urls/1` returns the candidate endpoints in MCP
 order. Fetch them under the host's HTTPS and redirect policy, then call
-`validate_metadata/2` with the exact issuer you selected. Generate 32 random
-bytes in the host and pass them to `pkce_verifier/1`. Send the output of
-`pkce_challenge/1` with `code_challenge_method=S256` on the redirect. Keep
+`validate_metadata/2` with the exact issuer you selected. The authorization
+server must advertise `"S256"` in a `code_challenge_methods_supported` array
+of strings. On `{:error, :pkce_unsupported}`, stop before redirecting to that
+server. This applies to both RFC 8414 and OpenID Connect metadata.
+[MCP Authorization Code Protection](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/security-considerations#authorization-code-protection)
+
+Generate 32 random bytes in the host and pass them to `pkce_verifier/1`. Send
+the output of `pkce_challenge/1` with `code_challenge_method=S256` on the redirect. Keep
 the verifier and issuer in the host's state for that authorization.
 Validate `state` and call `validate_issuer/2` for success and error
 callbacks before using the response. Exchange the code and retain the

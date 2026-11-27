@@ -425,8 +425,14 @@ defmodule ExAgent.Chat.AGUITest do
              Server.resume(server, reference, opts)
 
     assert {:ok, second} = Server.events_since(server, first.cursor)
-    {state, resumed} = encode(AGUI.new(chat, server_run_id, run_id: "resume"), second.items)
+    {state, resumed} = encode(AGUI.new(chat, server_run_id), second.items)
     assert AGUI.finished?(state)
+
+    assert [%{"type" => "RUN_STARTED", "threadId" => "chat", "runId" => first_id} | _] = paused
+    assert [%{"type" => "RUN_STARTED", "threadId" => "chat", "runId" => second_id} | _] = resumed
+    assert first_id != second_id
+    assert List.last(paused)["runId"] == first_id
+    assert List.last(resumed)["runId"] == second_id
 
     assert [
              %{"value" => %{"status" => "decided", "action" => "approve", "callRef" => ref}},

@@ -19,6 +19,13 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   El inventario lee las referencias conservadas por cada sujeto.
   La caducidad opcional se arma al confirmar la limpieza local.
   [Migración](../guides/migration.md#erase-a-conversation-by-subject)
+- **QA de la ola 29a (ola 30, H1–H5).** MRTR aísla el cupo por principal y
+  conserva el consumo único entre réplicas. OAuth exige S256 y la pausa
+  MCP distingue entre respuestas de formulario y denegación local. Las
+  huellas incluyen ajustes raíz y verifican candados previos. El encoder
+  AG-UI genera un ID por intento. Regresiones sobre ETS, PostgreSQL privado,
+  un peer MCP local y un Server C7.
+  [Migración](../guides/migration.md#apply-the-wave-29-qa-fixes)
 
 - **Huella y candado de despliegue (ola 29, propuesta 1).** API candidata
   para derivar referencias de agentes y verificar las versiones protegidas

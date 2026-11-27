@@ -1,7 +1,7 @@
 defmodule ExAgent.Mix.CatalogLockTest do
   use ExUnit.Case, async: false
 
-  alias ExAgent.{Catalog, Tool}
+  alias ExAgent.{Catalog, Handoff, Permissions, Tool}
   alias ExAgent.Mix.CatalogLock
 
   setup do
@@ -52,6 +52,68 @@ defmodule ExAgent.Mix.CatalogLockTest do
   end
 
   @tag :tmp_dir
+  test "refreshes a prior lock and pins settings under its retained reference", %{tmp_dir: dir} do
+    path = Path.join(dir, "catalog.lock")
+
+    delegate =
+      Handoff.new(
+        id: "delegate",
+        description: "Transfer the review",
+        agent: ExAgent.new(model: "test", name: "Destination")
+      )
+
+    agent = ExAgent.new(model: "test", handoffs: [delegate])
+
+    binding = %{
+      policy: %{"id" => "policy", "version" => "1"},
+      model_ref: %{"id" => "model", "version" => "1"},
+      model_codec: %{dump: &__MODULE__.dump/1, load: &__MODULE__.load/2}
+    }
+
+    # Hashes from bef9485, including turn permissions on
+    # the active reference and the unadorned fingerprint of the entry.
+    previous = %{
+      "id" => "review",
+      "version" => "65751b827b0931b94f7885762cd2401c1462f4830a00c2c7b90b50264ada1477"
+    }
+
+    legacy = %{
+      "reference" => previous,
+      "fingerprint" => "b8b8e83648f42c373eea07366954a1a7718f2737fc6904909de5ef4030e42cde"
+    }
+
+    File.write!(
+      path,
+      Jason.encode!(%{"schema_version" => 1, "active" => previous, "entries" => [legacy]})
+    )
+
+    retained = {previous, agent, Map.put(binding, :definition, previous)}
+
+    select(previous, [retained])
+    assert {:ok, ^previous} = CatalogLock.check(:exagent, path)
+
+    opts = [id: "review", agent: agent] ++ Enum.to_list(binding)
+    perms = Permissions.new!(default: :ask)
+    assert {:ok, active} = Catalog.fingerprint(Keyword.put(opts, :permissions, perms))
+    assert active != previous
+    current = {active, agent, Map.put(binding, :definition, active)}
+    select(active, [retained, current])
+
+    assert {:error, :refresh_lock} = CatalogLock.check(:exagent, path)
+    assert {:ok, ^active} = CatalogLock.write(:exagent, path)
+    assert {:ok, ^active} = CatalogLock.check(:exagent, path)
+
+    assert {:ok, %{"version" => new_digest}} = Catalog.fingerprint(opts)
+    assert %{"entries" => entries} = path |> File.read!() |> Jason.decode!()
+    assert %{"reference" => previous, "fingerprint" => new_digest} in entries
+    refute legacy in entries
+
+    changed = %{agent | tool_timeout: agent.tool_timeout + 1}
+    select(active, [{previous, changed, elem(retained, 2)}, current])
+    assert {:error, {:changed_version, ^previous}} = CatalogLock.check(:exagent, path)
+  end
+
+  @tag :tmp_dir
   test "malformed or duplicate-key files fail closed", %{tmp_dir: dir} do
     path = Path.join(dir, "catalog.lock")
     {ref, _, _} = first = entry("first")
@@ -70,6 +132,8 @@ defmodule ExAgent.Mix.CatalogLockTest do
   end
 
   def target(ref, entries), do: {ref, Catalog.new(entries)}
+  def dump(_), do: {:ok, %{}}
+  def load(model, _), do: {:ok, model}
 
   defp select(ref, entries) do
     Application.put_env(:exagent, :exagent_catalog_lock, {__MODULE__, :target, [ref, entries]})

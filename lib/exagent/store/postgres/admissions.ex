@@ -117,7 +117,8 @@ defmodule ExAgent.Store.Postgres.Admissions do
     with {:ok, bytes} <- lock_root(repo, table, physical, scope),
          {:ok, layout} <- Admission.decode_state(bytes, scope),
          {:ok, {stored, expires, now}} <- read_locked_target(repo, table, physical, digest) do
-      count_live = fn floor -> count_live(repo, table, physical, floor) end
+      group = Admission.approval_group(action)
+      count_live = fn floor -> count_live(repo, table, physical, floor, group) end
 
       case evaluate(layout, key, action, max(now, observed), stored, expires, count_live) do
         {{:error, _} = error, :keep} ->
@@ -197,11 +198,25 @@ defmodule ExAgent.Store.Postgres.Admissions do
 
   defp evaluate(_, _, _, _, _, _, _), do: {{:error, :invalid_record}, :keep}
 
-  defp count_live(repo, table, physical, floor) do
+  defp count_live(repo, table, physical, floor, nil) do
     sql = "SELECT count(*) FROM #{table} WHERE admission_scope = $1 AND admission_expires_at > $2"
 
     case query(repo, sql, [physical, floor]) do
       {:ok, %{rows: [[count]]}} when is_integer(count) and count >= 0 -> {:ok, count}
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_store_return}
+    end
+  end
+
+  defp count_live(repo, table, physical, floor, group) do
+    sql = """
+    SELECT count(*), count(*) FILTER (WHERE data::json ->> 'run_id' = $3)
+    FROM #{table}
+    WHERE admission_scope = $1 AND admission_expires_at > $2
+    """
+
+    case query(repo, sql, [physical, floor, group]) do
+      {:ok, %{rows: [[total, principal]]}} -> {:ok, {total, principal}}
       {:error, _} = error -> error
       _ -> {:error, :invalid_store_return}
     end

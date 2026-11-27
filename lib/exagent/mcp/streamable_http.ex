@@ -5,6 +5,8 @@ defmodule ExAgent.MCP.StreamableHTTP do
   alias __MODULE__.{Direct, Message, SSE}
   import ExAgent.CallTimeout, only: [is_finite_timeout: 1]
 
+  @approval_capacity_code Modern.approval_capacity_code()
+
   @limits [
     max_response_bytes: 1_048_576,
     max_request_bytes: 1_048_576,
@@ -784,7 +786,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
           {:error, {:jsonrpc_error, code}} ->
             error =
               if acc.config.auto_version? and acc.status == 400 and
-                   code not in [-32020, -32021, -32022],
+                   code not in [-32020, -32021, -32022, @approval_capacity_code],
                  do: :legacy_protocol_probe,
                  else: {:jsonrpc_error, code}
 

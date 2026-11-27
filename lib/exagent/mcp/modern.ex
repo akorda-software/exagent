@@ -11,6 +11,7 @@ defmodule ExAgent.MCP.Modern do
   def version, do: @version
   def header_mismatch_code, do: -32020
   def unsupported_version_code, do: -32022
+  def approval_capacity_code, do: -32040
   def unconfirmed_effect_code, do: 10_001
 
   def request_params(params, tasks? \\ false, input? \\ false) do

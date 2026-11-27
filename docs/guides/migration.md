@@ -34,7 +34,8 @@ internal modules or hidden functions with a documented public API.
 
 Use candidate `ExAgent.Chat.AGUI` to project an ordered root Server
 attempt to AG-UI 1.0. Use the authorized `threadId` and a fresh wire
-`runId` for each request, including after a C7 pause. Initialize the
+`runId` for each request, including after a C7 pause. If you omit `:run_id`,
+`Chat.AGUI.new/3` generates one for the encoder. Initialize the
 encoder from the host's chat page and read events from the cursor before
 dispatch. For C7, read from before the decision so the new stream can
 carry its confirmation. Existing chat and Store integrations can adopt
@@ -1645,6 +1646,41 @@ integration with `ExAgent.MCP.OAuth.metadata_urls/1` and
 `validate_metadata/2`, then use PKCE and validate the callback issuer.
 [MCP form round trip](mcp.md#answer-a-form-in-an-mcp-continuation) ·
 [Server configuration](mcp.md#approve-a-stateless-mcp-tool)
+
+### Apply the wave 29 QA fixes
+
+- **MRTR approvals.** Decode HTTP 400 with JSON-RPC `-32040` as a rejected
+  answer. `error.data.scope` identifies the 256-receipt principal quota or
+  the 1,024-receipt endpoint ceiling. Receipts expire with their signed
+  states. Upgrade each Plug replica sharing the endpoint to apply the two
+  limits across the fleet. Previously consumed states still reject replay
+  and their live receipts count toward the endpoint ceiling until expiry.
+  [Stateless approvals](mcp.md#approve-a-stateless-mcp-tool)
+- **OAuth.** `MCP.OAuth.validate_metadata/2` can return `{:error, :pkce_unsupported}`.
+  Proceed with authorization only after validation succeeds. Configure the
+  authorization server to publish `"S256"` in its advertised PKCE methods.
+  [MCP Authorization Code Protection](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/security-considerations#authorization-code-protection)
+- **C7 input rounds.** Replace ordinary `:succeeded` or `:failed` results
+  for an open MCP form with `{:input, responses}` and resume to get the
+  peer's result. Use `{:denied, content}` or `{:not_executed, content}` to
+  settle the tool locally, or `Continuation.decide/4` with `:cancel` to end
+  the run. [MCP form round trip](mcp.md#answer-a-form-in-an-mcp-continuation)
+- **Catalog lock.** The v2 definition fingerprint includes root settings
+  and assigns new derived references. Keep deployed definitions and their
+  exact references from `priv/exagent/catalog.lock` in the catalogue
+  beside the new active reference. Keep their original settings because
+  the v1 digest cannot verify those settings. Run `mix exagent.catalog.lock`
+  with the updated reader to refresh the active reference and re-pin
+  retained entries with JSON-portable settings. Keep v1 entries with
+  opaque model settings under their original references until retirement.
+  Use JSON-portable `ModelSettings.extra` values and a stable limiter name
+  when deriving a new reference across replicas. The separate pre-lock
+  `Catalog.legacy_generated_binding/4` path still serves earlier records.
+  [Deploy with a lock](#lock-durable-agent-definitions-before-deployment)
+- **AG-UI.** Use the Server run ID to read ExAgent events. Store the wire
+  `runId` from `RUN_STARTED`, or supply your own authorized wire ID through
+  `:run_id`. A new encoder generates a fresh wire run ID by default, even
+  when the Server resumes the same run. [AG-UI encoder](#adopt-the-ag-ui-encoder)
 
 ### Opt in to stateless MCP
 

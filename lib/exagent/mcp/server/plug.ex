@@ -73,6 +73,8 @@ if Code.ensure_loaded?(Plug.Conn) do
     alias ExAgent.MCP.{Authorization, Modern, Protocol, Routing, Server, Trace}
     alias ExAgent.MCP.Server.Exchange
 
+    @approval_capacity_code Modern.approval_capacity_code()
+
     @impl true
     def init(opts) do
       opts =
@@ -275,9 +277,15 @@ if Code.ensure_loaded?(Plug.Conn) do
 
       status =
         case response do
-          %{"error" => %{"code" => -32601}} -> 404
-          %{"error" => %{"code" => code}} when code in [-32021, -32020, -32602] -> 400
-          _ -> 200
+          %{"error" => %{"code" => -32601}} ->
+            404
+
+          %{"error" => %{"code" => code}}
+          when code in [-32021, -32020, -32602, @approval_capacity_code] ->
+            400
+
+          _ ->
+            200
         end
 
       json(conn, status, response)

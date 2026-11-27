@@ -183,7 +183,7 @@ compatibilidad abarca también la semántica y los formatos documentados.
 | Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy`, `Session.TurnPolicy.Initiative`, `Session.TurnPolicy.RoundRobin`, `Session.TurnPolicy.SupervisorPolicy`, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
 | Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`, `Jobs.Durable.recovery/2`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Catalog`, `Store.ContractCase`, `Store.agent_key_in_namespace?/2`, `Store.retention_subject/3`, `Store.Postgres.check_recovery_schema/1`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Continuation.adopt/4`, `Continuation.census/2`, `Continuation.reconcile_tool/4`, `Jobs.Durable.definition/1`, `Jobs.Durable.delivery_queue/2`, `Retention` |
 | Contexto | `Memory`, `Memory.ETS`, `Memory.Postgres`, `Skill`, `Skills`, `Skills.Gate`, `Skills.Restore` | `Memory.erase_scope/2`, `Compaction`, `Compaction.Summary`, `Compaction.Memo`, `Compaction.ClearToolResults`, `Plan`, `Workspace`, `Workspace.Backend`, `Workspace.Directory`, `Workspace.Memory`, `Workspace.Results`, `Workspace.Scratch` |
-| MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `MCP.Client.Tasks`, `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory`, `MCP.OAuth`, `:mrtr_approval`, la variante `{:input, responses}` de supply_result |
+| MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `MCP.Client.Tasks`, `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory`, `MCP.OAuth`, `:mrtr_approval`, `{:input, responses}`, `:mcp_input_required`, `supply_result/4` de supply_result |
 | Pruebas y evaluación | `Eval.Online` con su cola local | `Case`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Online.Durable`, `Eval.Report`, `Eval.Result`, `Eval.Scenario`, `Eval.Suite`, `Fixture`, `Testing` |
 | Observabilidad | `Observability.BoundedProcessor` | `Observability.OpenTelemetry`, `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
 | Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval`, `mix exagent.catalog.lock` |
@@ -1445,7 +1445,8 @@ inicio según UI Message Stream v1 de AI SDK 7. El host conecta el encoder
 a su transporte.
 
 `Chat.AGUI` codifica un intento raíz en AG-UI 1.0. Distingue el
-ID de run del Server del ID de cada intento en el protocolo. Los deltas
+ID de run del Server del ID de cada intento en el protocolo. Cada encoder
+genera un ID nuevo salvo que el host aporte `:run_id`. Los deltas
 elegibles forman mensajes por paso. El terminal confirmado lleva la salida
 aceptada. El snapshot y los parches exponen el número de paso. Una
 llamada se publica al admitirse, con argumentos validados, y conserva
@@ -2144,9 +2145,10 @@ con las funciones de resolución del host. Las colas pueden servir versiones
 distintas usando la definición guardada para encaminar cada entrega.
 
 `Catalog.fingerprint/1` deriva una referencia de definición de agente
-con JSON canónico v1 y SHA-256. Reutiliza el inventario de tools y los
+con un descriptor v2, JSON canónico y SHA-256. Reutiliza el inventario de tools y los
 descriptores de salida, traspasos, política de permisos y modelo de C7.
-Incluye tools de capabilities, validadores, instrucciones y códec. Una
+Incluye el nombre y los ajustes raíz con los mismos campos que los destinos
+de traspaso, además de tools de capabilities, validadores, instrucciones y códec. Una
 función aporta el módulo, nombre y aridad. El host versiona los cambios
 de comportamiento bajo el mismo nombre y los valores capturados.
 
@@ -2156,7 +2158,9 @@ reconstruye el binding derivado por el generador anterior hasta que se
 retiren esos registros. `mix exagent.catalog.lock` guarda la
 referencia activa derivada y las referencias ya protegidas en
 `priv/exagent/catalog.lock`. Cada entrada vincula el agente y el
-binding que sirve el catálogo. El test generado y Doctor requieren que
+binding que sirve el catálogo. El lector comprueba huellas v1 de entradas
+retenidas y la siguiente escritura fija su descriptor v2 cuando los ajustes
+son portables. El test generado y Doctor requieren que
 el lock esté al día y que cada definición protegida siga disponible.
 Doctor ejecuta esta comprobación local con `--check-catalog-lock`.
 El censo sigue siendo la evidencia de retirada para cada ámbito.
@@ -3501,13 +3505,16 @@ permisos y continuación.
   despachar. Clasifica la falta de credenciales, token inválido (401) y
   alcance insuficiente (403). El rechazo de Origin conserva su propio 403.
 - `MCP.OAuth` deriva las URLs de metadatos del emisor en orden MCP, verifica
-  la identidad literal y deriva el desafío PKCE S256. Valida `iss` en la
+  la identidad literal y exige que los metadatos anuncien PKCE S256. Devuelve
+  `:pkce_unsupported` si falta un anuncio válido. Valida `iss` en la
   respuesta según los metadatos y el emisor elegidos por el host. El host
   controla el acceso HTTP, `state`, el canje, las credenciales y la rotación.
   [OAuth del host](../guides/mcp.md#handle-an-http-authorization-challenge)
 - El cliente anuncia elicitation de formulario solo para tools ligadas a
   una raíz C7. Una petición válida se confirma como ronda intermedia. El
-  host facilita la respuesta por la bandeja C7. El transporte conserva la
+  host facilita la respuesta por la bandeja C7 o cierra localmente como
+  denegado o no ejecutado. Las atestaciones locales de éxito o fallo reciben
+  `:mcp_input_required`. El transporte conserva la
   presencia y los bytes del estado opaco. Muestreo y roots quedan fuera de
   las capacidades anunciadas. [C7 y formularios](../guides/mcp.md#answer-a-form-in-an-mcp-continuation)
 - El Plug sin sesión con `:mrtr_approval` pide un formulario al aplicar
@@ -3516,7 +3523,9 @@ permisos y continuación.
   el ID inicial y una referencia aleatoria de aprobación. Cada réplica
   vuelve a autorizar, verifica el estado y reclama la referencia con CAS en
   el Store C7 compartido antes de invocar la tool. Solo una admisión nueva
-  puede ejecutar. Un POST repetido con la misma referencia se rechaza.
+  puede ejecutar. Un POST repetido con la misma referencia se rechaza. El
+  CAS cuenta hasta 256 recibos vivos por principal y 1.024 por endpoint.
+  Al agotarse un cupo devuelve HTTP 400 y JSON-RPC `-32040` con el ámbito.
   [Configuración del Plug](../guides/mcp.md#approve-a-stateless-mcp-tool)
 - `tasks: true` habilita en julio la extensión candidata de Tasks si el
   servidor la anuncia en discovery. `tools/call` es el único despacho.
@@ -3716,6 +3725,35 @@ Reabrir uno exige una entrada en el registro de decisiones.
   propiedad del orden del recibo, prueba de Eval durable y sonda
   de caos con borrado de Flow.
   [Arnés G3](../../test/support/live_qualification/README.md#erasure-while-a-provider-request-is-in-flight)
+
+### 2026-11-27 — Cuotas, entrada MCP e identidad de intentos tras QA-w29a (ola 30)
+
+- **Problema.** H1 reproducía la denegación a otros principales al llenar
+  las 256 plazas del Plug. H2 aceptaba metadatos sin S256. H3 permitía al
+  host atribuir al peer un resultado sin enviar la segunda ronda. H4
+  distinguía ajustes de destinos de traspaso y omitía los mismos ajustes
+  en una raíz sin traspasos. H5 repetía el ID AG-UI al reanudar.
+- **Decisión.** El CAS de MRTR comparte una cuota de 256 recibos por principal
+  y un máximo de 1.024 por endpoint. Se usa el MAC del principal y se conserva
+  la clave de cada recibo. Una saturación confirma el rechazo con `-32040`.
+  OAuth exige metadatos que anuncien S256. C7 recibe respuestas de formulario
+  o una denegación local, y deja el éxito y el fallo remoto al peer. La huella
+  v2 incluye los ajustes raíz. Cada encoder AG-UI genera un ID opaco por defecto.
+  [MCP Authorization Code Protection](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/security-considerations#authorization-code-protection)
+- **Alternativas.** Un cupo solo por endpoint reproduce H1 y separar el
+  diario por principal dejaría crecer las filas raíz sin techo por endpoint.
+  Dejar el chequeo S256 al host conservaría una receta insegura. Atestar
+  un resultado ordinario desde `supply_result/4` confunde la decisión local
+  con la evidencia remota. Una revisión manual no detecta el cambio de
+  ajustes. Exigir siempre un ID AG-UI explícito complicaría la reanudación.
+- **Impacto y migración.** Los recibos anteriores conservan su clave y cuentan
+  para el techo global hasta caducar. La huella v1 verifica el candado
+  anterior hasta refrescarlo y el catálogo conserva sus referencias exactas
+  hasta el drenaje. El lector conserva también el binding previo al candado.
+  [Migración QA-w29a](../guides/migration.md#apply-the-wave-29-qa-fixes)
+- **Evidencia.** Regresiones de Plug con réplicas sobre ETS y PostgreSQL,
+  bucle C7 con peer local, metadatos OAuth sintéticos, rotación de un lock
+  de `bef9485` y pausa y reanudación de un Server con eventos AG-UI.
 
 ### 2026-11-27 — Manifiesto de la API estable de 3.0 (ola 28)
 

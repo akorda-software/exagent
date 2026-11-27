@@ -39,9 +39,13 @@ defmodule ExAgent.MCP.OAuth do
   end
 
   @doc """
-  Validate issuer identity and the endpoints needed for the authorization code
-  flow. Pass the issuer used to construct the discovery URL and the decoded
-  document fetched over trusted HTTPS.
+  Validate issuer identity, HTTPS endpoints and advertised PKCE S256 support
+  for the authorization code flow. Pass the issuer used to construct the
+  discovery URL and the decoded document fetched over trusted HTTPS.
+
+  Returns `{:error, :pkce_unsupported}` unless `code_challenge_methods_supported`
+  is an array of strings containing `"S256"`.
+  [MCP Authorization Code Protection](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/security-considerations#authorization-code-protection)
   """
   @spec validate_metadata(String.t(), map()) :: {:ok, metadata()} | {:error, atom()}
   def validate_metadata(issuer, document) when is_non_struct_map(document) do
@@ -50,7 +54,10 @@ defmodule ExAgent.MCP.OAuth do
          {:ok, _} <- https_uri(document["authorization_endpoint"]),
          {:ok, _} <- https_uri(document["token_endpoint"]),
          required? = Map.get(document, "authorization_response_iss_parameter_supported", false),
-         true <- is_boolean(required?) do
+         true <- is_boolean(required?),
+         true <-
+           supports_s256?(document["code_challenge_methods_supported"], false) or
+             {:error, :pkce_unsupported} do
       {:ok,
        %{
          issuer: issuer,
@@ -100,6 +107,13 @@ defmodule ExAgent.MCP.OAuth do
   end
 
   def validate_issuer(_, _), do: {:error, :invalid_authorization_response}
+
+  defp supports_s256?([], supported?), do: supported?
+
+  defp supports_s256?([method | rest], supported?) when is_binary(method),
+    do: supports_s256?(rest, supported? or method == "S256")
+
+  defp supports_s256?(_, _), do: false
 
   defp https_uri(value) when is_binary(value) do
     case URI.new(value) do

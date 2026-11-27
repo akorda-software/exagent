@@ -72,7 +72,9 @@ defmodule ExAgent.Continuation.HandoffCatalog do
     end
   end
 
-  defp common_fields(agent, handoffs) do
+  defp common_fields(agent, handoffs), do: Map.put(agent_settings(agent), :handoffs, handoffs)
+
+  def agent_settings(agent) do
     %{
       name: agent.name,
       settings: Map.from_struct(agent.model_settings),
@@ -85,8 +87,7 @@ defmodule ExAgent.Continuation.HandoffCatalog do
         agent.max_payload_bytes,
         agent.max_history_bytes,
         agent.output_retries
-      ],
-      handoffs: handoffs
+      ]
     }
   end
 

@@ -58,6 +58,19 @@ defmodule ExAgent.MCP.InputRoundTest do
       assert {:ok, %{effects: [%{state: :confirmed, status: :deferred, phase: :deferred}]}} =
                tool_effects(store, "round-trip")
 
+      for status <- [:succeeded, :failed] do
+        assert {:error, :mcp_input_required} =
+                 Continuation.supply_result(
+                   store,
+                   first,
+                   {status, "host result"},
+                   MCPInputFixture.reviewer(tool)
+                 )
+      end
+
+      assert {:ok, [still_pending]} = Continuation.pending(store, "round-trip")
+      assert %{still_pending | operation_id: first.operation_id} == first
+
       assert {:error, :invalid_mcp_input} =
                Continuation.supply_result(
                  store,
@@ -125,35 +138,7 @@ defmodule ExAgent.MCP.InputRoundTest do
 
     test "consumes a signed approval once across Plug replicas on #{backend}" do
       {store, _} = store(@backend)
-      parent = self()
-
-      tool =
-        Tool.new(
-          name: "review",
-          requires_approval: true,
-          parameters_json_schema: @schema,
-          call: fn ctx, args ->
-            send(parent, {:invoked, ctx.deps, args})
-            "approved"
-          end
-        )
-
-      opts = [
-        tools: [tool],
-        mrtr_approval: [store: store, id: "approval-endpoint", key: :crypto.strong_rand_bytes(32)]
-      ]
-
-      [first, second] =
-        for replica <- [:first, :second] do
-          server = start_supervised!({Server, opts}, id: replica)
-
-          Server.Plug.init(
-            server: server,
-            protocol_version: @version,
-            authorize: fn conn -> {:ok, hd(Plug.Conn.get_req_header(conn, "x-actor"))} end
-          )
-        end
-
+      [first, second] = approval_replicas(store)
       args = %{"value" => "review"}
 
       assert {400,
@@ -229,6 +214,117 @@ defmodule ExAgent.MCP.InputRoundTest do
 
       refute_received {:invoked, _, _}
     end
+  end
+
+  for backend <- [:ets, :postgres] do
+    @backend backend
+    if backend == :postgres, do: @tag(:postgres)
+
+    test "approval receipt capacity is isolated by principal across replicas on #{backend}" do
+      {store, _} = store(@backend)
+      [first, second] = approval_replicas(store)
+      args = %{"value" => "review"}
+      allow = MCPInputFixture.accept("approve", "approve", true)
+      decline = %{"approve" => %{"action" => "decline"}}
+
+      consumed = approval_answer(first, args, "Mallory", allow)
+
+      assert {200, %{"result" => %{"isError" => false}}} =
+               post(second, "allow-1", args, consumed, "Mallory")
+
+      for n <- 2..256 do
+        answer = approval_answer(first, args, "Mallory", decline)
+
+        assert {200, %{"result" => %{"isError" => true}}} =
+                 post(second, n, args, answer, "Mallory")
+      end
+
+      alice = approval_answer(second, args, "Alice", allow)
+
+      assert {200, %{"result" => %{"isError" => false}}} =
+               post(first, "allow-alice", args, alice, "Alice")
+
+      excess = approval_answer(second, args, "Mallory", allow)
+
+      assert {400,
+              %{
+                "error" => %{
+                  "code" => -32040,
+                  "data" => %{"scope" => "principal", "retryable" => true}
+                }
+              }} = post(first, "excess", args, excess, "Mallory")
+
+      assert {400, %{"error" => %{"code" => -32602}}} =
+               post(second, "replay", args, consumed, "Mallory")
+
+      assert_received {:invoked, "Mallory", ^args}
+      assert_received {:invoked, "Alice", ^args}
+      refute_received {:invoked, _, _}
+    end
+  end
+
+  test "approval receipts also have a shared endpoint ceiling" do
+    {store, _} = store(:ets)
+    [first, second] = approval_replicas(store)
+    args = %{"value" => "review"}
+    decline = %{"approve" => %{"action" => "decline"}}
+
+    for actor <- ["Alice", "Bob", "Carol", "Dave"], n <- 1..256 do
+      answer = approval_answer(first, args, actor, decline)
+      assert {200, %{"result" => %{"isError" => true}}} = post(second, n, args, answer, actor)
+    end
+
+    answer = approval_answer(first, args, "Eve", decline)
+
+    assert {400,
+            %{
+              "error" => %{
+                "code" => -32040,
+                "data" => %{"scope" => "endpoint", "retryable" => true}
+              }
+            }} = post(second, "full", args, answer, "Eve")
+
+    refute_received {:invoked, _, _}
+  end
+
+  test "a capacity response is a confirmed rejection on the negotiated client", %{peer: peer} do
+    install_peer(peer, fn %{"id" => id} ->
+      rpc_error(id, -32040, %{"scope" => "principal", "retryable" => true})
+    end)
+
+    {client, _tool} = client_tool(peer)
+
+    assert {:error, {:jsonrpc_error, -32040}} =
+             Client.call_tool(client, "review", %{"value" => "review"})
+
+    assert [_call] = calls(peer)
+  end
+
+  test "a host can settle an MCP input round as denied or not executed", %{peer: peer} do
+    install_peer(peer, fn %{"id" => id} -> input_result(id, "first") end)
+    {store, durability} = store(:ets)
+    {_client, tool} = client_tool(peer)
+    agent = MCPInputFixture.agent(tool)
+
+    for status <- [:denied, :not_executed] do
+      id = Atom.to_string(status)
+      opts = MCPInputFixture.options(store, durability, id)
+      assert {:ok, %{status: :paused}} = ExAgent.run(agent, "go", opts)
+      assert {:ok, [item]} = Continuation.pending(store, id)
+
+      assert {:ok, %{status: :approved, continuation: ref}} =
+               Continuation.supply_result(
+                 store,
+                 item,
+                 {status, "host declined"},
+                 MCPInputFixture.reviewer(tool)
+               )
+
+      assert {:ok, %{status: :succeeded}} = ExAgent.resume(agent, ref, opts)
+      assert {:ok, %{effects: [%{status: ^status}]}} = tool_effects(store, id)
+    end
+
+    assert length(calls(peer)) == 2
   end
 
   test "only a disconnected resend goes uncertain and its confirmed predecessor stays in the journal",
@@ -367,6 +463,43 @@ defmodule ExAgent.MCP.InputRoundTest do
          "id" => id,
          "error" => %{"code" => code, "message" => "fixture", "data" => data}
        })}
+
+  defp approval_replicas(store) do
+    parent = self()
+
+    tool =
+      Tool.new(
+        name: "review",
+        requires_approval: true,
+        parameters_json_schema: @schema,
+        call: fn ctx, args ->
+          send(parent, {:invoked, ctx.deps, args})
+          "approved"
+        end
+      )
+
+    opts = [
+      tools: [tool],
+      mrtr_approval: [store: store, id: "approval-endpoint", key: :crypto.strong_rand_bytes(32)]
+    ]
+
+    for replica <- [:first, :second] do
+      server = start_supervised!({Server, opts}, id: replica)
+
+      Server.Plug.init(
+        server: server,
+        protocol_version: @version,
+        authorize: fn conn -> {:ok, hd(Plug.Conn.get_req_header(conn, "x-actor"))} end
+      )
+    end
+  end
+
+  defp approval_answer(config, args, actor, responses) do
+    assert {200, %{"result" => %{"requestState" => token}}} =
+             post(config, "open", args, %{}, actor)
+
+    %{"requestState" => token, "inputResponses" => responses}
+  end
 
   defp post(config, id, args, input \\ %{}, actor \\ "Alice", caps \\ %{"form" => %{}}) do
     params = Map.merge(%{"name" => "review", "arguments" => args}, input)

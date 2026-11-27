@@ -49,6 +49,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   erasure need the updated candidate callback.
   [Migration](guides/migration.md#erase-a-conversation-by-subject)
 
+- QA-w29a scopes live MRTR approval receipts by principal with an endpoint
+  ceiling and a retryable `-32040` capacity rejection. OAuth metadata must
+  advertise PKCE S256. C7 MCP input rounds accept form responses or can
+  settle locally as denied or not executed. Agent fingerprints include
+  root settings and the deployment lock reads prior fingerprints. Each
+  AG-UI encoder defaults to a fresh wire run ID.
+  [Migration](guides/migration.md#apply-the-wave-29-qa-fixes)
+
 - QA-w28c keeps externally deferred C7 effects and associated data under the
   erasure fence. Settled fatal tool returns can close the root claim immediately.
   A warm scoped PostgreSQL agent renewal uses five SQL statements, including
