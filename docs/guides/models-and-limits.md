@@ -76,10 +76,34 @@ and selects the profile. Without explicit credentials it reads the provider's
 key on each request through `ReqLLM.Keys`: the `config :req_llm` key, then the
 provider's environment variable, such as `ANTHROPIC_API_KEY` or
 `OPENAI_API_KEY`. The key is never stored in the agent, the model, a
-continuation binding or a snapshot. A missing key fails the run with
+continuation binding or a snapshot. A missing required key fails the run with
 `{:model_request_failed, %RequestError{reason: :missing_credentials}}` before
 IO, naming the variable in `body`. ReqLLM's startup environment loading is
 described in [Getting started](getting-started.md).
+
+### Local models
+
+Use an installed model ID with Ollama's OpenAI-compatible endpoint at
+`http://localhost:11434/v1`. Stock Ollama uses no API key.
+
+```elixir
+agent = ExAgent.new(model: "ollama:llama3.3", tools: tools)
+```
+
+Run `mix exagent.doctor --model ollama:llama3.3` to check profile and tool
+admission for the ID. Ollama, LM Studio and vLLM use `:chat_tools_v1` and
+admit tool requests for local IDs without catalogue capabilities. Catalogue
+entries can opt out of tools. Use `base_url:` on `Models.ReqLLM.new/1` for a
+custom endpoint. LM Studio uses `LMSTUDIO_API_KEY` and vLLM uses
+`OPENAI_API_KEY` through stock ReqLLM. Pass `api_key:` to bind the key for
+your own server explicitly.
+
+The three routes have HTTP and SSE loopback evidence, including a persisted
+Ollama approval. Qualify the deployed model and its server's tool parser
+with a single tool call, two parallel calls and a streamed reply. The
+adapter requires the outer `{"arguments": {...}}` object before running
+any tool. For structured output use `:tool` or `:prompted`.
+[Qualification status](support.md)
 
 ## Resolve a model with instance credentials
 
@@ -120,13 +144,14 @@ Pass supported options explicitly as `ExAgent.Models.ReqLLM.new(provider_options
 ## Profiles
 
 `profile: :auto`, the default, picks the profile from the provider and the
-wire surface the catalogue declares, never from the model name, and the
+wire surface the catalogue declares or the stock module defaults to. The
 instance stores the result. An explicit `profile:` must equal that result or be
 `:text_v1`; anything else raises `ArgumentError` with the profile to use.
 
 | Profile | Selected for | Tools and streaming | `output_mode: :native` | Reasoning modes |
 |---|---|---|---|---|
 | `:chat_tools_v1` | `:openai` with wire `openai_chat` | yes | yes | `:disabled` |
+| `:chat_tools_v1` | Ollama, LM Studio, vLLM, Groq, DeepSeek, Mistral and xAI with Chat Completions | loopback qualified | no | `:disabled` |
 | `:openrouter_chat_tools_v1` | `:openrouter` | yes | no | both |
 | `:openai_responses_v1` | `:openai` with wire `openai_responses` | yes | yes | both |
 | `:anthropic_messages_v1` | `:anthropic` | yes | with catalogue `json.schema` | both |
@@ -138,8 +163,18 @@ ReqLLM itself declares the Responses wire for the OpenAI IDs it routes there
 endpoint stock will call. Google models resolve to `:gemini_v1`;
 `profile: :text_v1` keeps the 2.x buffered text path. `output_mode: :prompted`
 needs no column: every profile, `:text_v1` included, receives it as a text
-request whose instructions carry the schema. Tools also need `tools.enabled` in the
-catalogue. Tools are sent with `strict: false`, except on
+request whose instructions carry the schema. Tools require `tools.enabled`
+in the catalogue or a [local deployment ID](#local-models) without catalogue
+capabilities. DeepSeek Chat uses stock `thinking.type: disabled` for models
+that declare reasoning. Use `profile: :text_v1` for text on Chat Completions
+models whose required reasoning the profile cannot turn off.
+[DeepSeek Chat tool calls](https://api-docs.deepseek.com/guides/tool_calls/)
+
+Cerebras stays on `:text_v1`. Stock ReqLLM 1.31.0 can change `strict` or remove
+constraints inside the wrapped argument schema. The loopback captures show
+the removal of `minimum` in both HTTP and streaming requests.
+
+Tools are sent with `strict: false`, except on
 `:openai_responses_v1` when OpenAI strict mode would not change the schema:
 every property of every object is required and no other keys are allowed. Under
 strict mode OpenAI guarantees the mandatory `{"arguments": ...}` envelope, which

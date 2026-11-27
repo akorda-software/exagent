@@ -23,26 +23,31 @@ defmodule ExAgent.Models.ReqLLM do
   stored in the struct, the continuation binding or a snapshot. An instance built
   with `new/1` never reads the environment: pass `:api_key`, or Anthropic's
   `:auth_token` (an OAuth bearer that takes precedence over `:api_key`). A
-  missing key fails with `:missing_credentials` before IO.
+  missing required key fails with `:missing_credentials` before IO. Stock
+  Ollama Chat Completions is credential-free.
 
   ## Profiles
 
   `profile: :auto` (the default) picks the profile from the provider and the
-  wire surface the catalogue declares, never from the model name. An explicit
-  profile must equal it, or be `:text_v1`.
+  wire surface declared by the catalogue or fixed by the stock provider.
+  An explicit profile must equal it, or be `:text_v1`.
 
   | Profile | `:auto` when | Tools and stream | `output_mode: :native` | Reasoning |
   |---|---|---|---|---|
-  | `:chat_tools_v1` | `:openai`, wire `openai_chat` | yes | yes | `:disabled` |
+  | `:chat_tools_v1` | `:openai` with `openai_chat` | yes | yes | `:disabled` |
+  | `:chat_tools_v1` | Ollama, LM Studio, vLLM, Groq, DeepSeek, Mistral and xAI Chat Completions | yes | no | `:disabled` |
   | `:openrouter_chat_tools_v1` | `:openrouter` | yes | no | both |
   | `:openai_responses_v1` | `:openai`, wire `openai_responses` | yes | yes | both |
   | `:anthropic_messages_v1` | `:anthropic` | yes | with catalogue `json.schema` | both |
   | `:gemini_v1` | `:google` (Gemini API) | yes | no | both |
-  | `:text_v1` | any other provider, or `:openai` without wire | buffered text only | no | `:disabled` |
+  | `:text_v1` | any other provider, or `:openai` without wire | buffered text only | no | catalogue default |
 
   Amazon Bedrock resolves to `:text_v1`. On the Converse route, stock ReqLLM
   1.31.0 can merge distinct tool calls and discard their execution ownership.
   ExAgent rejects Bedrock tools at definition time.
+
+  Cerebras resolves to `:text_v1` because stock rewrites constraints
+  inside the wrapped argument schema.
 
   The wire is the one `ReqLLM.model/1` declares: stock itself declares
   `openai_responses` for the OpenAI ids it routes to Responses (o-series,
@@ -50,9 +55,11 @@ defmodule ExAgent.Models.ReqLLM do
   call. Google models resolve to `:gemini_v1`; `profile: :text_v1` keeps the 2.x
   buffered text path. An agent's `output_mode: :prompted` reaches every profile,
   `:text_v1` included, as a text request whose instructions carry the schema.
-  Tools also need `tools.enabled` in the catalogue; OpenAI Chat additionally
-  rejects a catalogue `tools.strict`. Tools are sent with `strict: false`, except
-  on `:openai_responses_v1` when the envelope schema stays the same under
+  Tools need `tools.enabled` in the catalogue. Stock Ollama, LM Studio and
+  vLLM also admit tool requests for local model IDs without catalogue
+  capabilities. The host qualifies the deployed model's behavior. Chat
+  Completions rejects a catalogue `tools.strict`. Tools are sent with
+  `strict: false`, except on `:openai_responses_v1` when the envelope schema stays the same under
   OpenAI strict mode: every object property required, no other properties, and
   only `type`, `properties`, `required`, `additionalProperties`, `items`,
   `anyOf`, `enum`, `minItems`/`maxItems`, numeric bounds, `pattern`,
@@ -251,6 +258,23 @@ defmodule ExAgent.Models.ReqLLM do
     :gemini_v1
   ]
   @chat_profiles [:chat_tools_v1, :openrouter_chat_tools_v1]
+  @local_chat_providers [:ollama, :lmstudio, :vllm]
+  @openai_chat_wires %{nil => :chat_tools_v1, "openai_chat" => :chat_tools_v1}
+  @catalogue_profiles %{
+    openai: %{"openai_chat" => :chat_tools_v1, "openai_responses" => :openai_responses_v1},
+    openrouter: %{nil => :openrouter_chat_tools_v1, "openai_chat" => :openrouter_chat_tools_v1},
+    anthropic: %{nil => :anthropic_messages_v1, "anthropic_messages" => :anthropic_messages_v1},
+    google: %{nil => :gemini_v1},
+    ollama: @openai_chat_wires,
+    lmstudio: @openai_chat_wires,
+    vllm: @openai_chat_wires,
+    groq: @openai_chat_wires,
+    deepseek: @openai_chat_wires,
+    mistral: @openai_chat_wires,
+    xai: @openai_chat_wires,
+    # Stock Cerebras strips constraints in the wrapped argument schema.
+    cerebras: %{nil => :text_v1, "openai_chat" => :text_v1}
+  }
   @gemini_levels ["minimal", "low", "medium", "high"]
   @gemini_efforts ["low", "medium", "high"]
   @openai_nondefault_tiers ~w(flex priority fast ultrafast scale)
@@ -513,16 +537,28 @@ defmodule ExAgent.Models.ReqLLM do
     end
   end
 
+  @doc false
+  def local_model_spec(spec) when is_binary(spec) do
+    case String.split(spec, ":", parts: 2) do
+      [prefix, id] ->
+        provider = Enum.find(@local_chat_providers, &(Atom.to_string(&1) == prefix))
+        local_model_spec({provider, String.trim(id)})
+
+      _ ->
+        :error
+    end
+  end
+
+  def local_model_spec({provider, id})
+      when provider in @local_chat_providers and is_binary(id) and id != "",
+      do: {:ok, %{provider: provider, id: id}}
+
+  def local_model_spec(_), do: :error
+
   # Provider and declared wire surface only: model names never select a profile.
   defp catalogue_profile(resolved) do
-    case {resolved.provider, wire(resolved)} do
-      {:openai, "openai_chat"} -> :chat_tools_v1
-      {:openai, "openai_responses"} -> :openai_responses_v1
-      {:openrouter, wire} when wire in [nil, "openai_chat"] -> :openrouter_chat_tools_v1
-      {:anthropic, wire} when wire in [nil, "anthropic_messages"] -> :anthropic_messages_v1
-      {:google, nil} -> :gemini_v1
-      _ -> :text_v1
-    end
+    wires = Map.get(@catalogue_profiles, resolved.provider, %{})
+    Map.get(wires, wire(resolved), :text_v1)
   end
 
   defp wire(resolved) do
@@ -586,10 +622,11 @@ defmodule ExAgent.Models.ReqLLM do
       profile == :text_v1 ->
         false
 
-      profile in @chat_profiles ->
-        none_capable?(resolved)
+      profile == :chat_tools_v1 ->
+        resolved.provider == :deepseek or
+          (resolved.provider == :openai and none_capable?(resolved))
 
-      profile == :openai_responses_v1 ->
+      profile in [:openrouter_chat_tools_v1, :openai_responses_v1] ->
         none_capable?(resolved)
 
       profile in [:anthropic_messages_v1, :gemini_v1] ->
@@ -828,6 +865,10 @@ defmodule ExAgent.Models.ReqLLM do
   end
 
   # Catalogue facts the Chat profiles' wire behavior depends on, as 2.x bound them.
+  defp binding_capabilities(%{profile: :chat_tools_v1}, %{provider: :deepseek} = resolved) do
+    if reasoning?(resolved), do: %{"thinking" => "disabled"}
+  end
+
   defp binding_capabilities(%{profile: :chat_tools_v1}, resolved) do
     if reasoning?(resolved), do: chat_capabilities(resolved, none_reasoning(resolved))
   end
@@ -1029,10 +1070,11 @@ defmodule ExAgent.Models.ReqLLM do
   defp reasoning_binding(model, resolved),
     do: ReasoningPrefix.binding(model.profile, resolved.provider_model_id || resolved.id)
 
-  # The Chat and text profiles keep the 2.x history endpoint (`base_url` or the
-  # catalogue's); the 3.0 profiles bind the effective endpoint they call.
-  defp endpoints(%{profile: profile} = model, resolved)
-       when profile in [:openai_responses_v1, :anthropic_messages_v1, :gemini_v1] do
+  # The 2.x OpenAI Chat, OpenRouter and text paths keep their historical
+  # endpoint identity. The new routes bind the effective endpoint they call.
+  defp endpoints(%{profile: profile} = model, %{provider: provider} = resolved)
+       when profile in [:openai_responses_v1, :anthropic_messages_v1, :gemini_v1] or
+              (profile == :chat_tools_v1 and provider != :openai) do
     endpoint = effective_endpoint(model, resolved)
     {endpoint, endpoint}
   end
@@ -1186,7 +1228,11 @@ defmodule ExAgent.Models.ReqLLM do
   # --- capabilities ----------------------------------------------------------
 
   defp tools_supported?(%{profile: profile}, resolved) when profile in @tool_profiles do
-    caps(resolved, [:tools, :enabled]) == true and
+    local? =
+      profile == :chat_tools_v1 and resolved.provider in @local_chat_providers and
+        is_nil(resolved.capabilities)
+
+    (caps(resolved, [:tools, :enabled]) == true or local?) and
       (profile != :chat_tools_v1 or caps(resolved, [:tools, :strict]) != true)
   end
 
@@ -1210,9 +1256,11 @@ defmodule ExAgent.Models.ReqLLM do
       end
   end
 
-  defp native_supported?(%{profile: profile} = model, resolved)
-       when profile in [:chat_tools_v1, :openai_responses_v1],
-       do: tools_supported?(model, resolved)
+  defp native_supported?(%{profile: :chat_tools_v1} = model, %{provider: :openai} = resolved),
+    do: tools_supported?(model, resolved)
+
+  defp native_supported?(%{profile: :openai_responses_v1} = model, resolved),
+    do: tools_supported?(model, resolved)
 
   defp native_supported?(%{profile: :anthropic_messages_v1} = model, resolved),
     do: tools_supported?(model, resolved) and caps(resolved, [:json, :schema]) == true
@@ -1261,7 +1309,7 @@ defmodule ExAgent.Models.ReqLLM do
   # OpenAI Chat and OpenRouter turn reasoning off with `none`, which these
   # endpoints only qualify without temperature and within the stream budget.
   defp reasoning_settings!(%{profile: profile, reasoning_mode: :disabled}, resolved, settings)
-       when profile in @chat_profiles do
+       when profile in @chat_profiles and resolved.provider in [:openai, :openrouter] do
     if reasoning?(resolved) do
       unless is_nil(settings.temperature),
         do: fail!({:invalid_option, :reasoning_none_temperature})
@@ -1372,6 +1420,10 @@ defmodule ExAgent.Models.ReqLLM do
   defp credential!(%{api_key: key}, _resolved) when is_binary(key) do
     if key == "", do: fail!(:missing_credentials), else: {:api_key, key}
   end
+
+  defp credential!(%{api_key: nil, auth_token: nil, credentials: source}, %{provider: :ollama})
+       when source in [:instance, :environment],
+       do: nil
 
   defp credential!(%{credentials: :environment, api_key: nil, auth_token: nil}, resolved) do
     found =
@@ -1577,6 +1629,24 @@ defmodule ExAgent.Models.ReqLLM do
     end
   end
 
+  # xAI stock warns when it translates max_tokens, including a catalogue
+  # default. Supply its Chat option directly so strict option handling stays on.
+  defp output_tokens!(options, %{profile: :chat_tools_v1}, %{provider: :xai} = resolved) do
+    case options
+         |> Backend.Provider.Options.put_model_max_tokens_default(resolved)
+         |> Keyword.pop(:max_tokens) do
+      {nil, options} ->
+        options
+
+      {tokens, options} ->
+        Keyword.update!(
+          options,
+          :provider_options,
+          &Keyword.put(&1, :max_completion_tokens, tokens)
+        )
+    end
+  end
+
   defp output_tokens!(options, _model, _resolved), do: options
 
   defp receive_timeout!(requested, http_options, deadline) do
@@ -1632,6 +1702,24 @@ defmodule ExAgent.Models.ReqLLM do
   defp tool_choice(_), do: :required
 
   defp reasoning_options!(options, %{profile: :text_v1}, _resolved, _settings), do: options
+
+  # DeepSeek Chat disables its default thinking with its own stock option.
+  defp reasoning_options!(
+         options,
+         %{profile: :chat_tools_v1},
+         %{provider: :deepseek} = resolved,
+         _
+       ) do
+    if reasoning?(resolved) do
+      Keyword.update!(
+        options,
+        :provider_options,
+        &Keyword.put(&1, :thinking, %{type: "disabled"})
+      )
+    else
+      options
+    end
+  end
 
   defp reasoning_options!(options, %{reasoning_mode: :disabled} = model, resolved, settings) do
     cond do
@@ -1833,6 +1921,7 @@ defmodule ExAgent.Models.ReqLLM do
 
   defp auth_options({:api_key, key}), do: [api_key: key]
   defp auth_options({:auth_token, token}), do: [auth_mode: :oauth, access_token: token]
+  defp auth_options(nil), do: []
 
   # --- response projection ---------------------------------------------------
 
@@ -1860,7 +1949,7 @@ defmodule ExAgent.Models.ReqLLM do
     {parts, items} =
       if model.profile == :gemini_v1,
         do: gemini_content!(message, streamed?),
-        else: content!(model, message, output_mode, responses?)
+        else: content!(model, message, output_mode, responses?, resolved.provider)
 
     parts =
       if responses? and streamed?,
@@ -2172,7 +2261,7 @@ defmodule ExAgent.Models.ReqLLM do
 
   defp reasoning_details!(_model, _message), do: []
 
-  defp content!(%{profile: :anthropic_messages_v1}, message, _output_mode, _) do
+  defp content!(%{profile: :anthropic_messages_v1}, message, _output_mode, _, _) do
     {parts, blocks} =
       Enum.reduce(message.content, {[], []}, fn part, {parts, blocks} ->
         case part do
@@ -2229,7 +2318,7 @@ defmodule ExAgent.Models.ReqLLM do
     {Enum.reverse(parts), thinking ++ Enum.reverse(blocks)}
   end
 
-  defp content!(%{profile: :openai_responses_v1}, message, output_mode, true) do
+  defp content!(%{profile: :openai_responses_v1}, message, output_mode, true, _) do
     parts =
       Enum.map(message.content, fn
         %{type: :object, object: object} when output_mode == :native and is_map(object) ->
@@ -2281,9 +2370,10 @@ defmodule ExAgent.Models.ReqLLM do
     {parts, items}
   end
 
-  defp content!(model, message, output_mode, responses?) do
+  defp content!(model, message, output_mode, responses?, provider) do
     chat? = model.profile in @chat_profiles
     reasoning? = model.reasoning_mode == :enabled
+    groq_chat? = chat? and provider == :groq
 
     parts =
       Enum.map(message.content, fn
@@ -2293,6 +2383,11 @@ defmodule ExAgent.Models.ReqLLM do
 
         %Content{type: :text, text: text} = part when is_binary(text) ->
           text_part(part, responses?, responses?)
+
+        # Groq stock normalizes decoded buffered text into a plain map.
+        %{type: :text, text: text} = part
+        when groq_chat? and map_size(part) == 2 and is_binary(text) ->
+          %Part.Text{content: text}
 
         %Content{type: :thinking} = part when not chat? or reasoning? ->
           thinking_part(part)

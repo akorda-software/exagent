@@ -9,6 +9,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- `profile: :auto` selects `:chat_tools_v1` for Ollama, LM Studio, vLLM,
+  Groq, DeepSeek, Mistral and xAI Chat Completions. Stock ReqLLM 1.31.0
+  loopback fixtures verify the mandatory tool argument envelope, parallel
+  call identity and SSE terminal. Ollama runs key-free and can resume
+  persisted approvals. Cerebras stays on `:text_v1` because stock rewrites
+  the wrapped schema.
+  [Migration](guides/migration.md#use-tools-on-more-chat-completions-providers)
+
 - Candidate `mix exagent.gen.approvals` generates an authenticated Phoenix
   inbox for pending approvals, deferred results and MCP inputs. A separate
   reviewer decides at an exact revision and the existing Oban worker

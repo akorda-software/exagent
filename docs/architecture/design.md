@@ -1157,14 +1157,15 @@ umbral antes de emitir la alerta. La entrega puede perderse tras un corte.
   - `"test"` y `"test:label"` dan un modelo Test.
   - Un string, un mapa, una tupla o un `%LLMDB.Model{}` pasan por `ReqLLM.model/1` y `Models.ReqLLM.new/1`. Rechaza opciones duplicadas y nunca lee credenciales del entorno.
   - Un spec que no resuelve en `ExAgent.new/1` → `ArgumentError` sobre `:model`.
-  - `ExAgent.new(model: "proveedor:id")` sin credenciales marca la instancia `credentials: :environment`: la clave se lee en cada petición con `ReqLLM.Keys` (config `:req_llm`, después la variable del proveedor) y nunca se guarda en el struct, el binding ni un snapshot. Si falta, `:missing_credentials` antes del IO con la variable en `body`.
+  - `ExAgent.new(model: "proveedor:id")` sin credenciales marca la instancia `credentials: :environment`. Los proveedores que requieren clave la leen en cada petición con `ReqLLM.Keys` (config `:req_llm`, después la variable del proveedor) y nunca la guardan en el struct, el binding ni un snapshot. Si falta, `:missing_credentials` antes del IO con la variable en `body`. Ollama stock funciona sin clave.
   - `ExAgent.new/1` llama a `Models.ReqLLM.check_definition!/3`: tools en un perfil sin tools u `output_mode: :native` en un perfil sin native → `ArgumentError` con modelo, perfil y alternativa.
 
 *Models.ReqLLM.*
 - `new/1` (`:model` obligatoria) valida sin IO claves, tipos y enumeraciones (`api_key`/`auth_token` binarios, `base_url`, `total_timeout` en 1..300 000, `profile`, `reasoning_*`, `prompt_cache`, `foreign_history`, `provider_options` y `http_options` keyword) con `ArgumentError`, resuelve el catálogo en local y guarda `profile` y `reasoning_mode` concretos. Los guards previos al IO siguen activos para structs actualizados y para lo que depende del modelo resuelto o de la petición.
 - Campos: `model`, `api_key` o `auth_token` (solo Anthropic, como OAuth bearer), `base_url`, `profile` (`:auto` por defecto), `reasoning_mode`, `reasoning_effort`, `total_timeout` (120 000), `prompt_cache`, `foreign_history` (`:reject` por defecto o `:portable`), `provider_options`, `http_options` (`:adapter`, `:receive_timeout`) y `credentials` (`:instance` | `:environment`, interno).
-- Perfiles. `:auto` usa el proveedor y el wire que declara el catálogo (el que ReqLLM normaliza: stock declara `openai_responses` para los ids OpenAI que enruta a Responses), nunca el nombre. Un perfil explícito debe coincidir o ser `:text_v1`.
-  - `:chat_tools_v1`: `:openai` con wire `openai_chat`, `tools.enabled` sin strict y `provider_options: []`. Native con `response_format` json_schema `strict: false`. Solo `:disabled`.
+- Perfiles. `:auto` consulta la tabla de proveedor y wire normalizado por ReqLLM. Una entrada con wire ausente aplica cuando el módulo stock tiene una ruta determinada. La selección no depende del nombre del modelo. Un perfil explícito debe coincidir o ser `:text_v1`.
+  - `:chat_tools_v1` admite `:openai` con wire `openai_chat` y `:ollama`, `:lmstudio`, `:vllm`, `:groq`, `:deepseek`, `:mistral` y `:xai` con wire `openai_chat` o ausente. Requiere `tools.enabled` sin strict. Ollama, LM Studio y vLLM también admiten peticiones con tools para IDs locales sin capacidades en el catálogo. Doctor muestra esa admisión y deja el comportamiento del modelo por cualificar. Las instancias usan `provider_options: []`. El perfil admite `reasoning_mode: :disabled`. OpenAI conserva su control `reasoning_effort: none`. DeepSeek usa el control stock `thinking.type: disabled` si el catálogo declara reasoning. Native con `response_format` json_schema `strict: false` se reserva al perfil de Chat del proveedor `:openai`.
+  - Las rutas nuevas de Chat vinculan el endpoint efectivo al historial y la continuación. El expediente offline incluye el sobre R1.2, dos IDs para argumentos idénticos, el terminal SSE y el rechazo del sobre truncado antes de efectos. Cerebras queda en `:text_v1` porque stock modifica el esquema dentro del sobre. La cualificación por modelo y endpoint real queda pendiente.
   - `:openrouter_chat_tools_v1`: `:openrouter` (wire nil u `openai_chat`), más `openrouter_provider` acotado (order/only/ignore con 1..32 ids, allow_fallbacks, require_parameters) y `app_title`/`app_referer`. Sin native. Ambos modos.
   - `:openai_responses_v1`: `:openai` con wire `openai_responses`. Siempre `store: false`, `include: ["reasoning.encrypted_content"]` con reasoning y nunca `previous_response_id`. `max_tokens` viaja como `max_completion_tokens` (≥ 16). Solo `completed` autoriza éxito. Los estados `failed` y `cancelled` se traducen a `:error` y `:cancelled`. Native con `text.format` `strict: false`. Sin sampling (temperature, top_p y penalties rechazan). Ambos modos.
   - `:anthropic_messages_v1`: `:anthropic`. Native si el catálogo declara `json.schema`, con `output_config.format` (`type: "json_schema"`) por la opción stock `output_config`, donde stock suma el `effort`. El schema del cable cierra cada objeto con propiedades (`additionalProperties: false`), pasa `oneOf` a `anyOf` y quita lo que la decodificación restringida no expresa (cotas numéricas y de longitud, `pattern`, `maxItems`, `minItems` > 1, `not`, formatos fuera de su lista); JSV y el changeset siguen comprobando el schema completo. Claves dinámicas u objetos libres, `prefixItems`, `anyOf` junto a `type` y valores sin tipo → `ArgumentError` en `new/1` (o `{:unsupported, {:native_schema, palabra}}` antes del IO). Ambos modos; con thinking, todo tool_choice forzado pasa a `auto` (stock desactivaría el thinking) y un presupuesto fijo que no cabe en `max_tokens` → `{:unsupported, :thinking_budget}`.
@@ -4202,6 +4203,33 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-27 — Tools en más proveedores Chat Completions (Q1, corte A)
+
+- **Problema y valor.** `ExAgent.new(model: "ollama:llama3.3", tools: tools)`
+  fallaba en la admisión. Los módulos Chat Completions de ReqLLM stock
+  permiten usar el mismo loop de tools, streaming y aprobación en servidores
+  locales y proveedores alojados.
+- **Decisión.** Resolver `:auto` por una tabla de proveedor y wire. Admitir
+  Ollama, LM Studio, vLLM, Groq, DeepSeek, Mistral y xAI en `:chat_tools_v1`.
+  El perfil solo admite reasoning desactivado y el modo de salida con tool
+  comparte el sobre R1.2. En DeepSeek se usa el control stock de thinking,
+  xAI recibe `max_completion_tokens` y Groq proyecta a texto el mapa que
+  devuelve su decoder buffered. Cerebras queda en `:text_v1` porque stock
+  elimina cotas del esquema envuelto.
+- **Alternativas e impacto.** Una entrada `:openai` con URL del gateway
+  perdía la configuración del módulo de cada proveedor. Retener el default
+  anterior obligaba a configurar cada alta. El cambio de `:auto` afecta
+  la identidad del historial y la continuación. Para seguir la definición
+  anterior, fijar `profile: :text_v1`. Las conversaciones nuevas pueden
+  importar texto con `foreign_history: :portable`. La selección y la
+  migración forman una sola unidad antes de 3.0.
+- **Evidencia.** `req_llm_chat_providers_test.exs` compara los cuerpos de
+  stock grabados en HTTP y SSE, prueba dos llamadas con argumentos iguales
+  y rechazo sin efecto con sobre truncado o sin terminal. Ollama reanuda
+  una aprobación en ETS y PostgreSQL privado y Doctor distingue el perfil
+  de la cualificación del modelo. Queda pendiente la prueba con servicios
+  de inferencia reales. [Migración](../guides/migration.md#use-tools-on-more-chat-completions-providers)
 
 ### 2026-11-27 — Pausas de hijos en el inspector (ola 40, P3)
 

@@ -3243,7 +3243,7 @@ selected from the catalogue instead of requested:
 | 2.x | 3.0 |
 |---|---|
 | `tool_profile: :chat_tools_v1` or `:openrouter_chat_tools_v1` | Remove it (`profile: :auto` selects it from the provider and the declared wire) or pass `profile:`. A profile that contradicts the catalogue raises. |
-| `output_profile: :chat_json_schema_v1` | Remove it: `output_mode: :native` works on `:chat_tools_v1`, `:openai_responses_v1` and `:anthropic_messages_v1` (with catalogue `json.schema`), and raises in `ExAgent.new/1` on other profiles. |
+| `output_profile: :chat_json_schema_v1` | Remove it. `output_mode: :native` works on the OpenAI provider's Chat and Responses profiles and on `:anthropic_messages_v1` with catalogue `json.schema`. Unsupported models raise in `ExAgent.new/1`. |
 | `reasoning_mode: :none`, or nil | `:disabled`. When omitted, the mode is resolved from the catalogue (`:enabled` for a model that cannot turn reasoning off) and stored. |
 | `reasoning_effort: :medium` | `reasoning_effort: "medium"`, a string from the catalogue's `effort.values`. |
 | Buffered `total_timeout` nil inherited `config :req_llm` (unbounded by default); stream nil was 60 s | 120,000 ms for both; raise it up to 300,000 or stream. |
@@ -3321,6 +3321,21 @@ request went.
 
 ExAgent 3.0 uses ReqLLM 1.31. Check estimated budgets against provider charges:
 a reported USD charge, including zero, takes precedence over the catalogue estimate.
+
+### Use tools on more Chat Completions providers
+
+Ollama, LM Studio, vLLM, Groq, DeepSeek, Mistral and xAI Chat Completions
+select `:chat_tools_v1` under `profile: :auto` in 3.0. Use `output_mode: :tool`
+or `:prompted` for structured output. DeepSeek Chat disables thinking for
+catalogue reasoning models. A Chat Completions model that requires reasoning
+without a qualified off control can continue in text with `profile: :text_v1`.
+
+Text history saved with the old profile can report
+`{:continuation_mismatch, :target}`. For existing histories and in-flight
+continuations, keep `profile: :text_v1` on the original model definition.
+To start a new run under the new profile with old text history, use
+`foreign_history: :portable`. New tool approvals bind the provider, model,
+profile and effective endpoint. [Local models and qualification](models-and-limits.md#local-models)
 
 ### Recover a queued cancellation by its admission key
 

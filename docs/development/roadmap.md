@@ -1057,7 +1057,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K5 Event v2, stream tipado y telemetría | hecho, cortes 5–11 y métricas, observador terminal, previews estructuradas e identidad de tools proyectada en origen (ola 11). Progreso incremental de stream y asignaciones de intentos (ola 25). |
 | K6 Aprobación e interrupciones v2 | hecho, cortes C1–C6. Claim y renovación C7 con el reloj del Store (ola 24). |
 | Reserva previa al efecto C7 (ola 4) | Hecho. `continuation_outcome_reservation_test.exs` comprueba el límite de bytes, efectos simultáneos, incertidumbre y el token v1. |
-| K7 Modelos multiproveedor | hecho, K7.1–K7.6, K7.6b funciones de salida, native en Anthropic y salida `:prompted` (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; `:gemini_v1` cualificado contra la Gemini API (G3 12/12, reenvío de firmas 4/4) |
+| K7 Modelos multiproveedor | hecho, K7.1–K7.6, K7.6b funciones de salida, native en Anthropic y salida `:prompted` (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; `:gemini_v1` cualificado contra la Gemini API (G3 12/12, reenvío de firmas 4/4). Q1 corte A implementado y cualificado en loopback para siete rutas Chat Completions. |
 | Audio por turnos (ola 16, punto 8) | `:gemini_v1` con `:audio` de entrada. `req_llm_gemini_test.exs` comprueba MIME y bytes en buffered y SSE, historial JSON, límites, R1.2 y C7 con aprobación y reconciliación. `real_providers_test.exs` deja el caso `:gemini_audio` opt-in; cualificado contra la Gemini API el 2026-11-26 (1/1). |
 | Multimedia y uso (olas 25 y 36) | `Media`, unidades en `Usage` y artefactos por referencia. La ola 36 comprueba aborto sin worker huérfano, cuota heredada, 429 con cooldown también en embeddings y rerank, C7 incierto en 5xx y transporte, y trazas con uso cualificado. Ejemplo offline con `Models.Test`. G3 cualificó Whisper, TTS-1, GPT-Image-2 y Files API con C7 en Messages el 2026-11-26. La ola 36 obtuvo un PNG 1024 × 1024 y una transcripción de 1,57 s con G3 parcial por el cotejo de frase y el coste de imagen desconocido. Vertex Mistral OCR queda en loopback. [Guía y casos](../guides/models-and-limits.md#run-bounded-media-operations) |
 | Terminales de modelo (ola 12, punto 1) | Implementada la admisión común. Evidencia offline de run, stream, Server, Session, delegación, C7, cassettes y ReqLLM en `model_terminal_contract_test.exs`, `continuation_model_recovery_test.exs`, `req_llm_none_test.exs` y `req_llm_profiles_test.exs`. Restauración 2.3 cubierta. |
@@ -1720,6 +1720,15 @@ cambios).
   Anthropic y Gemini y un resume C7 por el preflight del adapter (7 sondas;
   `bin/check` 2550/73; design
   §12, «Salida prompted (K7)»).
+
+- **Q1 corte A (2026-11-27).** Ollama, LM Studio, vLLM, Groq, DeepSeek,
+  Mistral y xAI seleccionan `:chat_tools_v1` en Chat Completions. En
+  `req_llm_chat_providers_test.exs` las capturas de ReqLLM 1.31.0 acreditan
+  R1.2, identidad de llamadas paralelas y cierre HTTP y SSE. Ollama
+  reanuda una aprobación en ETS y PostgreSQL privado. Cerebras conserva
+  `:text_v1` por la reescritura de stock. Quedan pendientes el corte B
+  y la aceptación de los nuevos endpoints de inferencia reales.
+  [Perfiles](../guides/models-and-limits.md#profiles)
 
 **Pendiente:**
 - K7.5 Gemini: hecho offline (design §12, «Perfil `:gemini_v1` en 3.0») y

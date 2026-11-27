@@ -98,6 +98,31 @@ defmodule ExAgent.DoctorTest do
     refute Jason.encode!(report) =~ private
   end
 
+  test "an Ollama deployment ID shows Chat tool admission and unverified model behavior" do
+    private = "private-local-model:8b"
+    spec = "ollama:" <> private
+
+    stderr =
+      ExUnit.CaptureIO.capture_io(:stderr, fn ->
+        send(self(), {:ollama, Doctor.report(:exagent, model: spec)})
+      end)
+
+    assert_received {:ollama, report}
+    refute stderr =~ private
+    refute Jason.encode!(report) =~ private
+
+    assert %{status: :ok, details: details} = check(report, "model.profile")
+    assert details.provider == :ollama
+    assert details.protocol == :chat_tools_v1
+    assert details.tools
+    assert details.streaming
+    refute details.native_output
+    assert is_nil(details.catalogue_tools)
+
+    assert %{status: :unverified} = check(report, "model.r1_2")
+    assert %{status: :ok} = check(report, "model.credentials")
+  end
+
   test "reports the effective retirement of a model whose catalogue status is deprecated" do
     report = Doctor.report(:exagent, model: "openai:babbage-002")
     assert report.status == :ok

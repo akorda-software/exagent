@@ -187,8 +187,6 @@ defmodule ExAgent.Mix.Doctor do
 
       {:ok, %Models.ReqLLM{model: resolved} = model} ->
         capabilities = Model.profile(model)
-        env_key = ReqLLM.Keys.env_var_name(resolved.provider)
-        present = System.get_env(env_key) not in [nil, ""]
 
         [
           row("model.profile", :ok, "Use these declared capabilities for admission.", %{
@@ -207,11 +205,7 @@ defmodule ExAgent.Mix.Doctor do
             "For tools, qualify the mandatory {\"arguments\": object} envelope on the exact endpoint.",
             %{tools: capabilities.supports_tools}
           ),
-          row(
-            "model.credentials",
-            if(present, do: :ok, else: :unverified),
-            "Supply the provider key through the environment or the host adapter; validity requires a separate provider check."
-          )
+          model_credentials(resolved.provider)
         ] ++ model_warnings(resolved, opts)
 
       :unlisted ->
@@ -231,6 +225,19 @@ defmodule ExAgent.Mix.Doctor do
     end
   rescue
     _ -> invalid_profile()
+  end
+
+  defp model_credentials(:ollama),
+    do: row("model.credentials", :ok, "Stock Ollama Chat Completions requires no key.")
+
+  defp model_credentials(provider) do
+    present = System.get_env(ReqLLM.Keys.env_var_name(provider)) not in [nil, ""]
+
+    row(
+      "model.credentials",
+      if(present, do: :ok, else: :unverified),
+      "Supply the provider key through the environment or the host adapter; validity requires a separate provider check."
+    )
   end
 
   defp model_warnings(model, opts),
@@ -386,11 +393,14 @@ defmodule ExAgent.Mix.Doctor do
           {:error, _} -> {:invalid_profile, model}
         end
 
-      {:error, :not_found} ->
-        :unlisted
-
-      _ ->
-        :invalid
+      {:error, reason} ->
+        # Local servers choose their own IDs. An inline spec avoids stock's
+        # unverified-model warning and keeps the ID out of Doctor's output.
+        case Models.ReqLLM.local_model_spec(spec) do
+          {:ok, model} -> Model.resolve(model, opts)
+          :error when reason == :not_found -> :unlisted
+          :error -> :invalid
+        end
     end
   end
 
