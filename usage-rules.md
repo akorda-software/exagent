@@ -66,10 +66,11 @@ that match the installed version.
   pending timer index, Budget attribution and thresholds, and scheduled
   follow-ups.
   [Scheduled follow-ups](docs/guides/migration.md#enable-scheduled-follow-ups)
-  Use `ExAgent.Store.Postgres.rebuild_run_headers/1` if the upgrade reports
-  a missing lease projection. Use a descriptor with `segments: true` to
-  opt in to writing fragmented snapshots. Keep historical adapter helpers
-  callable while replaying older migrations on 3.x.
+  After migration, use `ExAgent.Store.Postgres.rebuild_run_headers/1` and
+  `verify_run_headers/1` on each enrolled table with 2.x C7 journals before
+  starting writers and Recovery. Use a descriptor with `segments: true`
+  to opt in to writing fragmented snapshots. Keep historical adapter
+  helpers callable while replaying older migrations on 3.x.
   [Unified migration and rollout](docs/guides/migration.md#upgrade-postgresql-and-roll-out-a-store-format-level)
 - Read an authorized run with `ExAgent.Continuation.get/2` or
   `ExAgent.Server.continuation/2`. Pass the returned `:continuation` to resume

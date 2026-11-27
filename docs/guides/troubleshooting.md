@@ -71,15 +71,18 @@ locate the journal by namespace and logical ID.
 [Run header migration](migration.md#postgresql-continuation-run-headers)
 
 For the PostgreSQL recovery sweeper, use `"--check-recovery"` to verify
-the index and that claims have lease projections. The `store.recovery`
-row reports migration 6 when the index or those projections are missing.
+the index and that claims with headers have lease projections. The
+`store.recovery` row reports Store SQL 6 when the index or those projections
+are missing. Use `"--check-run-headers"` to detect imported journals without
+headers.
 [Recovery index migration](migration.md#index-postgresql-recovery-candidates)
 
 Use `"--check-catalog"` with a configured `:catalog` and scoped `:store`
 or a list of `:catalog_scopes`. The optional `store.catalog` check reports
 missing or incompatible versions by definition, policy and model, including
-settled unadopted records. Legacy headers can leave the report
-`:unverified` until they are rebuilt.
+settled unadopted records. A missing header leaves the report
+`:unverified` until backfill. With a custom Store, `:unclassified` counts
+summaries without saved version references.
 [Versioned deployments](durability-and-approvals.md#deploy-with-open-continuations)
 
 Use `--check-catalog-lock` to verify `priv/exagent/catalog.lock` with the

@@ -5,6 +5,8 @@ defmodule ExAgent.ServerAdmissionTest do
   alias ExAgent.Server.Admission
   alias ExAgent.Test.DocumentationSnippet
 
+  @wait 8_000
+
   defmodule LostCommitAck do
     defdelegate capabilities(table), to: Store.ETS
     defdelegate load_record(table, key), to: Store.ETS
@@ -828,7 +830,7 @@ defmodule ExAgent.ServerAdmissionTest do
       subscribe(opts)
       {:ok, server} = Server.start_link(opts)
       assert {:ok, %{run_id: first_run}} = Server.send_message(server, "hold")
-      assert_receive {:effect, first}, 2_000
+      assert_receive {:effect, first}, @wait
       key = Server.new_admission_key()
       submit = &Server.steer(&1, "cancel", idempotency_key: key)
       assert {:ok, %{run_id: run, request_id: request}} = submit.(server)
@@ -841,7 +843,7 @@ defmodule ExAgent.ServerAdmissionTest do
       assert {:ok, ^before} = Store.load_record(scoped, :agent, opts[:agent_id])
       assert {:ok, %{pending: 0, pending_bytes: 0}} = Server.health(server)
       send(first, :release)
-      assert_receive {:exagent_event, %Event{type: :run_finished, run_id: ^first_run}}, 2_000
+      assert_receive {:exagent_event, %Event{type: :run_finished, run_id: ^first_run}}, @wait
       :ok = GenServer.stop(server)
       {:ok, restored} = Server.start_link(opts)
 

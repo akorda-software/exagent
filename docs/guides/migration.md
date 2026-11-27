@@ -60,8 +60,13 @@ a reserved table name. If a 2.x host used it for Store or Memory, rename
 the host table and its Memory version sequence, where applicable, in Ecto.
 Use the new table name in the host descriptor and when enrolling. Oban
 and host application tables use their own migrations.
-If SQL 6 reports a missing lease projection, use the
-[header backfill](#postgresql-continuation-run-headers) before retrying.
+
+After `mix ecto.migrate`, run the
+[header backfill](#postgresql-continuation-run-headers) on each enrolled
+Store table with 2.x C7 journals, including the default table if it holds
+durable Jobs journals. Verify the headers before starting writers and Recovery
+or relying on run pages and the catalogue census.
+
 Run Doctor with `--check-store` against the configured Repo. `store.migration`
 reports the applied and pending schema versions, and `store.format` reports the
 current write level and the binary's reader level. The schema version and
@@ -79,7 +84,7 @@ PostgreSQL tables and ETS start at level 1. It includes
 the full 3.0.0 format, including C7 permissions, MCP forms, principal-grouped
 MRTR receipts, generation-bound erasure and service-tier accounting. 3.0
 writes approval v2 and run header v1. Approval readers also accept the
-published v1. Rebuild the derived run headers on imported 2.x journals.
+published v1.
 PostgreSQL writers can opt into fragments with `segments: true`.
 Both descriptors read inline and fragmented rows.
 
@@ -1374,9 +1379,10 @@ to close an interrupted Server turn and reconcile any tool effects.
 
 The unified migration installs the SQL 4 projection used for C7 writes
 and `Continuation.list_runs/2`, including on `exagent_snapshots` for durable
-Jobs. After the DDL commits on an existing table, backfill missing
-projections with the Repo running. Pass the same Repo or `{Repo, options}`
-used in the Store descriptor. Rebuilding writes headers at the active level.
+Jobs. With 2.x journals, the new header column starts at `NULL`. Once the
+DDL commits, run both calls on each enrolled table with those journals.
+Pass the same Repo or `{Repo, options}` used in the Store descriptor.
+Rebuilding writes headers at the active level and seeds missing leases.
 
 ```elixir
 :ok = ExAgent.Store.Postgres.rebuild_run_headers(repo_config)
@@ -1404,7 +1410,8 @@ writers for a complete migration check.
   index before rerunning the check. If Server has a
   pending checkpoint, rebuild existing headers and retry `Server.checkpoint/2`.
 - A journal without its header returns `{:error, :run_header_missing}` from
-  the run page. `ExAgent.Store.Postgres.verify_run_headers/1` returns
+  run pages and `Continuation.census/2`.
+  `ExAgent.Store.Postgres.verify_run_headers/1` returns
   `{:error, {:run_header_missing, %{namespace: namespace, id: id}}}` for
   the first such journal. Doctor reports `details.reason: "run_header_missing"`
   with the same namespace and logical ID. Each ID is bounded by the 512-byte
@@ -1716,11 +1723,15 @@ If you used `zai_anthropic.exs` for historical routing, see the
 
 The unified migration builds the SQL 6 index scanned by
 `Continuation.Recovery`. It verifies lease projection coverage under a
-table write lock. On existing Stores with SQL 4 applied, run
-`Store.Postgres.rebuild_run_headers/1` to seed missing projections for
-inline and segmented claims before applying the unified migration.
-Existing renewed horizons take precedence. Allow time for the lock and
-index build.
+table write lock. Allow time for the lock and index build. If a table
+already has SQL 4 headers and enrollment reports missing lease projections,
+run `Store.Postgres.rebuild_run_headers/1` and retry the migration.
+Existing renewed horizons take precedence.
+
+On an enrolled 2.x Store, backfill before enabling Recovery. The index
+uses derived headers and leases. A sweep can report success while
+omitting imported work with neither projection, even when the schema
+check passes.
 
 Run Doctor with `--check-run-headers --check-recovery` on the running Repo
 before enabling the sweeper. A missing recovery index returns
@@ -1775,11 +1786,9 @@ Omit the top-level `:decide` option. The built-in policy remains
 Existing explicit agent and codec bindings can keep using the same API.
 
 The unified migration adds the Jobs delivery diagnostic column. Keep the
-column during application rollbacks. Use
-`Store.Postgres.rebuild_run_headers/1` on each configured table or
-`Store.ETS.rebuild_run_headers/1` on the owned table to classify legacy
-headers. The projection uses the existing SQL column and scoped index.
-Oban arguments and continuation reference formats remain valid.
+column during application rollbacks. For imported journals, run the
+[header backfill](#postgresql-continuation-run-headers) before taking the
+census. Oban arguments and continuation reference formats remain valid.
 
 1. Expand the catalogue on every relevant replica to include the current
    and next definitions, and preserve their agents, tools, policies and

@@ -819,11 +819,20 @@ defmodule ExAgent.Mix.Doctor do
 
           catalog_result(census, missing)
 
+        {:error, :run_header_missing} ->
+          row(
+            "store.catalog",
+            :unverified,
+            "Rebuild run headers before checking catalogue coverage.",
+            %{},
+            false
+          )
+
         {:error, _} ->
           row(
             "store.catalog",
             :unverified,
-            "Check Store access and rebuild run headers.",
+            "Check Store access and run header support.",
             %{},
             false
           )
@@ -856,7 +865,7 @@ defmodule ExAgent.Mix.Doctor do
     row(
       "store.catalog",
       :unverified,
-      "Rebuild run headers before checking catalogue coverage.",
+      "Include saved version references in the Store's run headers to verify catalogue coverage.",
       %{unclassified: count},
       false
     )

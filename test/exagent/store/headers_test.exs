@@ -319,11 +319,10 @@ defmodule ExAgent.Store.HeadersTest do
   end
 
   @tag :postgres
-  test "migration guide reads SQL headers before and after applying its v2 DDL" do
+  test "the migration guide snapshot query requires the Store SQL 2 projection" do
     guide = "docs/guides/migration.md"
     heading = "### PostgreSQL snapshot headers"
-    ddl = DocumentationSnippet.block(guide, heading)
-    query = DocumentationSnippet.block(guide, heading, 2)
+    query = DocumentationSnippet.block(guide, heading)
     table = "my_snapshots"
     repo_config = {TestRepo, table: table}
     workspace = "order-desk"
@@ -347,21 +346,21 @@ defmodule ExAgent.Store.HeadersTest do
 
     assert message =~ "snapshot_revision"
 
-    prolog = """
-    defmodule #{inspect(__MODULE__.GuideMigration)} do
-      defp execute(sql), do: ExAgent.TestRepo.query!(sql)
-    """
+    step = fn direction ->
+      TestRepo.transaction(fn ->
+        direction
+        |> Store.Postgres.migration_sql(version: 2, table: table)
+        |> Enum.each(&TestRepo.query!/1)
+      end)
+    end
 
-    {{:module, migration, _, _}, _} =
-      DocumentationSnippet.eval(%{ddl | code: ddl.code <> "end\n"}, [], prolog)
-
-    assert {:ok, :ok} = TestRepo.transaction(&migration.up/0)
+    assert {:ok, :ok} = step.(:up)
 
     assert {{:ok,
              %{items: [%{agent_id: "orders", revision: 7, updated_at: %DateTime{}}], cursor: nil}},
             _} = DocumentationSnippet.eval(query, bindings)
 
-    assert {:ok, :ok} = TestRepo.transaction(&migration.down/0)
+    assert {:ok, :ok} = step.(:down)
 
     assert {{:error, %Postgrex.Error{postgres: %{code: :undefined_column}}}, _} =
              DocumentationSnippet.eval(query, bindings)

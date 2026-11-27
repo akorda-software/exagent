@@ -175,9 +175,17 @@ defmodule ExAgent.MigrationTest do
 
     assert :ok = Store.Postgres.Recovery.check_timer_schema(Repo, ~s("Messages"))
     assert {:ok, 1} = Store.format_level({Store.Postgres, snapshots})
+    assert {:ok, %{status: :pending}} = Continuation.get(store, "agent")
+    assert {:error, :run_header_missing} = Continuation.list_runs(store)
+    assert {:error, :run_header_missing} = Continuation.census(store)
+
+    assert {:error, {:run_header_missing, %{namespace: "published", id: "agent"}}} =
+             Store.Postgres.verify_run_headers(snapshots)
+
     assert :ok = Store.Postgres.rebuild_run_headers(snapshots)
     assert :ok = Store.Postgres.verify_run_headers(snapshots)
     assert {:ok, %{items: [%{id: "agent", status: :pending}]}} = Continuation.list_runs(store)
+    assert {:ok, %{open: 1, unclassified: 0, groups: [%{count: 1}]}} = Continuation.census(store)
     assert :ok == Ecto.Migrator.down(Repo, 1, upgrade, log: false)
     assert Migration.migrated_version(repo: Repo) == 0
 

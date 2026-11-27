@@ -2640,9 +2640,16 @@ en una consulta de catálogo. Con `--check-run-headers` también compara las
 cabeceras y los diarios en una pasada de solo lectura.
 Si un diario carece de cabecera, `verify_run_headers/1` incluye su namespace
 e ID lógico validados en `{:run_header_missing, %{namespace, id}}`.
-La página de runs conserva `:run_header_missing`. El panel y Server indican
-la acción según el diagnóstico. `get`, las decisiones, la poda y la
-restauración leen el diario.
+La página de runs y el censo devuelven `:run_header_missing`. El panel y
+Server indican la acción según el diagnóstico. `get`, las decisiones, la
+poda y la restauración leen el diario. El censo conserva `:unclassified`
+para resúmenes de un Store propio que omite referencias de versión.
+
+Al enrolar un Store PostgreSQL de 2.x con diarios C7, reconstruir y verificar
+cabeceras en cada tabla afectada después de confirmar la migración y antes
+de arrancar escritores y Recovery. La reconstrucción también repone las
+proyecciones de lease que falten. El índice de Recovery puede omitir
+diarios sin ambas proyecciones aunque el diagnóstico de esquema pase.
 
 La transición, la lectura y el escaneo de mapas internos de Store quedan
 fuera de la API en HexDocs. La lectura pública es `Continuation.get/3`.
@@ -4301,6 +4308,26 @@ Reabrir uno exige una entrada en el registro de decisiones.
 | `Continuation.reconcile_tool/4` | `ADOPTION-w26` ensayó la escritura no confirmada en el host de soporte. `REPORT-adoptfix26-w27` corrigió el enlace del reconciliador y la matriz de `REPORT-recovery27-w27` comprobó el resultado conciliado y el wake en PostgreSQL 17.4. |
 | `UsageLimits.Budget`, `Budget.Adapter`, `Budget.ETS` y `Budget.Postgres` | `ADOPTION-w32` y `ADOPTION-w34` usaron el mismo contrato de adaptador y saldo por tenant con PostgreSQL 17.4. `REPORT-budget31-w31` verifica también el propietario ETS y sus recibos. `REPORT-g3w28-w28` cotejó la liquidación del adaptador SQL con el coste informado por OpenRouter. |
 | `Retention.erase/3` e `inventory/2` | `ADOPTION-w32` inventarió y borró una familia en PostgreSQL 17.4. `ADOPTION-w34` comprobó también la baja de seguimientos. `REPORT-erase30-w30` probó la matriz inline y segmentada, el cerco desde otra réplica y el borrado durante una petición real de Haiku con Files API. |
+
+### 2026-11-27 — Backfill de diarios 2.x y censo (ola 38, QA-w36b)
+
+La migración unificada v1 deja las proyecciones de los diarios C7 de 2.x
+pendientes de reconstrucción. `mix exagent.upgrade` recuerda el backfill y
+su verificación por tabla tras el commit de la DDL. El backfill existente
+acota las lecturas y bloquea una raíz por vez fuera de la transacción DDL.
+[Migración](../guides/migration.md#postgresql-continuation-run-headers)
+
+`Continuation.census/2` conserva el campo estable `:unclassified` para
+resúmenes sin referencias de versión aceptados por el contrato de Store.
+Doctor indica que el Store debe incluir esas referencias. Si falta la
+cabecera entera, Doctor pide reconstruirla. Un Store de prueba que
+delegó en ETS y entregó resúmenes ejercitó el censo y Doctor.
+
+En PostgreSQL 17.4, una sonda con tres diarios producidos por el reductor y
+el codec de 2.3.0 pasó el diagnóstico de esquema antes del backfill.
+Recovery visitó cero candidatos antes y tres después. Recuperó un claim
+vencido, dejó una escritura incierta bajo revisión y entregó una revisión
+lista al callback. El backfill conservó bytes y timestamps de las raíces.
 
 ### 2026-11-27 — Formatos iniciales de 3.0 (ola 36, U4)
 

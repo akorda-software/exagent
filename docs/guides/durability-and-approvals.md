@@ -1005,9 +1005,12 @@ workflow and Jobs scopes. Use `Jobs.Durable.store/1` to get each Jobs scope.
 `:groups` counts records by kind, definition, policy and model, with a
 `:statuses` breakdown. A record contributes once to each distinct group.
 The scan reads journal headers and can see writes between pages. Check queued
-Jobs that have yet to create a journal. Rebuild headers if `:unclassified`
-is nonzero. Use Doctor's `--check-catalog` to identify missing bindings.
-[Upgrade the header projection](migration.md#deploy-versioned-definitions-and-recovery-policies)
+Jobs that have yet to create a journal. A nonzero `:unclassified` count
+means a custom Store supplied summaries without saved version references
+and the groups have incomplete coverage. On a bundled Store,
+`:run_header_missing` calls for a backfill. Use Doctor's
+`--check-catalog` to identify missing bindings.
+[Run header migration](migration.md#postgresql-continuation-run-headers)
 
 For settled chat history, stop the old owner and read the current
 `:record_id` and `:revision` from `Continuation.get/2`. Authorize adoption

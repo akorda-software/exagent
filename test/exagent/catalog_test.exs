@@ -6,6 +6,37 @@ defmodule ExAgent.CatalogTest do
   alias ExAgent.Message.Part.ToolCall
   alias ExAgent.Models.Test
 
+  defmodule SummaryStore do
+    @behaviour Store
+
+    @impl true
+    defdelegate save_agent_snapshot(table, snapshot), to: Store.ETS
+    @impl true
+    defdelegate load_agent_snapshot(table, id), to: Store.ETS
+    @impl true
+    defdelegate list_agent_snapshots(table), to: Store.ETS
+    @impl true
+    defdelegate delete_agent_snapshot(table, id), to: Store.ETS
+    @impl true
+    defdelegate capabilities(table), to: Store.ETS
+    @impl true
+    defdelegate load_record(table, key), to: Store.ETS
+    @impl true
+    defdelegate transition(table, key, expected, command), to: Store.ETS
+
+    @impl true
+    def scan_records(table, namespace, %{projection: :headers} = query) do
+      with {:ok, %{headers: headers} = page} <- Store.ETS.scan_records(table, namespace, query) do
+        summaries =
+          Enum.map(headers, &Map.take(&1, [:id, :revision, :updated_at, :status, :pending]))
+
+        {:ok, %{page | headers: summaries}}
+      end
+    end
+
+    def scan_records(table, namespace, query), do: Store.ETS.scan_records(table, namespace, query)
+  end
+
   setup do
     %{namespace: "catalog-#{System.unique_integer([:positive])}"}
   end
@@ -468,8 +499,27 @@ defmodule ExAgent.CatalogTest do
     end
   end
 
+  test "census and Doctor flag a custom Store's summaries without version references",
+       %{namespace: namespace} do
+    start_supervised!({Store.ETS, name: SummaryStore})
+    store = Store.scoped({SummaryStore, SummaryStore}, namespace)
+    version = entry("1")
+    pause(runtime(store, "a", :ephemeral), version)
+
+    assert {:ok, %{items: [%{id: "a", status: :pending}], cursor: nil}} =
+             Continuation.list_runs(store)
+
+    assert {:ok, %{open: 1, closed: 0, unclassified: 1, groups: []}} =
+             Continuation.census(store)
+
+    assert %{status: :unverified, action: action, details: %{unclassified: 1}} =
+             doctor(store, Catalog.new([version]))
+
+    assert action =~ "saved version references"
+  end
+
   @tag :postgres
-  test "legacy open headers remain readable with unknown references until rebuilt",
+  test "an imported 2.x journal needs a header backfill before it can be classified",
        %{namespace: namespace} do
     {{Store.Postgres, config} = adapter, durability} = adapter(:inline)
     {_, opts} = config
@@ -478,21 +528,27 @@ defmodule ExAgent.CatalogTest do
     {ref, _, _} = version = entry("1")
     pause(runtime(store, "a", durability), version)
 
-    %{rows: [[key, bytes]]} =
-      TestRepo.query!(
-        "SELECT key, continuation_header FROM #{table} WHERE continuation_header IS NOT NULL"
-      )
+    # Enrollment adds a NULL projection to journals written by 2.x.
+    assert %{rows: [[key]]} =
+             TestRepo.query!(
+               "UPDATE #{table} SET continuation_header = NULL WHERE continuation_header IS NOT NULL RETURNING key"
+             )
 
-    [2 | fields] = Jason.decode!(bytes)
-    legacy = Jason.encode!([1 | Enum.drop(fields, -1)])
-    TestRepo.query!("UPDATE #{table} SET continuation_header = $1 WHERE key = $2", [legacy, key])
+    assert {:error, :run_header_missing} = Continuation.list_runs(store)
+    assert {:error, :run_header_missing} = Continuation.census(store)
 
-    assert {:ok, %{items: [%{status: :pending}]}} = Continuation.list_runs(store)
-    assert {:ok, %{open: 1, unclassified: 1, groups: []}} = Continuation.census(store)
-    assert %{status: :unverified} = doctor(store, Catalog.new([version]))
+    assert {:error, {:run_header_missing, %{namespace: ^namespace, id: "a"}}} =
+             Store.Postgres.verify_run_headers(config)
+
+    catalog = Catalog.new([version])
+    assert %{status: :unverified, action: action} = doctor(store, catalog)
+    assert action =~ "Rebuild run headers"
     assert :ok = Store.Postgres.rebuild_run_headers(config)
     assert :ok = Store.Postgres.verify_run_headers(config)
+    assert %{status: :ok} = doctor(store, catalog)
+    assert {:ok, %{items: [%{id: "a", status: :pending}]}} = Continuation.list_runs(store)
 
+    # The catalogue census reads the projection without opening the journal.
     TestRepo.query!("UPDATE #{table} SET data = $1 WHERE key = $2", [
       ~s({"record_version":1}),
       key

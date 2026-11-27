@@ -1229,8 +1229,9 @@ defmodule ExAgent.Store.Postgres do
   @doc """
   Verify SQL migration 6 and matching claimed roots and lease projections.
   If a table has open timers, verify its SQL 7 timer index. This read-only
-  check uses run headers and lease keys. It reports the first orphaned or
-  unexpected lease's physical key.
+  check uses existing run headers and lease keys. It reports the first
+  orphaned or unexpected lease's physical key. Use `verify_run_headers/1`
+  to detect imported journals without headers.
   """
   @spec check_recovery_schema(module() | {module(), keyword()}) :: :ok | {:error, term()}
   def check_recovery_schema(config) do

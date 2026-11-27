@@ -26,11 +26,12 @@ defmodule ExAgent.Migration do
   table used by durable Jobs. Use the same options in both directions.
   `exagent_follow_ups` is reserved for scheduled follow-ups.
 
-  Existing ExAgent schemas can be enrolled in place. If SQL 6 reports a
-  missing lease projection, backfill it with
-  `ExAgent.Store.Postgres.rebuild_run_headers/1` using the deployed descriptor
-  and retry. Enrollment starts at write format level 1 for both new and
-  existing tables.
+  Existing 2.x schemas can be enrolled in place. After the migration commits,
+  run `ExAgent.Store.Postgres.rebuild_run_headers/1` and
+  `ExAgent.Store.Postgres.verify_run_headers/1` with the deployed Repo descriptor
+  for each enrolled Store table with 2.x C7 journals. Complete this step before
+  starting writers and Recovery. Enrollment starts at write format level 1
+  for both new and existing tables.
   """
 
   alias ExAgent.Options

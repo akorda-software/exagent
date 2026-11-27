@@ -103,16 +103,18 @@ defmodule ExAgent.Continuation.Recovery do
 
   Optional keys are the local atom `:name`, `:interval_ms` (default 5,000)
   and `:page_size` (1–100, default 50). The first page runs after the interval.
-  Supported Stores are supervised ETS and PostgreSQL with the recovery index
-  included in unified migration 1. PostgreSQL indexes timers after unified
-  migration 3.
+  Supported Stores are supervised ETS and PostgreSQL. Unified migration 1
+  installs the PostgreSQL recovery and timer indexes and the follow-up table.
+  Backfill run headers for imported 2.x C7 journals before starting Recovery.
+  A sweep can succeed while omitting imported runs that lack both projections.
+  See `ExAgent.Store.Postgres.rebuild_run_headers/1`.
 
   Enable candidate `:follow_ups` with `[conversations: MyApp.Conversations]`
-  to scan one page of due follow-ups per sweep. For PostgreSQL, apply unified
-  migration 4. The authorizer receives `:deliver_follow_up` with a target
-  containing `:namespace`, conversation `:id`, `:follow_up_id` and UTC
-  millisecond `:retry_at`. The optional unary `:run_options` receives that
-  target and supplies trusted options for the new turn.
+  to scan one page of due follow-ups per sweep. The authorizer receives
+  `:deliver_follow_up` with a target containing `:namespace`, conversation
+  `:id`, `:follow_up_id` and UTC millisecond `:retry_at`. The optional unary
+  `:run_options` receives that target and supplies trusted options for the new
+  turn.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do

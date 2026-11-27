@@ -151,8 +151,17 @@ if Code.ensure_loaded?(Igniter) do
       opts = options!(i)
 
       with_repo(i, opts, fn
-        i, nil -> Igniter.add_issue(i, "Select a PostgreSQL Repo with --repo")
-        i, repo -> schema_migration(i, repo, opts)
+        i, nil ->
+          Igniter.add_issue(i, "Select a PostgreSQL Repo with --repo")
+
+        i, repo ->
+          i
+          |> schema_migration(repo, opts)
+          |> Igniter.add_notice(
+            "After mix ecto.migrate, run ExAgent.Store.Postgres.rebuild_run_headers/1 " <>
+              "on each enrolled Store table with 2.x C7 journals. Verify with " <>
+              "ExAgent.Store.Postgres.verify_run_headers/1 before starting writers and Recovery."
+          )
       end)
     end
 

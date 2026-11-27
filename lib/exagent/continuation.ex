@@ -280,17 +280,20 @@ defmodule ExAgent.Continuation do
   @doc """
   Count records in a trusted Store scope or list of scopes by saved definition,
   policy, model references and status. The result contains the total
-  `:open` and `:closed` records in the selected census, a count
-  of `:unclassified` legacy headers and a list of `:groups`. Each group
-  counts a record once per distinct reference triple and kind. Workflows
-  include their root and the agent references in saved nodes and step bindings.
-  Workflow roots have a nil model reference.
+  `:open` and `:closed` records in the selected census, the count of
+  `:unclassified` records whose custom Store supplies a summary without
+  version references, and a list of `:groups`. Each group counts a record
+  once per distinct reference triple and kind. Workflows include their root
+  and the agent references in saved nodes and step bindings. Workflow roots
+  have a nil model reference.
 
   Pass `include_closed: true` to count terminal records too. An adopted
   conversation counts under its adopted definition. Pass `Jobs.Durable.store/1`
   as a scope to include its committed C7 records.
   The scan reads journal headers in pages of 1–100 (`:page_size`, default 50).
-  Rebuild run headers before relying on counts with a nonzero `:unclassified` value.
+  The bundled Stores include version references in every run header and
+  return `{:error, :run_header_missing}` for a journal without its header.
+  A nonzero `:unclassified` count means the groups cover only part of the census.
   Writes between pages are visible. Stop admitting work to versions being
   retired and check all relevant scopes.
   """

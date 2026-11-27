@@ -419,7 +419,17 @@ defmodule ExAgent.InstallTest do
     args = ~w(--repo ChatHost.Repo --table messages --memory-table notes)
 
     initial = test_project(app_name: :chat_host, files: files)
-    upgraded = initial |> compose_task("exagent.upgrade", args) |> apply_igniter!()
+
+    upgraded =
+      initial
+      |> compose_task("exagent.upgrade", args)
+      |> assert_has_notice(fn notice ->
+        notice =~ "After mix ecto.migrate" and
+          notice =~ "ExAgent.Store.Postgres.rebuild_run_headers/1" and
+          notice =~ "each enrolled Store table with 2.x C7 journals" and
+          notice =~ "ExAgent.Store.Postgres.verify_run_headers/1"
+      end)
+      |> apply_igniter!()
 
     baseline = initial.assigns.test_files
     assert Map.take(upgraded.assigns.test_files, Map.keys(baseline)) == baseline

@@ -20,6 +20,8 @@ if Code.ensure_loaded?(Igniter) do
     generated pin before applying the migration.
     Repeat the command safely when the migration file is already present.
     Apply the generated file with the host's ordinary Ecto migration command.
+    Backfill and verify run headers on each enrolled Store table with 2.x C7
+    journals before starting writers and Recovery. See `ExAgent.Migration`.
     """
 
     @impl Mix.Task

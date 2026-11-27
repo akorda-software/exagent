@@ -227,7 +227,8 @@ defmodule ExAgent.Store do
   @doc false
   # The query defaults to full records. With projection: :headers it returns
   # the committed summaries under :headers for the same physical page.
-  # Headers can include version references for the deployment census.
+  # The deployment census counts a summary without :references as unclassified.
+  # A journal missing its entire header returns {:error, :run_header_missing}.
   @callback scan_records(term(), String.t(), map()) :: {:ok, map()} | {:error, term()}
 
   @doc false

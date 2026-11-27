@@ -207,7 +207,7 @@ defmodule ExAgent.Tool.FollowUp do
     do: {:tool_error, "Follow-ups require a root turn in the configured durable conversation."}
 
   defp write_error(:follow_up_migration_required),
-    do: {:tool_error, "Follow-ups require ExAgent PostgreSQL migration 4."}
+    do: {:tool_error, "Follow-ups require ExAgent's unified PostgreSQL migration 1."}
 
   defp write_error(reason) when reason in [:follow_up_turn_closed, :subject_erased],
     do: {:tool_error, "This conversation turn has closed."}
