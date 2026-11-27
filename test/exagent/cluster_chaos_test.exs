@@ -4,7 +4,7 @@ defmodule ExAgent.ClusterChaosTest do
   import ExAgent.Test.ClusterChaos, only: [call: 3, call: 4, call: 5, rpc: 3, rpc: 4]
 
   alias ExAgent.{Continuation, Jobs.Durable, Server, Store}
-  alias ExAgent.Continuation.{Lease, Recovery}
+  alias ExAgent.Continuation.{DeferredCall, Lease, Recovery}
   alias ExAgent.Test.ClusterChaos, as: Cluster
   alias ExAgent.Test.ClusterChaos.{History, Workload}
 
@@ -46,6 +46,99 @@ defmodule ExAgent.ClusterChaosTest do
         History.save!(History.events(cursor), case_seed)
       end
     end
+  end
+
+  test "recovers a delegated pause after worker and owner loss without repeating effects",
+       %{socket: socket} do
+    Cluster.reset_clock!()
+    namespace = "chaos-nested"
+    id = "nested"
+    key = {namespace, id}
+    store = Cluster.store(namespace, true)
+    old = peer("nested_owner", socket)
+    replacement = peer("nested_replacement", socket)
+
+    try do
+      assert :ok = call(old, Cluster, :hold_nested_pause, [namespace])
+      assert {:ok, server} = call(old, Cluster, :activate, [key])
+      assert {:ok, %{run_id: root}} = call(old, Server, :send_message, [server, "go"])
+
+      await("the checkpointed child pause before the root pause", fn ->
+        Enum.any?(Cluster.observations(namespace), &match?(["child_pause", _, _], &1))
+      end)
+
+      claimed = record(store, id)
+      assert claimed["execution"]["state"] == "claimed"
+
+      assert [{child, %{"status" => "paused"}}] =
+               Enum.to_list(get_in(claimed, ~w(execution progress runtime children)))
+
+      assert :ok = call(old, Cluster, :kill_nested_worker, [namespace, "child_pause"])
+      assert :ok = Cluster.clock_jump()
+
+      assert {:ok, %{status: :pending, pending: 1}} =
+               Continuation.recover(store, id, nested_admin(claimed, "recover-deferred"))
+
+      assert {:ok,
+              [%DeferredCall{run_id: ^child, delegation_path: [%{parent_run_id: ^root}]} = call]} =
+               Continuation.pending(store, id)
+
+      assert {:ok, %{status: :approved, continuation: ready}} =
+               call(old, Cluster, :supply_nested, [namespace, call])
+
+      monitor = Process.monitor(old.control)
+      assert :ok = :peer.cast(old.control, :erlang, :halt, [137])
+      assert_receive {:DOWN, ^monitor, :process, _, _}, @timeout
+
+      assert {:ok, _} = call(replacement, Cluster, :activate, [key])
+      resuming = Task.async(fn -> call(replacement, Cluster, :resume, [key, ready]) end)
+
+      await("the admitted child publish", fn ->
+        Enum.any?(Cluster.observations(namespace), &match?(["publish", _, _], &1))
+      end)
+
+      assert :ok = call(replacement, Cluster, :kill_nested_worker, [namespace, "publish"])
+      assert {:error, _} = Task.await(resuming, @timeout)
+      interrupted = record(store, id)
+      assert :ok = Cluster.clock_jump()
+
+      assert {:ok, %{status: :uncertain, continuation: nil}} =
+               Continuation.recover(store, id, nested_admin(interrupted, "recover-publish"))
+
+      assert {:ok, %{status: :uncertain, effects: effects, record: uncertain}} =
+               Continuation.get(store, id, diagnostics: true)
+
+      assert [%{effect_id: effect_id, run_id: ^child, tool_name: "publish", state: :uncertain}] =
+               Enum.filter(effects, &(&1.state == :uncertain))
+
+      assert {:ok, %{status: :ready, continuation: reconciled}} =
+               Continuation.reconcile(
+                 store,
+                 id,
+                 effect_id,
+                 %{"status" => "succeeded", "data" => "published"},
+                 nested_admin(uncertain, "reconcile-publish")
+               )
+
+      assert {:ok, %{status: :succeeded, run_id: ^root, output: "root done"}} =
+               call(replacement, Cluster, :resume, [key, reconciled])
+
+      assert Enum.map(Cluster.observations(namespace), &hd/1) ==
+               ["root_write", "child_write", "defer", "child_pause", "publish"]
+
+      assert {:ok, %{status: :completed, pending: 0}} = Continuation.get(store, id)
+    after
+      Enum.each([old, replacement], &stop/1)
+      Cluster.reset_clock!()
+    end
+  end
+
+  defp nested_admin(record, operation) do
+    [
+      record_id: record["record_id"],
+      revision: record["revision"],
+      operation_id: operation
+    ] ++ Cluster.authorization()
   end
 
   defp assert_history_coverage(events, seed) do

@@ -1,7 +1,7 @@
 defmodule ExAgent.Test.ClusterChaos do
   @moduledoc false
 
-  alias ExAgent.{Catalog, Continuation, Conversations, Jobs.Durable, Store, Tool}
+  alias ExAgent.{Catalog, Continuation, Conversations, Coordination, Jobs.Durable, Store, Tool}
   alias ExAgent.Continuation.Recovery
   alias ExAgent.Coordination.Flow
   alias ExAgent.Message.Part.ToolCall
@@ -305,6 +305,7 @@ defmodule ExAgent.Test.ClusterChaos do
       case id do
         "conversation" -> :server
         "timer" -> :timer
+        "nested" -> :nested
         _ -> :review
       end
 
@@ -312,7 +313,7 @@ defmodule ExAgent.Test.ClusterChaos do
       agent: agent(namespace, kind, id),
       namespace: namespace,
       agent_id: id,
-      store: store(namespace, id in ["reviewed", "timer"]),
+      store: store(namespace, id in ["reviewed", "timer", "nested"]),
       continuation: Map.merge(definition_binding(@ref), durability())
     ]
   end
@@ -393,6 +394,43 @@ defmodule ExAgent.Test.ClusterChaos do
     )
   end
 
+  def agent(namespace, :nested, id) do
+    subject = History.subject(namespace, id)
+    root_effect = nested_tool(namespace, subject, "root_write", fn -> "recorded" end)
+    child_effect = nested_tool(namespace, subject, "child_write", fn -> "recorded" end)
+
+    defer =
+      nested_tool(namespace, subject, "defer", fn -> {:defer, %{"job_id" => "external"}} end)
+
+    defer = %{defer | requires_deferral: true}
+
+    publish =
+      Tool.new(
+        name: "publish",
+        call: fn ctx, _ -> hold(namespace, subject, "publish", ctx.idempotency_key) end
+      )
+
+    child =
+      ExAgent.new(
+        name: "nested-child",
+        model: %Test{
+          script: [nested_batch([child_effect, defer]), nested_batch([publish]), "child done"]
+        },
+        tools: [child_effect, defer, publish]
+      )
+
+    delegate =
+      Coordination.delegation_tool(child,
+        name: "delegate",
+        continuation: definition_binding(%{"id" => "nested-child", "version" => "1"})
+      )
+
+    ExAgent.new(
+      model: %Test{script: [nested_batch([root_effect, delegate]), "root done"]},
+      tools: [root_effect, delegate]
+    )
+  end
+
   def agent(namespace, kind, id) do
     call = %ToolCall{tool_name: "write", tool_call_id: "write-once", args: %{}}
 
@@ -426,6 +464,65 @@ defmodule ExAgent.Test.ClusterChaos do
   end
 
   def active_definition, do: @next_ref
+
+  def hold_nested_pause(namespace) do
+    :telemetry.attach(
+      {__MODULE__, namespace, :nested},
+      [:exagent, :run, :stop],
+      &__MODULE__.nested_pause/4,
+      namespace
+    )
+  end
+
+  def nested_pause(_, _, %{agent: "nested-child", status: :paused}, namespace) do
+    hold(namespace, History.subject(namespace, "nested"), "child_pause", nil)
+  end
+
+  def nested_pause(_, _, _, _), do: :ok
+
+  def kill_nested_worker(namespace, stage) do
+    pid = :persistent_term.get({__MODULE__, namespace, stage})
+    monitor = Process.monitor(pid)
+    Process.exit(pid, :kill)
+    receive do: ({:DOWN, ^monitor, :process, ^pid, :killed} -> :ok)
+  end
+
+  def supply_nested(namespace, call) do
+    result = fn -> {:defer, %{"job_id" => "external"}} end
+    tool = nested_tool(namespace, History.subject(namespace, "nested"), "defer", result)
+    tool = %{tool | requires_deferral: true}
+
+    Continuation.supply_result(
+      store(namespace, true),
+      call,
+      {:succeeded, "rendered"},
+      [tool: tool] ++ authorization()
+    )
+  end
+
+  defp nested_tool(namespace, subject, name, result) do
+    Tool.new(
+      name: name,
+      concurrency: :exclusive,
+      call: fn ctx, _ ->
+        observe(namespace, subject, name, ctx.idempotency_key)
+        result.()
+      end
+    )
+  end
+
+  defp nested_batch(tools) do
+    calls =
+      for tool <- tools do
+        %ToolCall{
+          tool_name: tool.name,
+          tool_call_id: tool.name,
+          args: if(tool.delegation, do: %{"prompt" => "go"}, else: %{})
+        }
+      end
+
+    {:tool_calls, calls}
+  end
 
   def adopt(namespace, record_id, revision, operation_id) do
     id = "reviewed"

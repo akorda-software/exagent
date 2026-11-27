@@ -196,7 +196,7 @@ defmodule ExAgent.MCP.Client.ToolCall do
     name = tool.name
 
     input = fn ctx, args, {params, number}, validator ->
-      mode = if tasks?, do: task_mode(ctx), else: :sync
+      mode = if tasks?, do: task_mode(ctx, :input), else: :sync
 
       call_discovered_tool(
         client,
@@ -235,7 +235,7 @@ defmodule ExAgent.MCP.Client.ToolCall do
     spec = if validator, do: spec, else: Map.delete(spec, "outputSchema")
 
     call = fn name, ctx, args ->
-      call_discovered_tool(client, name, args, routing, validator, trace, task_mode(ctx))
+      call_discovered_tool(client, name, args, routing, validator, trace, task_mode(ctx, :call))
     end
 
     reconcile = fn _key, %{"task_id" => id} ->
@@ -286,13 +286,12 @@ defmodule ExAgent.MCP.Client.ToolCall do
     end
   end
 
-  defp task_mode(%{continuation: nil}), do: :wait
+  defp task_mode(%{continuation: nil}, _), do: :wait
 
-  # Workflow leaves and delegated runs have a parent. Only the durable
-  # agent root can pause on an external deferral.
-  defp task_mode(%{parent_run_id: nil}), do: :defer
-
-  defp task_mode(_), do: :sync
+  # ToolExecution uses the input callback on durable Frame3 runs only.
+  defp task_mode(_, :input), do: :defer
+  defp task_mode(%{parent_run_id: nil}, :call), do: :defer
+  defp task_mode(_, :call), do: :sync
 
   defp call_discovered_tool(
          client,

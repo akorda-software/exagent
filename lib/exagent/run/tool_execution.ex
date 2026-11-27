@@ -56,6 +56,9 @@ defmodule ExAgent.Run.ToolExecution do
       {:supplied, part, args} ->
         supplied_outcome(part, state, ctx, %{original | args: args}, owner, batch_ref)
 
+      {:delegation, args} ->
+        resume_delegation(%{original | args: args}, ctx, state, owner, batch_ref)
+
       {:retry, args, input} ->
         if guardrail_stopped?(state) do
           {not_admitted_return(original), false, nil}
@@ -318,56 +321,89 @@ defmodule ExAgent.Run.ToolExecution do
                   end)
               end
 
-            outcome = deferral(outcome, call, state)
-            observed_usage = elem(outcome, 0).usage
-            outcome = retained(call, outcome, state, tool)
-
-            outcome =
-              if destination, do: outcome, else: offload_callable(outcome, tool, state, ctx)
-
-            {part, _, _} = outcome
-
-            if part.status == :pending do
-              outcome
-            else
-              send(
-                owner,
-                {:exagent_tool_confirmed, batch_ref, self(), part, effect_attempt, observed_usage}
-              )
-
-              {part, persistence} =
-                receive do
-                  {^batch_ref, :confirmed, id, retained, result} when id == part.tool_call_id ->
-                    {retained, result}
-                end
-
-              outcome = put_elem(outcome, 0, part)
-
-              outcome =
-                cond do
-                  match?({:error, _}, persistence) ->
-                    {provisional_return(part, tool, state), false, elem(persistence, 1)}
-
-                  # Hooks run once a deferred result arrives or an effect executes.
-                  part.status in [:deferred, :not_executed] ->
-                    outcome
-
-                  part.payload_omitted || (part.usage && part.usage.payload_omitted) ->
-                    put_elem(outcome, 0, provisional_return(part, tool, state))
-
-                  true ->
-                    outcome
-                    |> after_tool_outcome(state, ctx, call, tool)
-                    |> Retention.tool_outcome(state.tool_return_bytes)
-                end
-
-              Handoff.capture(destination, call, outcome)
-            end
+            outcome
+            |> confirm_callable(state, ctx, call, tool, {owner, batch_ref}, effect_attempt)
+            |> then(&Handoff.capture(destination, call, &1))
 
           _ ->
             {tool_return(call, :denied, "Tool #{inspect(call.tool_name)} is not permitted."),
              false, nil}
         end
+    end
+  end
+
+  # The parent invocation is already bound to a child in the journal. Its
+  # preparation and dispatch must not run again when the child can advance.
+  defp resume_delegation(call, ctx, state, owner, batch_ref) do
+    tool = find_tool(state, call.tool_name)
+
+    with %Tool{delegation: %ExAgent.Continuation.Delegation{}} <- tool,
+         :ok <- ExAgent.Run.ToolBatch.dispatch(owner, batch_ref, call.tool_call_id),
+         :ok <- ExecutionScope.check_lease(state.execution_scope) do
+      ctx =
+        Run.put_tool_info(
+          ctx,
+          call.tool_name,
+          call.tool_call_id,
+          Map.get(state.tool_retries, call.tool_name, 0),
+          max_retries(state, tool),
+          tool
+        )
+
+      tool
+      |> delegated_outcome(ctx, state, call)
+      |> confirm_callable(state, ctx, call, tool, {owner, batch_ref}, nil)
+    else
+      :stopped -> {not_admitted_return(call), false, nil}
+      {:error, reason} -> {not_admitted_return(call), false, reason}
+      _ -> {not_admitted_return(call), false, :continuation_delegation_changed}
+    end
+  end
+
+  defp confirm_callable(outcome, state, ctx, call, tool, {owner, batch_ref}, effect_attempt) do
+    outcome = deferral(outcome, call, state)
+    observed_usage = elem(outcome, 0).usage
+    outcome = retained(call, outcome, state, tool)
+
+    outcome =
+      if Handoff.destination(state, call.tool_name),
+        do: outcome,
+        else: offload_callable(outcome, tool, state, ctx)
+
+    {part, _, _} = outcome
+
+    if part.status == :pending do
+      outcome
+    else
+      send(
+        owner,
+        {:exagent_tool_confirmed, batch_ref, self(), part, effect_attempt, observed_usage}
+      )
+
+      {part, persistence} =
+        receive do
+          {^batch_ref, :confirmed, id, retained, result} when id == part.tool_call_id ->
+            {retained, result}
+        end
+
+      outcome = put_elem(outcome, 0, part)
+
+      cond do
+        match?({:error, _}, persistence) ->
+          {provisional_return(part, tool, state), false, elem(persistence, 1)}
+
+        # Hooks run once a deferred result arrives or an effect executes.
+        part.status in [:deferred, :not_executed] ->
+          outcome
+
+        part.payload_omitted || (part.usage && part.usage.payload_omitted) ->
+          put_elem(outcome, 0, provisional_return(part, tool, state))
+
+        true ->
+          outcome
+          |> after_tool_outcome(state, ctx, call, tool)
+          |> Retention.tool_outcome(state.tool_return_bytes)
+      end
     end
   end
 
@@ -610,7 +646,7 @@ defmodule ExAgent.Run.ToolExecution do
     end
   end
 
-  # A deferral waits in the agent run's own durable record. Anywhere else the
+  # A deferral waits in the root agent's durable record. Anywhere else the
   # callable already ran, so the call is unconfirmed and the run fails.
   def deferral({%Part.ToolReturn{status: :deferred} = part, _, _}, call, state) do
     frame = DurableCapabilities.run_frame(state)
@@ -693,7 +729,7 @@ defmodule ExAgent.Run.ToolExecution do
 
   defp invoke_live(tool, ctx, state, call, args, input) do
     cond do
-      DurableCapabilities.run_frame(state) == :agent and MCPInput.tool?(tool) ->
+      DurableCapabilities.run_frame(state) in [:agent, :agent_delegate] and MCPInput.tool?(tool) ->
         outcome(invoke(tool, ctx, args, input || {%{}, 1}), tool, ctx, call)
 
       is_nil(state.continuation) and is_function(state.on_input, 1) and

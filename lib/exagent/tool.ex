@@ -63,13 +63,12 @@ defmodule ExAgent.Tool do
   need no separate quote.
 
   Set `:requires_deferral` to `true` for a callable that needs to return
-  `{:defer, meta}`. Only a root agent with a compatible continuation can
-  execute it. Other runs reject the call before recording a tool intent or
-  invoking the callable. Declare it for timer tools so PostgreSQL can
-  require the timer index before running the callable. PostgreSQL roots
-  with a deferral-capable tool require unified migration 1. The flag defaults
-  to `false` and is part of the continuation fingerprint. The provider sees
-  only the ordinary definition.
+  `{:defer, meta}`. Frame3 agents and their durable delegates can execute it.
+  Volatile runs and durable workflow leaves reject the call before recording
+  an intent. Declare it for timer tools so PostgreSQL can require its timer
+  index before dispatch. These tools require unified migration 1 on PostgreSQL.
+  The flag defaults to `false` and is part of the continuation fingerprint.
+  The provider sees only the ordinary definition.
 
   Calls from one model response run concurrently by default, bounded by the
   agent's `:tool_timeout`. Optional fields refine that per tool:
@@ -151,8 +150,8 @@ defmodule ExAgent.Tool do
   timer supplies a local `:not_executed` result.
   Input and timer deferrals can be cancelled cleanly. The callable is never invoked again:
   the host records what happened with `ExAgent.Continuation.supply_result/4`
-  and resumes. Deferrals need an agent run (not a delegated child) with a
-  durable `:continuation`; Composition and Flow nodes do not support them yet.
+  and resumes. Frame3 agents and delegates use the root run's durable
+  `:continuation`. Composition and Flow nodes do not support deferrals.
   """
   @type result ::
           value()

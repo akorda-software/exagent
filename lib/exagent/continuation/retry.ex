@@ -329,13 +329,15 @@ defmodule ExAgent.Continuation.Retry do
 
     with true <- Record.exact?(payload, ~w(effect_id deferred_hash input_responses)),
          false <- retired?(e, id),
-         true <-
-           Deferral.mcp_input?(effect) and effect["intent"]["payload"]["run_id"] == e["run_id"],
+         true <- Deferral.mcp_input?(effect),
          {:ok, hash} <- Deferral.hash(effect),
          true <- hash === payload["deferred_hash"],
          {:ok, responses} <-
            Input.answers(effect["outcome"]["data"]["meta"], payload["input_responses"]),
          {:ok, node, request} <- location(e, id),
+         %{"cursor" => "batch", "model_request_id" => ^request, "outcomes" => outcomes} <-
+           Frame.node(e["progress"]["runtime"], node),
+         false <- Map.has_key?(outcomes, effect["intent"]["call_id"]),
          {:ok, intent_hash} <- Record.digest(effect["intent"]),
          {:ok, digest} <- Record.digest([record["record_id"], id, operation_id]) do
       plan = %{

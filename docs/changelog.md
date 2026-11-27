@@ -32,6 +32,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - C7 groups its Store reducers by transition phase and its frame code by
   delegation, cursor restoration and workflow validation.
 
+- Frame3 delegates can pause for approvals, deferred results and MCP forms
+  through the root inbox. The candidate `:delegation_path` identifies the
+  requesting child in pending items, authorization targets and Chat events.
+  AG-UI keeps the child's activity ID across the pause and resume. Existing
+  Store level-1 records remain readable.
+  [Migration](guides/migration.md#resolve-pauses-in-delegated-frame3-runs)
+
 - Candidate `mix igniter.install exagent --chat` installs Oban when needed,
   generates `/chat`, supervises Recovery and records the initial catalogue
   lock. The starter uses Models.Test by default. `bin/ttfa` times a fresh

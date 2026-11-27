@@ -2,9 +2,22 @@ defmodule ExAgent.ContinuationDeferralTest do
   # K6 C4: a tool that returns `{:defer, meta}` pauses a durable Frame 3 run
   # until the host supplies its result; the callable never runs again.
   use ExUnit.Case, async: false
-  alias ExAgent.{Continuation, Permissions, Store, Tool}
+  alias ExAgent.{Continuation, Coordination, Permissions, Store, Tool}
   alias ExAgent.Continuation.{ApprovalRequest, DeferredCall, Record}
-  alias ExAgent.Message.Part
+  alias ExAgent.Message.{Part, Usage}
+  alias ExAgent.UsageLimits.Budget
+
+  defmodule ObservePreparation do
+    use ExAgent.Capability
+    defstruct [:owner]
+
+    def before_tool_call(hook, %{tool_name: "delegate"} = call, _ctx) do
+      send(hook.owner, {:prepared, call.tool_call_id})
+      {:ok, call}
+    end
+
+    def before_tool_call(_, call, _), do: {:ok, call}
+  end
 
   @namespace "deferrals"
 
@@ -384,7 +397,9 @@ defmodule ExAgent.ContinuationDeferralTest do
     refute_received {:effect, "render"}
   end
 
-  test "a delegated child cannot use the parent continuation to defer", %{store: store} do
+  test "a volatile delegated child requiring a deferral is refused before dispatch", %{
+    store: store
+  } do
     config = options(store)[:continuation]
     refs = Map.take(config, [:definition, :policy, :model_ref, :model_codec])
     child = %{declared_agent(self()) | name: "deferring-child"}
@@ -405,31 +420,134 @@ defmodule ExAgent.ContinuationDeferralTest do
     parent =
       ExAgent.new(model: %ExAgent.Models.Test{script: [{:tool_calls, [call]}]}, tools: [delegate])
 
-    for {opts, expected} <- [
-          {[], {:tool_execution_failed, "delegate", {:tool_requires_deferral, "render"}}},
-          {options(store), :execution_uncertain}
-        ] do
-      assert {:error, %ExAgent.RunError{reason: ^expected}} = ExAgent.run(parent, "go", opts)
-      assert_received {:child_failed, %{type: "tool_requires_deferral"}}
-      refute_received {:effect, "render"}
+    assert {:error,
+            %ExAgent.RunError{
+              reason: {:tool_execution_failed, "delegate", {:tool_requires_deferral, "render"}}
+            }} = ExAgent.run(parent, "go")
+
+    assert_received {:child_failed, %{type: "tool_requires_deferral"}}
+    refute_received {:effect, "render"}
+  end
+
+  test "the root settles a grandchild deferral and keeps its shared budget across resume",
+       %{store: store} do
+    owner = self()
+    start_supervised!({Budget.ETS, name: :deferred_budget, limit_cents: 5, window_ms: 60_000})
+    budget = Budget.new(adapter: {Budget.ETS, :deferred_budget}, reservation_cents: 0.1)
+    render = %{tool(owner, :external) | requires_deferral: true, reservation_cents: 0.5}
+    leaf = priced_batch([render, side_tool(owner, "leaf_sibling", "once")], "rendered")
+    child = priced_batch([delegate(store, leaf, "leaf")], "child done")
+
+    root =
+      priced_batch(
+        [side_tool(owner, "root_sibling", "once"), delegate(store, child, "child")],
+        "done"
+      )
+
+    root = %{root | spend_budget: budget, capabilities: [%ObservePreparation{owner: owner}]}
+    opts = options(store)
+
+    assert {:ok, %{status: :paused, run_id: root_id, usage: usage}} =
+             ExAgent.run(root, "go", opts)
+
+    assert %{"availability" => %{"input" => "partial"}, "cost" => %{"cents" => nil}} =
+             usage.accounting
+
+    assert_received {:prepared, "delegate"}
+    assert_received {:effect, "root_sibling"}
+    assert_received {:effect, "leaf_sibling"}
+    assert_received {:effect, "render"}
+
+    assert {:ok, %{charged_cents: nil, held_cents: 0.5, partial?: true}} =
+             Budget.balance(budget, [])
+
+    assert {:ok, %{status: :pending, pending: 1, revision: revision}} =
+             Continuation.get(store, "run")
+
+    assert {:ok,
+            [
+              %DeferredCall{
+                id: "run",
+                revision: ^revision,
+                tool_name: "render",
+                definition: %{"id" => "leaf"},
+                run_id: leaf_id,
+                delegation_path: path
+              } = call
+            ]} = Continuation.pending(store, "run")
+
+    assert [
+             %{parent_run_id: ^root_id, run_id: child_id, call_id: "delegate"},
+             %{parent_run_id: child_id, run_id: ^leaf_id, call_id: "delegate"}
+           ] = path
+
+    authorizer = fn :host, :supply_result, target ->
+      send(owner, {:supply_target, target})
+      {:ok, "webhook"}
     end
 
-    assert {:ok, %{effects: effects, record: record}} =
-             Continuation.get(store, "run", diagnostics: true)
+    # The routing fields in the authorized target come from the journal.
+    assert {:ok, %{status: :approved, continuation: ready}} =
+             Continuation.supply_result(
+               store,
+               %{call | delegation_path: [], run_id: "untrusted"},
+               {:succeeded, "render result"},
+               host(tool: render, authorize: authorizer)
+             )
 
-    assert Enum.count(effects, &(&1.kind == :model)) == 2
+    assert_received {:supply_target,
+                     %{
+                       run_id: ^leaf_id,
+                       revision: ^revision,
+                       delegation_path: ^path,
+                       definition: %{"id" => "leaf"}
+                     }}
 
-    assert [%{status: :not_executed, effect_id: id}] =
-             Enum.filter(effects, &(&1.tool_name == "render"))
+    assert {:ok, %{record: settled}} = Continuation.get(store, "run", diagnostics: true)
 
-    assert get_in(record, ["execution", "effects", id, "intent", "payload", "phase"]) ==
-             "pre_dispatch"
+    assert %{"supplied_revision" => supplied_revision} =
+             get_in(settled, ["execution", "effects", call.deferral_id, "outcome", "data"])
+
+    assert supplied_revision == ready.revision
+
+    assert {:ok, %{status: :succeeded, output: "done", tool_calls: 5, usage: usage}} =
+             ExAgent.resume(root, ready, opts)
+
+    assert %{"availability" => %{"input" => "partial"}, "cost" => %{"cents" => nil}} =
+             usage.accounting
+
+    assert {:ok, %{charged_cents: nil, held_cents: 0.5, partial?: true}} =
+             Budget.balance(budget, [])
+
+    refute_received {:prepared, _}
+    refute_received {:effect, _}
   end
 
   def child_error(_, _, %{agent: "deferring-child", reason: reason}, owner),
     do: send(owner, {:child_failed, reason})
 
   def child_error(_, _, _, _), do: :ok
+
+  defp delegate(store, agent, id) do
+    refs = options(store)[:continuation] |> Map.take([:policy, :model_ref, :model_codec])
+    refs = Map.put(refs, :definition, %{"id" => id, "version" => "1"})
+    Coordination.delegation_tool(agent, name: "delegate", continuation: refs)
+  end
+
+  defp priced_batch(tools, output) do
+    calls =
+      for tool <- tools do
+        %Part.ToolCall{
+          tool_name: tool.name,
+          tool_call_id: tool.name,
+          args: if(tool.delegation, do: %{"prompt" => "go"}, else: %{})
+        }
+      end
+
+    usage = Usage.with_cost(%Usage{input_tokens: 1, output_tokens: 1}, 0, "req_llm", true)
+    model = %ExAgent.Models.Test{script: [{:tool_calls, calls}, output], usage: usage}
+    ExAgent.new(model: model, tools: tools)
+  end
 
   defp declared_agent(owner) do
     agent = agent(owner, :external)

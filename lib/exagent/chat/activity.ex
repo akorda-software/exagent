@@ -62,6 +62,13 @@ defmodule ExAgent.Chat.Activity do
     end)
   end
 
+  def pause_path(activities, path) do
+    Enum.reduce(path, activities, fn %{run_id: id, parent_run_id: parent}, current ->
+      {next, _} = observe(current, child(id, parent, :paused))
+      next
+    end)
+  end
+
   defp child(id, parent, status) do
     if Record.text?(id) and Record.text?(parent),
       do: %{kind: :child_run, id: id, parent_run_id: parent, status: status}

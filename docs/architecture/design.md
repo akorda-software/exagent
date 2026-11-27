@@ -221,6 +221,7 @@ Variantes candidatas dentro de contratos estables:
 
 | Catálogo y C7 | `:catalog` en `Server.start_link/1`, decisiones, Judge, conciliación de modelo, retry y `use Jobs.Durable`. Incluye el catálogo posicional de `ExAgent.resume/3` y `resume_stream/3`, las proyecciones y diagnósticos del binding y las variantes del retry de lectura o preflight de modelo. |
 | Inspector C7 | Opción `:timeline` y proyección del mismo nombre en `Continuation.get/3`. |
+| Pausas de delegados C7 | `:delegation_path` en solicitudes, autorizaciones y recibos, la extensión `:delegated_continuation_pause` en eventos y la correlación de la interrupción AG-UI con la actividad del hijo. |
 
 | Catálogo MCP fijado | `:pinned`, `:on_drift` y `:connect_on_start` en `MCP.Client`, la comprobación de `reconnect/1`, el diagnóstico `:mcp_catalogue_drift`, su evento y `--check-mcp-lock` de Doctor. |
 
@@ -2692,6 +2693,10 @@ validan como keyword con claves conocidas, únicas y obligatorias antes de leer 
 `ArgumentError`. Un valor inválido del revisor (decisión, args, mensaje o resultado) devuelve un error.
 El target describe el registro y el item almacenado (`run_id`, `call_id`, `tool_name`, `definition`,
 `policy`, `original_args`), nunca campos copiados de la solicitud.
+Para una pausa delegada de Frame3, la ruta candidata `delegation_path`
+deriva de los enlaces padre-hijo del diario. Contiene el run padre, su
+llamada de delegación y el run hijo por arista hasta el nodo que pide la
+decisión. El host autoriza esa ruta en la revisión que consume el CAS.
 En `decide/4` la operación es el segundo argumento del autorizador. El target de decisión
 elimina `:payload`. La identidad de aprobación y su hash se conservan en la solicitud de `pending/2`.
 Las operaciones administrativas de
@@ -2722,22 +2727,33 @@ call."). `Server.pending/1`, `Server.decide/4` (item o `:run`) y `Server.supply_
 aquí; un item de otro agente o namespace da `:stale_request` sin IO.
 
 *Diferidas.* Una tool que devuelve `{:defer, meta}` o `{:defer, meta, kind: :external | :input}`
-pausa un run de agente (no un hijo delegado) con `:continuation`: el outcome confirmado
+pausa una ejecución Frame3 desde la raíz o un hijo. El outcome confirmado
 `deferred` guarda `kind` y `meta` (objeto JSON ≤ 64 KiB, sujeto a la retención). `supply_result`
 liga el resultado a esa diferida; al reanudar, el after-hook corre una vez sobre el resultado y el
 callable no se vuelve a invocar. El comando lleva solo la diferida, su `deferred_hash`, el outcome y
 los bytes del `ToolReturn`; el reductor lo coloca en el frame, así que un reintento con el mismo
 item reproduce su recibo aunque después se decidieran otros items de la bandeja. Una diferida de un
-lote cuya otra llamada quedó incierta vuelve a la bandeja al reconciliarla: el run queda `pending`. Sin continuación, o en un hijo, la llamada queda `:unknown` y el
-run falla con `{:deferral_unsupported, name}`. Composition y Flow no las admiten.
-Con `requires_deferral: true`, la admisión de la llamada exige una raíz Frame3
+lote cuya otra llamada quedó incierta vuelve a la bandeja al reconciliarla y el run
+queda `pending`. Sin continuación la llamada queda `:unknown` y el run
+falla con `{:deferral_unsupported, name}`. Composition y Flow no las admiten.
+Con `requires_deferral: true`, la admisión de la llamada exige Frame3
 con writer, incluido Server. Un rechazo produce `:not_executed` y
-`{:tool_requires_deferral, name}` antes del intent de despacho. En Frame3 hijo
-queda el recibo `pre_dispatch` y en Frame10/11 la fuente es `host`. La
-incertidumbre de una delegación Frame3 sin terminal confirmado se conserva.
+`{:tool_requires_deferral, name}` antes del intent de despacho. Frame10/11
+guardan el rechazo con fuente `host`.
+
+El hijo confirma su cursor antes de que la raíz libere el claim y publique
+la pausa. Si se pierde el dueño antes de que confirme la pausa raíz,
+Recovery encuentra el outcome diferido y vuelve a abrir su bandeja tras
+vencer el lease. El enlace del padre mantiene la llamada en curso y
+reanuda el nodo ligado, incluso si el nodo terminó antes del acuse del
+padre. Un intent de efecto sin confirmar sigue requiriendo conciliación.
+La confirmación diferida conserva el ledger compartido. Una tool con
+reserva monetaria y uso desconocido mantiene la reserva y aporta cobertura
+desconocida a los totales de sus ancestros.
 
 *Rondas de entrada MCP.* Un `input_required` válido de una tool MCP ligada
-pausa Frame3 raíz como `:input`. La ronda queda confirmada en el diario y su
+pausa la raíz Frame3 como `:input`. La ronda queda confirmada en el nodo que
+invocó la tool y su
 metadato retiene las peticiones y, si existe, el `requestState` opaco. El CAS
 de `supply_input` liga las respuestas al hash de la diferida y al callable.
 Guarda un plan v2 para un intent nuevo vinculado al anterior. La ejecución
@@ -2849,7 +2865,9 @@ solo guardan snapshots de Session; el envelope atómico no admite la clase `:ses
   canónico) y un deny `message`. El intent de la tool se liga a los args aprobados.
 - Diferida: outcome confirmado con estado `deferred` y datos `{phase: "deferred",
   deferral_version: 1, kind, meta}`; el resultado aportado es un raw con `deferred_hash` (digest de
-  esos datos), que la finalización descarta. Los lectores 2.x rechazan estos campos.
+  esos datos), que la finalización descarta. Los resultados nuevos ligan la
+  revisión del suministro al after-hook con el campo opcional
+  `supplied_revision` ya admitido en nivel 1. Los lectores 2.x rechazan estos campos.
 - Token v1: `token_version`, `namespace`, `id`, `expected_revision` y `command`.
   Binding de reintento v1: `version`, `record_id`, `revision`, `run_id`, `node_id`, `effect_id`
   e `intent_hash`.
@@ -4190,6 +4208,24 @@ Reabrir uno exige una entrada en el registro de decisiones.
   INSERT y una sola ejecución al conciliar y volver a entregar.
   `gen-live` ejecuta los casos en Phoenix y Mix con PostgreSQL y
   reproduce la cassette con Models.Test.
+
+### 2026-11-27 — Pausas de hijos Frame3 (ola 39, P2)
+
+- **Problema.** La aprobación del hijo ya llegaba a la bandeja raíz.
+  El guard de deferral rechazaba cualquier diferida del hijo y la
+  restauración proyectaba esos nodos como listos durante la pausa.
+- **Decisión.** Usar el enlace Frame3 y el diario de efectos de la raíz
+  para continuar el mismo hijo. El suministro y la respuesta MCP se
+  ligan al cursor del nodo. Se mantienen el suelo de permisos, la
+  reconciliación de intents inciertos y los recibos del CAS raíz.
+- **Formato y migración.** La ruta pública candidata se deriva al leer.
+  Los enlaces, la deferral v1 y el plan de ronda v2 ya pertenecen al
+  nivel 1 del Store. El lector conserva los registros existentes.
+  [Migración](../guides/migration.md#resolve-pauses-in-delegated-frame3-runs)
+- **Evidencia.** Regresiones de bandeja, ruta de autorización, presupuesto
+  y rondas MCP con edición y AG-UI sobre ETS y PostgreSQL. La prueba de
+  caos mata al hijo tras su checkpoint, al BEAM del padre tras el
+  suministro y a la tool hija con un intent abierto.
 
 ### 2026-11-27 — Uso incierto y reanudación en AI SDK (QA-w36a)
 

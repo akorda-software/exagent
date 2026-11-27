@@ -12,8 +12,9 @@ defmodule ExAgent.Chat do
   drafts. Reduce ordered replay batches from the page's cursor. On an expired
   cursor or a root terminal, apply a fresh page to refresh the accepted
   transcript. Read turns, pending reviews and deferrals from the same owner
-  and pass them to `put_controls/4`. Deferrals expose identifiers, kind and
-  the timer wake time. Read the corresponding item with
+  and pass them to `put_controls/4`. Deferrals expose identifiers, kind, the
+  timer wake time and the candidate Frame3 delegation path when present.
+  Read the corresponding item with
   `ExAgent.Server.pending/1` after authorizing the viewer to present a form
   or supply a result.
 
@@ -99,12 +100,14 @@ defmodule ExAgent.Chat do
               tool: String.t() | nil,
               status: :running | :succeeded | :failed | :cancelled | :timeout | :expired | :denied
             }
-  @typedoc candidate_fields: [:call_ref, :wake_at], candidate_variants: [:input, :timer]
+  @typedoc candidate_fields: [:call_ref, :wake_at, :delegation_path],
+           candidate_variants: [:input, :timer]
   @type deferral :: %{
           required(:id) => String.t(),
           required(:call_ref) => String.t() | nil,
           required(:tool) => String.t(),
           required(:kind) => :external | :input | :timer,
+          optional(:delegation_path) => ExAgent.Continuation.delegation_path(),
           optional(:wake_at) => non_neg_integer()
         }
   @type t :: %__MODULE__{
@@ -223,18 +226,34 @@ defmodule ExAgent.Chat do
           summary =
             if call.kind == :timer, do: Map.put(summary, :wake_at, call.wake_at), else: summary
 
+          summary =
+            case Map.get(call, :delegation_path, []) do
+              [] -> summary
+              path -> Map.put(summary, :delegation_path, path)
+            end
+
           {approvals, [summary | deferrals]}
 
         _, controls ->
           controls
       end)
 
+    activities =
+      if chat.status == :paused do
+        Enum.reduce(approvals ++ deferrals, chat.activities, fn item, activities ->
+          Activity.pause_path(activities, Map.get(item, :delegation_path, []))
+        end)
+      else
+        chat.activities
+      end
+
     %{
       chat
       | turns: turns,
         blocked: blocked,
         approvals: Enum.reverse(approvals),
-        deferrals: Enum.reverse(deferrals)
+        deferrals: Enum.reverse(deferrals),
+        activities: activities
     }
   end
 
@@ -420,6 +439,10 @@ defmodule ExAgent.Chat do
 
   defp reduce_root(chat, %Event{type: :approval_decided, payload: %{approval_id: id}}) do
     %{chat | approvals: Enum.reject(chat.approvals, &(&1.approval_id == id))}
+  end
+
+  defp reduce_root(chat, %Event{type: :deferred_result_supplied, payload: %{deferral_id: id}}) do
+    %{chat | deferrals: Enum.reject(chat.deferrals, &(&1.id == id))}
   end
 
   defp reduce_root(chat, %Event{type: :server_request_cancelled} = event) do

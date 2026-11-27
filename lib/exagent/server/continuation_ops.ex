@@ -5,6 +5,7 @@ defmodule ExAgent.Server.ContinuationOps do
 
   alias ExAgent.{Catalog, Event, Store}
   alias ExAgent.Continuation.{Checkpoint, Record, RunHeader, ToolEvidence}
+  alias ExAgent.Continuation.Frame.Tree
   alias ExAgent.Message.Usage
 
   alias ExAgent.Server.{
@@ -92,7 +93,7 @@ defmodule ExAgent.Server.ContinuationOps do
     administered(state, result, opts, fn record ->
       execution = record["execution"]
       intent = execution["effects"][call.deferral_id]["intent"]
-      {_, call_ref} = ToolEvidence.effect_call_identity(execution, call.deferral_id, intent)
+      {run_id, call_ref} = ToolEvidence.effect_call_identity(execution, call.deferral_id, intent)
 
       {:deferred_result_supplied,
        %{
@@ -100,7 +101,8 @@ defmodule ExAgent.Server.ContinuationOps do
          call_ref: call_ref,
          tool: intent["payload"]["tool_name"],
          status: elem(supplied, 0)
-       }}
+       }
+       |> Tree.put_delegation_path(execution, run_id)}
     end)
   end
 
@@ -185,6 +187,7 @@ defmodule ExAgent.Server.ContinuationOps do
       call_ref: ToolEvidence.approval_call_ref(execution, stored),
       tool: stored["tool_name"]
     }
+    |> Tree.put_delegation_path(execution, stored["run_id"])
   end
 
   def resume(%{continuation_config: nil} = state, _reference, _opts, _from),

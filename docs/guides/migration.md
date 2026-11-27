@@ -332,13 +332,33 @@ the result of `Chat.InputForm.present/2` and validate submissions with
 one transaction. Runs without a Store can opt in to
 [`:on_input`](mcp.md#answer-a-form-without-a-store).
 
+### Resolve pauses in delegated Frame3 runs
+
+Keep using `Server.pending/1`, `Server.decide/4` and
+`Server.supply_result/4` on the root Server. For a delegated item, resolve
+`:definition` to the requesting agent to validate edited arguments, present
+an MCP input form or supply a result with its tool. The candidate
+`:delegation_path` lists the parent call and child identity for each hop.
+Use the authorization target's path to apply your policy to the stored
+destination. Resume using the root reference returned by the last decision.
+
+Chat deferral summaries carry the path for delegated calls. AG-UI native
+interrupts add `metadata.exagent.delegationPath` and
+`metadata.exagent.messageId`. The same activity ID is used when that child
+resumes in a new AG-UI attempt. Pass `child_events: :all` on the turn and
+on resume to receive live child activity.
+
+Existing level-1 records remain readable. Deploy this runtime to owners and
+resume workers before admitting nested deferrals. The SQL schema and Store
+write level stay at 1.
+
 ### Schedule durable timer deferrals
 
-Return `{:defer, meta, kind: :timer, wake_at: utc_ms}` from a durable root
-tool declared with `requires_deferral: true`. The timestamp is absolute
+Return `{:defer, meta, kind: :timer, wake_at: utc_ms}` from a Frame3 tool
+declared with `requires_deferral: true`. The timestamp is absolute
 UTC in milliseconds. Either keyword order is accepted. For PostgreSQL,
 apply [unified migration 1](#upgrade-postgresql-and-roll-out-a-store-format-level)
-before running a root with a deferral-capable tool. A missing or invalid
+before running a deferral-capable tool. A missing or invalid
 index returns `{:store_migration_required, 7}` before the callable can run.
 Timers use Store write level 1.
 

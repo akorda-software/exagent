@@ -1,6 +1,6 @@
 defmodule ExAgent.Continuation.DeferredCall do
   @moduledoc stability: :stable,
-             candidate_fields: [:call_ref, :wake_at],
+             candidate_fields: [:call_ref, :wake_at, :delegation_path],
              candidate_variants: [:input, :timer]
   @moduledoc """
   An open deferred tool call read from a trusted scoped Store by
@@ -20,6 +20,9 @@ defmodule ExAgent.Continuation.DeferredCall do
   object the tool returned for the host. `:deferred_hash` binds the supplied
   result to this deferral. `:args` are the arguments used at dispatch.
   Ordinary inspection omits `:args` and `:meta`.
+
+  The candidate `:delegation_path` lists the edges from the root to the
+  requesting run. `:definition` identifies the agent owning the tool.
   """
   @derive {Inspect, except: [:args, :meta]}
   @enforce_keys [
@@ -38,7 +41,7 @@ defmodule ExAgent.Continuation.DeferredCall do
     :deferred_hash,
     :definition
   ]
-  defstruct @enforce_keys ++ [:expires_at, :call_ref, :wake_at]
+  defstruct @enforce_keys ++ [:expires_at, :call_ref, :wake_at, delegation_path: []]
 
   @type t :: %__MODULE__{
           id: String.t(),
@@ -53,6 +56,7 @@ defmodule ExAgent.Continuation.DeferredCall do
           call_ref: String.t() | nil,
           tool_name: String.t(),
           args: map(),
+          delegation_path: ExAgent.Continuation.delegation_path(),
           kind: :external | :input | :timer,
           wake_at: non_neg_integer() | nil,
           meta: map(),

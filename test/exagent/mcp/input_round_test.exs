@@ -1,11 +1,13 @@
 defmodule ExAgent.MCP.InputRoundTest do
   use ExUnit.Case, async: false
 
-  alias ExAgent.{Chat, Continuation, Event, Guardrail, Store, Tool}
+  alias ExAgent.{Chat, Continuation, Coordination, Event, Guardrail, Permissions, Store, Tool}
   alias ExAgent.Chat.{AGUI, InputForm, Reader}
   alias ExAgent.Chat.AGUI.Input, as: AGUIInput
-  alias ExAgent.Continuation.DeferredCall
+  alias ExAgent.Continuation.{ApprovalRequest, DeferredCall}
+  alias ExAgent.Message.Part.ToolCall
   alias ExAgent.MCP.{Client, Modern, Server}
+  alias ExAgent.Models.Test
   alias ExAgent.Server, as: AgentServer
   alias ExAgent.Test.{MCPInputFixture, MCPServerEndpoint}
   alias ExAgent.Test.MCPHTTPServer, as: Peer
@@ -18,11 +20,223 @@ defmodule ExAgent.MCP.InputRoundTest do
     "properties" => %{"value" => %{"type" => "string"}},
     "required" => ["value"]
   }
+  @child_ref %{"id" => "review-child", "version" => "1"}
 
   setup do
     peer = start_supervised!({Peer, owner: self()})
     start_supervised!({Store.ETS, name: __MODULE__})
     %{peer: peer}
+  end
+
+  for backend <- [:ets, :postgres, :segments] do
+    @backend backend
+    if backend != :ets, do: @tag(:postgres)
+
+    test "a reviewed MCP child uses the root Chat inbox on #{backend}", %{peer: peer} do
+      install_peer(peer, fn
+        %{"id" => id, "params" => %{"inputResponses" => _}} -> tool_result(id)
+        %{"id" => id} -> input_result(id, "first", %{"requestState" => @token})
+      end)
+
+      {store, durability} = store(@backend)
+      {_client, tool} = client_tool(peer)
+      child = MCPInputFixture.agent(tool)
+      id = "delegated-input"
+      config = MCPInputFixture.options(store, durability, id)[:continuation]
+      policy = Permissions.new!(default: :allow, rules: [{"review", :ask}])
+      {:ask, rule} = Permissions.match_rule(policy, "review", %{"value" => "review"})
+
+      refs =
+        config
+        |> Map.take([:policy, :model_ref, :model_codec])
+        |> Map.put(:definition, @child_ref)
+
+      delegate =
+        Coordination.delegation_tool(child,
+          name: "delegate",
+          continuation: refs,
+          permissions: policy
+        )
+
+      invocation = %ToolCall{
+        tool_name: "delegate",
+        tool_call_id: "delegate",
+        args: %{"prompt" => "go"}
+      }
+
+      root =
+        ExAgent.new(
+          model: %Test{script: [{:tool_calls, [invocation]}, "root done"]},
+          tools: [delegate]
+        )
+
+      server_options = [
+        agent: root,
+        agent_id: id,
+        namespace: store.namespace,
+        store: store,
+        continuation: Map.drop(config, [:id, :store])
+      ]
+
+      server = start_supervised!({AgentServer, server_options}, restart: :temporary)
+
+      opts = [child_events: :all]
+      assert {:ok, before, _} = Reader.history(server, Chat.new(store.namespace, id))
+      assert {:ok, %{status: :paused, run_id: root_id}} = AgentServer.chat(server, "go", opts)
+
+      assert {:ok,
+              [
+                %ApprovalRequest{
+                  permission_rule: ^rule,
+                  definition: @child_ref,
+                  run_id: child_id,
+                  delegation_path: path
+                } = review
+              ]} = AgentServer.pending(server)
+
+      assert [
+               %{
+                 parent_run_id: ^root_id,
+                 run_id: ^child_id,
+                 tool_name: "delegate",
+                 call_ref: delegation_ref
+               }
+             ] = path
+
+      assert calls(peer) == []
+
+      reviewer = fn :host,
+                    :edit,
+                    %{run_id: ^child_id, delegation_path: ^path, revision: revision} ->
+        assert revision == review.revision
+        {:ok, "reviewer"}
+      end
+
+      assert {:ok, %{continuation: approved}} =
+               AgentServer.decide(server, review, {:approve, args: %{"value" => "edited"}},
+                 actor: :host,
+                 authorize: reviewer,
+                 tool: tool
+               )
+
+      assert {:ok, review_events} = AgentServer.events_since(server, before.cursor)
+      review_wire = encode_attempt(before, root_id, review_events.items)
+
+      assert [%{"metadata" => %{"exagent" => %{"messageId" => message_id}}}] =
+               List.last(review_wire)["outcome"]["interrupts"]
+
+      assert {:ok, %{status: :paused, run_id: ^root_id}} =
+               AgentServer.resume(server, approved, opts)
+
+      assert {:ok,
+              [
+                %DeferredCall{run_id: ^child_id, definition: @child_ref, delegation_path: ^path} =
+                  call
+              ]} =
+               AgentServer.pending(server)
+
+      assert {:ok, view, _} = Reader.history(server, before)
+      assert [%{id: ^child_id, parent_run_id: ^root_id, status: :paused}] = view.activities
+      assert [%{delegation_path: ^path, id: iid, kind: :input}] = view.deferrals
+      assert iid == call.deferral_id
+
+      assert {:ok, input_events} = AgentServer.events_since(server, review_events.cursor)
+      input_wire = encode_attempt(before, root_id, input_events.items)
+
+      assert [
+               %{
+                 "reason" => "input_required",
+                 "id" => ^iid,
+                 "metadata" => %{
+                   "exagent" => %{
+                     "messageId" => ^message_id,
+                     "delegationPath" => [%{"runId" => ^child_id}]
+                   }
+                 }
+               }
+             ] =
+               List.last(input_wire)["outcome"]["interrupts"]
+
+      refute Jason.encode!(input_wire) =~ "requestState"
+      assert {:ok, forms} = InputForm.present(call, child)
+      assert {:ok, answers} = InputForm.responses(call, forms, %{"0" => %{"0" => "given"}})
+
+      :ok = GenServer.stop(server)
+      server = start_supervised!({AgentServer, server_options}, id: :reopened)
+      assert {:ok, reopened, _} = Reader.history(server, Chat.new(store.namespace, id))
+      assert reopened.activities == view.activities
+      assert reopened.deferrals == view.deferrals
+
+      binding = %{
+        thread_id: id,
+        run_id: "resume",
+        resume: %{
+          id: id,
+          namespace: store.namespace,
+          record_id: call.record_id,
+          revision: call.revision,
+          pending: [call]
+        }
+      }
+
+      input = %{
+        "threadId" => id,
+        "runId" => "resume",
+        "messages" => [],
+        "resume" => [%{"interruptId" => iid, "status" => "resolved", "payload" => answers}]
+      }
+
+      assert {:ok, %{commands: [{:input, ^call, {:input, ^answers}}]}} =
+               AGUIInput.decode(input, binding)
+
+      reviewer = fn :host, :supply_result, %{run_id: ^child_id, delegation_path: ^path} ->
+        {:ok, "reviewer"}
+      end
+
+      assert {:ok, %{continuation: ready}} =
+               AgentServer.supply_result(server, call, {:input, answers},
+                 actor: :host,
+                 authorize: reviewer,
+                 tool: tool
+               )
+
+      assert {:ok, %{status: :succeeded, run_id: ^root_id, output: "root done"}} =
+               AgentServer.resume(server, ready, opts)
+
+      assert {:ok, resumed_events} = AgentServer.events_since(server, reopened.cursor)
+      resumed_wire = encode_attempt(reopened, root_id, resumed_events.items)
+
+      assert [%{"type" => "ACTIVITY_SNAPSHOT"}, %{"type" => "ACTIVITY_DELTA"}] =
+               Enum.filter(resumed_wire, &(&1["messageId"] == message_id))
+
+      assert [%{"type" => "TOOL_CALL_RESULT", "toolCallId" => ^delegation_ref}] =
+               Enum.filter(resumed_wire, &(&1["type"] == "TOOL_CALL_RESULT"))
+
+      assert [
+               %{"params" => %{"arguments" => %{"value" => "edited"}} = initial},
+               %{
+                 "params" => %{
+                   "arguments" => %{"value" => "edited"},
+                   "requestState" => @token,
+                   "inputResponses" => ^answers
+                 }
+               }
+             ] = calls(peer)
+
+      refute Map.has_key?(initial, "inputResponses")
+      assert {:ok, []} = AgentServer.pending(server)
+    end
+  end
+
+  defp encode_attempt(chat, run_id, envelopes) do
+    {events, encoder} =
+      Enum.flat_map_reduce(envelopes, AGUI.new(chat, run_id), fn envelope, encoder ->
+        {encoder, events} = AGUI.push(encoder, envelope)
+        {events, encoder}
+      end)
+
+    assert AGUI.finished?(encoder)
+    events
   end
 
   for backend <- [:ets, :postgres, :segments] do

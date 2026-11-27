@@ -823,13 +823,15 @@ Protocol switches (101) are rejected.
 
 ## Answer a form in an MCP continuation
 
-An imported July tool advertises form elicitation when it runs at the
-root of a bound C7 execution.
+An imported July tool advertises form elicitation when it runs in a bound
+Frame3 execution, including a delegate.
 An `input_required` reply with supported forms
 pauses the run. Read the resulting `%Continuation.DeferredCall{kind: :input}`
 from `Continuation.pending/2`. Present the requesting server and its forms
 from `call.meta["inputRequests"]`. Let the user review, decline or cancel.
 Keep the item and any opaque `requestState` server-side.
+For a delegated call, use the root inbox and resolve the form's agent from
+`call.definition` before calling `Chat.InputForm.present/2`.
 [Elicitation](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation)
 
 The answers use MCP's request IDs and bare response objects. For a form
@@ -931,8 +933,8 @@ the tool call returns `{:error, {:result_unconfirmed, :mcp_task_unknown}}`.
 
 Give the client a trusted endpoint and principal
 [`continuation_binding`](recipes/mcp-continuation-binding.md). An imported
-Tasks tool is a write. A root C7 run stores the task ID in an external
-`DeferredCall` and pauses after the creation acknowledgement. The host can
+Tasks tool is a write. A Frame3 agent or delegate stores the task ID in an
+external `DeferredCall` and pauses the root after the creation acknowledgement. The host can
 rediscover the tool on a replacement client for the same endpoint and
 principal. Read the deferral through `Continuation.pending/2` on the trusted
 Store. Use the call's identity and the discovered tool to perform one

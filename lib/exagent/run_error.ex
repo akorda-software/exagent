@@ -189,7 +189,7 @@ defmodule ExAgent.RunError do
   `:unknown`. Sandbox queries report backend unavailability or a queried
   execution's uncertain outcome as a bounded `:tool_error`.
 
-  A call to a tool with `requires_deferral: true` outside a compatible root
+  A call to a tool with `requires_deferral: true` outside a compatible Frame3
   continuation fails with `{:tool_requires_deferral, name}` and a
   `:not_executed` return. An undeclared tool that dynamically defers there
   has already run and its effect is unconfirmed.

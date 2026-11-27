@@ -1,6 +1,6 @@
 defmodule ExAgent.Continuation.ApprovalRequest do
   @moduledoc stability: :stable
-  @moduledoc candidate_fields: [:call_ref, :permission_rule]
+  @moduledoc candidate_fields: [:call_ref, :permission_rule, :delegation_path]
   @moduledoc """
   A pending tool decision read from a trusted scoped Store by
   `ExAgent.Continuation.pending/2`.
@@ -24,6 +24,9 @@ defmodule ExAgent.Continuation.ApprovalRequest do
   requested the review. The default action, a tool's own approval requirement
   and requests written before rule attribution can leave it `nil`.
 
+  The candidate `:delegation_path` lists the edges from the root to the
+  requesting run. It is empty for a root request.
+
   Ordinary inspection omits `:args`. An authorized review interface can read
   them through `request.args`. Run histories and stored records can also
   contain the original arguments.
@@ -44,7 +47,7 @@ defmodule ExAgent.Continuation.ApprovalRequest do
     :definition,
     :decisions
   ]
-  defstruct @enforce_keys ++ [:expires_at, :call_ref, :permission_rule]
+  defstruct @enforce_keys ++ [:expires_at, :call_ref, :permission_rule, delegation_path: []]
 
   @type decision_kind :: :approve | :edit | :deny
   @type t :: %__MODULE__{
@@ -62,6 +65,7 @@ defmodule ExAgent.Continuation.ApprovalRequest do
           tool_name: String.t(),
           args: map(),
           permission_rule: String.t() | nil,
+          delegation_path: ExAgent.Continuation.delegation_path(),
           definition: %{String.t() => String.t()},
           decisions: [decision_kind()]
         }

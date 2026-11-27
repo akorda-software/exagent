@@ -12,7 +12,7 @@ defmodule ExAgent.Continuation.Capabilities do
   # proofs, state checks and the order of admission checks belong to their callers.
   @rows [
     {:handoff, "Static model-directed handoff", [:agent], {:unsupported, :continuation_handoff}},
-    {:deferral, "Deferred tool result", [:agent], :deferral},
+    {:deferral, "Deferred tool result", @agent_frames, :deferral},
     {:input_guard, "Pure input guardrail", [:agent], :guardrail},
     {:stream_guard, "Pure stream guardrail", [:agent], :guardrail},
     {:output_guard, "Pure final output guardrail", [:agent], :guardrail},

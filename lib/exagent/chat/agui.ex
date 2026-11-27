@@ -41,6 +41,9 @@ defmodule ExAgent.Chat.AGUI do
   items also carry the UTC millisecond `"wakeAt"`. Display these waits as
   status. Recovery or the host settles them independently of client answers
   accepted by `ExAgent.Chat.AGUI.Input.decode/2`.
+  A delegated interrupt carries its path and the child's activity
+  `"messageId"` in `metadata.exagent`. Requested and decided review events
+  carry the same fields for delegated items.
 
   On resume, initialize a new encoder with the same Server run ID. Each
   encoder generates a fresh AG-UI run ID by default. Read after the previous
@@ -272,9 +275,9 @@ defmodule ExAgent.Chat.AGUI do
     end
   end
 
-  defp encode(state, %Event{type: :deferred_result_supplied, payload: %{call_ref: ref}})
+  defp encode(state, %Event{type: :deferred_result_supplied, payload: %{call_ref: ref} = payload})
        when is_binary(ref) do
-    {%{state | pending_tools: MapSet.put(state.pending_tools, ref)}, []}
+    {track_pending_tool(state, delegation_call_ref(state, payload) || ref), []}
   end
 
   defp encode(state, %Event{type: :approval_requested, payload: %{pending: pending}})
@@ -294,15 +297,19 @@ defmodule ExAgent.Chat.AGUI do
           if kind == :timer and ExAgent.Continuation.Record.timestamp?(item[:wake_at]),
             do: item.wake_at
 
-        {kind, id, id_or_nil(item[:call_ref]), id_or_nil(item[:tool]), at}
+        {kind, id, id_or_nil(item[:call_ref]), id_or_nil(item[:tool]), at,
+         delegated_activity(item[:delegation_path])}
       end
 
     items = Enum.uniq_by(items, &elem(&1, 1))
 
     interrupts =
-      Enum.map(items, fn {kind, id, call_ref, _tool, _wake_at} ->
+      Enum.map(items, fn {kind, id, call_ref, _tool, _wake_at, activity} ->
         ref = if MapSet.member?(state.pending_tools, call_ref), do: call_ref
-        optional(%{"id" => id, "reason" => interrupt_reason(kind)}, "toolCallId", ref)
+
+        %{"id" => id, "reason" => interrupt_reason(kind)}
+        |> optional("toolCallId", ref)
+        |> optional("metadata", if(map_size(activity) > 0, do: %{"exagent" => activity}))
       end)
 
     events = requested(items, :approval) ++ requested(items, :input) ++ requested(items, :timer)
@@ -316,7 +323,9 @@ defmodule ExAgent.Chat.AGUI do
       |> optional("approvalId", id_or_nil(payload[:approval_id]))
       |> optional("callRef", id_or_nil(payload[:call_ref]))
       |> optional("tool", id_or_nil(payload[:tool]))
+      |> Map.merge(delegated_activity(payload[:delegation_path]))
 
+    state = track_pending_tool(state, delegation_call_ref(state, payload))
     {state, [approval("decided", value)]}
   end
 
@@ -405,9 +414,7 @@ defmodule ExAgent.Chat.AGUI do
   end
 
   defp activity_content(%{kind: :child_run, id: id, parent_run_id: parent, status: status}) do
-    message = "exagent:child:" <> Base.url_encode64(id, padding: false)
-
-    {message, "exagent.child_run",
+    {child_message_id(id), "exagent.child_run",
      %{"runId" => id, "parentRunId" => parent, "status" => Atom.to_string(status)}}
   end
 
@@ -416,6 +423,42 @@ defmodule ExAgent.Chat.AGUI do
     content = optional(%{"jobId" => id, "status" => Atom.to_string(status)}, "toolName", tool)
     {message, "exagent.job", content}
   end
+
+  defp child_message_id(id), do: "exagent:child:" <> Base.url_encode64(id, padding: false)
+
+  defp delegated_activity([_ | _] = path) do
+    steps =
+      for %{run_id: run, parent_run_id: parent, call_ref: ref, call_id: call, tool_name: tool} <-
+            path,
+          Enum.all?([run, parent, ref, call, tool], &id?/1) do
+        %{
+          "runId" => run,
+          "parentRunId" => parent,
+          "callRef" => ref,
+          "callId" => call,
+          "tool" => tool
+        }
+      end
+
+    case List.last(steps) do
+      %{"runId" => run} -> %{"delegationPath" => steps, "messageId" => child_message_id(run)}
+      nil -> %{}
+    end
+  end
+
+  defp delegated_activity(_), do: %{}
+
+  defp delegation_call_ref(%{server_run_id: root}, %{
+         delegation_path: [%{parent_run_id: root, call_ref: ref} | _]
+       }),
+       do: id_or_nil(ref)
+
+  defp delegation_call_ref(_, _), do: nil
+
+  defp track_pending_tool(state, nil), do: state
+
+  defp track_pending_tool(state, ref),
+    do: %{state | pending_tools: MapSet.put(state.pending_tools, ref)}
 
   defp accepted_output(%{output_text: text}) when is_binary(text) do
     if String.valid?(text), do: {:ok, text, text}, else: :error
@@ -484,11 +527,12 @@ defmodule ExAgent.Chat.AGUI do
 
   defp requested(items, kind) do
     values =
-      for {^kind, id, call_ref, tool, wake_at} <- items do
+      for {^kind, id, call_ref, tool, wake_at, activity} <- items do
         %{"id" => id}
         |> optional("callRef", call_ref)
         |> optional("tool", tool)
         |> optional("wakeAt", wake_at)
+        |> Map.merge(activity)
       end
 
     case values do

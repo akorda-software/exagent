@@ -640,8 +640,8 @@ stay outside the journal.
 
 Set `requires_deferral: true` on a tool whose callback needs an inbox for
 its result. ExAgent checks the selected tool after validating its arguments
-and before approval, dispatch intent and callback. A root agent or Server
-with a Frame 3 continuation can execute it. A volatile run, a delegated child
+and before approval, dispatch intent and callback. A root agent, Server
+or delegated child with a Frame3 continuation can execute it. A volatile run
 or a Composition/Flow leaf rejects it with `{:tool_requires_deferral, name}`
 and a `:not_executed` return. A Server snapshot store alone is insufficient.
 The same check applies when consuming a stream.
@@ -672,6 +672,15 @@ and keeps the effect confirmed. A different result for the same call returns
 the original receipt, even after other items of the inbox were decided.
 A result past the run's deadline returns `{:error, :expired}`.
 `Server.supply_result/4` does the same for a Server's continuation.
+
+A delegated Frame3 approval or deferral appears in the root inbox. Keep the
+item for the root conversation and use its `:definition` to resolve the
+child's tool. The candidate `:delegation_path` lists each parent invocation
+and child run from the root to the requesting agent. The authorizer receives
+the path from the stored record. After the last decision, resume the root
+reference to continue the same child. The child's committed returns and model
+replies remain available after an owner loss, and unconfirmed dispatches
+require reconciliation.
 
 A deferred call in a batch whose other call ended uncertain is listed by
 `pending/2` once that call is reconciled: the reconcile reply reports

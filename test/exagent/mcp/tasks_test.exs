@@ -1,7 +1,7 @@
 defmodule ExAgent.MCP.TasksTest do
   use ExUnit.Case, async: false
 
-  alias ExAgent.{Continuation, Store, TestRepo}
+  alias ExAgent.{Continuation, Coordination, Store, TestRepo}
   alias ExAgent.Continuation.DeferredCall
   alias ExAgent.Coordination.{Composition, Flow}
   alias ExAgent.MCP.Client
@@ -25,6 +25,54 @@ defmodule ExAgent.MCP.TasksTest do
     remote = start_supervised!({Peer, owner: self()})
     start_supervised!({Finch, name: __MODULE__.Pool, pools: %{default: [protocols: [:http1]]}})
     %{remote: remote, store: Store.scoped(backend(context[:backend]), "mcp-tasks")}
+  end
+
+  test "a delegated task creation pauses the Frame3 root and is reconciled by task ID",
+       %{remote: remote, store: store} do
+    install(remote, fn
+      "tools/call", id -> created(id)
+      "tasks/get", id -> completed(id)
+    end)
+
+    {:ok, [tool]} = remote |> connect() |> Client.tools()
+    opts = continuation(store)
+
+    child_refs =
+      opts[:continuation]
+      |> Map.take([:policy, :model_ref, :model_codec])
+      |> Map.put(:definition, ref("child"))
+
+    delegate =
+      Coordination.delegation_tool(agent(tool), name: "delegate", continuation: child_refs)
+
+    invocation = %ToolCall{
+      tool_name: "delegate",
+      tool_call_id: "delegate",
+      args: %{"prompt" => "render"}
+    }
+
+    root =
+      ExAgent.new(
+        model: %TestModel{script: [{:tool_calls, [invocation]}, "root done"]},
+        tools: [delegate]
+      )
+
+    assert {:ok, %{status: :paused, run_id: root_id}} = ExAgent.run(root, "render", opts)
+
+    assert {:ok,
+            [
+              %DeferredCall{
+                kind: :external,
+                meta: %{"task_id" => @task_id},
+                delegation_path: [%{parent_run_id: ^root_id}]
+              } = call
+            ]} = Continuation.pending(store, "run")
+
+    assert ["tools/call"] == Enum.map(tool_requests(remote), &method/1)
+    assert {:ok, %{continuation: reference}} = reconcile(store, call, admin(call, tool))
+    assert {:ok, %{output: "root done", run_id: ^root_id}} = ExAgent.resume(root, reference, opts)
+    assert_received {:tool_return, :succeeded, %{"receipt" => "rendered"}}
+    assert ["tools/call", "tasks/get"] == Enum.map(tool_requests(remote), &method/1)
   end
 
   test "negotiated calls poll once per interval within the live call and project the final result",

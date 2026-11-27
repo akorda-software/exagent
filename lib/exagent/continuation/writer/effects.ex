@@ -325,7 +325,7 @@ defmodule ExAgent.Continuation.Writer.Effects do
             else: intent
 
         intent =
-          if is_nil(run.parent_run_id) and MCPInput.tool?(tool),
+          if MCPInput.tool?(tool),
             do: put_in(intent, ["payload", "mcp_input"], tool.execution_binding),
             else: intent
 
@@ -371,7 +371,15 @@ defmodule ExAgent.Continuation.Writer.Effects do
         do: {run.model_request_id, part.tool_call_id},
         else: {run.model_request_id, part.tool_call_id, active}
 
-    ExecutionScope.contribute(run.execution_scope, identity, input)
+    tool = run.prepared_tools[part.tool_name]
+
+    if part.status == :deferred and is_nil(input) and not is_nil(tool) and
+         ToolBudget.required?(tool, run) do
+      ExecutionScope.retain_uncertain_tool_usage(run.execution_scope, identity)
+    else
+      ExecutionScope.contribute(run.execution_scope, identity, input)
+    end
+
     Writer.handle_call({:outcome, run, part}, nil, s)
   end
 
@@ -391,21 +399,22 @@ defmodule ExAgent.Continuation.Writer.Effects do
   # with no frame outcome, so the batch pauses and the call is never re-invoked.
   def tool_outcome(s, run, %{status: :deferred} = part) do
     {:ok, outcome} = Outcome.deferred(part.content)
+    progress = s.record["execution"]["progress"]
 
-    payload =
-      Checkpoints.worker(s, %{
-        "effect_id" =>
-          Retry.active_id(s.record["execution"], effect_id(run, "tool", part.tool_call_id)),
-        "outcome" => outcome,
-        "snapshot" => s.record["snapshot"],
-        "progress" => s.record["execution"]["progress"]
-      })
-
-    case Checkpoints.tool_command_capacity(s, "outcome", payload) do
-      {:ok, s} ->
-        {reply, s} = Checkpoints.write(s, "outcome", payload)
-        {:reply, Checkpoints.ok(reply), s}
-
+    with {:ok, scope} <- Frame.export_scope(s.scope, progress["runtime"]),
+         runtime = Frame.with_scope(progress["runtime"], scope),
+         payload =
+           Checkpoints.worker(s, %{
+             "effect_id" =>
+               Retry.active_id(s.record["execution"], effect_id(run, "tool", part.tool_call_id)),
+             "outcome" => outcome,
+             "snapshot" => s.record["snapshot"],
+             "progress" => %{progress | "runtime" => runtime}
+           }),
+         {:ok, s} <- Checkpoints.tool_command_capacity(s, "outcome", payload) do
+      {reply, s} = Checkpoints.write(s, "outcome", payload)
+      {:reply, Checkpoints.ok(reply), s}
+    else
       {:error, reason} ->
         {:reply, {:error, reason}, s}
     end
@@ -642,17 +651,17 @@ defmodule ExAgent.Continuation.Writer.Effects do
   # After a crash, check raw results without replaying effects or hooks. A
   # host-supplied result can run its hooks on the first claim after supply.
   defp saved_outcome(record, node, id) do
+    delegation =
+      Frame.child_for(
+        record["execution"]["progress"]["runtime"],
+        node["run_id"],
+        node["model_request_id"],
+        id
+      )
+
     case Frame.outcome(node, id) do
       %Message.Part.ToolReturn{} = part ->
         effect = frame3_effect(record, node, id)
-
-        delegation =
-          Frame.child_for(
-            record["execution"]["progress"]["runtime"],
-            node["run_id"],
-            node["model_request_id"],
-            id
-          )
 
         data =
           case delegation do
@@ -683,7 +692,10 @@ defmodule ExAgent.Continuation.Writer.Effects do
         end
 
       nil ->
-        retry_args(record, node, id)
+        case delegation do
+          {_, child} -> {:delegation, child["call"]["args"]}
+          nil -> retry_args(record, node, id)
+        end
 
       other ->
         other
@@ -698,15 +710,16 @@ defmodule ExAgent.Continuation.Writer.Effects do
          nil <- execution["effects"][id] do
       effect = execution["effects"][original]
       dispatched_args = effect["intent"]["payload"]["args"]
+      approval = "approval-" <> elem(Record.digest([run, request, "approval", call]), 1)
+      reviewed = execution["progress"]["approvals"][approval]
+      prepared_args = reviewed["args"] || dispatched_args
 
       case plan do
         %{"retry_version" => 2, "input_responses" => responses} ->
-          {:retry, dispatched_args, MCPInput.resume(effect["outcome"]["data"]["meta"], responses)}
+          {:retry, prepared_args, MCPInput.resume(effect["outcome"]["data"]["meta"], responses)}
 
         %{"accept_duplicate_risk" => false} ->
-          approval = "approval-" <> elem(Record.digest([run, request, "approval", call]), 1)
-          reviewed = execution["progress"]["approvals"][approval]
-          {:retry, reviewed["args"] || dispatched_args, nil}
+          {:retry, prepared_args, nil}
 
         _ ->
           nil

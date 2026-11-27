@@ -4,6 +4,7 @@ defmodule ExAgent.Event do
                :approval_requested_permission_rule,
                :approval_requested_deferral_kind,
                :approval_requested_timer,
+               :delegated_continuation_pause,
                :child_run_stopped,
                :job_started,
                :tool_call_program_step
@@ -324,9 +325,9 @@ defmodule ExAgent.Event do
   | `:tool_call_started` | `step tool call_ref args args_source` | `args` |
   | `:tool_call_finished` | `step tool call_ref status content content_withheld usage duration_ms duration_measured` | `content` |
   | `:tool_data` | `step call_ref tool part_id name data transient` | `data` |
-  | `:approval_requested` | `continuation pending` (item identifiers, optional candidate `permission_rule` and `deferral_kind` of `:input`, `:external` or `:timer`. Timers carry `:wake_at` in UTC milliseconds.) | — |
-  | `:approval_decided` | `action approval_id call_ref tool continuation` | — |
-  | `:deferred_result_supplied` | `deferral_id call_ref tool status continuation` | — |
+  | `:approval_requested` | `continuation pending` (item identifiers, optional candidate `permission_rule` and `deferral_kind` of `:input`, `:external` or `:timer`. Timers carry `:wake_at` in UTC milliseconds. Delegated Frame3 items carry the candidate `delegation_path`.) | — |
+  | `:approval_decided` | `action approval_id call_ref tool continuation` and candidate `delegation_path` for a delegated request | — |
+  | `:deferred_result_supplied` | `deferral_id call_ref tool status continuation` and candidate `delegation_path` for a delegated call | — |
   | `:run_step_finished` | `step outcome` | — |
   | `:child_run_stopped` (candidate) | `status` (`:succeeded`, `:failed`, `:cancelled` or `:paused`) | — |
   | `:job_started` (candidate) | `job_id tool` | — |
@@ -423,7 +424,7 @@ defmodule ExAgent.Event do
         Enum.map(
           Map.get(data, :pending, []),
           fn item ->
-            fields = [:kind, :id, :run_id, :call_ref, :tool]
+            fields = [:kind, :id, :run_id, :call_ref, :tool, :delegation_path]
 
             cond do
               item[:kind] == :deferred and item[:deferral_kind] == :timer and
@@ -446,13 +447,13 @@ defmodule ExAgent.Event do
   def payload(:approval_decided, data),
     do:
       data
-      |> Map.take([:action, :approval_id, :call_ref, :tool])
+      |> Map.take([:action, :approval_id, :call_ref, :tool, :delegation_path])
       |> Map.put(:continuation, continuation_reference(data[:continuation]))
 
   def payload(:deferred_result_supplied, data),
     do:
       data
-      |> Map.take([:deferral_id, :call_ref, :tool, :status])
+      |> Map.take([:deferral_id, :call_ref, :tool, :status, :delegation_path])
       |> Map.put(:continuation, continuation_reference(data[:continuation]))
 
   def payload(:run_step_finished, data), do: Map.take(data, [:step, :outcome])

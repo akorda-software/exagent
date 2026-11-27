@@ -380,7 +380,7 @@
          {:type, :deferral, 0,
           [
             stability: :stable,
-            candidate_fields: [:call_ref, :wake_at],
+            candidate_fields: [:call_ref, :delegation_path, :wake_at],
             candidate_variants: [:input, :timer]
           ]},
          {:type, :failure, 0, [stability: :stable]},
@@ -552,6 +552,7 @@
           ]},
          {:type, :admin_reply, 0, [stability: :stable]},
          {:type, :continuation_reference, 0, [stability: :stable]},
+         {:type, :delegation_path, 0, [stability: :candidate]},
          {:type, :effect_leaf, 0, [stability: :stable]},
          {:type, :effect_summary, 0, [stability: :stable]},
          {:type, :historical_uncertainty, 0, [stability: :stable]},
@@ -581,6 +582,7 @@
          {:call_ref, nil, :optional, :candidate},
          {:decisions, nil, :required, :stable},
          {:definition, nil, :required, :stable},
+         {:delegation_path, [], :optional, :candidate},
          {:expires_at, nil, :optional, :stable},
          {:id, nil, :required, :stable},
          {:namespace, nil, :required, :stable},
@@ -603,6 +605,7 @@
          {:deferral_id, nil, :required, :stable},
          {:deferred_hash, nil, :required, :stable},
          {:definition, nil, :required, :stable},
+         {:delegation_path, [], :optional, :candidate},
          {:expires_at, nil, :optional, :stable},
          {:id, nil, :required, :stable},
          {:kind, nil, :required, :stable},
@@ -798,7 +801,7 @@
        ],
        candidate_variants: [:approval_requested_deferral_kind,
         :approval_requested_permission_rule, :approval_requested_timer, :child_run_stopped,
-        :job_started, :tool_call_program_step]
+        :delegated_continuation_pause, :job_started, :tool_call_program_step]
      ]},
     {ExAgent.Guardrail,
      [

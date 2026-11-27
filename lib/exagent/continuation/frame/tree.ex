@@ -3,6 +3,7 @@ defmodule ExAgent.Continuation.Frame.Tree do
 
   alias ExAgent.{ExecutionScope, Message}
   alias ExAgent.Continuation.{Record, Retry, ScopeLedger}
+  alias ExAgent.Tool.Identity
 
   def node(frame, run_id) do
     if frame["run_id"] == run_id, do: frame, else: get_in(frame, ["children", run_id, "frame"])
@@ -43,17 +44,59 @@ defmodule ExAgent.Continuation.Frame.Tree do
   def with_scope(frame, scope), do: Map.put(frame, "scope", scope)
 
   def child_record(record, id) do
-    child = record["execution"]["progress"]["runtime"]["children"][id]
+    root = record["execution"]
+    child = root["progress"]["runtime"]["children"][id]
 
     execution =
-      record["execution"]
+      root
       |> Map.merge(Map.take(child, ~w(definition policy model_ref)))
       |> Map.put("run_id", id)
-      |> Map.put("state", if(child["status"] == "completed", do: "completed", else: "ready"))
+      |> Map.put("state", child_state(root, child))
       |> put_in(["progress", "runtime"], child["frame"])
 
     %{record | "execution" => execution, "snapshot" => child["snapshot"]}
     |> Map.put(:trusted_tree_record, record)
+  end
+
+  defp child_state(_, %{"status" => "completed"}), do: "completed"
+  defp child_state(%{"execution_version" => 1, "state" => "pending"}, _), do: "pending"
+  defp child_state(_, _), do: "ready"
+
+  def delegation_path(%{"execution_version" => 1, "run_id" => root} = execution, run_id) do
+    delegation_path(root, run_id, Record.tree_children(execution), [])
+  end
+
+  def delegation_path(_, _), do: []
+
+  def put_delegation_path(map, execution, run_id) do
+    case delegation_path(execution, run_id) do
+      [] -> map
+      path -> Map.put(map, :delegation_path, path)
+    end
+  end
+
+  defp delegation_path(root, root, _, path), do: path
+
+  defp delegation_path(root, run_id, children, path) do
+    case Map.pop(children, run_id) do
+      {%{
+         "parent_run_id" => parent,
+         "parent_request_id" => request,
+         "call" => %{"call_id" => call, "tool_name" => tool}
+       }, remaining} ->
+        step = %{
+          parent_run_id: parent,
+          run_id: run_id,
+          call_ref: Identity.call_ref(parent, request, call),
+          call_id: call,
+          tool_name: tool
+        }
+
+        delegation_path(root, parent, remaining, [step | path])
+
+      _ ->
+        []
+    end
   end
 
   def node_scope_matches?(own, scope, id) do

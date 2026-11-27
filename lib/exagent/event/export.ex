@@ -27,8 +27,8 @@ defmodule ExAgent.Event.Export do
          program_call_ref program_step effect)a,
     tool_data: ~w(step call_ref tool part_id name data transient)a,
     approval_requested: [:continuation, :pending],
-    approval_decided: ~w(action approval_id call_ref tool continuation)a,
-    deferred_result_supplied: ~w(deferral_id call_ref tool status continuation)a,
+    approval_decided: ~w(action approval_id call_ref tool continuation delegation_path)a,
+    deferred_result_supplied: ~w(deferral_id call_ref tool status continuation delegation_path)a,
     server_request_queued: [:position],
     server_stopped: [:reason],
     session_started: [:first, :persistence],
@@ -130,14 +130,37 @@ defmodule ExAgent.Event.Export do
     if not List.improper?(items) do
       for item <- items,
           is_non_struct_map(item),
-          do: project(item, ~w(kind id run_id call_ref tool permission_rule)a)
+          do:
+            project(
+              item,
+              ~w(kind id run_id call_ref tool permission_rule deferral_kind wake_at delegation_path)a
+            )
     end
   end
+
+  defp field(:delegation_path, path) when is_list(path) do
+    if not List.improper?(path) and Enum.count_until(path, 257) <= 256 do
+      for step <- path,
+          is_non_struct_map(step),
+          do: project(step, ~w(parent_run_id run_id call_ref call_id tool_name)a)
+    end
+  end
+
+  defp field(:wake_at, value), do: if(ExAgent.Continuation.Record.timestamp?(value), do: value)
 
   defp field(:usage, map) when is_non_struct_map(map), do: export_usage(map)
 
   defp field(key, _)
-       when key in [:persistence, :partial, :error, :retention, :continuation, :pending, :usage],
+       when key in [
+              :persistence,
+              :partial,
+              :error,
+              :retention,
+              :continuation,
+              :pending,
+              :usage,
+              :delegation_path
+            ],
        do: nil
 
   defp field(key, value)
@@ -176,9 +199,10 @@ defmodule ExAgent.Event.Export do
         measurement: [:erlang_external_term],
         via: [:handoff, :model_handoff],
         kind: ~w(agent human approval deferred)a,
+        deferral_kind: ~w(input external timer)a,
         status: ~w(ok error applied confirmed unconfirmed succeeded paused failed running
                    cancelled cancelled_before_start uncertain deferred tool_error validation_error
-                   denied unknown not_executed)a
+                   denied unknown not_executed input)a
       ] do
     values = labels ++ Enum.map(labels, &Atom.to_string/1)
     defp field(unquote(key), value) when value in unquote(values), do: value
@@ -196,7 +220,7 @@ defmodule ExAgent.Event.Export do
   defp field(key, value) when key in [:from, :to, :handoff_target],
     do: if(ExAgent.Handoff.id?(value), do: value)
 
-  defp field(key, value) when key in ~w(name tool id run_id root_run_id
+  defp field(key, value) when key in ~w(name tool id run_id root_run_id call_id tool_name
         parent_run_id model_request_id attempt_id correction_id part_id
         approval_id deferral_id record_id)a and is_binary(value) do
     if String.valid?(value), do: value

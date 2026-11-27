@@ -6,7 +6,8 @@ defmodule ExAgent.Chat.InputForm do
   **Stability — Stable.**
 
   Load the call from the authorized Server and resolve the agent and tool
-  for its saved definition. `present/2` runs the agent's tool-output guards
+  for its saved definition. For a delegated call, use the child definition
+  from the root's inbox item. `present/2` runs the agent's tool-output guards
   on the form requests and returns form and field descriptors for display.
   The projection omits the peer's opaque state and the tool arguments.
   Render the strings as text.

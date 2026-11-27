@@ -30,11 +30,14 @@ defmodule ExAgent.Continuation do
   diagnostics only; its fields are not a compatibility contract. Recovery
   operations also receive the exact data proposal as `:payload`. The
   `:leaf` of an effect comes from its saved node, and `:definition` and
-  `:policy` without a leaf qualifier retain their existing scope. Only the
-  bounded string actor ID is persisted, never the actor context or callback.
+  `:policy` without a leaf qualifier retain their existing scope. The candidate
+  `:delegation_path` identifies a delegated Frame3 destination on the root
+  record. The bounded string actor ID is the only part of the actor
+  context that is persisted.
   """
   alias ExAgent.{Catalog, Handoff, Options, Retention, Store, Tool}
   alias ExAgent.Continuation.{ApprovalRequest, Approval, DeferredCall, Deferral, Frame}
+  alias ExAgent.Continuation.Frame.Tree
   alias ExAgent.Continuation.{HandoffCatalog, HandoffJournal, ModelRecovery, Outcome}
   alias ExAgent.Continuation.{Record, Retry, ToolEvidence}
   alias ExAgent.Continuation.ToolRecovery
@@ -53,6 +56,18 @@ defmodule ExAgent.Continuation do
           required(:run_id) => String.t(),
           optional(:attempt_id) => String.t() | nil
         }
+
+  @typedoc stability: :candidate
+  @typedoc "Delegation edges from the root to the requesting agent, in traversal order."
+  @type delegation_path :: [
+          %{
+            parent_run_id: String.t(),
+            run_id: String.t(),
+            call_ref: String.t(),
+            call_id: String.t(),
+            tool_name: String.t()
+          }
+        ]
 
   @doc false
   defdelegate stored_status(state), to: RunHeader
@@ -393,7 +408,8 @@ defmodule ExAgent.Continuation do
   only when every item is resolved. Each item carries a `:call_ref` for
   correlation and a fresh `:operation_id`. Keep the item server-side and pass
   it unchanged to `decide/4` or `supply_result/4`, also when retrying after a
-  lost reply.
+  lost reply. A delegated item also carries the path from the root and the
+  definition of the agent that owns the tool.
 
   Returns `{:ok, []}` for a run with nothing to resolve. A deferred call that a
   cancellation left unconfirmed is listed while the run is `:uncertain`.
@@ -421,6 +437,7 @@ defmodule ExAgent.Continuation do
             tool_name: approval["tool_name"],
             args: approval["args"],
             permission_rule: approval["permission_rule"],
+            delegation_path: Tree.delegation_path(execution, approval["run_id"]),
             definition: approval["definition"],
             decisions: decisions(record, approval)
           }
@@ -451,7 +468,8 @@ defmodule ExAgent.Continuation do
             kind: String.to_existing_atom(data["kind"]),
             meta: data["meta"],
             deferred_hash: hash,
-            definition: record["execution"]["definition"]
+            delegation_path: Tree.delegation_path(execution, run_id),
+            definition: definition_at(execution, run_id, "definition")
           }
         end
 
@@ -468,13 +486,15 @@ defmodule ExAgent.Continuation do
 
     approvals =
       for {key, a} <- open_approvals(record) do
-        item = %{
-          kind: :approval,
-          id: key,
-          run_id: a["run_id"],
-          call_ref: ToolEvidence.approval_call_ref(execution, a),
-          tool: a["tool_name"]
-        }
+        item =
+          %{
+            kind: :approval,
+            id: key,
+            run_id: a["run_id"],
+            call_ref: ToolEvidence.approval_call_ref(execution, a),
+            tool: a["tool_name"]
+          }
+          |> Tree.put_delegation_path(execution, a["run_id"])
 
         if rule = a["permission_rule"], do: Map.put(item, :permission_rule, rule), else: item
       end
@@ -483,14 +503,16 @@ defmodule ExAgent.Continuation do
       for {key, %{"intent" => intent, "outcome" => outcome}} <- open_deferrals(record) do
         {run_id, call_ref} = ToolEvidence.effect_call_identity(execution, key, intent)
 
-        item = %{
-          kind: :deferred,
-          deferral_kind: String.to_existing_atom(outcome["data"]["kind"]),
-          id: key,
-          run_id: run_id,
-          call_ref: call_ref,
-          tool: intent["payload"]["tool_name"]
-        }
+        item =
+          %{
+            kind: :deferred,
+            deferral_kind: String.to_existing_atom(outcome["data"]["kind"]),
+            id: key,
+            run_id: run_id,
+            call_ref: call_ref,
+            tool: intent["payload"]["tool_name"]
+          }
+          |> Tree.put_delegation_path(execution, run_id)
 
         if at = outcome["data"]["wake_at"], do: Map.put(item, :wake_at, at), else: item
       end
@@ -882,7 +904,11 @@ defmodule ExAgent.Continuation do
   defp decision_command(record, request, :cancel, _tool, _replay?) do
     approval = stored_approval(record, request) || %{}
 
-    {:ok, :cancel, %{}, %{call_id: approval["call_id"], tool_name: approval["tool_name"]}}
+    fields =
+      %{call_id: approval["call_id"], tool_name: approval["tool_name"]}
+      |> Tree.put_delegation_path(record["execution"], approval["run_id"])
+
+    {:ok, :cancel, %{}, fields}
   end
 
   defp decision_command(record, request, decision, tool, replay?) do
@@ -1078,14 +1104,7 @@ defmodule ExAgent.Continuation do
            authorize(
              opts,
              :supply_result,
-             target(record, call.id, record["revision"], call.operation_id, %{
-               run_id: intent["payload"]["run_id"],
-               call_id: intent["call_id"],
-               tool_name: intent["payload"]["tool_name"],
-               original_args: intent["payload"]["args"],
-               args: intent["payload"]["args"],
-               result: %{status: :input, content: responses}
-             })
+             supply_target(record, call, intent, %{status: :input, content: responses})
            ) do
       payload = %{
         "effect_id" => call.deferral_id,
@@ -1124,14 +1143,7 @@ defmodule ExAgent.Continuation do
            authorize(
              opts,
              :supply_result,
-             target(record, call.id, record["revision"], call.operation_id, %{
-               run_id: intent["payload"]["run_id"],
-               call_id: intent["call_id"],
-               tool_name: intent["payload"]["tool_name"],
-               original_args: intent["payload"]["args"],
-               args: intent["payload"]["args"],
-               result: %{status: part.status, content: part.content}
-             })
+             supply_target(record, call, intent, %{status: part.status, content: part.content})
            ) do
       command(call.record_id, call.operation_id, "supply_result", actor_id, payload)
       |> then(&Store.transition(store, :agent, call.id, expected!(record, call), &1))
@@ -1140,6 +1152,26 @@ defmodule ExAgent.Continuation do
   end
 
   def supply_result(_, _, _, _), do: {:error, {:invalid_result, :unsupported_result}}
+
+  defp supply_target(record, call, intent, result) do
+    execution = record["execution"]
+    payload = intent["payload"]
+    run_id = payload["run_id"]
+
+    target(record, call.id, record["revision"], call.operation_id, %{
+      run_id: run_id,
+      call_id: intent["call_id"],
+      tool_name: payload["tool_name"],
+      definition: definition_at(execution, run_id, "definition"),
+      policy: definition_at(execution, run_id, "policy"),
+      original_args: payload["args"],
+      args: payload["args"],
+      result: result
+    })
+  end
+
+  defp definition_at(execution, run_id, key),
+    do: Record.tree_children(execution)[run_id][key] || execution[key]
 
   defp check_input_result(%{"outcome" => %{"data" => %{"kind" => "timer"}}}),
     do: {:error, {:invalid_result, :input_not_supported}}
@@ -1867,6 +1899,7 @@ defmodule ExAgent.Continuation do
       },
       fields
     )
+    |> Tree.put_delegation_path(e, fields[:run_id])
   end
 
   defp authorize(opts, operation, target) do

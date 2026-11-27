@@ -17,7 +17,6 @@ defmodule ExAgent.Continuation.Transition.Inbox do
     Budget,
     Deferral,
     Frame,
-    GuardrailEvidence,
     Outcome,
     Record,
     Retry
@@ -126,22 +125,18 @@ defmodule ExAgent.Continuation.Transition.Inbox do
              part.tool_name === intent["payload"]["tool_name"] and
              Atom.to_string(part.status) == p["outcome"]["status"],
          runtime = e["progress"]["runtime"],
-         run_id = intent["payload"]["run_id"],
+         {:ok, run_id, request} <- Retry.location(e, p["effect_id"]),
          call_id = part.tool_call_id,
-         %{"outcomes" => outcomes} = node when not is_map_key(outcomes, call_id) <-
+         %{"cursor" => "batch", "model_request_id" => ^request, "outcomes" => outcomes} = node
+         when not is_map_key(outcomes, call_id) <-
            Frame.node(runtime, run_id),
          runtime =
            Frame.put_node(runtime, run_id, put_in(node, ["outcomes", call_id], p["result"])),
          :ok <- Frame.validate(runtime) do
-      outcome =
-        if is_integer(Deferral.wake_at(effect)) or GuardrailEvidence.reconciled_phase(e) == "raw",
-          do: put_in(p["outcome"], ~w(data supplied_revision), r["revision"] + 1),
-          else: p["outcome"]
-
       r =
         Checkpoints.save_outcome(r, %{
           "effect_id" => p["effect_id"],
-          "outcome" => outcome,
+          "outcome" => put_in(p["outcome"], ~w(data supplied_revision), r["revision"] + 1),
           "snapshot" => r["snapshot"],
           "progress" => Map.put(e["progress"], "runtime", runtime)
         })
