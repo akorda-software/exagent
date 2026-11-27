@@ -21,6 +21,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   invalid configuration and accepts a local atom as `:name`. It registers
   under the module by default. [Migration](guides/migration.md#validate-reqllm-maintenance-at-startup)
 
+- The release gate reports metadata, companion dependency and Hex TAR
+  blockers together. Local preparation now requires the verified Elixir
+  and Hex toolchain. RC tags can run the GitHub checks and retain preview
+  artifacts. Stable GitHub releases trigger Hex publication.
+  [Release procedure](https://github.com/akorda-software/exagent/blob/main/docs/development/releasing.md#lanzar-la-versión-oficial)
+
 - Generated chat adoption fixes. With `child_events: :all`, a C7 Server
   reports the candidate lifecycle of each executed delegate. A
   `projection: :chat` page restores the transcript, cursors and active

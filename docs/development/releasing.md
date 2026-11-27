@@ -84,32 +84,39 @@ moduledocs sin alterar el comportamiento publicado. Nunca se usa `--replace`.
    afectados. Para versión/prosa/workflow, ejecutar guards, formato, docs y TAR.
    Documentar qué pruebas cubren cada fuente. No reabrir R9 ni añadir proveedores
    pagados a la publicación.
-2. Mantener alineados `@version` en `mix.exs`, el encabezado de release en
-   `docs/changelog.md`, las guías de instalación y el footer. Para esta salida
-   están preparados como2.0.0. Comprobar localmente:
+2. Mantener alineados `@version` en `mix.exs`, el primer encabezado de
+   release en `docs/changelog.md` y las notas en `.github/release-notes-vX.Y.Z.md`,
+   con el título `# ExAgent X.Y.Z`. Revisar los avisos de pre-release en
+   README, getting started y estado para una versión estable. Los paquetes
+   compañeros conservan su propia versión y changelog. Su dependencia local
+   debe apuntar a este checkout y sus requisitos Hex deben admitir la versión.
+   Comprobar con Elixir y Hex ya preparados.
 
    ```bash
    python3 test/support/release_workflow_test.py
-   python3 bin/release-check v2.0.0 --prepare
+   python3 bin/release-check v3.0.0 --prepare
    ```
 
-   `--prepare` valida metadatos; no demuestra un tag ni autoriza publicar.
+   `--prepare` lee el checkout y construye el TAR offline antes de crear el
+   tag. Inspecciona el archivo real y enumera los bloqueos. Para conservar
+   un TAR validado, añade `--output /ruta/exagent.tar`.
 3. Comitear y pushear la preparación directamente en `main`. La versión
    oficial debe incluir el workflow y corresponder a un commit ya integrado.
-4. Crear un tag `v2.0.0` sobre ese commit y pushearlo, sin mover un tag existente.
+4. Crear el tag de la versión sobre ese commit y pushearlo, sin mover un tag existente.
    Un push del tag por sí solo no publica en Hex.
-5. Opcional: ejecutar **Publish official release to Hex** desde Actions, indicando
-   el tag. La ejecución manual compila y prepara los artefactos, sin publicar.
-   Equivalente: `gh workflow run release.yml --repo akorda-software/exagent --ref main -f tag=v2.0.0`.
-6. Publicar en GitHub una release para ese tag, con **prerelease desactivado**.
-   Publicar una release borrador dispara entonces el flujo automáticamente.
-   Las notas propuestas están en
-   [el borrador de v2](https://github.com/akorda-software/exagent/blob/main/.github/release-notes-v2.0.0.md).
+5. Opcionalmente, ejecutar **Publish official release to Hex** desde Actions
+   con un tag estable o `vX.Y.Z-rc.N`. La ejecución manual compila y prepara
+   los artefactos para revisión.
+   Por ejemplo, `gh workflow run release.yml --repo akorda-software/exagent --ref main -f tag=v3.0.0-rc.1`.
+6. Para publicar en Hex, publicar en GitHub la release del tag estable con
+   **prerelease desactivado** y el contenido de sus notas de release.
 
-El workflow escucha `release: published`; omite borradores/prereleases y rechaza
-tags con sufijos o versiones no canónicas. La selección del tag pasa por una
-variable de entorno, sin interpolar su texto dentro de código shell. Comprueba
-tag exacto, versión, notas, introducciones actuales y pertenencia a `origin/main`.
+El workflow escucha `release: published` y comprueba que el flag de prerelease
+coincida con el sufijo `-rc.N`. Tanto la ejecución manual como el evento de
+prerelease conservan el TAR y la documentación como artefactos.
+El paso con la clave de Hex solo se ejecuta para una release estable.
+El tag se pasa por una variable de entorno. El gate exige el tag exacto,
+un checkout limpio y pertenencia a `origin/main`.
 Ver [eventos release de GitHub](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#release).
 
 ## Qué comprueba GitHub

@@ -1,59 +1,185 @@
 #!/usr/bin/env python3
-"""Check release metadata; strict mode also binds it to a merged stable tag."""
+"""Check release metadata and build an offline Hex TAR for a stable or RC tag."""
 
 import argparse
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
-from pathlib import Path
+import tempfile
+from pathlib import Path, PurePosixPath
+
+SCRIPT = Path(__file__).resolve()
+sys.path.insert(0, str(SCRIPT.parents[1] / "test/support"))
+from package_match import package
 
 
-def fail(message):
-    raise ValueError(message)
+NUMBER = r"(?:0|[1-9][0-9]*)"
+TAG = re.compile(rf"v(?P<version>{NUMBER}\.{NUMBER}\.{NUMBER}(?P<rc>-rc\.{NUMBER})?)")
+DOCUMENTED_VERSION = r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
+RELEASE_HEADING = re.compile(rf"^## \[({DOCUMENTED_VERSION})\](?:[ \t]+.*)?$", re.MULTILINE)
+COMPANION_HEADING = re.compile(rf"^## ({DOCUMENTED_VERSION})(?:[ \t]+.*)?$", re.MULTILINE)
+LEGACY_TEXT = re.compile(
+    r"unreleased (?:v2|consolidation)|nominal (?:package )?version|"
+    r"nominal v#|no version has been bumped", re.IGNORECASE
+)
+PRERELEASE_TEXT = re.compile(
+    rf"\buntil\s+(?:v?{DOCUMENTED_VERSION}\s+is\s+on\s+Hex|the\s+release\s+gates\s+pass)\b"
+    rf"|^##[ \t]+v?{DOCUMENTED_VERSION}[ \t]+in development\b"
+    r"|\b(?:this\s+checkout\s+targets|in\s+development\s+and\s+not\s+published)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+RELEASE_DOCS = {"README.md", "docs/guides/getting-started.md", "docs/status.md"}
+EXCLUDED_PACKAGE_FILES = {
+    "durable_oban.exs",
+    "framework_evals.exs",
+    "framework_scenarios.exs",
+    "testing_audit_harness.exs",
+    "zai_anthropic.exs",
+}
 
 
 def git(*args):
     result = subprocess.run(["git", *args], text=True, capture_output=True)
     if result.returncode:
-        fail(f"git {' '.join(args)} failed: {result.stderr.strip()}")
+        raise ValueError(f"git {' '.join(args)} failed: {result.stderr.strip()}")
     return result.stdout.strip()
 
 
-def check(tag, prepare=False):
-    if not re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag):
-        fail("Use a stable tag vMAJOR.MINOR.PATCH, without prerelease/build suffixes.")
-    version = tag[1:]
-    mix = Path("mix.exs").read_text()
-    versions = re.findall(r'^\s*@version\s+"([^"]+)"\s*$', mix, re.MULTILINE)
-    if versions != [version]:
-        fail(f"Tag {tag} must match the single @version in mix.exs.")
-    changelog = Path("docs/changelog.md").read_text()
-    if not re.search(rf"^## \[{re.escape(version)}\](?:\s.*)?$", changelog, re.MULTILINE):
-        fail(f"docs/changelog.md needs a release heading ## [{version}].")
+def read(path, problems):
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        problems.append(f"Cannot read {path}.")
+        return ""
 
-    # Inspect current introductions, not dated historical acceptance records.
-    stale = re.compile(
-        r"unreleased (?:v2|consolidation)|nominal (?:package )?version|"
-        r"nominal v#|no version has been bumped", re.IGNORECASE
-    )
+
+def check_docs(tag, version, prerelease, problems):
+    mix = read("mix.exs", problems)
+    versions = re.findall(r'^[ \t]*@version[ \t]+"([^"]+)"[ \t]*$', mix, re.MULTILINE)
+    if versions != [version]:
+        problems.append(f"Tag {tag} must match the single @version in mix.exs.")
+    if LEGACY_TEXT.search(mix):
+        problems.append("Update the candidate/nominal-version documentation footer in mix.exs.")
+
+    changelog = read("docs/changelog.md", problems)
+    releases = RELEASE_HEADING.findall(changelog)
+    if releases[:1] != [version] or releases.count(version) != 1:
+        latest = releases[0] if releases else "none"
+        problems.append(
+            f"docs/changelog.md needs one release heading ## [{version}] as its first release "
+            f"heading (found {latest} first)."
+        )
+    else:
+        unreleased = ("\n" + changelog).partition("\n## [Unreleased]\n")[2].split("\n## ", 1)[0]
+        if re.search(rf"^Target:[ \t]+\*\*{re.escape(version)}\*\*", unreleased, re.MULTILINE):
+            problems.append(f"docs/changelog.md still targets {version} under ## [Unreleased].")
+
+    notes_path = Path(f".github/release-notes-{tag}.md")
+    if not notes_path.is_file():
+        problems.append(f"Missing {notes_path}.")
+    else:
+        title, _, body = read(notes_path, problems).lstrip().partition("\n")
+        if title.rstrip() != f"# ExAgent {version}" or not body.strip():
+            problems.append(f"{notes_path} needs the heading # ExAgent {version} and release notes.")
+
     for name in ["README.md", "docs/home.md", "docs/README.md", "docs/status.md",
                  "docs/guides/getting-started.md", "docs/guides/agents.md",
                  "docs/guides/migration.md"]:
-        introduction = "\n".join(Path(name).read_text().splitlines()[:20])
-        if stale.search(introduction):
-            fail(f"Update the candidate/nominal-version introduction in {name}.")
-    if stale.search(mix):
-        fail("Update the candidate/nominal-version documentation footer in mix.exs.")
+        document = read(name, problems)
+        introduction = "\n".join(document.splitlines()[:20])
+        if LEGACY_TEXT.search(introduction):
+            problems.append(f"Update the candidate/nominal-version introduction in {name}.")
+        if not prerelease and name in RELEASE_DOCS:
+            current = document.split("\n## Published releases\n", 1)[0] if name == "docs/status.md" else document
+            lines = sorted({current.count("\n", 0, match.start()) + 1
+                            for match in PRERELEASE_TEXT.finditer(current)})
+            if lines:
+                locations = ", ".join(f"{name}:{line}" for line in lines)
+                problems.append(f"Update the pre-release text in {locations}.")
 
+
+def run_elixir(label, *args):
+    env = dict(os.environ, MIX_ENV="dev", MIX_TARGET="host", EXAGENT_OFFLINE="1", HEX_OFFLINE="1")
+    for name in ("MIX_EXS", "MIX_PATH", "MIX_INSTALL_RESTORE_PROJECT_DIR", "MIX_TEST_PARTITION",
+                 "EXAGENT_DASHBOARD_HEX", "HEX_API_KEY"):
+        env.pop(name, None)
+    result = subprocess.run(["elixir", *args], env=env, stdin=subprocess.DEVNULL,
+                            text=True, capture_output=True)
+    if result.returncode:
+        raise ValueError(f"{label} exited {result.returncode}: {(result.stderr or result.stdout).strip()}")
+
+
+def check_projects(version, receipt, problems):
+    paths = [Path("dashboard"), *sorted(path for path in Path("integrations").glob("*") if path.is_dir())]
+    try:
+        run_elixir("Mix project inspection", str(SCRIPT.with_name("lib") / "release_projects.exs"),
+                   version, receipt, *paths)
+        projects = json.loads(receipt.read_text(encoding="utf-8"))
+    except (ValueError, OSError) as error:
+        problems.append(f"Cannot verify Mix projects: {error}")
+        return
+
+    if projects["core"] != version:
+        problems.append(f"mix.exs project version {projects['core']!r} does not match {version}.")
+
+    for project in projects["companions"]:
+        folder = Path(project["path"])
+        changelog = folder / "CHANGELOG.md"
+        text = read(changelog, problems)
+        headings = [RELEASE_HEADING.match(line) or COMPANION_HEADING.match(line)
+                    for line in text.splitlines()]
+        latest = next((heading[1] for heading in headings if heading), None)
+        if latest is None or latest != project["version"]:
+            problems.append(f"{changelog} first release heading {latest!r} must match "
+                            f"{folder / 'mix.exs'} version {project['version']!r}.")
+        problems.extend(f"{folder / 'mix.exs'} {error}" for error in project["errors"])
+
+
+def check_tar(path, problems):
+    try:
+        run_elixir("mix hex.build", "-e",
+                   "Application.put_env(:req_llm, :load_dotenv, false); Mix.CLI.main(System.argv())",
+                   "--", "hex.build", "--output", path)
+        _, _, contents = package(path)
+    except (ValueError, OSError) as error:
+        problems.append(f"Cannot verify Hex TAR: {error}")
+        return
+
+    excluded = sorted(name for name in contents if PurePosixPath(name).name in EXCLUDED_PACKAGE_FILES)
+    if excluded:
+        problems.append(f"Hex TAR contains excluded files: {', '.join(excluded)}.")
+
+
+def check(tag, prepare=False, output=None):
+    match = TAG.fullmatch(tag)
+    if match is None:
+        raise ValueError("Use a tag vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N.")
+    version = match["version"]
+    prerelease = match["rc"] is not None
     commit = git("rev-parse", "HEAD")
     if not prepare:
         if git("status", "--porcelain"):
-            fail("The release checkout must be clean.")
+            raise ValueError("The release checkout must be clean.")
         if git("rev-parse", f"refs/tags/{tag}^{{commit}}") != commit:
-            fail("The selected tag must identify the checked-out commit.")
+            raise ValueError("The selected tag must identify the checked-out commit.")
         git("merge-base", "--is-ancestor", commit, "refs/remotes/origin/main")
-    return {"tag": tag, "version": version, "commit": commit,
+
+    problems = []
+    check_docs(tag, version, prerelease, problems)
+    with tempfile.TemporaryDirectory(prefix="exagent-release-check-") as directory:
+        temporary = Path(directory)
+        tar = temporary / "exagent.tar"
+        check_projects(version, temporary / "projects.json", problems)
+        check_tar(tar, problems)
+        if problems:
+            raise ValueError("\n".join(problems))
+        if output is not None:
+            shutil.copyfile(tar, output)
+
+    return {"tag": tag, "version": version, "commit": commit, "prerelease": prerelease,
             "mode": "metadata-only" if prepare else "merged-tag"}
 
 
@@ -61,12 +187,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tag")
     parser.add_argument("--prepare", action="store_true",
-                        help="Check metadata before commit/tag; does not approve publication")
+                        help="Check metadata and TAR before commit/tag, without approving publication")
+    parser.add_argument("--output", type=Path, help="Keep the verified TAR at this path")
     args = parser.parse_args()
     try:
-        print(json.dumps(check(args.tag, args.prepare), sort_keys=True))
+        print(json.dumps(check(args.tag, args.prepare, args.output), sort_keys=True))
     except (ValueError, OSError) as error:
-        print(f"Release check failed: {error}", file=sys.stderr)
+        for line in str(error).splitlines():
+            print(f"Release check failed: {line}", file=sys.stderr)
         return 1
     return 0
 

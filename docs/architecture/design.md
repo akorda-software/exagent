@@ -119,6 +119,8 @@ Criterios para congelar la 3.0.0:
   persistidos versionados y documentación que separa lo probado de lo futuro.
   Al particionar, el gate del paquete compara miembros, cabeceras y metadatos
   de Hex aunque el sistema de archivos enumere las rutas en otro orden.
+  G4 comprueba los metadatos de la versión y el inventario del TAR de Hex.
+  Las candidatas `-rc.N` pasan por la misma verificación de paquete y tag.
 
 ## 3. Mapa de módulos y estabilidad
 
@@ -4010,6 +4012,23 @@ Reabrir uno exige una entrada en el registro de decisiones.
   las filas de Store y Memory de 2.3.0. Las pruebas de Igniter comprueban
   los pines v2 y v3 y el nombre reservado. Un BEAM sin IDNA comprueba el
   diagnóstico. Las pruebas OTP cubren arranque, rechazo y registros locales.
+
+### 2026-11-27 — Comprobación de release y candidatas (G4)
+
+- **Problema.** El gate se detenía en el primer error y no comprobaba las
+  notas, los requisitos de los compañeros ni los archivos dentro del TAR.
+- **Decisión.** `--prepare` reúne los diagnósticos de documentación,
+  proyectos Mix y paquete. Los compañeros conservan su versionado y
+  comprueban su propio changelog. Mix valida la dependencia del núcleo
+  para el checkout y el perfil Hex del dashboard. El gate inspecciona el
+  TAR recién construido y devuelve los miembros excluidos por nombre.
+- **Impacto.** El chequeo local requiere Elixir y Hex. El workflow conserva
+  ese TAR y admite tags `-rc.N` con el flag de candidata. Los previews y las
+  candidatas verifican los artefactos. La publicación automática sigue
+  reservada a los eventos de release estable.
+  [Procedimiento de publicación](../development/releasing.md#lanzar-la-versión-oficial)
+- **Evidencia.** El fixture de `101382b` verifica la lista completa de
+  bloqueos y un segundo chequeo con metadatos y empaquetado simulados.
 
 ### 2026-11-27 — Correcciones de QA-w34a
 

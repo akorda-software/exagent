@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing stable tag to preview; manual runs never publish
+        description: Existing stable or RC tag to preview (manual runs never publish)
         required: true
         type: string
 
@@ -25,8 +25,7 @@ jobs:
   release:
     if: >-
       github.repository == 'akorda-software/exagent' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (!github.event.release.prerelease && !github.event.release.draft))
+      (github.event_name == 'workflow_dispatch' || !github.event.release.draft)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -36,24 +35,37 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Validate version, release documentation and main ancestry
-        id: metadata
-        env:
-          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
-        run: |
-          python3 bin/release-check "$RELEASE_TAG" > "$RUNNER_TEMP/release.json"
-          cat "$RUNNER_TEMP/release.json"
-          printf 'tag=%s\n' "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
-          printf 'version=%s\n' "$(jq -r .version "$RUNNER_TEMP/release.json")" >> "$GITHUB_OUTPUT"
-
       - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
         with:
           otp-version: "29.0.5"
           elixir-version: "1.20.0"
 
-      - name: Select the verified Hex client and resolve dependencies
+      - name: Select the verified Hex client
+        working-directory: ${{ runner.temp }}
+        run: mix local.hex 2.5.1 --force
+
+      - name: Validate release metadata, main ancestry and Hex TAR
+        id: metadata
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          RELEASE_EVENT_PRERELEASE: ${{ toJSON(github.event.release.prerelease) }}
+          EXAGENT_DOCS_SOURCE_REF: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
-          mix local.hex 2.5.1 --force
+          artifact="$RUNNER_TEMP/exagent-release"
+          mkdir "$artifact"
+          python3 bin/release-check "$RELEASE_TAG" --output "$artifact/exagent.tar" > "$artifact/release.json"
+          cat "$artifact/release.json"
+          prerelease=$(jq -er '.prerelease | tostring' "$artifact/release.json")
+          if [[ "$GITHUB_EVENT_NAME" == release && "$prerelease" != "$RELEASE_EVENT_PRERELEASE" ]]; then
+            echo 'The GitHub prerelease flag must match the release tag.' >&2
+            exit 1
+          fi
+          printf 'tag=%s\n' "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\n' "$(jq -er .version "$artifact/release.json")" >> "$GITHUB_OUTPUT"
+          printf 'prerelease=%s\n' "$prerelease" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve locked dependencies
+        run: |
           elixir -e 'Application.put_env(:req_llm, :load_dotenv, false); Mix.CLI.main(System.argv())' -- deps.get --check-locked
 
       - name: Compile the library and generate strict documentation
@@ -64,13 +76,8 @@ jobs:
           elixir -e 'Application.put_env(:req_llm, :load_dotenv, false); Mix.CLI.main(System.argv())' -- docs --warnings-as-errors
           python3 test/support/documentation_site.py doc
 
-      - name: Build and inspect the release package without credentials
-        env:
-          EXAGENT_DOCS_SOURCE_REF: ${{ steps.metadata.outputs.tag }}
+      - name: Check package isolation without credentials
         run: |
-          mkdir "$RUNNER_TEMP/exagent-release"
-          cp "$RUNNER_TEMP/release.json" "$RUNNER_TEMP/exagent-release/"
-          elixir -e 'Application.put_env(:req_llm, :load_dotenv, false); Mix.CLI.main(System.argv())' -- hex.build --output "$RUNNER_TEMP/exagent-release/exagent.tar"
           elixir test/support/package_acceptance_isolation.exs "$RUNNER_TEMP/exagent-release/exagent.tar"
           cd "$RUNNER_TEMP/exagent-release"
           sha256sum exagent.tar > exagent.tar.sha256
@@ -84,7 +91,7 @@ jobs:
             doc
 
       - name: Publish package and documentation to Hex
-        if: github.event_name == 'release'
+        if: github.event_name == 'release' && steps.metadata.outputs.prerelease == 'false'
         env:
           HEX_API_KEY: ${{ secrets.HEX_API_KEY }}
           EXAGENT_DOCS_SOURCE_REF: ${{ steps.metadata.outputs.tag }}
@@ -113,7 +120,7 @@ jobs:
           esac
 
       - name: Verify the published package bytes and versioned documentation
-        if: github.event_name == 'release'
+        if: github.event_name == 'release' && steps.metadata.outputs.prerelease == 'false'
         env:
           RELEASE_VERSION: ${{ steps.metadata.outputs.version }}
         run: |

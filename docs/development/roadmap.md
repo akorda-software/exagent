@@ -1961,8 +1961,13 @@ plantillas coinciden con main. Recibo en
   La suite opt-in de multimedia cualificó tres operaciones OpenAI y Files API
   de Anthropic. Vertex OCR necesita credenciales regionales.
   [Matriz multimedia](../guides/models-and-limits.md#qualify-media-providers)
-- **G4. Publicación.** `bin/release-check v3.0.0 --prepare`, y luego commit,
-  tag, push y Hex como pasos separados, cada uno con autorización expresa.
+- **G4. Publicación pendiente.** `bin/release-check v3.0.0 --prepare`
+  valida textos, versiones, requisitos de compañeros y el TAR real.
+  En `101382b` identifica los seis grupos de bloqueos. El fixture con los
+  metadatos y el paquete preparados pasa. GitHub admite candidatas
+  `-rc.N` para comprobar y conservar artefactos. Quedan el cierre de
+  metadatos de 3.0.0 y los pasos de commit, tag, push y Hex, cada uno
+  con autorización expresa.
 
 ## Backlog 3.x (aditivo)
 
