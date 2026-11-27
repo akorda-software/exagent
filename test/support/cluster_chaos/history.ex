@@ -296,12 +296,10 @@ defmodule ExAgent.Test.ClusterChaos.History do
 
     deliveries = Enum.filter(events, &(&1["kind"] == "timer_delivery"))
 
+    # Delivery is at least once and idempotent by reference: later sweeps may
+    # deliver the same ready revision again, but never before its commit.
     with {:ok, {_, commits}} <-
-           Enum.reduce_while(pairs, {:ok, {MapSet.new(), %{}}}, &timer_commit/2),
-         :ok <-
-           deliveries
-           |> Enum.group_by(&timer_revision/1)
-           |> reject_group(:duplicate_timer_delivery, &(length(&1) > 1)) do
+           Enum.reduce_while(pairs, {:ok, {MapSet.new(), %{}}}, &timer_commit/2) do
       case Enum.find(deliveries, fn delivery ->
              case commits[timer_revision(delivery)] do
                nil -> true

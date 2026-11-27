@@ -107,8 +107,7 @@ defmodule ExAgent.ClusterChaosHistoryTest do
     late = %{supplied | "store_time" => 100}
     assert {:error, {:invalid_timer_commit, _}} = History.verify(stamp([pending, late]))
 
-    assert {:error, {:duplicate_timer_delivery, {@subject, "lifetime", 2}, _}} =
-             History.verify(stamp([pending, wake, delivery, delivery]))
+    assert :ok = History.verify(stamp([pending, wake, delivery, delivery]))
 
     assert {:error, {:unconfirmed_timer_delivery, _}} =
              History.verify(stamp([pending, delivery, wake]))

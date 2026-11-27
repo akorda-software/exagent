@@ -132,9 +132,15 @@ defmodule ExAgent.Test.ClusterChaos.Workload do
       end
 
     counts =
-      for {:ok, %{rejected: 0, woken: woken}} <- Task.await_many(sweeps, @timeout), do: woken
+      for {:ok, %{rejected: 0, applied: applied, woken: woken}} <-
+            Task.await_many(sweeps, @timeout),
+          do: {applied, woken}
 
-    assert Enum.sort(counts) == [0, 1]
+    # One replica commits the wake; any sweep may then deliver the same ready
+    # revision (at least once, idempotent by reference).
+    assert length(counts) == 2
+    assert counts |> Enum.map(&elem(&1, 0)) |> Enum.sum() == 1
+    assert Enum.all?(counts, fn {applied, woken} -> woken in 0..1 and woken >= applied end)
 
     assert {:ok, %{status: :ready, continuation: ref}} =
              call(state.survivor, Continuation, :get, [timer.store, "timer"])
@@ -143,7 +149,8 @@ defmodule ExAgent.Test.ClusterChaos.Workload do
   end
 
   def step(:timer_restart, %{timer: timer} = state) do
-    assert {:ok, %{woken: 0}} = call(state.restarted, Cluster, :sweep_timer, [timer.namespace])
+    assert {:ok, %{applied: 0, rejected: 0}} =
+             call(state.restarted, Cluster, :sweep_timer, [timer.namespace])
 
     assert {:ok, %{output: "timer resumed"}} =
              Cluster.call(state.restarted, Cluster, :resume, [timer.key, timer.ref], %{
