@@ -92,9 +92,10 @@ defmodule ExAgent.Chat.AGUI do
 
   Candidate `:reasoning` defaults to `false`. Pass a two-argument redactor
   `fn :reasoning_summary, text -> {:ok, reviewed_text} | :drop end` for
-  provider-supplied summaries on unguarded turns. As with trace capture,
-  the callback sees only bounded input. Its UTF-8 result must fit 4096 bytes
-  as JSON. A dropped, invalid or oversized value emits no reasoning events.
+  provider-supplied summaries on unguarded turns. A stream or final-output
+  guardrail suppresses these summaries. The callback sees only bounded
+  input. Its UTF-8 result must fit 4096 bytes as JSON. A dropped, invalid
+  or oversized value emits no reasoning events.
   """
   @spec new(Chat.t(), String.t(), keyword()) :: t()
   def new(%Chat{} = chat, server_run_id, opts \\ []) do

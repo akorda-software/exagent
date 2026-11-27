@@ -392,12 +392,17 @@ defmodule ExAgent.Run.Loop do
     end)
   end
 
+  # RequestData.restore supplies the original wire order and executable selection.
+  defp prepare_request_tools(%{continuation_retry: %{}, prepared_tools: tools} = state),
+    do: prepare_request_tools(state, state.params.function_tools, Map.values(tools))
+
   defp prepare_request_tools(state) do
     bridge = Bridge.configuration(state.capabilities)
+    {offered, executable} = Bridge.selection(state.params.function_tools, bridge)
+    prepare_request_tools(state, offered, executable)
+  end
 
-    {offered, executable} =
-      Bridge.selection(state.params.function_tools, state.inventory, bridge)
-
+  defp prepare_request_tools(state, offered, executable) do
     Enum.reduce_while(executable, {:ok, %{}}, fn tool, {:ok, tools} ->
       with %Tool{} <- tool,
            false <-

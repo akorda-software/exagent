@@ -776,8 +776,9 @@ owner lives.
 `topic`. The default window is one second to 30 days from the Store clock.
 `list_follow_ups` and `cancel_follow_up` are scoped to the current conversation.
 Use `ExAgent.Jobs.Durable.FollowUps.list/2` from the host to inspect the
-pending jobs and their `retry_at` values. A follow-up turn can schedule
-another only when `:allow_chaining` is enabled.
+pending jobs and their `retry_at` values. Scheduling from a turn opened by
+a job notice requires `:allow_chaining`. This includes notices from
+scheduled follow-ups and background Jobs, including resumed turns.
 
 The conversation accepts other turns while a follow-up waits. A due job
 opens a new turn once the conversation is idle and uses its usual tenant
@@ -787,6 +788,15 @@ late submissions of the same reference open at most one turn. Configure
 `:on_ready` and authorize `:resume` to resume a committed start that lost
 its owner before dispatch. Any subsequent uncertain effect follows C7
 reconciliation.
+
+If a follow-up fails before dispatch, for example when the tenant Budget
+is exhausted, the Server publishes `:run_failed`, settles the turn and
+accepts user sends. The follow-up has been consumed. For a failed model
+request with an unconfirmed result, the Server stays blocked. The host can
+reconcile it through C7 or abandon that turn with
+`Server.abort_run(server, run_id)` and send a new user turn. Read the
+`run_id` from the failure event or `Server.continuation/1`. If a tool
+effect is still unconfirmed, reconcile it before sending again.
 
 Use `Server.abort(server, cancel_follow_ups: true)` to cancel current work
 and clear the conversation's pending jobs. The host can clear pending

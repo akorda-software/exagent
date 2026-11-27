@@ -9,6 +9,19 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- Wave 33 QA fixes. Scheduling follow-ups from any job notice turn
+  requires `:allow_chaining`. A follow-up refused before dispatch is
+  visible as a failed turn and releases the conversation for new sends.
+  The host can abandon a failed follow-up with an unconfirmed model
+  request by its run ID.
+  [Follow-ups](guides/migration.md#enable-scheduled-follow-ups)
+- Search bridge honors request capability filters on deferred tools.
+  `--min-pass-all` replaces the implicit pass-rate threshold when passed
+  alone. A stream guardrail suppresses AG-UI reasoning summaries.
+  [Bridge](guides/tools-and-output.md#keep-tool-declarations-fixed-with-bridge-mode) ·
+  [Eval](guides/migration.md#read-reliability-and-simulated-turns-in-eval-reports) ·
+  [AG-UI](guides/migration.md#render-ag-ui-activity-and-summaries)
+
 - Candidate `Tool.Search.new/1` accepts `mode: :bridge`. Search, describe
   and call stay in the offered tool list while discoveries arrive. The
   inner tool retains its argument schema, permissions, identity and effect

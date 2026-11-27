@@ -624,7 +624,7 @@ defmodule ExAgent.EvalFixtureTest do
 
       junit =
         capture_io(fn ->
-          assert runner.(~w(--min-pass-rate 0.0 --min-pass-all 0.0 --format junit)) == 2
+          assert runner.(~w(--min-pass-all 0.0 --format junit)) == 2
         end)
 
       assert junit =~ ~s(tests="1" failures="0" skipped="1")
@@ -641,11 +641,14 @@ defmodule ExAgent.EvalFixtureTest do
       defmodule ReliabilityEvalSuite do
         use ExAgent.Eval.Suite, name: "reliability"
         alias ExAgent.{Eval, Models.Test}
-        def cases, do: [Eval.Case.new("answer", "task", expected: "answer")]
+        def cases do
+          [Eval.Case.new("answer", "task", expected: "answer"),
+           Eval.Case.new("steady", "steady", expected: "answer")]
+        end
         def evaluators, do: [Eval.equals()]
         def target(_) do
           fn input, opts ->
-            reply = if opts[:fixture].attempt == 1, do: "answer", else: "wrong"
+            reply = if input == "steady" or opts[:fixture].attempt == 1, do: "answer", else: "wrong"
             ExAgent.run(ExAgent.new(model: %Test{label: reply}), input, opts)
           end
         end
@@ -653,11 +656,14 @@ defmodule ExAgent.EvalFixtureTest do
       """)
 
       runner = &mix_eval(&1, ReliabilityEvalSuite)
-      assert runner.(~w(--record --allow-ci-record --repeat 2 --min-pass-rate 0.5)) == 0
-      assert runner.(~w(--repeat 2 --min-pass-rate 0.5 --min-pass-all 0.0)) == 0
+      assert runner.(~w(--record --allow-ci-record --repeat 2 --min-pass-rate 0.75)) == 0
+      assert runner.(~w(--repeat 2)) == 1
+      assert runner.(~w(--repeat 2 --min-pass-all 0.5)) == 0
+      assert runner.(~w(--repeat 2 --min-pass-rate 0.75 --min-pass-all 0.5)) == 0
+      assert runner.(~w(--repeat 2 --min-pass-rate 0.76 --min-pass-all 0.5)) == 1
 
       assert capture_io(:stderr, fn ->
-               assert runner.(~w(--repeat 2 --min-pass-rate 0.5 --min-pass-all 0.1)) == 1
+               assert runner.(~w(--repeat 2 --min-pass-all 0.51)) == 1
              end) =~ "pass^2"
 
       assert runner.(~w(--min-pass-all 1.0)) == 0
@@ -667,7 +673,7 @@ defmodule ExAgent.EvalFixtureTest do
       System.put_env("CI", "true")
 
       try do
-        assert runner.(~w(--repeat 2 --min-pass-rate 0.5 --min-pass-all 0)) == 0
+        assert runner.(~w(--repeat 2 --min-pass-all 0.5)) == 0
 
         assert capture_io(:stderr, fn ->
                  assert runner.(~w(--live --min-pass-all 0)) == 2

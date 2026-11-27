@@ -6,6 +6,7 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
   alias ExAgent.Continuation.Capabilities, as: DurableCapabilities
   alias ExAgent.Message.Part.ToolReturn
   alias ExAgent.Run.Capabilities
+  alias ExAgent.Store.FollowUps
 
   @late_stages [:stream, :tool_input, :tool_output, :output]
   @stream_veto %{"status" => "failed", "data" => %{"local_guardrail" => "stream"}}
@@ -606,7 +607,7 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
 
   defp terminal?(%{"progress" => %{"turn_failure" => "settled", "runtime" => frame}} = e, nil, _) do
     e["state"] == "failed" and frame["frame_version"] == 3 and frame["cursor"] == "finish" and
-      map_size(e["effects"]) > 0 and not Record.unresolved?(e) and Deferral.count(e) == 0
+      can_settle_failed_turn?(e)
   end
 
   defp terminal?(execution, nil, binding) do
@@ -677,6 +678,14 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
     request = frame["model_request_id"]
     {:ok, hash} = Record.digest([run, request, "model", request])
     "model-" <> hash
+  end
+
+  def can_settle_failed_turn?(%{"effects" => effects} = e) do
+    # A consumed follow-up can fail before the first request is admitted.
+    ref = FollowUps.from_run_id(e["run_id"])
+
+    (map_size(effects) > 0 or (is_binary(ref) and ref == e["request_id"])) and
+      not Record.unresolved?(e) and Deferral.count(e) == 0
   end
 
   defp rejected_snapshot?(previous, current, frame) do

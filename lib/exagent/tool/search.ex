@@ -34,7 +34,9 @@ defmodule ExAgent.Tool.Search do
   The model uses `search_tools` to find names, `describe_tool` to read a
   tool's argument schema, and `call_tool` with its name and arguments. The
   runtime applies validation, permissions, approval and effects to the
-  selected tool. The provider sees the original bridge call on replay.
+  selected tool. Request capabilities can remove deferred tools from
+  `req.tools` before the provider's tool list is built. The provider
+  sees the original bridge call on replay.
 
   Searching ranks by keyword overlap with tool names (weighted) and
   descriptions, using Unicode NFC for keywords and folding simple plurals.
@@ -45,10 +47,9 @@ defmodule ExAgent.Tool.Search do
   or whitespace, including newlines, to select them in catalogue order up to
   `:max_results`. A miss suggests up to 200 names in catalogue order and
   indicates when more exist. These suggestions do not load tools.
-  Hiding a tool is not a security boundary;
-  use `ExAgent.Permissions` for authority. A loaded tool is offered even if an
-  earlier capability, such as a skill gate, removed it; do not filter deferred
-  tools with other capabilities. Search reads names from plain result maps
+  Use `ExAgent.Permissions` for authority. In `:load` mode, put a request
+  capability that filters deferred tools after Search so it sees loaded
+  tools. Search reads names from plain result maps
   with string or atom keys, including `%{tools: [%{name: "list_logs"}]}`.
   If a hook shortens the result to text, Search reruns the query recorded in
   the preceding model call against the current catalogue and keyword rules.
@@ -173,8 +174,7 @@ defmodule ExAgent.Tool.Search do
   def tools(%__MODULE__{} = search), do: [search.tool | search.bridge_tools ++ search.deferred]
 
   @impl true
-  def before_model_request(%__MODULE__{mode: :bridge} = search, req, _ctx),
-    do: {:ok, %{req | tools: Bridge.visible_tools(req.tools, search)}}
+  def before_model_request(%__MODULE__{mode: :bridge}, req, _ctx), do: {:ok, req}
 
   def before_model_request(%__MODULE__{} = search, req, _ctx) do
     offered = req.tools

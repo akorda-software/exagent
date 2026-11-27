@@ -17,6 +17,14 @@ defmodule ExAgent.ToolSearchTest do
     def after_tool_call(_, part, _, _), do: {:ok, part}
   end
 
+  defmodule FilterTools do
+    use ExAgent.Capability
+    defstruct [:hidden]
+
+    def before_model_request(filter, request, _context),
+      do: {:ok, %{request | tools: Enum.reject(request.tools, &(&1.name == filter.hidden))}}
+  end
+
   defp tool(name, description) do
     owner = self()
 
@@ -111,6 +119,50 @@ defmodule ExAgent.ToolSearchTest do
                %Part.ToolReturn{} = part <- Message.parts(messages),
                do: {part.tool_call_id, part.tool_name, part.status}
              )
+  end
+
+  test "a capability after search can remove a deferred tool in both modes" do
+    hidden = tool("save_note", "Save a note.")
+    visible = tool("read_note", "Read a note.")
+
+    for mode <- [:load, :bridge] do
+      search = Search.new(mode: mode, deferred: [hidden, visible])
+      invoke = if mode == :load, do: &call(&1, &2, %{}), else: &bridge(&2, &1, %{})
+
+      model =
+        spy([
+          {:tool_calls, [call("search_tools", "find", %{"query" => "save_note read_note"})]},
+          {:tool_calls, [invoke.(hidden.name, "hidden"), invoke.(visible.name, "visible")]},
+          "done"
+        ])
+
+      agent =
+        ExAgent.new(model: model, capabilities: [search, %FilterTools{hidden: hidden.name}])
+
+      assert {:ok, %{output: "done", messages: messages}} = ExAgent.run(agent, "use tools")
+
+      assert %{"hidden" => :validation_error, "visible" => :succeeded} ==
+               Map.new(
+                 for %Part.ToolReturn{tool_call_id: id, status: status} <- Message.parts(messages),
+                     id in ["hidden", "visible"],
+                     do: {id, status}
+               )
+
+      assert_receive {:called, "read_note"}
+      refute_received {:called, "save_note"}
+
+      case mode do
+        :load ->
+          assert offered() == [
+                   ~w(search_tools),
+                   ~w(search_tools read_note),
+                   ~w(search_tools read_note)
+                 ]
+
+        :bridge ->
+          assert offered() == List.duplicate(~w(search_tools describe_tool call_tool), 3)
+      end
+    end
   end
 
   test "bridge resumes a deferred write under the real descriptor without invoking it again" do

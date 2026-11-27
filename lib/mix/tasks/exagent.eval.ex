@@ -20,7 +20,7 @@ defmodule Mix.Tasks.Exagent.Eval do
   Exit codes:
 
   * 0 when every enabled gate passes.
-  * 1 when the pass rate is below `--min-pass-rate` (default 1.0),
+  * 1 when the pass rate is below `--min-pass-rate`,
     pass^k at the largest shared k is below `--min-pass-all`, or
     `--baseline` finds a regressed verdict or a significant regression on
     comparable cases. `--no-fail-on-regression` disables the baseline gate.
@@ -29,6 +29,8 @@ defmodule Mix.Tasks.Exagent.Eval do
     is invalid, a cassette is missing, unreadable or unwritten, a replay misses
     (including nested reviews), or the replay guard denies a live model request.
 
+  The pass-rate threshold defaults to 1.0 when neither threshold is supplied.
+  Pass both switches to require both thresholds.
   With `CI=true`, simulated suites and the `--min-pass-all` gate require replay.
   """
   alias ExAgent.{Eval, Fixture}
@@ -121,9 +123,11 @@ defmodule Mix.Tasks.Exagent.Eval do
     if mode in [:record, :record_missing],
       do: Mix.shell().info("Recording fixtures in #{opts[:fixtures] || "evals/fixtures"}")
 
-    min_rate = opts[:min_pass_rate] || 1.0
     min_all = opts[:min_pass_all]
-    unless min_rate >= 0 and min_rate <= 1, do: raise(ArgumentError, "invalid minimum pass rate")
+    min_rate = Keyword.get(opts, :min_pass_rate, if(is_nil(min_all), do: 1.0))
+
+    if min_rate != nil and (min_rate < 0 or min_rate > 1),
+      do: raise(ArgumentError, "invalid minimum pass rate")
 
     if min_all != nil and (min_all < 0 or min_all > 1),
       do: raise(ArgumentError, "invalid minimum pass-all rate")
@@ -482,7 +486,9 @@ defmodule Mix.Tasks.Exagent.Eval do
     2
   end
 
-  defp pass_rate_gate(%{pass_rate: rate}, min_rate) when rate < min_rate, do: 1
+  defp pass_rate_gate(%{pass_rate: rate}, min_rate) when is_number(min_rate) and rate < min_rate,
+    do: 1
+
   defp pass_rate_gate(_summary, _min_rate), do: 0
 
   defp pass_all_gate(_summary, nil), do: 0

@@ -691,6 +691,9 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   - Inventario: `agent.tools` = `:tools` propias ++ `tools/1` de cada capability, en orden. Un struct idéntico (sin contar `prepared_validator`) se deduplica; el mismo nombre con otro struct lanza `ArgumentError`. En la frontera del run, el inventario debe contener todas las tools de capability (`ArgumentError` si un `%{agent | …}` lo rompió); los nombres repetidos siguen dando `{:duplicate_tool_name, n}`.
   - Settings, de menor a mayor precedencia: capabilities en orden, agente, run y hook. Instrucciones: una vez por intento, como `Part.System` tras las instrucciones de la primera petición, solo en la proyección.
   - `before_model_request(cap, %ModelRequest{}, ctx) :: {:ok, req} | {:skip, response} | {:error, r}`. Escribibles: `messages` (la proyección), `tools` (las ofrecidas), `settings` y `model`; de lectura: `history`, `inventory`, `output` (`%{mode, tools, object}`), `step` y `final_step`. Cada petición parte del inventario completo, de los settings del run y del modelo vigente.
+    En modo `:bridge`, el runtime conserva las diferidas de la selección
+    final para el despacho y las oculta al proyectar las declaraciones del
+    proveedor. El reintento C7 usa la selección y el orden guardados.
   - `after_model_request(cap, response, req, ctx) :: {:ok, response} | {:error, r}`: solo cambian `parts` (Text, Thinking o ToolCall con binarios); `usage`, `finish_reason` y el resto son de lectura. `req` es la petición enviada.
   - `on_model_request_error(cap, reason, req, ctx) :: {:error, reason} | {:recover, response}`: corre con la petición fallida ya cerrada (span y telemetría registran su propio fallo), solo ante `{:model_request_failed, _}`; devolver otra razón es un fallo del hook. Las razones de guard (plazo, límites, contabilidad, retención, cancelación, finish incompleto) no llegan.
   - `before_tool_call(cap, call, ctx) :: {:ok, call} | {:skip, {:deny, msg}} | {:error, r}`, en la tarea de la tool, con los argumentos originales aunque no cumplan el schema; solo cambia `args`. Un deny deja la call `:denied` con `msg` (`Approval.message?`: 1–4096 bytes UTF-8), sin consultar `Permissions`, el aprobador ni la continuación y sin ejecutar nada; los frames 10/11 lo registran como `call_reject` con razón `"capability_denied"` (fuente host sin preparar, el mensaje como `error` del payload y como contenido del return). En 10/11 los hooks corren una vez, al preparar: `call_prepared` persiste los argumentos efectivos, y una call `prepared` o `approval` reanudada se ejecuta con ellos sin repetir los hooks (una decisión del diario no se recalcula). Un run de agente (frame 3) no persiste los argumentos efectivos y repite los hooks al reanudar. Para detener una call ya preparada se rechaza su aprobación.
@@ -1486,7 +1489,7 @@ valor estructurado aceptado usa la proyección JSON de los terminales, con el
 límite de payload del run y de la caché del dueño. Si falla, la fila queda oculta.
 La revisión local cambia al reemplazar el prefijo, reiniciar, resetear o
 publicar una fila al confirmar un snapshot antes fallido. Toda salida
-estructurada, un guardrail de salida o un validador activa
+estructurada, un guardrail de stream o de salida final, o un validador activa
 `output_guarded?`. La vista permite deltas marcados `stream_checked?` y
 restaura el borrador revisado desde la página del dueño. Presenta progreso
 hasta que hay texto revisado o un valor final aceptado. La cancelación del run raíz limpia el borrador,
@@ -3238,9 +3241,10 @@ Oban mide cada intento.
 `retry_at` en el Store de la conversación. El mismo reloj impone los
 plazos y el Store arbitra el cupo por conversación. El autorizador de
 Recovery valida `:deliver_follow_up` antes de restaurar el dueño existente.
-El seguimiento espera un turno libre y consume el Budget de la definición
-que ejecuta ese turno. Un turno de seguimiento solo puede encadenar otro
-si el host activa la opción.
+El seguimiento espera un turno libre y usa el Budget de la definición
+que ejecuta ese turno. Un turno abierto por un `JobNotice` requiere
+`:allow_chaining` para programar otro seguimiento. La misma entrada
+canónica determina el origen al reanudar.
 
 La creación o inicio del turno C7 y la eliminación del Job pendiente son
 una sola escritura. La referencia da el ID del turno y el diario conserva
@@ -3249,6 +3253,12 @@ la escritura que encuentra el pendiente admite el turno. Una revisión
 lista se puede entregar por `:on_ready`. La autoridad C7 decide qué hacer
 con efectos inciertos. Los avisos de seguimiento se guardan como
 `job_notice_v2` en el nivel de Store 1.
+
+El Server publica `:run_failed` y cierra el seguimiento que falla antes
+de admitir efectos. El diario conserva el fallo y la conversación admite
+otros turnos. Para una petición de modelo sin resultado confirmado, el
+host puede abandonar el run por ID. Los efectos de tools sin confirmar
+requieren reconciliación.
 
 La cancelación explícita de la conversación elimina sus pendientes. El
 inventario del sujeto los incluye bajo `:job` y la barrera de borrado los
@@ -3391,6 +3401,8 @@ texto, JUnit y stderr sugiere `--record-missing`.
 regresión significativa y sale 2 si faltan pares comprobados. El gate
 absoluto sale 2 cuando la suite carece de notas y errores de target.
 `--min-pass-all` pide que pass^k alcance el umbral en el mayor `k` común.
+Solo se exige la tasa global predeterminada de 1,0 cuando faltan ambos
+umbrales. Con las dos opciones explícitas se exigen ambos umbrales.
 El runner rechaza que `--save` o `--output` apunten al archivo del baseline.
 La identidad del archivo incluye enlaces simbólicos y duros.
 `Eval.calibration(report, evaluador, etiquetas)` cruza
@@ -3956,6 +3968,25 @@ Reabrir uno exige una entrada en el registro de decisiones.
 
 ## 12. Registro de decisiones
 
+### 2026-11-27 — Correcciones de QA-w33a
+
+- **Seguimientos.** QA reprodujo un ciclo a través de un Job y un
+  seguimiento consumido que quedaba reclamado al agotar el Budget. Se
+  exige `:allow_chaining` desde cualquier aviso de Job. El origen se lee
+  del historial del turno, lo que evita guardar la genealogía de cada Job.
+  C7 usa el cierre de turno fallido cuando faltó Budget y preserva los
+  casos con efectos inciertos para recuperación explícita. La regresión
+  comprueba ETS, PostgreSQL y el abandono dirigido de un modelo fallido.
+- **Búsqueda y Eval.** Bridge aplica la selección de las capabilities
+  antes de proyectar la lista fija. El reintento autorizado usa los
+  descriptores y el orden del intent. La puerta explícita de pass^k evita
+  el umbral implícito de 1,0. Las regresiones comparan ambos modos de
+  búsqueda y verifican los códigos 0, 1 y 2 de Eval.
+- **AG-UI.** Un guardrail de stream activa la misma protección de salida
+  que un guardrail final. Un turno con solo stream publica texto revisado
+  y omite los resúmenes. Las guías recogen los cambios de uso.
+  [Migración](../guides/migration.md#render-ag-ui-activity-and-summaries)
+
 ### 2026-11-27 — Búsqueda de tools con declaraciones fijas (ola 33, propuesta 1)
 
 - Cada hallazgo del modo de carga cambia las declaraciones enviadas. En
@@ -4415,7 +4446,8 @@ con el registro local vacío y pasa con las entradas del lock en caché.
   árbol y ámbito. Publicar el resultado observado del hijo separado del
   terminal raíz. El encoder envía `ACTIVITY_SNAPSHOT` y `ACTIVITY_DELTA`.
   Para `REASONING_*` exige el opt-in con redactor y un resumen explícito
-  de la respuesta admitida. Responses permite solicitar ese resumen. La
+  de la respuesta admitida en un turno sin guardrail de salida o stream.
+  Responses permite solicitar ese resumen. La
   reanudación C7 autorizada admite un mensaje final de razonamiento y usa
   el historial del Server.
 - **Impacto.** Actividad, eventos y opciones candidatos. El Store conserva

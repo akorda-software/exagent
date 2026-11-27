@@ -290,10 +290,10 @@ for job activity. The `:max_bytes` budget measures uncompressed external-term by
 Binary slices in history and buffered events are detached before retention, so
 local pages and replay readers can keep a slice without pinning its source
 buffer. Check `page.output_guarded?` before rendering a live or replayed delta.
-Structured output, including tool mode, an output guardrail or any output
-validator sets this flag. The visible page publishes the successful final value and
-hides rejected, retried and imported candidates. This applies through
-`Conversations.call/4` and to a Session participant's Server. A Session
+Structured output, including tool mode, a stream or final-output guardrail,
+or any output validator sets this flag. The visible page publishes the
+successful final value and hides rejected, retried and imported candidates.
+This applies through `Conversations.call/4` and to a Session participant's Server. A Session
 that stores answers in shared state can copy `result.output` after success.
 For guarded structured output, the visible row contains the JSON
 encoding of the accepted value. It shares the terminal event's projection,

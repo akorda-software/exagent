@@ -789,8 +789,8 @@ defmodule ExAgent.Server do
   for an empty page becomes `:omitted` at its original position.
 
   `:projection` defaults to `:messages`. With `:visible_text` each item is
-  display text, nil (hidden) or `:omitted`. Structured output, an output
-  guardrail, an output validator or a handoff catalog sets the page's
+  display text, nil (hidden) or `:omitted`. Structured output, a stream or
+  final-output guardrail, an output validator or a handoff catalog sets the page's
   `:output_guarded?` flag. Display successful final output and provisional
   deltas marked `:stream_checked?` for these agents. The owner retains
   these values up to `:max_history_bytes` in UTF-8 bytes, evicting oldest first,
@@ -1347,7 +1347,7 @@ defmodule ExAgent.Server do
 
       definition_output_guarded? =
         AcceptedRows.guarded_definition?(agent) or
-          Enum.any?(guards, &(&1.stage == :output)) or
+          Enum.any?(guards, &(&1.stage in [:stream, :output])) or
           (not is_nil(prepared.continuation) and
              ExAgent.Continuation.GuardrailEvidence.guarded?(guards))
 

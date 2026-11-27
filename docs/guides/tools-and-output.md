@@ -1221,6 +1221,8 @@ name, then `call_tool` with `{"name": "read_text_file", "arguments": {"path": "n
 The description gives the tool's name, description and `parameters` schema.
 Search keeps these declarations fixed while results arrive. The selected tool's
 own schema, permissions and `args:` rules apply to the nested `arguments`.
+To filter deferred tools per request in either mode, place the capability
+after Search and remove those definitions from `req.tools`.
 Approvals, deferred results and Chat use the selected tool's name. Reserve
 `describe_tool` and `call_tool` in the agent inventory and allow search and
 describe in policies that deny by default. Start with bridge mode on the

@@ -531,13 +531,14 @@ and cases, `--repeat N` records several attempts and `--fixtures DIR` overrides
 | Exit | Meaning |
 |---|---|
 | 0 | Every enabled gate passed. |
-| 1 | The candidate fell below `--min-pass-rate` (default 1.0) or `--min-pass-all`, or the baseline gate found a regression on comparable cases. |
+| 1 | The candidate fell below an enabled pass-rate or pass^k threshold, or the baseline gate found a regression on comparable cases. |
 | 2 | The suite had no emitted grades or target errors, an enabled baseline gate had no comparable pairs with evidence, the configuration was invalid, a cassette was missing, unreadable or unwritten, replay matching failed, or the guard denied a live request. |
 
-`--no-fail-on-regression` disables the baseline gate. The absolute pass-rate
-threshold still applies to the entire candidate suite. It measures the
-fraction of attempts with a documented pass. Add `--min-pass-all 0.8` to
-require pass^k of at least 0.8 at the largest `k` shared by every case.
+`--no-fail-on-regression` disables the baseline gate. `--min-pass-rate`
+measures the fraction of attempts with a documented pass. With neither
+threshold supplied, the task requires a pass rate of 1.0. Use
+`--min-pass-all 0.8` alone to require pass^k of at least 0.8 at the largest
+`k` shared by every case. Pass both switches to require both thresholds.
 `CI=true` requires replay for this gate and for simulated suites.
 JUnit marks attempts with only abstentions or without evaluators as skipped.
 It reports grading errors as

@@ -1,7 +1,7 @@
 defmodule ExAgent.FollowUpsTest do
   use ExUnit.Case, async: false
 
-  alias ExAgent.{Conversations, Jobs, Message, Retention, Server, Store, TestRepo}
+  alias ExAgent.{Conversations, Jobs, Message, Retention, Server, Store, TestRepo, Tool}
   alias ExAgent.Continuation.Recovery
   alias ExAgent.Jobs.Durable.FollowUps
   alias ExAgent.Message.Part.{JobNotice, ToolCall, ToolReturn}
@@ -181,6 +181,55 @@ defmodule ExAgent.FollowUpsTest do
 
     if backend == :postgres, do: @tag(:postgres)
 
+    test "#{backend} closes an exhausted follow-up before dispatch and accepts a later user turn",
+         %{store: store, clock: clock} do
+      name = __MODULE__.ExhaustedBudget
+      start_supervised!({Ledger, name: name, limit_cents: 5, window_ms: :timer.hours(24)})
+      budget = Budget.new(adapter: {Ledger, name}, reservation_cents: 2)
+      test = self()
+
+      script = [
+        schedule(@due, "review"),
+        "scheduled",
+        fn messages, _ ->
+          send(test, {:model_called, notices(messages)})
+          "continued"
+        end
+      ]
+
+      server = conversation(store, script, budget: budget)
+      assert {:ok, result} = Server.chat(server, "schedule")
+      assert %{"follow_up_id" => ref} = last_tool(result.messages).content
+      assert {:ok, hold} = Budget.reserve(budget, "other tenant work", nil, 3)
+      time(clock, @due)
+
+      recovery =
+        recovery(store, :exhausted, fn :system, :deliver_follow_up, _ -> {:ok, "host"} end)
+
+      assert {:ok, %{follow_ups: %{submitted: 1}}} = Recovery.sweep(recovery)
+      run = "run_" <> ref
+
+      eventually(fn ->
+        assert {:ok, %{failure: %{run_id: ^run}}} = Server.history_page(server, projection: :chat)
+      end)
+
+      assert {:ok, %{status: :idle}} = Server.health(server)
+
+      assert {:ok, %{"execution" => %{"state" => "failed", "effects" => effects}}} =
+               Store.load_record(store, :agent, "conversation")
+
+      assert effects == %{}
+      assert {:ok, []} = FollowUps.list(store, "conversation")
+      refute_received {:model_called, _}
+
+      assert :ok = Budget.release(hold)
+      assert {:ok, %{output: "continued"}} = Server.chat(server, "new question")
+      assert_receive {:model_called, []}
+      assert {:ok, %{follow_ups: %{submitted: 0}}} = Recovery.sweep(recovery)
+    end
+
+    if backend == :postgres, do: @tag(:postgres)
+
     test "#{backend} rejects out-of-window requests, caps pending jobs and clears jobs on cancellation or erase",
          %{store: store, clock: clock} do
       script = [
@@ -315,6 +364,118 @@ defmodule ExAgent.FollowUpsTest do
     assert DateTime.to_unix(next, :millisecond) == @due + 2_000
   end
 
+  test "a background Job notice from a follow-up cannot schedule again after resume",
+       %{store: store, clock: clock} do
+    test = self()
+    jobs = start_supervised!({Jobs, name: __MODULE__.BackgroundJobs})
+
+    background =
+      Tool.new(name: "prepare_report", call: fn _, _ -> "ready" end)
+      |> Jobs.background(
+        jobs: jobs,
+        notify: fn job, _ctx ->
+          server = Conversations.whereis(@conversations, @key)
+          send(test, {:job_notified, Jobs.notify_server(server, job)})
+        end
+      )
+
+    review =
+      Tool.new(
+        name: "review_report",
+        effect: :read,
+        requires_approval: true,
+        call: fn _, _ -> "reviewed" end
+      )
+
+    script = [
+      schedule(@due, "review"),
+      "scheduled",
+      call("prepare_report", %{}),
+      "report requested",
+      call("review_report", %{}),
+      schedule(@due + 5_000, "another from the Job notice"),
+      "notice handled",
+      schedule(@due + 5_000, "another from a user send"),
+      "scheduled again"
+    ]
+
+    server = conversation(store, script, extra_tools: [background, review])
+    assert {:ok, _} = Server.chat(server, "schedule")
+    time(clock, @due)
+    recovery = recovery(store, :chain, fn :system, :deliver_follow_up, _ -> {:ok, "host"} end)
+    assert {:ok, %{follow_ups: %{submitted: 1}}} = Recovery.sweep(recovery)
+
+    assert_receive {:job_notified, :ok}, 5_000
+
+    eventually(fn -> assert {:ok, %{status: :paused}} = Server.health(server) end)
+    assert :ok = Conversations.stop(@conversations, @key)
+    assert {:ok, replacement} = Conversations.ensure(@conversations, @key, create: false)
+    assert {:ok, [%{tool_name: "review_report"} = request]} = Server.pending(replacement)
+
+    assert {:ok, %{continuation: ready}} =
+             Server.decide(replacement, request, :approve,
+               actor: :host,
+               authorize: fn :host, :approve, _ -> {:ok, "reviewer"} end
+             )
+
+    assert {:ok, %{output: "notice handled", messages: messages}} =
+             Server.resume(replacement, ready)
+
+    assert %ToolReturn{tool_name: "schedule_follow_up", status: :tool_error} = last_tool(messages)
+
+    assert {:ok, []} = FollowUps.list(store, "conversation")
+    assert {:ok, _} = Server.send_message(replacement, "schedule again")
+    eventually(fn -> assert {:ok, %{status: :idle}} = Server.health(replacement) end)
+    assert {:ok, [%Jobs.Job{status: :pending}]} = FollowUps.list(store, "conversation")
+  end
+
+  test "the host can abandon a failed follow-up with an unconfirmed model request by run ID",
+       %{store: store, clock: clock} do
+    test = self()
+
+    script = [
+      schedule(@due, "review"),
+      "scheduled",
+      fn messages, _ ->
+        case List.last(messages).parts do
+          [%JobNotice{}] ->
+            send(test, :follow_up_model_dispatched)
+            raise "test model unavailable"
+
+          [%Message.Part.User{}] ->
+            "continued"
+        end
+      end
+    ]
+
+    server = conversation(store, script)
+    assert {:ok, result} = Server.chat(server, "schedule")
+    assert %{"follow_up_id" => ref} = last_tool(result.messages).content
+    time(clock, @due)
+
+    recovery =
+      recovery(store, :model_failure, fn :system, :deliver_follow_up, _ -> {:ok, "host"} end)
+
+    assert {:ok, %{follow_ups: %{submitted: 1}}} = Recovery.sweep(recovery)
+    assert_receive :follow_up_model_dispatched, 5_000
+    run = "run_" <> ref
+
+    eventually(fn ->
+      assert {:ok, %{status: :blocked, failure: %{run_id: ^run}}} =
+               Server.history_page(server, projection: :chat)
+    end)
+
+    assert :ok = Server.abort_run(server, run)
+
+    assert {:ok, %{"execution" => %{"state" => "cancelled", "effects" => effects}}} =
+             Store.load_record(store, :agent, "conversation")
+
+    assert [%{"state" => "running", "intent" => %{"kind" => "model"}}] = Map.values(effects)
+    assert {:ok, %{output: "continued"}} = Server.chat(server, "new question")
+    assert {:ok, %{follow_ups: %{submitted: 0}}} = Recovery.sweep(recovery)
+    refute_received :follow_up_model_dispatched
+  end
+
   defp recovery(store, id, authorize) do
     start_supervised!(
       {Recovery,
@@ -329,7 +490,7 @@ defmodule ExAgent.FollowUpsTest do
 
   defp conversation(store, script, opts \\ []) do
     model = %Test{script: script, usage: @usage}
-    tools = FollowUp.tools(store, opts[:tools] || [])
+    tools = FollowUp.tools(store, opts[:tools] || []) ++ Keyword.get(opts, :extra_tools, [])
     agent = ExAgent.new(model: model, tools: tools, spend_budget: opts[:budget])
 
     factory = fn {@namespace, _id} ->

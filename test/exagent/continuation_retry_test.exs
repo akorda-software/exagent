@@ -7,7 +7,7 @@ defmodule ExAgent.ContinuationRetryTest do
 
   defmodule SelectRequest do
     use ExAgent.Capability
-    defstruct [:owner]
+    defstruct [:owner, :hidden_tool]
 
     def before_model_request(hook, req, _ctx) do
       send(hook.owner, :before_model)
@@ -18,6 +18,7 @@ defmodule ExAgent.ContinuationRetryTest do
        %{
          req
          | messages: [%Request{parts: parts}],
+           tools: Enum.reject(req.tools, &(&1.name == hook.hidden_tool)),
            settings: %{req.settings | temperature: 0.7}
        }}
     end
@@ -249,6 +250,56 @@ defmodule ExAgent.ContinuationRetryTest do
       assert Agent.get(journal, & &1) == 1
       refute_received :before_model
     end
+  end
+
+  test "a bridge model retry uses the saved wire order and filtered executable tools", %{
+    store: store
+  } do
+    owner = self()
+    journal = start_supervised!({Agent, fn -> 0 end})
+    visible = Tool.new(name: "read_note", call: fn _, _ -> "note" end)
+    hidden = Tool.new(name: "save_note", call: fn _, _ -> "saved" end)
+    search = Tool.Search.new(mode: :bridge, deferred: [visible, hidden])
+
+    agent =
+      ExAgent.new(
+        model: %RetryModel{owner: owner, journal: journal},
+        capabilities: [search, %SelectRequest{owner: owner, hidden_tool: hidden.name}]
+      )
+
+    config = %{config(store) | lease_ms: 900}
+    {:ok, runner} = Task.start(fn -> ExAgent.run(agent, "original", continuation: config) end)
+    assert_receive :before_model, 2_000
+    assert_receive {:model_attempt, ^runner, 1, nil, _, _}, 2_000
+    kill(runner)
+    record = recover(store)
+    assert {:ok, %{retryable_effects: [binding]}} = Continuation.get(store, config.id)
+
+    data =
+      get_in(record, [
+        "execution",
+        "effects",
+        binding.effect_id,
+        "intent",
+        "payload",
+        "request_data"
+      ])
+
+    assert data["wire_tool_names"] == ~w(search_tools describe_tool call_tool)
+
+    assert Enum.sort(Map.keys(data["tools"])) ==
+             ~w(call_tool describe_tool read_note search_tools)
+
+    opts = retry_options("retry-bridge", "dedup") ++ [agent: agent, continuation: config]
+
+    assert {:ok, %{continuation: reference}} =
+             Continuation.retry_effect(store, config.id, binding, opts)
+
+    assert {:ok, %{output: "retried model"}} =
+             ExAgent.resume(agent, reference, continuation: config)
+
+    assert_received {:model_attempt, _, 2, "dedup", _, _}
+    refute_received :before_model
   end
 
   test "explicit tool retry delivers key, counts a new reservation, retains unknown cost and requires retention acknowledgement",

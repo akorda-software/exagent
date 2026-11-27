@@ -214,11 +214,16 @@ from replay of the latest attempt. Children still open at the root terminal
 show `unknown`.
 
 Reasoning defaults off. The candidate `:reasoning` redactor receives
-`:reasoning_summary` and provider summary text on unguarded turns. Return
+`:reasoning_summary` and provider summary text on unguarded turns. Stream
+and final-output guardrails suppress the summaries. Return
 `{:ok, reviewed_text}` or `:drop`. For stock OpenAI Responses, request summaries
 with `reasoning_mode: :enabled, provider_options: [reasoning_summary: :auto]`.
 An authorized C7 resume can carry a reasoning message at the end of its wire history.
 [Phoenix recipe](recipes/framework-integrations.md#serve-ag-ui-from-phoenix)
+
+The visible history of a stream-guarded conversation requires accepted
+rows. Older stream-only snapshots may have assistant rows without that
+evidence. [History pages](runtime-and-events.md#read-a-conversation-window)
 
 ### Expose paused input at the chat boundary
 
@@ -294,6 +299,11 @@ At Store write level 1, the history codec reads `job_notice_v1` and
 `job_notice_v2`. Scheduled turns write `job_notice_v2`. Before removing
 migration 4, stop scheduling and delivery, and settle or cancel pending
 follow-ups. The migration checks that the table is empty before dropping it.
+
+Job notice turns require `allow_chaining: true` to schedule additional
+follow-ups. A consumed follow-up that fails before dispatch settles as a
+failed turn. Follow the [host recovery path](durability-and-approvals.md#schedule-a-reminder-without-pausing-the-chat)
+if the failed turn has an unconfirmed effect.
 
 ### Configure provider pricing options
 
@@ -2379,8 +2389,9 @@ are stored in v4.
 
 Use `summary.reliability[k].pass_all_k` for pass^k and
 `summary.case_reliability[name][k]` for case-level metrics. The in-memory
-suite summary retains `pass_hat_k` as an alias. Add `--min-pass-all` to
-apply a separate pass^k threshold in replay CI.
+suite summary retains `pass_hat_k` as an alias. Use `--min-pass-all` to
+gate on pass^k in replay CI. Supply `--min-pass-rate` explicitly when a
+job also requires a minimum overall pass rate.
 [Testing guide](testing.md#replay-an-evaluation-suite-in-ci)
 
 ### Turn a production incident into a regression
@@ -3021,7 +3032,9 @@ the reset event to track reasoning loss.
 For a new conversation or versioned definition, candidate `Tool.Search.new(mode: :bridge, deferred: tools)`
 keeps discovery from replacing the offered definitions. Start with the
 chosen mode on the first request. Existing C7 attempts resume with their
-original definition. See [bridge mode](tools-and-output.md#keep-tool-declarations-fixed-with-bridge-mode).
+original definition. Per-request capability filters can remove deferred
+definitions from `req.tools` in either mode.
+[Bridge mode](tools-and-output.md#keep-tool-declarations-fixed-with-bridge-mode)
 
 OpenAI IDs that stock ReqLLM routes to Responses (o-series, `gpt-4o`, `gpt-4.1`,
 `gpt-5`) now select `:openai_responses_v1`. Such a model built from the

@@ -791,6 +791,68 @@ defmodule ExAgent.Chat.AGUITest do
     refute Jason.encode!(events) =~ "private"
   end
 
+  test "Server with only a stream guard emits checked text and suppresses reasoning summaries" do
+    summary = %{
+      "kind" => "responses_reasoning",
+      "id" => "reasoning-id",
+      "encrypted_content" => nil,
+      "summary" => [%{"type" => "summary_text", "text" => "Private reasoning."}]
+    }
+
+    response =
+      Message.new_response([%Message.Part.Text{content: "Checked."}],
+        finish_reason: :stop,
+        continuation: %{
+          "version" => 5,
+          "profile" => "openai_responses_v1",
+          "provider" => "openai",
+          "model" => "synthetic",
+          "endpoint" => nil,
+          "reasoning_mode" => "enabled",
+          "reasoning_effort" => nil,
+          "routing" => nil,
+          "arguments_codec" => nil,
+          "message_metadata" => %{},
+          "reasoning_details" => [],
+          "reasoning" => [summary]
+        }
+      )
+
+    agent =
+      ExAgent.new(
+        model: %Test{script: [response]},
+        capabilities: [Guardrail.stream("publish", fn _ -> :ok end)]
+      )
+
+    {server, chat, cursor} = start_chat(agent)
+
+    assert {:ok, %{output: "Checked.", run_id: id}} =
+             Server.chat(server, "review", stream_text: true)
+
+    assert {:ok, batch} = Server.events_since(server, cursor)
+
+    assert Enum.any?(batch.items, fn
+             %Event{type: :model_response, payload: %{response: response}} ->
+               get_in(response, ~w(continuation reasoning)) == [summary]
+
+             _ ->
+               false
+           end)
+
+    test = self()
+
+    redact = fn :reasoning_summary, text ->
+      send(test, :redaction_invoked)
+      {:ok, text}
+    end
+
+    {state, events} = encode(AGUI.new(chat, id, reasoning: redact), batch.items)
+    assert AGUI.finished?(state)
+    assert complete_messages(events) == ["Checked."]
+    assert reasoning(events) == []
+    refute_received :redaction_invoked
+  end
+
   defp source(server) do
     {:ok, page} = Server.history_page(server, projection: :chat, include_draft: true)
     {chat, _update} = Chat.apply_page(Chat.new("tenant", "chat"), page)

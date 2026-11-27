@@ -64,23 +64,13 @@ defmodule ExAgent.Tool.Search.Bridge do
   def visible_tools(tools, %Search{names: names}),
     do: Enum.reject(tools, &MapSet.member?(names, &1.name))
 
-  # Bind deferred descriptors alongside the offered tools for ordinary tool
-  # admission and C7. Only the offered tools enter the provider's definitions.
-  def selection(tools, inventory, bridge) do
+  # Bind the deferred descriptors that survived the request hooks for
+  # ordinary admission and C7. The provider sees only the offered tools.
+  def selection(tools, nil), do: {tools, tools}
+
+  def selection(tools, %Search{} = bridge) do
     offered = visible_tools(tools, bridge)
-
-    case bridge do
-      %Search{names: names} ->
-        if offered?(offered) do
-          deferred = Enum.filter(inventory, &MapSet.member?(names, &1.name))
-          {offered, offered ++ deferred}
-        else
-          {offered, offered}
-        end
-
-      nil ->
-        {offered, offered}
-    end
+    {offered, if(offered?(offered), do: tools, else: offered)}
   end
 
   def resolve(%Response{} = response, tools, capabilities) do

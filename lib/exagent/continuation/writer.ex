@@ -279,7 +279,17 @@ defmodule ExAgent.Continuation.Writer do
   defp open_request(state, frame, nil, nil), do: {:open, state, frame}
 
   defp open_request(state, _frame, record, reference),
-    do: {:open_resume, state.execution_scope, state.continuation_nodes, record, reference}
+    do:
+      {:open_resume, state.execution_scope, state.continuation_nodes, record, reference,
+       job_notice_turn?(state)}
+
+  defp job_notice_turn?(run) do
+    # The canonical request also identifies the turn after restore or handoff.
+    case Enum.at(ExAgent.Run.Handoff.messages(run), ExAgent.Run.Handoff.origin_index(run)) do
+      %Message.Request{parts: parts} -> Enum.any?(parts, &is_struct(&1, Part.JobNotice))
+      _ -> false
+    end
+  end
 
   defp structural_binding(nil, _, config) do
     case Store.load_record(config.store, :agent, config.id) do
@@ -757,6 +767,7 @@ defmodule ExAgent.Continuation.Writer do
        config: config,
        checkpoint: checkpoint,
        record: nil,
+       job_notice_turn?: false,
        pending: %{},
        guardrail_checks: %{},
        scope: nil,
@@ -908,7 +919,7 @@ defmodule ExAgent.Continuation.Writer do
   def handle_call({:open, _, _}, _, %{config: %{kind: :composition}} = s),
     do: {:reply, {:error, :unsupported_operation}, s}
 
-  def handle_call({:open_resume, _, _, _, _}, _, %{config: %{kind: :composition}} = s),
+  def handle_call({:open_resume, _, _, _, _, _}, _, %{config: %{kind: :composition}} = s),
     do: {:reply, {:error, :unsupported_operation}, s}
 
   def handle_call({:open, run, frame}, _, s) do
@@ -929,7 +940,12 @@ defmodule ExAgent.Continuation.Writer do
       "progress" => progress
     }
 
-    s = %{s | scope: run.execution_scope, nodes: run.continuation_nodes}
+    s = %{
+      s
+      | scope: run.execution_scope,
+        nodes: run.continuation_nodes,
+        job_notice_turn?: job_notice_turn?(run)
+    }
 
     {reply, s} =
       case fenced_record(s.config) do
@@ -956,11 +972,14 @@ defmodule ExAgent.Continuation.Writer do
     {:reply, open_attempt(reply), s}
   end
 
-  def handle_call({:open_resume, scope, nodes, record, reference}, _, s) do
+  def handle_call({:open_resume, scope, nodes, record, reference, job_notice_turn?}, _, s) do
     {reply, s} =
       case check_fence(s.config, record) do
         :ok ->
-          claim(%{s | record: record, scope: scope, nodes: nodes}, reference)
+          claim(
+            %{s | record: record, scope: scope, nodes: nodes, job_notice_turn?: job_notice_turn?},
+            reference
+          )
 
         error ->
           {error, s}
@@ -984,7 +1003,7 @@ defmodule ExAgent.Continuation.Writer do
         } = s
       )
       when is_function(notify, 2) do
-    {:reply, {:ok, {store, id, run, attempt}}, s}
+    {:reply, {:ok, {store, id, run, attempt, s.job_notice_turn?}}, s}
   end
 
   def handle_call(:follow_up_owner, _, s),
@@ -1408,25 +1427,14 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   def handle_call({:fail_turn, run}, {owner, _}, %{owner: owner} = s) do
-    case s.record do
-      %{"execution" => %{"state" => "claimed", "effects" => effects} = execution}
-      when map_size(effects) > 0 ->
-        if Record.unresolved?(execution) or ExAgent.Continuation.Deferral.count(execution) != 0 or
-             s.checkpoint.pending do
-          {:reply, :ok, s}
-        else
-          with {:ok, progress} <- frame_progress(s, run, "finish") do
-            {reply, next} =
-              close_failed_turn(s, run, Map.put(progress, "turn_failure", "settled"))
-
-            {:reply, reply, next}
-          else
-            {:error, _} -> {:reply, :ok, s}
-          end
-        end
-
-      _ ->
-        {:reply, :ok, s}
+    with %{"execution" => %{"state" => "claimed"} = execution} <- s.record,
+         true <-
+           is_nil(s.checkpoint.pending) and GuardrailEvidence.can_settle_failed_turn?(execution),
+         {:ok, progress} <- frame_progress(s, run, "finish") do
+      {reply, next} = close_failed_turn(s, run, Map.put(progress, "turn_failure", "settled"))
+      {:reply, reply, next}
+    else
+      _ -> {:reply, :ok, s}
     end
   end
 

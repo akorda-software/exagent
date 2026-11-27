@@ -15,13 +15,16 @@ defmodule ExAgent.ModelRequest do
       instructions. An opt-in `ExAgent.Memory.capability/2` can add data
       to the current user turn. Changing the projection never changes the
       history, `new_messages` or a later request.
-    * `:tools` — the function tools offered in this request. It starts as the
+    * `:tools` — the function tools selected for this request. It starts as the
       whole `:inventory`, in order, for every request: a selection never
       carries over to the next one. A hook may drop and reorder tools, but
       every tool must be one of the `:inventory` structs; any other value fails
       the run before IO with
       `{:capability_failed, module, :before_model_request, {:unknown_tool, name}}`.
-      Only the offered tools are executable for that request.
+      Only the selected tools are executable for that request. In
+      `ExAgent.Tool.Search` bridge mode, the final selection can include
+      deferred tools callable through the bridge. The runtime omits their
+      declarations from the provider request after the hooks run.
     * `:settings` — the `ExAgent.ModelSettings` for this request. It starts
       as the run's settings for every request and must be a struct that
       `ExAgent.ModelSettings.new/1` would build; any other value fails the run

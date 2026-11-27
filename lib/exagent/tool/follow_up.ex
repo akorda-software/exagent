@@ -31,8 +31,9 @@ defmodule ExAgent.Tool.FollowUp do
 
   `:max_pending` is per conversation (1–100, default 8). Admission accepts
   a due time between `:min_delay_ms` (default 1000) and `:max_delay_ms`
-  (default 30 days), up to 4,294,967,295 ms. `:allow_chaining` permits a
-  scheduled follow-up turn to schedule another and defaults to false.
+  (default 30 days), up to 4,294,967,295 ms. Scheduling from a turn
+  opened by a job notice requires `:allow_chaining`, which defaults
+  to false.
   """
   @spec tools(Store.scoped(), keyword()) :: [Tool.t()]
   def tools(store, opts \\ []) do
@@ -112,8 +113,8 @@ defmodule ExAgent.Tool.FollowUp do
     }
 
   defp schedule(store, ctx, %{"due_at" => due, "topic" => topic}, cap, delays, allow_chaining) do
-    with {:ok, conversation, {run, _} = source} <- owner(store, ctx),
-         true <- allow_chaining or is_nil(FollowUps.from_run_id(run)) or {:error, :chaining},
+    with {:ok, conversation, source, job_notice_turn?} <- owner(store, ctx),
+         true <- allow_chaining or not job_notice_turn? or {:error, :chaining},
          true <- FollowUps.topic?(topic) or {:error, :topic},
          {:ok, due, _} <- DateTime.from_iso8601(due),
          key when is_binary(key) <- ctx.idempotency_key,
@@ -124,7 +125,7 @@ defmodule ExAgent.Tool.FollowUp do
       scheduled(row)
     else
       {:error, :chaining} ->
-        {:tool_error, "This follow-up turn cannot schedule a follow-up."}
+        {:tool_error, "This job notice turn cannot schedule a follow-up."}
 
       {:error, :topic} ->
         {:retry, "Provide a nonempty topic of at most 2048 UTF-8 bytes."}
@@ -150,7 +151,7 @@ defmodule ExAgent.Tool.FollowUp do
   end
 
   defp list(store, ctx) do
-    with {:ok, conversation, _} <- owner(store, ctx),
+    with {:ok, conversation, _, _} <- owner(store, ctx),
          {:ok, rows} <- FollowUps.access(store, {:list, conversation}) do
       %{"follow_ups" => Enum.map(rows, &Map.put(scheduled(&1), "topic", &1.topic))}
     else
@@ -162,7 +163,7 @@ defmodule ExAgent.Tool.FollowUp do
 
   defp cancel(store, ctx, %{"follow_up_id" => ref}) do
     with true <- FollowUps.reference?(ref) or {:error, :invalid_id},
-         {:ok, conversation, source} <- owner(store, ctx),
+         {:ok, conversation, source, _} <- owner(store, ctx),
          {:ok, cancelled?} <- FollowUps.access(store, {:cancel, conversation, ref, source}) do
       %{"follow_up_id" => ref, "status" => if(cancelled?, do: "cancelled", else: "not_pending")}
     else
@@ -172,9 +173,10 @@ defmodule ExAgent.Tool.FollowUp do
   end
 
   defp owner(store, %{continuation: writer, run_id: run, parent_run_id: nil}) do
-    with {:ok, {scoped, conversation, ^run, attempt}} <- Writer.follow_up_owner(writer),
+    with {:ok, {scoped, conversation, ^run, attempt, job_notice_turn?}} <-
+           Writer.follow_up_owner(writer),
          true <- store.namespace == scoped.namespace and Subject.same_store?(store, scoped) do
-      {:ok, conversation, {run, attempt}}
+      {:ok, conversation, {run, attempt}, job_notice_turn?}
     else
       _ -> {:error, :follow_up_requires_conversation}
     end
