@@ -1,10 +1,11 @@
 defmodule ExAgent.MediaTest do
   use ExUnit.Case, async: true
 
-  alias ExAgent.{Continuation, Media, RateLimiter, Run, Store, Tool}
+  alias ExAgent.{Continuation, Media, RateLimiter, Run, RunError, Store, Tool, UsageLimits}
   alias ExAgent.Coordination.{Composition, Flow}
   alias ExAgent.Media.{Error, Images, OCR, Speech, Transcription}
   alias ExAgent.Message.Part.ToolCall
+  alias ExAgent.Message.Usage
   alias ExAgent.Models.Test
   alias ExAgent.Test.{MCPHTTPServer, ReqTransport}
   alias ExAgent.Tool.ResultStore
@@ -112,6 +113,31 @@ defmodule ExAgent.MediaTest do
     refute_received {:media_hold, %{request_id: "call_v2_" <> _}}
     refute_received {:media_hold, %{amount: 900_000}}
     assert length(MCPHTTPServer.journal(server)) == 1
+  end
+
+  test "strict token limits refuse units-only media before provider IO" do
+    {server, url} = serve()
+    store = {ResultStore.ETS, start_supervised!({ResultStore.ETS, []})}
+    tools = Media.tools(result_store: store, speak: [model: @speech] ++ openai(url))
+    usage = %Usage{input_tokens: 1, output_tokens: 1}
+    model = %Test{script: [speech_call(), "done"], usage: usage}
+    agent = ExAgent.new(model: model, tools: tools)
+    limits = %UsageLimits{request_limit: 3, output_tokens_limit: 1000}
+
+    assert {:error,
+            %RunError{
+              reason:
+                {:tool_execution_failed, "media_speak",
+                 {:accounting_unavailable, "output", :normalized_only}}
+            }} =
+             ExAgent.run(agent, "speak", usage_limits: limits)
+
+    assert MCPHTTPServer.journal(server) == []
+
+    assert {:ok, %{output: "done"}} =
+             ExAgent.run(agent, "speak", usage_limits: %{limits | accounting: :estimated})
+
+    assert [_] = MCPHTTPServer.journal(server)
   end
 
   test "stock transcription, speech, image generation and OCR retain their own evidence" do

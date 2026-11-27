@@ -2643,9 +2643,10 @@ la aplicación y consumidores con copias de eventos pertenece al host.
 3. Bajo el mismo límite de escritura que el resto del Store, la operación
    comprueba el diario. Borra raíz, proyecciones de lease, fragmentos y
    recibos de admisión en una sola mutación del backend. Un claim pendiente
-   deja `:closing`. Una incertidumbre activa o histórica sin reconocer
-   deja el diario, su snapshot y los recibos retenidos. En `:sealed`, se
-   permiten comandos administrativos de conciliación y cierre. La
+   deja `:closing`. Una incertidumbre activa o histórica sin reconocer o
+   una deferral externa abierta deja el diario, su snapshot y los recibos
+   retenidos. En `:sealed`, se permiten comandos administrativos de
+   entrega, conciliación y cierre. La
    ejecución nueva sigue bloqueada después de un borrado confirmado.
 4. Los backends asociados borran por clave cuando la eliminación primaria
    está confirmada. Un callback ausente devuelve `:unsupported`. Los
@@ -3701,6 +3702,45 @@ Reabrir uno exige una entrada en el registro de decisiones.
   TypeScript 2.4.0 ejercita las rondas en ambas direcciones.
   [Sondas](../../test/support/mcp_sdk_interop/README.md#input-rounds-on-july-2026) ·
   [SDK](https://github.com/modelcontextprotocol/typescript-sdk/releases/tag/v2.4.0)
+
+### 2026-11-27 — Correcciones de QA-w28c
+
+- **Borrado y finalización C7.** Un despacho externo con deferral abierta
+  conserva el diario, el snapshot y los recibos bajo una lápida sellada.
+  El recibo indica `:open_external_deferral`. Se puede entregar el resultado
+  o cancelar y conciliar antes de repetir el borrado. Una espera de datos
+  del host se puede borrar. Jobs durables comparten el reductor de
+  elegibilidad. En Flow, Composition y delegación, los claims y efectos
+  no confirmados protegen el diario padre. Un fallo fatal de tool confirmado
+  cierra el turno raíz con el CAS de fallo existente cuando todas las
+  operaciones están resueltas. La pérdida de dueño o de evidencia conserva
+  la vía de recuperación.
+- **Renovación y lápida en PostgreSQL.** Una renovación caliente de agente
+  con ámbito usa cinco sentencias, excluidos `BEGIN` y `COMMIT`. El
+  `FOR SHARE` del marcador precede al bloqueo de la raíz. Mantener ambos
+  en la transacción ordena la renovación frente al bloqueo exclusivo del
+  borrado. La sonda LOAD con 500 escritores registró 500 lecturas del marcador
+  por ráfaga y p95 de 103,2 ms inline y 126,7 ms segmentado.
+  [Mediciones](../guides/observability.md#continuation-lease-renewals)
+- **Autoridad y catálogo.** Un cambio de la regla ganadora por edición
+  devuelve `:permission_rule_changed` antes de confirmar la aprobación.
+  El diagnóstico incluye la referencia de la regla para los argumentos
+  editados. Volver a revisar automáticamente con otro responsable requeriría
+  una solicitud nueva. La decisión no cambia el binding de la solicitud
+  original. Judge admite `:catalog` en revisión y commit y Server usa el
+  catálogo con el que arranca. Reabrir un registro adoptado exige
+  `:continuation_catalog` y el diagnóstico lo nombra. Un replay de decisión
+  confirma su recibo previo aunque el despliegue haya cambiado.
+- **Admisión y HTTP.** Un contrato normalizado de tokens de Embeddings,
+  rerank o Media se rechaza bajo un límite estricto de tokens antes de
+  reservar o despachar. Finch conserva sus metadatos HTTP nativos. Su
+  acumulador contiene una referencia y el worker retiene el contenido.
+  Las credenciales usan `:headers_provider` con Mint directo. Se analiza
+  cada campo `WWW-Authenticate` completo. Se toleran elementos vacíos de
+  lista previstos por RFC 9110.
+- **Evidencia y migración.** Regresiones de ETS y PostgreSQL privado,
+  loopback HTTP y TestModel. No se exige una migración de datos para estos
+  cambios. [Migración QA-w28c](../guides/migration.md#apply-the-wave-28-qa-fixes)
 
 ### 2026-11-26 — Schema vacío por defecto en tools ReqLLM (G3-w28)
 

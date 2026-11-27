@@ -68,6 +68,13 @@ defmodule G3.EmbeddingsQualification do
         ]
       )
 
+    path = opts[:artifacts]
+
+    unless is_binary(path) and path != "" do
+      IO.puts(:stderr, "Supply --artifacts DIRECTORY for the qualification results.")
+      System.halt(64)
+    end
+
     live = opts[:live] == true
     cases = String.split(opts[:cases] || Enum.join(@cases, ","), ",")
     budget_usd = opts[:budget_usd] || if(not live, do: 0.20)
@@ -89,7 +96,6 @@ defmodule G3.EmbeddingsQualification do
       {:ok, _} = validator.validate_model(model)
     end
 
-    path = Keyword.fetch!(opts, :artifacts)
     :ok = File.mkdir(path)
     :ok = File.chmod(path, 0o700)
     source = G3.Source.fingerprint()

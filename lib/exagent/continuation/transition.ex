@@ -2929,9 +2929,17 @@ defmodule ExAgent.Continuation.Transition do
         {:error, :decision_conflict}
 
       true ->
-        {:ok, decision} = Approval.decision(p["decision"], actor_id, now, extra)
-        e = put_in(e, ["progress", "approvals", p["approval_id"], "decision"], decision)
-        {:ok, put_execution(r, %{e | "state" => if(open?(e), do: "pending", else: "ready")})}
+        check =
+          case extra do
+            %{"args" => args} -> Frame.check_approval_edit(r, approval, args)
+            _ -> :ok
+          end
+
+        with :ok <- check do
+          {:ok, decision} = Approval.decision(p["decision"], actor_id, now, extra)
+          e = put_in(e, ["progress", "approvals", p["approval_id"], "decision"], decision)
+          {:ok, put_execution(r, %{e | "state" => if(open?(e), do: "pending", else: "ready")})}
+        end
     end
   end
 

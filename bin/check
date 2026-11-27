@@ -12,7 +12,7 @@ Validate the checkout locally before committing and pushing:
 --partitions N      Run the offline suite in N isolated project copies (N >= 2)
                     and compare the final package with one built from that snapshot.
 --chaos             Add one seeded run with three BEAM peers and a private PostgreSQL.
-                    Set EXAGENT_CHAOS_PG_BIN when initdb isn't on PATH.
+                    Set EXAGENT_CHAOS_PG_BIN if PostgreSQL tooling can't be found on PATH.
 --chaos-long        Run eight consecutive chaos seeds. Set EXAGENT_CHAOS_ROUNDS
                     to override the count (1–12).
 --integrations      Check the two candidate Mix projects in their own dependency graphs.
@@ -57,6 +57,7 @@ done
 EXAGENT_CHECK_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 export EXAGENT_CHECK_ROOT
 cd -- "$EXAGENT_CHECK_ROOT"
+caller_path=$PATH
 if [[ -f .exagent-local/check-env.sh ]]; then
   # This ignored file belongs to the developer, like a local shell profile.
   source .exagent-local/check-env.sh
@@ -224,7 +225,7 @@ else
   run_partitioned_suite
 fi
 if [[ -n "$chaos_rounds" ]]; then
-  EXAGENT_CHAOS_ROUNDS="$chaos_rounds" \
+  PATH="$PATH:$caller_path" EXAGENT_CHAOS_ROUNDS="$chaos_rounds" \
     EXAGENT_CHAOS_HISTORY_DIR="${EXAGENT_CHAOS_HISTORY_DIR:-$evidence/chaos-history}" \
     run chaos mix_cli "$evidence/chaos.done" test \
     --warnings-as-errors --seed 37556 --only cluster_chaos test/exagent/cluster_chaos_test.exs

@@ -725,8 +725,15 @@ HTTP also accepts `:control_timeout` in the same range. It defaults to 1,000 ms
 and applies to control messages and session deletion. An out-of-range value
 raises `ArgumentError` before the first POST.
 
-Use the credential callback below for secrets. Finch includes static request
-and response headers in its telemetry, including authorization challenges.
+Use the credential callback below for secrets. Finch request, queue, send
+and recv events carry the `Finch.Request` in `metadata.request`.
+Its `:headers` include static authorization and custom headers.
+`[:finch, :recv, :stop]` carries response headers and trailers, including
+authorization challenges. `[:finch, :request, :stop]` may contain
+`{:ok, ref}` or `{:error, error, ref}` in `metadata.result`.
+The response accumulator stays in the exchange worker. Tool RPC request
+bodies are streamed through a callback. Handshake and control POSTs can
+carry their body directly in `metadata.request.body`.
 
 Informational responses such as 100 and 103 leave the client waiting for the
 final response. Only final headers can select the MCP session and content type.
@@ -843,6 +850,11 @@ to recover the CAS receipt. Polling and replay leave the original dispatch
 count at one. If the creation acknowledgement never reaches the journal,
 the effect stays uncertain. The extension assigns IDs at the remote server
 and provides no lookup by a client-selected idempotency key.
+
+Subject erasure retains an open task journal with
+`{:retained, :open_external_deferral}`. Use the private inbox reference to
+supply a confirmed result or cancel and reconcile the task. The subject
+tombstone fences new work while you settle the task and repeat erasure.
 
 Persisted workflow leaves and nested durable agents issue synchronous calls.
 Task subscriptions and task input exchange are outside the adapter. A task
@@ -981,6 +993,14 @@ The scope is the peer's space-delimited string. The error is a string such as
 `"invalid_token"` or `"insufficient_scope"`. A missing or invalid field is
 `nil`. Without a valid Bearer challenge, the HTTP denial remains
 `:unauthorized` or `:forbidden`.
+
+The client parses each `WWW-Authenticate` field in full. A malformed
+trailing element or a duplicate case-insensitive parameter invalidates
+that field. Other field lines can still provide a valid challenge. It
+ignores empty list elements within the response header budget and accepts
+commas inside quoted parameter values.
+[RFC 9110 list syntax](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.1.2)
+[WWW-Authenticate grammar](https://www.rfc-editor.org/rfc/rfc9110.html#section-11.6.1)
 
 Use the challenge as input to the host's OAuth implementation. Follow the MCP
 well-known lookup order if the metadata URL is absent. Apply the host's

@@ -6,6 +6,7 @@ defmodule ExAgent.Run.BufferedRequest do
 
   def execute(config, deadline, scope, request_id, dispatch) do
     with :ok <- ready(scope, deadline),
+         :ok <- ExecutionScope.check_normalized_tokens(scope),
          {:ok, quota} <- reserve_quota(config, deadline) do
       try do
         deadline = RateLimiter.attempt_deadline(quota, deadline)

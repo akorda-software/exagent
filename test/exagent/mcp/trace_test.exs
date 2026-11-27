@@ -284,14 +284,14 @@ defmodule ExAgent.MCP.TraceTest do
 
       [discover] = MCPHTTPServer.journal(peer)
       assert is_binary(discover.json["params"]["_meta"]["traceparent"])
-      assert_receive {:finch_trace, transport_config}
-      refute Map.has_key?(transport_config, :trace)
+      assert_receive {:finch_trace, {:ok, accumulator}}
+      assert is_reference(accumulator)
       assert :ok = Client.close(client)
     end)
   end
 
-  def report_finch(_, _, %{name: pool, result: {:ok, %{config: config}}}, {pool, owner}),
-    do: send(owner, {:finch_trace, config})
+  def report_finch(_, _, %{name: pool, result: result}, {pool, owner}),
+    do: send(owner, {:finch_trace, result})
 
   def report_finch(_, _, _, _), do: :ok
 

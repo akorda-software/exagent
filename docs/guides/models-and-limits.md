@@ -693,6 +693,12 @@ returns a reference and a byte count. Read the version 1 envelope with
 approval and write reconciliation rules. Keep the model and store bindings
 available across resumes.
 
+Embeddings, rerank and Media tools refuse a strict token limit before HTTP.
+Their token evidence is normalized or unavailable. The tool error wraps
+`{:accounting_unavailable, dimension, :normalized_only}`. To use these
+tools with qualified token subtotals, configure estimated accounting and a
+finite request limit.
+
 Use the returned indices or vectors with the host's retrieval system.
 [Request traces](observability.md#embedding-and-rerank-requests)
 

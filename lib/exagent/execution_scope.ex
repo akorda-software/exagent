@@ -170,6 +170,12 @@ defmodule ExAgent.ExecutionScope do
     do: call(scope.pid, {:check_reserved_request, scope.token, id})
 
   @doc false
+  def check_normalized_tokens(nil), do: :ok
+
+  def check_normalized_tokens(scope),
+    do: call(scope.pid, {:normalized_tokens, scope.token})
+
+  @doc false
   def tool_request_id(ref) when is_binary(ref), do: "model-" <> ref
 
   @doc false
@@ -539,6 +545,23 @@ defmodule ExAgent.ExecutionScope do
 
   def handle_call({:request_check, token}, _, state),
     do: {:reply, admission_check(state, token), state}
+
+  def handle_call({:normalized_tokens, token}, _, state) do
+    reply =
+      with {:ok, node} <- effect_node(state, token) do
+        check_ancestors(state, node, fn ancestor ->
+          check_limits(ancestor, fn limits ->
+            dimension = Enum.find(UsageLimits.dimensions(limits), &(&1 != "cost"))
+
+            if limits.accounting == :strict and dimension,
+              do: {:error, {:accounting_unavailable, dimension, :normalized_only}},
+              else: :ok
+          end)
+        end)
+      end
+
+    {:reply, reply, state}
+  end
 
   def handle_call({:restrict_usage, token, limits}, {owner, _}, state) do
     case active_node(state, token) do

@@ -1,7 +1,7 @@
 defmodule ExAgent.CatalogTest do
   use ExUnit.Case, async: false
 
-  alias ExAgent.{Catalog, Continuation, Store, TestRepo, Tool}
+  alias ExAgent.{Catalog, Continuation, Server, Store, TestRepo, Tool}
   alias ExAgent.Coordination.{Composition, Flow}
   alias ExAgent.Message.Part.ToolCall
   alias ExAgent.Models.Test
@@ -194,6 +194,79 @@ defmodule ExAgent.CatalogTest do
 
     assert {:ok, %{status: :approved}} =
              Continuation.decide(store, request, :approve, Keyword.put(opts, :catalog, good))
+  end
+
+  test "Server uses its configured catalogue for decisions", %{namespace: namespace} do
+    {adapter, durability} = adapter(:ets)
+    store = Store.scoped(adapter, namespace)
+    {ref, agent, binding} = version = entry("1")
+    [tool] = agent.tools
+    changed = %{agent | tools: [%{tool | description: "different"}]}
+    bad = Catalog.new([{ref, changed, binding}])
+    request = pause(runtime(store, "chat", durability), version)
+
+    server =
+      start_supervised!(
+        {Server,
+         [
+           agent: agent,
+           namespace: namespace,
+           agent_id: "chat",
+           store: adapter,
+           continuation:
+             Map.merge(binding, Map.drop(runtime(store, "chat", durability), [:store, :id])),
+           continuation_catalog: bad
+         ]}
+      )
+
+    authority = [actor: :test, authorize: fn :test, :approve, _ -> {:ok, "test"} end]
+
+    assert {:error, {:definition_incompatible, :tools}} =
+             Server.decide(server, request, :approve, authority)
+
+    assert {:ok, %{status: :pending, revision: revision}} = Continuation.get(store, "chat")
+    assert revision == request.revision
+    refute_received {:dispatched, _}
+  end
+
+  test "opening an adopted Server names the missing catalogue option", %{namespace: namespace} do
+    Process.flag(:trap_exit, true)
+    {adapter, durability} = adapter(:ets)
+    store = Store.scoped(adapter, namespace)
+    config = runtime(store, "conversation", durability)
+    older = entry("1")
+    {definition, agent, binding} = entry("2")
+    agent = %{agent | model: %Test{script: ["done 2"]}}
+    newer = {definition, agent, binding}
+    catalog = Catalog.new([older, newer])
+    ref = pause(config, older) |> approve(store)
+    assert {:ok, _} = ExAgent.resume(catalog, ref, continuation: config)
+
+    assert {:ok, %{record_id: record_id, revision: revision}} = Continuation.get(store, config.id)
+
+    assert {:ok, _} =
+             Continuation.adopt(store, config.id, catalog,
+               definition: definition,
+               record_id: record_id,
+               revision: revision,
+               operation_id: "adopt",
+               actor: :test,
+               authorize: fn :test, :adopt, _ -> {:ok, "test"} end
+             )
+
+    opts = [
+      agent: agent,
+      namespace: namespace,
+      agent_id: config.id,
+      store: adapter,
+      continuation: Map.merge(binding, Map.drop(config, [:store, :id]))
+    ]
+
+    assert {:error, {:restore_failed, {:adopted_definition_requires, :continuation_catalog}}} =
+             Server.start_link(opts)
+
+    server = start_supervised!({Server, [continuation_catalog: catalog] ++ opts})
+    assert {:ok, %{output: "done 2"}} = Server.chat(server, "after adoption")
   end
 
   test "adoption keeps the settled effect history and fences the next start",

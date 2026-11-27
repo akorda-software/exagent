@@ -1238,12 +1238,21 @@ defmodule ExAgent.ServerAdmissionTest do
     assert message =~ "still holds admission data"
 
     repo.query!("DELETE FROM #{table} WHERE key = $1", [physical])
-    assert [[0]] = repo.query!("SELECT count(*) FROM #{table}").rows
+    marker = "retention_subject:" <> ExAgent.Retention.Subject.key(encoded)
+
+    assert [[^marker, "open", nil]] =
+             repo.query!("SELECT key, data, admission_scope FROM #{table}").rows
 
     assert {:error, :idempotency_expired} =
              Store.Postgres.turn_admission(config, scope, {0, first}, :lookup)
 
-    assert [[nil]] = repo.query!("SELECT admission_scope FROM #{table}").rows
+    rows =
+      repo.query!("SELECT key, data, admission_scope FROM #{table}").rows
+      |> Map.new(fn [key, data, scope] -> {key, {data, scope}} end)
+
+    assert %{^marker => {"open", nil}, ^physical => {watermark, nil}} = rows
+    assert map_size(rows) == 2
+    assert {:ok, {:indexed, _}} = Admission.decode_state(watermark, encoded)
     assert {:error, %{postgres: %{message: ^message}}} = repo.query(down, [])
   end
 

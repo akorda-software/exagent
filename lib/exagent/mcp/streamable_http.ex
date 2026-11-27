@@ -419,19 +419,34 @@ defmodule ExAgent.MCP.StreamableHTTP do
   defp stream(method, %{headers_provider: nil} = config, headers, body, acc) do
     req = build_request(method, config.url, headers, body, acc.phase)
     remaining = max(acc.deadline - now(), 1)
+    ref = make_ref()
 
-    case Finch.stream_while(req, config.finch, acc, &receive_part/2,
-           receive_timeout: remaining,
-           pool_timeout: remaining,
-           request_timeout: remaining
-         ) do
-      {:ok, acc} -> {:ok, acc}
-      {:error, _, acc} -> {:error, acc}
+    # The HTTP1 pool runs the stream callbacks in the calling process.
+    # Finch publishes its accumulator in request telemetry. Give it a reference.
+    Process.put(ref, Map.put(acc, :upload, body))
+
+    try do
+      case Finch.stream_while(req, config.finch, ref, &receive_finch_part/2,
+             receive_timeout: remaining,
+             pool_timeout: remaining,
+             request_timeout: remaining
+           ) do
+        {:ok, ^ref} -> {:ok, Process.get(ref)}
+        {:error, _, ^ref} -> {:error, Process.get(ref)}
+      end
+    after
+      Process.delete(ref)
     end
   end
 
   defp stream(method, config, headers, body, acc),
     do: Direct.stream(method, config, headers, body, acc, &receive_part/2)
+
+  defp receive_finch_part(part, ref) do
+    {action, acc} = receive_part(part, Process.get(ref))
+    Process.put(ref, acc)
+    {action, ref}
+  end
 
   defp request_headers(config, value, phase, session, routing, host_headers) do
     headers =
@@ -467,17 +482,23 @@ defmodule ExAgent.MCP.StreamableHTTP do
   defp build_request(method, url, headers, body, :request) do
     headers = [{"content-length", Integer.to_string(byte_size(body))} | headers]
 
-    # A failed body write can still have delivered bytes to the peer.
-    stream_body = fn
-      %{body_started?: false} = acc -> {:data, body, %{acc | body_started?: true}}
-      acc -> {:done, acc}
-    end
-
-    Finch.build(method, url, headers, {:stream, stream_body})
+    Finch.build(method, url, headers, {:stream, &finch_upload/1})
   end
 
   defp build_request(method, url, headers, body, _phase),
     do: Finch.build(method, url, headers, body)
+
+  defp finch_upload(ref) do
+    case Process.get(ref) do
+      %{body_started?: false, upload: body} = acc ->
+        # A failed body write can still have delivered bytes to the peer.
+        Process.put(ref, %{Map.delete(acc, :upload) | body_started?: true})
+        {:data, body, ref}
+
+      _ ->
+        {:done, ref}
+    end
+  end
 
   defp encode(nil), do: {:ok, ""}
 

@@ -594,14 +594,17 @@ All predicates in an argument rule must match. A string key selects an
 argument by its JSON name. A list of keys follows nested objects.
 A missing or non-text value skips that rule. The last matching rule wins.
 The argument glob covers the entire string. `*` matches zero or more bytes
-and `?` matches one byte. The tool's callable can enforce the semantics of
-the operation, such as which shell commands or SQL queries it can execute.
+and `?` matches one byte. For shell arguments, `git *` also matches
+`git status; printf sample`. Prefer a tool that validates structured
+arguments and invokes a fixed executable with an argument vector. For a
+tool that accepts shell text, place `:deny` rules for shell operators after
+allow rules and enforce allowed operations in the callable.
 
 Pass `permissions: permissions` to `ExAgent.run/3` or `ExAgent.run_stream/3`.
 Permissions see the arguments after the preparation hooks and schema
 validation. Reviewer edits need to pass schema validation and permissions
-again. An edit cannot cross a denial or introduce a new policy requiring
-approval. Use [persisted approval](durability-and-approvals.md#use-persisted-approval)
+again. An edit must keep the winning rule of every applicable policy and
+satisfy each policy. Use [persisted approval](durability-and-approvals.md#use-persisted-approval)
 when the review must outlive the current process.
 
 ## Control how tool calls run

@@ -305,6 +305,11 @@ preflight, capability hooks and host codecs can already have run. Reconcile
 their effects before explicitly recovering the expired lease and deciding
 whether to resume.
 
+A confirmed fatal tool failure can close the root agent turn and release
+its lease before returning. The Store records `:failed` with the existing
+effect evidence. An unresolved effect or an open deferral still needs the
+ordinary recovery path.
+
 For a workflow step, only the sequence owner or the registered live Flow
 branch for the current attempt can certify its admission refusal. The
 Writer also checks the step cursor, earlier effects and worker drain.
@@ -517,7 +522,7 @@ A request's `:decisions` lists what it accepts:
 | Decision | Effect |
 | --- | --- |
 | `:approve` | The call runs with the model's arguments. |
-| `{:approve, args: map}` | An edit: the call runs once with the reviewer's arguments. Pass the `ExAgent.Tool` the model was offered as `tool:`. |
+| `{:approve, args: map}` | The call runs once with the accepted arguments. Pass the offered `ExAgent.Tool` as `tool:` or supply `catalog:`. |
 | `:deny`, `{:deny, message: text}` | The call returns `:denied` with the message (1 to 4096 bytes; by default "The reviewer denied this tool call.") and the model continues. |
 | `:cancel` | Stops the run, like `decide(store, id, :cancel, opts)`. |
 
@@ -539,6 +544,10 @@ written in either case. The model's tool call in the history is not
 rewritten: the model sees the result of the edited call. The authorizer
 receives `:edit` instead of `:approve`, with `:original_args` and `:args` in
 its target, so a policy can approve without allowing edits.
+An edit that reaches a different winning rule leaves the request pending
+and returns `{:error, {:permission_rule_changed, %{permission_rule: rule}}}`.
+The diagnostic names the edited rule, or `nil` for a default. Review the
+original call or request a new submission under the effective rule.
 In a root C7 run with a tool-input guard, approval records the reviewed
 arguments. Resume checks those exact arguments before writing the intent.
 
@@ -561,7 +570,7 @@ Use `"allow"` and `"deny"` labels and optionally `"ask"` for abstention.
 ```elixir
 alias ExAgent.Judge.Approval
 
-authority = [actor: reviewer, authorize: &MyApp.Approvals.authorize/3]
+authority = [actor: reviewer, authorize: &MyApp.Approvals.authorize/3, catalog: catalog]
 
 with {:ok, review} <-
        Approval.review(store, request, authority ++ [classifier: classifier, version: "2"]),
@@ -572,6 +581,8 @@ end
 
 The authorizer handles `:review` before inference and `:approve` or
 `:deny` at the decision CAS. Return the same reviewer ID both times.
+Supply the catalogue for the deployed definition versions at both stages.
+An unavailable or incompatible version leaves the request pending.
 The reviewer sees the stored tool name and arguments. It uses a separate
 usage budget for inference. `Approval.usage/1` exposes the qualified review
 usage. Text judges take `:model` and `:policy` in place of `:classifier`.
@@ -808,6 +819,7 @@ with its current agent and continuation and pass the catalogue as
 `catalog: catalog` to `Continuation.decide/4` to verify the saved leaf and
 tool before committing an approval or edit. An unavailable old version
 leaves the approval pending. Authorized cancellation remains available.
+Server decisions use its configured `:continuation_catalog` when supplied.
 
 For model reconciliation or retry, pass `agent: catalog` in place of the
 agent and its binding. The operation resolves the effect's saved leaf.
@@ -849,7 +861,9 @@ Continuation.adopt(store, id, catalog,
 
 The authorizer receives `:adopt` and the requested binding. The receipt
 retains the original snapshot and effect journal, and the census now counts
-the adopted binding. Open a fresh Server using the adopted configuration.
+the adopted binding. Open a fresh Server using the adopted configuration and
+`:continuation_catalog`. Without the catalogue, the Server returns
+`{:error, {:restore_failed, {:adopted_definition_requires, :continuation_catalog}}}`.
 Its next turn starts with accepted history and the new model. Pending work,
 unresolved effects and unanswered tool batches must be settled first.
 

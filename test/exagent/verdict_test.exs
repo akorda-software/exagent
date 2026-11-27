@@ -1,7 +1,7 @@
 defmodule ExAgent.VerdictTest do
   use ExUnit.Case, async: true
 
-  alias ExAgent.{Classifier, Continuation, Judge, Permissions, Store, Tool, UsageLimits}
+  alias ExAgent.{Catalog, Classifier, Continuation, Judge, Permissions, Store, Tool, UsageLimits}
   alias ExAgent.Judge.Approval
   alias ExAgent.Message.{Part, Usage}
   alias ExAgent.Models.Test
@@ -73,6 +73,56 @@ defmodule ExAgent.VerdictTest do
     assert_raise ArgumentError, ~r/:classifier/, fn ->
       Judge.approver(model: %Test{}, policy: "A policy", classifier: classifier)
     end
+  end
+
+  test "automatic review and commit validate the supplied catalogue before one decision CAS" do
+    {agent, config, request} = pause()
+    [tool] = agent.tools
+    binding = Map.take(config, [:definition, :policy, :model_ref, :model_codec])
+    good = Catalog.new([{config.definition, agent, binding}])
+    drifted = %{agent | tools: [%{tool | description: "changed definition"}]}
+    bad = Catalog.new([{config.definition, drifted, binding}])
+    owner = self()
+
+    reviewer =
+      classifier(fn _ ->
+        send(owner, :reviewed)
+        choice("allow")
+      end)
+
+    opts = authorized()
+    review_opts = [classifier: reviewer, version: "1"] ++ opts
+
+    assert {:ok, review} = Approval.review(config.store, request, review_opts)
+    assert_received :reviewed
+
+    assert {:error, {:definition_incompatible, :tools}} =
+             Approval.commit(config.store, review, [catalog: bad] ++ opts)
+
+    assert {:ok, %{status: :pending, revision: revision}} =
+             Continuation.get(config.store, config.id)
+
+    assert revision == request.revision
+    refute_received :effect
+
+    assert {:error, {:definition_incompatible, :tools}} =
+             Approval.review(config.store, request, [catalog: bad] ++ review_opts)
+
+    refute_received :reviewed
+    assert {:ok, review} = Approval.review(config.store, request, [catalog: good] ++ review_opts)
+    assert_received :reviewed
+
+    assert {:ok, %{continuation: ref}} =
+             Approval.commit(config.store, review, [catalog: good] ++ opts)
+
+    assert {:ok, %{replayed: true}} =
+             Approval.commit(config.store, review, [catalog: bad] ++ opts)
+
+    assert {:ok, %{output: "done"}} =
+             ExAgent.resume(good, ref, continuation: Map.drop(config, Map.keys(binding)))
+
+    assert_received :effect
+    refute_received :effect
   end
 
   test "C7 certifies allow with evidence and replays the commit without re-reviewing" do

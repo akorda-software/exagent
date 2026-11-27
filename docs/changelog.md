@@ -39,6 +39,19 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   authorization-response validation for host-owned OAuth.
   [Migration](guides/migration.md#migrate-mcp-http-negotiation-and-input)
 
+- QA-w28c keeps externally deferred C7 effects and associated data under the
+  erasure fence. Settled fatal tool returns can close the root claim immediately.
+  A warm scoped PostgreSQL agent renewal uses five SQL statements, including
+  the shared lock on the retention marker.
+  Reviewer edits must keep their winning permission rule. Judge review and
+  commit accept a catalogue, and Server uses its configured catalogue for
+  decisions and names the option when reopening adopted records requires it.
+  Strict token limits refuse normalized Embeddings, rerank and Media tool
+  requests before dispatch. MCP omits the response accumulator from Finch
+  telemetry and tolerates empty elements in authorization challenge lists.
+  The chaos gate finds PostgreSQL on PATH, and the offline embeddings CLI names
+  its required artifact directory. [Migration](guides/migration.md#apply-the-wave-28-qa-fixes)
+
 - ReqLLM accepts the default empty tool parameter schema (`%{}`) as an
   open object inside the required arguments envelope.
   [Migration](guides/migration.md#declare-closed-tools-explicitly)

@@ -532,7 +532,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
               partial: partial
             }} = ExAgent.run(agent(tool), "go", Keyword.delete(opts(ctx.store), :permissions))
 
-    assert_tool_outcome(ctx.store, partial, :failed, :claimed)
+    assert_tool_outcome(ctx.store, partial, :failed, :failed)
     assert partial.request_count == 1
     refute_received :model_second
     assert {:error, :http_transport_error} = Client.call_tool(client, "echo", %{})
@@ -549,16 +549,16 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
         {520, {:http_status, 520}, :unknown, :uncertain},
         {524, {:http_status, 524}, :unknown, :uncertain},
         {598, {:http_status, 598}, :unknown, :uncertain},
-        {501, {:http_status, 501}, :failed, :claimed},
-        {522, {:http_status, 522}, :failed, :claimed},
+        {501, {:http_status, 501}, :failed, :failed},
+        {522, {:http_status, 522}, :failed, :failed},
         {:malformed_json, :invalid_jsonrpc, :unknown, :uncertain},
         {:forbidden_ack, :forbidden, :unknown, :uncertain},
         {:disconnected_sse, :http_transport_error, :unknown, :uncertain},
         {:http_worker_down, :http_worker_down, :unknown, :uncertain},
         {:malformed_result_block, :invalid_tool_result, :unknown, :uncertain},
         {:malformed_structured_content, :invalid_tool_result, :unknown, :uncertain},
-        {:rpc_error, {:jsonrpc_error, -32602}, :failed, :claimed},
-        {:forbidden_call, :forbidden, :failed, :claimed}
+        {:rpc_error, {:jsonrpc_error, -32602}, :failed, :failed},
+        {:forbidden_call, :forbidden, :failed, :failed}
       ] do
     test "durable HTTP tool outcome after #{source}", ctx do
       assert_http_outcome(
@@ -708,7 +708,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
                 partial: partial
               }} = ExAgent.resume(fixture.agent, fixture.approved, fixture.opts)
 
-      record = assert_tool_outcome(fixture.store, partial, :failed, :claimed)
+      record = assert_tool_outcome(fixture.store, partial, :failed, :failed)
       assert_rotated_post(ctx.first, unquote(version))
       refute_received {:catalogue_effect, _, _}
       refute_received :model_second
@@ -907,7 +907,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
           {:lost_send_ack, {:send_failed, :rejected}, :unknown, :uncertain},
           {:malformed_result, :invalid_tool_result, :unknown, :uncertain},
           {:malformed_rpc_error, :invalid_jsonrpc, :unknown, :uncertain},
-          {:method_with_result, {:jsonrpc_error, -32602}, :failed, :claimed},
+          {:method_with_result, {:jsonrpc_error, -32602}, :failed, :failed},
           {:ambiguous_reply, :invalid_jsonrpc, :unknown, :uncertain},
           {:duplicate_result, :duplicate_json_key, :unknown, :uncertain}
         ] do
@@ -1328,14 +1328,14 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
                 partial: partial
               }} = ExAgent.resume(definition, ref, config)
 
-      record = assert_tool_outcome(ctx.store, partial, :failed, :claimed)
+      record = assert_tool_outcome(ctx.store, partial, :failed, :failed)
       assert effects(ctx.first) == []
       refute_received :model_second
 
       Agent.update(source, fn _ -> {identity().principal, "synthetic-restored"} end)
       current = Record.runtime_reference(record, "conversation")
 
-      assert {:error, %ExAgent.RunError{reason: {:continuation_not_ready, :claimed}}} =
+      assert {:error, %ExAgent.RunError{reason: {:continuation_not_ready, :failed}}} =
                ExAgent.resume(definition, current, config)
 
       fresh = put_in(config, [:continuation, :id], "fresh-execution")

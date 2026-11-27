@@ -161,6 +161,49 @@ defmodule ExAgent.MCP.HTTPCredentialsTest do
     end
   end
 
+  test "Finch request telemetry keeps the static headers but omits the response accumulator" do
+    pool = __MODULE__.Pool
+    start_supervised!({Finch, name: pool, pools: %{default: [protocols: [:http1]]}})
+    server = start_supervised!({Server, tools: [MCPServerEndpoint.echo()]})
+
+    peer =
+      start_supervised!(
+        {MCPHTTPServer, owner: self(), handler: MCPServerEndpoint.handler(server)}
+      )
+
+    client =
+      start_supervised!(
+        {Client,
+         transport: :streamable_http,
+         url: MCPHTTPServer.url(peer),
+         finch: pool,
+         headers: [{"authorization", "Bearer " <> @secret}]}
+      )
+
+    handler = {__MODULE__, make_ref()}
+
+    capture = fn event, _, metadata, owner ->
+      if metadata[:name] == pool, do: send(owner, {event, metadata})
+    end
+
+    :ok = :telemetry.attach_many(handler, @finch_events, capture, self())
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    assert {:ok, result} =
+             Client.call_tool(client, "echo", %{"text" => "private argument"})
+
+    assert %{"text" => "private argument"} = Jason.decode!(result)
+
+    token = "Bearer " <> @secret
+
+    assert_receive {[:finch, :request, :stop],
+                    %{request: %{headers: headers}, result: {:ok, result}}}
+
+    assert {"authorization", token} in headers
+    assert is_reference(result)
+    assert [%{headers: %{"authorization" => ^token}}] = tool_requests(peer)
+  end
+
   def finch_event(_, _, metadata, owner), do: send(owner, {:finch, metadata})
 
   test "an expired upload leaves the credential gate available to abandon" do

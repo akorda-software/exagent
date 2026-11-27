@@ -844,7 +844,9 @@ defmodule ExAgent.Server do
 
   `target` is an item from `pending/1` with the decisions and options of
   `ExAgent.Continuation.decide/4`, or `:run` for `:cancel` and `:expire` with
-  the binding options of its logical-ID form. Invalid options raise
+  the binding options of its logical-ID form. The Server's configured
+  `:continuation_catalog` takes precedence when validating a fresh approval.
+  Invalid options raise
   `ArgumentError` in the caller. An item of another agent or namespace returns
   `{:error, :stale_request}` before any IO. Returns the
   `t:ExAgent.Continuation.admin_reply/0` and, unless replayed, broadcasts
@@ -1453,8 +1455,20 @@ defmodule ExAgent.Server do
     result =
       with :ok <- own_item(state, target) do
         case target do
-          :run -> ExAgent.Continuation.decide(state.store, state.agent_id, decision, internal)
-          request -> ExAgent.Continuation.decide(state.store, request, decision, internal)
+          :run ->
+            ExAgent.Continuation.decide(state.store, state.agent_id, decision, internal)
+
+          request ->
+            internal =
+              if state.continuation_catalog do
+                internal
+                |> Keyword.delete(:tool)
+                |> Keyword.put(:catalog, state.continuation_catalog)
+              else
+                internal
+              end
+
+            ExAgent.Continuation.decide(state.store, request, decision, internal)
         end
       end
 
@@ -2965,7 +2979,11 @@ defmodule ExAgent.Server do
     end
   end
 
-  defp historical_definition(_config, nil, _record), do: {:ok, nil}
+  defp historical_definition(_config, nil, record) do
+    if Record.adopted_binding(record),
+      do: {:error, {:adopted_definition_requires, :continuation_catalog}},
+      else: {:ok, nil}
+  end
 
   defp historical_definition(config, catalog, %{"record_version" => 1} = record) do
     identity = Catalog.record_identity(record)

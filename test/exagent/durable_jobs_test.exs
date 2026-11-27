@@ -10,6 +10,7 @@ defmodule ExAgent.DurableJobsTest do
     Message,
     Permissions,
     RateLimiter,
+    Retention,
     RunError,
     Server,
     Store,
@@ -101,6 +102,7 @@ defmodule ExAgent.DurableJobsTest do
 
             case mode do
               :unknown -> {:unknown, :lost_ack}
+              :defer -> {:defer, %{"task_id" => "external-job"}}
               :schema_tool -> "private durable value"
               _ -> "confirmed"
             end
@@ -1767,6 +1769,41 @@ defmodule ExAgent.DurableJobsTest do
       refute_received :resolved
       refute_received :effect
       refute_received :notified
+    end
+
+    test "a deferred durable Job keeps its remote task and fences Oban delivery", c do
+      mode(c, :defer)
+      id = Durable.new_id()
+      assert {:ok, ^id} = Durable.start(c.h, id, @ref, "private input")
+      assert %{snoozed: 1} = drain()
+      assert_received :effect
+
+      job_store = Durable.store(c.h)
+
+      assert {:ok, [%{kind: :external, meta: %{"task_id" => "external-job"}} = call]} =
+               Continuation.pending(job_store, id)
+
+      subject = Store.scoped(:ets, c.ns)
+      options = [jobs: [{{Durable, c.h}, id}]]
+
+      assert {:ok, %{jobs: [{:retained, :open_external_deferral}]}} =
+               Retention.erase(subject, "chat", options)
+
+      assert {:cancel, :subject_erased} = perform(c, id)
+      assert {:ok, %{status: :pending}} = Durable.status(c.h, id)
+
+      assert {:ok, %{tools: [tool]}, _, _} = Worker.resolve(c.ns, @ref)
+
+      assert {:ok, %{status: :approved}} =
+               Continuation.supply_result(job_store, call, {:succeeded, "external receipt"},
+                 actor: :host,
+                 authorize: fn :host, :supply_result, _ -> {:ok, "host"} end,
+                 tool: tool
+               )
+
+      assert {:ok, %{jobs: [:deleted]}} = Retention.erase(subject, "chat", options)
+      assert {:error, :not_found} = Durable.status(c.h, id)
+      refute_received :effect
     end
 
     test "a job notice with an unconfirmed send retains its receipt for manual resolution", c do

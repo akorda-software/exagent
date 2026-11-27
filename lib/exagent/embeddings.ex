@@ -445,6 +445,9 @@ defmodule ExAgent.Embeddings do
       {:error, %Error{reason: {:accounting_unavailable, "cost", :budget_unavailable} = reason}} ->
         {:error, reason}
 
+      {:error, %Error{reason: {:accounting_unavailable, _, :normalized_only} = reason}} ->
+        {:error, reason}
+
       {:error, %Error{reason: reason, usage: usage}}
       when reason in [:invalid_response, :output_limit, :provider_rejected] ->
         {:tool_error, "The request ended without a deliverable result. Do not repeat it.", usage}

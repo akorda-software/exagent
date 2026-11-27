@@ -107,6 +107,38 @@ text and JSON schema version 1. Set `:catalogue_max_age_days` in
 Use the provider's replacement model ID explicitly after qualifying it.
 [ReqLLM compatibility canary](https://github.com/akorda-software/exagent/blob/main/docs/development/verification.md#canario-de-reqllm-main)
 
+### Apply the wave 28 QA fixes
+
+- Handle `{:retained, :open_external_deferral}` in subject erasure receipts.
+  The journal, snapshot, turn receipts and supported dependent stores stay
+  available. Supply the result or cancel and reconcile the task under the
+  sealed tombstone. Repeat erasure with the same mappings. Confirmed fatal
+  tool errors can now return a journal already at `:failed` with its lease
+  released. Keep the existing recovery path for unconfirmed effects.
+- Budget five SQL statements per warm PostgreSQL renewal of a scoped agent,
+  excluding transaction boundaries. The statement that locks the retention
+  marker shares the renewal transaction.
+  [Renewal measurements](observability.md#continuation-lease-renewals)
+- Handle `{:error, {:permission_rule_changed, %{permission_rule: rule}}}`
+  when applying a reviewer edit. A rejected edit leaves the original request
+  pending. Approve or deny that call, or obtain a new submission under the
+  effective rule. Reviewers can read the trusted `:permission_rule` on the
+  authorizer target for valid decisions. Existing receipts still replay.
+- Pass the current `catalog:` to both `Judge.Approval.review/3` and
+  `commit/3`. A Server uses its configured catalogue for decisions. Keep
+  `:continuation_catalog` on Servers reopening adopted conversations.
+  Without it, startup reports
+  `{:restore_failed, {:adopted_definition_requires, :continuation_catalog}}`.
+- Embedding, rerank and Media tools use normalized or unavailable token
+  evidence. Under strict token limits their admission fails before provider
+  IO with `{:accounting_unavailable, dimension, :normalized_only}` as the
+  tool error cause. Use a finite request limit with `accounting: :estimated`
+  for runs that accept qualified subtotals.
+- Move MCP credentials to `:headers_provider` to use Mint directly. Finch
+  subscribers can still see static headers in native request events. The
+  request stop event now contains an opaque accumulator reference in the
+  returned tuple. [HTTP transport and credentials](mcp.md#rotate-http-credentials)
+
 ### Apply the wave 26 adoption fixes
 
 - Refresh generated chat integrations. Forward the chat module's optional

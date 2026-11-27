@@ -101,8 +101,9 @@ dos pruebas de la espera de un memo suspendido usan este perfil.
 ### Caos de clúster
 
 `./bin/check --chaos` añade una ronda con semilla 37556. Requiere PostgreSQL
-nativo con `initdb`, `pg_ctl` y `createdb` en el mismo directorio. Configura
-`EXAGENT_CHAOS_PG_BIN` si `initdb` queda fuera del PATH. El perfil crea una
+nativo con `initdb`, `pg_ctl` y `createdb` en el mismo directorio. Busca ese
+directorio con `pg_config --bindir` o a partir de `initdb` en el PATH.
+`EXAGENT_CHAOS_PG_BIN` permite indicar explícitamente la ruta. El perfil crea una
 base efímera por socket Unix privado y la borra al terminar. Usa un
 `TMPDIR` corto si la ruta por defecto excede el límite del socket.
 

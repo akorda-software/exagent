@@ -119,6 +119,15 @@ defmodule ExAgent.PermissionsTest do
       assert Permissions.decide(both, "shell", %{"command" => ""}) == :allow
     end
 
+    test "an argument glob matches bytes across a shell command separator" do
+      rule = {"shell", :allow, args: %{"command" => "git *"}}
+      args = %{"command" => "git status; printf sample"}
+      assert Permissions.decide(Permissions.new!(rules: [rule]), "shell", args) == :allow
+
+      deny = {"shell", :deny, args: %{"command" => "*;*"}}
+      assert Permissions.decide(Permissions.new!(rules: [rule, deny]), "shell", args) == :deny
+    end
+
     test "requires all HTTP conditions and matches the entire text" do
       policy =
         Permissions.new!(
@@ -274,9 +283,19 @@ defmodule ExAgent.PermissionsTest do
       agent = ExAgent.new(model: model, tools: [tool])
 
       policy =
-        Permissions.new!(default: :deny, rules: [{"shell", :ask, args: %{"command" => "git *"}}])
+        Permissions.new!(
+          default: :deny,
+          rules: [
+            {"shell", :ask, args: %{"command" => "git *"}},
+            {"shell", :ask, args: %{"command" => "npm *"}}
+          ]
+        )
 
-      for {command, status} <- [{"git diff", :succeeded}, {"rm -rf /tmp/example", :denied}] do
+      for {command, status} <- [
+            {"git diff", :succeeded},
+            {"npm publish", :denied},
+            {"blocked", :denied}
+          ] do
         opts = [
           permissions: policy,
           approve: fn %{args: ^original} -> {:approve, args: %{"command" => command}} end

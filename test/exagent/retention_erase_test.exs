@@ -1,7 +1,18 @@
 defmodule ExAgent.RetentionEraseTest do
   use ExUnit.Case, async: false
 
-  alias ExAgent.{Continuation, Conversations, Jobs, Memory, Retention, Server, Store, TestRepo}
+  alias ExAgent.{
+    Continuation,
+    Conversations,
+    Jobs,
+    Memory,
+    Retention,
+    Server,
+    Store,
+    TestRepo,
+    Tool
+  }
+
   alias ExAgent.Message.{Part, Request}
   alias ExAgent.Models.Test
   alias ExAgent.Server.Snapshot
@@ -12,6 +23,7 @@ defmodule ExAgent.RetentionEraseTest do
   @id "conversation"
   @table __MODULE__.Store
   @manager __MODULE__.Conversations
+  @reference %{"task_id" => "task-1", "poll_interval_ms" => 1000}
 
   setup context do
     case context[:backend] do
@@ -196,6 +208,100 @@ defmodule ExAgent.RetentionEraseTest do
 
       assert :ok = check_physical_erasure(c, unquote(backend))
     end
+
+    @tag backend: backend
+    if backend != :ets, do: @tag(:postgres)
+
+    test "#{backend} preserves a pending external task and its artifacts under the sealed fence",
+         c do
+      owner = self()
+
+      tool =
+        Tool.new(
+          name: "render",
+          call: fn _, _ ->
+            send(owner, :started_remote)
+            {:defer, @reference}
+          end
+        )
+
+      agent = agent_for(tool)
+      config = Map.merge(continuation(c.adapter), %{store: c.store, id: @id})
+
+      assert {:ok, %{status: :paused, run_id: run_id}} =
+               ExAgent.run(agent, "render", continuation: config)
+
+      assert_received :started_remote
+
+      assert {:ok, [%{kind: :external, meta: @reference} = deferred]} =
+               Continuation.pending(c.store, @id)
+
+      results = start_supervised!(ResultStore.ETS)
+      assert :ok = ResultStore.ETS.put(results, run_id, "ref", "private")
+      options = [result_store: [{{ResultStore.ETS, results}, run_id}]]
+
+      retained = {:retained, :open_external_deferral}
+
+      assert {:ok,
+              %{
+                journal: ^retained,
+                snapshot: ^retained,
+                admission_receipts: ^retained,
+                result_store: [^retained],
+                tombstone: :sealed
+              }} =
+               Retention.erase(c.store, @id, options)
+
+      assert {:ok, [still_pending]} = Continuation.pending(c.store, @id)
+      assert %{still_pending | operation_id: deferred.operation_id} == deferred
+      assert {:ok, "private"} = ResultStore.ETS.fetch(results, run_id, "ref")
+
+      assert {:error, %{reason: :continuation_pending}} =
+               ExAgent.run(agent, "late", continuation: config)
+
+      assert {:ok, %{status: :approved, continuation: ref}} =
+               Continuation.supply_result(c.store, deferred, {:succeeded, "remote result"},
+                 actor: :host,
+                 authorize: fn :host, :supply_result, _ -> {:ok, "host"} end,
+                 tool: tool
+               )
+
+      assert {:error, %{reason: reason}} = ExAgent.resume(agent, ref, continuation: config)
+      assert reason in [:subject_erased, {:continuation_checkpoint_failed, :subject_erased}]
+
+      assert {:ok, %{journal: :deleted, result_store: [:deleted], tombstone: :sealed}} =
+               Retention.erase(c.store, @id, options)
+
+      assert {:error, :not_found} = Continuation.get(c.store, @id)
+      assert {:error, :expired} = ResultStore.ETS.fetch(results, run_id, "ref")
+      assert :ok = check_physical_erasure(c, unquote(backend))
+      refute_received :started_remote
+    end
+
+    @tag backend: backend
+    if backend != :ets, do: @tag(:postgres)
+
+    test "#{backend} erases a settled tool failure without waiting for its lease", c do
+      tool = Tool.new(name: "render", call: fn _, _ -> {:error, :boom} end)
+      config = Map.merge(continuation(c.adapter), %{store: c.store, id: @id})
+
+      assert {:error, %{reason: {:tool_execution_failed, "render", :boom}}} =
+               ExAgent.run(agent_for(tool), "render", continuation: config)
+
+      assert {:ok, %{status: :failed, effects: effects}} = Continuation.get(c.store, @id)
+      assert Enum.any?(effects, &match?(%{kind: :tool, state: :confirmed, status: :failed}, &1))
+      assert {:ok, %{open: 0, closed: 1}} = Continuation.census(c.store, include_closed: true)
+      assert {:ok, %{journal: :deleted, tombstone: :sealed}} = Retention.erase(c.store, @id, [])
+    end
+  end
+
+  test "erases a deferral that only waits for host input", c do
+    tool = Tool.new(name: "render", call: fn _, _ -> {:defer, %{}, kind: :input} end)
+    config = Map.merge(continuation(c.adapter), %{store: c.store, id: @id})
+    assert {:ok, %{status: :paused}} = ExAgent.run(agent_for(tool), "label", continuation: config)
+    assert {:ok, [%{kind: :input}]} = Continuation.pending(c.store, @id)
+    assert {:ok, %{journal: :deleted, tombstone: :sealed}} = Retention.erase(c.store, @id, [])
+    assert {:error, :not_found} = Continuation.get(c.store, @id)
   end
 
   test "removes a standalone snapshot, volatile job, memory and results within their exact scopes",
@@ -325,6 +431,11 @@ defmodule ExAgent.RetentionEraseTest do
 
     assert [] = TestRepo.query!(sql, [root, receipt, Store.Postgres.Leases.key(root)]).rows
     :ok
+  end
+
+  defp agent_for(tool) do
+    call = %Part.ToolCall{tool_name: tool.name, tool_call_id: "call", args: %{}}
+    ExAgent.new(model: %Test{script: [{:tool_calls, [call]}, "done"]}, tools: [tool])
   end
 
   defp continuation(adapter) do

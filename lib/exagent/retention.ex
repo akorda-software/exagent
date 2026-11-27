@@ -37,8 +37,10 @@ defmodule ExAgent.Retention do
   select dedicated scopes. Quiesce other writers to these stores before erasure.
 
   The primary Store erases the snapshot, C7 journal (including its segments)
-  and persisted turn receipts together. It keeps uncertain effects and active
-  claims. Dependent stores wait for a later call when the primary data can be
+  and persisted turn receipts together. It keeps uncertain effects, active
+  claims and open external deferrals (`{:retained, :open_external_deferral}`).
+  The sealed tombstone permits supplying a result or closing and reconciling
+  the deferral. Dependent stores wait for a later call when the primary data can be
   erased. Memory and offloaded results also wait while an associated job is
   retained. Missing callbacks report `:unsupported`. Backend or drain
   failures can leave a partial receipt. An absent key counts as deleted. A tombstone

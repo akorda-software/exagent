@@ -176,10 +176,9 @@ defmodule ExAgent.Permissions do
 
   @doc false
   def permits_edit?(%__MODULE__{} = permissions, name, original, edited) do
-    case decide(permissions, name, edited) do
-      :allow -> true
-      :ask -> decide(permissions, name, original) == :ask
-      :deny -> false
+    case match_rule(permissions, name, edited) do
+      {:deny, _} -> false
+      match -> match === match_rule(permissions, name, original)
     end
   end
 

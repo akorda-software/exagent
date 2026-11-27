@@ -535,27 +535,33 @@ defmodule ExAgent.ContinuationRuntimeTest do
     agent = agent(owner)
     [tool] = agent.tools
 
-    declined = fn _, _ ->
+    in_flight = fn _, _ ->
       send(owner, :effect)
-      {:error, "declined"}
+
+      receive do
+        :release -> "done"
+      end
     end
 
-    agent = %{agent | tools: [%{tool | call: declined}]}
+    agent = %{agent | tools: [%{tool | call: in_flight}]}
     cfg = %{config(store) | lease_ms: 600}
     dispatch = fn -> ExAgent.Examples.ContinuationJob.dispatch(agent, "submit", cfg) end
 
-    assert {:error, %{reason: {:tool_execution_failed, "effect", "declined"}}} = dispatch.()
-    assert_received :model_first
-    assert_received :effect
+    {worker, monitor} = spawn_monitor(dispatch)
+    on_exit(fn -> if Process.alive?(worker), do: Process.exit(worker, :kill) end)
+    assert_receive :model_first, 2000
+    assert_receive :effect, 2000
+    assert {:error, :attempt_in_progress} = dispatch.()
+    Process.exit(worker, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}, 2000
 
-    assert {:ok, %{status: :claimed, record: record}} =
+    assert {:ok, %{status: :executing, record: record}} =
              Continuation.get(store, cfg.id, diagnostics: true)
 
-    assert {:error, :attempt_in_progress} = dispatch.()
     wait_until(record["execution"]["lease_until"])
     assert {:error, :host_recovery_required} = dispatch.()
 
-    assert {:ok, %{status: :claimed, record: ^record}} =
+    assert {:ok, %{status: :executing, record: ^record}} =
              Continuation.get(store, cfg.id, diagnostics: true)
 
     refute_received :model_first
@@ -1250,10 +1256,9 @@ defmodule ExAgent.ContinuationRuntimeTest do
     refute_received {:shell, ^blocked}
   end
 
-  test "a persisted reviewer edit cannot override an argument denial", %{store: store} do
+  test "a persisted reviewer edit must keep the winning argument rule", %{store: store} do
     owner = self()
     original = %{"method" => "GET"}
-    edited = %{"method" => "POST"}
 
     tool =
       Tool.new(
@@ -1269,7 +1274,13 @@ defmodule ExAgent.ContinuationRuntimeTest do
     agent = ExAgent.new(model: model, tools: [tool])
 
     permissions =
-      Permissions.new!(rules: [{"http", :ask}, {"http", :deny, args: %{"method" => "POST"}}])
+      Permissions.new!(
+        rules: [
+          {"http", :deny},
+          {"http", :ask, args: %{"method" => "G*"}},
+          {"http", :ask, args: %{"method" => "POST"}}
+        ]
+      )
 
     opts = [continuation: config(store)]
 
@@ -1277,19 +1288,44 @@ defmodule ExAgent.ContinuationRuntimeTest do
              ExAgent.run(agent, "go", [permissions: permissions] ++ opts)
 
     assert {:ok, [request]} = Continuation.pending(store, "conversation")
+    assert {:ask, rule} = Permissions.match_rule(permissions, "http", original)
+    assert request.permission_rule == rule
+
+    for method <- ["POST", "DELETE"] do
+      args = %{"method" => method}
+      {_, effective} = Permissions.match_rule(permissions, "http", args)
+
+      assert {:error, {:permission_rule_changed, %{permission_rule: ^effective}}} =
+               Continuation.decide(store, request, {:approve, args: args},
+                 tool: tool,
+                 actor: :host,
+                 authorize: fn :host, :edit, _ -> {:ok, "reviewer"} end
+               )
+
+      assert {:ok, %{status: :pending, revision: revision}} =
+               Continuation.get(store, "conversation")
+
+      assert revision == request.revision
+      refute_received {:executed, _}
+    end
+
+    edited = %{"method" => "GET-ALTERNATE"}
 
     assert {:ok, %{continuation: reference}} =
              Continuation.decide(store, request, {:approve, args: edited},
                tool: tool,
                actor: :host,
-               authorize: fn :host, :edit, _ -> {:ok, "reviewer"} end
+               authorize: fn :host, :edit, %{permission_rule: ^rule, args: ^edited} ->
+                 {:ok, "reviewer"}
+               end
              )
 
     assert {:ok, result} = ExAgent.resume(agent, reference, opts)
 
-    assert [%Part.ToolReturn{status: :denied}] =
+    assert [%Part.ToolReturn{status: :succeeded}] =
              Enum.filter(ExAgent.Message.parts(result.messages), &is_struct(&1, Part.ToolReturn))
 
+    assert_received {:executed, ^edited}
     refute_received {:executed, _}
   end
 
@@ -1948,7 +1984,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
 
           :busy ->
             assert reason == :busy
-            {:failed, "The tool failed.", :claimed}
+            {:failed, "The tool failed.", :failed}
 
           _ ->
             assert reason == errors[mode]

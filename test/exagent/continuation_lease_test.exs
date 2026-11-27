@@ -176,13 +176,18 @@ defmodule ExAgent.ContinuationLeaseTest do
   @tag :postgres
   @tag backend: :inline
   @tag repo: ObservedRepo
-  test "a warm PostgreSQL renewal uses four statements and checks the run header schema", c do
+  test "a warm PostgreSQL renewal locks the subject fence and checks the schema in five statements",
+       c do
     claimed = warm_lease(c.store, 10_000, 12_000)
     body = journal_rows(c.table)
 
     Process.put(ObservedRepo, fn
-      :before, sql -> send(self(), {:renewal_sql, sql})
-      :after, _ -> :ok
+      :before, sql ->
+        assert TestRepo.in_transaction?()
+        send(self(), {:renewal_sql, sql})
+
+      :after, _ ->
+        :ok
     end)
 
     next = Lease.command(claimed, 15_000)
@@ -195,6 +200,8 @@ defmodule ExAgent.ContinuationLeaseTest do
     assert_received {:renewal_sql, timeouts}
     assert timeouts =~ "statement_timeout"
     assert timeouts =~ "lock_timeout"
+    assert_received {:renewal_sql, fence}
+    assert fence == ~s(SELECT data FROM "#{c.table}" WHERE key = $1 FOR SHARE)
     assert_received {:renewal_sql, lock}
     assert lock =~ "FOR UPDATE"
     assert_received {:renewal_sql, read}

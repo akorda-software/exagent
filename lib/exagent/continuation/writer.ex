@@ -469,6 +469,13 @@ defmodule ExAgent.Continuation.Writer do
   def fail_turn(_, {:continuation_checkpoint_failed, _}), do: :ok
 
   def fail_turn(
+        %{continuation: pid, parent_run_id: nil, continuation_version: version} = run,
+        {:tool_execution_failed, _, _}
+      )
+      when is_pid(pid) and version not in [10, 11],
+      do: call(pid, {:fail_turn, run})
+
+  def fail_turn(
         %{
           continuation: pid,
           settle_failed_turn?: true,

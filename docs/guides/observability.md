@@ -386,6 +386,19 @@ inline and 85–113 ms segmented. Warm p95 was 41–46 ms inline and
 respectively. Each heartbeat still wrote a 196 B lease row, and a
 rejected renewal confirmed on retry in 253–255 ms.
 
+Subject retention brings a warm PostgreSQL renewal of a scoped agent to
+five SQL statements, excluding transaction boundaries. The renewal takes
+a shared lock on the retention marker before locking the journal root.
+Erasure takes an exclusive lock on the same marker. Holding the locks in
+the renewal transaction orders the lease write against the erasure fence.
+
+The wave 28 QA repeat used 500 writers, PostgreSQL 17.4 on disk with fsync
+enabled, a 32-connection pool, four BEAM schedulers and a 20 s lease.
+The claim seeded the projection before the burst. In the second burst,
+each layout ran 500 `FOR SHARE` reads. The inline p95 was 103.2 ms and the
+segmented p95 was 126.7 ms. The marker lock generated 28.0 kB and 27.4 kB
+of WAL respectively. The journal and its fragments retained their bytes.
+
 ### Continuation transition load
 
 The wave 26 offline probe used local Test models and four BEAM schedulers.
@@ -958,6 +971,17 @@ Only bounded plain data is admitted. Structs, including Ecto output, and opaque
 values are dropped before redaction. Enabling content does not automatically
 serialize custom types. Backend masking happens after transport and is not this
 privacy boundary. Exporters and their logs have independent privacy contracts.
+
+### MCP credentials and Finch telemetry
+
+Finch subscribers receive the request struct on `[:finch, :request, phase]`
+and the corresponding queue, send and recv events. The struct includes
+static authorization and custom request headers. The recv stop event
+includes response headers and trailers. The request stop result contains an
+opaque reference to the exchange's accumulator. Select the fields you
+export, such as status and duration. Use MCP's `:headers_provider` with
+Mint directly for credentials so Finch never receives them.
+[Rotate credentials](mcp.md#rotate-http-credentials)
 
 ### ReqLLM logs and native telemetry
 

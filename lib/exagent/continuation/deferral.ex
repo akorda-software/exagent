@@ -14,6 +14,12 @@ defmodule ExAgent.Continuation.Deferral do
 
   def count(execution), do: length(open(execution))
 
+  def open_external?(execution) do
+    Enum.any?(open(execution), fn {_, effect} ->
+      effect["outcome"]["data"]["kind"] == "external"
+    end)
+  end
+
   def hash(%{"outcome" => %{"data" => data}}), do: Record.digest(data)
 
   def deferred?(effect),

@@ -75,6 +75,28 @@ defmodule ExAgent.MCP.AuthorizationTest do
     end
   end
 
+  test "a malformed tail invalidates one challenge field and empty list elements are tolerated",
+       %{peer: peer} = context do
+    client = start_supervised!({Client, options(context, finch: context.pool)})
+    first = ~s(Bearer resource_metadata="#{@metadata}", error="invalid_token")
+    second = "Bearer scope=another"
+
+    for {values, expected} <- [
+          {[first <> ", @@@bad"], :unauthorized},
+          {[first <> ", @@@bad", second],
+           {:authorization_required, %{resource_metadata: nil, scope: "another", error: nil}}},
+          {[
+             "Bearer , , resource_metadata=\"#{@metadata}\",, error=invalid_token, , Basic realm=notes,"
+           ],
+           {:authorization_required,
+            %{resource_metadata: @metadata, scope: nil, error: "invalid_token"}}}
+        ] do
+      headers = Enum.map(values, &{"www-authenticate", &1})
+      Peer.handler(peer, fn _ -> {401, headers, ""} end)
+      assert {:error, ^expected} = Client.call_tool(client, "echo", %{})
+    end
+  end
+
   test "authorization uses the same aggregate response header cap", %{peer: peer} = context do
     client =
       start_supervised!({Client, options(context, finch: context.pool, max_header_bytes: 512)})

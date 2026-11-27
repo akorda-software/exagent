@@ -197,8 +197,10 @@ defmodule ExAgent.MCP.Client do
       server and responses must arrive as `{ref, {:data, binary}}` messages.
       Alternatively `:streamable_http` selects the HTTP adapter and requires
       `:url` and either `:headers_provider` or `:finch`. With Finch, `:headers`
-      defaults to `[]` and is sent on each request. Finch telemetry contains
-      request and response headers. HTTP accepts `:protocol_version` as described below.
+      defaults to `[]` and is sent on each request. Finch telemetry carries
+      static request headers in `metadata.request.headers` and response
+      headers in the recv stop event. Use `:headers_provider` for credentials.
+      HTTP accepts `:protocol_version` as described below.
       Positive integer limits include `:max_request_bytes`
       and `:max_response_bytes` (1 MiB each), `:max_header_bytes` (16 KiB),
       `:max_session_bytes` (256), `:max_line_bytes` (64 KiB), `:max_event_bytes`

@@ -114,133 +114,6 @@ defmodule ExAgent.DoctorTest do
     refute Jason.encode!(report) =~ "private-"
   end
 
-  @tag :tmp_dir
-  test "compiled consumer CLI emits standalone JSON without starting apps or exposing credentials",
-       %{tmp_dir: consumer} do
-    fixture = Path.expand("../support/doctor_consumer", __DIR__)
-    File.cp_r!(fixture, consumer)
-    source = Path.join(consumer, "lib/doctor_consumer.ex")
-    File.rename!(source <> "s", source)
-
-    assert {_, 0} = mix(["compile", "--no-deps-check", "--no-listeners"], consumer)
-
-    {out, 0} =
-      mix(
-        ["exagent.doctor", "--model", "openai:gpt-4o", "--catalogue-max-age-days", "5", "--json"],
-        consumer
-      )
-
-    refute out =~ "private-test-value"
-    %{"schema_version" => 1, "status" => "ok", "checks" => checks} = Jason.decode!(out)
-    rows = Map.new(checks, &{&1["id"], &1})
-
-    assert %{
-             "status" => "ok",
-             "details" => %{
-               "provider" => "openai",
-               "tools" => true,
-               "protocol" => "openai_responses_v1"
-             }
-           } = rows["model.profile"]
-
-    assert rows["model.r1_2"]["status"] == "unverified"
-    assert rows["model.credentials"]["status"] == "ok"
-    assert rows["model.catalogue"]["details"]["max_age_days"] == 5
-    refute rows["model.lifecycle"]
-    assert rows["req_llm.finch.configuration"]["status"] == "ok"
-    assert rows["req_llm.finch.runtime"]["status"] == "unverified"
-    assert rows["json.jason_decimal"]["status"] == "ok"
-
-    assert %{"status" => "unverified", "details" => %{"module" => "DoctorConsumer.Repo"}} =
-             rows["repo.process"]
-
-    assert rows["store.postgres"]["status"] == "unverified"
-
-    for pkg <- ~w(ecto plug telemetry_metrics opentelemetry_api opentelemetry igniter) do
-      assert %{"required" => false} = rows["dependency." <> pkg]
-    end
-
-    assert Enum.all?(checks, &(is_binary(&1["action"]) and &1["action"] != ""))
-
-    {out, 0} = mix(["exagent.doctor", "--json"], consumer)
-    assert %{"schema_version" => 1, "status" => "ok", "checks" => checks} = Jason.decode!(out)
-
-    assert %{
-             "status" => "warning",
-             "required" => false,
-             "details" => %{
-               "state" => "retirement_scheduled",
-               "model" => "doctor-dated-model",
-               "retires_at" => "2999-01-01",
-               "replacement" => "gpt-4o"
-             }
-           } = Enum.find(checks, &(&1["id"] == "model.lifecycle"))
-
-    {out, 0} = mix(["exagent.doctor", "--model", "anthropic:claude-3-5-haiku-latest"], consumer)
-    assert out =~ "[warning] model.lifecycle"
-    assert out =~ "claude-3-5-haiku-20241022"
-    assert out =~ ~s("state":"retired")
-
-    for {id, state} <- [
-          {"doctor-invalid-retirement", "invalid_retirement_date"},
-          {"doctor-deprecated", "deprecated"}
-        ] do
-      {json, 0} = mix(["exagent.doctor", "--model", "openai:" <> id, "--json"], consumer)
-      assert %{"status" => "ok", "checks" => checks} = Jason.decode!(json)
-
-      assert %{
-               "status" => "warning",
-               "required" => false,
-               "details" => %{"state" => ^state, "retires_at" => nil}
-             } = Enum.find(checks, &(&1["id"] == "model.lifecycle"))
-
-      {out, 0} = mix(["exagent.doctor", "--model", "openai:" <> id], consumer)
-      assert out =~ "[warning] model.lifecycle"
-      assert out =~ ~s("state":"#{state}")
-    end
-
-    {out, status} =
-      mix(
-        [
-          "exagent.doctor",
-          "--model",
-          "openai:gpt-4o",
-          "--profile",
-          "private-test-value",
-          "--check-quota",
-          "--json"
-        ],
-        consumer
-      )
-
-    assert status != 0
-    refute out =~ "private-test-value"
-    [json | _stderr] = String.split(out, "\n")
-    assert %{"status" => "missing", "checks" => checks} = Jason.decode!(json)
-
-    assert %{"status" => "missing", "action" => action} =
-             Enum.find(checks, &(&1["id"] == "quota.postgres"))
-
-    assert action =~ ":quota_repo"
-  end
-
-  defp mix(args, consumer) do
-    build = Path.expand(Mix.Project.build_path())
-
-    System.cmd(
-      System.find_executable("elixir"),
-      ["-pa", Path.join(build, "lib/*/ebin"), "-S", "mix" | args],
-      cd: consumer,
-      stderr_to_stdout: true,
-      env: [
-        {"MIX_BUILD_PATH", nil},
-        {"EXAGENT_DOCTOR_TEST_PROJECT", File.cwd!()},
-        {"OPENAI_API_KEY", "private-test-value"},
-        {"ERL_FLAGS", "+S 2:2"}
-      ]
-    )
-  end
-
   test "detects an installed Jason compiled before Decimal and names the affected CodeMode step" do
     jason = Application.app_dir(:jason, "ebin")
     decoder = Mix.Project.deps_paths()[:jason] |> Path.join("lib/decoder.ex")
@@ -603,5 +476,155 @@ defmodule ExAgent.DoctorTest do
 
     assert check(report, "mcp.transport").status == :ok
     assert check(report, "mcp.finch").status == :unverified
+  end
+end
+
+defmodule ExAgent.DoctorConsumerTest do
+  use ExUnit.Case, async: true
+
+  setup_all do
+    suffix = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+    consumer = Path.join(System.tmp_dir!(), "exagent-doctor-" <> suffix)
+    File.mkdir!(consumer)
+    on_exit(fn -> File.rm_rf!(consumer) end)
+
+    fixture = Path.expand("../support/doctor_consumer", __DIR__)
+    File.cp_r!(fixture, consumer)
+    source = Path.join(consumer, "lib/doctor_consumer.ex")
+    File.rename!(source <> "s", source)
+
+    assert {_, 0} = mix(["compile", "--no-deps-check", "--no-listeners"], consumer)
+    %{consumer: consumer}
+  end
+
+  test "compiled consumer CLI emits standalone JSON without starting apps or exposing credentials",
+       %{consumer: consumer} do
+    {out, 0} =
+      mix(
+        ["exagent.doctor", "--model", "openai:gpt-4o", "--catalogue-max-age-days", "5", "--json"],
+        consumer
+      )
+
+    refute out =~ "private-test-value"
+    %{"schema_version" => 1, "status" => "ok", "checks" => checks} = Jason.decode!(out)
+    rows = Map.new(checks, &{&1["id"], &1})
+
+    assert %{
+             "status" => "ok",
+             "details" => %{
+               "provider" => "openai",
+               "tools" => true,
+               "protocol" => "openai_responses_v1"
+             }
+           } = rows["model.profile"]
+
+    assert rows["model.r1_2"]["status"] == "unverified"
+    assert rows["model.credentials"]["status"] == "ok"
+    assert rows["model.catalogue"]["details"]["max_age_days"] == 5
+    refute rows["model.lifecycle"]
+    assert rows["req_llm.finch.configuration"]["status"] == "ok"
+    assert rows["req_llm.finch.runtime"]["status"] == "unverified"
+    assert rows["json.jason_decimal"]["status"] == "ok"
+
+    assert %{"status" => "unverified", "details" => %{"module" => "DoctorConsumer.Repo"}} =
+             rows["repo.process"]
+
+    assert rows["store.postgres"]["status"] == "unverified"
+
+    for pkg <- ~w(ecto plug telemetry_metrics opentelemetry_api opentelemetry igniter) do
+      assert %{"required" => false} = rows["dependency." <> pkg]
+    end
+
+    assert Enum.all?(checks, &(is_binary(&1["action"]) and &1["action"] != ""))
+  end
+
+  test "CLI reports the scheduled retirement for the consumer's configured model",
+       %{consumer: consumer} do
+    {out, 0} = mix(["exagent.doctor", "--json"], consumer)
+    assert %{"schema_version" => 1, "status" => "ok", "checks" => checks} = Jason.decode!(out)
+
+    assert %{
+             "status" => "warning",
+             "required" => false,
+             "details" => %{
+               "state" => "retirement_scheduled",
+               "model" => "doctor-dated-model",
+               "retires_at" => "2999-01-01",
+               "replacement" => "gpt-4o"
+             }
+           } = Enum.find(checks, &(&1["id"] == "model.lifecycle"))
+  end
+
+  test "CLI renders the resolved retired model in text", %{consumer: consumer} do
+    {out, 0} = mix(["exagent.doctor", "--model", "anthropic:claude-3-5-haiku-latest"], consumer)
+    assert out =~ "[warning] model.lifecycle"
+    assert out =~ "claude-3-5-haiku-20241022"
+    assert out =~ ~s("state":"retired")
+  end
+
+  for {id, state} <- [
+        {"doctor-invalid-retirement", "invalid_retirement_date"},
+        {"doctor-deprecated", "deprecated"}
+      ] do
+    test "CLI reports #{state} in JSON and text", %{consumer: consumer} do
+      model = "openai:" <> unquote(id)
+      state = unquote(state)
+      {json, 0} = mix(["exagent.doctor", "--model", model, "--json"], consumer)
+      assert %{"status" => "ok", "checks" => checks} = Jason.decode!(json)
+
+      assert %{
+               "status" => "warning",
+               "required" => false,
+               "details" => %{"state" => ^state, "retires_at" => nil}
+             } = Enum.find(checks, &(&1["id"] == "model.lifecycle"))
+
+      {out, 0} = mix(["exagent.doctor", "--model", model], consumer)
+      assert out =~ "[warning] model.lifecycle"
+      assert out =~ ~s("state":"#{state}")
+    end
+  end
+
+  test "CLI returns standalone failure JSON for missing quota without echoing credentials",
+       %{consumer: consumer} do
+    {out, status} =
+      mix(
+        [
+          "exagent.doctor",
+          "--model",
+          "openai:gpt-4o",
+          "--profile",
+          "private-test-value",
+          "--check-quota",
+          "--json"
+        ],
+        consumer
+      )
+
+    assert status != 0
+    refute out =~ "private-test-value"
+    [json | _stderr] = String.split(out, "\n")
+    assert %{"status" => "missing", "checks" => checks} = Jason.decode!(json)
+
+    assert %{"status" => "missing", "action" => action} =
+             Enum.find(checks, &(&1["id"] == "quota.postgres"))
+
+    assert action =~ ":quota_repo"
+  end
+
+  defp mix(args, consumer) do
+    build = Path.expand(Mix.Project.build_path())
+
+    System.cmd(
+      System.find_executable("elixir"),
+      ["-pa", Path.join(build, "lib/*/ebin"), "-S", "mix" | args],
+      cd: consumer,
+      stderr_to_stdout: true,
+      env: [
+        {"MIX_BUILD_PATH", nil},
+        {"EXAGENT_DOCTOR_TEST_PROJECT", File.cwd!()},
+        {"OPENAI_API_KEY", "private-test-value"},
+        {"ERL_FLAGS", "+S 2:2"}
+      ]
+    )
   end
 end

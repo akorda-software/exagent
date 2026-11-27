@@ -24,7 +24,8 @@ defmodule ExAgent.Continuation do
   `:reconcile_model`, `:retry_effect`, `:adopt` or `:acknowledge_history`, so a policy can
   approve without authorizing edits. `target` is a map with `:id`, `:record_id`,
   `:revision`, `:operation_id`, `:run_id`, `:call_id`, `:tool_name`,
-  `:definition`, `:policy`, `:leaf`, `:original_args`, `:args`, `:message` and `:result`
+  `:definition`, `:policy`, `:leaf`, `:permission_rule`, `:original_args`, `:args`,
+  `:message` and `:result`
   (nil when they do not apply). `:record` is the current record for
   diagnostics only; its fields are not a compatibility contract. Recovery
   operations also receive the exact data proposal as `:payload`. The
@@ -549,8 +550,9 @@ defmodule ExAgent.Continuation do
   With a request from `pending/2`, the decision is `:approve`,
   `{:approve, args: map}` (an edit), `:deny`, `{:deny, message: text}` or
   `:cancel`. Options are `:actor` and `:authorize` (required), `:tool` (the
-  `ExAgent.Tool` the model was offered, required to edit) and `:diagnostics`.
-  The candidate `:catalog` option resolves the tool from the saved binding.
+  `ExAgent.Tool` the model was offered, required to edit without a catalogue),
+  the candidate `:catalog` and `:diagnostics`. A catalogue validates the stored definition and
+  tool before a fresh decision and supplies the tool for an edit.
 
     * An edit must use a tool with the request's name and schema fingerprint
       (`{:error, :tool_mismatch}`) and arguments that pass its validation, JSON
@@ -558,6 +560,10 @@ defmodule ExAgent.Continuation do
       (`{:error, {:invalid_args, errors}}`). Arguments equal to the request's
       are a plain approval. The resumed call executes the edited arguments;
       the model's tool call in the history is not rewritten.
+      An edit that changes a winning permission rule or reaches a denial
+      returns `{:error, {:permission_rule_changed, %{permission_rule: rule}}}`.
+      The rule names the edited match or is `nil` for a default. The request
+      remains pending and its original rule stays bound to its original call.
     * A denial is per call and does not end the run: the resumed call returns
       `:denied` with the message (1 to 4096 bytes of UTF-8; by default "The
       reviewer denied this tool call.") and the model continues. Use
@@ -738,6 +744,16 @@ defmodule ExAgent.Continuation do
     end
   end
 
+  @doc false
+  def validate_approval_definition(_record, _request, nil), do: :ok
+
+  def validate_approval_definition(record, request, %Catalog{} = catalog) do
+    case decision_tool(record, request, :approve, nil, catalog, false) do
+      {:ok, _tool} -> :ok
+      {:error, _} = error -> error
+    end
+  end
+
   defp decision_tool(_record, _request, _decision, tool, nil, _replay?), do: {:ok, tool}
   defp decision_tool(_record, _request, :cancel, _, _catalog, _replay?), do: {:ok, nil}
   defp decision_tool(_record, _request, _decision, _, _catalog, true), do: {:ok, nil}
@@ -817,6 +833,7 @@ defmodule ExAgent.Continuation do
       tool_name: approval["tool_name"],
       definition: approval["definition"] || record["execution"]["definition"],
       policy: approval["policy"] || record["execution"]["policy"],
+      permission_rule: approval["permission_rule"],
       original_args: approval["args"]
     }
 
@@ -827,7 +844,9 @@ defmodule ExAgent.Continuation do
            Map.put(fields, :args, fields.original_args)}
 
         {:edit, args} ->
-          with {:ok, args} <- edited_args(record, request, fields, args, tool, replay?) do
+          with {:ok, args} <- edited_args(record, request, fields, args, tool, replay?),
+               :ok <-
+                 if(replay?, do: :ok, else: Frame.check_approval_edit(record, approval, args)) do
             if Record.digest(args) == Record.digest(fields.original_args) do
               {:ok, :approve, Map.put(base, "decision", "approve"),
                Map.put(fields, :args, fields.original_args)}
@@ -1713,6 +1732,7 @@ defmodule ExAgent.Continuation do
         definition: e["definition"],
         policy: e["policy"],
         leaf: nil,
+        permission_rule: nil,
         original_args: nil,
         args: nil,
         message: nil,

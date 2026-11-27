@@ -106,6 +106,7 @@ defmodule ExAgent.Media.Error do
           | {:rate_limiter_migration_required, pos_integer()}
           | :quota_admission_unconfirmed
           | :token_estimate_required
+          | {:accounting_unavailable, String.t(), :normalized_only}
           | ExAgent.UsageLimits.Budget.admission_error()
           | {:rate_limited, ExAgent.RateLimiter.key(), non_neg_integer() | atom()}
 

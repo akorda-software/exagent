@@ -1,7 +1,7 @@
 defmodule ExAgent.EmbeddingsTest do
   use ExUnit.Case, async: true
 
-  alias ExAgent.{Continuation, Embeddings, RateLimiter, Run, RunError, Store, Tool}
+  alias ExAgent.{Continuation, Embeddings, RateLimiter, Run, RunError, Store, Tool, UsageLimits}
   alias ExAgent.Embeddings.Error
   alias ExAgent.Message.{Part.ToolCall, Part.ToolReturn, Usage}
   alias ExAgent.Models.Test
@@ -27,6 +27,19 @@ defmodule ExAgent.EmbeddingsTest do
       send(owner, {:embedding_settlement, id, outcome})
       :ok
     end
+  end
+
+  test "the offline qualification CLI names the required artifacts directory" do
+    beam = Path.join(Mix.Project.build_path(), "lib/*/ebin")
+    script = Path.expand("../support/live_qualification/embeddings.exs", __DIR__)
+
+    assert {output, 64} =
+             System.cmd("elixir", ["-pa", beam, script, "--offline-check"],
+               stderr_to_stdout: true,
+               env: [{"ERL_FLAGS", "+S 2:2"}]
+             )
+
+    assert output =~ "Supply --artifacts DIRECTORY"
   end
 
   test "a stock embedding batch keeps input order and qualified input tokens" do
@@ -269,6 +282,50 @@ defmodule ExAgent.EmbeddingsTest do
 
     assert [_, _] = MCPHTTPServer.journal(embed_server)
     assert [_, _] = MCPHTTPServer.journal(rerank_server)
+  end
+
+  test "strict token limits refuse normalized embedding and rerank usage before HTTP or a spend hold" do
+    {embed_server, embed_opts} =
+      serve("/v1", %{
+        "data" => [%{"index" => 0, "embedding" => [0.25]}],
+        "usage" => %{"prompt_tokens" => 7}
+      })
+
+    {rerank_server, rerank_opts} = serve("", ranks(1))
+    store = {ResultStore.ETS, start_supervised!({ResultStore.ETS, []})}
+    usage = %Usage{input_tokens: 1, output_tokens: 1}
+    budget = spend(:ok, 0.5)
+
+    tools =
+      Embeddings.tools(
+        result_store: store,
+        embed: [model: @openai, spend_budget: budget] ++ embed_opts,
+        rerank: [model: @cohere, spend_budget: budget] ++ rerank_opts
+      )
+
+    limits = %UsageLimits{request_limit: 3, input_tokens_limit: 1000}
+
+    embed = call("embed_texts", %{"texts" => ["one"]})
+
+    for {call, server} <- [{embed, embed_server}, {rerank_call(), rerank_server}] do
+      agent = ExAgent.new(model: %Test{script: [call, "done"], usage: usage}, tools: tools)
+      name = hd(elem(call, 1)).tool_name
+
+      reason =
+        {:tool_execution_failed, name, {:accounting_unavailable, "input", :normalized_only}}
+
+      assert {:error, %RunError{reason: ^reason}} =
+               ExAgent.run(agent, "search", usage_limits: limits)
+
+      assert MCPHTTPServer.journal(server) == []
+      refute_received {:embedding_hold, _}
+
+      assert {:ok, %{output: "done", usage_status: :partial}} =
+               ExAgent.run(agent, "search", usage_limits: %{limits | accounting: :estimated})
+
+      assert [_] = MCPHTTPServer.journal(server)
+      assert_received {:embedding_hold, _}
+    end
   end
 
   test "tools use the inherited RPM and budget accounts before any paid request" do

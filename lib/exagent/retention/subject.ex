@@ -2,7 +2,7 @@ defmodule ExAgent.Retention.Subject do
   @moduledoc false
 
   alias ExAgent.{RuntimeIdentity, Store}
-  alias ExAgent.Continuation.{Record, Retry, Storage}
+  alias ExAgent.Continuation.{Deferral, Record, Retry, Storage}
   alias ExAgent.Store.Scope
 
   @blocked_while_closing ~w(create start claim retry_effect supply_input reset_snapshot delete adopt)
@@ -77,6 +77,7 @@ defmodule ExAgent.Retention.Subject do
   defp eligibility(execution) do
     cond do
       Record.unresolved?(execution) -> {{:retained, :uncertain_effects}, :sealed}
+      Deferral.open_external?(execution) -> {{:retained, :open_external_deferral}, :sealed}
       Retry.retention_blocked?(execution) -> {{:retained, :historical_uncertainty}, :sealed}
       true -> {:deleted, :sealed}
     end

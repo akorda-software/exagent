@@ -19,7 +19,7 @@ defmodule ExAgent.Judge.Approval do
   recorded decision even if the reviewer is now offline.
   """
 
-  alias ExAgent.{CallTimeout, Continuation, Guardrail, Judge, Options, Store, Verdict}
+  alias ExAgent.{CallTimeout, Catalog, Continuation, Guardrail, Judge, Options, Store, Verdict}
   alias ExAgent.Continuation.{ApprovalRequest, Record}
   alias ExAgent.Message.Part.ToolCall
 
@@ -47,7 +47,8 @@ defmodule ExAgent.Judge.Approval do
   `:escalate`. Also supply `:actor`, `:authorize` and a `:version` for the
   reviewer policy. Versions and reviewer actor IDs are 1–64 ASCII letters,
   digits, underscores, hyphens or dots. Bump the version when the reviewer
-  policy changes.
+  policy changes. Pass `:catalog` to validate the stored definition and tool
+  before sharing the request with the reviewer.
 
   The reviewer uses its own usage and timeout. The paused run's Store clock
   also caps the review by its expiry and deadline. `{:error, :review_abstained}`
@@ -57,13 +58,14 @@ defmodule ExAgent.Judge.Approval do
   @spec review(Store.scoped(), ApprovalRequest.t(), keyword()) :: {:ok, t()} | {:error, term()}
   def review(%Store.Scope{} = store, %ApprovalRequest{} = request, opts) do
     label = "Judge.Approval.review"
-    keys = @authority ++ [:version | Judge.approval_option_keys()]
+    keys = @authority ++ [:catalog, :version | Judge.approval_option_keys()]
     opts = options!(opts, label, keys, [:version | @authority])
     Options.check!(Guardrail.identifier?(opts[:version]), label, :version, "a policy identifier")
     reviewer = Judge.approval_reviewer!(opts, label)
 
     with {:ok, record, approval} <- lookup(store, request),
          :ok <- pending(record["execution"], approval),
+         :ok <- Continuation.validate_approval_definition(record, request, opts[:catalog]),
          {:ok, deadline} <- deadline(store, record["execution"]),
          {:ok, actor_id} <-
            authorize(opts, :review, target(record, request, approval, opts[:version])),
@@ -79,7 +81,7 @@ defmodule ExAgent.Judge.Approval do
   @doc """
   Commit the review using the original request's operation ID.
 
-  Supply `:actor`, `:authorize` and optionally `:diagnostics`, as for
+  Supply `:actor`, `:authorize` and optionally `:catalog` and `:diagnostics`, as for
   `ExAgent.Continuation.decide/4`. The authorizer's target includes
   `:review` with the bounded evidence. A denial uses the ordinary fixed
   tool denial message. Reviewer explanations and usage stay outside the
@@ -88,7 +90,9 @@ defmodule ExAgent.Judge.Approval do
   @spec commit(Store.scoped(), t(), keyword()) ::
           {:ok, Continuation.admin_reply()} | {:error, term()}
   def commit(%Store.Scope{} = store, %__MODULE__{} = review, opts) do
-    opts = options!(opts, "Judge.Approval.commit", [:diagnostics | @authority], @authority)
+    opts =
+      options!(opts, "Judge.Approval.commit", [:catalog, :diagnostics | @authority], @authority)
+
     evidence = summary(review)
 
     authorize_review = fn actor, operation, target ->
@@ -131,6 +135,14 @@ defmodule ExAgent.Judge.Approval do
   defp options!(opts, label, keys, required) do
     opts = Options.validate!(opts, label, keys, required)
     Options.check!(is_function(opts[:authorize], 3), label, :authorize, "an arity-three function")
+
+    Options.check!(
+      is_nil(opts[:catalog]) or is_struct(opts[:catalog], Catalog),
+      label,
+      :catalog,
+      "a catalogue"
+    )
+
     opts
   end
 
@@ -184,6 +196,7 @@ defmodule ExAgent.Judge.Approval do
       tool_name: approval["tool_name"],
       definition: approval["definition"],
       policy: approval["policy"],
+      permission_rule: approval["permission_rule"],
       original_args: approval["args"],
       args: approval["args"],
       review: %{version: version},

@@ -43,12 +43,7 @@ defmodule ExAgent.Test.ClusterChaos do
   end
 
   def private_database! do
-    bin =
-      System.get_env("EXAGENT_CHAOS_PG_BIN") ||
-        case System.find_executable("initdb") do
-          nil -> raise "set EXAGENT_CHAOS_PG_BIN to the native PostgreSQL bin directory"
-          path -> Path.dirname(path)
-        end
+    bin = postgres_bin!()
 
     socket = System.tmp_dir!() |> Path.join("pg-chaos-" <> random_suffix())
     if byte_size(socket) > 90, do: raise("set TMPDIR to a short path for the PostgreSQL socket")
@@ -102,6 +97,30 @@ defmodule ExAgent.Test.ClusterChaos do
     ])
 
     socket
+  end
+
+  defp postgres_bin! do
+    System.get_env("EXAGENT_CHAOS_PG_BIN") || pg_config_bin() || initdb_bin() ||
+      raise "put pg_config or initdb on PATH, or set EXAGENT_CHAOS_PG_BIN to the PostgreSQL bin directory"
+  end
+
+  defp pg_config_bin do
+    with path when is_binary(path) <- System.find_executable("pg_config"),
+         {output, 0} <- System.cmd(path, ["--bindir"]),
+         bin <- String.trim(output),
+         true <-
+           Enum.all?(~w(initdb pg_ctl createdb), &System.find_executable(Path.join(bin, &1))) do
+      bin
+    else
+      _ -> nil
+    end
+  end
+
+  defp initdb_bin do
+    case System.find_executable("initdb") do
+      nil -> nil
+      path -> Path.dirname(path)
+    end
   end
 
   defp pg!(bin, executable, args) do

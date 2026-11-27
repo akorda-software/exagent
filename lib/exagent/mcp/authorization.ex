@@ -37,7 +37,7 @@ defmodule ExAgent.MCP.Authorization do
 
   defp parse(field, best) do
     with [scheme] <- Regex.run(@scheme, field),
-         {:ok, params, rest} <- credentials(skip_space(after_prefix(field, scheme))) do
+         {:ok, params, rest} <- credentials(after_prefix(field, scheme)) do
       candidate = if String.downcase(scheme, :ascii) == "bearer", do: project(params)
       parse(rest, prefer(best, candidate))
     else
@@ -45,10 +45,23 @@ defmodule ExAgent.MCP.Authorization do
     end
   end
 
-  defp credentials(""), do: {:ok, %{}, ""}
-  defp credentials(<<",", rest::binary>>), do: {:ok, %{}, skip_separators(rest)}
+  defp credentials(<<" ", _::binary>> = field) do
+    case skip_space(field) do
+      <<",", rest::binary>> ->
+        # RFC 9110 list recipients tolerate leading empty auth-params.
+        parameters(skip_separators(rest), %{})
 
-  defp credentials(field) do
+      rest ->
+        credential_value(rest)
+    end
+  end
+
+  defp credentials(field), do: credential_value(skip_space(field))
+
+  defp credential_value(""), do: {:ok, %{}, ""}
+  defp credential_value(<<",", rest::binary>>), do: {:ok, %{}, skip_separators(rest)}
+
+  defp credential_value(field) do
     case parameters(field, %{}) do
       {:ok, _, ^field} ->
         case Regex.run(@token68, field) do

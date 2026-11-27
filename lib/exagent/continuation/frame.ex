@@ -1335,7 +1335,14 @@ defmodule ExAgent.Continuation.Frame do
 
           is_map(d) and d["kind"] == "function" and d["requires_deferral"] != true and
             (c["source"]["kind"] not in ~w(effect child) or
-               authorized10?(record, batch["run_id"], batch["request_id"], id, b)) and
+               authorized10?(
+                 record,
+                 batch["run_id"],
+                 batch["request_id"],
+                 id,
+                 b,
+                 &recorded_edit?/4
+               )) and
             ExAgent.Tool.validate_args(
               %ExAgent.Tool{parameters_json_schema: d["definition"]["parameters"]},
               b["args"]
@@ -1350,7 +1357,10 @@ defmodule ExAgent.Continuation.Frame do
     Permissions.intersect(matches, descriptor["requires_approval"] == true)
   end
 
-  def authorized10?(record, run, request, id, binding) do
+  def authorized10?(record, run, request, id, binding),
+    do: authorized10?(record, run, request, id, binding, &Permissions.permits_edit?/4)
+
+  defp authorized10?(record, run, request, id, binding, permits_edit?) do
     case permission10(record, run, request, binding) do
       {:allow, _} ->
         true
@@ -1367,7 +1377,7 @@ defmodule ExAgent.Continuation.Frame do
             Map.take(binding, ~w(tool_name args schema_hash)) and
           (not Approval.edited?(approval) or
              Enum.all?(policies10(record, run), fn permissions ->
-               Permissions.permits_edit?(
+               permits_edit?.(
                  permissions,
                  binding["tool_name"],
                  binding["args"],
@@ -1377,10 +1387,64 @@ defmodule ExAgent.Continuation.Frame do
     end
   end
 
+  # A certified dispatch already persisted on an older reader may have
+  # crossed two ask rules. Keep the historical evidence readable.
+  defp recorded_edit?(permissions, name, original, edited) do
+    case Permissions.decide(permissions, name, edited) do
+      :allow -> true
+      :ask -> Permissions.decide(permissions, name, original) == :ask
+      :deny -> false
+    end
+  end
+
   defp policies10(record, run) do
     record["execution"]["progress"]["runtime"]["authority"][run]["policies"]
     |> Enum.map(&Authority.policy_load/1)
   end
+
+  # Frame 3 stores the local policy on each node. Frame 10/11 certify the
+  # effective intersection on the leaf's authority record.
+  defp approval_policies(%{"record_version" => 2} = record, run), do: policies10(record, run)
+
+  defp approval_policies(record, run) do
+    root = record["execution"]["progress"]["runtime"]
+    approval_policies3(root, run)
+  end
+
+  defp approval_policies3(%{"run_id" => run} = root, run),
+    do: [Authority.policy_load(root["permissions"])]
+
+  defp approval_policies3(root, run) do
+    child = root["children"][run]
+
+    [
+      Authority.policy_load(child["frame"]["permissions"])
+      | approval_policies3(root, child["parent_run_id"])
+    ]
+  end
+
+  def check_approval_edit(
+        %{"execution" => %{"progress" => %{"runtime" => %{"frame_version" => version}}}} =
+          record,
+        approval,
+        args
+      )
+      when version in [3, 10, 11] do
+    name = approval["tool_name"]
+    original = approval["args"]
+
+    Enum.reduce_while(approval_policies(record, approval["run_id"]), :ok, fn policy, :ok ->
+      {action, rule} = match = Permissions.match_rule(policy, name, args)
+
+      if action != :deny and match === Permissions.match_rule(policy, name, original) do
+        {:cont, :ok}
+      else
+        {:halt, {:error, {:permission_rule_changed, %{permission_rule: rule}}}}
+      end
+    end)
+  end
+
+  def check_approval_edit(_record, _approval, _args), do: :ok
 
   # The batch and the approval keep the original prepared binding. Only the
   # dispatch intent and the callable take the separately approved arguments.
