@@ -190,7 +190,7 @@ excepciones de API candidata cubiertas por esta garantía.
 | Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`, `Jobs.Durable.recovery/2`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Catalog`, `Store.ContractCase`, `Store.agent_key_in_namespace?/2`, `Store.retention_subject/3`, `Store.Postgres.check_recovery_schema/1`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Continuation.adopt/4`, `Continuation.census/2`, `Continuation.reconcile_tool/4`, `Jobs.Durable.definition/1`, `Jobs.Durable.delivery_queue/2`, `Retention` |
 | Contexto | `Memory`, `Memory.ETS`, `Memory.Postgres`, `Skill`, `Skills`, `Skills.Gate`, `Skills.Restore` | `Memory.erase_scope/2`, `Compaction`, `Compaction.Summary`, `Compaction.Memo`, `Compaction.ClearToolResults`, `Plan`, `Workspace`, `Workspace.Backend`, `Workspace.Directory`, `Workspace.Memory`, `Workspace.Results`, `Workspace.Scratch` |
 | MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `MCP.Client.Tasks`, `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory`, `MCP.OAuth`, `:mrtr_approval`, `{:input, responses}`, `:mcp_input_required`, `supply_result/4`, `MCP.Client.snapshot/1`, `MCP.Snapshot` de supply_result |
-| Pruebas y evaluación | `Eval.Online` con su cola local | `Case`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Online.Durable`, `Eval.Report`, `Eval.Result`, `Eval.Scenario`, `Eval.Suite`, `Fixture`, `Testing` |
+| Pruebas y evaluación | `Eval.Online` con su cola local | `Case`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Online.Durable`, `Eval.Report`, `Eval.Result`, `Eval.Scenario`, `Eval.Suite`, `Fixture`, `Testing`, `Eval.Simulator` |
 | Observabilidad | `Observability.BoundedProcessor` | `Observability.OpenTelemetry`, `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
 | Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval`, `mix exagent.catalog.lock`, `mix exagent.mcp.lock` |
 | Paquetes del checkout | — | `KinoExAgent` y `ExAgentAsh` |
@@ -3268,7 +3268,17 @@ mensajes nuevos y la contabilidad cualificada de cada turno para los evaluadores
 El informe agrega cada resultado acumulado de reanudación una sola vez.
 La selección se fija al lote de la revisión observada. El supervisor conserva
 subtotales de los turnos cerrados si se interrumpe el siguiente. El informe
-de conversación guarda los turnos en JSON v3 y permite proyectar a v1 y v2.
+de conversación guarda los turnos en JSON v4. El escritor y el lector
+conservan las proyecciones v1–v3.
+
+`Eval.Scenario.simulated/1` usa un `Eval.Simulator` con persona, objetivo
+y condición de parada. El modelo genera cada mensaje de usuario a partir
+de los intercambios visibles recientes. Una señal `[STOP]`, un target pausado
+o el tope cierran la conversación. El host conserva la autoridad de revisión
+C7. Las cuotas acumuladas del simulador son independientes. Las peticiones
+de cada rol tienen una ruta propia en la misma cassette y sus contadores
+se contrastan con sus respectivas entradas. Un intento sin cassette requiere
+`allow_live: true`. En Mix CI se exige una grabación previa.
 
 `Eval.Case.from_run/2` proyecta un resultado de agente asentado, la lectura
 de un registro C7 de agente o la muestra que recibe un evaluador Online.
@@ -3297,7 +3307,8 @@ recibe `outcome = %{case, output, result, error}` (con `:fixtures`, también `fi
 `{valor, razón}`, `{:error, texto}` o, con el uso de su modelo, `{valor, razón, uso}` y
 `{:error, texto, uso}` (`uso`: `%ExAgent.Result{}`, `%RunError{}`, `%Message.Usage{}` o una lista).
 `:model` declara el modelo con el que califica. Evaluadores incluidos: `equals/1`, `contains/1`,
-`matches/2`, `tool_called/2` (`:times`, `:args`, `:status`, `:step`) y `judge/1` (`:model`,
+`matches/2`, `tool_called/2` (`:times`, `:args`, `:status`, `:step`),
+`tool_arguments/1` (crédito por campo de las llamadas esperadas en los metadatos) y `judge/1` (`:model`,
 `:criteria`, `:model_settings`, `:max_transcript_bytes` ≥1024 con 16 000 por defecto, `:step`,
 `:name`). `Result` tiene `case`, `attempt`, `run_status`, `continuation_id`, `output`, `error`,
 `scores` (`%{name, score, passed, reason}` y `error: true` opcional), `passed`, `duration_ms`,
@@ -3310,8 +3321,10 @@ recibe `outcome = %{case, output, result, error}` (con `:fixtures`, también `fi
 `grading_error_runs`, `all_skipped_runs`, `paused_runs`, `evaluators` (`scored`, `errors`,
 `mean`, `pass_rate`), `cases`, `duration_ms` (p50/p95/max), los tokens y su cobertura,
 `requests`/`request_coverage`, `tool_calls`/`tool_call_coverage`, `cost_cents`,
-`known_cost_cents`, `reliability` (`%{k => %{pass_at_k, pass_hat_k}}`, media por caso para
-`k` de 1 al menor número de intentos), `grading` (la suma de los `grading`, o `nil`) y `warnings`
+`known_cost_cents`, `reliability` (`%{k => %{pass_at_k, pass_all_k}}`, media por caso para
+`k` de 1 al menor número de intentos), `case_reliability` (hasta el número de
+intentos de cada caso), `simulation` (uso cualificado del usuario) y `grading`
+(la suma de los `grading`, o `nil`). Los avisos en `warnings` incluyen
 (`{:judge_same_model, evaluador}` si el modelo del evaluador tiene el `{system, name}` del
 modelo de un target `%ExAgent{}`, o de cualquier modelo de su `Fallback`).
 `Report.compare/2` conserva deltas descriptivos de suite y nombres comunes.
@@ -3337,12 +3350,13 @@ las salidas de consola de la evaluación. La redirección cubre el handler
 que Logger instala al volver a arrancar.
 `--output` exige una ruta distinta de `--baseline` y `--save`.
 El replay identifica `fixture_miss` por caso e intento. Los informes JSON
-lo guardan en el error del intento para peticiones del target. En v3 el
+lo guardan en el error del intento para peticiones del target. En v3 y v4 el
 diagnóstico de la nota identifica peticiones del grader. La salida de
 texto, JUnit y stderr sugiere `--record-missing`.
 `mix exagent.eval --baseline` sale 1 por un veredicto de regresión o una
 regresión significativa y sale 2 si faltan pares comprobados. El gate
 absoluto sale 2 cuando la suite carece de notas y errores de target.
+`--min-pass-all` pide que pass^k alcance el umbral en el mayor `k` común.
 El runner rechaza que `--save` o `--output` apunten al archivo del baseline.
 La identidad del archivo incluye enlaces simbólicos y duros.
 `Eval.calibration(report, evaluador, etiquetas)` cruza
@@ -3440,7 +3454,7 @@ vuelta de la cola sin trabajo pendiente antes de verificar la plaza libre.
 - `notify_server` acepta terminales volátiles y usa `job.id` como `:request_id`. Cada lector recibe su resultado y el callback configurado conserva su aviso. Una cancelación efectiva omite el callback.
 - Eval separa la fase de runs y la de puntuación, cada una con su propio plazo, en tasks sin enlace bajo su propio supervisor. Motivo: un evaluador lento no descarta un run terminado y un target que cae no tumba al llamante.
 - Un run fallido conserva el uso de su parcial y no se puntúa. Un error de calificación puntúa 0, lleva `error: true` y falla con cualquier umbral. Una abstención es `nil`. Un intento sin ninguna nota ni error de target no pasa y queda fuera de la estadística pareada. Un par anidado es un error.
-- En workflows, `judge` y `tool_called` exigen `:step`. Su ausencia falla la calificación antes de invocar al revisor.
+- En workflows, `judge`, `tool_called` y `tool_arguments` exigen `:step`. Su ausencia falla la calificación antes de invocar al revisor.
 - La fixture cubre el árbol del run: `run_child`, los pasos de un workflow con `root_options: [fixture: f]` y las runs que `:approve` o el `summarize` de Compaction arrancan con `ExAgent.run/3` (fixture ambiente del proceso, `fixture: nil` la desactiva). Un miss o un `:live_model_denied` en una revisión falla cerrado: el approver no escala y `output_validator` no acepta. El primer miss de un intento es su error aunque un tool lo absorba. Motivo: replay no puede aprobar ni pasar nada que no se grabó.
 - La huella v1 incluye `Model.continuation_binding/1` (estático, sin secretos) y excluye `timeout`. Un fallo determinista con todos los requests correctos se graba y lo decide el gate; no se escribe un request fallido, un intento abortado ni un run con más requests admitidos que los que pasaron por la fixture (`:fixture_bypassed`).
 - Cassette v4 usa ruta, huella y ordinal por huella dentro de la ruta.
@@ -3468,7 +3482,7 @@ vuelta de la cola sin trabajo pendiente antes de verificar la plaza libre.
   iniciar el dueño. Todos los formatos usan el mismo nombre textual.
 - `mix exagent.eval` sale con 2 ante opciones inválidas, errores de replay o
   grabación y un baseline sin pares comprobados. Sale con 1 por un gate
-  ejecutado con resultado negativo. `Report.from_map/1` lee v1–v3 con tablas
+  ejecutado con resultado negativo. `Report.from_map/1` lee v1–v4 con tablas
   explícitas, exige unicidad de `{case, attempt}` y recalcula los pases y
   agregados. v1 y v2 carecen de procedencia suficiente para el juicio.
 - `--output` escribe el informe en el formato elegido. JSON y JUnit
@@ -3925,6 +3939,29 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - La prueba con Messages en loopback compara los bytes del array, conserva
   el thinking adaptativo firmado y reanuda una aprobación con un solo
   efecto. [Guía](../guides/tools-and-output.md#keep-tool-declarations-fixed-with-bridge-mode)
+
+### 2026-11-27 — Fiabilidad, argumentos y simulación en Eval (ola 33)
+
+- **Problema.** El resumen global de repeticiones no muestra cada caso.
+  Contar llamadas no mide la calidad de sus argumentos. Un guion fijo
+  tampoco adapta la pregunta siguiente a la respuesta.
+- **Decisión.** Publicar pass@k y pass^k por caso y su media para `k`
+  con intentos en todos los casos. El umbral usa el mayor `k` común.
+  Las llamadas se emparejan por nombre y ocurrencia. Cada argumento es
+  una observación con crédito exacto, normalizado o cero. El simulador usa
+  el loop de agente sin tools y comparte cassette con el target mediante etiquetas.
+- **Alternativas.** Una tasa simple oculta fallos intermitentes. Un juez
+  para argumentos añadiría coste y variación a un cotejo determinista.
+- **Impacto y migración.** Todo lo añadido es candidato. Report v4 lleva
+  fiabilidad y contabilidad del usuario simulado. Los informes v1–v3
+  siguen legibles. Cassettes y esquema SQL conservan su versión.
+  [Migración](../guides/migration.md#read-reliability-and-simulated-turns-in-eval-reports)
+- **Evidencia.** Las regresiones cubren distintos números de intentos,
+  crédito por campo, topes, reproducción con TestModel y rechazo del
+  umbral sobre proveedores en CI. Una ejecución Haiku 5.5 con target
+  TestModel grabó dos peticiones y reprodujo los mismos intercambios
+  y uso con el despacho vivo bloqueado. Coste estimado de 0,0000589 USD
+  a tarifa publicada.
 
 ### 2026-11-27 — Estabilidad de la migración y del código generado (ola 33)
 

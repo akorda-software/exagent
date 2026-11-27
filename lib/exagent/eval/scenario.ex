@@ -1,13 +1,14 @@
 defmodule ExAgent.Eval.Scenario do
   @moduledoc stability: :candidate
   @moduledoc """
-  A bounded script for one conversation attempt in `ExAgent.Eval`.
+  A bounded conversation attempt in `ExAgent.Eval`.
 
   **Stability — Candidate.**
 
   Wrap a scenario in `ExAgent.Eval.Case.new/3` and evaluate an agent target.
   Each turn is a text prompt or `{prompt, actions}`. The next turn gets the
   previous run's history and model. An unresolved pause can end the script.
+  Use `simulated/1` for a model-driven user instead of scripted prompts.
 
   Actions are applied in order after the turn's run. `{:approve, tool_name}`,
   `{:deny, tool_name}` and `{:edit, tool_name, replacement_args}` decide a
@@ -27,14 +28,19 @@ defmodule ExAgent.Eval.Scenario do
 
   alias ExAgent.{Continuation, Options}
   alias ExAgent.Continuation.ApprovalRequest
-  alias ExAgent.Eval.Accounting
+  alias ExAgent.Eval.{Accounting, Fixtures, Simulator}
 
   @enforce_keys [:turns]
-  defstruct [:turns, max_turns: 16, reviewer: []]
+  defstruct [:turns, :simulator, max_turns: 16, reviewer: []]
   @type selector :: String.t() | {String.t(), String.t()}
   @type action :: {:approve | :deny, selector()} | {:edit, selector(), map()} | :resume
   @type turn :: {String.t(), [action()]}
-  @type t :: %__MODULE__{turns: [turn()], max_turns: pos_integer(), reviewer: keyword()}
+  @type t :: %__MODULE__{
+          turns: [turn()],
+          max_turns: pos_integer(),
+          reviewer: keyword(),
+          simulator: Simulator.t() | nil
+        }
 
   @doc "Build a finite script. The default limit is 16 user turns per attempt."
   @spec new([String.t() | turn()], keyword()) :: t()
@@ -70,6 +76,15 @@ defmodule ExAgent.Eval.Scenario do
     %__MODULE__{turns: turns, max_turns: max, reviewer: reviewer}
   end
 
+  @doc """
+  Build a scenario around an `ExAgent.Eval.Simulator`. Every user message
+  comes from the simulator. A pause ends the attempt and leaves review to
+  the host. Any continuation config follows the same rules as a script.
+  """
+  @spec simulated(Simulator.t()) :: t()
+  def simulated(%Simulator{} = simulator),
+    do: %__MODULE__{turns: [], max_turns: simulator.max_turns, simulator: simulator}
+
   defp turn!(prompt) when is_binary(prompt), do: turn!({prompt, []})
 
   defp turn!({prompt, actions}) when is_binary(prompt) and is_list(actions) do
@@ -100,13 +115,22 @@ defmodule ExAgent.Eval.Scenario do
   defp selector?(name), do: Continuation.Record.text?(name)
 
   @doc false
-  def validate!(scenario, target, opts) do
-    unless new(scenario.turns, max_turns: scenario.max_turns, reviewer: scenario.reviewer) ==
-             scenario,
-           do: raise(ArgumentError, "use Eval.Scenario.new/2 to build scenario turns")
+  def validate!(scenario, target, opts, fixtures) do
+    expected =
+      case scenario.simulator do
+        nil -> new(scenario.turns, max_turns: scenario.max_turns, reviewer: scenario.reviewer)
+        %Simulator{} = simulator -> simulated(simulator)
+        _ -> raise ArgumentError, "use Eval.Simulator.new/1 to build a simulated user"
+      end
+
+    if expected != scenario, do: raise(ArgumentError, "build cases with Eval.Scenario")
 
     unless is_struct(target, ExAgent),
       do: raise(ArgumentError, "Eval scenarios require an ExAgent target")
+
+    if scenario.simulator && scenario.simulator.allow_live != true && is_nil(fixtures) &&
+         is_nil(opts[:fixture]),
+       do: raise(ArgumentError, "Eval.Simulator requires a fixture or explicit allow_live: true")
 
     config = opts[:continuation]
 
@@ -118,39 +142,99 @@ defmodule ExAgent.Eval.Scenario do
   end
 
   @doc false
+  def run(agent, %__MODULE__{simulator: %Simulator{} = sim}, opts, checkpoint) do
+    play_simulation(agent, sim, opts, [], nil, Simulator.start(sim), checkpoint)
+  end
+
+  @doc false
   def run(agent, scenario, opts, checkpoint) do
     play(scenario.turns, agent, opts, scenario.reviewer, [], nil, checkpoint)
   end
 
   defp play([], _agent, _opts, _reviewer, turns, result, _checkpoint),
-    do: {:scenario, Enum.reverse(turns), result, nil}
+    do: {:scenario, Enum.reverse(turns), result, nil, nil}
 
   defp play([_ | _], _agent, _opts, _reviewer, turns, %{status: :paused} = result, _checkpoint),
-    do: {:scenario, Enum.reverse(turns), result, {:scenario, :pending_turn}}
+    do: {:scenario, Enum.reverse(turns), result, {:scenario, :pending_turn}, nil}
 
   defp play([{prompt, actions} | rest], agent, opts, reviewer, turns, previous, checkpoint) do
+    {turn, result, error} = run_turn(agent, prompt, actions, opts, previous, reviewer, checkpoint)
+    turns = [turn | turns]
+
+    if error do
+      {:scenario, Enum.reverse(turns), result, error, nil}
+    else
+      play(rest, %{agent | model: result.model}, opts, reviewer, turns, result, checkpoint)
+    end
+  end
+
+  defp play_simulation(
+         _agent,
+         _sim,
+         _opts,
+         turns,
+         %{status: :paused} = result,
+         state,
+         _checkpoint
+       ),
+       do: finish_simulation(turns, result, nil, state, :paused)
+
+  defp play_simulation(agent, sim, opts, turns, previous, state, checkpoint) do
+    if length(turns) == sim.max_turns do
+      finish_simulation(turns, previous, nil, state, :max_turns)
+    else
+      case Simulator.next(sim, state, turns, opts, checkpoint) do
+        {:ok, :stop, state} when is_nil(previous) ->
+          finish_simulation(turns, nil, {:scenario, :premature_simulator_stop}, state, :failed)
+
+        {:ok, :stop, state} ->
+          finish_simulation(turns, previous, nil, state, :condition_met)
+
+        {:ok, prompt, state} ->
+          fixture = Fixtures.simulated_target_view(opts[:fixture], length(turns) + 1)
+          turn_opts = Keyword.put(opts, :fixture, fixture)
+          {turn, result, error} = run_turn(agent, prompt, [], turn_opts, previous, [], checkpoint)
+          turns = [turn | turns]
+
+          if error do
+            finish_simulation(turns, result, error, state, :failed)
+          else
+            play_simulation(
+              %{agent | model: result.model},
+              sim,
+              opts,
+              turns,
+              result,
+              state,
+              checkpoint
+            )
+          end
+
+        {:error, reason, state} ->
+          finish_simulation(turns, previous, reason, state, :failed)
+      end
+    end
+  end
+
+  defp finish_simulation(turns, result, error, state, stop),
+    do: {:scenario, Enum.reverse(turns), result, error, %{stop: stop, usage: state.accounting}}
+
+  defp run_turn(agent, prompt, actions, opts, previous, reviewer, checkpoint) do
     run_opts = turn_options(opts, previous)
     checkpoint.(:started)
 
-    case ExAgent.run(agent, prompt, run_opts) do
-      {:ok, result} ->
-        {result, performed, error} = review(actions, agent, result, run_opts, reviewer, nil, [])
-        turn = turn(prompt, result, performed, error)
-        checkpoint.(turn)
-        turns = [turn | turns]
+    {result, performed, error} =
+      case ExAgent.run(agent, prompt, run_opts) do
+        {:ok, result} ->
+          review(actions, agent, result, run_opts, reviewer, nil, [])
 
-        if error do
-          {:scenario, Enum.reverse(turns), result, error}
-        else
-          play(rest, %{agent | model: result.model}, opts, reviewer, turns, result, checkpoint)
-        end
+        {:error, %ExAgent.RunError{reason: reason, partial: partial}} ->
+          {partial, [], reason}
+      end
 
-      {:error, %ExAgent.RunError{reason: reason, partial: partial}} ->
-        turn = turn(prompt, partial, [], reason)
-        checkpoint.(turn)
-        turns = [turn | turns]
-        {:scenario, Enum.reverse(turns), partial, reason}
-    end
+    turn = turn(prompt, result, performed, error)
+    checkpoint.(turn)
+    {turn, result, error}
   end
 
   defp turn_options(opts, previous) do

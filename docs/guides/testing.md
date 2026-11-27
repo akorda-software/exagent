@@ -531,13 +531,16 @@ and cases, `--repeat N` records several attempts and `--fixtures DIR` overrides
 | Exit | Meaning |
 |---|---|
 | 0 | Every enabled gate passed. |
-| 1 | The candidate pass rate fell below `--min-pass-rate` (default 1.0), or the baseline gate found a regressed verdict or a significant regression on comparable cases. |
+| 1 | The candidate fell below `--min-pass-rate` (default 1.0) or `--min-pass-all`, or the baseline gate found a regression on comparable cases. |
 | 2 | The suite had no emitted grades or target errors, an enabled baseline gate had no comparable pairs with evidence, the configuration was invalid, a cassette was missing, unreadable or unwritten, replay matching failed, or the guard denied a live request. |
 
 `--no-fail-on-regression` disables the baseline gate. The absolute pass-rate
 threshold still applies to the entire candidate suite. It measures the
-fraction of attempts with a documented pass. JUnit marks attempts with only
-abstentions or without evaluators as skipped. It reports grading errors as
+fraction of attempts with a documented pass. Add `--min-pass-all 0.8` to
+require pass^k of at least 0.8 at the largest `k` shared by every case.
+`CI=true` requires replay for this gate and for simulated suites.
+JUnit marks attempts with only abstentions or without evaluators as skipped.
+It reports grading errors as
 failures. The baseline gate can run on a comparable subset. Record
 `--repeat 3` or more for a gate that can detect a regression on a single case.
 
@@ -578,7 +581,7 @@ An unmatched model request reports `fixture_miss`. Ambiguous matches report
 `fixture_ambiguous`, even when a target or evaluator handles the request
 error. Both report the case and attempt in text, JUnit and stderr. JSON puts
 the type in the attempt's `error` for a target request or in the score's
-`diagnostic` in v3 for a grader request. Use `mix exagent.eval --record-missing`
+`diagnostic` in v3 and v4 for a grader request. Use `mix exagent.eval --record-missing`
 for new requests. For ambiguity, assign independent roots stable labels
 and use `mix exagent.eval --record`.
 
@@ -616,11 +619,11 @@ error diagnostics. Add `--include-content` when you need previews or reasons.
 Use safe case and evaluator names, which appear in reports. A detailed report
 can include whatever content remains after cassette redaction.
 
-The v3 JSON written by `--save`, `--format json` and `to_map/1` stores
-per-attempt `results` and comparison provenance. Load the report to
-reconstruct `summary`, including pass rate and grading coverage, from the
+The v4 JSON written by `--save`, `--format json` and `to_map/1` stores
+per-attempt `results`, comparison provenance and suite and case reliability.
+Load the report to reconstruct `summary` from the
 scores. The reader accepts detailed and content-free reports before the
-application starts. It reads versions 1–3 and rejects repeated
+application starts. It reads versions 1–4 and rejects repeated
 `{case, attempt}` keys with `{:error, {:duplicate_attempt, {case, attempt}}}`.
 Re-run a v1 or v2 baseline target with the versioned suite to create
 comparable evidence.
@@ -632,14 +635,14 @@ Map.take(report.summary, [:runs, :pass_rate])
 ```
 
 For programmatic export, match the map from the successful return before
-encoding it with Jason. Use `version: 2` when exporting to a legacy reader.
+encoding it with Jason. Use `version: 3` when exporting to a v3 reader.
 
 ```elixir
 {:ok, current} = ExAgent.Eval.Report.to_map(report)
 File.write!("report.json", Jason.encode!(current))
 
-{:ok, legacy} = ExAgent.Eval.Report.to_map(report, version: 2)
-File.write!("report-v2.json", Jason.encode!(legacy))
+{:ok, legacy} = ExAgent.Eval.Report.to_map(report, version: 3)
+File.write!("report-v3.json", Jason.encode!(legacy))
 ```
 
 Pass `include_content: true` to opt in to previews and reasons.
@@ -667,7 +670,7 @@ model = %ExAgent.Models.Test{script: [
 script = Eval.Scenario.new(["Use red.", "Correction: use blue."], max_turns: 2)
 entry = Eval.Case.new("correct the color", script, expected: "blue")
 report = Eval.run(ExAgent.new(model: model), [entry], evaluators: [Eval.equals()], repeat: 3)
-true = report.summary.reliability[3].pass_hat_k == 1.0
+true = report.summary.reliability[3].pass_all_k == 1.0
 ```
 
 A turn can also be `{prompt, actions}`. For example,
@@ -695,7 +698,7 @@ turns' subtotals and marks the row `incomplete_turn`. Token, request and tool
 coverage reflect the missing turn. The total cost is unknown. Replay runs tools
 and authorization against fresh records.
 
-Conversation reports carry turn metadata in JSON v3. For a legacy reader,
+Conversation reports carry turn metadata in JSON v4 and v3. For a legacy reader,
 pass `version: 2` or `version: 1` to `ExAgent.Eval.Report.to_map/2`.
 Both legacy projections omit comparison provenance. Version 1 also omits
 turn metadata and uses null for interrupted request and tool-call counts.
@@ -704,6 +707,42 @@ Run the reference case with `EXAGENT_OFFLINE=1 MIX_ENV=test mix run
 examples/conversation_eval.exs`. It checks the corrected title, the authorized
 tool call, the completed ETS continuation and a single observed write per
 attempt.
+
+### Simulate the user
+
+Use `Eval.Scenario.simulated/1` when the user's next message depends on the
+agent's answer. The simulator generates the first message, sees recent
+exchanges and can signal that its stop condition has been met. The scenario
+also ends at the turn cap or an unresolved target pause. It has no reviewer
+actions. Pass usage limits for the simulator separately from the target's
+limits. Token and cost limits use observed usage before the next request.
+
+```elixir
+alias ExAgent.Eval
+
+user =
+  Eval.Simulator.new(
+    model: %ExAgent.Models.Test{script: ["When is pickup?", "[STOP]"]},
+    persona: "A customer collecting an order",
+    objective: "Find out when the order is ready",
+    stop_when: "The assistant has given the pickup time",
+    max_turns: 3,
+    usage_limits: %ExAgent.UsageLimits{request_limit: 3}
+  )
+
+entry = Eval.Case.new("pickup", Eval.Scenario.simulated(user), expected: "At 3 PM.")
+target = ExAgent.new(model: %ExAgent.Models.Test{label: "At 3 PM."})
+Eval.run(target, [entry], evaluators: [Eval.equals()],
+  fixtures: [dir: "evals/fixtures", mode: :record]
+)
+```
+
+Use the same case with `mode: :replay` in CI. Each cassette stores requests
+for both roles. Keep tool effects deterministic with the suite's tool
+substitutes. A run without a fixture requires `allow_live: true` on the
+simulator. Inspect `outcome.simulation.stop` in an evaluator if reaching the
+stop condition is part of the rubric. The report carries simulated-user
+usage alongside target and grading totals.
 
 ### Score a set of cases
 
@@ -940,10 +979,33 @@ paired evidence. The interval treats cases as independent and applies to
 this fixed suite.
 
 With `repeat: n`, `report.summary.reliability[k]` holds the mean over cases of
-`pass_at_k` (at least one of `k` attempts passes) and `pass_hat_k` (all `k`
-pass, pass^k) for `k` from 1 to `n`. An agent at 90% per attempt can have a
-much lower pass^3: assert on `pass_hat_k` when every attempt must succeed.
-`ExAgent.Eval.Report.format/1` prints both at the largest `k`.
+`pass_at_k` (at least one of `k` attempts passes) and `pass_all_k` (all `k`
+pass, pass^k) for `k` from 1 to `n`. Both describe draws without replacement.
+`report.summary.case_reliability[name][k]` gives each case's own rates.
+`ExAgent.Eval.Report.format/1` prints the suite rates at the largest shared
+`k` for repeated attempts.
+
+### Score tool arguments
+
+Declare the expected calls on each case and set the evaluator threshold to
+the fraction of argument credit the case needs.
+
+```elixir
+entry =
+  Eval.Case.new("tracking", "Where is order 42?",
+    metadata: %{
+      "expected_tool_calls" => [%{"tool" => "lookup_order", "args" => %{"id" => 42}}]
+    }
+  )
+
+report = Eval.run(agent, [entry], evaluators: [Eval.tool_arguments(threshold: 0.75)])
+```
+
+The evaluator pairs calls by tool name and occurrence. Exact fields earn
+full credit. Values equal after case folding, trimming and Unicode
+normalization earn half credit, as do equivalent JSON numbers. Missing,
+extra or wrong fields earn zero. The score reason names each field and
+its outcome. An empty expectation asserts that there should be no tool calls.
 
 ### Count and trust the judge
 

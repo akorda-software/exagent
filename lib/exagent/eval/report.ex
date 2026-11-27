@@ -45,10 +45,12 @@ defmodule ExAgent.Eval.Report do
   `summary.reliability` maps each `k` from 1 to the fewest attempts of any
   case (`:repeat` for `ExAgent.Eval.run/3`) to the mean over cases of
   `pass_at_k`, the chance that at least one of `k` attempts passes
-  (`1 - C(n - c, k) / C(n, k)`), and `pass_hat_k` (pass^k), the chance that
+  (`1 - C(n - c, k) / C(n, k)`), and `pass_all_k` (pass^k), the chance that
   all `k` pass (`C(c, k) / C(n, k)`), for a case with `c` passes in `n`
-  attempts. A failed run counts as a failed attempt. It is empty for an
-  empty suite.
+  attempts. `summary.case_reliability[name][k]` holds both metrics up to that
+  case's own attempt count. Every attempt that does not pass counts against
+  both metrics. Both maps are empty for an empty suite. The suite retains
+  `pass_hat_k` as an alias for `pass_all_k`.
 
   `summary.grading` sums the usage of the grading models (`ExAgent.Eval.judge/1` and
   evaluators built with `:model`) over every attempt, in the shape of
@@ -57,6 +59,9 @@ defmodule ExAgent.Eval.Report do
   `cost_cents` (`nil` unless every graded attempt reported one) and
   `known_cost_cents`. It is `nil` when no attempt has grading usage, and it
   is not part of the target's totals above.
+
+  `summary.simulation` sums the simulated users' usage in the same shape.
+  Each simulated attempt also retains its stop reason in `Result.simulation`.
 
   `summary.warnings` lists `{:judge_same_model, evaluator}` for each
   evaluator whose model has the `{system, name}` of the `%ExAgent{}`
@@ -88,11 +93,12 @@ defmodule ExAgent.Eval.Report do
   Project an evaluation report to its versioned JSON representation
   (`"format": "exagent.eval_report"`).
 
+  Version 4 adds suite and case reliability and simulated-user accounting.
   Version 3 stores case digests, provenance flags and evaluator versions.
   A missing grading recording can add a portable `"diagnostic"` to its score.
   It omits the underlying inputs and reviewer configuration. Errors keep
-  only their portable diagnostic. Pass `version: 1` or `version: 2` to export
-  to a legacy reader with incomplete comparison provenance. Version 1
+  only their portable diagnostic. Pass `version: 3` to export without the
+  version 4 fields. Versions 1 and 2 additionally omit comparison provenance. Version 1
   also omits turn metadata and interrupted request and tool-call subtotals.
 
   By default, the map omits output previews and writes score reasons as
@@ -110,7 +116,8 @@ defmodule ExAgent.Eval.Report do
   unknown key or value is `{:error, :invalid_report}` and another version is
   `{:error, {:unsupported_report_version, v}}`. A repeated attempt returns
   `{:error, {:duplicate_attempt, {case_name, attempt}}}`. The reader
-  derives passes and grading coverage from the scores in versions 1–3.
+  derives passes, reliability and grading coverage from the scores in versions
+  1–4. Version 4 also checks the supplied reliability against that calculation.
   Versions 1 and 2 have incomplete comparison provenance. The reader works
   in a fresh VM, before the application starts.
   """
@@ -147,6 +154,10 @@ defmodule ExAgent.Eval.Report do
     ok = Enum.reject(results, & &1.error)
     {requests, request_coverage} = counter_summary(results, :requests, runs)
     {tool_calls, tool_call_coverage} = counter_summary(results, :tool_calls, runs)
+    counts = Statistics.counts(results)
+
+    case_reliability =
+      Map.new(counts, fn {name, count} -> {name, Statistics.case_reliability(count)} end)
 
     %{
       runs: runs,
@@ -157,12 +168,11 @@ defmodule ExAgent.Eval.Report do
       grading_error_runs: grading_error_runs(results),
       all_skipped_runs: all_skipped_runs(results),
       paused_runs: Enum.count(results, &paused?/1),
-      reliability: Statistics.reliability(Statistics.counts(results)),
+      reliability: Statistics.reliability(case_reliability),
+      case_reliability: case_reliability,
       evaluators: evaluators(results),
       cases:
-        results
-        |> Enum.group_by(& &1.case)
-        |> Map.new(fn {name, rs} -> {name, ratio(Enum.count(rs, & &1.passed), length(rs))} end),
+        Map.new(counts, fn {name, {passes, attempts}} -> {name, ratio(passes, attempts)} end),
       duration_ms: percentiles(results |> Enum.map(& &1.duration_ms) |> Enum.reject(&is_nil/1)),
       # Failed runs count what they spent.
       input_tokens: known_tokens(results, :input, :input_tokens),
@@ -179,6 +189,8 @@ defmodule ExAgent.Eval.Report do
           else: nil
         ),
       grading: Accounting.combine(for %{grading: %{} = grading} <- results, do: grading),
+      simulation:
+        Accounting.combine(for %{simulation: %{usage: %{} = usage}} <- results, do: usage),
       warnings: []
     }
   end
@@ -512,7 +524,8 @@ defmodule ExAgent.Eval.Report do
 
     Enum.join(
       [header] ++
-        grading_lines(s, mode) ++
+        usage_lines("Grading", s.grading, mode) ++
+        usage_lines("Simulated user", s.simulation, mode) ++
         warning_lines(s) ++
         reliability_lines(s) ++
         pause_lines ++
@@ -544,20 +557,20 @@ defmodule ExAgent.Eval.Report do
     end)
   end
 
-  defp grading_lines(%{grading: nil}, _mode), do: []
+  defp usage_lines(_label, nil, _mode), do: []
 
-  defp grading_lines(%{grading: g}, mode) do
+  defp usage_lines(label, usage, mode) do
     requests =
-      case g.request_coverage do
+      case usage.request_coverage do
         :unknown -> "unknown"
-        :partial -> "#{g.requests} (partial)"
-        :complete -> Integer.to_string(g.requests)
+        :partial -> "#{usage.requests} (partial)"
+        :complete -> Integer.to_string(usage.requests)
       end
 
     [
-      "Grading: #{format_tokens(g.input_tokens, g.token_coverage.input)} in / " <>
-        "#{format_tokens(g.output_tokens, g.token_coverage.output)} out tokens, " <>
-        "#{requests} requests" <> format_cost(g) <> usage_origin(mode)
+      "#{label}: #{format_tokens(usage.input_tokens, usage.token_coverage.input)} in / " <>
+        "#{format_tokens(usage.output_tokens, usage.token_coverage.output)} out tokens, " <>
+        "#{requests} requests" <> format_cost(usage) <> usage_origin(mode)
     ]
   end
 
@@ -571,8 +584,8 @@ defmodule ExAgent.Eval.Report do
   # pass@k and pass^k at the largest k, once a case has several attempts.
   defp reliability_lines(%{reliability: reliability}) when map_size(reliability) > 1 do
     k = reliability |> Map.keys() |> Enum.max()
-    %{pass_at_k: at, pass_hat_k: hat} = Map.fetch!(reliability, k)
-    ["Reliability over #{k} attempts: pass@#{k} #{percent(at)}, pass^#{k} #{percent(hat)}"]
+    %{pass_at_k: at, pass_all_k: all} = Map.fetch!(reliability, k)
+    ["Reliability over #{k} attempts: pass@#{k} #{percent(at)}, pass^#{k} #{percent(all)}"]
   end
 
   defp reliability_lines(_summary), do: []

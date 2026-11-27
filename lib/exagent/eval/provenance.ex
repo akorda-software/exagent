@@ -1,13 +1,15 @@
 defmodule ExAgent.Eval.Provenance do
   @moduledoc false
 
-  alias ExAgent.Eval.Scenario
+  alias ExAgent.Eval.{Scenario, Simulator}
+  alias ExAgent.Models.{Fallback, ReqLLM, Test}
 
   def describe_case(entry, evaluators, opts) do
-    {input, reviewer} =
+    {input, reviewer, opaque?} =
       case entry.input do
-        %Scenario{} = s -> {{:scenario, s.max_turns, s.turns}, s.reviewer}
-        input -> {input, nil}
+        %Scenario{simulator: %Simulator{} = sim} -> simulation(sim)
+        %Scenario{} = s -> {{:scenario, s.max_turns, s.turns}, s.reviewer, false}
+        input -> {input, nil, false}
       end
 
     dimensions = [
@@ -21,9 +23,37 @@ defmodule ExAgent.Eval.Provenance do
     ]
 
     {digest, complete?} = fingerprint({:case, 1, evaluators}, dimensions, entry.version)
-    verified? = complete? and Enum.all?(evaluators, &is_binary(&1.version))
+
+    verified? =
+      complete? and (not opaque? or entry.version != nil) and
+        Enum.all?(evaluators, &is_binary(&1.version))
+
     %{name: entry.name, digest: digest, verified: verified?}
   end
+
+  defp simulation(sim) do
+    {model, opaque?} = model_configuration(sim.agent.model)
+
+    input =
+      {:simulated_scenario, 1, model, sim.agent.instructions, sim.agent.model_settings,
+       sim.max_turns, sim.usage_limits, sim.estimate_cost}
+
+    {input, nil, opaque?}
+  end
+
+  def model_configuration(%ReqLLM{} = model) do
+    # A custom HTTP configuration can contain credentials and callbacks.
+    {Map.drop(model, [:api_key, :auth_token, :http_options]), model.http_options != []}
+  end
+
+  def model_configuration(%Test{} = model), do: {model, false}
+
+  def model_configuration(%Fallback{} = model) do
+    {models, opaque} = model.models |> Enum.map(&model_configuration/1) |> Enum.unzip()
+    {%{model | models: models}, Enum.any?(opaque)}
+  end
+
+  def model_configuration(%module{}), do: {module, true}
 
   def evaluator_version(kind, dimensions, version, opaque?) do
     {digest, complete?} = fingerprint({:evaluator, kind, opaque?}, dimensions, version)

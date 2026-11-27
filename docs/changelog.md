@@ -15,6 +15,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   in events, persisted approvals and Chat.
   [Bridge mode](guides/tools-and-output.md#keep-tool-declarations-fixed-with-bridge-mode)
 
+- Candidate Eval reports publish pass@k and pass^k by case and suite.
+  `mix exagent.eval --min-pass-all` gates the largest shared `k`.
+  `Eval.tool_arguments/1` grades observed arguments field by field.
+  `Eval.Simulator` plays the user in a bounded scenario. Record and
+  replay both roles in one cassette. Report JSON v4 includes reliability
+  and simulated-user usage, and the reader still accepts v1–v3.
+  [Migration](guides/migration.md#read-reliability-and-simulated-turns-in-eval-reports)
+
 - Persisted resumes reuse the history decoded during snapshot validation
   and release temporary journal allocations before dispatch. Frame3
   writers compact their heaps after tool and model intent admission.

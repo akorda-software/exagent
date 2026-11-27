@@ -443,6 +443,22 @@ under a USD 0.05 cap. Use `--offline-check` to record the plan without IO.
     python3 test/support/live_qualification/run.py --suite toolsearch33 \
       --live --dotenv .env --artifacts /path/to/new-artifact-directory
 
+## Simulated evaluation user (wave 33)
+
+Run one scenario with Haiku 5.5 as the simulator and TestModel as the target.
+The probe caps Haiku at two small requests, records both roles in one
+cassette and replays with all live model dispatch denied.
+
+```sh
+python3 test/support/live_qualification/run.py \
+  --suite evalk33 --live --dotenv .env --budget-usd 0.05 \
+  --artifacts /path/to/new-artifact-directory
+```
+
+Use `--offline-check` without `--dotenv` to save the plan. The live receipt
+prices the observed tokens at published short-prompt rates.
+[Haiku 5.5 rates](https://platform.claude.com/docs/en/models/haiku-5-5/overview)
+
 ## Budget and privacy assumptions
 
 Every new artifact directory starts its own count0/reservation0 ledger. The

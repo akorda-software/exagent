@@ -3,7 +3,8 @@ defmodule ExAgent.Eval.ReportJSON do
   alias ExAgent.Eval.{Fixtures, Report, Result}
   alias ExAgent.Continuation.Record
   @top ~w(format version exagent created_at suite mode evaluators cases results warnings)
-  @versions [1, 2, 3]
+  @versions [1, 2, 3, 4]
+  @reliability_fields ~w(reliability case_reliability)
   @fields ~w(case attempt fixture run_status continuation_id error duration_ms input_tokens output_tokens requests tool_calls cost_cents known_cost_cents token_coverage grading scores passed)
   @grading ~w(input_tokens output_tokens token_coverage requests request_coverage cost_cents known_cost_cents)
   @grading_keys Map.new(@grading, &{&1, String.to_atom(&1)})
@@ -28,6 +29,10 @@ defmodule ExAgent.Eval.ReportJSON do
                   ~w(succeeded paused failed running cancelled),
                   &{&1, String.to_atom(&1)}
                 )
+  @simulation_stops Map.new(
+                      ~w(condition_met max_turns paused failed interrupted),
+                      &{&1, String.to_atom(&1)}
+                    )
   @max_reason 2048
   def to_map(report, opts \\ []) do
     opts =
@@ -38,8 +43,8 @@ defmodule ExAgent.Eval.ReportJSON do
         reasons: true
       ])
 
-    version = Keyword.get(opts, :version, 3)
-    ExAgent.Options.check!(version in @versions, "Report.to_map", :version, "1, 2 or 3")
+    version = Keyword.get(opts, :version, 4)
+    ExAgent.Options.check!(version in @versions, "Report.to_map", :version, "1, 2, 3 or 4")
     include_content = opts[:include_content]
     preview_limit = opts[:output_preview]
     reasons = opts[:reasons]
@@ -66,6 +71,7 @@ defmodule ExAgent.Eval.ReportJSON do
     rows =
       for r <- report.results do
         row = r |> Map.from_struct() |> Map.delete(:output)
+        row = if version < 4 or is_nil(r.simulation), do: Map.delete(row, :simulation), else: row
 
         row =
           if version == 1 and r.incomplete_turn,
@@ -103,19 +109,34 @@ defmodule ExAgent.Eval.ReportJSON do
         )
     }
 
+    doc = if version == 4, do: Map.merge(doc, encode_reliability(report.summary)), else: doc
     portable_map(doc)
   end
 
-  defp encode_evaluators(evaluators, 3), do: evaluators
+  defp encode_reliability(summary) do
+    %{
+      "reliability" => encode_metrics(summary.reliability),
+      "case_reliability" =>
+        Map.new(summary.case_reliability, fn {name, m} -> {name, encode_metrics(m)} end)
+    }
+  end
+
+  defp encode_metrics(metrics) do
+    Map.new(metrics, fn {k, %{pass_at_k: any, pass_all_k: all}} ->
+      {Integer.to_string(k), %{"pass_at_k" => any, "pass_all_k" => all}}
+    end)
+  end
+
+  defp encode_evaluators(evaluators, version) when version >= 3, do: evaluators
 
   defp encode_evaluators(evaluators, _version),
     do: evaluators |> Enum.map(&Map.delete(&1, :version)) |> Enum.uniq_by(& &1.name)
 
-  defp encode_cases(cases, 3), do: cases
+  defp encode_cases(cases, version) when version >= 3, do: cases
   defp encode_cases(cases, _version), do: Enum.map(cases, &Map.delete(&1, :verified))
 
   defp encode_score(score, reasons, version) do
-    score = if version == 3, do: score, else: Map.delete(score, :diagnostic)
+    score = if version >= 3, do: score, else: Map.delete(score, :diagnostic)
 
     score
     |> Map.delete(:fixture_error)
@@ -159,8 +180,10 @@ defmodule ExAgent.Eval.ReportJSON do
 
   def from_map(%{"format" => "exagent.eval_report", "version" => version} = doc) do
     with true <- valid_document?(doc, version),
-         :ok <- unique_attempts(doc["results"]) do
-      report = doc["results"] |> Enum.map(&decode_result/1) |> Report.new()
+         :ok <- unique_attempts(doc["results"]),
+         report = doc["results"] |> Enum.map(&decode_result/1) |> Report.new(),
+         true <-
+           version < 4 or Map.take(doc, @reliability_fields) == encode_reliability(report.summary) do
       warnings = for w <- doc["warnings"], do: {:judge_same_model, w["evaluator"]}
       report = put_in(report.summary.warnings, warnings)
 
@@ -190,8 +213,11 @@ defmodule ExAgent.Eval.ReportJSON do
   def from_map(_), do: {:error, :invalid_report}
 
   defp valid_document?(doc, version) do
-    Record.exact?(doc, @top) and is_binary(doc["exagent"]) and nullable_text?(doc["suite"]) and
+    keys = if version == 4, do: @top ++ @reliability_fields, else: @top
+
+    Record.exact?(doc, keys) and is_binary(doc["exagent"]) and nullable_text?(doc["suite"]) and
       nullable_text?(doc["created_at"]) and
+      (version < 4 or Enum.all?(@reliability_fields, &is_map(doc[&1]))) and
       (is_nil(doc["mode"]) or Map.has_key?(@modes, doc["mode"])) and
       evaluators?(doc["evaluators"], version) and
       unique_rows?(doc["cases"], &case?(&1, version)) and
@@ -215,7 +241,7 @@ defmodule ExAgent.Eval.ReportJSON do
           else: score
       end
 
-    attrs = row |> Map.delete("output_preview") |> keys(@result_keys)
+    attrs = row |> Map.drop(["output_preview", "simulation"]) |> keys(@result_keys)
 
     struct!(
       Result,
@@ -226,10 +252,16 @@ defmodule ExAgent.Eval.ReportJSON do
         scores: scores,
         passed: Result.passed?(row["error"], scores),
         token_coverage: coverage,
-        grading: decode_grading(row["grading"])
+        grading: decode_grading(row["grading"]),
+        simulation: decode_simulation(row["simulation"])
       })
     )
   end
+
+  defp decode_simulation(nil), do: nil
+
+  defp decode_simulation(%{"stop" => stop, "usage" => usage}),
+    do: %{stop: value(@simulation_stops, stop), usage: decode_grading(usage)}
 
   defp decode_grading(nil), do: nil
 
@@ -263,12 +295,12 @@ defmodule ExAgent.Eval.ReportJSON do
     end
   end
 
-  defp evaluators?(rows, 3),
-    do: is_list(rows) and Enum.all?(rows, &evaluator?(&1, 3)) and Enum.uniq(rows) == rows
+  defp evaluators?(rows, version) when version >= 3,
+    do: is_list(rows) and Enum.all?(rows, &evaluator?(&1, version)) and Enum.uniq(rows) == rows
 
   defp evaluators?(rows, version), do: unique_rows?(rows, &evaluator?(&1, version))
 
-  defp evaluator?(%{"version" => version} = m, 3),
+  defp evaluator?(%{"version" => version} = m, format) when format >= 3,
     do: (is_nil(version) or Record.text?(version)) and evaluator?(Map.delete(m, "version"), 2)
 
   defp evaluator?(m, version) when version in [1, 2],
@@ -276,7 +308,7 @@ defmodule ExAgent.Eval.ReportJSON do
 
   defp evaluator?(_, _), do: false
 
-  defp case?(%{"verified" => verified} = m, 3),
+  defp case?(%{"verified" => verified} = m, version) when version >= 3,
     do: is_boolean(verified) and case?(Map.delete(m, "verified"), 2)
 
   defp case?(m, version) when version in [1, 2],
@@ -309,8 +341,13 @@ defmodule ExAgent.Eval.ReportJSON do
       is_list(r["scores"]) and Enum.all?(r["scores"], &score?(&1, version))
   end
 
+  defp row_fields?(%{"simulation" => %{"stop" => stop, "usage" => usage} = sim} = row, 4) do
+    Record.exact?(sim, ~w(stop usage)) and Map.has_key?(@simulation_stops, stop) and
+      (is_nil(usage) or grading?(usage)) and row_fields?(Map.delete(row, "simulation"), 4)
+  end
+
   defp row_fields?(%{"turn_count" => turns, "incomplete_turn" => incomplete} = row, version)
-       when version in [2, 3],
+       when version >= 2,
        do:
          Record.positive?(turns) and is_boolean(incomplete) and
            (not incomplete or not is_nil(row["error"])) and
@@ -349,10 +386,10 @@ defmodule ExAgent.Eval.ReportJSON do
 
   defp diagnostic?(_), do: false
 
-  defp score?(s, 3) when is_map_key(s, "diagnostic") do
+  defp score?(s, version) when version >= 3 and is_map_key(s, "diagnostic") do
     s["error"] == true and s["score"] == 0 and s["passed"] == false and
       not is_nil(Fixtures.diagnostic(s["diagnostic"])) and
-      score?(Map.delete(s, "diagnostic"), 3)
+      score?(Map.delete(s, "diagnostic"), version)
   end
 
   defp score?(s, _version),

@@ -27,11 +27,18 @@ defmodule ExAgent.Eval.Result do
 
   **Stability — Candidate.**
 
-  A scripted conversation adds `turn_count`, the number of user turns
+  A conversation scenario adds `turn_count`, the number of user turns
   attempted. Its counts cover the entire conversation. Resuming a turn
   replaces its paused accounting with the cumulative result.
   If an attempt exits during a turn, `incomplete_turn` is true and the
   available counts cover previously finished turns. The total cost is unknown.
+
+  A simulated scenario also records `simulation` with `stop` and `usage`.
+  The stop is `:condition_met`, `:max_turns`, `:paused`, `:failed` or
+  `:interrupted`. The usage uses the same qualified shape as `grading`
+  below and counts only the simulated user. It is `nil` if the simulator
+  did not run. A timeout retains previously closed simulator requests and
+  gives an in-flight request unknown coverage.
 
   `continuation_id` is the logical ID returned by a successful paused target,
   when present as a valid UTF-8 string of 1 to 512 bytes. Other attempts
@@ -66,6 +73,7 @@ defmodule ExAgent.Eval.Result do
     :cost_cents,
     :known_cost_cents,
     :grading,
+    :simulation,
     incomplete_turn: false,
     token_coverage: %{},
     scores: [],

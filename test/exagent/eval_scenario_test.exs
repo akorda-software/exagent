@@ -2,7 +2,7 @@ defmodule ExAgent.EvalScenarioTest do
   use ExUnit.Case, async: true
 
   alias ExAgent.{Continuation, Eval, Message, Store, Tool}
-  alias ExAgent.Eval.{Case, Report, Scenario}
+  alias ExAgent.Eval.{Case, Report, Scenario, Simulator}
   alias ExAgent.Message.{Part, Usage}
   alias ExAgent.Models.Test
 
@@ -62,6 +62,35 @@ defmodule ExAgent.EvalScenarioTest do
 
     reviewer = [actor: :ci, authorize: fn :ci, _, _ -> {:ok, "ci"} end]
     %{config: config, effects: effects, tool: tool, reviewer: reviewer}
+  end
+
+  test "a simulated user stops at an approval pause without deciding or dispatching it", ctx do
+    simulator =
+      Simulator.new(
+        model: %Test{script: ["write a note"]},
+        persona: "An author",
+        objective: "Request a note",
+        stop_when: "The note was written",
+        allow_live: true
+      )
+
+    agent = ExAgent.new(model: %Test{script: [{:tool_calls, [call("one")]}]}, tools: [ctx.tool])
+
+    entry =
+      Case.new("paused simulation", Scenario.simulated(simulator),
+        run_opts: [continuation: ctx.config]
+      )
+
+    check =
+      Eval.evaluator("pause", fn %{trajectory: [turn], simulation: simulation} ->
+        simulation.stop == :paused and turn.actions == []
+      end)
+
+    assert [%{passed: true, run_status: :paused, turn_count: 1, continuation_id: id}] =
+             Eval.run(agent, [entry], evaluators: [check]).results
+
+    assert {:ok, [_approval]} = Continuation.pending(ctx.config.store, id)
+    assert :ets.tab2list(ctx.effects) == []
   end
 
   @tag :tmp_dir
@@ -302,7 +331,7 @@ defmodule ExAgent.EvalScenarioTest do
         evaluators: [evaluator]
       )
 
-    assert {:ok, %{"version" => 3, "results" => [%{"turn_count" => 1}]} = extended} =
+    assert {:ok, %{"version" => 4, "results" => [%{"turn_count" => 1}]} = extended} =
              Report.to_map(report)
 
     assert {:ok, %{"version" => 2, "results" => [%{"turn_count" => 1}]} = v2} =

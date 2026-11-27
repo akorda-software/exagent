@@ -19,6 +19,7 @@ defmodule ExAgent.EvalStatisticsTest do
           case: name,
           attempt: attempt,
           passed: passed == :pass,
+          token_coverage: %{input: :unknown, output: :unknown},
           error: error(passed),
           scores: score(passed)
         }
@@ -196,7 +197,7 @@ defmodule ExAgent.EvalStatisticsTest do
              significant_regressions: []
            } = Report.compare(eval.(true), skipped)
 
-    for version <- 1..3 do
+    for version <- 1..4 do
       assert {:ok, doc} = Report.to_map(skipped, version: version)
       [row] = doc["results"]
       legacy = %{row | "passed" => true}
@@ -210,7 +211,7 @@ defmodule ExAgent.EvalStatisticsTest do
   test "all supported report versions reject repeated case and attempt keys" do
     original = evaluate(Case.new("answer", "task", expected: "answer"), Eval.equals())
 
-    for version <- 1..3 do
+    for version <- 1..4 do
       assert {:ok, doc} = Report.to_map(original, version: version)
       [first | rest] = doc["results"]
       duplicate = %{first | "duration_ms" => 50}
@@ -231,7 +232,7 @@ defmodule ExAgent.EvalStatisticsTest do
 
     assert [%{passed: false, scores: [%{score: +0.0, error: true}]}] = report.results
 
-    reloaded = for version <- 1..3, do: {version, round_trip(report, version)}
+    reloaded = for version <- 1..4, do: {version, round_trip(report, version)}
 
     for {version, restored} <- [{3, report} | reloaded] do
       assert %{grading_error_runs: 1, grading_coverage: %{scored: 0, total: 1}} =
@@ -244,7 +245,7 @@ defmodule ExAgent.EvalStatisticsTest do
              } =
                comparison = Report.compare(report, restored)
 
-      if version == 3 do
+      if version >= 3 do
         assert comparison.ungraded_cases == ["answer"]
       else
         assert comparison.unverified_cases == ["answer"]
@@ -425,7 +426,7 @@ defmodule ExAgent.EvalStatisticsTest do
     report = evaluate(Case.new("answer", "private task"), Eval.matches(~r/answer/))
 
     assert {:ok, %{"version" => 3, "cases" => [%{"verified" => true}]} = v3} =
-             Report.to_map(report)
+             Report.to_map(report, version: 3)
 
     assert {:ok, current} = Report.from_map(v3)
     assert %{comparable_case_count: 1, verdict: :inconclusive} = Report.compare(current, report)
@@ -482,6 +483,7 @@ defmodule ExAgent.EvalStatisticsTest do
 
     for {k, {at, hat}} <- expected do
       assert_in_delta summary.reliability[k].pass_at_k, at, 1.0e-12
+      assert_in_delta summary.reliability[k].pass_all_k, hat, 1.0e-12
       assert_in_delta summary.reliability[k].pass_hat_k, hat, 1.0e-12
     end
 
@@ -490,5 +492,34 @@ defmodule ExAgent.EvalStatisticsTest do
 
     assert Report.format(%{report(%{"a" => [:pass, :fail]}) | mode: nil}) =~
              "Reliability over 2 attempts: pass@2 100%, pass^2 0%"
+  end
+
+  test "case reliability keeps the full attempt range and v4 checks both metrics" do
+    report = report(%{"short" => [:pass, :error], "long" => [:fail, :pass, :pass]})
+
+    assert %{1 => _, 2 => _} = report.summary.reliability
+    refute Map.has_key?(report.summary.reliability, 3)
+
+    assert report.summary.case_reliability["short"][2] == %{pass_at_k: 1.0, pass_all_k: 0.0}
+    assert report.summary.case_reliability["long"][3] == %{pass_at_k: 1.0, pass_all_k: 0.0}
+    assert report.summary.reliability[2].pass_all_k == 1 / 6
+
+    assert {:ok, %{"version" => 4} = doc} = Report.to_map(report)
+    assert doc["case_reliability"]["long"]["3"] == %{"pass_at_k" => 1.0, "pass_all_k" => 0.0}
+    refute Map.has_key?(doc["reliability"]["2"], "pass_hat_k")
+    assert {:ok, restored} = Report.from_map(doc)
+    assert restored.summary == report.summary
+
+    for path <- [
+          ["reliability", "2", "pass_all_k"],
+          ["case_reliability", "long", "3", "pass_at_k"]
+        ] do
+      assert {:error, :invalid_report} = Report.from_map(put_in(doc, path, 0.5))
+    end
+
+    assert {:ok, legacy} = Report.to_map(report, version: 3)
+    refute Map.has_key?(legacy, "reliability")
+    assert {:ok, legacy} = Report.from_map(legacy)
+    assert legacy.summary == report.summary
   end
 end

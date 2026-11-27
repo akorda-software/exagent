@@ -2330,7 +2330,7 @@ gate. Advance it whenever scoring behavior changes. Use the same option on
 configuration, and `Eval.Case.new/3` for opaque case setup. `Eval.Online`
 can use the evaluator's version when the queue's `:version` is omitted.
 
-Re-run your baseline target with the versioned suite and save the v3 report.
+Re-run your baseline target with the versioned suite and save the v4 report.
 The paired comparison excludes changed and unverified cases. It uses
 emitted grades and keeps target failures. A grading error excludes the
 whole attempt, even if another evaluator issued a grade. An enabled
@@ -2340,6 +2340,20 @@ on its own. It also exits 2 if the suite contains no emitted grades or target er
 Programmatic callers should handle `:no_comparable_cases` and
 `ungraded_cases`.
 [Testing guide](testing.md#compare-runs-when-the-suite-changes)
+
+### Read reliability and simulated turns in Eval reports
+
+The default JSON report is v4. Read it with `Eval.Report.from_map/1`,
+which also loads v1–v3 baselines. For v3 consumers, export with
+`Eval.Report.to_map(report, version: 3)`. A v3 export keeps the scores
+needed to recalculate reliability. Simulated-user usage and stop reasons
+are stored in v4.
+
+Use `summary.reliability[k].pass_all_k` for pass^k and
+`summary.case_reliability[name][k]` for case-level metrics. The in-memory
+suite summary retains `pass_hat_k` as an alias. Add `--min-pass-all` to
+apply a separate pass^k threshold in replay CI.
+[Testing guide](testing.md#replay-an-evaluation-suite-in-ci)
 
 ### Turn a production incident into a regression
 
@@ -2353,7 +2367,7 @@ against a deterministic test harness with tool substitutes.
 
 An unmatched or ambiguous cassette request exits 2. Read `error.type`
 with value `"fixture_miss"` or `"fixture_ambiguous"` in the attempt row for
-a target request. In v3, accept the optional `scores[].diagnostic` with
+a target request. In v3 and v4, accept the optional `scores[].diagnostic` with
 the corresponding type for a grading request. Legacy v1 and v2 exports
 carry the score's error flag. JUnit puts the type in `<failure>`. The text
 report and stderr identify the case and attempt. They suggest

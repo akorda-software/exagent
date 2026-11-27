@@ -37,9 +37,10 @@ defmodule ExAgent.Eval do
   `{:error, reason}`, for agents that need per-case setup.
 
   For a multi-turn agent target, use an `ExAgent.Eval.Scenario` as the case
-  input. One attempt covers the whole script under the same timeout. The
+  input. One attempt covers the whole conversation under the same timeout. The
   final turn provides `:result` and `:output`. Evaluators can inspect each
-  turn in `:trajectory`, and `tool_called/2` counts calls across the script.
+  turn in `:trajectory`, and `tool_called/2` counts calls across all turns.
+  A scenario with an `ExAgent.Eval.Simulator` also provides `:simulation`.
 
   ## Evaluators
 
@@ -50,7 +51,7 @@ defmodule ExAgent.Eval do
   A result passes an evaluator when its score is at least the
   evaluator's threshold (default `1.0`, so a boolean must be `true`). Build one
   with `evaluator/3` or use the built-ins: `equals/1`, `contains/1`,
-  `matches/2`, `tool_called/2` and `judge/1`. A case whose run fails, raises or
+  `matches/2`, `tool_called/2`, `tool_arguments/1` and `judge/1`. A case whose run fails, raises or
   times out gets no scores and does not pass. An evaluator that raises
   records a grading error. An attempt passes when it has at least one
   emitted grade and every check passes or skips. Coverage of emitted
@@ -70,6 +71,7 @@ defmodule ExAgent.Eval do
   """
 
   alias ExAgent.Eval.{Accounting, Case, Evaluator, Fixtures, Provenance, Report, Result, Scenario}
+  alias ExAgent.Eval.ToolArguments
   alias ExAgent.{Fixture, Message}
   alias ExAgent.Message.{Part, Response}
   alias ExAgent.Tool.OutputLimit
@@ -86,7 +88,8 @@ defmodule ExAgent.Eval do
           required(:result) => ExAgent.result() | nil,
           required(:error) => term() | nil,
           optional(:fixture) => ExAgent.Fixture.t(),
-          optional(:trajectory) => [map()]
+          optional(:trajectory) => [map()],
+          optional(:simulation) => map()
         }
 
   @typedoc "What a grading run reports: see the moduledoc's Grading usage."
@@ -250,8 +253,9 @@ defmodule ExAgent.Eval do
 
     if is_struct(target, ExAgent), do: Enum.each(cases, &validate_case_options!(&1, run_opts))
 
-    for %Case{input: %Scenario{} = scenario} = c <- cases,
-        do: Scenario.validate!(scenario, target, Keyword.merge(run_opts, c.run_opts))
+    for %Case{input: %Scenario{} = scenario} = c <- cases do
+      Scenario.validate!(scenario, target, Keyword.merge(run_opts, c.run_opts), opts[:fixtures])
+    end
 
     unique_evaluators!(evaluators)
     runs = for c <- cases, attempt <- 1..repeat, do: {c, attempt}
@@ -587,10 +591,12 @@ defmodule ExAgent.Eval do
     {output, result, error, extra} =
       try do
         case call(target, c.input, opts, {checkpoints, {c.name, attempt}}) do
-          {:scenario, turns, result, error} when is_struct(c.input, Scenario) ->
+          {:scenario, turns, result, error, simulation} when is_struct(c.input, Scenario) ->
             output = if is_nil(error), do: result.output
 
-            {output, result, error, %{trajectory: turns}}
+            extra = %{trajectory: turns}
+            extra = if simulation, do: Map.put(extra, :simulation, simulation), else: extra
+            {output, result, error, extra}
 
           {:ok, %{output: output} = result} ->
             {output, result, nil, %{}}
@@ -643,7 +649,7 @@ defmodule ExAgent.Eval do
     }
 
   defp score_all(%{error: nil} = outcome, evaluators) do
-    view = Map.take(outcome, [:case, :output, :result, :error, :trajectory])
+    view = Map.take(outcome, [:case, :output, :result, :error, :trajectory, :simulation])
 
     view =
       if outcome[:fixture],
@@ -704,7 +710,8 @@ defmodule ExAgent.Eval do
       passed: Result.passed?(outcome.error, scores),
       duration_ms: outcome.duration_ms,
       tool_calls: count(Map.get(result, :tool_calls)),
-      grading: scored |> Enum.map(&elem(&1, 1)) |> Enum.reject(&is_nil/1) |> Accounting.combine()
+      grading: scored |> Enum.map(&elem(&1, 1)) |> Enum.reject(&is_nil/1) |> Accounting.combine(),
+      simulation: outcome[:simulation]
     }
 
     counts = outcome[:counts] || Accounting.counts(result, outcome.error)
@@ -732,12 +739,15 @@ defmodule ExAgent.Eval do
   defp call(%ExAgent{} = agent, %Scenario{} = scenario, opts, {table, key}) do
     # The suite owns this single numeric checkpoint per attempt. A killed
     # worker loses its trajectory but the suite can still report closed turns.
-    :ets.insert(table, {key, 0, false, nil})
+    :ets.insert(table, {key, 0, false, nil, nil})
 
     Scenario.run(agent, scenario, opts, fn
       :started ->
         turns = :ets.lookup_element(table, key, 2)
         :ets.update_element(table, key, [{2, turns + 1}, {3, true}])
+
+      {:simulation, usage} ->
+        :ets.update_element(table, key, {5, %{stop: :interrupted, usage: usage}})
 
       turn ->
         totals = Accounting.add_turn(turn, :ets.lookup_element(table, key, 4))
@@ -750,11 +760,17 @@ defmodule ExAgent.Eval do
 
   defp with_scenario_counts(outcome, table) do
     case :ets.take(table, {outcome.case.name, outcome.attempt}) do
-      [{_, turns, interrupted?, totals}] when turns > 0 ->
-        counts =
-          if interrupted? and totals != nil, do: Accounting.interrupted(totals), else: totals
+      [{_, turns, interrupted?, totals, simulation}] ->
+        outcome = if simulation, do: Map.put_new(outcome, :simulation, simulation), else: outcome
 
-        Map.merge(outcome, %{turn_count: turns, counts: counts, incomplete_turn: interrupted?})
+        if turns > 0 do
+          counts =
+            if interrupted? and totals != nil, do: Accounting.interrupted(totals), else: totals
+
+          Map.merge(outcome, %{turn_count: turns, counts: counts, incomplete_turn: interrupted?})
+        else
+          outcome
+        end
 
       _ ->
         outcome
@@ -1128,18 +1144,66 @@ defmodule ExAgent.Eval do
 
   defp partial_call_count(_, _, reason), do: {:error, reason}
 
-  defp tool_history!(%{trajectory: turns}, nil), do: Enum.flat_map(turns, & &1.messages)
+  @doc """
+  Score the application's observed tool arguments against
+  `case.metadata["expected_tool_calls"]`.
 
-  defp tool_history!(%{result: %{steps: _}}, nil),
-    do: raise(ArgumentError, "tool_called requires :step for a workflow")
+  Each expectation is a map with `"tool"` (name) and `"args"` (JSON object).
+  Omit the metadata key to skip the evaluator. An empty list expects no calls.
+  Calls are paired by tool name, in order within each name. Output schema
+  submissions are excluded. Scenarios include calls from every target turn.
 
-  defp tool_history!(%{result: %{new_messages: messages}}, nil) when is_list(messages),
-    do: validate_history!(messages, ":new_messages")
+  Each field in either side of a pair has equal weight: exact values earn
+  1, values equal after Unicode case folding, normalization and trimming
+  string values (or equivalent JSON numbers) earn 0.5. Missing, extra,
+  different and invalid arguments earn 0. An argument-free call gets one
+  point when matched, and zero when missing or extra. The reason lists the
+  result for each field without including its value.
 
-  defp tool_history!(_, nil),
-    do: raise(ArgumentError, "tool_called requires :new_messages to be a list")
+  Options are `:name` (default `"tool_arguments"`), `:threshold` (default
+  `1.0`) and `:step` for a workflow. The step uses the same evidence as
+  `tool_called/2`. Omitted response parts and argument-free Online
+  observations provide insufficient evidence and produce a grading error.
+  """
+  @spec tool_arguments(keyword()) :: Evaluator.t()
+  def tool_arguments(opts \\ []) do
+    validate_options!(opts, "Eval.tool_arguments", [:name, :threshold, :step])
+    step = step_option!(opts, "Eval.tool_arguments")
+    name = Keyword.get(opts, :name, "tool_arguments")
+    ExAgent.Options.check!(is_binary(name), "Eval.tool_arguments", :name, "a string")
 
-  defp tool_history!(outcome, id), do: step_history!(outcome, id, "tool_called")
+    score = fn %{case: c} = outcome ->
+      case ToolArguments.expected(c.metadata) do
+        {:ok, _expected} when is_map_key(outcome, :online) ->
+          {:error, "online tool observations do not include arguments"}
+
+        {:ok, expected} ->
+          ToolArguments.grade(expected, tool_history!(outcome, step, "tool_arguments"))
+
+        other ->
+          other
+      end
+    end
+
+    builtin_evaluator(name, score, {:tool_arguments, 1}, [step], opts)
+  end
+
+  defp tool_history!(outcome, step), do: tool_history!(outcome, step, "tool_called")
+
+  defp tool_history!(%{trajectory: turns}, nil, _evaluator),
+    do: Enum.flat_map(turns, & &1.messages)
+
+  defp tool_history!(%{result: %{steps: _}}, nil, evaluator),
+    do: raise(ArgumentError, "#{evaluator} requires :step for a workflow")
+
+  defp tool_history!(%{result: %{new_messages: messages}}, nil, _evaluator)
+       when is_list(messages),
+       do: validate_history!(messages, ":new_messages")
+
+  defp tool_history!(_, nil, evaluator),
+    do: raise(ArgumentError, "#{evaluator} requires :new_messages to be a list")
+
+  defp tool_history!(outcome, id, evaluator), do: step_history!(outcome, id, evaluator)
 
   defp step_option!(opts, caller) do
     step = Keyword.get(opts, :step)
@@ -1352,6 +1416,7 @@ defmodule ExAgent.Eval do
         task =
           case c.input do
             %Scenario{turns: [{prompt, _} | _]} -> prompt
+            %Scenario{} -> hd(outcome.trajectory).prompt
             input -> ExAgent.Message.Transcript.user_text(input)
           end
           |> bounded(quarter)
@@ -1381,7 +1446,7 @@ defmodule ExAgent.Eval do
         end
     end
 
-    {model_config, opaque?} = reviewer_configuration(reviewer.model)
+    {model_config, opaque?} = Provenance.model_configuration(reviewer.model)
 
     builtin_evaluator(
       name,
@@ -1393,20 +1458,6 @@ defmodule ExAgent.Eval do
       opaque?: opaque?
     )
   end
-
-  defp reviewer_configuration(%ExAgent.Models.ReqLLM{} = model) do
-    # A custom HTTP configuration can contain credentials and callbacks.
-    {Map.drop(model, [:api_key, :auth_token, :http_options]), model.http_options != []}
-  end
-
-  defp reviewer_configuration(%ExAgent.Models.Test{} = model), do: {model, false}
-
-  defp reviewer_configuration(%ExAgent.Models.Fallback{} = model) do
-    {models, opaque} = model.models |> Enum.map(&reviewer_configuration/1) |> Enum.unzip()
-    {%{model | models: models}, Enum.any?(opaque)}
-  end
-
-  defp reviewer_configuration(%module{}), do: {module, true}
 
   defp review_answer(reviewer, prompt, reasoning, %{online: %{budget: budget}}) do
     settings = reviewer.model_settings

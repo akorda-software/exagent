@@ -20,13 +20,16 @@ defmodule Mix.Tasks.Exagent.Eval do
   Exit codes:
 
   * 0 when every enabled gate passes.
-  * 1 when the pass rate is below `--min-pass-rate` (default 1.0) or
+  * 1 when the pass rate is below `--min-pass-rate` (default 1.0),
+    pass^k at the largest shared k is below `--min-pass-all`, or
     `--baseline` finds a regressed verdict or a significant regression on
     comparable cases. `--no-fail-on-regression` disables the baseline gate.
   * 2 when the suite has no emitted grades or target errors, an enabled
     baseline gate has no comparable case pairs with evidence, the configuration
     is invalid, a cassette is missing, unreadable or unwritten, a replay misses
     (including nested reviews), or the replay guard denies a live model request.
+
+  With `CI=true`, simulated suites and the `--min-pass-all` gate require replay.
   """
   alias ExAgent.{Eval, Fixture}
   alias ExAgent.Eval.{Fixtures, Report, Result}
@@ -45,6 +48,7 @@ defmodule Mix.Tasks.Exagent.Eval do
     include_content: :boolean,
     baseline: :string,
     min_pass_rate: :float,
+    min_pass_all: :float,
     fail_on_regression: :boolean,
     format: :string
   ]
@@ -118,7 +122,14 @@ defmodule Mix.Tasks.Exagent.Eval do
       do: Mix.shell().info("Recording fixtures in #{opts[:fixtures] || "evals/fixtures"}")
 
     min_rate = opts[:min_pass_rate] || 1.0
+    min_all = opts[:min_pass_all]
     unless min_rate >= 0 and min_rate <= 1, do: raise(ArgumentError, "invalid minimum pass rate")
+
+    if min_all != nil and (min_all < 0 or min_all > 1),
+      do: raise(ArgumentError, "invalid minimum pass-all rate")
+
+    if mode != :replay and System.get_env("CI") == "true" and min_all != nil,
+      do: raise(ArgumentError, "--min-pass-all requires recorded cassettes in CI")
 
     baseline =
       if opts[:baseline] do
@@ -156,6 +167,9 @@ defmodule Mix.Tasks.Exagent.Eval do
     plans = plans(opts, mode)
     if mode == :replay, do: Enum.each(plans, &preflight/1)
 
+    if mode != :replay and System.get_env("CI") == "true" and simulated?(plans),
+      do: raise(ArgumentError, "simulated evaluations require recorded cassettes in CI")
+
     reports =
       Enum.map(plans, fn {m, cases, options} ->
         report = Eval.run(m.target(opts), cases, options)
@@ -191,7 +205,8 @@ defmodule Mix.Tasks.Exagent.Eval do
       2
     else
       gate = if opts[:fail_on_regression] != false, do: baseline_gate(baseline, report), else: 0
-      if gate == 0, do: pass_rate_gate(report.summary, min_rate), else: gate
+      gate = if gate == 0, do: pass_rate_gate(report.summary, min_rate), else: gate
+      if gate == 0, do: pass_all_gate(report.summary, opts[:min_pass_all]), else: gate
     end
   end
 
@@ -371,6 +386,12 @@ defmodule Mix.Tasks.Exagent.Eval do
     end
   end
 
+  defp simulated?(plans) do
+    Enum.any?(plans, fn {_, cases, _} ->
+      Enum.any?(cases, &match?(%Eval.Scenario{simulator: %Eval.Simulator{}}, &1.input))
+    end)
+  end
+
   defp combine([report]), do: report
 
   defp combine([first | _] = reports) do
@@ -463,4 +484,17 @@ defmodule Mix.Tasks.Exagent.Eval do
 
   defp pass_rate_gate(%{pass_rate: rate}, min_rate) when rate < min_rate, do: 1
   defp pass_rate_gate(_summary, _min_rate), do: 0
+
+  defp pass_all_gate(_summary, nil), do: 0
+
+  defp pass_all_gate(%{reliability: reliability}, minimum) do
+    {k, %{pass_all_k: rate}} = Enum.max_by(reliability, &elem(&1, 0))
+
+    if rate < minimum do
+      Mix.shell().error("Pass-all gate: pass^#{k} #{rate} is below #{minimum}")
+      1
+    else
+      0
+    end
+  end
 end

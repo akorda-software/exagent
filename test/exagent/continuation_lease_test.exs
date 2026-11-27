@@ -726,7 +726,7 @@ defmodule ExAgent.ContinuationLeaseTest do
       end)
 
     task = start_run(:agent, config, observer)
-    assert_receive {:writer, writer}
+    assert_receive {:writer, writer}, @wait
     assert_receive {:in_model, model}, @wait
     assert {:ok, first} = details(c.store)
 
@@ -786,7 +786,7 @@ defmodule ExAgent.ContinuationLeaseTest do
       end)
 
     task = Task.async(fn -> execute(:agent, config, agent) end)
-    assert_receive {:writer, writer}
+    assert_receive {:writer, writer}, @wait
     assert_receive {:in_model, model}, @wait
     assert_receive :renewal_committed, @wait
     assert {:error, :continuation_lease_unconfirmed} = Writer.check_lease(writer)
@@ -835,7 +835,7 @@ defmodule ExAgent.ContinuationLeaseTest do
 
     task = start_run(:agent, config, observer)
     Process.unlink(task.pid)
-    assert_receive {:writer, writer}
+    assert_receive {:writer, writer}, @wait
     assert_receive {:in_model, _}, @wait
     monitor = Process.monitor(writer)
     assert {:ok, first} = details(c.store)

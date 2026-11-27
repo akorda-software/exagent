@@ -280,7 +280,7 @@ defmodule ExAgent.EvalFixtureTest do
     assert loaded.results == replay.results
     assert loaded.summary == replay.summary
     assert {:error, _} = Report.from_map(Map.put(json, "summary", %{}))
-    assert {:error, {:unsupported_report_version, 4}} = Report.from_map(%{json | "version" => 4})
+    assert {:error, {:unsupported_report_version, 5}} = Report.from_map(%{json | "version" => 5})
   end
 
   @tag :tmp_dir
@@ -624,11 +624,97 @@ defmodule ExAgent.EvalFixtureTest do
 
       junit =
         capture_io(fn ->
-          assert runner.(~w(--min-pass-rate 0.0 --format junit)) == 2
+          assert runner.(~w(--min-pass-rate 0.0 --min-pass-all 0.0 --format junit)) == 2
         end)
 
       assert junit =~ ~s(tests="1" failures="0" skipped="1")
       assert junit =~ "<skipped/>"
+    end)
+  end
+
+  @tag :tmp_dir
+  test "the CLI uses pass^k at the largest shared k and CI only gates a replay", %{tmp_dir: dir} do
+    File.cd!(dir, fn ->
+      File.mkdir_p!("evals")
+
+      File.write!("evals/reliability_eval.exs", """
+      defmodule ReliabilityEvalSuite do
+        use ExAgent.Eval.Suite, name: "reliability"
+        alias ExAgent.{Eval, Models.Test}
+        def cases, do: [Eval.Case.new("answer", "task", expected: "answer")]
+        def evaluators, do: [Eval.equals()]
+        def target(_) do
+          fn input, opts ->
+            reply = if opts[:fixture].attempt == 1, do: "answer", else: "wrong"
+            ExAgent.run(ExAgent.new(model: %Test{label: reply}), input, opts)
+          end
+        end
+      end
+      """)
+
+      runner = &mix_eval(&1, ReliabilityEvalSuite)
+      assert runner.(~w(--record --allow-ci-record --repeat 2 --min-pass-rate 0.5)) == 0
+      assert runner.(~w(--repeat 2 --min-pass-rate 0.5 --min-pass-all 0.0)) == 0
+
+      assert capture_io(:stderr, fn ->
+               assert runner.(~w(--repeat 2 --min-pass-rate 0.5 --min-pass-all 0.1)) == 1
+             end) =~ "pass^2"
+
+      assert runner.(~w(--min-pass-all 1.0)) == 0
+      assert runner.(~w(--min-pass-all 1.1)) == 2
+
+      previous_ci = System.get_env("CI")
+      System.put_env("CI", "true")
+
+      try do
+        assert runner.(~w(--repeat 2 --min-pass-rate 0.5 --min-pass-all 0)) == 0
+
+        assert capture_io(:stderr, fn ->
+                 assert runner.(~w(--live --min-pass-all 0)) == 2
+               end) =~ "--min-pass-all requires recorded cassettes in CI"
+      after
+        if previous_ci, do: System.put_env("CI", previous_ci), else: System.delete_env("CI")
+      end
+    end)
+  end
+
+  @tag :tmp_dir
+  test "CI simulated suites only dispatch from recorded cassettes", %{tmp_dir: dir} do
+    File.cd!(dir, fn ->
+      File.mkdir_p!("evals")
+
+      File.write!("evals/simulated_eval.exs", """
+      defmodule SimulatedEvalSuite do
+        use ExAgent.Eval.Suite, name: "simulated"
+        alias ExAgent.{Eval, Models.Test}
+        def cases do
+          opts = [model: %Test{script: ["question", "[STOP]"]}, persona: "client",
+                  objective: "ask for the answer", stop_when: "answer received", allow_live: true]
+          scenario = opts |> Eval.Simulator.new() |> Eval.Scenario.simulated()
+          [Eval.Case.new("answer", scenario, expected: "answer")]
+        end
+        def target(_), do: ExAgent.new(model: %Test{label: "answer"})
+        def evaluators, do: [Eval.equals()]
+      end
+      """)
+
+      previous_ci = System.get_env("CI")
+
+      try do
+        runner = &mix_eval(&1, SimulatedEvalSuite)
+        System.delete_env("CI")
+        assert runner.(~w(--record)) == 0
+        System.put_env("CI", "true")
+        assert runner.(~w(--min-pass-all 1.0)) == 0
+
+        for argv <- [~w(--live), ~w(--record --allow-ci-record)] do
+          assert capture_io(:stderr, fn ->
+                   assert runner.(argv) == 2
+                 end) =~ "simulated evaluations require recorded cassettes in CI"
+        end
+      after
+        if previous_ci, do: System.put_env("CI", previous_ci), else: System.delete_env("CI")
+      end
     end)
   end
 

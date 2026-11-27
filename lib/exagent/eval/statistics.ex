@@ -66,22 +66,40 @@ defmodule ExAgent.Eval.Statistics do
   def significant?({num, den}), do: 20 * num >= 19 * den
 
   @doc false
-  # Mean over cases of pass@k (1 - C(n-c,k)/C(n,k)) and pass^k (C(c,k)/C(n,k),
-  # tau-bench), for k from 1 to the fewest attempts of any case.
-  def reliability(counts) when map_size(counts) == 0, do: %{}
+  # Probability of drawing k attempts without replacement, with at least
+  # one pass or with all passes. Update both binomial ratios in O(n).
+  def case_reliability({passes, attempts}) do
+    failures = attempts - passes
 
-  def reliability(counts) do
-    cases = Map.values(counts)
-    max_k = cases |> Enum.map(&elem(&1, 1)) |> Enum.min()
+    0..(attempts - 1)
+    |> Enum.map_reduce({0.0, 1.0}, fn drawn, {any, all} ->
+      remaining = attempts - drawn
+      any = if drawn >= failures, do: 1.0, else: any + (1.0 - any) * (passes / remaining)
+      all = all * (max(passes - drawn, 0) / remaining)
+      {{drawn + 1, %{pass_at_k: any, pass_all_k: all}}, {any, all}}
+    end)
+    |> elem(0)
+    |> Map.new()
+  end
 
-    Map.new(1..max_k//1, fn k ->
-      {at, hat} =
-        Enum.reduce(cases, {0.0, 0.0}, fn {c, n}, {at, hat} ->
-          all = binomial(n, k)
-          {at + 1 - binomial(n - c, k) / all, hat + binomial(c, k) / all}
+  @doc false
+  # Equal weight per case, for k supported by every case.
+  def reliability(by_case) when map_size(by_case) == 0, do: %{}
+
+  def reliability(by_case) do
+    cases = by_case |> Enum.sort() |> Enum.map(&elem(&1, 1))
+    count = length(cases)
+    max_k = cases |> Enum.map(&map_size/1) |> Enum.min()
+
+    Map.new(1..max_k, fn k ->
+      {any, all} =
+        Enum.reduce(cases, {0.0, 0.0}, fn metrics, {any, all} ->
+          %{pass_at_k: at_k, pass_all_k: all_k} = Map.fetch!(metrics, k)
+          {any + at_k, all + all_k}
         end)
 
-      {k, %{pass_at_k: at / length(cases), pass_hat_k: hat / length(cases)}}
+      all = all / count
+      {k, %{pass_at_k: any / count, pass_all_k: all, pass_hat_k: all}}
     end)
   end
 
@@ -125,13 +143,6 @@ defmodule ExAgent.Eval.Statistics do
       end)
 
     sum
-  end
-
-  defp binomial(n, k) when k < 0 or k > n, do: 0
-
-  defp binomial(n, k) do
-    k = min(k, n - k)
-    Enum.reduce(1..k//1, 1, fn i, acc -> div(acc * (n - k + i), i) end)
   end
 
   defp mul({a, b}, {c, d}), do: reduce(a * c, b * d)

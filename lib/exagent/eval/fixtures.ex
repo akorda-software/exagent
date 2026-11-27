@@ -5,6 +5,7 @@ defmodule ExAgent.Eval.Fixtures do
 
   @replay_errors [:fixture_miss, :fixture_ambiguous]
   @replay_types Enum.map(@replay_errors, &Atom.to_string/1)
+  @simulator_root "exagent.eval.simulator/"
 
   def message(%{type: "fixture_miss"}),
     do: "fixture_miss (no recorded model request matched). Run mix exagent.eval --record-missing."
@@ -38,6 +39,16 @@ defmodule ExAgent.Eval.Fixtures do
     hash = :crypto.hash(:sha256, name) |> Base.encode16(case: :lower) |> binary_part(0, 8)
     Path.join(dir, slug <> "-" <> hash <> ".json")
   end
+
+  def simulator_view(nil, _), do: nil
+
+  def simulator_view(fixture, turn),
+    do: Fixture.with_label(fixture, @simulator_root <> to_string(turn))
+
+  def simulated_target_view(nil, _), do: nil
+
+  def simulated_target_view(fixture, turn),
+    do: Fixture.with_label(fixture, "exagent.eval.target/#{turn}")
 
   def with_cases(_, nil, fun), do: fun.(%{})
 
@@ -129,7 +140,7 @@ defmodule ExAgent.Eval.Fixtures do
       failure ->
         %{r | error: fixture_error(failure), passed: false}
 
-      is_integer(r.requests) and r.requests > entries and (is_nil(r.error) or entries == 0) ->
+      bypassed?(r, f, entries) ->
         if f.mode != :replay, do: Fixture.abort(f)
         %{r | error: fixture_error(:fixture_bypassed), passed: false}
 
@@ -137,6 +148,23 @@ defmodule ExAgent.Eval.Fixtures do
         r
     end
   end
+
+  defp bypassed?(%{simulation: nil} = r, _fixture, entries),
+    do: missing_entries?(r.requests, entries, r.error)
+
+  defp bypassed?(r, fixture, entries) do
+    simulator_entries =
+      for {label, count} <- Fixture.entries_by_root(fixture, r.attempt),
+          is_binary(label) and String.starts_with?(label, @simulator_root),
+          reduce: 0,
+          do: (total -> total + count)
+
+    missing_entries?(r.requests, entries - simulator_entries, r.error) or
+      missing_entries?(get_in(r.simulation, [:usage, :requests]), simulator_entries, r.error)
+  end
+
+  defp missing_entries?(requests, entries, error),
+    do: is_integer(requests) and requests > entries and (is_nil(error) or entries == 0)
 
   defp fixture_error(reason),
     do: {:model_request_failed, %RequestError{provider: :fixture, reason: reason}}

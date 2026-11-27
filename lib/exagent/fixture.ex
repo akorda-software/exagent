@@ -505,6 +505,19 @@ defmodule ExAgent.Fixture do
     end)
   end
 
+  @doc false
+  def entries_by_root(f, attempt) do
+    Agent.get(f.pid, fn s ->
+      s.used
+      |> get_in([attempt, "interactions"])
+      |> List.wrap()
+      |> Enum.frequencies_by(fn
+        %{"path" => ["root", label | _]} -> label
+        _ -> nil
+      end)
+    end)
+  end
+
   @doc """
   Release the fixture. A recording mode writes the file atomically, unless a
   recorded request failed (also when a capability recovered the run) or an
