@@ -6,7 +6,7 @@ defmodule ExAgent.Tool.FollowUp do
   **Stability — Candidate.**
 
   Add the tools to the agent definition and configure delivery with
-  `ExAgent.Continuation.Recovery`. The scoped Store must be the Server's
+  `ExAgent.Continuation.Recovery`. Execution uses the Server's scoped
   continuation Store. Tool permissions apply as usual. The tools accept
   root conversation turns and use the Store clock to enforce the due time.
   """
@@ -14,7 +14,7 @@ defmodule ExAgent.Tool.FollowUp do
   alias ExAgent.{Options, Store, Tool}
   alias ExAgent.Continuation.Writer
   alias ExAgent.Retention.Subject
-  alias ExAgent.Store.FollowUps
+  alias ExAgent.Store.{FollowUps, Scope}
 
   @schedule "schedule_follow_up"
   @label "Tool.FollowUp.tools"
@@ -29,15 +29,19 @@ defmodule ExAgent.Tool.FollowUp do
   @doc """
   Return `schedule_follow_up`, `list_follow_ups` and `cancel_follow_up`.
 
+  An unscoped ETS or PostgreSQL descriptor can build the same tool definitions
+  for cataloguing. Execution requires the scoped Store of the current durable
+  conversation. Tools built with an unscoped descriptor return a tool error.
+
   `:max_pending` is per conversation (1–100, default 8). Admission accepts
   a due time between `:min_delay_ms` (default 1000) and `:max_delay_ms`
   (default 30 days), up to 4,294,967,295 ms. Scheduling from a turn
   opened by a job notice requires `:allow_chaining`, which defaults
   to false.
   """
-  @spec tools(Store.scoped(), keyword()) :: [Tool.t()]
+  @spec tools(Store.t(), keyword()) :: [Tool.t()]
   def tools(store, opts \\ []) do
-    store = FollowUps.scope!(store, @label)
+    store = FollowUps.definition_store!(store, @label)
     opts = Options.validate!(opts, @label, @options)
     cap = opts[:max_pending]
     min = opts[:min_delay_ms]
@@ -172,7 +176,7 @@ defmodule ExAgent.Tool.FollowUp do
     end
   end
 
-  defp owner(store, %{continuation: writer, run_id: run, parent_run_id: nil}) do
+  defp owner(%Scope{} = store, %{continuation: writer, run_id: run, parent_run_id: nil}) do
     with {:ok, {scoped, conversation, ^run, attempt, job_notice_turn?}} <-
            Writer.follow_up_owner(writer),
          true <- store.namespace == scoped.namespace and Subject.same_store?(store, scoped) do

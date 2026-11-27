@@ -58,6 +58,8 @@ defmodule ExAgent.Event do
   With `child_events: :all`, the elements of a child started with
   `ExAgent.run_child/4` arrive as Events of the same types whose
   `run_id`, `parent_run_id` and `root_run_id` are the child's.
+  A Frame3 delegation also emits the child's start and observed stop when
+  the root opts in.
   The Server adds candidate `:child_run_stopped` with its observed outcome
   and candidate `:job_started` for an acknowledged background submission.
 

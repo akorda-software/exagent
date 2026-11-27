@@ -523,10 +523,7 @@ defmodule ExAgent do
   # {:child, lineage, element} and streams like its parent; its own option
   # (inherited unless given) decides for its children.
   defp child_events(opts, %{sink: sink, child_events: :all} = events) when is_function(sink, 1) do
-    child_sink = fn
-      %ExAgent.RunEvent{type: :child} = event -> sink.(event)
-      event -> sink.(%{event | type: :child, data: %{event: event}})
-    end
+    child_sink = fn event -> sink.(ExAgent.RunEvent.as_child(event)) end
 
     opts
     |> Keyword.put_new(:child_events, :all)

@@ -1,7 +1,7 @@
 defmodule ExAgent.FollowUpsTest do
   use ExUnit.Case, async: false
 
-  alias ExAgent.{Conversations, Jobs, Message, Retention, Server, Store, TestRepo, Tool}
+  alias ExAgent.{Catalog, Conversations, Jobs, Message, Retention, Server, Store, TestRepo, Tool}
   alias ExAgent.Continuation.Recovery
   alias ExAgent.Jobs.Durable.FollowUps
   alias ExAgent.Message.Part.{JobNotice, ToolCall, ToolReturn}
@@ -80,6 +80,29 @@ defmodule ExAgent.FollowUpsTest do
       end
 
     %{store: store, clock: clock}
+  end
+
+  test "catalogue construction accepts an unscoped Store while execution requires the scope",
+       %{store: store} do
+    config = [
+      id: "chat",
+      policy: %{"id" => "chat-policy", "version" => "1"},
+      model_ref: %{"id" => "test", "version" => "1"},
+      model_codec: %{dump: fn _ -> {:ok, %{}} end, load: fn model, _ -> {:ok, model} end}
+    ]
+
+    scoped = ExAgent.new(model: %Test{}, tools: FollowUp.tools(store))
+    auxiliary = ExAgent.new(model: %Test{}, tools: FollowUp.tools(store.store))
+    assert {:ok, ref} = Catalog.fingerprint([agent: scoped] ++ config)
+    assert {:ok, ^ref} = Catalog.fingerprint([agent: auxiliary] ++ config)
+
+    server =
+      conversation(store, [schedule(@due, "review"), "no scope"], tool_store: store.store)
+
+    assert {:ok, result} = Server.chat(server, "schedule")
+    assert %ToolReturn{status: :tool_error, content: error} = last_tool(result.messages)
+    assert error =~ "configured durable conversation"
+    assert {:ok, []} = FollowUps.list(store, "conversation")
   end
 
   for backend <- [:ets, :postgres] do
@@ -292,8 +315,13 @@ defmodule ExAgent.FollowUpsTest do
 
       assert :ok = Conversations.stop(@conversations, @key)
 
-      assert {:ok, [{:snapshot, :deleted}, {:journal, :deleted} | _]} =
-               Retention.erase(store, "conversation", [])
+      assert {:ok, receipt} = Retention.erase(store, "conversation", [])
+
+      assert %{snapshot: :deleted, journal: :deleted, jobs: [], follow_ups: [^ref]} =
+               Map.new(receipt)
+
+      assert {:ok, retry} = Retention.erase(store, "conversation", [])
+      assert retry[:follow_ups] == []
 
       assert {:ok, %{items: []}} = Retention.inventory(store, id: "conversation")
       assert {:error, :subject_erased} = FollowUps.list(store, "conversation")
@@ -490,7 +518,8 @@ defmodule ExAgent.FollowUpsTest do
 
   defp conversation(store, script, opts \\ []) do
     model = %Test{script: script, usage: @usage}
-    tools = FollowUp.tools(store, opts[:tools] || []) ++ Keyword.get(opts, :extra_tools, [])
+    tool_store = Keyword.get(opts, :tool_store, store)
+    tools = FollowUp.tools(tool_store, opts[:tools] || []) ++ Keyword.get(opts, :extra_tools, [])
     agent = ExAgent.new(model: model, tools: tools, spend_budget: opts[:budget])
 
     factory = fn {@namespace, _id} ->

@@ -17,7 +17,7 @@ defmodule ExAgent.Run.Restore do
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
   alias ExAgent.Tool.Search.Bridge
-  alias ExAgent.Run
+  alias ExAgent.{Run, RunEvent}
   alias ExAgent.Run.{Handoff, Loop, Output}
 
   def protect_reconciled_response(state, record) do
@@ -301,7 +301,29 @@ defmodule ExAgent.Run.Restore do
     |> Keyword.put(:parent_context, parent)
     |> Keyword.put(:trace_context, parent.trace_context)
     |> Keyword.put(:observability, parent.observability)
+    |> child_activity(parent)
   end
+
+  # Frame3 emits a live lifecycle for each executed attempt. Reused child
+  # results bypass the lifecycle and produce no new activity.
+  defp child_activity(opts, %{on_event: sink, child_events: :all, continuation_version: version})
+       when is_function(sink, 1) and version not in [10, 11] do
+    opts
+    |> Keyword.put(:child_events, :all)
+    |> Keyword.put(:on_event, fn
+      %RunEvent{type: :run_started} = event ->
+        sink.(RunEvent.as_child(%{event | data: %{}}))
+
+      %RunEvent{type: type} = event
+      when type in [:child, :run_finished, :run_paused, :run_failed] ->
+        sink.(RunEvent.as_child(event))
+
+      _event ->
+        :ok
+    end)
+  end
+
+  defp child_activity(opts, _parent), do: opts
 
   def open_continuation(state, opts) do
     case opts[:continuation] do

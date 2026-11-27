@@ -78,8 +78,9 @@ defmodule ExAgent.Server do
   local to `emitter_id`. A run's elements are the same as `ExAgent.run_stream/3`
   (`Event.payload/2`); pass `stream_text: true` for `:text_delta` and
   `tool_call_deltas: true` for `:tool_call_delta`, and `child_events: :all` for
-  the elements of children started with `ExAgent.run_child/4`, published with
-  the child's lineage and a candidate `:child_run_stopped` status. UI readers
+  the elements of children started with `ExAgent.run_child/4`. Frame3
+  delegation emits its live start and stop with the child's lineage. The
+  candidate `:child_run_stopped` event carries the observed status. UI readers
   use `attach/3` with `delivery: :demand` and
   read a bounded batch with `events_since/3`. After applying it, acknowledge
   its notice and cursor with `ack_events/4`. Each attached reader has at most

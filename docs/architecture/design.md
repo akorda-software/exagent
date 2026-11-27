@@ -1581,13 +1581,17 @@ qué datos de aplicación del cliente recibe mediante una lista explícita.
 
 `Chat.activities` y AG-UI proyectan hasta 256 actividades del intento
 observado. `child_events: :all` aporta la identidad de los hijos de
-`run_child/4`. El Server añade su estado terminal si lo observó. Un hijo
-abierto al terminar la raíz queda `unknown`. Los Jobs aportan el acuse de
+`run_child/4` y el ciclo de vida de los delegados Frame3. El Server añade
+su estado terminal si lo observó. Frame3 publica el inicio y cierre de
+cada intento ejecutado con el linaje del diario. Un hijo abierto al
+terminar la raíz queda `unknown`. Los Jobs aportan el acuse de
 envío de las tools volátiles y el `JobNotice` terminal del host. AG-UI aplica
 snapshots y parches por ID de actividad. Un aviso posterior reemplaza la
 actividad del mismo Job. La opción `:reasoning` exige un redactor explícito
 y proyecta resúmenes identificados del proveedor en turnos sin guardrail
 de salida, con límites de entrada y de salida como en trazas.
+Una página de chat con `include_draft: true` restaura también el run
+activo y sus borradores.
 
 El constructor de Conversations valida el nombre registrado local y la
 factoría `:server` en el llamante mediante `ArgumentError`.
@@ -2898,6 +2902,7 @@ de la familia que el host borra tras confirmar la limpieza del Store.
 1. El Store confirma una lápida `:closing` para el sujeto. Impide una
    nueva activación y un nuevo claim o turno. Las transiciones del dueño
    actual pueden terminar el trabajo admitido y confirmar cancelaciones.
+   La barrera devuelve los IDs de seguimientos que borra en toda la familia.
 2. La operación identifica Servers y Sessions locales con ese Store y
    acepta PIDs de dueños remotos conocidos. Server drena en el límite de
    turno y confirma sus cancelaciones. Session termina tras la operación
@@ -2919,7 +2924,9 @@ de la familia que el host borra tras confirmar la limpieza del Store.
    conserva su recibo. Los resultados y notas esperan mientras un Job o
    Eval conserva evidencia pendiente. Oban cancela una entrega que observa
    la lápida.
-5. El recibo enumera una sola vez cada almacén en orden fijo. Las copias de
+5. El recibo enumera una sola vez cada almacén en orden fijo. `:jobs`
+   conserva el orden de las asociaciones del host. `:follow_ups` enumera
+   los IDs confirmados en la barrera de esa llamada. Las copias de
    proveedor se entregan como `{{:retained, :provider_copy}, referencia}`.
    La referencia contiene proveedor, tipo e ID. El host borra allí tras
    resolver las operaciones abiertas. Un ID de respuesta de un perfil
@@ -3239,8 +3246,11 @@ Oban mide cada intento.
 
 *Seguimientos programados.* `Tool.FollowUp` programa un Job pendiente con
 `retry_at` en el Store de la conversación. El mismo reloj impone los
-plazos y el Store arbitra el cupo por conversación. El autorizador de
-Recovery valida `:deliver_follow_up` antes de restaurar el dueño existente.
+plazos y el Store arbitra el cupo por conversación. La construcción del
+descriptor acepta un Store sin ámbito y produce la misma huella de
+catálogo. La ejecución requiere el ámbito de la conversación. El
+autorizador de Recovery valida `:deliver_follow_up` antes de restaurar
+el dueño existente. El callback de opciones conserva la autoridad del turno.
 El seguimiento espera un turno libre y usa el Budget de la definición
 que ejecuta ese turno. Un turno abierto por un `JobNotice` requiere
 `:allow_chaining` para programar otro seguimiento. La misma entrada
@@ -3251,7 +3261,8 @@ una sola escritura. La referencia da el ID del turno y el diario conserva
 un `JobNotice`. Dos avisos concurrentes pueden intentar la entrega. Solo
 la escritura que encuentra el pendiente admite el turno. Una revisión
 lista se puede entregar por `:on_ready`. La autoridad C7 decide qué hacer
-con efectos inciertos. Los avisos de seguimiento se guardan como
+con efectos inciertos. Los avisos de seguimiento llevan el tema como texto en
+`JobNotice.follow_up` y se guardan como
 `job_notice_v2` en el nivel de Store 1.
 
 El Server publica `:run_failed` y cierra el seguimiento que falla antes
@@ -3967,6 +3978,25 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-27 — Adopción del chat durable (ola 34)
+
+- El ensayo ADOPTION-w34 encontró actividad delegada ausente en Frame3,
+  un constructor que rechazaba `agent(nil)`, una página de Chat que
+  requería metadatos de borrador y seguimientos borrados sin IDs en el
+  recibo. Las recetas muestran el descriptor, su entrada de catálogo,
+  la entrega autorizada y la reconstrucción del chat.
+- El ciclo candidato de los delegados se proyecta desde la ejecución
+  observada con `child_events: :all`. Los resultados confirmados se
+  recuperan del diario. Los lectores y escritores usan el formato 1
+  existente. La construcción de tools conserva la huella y el callable
+  comprueba el ámbito antes de acceder al Store.
+- La barrera de borrado recoge los IDs realmente eliminados en ETS y
+  PostgreSQL. El recibo candidato refleja esa confirmación incluso cuando
+  el diario queda retenido. Las regresiones cubren reanudación, proyección
+  AG-UI y borrado por sujeto en ambos Stores.
+  [Migración](../guides/migration.md#render-ag-ui-activity-and-summaries) ·
+  [Recibo](../guides/migration.md#erase-a-conversation-by-subject)
 
 ### 2026-11-27 — Correcciones de QA-w33a
 

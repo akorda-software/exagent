@@ -230,6 +230,59 @@ ownership again and restores the conversation with `create: false`. A
 stale reference cannot claim a newer run. An existing host can copy these
 functions into its generated modules. [Migration](../migration.md#adopt-supervised-continuation-recovery)
 
+### Schedule follow-ups in the generated chat
+
+Apply unified migration 4. In the generated `MyApp.Agents.Chat` module,
+add the follow-up tools to the same constructor used by
+`continuation/0`, catalogue locking and live turns.
+
+```elixir
+def agent(namespace) do
+  follow_ups = ExAgent.Tool.FollowUp.tools(Agents.store(namespace), max_pending: 8)
+
+  ExAgent.new(
+    model: Application.get_env(:my_app, :chat_model, @default_model),
+    tools: [review_note() | follow_ups]
+  )
+end
+
+# Place this clause before the generated system fallback.
+def authorize(:system, :deliver_follow_up, %{namespace: namespace, id: id}) do
+  with {:ok, id} <- Ecto.UUID.cast(id),
+       %Conversation{} <- Repo.get_by(Conversation, id: id, owner_id: namespace) do
+    {:ok, "exagent-recovery"}
+  else
+    _ -> {:error, :unauthorized}
+  end
+end
+
+def follow_up_options(%{namespace: namespace}), do: Agents.run_options(namespace, :turn)
+```
+
+`Agents.store(nil)` builds the same catalogue descriptors for
+`continuation/0`. Live turns use the authenticated namespace, which the
+tools check against the running conversation. Regenerate the deployment
+lock with `mix exagent.catalog.lock` after adding the tools.
+
+Add `:follow_ups` to the Recovery child from the previous recipe.
+The `:run_options` callback retains the dependencies and permissions
+that the host supplies for ordinary turns.
+
+```elixir
+{ExAgent.Continuation.Recovery,
+ store: MyApp.Agents.store(nil),
+ namespaces: &MyApp.ChatNamespaces.active/0,
+ actor: :system,
+ authorize: &MyApp.Agents.authorize/3,
+ on_ready: &MyApp.Agents.ResumeWorker.wake_recovered/1,
+ follow_ups: [
+   conversations: MyApp.Agents.Conversations,
+   run_options: &MyApp.Agents.Chat.follow_up_options/1
+ ]}
+```
+
+[Scheduling and delivery](../durability-and-approvals.md#schedule-a-reminder-without-pausing-the-chat)
+
 ## LiveView events and reconnect
 
 `ChatLive.Show` calls `Chat.get!(scope, id)` to check ownership before
@@ -472,12 +525,28 @@ final user message and keeps the Server's accepted transcript. It drops
 `:allow`. Use selected fields as application data. Read identity and runtime
 settings from the host.
 
-Attach with `Server.attach(server, self(), delivery: :demand)` and
-take a history page with `projection: :chat, include_draft: true`
-before dispatch. Initialize the chat from that page with
-`Chat.apply_page/2` and keep its event cursor.
-Call `Server.send_message/3` with `input.message.text`, `stream_text: true` and the host's
-admission key. Use the receipt's Server run ID to stream the response.
+With the authorized `namespace`, conversation `id` and decoded `input`,
+attach before dispatch and keep the history page's event cursor. The
+receipt's Server run ID identifies the attempt to stream.
+
+```elixir
+alias ExAgent.{Chat, Server}
+
+:ok = Server.attach(server, self(), delivery: :demand)
+{:ok, page} = Server.history_page(server, projection: :chat, include_draft: true)
+{chat, _} = Chat.apply_page(Chat.new(namespace, id), page)
+cursor = page.event_cursor
+
+{:ok, receipt} =
+  Server.send_message(server, input.message.text,
+    stream_text: true,
+    child_events: :all,
+    idempotency_key: admission_key
+  )
+
+stream_agui(conn, server, chat, cursor, receipt.run_id, input)
+```
+
 [AG-UI HTTP binding](https://docs.ag-ui.com/spec/1.0/basic/transports/http-sse)
 
 The controller can use this loop after admission. `input` is the validated
@@ -528,9 +597,29 @@ state document holds the current step.
 Use the terminal `result` for the accepted answer. Text deltas can show
 reviewed or unguarded drafts before that answer is available.
 
-Pass `child_events: :all` at admission for delegated run activity. Activity
-messages carry identifiers and status for children, acknowledged background
-submissions and terminal job notices. Use `reasoning: &MyApp.Reasoning.review/2`
+Pass `child_events: :all` on both the initial admission and any observed
+resume for delegated run activity. For generated C7 chat, use a trusted
+helper with its durable binding.
+Include the tool in `Agents.Chat.agent/1` and the helper entry in
+`Agents.Chat.catalog/2` with the active root entry.
+[Durable delegation recipe](../coordination.md#bind-a-durable-delegate)
+
+```elixir
+delegate = ExAgent.Coordination.delegation_tool(helper, name: "summarize", continuation: binding)
+
+# In catalog/2, using the generated binding for the active root agent.
+ExAgent.Catalog.new([
+  {active_binding.definition, active, active_binding},
+  {binding.definition, helper, binding}
+])
+```
+
+A C7 child started without the descriptor is refused with
+`:continuation_child_descriptor_required`. With the descriptor, Frame3
+provides live start and stop activity for each executed child attempt,
+including a resumed child. Activity messages also carry identifiers and
+status for acknowledged background submissions and terminal job notices.
+Use `reasoning: &MyApp.Reasoning.review/2`
 in `AGUI.new/3` to opt in to reviewed provider summaries on unguarded turns.
 [Activity and summary fields](../migration.md#render-ag-ui-activity-and-summaries)
 

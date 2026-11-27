@@ -3,7 +3,9 @@ defmodule ExAgent.Chat.AGUITest do
   use ExUnitProperties
 
   alias ExAgent.{
+    Catalog,
     Chat,
+    Coordination,
     Event,
     Guardrail,
     Jobs,
@@ -625,6 +627,71 @@ defmodule ExAgent.Chat.AGUITest do
              activities(wire)
 
     assert List.last(wire)["outcome"] == %{"type" => "cancelled"}
+  end
+
+  test "Frame3 delegates publish activity snapshots and deltas in the root attempt" do
+    start_supervised!({Store.ETS, name: __MODULE__})
+    root_config = continuation()
+    keys = [:definition, :policy, :model_ref, :model_codec]
+
+    child_config = %{
+      Map.take(root_config, keys)
+      | definition: %{"id" => "child", "version" => "1"}
+    }
+
+    child = ExAgent.new(model: %Test{label: "Reviewed summary"})
+    delegate = Coordination.delegation_tool(child, continuation: child_config)
+
+    call = %ToolCall{
+      tool_name: "delegate",
+      tool_call_id: "delegate_1",
+      args: %{"prompt" => "child"}
+    }
+
+    root = ExAgent.new(model: %Test{script: [{:tool_calls, [call]}, "Done"]}, tools: [delegate])
+
+    catalog =
+      Catalog.new([
+        {root_config.definition, root, Map.take(root_config, keys)},
+        {child_config.definition, child, child_config}
+      ])
+
+    {server, chat, cursor} =
+      start_chat(root,
+        store: {Store.ETS, __MODULE__},
+        continuation: root_config,
+        catalog: catalog
+      )
+
+    assert {:ok, %{run_id: root_id}} = Server.chat(server, "go", child_events: :all)
+    assert {:ok, batch} = Server.events_since(server, cursor)
+
+    assert [
+             %Event{type: :run_started, run_id: child_id, root_run_id: ^root_id},
+             %Event{type: :child_run_stopped, run_id: child_id, root_run_id: ^root_id} = stopped
+           ] = Enum.filter(batch.items, &(&1.parent_run_id == root_id))
+
+    assert stopped.payload == %{status: :succeeded}
+
+    assert [%{id: ^child_id, kind: :child_run, status: :succeeded, parent_run_id: ^root_id}] =
+             Chat.reduce(chat, batch).activities
+
+    {encoder, wire} = encode(AGUI.new(chat, root_id), batch.items)
+    assert AGUI.finished?(encoder)
+    assert complete_messages(wire) == ["Done"]
+
+    assert [
+             %{"messageId" => id, "content" => %{"status" => "running"}},
+             %{"messageId" => id, "patch" => [%{"value" => %{"status" => "succeeded"}}]}
+           ] = activities(wire)
+
+    assert {:ok, history} = Server.history_page(server, projection: :chat)
+
+    assert {restored, {:reset, _rows}} =
+             Chat.apply_page(Chat.new(chat.namespace, chat.agent_id), history)
+
+    assert restored.cursor == history.event_cursor
+    assert restored.active_run_id == nil
   end
 
   test "a submitted background job and its completion notice use the same activity ID" do

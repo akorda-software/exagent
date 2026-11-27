@@ -28,6 +28,9 @@ defmodule ExAgent.RunEvent do
     struct!(__MODULE__, opts)
   end
 
+  def as_child(%__MODULE__{type: :child} = event), do: event
+  def as_child(%__MODULE__{} = event), do: %{event | type: :child, data: %{event: event}}
+
   @doc false
   # The stream element, with explicit keys per type. The terminal RunEvents
   # (`:run_finished`, `:run_paused`, `:run_failed`) have none: the stream ends

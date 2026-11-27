@@ -61,6 +61,8 @@ that match the installed version.
   includes C7 run headers, keyed turn receipts and segmented snapshots.
   Version 2 adds Budget attribution and threshold claims and is required
   for the current Budget writer. Version 3 installs the timer index.
+  Version 4 adds the pending follow-up table and its indexes.
+  [Scheduled follow-ups](docs/guides/migration.md#enable-scheduled-follow-ups)
   Use `ExAgent.Store.Postgres.rebuild_run_headers/1` if the upgrade reports
   a missing lease projection. Use a descriptor with `segments: true` to
   opt in to writing fragmented snapshots. Keep historical adapter helpers

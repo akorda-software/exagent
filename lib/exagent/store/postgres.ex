@@ -711,12 +711,12 @@ defmodule ExAgent.Store.Postgres do
       transaction(repo, fn ->
         case action do
           :fence ->
-            with {:ok, phase} <- Retention.fence(db, key, id),
+            with {:ok, info} <- Retention.fence(db, key, id),
                  {:ok, {bytes, _}} <- lock_document(db, Storage.physical(physical)),
                  :ok <- Subject.check_kind(bytes, key, id),
                  {:ok, documents} <- Retention.documents(db, key, physical, " FOR UPDATE"),
-                 {:ok, :ok} <- Scheduled.erase(db, documents),
-                 do: {:ok, phase}
+                 {:ok, follow_ups} <- Scheduled.erase(db, documents),
+                 do: {:ok, Map.put(info, :follow_ups, follow_ups)}
 
           {:erase, fence, expiring?} ->
             with {:ok, subject} <- Retention.lock_fence(db, id, fence) do

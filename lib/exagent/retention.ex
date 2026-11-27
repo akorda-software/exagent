@@ -29,6 +29,7 @@ defmodule ExAgent.Retention do
           admission_receipts: outcome(),
           event_buffer: outcome(),
           jobs: [outcome()],
+          follow_ups: [String.t()] | :unsupported | {:retained, atom()},
           memory: [outcome()],
           result_store: [outcome()],
           eval: [outcome()],
@@ -75,6 +76,12 @@ defmodule ExAgent.Retention do
   deleted and a missing callback reports `:unsupported`. Backend or drain
   failures can leave a partial receipt.
 
+  `:jobs` reports only the job associations supplied by the host. The candidate
+  `:follow_ups` entry lists the sorted IDs deleted by this invocation's fence,
+  even if the journal still has retained evidence. A repeated call reports
+  only deletions it performs. It reports `:unsupported` if the Store cannot
+  report the IDs, or `{:retained, reason}` if erasure could not confirm the fence.
+
   Provider copies report `{{:retained, :provider_copy}, %{kind: kind, provider: provider, id: id}}`.
   The host can supply additional known references in `:provider_copies`. Keep
   those IDs for authorized deletion after relevant work has settled.
@@ -101,7 +108,8 @@ defmodule ExAgent.Retention do
   wake time. A fork family also lists its retained conversation IDs.
   Session bindings identify separately owned continuations. History pruning,
   compaction and host-owned data limit the available references. Job and
-  result IDs must be mapped to their authorized backends before erasure.
+  result IDs owned by the host must be mapped to their authorized backends
+  before erasure.
   """
   @spec inventory(ExAgent.Store.scoped(), keyword()) ::
           {:ok, %{items: [inventory_entry()], cursor: String.t() | nil}} | {:error, term()}

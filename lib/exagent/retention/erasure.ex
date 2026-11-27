@@ -50,7 +50,9 @@ defmodule ExAgent.Retention.Erasure do
 
     given = provider_copies!(opts[:provider_copies])
     subject = {store, kind, id}
-    {core, events, tombstone, seal, discovered} = erase_subject(subject, owners, timeout, ttl)
+
+    {core, events, tombstone, seal, discovered, follow_ups} =
+      erase_subject(subject, owners, timeout, ttl)
 
     jobs = Enum.map(targets.jobs, &erase_target(&1, core))
     eval = Enum.map(targets.eval, &erase_target(&1, core))
@@ -66,6 +68,7 @@ defmodule ExAgent.Retention.Erasure do
        admission_receipts: core,
        event_buffer: events,
        jobs: jobs,
+       follow_ups: follow_ups,
        memory: memory,
        result_store: results,
        eval: eval,
@@ -127,32 +130,35 @@ defmodule ExAgent.Retention.Erasure do
     case Subject.access(store, kind, id, :fence) do
       {:ok, %{phase: phase, fence: fence} = subject} when phase in [:closing, :sealed] ->
         members = Map.get(subject, :members, [id])
+        follow_ups = Map.get(subject, :follow_ups, :unsupported)
 
         case drain_owners(store, kind, members, fence, owners, CallTimeout.deadline(timeout)) do
           :ok ->
             case Subject.access(store, kind, id, {:erase, fence, is_integer(ttl)}) do
               {:ok, %{outcome: outcome, phase: final, provider_copies: copies, seal: seal}}
               when final in [:closing, :sealed] and is_list(copies) ->
-                {normalize(outcome), :deleted, final, seal, {:ok, copies}}
+                {normalize(outcome), :deleted, final, seal, {:ok, copies}, follow_ups}
 
               _ ->
-                {{:retained, :unconfirmed}, :deleted, phase, nil, :unconfirmed}
+                {{:retained, :unconfirmed}, :deleted, phase, nil, :unconfirmed, follow_ups}
             end
 
           {:retained, _} = outcome ->
-            {outcome, outcome, phase, nil, read_provider_copies(store, kind, id, fence)}
+            {outcome, outcome, phase, nil, read_provider_copies(store, kind, id, fence),
+             follow_ups}
         end
 
       {:error, :unsupported_store_capability} ->
-        {:unsupported, {:retained, :fence_unconfirmed}, :unsupported, nil, :unconfirmed}
+        {:unsupported, {:retained, :fence_unconfirmed}, :unsupported, nil, :unconfirmed,
+         :unsupported}
 
       {:error, :subject_kind_mismatch} ->
         outcome = {:retained, :subject_kind_mismatch}
-        {outcome, outcome, outcome, nil, :unconfirmed}
+        {outcome, outcome, outcome, nil, :unconfirmed, outcome}
 
       _ ->
         outcome = {:retained, :fence_unconfirmed}
-        {outcome, outcome, outcome, nil, :unconfirmed}
+        {outcome, outcome, outcome, nil, :unconfirmed, outcome}
     end
   end
 

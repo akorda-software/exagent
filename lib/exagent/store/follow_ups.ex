@@ -8,6 +8,25 @@ defmodule ExAgent.Store.FollowUps do
   @adapters [Store.ETS, Store.Postgres]
   @max_topic_bytes 2_048
 
+  def definition_store!(store, label) do
+    store = Store.normalize(store)
+
+    adapter =
+      case store do
+        %Scope{store: descriptor} -> descriptor
+        descriptor -> descriptor
+      end
+
+    Options.check!(
+      match?({mod, _} when mod in @adapters, adapter),
+      label,
+      :store,
+      "an ETS or PostgreSQL Store"
+    )
+
+    store
+  end
+
   def scope!(store, label) do
     store = Store.normalize(store)
 

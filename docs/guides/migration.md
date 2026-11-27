@@ -213,6 +213,11 @@ activity in a later attempt. `chat.activities` exposes these status records
 from replay of the latest attempt. Children still open at the root terminal
 show `unknown`.
 
+For C7 child activity, supply a durable delegation descriptor and its
+catalogue entry. Enable `child_events: :all` on the turn or resume. The
+existing Store format also works with live activity.
+[Durable delegation](coordination.md#bind-a-durable-delegate)
+
 Reasoning defaults off. The candidate `:reasoning` redactor receives
 `:reasoning_summary` and provider summary text on unguarded turns. Stream
 and final-output guardrails suppress the summaries. Return
@@ -294,6 +299,11 @@ Apply unified migration 4 on the conversation Repo. Then add
 `Tool.FollowUp.tools/2` to the durable conversation definition and enable
 `follow_ups:` on Recovery. Give the system actor permission to deliver to the
 target conversation. [Integration steps](durability-and-approvals.md#schedule-a-reminder-without-pausing-the-chat)
+
+The generated chat can use `Tool.FollowUp.tools(Agents.store(namespace), opts)`
+in `agent/1`, including its auxiliary `agent(nil)` call. The same catalogue
+references work across scope. A live execution needs the scoped Store.
+[Generated chat](recipes/framework-integrations.md#schedule-follow-ups-in-the-generated-chat)
 
 At Store write level 1, the history codec reads `job_notice_v1` and
 `job_notice_v2`. Scheduled turns write `job_notice_v2`. Before removing
@@ -428,14 +438,18 @@ The generation and optional expiry are written in the existing PostgreSQL
   )
 
 receipt[:journal]
+receipt[:follow_ups]
 receipt[:provider_copies]
 ```
 
 Replace receipt map matches with keyword access or a pattern on
 `Keyword.take(receipt, keys)`. The order is `:snapshot`, `:journal`,
-`:admission_receipts`, `:event_buffer`, `:jobs`, `:memory`,
+`:admission_receipts`, `:event_buffer`, `:jobs`, `:follow_ups`, `:memory`,
 `:result_store`, `:eval`, `:provider_copies` and `:tombstone`.
 Targets within each associated store follow input order.
+The candidate `:follow_ups` entry lists the pending IDs deleted by the
+confirmed fence in this call. The `:jobs` outcomes correspond to the host's
+`:jobs` option.
 Custom Stores implementing candidate `Store.retention_subject/3` now receive
 `{namespace, kind, id}`. Update that callback along with application callers.
 

@@ -241,16 +241,26 @@ family_ids = for {:conversation, id} <- page.items, do: id
 Repeat with `after: page.cursor` until the cursor is `nil`. Restart from the
 first page if the inventory changes. Keep the requested ID and all
 `{:conversation, id}` rows across the pages for host cleanup.
-Map retained run, job and result references to the authorized backends you
-pass to `erase/3`.
+Map retained run, externally managed job and result references to the
+authorized backends you pass to `erase/3`.
 
 ```elixir
 {:ok, receipt} = Retention.erase(store, conversation_id, owners: remote_owner_pids)
 ```
 
 The Store erases the whole family from any member ID. Add the relevant
-`:jobs`, `:memory`, `:result_store` and `:eval` mappings to the call. Check
-the per-store receipt for retained work, then retry after reconciliation.
+`:jobs`, `:memory`, `:result_store` and `:eval` mappings to the call.
+The `:jobs` receipt lists outcomes for the associations passed by the host.
+The Store fence deletes internal follow-ups across the family and reports
+their sorted IDs in the candidate `:follow_ups` entry. For two pending
+follow-ups and no host job associations, the receipt includes these entries.
+
+```elixir
+Keyword.take(receipt, [:jobs, :follow_ups])
+# => [jobs: [], follow_ups: [first_follow_up_id, second_follow_up_id]]
+```
+
+Check the per-store receipt for retained work, then retry after reconciliation.
 After the primary Store confirms deletion, remove the host's conversation
 rows for the collected IDs within the same owner scope. Use the retained
 provider references for any provider-side deletion.
@@ -754,6 +764,7 @@ Resume a prune page with the same cutoff and actor.
 For conversations with C7 enabled, add candidate `ExAgent.Tool.FollowUp` tools
 to the agent definition. Supervise Recovery alongside the Conversations
 manager. The tools and the manager use the same scoped Store.
+[Generated Phoenix chat](recipes/framework-integrations.md#schedule-follow-ups-in-the-generated-chat)
 
 ```elixir
 tools = ExAgent.Tool.FollowUp.tools(store, max_pending: 8)
@@ -789,6 +800,25 @@ late submissions of the same reference open at most one turn. Configure
 its owner before dispatch. Any subsequent uncertain effect follows C7
 reconciliation.
 
+The new turn receives a `%ExAgent.Message.Part.JobNotice{follow_up: topic}`.
+The candidate `:follow_up` field is `String.t() | nil`. It contains the
+saved topic for a scheduled follow-up and is `nil` on other job notices.
+Append a callback like this to the `Models.Test` script at the request that
+will receive the notice.
+
+```elixir
+alias ExAgent.Message.Part.JobNotice
+
+follow_up_reply = fn messages, _params ->
+  %JobNotice{follow_up: topic} =
+    Enum.find(List.last(messages).parts, &is_struct(&1, JobNotice))
+
+  "Reminder: #{topic}"
+end
+
+model = %ExAgent.Models.Test{script: [follow_up_reply]}
+```
+
 If a follow-up fails before dispatch, for example when the tenant Budget
 is exhausted, the Server publishes `:run_failed`, settles the turn and
 accepts user sends. The follow-up has been consumed. For a failed model
@@ -802,7 +832,7 @@ Use `Server.abort(server, cancel_follow_ups: true)` to cancel current work
 and clear the conversation's pending jobs. The host can clear pending
 jobs even with the owner stopped using `ExAgent.Jobs.Durable.FollowUps.cancel_all/2`.
 `Retention.inventory/2` includes the pending references as `{:job, id}`.
-Subject erasure removes pending jobs across the conversation family.
+Subject erasure returns IDs removed across the family in `receipt[:follow_ups]`.
 
 #### Schedule reminders with a host queue
 

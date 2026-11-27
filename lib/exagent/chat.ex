@@ -146,6 +146,9 @@ defmodule ExAgent.Chat do
 
   @doc """
   Apply an authorized chat history page. Latest pages return a reset or append.
+  Use `:projection` set to `:chat` and `include_draft: true` to restore the
+  active run and its drafts. A page without draft information restores the
+  transcript and its cursors.
   Older pages return a prepend in chronological order and leave the active
   view and event cursor at the latest position.
   """
@@ -173,7 +176,7 @@ defmodule ExAgent.Chat do
         cursor: page.event_cursor,
         head: page.head,
         before: before,
-        active_run_id: page.active_run_id,
+        active_run_id: page[:active_run_id],
         guarded?: page.output_guarded?,
         status: if(page.status == :idle and failure != nil, do: :failed, else: page.status),
         blocked: blockage(chat, page),

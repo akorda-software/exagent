@@ -2069,7 +2069,7 @@
           [
             stability: :candidate,
             optional: true,
-            signatures: ["retention_subject(\n  term(),\n  {String.t(), ExAgent.Retention.subject_kind(), String.t()},\n  :status\n  | :fence\n  | :inventory\n  | {:erase, String.t() | nil, boolean()}\n  | {:arm, String.t(), pos_integer()}\n) ::\n  {:ok, %{phase: :open | :closing | :sealed, fence: String.t() | nil}}\n  | {:ok, :sealed}\n  | {:ok, [ExAgent.Retention.inventory_entry()]}\n  | {:ok,\n     %{\n       phase: :closing | :sealed,\n       outcome: ExAgent.Retention.outcome(),\n       provider_copies: [ExAgent.Retention.provider_copy()],\n       seal: String.t() | nil\n     }}\n  | {:error, term()}"]
+            signatures: ["retention_subject(\n  term(),\n  {String.t(), ExAgent.Retention.subject_kind(), String.t()},\n  :status\n  | :fence\n  | :inventory\n  | {:erase, String.t() | nil, boolean()}\n  | {:arm, String.t(), pos_integer()}\n) ::\n  {:ok,\n   %{\n     :phase => :open | :closing | :sealed,\n     :fence => String.t() | nil,\n     optional(:follow_ups) => [String.t()]\n   }}\n  | {:ok, :sealed}\n  | {:ok, [ExAgent.Retention.inventory_entry()]}\n  | {:ok,\n     %{\n       phase: :closing | :sealed,\n       outcome: ExAgent.Retention.outcome(),\n       provider_copies: [ExAgent.Retention.provider_copy()],\n       seal: String.t() | nil\n     }}\n  | {:error, term()}"]
           ]},
          {:callback, :save_agent_snapshot, 2,
           [

@@ -28,7 +28,7 @@ defmodule ExAgent.RetentionEraseTest do
   @table __MODULE__.Store
   @manager __MODULE__.Conversations
   @reference %{"task_id" => "task-1", "poll_interval_ms" => 1000}
-  @receipt_stores ~w(snapshot journal admission_receipts event_buffer jobs memory result_store eval provider_copies tombstone)a
+  @receipt_stores ~w(snapshot journal admission_receipts event_buffer jobs follow_ups memory result_store eval provider_copies tombstone)a
 
   setup context do
     case context[:backend] do

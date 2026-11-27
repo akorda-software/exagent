@@ -178,7 +178,7 @@ A change returns `:continuation_guardrail_policy_changed` before claiming the
 record or loading model state.
 
 Composition, Flow and persisted Session chat still reject model-directed
-transfer. C7 catalogs require static tools and exclude durable delegation,
+transfer. C7 handoff catalogues require static tools and exclude durable delegation,
 custom tool rehydration and
 context overflow recovery. Unconfirmed effects and result hooks can block
 the batch.
@@ -226,6 +226,43 @@ evidence. Check the child's receipt before repeating the delegation. If a
 durable delegation returns
 `:execution_uncertain`, read the continuation record and follow the
 [recovery procedure](durability-and-approvals.md#recover-uncertainty-explicitly).
+
+### Bind a durable delegate
+
+A Server with C7 requires a `:continuation` descriptor on the delegation
+tool. A plain `run_child/4` or a delegation tool without the descriptor
+fails with the child reason `:continuation_child_descriptor_required`.
+Use the exact child definition and codec for initial execution and recovery.
+
+The example uses the `helper` Test model from above. In a deployed host,
+use the child model's own continuation codec.
+
+```elixir
+alias ExAgent.{Catalog, Coordination, Models.Test}
+
+codec = %{
+  dump: fn %Test{index: index} -> {:ok, %{"index" => index}} end,
+  load: fn %Test{} = model, %{"index" => index} -> {:ok, %{model | index: index}} end
+}
+
+policy = %{"id" => "summarizer-policy", "version" => "1"}
+model_ref = %{"id" => "summarizer-model", "version" => "1"}
+
+{:ok, ref} =
+  Catalog.fingerprint(id: "summarizer", agent: helper, policy: policy,
+    model_ref: model_ref, model_codec: codec)
+
+binding = %{definition: ref, policy: policy, model_ref: model_ref, model_codec: codec}
+delegate = Coordination.delegation_tool(helper, name: "summarize", continuation: binding)
+helper_entry = {ref, helper, binding}
+```
+
+Add `delegate` to the parent's tools. Include `helper_entry` alongside the
+root entry in the trusted catalogue passed to `Server`, or returned by
+`Agents.Chat.catalog/2` in the generated host. Keep versions needed by open
+runs in that catalogue. With `child_events: :all`, the durable Server emits
+the child's start and observed stop with the root's lineage.
+[Phoenix AG-UI](recipes/framework-integrations.md#serve-ag-ui-from-phoenix)
 
 ### Delegate an attachment and track it in Plan
 

@@ -121,11 +121,12 @@ defmodule ExAgent.Store.Postgres.FollowUps do
     end)
   end
 
-  def erase(db, subjects) do
-    sql = "DELETE FROM #{@table} WHERE store_table = $1 AND subject = ANY($2)"
+  def erase(db, documents) do
+    sql = "DELETE FROM #{@table} WHERE store_table = $1 AND subject = ANY($2) RETURNING id"
 
-    with_optional_table(db, subjects, :ok, fn subjects ->
-      with {:ok, _} <- query(db, sql, [subjects]), do: {:ok, :ok}
+    with_optional_table(db, documents, [], fn subjects ->
+      with {:ok, %{rows: rows}} <- query(db, sql, [subjects]),
+           do: {:ok, Enum.sort(for([id] <- rows, do: id))}
     end)
   end
 

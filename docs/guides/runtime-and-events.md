@@ -972,6 +972,13 @@ progress with the child's lineage in the event envelope. The stream's
 `:result` or `:error` closes the root. Each `run_child/4` returns its own
 outcome directly to the caller inside the run.
 
+A C7 Server also emits the candidate child lifecycle for a delegation built
+with `:continuation`. Use `child_events: :all` on the turn or resume.
+The child start carries its lineage, and `:child_run_stopped` carries the
+observed status. Child drafts and step events stay within the durable child.
+The events describe live attempts in the owner's bounded event buffer.
+[Durable delegation](coordination.md#bind-a-durable-delegate)
+
 Keep a catch-all clause for future element types. Every started root step
 finishes once before the terminal, also on failure and pause. If the root
 worker is killed, the stream ends with the error terminal alone.
@@ -1138,6 +1145,27 @@ can also return `"timeout"`.
 first if delivery should reactivate an evicted conversation. `Jobs.notify_server/2`
 submits a turn with the job ID as its `request_id`. The run receives a
 `%ExAgent.Message.Part.JobNotice{job_id: id, status: status, tool_name: name}`.
+The candidate `:follow_up` field is `String.t() | nil`. It is the saved
+topic on a scheduled follow-up and `nil` on other job notices. For example,
+use this `Models.Test` callback at the request opened by a job notice.
+
+```elixir
+alias ExAgent.Message.Part.JobNotice
+
+model = %ExAgent.Models.Test{
+  script: [
+    fn messages, _params ->
+      case Enum.find(List.last(messages).parts, &is_struct(&1, JobNotice)) do
+        %JobNotice{follow_up: topic} when is_binary(topic) -> "Reminder: #{topic}"
+        %JobNotice{job_id: id} -> "Job #{id} has settled."
+      end
+    end
+  ]
+}
+```
+
+[Schedule a follow-up](durability-and-approvals.md#schedule-a-reminder-without-pausing-the-chat)
+
 The model can call `job_status` with `%{"job_id" => id}` to fetch the retained
 result or diagnostic from the scoped Jobs process. `wait_job` can also read the
 result while the configured notice starts its own turn and appears as activity

@@ -204,7 +204,8 @@ defmodule ExAgent.Message do
       Host notification of a terminal background job. The tool name is the
       registered name (the definition ID for durable jobs). Read the result
       with the query tools bound to the job's store or durable namespace.
-      A scheduled notice includes the candidate `:follow_up` topic.
+      The candidate `:follow_up` field is the scheduled topic
+      (`String.t() | nil`). Other job notices leave it `nil`.
 
       **Stability — Stable.**
       """

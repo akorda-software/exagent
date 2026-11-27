@@ -74,6 +74,16 @@ defmodule ExAgent.Store.ETS.FollowUps do
         do: {:job, row.id}
   end
 
+  def erase(table, namespace, documents) do
+    ids =
+      for {{_, :agent, _}, {:agent, subject}} <- documents, row <- list(table, subject) do
+        :ok = delete(table, namespace, row)
+        row.id
+      end
+
+    Enum.sort(ids)
+  end
+
   defp find(table, namespace, id) do
     subject = :ets.lookup_element(table, {:follow_up_ref, namespace, id}, 2, nil)
     if row = get(table, subject, id), do: {:ok, row}, else: {:error, :not_found}

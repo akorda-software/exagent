@@ -9,6 +9,21 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- Generated chat adoption fixes. With `child_events: :all`, a C7 Server
+  reports the candidate lifecycle of each executed delegate. Chat pages can
+  rebuild the transcript with `projection: :chat` alone. Use
+  `include_draft: true` for the active run and its drafts.
+  [AG-UI recipe](guides/recipes/framework-integrations.md#serve-ag-ui-from-phoenix)
+- Candidate `Tool.FollowUp.tools/2` can build catalogue descriptors from
+  an unscoped ETS or PostgreSQL Store. Execution still requires the
+  conversation's scope. The generated chat recipe binds Recovery delivery
+  to the host's per-turn permissions and shows the saved `JobNotice` topic.
+  [Follow-up recipe](guides/recipes/framework-integrations.md#schedule-follow-ups-in-the-generated-chat)
+- The candidate erasure receipt includes `:follow_ups` with the sorted
+  IDs removed by the fence. Read it alongside `:jobs`, which reports the
+  job associations passed by the host.
+  [Migration](guides/migration.md#erase-a-conversation-by-subject)
+
 - Wave 33 QA fixes. Scheduling follow-ups from any job notice turn
   requires `:allow_chaining`. A follow-up refused before dispatch is
   visible as a failed turn and releases the conversation for new sends.

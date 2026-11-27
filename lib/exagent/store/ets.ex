@@ -713,11 +713,10 @@ defmodule ExAgent.Store.ETS do
       marker = Subject.fence(previous, marker_phase(previous))
       put_marker(table, root, Forks.replace(raw, marker))
 
-      for {{_, :agent, _}, {:agent, member}} <- Forks.documents(key, physical, root, raw),
-          do: Scheduled.access(table, namespace, {:cancel_all, member}, 0)
-
+      follow_ups = Scheduled.erase(table, namespace, Forks.documents(key, physical, root, raw))
       info = Subject.fence_info(marker, Subject.phase(marker, 0))
-      {:ok, Forks.owners(info, namespace, root, Forks.children(raw))}
+      info = Forks.owners(info, namespace, root, Forks.children(raw))
+      {:ok, Map.put(info, :follow_ups, follow_ups)}
     end
   end
 

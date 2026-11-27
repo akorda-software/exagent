@@ -75,10 +75,30 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
     server =
       start_supervised!({Server, server_options(store, self()) ++ [pubsub: ExAgent.PubSub.Local]})
 
-    {:ok, %{request_id: request_id}} = Server.send_message(server, "first", stream_text: true)
+    {:ok, %{request_id: request_id, run_id: run_id}} =
+      Server.send_message(server, "first", stream_text: true, child_events: :all)
 
     assert_receive {:exagent_event,
-                    %Event{type: :run_paused, request_id: ^request_id, run_id: run_id}},
+                    %Event{
+                      type: :run_started,
+                      parent_run_id: ^run_id,
+                      root_run_id: ^run_id,
+                      run_id: child
+                    }},
+                   2_000
+
+    assert_receive {:exagent_event,
+                    %Event{
+                      type: :child_run_stopped,
+                      run_id: ^child,
+                      parent_run_id: ^run_id,
+                      root_run_id: ^run_id,
+                      payload: %{status: :paused}
+                    }},
+                   2_000
+
+    assert_receive {:exagent_event,
+                    %Event{type: :run_paused, request_id: ^request_id, run_id: ^run_id}},
                    2_000
 
     assert read_ok!(Server.health(server)).status == :paused
@@ -95,9 +115,26 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
       ExAgent.Test.Review.server_decide(server, :approve, decision(record))
 
     assert {:ok, %{status: :succeeded, run_id: ^run_id, request_count: 4, tool_calls: 3}} =
-             Server.resume(server, reference, stream_text: true)
+             Server.resume(server, reference, stream_text: true, child_events: :all)
 
     assert_receive {:effect, "child-effect"}
+
+    assert_receive {:exagent_event,
+                    %Event{
+                      type: :run_started,
+                      run_id: ^child,
+                      root_run_id: ^run_id,
+                      parent_run_id: ^run_id
+                    }}
+
+    assert_receive {:exagent_event,
+                    %Event{
+                      type: :child_run_stopped,
+                      run_id: ^child,
+                      root_run_id: ^run_id,
+                      parent_run_id: ^run_id,
+                      payload: %{status: :succeeded}
+                    }}
 
     assert_receive {:exagent_event,
                     %Event{

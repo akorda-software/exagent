@@ -177,6 +177,7 @@ defmodule ExAgent.Store do
   `:status` reads the phase and fence token. `:fence` commits a closing tombstone
   before replying with that token. It refuses new execution and admissions while
   allowing already admitted work to finish. `:inventory` reads retained references.
+  A fence that deletes pending follow-ups returns their IDs in `:follow_ups`.
   `{:erase, fence, expiring?}` checks the token and the journal, then removes
   the snapshot, journal, segments and turn receipts atomically.
   It returns the provider references it observed, and may return an opaque seal token
@@ -194,7 +195,12 @@ defmodule ExAgent.Store do
               | {:erase, String.t() | nil, boolean()}
               | {:arm, String.t(), pos_integer()}
             ) ::
-              {:ok, %{phase: :open | :closing | :sealed, fence: String.t() | nil}}
+              {:ok,
+               %{
+                 required(:phase) => :open | :closing | :sealed,
+                 required(:fence) => String.t() | nil,
+                 optional(:follow_ups) => [String.t()]
+               }}
               | {:ok, :sealed}
               | {:ok, [ExAgent.Retention.inventory_entry()]}
               | {:ok,
