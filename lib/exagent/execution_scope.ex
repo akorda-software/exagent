@@ -1486,6 +1486,9 @@ defmodule ExAgent.ExecutionScope do
                 when coverage in ["available", "partial"] and is_number(cents) ->
                   {:ok, cents}
 
+                %{"availability" => "partial"} ->
+                  :unpriced_partial
+
                 _ ->
                   :unknown
               end
@@ -1511,6 +1514,9 @@ defmodule ExAgent.ExecutionScope do
 
             :unknown ->
               {Usage.with_cost(usage, nil, source), nil}
+
+            :unpriced_partial ->
+              {usage, nil}
 
             {:error, reason} ->
               {Usage.with_cost(usage, nil, source),
@@ -1652,6 +1658,9 @@ defmodule ExAgent.ExecutionScope do
     do: Usage.complete?(usage)
 
   defp cost_evidence?(_, usage), do: is_number(Usage.estimated_cost(usage))
+
+  defp with_quote(usage, {:partial, nil}, source, _complete?),
+    do: Usage.with_unpriced_cost(usage, source)
 
   defp with_quote(usage, {:partial, subtotal}, source, _complete?),
     do: Usage.with_cost(usage, subtotal, source, false)

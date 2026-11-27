@@ -171,8 +171,8 @@ compatibilidad abarca también la semántica y los formatos documentados.
 | Superficie | Estable | Candidata |
 |---|---|---|
 | Núcleo | `ExAgent`, `Result`, `RunContext`, `RunError`, `RunPaused`, `RequestError`, `ModelRetry`, `UsageLimits`, `CostGuard` | `Result.citations/1` |
-| Mensajes | `Message`, `Message.Request`, `Message.Response`, `Message.Usage`, `Message.Part`, `Message.Part.JobNotice`, `Message.Part.Retry`, `Message.Part.System`, `Message.Part.Text`, `Message.Part.Thinking`, `Message.Part.ToolCall`, `Message.Part.ToolReturn`, `Message.Part.User`. El historial y su códec JSON son portables y versionados. | `Message.Citation`, `Message.Citation.Range`, `Message.Part.User.file_reference/4`, `Message.Response.citations/1`, `Message.Usage.with_estimated_cost/2` |
-| Modelos y cuotas | `Model`, `ModelProfile`, `ModelSettings`, `ModelRequestParameters`, `Models.ReqLLM`, `Models.Fallback`, `Models.Test`, `RateLimiter`, `RateLimiter.Adapter`, `RateLimiter.Postgres`. Los perfiles ReqLLM tienen la cobertura indicada en la [guía de modelos](../guides/models-and-limits.md). | — |
+| Mensajes | `Message`, `Message.Request`, `Message.Response`, `Message.Usage`, `Message.Part`, `Message.Part.JobNotice`, `Message.Part.Retry`, `Message.Part.System`, `Message.Part.Text`, `Message.Part.Thinking`, `Message.Part.ToolCall`, `Message.Part.ToolReturn`, `Message.Part.User`. El historial y su códec JSON son portables y versionados. | `Message.Citation`, `Message.Citation.Range`, `Message.Part.User.file_reference/4`, `Message.Response.citations/1`, `Message.Usage.with_estimated_cost/2`, `Message.Usage.service_tier/1` |
+| Modelos y cuotas | `Model`, `ModelProfile`, `ModelSettings`, `ModelRequestParameters`, `Models.ReqLLM`, `Models.Fallback`, `Models.Test`, `RateLimiter`, `RateLimiter.Adapter`, `RateLimiter.Postgres`. Los perfiles ReqLLM tienen la cobertura indicada en la [guía de modelos](../guides/models-and-limits.md). | Opciones `:service_tier` y TTL de OpenAI |
 | Presupuesto compartido | — | `UsageLimits.Budget`, `UsageLimits.Budget.Adapter`, `UsageLimits.Budget.Postgres`, `UsageLimits.WrapUp` |
 | Tools y extensiones | `Tool`, `Tools`, `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest` | `Guardrail`, `Judge`, `Judge.Approval`, `Permissions.decide/3`, `Permissions.match_rule/3`, `Tool.Advisor`, `Tool.CodeMode`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore`, `Tool.ResultStore.ETS`, `Tool.ResultStore.Postgres` |
 | Clasificación | — | `Verdict`, `Classifier`, `Classifier.Error`, `Classifier.NxServing`, `Classifier.ReqLLM`, `Classifier.Result` |
@@ -1244,7 +1244,8 @@ puede superar esa cifra. [Guía](../guides/models-and-limits.md#reserve-a-shared
 - Cambiar de modelo a mitad de conversación exige `foreign_history: :portable` explícito.
 - `tool_call_deltas` es opt-in y solo una vista previa, fuera del historial y de la retención.
 - ExAgent es el único productor del span de generación; un bridge en conflicto rechaza antes del IO.
-- `prompt_cache` queda fuera del binding porque no cambia la semántica.
+- `prompt_cache` y `service_tier` quedan fuera del binding. Seleccionan
+  política de caché y procesamiento de una petición.
 
 **Límites conocidos.**
 - Solo OpenAI Chat y OpenRouter Chat ofrecen tools, stream y native. Anthropic queda en texto de un turno (un historial con Response rechaza); Responses, Google y el resto, en texto buffered.
@@ -1262,6 +1263,29 @@ puede superar esa cifra. [Guía](../guides/models-and-limits.md#reserve-a-shared
 - Test simula usage, thinking y deltas de tools con eventos normalizados. Un
   snapshot de uso totalmente desconocido conserva el error sin parcial si el
   guion no trae otra evidencia. El transporte y la decodificación se prueban en el adaptador.
+
+### Nivel de servicio y caché en el precio
+
+OpenAI Chat Completions y Responses reciben `service_tier:` por el
+codificador de stock. Los modelos compatibles admiten `"30m"` en
+`prompt_cache:`. Responses también admite `"12h"`. El TTL explícito
+entra en el contexto de precios de stock.
+
+Stock selecciona la tarifa con los datos del endpoint y el nivel devuelto.
+`Usage.service_tier/1` lee el nivel devuelto por OpenAI o Anthropic
+de la etiqueta acotada `accounting["service_tier"]`. Los agregados
+conservan el dato cuando todos los informes coinciden. Un nivel
+indeterminado con tarifas diferentes o un nivel de OpenAI que carece de
+tarifa específica deja el coste parcial.
+Una escritura a `"12h"` con tarifa ausente también deja coste parcial.
+Cuando falta evidencia para valorar el subtotal, ambos importes quedan
+en `nil` y el presupuesto conserva la reserva.
+
+El perfil Anthropic admite la versión cualificada `"2023-06-01"`.
+La versión `"2026-10-21"` rechaza los parámetros de muestreo con 400
+y ExAgent la rechaza en configuración. El codificador Messages de 1.31.0
+carece de un campo de envío para `speed`.
+[Migración de Anthropic](https://platform.claude.com/docs/en/api/migration-2026-10-21#sampling-parameters-are-removed)
 
 ### Operaciones multimedia y unidades de uso
 
@@ -1310,11 +1334,12 @@ El host conserva sus documentos y puede identificar los resultados por índice.
 
 Los tokens se proyectan desde los campos públicos de stock. Una ausencia
 queda sin valor. La unidad `rerank_search_units` registra la cantidad
-normalizada cuando aparece en los metadatos públicos. El host puede dar
-una tarifa para esta unidad. Un coste stock de embeddings redondeado a
-cero conserva el hold salvo que haya un cargo cero explícito. Un coste
-parcial sigue siendo un subtotal. La reserva TPM conserva la estimación
-del host en su propia ventana.
+normalizada cuando aparece en los metadatos públicos. El host puede dar una
+tarifa para esta unidad o `:price_per_token_cents` para embeddings. El precio
+de embeddings usa los tokens de entrada proyectados, incluidos ceros
+explícitos. Un coste stock de embeddings redondeado a cero conserva el hold
+salvo que haya un cargo cero explícito. Un coste parcial puede tener un
+subtotal. La reserva TPM conserva la estimación del host en su propia ventana.
 
 Las tools heredan cuota y presupuesto del run y retornan referencias de
 `Tool.ResultStore`. La ejecución sigue el contrato de una tool de escritura
@@ -1798,6 +1823,9 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     dimensiones informadas; `exagent.usage.*` en el run es inclusivo del árbol. `gen_ai.usage.input_tokens`
     exige semántica de input conocida (en Anthropic suma la cache leída y escrita informadas);
     `gen_ai.response.id` solo lo pone el bridge de ReqLLM.
+  - `service_tier: true` habilita `gen_ai.response.service_tier` en el span
+    cliente cuando el proveedor devuelve el nivel. El atributo de la
+    convención en desarrollo es optativo mientras el perfil use v0.1.0.
   - En Fallback y replay, `exagent.model_request` conserva los totales lógicos.
     La hoja observada tiene un `chat {model}` hijo. El booleano
     `exagent.attempt.dispatched` pasa a true justo antes del callback.
@@ -2708,6 +2736,10 @@ ARN y permite leer estados y decodificar resultados Converse por `record_id`.
 El host prepara y custodia los objetos S3. La primera entrega usaría
 respuestas buffered y Bedrock de texto. [ReqLLM #1303](https://github.com/agentjido/req_llm/pull/1303)
 · [ReqLLM #1301](https://github.com/agentjido/req_llm/pull/1301)
+
+El canario de ReqLLM main verifica el contrato HTTP de Responses Background
+en loopback. Cubre envío, consulta, cancelación y un solo POST cuando se
+pierde el acuse. [Canario](../development/verification.md#canario-de-reqllm-main)
 
 1. **Admisión y envío.** Confirmar el intent C7 y su reserva antes de enviar.
    Ligar la huella de la petición y la hoja al ámbito del proveedor que puede
@@ -3741,6 +3773,30 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia y migración.** Regresiones de ETS y PostgreSQL privado,
   loopback HTTP y TestModel. No se exige una migración de datos para estos
   cambios. [Migración QA-w28c](../guides/migration.md#apply-the-wave-28-qa-fixes)
+
+### 2026-11-27 — Tarifas por nivel y TTL, y contrato canario de Responses Background
+
+- **Problema.** ExAgent vetaba opciones de precio que el codificador OpenAI
+  ya puede enviar. El nivel pedido puede diferir del que procesó la petición.
+  La API diferida aún cambia en la rama principal de ReqLLM.
+- **Decisión.** Enviar el nivel y TTL por stock, fuera del binding. Usar la
+  tarifa seleccionada por stock con el nivel devuelto. Conservar un coste
+  parcial cuando falte un dato necesario de precio. Embeddings puede valorar
+  tokens informados con una tarifa del host. Anthropic queda en la versión
+  cualificada y rechaza `speed` con el encoder 1.31.0.
+- **Alternativas.** Usar el nivel pedido o la tarifa base podría liquidar
+  un cargo equivocado. Anthropic requiere soporte en el codificador oficial.
+  El contrato de Background se comprueba en la copia temporal del canario.
+- **Impacto y migración.** El nivel se guarda en la clave contable
+  opcional `accounting["service_tier"]`. El lector candidato
+  `Usage.service_tier/1` devuelve `nil` en las historias anteriores. Los
+  informes sin nivel conservan su representación para respetar los límites
+  de retención. El perfil OTel exige opt-in para su atributo provisional.
+  [Migración](../guides/migration.md#configure-provider-pricing-options)
+- **Evidencia.** Los casos de loopback cubren divergencia de nivel,
+  cobertura de precio, la versión Messages y la liquidación de embeddings.
+  La cualificación G3 y el resultado del canario se registran en el
+  [roadmap](../development/roadmap.md).
 
 ### 2026-11-26 — Schema vacío por defecto en tools ReqLLM (G3-w28)
 

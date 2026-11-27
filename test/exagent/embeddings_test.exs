@@ -80,6 +80,62 @@ defmodule ExAgent.EmbeddingsTest do
     assert Usage.estimated_cost(usage) == nil
   end
 
+  test "a host input-token tariff settles an embedding without catalogue pricing" do
+    {server, opts} =
+      serve("/v1beta", %{
+        "embedding" => %{"values" => [0.25]},
+        "usageMetadata" => %{"promptTokenCount" => 7, "totalTokenCount" => 7}
+      })
+
+    opts = [spend_budget: spend(:ok), price_per_token_cents: 0.001] ++ opts
+
+    assert {:ok, %{usage: %{input_tokens: 7, output_tokens: nil} = usage}} =
+             Embeddings.embed(@google, "one", opts)
+
+    assert Usage.estimated_cost(usage) == 0.007
+    assert usage.accounting["cost"]["source"] == "estimator"
+    assert_received {:embedding_hold, %{id: priced}}
+    assert_received {:embedding_settlement, ^priced, {:priced, 7_000}}
+
+    :ok =
+      MCPHTTPServer.handler(server, fn _ ->
+        json(200, %{"embedding" => %{"values" => [0.25]}})
+      end)
+
+    assert {:ok, %{usage: %{input_tokens: nil} = unknown}} =
+             Embeddings.embed(@google, "one", [estimated_tokens: 7] ++ opts)
+
+    assert Usage.estimated_cost(unknown) == nil
+    assert_received {:embedding_hold, %{id: held}}
+    refute_received {:embedding_settlement, ^held, _}
+  end
+
+  test "an embedding tariff is validated before IO and a zero tariff needs token evidence" do
+    {server, opts} = serve("/v1", embedding(%{"prompt_tokens" => 0}))
+
+    for invalid <- [-1, "0.0001", 100_000_000_000_000] do
+      assert_raise ArgumentError, ~r/price_per_token_cents/, fn ->
+        Embeddings.embed(@openai, "one", [price_per_token_cents: invalid] ++ opts)
+      end
+    end
+
+    assert MCPHTTPServer.journal(server) == []
+
+    assert {:ok, %{usage: usage}} =
+             Embeddings.embed(@openai, "one", [price_per_token_cents: 0] ++ opts)
+
+    assert usage.input_tokens == 0
+    assert Usage.estimated_cost(usage) == 0
+
+    :ok = MCPHTTPServer.handler(server, fn _ -> json(200, embedding(%{})) end)
+
+    assert {:ok, %{usage: usage}} =
+             Embeddings.embed(@openai, "one", [price_per_token_cents: 0] ++ opts)
+
+    assert usage.input_tokens == nil
+    assert Usage.estimated_cost(usage) == nil
+  end
+
   test "the decoded embedding carries no borrowed payload and keeps stock Base64 format" do
     vector = Base.encode64(<<0.125::float-little-32>>)
 

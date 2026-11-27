@@ -6,7 +6,7 @@ usage() {
     'Usage: bin/check-req-llm-main' \
     'Compile and test this checkout with upstream ReqLLM main in a temporary copy.' \
     'Requires Git, compatible Elixir/OTP, Hex and Rebar. Downloads dependencies.' \
-    'Runs the R1.2 gate and offline suite and prints the location of the logs.'
+    'Runs R1.2, the background contract and the offline suite, and prints the log paths.'
 }
 
 case "${1:-}" in
@@ -36,7 +36,7 @@ if [[ ! -d "$archives" || ! -x "$rebar" ]]; then
   exit 69
 fi
 
-scratch=$(mktemp -d /tmp/exagent-req-llm-main.XXXXXXXX)
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/exagent-req-llm-main.XXXXXXXX")
 tree="$scratch/project"
 logs="$scratch/logs"
 trap 'rm -rf -- "$tree"' EXIT
@@ -94,7 +94,7 @@ stage() {
   printf '\n[%s]\n' "$name"
   mix_cli "$logs/$name.done" "$@" > "$logs/$name.log" 2>&1 || status=$?
   case "$name" in
-    r1.2|suite)
+    r1.2|background|suite)
       summary=$(awk '
         /^(Finished in |Result: |Failed: |[0-9]+ (tests?|doctests?), [0-9]+ failures?)/ { print }
         /^[[:space:]]*[0-9]+\) (test|doctest) / { print; if (getline) print }
@@ -121,9 +121,13 @@ if (( deps_status != 0 )); then exit "$deps_status"; fi
 stage compile compile --warnings-as-errors
 
 gate_status=0
+background_status=0
 suite_status=0
 stage r1.2 test --no-color --warnings-as-errors --seed 37556 \
   test/exagent/req_llm_envelope_gate_test.exs || gate_status=$?
+stage background test --no-color --warnings-as-errors --seed 37556 \
+  test/support/req_llm_main/background.exs || background_status=$?
 stage suite test --no-color --warnings-as-errors --seed 37556 || suite_status=$?
 if (( gate_status != 0 )); then exit "$gate_status"; fi
+if (( background_status != 0 )); then exit "$background_status"; fi
 exit "$suite_status"

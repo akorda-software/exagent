@@ -1044,6 +1044,9 @@ projections without compaction evidence omit the indicator.
 Model spans carry `gen_ai.usage.input_tokens`, `output_tokens`,
 `cache_read.input_tokens`, `cache_write.input_tokens` and
 `reasoning.output_tokens` only for the dimensions the provider reported.
+Set `OpenTelemetry.new(service_tier: true)` to opt in to the draft
+`gen_ai.response.service_tier` attribute on a model span when the returned
+tier is known. The pinned GenAI profile keeps the attribute off by default.
 
 - `gen_ai.usage.*` describes client requests. For Fallback,
   `exagent.usage.*` on the internal request span is the aggregate across its

@@ -267,6 +267,32 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
   def embedding_event([:exagent, :embeddings, :request, stage], measurements, metadata, owner),
     do: send(owner, {:embedding_event, stage, measurements, metadata})
 
+  test "exports a returned service tier only on the opt-in model span", %{tracer: tracer} do
+    assert_raise ArgumentError, ~r/service_tier/, fn ->
+      OpenTelemetry.new(service_tier: "true")
+    end
+
+    for {opts, tier, expected} <- [
+          {[], "priority", nil},
+          {[service_tier: true], nil, nil},
+          {[service_tier: true], "priority", "priority"}
+        ] do
+      tracing = OpenTelemetry.new([tracer: tracer] ++ opts)
+      usage = Usage.with_service_tier(%Usage{input_tokens: 1, output_tokens: 1}, tier)
+      agent = ExAgent.new(model: %TestModel{script: ["ok"], usage: usage}, observability: tracing)
+
+      assert {:ok, %{output: "ok"}} = ExAgent.run(agent, "go")
+
+      spans = collect(2)
+      assert [model] = kind(spans, :model)
+      assert model.attrs["gen_ai.response.service_tier"] == expected
+
+      for %{attrs: attrs} <- spans -- [model] do
+        refute Map.has_key?(attrs, "gen_ai.response.service_tier")
+      end
+    end
+  end
+
   test "a C7 resume links to the paused span under the new worker's parent", %{tracer: tracer} do
     assert_linked_resume(trace_config(), tracer)
   end

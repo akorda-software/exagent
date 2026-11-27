@@ -21,12 +21,10 @@ defmodule ExAgent.Embeddings.Config do
   @controlled ~w(total_timeout telemetry max_retries retry_statuses return_usage query documents batch_size)a
 
   def new!(operation, model, opts) do
-    defaults =
-      if operation == :rerank,
-        do: @defaults ++ [price_per_search_unit_cents: nil],
-        else: @defaults
+    price_key =
+      if operation == :rerank, do: :price_per_search_unit_cents, else: :price_per_token_cents
 
-    config = opts |> Options.validate!(@label, defaults) |> Map.new()
+    config = opts |> Options.validate!(@label, @defaults ++ [{price_key, nil}]) |> Map.new()
 
     for key <- [:max_input_bytes, :max_output_bytes] do
       Options.check!(Retention.limit?(config[key]), @label, key, "an integer from 1 to 67108864")
@@ -45,7 +43,7 @@ defmodule ExAgent.Embeddings.Config do
     Budget.validate!(config.spend_budget, @label)
 
     token_quote = config.estimated_tokens
-    rate = config[:price_per_search_unit_cents]
+    rate = config[price_key]
 
     Options.check!(
       is_nil(config.rate_limiter) or RateLimiter.server?(config.rate_limiter),
@@ -64,7 +62,7 @@ defmodule ExAgent.Embeddings.Config do
     Options.check!(
       is_nil(rate) or (is_number(rate) and Money.adapter_amount?(Money.to_microcents(rate))),
       @label,
-      :price_per_search_unit_cents,
+      price_key,
       "nil or a non-negative rate in cents within the adapter's signed 64-bit range"
     )
 

@@ -41,6 +41,35 @@ carry its confirmation. Existing chat and Store integrations can adopt
 this encoder without a data migration.
 [Phoenix recipe](recipes/framework-integrations.md#serve-ag-ui-from-phoenix)
 
+### Configure provider pricing options
+
+Set `:service_tier` on `ExAgent.Models.ReqLLM.new/1` for OpenAI. For models
+supporting the cache policy, use `prompt_cache: [ttl: "30m"]` in Chat
+Completions or Responses. Responses also supports `[ttl: "12h"]`. A
+cache key can accompany the TTL. These options are outside the
+continuation binding.
+
+Use `ExAgent.Message.Usage.service_tier/1` to read the returned tier. History
+stores it in `accounting["service_tier"]` when available. The accessor returns
+nil for older history. Upgrade readers before sharing journals with new
+writers. When a tariff is unresolved,
+`accounting["cost"]["availability"]` is `"partial"` and both monetary
+amounts may be nil. The spend hold then remains available for reconciliation.
+To export the draft `gen_ai.response.service_tier` on model spans, pass
+`service_tier: true` to `ExAgent.Observability.OpenTelemetry.new/1`.
+
+Remove any explicit Anthropic version other than `"2023-06-01"`.
+Anthropic's `2026-10-21` revision returns HTTP 400 for sampling parameters.
+An explicit Anthropic `:speed` is rejected up front on ReqLLM 1.31.0.
+For embedding token pricing, set `:price_per_token_cents` on an embedding
+call or tool config. It prices the reported input tokens. A missing token
+count leaves the tariff unapplied.
+[Anthropic API migration](https://platform.claude.com/docs/en/api/migration-2026-10-21#sampling-parameters-are-removed)
+
+Maintainers can run the Responses Background contract with
+`bin/check-req-llm-main`.
+[ReqLLM compatibility canary](https://github.com/akorda-software/exagent/blob/main/docs/development/verification.md#canario-de-reqllm-main)
+
 ### Declare closed tools explicitly
 
 With ReqLLM, the default `Tool.new/1` parameter schema (`%{}`) accepts any

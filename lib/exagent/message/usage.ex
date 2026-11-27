@@ -18,6 +18,10 @@ defmodule ExAgent.Message.Usage do
   counts as reported. Supply a complete version 1 map to describe normalized
   or partial usage. See [the usage example](models-and-limits.md#qualify-usage-in-an-adapter).
 
+  The optional accounting key `"service_tier"` carries the provider's
+  returned tier as a short label. An aggregate keeps the label when its
+  component reports all have the same tier.
+
   The candidate `units` field optionally describes non-token measurements. It accepts only
   `"audio_input_milliseconds"`, `"audio_output_milliseconds"`,
   `"input_characters"`, `"output_images"`, `"output_pages"` and
@@ -271,6 +275,29 @@ defmodule ExAgent.Message.Usage do
     %{usage | accounting: Map.put(usage.accounting, "cost", cost)}
   end
 
+  @doc false
+  def with_unpriced_cost(usage, source) do
+    usage = with_cost(usage, nil, source)
+    put_in(usage.accounting["cost"]["availability"], "partial")
+  end
+
+  @doc stability: :candidate
+  @doc """
+  Return the provider's service tier for this report, or nil when unknown.
+  An aggregate returns a tier when all component reports agree.
+  """
+  @spec service_tier(t() | nil) :: String.t() | nil
+  def service_tier(%__MODULE__{accounting: %{"service_tier" => tier}}), do: tier
+  def service_tier(_), do: nil
+
+  @doc false
+  def with_service_tier(usage, nil), do: usage
+
+  def with_service_tier(usage, tier) do
+    usage = qualify(usage)
+    put_in(usage.accounting["service_tier"], tier)
+  end
+
   defp cost_map(cents, source) do
     %{
       "cents" => cents,
@@ -309,6 +336,7 @@ defmodule ExAgent.Message.Usage do
     |> qualify()
     |> carry_count(previous, :input_tokens, "input")
     |> carry_count(previous, :output_tokens, "output")
+    |> with_service_tier(service_tier(usage) || service_tier(previous))
     |> Map.replace!(:details, snapshot_details(previous.details, usage.details))
     |> Map.replace!(:units, carry_units(previous.units, usage.units))
   end
@@ -428,6 +456,7 @@ defmodule ExAgent.Message.Usage do
           same(a["reasoning_semantics"], b["reasoning_semantics"], "unknown")
       }
     }
+    |> with_service_tier(same(service_tier(left), service_tier(right), nil))
   end
 
   defp coverage(a, a), do: a
@@ -547,10 +576,19 @@ defmodule ExAgent.Message.Usage do
 
   defp counter?(nil), do: true
   defp counter?(n), do: is_integer(n) and n >= 0
+
+  @doc false
+  def service_tier?(value) when is_binary(value) and byte_size(value) in 1..32,
+    do: value =~ ~r/\A[A-Za-z0-9_-]+\z/
+
+  def service_tier?(_), do: false
+
   defp number?(nil), do: true
   defp number?(n), do: is_number(n) and n >= 0
 
   defp invalid_accounting(accounting) when is_map(accounting) and not is_struct(accounting) do
+    tier? = Map.has_key?(accounting, "service_tier")
+
     cond do
       accounting["version"] != 1 ->
         {"usage.accounting.version", "1"}
@@ -570,9 +608,15 @@ defmodule ExAgent.Message.Usage do
       accounting["reasoning_semantics"] not in ~w(included_in_output separate unknown) ->
         {"usage.accounting.reasoning_semantics", "included_in_output, separate or unknown"}
 
+      tier? and not service_tier?(accounting["service_tier"]) ->
+        {"usage.accounting.service_tier",
+         "a 1..32-byte tier label (letters, digits, underscores or hyphens)"}
+
       true ->
+        fields = if tier?, do: 9, else: 8
+
         invalid_availability(accounting["availability"]) || invalid_cost(accounting["cost"]) ||
-          extra_fields(accounting, 8, "usage.accounting")
+          extra_fields(accounting, fields, "usage.accounting")
     end
   end
 

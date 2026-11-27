@@ -1015,6 +1015,7 @@
     {ExAgent.Message.Usage,
      [
        api: [
+         {:function, :service_tier, 1, [stability: :candidate, arities: [1]]},
          {:function, :with_estimated_cost, 2, [stability: :candidate, arities: [2]]},
          {:type, :t, 0, [stability: :stable]},
          {:type, :unit, 0, [stability: :candidate]}
@@ -1189,8 +1190,11 @@
               {:provider_options, :optional, :no_validator_default, :stable},
               {:reasoning_effort, :optional, :no_validator_default, :stable},
               {:reasoning_mode, :optional, :no_validator_default, :stable},
+              {:service_tier, :optional, :no_validator_default, :candidate},
+              {:speed, :optional, :no_validator_default, :candidate},
               {:total_timeout, :optional, :no_validator_default, :stable}
-            ]
+            ],
+            candidate_options: [:service_tier, :speed]
           ]},
          {:type, :profile, 0, [stability: :stable]},
          {:type, :t, 0, [stability: :stable]}
@@ -1208,6 +1212,7 @@
          {:provider_options, [], :optional, :stable},
          {:reasoning_effort, nil, :optional, :stable},
          {:reasoning_mode, nil, :optional, :stable},
+         {:service_tier, nil, :optional, :candidate},
          {:total_timeout, 120000, :optional, :stable}
        ]
      ]},

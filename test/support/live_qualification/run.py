@@ -7,6 +7,7 @@ Suites:
   media                    bounded OpenAI media and Anthropic Files API cases
   wave28                   bounded opt-in ExUnit provider cases for one --model
   embeddings               bounded OpenAI, Gemini and reranker cases
+  pricing29                one Flex and one Priority request on OpenAI Luna
 
 Only the keys of the selected providers reach the child, and they are redacted
 from everything it prints. Without --live or --offline-check nothing runs.
@@ -113,6 +114,7 @@ def main():
             "media",
             "wave28",
             "embeddings",
+            "pricing29",
         ],
         default="qualification",
     )
@@ -133,6 +135,9 @@ def main():
         providers = [provider_of(wave.model)]
         assert providers[0] in KEYS
         assert not live or opts.dotenv, "live wave28 requires --dotenv"
+    elif opts.suite == "pricing29":
+        providers = ["openai"]
+        assert not live or opts.dotenv, "live pricing29 requires --dotenv"
     elif opts.suite in ("integration", "citations"):
         supported = KEYS if opts.suite == "integration" else ("openai", "anthropic", "google")
         providers = [p.strip() for p in opts.providers.split(",") if p.strip()]
@@ -172,7 +177,7 @@ def main():
             secrets.append(available[key])
     elif live:
         names = [KEYS[p] for p in providers]
-        values = {} if opts.suite in ("media", "wave28") else {
+        values = {} if opts.suite in ("media", "wave28", "pricing29") else {
             n: os.environ[n] for n in names if os.environ.get(n)
         }
         missing = [n for n in names if n not in values]
@@ -206,7 +211,11 @@ def main():
             "test/exagent/scenarios/real_providers_test.exs",
         ]
     else:
-        entry = {"media": "media.exs", "embeddings": "embeddings.exs"}.get(opts.suite, "entry.exs")
+        entry = {
+            "media": "media.exs",
+            "embeddings": "embeddings.exs",
+            "pricing29": "pricing29.exs",
+        }.get(opts.suite, "entry.exs")
         command = ["mix", "run", str(ROOT / entry), *args]
 
     result = subprocess.run(

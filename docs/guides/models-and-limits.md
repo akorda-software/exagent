@@ -670,8 +670,9 @@ artifacts. Providers can allocate response bytes during decoding. Provide
 `:estimated_tokens` when the selected rate limiter bucket uses TPM.
 
 Usage preserves observable tokens and rerank search units. Missing values
-stay nil. Rerank can take a host quote in `:price_per_search_unit_cents` to
-price reported search units. The budget keeps a hold when a complete
+stay nil. Embeddings accepts `:price_per_token_cents` to price reported
+input tokens. Rerank takes `:price_per_search_unit_cents` for reported
+search units. The budget keeps a hold when a complete
 estimate is unavailable. Stock embedding estimates are rounded and can
 reach zero for short paid requests. A rounded zero leaves the cost unknown.
 Pass `:observability` for traces on direct calls.
@@ -893,10 +894,23 @@ block and the newest message, so the policy, the tool list and the history up to
 the previous turn are read from the cache. A prefix shorter than the model's
 minimum is simply not cached. OpenAI caches long prefixes automatically, and
 `prompt_cache: [key: "tenant:42"]` sends a stable `prompt_cache_key` to improve
-hits. `Models.ReqLLM.new/1` raises `ArgumentError` for another provider or an
-option the provider cannot honour (a `ttl` on OpenAI, a `key` on OpenRouter or
-Anthropic). Cache reads show up as exact `result.usage.details["cached_tokens"]`
-when the provider reports them.
+hits. On OpenAI models from GPT-5.6 that support cache policy options, set
+`ttl: "30m"` for implicit caching. Responses also accepts `ttl: "12h"`.
+`Models.ReqLLM.new/1` raises `ArgumentError` for unavailable combinations
+such as `"12h"` on OpenAI Chat Completions or a key on Anthropic. Cache
+reads show up in `result.usage.details["cached_tokens"]` when the provider
+reports them. A write at `"12h"` leaves the estimate partial when the stock
+catalogue lacks its rate.
+[OpenAI cache lifetimes](https://developers.openai.com/api/docs/guides/prompt-caching#cache-lifetime)
+
+## Choose an OpenAI service tier
+
+Set `service_tier: :flex` or `service_tier: :priority` on a direct OpenAI
+adapter when the model and project allow it. Use
+`ExAgent.Message.Usage.service_tier(result.usage)` to read the returned
+level. Stock prices with the returned level. If different rates apply
+and the level is unknown, the cost remains partial.
+[OpenAI Responses parameters](https://developers.openai.com/api/reference/resources/responses/methods/create)
 
 ## Compact long conversations
 

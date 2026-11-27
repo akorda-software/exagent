@@ -330,6 +330,25 @@ keeps the real-length assertion and can still exit1 on this scenario; it does no
 hide the red to make normal online use appear green. The later independent terminal
 priority correction does not establish or reclassify that original live terminal.
 
+## OpenAI service tiers (wave 29)
+
+This probe sends one Flex request through buffered Responses and one Priority
+request through streamed Responses on GPT-6 Luna. Each uses the same short
+synthetic prompt and at most 256 output tokens. The probe reserves USD 0.02
+and requires a cap up to USD 0.30. The mode-0600 dotenv supplies the only
+provider key passed to the child.
+
+```sh
+python3 test/support/live_qualification/run.py \
+  --suite pricing29 --live --dotenv .env --budget-usd 0.30 \
+  --artifacts /path/to/new-artifact-directory
+```
+
+Use `--offline-check` in place of `--live --dotenv .env` to validate both
+configurations and write the plan. Receipts distinguish the requested and
+returned tiers, the selected stock price estimate and ExAgent's cost
+coverage. For Luna, Priority can return `"fast"` at the same stock rate.
+
 ## Budget and privacy assumptions
 
 Every new artifact directory starts its own count0/reservation0 ledger. The

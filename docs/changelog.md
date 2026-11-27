@@ -52,6 +52,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   The chaos gate finds PostgreSQL on PATH, and the offline embeddings CLI names
   its required artifact directory. [Migration](guides/migration.md#apply-the-wave-28-qa-fixes)
 
+- ReqLLM accepts candidate OpenAI `:service_tier` and prompt-cache TTL
+  options. `Usage.service_tier/1` reads the returned tier. Unresolved
+  tariffs keep costs partial. Background submission, lookup, cancellation and
+  lost acknowledgements are checked by the ReqLLM main canary.
+- Embeddings can price reported input tokens with `:price_per_token_cents`.
+  Anthropic Messages accepts the qualified version `2023-06-01`. Native
+  OpenTelemetry can opt in to the draft returned-tier attribute.
+  [Migration](guides/migration.md#configure-provider-pricing-options)
+
 - ReqLLM accepts the default empty tool parameter schema (`%{}`) as an
   open object inside the required arguments envelope.
   [Migration](guides/migration.md#declare-closed-tools-explicitly)

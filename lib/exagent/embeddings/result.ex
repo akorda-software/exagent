@@ -80,7 +80,7 @@ defmodule ExAgent.Embeddings.Result do
   @search_units "rerank_search_units"
 
   def project(%{operation: :embed} = config, %{embedding: value, usage: public}, input) do
-    usage = embedding_usage(public)
+    usage = embedding_usage(public, config.price_per_token_cents)
     vectors = if is_binary(input.text), do: [value], else: value
 
     with :ok <- size(vectors, config.max_output_bytes),
@@ -106,7 +106,7 @@ defmodule ExAgent.Embeddings.Result do
 
   def project(config, _, _), do: {:error, :invalid_response, unknown(config.operation)}
 
-  def unknown(:embed), do: embedding_usage(nil)
+  def unknown(:embed), do: embedding_usage(nil, nil)
   def unknown(:rerank), do: rerank_usage(nil, nil)
 
   defp size(value, max) do
@@ -155,7 +155,7 @@ defmodule ExAgent.Embeddings.Result do
 
   defp ranks(_, _), do: {:error, :invalid_response}
 
-  defp embedding_usage(public) do
+  defp embedding_usage(public, rate) do
     flags = value(public, :usage_reported)
     input = evidenced(value(public, :input_tokens) || value(public, :input), value(flags, :input))
     output = value(public, :output_tokens) || value(public, :output)
@@ -178,9 +178,14 @@ defmodule ExAgent.Embeddings.Result do
 
     # Stock rounds estimates in USD to six decimals, so a tiny metered
     # request can display as zero. Accept zero only as an explicit charge.
-    usage
-    |> stock_price(public, complete?, reported_cost == 0)
-    |> qualified()
+    priced =
+      if is_number(rate) and is_integer(input) do
+        Usage.with_estimated_cost(usage, Money.price_cents(input, rate))
+      else
+        stock_price(usage, public, complete?, reported_cost == 0)
+      end
+
+    qualified(priced)
   end
 
   defp rerank_usage(meta, rate) do

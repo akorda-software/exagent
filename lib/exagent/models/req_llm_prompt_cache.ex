@@ -4,16 +4,18 @@ defmodule ExAgent.Models.ReqLLMPromptCache do
   # Prompt caching is a cost optimization: it never changes history, tools or
   # continuation binding. OpenRouter forwards explicit `cache_control`
   # breakpoints (Anthropic/Gemini routes); OpenAI caches automatically and
-  # accepts a stable routing key; Anthropic uses stock ReqLLM's breakpoints on
-  # the last tool, the last system block and the newest message.
+  # accepts a stable routing key and an API-specific TTL. Anthropic uses
+  # stock ReqLLM's breakpoints on the last tool, the last system block and
+  # the newest message.
 
   @ttls ["5m", "1h"]
+  @openai_ttls ["30m", "12h"]
 
   @doc "Validates the `:prompt_cache` option for the resolved provider before IO."
-  def resolve!(disabled, _provider) when disabled in [nil, false], do: nil
-  def resolve!(true, provider), do: resolve!([], provider)
+  def resolve!(disabled, _provider, _profile) when disabled in [nil, false], do: nil
+  def resolve!(true, provider, profile), do: resolve!([], provider, profile)
 
-  def resolve!(opts, :openrouter) when is_list(opts) do
+  def resolve!(opts, :openrouter, _profile) when is_list(opts) do
     allowed!(opts, [:ttl])
 
     case opts[:ttl] do
@@ -23,7 +25,7 @@ defmodule ExAgent.Models.ReqLLMPromptCache do
     end
   end
 
-  def resolve!(opts, :anthropic) when is_list(opts) do
+  def resolve!(opts, :anthropic, _profile) when is_list(opts) do
     allowed!(opts, [:ttl])
     base = [anthropic_prompt_cache: true, anthropic_cache_messages: true]
 
@@ -34,21 +36,41 @@ defmodule ExAgent.Models.ReqLLMPromptCache do
     end
   end
 
-  def resolve!(opts, :openai) when is_list(opts) do
-    allowed!(opts, [:key])
+  def resolve!(opts, :openai, profile) when is_list(opts) do
+    allowed!(opts, [:key, :ttl])
 
-    case opts[:key] do
-      nil -> %{}
-      key when is_binary(key) and byte_size(key) in 1..256 -> %{key: key}
-      _ -> fail!({:invalid_option, :prompt_cache})
+    options =
+      case opts[:key] do
+        nil -> []
+        key when is_binary(key) and byte_size(key) in 1..256 -> [prompt_cache_key: key]
+        _ -> fail!({:invalid_option, :prompt_cache})
+      end
+
+    case opts[:ttl] do
+      nil ->
+        %{provider_options: options}
+
+      ttl when ttl in @openai_ttls and (ttl == "30m" or profile == :openai_responses_v1) ->
+        %{
+          provider_options:
+            Keyword.put(options, :prompt_cache_options, %{mode: "implicit", ttl: ttl}),
+          pricing_context: %{cache_ttl: ttl}
+        }
+
+      _ ->
+        fail!({:invalid_option, :prompt_cache})
     end
   end
 
-  def resolve!(opts, _provider) when is_list(opts), do: fail!({:unsupported, :prompt_cache})
-  def resolve!(_, _), do: fail!({:invalid_option, :prompt_cache})
+  def resolve!(opts, _provider, _profile) when is_list(opts),
+    do: fail!({:unsupported, :prompt_cache})
 
-  @doc "Adds the OpenAI cache key or the Anthropic cache options to the provider options."
-  def put_options(opts, %{key: key}), do: merge(opts, prompt_cache_key: key)
+  def resolve!(_, _, _), do: fail!({:invalid_option, :prompt_cache})
+
+  @doc "Adds stock cache options and a known request policy to the pricing context."
+  def put_options(opts, %{provider_options: cache, pricing_context: context}),
+    do: opts |> merge(cache) |> Keyword.put(:pricing_context, context)
+
   def put_options(opts, %{provider_options: cache}), do: merge(opts, cache)
   def put_options(opts, _cache), do: opts
 

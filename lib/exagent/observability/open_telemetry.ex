@@ -58,7 +58,10 @@ defmodule ExAgent.Observability.OpenTelemetry do
   `exagent.usage.*` and are inclusive of descendants; do not sum them with
   generation usage. Costs are estimates in cents from the existing execution
   ledger, not a second pricing callback or an authoritative bill. A cost with
-  `exagent.cost.availability=partial` has only `exagent.cost.known_subtotal_cents`.
+  `exagent.cost.availability=partial` carries `exagent.cost.known_subtotal_cents`
+  when a known subtotal exists. `service_tier: true` enables the draft
+  `gen_ai.response.service_tier` attribute on model spans with a known
+  returned tier. It defaults to `false` while the profile is pinned to v0.1.0.
   `gen_ai.usage.input_tokens` is the inclusive input total, set only when the
   input semantics are known. `ExAgent.Models.ReqLLM` states them per profile:
   Chat, OpenRouter and Responses input is inclusive, and Anthropic input is
@@ -158,7 +161,8 @@ defmodule ExAgent.Observability.OpenTelemetry do
             max_content_input_bytes: 65_536,
             tracer: nil,
             metrics: false,
-            link_continuations: false
+            link_continuations: false,
+            service_tier: false
 
   @type t :: %__MODULE__{}
   @key {__MODULE__, :configuration}
@@ -215,6 +219,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
     check.(input?, :max_content_input_bytes, "an integer from 1 to 1048576")
     check.(is_nil(config.tracer) or is_tuple(config.tracer), :tracer, "nil or a native tracer")
     check.(is_boolean(config.link_continuations), :link_continuations, "a boolean")
+    check.(is_boolean(config.service_tier), :service_tier, "a boolean")
     %{config | metrics: metrics_options!(config.metrics)}
   end
 
@@ -775,6 +780,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
     attributes(
       operation,
       model_usage_attributes(snapshot.usage, model)
+      |> put_service_tier(operation, snapshot.usage)
       |> Map.merge(accounting_attributes(snapshot, :confirmed))
       |> Map.merge(quality_attributes(snapshot.usage))
     )
@@ -793,6 +799,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
         operation,
         usage
         |> model_usage_attributes(model)
+        |> put_service_tier(operation, accounting.usage)
         |> Map.merge(quality_attributes(accounting.usage))
         |> Map.merge(accounting_attributes(accounting, :confirmed))
       )
@@ -800,6 +807,15 @@ defmodule ExAgent.Observability.OpenTelemetry do
       if response, do: attempt_response(operation, response, content?)
     end)
   end
+
+  defp put_service_tier(
+         attrs,
+         %Operation{context: %Context{config: %__MODULE__{service_tier: true}}},
+         usage
+       ),
+       do: Map.put(attrs, "gen_ai.response.service_tier", Usage.service_tier(usage))
+
+  defp put_service_tier(attrs, _operation, _usage), do: attrs
 
   @doc false
   def attempt_metrics(

@@ -1,5 +1,5 @@
 defmodule ExAgent.Models.ReqLLM do
-  @moduledoc stability: :stable
+  @moduledoc stability: :stable, candidate_fields: [:service_tier]
   @moduledoc """
   Model adapter over ReqLLM's public one-interaction APIs (`generate_text/3`,
   `stream_text/3` and `StreamResponse.process_stream/2`), used as published.
@@ -194,13 +194,24 @@ defmodule ExAgent.Models.ReqLLM do
 
   `:base_url` selects an instance or gateway. `:http_options` accepts `:adapter`
   (trusted transport injection, buffered only) and `:receive_timeout`.
-  `:provider_options` accepts Anthropic `:anthropic_version`/`:stop_sequences`,
+  `:provider_options` accepts Anthropic `:anthropic_version` (`"2023-06-01"`)
+  and `:stop_sequences`,
   OpenRouter routing and attribution, and Responses `:store` only for
   `:text_v1`; anything else rejects. Non-empty provider-option defaults from
   application configuration or model `extra` reject before IO.
-  `:prompt_cache` is a cost optimization outside the binding: OpenRouter and
-  Anthropic take `true` or `[ttl: "5m" | "1h"]`, OpenAI `true` or `[key: key]`;
-  any other provider rejects it in `new/1`. OpenRouter marks the last system
+  `:service_tier` is an OpenAI request preference. It accepts `"auto"`,
+  `"default"`, `"flex"`, `"priority"`, `"fast"`, `"ultrafast"` and `"scale"`
+  or the corresponding atoms. Availability depends on the model and project.
+  Only the provider's returned tier is used for pricing. The stock
+  ReqLLM 1.31 Messages encoder lacks a request field for Anthropic `:speed`.
+  ExAgent rejects it during configuration.
+
+  `:service_tier` and `:prompt_cache` are outside the continuation binding.
+  OpenRouter and Anthropic take `true` or `[ttl: "5m" | "1h"]`. OpenAI takes
+  `true` or `[key: key]`. Models supporting `prompt_cache_options` may add
+  `ttl: "30m"` for implicit caching, or `ttl: "12h"` on Responses. Cache
+  writes with a `"12h"` policy leave a partial cost when the catalogue lacks
+  that rate. OpenRouter marks the last system
   message and the newest message. Anthropic uses stock ReqLLM's breakpoints on
   the last tool, the last system block and the newest message, so each request
   reads the prefix the previous one wrote; cache reads and writes are reported
@@ -210,7 +221,7 @@ defmodule ExAgent.Models.ReqLLM do
   @behaviour ExAgent.Model
   alias Elixir.ReqLLM, as: Backend
   alias ExAgent.{Message, Model, ModelProfile, ModelSettings, RequestError}
-  alias Message.{Part, Continuation}
+  alias Message.{Part, Continuation, Usage}
   require Model
   alias Backend.Message, as: BackendMessage
   alias Backend.Message.ContentPart, as: Content
@@ -238,6 +249,9 @@ defmodule ExAgent.Models.ReqLLM do
   @chat_profiles [:chat_tools_v1, :openrouter_chat_tools_v1]
   @gemini_levels ["minimal", "low", "medium", "high"]
   @gemini_efforts ["low", "medium", "high"]
+  @openai_nondefault_tiers ~w(flex priority fast ultrafast scale)
+  @openai_tiers ~w(auto default) ++ @openai_nondefault_tiers
+  @anthropic_version "2023-06-01"
 
   @efforts %{
     "minimal" => :minimal,
@@ -248,7 +262,7 @@ defmodule ExAgent.Models.ReqLLM do
     "max" => :max
   }
   @max_total_timeout 300_000
-  @options ~w(model profile api_key auth_token base_url reasoning_mode reasoning_effort total_timeout foreign_history prompt_cache provider_options http_options)a
+  @options ~w(model profile api_key auth_token base_url reasoning_mode reasoning_effort total_timeout foreign_history prompt_cache service_tier speed provider_options http_options)a
   @required_options [:model]
 
   @derive {Inspect, except: [:api_key, :auth_token, :http_options]}
@@ -260,6 +274,7 @@ defmodule ExAgent.Models.ReqLLM do
     :reasoning_mode,
     :reasoning_effort,
     :prompt_cache,
+    :service_tier,
     profile: :auto,
     total_timeout: 120_000,
     foreign_history: :reject,
@@ -286,20 +301,22 @@ defmodule ExAgent.Models.ReqLLM do
           reasoning_effort: String.t() | nil,
           total_timeout: 1..300_000,
           prompt_cache: boolean() | keyword() | nil,
+          service_tier: String.t() | atom() | nil,
           foreign_history: :reject | :portable,
           provider_options: keyword(),
           http_options: keyword(),
           credentials: :instance | :environment
         }
 
-  @doc validated_options: {@options, @required_options}
+  @doc validated_options: {@options, @required_options},
+       candidate_options: [:service_tier, :speed]
   @doc """
   Build an adapter instance; `:model` is required.
 
   Options: `:model`, `:profile` (`:auto` or a profile atom), `:api_key`,
   `:auth_token`, `:base_url`, `:reasoning_mode` (`:disabled` or `:enabled`),
   `:reasoning_effort` (a string), `:total_timeout` (1..300,000 ms, default
-  120,000), `:foreign_history` (`:reject` or `:portable`), `:prompt_cache`,
+  120,000), `:foreign_history` (`:reject` or `:portable`), `:prompt_cache`, `:service_tier`,
   `:provider_options` and `:http_options`. Unknown, duplicate or missing options,
   values of the wrong type, a model the catalogue cannot resolve, a profile that
   contradicts the catalogue, an unsupported reasoning mode or effort and a
@@ -310,6 +327,8 @@ defmodule ExAgent.Models.ReqLLM do
   @spec new(keyword()) :: t()
   def new(opts) do
     opts = ExAgent.Options.validate!(opts, @label, @options, @required_options)
+    {speed, opts} = Keyword.pop(opts, :speed)
+    check!(is_nil(speed), :speed, "nil because stock ReqLLM cannot send Anthropic Messages speed")
     build!(struct(__MODULE__, opts))
   end
 
@@ -384,23 +403,53 @@ defmodule ExAgent.Models.ReqLLM do
     mode = resolve_mode!(model.reasoning_mode, profile, resolved)
     model = %{model | profile: profile, reasoning_mode: mode}
     validate_effort!(model, resolved)
-    validate_prompt_cache!(model.prompt_cache, resolved.provider)
+
+    case invalid_pricing_option(model, resolved) do
+      nil -> :ok
+      {key, expectation} -> ExAgent.Options.invalid!(@label, key, expectation)
+    end
+
+    validate_prompt_cache!(model.prompt_cache, resolved)
     model
   end
 
+  defp invalid_pricing_option(model, resolved) do
+    tier = model.service_tier
+
+    cond do
+      tier != nil and resolved.provider != :openai ->
+        {:service_tier, "nil for models outside OpenAI"}
+
+      tier != nil and tier_name(tier) not in @openai_tiers ->
+        {:service_tier, "one of " <> enumeration(@openai_tiers) <> " or the corresponding atom"}
+
+      Keyword.has_key?(model.provider_options, :anthropic_version) and
+          (resolved.provider != :anthropic or
+             model.provider_options[:anthropic_version] != @anthropic_version) ->
+        {:anthropic_version, inspect(@anthropic_version) <> " for Anthropic models"}
+
+      true ->
+        nil
+    end
+  end
+
+  defp tier_name(tier) when is_atom(tier) and not is_nil(tier), do: Atom.to_string(tier)
+  defp tier_name(tier), do: tier
+
   # The request repeats this check as a guard for structs built without `new/1`.
-  defp validate_prompt_cache!(cache, provider) do
-    PromptCache.resolve!(cache, provider)
+  defp validate_prompt_cache!(cache, resolved) do
+    PromptCache.resolve!(cache, resolved.provider, catalogue_profile(resolved))
     :ok
   catch
     {:req_llm_adapter, _reason} ->
       expectation =
-        case provider do
+        case resolved.provider do
           provider when provider in [:openrouter, :anthropic] ->
             ~s(nil, a boolean or [ttl: "5m" | "1h"] for #{inspect(provider)})
 
           :openai ->
-            "nil, a boolean or [key: a 1..256-byte string] for :openai"
+            ~s(nil, a boolean or keyword options for :openai with an optional 1..256-byte key ) <>
+              ~s(and "30m" TTL, with "12h" also supported on Responses)
 
           other ->
             "nil or false for #{inspect(other)} " <>
@@ -817,12 +866,21 @@ defmodule ExAgent.Models.ReqLLM do
       validate_provider_defaults!(resolved)
       validate_profile!(model, resolved)
       {endpoint, request_endpoint} = endpoints(model, resolved)
-      credential = credential!(model, resolved)
       validate_options!(model, request_endpoint)
+
+      case invalid_pricing_option(model, resolved) do
+        nil -> :ok
+        {key, _} -> fail!({:invalid_option, key})
+      end
+
+      credential = credential!(model, resolved)
       validate_auth!(model, resolved)
       validate_reasoning_mode!(model, resolved)
       validate_text_anthropic!(model, resolved, messages)
-      cache = PromptCache.resolve!(model.prompt_cache, resolved.provider)
+
+      cache =
+        PromptCache.resolve!(model.prompt_cache, resolved.provider, catalogue_profile(resolved))
+
       settings = settings || %ModelSettings{}
       settings = stream_settings!(model, settings, mode)
       settings = reasoning_settings!(model, resolved, settings)
@@ -1562,6 +1620,11 @@ defmodule ExAgent.Models.ReqLLM do
         true -> [store: false]
       end
 
+    base =
+      if model.service_tier,
+        do: Keyword.put(base, :service_tier, tier_name(model.service_tier)),
+        else: base
+
     case params.output_mode do
       :native ->
         unless native_supported?(model, resolved), do: fail!({:unsupported, :native_output})
@@ -1844,7 +1907,8 @@ defmodule ExAgent.Models.ReqLLM do
       |> honest_usage(output?)
       |> reported_usage(model, resolved)
 
-    usage = ExAgent.Message.Usage.normalized(public, usage_currency(resolved))
+    tier = returned_tier(resolved.provider, response.provider_meta)
+    usage = public |> Usage.normalized(usage_currency(resolved)) |> Usage.with_service_tier(tier)
     accounting = usage.accounting
 
     cache =
@@ -1860,23 +1924,77 @@ defmodule ExAgent.Models.ReqLLM do
     available = Enum.filter(billed, &(accounting["availability"][&1] == "available"))
 
     cond do
-      provider_cost?(public) or available == billed ->
+      provider_cost?(public) ->
         usage
 
-      # Stock prices unreported counters as zero; with none reported there is
-      # no subtotal to keep.
+      # Stock prices unreported counters as zero. Keep no cost in the absence
+      # of all billed measurements.
       available == [] ->
-        ExAgent.Message.Usage.with_cost(usage, nil, "req_llm")
+        Usage.with_cost(usage, nil, "req_llm")
+
+      unresolved_tier_price?(resolved, tier, model.service_tier) or
+          unresolved_cache_price?(resolved, model.prompt_cache, usage) ->
+        Usage.with_unpriced_cost(usage, "req_llm")
+
+      available == billed ->
+        usage
 
       true ->
-        ExAgent.Message.Usage.with_cost(
-          usage,
-          ExAgent.Message.Usage.estimated_cost(usage),
-          "req_llm",
-          false
-        )
+        case Usage.estimated_cost(usage) do
+          nil -> usage
+          cents -> Usage.with_cost(usage, cents, "req_llm", false)
+        end
     end
   end
+
+  defp returned_tier(provider, metadata) do
+    tier =
+      case provider do
+        :openai -> Backend.PricingContext.from_openai(nil, metadata)[:service_tier]
+        :anthropic -> Backend.PricingContext.from_anthropic(nil, metadata)[:service_tier]
+        _ -> nil
+      end
+
+    if Usage.service_tier?(tier), do: :binary.copy(tier)
+  end
+
+  # Stock selects prices with returned facts. Preserve the distinction between
+  # an unpriced report and a report whose token tariff could not be selected.
+  defp unresolved_tier_price?(resolved, nil, requested) do
+    tier_name(requested) in @openai_nondefault_tiers or
+      Enum.any?(pricing_components(resolved), fn component ->
+        price_condition(component, :applies_when, :service_tier) != nil or
+          price_condition(component, :excludes_when, :service_tier) != nil
+      end)
+  end
+
+  defp unresolved_tier_price?(%{provider: :openai} = resolved, tier, _requested)
+       when tier != "default" do
+    not Enum.any?(pricing_components(resolved), fn component ->
+      price_condition(component, :applies_when, :service_tier) == tier
+    end)
+  end
+
+  defp unresolved_tier_price?(_, _, _), do: false
+
+  defp unresolved_cache_price?(%{provider: :openai} = resolved, opts, usage) when is_list(opts) do
+    opts[:ttl] == "12h" and (Usage.detail(usage, "cache_creation_input_tokens") || 0) > 0 and
+      not Enum.any?(pricing_components(resolved), fn component ->
+        cache_component?(component, "token.cache_write") and
+          price_condition(component, :applies_when, :cache_ttl) == "12h"
+      end)
+  end
+
+  defp unresolved_cache_price?(_, _, _), do: false
+
+  defp price_condition(component, selector, key) when is_map(component) do
+    case usage_field(component, selector) do
+      condition when is_map(condition) -> usage_field(condition, key)
+      _ -> nil
+    end
+  end
+
+  defp price_condition(_, _, _), do: nil
 
   defp reported_usage(public, model, resolved) when is_map(public) do
     flags = usage_field(public, :usage_reported)
@@ -1942,20 +2060,18 @@ defmodule ExAgent.Models.ReqLLM do
     end
   end
 
-  defp cache_priced?(%{pricing: pricing}) when is_map(pricing) do
-    pricing
-    |> usage_field(:components)
-    |> List.wrap()
-    |> Enum.any?(fn
-      %{} = component ->
-        String.starts_with?(to_string(usage_field(component, :id)), "token.cache")
+  defp cache_priced?(resolved),
+    do: Enum.any?(pricing_components(resolved), &cache_component?(&1, "token.cache"))
 
-      _ ->
-        false
-    end)
-  end
+  defp cache_component?(%{} = component, prefix),
+    do: String.starts_with?(to_string(usage_field(component, :id)), prefix)
 
-  defp cache_priced?(_resolved), do: false
+  defp cache_component?(_, _), do: false
+
+  defp pricing_components(%{pricing: pricing}) when is_map(pricing),
+    do: pricing |> usage_field(:components) |> List.wrap()
+
+  defp pricing_components(_), do: []
 
   defp provider_cost?(%{} = public) do
     case usage_field(public, :provider_cost) do

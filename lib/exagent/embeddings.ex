@@ -16,8 +16,9 @@ defmodule ExAgent.Embeddings do
   retains that reservation, while the returned usage reflects stock evidence.
   Use `:spend_budget` to reserve cents. A request with a complete estimated
   price settles the reserve. Missing or partial prices keep the hold for
-  reconciliation. Rerank may set `:price_per_search_unit_cents` to price
-  search units reported by the provider.
+  reconciliation. Set `:price_per_token_cents` to price the input tokens
+  reported for an embedding. Rerank takes `:price_per_search_unit_cents`
+  for reported search units.
 
   Provider settings such as `:dimensions`, `:encoding_format`, `:top_n`,
   `:api_key` and `:base_url` go in `:req_llm`. ExAgent sets the deadline,

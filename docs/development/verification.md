@@ -138,10 +138,12 @@ comprobador introducen una violación de cada invariante.
 
 Ejecuta `bin/check-req-llm-main` con el tooling de
 [entorno](environment.md) y acceso a GitHub y Hex. Toma las fuentes actuales,
-incluidos los archivos nuevos visibles a Git. En una copia temporal en `/tmp`
-resuelve la rama `main` oficial, compila y ejecuta el gate R1.2 y la suite
-offline de ExAgent. La suite incluye los perfiles de loopback. El pin y lock
-del checkout quedan intactos.
+incluidos los archivos nuevos visibles a Git. En una copia bajo `TMPDIR`
+(`/tmp` por defecto) resuelve la rama `main` oficial y compila. Ejecuta el
+gate R1.2, el contrato de Responses Background y la suite offline de ExAgent.
+El contrato de Background usa un servidor local para verificar envío,
+consulta, cancelación y pérdida de acuse en los POST. El pin y lock del
+checkout quedan intactos.
 
 El comando presenta el SHA resuelto, los fallos por fase y el resultado de
 ExUnit. Devuelve un código distinto de cero ante cualquier fallo. Descarta la
