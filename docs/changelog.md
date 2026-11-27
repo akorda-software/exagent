@@ -53,6 +53,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   [Eval targets](guides/testing.md#score-a-set-of-cases) ·
   [Approvals and continuation administration](guides/migration.md#approvals-and-continuation-administration)
 
+- `profile: :auto` enables tools and streaming on Azure OpenAI Chat and
+  Responses and on Vertex AI Gemini and Claude. The existing profiles
+  use stock credentials and bind the deployment or project and region.
+  All four routes pass `mix exagent.qualify` in loopback and are pending
+  live G3 qualification. Bedrock remains text-only because native
+  InvokeModel drops duplicate argument keys during buffered decoding.
+  [Migration](guides/migration.md#enable-azure-openai-and-vertex-ai-tools)
+
 - Candidate `mix exagent.gen.approvals` generates an authenticated Phoenix
   inbox for pending approvals, deferred results and MCP inputs. A separate
   reviewer decides at an exact revision and the existing Oban worker

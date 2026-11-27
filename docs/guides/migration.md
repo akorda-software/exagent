@@ -3368,6 +3368,20 @@ To start a new run under the new profile with old text history, use
 `foreign_history: :portable`. New tool approvals bind the provider, model,
 profile and effective endpoint. [Local models and qualification](models-and-limits.md#local-models)
 
+### Enable Azure OpenAI and Vertex AI tools
+
+In 3.0, `:auto` selects the Chat Completions or Responses profile for
+Azure OpenAI and the Gemini or Anthropic Messages profile for Vertex AI.
+Pin `profile: :text_v1` on the original definition when keeping an existing
+text history. To start a new run using that history with the new profile,
+set `foreign_history: :portable`.
+
+New Azure approvals bind the resource, deployment and API model. New
+Vertex approvals bind the API model, project and region. Resume with
+the same destination and supply current credentials through the host
+adapter or provider configuration. Use `auth_token:` or stock ADC for
+Vertex tools. [Azure, Vertex and Bedrock](models-and-limits.md#azure-vertex-bedrock)
+
 ### Recover a queued cancellation by its admission key
 
 Keep the original key when you need to recover a queued turn after losing its

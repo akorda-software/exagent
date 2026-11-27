@@ -73,9 +73,9 @@ agent = ExAgent.new(model: "anthropic:claude-sonnet-5-5", tools: tools)
 
 `ExAgent.new/1` resolves `"provider:id"` from the local catalogue, without IO,
 and selects the profile. Without explicit credentials it reads the provider's
-key on each request through `ReqLLM.Keys`: the `config :req_llm` key, then the
-provider's environment variable, such as `ANTHROPIC_API_KEY` or
-`OPENAI_API_KEY`. The key is never stored in the agent, the model, a
+key on each request through `ReqLLM.Keys` for providers such as OpenAI and
+Anthropic. It checks the `config :req_llm` key, then the provider's environment
+variable. The key is never stored in the agent, the model, a
 continuation binding or a snapshot. A missing required key fails the run with
 `{:model_request_failed, %RequestError{reason: :missing_credentials}}` before
 IO, naming the variable in `body`. ReqLLM's startup environment loading is
@@ -119,7 +119,8 @@ agent = ExAgent.new(model: model, instructions: "Be concise.")
 
 Calling `ExAgent.run/3` with it makes a real provider request. Never place a
 key in a prompt or persist the complete live model. Anthropic also accepts
-`auth_token:`, an OAuth bearer that takes precedence over `api_key:`.
+`auth_token:`, an OAuth bearer that takes precedence over `api_key:`. Vertex
+accepts an OAuth access token through the same option. [Cloud credentials](#azure-vertex-bedrock)
 
 Catalogue updates can remove a model or change its prices, limits and
 capabilities. Resolving an absent ID can still succeed as an unverified model
@@ -152,10 +153,14 @@ instance stores the result. An explicit `profile:` must equal that result or be
 |---|---|---|---|---|
 | `:chat_tools_v1` | `:openai` with wire `openai_chat` | yes | yes | `:disabled` |
 | `:chat_tools_v1` | Ollama, LM Studio, vLLM, Groq, DeepSeek, Mistral and xAI with Chat Completions | loopback qualified | no | `:disabled` |
+| `:chat_tools_v1` | `:azure` with OpenAI Chat Completions | loopback qualified, pending G3 | no | `:disabled` |
 | `:openrouter_chat_tools_v1` | `:openrouter` | yes | no | both |
 | `:openai_responses_v1` | `:openai` with wire `openai_responses` | yes | yes | both |
+| `:openai_responses_v1` | `:azure` with wire `openai_responses` | loopback qualified, pending G3 | yes | both |
 | `:anthropic_messages_v1` | `:anthropic` | yes | with catalogue `json.schema` | both |
+| `:anthropic_messages_v1` | `:google_vertex` with Claude Messages | loopback qualified, pending G3 | no | both |
 | `:gemini_v1` | `:google` (Gemini API) | yes | no | both |
+| `:gemini_v1` | `:google_vertex` with Gemini generateContent | loopback qualified, pending G3 | no | both |
 | `:text_v1` | any other provider, or `:openai` without a wire | buffered text only | no | catalogue default |
 
 ReqLLM itself declares the Responses wire for the OpenAI IDs it routes there
@@ -197,6 +202,49 @@ Tools on `:text_v1` fail the same way. Checks that depend on a request
 (modality, history, options changed after `new/1`) return
 `%RequestError{reason: {:unsupported, what}}` before IO.
 
+### Azure, Vertex, Bedrock
+
+**Azure OpenAI.** Supply `AZURE_OPENAI_BASE_URL` and `AZURE_OPENAI_API_KEY`
+for the one-line form. Stock also accepts the generic `AZURE_BASE_URL`
+and `AZURE_API_KEY` fallbacks. The catalogue selects Chat Completions or
+Responses. To name a deployment explicitly, use the instance form.
+
+```elixir
+model = ExAgent.Models.ReqLLM.new(
+  model: "azure:gpt-4o-mini",
+  base_url: "https://my-resource.openai.azure.com/openai/v1",
+  api_key: System.fetch_env!("AZURE_OPENAI_API_KEY"),
+  provider_options: [deployment: "support-assistant"]
+)
+agent = ExAgent.new(model: model, tools: tools)
+```
+
+The example uses Responses. With a Microsoft Entra token, pass
+`api_key: "Bearer " <> token` so stock sends the bearer header. A named
+Responses deployment uses the v1 API shown above or a Foundry endpoint.
+For a versioned endpoint, an instance can set `provider_options[:api_version]`.
+The resource, deployment and explicit API version are part of the saved model
+identity.
+
+**Vertex AI.** Set `GOOGLE_CLOUD_PROJECT` and optionally
+`GOOGLE_CLOUD_REGION` (default `"global"`). ReqLLM uses Application Default
+Credentials. An instance may pass `auth_token: token` and
+`provider_options: [project_id: project, region: region]`. ReqLLM also
+accepts `project_id`, `region`, `access_token` and `service_account_json`
+as keys in the host's `:req_llm, :google_vertex` configuration. Gemini uses
+`generateContent` and Claude uses `rawPredict`. The project, region and API
+model ID are bound to the history and to persisted approvals. Use `:tool`
+or `:prompted` for typed output. Vertex tool profiles reject model-request
+retry keys because stock omits the custom header on its streaming transport.
+
+Run `mix exagent.qualify --model azure:<catalogue-id>` when the deployment
+uses that ID, or `mix exagent.qualify --model google_vertex:<catalogue-id>`
+with the configured Vertex project and region. Azure accepts `--base-url`.
+Vertex and Bedrock derive their hosts in ReqLLM and reject that switch.
+Azure Chat and Responses and Vertex Gemini and Claude have loopback
+evidence for all seven cases. Live G3 qualification is pending.
+[Qualification checks](troubleshooting.md#qualify-a-model-endpoint)
+
 ### Amazon Bedrock Converse
 
 Bedrock resolves to `:text_v1`. ExAgent rejects function and output tools at
@@ -205,8 +253,12 @@ agent construction. The offline candidate was Claude 3 Haiku on the regional
 enveloped request and result kept their ID. Two calls with distinct IDs and
 identical arguments became one call. A duplicated `arguments` key became a
 valid-looking envelope, and the `server_tool_use` marker disappeared from both
-buffered responses and stream chunks. This prevents safe local execution and
-durable approval. Live qualification is pending. [AWS tool use block](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ToolUseBlock.html)
+buffered responses and stream chunks. The native Anthropic `InvokeModel` and
+`InvokeModelWithResponseStream` routes preserved both IDs in loopback. In
+buffered `InvokeModel`, two `arguments` keys with different values produced
+the same public call as a valid envelope with only one value. The lost
+evidence keeps Bedrock tools and durable tool approval disabled.
+[AWS tool use block](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ToolUseBlock.html)
 
 ## Choose the reasoning mode
 

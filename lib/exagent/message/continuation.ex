@@ -118,7 +118,7 @@ defmodule ExAgent.Message.Continuation do
         if Enum.sort(Map.keys(value)) != @v5_keys,
           do: raise(ArgumentError, "unknown continuation fields")
 
-        if routing, do: routing!(routing)
+        if routing, do: validate_routing!(provider, routing)
         Enum.each(details, &reasoning!/1)
         Enum.each(items, &item!/1)
         value
@@ -194,6 +194,37 @@ defmodule ExAgent.Message.Continuation do
   end
 
   def routing!(_), do: raise(ArgumentError, "invalid bounded OpenRouter routing")
+
+  defp validate_routing!(
+         "azure",
+         %{"deployment" => deployment, "api_version" => version, "api_model" => model} = routing
+       )
+       when map_size(routing) == 3 do
+    route_segments!([deployment, model])
+    if not is_nil(version), do: route_segments!([version])
+  end
+
+  defp validate_routing!(
+         "google_vertex",
+         %{"project_id" => project, "region" => region, "api_model" => model} = routing
+       )
+       when map_size(routing) == 3,
+       do: route_segments!([project, region, model])
+
+  defp validate_routing!(provider, _routing) when provider in ["azure", "google_vertex"],
+    do: raise(ArgumentError, "invalid regional or deployment routing")
+
+  defp validate_routing!(_provider, routing), do: routing!(routing)
+
+  defp route_segments!(segments) do
+    unless Enum.all?(segments, &route_segment?/1),
+      do: raise(ArgumentError, "invalid route segment")
+  end
+
+  def route_segment?(value) when is_binary(value) and byte_size(value) in 1..256,
+    do: Regex.match?(~r/\A[A-Za-z0-9][A-Za-z0-9_.:@-]*\z/, value)
+
+  def route_segment?(_), do: false
 
   defp validate_v1!(value) do
     case value do

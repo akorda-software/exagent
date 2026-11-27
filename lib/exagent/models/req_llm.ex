@@ -24,7 +24,9 @@ defmodule ExAgent.Models.ReqLLM do
   with `new/1` never reads the environment: pass `:api_key`, or Anthropic's
   `:auth_token` (an OAuth bearer that takes precedence over `:api_key`). A
   missing required key fails with `:missing_credentials` before IO. Stock
-  Ollama Chat Completions is credential-free.
+  Ollama Chat Completions is credential-free. Azure OpenAI also reads
+  `AZURE_OPENAI_API_KEY` and `AZURE_OPENAI_BASE_URL`. Vertex uses stock ADC or
+  the host's provider configuration and accepts an explicit `:auth_token`.
 
   ## Profiles
 
@@ -36,15 +38,18 @@ defmodule ExAgent.Models.ReqLLM do
   |---|---|---|---|---|
   | `:chat_tools_v1` | `:openai` with `openai_chat` | yes | yes | `:disabled` |
   | `:chat_tools_v1` | Ollama, LM Studio, vLLM, Groq, DeepSeek, Mistral and xAI Chat Completions | yes | no | `:disabled` |
+  | `:chat_tools_v1` | `:azure` with OpenAI Chat Completions | yes | no | `:disabled` |
   | `:openrouter_chat_tools_v1` | `:openrouter` | yes | no | both |
-  | `:openai_responses_v1` | `:openai`, wire `openai_responses` | yes | yes | both |
+  | `:openai_responses_v1` | `:openai` or Azure OpenAI, wire `openai_responses` | yes | yes | both |
   | `:anthropic_messages_v1` | `:anthropic` | yes | with catalogue `json.schema` | both |
-  | `:gemini_v1` | `:google` (Gemini API) | yes | no | both |
+  | `:anthropic_messages_v1` | `:google_vertex` Claude | yes | no | both |
+  | `:gemini_v1` | `:google` or `:google_vertex` Gemini | yes | no | both |
   | `:text_v1` | any other provider, or `:openai` without wire | buffered text only | no | catalogue default |
 
   Amazon Bedrock resolves to `:text_v1`. On the Converse route, stock ReqLLM
   1.31.0 can merge distinct tool calls and discard their execution ownership.
-  ExAgent rejects Bedrock tools at definition time.
+  Buffered native InvokeModel drops duplicate argument keys. ExAgent rejects
+  Bedrock tools at definition time.
 
   Cerebras resolves to `:text_v1` because stock rewrites constraints
   inside the wrapped argument schema.
@@ -237,7 +242,15 @@ defmodule ExAgent.Models.ReqLLM do
   alias Backend.Message, as: BackendMessage
   alias Backend.Message.ContentPart, as: Content
   alias Backend.Message.ReasoningDetails
-  alias ExAgent.Models.ReqLLM.{Citations, HistoryCodec, ReasoningPrefix, ResponsesPhase}
+
+  alias ExAgent.Models.ReqLLM.{
+    Citations,
+    CloudRoute,
+    HistoryCodec,
+    ReasoningPrefix,
+    ResponsesPhase
+  }
+
   alias ExAgent.Models.ReqLLMEnvelope, as: Envelope
   alias ExAgent.Models.ReqLLMPromptCache, as: PromptCache
 
@@ -265,6 +278,12 @@ defmodule ExAgent.Models.ReqLLM do
     openrouter: %{nil => :openrouter_chat_tools_v1, "openai_chat" => :openrouter_chat_tools_v1},
     anthropic: %{nil => :anthropic_messages_v1, "anthropic_messages" => :anthropic_messages_v1},
     google: %{nil => :gemini_v1},
+    azure:
+      Map.merge(@openai_chat_wires, %{
+        "openai_completion" => :chat_tools_v1,
+        "openai_responses" => :openai_responses_v1
+      }),
+    google_vertex: %{"gemini" => :gemini_v1, "anthropic_messages" => :anthropic_messages_v1},
     ollama: @openai_chat_wires,
     lmstudio: @openai_chat_wires,
     vllm: @openai_chat_wires,
@@ -555,10 +574,11 @@ defmodule ExAgent.Models.ReqLLM do
 
   def local_model_spec(_), do: :error
 
-  # Provider and declared wire surface only: model names never select a profile.
+  # Match the declared wire and the stock formatter's family dispatch where
+  # the provider does not declare a protocol for every model.
   defp catalogue_profile(resolved) do
     wires = Map.get(@catalogue_profiles, resolved.provider, %{})
-    Map.get(wires, wire(resolved), :text_v1)
+    Map.get(wires, CloudRoute.wire(resolved, wire(resolved)), :text_v1)
   end
 
   defp wire(resolved) do
@@ -735,8 +755,9 @@ defmodule ExAgent.Models.ReqLLM do
 
     if tools? and resolved.provider == :amazon_bedrock do
       raise ArgumentError,
-            "#{name} does not support tools: stock ReqLLM loses Bedrock Converse " <>
-              "argument envelope and tool identity evidence"
+            "#{name} does not support tools: stock ReqLLM loses Bedrock Converse and " <>
+              "native InvokeModel argument envelope evidence. " <>
+              "See https://hexdocs.pm/exagent/models-and-limits.html#amazon-bedrock-converse"
     end
 
     if tools? and not tools_supported?(model, resolved),
@@ -846,8 +867,7 @@ defmodule ExAgent.Models.ReqLLM do
   defp model_binding(%{profile: :text_v1}, _resolved), do: {:ok, nil}
 
   defp model_binding(model, resolved) do
-    endpoint = effective_endpoint(model, resolved)
-    validate_options!(model, endpoint)
+    route = request_route!(model, resolved)
 
     {:ok,
      %{
@@ -855,12 +875,12 @@ defmodule ExAgent.Models.ReqLLM do
        "adapter" => "req_llm",
        "provider" => to_string(resolved.provider),
        "model" => resolved.id,
-       "endpoint" => endpoint,
+       "endpoint" => route.base_url,
        "profile" => to_string(model.profile),
        "reasoning_mode" => to_string(model.reasoning_mode),
        "reasoning_effort" => model.reasoning_effort,
        "capabilities" => binding_capabilities(model, resolved),
-       "routing" => routing_identity(model)
+       "routing" => route.identity
      }}
   end
 
@@ -933,6 +953,10 @@ defmodule ExAgent.Models.ReqLLM do
 
   def canonical_binding(stored, _current), do: stored
 
+  defp effective_endpoint(%{profile: profile} = model, %{provider: :azure} = resolved)
+       when profile in [:chat_tools_v1, :openai_responses_v1],
+       do: CloudRoute.azure_endpoint(model, resolved)
+
   defp effective_endpoint(model, resolved) do
     {:ok, provider} = Backend.provider(resolved.provider)
     Backend.Provider.Options.effective_base_url(provider, resolved, base_url: model.base_url)
@@ -946,8 +970,7 @@ defmodule ExAgent.Models.ReqLLM do
       model = settle!(model)
       validate_provider_defaults!(resolved)
       validate_profile!(model, resolved)
-      {endpoint, request_endpoint} = endpoints(model, resolved)
-      validate_options!(model, request_endpoint)
+      route = request_route!(model, resolved)
 
       credential = credential!(model, resolved)
       validate_auth!(model, resolved)
@@ -968,13 +991,13 @@ defmodule ExAgent.Models.ReqLLM do
 
       opts =
         model
-        |> options!(resolved, settings, params, request_endpoint, definitions, credential)
+        |> options!(resolved, settings, params, route, definitions, credential)
         |> PromptCache.put_options(cache)
 
       {context, prefix, resets} =
         HistoryCodec.request_context!(
           messages,
-          history_target(model, resolved, endpoint),
+          history_target(model, resolved, route),
           model.foreign_history,
           definitions,
           opts
@@ -1010,7 +1033,7 @@ defmodule ExAgent.Models.ReqLLM do
 
             if Model.complete_finish?(response.finish_reason) do
               accepted =
-                response!(response, resolved, endpoint, model, params.output_mode, streamed?)
+                response!(response, resolved, route, model, params.output_mode, streamed?)
 
               {:ok, ReasoningPrefix.bind_response(accepted, prefix), model}
             else
@@ -1022,7 +1045,7 @@ defmodule ExAgent.Models.ReqLLM do
                    partial_response(
                      response,
                      resolved,
-                     endpoint,
+                     route,
                      model,
                      params.output_mode,
                      streamed?
@@ -1048,14 +1071,27 @@ defmodule ExAgent.Models.ReqLLM do
     {:req_llm_adapter, reason} -> {:error, %RequestError{provider: :req_llm, reason: reason}}
   end
 
+  defp request_route!(model, resolved) do
+    {endpoint, base_url} = endpoints(model, resolved)
+    validate_options!(model, resolved, base_url)
+    {options, identity} = CloudRoute.options!(model, resolved, base_url)
+
+    %{
+      endpoint: endpoint,
+      base_url: base_url,
+      provider_options: options,
+      identity: identity || routing_identity(model)
+    }
+  end
+
   # Use the history endpoint, which can differ from the request URL on 2.x Chat.
-  defp history_target(model, resolved, endpoint) do
+  defp history_target(model, resolved, route) do
     %{
       profile: model.profile,
       provider: resolved.provider,
       model: resolved.id,
-      endpoint: endpoint,
-      routing: routing_identity(model),
+      endpoint: route.endpoint,
+      routing: route.identity,
       reasoning_mode: model.reasoning_mode,
       reasoning_effort: model.reasoning_effort,
       reasoning_binding: reasoning_binding(model, resolved),
@@ -1072,6 +1108,12 @@ defmodule ExAgent.Models.ReqLLM do
 
   # The 2.x OpenAI Chat, OpenRouter and text paths keep their historical
   # endpoint identity. The new routes bind the effective endpoint they call.
+  defp endpoints(%{profile: profile, base_url: override}, %{provider: :google_vertex})
+       when profile in [:gemini_v1, :anthropic_messages_v1] do
+    if override, do: fail!({:unsupported_options, :base_url})
+    {nil, nil}
+  end
+
   defp endpoints(%{profile: profile} = model, %{provider: provider} = resolved)
        when profile in [:openai_responses_v1, :anthropic_messages_v1, :gemini_v1] or
               (profile == :chat_tools_v1 and provider != :openai) do
@@ -1120,8 +1162,8 @@ defmodule ExAgent.Models.ReqLLM do
 
   defp finish_reason(_profile, response), do: response.finish_reason
 
-  defp partial_response(response, resolved, endpoint, model, output_mode, streamed?) do
-    response!(response, resolved, endpoint, model, output_mode, streamed?)
+  defp partial_response(response, resolved, route, model, output_mode, streamed?) do
+    response!(response, resolved, route, model, output_mode, streamed?)
   rescue
     _ -> usage_only_response(response, model, resolved)
   catch
@@ -1262,8 +1304,11 @@ defmodule ExAgent.Models.ReqLLM do
   defp native_supported?(%{profile: :openai_responses_v1} = model, resolved),
     do: tools_supported?(model, resolved)
 
-  defp native_supported?(%{profile: :anthropic_messages_v1} = model, resolved),
-    do: tools_supported?(model, resolved) and caps(resolved, [:json, :schema]) == true
+  defp native_supported?(
+         %{profile: :anthropic_messages_v1} = model,
+         %{provider: :anthropic} = resolved
+       ),
+       do: tools_supported?(model, resolved) and caps(resolved, [:json, :schema]) == true
 
   defp native_supported?(_, _), do: false
 
@@ -1425,6 +1470,18 @@ defmodule ExAgent.Models.ReqLLM do
        when source in [:instance, :environment],
        do: nil
 
+  defp credential!(%{profile: profile}, %{provider: :google_vertex})
+       when profile in [:gemini_v1, :anthropic_messages_v1],
+       do: nil
+
+  defp credential!(%{credentials: :environment, profile: profile}, %{provider: :azure})
+       when profile in [:chat_tools_v1, :openai_responses_v1] do
+    case CloudRoute.azure_environment_key() do
+      key when is_binary(key) and key != "" -> {:api_key, key}
+      _ -> missing_environment_key!("AZURE_OPENAI_API_KEY")
+    end
+  end
+
   defp credential!(%{credentials: :environment, api_key: nil, auth_token: nil}, resolved) do
     found =
       try do
@@ -1438,18 +1495,21 @@ defmodule ExAgent.Models.ReqLLM do
         {:api_key, key}
 
       _ ->
-        # Name the variable consulted, never a value.
-        fail!(%RequestError{
-          provider: :req_llm,
-          reason: :missing_credentials,
-          body: %{"env_var" => Backend.Keys.env_var_name(resolved.provider)}
-        })
+        missing_environment_key!(Backend.Keys.env_var_name(resolved.provider))
     end
   end
 
   defp credential!(_, _), do: fail!(:missing_credentials)
 
-  defp validate_options!(model, endpoint) do
+  defp missing_environment_key!(env_var) do
+    fail!(%RequestError{
+      provider: :req_llm,
+      reason: :missing_credentials,
+      body: %{"env_var" => env_var}
+    })
+  end
+
+  defp validate_options!(model, resolved, endpoint) do
     unless is_integer(model.total_timeout) and model.total_timeout in 1..@max_total_timeout,
       do: fail!({:invalid_option, :total_timeout})
 
@@ -1466,7 +1526,11 @@ defmodule ExAgent.Models.ReqLLM do
     unless model.foreign_history in [:reject, :portable],
       do: fail!({:invalid_option, :foreign_history})
 
-    allow_keys!(model.provider_options, allowed_provider_options(model), :provider_options)
+    allow_keys!(
+      model.provider_options,
+      allowed_provider_options(model, resolved),
+      :provider_options
+    )
 
     if model.profile == :openai_responses_v1 and
          Keyword.get(model.provider_options, :store, false) != false,
@@ -1487,19 +1551,27 @@ defmodule ExAgent.Models.ReqLLM do
     end
   end
 
-  defp allowed_provider_options(%{profile: :openrouter_chat_tools_v1}),
+  defp allowed_provider_options(%{profile: profile} = model, %{provider: :azure})
+       when profile in [:chat_tools_v1, :openai_responses_v1],
+       do: [:deployment, :api_version] ++ allowed_provider_options(model, nil)
+
+  defp allowed_provider_options(%{profile: profile}, %{provider: :google_vertex})
+       when profile in [:gemini_v1, :anthropic_messages_v1],
+       do: [:project_id, :region]
+
+  defp allowed_provider_options(%{profile: :openrouter_chat_tools_v1}, _),
     do: [:openrouter_provider, :app_title, :app_referer]
 
-  defp allowed_provider_options(%{profile: :anthropic_messages_v1}),
+  defp allowed_provider_options(%{profile: :anthropic_messages_v1}, _),
     do: [:anthropic_version, :stop_sequences]
 
-  defp allowed_provider_options(%{profile: :openai_responses_v1}),
+  defp allowed_provider_options(%{profile: :openai_responses_v1}, _),
     do: [:store, :reasoning_summary]
 
-  defp allowed_provider_options(%{profile: :text_v1}),
+  defp allowed_provider_options(%{profile: :text_v1}, _),
     do: [:anthropic_version, :anthropic_top_k, :stop_sequences, :store]
 
-  defp allowed_provider_options(_), do: []
+  defp allowed_provider_options(_, _), do: []
 
   defp valid_reasoning_summary?(model) do
     case Keyword.fetch(model.provider_options, :reasoning_summary) do
@@ -1539,8 +1611,19 @@ defmodule ExAgent.Models.ReqLLM do
          ))
   end
 
+  defp validate_auth!(%{profile: profile, auth_token: nil, api_key: key}, %{
+         provider: :google_vertex
+       })
+       when profile in [:gemini_v1, :anthropic_messages_v1] and not is_nil(key),
+       do: fail!({:unsupported, :api_key})
+
   defp validate_auth!(%{auth_token: nil}, _), do: :ok
   defp validate_auth!(_, %{provider: :anthropic}), do: :ok
+
+  defp validate_auth!(%{profile: profile}, %{provider: :google_vertex})
+       when profile in [:gemini_v1, :anthropic_messages_v1],
+       do: :ok
+
   defp validate_auth!(_, _), do: fail!({:unsupported, :auth_token})
 
   defp allow_keys!(opts, allowed, kind) do
@@ -1555,7 +1638,7 @@ defmodule ExAgent.Models.ReqLLM do
   defp strict_tool?(%{profile: :openai_responses_v1}, wire), do: Envelope.strict?(wire)
   defp strict_tool?(_model, _wire), do: false
 
-  defp options!(model, resolved, settings, params, endpoint, definitions, credential) do
+  defp options!(model, resolved, settings, params, route, definitions, credential) do
     unless settings.extra == %{}, do: fail!({:unsupported_options, :extra})
 
     if Enum.any?(params.function_tools, &match?(%ExAgent.Tool{result_mode: :multimodal}, &1)) and
@@ -1566,7 +1649,8 @@ defmodule ExAgent.Models.ReqLLM do
          not tools_supported?(model, resolved),
        do: fail!({:unsupported, :tools})
 
-    provider_options = provider_options!(model, resolved, params)
+    provider_options = provider_options!(model, resolved, params, route.provider_options)
+    receive_timeout = receive_timeout!(settings.timeout, model.http_options, params.deadline)
 
     tools =
       Enum.map(params.function_tools ++ params.output_tools, fn tool ->
@@ -1579,9 +1663,9 @@ defmodule ExAgent.Models.ReqLLM do
         )
       end)
 
-    (auth_options(credential) ++
+    (auth_options(credential, resolved.provider) ++
        [
-         base_url: endpoint,
+         base_url: route.base_url,
          tools: tools,
          tool_choice: tool_choice(model, params),
          max_retries: 0,
@@ -1589,13 +1673,13 @@ defmodule ExAgent.Models.ReqLLM do
          json_repair: false,
          on_unsupported: :error,
          provider_options: provider_options,
-         req_http_options: retry_http_options!(model, resolved, params),
+         req_http_options: http_options!(model, resolved, params, receive_timeout),
          max_tokens: settings.max_tokens,
          temperature: settings.temperature,
          top_p: settings.top_p,
          presence_penalty: settings.presence_penalty,
          frequency_penalty: settings.frequency_penalty,
-         receive_timeout: receive_timeout!(settings.timeout, model.http_options, params.deadline)
+         receive_timeout: receive_timeout
        ])
     |> Enum.reject(fn {_, value} -> is_nil(value) end)
     |> reasoning_options!(model, resolved, settings)
@@ -1749,20 +1833,20 @@ defmodule ExAgent.Models.ReqLLM do
 
   defp reasoning_options!(options, _, _, _), do: options
 
-  defp provider_options!(model, resolved, params) do
+  defp provider_options!(model, resolved, params, options) do
     # Stateless Responses: no stored conversation and, for reasoning models,
     # the encrypted reasoning that replaces it.
     base =
       cond do
         model.profile != :openai_responses_v1 ->
-          model.provider_options
+          options
 
         reasoning?(resolved) ->
           [store: false, include: ["reasoning.encrypted_content"]] ++
-            Keyword.take(model.provider_options, [:reasoning_summary])
+            Keyword.take(options, [:reasoning_summary, :deployment, :api_version])
 
         true ->
-          [store: false]
+          [store: false] ++ Keyword.take(options, [:deployment, :api_version])
       end
 
     base =
@@ -1904,28 +1988,38 @@ defmodule ExAgent.Models.ReqLLM do
     Enum.reduce(children, {optional, unions}, &anthropic_complexity/2)
   end
 
-  defp retry_http_options!(model, resolved, params) do
+  defp http_options!(model, resolved, params, receive_timeout) do
     http = model.http_options |> Keyword.delete(:receive_timeout) |> Keyword.put(:redirect, false)
+
+    # Vertex's buffered provider reads the Req timeout from this option list.
+    http =
+      if resolved.provider == :google_vertex,
+        do: Keyword.put(http, :receive_timeout, receive_timeout),
+        else: http
 
     case params.idempotency_key do
       nil ->
         http
 
       key ->
-        unless tools_supported?(model, resolved) and ExAgent.Continuation.Retry.key?(key),
-          do: fail!({:unsupported, :idempotency_transport})
+        # Stock Vertex drops custom streaming headers. Preflight does not
+        # select a transport, so it cannot promise to send a retry key.
+        unless resolved.provider != :google_vertex and tools_supported?(model, resolved) and
+                 ExAgent.Continuation.Retry.key?(key),
+               do: fail!({:unsupported, :idempotency_transport})
 
         Keyword.put(http, :headers, [{"idempotency-key", key}])
     end
   end
 
-  defp auth_options({:api_key, key}), do: [api_key: key]
-  defp auth_options({:auth_token, token}), do: [auth_mode: :oauth, access_token: token]
-  defp auth_options(nil), do: []
+  defp auth_options({:api_key, key}, _), do: [api_key: key]
+  defp auth_options({:auth_token, token}, :google_vertex), do: [access_token: token]
+  defp auth_options({:auth_token, token}, _), do: [auth_mode: :oauth, access_token: token]
+  defp auth_options(nil, _), do: []
 
   # --- response projection ---------------------------------------------------
 
-  defp response!(response, resolved, endpoint, model, output_mode, streamed?) do
+  defp response!(response, resolved, route, model, output_mode, streamed?) do
     if output_mode == :native and Backend.Response.refusals(response) != [],
       do: fail!({:unsupported, :refused_output})
 
@@ -1987,10 +2081,10 @@ defmodule ExAgent.Models.ReqLLM do
       "profile" => to_string(model.profile),
       "provider" => to_string(resolved.provider),
       "model" => resolved.id,
-      "endpoint" => endpoint,
+      "endpoint" => route.endpoint,
       "reasoning_mode" => to_string(model.reasoning_mode),
       "reasoning_effort" => model.reasoning_effort,
-      "routing" => routing_identity(model),
+      "routing" => route.identity,
       "arguments_codec" => if(tools?, do: Envelope.codec()),
       "message_metadata" => Continuation.metadata!(message_metadata(model, message, responses?)),
       "reasoning_details" => reasoning_details!(model, message),

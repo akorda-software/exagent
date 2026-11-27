@@ -66,7 +66,8 @@ defmodule ExAgent.Test.MCPHTTPServer do
 
     {:ok, {_, port}} = :inet.sockname(socket)
     server = self()
-    acceptor = spawn_link(fn -> accept(socket, server) end)
+    tls = Keyword.get(opts, :tls_options)
+    acceptor = spawn_link(fn -> accept(socket, server, tls) end)
 
     {:ok,
      %{
@@ -114,29 +115,30 @@ defmodule ExAgent.Test.MCPHTTPServer do
     Enum.each(state.workers, &Process.exit(&1, :kill))
   end
 
-  defp accept(listener, server) do
+  defp accept(listener, server, tls) do
     case :gen_tcp.accept(listener) do
       {:ok, socket} ->
         worker =
           spawn(fn ->
             receive do
-              {:socket, sock} -> connection(sock, server)
+              {:socket, sock} -> connection(sock, server, tls)
             end
           end)
 
         :ok = GenServer.call(server, {:worker, worker})
         :ok = :gen_tcp.controlling_process(socket, worker)
         send(worker, {:socket, socket})
-        accept(listener, server)
+        accept(listener, server, tls)
 
       {:error, :closed} ->
         :ok
     end
   end
 
-  defp connection(socket, server) do
+  defp connection(socket, server, tls) do
     try do
-      {:ok, head, rest} = headers(socket, "")
+      {:ok, {transport, socket} = connection} = connect(socket, tls)
+      {:ok, head, rest} = headers(connection, "")
       [request_line | header_lines] = String.split(head, "\r\n")
       [method, path, version] = String.split(request_line, " ")
 
@@ -147,7 +149,7 @@ defmodule ExAgent.Test.MCPHTTPServer do
         end)
 
       length = String.to_integer(Map.get(headers, "content-length", "0"))
-      {:ok, body} = body(socket, rest, length)
+      {:ok, body} = body(connection, rest, length)
 
       request = %{
         method: method,
@@ -164,42 +166,68 @@ defmodule ExAgent.Test.MCPHTTPServer do
       }
 
       response = GenServer.call(server, {:request, request, self()})
-      respond(socket, response)
+
+      try do
+        respond(connection, response)
+      after
+        transport.close(socket)
+      end
     after
       :gen_tcp.close(socket)
       send(server, {:socket_closed, self()})
     end
   end
 
-  defp headers(socket, bytes) do
+  defp connect(socket, nil), do: {:ok, {:gen_tcp, socket}}
+
+  # Finch makes a real CONNECT to this listener for regional HTTPS providers.
+  # The TLS connection ends here and is never forwarded to the requested host.
+  defp connect(socket, tls) do
+    with {:ok, "CONNECT " <> _, ""} <- headers({:gen_tcp, socket}, ""),
+         :ok <- :gen_tcp.send(socket, "HTTP/1.1 200 Connection Established\r\n\r\n"),
+         {:ok, socket} <- :ssl.handshake(socket, tls, 5_000) do
+      {:ok, {:ssl, socket}}
+    end
+  end
+
+  defp headers({transport, socket} = connection, bytes) do
     case :binary.split(bytes, "\r\n\r\n") do
       [head, rest] ->
         {:ok, head, rest}
 
       [_] ->
-        with {:ok, chunk} <- :gen_tcp.recv(socket, 0, 5_000), do: headers(socket, bytes <> chunk)
+        with {:ok, chunk} <- transport.recv(socket, 0, 5_000),
+             do: headers(connection, bytes <> chunk)
     end
   end
 
   defp body(_, bytes, length) when byte_size(bytes) >= length,
     do: {:ok, binary_part(bytes, 0, length)}
 
-  defp body(socket, bytes, length) do
-    with {:ok, chunk} <- :gen_tcp.recv(socket, 0, 5_000), do: body(socket, bytes <> chunk, length)
+  defp body({transport, socket} = connection, bytes, length) do
+    with {:ok, chunk} <- transport.recv(socket, 0, 5_000),
+         do: body(connection, bytes <> chunk, length)
   end
 
-  defp respond(socket, :hold) do
-    :inet.setopts(socket, active: :once)
+  defp respond({transport, socket} = connection, :hold) do
+    control = if transport == :gen_tcp, do: :inet, else: :ssl
+    control.setopts(socket, active: :once)
 
     receive do
       {:response, response} ->
-        :inet.setopts(socket, active: false)
-        respond(socket, response)
+        control.setopts(socket, active: false)
+        respond(connection, response)
 
       {:tcp_closed, ^socket} ->
         :ok
 
       {:tcp_error, ^socket, _} ->
+        :ok
+
+      {:ssl_closed, ^socket} ->
+        :ok
+
+      {:ssl_error, ^socket, _} ->
         :ok
     after
       10_000 -> :ok
@@ -210,40 +238,47 @@ defmodule ExAgent.Test.MCPHTTPServer do
 
   # Run a real Plug request on the connection worker. The listener stays
   # available for the authenticated second POST of an elicitation exchange.
-  defp respond(socket, {:plug, fun}) do
+  defp respond({:gen_tcp, socket} = connection, {:plug, fun}) do
     case fun.(socket) do
       :chunked -> :gen_tcp.send(socket, "0\r\n\r\n")
-      response -> respond(socket, response)
+      response -> respond(connection, response)
     end
   end
 
-  defp respond(socket, {:stream, chunks, tail}) do
+  defp respond(connection, {:stream, chunks, tail}),
+    do: respond(connection, {:stream, "text/event-stream", chunks, tail})
+
+  defp respond({transport, socket} = connection, {:stream, content_type, chunks, tail}) do
     :ok =
-      :gen_tcp.send(
+      transport.send(
         socket,
-        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n"
+        response_head(200, [
+          {"content-type", content_type},
+          {"transfer-encoding", "chunked"},
+          {"connection", "close"}
+        ])
       )
 
     Enum.each(chunks, fn chunk ->
-      :gen_tcp.send(socket, [Integer.to_string(byte_size(chunk), 16), "\r\n", chunk, "\r\n"])
+      transport.send(socket, [Integer.to_string(byte_size(chunk), 16), "\r\n", chunk, "\r\n"])
     end)
 
-    if tail == :hold, do: respond(socket, :hold), else: :gen_tcp.send(socket, "0\r\n\r\n")
+    if tail == :hold, do: respond(connection, :hold), else: transport.send(socket, "0\r\n\r\n")
   end
 
-  defp respond(socket, {:informational, blocks, final}) do
+  defp respond({transport, socket} = connection, {:informational, blocks, final}) do
     :ok =
-      :gen_tcp.send(
+      transport.send(
         socket,
         Enum.map(blocks, fn {status, headers} -> response_head(status, headers) end)
       )
 
-    respond(socket, final)
+    respond(connection, final)
   end
 
-  defp respond(socket, {status, headers, body}) do
+  defp respond({transport, socket}, {status, headers, body}) do
     headers = headers ++ [{"content-length", to_string(byte_size(body))}, {"connection", "close"}]
-    :gen_tcp.send(socket, [response_head(status, headers), body])
+    transport.send(socket, [response_head(status, headers), body])
   end
 
   defp response_head(status, headers) do
