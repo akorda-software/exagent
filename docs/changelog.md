@@ -95,9 +95,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   attempts, tools, approval actors and reconciliation receipts. Candidate
   `Continuation.get/3` option `:timeline` reads the projection from one
   revision, with qualified usage and optional redacted history.
+  Frame3 child pauses include their delegation path and the retained state
+  of approvals, deferred calls and MCP forms. Bound resolution receipts
+  keep a deferred pause visible after the tool result replaces it.
   Candidate `:inspector_actions` opts in to forking from saved turns and
-  exporting a settled C7 agent run as a redacted Eval case and cassette.
-  The host authorizes each action over the selected Store and namespace.
+  exporting a supported root-only C7 run as a redacted Eval case and
+  cassette. Both actions reject unconfirmed effects in the selected run,
+  including in a child. The host authorizes the selected Store and namespace.
   [Migration](guides/migration.md#enable-the-run-inspector)
 
 - Candidate `mix exagent.eval.capture --run ID --suite NAME` and

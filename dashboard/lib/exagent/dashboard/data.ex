@@ -462,9 +462,19 @@ defmodule ExAgent.Dashboard.Data do
       run_id: show(event.run_id),
       request_id: show(event.request_id),
       occurred_at: time(event.occurred_at),
-      payload: short(event.payload)
+      payload: short(event_payload(event.payload))
     }
   end
+
+  defp event_payload(%{pending: pending} = payload) when is_list(pending),
+    do: %{payload | pending: Enum.map(pending, &event_payload/1)}
+
+  defp event_payload(%{delegation_path: path} = payload) when is_list(path) do
+    safe_path = Enum.map(path, &Map.take(&1, [:parent_run_id, :run_id, :tool_name, :call_ref]))
+    %{payload | delegation_path: safe_path}
+  end
+
+  defp event_payload(payload), do: payload
 
   ## Scoped Store inventories
 

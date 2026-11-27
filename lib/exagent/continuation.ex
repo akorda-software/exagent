@@ -555,12 +555,24 @@ defmodule ExAgent.Continuation do
   request ID, model reference and qualified usage, tool entries include
   their opaque call reference and effect state, and approvals include the
   tool, call reference, rule, status, actor and decision time when available.
+  Frame3 child entries carry a `:delegation_path` from the root with a run ID,
+  parent run ID, tool name and opaque call reference per hop. Approvals keep
+  `:pending`, `:approved`, `:edited` or `:denied` as their status.
+  Child deferrals have `kind: :deferred`, a `:deferral_kind` of `:external`,
+  `:timer` or `:input`, and `:mcp_input?` for a bound MCP form. Their status
+  is `:pending`, `:supplied`, `:uncertain` or `:reconciled`, or `:cancelled`
+  or `:expired` if closed without a reply. Each retained MCP round has its
+  own entry. Timers include `:wake_at` in UTC milliseconds. Recorded replies
+  include the actor and resolution revision when available.
   Nil fields mean the journal provides no evidence for that value.
   `:reconciliations` list retained reconciliation receipts by revision, with
-  their operation and actor. Receipts without an effect binding are run-level
-  evidence. Steps order entries within a run, with no clock ordering implied
-  for parallel calls or across children. Prompts, arguments, results and
-  provider call IDs are excluded from these entries. The projection defaults to off.
+  their operation and actor. A receipt linked to a child tool also includes its
+  call reference and delegation path. Older receipts provide run-level
+  evidence. A historical deferral row needs the retained paused outcome or
+  a bound receipt. Steps order entries within a run. The entries carry
+  metadata only. Prompts,
+  arguments, results, form bodies and provider call IDs stay private.
+  The projection defaults to off.
 
   Pass `timeline: {:redact, {module, function, extra_args}}` to also add
   `:history` for the retained root turn. The redactor receives `:history`

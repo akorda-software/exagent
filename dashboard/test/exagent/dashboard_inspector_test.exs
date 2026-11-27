@@ -4,10 +4,14 @@ defmodule ExAgent.DashboardInspectorTest do
   import Phoenix.LiveViewTest
 
   alias ExAgent.{Continuation, Coordination, Eval, Message, Permissions, Server, Store, Tool}
+  alias ExAgent.Continuation.{ApprovalRequest, DeferredCall}
+  alias ExAgent.Dashboard.{Data, InspectorActions}
   alias ExAgent.DashboardTest.InspectorFixture
+  alias ExAgent.MCP.{Client, Modern}
   alias ExAgent.Message.{Part, Request, Response, Usage}
   alias ExAgent.Models.Test
   alias ExAgent.Server.Snapshot
+  alias ExAgent.Test.MCPHTTPServer, as: Peer
 
   @endpoint ExAgent.DashboardTest.Endpoint
   @dom "#exagent-inspector"
@@ -16,6 +20,16 @@ defmodule ExAgent.DashboardInspectorTest do
   @result "private-inspector-result"
   @answer "private-inspector-answer"
   @provider_id "private-inspector-provider-id"
+  @deferred_meta "private-inspector-external-job-id"
+  @form_prompt "private-inspector-form-question"
+  @form_state "private-inspector-form-state"
+  @form_answer "private-inspector-form-answer"
+  @form_schema %{
+    "type" => "object",
+    "properties" => %{"value" => %{"type" => "string"}},
+    "required" => ["value"]
+  }
+  @form_responses %{"form" => %{"action" => "accept", "content" => %{"value" => @form_answer}}}
   @operator "operator-42"
   @action "exagent_inspector_action"
 
@@ -52,6 +66,26 @@ defmodule ExAgent.DashboardInspectorTest do
 
   @tag :postgres
   test("the mounted inspector follows a C7 run in PostgreSQL", ctx, do: assert_c7_journey(ctx))
+
+  test "the inspector follows delegated approval, deferral and MCP rounds in ETS", ctx do
+    assert_delegated_pauses(ctx)
+  end
+
+  @tag :postgres
+  test "the inspector follows delegated approval, deferral and MCP rounds in PostgreSQL", ctx do
+    assert_delegated_pauses(ctx)
+  end
+
+  @tag :tmp_dir
+  test "inspector actions reject a cut through an uncertain child in ETS", ctx do
+    assert_uncertain_child(ctx)
+  end
+
+  @tag :postgres
+  @tag :tmp_dir
+  test "inspector actions reject a cut through an uncertain child in PostgreSQL", ctx do
+    assert_uncertain_child(ctx)
+  end
 
   @tag :tmp_dir
   test("forks and exports an authorized C7 run in ETS", ctx, do: assert_actions_journey(ctx))
@@ -508,6 +542,296 @@ defmodule ExAgent.DashboardInspectorTest do
     assert journal_bytes(ctx.durability, record_id) == original_bytes
   end
 
+  defp assert_delegated_pauses(ctx) do
+    id = "delegated-pauses"
+    deferred = %{deferred_tool(self()) | requires_approval: true}
+    {peer, mcp} = mcp_tool()
+
+    leaf =
+      ExAgent.new(
+        model: %Test{
+          script: [
+            call(deferred.name, %{"value" => @args}),
+            call(mcp.name, %{"value" => @args}),
+            @answer
+          ]
+        },
+        tools: [deferred, mcp]
+      )
+
+    agent = leaf |> delegate("delegate_inner") |> delegate("delegate_outer")
+    owner = owner(ctx, id, agent, continuation(ctx.durability))
+    opts = [child_events: :all]
+    assert {:ok, %{status: :paused, run_id: root}} = Server.chat(owner, @prompt, opts)
+
+    assert {:ok, [%ApprovalRequest{delegation_path: path, run_id: child} = approval]} =
+             Server.pending(owner)
+
+    assert [
+             %{parent_run_id: ^root, run_id: middle, tool_name: "delegate_outer"},
+             %{parent_run_id: middle, run_id: ^child, tool_name: "delegate_inner"}
+           ] = path
+
+    safe_path = Enum.map(path, &Map.delete(&1, :call_id))
+
+    assert [%{status: :pending, delegation_path: ^safe_path}] =
+             timeline_entries(ctx, id, :approval)
+
+    {:ok, view, _} = action_view(ctx)
+    assert_no_private(inspect_row(view, id))
+    refute has_element?(view, "#exagent-inspector-history")
+    assert_pause(view, :approval, "Approval", "pending", path)
+    refute has_element?(view, action_selector())
+    refute_received :deferred_tool_invoked
+
+    pid = owner |> :erlang.pid_to_list() |> List.to_string() |> URI.encode_www_form()
+    {:ok, live_view, _} = live(ctx.conn, "/dashboard/inspector?entry=#{pid}")
+    live_view |> element("button", "Inspect live runs") |> render_click()
+    assert_pause(live_view, :approval, "Approval requested", "pending", path)
+    assert_no_private(render(live_view))
+
+    assert {:ok, %{continuation: ready}} =
+             Server.decide(owner, approval, :approve, actor: :reviewer, authorize: &authorize/3)
+
+    assert {:ok, %{status: :paused, run_id: ^root}} = Server.resume(owner, ready, opts)
+    assert_received :deferred_tool_invoked
+
+    assert {:ok, [%DeferredCall{kind: :external, delegation_path: ^path} = call]} =
+             Server.pending(owner)
+
+    send(view.pid, :refresh)
+    assert_pause(view, :approval, "Approval", "Decided · approved", path)
+    assert_pause(view, :deferred, "Deferred call", "pending", path)
+
+    assert {:ok, %{continuation: ready}} =
+             Server.supply_result(owner, call, {:succeeded, @result}, supply_options(deferred))
+
+    send(view.pid, :refresh)
+    assert_pause(view, :deferred, "Deferred call", "supplied", path)
+    assert {:ok, %{status: :paused, run_id: ^root}} = Server.resume(owner, ready, opts)
+    send(view.pid, :refresh)
+    assert_pause(view, :deferred, "Deferred call", "supplied", path)
+    assert_pause(view, :deferred, "MCP form", "pending", path)
+
+    assert {:ok, [%DeferredCall{kind: :input, delegation_path: ^path} = first]} =
+             Server.pending(owner)
+
+    assert {:ok, %{continuation: ready}} =
+             Server.supply_result(owner, first, {:input, @form_responses}, supply_options(mcp))
+
+    send(view.pid, :refresh)
+    assert_pause(view, :deferred, "MCP form", "supplied", path)
+    assert {:ok, %{status: :paused, run_id: ^root}} = Server.resume(owner, ready, opts)
+
+    assert [
+             %{status: :supplied, call_ref: ref, delegation_path: ^safe_path},
+             %{status: :pending, call_ref: ref, delegation_path: ^safe_path}
+           ] = Enum.filter(timeline_entries(ctx, id, :deferred), & &1.mcp_input?)
+
+    assert {:ok, [%DeferredCall{kind: :input, delegation_path: ^path} = second]} =
+             Server.pending(owner)
+
+    assert {:ok, %{continuation: ready}} =
+             Server.supply_result(owner, second, {:input, @form_responses}, supply_options(mcp))
+
+    assert {:ok, %{status: :succeeded, run_id: ^root}} = Server.resume(owner, ready, opts)
+    assert :ok = stop_supervised(id)
+
+    assert Enum.map(timeline_entries(ctx, id, :deferred), & &1.status) ==
+             List.duplicate(:supplied, 3)
+
+    calls =
+      for %{json: %{"method" => "tools/call", "params" => params}} <- Peer.journal(peer),
+          do: params
+
+    assert [nil, @form_responses, @form_responses] = Enum.map(calls, & &1["inputResponses"])
+    refute_received :deferred_tool_invoked
+
+    send(view.pid, :refresh)
+    assert has_element?(view, action_selector(), "Fork after this turn")
+    refute has_element?(view, action_selector(), "Save as Eval case")
+    assert_no_private(render(view))
+    assert click_action(view, "Fork after this turn") =~ "Created conversation"
+
+    {:ok, redacted, _} = live(ctx.conn, "/dashboard/inspector_redacted?nav=continuations")
+    html = inspect_row(redacted, id)
+    assert html =~ "filtered history"
+    assert html =~ "MCP form"
+    assert_no_private(html)
+  end
+
+  defp assert_uncertain_child(ctx) do
+    id = "uncertain-child"
+    deferred = deferred_tool(self())
+
+    leaf =
+      ExAgent.new(
+        model: %Test{script: [call(deferred.name, %{"value" => @args}), @answer]},
+        tools: [deferred]
+      )
+
+    agent = delegate(leaf, "delegate")
+    owner = owner(ctx, id, agent, continuation(ctx.durability))
+    assert {:ok, %{status: :paused, run_id: root}} = Server.chat(owner, @prompt)
+    assert_received :deferred_tool_invoked
+
+    assert {:ok, [%DeferredCall{run_id: child, delegation_path: path} = call]} =
+             Server.pending(owner)
+
+    {:ok, view, _} = action_view(ctx)
+    assert_no_private(inspect_row(view, id))
+    assert_pause(view, :deferred, "Deferred call", "pending", path)
+
+    assert {:ok, %{status: :uncertain}} =
+             Server.decide(owner, :run, :cancel, admin(call, "cancel-delegation", :reviewer))
+
+    send(view.pid, :refresh)
+    assert_pause(view, :deferred, "Deferred call", "uncertain", path)
+    refute has_element?(view, action_selector())
+
+    assert {:ok, %{status: :uncertain, effects: effects} = before} =
+             Continuation.get(ctx.store, id)
+
+    assert [%{kind: :tool, run_id: ^child, effect_id: effect_id}] =
+             Enum.filter(effects, &(&1.state == :uncertain))
+
+    capture_target(agent, ctx.tmp_dir)
+    source = Map.take(before, [:kind, :record_id, :run_id, :revision])
+    target = %{namespace: ctx.ns, id: id}
+    %{inspector_actions: actions} = Data.config!(%{config: :inspector_actions})
+
+    assert {:error, :open_effects} =
+             InspectorActions.run(
+               actions,
+               ctx.store,
+               target,
+               source,
+               @operator,
+               {{:fork, root}, "unsafe"}
+             )
+
+    assert {:error, :unconfirmed_terminal} =
+             InspectorActions.run(
+               actions,
+               ctx.store,
+               target,
+               source,
+               @operator,
+               {{:export, root}, "unsafe"}
+             )
+
+    assert {:error, :not_found} = Store.load_agent_snapshot(ctx.store, "fork_unsafe")
+    assert [] = File.ls!(ctx.tmp_dir)
+    assert {:ok, ^before} = Continuation.get(ctx.store, id)
+
+    assert {:ok, %{status: :cancelled}} =
+             Continuation.reconcile(
+               ctx.store,
+               id,
+               effect_id,
+               %{"status" => "succeeded", "data" => @result},
+               admin(before, "reconcile-delegation", :reconciler)
+             )
+
+    send(view.pid, :refresh)
+    assert_pause(view, :deferred, "Deferred call", "reconciled", path)
+    assert_pause(view, :reconciliation, "Reconciliation", "Reconciled", path)
+    assert_no_private(render(view))
+    refute_received :deferred_tool_invoked
+  end
+
+  defp timeline_entries(ctx, id, kind) do
+    assert {:ok, %{timeline: timeline}} = Continuation.get(ctx.store, id, timeline: true)
+    assert_no_private(inspect(timeline, limit: :infinity, printable_limit: :infinity))
+    Enum.filter(timeline.entries, &(&1.kind == kind))
+  end
+
+  defp assert_pause(view, kind, label, status, path) do
+    html = view |> element("#{@dom} li[data-kind=#{kind}]", label) |> render()
+    assert html =~ "Delegation path"
+    assert html =~ ~s(<span class="ml-2">#{status}</span>)
+    for hop <- path, do: assert(html =~ "#{hop.tool_name} (#{hop.call_ref}) → #{hop.run_id}")
+    assert_no_private(html)
+  end
+
+  defp deferred_tool(parent) do
+    %{
+      effect_tool(fn _, _ ->
+        send(parent, :deferred_tool_invoked)
+        {:defer, %{"job_id" => @deferred_meta}}
+      end)
+      | requires_deferral: true
+    }
+  end
+
+  defp delegate(child, name) do
+    tool = Coordination.delegation_tool(child, name: name, continuation: refs(name))
+    model = %Test{script: [call(tool.name, %{"prompt" => @prompt}), @answer]}
+    ExAgent.new(model: model, tools: [tool])
+  end
+
+  defp mcp_tool do
+    peer = start_supervised!({Peer, owner: self(), handler: &mcp_reply/1})
+
+    binding = %{
+      endpoint: %{"id" => "forms", "version" => "1"},
+      principal: %{"id" => "inspector", "version" => "1"}
+    }
+
+    client =
+      start_supervised!(
+        {Client,
+         transport: :streamable_http,
+         url: Peer.url(peer),
+         continuation_binding: binding,
+         headers_provider: fn _ -> {:ok, binding.principal, []} end}
+      )
+
+    assert {:ok, [tool]} = Client.tools(client)
+    {peer, tool}
+  end
+
+  defp mcp_reply(%{json: %{"method" => "server/discover", "id" => id}}) do
+    Peer.json(
+      id,
+      Modern.result(%{
+        "supportedVersions" => [Modern.version()],
+        "capabilities" => %{"tools" => %{}}
+      })
+    )
+  end
+
+  defp mcp_reply(%{json: %{"method" => "tools/list", "id" => id}}) do
+    Peer.json(
+      id,
+      Modern.result(%{"tools" => [%{"name" => "review_form", "inputSchema" => @form_schema}]})
+    )
+  end
+
+  defp mcp_reply(%{json: %{"method" => "tools/call", "id" => id, "params" => params}}) do
+    result =
+      case params["requestState"] do
+        nil -> mcp_form(@form_state <> "1")
+        @form_state <> "1" -> mcp_form(@form_state <> "2")
+        @form_state <> "2" -> %{"content" => [%{"type" => "text", "text" => @result}]}
+      end
+
+    Peer.json(id, Modern.result(result))
+  end
+
+  defp mcp_form(state) do
+    %{
+      "resultType" => "input_required",
+      "requestState" => state,
+      "inputRequests" => %{
+        "form" => %{
+          "method" => "elicitation/create",
+          "params" => %{"message" => @form_prompt, "requestedSchema" => @form_schema}
+        }
+      }
+    }
+  end
+
   # Read the source document bytes through each test-owned backend.
   defp journal_bytes(:ephemeral, record_id) do
     [bytes] =
@@ -569,8 +893,22 @@ defmodule ExAgent.DashboardInspectorTest do
     end
   end
 
-  defp authorize(:reviewer, :approve, _), do: {:ok, "reviewer-42"}
+  defp authorize(:reviewer, action, _) when action in [:approve, :cancel, :supply_result],
+    do: {:ok, "reviewer-42"}
+
   defp authorize(:reconciler, :reconcile, _), do: {:ok, "operator-17"}
+
+  defp admin(binding, operation_id, actor) do
+    [
+      record_id: binding.record_id,
+      revision: binding.revision,
+      operation_id: operation_id,
+      actor: actor,
+      authorize: &authorize/3
+    ]
+  end
+
+  defp supply_options(tool), do: [tool: tool, actor: :reviewer, authorize: &authorize/3]
 
   defp owner(ctx, id, agent, config) do
     opts = [
@@ -629,6 +967,17 @@ defmodule ExAgent.DashboardInspectorTest do
       |> render_click()
 
   defp assert_no_private(html) do
-    for marker <- [@prompt, @args, @result, @answer, @provider_id], do: refute(html =~ marker)
+    for marker <- [
+          @prompt,
+          @args,
+          @result,
+          @answer,
+          @provider_id,
+          @deferred_meta,
+          @form_prompt,
+          @form_state,
+          @form_answer
+        ],
+        do: refute(html =~ marker)
   end
 end

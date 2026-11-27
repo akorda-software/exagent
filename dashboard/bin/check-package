@@ -33,15 +33,35 @@ tar -xOf "$package" metadata.config > "$evidence/metadata.config"
 elixir -e '
   [path] = System.argv()
   {:ok, terms} = :file.consult(path)
-  %{"name" => "exagent_dashboard", "licenses" => ["MIT"], "requirements" => requirements} =
-    Map.new(terms)
+  %{
+    "name" => "exagent_dashboard",
+    "app" => "exagent_dashboard",
+    "version" => version,
+    "elixir" => "~> 1.18",
+    "licenses" => ["MIT"],
+    "build_tools" => ["mix"],
+    "links" => links,
+    "files" => files,
+    "requirements" => requirements
+  } = Map.new(terms)
 
-  %{"exagent" => "~> 3.0", "phoenix_live_dashboard" => "~> 0.9"} =
+  {:ok, _} = Version.parse(version)
+  %{"Dashboard source" => "https://github.com/akorda-software/exagent/tree/main/dashboard"} =
+    Map.new(links)
+  true = Enum.all?(~w(README.md CHANGELOG.md LICENSE lib/exagent/dashboard.ex), &(&1 in files))
+  true = Enum.all?(files, &(&1 in ~w(README.md CHANGELOG.md LICENSE mix.exs .formatter.exs lib) or
+                           String.starts_with?(&1, "lib/")))
+
+  %{
+    "exagent" => "~> 3.0",
+    "phoenix_live_dashboard" => "~> 0.8.7 or ~> 0.9",
+    "phoenix_live_view" => "~> 1.0"
+  } =
     Map.new(requirements, fn req ->
       %{"name" => name, "requirement" => requirement, "optional" => false} = Map.new(req)
       {name, requirement}
     end)
-  true = length(requirements) == 2
+  true = length(requirements) == 3
 ' -- "$evidence/metadata.config"
 
 consumer="$evidence/consumer"
@@ -52,6 +72,7 @@ cp -- "$dashboard/test/package_consumer/mix.exs.template" "$consumer/mix.exs"
 cp -- "$dashboard/mix.lock" "$consumer/mix.lock"
 cp -R -- "$dashboard/config" "$dashboard/test/support" "$consumer"
 mv -- "$consumer/support" "$consumer/test/support"
+cp -- "$EXAGENT_CHECK_ROOT/test/support/mcp_http_server.ex" "$consumer/test/support/"
 cp -- "$dashboard/test/test_helper.exs" "$consumer/test/"
 cp -- "$dashboard/test/exagent/dashboard_inspector_test.exs" "$consumer/test/exagent/"
 

@@ -14,13 +14,13 @@ defmodule ExAgent.Dashboard.MixProject do
       deps: deps(),
       package: package(),
       description:
-        "Inspect ExAgent conversations, durable runs and usage in Phoenix LiveDashboard.",
+        "Inspect ExAgent conversations, durable runs, delegated pauses and usage in Phoenix LiveDashboard.",
       name: "ExAgent Dashboard",
       source_url: @source_url,
       docs: [
         main: "readme",
         extras: ["README.md", "CHANGELOG.md"],
-        source_url_pattern: "%{source_url}/blob/main/dashboard/%{path}#L%{line}"
+        source_url_pattern: @source_url <> "/blob/main/dashboard/%{path}#L%{line}"
       ]
     ]
   end
@@ -33,7 +33,8 @@ defmodule ExAgent.Dashboard.MixProject do
   defp deps do
     [
       exagent(),
-      {:phoenix_live_dashboard, "~> 0.9"},
+      {:phoenix_live_dashboard, "~> 0.8.7 or ~> 0.9"},
+      {:phoenix_live_view, "~> 1.0"},
       {:lazy_html, "~> 0.1", only: :test},
       {:ecto_sql, "~> 3.12", only: :test},
       {:postgrex, "~> 0.23.0", only: :test},

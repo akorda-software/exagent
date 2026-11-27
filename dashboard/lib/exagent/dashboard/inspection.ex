@@ -75,11 +75,18 @@ defmodule ExAgent.Dashboard.Inspection do
 
     changes =
       for item <- timeline.reconciliations do
-        row(:reconciliation, "Reconciliation", "Reconciled", [
-          {"Revision", item.revision},
-          {"Operation", item.operation},
-          {"Actor", item.actor_id}
-        ])
+        row(
+          :reconciliation,
+          "Reconciliation",
+          "Reconciled",
+          [
+            {"Revision", item.revision},
+            {"Operation", item.operation},
+            {"Actor", item.actor_id},
+            {"Tool", item[:tool]},
+            {"Call reference", item[:call_ref]}
+          ] ++ delegation_fields(item)
+        )
       end
 
     groups =
@@ -108,8 +115,16 @@ defmodule ExAgent.Dashboard.Inspection do
     })
   end
 
-  defp exportable?(%{kind: :agent, pending: 0, status: status}),
-    do: status in [:completed, :failed, :cancelled, :denied, :expired]
+  defp exportable?(%{
+         kind: :agent,
+         pending: 0,
+         status: status,
+         effects: effects,
+         timeline: %{children: []}
+       }) do
+    status in [:completed, :failed, :cancelled, :denied, :expired] and
+      Enum.all?(effects, &(&1.state == :confirmed and &1.status not in [:deferred, :unknown]))
+  end
 
   defp exportable?(_), do: false
 
@@ -137,16 +152,21 @@ defmodule ExAgent.Dashboard.Inspection do
         {"Tool", entry.tool},
         {"Call reference", entry.call_ref},
         {"Arguments supplied by", entry.args_source}
-      ],
+      ] ++ delegation_fields(entry),
       usage: if(entry.usage, do: Data.usage_fields(entry.usage), else: [])
     )
   end
 
   defp journal_row(%{kind: :approval} = entry) do
+    status =
+      if entry[:delegation_path] && entry.status != :pending,
+        do: "Decided · #{entry.status}",
+        else: entry.status
+
     row(
       :approval,
       "Approval",
-      entry.status,
+      status,
       [
         {"Step", entry.step},
         {"Tool", entry.tool},
@@ -154,10 +174,41 @@ defmodule ExAgent.Dashboard.Inspection do
         {"Rule", entry.permission_rule},
         {"Requested revision", entry.revision},
         {"Actor", entry.actor_id}
-      ],
+      ] ++ delegation_fields(entry),
       at: entry.decided_at
     )
   end
+
+  defp journal_row(%{kind: :deferred} = entry) do
+    row(
+      :deferred,
+      pause_label(entry.deferral_kind, entry.mcp_input?),
+      entry.status,
+      [
+        {"Step", entry.step},
+        {"Tool", entry.tool},
+        {"Call reference", entry.call_ref},
+        {"Wakes at", if(entry.wake_at, do: Data.time(entry.wake_at))},
+        {"Resolved revision", entry.revision},
+        {"Actor", entry.actor_id}
+      ] ++ delegation_fields(entry)
+    )
+  end
+
+  defp pause_label(:input, true), do: "MCP form"
+  defp pause_label(:input, _), do: "Input requested"
+  defp pause_label(:timer, _), do: "Timer deferral"
+  defp pause_label(_, _), do: "Deferred call"
+
+  defp delegation_fields(%{delegation_path: [%{parent_run_id: root} | _] = path}) do
+    hops =
+      for %{tool_name: tool, call_ref: ref, run_id: run} <- path,
+          do: "#{tool} (#{ref}) → #{run}"
+
+    [{"Delegation path", Enum.join([root | hops], " → ")}]
+  end
+
+  defp delegation_fields(_), do: []
 
   defp effect_status(%{state: state}) when state in [:running, :uncertain],
     do: "Outcome unconfirmed"
@@ -337,14 +388,19 @@ defmodule ExAgent.Dashboard.Inspection do
 
   defp event_rows(%{type: :approval_requested} = event) do
     for item <- event.payload[:pending] || [] do
-      label = if item[:kind] == :deferred, do: "Deferred call", else: "Approval requested"
+      {kind, label} =
+        if item[:kind] == :deferred,
+          do: {:deferred, pause_label(item[:deferral_kind], false)},
+          else: {:approval, "Approval requested"}
 
-      live_row(event, :approval, label, :pending, [
-        {"Tool", item[:tool]},
-        {"Call reference", item[:call_ref]},
-        {"Rule", item[:permission_rule]},
-        {"Wakes at", if(item[:wake_at], do: Data.time(item.wake_at))}
-      ])
+      fields =
+        tool_fields(item) ++
+          [
+            {"Rule", item[:permission_rule]},
+            {"Wakes at", if(item[:wake_at], do: Data.time(item.wake_at))}
+          ]
+
+      live_row(event, kind, label, :pending, fields)
     end
   end
 
@@ -417,7 +473,9 @@ defmodule ExAgent.Dashboard.Inspection do
   end
 
   defp tool_fields(payload),
-    do: [{"Tool", payload[:tool]}, {"Call reference", payload[:call_ref]}]
+    do:
+      [{"Tool", payload[:tool]}, {"Call reference", payload[:call_ref]}] ++
+        delegation_fields(payload)
 
   defp live_terminal(event, label, status) do
     payload = event.payload

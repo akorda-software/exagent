@@ -3,6 +3,7 @@ defmodule ExAgent.Continuation.Transition do
   alias ExAgent.Continuation.{
     Budget,
     Capabilities,
+    Deferral,
     Frame,
     GuardrailEvidence,
     HandoffJournal,
@@ -341,6 +342,12 @@ defmodule ExAgent.Continuation.Transition do
           receipt
       end
 
+    receipt =
+      case delegated_tool_resolution(previous, command) do
+        nil -> receipt
+        resolution -> Map.put(receipt, "tool_resolution", resolution)
+      end
+
     record = %{
       record
       | "revision" => revision,
@@ -351,7 +358,7 @@ defmodule ExAgent.Continuation.Transition do
     if not Record.receipt_capacity?(record) do
       {:error, :receipt_limit}
     else
-      with {:ok, bytes} <- encode_commit(record, key, command["operation"], previous) do
+      with {:ok, record, receipt, bytes} <- encode_commit(record, key, command, receipt, previous) do
         result = %{record: record, receipt: receipt, replayed: false}
 
         result =
@@ -368,16 +375,57 @@ defmodule ExAgent.Continuation.Transition do
     end
   end
 
-  defp encode_commit(record, key, operation, previous) do
+  # Finalization replaces a supplied outcome. Keep its pause type and the
+  # target of a reconciliation in the receipt, without retaining its content.
+  defp delegated_tool_resolution(
+         %Record.Checked{record: %{"record_version" => 1, "execution" => execution}},
+         %{"operation" => operation, "payload" => payload}
+       )
+       when operation in ~w(supply_result wake_timer reconcile reconcile_tool) do
+    id = payload["effect_id"] || payload["binding"]["effect_id"]
+
+    with %{"intent" => %{"kind" => "tool", "payload" => %{"run_id" => run}}} = effect <-
+           execution["effects"][id],
+         true <- Map.has_key?(Record.tree_children(execution), run) do
+      deferred = if Deferral.deferred?(effect), do: effect["outcome"]["data"]
+
+      status =
+        if operation in ~w(supply_result wake_timer) and effect["outcome"]["status"] == "deferred",
+          do: "supplied",
+          else: "reconciled"
+
+      %{
+        "effect_id" => id,
+        "status" => status,
+        "deferral_kind" => deferred["kind"],
+        "wake_at" => deferred["wake_at"]
+      }
+    else
+      _ -> nil
+    end
+  end
+
+  defp delegated_tool_resolution(_, _), do: nil
+
+  defp encode_commit(record, key, %{"operation" => operation} = command, receipt, previous) do
     case Record.encode(record, key, previous) do
+      {:error, :record_limit} when is_map_key(receipt, "tool_resolution") ->
+        # Timeline evidence must never spend bytes needed to settle an effect.
+        receipt = Map.delete(receipt, "tool_resolution")
+        record = put_in(record, ["receipts", command["operation_id"]], receipt)
+        encode_commit(record, key, command, receipt, previous)
+
       {:error, :record_limit} when operation == "batch_begin" ->
         required = byte_size(Jason.encode!(record)) + Record.cleanup_reserve_bytes(record)
 
         {:error,
          {:workflow_tool_batch_checkpoint_limit, required, Record.checkpoint_limit(record)}}
 
-      result ->
-        result
+      {:ok, bytes} ->
+        {:ok, record, receipt, bytes}
+
+      {:error, _} = error ->
+        error
     end
   end
 

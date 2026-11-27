@@ -1,5 +1,9 @@
 alias ExAgent.DashboardTest.InspectorFixture
 
+unless Code.ensure_loaded?(ExAgent.Test.MCPHTTPServer) do
+  Code.require_file("../../test/support/mcp_http_server.ex", __DIR__)
+end
+
 repo =
   if port = System.get_env("EXAGENT_DASHBOARD_PG_PORT") do
     [

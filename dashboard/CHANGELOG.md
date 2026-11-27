@@ -2,7 +2,9 @@
 
 ## 0.1.0 (unreleased)
 
-First version, for `exagent ~> 3.0` and `phoenix_live_dashboard ~> 0.9`.
+First version, for Elixir `~> 1.18`, `exagent ~> 3.0`, LiveDashboard
+`~> 0.8.7 or ~> 0.9` and Phoenix LiveView 1.x. The LiveDashboard range
+resolves in a fresh Phoenix 1.8 app with its generated dependency.
 
 - `ExAgent.Dashboard`, a LiveDashboard page with tabs for live conversations,
   Sessions, Jobs and Usage. The default page is read-only.
@@ -14,15 +16,17 @@ First version, for `exagent ~> 3.0` and `phoenix_live_dashboard ~> 0.9`.
   Server details surface the missing migration from checkpoint diagnostics.
 - A process detail with its summary, its recent events read by cursor, and
   a Server's pending approvals on demand.
-- Events always use the typed, content-free Runtime projection, including
-  rejected output candidates and typed job notifications. Existing
-  `content: {:redact, {m, f, a}}` settings now apply only to pending arguments,
-  which are redacted by default.
+- Events use the typed, content-free Runtime projection, including rejected
+  output candidates and typed job notifications. `:content` defaults to
+  `false` and accepts a host redactor for pending arguments and inspector
+  history.
 - Tagged read errors display bounded messages. Unknown usage is shown as `—`
   and a known subtotal with missing parts as a lower bound (`≥`).
 - Usage can display the balance and coverage of a host-authorized spend account.
 - Page configuration is resolved on the server by name. Move options from
   the router to `config :exagent_dashboard, :pages` and pass `config: :name`.
+  For a Phoenix-generated router, move its dashboard route to an
+  operator-authenticated scope and add the ExAgent page there.
 - Store inventories revalidate authorization on every read and bind their
   cursors to the resolved Store and namespace.
 - Refreshes share a one-second deadline. Usage shows mixed token provenance
@@ -32,11 +36,14 @@ First version, for `exagent ~> 3.0` and `phoenix_live_dashboard ~> 0.9`.
 - Candidate `inspector: true` enables run and conversation timelines for
   scoped operators. Durable details show per-attempt use, exact host counts,
   unconfirmed outcomes, approval actors and reconciliation receipts.
-  `:content` also controls redacted history when the inspector is enabled.
+  Delegated Frame3 approvals, deferred calls, timers and MCP forms show
+  their route from the root and their state, including supplied and reconciled
+  pauses. The rows omit form data, arguments, results and provider call IDs.
 - Candidate `:inspector_actions` enables forking saved turns and capturing
-  settled C7 agent runs for Eval. Every action rechecks the namespace and
-  Store and calls the host's authorizer. Export requires a redactor, and
-  transcript display remains off by default.
+  supported settled root-only C7 runs for Eval. Both actions reject a cut
+  with an unconfirmed effect in a child. Each action rechecks the namespace
+  and Store and calls the host's authorizer. Export uses its own required
+  redactor.
 - The Hex profile ships a versioned ExAgent requirement. The archive consumer
   check mounts the shipped page and exercises the inspector over ETS and an
   opt-in local PostgreSQL database.

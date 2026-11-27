@@ -220,7 +220,7 @@ Variantes candidatas dentro de contratos estables:
 | Catálogo y C7 | `:catalog` en `Server.start_link/1`, decisiones, Judge, conciliación de modelo, retry y `use Jobs.Durable`. Incluye el catálogo posicional de `ExAgent.resume/3` y `resume_stream/3`, las proyecciones y diagnósticos del binding y las variantes del retry de lectura o preflight de modelo. Las entradas de workflows y referencias de handoff conservan el nivel de esas integraciones. |
 
 | Catálogo y C7 | `:catalog` en `Server.start_link/1`, decisiones, Judge, conciliación de modelo, retry y `use Jobs.Durable`. Incluye el catálogo posicional de `ExAgent.resume/3` y `resume_stream/3`, las proyecciones y diagnósticos del binding y las variantes del retry de lectura o preflight de modelo. |
-| Inspector C7 | Opción `:timeline` y proyección del mismo nombre en `Continuation.get/3`. |
+| Inspector C7 | Opción `:timeline` y proyección del mismo nombre en `Continuation.get/3`, incluida la ruta de delegación y las filas de pausas de hijos Frame3. |
 | Pausas de delegados C7 | `:delegation_path` en solicitudes, autorizaciones y recibos, la extensión `:delegated_continuation_pause` en eventos y la correlación de la interrupción AG-UI con la actividad del hijo. |
 
 | Catálogo MCP fijado | `:pinned`, `:on_drift` y `:connect_on_start` en `MCP.Client`, la comprobación de `reconnect/1`, el diagnóstico `:mcp_catalogue_drift`, su evento y `--check-mcp-lock` de Doctor. |
@@ -1772,6 +1772,9 @@ El inspector candidato puede bifurcar un turno guardado mediante
 `Eval.Capture.from_run/3`. El host habilita y autoriza cada acción. El
 servidor conserva la selección ligada al Store, la revisión y el turno.
 La captura lee el diagnóstico autorizado y requiere su propio redactor.
+El inspector ofrece la captura para ejecuciones C7 raíz sin hijos con los
+efectos confirmados. La bifurcación comprueba el corte dentro del Store,
+incluidos los efectos de los hijos.
 La vista del historial sigue apagada por defecto.
 
 **Responsabilidad.** Dar dueño supervisado a una conversación (`Server`) y a una
@@ -2676,6 +2679,13 @@ intentos de modelo, tools, hijos, aprobaciones y recibos de reconciliación.
 Conserva los actores y la procedencia de uso, y representa por separado el
 estado del efecto y la evidencia de reconciliación. Los pasos dan el orden
 dentro de cada run. Los recibos conservados se ordenan por revisión.
+Las filas Frame3 de hijos incluyen `:delegation_path` con el `:call_ref`
+opaco de cada salto. La aprobación conserva su decisión. Las diferidas,
+los timers y las rondas de formulario MCP se proyectan por separado con el
+estado de la pausa. Un recibo con efecto ligado conserva el tipo, el actor
+y la revisión cuando el resultado sustituye el dato intermedio. El
+historial de contenido sigue la política de redacción y los formularios
+solo proyectan metadatos.
 `timeline: {:redact, mfa}` incluye una ventana redactada del turno raíz
 retenido. Para una respuesta protegida usa el texto aceptado. Las tools de
 un turno completado pueden ofrecer previews con redacción.
@@ -4154,6 +4164,35 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-27 — Pausas de hijos en el inspector (ola 40, P3)
+
+- La bandeja raíz ya acreditaba la ruta Frame3 durante la pausa. Al
+  suministrar una diferida, el resultado final reemplazaba sus datos. El
+  recibo acreditaba la revisión, pero el inspector perdía el tipo de pausa
+  y su correspondencia con el hijo después de reanudar.
+- `Continuation.get/3` proyecta la ruta candidata sin IDs del proveedor,
+  la decisión de la aprobación y una fila por diferida o ronda MCP
+  retenida. El recibo conserva el ID del efecto, su resolución, el tipo de
+  diferida y, para un timer, el plazo. Las rondas de MCP ya conservan la
+  autorización de entrada. Leer la bandeja abierta o los eventos vivos
+  solo produce una vista parcial del historial.
+- El Store sigue en nivel 1. El lector acepta recibos anteriores y mantiene
+  la evidencia de conciliación a nivel de run cuando falta el vínculo.
+  El campo de inspección se omite si excede el límite del registro y se
+  conserva el espacio para confirmar el efecto. Actualizar juntos los
+  lectores y escritores del diario. La extensión usa la variante candidata
+  `:timeline` del manifiesto vigente.
+  [Migración](../guides/migration.md#enable-the-run-inspector)
+- LiveViewTest cubre aprobación, suministro, dos rondas MCP por HTTP
+  local, cancelación con una diferida incierta y reconciliación. Las
+  pruebas comprueban el rechazo de bifurcación y exportación por un efecto
+  abierto en el hijo. El consumidor ejecuta la suite del inspector desde
+  ambos TARs.
+- El compañero 0.1.0 admite LiveDashboard `~> 0.8.7 or ~> 0.9` y declara
+  LiveView 1.x. La app de `phx.new` 1.8.17 conserva su restricción original
+  y resuelve 0.8.7. Su única ruta monta el inspector con autenticación y
+  permisos de operador. El consumidor del paquete también prueba 0.9.1.
 
 ### 2026-11-27 — Skills de código sincronizadas desde Hex (ola 39, P9)
 

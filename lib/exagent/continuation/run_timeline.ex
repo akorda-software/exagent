@@ -1,11 +1,15 @@
 defmodule ExAgent.Continuation.RunTimeline do
   @moduledoc false
 
-  alias ExAgent.Continuation.{Approval, Record, ScopeLedger, ToolEvidence}
+  alias ExAgent.Continuation.{Approval, Deferral, Record, Retry, ScopeLedger, ToolEvidence}
+  alias ExAgent.Continuation.Frame.Tree
+  alias ExAgent.MCP.Input
   alias ExAgent.Message
   alias ExAgent.Message.{Part, Request, Response, Usage}
 
-  @entry_order %{model: 0, approval: 1, tool: 2}
+  @entry_order %{model: 0, approval: 1, tool: 2, deferred: 3}
+  @deferral_kinds %{"external" => :external, "input" => :input, "timer" => :timer}
+  @path_fields [:parent_run_id, :run_id, :tool_name, :call_ref]
   @history_limit 40
   @preview_bytes 4_096
 
@@ -23,13 +27,27 @@ defmodule ExAgent.Continuation.RunTimeline do
     progress = execution["progress"]
     scope = progress["runtime"]["scope"]
     children = children(execution)
+    paths = delegation_paths(execution, children)
     positions = positions(effects, execution)
     ledger = ledger(scope, run_id)
     accounting = ScopeLedger.accounting(scope, run_id) || %{}
+    receipts = for {_, %{"run_id" => ^run_id} = receipt} <- record["receipts"], do: receipt
+
+    resolutions =
+      for %{"tool_resolution" => %{"effect_id" => id}} = receipt <- receipts,
+          into: %{},
+          do: {id, receipt}
+
+    effect_entries =
+      Enum.map(effects, fn effect ->
+        entry = effect(effect, execution, positions, ledger) |> add_path(paths)
+        {effect.effect_id, entry}
+      end)
 
     entries =
-      Enum.map(effects, &effect(&1, execution, positions, ledger)) ++
-        approvals(execution, positions)
+      Enum.flat_map(effect_entries, fn {id, entry} ->
+        [entry | deferral_entries(entry, execution, id, resolutions[id])]
+      end) ++ approvals(execution, positions, paths)
 
     %{
       request_id: execution["request_id"],
@@ -39,9 +57,23 @@ defmodule ExAgent.Continuation.RunTimeline do
       active_time: active_time(progress["active_budget"]),
       children: children,
       entries: Enum.sort_by(entries, &entry_order/1),
-      reconciliations: reconciliations(record["receipts"], run_id),
+      reconciliations: reconciliations(receipts, Map.new(effect_entries)),
       history: history(record, content)
     }
+  end
+
+  defp delegation_paths(execution, children) do
+    for %{run_id: id} <- children,
+        [_ | _] = path <- [Tree.delegation_path(execution, id)],
+        into: %{},
+        do: {id, Enum.map(path, &Map.take(&1, @path_fields))}
+  end
+
+  defp add_path(entry, paths) do
+    case paths[entry.run_id] do
+      nil -> entry
+      path -> Map.put(entry, :delegation_path, path)
+    end
   end
 
   defp children(execution) do
@@ -117,7 +149,7 @@ defmodule ExAgent.Continuation.RunTimeline do
   defp tool_name(_, %{"phase" => "pre_dispatch", "schema_hash" => nil}), do: "unknown_tool"
   defp tool_name(effect, _), do: effect.tool_name
 
-  defp approvals(execution, positions) do
+  defp approvals(execution, positions, paths) do
     for {_, approval} <- execution["progress"]["approvals"] || %{} do
       decision = approval["decision"]
 
@@ -133,6 +165,7 @@ defmodule ExAgent.Continuation.RunTimeline do
         actor_id: decision["actor_id"],
         decided_at: decision["at"]
       }
+      |> add_path(paths)
     end
   end
 
@@ -140,16 +173,97 @@ defmodule ExAgent.Continuation.RunTimeline do
   defp approval_status(%{"decision" => %{"action" => "deny"}}), do: :denied
   defp approval_status(approval), do: if(Approval.edited?(approval), do: :edited, else: :approved)
 
+  defp deferral_entries(%{kind: :tool, delegation_path: _} = entry, execution, id, receipt) do
+    effect = execution["effects"][id]
+
+    case deferral(execution, id, effect, receipt) do
+      nil ->
+        []
+
+      %{deferral_kind: kind} = fields ->
+        pause =
+          entry
+          |> Map.take([:run_id, :step, :tool, :call_ref, :delegation_path])
+          |> Map.merge(fields)
+          |> Map.put(:kind, :deferred)
+          |> Map.put(
+            :mcp_input?,
+            kind == :input and Input.bound?(effect["intent"]["payload"]["mcp_input"])
+          )
+
+        [pause]
+    end
+  end
+
+  defp deferral_entries(_, _, _, _), do: []
+
+  defp deferral(
+         _,
+         _,
+         _,
+         %{"tool_resolution" => %{"deferral_kind" => kind} = resolution} = receipt
+       )
+       when is_binary(kind) do
+    status = if resolution["status"] == "supplied", do: :supplied, else: :reconciled
+    deferral_fields(resolution, status, receipt["revision"], receipt["actor_id"])
+  end
+
+  defp deferral(execution, id, effect, _receipt) do
+    if Deferral.deferred?(effect) do
+      data = effect["outcome"]["data"]
+      {status, revision, actor} = deferral_status(execution, id, effect)
+      deferral_fields(data, status, revision, actor)
+    end
+  end
+
+  defp deferral_fields(data, status, revision, actor) do
+    %{
+      deferral_kind: Map.fetch!(@deferral_kinds, data["deferral_kind"] || data["kind"]),
+      status: status,
+      revision: revision,
+      actor_id: actor,
+      wake_at: data["wake_at"]
+    }
+  end
+
+  defp deferral_status(execution, id, effect) do
+    case Retry.plans(execution)[id] do
+      %{"retry_version" => 2, "authorized_revision" => before, "actor_id" => actor} ->
+        {:supplied, before + 1, actor}
+
+      _ ->
+        status =
+          cond do
+            effect["outcome"]["status"] == "unknown" -> :uncertain
+            execution["state"] == "cancelled" -> :cancelled
+            execution["state"] == "expired" -> :expired
+            true -> :pending
+          end
+
+        {status, nil, nil}
+    end
+  end
+
   defp entry_order(entry) do
-    {entry.run_id, entry.step || :unpositioned, @entry_order[entry.kind], entry[:revision] || 0,
+    revision = entry[:revision] || if(entry.kind == :deferred, do: :unpositioned, else: 0)
+
+    {entry.run_id, entry.step || :unpositioned, @entry_order[entry.kind], revision,
      entry[:call_ref] || entry[:request_id]}
   end
 
-  defp reconciliations(receipts, run_id) do
+  defp reconciliations(receipts, effects) do
     changes =
-      for {_, %{"run_id" => ^run_id, "operation" => operation} = receipt} <- receipts,
+      for %{"operation" => operation} = receipt <- receipts,
           operation in ~w(reconcile reconcile_tool reconcile_model) do
-        %{operation: operation, actor_id: receipt["actor_id"], revision: receipt["revision"]}
+        entry = effects[receipt["tool_resolution"]["effect_id"]] || %{}
+
+        entry
+        |> Map.take([:run_id, :call_ref, :tool, :delegation_path])
+        |> Map.merge(%{
+          operation: operation,
+          actor_id: receipt["actor_id"],
+          revision: receipt["revision"]
+        })
       end
 
     Enum.sort_by(changes, & &1.revision)

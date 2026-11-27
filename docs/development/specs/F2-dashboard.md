@@ -261,8 +261,9 @@ necesitan la ventana. F2.2 sigue a K5/K6. F2.3 sale como `exagent_dashboard 0.1`
 F2.3 se adelanta a la ventana 3.0 como `exagent_dashboard` 0.1.0 en `dashboard/`, sin publicar.
 Ajustes frente a §2.3, decididos al implementar:
 
-- Depende de `phoenix_live_dashboard ~> 0.9` (y por tanto LiveView 1.x), la versión con la que
-  se prueba, no de `~> 0.8`. El requisito es `[module: ExAgent.Runtime]`, el formato que valida
+- Depende de `phoenix_live_dashboard ~> 0.8.7 or ~> 0.9` y declara LiveView 1.x.
+  La versión 0.8.7 resuelve la restricción de Phoenix 1.8 generado. La
+  página requiere `[module: ExAgent.Runtime]`, el formato que valida
   LiveDashboard. El enlace desactivado lleva la URL de la documentación del paquete.
 - El contenido de las pestañas se pinta junto a la barra de navegación, no en sus slots: el
   componente de la barra no repinta un slot cuando solo cambian las asignaciones de la página.

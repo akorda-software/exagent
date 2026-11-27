@@ -5,8 +5,9 @@ defmodule ExAgent.Dashboard do
   node, their current run, recent events without content, qualified usage
   and cost, pending approvals and, when configured, paged conversation
   headers or continuation runs by namespace. The candidate inspector reads
-  the timeline of a selected run or conversation. The host can enable actions
-  to fork a saved turn or export a settled C7 run to Eval.
+  the timeline of a selected run or conversation, including the delegation
+  path and status of child Frame3 pauses. The host can enable actions
+  to fork a saved turn or export a supported settled root-only C7 run to Eval.
 
       live_dashboard "/dashboard",
         additional_pages: [exagent: {ExAgent.Dashboard, config: :operations}]

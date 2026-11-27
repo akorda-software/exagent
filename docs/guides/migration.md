@@ -2823,14 +2823,24 @@ set `content: {:redact, {module, function, args}}` and return bounded text or
 `nil` for the inspector's `:history`, `:args` and `:content` values.
 Applications that need the C7 timeline directly can pass `timeline: true`
 to `Continuation.get/3` with the authorized Store scope.
+Frame3 child rows include a `:delegation_path` with opaque call references.
+Consumers matching on row kinds should handle `:deferred` entries for child
+external waits, timers and input, including MCP form rounds. These rows
+show the retained pause state and keep form bodies private. The optional
+child binding on new resolution receipts uses Store format level 1. Upgrade
+the readers and writers of a shared journal together. Existing records
+remain readable and can show a resolution against a child when its binding
+is retained.
 [Dashboard setup](https://github.com/akorda-software/exagent/tree/main/dashboard#inspect-a-run)
 
 To add actions to saved timelines, configure the candidate
 `:inspector_actions` option with the host's `:authorize` callback. Enable
 `:fork` to save a branch through a selected settled turn. Configure
-`:export` with the Eval target and a mandatory redactor to save an
-authorized C7 agent run as a case and cassette on the dashboard node.
+`:export` with the Eval target and a mandatory redactor to save a supported
+root-only C7 agent run as a case and cassette on the dashboard node.
 Both actions are off by default and work with `content: false`.
+An unconfirmed effect blocks a cut through its run, including effects in
+delegated children.
 [Dashboard action setup](https://github.com/akorda-software/exagent/tree/main/dashboard#fork-a-turn-or-save-an-eval-case)
 
 ### Telemetry and traces without content

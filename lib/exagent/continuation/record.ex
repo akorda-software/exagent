@@ -1022,10 +1022,16 @@ defmodule ExAgent.Continuation.Record do
       fields = if lookup?, do: ["recovery_target" | fields], else: fields
       fields = if adoption?, do: ["adopted_binding" | fields], else: fields
 
+      fields =
+        if is_map(r) and is_map_key(r, "tool_resolution"),
+          do: ["tool_resolution" | fields],
+          else: fields
+
       text?(id) and is_map(r) and
         exact?(r, fields) and
         (not lookup? or Outcome.hash?(r["recovery_target"])) and
         (not adoption? or adoption_binding?(r["adopted_binding"])) and
+        tool_resolution?(r) and
         is_binary(r["digest"]) and byte_size(r["digest"]) == 64 and
         positive?(r["revision"]) and r["revision"] <= revision and
         text?(r["operation"]) and text?(r["actor_id"]) and
@@ -1035,6 +1041,20 @@ defmodule ExAgent.Continuation.Record do
   end
 
   defp receipts?(_, _), do: false
+
+  defp tool_resolution?(%{
+         "operation" => operation,
+         "tool_resolution" =>
+           %{"effect_id" => id, "status" => status, "deferral_kind" => kind, "wake_at" => at} =
+             resolution
+       })
+       when operation in ~w(supply_result wake_timer reconcile reconcile_tool) and
+              status in ~w(supplied reconciled) and kind in [nil, "external", "input", "timer"] do
+    map_size(resolution) == 4 and text?(id) and
+      if(kind == "timer", do: timestamp?(at), else: is_nil(at))
+  end
+
+  defp tool_resolution?(receipt), do: not Map.has_key?(receipt, "tool_resolution")
 
   @doc false
   def adoption_binding?(binding) do
