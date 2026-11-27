@@ -249,6 +249,7 @@ defmodule ExAgent.Models.ReqLLM do
   }
   @max_total_timeout 300_000
   @options ~w(model profile api_key auth_token base_url reasoning_mode reasoning_effort total_timeout foreign_history prompt_cache provider_options http_options)a
+  @required_options [:model]
 
   @derive {Inspect, except: [:api_key, :auth_token, :http_options]}
   defstruct [
@@ -291,6 +292,7 @@ defmodule ExAgent.Models.ReqLLM do
           credentials: :instance | :environment
         }
 
+  @doc validated_options: {@options, @required_options}
   @doc """
   Build an adapter instance; `:model` is required.
 
@@ -307,7 +309,7 @@ defmodule ExAgent.Models.ReqLLM do
   """
   @spec new(keyword()) :: t()
   def new(opts) do
-    opts = ExAgent.Options.validate!(opts, @label, @options, [:model])
+    opts = ExAgent.Options.validate!(opts, @label, @options, @required_options)
     build!(struct(__MODULE__, opts))
   end
 

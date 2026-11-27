@@ -85,6 +85,7 @@ defmodule ExAgent.Result do
       when status in [:succeeded, :paused, :failed, :cancelled],
       do: struct!(__MODULE__, fields)
 
+  @doc stability: :candidate
   @doc """
   Citations from the last model response of a successful run.
 

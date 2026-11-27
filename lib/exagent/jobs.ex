@@ -105,6 +105,7 @@ defmodule ExAgent.Jobs do
 
   defmodule Job do
     @moduledoc stability: :stable
+    @moduledoc candidate_variants: [:catalog_diagnostics, :shared_spend_budget_diagnostics]
     @moduledoc """
     A job snapshot returned by either Jobs backend. Both report `id`, `name`,
     `status`, bounded `result` text and an optional `error` diagnostic.
@@ -164,7 +165,7 @@ defmodule ExAgent.Jobs do
     A committed refusal has a `:type` of `"rate_limited"`,
     `"rate_limiter_migration_required"`, `"usage_limit_exceeded"`,
     `"accounting_unavailable"` or `"deadline_exceeded"`. A rate or spend
-    limit includes the requested wait in milliseconds or a wait category.
+    includes the requested wait in milliseconds or a wait category.
     A certified initial spend refusal with an unknown wait is ready to
     recheck at `:retry_at`. An unknown provider-quota wait retains the
     claim for recovery. A job that lost its execution lease reports

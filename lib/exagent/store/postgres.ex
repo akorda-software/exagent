@@ -943,6 +943,7 @@ defmodule ExAgent.Store.Postgres do
     )
   end
 
+  @doc stability: :candidate
   @doc """
   Verify SQL migration 6 and matching claimed roots and lease projections.
   This read-only check uses run headers and lease keys. It reports the first

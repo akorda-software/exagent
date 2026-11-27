@@ -176,12 +176,16 @@ defmodule ExAgent.MixProject do
         "PostgreSQL migrations":
           &(&1.module == ExAgent.Store.Postgres and &1.name in [:migrate, :migration_sql])
       ],
+      annotations_for_docs: &api_annotations/1,
       groups_for_modules: [
         "Stable API": &(&1[:stability] == :stable),
         "Candidate API": &(&1[:stability] == :candidate)
       ]
     ]
   end
+
+  defp api_annotations(%{stability: :candidate}), do: ["candidate API"]
+  defp api_annotations(_metadata), do: []
 
   defp docs_head(:html), do: ~s(<link rel="stylesheet" href="assets/exagent.css" />)
   defp docs_head(_format), do: ""

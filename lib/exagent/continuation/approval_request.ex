@@ -1,5 +1,6 @@
 defmodule ExAgent.Continuation.ApprovalRequest do
   @moduledoc stability: :stable
+  @moduledoc candidate_fields: [:call_ref, :permission_rule]
   @moduledoc """
   A pending tool decision read from a trusted scoped Store by
   `ExAgent.Continuation.pending/2`.
@@ -10,7 +11,7 @@ defmodule ExAgent.Continuation.ApprovalRequest do
   request server-side and pass that same value to `ExAgent.Continuation.decide/4`
   when submitting or retrying a decision. Its identity is not an authorization.
 
-  `:call_ref` correlates this invocation with tool events. `:call_id` is the
+  The candidate `:call_ref` correlates this invocation with tool events. `:call_id` is the
   provider ID. `:definition` refers to the requesting agent by
   `%{"id", "version"}`. `:decisions` lists the accepted actions.
   `:approve` keeps the arguments, `:edit` approves replacements and `:deny`
@@ -19,7 +20,7 @@ defmodule ExAgent.Continuation.ApprovalRequest do
   checklist offers edits when the node has no tool-input guardrail. Other
   structural calls accept `[:approve, :deny]`.
 
-  `:permission_rule` identifies the winning permission rule when a rule
+  The candidate `:permission_rule` identifies the winning permission rule when a rule
   requested the review. The default action, a tool's own approval requirement
   and requests written before rule attribution can leave it `nil`.
 

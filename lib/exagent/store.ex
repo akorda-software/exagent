@@ -111,6 +111,7 @@ defmodule ExAgent.Store do
   Pass the ID supplied to the snapshot callbacks, before adding any
   adapter-specific key prefix. Pass `nil` to match unscoped IDs.
   """
+  @doc stability: :candidate
   @spec agent_key_in_namespace?(String.t(), String.t() | nil) :: boolean()
   def agent_key_in_namespace?(physical_id, namespace)
       when is_binary(physical_id) and (is_nil(namespace) or is_binary(namespace)) do

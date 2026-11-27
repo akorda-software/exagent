@@ -2,7 +2,7 @@ defmodule ExAgent.Permissions do
   @moduledoc stability: :stable
   @moduledoc """
   Per-tool admission control with `:allow`, `:ask` and `:deny`. Rules match tool
-  names and can also require glob matches on validated text arguments.
+  names. Candidate argument rules also match globs on validated text arguments.
 
   **Stability — Stable.**
 
@@ -61,6 +61,7 @@ defmodule ExAgent.Permissions do
 
   defstruct rules: [], default: :allow
   @actions [:allow, :ask, :deny]
+  @new_options [:rules, :default]
   @rules_description "a list of {tool_glob, action} or {tool_glob, action, args: %{path => glob}} rules"
 
   @typep path :: [String.t(), ...]
@@ -73,6 +74,7 @@ defmodule ExAgent.Permissions do
           default: action()
         }
 
+  @doc validated_options: {@new_options, []}, candidate_variants: [:argument_rules]
   @doc """
   Build a permissions set from `:rules` and a `:default` action. A rule is
   `{tool_glob, action}` or `{tool_glob, action, args: %{path => glob}}`. Use a
@@ -90,7 +92,7 @@ defmodule ExAgent.Permissions do
   """
   @spec new!(keyword()) :: t()
   def new!(opts) do
-    opts = ExAgent.Options.validate!(opts, "Permissions", [:rules, :default])
+    opts = ExAgent.Options.validate!(opts, "Permissions", @new_options)
     default = Keyword.get(opts, :default, :allow)
     ExAgent.Options.check!(default in @actions, "Permissions", :default, ":allow, :ask or :deny")
     rules = Keyword.get(opts, :rules, [])
@@ -114,6 +116,7 @@ defmodule ExAgent.Permissions do
   @spec decide(t(), String.t()) :: action()
   def decide(permissions, tool_name), do: decide(permissions, tool_name, %{})
 
+  @doc stability: :candidate
   @doc """
   Decide the action for a tool name and its validated argument map. The last
   matching rule wins. Use the default when no rule matches.
@@ -128,6 +131,7 @@ defmodule ExAgent.Permissions do
     end
   end
 
+  @doc stability: :candidate
   @doc """
   Return the decision and the winning rule's reference. References use
   `rule-<position>-<hash>` with a one-based position and a lowercase

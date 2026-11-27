@@ -1,18 +1,13 @@
 defmodule ExAgent.APIStabilityTest do
   use ExUnit.Case, async: true
 
-  test "every public library module declares its stability and appears in the design map" do
-    lib_path = Path.expand("lib") <> "/"
-    design = File.read!(Path.expand("../../docs/architecture/design.md", __DIR__))
-    [_, section] = String.split(design, "## 3. Mapa de módulos y estabilidad\n", parts: 2)
-    [section, _] = String.split(section, "\n## 4.", parts: 2)
+  alias Mix.Tasks.Exagent.Api.Manifest
 
-    tiers =
-      for row <- String.split(section, "\n"),
-          [_, _area, stable, candidate, ""] <- [String.split(row, "|")],
-          {tier, column} <- [stable: stable, candidate: candidate],
-          [_, name] <- Regex.scan(~r/`([^`]+)`/, column),
-          do: {name, tier}
+  @root Path.expand("../..", __DIR__)
+
+  test "every public library module declares its stability and appears in the design map" do
+    lib_path = Path.join(@root, "lib") <> "/"
+    tiers = design_tiers()
 
     modules =
       for module <- Application.spec(:exagent, :modules),
@@ -44,6 +39,38 @@ defmodule ExAgent.APIStabilityTest do
     end
   end
 
+  test "function and callback stability overrides agree with design §3" do
+    candidate_members =
+      for module <- Application.spec(:exagent, :modules),
+          {:docs_v1, _, _, _, module_doc, module_meta, entries} <- [Code.fetch_docs(module)],
+          module_doc != :hidden,
+          {{kind, name, arity}, _, _, doc, %{stability: tier}} <- entries,
+          kind in [:function, :macro, :callback, :macrocallback] do
+        member = "#{design_name(module)}.#{name}/#{arity}"
+
+        assert module_meta[:stability] == :stable and tier == :candidate and is_map(doc),
+               "#{member} must be a documented candidate override in a stable module"
+
+        member
+      end
+
+    candidates_in_design =
+      for {name, :candidate} <- design_tiers(),
+          Regex.match?(~r/\.[^\/]+\/\d+$/, name),
+          do: name
+
+    assert Enum.sort(candidate_members) == Enum.sort(candidates_in_design)
+  end
+
+  test "the compiled public API matches the versioned manifest" do
+    assert File.read(Path.join(@root, Manifest.path())) == {:ok, Manifest.render()},
+           """
+           The ExAgent API manifest has changed or is missing.
+           Run mix exagent.api.manifest from the source checkout and review the diff.
+           For an intentional contract change, update design §3 and the migration before accepting it.
+           """
+  end
+
   defp design_name(module) do
     case inspect(module) do
       "Mix.Tasks." <> _ -> "mix " <> Mix.Task.task_name(module)
@@ -61,5 +88,26 @@ defmodule ExAgent.APIStabilityTest do
 
       assert matching == [group_name]
     end
+  end
+
+  test "ExDoc annotates candidate functions and callbacks" do
+    annotations = Mix.Project.config()[:docs][:annotations_for_docs]
+
+    for kind <- [:function, :macro, :callback] do
+      assert annotations.(%{kind: kind, stability: :candidate}) == ["candidate API"]
+      assert annotations.(%{kind: kind}) == []
+    end
+  end
+
+  defp design_tiers do
+    design = File.read!(Path.join(@root, "docs/architecture/design.md"))
+    [_, section] = String.split(design, "## 3. Mapa de módulos y estabilidad\n", parts: 2)
+    [section, _] = String.split(section, "\n## 4.", parts: 2)
+
+    for row <- String.split(section, "\n"),
+        [_, _area, stable, candidate, ""] <- [String.split(row, "|")],
+        {tier, column} <- [stable: stable, candidate: candidate],
+        [_, name] <- Regex.scan(~r/`([^`]+)`/, column),
+        do: {name, tier}
   end
 end

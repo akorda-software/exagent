@@ -1,5 +1,6 @@
 defmodule ExAgent.UsageLimits do
   @moduledoc stability: :stable
+  @moduledoc candidate_variants: [:per_call_limits, :shared_spend_budget_errors]
   @moduledoc """
   Execution-tree safety net: each run's limits also constrain its framework
   descendants. The runtime serializes admission across the tree and uses
@@ -30,7 +31,7 @@ defmodule ExAgent.UsageLimits do
   * `max_budget_cents` — checked before each model request against an estimated
     cost (see `ExAgent.CostGuard`). An explicit `:estimate_cost` callback takes
     precedence over a qualified public upstream estimate; unknown/error never
-    silently falls back. The shared `:spend_budget` admission uses the same
+    silently falls back. Candidate shared `:spend_budget` admission uses the same
     cents and limit reason, with `{:retry_after_ms, wait}` as its evidence.
 
   `accounting: :strict` (default) requires sufficient Model-reported metrics for

@@ -1,6 +1,17 @@
 if Code.ensure_loaded?(Plug.Conn) do
   defmodule ExAgent.MCP.Server.Plug do
     @moduledoc stability: :stable
+    @options [
+      :server,
+      :authorize,
+      origins: [],
+      max_body_bytes: 1_048_576,
+      trace: false,
+      protected_resource: nil
+    ]
+    @required_options [:server, :authorize]
+    @moduledoc validated_options: {@options ++ [:protocol_version], @required_options},
+               candidate_options: [:protected_resource]
     @moduledoc """
     Streamable HTTP endpoint for a supervised `ExAgent.MCP.Server`. Mount at a
     dedicated path before a body parser. The host supplies the HTTP listener.
@@ -16,7 +27,7 @@ if Code.ensure_loaded?(Plug.Conn) do
     The server's optional `:catalog_policy` receives that actor on each
     catalogue request. POST responses use `Cache-Control: no-store`.
 
-    To publish OAuth Protected Resource Metadata, set `:protected_resource`
+    To publish OAuth Protected Resource Metadata, set the candidate `:protected_resource` option
     to a keyword list with the public `:resource` URL, a non-empty
     `:authorization_servers` list of issuer URLs and optional
     `:scopes_supported`. Mount this Plug for both the MCP endpoint and
@@ -67,16 +78,8 @@ if Code.ensure_loaded?(Plug.Conn) do
         Options.validate!(
           opts,
           "MCP.Server.Plug",
-          [
-            :server,
-            :authorize,
-            origins: [],
-            max_body_bytes: 1_048_576,
-            trace: false,
-            protected_resource: nil,
-            protocol_version: Protocol.http_protocol_version()
-          ],
-          [:server, :authorize]
+          @options ++ [protocol_version: Protocol.http_protocol_version()],
+          @required_options
         )
 
       config = Map.new(opts)

@@ -8,7 +8,10 @@ The general model backend uses official ReqLLM 1.31. Applications can implement
 ## API stability
 
 ExDoc groups modules under **Stable API** and **Candidate API**. Each public
-module has a stability label.
+module has a stability label. A **candidate API** label beside a function or
+callback overrides its stable module's tier and applies to its default arities.
+The versioned inventory in `priv/api-stability.exs` is available in the source
+and package.
 
 | Tier | Compatibility |
 |---|---|
@@ -18,8 +21,20 @@ module has a stability label.
 
 A candidate graduates after an application adoption trial and qualification of
 the same contract on its real backend. A candidate integration retains its
-tier when called through a stable module. Provider coverage follows the named
-profiles and the capability limits below. See the [upgrade guide](migration.md#check-the-api-stability-tier).
+tier when called through a stable module. The stable `Jobs.Durable.recovery/2`
+callback was exercised during a rolling deploy and with Oban Lifeline on a
+live provider request. Provider coverage follows the named profiles and the
+capability limits below. [Upgrade guide](migration.md#check-the-api-stability-tier)
+
+| Stable surface | Candidate functions, options, fields and variants |
+|---|---|
+| Tools and context | `Tool.new/1` with `:effect`, `:reconcile`, `:reservation_cents` or `:max_heap_bytes`. The uncertain tool return with usage, `RunContext.call_ref`, identity from the first dispatch, and `Continuation.ApprovalRequest.call_ref`. Classifier guard variants in `Capability` and CodeMode's `RunError.confirmed_program_steps`. |
+| Models, messages and usage | `ModelProfile.reasoning_binding` and `file_references`, `Message.Part.User.file_reference/4`, `Message.Response.citations` and the `citations/1` accessors on `Message.Response` and `Result`. `Message.Usage.units` and `with_estimated_cost/2`. |
+| Limits and spending | Per-call `:usage_limits` in direct runs, streams, resumes and Server turns. Shared `:spend_budget` and its `{:usage_limit_exceeded, :budget_cents, {:retry_after_ms, wait}}` error and account diagnostics. The agent's local limit and the numeric `{:usage_limit_exceeded, :budget_cents, cents}` are stable. |
+| Permissions and steering | Argument predicates under `:rules`, `Permissions.decide/3` and `match_rule/3`, and `permission_rule` on approvals and events. `Server.steer_run/3` and `:on_steering`. |
+| Catalogue and reconciliation | `:continuation_catalog` when starting a Server, `:catalog` when deciding, and a catalogue as the first argument of `ExAgent.resume/3` or `resume_stream/3`. The `agent: catalog` variants of effect operations, `Continuation.adopt/4`, `census/2`, `reconcile_tool/4` and the read and model-preflight variants of `retry_effect/4`. `Jobs.Durable.definition/1`, `delivery_queue/2` and the worker's `:definition` option. |
+| Store, memory and diagnostics | `Store.agent_key_in_namespace?/2`, `Store.retention_subject/3`, `Memory.erase_scope/2` and `Store.Postgres.check_recovery_schema/1`. Doctor's catalogue, model lifecycle and recovery checks. |
+| MCP and telemetry | `MCP.Client` with `:tasks`, HTTP `:authorization_required` and `MCP.Server.Plug` with `:protected_resource`. The reasoning-prefix reset, budget settlement and embeddings events, catalogue diagnostic tags and GenAI attempt metadata are candidate. |
 
 ## Select the capability you need
 

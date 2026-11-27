@@ -1,5 +1,14 @@
 defmodule ExAgent.Tool do
   @moduledoc stability: :stable
+  @moduledoc candidate_fields: [:effect, :reconcile, :reservation_cents, :max_heap_bytes],
+             internal_fields: [
+               :code_mode,
+               :delegation,
+               :execution_binding,
+               :mcp_legacy_result,
+               :prepared_result_validator,
+               :prepared_validator
+             ]
   @moduledoc """
   A tool the model may call.
 
@@ -28,6 +37,8 @@ defmodule ExAgent.Tool do
   `ExAgent.Sandbox.tools/2`. `definition/1` projects the provider-facing tool.
 
   ## Execution controls
+
+  The `:effect`, `:reconcile`, `:reservation_cents` and `:max_heap_bytes` controls are candidate.
 
   `:effect` defaults to `:write`. Declare `:read` for a tool that only
   queries data. An authorized continuation recovery can repeat an uncertain
@@ -89,6 +100,7 @@ defmodule ExAgent.Tool do
   @typedoc "A JSON-portable success value that is neither a tuple nor the atom `:error`."
   @type value :: nil | boolean() | number() | String.t() | atom() | list() | map()
 
+  @typedoc candidate_variants: [:unknown_with_usage]
   @typedoc """
   What a tool callback returns. The contract is closed: any other shape is an
   invalid result, never a success.
@@ -102,7 +114,7 @@ defmodule ExAgent.Tool do
   | `{:retry, message}`, `raise ExAgent.ModelRetry` | `:validation_error` | `message`, as an error | continues while `max_retries` consecutive retries remain |
   | `{:error, reason}` | `:failed` | the fixed notice "The tool failed." | fails with `{:tool_execution_failed, name, reason}` |
   | `{:unknown, reason}`, an unconfirmed `{:error, reason}`, an exception, throw, exit or timeout | `:unknown` | the fixed notice "The tool did not return a confirmed result." | fails; the host reconciles the effect |
-  | `{:unknown, reason, %Usage{}}` | `:unknown` | the same fixed notice | retains the usage report and still requires reconciliation |
+  | `{:unknown, reason, %Usage{}}` (candidate) | `:unknown` | the same fixed notice | retains the usage report and still requires reconciliation |
   | any other tuple, a bare `:error`, a returned `%ExAgent.ModelRetry{}` (alone or in `{:error, _}`), a non-UTF-8 or non-binary message | `:unknown` | the same fixed notice | fails with `{:invalid_tool_result, name, :unsupported_return}` |
   | a value that is not JSON-portable, with no declared result schema | `:unknown` | the same fixed notice | fails with `{:invalid_tool_result, name, errors}` |
   | `{:defer, meta}`, `{:defer, meta, kind: :external \\| :input}` | `:deferred` | nothing until a result is supplied | pauses with a durable `:continuation`; otherwise `:unknown` and fails with `{:deferral_unsupported, name}` |
@@ -144,8 +156,10 @@ defmodule ExAgent.Tool do
 
   @type callback :: (ExAgent.RunContext.t(), map() -> result()) | (map() -> result())
 
+  @typedoc stability: :candidate
   @type effect :: :read | :write
 
+  @typedoc stability: :candidate
   @typedoc """
   A read-only lookup of a context-aware write's recorded result by its key.
   A confirmed outcome uses the status and JSON data of
@@ -325,6 +339,12 @@ defmodule ExAgent.Tool do
     }
   end
 
+  @new_options ~w(name description parameters_json_schema result_schema result_mode kind
+                  requires_approval requires_deferral takes_ctx call effect reconcile reservation_cents
+                  max_retries timeout concurrency max_heap_bytes)a
+
+  @doc validated_options: {@new_options, []},
+       candidate_options: [:effect, :reconcile, :reservation_cents, :max_heap_bytes]
   @doc """
   Build a tool by hand from a keyword list of its public fields. Unknown or duplicate
   options, a name that is neither nil nor a non-empty string and invalid
@@ -336,12 +356,7 @@ defmodule ExAgent.Tool do
   """
   @spec new(keyword()) :: t()
   def new(opts) do
-    fields =
-      ~w(name description parameters_json_schema result_schema result_mode kind
-         requires_approval requires_deferral takes_ctx call effect reconcile reservation_cents
-         max_retries timeout concurrency max_heap_bytes)a
-
-    tool = struct(__MODULE__, ExAgent.Options.validate!(opts, "Tool", fields))
+    tool = struct(__MODULE__, ExAgent.Options.validate!(opts, "Tool", @new_options))
     name? = is_nil(tool.name) or (is_binary(tool.name) and tool.name != "")
     ExAgent.Options.check!(name?, "Tool", :name, "a non-empty string")
     validate_execution!(tool)

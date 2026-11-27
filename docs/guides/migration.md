@@ -16,12 +16,18 @@ formats, keep those records on a compatible reader.
 
 ### Check the API stability tier
 
-Check the stability label in ExDoc for each module your application uses.
-Stable APIs follow strict SemVer. Candidate APIs can break in a minor release
-with migration instructions. Keep a patch-only dependency constraint such as
-`~> 3.0.0` while you adopt a candidate API. Read the migration and rehearse
-the integration before upgrading to a new minor. Replace calls to internal
-modules or hidden functions with a documented public API.
+Check the module tier and any **candidate API** label beside the function or
+callback in ExDoc. Check the support table for candidate options, fields and
+variants on otherwise stable entry points. Examples include `Tool.new/1` with
+`:reconcile`, `ExAgent.resume/3` with a catalogue, and per-call `:usage_limits`.
+`Jobs.Durable.recovery/2` follows stable SemVer for its qualified Lifeline
+path. The catalogue's worker definition and queue callbacks are candidate.
+
+Stable APIs follow strict SemVer from 3.0. Candidate APIs can break in a minor
+release with migration instructions. Keep a patch-only constraint such as
+`~> 3.0.0` while you adopt a candidate API and rehearse the upgrade to each
+new minor. Keep compatible readers for saved records. Replace calls to
+internal modules or hidden functions with a documented public API.
 [Support policy](support.md#api-stability)
 
 ### Declare closed tools explicitly

@@ -16,6 +16,7 @@ defmodule ExAgent.Run.Config do
                   fixture stream_text tool_call_deltas child_events estimate_cost deadline
                   max_concurrent_requests max_concurrent_tools on_steering usage_limits
                   on_progress observability trace_context permissions approve continuation)a
+  @moduledoc validated_option_keys: @run_options
   # Internal plumbing of Server, run_child/4 and streams, outside the
   # documented options.
   @internal_options ~w(on_event run_id runtime_namespace prepend_instructions parent_context

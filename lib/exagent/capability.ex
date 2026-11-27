@@ -14,7 +14,7 @@ defmodule ExAgent.Capability do
 
   ## Package
 
-    * `guardrails(cap)` — a list of `ExAgent.Guardrail` or classifier guards, in policy
+    * `guardrails(cap)` — a list of `ExAgent.Guardrail` or candidate classifier guards, in policy
       order. Like inventory, this declaration must be pure and stable. The
       runtime checks the effective value outside the mutable hook chain.
 
@@ -160,6 +160,7 @@ defmodule ExAgent.Capability do
 
   @callback tools(cap :: t()) :: [Tool.t()]
   @callback after_run(cap :: t(), ExAgent.Result.t() | ExAgent.RunError.t()) :: term()
+  @doc candidate_variants: [:classifier_guardrails]
   @callback guardrails(cap :: t()) :: [ExAgent.Guardrail.t() | ExAgent.Classifier.guardrail()]
   @callback settings(cap :: t()) :: keyword()
   @callback instructions(cap :: t(), RunContext.t()) :: nil | String.t() | [String.t()]

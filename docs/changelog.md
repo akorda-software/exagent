@@ -9,6 +9,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- The versioned API manifest records the public surface of stable modules.
+  ExDoc labels candidate functions and callbacks within those modules.
+  Stable contracts follow strict SemVer from 3.0. Candidate functions, options,
+  fields and variants can change in a minor release with a documented migration.
+  `Jobs.Durable.recovery/2` is stable for the qualified Oban Lifeline path.
+  [Migration](guides/migration.md#check-the-api-stability-tier)
+
 - ReqLLM accepts the default empty tool parameter schema (`%{}`) as an
   open object inside the required arguments envelope.
   [Migration](guides/migration.md#declare-closed-tools-explicitly)

@@ -2,6 +2,7 @@ defmodule ExAgent do
   @external_resource "README.md"
 
   @moduledoc stability: :stable
+  @moduledoc candidate_fields: [:context_overflow, :handoffs, :observability, :spend_budget]
   @moduledoc "README.md"
              |> File.read!()
              |> String.split("<!-- MDOC -->")
@@ -79,13 +80,20 @@ defmodule ExAgent do
                     output_retries tool_timeout max_concurrent_tools max_steps on_max_steps max_payload_bytes
                     max_history_bytes usage_limits capabilities output_validators name
                     observability skills rate_limiter spend_budget context_overflow handoffs)a
+  @agent_required [:model]
+  @resume_required [:continuation]
+  @agent_candidate_options [:context_overflow, :handoffs, :observability, :spend_budget]
+  @run_candidate_options [:fixture, :observability, :on_steering, :usage_limits]
   # -------------------------------------------------------------------------
   # Construction
   # -------------------------------------------------------------------------
+  @doc validated_options: {@agent_options, @agent_required},
+       candidate_options: @agent_candidate_options
   @doc """
   Build an agent from options. Use `:output` for the output spec.
   Options must be a keyword list with known, unique keys. Pass `:permissions`
-  in the options for each run.
+  in the options for each run. The `:context_overflow`, `:handoffs`,
+  `:observability` and `:spend_budget` options use candidate integrations.
 
   `:output` is `:text`, an object JSON Schema map, an Ecto schema module, an `ExAgent.Output` spec
   (`ExAgent.Output.tool/2` or the output function `ExAgent.Output.function/4`)
@@ -191,7 +199,7 @@ defmodule ExAgent do
   """
   @spec new(keyword()) :: t()
   def new(opts) do
-    opts = ExAgent.Options.validate!(opts, "ExAgent.new", @agent_options, [:model])
+    opts = ExAgent.Options.validate!(opts, "ExAgent.new", @agent_options, @agent_required)
     opts = ExAgent.Skills.expand(opts)
     capabilities = Keyword.get(opts, :capabilities, [])
     Config.capabilities!(capabilities)
@@ -290,6 +298,7 @@ defmodule ExAgent do
   # -------------------------------------------------------------------------
   # Running
   # -------------------------------------------------------------------------
+  @doc validated_options: {Config, []}, candidate_options: @run_candidate_options
   @doc """
   Run the agent against `prompt`, returning `{:ok, result}` or `{:error, _}`.
 
@@ -337,7 +346,7 @@ defmodule ExAgent do
     * `:approve`           — `(tool_call -> :approve | :deny)` callback for `:ask`
       rules. It cannot be combined with `:continuation`, which persists the
       request for `ExAgent.Continuation.decide/4` instead.
-    * `:usage_limits`      — a valid `%ExAgent.UsageLimits{}` or `nil`. The
+    * `:usage_limits`      — candidate per-call `%ExAgent.UsageLimits{}` or `nil`. The
       run uses the lowest configured threshold for each dimension. Strict
       accounting applies if either the agent or this option requires it.
     * `:estimate_cost`     — a one-argument function of usage for a homogeneous
@@ -407,15 +416,18 @@ defmodule ExAgent do
     ExAgent.RunStream.resume(Config.definition!(agent), reference, opts)
   end
 
+  @doc validated_options: {Config, @resume_required},
+       candidate_options: @run_candidate_options,
+       candidate_variants: [:catalog]
   @doc """
   Resume a persisted approval from an explicitly supplied trusted agent and configuration.
-  Alternatively pass an `ExAgent.Catalog` and a runtime `:continuation`
+  The candidate catalogue variant takes an `ExAgent.Catalog` and a runtime `:continuation`
   configuration with the Store, ID and lease settings. The exact saved
   definition, policy and model references select the agent and model codec.
   An absent version gives `{:definition_unavailable, ref}`.
   A mismatch gives `{:definition_incompatible, field}`.
   Uses the options of `run/3` and requires `:continuation`. The saved limits,
-  the agent's limits and the optional `:usage_limits` all constrain the
+  the agent's limits and the candidate `:usage_limits` override all constrain the
   resumed run. Invalid options raise `ArgumentError` before accessing the
   record, including at stream construction for `resume_stream/3`.
 
@@ -431,13 +443,14 @@ defmodule ExAgent do
         ) ::
           {:ok, result()} | {:error, ExAgent.RunError.t()}
   def resume(agent, reference, opts \\ []) do
-    opts = Config.run_options!(opts, "run", [:continuation])
+    opts = Config.run_options!(opts, "run", @resume_required)
     Lifecycle.resume(resume_source!(agent, opts), reference, opts)
   end
 
   @doc false
   defdelegate validate_model_reconciliation(agent, record, config), to: Restore
 
+  @doc validated_options: {Config, []}, candidate_options: @run_candidate_options
   @doc """
   Run an auxiliary/delegated agent under an existing run's execution scope.
 
@@ -541,6 +554,7 @@ defmodule ExAgent do
   @doc false
   defdelegate run_composition_step(writer, definition, step_id, opts \\ []), to: Composition
 
+  @doc validated_options: {Config, []}, candidate_options: @run_candidate_options
   @doc """
   Run synchronously and return the output value directly.
 
@@ -558,6 +572,7 @@ defmodule ExAgent do
     end
   end
 
+  @doc validated_options: {Config, []}, candidate_options: @run_candidate_options
   @doc ~S"""
   Run the agent, returning a **lazy stream** of typed `{type, data}` elements.
 
@@ -595,7 +610,7 @@ defmodule ExAgent do
   element the consumer has not asked for is not produced. A slow consumer
   slows the run; it does not bound an adapter's own HTTP buffers.
 
-  Accepts the options of `run/3`, including `:usage_limits`. Malformed options
+  Accepts the options of `run/3`, including the candidate `:usage_limits`. Malformed options
   raise `ArgumentError` when constructing the stream.
 
   The stream closes its worker and guardian before delivering the terminal
@@ -613,10 +628,14 @@ defmodule ExAgent do
     ExAgent.RunStream.new(Config.definition!(agent), prompt, opts)
   end
 
+  @doc validated_options: {Config, @resume_required},
+       candidate_options: @run_candidate_options,
+       candidate_variants: [:catalog]
   @doc """
   Open a new lazy stream for a persisted continuation. The earlier paused
   stream stays terminal. Accepts the options of `resume/3`, including
-  `:usage_limits`. Options are checked at construction as in `run_stream/3`.
+  the candidate `:usage_limits` and catalogue variant. Options are checked
+  at construction as in `run_stream/3`.
   Use the same v1 reference as `resume/3`. Reference and readiness failures
   are emitted as `{:error, %ExAgent.RunError{}}`.
   """
@@ -627,7 +646,7 @@ defmodule ExAgent do
         ) ::
           Enumerable.t()
   def resume_stream(agent, reference, opts \\ []) do
-    opts = Config.run_options!(opts, "run", [:continuation])
+    opts = Config.run_options!(opts, "run", @resume_required)
     ExAgent.RunStream.resume(resume_source!(agent, opts), reference, opts)
   end
 

@@ -1,5 +1,12 @@
 defmodule ExAgent.ModelRequestParameters do
   @moduledoc stability: :stable
+  @moduledoc internal_fields: [
+               :attempt_observation,
+               :dispatch_scope,
+               :fixture,
+               :rate_admission,
+               :stream_guard
+             ]
   @moduledoc """
   The per-request contract handed to a model. It bundles the tools the agent
   has prepared (function tools + output tools), the negotiated output mode, and

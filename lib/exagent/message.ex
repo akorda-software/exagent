@@ -85,6 +85,7 @@ defmodule ExAgent.Message do
               timestamp: DateTime.t() | nil
             }
 
+      @doc stability: :candidate
       @doc """
       Build a v1 provider file reference for a prompt. For a PDF in Gemini,
       pass `:google`, the URI returned by Gemini's Files API,
@@ -453,6 +454,7 @@ defmodule ExAgent.Message do
 
   defmodule Response do
     @moduledoc stability: :stable
+    @moduledoc candidate_fields: [:citations]
     @moduledoc """
     A message returned *by* the model.
 
@@ -501,6 +503,7 @@ defmodule ExAgent.Message do
 
     def text_result?(_), do: false
 
+    @doc stability: :candidate
     @doc "Citations of the model's original answer, in retained order."
     @spec citations(t()) :: [Citation.t()]
     def citations(%__MODULE__{citations: citations}), do: citations

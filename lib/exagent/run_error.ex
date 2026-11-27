@@ -1,5 +1,7 @@
 defmodule ExAgent.RunError do
   @moduledoc stability: :stable
+  @moduledoc candidate_fields: [:confirmed_program_steps],
+             candidate_variants: [:shared_spend_budget_errors]
   @moduledoc """
   An operational run failure with the last confirmed execution state.
 
@@ -80,7 +82,7 @@ defmodule ExAgent.RunError do
 
   An agent definition with `ExAgent.Tool.CodeMode` returns
   `{:unsupported, {:code_mode, :continuation}}` when admitted to a persisted run.
-  A failure in a live tool batch can include `confirmed_program_steps` with
+  A failure in a live tool batch can include the candidate `confirmed_program_steps` field with
   the nested outcomes observed before the failure. Each entry includes the
   one-based step, the program and nested call references, the declared effect
   and the observed status. Arguments and results stay out of this evidence.
@@ -127,7 +129,7 @@ defmodule ExAgent.RunError do
   usage and puts a complete provider reply in `partial.pending_response`. A confirmed
   incomplete terminal keeps its `{:incomplete_response, finish}` reason.
 
-  A shared account refusal gives
+  Candidate shared account admission can return
   `{:usage_limit_exceeded, :budget_cents, {:retry_after_ms, wait}}`. The wait
   is a delay in milliseconds, `:infinity` when the reservation exceeds the
   ceiling, or `:unknown` when pending charges preclude a retry estimate.

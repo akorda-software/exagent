@@ -21,16 +21,18 @@ defmodule ExAgent.MCP.StreamableHTTP do
   @reserved ~w(accept content-type content-length host connection transfer-encoding mcp-session-id mcp-protocol-version last-event-id)
   @provider_reserved ~w(expect te trailer upgrade proxy-authorization traceparent tracestate baggage)
 
+  @option_keys [
+    :url,
+    :finch,
+    :headers,
+    :headers_provider,
+    :protocol_version,
+    :tasks | Keyword.keys(@limits)
+  ]
+  @moduledoc validated_option_keys: @option_keys
+
   @doc false
-  def option_keys,
-    do: [
-      :url,
-      :finch,
-      :headers,
-      :headers_provider,
-      :protocol_version,
-      :tasks | Keyword.keys(@limits)
-    ]
+  def option_keys, do: @option_keys
 
   # Returns the first invalid key; Client.start_link/1 raises ArgumentError with it.
   @doc false

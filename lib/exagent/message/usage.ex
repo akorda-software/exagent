@@ -1,5 +1,6 @@
 defmodule ExAgent.Message.Usage do
   @moduledoc stability: :stable
+  @moduledoc candidate_fields: [:units]
   @moduledoc """
   Qualified metrics for a response or aggregate. `accounting` is a versioned,
   string-keyed JSON map, separate from additive token details. Reported means
@@ -17,7 +18,7 @@ defmodule ExAgent.Message.Usage do
   counts as reported. Supply a complete version 1 map to describe normalized
   or partial usage. See [the usage example](models-and-limits.md#qualify-usage-in-an-adapter).
 
-  `units` optionally describes non-token measurements. It accepts only
+  The candidate `units` field optionally describes non-token measurements. It accepts only
   `"audio_input_milliseconds"`, `"audio_output_milliseconds"`,
   `"input_characters"`, `"output_images"`, `"output_pages"` and
   `"rerank_search_units"`. Each entry
@@ -39,6 +40,7 @@ defmodule ExAgent.Message.Usage do
     units: %{}
   ]
 
+  @typedoc stability: :candidate
   @type unit :: %{
           required(String.t()) => non_neg_integer() | String.t() | nil
         }
@@ -240,6 +242,7 @@ defmodule ExAgent.Message.Usage do
   defp available(n) when is_integer(n) and n >= 0, do: "available"
   defp available(_), do: "unavailable"
 
+  @doc stability: :candidate
   @doc """
   Attach a host price in cents. Pass a number for a complete estimate or
   `{:partial, cents}` for a known subtotal. Use zero only when it is known.

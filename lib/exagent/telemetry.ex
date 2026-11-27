@@ -1,5 +1,42 @@
 defmodule ExAgent.Telemetry do
+  @error_types ~w(
+    invalid_prompt invalid_prompt_part cancelled deadline_exceeded max_steps_exceeded
+    usage_limit_exceeded invalid_usage_limit accounting_unavailable cost_unknown
+    cost_estimator_required estimated_accounting_requires_request_limit concurrency_limit_exceeded
+    rate_limited rate_limiter_unavailable rate_limiter_migration_required
+    retention_limit_exceeded omitted_payload_history
+    request_error model_request_failed incomplete_response unsupported invalid_model_profile
+    duplicate_tool_call_id invalid_tool_call_id invalid_model_usage invalid_model_response_transform
+    invalid_tool_schema duplicate_tool_name invalid_tool_callable invalid_tool_control
+    invalid_tool_definition tool_execution_failed tool_retries_exhausted tool_approval_failed
+    tool_admission_timeout invalid_tool_result tool_requires_deferral deferral_unsupported
+    invalid_output_schema invalid_output_configuration output_validation_failed
+    output_retries_exhausted output_function_failed output_not_persistable
+    capability_failed guardrail_tripped invalid_continuation_configuration
+    continuation_conflict continuation_not_ready continuation_owner_lost
+    continuation_lease_expired continuation_lease_unconfirmed
+    continuation_checkpoint_failed continuation_abort_conflict
+    store_option_required store_migration_required run_header_missing
+    continuation_model_binding_changed continuation_output_changed continuation_definition_changed
+    definition_unavailable definition_incompatible continuation_adoption_required continuation_adoption_blocked
+    continuation_tools_changed
+    continuation_handoff_catalog_changed invalid_continuation_handoff
+    continuation_handoff_batch_failed continuation_handoff_control_unconfirmed
+    multiple_handoffs handoff_refused
+    continuation_guardrail_policy_changed continuation_guardrail_control_unconfirmed
+    invalid_continuation_guardrail_evidence
+    continuation_child_descriptor_required continuation_delegation_definition_missing
+    model_continuation_preflight_required invalid_model_continuation_preflight
+    invalid_delegation_definition composition_definition_changed workflow_failed
+    worker_exit execution_failed
+  )
+  @other_error_type "other"
+
   @moduledoc stability: :stable
+  @moduledoc error_types: [@other_error_type | @error_types],
+             candidate_variants: [:genai_attempt_metadata],
+             candidate_errors: ~w(definition_unavailable definition_incompatible
+                                  continuation_adoption_required continuation_adoption_blocked)
   @moduledoc """
   Telemetry event helpers.
 
@@ -55,7 +92,7 @@ defmodule ExAgent.Telemetry do
       **only** for the dimensions the provider reported: an unreported dimension
       is absent, never zero. `ExAgent.Models.ReqLLM` counts a dimension only with
       evidence (see its "Usage" section).
-    * `[:exagent, :model, :reasoning_prefix, :reset]` — input reasoning retired
+    * `[:exagent, :model, :reasoning_prefix, :reset]` (candidate) — input reasoning retired
       when projecting a request, selecting a portable ReqLLM leaf or processing
       a reported Responses prefix mismatch. Measurements: `%{dropped_blocks}`.
       Metadata: `%{model, provider, reasons}` and, in a run, `run_id` and
@@ -67,7 +104,8 @@ defmodule ExAgent.Telemetry do
       root_run_id, model_request_id, step, model, provider, operation,
       conversation_compacted, stream, source, fixture, telemetry_span_context`.
       The opaque span context matches the span's `exagent.attempt.id`.
-      Group by the logical request ID. The operation is `"chat"`.
+      Group by the logical request ID. The candidate GenAI fields are
+      `operation` (`"chat"`) and `conversation_compacted`.
       `conversation_compacted` is `true` when the effective projection is
       known to be compacted and `nil` otherwise. Model and GenAI provider
       labels come from the selected adapter. Invalid labels map to `"other"`.
@@ -80,7 +118,7 @@ defmodule ExAgent.Telemetry do
       `finish_reason`, `http_status` and the same coverage and price fields
       as logical requests. The price is the adapter's estimate when supplied.
       The finish, HTTP status and usage quality are `nil` when unavailable.
-    * `[:exagent, :embeddings, :request, :start | :stop]` — one pair per
+    * `[:exagent, :embeddings, :request, :start | :stop]` (candidate) — one pair per
       admitted embeddings or rerank dispatch. Metadata includes `operation`
       (`"embeddings"` or `"rerank"`), `provider`, `model`, `input_items`,
       `run_id`, `call_ref` and `telemetry_span_context`. The latter matches the
@@ -109,7 +147,7 @@ defmodule ExAgent.Telemetry do
       permit's terminal report. Measurements are `%{count: 1, delay_ms: delay}`
       and metadata contains the configured quota `:key`. A single late report
       uses a delay of zero.
-    * `[:exagent, :spend_budget, :settlement, :unconfirmed]` counts a settlement
+    * `[:exagent, :spend_budget, :settlement, :unconfirmed]` (candidate) counts a settlement
       whose retry could not be confirmed. Measurements are `%{count: 1}` and
       metadata is empty.
     * `[:exagent, :conversations, :activation]` counts cold activation activity
@@ -267,43 +305,10 @@ defmodule ExAgent.Telemetry do
     defp key_tag(%{key: key}) when is_binary(key), do: %{key: key}
     defp key_tag(%{key: key}), do: %{key: inspect(key)}
 
-    # Custom models and capabilities can return application-defined atoms or
-    # exception classes. Never turn them into a new time series per value.
-    # Top-level diagnostics from the public run failure vocabulary. Reasons inside
-    # RequestError and tool failures belong to their enclosing category.
-    @error_types ~w(
-      invalid_prompt invalid_prompt_part cancelled deadline_exceeded max_steps_exceeded
-      usage_limit_exceeded invalid_usage_limit accounting_unavailable cost_unknown
-      cost_estimator_required estimated_accounting_requires_request_limit concurrency_limit_exceeded
-      rate_limited rate_limiter_unavailable rate_limiter_migration_required
-      retention_limit_exceeded omitted_payload_history
-      request_error model_request_failed incomplete_response unsupported invalid_model_profile
-      duplicate_tool_call_id invalid_tool_call_id invalid_model_usage invalid_model_response_transform
-      invalid_tool_schema duplicate_tool_name invalid_tool_callable invalid_tool_control
-      invalid_tool_definition tool_execution_failed tool_retries_exhausted tool_approval_failed
-      tool_admission_timeout invalid_tool_result tool_requires_deferral deferral_unsupported
-      invalid_output_schema invalid_output_configuration output_validation_failed
-      output_retries_exhausted output_function_failed output_not_persistable
-      capability_failed guardrail_tripped invalid_continuation_configuration
-      continuation_conflict continuation_not_ready continuation_owner_lost
-      continuation_lease_expired continuation_lease_unconfirmed
-      continuation_checkpoint_failed continuation_abort_conflict
-      store_option_required store_migration_required run_header_missing
-      continuation_model_binding_changed continuation_output_changed continuation_definition_changed
-      definition_unavailable definition_incompatible continuation_adoption_required continuation_adoption_blocked
-      continuation_tools_changed
-      continuation_handoff_catalog_changed invalid_continuation_handoff
-      continuation_handoff_batch_failed continuation_handoff_control_unconfirmed
-      multiple_handoffs handoff_refused
-      continuation_guardrail_policy_changed continuation_guardrail_control_unconfirmed
-      invalid_continuation_guardrail_evidence
-      continuation_child_descriptor_required continuation_delegation_definition_missing
-      model_continuation_preflight_required invalid_model_continuation_preflight
-      invalid_delegation_definition composition_definition_changed workflow_failed
-      worker_exit execution_failed
-    )
+    # Top-level run diagnostics form bounded metric tags.
+    # Application-defined reasons and nested causes share one series.
     defp error_tags(%{reason: %{type: type}}) when type in @error_types, do: %{reason: type}
-    defp error_tags(_), do: %{reason: "other"}
+    defp error_tags(_), do: %{reason: @other_error_type}
   end
 
   @doc false

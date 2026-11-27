@@ -1,5 +1,6 @@
 defmodule ExAgent.MCP.Client do
   @moduledoc stability: :stable
+  @moduledoc api_struct: :internal, candidate_variants: [:authorization_required]
   @moduledoc """
   A client for [Model Context Protocol](https://modelcontextprotocol.io) servers
   over **stdio** or opt-in **Streamable HTTP**, exposing tools as `ExAgent.Tool`s.
@@ -18,7 +19,7 @@ defmodule ExAgent.MCP.Client do
   continuation requires explicit trusted endpoint/principal references through
   `:continuation_binding`; ordinary tools work without those references.
 
-  An HTTP 401 or 403 with a Bearer challenge returns
+  The candidate HTTP authorization challenge maps a 401 or 403 with a Bearer challenge to
   `{:error, {:authorization_required, challenge}}`. See
   `t:authorization_challenge/0` for the fields supplied by the peer.
   The host discovers the authorization server, obtains a token and updates
@@ -100,6 +101,12 @@ defmodule ExAgent.MCP.Client do
   )c
   @stdio_spawn_errors [:badarg, :eacces, :emfile, :enoent, :enomem, :enotdir, :system_limit]
 
+  @common_options ~w(name transport timeout max_pending max_frame_bytes continuation_binding image_tools trace)a
+  @stdio_options @common_options ++ ~w(command args env environment_policy cd)a
+  @stdio_required [:command]
+  @http_required [:url, :finch]
+  @http_provider_required [:url]
+
   defstruct transport_ref: nil,
             parent: nil,
             send_fun: nil,
@@ -130,6 +137,7 @@ defmodule ExAgent.MCP.Client do
 
   @type t :: GenServer.server()
 
+  @typedoc stability: :candidate
   @typedoc """
   The peer's protected resource metadata URL, space-delimited OAuth scope
   string and OAuth error code. Each absent or invalid field is `nil`.
@@ -145,6 +153,12 @@ defmodule ExAgent.MCP.Client do
   # Public API
   # ---------------------------------------------------------------------------
 
+  @doc validated_options: [
+         stdio: {@stdio_options, @stdio_required},
+         streamable_http: {{@common_options, HTTP}, @http_required},
+         streamable_http_with_headers_provider: {{@common_options, HTTP}, @http_provider_required}
+       ],
+       candidate_options: [:tasks]
   @doc """
   Start the client and negotiate its revision. Stdio spawns a server and
   initializes it. HTTP uses the header provider or the supplied application-owned
@@ -293,9 +307,6 @@ defmodule ExAgent.MCP.Client do
     end
   end
 
-  @common_options ~w(name transport timeout max_pending max_frame_bytes continuation_binding image_tools trace)a
-  @stdio_options ~w(command args env environment_policy cd)a
-
   # Each transport accepts its own options; one of the other transport is
   # rejected like an unknown one, before any process or connection starts.
   defp options!(opts) do
@@ -305,15 +316,19 @@ defmodule ExAgent.MCP.Client do
     case Keyword.get(opts, :transport) do
       :streamable_http ->
         allowed = @common_options ++ HTTP.option_keys()
-        required = if Keyword.has_key?(opts, :headers_provider), do: [:url], else: [:url, :finch]
+
+        required =
+          if Keyword.has_key?(opts, :headers_provider),
+            do: @http_provider_required,
+            else: @http_required
+
         ExAgent.Options.validate!(opts, "MCP.Client (streamable_http)", allowed, required)
 
       nil ->
-        allowed = @common_options ++ @stdio_options
-        ExAgent.Options.validate!(opts, "MCP.Client (stdio)", allowed, [:command])
+        ExAgent.Options.validate!(opts, "MCP.Client (stdio)", @stdio_options, @stdio_required)
 
       {send_fun, _ref} when is_function(send_fun, 2) ->
-        ExAgent.Options.validate!(opts, "MCP.Client (stdio)", @common_options ++ @stdio_options)
+        ExAgent.Options.validate!(opts, "MCP.Client (stdio)", @stdio_options)
 
       _ ->
         ExAgent.Options.invalid!(

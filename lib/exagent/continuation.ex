@@ -148,6 +148,7 @@ defmodule ExAgent.Continuation do
   @typedoc ~s(A host-owned reference with string keys "id" and "version".)
   @type versioned_reference :: %{required(String.t()) => String.t()}
 
+  @typedoc candidate_variants: [:catalog_references, :tool_effect_details]
   @typedoc "Operator details and versioned configuration references from one revision."
   @type run_details :: %{
           required(:id) => String.t(),
@@ -203,8 +204,11 @@ defmodule ExAgent.Continuation do
 
   @actor [:actor, :authorize]
   @request_options [:actor, :authorize, :tool, :diagnostics]
+  @approval_options [:catalog | @request_options]
+  @census_options [page_size: 50, include_closed: false]
   @id_options [:record_id, :revision, :operation_id, :actor, :authorize, :diagnostics]
   @binding_required [:record_id, :revision, :operation_id | @actor]
+  @reconcile_tool_options {[:tool | @id_options], [:tool | @binding_required]}
   @administrative_options %{
     recover: {@id_options, @binding_required},
     adopt: {[:definition | @id_options], [:definition | @binding_required]},
@@ -265,7 +269,7 @@ defmodule ExAgent.Continuation do
     end
   end
 
-  @doc stability: :candidate
+  @doc stability: :candidate, validated_options: {@census_options, []}
   @doc """
   Count records in a trusted Store scope or list of scopes by saved definition,
   policy, model references and status. The result contains the total
@@ -294,7 +298,7 @@ defmodule ExAgent.Continuation do
           | {:error, term()}
   def census(store, opts \\ []) do
     label = "Continuation.census"
-    opts = Options.validate!(opts, label, page_size: 50, include_closed: false)
+    opts = Options.validate!(opts, label, @census_options)
     Options.check!(opts[:page_size] in 1..100, label, :page_size, "an integer in 1..100")
     Options.check!(is_boolean(opts[:include_closed]), label, :include_closed, "a boolean")
 
@@ -533,6 +537,11 @@ defmodule ExAgent.Continuation do
     end
   end
 
+  @doc validated_options: [
+         approval: {@approval_options, @actor},
+         id: {@id_options, @binding_required}
+       ],
+       candidate_options: [:catalog]
   @doc """
   Persist a reviewer decision without executing IO on behalf of the agent.
 
@@ -540,6 +549,7 @@ defmodule ExAgent.Continuation do
   `{:approve, args: map}` (an edit), `:deny`, `{:deny, message: text}` or
   `:cancel`. Options are `:actor` and `:authorize` (required), `:tool` (the
   `ExAgent.Tool` the model was offered, required to edit) and `:diagnostics`.
+  The candidate `:catalog` option resolves the tool from the saved binding.
 
     * An edit must use a tool with the request's name and schema fingerprint
       (`{:error, :tool_mismatch}`) and arguments that pass its validation, JSON
@@ -634,7 +644,7 @@ defmodule ExAgent.Continuation do
   @doc false
   def decide_options!(%ApprovalRequest{}, decision, opts) do
     label = "Continuation.decide"
-    opts = Options.validate!(opts, label, [:catalog | @request_options], @actor)
+    opts = Options.validate!(opts, label, @approval_options, @actor)
     diagnostics!(opts, label)
 
     Options.check!(
@@ -1159,6 +1169,7 @@ defmodule ExAgent.Continuation do
     end)
   end
 
+  @doc stability: :candidate, validated_options: @reconcile_tool_options
   @doc """
   Look up a write's outcome through its tool's declared reconciler. An arity-two
   reconciler can read the result of a stored external deferral, including one
@@ -1183,7 +1194,8 @@ defmodule ExAgent.Continuation do
           {:ok, admin_reply()} | {:error, term()}
   def reconcile_tool(store, id, effect_id, opts) do
     label = "Continuation.reconcile_tool"
-    opts = Options.validate!(opts, label, [:tool | @id_options], [:tool | @binding_required])
+    {allowed, required} = @reconcile_tool_options
+    opts = Options.validate!(opts, label, allowed, required)
     diagnostics!(opts, label)
     tool = tool!(opts, label, true)
 
@@ -1334,6 +1346,7 @@ defmodule ExAgent.Continuation do
 
   defp effect_fields(_, _), do: %{}
 
+  @doc candidate_variants: [:catalog]
   @doc """
   Reconcile an uncertain Model request with host-confirmed effective (post-hook)
   response and portable model data. Evidence is `%{response: response,
@@ -1356,7 +1369,7 @@ defmodule ExAgent.Continuation do
   and its `:continuation` references/model codec (both required). For a child
   or workflow step use that leaf's agent and its `:definition`, `:policy`,
   `:model_ref` and `:model_codec`. Resolve them from the effect's `:leaf` in
-  `get/2`, or pass `agent: catalog` and omit `:continuation` to use the
+  `get/2`, or use the candidate `agent: catalog` variant and omit `:continuation` to use the
   exact saved leaf references. A missing entry returns
   `{:error, {:definition_unavailable, ref}}`. For a workflow, first recover
   the expired claim. The reply stays
@@ -1394,6 +1407,8 @@ defmodule ExAgent.Continuation do
     end
   end
 
+  @doc validated_options: @administrative_options.retry_effect,
+       candidate_variants: [:catalog, :read_tool_retry, :trusted_model_preflight]
   @doc """
   Authorize a new linked attempt using a binding from `get/2`'s
   `:retryable_effects`. Supply `:operation_id`, `:actor` and `:authorize`.
@@ -1420,7 +1435,7 @@ defmodule ExAgent.Continuation do
   The preflight relies on the host's declared `:model_ref` for identity. Give
   each backend and configuration that must be distinguished its own versioned
   reference and resolve it with the trusted definition and codec.
-  A catalogue passed as `agent: catalog` supplies both values.
+  The candidate `agent: catalog` variant supplies both values.
   Replaying a confirmed receipt works without the agent and codec.
 
   Resume needs a new claim and intent acknowledgement before dispatch.
@@ -1500,7 +1515,7 @@ defmodule ExAgent.Continuation do
     catalog?
   end
 
-  @doc stability: :candidate
+  @doc stability: :candidate, validated_options: @administrative_options.adopt
   @doc """
   Authorize a settled agent conversation to start its next turn under a
   specific catalogue definition. Supply the exact `:record_id`, `:revision`,

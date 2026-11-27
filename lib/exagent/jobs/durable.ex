@@ -6,8 +6,8 @@ if Code.ensure_loaded?(Oban) do
 
     **Stability — Stable.**
 
-    Configure `:definition` on the worker with a catalogue or a trusted
-    catalogue builder for its namespace, or implement `resolve/2`. The
+    Implement `resolve/2`, or use the candidate `:definition` option with a
+    catalogue or a trusted catalogue builder for its namespace. The
     resolver returns the exact versioned agent, its C7 policy/model references
     and codec, and fresh run options. Each job owns
     its execution scope, expiry and active-time budget. Tools run through the
@@ -44,6 +44,7 @@ if Code.ensure_loaded?(Oban) do
     @callback resolve(String.t(), definition_ref()) ::
                 {:ok, ExAgent.t(), map(), keyword()} | {:error, term()}
 
+    @doc stability: :candidate
     @doc "Return the trusted catalogue for this namespace, optionally with fresh run options."
     @callback definition(String.t()) :: Catalog.t() | {Catalog.t(), keyword()}
 
@@ -60,7 +61,6 @@ if Code.ensure_loaded?(Oban) do
 
     @doc """
     Opt a trusted namespace and versioned definition into automatic recovery.
-    This callback is a candidate API.
     The default is manual recovery. Return `:manual` or options with a
     required `:actor` and the regular arity-three continuation `:authorize`
     callback. `:model` is `:cancel` by default, `:leave`, or `:retry` to
@@ -127,8 +127,9 @@ if Code.ensure_loaded?(Oban) do
        }, opts}
     end
 
+    @doc candidate_options: [:definition]
     @doc """
-    Define the host Oban worker. Set `definition: &catalog/1` for a
+    Define the host Oban worker. Set the candidate `definition: &catalog/1` for a
     namespace-specific catalogue, or pass a catalogue expression directly.
     This option is evaluated by the worker at delivery. Other options besides
     `:segments` are passed to Oban.
@@ -171,10 +172,12 @@ if Code.ensure_loaded?(Oban) do
     def definition_for(builder, namespace) when is_function(builder, 1), do: builder.(namespace)
     def definition_for(catalog, _namespace), do: catalog
 
+    @new_options [oban: Oban]
+    @doc validated_options: {@new_options, []}
     @doc "Bind a worker and an authenticated namespace to a running Oban instance."
     @spec new(module(), String.t(), keyword()) :: t()
     def new(worker, namespace, opts \\ []) do
-      opts = Options.validate!(opts, "Jobs.Durable", oban: Oban)
+      opts = Options.validate!(opts, "Jobs.Durable", @new_options)
 
       bind(worker, namespace, Oban.config(opts[:oban]))
     end

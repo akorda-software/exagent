@@ -3,6 +3,8 @@ defmodule Mix.Tasks.Exagent.Doctor do
 
   @shortdoc "Inspect a consumer's ExAgent installation without starting it"
   @moduledoc stability: :stable
+  @moduledoc candidate_options: [:catalogue_max_age_days, :check_catalog, :check_recovery],
+             candidate_variants: [:catalog_checks, :model_lifecycle, :provider_redirect]
   @moduledoc """
   Inspect the local model catalogue, transport, optional dependencies and host runtime.
 
@@ -63,6 +65,7 @@ defmodule Mix.Tasks.Exagent.Doctor do
     check_jobs: [:boolean, :keep],
     check_quota: [:boolean, :keep]
   ]
+  @moduledoc mix_switches: @switches
 
   @impl true
   def run(args) do

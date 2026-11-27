@@ -1,5 +1,6 @@
 defmodule ExAgent.Event do
   @moduledoc stability: :stable
+  @moduledoc candidate_variants: [:approval_requested_permission_rule]
   @moduledoc """
   Versioned, serializable event envelope — ExAgent's UI/runtime contract.
 
@@ -312,7 +313,7 @@ defmodule ExAgent.Event do
   | `:tool_call_started` | `step tool call_ref args args_source` | `args` |
   | `:tool_call_finished` | `step tool call_ref status content content_withheld usage duration_ms duration_measured` | `content` |
   | `:tool_data` | `step call_ref tool part_id name data transient` | `data` |
-  | `:approval_requested` | `continuation pending` (item identifiers and optional `permission_rule`) | — |
+  | `:approval_requested` | `continuation pending` (item identifiers and optional candidate `permission_rule`) | — |
   | `:approval_decided` | `action approval_id call_ref tool continuation` | — |
   | `:deferred_result_supplied` | `deferral_id call_ref tool status continuation` | — |
   | `:run_step_finished` | `step outcome` | — |

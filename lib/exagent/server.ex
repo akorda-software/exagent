@@ -126,7 +126,9 @@ defmodule ExAgent.Server do
   @request_base @forwarded_request_options ++ ~w(observability trace_context)a
   @chat_options @request_base ++ ~w(message_history timeout request_id)a
   @submit_options @chat_options ++ [:idempotency_key]
+  @send_options [:queue | @submit_options]
   @resume_options @request_base ++ ~w(timeout)a
+  @request_candidate_options [:observability, :usage_limits]
   @payload_limits [:max_input_bytes, :max_pending_bytes, :max_history_bytes]
   @empty_usage Usage.sum([])
 
@@ -196,6 +198,8 @@ defmodule ExAgent.Server do
               event_floor: 0
   end
 
+  @doc validated_options: {@start_options, [:agent]},
+       candidate_options: [:continuation_catalog, :observability]
   @doc """
   Start with `:agent` and optional `:agent_id`, `:name`, `:store`, `:pubsub`,
   `:namespace` (trusted application string, nil for legacy), `:metadata`,
@@ -288,12 +292,13 @@ defmodule ExAgent.Server do
     }
   end
 
+  @doc validated_options: {@chat_options, []}, candidate_options: @request_candidate_options
   @doc """
   Execute a run and wait for its outcome. Options are `:deps`, `:model_settings`, `:stream_text`,
   `:tool_call_deltas`, `:child_events`, `:estimate_cost`, `:deadline`, `:max_concurrent_requests`,
   `:max_concurrent_tools`, `:permissions`,
   `:approve`, `:observability`, `:trace_context`, `:message_history`, `:timeout`,
-  and `:request_id`. An optional `%ExAgent.UsageLimits{}` in `:usage_limits`
+  and `:request_id`. A `%ExAgent.UsageLimits{}` in the candidate `:usage_limits` option
   tightens the agent's limits for this turn. The smaller threshold wins for
   each field, and strict accounting wins when both policies are supplied.
   Explicit `:message_history` overrides accumulated context. The Server owns
@@ -410,6 +415,7 @@ defmodule ExAgent.Server do
     read(server, {:receipt, key}, opts)
   end
 
+  @doc validated_options: {@send_options, []}, candidate_options: @request_candidate_options
   @doc """
   Submit a turn and acknowledge admission before waiting for completion.
 
@@ -443,12 +449,13 @@ defmodule ExAgent.Server do
   @spec send_message(GenServer.server(), term(), keyword()) ::
           {:ok, admission_receipt()} | {:error, term()}
   def send_message(server, prompt, opts \\ []) do
-    opts = request_options!(opts, [:queue | @submit_options])
+    opts = request_options!(opts, @send_options)
     {queue?, opts} = Keyword.pop(opts, :queue, true)
     Options.check!(is_boolean(queue?), "Server.send_message", :queue, "a boolean")
     submit(server, if(queue?, do: :send_message, else: :send_if_idle), prompt, opts)
   end
 
+  @doc validated_options: {@submit_options, []}, candidate_options: @request_candidate_options
   @doc """
   Submit a turn at the front of the queue. Accepts the same options as
   `send_message/3` except `:queue` and returns the same admission receipt.
@@ -458,6 +465,7 @@ defmodule ExAgent.Server do
   def steer(server, prompt, opts \\ []),
     do: submit(server, :steer, prompt, request_options!(opts, @submit_options))
 
+  @doc stability: :candidate
   @doc """
   Correct the volatile root run identified by its `:run_started` event.
   Waits until a fresh model request takes the correction or the run ends.
@@ -830,6 +838,7 @@ defmodule ExAgent.Server do
   @spec pending(GenServer.server(), keyword()) :: {:ok, list()} | {:error, term()}
   def pending(server, opts \\ []), do: read(server, :pending, opts)
 
+  @doc candidate_options: [:catalog]
   @doc """
   Persist a host-authorized decision without resuming the run.
 
@@ -875,6 +884,7 @@ defmodule ExAgent.Server do
     )
   end
 
+  @doc validated_options: {@resume_options, []}, candidate_options: @request_candidate_options
   @doc """
   Resume the exact ready revision identified by `reference` in a new owned worker.
 
@@ -892,7 +902,7 @@ defmodule ExAgent.Server do
   `:max_concurrent_tools`, `:permissions`, `:observability`, `:trace_context`,
   `:usage_limits` and `:timeout` (`:infinity` by default). The run keeps its
   persisted history and request ID. The limits from the agent, saved run
-  and this call all apply.
+  and this call all apply. The per-call `:usage_limits` option is candidate.
 
   If the call exits without a reply, returns `{:error, :result_unconfirmed}`.
   Check the outcome of the referenced revision before retrying it.

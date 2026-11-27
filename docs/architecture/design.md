@@ -134,8 +134,12 @@ candidatas. Los módulos internos usan `@moduledoc false` y quedan fuera del
 | Interna | Implementación sin compromiso de compatibilidad, incluidos los módulos exportados con `@moduledoc false` y las funciones ocultas con `@doc false`. |
 
 El nivel abarca las firmas, opciones, resultados, errores, eventos, tipos y
-datos documentados del módulo. Una integración candidata conserva su nivel si
-se usa a través de un módulo estable. Las migraciones de APIs candidatas deben
+datos documentados del módulo. Dentro de un módulo estable, una función o un
+callback candidato declara `@doc stability: :candidate`. ExDoc muestra ese
+nivel junto a su firma. Las aridades generadas por argumentos por defecto
+heredan el nivel. Los campos, opciones y variantes candidatas se identifican
+en la documentación del contrato. Una integración candidata conserva su nivel
+si se usa a través de un módulo estable. Las migraciones de APIs candidatas deben
 respetar las reglas de restauración de [§8](#8-persistencia-y-continuaciones-c7-aprobación-y-continuación-persistidas).
 
 Para promover un contrato a estable, registra un ensayo de adopción en una
@@ -147,26 +151,54 @@ cualificación de un proveedor requiere peticiones a ese proveedor. Fija el
 perfil, la versión y la evidencia en el roadmap y anuncia la promoción en el
 changelog. Los contratos públicos nuevos parten como candidatos.
 
+`priv/api-stability.exs` es el manifiesto versionado de los módulos estables
+del checkout con sus dependencias opcionales. Se obtiene del BEAM y recoge
+funciones y macros públicas con sus aridades, tipos por nombre y aridad,
+campos públicos con defaults y obligatoriedad, y firmas y opcionalidad de
+callbacks públicos. También recoge las opciones declaradas en los metadatos
+`validated_options` con las mismas listas de claves, defaults y requisitos que
+usan sus validadores. Los valores calculados durante una operación se
+comprueban en las pruebas funcionales. El inventario de Telemetry recoge los
+nombres de eventos documentados y los códigos de diagnóstico de sus métricas.
+Las partes candidatas que figuran en él conservan su nivel.
+
+La prueba `api_stability_test.exs` detecta cambios en ese inventario y
+contrasta los niveles por función con este mapa. Para aceptar un cambio
+deliberado, ejecuta `mix exagent.api.manifest` desde el checkout y revisa el
+diff junto con el cambio de contrato y su migración. La política de
+compatibilidad abarca también la semántica y los formatos documentados.
+
 | Superficie | Estable | Candidata |
 |---|---|---|
-| Núcleo | `ExAgent`, `Result`, `RunContext`, `RunError`, `RunPaused`, `RequestError`, `ModelRetry`, `UsageLimits`, `CostGuard` | — |
-| Mensajes | `Message`, `Message.Request`, `Message.Response`, `Message.Usage`, `Message.Part`, `Message.Part.JobNotice`, `Message.Part.Retry`, `Message.Part.System`, `Message.Part.Text`, `Message.Part.Thinking`, `Message.Part.ToolCall`, `Message.Part.ToolReturn`, `Message.Part.User`. El historial y su códec JSON son portables y versionados. | `Message.Citation`, `Message.Citation.Range` |
+| Núcleo | `ExAgent`, `Result`, `RunContext`, `RunError`, `RunPaused`, `RequestError`, `ModelRetry`, `UsageLimits`, `CostGuard` | `Result.citations/1` |
+| Mensajes | `Message`, `Message.Request`, `Message.Response`, `Message.Usage`, `Message.Part`, `Message.Part.JobNotice`, `Message.Part.Retry`, `Message.Part.System`, `Message.Part.Text`, `Message.Part.Thinking`, `Message.Part.ToolCall`, `Message.Part.ToolReturn`, `Message.Part.User`. El historial y su códec JSON son portables y versionados. | `Message.Citation`, `Message.Citation.Range`, `Message.Part.User.file_reference/4`, `Message.Response.citations/1`, `Message.Usage.with_estimated_cost/2` |
 | Modelos y cuotas | `Model`, `ModelProfile`, `ModelSettings`, `ModelRequestParameters`, `Models.ReqLLM`, `Models.Fallback`, `Models.Test`, `RateLimiter`, `RateLimiter.Adapter`, `RateLimiter.Postgres`. Los perfiles ReqLLM tienen la cobertura indicada en la [guía de modelos](../guides/models-and-limits.md). | — |
 | Presupuesto compartido | — | `UsageLimits.Budget`, `UsageLimits.Budget.Adapter`, `UsageLimits.Budget.Postgres`, `UsageLimits.WrapUp` |
-| Tools y extensiones | `Tool`, `Tools`, `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest` | `Guardrail`, `Judge`, `Judge.Approval`, `Tool.Advisor`, `Tool.CodeMode`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore`, `Tool.ResultStore.ETS`, `Tool.ResultStore.Postgres` |
+| Tools y extensiones | `Tool`, `Tools`, `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest` | `Guardrail`, `Judge`, `Judge.Approval`, `Permissions.decide/3`, `Permissions.match_rule/3`, `Tool.Advisor`, `Tool.CodeMode`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore`, `Tool.ResultStore.ETS`, `Tool.ResultStore.Postgres` |
 | Clasificación | — | `Verdict`, `Classifier`, `Classifier.Error`, `Classifier.NxServing`, `Classifier.ReqLLM`, `Classifier.Result` |
 | Media | — | `Media`, `Media.Error`, `Media.Image`, `Media.Images`, `Media.OCR`, `Media.Speech`, `Media.Transcription` |
 | Embeddings y rerank | — | `Embeddings`, `Embeddings.Embedding`, `Embeddings.Reranking`, `Embeddings.Error` |
-| Runtime y eventos | `Server`, `Server.Snapshot`, `AgentSupervisor`, `Conversations`, `Conversations.Registry`, `Runtime`, `PubSub`, `PubSub.Local`, `PubSub.None`, `PubSub.Phoenix`, `Event`, `Telemetry` | `Steering` |
+| Runtime y eventos | `Server`, `Server.Snapshot`, `AgentSupervisor`, `Conversations`, `Conversations.Registry`, `Runtime`, `PubSub`, `PubSub.Local`, `PubSub.None`, `PubSub.Phoenix`, `Event`, `Telemetry` | `Steering`, `Server.steer_run/3` |
 | Chat y transportes | — | `Chat`, `Chat.Reader`, `Chat.SSE`, `Chat.AISDK` |
 | Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy`, `Session.TurnPolicy.Initiative`, `Session.TurnPolicy.RoundRobin`, `Session.TurnPolicy.SupervisorPolicy`, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
-| Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Catalog`, `Store.ContractCase`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Continuation.adopt/4`, `Continuation.census/2`, `Jobs.Durable.recovery/2`, `Jobs.Durable.delivery_queue/2`, `Retention` |
-| Contexto | `Memory`, `Memory.ETS`, `Memory.Postgres`, `Skill`, `Skills`, `Skills.Gate`, `Skills.Restore` | `Compaction`, `Compaction.Summary`, `Compaction.Memo`, `Compaction.ClearToolResults`, `Plan`, `Workspace`, `Workspace.Backend`, `Workspace.Directory`, `Workspace.Memory`, `Workspace.Results`, `Workspace.Scratch` |
+| Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`, `Jobs.Durable.recovery/2`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Catalog`, `Store.ContractCase`, `Store.agent_key_in_namespace?/2`, `Store.retention_subject/3`, `Store.Postgres.check_recovery_schema/1`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Continuation.adopt/4`, `Continuation.census/2`, `Continuation.reconcile_tool/4`, `Jobs.Durable.definition/1`, `Jobs.Durable.delivery_queue/2`, `Retention` |
+| Contexto | `Memory`, `Memory.ETS`, `Memory.Postgres`, `Skill`, `Skills`, `Skills.Gate`, `Skills.Restore` | `Memory.erase_scope/2`, `Compaction`, `Compaction.Summary`, `Compaction.Memo`, `Compaction.ClearToolResults`, `Plan`, `Workspace`, `Workspace.Backend`, `Workspace.Directory`, `Workspace.Memory`, `Workspace.Results`, `Workspace.Scratch` |
 | MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `MCP.Client.Tasks`, `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory` |
 | Pruebas y evaluación | `Eval.Online` con su cola local | `Case`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Online.Durable`, `Eval.Report`, `Eval.Result`, `Eval.Scenario`, `Eval.Suite`, `Fixture`, `Testing` |
 | Observabilidad | `Observability.BoundedProcessor` | `Observability.OpenTelemetry`, `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
 | Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval` |
 | Paquetes del checkout | — | `KinoExAgent` y `ExAgentAsh` |
+
+Variantes candidatas dentro de contratos estables:
+
+| Contrato | Parte candidata |
+|---|---|
+| Tool y contexto | Los campos y opciones de `Tool` `effect`, `reconcile`, `reservation_cents` y `max_heap_bytes`. El retorno incierto con uso, `RunContext.call_ref` y la clave del primer despacho. |
+| Modelos y mensajes | `ModelProfile.reasoning_binding` y `file_references`, `Message.Response.citations` y `Message.Usage.units`. La continuación de un terminal de solo narración en Responses sigue pendiente de evidencia. |
+| Límites y gasto | Los overrides `:usage_limits` por llamada en el núcleo y Server. El límite local configurado en la definición y `{:usage_limit_exceeded, :budget_cents, cents}` son estables. La cuenta compartida `:spend_budget` y su forma con `{:retry_after_ms, wait}`, sus diagnósticos de cuenta y su evento de liquidación son candidatos. |
+| Permisos | `args:` bajo `:rules`, `permission_rule` en la aprobación y su evento. Las reglas por nombre y `Permissions.decide/2` son estables. |
+| Catálogo y C7 | `Server.start_link/1` con `:continuation_catalog`, `:catalog` al decidir, el argumento catálogo de `ExAgent.resume/3` y `resume_stream/3`, `agent: catalog` en operaciones de efecto y `:definition` en `use Jobs.Durable`. Incluye las nuevas proyecciones, diagnósticos de binding y variantes del retry de lectura o preflight de modelo. |
+| Otras extensiones | `RunError.confirmed_program_steps`, guards de Classifier en `Capability`, `:on_steering`, el desafío HTTP `:authorization_required`, `MCP.Server.Plug` con `:protected_resource` y `MCP.Client` con `:tasks`. Incluye los chequeos nuevos de catálogo, ciclo de modelo y recuperación de Doctor, y los metadatos GenAI de intento de modelo en Telemetry. |
 
 Son internos, entre otros, `ExAgent.Run` y `ExAgent.Run.*`,
 `ExecutionScope`, `RunEvent`, `Options`, `SnapshotData`, el transporte
@@ -183,7 +215,10 @@ gates de backend. El ensayo de la ola 13 y G3 usan el SDK y servidores MCP
 oficiales. El ensayo de la ola 15 y el Collector real de G3 respaldan el
 procesador acotado de spans y la evaluación muestreada local. La máquina de
 estados del modelo de pruebas y los generadores se verifican en el consumidor
-Phoenix generado. Véanse la
+Phoenix generado. El drenaje se ensayó durante el despliegue de tres réplicas
+con PostgreSQL. El callback `Jobs.Durable.recovery/2` pasó en ese ensayo y
+G3-w28 rescató la misma entrega Oban con Lifeline después de enviar la petición
+a Luna. Véanse la
 [fila G3 del roadmap](../development/roadmap.md#fase-g--puertas-de-publicación-30)
 y [la aceptación de ChatApp](../development/real-consumer-e2e.md#alcance).
 
@@ -3501,6 +3536,24 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-27 — Manifiesto de la API estable de 3.0 (ola 28)
+
+- **Problema.** Una ampliación dentro de un módulo estable heredaba SemVer
+  aunque su recorrido aún careciera de ensayo o cualificación. El mapa de
+  módulos tampoco detectaba cambios de aridad, defaults o callbacks.
+- **Decisión.** Versionar el inventario generado desde los BEAM y cotejarlo
+  en la suite. Declarar candidatas las partes pendientes en la función, campo,
+  opción o variante correspondiente. El criterio exige evidencia del mismo
+  recorrido. La anotación textual por módulo no cubría esa granularidad.
+- **Impacto y migración.** Los contratos estables de §3 siguen SemVer
+  estricto desde 3.0. Los candidatos pueden cambiar en un minor documentado.
+  `Jobs.Durable.recovery/2` queda estable para su recorrido cualificado con
+  Oban y Lifeline. El vocabulario de cents conserva sus dos formas de
+  límite. [Migración](../guides/migration.md#check-the-api-stability-tier)
+- **Evidencia.** La lane comparó `v2.3.0`, el corte anterior a ola 25 y el
+  árbol integrado. La tabla de `REPORT-surface28.md` vincula cada decisión
+  a los ensayos y a G3 o al backend externo correspondiente.
 
 ### 2026-11-26 — Schema vacío por defecto en tools ReqLLM (G3-w28)
 
