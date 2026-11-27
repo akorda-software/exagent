@@ -83,19 +83,22 @@ def benchmark(args):
     env = prepare_tooling(args, work)
     pg = args.pg_bin.resolve(strict=True)
     data = work / "postgres"
+    # Unix socket paths are limited to about 107 bytes, so the socket lives in a
+    # short private directory even when the artifacts parent is deeply nested.
+    sockets = Path(tempfile.mkdtemp(prefix="ttfa-pg-")).resolve()
     try:
         run("postgres-init", [pg / "initdb", "-D", data, "--username=postgres",
                              "--auth=trust", "--no-locale", "--encoding=UTF8"], work, env, work)
         run("postgres-start", [pg / "pg_ctl", "-D", data, "-l", work / "postgres.log", "-w",
                               "-o", f"-p {args.pg_port} -c listen_addresses='' "
-                              "-c unix_socket_directories=. -c unix_socket_permissions=0700",
+                              f"-c unix_socket_directories={sockets} -c unix_socket_permissions=0700",
                               "start"], work, env, work)
         database_config = work / "database.exs"
         database_config.write_text(f"""import Config
 
 config :ttfa_chat, TtfaChat.Repo,
   Keyword.merge(Application.fetch_env!(:ttfa_chat, TtfaChat.Repo),
-    socket_dir: Path.join(__DIR__, "postgres"), port: {args.pg_port})
+    socket_dir: "{sockets}", port: {args.pg_port})
 """)
 
         test = work / "ttfa_approval_test.exs"
@@ -137,6 +140,7 @@ config :ttfa_chat, TtfaChat.Repo,
             run("postgres-stop", [pg / "pg_ctl", "-D", data, "-m", "fast", "-w", "stop"], work, env, work)
         if data.exists():
             shutil.rmtree(data)
+        shutil.rmtree(sockets, ignore_errors=True)
 
 
 def main():
