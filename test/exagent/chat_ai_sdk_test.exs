@@ -3,6 +3,8 @@ defmodule ExAgent.Chat.AISDKTest do
 
   alias ExAgent.{Chat, Event, Server, Store, Tool}
   alias ExAgent.Chat.AISDK
+  alias ExAgent.Message.Part.ToolCall
+  alias ExAgent.Models.Test
   alias ExAgent.Test.MCPInputFixture
 
   test "v7 message framing keeps narration transient and replaces the provisional answer" do
@@ -297,18 +299,15 @@ defmodule ExAgent.Chat.AISDKTest do
       wake_at: 42
     }
 
-    {state, paused} =
-      encode(
-        encoder(),
-        [
-          event(1, :run_started),
-          event(2, :tool_call_started, call("wait", %{args: %{}})),
-          event(3, :tool_call_finished, call("wait", %{status: :deferred, content: nil})),
-          event(4, :approval_requested, %{pending: [pending]}),
-          event(5, :run_paused, %{status: :paused, persistence: %{status: :confirmed}})
-        ],
-        "deferral_paused"
-      )
+    first = [
+      event(1, :run_started),
+      event(2, :tool_call_started, call("wait", %{args: %{}})),
+      event(3, :tool_call_finished, call("wait", %{status: :deferred, content: nil})),
+      event(4, :approval_requested, %{pending: [pending]}),
+      event(5, :run_paused, %{status: :paused, persistence: %{status: :confirmed}})
+    ]
+
+    {state, paused} = encode(encoder(), first, "deferral_paused")
 
     assert AISDK.finished?(state)
     assert Enum.any?(paused, &match?(%{"type" => "finish", "finishReason" => "interrupted"}, &1))
@@ -316,21 +315,22 @@ defmodule ExAgent.Chat.AISDKTest do
 
     {state, resumed} =
       encode(
-        encoder(),
-        [
-          event(
-            6,
-            :deferred_result_supplied,
-            call("wait", %{deferral_id: "timer", status: :succeeded})
-          ),
-          event(7, :run_started),
-          event(
-            8,
-            :tool_call_finished,
-            call("wait", %{status: :succeeded, content: "Ready", content_withheld: false})
-          ),
-          event(9, :run_finished, terminal("Accepted"))
-        ],
+        encoder(false, resume_after: pause_cursor(first)),
+        first ++
+          [
+            event(
+              6,
+              :deferred_result_supplied,
+              call("wait", %{deferral_id: "timer", status: :succeeded})
+            ),
+            event(7, :run_started),
+            event(
+              8,
+              :tool_call_finished,
+              call("wait", %{status: :succeeded, content: "Ready", content_withheld: false})
+            ),
+            event(9, :run_finished, terminal("Accepted"))
+          ],
         "deferral_resumed"
       )
 
@@ -342,16 +342,119 @@ defmodule ExAgent.Chat.AISDKTest do
            )
   end
 
+  test "a replay cursor must belong to the owner and cannot skip an unconfirmed pause" do
+    assert_raise ArgumentError, ~r/:resume_after/, fn ->
+      encoder(false, resume_after: "another-owner:2")
+    end
+
+    pause = event(2, :run_paused, %{status: :paused, persistence: %{status: :unconfirmed}})
+
+    {state, chunks} =
+      encode(encoder(false, resume_after: Event.cursor(pause)), [
+        event(1, :run_started),
+        pause,
+        event(3, :run_finished, terminal("Private, unconfirmed output"))
+      ])
+
+    assert AISDK.finished?(state)
+    assert Enum.any?(chunks, &match?(%{"type" => "finish", "finishReason" => "error"}, &1))
+    refute Enum.any?(chunks, &match?(%{"type" => "text-delta"}, &1))
+  end
+
   for action <- [:approve, :edit, :deny] do
     test "C7 #{action} uses native approval frames with an independently replayable attempt" do
       assert_approval(unquote(action))
     end
   end
 
-  defp assert_approval(action) do
-    start_supervised!({Store.ETS, name: __MODULE__})
-    store = Store.scoped({Store.ETS, __MODULE__}, "tenant")
+  test "C7 message replay keeps completed tool parts through successive pauses" do
+    caller = self()
 
+    lookup =
+      Tool.new(
+        name: "lookup",
+        call: fn _, _ ->
+          send(caller, :lookup_executed)
+          %{"found" => 7}
+        end
+      )
+
+    review =
+      Tool.new(
+        name: "review",
+        requires_approval: true,
+        call: fn _, _ -> %{"accepted" => true} end
+      )
+
+    publish =
+      Tool.new(
+        name: "publish",
+        requires_approval: true,
+        call: fn _, _ -> %{"published" => true} end
+      )
+
+    tools = [lookup, review, publish]
+
+    script =
+      Enum.map(tools, fn tool ->
+        {:tool_calls,
+         [%ToolCall{tool_name: tool.name, tool_call_id: tool.name, args: %{"value" => tool.name}}]}
+      end) ++ ["done"]
+
+    {owner, chat, cursor} = start_chat(ExAgent.new(model: %Test{script: script}, tools: tools))
+
+    assert {:ok, %{status: :paused, run_id: run}} = Server.chat(owner, "Prompt")
+    assert {:ok, first} = Server.events_since(owner, cursor)
+    assert {:ok, [first_request]} = Server.pending(owner)
+    {_, paused} = encode(AISDK.new(chat, run), first.items, "c7_history_paused")
+
+    assert {:ok, %{continuation: reference}} =
+             Server.decide(
+               owner,
+               first_request,
+               {:approve, args: %{"value" => "edited"}},
+               auth(review)
+             )
+
+    assert {:ok, %{status: :paused, run_id: ^run}} = Server.resume(owner, reference)
+    assert {:ok, second} = Server.events_since(owner, first.cursor)
+    assert {:ok, [second_request]} = Server.pending(owner)
+
+    {_, paused_again} =
+      encode(
+        AISDK.new(chat, run, resume_after: pause_cursor(first.items)),
+        first.items ++ second.items,
+        "c7_history_paused_again"
+      )
+
+    assert {:ok, %{continuation: reference}} =
+             Server.decide(owner, second_request, :approve, auth(publish))
+
+    assert {:ok, %{status: :succeeded, run_id: ^run}} = Server.resume(owner, reference)
+    assert {:ok, third} = Server.events_since(owner, second.cursor)
+
+    {state, resumed} =
+      encode(
+        AISDK.new(chat, run, resume_after: pause_cursor(second.items)),
+        first.items ++ second.items ++ third.items,
+        "c7_history_resumed"
+      )
+
+    assert AISDK.finished?(state)
+    assert_received :lookup_executed
+    refute_received :lookup_executed
+
+    assert [lookup_ref] = completed_tools(paused)
+    assert completed_tools(paused_again) == [lookup_ref, first_request.call_ref]
+
+    assert completed_tools(resumed) == [
+             lookup_ref,
+             first_request.call_ref,
+             second_request.call_ref
+           ]
+  end
+
+  defp assert_approval(action) do
     approve =
       Tool.new(
         name: "review",
@@ -359,23 +462,9 @@ defmodule ExAgent.Chat.AISDKTest do
         call: fn _, _ -> %{"accepted" => true} end
       )
 
-    agent = MCPInputFixture.agent(approve)
-    config = MCPInputFixture.options(store, :ephemeral, "chat")[:continuation]
-
-    owner =
-      start_supervised!(
-        {Server,
-         agent: agent,
-         agent_id: "chat",
-         namespace: "tenant",
-         store: store,
-         continuation: Map.drop(config, [:id, :store])}
-      )
-
-    assert {:ok, page} = Server.history_page(owner, projection: :chat)
-    {chat, _} = Chat.apply_page(Chat.new("tenant", "chat"), page)
+    {owner, chat, cursor} = start_chat(MCPInputFixture.agent(approve))
     assert {:ok, %{status: :paused, run_id: run}} = Server.chat(owner, "Prompt")
-    assert {:ok, first} = Server.events_since(owner, page.event_cursor)
+    assert {:ok, first} = Server.events_since(owner, cursor)
     assert {:ok, [request]} = Server.pending(owner)
     %{approval_id: id, call_ref: ref} = request
     name = if action == :approve, do: "c7_paused"
@@ -394,12 +483,19 @@ defmodule ExAgent.Chat.AISDKTest do
         :deny -> {"c7_denied", {:deny, message: "Denied by host"}}
       end
 
-    auth = [actor: :host, tool: approve, authorize: fn :host, _, _ -> {:ok, "reviewer"} end]
-    assert {:ok, %{continuation: reference}} = Server.decide(owner, request, decision, auth)
+    assert {:ok, %{continuation: reference}} =
+             Server.decide(owner, request, decision, auth(approve))
+
     assert {:ok, %{run_id: ^run, output: "done"}} = Server.resume(owner, reference)
     assert {:ok, second} = Server.events_since(owner, first.cursor)
 
-    {state, resumed} = encode(AISDK.new(chat, run), second.items, name)
+    {state, resumed} =
+      encode(
+        AISDK.new(chat, run, resume_after: pause_cursor(first.items)),
+        first.items ++ second.items,
+        name
+      )
+
     accepted = action != :deny
     assert AISDK.finished?(state)
 
@@ -416,6 +512,35 @@ defmodule ExAgent.Chat.AISDKTest do
              )
     end
   end
+
+  defp start_chat(agent) do
+    start_supervised!({Store.ETS, name: __MODULE__})
+    store = Store.scoped({Store.ETS, __MODULE__}, "tenant")
+    config = MCPInputFixture.options(store, :ephemeral, "chat")[:continuation]
+
+    owner =
+      start_supervised!(
+        {Server,
+         agent: agent,
+         agent_id: "chat",
+         namespace: "tenant",
+         store: store,
+         continuation: Map.drop(config, [:id, :store])}
+      )
+
+    assert {:ok, page} = Server.history_page(owner, projection: :chat)
+    {chat, _} = Chat.apply_page(Chat.new("tenant", "chat"), page)
+    {owner, chat, page.event_cursor}
+  end
+
+  defp auth(tool),
+    do: [actor: :host, tool: tool, authorize: fn :host, _, _ -> {:ok, "reviewer"} end]
+
+  defp completed_tools(chunks),
+    do: for(%{"type" => "tool-output-available", "toolCallId" => ref} <- chunks, do: ref)
+
+  defp pause_cursor(events),
+    do: events |> Enum.find(&(&1.type == :run_paused)) |> Event.cursor()
 
   defp encoder(guarded? \\ false, opts \\ []) do
     chat = %{Chat.new("tenant", "chat") | emitter_id: "owner", guarded?: guarded?}

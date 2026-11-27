@@ -231,9 +231,11 @@ in the authorized host.
 
 For AI SDK 7, render dynamic tool parts and read the outcome in
 `message.metadata.exagent`. Continue handling `data-exagent-status` for
-host-owned waits and cancellation. Replay the chosen attempt from its
-beginning, using retained control events after the previous C7 pause for
-a resumed attempt. The native tool approval view uses the Server IDs.
+host-owned waits and cancellation. Save the cursor before admission and
+replay the run from its first attempt. For a resumed attempt, pass the
+preceding confirmed pause cursor as `:resume_after` to `Chat.AISDK.new/3`.
+Refresh the authorized chat snapshot when the run prefix is unavailable.
+The native tool approval view uses the Server IDs.
 The host continues to own review and effect admission.
 [HTTP and AI SDK recipes](recipes/framework-integrations.md#serve-a-conversation-over-http-and-sse)
 
@@ -3337,6 +3339,8 @@ records restore with an empty map. The existing accounting version,
 Store migrations and cassette version cover both forms.
 
 Each media result carries usage, including partial evidence when available.
+Unconfirmed Media, embedding and rerank tool calls carry their unknown usage
+into the run. Read `:usage_status` and `:cost_status` for coverage.
 Apply token and cost limits to their respective accounting fields. When a
 tool supplies an estimated cost, ledger totals retain it with its original
 coverage. Pin the media tool configuration and the result store to the

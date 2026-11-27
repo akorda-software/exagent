@@ -134,8 +134,7 @@ defmodule ExAgent.Chat.AISDK.ToolParts do
     end
   end
 
-  # A resumed attempt must parse on its own. The SDK needs the invocation
-  # and approval request before it can apply a response.
+  # Reconstruct the approval for the SDK before applying its response.
   defp take_decision(state, ref) do
     case Map.pop(state.decisions, ref) do
       {nil, _decisions} -> {state, []}

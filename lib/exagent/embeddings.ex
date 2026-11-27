@@ -328,8 +328,8 @@ defmodule ExAgent.Embeddings do
          {:ok, result} <- execute(config, tool_input(config.operation, args), deadline, ctx) do
       store_result(config, store, ctx.run_id, result)
     else
-      {:error, %Error{reason: :result_unconfirmed}} ->
-        {:unknown, :result_unconfirmed}
+      {:error, %Error{reason: :result_unconfirmed, usage: usage}} ->
+        {:unknown, :result_unconfirmed, usage}
 
       {:error, %Error{reason: {:usage_limit_exceeded, :budget_cents, _} = reason}} ->
         {:error, reason}

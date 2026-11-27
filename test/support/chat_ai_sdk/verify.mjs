@@ -168,14 +168,65 @@ assert.equal(denied.tools.review.approval.approved, false);
 assert.equal(denied.tools.review.state, "output-denied");
 assert.deepEqual(denied.text, ["done"]);
 
+const historyPaused = await read("c7_history_paused");
+assert.equal(historyPaused.tools.lookup.state, "output-available");
+assert.equal(historyPaused.tools.review.state, "approval-requested");
+
+const historyPausedAgain = await read("c7_history_paused_again", {
+  previousMessages: historyPaused.state.messages,
+});
+const historyResumed = await read("c7_history_resumed", {
+  previousMessages: historyPausedAgain.state.messages,
+  replay: true,
+});
+
+for (const step of [historyPausedAgain, historyResumed]) {
+  assert.equal(step.message.id, historyPaused.message.id);
+  const parts = step.message.parts.filter(part => part.type === "dynamic-tool");
+  assert.deepEqual(parts.map(part => part.toolName), ["lookup", "review", "publish"]);
+  assert.equal(parts.length, step.message.metadata.exagent.tool_calls);
+  assert.equal(step.tools.lookup.toolCallId, historyPaused.tools.lookup.toolCallId);
+  assert.equal(step.tools.lookup.state, "output-available");
+  assert.deepEqual(step.tools.lookup.input, { value: "lookup" });
+  assert.deepEqual(step.tools.lookup.output, { found: 7 });
+  assert.equal(step.tools.review.toolCallId, historyPaused.tools.review.toolCallId);
+  assert.equal(step.tools.review.approval.id, historyPaused.tools.review.approval.id);
+  assert.equal(step.tools.review.approval.approved, true);
+  assert.equal(step.tools.review.state, "output-available");
+  assert.deepEqual(step.tools.review.input, { value: "edited" });
+  assert.deepEqual(step.tools.review.output, { accepted: true });
+}
+
+assert.equal(historyPausedAgain.tools.publish.state, "approval-requested");
+assert.equal(historyPausedAgain.outcome.finishReason, "tool-calls");
+assert.equal(historyPausedAgain.message.metadata.exagent.status, "paused");
+const requested = historyPausedAgain.data.filter(part => part.data.status === "approval_requested");
+assert.equal(requested.length, 1);
+assert.deepEqual(requested[0].data.pending.map(item => item.call_ref), [
+  historyPausedAgain.tools.publish.toolCallId,
+]);
+assert(!historyPausedAgain.calls.some(call => call.toolName === "lookup"));
+
+assert.equal(historyResumed.tools.publish.toolCallId, historyPausedAgain.tools.publish.toolCallId);
+assert.equal(historyResumed.tools.publish.approval.id, historyPausedAgain.tools.publish.approval.id);
+assert.equal(historyResumed.tools.publish.approval.approved, true);
+assert.equal(historyResumed.tools.publish.state, "output-available");
+assert.deepEqual(historyResumed.tools.publish.output, { published: true });
+assert.equal(historyResumed.message.metadata.exagent.status, "succeeded");
+assert.deepEqual(historyResumed.text, ["done"]);
+assert(!historyResumed.data.some(part => part.data.status === "approval_requested"));
+assert(!historyResumed.calls.some(call => ["lookup", "review"].includes(call.toolName)));
+
 const deferred = await read("deferral_paused");
 assert.equal(deferred.outcome.finishReason, "interrupted");
 assert.equal(deferred.tools.wait.approval, undefined);
 assert.equal(deferred.data[0].data.pending[0].wake_at, 42);
 
-const supplied = await read("deferral_resumed");
+const supplied = await read("deferral_resumed", { previousMessages: deferred.state.messages });
+assert.equal(supplied.tools.wait.toolCallId, deferred.tools.wait.toolCallId);
 assert.equal(supplied.tools.wait.output, "Ready");
-assert.equal(supplied.tools.wait.toolMetadata.exagent.inputWithheld, true);
+assert.deepEqual(supplied.tools.wait.input, {});
+assert.equal(supplied.tools.wait.toolMetadata.exagent.inputWithheld, false);
 assert.deepEqual(supplied.text, ["Accepted"]);
 
-console.log("AI SDK 7.0.183 parsed 11 fixtures, including a full replay.");
+console.log("AI SDK 7.0.183 parsed 14 fixtures, including replay through successive C7 pauses.");

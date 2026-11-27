@@ -272,6 +272,45 @@ defmodule ExAgent.EmbeddingsTest do
            ]
   end
 
+  test "unconfirmed embed and rerank tools leave unknown coverage in a metered run" do
+    store = {ResultStore.ETS, start_supervised!({ResultStore.ETS, []})}
+    embed_call = call("embed_texts", %{"texts" => ["one"]})
+
+    for {operation, provider, path, request, name} <- [
+          {:embed, @openai, "/v1", embed_call, "embed_texts"},
+          {:rerank, @cohere, "", rerank_call(), "rerank_documents"}
+        ] do
+      {server, opts} = serve(path, %{})
+      :ok = MCPHTTPServer.handler(server, fn _ -> json(503, %{"error" => "private"}) end)
+      tools = Embeddings.tools([{:result_store, store}, {operation, [model: provider] ++ opts}])
+      model = %Test{script: [request], usage: %Usage{input_tokens: 1, output_tokens: 1}}
+      agent = ExAgent.new(model: model, tools: tools)
+
+      assert {:error,
+              %RunError{
+                reason: {:tool_execution_failed, ^name, :result_unconfirmed},
+                partial: partial
+              }} = ExAgent.run(agent, "search")
+
+      assert partial.usage_status == :partial
+      assert %Usage{input_tokens: 1, output_tokens: 1} = partial.usage
+
+      assert %{"input" => "partial", "output" => "partial"} =
+               partial.usage.accounting["availability"]
+
+      assert [%ToolReturn{status: :unknown, usage: %Usage{} = report}] = tool_returns(partial)
+
+      assert %{"input" => "unavailable", "output" => "unavailable"} =
+               report.accounting["availability"]
+
+      if operation == :rerank do
+        assert partial.usage.units["rerank_search_units"] == Usage.unavailable_unit()
+      end
+
+      assert [_one] = MCPHTTPServer.journal(server)
+    end
+  end
+
   test "HTTP 429 cools down embeddings with a provider hint and rerank with a default" do
     {server, opts} = serve("", %{})
     name = {:via, Registry, {ExAgent.Test.ReqTransport.Registry, make_ref()}}

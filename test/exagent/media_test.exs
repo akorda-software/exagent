@@ -4,7 +4,7 @@ defmodule ExAgent.MediaTest do
   alias ExAgent.{Continuation, Media, RateLimiter, Run, RunError, Store, Tool, UsageLimits}
   alias ExAgent.Coordination.{Composition, Flow}
   alias ExAgent.Media.{Error, Images, OCR, Speech, Transcription}
-  alias ExAgent.Message.Part.ToolCall
+  alias ExAgent.Message.Part.{ToolCall, ToolReturn}
   alias ExAgent.Message.Usage
   alias ExAgent.Models.Test
   alias ExAgent.Test.{MCPHTTPServer, ReqTransport}
@@ -303,6 +303,32 @@ defmodule ExAgent.MediaTest do
     refute inspect(failed) =~ "raw payload"
 
     assert length(MCPHTTPServer.journal(server)) == 2
+  end
+
+  test "an unconfirmed speech tool contributes unknown units to known model usage" do
+    {server, url} = serve()
+    :ok = MCPHTTPServer.handler(server, fn _ -> json(503, %{"error" => "private"}) end)
+    results = {ResultStore.ETS, start_supervised!({ResultStore.ETS, []})}
+    model = %Test{script: [speech_call()], usage: %Usage{input_tokens: 1, output_tokens: 1}}
+    agent = ExAgent.new(model: model, tools: [speaker(results, url)])
+
+    units = %{
+      "input_characters" => Usage.unavailable_unit(),
+      "audio_output_milliseconds" => Usage.unavailable_unit()
+    }
+
+    assert {:error,
+            %RunError{
+              reason: {:tool_execution_failed, "media_speak", :result_unconfirmed},
+              partial: partial
+            }} = ExAgent.run(agent, "speak")
+
+    assert partial.usage_status == :partial
+    assert %Usage{input_tokens: 1, output_tokens: 1, units: ^units} = partial.usage
+
+    returns = for message <- partial.new_messages, %ToolReturn{} = part <- message.parts, do: part
+    assert [%ToolReturn{status: :unknown, usage: %Usage{units: ^units}}] = returns
+    assert [%{path: "/v1/audio/speech"}] = MCPHTTPServer.journal(server)
   end
 
   test "a dispatched transport timeout remains unconfirmed and is not retried" do

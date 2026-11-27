@@ -1426,8 +1426,9 @@ cobertura completa de tokens. El precio conserva su estado independiente.
 de tools. El host autoriza el acceso a la entrada por referencia. Un
 resultado queda en `Tool.ResultStore` con el ID del run. El historial
 recibe un puntero y el ledger recibe el uso. Un desenlace incierto abre la
-reconciliación normal de C7. Media y Embeddings comparten admisión y
-guardia de petición. ReqLLM recibe `total_timeout: :infinity` para ejecutar
+reconciliación normal de C7 y aporta las unidades desconocidas al run.
+Media y Embeddings comparten admisión y guardia de petición.
+ReqLLM recibe `total_timeout: :infinity` para ejecutar
 en el worker que controla ExAgent. El transporte local termina cuando
 el dueño cancela. Un fallo de transporte tras iniciar el despacho y un 5xx
 conservan la incertidumbre sobre el efecto. Un 429 activa el cooldown del
@@ -1467,8 +1468,9 @@ subtotal. La reserva TPM conserva la estimación del host en su propia ventana.
 Las tools heredan cuota y presupuesto del run y retornan referencias de
 `Tool.ResultStore`. La ejecución sigue el contrato de una tool de escritura
 por su posible cargo. C7 conserva el resultado confirmado y su uso. Un
-desenlace ambiguo requiere conciliación. Un 429 aplica el cooldown de la
-admisión compartida con Media. La cuenta de peticiones del run
+desenlace ambiguo conserva el uso desconocido y requiere conciliación.
+Un 429 aplica el cooldown de la admisión compartida con Media.
+La cuenta de peticiones del run
 sigue la semántica de inferencia del agente. El despacho interno tiene
 su propia pareja Telemetry y un span OTel cliente. Embeddings usa GenAI
 v0.1.0. Rerank usa el nombre `exagent.rerank` y atributos sin contenido.
@@ -1604,7 +1606,11 @@ permisos y visibilidad de hijos que el host resuelve por turno. El DELETE
 cancela por ID de turno. El host autoriza cada petición y gestiona los
 controles C7.
 
-`Chat.AISDK` codifica un intento raíz en UI Message Stream v1 de AI SDK 7.
+`Chat.AISDK` codifica un run raíz hasta una pausa o un terminal en UI Message
+Stream v1 de AI SDK 7. En una reanudación, `:resume_after` indica la pausa
+confirmada anterior al intento seleccionado. La lectura empieza en el
+primer intento del mismo dueño y conserva las partes de tools de intentos
+anteriores. Si el prefijo expiró, el host recupera la página de chat.
 El texto provisional ocupa el paso que se puede resetear. Los resultados
 de tools y los resúmenes revisados permanecen en el mensaje. Las tools
 usan su `call_ref` y publican argumentos admitidos. Las aprobaciones y
@@ -4101,6 +4107,23 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-27 — Uso incierto y reanudación en AI SDK (QA-w36a)
+
+- **Problema.** Las tools de Media y Embeddings descartaban el uso al
+  perder la confirmación del proveedor. `resumeStream()` reconstruía el
+  mensaje a partir del intento nuevo y perdía las tools anteriores.
+- **Decisión.** Conservar el informe de uso en el retorno incierto de la
+  tool. Reproducir el run retenido hasta el intento solicitado con
+  `:resume_after`. Las pausas anteriores dejan el stream abierto.
+  Se conservan sus tools y se reconstruyen las aprobaciones decididas.
+- **Impacto.** Los lectores de uso pueden recibir subtotales parciales.
+  El host usa el cursor previo a la admisión para reconstruir el mensaje
+  y refresca la página cuando expira el prefijo.
+  [Migración](../guides/migration.md#consume-the-candidate-chat-streams)
+- **Evidencia.** HTTP local reproduce los 503 en voz, embeddings y rerank.
+  El parser oficial `ai@7.0.183` comprueba dos pausas C7 y la conservación
+  de identidad, argumentos, resultados y recuento de tools.
 
 ### 2026-11-27 — Programas acotados de tools (ola 36)
 

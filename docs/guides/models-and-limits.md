@@ -605,7 +605,8 @@ The limiter and account configured on the tool serve as fallbacks. A tool
 cancellation or deadline stops the local request worker. A provider may
 already have accepted the request. On HTTP 5xx or an ambiguous transport
 failure, direct calls return `:result_unconfirmed`. Durable tools record
-an unknown effect for explicit reconciliation.
+an unknown effect for explicit reconciliation. The run keeps the tool's
+unknown usage alongside measured subtotals.
 [Reconcile an unknown effect](durability-and-approvals.md#reconcile-an-effect)
 
 Pass `observability: OpenTelemetry.new()` to trace direct calls through the
@@ -719,7 +720,8 @@ tools =
 ```
 
 The tools inherit the run's quota, spend account and tracing when configured.
-Their dispatch contributes usage through the usual tool outcome. Each tool
+Their dispatch contributes usage through the usual tool outcome, including
+unknown coverage after an unconfirmed request. Each tool
 returns a reference and a byte count. Read the version 1 envelope with
 `Embeddings.fetch(store, run_id, ref)`. A durable run uses the ordinary
 approval and write reconciliation rules. Keep the model and store bindings

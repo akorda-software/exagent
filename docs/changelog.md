@@ -25,8 +25,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   Replay carries public approval, deferral and activity identifiers.
   Candidate `Chat.AISDK` adds native tool and approval parts, opt-in
   reviewed reasoning, finish reasons and qualified message metadata.
-  The replay window is one attempt, including its retained C7 decisions.
+  On C7 resume, pass the preceding pause cursor as `:resume_after` and
+  replay from the first attempt. The rebuilt message keeps earlier tool
+  results and approvals. Refresh the chat snapshot if the run prefix expired.
   [Migration](guides/migration.md#consume-the-candidate-chat-streams)
+
+- Media, embedding and rerank tools preserve unknown usage on unconfirmed
+  provider requests. A run with measured model tokens and an unconfirmed
+  tool request reports partial usage.
+  [Migration](guides/migration.md#preserve-non-token-media-usage)
 
 - Stabilized native OpenTelemetry, Catalog, Chat, Chat.Reader, Chat.InputForm,
   Guardrail, DeferredCall, Recovery and its Policy, Budget and its adapters,

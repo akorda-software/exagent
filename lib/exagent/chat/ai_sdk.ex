@@ -5,12 +5,11 @@ defmodule ExAgent.Chat.AISDK do
 
   **Stability — Candidate.**
 
-  Start an encoder for one root attempt with `new/3`, using an authorized chat
-  view. Write `headers/0` on the response and feed ordered Server events to
-  `push/2` until `finished?/1`. Start at the beginning of the attempt on both
-  initial delivery and replay. For a resumed C7 attempt, include the review
-  decisions and deferred-result receipts observed after the preceding pause.
-  The assistant message ID is the Server run ID in every attempt.
+  Start an encoder with `new/3` using an authorized chat view. Write `headers/0`
+  on the response and feed ordered Server events from the start of the root run
+  to `push/2` until `finished?/1`. For a resumed C7 attempt, set `:resume_after`
+  to the preceding pause cursor and replay the retained run events from the
+  first attempt. The assistant message ID is the Server run ID in every attempt.
 
   The encoder streams root answer text and sends narration through the
   transient `data-exagent-commentary` part. Its ID is the Server event cursor.
@@ -37,6 +36,7 @@ defmodule ExAgent.Chat.AISDK do
     :request_id,
     :last_seq,
     :step,
+    :resume_after,
     reasoning: false,
     tools: %ToolParts{},
     started?: false,
@@ -46,7 +46,14 @@ defmodule ExAgent.Chat.AISDK do
   @opaque t :: %__MODULE__{}
 
   @doc """
-  Initialize a stream for one root attempt of the observed owner.
+  Initialize a stream through a root attempt of the observed owner.
+
+  On C7 resume, pass the cursor of the preceding confirmed `:run_paused`
+  event as `:resume_after`. Feed the full retained event sequence from the
+  first `:run_started` to rebuild the SDK message. Earlier pauses keep the
+  stream open and earlier tool results remain in the message. The next
+  pause or terminal event closes the stream. If the run prefix is unavailable,
+  reload the authorized chat snapshot.
 
   `:reasoning` defaults to `false`. Pass a redactor
   `fn :reasoning_summary, text -> {:ok, reviewed_text} | :drop end` for
@@ -56,7 +63,7 @@ defmodule ExAgent.Chat.AISDK do
   @spec new(Chat.t(), String.t(), keyword()) :: t()
   def new(%Chat{} = chat, run_id, opts \\ []) do
     label = "Chat.AISDK.new"
-    opts = Options.validate!(opts, label, reasoning: false)
+    opts = Options.validate!(opts, label, reasoning: false, resume_after: nil)
     Options.check!(is_binary(chat.emitter_id), label, :chat, "an initialized chat")
 
     Options.check!(
@@ -73,7 +80,21 @@ defmodule ExAgent.Chat.AISDK do
       "false or a two-argument redactor"
     )
 
-    %__MODULE__{chat: Chat.source(chat), run_id: run_id, reasoning: opts[:reasoning]}
+    %__MODULE__{
+      chat: Chat.source(chat),
+      run_id: run_id,
+      reasoning: opts[:reasoning],
+      resume_after: pause_seq!(opts[:resume_after], chat.emitter_id, label)
+    }
+  end
+
+  defp pause_seq!(nil, _emitter, _label), do: nil
+
+  defp pause_seq!(cursor, emitter, label) do
+    case Event.parse_cursor(cursor) do
+      {:ok, ^emitter, seq} -> seq
+      _ -> Options.invalid!(label, :resume_after, "a pause cursor from the observed owner")
+    end
   end
 
   @doc "Response headers for the UI Message Stream Protocol."
@@ -129,6 +150,15 @@ defmodule ExAgent.Chat.AISDK do
 
   def push(%__MODULE__{} = state, %Event{}), do: {state, []}
 
+  defguardp prior_attempt?(state, seq)
+            when is_integer(state.resume_after) and seq <= state.resume_after
+
+  # Historical requests are resolved by the decisions below. Replaying the
+  # requests would show already resolved approvals as pending.
+  defp encode(state, %Event{type: type, seq: seq})
+       when prior_attempt?(state, seq) and type in [:approval_requested, :text_delta],
+       do: {state, []}
+
   defp encode(state, %Event{type: :run_started}), do: start(state)
 
   defp encode(state, %Event{type: :run_step_started}), do: open_step(state)
@@ -179,8 +209,11 @@ defmodule ExAgent.Chat.AISDK do
     end
   end
 
-  defp encode(state, %Event{type: :run_paused, payload: payload}) do
+  defp encode(state, %Event{type: :run_paused, seq: seq, payload: payload}) do
     case payload do
+      %{status: :paused, persistence: %{status: :confirmed}} when prior_attempt?(state, seq) ->
+        close_step(state)
+
       %{status: :paused, persistence: %{status: :confirmed}} ->
         reason = if state.tools.approval_requested?, do: "tool-calls", else: "interrupted"
         finish(state, :paused, reason, payload, data_frame("status", %{status: :paused}))
@@ -220,8 +253,15 @@ defmodule ExAgent.Chat.AISDK do
 
   defp encode(state, event) do
     {tools, parts} = ToolParts.push(state.tools, event)
+    parts = if prior_attempt?(state, event.seq), do: Enum.map(parts, &replay_part/1), else: parts
     content(%{state | tools: tools}, parts)
   end
+
+  # Server-owned calls in a replay must not trigger the SDK onToolCall hook.
+  defp replay_part(%{type: "tool-input-available"} = part),
+    do: Map.put(part, :providerExecuted, true)
+
+  defp replay_part(part), do: part
 
   defp accepted_text(%{status: :succeeded, persistence: %{status: :confirmed}, output_text: text})
        when is_binary(text) do

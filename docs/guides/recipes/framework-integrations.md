@@ -461,8 +461,8 @@ A disconnected stream leaves the turn running.
 
 `ExAgent.Chat.AISDK` implements AI SDK 7's UI Message Stream Protocol v1.
 For a single-turn UI response, take the authorized chat page before sending
-the turn, retain its cursor and use the returned `run_id`. Set the response
-headers with `Chat.AISDK.headers/0` and write the iodata from each
+the turn. Save its cursor with the turn and use the returned `run_id`. Set
+the response headers with `Chat.AISDK.headers/0` and write the iodata from each
 `Chat.AISDK.push/2` in cursor order. End after `Chat.AISDK.finished?/1`.
 A confirmed success replaces provisional text with the accepted answer,
 including a structured value as JSON text, while preserving completed
@@ -486,10 +486,13 @@ read the status there or in `data-exagent-status`. The SDK's
 Native approval requests use the C7 approval ID and a tool part with
 null input until admission. Read review details through the authorized
 host. Apply decisions with `Server.decide/4` and resume with the resulting
-reference. After a confirmed pause, start a fresh SDK stream for the next
-attempt using the same root run ID. Include retained decisions and
-deferral receipts since the previous pause. An approved or denied
-decision reconstructs its native approval before emitting the response.
+reference. Start a fresh encoder for the next attempt with the same root run
+ID and `resume_after: Event.cursor(previous_pause)`, where `previous_pause`
+is the preceding confirmed `:run_paused` event. Feed the retained run events
+from the first attempt, including decisions and deferral receipts. The SDK
+rebuilds the assistant message on `resumeStream()`, so every resumed stream
+includes the earlier tool results. An approved or denied decision
+reconstructs its native approval before emitting the response.
 An immediate permission denial uses a tool error with ExAgent status
 `denied`. The SDK's native denied output requires a review decision.
 An approved edit carries the validated edited input when execution starts
@@ -549,18 +552,19 @@ it as `:prompt` to `Server.regenerate/2`.
 [AI SDK transport contract](https://github.com/vercel/ai/blob/main/packages/ai/src/ui/chat-transport.ts)
 
 For `GET /api/chats/:id/stream`, authorize again and resolve the current
-owner. Read `Server.turns/2`. Return `204 No Content` when no turn is
-running. For a running turn, load an authorized chat page to initialize
-`Chat.AISDK.new/2` with its run ID. Attach to demand delivery, then read
-the selected attempt from `Server.events_since/3`. Check that its
-`:run_started` is retained before sending SSE headers. Start at the
-attempt boundary, including any preceding C7 review events on that owner.
-Replay it in full for the SDK client. Follow the ordered events and
-acknowledge each written batch until the stream finishes or the client
-disconnects.
+owner. Use `Server.turns/2` for the live turn, or the host's saved run ID
+when replaying an attempt that just settled. Return `204 No Content` when
+there is no response to replay. Load an authorized chat page and attach
+to demand delivery. Read `Server.events_since/3` from the saved pre-admission
+cursor and check that the first `:run_started` for the run is retained
+before sending SSE headers. For a resumed attempt, select the confirmed
+pause immediately before that attempt for `:resume_after`. A confirmed
+pause in the selected attempt ends its stream. Feed the encoder from the
+start of the run, then follow ordered events and acknowledge each written
+batch until the stream finishes or the client disconnects.
 
-If the beginning aged out of the buffer or the replay cursor expires, tell
-the client to refresh its chat snapshot. Before sending SSE headers, return
+If the prefix expired or the cursor belongs to a replaced owner, tell the
+client to refresh its chat snapshot. Before sending SSE headers, return
 `409 Conflict` with an application code such as `replay_expired`. If headers
 have been sent, end the stream and refresh the client on an interrupted
 response. Reload confirmed rows and any eligible draft via
