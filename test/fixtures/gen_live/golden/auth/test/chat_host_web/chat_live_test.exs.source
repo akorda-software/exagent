@@ -6,7 +6,7 @@ defmodule ChatHostWeb.ChatLiveTest do
 
   alias ChatHost.{Agents, Chat}
   alias ExAgent.{Conversations, Message, Models.Test}
-  alias ExAgent.Message.Part.{Text, ToolCall}
+  alias ExAgent.Message.Part.Text
 
   setup :register_and_log_in_user
 
@@ -51,42 +51,45 @@ defmodule ChatHostWeb.ChatLiveTest do
   end
 
   # Adapt this test when you replace the generated review_note tool.
-  @tag :exagent_demo_tool
-  test "approves a request and resumes after the conversation owner restarts", %{
-    conn: conn,
-    scope: scope
-  } do
-    call = %ToolCall{
-      tool_name: "review_note",
-      tool_call_id: "review",
-      args: %{"note" => "example"}
-    }
+  # With the inbox installed, ApprovalLiveTest covers the separate reviewer instead.
+  unless Application.compile_env(:chat_host, :exagent_approval_inbox) do
+    @tag :exagent_demo_tool
+    test "approves a request and resumes after the conversation owner restarts", %{
+      conn: conn,
+      scope: scope
+    } do
+      call = %ExAgent.Message.Part.ToolCall{
+        tool_name: "review_note",
+        tool_call_id: "review",
+        args: %{"note" => "example"}
+      }
 
-    use_model(%Test{script: [{:tool_calls, [call]}, "Review completed"]})
+      use_model(%Test{script: [{:tool_calls, [call]}, "Review completed"]})
 
-    conversation = Chat.create(scope)
-    key = stop_on_exit(conversation)
-    path = ~p"/chat/#{conversation.id}"
-    {:ok, view, _} = live(conn, path)
-    owner = Conversations.whereis(Agents.Conversations, key)
+      conversation = Chat.create(scope)
+      key = stop_on_exit(conversation)
+      path = ~p"/chat/#{conversation.id}"
+      {:ok, view, _} = live(conn, path)
+      owner = Conversations.whereis(Agents.Conversations, key)
 
-    submit_prompt(view, "Review this note")
+      submit_prompt(view, "Review this note")
 
-    assert eventually(fn ->
-             has_element?(view, "form[phx-submit=decide] h2", "Review review_note")
-           end)
+      assert eventually(fn ->
+               has_element?(view, "form[phx-submit=decide] h2", "Review review_note")
+             end)
 
-    assert :ok = Conversations.stop(Agents.Conversations, key)
+      assert :ok = Conversations.stop(Agents.Conversations, key)
 
-    {:ok, resumed, _} = live(conn, path)
-    refute Conversations.whereis(Agents.Conversations, key) == owner
-    assert has_element?(resumed, "form[phx-submit=decide] h2", "Review review_note")
+      {:ok, resumed, _} = live(conn, path)
+      refute Conversations.whereis(Agents.Conversations, key) == owner
+      assert has_element?(resumed, "form[phx-submit=decide] h2", "Review review_note")
 
-    form(resumed, "form[phx-submit=decide]") |> render_submit(%{"action" => "approve"})
-    [job] = Oban.Testing.all_enqueued(repo: ChatHost.Repo, worker: Agents.ResumeWorker)
-    assert :ok = Oban.Testing.perform_job(Agents.ResumeWorker, job.args, repo: ChatHost.Repo)
-    assert eventually(fn -> has_element?(resumed, "#messages p", "Review completed") end)
-    refute has_element?(resumed, "form[phx-submit=decide]")
+      form(resumed, "form[phx-submit=decide]") |> render_submit(%{"action" => "approve"})
+      [job] = Oban.Testing.all_enqueued(repo: ChatHost.Repo, worker: Agents.ResumeWorker)
+      assert :ok = Oban.Testing.perform_job(Agents.ResumeWorker, job.args, repo: ChatHost.Repo)
+      assert eventually(fn -> has_element?(resumed, "#messages p", "Review completed") end)
+      refute has_element?(resumed, "form[phx-submit=decide]")
+    end
   end
 
   test "another owner cannot open a conversation", %{scope: scope} do

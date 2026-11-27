@@ -176,7 +176,7 @@ defmodule ChatHostWeb.ChatLive.Show do
   end
 
   defp input_requests(%{assigns: %{scope: scope, key: key, server: server}}),
-    do: Chat.input_requests(scope, key, server)
+    do: if(Agents.approval_notifier(), do: %{}, else: Chat.input_requests(scope, key, server))
 
   @impl true
   def handle_info({:DOWN, _, :process, pid, _}, %{assigns: %{server: pid}} = socket),
@@ -836,7 +836,10 @@ defmodule ChatHostWeb.ChatLive.Show do
           }
         };
       </script>
-      <form :for={request <- @view.approvals} id={"review-" <> request.operation_id} phx-submit="decide">
+      <p :if={Agents.approval_notifier() && @view.approvals != []} role="status">
+        Waiting for a reviewer to decide.
+      </p>
+      <form :for={request <- @view.approvals} :if={!Agents.approval_notifier()} id={"review-" <> request.operation_id} phx-submit="decide">
         <h2>Review {request.tool_name}</h2>
         <pre>{Jason.encode!(request.args)}</pre>
         <input type="hidden" name="operation" value={request.operation_id}/>

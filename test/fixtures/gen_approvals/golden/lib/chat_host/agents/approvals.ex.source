@@ -1,0 +1,389 @@
+defmodule ChatHost.Agents.Approvals do
+  @moduledoc "The host's review policy and durable inbox."
+  use ChatHostWeb, :verified_routes
+
+  alias ChatHost.{Agents, Chat.Conversation}
+  alias ChatHostWeb.Endpoint
+  alias ExAgent.{Catalog, Continuation, Jobs.Durable, Tool, UsageLimits.Budget}
+  alias ExAgent.Chat.InputForm
+  alias ExAgent.Continuation.{ApprovalRequest, DeferredCall}
+
+  @salt "exagent review request v1"
+  @max_age 86_400
+  @page_size 20
+  @conflicts [
+    :not_found,
+    :conflict,
+    :decision_conflict,
+    :operation_conflict,
+    :record_mismatch,
+    :stale_request,
+    :invalid_transition
+  ]
+  @outcomes %{
+    "succeeded" => :succeeded,
+    "failed" => :failed,
+    "denied" => :denied,
+    "not_executed" => :not_executed
+  }
+
+  # Grant access in host configuration. A background worker's tenant is the
+  # requester's namespace for this starter policy.
+  defp grants(scope) do
+    case principal(scope) do
+      nil -> []
+      reviewer -> Application.get_env(:chat_host, :exagent_review_namespaces, %{})[reviewer] || []
+    end
+  end
+
+  defp principal(%{user: %{id: id}} = scope) when is_binary(id) or is_integer(id),
+    do: Agents.namespace(scope)
+
+  defp principal(_), do: nil
+
+  defp source(requester) when is_binary(requester),
+    do: %{store: Agents.store(requester), requester: requester, label: requester, delivery: :chat}
+
+  defp source({worker, requester}) do
+    jobs = Durable.new(worker, requester)
+
+    %{
+      store: Durable.store(jobs),
+      requester: requester,
+      label: "#{requester} · #{inspect(worker)}",
+      delivery: {:job, worker, jobs}
+    }
+  end
+
+  def namespaces(scope) do
+    scope
+    |> grants()
+    |> Enum.map(&source/1)
+    |> Enum.uniq_by(& &1.store.namespace)
+    |> Enum.map(&{&1.store.namespace, &1.label})
+    |> Enum.sort_by(&elem(&1, 1))
+  end
+
+  defp authorized_source(scope, namespace) do
+    found =
+      Enum.find_value(grants(scope), fn grant ->
+        source = source(grant)
+        if source.store.namespace == namespace, do: source
+      end)
+
+    if found, do: {:ok, found}, else: {:error, :unauthorized}
+  end
+
+  # Replace this callback with your host policy as needed. C7 persists the
+  # actor ID returned here. The target comes from the Store.
+  def authorize(scope, _operation, %{record: %{"key" => [namespace, "agent", _id]}}) do
+    with {:ok, source} <- authorized_source(scope, namespace),
+         reviewer when is_binary(reviewer) <- principal(scope),
+         true <- reviewer != source.requester do
+      {:ok, reviewer}
+    else
+      _ -> {:error, :unauthorized}
+    end
+  end
+
+  def authorize(_, _, _), do: {:error, :unauthorized}
+
+  # Connect a host transport here. Treat the URL as a review link for the
+  # intended recipients, and consider deduplication in the transport.
+  def notify_reviewers(_requester, _notice), do: :ok
+
+  def page(scope, namespace, cursor) do
+    with {:ok, source} <- authorized_source(scope, namespace),
+         {:ok, %{items: runs, cursor: next}} <-
+           Continuation.list_runs(source.store, limit: @page_size, after: cursor),
+         {:ok, entries} <- pending_page(source, runs) do
+      {:ok, entries, next}
+    end
+  end
+
+  defp pending_page(source, runs) do
+    Enum.reduce_while(Enum.filter(runs, &(&1.pending > 0)), {:ok, []}, fn %{id: id},
+                                                                          {:ok, entries} ->
+      case pending(source, id) do
+        {:ok, requests} -> {:cont, {:ok, Enum.reverse(present(source, requests), entries)}}
+        {:error, :not_found} -> {:cont, {:ok, entries}}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, entries} -> {:ok, Enum.reverse(entries)}
+      error -> error
+    end
+  end
+
+  defp pending(source, id) do
+    if admitted?(source, id),
+      do: Continuation.pending(source.store, id),
+      else: {:error, :not_found}
+  end
+
+  defp admitted?(%{delivery: :chat, requester: requester}, id) do
+    repo = Agents.repo()
+
+    case Ecto.UUID.cast(id) do
+      {:ok, id} -> repo.exists?(from_conversation(id, requester))
+      :error -> false
+    end
+  end
+
+  defp admitted?(%{delivery: {:job, _, _}}, _id), do: true
+
+  defp from_conversation(id, requester) do
+    import Ecto.Query, only: [from: 2]
+    from(row in Conversation, where: row.id == ^id and row.owner_id == ^requester)
+  end
+
+  def review_path(request) do
+    token = Phoenix.Token.sign(Endpoint, @salt, link_binding(request))
+    ~p"/approvals/#{token}"
+  end
+
+  def open_link(scope, token) do
+    with {:ok, {namespace, id, _, _, _, _} = signed} when is_binary(token) <-
+           Phoenix.Token.verify(Endpoint, @salt, token, max_age: @max_age),
+         {:ok, source} <- authorized_source(scope, namespace) do
+      case pending(source, id) do
+        {:ok, requests} ->
+          case Enum.find(requests, &(link_binding(&1) == signed)) do
+            nil -> {:error, :conflict}
+            request -> {:ok, present(source, [request])}
+          end
+
+        {:error, :not_found} ->
+          {:error, :not_found}
+
+        {:error, _} = error ->
+          error
+      end
+    else
+      _ -> {:error, :not_found}
+    end
+  end
+
+  def item_key(%ApprovalRequest{approval_id: id}), do: {:approval, id}
+  def item_key(%DeferredCall{kind: kind, deferral_id: id}), do: {kind, id}
+
+  defp link_binding(request) do
+    {request.namespace, request.id, request.record_id, request.revision, request.run_id,
+     item_key(request)}
+  end
+
+  defp present(_source, []), do: []
+
+  defp present(source, [first | _] = requests) do
+    run = Continuation.get(source.store, first.id)
+
+    for request <- requests do
+      %{
+        request: request,
+        kind: elem(item_key(request), 0),
+        held: held_budget(source, run, request),
+        forms: input_forms(source, request)
+      }
+    end
+  end
+
+  defp held_budget(source, {:ok, %{revision: rev} = run}, %{revision: rev} = request) do
+    # Resolve the account inherited by the requesting node. Any open hold in
+    # that account counts against it, including holds from other runs.
+    ancestors =
+      for edge <- request.delegation_path,
+          %{run_id: id, leaf: %{definition: ref}} <- run.effects,
+          id == edge.parent_run_id,
+          do: ref
+
+    definitions = Enum.uniq([run.definition | ancestors] ++ [request.definition])
+
+    Enum.reduce_while(definitions, :unconfigured, fn ref, _ ->
+      case agent(source, %{request | definition: ref}) do
+        {:ok, %ExAgent{spend_budget: nil}} -> {:cont, :unconfigured}
+        {:ok, %ExAgent{spend_budget: budget}} -> {:halt, budget_balance(budget)}
+        {:error, _} -> {:halt, :unavailable}
+      end
+    end)
+  end
+
+  defp held_budget(_source, _run, _request), do: :unavailable
+
+  defp budget_balance(budget) do
+    case Budget.balance(budget, timeout: 1_000) do
+      {:ok, %{held_cents: held}} -> {:cents, held}
+      _ -> :unavailable
+    end
+  end
+
+  defp input_forms(source, %DeferredCall{kind: :input} = request) do
+    with {:ok, agent} <- agent(source, request),
+         {:ok, forms} <- InputForm.present(request, agent),
+         do: forms
+  end
+
+  defp input_forms(_source, _request), do: nil
+
+  defp agent(%{delivery: :chat}, request),
+    do: Agents.input_agent({request.namespace, request.id}, request)
+
+  defp agent(%{delivery: {:job, _, _}} = source, request) do
+    with {:ok, %{kind: :agent, agent: agent}} <-
+           Catalog.resolve(job_catalog(source), request.definition),
+         do: {:ok, agent}
+  end
+
+  defp job_catalog(%{delivery: {:job, worker, _}, requester: requester}) do
+    case worker.definition(requester) do
+      {%Catalog{} = catalog, _opts} -> catalog
+      %Catalog{} = catalog -> catalog
+    end
+  end
+
+  def resolve(scope, request, params) do
+    with {:ok, source} <- authorized_source(scope, request.namespace),
+         :ok <- check_queue(),
+         {:ok, run} <- current_run(source, request) do
+      repo = Agents.repo()
+      opts = [actor: scope, authorize: exact_authorizer(request)]
+
+      case repo.transact(fn ->
+             with {:ok, decision} <- decision(source, request, params),
+                  {:ok, %{replayed: false} = reply} <- commit(source, request, decision, opts),
+                  :ok <- wake(source, run, reply.continuation) do
+               {:ok, reply}
+             else
+               {:ok, %{replayed: true}} -> {:error, :conflict}
+               {:error, _} = error -> error
+             end
+           end) do
+        {:error, :unauthorized} ->
+          # C7 reports all refusals of the authorizer as unauthorized. A
+          # revision that moved between the initial read and C7 is a conflict.
+          with {:ok, _} <- current_run(source, request), do: {:error, :unauthorized}
+
+        {:error, reason} when reason in @conflicts ->
+          {:error, :conflict}
+
+        reply ->
+          reply
+      end
+    end
+  end
+
+  defp check_queue do
+    if Oban.config().repo == Agents.repo(), do: :ok, else: {:error, :oban_repo_mismatch}
+  end
+
+  defp current_run(source, request) do
+    with true <- admitted?(source, request.id),
+         {:ok, run} <- Continuation.get(source.store, request.id),
+         true <-
+           run.kind == :agent and run.record_id == request.record_id and
+             run.revision == request.revision do
+      {:ok, run}
+    else
+      false -> {:error, :conflict}
+      {:error, reason} when reason in @conflicts -> {:error, :conflict}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp exact_authorizer(%{revision: revision, record_id: record}) do
+    fn
+      actor, operation, %{revision: ^revision, record_id: ^record} = target ->
+        authorize(actor, operation, target)
+
+      _, _, _ ->
+        {:error, :unauthorized}
+    end
+  end
+
+  defp decision(_source, %ApprovalRequest{} = request, %{"action" => "approve"}) do
+    if :approve in request.decisions, do: {:ok, :approve}, else: {:error, :invalid_decision}
+  end
+
+  defp decision(_source, %ApprovalRequest{} = request, %{"action" => "deny"} = params) do
+    message = Map.get(params, "message", "")
+
+    if :deny in request.decisions and is_binary(message) do
+      {:ok, if(message == "", do: :deny, else: {:deny, message: message})}
+    else
+      {:error, :invalid_decision}
+    end
+  end
+
+  defp decision(_source, %ApprovalRequest{} = request, %{"action" => "edit", "args" => json})
+       when is_binary(json) do
+    with true <- :edit in request.decisions,
+         {:ok, args} when is_map(args) <- Jason.decode(json) do
+      {:ok, {:approve, args: args}}
+    else
+      _ -> {:error, :invalid_decision}
+    end
+  end
+
+  defp decision(source, %DeferredCall{kind: :input} = call, %{"action" => "accept"} = params) do
+    with [_ | _] = forms <- input_forms(source, call),
+         {:ok, answers} <- InputForm.responses(call, forms, Map.get(params, "values", %{})) do
+      {:ok, {:input, answers}}
+    else
+      _ -> {:error, :invalid_decision}
+    end
+  end
+
+  defp decision(_source, %DeferredCall{kind: :input}, %{"action" => "cancel"}),
+    do: {:ok, {:not_executed, "Input request cancelled."}}
+
+  defp decision(_source, %DeferredCall{kind: kind}, %{"action" => action, "result" => json})
+       when kind in [:external, :timer] and is_binary(json) do
+    with {:ok, status} <- Map.fetch(@outcomes, action),
+         {:ok, result} <- Jason.decode(json) do
+      {:ok, {status, result}}
+    else
+      _ -> {:error, :invalid_decision}
+    end
+  end
+
+  defp decision(_, _, _), do: {:error, :invalid_decision}
+
+  defp commit(%{delivery: :chat} = source, %ApprovalRequest{} = request, decision, opts) do
+    with {:ok, opts} <- Agents.approval_options(request.namespace, request, decision, opts),
+         do: Continuation.decide(source.store, request, decision, opts)
+  end
+
+  defp commit(source, %ApprovalRequest{} = request, decision, opts) do
+    Continuation.decide(
+      source.store,
+      request,
+      decision,
+      Keyword.put(opts, :catalog, job_catalog(source))
+    )
+  end
+
+  defp commit(source, %DeferredCall{} = request, result, opts) do
+    with {:ok, agent} <- agent(source, request),
+         %Tool{} = tool <- Enum.find(agent.tools, &(&1.name == request.tool_name)) do
+      Continuation.supply_result(source.store, request, result, Keyword.put(opts, :tool, tool))
+    else
+      nil -> {:error, :tool_mismatch}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp wake(_source, _run, nil), do: :ok
+
+  defp wake(%{delivery: :chat, requester: namespace}, run, reference) do
+    Agents.ResumeWorker.wake_recovered(%{
+      namespace: namespace,
+      kind: :agent,
+      continuation: reference,
+      definition: run.definition
+    })
+  end
+
+  defp wake(%{delivery: {:job, _, jobs}}, _run, reference) do
+    with {:ok, _id} <- Durable.wake(jobs, reference.id), do: :ok
+  end
+end

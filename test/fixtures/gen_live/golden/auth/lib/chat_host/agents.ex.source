@@ -1,11 +1,15 @@
 defmodule ChatHost.Agents do
   @moduledoc "Host authority and configuration for ExAgent conversations."
   def repo, do: ChatHost.Repo
+  def approval_notifier, do: Application.get_env(:chat_host, :exagent_approval_inbox)
 
-  def pubsub,
-    do:
+  def pubsub do
+    bus =
       {ExAgent.PubSub.Phoenix,
        Application.fetch_env!(:chat_host, ChatHostWeb.Endpoint)[:pubsub_server]}
+
+    if notifier = approval_notifier(), do: {notifier, bus}, else: bus
+  end
 
   def store(ns),
     do:
@@ -59,7 +63,15 @@ defmodule ChatHost.Agents do
   end
 
   def decide(scope, key, request, decision), do: chat().decide(scope, key, request, decision)
-  def authorize(scope, operation, target), do: chat().authorize(scope, operation, target)
+
+  def authorize(scope, operation, target) do
+    if approval_notifier() && scope != :system &&
+         operation in [:approve, :edit, :deny, :supply_result] do
+      {:error, :unauthorized}
+    else
+      chat().authorize(scope, operation, target)
+    end
+  end
 
   def input_agent(key, call) do
     opts = server_options(key)

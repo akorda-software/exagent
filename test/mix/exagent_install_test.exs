@@ -108,7 +108,9 @@ defmodule ExAgent.InstallTest do
     stable_calls = stable_calls()
 
     sources =
-      Path.wildcard(Path.join(@fixtures, "{gen_live,gen_agent}/golden/**/*.{ex,exs}.source"))
+      Path.wildcard(
+        Path.join(@fixtures, "{gen_live,gen_agent,gen_approvals}/golden/**/*.{ex,exs}.source")
+      )
 
     assert sources != []
 
@@ -120,6 +122,86 @@ defmodule ExAgent.InstallTest do
           do: call
 
     assert emitted_candidates == MapSet.new(@template_candidates)
+  end
+
+  test "approval generation preserves host edits and matches its golden files" do
+    initial =
+      test_project(app_name: :chat_host, files: skeleton())
+      |> compose_task("exagent.install", [])
+      |> apply_igniter!()
+      |> compose_task("exagent.gen.live", ["Chat"])
+      |> apply_igniter!()
+
+    generated = initial |> compose_task("exagent.gen.approvals", []) |> apply_igniter!()
+    root = Path.join(@fixtures, "gen_approvals/golden")
+
+    files =
+      for {path, body} <- generated.assigns.test_files,
+          initial.assigns.test_files[path] != body,
+          into: %{},
+          do: {path <> ".source", body}
+
+    if System.get_env("EXAGENT_UPDATE_GOLDEN") == "1" do
+      for {path, body} <- files do
+        destination = Path.join(root, path)
+        File.mkdir_p!(Path.dirname(destination))
+        File.write!(destination, body)
+      end
+    end
+
+    expected =
+      for path <- Path.wildcard(root <> "/**/*.source"),
+          into: %{},
+          do: {Path.relative_to(path, root), File.read!(path)}
+
+    assert files == expected
+
+    editor = "lib/chat_host/agents/approvals.ex"
+    relocated = "lib/chat_host/operations/reviews.ex"
+    {code, host_files} = Map.pop!(generated.assigns.test_files, editor)
+    host_files = Map.put(host_files, relocated, code <> "\n# Host review policy.\n")
+
+    put_in(generated.assigns.test_files, host_files)
+    |> compose_task("exagent.gen.approvals", [])
+    |> assert_unchanged()
+  end
+
+  test "approval generation requires the authenticated chat session and its own routes" do
+    project = test_project(app_name: :chat_host, files: skeleton())
+
+    project
+    |> compose_task("exagent.gen.approvals", [])
+    |> assert_has_issue("Run mix exagent.install --chat --auth first")
+
+    assert_raise ArgumentError, ~r/no positional arguments/, fn ->
+      compose_task(project, "exagent.gen.approvals", ["Inbox"])
+    end
+
+    installed = project |> compose_task("exagent.install", []) |> apply_igniter!()
+
+    local = installed |> compose_task("exagent.gen.live", ~w(Chat --no-auth)) |> apply_igniter!()
+
+    assert {:error, _} =
+             local |> compose_task("exagent.gen.approvals", []) |> Igniter.Test.apply_igniter()
+
+    router = "lib/chat_host_web/router.ex"
+
+    files =
+      Map.update!(skeleton(), router, &String.replace(&1, ~s(get "/"), ~s(get "/approvals")))
+
+    assert files[router] =~ ~s(get "/approvals")
+
+    collision =
+      test_project(app_name: :chat_host, files: files)
+      |> compose_task("exagent.install", [])
+      |> apply_igniter!()
+      |> compose_task("exagent.gen.live", ["Chat"])
+      |> apply_igniter!()
+
+    assert {:error, _} =
+             collision
+             |> compose_task("exagent.gen.approvals", [])
+             |> Igniter.Test.apply_igniter()
   end
 
   test "background generation emits a replay suite, registers its worker and preserves edits" do

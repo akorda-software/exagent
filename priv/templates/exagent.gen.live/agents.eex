@@ -1,7 +1,12 @@
 defmodule <%= @host %>.Agents do
   @moduledoc "Host authority and configuration for ExAgent conversations."
   def repo, do: <%= @repo %>
-  def pubsub, do: {ExAgent.PubSub.Phoenix, <%= @bus %>}
+  def approval_notifier, do: Application.get_env(:<%= @app %>, :exagent_approval_inbox)
+
+  def pubsub do
+    bus = {ExAgent.PubSub.Phoenix, <%= @bus %>}
+    if notifier = approval_notifier(), do: {notifier, bus}, else: bus
+  end
   def store(ns), do: ExAgent.Store.scoped(<%= @store %>, ns)
   defp chat, do: Application.fetch_env!(:<%= @app %>, :exagent_chat)
   def namespace(scope), do: chat().namespace(scope)
@@ -40,7 +45,14 @@ defmodule <%= @host %>.Agents do
     end
   end
   def decide(scope, key, request, decision), do: chat().decide(scope, key, request, decision)
-  def authorize(scope, operation, target), do: chat().authorize(scope, operation, target)
+
+  def authorize(scope, operation, target) do
+    if approval_notifier() && scope != :system && operation in [:approve, :edit, :deny, :supply_result] do
+      {:error, :unauthorized}
+    else
+      chat().authorize(scope, operation, target)
+    end
+  end
 
   def input_agent(key, call) do
     opts = server_options(key)

@@ -26,6 +26,17 @@ regeneration preserves sources, the Phoenix lock protects both definitions,
 and both hosts compile strictly, recover a committed write after a killed
 delivery, and replay the generated Eval without reaching a provider.
 
+The authenticated consumer then generates the approvals inbox, repeats the
+command and compiles strictly. It runs the generated two-account scenario
+with the existing chat worker. Separate probes resolve a child approval,
+deferred result and MCP input in one Frame3 run, and approve a job with the
+generated background worker. The app sources come from the generators.
+
+An authenticated fixture starts without ExAgent or an Igniter dependency and
+runs the archive's `mix igniter.install exagent --chat --auth`. It follows with
+all three generators and strict compilation. The runner checks that the
+temporary Igniter declaration is cleaned up and the ExAgent source is kept.
+
 The profile finishes with `bin/ttfa` on a fresh `mix phx.new` app and the same
 candidate sources. It applies the single-command installer, runs the
 generated tests and Doctor, approves a scripted tool through `/chat` and

@@ -9,6 +9,19 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- Candidate `mix exagent.gen.approvals` generates an authenticated Phoenix
+  inbox for pending approvals, deferred results and MCP inputs. A separate
+  reviewer decides at an exact revision and the existing Oban worker
+  resumes the run. Cards show the policy rule, budget holds and delegation
+  path. Signed links open requests and decisions use LiveView submissions.
+  [Setup](guides/getting-started.md#generate-an-approvals-inbox) ·
+  [Migration](guides/migration.md#enable-a-separate-reviewer-for-generated-chat)
+
+- The chat, background agent and approvals generators can load temporary
+  Igniter through the `igniter_new` archive after `igniter.install --chat`.
+  The commands retain the host's ExAgent dependency source.
+  [Setup](guides/getting-started.md#generate-a-phoenix-chat)
+
 - The Hex package includes eight ExAgent coding skills under
   `usage-rules/skills/` alongside `usage-rules.md`. UsageRules 1.3.1 can
   sync the published skills and rules into a consuming app.

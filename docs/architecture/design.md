@@ -172,8 +172,9 @@ deliberado, ejecuta `mix exagent.api.manifest` desde el checkout y revisa el
 diff junto con el cambio de contrato y su migración. La política de
 compatibilidad abarca también la semántica y los formatos documentados.
 
-Las llamadas que emiten `mix exagent.install`, `mix exagent.gen.live` y
-`mix exagent.gen.agent` en 3.0 se mantienen compatibles en 3.x. Una ruptura requiere un ciclo de
+Las llamadas que emiten `mix exagent.install`, `mix exagent.gen.live`,
+`mix exagent.gen.agent` y `mix exagent.gen.approvals` en 3.0 se mantienen
+compatibles en 3.x. Una ruptura requiere un ciclo de
 deprecación o una reescritura por `mix exagent.upgrade`. La prueba de las
 goldens comprueba las llamadas contra el manifiesto y enumera las
 excepciones de API candidata cubiertas por esta garantía.
@@ -196,7 +197,7 @@ excepciones de API candidata cubiertas por esta garantía.
 | MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `MCP.Client.Tasks`, `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory`, `MCP.OAuth`, `:mrtr_approval`, `{:input, responses}`, `:mcp_input_required`, `supply_result/4`, `MCP.Client.snapshot/1`, `MCP.Snapshot` de supply_result |
 | Pruebas y evaluación | `Eval.Online` con su cola local | `Case`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Online.Durable`, `Eval.Report`, `Eval.Result`, `Eval.Scenario`, `Eval.Suite`, `Fixture`, `Testing`, `Eval.Simulator`, `Eval.Capture` |
 | Observabilidad | `Observability.BoundedProcessor`, `Observability.OpenTelemetry` | `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
-| Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval`, `mix exagent.catalog.lock`, `mix exagent.mcp.lock`, `mix exagent.eval.capture`, `mix exagent.gen.agent`, opciones `--chat`, `--model`, `--auth` y `--scope` de la tarea de instalación |
+| Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval`, `mix exagent.catalog.lock`, `mix exagent.mcp.lock`, `mix exagent.eval.capture`, `mix exagent.gen.agent`, `mix exagent.gen.approvals`, opciones `--chat`, `--model`, `--auth` y `--scope` de la tarea de instalación |
 | Paquetes del checkout | — | `KinoExAgent`, `ExAgentAsh`, `mix exagent_ash.install` |
 | Evolución del Store | `Migration` | `Store.format_level/1`, `Store.finalize_format/2`, `mix exagent.upgrade` |
 | Seguimientos programados | — | `Tool.FollowUp`, `Jobs.Durable.FollowUps` |
@@ -1523,6 +1524,9 @@ su configuración y `exagent.gen.live Chat` con el Repo PostgreSQL del host.
 Igniter aplica el árbol antes de ejecutar `exagent.catalog.lock`. Recovery
 usa el Store instalado y entrega revisiones exactas al worker generado.
 El arranque supervisa Recovery después de Conversations, Oban y PubSub.
+Los tres generadores pueden cargar Igniter temporalmente con el archivo
+`igniter_new` después de `igniter.install --chat`. Si el proyecto ya
+declara Igniter, usan esa dependencia.
 
 El host recibe una prueba de envío y streaming, restauración y aprobación
 tras reiniciar al dueño, y diagnóstico con Doctor. El perfil `gen-live`
@@ -1538,6 +1542,24 @@ Recovery comprueba la referencia y el ámbito del run. Ante la caída
 después de una escritura, consulta su recibo por la clave del efecto.
 Si falta evidencia, conserva el estado incierto. El lock conserva la
 referencia primaria existente y protege las activas de todos los workers.
+
+El candidato `mix exagent.gen.approvals` añade al host un LiveView en la
+sesión autenticada del chat. El host concede ámbitos explícitos a cada
+revisor. `authorize/3` exige un revisor distinto del solicitante y devuelve
+el actor que guarda C7. Al instalar la bandeja, el chat delega las
+decisiones humanas en ella. Cada formulario conserva el ítem leído y su
+revisión. El autorizador coteja esa revisión dentro de la mutación C7 y
+el Store arbitra por CAS. Solo la decisión que deja el run listo encola
+la reanudación en la misma transacción PostgreSQL. El chat entrega la
+referencia exacta a su worker. Los jobs usan `Jobs.Durable.wake/2`.
+
+Los enlaces con `Phoenix.Token` ligan el ámbito, la vida del registro, el
+run, la revisión y el ítem. El GET comprueba vigencia y permisos de lectura.
+La bandeja muestra la referencia de la regla de permisos, la ruta Frame3
+y el saldo de retenciones de la cuenta aplicable. Cuando el saldo no se
+puede leer, la cifra queda sin determinar. El notificador del host observa
+pausas persistidas y llama de forma asíncrona a `notify_reviewers/2`.
+La deduplicación reciente vive en memoria local.
 
 El chat generado se adjunta al dueño con `delivery: :demand`. Lee
 `history_page/2` al montar, ante un hueco o un terminal, y al pedir filas
@@ -4200,6 +4222,27 @@ Reabrir uno exige una entrada en el registro de decisiones.
   LiveView 1.x. La app de `phx.new` 1.8.17 conserva su restricción original
   y resuelve 0.8.7. Su única ruta monta el inspector con autenticación y
   permisos de operador. El consumidor del paquete también prueba 0.9.1.
+
+### 2026-11-27 — Bandeja de aprobaciones generada (ola 40, P4)
+
+- **Problema.** El chat inicial permitía que la misma persona iniciara el
+  turno y aprobara su tool. Una revisión independiente requería que el
+  host compusiera su bandeja y la entrega.
+- **Decisión.** Generar esa frontera en el host con la lectura scoped de C7
+  y sus workers existentes. El formulario liga la revisión exacta. La
+  autorización vuelve a comprobarla dentro de C7. Una decisión repetida o
+  atrasada se muestra como conflicto.
+- **Migración.** La instalación autenticada actual añade el hook al chat
+  y conserva el esquema PostgreSQL y los registros. Los permisos de
+  revisión del host empiezan vacíos. Los generadores pueden reutilizar el
+  archivo Igniter instalado durante el arranque sin añadir una dependencia
+  permanente al host.
+  [Migración](../guides/migration.md#enable-a-separate-reviewer-for-generated-chat)
+- **Evidencia.** Las goldens verifican la garantía de llamadas. El perfil
+  `gen-live` ejerce la denegación al solicitante, la aprobación tras
+  reiniciar el dueño, el enlace inválido, el conflicto y las pausas Frame3.
+  Una segunda app autenticada ejecuta el instalador del archivo y los tres
+  generadores conservando el origen local de ExAgent.
 
 ### 2026-11-27 — Skills de código sincronizadas desde Hex (ola 39, P9)
 

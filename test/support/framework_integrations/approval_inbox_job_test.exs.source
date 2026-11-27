@@ -1,0 +1,54 @@
+defmodule ChatHostWeb.ApprovalInboxJobTest do
+  use ExUnit.Case, async: false
+  use ChatHostWeb, :verified_routes
+
+  import Ecto.Query, only: [from: 2]
+  import Phoenix.ConnTest, only: [build_conn: 0, get: 2]
+  import Phoenix.LiveViewTest
+  import ChatHostWeb.ConnCase, only: [log_in_user: 2]
+  alias ChatHost.{AccountsFixtures, Agents, Repo}
+  alias ChatHost.Accounts.Scope
+  alias ChatHost.Agents.Billing.Refunds.Worker
+  alias Ecto.Adapters.SQL.Sandbox
+  alias ExAgent.{Continuation, Jobs.Durable}
+
+  @endpoint ChatHostWeb.Endpoint
+
+  test "a generated background job wakes from its review without creating a chat job" do
+    :ok = Sandbox.mode(Repo, :auto)
+    on_exit(fn -> Sandbox.mode(Repo, :manual) end)
+    requester = AccountsFixtures.user_fixture()
+    reviewer = AccountsFixtures.user_fixture()
+    requester_ns = Agents.namespace(Scope.for_user(requester))
+    reviewer_ns = Agents.namespace(Scope.for_user(reviewer))
+    previous = Application.fetch_env!(:chat_host, :exagent_review_namespaces)
+    Application.put_env(:chat_host, :exagent_review_namespaces,
+      %{reviewer_ns => [{Worker, requester_ns}]}
+    )
+    on_exit(fn -> Application.put_env(:chat_host, :exagent_review_namespaces, previous) end)
+
+    id = Durable.new_id()
+    reference = "approval-inbox-" <> id
+    jobs = Durable.new(Worker, requester_ns)
+    assert {:ok, ^id} = Worker.start(jobs, id, reference)
+    assert %{snoozed: 1, failure: 0} = Oban.drain_queue(queue: :exagent, with_safety: false)
+
+    conn = log_in_user(build_conn(), reviewer)
+    {:ok, inbox, html} = live(conn, ~p"/approvals")
+    assert html =~ "record_receipt"
+    assert html =~ reference
+
+    assert inbox
+           |> form("article[data-kind=approval] form")
+           |> render_submit(%{"action" => "approve"}) =~ "Decision recorded"
+
+    assert [] = Oban.Testing.all_enqueued(repo: Repo, worker: Agents.ResumeWorker)
+    assert %{success: 1, failure: 0} = Oban.drain_queue(queue: :exagent, with_safety: false)
+    assert {:ok, %{status: :succeeded}} = Durable.status(jobs, id)
+    assert {:ok, %{timeline: timeline}} = Continuation.get(Durable.store(jobs), id, timeline: true)
+    assert [%{actor_id: ^reviewer_ns, status: :approved}] =
+      Enum.filter(timeline.entries, &(&1.kind == :approval))
+
+    assert Repo.aggregate(from(row in "exagent_background_receipts", where: row.reference == ^reference), :count) == 1
+  end
+end

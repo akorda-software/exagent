@@ -1,0 +1,139 @@
+defmodule ChatHostWeb.ApprovalLiveTest do
+  use ChatHostWeb.ConnCase, async: false
+
+  import Phoenix.LiveViewTest
+  alias ChatHost.{AccountsFixtures, Agents, Chat}
+  alias ChatHost.Agents.{Approvals, ResumeWorker}
+  alias ExAgent.{Continuation, Conversations, Models.Test}
+  alias ExAgent.Message.Part.ToolCall
+
+  setup :register_and_log_in_user
+
+  @tag :exagent_demo_tool
+  test "another reviewer decides once after the chat owner restarts", %{conn: conn, scope: scope} do
+    reviewer = AccountsFixtures.user_fixture()
+    reviewer_scope = %{scope | user: reviewer}
+    requester_ns = Agents.namespace(scope)
+    reviewer_ns = Agents.namespace(reviewer_scope)
+
+    configure(:exagent_review_namespaces, %{
+      requester_ns => [requester_ns],
+      reviewer_ns => [requester_ns]
+    })
+
+    call = %ToolCall{
+      tool_name: "review_note",
+      tool_call_id: "review",
+      args: %{"note" => "review me"}
+    }
+
+    configure(:chat_model, %Test{script: [{:tool_calls, [call]}, "Review completed"]})
+    row = Chat.create(scope)
+    key = {requester_ns, row.id}
+    store = Agents.store(requester_ns)
+    on_exit(fn -> Conversations.stop(Agents.Conversations, key) end)
+
+    {:ok, chat, _} = live(conn, ~p"/chat/#{row.id}")
+    owner = Conversations.whereis(Agents.Conversations, key)
+    render_hook(chat, "restore-admission")
+    render_hook(chat, "prepare-admission")
+    assert_reply(chat, %{admission: admission})
+    render_hook(chat, "send", Map.put(admission, :prompt, "Review this note"))
+
+    assert eventually(fn -> has_element?(chat, "[role=status]", "Waiting for a reviewer") end)
+    refute has_element?(chat, "form[phx-submit=decide]")
+    assert {:ok, [request]} = Continuation.pending(store, row.id)
+    notice = {request.namespace, request.record_id, request.run_id, Approvals.item_key(request)}
+    assert eventually(fn -> notice in :sys.get_state(Approvals.Notifier) end)
+    assert {:error, :unauthorized} = Agents.decide(scope, key, request, :approve)
+
+    {:ok, own_inbox, _} = live(conn, ~p"/approvals")
+    assert approve(own_inbox) =~ "You are not authorized"
+    assert [] = Oban.Testing.all_enqueued(repo: Agents.repo(), worker: ResumeWorker)
+
+    review_path = Approvals.review_path(request)
+    b_conn = log_in_user(build_conn(), reviewer)
+    assert html_response(get(b_conn, review_path <> "?action=approve"), 200) =~ "review me"
+    assert {:ok, [%{revision: revision}]} = Continuation.pending(store, row.id)
+    assert revision == request.revision
+
+    assert_error_sent(404, fn -> get(b_conn, review_path <> "-tampered") end)
+    outsider = log_in_user(build_conn(), AccountsFixtures.user_fixture())
+    assert_error_sent(404, fn -> get(outsider, review_path) end)
+    refute html_response(get(outsider, ~p"/approvals"), 200) =~ "review me"
+
+    assert :ok = Conversations.stop(Agents.Conversations, key)
+    refute Process.alive?(owner)
+    {:ok, inbox, _} = live(b_conn, review_path)
+    {:ok, stale, _} = live(b_conn, review_path)
+    assert approve(inbox) =~ "Decision recorded"
+    assert approve(stale) =~ "Review conflict"
+
+    assert [job] = Oban.Testing.all_enqueued(repo: Agents.repo(), worker: ResumeWorker)
+    assert job.args["recovery_namespace"] == requester_ns
+    assert job.args["continuation"]["revision"] == revision + 1
+
+    listener = {__MODULE__, row.id}
+
+    :ok =
+      :telemetry.attach(
+        listener,
+        [:exagent, :tool, :stop],
+        &__MODULE__.tool_stop/4,
+        {self(), request.run_id}
+      )
+
+    on_exit(fn -> :telemetry.detach(listener) end)
+
+    assert :ok = Oban.Testing.perform_job(ResumeWorker, job.args, repo: Agents.repo())
+    assert_receive :review_effect
+    refute_received :review_effect
+    assert Conversations.whereis(Agents.Conversations, key) != owner
+
+    assert {:ok, %{status: :completed, timeline: timeline}} =
+             Continuation.get(store, row.id, timeline: true)
+
+    assert [%{actor_id: ^reviewer_ns, status: :approved}] =
+             Enum.filter(timeline.entries, &(&1.kind == :approval))
+
+    assert html_response(get(b_conn, review_path), 200) =~ "Review conflict"
+  end
+
+  def tool_stop(
+        _,
+        _,
+        %{run_id: run_id, tool_name: "review_note", status: :succeeded},
+        {pid, run_id}
+      ),
+      do: send(pid, :review_effect)
+
+  def tool_stop(_, _, _, _), do: :ok
+
+  defp approve(view) do
+    view |> form("article[data-kind=approval] form") |> render_submit(%{"action" => "approve"})
+  end
+
+  defp configure(key, value) do
+    previous = Application.fetch_env(:chat_host, key)
+    Application.put_env(:chat_host, key, value)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, previous} -> Application.put_env(:chat_host, key, previous)
+        :error -> Application.delete_env(:chat_host, key)
+      end
+    end)
+  end
+
+  defp eventually(check, attempts \\ 200)
+  defp eventually(check, 0), do: check.()
+
+  defp eventually(check, attempts) do
+    if check.() do
+      true
+    else
+      Process.sleep(10)
+      eventually(check, attempts - 1)
+    end
+  end
+end

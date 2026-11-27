@@ -6,7 +6,7 @@ defmodule <%= @web %>.ChatLiveTest do
 
   alias <%= @host %>.{Agents, Chat}
   alias ExAgent.{Conversations, Message, Models.Test}
-  alias ExAgent.Message.Part.{Text, ToolCall}
+  alias ExAgent.Message.Part.Text
 
   <%= if @auth do %>
   setup :register_and_log_in_user
@@ -53,9 +53,11 @@ defmodule <%= @web %>.ChatLiveTest do
   end
 
   # Adapt this test when you replace the generated review_note tool.
+  # With the inbox installed, ApprovalLiveTest covers the separate reviewer instead.
+  unless Application.compile_env(:<%= @app %>, :exagent_approval_inbox) do
   @tag :exagent_demo_tool
   test "approves a request and resumes after the conversation owner restarts", %{conn: conn, scope: scope} do
-    call = %ToolCall{tool_name: "review_note", tool_call_id: "review", args: %{"note" => "example"}}
+    call = %ExAgent.Message.Part.ToolCall{tool_name: "review_note", tool_call_id: "review", args: %{"note" => "example"}}
     use_model(%Test{script: [{:tool_calls, [call]}, "Review completed"]})
 
     conversation = Chat.create(scope)
@@ -77,6 +79,7 @@ defmodule <%= @web %>.ChatLiveTest do
     assert :ok = Oban.Testing.perform_job(Agents.ResumeWorker, job.args, repo: <%= @repo %>)
     assert eventually(fn -> has_element?(resumed, "#messages p", "Review completed") end)
     refute has_element?(resumed, "form[phx-submit=decide]")
+  end
   end
 
   <%= if @auth do %>

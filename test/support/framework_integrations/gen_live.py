@@ -27,10 +27,18 @@ def qualify(args, root):
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dest)
     skeleton = root / "test/fixtures/phx_skeleton"
-    for source in skeleton.rglob("*.source"):
-        dest = consumer / rename_host(str(source.relative_to(skeleton).with_suffix("")))
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(rename_host(source.read_text()))
+
+    def prepare_phoenix(target, installed=True):
+        for source in skeleton.rglob("*.source"):
+            dest = target / rename_host(str(source.relative_to(skeleton).with_suffix("")))
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            content = rename_host(source.read_text())
+            if not installed and dest == target / "mix.exs":
+                content = "".join(line for line in content.splitlines(keepends=True)
+                                  if not line.lstrip().startswith(("{:igniter,", "{:exagent,")))
+            dest.write_text(content)
+
+    prepare_phoenix(consumer)
 
     mix = work / "mix"
     shutil.copytree(os.environ["MIX_ARCHIVES"], mix / "archives")
@@ -81,6 +89,7 @@ def qualify(args, root):
 
         generate = ["mix", "exagent.gen.live", "Chat", "--model", "test", "--yes"]
         background = ["mix", "exagent.gen.agent", "Billing.Refunds", "--durable", "--yes"]
+        approvals = ["mix", "exagent.gen.approvals", "--yes"]
 
         def sources(host=consumer):
             return {str(p.relative_to(host)): checksum(p) for directory in (*directories, "evals")
@@ -122,8 +131,35 @@ def qualify(args, root):
             command("background-mix-test", ["mix", "test", "--warnings-as-errors", "--seed", "0"], cwd=plain)
             background_eval("background-mix-eval", plain)
 
+        def exercise_bootstrap():
+            host = work / "bootstrap"
+            prepare_phoenix(host, installed=False)
+            shutil.copytree(consumer / "deps", host / "deps")
+            if not list((mix / "archives").glob("igniter_new-*")):
+                command("igniter-archive", ["mix", "archive.install", "hex", "igniter_new",
+                                           "0.5.35", "--force"], 300, cwd=work)
+
+            command("bootstrap-chat", ["mix", "igniter.install", f"exagent@path:{core}", "--chat",
+                                       "--auth", "--yes"], 600, cwd=host)
+            project = host / "mix.exs"
+            installed = project.read_text()
+            if "{:igniter," in installed or str(core) not in installed:
+                raise ValueError("expected a temporary Igniter and the requested ExAgent source")
+
+            before = sources(host)
+            command("bootstrap-live", generate, 300, cwd=host)
+            if sources(host) != before:
+                raise ValueError("the chat generator changed an installed chat")
+            command("bootstrap-agent", background, 300, cwd=host)
+            command("bootstrap-approvals", approvals, 300, cwd=host)
+            if project.read_text() != installed:
+                raise ValueError("the generators changed the host dependency declarations")
+            verify_paths("approvals", sources(host))
+            command("bootstrap-compile", ["mix", "compile", "--warnings-as-errors", "--force"], cwd=host)
+
         def verify_paths(variant, generated):
-            golden = root / "test/fixtures/gen_live/golden" / variant
+            golden = (root / "test/fixtures/gen_approvals/golden" if variant == "approvals"
+                      else root / "test/fixtures/gen_live/golden" / variant)
             expected = {rename_host(str(path.relative_to(golden).with_suffix("")))
                         for directory in ("lib", "test") for path in (golden / directory).rglob("*.source")}
             missing = sorted(expected - generated.keys())
@@ -152,6 +188,25 @@ def qualify(args, root):
                 regressions.append(str(path))
             command("regressions" + suffix,
                     ["mix", "test", *regressions, "--warnings-as-errors", "--seed", "0"])
+            return regressions
+
+        def exercise_approvals():
+            command("approvals-generate", approvals)
+            report["generated_approvals"] = sources()
+            command("approvals-repeat", approvals)
+            if sources() != report["generated_approvals"]:
+                raise ValueError("repeated approval generation changed the consumer")
+            verify_paths("approvals", report["generated_approvals"])
+            command("approvals-compile", ["mix", "compile", "--force", "--warnings-as-errors"])
+            command("approvals-generated-tests", ["mix", "test", "--warnings-as-errors", "--seed", "0"])
+
+            probes = []
+            for name in ("approval_inbox_frames_test.exs", "approval_inbox_job_test.exs"):
+                fixture = root / "test/support/framework_integrations" / (name + ".source")
+                target = Path("test/support_saas_web") / name
+                (consumer / target).write_text(rename_host(fixture.read_text()))
+                probes.append(str(target))
+            command("approvals-probes", ["mix", "test", *probes, "--warnings-as-errors", "--seed", "0"])
 
         command("generate", generate)
         command("missing-lock", ["mix", "exagent.catalog.lock", "--check"],
@@ -194,7 +249,9 @@ def qualify(args, root):
         command("postgres-start", [pg / "pg_ctl", "-D", data, "-l", work / "postgres.log", "-w",
                                    "-o", f"-p {args.pg_port} -c listen_addresses='' "
                                    "-c unix_socket_directories=. -c unix_socket_permissions=0700", "start"])
-        exercise()
+        for regression in exercise():
+            (consumer / regression).unlink()
+        exercise_approvals()
         background_eval("background-phoenix-eval")
         command("doctor-store-recovery", ["mix", "exagent.doctor", "--check-store", "--check-recovery"])
         doctor = (work / "doctor-store-recovery.log").read_text()
@@ -203,9 +260,12 @@ def qualify(args, root):
                 raise ValueError(f"Doctor did not report {row!r}")
 
         exercise_mix_host()
+        exercise_bootstrap()
         restore_installed()
         env["MIX_TEST_PARTITION"] = "noauth"
         command("generate-no-auth", generate + ["--no-auth"])
+        command("approvals-require-auth", approvals, expected=1,
+                diagnostic="with authenticated routes before generating approvals")
         command("lock-no-auth", ["mix", "exagent.catalog.lock"])
         report["generated_no_auth"] = sources()
         verify_paths("no_auth", report["generated_no_auth"])

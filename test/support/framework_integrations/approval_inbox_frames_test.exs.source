@@ -1,0 +1,195 @@
+defmodule ChatHostWeb.ApprovalInboxFramesTest do
+  use ChatHostWeb.ConnCase, async: false
+
+  import Phoenix.LiveViewTest
+  alias ChatHost.{AccountsFixtures, Agents, Chat, Repo}
+  alias ChatHost.Agents.{Approvals, ResumeWorker}
+  alias ExAgent.{Continuation, Conversations, Event, PubSub, Server, UsageLimits.Budget}
+
+  defmodule HostChat do
+    alias ChatHost.Agents.Chat, as: Generated
+    alias ExAgent.{Catalog, Coordination, Models.Test, Permissions, Tool, UsageLimits.Budget}
+    alias ExAgent.Message.{Part.ToolCall, Usage}
+
+    @child %{
+      definition: %{"id" => "approval-child", "version" => "1"},
+      policy: %{"id" => "approval-child:policy", "version" => "1"},
+      model_ref: %{"id" => "approval-child:model", "version" => "1"},
+      model_codec: %{dump: &__MODULE__.dump_model/1, load: &__MODULE__.load_model/2}
+    }
+
+    defdelegate namespace(scope), to: Generated
+    defdelegate authorize(scope, operation, target), to: Generated
+    defdelegate continuation(namespace, agent), to: Generated
+
+    def agent(_namespace) do
+      delegate = Coordination.delegation_tool(child(), name: "review_delegate",
+        continuation: @child, permissions: Permissions.new!(rules: [{"child_write", :ask}]))
+      budget = Budget.new(adapter: {Budget.ETS, :approval_inbox_budget}, reservation_cents: 0.1)
+      ExAgent.new(model: model([call("review_delegate", %{"prompt" => "Review"})], "Review finished"),
+        tools: [delegate], spend_budget: budget)
+    end
+
+    def catalog(namespace, root) do
+      root_binding = Map.take(continuation(namespace, root), [:definition, :policy, :model_ref, :model_codec])
+      Catalog.new([{root_binding.definition, root, root_binding}, {@child.definition, child(), @child}])
+    end
+
+    defp child do
+      write = Tool.new(name: "child_write", call: &write/2)
+      deferred = Tool.new(name: "child_deferred", call: &defer/2, requires_deferral: true,
+        reservation_cents: 0.5, concurrency: :exclusive)
+      version = %{"id" => "inbox-peer", "version" => "1"}
+      {:ok, binding} = ExAgent.MCP.Binding.from_options(
+        transport: :streamable_http,
+        url: "http://127.0.0.1/inbox-peer",
+        continuation_binding: %{endpoint: version, principal: version}
+      )
+      input = Tool.new(name: "child_input", call: fn _, _ -> {:error, :expected_input_profile} end,
+        concurrency: :exclusive)
+      input = %{input | execution_binding: binding, mcp_input: {input.call, &input_round/4}}
+      tools = [deferred, input, write]
+      ExAgent.new(model: model(Enum.map(tools, &call(&1.name, %{})), "Child finished"), tools: tools)
+    end
+
+    defp model(calls, answer) do
+      usage = Usage.with_cost(%Usage{input_tokens: 1, output_tokens: 1}, 0, "req_llm", true)
+      %Test{script: [{:tool_calls, calls}, answer], usage: usage}
+    end
+
+    defp call(name, args), do: %ToolCall{tool_name: name, tool_call_id: name, args: args}
+
+    defp write(_, args) do
+      send(recipient(), {:child_write, args})
+      {:ok, "Done"}
+    end
+
+    defp defer(_, _) do
+      send(recipient(), :child_deferred)
+      {:defer, %{"private" => "external-resume-marker"}}
+    end
+
+    defp input_round(_, _, {%{}, 1}, _) do
+      schema = %{"type" => "object", "required" => ["count"],
+        "properties" => %{"count" => %{"type" => "integer", "minimum" => 1}}}
+
+      {:defer, %{"mcp_input_version" => 1, "round" => 1, "requestState" => "private-peer-state",
+        "inputRequests" => %{"first" => %{"method" => "elicitation/create",
+          "params" => %{"message" => "Count from the reviewer", "requestedSchema" => schema}}}},
+        kind: :input}
+    end
+
+    defp input_round(_, _, {%{"requestState" => "private-peer-state", "inputResponses" =>
+           %{"first" => %{"action" => "accept", "content" => %{"count" => 2}}}}, 2}, _) do
+      send(recipient(), :input_confirmed)
+      {:ok, "Input accepted"}
+    end
+
+    defp recipient, do: Application.fetch_env!(:chat_host, :approval_probe_owner)
+
+    def dump_model(%Test{index: index}), do: {:ok, %{"index" => index}}
+    def load_model(%Test{} = model, %{"index" => index}), do: {:ok, %{model | index: index}}
+  end
+
+  setup :register_and_log_in_user
+
+  test "the chat inbox only admits registered conversations", %{scope: scope} do
+    namespace = Agents.namespace(scope)
+    reviewer = AccountsFixtures.user_fixture()
+    reviewer_ns = Agents.namespace(%{scope | user: reviewer})
+    configure(:exagent_review_namespaces, %{reviewer_ns => [namespace]})
+
+    call = %ExAgent.Message.Part.ToolCall{
+      tool_name: "review_note", tool_call_id: "unregistered", args: %{"note" => "Unregistered note"}
+    }
+    configure(:chat_model, %ExAgent.Models.Test{script: [{:tool_calls, [call]}]})
+    agent = Agents.Chat.agent(namespace)
+    store = Agents.store(namespace)
+    id = "unregistered-logical-run"
+    continuation = Map.merge(Agents.Chat.continuation(namespace, agent), %{store: store, id: id})
+    assert {:ok, %{status: :paused}} = ExAgent.run(agent, "Review", continuation: continuation)
+    assert {:ok, [request]} = Continuation.pending(store, id)
+
+    conn = log_in_user(build_conn(), reviewer)
+    refute html_response(get(conn, ~p"/approvals"), 200) =~ "Unregistered note"
+    assert_error_sent 404, fn -> get(conn, Approvals.review_path(request)) end
+  end
+
+  test "renders and resolves child pauses using the root revision", %{scope: scope} do
+    start_supervised!({Budget.ETS, name: :approval_inbox_budget, limit_cents: 10, window_ms: 60_000})
+    reviewer = AccountsFixtures.user_fixture()
+    reviewer_ns = Agents.namespace(%{scope | user: reviewer})
+    row = Chat.create(scope)
+    key = {row.owner_id, row.id}
+    store = Agents.store(row.owner_id)
+    configure(:exagent_chat, HostChat)
+    configure(:approval_probe_owner, self())
+    configure(:exagent_review_namespaces, %{reviewer_ns => [row.owner_id]})
+    on_exit(fn -> Conversations.stop(Agents.Conversations, key) end)
+
+    :ok = PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
+    assert {:ok, _} = Conversations.call(Agents.Conversations, key, &Server.send_message(&1, "Go"))
+    assert_receive {:exagent_event, %Event{type: :run_paused, parent_run_id: nil}}, 5_000
+    assert_receive :child_deferred
+    refute_received {:child_write, _}
+    assert {:ok, requests} = Continuation.pending(store, row.id)
+    assert [deferred, input, review] = Enum.sort_by(requests, & &1.tool_name)
+    assert [%{tool_name: "review_delegate", run_id: child_id}] = review.delegation_path
+    assert review.permission_rule =~ "rule-1-"
+    assert deferred.delegation_path == review.delegation_path
+    assert input.delegation_path == review.delegation_path
+    assert :ok = Conversations.stop(Agents.Conversations, key)
+
+    conn = log_in_user(build_conn(), reviewer)
+    {:ok, inbox, html} = live(conn, ~p"/approvals")
+    assert html =~ child_id and html =~ review.permission_rule
+    assert html =~ "0.5 cents"
+    assert html =~ "Count from the reviewer"
+    refute html =~ "private-peer-state"
+    refute html =~ "external-resume-marker"
+
+    approval_form = "article[data-kind=approval] form"
+    input_form = "article[data-kind=input] form"
+    {:ok, stale, _} = live(conn, Approvals.review_path(review))
+    assert submit(inbox, "article[data-kind=external] form", %{
+      "action" => "succeeded", "result" => "\"rendered\""
+    }) =~ "Decision recorded"
+    assert [] = Oban.Testing.all_enqueued(repo: Repo, worker: ResumeWorker)
+    assert submit(stale, approval_form, %{"action" => "approve"}) =~ "Review conflict"
+
+    assert render_click(inbox, "refresh") =~ "Count from the reviewer"
+    assert submit(inbox, input_form, %{"action" => "accept", "values" => %{"0" => %{"0" => "0"}}}) =~
+      "Check the submitted values"
+    assert submit(inbox, input_form, %{"action" => "accept", "values" => %{"0" => %{"0" => "2"}}}) =~
+      "Decision recorded"
+    assert [] = Oban.Testing.all_enqueued(repo: Repo, worker: ResumeWorker)
+
+    assert render_click(inbox, "refresh") =~ "Approve edited arguments"
+    assert submit(inbox, approval_form, %{"action" => "edit", "args" => ~s({"note":"edited"})}) =~
+      "Decision recorded"
+    assert [job] = Oban.Testing.all_enqueued(repo: Repo, worker: ResumeWorker)
+    assert :ok = Oban.Testing.perform_job(ResumeWorker, job.args, repo: Repo)
+    assert_receive :input_confirmed
+    assert_receive {:child_write, %{"note" => "edited"}}
+    refute_received :child_deferred
+    refute_received {:child_write, _}
+
+    assert {:ok, %{status: :completed, timeline: timeline}} = Continuation.get(store, row.id, timeline: true)
+    assert [%{run_id: ^child_id, actor_id: ^reviewer_ns, status: :edited}] =
+      Enum.filter(timeline.entries, &(&1.kind == :approval))
+  end
+
+  defp submit(view, form, params), do: view |> form(form) |> render_submit(params)
+
+  defp configure(key, value) do
+    previous = Application.fetch_env(:chat_host, key)
+    Application.put_env(:chat_host, key, value)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, previous} -> Application.put_env(:chat_host, key, previous)
+        :error -> Application.delete_env(:chat_host, key)
+      end
+    end)
+  end
+end

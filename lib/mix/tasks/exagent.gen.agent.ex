@@ -17,7 +17,8 @@ if Code.ensure_loaded?(Igniter) do
     """
 
     @impl Mix.Task
-    def run(argv), do: ExAgent.Install.check_task_result(super(argv))
+    def run(argv),
+      do: ExAgent.Install.check_task_result(super(ExAgent.Mix.IgniterBootstrap.args(argv)))
 
     @doc false
     def __mix_recompile__?, do: !Code.ensure_loaded?(Igniter)
@@ -52,13 +53,13 @@ else
     use Mix.Task
     @moduledoc stability: :candidate
     @moduledoc """
-    Generate a background agent after adding the optional Igniter dependency.
+    Generate a background agent using the Igniter archive or dependency.
 
     **Stability — Candidate.**
     """
 
     @impl true
-    def run(_), do: Mix.raise(~s(Add {:igniter, "~> 0.8", only: [:dev]} and retry.))
+    def run(argv), do: ExAgent.Mix.IgniterBootstrap.run(__MODULE__, argv)
 
     @doc false
     def __mix_recompile__?, do: Code.ensure_loaded?(Igniter)

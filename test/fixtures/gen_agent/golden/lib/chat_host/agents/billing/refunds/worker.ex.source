@@ -12,6 +12,22 @@ defmodule ChatHost.Agents.Billing.Refunds.Worker do
   @model %{"id" => @id <> "/model", "version" => "1"}
   @receipts "exagent_background_receipts"
 
+  defoverridable perform: 1
+
+  @impl Oban.Worker
+  def perform(%Oban.Job{} = job) do
+    result = super(job)
+
+    with {:snooze, _} <- result,
+         %{"namespace" => namespace, "job_id" => id} <- job.args,
+         notifier when is_atom(notifier) and not is_nil(notifier) <-
+           Application.get_env(:chat_host, :exagent_approval_inbox) do
+      notifier.job_pending(__MODULE__, job.conf.name, namespace, id)
+    end
+
+    result
+  end
+
   def start(jobs, id, reference, opts \\ []) do
     {definition, _catalog} = catalog_lock()
     Durable.start(jobs, id, definition, reference, opts)

@@ -311,7 +311,7 @@ if Code.ensure_loaded?(Igniter) do
               else: ProjectModule.proper_location(i, agents)
 
           i
-          |> template("agents", path, assigns, on_exists: :error)
+          |> copy_template("exagent.gen.live/agents.eex", path, assigns, on_exists: :error)
           |> Config.configure_new("config.exs", app, [:exagent_doctor, :store], store)
           |> Config.configure_new(
             "config.exs",
@@ -575,10 +575,14 @@ if Code.ensure_loaded?(Igniter) do
       ]
 
       Enum.reduce(modules, i, fn {name, module, dir, file}, acc ->
-        case ProjectModule.find_module(acc, module) do
-          {:ok, {acc, _, _}} -> acc
-          {:error, acc} -> template(acc, name, Path.join(dir, file), assigns)
-        end
+        copy_module_template(
+          acc,
+          "exagent.gen.live/#{name}.eex",
+          module,
+          Path.join(dir, file),
+          assigns,
+          on_exists: :skip
+        )
       end)
     end
 
@@ -677,6 +681,63 @@ if Code.ensure_loaded?(Igniter) do
 
     defp chat_route?(zipper), do: Macro.to_string(zipper.node) =~ ~r/live\(?\s*"\/chat"/
 
+    @doc false
+    def approval_routes(i, router) do
+      case ProjectModule.find_and_update_module(i, router, &add_approval_routes/1) do
+        {:ok, i} ->
+          i
+
+        {:error, i} ->
+          Igniter.add_issue(i, "Could not find the Phoenix router #{inspect(router)}")
+      end
+    end
+
+    @approval_routes [
+      {"/approvals", "ApprovalLive", :index},
+      {"/approvals/:token", "ApprovalLive", :show}
+    ]
+    @approval_paths Enum.map(@approval_routes, &elem(&1, 0))
+
+    defp add_approval_routes(root) do
+      with {:ok, block} <-
+             Common.move_to(Zipper.subtree(root), fn zipper ->
+               route_block?(zipper.node, true) and chat_route?(zipper)
+             end),
+           {:ok, body} <- Common.move_to_do_block(block) do
+        inside = approval_routes_in(body)
+
+        cond do
+          Enum.sort(inside) == Enum.sort(@approval_routes) and
+              approval_routes_in(root) == inside ->
+            {:ok, root}
+
+          approval_routes_in(root) != [] ->
+            {:error, "/approvals already belongs to another LiveView or route block"}
+
+          true ->
+            code = """
+            live "/approvals", ApprovalLive, :index
+            live "/approvals/:token", ApprovalLive, :show
+            """
+
+            {:ok, Common.add_code(body, code)}
+        end
+      else
+        _ ->
+          {:error,
+           "Run mix exagent.gen.live Chat with authenticated routes before generating approvals"}
+      end
+    end
+
+    defp approval_routes_in(zipper) do
+      ast = zipper.node |> Macro.to_string() |> Code.string_to_quoted!()
+
+      for {verb, _, [path, module, action | _]} <- Macro.prewalker(ast),
+          verb in [:live, :get] and path in @approval_paths do
+        {path, Macro.to_string(module), if(verb == :live, do: action)}
+      end
+    end
+
     defp route_block?({:live_session, _, _} = node, true) do
       case Code.string_to_quoted!(Macro.to_string(node)) do
         {:live_session, _, [_name, opts, _body]} when is_list(opts) ->
@@ -708,8 +769,12 @@ if Code.ensure_loaded?(Igniter) do
 
     defp route_block?(_, _), do: false
 
-    defp template(i, name, path, assigns, opts \\ [on_exists: :skip]) do
-      copy_template(i, "exagent.gen.live/#{name}.eex", path, assigns, opts)
+    @doc false
+    def copy_module_template(i, name, module, path, assigns, opts \\ [on_exists: :error]) do
+      case ProjectModule.find_module(i, module) do
+        {:ok, {i, _, _}} -> i
+        {:error, i} -> copy_template(i, name, path, assigns, opts)
+      end
     end
 
     @doc false

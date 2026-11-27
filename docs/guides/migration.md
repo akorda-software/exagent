@@ -1885,6 +1885,24 @@ available when updating a deployed reference. Run `mix exagent.catalog.lock --ch
 against the compiled host before deploying.
 [Background agent setup](recipes/continuation-jobs.md#generate-a-background-agent)
 
+### Enable a separate reviewer for generated chat
+
+Run `mix exagent.gen.approvals` after installing the current authenticated
+chat. Grant the reviewers access to specific requester namespaces in the
+host configuration. The inbox uses the existing PostgreSQL tables and
+retained continuations. Existing pending runs can be reviewed there
+without changing their definition or migrating their records.
+With the `igniter_new` archive from chat setup, the command can load temporary
+Igniter for hosts that do not declare the dependency.
+
+For older generated hosts, merge the current `approval_notifier/0`,
+`pubsub/0` and `authorize/3` hooks into `Agents` and the waiting state into
+`ChatLive.Show` before running the task. The inbox uses the existing worker
+for delivery. To send notices from an older background worker, merge the
+current worker's `perform/1` wrapper. Apply the same host review policy to
+custom endpoints that submit decisions.
+[Inbox setup](getting-started.md#generate-an-approvals-inbox)
+
 ### Lock durable agent definitions before deployment
 
 Use `Catalog.fingerprint/1` for a new or changed durable agent. Pass the

@@ -151,6 +151,11 @@ In an existing Phoenix app, apply the generated migrations with
 The installer adds Oban, supervises Recovery and creates the catalogue lock.
 Track `priv/exagent/catalog.lock` with the chat modules.
 
+Keep the `igniter_new` archive to run the chat, background agent and
+approval generators later. They use the host's Igniter dependency when
+available. The archive can load and clean up a temporary dependency for
+each invocation.
+
 Start `mix phx.server` and open `/chat`. With an existing Accounts scope, sign
 in first. A fresh host gets local routes with a production guard. Pass
 `--auth` to require the host's authentication, or `--no-auth` for local chat.
@@ -159,6 +164,36 @@ resume it after the conversation owner restarts. To use a provider, pass
 `--model` and configure its credentials.
 [Resume recovered conversations](recipes/framework-integrations.md#resume-recovered-conversations)
 describes how to configure Recovery for a host's namespaces and timers.
+
+## Generate an approvals inbox
+
+In a Phoenix host with an authenticated [generated chat](#generate-a-phoenix-chat),
+run the candidate generator and open `/approvals` as a signed-in reviewer.
+
+```sh
+mix exagent.gen.approvals --yes
+```
+
+Grant access to explicit requester namespaces in the host configuration.
+For example, grant user 42 access to reviews requested by user 17.
+
+```elixir
+config :my_app, :exagent_review_namespaces, %{"user/42" => ["user/17"]}
+```
+
+For a background worker from `mix exagent.gen.agent`, grant access with
+`{MyApp.Agents.Billing.Refunds.Worker, "user/17"}`. Submit that worker's jobs
+using the requester's namespace as the tenant for this starter policy.
+Edit `MyApp.Agents.Approvals.authorize/3` for your host's review rules.
+The generated chat keeps the turn paused while a different reviewer decides.
+
+Each card shows the decision's revision, the rule that asked for review when
+available, any child delegation path and the held balance of the applicable
+budget account in cents. Account holds may cover several runs.
+The signed path opens that exact request for a permitted reviewer for up to
+24 hours. Refresh the inbox after a conflict. Connect notifications to the
+empty `notify_reviewers/2` hook in the generated context. It receives the
+requester namespace and a notice with the run ID, pause kind and signed path.
 
 ## Next steps
 

@@ -1,0 +1,215 @@
+defmodule ChatHostWeb.ApprovalLive do
+  use ChatHostWeb, :live_view
+  alias ChatHost.Agents.Approvals
+
+  defmodule NotFound do
+    defexception message: "Review link not found", plug_status: 404
+  end
+
+  @impl true
+  def mount(_params, _session, socket) do
+    {:ok, assign(socket, entries: [], namespaces: [], namespace: nil, next: nil, feedback: nil)}
+  end
+
+  @impl true
+  def handle_params(%{"token" => token}, _uri, %{assigns: %{live_action: :show}} = socket) do
+    case Approvals.open_link(socket.assigns.current_scope, token) do
+      {:ok, entries} -> {:noreply, assign(socket, entries: entries, feedback: nil)}
+      {:error, :not_found} -> raise NotFound
+      {:error, reason} -> {:noreply, assign(socket, entries: [], feedback: feedback(reason))}
+    end
+  end
+
+  def handle_params(_params, _uri, socket), do: {:noreply, page(socket, nil, nil)}
+
+  @impl true
+  def handle_event("select-namespace", %{"namespace" => namespace}, socket),
+    do: {:noreply, page(socket, namespace, nil)}
+
+  def handle_event("refresh", _, socket),
+    do: {:noreply, page(socket, socket.assigns.namespace, nil)}
+
+  def handle_event("next", _, %{assigns: %{next: nil}} = socket), do: {:noreply, socket}
+
+  def handle_event("next", _, %{assigns: %{namespace: namespace, next: cursor}} = socket),
+    do: {:noreply, page(socket, namespace, cursor)}
+
+  def handle_event("resolve", %{"operation" => operation} = params, socket) do
+    entries = socket.assigns.entries
+
+    with %{request: request} <- Enum.find(entries, &(&1.request.operation_id == operation)),
+         {:ok, _} <- Approvals.resolve(socket.assigns.current_scope, request, params) do
+      entries = Enum.reject(entries, &(&1.request.operation_id == operation))
+      {:noreply, assign(socket, entries: entries, feedback: {:status, "Decision recorded."})}
+    else
+      nil -> {:noreply, assign(socket, :feedback, feedback(:conflict))}
+      {:error, reason} -> {:noreply, assign(socket, :feedback, feedback(reason))}
+    end
+  end
+
+  def handle_event(_event, _params, socket), do: {:noreply, socket}
+
+  defp page(socket, requested, cursor) do
+    scope = socket.assigns.current_scope
+    namespaces = Approvals.namespaces(scope)
+    namespace = requested || elem(List.first(namespaces, {nil, nil}), 0)
+
+    socket =
+      assign(socket,
+        namespaces: namespaces,
+        namespace: namespace,
+        entries: [],
+        next: nil,
+        feedback: nil
+      )
+
+    if namespace do
+      case Approvals.page(scope, namespace, cursor) do
+        {:ok, entries, next} -> assign(socket, entries: entries, next: next)
+        {:error, reason} -> assign(socket, :feedback, feedback(reason))
+      end
+    else
+      socket
+    end
+  end
+
+  defp feedback(:conflict),
+    do: {:alert, "Review conflict. Refresh the inbox for the current request."}
+
+  defp feedback(:unauthorized), do: {:alert, "You are not authorized to make this review."}
+  defp feedback(:expired), do: {:alert, "This request has expired."}
+  defp feedback(:invalid_decision), do: {:alert, "Check the submitted values and try again."}
+  defp feedback({:invalid_args, _}), do: feedback(:invalid_decision)
+  defp feedback({:invalid_result, _}), do: feedback(:invalid_decision)
+  defp feedback(_), do: {:alert, "The review is unavailable. Refresh the inbox and try again."}
+
+  @impl true
+  def render(assigns) do
+    ~H"""
+    <main id="approvals-inbox" class="mx-auto max-w-3xl space-y-6 p-6">
+      <h1 class="text-2xl font-semibold">Approvals</h1>
+      <.link :if={@live_action == :show} patch={~p"/approvals"}>All pending reviews</.link>
+      <p :if={@feedback} id="review-feedback" role={elem(@feedback, 0)}>{elem(@feedback, 1)}</p>
+
+      <section :if={@live_action == :index}>
+        <p :if={@namespaces == []}>No review namespaces are assigned to you.</p>
+        <form :if={@namespaces != []} id="review-namespace" phx-change="select-namespace">
+          <label>
+            Namespace
+            <select name="namespace">
+              <option :for={{id, label} <- @namespaces} value={id} selected={id == @namespace}>{label}</option>
+            </select>
+          </label>
+        </form>
+        <button :if={@namespace} type="button" phx-click="refresh">Refresh inbox</button>
+        <p :if={@namespace && @entries == [] && !@feedback}>No pending requests on this page.</p>
+      </section>
+
+      <article :for={entry <- @entries} id={"request-" <> entry.request.operation_id}
+        data-kind={entry.kind} class="space-y-3 rounded-lg border p-4">
+        <h2 class="text-lg font-semibold">{label(entry.kind)} · {entry.request.tool_name}</h2>
+        <dl>
+          <dt>Run</dt>
+          <dd>{entry.request.id} · revision {entry.request.revision}</dd>
+          <dt :if={entry.request.delegation_path != []}>Delegation path</dt>
+          <dd :if={entry.request.delegation_path != []}>
+            <ol class="list-decimal pl-6">
+              <li :for={edge <- entry.request.delegation_path}>{edge.tool_name} · {edge.run_id}</li>
+            </ol>
+          </dd>
+          <dt :if={entry.kind == :approval}>Permission rule</dt>
+          <dd :if={entry.kind == :approval}>{entry.request.permission_rule || "No rule recorded"}</dd>
+          <dt>Budget account held</dt>
+          <dd>{held(entry.held)}</dd>
+          <dt :if={entry.kind == :timer}>Scheduled wake (UTC)</dt>
+          <dd :if={entry.kind == :timer}>{utc(entry.request.wake_at)}</dd>
+        </dl>
+        <.link :if={@live_action == :index} patch={Approvals.review_path(entry.request)}>Open review link</.link>
+        <.review_form entry={entry}/>
+      </article>
+      <button :if={@live_action == :index && @next} type="button" phx-click="next">More runs</button>
+    </main>
+    """
+  end
+
+  defp label(:approval), do: "Approval"
+  defp label(:input), do: "Input request"
+  defp label(:external), do: "Deferred result"
+  defp label(:timer), do: "Timer"
+
+  defp held({:cents, amount}), do: "#{amount} cents"
+  defp held(:unconfigured), do: "No budget configured"
+  defp held(:unavailable), do: "Unavailable"
+
+  defp utc(milliseconds) do
+    case DateTime.from_unix(milliseconds, :millisecond) do
+      {:ok, datetime} -> DateTime.to_iso8601(datetime)
+      _ -> "Unavailable"
+    end
+  end
+
+  defp review_form(%{entry: %{kind: :approval, request: request}} = assigns) do
+    assigns = assign(assigns, :request, request)
+
+    ~H"""
+    <form id={"review-" <> @request.operation_id} method="post" phx-submit="resolve" class="space-y-2">
+      <input type="hidden" name="operation" value={@request.operation_id}/>
+      <pre class="overflow-x-auto">{Jason.encode!(@request.args, pretty: true)}</pre>
+      <button :if={:approve in @request.decisions} type="submit" name="action" value="approve">Approve</button>
+      <label :if={:deny in @request.decisions}>Reason for denial <input name="message"/></label>
+      <button :if={:deny in @request.decisions} type="submit" name="action" value="deny">Deny</button>
+      <label :if={:edit in @request.decisions}>
+        Edited arguments (JSON)
+        <textarea name="args">{Jason.encode!(@request.args, pretty: true)}</textarea>
+      </label>
+      <button :if={:edit in @request.decisions} type="submit" name="action" value="edit">Approve edited arguments</button>
+    </form>
+    """
+  end
+
+  defp review_form(%{entry: %{kind: :input, request: request, forms: forms}} = assigns) do
+    assigns = assign(assigns, request: request, forms: forms)
+
+    ~H"""
+    <p :if={!is_list(@forms)}>The input form is unavailable.</p>
+    <form id={"review-" <> @request.operation_id} method="post" phx-submit="resolve" class="space-y-2">
+      <input type="hidden" name="operation" value={@request.operation_id}/>
+      <fieldset :for={{form, i} <- Enum.with_index(if is_list(@forms), do: @forms, else: [])}>
+        <legend>{form.message}</legend>
+        <label :for={{field, j} <- Enum.with_index(form.fields)}>
+          {field.label}
+          <span :if={field.description != ""}>{field.description}</span>
+          <select :if={field.choices != []} name={"values[#{i}][#{j}]"} required={field.required?}>
+            <option value="">Select a value</option>
+            <option :for={{value, label} <- field.choices} value={value}>{label}</option>
+          </select>
+          <input :if={field.choices == []} name={"values[#{i}][#{j}]"} required={field.required?}
+            type={if field.type in ["integer", "number"], do: "number", else: "text"}
+            step={if field.type == "number", do: "any"}/>
+        </label>
+      </fieldset>
+      <button :if={is_list(@forms)} type="submit" name="action" value="accept">Supply input</button>
+      <button type="submit" name="action" value="cancel" formnovalidate>Cancel input</button>
+    </form>
+    """
+  end
+
+  defp review_form(assigns) do
+    ~H"""
+    <form id={"review-" <> @entry.request.operation_id} method="post" phx-submit="resolve" class="space-y-2">
+      <input type="hidden" name="operation" value={@entry.request.operation_id}/>
+      <label>
+        Outcome
+        <select name="action">
+          <option value="succeeded">Succeeded</option>
+          <option value="failed">Failed</option>
+          <option value="denied">Denied</option>
+          <option value="not_executed">Not executed</option>
+        </select>
+      </label>
+      <label>Result (JSON) <textarea name="result" required></textarea></label>
+      <button type="submit">Supply result</button>
+    </form>
+    """
+  end
+end

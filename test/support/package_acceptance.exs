@@ -273,6 +273,12 @@ defmodule PackageAcceptance.Runner do
       usage-rules/skills/exagent-session/SKILL.md
       docs/README.md docs/changelog.md docs/guides/migration.md docs/guides/observability.md
       priv/templates/exagent.gen.live/chat_test.eex
+      lib/mix/exagent_igniter_bootstrap.ex
+      lib/mix/tasks/exagent.gen.approvals.ex
+      priv/templates/exagent.gen.approvals/approvals.eex
+      priv/templates/exagent.gen.approvals/live.eex
+      priv/templates/exagent.gen.approvals/live_test.eex
+      priv/templates/exagent.gen.approvals/notifier.eex
       examples/continuation_job.exs examples/continuation_integrations/job_dispatch.ex
       examples/coordination_workflows.exs examples/durable_approval.livemd
       examples/external_retrieval.exs examples/media.exs examples/observability.exs

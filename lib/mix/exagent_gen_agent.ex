@@ -102,14 +102,11 @@ if Code.ensure_loaded?(Igniter) do
     end
 
     defp module_template(i, name, module, path, assigns) do
-      case ProjectModule.find_module(i, module) do
-        {:ok, {i, _, _}} -> i
-        {:error, i} -> template(i, name, path, assigns, on_exists: :error)
-      end
+      Install.copy_module_template(i, "exagent.gen.agent/#{name}.eex", module, path, assigns)
     end
 
-    defp template(i, name, path, assigns, opts \\ [on_exists: :skip]) do
-      Install.copy_template(i, "exagent.gen.agent/#{name}.eex", path, assigns, opts)
+    defp template(i, name, path, assigns) do
+      Install.copy_template(i, "exagent.gen.agent/#{name}.eex", path, assigns)
     end
   end
 else

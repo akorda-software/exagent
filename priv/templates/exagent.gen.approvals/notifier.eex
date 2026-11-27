@@ -1,0 +1,81 @@
+defmodule <%= @host %>.Agents.Approvals.Notifier do
+  use GenServer
+  @behaviour ExAgent.PubSub
+
+  require Logger
+  alias <%= @host %>.{Agents, Agents.Approvals}
+  alias ExAgent.{Continuation, Event, Jobs.Durable, PubSub}
+
+  @recent_limit 256
+
+  def start_link(_), do: GenServer.start_link(__MODULE__, [], name: __MODULE__)
+
+  @impl GenServer
+  def init(recent), do: {:ok, recent}
+
+  @impl PubSub
+  def broadcast(bus, topic, %Event{} = event) do
+    case event do
+      %Event{type: :approval_requested, namespace: namespace, agent_id: id,
+        payload: %{continuation: %{revision: revision}}} ->
+        GenServer.cast(__MODULE__, {:chat_pending, namespace, id, revision})
+
+      _ ->
+        :ok
+    end
+
+    PubSub.broadcast(bus, topic, event)
+  end
+
+  @impl PubSub
+  def subscribe(bus, topic), do: PubSub.subscribe(bus, topic)
+
+  @impl PubSub
+  def unsubscribe(bus, topic), do: PubSub.unsubscribe(bus, topic)
+
+  def job_pending(worker, oban, requester, id),
+    do: GenServer.cast(__MODULE__, {:job_pending, worker, oban, requester, id})
+
+  @impl GenServer
+  def handle_cast({:chat_pending, requester, id, revision}, recent) do
+    {:noreply, notify(Agents.store(requester), requester, id, revision, recent)}
+  end
+
+  def handle_cast({:job_pending, worker, oban, requester, id}, recent) do
+    jobs = Durable.new(worker, requester, oban: oban)
+    {:noreply, notify(Durable.store(jobs), requester, id, nil, recent)}
+  rescue
+    # The Oban instance can stop before the notification reaches this process.
+    RuntimeError -> {:noreply, recent}
+  end
+
+  defp notify(store, requester, id, revision, recent) do
+    case Continuation.pending(store, id) do
+      {:ok, requests} ->
+        Enum.reduce(requests, recent, fn request, seen ->
+          item = Approvals.item_key(request)
+          key = {request.namespace, request.record_id, request.run_id, item}
+
+          if (is_nil(revision) or revision == request.revision) and key not in seen do
+            notify_one(requester, elem(item, 0), request)
+            Enum.take([key | seen], @recent_limit)
+          else
+            seen
+          end
+        end)
+
+      {:error, _} ->
+        recent
+    end
+  end
+
+  defp notify_one(requester, kind, request) do
+    Approvals.notify_reviewers(requester, %{
+      kind: kind,
+      id: request.id,
+      path: Approvals.review_path(request)
+    })
+  catch
+    _, _ -> Logger.warning("ExAgent reviewer notification failed")
+  end
+end

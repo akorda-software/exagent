@@ -294,12 +294,15 @@ defmodule PackageAcceptance.Isolation do
     consumer = Path.join(base, "without-igniter")
     File.mkdir!(consumer)
 
-    for task <- ["exagent.install", "exagent.gen.live", "exagent.gen.agent"] do
+    bootstrap = Path.join(base, "exagent_igniter_bootstrap.ex")
+    File.write!(bootstrap, Map.fetch!(files, "lib/mix/exagent_igniter_bootstrap.ex"))
+
+    for task <- ~w(exagent.install exagent.gen.live exagent.gen.agent exagent.gen.approvals) do
       file = Path.join(base, task <> ".ex")
       File.write!(file, Map.fetch!(files, "lib/mix/tasks/#{task}.ex"))
 
       {output, status} =
-        System.cmd("elixir", ["-r", file, "-S", "mix", task],
+        System.cmd("elixir", ["-r", bootstrap, "-r", file, "-S", "mix", task],
           cd: consumer,
           stderr_to_stdout: true,
           env: [

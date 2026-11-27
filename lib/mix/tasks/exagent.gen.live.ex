@@ -16,7 +16,8 @@ if Code.ensure_loaded?(Igniter) do
     host scope module, or `--no-auth` to generate unauthenticated routes.
     """
     @impl Mix.Task
-    def run(argv), do: ExAgent.Install.check_task_result(super(argv))
+    def run(argv),
+      do: ExAgent.Install.check_task_result(super(ExAgent.Mix.IgniterBootstrap.args(argv)))
 
     @doc false
     def __mix_recompile__?, do: !Code.ensure_loaded?(Igniter)
@@ -53,12 +54,12 @@ else
     use Mix.Task
     @moduledoc stability: :stable
     @moduledoc """
-    Run `mix exagent.gen.live Chat` after adding the optional Igniter dependency.
+    Run `mix exagent.gen.live Chat` using the Igniter archive or dependency.
 
     **Stability — Stable.**
     """
     @impl true
-    def run(_), do: Mix.raise(~s(Add {:igniter, "~> 0.8", only: [:dev]} and retry.))
+    def run(argv), do: ExAgent.Mix.IgniterBootstrap.run(__MODULE__, argv)
 
     @doc false
     def __mix_recompile__?, do: Code.ensure_loaded?(Igniter)

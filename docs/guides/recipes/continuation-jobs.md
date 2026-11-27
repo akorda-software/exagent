@@ -2,8 +2,9 @@
 
 ## Generate a background agent
 
-In a Phoenix or Mix app with ExAgent, Igniter and a PostgreSQL Ecto Repo,
-run the candidate generator.
+In a Phoenix or Mix app with ExAgent and a PostgreSQL Ecto Repo, run the
+candidate generator. Use the `igniter_new` archive from the chat setup or an
+Igniter dev dependency already present in your app.
 
 ```sh
 mix exagent.gen.agent Billing.Refunds --yes
