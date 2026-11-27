@@ -50,6 +50,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   revision, with qualified usage and optional redacted history.
   [Migration](guides/migration.md#enable-the-run-inspector)
 
+- Candidate `mix exagent.eval.capture --run ID --suite NAME` and
+  `Eval.Capture.from_run/3` export an authorized, settled C7 agent turn to
+  a redacted Eval case and cassette. The test harness uses an isolated
+  ETS Store, recorded review decisions, TestModel and strict tool substitutes.
+  Replay discovers captures in the suite's fixture directory. Captured usage
+  retains unknown dimensions and qualified subtotals.
+  [Set up capture](guides/testing.md#capture-a-persisted-turn-for-ci)
+
 - `mix exagent.upgrade` pins rollback to the prior unified version found in
   the selected Repo's migration files. An upgrade from 2.x rolls back to 0
   and preserves the legacy tables. Check the pin in any pending migration

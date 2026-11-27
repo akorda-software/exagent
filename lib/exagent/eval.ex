@@ -70,7 +70,18 @@ defmodule ExAgent.Eval do
   `calibration/3` measures an evaluator against human labels.
   """
 
-  alias ExAgent.Eval.{Accounting, Case, Evaluator, Fixtures, Provenance, Report, Result, Scenario}
+  alias ExAgent.Eval.{
+    Accounting,
+    Capture,
+    Case,
+    Evaluator,
+    Fixtures,
+    Provenance,
+    Report,
+    Result,
+    Scenario
+  }
+
   alias ExAgent.Eval.ToolArguments
   alias ExAgent.{Fixture, Message}
   alias ExAgent.Message.{Part, Response}
@@ -252,6 +263,8 @@ defmodule ExAgent.Eval do
       do: raise(ArgumentError, "target must be an agent or a function of (input, run_opts)")
 
     if is_struct(target, ExAgent), do: Enum.each(cases, &validate_case_options!(&1, run_opts))
+
+    Enum.each(cases, &Capture.validate_replay!(&1, target, opts[:fixtures]))
 
     for %Case{input: %Scenario{} = scenario} = c <- cases do
       Scenario.validate!(scenario, target, Keyword.merge(run_opts, c.run_opts), opts[:fixtures])
@@ -587,11 +600,21 @@ defmodule ExAgent.Eval do
     opts = Keyword.merge(run_opts, c.run_opts)
     opts = if fixture, do: Keyword.put(opts, :fixture, fixture), else: opts
     started = System.monotonic_time(:millisecond)
+    captured? = Capture.captured?(c)
+    checkpoint = {checkpoints, {c.name, attempt}}
 
     {output, result, error, extra} =
       try do
-        case call(target, c.input, opts, {checkpoints, {c.name, attempt}}) do
-          {:scenario, turns, result, error, simulation} when is_struct(c.input, Scenario) ->
+        outcome =
+          if captured? do
+            Capture.replay(target, c, opts, &call(&1, &2, &3, checkpoint))
+          else
+            call(target, c.input, opts, checkpoint)
+          end
+
+        case outcome do
+          {:scenario, turns, result, error, simulation}
+          when captured? or is_struct(c.input, Scenario) ->
             output = if is_nil(error), do: result.output
 
             extra = %{trajectory: turns}

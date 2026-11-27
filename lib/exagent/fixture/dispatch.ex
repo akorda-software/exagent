@@ -99,6 +99,12 @@ defmodule ExAgent.Fixture.Dispatch do
     StreamGuard.filter(params.stream_guard, kind, result)
   end
 
+  defp apply_plan({:record, %Fixture{test_model_only: true} = f, _, _}, kind, model, _, _)
+       when not is_struct(model, ExAgent.Models.Test) do
+    Fixture.abort(f)
+    failure(kind, :live_model_denied, :fixture)
+  end
+
   defp apply_plan({:record, f, req, identity}, kind, model, live, params) do
     record(kind, f, req, identity, guarded(kind, model, live), params)
   rescue

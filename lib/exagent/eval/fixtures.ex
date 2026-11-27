@@ -1,7 +1,7 @@
 defmodule ExAgent.Eval.Fixtures do
   @moduledoc false
   alias ExAgent.{Fixture, Options, RequestError}
-  alias ExAgent.Eval.{Report, Result}
+  alias ExAgent.Eval.{Capture, Case, Report, Result}
 
   @replay_errors [:fixture_miss, :fixture_ambiguous]
   @replay_types Enum.map(@replay_errors, &Atom.to_string/1)
@@ -33,6 +33,10 @@ defmodule ExAgent.Eval.Fixtures do
       do: %{type: type, provider: "fixture"}
 
   def diagnostic(_), do: nil
+
+  def path(dir, %Case{} = entry) do
+    if Capture.captured?(entry), do: Capture.fixture_path(dir, entry), else: path(dir, entry.name)
+  end
 
   def path(dir, name) do
     slug = name |> String.replace(~r/[^A-Za-z0-9_-]+/, "-") |> String.slice(0, 80)
@@ -71,19 +75,26 @@ defmodule ExAgent.Eval.Fixtures do
     Options.check!(is_binary(opts[:dir]), "Eval fixtures", :dir, "a directory")
 
     fixtures =
-      Map.new(cases, fn c ->
-        {c.name,
-         Fixture.open(
-           path(opts[:dir], c.name),
-           Keyword.put(Keyword.delete(opts, :dir), :case, c.name)
-         )}
-      end)
+      Map.new(cases, fn entry -> {entry.name, open(entry, opts)} end)
 
     try do
       fun.(fixtures)
     after
       for {_, {:ok, f}} <- fixtures, Process.alive?(f.pid), do: Agent.stop(f.pid)
     end
+  end
+
+  defp open(entry, opts) do
+    {dir, opts} = Keyword.pop!(opts, :dir)
+
+    opts =
+      if Capture.captured?(entry) do
+        [tool_stubs: Capture.tool_stubs(entry)]
+      else
+        opts
+      end
+
+    Fixture.open(path(dir, entry), Keyword.put(opts, :case, entry.name))
   end
 
   def for_attempt(fixtures, name, i) do

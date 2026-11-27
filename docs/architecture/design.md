@@ -194,9 +194,9 @@ excepciones de API candidata cubiertas por esta garantía.
 | Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`, `Jobs.Durable.recovery/2`, `Catalog`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Continuation.adopt/4`, `Continuation.census/2`, `Continuation.reconcile_tool/4`, `Retention`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Store.ContractCase`, `Store.agent_key_in_namespace?/2`, `Store.retention_subject/3`, `Store.Postgres.check_recovery_schema/1`, `Jobs.Durable.definition/1`, `Jobs.Durable.delivery_queue/2` |
 | Contexto | `Memory`, `Memory.ETS`, `Memory.Postgres`, `Skill`, `Skills`, `Skills.Gate`, `Skills.Restore` | `Memory.erase_scope/2`, `Compaction`, `Compaction.Summary`, `Compaction.Memo`, `Compaction.ClearToolResults`, `Plan`, `Workspace`, `Workspace.Backend`, `Workspace.Directory`, `Workspace.Memory`, `Workspace.Results`, `Workspace.Scratch` |
 | MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `MCP.Client.Tasks`, `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory`, `MCP.OAuth`, `:mrtr_approval`, `{:input, responses}`, `:mcp_input_required`, `supply_result/4`, `MCP.Client.snapshot/1`, `MCP.Snapshot` de supply_result |
-| Pruebas y evaluación | `Eval.Online` con su cola local | `Case`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Online.Durable`, `Eval.Report`, `Eval.Result`, `Eval.Scenario`, `Eval.Suite`, `Fixture`, `Testing`, `Eval.Simulator` |
+| Pruebas y evaluación | `Eval.Online` con su cola local | `Case`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Online.Durable`, `Eval.Report`, `Eval.Result`, `Eval.Scenario`, `Eval.Suite`, `Fixture`, `Testing`, `Eval.Simulator`, `Eval.Capture` |
 | Observabilidad | `Observability.BoundedProcessor`, `Observability.OpenTelemetry` | `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
-| Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval`, `mix exagent.catalog.lock`, `mix exagent.mcp.lock` |
+| Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval`, `mix exagent.catalog.lock`, `mix exagent.mcp.lock`, `mix exagent.eval.capture` |
 | Paquetes del checkout | — | `KinoExAgent` y `ExAgentAsh` |
 | Evolución del Store | `Migration` | `Store.format_level/1`, `Store.finalize_format/2`, `mix exagent.upgrade` |
 | Seguimientos programados | — | `Tool.FollowUp`, `Jobs.Durable.FollowUps` |
@@ -3437,13 +3437,32 @@ La proyección sólo lleva contenido devuelto por el redactor. La salida
 observada queda en metadatos. El oráculo procede de la expectativa
 declarada por el host o autorizada en la muestra.
 
+`Eval.Capture.from_run/3` recibe un turno raíz de C7 leído con diagnósticos
+tras la autorización del host. Verifica los modelos y resultados contra el
+diario. El redactor elige los textos, nombres, argumentos, resultados y mensajes
+de denegación que pasan al test. Los IDs de llamadas se regeneran. El uso
+capturado conserva la disponibilidad y los subtotales de las métricas y omite
+etiquetas y detalles libres. Un terminal incierto devuelve
+`:unconfirmed_terminal` y un workflow devuelve
+`{:unsupported, :continuation_workflow}`. Las resoluciones de diferidas
+devuelven `{:unsupported, :deferred_tool}`. Las respuestas purgadas y los
+resultados que perdieron su cuerpo original impiden grabar la trayectoria.
+`mix exagent.eval.capture` consulta el callback opcional `capture/1` de la
+suite. Publica juntos el caso JSON y la cassette del arnés. El replay usa
+TestModel, las decisiones redactadas y los sustitutos estrictos de tools en
+un Store ETS aislado. La suite aporta el agente de prueba y el oráculo.
+
 `ExAgent.Case` añade guiones de TestModel y aserciones ExUnit
 para llamadas, salida, eventos y contabilidad cualificada. Los conteos de
 tools reutilizan `Eval.tool_called/2`. El uso y coste usan la disponibilidad
 del run y distinguen los subtotales, estimaciones y valores desconocidos.
 El formato `exagent.eval_case` v1 guarda los casos JSON y la evidencia
 redactada. Los parámetros ejecutables se aportan en el test.
+
 El harness de prueba graba las peticiones completas en cassette v1 con
+
+El harness de prueba graba las peticiones con la API de `Fixture` y
+
 sustitutos explícitos de tools. La reproducción usa el lector existente.
 [Guía](../guides/testing.md#turn-a-production-failure-into-a-ci-case)
 
@@ -4272,6 +4291,23 @@ Reabrir uno exige una entrada en el registro de decisiones.
   desconocido, aprobación y reconciliación después de parar el dueño.
   Negativos de marcadores, revocación y cambio de run. Prueba de consumo
   de ambos TARs en una aplicación Phoenix aislada.
+
+### 2026-11-27 — Captura de incidentes de C7 para CI (ola 37, propuesta 6)
+
+- **Problema.** El caso de regresión omitía el arnés, las decisiones de revisión
+  y los sustitutos necesarios para grabar una cassette.
+- **Decisión.** Leer una revisión C7 autorizada, ligar cada respuesta y retorno
+  al diario, aplicar un redactor obligatorio y grabar el arnés con TestModel.
+  Registrar en el caso la secuencia de revisión, sustitutos y uso cualificado.
+  Publicar ambos archivos en un solo directorio para que la suite los descubra juntos.
+- **Alternativas.** Copiar el historial sin pasar por el agente de prueba
+  perdería la identidad de las peticiones y las comprobaciones del host.
+- **Impacto y migración.** API y tarea candidatas. El host añade un callback
+  opcional a su suite y revisa el par de archivos generado. Se usan los
+  formatos de `Eval.Case` y `Fixture` vigentes.
+  [Receta](../guides/testing.md#capture-a-persisted-turn-for-ci)
+- **Evidencia.** ETS y PostgreSQL ejercitan tool, revisión, captura, replay
+  verde y regresión roja con la misma cassette.
 
 ### 2026-11-27 — Reversión generada y validación de configuración (ola 35)
 

@@ -42,6 +42,8 @@ defmodule ExAgent.Store.ETS do
   alias ExAgent.Store.{FollowUps, Format}
   alias ExAgent.Store.ETS.FollowUps, as: Scheduled
 
+  @isolated_table :exagent_isolated_store
+
   # ---------------------------------------------------------------------------
   # GenServer (owns the table)
   # ---------------------------------------------------------------------------
@@ -57,6 +59,13 @@ defmodule ExAgent.Store.ETS do
     GenServer.start_link(__MODULE__, table, name: table)
   end
 
+  @doc false
+  def start_isolated do
+    with {:ok, owner} <- GenServer.start_link(__MODULE__, {:isolated, __MODULE__}) do
+      {:ok, owner, GenServer.call(owner, :isolated_table)}
+    end
+  end
+
   @doc "Build a child specification with ID `{ExAgent.Store.ETS, name}`."
   @spec child_spec(keyword()) :: Supervisor.child_spec()
   def child_spec(opts) do
@@ -65,8 +74,15 @@ defmodule ExAgent.Store.ETS do
   end
 
   @impl true
+  def init({:isolated, __MODULE__}),
+    do: init_table(:ets.new(@isolated_table, [:ordered_set, :public]))
+
   def init(table) do
     :ets.new(table, [:ordered_set, :public, :named_table])
+    init_table(table)
+  end
+
+  defp init_table(table) do
     :ets.insert(table, {:format_level, Format.initial()})
     headers = :ets.new(:agent_headers, [:ordered_set, :private])
     {:ok, {table, headers, fn -> System.system_time(:millisecond) end}}
@@ -336,11 +352,18 @@ defmodule ExAgent.Store.ETS do
   end
 
   defp record_owner(table) do
-    name = :ets.info(table, :name)
-    owner = Process.whereis(name)
+    with owner when is_pid(owner) <- :ets.info(table, :owner),
+         :ordered_set <- :ets.info(table, :type) do
+      case :ets.info(table, :name) do
+        @isolated_table when is_reference(table) ->
+          if :proc_lib.translate_initial_call(owner) == {__MODULE__, :init, 1}, do: owner
 
-    if is_pid(owner) and :ets.info(table, :owner) == owner and
-         :ets.info(table, :type) == :ordered_set, do: owner, else: nil
+        name ->
+          if Process.whereis(name) == owner, do: owner
+      end
+    else
+      _ -> nil
+    end
   end
 
   defp snapshot_writable(nil, _), do: :ok
@@ -436,6 +459,8 @@ defmodule ExAgent.Store.ETS do
   end
 
   @impl true
+  def handle_call(:isolated_table, _from, {table, _, _} = state), do: {:reply, table, state}
+
   def handle_call(
         {:turn_admission, {:admission, id} = physical, key, action},
         _from,

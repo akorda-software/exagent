@@ -54,6 +54,7 @@ defmodule ExAgent.Fixture do
     :store_requests,
     :stream_events,
     :tool_stubs,
+    :test_model_only,
     :label,
     :owner,
     :root_label,
@@ -78,6 +79,9 @@ defmodule ExAgent.Fixture do
       do: Process.alive?(pid) and (is_nil(stubs) or ExAgent.Testing.valid?(stubs))
 
   def valid?(_), do: false
+
+  @doc false
+  def test_model_only(%__MODULE__{} = fixture), do: %{fixture | test_model_only: true}
 
   @doc """
   Return a labeled view of an open fixture.

@@ -2469,9 +2469,19 @@ job also requires a minimum overall pass rate.
 
 ### Turn a production incident into a regression
 
+For a C7 turn with retained evidence, implement the suite's optional
+`capture/1` callback and run `mix exagent.eval.capture --run ID --suite NAME`.
+The paired case and cassette use the current Eval formats. Keep both files
+in the suite's fixture directory.
+[Capture recipe](testing.md#capture-a-persisted-turn-for-ci)
+
 Use `Eval.Case.from_run/2` when building cases from settled run terminals.
 Supply an explicit redactor and pass the intended answer as `expected:`.
+
 For a C7 summary, pass the authorized prompt as `input:`. Record a cassette
+
+For a C7 summary, pass the authorized prompt as `input:`. Record the cassette
+
 against a deterministic test harness with tool substitutes.
 [Testing guide](testing.md#turn-a-production-failure-into-a-ci-case)
 

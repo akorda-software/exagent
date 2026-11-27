@@ -128,7 +128,7 @@ defmodule ExAgent.Eval.Case do
 
   defp encode_metadata(%{source: source, status: status} = metadata)
        when source in @sources and status in @online_statuses do
-    if Map.keys(metadata) -- [:source, :status, :observed_output] == [] do
+    if Map.keys(metadata) -- [:source, :status, :observed_output, :capture] == [] do
       {Map.merge(metadata, %{source: Atom.to_string(source), status: Atom.to_string(status)}),
        true}
     else
@@ -141,17 +141,19 @@ defmodule ExAgent.Eval.Case do
   defp decode_metadata(metadata, false) when is_map(metadata), do: {:ok, metadata}
 
   defp decode_metadata(%{"source" => source, "status" => status} = metadata, true) do
-    with true <- Map.keys(metadata) -- ~w(source status observed_output) == [],
+    with true <- Map.keys(metadata) -- ~w(source status observed_output capture) == [],
          kind when not is_nil(kind) <- Enum.find(@sources, &(Atom.to_string(&1) == source)),
          state when not is_nil(state) <-
            Enum.find(@online_statuses, &(Atom.to_string(&1) == status)) do
       observation = %{source: kind, status: state}
 
       {:ok,
-       case Map.fetch(metadata, "observed_output") do
-         {:ok, output} -> Map.put(observation, :observed_output, output)
-         :error -> observation
-       end}
+       Enum.reduce([:observed_output, :capture], observation, fn field, acc ->
+         case Map.fetch(metadata, Atom.to_string(field)) do
+           {:ok, value} -> Map.put(acc, field, value)
+           :error -> acc
+         end
+       end)}
     else
       _ -> {:error, :invalid_case}
     end
@@ -222,10 +224,10 @@ defmodule ExAgent.Eval.Case do
 
     with {:ok, kind, status, details} <- observe(source),
          input = Keyword.get_lazy(opts, :input, fn -> content(:input, details) end),
-         {:ok, input} when not is_nil(input) <- redact(:input, input, redact),
+         {:ok, input} when not is_nil(input) <- redact_value(:input, input, redact),
          expected = Keyword.get_lazy(opts, :expected, fn -> content(:expected, details) end),
-         {:ok, expected} <- redact(:expected, expected, redact),
-         {:ok, output} <- redact(:output, content(:output, details), redact) do
+         {:ok, expected} <- redact_value(:expected, expected, redact),
+         {:ok, output} <- redact_value(:output, content(:output, details), redact) do
       metadata = %{source: kind, status: status}
 
       metadata =
@@ -369,9 +371,10 @@ defmodule ExAgent.Eval.Case do
 
   defp prompt(_, _), do: nil
 
-  defp redact(_, nil, _), do: {:ok, nil}
+  @doc false
+  def redact_value(_, nil, _), do: {:ok, nil}
 
-  defp redact(field, value, fun) do
+  def redact_value(field, value, fun) do
     case fun.(field, value) do
       :drop ->
         {:ok, nil}

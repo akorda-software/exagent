@@ -280,6 +280,53 @@ changed inventory fails the binding check on resume. Version the host policy
 when callback behavior changes. Supply the original test policy each time.
 The persisted policy ID `exagent.strict_tools` belongs to the framework.
 
+## Capture a persisted turn for CI
+
+For a root C7 turn with retained model replies and tool results, add
+`capture/1` to an Eval suite under `evals/`. Have the host resolve the
+operator's run ID within an authorized Store scope. Keep `target/1` and
+`options/0` pointed at the local test agent and its synthetic dependencies.
+Use `cases/0` returning `[]` for a suite populated entirely from captures.
+
+```elixir
+def capture(run_id) do
+  with {:ok, scope, record_id} <- MyApp.Incidents.authorized_source(run_id),
+       {:ok, %{run_id: ^run_id} = details} <-
+         ExAgent.Continuation.get(scope, record_id, diagnostics: true) do
+    {:ok, details,
+     name: "review-order",
+     expected: "Needs review",
+     redact: &MyApp.Incidents.redact_eval/2}
+  else
+    _ -> {:error, :unauthorized}
+  end
+end
+```
+
+The redactor returns `{:ok, replacement}` for the text prompt and each
+replayable model text, tool name, argument map, tool result and custom denial
+message present in the run. Use synthetic replacements that satisfy the
+test agent's schemas. It can return `:drop` for the expected or observed
+answer. Use a local evaluator such as `Eval.equals/1` and set `expected:`
+to the intended result. Supply a synthetic prefix via the suite's
+`run_opts: [message_history: ...]` when the test needs previous turns.
+
+```bash
+mix exagent.eval.capture --run ID --suite incident
+CI=true mix exagent.eval --suite incident --only review-order
+```
+
+Review `case.json` and `fixture.json` together under the reported directory
+and keep the pair in version control. The cassette stores request fingerprints
+and redacted model replies. CI uses the same Model requests,
+approval decisions and tool substitutes in an isolated ETS Store. A changed
+validator can change the grade with the same cassette. The suite's hooks and
+validators run with its test dependencies. The suite grades during replay.
+Each capture records one attempt and covers root tool approvals. Use
+`Eval.Capture.from_run/3` from an authorized application process. Script
+deferral resolutions and cases with purged history or withheld returns in
+a test harness.
+
 ## Turn a production failure into a CI case
 
 Call `Eval.Case.from_run/2` in a trusted application process with an explicit

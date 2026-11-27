@@ -34,7 +34,7 @@ defmodule Mix.Tasks.Exagent.Eval do
   With `CI=true`, simulated suites and the `--min-pass-all` gate require replay.
   """
   alias ExAgent.{Eval, Fixture}
-  alias ExAgent.Eval.{Fixtures, Report, Result}
+  alias ExAgent.Eval.{Capture, Fixtures, Report, Result}
 
   @switches [
     suite: :string,
@@ -339,21 +339,31 @@ defmodule Mix.Tasks.Exagent.Eval do
 
   defp fixture_failure?(_, _), do: false
 
-  defp plans(opts, mode) do
-    modules =
-      for path <- Path.wildcard("evals/**/*_eval.exs"),
-          {m, _} <- Code.compile_file(path),
-          function_exported?(m, :__eval_suite__, 0),
-          opts[:suite] in [nil, m.__eval_suite__()],
-          do: m
+  @doc false
+  def suites(name) do
+    for path <- Path.wildcard("evals/**/*_eval.exs"),
+        {m, _} <- Code.compile_file(path),
+        function_exported?(m, :__eval_suite__, 0),
+        name in [nil, m.__eval_suite__()],
+        do: m
+  end
 
+  @doc false
+  def suite_options(suite, opts) do
+    options = if function_exported?(suite, :options, 0), do: suite.options(), else: []
+    dir = opts[:fixtures] || options[:fixtures][:dir] || "evals/fixtures"
+    {options, dir}
+  end
+
+  defp plans(opts, mode) do
+    modules = suites(opts[:suite])
     if modules == [], do: raise(ArgumentError, "no matching evaluation suite")
 
     plans =
       for m <- modules do
+        {options, dir} = suite_options(m, opts)
         cases = Enum.filter(m.cases(), &(opts[:only] in [nil, &1.name]))
-        options = if function_exported?(m, :options, 0), do: m.options(), else: []
-        dir = opts[:fixtures] || options[:fixtures][:dir] || "evals/fixtures"
+        cases = cases ++ Capture.cases!(dir, m.__eval_suite__(), opts[:only])
         fixture = Keyword.merge(options[:fixtures] || [], dir: dir, mode: mode)
         options = Keyword.delete(options, :fixtures) |> Keyword.put(:evaluators, m.evaluators())
         options = if mode == :live, do: options, else: Keyword.put(options, :fixtures, fixture)
@@ -376,7 +386,7 @@ defmodule Mix.Tasks.Exagent.Eval do
     opts = options[:fixtures]
 
     for c <- cases do
-      path = Fixtures.path(opts[:dir], c.name)
+      path = Fixtures.path(opts[:dir], c)
 
       with {:ok, f} <- Fixture.open(path, case: c.name) do
         result = Fixture.attempt(f, options[:repeat] || 1)

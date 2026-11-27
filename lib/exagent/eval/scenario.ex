@@ -12,7 +12,8 @@ defmodule ExAgent.Eval.Scenario do
 
   Actions are applied in order after the turn's run. `{:approve, tool_name}`,
   `{:deny, tool_name}` and `{:edit, tool_name, replacement_args}` decide a
-  single pending approval of the root agent. Use `{tool_name, call_id}` as selector when a tool
+  single pending approval of the root agent. A denial can also supply a message
+  with `{:deny, tool_name, message}`. Use `{tool_name, call_id}` as selector when a tool
   appears twice. `:resume` consumes the ready reference from the last decision.
   Supply the host's `reviewer: [actor: actor, authorize: fun]` for decisions.
   In the case's or suite's `:run_opts`, pass a scoped `:continuation` config
@@ -33,7 +34,11 @@ defmodule ExAgent.Eval.Scenario do
   @enforce_keys [:turns]
   defstruct [:turns, :simulator, max_turns: 16, reviewer: []]
   @type selector :: String.t() | {String.t(), String.t()}
-  @type action :: {:approve | :deny, selector()} | {:edit, selector(), map()} | :resume
+  @type action ::
+          {:approve | :deny, selector()}
+          | {:deny, selector(), String.t()}
+          | {:edit, selector(), map()}
+          | :resume
   @type turn :: {String.t(), [action()]}
   @type t :: %__MODULE__{
           turns: [turn()],
@@ -103,6 +108,9 @@ defmodule ExAgent.Eval.Scenario do
 
   defp action?(:resume), do: true
   defp action?({kind, selector}) when kind in [:approve, :deny], do: selector?(selector)
+
+  defp action?({:deny, selector, message}),
+    do: selector?(selector) and Continuation.Approval.message?(message)
 
   defp action?({:edit, selector, args}) when is_map(args) and not is_struct(args),
     do: selector?(selector)
@@ -332,6 +340,9 @@ defmodule ExAgent.Eval.Scenario do
         )
     end
   end
+
+  defp decide(store, request, {:deny, _, message}, _, reviewer),
+    do: Continuation.decide(store, request, {:deny, message: message}, reviewer)
 
   defp decide(store, request, {kind, _}, _, reviewer),
     do: Continuation.decide(store, request, kind, reviewer)
