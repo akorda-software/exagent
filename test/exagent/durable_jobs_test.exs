@@ -255,7 +255,7 @@ defmodule ExAgent.DurableJobsTest do
   end
 
   defmodule CatalogWorker do
-    use ExAgent.Jobs.Durable, queue: :exagent_durable_test, definition: &catalog/1
+    use ExAgent.Jobs.Durable, queue: :exagent_durable_test, catalog: &catalog/1
 
     defp catalog(namespace) do
       Agent.get(ExAgent.DurableJobsTest.Host, &Map.fetch!(&1[namespace], :catalog))

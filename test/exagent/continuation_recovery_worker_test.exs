@@ -583,6 +583,8 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
             assert [effect] = run.effects
             config = config(store, run.id)
             opts = [agent: agent, continuation: config]
+            binding = Map.take(config, [:definition, :policy, :model_ref, :model_codec])
+            catalog = Catalog.new([{binding.definition, agent, binding}])
 
             case run.id do
               "cancel" ->
@@ -596,11 +598,11 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
                 }
 
                 {:reconcile_model, effect.effect_id,
-                 %{response: response, model_data: %{"index" => 1}}, opts}
+                 %{response: response, model_data: %{"index" => 1}}, [catalog: catalog]}
 
               "retry" ->
                 {:retry_effect, effect.effect_id,
-                 opts ++ [accept_duplicate_risk: true, idempotency_key: "model-key"]}
+                 [catalog: catalog, accept_duplicate_risk: true, idempotency_key: "model-key"]}
 
               "leave" ->
                 {:retry_effect, effect.effect_id, opts ++ [idempotency_key: "model-key"]}

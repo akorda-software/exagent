@@ -6,8 +6,8 @@ usage() {
 Usage: ./bin/check [--partitions N] [--chaos|--chaos-long] [--integrations] [--package-consumers]
 
 Validate the checkout locally before committing and pushing:
-  format, strict compilation, finite probes, complete offline suite, dashboard,
-  documentation, package build/isolation and whitespace checks.
+  format, offline Hex audit, unused lock entries, strict compilation, finite probes,
+  offline suite, dashboard, documentation, package build/isolation and whitespace checks.
 
 --partitions N      Run the offline suite in N isolated project copies (N >= 2)
                     and compare the final package with one built from that snapshot.
@@ -26,6 +26,7 @@ Logs and generated files: .exagent-local/checks/<timestamp>-<pid>/
 Optional per-host shell configuration: .exagent-local/check-env.sh
 Requires the canonical Elixir 1.20.0 formatter, compatible OTP, Hex and Rebar.
 Prepare both dependency graphs with mix deps.get and (cd dashboard && mix deps.get).
+The Hex audit runs offline and fails if registry metadata is missing.
 Real provider and regular PostgreSQL tests remain separate opt-in acceptance gates.
 HELP
 }
@@ -211,6 +212,8 @@ run_partitioned_suite() {
 run whitespace git diff --check
 run staged-whitespace git diff --cached --check
 run format mix_cli "$evidence/format.done" format --check-formatted
+HEX_OFFLINE=1 run hex-audit mix_cli "$evidence/hex-audit.done" hex.audit
+run unused-deps mix_cli "$evidence/unused-deps.done" deps.unlock --check-unused
 run dashboard "$EXAGENT_CHECK_ROOT/bin/check-dashboard" --no-deps-get
 if "$integrations"; then
   run kino_exagent check_integration kino_exagent

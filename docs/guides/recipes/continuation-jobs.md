@@ -62,7 +62,7 @@ ref = %{"id" => "measure", "version" => "1"}
 For an ordinary agent, the resolver returns
 `{:ok, agent, %{definition: ref, policy: policy_ref, model_ref: model_ref, model_codec: codec}, run_opts}`.
 These are the same trusted policy/model references and codec used by Frame3.
-Use `definition: &catalog/1` in the worker's `use ExAgent.Jobs.Durable`
+Use `catalog: &catalog/1` in the worker's `use ExAgent.Jobs.Durable`
 options to resolve the saved reference through an `ExAgent.Catalog`.
 The function receives the trusted namespace and returns the catalogue or
 `{catalog, run_opts}` for fresh run dependencies.
@@ -274,7 +274,7 @@ the snooze, Lifeline can rescue the delivery again. Monitor
 
 ### During a rolling deployment
 
-Configure the worker with `use ExAgent.Jobs.Durable, definition: &catalog/1`
+Configure the worker with `use ExAgent.Jobs.Durable, catalog: &catalog/1`
 to resolve the job's saved definition in the trusted namespace catalogue.
 Define `delivery_queue(namespace, definition)` to send starts and wakes to
 an Oban queue enabled on replicas serving that version. Keep a queue for

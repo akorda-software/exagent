@@ -206,9 +206,7 @@ defmodule ExAgent.Models.ReqLLM do
   `ArgumentError` in `new/1`. Request preflight returns a
   `%ExAgent.RequestError{reason: {:invalid_option, :service_tier}}` before IO
   if the adapter reaches it with an ineligible tier.
-  Only the provider's returned tier is used for pricing. The stock
-  ReqLLM 1.31 Messages encoder lacks a request field for Anthropic `:speed`.
-  ExAgent rejects it during configuration.
+  Only the provider's returned tier is used for pricing.
 
   `:service_tier` and `:prompt_cache` are outside the continuation binding.
   OpenRouter and Anthropic take `true` or `[ttl: "5m" | "1h"]`. OpenAI takes
@@ -266,7 +264,7 @@ defmodule ExAgent.Models.ReqLLM do
     "max" => :max
   }
   @max_total_timeout 300_000
-  @options ~w(model profile api_key auth_token base_url reasoning_mode reasoning_effort total_timeout foreign_history prompt_cache service_tier speed provider_options http_options)a
+  @options ~w(model profile api_key auth_token base_url reasoning_mode reasoning_effort total_timeout foreign_history prompt_cache service_tier provider_options http_options)a
   @required_options [:model]
 
   @derive {Inspect, except: [:api_key, :auth_token, :http_options]}
@@ -313,7 +311,7 @@ defmodule ExAgent.Models.ReqLLM do
         }
 
   @doc validated_options: {@options, @required_options},
-       candidate_options: [:service_tier, :speed]
+       candidate_options: [:service_tier]
   @doc """
   Build an adapter instance; `:model` is required.
 
@@ -331,8 +329,6 @@ defmodule ExAgent.Models.ReqLLM do
   @spec new(keyword()) :: t()
   def new(opts) do
     opts = ExAgent.Options.validate!(opts, @label, @options, @required_options)
-    {speed, opts} = Keyword.pop(opts, :speed)
-    check!(is_nil(speed), :speed, "nil because stock ReqLLM cannot send Anthropic Messages speed")
     build!(struct(__MODULE__, opts))
   end
 

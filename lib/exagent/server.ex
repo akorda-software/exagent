@@ -118,7 +118,7 @@ defmodule ExAgent.Server do
   alias ExAgent.Observability.OpenTelemetry, as: Observability
 
   @start_options ~w(agent agent_id name store pubsub namespace metadata max_pending
-                    max_input_bytes max_pending_bytes max_history_bytes continuation continuation_catalog observability
+                    max_input_bytes max_pending_bytes max_history_bytes continuation catalog observability
                     event_buffer idle_timeout hibernate_after missing max_admission_receipts)a
   @forwarded_request_options ~w(deps model_settings stream_text tool_call_deltas child_events
                                 estimate_cost deadline max_concurrent_requests max_concurrent_tools permissions
@@ -176,7 +176,7 @@ defmodule ExAgent.Server do
               checkpoint_snapshot: nil,
               checkpoint_error: nil,
               continuation_config: nil,
-              continuation_catalog: nil,
+              catalog: nil,
               continuation_reference: nil,
               continuation_request_id: nil,
               continuation_checkpoint: nil,
@@ -199,7 +199,7 @@ defmodule ExAgent.Server do
   end
 
   @doc validated_options: {@start_options, [:agent]},
-       candidate_options: [:continuation_catalog, :observability]
+       candidate_options: [:catalog, :observability]
   @doc """
   Start with `:agent` and optional `:agent_id`, `:name`, `:store`, `:pubsub`,
   `:namespace` (trusted application string, nil for legacy), `:metadata`,
@@ -221,7 +221,7 @@ defmodule ExAgent.Server do
 
   Only Store `:not_found` starts a new conversation. A Store load failure or an
   invalid or incompatible snapshot returns `{:error, {:restore_failed, reason}}`.
-  The candidate `:continuation_catalog` option supplies historical agent
+  The candidate `:catalog` option supplies historical agent
   definitions for a Server with continuations. New turns use the configured
   agent and binding. An open record from another version restores and resumes
   using its exact catalogue entry. To start new turns after reading a settled
@@ -962,7 +962,8 @@ defmodule ExAgent.Server do
   `target` is an item from `pending/1` with the decisions and options of
   `ExAgent.Continuation.decide/4`, or `:run` for `:cancel` and `:expire` with
   the binding options of its logical-ID form. The Server's configured
-  `:continuation_catalog` takes precedence when validating a fresh approval.
+  `:catalog` takes precedence when validating a fresh approval and supplies
+  the tool for an edit.
   Invalid options raise
   `ArgumentError` in the caller. An item of another agent or namespace returns
   `{:error, :stale_request}` before any IO. Returns the
@@ -972,14 +973,18 @@ defmodule ExAgent.Server do
   the outcome.
   """
   def decide(server, target, decision, opts) do
-    ExAgent.Continuation.decide_options!(target, decision, opts)
+    # The owner's catalogue can supply the tool for an edited approval.
+    ExAgent.Continuation.decide_options!(target, decision, opts, false)
 
-    ServerCall.call(
-      server,
-      {:activity, {:decide, target, decision, opts}},
-      :infinity,
-      :result_unconfirmed
-    )
+    case ServerCall.call(
+           server,
+           {:activity, {:decide, target, decision, opts}},
+           :infinity,
+           :result_unconfirmed
+         ) do
+      {:invalid, error} -> raise error
+      reply -> reply
+    end
   end
 
   @doc """
@@ -1181,14 +1186,14 @@ defmodule ExAgent.Server do
 
     observability = Keyword.get(opts, :observability, agent.observability)
     event_buffer = Buffer.options!(Keyword.get(opts, :event_buffer, []), "Server")
-    catalog = opts[:continuation_catalog]
+    catalog = opts[:catalog]
     continuation = continuation!(opts[:continuation], store, id)
 
     unless observability in [nil, false] or is_struct(observability, Observability),
       do: invalid!(:observability, "must be nil, false or an observability configuration")
 
     unless is_nil(catalog) or (is_struct(catalog, Catalog) and not is_nil(continuation)),
-      do: invalid!(:continuation_catalog, "requires a catalogue and :continuation")
+      do: invalid!(:catalog, "requires a catalogue and :continuation")
 
     %{
       agent: agent,
@@ -1207,7 +1212,7 @@ defmodule ExAgent.Server do
       observability: observability,
       event_buffer: event_buffer,
       continuation: continuation,
-      continuation_catalog: catalog
+      catalog: catalog
     }
   end
 
@@ -1270,7 +1275,7 @@ defmodule ExAgent.Server do
              id,
              prepared.continuation,
              agent,
-             prepared.continuation_catalog
+             prepared.catalog
            ),
          false <- prepared.missing == :error and Map.get(restored, :absent, false),
          :ok <- size_limit(restored.history, limits.max_history_bytes, :history_too_large),
@@ -1304,7 +1309,7 @@ defmodule ExAgent.Server do
          snapshot_fence: Map.get(restored, :snapshot_fence, :absent),
          status: Map.get(restored, :status, :idle),
          continuation_config: prepared.continuation,
-         continuation_catalog: prepared.continuation_catalog,
+         catalog: prepared.catalog,
          conversation_gate: prepared.conversation_gate,
          continuation_reference: Map.get(restored, :continuation),
          continuation_request_id: Map.get(restored, :continuation_request_id),
@@ -1615,15 +1620,15 @@ defmodule ExAgent.Server do
 
           request ->
             internal =
-              if state.continuation_catalog do
+              if state.catalog do
                 internal
                 |> Keyword.delete(:tool)
-                |> Keyword.put(:catalog, state.continuation_catalog)
+                |> Keyword.put(:catalog, state.catalog)
               else
                 internal
               end
 
-            ExAgent.Continuation.decide(state.store, request, decision, internal)
+            decide_approval(state.store, request, decision, internal)
         end
       end
 
@@ -2225,7 +2230,7 @@ defmodule ExAgent.Server do
   defp superseded?(state), do: state.status == :superseded or is_pid(state.superseded_by)
 
   defp resume_owned(state, record, reference, opts, from) do
-    %{continuation_config: config, continuation_catalog: catalog} = state
+    %{continuation_config: config, catalog: catalog} = state
 
     with :ok <- Record.resume_ready(record),
          {:ok, historical} <- historical_definition(config, catalog, record) do
@@ -2353,7 +2358,7 @@ defmodule ExAgent.Server do
               reference ->
                 agent
                 |> ExAgent.resume_internal(reference, run_opts)
-                |> Catalog.classify(state.continuation_catalog)
+                |> Catalog.classify(state.catalog)
 
               is_struct(prompt, JobNotice) ->
                 ExAgent.run_internal(
@@ -3161,7 +3166,7 @@ defmodule ExAgent.Server do
 
   defp historical_definition(_config, nil, record) do
     if Record.adopted_binding(record),
-      do: {:error, {:adopted_definition_requires, :continuation_catalog}},
+      do: {:error, {:adopted_definition_requires, :catalog}},
       else: {:ok, nil}
   end
 
@@ -3199,7 +3204,7 @@ defmodule ExAgent.Server do
            record,
            state.continuation_config,
            state.agent,
-           state.continuation_catalog
+           state.catalog
          ) do
       {:ok, restored} ->
         previous_count = tuple_size(state.history_index.messages)
@@ -3846,6 +3851,12 @@ defmodule ExAgent.Server do
   end
 
   defp own_item(_state, _), do: {:error, :stale_request}
+
+  defp decide_approval(store, request, decision, opts) do
+    ExAgent.Continuation.decide(store, request, decision, opts)
+  rescue
+    error in ArgumentError -> {:invalid, error}
+  end
 
   defp administered(state, result, opts, event) do
     case result do

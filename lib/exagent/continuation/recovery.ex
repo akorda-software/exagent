@@ -22,7 +22,7 @@ defmodule ExAgent.Continuation.Recovery do
     * `:cancel` closes a run with only unconfirmed model effects.
     * `{:reconcile_model, effect_id, evidence, opts}` records confirmed
       evidence. Supply the trusted `:agent` and `:continuation` binding or
-      pass the catalogue as `:agent`.
+      pass `:catalog` to resolve both.
     * `{:retry_effect, effect_id, opts}` authorizes a linked attempt for a
       model or declared read. A model also requires the agent binding,
       `accept_duplicate_risk: true` and a key as documented by
@@ -57,7 +57,7 @@ defmodule ExAgent.Continuation.Recovery do
   require CallTimeout
 
   @label "Continuation.Recovery"
-  @model_options [:agent, :continuation]
+  @model_options [:agent, :continuation, :catalog]
   @retry_options @model_options ++ [:idempotency_key, :accept_duplicate_risk]
   @claim_statuses [:claimed, :executing]
   @ready_operations ~w(recover retry_effect reconcile reconcile_model reconcile_tool)
@@ -448,7 +448,7 @@ defmodule ExAgent.Continuation.Recovery do
 
   defp apply_decision({:reconcile_model, id, evidence, opts}, run, state) do
     if match?(%{kind: :model}, effect(run, id)) do
-      opts = Options.validate!(opts, @label, @model_options, [:agent])
+      opts = Options.validate!(opts, @label, @model_options)
       opts = opts ++ binding(state, run, :reconcile_model, id)
 
       report(

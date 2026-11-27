@@ -398,7 +398,12 @@
          {:function, :prune_page, 4, [stability: :stable, arities: [3, 4]]},
          {:function, :reconcile, 5, [stability: :stable, arities: [5]]},
          {:function, :reconcile_model, 5,
-          [stability: :stable, arities: [5], candidate_variants: [:catalog]]},
+          [
+            stability: :stable,
+            arities: [5],
+            candidate_options: [:catalog],
+            candidate_variants: [:catalog]
+          ]},
          {:function, :reconcile_tool, 4,
           [
             stability: :candidate,
@@ -424,6 +429,7 @@
               {:actor, :required, :no_validator_default, :stable},
               {:agent, :optional, :no_validator_default, :stable},
               {:authorize, :required, :no_validator_default, :stable},
+              {:catalog, :optional, :no_validator_default, :candidate},
               {:continuation, :optional, :no_validator_default, :stable},
               {:diagnostics, :optional, :no_validator_default, :stable},
               {:idempotency_key, :optional, :no_validator_default, :stable},
@@ -431,6 +437,7 @@
               {:record_id, :optional, :no_validator_default, :stable},
               {:revision, :optional, :no_validator_default, :stable}
             ],
+            candidate_options: [:catalog],
             candidate_variants: [:catalog, :read_tool_retry, :trusted_model_preflight]
           ]},
          {:function, :supply_result, 4,
@@ -678,7 +685,7 @@
          {:function, :wait, 3, [stability: :stable, arities: [3]]},
          {:function, :wake, 2, [stability: :stable, arities: [2]]},
          {:macro, :__using__, 1,
-          [stability: :stable, arities: [1], candidate_options: [:definition]]},
+          [stability: :stable, arities: [1], candidate_options: [:catalog]]},
          {:type, :definition_ref, 0, [stability: :stable]},
          {:type, :t, 0, [stability: :stable]}
        ],
@@ -1217,10 +1224,9 @@
               {:reasoning_effort, :optional, :no_validator_default, :stable},
               {:reasoning_mode, :optional, :no_validator_default, :stable},
               {:service_tier, :optional, :no_validator_default, :candidate},
-              {:speed, :optional, :no_validator_default, :candidate},
               {:total_timeout, :optional, :no_validator_default, :stable}
             ],
-            candidate_options: [:service_tier, :speed]
+            candidate_options: [:service_tier]
           ]},
          {:type, :profile, 0, [stability: :stable]},
          {:type, :t, 0, [stability: :stable]}
@@ -1643,8 +1649,8 @@
             validated_options: [
               {:agent, :required, :no_validator_default, :stable},
               {:agent_id, :optional, :no_validator_default, :stable},
+              {:catalog, :optional, :no_validator_default, :candidate},
               {:continuation, :optional, :no_validator_default, :stable},
-              {:continuation_catalog, :optional, :no_validator_default, :candidate},
               {:event_buffer, :optional, :no_validator_default, :stable},
               {:hibernate_after, :optional, :no_validator_default, :stable},
               {:idle_timeout, :optional, :no_validator_default, :stable},
@@ -1661,7 +1667,7 @@
               {:pubsub, :optional, :no_validator_default, :stable},
               {:store, :optional, :no_validator_default, :stable}
             ],
-            candidate_options: [:continuation_catalog, :observability]
+            candidate_options: [:catalog, :observability]
           ]},
          {:function, :steer, 3,
           [
@@ -2110,10 +2116,10 @@
          {[:exagent, :run, :exception], :stable},
          {[:exagent, :run, :start], :stable},
          {[:exagent, :run, :stop], :stable},
-         {[:exagent, :spend_budget, :settlement], :candidate},
-         {[:exagent, :spend_budget, :settlement, :unconfirmed], :candidate},
-         {[:exagent, :spend_budget, :threshold], :candidate},
-         {[:exagent, :tool, :stop], :stable}
+         {[:exagent, :tool, :stop], :stable},
+         {[:exagent, :usage_limits, :budget, :settlement], :candidate},
+         {[:exagent, :usage_limits, :budget, :settlement, :unconfirmed], :candidate},
+         {[:exagent, :usage_limits, :budget, :threshold], :candidate}
        ],
        errors: [
          {"accounting_unavailable", :stable},

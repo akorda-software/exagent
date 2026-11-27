@@ -108,6 +108,30 @@ new minor. Keep compatible readers for saved records. Replace calls to
 internal modules or hidden functions with a documented public API.
 [Support policy](support.md#api-stability)
 
+### Update the final 3.0 candidate contracts
+
+Update code adopted from earlier 3.0 candidates.
+
+| Surface | Earlier candidate | Closing candidate |
+|---|---|---|
+| Server startup and generated `Agents.server_options/1` | `continuation_catalog: catalog` | `catalog: catalog` |
+| Startup of an adopted conversation missing its catalogue | `{:error, {:restore_failed, {:adopted_definition_requires, :continuation_catalog}}}` | `{:error, {:restore_failed, {:adopted_definition_requires, :catalog}}}` |
+| `Continuation.retry_effect/4`, `reconcile_model/5` and custom Recovery actions using a catalogue | `agent: catalog` | `catalog: catalog` |
+| `use ExAgent.Jobs.Durable` with a catalogue builder | `definition: &catalog/1` | `catalog: &catalog/1` |
+| Generated `Agents.input_agent/2` when the saved definition is missing | `{:error, :definition_unavailable}` without a catalogue | `{:error, {:definition_unavailable, ref}}` for either lookup |
+| `Models.ReqLLM.new/1` | Reserved `speed: nil` | Remove the key. A supplied `:speed` raises the standard unknown-option error. |
+| `Budget.Postgres.statement/2` | `{:ok, %{entries: receipts, next: next}}` | `{:ok, %{items: receipts, cursor: cursor}}`. Pass the cursor as `:after`. |
+| Budget Telemetry subscriptions | Prefix `[:exagent, :spend_budget]` | Prefix `[:exagent, :usage_limits, :budget]` with suffixes `[:settlement]`, `[:settlement, :unconfirmed]` and `[:threshold]`. |
+
+Pass the catalogue as `:catalog` for C7 decisions and Judge approval.
+An edited Server approval can rely on the Server's configured catalogue
+to supply the saved tool. An effect operation with an explicit agent
+uses `:agent` and `:continuation` together. Pass a catalogue as the first
+argument to `ExAgent.resume/3` or `resume_stream/3`. Workers can supply the
+trusted catalogue through the `Jobs.Durable.definition/1` callback.
+Existing Store records are readable at format level 1.
+[Deploy with open continuations](durability-and-approvals.md#deploy-with-open-continuations)
+
 ### Adopt the AG-UI encoder
 
 Use candidate `ExAgent.Chat.AGUI` to project an ordered root Server
@@ -190,7 +214,6 @@ To export the draft `gen_ai.response.service_tier` on model spans, pass
 
 Remove any explicit Anthropic version other than `"2023-06-01"`.
 Anthropic's `2026-10-21` revision returns HTTP 400 for sampling parameters.
-An explicit Anthropic `:speed` is rejected up front on ReqLLM 1.31.0.
 For embedding token pricing, set `:price_per_token_cents` on an embedding
 call or tool config. It prices the reported input tokens. A missing token
 count leaves the tariff unapplied.
@@ -381,9 +404,8 @@ Use the provider's replacement model ID explicitly after qualifying it.
   authorizer target for valid decisions. Existing receipts still replay.
 - Pass the current `catalog:` to both `Judge.Approval.review/3` and
   `commit/3`. A Server uses its configured catalogue for decisions. Keep
-  `:continuation_catalog` on Servers reopening adopted conversations.
-  Without it, startup reports
-  `{:restore_failed, {:adopted_definition_requires, :continuation_catalog}}`.
+  `:catalog` on Servers reopening adopted conversations. A missing catalogue
+  gives `{:restore_failed, {:adopted_definition_requires, :catalog}}`.
 - Embedding, rerank and Media tools use normalized or unavailable token
   evidence. Under strict token limits their admission fails before provider
   IO with `{:accounting_unavailable, dimension, :normalized_only}` as the

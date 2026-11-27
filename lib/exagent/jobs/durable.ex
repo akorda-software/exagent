@@ -6,7 +6,7 @@ if Code.ensure_loaded?(Oban) do
 
     **Stability — Stable.**
 
-    Implement `resolve/2`, or use the candidate `:definition` option with a
+    Implement `resolve/2`, or use the candidate `:catalog` option with a
     catalogue or a trusted catalogue builder for its namespace. The
     resolver returns the exact versioned agent, its C7 policy/model references
     and codec, and fresh run options. Each job owns
@@ -135,15 +135,15 @@ if Code.ensure_loaded?(Oban) do
        }, opts}
     end
 
-    @doc candidate_options: [:definition]
+    @doc candidate_options: [:catalog]
     @doc """
-    Define the host Oban worker. Set the candidate `definition: &catalog/1` for a
+    Define the host Oban worker. Set the candidate `catalog: &catalog/1` for a
     namespace-specific catalogue, or pass a catalogue expression directly.
-    This option is evaluated by the worker at delivery. Other options besides
+    The worker evaluates it at delivery. Options besides `:catalog` and
     `:segments` are passed to Oban.
     """
     defmacro __using__(opts) do
-      {definition, opts} = if is_list(opts), do: Keyword.pop(opts, :definition), else: {nil, opts}
+      {catalog, opts} = if is_list(opts), do: Keyword.pop(opts, :catalog), else: {nil, opts}
 
       quote do
         @exagent_store_options ExAgent.Options.validate!(
@@ -162,10 +162,10 @@ if Code.ensure_loaded?(Oban) do
         use Oban.Worker, Keyword.delete(unquote(opts), :segments)
         @behaviour ExAgent.Jobs.Durable
 
-        if unquote(not is_nil(definition)) do
+        if unquote(not is_nil(catalog)) do
           @impl ExAgent.Jobs.Durable
           def definition(namespace),
-            do: ExAgent.Jobs.Durable.definition_for(unquote(definition), namespace)
+            do: ExAgent.Jobs.Durable.definition_for(unquote(catalog), namespace)
         end
 
         @doc false

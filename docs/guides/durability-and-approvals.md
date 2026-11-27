@@ -812,16 +812,19 @@ still apply. An absent entry reports `{:definition_unavailable, ref}`. A
 changed binding reports `{:definition_incompatible, field}`.
 `ExAgent.resume_stream/3` accepts the same catalogue. Configure a Server
 with its current agent and continuation and pass the catalogue as
-`:continuation_catalog` to restore previous open versions. Pass
+`:catalog` to restore previous open versions. Pass
 `catalog: catalog` to `Continuation.decide/4` to verify the saved leaf and
 tool before committing an approval or edit. An unavailable old version
 leaves the approval pending. Authorized cancellation remains available.
-Server decisions use its configured `:continuation_catalog` when supplied.
+The Server's configured `:catalog` takes precedence for approvals and edits.
+Pass `:catalog` to `Judge.Approval.review/3` and `commit/3` to validate the
+same saved definition in automatic reviews.
 
-For model reconciliation or retry, pass `agent: catalog` in place of the
-agent and its binding. The operation resolves the effect's saved leaf.
+For model reconciliation or retry, pass `catalog: catalog` in place of
+`:agent` and `:continuation`. The operation resolves the effect's saved leaf.
+Custom Recovery policies can return the same option for either action.
 Use the same catalogue as `:delegate_definitions` for static workflow
-delegates or as the worker's `:definition` for durable Jobs.
+delegates or as the worker's `:catalog` for durable Jobs.
 
 Before deploying, use `Catalog.fingerprint/1` to derive an agent reference
 from its definition and binding. In a generated chat, record the active
@@ -859,8 +862,8 @@ Continuation.adopt(store, id, catalog,
 The authorizer receives `:adopt` and the requested binding. The receipt
 retains the original snapshot and effect journal, and the census now counts
 the adopted binding. Open a fresh Server using the adopted configuration and
-`:continuation_catalog`. Without the catalogue, the Server returns
-`{:error, {:restore_failed, {:adopted_definition_requires, :continuation_catalog}}}`.
+`:catalog`. Startup reports a missing catalogue as
+`{:error, {:restore_failed, {:adopted_definition_requires, :catalog}}}`.
 Its next turn starts with accepted history and the new model. Pending work,
 unresolved effects and unanswered tool batches must be settled first.
 

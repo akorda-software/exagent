@@ -54,6 +54,11 @@ defmodule ChatHostWeb.InputPauseTest do
       do: {:ok, "Form completed"}
   end
 
+  defmodule HostWithoutCatalog do
+    defdelegate agent(ns), to: HostChat
+    defdelegate continuation(ns, agent), to: HostChat
+  end
+
   setup do
     for {key, value} <- [exagent_chat: HostChat, chat_codec: nil, chat_model: nil] do
       previous = Application.fetch_env(:chat_host, key)
@@ -99,6 +104,17 @@ defmodule ChatHostWeb.InputPauseTest do
     after
       Conversations.stop(Agents.Conversations, key)
     end
+  end
+
+  test "input lookup reports the missing saved definition", %{scope: scope} do
+    key = {Agents.namespace(scope), "saved-chat"}
+    definition = %{"id" => "chat", "version" => "missing"}
+    call = %{definition: definition}
+
+    assert {:error, {:definition_unavailable, ^definition}} = Agents.input_agent(key, call)
+
+    Application.put_env(:chat_host, :exagent_chat, HostWithoutCatalog)
+    assert {:error, {:definition_unavailable, ^definition}} = Agents.input_agent(key, call)
   end
 
   test "a guard can withhold a peer form and external deferrals have a waiting status",

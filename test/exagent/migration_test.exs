@@ -172,7 +172,7 @@ defmodule ExAgent.MigrationTest do
 
     assert {:ok, 1} = Store.format_level({Store.Postgres, Repo})
 
-    assert {:ok, %{entries: [%{id: "v1", held_cents: 1, charged_cents: nil, labels: %{}}]}} =
+    assert {:ok, %{items: [%{id: "v1", held_cents: 1, charged_cents: nil, labels: %{}}]}} =
              Budget.Postgres.statement(ledger, [])
 
     request = %{
@@ -216,7 +216,7 @@ defmodule ExAgent.MigrationTest do
     request = %{id: "held", request_id: "request", amount: 1_000_000, labels: labels}
     assert :ok = Budget.Postgres.reserve(ledger, request, 5_000)
 
-    assert {:ok, %{entries: [%{labels: ^labels}]} = statement} =
+    assert {:ok, %{items: [%{labels: ^labels}]} = statement} =
              Budget.Postgres.statement(ledger, [])
 
     assert {:ok, %{record: record}} =

@@ -216,11 +216,18 @@ defmodule ExAgent.ReqLLMPricingTest do
     for {spec, opts, field} <- [
           {@luna, [service_tier: "unrecognized"], "service_tier"},
           {@fable, [service_tier: "priority"], "service_tier"},
-          {@fable, [speed: "fast"], "speed"},
           {@fable, [prompt_cache: [ttl: "12h"]], "prompt_cache"},
           {@fable, [provider_options: [anthropic_version: "2026-10-21"]], "anthropic_version"}
         ] do
       assert_raise ArgumentError, ~r/#{field}/, fn -> Adapter.new([model: spec] ++ opts) end
+    end
+
+    for speed <- [nil, "fast"] do
+      assert_raise ArgumentError,
+                   ~r/unknown or duplicate Models.ReqLLM options: \[:speed\]/,
+                   fn ->
+                     Adapter.new(model: @fable, speed: speed)
+                   end
     end
 
     base = buffered(@fable, %{})

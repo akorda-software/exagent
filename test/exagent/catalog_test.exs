@@ -205,28 +205,46 @@ defmodule ExAgent.CatalogTest do
     bad = Catalog.new([{ref, changed, binding}])
     request = pause(runtime(store, "chat", durability), version)
 
-    server =
-      start_supervised!(
-        {Server,
-         [
-           agent: agent,
-           namespace: namespace,
-           agent_id: "chat",
-           store: adapter,
-           continuation:
-             Map.merge(binding, Map.drop(runtime(store, "chat", durability), [:store, :id])),
-           continuation_catalog: bad
-         ]}
-      )
+    server_opts = [
+      agent: agent,
+      namespace: namespace,
+      agent_id: "chat",
+      store: adapter,
+      continuation:
+        Map.merge(binding, Map.drop(runtime(store, "chat", durability), [:store, :id]))
+    ]
 
-    authority = [actor: :test, authorize: fn :test, :approve, _ -> {:ok, "test"} end]
+    assert_raise ArgumentError,
+                 ~r/unknown or duplicate Server options: \[:continuation_catalog\]/,
+                 fn ->
+                   Server.start_link([continuation_catalog: bad] ++ server_opts)
+                 end
+
+    args = %{"edited" => true}
+    authority = [actor: :test, authorize: fn :test, :edit, %{args: ^args} -> {:ok, "test"} end]
+    decision = {:approve, args: args}
+    server = start_supervised!({Server, server_opts})
+
+    assert_raise ArgumentError, ~r/missing required Continuation.decide options: \[:tool\]/, fn ->
+      Server.decide(server, request, decision, authority)
+    end
+
+    assert Process.alive?(server)
+    stop_supervised!({:exagent_server, "chat"})
+    server = start_supervised!({Server, [catalog: bad] ++ server_opts})
 
     assert {:error, {:definition_incompatible, :tools}} =
-             Server.decide(server, request, :approve, authority)
+             Server.decide(server, request, decision, authority)
 
     assert {:ok, %{status: :pending, revision: revision}} = Continuation.get(store, "chat")
     assert revision == request.revision
     refute_received {:dispatched, _}
+
+    stop_supervised!({:exagent_server, "chat"})
+    server = start_supervised!({Server, [catalog: Catalog.new([version])] ++ server_opts})
+
+    assert {:ok, %{status: :approved}} =
+             Server.decide(server, request, decision, [catalog: bad] ++ authority)
   end
 
   test "opening an adopted Server names the missing catalogue option", %{namespace: namespace} do
@@ -262,10 +280,10 @@ defmodule ExAgent.CatalogTest do
       continuation: Map.merge(binding, Map.drop(config, [:store, :id]))
     ]
 
-    assert {:error, {:restore_failed, {:adopted_definition_requires, :continuation_catalog}}} =
+    assert {:error, {:restore_failed, {:adopted_definition_requires, :catalog}}} =
              Server.start_link(opts)
 
-    server = start_supervised!({Server, [continuation_catalog: catalog] ++ opts})
+    server = start_supervised!({Server, [catalog: catalog] ++ opts})
     assert {:ok, %{output: "done 2"}} = Server.chat(server, "after adoption")
   end
 

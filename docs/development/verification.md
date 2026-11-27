@@ -48,12 +48,19 @@ Prepara las dependencias del núcleo y del dashboard con `mix deps.get` en la
 raíz y en `dashboard/`.
 
 Fases, en orden: `whitespace`, `staged-whitespace`, `format` (sin escribir),
-`dashboard`, integraciones si se solicitan, `harness` (compilación estricta, C0,
+`hex-audit`, `unused-deps`, `dashboard`, integraciones si se solicitan,
+`harness` (compilación estricta, C0,
 snippets, R3, evals y load smoke), `suite` (semilla 37556), `chaos` si se
 solicita, `docs` (ExDoc estricto), `docs-links`, `package` (`hex.build`),
 `package-match` (sólo con particiones), `package-isolation` y, si se pide,
 `package-consumers`. Un fallo detiene la rutina.
 
+- **Dependencias.** `hex-audit` ejecuta `HEX_OFFLINE=1 mix hex.audit` sobre el
+  lock del núcleo y usa los avisos y retiradas del registro local. Si faltan
+  entradas, Hex falla sin conectarse. Prepara o actualiza el registro por
+  separado con `mix hex.audit` y acceso a Hex. El pase offline corresponde
+  a la fecha de los datos en caché. `unused-deps` ejecuta
+  `mix deps.unlock --check-unused` y comprueba el lock sin escribirlo.
 - **Dashboard.** `bin/check-dashboard --no-deps-get` usa la ruta al core local y
   comprueba formato, compilación estricta y LiveViewTest con el grafo de
   dependencias del paquete hermano. Deja su recibo en

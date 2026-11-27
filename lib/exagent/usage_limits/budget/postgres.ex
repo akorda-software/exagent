@@ -260,7 +260,8 @@ if Code.ensure_loaded?(Ecto) do
 
     @doc """
     Lists this account's open and closed receipts in ascending reservation ID
-    order. Pass the returned `:next` as `:after` for the next page. Options
+    order. Pass the returned `:cursor` as `:after` for the next page. The
+    cursor is the last reservation ID, or nil when there are no more items. Options
     include `:limit` (1–1,000, default 100) and `:timeout` (default 5,000 ms).
     Each page reflects committed rows when it is read.
 
@@ -271,7 +272,7 @@ if Code.ensure_loaded?(Ecto) do
     The caller authorizes account selection.
     """
     @spec statement(t(), keyword()) ::
-            {:ok, %{entries: [entry()], next: String.t() | nil}} | {:error, Budget.unavailable()}
+            {:ok, %{items: [entry()], cursor: String.t() | nil}} | {:error, Budget.unavailable()}
     def statement(%__MODULE__{repo: repo, scope: scope}, opts) do
       opts = page_opts!(opts, "#{@label}.statement")
 
@@ -285,9 +286,9 @@ if Code.ensure_loaded?(Ecto) do
       with {:ok, rows} <-
              read_rows(repo, sql, [scope, opts[:after] || "", opts[:limit] + 1], opts[:timeout]) do
         {rows, extra} = Enum.split(rows, opts[:limit])
-        entries = Enum.map(rows, &statement_entry/1)
-        next = if extra != [], do: List.last(entries).id
-        {:ok, %{entries: entries, next: next}}
+        items = Enum.map(rows, &statement_entry/1)
+        cursor = if extra != [], do: List.last(items).id
+        {:ok, %{items: items, cursor: cursor}}
       end
     end
 

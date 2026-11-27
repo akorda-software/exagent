@@ -9,6 +9,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- Use the candidate `:catalog` option for Server startup, approvals,
+  model effect reconciliation, retries and the durable Jobs worker macro.
+  Edited Server approvals can use the configured catalogue to resolve the
+  saved tool. The generated input lookup reports the missing saved
+  definition reference. Remove the reserved ReqLLM `:speed` option.
+  Spend ledger pages return `:items` and `:cursor`. Budget events use the
+  `[:exagent, :usage_limits, :budget]` prefix. The local gate runs a cached
+  Hex advisory audit and checks for unused lock entries.
+  [Migration](guides/migration.md#update-the-final-30-candidate-contracts)
+
 - Candidate `Budget.balance/2` reads window charges and outstanding holds
   on PostgreSQL and a supervised local ETS account. Unified schema v2 adds
   bounded receipt labels to `Budget.Postgres.statement/2` and claims optional

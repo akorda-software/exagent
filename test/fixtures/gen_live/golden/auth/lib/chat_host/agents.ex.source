@@ -35,7 +35,7 @@ defmodule ChatHost.Agents do
       store: store(ns),
       pubsub: pubsub(),
       continuation: continuation,
-      continuation_catalog: chat_hook(:catalog, [ns, agent], nil)
+      catalog: chat_hook(:catalog, [ns, agent], nil)
     ]
   end
 
@@ -64,7 +64,7 @@ defmodule ChatHost.Agents do
   def input_agent(key, call) do
     opts = server_options(key)
 
-    case opts[:continuation_catalog] do
+    case opts[:catalog] do
       %ExAgent.Catalog{} = catalog ->
         with {:ok, %{kind: :agent, agent: agent}} <-
                ExAgent.Catalog.resolve(catalog, call.definition),
@@ -73,7 +73,7 @@ defmodule ChatHost.Agents do
       nil ->
         if opts[:continuation][:definition] == call.definition,
           do: {:ok, opts[:agent]},
-          else: {:error, :definition_unavailable}
+          else: {:error, {:definition_unavailable, call.definition}}
     end
   end
 

@@ -153,7 +153,7 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
                Keyword.put(admin(record, "adopt-uncertain"), :definition, binding.definition)
              )
 
-    opts = admin(record, "settle-response") ++ [agent: catalog]
+    opts = admin(record, "settle-response") ++ [catalog: catalog]
 
     definition = config.definition
 
@@ -163,7 +163,7 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
                config.id,
                id,
                evidence,
-               Keyword.put(opts, :agent, ExAgent.Catalog.new([]))
+               Keyword.put(opts, :catalog, ExAgent.Catalog.new([]))
              )
 
     assert {:ok, ^record} = Store.load_record(store, :agent, config.id)

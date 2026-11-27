@@ -202,9 +202,9 @@ Variantes candidatas dentro de contratos estables:
 | Tool y contexto | Los campos y opciones de `Tool` `effect`, `reconcile`, `reservation_cents` y `max_heap_bytes`, y el campo `mcp_input` del cliente MCP de julio. El retorno incierto con uso, `RunContext.call_ref` y la clave del primer despacho. |
 | Modelos y mensajes | `ModelProfile.reasoning_binding` y `file_references`, `Message.Response.citations` y `Message.Usage.units`. La continuación de un terminal de solo narración en Responses sigue pendiente de evidencia. |
 | Doctor | `--base-url`, `--service-tier` y el aviso `model.service_tier_retirement` para la retirada de niveles de servicio. |
-| Límites y gasto | Los overrides `:usage_limits` por llamada en el núcleo y Server. El límite local configurado en la definición y `{:usage_limit_exceeded, :budget_cents, cents}` son estables. La cuenta compartida `:spend_budget` y su forma con `{:retry_after_ms, wait}`, sus diagnósticos de cuenta y su evento de liquidación son candidatos. |
+| Límites y gasto | Los overrides `:usage_limits` por llamada en el núcleo y Server. El límite local configurado en la definición y `{:usage_limit_exceeded, :budget_cents, cents}` son estables. La cuenta compartida `:spend_budget`, su forma con `{:retry_after_ms, wait}`, los diagnósticos de cuenta y los eventos bajo `[:exagent, :usage_limits, :budget]` son candidatos. |
 | Permisos | `args:` bajo `:rules`, con globs y comparadores `:command`, `:url` y `:path`. También `permission_rule` en la aprobación y su evento. Las reglas por nombre y `Permissions.decide/2` son estables. |
-| Catálogo y C7 | `Server.start_link/1` con `:continuation_catalog`, `:catalog` al decidir, el argumento catálogo de `ExAgent.resume/3` y `resume_stream/3`, `agent: catalog` en operaciones de efecto y `:definition` en `use Jobs.Durable`. Incluye las nuevas proyecciones, diagnósticos de binding y variantes del retry de lectura o preflight de modelo. |
+| Catálogo y C7 | `:catalog` en `Server.start_link/1`, decisiones, Judge, conciliación de modelo, retry y `use Jobs.Durable`. Incluye el catálogo posicional de `ExAgent.resume/3` y `resume_stream/3`, las proyecciones y diagnósticos del binding y las variantes del retry de lectura o preflight de modelo. |
 | Catálogo MCP fijado | `:pinned` y `:on_drift` en `MCP.Client`, la comprobación de `reconnect/1`, el diagnóstico `:mcp_catalogue_drift`, su evento y `--check-mcp-lock` de Doctor. |
 
 | Pausas de entrada | `:on_input` en las opciones de run y `deferral_kind` en las diferidas del evento `:approval_requested`. |
@@ -1018,11 +1018,13 @@ reloj SQL. Un adaptador propio puede implementar la lectura opcional.
 ETS limita el número de recibos locales y rechaza admisiones cuando se
 llena. Sus datos duran lo que viva el propietario.
 
-`Budget.Postgres.statement/2` pagina los recibos de una cuenta por ID y
-expone su ventana, retención, cargo y etiquetas de admisión. Solo conserva
+`Budget.Postgres.statement/2` devuelve `:items` y `:cursor` para paginar los
+recibos de una cuenta por ID. Expone la ventana, retención, cargo y etiquetas
+de admisión de cada recibo. Solo conserva
 `model`, `tier`, `agent` y `kind` con un máximo de 64 bytes UTF-8 por valor.
 El modelo es la hoja física. El nivel es el solicitado cuando se conoce.
-La telemetría de liquidación incluye céntimos conocidos y cobertura.
+La telemetría bajo `[:exagent, :usage_limits, :budget]` incluye céntimos
+conocidos y cobertura en las liquidaciones.
 Las alertas optativas se calculan sobre cargos confirmados de la ventana
 de reserva. PostgreSQL confirma un recibo único por cuenta, ventana y
 umbral antes de emitir la alerta. La entrega puede perderse tras un corte.
@@ -1335,8 +1337,7 @@ en `nil` y el presupuesto conserva la reserva.
 
 El perfil Anthropic admite la versión cualificada `"2023-06-01"`.
 La versión `"2026-10-21"` rechaza los parámetros de muestreo con 400
-y ExAgent la rechaza en configuración. El codificador Messages de 1.31.0
-carece de un campo de envío para `speed`.
+y ExAgent la rechaza en configuración.
 [Migración de Anthropic](https://platform.claude.com/docs/en/api/migration-2026-10-21#sampling-parameters-are-removed)
 
 ### Operaciones multimedia y unidades de uso
@@ -2254,6 +2255,11 @@ CAS se aplica a cada versión. Un binding ausente aplaza la entrega. Una
 incompatibilidad deja diagnóstico duradero en Jobs. El catálogo convive
 con las funciones de resolución del host. Las colas pueden servir versiones
 distintas usando la definición guardada para encaminar cada entrega.
+
+El host pasa `:catalog` al configurar el Server, decidir, revisar con Judge,
+conciliar una respuesta de modelo o autorizar un reintento. Un Server con
+catálogo resuelve la tool guardada de una aprobación editada. El worker de
+Jobs acepta `:catalog` para generar su callback `definition/1`.
 
 `Catalog.fingerprint/1` deriva una referencia de definición de agente
 con un descriptor v2, JSON canónico y SHA-256. Reutiliza el inventario de tools y los
@@ -3821,6 +3827,36 @@ Reabrir uno exige una entrada en el registro de decisiones.
 
 ## 12. Registro de decisiones
 
+### 2026-11-27 — Cierre de la ventana 3.0
+
+El mismo catálogo requería claves distintas en el Server, operaciones de
+efecto y Jobs. La validación de una edición en el Server pedía la tool antes
+de consultar su catálogo. El chat generado omitía la referencia guardada
+al fallar una búsqueda sin catálogo. La opción reservada de velocidad se
+publicaba en el manifiesto aunque el encoder stock no podía enviarla.
+
+`:catalog` identifica el valor de catálogo en opciones de arranque, decisión,
+Judge, efectos de modelo y el macro de Jobs. La resolución explícita de la
+hoja usa `:agent` y `:continuation`. Resume recibe el catálogo como argumento
+y el worker puede implementarlo mediante `definition/1`. Conservar alias
+habría mantenido varias formas de proporcionar el mismo valor. La edición
+usa la tool de la definición guardada y el chat incluye la referencia en
+el error de búsqueda.
+
+El validador normal rechaza la opción reservada de velocidad. Las páginas
+de recibos comparten la forma `:items` y `:cursor` de las otras lecturas.
+Los eventos de gasto se agrupan bajo `[:exagent, :usage_limits, :budget]`.
+`bin/check` verifica el registro Hex en caché y las entradas usadas del lock
+en fases independientes. Los cambios de API se aplican al pasar de una
+candidata anterior. Los registros siguen legibles en el nivel de formato 1.
+[Migración](../guides/migration.md#update-the-final-30-candidate-contracts)
+
+Las pruebas con ETS y PostgreSQL privado cubren el rechazo previo al IO,
+la restauración de aprobaciones y recibos, las páginas y los eventos. El
+arnés `gen-live` comprueba las plantillas con y sin autenticación y la
+referencia guardada en el error de búsqueda de input. Hex devuelve error
+con el registro local vacío y pasa con las entradas del lock en caché.
+
 ### 2026-11-27 — Lectura del libro de gasto (ola 31, propuesta 5)
 
 - **Problema.** El listado de retenciones pendientes no permite mostrar
@@ -4168,7 +4204,7 @@ Reabrir uno exige una entrada en el registro de decisiones.
   una solicitud nueva. La decisión no cambia el binding de la solicitud
   original. Judge admite `:catalog` en revisión y commit y Server usa el
   catálogo con el que arranca. Reabrir un registro adoptado exige
-  `:continuation_catalog` y el diagnóstico lo nombra. Un replay de decisión
+  `:catalog` y el diagnóstico lo nombra. Un replay de decisión
   confirma su recibo previo aunque el despliegue haya cambiado.
 - **Admisión y HTTP.** Un contrato normalizado de tokens de Embeddings,
   rerank o Media se rechaza bajo un límite estricto de tokens antes de
@@ -4189,8 +4225,8 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Decisión.** Enviar el nivel y TTL por stock, fuera del binding. Usar la
   tarifa seleccionada por stock con el nivel devuelto. Conservar un coste
   parcial cuando falte un dato necesario de precio. Embeddings puede valorar
-  tokens informados con una tarifa del host. Anthropic queda en la versión
-  cualificada y rechaza `speed` con el encoder 1.31.0.
+  tokens informados con una tarifa del host. Anthropic usa la versión
+  cualificada del encoder.
 - **Alternativas.** Usar el nivel pedido o la tarifa base podría liquidar
   un cargo equivocado. Anthropic requiere soporte en el codificador oficial.
   El contrato de Background se comprueba en la copia temporal del canario.

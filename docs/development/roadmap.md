@@ -13,6 +13,12 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Cierre de la ventana 3.0 (ola 31, propuesta 1).** Clave de catálogo única,
+  edición con el catálogo del Server, una forma de error para el input
+  generado y páginas y eventos de presupuesto coherentes. Se retira la
+  opción de velocidad reservada y el gate local comprueba avisos Hex y
+  entradas sobrantes del lock. [Migración](../guides/migration.md#update-the-final-30-candidate-contracts)
+
 - **Libro de gasto (ola 31, propuesta 5).** Saldo candidato en ETS y
   PostgreSQL, recibos paginados con atribución, eventos de liquidación y
   avisos reclamados una vez por ventana y umbral. La migración unificada 2
@@ -927,6 +933,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 | Unidad | Estado |
 |---|---|
+| Ola 31 · Cierre de la ventana 3.0 (propuesta 1) | Implementado en la copia de la ola. Contratos candidatos, manifiesto y plantillas alineados. Focales con ETS y PostgreSQL privado y consumidor `gen-live` con y sin autenticación. Hex verificado con caché disponible y vacía. [Migración](../guides/migration.md#update-the-final-30-candidate-contracts) · [Gate local](verification.md#rutina-local-bincheck) |
 | Ola 31 · Esperas temporizadas (propuesta 9) | Implementación candidata en ETS y PostgreSQL con migración unificada 3. Pruebas de subida desde v2, vencimiento al límite, suministro temprano, borrado, paginación y dos réplicas. El escenario de caos mata el nodo iniciador y reanuda tras la partición. El aviso de Recovery depende del acuse fresco. La revisión confirmada permanece disponible si ese aviso se pierde. [Migración](../guides/migration.md#schedule-durable-timer-deferrals) |
 | Ola 30 · Borrado e inventario por sujeto (propuesta 5) | Implementado con contrato candidato. ETS y PostgreSQL inline y segmentado cubren barreras, inventario y caducidad. Eval conserva el acuse de exportación pendiente. La sonda de caos borra un Flow y verifica el cerco desde otra réplica. [Migración](../guides/migration.md#erase-a-conversation-by-subject) · [Arnés G3](../../test/support/live_qualification/README.md#erasure-while-a-provider-request-is-in-flight) |
 | Ola 28 · Manifiesto de API estable (propuesta 1) | Inventario v1 generado de módulos estables, aridades, defaults y campos, callbacks, validadores seleccionados y Telemetry. ExDoc y la suite verifican las anotaciones por función. El ensayo de despliegue y el caso G3-w28 de Luna con Lifeline respaldan `Jobs.Durable.recovery/2`. El catálogo, las reglas por argumento y las demás variantes con evidencia parcial conservan el nivel candidato. [Diseño](../architecture/design.md#3-mapa-de-módulos-y-estabilidad) · [Migración](../guides/migration.md#check-the-api-stability-tier) |

@@ -211,13 +211,16 @@ defmodule ExAgent.Continuation do
   @id_options [:record_id, :revision, :operation_id, :actor, :authorize, :diagnostics]
   @binding_required [:record_id, :revision, :operation_id | @actor]
   @reconcile_tool_options {[:tool | @id_options], [:tool | @binding_required]}
+  @effect_binding_options [:agent, :continuation]
   @administrative_options %{
     recover: {@id_options, @binding_required},
     adopt: {[:definition | @id_options], [:definition | @binding_required]},
     reconcile: {@id_options, @binding_required},
-    reconcile_model: {[:agent, :continuation | @id_options], [:agent, :continuation]},
+    reconcile_model:
+      {@effect_binding_options ++ [:catalog | @id_options], @effect_binding_options},
     retry_effect:
-      {[:agent, :continuation, :idempotency_key, :accept_duplicate_risk | @id_options],
+      {@effect_binding_options ++
+         [:catalog, :idempotency_key, :accept_duplicate_risk | @id_options],
        [:operation_id | @actor]},
     acknowledge_history:
       {[:evidence_hash, :allow_evidence_deletion | @id_options], @binding_required}
@@ -653,7 +656,9 @@ defmodule ExAgent.Continuation do
 
   # Option checks run before any read, so a Server can raise them in its caller.
   @doc false
-  def decide_options!(%ApprovalRequest{}, decision, opts) do
+  def decide_options!(target, decision, opts, require_tool? \\ true)
+
+  def decide_options!(%ApprovalRequest{}, decision, opts, require_tool?) do
     label = "Continuation.decide"
     opts = Options.validate!(opts, label, @approval_options, @actor)
     diagnostics!(opts, label)
@@ -672,10 +677,15 @@ defmodule ExAgent.Continuation do
       "omitted when using a catalogue"
     )
 
-    {opts, tool!(opts, label, is_nil(opts[:catalog]) and match?({:approve, _}, decision))}
+    {opts,
+     tool!(
+       opts,
+       label,
+       require_tool? and is_nil(opts[:catalog]) and match?({:approve, _}, decision)
+     )}
   end
 
-  def decide_options!(_id, _decision, opts) do
+  def decide_options!(_id, _decision, opts, _require_tool?) do
     opts = Options.validate!(opts, "Continuation.decide", @id_options, @binding_required)
     diagnostics!(opts, "Continuation.decide")
     {opts, nil}
@@ -1428,7 +1438,7 @@ defmodule ExAgent.Continuation do
 
   defp effect_fields(_, _), do: %{}
 
-  @doc candidate_variants: [:catalog]
+  @doc candidate_options: [:catalog], candidate_variants: [:catalog]
   @doc """
   Reconcile an uncertain Model request with host-confirmed effective (post-hook)
   response and portable model data. Evidence is `%{response: response,
@@ -1451,8 +1461,8 @@ defmodule ExAgent.Continuation do
   and its `:continuation` references/model codec (both required). For a child
   or workflow step use that leaf's agent and its `:definition`, `:policy`,
   `:model_ref` and `:model_codec`. Resolve them from the effect's `:leaf` in
-  `get/2`, or use the candidate `agent: catalog` variant and omit `:continuation` to use the
-  exact saved leaf references. A missing entry returns
+  `get/2`, or replace both binding options with the candidate `:catalog` option
+  to resolve the exact saved leaf. A missing entry returns
   `{:error, {:definition_unavailable, ref}}`. For a workflow, first recover
   the expired claim. The reply stays
   `:uncertain` while any other effect is unconfirmed.
@@ -1472,7 +1482,9 @@ defmodule ExAgent.Continuation do
     label = "Continuation.reconcile_model"
     opts = Options.validate!(opts, label, allowed)
     catalog? = catalog_binding!(opts, label)
-    opts = Options.validate!(opts, label, allowed, if(catalog?, do: [:agent], else: required))
+
+    unless catalog?, do: Options.validate!(opts, label, allowed, required)
+
     diagnostics!(opts, label)
 
     if catalog? or is_map(opts[:continuation]) do
@@ -1490,6 +1502,7 @@ defmodule ExAgent.Continuation do
   end
 
   @doc validated_options: @administrative_options.retry_effect,
+       candidate_options: [:catalog],
        candidate_variants: [:catalog, :read_tool_retry, :trusted_model_preflight]
   @doc """
   Authorize a new linked attempt using a binding from `get/2`'s
@@ -1517,7 +1530,8 @@ defmodule ExAgent.Continuation do
   The preflight relies on the host's declared `:model_ref` for identity. Give
   each backend and configuration that must be distinguished its own versioned
   reference and resolve it with the trusted definition and codec.
-  The candidate `agent: catalog` variant supplies both values.
+  The candidate `:catalog` option supplies both values from the saved leaf.
+  When supplying a catalogue, omit `:agent` and `:continuation`.
   Replaying a confirmed receipt works without the agent and codec.
 
   Resume needs a new claim and intent acknowledgement before dispatch.
@@ -1569,32 +1583,41 @@ defmodule ExAgent.Continuation do
   def effect_binding(%{"key" => [_, "agent", id]} = record, effect_id, opts, store) do
     runtime = %{store: store, id: id}
 
-    case opts[:agent] do
+    case opts[:catalog] do
       %Catalog{} = catalog ->
         leaf = effect_fields(record, %{"effect_id" => effect_id})[:leaf]
 
         with {:ok, entry} <- Catalog.resolve(catalog, leaf),
              do: {:ok, entry.agent, Catalog.binding(entry, runtime)}
 
-      agent ->
+      nil ->
         case opts[:continuation] do
-          %{} = config -> {:ok, agent, Map.merge(config, runtime)}
+          %{} = config -> {:ok, opts[:agent], Map.merge(config, runtime)}
           _ -> {:error, :invalid_effect_retry}
         end
     end
   end
 
   defp catalog_binding!(opts, label) do
-    catalog? = is_struct(opts[:agent], Catalog)
+    catalog = opts[:catalog]
+
+    Options.check!(is_nil(catalog) or is_struct(catalog, Catalog), label, :catalog, "a catalogue")
 
     Options.check!(
-      not catalog? or not Keyword.has_key?(opts, :continuation),
+      not is_struct(opts[:agent], Catalog),
       label,
-      :continuation,
-      "omitted when :agent supplies a catalogue"
+      :agent,
+      "an ExAgent definition"
     )
 
-    catalog?
+    Options.check!(
+      is_nil(catalog) or not Enum.any?(@effect_binding_options, &Keyword.has_key?(opts, &1)),
+      label,
+      :catalog,
+      "omitted when supplying :agent or :continuation"
+    )
+
+    not is_nil(catalog)
   end
 
   @doc stability: :candidate, validated_options: @administrative_options.adopt

@@ -1821,19 +1821,19 @@ charge is a subtotal. The charge is `nil` when no positive subtotal is known.
 The read uses a committed snapshot without the admission lock.
 
 Call `Postgres.statement(account, limit: 50)` to read receipt IDs, amounts
-and attribution for the authorized account. Pass the result's `next` as
-`after: next` for the next page. Each page reflects the committed rows at
-read time. An open receipt has `charged_cents: nil`. Labels can include
+and attribution for the authorized account. The page returns `:items` and
+`:cursor`. Pass a non-nil cursor as `:after`. Each page reflects the rows
+committed at read time. An open receipt has `charged_cents: nil`. Labels can include
 `model`, requested `tier`, host agent name and operation `kind`. The
 runtime omits missing or invalid labels and values over 64 UTF-8 bytes.
 
 Configure `thresholds: [80, 100]` on each account handle to receive the
-candidate `[:exagent, :spend_budget, :threshold]` Telemetry event when
+candidate `[:exagent, :usage_limits, :budget, :threshold]` Telemetry event when
 settled charges reach those percentages of the ceiling. The comparison
 uses the charged receipt's window and the ceiling active at observation.
 Each account claims a threshold once per window, including across
 PostgreSQL replicas. Telemetry delivery is best effort. Use the
-`[:exagent, :spend_budget, :settlement]` event to observe charged cents,
+`[:exagent, :usage_limits, :budget, :settlement]` event to observe charged cents,
 known subtotals and coverage. See `ExAgent.Telemetry`.
 
 #### Isolate budget database connections

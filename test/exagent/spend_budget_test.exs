@@ -94,8 +94,8 @@ defmodule ExAgent.SpendBudgetTest do
 
     budget = Budget.new(adapter: {Ledger, name}, reservation_cents: 2)
     ref = make_ref()
-    settlement = [:exagent, :spend_budget, :settlement]
-    threshold = [:exagent, :spend_budget, :threshold]
+    settlement = [:exagent, :usage_limits, :budget, :settlement]
+    threshold = [:exagent, :usage_limits, :budget, :threshold]
 
     :ok =
       :telemetry.attach_many(

@@ -62,7 +62,7 @@ defmodule ExAgent.SpendBudgetPostgresTest do
     assert :ok = Budget.reconcile(budget(ledger), "legacy", cents)
     assert {:ok, []} = Postgres.pending(ledger)
 
-    assert {:ok, %{entries: [%{id: "legacy", charged_cents: ^cents, labels: %{}}], next: nil}} =
+    assert {:ok, %{items: [%{id: "legacy", charged_cents: ^cents, labels: %{}}], cursor: nil}} =
              Postgres.statement(ledger, [])
 
     assert [[^held]] =
@@ -183,17 +183,17 @@ defmodule ExAgent.SpendBudgetPostgresTest do
     assert :ok = Postgres.reserve(ledger, request("c", 10), @timeout)
     assert :ok = Postgres.settle(ledger, "c", :unused, @timeout)
 
-    assert {:ok, %{entries: [first], next: "a"}} = Postgres.statement(ledger, limit: 1)
+    assert {:ok, %{items: [first], cursor: "a" = cursor}} = Postgres.statement(ledger, limit: 1)
     assert first.id == "a"
     assert first.labels == %{"kind" => "model", "tier" => "flex", "model" => model}
     assert first.held_cents == 0.00001
     assert first.charged_cents == nil
     assert first.window_start <= first.reserved_at
 
-    assert {:ok, %{entries: [%{id: "c", labels: %{}, charged_cents: 0}], next: nil}} =
-             Postgres.statement(ledger, limit: 1, after: "a")
+    assert {:ok, %{items: [%{id: "c", labels: %{}, charged_cents: 0}], cursor: nil}} =
+             Postgres.statement(ledger, limit: 1, after: cursor)
 
-    assert {:ok, %{entries: [], next: nil}} = Postgres.statement(ledger, after: "c")
+    assert {:ok, %{items: [], cursor: nil}} = Postgres.statement(ledger, after: "c")
   end
 
   test "replicas claim each percent once for the original window" do
@@ -208,7 +208,7 @@ defmodule ExAgent.SpendBudgetPostgresTest do
     :ok =
       :telemetry.attach(
         ref,
-        [:exagent, :spend_budget, :threshold],
+        [:exagent, :usage_limits, :budget, :threshold],
         &__MODULE__.threshold/4,
         {self(), account}
       )

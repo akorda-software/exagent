@@ -364,8 +364,15 @@ defmodule ExAgent.UsageLimits.Budget do
       _ ->
         Task.Supervisor.start_child(ExAgent.TaskSupervisor, fn ->
           case submit(config, id, outcome, CallTimeout.deadline(config.timeout)) do
-            :ok -> report_settlement(permit, outcome)
-            _ -> Telemetry.execute([:spend_budget, :settlement, :unconfirmed], %{count: 1}, %{})
+            :ok ->
+              report_settlement(permit, outcome)
+
+            _ ->
+              Telemetry.execute(
+                [:usage_limits, :budget, :settlement, :unconfirmed],
+                %{count: 1},
+                %{}
+              )
           end
         end)
     end
@@ -402,7 +409,7 @@ defmodule ExAgent.UsageLimits.Budget do
       end
 
     Telemetry.execute(
-      [:spend_budget, :settlement],
+      [:usage_limits, :budget, :settlement],
       Map.merge(%{count: 1}, Map.merge(measurements, amounts)),
       Map.merge(metadata, %{outcome: kind, coverage: coverage})
     )
@@ -424,7 +431,7 @@ defmodule ExAgent.UsageLimits.Budget do
   @doc false
   def threshold_crossed(account, window_start, threshold, charged, limit) do
     Telemetry.execute(
-      [:spend_budget, :threshold],
+      [:usage_limits, :budget, :threshold],
       %{
         count: 1,
         charged_cents: Money.from_microcents(charged),

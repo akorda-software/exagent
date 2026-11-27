@@ -19,8 +19,9 @@ approval across restarts. Start with one function call; every other layer is opt
 - Delegation, shared-state sessions and durable workflows.
 - Agent Skills, MCP tools, `:telemetry` and optional OpenTelemetry.
 - Recorded model fixtures and `mix exagent.eval` gates for evaluations in CI.
-- Stock [ReqLLM](https://hex.pm/packages/req_llm) for OpenAI, Anthropic and
-  OpenRouter, and a deterministic test model for offline tests.
+- Stock ReqLLM with qualified profiles for OpenAI, Anthropic, OpenRouter and
+  Google Gemini, plus a deterministic model for offline tests.
+  [Supported provider profiles](docs/guides/support.md) · [ReqLLM](https://hex.pm/packages/req_llm)
 
 ## Installation
 

@@ -41,6 +41,12 @@ como una caída interna del backend o sus logs explícitos siguen bajo la
 política de diagnósticos del host. Al actualizar ReqLLM, verificar el orden
 de cierre y los marcadores con `test/exagent/req_llm_stream_test.exs`.
 
+## Velocidad de Anthropic Messages
+
+El encoder oficial de Messages de ReqLLM 1.31.0 carece del campo de envío
+`speed`. La configuración de ExAgent lo rechaza como opción desconocida.
+Para exponerlo, primero cualificar el campo en una versión oficial de ReqLLM.
+
 ## Fases SSE y citas de OpenAI Responses
 
 ReqLLM 1.31 etiqueta los deltas cuando recibe la fase del ítem a tiempo.

@@ -81,7 +81,7 @@ defmodule ChatHost.Agents.Chat do
 
   def catalog_lock do
     opts = Agents.server_options({"catalog-lock", nil})
-    {opts[:continuation].definition, opts[:continuation_catalog]}
+    {opts[:continuation].definition, opts[:catalog]}
   end
 
   defp binding(namespace, agent) do
