@@ -18,6 +18,7 @@ defmodule ExAgent.Continuation.Transition.Inbox do
     Deferral,
     Frame,
     Outcome,
+    OutcomeReservation,
     Record,
     Retry
   }
@@ -124,6 +125,7 @@ defmodule ExAgent.Continuation.Transition.Inbox do
            part.tool_call_id === intent["call_id"] and
              part.tool_name === intent["payload"]["tool_name"] and
              Atom.to_string(part.status) == p["outcome"]["status"],
+         :ok <- retained_result(part, source),
          runtime = e["progress"]["runtime"],
          {:ok, run_id, request} <- Retry.location(e, p["effect_id"]),
          call_id = part.tool_call_id,
@@ -132,7 +134,7 @@ defmodule ExAgent.Continuation.Transition.Inbox do
            Frame.node(runtime, run_id),
          runtime =
            Frame.put_node(runtime, run_id, put_in(node, ["outcomes", call_id], p["result"])),
-         :ok <- Frame.validate(runtime) do
+         :ok <- validate_supply_frame(runtime, source) do
       r =
         Checkpoints.save_outcome(r, %{
           "effect_id" => p["effect_id"],
@@ -148,12 +150,44 @@ defmodule ExAgent.Continuation.Transition.Inbox do
           true -> "ready"
         end
 
-      {:ok, put_in(r, ["execution", "state"], state)}
+      with :ok <- supplied_capacity(r, run_id, state, source),
+           do: {:ok, put_in(r, ["execution", "state"], state)}
     else
       {:error, _} = error -> error
       _ -> {:error, :invalid_command}
     end
   end
+
+  defp retained_result(
+         %{payload_omitted: %{"boundary" => "tool_return", "bytes" => bytes, "limit" => limit}},
+         :host
+       ),
+       do: {:error, {:invalid_result, ExAgent.Retention.error(:tool_return, bytes, limit)}}
+
+  defp retained_result(_, _), do: :ok
+
+  defp validate_supply_frame(runtime, source) do
+    case Frame.validate(runtime) do
+      {:error, :invalid_continuation_frame} = error when source == :host ->
+        if byte_size(Jason.encode!(runtime)) > Record.max_bytes(),
+          do: {:error, :record_limit},
+          else: error
+
+      result ->
+        result
+    end
+  end
+
+  defp supplied_capacity(r, run_id, state, :host) when state in ["pending", "ready"] do
+    limit = Map.get(r["execution"]["progress"], "checkpoint_command_limit", Record.max_bytes())
+
+    case OutcomeReservation.check_supplied_result(r, run_id, limit) do
+      {:error, reason} -> {:error, {:invalid_result, reason}}
+      :ok -> :ok
+    end
+  end
+
+  defp supplied_capacity(_, _, _, _), do: :ok
 
   # A decision is per call and never terminal: the run is ready once nothing
   # is open. Plain approve/deny keep the 2.x three-key payload; an edit adds

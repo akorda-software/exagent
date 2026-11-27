@@ -42,7 +42,10 @@ Callers matching `:capture_history_unavailable` or
 When the journal provides no prompt, the new error identifies its absence.
 Existing case and fixture files load with the same formats. The Store
 requires no database migration. Upgrade owners that can reset persisted
-conversation history before enabling retention.
+conversation history before enabling retention. A history reset clears
+the opt-in body and leaves intent payloads in the execution journal
+until the next confirmed turn or subject erasure.
+[Reset behavior](durability-and-approvals.md#reset-history-after-a-failed-turn)
 [Capture recipe](testing.md#capture-a-persisted-turn-for-ci)
 
 ### Offer Ash actions with durable approval
@@ -1919,11 +1922,33 @@ Igniter for hosts that do not declare the dependency.
 
 For older generated hosts, merge the current `approval_notifier/0`,
 `pubsub/0` and `authorize/3` hooks into `Agents` and the waiting state into
-`ChatLive.Show` before running the task. The inbox uses the existing worker
-for delivery. To send notices from an older background worker, merge the
-current worker's `perform/1` wrapper. Apply the same host review policy to
-custom endpoints that submit decisions.
+`ChatLive.Show` before running the task. The generator stops and names
+these hooks if it cannot find the starter's chat decision guard or notifier
+wiring. Keep custom chat policy in the guard's fallback branch.
+
+The inbox uses the existing workers for delivery. For a named Oban
+instance, grant `{Worker, requester_namespace, oban_name}` using the name
+passed to `Jobs.Durable.new/3` when starting its jobs. Two-element grants
+continue to use the default Oban instance. In an inbox already generated,
+merge the current `Agents.Approvals` source to use the job's Repo and
+instance and skip pages without pending requests. To send notices from an
+older background worker, merge the current worker's `perform/1` wrapper.
+Apply the same host review policy to custom endpoints that submit decisions.
 [Inbox setup](getting-started.md#generate-an-approvals-inbox)
+
+### Handle deferred result retention errors
+
+Handle `{:error, {:invalid_result, {:retention_limit_exceeded, details}}}`
+and `{:error, {:invalid_result, :record_limit}}` when supplying a deferred
+result through the continuation or Server API. Retry the same pending call
+with a smaller result or a reference the tool can consume. C7 preserves the
+revision and records no receipt for the rejected value.
+
+New Frame3 pauses record a configured `:max_checkpoint_bytes` for the
+checkpoint estimate. For a saved pause without that field, the estimate
+uses the Store limit. A custom budget missing from the record is checked
+by the writer on resume. Committed receipts still replay. No database
+migration is required.
 
 ### Lock durable agent definitions before deployment
 

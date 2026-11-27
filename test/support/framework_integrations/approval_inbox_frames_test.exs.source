@@ -4,6 +4,7 @@ defmodule ChatHostWeb.ApprovalInboxFramesTest do
   import Phoenix.LiveViewTest
   alias ChatHost.{AccountsFixtures, Agents, Chat, Repo}
   alias ChatHost.Agents.{Approvals, ResumeWorker}
+  alias ChatHost.Chat.Conversation
   alias ExAgent.{Continuation, Conversations, Event, PubSub, Server, UsageLimits.Budget}
 
   defmodule HostChat do
@@ -113,6 +114,47 @@ defmodule ChatHostWeb.ApprovalInboxFramesTest do
     conn = log_in_user(build_conn(), reviewer)
     refute html_response(get(conn, ~p"/approvals"), 200) =~ "Unregistered note"
     assert_error_sent 404, fn -> get(conn, Approvals.review_path(request)) end
+  end
+
+  test "the inbox advances past pages of completed runs", %{scope: scope} do
+    namespace = Agents.namespace(scope)
+    reviewer_scope = %{scope | user: AccountsFixtures.user_fixture()}
+    configure(:exagent_review_namespaces, %{Agents.namespace(reviewer_scope) => [namespace]})
+    store = Agents.store(namespace)
+    agent = Agents.Chat.agent(namespace)
+    done = %{agent | model: %ExAgent.Models.Test{script: ["Done"]}}
+
+    call = %ExAgent.Message.Part.ToolCall{
+      tool_name: "review_note", tool_call_id: "pending", args: %{"note" => "Still pending"}
+    }
+
+    waiting = %{agent | model: %ExAgent.Models.Test{script: [{:tool_calls, [call]}]}}
+
+    for number <- 1..62 do
+      id = "00000000-0000-4000-8000-" <> String.pad_leading(Integer.to_string(number), 12, "0")
+      Repo.insert!(%Conversation{id: id, owner_id: namespace, title: "Review test"})
+      config = Map.merge(Agents.Chat.continuation(namespace, done), %{store: store, id: id})
+      assert {:ok, %{status: :succeeded}} = ExAgent.run(done, "Start", continuation: config)
+    end
+
+    assert {:ok, %{items: ordered, cursor: nil}} = Continuation.list_runs(store, limit: 62)
+    first = Enum.fetch!(ordered, 20).id
+    last = Enum.fetch!(ordered, 61).id
+
+    for id <- [first, last] do
+      config = Map.merge(Agents.Chat.continuation(namespace, waiting), %{store: store, id: id})
+      assert {:ok, %{status: :paused}} = ExAgent.run(waiting, "Review", continuation: config)
+    end
+
+    assert {:ok, %{items: closed, cursor: cursor}} = Continuation.list_runs(store, limit: 20)
+    assert is_binary(cursor) and length(closed) == 20
+    assert Enum.all?(closed, &(&1.pending == 0))
+
+    assert {:ok, [%{request: %{id: ^first}}], cursor} =
+      Approvals.page(reviewer_scope, namespace, nil)
+    assert is_binary(cursor)
+    assert {:ok, [%{request: %{id: ^last}}], nil} =
+      Approvals.page(reviewer_scope, namespace, cursor)
   end
 
   test "renders and resolves child pauses using the root revision", %{scope: scope} do

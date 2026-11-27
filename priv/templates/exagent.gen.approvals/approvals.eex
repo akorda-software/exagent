@@ -31,11 +31,14 @@ defmodule <%= @host %>.Agents.Approvals do
   defp principal(_), do: nil
 
   defp source(requester) when is_binary(requester),
-    do: %{store: Agents.store(requester), requester: requester, label: requester, delivery: :chat}
+    do: %{store: Agents.store(requester), repo: Agents.repo(), requester: requester,
+      label: requester, delivery: :chat}
 
-  defp source({worker, requester}) do
-    jobs = Durable.new(worker, requester)
-    %{store: Durable.store(jobs), requester: requester,
+  defp source({worker, requester}), do: source({worker, requester, Oban})
+
+  defp source({worker, requester, oban}) do
+    jobs = Durable.new(worker, requester, oban: oban)
+    %{store: Durable.store(jobs), repo: jobs.repo, requester: requester,
       label: "#{requester} · #{inspect(worker)}", delivery: {:job, worker, jobs}}
   end
 
@@ -76,11 +79,14 @@ defmodule <%= @host %>.Agents.Approvals do
   def notify_reviewers(_requester, _notice), do: :ok
 
   def page(scope, namespace, cursor) do
-    with {:ok, source} <- authorized_source(scope, namespace),
-         {:ok, %{items: runs, cursor: next}} <-
+    with {:ok, source} <- authorized_source(scope, namespace), do: page(source, cursor)
+  end
+
+  defp page(source, cursor) do
+    with {:ok, %{items: runs, cursor: next}} <-
            Continuation.list_runs(source.store, limit: @page_size, after: cursor),
          {:ok, entries} <- pending_page(source, runs) do
-      {:ok, entries, next}
+      if entries == [] and next, do: page(source, next), else: {:ok, entries, next}
     end
   end
 
@@ -215,9 +221,9 @@ defmodule <%= @host %>.Agents.Approvals do
 
   def resolve(scope, request, params) do
     with {:ok, source} <- authorized_source(scope, request.namespace),
-         :ok <- check_queue(),
+         :ok <- check_queue(source),
          {:ok, run} <- current_run(source, request) do
-      repo = Agents.repo()
+      repo = source.repo
       opts = [actor: scope, authorize: exact_authorizer(request)]
 
       case repo.transact(fn ->
@@ -244,9 +250,11 @@ defmodule <%= @host %>.Agents.Approvals do
     end
   end
 
-  defp check_queue do
-    if Oban.config().repo == Agents.repo(), do: :ok, else: {:error, :oban_repo_mismatch}
+  defp check_queue(%{delivery: :chat, repo: repo}) do
+    if Oban.config().repo == repo, do: :ok, else: {:error, :oban_repo_mismatch}
   end
+
+  defp check_queue(%{delivery: {:job, _, _}}), do: :ok
 
   defp current_run(source, request) do
     with true <- admitted?(source, request.id),

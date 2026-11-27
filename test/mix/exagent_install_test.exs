@@ -204,6 +204,37 @@ defmodule ExAgent.InstallTest do
              |> Igniter.Test.apply_igniter()
   end
 
+  test "approval generation diagnoses partially merged chat decision hooks" do
+    generated =
+      test_project(app_name: :chat_host, files: skeleton())
+      |> compose_task("exagent.install", [])
+      |> apply_igniter!()
+      |> compose_task("exagent.gen.live", ["Chat"])
+      |> apply_igniter!()
+
+    path = "lib/chat_host/agents.ex"
+    source = generated.assigns.test_files[path]
+
+    for {present, partial} <- [
+          {"operation in [:approve, :edit, :deny, :supply_result]",
+           "operation in [:supply_result]"},
+          {"if notifier = approval_notifier(), do: {notifier, bus}, else: bus", "bus"}
+        ] do
+      changed = String.replace(source, present, partial)
+      assert changed != source
+
+      generated
+      |> Igniter.update_file(path, &Rewrite.Source.update(&1, :content, changed))
+      |> compose_task("exagent.gen.approvals", [])
+      |> assert_has_issue(
+        &String.starts_with?(
+          &1,
+          "ChatHost.Agents needs the approval inbox hooks from the current installer"
+        )
+      )
+    end
+  end
+
   test "background generation emits a replay suite, registers its worker and preserves edits" do
     initial =
       test_project(

@@ -301,8 +301,9 @@ error.
 For Eval capture, `:retain_failed_turn` keeps the already journaled prompt,
 model replies and tool returns in the failed record's diagnostic body. The
 accepted conversation still rolls back. A withheld return or stream veto
-keeps no rejected body. Resetting history, starting the next turn or deleting
-the record clears this evidence.
+keeps no rejected body. Restarting the owner preserves stored diagnostics.
+A confirmed new turn replaces the previous execution journal. Erasing the
+subject removes the journal once its effects can be cleared.
 [Capture a persisted turn](testing.md#capture-a-persisted-turn-for-ci)
 
 Agent, Flow, Composition and durable Jobs renew while the current owner holds
@@ -361,6 +362,22 @@ ordinary recovery path.
 For a workflow step, only the sequence owner or the registered live Flow
 branch for the current attempt can certify its admission refusal. The
 Writer also checks the step cursor, earlier effects and worker drain.
+
+### Reset history after a failed turn
+
+`Server.reset/2` clears the conversation and the opt-in
+`failure_evidence` body. The execution journal can still contain prompts and
+tool returns in model request data and arguments in tool intents. C7 keeps
+that evidence until the next confirmed turn replaces the journal or the
+record is erased. Effects awaiting reconciliation or acknowledgement can
+prevent either operation. Read the journal only with host-authorized diagnostics.
+
+```elixir
+:ok = ExAgent.Server.reset(server)
+{:ok, %{record: record}} = ExAgent.Server.continuation(server, diagnostics: true)
+Map.has_key?(record["execution"]["progress"], "failure_evidence")
+# => false
+```
 
 ### Bind guardrails to a continuation
 
@@ -680,6 +697,18 @@ and keeps the effect confirmed. A different result for the same call returns
 the original receipt, even after other items of the inbox were decided.
 A result past the run's deadline returns `{:error, :expired}`.
 `Server.supply_result/4` does the same for a Server's continuation.
+
+An oversized value returns
+`{:error, {:invalid_result, {:retention_limit_exceeded, details}}}` with
+`details.boundary` set to `:tool_return` or `:checkpoint`. An overflow of
+the journal's hard limit returns `{:error, {:invalid_result, :record_limit}}`.
+The request remains pending at the same revision. Supply a smaller value or
+a reference the tool can consume. For the checkpoint estimate the Store uses
+the paused writer's limit, the persisted batch and the writer's next model
+outcome reservation. The estimate precedes result hooks, context preparation
+and future replies. A resumed writer still applies its own limits as it
+advances. For older pauses saved without a writer limit, the return slot
+and the Store limit apply when supplying the result.
 
 A delegated Frame3 approval or deferral appears in the root inbox. Keep the
 item for the root conversation and use its `:definition` to resolve the

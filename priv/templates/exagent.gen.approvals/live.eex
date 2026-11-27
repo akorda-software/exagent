@@ -70,6 +70,9 @@ defmodule <%= @web %>.ApprovalLive do
   defp feedback(:expired), do: {:alert, "This request has expired."}
   defp feedback(:invalid_decision), do: {:alert, "Check the submitted values and try again."}
   defp feedback({:invalid_args, _}), do: feedback(:invalid_decision)
+  defp feedback({:invalid_result, {:retention_limit_exceeded, _}}), do: feedback({:invalid_result, :record_limit})
+  defp feedback({:invalid_result, :record_limit}),
+    do: {:alert, "The result exceeds the storage limit. Submit a smaller result or an external reference."}
   defp feedback({:invalid_result, _}), do: feedback(:invalid_decision)
   defp feedback(_), do: {:alert, "The review is unavailable. Refresh the inbox and try again."}
 
@@ -92,7 +95,7 @@ defmodule <%= @web %>.ApprovalLive do
           </label>
         </form>
         <button :if={@namespace} type="button" phx-click="refresh">Refresh inbox</button>
-        <p :if={@namespace && @entries == [] && !@feedback}>No pending requests on this page.</p>
+        <p :if={@namespace && @entries == [] && !@feedback}>No pending requests.</p>
       </section>
 
       <article :for={entry <- @entries} id={"request-" <> entry.request.operation_id}

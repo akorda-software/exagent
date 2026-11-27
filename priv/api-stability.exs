@@ -547,8 +547,8 @@
           [
             stability: :stable,
             arities: [4],
-            candidate_variants: [:mcp_input_required, :mcp_input_responses, :timer_due,
-             :timer_input_not_supported]
+            candidate_variants: [:mcp_input_required, :mcp_input_responses,
+             :supplied_result_retention, :timer_due, :timer_input_not_supported]
           ]},
          {:type, :admin_reply, 0, [stability: :stable]},
          {:type, :continuation_reference, 0, [stability: :stable]},

@@ -13,6 +13,7 @@ defmodule ChatHostWeb.ApprovalInboxJobTest do
   alias ExAgent.{Continuation, Jobs.Durable}
 
   @endpoint ChatHostWeb.Endpoint
+  @review_queue __MODULE__.ReviewQueue
 
   test "a generated background job wakes from its review without creating a chat job" do
     :ok = Sandbox.mode(Repo, :auto)
@@ -51,4 +52,44 @@ defmodule ChatHostWeb.ApprovalInboxJobTest do
 
     assert Repo.aggregate(from(row in "exagent_background_receipts", where: row.reference == ^reference), :count) == 1
   end
+
+  test "a reviewed background job wakes on its configured named Oban instance" do
+    :ok = Sandbox.mode(Repo, :auto)
+    on_exit(fn -> Sandbox.mode(Repo, :manual) end)
+    config = Application.fetch_env!(:chat_host, Oban)
+    start_supervised!({Oban, Keyword.put(config, :name, @review_queue)})
+
+    requester_ns = Agents.namespace(Scope.for_user(AccountsFixtures.user_fixture()))
+    scope = Scope.for_user(AccountsFixtures.user_fixture())
+    previous = Application.fetch_env!(:chat_host, :exagent_review_namespaces)
+    Application.put_env(:chat_host, :exagent_review_namespaces,
+      %{Agents.namespace(scope) => [{Worker, requester_ns, @review_queue}]}
+    )
+    on_exit(fn -> Application.put_env(:chat_host, :exagent_review_namespaces, previous) end)
+
+    id = Durable.new_id()
+    jobs = Durable.new(Worker, requester_ns, oban: @review_queue)
+    assert {:ok, ^id} = Worker.start(jobs, id, "named-approval-" <> id)
+    assert %{snoozed: 1, failure: 0} =
+      Oban.drain_queue(@review_queue, queue: :exagent, with_safety: false)
+
+    assert {:ok, [request]} = Continuation.pending(Durable.store(jobs), id)
+    handler = {__MODULE__, id}
+    :ok = :telemetry.attach(handler, [:oban, :engine, :insert_job, :stop],
+      &__MODULE__.inserted_job/4, {self(), id})
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    assert {:ok, %{replayed: false}} =
+      Agents.Approvals.resolve(scope, request, %{"action" => "approve"})
+    assert_receive {:approval_job_inserted, @review_queue}
+    refute_receive {:approval_job_inserted, Oban}
+    assert %{success: 1, failure: 0} =
+      Oban.drain_queue(@review_queue, queue: :exagent, with_safety: false)
+    assert {:ok, %{status: :succeeded}} = Durable.status(jobs, id)
+  end
+
+  def inserted_job(_, _, %{conf: %{name: name}, job: %{args: %{"job_id" => id}}}, {pid, id}),
+    do: send(pid, {:approval_job_inserted, name})
+
+  def inserted_job(_, _, _, _), do: :ok
 end

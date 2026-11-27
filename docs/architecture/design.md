@@ -223,6 +223,7 @@ Variantes candidatas dentro de contratos estables:
 | Catálogo y C7 | `:catalog` en `Server.start_link/1`, decisiones, Judge, conciliación de modelo, retry y `use Jobs.Durable`. Incluye el catálogo posicional de `ExAgent.resume/3` y `resume_stream/3`, las proyecciones y diagnósticos del binding y las variantes del retry de lectura o preflight de modelo. |
 | Inspector C7 | Opción `:timeline` y proyección del mismo nombre en `Continuation.get/3`, incluida la ruta de delegación y las filas de pausas de hijos Frame3. |
 | Pausas de delegados C7 | `:delegation_path` en solicitudes, autorizaciones y recibos, la extensión `:delegated_continuation_pause` en eventos y la correlación de la interrupción AG-UI con la actividad del hijo. |
+| Resultados diferidos C7 | La variante `:supplied_result_retention` de `Continuation.supply_result/4` identifica excesos de retención que dejan la solicitud pendiente. |
 
 | Catálogo MCP fijado | `:pinned`, `:on_drift` y `:connect_on_start` en `MCP.Client`, la comprobación de `reconnect/1`, el diagnóstico `:mcp_catalogue_drift`, su evento y `--check-mcp-lock` de Doctor. |
 
@@ -1562,11 +1563,15 @@ El candidato `mix exagent.gen.approvals` añade al host un LiveView en la
 sesión autenticada del chat. El host concede ámbitos explícitos a cada
 revisor. `authorize/3` exige un revisor distinto del solicitante y devuelve
 el actor que guarda C7. Al instalar la bandeja, el chat delega las
-decisiones humanas en ella. Cada formulario conserva el ítem leído y su
+decisiones humanas en ella. El generador exige el guard del instalador en
+`Agents.authorize/3` y los hooks del notificador antes de escribir la bandeja.
+Las páginas avanzan por lotes de cabeceras hasta presentar pendientes
+admitidos o llegar al fin del ámbito. Cada formulario conserva el ítem leído y su
 revisión. El autorizador coteja esa revisión dentro de la mutación C7 y
 el Store arbitra por CAS. Solo la decisión que deja el run listo encola
 la reanudación en la misma transacción PostgreSQL. El chat entrega la
-referencia exacta a su worker. Los jobs usan `Jobs.Durable.wake/2`.
+referencia exacta a su worker. Los jobs usan `Jobs.Durable.wake/2` en la
+instancia Oban de su concesión, con su Repo como frontera de la transacción.
 
 Los enlaces con `Phoenix.Token` ligan el ámbito, la vida del registro, el
 run, la revisión y el ítem. El GET comprueba vigencia y permisos de lectura.
@@ -2472,7 +2477,13 @@ con `Recovery.Policy.new/2`. Las mutaciones usan los comandos y recibos C7.
 el índice parcial de PostgreSQL
 proyectan la primera fecha de cada bandeja. El Store lee la hora y compara
 el plazo dentro del CAS de suministro y de vencimiento. `supply_result/4`
-acepta un resultado nuevo antes del plazo. El comando autorizado
+acepta un resultado nuevo antes del plazo. El CAS rechaza el valor si el
+slot de retorno lo omitiría, si supera el límite del diario o si no cabe
+en la proyección del siguiente checkpoint de modelo. La pausa Frame3
+conserva el límite del escritor. La proyección usa la reserva de uso y
+delegaciones del escritor sobre los retornos ya disponibles. Los hooks,
+las decisiones siguientes y las respuestas futuras pueden cambiar el
+presupuesto. Los acuses confirmados conservan su replay. El comando autorizado
 `:wake_timer` confirma un resultado local `:not_executed` desde el plazo
 en adelante. El run queda listo cuando se cierra el último elemento.
 La revisión y la identidad del diario cercan a réplicas concurrentes.
@@ -2649,7 +2660,7 @@ del Server conserva la valla `:superseded`.
 | `get(store, id, diagnostics: false)` | Lee metadatos, efectos y referencias `:definition`, `:policy` y `:handoff_policies` de una revisión. `diagnostics: true` incluye el cuerpo en `:record` | `{:ok, run_details}` |
 | `decide(store, %ApprovalRequest{}, decisión, actor:, authorize:, tool:)` | `:approve`, `{:approve, args: map}` (edición; exige `tool:`), `:deny`, `{:deny, message: texto}` o `:cancel` (solo si su aprobación sigue en el run vigente); antes de autorizar comprueba la solicitud frente al registro vigente | `admin_reply` |
 | `decide(store, id, :cancel \| :expire, opts)` | Forma por ID: `record_id`, `revision`, `operation_id`, `actor`, `authorize` | `admin_reply` |
-| `supply_result(store, %DeferredCall{}, {estado, contenido}, actor:, authorize:, tool:)` | Resultado de una diferida (`succeeded`, `failed`, `denied`, `not_executed`); no ejecuta el callable; tras la fecha límite, `:expired` | `admin_reply` |
+| `supply_result(store, %DeferredCall{}, {estado, contenido}, actor:, authorize:, tool:)` | Resultado de una diferida (`succeeded`, `failed`, `denied`, `not_executed`); no ejecuta el callable; tras la fecha límite, `:expired`; un exceso de retención devuelve `{:invalid_result, motivo}` | `admin_reply` |
 | `supply_result(store, %DeferredCall{}, {:input, responses}, actor:, authorize:, tool:)` | Respuestas de formulario MCP validadas por ID y schema. Guarda el recibo bajo CAS y deja lista la siguiente ronda. Vencida la diferida devuelve `:expired` | `admin_reply` |
 | `retry_checkpoint(store, token)` | Reaplica exactamente la transición de datos fallida | igual que `Store.transition` |
 | `recover(store, id, opts)` | Revoca un claim con el lease vencido. Exige `record_id` y `revision` de `get/2`, `operation_id` de la escritura, `actor` y `authorize`. Vencido el plazo cierra las diferidas como `expire` | intents sin resolver → `uncertain`; si no → `expired`, `pending` (diferida abierta) o `ready` |
@@ -3571,7 +3582,10 @@ devuelven `{:unsupported, :deferred_tool}`. `:retain_failed_turn` permite
 conservar la evidencia del último checkpoint de un agente raíz fallido
 bajo el diagnóstico C7. La conversación vuelve a su prefijo aceptado.
 El cierre atómico valida la evidencia contra el checkpoint y respeta el
-límite de retención. La captura también liga las respuestas que sobreviven
+límite de retención. El reset quita ese cuerpo optativo. El dueño puede
+reiniciarse conservando el diagnóstico y los intents. El siguiente turno
+confirmado o el borrado pueden retirar el diario cuando C7 permite el cierre.
+La captura también liga las respuestas que sobreviven
 en peticiones posteriores con sus huellas originales. Un veto de streaming
 y un retorno ocultado mantienen
 sus certificados sin entregar el cuerpo. Las respuestas purgadas y los
@@ -4268,6 +4282,29 @@ Reabrir uno exige una entrada en el registro de decisiones.
   con negativos de argumentos truncados y reducción de dos llamadas a
   una. El comando se añade sin migración de datos o configuración.
   [Guía](../guides/troubleshooting.md#qualify-a-model-endpoint)
+
+### 2026-11-27 — Correcciones de QA-w40 (ola 41)
+
+- El generador de bandeja exige los hooks actuales en `Agents`, incluido
+  el guard de las cuatro decisiones del chat. Una fusión parcial bloquea
+  la generación con instrucciones de reparación. Las páginas alcanzan los
+  pendientes detrás de runs cerrados. Una concesión de job admite el
+  nombre Oban y usa el Repo de ese job para confirmar y encolar.
+  [Migración](../guides/migration.md#enable-a-separate-reviewer-for-generated-chat)
+- El reset retira `failure_evidence` y conserva el diario de efectos de
+  C7. La guía precisa los cuerpos de intent que pueden sobrevivir.
+  Ejecutar su ejemplo comprueba reset, reinicio del dueño, siguiente turno
+  y borrado sobre ETS y PostgreSQL.
+  [Guía](../guides/durability-and-approvals.md#reset-history-after-a-failed-turn)
+- `supply_result/4` rechaza valores que perderían el retorno o excederían
+  el presupuesto conocido. El CAS conserva revisión, deferral y acuses
+  cuando el resultado no cabe. La estimación de una pausa nueva reutiliza
+  la reserva del siguiente checkpoint. Las pausas anteriores conservan la
+  validación del escritor al reanudar. El Store sigue en nivel 1.
+  [Migración](../guides/migration.md#handle-deferred-result-retention-errors)
+- Una prueba en el límite de 8 MiB confirma la diferida de un hijo y
+  omite solo el campo opcional `tool_resolution`. El recibo sin ese campo
+  se puede repetir y el retorno conserva su vínculo.
 
 ### 2026-11-27 — Pausas de hijos en el inspector (ola 40, P3)
 

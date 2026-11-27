@@ -942,6 +942,7 @@ defmodule ExAgent.Continuation.Record do
       e["state"] in @states and counter?(e["fence"]) and
       nullable_timestamp?(e["deadline_at"]) and nullable_timestamp?(e["expires_at"]) and
       is_map(e["progress"]) and Budget.valid?(e["progress"]["active_budget"]) and
+      checkpoint_command_limit?(e["progress"]) and
       FailureEvidence.valid?(e) and
       approvals?(e) and effects?(e["effects"]) and ExAgent.Continuation.Retry.valid?(e) and
       ExAgent.Continuation.ToolEvidence.bound_effect_controls3?(e["effects"]) and
@@ -950,6 +951,15 @@ defmodule ExAgent.Continuation.Record do
   end
 
   defp execution?(_, _), do: false
+
+  defp checkpoint_command_limit?(%{
+         "checkpoint_command_limit" => limit,
+         "runtime" => %{"frame_version" => 3}
+       }),
+       do: is_integer(limit) and limit in 1..@max_bytes
+
+  defp checkpoint_command_limit?(progress),
+    do: not Map.has_key?(progress, "checkpoint_command_limit")
 
   defp structural_progress_keys(progress) do
     optional = ~w(approvals effect_retries historical_retention_ack)

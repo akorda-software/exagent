@@ -61,6 +61,11 @@ defmodule ExAgent.Continuation.Writer.Settlement do
           {"checkpoint",
            put_in(progress, ["runtime", "children", run.run_id, "status"], "paused")}
         else
+          progress =
+            if limit = s.config[:max_checkpoint_bytes],
+              do: Map.put(progress, "checkpoint_command_limit", limit),
+              else: Map.delete(progress, "checkpoint_command_limit")
+
           {"pause", Budget.refund(progress, Checkpoints.elapsed(s))}
         end
 

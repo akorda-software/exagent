@@ -59,7 +59,7 @@ defmodule ExAgent.Continuation.Deferral do
 
   def wake_at(_), do: nil
 
-  def allow_supply(effect, now, :host) do
+  def allow_supply(effect, now, source) when source in [:host, :reconcile] do
     case wake_at(effect) do
       at when is_integer(at) and at <= now -> {:error, :timer_due}
       _ -> :ok

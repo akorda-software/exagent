@@ -10,6 +10,7 @@ defmodule ExAgent.EvalCaptureTest do
     Message,
     Retention,
     RunError,
+    Server,
     Store,
     Tool
   }
@@ -17,6 +18,7 @@ defmodule ExAgent.EvalCaptureTest do
   alias ExAgent.Eval.{Capture, Case}
   alias ExAgent.Message.{Part, Usage}
   alias ExAgent.Models.Test
+  alias ExAgent.Test.DocumentationSnippet
   alias Mix.Tasks.Exagent.Eval, as: EvalTask
   alias Mix.Tasks.Exagent.Eval.Capture, as: CaptureTask
 
@@ -48,6 +50,84 @@ defmodule ExAgent.EvalCaptureTest do
 
       scope = Store.scoped(store, ExAgent.Run.new_id("capture-source"))
       capture_failed(dir, scope, unquote(durability), unquote(failure))
+    end
+  end
+
+  for {backend, durability} <- [{:ets, :ephemeral}, {:postgres, :durable}] do
+    @tag backend
+    test "retained failure evidence follows the documented lifecycle on #{backend}" do
+      namespace = ExAgent.Run.new_id("capture-lifecycle")
+      backend = if unquote(backend) == :ets, do: :ets, else: {Store.Postgres, ExAgent.TestRepo}
+      scope = Store.scoped(backend, namespace)
+      config = continuation(scope, unquote(durability))
+      lookup = %{tool(fn _ -> @receipt end) | requires_approval: false}
+
+      call = %Part.ToolCall{
+        tool_name: lookup.name,
+        tool_call_id: @call,
+        args: %{"id" => @argument}
+      }
+
+      failed = [{:tool_calls, [call]}, @draft]
+
+      agent =
+        ExAgent.new(
+          model: %Test{script: failed ++ ["accepted"] ++ failed ++ failed},
+          tools: [lookup],
+          capabilities: [refund_guard(@draft)]
+        )
+
+      settings = Map.drop(config, [:store, :id])
+      opts = [agent: agent, namespace: namespace, store: scope, agent_id: config.id]
+      enabled = Keyword.put(opts, :continuation, Map.put(settings, :retain_failed_turn, true))
+      server = start_supervised!({Server, enabled})
+      fields = ["execution", "progress", "failure_evidence"]
+
+      assert {:error, %RunError{}} = Server.chat(server, @input)
+      assert {:ok, %{record: before}} = Continuation.get(scope, config.id, diagnostics: true)
+      evidence = get_in(before, fields)
+      assert Enum.all?([@input, @receipt, @argument, @draft], &(Jason.encode!(evidence) =~ &1))
+      assert {:ok, []} = Server.history(server)
+      assert {:ok, plain} = Continuation.get(scope, config.id, timeline: true)
+      refute Map.has_key?(plain, :record)
+
+      stop_supervised!({:exagent_server, config.id})
+      server = start_supervised!({Server, Keyword.put(opts, :continuation, settings)})
+      assert {:ok, %{record: ^before}} = Continuation.get(scope, config.id, diagnostics: true)
+      assert {:ok, []} = Server.history(server)
+      assert {:ok, %{output: "accepted"}} = Server.chat(server, "Next")
+      assert {:ok, after_next} = Store.load_record(scope, :agent, config.id)
+      refute Enum.any?([@input, @receipt, @argument, @draft], &(Jason.encode!(after_next) =~ &1))
+
+      stop_supervised!({:exagent_server, config.id})
+      server = start_supervised!({Server, enabled})
+      assert {:error, %RunError{}} = Server.chat(server, @input)
+
+      assert {:ok, %{record: failed_again}} =
+               Continuation.get(scope, config.id, diagnostics: true)
+
+      assert is_map(get_in(failed_again, fields))
+
+      snippet =
+        DocumentationSnippet.block(
+          "docs/guides/durability-and-approvals.md",
+          "### Reset history after a failed turn"
+        )
+
+      assert {false, bindings} = DocumentationSnippet.eval(snippet, server: server)
+      after_reset = Keyword.fetch!(bindings, :record)
+      journal = Jason.encode!(after_reset["execution"]["effects"])
+      assert Enum.all?([@input, @receipt, @argument], &(journal =~ &1))
+      refute Jason.encode!(after_reset) =~ @draft
+      assert {:ok, []} = Server.history(server)
+
+      assert {:error, %RunError{}} = Server.chat(server, @input)
+      assert {:ok, %{record: to_erase}} = Continuation.get(scope, config.id, diagnostics: true)
+      assert is_map(get_in(to_erase, fields))
+      stop_supervised!({:exagent_server, config.id})
+      assert {:ok, receipt} = Retention.erase(scope, config.id, [])
+      assert receipt[:journal] == :deleted
+      assert {:error, :not_found} = Store.load_record(scope, :agent, config.id)
     end
   end
 

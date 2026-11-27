@@ -26,6 +26,21 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   apps, write recovery, MCP approvals and a PostgreSQL upgrade from the
   published 2.3.0 TAR. The offline scorer accepts one submission per task.
 
+- The approvals generator checks the chat decision guard and notifier hooks
+  before installing the inbox. The generated inbox skips pages without
+  pending requests and supports named Oban instances for background workers.
+  [Migration](guides/migration.md#enable-a-separate-reviewer-for-generated-chat)
+
+- `Continuation.supply_result/4` rejects results that exceed the paused
+  return slot, the projected checkpoint budget, or the journal limit.
+  The same request remains open for a smaller result.
+  [Migration](guides/migration.md#handle-deferred-result-retention-errors)
+
+- The failed-turn capture guide describes which diagnostic bodies survive
+  a history reset. A new turn or subject erasure clears the old journal
+  when C7 allows it.
+  [Retention](guides/durability-and-approvals.md#reset-history-after-a-failed-turn)
+
 - Candidate `mix exagent.gen.approvals` generates an authenticated Phoenix
   inbox for pending approvals, deferred results and MCP inputs. A separate
   reviewer decides at an exact revision and the existing Oban worker

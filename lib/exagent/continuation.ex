@@ -1055,6 +1055,7 @@ defmodule ExAgent.Continuation do
   @doc candidate_variants: [
          :mcp_input_responses,
          :mcp_input_required,
+         :supplied_result_retention,
          :timer_due,
          :timer_input_not_supported
        ]
@@ -1094,11 +1095,19 @@ defmodule ExAgent.Continuation do
 
   A run that `:cancel` or `:expire` left `:uncertain` because an external
   deferral was open still accepts its result as evidence, and then ends
-  `:cancelled` or `:expired` with no `:continuation`. The result is stored with the tool's
-  `tool_return_bytes` retention. On the first resume, `after_tool_call` hooks
-  transform it before the result schema is checked. A mismatch finalizes the
-  confirmed result as a bounded `:tool_error`. The authorizer's target describes
-  the stored deferral. A webhook is one more actor whose signature the host verifies.
+  `:cancelled` or `:expired` with no `:continuation`. A result exceeding the
+  tool's saved return slot or the projected checkpoint capacity of a resumable
+  run returns `{:error, {:invalid_result, {:retention_limit_exceeded, details}}}`.
+  The Store's hard journal limit reports `{:error, {:invalid_result, :record_limit}}`.
+  Supply a smaller value or a result reference using the same pending call.
+  The projection uses the saved batch before output hooks, other decisions
+  or future model requests can change its size. For a pause without a saved
+  custom writer limit the projection uses the Store limit.
+
+  On the first resume, `after_tool_call` hooks transform the result before
+  its schema is checked. A mismatch finalizes the confirmed result as a
+  bounded `:tool_error`. The authorizer's target describes the stored
+  deferral. A webhook is one more actor whose signature the host verifies.
   """
   @spec supply_result(Store.scoped(), DeferredCall.t(), supplied(), keyword()) ::
           {:ok, admin_reply()} | {:error, term()}
@@ -1159,9 +1168,12 @@ defmodule ExAgent.Continuation do
              :supply_result,
              supply_target(record, call, intent, %{status: part.status, content: part.content})
            ) do
-      command(call.record_id, call.operation_id, "supply_result", actor_id, payload)
-      |> then(&Store.transition(store, :agent, call.id, expected!(record, call), &1))
-      |> reply(call.id, opts)
+      command = command(call.record_id, call.operation_id, "supply_result", actor_id, payload)
+
+      case Store.transition(store, :agent, call.id, expected!(record, call), command) do
+        {:error, :record_limit} -> {:error, {:invalid_result, :record_limit}}
+        result -> reply(result, call.id, opts)
+      end
     end
   end
 

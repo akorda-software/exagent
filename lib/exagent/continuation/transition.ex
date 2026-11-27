@@ -90,9 +90,12 @@ defmodule ExAgent.Continuation.Transition do
              Record.text?(command["record_id"]),
          true <- is_map(command["payload"]),
          true <- command["operation"] != "renew_lease" or Lease.request?(command["payload"]),
-         {:ok, bytes} <- Record.canonical(command),
-         true <- byte_size(bytes) <= Record.max_bytes() do
-      {:ok, command}
+         {:ok, bytes} <- Record.canonical(command) do
+      cond do
+        byte_size(bytes) <= Record.max_bytes() -> {:ok, command}
+        command["operation"] == "supply_result" -> {:error, :record_limit}
+        true -> {:error, :invalid_command}
+      end
     else
       _ -> {:error, :invalid_command}
     end

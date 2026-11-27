@@ -20,6 +20,81 @@ defmodule ExAgent.Continuation.OutcomeReservation do
   # A 4096-control-byte placeholder dominates actual Usage ETF <=4096 and its JSON
   # expansion in each ledger contribution, aggregate and model-response slot.
   defp reserve_outcome(projected, effect_id, {namespace, :agent, id} = key, limit, now) do
+    command = reserved_command(projected, effect_id, limit)
+    revision = projected["revision"]
+
+    with :ok <-
+           Retention.check(Checkpoint.token(namespace, id, revision, command), limit, :checkpoint),
+         {:ok, _} <- Transition.apply(projected, key, revision, command, now) do
+      :ok
+    end
+  end
+
+  # Size the next model checkpoint with the returns already present in the
+  # paused batch. The shadow data reuses the writer's usage and delegation
+  # reservation and never becomes a journal entry or an executable request.
+  def check_supplied_result(record, run_id, limit) do
+    runtime = record["execution"]["progress"]["runtime"]
+    node = Frame.node(runtime, run_id)
+    request = node["model_request_id"]
+    operations = runtime["scope"]["operations"]
+    child = runtime["children"][run_id]
+    snapshot = if child, do: child["snapshot"], else: record["snapshot"]
+
+    with %{} = operation <- Enum.find(operations, &(&1["id"] == ["model", request])),
+         {:ok, messages} <- Message.from_json(snapshot["message_history"]),
+         %Message.Response{} = response <- List.last(messages) do
+      parts =
+        for call <- Message.Response.tool_calls(response),
+            %Part.ToolReturn{} = part <- [Frame.outcome_evidence(node, call.tool_call_id)],
+            do: part
+
+      returned = %Message.Request{parts: parts, run_id: run_id, timestamp: response.timestamp}
+      snapshot = %{snapshot | "message_history" => Message.to_json(messages ++ [returned])}
+      model = "supply-preview-" <> request
+      node = %{node | "cursor" => "request", "model_request_id" => model, "outcomes" => %{}}
+
+      runtime =
+        runtime
+        |> Frame.put_node(run_id, node)
+        |> put_in(
+          ["scope", "operations"],
+          operations ++ [%{operation | "id" => ["model", model]}]
+        )
+
+      {runtime, snapshot} =
+        if child,
+          do: {put_in(runtime, ["children", run_id, "snapshot"], snapshot), record["snapshot"]},
+          else: {runtime, snapshot}
+
+      effect = %{
+        "state" => "running",
+        "intent" => %{"kind" => "model", "call_id" => model, "payload" => %{"run_id" => run_id}}
+      }
+
+      projected =
+        record
+        |> Map.put("snapshot", snapshot)
+        |> put_in(["execution", "progress", "runtime"], runtime)
+        |> put_in(["execution", "effects", model], effect)
+        |> put_in(["execution", "owner_id"], "owner-" <> String.duplicate("x", 22))
+        |> put_in(["execution", "attempt_id"], "attempt-" <> String.duplicate("x", 22))
+
+      [namespace, "agent", id] = record["key"]
+      command = reserved_command(projected, model, limit)
+
+      Retention.check(
+        Checkpoint.token(namespace, id, record["revision"], command),
+        limit,
+        :checkpoint
+      )
+    else
+      # A batch without model history can only be sized by the resumed writer.
+      _ -> :ok
+    end
+  end
+
+  defp reserved_command(projected, effect_id, limit) do
     usage =
       Usage.qualify(%Usage{
         input_tokens: 0,
@@ -99,14 +174,7 @@ defmodule ExAgent.Continuation.OutcomeReservation do
         }
       )
 
-    command = projected_outcome(projected, payload)
-    revision = projected["revision"]
-
-    with :ok <-
-           Retention.check(Checkpoint.token(namespace, id, revision, command), limit, :checkpoint),
-         {:ok, _} <- Transition.apply(projected, key, revision, command, now) do
-      :ok
-    end
+    projected_outcome(projected, payload)
   end
 
   # Use the same encoded width as a real command. The simulation must charge

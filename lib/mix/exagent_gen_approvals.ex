@@ -18,7 +18,7 @@ if Code.ensure_loaded?(Igniter) do
       agents = Module.concat(host, Agents)
 
       with {:ok, {i, source, ast}} <- ProjectModule.find_module(i, agents),
-           {:ok, _} <- Function.move_to_def(Zipper.subtree(ast), :approval_notifier, 0),
+           :ok <- chat_hooks(Zipper.subtree(ast)),
            {i, web_dir} when is_binary(web_dir) <- Install.module_directory(i, router) do
         generate(i, host, web, router, Path.dirname(source.path), web_dir)
       else
@@ -28,11 +28,47 @@ if Code.ensure_loaded?(Igniter) do
         :error ->
           Igniter.add_issue(
             i,
-            "#{inspect(agents)} needs the approval inbox hooks from the current installer"
+            "#{inspect(agents)} needs the approval inbox hooks from the current installer. " <>
+              "Merge approval_notifier/0, pubsub/0 and the decision guard in authorize/3 before generating."
           )
 
         {i, nil} ->
           Igniter.add_issue(i, "Could not find the Phoenix router #{inspect(router)}")
+      end
+    end
+
+    defp chat_hooks(ast) do
+      with {:ok, _} <- Function.move_to_def(ast, :approval_notifier, 0),
+           {:ok, pubsub} <- Function.move_to_def(ast, :pubsub, 0),
+           {:ok, _} <-
+             Function.move_to_function_call(Zipper.subtree(pubsub), :approval_notifier, 0),
+           {:ok, authorize} <- Function.move_to_def(ast, :authorize, 3, target: :at),
+           true <- review_guard?(authorize) do
+        :ok
+      else
+        _ -> :error
+      end
+    end
+
+    # Check the starter's gate, including all decision operations. An unrelated
+    # reference to the notifier inside authorize/3 does not secure the chat.
+    defp review_guard?(authorize) do
+      ast = authorize |> Zipper.node() |> Sourceror.to_string() |> Code.string_to_quoted!()
+
+      with {:def, _,
+            [
+              {:authorize, _, [{_, _, nil} = scope, {_, _, nil} = operation, {_, _, nil}]},
+              [do: {:if, _, [condition, [do: {:error, :unauthorized}, else: _]]}]
+            ]} <- ast do
+        expected =
+          quote do
+            approval_notifier() && unquote(scope) != :system &&
+              unquote(operation) in [:approve, :edit, :deny, :supply_result]
+          end
+
+        Macro.to_string(condition) == Macro.to_string(expected)
+      else
+        _ -> false
       end
     end
 

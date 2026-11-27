@@ -1,6 +1,7 @@
 defmodule ExAgent.ContinuationTreeTest do
   use ExUnit.Case, async: false
   alias ExAgent.{Continuation, Coordination, Permissions, Store, Tool}
+  alias ExAgent.Continuation.{Deferral, Record, Transition}
   alias ExAgent.Message.{Part, Response}
 
   defmodule BoundModel do
@@ -44,6 +45,178 @@ defmodule ExAgent.ContinuationTreeTest do
   setup do
     start_supervised!({Store.ETS, name: __MODULE__})
     %{store: Store.scoped({Store.ETS, __MODULE__}, "tree")}
+  end
+
+  for {backend, durability} <- [{:ets, :ephemeral}, {:postgres, :durable}],
+      {boundary, limit, size} <- [{:tool_return, nil, 2_000_000}, {:checkpoint, 85_000, 19_999}] do
+    @tag backend
+    test "a child deferral rejects an over-budget #{boundary} on #{backend} without settling it",
+         %{
+           store: store
+         } do
+      store =
+        case unquote(backend) do
+          :ets ->
+            store
+
+          :postgres ->
+            Store.scoped({Store.Postgres, ExAgent.TestRepo}, ExAgent.Run.new_id("tree-result"))
+        end
+
+      {agent, config, request, tool} =
+        pause_deferred_child(store, unquote(limit), unquote(durability))
+
+      assert_receive :child_deferred
+      assert {:ok, before} = Store.load_record(store, :agent, config.id)
+
+      options = [
+        actor: :host,
+        authorize: fn :host, :supply_result, _ -> {:ok, "reviewer"} end,
+        tool: tool
+      ]
+
+      assert {:error,
+              {:invalid_result, {:retention_limit_exceeded, %{boundary: unquote(boundary)}}}} =
+               Continuation.supply_result(
+                 store,
+                 request,
+                 {:succeeded, String.duplicate("x", unquote(size))},
+                 options
+               )
+
+      assert {:ok, ^before} = Store.load_record(store, :agent, config.id)
+      revision = request.revision
+      effect_id = request.deferral_id
+
+      assert {:ok, [%{revision: ^revision, deferral_id: ^effect_id}]} =
+               Continuation.pending(store, config.id)
+
+      assert {:ok, %{continuation: reference, replayed: false}} =
+               Continuation.supply_result(store, request, {:succeeded, "receipt"}, options)
+
+      assert {:ok, %{continuation: ^reference, replayed: true}} =
+               Continuation.supply_result(store, request, {:succeeded, "receipt"}, options)
+
+      assert {:ok, %{status: :succeeded, output: "parent done"}} =
+               ExAgent.resume(agent, reference, continuation: config)
+
+      refute_received :child_deferred
+    end
+  end
+
+  test "a delegated supply that reaches the record limit drops only its inspector field", %{
+    store: store
+  } do
+    {_, config, request, _} = pause_deferred_child(store, nil)
+    assert {:ok, record} = Store.load_record(store, :agent, config.id)
+    key = {store.namespace, :agent, config.id}
+    operation = request.operation_id
+    path = ["execution", "effects", request.deferral_id, "intent", "payload", "padding"]
+    record = put_in(record, path, "")
+
+    assert {:ok, payload, part, _} =
+             Deferral.supplied_payload(
+               record,
+               request.deferral_id,
+               request.deferred_hash,
+               :succeeded,
+               String.duplicate("r", 1_024)
+             )
+
+    command = %{
+      "record_id" => record["record_id"],
+      "operation" => "supply_result",
+      "operation_id" => operation,
+      "actor_id" => "reviewer",
+      "payload" => payload
+    }
+
+    apply = &Transition.apply(&1, key, record["revision"], command, record["updated_at"])
+    assert {:ok, %{record: projected, receipt: %{"tool_resolution" => field}}} = apply.(record)
+    assert field["effect_id"] == request.deferral_id
+
+    padding =
+      Record.max_bytes() - Record.cleanup_reserve_bytes(projected) -
+        byte_size(Jason.encode!(projected)) + 1
+
+    tight = put_in(record, path, String.duplicate("x", padding))
+    assert :ok = Record.validate(tight, key)
+    assert {:ok, %{record: committed, receipt: receipt, replayed: false}} = apply.(tight)
+    refute Map.has_key?(receipt, "tool_resolution")
+    assert committed["receipts"][operation] == receipt
+    assert committed["execution"]["state"] == "ready"
+
+    assert committed["execution"]["effects"][request.deferral_id]["outcome"]["status"] ==
+             "succeeded"
+
+    node =
+      ExAgent.Continuation.Frame.node(
+        committed["execution"]["progress"]["runtime"],
+        request.run_id
+      )
+
+    assert ExAgent.Continuation.Frame.outcome(node, request.call_id) == part
+
+    assert {:error, :record_limit} =
+             committed
+             |> put_in(["receipts", operation, "tool_resolution"], field)
+             |> Record.validate(key)
+
+    assert {:ok, %{record: ^committed, receipt: ^receipt, replayed: true}} = apply.(committed)
+    assert_receive :child_deferred
+    refute_received :child_deferred
+  end
+
+  defp pause_deferred_child(store, limit, durability \\ :ephemeral) do
+    owner = self()
+
+    tool =
+      Tool.new(
+        name: "child_deferred",
+        requires_deferral: true,
+        call: fn _, _ ->
+          send(owner, :child_deferred)
+          {:defer, %{}}
+        end
+      )
+
+    child =
+      ExAgent.new(
+        model: %ExAgent.Models.Test{
+          script: [{:tool_calls, [call(tool.name, "child-call")]}, "child done"]
+        },
+        tools: [tool]
+      )
+
+    delegate = Coordination.delegation_tool(child, name: "delegate", continuation: refs("child"))
+
+    root =
+      ExAgent.new(
+        model: %ExAgent.Models.Test{
+          script: [
+            {:tool_calls, [call(delegate.name, "parent-call", %{"prompt" => "child task"})]},
+            "parent done"
+          ]
+        },
+        tools: [delegate]
+      )
+
+    config =
+      Map.merge(refs("root"), %{
+        store: store,
+        id: "deferred",
+        durability: durability,
+        expires_at: nil,
+        lease_ms: 60_000
+      })
+
+    config = if limit, do: Map.put(config, :max_checkpoint_bytes, limit), else: config
+    assert {:ok, %{status: :paused}} = ExAgent.run(root, "parent task", continuation: config)
+
+    assert {:ok, [%Continuation.DeferredCall{} = request]} =
+             Continuation.pending(store, config.id)
+
+    {root, config, request, tool}
   end
 
   test "a delegate updated past the guard of ExAgent.new/1 raises, or fails before the child runs",

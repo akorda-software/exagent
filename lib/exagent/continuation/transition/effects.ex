@@ -233,7 +233,13 @@ defmodule ExAgent.Continuation.Transition.Effects do
         "result" => p["result"]
       }
 
-      Inbox.supply_result(r, supplied, now, ~w(succeeded tool_error failed denied not_executed))
+      Inbox.supply_result(
+        r,
+        supplied,
+        now,
+        ~w(succeeded tool_error failed denied not_executed),
+        :reconcile
+      )
     else
       {:error, _} = error -> error
       _ -> {:error, :invalid_reconciliation}
