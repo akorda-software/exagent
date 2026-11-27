@@ -192,7 +192,7 @@ excepciones de API candidata cubiertas por esta garantía.
 | Runtime y eventos | `Server`, `Server.Snapshot`, `AgentSupervisor`, `Conversations`, `Conversations.Registry`, `Runtime`, `PubSub`, `PubSub.Local`, `PubSub.None`, `PubSub.Phoenix`, `Event`, `Telemetry` | `Steering`, `Server.steer_run/3`, `Conversations.fork/3`, `Conversations.discard_fork/2`, `Server.regenerate/2`, `Server.regeneration_target/2`, eventos `:child_run_stopped` y `:job_started` |
 | Chat y transportes | `Chat`, `Chat.Reader`, `Chat.InputForm` | `Chat.SSE`, `Chat.AISDK`, `Chat.AGUI`, `Chat.AGUI.Input` |
 | Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy`, `Session.TurnPolicy.Initiative`, `Session.TurnPolicy.RoundRobin`, `Session.TurnPolicy.SupervisorPolicy`, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
-| Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`, `Jobs.Durable.recovery/2`, `Catalog`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Continuation.adopt/4`, `Continuation.census/2`, `Continuation.reconcile_tool/4`, `Retention`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Store.ContractCase`, `Store.agent_key_in_namespace?/2`, `Store.retention_subject/3`, `Store.Postgres.check_recovery_schema/1`, `Jobs.Durable.definition/1`, `Jobs.Durable.delivery_queue/2` |
+| Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`, `Jobs.Durable.recovery/2`, `Catalog`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Continuation.adopt/4`, `Continuation.census/2`, `Continuation.reconcile_tool/4`, `Retention`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Store.ContractCase`, `Store.agent_key_in_namespace?/2`, `Store.retention_subject/3`, `Store.Postgres.check_recovery_schema/1`, `Jobs.Durable.definition/1`, `Jobs.Durable.delivery_queue/2`, `Catalog.cast/1`, `Store.namespace/1` |
 | Contexto | `Memory`, `Memory.ETS`, `Memory.Postgres`, `Skill`, `Skills`, `Skills.Gate`, `Skills.Restore` | `Memory.erase_scope/2`, `Compaction`, `Compaction.Summary`, `Compaction.Memo`, `Compaction.ClearToolResults`, `Plan`, `Workspace`, `Workspace.Backend`, `Workspace.Directory`, `Workspace.Memory`, `Workspace.Results`, `Workspace.Scratch` |
 | MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `MCP.Client.Tasks`, `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory`, `MCP.OAuth`, `:mrtr_approval`, `{:input, responses}`, `:mcp_input_required`, `supply_result/4`, `MCP.Client.snapshot/1`, `MCP.Snapshot` de supply_result |
 | Pruebas y evaluación | `Eval.Online` con su cola local | `Case`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Online.Durable`, `Eval.Report`, `Eval.Result`, `Eval.Scenario`, `Eval.Suite`, `Fixture`, `Testing`, `Eval.Simulator`, `Eval.Capture` |
@@ -4237,6 +4237,21 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-27 — Dialyzer y calidad del host Phoenix (ola 42, Q7)
+
+- El análisis detectó lecturas de tipos opacos fuera de su módulo y
+  specs que no representaban las llamadas aceptadas. Los módulos dueños
+  conservan la representación y exponen la lectura necesaria.
+  `Catalog.cast/1` reconoce el catálogo de un callback y
+  `Store.namespace/1` devuelve el ámbito efectivo de un Store acotado.
+  Son accesos aditivos para las plantillas. Los datos persistidos, la
+  admisión y las reglas de aprobación siguen usando sus bindings.
+- `bin/check-dialyzer` corre en los cuatro proyectos con sus locks y
+  cachea PLT fuera del checkout. La CI manual invoca el mismo comando.
+  Los ignores identifican cada aviso conservado, con una explicación
+  en el lugar. El perfil `gen-live` usa las tareas de calidad por defecto
+  del host con chat, agente y bandeja.
 
 ### 2026-11-27 — Tools en más proveedores Chat Completions (Q1, corte A)
 

@@ -1737,16 +1737,22 @@ defmodule ExAgent.Continuation do
     runtime = %{store: store, id: id}
 
     case opts[:catalog] do
-      %Catalog{} = catalog ->
-        leaf = effect_fields(record, %{"effect_id" => effect_id})[:leaf]
-
-        with {:ok, entry} <- Catalog.resolve(catalog, leaf),
-             do: {:ok, entry.agent, Catalog.binding(entry, runtime)}
-
       nil ->
         case opts[:continuation] do
           %{} = config -> {:ok, opts[:agent], Map.merge(config, runtime)}
           _ -> {:error, :invalid_effect_retry}
+        end
+
+      value ->
+        case Catalog.cast(value) do
+          {:ok, catalog} ->
+            leaf = effect_fields(record, %{"effect_id" => effect_id})[:leaf]
+
+            with {:ok, entry} <- Catalog.resolve(catalog, leaf),
+                 do: {:ok, entry.agent, Catalog.binding(entry, runtime)}
+
+          :error ->
+            raise CaseClauseError, term: value
         end
     end
   end
@@ -1787,6 +1793,7 @@ defmodule ExAgent.Continuation do
   @spec adopt(Store.scoped(), String.t(), Catalog.t(), keyword()) ::
           {:ok, admin_reply()} | {:error, term()}
   def adopt(store, id, %Catalog{} = catalog, opts) do
+    {:ok, catalog} = Catalog.cast(catalog)
     {allowed, required} = @administrative_options.adopt
     label = "Continuation.adopt"
     opts = Options.validate!(opts, label, allowed, required)

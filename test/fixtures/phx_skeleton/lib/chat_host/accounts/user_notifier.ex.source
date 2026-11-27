@@ -1,4 +1,6 @@
 defmodule ChatHost.Accounts.UserNotifier do
+  @moduledoc "Delivers account and sign-in notifications."
+
   import Swoosh.Email
 
   alias ChatHost.Mailer

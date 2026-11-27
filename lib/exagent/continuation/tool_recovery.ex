@@ -223,7 +223,7 @@ defmodule ExAgent.Continuation.ToolRecovery do
   defp matches_receipt?(_, _, _, _), do: true
 
   defp check_schema(%{status: :succeeded} = part, schema) when not is_nil(schema) do
-    case Tool.validate_result(%Tool{result_schema: schema}, part.content) do
+    case Tool.validate_result(%Tool{name: part.tool_name, result_schema: schema}, part.content) do
       {:ok, _} -> part
       {:error, _} -> %{part | status: :tool_error, content: Tool.Result.schema_error()}
     end

@@ -46,6 +46,7 @@ defmodule ExAgent.OutputSchema.Adapter do
 
   def validate_module!(_mod), do: invalid_module!()
 
+  @spec invalid_module!() :: no_return()
   defp invalid_module!,
     do: ExAgent.Options.invalid!("ExAgent.new", :output, ":text or an Ecto schema module")
 

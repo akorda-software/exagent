@@ -87,8 +87,10 @@ defmodule ExAgent.Eval.Scenario do
   the host. Any continuation config follows the same rules as a script.
   """
   @spec simulated(Simulator.t()) :: t()
-  def simulated(%Simulator{} = simulator),
-    do: %__MODULE__{turns: [], max_turns: simulator.max_turns, simulator: simulator}
+  def simulated(simulator) when is_struct(simulator, Simulator) do
+    {:ok, simulator, max_turns, _} = Simulator.scenario_config(simulator)
+    %__MODULE__{turns: [], max_turns: max_turns, simulator: simulator}
+  end
 
   defp turn!(prompt) when is_binary(prompt), do: turn!({prompt, []})
 
@@ -124,11 +126,16 @@ defmodule ExAgent.Eval.Scenario do
 
   @doc false
   def validate!(scenario, target, opts, fixtures) do
-    expected =
+    {expected, allow_live?} =
       case scenario.simulator do
-        nil -> new(scenario.turns, max_turns: scenario.max_turns, reviewer: scenario.reviewer)
-        %Simulator{} = simulator -> simulated(simulator)
-        _ -> raise ArgumentError, "use Eval.Simulator.new/1 to build a simulated user"
+        nil ->
+          {new(scenario.turns, max_turns: scenario.max_turns, reviewer: scenario.reviewer), true}
+
+        simulator ->
+          case Simulator.scenario_config(simulator) do
+            {:ok, simulator, _, allow_live} -> {simulated(simulator), allow_live == true}
+            :error -> raise ArgumentError, "use Eval.Simulator.new/1 to build a simulated user"
+          end
       end
 
     if expected != scenario, do: raise(ArgumentError, "build cases with Eval.Scenario")
@@ -136,9 +143,8 @@ defmodule ExAgent.Eval.Scenario do
     unless is_struct(target, ExAgent),
       do: raise(ArgumentError, "Eval scenarios require an ExAgent target")
 
-    if scenario.simulator && scenario.simulator.allow_live != true && is_nil(fixtures) &&
-         is_nil(opts[:fixture]),
-       do: raise(ArgumentError, "Eval.Simulator requires a fixture or explicit allow_live: true")
+    if not allow_live? and is_nil(fixtures) and is_nil(opts[:fixture]),
+      do: raise(ArgumentError, "Eval.Simulator requires a fixture or explicit allow_live: true")
 
     config = opts[:continuation]
 

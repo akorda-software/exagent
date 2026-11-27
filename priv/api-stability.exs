@@ -335,6 +335,7 @@
     {ExAgent.Catalog,
      [
        api: [
+         {:function, :cast, 1, [stability: :candidate, arities: [1]]},
          {:function, :fingerprint, 1,
           [
             stability: :stable,
@@ -2386,6 +2387,7 @@
          {:function, :list_agent_snapshots, 1, [stability: :stable, arities: [1]]},
          {:function, :load_agent_snapshot, 2, [stability: :stable, arities: [2]]},
          {:function, :load_session_snapshot, 2, [stability: :stable, arities: [2]]},
+         {:function, :namespace, 1, [stability: :candidate, arities: [1]]},
          {:function, :normalize, 1, [stability: :stable, arities: [1]]},
          {:function, :save_agent_snapshot, 2, [stability: :stable, arities: [2]]},
          {:function, :save_session_snapshot, 2, [stability: :stable, arities: [2]]},

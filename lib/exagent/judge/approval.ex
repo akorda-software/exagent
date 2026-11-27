@@ -89,7 +89,9 @@ defmodule ExAgent.Judge.Approval do
   """
   @spec commit(Store.scoped(), t(), keyword()) ::
           {:ok, Continuation.admin_reply()} | {:error, term()}
-  def commit(%Store.Scope{} = store, %__MODULE__{} = review, opts) do
+  def commit(store, %__MODULE__{} = review, opts) when is_struct(store, Store.Scope) do
+    {:ok, store, _, _} = Store.scope_parts(store)
+
     opts =
       options!(opts, "Judge.Approval.commit", [:catalog, :diagnostics | @authority], @authority)
 

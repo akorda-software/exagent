@@ -197,6 +197,7 @@ defmodule ExAgent.MCP.Server.Catalog do
   defp label?(value), do: text?(value) and value != ""
   defp check!(value, kind), do: unless(value, do: invalid!(kind))
 
+  @spec invalid!(atom()) :: no_return()
   defp invalid!(kind),
     do:
       Options.invalid!(

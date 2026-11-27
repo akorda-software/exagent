@@ -51,16 +51,18 @@ defmodule ChatHost.Agents do
         {:ok, Keyword.put(opts, :catalog, catalog)}
 
       nil ->
-        if match?({:approve, _}, decision) do
-          case Enum.find(agent.tools, &(&1.name == request.tool_name)) do
-            nil -> {:error, :tool_mismatch}
-            tool -> {:ok, Keyword.put(opts, :tool, tool)}
-          end
-        else
-          {:ok, opts}
-        end
+        approval_tool(agent, request, decision, opts)
     end
   end
+
+  defp approval_tool(agent, request, {:approve, _}, opts) do
+    case Enum.find(agent.tools, &(&1.name == request.tool_name)) do
+      nil -> {:error, :tool_mismatch}
+      tool -> {:ok, Keyword.put(opts, :tool, tool)}
+    end
+  end
+
+  defp approval_tool(_, _, _, opts), do: {:ok, opts}
 
   def decide(scope, key, request, decision), do: chat().decide(scope, key, request, decision)
 
@@ -77,15 +79,24 @@ defmodule ChatHost.Agents do
     opts = server_options(key)
 
     case opts[:catalog] do
-      %ExAgent.Catalog{} = catalog ->
-        with {:ok, %{kind: :agent, agent: agent}} <-
-               ExAgent.Catalog.resolve(catalog, call.definition),
-             do: {:ok, agent}
-
       nil ->
         if opts[:continuation][:definition] == call.definition,
           do: {:ok, opts[:agent]},
           else: {:error, {:definition_unavailable, call.definition}}
+
+      value ->
+        input_catalog_agent(value, call.definition)
+    end
+  end
+
+  defp input_catalog_agent(value, definition) do
+    case ExAgent.Catalog.cast(value) do
+      {:ok, catalog} ->
+        with {:ok, %{kind: :agent, agent: agent}} <- ExAgent.Catalog.resolve(catalog, definition),
+             do: {:ok, agent}
+
+      :error ->
+        raise CaseClauseError, term: value
     end
   end
 

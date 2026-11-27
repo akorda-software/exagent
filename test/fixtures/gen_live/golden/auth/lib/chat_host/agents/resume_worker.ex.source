@@ -1,5 +1,6 @@
 defmodule ChatHost.Agents.ResumeWorker do
-  # A queued decision can only wake its exact C7 revision.
+  @moduledoc "Resumes a queued chat decision at its exact continuation revision."
+
   use Oban.Worker, queue: :exagent, max_attempts: 20
   alias ChatHost.{Agents, Chat.Conversation}
   alias ChatHost.Repo, as: Repo

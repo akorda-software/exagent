@@ -41,6 +41,13 @@ defmodule ExAgent.Eval.Simulator do
             estimate_cost: function() | nil
           }
 
+  @doc false
+  @spec scenario_config(term()) :: {:ok, t(), pos_integer(), boolean()} | :error
+  def scenario_config(%__MODULE__{max_turns: max_turns, allow_live: allow_live} = simulator),
+    do: {:ok, simulator, max_turns, allow_live}
+
+  def scenario_config(_), do: :error
+
   @doc """
   Build a simulator. Required options are `:model`, `:persona`, `:objective`
   and `:stop_when`. The text fields accept up to 4,096 UTF-8 bytes each.

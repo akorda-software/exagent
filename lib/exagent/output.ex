@@ -154,5 +154,6 @@ defmodule ExAgent.Output do
   @doc false
   def tool_name?(name), do: is_binary(name) and Regex.match?(~r/\A[a-zA-Z0-9_-]{1,64}\z/, name)
 
+  @spec invalid!(String.t()) :: no_return()
   defp invalid!(expected), do: Options.invalid!("ExAgent.new", :output, expected)
 end

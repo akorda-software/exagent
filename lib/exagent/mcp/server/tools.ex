@@ -80,6 +80,7 @@ defmodule ExAgent.MCP.Server.Tools do
     end
   end
 
+  @spec invalid_schema!(String.t(), atom(), String.t()) :: no_return()
   defp invalid_schema!(name, field, expected) do
     Options.invalid!(
       "MCP.Server",
@@ -104,6 +105,7 @@ defmodule ExAgent.MCP.Server.Tools do
 
   defp check!(ok), do: unless(ok, do: invalid_tools!())
 
+  @spec invalid_tools!() :: no_return()
   defp invalid_tools! do
     Options.invalid!(
       "MCP.Server",

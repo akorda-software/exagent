@@ -1,10 +1,12 @@
 defmodule <%= @worker %> do
+  @moduledoc "The durable background worker and its versioned agent definition."
+
   use ExAgent.Jobs.Durable, queue: :exagent, max_attempts: 20
 
   import Ecto.Query
   alias <%= @agent %>, as: Background
   alias <%= @repo %>, as: Repo
-  alias ExAgent.{Catalog, Jobs.Durable, Models.Test}
+  alias ExAgent.{Catalog, Jobs.Durable, Models.Test, Store}
 
   @id <%= inspect(@case_name) %>
   # Advance these versions when changing the behavior of the policy, tools or model script.
@@ -58,7 +60,7 @@ defmodule <%= @worker %> do
 
   @impl Durable
   def recovery(tenant, definition) do
-    %{namespace: scope} = Durable.store(Durable.new(__MODULE__, tenant))
+    scope = Durable.new(__MODULE__, tenant) |> Durable.store() |> Store.namespace()
     [actor: {scope, definition}, authorize: &authorize_recovery/3, model: :leave]
   end
 

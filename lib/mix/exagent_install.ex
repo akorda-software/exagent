@@ -287,7 +287,7 @@ if Code.ensure_loaded?(Igniter) do
 
       i =
         if create_agents? do
-          endpoint = Igniter.Libs.Phoenix.web_module_name(i, Endpoint)
+          endpoint = Igniter.Libs.Phoenix.web_module_name(i, "Endpoint")
 
           bus =
             if opts[:pubsub],

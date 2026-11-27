@@ -91,6 +91,7 @@ defmodule ExAgent.Skill do
     end
   end
 
+  @spec invalid!(atom(), String.t()) :: no_return()
   defp invalid!(key, expected), do: ExAgent.Options.invalid!("Skill", key, expected)
 
   @doc """

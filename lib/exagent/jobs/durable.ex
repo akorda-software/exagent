@@ -1045,10 +1045,15 @@ if Code.ensure_loaded?(Oban) do
 
     defp worker_definition(%{worker: worker, namespace: namespace}, ref, identity) do
       if function_exported?(worker, :definition, 1) do
-        case worker.definition(namespace) do
-          %Catalog{} = catalog -> resolve_catalog(catalog, ref, identity, [])
-          {%Catalog{} = catalog, opts} -> resolve_catalog(catalog, ref, identity, opts)
-          _ -> {:error, :invalid_continuation_configuration}
+        {catalog, opts} =
+          case worker.definition(namespace) do
+            {catalog, opts} -> {catalog, opts}
+            catalog -> {catalog, []}
+          end
+
+        case Catalog.cast(catalog) do
+          {:ok, catalog} -> resolve_catalog(catalog, ref, identity, opts)
+          :error -> {:error, :invalid_continuation_configuration}
         end
       else
         case worker.resolve(namespace, ref) do

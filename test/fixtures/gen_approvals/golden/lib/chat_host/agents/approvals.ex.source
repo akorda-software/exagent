@@ -4,7 +4,7 @@ defmodule ChatHost.Agents.Approvals do
 
   alias ChatHost.{Agents, Chat.Conversation}
   alias ChatHostWeb.Endpoint
-  alias ExAgent.{Catalog, Continuation, Jobs.Durable, Tool, UsageLimits.Budget}
+  alias ExAgent.{Catalog, Continuation, Jobs.Durable, Store, Tool, UsageLimits.Budget}
   alias ExAgent.Chat.InputForm
   alias ExAgent.Continuation.{ApprovalRequest, DeferredCall}
 
@@ -68,8 +68,8 @@ defmodule ChatHost.Agents.Approvals do
     scope
     |> grants()
     |> Enum.map(&source/1)
-    |> Enum.uniq_by(& &1.store.namespace)
-    |> Enum.map(&{&1.store.namespace, &1.label})
+    |> Enum.uniq_by(&Store.namespace(&1.store))
+    |> Enum.map(&{Store.namespace(&1.store), &1.label})
     |> Enum.sort_by(&elem(&1, 1))
   end
 
@@ -77,7 +77,7 @@ defmodule ChatHost.Agents.Approvals do
     found =
       Enum.find_value(grants(scope), fn grant ->
         source = source(grant)
-        if source.store.namespace == namespace, do: source
+        if Store.namespace(source.store) == namespace, do: source
       end)
 
     if found, do: {:ok, found}, else: {:error, :unauthorized}
@@ -161,10 +161,7 @@ defmodule ChatHost.Agents.Approvals do
          {:ok, source} <- authorized_source(scope, namespace) do
       case pending(source, id) do
         {:ok, requests} ->
-          case Enum.find(requests, &(link_binding(&1) == signed)) do
-            nil -> {:error, :conflict}
-            request -> {:ok, present(source, [request])}
-          end
+          signed_request(source, requests, signed)
 
         {:error, :not_found} ->
           {:error, :not_found}
@@ -174,6 +171,13 @@ defmodule ChatHost.Agents.Approvals do
       end
     else
       _ -> {:error, :not_found}
+    end
+  end
+
+  defp signed_request(source, requests, signed) do
+    case Enum.find(requests, &(link_binding(&1) == signed)) do
+      nil -> {:error, :conflict}
+      request -> {:ok, present(source, [request])}
     end
   end
 
@@ -247,9 +251,17 @@ defmodule ChatHost.Agents.Approvals do
   end
 
   defp job_catalog(%{delivery: {:job, worker, _}, requester: requester}) do
-    case worker.definition(requester) do
-      {%Catalog{} = catalog, _opts} -> catalog
-      %Catalog{} = catalog -> catalog
+    value = worker.definition(requester)
+
+    catalog =
+      case value do
+        {catalog, _opts} -> catalog
+        catalog -> catalog
+      end
+
+    case Catalog.cast(catalog) do
+      {:ok, catalog} -> catalog
+      :error -> raise CaseClauseError, term: value
     end
   end
 
@@ -260,27 +272,28 @@ defmodule ChatHost.Agents.Approvals do
       repo = source.repo
       opts = [actor: scope, authorize: exact_authorizer(request)]
 
-      case repo.transact(fn ->
-             with {:ok, decision} <- decision(source, request, params),
-                  {:ok, %{replayed: false} = reply} <- commit(source, request, decision, opts),
-                  :ok <- wake(source, run, reply.continuation) do
-               {:ok, reply}
-             else
-               {:ok, %{replayed: true}} -> {:error, :conflict}
-               {:error, _} = error -> error
-             end
-           end) do
-        {:error, :unauthorized} ->
-          # C7 reports all refusals of the authorizer as unauthorized. A
-          # revision that moved between the initial read and C7 is a conflict.
-          with {:ok, _} <- current_run(source, request), do: {:error, :unauthorized}
+      repo.transact(fn -> resolve_and_wake(source, request, params, opts, run) end)
+      |> resolution_reply(source, request)
+    end
+  end
 
-        {:error, reason} when reason in @conflicts ->
-          {:error, :conflict}
+  defp resolution_reply({:error, :unauthorized}, source, request) do
+    # C7 reports all refusals of the authorizer as unauthorized. A
+    # revision that moved between the initial read and C7 is a conflict.
+    with {:ok, _} <- current_run(source, request), do: {:error, :unauthorized}
+  end
 
-        reply ->
-          reply
-      end
+  defp resolution_reply({:error, reason}, _, _) when reason in @conflicts, do: {:error, :conflict}
+  defp resolution_reply(reply, _, _), do: reply
+
+  defp resolve_and_wake(source, request, params, opts, run) do
+    with {:ok, decision} <- decision(source, request, params),
+         {:ok, %{replayed: false} = reply} <- commit(source, request, decision, opts),
+         :ok <- wake(source, run, reply.continuation) do
+      {:ok, reply}
+    else
+      {:ok, %{replayed: true}} -> {:error, :conflict}
+      {:error, _} = error -> error
     end
   end
 

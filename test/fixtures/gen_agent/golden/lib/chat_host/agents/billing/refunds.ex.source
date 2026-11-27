@@ -1,4 +1,6 @@
 defmodule ChatHost.Agents.Billing.Refunds do
+  @moduledoc "Builds the background agent and its receipt-recording policy."
+
   alias ChatHost.Agents.Billing.Refunds.Tools, as: Tools
   alias ExAgent.{Models.Test, Permissions, UsageLimits}
   alias ExAgent.Message.Part.{ToolCall, ToolReturn, User}

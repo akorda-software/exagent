@@ -15,6 +15,18 @@ defmodule ExAgent.MixProject do
       elixirc_paths: elixirc_paths(Mix.env()),
       # This separate consumer application is exercised by its own runner.
       deps: deps(),
+      dialyzer: [
+        plt_add_apps: [
+          :mix,
+          :eex,
+          :ex_unit,
+          :igniter,
+          :opentelemetry,
+          :opentelemetry_api_experimental
+        ],
+        plt_local_path: System.get_env("EXAGENT_DIALYZER_LOCAL_PLT"),
+        plt_core_path: System.get_env("EXAGENT_DIALYZER_CORE_PLT")
+      ],
       aliases: aliases(),
       package: package(),
       description: description(),
@@ -127,6 +139,7 @@ defmodule ExAgent.MixProject do
       {:ecto_sql, "~> 3.12", optional: true},
       {:postgrex, "~> 0.23.0", only: :test},
       {:stream_data, "~> 1.4", only: :test, runtime: false},
+      {:dialyxir, "~> 1.4.8", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.40.4", only: :dev, runtime: false}
     ]
   end

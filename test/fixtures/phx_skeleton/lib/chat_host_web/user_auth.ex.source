@@ -1,4 +1,6 @@
 defmodule ChatHostWeb.UserAuth do
+  @moduledoc "Authentication plugs and LiveView hooks for the current user."
+
   use ChatHostWeb, :verified_routes
 
   import Plug.Conn

@@ -31,6 +31,9 @@ command and compiles strictly. It runs the generated two-account scenario
 with the existing chat worker. Separate probes resolve a child approval,
 deferred result and MCP input in one Frame3 run, and approve a job with the
 generated background worker. The app sources come from the generators.
+The same host runs Phoenix's `mix precommit`, `mix dialyzer` and `mix credo`
+with the default quality settings. The fixture supplies the two dependencies
+and module descriptions for Phoenix's authentication code.
 
 An authenticated fixture starts without ExAgent or an Igniter dependency and
 runs the archive's `mix igniter.install exagent --chat --auth`. It follows with

@@ -116,6 +116,7 @@ defmodule ExAgent.Run.Capabilities do
     :ok
   end
 
+  @spec duplicate!(term()) :: no_return()
   defp duplicate!(name),
     do:
       Options.invalid!(
@@ -181,6 +182,7 @@ defmodule ExAgent.Run.Capabilities do
     :ok
   end
 
+  @spec invalid_package!(atom()) :: no_return()
   defp invalid_package!(callback),
     do:
       Options.invalid!(

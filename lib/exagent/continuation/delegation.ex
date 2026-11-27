@@ -103,9 +103,14 @@ defmodule ExAgent.Continuation.Delegation do
     end
   end
 
-  defp catalog_entry(%Catalog{} = catalog, identity), do: Catalog.resolve(catalog, identity)
-
   defp catalog_entry(entries, identity) do
+    case Catalog.cast(entries) do
+      {:ok, catalog} -> Catalog.resolve(catalog, identity)
+      :error -> legacy_catalog_entry(entries, identity)
+    end
+  end
+
+  defp legacy_catalog_entry(entries, identity) do
     case Enum.find(entries, fn entry -> Map.take(entry, Map.keys(identity)) === identity end) do
       nil -> {:error, :continuation_delegation_definition_missing}
       entry -> {:ok, entry}

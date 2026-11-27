@@ -9,6 +9,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- The generated Phoenix chat, background agent and approvals inbox use
+  `Catalog.cast/1` and `Store.namespace/1` to work with opaque runtime values.
+  The checkout checks the four Mix projects with Dialyzer, and `gen-live`
+  runs Phoenix's `mix precommit`, Dialyzer and Credo on the generated host.
+
 - `profile: :auto` selects `:chat_tools_v1` for Ollama, LM Studio, vLLM,
   Groq, DeepSeek, Mistral and xAI Chat Completions. Stock ReqLLM 1.31.0
   loopback fixtures verify the mandatory tool argument envelope, parallel

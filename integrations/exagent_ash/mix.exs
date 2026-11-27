@@ -23,12 +23,18 @@ defmodule ExAgentAsh.MixProject do
         source_url_pattern: @source_url <> "/blob/main/" <> @package_path <> "/%{path}#L%{line}"
       ],
       consolidate_protocols: Mix.env() != :test,
+      dialyzer: [
+        plt_add_apps: [:mix, :igniter],
+        plt_local_path: System.get_env("EXAGENT_DIALYZER_LOCAL_PLT"),
+        plt_core_path: System.get_env("EXAGENT_DIALYZER_CORE_PLT")
+      ],
       deps: [
         exagent(),
         {:ash, "~> 3.38 and >= 3.38.1"},
         {:igniter, "~> 0.8", optional: true, runtime: false},
         {:jason, "~> 1.4"},
         {:simple_sat, "~> 0.1", only: :test},
+        {:dialyxir, "~> 1.4.8", only: [:dev, :test], runtime: false},
         {:ex_doc, "~> 0.40.4", only: :dev, runtime: false}
       ]
     ]

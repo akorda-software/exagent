@@ -819,8 +819,17 @@ defmodule ExAgent.Mix.Doctor do
 
   defp catalog_checks(_, _, false), do: []
 
-  defp catalog_checks(store, %Catalog{} = catalog, true)
+  defp catalog_checks(store, value, true)
        when is_struct(store, Store.Scope) or is_list(store) do
+    case Catalog.cast(value) do
+      {:ok, catalog} -> catalog_coverage(store, catalog)
+      :error -> unavailable_catalog()
+    end
+  end
+
+  defp catalog_checks(_, _, true), do: unavailable_catalog()
+
+  defp catalog_coverage(store, catalog) do
     check =
       case Continuation.census(store, include_closed: true) do
         {:ok, census} ->
@@ -851,7 +860,7 @@ defmodule ExAgent.Mix.Doctor do
     [check]
   end
 
-  defp catalog_checks(_, _, true),
+  defp unavailable_catalog,
     do: [
       row("store.catalog", :unverified, "Configure a scoped Store and its catalogue.", %{}, false)
     ]

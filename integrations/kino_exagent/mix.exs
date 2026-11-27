@@ -21,9 +21,14 @@ defmodule KinoExAgent.MixProject do
         extras: ["README.md", "CHANGELOG.md"],
         source_url_pattern: @source_url <> "/blob/main/integrations/kino_exagent/%{path}#L%{line}"
       ],
+      dialyzer: [
+        plt_local_path: System.get_env("EXAGENT_DIALYZER_LOCAL_PLT"),
+        plt_core_path: System.get_env("EXAGENT_DIALYZER_CORE_PLT")
+      ],
       deps: [
         exagent(),
         {:kino, "~> 0.19.1"},
+        {:dialyxir, "~> 1.4.8", only: [:dev, :test], runtime: false},
         {:ex_doc, "~> 0.40.4", only: :dev, runtime: false}
       ]
     ]

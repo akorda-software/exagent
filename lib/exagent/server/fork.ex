@@ -185,8 +185,17 @@ defmodule ExAgent.Server.Fork do
 
   def create(_, _, _, _), do: {:error, :unsupported_store_capability}
 
-  def discard(%Scope{store: {module, _}, namespace: namespace} = store, id, generation)
-      when module in [Store.ETS, Store.Postgres] do
+  def discard(store, id, generation) do
+    case Store.scope_parts(store) do
+      {:ok, scoped, {module, _}, namespace} when module in [Store.ETS, Store.Postgres] ->
+        discard_seed(scoped, namespace, id, generation)
+
+      _ ->
+        {:error, :unsupported_store_capability}
+    end
+  end
+
+  defp discard_seed(store, namespace, id, generation) do
     with :ok <- RuntimeIdentity.validate(namespace, id),
          [] <- ExAgent.Runtime.Index.retention_owners(:agent, namespace, id),
          {:ok, :sealed} <- Subject.access(store, id, {:discard_fork, generation}) do
@@ -196,8 +205,6 @@ defmodule ExAgent.Server.Fork do
       error -> error
     end
   end
-
-  def discard(_, _, _), do: {:error, :unsupported_store_capability}
 
   # A seed can be discarded only while an independent copy of every inherited
   # inventory entry is still present in its retention family.

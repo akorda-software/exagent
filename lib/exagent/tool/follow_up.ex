@@ -14,7 +14,7 @@ defmodule ExAgent.Tool.FollowUp do
   alias ExAgent.{Options, Store, Tool}
   alias ExAgent.Continuation.Writer
   alias ExAgent.Retention.Subject
-  alias ExAgent.Store.{FollowUps, Scope}
+  alias ExAgent.Store.FollowUps
 
   @schedule "schedule_follow_up"
   @label "Tool.FollowUp.tools"
@@ -176,10 +176,11 @@ defmodule ExAgent.Tool.FollowUp do
     end
   end
 
-  defp owner(%Scope{} = store, %{continuation: writer, run_id: run, parent_run_id: nil}) do
-    with {:ok, {scoped, conversation, ^run, attempt, job_notice_turn?}} <-
+  defp owner(store, %{continuation: writer, run_id: run, parent_run_id: nil}) do
+    with {:ok, store, _, namespace} <- Store.scope_parts(store),
+         {:ok, {scoped, conversation, ^run, attempt, job_notice_turn?}} <-
            Writer.follow_up_owner(writer),
-         true <- store.namespace == scoped.namespace and Subject.same_store?(store, scoped) do
+         true <- namespace == Store.namespace(scoped) and Subject.same_store?(store, scoped) do
       {:ok, conversation, {run, attempt}, job_notice_turn?}
     else
       _ -> {:error, :follow_up_requires_conversation}

@@ -42,6 +42,25 @@ jobs:
       - name: Install dependencies
         run: mix deps.get
 
+      - name: Install Dialyzer project dependencies
+        env:
+          MIX_ENV: dev
+        run: |
+          for project in dashboard integrations/exagent_ash integrations/kino_exagent; do
+            (cd "$project" && mix deps.get --check-locked) || exit $?
+          done
+
+      - name: Cache Dialyzer PLTs
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/exagent-plt
+          key: dialyzer-${{ runner.os }}-${{ matrix.elixir }}-${{ matrix.otp }}-${{ hashFiles('mix.lock', 'dashboard/mix.lock', 'integrations/*/mix.lock') }}
+
+      - name: Dialyzer
+        env:
+          EXAGENT_DIALYZER_CACHE: ${{ runner.temp }}/exagent-plt
+        run: bin/check-dialyzer
+
       - name: Compile, format and offline suite (warnings as errors)
         env:
           EXAGENT_CI_CHECK_FORMAT: ${{ matrix.check-format }}

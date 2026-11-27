@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+export MIX_ENV=dev EXAGENT_OFFLINE=1 MIX_TARGET=host
+unset MIX_EXS MIX_PATH MIX_INSTALL_RESTORE_PROJECT_DIR MIX_TEST_PARTITION
+unset MIX_BUILD_PATH MIX_DEPS_PATH
+unset EXAGENT_DASHBOARD_HEX EXAGENT_ASH_HEX EXAGENT_KINO_HEX
+
+# Separate worktrees and projects. Dialyxir adds OTP/Elixir versions to the filenames.
+checkout_key=$(printf '%s' "$root" | sha256sum)
+cache_dir=${EXAGENT_DIALYZER_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/exagent/dialyzer}
+mkdir -p -- "$cache_dir"
+cache="$(cd -- "$cache_dir" && pwd -P)/${checkout_key%% *}"
+export EXAGENT_DIALYZER_CORE_PLT="$cache/core"
+mkdir -p -- "$EXAGENT_DIALYZER_CORE_PLT"
+
+if (( $# == 0 )); then
+  set -- exagent exagent_dashboard exagent_ash kino_exagent
+fi
+
+for package do
+  case "$package" in
+    exagent) project=. ;;
+    exagent_dashboard) project=dashboard ;;
+    exagent_ash | kino_exagent) project="integrations/$package" ;;
+    *) printf 'Unknown Dialyzer project: %s\n' "$package" >&2; exit 64 ;;
+  esac
+
+  export EXAGENT_DIALYZER_LOCAL_PLT="$cache/$package"
+  mkdir -p -- "$EXAGENT_DIALYZER_LOCAL_PLT"
+  (
+    cd -- "$root/$project"
+    mix dialyzer --force-check --format dialyzer --list-unused-filters
+  )
+done

@@ -3,7 +3,6 @@ defmodule ExAgent.Retention.Subject do
 
   alias ExAgent.{Options, RuntimeIdentity, Store}
   alias ExAgent.Continuation.{Deferral, Record, Retry, Storage}
-  alias ExAgent.Store.Scope
 
   @blocked_while_closing ~w(create start claim retry_effect supply_input wake_timer reset_snapshot delete adopt)
   @sealed_admin ~w(recover reconcile reconcile_tool reconcile_model acknowledge_history cancel expire supply_result)
@@ -11,13 +10,19 @@ defmodule ExAgent.Retention.Subject do
   @kinds [:agent, :session, :composition, :flow]
   @max_ttl 4_294_967_295
 
+  @spec validate!(Store.t() | module() | nil, atom(), String.t(), String.t()) ::
+          {Store.scoped(), atom(), String.t()}
   def validate!(raw_store, kind, id, label) do
-    store = Store.normalize(raw_store)
-    Options.check!(match?(%Scope{}, store), label, :store, "a scoped ExAgent.Store")
+    {store, namespace} =
+      case Store.scope_parts(Store.normalize(raw_store)) do
+        {:ok, store, _, namespace} -> {store, namespace}
+        :error -> Options.invalid!(label, :store, "a scoped ExAgent.Store")
+      end
+
     Options.check!(kind in @kinds, label, :kind, ":agent, :session, :composition or :flow")
 
     Options.check!(
-      RuntimeIdentity.validate(store.namespace, id) == :ok,
+      RuntimeIdentity.validate(namespace, id) == :ok,
       label,
       :id,
       "a subject ID"
@@ -29,9 +34,13 @@ defmodule ExAgent.Retention.Subject do
   def valid_ttl?(:infinity), do: true
   def valid_ttl?(ttl), do: is_integer(ttl) and ttl in 1..@max_ttl
 
+  @spec access(Store.scoped(), String.t(), term()) :: term()
   def access(store, id, action), do: access(store, :agent, id, action)
 
-  def access(%Scope{store: {module, config}, namespace: namespace}, kind, id, action) do
+  @spec access(Store.scoped(), atom(), String.t(), term()) :: term()
+  def access(store, kind, id, action) do
+    {:ok, _, {module, config}, namespace} = Store.scope_parts(store)
+
     with :ok <- RuntimeIdentity.validate(namespace, id),
          true <- Code.ensure_loaded?(module) and function_exported?(module, :retention_subject, 3) do
       Store.protect(
@@ -46,7 +55,14 @@ defmodule ExAgent.Retention.Subject do
 
   def open?(store, id), do: open?(store, :agent, id)
 
-  def open?(%Scope{} = store, kind, id) do
+  def open?(store, kind, id) do
+    case Store.scope_parts(store) do
+      {:ok, scope, _, _} -> subject_status(scope, kind, id)
+      :error -> :ok
+    end
+  end
+
+  defp subject_status(store, kind, id) do
     case access(store, kind, id, :status) do
       {:ok, %{phase: :open}} -> :ok
       {:ok, %{phase: phase}} when phase in [:closing, :sealed] -> {:error, :subject_erased}
@@ -55,8 +71,6 @@ defmodule ExAgent.Retention.Subject do
       _ -> {:error, :invalid_store_return}
     end
   end
-
-  def open?(_store, _kind, _id), do: :ok
 
   def current_fence?(store, kind, id, token) do
     case access(store, kind, id, :status) do
@@ -74,13 +88,19 @@ defmodule ExAgent.Retention.Subject do
   def snapshot_operation(:agent), do: :snapshot
   def snapshot_operation(:session), do: :session_snapshot
 
-  def same_store?(%Scope{store: {Store.Postgres, a}}, %Scope{store: {Store.Postgres, b}}),
-    do: Store.Postgres.same_storage?(a, b)
+  def same_store?(a, b) do
+    case {Store.scope_parts(a), Store.scope_parts(b)} do
+      {{:ok, _, {Store.Postgres, first}, _}, {:ok, _, {Store.Postgres, second}, _}} ->
+        Store.Postgres.same_storage?(first, second)
 
-  def same_store?(%Scope{store: {Store.ETS, a}}, %Scope{store: {Store.ETS, b}}),
-    do: a == b or (:ets.info(a, :id) != :undefined and :ets.info(a, :id) == :ets.info(b, :id))
+      {{:ok, _, {Store.ETS, first}, _}, {:ok, _, {Store.ETS, second}, _}} ->
+        first == second or
+          (:ets.info(first, :id) != :undefined and :ets.info(first, :id) == :ets.info(second, :id))
 
-  def same_store?(a, b), do: a == b
+      _ ->
+        a == b
+    end
+  end
 
   def key(encoded), do: :crypto.hash(:sha256, encoded) |> Base.encode16(case: :lower)
 

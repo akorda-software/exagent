@@ -1,4 +1,6 @@
 defmodule <%= @agent %> do
+  @moduledoc "Builds the background agent and its receipt-recording policy."
+
   alias <%= @tools %>, as: Tools
   alias ExAgent.{Models.Test, Permissions, UsageLimits}
   alias ExAgent.Message.Part.{ToolCall, ToolReturn, User}

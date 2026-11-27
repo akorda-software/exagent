@@ -446,5 +446,6 @@ defmodule ExAgent.Permissions do
     end
   end
 
+  @spec invalid_rules!() :: no_return()
   defp invalid_rules!, do: ExAgent.Options.invalid!("Permissions", :rules, @rules_description)
 end

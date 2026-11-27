@@ -276,10 +276,7 @@ defmodule ExAgent.Judge do
         {:error, :deadline_exceeded}
 
       true ->
-        classifier = %{
-          classifier
-          | timeout: min(classifier.timeout, CallTimeout.remaining(deadline))
-        }
+        classifier = Classifier.limit_timeout(classifier, CallTimeout.remaining(deadline))
 
         case Classifier.classify(classifier, %{"tool_name" => name, "args" => args}) do
           {:ok, result} ->

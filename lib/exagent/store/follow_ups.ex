@@ -3,7 +3,6 @@ defmodule ExAgent.Store.FollowUps do
 
   alias ExAgent.{Options, RuntimeIdentity, Store}
   alias ExAgent.Continuation.Record
-  alias ExAgent.Store.Scope
 
   @adapters [Store.ETS, Store.Postgres]
   @max_topic_bytes 2_048
@@ -12,9 +11,9 @@ defmodule ExAgent.Store.FollowUps do
     store = Store.normalize(store)
 
     adapter =
-      case store do
-        %Scope{store: descriptor} -> descriptor
-        descriptor -> descriptor
+      case Store.scope_parts(store) do
+        {:ok, _, descriptor, _} -> descriptor
+        :error -> store
       end
 
     Options.check!(
@@ -27,25 +26,23 @@ defmodule ExAgent.Store.FollowUps do
     store
   end
 
+  @spec scope!(term(), String.t()) :: Store.scoped()
   def scope!(store, label) do
-    store = Store.normalize(store)
-
-    Options.check!(
-      match?(%Scope{store: {mod, _}} when mod in @adapters, store),
-      label,
-      :store,
-      "a scoped ETS or PostgreSQL Store"
-    )
-
-    store
+    case Store.scope_parts(Store.normalize(store)) do
+      {:ok, scope, {mod, _}, _} when mod in @adapters -> scope
+      _ -> Options.invalid!(label, :store, "a scoped ETS or PostgreSQL Store")
+    end
   end
 
-  def access(%Scope{store: {mod, config}, namespace: namespace}, action)
-      when mod in @adapters do
-    Store.protect(fn -> mod.follow_ups(config, namespace, action) end, :load)
-  end
+  def access(store, action) do
+    case Store.scope_parts(store) do
+      {:ok, _, {mod, config}, namespace} when mod in @adapters ->
+        Store.protect(fn -> mod.follow_ups(config, namespace, action) end, :load)
 
-  def access(_, _), do: {:error, :unsupported_store_capability}
+      _ ->
+        {:error, :unsupported_store_capability}
+    end
+  end
 
   def reference(key) do
     "follow_up_" <> Base.url_encode64(:crypto.hash(:sha256, key), padding: false)

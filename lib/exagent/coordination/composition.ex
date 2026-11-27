@@ -22,7 +22,7 @@ defmodule ExAgent.Coordination.Composition do
   alias ExAgent.Continuation.Record
   alias ExAgent.Continuation.{Authority, Capabilities, CompositionRestore, Writer}
   alias ExAgent.{ExecutionScope, Retention, RunError}
-  alias ExAgent.Coordination.{Result, WorkflowBinding}
+  alias ExAgent.Coordination.{Flow, Result, WorkflowBinding}
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Tool.JSON
 
@@ -667,6 +667,10 @@ defmodule ExAgent.Coordination.Composition do
   def binding(_), do: raise(ArgumentError, "expected a Composition definition")
 
   @doc false
+  @spec steps(t()) :: [map()]
+  def steps(%__MODULE__{steps: steps}), do: steps
+
+  @doc false
   def trusted_binding(%{__struct__: module} = d)
       when module in [__MODULE__, ExAgent.Coordination.Flow],
       do: {:ok, module.binding(d)}
@@ -681,8 +685,12 @@ defmodule ExAgent.Coordination.Composition do
   definitions or resolve modules from the stored binding. This check alone is not
   runtime admission, approval, or validation of a continuation's journal/ledger.
   """
-  @spec validate_binding(t(), term()) ::
-          :ok | {:error, :invalid_composition_binding | :composition_definition_changed}
+  @spec validate_binding(t() | Flow.t(), term()) ::
+          :ok
+          | {:error,
+             :invalid_composition_binding
+             | :composition_definition_changed
+             | :invalid_continuation_configuration}
   def validate_binding(definition, stored) do
     with {:ok, current} <- trusted_binding(definition),
          :ok <- validate_stored(stored) do

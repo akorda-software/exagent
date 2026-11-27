@@ -267,10 +267,14 @@ defmodule ExAgent.Sandbox do
 
     if Code.ensure_loaded?(module) and Enum.all?(callbacks, &exported?(module, &1)),
       do: backend,
-      else: backend!(nil)
+      else: invalid_backend!()
   end
 
-  defp backend!(_), do: Options.invalid!("Sandbox", :backend, "a Sandbox.Backend and config")
+  defp backend!(_), do: invalid_backend!()
+
+  @spec invalid_backend!() :: no_return()
+  defp invalid_backend!, do: Options.invalid!("Sandbox", :backend, "a Sandbox.Backend and config")
+
   defp exported?(module, {name, arity}), do: function_exported?(module, name, arity)
 
   defp mounts!(mounts) do

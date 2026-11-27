@@ -60,10 +60,11 @@ def qualify(args, root):
         env["HEX_OFFLINE"] = os.environ["HEX_OFFLINE"]
     report = {"passed": False, "commands": [], "consumer_lock_sha256": checksum(consumer / "mix.lock")}
 
-    def command(label, argv, timeout=120, *, cwd=consumer, expected=0, diagnostic=None):
+    def command(label, argv, timeout=120, *, cwd=consumer, expected=0, diagnostic=None, mix_env=None):
         log = work / (label + ".log")
+        command_env = env if mix_env is None else {**env, "MIX_ENV": mix_env}
         with log.open("wb") as output:
-            result = subprocess.run(argv, cwd=cwd, env=env, stdout=output,
+            result = subprocess.run(argv, cwd=cwd, env=command_env, stdout=output,
                                     stderr=subprocess.STDOUT, timeout=timeout)
         report["commands"].append(dict(argv=list(map(str, argv)), exit=result.returncode,
                                        expected_exit=expected, log=log.name, sha256=checksum(log)))
@@ -198,7 +199,9 @@ def qualify(args, root):
                 raise ValueError("repeated approval generation changed the consumer")
             verify_paths("approvals", report["generated_approvals"])
             command("approvals-compile", ["mix", "compile", "--force", "--warnings-as-errors"])
-            command("approvals-generated-tests", ["mix", "test", "--warnings-as-errors", "--seed", "0"])
+            command("host-precommit", ["mix", "precommit"], 600)
+            command("host-dialyzer", ["mix", "dialyzer"], 600, mix_env="dev")
+            command("host-credo", ["mix", "credo"], mix_env="dev")
 
             probes = []
             for name in ("approval_inbox_frames_test.exs", "approval_inbox_job_test.exs"):

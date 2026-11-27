@@ -1,4 +1,6 @@
 defmodule ChatHost.Agents.Chat do
+  @moduledoc "The chat agent definition and its host admission and review policy."
+
   alias ChatHost.{Agents, Chat, Chat.Conversation}
   alias ChatHost.Repo, as: Repo
   alias ExAgent.{Catalog, Continuation, Tool}
@@ -146,24 +148,28 @@ defmodule ChatHost.Agents.Chat do
       Chat.get!(scope, id)
       opts = [actor: scope, authorize: &Agents.authorize/3]
 
-      with {:ok, reply} <- commit.(opts) do
-        if reply.continuation do
-          reference =
-            Map.take(reply.continuation, [:version, :id, :record_id, :run_id, :revision])
+      case commit.(opts) do
+        {:ok, reply} ->
+          enqueue_resume(reply.continuation, id, request.definition)
+          reply
 
-          Oban.insert!(
-            Agents.ResumeWorker.for_definition(
-              %{"conversation" => id, "continuation" => reference},
-              request.definition
-            )
-          )
-        end
-
-        reply
-      else
-        {:error, reason} -> Repo.rollback(reason)
+        {:error, reason} ->
+          Repo.rollback(reason)
       end
     end)
+  end
+
+  defp enqueue_resume(continuation, _id, _definition) when continuation in [nil, false], do: :ok
+
+  defp enqueue_resume(continuation, id, definition) do
+    reference = Map.take(continuation, [:version, :id, :record_id, :run_id, :revision])
+
+    Oban.insert!(
+      Agents.ResumeWorker.for_definition(
+        %{"conversation" => id, "continuation" => reference},
+        definition
+      )
+    )
   end
 
   defp decision_options(ns, request, decision, opts),

@@ -832,8 +832,9 @@ defmodule ExAgent.Dashboard.Data do
   end
 
   defp read_balance({m, f, a}, deadline, fallback) do
-    with %Budget{} = budget <- apply(m, f, a),
-         timeout when timeout > 0 <- remaining(deadline),
+    budget = apply(m, f, a)
+
+    with timeout when timeout > 0 <- remaining(deadline),
          {:ok, balance} <- Budget.balance(budget, timeout: timeout) do
       {:ok, show_balance(balance)}
     else

@@ -1,7 +1,7 @@
 defmodule ExAgent.Continuation.CompositionRestore do
   @moduledoc false
   alias ExAgent.Continuation.{Authority, Delegation, Record, Writer}
-  alias ExAgent.Coordination.Flow
+  alias ExAgent.Coordination.{Composition, Flow}
 
   @resumable ~w(ready completed failed cancelled expired)
 
@@ -9,7 +9,7 @@ defmodule ExAgent.Continuation.CompositionRestore do
     with {:ok, record} <- Record.load_resume_record(config.store, config.id, reference),
          root = record["execution"]["progress"]["runtime"],
          true <- root["frame_version"] == 11,
-         :ok <- ExAgent.Coordination.Composition.validate_binding(definition, root["binding"]),
+         :ok <- Composition.validate_binding(definition, root["binding"]),
          true <- record["execution"]["policy"] === config.policy,
          :ok <- checked(Record.resume_ready(record, @resumable), record, config),
          terminal = record["execution"]["state"] in ~w(completed failed cancelled expired),
@@ -82,18 +82,19 @@ defmodule ExAgent.Continuation.CompositionRestore do
   def sequence_preflight(definition, reference, config, opts) do
     with {:ok, record} <- Record.load_resume_record(config.store, config.id, reference),
          frame = record["execution"]["progress"]["runtime"],
-         :ok <- ExAgent.Coordination.Composition.validate_binding(definition, frame["binding"]),
+         :ok <- Composition.validate_binding(definition, frame["binding"]),
          true <- record["execution"]["policy"] === config.policy,
          :ok <- checked(Record.resume_ready(record, @resumable), record, config),
          {:ok, boundary} <- checked(structural_boundary(record), record, config),
          :ok <- checked(structural_catalog(record, boundary, opts), record, config),
+         steps = Composition.steps(definition),
          step_count = Enum.count(frame["children"], fn {_, c} -> c["link"]["kind"] == "step" end),
          index =
            if(frame["cursor"] == "running",
              do: step_count - 1,
-             else: min(step_count, length(definition.steps) - 1)
+             else: min(step_count, length(steps) - 1)
            ),
-         step = Enum.at(definition.steps, index),
+         step = Enum.at(steps, index),
          leaf_opts = Map.get(Keyword.get(opts, :step_options, %{}), step.id, []),
          :ok <-
            checked(

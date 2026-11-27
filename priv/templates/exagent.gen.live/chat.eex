@@ -1,4 +1,6 @@
 defmodule <%= @host %>.Chat do
+  @moduledoc "Persisted chat conversations and their authorized branches."
+
   import Ecto.Query
   alias <%= @host %>.{Agents, Chat.Conversation}
   alias <%= @repo %>, as: Repo
@@ -16,12 +18,7 @@ defmodule <%= @host %>.Chat do
       :ok ->
         branch_id = Ecto.UUID.generate()
         key = ExAgent.Server.new_admission_key()
-        register = fn {^ns, ^branch_id}, _ ->
-          case Repo.insert(%Conversation{id: branch_id, owner_id: ns, title: row.title}) do
-            {:ok, _} -> :ok
-            {:error, _} -> {:error, :registration_failed}
-          end
-        end
+        register = fn {^ns, ^branch_id}, _ -> register_branch(branch_id, ns, row.title) end
 
         opts = Keyword.merge(Agents.run_options(ns, :turn), stream_text: true, idempotency_key: key)
 
@@ -34,6 +31,13 @@ defmodule <%= @host %>.Chat do
 
       _ ->
         {:error, :admission_policy}
+    end
+  end
+
+  defp register_branch(id, namespace, title) do
+    case Repo.insert(%Conversation{id: id, owner_id: namespace, title: title}) do
+      {:ok, _} -> :ok
+      {:error, _} -> {:error, :registration_failed}
     end
   end
 

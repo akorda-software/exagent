@@ -143,8 +143,14 @@ defmodule ExAgent.Continuation.Recovery.Policy do
     end)
   end
 
-  defp resolve_model(%Catalog{} = catalog, %{effect: %{leaf: leaf}}) do
-    with {:ok, entry} <- Catalog.resolve(catalog, leaf), do: {:ok, entry.agent, entry.binding}
+  defp resolve_model(resolve, %{effect: %{leaf: leaf}} = context) do
+    case Catalog.cast(resolve) do
+      {:ok, catalog} ->
+        with {:ok, entry} <- Catalog.resolve(catalog, leaf), do: {:ok, entry.agent, entry.binding}
+
+      :error ->
+        resolve.(context)
+    end
   end
 
   defp resolve_model(resolve, context), do: resolve.(context)
@@ -176,8 +182,14 @@ defmodule ExAgent.Continuation.Recovery.Policy do
 
   defp tool_action(_, _, _, _), do: nil
 
-  defp resolve_tool(%Catalog{} = catalog, %{effect: %{leaf: leaf, tool_name: name}}) do
-    with {:ok, entry} <- Catalog.resolve(catalog, leaf), do: entry.tools[name]
+  defp resolve_tool(resolve, %{effect: %{leaf: leaf, tool_name: name}} = context) do
+    case Catalog.cast(resolve) do
+      {:ok, catalog} ->
+        with {:ok, entry} <- Catalog.resolve(catalog, leaf), do: entry.tools[name]
+
+      :error ->
+        resolve.(context)
+    end
   end
 
   defp resolve_tool(resolve, context), do: resolve.(context)

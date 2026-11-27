@@ -267,9 +267,14 @@ defmodule ExAgent.Continuation.Recovery do
 
   defp schedule(state), do: Process.send_after(self(), :sweep, state.interval_ms)
 
-  defp sweep_page(%{store: %Store.Scope{}} = state), do: sweep_scope(state)
-
   defp sweep_page(state) do
+    case Store.scope_parts(state.store) do
+      {:ok, scope, _, _} -> sweep_scope(%{state | store: scope})
+      :error -> sweep_namespaces(state)
+    end
+  end
+
+  defp sweep_namespaces(state) do
     case rotation(state) do
       {:ok, %{remaining: []} = state} ->
         {{:ok, counts(state)}, state}
@@ -335,7 +340,7 @@ defmodule ExAgent.Continuation.Recovery do
     {reply, state} = sweep_runs(state)
 
     if state.follow_ups do
-      namespace = state.store.namespace
+      namespace = Store.namespace(state.store)
       {counts, cursor} = FollowUps.sweep(state, Map.get(state.follow_up_cursors, namespace))
 
       cursors =

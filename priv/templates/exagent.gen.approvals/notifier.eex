@@ -1,4 +1,6 @@
 defmodule <%= @host %>.Agents.Approvals.Notifier do
+  @moduledoc false
+
   use GenServer
   @behaviour ExAgent.PubSub
 
@@ -52,20 +54,22 @@ defmodule <%= @host %>.Agents.Approvals.Notifier do
   defp notify(store, requester, id, revision, recent) do
     case Continuation.pending(store, id) do
       {:ok, requests} ->
-        Enum.reduce(requests, recent, fn request, seen ->
-          item = Approvals.item_key(request)
-          key = {request.namespace, request.record_id, request.run_id, item}
-
-          if (is_nil(revision) or revision == request.revision) and key not in seen do
-            notify_one(requester, elem(item, 0), request)
-            Enum.take([key | seen], @recent_limit)
-          else
-            seen
-          end
-        end)
+        Enum.reduce(requests, recent, &notify_pending(&1, &2, requester, revision))
 
       {:error, _} ->
         recent
+    end
+  end
+
+  defp notify_pending(request, seen, requester, revision) do
+    item = Approvals.item_key(request)
+    key = {request.namespace, request.record_id, request.run_id, item}
+
+    if (is_nil(revision) or revision == request.revision) and key not in seen do
+      notify_one(requester, elem(item, 0), request)
+      Enum.take([key | seen], @recent_limit)
+    else
+      seen
     end
   end
 

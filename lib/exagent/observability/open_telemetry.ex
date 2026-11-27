@@ -329,6 +329,20 @@ defmodule ExAgent.Observability.OpenTelemetry do
 
   defp valid_hex_id?(_, _), do: false
 
+  @doc false
+  @spec remote_parent(context(), :otel_ctx.t()) :: {context(), list()}
+  def remote_parent(%Context{} = ambient, native) do
+    {%{ambient | native: native}, remote_links(ambient.native)}
+  end
+
+  defp remote_links(native) do
+    :opentelemetry.links([:otel_tracer.current_span_ctx(native)])
+  rescue
+    _ -> []
+  catch
+    _, _ -> []
+  end
+
   @doc "Run a function under a captured context, restoring the caller even on exceptions."
   @spec with_context(context() | nil, (-> result)) :: result when result: var
   def with_context(nil, fun), do: fun.()
@@ -340,15 +354,19 @@ defmodule ExAgent.Observability.OpenTelemetry do
     # Native attach updates metadata but does not remove old IDs when the new
     # context has no span. Clear only our keys before attaching, not just on exit.
     restore_logger(:undefined)
-    token = safely(:context, :unavailable, fn -> :otel_ctx.attach(native) end)
-    if token == :unavailable, do: restore_logger(logger)
+    attachment = safely(:context, :unavailable, fn -> {:attached, :otel_ctx.attach(native)} end)
+    if attachment == :unavailable, do: restore_logger(logger)
     Process.put(@key, config)
     Process.put(@model_key, model_span)
 
     try do
       fun.()
     after
-      if token != :unavailable, do: safely(:context, nil, fn -> :otel_ctx.detach(token) end)
+      case attachment do
+        {:attached, token} -> safely(:context, nil, fn -> :otel_ctx.detach(token) end)
+        :unavailable -> :ok
+      end
+
       if previous == nil, do: Process.delete(@key), else: Process.put(@key, previous)
 
       if previous_model == nil,

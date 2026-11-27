@@ -1,7 +1,7 @@
 defmodule ExAgent.Retention.Inventory do
   @moduledoc false
 
-  alias ExAgent.Message
+  alias ExAgent.{Message, Store}
   alias ExAgent.Continuation.{FailureEvidence, Frame, JobAdmission, Record, RunHeader}
   alias ExAgent.Message.{FileReference, Part, Request, Response}
   alias ExAgent.Retention.Subject
@@ -13,8 +13,7 @@ defmodule ExAgent.Retention.Inventory do
   def list(store, opts) do
     label = "Retention.inventory"
     {store, kind, id} = Subject.validate!(store, opts[:kind], opts[:id], label)
-    store_key = store.store
-    namespace = store.namespace
+    {:ok, _, store_key, namespace} = Store.scope_parts(store)
 
     with {:ok, items} when is_list(items) <- Subject.access(store, kind, id, :inventory) do
       digest = :crypto.hash(:sha256, :erlang.term_to_binary(items, [:deterministic]))

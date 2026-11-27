@@ -51,6 +51,11 @@ defmodule ExAgent.Classifier do
   defstruct @enforce_keys ++ [:rate_limiter, :estimated_tokens]
   @opaque t :: %__MODULE__{}
 
+  @doc false
+  @spec limit_timeout(t(), non_neg_integer() | :infinity) :: t()
+  def limit_timeout(%__MODULE__{} = classifier, limit),
+    do: %{classifier | timeout: min(classifier.timeout, limit)}
+
   @doc "Return a stable provider and model name for admission and accounting."
   @callback identity(struct()) :: {String.t(), String.t()}
 
@@ -537,6 +542,7 @@ defmodule ExAgent.Classifier do
   end
 
   defp identity!(_), do: invalid_adapter!()
+  @spec invalid_adapter!() :: no_return()
   defp invalid_adapter!, do: Options.invalid!(@label, :adapter, "a classifier adapter struct")
 
   defp labels?(labels) do

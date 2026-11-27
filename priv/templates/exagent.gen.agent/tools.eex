@@ -1,4 +1,6 @@
 defmodule <%= @tools %> do
+  @moduledoc "Receipt-recording tools for the background agent."
+
   use ExAgent.Tools
 
   @doc "Record a receipt for the supplied reference after review."

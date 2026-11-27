@@ -12,6 +12,10 @@ defmodule ExAgent.Dashboard.MixProject do
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
       deps: deps(),
+      dialyzer: [
+        plt_local_path: System.get_env("EXAGENT_DIALYZER_LOCAL_PLT"),
+        plt_core_path: System.get_env("EXAGENT_DIALYZER_CORE_PLT")
+      ],
       package: package(),
       description:
         "Inspect ExAgent conversations, durable runs, delegated pauses and usage in Phoenix LiveDashboard.",
@@ -38,6 +42,7 @@ defmodule ExAgent.Dashboard.MixProject do
       {:lazy_html, "~> 0.1", only: :test},
       {:ecto_sql, "~> 3.12", only: :test},
       {:postgrex, "~> 0.23.0", only: :test},
+      {:dialyxir, "~> 1.4.8", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.40.4", only: :dev, runtime: false}
     ]
   end

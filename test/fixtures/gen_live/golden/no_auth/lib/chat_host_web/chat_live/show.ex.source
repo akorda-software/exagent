@@ -32,26 +32,28 @@ defmodule ChatHostWeb.ChatLive.Show do
       )
       |> stream(:messages, [])
 
-    if connected?(socket) do
-      case Conversations.call(Agents.Conversations, socket.assigns.key, fn pid ->
-             with :ok <- Server.attach(pid, self(), delivery: :demand), do: {:ok, pid}
-           end) do
-        {:ok, pid} ->
-          Process.monitor(pid)
-          socket = socket |> assign(:server, pid) |> history(:mount)
-          # Confirmation may trigger a URL patch, which must follow mount.
-          if uncertain_id, do: send(self(), :reconcile_admission)
-          {:ok, socket}
+    if connected?(socket), do: mount_connected(socket, uncertain_id), else: {:ok, socket}
+  end
 
-        {:error, :result_unconfirmed} ->
-          {:ok, put_flash(socket, :error, "Attachment unconfirmed. Reload to reconnect.")}
+  defp mount_connected(socket, uncertain_id) do
+    case Conversations.call(Agents.Conversations, socket.assigns.key, &attach/1) do
+      {:ok, pid} ->
+        Process.monitor(pid)
+        socket = socket |> assign(:server, pid) |> history(:mount)
+        # Confirmation may trigger a URL patch, which must follow mount.
+        if uncertain_id, do: send(self(), :reconcile_admission)
+        {:ok, socket}
 
-        {:error, _} ->
-          {:ok, unavailable(socket)}
-      end
-    else
-      {:ok, socket}
+      {:error, :result_unconfirmed} ->
+        {:ok, put_flash(socket, :error, "Attachment unconfirmed. Reload to reconnect.")}
+
+      {:error, _} ->
+        {:ok, unavailable(socket)}
     end
+  end
+
+  defp attach(pid) do
+    with :ok <- Server.attach(pid, self(), delivery: :demand), do: {:ok, pid}
   end
 
   # The URL also carries a key when the server reports uncertainty.
@@ -163,17 +165,15 @@ defmodule ChatHostWeb.ChatLive.Show do
   defp retain_approval_requests(previous, current) do
     previous = Map.new(previous, &{&1.approval_id, &1})
 
-    Enum.map(current, fn request ->
-      case previous[request.approval_id] do
-        %{operation_id: id, revision: revision} = prior ->
-          # Keep the issued request while its binding and available decisions match.
-          if %{request | operation_id: id, revision: revision} === prior, do: prior, else: request
-
-        nil ->
-          request
-      end
-    end)
+    Enum.map(current, &retain_approval_request(previous[&1.approval_id], &1))
   end
+
+  defp retain_approval_request(%{operation_id: id, revision: revision} = prior, request) do
+    # Keep the issued request while its binding and available decisions match.
+    if %{request | operation_id: id, revision: revision} === prior, do: prior, else: request
+  end
+
+  defp retain_approval_request(nil, request), do: request
 
   defp input_requests(%{assigns: %{scope: scope, key: key, server: server}}),
     do: if(Agents.approval_notifier(), do: %{}, else: Chat.input_requests(scope, key, server))
@@ -218,20 +218,7 @@ defmodule ChatHostWeb.ChatLive.Show do
   defp consume_notice(socket, pid, notice) do
     case Reader.notice(pid, socket.assigns.view, notice) do
       {:ok, view, rows, events} ->
-        socket = apply_view(socket, view, rows)
-
-        socket =
-          if rows do
-            socket
-            |> reconcile_admission(if is_list(events), do: events, else: [])
-            |> reconcile_cancellation(if events == [], do: :replay, else: events)
-          else
-            if socket.assigns.uncertain_id &&
-                 Enum.any?(events, &(&1.request_id == socket.assigns.uncertain_id)),
-               do: reconcile_admission(socket, events),
-               else: socket
-          end
-
+        socket = socket |> apply_view(view, rows) |> reconcile_notice(rows, events)
         send(self(), {:ack_events, pid, notice, view.cursor})
         socket
 
@@ -241,6 +228,19 @@ defmodule ChatHostWeb.ChatLive.Show do
 
       {:error, :stale_notice} ->
         socket
+    end
+  end
+
+  defp reconcile_notice(socket, rows, events) do
+    if rows do
+      socket
+      |> reconcile_admission(if is_list(events), do: events, else: [])
+      |> reconcile_cancellation(if events == [], do: :replay, else: events)
+    else
+      if socket.assigns.uncertain_id &&
+           Enum.any?(events, &(&1.request_id == socket.assigns.uncertain_id)),
+         do: reconcile_admission(socket, events),
+         else: socket
     end
   end
 
@@ -459,13 +459,15 @@ defmodule ChatHostWeb.ChatLive.Show do
 
   def handle_event("cancel-turn", %{"token" => token}, %{assigns: %{server: pid}} = socket)
       when is_pid(pid) do
-    with {:ok, ref} <- cancellation_reference(socket, token) do
-      result = Server.abort_run(pid, ref.run_id, timeout: 5_000)
-      socket = socket |> clear_flash(:error) |> clear_flash(:info) |> assign(:cancellation, ref)
-      socket = socket |> history(:latest) |> reconcile_cancellation(:replay)
-      {:noreply, cancellation_feedback(socket, result)}
-    else
-      _ -> {:noreply, socket}
+    case cancellation_reference(socket, token) do
+      {:ok, ref} ->
+        result = Server.abort_run(pid, ref.run_id, timeout: 5_000)
+        socket = socket |> clear_flash(:error) |> clear_flash(:info) |> assign(:cancellation, ref)
+        socket = socket |> history(:latest) |> reconcile_cancellation(:replay)
+        {:noreply, cancellation_feedback(socket, result)}
+
+      _ ->
+        {:noreply, socket}
     end
   end
 
@@ -477,10 +479,12 @@ defmodule ChatHostWeb.ChatLive.Show do
         %{assigns: %{server: pid}} = socket
       )
       when is_pid(pid) and is_binary(token) and byte_size(token) <= 4096 do
-    with {:ok, ref} <- cancellation_reference(socket, token) do
-      {:noreply, socket |> assign(:cancellation, ref) |> reconcile_cancellation(:replay)}
-    else
-      _ -> {:noreply, push_event(socket, "cancellation-settled", %{token: token})}
+    case cancellation_reference(socket, token) do
+      {:ok, ref} ->
+        {:noreply, socket |> assign(:cancellation, ref) |> reconcile_cancellation(:replay)}
+
+      _ ->
+        {:noreply, push_event(socket, "cancellation-settled", %{token: token})}
     end
   end
 

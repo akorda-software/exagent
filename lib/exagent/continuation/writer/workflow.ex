@@ -193,7 +193,7 @@ defmodule ExAgent.Continuation.Writer.Workflow do
          index = length(step_nodes(frame)),
          step when not is_nil(step) <-
            Enum.at(
-             definition.steps,
+             ExAgent.Coordination.Composition.steps(definition),
              if(frame["cursor"] == "completed", do: index - 1, else: index)
            ),
          true <- step.id === step_id do

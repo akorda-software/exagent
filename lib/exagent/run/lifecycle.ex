@@ -93,7 +93,17 @@ defmodule ExAgent.Run.Lifecycle do
         admitted \\ nil
       )
 
-  def resume(%Catalog{} = catalog, reference, opts, observer, admitted) do
+  def resume(source, reference, opts, observer, admitted) do
+    case Catalog.cast(source) do
+      {:ok, catalog} ->
+        resume_catalog(catalog, reference, opts, observer, admitted)
+
+      :error ->
+        resume_record(source, reference, Writer.bind_run_options(opts), observer, admitted, nil)
+    end
+  end
+
+  defp resume_catalog(catalog, reference, opts, observer, admitted) do
     with {:ok, runtime} <- Writer.agent_runtime_config(opts[:continuation]),
          {:ok, record} <- Record.load_resume_record(runtime.store, runtime.id, reference),
          :ok <- Writer.check_fence(runtime, record),
@@ -116,10 +126,6 @@ defmodule ExAgent.Run.Lifecycle do
       false -> unresolved_resume(reference, :unsupported_operation)
       {:error, reason} -> unresolved_resume(reference, reason)
     end
-  end
-
-  def resume(agent, reference, opts, observer, admitted) do
-    resume_record(agent, reference, Writer.bind_run_options(opts), observer, admitted, nil)
   end
 
   defp resume_record(agent, reference, opts, observer, admitted, loaded) do

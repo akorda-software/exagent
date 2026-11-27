@@ -174,7 +174,7 @@ defmodule ExAgent.Retention.Erasure do
   defp drain_owners(store, kind, members, fence, explicit, deadline) do
     local =
       for id <- members,
-          pid <- Index.retention_owners(kind, store.namespace, id),
+          pid <- Index.retention_owners(kind, Store.namespace(store), id),
           into: %{},
           do: {pid, id}
 

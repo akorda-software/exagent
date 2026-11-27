@@ -11,7 +11,10 @@ defmodule ExAgent.InstallTest do
     {ExAgent.Server, :regeneration_target, 1},
     # The background starter ships a discoverable cassette-backed Eval suite.
     {ExAgent.Eval, :equals, 0},
-    {ExAgent.Eval.Case, :new, 3}
+    {ExAgent.Eval.Case, :new, 3},
+    # Resolve callback values and the effective Store namespace through their owners.
+    {ExAgent.Catalog, :cast, 1},
+    {ExAgent.Store, :namespace, 1}
   ]
 
   # Igniter.Test matches globs against absolute paths. Load the virtual files

@@ -598,6 +598,18 @@ defmodule ExAgent.Store do
     end
   end
 
+  @doc stability: :candidate
+  @doc "Return the effective namespace of a scoped Store."
+  @spec namespace(scoped()) :: String.t()
+  def namespace(%Scope{namespace: namespace}), do: namespace
+
+  @doc false
+  @spec scope_parts(term()) :: {:ok, scoped(), {module(), term()}, String.t()} | :error
+  def scope_parts(%Scope{store: store, namespace: namespace} = scope),
+    do: {:ok, scope, store, namespace}
+
+  def scope_parts(_), do: :error
+
   @doc "Persist an agent snapshot via the resolved `{module, config}` tuple."
   @spec save_agent_snapshot(t(), Snapshot.t()) :: :ok | {:error, term()}
   def save_agent_snapshot(%Scope{} = scope, %Snapshot{} = snapshot),

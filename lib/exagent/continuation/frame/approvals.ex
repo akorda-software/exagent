@@ -63,7 +63,10 @@ defmodule ExAgent.Continuation.Frame.Approvals do
                  &recorded_edit?/4
                )) and
             ExAgent.Tool.validate_args(
-              %ExAgent.Tool{parameters_json_schema: d["definition"]["parameters"]},
+              %ExAgent.Tool{
+                name: b["tool_name"],
+                parameters_json_schema: d["definition"]["parameters"]
+              },
               b["args"]
             ) == {:ok, b["args"]}
         end

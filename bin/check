@@ -7,7 +7,7 @@ Usage: ./bin/check [--partitions N] [--chaos|--chaos-long] [--integrations] [--p
 
 Validate the checkout locally before committing and pushing:
   format, offline Hex audit, unused lock entries, strict compilation, finite probes,
-  offline suite, dashboard, documentation, package contents/isolation and whitespace checks.
+  Dialyzer, offline suite, dashboard, documentation, package contents/isolation and whitespace checks.
 
 --partitions N      Run the offline suite in N isolated project copies (N >= 2)
                     and compare the final package with one built from that snapshot.
@@ -26,7 +26,9 @@ Validate the checkout locally before committing and pushing:
 Logs and generated files: .exagent-local/checks/<timestamp>-<pid>/
 Optional per-host shell configuration: .exagent-local/check-env.sh
 Requires the canonical Elixir 1.20.0 formatter, compatible OTP, Hex and Rebar.
-Prepare both dependency graphs with mix deps.get and (cd dashboard && mix deps.get).
+Prepare dependencies with mix deps.get at the root and in dashboard/,
+integrations/exagent_ash/ and integrations/kino_exagent/.
+Dialyzer caches PLTs in EXAGENT_DIALYZER_CACHE or the user cache directory.
 The Hex audit runs offline and fails if registry metadata is missing.
 Real provider and regular PostgreSQL tests remain separate opt-in acceptance gates.
 HELP
@@ -216,6 +218,9 @@ run staged-whitespace git diff --cached --check
 run format mix_cli "$evidence/format.done" format --check-formatted
 HEX_OFFLINE=1 run hex-audit mix_cli "$evidence/hex-audit.done" hex.audit
 run unused-deps mix_cli "$evidence/unused-deps.done" deps.unlock --check-unused
+for package in exagent exagent_dashboard exagent_ash kino_exagent; do
+  run "dialyzer-$package" "$EXAGENT_CHECK_ROOT/bin/check-dialyzer" "$package"
+done
 run dashboard "$EXAGENT_CHECK_ROOT/bin/check-dashboard" --no-deps-get
 if "$integrations"; then
   run kino_exagent check_integration kino_exagent

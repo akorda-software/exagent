@@ -2,7 +2,7 @@ defmodule ExAgent.MCP.Trace do
   @moduledoc false
 
   alias ExAgent.Observability.OpenTelemetry, as: OTel
-  alias OTel.{Context, Operation}
+  alias OTel.Operation
   import Bitwise, only: [band: 2]
 
   @compile {:no_warn_undefined,
@@ -129,18 +129,18 @@ defmodule ExAgent.MCP.Trace do
 
   def server(_, _, _, _, fun), do: fun.(nil)
 
-  defp server_parent(policy, actor, message, %Context{} = ambient) do
+  defp server_parent(_, _, _, nil), do: {nil, []}
+
+  defp server_parent(policy, actor, message, ambient) do
     if trusted?(policy, actor) do
       case remote_context(message) do
         nil -> {ambient, []}
-        native -> {%{ambient | native: native}, safely([], fn -> links(ambient.native) end)}
+        native -> OTel.remote_parent(ambient, native)
       end
     else
       {ambient, []}
     end
   end
-
-  defp server_parent(_, _, _, nil), do: {nil, []}
 
   defp trusted?(:trusted, _), do: true
 
@@ -181,8 +181,6 @@ defmodule ExAgent.MCP.Trace do
     sampling = if band(String.to_integer(flags, 16), 1) == 1, do: "01", else: "00"
     prefix <> sampling <> suffix
   end
-
-  defp links(context), do: :opentelemetry.links([:otel_tracer.current_span_ctx(context)])
 
   def target(nil, _, _), do: :ok
 

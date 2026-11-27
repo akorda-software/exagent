@@ -44,11 +44,12 @@ Rebar y `elixir`, `git`, `timeout`, `sha256sum` y `tee` (más `tar` y `nproc` al
 particionar); si no, sale 64. Carga `.exagent-local/check-env.sh` si existe
 (sólo tooling del host, ignorado por Git) y fija `MIX_ENV=test EXAGENT_OFFLINE=1`.
 
-Prepara las dependencias del núcleo y del dashboard con `mix deps.get` en la
-raíz y en `dashboard/`.
+Prepara las dependencias con `mix deps.get` en la raíz, `dashboard/`,
+`integrations/exagent_ash/` e `integrations/kino_exagent/`.
 
 Fases, en orden: `whitespace`, `staged-whitespace`, `format` (sin escribir),
-`hex-audit`, `unused-deps`, `dashboard`, integraciones si se solicitan,
+`hex-audit`, `unused-deps`, Dialyzer del núcleo y los tres compañeros, `dashboard`,
+integraciones si se solicitan,
 `harness` (compilación estricta, C0,
 snippets, R3, evals y load smoke), `suite` (semilla 37556), `chaos` si se
 solicita, `docs` (ExDoc estricto), `docs-links`, `package` (`hex.build`),
@@ -66,6 +67,12 @@ solicita, `docs` (ExDoc estricto), `docs-links`, `package` (`hex.build`),
   dependencias del paquete hermano. Deja su recibo en
   `.exagent-local/checks/dashboard-*`. La etapa de tests exige `test.done`
   tras volver de Mix. Una salida cero prematura falla con código 70.
+- **Dialyzer.** `bin/check-dialyzer` analiza los cuatro proyectos y se ejecuta
+  también en las dos celdas de CI manual. Usa `MIX_ENV=dev` y conserva las
+  PLT por checkout, proyecto y toolchain bajo
+  `${XDG_CACHE_HOME:-$HOME/.cache}/exagent/dialyzer`. Para elegir otro
+  directorio de caché, usa `EXAGENT_DIALYZER_CACHE`. Los avisos y las
+  exclusiones que dejen de coincidir hacen fallar el gate.
 - **`--integrations`.** Prepara las dependencias con `MIX_ENV=test mix deps.get`
   dentro de `integrations/kino_exagent` y `integrations/exagent_ash`. Usa el
   [tooling aislado](environment.md) de este host. Cada proyecto comprueba

@@ -296,6 +296,7 @@ defmodule ExAgent.Coordination.Flow do
   defp normalize_input(_, input), do: {:ok, input}
 
   @doc false
+  @spec branch_step(t(), String.t()) :: map() | nil
   def branch_step(%__MODULE__{kind: :map, steps: [template]}, id), do: %{template | id: id}
   def branch_step(%__MODULE__{steps: steps}, id), do: Enum.find(steps, &(&1.id === id))
 

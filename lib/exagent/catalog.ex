@@ -156,6 +156,12 @@ defmodule ExAgent.Catalog do
 
   def new(_), do: Options.invalid!("Catalog.new", :entries, "a list of versioned definitions")
 
+  @doc stability: :candidate
+  @doc "Recognize a catalogue in a host callback and return it as an opaque catalogue."
+  @spec cast(term()) :: {:ok, t()} | :error
+  def cast(%__MODULE__{} = catalog), do: {:ok, catalog}
+  def cast(_), do: :error
+
   @doc candidate_variants: [:handoff_policies, :workflow_entries]
   @doc """
   Resolve an exact definition reference or the identity reported for a run
@@ -220,6 +226,9 @@ defmodule ExAgent.Catalog do
   end
 
   @doc false
+  @spec classify(result, t() | nil) ::
+          result | {:error, ExAgent.RunError.t() | {:definition_incompatible, atom()}}
+        when result: var
   def classify(result, nil), do: result
 
   def classify({:error, %ExAgent.RunError{reason: reason} = error}, %__MODULE__{}) do
