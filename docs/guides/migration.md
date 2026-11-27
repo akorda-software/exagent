@@ -71,6 +71,26 @@ Maintainers can run the Responses Background contract with
 `bin/check-req-llm-main`.
 [ReqLLM compatibility canary](https://github.com/akorda-software/exagent/blob/main/docs/development/verification.md#canario-de-reqllm-main)
 
+### Check Flex eligibility and EU service tiers
+
+LLMDB 2026.11.6 supplies the model and API eligibility for OpenAI Flex.
+Remove `service_tier: :flex` (or `"flex"`) from adapters without a matching
+catalogue entry, or select a Flex-capable model. An ineligible selection raises
+`ArgumentError` at construction. A request that reaches preflight with that
+selection returns `%ExAgent.RequestError{reason: {:invalid_option, :service_tier}}`
+before dispatch. Changing only the tier preserves the C7 binding.
+[Flex with fallback to Standard](models-and-limits.md#flex-with-fallback-to-standard)
+
+Doctor shows `model.lifecycle` for retired or scheduled models represented in
+the installed catalogue. To see the candidate `model.service_tier_retirement`
+row for affected OpenAI models in the EU, pass
+`--service-tier priority --base-url https://eu.api.openai.com/v1` or add
+`service_tier:` and `base_url:` to the host's `:exagent_doctor` configuration.
+Doctor also recognizes the effective ReqLLM endpoint when `base_url:` is
+omitted. For GPT-5.2, GPT-5.4 and GPT-5.4 mini in the EU, use
+`service_tier: :default` before January 11, 2027, or qualify GPT-6.2.
+[OpenAI API deprecations](https://developers.openai.com/api/docs/deprecations)
+
 ### Declare closed tools explicitly
 
 With ReqLLM, the default `Tool.new/1` parameter schema (`%{}`) accepts any

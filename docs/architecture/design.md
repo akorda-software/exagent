@@ -200,6 +200,7 @@ Variantes candidatas dentro de contratos estables:
 |---|---|
 | Tool y contexto | Los campos y opciones de `Tool` `effect`, `reconcile`, `reservation_cents` y `max_heap_bytes`, y el campo `mcp_input` del cliente MCP de julio. El retorno incierto con uso, `RunContext.call_ref` y la clave del primer despacho. |
 | Modelos y mensajes | `ModelProfile.reasoning_binding` y `file_references`, `Message.Response.citations` y `Message.Usage.units`. La continuación de un terminal de solo narración en Responses sigue pendiente de evidencia. |
+| Doctor | `--base-url`, `--service-tier` y el aviso `model.service_tier_retirement` para la retirada de niveles de servicio. |
 | Límites y gasto | Los overrides `:usage_limits` por llamada en el núcleo y Server. El límite local configurado en la definición y `{:usage_limit_exceeded, :budget_cents, cents}` son estables. La cuenta compartida `:spend_budget` y su forma con `{:retry_after_ms, wait}`, sus diagnósticos de cuenta y su evento de liquidación son candidatos. |
 | Permisos | `args:` bajo `:rules`, con globs y comparadores `:command`, `:url` y `:path`. También `permission_rule` en la aprobación y su evento. Las reglas por nombre y `Permissions.decide/2` son estables. |
 | Catálogo y C7 | `Server.start_link/1` con `:continuation_catalog`, `:catalog` al decidir, el argumento catálogo de `ExAgent.resume/3` y `resume_stream/3`, `agent: catalog` en operaciones de efecto y `:definition` en `use Jobs.Durable`. Incluye las nuevas proyecciones, diagnósticos de binding y variantes del retry de lectura o preflight de modelo. |
@@ -868,7 +869,8 @@ Para el modelo configurado en Doctor, `model.lifecycle` avisa si LLMDB
 determina que está retirado o si el catálogo trae una fecha de retirada válida.
 También informa de un modelo deprecado sin fecha y de fechas inválidas.
 La fila es opcional. Proyecta el ID canónico, el estado, la fecha y el reemplazo
-cuando constan. El resultado general conserva el dictamen de las comprobaciones
+cuando constan, también si el perfil seleccionado falla su resolución.
+El resultado general conserva el dictamen de las comprobaciones
 obligatorias. Un modelo ajeno al catálogo carece de evidencia de retirada.
 
 `model.catalogue` muestra la versión instalada de LLMDB y cuándo se generó su
@@ -878,6 +880,12 @@ defecto es 30 días y admite configuración del host y un override en CLI.
 documentada por el proveedor. Los datos de admisión siguen siendo los del perfil
 seleccionado. Doctor puede avisar de un ID de redirección conocido aunque ya no
 aparezca en el catálogo instalado. [Notas de Google AI Studio](https://aistudio.google.com/docs/changelog)
+
+`model.service_tier_retirement` avisa del cierre de `fast` y `priority`
+el 11 de enero de 2027 para GPT-5.2, GPT-5.4 y GPT-5.4 mini en el
+endpoint directo de OpenAI `eu.api.openai.com`. El host declara el nivel y
+Doctor usa la URL configurada o la de ReqLLM. La fila es opcional.
+[Deprecaciones de OpenAI](https://developers.openai.com/api/docs/deprecations)
 
 **Responsabilidad.** Frontera de *una* interacción con el proveedor: el core entrega
 mensajes canónicos y `ModelRequestParameters` y recibe una `Message.Response`
@@ -1277,7 +1285,14 @@ puede superar esa cifra. [Guía](../guides/models-and-limits.md#reserve-a-shared
 ### Nivel de servicio y caché en el precio
 
 OpenAI Chat Completions y Responses reciben `service_tier:` por el
-codificador de stock. Los modelos compatibles admiten `"30m"` en
+codificador de stock. Flex exige la correspondencia del campo de petición
+y la API en LLMDB 2026.11.6. En construcción se usa `ArgumentError`. Si
+la selección llega a preflight, retorna `%RequestError{reason: {:invalid_option, :service_tier}}`.
+Dos adaptadores del mismo modelo y endpoint con Flex y Standard comparten
+el binding C7. Tras un 429 de capacidad de Flex, se factura la petición
+Standard que llega a procesarse. La cobertura de uso puede quedar parcial
+si el intento fallido no devuelve mediciones.
+Los modelos compatibles admiten `"30m"` en
 `prompt_cache:`. Responses también admite `"12h"`. El TTL explícito
 entra en el contexto de precios de stock.
 
@@ -3754,6 +3769,29 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Regresiones de Plug con réplicas sobre ETS y PostgreSQL,
   bucle C7 con peer local, metadatos OAuth sintéticos, rotación de un lock
   de `bef9485` y pausa y reanudación de un Server con eventos AG-UI.
+
+### 2026-11-27 — Elegibilidad Flex y retirada de niveles (ola 30)
+
+- **Problema.** El adaptador aceptaba Flex para modelos sin ruta declarada y
+  el fallo llegaba desde el proveedor. Doctor omitía una retirada conocida
+  si no resolvía el perfil indicado.
+- **Decisión.** Actualizar el catálogo de stock a LLMDB 2026.11.6 y usar la
+  correspondencia de petición Flex de OpenAI en la admisión. Incluye
+  entradas anteriores con la correspondencia de petición, sin indicador
+  explícito de soporte. Doctor conserva la información del catálogo y avisa
+  de la retirada regional de `fast` y `priority`.
+- **Alternativas.** Inferir la elegibilidad a partir del precio confunde
+  tarifas cacheadas con soporte. El rechazo del proveedor añade un
+  intento a una configuración que el catálogo permite validar localmente.
+- **Impacto y migración.** Una configuración Flex sin elegibilidad falla
+  antes de IO. Elegir Standard o un modelo elegible. El binding y la forma
+  persistida de C7 conservan la misma identidad al cambiar solo el nivel.
+  [Migración](../guides/migration.md#check-flex-eligibility-and-eu-service-tiers)
+- **Evidencia.** La prueba de precios ejercita las formas átomo y cadena,
+  el 429 con el mismo binding en las dos ramas y el uso de Standard.
+  Los dos casos Gemini del canario pasan en ReqLLM main. El catálogo declara
+  Sonnet 4.5 deprecado con fecha y todavía identifica Opus 4.5 como activo.
+  [Canario](../development/verification.md#canario-de-reqllm-main)
 
 ### 2026-11-27 — Manifiesto de la API estable de 3.0 (ola 28)
 

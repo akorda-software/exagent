@@ -113,6 +113,72 @@ defmodule ExAgent.DoctorTest do
                replacement: "gpt-5.4-mini"
              }
            } = check(report, "model.lifecycle")
+
+    # The catalogue explains a retirement even if the requested profile fails admission.
+    invalid = Doctor.report(:exagent, model: "openai:babbage-002", profile: :gemini_v1)
+    assert check(invalid, "model.profile").status == :missing
+    assert check(invalid, "model.lifecycle") == check(report, "model.lifecycle")
+  end
+
+  test "reports scheduled retirement from the catalogue" do
+    spec = "anthropic:claude-sonnet-4-5"
+    report = Doctor.report(:exagent, model: spec)
+    {:ok, entry} = LLMDB.model(spec)
+
+    # The expected state follows the catalogue date as the calendar advances.
+    assert is_binary(entry.lifecycle[:retires_at])
+    state = if LLMDB.Model.retired?(entry), do: :retired, else: :retirement_scheduled
+
+    assert %{
+             status: :warning,
+             required: false,
+             details: %{state: ^state, model: "claude-sonnet-4-5-20250929", retires_at: date}
+           } = check(report, "model.lifecycle")
+
+    assert date == entry.lifecycle[:retires_at]
+  end
+
+  test "reports the OpenAI EU retirement only for affected service tiers and models" do
+    eu = "https://EU.api.openai.com/v1?ignored=private-endpoint"
+    day = ~D[2027-01-11]
+    state = if Date.before?(Date.utc_today(), day), do: :scheduled, else: :effective
+
+    for {model, tier} <- [
+          {"gpt-5.2", :fast},
+          {"gpt-5.4", "priority"},
+          {"gpt-5.4-mini", :priority}
+        ] do
+      report =
+        Doctor.report(:exagent, model: "openai:" <> model, service_tier: tier, base_url: eu)
+
+      assert %{
+               status: :warning,
+               required: false,
+               details: %{
+                 provider: :openai,
+                 model: ^model,
+                 service_tier: name,
+                 data_residency: "eu",
+                 effective_at: "2027-01-11",
+                 state: ^state
+               }
+             } = check(report, "model.service_tier_retirement")
+
+      assert name == to_string(tier)
+      assert report.status == :ok
+      refute Jason.encode!(report) =~ "private-endpoint"
+    end
+
+    for {model, tier, endpoint} <- [
+          {"openai:gpt-5.4", :priority, "https://api.openai.com/v1"},
+          {"openai:gpt-5.4", :priority, "https://eu.api.openai.com.example/v1"},
+          {"openai:gpt-5.4", :default, eu},
+          {"openai:gpt-5.4-nano", :priority, eu},
+          {"anthropic:claude-haiku-5-5", :fast, eu}
+        ] do
+      report = Doctor.report(:exagent, model: model, service_tier: tier, base_url: endpoint)
+      refute check(report, "model.service_tier_retirement")
+    end
   end
 
   test "keeps inline model metadata out of the catalogue warning" do

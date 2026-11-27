@@ -140,10 +140,13 @@ Ejecuta `bin/check-req-llm-main` con el tooling de
 [entorno](environment.md) y acceso a GitHub y Hex. Toma las fuentes actuales,
 incluidos los archivos nuevos visibles a Git. En una copia bajo `TMPDIR`
 (`/tmp` por defecto) resuelve la rama `main` oficial y compila. Ejecuta el
-gate R1.2, el contrato de Responses Background y la suite offline de ExAgent.
+gate R1.2, los contratos de Responses Background y Gemini, y la suite offline de ExAgent.
 El contrato de Background usa un servidor local para verificar envío,
-consulta, cancelación y pérdida de acuse en los POST. El pin y lock del
-checkout quedan intactos.
+consulta, cancelación y pérdida de acuse en los POST. La fase `google` usa
+el mismo transporte local para comprobar el orden de resultados por
+intercambio, incluso cuando se repite un ID en otro turno, y el motivo de
+fin de un candidato vacío en la operación `:object`.
+[ReqLLM #1281](https://github.com/agentjido/req_llm/pull/1281) · [ReqLLM #1286](https://github.com/agentjido/req_llm/pull/1286)
 
 El comando presenta el SHA resuelto, los fallos por fase y el resultado de
 ExUnit. Devuelve un código distinto de cero ante cualquier fallo. Descarta la

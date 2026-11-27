@@ -3,6 +3,7 @@ defmodule ExAgent.ReqLLMPricingTest do
 
   alias ExAgent.{Message, Model, ModelRequestParameters, ModelSettings, RequestError}
   alias ExAgent.Message.Usage
+  alias ExAgent.Models.Fallback
   alias ExAgent.Models.ReqLLM, as: Adapter
   alias ExAgent.Test.MCPHTTPServer
 
@@ -22,6 +23,89 @@ defmodule ExAgent.ReqLLMPricingTest do
       assert Usage.service_tier(usage) == returned
       assert_in_delta usage.accounting["cost"]["subtotal_cents"], cents, 0.0001
     end
+  end
+
+  test "Flex requires a catalogue mapping for the selected model and API" do
+    assert %Adapter{} = Adapter.new(model: "openai:gpt-5.4", service_tier: "flex")
+
+    chat_only = %{
+      provider: :openai,
+      id: "custom-flex",
+      extra: %{
+        wire: %{protocol: "openai_responses"},
+        experimental: %{
+          "modes" => %{
+            "flex" => %{
+              "supported" => true,
+              "apis" => ["chat_completions"],
+              "provider" => %{"body" => %{"service_tier" => "flex"}}
+            }
+          }
+        }
+      }
+    }
+
+    for spec <- ["openai:gpt-4", "openai:gpt-6.2-astra", chat_only], tier <- [:flex, "flex"] do
+      assert_raise ArgumentError, ~r/:service_tier.*eligible.*Flex/, fn ->
+        Adapter.new(model: spec, service_tier: tier)
+      end
+    end
+
+    for tier <- [:flex, "flex"] do
+      base = buffered("openai:gpt-4", chat_response("gpt-4"))
+      model = %{base | service_tier: tier}
+      messages = [Message.new_request([%Message.Part.User{content: "ok"}])]
+      settings = %ModelSettings{max_tokens: 64}
+      params = %ModelRequestParameters{}
+
+      error =
+        {:error, %RequestError{provider: :req_llm, reason: {:invalid_option, :service_tier}}}
+
+      assert request(model) == error
+      assert Model.validate_resume(model, messages, settings, params) == error
+
+      literal = %Adapter{model: "openai:gpt-4", service_tier: tier}
+      assert Enum.to_list(Model.request_stream(literal, messages, settings, params)) == [error]
+      assert request(literal) == error
+    end
+
+    refute_received {:wire, _, _, _}
+  end
+
+  test "a Flex 429 falls through to Standard with the same C7 binding and one usage report" do
+    handler = fn
+      %{json: %{"service_tier" => "flex"}} ->
+        body = %{"error" => %{"code" => "resource_unavailable", "message" => "Flex unavailable"}}
+        {429, [{"content-type", "application/json"}], Jason.encode!(body)}
+
+      %{json: %{"service_tier" => "default"}} ->
+        {200, [{"content-type", "application/json"}], Jason.encode!(responses("default"))}
+    end
+
+    server = start_supervised!({MCPHTTPServer, owner: self(), handler: handler})
+    url = String.replace_suffix(MCPHTTPServer.url(server), "/mcp", "/v1")
+    opts = [model: @luna, api_key: "fixture", base_url: url]
+    flex = Adapter.new([service_tier: :flex] ++ opts)
+    standard = Adapter.new([service_tier: :default] ++ opts)
+    fallback = Fallback.new(models: [flex, standard], max_retries: 0, retry_statuses: [429])
+
+    assert {:ok, binding} = Model.continuation_binding(flex)
+    assert {:ok, ^binding} = Model.continuation_binding(standard)
+    assert {:ok, _} = Model.continuation_binding(fallback)
+
+    agent = ExAgent.new(model: fallback, model_settings: [max_tokens: 64])
+
+    assert {:ok, %{output: "ok", request_count: 1, usage_status: :partial, usage: usage}} =
+             ExAgent.run(agent, "ok")
+
+    assert [%{json: %{"service_tier" => "flex"}}, %{json: %{"service_tier" => "default"}}] =
+             MCPHTTPServer.journal(server)
+
+    assert Usage.service_tier(usage) == "default"
+    assert usage.input_tokens == 500
+    assert usage.output_tokens == 100
+
+    assert usage.accounting["cost"]["cents"] == nil
   end
 
   test "an absent, automatic or unrecognized billed tier cannot settle a tier-dependent cost" do

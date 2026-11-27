@@ -33,7 +33,7 @@ paquetes Hex, sin dependencias Git o de path ni overrides.
 | stream_data | `~> 1.4` | 1.4.0 | test | Generación y reducción de secuencias de comandos para las propiedades de C7. |
 | ex_doc | `~> 0.40.4` | 0.40.5 | dev | Tooling de documentación. |
 
-Transitivas relevantes: llm_db 2026.11.4 (catálogo empaquetado, exigido por
+Transitivas relevantes: llm_db 2026.11.6 (catálogo empaquetado, exigido por
 ReqLLM 1.31), zoi 0.19.0, nimble_options 1.2.0, splode 0.3.3, toml 0.7.0,
 websockex 0.5.1, gproc 1.2.0 (vía grpcbox 0.18.0, sólo con el exporter de test)
 y tls_certificate_check 1.36.0.

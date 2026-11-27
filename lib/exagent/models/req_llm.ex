@@ -201,7 +201,11 @@ defmodule ExAgent.Models.ReqLLM do
   application configuration or model `extra` reject before IO.
   `:service_tier` is an OpenAI request preference. It accepts `"auto"`,
   `"default"`, `"flex"`, `"priority"`, `"fast"`, `"ultrafast"` and `"scale"`
-  or the corresponding atoms. Availability depends on the model and project.
+  or the corresponding atoms. Flex requires a matching OpenAI request mapping in
+  the resolved LLMDB model. A model or API without that eligibility raises
+  `ArgumentError` in `new/1`. Request preflight returns a
+  `%ExAgent.RequestError{reason: {:invalid_option, :service_tier}}` before IO
+  if the adapter reaches it with an ineligible tier.
   Only the provider's returned tier is used for pricing. The stock
   ReqLLM 1.31 Messages encoder lacks a request field for Anthropic `:speed`.
   ExAgent rejects it during configuration.
@@ -320,9 +324,9 @@ defmodule ExAgent.Models.ReqLLM do
   `:provider_options` and `:http_options`. Unknown, duplicate or missing options,
   values of the wrong type, a model the catalogue cannot resolve, a profile that
   contradicts the catalogue, an unsupported reasoning mode or effort and a
-  `:prompt_cache` the provider cannot honour raise `ArgumentError`, offline and
-  without reading credentials. The result stores the resolved profile and
-  reasoning mode.
+  `:prompt_cache` or `:service_tier` the provider cannot honour raise
+  `ArgumentError`, offline and without reading credentials. The result stores
+  the resolved profile and reasoning mode.
   """
   @spec new(keyword()) :: t()
   def new(opts) do
@@ -414,22 +418,52 @@ defmodule ExAgent.Models.ReqLLM do
   end
 
   defp invalid_pricing_option(model, resolved) do
-    tier = model.service_tier
+    tier = tier_name(model.service_tier)
 
     cond do
       tier != nil and resolved.provider != :openai ->
         {:service_tier, "nil for models outside OpenAI"}
 
-      tier != nil and tier_name(tier) not in @openai_tiers ->
+      tier != nil and tier not in @openai_tiers ->
         {:service_tier, "one of " <> enumeration(@openai_tiers) <> " or the corresponding atom"}
 
-      Keyword.has_key?(model.provider_options, :anthropic_version) and
+      tier == "flex" and not flex_eligible?(resolved) ->
+        {:service_tier, "an eligible OpenAI model and API in the LLMDB catalogue for Flex"}
+
+      Keyword.keyword?(model.provider_options) and
+        Keyword.has_key?(model.provider_options, :anthropic_version) and
           (resolved.provider != :anthropic or
              model.provider_options[:anthropic_version] != @anthropic_version) ->
         {:anthropic_version, inspect(@anthropic_version) <> " for Anthropic models"}
 
       true ->
         nil
+    end
+  end
+
+  defp flex_eligible?(resolved) do
+    extra = resolved.extra || %{}
+    experimental = extra[:experimental] || extra["experimental"] || %{}
+
+    case experimental do
+      %{"modes" => %{"flex" => %{"provider" => %{"body" => %{"service_tier" => "flex"}}} = flex}} ->
+        api =
+          if catalogue_profile(resolved) == :openai_responses_v1,
+            do: "responses",
+            else: "chat_completions"
+
+        apis = Map.get(flex, "apis", [api])
+        Map.get(flex, "supported", true) == true and is_list(apis) and api in apis
+
+      _ ->
+        false
+    end
+  end
+
+  defp pricing_options!(model, resolved) do
+    case invalid_pricing_option(model, resolved) do
+      nil -> :ok
+      {key, _} -> fail!({:invalid_option, key})
     end
   end
 
@@ -862,16 +896,12 @@ defmodule ExAgent.Models.ReqLLM do
 
   defp interaction(model, messages, settings, params, mode) do
     with {:ok, resolved} <- Backend.model(model.model) do
+      pricing_options!(model, resolved)
       model = settle!(model)
       validate_provider_defaults!(resolved)
       validate_profile!(model, resolved)
       {endpoint, request_endpoint} = endpoints(model, resolved)
       validate_options!(model, request_endpoint)
-
-      case invalid_pricing_option(model, resolved) do
-        nil -> :ok
-        {key, _} -> fail!({:invalid_option, key})
-      end
 
       credential = credential!(model, resolved)
       validate_auth!(model, resolved)
@@ -1068,11 +1098,10 @@ defmodule ExAgent.Models.ReqLLM do
   @impl true
   def request_stream(model, messages, settings, params) do
     with {:ok, resolved} <- Backend.model(model.model),
+         :ok <- pricing_options!(model, resolved),
          %{profile: profile, total_timeout: timeout} when profile in @tool_profiles <-
            settle!(model) do
       if is_integer(timeout) and timeout in 1..@max_total_timeout do
-        _ = resolved
-
         ExAgent.Models.ReqLLMStream.new(
           fn register, emit ->
             # Tool-argument previews are opt-in; other consumers never see them.
@@ -1105,6 +1134,9 @@ defmodule ExAgent.Models.ReqLLM do
   rescue
     _ in ArgumentError ->
       {:error, %RequestError{provider: :req_llm, reason: :invalid_message_or_options}}
+  catch
+    {:req_llm_adapter, reason} ->
+      {:error, %RequestError{provider: :req_llm, reason: reason}}
   end
 
   defp stream_settings!(_, settings, mode) when mode in [:buffered, :preflight], do: settings

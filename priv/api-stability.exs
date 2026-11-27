@@ -2272,10 +2272,11 @@
     {Mix.Tasks.Exagent.Doctor,
      [
        options: [
-         candidate_options: [:catalogue_max_age_days, :check_catalog, :check_recovery, :files_api,
-          :stored_responses]
+         candidate_options: [:base_url, :catalogue_max_age_days, :check_catalog, :check_recovery,
+          :files_api, :service_tier, :stored_responses]
        ],
        mix_switches: [
+         base_url: [:string, :keep],
          catalogue_max_age_days: [:integer, :keep],
          check_catalog: [:boolean, :keep],
          check_catalog_lock: [:boolean, :keep],
@@ -2288,10 +2289,11 @@
          json: [:boolean, :keep],
          model: [:string, :keep],
          profile: [:string, :keep],
+         service_tier: [:string, :keep],
          stored_responses: [:boolean, :keep]
        ],
        candidate_variants: [:catalog_checks, :model_lifecycle, :provider_redirect,
-        :provider_retention]
+        :provider_retention, :service_tier_retirement]
      ]},
     {Mix.Tasks.Exagent.Gen.Live, []},
     {Mix.Tasks.Exagent.Install, []}

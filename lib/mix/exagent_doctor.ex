@@ -16,6 +16,10 @@ defmodule ExAgent.Mix.Doctor do
     "gemini-2.5-pro" => {"gemini-3.8-flash", ~D[2026-12-01]},
     "gemini-2.5-flash" => {"gemini-3.5-flash-lite", ~D[2026-12-01]}
   }
+  # OpenAI API deprecations, announced 2026-11-18 for EU data residency.
+  @eu_fast_shutdown ~D[2027-01-11]
+  @eu_fast_models ~w(gpt-5.2 gpt-5.2-2025-12-11 gpt-5.4 gpt-5.4-2026-03-05
+                     gpt-5.4-mini gpt-5.4-mini-2026-03-17)
 
   @spec report(atom(), keyword()) :: map()
   def report(app, opts) do
@@ -37,7 +41,7 @@ defmodule ExAgent.Mix.Doctor do
     store = store_checks(opts[:store], probe, running)
 
     checks =
-      model_checks(opts[:model], opts[:profile]) ++
+      model_checks(opts[:model], opts[:profile], opts) ++
         provider_retention_checks(opts) ++
         [catalogue(max_age)] ++
         stock_transport() ++
@@ -154,13 +158,14 @@ defmodule ExAgent.Mix.Doctor do
     end
   end
 
-  defp model_checks(nil, nil),
+  defp model_checks(nil, nil, _opts),
     do: [row("model.profile", :unverified, "Pass --model provider:model or --model test.")]
 
-  defp model_checks(spec, profile) do
-    opts = if profile in [nil, "auto", :auto], do: [], else: [profile: profile_atom(profile)]
+  defp model_checks(spec, profile, opts) do
+    profile_opts =
+      if profile in [nil, "auto", :auto], do: [], else: [profile: profile_atom(profile)]
 
-    case resolve_catalogue(spec, opts) do
+    case resolve_catalogue(spec, profile_opts) do
       {:ok, %Models.Test{}} ->
         [
           row("model.profile", :ok, "Run the scripted model locally.", %{
@@ -196,7 +201,7 @@ defmodule ExAgent.Mix.Doctor do
             if(present, do: :ok, else: :unverified),
             "Supply the provider key through the environment or the host adapter; validity requires a separate provider check."
           )
-        ] ++ lifecycle_checks(resolved) ++ redirect_checks(resolved)
+        ] ++ model_warnings(resolved, opts)
 
       :unlisted ->
         [
@@ -207,12 +212,56 @@ defmodule ExAgent.Mix.Doctor do
           )
         ] ++ redirect_checks(spec)
 
+      {:invalid_profile, entry} ->
+        invalid_profile() ++ model_warnings(entry, opts)
+
       _ ->
         invalid_profile()
     end
   rescue
     _ -> invalid_profile()
   end
+
+  defp model_warnings(model, opts),
+    do: lifecycle_checks(model) ++ redirect_checks(model) ++ service_tier_checks(model, opts)
+
+  defp service_tier_checks(%LLMDB.Model{provider: :openai} = model, opts) do
+    id = model.provider_model_id || model.id
+    tier = opts[:service_tier]
+
+    with true <- id in @eu_fast_models,
+         true <- tier in [:fast, :priority, "fast", "priority"],
+         endpoint when is_binary(endpoint) <-
+           ReqLLM.Provider.Options.effective_base_url(ReqLLM.Providers.OpenAI, model,
+             base_url: opts[:base_url]
+           ),
+         {:ok, %URI{scheme: "https", host: host}} when is_binary(host) <- URI.new(endpoint),
+         true <- String.downcase(host) == "eu.api.openai.com" do
+      state =
+        if Date.before?(Date.utc_today(), @eu_fast_shutdown), do: :scheduled, else: :effective
+
+      [
+        row(
+          "model.service_tier_retirement",
+          :warning,
+          "Use service_tier: default for this model with EU data residency, or qualify GPT-6.2.",
+          %{
+            provider: :openai,
+            model: id,
+            service_tier: to_string(tier),
+            data_residency: "eu",
+            effective_at: Date.to_iso8601(@eu_fast_shutdown),
+            state: state
+          },
+          false
+        )
+      ]
+    else
+      _ -> []
+    end
+  end
+
+  defp service_tier_checks(_, _), do: []
 
   defp redirect_checks(%LLMDB.Model{provider: :google} = model),
     do: google_redirect(model.provider_model_id || model.id)
@@ -320,9 +369,17 @@ defmodule ExAgent.Mix.Doctor do
 
   defp lookup(spec, opts) do
     case LLMDB.model(spec) do
-      {:ok, model} -> Model.resolve(model, opts)
-      {:error, :not_found} -> :unlisted
-      _ -> :invalid
+      {:ok, model} ->
+        case Model.resolve(model, opts) do
+          {:ok, _} = result -> result
+          {:error, _} -> {:invalid_profile, model}
+        end
+
+      {:error, :not_found} ->
+        :unlisted
+
+      _ ->
+        :invalid
     end
   end
 

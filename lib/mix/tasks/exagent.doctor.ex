@@ -8,13 +8,16 @@ defmodule Mix.Tasks.Exagent.Doctor do
                :check_catalog,
                :check_recovery,
                :files_api,
-               :stored_responses
+               :stored_responses,
+               :base_url,
+               :service_tier
              ],
              candidate_variants: [
                :catalog_checks,
                :model_lifecycle,
                :provider_redirect,
-               :provider_retention
+               :provider_retention,
+               :service_tier_retirement
              ]
   @moduledoc """
   Inspect the local model catalogue, transport, optional dependencies and host runtime.
@@ -37,6 +40,11 @@ defmodule Mix.Tasks.Exagent.Doctor do
   Pass `--files-api` or `--stored-responses` to report the provider's separate
   retention policy for those features. Set `:files_api` or
   `:stored_responses` to true in the host configuration for persistent checks.
+
+  The optional `model.service_tier_retirement` warning checks `--service-tier`
+  (`service_tier:` in host configuration) for the affected OpenAI models.
+  Doctor uses `--base-url` (`base_url:` in configuration) or the effective
+  ReqLLM endpoint to identify OpenAI EU data residency.
   Declare per-host targets under `config :my_app, :exagent_doctor`, using the same
   `:store` descriptor, `:conversations` supervisor name and `:mcp_finch` child
   options as the application. Compile the host before running the CLI.
@@ -74,6 +82,8 @@ defmodule Mix.Tasks.Exagent.Doctor do
     profile: [:string, :keep],
     files_api: [:boolean, :keep],
     stored_responses: [:boolean, :keep],
+    base_url: [:string, :keep],
+    service_tier: [:string, :keep],
     catalogue_max_age_days: [:integer, :keep],
     json: [:boolean, :keep],
     check_store: [:boolean, :keep],
@@ -93,7 +103,7 @@ defmodule Mix.Tasks.Exagent.Doctor do
     unless rest == [] and invalid == [] and Keyword.keys(cli) == Enum.uniq(Keyword.keys(cli)),
       do:
         Mix.raise(
-          "Use --model MODEL, --profile PROFILE, --files-api, --stored-responses, --catalogue-max-age-days DAYS, --json, --check-store, --check-run-headers, --check-recovery, --check-catalog, --check-catalog-lock, --check-jobs or --check-quota."
+          "Use --model MODEL, --profile PROFILE, --files-api, --stored-responses, --base-url URL, --service-tier TIER, --catalogue-max-age-days DAYS, --json, --check-store, --check-run-headers, --check-recovery, --check-catalog, --check-catalog-lock, --check-jobs or --check-quota."
         )
 
     app = Mix.Project.config()[:app] || Mix.raise("Run mix exagent.doctor in a consumer project.")
@@ -107,6 +117,8 @@ defmodule Mix.Tasks.Exagent.Doctor do
                  :profile,
                  :files_api,
                  :stored_responses,
+                 :base_url,
+                 :service_tier,
                  :catalogue_max_age_days,
                  :store,
                  :catalog,

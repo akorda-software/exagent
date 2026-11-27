@@ -9,6 +9,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- The lock uses LLMDB 2026.11.6 with stock ReqLLM 1.31.0. OpenAI Flex requires
+  model and API eligibility from LLMDB. Switch ineligible configurations to
+  Standard or an eligible model. A 429 fallback from Flex to Standard on the
+  same model and endpoint shares a C7 binding. Doctor keeps catalogue
+  retirement warnings when the selected profile cannot run and warns about
+  the OpenAI EU retirement of `fast` and `priority` for applicable models.
+  [Migration](guides/migration.md#check-flex-eligibility-and-eu-service-tiers)
+
 - The versioned API manifest records the public surface of stable modules.
   ExDoc labels candidate functions and callbacks within those modules.
   Stable contracts follow strict SemVer from 3.0. Candidate functions, options,

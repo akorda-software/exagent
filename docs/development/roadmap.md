@@ -26,6 +26,16 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   AG-UI genera un ID por intento. Regresiones sobre ETS, PostgreSQL privado,
   un peer MCP local y un Server C7.
   [Migración](../guides/migration.md#apply-the-wave-29-qa-fixes)
+- **Elegibilidad Flex y canario Gemini (ola 30, propuesta 6).** LLMDB
+  2026.11.6 alimenta la admisión de Flex. Una prueba de transporte comprueba
+  la cascada de un 429 a Standard y el binding C7 común. Doctor muestra
+  retiradas del catálogo y el fin de `fast` y `priority` para los modelos
+  afectados en la UE. Contra ReqLLM main pasan el orden de resultados
+  paralelos y el candidato vacío en `:object`. Con stock 1.31.0, Gemini
+  invirtió los resultados fuera de orden y aceptó el turno después
+  de cancelar las tools aunque stock los fusionó con el texto de usuario.
+  El ensayo de Luna sirvió Flex y luego Standard ante un 429 local.
+  [Migración](../guides/migration.md#check-flex-eligibility-and-eu-service-tiers)
 
 - **Huella y candado de despliegue (ola 29, propuesta 1).** API candidata
   para derivar referencias de agentes y verificar las versiones protegidas

@@ -392,6 +392,27 @@ configuration and save the plan. Receipts include the arguments and return
 status, a count of synthetic invocations, reported token counts and stock
 ReqLLM's rounded cost estimate.
 
+## Luna fallback and Gemini tool history (wave 30)
+
+`models30` uses stock ReqLLM 1.31.0 and LLMDB 2026.11.6. It tries Flex on
+Luna, then uses a local 429 and a real Standard request if Flex succeeds.
+It exercises two Gemini calls to the same tool in one batch, sends the
+results in reverse order and starts a new turn after supplying cancelled
+tool results in a separate history message. It waits before retrying
+Google HTTP 429 and allows two such retries across the run.
+
+```sh
+python3 test/support/live_qualification/run.py \
+  --suite models30 --live --dotenv .env --budget-usd 0.30 \
+  --artifacts /path/to/new-artifact-directory
+```
+
+The mode-0600 dotenv supplies both keys. Use `--offline-check` in place of
+`--live --dotenv .env` to record the plan. The probe reserves USD 0.07 for
+up to seven real requests. `calls.jsonl` records each HTTP attempt and
+`summary.json` records the observed provider behavior and the measured
+subtotal at published rates. Invoice data is outside the probe.
+
 ## Budget and privacy assumptions
 
 Every new artifact directory starts its own count0/reservation0 ledger. The

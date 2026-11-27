@@ -228,6 +228,11 @@ model = ExAgent.Models.ReqLLM.new(model: "openai:gpt-5.5", api_key: key,
   only by the local envelope check. Gemini caches prompts implicitly and
   reports cached tokens as `cache_read`; `prompt_cache` rejects.
 
+When supplying your own Gemini history on ReqLLM 1.31.0, send the results of a
+parallel batch in the order of the model's calls. Gemini 3.5 Flash-Lite assigned
+out-of-order results to the wrong calls in the live check.
+[ReqLLM #1281](https://github.com/agentjido/req_llm/pull/1281)
+
 Returned reasoning becomes `ExAgent.Message.Part.Thinking` parts; streamed
 reasoning arrives as provisional `{:thinking_delta, text}` events. Output
 budgets usually include reasoning tokens, and streaming keeps its `max_tokens`
@@ -906,11 +911,39 @@ catalogue lacks its rate.
 ## Choose an OpenAI service tier
 
 Set `service_tier: :flex` or `service_tier: :priority` on a direct OpenAI
-adapter when the model and project allow it. Use
+adapter when the model and project allow it. Flex requires a compatible
+request mapping for the model and API in the installed LLMDB catalogue.
+`Models.ReqLLM.new/1` raises `ArgumentError` for an ineligible Flex selection.
+Request preflight returns `%ExAgent.RequestError{reason: {:invalid_option, :service_tier}}`
+if the adapter reaches it with that configuration. Use
 `ExAgent.Message.Usage.service_tier(result.usage)` to read the returned
 level. Stock prices with the returned level. If different rates apply
 and the level is unknown, the cost remains partial.
 [OpenAI Responses parameters](https://developers.openai.com/api/reference/resources/responses/methods/create)
+
+### Flex with fallback to Standard
+
+Use two adapters for the same model and endpoint. Their C7 bindings match, so
+either can continue the same history. Disable same-candidate retries to try
+Standard immediately on HTTP 429.
+
+```elixir
+alias ExAgent.Models.{Fallback, ReqLLM}
+
+opts = [model: "openai:gpt-6-luna", api_key: System.fetch_env!("OPENAI_API_KEY")]
+flex = ReqLLM.new([service_tier: :flex] ++ opts)
+standard = ReqLLM.new([service_tier: :default] ++ opts)
+
+model = Fallback.new(models: [flex, standard], max_retries: 0, retry_statuses: [429])
+agent = ExAgent.new(model: model)
+```
+
+OpenAI bills only the successful Standard request when Flex returns
+`429 Resource Unavailable` without processing the request. The fallback
+matches the HTTP status, which also includes other kinds of 429.
+ExAgent can still mark usage and cost coverage partial when the failed attempt
+supplies no usage. Reserve for Standard rates when budgeting this pair.
+[OpenAI Flex capacity errors](https://developers.openai.com/api/docs/guides/flex-processing#resource-unavailable-errors)
 
 ## Compact long conversations
 
