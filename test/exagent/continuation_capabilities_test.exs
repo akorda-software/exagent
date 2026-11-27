@@ -38,7 +38,8 @@ defmodule ExAgent.ContinuationCapabilitiesTest do
 
   test "the ReqLLM main canary can be run directly" do
     path = Path.expand("../../bin/check-req-llm-main", __DIR__)
-    assert Bitwise.band(File.stat!(path).mode, 0o111) == 0o111
+    # Checkouts honor the umask, so only the owner execute bit is guaranteed.
+    assert Bitwise.band(File.stat!(path).mode, 0o100) == 0o100
     assert {help, 0} = System.cmd(path, ["--help"])
     assert help =~ "Usage:"
   end
