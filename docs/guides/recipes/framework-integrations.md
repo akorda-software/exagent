@@ -528,6 +528,12 @@ state document holds the current step.
 Use the terminal `result` for the accepted answer. Text deltas can show
 reviewed or unguarded drafts before that answer is available.
 
+Pass `child_events: :all` at admission for delegated run activity. Activity
+messages carry identifiers and status for children, acknowledged background
+submissions and terminal job notices. Use `reasoning: &MyApp.Reasoning.review/2`
+in `AGUI.new/3` to opt in to reviewed provider summaries on unguarded turns.
+[Activity and summary fields](../migration.md#render-ag-ui-activity-and-summaries)
+
 For a resume, use the authenticated thread's current paused attempt and
 a fresh wire run ID. In the decoder binding add `:resume` with the
 authorized conversation `:id` and `:namespace`, the `:record_id` and

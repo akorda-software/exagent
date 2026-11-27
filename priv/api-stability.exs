@@ -616,7 +616,8 @@
          {:version, 2, :optional, :stable}
        ],
        candidate_variants: [:approval_requested_deferral_kind,
-        :approval_requested_permission_rule, :approval_requested_timer]
+        :approval_requested_permission_rule, :approval_requested_timer, :child_run_stopped,
+        :job_started]
      ]},
     {ExAgent.Jobs,
      [
@@ -1260,7 +1261,8 @@
               {:service_tier, :optional, :no_validator_default, :candidate},
               {:total_timeout, :optional, :no_validator_default, :stable}
             ],
-            candidate_options: [:service_tier]
+            candidate_options: [:service_tier],
+            candidate_variants: [:reasoning_summary]
           ]},
          {:type, :profile, 0, [stability: :stable]},
          {:type, :t, 0, [stability: :stable]}

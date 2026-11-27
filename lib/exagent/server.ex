@@ -79,7 +79,8 @@ defmodule ExAgent.Server do
   (`Event.payload/2`); pass `stream_text: true` for `:text_delta` and
   `tool_call_deltas: true` for `:tool_call_delta`, and `child_events: :all` for
   the elements of children started with `ExAgent.run_child/4`, published with
-  the child's lineage. UI readers use `attach/3` with `delivery: :demand` and
+  the child's lineage and a candidate `:child_run_stopped` status. UI readers
+  use `attach/3` with `delivery: :demand` and
   read a bounded batch with `events_since/3`. After applying it, acknowledge
   its notice and cursor with `ack_events/4`. Each attached reader has at most
   one pending notice. Read `history_page/2` and check
@@ -2094,42 +2095,19 @@ defmodule ExAgent.Server do
     {:noreply, %{state | current: %{cur | progress: progress}}}
   end
 
-  # A child's event (child_events: :all) belongs to the current run's tree and
-  # carries the child's lineage in its envelope.
   def handle_info(
-        {:run_event, %RunEvent{type: :child, data: %{event: inner}} = event},
+        {:run_event, %RunEvent{type: :child, data: %{event: inner}}},
         %{current: %{run_id: run_id} = cur} = state
       )
       when inner.root_run_id == run_id do
-    case RunEvent.element(event) do
-      {:child, lineage, {type, data}} ->
-        data =
-          if type == :run_started, do: Map.put(data, :prompt, inner.data[:prompt]), else: data
-
-        {:noreply, broadcast(state, type, cur, event_payload(inner, type, data), lineage)}
-
-      nil ->
-        {:noreply, state}
-    end
+    {:noreply, publish_run_event(state, cur, inner)}
   end
 
-  # Terminal RunEvents have no element: the Server publishes its own terminal
-  # with persistence after integrating the outcome.
   def handle_info(
         {:run_event, %RunEvent{run_id: run_id} = event},
         %{current: %{run_id: run_id} = cur} = state
       ) do
-    case RunEvent.element(event) do
-      nil ->
-        {:noreply, state}
-
-      {type, data} ->
-        data =
-          if type == :run_started, do: Map.put(data, :prompt, event.data[:prompt]), else: data
-
-        lineage = Map.take(event, [:run_id, :root_run_id, :parent_run_id])
-        {:noreply, broadcast(state, type, cur, event_payload(event, type, data), lineage)}
-    end
+    {:noreply, publish_run_event(state, cur, event)}
   end
 
   # A cluster registry kept another owner after a partition healed. A run in
@@ -3967,7 +3945,37 @@ defmodule ExAgent.Server do
     }
   end
 
-  # Server runs are roots: without a RunEvent's lineage, the run is its own root.
+  defp publish_run_event(state, current, event) do
+    case server_event_element(event) do
+      nil ->
+        state
+
+      {type, data} ->
+        data =
+          if type == :run_started, do: Map.put(data, :prompt, event.data[:prompt]), else: data
+
+        lineage = Map.take(event, [:run_id, :root_run_id, :parent_run_id])
+        broadcast(state, type, current, event_payload(event, type, data), lineage)
+    end
+  end
+
+  # The Server settles the root separately, after confirming persistence.
+  # Child outcomes become status-only events for observers of the run tree.
+  defp server_event_element(%RunEvent{parent_run_id: parent, type: type, data: data})
+       when is_binary(parent) and type in [:run_finished, :run_failed, :run_paused] do
+    status =
+      case type do
+        :run_finished -> :succeeded
+        :run_paused -> :paused
+        :run_failed -> if(data[:reason] == :cancelled, do: :cancelled, else: :failed)
+      end
+
+    {:child_run_stopped, %{status: status}}
+  end
+
+  defp server_event_element(%RunEvent{type: :job_started, data: data}), do: {:job_started, data}
+  defp server_event_element(event), do: RunEvent.element(event)
+
   defp event_payload(
          %RunEvent{type: :output_partial, data: %{payload: payload}},
          :output_partial,
@@ -3977,6 +3985,7 @@ defmodule ExAgent.Server do
 
   defp event_payload(_, type, data), do: Event.payload(type, data)
 
+  # Without a RunEvent's lineage, the run is its own root.
   defp broadcast(state, type, cur, payload, lineage \\ nil) do
     seq = state.seq + 1
     run_id = cur[:run_id]

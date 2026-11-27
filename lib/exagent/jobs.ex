@@ -99,7 +99,7 @@ defmodule ExAgent.Jobs do
 
   use GenServer
 
-  alias ExAgent.{CallTimeout, ErrorProjection, ServerCall, Tool}
+  alias ExAgent.{CallTimeout, ErrorProjection, Run, RunContext, RunEvent, ServerCall, Tool}
   alias ExAgent.Message.Part.JobNotice
   alias ExAgent.Message.Usage
 
@@ -786,6 +786,8 @@ defmodule ExAgent.Jobs do
 
     case submit(jobs, {:start, new_id(), name, fun, notify, timeout}) do
       {:ok, job} ->
+        observe_start(ctx, job)
+
         %{
           "job_id" => job.id,
           "status" => "running",
@@ -816,6 +818,20 @@ defmodule ExAgent.Jobs do
         }
     end
   end
+
+  defp observe_start(%RunContext{events: %{sink: sink}} = ctx, job) when is_function(sink, 1) do
+    Run.deliver(
+      sink,
+      RunEvent.new(:job_started,
+        run_id: ctx.run_id,
+        root_run_id: ctx.root_run_id,
+        parent_run_id: ctx.parent_run_id,
+        data: %{job_id: job.id, tool: job.name}
+      )
+    )
+  end
+
+  defp observe_start(_ctx, _job), do: :ok
 
   defp new_id, do: "job_" <> Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
 

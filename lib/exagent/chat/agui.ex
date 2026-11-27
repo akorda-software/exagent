@@ -23,6 +23,12 @@ defmodule ExAgent.Chat.AGUI do
   result can arrive in the resumed attempt. Withheld tool results carry
   empty content and withheld metadata.
 
+  The encoder emits status-only activity for observed child runs, acknowledged
+  background submissions and host job notices. It tracks up to 256 activities
+  per attempt. Jobs can update an activity across attempts using the same
+  message ID. Open children without terminal evidence become `"unknown"`
+  when the root attempt ends.
+
   A confirmed C7 pause ends the stream with a native interrupt outcome.
   The `exagent.approval` custom event has two forms. A `"requested"` status
   carries `"items"`, each with an `"id"` and any available `"callRef"` and
@@ -42,8 +48,11 @@ defmodule ExAgent.Chat.AGUI do
   """
 
   alias ExAgent.{Chat, Event, Options}
+  alias ExAgent.Chat.Activity
 
   @protocol_version "1.0"
+  @reasoning_input_bytes 65_536
+  @reasoning_output_bytes 4096
   @enforce_keys [:chat, :server_run_id, :ids]
   defstruct [
     :chat,
@@ -51,6 +60,8 @@ defmodule ExAgent.Chat.AGUI do
     :ids,
     :last_seq,
     :text_id,
+    reasoning: false,
+    activities: [],
     pending_tools: MapSet.new(),
     interrupts: [],
     started?: false,
@@ -63,6 +74,8 @@ defmodule ExAgent.Chat.AGUI do
             ids: %{required(String.t()) => String.t()},
             last_seq: non_neg_integer() | nil,
             text_id: String.t() | nil,
+            reasoning: false | (:reasoning_summary, String.t() -> {:ok, String.t()} | :drop),
+            activities: [Chat.activity()],
             pending_tools: MapSet.t(String.t()),
             interrupts: [map()],
             started?: boolean(),
@@ -76,21 +89,36 @@ defmodule ExAgent.Chat.AGUI do
   the encoder generates a new opaque wire ID for this attempt. Pass both IDs
   when they come from an authorized AG-UI request. Each attempt on a thread
   requires a distinct wire run ID.
+
+  Candidate `:reasoning` defaults to `false`. Pass a two-argument redactor
+  `fn :reasoning_summary, text -> {:ok, reviewed_text} | :drop end` for
+  provider-supplied summaries on unguarded turns. As with trace capture,
+  the callback sees only bounded input. Its UTF-8 result must fit 4096 bytes
+  as JSON. A dropped, invalid or oversized value emits no reasoning events.
   """
   @spec new(Chat.t(), String.t(), keyword()) :: t()
   def new(%Chat{} = chat, server_run_id, opts \\ []) do
     label = "Chat.AGUI.new"
-    opts = Options.validate!(opts, label, [:run_id, thread_id: chat.agent_id])
+    opts = Options.validate!(opts, label, [:run_id, thread_id: chat.agent_id, reasoning: false])
     Options.check!(id?(chat.emitter_id), label, :chat, "an initialized chat")
     Options.check!(id?(server_run_id), label, :server_run_id, "a nonempty UTF-8 string")
+    reasoning = opts[:reasoning]
 
-    Enum.each(opts, fn {key, value} ->
+    Options.check!(
+      reasoning == false or is_function(reasoning, 2),
+      label,
+      :reasoning,
+      "false or a two-argument redactor"
+    )
+
+    Enum.each(Keyword.take(opts, [:run_id, :thread_id]), fn {key, value} ->
       Options.check!(id?(value), label, key, "a nonempty UTF-8 string")
     end)
 
     %__MODULE__{
       chat: Chat.source(chat),
       server_run_id: server_run_id,
+      reasoning: reasoning,
       ids: %{
         "threadId" => opts[:thread_id],
         "runId" => opts[:run_id] || ExAgent.Run.new_id("agui")
@@ -120,32 +148,61 @@ defmodule ExAgent.Chat.AGUI do
   @doc """
   Consume one Event v2 envelope and return the encoder and its ordered events.
 
-  Ignores events outside the observed root run, duplicates and older events.
+  Ignores events outside the observed run tree, duplicates and older events.
   A replay gap must be handled by the host before feeding the encoder.
   """
   @spec push(t(), Event.t()) :: {t(), [map()]}
   def push(
-        %__MODULE__{server_run_id: id, finished?: false} = state,
-        %Event{version: 2, run_id: id, seq: seq} = event
-      ) do
-    if Chat.root_event?(state.chat, event) and (is_nil(state.last_seq) or seq > state.last_seq) do
-      {state, events} = encode(%{state | last_seq: seq}, event)
+        %__MODULE__{server_run_id: id, last_seq: last, finished?: false} = state,
+        %Event{version: 2, root_run_id: id, seq: seq} = event
+      )
+      when is_nil(last) or seq > last do
+    cond do
+      Chat.root_event?(state.chat, event) ->
+        %{state | last_seq: seq}
+        |> encode(event)
+        |> start_attempt(event.type == :run_started)
 
-      if state.started? or (events == [] and event.type != :run_started) do
-        {state, events}
-      else
-        start =
-          Map.merge(state.ids, %{"type" => "RUN_STARTED", "protocolVersion" => @protocol_version})
+      Chat.child_event?(state.chat, event, id) ->
+        %{state | last_seq: seq}
+        |> encode_activity(event)
+        |> start_attempt(false)
 
-        snapshot = %{"type" => "STATE_SNAPSHOT", "snapshot" => %{"step" => nil}}
-        {%{state | started?: true}, [start, snapshot | events]}
-      end
-    else
-      {state, []}
+      true ->
+        {state, []}
     end
   end
 
   def push(%__MODULE__{} = state, %Event{}), do: {state, []}
+
+  defp start_attempt({%{started?: true}, _} = result, _force?), do: result
+  defp start_attempt({_state, []} = result, false), do: result
+
+  defp start_attempt({state, events}, _force?) do
+    start =
+      Map.merge(state.ids, %{"type" => "RUN_STARTED", "protocolVersion" => @protocol_version})
+
+    snapshot = %{"type" => "STATE_SNAPSHOT", "snapshot" => %{"step" => nil}}
+    {%{state | started?: true}, [start, snapshot | events]}
+  end
+
+  defp encode(state, %Event{type: type} = event) when type in [:run_started, :job_started],
+    do: encode_activity(state, event)
+
+  defp encode(
+         %{reasoning: redact, chat: %{guarded?: false}} = state,
+         %Event{
+           type: :model_response,
+           seq: seq,
+           payload: %{response: %{"continuation" => %{"reasoning" => items}}}
+         }
+       )
+       when is_function(redact, 2) and is_list(items) do
+    case reviewed_summary(redact, items) do
+      nil -> {state, []}
+      text -> {state, reasoning_events(message_id(state, "reasoning", seq), text)}
+    end
+  end
 
   defp encode(state, %Event{type: :run_step_started, payload: %{step: step}})
        when is_integer(step) and step >= 0 do
@@ -316,6 +373,75 @@ defmodule ExAgent.Chat.AGUI do
 
   defp encode(state, _event), do: {state, []}
 
+  defp reviewed_summary(redact, items) do
+    fragments =
+      for %{"kind" => "responses_reasoning", "summary" => parts} <- items,
+          is_list(parts),
+          %{"type" => "summary_text", "text" => text} <- parts,
+          is_binary(text) and text != "",
+          do: text
+
+    summary = Enum.intersperse(fragments, "\n\n")
+
+    with size when size in 1..@reasoning_input_bytes <- IO.iodata_length(summary),
+         text = IO.iodata_to_binary(summary),
+         true <- String.valid?(text),
+         {:ok, safe} when is_binary(safe) and byte_size(safe) in 1..@reasoning_output_bytes <-
+           redact.(:reasoning_summary, text),
+         true <- String.valid?(safe),
+         {:ok, json} when byte_size(json) <= @reasoning_output_bytes <- Jason.encode(safe) do
+      safe
+    else
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  catch
+    _, _ -> nil
+  end
+
+  defp reasoning_events(id, text) do
+    [
+      %{"type" => "REASONING_START", "messageId" => id},
+      %{"type" => "REASONING_MESSAGE_START", "messageId" => id, "role" => "reasoning"},
+      %{"type" => "REASONING_MESSAGE_CONTENT", "messageId" => id, "delta" => text},
+      %{"type" => "REASONING_MESSAGE_END", "messageId" => id},
+      %{"type" => "REASONING_END", "messageId" => id}
+    ]
+  end
+
+  defp encode_activity(state, event) do
+    activity = Activity.from_event(event)
+    {activities, change} = Activity.observe(state.activities, activity)
+    events = if change, do: [activity_event(state, activity, change)], else: []
+    {%{state | activities: activities}, events}
+  end
+
+  defp activity_event(state, activity, change) do
+    {id, type, content} = activity_content(state, activity)
+    event = %{"messageId" => id, "activityType" => type}
+
+    case change do
+      :snapshot ->
+        Map.merge(event, %{"type" => "ACTIVITY_SNAPSHOT", "content" => content, "replace" => true})
+
+      :delta ->
+        patch = [%{"op" => "replace", "path" => "", "value" => content}]
+        Map.merge(event, %{"type" => "ACTIVITY_DELTA", "patch" => patch})
+    end
+  end
+
+  defp activity_content(state, %{kind: :child_run, id: id, parent_run_id: parent, status: status}) do
+    {message_id(state, "child", id), "exagent.child_run",
+     %{"runId" => id, "parentRunId" => parent, "status" => Atom.to_string(status)}}
+  end
+
+  defp activity_content(_state, %{kind: :job, id: id, tool: tool, status: status}) do
+    message = "exagent:job:" <> Base.url_encode64(id, padding: false)
+    content = optional(%{"jobId" => id, "status" => Atom.to_string(status)}, "toolName", tool)
+    {message, "exagent.job", content}
+  end
+
   defp accepted_output(%{output_text: text}) when is_binary(text) do
     if String.valid?(text), do: {:ok, text, text}, else: :error
   end
@@ -360,8 +486,17 @@ defmodule ExAgent.Chat.AGUI do
   defp close_text(%{text_id: id}), do: [%{"type" => "TEXT_MESSAGE_END", "messageId" => id}]
 
   defp finish(state, terminal, events \\ []) do
-    {%{state | finished?: true, text_id: nil, pending_tools: MapSet.new(), interrupts: []},
-     events ++ close_text(state) ++ [terminal]}
+    {_activities, open} = Activity.close_children(state.activities)
+    settled = Enum.map(open, &activity_event(state, &1, :delta))
+
+    {%{
+       state
+       | finished?: true,
+         text_id: nil,
+         activities: [],
+         pending_tools: MapSet.new(),
+         interrupts: []
+     }, events ++ close_text(state) ++ settled ++ [terminal]}
   end
 
   defp run_finished(state, outcome),

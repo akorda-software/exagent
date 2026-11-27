@@ -204,6 +204,21 @@ carry its confirmation. Existing chat and Store integrations can adopt
 this encoder without a data migration.
 [Phoenix recipe](recipes/framework-integrations.md#serve-ag-ui-from-phoenix)
 
+### Render AG-UI activity and summaries
+
+Render `exagent.child_run` and `exagent.job` activity by `messageId`. Apply each
+`ACTIVITY_DELTA.patch` to its snapshot. A job notice can replace the same job
+activity in a later attempt. `chat.activities` exposes these status records
+from replay of the latest attempt. Children still open at the root terminal
+show `unknown`.
+
+Reasoning defaults off. The candidate `:reasoning` redactor receives
+`:reasoning_summary` and provider summary text on unguarded turns. Return
+`{:ok, reviewed_text}` or `:drop`. For stock OpenAI Responses, request summaries
+with `reasoning_mode: :enabled, provider_options: [reasoning_summary: :auto]`.
+An authorized C7 resume can carry a reasoning message at the end of its wire history.
+[Phoenix recipe](recipes/framework-integrations.md#serve-ag-ui-from-phoenix)
+
 ### Expose paused input at the chat boundary
 
 Use `chat.deferrals` to distinguish `:input`, `:external` and `:timer`. Pending

@@ -178,13 +178,13 @@ excepciones de API candidata cubiertas por esta garantía.
 |---|---|---|
 | Núcleo | `ExAgent`, `Result`, `RunContext`, `RunError`, `RunPaused`, `RequestError`, `ModelRetry`, `UsageLimits`, `CostGuard` | `Result.citations/1` |
 | Mensajes | `Message`, `Message.Request`, `Message.Response`, `Message.Usage`, `Message.Part`, `Message.Part.JobNotice`, `Message.Part.Retry`, `Message.Part.System`, `Message.Part.Text`, `Message.Part.Thinking`, `Message.Part.ToolCall`, `Message.Part.ToolReturn`, `Message.Part.User`. El historial y su códec JSON son portables y versionados. | `Message.Citation`, `Message.Citation.Range`, `Message.Part.User.file_reference/4`, `Message.Response.citations/1`, `Message.Usage.with_estimated_cost/2`, `Message.Usage.service_tier/1` |
-| Modelos y cuotas | `Model`, `ModelProfile`, `ModelSettings`, `ModelRequestParameters`, `Models.ReqLLM`, `Models.Fallback`, `Models.Test`, `RateLimiter`, `RateLimiter.Adapter`, `RateLimiter.Postgres`. Los perfiles ReqLLM tienen la cobertura indicada en la [guía de modelos](../guides/models-and-limits.md). | Opciones `:service_tier` y TTL de OpenAI |
+| Modelos y cuotas | `Model`, `ModelProfile`, `ModelSettings`, `ModelRequestParameters`, `Models.ReqLLM`, `Models.Fallback`, `Models.Test`, `RateLimiter`, `RateLimiter.Adapter`, `RateLimiter.Postgres`. Los perfiles ReqLLM tienen la cobertura indicada en la [guía de modelos](../guides/models-and-limits.md). | Opciones `:service_tier`, TTL de OpenAI y `:reasoning_summary` de Responses |
 | Presupuesto compartido | — | `UsageLimits.Budget`, `UsageLimits.Budget.Adapter`, `UsageLimits.Budget.ETS`, `UsageLimits.Budget.Postgres`, `UsageLimits.WrapUp` |
 | Tools y extensiones | `Tool`, `Tools`, `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest` | `Guardrail`, `Judge`, `Judge.Approval`, `Permissions.decide/3`, `Permissions.match_rule/3`, `Tool.Advisor`, `Tool.CodeMode`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore`, `Tool.ResultStore.ETS`, `Tool.ResultStore.Postgres`, `Tools.deftool/3` |
 | Clasificación | — | `Verdict`, `Classifier`, `Classifier.Error`, `Classifier.NxServing`, `Classifier.ReqLLM`, `Classifier.Result` |
 | Media | — | `Media`, `Media.Error`, `Media.Image`, `Media.Images`, `Media.OCR`, `Media.Speech`, `Media.Transcription` |
 | Embeddings y rerank | — | `Embeddings`, `Embeddings.Embedding`, `Embeddings.Reranking`, `Embeddings.Error` |
-| Runtime y eventos | `Server`, `Server.Snapshot`, `AgentSupervisor`, `Conversations`, `Conversations.Registry`, `Runtime`, `PubSub`, `PubSub.Local`, `PubSub.None`, `PubSub.Phoenix`, `Event`, `Telemetry` | `Steering`, `Server.steer_run/3`, `Conversations.fork/3`, `Conversations.discard_fork/2`, `Server.regenerate/2`, `Server.regeneration_target/2` |
+| Runtime y eventos | `Server`, `Server.Snapshot`, `AgentSupervisor`, `Conversations`, `Conversations.Registry`, `Runtime`, `PubSub`, `PubSub.Local`, `PubSub.None`, `PubSub.Phoenix`, `Event`, `Telemetry` | `Steering`, `Server.steer_run/3`, `Conversations.fork/3`, `Conversations.discard_fork/2`, `Server.regenerate/2`, `Server.regeneration_target/2`, eventos `:child_run_stopped` y `:job_started` |
 | Chat y transportes | — | `Chat`, `Chat.Reader`, `Chat.SSE`, `Chat.AISDK`, `Chat.AGUI`, `Chat.AGUI.Input`, `Chat.InputForm` |
 | Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy`, `Session.TurnPolicy.Initiative`, `Session.TurnPolicy.RoundRobin`, `Session.TurnPolicy.SupervisorPolicy`, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
 | Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`, `Jobs.Durable.recovery/2`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Catalog`, `Store.ContractCase`, `Store.agent_key_in_namespace?/2`, `Store.retention_subject/3`, `Store.Postgres.check_recovery_schema/1`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Continuation.adopt/4`, `Continuation.census/2`, `Continuation.reconcile_tool/4`, `Jobs.Durable.definition/1`, `Jobs.Durable.delivery_queue/2`, `Retention` |
@@ -1573,6 +1573,16 @@ y aplica las operaciones de la revisión autorizada. Las tools de frontend
 se aparcan como diferidas externas. El host decide
 qué datos de aplicación del cliente recibe mediante una lista explícita.
 [Receta Phoenix](../guides/recipes/framework-integrations.md#serve-ag-ui-from-phoenix)
+
+`Chat.activities` y AG-UI proyectan hasta 256 actividades del intento
+observado. `child_events: :all` aporta la identidad de los hijos de
+`run_child/4`. El Server añade su estado terminal si lo observó. Un hijo
+abierto al terminar la raíz queda `unknown`. Los Jobs aportan el acuse de
+envío de las tools volátiles y el `JobNotice` terminal del host. AG-UI aplica
+snapshots y parches por ID de actividad. Un aviso posterior reemplaza la
+actividad del mismo Job. La opción `:reasoning` exige un redactor explícito
+y proyecta resúmenes identificados del proveedor en turnos sin guardrail
+de salida, con límites de entrada y de salida como en trazas.
 
 El constructor de Conversations valida el nombre registrado local y la
 factoría `:server` en el llamante mediante `ArgumentError`.
@@ -4357,6 +4367,27 @@ con el registro local vacío y pasa con las entradas del lock en caché.
 - **Evidencia.** La lane comparó `v2.3.0`, el corte anterior a ola 25 y el
   árbol integrado. La tabla de `REPORT-surface28.md` vincula cada decisión
   a los ensayos y a G3 o al backend externo correspondiente.
+
+### 2026-11-27 — Actividad y resúmenes en AG-UI (ola 33, propuesta 2)
+
+- **Problema.** Chat descartaba los eventos de los hijos y el encoder
+  omitía los avisos de Jobs y los resúmenes aptos para mostrar.
+- **Decisión.** Proyectar actividad de solo estado desde eventos del mismo
+  árbol y ámbito. Publicar el resultado observado del hijo separado del
+  terminal raíz. El encoder envía `ACTIVITY_SNAPSHOT` y `ACTIVITY_DELTA`.
+  Para `REASONING_*` exige el opt-in con redactor y un resumen explícito
+  de la respuesta admitida. Responses permite solicitar ese resumen. La
+  reanudación C7 autorizada admite un mensaje final de razonamiento y usa
+  el historial del Server.
+- **Impacto.** Actividad, eventos y opciones candidatos. El Store conserva
+  su formato. El host activa `child_events: :all` para ver la delegación
+  que pasa por `run_child/4`.
+  [Migración](../guides/migration.md#render-ag-ui-activity-and-summaries)
+- **Evidencia.** Propiedades de secuencia y privacidad, cancelación durante el
+  stream del hijo y error de hijo con recuperación de la raíz. ReqLLM stock
+  sobre loopback entregó el resumen en modo buffer y SSE. El cliente AG-UI
+  1.0.5 en Node 26 validó siete streams, aplicó los cambios de actividad y
+  reprodujo la reanudación con el resumen al final del historial de cliente.
 
 ### 2026-11-27 — Codificador AG-UI 1.0 (ola 29, propuesta 10)
 

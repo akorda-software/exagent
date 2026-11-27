@@ -195,10 +195,12 @@ defmodule ExAgent.Models.ReqLLM do
   `:base_url` selects an instance or gateway. `:http_options` accepts `:adapter`
   (trusted transport injection, buffered only) and `:receive_timeout`.
   `:provider_options` accepts Anthropic `:anthropic_version` (`"2023-06-01"`)
-  and `:stop_sequences`,
-  OpenRouter routing and attribution, and Responses `:store` only for
-  `:text_v1`; anything else rejects. Non-empty provider-option defaults from
-  application configuration or model `extra` reject before IO.
+  and `:stop_sequences`, and OpenRouter routing and attribution. The Responses
+  profile accepts candidate `:reasoning_summary` (`:auto`, `:concise`,
+  `:detailed` or the corresponding strings) with `reasoning_mode: :enabled`.
+  It requests provider summaries without changing the continuation binding.
+  Non-empty provider-option defaults from application configuration or model
+  `extra` reject before IO.
   `:service_tier` is an OpenAI request preference. It accepts `"auto"`,
   `"default"`, `"flex"`, `"priority"`, `"fast"`, `"ultrafast"` and `"scale"`
   or the corresponding atoms. Flex requires a matching OpenAI request mapping in
@@ -311,7 +313,8 @@ defmodule ExAgent.Models.ReqLLM do
         }
 
   @doc validated_options: {@options, @required_options},
-       candidate_options: [:service_tier]
+       candidate_options: [:service_tier],
+       candidate_variants: [:reasoning_summary]
   @doc """
   Build an adapter instance; `:model` is required.
 
@@ -403,6 +406,12 @@ defmodule ExAgent.Models.ReqLLM do
     mode = resolve_mode!(model.reasoning_mode, profile, resolved)
     model = %{model | profile: profile, reasoning_mode: mode}
     validate_effort!(model, resolved)
+
+    check!(
+      valid_reasoning_summary?(model),
+      :reasoning_summary,
+      ":auto, :concise or :detailed with enabled OpenAI Responses reasoning"
+    )
 
     case invalid_pricing_option(model, resolved) do
       nil -> :ok
@@ -1411,6 +1420,8 @@ defmodule ExAgent.Models.ReqLLM do
          Keyword.get(model.provider_options, :store, false) != false,
        do: fail!({:invalid_option, :store})
 
+    unless valid_reasoning_summary?(model), do: fail!({:invalid_option, :reasoning_summary})
+
     if model.profile == :openrouter_chat_tools_v1 do
       routing!(model.provider_options[:openrouter_provider])
 
@@ -1430,12 +1441,24 @@ defmodule ExAgent.Models.ReqLLM do
   defp allowed_provider_options(%{profile: :anthropic_messages_v1}),
     do: [:anthropic_version, :stop_sequences]
 
-  defp allowed_provider_options(%{profile: :openai_responses_v1}), do: [:store]
+  defp allowed_provider_options(%{profile: :openai_responses_v1}),
+    do: [:store, :reasoning_summary]
 
   defp allowed_provider_options(%{profile: :text_v1}),
     do: [:anthropic_version, :anthropic_top_k, :stop_sequences, :store]
 
   defp allowed_provider_options(_), do: []
+
+  defp valid_reasoning_summary?(model) do
+    case Keyword.fetch(model.provider_options, :reasoning_summary) do
+      :error ->
+        true
+
+      {:ok, value} ->
+        model.profile == :openai_responses_v1 and model.reasoning_mode == :enabled and
+          value in [:auto, :concise, :detailed, "auto", "concise", "detailed"]
+    end
+  end
 
   defp routing!(nil), do: :ok
 
@@ -1643,9 +1666,15 @@ defmodule ExAgent.Models.ReqLLM do
     # the encrypted reasoning that replaces it.
     base =
       cond do
-        model.profile != :openai_responses_v1 -> model.provider_options
-        reasoning?(resolved) -> [store: false, include: ["reasoning.encrypted_content"]]
-        true -> [store: false]
+        model.profile != :openai_responses_v1 ->
+          model.provider_options
+
+        reasoning?(resolved) ->
+          [store: false, include: ["reasoning.encrypted_content"]] ++
+            Keyword.take(model.provider_options, [:reasoning_summary])
+
+        true ->
+          [store: false]
       end
 
     base =

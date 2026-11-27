@@ -119,6 +119,14 @@ defmodule ExAgent.Chat.AGUI.InputTest do
 
     assert {:error, :invalid_resume} = Input.decode(request, @binding)
     assert {:error, :invalid_message} = Input.decode(%{request | "messages" => [nil]}, binding)
+
+    reasoning = %{"role" => "reasoning", "id" => "summary", "content" => "Reviewed summary"}
+
+    assert {:ok, %{message: nil, commands: [{:decide, ^first, _}, {:decide, ^second, :deny}]}} =
+             Input.decode(%{request | "messages" => [reasoning]}, binding)
+
+    assert {:error, :invalid_message} =
+             Input.decode(%{@wire | "messages" => [reasoning]}, @binding)
   end
 
   test "uses a host-owned frontend tool, confirms a C7 deferral and commits its receipt once" do

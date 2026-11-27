@@ -65,6 +65,39 @@ defmodule ExAgent.ChatTest do
     assert Chat.draft(revised, :commentary) == "narration"
   end
 
+  test "activity follows the active tree and is cleared across a replacement page" do
+    chat = view()
+
+    events = [
+      event(1, :run_started),
+      event(2, :run_started, run: "child", parent: "turn"),
+      event(3, :run_started, run: "grandchild", parent: "child", root: "turn"),
+      event(4, :run_started, run: "unrelated", parent: "elsewhere"),
+      event(5, :run_started, run: "foreign", parent: "turn", namespace: "other"),
+      event(6, :run_started, run: "stale", parent: "turn", emitter: "other"),
+      event(7, :child_run_stopped, run: "child", parent: "turn", payload: %{status: :cancelled}),
+      event(8, :run_finished),
+      event(9, :run_started, run: "late-child", parent: "turn")
+    ]
+
+    complete = reduce(chat, events, 9)
+
+    assert complete.activities == [
+             %{kind: :child_run, id: "child", parent_run_id: "turn", status: :cancelled},
+             %{kind: :child_run, id: "grandchild", parent_run_id: "child", status: :unknown}
+           ]
+
+    for cut <- 0..length(events) do
+      assert chat |> reduce(Enum.take(events, cut), cut) |> reduce(events, 9) == complete
+    end
+
+    {refreshed, _} = Chat.apply_page(complete, page(event_cursor: "owner:9"))
+    assert refreshed.activities == complete.activities
+    {replaced, _} = Chat.apply_page(complete, page(emitter_id: "new", event_cursor: "new:0"))
+    assert replaced.activities == []
+    assert reduce(complete, [event(10, :run_started, run: "next")], 10).activities == []
+  end
+
   test "guarded pages and events expose reviewed drafts across a remount" do
     guarded =
       view(
@@ -296,7 +329,7 @@ defmodule ExAgent.ChatTest do
       type: type,
       source: :run,
       run_id: run,
-      root_run_id: parent || run,
+      root_run_id: opts[:root] || parent || run,
       parent_run_id: parent,
       request_id: "request",
       agent_id: "chat",

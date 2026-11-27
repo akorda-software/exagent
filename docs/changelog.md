@@ -124,6 +124,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   the transport and authorizes review decisions.
   [Migration](guides/migration.md#adopt-the-ag-ui-encoder)
 
+- Chat and AG-UI project delegated run status, acknowledged background
+  submissions and terminal job notices as activity. The Server publishes
+  candidate `:child_run_stopped` and `:job_started` events. AG-UI can show
+  reviewed provider summaries through a candidate `:reasoning` redactor.
+  The option defaults off. An authorized C7 resume accepts a reasoning tail.
+  Stock Responses accepts candidate
+  `provider_options: [reasoning_summary: :auto]` with reasoning enabled.
+  [Migration](guides/migration.md#render-ag-ui-activity-and-summaries)
+
 - Chat projects external and input deferrals by ID. The approval event adds
   candidate `deferral_kind`. AG-UI exposes an input interrupt and SSE helpers,
   and its candidate decoder binds replies to the host's thread, attempt and

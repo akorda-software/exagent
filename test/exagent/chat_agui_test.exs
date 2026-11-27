@@ -2,7 +2,20 @@ defmodule ExAgent.Chat.AGUITest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  alias ExAgent.{Chat, Event, Guardrail, Permissions, Server, Store, Tool}
+  alias ExAgent.{
+    Chat,
+    Event,
+    Guardrail,
+    Jobs,
+    Message,
+    Permissions,
+    PubSub,
+    RequestError,
+    Server,
+    Store,
+    Tool
+  }
+
   alias ExAgent.Chat.AGUI
   alias ExAgent.Message.Part.ToolCall
   alias ExAgent.Models.Test
@@ -433,6 +446,251 @@ defmodule ExAgent.Chat.AGUITest do
     end
   end
 
+  property "reviewed summaries and child activity close in order before the root terminal" do
+    check all(
+            summaries <-
+              list_of(string(:alphanumeric, min_length: 1), min_length: 1, max_length: 3),
+            child_status <- member_of([:succeeded, :failed, :cancelled, :open]),
+            ending <- member_of([:success, :failure, :cancel, :pause])
+          ) do
+      redact = fn :reasoning_summary, text -> {:ok, "Reviewed: " <> text} end
+
+      events = [
+        event(1, :run_started),
+        event(2, :run_step_started, %{step: 1}),
+        event(3, :thinking_delta, %{text: "HIDDEN ROOT"}),
+        child_event(4, :run_started, %{prompt: "HIDDEN PROMPT"}),
+        child_event(5, :text_delta, visible("HIDDEN CHILD")),
+        child_event(6, :model_response, summary_payload(["HIDDEN CHILD SUMMARY"])),
+        event(7, :text_delta, visible("Root answer")),
+        event(8, :model_response, summary_payload(summaries))
+      ]
+
+      stopped =
+        child_event(9, :child_run_stopped, %{status: child_status, reason: "HIDDEN ERROR"})
+
+      events = if child_status == :open, do: events, else: events ++ [stopped]
+      endings = terminal(ending, 10, "Root answer")
+      delivery = events ++ events ++ endings ++ [stopped]
+
+      {state, wire} = encode(encoder(reasoning: redact), delivery)
+      assert AGUI.finished?(state)
+      assert complete_messages(wire) == ["Root answer"]
+      assert List.last(wire)["type"] in ["RUN_FINISHED", "RUN_ERROR"]
+      refute Jason.encode!(wire) =~ "HIDDEN"
+
+      id = "wire:reasoning:8"
+
+      assert reasoning(wire) == [
+               %{"type" => "REASONING_START", "messageId" => id},
+               %{"type" => "REASONING_MESSAGE_START", "messageId" => id, "role" => "reasoning"},
+               %{
+                 "type" => "REASONING_MESSAGE_CONTENT",
+                 "messageId" => id,
+                 "delta" => "Reviewed: " <> Enum.join(summaries, "\n\n")
+               },
+               %{"type" => "REASONING_MESSAGE_END", "messageId" => id},
+               %{"type" => "REASONING_END", "messageId" => id}
+             ]
+
+      final = if child_status == :open, do: "unknown", else: Atom.to_string(child_status)
+      activity_id = "wire:child:child"
+      running = %{"runId" => "child", "parentRunId" => "server", "status" => "running"}
+
+      assert activities(wire) == [
+               %{
+                 "type" => "ACTIVITY_SNAPSHOT",
+                 "activityType" => "exagent.child_run",
+                 "messageId" => activity_id,
+                 "content" => running,
+                 "replace" => true
+               },
+               %{
+                 "type" => "ACTIVITY_DELTA",
+                 "activityType" => "exagent.child_run",
+                 "messageId" => activity_id,
+                 "patch" => [
+                   %{"op" => "replace", "path" => "", "value" => %{running | "status" => final}}
+                 ]
+               }
+             ]
+
+      {_, default} = encode(encoder(), delivery)
+      assert reasoning(default) == []
+
+      refute Enum.any?(
+               wire ++ default,
+               &String.starts_with?(&1["type"], ["THINKING_", "SUBAGENT_"])
+             )
+    end
+  end
+
+  test "reasoning requires a redactor and drops ineligible, unreviewed and oversized content" do
+    assert_raise ArgumentError, ~r/:reasoning/, fn -> encoder(reasoning: true) end
+
+    event = event(2, :model_response, summary_payload(["summary"]))
+
+    for redactor <- [
+          fn _, _ -> :drop end,
+          fn _, _ -> raise "private" end,
+          fn _, _ -> throw(:private) end,
+          fn _, _ -> {:ok, <<255>>} end,
+          fn _, _ -> {:ok, String.duplicate("\n", 2048)} end
+        ] do
+      assert {_, []} = AGUI.push(encoder(reasoning: redactor), event)
+    end
+
+    owner = self()
+    redact = fn _, _ -> send(owner, :redaction_invoked) end
+    oversized = event(1, :model_response, summary_payload([String.duplicate("x", 65_537)]))
+    assert {_, []} = AGUI.push(encoder(reasoning: redact), oversized)
+
+    guarded = %{Chat.new("tenant", "chat") | emitter_id: "owner", guarded?: true}
+    assert {_, []} = AGUI.push(AGUI.new(guarded, "server", reasoning: redact), event)
+    refute_received :redaction_invoked
+  end
+
+  test "a streamed child failure publishes status and lets the parent continue" do
+    error = %RequestError{provider: :test, reason: {:private, "HIDDEN CHILD FAILURE"}}
+    model = %Test{script: [Test.stream([text_delta: "HIDDEN CHILD DRAFT"], {:error, error})]}
+    {server, chat, cursor} = delegating_server(model, :failed)
+
+    assert {:ok, %{run_id: root}} =
+             Server.chat(server, "go", child_events: :all, stream_text: true)
+
+    assert {:ok, batch} = Server.events_since(server, cursor)
+
+    assert [%Event{run_id: child, parent_run_id: ^root, payload: %{status: :failed}} = stopped] =
+             Enum.filter(batch.items, &(&1.type == :child_run_stopped))
+
+    assert stopped.payload == %{status: :failed}
+    assert Event.strip_content(stopped).payload == %{status: :failed}
+
+    view = Chat.reduce(chat, batch)
+    assert view.status == :idle
+
+    assert view.activities == [
+             %{kind: :child_run, id: child, parent_run_id: root, status: :failed}
+           ]
+
+    {state, wire} = encode(AGUI.new(chat, root), batch.items)
+    assert AGUI.finished?(state)
+    assert complete_messages(wire) == ["Parent answer"]
+
+    assert [
+             %{"content" => %{"status" => "running"}},
+             %{"patch" => [%{"value" => %{"status" => "failed"}}]}
+           ] =
+             activities(wire)
+
+    refute Jason.encode!(wire) =~ "HIDDEN CHILD"
+  end
+
+  test "cancelling a root with a streaming child closes the activity with unknown outcome" do
+    owner = self()
+
+    wait = fn ->
+      send(owner, {:child_streaming, self()})
+
+      receive do
+        :release -> :ok
+      after
+        2_000 -> raise "child was not cancelled"
+      end
+    end
+
+    response =
+      Message.new_response([%ExAgent.Message.Part.Text{content: "late"}], finish_reason: :stop)
+
+    child = Test.stream([text_delta: "private", await: wait], {:finish, response})
+    {server, chat, cursor} = delegating_server(%Test{script: [child]}, :succeeded)
+
+    assert {:ok, %{run_id: root}} =
+             Server.send_message(server, "go", child_events: :all, stream_text: true)
+
+    assert_receive {:child_streaming, worker}, 2_000
+    ref = Process.monitor(worker)
+    assert :ok = Server.abort_run(server, root)
+    assert_receive {:DOWN, ^ref, :process, ^worker, _}, 2_000
+
+    assert {:ok, batch} = Server.events_since(server, cursor)
+    assert [%{kind: :child_run, status: :unknown}] = Chat.reduce(chat, batch).activities
+    {state, wire} = encode(AGUI.new(chat, root), batch.items)
+    assert AGUI.finished?(state)
+
+    assert [
+             %{"content" => %{"status" => "running"}},
+             %{"patch" => [%{"value" => %{"status" => "unknown"}}]}
+           ] =
+             activities(wire)
+
+    assert List.last(wire)["outcome"] == %{"type" => "cancelled"}
+  end
+
+  test "a submitted background job and its completion notice use the same activity ID" do
+    owner = self()
+    jobs = start_supervised!(Jobs)
+
+    background =
+      Tool.new(name: "lookup", takes_ctx: false, call: fn _ -> "PRIVATE JOB RESULT" end)
+      |> Jobs.background(jobs: jobs, notify: fn job, _ctx -> send(owner, {:job_done, job}) end)
+
+    call = %ToolCall{tool_name: "lookup", tool_call_id: "lookup_1", args: %{}}
+
+    agent =
+      ExAgent.new(
+        model: %Test{script: [{:tool_calls, [call]}, "Started", "Reported"]},
+        tools: [background]
+      )
+
+    {server, chat, cursor} = start_chat(agent, pubsub: :local)
+
+    :ok =
+      PubSub.subscribe(
+        {ExAgent.PubSub.Local, []},
+        Event.agent_topic(chat.agent_id, chat.namespace)
+      )
+
+    assert {:ok, %{run_id: started}} = Server.chat(server, "go")
+    assert_receive {:job_done, %Jobs.Job{id: job_id, status: :succeeded} = job}, 2_000
+    assert {:ok, submitted} = Server.events_since(server, cursor)
+    {_, first} = encode(AGUI.new(chat, started), submitted.items)
+
+    assert [%{kind: :job, id: ^job_id, tool: "lookup", status: :running}] =
+             Chat.reduce(chat, submitted).activities
+
+    assert [
+             %{
+               "messageId" => id,
+               "content" => %{"jobId" => ^job_id, "status" => "running", "toolName" => "lookup"}
+             }
+           ] =
+             activities(first)
+
+    assert :ok = Jobs.notify_server(server, job)
+
+    assert_receive {:exagent_event,
+                    %Event{type: :run_finished, request_id: ^job_id, run_id: reported}},
+                   2_000
+
+    assert {:ok, delivery} = Server.events_since(server, submitted.cursor)
+    {state, second} = encode(AGUI.new(chat, reported), delivery.items)
+    assert AGUI.finished?(state)
+
+    assert [
+             %{
+               "type" => "ACTIVITY_SNAPSHOT",
+               "messageId" => ^id,
+               "content" => %{"jobId" => ^job_id, "status" => "succeeded", "toolName" => "lookup"}
+             }
+           ] =
+             activities(second)
+
+    view = chat |> Chat.reduce(submitted) |> Chat.reduce(delivery)
+    assert [%{kind: :job, id: ^job_id, status: :succeeded}] = view.activities
+    refute Jason.encode!(first ++ second) =~ "PRIVATE JOB RESULT"
+  end
+
   test "Server C7 retains the call identity across approval and resumed execution" do
     start_supervised!({Store.ETS, name: __MODULE__})
     store = {Store.ETS, __MODULE__}
@@ -588,6 +846,63 @@ defmodule ExAgent.Chat.AGUITest do
       end)
 
     {state, Enum.concat(frames)}
+  end
+
+  defp reasoning(events), do: Enum.filter(events, &String.starts_with?(&1["type"], "REASONING_"))
+  defp activities(events), do: Enum.filter(events, &String.starts_with?(&1["type"], "ACTIVITY_"))
+
+  defp child_event(seq, type, payload),
+    do: %{event(seq, type, payload) | run_id: "child", parent_run_id: "server"}
+
+  defp summary_payload(summaries) do
+    %{
+      response: %{
+        "parts" => [%{"type" => "thinking", "content" => "HIDDEN THINKING"}],
+        "continuation" => %{
+          "reasoning" => [
+            %{"kind" => "anthropic_thinking", "text" => "HIDDEN RAW REASONING"},
+            %{
+              "kind" => "responses_reasoning",
+              "encrypted_content" => "HIDDEN CIPHERTEXT",
+              "summary" => Enum.map(summaries, &%{"type" => "summary_text", "text" => &1})
+            }
+          ]
+        }
+      }
+    }
+  end
+
+  defp delegating_server(model, expected) do
+    child = ExAgent.new(model: model)
+
+    delegate =
+      Tool.new(
+        name: "delegate",
+        takes_ctx: true,
+        call: fn ctx, _ ->
+          result = ExAgent.run_child(ctx, child, "Private child input")
+          if expected == :failed, do: assert({:error, %ExAgent.RunError{}} = result)
+          "Child settled"
+        end
+      )
+
+    call = %ToolCall{tool_name: "delegate", tool_call_id: "delegate_1", args: %{}}
+
+    agent =
+      ExAgent.new(
+        model: %Test{script: [{:tool_calls, [call]}, "Parent answer"]},
+        tools: [delegate]
+      )
+
+    start_chat(agent)
+  end
+
+  defp start_chat(agent, opts \\ []) do
+    server = start_supervised!({Server, [agent: agent, namespace: "tenant"] ++ opts})
+    assert {:ok, %{agent_id: agent_id}} = Server.health(server)
+    assert {:ok, page} = Server.history_page(server, projection: :chat, include_draft: true)
+    {view, _} = Chat.apply_page(Chat.new("tenant", agent_id), page)
+    {server, view, view.cursor}
   end
 
   defp encoder(opts \\ []) do

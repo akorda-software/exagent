@@ -5,8 +5,22 @@ defmodule ExAgent.ReqLLMProfilesTest do
   # fixture serves them buffered, streamed one event per frame, or fragmented
   # into one-codepoint deltas split across HTTP chunks.
   use ExUnit.Case, async: false
-  alias ExAgent.{Chat, Continuation, Message, Model, ModelRequestParameters, ModelSettings}
-  alias ExAgent.{Permissions, RequestError, Store, Tool}
+
+  alias ExAgent.{
+    Chat,
+    Continuation,
+    Message,
+    Model,
+    ModelRequestParameters,
+    ModelSettings,
+    Permissions,
+    RequestError,
+    Server,
+    Store,
+    Tool
+  }
+
+  alias ExAgent.Chat.AGUI
   alias ExAgent.Message.Part
   alias ExAgent.Models.ReqLLM, as: Adapter
   alias ExAgent.Models.ReqLLM.HistoryCodec
@@ -1529,6 +1543,51 @@ defmodule ExAgent.ReqLLMProfilesTest do
 
         refute_receive {:effect, _, _}, 0
       end
+    end
+  end
+
+  test "stock Responses sends an explicit summary preference and AG-UI only shows the reviewed summary" do
+    for mode <- @modes do
+      turn =
+        turn(text: "Done", reasoning: [{"rs_summary", "HIDDEN ENCRYPTED", "Provider summary"}])
+
+      url = serve(:openai_responses_v1, mode, [turn])
+
+      model =
+        model(:openai_responses_v1, url,
+          reasoning_mode: :enabled,
+          provider_options: [reasoning_summary: :auto]
+        )
+
+      agent = ExAgent.new(model: model)
+      server = start_supervised!({Server, agent: agent}, id: make_ref())
+      assert {:ok, %{agent_id: agent_id}} = Server.health(server)
+      assert {:ok, page} = Server.history_page(server, projection: :chat, include_draft: true)
+      {chat, _} = Chat.apply_page(Chat.new(nil, agent_id), page)
+
+      assert {:ok, %{run_id: id, output: "Done"}} =
+               Server.chat(server, "go", stream_text: mode != :buffered)
+
+      assert_receive {:wire, "/v1/responses",
+                      %{"reasoning" => %{"summary" => "auto"}, "store" => false}}
+
+      assert {:ok, %{items: events}} = Server.events_since(server, chat.cursor)
+      redact = fn :reasoning_summary, "Provider summary" -> {:ok, "Reviewed"} end
+      encoder = AGUI.new(chat, id, reasoning: redact)
+
+      {encoded, final} =
+        Enum.flat_map_reduce(events, encoder, fn event, enc ->
+          {enc, emitted} = AGUI.push(enc, event)
+          {emitted, enc}
+        end)
+
+      assert AGUI.finished?(final)
+
+      assert [%{"delta" => "Reviewed"}] =
+               Enum.filter(encoded, &(&1["type"] == "REASONING_MESSAGE_CONTENT"))
+
+      refute Jason.encode!(encoded) =~ "HIDDEN ENCRYPTED"
+      refute Jason.encode!(encoded) =~ "Provider summary"
     end
   end
 

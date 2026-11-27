@@ -6,6 +6,8 @@ defmodule ExAgent.Event.Export do
   # string into an atom or copy an application map through a scalar slot.
   @fields %{
     run_started: ~w(run_id root_run_id parent_run_id attempt_id prompt)a,
+    child_run_stopped: [:status],
+    job_started: [:job_id, :tool],
     run_step_started: [:step],
     run_step_finished: [:step, :outcome],
     steering_applied: [:step, :correction_id],
@@ -178,6 +180,8 @@ defmodule ExAgent.Event.Export do
   end
 
   defp field(:call_ref, value), do: if(ExAgent.Tool.Identity.call_ref?(value), do: value)
+
+  defp field(:job_id, value), do: if(ExAgent.Continuation.Record.text?(value), do: value)
 
   defp field(:permission_rule, value), do: if(ExAgent.Permissions.rule_ref?(value), do: value)
 

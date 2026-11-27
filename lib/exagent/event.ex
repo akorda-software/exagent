@@ -3,7 +3,9 @@ defmodule ExAgent.Event do
   @moduledoc candidate_variants: [
                :approval_requested_permission_rule,
                :approval_requested_deferral_kind,
-               :approval_requested_timer
+               :approval_requested_timer,
+               :child_run_stopped,
+               :job_started
              ]
   @moduledoc """
   Versioned, serializable event envelope — ExAgent's UI/runtime contract.
@@ -56,6 +58,8 @@ defmodule ExAgent.Event do
   With `child_events: :all`, the elements of a child started with
   `ExAgent.run_child/4` arrive as Events of the same types whose
   `run_id`, `parent_run_id` and `root_run_id` are the child's.
+  The Server adds candidate `:child_run_stopped` with its observed outcome
+  and candidate `:job_started` for an acknowledged background submission.
 
   `:server`
 
@@ -321,6 +325,8 @@ defmodule ExAgent.Event do
   | `:approval_decided` | `action approval_id call_ref tool continuation` | — |
   | `:deferred_result_supplied` | `deferral_id call_ref tool status continuation` | — |
   | `:run_step_finished` | `step outcome` | — |
+  | `:child_run_stopped` (candidate) | `status` (`:succeeded`, `:failed`, `:cancelled` or `:paused`) | — |
+  | `:job_started` (candidate) | `job_id tool` | — |
 
   The stream's `:run_started` data has no `prompt`; the Server adds the prompt
   of the run it starts. For job activity this is a map with type
@@ -344,6 +350,9 @@ defmodule ExAgent.Event do
   end
 
   def payload(:run_step_started, data), do: Map.take(data, [:step])
+
+  def payload(type, data) when type in [:child_run_stopped, :job_started],
+    do: ExAgent.Event.Export.payload(type, data)
 
   def payload(:steering_applied, data), do: Map.take(data, [:step, :correction_id])
 

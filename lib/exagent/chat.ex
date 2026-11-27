@@ -24,9 +24,13 @@ defmodule ExAgent.Chat do
       answer = ExAgent.Chat.draft(chat)
 
   Row updates can be applied directly to a UI stream. They carry stable history
-  offsets within the current revision. The reducer retains only the cursors,
-  active drafts and controls. The caller owns authorization, subscriptions and
-  any acknowledgement of a batch.
+  offsets within the current revision. `activities` holds up to 256 status
+  records from replay of the most recent root attempt, with identifiers for
+  delegated runs and background jobs. Entries are newest first by activity
+  event. An open child without a known outcome becomes `:unknown` when the
+  root attempt ends. Activity from replay resets on a new attempt or a history
+  page beyond the current cursor. The caller owns authorization, subscriptions
+  and batch acknowledgements.
 
   When a root turn fails, `failure` holds its run ID and public diagnostic.
   An idle owner with a failed last turn projects as `:failed`. An owner that
@@ -41,6 +45,7 @@ defmodule ExAgent.Chat do
   """
 
   alias ExAgent.{Event, Options, RuntimeIdentity, Server}
+  alias ExAgent.Chat.Activity
   alias ExAgent.Continuation.{ApprovalRequest, DeferredCall}
   alias ExAgent.Server.Draft
 
@@ -65,6 +70,7 @@ defmodule ExAgent.Chat do
     turns: [],
     approvals: [],
     deferrals: [],
+    activities: [],
     answer_draft: %Draft{},
     commentary_draft: %Draft{}
   ]
@@ -74,6 +80,19 @@ defmodule ExAgent.Chat do
   @type blockage :: :lease | :checkpoint | :recovery | nil
   @type cancellation :: :cancelled_before_start | :cancelled | :uncertain | :unconfirmed
   @type failure :: %{run_id: String.t(), error: map()}
+  @type activity ::
+          %{
+            kind: :child_run,
+            id: String.t(),
+            parent_run_id: String.t(),
+            status: :running | :succeeded | :failed | :cancelled | :paused | :unknown
+          }
+          | %{
+              kind: :job,
+              id: String.t(),
+              tool: String.t() | nil,
+              status: :running | :succeeded | :failed | :cancelled | :timeout | :expired | :denied
+            }
   @type deferral :: %{
           required(:id) => String.t(),
           required(:call_ref) => String.t() | nil,
@@ -105,6 +124,7 @@ defmodule ExAgent.Chat do
           turns: [Server.turn()],
           approvals: [ApprovalRequest.t()],
           deferrals: [deferral()],
+          activities: [activity()],
           answer_draft: struct() | :omitted,
           commentary_draft: struct() | :omitted
         }
@@ -159,6 +179,11 @@ defmodule ExAgent.Chat do
         blocked: blockage(chat, page),
         cancellation: if(chat.emitter_id == page.emitter_id, do: chat.cancellation),
         failure: failure,
+        activities:
+          if(chat.emitter_id == page.emitter_id and chat.cursor == page.event_cursor,
+            do: chat.activities,
+            else: []
+          ),
         answer_draft: restore_draft(page, :draft),
         commentary_draft: restore_draft(page, :commentary)
     }
@@ -203,9 +228,9 @@ defmodule ExAgent.Chat do
   end
 
   @doc """
-  Reduce an ordered Server replay batch. Covered events, child runs and events
-  from other emitters or scopes cannot change the view. A batch cursor from
-  another emitter requires a fresh page.
+  Reduce an ordered Server replay batch. Events from the active root's child
+  runs can update activity. Covered events and events from other emitters
+  or scopes are ignored. A batch cursor from another emitter requires a fresh page.
   """
   @spec reduce(t(), %{items: [Event.t()], cursor: Event.cursor()}) :: t()
   def reduce(%__MODULE__{emitter_id: emitter} = chat, %{items: events, cursor: cursor}) do
@@ -262,20 +287,33 @@ defmodule ExAgent.Chat do
 
   @doc false
   def root_event?(
-        %__MODULE__{emitter_id: emitter, namespace: namespace, agent_id: agent},
-        %Event{
-          emitter_id: emitter,
-          namespace: namespace,
-          agent_id: agent,
-          run_id: run,
-          root_run_id: run,
-          parent_run_id: nil
-        }
+        %__MODULE__{} = chat,
+        %Event{run_id: run, root_run_id: run, parent_run_id: nil} = event
       )
-      when is_binary(emitter) and is_binary(run),
-      do: true
+      when is_binary(run),
+      do: same_source?(chat, event)
 
   def root_event?(_chat, _event), do: false
+
+  @doc false
+  def child_event?(
+        %__MODULE__{} = chat,
+        %Event{root_run_id: root, run_id: id, parent_run_id: parent} = event,
+        root
+      )
+      when is_binary(root) and is_binary(id) and is_binary(parent) and id != root and id != parent,
+      do: same_source?(chat, event)
+
+  def child_event?(_chat, _event, _root), do: false
+
+  defp same_source?(
+         %__MODULE__{emitter_id: emitter, namespace: namespace, agent_id: agent},
+         %Event{version: 2, emitter_id: emitter, namespace: namespace, agent_id: agent}
+       )
+       when is_binary(emitter),
+       do: true
+
+  defp same_source?(_chat, _event), do: false
 
   @doc false
   def delta(%__MODULE__{} = chat, %Event{
@@ -340,8 +378,13 @@ defmodule ExAgent.Chat do
   end
 
   defp reduce_event(%Event{seq: seq} = event, {chat, last} = acc, head)
-       when seq > last and seq <= head,
-       do: if(root_event?(chat, event), do: {reduce_root(chat, event), seq}, else: acc)
+       when seq > last and seq <= head do
+    cond do
+      root_event?(chat, event) -> {reduce_root(chat, event), seq}
+      child_event?(chat, event, chat.active_run_id) -> {put_activity(chat, event), seq}
+      true -> acc
+    end
+  end
 
   defp reduce_event(_event, acc, _head), do: acc
 
@@ -353,7 +396,14 @@ defmodule ExAgent.Chat do
   defp reduce_root(chat, %Event{type: :run_started} = event) do
     chat
     |> clear_drafts()
-    |> Map.merge(%{active_run_id: event.run_id, status: :running, blocked: nil, failure: nil})
+    |> Map.merge(%{
+      active_run_id: event.run_id,
+      status: :running,
+      blocked: nil,
+      failure: nil,
+      activities: []
+    })
+    |> put_activity(event)
     |> put_turn(event, :running, :first)
   end
 
@@ -395,6 +445,9 @@ defmodule ExAgent.Chat do
     %{chat | status: status, failure: failure(event.run_id, event.payload)}
   end
 
+  defp reduce_root(%{active_run_id: id} = chat, %Event{type: :job_started, run_id: id} = event),
+    do: put_activity(chat, event)
+
   defp reduce_root(%{active_run_id: id} = chat, %Event{run_id: id} = event) do
     case delta(chat, event) do
       {:answer, text} -> %{chat | answer_draft: Draft.append(chat.answer_draft, text)}
@@ -405,6 +458,11 @@ defmodule ExAgent.Chat do
 
   defp reduce_root(chat, _event), do: chat
 
+  defp put_activity(chat, event) do
+    {activities, _} = Activity.observe(chat.activities, Activity.from_event(event))
+    %{chat | activities: activities}
+  end
+
   defp finish_turn(chat, event, status) do
     active? =
       event.run_id == chat.active_run_id or
@@ -414,7 +472,11 @@ defmodule ExAgent.Chat do
     chat = %{chat | approvals: Enum.reject(chat.approvals, &(&1.run_id == event.run_id))}
 
     if active? do
-      chat |> clear_drafts() |> Map.merge(%{active_run_id: nil, status: status, blocked: nil})
+      {activities, _} = Activity.close_children(chat.activities)
+
+      chat
+      |> clear_drafts()
+      |> Map.merge(%{active_run_id: nil, status: status, blocked: nil, activities: activities})
     else
       chat
     end

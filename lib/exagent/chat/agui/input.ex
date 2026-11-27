@@ -32,7 +32,8 @@ defmodule ExAgent.Chat.AGUI.Input do
   with the exact ready reference when the inbox has settled.
 
   Wire history before the last message is discarded. A resumed run uses the
-  Server's history. `:allow` optionally maps `:state` and `:forwarded_props` to
+  Server's history and can discard a final reasoning message as well.
+  `:allow` optionally maps `:state` and `:forwarded_props` to
   lists of permitted string keys, and `:context` to permitted descriptions.
   Selected values are returned under `:client` for application use.
   Request data never supplies actor identity or run options.
@@ -125,6 +126,7 @@ defmodule ExAgent.Chat.AGUI.Input do
   end
 
   defp message(:empty, [_ | _]), do: {:ok, nil}
+  defp message(%{"role" => "reasoning"}, [_ | _]), do: {:ok, nil}
 
   defp message(%{"role" => "assistant", "id" => id} = message, [_ | _]) do
     tail = Map.take(message, ["content", "toolCalls"])
