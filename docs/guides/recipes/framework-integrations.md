@@ -337,12 +337,14 @@ newest user message to the controller and keep its ID across network retries.
 import { useChat } from '@ai-sdk/react'
 import { DefaultChatTransport } from 'ai'
 
-const { sendMessage, resumeStream } = useChat({
+const { sendMessage, regenerate, resumeStream } = useChat({
   id: conversationId,
   transport: new DefaultChatTransport({
-    prepareSendMessagesRequest: ({ id, messages }) => ({
+    prepareSendMessagesRequest: ({ id, messages, trigger, messageId }) => ({
       api: `/api/chats/${encodeURIComponent(id)}/turns`,
-      body: { message: messages.at(-1) },
+      body: trigger === 'regenerate-message'
+        ? { trigger, messageId }
+        : { message: messages.at(-1) },
     }),
     prepareReconnectToStreamRequest: ({ id }) => ({
       api: `/api/chats/${encodeURIComponent(id)}/stream`,
@@ -364,6 +366,17 @@ Use `Server.receipt/3` with the same key to resolve an uncertain POST.
 Preserve the key's expiry across retries. Reconcile an expired submission
 before offering a new logical turn. Use the confirmed receipt's run ID
 to open the SDK stream.
+
+When the user calls `regenerate()`, authorize the source, reserve a fresh
+branch ID and its admission key, and pass the request to
+`Chat.AISDK.regenerate/3`. The encoder uses the root run ID as the assistant
+message ID. The host can map its own message IDs to `:at`. The selected
+prompt comes from the stored source. Initialize the stream from the
+returned branch owner and use its new run ID. Return the branch ID to the
+client with a transport header or app event and use it for later turns and
+reconnects. For an edited user message, validate the replacement and pass
+it as `:prompt` to `Server.regenerate/2`.
+[AI SDK transport contract](https://github.com/vercel/ai/blob/main/packages/ai/src/ui/chat-transport.ts)
 
 For `GET /api/chats/:id/stream`, authorize again and resolve the current
 owner. Read `Server.turns/2`. Return `204 No Content` when no turn is

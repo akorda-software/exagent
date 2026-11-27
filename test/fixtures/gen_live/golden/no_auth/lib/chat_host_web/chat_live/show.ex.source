@@ -27,7 +27,8 @@ defmodule ChatHostWeb.ChatLive.Show do
         uncertain_id: uncertain_id,
         admission_key: admission_key,
         admission_ready?: false,
-        prepared_admission: nil
+        prepared_admission: nil,
+        regeneration: nil
       )
       |> stream(:messages, [])
 
@@ -126,7 +127,7 @@ defmodule ChatHostWeb.ChatLive.Show do
     {namespace, id} = socket.assigns.key
 
     socket
-    |> assign(view: ChatView.new(namespace, id), input_forms: %{})
+    |> assign(view: ChatView.new(namespace, id), input_forms: %{}, regeneration: nil)
     |> put_flash(:error, "Conversation unavailable. Reload to reconnect.")
   end
 
@@ -145,7 +146,15 @@ defmodule ChatHostWeb.ChatLive.Show do
         %{}
       end
 
-    assign(socket, view: view, input_forms: forms)
+    target =
+      if is_pid(socket.assigns.server) and view.status == :idle and view.turns == [] do
+        case Server.regeneration_target(socket.assigns.server) do
+          {:ok, target} -> target
+          {:error, _} -> nil
+        end
+      end
+
+    assign(socket, view: view, input_forms: forms, regeneration: target)
   end
 
   defp input_requests(%{assigns: %{scope: scope, key: key, server: server}}),
@@ -377,6 +386,13 @@ defmodule ChatHostWeb.ChatLive.Show do
 
   def handle_event("send", _, socket), do: {:noreply, socket}
 
+  def handle_event("regenerate", %{"turn_ref" => ref}, socket),
+    do: {:noreply, branch(socket, ref, nil)}
+
+  def handle_event("edit-and-resend", %{"turn_ref" => ref, "prompt" => text}, socket)
+      when is_binary(text),
+      do: {:noreply, branch(socket, ref, text)}
+
   def handle_event("prepare-cancellation", %{"run_id" => run_id}, socket) do
     case Enum.find(socket.assigns.view.turns, &(&1.run_id == run_id)) do
       nil ->
@@ -486,6 +502,39 @@ defmodule ChatHostWeb.ChatLive.Show do
   end
 
   defp input_answer(_, _, _), do: :error
+
+  defp branch(
+         %{
+           assigns: %{
+             server: pid,
+             regeneration: %{turn_ref: ref} = target,
+             view: %{status: :idle, turns: []},
+             uncertain_id: nil
+           }
+         } = socket,
+         ref,
+         replacement
+       )
+       when is_pid(pid) do
+    case Chat.regenerate(socket.assigns.scope, socket.assigns.key, pid, target, replacement) do
+      {:ok, id, nil} ->
+        push_navigate(socket, to: ~p"/chat/#{id}")
+
+      {:ok, id, key} ->
+        push_navigate(socket, to: ~p"/chat/#{id}?#{admission_params(key)}")
+
+      {:error, :admission_policy} ->
+        put_flash(socket, :error, "The admission policy declined this message.")
+
+      {:error, :result_unconfirmed} ->
+        put_flash(socket, :error, "Branch creation is unconfirmed.")
+
+      {:error, _} ->
+        put_flash(socket, :error, "The message could not be sent in a new conversation.")
+    end
+  end
+
+  defp branch(socket, _, _), do: socket
 
   defp send_prompt(socket, key, id, text) do
     socket = socket |> clear_flash(:error) |> clear_flash(:info)
@@ -599,6 +648,14 @@ defmodule ChatHostWeb.ChatLive.Show do
       <p :if={Phoenix.Flash.get(@flash, :info)} id="admission-status" role="status">{Phoenix.Flash.get(@flash, :info)}</p>
       <button :if={@view.before} id="older" phx-click="older">Load earlier messages</button>
       <div id="messages" phx-update="stream"><p :for={{id, row} <- @streams.messages} id={id} data-kind={row.kind}><strong :if={row.kind == :activity}>Activity · </strong>{row.text}</p></div>
+      <section :if={@regeneration && is_nil(@uncertain_id)}>
+        <button id="regenerate" type="button" phx-click="regenerate" phx-value-turn_ref={@regeneration.turn_ref} phx-disable-with="Creating branch…">Regenerate</button>
+        <form :if={is_binary(@regeneration.prompt)} id="edit-and-resend" phx-submit="edit-and-resend">
+          <input type="hidden" name="turn_ref" value={@regeneration.turn_ref} />
+          <label>Edit last message <textarea name="prompt" required>{@regeneration.prompt}</textarea></label>
+          <button type="submit" phx-disable-with="Creating branch…">Send edited message</button>
+        </form>
+      </section>
       <p :if={@view.guarded? and @view.status == :running and @draft == "" and @commentary == ""} id="progress" role="status">Working…</p>
       <p :if={@commentary != ""} id="commentary" role="status">{draft_text(@commentary)}</p>
       <p id="draft">{draft_text(@draft)}</p>

@@ -1,0 +1,431 @@
+defmodule ExAgent.ConversationForkTest do
+  use ExUnit.Case, async: false
+
+  alias ExAgent.{Continuation, Conversations, Message, Retention, Server, Store, TestRepo, Tool}
+  alias ExAgent.Chat.AISDK
+  alias ExAgent.Message.{Part, Request, Response, Usage}
+  alias ExAgent.Models.Test
+  alias ExAgent.Retention.Subject
+  alias ExAgent.Server.Snapshot
+
+  @namespace "fork-tenant"
+  @manager __MODULE__.Conversations
+  @table __MODULE__.Store
+
+  setup context do
+    adapter =
+      case context[:backend] do
+        backend when backend in [:inline, :segmented] ->
+          table = "fork_#{System.unique_integer([:positive])}"
+          assert :ok = Store.Postgres.migrate(TestRepo, table)
+
+          if backend == :segmented do
+            for sql <- Store.Postgres.migration_sql(:up, version: 3, table: table),
+                do: TestRepo.query!(sql)
+          end
+
+          on_exit(fn -> TestRepo.query!("DROP TABLE #{table}") end)
+          {Store.Postgres, {TestRepo, table: table, segments: backend == :segmented}}
+
+        _ ->
+          start_supervised!({Store.ETS, name: @table})
+          {Store.ETS, @table}
+      end
+
+    %{
+      store: Store.scoped(adapter, @namespace),
+      durability: Store.capabilities(adapter).durability
+    }
+  end
+
+  for backend <- [:ets, :inline, :segmented] do
+    @tag backend: backend
+    if backend != :ets, do: @tag(:postgres)
+
+    test "#{backend} forks a closed C7 turn, creates a fresh journal, and erases the family", c do
+      test = self()
+
+      tool =
+        tool(fn ->
+          send(test, :tool_ran)
+          {:ok, "kept result"}
+        end)
+
+      script = [call(), signed_response(), "Original later answer"]
+      source = owner(c, "source", ExAgent.new(model: %Test{script: script}, tools: [tool]))
+
+      # Above the SQL segment threshold while remaining valid inline.
+      assert {:ok, first} = Server.chat(source, String.duplicate("Earlier. ", 280))
+      assert_receive :tool_ran
+      assert first.usage.input_tokens > 0
+      assert {:ok, second} = Server.chat(source, "Later question")
+      assert {:ok, record} = Store.load_record(c.store, :agent, "source")
+
+      assert {:ok, %{id: "fork", namespace: @namespace, forked_from: lineage}} =
+               Conversations.fork(source, "fork", at: first.run_id)
+
+      assert lineage == %{"id" => "source", "turn_ref" => first.run_id}
+      assert {:ok, seed} = Store.load_agent_snapshot(c.store, "fork")
+      assert seed.metadata == %{"forked_from" => lineage}
+      assert Snapshot.usage_struct(seed) == Usage.sum([])
+      assert {:ok, history} = Snapshot.messages(seed)
+      assert Enum.any?(history, &match?(%Request{parts: [%Part.ToolReturn{}]}, &1))
+      assert %{continuation: %{"reasoning" => [], "message_metadata" => %{}}} = List.last(history)
+      encoded = Message.to_json(history)
+      refute encoded =~ "synthetic-signature"
+      refute encoded =~ "synthetic-thought"
+      refute encoded =~ "Later question"
+      assert {:error, :destination_exists} = Conversations.fork(source, "fork", at: first.run_id)
+
+      continue = fn messages, _ ->
+        send(test, {:branch_history, messages})
+        "Branch answer"
+      end
+
+      branch = owner(c, "fork", ExAgent.new(model: %Test{script: [continue]}, tools: [tool]))
+      assert {:ok, ^history} = Server.history(branch)
+      assert {:ok, usage} = Server.usage(branch)
+      assert usage == Usage.sum([])
+      assert {:ok, reply} = Server.chat(branch, "Branch question")
+      assert reply.output == "Branch answer"
+      assert_receive {:branch_history, wire_history}
+      assert List.starts_with?(wire_history, history)
+      refute_received :tool_ran
+
+      assert {:ok, branch_record} = Store.load_record(c.store, :agent, "fork")
+      assert branch_record["record_id"] != record["record_id"]
+      assert branch_record["snapshot"]["metadata"]["forked_from"] == lineage
+      assert branch_record["execution"]["run_id"] == reply.run_id
+
+      assert Enum.all?(branch_record["receipts"], fn {_, receipt} ->
+               receipt["run_id"] == reply.run_id
+             end)
+
+      assert {:ok, ^record} = Store.load_record(c.store, :agent, "source")
+      assert record["execution"]["run_id"] == second.run_id
+      assert {:ok, _} = Conversations.fork({c.store, "fork"}, "nested", at: reply.run_id)
+
+      assert {:ok, %{items: source_inventory}} = Retention.inventory(c.store, id: "source")
+      assert {:ok, %{items: ^source_inventory}} = Retention.inventory(c.store, id: "nested")
+      for id <- ["source", "fork", "nested"], do: assert({:conversation, id} in source_inventory)
+      assert {:run, reply.run_id} in source_inventory
+
+      assert {:ok, erased} = Retention.erase(c.store, "fork", [])
+      assert erased[:snapshot] == :deleted
+      assert erased[:tombstone] == :sealed
+      refute Process.alive?(source)
+      refute Process.alive?(branch)
+
+      for id <- ["source", "fork", "nested"] do
+        assert {:ok, %{phase: :sealed}} = Subject.access(c.store, id, :status)
+        assert {:ok, %{items: []}} = Retention.inventory(c.store, id: id)
+        assert {:error, :not_found} = Store.load_agent_snapshot(c.store, id)
+        assert {:error, :not_found} = Store.load_record(c.store, :agent, id)
+      end
+    end
+
+    @tag backend: backend
+    if backend != :ets, do: @tag(:postgres)
+
+    test "#{backend} serializes destination creation and erasure, with independent reuse after TTL",
+         c do
+      source = save_turn(c.store, "source")
+
+      attempts =
+        for _ <- 1..2 do
+          Task.async(fn -> Conversations.fork({c.store, source}, "same", at: "run") end)
+        end
+
+      assert [{:error, :destination_exists}, {:ok, _}] = Enum.sort(Task.await_many(attempts))
+      assert {:ok, %{items: items}} = Retention.inventory(c.store, id: source)
+      assert {:conversation, "same"} in items
+
+      race = Task.async(fn -> Conversations.fork({c.store, source}, "race", at: "run") end)
+      assert {:ok, receipt} = Retention.erase(c.store, source, tombstone_ttl: 200)
+      assert receipt[:snapshot] == :deleted
+      assert elem(Task.await(race), 0) in [:ok, :error]
+      assert {:error, :not_found} = Store.load_agent_snapshot(c.store, "race")
+      assert {:ok, %{phase: :sealed}} = Subject.access(c.store, "same", :status)
+
+      Process.sleep(250)
+      assert "same" == save_turn(c.store, "same")
+      assert source == save_turn(c.store, source)
+      assert {:ok, receipt} = Retention.erase(c.store, source, [])
+      assert receipt[:snapshot] == :deleted
+      assert {:ok, _} = Store.load_agent_snapshot(c.store, "same")
+    end
+  end
+
+  test "forking an earlier turn can leave a later open tool batch with its owner", c do
+    pending_tool =
+      Tool.new(name: "memo", requires_approval: true, call: fn _, _ -> flunk("executed") end)
+
+    agent = ExAgent.new(model: %Test{script: ["Settled", call()]}, tools: [pending_tool])
+    source = owner(c, "source", agent)
+    assert {:ok, first} = Server.chat(source, "Closed question")
+    assert {:ok, %{status: :paused} = pending} = Server.chat(source, "Open question")
+
+    assert {:error, :open_effects} = Conversations.fork(source, "blocked", at: pending.run_id)
+    assert {:error, :not_found} = Store.load_agent_snapshot(c.store, "blocked")
+    assert {:ok, _} = Conversations.fork(source, "closed", at: first.run_id)
+    assert {:ok, [approval]} = Server.pending(source)
+    assert approval.run_id == pending.run_id
+  end
+
+  test "open external deferral in a branch retains the whole primary family", c do
+    source = save_turn(c.store, "source")
+    assert {:ok, _} = Conversations.fork({c.store, source}, "branch", at: "run")
+
+    tool =
+      Tool.new(
+        name: "memo",
+        requires_deferral: true,
+        call: fn _, _ -> {:defer, %{"job_id" => "synthetic-external-job"}} end
+      )
+
+    branch = owner(c, "branch", ExAgent.new(model: %Test{script: [call()]}, tools: [tool]))
+    assert {:ok, %{status: :paused, run_id: run}} = Server.chat(branch, "Start external job")
+
+    assert {:ok, [%Continuation.DeferredCall{kind: :external} = deferred]} =
+             Server.pending(branch)
+
+    assert {:error, :open_effects} = Conversations.fork(branch, "unsafe", at: run)
+
+    assert {:ok, receipt} = Retention.erase(c.store, source, [])
+    assert receipt[:snapshot] == {:retained, :open_external_deferral}
+    assert {:ok, _} = Store.load_agent_snapshot(c.store, source)
+    assert {:ok, _} = Store.load_record(c.store, :agent, "branch")
+    assert {:error, :subject_erased} = Conversations.fork({c.store, source}, "later", at: "run")
+
+    assert {:ok, _} =
+             Continuation.supply_result(c.store, deferred, {:not_executed, "confirmed"},
+               actor: :host,
+               authorize: fn :host, :supply_result, _ -> {:ok, "operator"} end,
+               tool: tool
+             )
+
+    assert {:ok, erased} = Retention.erase(c.store, "branch", [])
+    assert erased[:snapshot] == :deleted
+    assert {:error, :not_found} = Store.load_agent_snapshot(c.store, source)
+  end
+
+  test "snapshot histories with unresolved tool returns cannot become branches", c do
+    {_, calls} = call()
+
+    result = %Part.ToolReturn{
+      tool_call_id: "memo-1",
+      tool_name: "memo",
+      content: nil,
+      status: :unknown
+    }
+
+    history = [
+      %Request{run_id: "run", parts: [%Part.User{content: "question"}]},
+      %Response{parts: calls, finish_reason: :tool_calls},
+      %Request{parts: [result]},
+      %Response{parts: [%Part.Text{content: "answer"}], finish_reason: :stop}
+    ]
+
+    snapshot = Snapshot.new(agent_id: "uncertain", history: history)
+    assert :ok = Store.save_agent_snapshot(c.store, snapshot)
+
+    assert {:error, :open_effects} =
+             Conversations.fork({c.store, "uncertain"}, "invalid", at: "run")
+
+    assert {:error, :not_found} = Store.load_agent_snapshot(c.store, "invalid")
+  end
+
+  test "a guarded prefix keeps accepted rows through its first C7 claim", c do
+    source =
+      owner(
+        c,
+        "source",
+        ExAgent.new(
+          model: %Test{label: "Draft"},
+          output_validators: [fn _, _ -> {:ok, "Accepted source"} end]
+        )
+      )
+
+    assert {:ok, first} = Server.chat(source, "Earlier")
+    assert {:ok, _} = Conversations.fork(source, "fork", at: first.run_id)
+
+    branch =
+      owner(
+        c,
+        "fork",
+        ExAgent.new(
+          model: %Test{label: "Draft"},
+          output_validators: [fn _, _ -> {:ok, "Accepted branch"} end]
+        )
+      )
+
+    assert {:ok, %{items: ["Earlier", "Accepted source"]}} =
+             Server.history_page(branch, projection: :chat)
+
+    assert {:ok, _} = Server.chat(branch, "Next")
+
+    assert {:ok, %{items: ["Earlier", "Accepted source", "Next", "Accepted branch"]}} =
+             Server.history_page(branch, projection: :chat)
+  end
+
+  test "AI SDK regenerates from the stored prompt and Server can submit an edit", c do
+    source = owner(c, "source", ExAgent.new(model: %Test{script: ["First answer", "Old answer"]}))
+    assert {:ok, _} = Server.chat(source, "First question")
+    assert {:ok, old} = Server.chat(source, "Original second question")
+
+    assert {:ok, %{turn_ref: ref, prompt: "Original second question"}} =
+             Server.regeneration_target(source)
+
+    assert ref == old.run_id
+    test = self()
+
+    start_supervised!(
+      {Conversations,
+       name: @manager,
+       partitions: 1,
+       server: fn {_, id} ->
+         model = %Test{
+           script: [
+             fn messages, _ ->
+               send(test, {id, messages})
+               "Alternate answer"
+             end
+           ]
+         }
+
+         [agent: ExAgent.new(model: model), store: c.store, continuation: continuation(c)]
+       end}
+    )
+
+    assert {:error, :invalid_regeneration_request} =
+             AISDK.regenerate(source, %{"trigger" => "submit-message"},
+               destination: {@manager, "invalid"}
+             )
+
+    body = %{"trigger" => "regenerate-message", "messageId" => ref, "messages" => ["untrusted"]}
+    admission = Server.new_admission_key()
+    opts = [destination: {@manager, "regen"}, run_options: [idempotency_key: admission]]
+    assert {:ok, %{branch: %{id: "regen"}, run_id: run_id}} = AISDK.regenerate(source, body, opts)
+
+    assert_receive {"regen", messages}
+    assert prompt_of(messages) == "Original second question"
+    history = Message.to_json(messages)
+    assert history =~ "First answer"
+    refute history =~ "Old answer"
+    refute history =~ "untrusted"
+    assert {:error, :destination_exists} = AISDK.regenerate(source, body, opts)
+    assert {:ok, restored} = Conversations.ensure(@manager, {@namespace, "regen"}, create: false)
+    assert {:ok, %{run_id: ^run_id}} = Server.receipt(restored, admission)
+
+    assert {:ok, %{branch: %{id: "edit"}}} =
+             Server.regenerate(source, destination: {@manager, "edit"}, prompt: "Edited")
+
+    assert_receive {"edit", edited}
+    assert prompt_of(edited) == "Edited"
+    refute Message.to_json(edited) =~ "Original second question"
+    assert {:ok, original} = Server.history(source)
+    assert Message.to_json(original) =~ "Old answer"
+  end
+
+  test "a fork can be reset and restored before its first C7 run", c do
+    source = save_turn(c.store, "source")
+    assert {:ok, _} = Conversations.fork({c.store, source}, "fork", at: "run")
+    agent = ExAgent.new(model: %Test{script: ["Answer"]})
+    first = owner(c, "fork", agent)
+    assert :ok = Server.reset(first)
+    stop_supervised!({Server, "fork"})
+    next = owner(c, "fork", agent)
+    assert {:ok, []} = Server.history(next)
+    assert {:ok, %{output: "Answer"}} = Server.chat(next, "Restarted")
+    assert {:ok, record} = Store.load_record(c.store, :agent, "fork")
+    assert record["snapshot"]["metadata"]["forked_from"]["id"] == "source"
+  end
+
+  defp prompt_of(messages) do
+    %Request{parts: [%Part.User{content: text}]} = List.last(messages)
+    text
+  end
+
+  defp save_turn(store, id) do
+    snapshot =
+      Snapshot.new(
+        agent_id: id,
+        history: [
+          %Request{run_id: "run", parts: [%Part.User{content: "question"}]},
+          %Response{parts: [%Part.Text{content: "answer"}], finish_reason: :stop}
+        ]
+      )
+
+    assert :ok = Store.save_agent_snapshot(store, snapshot)
+    id
+  end
+
+  defp signed_response do
+    %Response{
+      parts: [
+        %Part.Thinking{content: "synthetic-thought", signature: "synthetic-signature"},
+        %Part.Text{content: "First answer"}
+      ],
+      finish_reason: :stop,
+      usage: %Usage{input_tokens: 15, output_tokens: 6},
+      continuation: %{
+        "version" => 5,
+        "profile" => "anthropic_messages_v1",
+        "provider" => "anthropic",
+        "model" => "claude-haiku-5-5",
+        "endpoint" => nil,
+        "reasoning_mode" => "enabled",
+        "reasoning_effort" => "high",
+        "routing" => nil,
+        "arguments_codec" => "exagent.arguments/1",
+        "message_metadata" => %{"exagent_reasoning_prefix" => %{"version" => 1}},
+        "reasoning_details" => [],
+        "reasoning" => [
+          %{
+            "kind" => "anthropic_thinking",
+            "text" => "synthetic-thought",
+            "signature" => "synthetic-signature"
+          }
+        ]
+      }
+    }
+  end
+
+  defp call,
+    do: {:tool_calls, [%Part.ToolCall{tool_name: "memo", args: %{}, tool_call_id: "memo-1"}]}
+
+  defp tool(fun), do: Tool.new(name: "memo", call: fn _, _ -> fun.() end)
+
+  defp owner(c, id, agent) do
+    start_supervised!(
+      Supervisor.child_spec(
+        {Server,
+         [
+           agent: agent,
+           agent_id: id,
+           namespace: @namespace,
+           store: c.store,
+           continuation: continuation(c)
+         ]},
+        id: {Server, id}
+      )
+    )
+  end
+
+  defp continuation(c) do
+    ref = %{"id" => "fork-test", "version" => "1"}
+
+    %{
+      durability: c.durability,
+      definition: ref,
+      policy: ref,
+      model_ref: ref,
+      model_codec: %{
+        dump: fn model -> {:ok, %{"index" => model.index}} end,
+        load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
+      },
+      expires_at: nil,
+      lease_ms: 60_000
+    }
+  end
+end

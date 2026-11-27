@@ -125,8 +125,10 @@ defmodule ExAgent.Retention.Erasure do
 
   defp erase_subject({store, kind, id}, owners, timeout, ttl) do
     case Subject.access(store, kind, id, :fence) do
-      {:ok, %{phase: phase, fence: fence}} when phase in [:closing, :sealed] ->
-        case drain_owners(store, kind, id, fence, owners, CallTimeout.deadline(timeout)) do
+      {:ok, %{phase: phase, fence: fence} = subject} when phase in [:closing, :sealed] ->
+        members = Map.get(subject, :members, [id])
+
+        case drain_owners(store, kind, members, fence, owners, CallTimeout.deadline(timeout)) do
           :ok ->
             case Subject.access(store, kind, id, {:erase, fence, is_integer(ttl)}) do
               {:ok, %{outcome: outcome, phase: final, provider_copies: copies, seal: seal}}
@@ -163,11 +165,25 @@ defmodule ExAgent.Retention.Erasure do
     end
   end
 
-  defp drain_owners(store, kind, id, fence, explicit, deadline) do
-    owners = Enum.uniq(explicit ++ Index.retention_owners(kind, store.namespace, id))
+  defp drain_owners(store, kind, members, fence, explicit, deadline) do
+    local =
+      for id <- members,
+          pid <- Index.retention_owners(kind, store.namespace, id),
+          into: %{},
+          do: {pid, id}
 
-    Enum.reduce(owners, :ok, fn pid, result ->
-      case drain_owner(pid, store, kind, id, fence, deadline) do
+    Enum.reduce(Enum.uniq(explicit ++ Map.keys(local)), :ok, fn pid, result ->
+      ids = if Map.has_key?(local, pid), do: [Map.fetch!(local, pid)], else: members
+
+      reply =
+        Enum.reduce_while(ids, :different_owner, fn id, _ ->
+          case drain_owner(pid, store, kind, id, fence, deadline) do
+            :different_owner -> {:cont, :different_owner}
+            response -> {:halt, response}
+          end
+        end)
+
+      case reply do
         :ok -> result
         :different_owner -> if(pid in explicit, do: {:retained, :drain_unconfirmed}, else: result)
         _ -> {:retained, :drain_unconfirmed}

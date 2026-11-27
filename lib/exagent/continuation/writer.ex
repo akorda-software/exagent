@@ -124,6 +124,7 @@ defmodule ExAgent.Continuation.Writer do
 
   defp valid_fence?(nil), do: true
   defp valid_fence?(:absent), do: true
+  defp valid_fence?({:fork_seed, digest}), do: Record.text?(digest)
 
   defp valid_fence?(%{record_id: id, revision: rev}),
     do: is_binary(id) and is_integer(rev) and rev >= 0
@@ -918,15 +919,10 @@ defmodule ExAgent.Continuation.Writer do
     {reply, s} =
       case fenced_record(s.config) do
         {:error, :not_found} ->
-          execution = execution_progress(execution, s.config, 0)
+          create_root(s, run, execution, nil)
 
-          write(
-            s,
-            :absent,
-            "create",
-            %{"snapshot" => snapshot(run, s), "execution" => execution},
-            id("record")
-          )
+        {:seed, seed} ->
+          create_root(s, run, execution, seed)
 
         {:ok, %{"execution" => %{"state" => state}} = record}
         when state in ~w(completed failed denied expired cancelled) ->
@@ -3958,11 +3954,32 @@ defmodule ExAgent.Continuation.Writer do
   defp token(config, expected, command),
     do: Checkpoint.token(config.store.namespace, config.id, expected, command)
 
+  defp create_root(s, run, execution, seed) do
+    execution = execution_progress(execution, s.config, if(seed, do: seed.revision, else: 0))
+
+    snapshot =
+      if seed do
+        # The root has not dispatched yet. Keep the reviewed prefix rows
+        # alongside the new input, before any model request is committed.
+        data = Record.snapshot_data(seed)
+        snapshot = capture_snapshot(run, s, nil, data)
+        Map.put(snapshot, "revision", seed.revision)
+      else
+        snapshot(run, s)
+      end
+
+    payload =
+      %{"snapshot" => snapshot, "execution" => execution}
+      |> ExAgent.Server.Fork.seed_payload(s.config[:snapshot_fence])
+
+    write(s, :absent, "create", payload, id("record"))
+  end
+
   defp snapshot(run, s) do
     if run.parent_run_id, do: s.record["snapshot"], else: capture_snapshot(run, s)
   end
 
-  defp capture_snapshot(run, s, terminal \\ nil) do
+  defp capture_snapshot(run, s, terminal \\ nil, seed \\ nil) do
     progress = if s.record, do: s.record["execution"]["progress"], else: %{}
 
     base =
@@ -3981,7 +3998,7 @@ defmodule ExAgent.Continuation.Writer do
     {usage, _} = Retention.usage(usage)
 
     history = ExAgent.Run.Handoff.messages(run)
-    saved = if s.record && is_nil(run.parent_run_id), do: s.record["snapshot"]
+    saved = if s.record && is_nil(run.parent_run_id), do: s.record["snapshot"], else: seed
 
     guarded =
       if match?(%{"output_guarded" => true}, saved) or
@@ -4043,9 +4060,17 @@ defmodule ExAgent.Continuation.Writer do
     result = Store.load_record(config.store, :agent, config.id)
 
     case result do
-      {:ok, record} -> with :ok <- check_fence(config, record), do: result
-      {:error, :not_found} -> with :ok <- check_fence(config, nil), do: result
-      error -> error
+      {:ok, record} ->
+        with :ok <- check_fence(config, record), do: result
+
+      {:error, :not_found} ->
+        with :ok <- check_fence(config, nil), do: result
+
+      {:error, :legacy_snapshot} ->
+        ExAgent.Server.Fork.confirm_seed(config.store, config.id, config[:snapshot_fence])
+
+      error ->
+        error
     end
   end
 

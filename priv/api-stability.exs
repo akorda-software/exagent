@@ -486,6 +486,7 @@
          {:function, :child_spec, 1, [stability: :stable, arities: [1]]},
          {:function, :drain, 2, [stability: :stable, arities: [1, 2]]},
          {:function, :ensure, 3, [stability: :stable, arities: [2, 3]]},
+         {:function, :fork, 3, [stability: :candidate, arities: [3]]},
          {:function, :start_link, 1, [stability: :stable, arities: [1]]},
          {:function, :stop, 3, [stability: :stable, arities: [2, 3]]},
          {:function, :via, 2, [stability: :stable, arities: [2]]},
@@ -1581,6 +1582,8 @@
          {:function, :new_admission_key, 1, [stability: :stable, arities: [0, 1]]},
          {:function, :pending, 2, [stability: :stable, arities: [1, 2]]},
          {:function, :receipt, 3, [stability: :stable, arities: [2, 3]]},
+         {:function, :regenerate, 2, [stability: :candidate, arities: [2]]},
+         {:function, :regeneration_target, 2, [stability: :candidate, arities: [1, 2]]},
          {:function, :reset, 2, [stability: :stable, arities: [1, 2]]},
          {:function, :resume, 3,
           [

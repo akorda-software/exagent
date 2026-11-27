@@ -23,7 +23,7 @@ defmodule ExAgent.Chat.AISDK do
   See the [AI SDK stream protocol](https://ai-sdk.dev/docs/ai-sdk-ui/stream-protocol).
   """
 
-  alias ExAgent.{Chat, Event, Options}
+  alias ExAgent.{Chat, Event, Options, Server}
 
   @enforce_keys [:chat, :run_id]
   defstruct [:chat, :run_id, :last_seq, started?: false, text_open?: false, finished?: false]
@@ -63,6 +63,29 @@ defmodule ExAgent.Chat.AISDK do
       {"x-accel-buffering", "no"}
     ]
   end
+
+  @doc """
+  Admit a request from the SDK client's `regenerate()` on an authorized source.
+
+  The encoder's assistant message ID is the root run ID. The host can set
+  `:at` explicitly when its UI uses other IDs. The SDK's `messages` payload
+  has no authority over the fork. Options and the reply follow
+  `ExAgent.Server.regenerate/2`. Stream the returned run on the branch owner.
+  """
+  @spec regenerate(GenServer.server(), map(), keyword()) :: {:ok, map()} | {:error, term()}
+  def regenerate(source, %{"trigger" => "regenerate-message"} = request, opts) do
+    case Map.get(request, "messageId") do
+      nil ->
+        Server.regenerate(source, opts)
+
+      id ->
+        if ExAgent.Continuation.Record.text?(id),
+          do: Server.regenerate(source, Keyword.put_new(opts, :at, id)),
+          else: {:error, :invalid_regeneration_request}
+    end
+  end
+
+  def regenerate(_, _, _), do: {:error, :invalid_regeneration_request}
 
   @doc "Whether the encoder has written the terminal marker."
   @spec finished?(t()) :: boolean()

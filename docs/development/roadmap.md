@@ -28,6 +28,15 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   temprana y el vencimiento. Recovery entrega la revisión lista y Oban
   conserva la entrega hasta el próximo plazo. Chat, AG-UI y el inventario
   exponen el plazo. [Migración](../guides/migration.md#schedule-durable-timer-deferrals)
+- **Bifurcación y regeneración (ola 31, propuesta 4).** Las APIs candidatas
+  copian el prefijo cerrado y reenvían el último prompt o una edición.
+  ETS y PostgreSQL inline y segmentado preservan el historial de tools,
+  empiezan un diario independiente y borran origen y ramas juntos.
+  La prueba de contrato incluye carreras de creación y borrado y
+  reutilización tras caducar la lápida. Haiku 5.5 y GPT-6 Luna aceptaron
+  el prefijo tras retirar un bloque de razonamiento en cada modelo.
+  Ocho peticiones en dos ejecuciones, 0,0003866 USD a tarifas publicadas.
+  [Migración](../guides/migration.md#fork-and-regenerate-conversations)
 
 - **Pausas de entrada en Chat (ola 30, propuesta 3).** Proyección por tipo,
   formulario plano revisado por guardrails y entrega por Oban. AG-UI 1.0.5
@@ -1850,6 +1859,10 @@ adaptador pasaron también contra PostgreSQL 17.4 local en el carril F3.2.
   En main, `bin/check --partitions 9` pasó con 2.400 pruebas y 36 exclusiones.
   Pasaron ExDoc, enlaces, comparación byte a byte del TAR y aislamiento del
   paquete (`.exagent-local/checks/20261124T120146Z-1337631/`). Sigue F1.
+- **Bifurcación en F3.** Bifurcación de la frontera confirmada y regeneración
+  con una nueva admisión. La primera escritura C7 confiere un diario nuevo
+  a la rama. El Store conserva la pertenencia para inventario y borrado.
+  [Contrato y pruebas](../guides/runtime-and-events.md#fork-and-regenerate-conversations).
 - **F4. Evals para CI.** E1–E4 y prompt implementados: cassette en Model, replay con guard, runner, informe v1, gate de baseline y estadística pareada `beta_paired_v1` con `pass^k` (E4, 2026-11-25: el gate falla por `verdict` o regresión significativa; 7 sondas; `bin/check` 2556/73; design §12, «Estadística pareada y pass^k en Eval (F4 E4)»). E5 (2026-11-25): uso del juez en `Result.grading` y `summary.grading` con cobertura, `:model` en `Eval.evaluator/3`, aviso `judge_same_model` y `Eval.calibration/3` con intervalos `beta_uniform_v1`; 9 sondas; `bin/check` 2561/73; design §12, «Uso del juez, aviso de modelo compartido y calibración (F4 E5)». Evidencia offline: `test/exagent/eval_fixture_test.exs`, `test/exagent/eval_test.exs`, `test/exagent/eval_statistics_test.exs` y `test/exagent/eval_judge_test.exs`. Límite: el aviso compara `{system, name}`, y un evaluador propio sin `:model` que no devuelve su uso queda fuera del grading.
 - **F5. Toolsets componibles.** `prefix/2`, `filter/2`, `rename/2` y
   `require_approval/2`, que resuelven los nombres duplicados entre servidores

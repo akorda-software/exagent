@@ -413,6 +413,26 @@ up to seven real requests. `calls.jsonl` records each HTTP attempt and
 `summary.json` records the observed provider behavior and the measured
 subtotal at published rates. Invoice data is outside the probe.
 
+## Conversation forks (wave 31)
+
+The `fork31` suite uses stock ReqLLM 1.31.0 with Haiku 5.5 and GPT-6 Luna.
+It verifies that the source yields signed or encrypted reasoning, restores
+the fork with zero accumulated usage, and sends a second request with
+the historical context and no reasoning blocks. The provider replies
+with the source turn's test tag. The suite allows up to two requests
+per model and reserves USD 0.08.
+
+```sh
+python3 test/support/live_qualification/run.py \
+  --suite fork31 --live --dotenv .env --budget-usd 0.20 \
+  --artifacts /path/to/new-artifact-directory
+```
+
+Use `--offline-check` to save a plan. The live receipt computes decimal
+costs from provider-reported tokens at published Standard rates.
+[Haiku 5.5 rates](https://platform.claude.com/docs/en/models/haiku-5-5/overview) ·
+[Luna rates](https://developers.openai.com/api/docs/models/gpt-6-luna)
+
 ## Budget and privacy assumptions
 
 Every new artifact directory starts its own count0/reservation0 ledger. The

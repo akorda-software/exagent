@@ -114,7 +114,7 @@ defmodule ExAgent.Server do
   alias ExAgent.Message.Part.JobNotice
   alias ExAgent.{Options, UsageCoverage}
   alias ExAgent.Event.Buffer
-  alias ExAgent.Server.{AcceptedRows, Admission, Draft, HistoryPage, Snapshot}
+  alias ExAgent.Server.{AcceptedRows, Admission, Draft, Fork, HistoryPage, Snapshot}
   alias ExAgent.Observability.OpenTelemetry, as: Observability
 
   @start_options ~w(agent agent_id name store pubsub namespace metadata max_pending
@@ -454,6 +454,123 @@ defmodule ExAgent.Server do
     Options.check!(is_boolean(queue?), "Server.send_message", :queue, "a boolean")
     submit(server, if(queue?, do: :send_message, else: :send_if_idle), prompt, opts)
   end
+
+  @doc stability: :candidate
+  @doc """
+  Fork before a settled user turn and submit its original prompt to the branch.
+
+  Set `destination: {manager, new_id}` for a Conversations manager that restores
+  the same scoped Store. By default this selects the latest user turn. Pass its
+  root run ID as `:at` to select explicitly and `:prompt` to submit an edit.
+  `:run_options` are the options of `send_message/3` for the new turn, except for
+  history override and queueing. An optional `:admit` function receives the
+  branch key and validated prompt after branch creation and before the send.
+  Return `:ok` to proceed or `{:error, reason}` to refuse admission. Use
+  `:timeout` for fork acknowledgement and destination activation.
+
+  On success the result includes `:branch` and the normal admission receipt.
+  If activation or submission fails after creation, the error is
+  `{:error, {:branch_created, branch, reason}}`. Use the same destination ID
+  and an admission key to look up delivery if the result was unconfirmed.
+  The host authorizes the source and owns the destination's application row.
+  """
+  @spec regenerate(GenServer.server(), keyword()) :: {:ok, map()} | {:error, term()}
+  def regenerate(server, opts) do
+    opts =
+      Options.validate!(
+        opts,
+        "Server.regenerate",
+        [
+          :destination,
+          at: :last_user,
+          prompt: nil,
+          run_options: [],
+          admit: nil,
+          timeout: CallTimeout.default()
+        ],
+        [:destination]
+      )
+
+    {manager, new_id} =
+      case opts[:destination] do
+        {manager, id} when is_atom(manager) and not is_nil(manager) -> {manager, id}
+        _ -> Options.invalid!("Server.regenerate", :destination, "{manager, new_id}")
+      end
+
+    at = opts[:at]
+
+    Options.check!(
+      at == :last_user or Record.text?(at),
+      "Server.regenerate",
+      :at,
+      "a root run ID or :last_user"
+    )
+
+    admit = opts[:admit]
+
+    Options.check!(
+      is_nil(admit) or is_function(admit, 2),
+      "Server.regenerate",
+      :admit,
+      "a binary function"
+    )
+
+    run = request_options!(opts[:run_options], @submit_options -- [:message_history])
+
+    with :ok <- valid_request_id(run[:request_id]),
+         :ok <- validate_replacement(opts[:prompt]),
+         {:ok, {branch, original, store}} <-
+           ExAgent.Conversations.branch(server, new_id, {:before, at}, opts[:timeout]) do
+      key = {branch.namespace, new_id}
+      prompt = opts[:prompt] || original
+
+      result =
+        with {:ok, _} <- ExAgent.Message.Part.User.normalize_content(prompt),
+             :ok <- admit_branch(admit, key, prompt) do
+          ExAgent.Conversations.call(
+            manager,
+            key,
+            fn pid ->
+              case ServerCall.read(pid, {:fork_store, store, key}, opts[:timeout]) do
+                :ok -> send_message(pid, prompt, Keyword.put(run, :queue, false))
+                {:error, _} = error -> error
+              end
+            end,
+            create: false,
+            timeout: opts[:timeout]
+          )
+        end
+
+      case result do
+        {:ok, receipt} -> {:ok, Map.put(receipt, :branch, branch)}
+        {:error, reason} -> {:error, {:branch_created, branch, reason}}
+      end
+    end
+  end
+
+  defp validate_replacement(nil), do: :ok
+
+  defp validate_replacement(prompt) do
+    with {:ok, _} <- ExAgent.Message.Part.User.normalize_content(prompt), do: :ok
+  end
+
+  defp admit_branch(nil, _, _), do: :ok
+
+  defp admit_branch(fun, key, prompt) do
+    case fun.(key, prompt) do
+      :ok -> :ok
+      {:error, _} = error -> error
+      _ -> {:error, :admission_policy}
+    end
+  end
+
+  @doc stability: :candidate
+  @doc """
+  Read the latest user turn's root run ID and prompt from an idle owner.
+  Use the returned ID as `:at` when staging an edit in a trusted host.
+  """
+  @spec regeneration_target(GenServer.server(), keyword()) :: {:ok, map()} | {:error, term()}
+  def regeneration_target(server, opts \\ []), do: read(server, :regeneration_target, opts)
 
   @doc validated_options: {@submit_options, []}, candidate_options: @request_candidate_options
   @doc """
@@ -1202,7 +1319,7 @@ defmodule ExAgent.Server do
          max_pending_bytes: limits.max_pending_bytes,
          max_history_bytes: limits.max_history_bytes,
          metadata: prepared.metadata,
-         snapshot_metadata: prepared.snapshot_metadata,
+         snapshot_metadata: Fork.lineage(prepared.snapshot_metadata, restored[:metadata]),
          event_buffer: prepared.event_buffer,
          emitter_id: generate_id("emitter_")
        }
@@ -1327,6 +1444,42 @@ defmodule ExAgent.Server do
 
   def handle_call(:history, _from, state), do: {:reply, {:ok, state.history}, state}
   def handle_call(:usage, _from, state), do: {:reply, {:ok, state.usage}, state}
+
+  def handle_call(:regeneration_target, _from, state) do
+    if state.status == :idle and is_nil(state.checkpoint_error) and
+         is_nil(state.continuation_checkpoint) do
+      {:reply, Fork.target(state.history), state}
+    else
+      {:reply, {:error, :turn_not_closed}, state}
+    end
+  end
+
+  def handle_call({:fork_history, new_id, cut}, _from, state) do
+    result =
+      cond do
+        conversation_draining?(state) ->
+          {:error, :unavailable}
+
+        state.checkpoint_error || state.continuation_checkpoint ->
+          {:error, :checkpoint_pending}
+
+        cut == {:before, :last_user} and state.current ->
+          {:error, :busy}
+
+        true ->
+          with {:ok, {receipt, prompt}} <- Fork.create(state.store, state.agent_id, new_id, cut),
+               do: {:ok, {receipt, prompt, state.store}}
+      end
+
+    {:reply, result, state}
+  end
+
+  def handle_call({:fork_store, store, key}, _from, state) do
+    if key == {state.namespace, state.agent_id} and
+         Retention.Subject.same_store?(state.store, store),
+       do: {:reply, :ok, state},
+       else: {:reply, {:error, :destination_store_mismatch}, state}
+  end
 
   def handle_call(:turns, _from, state) do
     queued =
@@ -1524,7 +1677,11 @@ defmodule ExAgent.Server do
     end
   end
 
-  def handle_call(:checkpoint, _from, %{continuation_config: config} = state)
+  def handle_call(
+        :checkpoint,
+        _from,
+        %{continuation_config: config, checkpoint_error: nil} = state
+      )
       when not is_nil(config) do
     case state.continuation_checkpoint do
       nil ->
@@ -1764,6 +1921,9 @@ defmodule ExAgent.Server do
       {:error, :not_found} ->
         {:reply, :ok, clear_history(state)}
 
+      {:seed, _} ->
+        reset_snapshot(state)
+
       {:ok, %{"execution" => %{"state" => terminal}} = record, state}
       when terminal in ~w(completed failed denied expired cancelled) ->
         candidate = %{clear_history(state) | revision: record["snapshot"]["revision"] + 1}
@@ -1814,11 +1974,7 @@ defmodule ExAgent.Server do
     end
   end
 
-  def handle_call(:reset, _from, state) do
-    state = clear_history(state)
-    {result, state} = RuntimeCheckpoint.commit(state, :agent, :ok, &snapshot/1)
-    snapshot_reply(result, state)
-  end
+  def handle_call(:reset, _from, state), do: reset_snapshot(state)
 
   def handle_call(
         {:run_progress_ack, run_id, progress},
@@ -2359,7 +2515,15 @@ defmodule ExAgent.Server do
   defp snapshot_reply({:error, %CheckpointError{reason: :superseded}} = error, state),
     do: {:stop, {:shutdown, :superseded}, error, cancel_superseded(state)}
 
+  defp snapshot_reply(:ok, %{snapshot_fence: {:fork_seed, _}} = state),
+    do: {:reply, :ok, %{state | snapshot_fence: Fork.seed_fence(snapshot(state))}}
+
   defp snapshot_reply(result, state), do: {:reply, result, state}
+
+  defp reset_snapshot(state) do
+    {result, state} = RuntimeCheckpoint.commit(clear_history(state), :agent, :ok, &snapshot/1)
+    snapshot_reply(result, state)
+  end
 
   defp stop_superseded(state),
     do: {:stop, {:shutdown, :superseded}, {:error, :superseded}, cancel_superseded(state)}
@@ -2605,6 +2769,9 @@ defmodule ExAgent.Server do
 
       {:error, :not_found} when state.snapshot_fence != :absent ->
         {:error, :superseded}
+
+      {:error, :legacy_snapshot} when is_nil(reference) ->
+        Fork.confirm_seed(state.store, state.agent_id, state.snapshot_fence)
 
       error ->
         error
@@ -2911,9 +3078,19 @@ defmodule ExAgent.Server do
 
   defp load_runtime_state(store, id, config, agent, catalog) do
     case Store.load_record(store, :agent, id) do
-      {:error, :not_found} -> load_state(nil, id)
-      {:ok, record} -> restore_record(record, config, agent, catalog)
-      error -> error
+      {:error, :not_found} ->
+        load_state(nil, id)
+
+      {:error, :legacy_snapshot} ->
+        with {:ok, snapshot} <- Fork.load_seed(store, id),
+             {:ok, restored} <- restore_snapshot(snapshot),
+             do: {:ok, Map.put(restored, :snapshot_fence, Fork.seed_fence(snapshot))}
+
+      {:ok, record} ->
+        restore_record(record, config, agent, catalog)
+
+      error ->
+        error
     end
   end
 
@@ -2952,6 +3129,7 @@ defmodule ExAgent.Server do
          history: messages,
          output_guarded: snapshot.output_guarded,
          accepted_rows: snapshot.accepted_rows,
+         metadata: snapshot.metadata,
          usage: Snapshot.usage_struct(snapshot),
          model: model,
          revision: snapshot.revision,
@@ -3040,6 +3218,7 @@ defmodule ExAgent.Server do
               state.definition_output_guarded? or HistoryPage.restored_guarded?(restored),
             usage: restored.usage,
             model: restored.model,
+            snapshot_metadata: Fork.lineage(state.snapshot_metadata, restored.metadata),
             revision: restored.revision,
             snapshot_fence: restored.snapshot_fence,
             continuation_reference: restored.continuation,
@@ -3256,7 +3435,7 @@ defmodule ExAgent.Server do
   end
 
   defp cancel_continuation(state, attempts) do
-    case Store.load_record(state.store, :agent, state.agent_id) do
+    case cancellation_record(state) do
       {:error, :not_found} ->
         if state.continuation_abort do
           case abort_execution(state) do
@@ -3340,6 +3519,19 @@ defmodule ExAgent.Server do
     end
   end
 
+  defp cancellation_record(state) do
+    case Store.load_record(state.store, :agent, state.agent_id) do
+      {:error, :legacy_snapshot} ->
+        case Fork.confirm_seed(state.store, state.agent_id, state.snapshot_fence) do
+          {:seed, _} -> {:error, :not_found}
+          error -> error
+        end
+
+      result ->
+        result
+    end
+  end
+
   defp abort_execution(state) do
     config = state.continuation_config
     %{run_id: run_id, request_id: request_id} = state.continuation_abort
@@ -3357,11 +3549,13 @@ defmodule ExAgent.Server do
         "progress" => %{"runtime" => frame}
       }
 
-      {:ok,
-       %{
-         "execution" => execution,
-         "snapshot" => ExAgent.Continuation.Record.snapshot_data(snapshot(state))
-       }}
+      payload =
+        %{
+          "execution" => execution,
+          "snapshot" => ExAgent.Continuation.Record.snapshot_data(snapshot(state))
+        }
+
+      {:ok, Fork.seed_payload(payload, state.snapshot_fence)}
     end
   rescue
     _ -> {:error, :invalid_continuation_snapshot}
@@ -3614,23 +3808,27 @@ defmodule ExAgent.Server do
   defp load_state(store, id) do
     case Store.load_agent_snapshot(store, id) do
       {:ok, raw} ->
-        with {:ok, snapshot} <- Snapshot.validate(raw, id),
-             {:ok, history} <- Snapshot.messages(snapshot) do
-          {:ok,
-           %{
-             history: history,
-             output_guarded: snapshot.output_guarded,
-             accepted_rows: snapshot.accepted_rows,
-             usage: Snapshot.usage_struct(snapshot),
-             revision: snapshot.revision
-           }}
-        end
+        with {:ok, snapshot} <- Snapshot.validate(raw, id), do: restore_snapshot(snapshot)
 
       {:error, :not_found} ->
         load_state(nil, id)
 
       {:error, _} = error ->
         error
+    end
+  end
+
+  defp restore_snapshot(snapshot) do
+    with {:ok, history} <- Snapshot.messages(snapshot) do
+      {:ok,
+       %{
+         history: history,
+         output_guarded: snapshot.output_guarded,
+         accepted_rows: snapshot.accepted_rows,
+         metadata: snapshot.metadata,
+         usage: Snapshot.usage_struct(snapshot),
+         revision: snapshot.revision
+       }}
     end
   end
 

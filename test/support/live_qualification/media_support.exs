@@ -132,6 +132,7 @@ defmodule G3.MediaSupport do
   defp project_json(:messages, payload) do
     refs =
       for %{"role" => "user", "content" => content} <- Map.get(payload, "messages", []),
+          is_list(content),
           %{"type" => type, "source" => %{"type" => "file", "file_id" => id}} <- content,
           do: {type, id}
 

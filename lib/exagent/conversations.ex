@@ -235,6 +235,57 @@ defmodule ExAgent.Conversations do
     ensure_owner(name, key, create, CallTimeout.deadline(timeout), timeout == 0)
   end
 
+  @doc stability: :candidate
+  @doc """
+  Create `new_id` in the source conversation's scoped Store and namespace.
+
+  The source is a Server address or `{scoped_store, source_id}` for cold access.
+  Pass the original root run ID as `:at`. The branch includes the settled turn
+  with that ID, its prior accepted rows and its historical tool results. It starts
+  with zero accumulated usage, `forked_from` snapshot metadata and a fresh C7
+  journal on its first new run. The source and its branches share retention.
+
+  Forking requires the built-in supervised ETS or PostgreSQL Store. The
+  destination must be a fresh ID. An existing destination returns
+  `{:error, :destination_exists}`; an unresolved effect in the selected prefix
+  returns `{:error, :open_effects}`. A live source accepts `:timeout` for
+  acknowledgement. Check the destination before repeating an unconfirmed fork.
+  The host authorizes both identities and can activate the new ID with
+  `ensure/3` using `create: false`.
+  """
+  @spec fork(GenServer.server() | {ExAgent.Store.t(), String.t()}, String.t(), keyword()) ::
+          {:ok, map()} | {:error, term()}
+  def fork(source, new_id, opts) do
+    opts =
+      Options.validate!(opts, "Conversations.fork", [:at, timeout: CallTimeout.default()], [:at])
+
+    Options.check!(
+      ExAgent.Continuation.Record.text?(opts[:at]),
+      "Conversations.fork",
+      :at,
+      "a root run ID"
+    )
+
+    with {:ok, {receipt, _, _}} <- branch(source, new_id, {:after, opts[:at]}, opts[:timeout]),
+         do: {:ok, receipt}
+  end
+
+  @doc false
+  def branch(source, new_id, cut, timeout) do
+    unless ExAgent.Continuation.Record.text?(new_id),
+      do: raise(ArgumentError, "expected a destination ID of 1–512 UTF-8 bytes")
+
+    branch_from(source, new_id, cut, CallTimeout.validate!(timeout))
+  end
+
+  defp branch_from({%ExAgent.Store.Scope{} = store, id}, new_id, cut, _) do
+    with {:ok, {receipt, prompt}} <- ExAgent.Server.Fork.create(store, id, new_id, cut),
+         do: {:ok, {receipt, prompt, store}}
+  end
+
+  defp branch_from(server, new_id, cut, timeout),
+    do: ServerCall.call(server, {:fork_history, new_id, cut}, timeout, :result_unconfirmed)
+
   defp activation_options!({namespace, id}, opts) do
     opts = Keyword.validate!(opts, create: true, timeout: CallTimeout.default())
     timeout = CallTimeout.validate!(opts[:timeout])

@@ -1,6 +1,6 @@
 defmodule ExAgent.Store.Postgres.Retention do
   @moduledoc false
-  alias ExAgent.Retention.Subject
+  alias ExAgent.Retention.{Forks, Subject}
   alias ExAgent.RuntimeIdentity
   alias ExAgent.Store.Postgres.Leases
 
@@ -12,54 +12,64 @@ defmodule ExAgent.Store.Postgres.Retention do
 
   defp admit_scoped(db, id, operation) do
     if RuntimeIdentity.reserved?(id) do
-      key = key(id)
-
-      with {:ok, phase} <- locked_phase(db, key), do: Subject.allow(phase, operation)
+      with {:ok, {_, _, phase}} <- lock_opening(db, id, " FOR SHARE"),
+           do: Subject.allow(phase, operation)
     else
       :ok
     end
   end
 
-  def status(db, id), do: phase(db, key(id), "")
+  def status(db, id) do
+    with {:ok, {_, _, phase}} <- resolved(db, id, ""),
+         do: {:ok, if(phase == :absent, do: :open, else: phase)}
+  end
 
   def fence_info(db, id) do
-    with {:ok, {marker, phase}} <- marker(db, key(id), "") do
-      {:ok, Subject.fence_info(marker, if(phase == :absent, do: :open, else: phase))}
+    with {:ok, {_, raw, phase}} <- resolved(db, id, "") do
+      info = Subject.fence_info(Forks.marker(raw), if(phase == :absent, do: :open, else: phase))
+      {:ok, if(Forks.fork?(raw, id), do: Map.put(info, :fork?, true), else: info)}
     end
   end
 
-  def fence({_, table, _} = db, id) do
-    key = key(id)
+  def documents(db, key, {_, id} = physical, lock) do
+    with {:ok, {root, raw, _}} <- resolved(db, id, lock),
+         :ok <- Forks.check_kind(raw, key),
+         do: {:ok, Forks.documents(key, physical, root, raw)}
+  end
 
-    sql = """
-    INSERT INTO #{table} (key, data) VALUES ($1, 'open')
-    ON CONFLICT (key) DO NOTHING
-    """
-
-    with {:ok, _} <- query(db, sql, [key]),
-         {:ok, {previous, phase}} <- marker(db, key, " FOR UPDATE"),
-         current = Subject.fence(previous, phase),
-         :ok <- maybe_put_marker(db, id, previous, current) do
-      {:ok, Subject.fence_info(current, Subject.phase(current, 0))}
+  def fence(db, {namespace, _, _} = key, id) do
+    with {:ok, {root, raw, phase}} <- lock_opening(db, id, " FOR UPDATE"),
+         :ok <- Forks.check_kind(raw, key),
+         current = Subject.fence(Forks.marker(raw), phase),
+         :ok <- maybe_put_marker(db, root, raw, Forks.replace(raw, current)) do
+      info = Subject.fence_info(current, Subject.phase(current, 0))
+      {:ok, Forks.owners(info, namespace, root, Forks.children(raw))}
     end
   end
 
   # This row lock shares the subject boundary with every guarded writer.
   # A writer with a stale SQL snapshot must see the marker or fail serialization.
   def lock_fence(db, id, fence) do
-    with {:ok, {marker, phase}} <- marker(db, key(id), " FOR UPDATE"),
-         :ok <- Subject.check_fence(marker, phase, fence),
-         do: {:ok, marker}
+    with {:ok, {_, raw, phase} = subject} <- resolved(db, id, " FOR UPDATE"),
+         :ok <- Subject.check_fence(Forks.marker(raw), phase, fence),
+         do: {:ok, subject}
   end
 
-  def finish(db, {_, id} = physical, data, previous, expiring?) do
-    {outcome, phase} = Subject.erasure(data)
-    copies = ExAgent.Retention.Inventory.provider_copies(data)
+  def finish(db, key, physical, {root, raw, _}, expiring?, read) do
+    documents = Forks.documents(key, physical, root, raw)
 
-    marker = Subject.finish_marker(previous, data, outcome, phase, expiring?)
-
-    with :ok <- erase_rows(db, physical, outcome),
-         :ok <- maybe_put_marker(db, id, previous, marker) do
+    with :ok <- Forks.check_kind(raw, key),
+         {:ok, {outcome, phase, copies, present?}} <- Forks.erasure(documents, read),
+         :ok <- erase_documents(db, documents, outcome),
+         marker =
+           Subject.finish_marker(
+             Forks.marker(raw),
+             if(present?, do: true),
+             outcome,
+             phase,
+             expiring?
+           ),
+         :ok <- maybe_put_marker(db, root, raw, Forks.finish(raw, marker, outcome)) do
       {:ok,
        %{
          phase: phase,
@@ -70,24 +80,34 @@ defmodule ExAgent.Store.Postgres.Retention do
     end
   end
 
-  def arm({_, table, _} = db, id, token, ttl) do
-    sql = """
-    UPDATE #{table} SET data = 'sealed_until:' || $3::text || ':' || (#{@now} + $4::bigint)::text
-    WHERE key = $1 AND data = $2
-    """
+  def arm(db, id, token, ttl) do
+    with {:ok, {root, raw, _}} <- resolved(db, id, " FOR UPDATE") do
+      case Forks.marker(raw) do
+        {:sealed, ^token, :pending} ->
+          with {:ok, %{rows: [[now]]}} <- query(db, "SELECT " <> @now, []),
+               marker = {:sealed, token, now + ttl},
+               :ok <- maybe_put_marker(db, root, raw, Forks.replace(raw, marker)),
+               do: {:ok, :sealed}
 
-    case query(db, sql, [key(id), encode_marker({:sealed, token, :pending}), token, ttl]) do
-      {:ok, %{num_rows: 1}} -> {:ok, :sealed}
-      {:ok, %{num_rows: 0}} -> confirm_expiry(db, id, token)
-      {:error, _} = error -> error
+        {:sealed, ^token, expiry} when is_integer(expiry) ->
+          {:ok, :sealed}
+
+        _ ->
+          {:error, :missing_fence}
+      end
     end
   end
 
-  defp confirm_expiry(db, id, token) do
-    case marker(db, key(id), "") do
-      {:ok, {{:sealed, ^token, expiry}, _}} when is_integer(expiry) -> {:ok, :sealed}
-      {:ok, _} -> {:error, :missing_fence}
-      {:error, _} = error -> error
+  def reserve_fork(db, source, target) do
+    with {:ok, {_, target_raw, phase}} <- lock_opening(db, target, " FOR UPDATE"),
+         :ok <- Forks.empty_destination?(target_raw),
+         :ok <- Subject.allow(phase, :fork),
+         {:ok, {root, raw, phase}} <- lock_opening(db, source, " FOR UPDATE"),
+         :ok <- Subject.allow(phase, :fork),
+         {:ok, family} <- Forks.add(raw, root, target),
+         :ok <- maybe_put_marker(db, target, target_raw, Forks.link(family)),
+         :ok <- maybe_put_marker(db, root, raw, family) do
+      :ok
     end
   end
 
@@ -122,36 +142,56 @@ defmodule ExAgent.Store.Postgres.Retention do
 
   defp erase_rows(_, _, {:retained, _}), do: :ok
 
-  defp locked_phase({_, table, _} = db, key) do
-    case phase(db, key, " FOR SHARE", :absent) do
-      {:ok, :absent} ->
-        sql =
-          "INSERT INTO #{table} (key, data) VALUES ($1, 'open') ON CONFLICT (key) DO NOTHING"
+  defp erase_documents(db, documents, outcome) do
+    Enum.reduce_while(documents, :ok, fn {_, physical}, :ok ->
+      case erase_rows(db, physical, outcome) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
+      end
+    end)
+  end
 
-        with {:ok, _} <- query(db, sql, [key]),
-             do: phase(db, key, " FOR SHARE", :absent)
+  defp lock_opening(db, id, lock) do
+    with {:ok, {raw, phase}} <- locked_marker(db, id, lock),
+         do: resolve(db, id, raw, phase, lock)
+  end
 
-      reply ->
-        reply
+  defp locked_marker({_, table, _} = db, id, lock) do
+    case marker(db, id, lock) do
+      {:ok, {:open, :absent}} ->
+        sql = "INSERT INTO #{table} (key, data) VALUES ($1, 'open') ON CONFLICT (key) DO NOTHING"
+        with {:ok, _} <- query(db, sql, [key(id)]), do: marker(db, id, lock)
+
+      result ->
+        result
     end
   end
 
-  defp phase(db, key, lock, missing \\ :open) do
-    case marker(db, key, lock) do
-      {:ok, {:open, :absent}} -> {:ok, missing}
-      {:ok, {_, phase}} -> {:ok, phase}
-      error -> error
-    end
+  defp resolved(db, id, lock) do
+    with {:ok, {raw, phase}} <- marker(db, id, lock),
+         do: resolve(db, id, raw, phase, lock)
   end
 
-  defp marker({_, table, _} = db, key, lock) do
-    case query(db, "SELECT data FROM #{table} WHERE key = $1#{lock}", [key]) do
+  defp resolve(db, id, raw, phase, lock) do
+    Forks.resolve(raw, phase, id, &marker(db, &1, lock))
+  end
+
+  defp marker({_, table, _} = db, id, lock) do
+    case query(db, "SELECT data FROM #{table} WHERE key = $1#{lock}", [key(id)]) do
       {:ok, %{rows: []}} -> {:ok, {:open, :absent}}
-      {:ok, %{rows: [[data]]}} -> decode_marker(data, db)
+      {:ok, %{rows: [[data]]}} -> decode_subject(data, db, id)
       {:ok, _} -> {:error, :invalid_retention_marker}
       {:error, _} = error -> error
     end
   end
+
+  defp encode_marker({:fork, hash, generation}), do: "fork:" <> hash <> ":" <> generation
+
+  defp encode_marker({:family, marker, root, generation, children}),
+    do: "forks:" <> Jason.encode!([encode_marker(marker), root, generation, children])
+
+  defp encode_marker({:erased_family, marker, generation}),
+    do: "forks_erased:" <> Jason.encode!([encode_marker(marker), generation])
 
   defp encode_marker({:sealed, token, :pending}), do: "sealed_pending:" <> token
 
@@ -160,6 +200,39 @@ defmodule ExAgent.Store.Postgres.Retention do
 
   defp encode_marker({phase, token, nil}), do: Atom.to_string(phase) <> ":" <> token
   defp encode_marker(phase), do: Atom.to_string(phase)
+
+  defp decode_subject(
+         "fork:" <> <<hash::binary-size(64), ":", generation::binary-size(22)>>,
+         _,
+         _
+       ),
+       do: {:ok, {{:fork, hash, generation}, :linked}}
+
+  defp decode_subject("forks:" <> data, db, id) do
+    case Jason.decode(data) do
+      {:ok, [marker, root, <<generation::binary-size(22)>>, children]} when is_binary(root) ->
+        with true <-
+               (key(root) == key(id) and Forks.family?(root, children)) or
+                 {:error, :invalid_retention_marker},
+             {:ok, {marker, phase}} <- decode_marker(marker, db),
+             do: {:ok, {{:family, marker, root, generation, children}, phase}}
+
+      _ ->
+        {:error, :invalid_retention_marker}
+    end
+  end
+
+  defp decode_subject("forks_erased:" <> data, db, _) do
+    with {:ok, [encoded, <<generation::binary-size(22)>>]} <- Jason.decode(data),
+         {:ok, {{:sealed, _, _} = marker, phase}} <- decode_marker(encoded, db) do
+      {:ok, {{:erased_family, marker, generation}, phase}}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_retention_marker}
+    end
+  end
+
+  defp decode_subject(data, db, _), do: decode_marker(data, db)
 
   for phase <- [:open, :closing, :sealed] do
     defp decode_marker(unquote(Atom.to_string(phase)), _),
@@ -188,7 +261,8 @@ defmodule ExAgent.Store.Postgres.Retention do
 
   defp decode_marker(_, _), do: {:error, :invalid_retention_marker}
 
-  defp key(id), do: "retention_subject:" <> Subject.key(id)
+  defp key({:hash, hash}), do: "retention_subject:" <> hash
+  defp key(id), do: key({:hash, Subject.key(id)})
 
   defp query({repo, _, _}, sql, params),
     do: repo.query(sql, params, log: false, telemetry_event: nil)

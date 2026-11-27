@@ -67,6 +67,7 @@ defmodule ExAgent.Continuation.Transition do
          {:ok, command} <- command(command),
          true <- Record.timestamp?(now),
          {:ok, digest} <- digest(key, expected, command),
+         :ok <- seed_authority(current, command),
          {:ok, checked} <- check_current(current, key, mode),
          current = checked_record(checked),
          :ok <- lifetime(current, command) do
@@ -115,7 +116,12 @@ defmodule ExAgent.Continuation.Transition do
     do:
       if(current["record_id"] == command["record_id"], do: :ok, else: {:error, :record_mismatch})
 
+  defp seed_authority({:fork_seed, digest}, %{"payload" => %{"fork_seed" => digest}}), do: :ok
+  defp seed_authority(nil, %{"payload" => %{"fork_seed" => _}}), do: {:error, :conflict}
+  defp seed_authority(_, _), do: :ok
+
   defp check_current(nil, _, _), do: {:ok, nil}
+  defp check_current({:fork_seed, _}, _, :checked), do: {:ok, nil}
   defp check_current(record, key, :unchecked), do: Record.check(record, key)
 
   defp check_current(%Record.Checked{record: %{"key" => stored}} = checked, key, :checked) do
@@ -152,7 +158,7 @@ defmodule ExAgent.Continuation.Transition do
 
   defp change(nil, key, :absent, %{"operation" => operation, "payload" => p} = c, digest, now)
        when operation in ~w(create create_cancelled) do
-    with true <- Record.exact?(p, ~w(snapshot execution)),
+    with true <- Record.exact?(Map.delete(p, "fork_seed"), ~w(snapshot execution)),
          {:ok, execution} <-
            initial_execution(p["execution"], now, operation == "create_cancelled"),
          {:ok, _} <- Record.execution_snapshot(p["snapshot"], key, execution),

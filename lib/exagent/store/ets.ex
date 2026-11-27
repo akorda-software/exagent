@@ -33,10 +33,10 @@ defmodule ExAgent.Store.ETS do
 
   @behaviour ExAgent.Store
 
-  alias ExAgent.Server.Snapshot
+  alias ExAgent.Server.{Fork, Snapshot}
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
   alias ExAgent.Continuation.{Record, RecoveryIndex, RunHeader, Storage, Transition}
-  alias ExAgent.Retention.{Inventory, Subject}
+  alias ExAgent.Retention.{Forks, Subject}
   alias ExAgent.RuntimeIdentity
   alias ExAgent.Store.ETS.Admissions
   alias ExAgent.Store.Format
@@ -239,15 +239,21 @@ defmodule ExAgent.Store.ETS do
   @impl true
   @doc false
   def retention_subject(table, key, :status) do
-    with {:ok, {_, id}} <- Subject.physical(key) do
-      marker = marker(table, id)
-      {:ok, Subject.fence_info(marker, Subject.phase(marker, System.system_time(:millisecond)))}
+    with {:ok, {_, id}} <- Subject.physical(key),
+         {:ok, {_, raw}} <- subject_marker(table, id) do
+      marker = Forks.marker(raw)
+      info = Subject.fence_info(marker, marker_phase(marker))
+      {:ok, if(Forks.fork?(raw, id), do: Map.put(info, :fork?, true), else: info)}
     end
   end
 
   def retention_subject(table, key, :inventory) do
-    with {:ok, {_, id} = physical} <- Subject.physical(key),
-         do: Subject.read_inventory(lookup(table, physical), key, id)
+    with {:ok, physical} <- Subject.physical(key) do
+      case record_owner(table) do
+        nil -> retain_subject(table, nil, key, physical, :inventory)
+        owner -> GenServer.call(owner, {:retention_subject, key, physical, :inventory})
+      end
+    end
   end
 
   def retention_subject(table, key, action) do
@@ -547,7 +553,7 @@ defmodule ExAgent.Store.ETS do
                  ),
                {:ok, level} <- format_level(table),
                :ok <- Format.readable(:store, level, Format.latest()),
-               {:ok, current} <- Storage.checked_record(lookup(table, physical), key),
+               {:ok, current} <- transition_record(table, physical, key, expected, command),
                {:ok, {result, binary}} <-
                  Transition.apply_checked(
                    current,
@@ -564,7 +570,7 @@ defmodule ExAgent.Store.ETS do
                 headers,
                 namespace,
                 physical,
-                current && current.record,
+                if(match?(%Record.Checked{}, current), do: current.record),
                 result.record
               )
             end
@@ -583,42 +589,93 @@ defmodule ExAgent.Store.ETS do
 
   defp snapshot_subject(_, _), do: :ok
 
-  defp subject_phase(table, id),
-    do: Subject.phase(marker(table, id), System.system_time(:millisecond))
+  defp transition_record(table, {:agent, id} = physical, key, expected, command) do
+    fork? =
+      Map.has_key?(command["payload"], "fork_seed") and
+        case subject_marker(table, id) do
+          {:ok, {_, raw}} -> Forks.fork?(raw, id)
+          _ -> false
+        end
+
+    Fork.transition_record(
+      lookup(table, physical),
+      key,
+      expected,
+      command,
+      fork?
+    )
+  end
+
+  defp subject_phase(table, id) do
+    case subject_marker(table, id) do
+      {:ok, {_, raw}} -> marker_phase(Forks.marker(raw))
+      _ -> :invalid
+    end
+  end
+
+  defp marker_phase({:fork, _, _}), do: :linked
+  defp marker_phase(raw), do: Subject.phase(Forks.marker(raw), System.system_time(:millisecond))
+
+  defp subject_marker(table, id) do
+    raw = marker(table, id)
+
+    with {:ok, {root, raw, _}} <-
+           Forks.resolve(raw, marker_phase(raw), id, fn root ->
+             family = marker(table, root)
+             {:ok, {family, marker_phase(family)}}
+           end) do
+      {:ok, {root, raw}}
+    end
+  end
+
+  defp marker(table, {:hash, _} = ref), do: :ets.lookup_element(table, marker_key(ref), 2, :open)
 
   defp marker(table, id) do
     if RuntimeIdentity.reserved?(id) do
-      :ets.lookup_element(table, {:retention, Subject.key(id)}, 2, :open)
+      :ets.lookup_element(table, marker_key(id), 2, :open)
     else
       :open
     end
   end
 
-  defp retain_subject(table, _, key, {_, id} = physical, :fence) do
-    with :ok <- Subject.check_kind(lookup(table, physical), key, id) do
-      previous = marker(table, id)
-      marker = Subject.fence(previous, Subject.phase(previous, System.system_time(:millisecond)))
-      put_marker(table, id, marker)
-      {:ok, Subject.fence_info(marker, Subject.phase(marker, 0))}
+  defp retain_subject(table, _, key, {_, id} = physical, :inventory) do
+    with {:ok, {root, raw}} <- subject_marker(table, id),
+         :ok <- Forks.check_kind(raw, key) do
+      Forks.inventory(Forks.documents(key, physical, root, raw), &{:ok, lookup(table, &1)})
+    end
+  end
+
+  defp retain_subject(table, _, {namespace, _, _} = key, {_, id} = physical, :fence) do
+    with {:ok, {root, raw}} <- subject_marker(table, id),
+         :ok <- Forks.check_kind(raw, key),
+         :ok <- Subject.check_kind(lookup(table, physical), key, id) do
+      previous = Forks.marker(raw)
+      marker = Subject.fence(previous, marker_phase(previous))
+      put_marker(table, root, Forks.replace(raw, marker))
+
+      info = Subject.fence_info(marker, Subject.phase(marker, 0))
+      {:ok, Forks.owners(info, namespace, root, Forks.children(raw))}
     end
   end
 
   defp retain_subject(table, headers, key, {_, id} = physical, {:erase, fence, expiring?}) do
-    previous = marker(table, id)
-    current = Subject.phase(previous, System.system_time(:millisecond))
-
-    with :ok <- Subject.check_fence(previous, current, fence),
-         {:ok, data} <- Subject.read(lookup(table, physical), key, id) do
-      {outcome, phase} = Subject.erasure(data)
-      copies = Inventory.provider_copies(data)
-
+    with {:ok, {root, raw}} <- subject_marker(table, id),
+         :ok <- Forks.check_kind(raw, key),
+         previous = Forks.marker(raw),
+         :ok <- Subject.check_fence(previous, marker_phase(previous), fence),
+         documents = Forks.documents(key, physical, root, raw),
+         {:ok, {outcome, phase, copies, present?}} <-
+           Forks.erasure(documents, &{:ok, lookup(table, &1)}) do
       if outcome == :deleted do
-        :ets.delete(table, physical)
-        erase_indexes(table, headers, key, physical, data)
+        for {member, {_, member_id} = physical} <- documents do
+          {:ok, data} = Subject.read(lookup(table, physical), member, member_id)
+          :ets.delete(table, physical)
+          erase_indexes(table, headers, member, physical, data)
+        end
       end
 
-      marker = Subject.finish_marker(previous, data, outcome, phase, expiring?)
-      put_marker(table, id, marker)
+      marker = Subject.finish_marker(previous, if(present?, do: true), outcome, phase, expiring?)
+      put_marker(table, root, Forks.finish(raw, marker, outcome))
 
       {:ok,
        %{
@@ -631,21 +688,61 @@ defmodule ExAgent.Store.ETS do
   end
 
   defp retain_subject(table, _, _, {_, id}, {:arm, token, ttl}) do
-    case marker(table, id) do
-      {:sealed, ^token, :pending} ->
-        put_marker(table, id, {:sealed, token, System.system_time(:millisecond) + ttl})
-        {:ok, :sealed}
+    with {:ok, {root, raw}} <- subject_marker(table, id) do
+      case Forks.marker(raw) do
+        {:sealed, ^token, :pending} ->
+          marker = {:sealed, token, System.system_time(:millisecond) + ttl}
+          put_marker(table, root, Forks.replace(raw, marker))
+          {:ok, :sealed}
 
-      {:sealed, ^token, expiry} when is_integer(expiry) ->
-        {:ok, :sealed}
+        {:sealed, ^token, expiry} when is_integer(expiry) ->
+          {:ok, :sealed}
 
-      _ ->
-        {:error, :missing_fence}
+        _ ->
+          {:error, :missing_fence}
+      end
     end
   end
 
+  defp retain_subject(
+         table,
+         headers,
+         {namespace, :agent, _} = key,
+         {:agent, id} = physical,
+         {:fork, destination, cut}
+       ) do
+    with {:ok, target} <- RuntimeIdentity.key(namespace, :agent, destination),
+         nil <- lookup(table, {:agent, target}),
+         nil <- lookup(table, {:admission, target}),
+         {:ok, {_, target_raw}} <- subject_marker(table, target),
+         :ok <- Forks.empty_destination?(target_raw),
+         :ok <- Subject.allow(marker_phase(target_raw), :fork),
+         {:ok, {root, raw}} <- subject_marker(table, id),
+         :ok <- Subject.allow(marker_phase(Forks.marker(raw)), :fork),
+         {:ok, family} <- Forks.add(raw, root, target),
+         {:ok, seed, receipt, prompt} <-
+           Fork.build(lookup(table, physical), key, id, destination, cut),
+         {:ok, binary} <- Storage.encode_snapshot(%{seed | agent_id: target}),
+         :ok <- ExAgent.Retention.check_bytes(byte_size(binary), Record.max_bytes(), :history) do
+      :ets.insert(table, [
+        {{:agent, target}, binary, :snapshot},
+        {marker_key(target), Forks.link(family)},
+        {marker_key(root), family}
+      ])
+
+      update_header(headers, {:agent, target}, seed.revision)
+      {:ok, {receipt, prompt}}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :destination_exists}
+    end
+  end
+
+  defp marker_key({:hash, hash}), do: {:retention, hash}
+  defp marker_key(id), do: {:retention, Subject.key(id)}
+
   defp put_marker(table, id, phase),
-    do: :ets.insert(table, {{:retention, Subject.key(id)}, phase})
+    do: :ets.insert(table, {marker_key(id), phase})
 
   defp erase_indexes(table, headers, {namespace, _, _}, {:agent, id} = physical, data) do
     Admissions.erase(table, id)

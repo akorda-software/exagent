@@ -178,7 +178,7 @@ compatibilidad abarca también la semántica y los formatos documentados.
 | Clasificación | — | `Verdict`, `Classifier`, `Classifier.Error`, `Classifier.NxServing`, `Classifier.ReqLLM`, `Classifier.Result` |
 | Media | — | `Media`, `Media.Error`, `Media.Image`, `Media.Images`, `Media.OCR`, `Media.Speech`, `Media.Transcription` |
 | Embeddings y rerank | — | `Embeddings`, `Embeddings.Embedding`, `Embeddings.Reranking`, `Embeddings.Error` |
-| Runtime y eventos | `Server`, `Server.Snapshot`, `AgentSupervisor`, `Conversations`, `Conversations.Registry`, `Runtime`, `PubSub`, `PubSub.Local`, `PubSub.None`, `PubSub.Phoenix`, `Event`, `Telemetry` | `Steering`, `Server.steer_run/3` |
+| Runtime y eventos | `Server`, `Server.Snapshot`, `AgentSupervisor`, `Conversations`, `Conversations.Registry`, `Runtime`, `PubSub`, `PubSub.Local`, `PubSub.None`, `PubSub.Phoenix`, `Event`, `Telemetry` | `Steering`, `Server.steer_run/3`, `Conversations.fork/3`, `Server.regenerate/2`, `Server.regeneration_target/2` |
 | Chat y transportes | — | `Chat`, `Chat.Reader`, `Chat.SSE`, `Chat.AISDK`, `Chat.AGUI`, `Chat.AGUI.Input`, `Chat.InputForm` |
 | Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy`, `Session.TurnPolicy.Initiative`, `Session.TurnPolicy.RoundRobin`, `Session.TurnPolicy.SupervisorPolicy`, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
 | Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`, `Jobs.Durable.recovery/2`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Catalog`, `Store.ContractCase`, `Store.agent_key_in_namespace?/2`, `Store.retention_subject/3`, `Store.Postgres.check_recovery_schema/1`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Continuation.adopt/4`, `Continuation.census/2`, `Continuation.reconcile_tool/4`, `Jobs.Durable.definition/1`, `Jobs.Durable.delivery_queue/2`, `Retention` |
@@ -1476,6 +1476,23 @@ la restauración del dueño. Runtime.pending lee la
 caducidad del registro que aporta cada item. Cada item lleva el ID de la
 conversación, el `call_ref` estable y un `operation_id` nuevo por lectura.
 `Continuation.pending/2` entrega el objetivo de decisión con su ID original.
+
+Una bifurcación selecciona un ID de run raíz en el historial confirmado
+del Store. Conserva el prefijo hasta la frontera cerrada, las filas de
+presentación aceptadas y los resultados de tools. Un lote abierto o
+evidencia C7 abierta dentro del prefijo impide la copia. Una pausa
+posterior al corte permanece con su dueño. La clasificación de Summary
+identifica el razonamiento que podría depender del contexto. La copia
+retira esos bloques y sus huellas, y conserva el sobre de tool calls y
+las firmas por parte que Gemini necesita para intercambios cerrados.
+
+Regenerar conserva el prefijo anterior al turno de usuario seleccionado.
+El dueño nuevo recibe el prompt original o la edición y lo admite con
+`send_message/3`. La aplicación autoriza la operación, conserva el ID
+de destino y puede reconciliar su nuevo recibo de admisión. LiveView
+ofrece regenerar y editar el último mensaje de texto. `Chat.AISDK`
+acepta la petición `regenerate-message` y codifica el nuevo run desde
+el dueño de la rama.
 
 Chat proyecta las diferidas con `id`, `call_ref`, `tool` y `kind`.
 Una revisión autorizada vuelve a leer la bandeja para obtener la petición
@@ -2815,6 +2832,18 @@ referencias fuera del diario. Un cambio en la proyección invalida el cursor.
    resolver las operaciones abiertas. Un ID de respuesta de un perfil
    stateless solo entra si el host aporta evidencia de guardado.
 
+Una familia de bifurcación usa el mismo marcador de retención para el
+origen y hasta 64 ramas, incluidas las bifurcaciones de otras ramas. El
+Store registra el vínculo y el snapshot inicial en una sola mutación.
+PostgreSQL y ETS conservan esos datos en el nivel de formato 1. La primera
+creación C7 de una rama sustituye el snapshot inicial con un CAS ligado
+a su contenido. El diario, los recibos y el uso de la rama comienzan con
+su propio run. Inventario incluye los IDs de conversación conservados.
+El borrado drena también los dueños de las ramas y mantiene la evidencia
+de toda la familia si algún miembro tiene un efecto retenido. Tras
+borrar, las lápidas guardan huellas y una generación. Los IDs se pueden
+reutilizar por separado al vencer una lápida finita.
+
 PostgreSQL guarda un marcador por clave física en la misma tabla, con una
 huella del identificador. Los escritores con ámbito toman un bloqueo
 compartido sobre el marcador y el borrado lo toma exclusivo. Los vínculos
@@ -3828,6 +3857,25 @@ Reabrir uno exige una entrada en el registro de decisiones.
   inline y segmentado, y subida desde el esquema unificado 2. El historial
   de caos verifica hora, unicidad y acuse de la entrega bajo partición y
   caída del iniciador.
+
+### 2026-11-27 — Bifurcación y regeneración de conversaciones (ola 31, propuesta 4)
+
+- **Problema.** El override de historial delegaba el corte al consumidor
+  y aplicaba el nuevo turno a la identidad y al uso existentes.
+- **Decisión.** Instalar un snapshot acotado bajo un ID nuevo, con la
+  procedencia y el sujeto de retención de origen. El prefijo confirmado
+  fija el corte y el Store verifica sus efectos. La admisión existente
+  controla el reenvío a la rama.
+- **Alternativas.** Recortar mediante `:message_history` conserva el
+  ledger y la identidad originales. Copiar el diario C7 arrastra
+  autoridad de ejecución, el estado del proveedor y recibos ajenos.
+- **Impacto y migración.** API candidata. ETS supervisado y PostgreSQL
+  comparten la frontera de borrado del grupo sin cambios de esquema.
+  Los lectores mantienen las formas anteriores del nivel 1.
+  [Migración](../guides/migration.md#fork-and-regenerate-conversations)
+- **Evidencia.** [Regresiones del runtime](../../test/exagent/conversation_fork_test.exs)
+  en ETS y PostgreSQL inline y segmentado. Sonda de los prefijos con
+  stock ReqLLM, Haiku 5.5 y GPT-6 Luna en el carril fork31.
 
 ### 2026-11-27 — Pausas de entrada visibles en Chat (ola 30, propuesta 3)
 

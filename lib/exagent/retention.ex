@@ -12,7 +12,7 @@ defmodule ExAgent.Retention do
   @type outcome :: :deleted | :unsupported | {:retained, atom()}
   @type provider_copy :: %{kind: :file | :response, provider: String.t(), id: String.t()}
   @type inventory_entry ::
-          {:run | :job, String.t()}
+          {:run | :job | :conversation, String.t()}
           | {:result, %{run_id: String.t(), id: String.t()}}
           | {:continuation, %{namespace: String.t(), id: String.t(), run_id: String.t() | nil}}
           | {:provider_copy, provider_copy()}
@@ -63,6 +63,10 @@ defmodule ExAgent.Retention do
   the deferral. Dependent stores wait while primary data is retained.
   An open input or timer wait is deleted with the journal.
   Memory and offloaded results also wait for associated Jobs and evaluations.
+  A conversation created by `ExAgent.Conversations.fork/3` or
+  `ExAgent.Server.regenerate/2` shares this boundary with the original. Pass
+  any member ID to drain and erase the family. Open evidence in one branch
+  retains the whole primary family until it can be settled.
 
   The receipt is a keyword list in the order of `t:receipt/0`. Each store appears
   once. Dependent outcomes follow the input order. An absent key counts as
@@ -89,9 +93,10 @@ defmodule ExAgent.Retention do
   and the previous page's opaque `:after` cursor. The cursor is scoped to the
   query and expires when the projected inventory changes.
 
-  The inventory reads one bounded journal or snapshot. It includes retained
-  run and Job IDs, open deferrals, visible offloaded result references and
-  provider copies. Timer entries include their UTC millisecond wake time.
+  The inventory reads a bounded journal or snapshot per family member. It
+  includes retained run and Job IDs, open deferrals, visible offloaded result
+  references and provider copies. Timer entries include their UTC millisecond
+  wake time. A fork family also lists its retained conversation IDs.
   Session bindings identify separately owned continuations. History pruning,
   compaction and host-owned data limit the available references. Job and
   result IDs must be mapped to their authorized backends before erasure.

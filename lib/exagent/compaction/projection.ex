@@ -126,6 +126,36 @@ defmodule ExAgent.Compaction.Projection do
 
   defp protected_continuation?(_), do: true
 
+  # A fork starts a new chain. Keep the native envelope and the tool argument
+  # encoding. Gemini signatures attest individual parts and are still required
+  # by the native codec for a closed function exchange.
+  def retire_reasoning(%Response{continuation: %{"profile" => "gemini_v1"}} = response),
+    do: response
+
+  def retire_reasoning(%Response{} = response) do
+    if protected_response?(response) do
+      parts =
+        for part <- response.parts, not is_struct(part, Part.Thinking) do
+          %{part | metadata: Map.take(part.metadata || %{}, ["arguments_codec"])}
+        end
+
+      %{response | parts: parts, continuation: retire_continuation(response.continuation)}
+    else
+      response
+    end
+  end
+
+  def retire_reasoning(message), do: message
+
+  defp retire_continuation(nil), do: nil
+
+  defp retire_continuation(continuation) do
+    continuation
+    |> Map.update!("reasoning_details", fn _ -> [] end)
+    |> Map.replace("reasoning", [])
+    |> Map.update!("message_metadata", &Map.take(&1, ["response_id", "store"]))
+  end
+
   # Return the length of the prefix that stays before the summary and the
   # absolute positions it replaces. A single summary cannot span a group that
   # carries both original instructions and conversation without moving facts.

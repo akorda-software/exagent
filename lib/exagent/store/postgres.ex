@@ -66,10 +66,10 @@ defmodule ExAgent.Store.Postgres do
 
   @behaviour ExAgent.Store
 
-  alias ExAgent.Server.{Admission, Snapshot}
+  alias ExAgent.Server.{Admission, Fork, Snapshot}
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
   alias ExAgent.Continuation.{Lease, Record, RunHeader, Storage, Transition}
-  alias ExAgent.Retention.Subject
+  alias ExAgent.Retention.{Forks, Subject}
   alias ExAgent.RuntimeIdentity
   alias ExAgent.Store.Postgres.{Admissions, Leases, Retention, Segments}
   alias ExAgent.Store.Postgres.Format, as: FormatState
@@ -618,17 +618,19 @@ defmodule ExAgent.Store.Postgres do
     end
   end
 
-  defp retention_inventory(db, key, {_, id} = physical) do
-    case load_document(db, Storage.physical(physical)) do
-      {:ok, bytes} ->
-        Subject.read_inventory(bytes, key, id)
-
-      {:error, :not_found} ->
-        {:ok, []}
-
-      {:error, _} = error ->
-        error
+  defp retention_inventory({repo, _, _} = db, key, physical) do
+    read = fn ->
+      with {:ok, documents} <- Retention.documents(db, key, physical, " FOR SHARE") do
+        Forks.inventory(documents, fn member ->
+          case load_document(db, Storage.physical(member)) do
+            {:error, :not_found} -> {:ok, nil}
+            result -> result
+          end
+        end)
+      end
     end
+
+    if repo.in_transaction?(), do: read.(), else: transaction(repo, read)
   end
 
   defp mutate_retention({repo, _, _} = db, key, {_, id} = physical, action) do
@@ -638,22 +640,71 @@ defmodule ExAgent.Store.Postgres do
       transaction(repo, fn ->
         case action do
           :fence ->
-            with {:ok, phase} <- Retention.fence(db, id),
+            with {:ok, phase} <- Retention.fence(db, key, id),
                  {:ok, {bytes, _}} <- lock_document(db, Storage.physical(physical)),
                  :ok <- Subject.check_kind(bytes, key, id),
                  do: {:ok, phase}
 
           {:erase, fence, expiring?} ->
-            with {:ok, marker} <- Retention.lock_fence(db, id, fence),
-                 {:ok, {bytes, _}} <- lock_document(db, Storage.physical(physical)),
-                 {:ok, data} <- Subject.read(bytes, key, id),
-                 do: Retention.finish(db, physical, data, marker, expiring?)
+            with {:ok, subject} <- Retention.lock_fence(db, id, fence) do
+              Retention.finish(db, key, physical, subject, expiring?, fn member ->
+                with {:ok, {bytes, _}} <- lock_document(db, Storage.physical(member)),
+                     do: {:ok, bytes}
+              end)
+            end
 
           {:arm, token, ttl} ->
             Retention.arm(db, id, token, ttl)
+
+          {:fork, destination, cut} ->
+            fork_document(db, key, physical, destination, cut)
         end
       end)
     end
+  end
+
+  defp fork_document(db, {namespace, :agent, _} = key, {:agent, id} = source, destination, cut) do
+    with {:ok, target} <- RuntimeIdentity.key(namespace, :agent, destination),
+         :ok <- fork_destination(db, target),
+         :ok <- Retention.reserve_fork(db, id, target),
+         :ok <- fork_destination(db, target),
+         {:ok, {bytes, _}} <- lock_document(db, Storage.physical(source)),
+         {:ok, seed, receipt, prompt} <- Fork.build(bytes, key, id, destination, cut),
+         {:ok, binary} <- Storage.encode_snapshot(%{seed | agent_id: target}),
+         :ok <- ExAgent.Retention.check_bytes(byte_size(binary), Record.max_bytes(), :history),
+         {:ok, true} <- insert_document(db, agent_key(target), binary),
+         :ok <- maybe_fragment_seed(db, target, seed.revision, binary) do
+      {:ok, {receipt, prompt}}
+    else
+      {:ok, false} -> {:error, :destination_exists}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp fork_destination({repo, table, _}, target) do
+    case private_query(repo, "SELECT 1 FROM #{table} WHERE key IN ($1, $2)", [
+           agent_key(target),
+           "admission:" <> target
+         ]) do
+      {:ok, %{rows: []}} -> :ok
+      {:ok, _} -> {:error, :destination_exists}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp maybe_fragment_seed(db, target, revision, binary) do
+    if fragmented?(db, binary),
+      do:
+        replace_document(
+          db,
+          agent_key(target),
+          nil,
+          binary,
+          {:snapshot, target, revision},
+          nil,
+          true
+        ),
+      else: :ok
   end
 
   @impl true
@@ -778,7 +829,8 @@ defmodule ExAgent.Store.Postgres do
       transaction(repo, fn ->
         with :ok <- Retention.admit(db, physical, {:transition, Subject.operation(command)}),
              {:ok, {binary, refs}} <- lock_document(db, physical),
-             {:ok, {current, lease?}} <- locked_record(db, physical, binary, key) do
+             {:ok, {current, lease?}} <-
+               locked_transition_record(db, physical, binary, key, expected, command) do
           transition_locked(db, physical, key, current, refs, expected, command, lease?)
         end
       end)
@@ -852,6 +904,20 @@ defmodule ExAgent.Store.Postgres do
 
       {:error, _} = error ->
         error
+    end
+  end
+
+  defp locked_transition_record(db, "agent:" <> id = physical, bytes, key, expected, command) do
+    if Map.has_key?(command["payload"], "fork_seed") do
+      with {:ok, info} <- Retention.fence_info(db, id) do
+        case Fork.transition_record(bytes, key, expected, command, info[:fork?] == true) do
+          {:ok, {:fork_seed, _} = seed} -> {:ok, {seed, false}}
+          {:ok, _} -> locked_record(db, physical, bytes, key)
+          {:error, _} = error -> error
+        end
+      end
+    else
+      locked_record(db, physical, bytes, key)
     end
   end
 

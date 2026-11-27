@@ -19,6 +19,42 @@ defmodule ChatHost.Chat do
 
   def get!(scope, id), do: Repo.get_by!(Conversation, id: id, owner_id: Agents.namespace(scope))
 
+  def regenerate(scope, {ns, id} = source, server, target, replacement) do
+    %Conversation{owner_id: ^ns} = row = get!(scope, id)
+    prompt = replacement || target.prompt
+
+    case Agents.admit_prompt(scope, source, prompt) do
+      :ok ->
+        branch_id = Ecto.UUID.generate()
+        key = ExAgent.Server.new_admission_key()
+
+        register = fn {^ns, ^branch_id}, _ ->
+          case Repo.insert(%Conversation{id: branch_id, owner_id: ns, title: row.title}) do
+            {:ok, _} -> :ok
+            {:error, _} -> {:error, :registration_failed}
+          end
+        end
+
+        opts =
+          Keyword.merge(Agents.run_options(ns, :turn), stream_text: true, idempotency_key: key)
+
+        case ExAgent.Server.regenerate(server,
+               destination: {Agents.Conversations, branch_id},
+               at: target.turn_ref,
+               prompt: replacement,
+               admit: register,
+               run_options: opts
+             ) do
+          {:ok, _} -> {:ok, branch_id, nil}
+          {:error, {:branch_created, _, {:delivery_unconfirmed, _}}} -> {:ok, branch_id, key}
+          {:error, _} = error -> error
+        end
+
+      _ ->
+        {:error, :admission_policy}
+    end
+  end
+
   def input_requests(scope, {ns, id} = key, server) when is_pid(server) do
     %Conversation{owner_id: ^ns} = get!(scope, id)
 

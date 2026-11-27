@@ -24,6 +24,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   unified migration 3 before writing timers.
   [Migration](guides/migration.md#schedule-durable-timer-deferrals)
 
+- Candidate `Conversations.fork/3` copies a settled prefix and its accepted
+  rows into a fresh conversation with zero accumulated usage. The Store
+  rejects open effects, retires prefix-bound reasoning and keeps all branches
+  under the original retention boundary. `Server.regenerate/2`, AI SDK 7
+  and generated LiveView chat admit the original or edited prompt on a new
+  branch. [Migration](guides/migration.md#fork-and-regenerate-conversations)
+
 - The lock uses LLMDB 2026.11.6 with stock ReqLLM 1.31.0. OpenAI Flex requires
   model and API eligibility from LLMDB. Switch ineligible configurations to
   Standard or an eligible model. A 429 fallback from Flex to Standard on the

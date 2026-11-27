@@ -317,6 +317,39 @@ A stale cursor returns `{:error, :cursor_expired}`. Read the latest window and
 replace displayed rows. If an increment starts beyond your previous total,
 it covers only the newest bounded window and likewise replaces the display.
 
+## Fork and regenerate conversations
+
+Use a root run ID from an accepted turn to choose the end of a branch.
+`Conversations.fork/3` takes a live Server address or a cold
+`{scoped_store, source_id}` reference. Use a fresh destination ID in the
+same namespace and Store. A conversation manager can restore the branch with
+`create: false`.
+
+```elixir
+{:ok, branch} = ExAgent.Conversations.fork(source, new_id, at: accepted_run_id)
+{:ok, owner} =
+  ExAgent.Conversations.ensure(MyApp.Conversations, {branch.namespace, branch.id}, create: false)
+```
+
+The branch has its own usage and C7 journal. Its `forked_from` snapshot
+metadata records the source ID and turn reference. Tool calls and their
+settled results remain historical messages. Signed Claude and encrypted
+Responses reasoning are retired. If the prefix contains open effects or
+deferred work, the Store returns `{:error, :open_effects}`. A subsequent
+open turn can stay with the source when the selected prefix ends earlier.
+
+Use `Server.regenerate/2` to fork immediately before the latest user turn and
+admit its prompt on the new owner. Supply `:prompt` for a replacement or
+`:at` for an explicit user turn. Supply the host's normal run options,
+including an admission key to reconcile an unconfirmed send. The returned
+receipt identifies the branch and the new run. If the branch exists but
+admission fails, the return includes `{:branch_created, branch, reason}`.
+Read the branch by its original destination ID after an unconfirmed fork.
+
+One retention subject can have up to 64 branches. Inventory and erasure
+from any member include the original and the other branches. The
+application still owns its conversation rows and dependent stores.
+
 ## Server states
 
 ### Inspect running processes

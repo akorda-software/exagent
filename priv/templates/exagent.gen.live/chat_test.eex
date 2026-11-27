@@ -150,6 +150,32 @@ defmodule <%= @web %>.ChatLiveTest do
     Conversations.stop(Agents.Conversations, {row.owner_id, row.id})
   end
 
+  test "regenerates and edits the last prompt in separate conversations", %{conn: conn, scope: scope} do
+    Application.put_env(:<%= @app %>, :chat_model, %Test{label: "Branch answer"})
+    source = Chat.create(scope)
+    {:ok, view, _} = live(conn, ~p"/chat/#{source.id}")
+    submit_prompt(view, "Original question")
+    assert eventually(fn -> has_element?(view, "#regenerate") end)
+
+    view |> element("#regenerate") |> render_click()
+    assert_redirect(view)
+    regenerated = Enum.find(Chat.list(scope), &(&1.id != source.id))
+    assert regenerated.owner_id == source.owner_id
+    {:ok, branch, _} = live(conn, ~p"/chat/#{regenerated.id}")
+    assert eventually(fn -> has_element?(branch, "#messages p", "Branch answer") end)
+    assert has_element?(branch, "#messages p", "Original question")
+
+    {:ok, original, _} = live(conn, ~p"/chat/#{source.id}")
+    assert has_element?(original, "#edit-and-resend textarea", "Original question")
+    original |> form("#edit-and-resend", %{"prompt" => "Edited question"}) |> render_submit()
+    assert_redirect(original)
+    edited = Enum.find(Chat.list(scope), &(&1.id not in [source.id, regenerated.id]))
+    {:ok, revised, _} = live(conn, ~p"/chat/#{edited.id}")
+    assert eventually(fn -> has_element?(revised, "#messages p", "Branch answer") end)
+    assert has_element?(revised, "#messages p", "Edited question")
+    refute has_element?(revised, "#messages p", "Original question")
+  end
+
   test "slow readers recover an expired cursor, the full draft and confirmed turns", %{conn: conn, scope: scope} do
     alias ExAgent.Message.Part
     parent = self()

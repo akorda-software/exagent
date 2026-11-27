@@ -256,6 +256,27 @@ include the canonical predicates. Keep any old definitions available while
 their open records still require them.
 [Argument rules](tools-and-output.md#match-permissions-against-tool-arguments)
 
+### Fork and regenerate conversations
+
+Replace manual history slicing for retries and edits with
+`Conversations.fork/3` and `Server.regenerate/2`. The application supplies a
+fresh ID in the same namespace and authorizes both identities. Keep
+`send_message/3`'s existing `:message_history` option for explicit context
+replacement within one conversation. That option uses the conversation's
+current identity, usage and journal.
+
+The built-in Store uses the existing PostgreSQL schema and format level 1.
+Update every runtime that accesses the Store before enabling forks. On a
+generated LiveView app, copy the regeneration handler and controls into the
+host-owned templates. Check the app's prompt policy and row registration
+hooks. [Runtime guide](runtime-and-events.md#fork-and-regenerate-conversations) ·
+[AI SDK transport](recipes/framework-integrations.md#encode-a-vercel-ai-sdk-stream)
+
+For inventory or erasure, authorize access to the linked conversations
+and their dependent stores. `Retention.inventory/2` can return
+`{:conversation, id}` for each retained member. `Retention.erase/3` applies
+to that group when called with any member ID.
+
 ### Erase a conversation by subject
 
 Expose the candidate `ExAgent.Retention.erase/3` to an authorized operator
