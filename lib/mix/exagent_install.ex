@@ -21,20 +21,33 @@ if Code.ensure_loaded?(Igniter) do
 
     def install(i) do
       opts = options!(i)
+      with_repo(i, opts, &install(&1, &2, opts))
+    end
+
+    def upgrade(i) do
+      opts = options!(i)
+
+      with_repo(i, opts, fn
+        i, nil -> Igniter.add_issue(i, "Select a PostgreSQL Repo with --repo")
+        i, repo -> schema_migration(i, repo, opts)
+      end)
+    end
+
+    defp with_repo(i, opts, apply) do
       {i, repos} = Ecto.list_repos(i)
 
       cond do
         repo_name = opts[:repo] ->
           case Enum.find(repos, &(inspect(&1) == String.replace_prefix(repo_name, "Elixir.", ""))) do
             nil -> Igniter.add_issue(i, "Unknown Ecto Repo: #{repo_name}")
-            repo -> install(i, repo, opts)
+            repo -> apply.(i, repo)
           end
 
         length(repos) > 1 ->
           Igniter.add_issue(i, "Select a PostgreSQL Repo with --repo")
 
         true ->
-          install(i, List.first(repos), opts)
+          apply.(i, List.first(repos))
       end
     end
 
@@ -59,50 +72,20 @@ if Code.ensure_loaded?(Igniter) do
       app = Application.app_name(i)
       agents = Module.concat(host, Agents)
       table = opts[:table] || "exagent_snapshots"
-      ExAgent.Store.Postgres.migration_sql(:up, version: 1, table: table)
-
-      i =
-        if repo do
-          migrations = [
-            {1, "add_exagent"},
-            {2, "add_exagent_snapshot_headers"},
-            {4, "add_exagent_run_headers"},
-            {5, "add_exagent_admission_receipts"}
-          ]
-
-          Enum.reduce(migrations, i, fn {version, name}, acc ->
-            Ecto.gen_migration(acc, repo, name,
-              on_exists: :skip,
-              timestamp: migration_timestamp(acc, repo),
-              body: """
-              def up, do: Enum.each(ExAgent.Store.Postgres.migration_sql(:up, version: #{version}, table: #{inspect(table)}), &execute/1)
-              def down, do: Enum.each(ExAgent.Store.Postgres.migration_sql(:down, version: #{version}, table: #{inspect(table)}), &execute/1)
-              """
-            )
-          end)
-        else
-          Igniter.add_warning(
-            i,
-            "Store is ephemeral (ETS) until a PostgreSQL Repo is configured."
-          )
-        end
+      ExAgent.Migration.layout!(table, "exagent_memory")
 
       i =
         cond do
-          !opts[:result_store] ->
-            i
+          repo ->
+            schema_migration(i, repo, opts)
 
-          is_nil(repo) ->
+          opts[:result_store] ->
             Igniter.add_issue(i, "--result-store requires a PostgreSQL Repo")
 
           true ->
-            Ecto.gen_migration(i, repo, "add_exagent_tool_results",
-              on_exists: :skip,
-              timestamp: migration_timestamp(i, repo),
-              body: """
-              def up, do: Enum.each(ExAgent.Tool.ResultStore.Postgres.migration_sql(:up, version: 1), &execute/1)
-              def down, do: Enum.each(ExAgent.Tool.ResultStore.Postgres.migration_sql(:down, version: 1), &execute/1)
-              """
+            Igniter.add_warning(
+              i,
+              "Store is ephemeral (ETS) until a PostgreSQL Repo is configured."
             )
         end
 
@@ -150,6 +133,27 @@ if Code.ensure_loaded?(Igniter) do
             i,
             "Install the resume queue with mix igniter.install oban and rerun exagent.install."
           )
+    end
+
+    defp schema_migration(i, repo, opts) do
+      ExAgent.Migration.layout!(
+        opts[:table] || "exagent_snapshots",
+        opts[:memory_table] || "exagent_memory"
+      )
+
+      version = ExAgent.Migration.current_version()
+      layout = Keyword.take(opts, [:table, :memory_table])
+      up = [version: version] ++ layout
+      down = [version: version - 1] ++ layout
+
+      Ecto.gen_migration(i, repo, "migrate_exagent_to_v#{version}",
+        on_exists: :skip,
+        timestamp: migration_timestamp(i, repo),
+        body: """
+        def up, do: ExAgent.Migration.up(#{inspect(up)})
+        def down, do: ExAgent.Migration.down(#{inspect(down)})
+        """
+      )
     end
 
     def generate(i) do

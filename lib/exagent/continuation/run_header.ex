@@ -2,6 +2,7 @@ defmodule ExAgent.Continuation.RunHeader do
   @moduledoc false
 
   alias ExAgent.Continuation.{Approval, Deferral, Record}
+  alias ExAgent.Store.Format
 
   @base_version 1
   @census_version 2
@@ -26,18 +27,20 @@ defmodule ExAgent.Continuation.RunHeader do
   def encode(record, segmented?) do
     summary = summary(record)
 
+    # PostgreSQL recovery reads the fixed status at offset 5.
     fields = [
+      @census_version,
       record["key"],
       record["record_id"],
       summary.revision,
       summary.updated_at,
       Atom.to_string(summary.status),
       summary.pending,
-      segmented?
+      segmented?,
+      references(record, summary.status)
     ]
 
-    # PostgreSQL recovery reads the fixed status at offset 5.
-    Jason.encode!([@census_version | fields] ++ [references(record, summary.status)])
+    Jason.encode!(fields)
   end
 
   defp references(%{"execution" => execution} = record, status) do
@@ -75,11 +78,12 @@ defmodule ExAgent.Continuation.RunHeader do
 
   defp reference(kind, node), do: [kind, node["definition"], node["policy"], node["model_ref"]]
 
-  def read(:snapshot, _, _), do: :skip
-  def read(nil, _, _), do: {:error, :run_header_missing}
+  def read(:snapshot, _), do: :skip
+  def read(nil, _), do: {:error, :run_header_missing}
 
-  def read(bytes, {namespace, :agent, id}, segments?) when is_binary(bytes) do
-    with {:ok, fields} <- Jason.decode(bytes),
+  def read(bytes, {namespace, :agent, id}) when is_binary(bytes) do
+    with {:ok, [version | _] = fields} when is_integer(version) <- Jason.decode(bytes),
+         :ok <- Format.read_version(:run_header, version, @census_version),
          {:ok,
           [[^namespace, "agent", ^id], lifetime, revision, updated, state, pending, segmented?],
           refs} <-
@@ -94,15 +98,14 @@ defmodule ExAgent.Continuation.RunHeader do
          },
          header = if(refs, do: Map.put(header, :references, refs), else: header),
          true <- valid_header?(header) do
-      if segmented? and not segments?,
-        do: {:error, {:store_option_required, :segments, true}},
-        else: {:ok, header}
+      {:ok, header}
     else
+      {:error, {:unsupported_store_format, _, _, _}} = error -> error
       _ -> {:error, :invalid_record}
     end
   end
 
-  def read(_, _, _), do: {:error, :invalid_record}
+  def read(_, _), do: {:error, :invalid_record}
 
   defp decode([@base_version | fields]), do: {:ok, fields, nil}
 
@@ -145,6 +148,16 @@ defmodule ExAgent.Continuation.RunHeader do
 
   def verify(nil, :snapshot, _), do: {:error, :run_header_missing}
   def verify(value, value, _), do: :ok
+
+  def verify(stored, expected, _) when is_binary(stored) and is_binary(expected) do
+    with {:ok, [@census_version | fields]} <- Jason.decode(expected),
+         true <- stored == Jason.encode!([@base_version | Enum.drop(fields, -1)]) do
+      :ok
+    else
+      _ -> {:error, :invalid_record}
+    end
+  end
+
   def verify(_, _, _), do: {:error, :invalid_record}
 
   def open_approvals(%{"execution" => %{"state" => "pending"} = execution}),

@@ -244,24 +244,51 @@ defmodule ExAgent.InstallTest do
     end
   end
 
-  test "--result-store adds a separate, repeatable migration to an installed host" do
+  test "the unified migration already includes the legacy --result-store switch" do
     initial = test_project(app_name: :chat_host, files: skeleton())
     installed = initial |> compose_task("exagent.install", []) |> apply_igniter!()
 
-    result_store =
-      installed |> compose_task("exagent.install", ["--result-store"]) |> apply_igniter!()
-
-    files = result_store.assigns.test_files
+    installed |> compose_task("exagent.install", ["--result-store"]) |> assert_unchanged()
 
     [migration] =
-      for {path, body} <- files,
-          String.ends_with?(path, "_add_exagent_tool_results.exs"),
+      for {path, body} <- installed.assigns.test_files,
+          String.ends_with?(path, "_migrate_exagent_to_v1.exs"),
           do: body
 
     verify_calls!(Code.string_to_quoted!(migration))
-    assert migration =~ "ResultStore.Postgres.migration_sql(:up, version: 1)"
-    assert migration =~ "ResultStore.Postgres.migration_sql(:down, version: 1)"
-    result_store |> compose_task("exagent.install", ["--result-store"]) |> assert_unchanged()
+    assert migration =~ "ExAgent.Migration.up(version: 1"
+    assert migration =~ "ExAgent.Migration.down(version: 0"
+    installed |> compose_task("exagent.upgrade", []) |> assert_unchanged()
+  end
+
+  test "upgrade adds the pinned migration after old SQL migrations without rewriting host files" do
+    old_path = "priv/repo/migrations/20261127000001_add_exagent.exs"
+
+    old = """
+    defmodule ChatHost.Repo.Migrations.AddExagent do
+      use Ecto.Migration
+
+      def up, do:
+        Enum.each(ExAgent.Store.Postgres.migration_sql(:up, version: 5, table: "messages"), &execute/1)
+    end
+    """
+
+    files = Map.put(skeleton(), old_path, old)
+    args = ~w(--repo ChatHost.Repo --table messages --memory-table notes)
+
+    initial = test_project(app_name: :chat_host, files: files)
+    upgraded = initial |> compose_task("exagent.upgrade", args) |> apply_igniter!()
+
+    baseline = initial.assigns.test_files
+    assert Map.take(upgraded.assigns.test_files, Map.keys(baseline)) == baseline
+    [{path, body}] = Map.to_list(Map.drop(upgraded.assigns.test_files, Map.keys(baseline)))
+    assert Path.basename(path) > Path.basename(old_path)
+    assert body =~ ~s|ExAgent.Migration.up(version: 1, table: "messages", memory_table: "notes")|
+
+    assert body =~
+             ~s|ExAgent.Migration.down(version: 0, table: "messages", memory_table: "notes")|
+
+    upgraded |> compose_task("exagent.upgrade", args) |> assert_unchanged()
   end
 
   test "the authenticated generator refuses an unprotected live session" do

@@ -1,5 +1,6 @@
 defmodule ExAgent.Store.Postgres.Segments do
   @moduledoc false
+  alias ExAgent.Store.Format
 
   # The reducer and snapshot codecs still see the complete, byte-exact JSON.
   # A root row owns immutable fragments of that JSON. The ordered references
@@ -10,10 +11,32 @@ defmodule ExAgent.Store.Postgres.Segments do
   @target_bytes 128
   @max_fragment_bytes 8192
   @inline_bytes 2048
-  @manifest_prefix ~s({"$exagent_pg_segments":1,)
+  @manifest_tag ~s({"$exagent_pg_segments":)
+  @manifest_prefix @manifest_tag <> "1,"
 
-  def manifest?(bytes) when is_binary(bytes), do: String.starts_with?(bytes, @manifest_prefix)
-  def manifest?(_), do: false
+  defp manifest(<<@manifest_prefix, _::binary>>), do: :ok
+
+  defp manifest(<<@manifest_tag, rest::binary>>) do
+    case Integer.parse(binary_part(rest, 0, min(byte_size(rest), 12))) do
+      {version, <<",", _::binary>>} when version > 1 ->
+        Format.read_version(:segments, version, 1)
+
+      _ ->
+        {:error, :invalid_record}
+    end
+  end
+
+  defp manifest(_), do: :inline
+
+  def manifest?(bytes), do: manifest(bytes) == :ok
+
+  def inline(bytes) do
+    case manifest(bytes) do
+      :inline -> {:ok, bytes}
+      :ok -> :segmented
+      {:error, _} = error -> error
+    end
+  end
 
   def fragmented?(bytes), do: byte_size(bytes) >= @inline_bytes
 
@@ -118,6 +141,14 @@ defmodule ExAgent.Store.Postgres.Segments do
     """
   end
 
+  def fields(table, root) do
+    [
+      projection(table, root),
+      "CASE WHEN #{root}.segment_refs IS NOT NULL THEN left(#{root}.data, 64) END",
+      "#{root}.segment_digest"
+    ]
+  end
+
   defp assemble(table, key, refs, extra) do
     """
     SELECT string_agg(part.data, '' ORDER BY ref.position) #{extra}
@@ -140,7 +171,7 @@ defmodule ExAgent.Store.Postgres.Segments do
 
   def load(repo, table, key) do
     sql = """
-    SELECT #{projection(table, "root")}, root.segment_digest
+    SELECT #{Enum.join(fields(table, "root"), ", ")}
     FROM #{table} AS root WHERE root.key = $1 AND root.segment_parent IS NULL
     """
 
@@ -162,20 +193,21 @@ defmodule ExAgent.Store.Postgres.Segments do
 
     case query(repo, sql, [key]) do
       {:ok, %{rows: [[data, nil, nil]]}} ->
-        with {:ok, bytes} <- decode([data, nil]), do: {:ok, {bytes, nil}}
+        with {:ok, bytes} <- decode([data, nil, nil]), do: {:ok, {bytes, nil}}
 
-      {:ok, %{rows: [[_head, refs, digest]]}} when is_list(refs) and is_binary(digest) ->
+      {:ok, %{rows: [[head, refs, digest]]}} when is_list(refs) and is_binary(digest) ->
         hashes =
           ", array_agg(pg_catalog.sha256(convert_to(part.data, 'UTF8')) ORDER BY ref.position)"
 
-        with {:ok, %{rows: [[data, hashes]]}} <-
+        with :ok <- manifest(head),
+             {:ok, %{rows: [[data, hashes]]}} <-
                query(repo, assemble(table, "$1", "$2::bigint[]", hashes), [key, refs]),
-             {:ok, bytes} <- decode([data, digest]),
-             true <- length(hashes) == length(refs) do
+             {:ok, bytes} <- decode([data, head, digest]),
+             true <- is_list(hashes) and length(hashes) == length(refs) do
           {:ok, {bytes, Enum.zip(hashes, refs)}}
         else
-          false -> {:error, :invalid_record}
           {:error, _} = error -> error
+          _ -> {:error, :invalid_record}
         end
 
       {:ok, %{rows: []}} ->
@@ -189,14 +221,23 @@ defmodule ExAgent.Store.Postgres.Segments do
     end
   end
 
-  def decode([bytes, nil]) when is_binary(bytes) do
-    if manifest?(bytes), do: {:error, :invalid_record}, else: {:ok, bytes}
+  def decode([bytes, nil, nil]) when is_binary(bytes) do
+    case manifest(bytes) do
+      :inline -> {:ok, bytes}
+      {:error, _} = error -> error
+      :ok -> {:error, :invalid_record}
+    end
   end
 
-  def decode([bytes, digest]) when is_binary(bytes) and is_binary(digest) do
-    if not manifest?(bytes) and :crypto.hash(:sha256, bytes) == digest,
-      do: {:ok, bytes},
-      else: {:error, :invalid_record}
+  def decode([bytes, head, digest]) when is_binary(bytes) and is_binary(digest) do
+    with :ok <- manifest(head),
+         :inline <- manifest(bytes),
+         true <- :crypto.hash(:sha256, bytes) == digest do
+      {:ok, bytes}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_record}
+    end
   end
 
   def decode(_), do: {:error, :invalid_record}
@@ -214,9 +255,14 @@ defmodule ExAgent.Store.Postgres.Segments do
     @manifest_prefix <> rest
   end
 
-  def replace(repo, table, key, previous, bytes, head, header) do
+  def replace(repo, table, key, previous, bytes, head, header, fragmented?) do
     prior_ids = MapSet.new(previous || [], &elem(&1, 1))
-    {data, refs, digest, added, bodies} = pack(bytes, head, previous || [], prior_ids)
+
+    {data, refs, digest, added, bodies} =
+      if fragmented?,
+        do: pack(bytes, head, previous || [], prior_ids),
+        else: {bytes, nil, nil, [], []}
+
     removed = prior_ids |> MapSet.difference(MapSet.new(refs || [])) |> MapSet.to_list()
     params = [key, data, refs, digest, added, bodies, removed]
 
@@ -249,9 +295,6 @@ defmodule ExAgent.Store.Postgres.Segments do
       {:error, _} = error -> error
     end
   end
-
-  defp pack(bytes, _head, _previous, _ids) when byte_size(bytes) < @inline_bytes,
-    do: {bytes, nil, nil, [], []}
 
   defp pack(bytes, head, previous, ids) do
     # A number names a fragment only within its root revision. Reuse of a

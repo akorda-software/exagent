@@ -168,7 +168,10 @@ if Code.ensure_loaded?(Ecto) do
       end
     end
 
-    @doc "Statements for the version 1 host migration. Down deletes every spend receipt."
+    @doc """
+    Statements retained for the version 1 host migration.
+    For new migrations use `ExAgent.Migration`. Down deletes every spend receipt.
+    """
     @spec migration_sql(:up | :down) :: [String.t()]
     def migration_sql(:up) do
       [

@@ -185,15 +185,9 @@ Use operator-controlled scopes when placing the text in system instructions.
 If its owner restarts and a scope is recreated, an update based on the old
 record retries against the new files. A `Memory.update/3` callback may
 therefore run more than once. Keep external effects outside the callback. For
-memory that survives restarts and is shared between nodes, use PostgreSQL through
-your application's repo. Create the schema in a versioned Ecto migration with
-migration locking enabled, or in a single release task before starting the
-replicas. Concurrent first calls can return `unique_violation`. Once creation
-has committed, repeating the call is safe.
-
-```elixir
-:ok = ExAgent.Memory.Postgres.migrate(MyApp.Repo)
-```
+memory that survives restarts and is shared between nodes, apply the unified
+ExAgent migration on your application's PostgreSQL Repo.
+[Migration](migration.md#upgrade-postgresql-and-roll-out-a-store-format-level)
 
 Then build the tool in your application.
 

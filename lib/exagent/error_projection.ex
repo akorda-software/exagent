@@ -8,6 +8,19 @@ defmodule ExAgent.ErrorProjection do
   def message({:continuation_checkpoint_failed, {:store_migration_required, 4} = reason}),
     do: message(reason)
 
+  def message({:continuation_checkpoint_failed, {kind, _, _, _} = reason})
+      when kind in [:format_level_required, :unsupported_store_format],
+      do: message(reason)
+
+  def message({:format_level_required, _, required, active})
+      when is_integer(required) and is_integer(active),
+      do: "This feature requires Store write level #{required}. The active level is #{active}."
+
+  def message({:unsupported_store_format, _, required, known})
+      when is_integer(required) and is_integer(known),
+      do:
+        "This Store data requires a reader for level #{required}. This binary reads up to #{known}."
+
   def message({:store_migration_required, 4}),
     do: "Apply PostgreSQL Store migration 4 and rebuild run headers."
 
@@ -50,6 +63,22 @@ defmodule ExAgent.ErrorProjection do
 
   def diagnostic({:continuation_checkpoint_failed, {:store_migration_required, 4} = reason}),
     do: diagnostic(reason)
+
+  def diagnostic({:continuation_checkpoint_failed, {kind, _, _, _} = reason})
+      when kind in [:format_level_required, :unsupported_store_format],
+      do: diagnostic(reason)
+
+  def diagnostic({kind, feature, required, level})
+      when kind in [:format_level_required, :unsupported_store_format] and
+             feature in [:store, :record, :run_header, :segments, :approval] and
+             is_integer(required) and is_integer(level) do
+    %{
+      type: Atom.to_string(kind),
+      feature: Atom.to_string(feature),
+      required: required,
+      level: level
+    }
+  end
 
   def diagnostic({:store_migration_required, version}) when version in [4, 5],
     do: %{type: "store_migration_required", version: version}

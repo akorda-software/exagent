@@ -137,12 +137,12 @@ defmodule ExAgent.Continuation.Storage do
     end
   end
 
-  def header_page(rows, namespace, cursor, segments?) do
+  def header_page(rows, namespace, cursor) do
     with {:ok, headers} <-
            ExAgent.Store.Inventory.collect(rows, fn
              {"agent:" <> id, header} ->
                case RuntimeIdentity.decode(id) do
-                 {:ok, {^namespace, :agent, _} = key} -> RunHeader.read(header, key, segments?)
+                 {:ok, {^namespace, :agent, _} = key} -> RunHeader.read(header, key)
                  _ -> :skip
                end
 

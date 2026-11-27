@@ -1574,7 +1574,7 @@ defmodule ExAgent.Continuation.Writer do
       action == :deny ->
         {:reply, :deny, s}
 
-      previous && not approval_matches?(previous, binding) ->
+      previous && not Approval.matches_binding?(previous, binding) ->
         {:reply, {:error, :approval_payload_changed}, s}
 
       is_map(previous) and Approval.denied?(previous) ->
@@ -3424,18 +3424,6 @@ defmodule ExAgent.Continuation.Writer do
     Approval.denied?(approval) and
       Map.take(approval, ~w(tool_name args schema_hash)) ===
         Map.take(binding || %{}, ~w(tool_name args schema_hash))
-  end
-
-  defp approval_matches?(previous, binding) do
-    binding =
-      binding
-      |> Map.put("requested_revision", previous["requested_revision"])
-      |> Approval.bind_rule(previous["permission_rule"])
-
-    case Approval.new(binding) do
-      {:ok, candidate} -> candidate["payload_hash"] === previous["payload_hash"]
-      _ -> false
-    end
   end
 
   defp claim(s, reference \\ nil) do

@@ -14,6 +14,7 @@ defmodule ExAgent.Continuation.Record do
   alias ExAgent.{RuntimeIdentity, Store, Tool.JSON}
   alias ExAgent.Server.Snapshot
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
+  alias ExAgent.Store.Format
 
   alias ExAgent.Continuation.{
     Approval,
@@ -244,15 +245,23 @@ defmodule ExAgent.Continuation.Record do
 
   defp decode_envelope(json, ordered, key)
        when is_binary(json) and byte_size(json) <= @max_bytes do
-    with {:ok, record} <- JSON.unique_value(ordered),
+    with {:ok, %{"record_version" => version} = record} <- JSON.unique_value(ordered),
+         :ok <- Format.read_version(:record, version, 2),
+         :ok <- read_approval_versions(record),
          {:ok, checked} <- check(record, key) do
       {:ok, checked}
     else
+      {:error, {:unsupported_store_format, _, _, _}} = error -> error
       _ -> {:error, :invalid_record}
     end
   end
 
   defp decode_envelope(_, _, _), do: {:error, :invalid_record}
+
+  defp read_approval_versions(%{"execution" => %{"progress" => %{"approvals" => approvals}}}),
+    do: Approval.read_versions(approvals)
+
+  defp read_approval_versions(_), do: :ok
 
   def validate(record, key) do
     with {:ok, _} <- check(record, key), do: :ok

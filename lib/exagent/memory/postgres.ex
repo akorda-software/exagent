@@ -31,7 +31,8 @@ defmodule ExAgent.Memory.Postgres do
   @max_bigint 9_223_372_036_854_775_807
 
   @doc """
-  Create the memory table and its version sequence.
+  Create the memory table and its version sequence for existing host migrations.
+  For new migrations use `ExAgent.Migration`.
 
   Call this from a versioned Ecto migration with migration locking enabled, or
   from a single release task before starting the replicas. If several nodes
@@ -40,18 +41,24 @@ defmodule ExAgent.Memory.Postgres do
   """
   @spec migrate(module(), String.t()) :: :ok | {:error, term()}
   def migrate(repo, table \\ @default_table) do
-    {table, sequence} = names!(table)
+    Enum.reduce_while(schema_sql(table), :ok, fn sql, :ok ->
+      case repo.query(sql, []) do
+        {:ok, _} -> {:cont, :ok}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+  end
 
-    with {:ok, _} <- repo.query("CREATE SEQUENCE IF NOT EXISTS #{sequence}", []),
-         {:ok, _} <-
-           repo.query(
-             "CREATE TABLE IF NOT EXISTS #{table} (scope text PRIMARY KEY, " <>
-               "version bigint NOT NULL, data text NOT NULL, " <>
-               "updated_at timestamptz NOT NULL DEFAULT now())",
-             []
-           ) do
-      :ok
-    end
+  @doc false
+  def schema_sql(name) do
+    {table, sequence} = names!(name)
+
+    [
+      "CREATE SEQUENCE IF NOT EXISTS #{sequence}",
+      "CREATE TABLE IF NOT EXISTS #{table} (scope text PRIMARY KEY, " <>
+        "version bigint NOT NULL, data text NOT NULL, " <>
+        "updated_at timestamptz NOT NULL DEFAULT now())"
+    ]
   end
 
   @impl true

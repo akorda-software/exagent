@@ -39,6 +39,7 @@ defmodule ExAgent.Store.ETS do
   alias ExAgent.Retention.{Inventory, Subject}
   alias ExAgent.RuntimeIdentity
   alias ExAgent.Store.ETS.Admissions
+  alias ExAgent.Store.Format
 
   # ---------------------------------------------------------------------------
   # GenServer (owns the table)
@@ -65,8 +66,23 @@ defmodule ExAgent.Store.ETS do
   @impl true
   def init(table) do
     :ets.new(table, [:ordered_set, :public, :named_table])
+    :ets.insert(table, {:format_level, Format.initial()})
     headers = :ets.new(:agent_headers, [:ordered_set, :private])
     {:ok, {table, headers, fn -> System.system_time(:millisecond) end}}
+  end
+
+  @impl true
+  @doc false
+  def format_level(table),
+    do: {:ok, :ets.lookup_element(table, :format_level, 2, Format.initial())}
+
+  @impl true
+  @doc false
+  def finalize_format(table, change) do
+    case record_owner(table) do
+      nil -> {:error, :unsupported_store_capability}
+      owner -> GenServer.call(owner, {:finalize_format, change})
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -350,7 +366,7 @@ defmodule ExAgent.Store.ETS do
   defp scan_page(table, namespace, after_key, limit, prefix, :headers) do
     if record_owner(table) do
       with {:ok, rows, next} <- scan(table, after_key, limit, [], prefix, :headers),
-           do: Storage.header_page(rows, namespace, next, false)
+           do: Storage.header_page(rows, namespace, next)
     else
       {:error, :unsupported_store_capability}
     end
@@ -440,6 +456,16 @@ defmodule ExAgent.Store.ETS do
   def handle_call(:recovery_clock, _from, {_, _, clock} = state),
     do: {:reply, {:ok, clock.()}, state}
 
+  def handle_call({:finalize_format, change}, _from, {table, _, clock} = state) do
+    with {:ok, level} <- format_level(table),
+         {:ok, receipt} <- Format.finalized(change, level, clock.()) do
+      :ets.insert(table, [{:format_level, change.to}, {{:format_audit, change.to}, receipt}])
+      {:reply, {:ok, receipt}, state}
+    else
+      {:error, _} = error -> {:reply, error, state}
+    end
+  end
+
   def handle_call(
         {:scan_recovery, namespace, limit, position, include_ready?},
         _from,
@@ -448,7 +474,7 @@ defmodule ExAgent.Store.ETS do
     {at, key} = RecoveryIndex.start(position, include_ready?)
     now = clock.()
     rows = recovery_rows(headers, table, {namespace, at, key}, now, limit + 1)
-    {:reply, RecoveryIndex.page(rows, namespace, limit, now, false), state}
+    {:reply, RecoveryIndex.page(rows, namespace, limit, now), state}
   end
 
   def handle_call(
@@ -519,6 +545,8 @@ defmodule ExAgent.Store.ETS do
                    subject_phase(table, id),
                    {:transition, Subject.operation(command)}
                  ),
+               {:ok, level} <- format_level(table),
+               :ok <- Format.readable(:store, level, Format.latest()),
                {:ok, current} <- Storage.checked_record(lookup(table, physical), key),
                {:ok, {result, binary}} <-
                  Transition.apply_checked(

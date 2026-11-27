@@ -188,6 +188,7 @@ compatibilidad abarca también la semántica y los formatos documentados.
 | Observabilidad | `Observability.BoundedProcessor` | `Observability.OpenTelemetry`, `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
 | Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval`, `mix exagent.catalog.lock`, `mix exagent.mcp.lock` |
 | Paquetes del checkout | — | `KinoExAgent` y `ExAgentAsh` |
+| Evolución del Store | — | `Migration`, `Store.format_level/1`, `Store.finalize_format/2`, `mix exagent.upgrade` |
 
 Variantes candidatas dentro de contratos estables:
 
@@ -205,7 +206,11 @@ Variantes candidatas dentro de contratos estables:
 | Permisos | `args:` bajo `:rules`, con globs y comparadores `:command`, `:url` y `:path`. También `permission_rule` en la aprobación y su evento. Las reglas por nombre y `Permissions.decide/2` son estables. |
 | Catálogo y C7 | `Server.start_link/1` con `:continuation_catalog`, `:catalog` al decidir, el argumento catálogo de `ExAgent.resume/3` y `resume_stream/3`, `agent: catalog` en operaciones de efecto y `:definition` en `use Jobs.Durable`. Incluye las nuevas proyecciones, diagnósticos de binding y variantes del retry de lectura o preflight de modelo. |
 | Catálogo MCP fijado | `:pinned` y `:on_drift` en `MCP.Client`, la comprobación de `reconnect/1`, el diagnóstico `:mcp_catalogue_drift`, su evento y `--check-mcp-lock` de Doctor. |
+
 | Pausas de entrada | `:on_input` en las opciones de run y `deferral_kind` en las diferidas del evento `:approval_requested`. |
+
+| Evolución del Store | Los diagnósticos de nivel de escritura y de lector, y las filas `store.migration` y `store.format` de Doctor. |
+
 | Otras extensiones | `RunError.confirmed_program_steps`, guards de Classifier en `Capability`, `:on_steering`, el desafío HTTP `:authorization_required`, `MCP.Server.Plug` con `:protected_resource` y `MCP.Client` con `:tasks`. Incluye los chequeos nuevos de catálogo, ciclo de modelo y recuperación de Doctor, y los metadatos GenAI de intento de modelo en Telemetry. |
 
 Son internos, entre otros, `ExAgent.Run` y `ExAgent.Run.*`,
@@ -2020,7 +2025,13 @@ códecs y autorización; el registro solo contiene datos y evidencia.
   El setup rechaza `:atomic` sin los callbacks requeridos. Las suites de los
   Stores integrados verifican C7.
 - `ExAgent.Store.ETS`: un GenServer propietario de una tabla `ordered_set` serializa las mutaciones. Es efímero (`durability: :ephemeral`). Un tid sin propietario solo admite snapshots mediante un CAS limitado.
-- `ExAgent.Store.Postgres`: una tabla (`key text PK, data text, updated_at`) que crea `migrate/2`. Las migraciones Ecto del host pueden ejecutar la DDL fija de `migration_sql(:up | :down, version: 1)`. Transacción con `FOR UPDATE` y el reloj de SQL. `durability: :durable`.
+- `ExAgent.Store.Postgres`: tabla de journaling (`key text PK, data text, updated_at`) que instala `ExAgent.Migration`. Transacción con `FOR UPDATE` y el reloj de SQL. `durability: :durable`.
+- `ExAgent.Migration`: el host fija las versiones de `up/1` y `down/1`
+  en su migración Ecto transaccional. El ledger del primer esquema del
+  search path registra la versión unificada. La versión 1 agrupa SQL 1–6,
+  Jobs, Budget, RateLimiter, Memory y ResultStore. Conserva las tablas
+  heredadas y sus datos. El rollback a 0 elimina el alta y los objetos
+  propios vacíos, conservando la DDL aditiva en tablas heredadas.
 - `Store.Scope` (interno): namespace confiable. La clave canónica de `RuntimeIdentity` es un prefijo reservado seguido de base64url(JSON `[ns, kind, id]`).
   Un adaptador valida el namespace de un ID físico con `Store.agent_key_in_namespace?/2`.
 
@@ -2046,6 +2057,20 @@ códecs y autorización; el registro solo contiene datos y evidencia.
   ETS indexa las filas por clave y los vencimientos bajo su propietario.
   Los dos lectores admiten diarios v1/v2 y los convierten en la primera
   mutación. Doctor verifica las columnas, el índice y el vínculo de SQL 5.
+- El nivel de formato del Store limita las **escrituras** en toda la tabla,
+  incluidos sus namespaces. Los codecs leen los formatos que su binario
+  entiende. El nivel 1 cubre todo lo que escribe 3.0.0, incluidas
+  cabeceras y aprobaciones v2, cuerpos inline y segmentados, suelos de
+  permisos por argumento, adopción y lápidas con generación y TTL.
+  Incluye las rondas MCP con formularios, las revisiones HTTP admitidas,
+  los recibos MRTR por principal y los niveles de servicio en el uso
+  guardado. Los lectores conservan las variantes v1 de cabeceras y
+  aprobaciones ya persistidas. La versión de cada codec es independiente
+  del nivel del Store.
+  `Store.finalize_format/2` compara el nivel esperado y guarda el avance y
+  su recibo con actor y reloj del Store en una misma mutación. La versión
+  del esquema y el nivel de formato se comprueban por separado. Doctor
+  publica ambos diagnósticos con `--check-store`.
 - El borrado de snapshots en PostgreSQL valida el cuerpo de texto bajo bloqueo
   y condiciona el DELETE a ese mismo cuerpo. Las consultas que leen, comparan
   o borran el cuerpo se ejecutan sin log ni telemetría de Ecto.
@@ -2633,10 +2658,10 @@ la vigente obtiene el permiso de escritura.
   La migración v3 comprueba los tipos de columnas preexistentes bajo
   bloqueo de tabla. Para snapshots inline y segmentados, el mismo lector
   JSON coteja la revisión bajo bloqueo de fila y admite NUL escapado.
-  El descriptor inline detecta el manifiesto antes del códec y devuelve
-  `{:store_option_required, :segments, true}`. Server, Session y Jobs validan
-  la forma del descriptor antes de iniciar el runtime. Jobs conserva ese
-  error al leer o esperar el estado y lo proyecta en sus tools de operación.
+  El descriptor inline detecta el manifiesto y repite la lectura con la
+  proyección segmentada en una sola vista MVCC. Bajo bloqueo, un escritor
+  inline puede reemplazar el cuerpo y retirar sus fragmentos en un commit.
+  Server, Session y Jobs validan el descriptor antes de iniciar el runtime.
   Doctor comprueba el DDL para el descriptor configurado. El ensayo de
   despliegue escribe un documento segmentado y lo lee por réplica.
 - Writer efímero enlazado a la raíz que desaparece mientras espera al humano — el callback `ask` bloqueado no sobrevive a una VM nueva.
@@ -3760,10 +3785,10 @@ Reabrir uno exige una entrada en el registro de decisiones.
   que reglas con distintos directorios evalúen el mismo destino en cada nodo.
 - **Alternativas.** Los globs conservan sus usos de texto. Un callback de
   comparación impediría persistir la decisión como datos reproducibles.
-- **Impacto y migración.** C7 guarda política v3 con al menos un comparador.
+- **Impacto y migración.** C7 guarda política v3 con al menos un comparador
+  en el nivel 1 del Store.
   Las políticas de nombre y glob conservan sus formatos 1 y 2. La huella del
   catálogo y la referencia de regla usan los mismos datos canónicos.
-  Los lectores de un Store compartido deben actualizarse primero.
   [Migración](../guides/migration.md#use-structured-permission-comparators)
 - **Evidencia.** Propiedades de entradas adversarias y matriz de C7 en agente,
   Composition y Flow con ETS y PostgreSQL inline y segmentado. Cualificación
@@ -3779,10 +3804,12 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Decisión.** Un recibo ordenado por almacén y una proyección paginada
   del diario. Añadir Session y los dos workflows con sus claves
   existentes. Eval usa la identidad de admisión de Jobs. La lápida
-  opcional caduca solo tras confirmar la limpieza local.
+  opcional caduca solo tras confirmar la limpieza local. El nivel 1 del
+  Store incluye la generación y la caducidad de la lápida.
 - **Alternativas e impacto.** Mantener el mapa o duplicar ambos retornos
   perpetuaba dos formas para el mismo contrato. El cambio candidato
-  actualiza destructuración, callback de Store y plantillas, sin DDL nueva.
+  actualiza destructuración, callback de Store y plantillas. PostgreSQL
+  codifica los marcadores en la columna `data` del esquema unificado.
   Las copias de proveedor requieren el borrado autorizado del host.
   [Migración](../guides/migration.md#erase-a-conversation-by-subject)
 - **Evidencia.** Matriz de ETS y PostgreSQL inline y segmentado,
@@ -3797,9 +3824,10 @@ Reabrir uno exige una entrada en el registro de decisiones.
   host atribuir al peer un resultado sin enviar la segunda ronda. H4
   distinguía ajustes de destinos de traspaso y omitía los mismos ajustes
   en una raíz sin traspasos. H5 repetía el ID AG-UI al reanudar.
-- **Decisión.** El CAS de MRTR comparte una cuota de 256 recibos por principal
-  y un máximo de 1.024 por endpoint. Se usa el MAC del principal y se conserva
-  la clave de cada recibo. Una saturación confirma el rechazo con `-32040`.
+- **Decisión.** El CAS de MRTR comparte una cuota de
+  256 recibos por principal y un máximo de 1.024 por endpoint. Se usa el MAC
+  del principal y se conserva la clave de cada recibo. Una saturación
+  confirma el rechazo con `-32040`.
   OAuth exige metadatos que anuncien S256. C7 recibe respuestas de formulario
   o una denegación local, y deja el éxito y el fallo remoto al peer. La huella
   v2 incluye los ajustes raíz. Cada encoder AG-UI genera un ID opaco por defecto.
@@ -3813,7 +3841,8 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Impacto y migración.** Los recibos anteriores conservan su clave y cuentan
   para el techo global hasta caducar. La huella v1 verifica el candado
   anterior hasta refrescarlo y el catálogo conserva sus referencias exactas
-  hasta el drenaje. El lector conserva también el binding previo al candado.
+  hasta el drenaje. Ambas huellas usan el mismo campo opaco en C7. El
+  lector conserva también el binding previo al candado.
   [Migración QA-w29a](../guides/migration.md#apply-the-wave-29-qa-fixes)
 - **Evidencia.** Regresiones de Plug con réplicas sobre ETS y PostgreSQL,
   bucle C7 con peer local, metadatos OAuth sintéticos, rotación de un lock
@@ -3863,6 +3892,41 @@ Reabrir uno exige una entrada en el registro de decisiones.
   Reanudación de la aprobación en ETS y PostgreSQL privado tras editar
   el texto remoto. SDK TypeScript 2.4.0 en loopback con tres arranques.
   La comprobación observa el catálogo al conectar o refrescar.
+
+### 2026-11-27 — Migración unificada y nivel de formato del Store (ola 29, propuesta 3)
+
+- **Problema.** Las migraciones por adaptador dejaban SQL 6 y tablas de
+  integración fuera del instalador. Un despliegue gradual de 3.x necesita
+  controlar cuándo el Store empieza a guardar una forma que solo entienden
+  los binarios recién desplegados.
+- **Decisión.** Una migración transaccional del host registra un esquema
+  común por search path. El nivel de formato se almacena por tabla y se
+  eleva solo por CAS con recibo. Los lectores decodifican según su binario.
+  `segments: true` selecciona la escritura de fragmentos. Ambos descriptores
+  leen fragmentos conocidos y comprueban el checksum antes de usar sus bytes.
+  El formato completo de 3.0.0 es el nivel 1. Las aprobaciones nuevas
+  llevan v2 con la regla ganadora o un valor nulo si la pausa se debe al
+  default o a la herramienta. Las versiones anteriores de la aprobación
+  y la cabecera siguen siendo legibles. Una versión posterior del codec
+  devuelve `{:unsupported_store_format, feature, required, known}`.
+- **Alternativas.** Escalonar a mano cada codec deja el estado de escritura
+  en la configuración de cada réplica. Una reescritura global de diarios
+  podría alterar acuses o evidencia de efectos y exige una parada. El
+  desdoble que modelaba el candidato interno `0e0efd8` carecía de
+  consumidores publicados y restringía el alta nueva de 3.0.0.
+- **Impacto y migración.** Los archivos Ecto aplicados conservan sus helpers
+  históricos. Los nuevos usan la entrada unificada, el instalador incluye
+  ResultStore y el upgrade genera la migración pendiente. Las tablas nuevas
+  y las heredadas de los candidatos se inscriben en nivel 1. Cuando una
+  versión 3.x añada N+1, su escritor comprobará el nivel antes de emitir
+  ese formato. Volver a un binario que lee N es posible mientras N siga
+  activo y pueda leer los datos ya presentes.
+  [Migración](../guides/migration.md#upgrade-postgresql-and-roll-out-a-store-format-level)
+- **Evidencia.** StreamData usa una característica sintética de nivel 2
+  para comprobar el límite de escritura y el rechazo de un lector de
+  nivel 1. Los codecs aceptan cabeceras v1 y v2 y diagnostican una revisión
+  posterior. PostgreSQL privado comprueba la migración de una base nueva
+  y de SQL 5 y 6, los segmentos y el CAS auditado con un avance sintético.
 
 ### 2026-11-27 — Manifiesto de la API estable de 3.0 (ola 28)
 

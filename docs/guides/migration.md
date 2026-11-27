@@ -11,8 +11,84 @@ endpoint, tool inventory, definition versions and codecs for unfinished runs.
 Test restoration on a copy. Complete records lacking endpoint evidence with
 their original release. For an unconfirmed effect, reconcile against the
 external system before allowing another attempt. Restoring a backup alone
-cannot undo an external write. Once 3.0 writes newer bindings or decision
-formats, keep those records on a compatible reader.
+cannot undo an external write. For rolling deploys between releases that
+share a Store format level, use the procedure below.
+
+### Upgrade PostgreSQL and roll out a Store format level
+
+`mix exagent.install` generates one pinned Ecto migration for a new PostgreSQL
+host. On an existing host, keep the migrations it already owns and use the
+same Repo and snapshot table with `mix exagent.upgrade`. The task requires the
+same optional Igniter dependency as the installer and is safe to repeat.
+
+```bash
+mix exagent.upgrade --yes
+mix ecto.migrate
+```
+
+Use `--repo MyApp.Repo` in a host with several Repos, `--table my_snapshots`
+for a custom Store table and `--memory-table my_memory` for a custom Memory
+table. An explicit host migration can call the same API.
+
+```elixir
+defmodule MyApp.Repo.Migrations.MigrateExAgentToV1 do
+  use Ecto.Migration
+
+  def up, do: ExAgent.Migration.up(version: 1)
+  def down, do: ExAgent.Migration.down(version: 0)
+end
+```
+
+Unified schema version 1 includes the historical Store SQL 1–6 and the Jobs,
+Budget, RateLimiter, Memory and tool result tables on the Repo's first
+search-path schema. Oban and host application tables use their own migrations.
+If SQL 6 reports a missing lease projection, use the
+[header backfill](#postgresql-continuation-run-headers) before retrying.
+Run Doctor with `--check-store` against the running Repo. `store.migration`
+reports the applied and pending schema versions, and `store.format` reports the
+current write level and the binary's reader level. The schema version and
+the Store format level advance independently.
+
+Each table stores one write level for all its namespaces. New PostgreSQL
+tables, enrolled SQL 5 and 6 tables, and ETS start at level 1. It includes
+the full 3.0.0 format, including C7 permissions, MCP forms, principal-grouped
+MRTR receipts, generation-bound erasure and service-tier accounting. 3.0
+writes approval and run header v2. Readers also accept approval and run
+header v1. PostgreSQL writers can opt into fragments with `segments: true`.
+Both descriptors read inline and fragmented rows.
+
+Use the following procedure when a future 3.x release adds a Store format level.
+
+1. Apply the additive schema migration and record the table's active write
+   level. Keep the original definition, policy and codec available for every
+   open run.
+2. Roll out the binary that reads both the active level and the next one.
+   With the level still at N, all writers stay within level N. A feature
+   that requires a higher level returns
+   `{:format_level_required, feature, required_level, active_level}` when no
+   compatible encoding is available. Roll back to a release that supports
+   N and all formats already present while the active level is N.
+3. After every worker and replica can read the next level, the authorized
+   operator finalizes it for the table. A release supporting level 2 can
+   advance level 1 using the following call.
+
+```elixir
+{:ok, receipt} = ExAgent.Store.finalize_format(store, from: 1, to: 2, actor: "deploy-372")
+```
+
+The Store commits the new level and its audit receipt together. The receipt
+contains the old and new levels, the host's actor ID and the Store timestamp.
+A concurrent finalization returns the level that won. Finalization is
+monotonic. Use a reader that supports the new level from that point onward.
+A reader encountering a newer format returns
+`{:unsupported_store_format, feature, required_level, reader_level}`.
+Rolling back the application during step 2 leaves the additive DDL in place.
+An Ecto rollback to schema version 0 preserves adopted tables and their
+additive repairs and refuses to drop nonempty newly installed tables or undo
+a format finalization.
+
+The rollout governs ExAgent's bundled Store boundaries. Cassette files and
+external queue consumers follow their own versions.
 
 ### Check the API stability tier
 
@@ -72,10 +148,10 @@ Completions or Responses. Responses also supports `[ttl: "12h"]`. A
 cache key can accompany the TTL. These options are outside the
 continuation binding.
 
-Use `ExAgent.Message.Usage.service_tier/1` to read the returned tier. History
-stores it in `accounting["service_tier"]` when available. The accessor returns
-nil for older history. Upgrade readers before sharing journals with new
-writers. When a tariff is unresolved,
+Use `ExAgent.Message.Usage.service_tier/1` to read the returned tier.
+History records the tier in `accounting["service_tier"]` when available.
+The accessor returns nil when the recorded usage lacks that information.
+When a tariff is unresolved,
 `accounting["cost"]["availability"]` is `"partial"` and both monetary
 amounts may be nil. The spend hold then remains available for reconciliation.
 To export the draft `gen_ai.response.service_tier` on model spans, pass
@@ -127,14 +203,9 @@ Existing `{tool_glob, action}` rules and `Permissions.decide/2` still work.
 Add `args: %{key => glob}` to match validated text fields. Use
 `Permissions.decide/3` when checking a call with arguments.
 
-Deploy readers and workers that support the new formats before enabling
-new writers in the same Store namespace. Permission floors with argument
-predicates use policy format 2. Approvals attributed to an explicit rule
-use approval format 2. Older binaries reject these records at load or
-resume. The new readers accept existing floors and approvals in place, and
-the Store schema stays the same. Keep the compatible executable available
-until its open records have been resolved. Match `permission_rule` as an
-optional field in review and event consumers.
+C7 persists the argument-based permission floor and the approval's winning
+rule reference when there is one. Match `permission_rule` as an optional
+field in review and event consumers.
 [Argument rules](tools-and-output.md#match-permissions-against-tool-arguments)
 
 ### Use structured permission comparators
@@ -146,22 +217,20 @@ prefix and send absolute paths to file tools. URL and path lists require all
 members for allow or approval and match a denial on any member. A supplied
 malformed comparator value denies the call.
 
-Deploy readers that support policy format 3 before writing comparator
-rules to any shared Store namespace. Format 3 carries canonical comparator
-data in the existing C7 permission floor. Policies made of name rules and
-text globs continue to use formats 1 and 2. Approval records keep their
-existing format and bind the winning rule's reference. Catalog fingerprints
+C7 policy version 3 carries canonical comparator data in the existing
+permission floor. Policies made of name rules and text globs continue to
+use formats 1 and 2. Approval records bind the winning rule's reference.
+Catalog fingerprints
 include the canonical predicates. Keep any old definitions available while
 their open records still require them.
 [Argument rules](tools-and-output.md#match-permissions-against-tool-arguments)
 
 ### Erase a conversation by subject
 
-Upgrade all Store writers and Oban workers before exposing the candidate
-`ExAgent.Retention.erase/3` to an authorized operator. Use the subject's
-scoped Store. The erasure uses the existing schema. PostgreSQL
-installations that use segments or durable receipts still need their
-existing migrations.
+Expose the candidate `ExAgent.Retention.erase/3` to an authorized operator
+using the subject's scoped Store.
+The generation and optional expiry are written in the existing PostgreSQL
+`data` column. Readers still accept the earlier phase-only tombstones.
 
 ```elixir
 {:ok, receipt} =
@@ -244,10 +313,11 @@ Use the provider's replacement model ID explicitly after qualifying it.
 
 - Handle `{:retained, :open_external_deferral}` in subject erasure receipts.
   The journal, snapshot, turn receipts and supported dependent stores stay
-  available. Supply the result or cancel and reconcile the task under the
-  sealed tombstone. Repeat erasure with the same mappings. Confirmed fatal
-  tool errors can now return a journal already at `:failed` with its lease
-  released. Keep the existing recovery path for unconfirmed effects.
+  available. The receipt reports this reason while the subject stays
+  sealed. Supply the result or cancel and
+  reconcile the task under the sealed tombstone. Repeat erasure with the
+  same mappings. Confirmed fatal tool errors can now return a journal at
+  `:failed` with its lease released. Keep recovery for unconfirmed effects.
 - Budget five SQL statements per warm PostgreSQL renewal of a scoped agent,
   excluding transaction boundaries. The statement that locks the retention
   marker shares the renewal transaction.
@@ -281,8 +351,8 @@ Use the provider's replacement model ID explicitly after qualifying it.
   Resolve dependencies from trusted host state on both paths.
 - A durable Server whose worker reports failure can now close the turn as
   `:failed` when its active effects are settled. The failed turn stays out
-  of reusable history and the owner can admit again. Upgrade all readers
-  before writing these newer terminal records. Older records still restore.
+  of reusable history and the owner can admit again. These terminal records
+  are part of the Store format level 1 baseline.
 - Remove CodeMode from durable Server definitions before startup. Live
   programs can bind nested arguments. Tool error notices name the step,
   and a failed batch can carry `RunError.confirmed_program_steps`.
@@ -436,13 +506,10 @@ application will use after the switch.
 6. Drain an [Oban job queued by 2.3](#resume-jobs-queued-by-2-3) against a
    restored approval. Redeliver it and verify the effect count stays the same.
 
-For PostgreSQL continuations, apply Store schema version 4 and rebuild the
-run headers before enabling the new operator pages. Apply the schema to
-every C7 writer's table before switching writers.
-[Run header migration](#postgresql-continuation-run-headers)
-
-For keyed admission on PostgreSQL, also apply Store schema version 5 before
-switching writers. [Receipt migration](#postgresql-turn-admission-receipts)
+For PostgreSQL continuations and keyed admission, apply the unified migration
+to the Repo and rebuild headers for existing runs. Repeat the rehearsal with
+the active write level before finalizing a higher one.
+[Store rollout](#upgrade-postgresql-and-roll-out-a-store-format-level)
 
 ### Consume assistant narration separately
 
@@ -472,25 +539,14 @@ replacement. [Per-tenant quotas](models-and-limits.md#allocate-a-limiter-per-ten
 
 ### Share provider quotas in PostgreSQL
 
-Install the optional quota schema in a locked Ecto migration on the Repo
-and search path shared by all participants.
-
-```elixir
-def up do
-  Enum.each(ExAgent.RateLimiter.Postgres.migration_sql(:up, version: 1), &execute/1)
-end
-
-def down do
-  Enum.each(ExAgent.RateLimiter.Postgres.migration_sql(:down, version: 1), &execute/1)
-end
-```
-
-If a run or cooldown reset reports `{:rate_limiter_migration_required, 1}`,
-apply that migration on the Repo's search path. Admission validates the
-same quota tables, columns, indexes and `settled` definition as Doctor before
-granting a permit.
-If SQL 1 is already recorded, reapply the up statements in a new locked host
-migration. They rebuild missing schema objects and restore
+Apply the [unified migration](#upgrade-postgresql-and-roll-out-a-store-format-level)
+on the Repo and search path shared by all participants.
+Admission and Doctor validate the quota tables, columns, indexes and
+`settled` definition.
+If the quota schema is already installed and needs repair after
+`{:rate_limiter_migration_required, 1}`, use the historical
+`ExAgent.RateLimiter.Postgres.migration_sql(:up, version: 1)` statements in
+a locked host migration. They rebuild missing schema objects and restore
 `settled NOT NULL DEFAULT false`. Existing null values become unsettled.
 Check the same Repo using Doctor's `:quota_repo` setting and `--check-quota`.
 An unconfirmed reset still requires reconciliation.
@@ -512,8 +568,8 @@ cooldowns expire before switching admission to shared mode. Start every
 participating limiter with the same database scope, keys and limits.
 Keep existing atom or Registry references on agent definitions and durable
 handoffs. Existing local limiter configurations continue to use FIFO queues.
-The quota migration adds its own tables. Continuation records restore with
-their existing formats. Drain shared traffic before rollback. The down
+The quota tables leave continuation records in their existing format.
+Drain shared traffic before schema rollback. The historical quota down
 migration deletes the quota evidence and cooldowns.
 To observe background settlement retries, subscribe to
 `[:exagent, :rate_limiter, :settlement_retry]`. Custom adapters must make
@@ -531,7 +587,7 @@ from every compatible leaf reports the shortest certified delay in
 `:unknown` when immediate local admission lacks a delay estimate.
 Eligible durable Jobs defer using a schedulable wait. A held claim with
 an unknown wait records `wait_ms: "unknown"` and a null `retry_at` in the
-existing diagnostic. Upgrade readers before writing it.
+existing diagnostic in the Store format level 1 baseline.
 [Fallback quota configuration](models-and-limits.md#fall-back-after-a-confirmed-quota-refusal)
 
 ### Emit explicit model finishes
@@ -576,7 +632,8 @@ existing Store format. [Testing guide](testing.md#record-and-replay-a-stream)
 ### Use stable cassette paths
 
 New cassette writes use v4, including buffered recordings and
-`:record_missing` updates. Upgrade readers before sharing v4 files.
+`:record_missing` updates. Share v4 files with cassette readers supporting
+v4. File cassettes have their own portable format.
 Each request records a path and a 1-based ordinal for that fingerprint
 on the path. Flow and Composition derive the path from the workflow ID,
 version and step ID. Keep those declarations stable to reuse the
@@ -629,8 +686,8 @@ recorded key. Supply one when a historical attempt lacks it. If you pass a key
 explicitly, it must match the recorded key.
 
 Earlier descriptors and intents restore as writes. Keep historical
-definitions available to complete existing approvals. Update readers and
-writers that share the journal together. The Store schema stays the same.
+definitions available to complete existing approvals. The Store format
+level 1 baseline includes the effect descriptors and intents.
 For tools imported from MCP, review the server's read classification before
 granting a retry. [Recovery guide](durability-and-approvals.md#recover-a-declared-tool-effect)
 
@@ -822,8 +879,8 @@ read the result with `wait/3` or `wait_job`.
 
 ### Enable a shared spend budget
 
-- Apply `ExAgent.UsageLimits.Budget.Postgres.migration_sql(:up)` in a host
-  migration to enable the PostgreSQL adapter. Select an authorized tenant
+- Apply the [unified migration](#upgrade-postgresql-and-roll-out-a-store-format-level)
+  on the Repo for the PostgreSQL adapter. Select an authorized tenant
   account when building the agent. Use that account in the trusted definitions
   for C7 restore, including the durable Job resolver.
 - Pass a candidate `ExAgent.UsageLimits.Budget` as `:spend_budget` on the
@@ -919,10 +976,9 @@ referenced by pending continuations. Text agents and JSON tools can omit Ecto.
 
 ### PostgreSQL snapshot headers
 
-Apply Store schema version 2 to each selected snapshots table before enabling
-`Store.list_agent_headers/2`. Rerun `mix exagent.install` and migrate, or add a
-locked migration for the same table and Repo search path used for version 1.
-Set `@table` to your snapshots table. The default is `"exagent_snapshots"`.
+The unified PostgreSQL migration installs the projection used by
+`Store.list_agent_headers/2`. An existing host may already have a migration
+for the historical SQL 2 step. Keep that applied migration source pinned.
 
 ```elixir
 @table "my_snapshots"
@@ -936,15 +992,16 @@ def down do
 end
 ```
 
-The single-task `Store.Postgres.migrate/2` helper installs versions 1, 2, 4, 5 and 6 on a new table. Version 2 builds a
-stored generated revision column and a partial B-tree over physical keys. Allow
+SQL 2 builds a stored generated revision column and a partial B-tree over
+physical keys. Allow
 time and disk space for a locked table rewrite and index build. Existing
 snapshot bytes, revision values and database timestamps stay intact. The
 projection uses revision zero for an old snapshot with no revision field,
 excludes record envelopes and reports an unreadable header as a read error.
-Applying version 2 again is safe. Rolling it back removes the derived objects
-and disables snapshot header reads. Standalone snapshot writes can use version 1.
-For C7 writes and run pages, apply [version 4](#postgresql-continuation-run-headers).
+Applying SQL 2 again is safe. Its historical rollback removes the derived
+objects and disables snapshot header reads. Standalone snapshot writes can
+use SQL 1.
+[Unified migration](#upgrade-postgresql-and-roll-out-a-store-format-level)
 
 Probe the same scoped read before and after the DDL. Use the host's authorized
 workspace and pass its Repo as `repo_config` (or `{Repo, table: "my_snapshots"}`
@@ -987,24 +1044,13 @@ Use the host conversation inventory for continuation-backed chats.
 
 ### Optional PostgreSQL segments
 
-The inline Store reads existing 2.x and 3.0 candidate records with the
-original schema. To enable incremental writes, apply Store schema version 3
-after version 2 using the same table and Repo search path in a locked migration.
-
-```elixir
-def up do
-  Enum.each(ExAgent.Store.Postgres.migration_sql(:up, version: 3, table: @table), &execute/1)
-end
-
-def down do
-  Enum.each(ExAgent.Store.Postgres.migration_sql(:down, version: 3, table: @table), &execute/1)
-end
-```
+The unified migration includes the SQL 3 segment columns and indexes.
+Both Store descriptors read inline records from 2.x and earlier 3.0
+candidates as well as segmented rows.
 
 Set `store: {ExAgent.Store.Postgres, {MyApp.Repo, table: @table, segments: true}}`
-on every owner and reader of the table. For durable Jobs, apply version 3
-to `exagent_snapshots` and pass `segments: true` to
-`use ExAgent.Jobs.Durable`. Put the segmented descriptor in the host's
+where the writer should use fragments. For durable Jobs, pass `segments: true`
+to `use ExAgent.Jobs.Durable`. Put the segmented descriptor in the host's
 `:exagent_doctor` configuration and repeat the
 [Doctor probe](#postgresql-snapshot-headers).
 
@@ -1016,26 +1062,19 @@ The version 3 migration rejects preexisting segment columns with
 other types. Correct an incompatible layout in a host migration before
 enabling fragmented writes.
 
-Coordinate the switch across replicas before enabling writes. Verify the
-deployed descriptor of every replica. In a disposable scope, have each
+Use a disposable scope and have a segmented
 writer call `Store.save_agent_snapshot/2` with a probe of at least 8 KiB of
 payload. Check that its root has nonempty `segment_refs`. Read the probe through each replica using
 `Store.load_agent_snapshot/2` and compare its contents. For a C7 table, use
 a test continuation and read it with `ExAgent.Continuation.get/3`. Pass
-`diagnostics: true` to compare the stored journal. Doctor checks the schema.
-The round trip checks that readers and writers use the same layout.
+`diagnostics: true` to compare the stored journal.
 
-An inline descriptor that encounters a segmented body returns
-`{:error, {:store_option_required, :segments, true}}`, including through
-`Jobs.Durable.status/2` and `wait/3`. Switch the descriptor
-to `segments: true` before retrying the read or mutation. The segmented
-Store reads earlier inline rows and can convert each row on its next
-successful write. Include the complete table in backup and restore.
-Readers can assemble v3 journals written before or after the history
-fragment boundary change with the same descriptor.
-Keep the segmented configuration for reads until each segmented row has
-been retired by its usual retention policy or replaced by a small inline
-snapshot. The version 3 down migration checks that condition under a table lock.
+A successful write can convert a row to the writer's layout under the
+same root lock. A writer switching to inline removes its old references in
+the same transaction. Include the complete table in backup and restore.
+Before using the historical SQL 3 down migration, retire fragmented rows
+through their usual retention policy or rewrite them inline. The migration
+checks for remaining fragments under a table lock.
 
 ### Use independent continuation deadlines
 
@@ -1052,10 +1091,10 @@ in `RunError.reason` and use `:recover_continuation_lease` from `RunError.hint`.
 Read the current claim and recover it once the Store's clock reaches its
 persisted horizon. Keep explicit reconciliation of unconfirmed effects.
 
-Drain active owners and switch all C7 readers and writers together. The
-bundled PostgreSQL Store uses the existing table and a small lease row keyed
-to the journal. Earlier records and data-only claim tokens with an absolute
-`lease_until` keep their original horizons and replay rules.
+The bundled PostgreSQL Store uses a small lease row keyed to the journal.
+This projection is part of the Store format level 1 baseline. Earlier
+records and data-only claim tokens with an absolute `lease_until` keep
+their original horizons and replay rules.
 
 A custom Store that implements the internal C7 interface applies
 `Continuation.Transition.apply_encoded/5` under its clock and write
@@ -1072,27 +1111,11 @@ to close an interrupted Server turn and reconcile any tool effects.
 
 ### PostgreSQL continuation run headers
 
-Apply Store schema version 4 to every table used for C7 writes or
-`Continuation.list_runs/2`, including the durable Jobs table's companion
-`exagent_snapshots`. Apply version 2 first. For segmented tables, use the same
-`segments: true` descriptor as the writers and apply version 3 as usual.
-Use the same table and Repo search path in a locked migration.
-If you used `mix exagent.install`, rerun it with the same Repo and table
-options to generate the version 4 migration.
-
-```elixir
-def up do
-  Enum.each(ExAgent.Store.Postgres.migration_sql(:up, version: 4, table: @table), &execute/1)
-end
-
-def down do
-  Enum.each(ExAgent.Store.Postgres.migration_sql(:down, version: 4, table: @table), &execute/1)
-end
-```
-
-Drain old writers for the upgrade. After the DDL commits, run the backfill
-with the upgraded package and the Repo running. Pass the same Repo or
-`{Repo, options}` used in the Store descriptor.
+The unified migration installs the SQL 4 projection used for C7 writes
+and `Continuation.list_runs/2`, including on `exagent_snapshots` for durable
+Jobs. After the DDL commits on an existing table, backfill missing
+projections with the Repo running. Pass the same Repo or `{Repo, options}`
+used in the Store descriptor. Rebuilding writes headers at the active level.
 
 ```elixir
 :ok = ExAgent.Store.Postgres.rebuild_run_headers(repo_config)
@@ -1115,7 +1138,7 @@ writers for a complete migration check.
 - A missing column or missing or invalid index returns
   `{:error, {:store_migration_required, 4}}` from C7 writes, run pages and header
   maintenance. Doctor reports `details.reason: "store_migration_required"`
-  with `details.version: 4`. Apply version 4 to the configured table. Repair
+  with `details.version: 4`. Apply the unified migration to the configured table. Repair
   an existing invalid index before rerunning the check. If Server has a
   pending checkpoint, rebuild existing headers and retry `Server.checkpoint/2`.
 - A journal without its header returns `{:error, :run_header_missing}` from
@@ -1125,8 +1148,9 @@ writers for a complete migration check.
   with the same namespace and logical ID. Each ID is bounded by the 512-byte
   C7 limit. Run the backfill to rebuild the header.
 
-Rolling back version 4 drops the derived column and index. Apply version 4
-again and rebuild before resuming writers that maintain the projection.
+Rolling back a historical SQL 4 migration drops the derived column and
+index. Restore the migration and rebuild before resuming writes that
+maintain the projection.
 
 ETS commits the header in the owned table. Run pages read it directly.
 They skip keys deleted during the read. If you import older ETS rows,
@@ -1137,28 +1161,16 @@ recovery continue to use the journal formats from 2.x and earlier 3.0 candidates
 
 ### PostgreSQL turn admission receipts
 
-Apply Store schema version 5 to each table used by a PostgreSQL C7 Server
-that accepts keyed turns or Jobs notices. Rerun `mix exagent.install` with
-the existing Repo and table options, or use the following in a locked Ecto
-migration.
-
-```elixir
-def up do
-  Enum.each(ExAgent.Store.Postgres.migration_sql(:up, version: 5, table: @table), &execute/1)
-end
-
-def down do
-  Enum.each(ExAgent.Store.Postgres.migration_sql(:down, version: 5, table: @table), &execute/1)
-end
-```
+The unified migration includes SQL 5 for a PostgreSQL C7 Server that
+accepts keyed turns or Jobs notices.
 
 Run Doctor with `--check-store` against the running Repo. It checks the receipt
 columns, expiry index and cascading reference without reading receipts.
 Receipt operations return `{:error, {:store_migration_required, 5}}` if the
 columns are missing.
 
-Switch all owners of the table together. The Store reads v1 and v2 admission
-journals directly. Its first mutation for a conversation moves live receipts
+Indexed admission receipts are part of the Store format level 1 baseline.
+The Store reads v1 and v2 admission journals directly. Its first mutation for a conversation moves live receipts
 into individual rows and commits the watermark in the same transaction.
 Include the whole table in backups. The version 5 down migration rejects
 tables that hold indexed receipts or their watermarks.
@@ -1243,7 +1255,7 @@ or `Jobs.Durable.tools/2` for the originating scope in the agent's tools so
 the model can call `job_status` with the notice's `job_id` to retrieve the
 retained result. `Jobs.notification/1` formats metadata only. Older tagged user
 messages restore as user text because their origin cannot be inferred from
-their contents. Upgrade readers before storing the new `job_notice_v1` part.
+their contents. `job_notice_v1` is part of the Store format level 1 baseline.
 
 Hosts that copied the earlier LiveView or Oban macros can migrate their
 authorization and presentation logic to the generated chat and resume worker.
@@ -1408,31 +1420,20 @@ to finish running turns and confirm queued cancellations.
 
 ### Index PostgreSQL recovery candidates
 
-Apply Store migration 6 on each table scanned by `Continuation.Recovery`.
-On an existing table, upgrade writers first so they store the lease
-projection with each claim. Run the updated `Store.Postgres.rebuild_run_headers/1`
-to verify version 4 headers and backfill missing projections for inline and
-segmented claims. Existing renewed horizons take precedence. Apply version 6
-using the Store's Repo and table name. It verifies projection coverage under
-a table write lock and builds a partial index. Allow time for the lock and
+The unified migration builds the SQL 6 index scanned by
+`Continuation.Recovery`. It verifies lease projection coverage under a
+table write lock. On existing Stores with SQL 4 applied, run
+`Store.Postgres.rebuild_run_headers/1` to seed missing projections for
+inline and segmented claims before applying the unified migration.
+Existing renewed horizons take precedence. Allow time for the lock and
 index build.
-
-```elixir
-def up do
-  Enum.each(ExAgent.Store.Postgres.migration_sql(:up, version: 6, table: @table), &execute/1)
-end
-
-def down do
-  Enum.each(ExAgent.Store.Postgres.migration_sql(:down, version: 6, table: @table), &execute/1)
-end
-```
 
 Run Doctor with `--check-run-headers --check-recovery` on the running Repo
 before enabling the sweeper. A missing recovery index returns
 `{:error, {:store_migration_required, 6}}` from `Recovery.sweep/2`.
-If `store.recovery` reports version 6 after migration, upgrade older
-writers, rerun the header backfill, and apply version 6 if the index is missing.
-Rollback drops the index and its scope function. Existing lease projections
+If `store.recovery` reports version 6 after migration, rerun the header
+backfill and inspect the index. A historical SQL 6 rollback drops the index
+and its scope function. Existing lease projections
 remain readable and are cleaned up when their claims end. ETS maintains its
 index in the Store owner. For an imported ETS table, rebuild its run headers.
 [Run header migration](#postgresql-continuation-run-headers)
@@ -1456,10 +1457,10 @@ To configure a custom `Continuation.Recovery` policy, pass the result of
 
 An initial spend refusal with `:unknown` delay now writes a scheduled
 `:ready` receipt when the writer can certify effect-free preparation.
-Pause the affected job queues and upgrade their C7 readers and writers
-before resuming deliveries. Previous held receipts with a null `retry_at`
-remain readable. Inspect their preparation and use the existing operator
-recovery procedure before waking them.
+The scheduled receipt is part of the Store format level 1 baseline.
+Previous held receipts with a null `retry_at` remain readable. Inspect
+their preparation and use the existing operator recovery procedure
+before waking them.
 [Jobs recovery and shutdown](recipes/continuation-jobs.md#recover-a-job-after-node-loss)
 
 ### Deploy versioned definitions and recovery policies
@@ -1478,11 +1479,8 @@ Omit the top-level `:decide` option. The built-in policy remains
 `Policy.default/1` and accepts a catalogue or resolver functions.
 Existing explicit agent and codec bindings can keep using the same API.
 
-Update ExAgent readers and writers together for the header format change.
-Old releases cannot decode header v2 or adoption receipts. Run
-`Jobs.Durable.migration_sql/0` on the Jobs Repo before starting the new
-workers. Its idempotent SQL adds the delivery diagnostic column. Keep
-the column during application rollbacks. Use
+The unified migration adds the Jobs delivery diagnostic column. Keep the
+column during application rollbacks. Use
 `Store.Postgres.rebuild_run_headers/1` on each configured table or
 `Store.ETS.rebuild_run_headers/1` on the owned table to classify legacy
 headers. The projection uses the existing SQL column and scoped index.
@@ -1677,10 +1675,9 @@ endpoint and principal references. Stdio uses its own revision selection.
 
 For peer forms, accept `DeferredCall.kind == :input` and pass the responses
 as `{:input, responses}` to `Continuation.supply_result/4`. Resume with the
-returned reference after the inbox is settled. Upgrade all continuation
-readers before enabling runs that write input-round plans. They use
-`retry_version: 2` and a `supply_input` receipt. The new reader accepts
-existing records. SQL stays at version 6.
+returned reference after the inbox is settled. The journal records the
+form, optional opaque `requestState`, `retry_version: 2` and a `supply_input`
+receipt. The same SQL 6 layout stores these records.
 
 To serve approval on a July Plug, configure the server's `:mrtr_approval`
 with the same MAC key and atomic Store on every replica. Start OAuth
@@ -1692,11 +1689,10 @@ integration with `ExAgent.MCP.OAuth.metadata_urls/1` and
 ### Apply the wave 29 QA fixes
 
 - **MRTR approvals.** Decode HTTP 400 with JSON-RPC `-32040` as a rejected
-  answer. `error.data.scope` identifies the 256-receipt principal quota or
-  the 1,024-receipt endpoint ceiling. Receipts expire with their signed
-  states. Upgrade each Plug replica sharing the endpoint to apply the two
-  limits across the fleet. Previously consumed states still reject replay
-  and their live receipts count toward the endpoint ceiling until expiry.
+  answer. `error.data.scope` identifies the active quota. The limit is 256
+  live receipts per principal and 1,024 per endpoint.
+  Earlier receipts still reject replay and count toward the endpoint ceiling
+  until their signed states expire.
   [Stateless approvals](mcp.md#approve-a-stateless-mcp-tool)
 - **OAuth.** `MCP.OAuth.validate_metadata/2` can return `{:error, :pkce_unsupported}`.
   Proceed with authorization only after validation succeeds. Configure the
@@ -1708,7 +1704,8 @@ integration with `ExAgent.MCP.OAuth.metadata_urls/1` and
   settle the tool locally, or `Continuation.decide/4` with `:cancel` to end
   the run. [MCP form round trip](mcp.md#answer-a-form-in-an-mcp-continuation)
 - **Catalog lock.** The v2 definition fingerprint includes root settings
-  and assigns new derived references. Keep deployed definitions and their
+  and assigns new derived references in the existing C7 reference fields.
+  Keep deployed definitions and their
   exact references from `priv/exagent/catalog.lock` in the catalogue
   beside the new active reference. Keep their original settings because
   the v1 digest cannot verify those settings. Run `mix exagent.catalog.lock`
@@ -2014,9 +2011,9 @@ display the job state from `Durable.status/2`.
 Held claims report the refusal and need authorized C7 recovery. Apply
 quota SQL 1 if `Job.diagnostic.type` is `"rate_limiter_migration_required"`.
 Inspect the record and host callbacks, recover the expired claim, then wake
-the same ID if repeating preparation is safe. Upgrade C7 readers before
-enabling these writes. The new reader accepts the earlier `job_refusal`
-shape, and the Job admission schema and arguments work as-is.
+the same ID if repeating preparation is safe. These diagnostic writes are
+part of the Store format level 1 baseline. Readers accept the earlier
+`job_refusal` shape and the existing Job admission arguments.
 [Quota handling in the Oban worker](recipes/continuation-jobs.md#handle-provider-quota-refusals)
 
 ### Declare a TestModel profile
@@ -2095,9 +2092,9 @@ Pass the ordered list of `%{id: id, input: json}` items to `Flow.run/3`.
 The template's ID keys `:step_options`. The item IDs key results, retry
 paths and cassette routes. Map flows default to `:collect`.
 
-Upgrade all readers of a shared Store before writing map flows. They use a
-version 2 binding and a manifest in Frame 11. Existing Frame 11 bindings
-and records restore as before. The Store needs no SQL or data conversion.
+Map flows use a version 2 binding and a manifest in Frame 11, both part of
+the Store format level 1 baseline. Existing Frame 11 bindings and records
+restore in place.
 [Manifest example](coordination.md#run-a-flow-over-a-manifest)
 
 #### Recover or close a lost workflow model request
@@ -2116,9 +2113,9 @@ with the confirmed steps and marks unfinished started steps `:cancelled`.
 Archive any needed evidence before explicitly pruning the terminal.
 
 Existing Frame 10 and Frame 11 records keep their schemas and restore
-without SQL or data conversion. Upgrade all readers before closing a
-workflow with a retained uncertain model intent. Older readers reject
-that terminal journal. [Recovery example](coordination.md#recover-a-workflow-after-an-owner-crash)
+in place. The Store format level 1 baseline includes workflow terminals
+that retain uncertain model intents.
+[Recovery example](coordination.md#recover-a-workflow-after-an-owner-crash)
 
 #### Retry a lost Flow branch request
 
@@ -2128,9 +2125,9 @@ Pass the model effect's binding to `retry_effect/4` with
 Confirmed work and its accounting stay in the same workflow.
 Callers that previously treated all workflow retries as
 `:unsupported_operation` can use this path for model intents in Flow.
-Upgrade all readers before using it. The existing Frame 11 schema reads
-earlier records and adds optional retry evidence. No SQL migration is
-required. [Retry example](coordination.md#recover-a-workflow-after-an-owner-crash)
+The Frame 11 schema adds optional retry evidence as part of the Store
+format level 1 baseline and reads earlier records.
+[Retry example](coordination.md#recover-a-workflow-after-an-owner-crash)
 
 #### Certify Flow output vetoes
 
@@ -2145,8 +2142,8 @@ When a missing pure declaration blocks certification, Flow returns
 Read `error.hint` for `:flow_output_veto_requires_pure_validators` or
 render `Exception.message(error)` for the instruction.
 
-Upgrade all readers before writing the new veto resolution variant. Existing
-Frame 11 records and the Store schema need no conversion. For a prior failure
+The Store format level 1 baseline includes the veto resolution variant.
+Existing Frame 11 records restore in place. For a prior failure
 with no veto resolution, inspect the journal and recover its expired claim
 with the original binding. If the old chain was pure, it can use the pure
 declaration with the same behavior and `:output_ref`. Flow can evaluate it
@@ -2249,8 +2246,8 @@ Consume `:projection_version` in telemetry and
 projection version, independently of the evaluator version.
 [OTLP callback](testing.md#export-evaluation-logs)
 
-For an existing `exagent_jobs` table, run
-`execute(ExAgent.Jobs.Durable.migration_sql())` in a new host migration.
+For an existing `exagent_jobs` table, apply the
+[unified migration](#upgrade-postgresql-and-roll-out-a-store-format-level).
 The migration adds the reservation index and preserves existing job rows
 and export marks. Upgrade all collectors for the same grading worker
 together. Rename the queue option `:delivery` to `:grading_backend`.
@@ -2333,7 +2330,7 @@ Agent C7 frames with `memory_preload` bind the preload policy even when Memory
 is absent. The policy binds presence, mode, byte limit, priority order and each
 handoff phase. Keep the matching configuration to resume. Use a new host
 definition version for future turns that change the policy or the scope's
-writers. Upgrade C7 readers before writing records with the new field.
+writers. The field is part of the Store format level 1 baseline.
 
 A legacy C7 frame without `memory_preload` can resume after adding Memory if its
 existing definition, tool and policy checks pass. New model requests use the
@@ -2561,11 +2558,10 @@ using its bounded, redacted JSON. The integrated bridge uses
 
 ### Link paused and resumed traces
 
-Upgrade every process that reads or writes the shared C7 Store before enabling
-`OpenTelemetry.new(link_continuations: true)`. Existing records restore with the
-new reader. The opt-in adds an optional `execution.pause_trace` pair to the
-journal JSON. Custom atomic Stores must round-trip it with the rest of the
-record. The same SQL schema supports it in the inline and segmented layouts.
+The Store format level 1 baseline supports the optional `execution.pause_trace`
+pair written by `OpenTelemetry.new(link_continuations: true)`. Earlier records
+restore without the pair. Custom atomic Stores must round-trip it with the rest
+of the journal. The same SQL schema supports it in inline and segmented layouts.
 The claim, cancel and expiry transitions remove the pair. Enable the option on
 both attempts to export a link.
 [Traced attempts](observability.md#link-paused-and-resumed-attempts)
@@ -2657,8 +2653,8 @@ accepted turns, including after restart.
 C7 handoff destinations support their own guardrails. Set
 `Handoff.new(policy: %{"id" => id, "version" => version}, ...)` to version
 a destination independently. Otherwise, version its rules with the root
-continuation's `:policy` reference at every depth. Upgrade all continuation readers before
-enabling destination guards. Earlier Frame 3 records with active runs
+continuation's `:policy` reference at every depth. Destination guards are
+part of the Store format level 1 baseline. Earlier Frame 3 records with active runs
 resume under their original catalog. A Server can restore a settled
 legacy handoff and use the new policy on a fresh turn.
 
@@ -2679,8 +2675,8 @@ use `ExAgent.Chat` or check `payload.stream_checked? === true` on root
 On remount, use its history page with `include_draft: true`. Regenerate the
 chat view to show reviewed drafts while the final guard runs.
 
-Upgrade C7 readers before enabling stream guards. New policy inventories
-include the window limits and can persist a stream veto in Frame 3.
+Stream guards are part of the Store format level 1 baseline. Their policy
+inventories include the window limits and can persist a stream veto in Frame 3.
 Resume active records with their original policy and window settings.
 Enable the stage on the next fresh turn and version changes to its check.
 Older inventories and records retain their existing representation.
@@ -2875,8 +2871,8 @@ from dispatch while it resolves the cancellation.
 
 The admission journal writes v2 on the first confirmed cancellation. It
 continues to read v1 journals as admitted receipts. PostgreSQL uses the
-existing admission row and schema. Upgrade readers before relying on v2
-writes in a shared Store. A custom Store using `turn_admission/4` must
+existing admission row and schema. The Store format level 1 baseline includes
+v2 admission journals. A custom Store using `turn_admission/4` must
 handle the cancellation with the same atomicity as a claim. The bundled
 admission reducer handles both actions under the journal lock.
 
@@ -2939,9 +2935,10 @@ unconfirmed tool or callback.
 
 For an already recovered model-only turn, pass the current record ID and
 revision to `Continuation.decide/4` with `:cancel`. A running Server can
-also close it with `abort_run/3`. Upgrade every reader before writing a
-cancelled agent record with a retained unconfirmed model intent. Earlier
-records restore with the same schema. [Cancellation](runtime-and-events.md#cancel-and-checkpoint)
+also close it with `abort_run/3`. The Store format level 1 baseline includes
+cancelled agent records that retain unconfirmed model intents. Earlier
+records restore with the same schema.
+[Cancellation](runtime-and-events.md#cancel-and-checkpoint)
 
 Treat `{:error, :run_not_active}` from `Server.abort_run/3` as a signal to
 read the turn's outcome. A C7 finish that committed ahead of cancellation
@@ -3000,9 +2997,9 @@ no catalog, resume it with its original definition before enabling one
 for a new run. A mismatch returns `:continuation_handoff_catalog_changed`.
 Update the host definition version for changes to opaque settings and
 callbacks. Pass `Handoff.tool(destination)` when editing an approval.
-Existing records still restore. Upgrade all readers before enabling
-catalogs for C7. Records with handoff metadata require this version of the
-Frame 3 reader. [Persisted handoffs](coordination.md#resume-a-persisted-transfer)
+Frame 3 handoff metadata is part of the Store format level 1 baseline.
+Existing records still restore.
+[Persisted handoffs](coordination.md#resume-a-persisted-transfer)
 
 ### Grant audio on a handoff
 
@@ -3015,9 +3012,9 @@ C7 catalogs without audio grants retain their fingerprints. Existing
 records use the saved grant for each transfer, with an absent grant
 denying audio. A committed transfer retains its saved transcript text,
 including any audio filename rendered by an earlier reader. Finish
-pending runs with their original catalog. Apply
-grant changes on a fresh turn after upgrading all C7 readers. New
-grant-bearing records use the same Frame 3 and PostgreSQL schema.
+pending runs with their original catalog. Apply grant changes on a fresh
+turn. The Store format level 1 baseline includes the grant-bearing Frame 3
+records.
 [Audio handoff setup](coordination.md#share-audio-with-a-destination)
 
 ### Preserve non-token media usage
@@ -3090,9 +3087,9 @@ and zero-based leaf in traversal order. The top-level `provider` stays
 `nil` on these admission errors.
 
 Use `share_file_references: true` to allow forwarding to an authorized
-destination. Upgrade history and C7 readers before writing these parts or
-grant-bearing transfers. Records without the new grant keep their catalog
-identity, and the PostgreSQL schema stays the same. Resume an open C7 run
+destination. Hosted-file parts and grant-bearing transfers are part of the
+Store format level 1 baseline. Records without the new grant keep their
+catalog identity. Resume an open C7 run
 with its original catalog. [Reference setup](models-and-limits.md#attach-a-provider-hosted-pdf-to-a-gemini-turn)
 
 ## Older upgrades
@@ -3276,8 +3273,8 @@ With a Store, positive completion acknowledgement follows a confirmed save.
 Retry `Server.checkpoint/1` or `Session.checkpoint/1` to save that same transition;
 do not run the prompt, tool or state-change callback again.
 
-Applications provide their Repo/database lifecycle for `Store.Postgres` and run
-`Store.Postgres.migrate/1`. A typed Session supplies `shared_state_codec:` on
+Applications provide their Repo and database lifecycle for `Store.Postgres`
+and apply the unified migration. A typed Session supplies `shared_state_codec:` on
 every start; stored bytes cannot choose its module. Keep encoding/decoding pure.
 
 Persisted approval uses a stable execution ID, scoped Store, trusted versioned

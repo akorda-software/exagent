@@ -68,13 +68,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   erase durable online grades by evaluated run. `Retention.inventory/2`
   pages retained run IDs, Job IDs, result references and provider copies.
   Provider rows carry the IDs for host-led deletion. An optional finite
-  tombstone TTL starts after local cleanup. Doctor can warn about Files
+  tombstone TTL starts after local cleanup. Generation-bound tombstones
+  use the existing PostgreSQL schema.
+  Doctor can warn about Files
   API and saved response retention. Custom Store adapters with subject
   erasure need the updated candidate callback.
   [Migration](guides/migration.md#erase-a-conversation-by-subject)
 
-- QA-w29a scopes live MRTR approval receipts by principal with an endpoint
-  ceiling and a retryable `-32040` capacity rejection. OAuth metadata must
+- QA-w29a scopes live MRTR approval receipts by principal. Capacity
+  rejection returns retryable `-32040`. OAuth metadata must
   advertise PKCE S256. C7 MCP input rounds accept form responses or can
   settle locally as denied or not executed. Agent fingerprints include
   root settings and the deployment lock reads prior fingerprints. Each
@@ -103,6 +105,20 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   OpenTelemetry can opt in to the draft returned-tier attribute.
   [Migration](guides/migration.md#configure-provider-pricing-options)
 
+- `ExAgent.Migration` installs the bundled PostgreSQL adapters through one
+  pinned, repeatable migration. Install generates it, `mix exagent.upgrade`
+  adds it to existing hosts, and Doctor reports the pending schema version.
+  Existing migration files keep their historical helpers. The unified
+  migration includes the tool-result schema.
+- Stores can cap writes at a shared format level during a rolling deploy.
+  Level 1 covers the full 3.0.0 format for new and enrolled tables.
+  3.0 writes approval and run header v2 and reads both v1 and v2.
+  PostgreSQL's `segments: true` controls the write layout. Both
+  descriptors read inline and fragmented rows. When a future release adds
+  a level, `Store.finalize_format/2` can advance the table and store an
+  audit receipt. Readers diagnose a format newer than their binary.
+  [Migration](guides/migration.md#upgrade-postgresql-and-roll-out-a-store-format-level)
+
 - ReqLLM accepts the default empty tool parameter schema (`%{}`) as an
   open object inside the required arguments envelope.
   [Migration](guides/migration.md#declare-closed-tools-explicitly)
@@ -116,14 +132,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - `Permissions` can match validated text arguments with globs. C7 retains
   argument rules in its permission floor across resumes. Explicit approval
   rules publish a reference in the request and event. Existing journals
-  still restore. Upgrade readers before writing the new formats.
+  still restore.
   [Migration](guides/migration.md#adopt-argument-based-permission-rules)
 
 - Candidate `:command`, `:url` and `:path` permission predicates compare argv,
   HTTP origins and path segments, or absolute filesystem paths. A supplied
-  malformed operand denies the call. C7 writes policy format 3 only for
-  comparator rules. Rule and catalog fingerprints include canonical data.
-  Upgrade readers before enabling comparator writers in a shared Store.
+  malformed operand denies the call. C7 writes policy format 3 for
+  comparator rules. Rule and catalog
+  fingerprints include canonical data.
   [Migration](guides/migration.md#use-structured-permission-comparators)
 
 - The candidate `ExAgent.Retention.erase/3` drains a scoped conversation,

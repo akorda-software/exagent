@@ -84,7 +84,10 @@ if Code.ensure_loaded?(Ecto) do
       }
     end
 
-    @doc "Versioned SQL statements for the host's Ecto migration. Rolling down deletes all stored results."
+    @doc """
+    Statements retained for existing host migrations. For new migrations use
+    `ExAgent.Migration`. Rolling down deletes all stored results.
+    """
     @spec migration_sql(:up | :down, keyword()) :: [String.t()]
     def migration_sql(:up, version: 1) do
       [

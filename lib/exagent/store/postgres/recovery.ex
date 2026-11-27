@@ -14,7 +14,7 @@ defmodule ExAgent.Store.Postgres.Recovery do
   # The index holds the small lease rows and ready or uncertain root headers.
   # Both types use one ordered range per namespace. Journal bodies stay
   # outside the index.
-  def scan(repo, table, namespace, limit, position, include_ready?, segments?, clock) do
+  def scan(repo, table, namespace, limit, position, include_ready?, clock) do
     {at, root_key} = RecoveryIndex.start(position, include_ready?)
     key = if at >= 0, do: Leases.key(root_key), else: root_key
     scope = :crypto.hash(:sha256, Jason.encode!(namespace))
@@ -46,7 +46,7 @@ defmodule ExAgent.Store.Postgres.Recovery do
         {:error, {:store_migration_required, 6}}
 
       {:ok, %{rows: [[now, true, nil, nil, nil, nil]]}} ->
-        RecoveryIndex.page([], namespace, limit, now, segments?)
+        RecoveryIndex.page([], namespace, limit, now)
 
       {:ok, %{rows: [[now, true, _, _, _, _] | _] = rows}} ->
         rows =
@@ -55,7 +55,7 @@ defmodule ExAgent.Store.Postgres.Recovery do
             [^now, true, at, key, _, issue] -> {at, key, {:lease_issue, issue}}
           end)
 
-        RecoveryIndex.page(rows, namespace, limit, now, segments?)
+        RecoveryIndex.page(rows, namespace, limit, now)
 
       {:error, %{__struct__: Postgrex.Error, postgres: %{code: :undefined_function}}} ->
         {:error, {:store_migration_required, 6}}

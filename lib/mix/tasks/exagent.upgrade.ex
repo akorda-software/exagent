@@ -1,0 +1,47 @@
+if Code.ensure_loaded?(Igniter) do
+  defmodule Mix.Tasks.Exagent.Upgrade do
+    use Igniter.Mix.Task
+    @shortdoc "Generate the next ExAgent PostgreSQL migration"
+    @moduledoc stability: :candidate
+    @moduledoc """
+    Generate the pinned migration for this ExAgent release.
+
+    **Stability — Candidate.**
+
+        mix exagent.upgrade --dry-run
+        mix exagent.upgrade --yes
+
+    Use `--repo MODULE` to select among multiple Repos. Pass the Store's
+    `--table NAME` and Memory's `--memory-table NAME` for custom layouts.
+    Repeat the command safely when the migration file is already present.
+    Apply the generated file with the host's ordinary Ecto migration command.
+    """
+
+    @impl Mix.Task
+    def run(argv), do: ExAgent.Install.check_task_result(super(argv))
+
+    @impl true
+    def info(_, _),
+      do: %Igniter.Mix.Task.Info{
+        group: :exagent,
+        positional: [],
+        schema: [repo: [:string, :keep], table: [:string, :keep], memory_table: [:string, :keep]]
+      }
+
+    @impl true
+    def igniter(igniter), do: ExAgent.Install.upgrade(igniter)
+  end
+else
+  defmodule Mix.Tasks.Exagent.Upgrade do
+    use Mix.Task
+    @moduledoc stability: :candidate
+    @moduledoc """
+    Generate the next ExAgent PostgreSQL migration with optional Igniter.
+
+    **Stability — Candidate.**
+    """
+
+    @impl true
+    def run(_), do: Mix.raise(~s(Add {:igniter, "~> 0.8", only: [:dev]} and retry.))
+  end
+end

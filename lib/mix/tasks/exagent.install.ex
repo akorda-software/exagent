@@ -16,7 +16,7 @@ if Code.ensure_loaded?(Igniter) do
     - `--repo MODULE` selects the PostgreSQL Ecto Repo.
     - `--pubsub MODULE` selects the Phoenix PubSub server.
     - `--table NAME` sets the snapshot table. The default is `exagent_snapshots`.
-    - `--result-store` generates the PostgreSQL tool-result migration.
+    - `--result-store` is accepted for existing scripts. The unified PostgreSQL migration includes tool results.
     """
 
     @impl Mix.Task

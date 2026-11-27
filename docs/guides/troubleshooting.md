@@ -48,7 +48,10 @@ owners, the Conversations registry, the ETS table owner and registered SQL
 Repos. For PostgreSQL, add `"--check-store"` to verify the snapshot schema
 and the SQL 4 column and index through the running Repo. A Store with
 `segments: true` also checks the fragment columns and the cascading reference.
-These checks use the supplied descriptor and read no stored bodies.
+These checks use the supplied descriptor and read no conversation bodies.
+`store.migration` reports a pending unified migration and `store.format`
+reports the active write level and the binary's reader level.
+[Store rollout](migration.md#upgrade-postgresql-and-roll-out-a-store-format-level)
 `store.postgres` reports `store_migration_required` with version 4 when
 the C7 schema is missing.
 [Snapshot headers](migration.md#postgresql-snapshot-headers) ·

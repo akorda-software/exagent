@@ -2,6 +2,7 @@ defmodule ExAgent.Continuation.Approval do
   @moduledoc false
   alias ExAgent.Permissions
   alias ExAgent.Continuation.Record
+  alias ExAgent.Store.Format
   alias ExAgent.Tool.JSON
 
   @binding ~w(approval_version id run_id call_id tool_name args schema_hash definition policy requested_revision)
@@ -9,11 +10,14 @@ defmodule ExAgent.Continuation.Approval do
 
   @default_denial "The reviewer denied this tool call."
   @max_message_bytes 4096
+  @version 2
 
   def new(attributes) do
     with {:ok, attributes} when is_map(attributes) <- JSON.normalize(attributes),
-         version = if(Map.has_key?(attributes, "permission_rule"), do: 2, else: 1),
-         binding = Map.put(attributes, "approval_version", version),
+         binding =
+           attributes
+           |> Map.put_new("permission_rule", nil)
+           |> Map.put("approval_version", @version),
          true <- binding?(binding),
          {:ok, hash} <- Record.digest(binding) do
       {:ok, Map.merge(binding, %{"payload_hash" => hash, "decision" => nil})}
@@ -24,6 +28,17 @@ defmodule ExAgent.Continuation.Approval do
 
   def bind_rule(attributes, nil), do: attributes
   def bind_rule(attributes, rule), do: Map.put(attributes, "permission_rule", rule)
+
+  def matches_binding?(approval, attributes) do
+    saved = Map.take(approval, ~w(approval_version requested_revision permission_rule))
+
+    with {:ok, binding} <- JSON.normalize(Map.merge(attributes, saved)),
+         true <- binding?(binding) do
+      Record.digest(binding) == {:ok, approval["payload_hash"]}
+    else
+      _ -> false
+    end
+  end
 
   def valid?(approval) when is_map(approval) do
     keys = binding_keys(approval)
@@ -40,6 +55,21 @@ defmodule ExAgent.Continuation.Approval do
     do: Enum.all?(approvals, fn {id, approval} -> valid?(approval) and approval["id"] == id end)
 
   def collection?(_), do: false
+
+  def read_versions(approvals) when is_map(approvals) do
+    Enum.reduce_while(approvals, :ok, fn
+      {_, %{"approval_version" => version}}, :ok ->
+        case Format.read_version(:approval, version, @version) do
+          :ok -> {:cont, :ok}
+          {:error, _} = error -> {:halt, error}
+        end
+
+      _, :ok ->
+        {:cont, :ok}
+    end)
+  end
+
+  def read_versions(_), do: :ok
 
   def pending_count(progress) do
     case Map.get(progress, "approvals", %{}) do
@@ -95,7 +125,7 @@ defmodule ExAgent.Continuation.Approval do
   def decision(action, actor_id, at, extra) when extra == %{},
     do: {:ok, %{"action" => action, "actor_id" => actor_id, "at" => at}}
 
-  defp binding_keys(%{"approval_version" => 2}), do: ["permission_rule" | @binding]
+  defp binding_keys(%{"approval_version" => @version}), do: ["permission_rule" | @binding]
   defp binding_keys(_), do: @binding
 
   defp binding?(b) do
@@ -108,8 +138,8 @@ defmodule ExAgent.Continuation.Approval do
 
   defp rule_binding?(%{"approval_version" => 1}), do: true
 
-  defp rule_binding?(%{"approval_version" => 2, "permission_rule" => rule}),
-    do: Permissions.rule_ref?(rule)
+  defp rule_binding?(%{"approval_version" => @version, "permission_rule" => rule}),
+    do: is_nil(rule) or Permissions.rule_ref?(rule)
 
   defp rule_binding?(_), do: false
 

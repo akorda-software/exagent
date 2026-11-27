@@ -2033,6 +2033,8 @@
          {:function, :capabilities, 1, [stability: :stable, arities: [1]]},
          {:function, :delete_agent_snapshot, 2, [stability: :stable, arities: [2]]},
          {:function, :delete_session_snapshot, 2, [stability: :stable, arities: [2]]},
+         {:function, :finalize_format, 2, [stability: :candidate, arities: [2]]},
+         {:function, :format_level, 1, [stability: :candidate, arities: [1]]},
          {:function, :list_agent_headers, 2, [stability: :stable, arities: [1, 2]]},
          {:function, :list_agent_snapshots, 1, [stability: :stable, arities: [1]]},
          {:function, :load_agent_snapshot, 2, [stability: :stable, arities: [2]]},
@@ -2142,6 +2144,7 @@
          {"duplicate_tool_name", :stable},
          {"estimated_accounting_requires_request_limit", :stable},
          {"execution_failed", :stable},
+         {"format_level_required", :candidate},
          {"guardrail_tripped", :stable},
          {"handoff_refused", :stable},
          {"incomplete_response", :stable},
@@ -2188,6 +2191,7 @@
          {"tool_requires_deferral", :stable},
          {"tool_retries_exhausted", :stable},
          {"unsupported", :stable},
+         {"unsupported_store_format", :candidate},
          {"usage_limit_exceeded", :stable},
          {"worker_exit", :stable},
          {"workflow_failed", :stable}
@@ -2315,7 +2319,7 @@
          stored_responses: [:boolean, :keep]
        ],
        candidate_variants: [:catalog_checks, :mcp_lock_check, :model_lifecycle,
-        :provider_redirect, :provider_retention, :service_tier_retirement]
+        :provider_redirect, :provider_retention, :service_tier_retirement, :store_upgrade]
      ]},
     {Mix.Tasks.Exagent.Gen.Live, []},
     {Mix.Tasks.Exagent.Install, []}

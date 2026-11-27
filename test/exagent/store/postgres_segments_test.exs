@@ -249,19 +249,9 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
              Continuation.decide(segmented, request, :approve, opts)
 
     assert length(fragments(c, key(namespace, :agent, "tree"))) > 1
-    wrong_layout = {:error, {:store_option_required, :segments, true}}
-    assert ^wrong_layout = Store.load_record(inline, :agent, "tree")
-    assert ^wrong_layout = Continuation.get(inline, "tree")
-    assert ^wrong_layout = Continuation.list_runs(inline)
-
-    assert ^wrong_layout =
-             Store.transition(
-               inline,
-               :agent,
-               "tree",
-               approved["revision"],
-               Fixture.command("cancel")
-             )
+    assert {:ok, ^approved} = Store.load_record(inline, :agent, "tree")
+    assert {:ok, %{status: :approved}} = Continuation.get(inline, "tree")
+    assert {:ok, %{items: [%{id: "tree"}]}} = Continuation.list_runs(inline, status: :approved)
 
     {agent, config} = Published.tree(self(), segmented)
 
@@ -335,6 +325,14 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
     sql("UPDATE #{c.table} SET data = $2 WHERE key = $1", [fragment, body])
     assert :ok = Store.Postgres.verify_run_headers(config)
     assert {:ok, ^record} = Store.load_record(store, kind, id)
+
+    inline = Store.scoped(c.inline, namespace)
+
+    assert {:ok, %{record: %{"revision" => 2} = cancelled}} =
+             Store.transition(inline, kind, id, 1, Fixture.command("cancel"))
+
+    assert [] = fragments(c, physical)
+    assert {:ok, ^cancelled} = Store.load_record(store, kind, id)
   end
 
   test "a missing SQL 4 index blocks lists and C7 mutations even with a valid header", c do
@@ -398,27 +396,24 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
     assert {:ok, %{items: [%{agent_id: "chat", revision: 1}]}} = Store.list_agent_headers(a)
 
     inline = Store.scoped(c.inline, "a")
-    wrong_layout = {:error, {:store_option_required, :segments, true}}
     assert {:ok, %{items: [%{agent_id: "chat", revision: 1}]}} = Store.list_agent_headers(inline)
-    assert ^wrong_layout = Store.load_agent_snapshot(inline, "chat")
-    assert ^wrong_layout = Store.list_agent_snapshots(inline)
-    assert ^wrong_layout = Store.save_agent_snapshot(inline, successor)
-    assert ^wrong_layout = Store.delete_agent_snapshot(inline, "chat")
+    assert {:ok, ^successor} = Store.load_agent_snapshot(inline, "chat")
+    assert {:ok, [^successor]} = Store.list_agent_snapshots(inline)
 
     for stmt <- Store.Postgres.migration_sql(:down, version: 3, table: c.table) do
       assert {:error, %Postgrex.Error{}} = TestRepo.query(stmt, [], log: false)
     end
 
-    cleared = Snapshot.new(agent_id: "chat", history: [], revision: 2)
-    assert :ok = Store.save_agent_snapshot(a, cleared)
+    kept_inline = %{successor | revision: 2}
+    assert :ok = Store.save_agent_snapshot(inline, kept_inline)
     assert [] = fragments(c, a_key)
     assert {:ok, ^first} = Store.load_agent_snapshot(b, "chat")
     assert fragments(c, b_key) === other_fragments
 
-    assert :ok = Store.delete_agent_snapshot(b, "chat")
+    assert :ok = Store.delete_agent_snapshot(Store.scoped(c.inline, "b"), "chat")
     assert [] = fragments(c, b_key)
     migrate(c, :down)
-    assert {:ok, ^cleared} = Store.load_agent_snapshot(Store.scoped(c.inline, "a"), "chat")
+    assert {:ok, ^kept_inline} = Store.load_agent_snapshot(inline, "chat")
   end
 
   test "snapshot CAS accepts escaped NUL data in inline and fragmented snapshots", c do
@@ -646,8 +641,7 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
     assert :ok = Store.save_session_snapshot(c.segmented, snapshot)
     assert {:ok, ^snapshot} = Store.load_session_snapshot(c.segmented, "table")
 
-    assert {:error, {:store_option_required, :segments, true}} =
-             Store.load_session_snapshot(c.inline, "table")
+    assert {:ok, ^snapshot} = Store.load_session_snapshot(c.inline, "table")
 
     assert :ok =
              Store.save_session_snapshot(c.segmented, %{
@@ -787,23 +781,18 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
     assert is_list(refs) and length(refs) > 1
 
     inline = %{jobs | segments: false}
-    wrong_layout = {:error, {:store_option_required, :segments, true}}
-    assert ^wrong_layout = Durable.status(inline, id)
-    assert ^wrong_layout = Durable.wait(inline, id, 5_000)
-    assert ^wrong_layout = Durable.retire_start(inline, id)
-    assert ^wrong_layout = Durable.prune(inline, id)
+    assert {:ok, %{status: :succeeded}} = Durable.status(inline, id)
+    assert {:ok, %{status: :succeeded}} = Durable.wait(inline, id, 5_000)
+    assert {:error, :conflict} = Durable.retire_start(inline, id)
+    assert {:error, :active_or_retained} = Durable.prune(inline, id)
 
     [status, wait] = Durable.tools(inline)
 
-    assert %{
-             "job_id" => ^id,
-             "status" => "unknown",
-             "code" => "store_option_required",
-             "option" => "segments",
-             "required" => true
-           } = diagnostic = status.call.(%{"job_id" => id})
+    assert %{"job_id" => ^id, "status" => "succeeded"} =
+             status.call.(%{"job_id" => id})
 
-    assert ^diagnostic = wait.call.(%{"job_id" => id, "seconds" => 2})
+    assert %{"job_id" => ^id, "status" => "succeeded"} =
+             wait.call.(%{"job_id" => id, "seconds" => 2})
 
     assert :ok = Worker.perform(delivery)
     assert {:ok, %{status: :succeeded}} = Durable.status(jobs, id)

@@ -229,7 +229,9 @@ defmodule ExAgent.Jobs do
     jobs_migration_required: "Ask the host to update the durable Jobs admission schema.",
     missing_exagent_snapshots_table: "Ask the host to install the continuation Store migrations.",
     record_mismatch: "Ask the host to check the continuation bound to this job.",
-    store_option_required: "Ask the host to enable segments on the job worker."
+    store_option_required: "Ask the host to enable segments on the job worker.",
+    unsupported_store_format:
+      "Ask the host to deploy a reader that supports the job's Store format."
   }
 
   # ---------------------------------------------------------------------------
@@ -900,6 +902,9 @@ defmodule ExAgent.Jobs do
     query_report({:error, :store_option_required}, id)
     |> Map.merge(%{"option" => "segments", "required" => true})
   end
+
+  defp query_report({:error, {:unsupported_store_format, _, _, _}}, id),
+    do: query_report({:error, :unsupported_store_format}, id)
 
   defp query_report({:error, reason}, id) do
     code = if is_map_key(@query_messages, reason), do: reason, else: :unavailable

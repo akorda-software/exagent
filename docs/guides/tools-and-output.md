@@ -635,6 +635,7 @@ validation. Reviewer edits need to pass schema validation and permissions
 again. An edit must keep the winning rule of every applicable policy and
 satisfy each policy. Use [persisted approval](durability-and-approvals.md#use-persisted-approval)
 when the review must outlive the current process.
+Structured comparators use permission policy version 3 in C7.
 
 ## Control how tool calls run
 
@@ -1051,23 +1052,12 @@ inside the producing callable before storage. A host may implement
 
 ### Keep references readable after an application restart
 
-Add `:ecto_sql` and `:postgrex` to the host and use its PostgreSQL Repo. With
-Igniter, run `mix exagent.install --result-store`, review the generated migration
-and run `mix ecto.migrate`. For a manual Ecto migration, use the same versioned SQL.
+Add `:ecto_sql` and `:postgrex` to the host and apply the unified ExAgent
+migration on its Repo. It creates `exagent_tool_results` with a unique
+scope/run/reference key and an expiry index.
+[Migration](migration.md#upgrade-postgresql-and-roll-out-a-store-format-level)
 
-```elixir
-defmodule MyApp.Repo.Migrations.AddExagentToolResults do
-  use Ecto.Migration
-  alias ExAgent.Tool.ResultStore.Postgres
-
-  def up, do: Enum.each(Postgres.migration_sql(:up, version: 1), &execute/1)
-  def down, do: Enum.each(Postgres.migration_sql(:down, version: 1), &execute/1)
-end
-```
-
-The migration creates `exagent_tool_results` with a unique scope/run/reference
-key and an expiry index. Rolling it down deletes the stored content. Build the
-handle from a trusted tenant or application ID and reconstruct it with the same
+Build the handle from a trusted tenant or application ID and reconstruct it with the same
 scope when resuming on another process or node.
 
 ```elixir

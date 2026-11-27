@@ -918,7 +918,8 @@ Request preflight returns `%ExAgent.RequestError{reason: {:invalid_option, :serv
 if the adapter reaches it with that configuration. Use
 `ExAgent.Message.Usage.service_tier(result.usage)` to read the returned
 level. Stock prices with the returned level. If different rates apply
-and the level is unknown, the cost remains partial.
+and the level is unknown, the cost remains partial. Store-backed runs save
+the returned service tier when available.
 [OpenAI Responses parameters](https://developers.openai.com/api/reference/resources/responses/methods/create)
 
 ### Flex with fallback to Standard
@@ -1756,8 +1757,8 @@ and classifier guards and tools. Each classifier inference reserves before
 dispatch. A successful qualified price settles the hold. Failed attempts
 keep their reservation or raise it to a known subtotal.
 
-Install `Postgres.migration_sql(:up)` on the same PostgreSQL search path from
-every replica. Use an Ecto migration to execute the returned statements.
+Apply the unified ExAgent migration on the Repo and search path shared by the
+replicas. [Migration](migration.md#upgrade-postgresql-and-roll-out-a-store-format-level)
 
 ```elixir
 alias ExAgent.UsageLimits.Budget

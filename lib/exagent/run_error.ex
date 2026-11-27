@@ -23,9 +23,11 @@ defmodule ExAgent.RunError do
   `:subject_erased`. A C7 run can wrap that cause in
   `{:continuation_checkpoint_failed, :subject_erased}`.
 
-  A PostgreSQL Store error `{:store_option_required, :segments, true}` means
-  the operation reached a segmented record with an inline descriptor. Set
-  `segments: true` on that Store after applying migration 3.
+  `{:format_level_required, feature, required, active}` means the Store's
+  active write level cannot represent the feature.
+  `{:unsupported_store_format, feature, required, known}` means the reader
+  needs a binary that supports the stored format. A write failure can wrap
+  the cause as `{:continuation_checkpoint_failed, cause}`.
   `{:store_migration_required, 4}` means the SQL 4 header column or index
   is missing. Apply Store migration 4, then rebuild existing run headers.
   A run can wrap this cause in `{:continuation_checkpoint_failed, cause}`.

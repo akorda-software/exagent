@@ -17,6 +17,7 @@ defmodule ExAgent.Telemetry do
     continuation_lease_expired continuation_lease_unconfirmed
     continuation_checkpoint_failed continuation_abort_conflict
     store_option_required store_migration_required run_header_missing
+    format_level_required unsupported_store_format
     continuation_model_binding_changed continuation_output_changed continuation_definition_changed
     definition_unavailable definition_incompatible continuation_adoption_required continuation_adoption_blocked
     continuation_tools_changed
@@ -36,7 +37,8 @@ defmodule ExAgent.Telemetry do
   @moduledoc error_types: [@other_error_type | @error_types],
              candidate_variants: [:genai_attempt_metadata],
              candidate_errors: ~w(definition_unavailable definition_incompatible
-                                  continuation_adoption_required continuation_adoption_blocked)
+                                  continuation_adoption_required continuation_adoption_blocked
+                                  format_level_required unsupported_store_format)
   @moduledoc """
   Telemetry event helpers.
 

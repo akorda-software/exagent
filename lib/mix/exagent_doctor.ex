@@ -544,7 +544,7 @@ defmodule ExAgent.Mix.Doctor do
           postgres_read(config, layout, probe)
       end
 
-    [reachable, store]
+    [reachable, store | migration_checks(config, repo, layout, probe, reachable.status)]
   end
 
   defp store_checks(nil, probe, _) do
@@ -569,6 +569,94 @@ defmodule ExAgent.Mix.Doctor do
 
   defp store_checks(_, _, _),
     do: [row("store.configuration", :missing, "Supply a supported Store descriptor.")]
+
+  defp migration_checks(_, _, :invalid, _, _), do: []
+
+  defp migration_checks(config, repo, _, :store, :ok) do
+    {:ok, {version, level}} =
+      Store.protect(
+        fn ->
+          table =
+            case config do
+              {_, opts} -> opts[:table] || "exagent_snapshots"
+              _ -> "exagent_snapshots"
+            end
+
+          version = ExAgent.Migration.migrated_version(repo: repo, table: table)
+          {:ok, {version, Store.format_level({Store.Postgres, config})}}
+        end,
+        :load
+      )
+
+    target = ExAgent.Migration.current_version()
+    details = %{applied_version: version, target_version: target}
+
+    {status, action, details} =
+      cond do
+        version < target ->
+          {:warning, "Run mix exagent.upgrade and apply the generated Ecto migration.",
+           Map.put(details, :pending_version, target)}
+
+        version > target ->
+          {:missing, "Use an ExAgent release that supports the applied schema.", details}
+
+        true ->
+          {:ok, "The unified ExAgent migration is applied.", details}
+      end
+
+    [
+      row("store.migration", status, action, details, status == :missing),
+      format_check(level, version)
+    ]
+  rescue
+    _ ->
+      [
+        row(
+          "store.migration",
+          :unverified,
+          "Check the unified migration and the Store table in the running Repo's search path.",
+          %{target_version: ExAgent.Migration.current_version()},
+          false
+        )
+      ]
+  end
+
+  defp migration_checks(_, _, _, _, _) do
+    [
+      row(
+        "store.migration",
+        :unverified,
+        "Run --check-store with the Repo running to check for a pending migration.",
+        %{target_version: ExAgent.Migration.current_version()},
+        false
+      )
+    ]
+  end
+
+  defp format_check({:ok, level}, version) do
+    latest = Store.Format.latest()
+
+    row(
+      "store.format",
+      :ok,
+      "Finalize a higher level after every replica can read it.",
+      %{write_level: level, reader_level: latest, enrolled: version > 0},
+      false
+    )
+  end
+
+  defp format_check({:error, {:unsupported_store_format, :store, level, supported}}, _) do
+    row(
+      "store.format",
+      :missing,
+      "Use a binary that supports the finalized format level.",
+      %{write_level: level, reader_level: supported}
+    )
+  end
+
+  defp format_check(_, _) do
+    row("store.format", :unverified, "Check the configured table's format level.", %{}, false)
+  end
 
   defp postgres_layout(config) do
     Store.Postgres.validate_config!(config)

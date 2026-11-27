@@ -19,7 +19,8 @@ defmodule Mix.Tasks.Exagent.Doctor do
                :model_lifecycle,
                :provider_redirect,
                :provider_retention,
-               :service_tier_retirement
+               :service_tier_retirement,
+               :store_upgrade
              ]
   @moduledoc """
   Inspect the local model catalogue, transport, optional dependencies and host runtime.
@@ -53,9 +54,9 @@ defmodule Mix.Tasks.Exagent.Doctor do
   An optional `--check-store` checks the snapshot, continuation and admission
   receipt schemas through an already running Repo. It also
   checks the segment columns and cascading reference when `segments: true`.
-  These checks cover the configured descriptor without reading stored bodies.
-  Verify that every Server, Session and durable Jobs worker with access to a
-  table that holds segmented bodies enables `segments: true`.
+  These checks cover the configured descriptor without reading conversation
+  bodies. Doctor reports the pending unified migration, the Store's write
+  format level and the installed binary's reader level.
   For C7, `--check-run-headers` also compares stored headers with their journals
   across namespaces. This check is read-only and its cost depends on the
   journal sizes.

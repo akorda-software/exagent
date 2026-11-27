@@ -38,17 +38,14 @@ result.output
 Each node has its own ETS owner and snapshots; connecting nodes does not
 replicate those snapshots. ETS is ephemeral: losing its table owner or the VM
 loses the data. For durable storage, your application brings `ecto_sql`,
-`postgrex` and a supervised Repo. Call
-`ExAgent.Store.Postgres.migrate(MyApp.Repo, "exagent_snapshots")`
-from a versioned Ecto migration with migration locking enabled, or from a
-single release task before starting the replicas. Concurrent first calls can
-return `unique_violation`. Once creation has committed, repeating the call is
-safe. Configure the server with `store: {ExAgent.Store.Postgres, MyApp.Repo}`. See the
-[SQL and migration contract](migration.md).
+`postgrex` and a supervised Repo. Install the unified ExAgent schema in a
+versioned Ecto migration and configure the server with
+`store: {ExAgent.Store.Postgres, MyApp.Repo}`.
+[SQL and migration contract](migration.md#upgrade-postgresql-and-roll-out-a-store-format-level)
 
 For PostgreSQL write-heavy workloads, you can opt into immutable storage
-segments for C7 and standalone snapshots. Apply schema version 3 and enable
-`segments: true` on the Store. Each saved revision can reuse history, image,
+segments for C7 and standalone snapshots. Enable `segments: true` on the
+Store. Each saved revision can reuse history, image,
 ledger, and receipt bytes already held by that document. An encoded
 history has a stable first fragment, so adding accepted public rows in
 `finish` can reuse the first stored message.

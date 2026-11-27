@@ -1,0 +1,280 @@
+defmodule ExAgent.Migration do
+  @moduledoc stability: :candidate
+  @moduledoc """
+  Versioned PostgreSQL schema for the bundled ExAgent adapters.
+
+  **Stability — Candidate.**
+
+  Call from a transactional host Ecto migration and pin both versions:
+
+      def up, do: ExAgent.Migration.up(version: 1)
+      def down, do: ExAgent.Migration.down(version: 0)
+
+  Version 1 includes the Store's historical SQL 1–6 and the Jobs, Budget,
+  RateLimiter, Memory and ResultStore relations. Oban and host application
+  tables have their own migrations. The Repo's first schema on its search
+  path owns the installation. An alternate Ecto prefix must match that schema.
+
+  Set `:table` for a custom snapshots table and `:memory_table` for a custom
+  Memory table. A custom snapshots table is installed alongside the default
+  table used by durable Jobs. Use the same options in both directions.
+
+  Existing ExAgent schemas can be enrolled in place. If SQL 6 reports a
+  missing lease projection, backfill it with
+  `ExAgent.Store.Postgres.rebuild_run_headers/1` using the deployed descriptor
+  and retry. Enrollment starts at write format level 1 for both new and
+  existing tables.
+  """
+
+  alias ExAgent.Options
+  alias ExAgent.Store.{Format, Postgres}
+  alias ExAgent.Store.Postgres.Format, as: FormatState
+  alias ExAgent.Memory.Postgres, as: Memory
+  alias ExAgent.Jobs.Durable.Schema, as: Jobs
+  alias ExAgent.RateLimiter.Postgres, as: Quota
+  alias ExAgent.Tool.ResultStore.Postgres, as: ResultStore
+  alias ExAgent.UsageLimits.Budget.Postgres, as: Budget
+
+  @compile {:no_warn_undefined, [Ecto.Migration, Budget, Quota, ResultStore]}
+  @version 1
+  @snapshots "exagent_snapshots"
+  @memory "exagent_memory"
+  @ledger "exagent_schema_migrations"
+  @shared ~w(exagent_jobs exagent_quota_cooldowns exagent_quota_attempts
+    exagent_spend_budget_reservations exagent_spend_budget_accounts exagent_tool_results)
+
+  @doc "The latest unified schema version in this release."
+  @spec current_version() :: pos_integer()
+  def current_version, do: @version
+
+  @doc "Install up to the target `:version`, inclusive. Defaults to the latest version."
+  @spec up(keyword()) :: :ok
+  def up(opts \\ []), do: schedule(:up, opts, @version)
+
+  @doc """
+  Roll back to the target `:version`. Version 0 removes enrollment and empty
+  tables created by the unified migration. It preserves adopted tables and
+  their additive schema repairs. It refuses to undo a finalized format level.
+  """
+  @spec down(keyword()) :: :ok
+  def down(opts \\ []), do: schedule(:down, opts, 0)
+
+  @doc """
+  Read the applied unified schema version on the Repo's search path.
+  Returns 0 for a fresh or legacy schema. Pass `:repo` outside an Ecto
+  migration and optionally `:table` to check a specific Store.
+  """
+  @spec migrated_version(keyword()) :: non_neg_integer()
+  def migrated_version(opts \\ []) do
+    opts = Options.validate!(opts, "Migration.migrated_version", [:repo, :table])
+    repo = Keyword.get_lazy(opts, :repo, &migration_repo!/0)
+
+    case installed(repo) do
+      nil ->
+        0
+
+      %{version: version, table: primary} ->
+        unless is_nil(opts[:table]) or opts[:table] in store_tables(primary),
+          do: raise(ArgumentError, "the unified schema is enrolled for a different Store table")
+
+        version
+    end
+  end
+
+  @doc false
+  def layout!(table, memory_table) do
+    Postgres.validate_config!({__MODULE__, table: table})
+    Memory.schema_sql(memory_table)
+    new_names = store_tables(table) ++ [memory_table, sequence(memory_table)]
+
+    if Enum.uniq(new_names) != new_names or Enum.any?(new_names, &(&1 in [@ledger | @shared])),
+      do: raise(ArgumentError, "ExAgent migration table names collide")
+
+    {table, memory_table}
+  end
+
+  defp schedule(direction, opts, default) do
+    opts =
+      Options.validate!(opts, "Migration",
+        version: default,
+        table: @snapshots,
+        memory_table: @memory
+      )
+
+    target = opts[:version]
+    Options.check!(target in 0..@version, "Migration", :version, "a supported schema version")
+    {table, memory} = layout!(opts[:table], opts[:memory_table])
+    migration = ecto_migration!()
+
+    migration.execute(fn ->
+      repo = migration.repo()
+
+      unless repo.in_transaction?(),
+        do: raise(ArgumentError, "ExAgent migrations require a transactional Ecto migration")
+
+      %{rows: [[schema]]} = query!(repo, "SELECT current_schema()")
+      prefix = migration.prefix()
+
+      unless not is_nil(schema) and (is_nil(prefix) or to_string(prefix) == schema),
+        do: raise(ArgumentError, "ExAgent migrations use the Repo's first search path schema")
+
+      # Serializes enrollment even when Ecto migrations use separate version
+      # tables in the same database.
+      query!(repo, "SELECT pg_advisory_xact_lock(822032, 3100)")
+      migrate(repo, installed(repo), direction, target, table, memory)
+    end)
+
+    :ok
+  end
+
+  defp migration_repo! do
+    migration = ecto_migration!()
+    migration.repo()
+  end
+
+  defp ecto_migration! do
+    unless Code.ensure_loaded?(Ecto.Migration),
+      do: raise(ArgumentError, "ExAgent.Migration requires ecto_sql and a PostgreSQL Repo")
+
+    Ecto.Migration
+  end
+
+  defp migrate(_repo, %{version: version}, _, _, _, _) when version > @version,
+    do: raise(ArgumentError, "the unified schema requires a newer ExAgent release")
+
+  defp migrate(_, %{table: enrolled, memory: enrolled_memory}, _, _, table, memory)
+       when enrolled != table or enrolled_memory != memory,
+       do: raise(ArgumentError, "the unified schema uses different table options")
+
+  defp migrate(repo, nil, :up, 1, table, memory), do: enroll(repo, table, memory)
+
+  defp migrate(repo, state, :down, 0, _table, _memory) when not is_nil(state),
+    do: unenroll(repo, state)
+
+  defp migrate(_, _, _, _, _, _), do: :ok
+
+  defp enroll(repo, table, memory) do
+    stores = store_tables(table)
+    relations = stores ++ [memory, sequence(memory) | @shared]
+    created = Enum.reject(relations, &relation_exists?(repo, &1))
+
+    levels =
+      Map.new(stores, fn name ->
+        Enum.each(1..6, fn version ->
+          statements!(repo, Postgres.migration_sql(:up, version: version, table: name))
+        end)
+
+        level = Format.initial()
+        :ok = result!(FormatState.initialize(repo, quote_name(name), level))
+        {name, level}
+      end)
+
+    statements!(repo, [Jobs.migration_sql()])
+    statements!(repo, Budget.migration_sql(:up))
+    statements!(repo, Quota.migration_sql(:up, version: 1))
+    statements!(repo, Memory.schema_sql(memory))
+    statements!(repo, ResultStore.migration_sql(:up, version: 1))
+
+    query!(repo, """
+    CREATE TABLE IF NOT EXISTS #{@ledger} (
+      singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+      version integer NOT NULL CHECK (version > 0),
+      snapshot_table text NOT NULL,
+      memory_table text NOT NULL,
+      created_objects text[] NOT NULL,
+      store_levels text NOT NULL
+    )
+    """)
+
+    query!(
+      repo,
+      "INSERT INTO #{@ledger} (version, snapshot_table, memory_table, created_objects, store_levels) " <>
+        "VALUES ($1, $2, $3, $4, $5)",
+      [1, table, memory, created, Jason.encode!(levels)]
+    )
+  end
+
+  defp unenroll(repo, %{table: table, memory: memory, created: created, levels: levels}) do
+    for name <- store_tables(table) do
+      lock!(repo, name)
+      :ok = result!(FormatState.remove(repo, quote_name(name), Map.fetch!(levels, name)))
+
+      if name in created do
+        assert_empty!(repo, name)
+        statements!(repo, Postgres.migration_sql(:down, version: 6, table: name))
+        statements!(repo, Postgres.migration_sql(:down, version: 2, table: name))
+        statements!(repo, Postgres.migration_sql(:down, version: 1, table: name))
+      end
+    end
+
+    for name <- [memory | @shared], name in created do
+      lock!(repo, name)
+      assert_empty!(repo, name)
+      query!(repo, "DROP TABLE #{quote_name(name)}")
+    end
+
+    if sequence(memory) in created,
+      do: query!(repo, "DROP SEQUENCE #{quote_name(sequence(memory))}")
+
+    query!(repo, "DROP TABLE #{@ledger}")
+  end
+
+  defp installed(repo) do
+    if relation_exists?(repo, @ledger) do
+      case query!(repo, """
+           SELECT version, snapshot_table, memory_table, created_objects, store_levels
+           FROM #{@ledger} WHERE singleton
+           """).rows do
+        [[version, table, memory, created, levels]] ->
+          %{
+            version: version,
+            table: table,
+            memory: memory,
+            created: created,
+            levels: Jason.decode!(levels)
+          }
+
+        [] ->
+          nil
+      end
+    end
+  end
+
+  defp relation_exists?(repo, name) do
+    case query!(
+           repo,
+           """
+           SELECT pg_catalog.to_regclass($1)::oid,
+                  pg_catalog.to_regclass(pg_catalog.quote_ident(current_schema()) || '.' || $1)::oid
+           """,
+           [quote_name(name)]
+         ).rows do
+      [[nil, nil]] -> false
+      [[oid, oid]] -> true
+      _ -> raise ArgumentError, "an ExAgent relation resolves outside the Repo's first schema"
+    end
+  end
+
+  defp store_tables(table), do: Enum.uniq([table, @snapshots])
+  defp sequence(memory), do: memory <> "_version_seq"
+
+  defp lock!(repo, table),
+    do: query!(repo, "LOCK TABLE #{quote_name(table)} IN ACCESS EXCLUSIVE MODE")
+
+  defp assert_empty!(repo, table) do
+    unless query!(repo, "SELECT 1 FROM #{quote_name(table)} LIMIT 1").rows == [],
+      do: raise(ArgumentError, "cannot roll back ExAgent schema while #{table} holds data")
+  end
+
+  defp quote_name(name), do: ~s("#{name}")
+  defp statements!(repo, statements), do: Enum.each(statements, &query!(repo, &1))
+
+  defp query!(repo, sql, params \\ []),
+    do: repo.query!(sql, params, log: false, telemetry_event: nil, timeout: :infinity)
+
+  defp result!({:ok, _}), do: :ok
+  defp result!({:error, %{__exception__: true} = error}), do: raise(error)
+
+  defp result!({:error, reason}),
+    do: raise("ExAgent format metadata could not be changed (#{reason})")
+end

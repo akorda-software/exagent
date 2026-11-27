@@ -23,8 +23,9 @@ defmodule ExAgent.Store.Postgres do
 
       # 1) add deps in your app:
       #   {:ecto_sql, "~> 3.0"}, {:postgrex, "~> 0.19"}
-      # 2) in a locked Ecto migration or a single release task before replicas start:
-      :ok = ExAgent.Store.Postgres.migrate(MyApp.Repo)
+      # 2) in a transactional Ecto migration:
+      #   def up, do: ExAgent.Migration.up(version: 1)
+      #   def down, do: ExAgent.Migration.down(version: 0)
       # 3) use it:
       ExAgent.AgentSupervisor.start_agent(
         agent: agent_template,
@@ -35,12 +36,10 @@ defmodule ExAgent.Store.Postgres do
   The snapshots table is `exagent_snapshots` by default; override it with
   `{ExAgent.Store.Postgres, {MyApp.Repo, table: "my_snapshots"}}`.
 
-  After applying SQL migration 3, use `{MyApp.Repo, segments: true}` as the
-  Store config to write large records and snapshots as immutable fragments.
-  The same config reads inline rows from earlier versions. Switch all owners
-  of that table together before enabling fragmented writes. An inline
-  descriptor returns `{:error, {:store_option_required, :segments, true}}`
-  when it encounters a segmented document body.
+  Both Store configurations read inline and fragmented rows. After installing
+  the unified migration, use
+  `{MyApp.Repo, segments: true}` to write large records and snapshots as
+  immutable fragments.
   Server and Session validate descriptor options before starting.
 
   Continuation transitions and run pages require SQL migration 4. If the
@@ -73,6 +72,7 @@ defmodule ExAgent.Store.Postgres do
   alias ExAgent.Retention.Subject
   alias ExAgent.RuntimeIdentity
   alias ExAgent.Store.Postgres.{Admissions, Leases, Retention, Segments}
+  alias ExAgent.Store.Postgres.Format, as: FormatState
   alias ExAgent.Store.Postgres.Recovery, as: RecoveryScan
 
   @default_table "exagent_snapshots"
@@ -127,6 +127,25 @@ defmodule ExAgent.Store.Postgres do
     match?({^repo, ^table, _}, conf(b))
   end
 
+  @impl true
+  @doc false
+  def format_level(config) do
+    {repo, table, _} = conf(config)
+    FormatState.level(repo, table)
+  end
+
+  @impl true
+  @doc false
+  def finalize_format(config, change) do
+    {repo, table, _} = conf(config)
+
+    if repo.in_transaction?() do
+      {:error, {:unsupported, :transactional_delivery}}
+    else
+      transaction(repo, fn -> FormatState.finalize(repo, table, change) end)
+    end
+  end
+
   # ----- agents -------------------------------------------------------------
   @impl true
   def save_agent_snapshot(config, %Snapshot{} = snap) do
@@ -145,14 +164,17 @@ defmodule ExAgent.Store.Postgres do
 
   @doc false
   def list_agent_snapshots(config, namespace) do
-    {repo, table, segments?} = conf(config)
+    {_, table, _} = db = conf(config)
     {predicate, params} = inventory_filter(namespace)
-    {source, cols} = document_projection(table, segments?)
-    sql = "SELECT key, #{Enum.join(cols, ", ")} FROM #{source} WHERE " <> predicate
+
+    sql = fn segments? ->
+      {source, cols} = document_projection(table, segments?)
+      "SELECT key, #{Enum.join(cols, ", ")} FROM #{source} WHERE " <> predicate
+    end
 
     ExAgent.Store.protect(
       fn ->
-        with {:ok, %{rows: rows}} <- private_query(repo, sql, params) do
+        with {:ok, %{rows: rows}} <- query_documents(db, sql, params, 1) do
           ExAgent.Store.Inventory.collect(rows, fn
             ["agent:" <> key | fields] ->
               with {:ok, bytes} <- decode_document(fields),
@@ -173,12 +195,27 @@ defmodule ExAgent.Store.Postgres do
   defp document_projection(table, false), do: {table, ["data"]}
 
   defp document_projection(table, true),
-    do: {"#{table} AS root", [Segments.projection(table, "root"), "root.segment_digest"]}
+    do: {"#{table} AS root", Segments.fields(table, "root")}
+
+  # Legacy SQL 1–6 installations may omit the segment columns. On an
+  # inline descriptor, retry an entire read with the segmented projection
+  # if it finds a manifest. The result uses a single MVCC snapshot.
+  defp query_documents({repo, _, true}, sql, params, _),
+    do: private_query(repo, sql.(true), params)
+
+  defp query_documents({repo, _, false}, sql, params, data_index) do
+    with {:ok, %{rows: rows}} = result <- private_query(repo, sql.(false), params) do
+      if Enum.any?(rows, &Segments.manifest?(Enum.at(&1, data_index))),
+        do: private_query(repo, sql.(true), params),
+        else: result
+    end
+  end
 
   defp decode_document([bytes]) do
-    if Segments.manifest?(bytes),
-      do: {:error, {:store_option_required, :segments, true}},
-      else: {:ok, bytes}
+    case Segments.inline(bytes) do
+      :segmented -> {:error, :invalid_record}
+      result -> result
+    end
   end
 
   defp decode_document(fields), do: Segments.decode(fields)
@@ -328,7 +365,8 @@ defmodule ExAgent.Store.Postgres do
   end
 
   @doc """
-  PostgreSQL statements for one immutable migration version.
+  PostgreSQL statements retained for already generated host migrations.
+  For new migrations use `ExAgent.Migration`.
   Version 1 creates the snapshots table. Its rollback deletes that table and its contents.
   Version 2 adds a generated revision and a partial index. Its rollback removes
   only those derived objects and their table-specific helper.
@@ -467,7 +505,16 @@ defmodule ExAgent.Store.Postgres do
         if is_nil(current) and not segments? do
           {:ok, :ok}
         else
-          with :ok <- replace_document(db, physical, refs, binary, {:snapshot, id, revision}),
+          with :ok <-
+                 replace_document(
+                   db,
+                   physical,
+                   refs,
+                   binary,
+                   {:snapshot, id, revision},
+                   nil,
+                   fragmented?(db, binary)
+                 ),
                do: {:ok, :ok}
         end
       end
@@ -503,12 +550,12 @@ defmodule ExAgent.Store.Postgres do
     end
   end
 
-  defp delete_legacy({repo, table, segments?} = db, key) do
+  defp delete_legacy({repo, table, _} = db, key) do
     transaction(repo, fn ->
       with :ok <- Retention.admit(db, key, :snapshot),
-           {:ok, {binary, _}} <- lock_document(db, key),
+           {:ok, {binary, refs}} <- lock_document(db, key),
            :ok <- Storage.legacy_writable(binary),
-           {:ok, %{rows: rows}} <- delete_snapshot_row(repo, table, key, binary, segments?) do
+           {:ok, %{rows: rows}} <- delete_snapshot_row(repo, table, key, binary, is_list(refs)) do
         case rows do
           [[^key]] ->
             {:ok, :ok}
@@ -604,14 +651,16 @@ defmodule ExAgent.Store.Postgres do
 
   @impl true
   def load_record(config, key) do
-    {repo, table, segments?} = conf(config)
-    {source, fields} = record_projection(table, segments?)
+    {_, table, _} = db = conf(config)
 
-    sql =
+    sql = fn segments? ->
+      {source, fields} = record_projection(table, segments?)
+
       "SELECT #{Enum.join(fields, ", ")} FROM #{source} WHERE root.key = $1#{root_filter(segments?)}"
+    end
 
     with {:ok, physical} <- Record.key(key) do
-      case private_query(repo, sql, [Storage.physical(physical)]) do
+      case query_documents(db, sql, [Storage.physical(physical)], 0) do
         {:ok, %{rows: [row]}} ->
           with {:ok, {bytes, lease}} <- record_document(row),
                do: Storage.record(bytes, key, lease)
@@ -629,9 +678,17 @@ defmodule ExAgent.Store.Postgres do
 
   defp load_document({repo, table, false}, key) do
     case private_query(repo, "SELECT data FROM #{table} WHERE key = $1", [key]) do
-      {:ok, %{rows: [row]}} -> decode_document(row)
-      {:ok, %{rows: []}} -> {:error, :not_found}
-      {:error, _} = error -> error
+      {:ok, %{rows: [[data]]}} ->
+        case Segments.inline(data) do
+          :segmented -> Segments.load(repo, table, key)
+          result -> result
+        end
+
+      {:ok, %{rows: []}} ->
+        {:error, :not_found}
+
+      {:error, _} = error ->
+        error
     end
   end
 
@@ -794,9 +851,13 @@ defmodule ExAgent.Store.Postgres do
   defp lock_document({repo, table, true}, key), do: Segments.lock(repo, table, key)
 
   defp lock_document({repo, table, false}, key) do
-    with {:ok, data} <- locked_row(repo, table, key),
-         {:ok, bytes} <- decode_document([data]),
-         do: {:ok, {bytes, nil}}
+    with {:ok, data} <- locked_row(repo, table, key) do
+      case Segments.inline(data) do
+        :segmented -> Segments.lock(repo, table, key)
+        {:ok, bytes} -> {:ok, {bytes, nil}}
+        {:error, _} = error -> error
+      end
+    end
   end
 
   defp transition_locked(
@@ -809,8 +870,9 @@ defmodule ExAgent.Store.Postgres do
          command,
          lease?
        ) do
-    with {:ok, now} <- run_header_clock(repo, table),
-         {:ok, {result, binary}} <- Transition.apply_checked(current, key, expected, command, now) do
+    with {:ok, now} <- transition_clock(repo, table),
+         {:ok, {result, binary}} <-
+           Transition.apply_checked(current, key, expected, command, now) do
       cond do
         result.replayed ->
           {:ok, result}
@@ -841,8 +903,9 @@ defmodule ExAgent.Store.Postgres do
   defp sync_lease(_, _, _, false, _), do: :ok
   defp sync_lease({repo, table, _}, physical, _, true, _), do: Leases.clear(repo, table, physical)
 
-  defp write_record({_, _, segments?} = db, physical, refs, result, binary) do
-    header = RunHeader.encode(result.record, segments? and Segments.fragmented?(binary))
+  defp write_record(db, physical, refs, result, binary) do
+    fragmented? = fragmented?(db, binary)
+    header = RunHeader.encode(result.record, fragmented?)
 
     with :ok <-
            replace_document(
@@ -851,18 +914,23 @@ defmodule ExAgent.Store.Postgres do
              refs,
              binary,
              {:record, result.record["record_version"]},
-             header
+             header,
+             fragmented?
            ) do
       {:ok, result}
     end
   end
 
-  defp replace_document(db, key, refs, bin, head, header \\ nil)
+  defp fragmented?({_, _, segments?}, binary),
+    do: segments? and Segments.fragmented?(binary)
 
-  defp replace_document({repo, table, true}, key, refs, bin, head, header),
-    do: Segments.replace(repo, table, key, refs, bin, Segments.head(head), header)
+  defp replace_document({repo, table, segments?}, key, refs, bin, head, header, fragmented?)
+       when segments? or is_list(refs) do
+    manifest = if fragmented?, do: Segments.head(head)
+    Segments.replace(repo, table, key, refs, bin, manifest, header, fragmented?)
+  end
 
-  defp replace_document({repo, table, false}, key, nil, bin, _head, header) do
+  defp replace_document({repo, table, false}, key, nil, bin, _head, header, false) do
     {assignment, params} =
       if header, do: {", continuation_header = $3", [key, bin, header]}, else: {"", [key, bin]}
 
@@ -910,7 +978,8 @@ defmodule ExAgent.Store.Postgres do
                {:ok, {%Record.Checked{} = winner, _}} <-
                  locked_record(db, physical, winner_bytes, key),
                {:ok, now} <- clock(repo),
-               {:ok, {result, _}} <- Transition.apply_checked(winner, key, expected, command, now) do
+               {:ok, {result, _}} <-
+                 Transition.apply_checked(winner, key, expected, command, now) do
             {:ok, result}
           else
             {:error, _} = error -> error
@@ -924,22 +993,30 @@ defmodule ExAgent.Store.Postgres do
   def scan_records(config, namespace, query) do
     with {:ok, {limit, after_key, projection}} <- Storage.scan_query(namespace, query) do
       {repo, table, segments?} = db = conf(config)
-      {source, fields} = scan_projection(table, segments?, projection)
       prefix = agent_key(RuntimeIdentity.namespace_prefix(namespace))
       {op, lower} = keyset_start(prefix, after_key)
 
-      # Seek only agent roots in this namespace before applying the limit.
-      sql = """
-      SELECT key, #{Enum.join(fields, ", ")} FROM #{source}
-      WHERE key COLLATE "C" #{op} $1 AND key COLLATE "C" < $2#{root_filter(segments?)}
-        AND #{run_scope_filter()}
-      ORDER BY key COLLATE "C" LIMIT $3
-      """
+      sql = fn segment_columns? ->
+        {source, fields} = scan_projection(table, segment_columns?, projection)
+
+        # Seek only agent roots in this namespace before applying the limit.
+        """
+        SELECT key, #{Enum.join(fields, ", ")} FROM #{source}
+        WHERE key COLLATE "C" #{op} $1 AND key COLLATE "C" < $2#{root_filter(segment_columns?)}
+          AND #{run_scope_filter()}
+        ORDER BY key COLLATE "C" LIMIT $3
+        """
+      end
+
+      params = [lower, prefix_upper(prefix), limit + 1]
 
       with :ok <- check_scan_schema(db, projection),
            {:ok, %{rows: rows}} <-
-             private_query(repo, sql, [lower, prefix_upper(prefix), limit + 1]) do
-        scan_page(rows, namespace, limit, segments?, projection)
+             if(projection == :headers,
+               do: private_query(repo, sql.(segments?), params),
+               else: query_documents(db, sql, params, 1)
+             ) do
+        scan_page(rows, namespace, limit, projection)
       end
     end
   end
@@ -949,7 +1026,7 @@ defmodule ExAgent.Store.Postgres do
 
   @impl true
   def scan_recovery(config, namespace, limit, position, include_ready?) do
-    {repo, table, segments?} = conf(config)
+    {repo, table, _} = conf(config)
 
     RecoveryScan.scan(
       repo,
@@ -958,7 +1035,6 @@ defmodule ExAgent.Store.Postgres do
       limit,
       position,
       include_ready?,
-      segments?,
       @clock_sql
     )
   end
@@ -996,7 +1072,7 @@ defmodule ExAgent.Store.Postgres do
   defp run_scope_filter,
     do: ~s|key COLLATE "C" LIKE '#{agent_key(RuntimeIdentity.reserved_prefix())}%'|
 
-  defp scan_page(rows, namespace, limit, segments?, projection) do
+  defp scan_page(rows, namespace, limit, projection) do
     {page, lookahead} = Enum.split(rows, limit)
     decode = if projection == :headers, do: &scan_header/1, else: &scan_document/1
 
@@ -1004,7 +1080,7 @@ defmodule ExAgent.Store.Postgres do
       cursor = if lookahead != [], do: fields |> List.last() |> elem(0)
 
       case projection do
-        :headers -> Storage.header_page(fields, namespace, cursor, segments?)
+        :headers -> Storage.header_page(fields, namespace, cursor)
         :records -> Storage.page(fields, namespace, cursor)
       end
     end
@@ -1036,8 +1112,7 @@ defmodule ExAgent.Store.Postgres do
   It leaves any renewed projection, the journal bytes, its revision,
   fragments and update time intact. If interrupted, rerun the operation.
 
-  Run with the same Repo and table as the writers. Use the segmented
-  descriptor when the table contains fragments.
+  Run with the same Repo and table as the writers.
   """
   @spec rebuild_run_headers(module() | {module(), keyword()}) :: :ok | {:error, term()}
   def rebuild_run_headers(config), do: maintain_run_headers(conf(config), :rebuild)
@@ -1132,18 +1207,20 @@ defmodule ExAgent.Store.Postgres do
     end
   end
 
-  defp maintain_header({repo, table, segments?}, :verify, physical, id, key) do
-    {source, fields} = document_projection(table, segments?)
+  defp maintain_header({_, table, _} = db, :verify, physical, id, key) do
+    sql = fn segments? ->
+      {source, fields} = document_projection(table, segments?)
 
-    sql = """
-    SELECT #{Enum.join(fields, ", ")}, continuation_header FROM #{source}
-    WHERE key = $1#{root_filter(segments?)}
-    """
+      """
+      SELECT #{Enum.join(fields, ", ")}, continuation_header FROM #{source}
+      WHERE key = $1#{root_filter(segments?)}
+      """
+    end
 
-    case private_query(repo, sql, [physical]) do
+    case query_documents(db, sql, [physical], 0) do
       {:ok, %{rows: [row]}} ->
         {document, [stored]} = Enum.split(row, -1)
-        segmented? = segments? and not is_nil(List.last(document))
+        segmented? = match?([_, _, digest] when is_binary(digest), document)
 
         with {:ok, bytes} <- decode_document(document),
              {:ok, expected} <- journal_header(bytes, key, id, segmented?),
@@ -1195,6 +1272,23 @@ defmodule ExAgent.Store.Postgres do
       {:ok, %{rows: [[now, schema?]]}} -> checked_clock(now, schema?)
       {:error, _} = error -> error
       _ -> {:error, :invalid_store_clock}
+    end
+  end
+
+  defp transition_clock(repo, table) do
+    sql = "SELECT #{@clock_sql}, #{@run_header_schema}, #{FormatState.projection(table)}"
+
+    case private_query(repo, sql, [table, run_header_index(table)]) do
+      {:ok, %{rows: [[now, schema?, bytes]]}} ->
+        with {:ok, now} <- checked_clock(now, schema?),
+             {:ok, _} <- FormatState.write_level(bytes),
+             do: {:ok, now}
+
+      {:error, _} = error ->
+        error
+
+      _ ->
+        {:error, :invalid_store_clock}
     end
   end
 

@@ -60,7 +60,7 @@ defmodule ExAgent.Store do
 
   alias ExAgent.Server.Snapshot
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
-  alias ExAgent.Store.{Cursor, Postgres, Scope}
+  alias ExAgent.Store.{Cursor, Format, Postgres, Scope}
   alias ExAgent.RuntimeIdentity
   alias ExAgent.Continuation.{Lease, Record, RecoveryIndex, RunHeader, Storage, Transition}
 
@@ -148,7 +148,9 @@ defmodule ExAgent.Store do
     retention_subject: 3,
     scan_records: 3,
     scan_recovery: 5,
-    recovery_clock: 1
+    recovery_clock: 1,
+    format_level: 1,
+    finalize_format: 2
   ]
 
   @typedoc false
@@ -234,6 +236,67 @@ defmodule ExAgent.Store do
 
   @doc false
   @callback recovery_clock(term()) :: {:ok, non_neg_integer()} | {:error, term()}
+
+  @doc false
+  @callback format_level(term()) :: {:ok, pos_integer()} | {:error, term()}
+
+  @doc false
+  @callback finalize_format(term(), map()) :: {:ok, map()} | {:error, term()}
+
+  @doc stability: :candidate
+  @doc """
+  Read the active write format level of a Store. The level applies to the entire
+  backing table, including every namespace. Level 1 covers the 3.0.0 format.
+  Readers support every format their binary knows, independently of the write level.
+  """
+  @spec format_level(t()) :: {:ok, pos_integer()} | {:error, term()}
+  def format_level(store) do
+    case format_call(store, :format_level, []) do
+      {:ok, level} when is_integer(level) and level > 0 ->
+        with :ok <- Format.readable(:store, level, Format.latest()), do: {:ok, level}
+
+      {:error, _} = error ->
+        error
+
+      _ ->
+        {:error, :invalid_store_return}
+    end
+  end
+
+  @doc stability: :candidate
+  @doc """
+  Advance the Store by one format level after all replica readers support it.
+  ExAgent 3.0.0 supports level 1. This operation becomes available when a
+  future release adds the next level.
+
+  The Store compares the expected level and atomically records the new level
+  and an audit receipt with `:from`, `:to`, `:actor` and the Store's UTC
+  millisecond timestamp `:at`. A concurrent or repeated finalization returns
+  `{:error, {:format_level_conflict, current_level}}`.
+  The host supplies the authorized operator or deployment identity. PostgreSQL
+  requires enrollment through `ExAgent.Migration`. Finalization has no inverse.
+  """
+  @spec finalize_format(t(), keyword()) :: {:ok, map()} | {:error, term()}
+  def finalize_format(store, opts) do
+    change = Format.change!(opts)
+    format_call(store, :finalize_format, [change])
+  end
+
+  defp format_call(store, operation, args) do
+    target =
+      case normalize(store) do
+        %Scope{store: descriptor} -> descriptor
+        descriptor -> descriptor
+      end
+
+    with {mod, config} <- target,
+         {:module, ^mod} <- Code.ensure_loaded(mod),
+         true <- function_exported?(mod, operation, length(args) + 1) do
+      protect(fn -> apply(mod, operation, [config | args]) end, :load)
+    else
+      _ -> {:error, :unsupported_store_capability}
+    end
+  end
 
   @doc "Optional atomic capability; unknown or malformed declarations fail closed."
   def capabilities(%Scope{store: store}), do: capabilities(store)

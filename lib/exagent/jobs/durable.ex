@@ -15,11 +15,9 @@ if Code.ensure_loaded?(Oban) do
     execution. Queue arguments contain only a namespace and an opaque job ID.
 
     Use a dedicated PostgreSQL Repo configuration shared by Oban and C7. Apply
-    `migration_sql/0`, the Oban migrations and the Store.Postgres migrations in
-    a host release migration. Jobs use `exagent_snapshots` for C7 records.
-    Install that table in the Repo's default schema even if conversations use
-    a custom table. Apply the optional Store migration 3 to the default table
-    before setting `segments: true` in `use ExAgent.Jobs.Durable`.
+    the unified `ExAgent.Migration` and the Oban migrations in the host.
+    Jobs use `exagent_snapshots` for C7 records in the Repo's default schema.
+    Set `segments: true` in `use ExAgent.Jobs.Durable` to write fragments.
     Submit or wake inside a host transaction and run
     the worker after commit. Delivery inside a transaction on the worker's Repo
     returns `{:error, {:unsupported, :transactional_delivery}}` before effects.
@@ -235,8 +233,8 @@ if Code.ensure_loaded?(Oban) do
     end
 
     @doc """
-    Idempotent SQL for the host's admission table. Run it in a host migration
-    before upgrading durable workers. It installs the export
+    Idempotent SQL retained for existing host migrations. For new migrations
+    use `ExAgent.Migration`. The SQL installs the export
     marker, the durable delivery diagnostic and the index used to find
     reservations by evaluation identity.
     """
@@ -245,7 +243,7 @@ if Code.ensure_loaded?(Oban) do
 
     @doc """
     Check the Jobs admission table on the fixed Repo's search path without
-    reading job rows. Use `migration_sql/0` to install the table and its
+    reading job rows. Use `ExAgent.Migration` to install the table and its
     current export marker, delivery diagnostic and index. An incomplete or
     incompatible shape returns `{:error, :jobs_migration_required}`.
     """
@@ -286,7 +284,7 @@ if Code.ensure_loaded?(Oban) do
     A missing Jobs table returns `{:error, :missing_exagent_jobs_table}`.
     An incompatible Jobs schema returns `{:error, :jobs_migration_required}`
     using the same check as `check_schema/1`.
-    Check the configured Repo and install `migration_sql/0` in a host migration.
+    Apply the unified ExAgent migration on the configured Repo.
     """
     @spec start(t(), String.t(), definition_ref(), String.t(), keyword()) ::
             {:ok, String.t()} | {:error, term()}
@@ -460,9 +458,8 @@ if Code.ensure_loaded?(Oban) do
     their committed checkpoint.
     Returns `{:error, :unavailable}` if the Repo could not serve the query.
     Returns `{:error, :missing_exagent_snapshots_table}` when the configured Repo
-    cannot find the C7 table. Install the Store.Postgres migrations on that Repo.
-    A segmented body read with an inline descriptor returns
-    `{:error, {:store_option_required, :segments, true}}`. Enable segments on the worker.
+    cannot find the C7 table. Apply the unified ExAgent migration on that Repo.
+    Both worker configurations read supported inline and fragmented formats.
     """
     @spec status(t(), String.t()) :: {:ok, Job.t()} | {:error, term()}
     def status(h, id) do
@@ -632,9 +629,7 @@ if Code.ensure_loaded?(Oban) do
     @doc """
     Build tenant-scoped `job_status` and `wait_job` tools. `:max_wait_seconds`
     caps one model wait (default 60). Both tools observe the committed state.
-    They use the JSON projection of `ExAgent.Jobs.tools/2`. When the code is
-    `"store_option_required"`, the reply includes `"option": "segments"` and
-    `"required": true`.
+    They use the JSON projection of `ExAgent.Jobs.tools/2`.
     """
     @spec tools(t(), keyword()) :: [ExAgent.Tool.t()]
     def tools(h, opts \\ []),
@@ -659,7 +654,7 @@ if Code.ensure_loaded?(Oban) do
         {:error, %{__struct__: Postgrex.Error, postgres: %{code: :undefined_table}}} ->
           {:error, :missing_exagent_snapshots_table}
 
-        {:error, {:store_option_required, :segments, true}} = error ->
+        {:error, {:unsupported_store_format, _, _, _}} = error ->
           error
 
         {:error, _} ->

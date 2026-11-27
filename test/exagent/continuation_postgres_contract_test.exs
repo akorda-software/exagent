@@ -70,10 +70,11 @@ defmodule ExAgent.ContinuationPostgresContractTest do
       step("FOR UPDATE", rows)
     ]
 
-  defp transaction_prefix(rows, now), do: locked_root(rows) ++ [schema_step([[now, true]])]
+  defp transaction_prefix(rows, now, level \\ nil),
+    do: locked_root(rows) ++ [schema_step([[now, true, level]])]
 
   test "missing SQL 4 stops both interfaces before an update or a page read" do
-    Repo.script(locked_root([]) ++ [schema_step([[1_000, false]])])
+    Repo.script(locked_root([]) ++ [schema_step([[1_000, false, nil]])])
 
     assert {:error, {:store_migration_required, 4}} =
              Store.transition(store(), :agent, "conversation", :absent, create())
@@ -115,7 +116,7 @@ defmodule ExAgent.ContinuationPostgresContractTest do
     {:ok, bytes} = Record.encode(record, key())
 
     Repo.script(
-      transaction_prefix([[bytes]], 1_001) ++
+      transaction_prefix([[bytes]], 1_001, "1") ++
         [step("UPDATE", [[physical()]]), step("ON CONFLICT (key) DO UPDATE", [])]
     )
 
@@ -132,7 +133,7 @@ defmodule ExAgent.ContinuationPostgresContractTest do
     assert update =~ "continuation_header = $3"
     assert key == physical()
     assert {:ok, ^claimed} = Record.decode(written, key())
-    assert {:ok, %{status: :claimed, revision: 2}} = RunHeader.read(header, key(), false)
+    assert {:ok, %{status: :claimed, revision: 2}} = RunHeader.read(header, key())
 
     lease_key = Leases.key(physical())
     assert_receive {:sql, insert, [^lease_key, projection]}

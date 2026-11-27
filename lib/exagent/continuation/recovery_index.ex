@@ -37,11 +37,11 @@ defmodule ExAgent.Continuation.RecoveryIndex do
 
   def position?(_, _), do: false
 
-  def page(rows, namespace, limit, now, segments?) do
+  def page(rows, namespace, limit, now) do
     {page, lookahead} = Enum.split(rows, limit)
 
     with {:ok, entries} <-
-           ExAgent.Store.Inventory.collect(page, &header(&1, namespace, segments?)) do
+           ExAgent.Store.Inventory.collect(page, &header(&1, namespace)) do
       {issues, items} = Enum.split_with(entries, &is_map_key(&1, :reason))
 
       cursor =
@@ -63,14 +63,14 @@ defmodule ExAgent.Continuation.RecoveryIndex do
 
   def valid_issue?(_, _), do: false
 
-  defp header({at, key, {:lease_issue, issue}}, namespace, _) when at >= 0 do
+  defp header({at, key, {:lease_issue, issue}}, namespace) when at >= 0 do
     report = lease_issue(Leases.key(key), issue)
     if valid_issue?(report, namespace), do: {:ok, report}, else: {:error, :invalid_record}
   end
 
-  defp header({at, "agent:" <> id, bytes}, namespace, segments?) do
+  defp header({at, "agent:" <> id, bytes}, namespace) do
     with {:ok, {^namespace, :agent, _} = key} <- RuntimeIdentity.decode(id),
-         {:ok, item} <- RunHeader.read(bytes, key, segments?),
+         {:ok, item} <- RunHeader.read(bytes, key),
          true <- status?(at, item.status) do
       {:ok, Map.delete(item, :references)}
     else
@@ -79,7 +79,7 @@ defmodule ExAgent.Continuation.RecoveryIndex do
     end
   end
 
-  defp header(_, _, _), do: {:error, :invalid_record}
+  defp header(_, _), do: {:error, :invalid_record}
 
   defp status?(-2, :ready), do: true
   defp status?(-1, :uncertain), do: true

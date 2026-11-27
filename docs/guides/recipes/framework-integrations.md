@@ -16,6 +16,10 @@ of the installed `Agents` module and the Phoenix router. The generated tests
 mirror those directories under `test/`. Rerunning the generator keeps existing
 modules in their current paths.
 
+The installer generates the unified PostgreSQL migration. Existing
+applications can generate a pending migration with `mix exagent.upgrade`.
+[Store rollout](../migration.md#upgrade-postgresql-and-roll-out-a-store-format-level)
+
 The installer accepts `--repo`, `--pubsub`, `--table` and `--result-store`. Without `--pubsub`,
 the generated `Agents.pubsub/0` reads the Endpoint's `:pubsub_server` from the
 application environment at runtime. The installer starts `ExAgent.Conversations`
@@ -141,7 +145,7 @@ replica. [Rolling deployment](continuation-jobs.md#during-a-rolling-deployment)
 
 ### Resume recovered conversations
 
-After installing PostgreSQL Store migration 6, add one Recovery worker per
+After applying the unified PostgreSQL migration, add one Recovery worker per
 replica below the Repo and Oban. The generated chat authorizer grants
 `:system` the recovery operations for stored conversations in the
 corresponding owner namespace. Supply the list from the host's trusted tenant

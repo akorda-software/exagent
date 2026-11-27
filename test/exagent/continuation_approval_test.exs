@@ -33,6 +33,7 @@ defmodule ExAgent.ContinuationApprovalTest do
 
   test "approval binds logical effective args, schema, definition and revision without code" do
     a = approval(3)
+    assert %{"approval_version" => 2, "permission_rule" => nil} = a
     assert Approval.valid?(a)
     assert {:ok, decoded} = Jason.decode(Jason.encode!(a))
     assert decoded == a
@@ -67,6 +68,12 @@ defmodule ExAgent.ContinuationApprovalTest do
 
     assert {:ok, %{status: :pending, record: ^pending}} =
              Continuation.get(store, "conversation", diagnostics: true)
+
+    [{id, _}] = Map.to_list(pending["execution"]["progress"]["approvals"])
+    newer = put_in(pending, ["execution", "progress", "approvals", id, "approval_version"], 3)
+
+    assert {:error, {:unsupported_store_format, :approval, 2, 1}} =
+             Record.decode(Jason.encode!(newer), key())
 
     assert {:error, :invalid_transition} =
              Store.transition(store, :agent, "conversation", 3, claim(now() + 60_000, "new"))

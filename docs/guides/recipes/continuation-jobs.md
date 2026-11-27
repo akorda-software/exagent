@@ -8,27 +8,22 @@ built, fetch and compile the new dependencies, then run
 `mix deps.compile exagent --force` in the same Mix environment before
 compiling workers or applying migrations.
 
-Start Oban on your Repo with the worker's queue enabled. Apply the Oban migrations
-and `execute(ExAgent.Jobs.Durable.migration_sql())` for `exagent_jobs`.
-Install Store.Postgres schema versions 1, 2 and 4 on `exagent_snapshots` for C7.
-Backfill headers on an existing table. For the optional segmented layout,
-also install version 3 and pass `segments: true` to `use ExAgent.Jobs.Durable`.
-Use the same layout for operator reads and decisions.
+Start Oban on your Repo with the worker's queue enabled. Apply the Oban
+migrations and the unified ExAgent migration. Backfill headers on an
+existing table. For the optional segmented layout, pass `segments: true`
+to `use ExAgent.Jobs.Durable`.
+Both worker configurations support operator reads and decisions.
 [Run header migration](../migration.md#postgresql-continuation-run-headers)
-`Durable.status/2` and `Durable.wait/3` report
-`{:error, {:store_option_required, :segments, true}}` on a segmented body
-with an inline descriptor. The corresponding tool reply carries
-`error: "store_option_required"`, `option: "segments"` and `required: true`.
 Both tables use the Repo's default schema. If chats use `saas_snapshots`,
-migrate both `saas_snapshots` and `exagent_snapshots`. Apply Store version 5
-to the conversation table for keyed turns and Jobs notices.
-[Receipt migration](../migration.md#postgresql-turn-admission-receipts)
+pass it as the custom table. The unified migration also installs
+`exagent_snapshots` and the keyed-turn receipt columns.
+[Unified migration](../migration.md#upgrade-postgresql-and-roll-out-a-store-format-level)
 Use a fixed PostgreSQL Repo on every node,
 with Oban's normal persisted engine in production and `testing: :manual` in tests.
 Keep the Repo and Oban prefix stable. A cached handle returns `{:error, :unavailable}`
 when a new delivery would use a replacement instance on another Repo or prefix.
 Use Doctor's `--check-jobs` with `:jobs_repo` to verify the admission schema.
-Apply `Durable.migration_sql/0` if `start/5` reports
+Check the unified migration if `start/5` reports
 `:missing_exagent_jobs_table` or `:jobs_migration_required`.
 
 ```elixir

@@ -392,11 +392,11 @@ principal for each caller across requests and replicas.
 
 Use a dedicated scope and ID. The Store needs the atomic turn-admission
 capability. PostgreSQL uses the existing SQL 5 admission tables and keeps
-the claim across restarts. The journal permits 256 live receipts per principal
-and 1,024 per endpoint across all replicas. Both approvals and declines use a
-receipt until the signed state expires. The TTL starts when the form is issued
-and defaults to five minutes. Set `:ttl_ms` to a short window that gives users
-time to review.
+the claim across restarts. The Store limits live receipts to 256 per
+principal and 1,024 per endpoint across replicas. Both approvals
+and declines use a receipt until the signed state expires. The TTL starts
+when the form is issued and defaults to five minutes. Set `:ttl_ms` to a
+short window that gives users time to review.
 
 When the tool requires approval, the Plug returns a form in `inputRequests`
 and a signed `requestState`. A follow-up must authenticate as the same
@@ -821,7 +821,8 @@ Protocol switches (101) are rejected.
 ## Answer a form in an MCP continuation
 
 An imported July tool advertises form elicitation when it runs at the
-root of a bound C7 execution. An `input_required` reply with supported forms
+root of a bound C7 execution.
+An `input_required` reply with supported forms
 pauses the run. Read the resulting `%Continuation.DeferredCall{kind: :input}`
 from `Continuation.pending/2`. Present the requesting server and its forms
 from `call.meta["inputRequests"]`. Let the user review, decline or cancel.

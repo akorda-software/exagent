@@ -31,6 +31,10 @@ assert Code.ensure_loaded?(ExAgent.UsageLimits.Budget)
 refute Code.ensure_loaded?(Oban)
 refute Code.ensure_loaded?(ExAgent.Jobs.Durable)
 
+assert_raise ArgumentError, "ExAgent.Migration requires ecto_sql and a PostgreSQL Repo", fn ->
+  ExAgent.Migration.up(version: 1)
+end
+
 defmodule WithoutEctoProbe do
   import ExUnit.Assertions
   alias ExAgent.{Continuation, Jobs, Permissions, Server, Store, Tool}

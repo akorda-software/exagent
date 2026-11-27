@@ -71,7 +71,8 @@ if Code.ensure_loaded?(Ecto) do
     end
 
     @doc """
-    Statements for host migration `version: 1`. An unsupported version or
+    Statements retained for host migration `version: 1` and repair.
+    For new installations use `ExAgent.Migration`. An unsupported version or
     direction raises `ArgumentError`. Reapply the up statements in a locked
     host migration to restore missing columns and indexes and the `settled`
     column's `NOT NULL DEFAULT false`. Surviving charges are retained, and
