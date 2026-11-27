@@ -7,11 +7,12 @@ defmodule ExAgent.Migration do
 
   Call from a transactional host Ecto migration and pin both versions:
 
-      def up, do: ExAgent.Migration.up(version: 1)
-      def down, do: ExAgent.Migration.down(version: 0)
+      def up, do: ExAgent.Migration.up(version: 2)
+      def down, do: ExAgent.Migration.down(version: 1)
 
   Version 1 includes the Store's historical SQL 1–6 and the Jobs, Budget,
-  RateLimiter, Memory and ResultStore relations. Oban and host application
+  RateLimiter, Memory and ResultStore relations. Version 2 adds Budget receipt
+  labels and threshold claims. Oban and host application
   tables have their own migrations. The Repo's first schema on its search
   path owns the installation. An alternate Ecto prefix must match that schema.
 
@@ -36,10 +37,11 @@ defmodule ExAgent.Migration do
   alias ExAgent.UsageLimits.Budget.Postgres, as: Budget
 
   @compile {:no_warn_undefined, [Ecto.Migration, Budget, Quota, ResultStore]}
-  @version 1
+  @version 2
   @snapshots "exagent_snapshots"
   @memory "exagent_memory"
   @ledger "exagent_schema_migrations"
+  @budget_thresholds "exagent_spend_budget_thresholds"
   @shared ~w(exagent_jobs exagent_quota_cooldowns exagent_quota_attempts
     exagent_spend_budget_reservations exagent_spend_budget_accounts exagent_tool_results)
 
@@ -52,9 +54,11 @@ defmodule ExAgent.Migration do
   def up(opts \\ []), do: schedule(:up, opts, @version)
 
   @doc """
-  Roll back to the target `:version`. Version 0 removes enrollment and empty
-  tables created by the unified migration. It preserves adopted tables and
-  their additive schema repairs. It refuses to undo a finalized format level.
+  Roll back to the target `:version`. Rolling back version 2 drops Budget
+  attribution and threshold claims while preserving spend receipts. Version 0
+  removes enrollment and empty tables created by the unified migration. It
+  preserves adopted tables and their additive schema repairs. It refuses to
+  undo a finalized format level.
   """
   @spec down(keyword()) :: :ok
   def down(opts \\ []), do: schedule(:down, opts, 0)
@@ -87,8 +91,9 @@ defmodule ExAgent.Migration do
     Memory.schema_sql(memory_table)
     new_names = store_tables(table) ++ [memory_table, sequence(memory_table)]
 
-    if Enum.uniq(new_names) != new_names or Enum.any?(new_names, &(&1 in [@ledger | @shared])),
-      do: raise(ArgumentError, "ExAgent migration table names collide")
+    if Enum.uniq(new_names) != new_names or
+         Enum.any?(new_names, &(&1 in [@ledger, @budget_thresholds | @shared])),
+       do: raise(ArgumentError, "ExAgent migration table names collide")
 
     {table, memory_table}
   end
@@ -146,12 +151,52 @@ defmodule ExAgent.Migration do
        when enrolled != table or enrolled_memory != memory,
        do: raise(ArgumentError, "the unified schema uses different table options")
 
-  defp migrate(repo, nil, :up, 1, table, memory), do: enroll(repo, table, memory)
+  defp migrate(repo, nil, :up, target, table, memory) when target >= 1 do
+    enroll(repo, table, memory)
+    migrate(repo, %{version: 1}, :up, target, table, memory)
+  end
+
+  defp migrate(repo, %{version: version}, :up, target, _, _) when version < target do
+    for step <- (version + 1)..target, do: apply_version!(repo, :up, step, step)
+    :ok
+  end
+
+  defp migrate(repo, %{version: version} = state, :down, target, table, memory)
+       when version > 1 and version > target do
+    apply_version!(repo, :down, version, version - 1)
+    migrate(repo, %{state | version: version - 1}, :down, target, table, memory)
+  end
 
   defp migrate(repo, state, :down, 0, _table, _memory) when not is_nil(state),
     do: unenroll(repo, state)
 
   defp migrate(_, _, _, _, _, _), do: :ok
+
+  defp apply_version!(repo, direction, step, applied) do
+    statements!(repo, version_sql(direction, step))
+    query!(repo, "UPDATE #{@ledger} SET version = $1 WHERE singleton", [applied])
+  end
+
+  defp version_sql(:up, 2) do
+    [
+      "ALTER TABLE exagent_spend_budget_reservations ADD COLUMN labels jsonb",
+      """
+      CREATE TABLE #{@budget_thresholds} (
+        scope bytea NOT NULL REFERENCES exagent_spend_budget_accounts (scope),
+        window_start bigint NOT NULL,
+        threshold smallint NOT NULL CHECK (threshold BETWEEN 1 AND 100),
+        PRIMARY KEY (scope, window_start, threshold)
+      )
+      """
+    ]
+  end
+
+  defp version_sql(:down, 2) do
+    [
+      "DROP TABLE #{@budget_thresholds}",
+      "ALTER TABLE exagent_spend_budget_reservations DROP COLUMN labels"
+    ]
+  end
 
   defp enroll(repo, table, memory) do
     stores = store_tables(table)

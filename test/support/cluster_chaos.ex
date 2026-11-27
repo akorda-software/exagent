@@ -6,7 +6,6 @@ defmodule ExAgent.Test.ClusterChaos do
   alias ExAgent.Coordination.Flow
   alias ExAgent.Message.Part.ToolCall
   alias ExAgent.Models.Test
-  alias ExAgent.RateLimiter.Postgres, as: Quota
   alias ExAgent.Test.ClusterChaos.History
   alias ExAgent.UsageLimits.Budget
 
@@ -40,6 +39,11 @@ defmodule ExAgent.Test.ClusterChaos do
   defmodule Migration do
     use Ecto.Migration
     def up, do: Oban.Migration.up(prefix: "exagent_chaos")
+  end
+
+  defmodule ExAgentSchema do
+    use Ecto.Migration
+    def up, do: ExAgent.Migration.up()
   end
 
   def private_database! do
@@ -161,11 +165,7 @@ defmodule ExAgent.Test.ClusterChaos do
 
     Repo.query!("CREATE SCHEMA #{@prefix}")
     :ok = Ecto.Migrator.up(Repo, 1, Migration, prefix: @prefix, log: false)
-    :ok = Store.Postgres.migrate(Repo)
-    Enum.each(Store.Postgres.migration_sql(:up, version: 3), &Repo.query!/1)
-    Repo.query!(Durable.migration_sql())
-    Enum.each(Budget.Postgres.migration_sql(:up), &Repo.query!/1)
-    Enum.each(Quota.migration_sql(:up, version: 1), &Repo.query!/1)
+    :ok = Ecto.Migrator.up(Repo, 2, ExAgentSchema, log: false)
     History.install!()
   end
 

@@ -1757,7 +1757,7 @@ and classifier guards and tools. Each classifier inference reserves before
 dispatch. A successful qualified price settles the hold. Failed attempts
 keep their reservation or raise it to a known subtotal.
 
-Apply the unified ExAgent migration on the Repo and search path shared by the
+Apply unified ExAgent migration version 2 on the Repo and search path shared by the
 replicas. [Migration](migration.md#upgrade-postgresql-and-roll-out-a-store-format-level)
 
 ```elixir
@@ -1810,6 +1810,31 @@ and accepts a repeat that requests the already active ceiling.
 A full estimate may differ from the invoice, and an attempt can cost more
 than its quote. Set the quote for the amount you intend to reserve.
 Use `usage_limits:` for retrospective execution-tree thresholds.
+
+### Read the spend ledger
+
+Call `Budget.balance(budget, [])` to read the current window from PostgreSQL
+or `ExAgent.UsageLimits.Budget.ETS`. The result includes `window_start` in Unix
+milliseconds, `limit_cents`, `charged_cents`, `held_cents` and `partial?`.
+Pending holds carry over from earlier windows. While they remain, a known
+charge is a subtotal. The charge is `nil` when no positive subtotal is known.
+The read uses a committed snapshot without the admission lock.
+
+Call `Postgres.statement(account, limit: 50)` to read receipt IDs, amounts
+and attribution for the authorized account. Pass the result's `next` as
+`after: next` for the next page. Each page reflects the committed rows at
+read time. An open receipt has `charged_cents: nil`. Labels can include
+`model`, requested `tier`, host agent name and operation `kind`. The
+runtime omits missing or invalid labels and values over 64 UTF-8 bytes.
+
+Configure `thresholds: [80, 100]` on each account handle to receive the
+candidate `[:exagent, :spend_budget, :threshold]` Telemetry event when
+settled charges reach those percentages of the ceiling. The comparison
+uses the charged receipt's window and the ceiling active at observation.
+Each account claims a threshold once per window, including across
+PostgreSQL replicas. Telemetry delivery is best effort. Use the
+`[:exagent, :spend_budget, :settlement]` event to observe charged cents,
+known subtotals and coverage. See `ExAgent.Telemetry`.
 
 #### Isolate budget database connections
 

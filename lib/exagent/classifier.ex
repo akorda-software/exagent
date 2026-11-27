@@ -276,7 +276,9 @@ defmodule ExAgent.Classifier do
       },
       call:
         JSON.with_string_keys(fn ctx, %{"text" => text} ->
-          tool_outcome(execute(classifier, text, ctx.execution_scope, tool_mode(ctx)))
+          tool_outcome(
+            execute(classifier, text, ctx.execution_scope, tool_mode(ctx), ctx.agent_name)
+          )
         end)
     )
   end
@@ -291,7 +293,7 @@ defmodule ExAgent.Classifier do
   def classify_guard(_, _, %ExecutionScope{}), do: error(:cassette_unsupported)
   def classify_guard(_, _, _), do: error(:execution_scope_required)
 
-  defp execute(classifier, input, scope, mode) do
+  defp execute(classifier, input, scope, mode, agent \\ nil) do
     deadline =
       min((scope && scope.deadline) || :infinity, CallTimeout.deadline(classifier.timeout))
 
@@ -304,7 +306,7 @@ defmodule ExAgent.Classifier do
 
         with :ok <- RateLimiter.dispatch(quota),
              :ok <- ready(scope, deadline),
-             {:ok, spend} <- Budget.reserve(scope_budget(scope), id, deadline) do
+             {:ok, spend} <- reserve_budget(classifier, scope, id, deadline, agent) do
           try do
             case admit(classifier, scope, mode, id) do
               {:ok, request_id} ->
@@ -325,6 +327,11 @@ defmodule ExAgent.Classifier do
     else
       {:error, reason} -> admission_error(reason)
     end
+  end
+
+  defp reserve_budget(classifier, scope, id, deadline, agent) do
+    labels = %{"agent" => agent, "model" => classifier.identity.name, "kind" => "classification"}
+    Budget.reserve(scope_budget(scope), id, deadline, nil, labels)
   end
 
   defp ready(scope, deadline) do

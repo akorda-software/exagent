@@ -16,6 +16,11 @@ defmodule ExAgent.SpendBudgetPostgresTest do
     use Ecto.Repo, otp_app: :exagent, adapter: Ecto.Adapters.Postgres
   end
 
+  defmodule ExAgentSchema do
+    use Ecto.Migration
+    def up, do: ExAgent.Migration.up()
+  end
+
   defmodule LoseReserveAck do
     @behaviour ExAgent.UsageLimits.Budget.Adapter
 
@@ -29,7 +34,7 @@ defmodule ExAgent.SpendBudgetPostgresTest do
   end
 
   setup_all do
-    Enum.each(Postgres.migration_sql(:up), &TestRepo.query!/1)
+    assert Ecto.Migrator.up(TestRepo, 2, ExAgentSchema, log: false) in [:ok, :already_up]
     :ok
   end
 
@@ -56,6 +61,9 @@ defmodule ExAgent.SpendBudgetPostgresTest do
     assert {:ok, [%{id: "legacy", held_cents: ^cents}]} = Postgres.pending(ledger)
     assert :ok = Budget.reconcile(budget(ledger), "legacy", cents)
     assert {:ok, []} = Postgres.pending(ledger)
+
+    assert {:ok, %{entries: [%{id: "legacy", charged_cents: ^cents, labels: %{}}], next: nil}} =
+             Postgres.statement(ledger, [])
 
     assert [[^held]] =
              TestRepo.query!(
@@ -91,6 +99,10 @@ defmodule ExAgent.SpendBudgetPostgresTest do
 
     assert {:ok, ^upgraded} =
              Postgres.update_limits(old, limit_cents: 0.00015)
+
+    assert {:ok,
+            %{limit_cents: 0.00015, charged_cents: 0.00004, held_cents: 0.00001, partial?: true}} =
+             Budget.balance(budget(replica), [])
 
     assert {:error, :spend_budget_policy_mismatch} =
              Postgres.update_limits(replica, limit_cents: 0.0002)
@@ -140,6 +152,10 @@ defmodule ExAgent.SpendBudgetPostgresTest do
                Postgres.settle(ledger, "higher", {:priced, 60}, 100)
 
       assert {:ok, [%{id: "higher", held_cents: 0.00004}]} = Postgres.pending(ledger)
+
+      assert {:ok,
+              %{limit_cents: 0.0001, charged_cents: 0.00003, held_cents: 0.00004, partial?: true}} =
+               Budget.balance(budget(ledger), timeout: 1_000)
     after
       send(locker.pid, :unlock)
       assert {:ok, :released} = Task.await(locker, @timeout)
@@ -148,6 +164,108 @@ defmodule ExAgent.SpendBudgetPostgresTest do
     assert :ok = Postgres.settle(ledger, "higher", {:priced, 60}, @timeout)
     assert {:ok, []} = Postgres.pending(ledger)
   end
+
+  test "statement pages are scoped and retain only bounded labels from admission" do
+    ledger = account(Run.new_id("statement"))
+    other = account(Run.new_id("statement"))
+    model = String.duplicate("é", 32)
+
+    labels = %{
+      "kind" => "model",
+      "tier" => "flex",
+      "model" => model,
+      "agent" => model <> "x",
+      "freeform" => "prompt content"
+    }
+
+    assert :ok = Postgres.reserve(other, request("between", 7), @timeout)
+    assert :ok = Postgres.reserve(ledger, Map.put(request("a", 10), :labels, labels), @timeout)
+    assert :ok = Postgres.reserve(ledger, request("c", 10), @timeout)
+    assert :ok = Postgres.settle(ledger, "c", :unused, @timeout)
+
+    assert {:ok, %{entries: [first], next: "a"}} = Postgres.statement(ledger, limit: 1)
+    assert first.id == "a"
+    assert first.labels == %{"kind" => "model", "tier" => "flex", "model" => model}
+    assert first.held_cents == 0.00001
+    assert first.charged_cents == nil
+    assert first.window_start <= first.reserved_at
+
+    assert {:ok, %{entries: [%{id: "c", labels: %{}, charged_cents: 0}], next: nil}} =
+             Postgres.statement(ledger, limit: 1, after: "a")
+
+    assert {:ok, %{entries: [], next: nil}} = Postgres.statement(ledger, after: "c")
+  end
+
+  test "replicas claim each percent once for the original window" do
+    start_supervised!({ReplicaRepo, TestRepo.config()})
+    scope = Run.new_id("threshold")
+    opts = [scope: scope, limit_cents: 100, window_ms: @window, thresholds: [75, 50]]
+    left = Postgres.new(TestRepo, opts)
+    right = Postgres.new(ReplicaRepo, opts)
+    account = Base.encode16(left.scope, case: :lower)
+    ref = make_ref()
+
+    :ok =
+      :telemetry.attach(
+        ref,
+        [:exagent, :spend_budget, :threshold],
+        &__MODULE__.threshold/4,
+        {self(), account}
+      )
+
+    on_exit(fn -> :telemetry.detach(ref) end)
+
+    assert {:ok, %{window_start: current}} = Budget.balance(budget(left), [])
+
+    for window <- [current - @window, current] do
+      first = "left-#{window}"
+      second = "right-#{window}"
+      assert :ok = Postgres.reserve(left, request(first, 30_000_000), @timeout)
+      assert :ok = Postgres.reserve(right, request(second, 50_000_000), @timeout)
+
+      if window != current do
+        TestRepo.query!(
+          "UPDATE exagent_spend_budget_reservations SET window_start = $2 WHERE scope = $1",
+          [left.scope, window]
+        )
+      end
+
+      replies =
+        [{left, first, 30_000_000}, {right, second, 50_000_000}]
+        |> Enum.map(fn {ledger, id, amount} ->
+          Task.async(fn -> Postgres.settle(ledger, id, {:priced, amount}, @timeout) end)
+        end)
+        |> Task.await_many(@timeout)
+
+      assert replies == [:ok, :ok]
+
+      assert_receive {:threshold, ^window, 50,
+                      %{count: 1, limit_cents: 100, charged_cents: charged}},
+                     @timeout
+
+      assert charged in [50, 80]
+
+      assert_receive {:threshold, ^window, 75, %{count: 1, limit_cents: 100, charged_cents: 80}},
+                     @timeout
+
+      assert :ok = Postgres.settle(right, first, {:priced, 30_000_000}, @timeout)
+      assert :ok = Postgres.settle(left, second, {:priced, 50_000_000}, @timeout)
+    end
+
+    refute_receive {:threshold, _, _, _}
+
+    assert %{rows: [[4]]} =
+             TestRepo.query!(
+               "SELECT count(*) FROM exagent_spend_budget_thresholds WHERE scope = $1",
+               [left.scope]
+             )
+  end
+
+  def threshold(_event, measurements, %{account: account} = meta, {owner, account}) do
+    send(owner, {:threshold, meta.window_start, meta.threshold, measurements})
+  end
+
+  def threshold(_event, _measurements, _metadata, _context), do: :ok
 
   test "media and a durable priced tool share the same account and unknown cost keeps its hold" do
     ledger =
@@ -335,6 +453,9 @@ defmodule ExAgent.SpendBudgetPostgresTest do
       """,
       [ledger.scope, @window]
     )
+
+    assert {:ok, %{charged_cents: nil, held_cents: 0.00004, partial?: true}} =
+             Budget.balance(budget(ledger), [])
 
     assert {:deny, :unknown} = Postgres.reserve(ledger, request("next", 61), @timeout)
     assert :ok = Postgres.reserve(ledger, request("next", 60), @timeout)

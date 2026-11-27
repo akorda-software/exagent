@@ -20,6 +20,7 @@ First version, for `exagent ~> 3.0` and `phoenix_live_dashboard ~> 0.9`.
   which are redacted by default.
 - Tagged read errors display bounded messages. Unknown usage is shown as `—`
   and a known subtotal with missing parts as a lower bound (`≥`).
+- Usage can display the balance and coverage of a host-authorized spend account.
 - Page configuration is resolved on the server by name. Move options from
   the router to `config :exagent_dashboard, :pages` and pass `config: :name`.
 - Store inventories revalidate authorization on every read and bind their

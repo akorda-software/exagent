@@ -5,6 +5,7 @@ defmodule ExAgent.MigrationTest do
   alias ExAgent.Message.Usage
   alias ExAgent.Server.Snapshot
   alias ExAgent.Test.ContinuationFixtures, as: Fixture
+  alias ExAgent.UsageLimits.Budget
 
   @moduletag :postgres
 
@@ -30,6 +31,12 @@ defmodule ExAgent.MigrationTest do
     use Ecto.Migration
     def up, do: ExAgent.Migration.up(version: 1, table: "Messages", memory_table: "Notes")
     def down, do: ExAgent.Migration.down(version: 0, table: "Messages", memory_table: "Notes")
+  end
+
+  defmodule BudgetLedger do
+    use Ecto.Migration
+    def up, do: ExAgent.Migration.up(version: 2)
+    def down, do: ExAgent.Migration.down(version: 1)
   end
 
   setup do
@@ -97,12 +104,12 @@ defmodule ExAgent.MigrationTest do
                Store.Postgres.transition(Repo, Fixture.key(), :absent, Fixture.create())
 
       assert Migration.migrated_version(repo: Repo) == 0
-      assert %{status: :warning, details: %{pending_version: 1}} = doctor("store.migration")
+      assert %{status: :warning, details: %{pending_version: 2}} = doctor("store.migration")
       assert :ok == Ecto.Migrator.up(Repo, 1, All, log: false)
       assert Migration.migrated_version(repo: Repo) == 1
       assert {:ok, 1} = Store.format_level({Store.Postgres, Repo})
 
-      assert %{status: :ok, details: %{applied_version: 1, target_version: 1}} =
+      assert %{status: :warning, details: %{applied_version: 1, target_version: 2}} =
                doctor("store.migration")
 
       assert :ok = Store.Postgres.check_recovery_schema(Repo)
@@ -118,6 +125,74 @@ defmodule ExAgent.MigrationTest do
       assert {:ok, %Snapshot{revision: 1}} = Store.Postgres.load_agent_snapshot(Repo, "legacy")
       assert {:ok, _, %{"note" => "kept"}} = ExAgent.Memory.Postgres.load(Repo, "tenant")
     end
+  end
+
+  test "v2 upgrades an attributed ledger from v1 and rolls back without losing receipts" do
+    assert :ok == Ecto.Migrator.up(Repo, 1, All, log: false)
+
+    ledger =
+      Budget.Postgres.new(Repo, scope: "v1 ledger", limit_cents: 100, window_ms: 86_400_000)
+
+    row =
+      Repo.query!(
+        """
+        INSERT INTO exagent_spend_budget_accounts (scope, limit_microcents, window_ms)
+        VALUES ($1, $2, $3)
+        """,
+        [ledger.scope, 100_000_000, 86_400_000]
+      )
+
+    assert row.num_rows == 1
+
+    assert %{num_rows: 1} =
+             Repo.query!(
+               """
+               INSERT INTO exagent_spend_budget_reservations
+                 (scope, id, request_id, reserved_at, window_start, held_microcents)
+               VALUES ($1, 'v1', 'old-request', 1, 0, 1000000)
+               """,
+               [ledger.scope]
+             )
+
+    assert %{status: :warning, details: %{applied_version: 1, pending_version: 2}} =
+             doctor("store.migration")
+
+    assert :ok == Ecto.Migrator.up(Repo, 2, BudgetLedger, log: false)
+
+    assert %{status: :ok, details: %{applied_version: 2, target_version: 2}} =
+             doctor("store.migration")
+
+    assert {:ok, 1} = Store.format_level({Store.Postgres, Repo})
+
+    assert {:ok, %{entries: [%{id: "v1", held_cents: 1, charged_cents: nil, labels: %{}}]}} =
+             Budget.Postgres.statement(ledger, [])
+
+    request = %{
+      id: "v2",
+      request_id: "new-request",
+      amount: 1_000_000,
+      labels: %{"kind" => "model"}
+    }
+
+    assert :ok = Budget.Postgres.reserve(ledger, request, 5_000)
+    assert :ok = Budget.Postgres.settle(ledger, "v1", {:priced, 500_000}, 5_000)
+    assert :ok == Ecto.Migrator.down(Repo, 2, BudgetLedger, log: false)
+    assert Migration.migrated_version(repo: Repo) == 1
+    assert %{rows: [[nil]]} = Repo.query!("SELECT to_regclass('exagent_spend_budget_thresholds')")
+
+    assert %{rows: [["v1", 500_000], ["v2", nil]]} =
+             Repo.query!(
+               "SELECT id, charged_microcents FROM exagent_spend_budget_reservations ORDER BY id"
+             )
+
+    assert %{rows: [[false]]} =
+             Repo.query!("""
+             SELECT EXISTS (
+               SELECT 1 FROM pg_attribute
+               WHERE attrelid = 'exagent_spend_budget_reservations'::regclass
+                 AND attname = 'labels' AND NOT attisdropped
+             )
+             """)
   end
 
   test "a fresh table writes segments and service tiers at the 3.0 level" do

@@ -4,7 +4,7 @@ defmodule ExAgent.Run.BufferedRequest do
   alias ExAgent.{CallTimeout, ExecutionScope, RateLimiter, RunStream}
   alias ExAgent.UsageLimits.Budget
 
-  def execute(config, deadline, scope, request_id, dispatch) do
+  def execute(config, deadline, scope, request_id, agent, dispatch) do
     with :ok <- ready(scope, deadline),
          :ok <- ExecutionScope.check_normalized_tokens(scope),
          {:ok, quota} <- reserve_quota(config, deadline) do
@@ -14,13 +14,25 @@ defmodule ExAgent.Run.BufferedRequest do
 
         with :ok <- RateLimiter.dispatch(quota),
              :ok <- ready(scope, deadline),
-             {:ok, hold} <- Budget.reserve(budget, request_id, deadline) do
+             {:ok, hold} <- reserve_budget(budget, config, agent, request_id, deadline) do
           dispatch_reserved(scope, deadline, quota, hold, dispatch)
         end
       after
         RateLimiter.release(quota)
       end
     end
+  end
+
+  defp reserve_budget(nil, _config, _agent, _id, _deadline), do: {:ok, nil}
+
+  defp reserve_budget(budget, config, agent, id, deadline) do
+    labels = %{
+      "agent" => agent,
+      "model" => config.model.id,
+      "kind" => Atom.to_string(config.operation)
+    }
+
+    Budget.reserve(budget, id, deadline, nil, labels)
   end
 
   def ready(scope, deadline) do

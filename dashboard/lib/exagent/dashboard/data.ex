@@ -4,6 +4,7 @@ defmodule ExAgent.Dashboard.Data do
   # public runtime queries or scoped Store inventories.
 
   alias ExAgent.{Continuation, Runtime, Store}
+  alias ExAgent.UsageLimits.Budget
 
   @list_limit 10_000
   @usage_limit 500
@@ -48,12 +49,20 @@ defmodule ExAgent.Dashboard.Data do
 
   defp config_options!(opts) do
     unless Keyword.keyword?(opts), do: invalid!(:config, "a keyword list")
-    opts = Keyword.validate!(opts, content: false, conversations: nil, continuations: nil)
+
+    opts =
+      Keyword.validate!(opts,
+        content: false,
+        conversations: nil,
+        continuations: nil,
+        spend_budget: nil
+      )
 
     %{
       content: content!(opts[:content]),
       conversations: listing!(opts[:conversations], :conversations),
-      continuations: listing!(opts[:continuations], :continuations)
+      continuations: listing!(opts[:continuations], :continuations),
+      spend_budget: budget_accessor!(opts[:spend_budget])
     }
   end
 
@@ -87,7 +96,14 @@ defmodule ExAgent.Dashboard.Data do
   end
 
   defp mfa!({m, f, a} = mfa, _key) when is_atom(m) and is_atom(f) and is_list(a), do: mfa
+
+  defp mfa!(_, :spend_budget),
+    do: invalid!(:spend_budget, "a {module, function, args} returning a Budget")
+
   defp mfa!(_, key), do: invalid!(key, ":scope and :namespaces as {m, f, args}")
+
+  defp budget_accessor!(nil), do: nil
+  defp budget_accessor!(mfa), do: mfa!(mfa, :spend_budget)
 
   defp invalid!(key, expected) do
     raise ArgumentError, "ExAgent.Dashboard #{inspect(key)} must be #{expected}"
@@ -688,6 +704,46 @@ defmodule ExAgent.Dashboard.Data do
 
   defp usage_line(usage) do
     "#{measure(dimension(usage, :input))} in, #{measure(dimension(usage, :output))} out"
+  end
+
+  ## Spend budget
+
+  def spend_budget(nil, _deadline), do: nil
+
+  def spend_budget(mfa, deadline) do
+    fallback = {:error, "Spend budget unavailable"}
+    read_before(deadline, fn -> read_balance(mfa, deadline, fallback) end, fallback)
+  end
+
+  defp read_balance({m, f, a}, deadline, fallback) do
+    with %Budget{} = budget <- apply(m, f, a),
+         timeout when timeout > 0 <- remaining(deadline),
+         {:ok, balance} <- Budget.balance(budget, timeout: timeout) do
+      {:ok, show_balance(balance)}
+    else
+      _ -> fallback
+    end
+  rescue
+    _ -> fallback
+  catch
+    _, _ -> fallback
+  end
+
+  defp show_balance(balance) do
+    charged =
+      case balance do
+        %{charged_cents: nil} -> "—"
+        %{charged_cents: cents, partial?: true} -> "≥ #{cents}"
+        %{charged_cents: cents} -> to_string(cents)
+      end
+
+    %{
+      window: time(balance.window_start),
+      limit: to_string(balance.limit_cents),
+      held: to_string(balance.held_cents),
+      charged: charged,
+      coverage: if(balance.partial?, do: "Partial", else: "Complete")
+    }
   end
 
   ## Formatting

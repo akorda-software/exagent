@@ -13,6 +13,16 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Libro de gasto (ola 31, propuesta 5).** Saldo candidato en ETS y
+  PostgreSQL, recibos paginados con atribución, eventos de liquidación y
+  avisos reclamados una vez por ventana y umbral. La migración unificada 2
+  conserva los recibos de v1. El panel de Usage conserva la cobertura.
+  Con PostgreSQL privado y cinco ráfagas por tamaño, la mediana del p95
+  reserva más liquidación pasó de 196,7 a 185,7 ms con 64 intentos y de
+  699,0 a 700,6 ms con 256. Se verificaron saldo sin bloqueo, migración
+  desde v1, atribución, paginación y avisos entre réplicas.
+  [Migración](../guides/migration.md#read-the-spend-ledger)
+
 - **Pausas de entrada en Chat (ola 30, propuesta 3).** Proyección por tipo,
   formulario plano revisado por guardrails y entrega por Oban. AG-UI 1.0.5
   ejercita el sobre, el interrupt y SSE en Node 26. Las pruebas cubren

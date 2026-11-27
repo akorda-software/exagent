@@ -18,11 +18,17 @@ defmodule ExAgent.UsageLimits.Budget.Adapter do
   A partial price raises the hold to at least the known subtotal. A full price
   replaces the hold. `:unused` releases it only when the attempt never started.
   The adapter accepts retried reports idempotently. A conflict with a closed
-  reservation leaves the applied amount intact. Receive only account handles,
-  opaque identifiers and amounts from the runtime.
+  reservation leaves the applied amount intact. The runtime can include bounded
+  attribution in a request. Receipts may omit unknown labels.
   """
 
-  @type request :: %{id: String.t(), request_id: String.t(), amount: pos_integer()}
+  @type labels :: %{String.t() => String.t()}
+  @type request :: %{
+          required(:id) => String.t(),
+          required(:request_id) => String.t(),
+          required(:amount) => pos_integer(),
+          optional(:labels) => labels()
+        }
   @type settlement :: :unused | {:partial | :priced, non_neg_integer()}
   @type settlement_error ::
           ExAgent.UsageLimits.Budget.unavailable()
@@ -39,4 +45,14 @@ defmodule ExAgent.UsageLimits.Budget.Adapter do
   @doc "Applies the evidence to an existing reservation within the relative IO budget."
   @callback settle(handle :: term(), String.t(), settlement(), timeout_ms :: pos_integer()) ::
               :ok | {:error, settlement_error()}
+
+  @doc """
+  Reads one committed balance snapshot without taking the account's admission lock.
+  Returns amounts in cents. An unavailable snapshot returns an error.
+  """
+  @callback balance(handle :: term(), timeout_ms :: pos_integer()) ::
+              {:ok, ExAgent.UsageLimits.Budget.balance()}
+              | {:error, ExAgent.UsageLimits.Budget.unavailable()}
+
+  @optional_callbacks balance: 2
 end

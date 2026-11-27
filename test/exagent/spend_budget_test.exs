@@ -7,6 +7,7 @@ defmodule ExAgent.SpendBudgetTest do
   alias ExAgent.Message.Part.ToolCall
   alias ExAgent.Models.{Fallback, Test}
   alias ExAgent.UsageLimits.Budget
+  alias ExAgent.UsageLimits.Budget.ETS, as: Ledger
 
   defmodule Adapter do
     @behaviour ExAgent.UsageLimits.Budget.Adapter
@@ -31,6 +32,134 @@ defmodule ExAgent.SpendBudgetTest do
       end
     end
   end
+
+  test "local balance bypasses the writer, preserves uncertain holds and protects closed receipts" do
+    name = __MODULE__.BalanceLedger
+
+    owner =
+      start_supervised!(
+        {Ledger, name: name, limit_cents: 10, window_ms: :timer.hours(24), max_receipts: 1}
+      )
+
+    budget = Budget.new(adapter: {Ledger, name}, reservation_cents: 5)
+    request = %{id: "held", request_id: "attempt", amount: 5_000_000}
+
+    assert {:ok, %{limit_cents: 10, charged_cents: 0, held_cents: 0, partial?: false}} =
+             Budget.balance(budget, [])
+
+    assert :ok = Ledger.reserve(name, request, 1_000)
+
+    :ok = :sys.suspend(owner)
+
+    try do
+      assert {:ok, %{charged_cents: nil, held_cents: 5, partial?: true}} =
+               Budget.balance(budget, timeout: 500)
+    after
+      :ok = :sys.resume(owner)
+    end
+
+    assert :ok = Ledger.settle(name, "held", {:partial, 7_000_000}, 1_000)
+
+    assert {:ok, %{charged_cents: nil, held_cents: 7, partial?: true}} =
+             Budget.balance(budget, [])
+
+    assert {:deny, :unknown} =
+             Ledger.reserve(name, %{request | id: "next", amount: 4_000_000}, 1_000)
+
+    assert :ok = Budget.reconcile(budget, "held", 6)
+    assert :ok = Budget.reconcile(budget, "held", 6)
+    assert {:error, :budget_settlement_conflict} = Budget.reconcile(budget, "held", 0)
+    assert {:ok, %{charged_cents: 6, held_cents: 0, partial?: false}} = Budget.balance(budget, [])
+
+    assert {:error, {:accounting_unavailable, "cost", :budget_unavailable}} =
+             Ledger.reserve(name, request, 1_000)
+
+    assert {:error, {:accounting_unavailable, "cost", :budget_unavailable}} =
+             Ledger.reserve(name, %{request | id: "full", amount: 1_000_000}, 1_000)
+
+    stop_supervised!({Ledger, name})
+
+    assert {:error, {:accounting_unavailable, "cost", :budget_unavailable}} =
+             Budget.balance(budget, [])
+
+    assert {:error, {:unsupported, :budget_balance}} = Budget.balance(budget(), [])
+  end
+
+  test "settlement telemetry reports known cents and leaves unknown charges absent" do
+    name = __MODULE__.TelemetryLedger
+
+    start_supervised!(
+      {Ledger, name: name, limit_cents: 10, window_ms: :timer.hours(24), thresholds: [10]}
+    )
+
+    budget = Budget.new(adapter: {Ledger, name}, reservation_cents: 2)
+    ref = make_ref()
+    settlement = [:exagent, :spend_budget, :settlement]
+    threshold = [:exagent, :spend_budget, :threshold]
+
+    :ok =
+      :telemetry.attach_many(
+        ref,
+        [settlement, threshold],
+        &__MODULE__.record_budget/4,
+        {self(), name}
+      )
+
+    on_exit(fn -> :telemetry.detach(ref) end)
+
+    for usage <- [
+          Usage.with_estimated_cost(nil, 1),
+          Usage.with_estimated_cost(nil, {:partial, 3}),
+          :unknown
+        ] do
+      agent =
+        ExAgent.new(
+          name: "budget telemetry",
+          model: %Test{model_name: "metered", usage: usage},
+          spend_budget: budget
+        )
+
+      assert {:ok, %{request_count: 1}} = ExAgent.run(agent, "prompt")
+    end
+
+    labels = %{"agent" => "budget telemetry", "kind" => "model", "model" => "metered"}
+
+    assert_received {^settlement, %{count: 1, reservation_cents: 2, charged_cents: 1},
+                     %{coverage: :available, outcome: :priced, source: :runtime, labels: ^labels}}
+
+    assert_received {^settlement, %{count: 1, reservation_cents: 2, subtotal_cents: 3} = partial,
+                     %{coverage: :partial, outcome: :held}}
+
+    refute Map.has_key?(partial, :charged_cents)
+
+    assert_received {^settlement, %{count: 1, reservation_cents: 2} = unknown,
+                     %{coverage: :unavailable, outcome: :held, reservation_id: id}}
+
+    refute Map.has_key?(unknown, :charged_cents)
+    refute Map.has_key?(unknown, :subtotal_cents)
+
+    assert_receive {^threshold, %{count: 1, charged_cents: 1, limit_cents: 10},
+                    %{account: ^name, threshold: 10}}
+
+    assert :ok = Budget.reconcile(budget, id, 1)
+    assert {:ok, %{charged_cents: 2, held_cents: 3, partial?: true}} = Budget.balance(budget, [])
+    refute_receive {^threshold, _, _}
+  end
+
+  def record_budget(
+        event,
+        measurements,
+        %{labels: %{"agent" => "budget telemetry"}} = meta,
+        {owner, _}
+      ) do
+    send(owner, {event, measurements, meta})
+  end
+
+  def record_budget(event, measurements, %{account: name} = meta, {owner, name}) do
+    send(owner, {event, measurements, meta})
+  end
+
+  def record_budget(_event, _measurements, _meta, _context), do: :ok
 
   for stream? <- [false, true] do
     @stream stream?
@@ -374,16 +503,22 @@ defmodule ExAgent.SpendBudgetTest do
 
   test "Fallback reserves each physical candidate and preserves a single logical admission" do
     error = %ExAgent.RequestError{provider: :test, status: 503, reason: :temporary}
-    first = model(self(), :first, Test.stream([], {:error, error}))
-    second = model(self(), :second, response(0.01))
+    first = %{model(self(), :first, Test.stream([], {:error, error})) | model_name: "primary"}
+    second = %{model(self(), :second, response(0.01)) | model_name: "recovery"}
     fallback = Fallback.new(models: [first, second], max_retries: 0)
 
     assert {:ok, %{output: "answer", request_count: 1}} =
              ExAgent.run(agent(budget(), fallback), "prompt", stream_text: true)
 
-    assert_received {:reserve, _, %{id: first_id, request_id: request_id}, _}
+    assert_received {:reserve, _,
+                     %{id: first_id, request_id: request_id, labels: %{"model" => "primary"}}, _}
+
     assert_received {:provider, :first}
-    assert_received {:reserve, _, %{id: second_id, request_id: ^request_id}, _}
+
+    assert_received {:reserve, _,
+                     %{id: second_id, request_id: ^request_id, labels: %{"model" => "recovery"}},
+                     _}
+
     assert_received {:provider, :second}
     assert_received {:settle, ^second_id, {:priced, 10_000}}
     refute_received {:settle, ^first_id, _}

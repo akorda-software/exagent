@@ -18,7 +18,15 @@ defmodule ExAgent.Run.ToolBudget do
         min(scope.deadline || :infinity, CallTimeout.deadline(ToolBatch.remaining_tool_time()))
 
       id = Identity.call_ref(run.run_id, run.model_request_id, call.tool_call_id)
-      Budget.reserve(ExecutionScope.spend_budget(scope), id, deadline, tool.reservation_cents)
+      labels = %{"agent" => run.agent.name, "kind" => "tool"}
+
+      Budget.reserve(
+        ExecutionScope.spend_budget(scope),
+        id,
+        deadline,
+        tool.reservation_cents,
+        labels
+      )
     else
       {:ok, nil}
     end

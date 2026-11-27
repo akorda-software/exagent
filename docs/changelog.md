@@ -9,6 +9,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- Candidate `Budget.balance/2` reads window charges and outstanding holds
+  on PostgreSQL and a supervised local ETS account. Unified schema v2 adds
+  bounded receipt labels to `Budget.Postgres.statement/2` and claims optional
+  spend thresholds once per account and window. Apply v2 before deploying
+  the new PostgreSQL reservation writer. Settlement events expose known
+  amounts and coverage.
+  [Migration](guides/migration.md#read-the-spend-ledger)
+
 - The lock uses LLMDB 2026.11.6 with stock ReqLLM 1.31.0. OpenAI Flex requires
   model and API eligibility from LLMDB. Switch ineligible configurations to
   Standard or an eligible model. A 429 fallback from Flex to Standard on the

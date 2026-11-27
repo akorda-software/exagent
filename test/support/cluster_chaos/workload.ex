@@ -281,6 +281,9 @@ defmodule ExAgent.Test.ClusterChaos.Workload do
     assert {:ok, [%{id: ^budget_id, held_cents: 0.8, request_id: "model-request"}]} =
              call(peer, Ledger, :pending, [budget])
 
+    assert {:ok, %{limit_cents: 1, charged_cents: nil, held_cents: 0.8, partial?: true}} =
+             call(peer, Ledger, :balance, [budget, @timeout])
+
     request = %{id: "rival-" <> phase, request_id: "rival", amount: 300_000}
     assert {:deny, :unknown} = call(peer, Ledger, :reserve, [budget, request, @timeout])
 

@@ -2105,7 +2105,9 @@
          {[:exagent, :run, :exception], :stable},
          {[:exagent, :run, :start], :stable},
          {[:exagent, :run, :stop], :stable},
+         {[:exagent, :spend_budget, :settlement], :candidate},
          {[:exagent, :spend_budget, :settlement, :unconfirmed], :candidate},
+         {[:exagent, :spend_budget, :threshold], :candidate},
          {[:exagent, :tool, :stop], :stable}
        ],
        errors: [

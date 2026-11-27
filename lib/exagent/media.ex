@@ -200,11 +200,15 @@ defmodule ExAgent.Media do
     execute(config, input, CallTimeout.deadline(config.timeout), nil)
   end
 
-  defp execute(config, input, deadline, scope, request_id \\ nil) do
+  defp execute(config, input, deadline, ctx) do
     operation = config.operation
+    scope = ctx && ctx.execution_scope
+    agent = ctx && ctx.agent_name
 
     with {:ok, input} <- input(config, input) do
-      BufferedRequest.execute(config, deadline, scope, request_id || Run.new_id("media"), fn
+      request_id = (ctx && ctx.call_ref) || Run.new_id("media")
+
+      BufferedRequest.execute(config, deadline, scope, request_id, agent, fn
         _deadline, timeout -> dispatch(config, input, timeout)
       end)
     end
@@ -448,7 +452,7 @@ defmodule ExAgent.Media do
     with :ok <- BufferedRequest.ready(ctx.execution_scope, deadline),
          true <- is_binary(ctx.run_id) and ctx.run_id != "",
          {:ok, input} <- resolve(config.operation, ctx, value, resolver),
-         {:ok, result} <- execute(config, input, deadline, ctx.execution_scope, ctx.call_ref) do
+         {:ok, result} <- execute(config, input, deadline, ctx) do
       store_result(config, store, ctx.run_id, result)
     else
       {:error, %Error{reason: :result_unconfirmed}} ->

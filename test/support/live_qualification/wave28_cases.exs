@@ -8,6 +8,11 @@ defmodule G3.Wave28.Cases do
   alias ExAgent.UsageLimits.{Budget, WrapUp}
   alias G3.Wave28
 
+  defmodule ExAgentSchema do
+    use Ecto.Migration
+    def up, do: ExAgent.Migration.up()
+  end
+
   defmodule ProjectedTools do
     use ExAgent.Capability
     defstruct [:owner]
@@ -428,7 +433,7 @@ defmodule G3.Wave28.Cases do
 
   def qualify("budget", config, observations) do
     repo = ExAgent.TestRepo
-    for sql <- Budget.Postgres.migration_sql(:up), do: repo.query!(sql)
+    assert Ecto.Migrator.up(repo, 2, ExAgentSchema, log: false) in [:ok, :already_up]
 
     ledger =
       Budget.Postgres.new(repo,

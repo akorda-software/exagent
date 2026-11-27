@@ -173,7 +173,7 @@ compatibilidad abarca también la semántica y los formatos documentados.
 | Núcleo | `ExAgent`, `Result`, `RunContext`, `RunError`, `RunPaused`, `RequestError`, `ModelRetry`, `UsageLimits`, `CostGuard` | `Result.citations/1` |
 | Mensajes | `Message`, `Message.Request`, `Message.Response`, `Message.Usage`, `Message.Part`, `Message.Part.JobNotice`, `Message.Part.Retry`, `Message.Part.System`, `Message.Part.Text`, `Message.Part.Thinking`, `Message.Part.ToolCall`, `Message.Part.ToolReturn`, `Message.Part.User`. El historial y su códec JSON son portables y versionados. | `Message.Citation`, `Message.Citation.Range`, `Message.Part.User.file_reference/4`, `Message.Response.citations/1`, `Message.Usage.with_estimated_cost/2`, `Message.Usage.service_tier/1` |
 | Modelos y cuotas | `Model`, `ModelProfile`, `ModelSettings`, `ModelRequestParameters`, `Models.ReqLLM`, `Models.Fallback`, `Models.Test`, `RateLimiter`, `RateLimiter.Adapter`, `RateLimiter.Postgres`. Los perfiles ReqLLM tienen la cobertura indicada en la [guía de modelos](../guides/models-and-limits.md). | Opciones `:service_tier` y TTL de OpenAI |
-| Presupuesto compartido | — | `UsageLimits.Budget`, `UsageLimits.Budget.Adapter`, `UsageLimits.Budget.Postgres`, `UsageLimits.WrapUp` |
+| Presupuesto compartido | — | `UsageLimits.Budget`, `UsageLimits.Budget.Adapter`, `UsageLimits.Budget.ETS`, `UsageLimits.Budget.Postgres`, `UsageLimits.WrapUp` |
 | Tools y extensiones | `Tool`, `Tools`, `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest` | `Guardrail`, `Judge`, `Judge.Approval`, `Permissions.decide/3`, `Permissions.match_rule/3`, `Tool.Advisor`, `Tool.CodeMode`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore`, `Tool.ResultStore.ETS`, `Tool.ResultStore.Postgres` |
 | Clasificación | — | `Verdict`, `Classifier`, `Classifier.Error`, `Classifier.NxServing`, `Classifier.ReqLLM`, `Classifier.Result` |
 | Media | — | `Media`, `Media.Error`, `Media.Image`, `Media.Images`, `Media.OCR`, `Media.Speech`, `Media.Transcription` |
@@ -1007,6 +1007,25 @@ o un acuse perdido conserva el claim para recuperación. El ledger
 monetario se instala en el Repo del host junto al esquema de cuotas. La
 admisión del saldo se basa en la cotización configurada. Una factura real
 puede superar esa cifra. [Guía](../guides/models-and-limits.md#reserve-a-shared-spend-budget)
+
+`Budget.balance/2` toma un snapshot confirmado sin el lock de cuenta.
+Devuelve inicio de la ventana, techo, cargos de esa ventana y retenciones
+de cualquier ventana. Una retención abierta marca cobertura parcial. Si
+no hay subtotal confirmado positivo, el cargo parcial es `nil`. ETS lee
+una proyección del propietario local y PostgreSQL usa una consulta con
+reloj SQL. Un adaptador propio puede implementar la lectura opcional.
+ETS limita el número de recibos locales y rechaza admisiones cuando se
+llena. Sus datos duran lo que viva el propietario.
+
+`Budget.Postgres.statement/2` pagina los recibos de una cuenta por ID y
+expone su ventana, retención, cargo y etiquetas de admisión. Solo conserva
+`model`, `tier`, `agent` y `kind` con un máximo de 64 bytes UTF-8 por valor.
+El modelo es la hoja física. El nivel es el solicitado cuando se conoce.
+La telemetría de liquidación incluye céntimos conocidos y cobertura.
+Las alertas optativas se calculan sobre cargos confirmados de la ventana
+de reserva. PostgreSQL confirma un recibo único por cuenta, ventana y
+umbral antes de emitir la alerta. La entrega puede perderse tras un corte.
+[Guía](../guides/models-and-limits.md#read-the-spend-ledger)
 
   1 restaura los objetos ausentes y conserva los datos que sobreviven.
   Los cargos sin estimación ni uso conocido retienen TPM hasta su
@@ -2029,8 +2048,10 @@ códecs y autorización; el registro solo contiene datos y evidencia.
 - `ExAgent.Migration`: el host fija las versiones de `up/1` y `down/1`
   en su migración Ecto transaccional. El ledger del primer esquema del
   search path registra la versión unificada. La versión 1 agrupa SQL 1–6,
-  Jobs, Budget, RateLimiter, Memory y ResultStore. Conserva las tablas
-  heredadas y sus datos. El rollback a 0 elimina el alta y los objetos
+  Jobs, Budget, RateLimiter, Memory y ResultStore. La versión 2 añade
+  etiquetas opcionales a Budget y el registro de avisos por umbral.
+  Conserva las tablas heredadas y sus datos. El rollback a 1 elimina esa
+  atribución y los avisos. El rollback a 0 elimina el alta y los objetos
   propios vacíos, conservando la DDL aditiva en tablas heredadas.
 - `Store.Scope` (interno): namespace confiable. La clave canónica de `RuntimeIdentity` es un prefijo reservado seguido de base64url(JSON `[ns, kind, id]`).
   Un adaptador valida el namespace de un ID físico con `Store.agent_key_in_namespace?/2`.
@@ -3754,6 +3775,24 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-27 — Lectura del libro de gasto (ola 31, propuesta 5)
+
+- **Problema.** El listado de retenciones pendientes no permite mostrar
+  el consumo de una cuenta ni atribuir el cargo a un intento.
+- **Decisión.** Exponer el saldo comprometido con cobertura y añadir
+  atribución acotada a la reserva. Paginar los recibos PostgreSQL por la
+  clave existente. Emitir liquidaciones y reclamar avisos optativos por
+  umbral con una clave única del backend.
+- **Alternativa.** Agregar telemetría en el host pierde cargos si cae una
+  réplica y no ofrece un snapshot de los importes que limitan la admisión.
+- **Impacto.** APIs candidatas. Migración SQL unificada 2 con columna
+  nullable y registro de avisos. Las filas previas exponen etiquetas
+  vacías. Los recibos monetarios sobreviven al rollback de 2 a 1.
+  [Migración](../guides/migration.md#read-the-spend-ledger)
+- **Evidencia.** Pruebas de snapshot con el escritor o el lock bloqueados,
+  paginación y aislamiento, subida desde v1, cruce concurrente entre
+  réplicas y lectura de retenciones tras matar una VM en el arnés de caos.
 
 ### 2026-11-27 — Pausas de entrada visibles en Chat (ola 30, propuesta 3)
 

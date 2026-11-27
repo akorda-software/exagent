@@ -19,6 +19,7 @@ defmodule ExAgent.Run.RateAdmission do
     gate = %{
       name: name,
       budget: budget,
+      agent: state.agent.name,
       scope: scope,
       id: id,
       input: if(name, do: Estimate.messages(messages) + Estimate.request_parameters(params)),
@@ -58,7 +59,7 @@ defmodule ExAgent.Run.RateAdmission do
       with :ok <- ExAgent.RunStream.check_cancellation(),
            :ok <- RateLimiter.dispatch(quota),
            :ok <- check_deadline(gate.scope.deadline),
-           {:ok, budget} <- Budget.reserve(gate.budget, gate.id, gate.scope.deadline) do
+           {:ok, budget} <- reserve_budget(gate, model) do
         permit = {quota, budget}
 
         case ExAgent.RunStream.check_cancellation() do
@@ -75,6 +76,11 @@ defmodule ExAgent.Run.RateAdmission do
           error
       end
     end
+  end
+
+  defp reserve_budget(gate, model) do
+    labels = Budget.model_labels(gate.budget, model, gate.agent)
+    Budget.reserve(gate.budget, gate.id, gate.scope.deadline, nil, labels)
   end
 
   defp start_attempt(%{permit: {quota, budget} = permit} = gate) do
@@ -132,7 +138,7 @@ defmodule ExAgent.Run.RateAdmission do
                 {[settle(permit, event, subtotal)], subtotal}
             end,
             fn subtotal ->
-              if is_integer(subtotal), do: Budget.finish(budget, nil, false, subtotal)
+              Budget.finish(budget, nil, false, subtotal)
               release(permit)
             end
           )

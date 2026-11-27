@@ -23,6 +23,7 @@ defmodule ExAgent.DashboardTest do
   alias ExAgent.Models.Test
   alias ExAgent.Server.Snapshot
   alias ExAgent.DashboardTest.{Continuations, Inventory}
+  alias ExAgent.UsageLimits.Budget
 
   @endpoint ExAgent.DashboardTest.Endpoint
   @secret "secret-7f3a91"
@@ -76,6 +77,30 @@ defmodule ExAgent.DashboardTest do
   setup do
     start_supervised!({Store.ETS, name: Continuations.table()}, id: Continuations.table())
     %{conn: build_conn()}
+  end
+
+  def budget, do: Budget.new(adapter: {Budget.ETS, __MODULE__.LocalBudget}, reservation_cents: 3)
+
+  test "usage shows the configured account and preserves unknown charges", %{conn: conn} do
+    name = __MODULE__.LocalBudget
+    start_supervised!({Budget.ETS, name: name, limit_cents: 10, window_ms: :timer.hours(24)})
+
+    assert :ok =
+             Budget.ETS.reserve(
+               name,
+               %{id: "hold", request_id: "request", amount: 3_000_000},
+               1_000
+             )
+
+    {:ok, view, _html} = live(conn, "/dashboard/exagent_runs?nav=usage")
+    row = view |> element("#exagent-spend-budget tbody tr") |> render()
+    assert row =~ "Partial"
+    assert row =~ "10"
+    assert row =~ "3"
+    assert row =~ "—"
+
+    {:ok, view, _html} = live(conn, "/dashboard/exagent?nav=usage")
+    refute has_element?(view, "#exagent-spend-budget")
   end
 
   defp server(id, opts, model \\ %Model{}) do

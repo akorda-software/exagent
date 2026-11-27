@@ -31,6 +31,9 @@ defmodule ExAgent.Dashboard do
       for pending approval and deferred-call arguments. The trusted redactor
       runs on the process's node and its result is visible to the operator.
       Events always use the content-free Runtime projection.
+    * `:spend_budget` - a host `{module, function, args}` that returns the
+      authorized `ExAgent.UsageLimits.Budget` for the Usage tab. It runs on
+      the dashboard node within the refresh deadline.
     * `:conversations` and `:continuations` - enable the Saved conversations
       and Continuations tabs respectively. Each takes:
       * `:scope` - `{module, function, args}` called as
@@ -69,7 +72,8 @@ defmodule ExAgent.Dashboard do
        nav: "conversations",
        detail: nil,
        inventory: nil,
-       usage: nil
+       usage: nil,
+       spend_budget: nil
      )}
   end
 
@@ -161,8 +165,14 @@ defmodule ExAgent.Dashboard do
     assign(socket, detail: Data.detail(entry, page.node, deadline))
   end
 
-  defp load_tab(%{assigns: %{nav: "usage", page: page, deadline: deadline}} = socket),
-    do: assign(socket, usage: Data.usage(page.node, deadline))
+  defp load_tab(
+         %{assigns: %{nav: "usage", page: page, config: config, deadline: deadline}} = socket
+       ) do
+    assign(socket,
+      usage: Data.usage(page.node, deadline),
+      spend_budget: Data.spend_budget(config.spend_budget, deadline)
+    )
+  end
 
   defp load_tab(%{assigns: %{nav: nav, inventory: %{nav: nav} = inventory}} = socket) do
     namespace = inventory.namespace || if(inventory.error, do: :first)
@@ -282,6 +292,7 @@ defmodule ExAgent.Dashboard do
       />
     </div>
     <div :if={@nav == "usage"} id="exagent-tab-usage">
+      <.spend_budget budget={@spend_budget} />
       <.usage usage={@usage} />
     </div>
     <.detail :if={@detail} detail={@detail} />
@@ -441,6 +452,34 @@ defmodule ExAgent.Dashboard do
       >
         Next page
       </button>
+    </div>
+    """
+  end
+
+  attr :budget, :any, required: true
+
+  defp spend_budget(%{budget: nil} = assigns), do: ~H""
+
+  defp spend_budget(%{budget: {:error, _}} = assigns) do
+    ~H"""
+    <p class="text-danger" id="exagent-spend-budget">{elem(@budget, 1)}</p>
+    """
+  end
+
+  defp spend_budget(assigns) do
+    ~H"""
+    <div id="exagent-spend-budget">
+      <.card_title title="Spend budget" />
+      <.simple_table
+        rows={[elem(@budget, 1)]}
+        columns={[
+          window: "Window start",
+          limit: "Limit (¢)",
+          charged: "Charged (¢)",
+          held: "Held (¢)",
+          coverage: "Coverage"
+        ]}
+      />
     </div>
     """
   end

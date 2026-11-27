@@ -137,11 +137,13 @@ defmodule ExAgent.Embeddings do
     id = Run.new_id("embeddings")
     scope = ctx && ctx.execution_scope
     call_ref = ctx && ctx.call_ref
+    agent = ctx && ctx.agent_name
     config = %{config | rate_limiter: rate_limiter(scope, config.rate_limiter)}
 
     with {:ok, input} <- input(config, value),
          :ok <- validate_model(config) do
-      BufferedRequest.execute(config, deadline, scope, call_ref || id, fn deadline, _timeout ->
+      BufferedRequest.execute(config, deadline, scope, call_ref || id, agent, fn deadline,
+                                                                                 _timeout ->
         observe(config, input, deadline, id, ctx)
       end)
     end

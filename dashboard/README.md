@@ -12,6 +12,8 @@ page for [ExAgent](https://hexdocs.pm/exagent) 3.0.
 - Qualified usage and estimated cost. Token totals show the sources included,
   with mixed provenance when they differ. An entirely unknown value displays
   as `—`. A known subtotal with missing parts displays as a lower bound (`≥`).
+- Optional spend budget in Usage, with the current window, ceiling,
+  confirmed charges, holds and coverage for a host-authorized account.
 - Optional pages of saved conversation headers and continuation runs scoped to
   authorized namespaces. The Continuations tab marks outcomes that are still
   unconfirmed or require reconciliation.
@@ -74,6 +76,9 @@ Metrics page, add `metrics: ExAgent.Telemetry` to the route with the
 
 ### Server configuration
 
+- `:spend_budget` - `{module, function, args}` returning an authorized
+  `ExAgent.UsageLimits.Budget` for this page. The callback runs on the
+  dashboard node during the Usage refresh.
 - `:content` - `false` (the default) or `{:redact, {module, function, args}}`,
   applied to pending arguments. A trusted host redactor runs on the process's
   node and its result is visible to the operator. Events always use the

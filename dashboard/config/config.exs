@@ -14,6 +14,7 @@ if config_env() == :test do
 
   config :exagent_dashboard, :pages,
     runs: [
+      spend_budget: {ExAgent.DashboardTest, :budget, []},
       continuations: [
         scope: {ExAgent.DashboardTest.Continuations, :scope, []},
         namespaces: {ExAgent.DashboardTest.Continuations, :namespaces, []},

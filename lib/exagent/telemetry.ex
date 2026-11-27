@@ -153,6 +153,22 @@ defmodule ExAgent.Telemetry do
       permit's terminal report. Measurements are `%{count: 1, delay_ms: delay}`
       and metadata contains the configured quota `:key`. A single late report
       uses a delay of zero.
+    * `[:exagent, :spend_budget, :settlement]` (candidate) describes a terminal
+      spend observation or an acknowledged host reconciliation. Measurements
+      include `count: 1`, the runtime's `reservation_cents` when available, and
+      either `charged_cents` for a confirmed full charge or `subtotal_cents` for
+      partial evidence. Unknown amounts are absent. Metadata contains
+      `reservation_id`, bounded `labels` and `source`
+      (`:runtime` or `:reconciliation`). Values of `coverage` are
+      `:available`, `:partial` or `:unavailable`, with `outcome`
+      `:priced`, `:unused` or `:held`. A repeated reconciliation can report
+      the same reservation ID. Runtime charges are based on qualified estimates.
+    * `[:exagent, :spend_budget, :threshold]` (candidate) reports a reached
+      spend threshold. Measurements include `count: 1`, `charged_cents` and
+      `limit_cents`. Metadata contains `window_start` (Unix milliseconds),
+      `threshold` (whole percent) and `account` (the local ETS account name or
+      the lowercase hexadecimal PostgreSQL scope digest). Delivery is best
+      effort. An account claims a threshold at most once per window.
     * `[:exagent, :spend_budget, :settlement, :unconfirmed]` (candidate) counts a settlement
       whose retry could not be confirmed. Measurements are `%{count: 1}` and
       metadata is empty.

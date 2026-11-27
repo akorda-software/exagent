@@ -31,17 +31,18 @@ for a custom Store table and `--memory-table my_memory` for a custom Memory
 table. An explicit host migration can call the same API.
 
 ```elixir
-defmodule MyApp.Repo.Migrations.MigrateExAgentToV1 do
+defmodule MyApp.Repo.Migrations.MigrateExAgentToV2 do
   use Ecto.Migration
 
-  def up, do: ExAgent.Migration.up(version: 1)
-  def down, do: ExAgent.Migration.down(version: 0)
+  def up, do: ExAgent.Migration.up(version: 2)
+  def down, do: ExAgent.Migration.down(version: 1)
 end
 ```
 
 Unified schema version 1 includes the historical Store SQL 1–6 and the Jobs,
 Budget, RateLimiter, Memory and tool result tables on the Repo's first
-search-path schema. Oban and host application tables use their own migrations.
+search-path schema. Version 2 adds Budget attribution and threshold claims.
+Oban and host application tables use their own migrations.
 If SQL 6 reports a missing lease projection, use the
 [header backfill](#postgresql-continuation-run-headers) before retrying.
 Run Doctor with `--check-store` against the running Repo. `store.migration`
@@ -905,6 +906,20 @@ read the result with `wait/3` or `wait_job`.
   usage. For a separately billed tool, set `:reservation_cents` and return
   priced `Message.Usage`. Keep per-run caps for retrospective limits.
   [Budget setup](models-and-limits.md#reserve-a-shared-spend-budget)
+
+### Read the spend ledger
+
+Apply unified schema version 2 before deploying the new PostgreSQL Budget
+writer. Use `mix exagent.upgrade` and the host's Ecto migration command.
+Earlier reservations remain readable with empty labels. Rolling back to
+v1 removes labels and threshold claims and keeps all charged amounts and
+open holds.
+
+Custom adapters can accept an optional `:labels` key on reserve requests.
+Implement the optional `Budget.Adapter.balance/2` callback to support
+`Budget.balance/2`. Use `partial?` for pending holds and `charged_cents: nil`
+when a partial balance has no positive subtotal.
+[Usage](models-and-limits.md#read-the-spend-ledger)
 
 ### Validate public values and export events
 
