@@ -41,6 +41,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   when C7 allows it.
   [Retention](guides/durability-and-approvals.md#reset-history-after-a-failed-turn)
 
+- `Eval.run/3` now suggests `ExAgent.new(model: model)` when its target is
+  invalid. Missing-option errors from `Continuation.decide/4` list the
+  missing keys and link to the migration guide. The run-ID diagnostic
+  points approval and denial callers to `Continuation.pending/2`.
+  [Eval targets](guides/testing.md#score-a-set-of-cases) ·
+  [Approvals and continuation administration](guides/migration.md#approvals-and-continuation-administration)
+
 - Candidate `mix exagent.gen.approvals` generates an authenticated Phoenix
   inbox for pending approvals, deferred results and MCP inputs. A separate
   reviewer decides at an exact revision and the existing Oban worker

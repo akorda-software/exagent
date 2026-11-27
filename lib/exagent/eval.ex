@@ -259,8 +259,11 @@ defmodule ExAgent.Eval do
 
     unless Keyword.keyword?(run_opts), do: raise(ArgumentError, "run_opts must be a keyword list")
 
-    unless match?(%ExAgent{}, target) or is_function(target, 2),
-      do: raise(ArgumentError, "target must be an agent or a function of (input, run_opts)")
+    unless match?(%ExAgent{}, target) or is_function(target, 2) do
+      raise ArgumentError,
+            "target must be an agent or a function of (input, run_opts). " <>
+              "To evaluate a model, pass ExAgent.new(model: model)."
+    end
 
     if is_struct(target, ExAgent), do: Enum.each(cases, &validate_case_options!(&1, run_opts))
 

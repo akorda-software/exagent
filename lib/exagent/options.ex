@@ -13,8 +13,9 @@ defmodule ExAgent.Options do
   #     invalid <label> option :a: expected <expectation>
 
   @doc false
-  @spec validate!(term(), String.t(), [atom() | {atom(), term()}], [atom()]) :: keyword()
-  def validate!(opts, label, allowed, required \\ []) do
+  @spec validate!(term(), String.t(), [atom() | {atom(), term()}], [atom()], String.t()) ::
+          keyword()
+  def validate!(opts, label, allowed, required \\ [], missing_hint \\ "") do
     unless Keyword.keyword?(opts),
       do: raise(ArgumentError, "#{label} options must be a keyword list")
 
@@ -28,8 +29,12 @@ defmodule ExAgent.Options do
     end
 
     case Enum.reject(required, &(&1 in keys)) do
-      [] -> :ok
-      missing -> raise ArgumentError, "missing required #{label} options: #{inspect(missing)}"
+      [] ->
+        :ok
+
+      missing ->
+        raise ArgumentError,
+              "missing required #{label} options: #{inspect(missing)}#{missing_hint}"
     end
 
     opts ++ for {key, value} <- allowed, key not in keys, do: {key, value}

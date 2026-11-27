@@ -11,10 +11,12 @@ description: >
 From the ExAgent dependency root, read `docs/guides/tools-and-output.md`.
 Use `tool_plain` for pure functions. Use `deftool name(ctx, argument :: type())`
 when the callback needs `ctx.deps` from the trusted host. Put `@doc` before the
-macro and annotate every argument. Pass the generated `tools/0` list to the
-agent. For `ExAgent.Tool.new/1`, the default callback takes `ctx, args`.
-Pass `takes_ctx: false` for a one-argument callback. JSON argument map keys
-are strings.
+macro and annotate every argument. `ExAgent.Tool.new/1` and tools generated
+by `tool_plain` default to `effect: :write`. Declare `effect: :read` for a
+pure calculation or a query that only reads state. Set it in `Tool.new/1`
+or on the generated tool before passing it to the agent. For `Tool.new/1`,
+the default callback takes `ctx, args`. Pass `takes_ctx: false` for a
+one-argument callback. JSON argument map keys are strings.
 
 ## Combine a typed tool with a validated answer
 
@@ -39,7 +41,9 @@ defmodule Example.Distance do
       additionalProperties: false
     }
 
-    ExAgent.new(model: model, tools: tools(), output: schema, output_mode: :prompted)
+    [convert] = tools()
+    tool = %{convert | effect: :read}
+    ExAgent.new(model: model, tools: [tool], output: schema, output_mode: :prompted)
   end
 end
 ```

@@ -121,6 +121,12 @@ Store table with 2.x C7 journals, including the default table if it holds
 durable Jobs journals. Verify the headers before starting writers and Recovery
 or relying on run pages and the catalogue census.
 
+Update the host's approval code to read pending requests with
+`Continuation.pending/2` and approve or deny through their
+`ApprovalRequest`. Missing-option errors from `Continuation.decide/4`
+list the absent keys and link to the administration steps.
+[Approvals and continuation administration](#approvals-and-continuation-administration)
+
 Run Doctor with `--check-store` against the configured Repo. `store.migration`
 reports the applied and pending schema versions, and `store.format` reports the
 current write level and the binary's reader level. The schema version and

@@ -18,7 +18,7 @@ project location configured by UsageRules.
 | Agent or tool running in the background | `exagent-jobs` |
 | Write an offline test or Eval case | `exagent-test` |
 | Consume or publish a tool over MCP | `exagent-mcp` |
-| Store or recover a conversation | `exagent-store` |
+| Store or recover a conversation, or upgrade persisted approvals from 2.x | `exagent-store` |
 | Coordinate participants over shared state | `exagent-session` |
 
 - Match `ExAgent.run/3` on status. Deliver output from `{:ok, %{status: :succeeded}}`.

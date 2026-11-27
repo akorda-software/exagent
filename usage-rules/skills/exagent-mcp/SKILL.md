@@ -55,7 +55,56 @@ revision and session headers with the target transport.
 ## Consume a remote tool
 
 Supervise `ExAgent.MCP.Client` with the chosen stdio command or the host's
-HTTP pool. Obtain `{:ok, tools}` with `ExAgent.MCP.Client.tools/1` and
-pass the selected tools to the agent. Bind durable approvals to the pinned
-catalogue as described in the guide. Reconcile an unconfirmed remote result
-before retrying an effect. Close the client when its owner is done.
+HTTP pool. The following stdio example uses a saved MCP lock and the
+host's endpoint and principal references. Select a tool from
+`Client.tools/1` and set the local approval flag on the imported tool.
+
+```elixir
+alias ExAgent.MCP.Client
+
+{:ok, client} = Client.start_link(
+  command: server_path,
+  args: server_args,
+  pinned: File.read!(lock_path),
+  continuation_binding: %{
+    endpoint: %{"id" => "notes-service", "version" => "1"},
+    principal: %{"id" => "notes-writer", "version" => "1"}
+  }
+)
+
+:ok = Client.reconnect(client)
+{:ok, tools} = Client.tools(client)
+%ExAgent.Tool{} = tool = Enum.find(tools, &(&1.name == "create_note"))
+agent = ExAgent.new(model: model, tools: [%{tool | requires_approval: true}])
+```
+
+Verify the peer against the lock before serving calls, including after a
+client restart. Keep the pinned lock and binding when rebuilding the agent
+for resume.
+Use `docs/guides/mcp.md#pin-an-mcp-tool-catalogue` to capture the lock and
+`docs/guides/recipes/mcp-continuation-binding.md` to configure persisted
+approval. Reconcile an unconfirmed remote result before retrying an effect.
+Close the client when its owner is done.
+
+Use the public `Message.parts/1` to inspect messages. In a model script,
+read a text prompt from `Part.User` in the current request. Build string
+arguments only when a text prompt is present. For a tool with an object
+result schema, read the structured map from the successful `Part.ToolReturn`
+with the matching call ID.
+
+```elixir
+alias ExAgent.Message
+alias ExAgent.Message.Part.{ToolReturn, User}
+
+text =
+  Enum.find_value(Message.parts([request]), fn
+    %User{content: text} when is_binary(text) -> text
+    _ -> nil
+  end)
+
+content =
+  Enum.find_value(Message.parts(result.new_messages), fn
+    %ToolReturn{tool_call_id: ^call_id, status: :succeeded, content: %{} = content} -> content
+    _ -> nil
+  end)
+```

@@ -32,11 +32,15 @@ Read the pending review and persist your authorized decision together with
 to reconcile a write. An uncertain outcome without evidence stays open.
 
 The starter caps requests and tool calls per run. Attach shared spend by
-selecting a tenant Budget in the host's worker definition. Keep the catalogue
-lock and any definition that has durable work. When replacing the scripted
-model, update the versioned model binding and codec in the worker.
-[Tenant Budget](../models-and-limits.md#reserve-a-shared-spend-budget) ·
-[Deployment lock](../migration.md#lock-durable-agent-definitions-before-deployment)
+selecting a tenant Budget in the host's worker definition. When replacing
+the scripted model, update the versioned model binding and codec in the
+worker. [Tenant Budget](../models-and-limits.md#reserve-a-shared-spend-budget)
+
+After customizing the generated definition, refresh `priv/exagent/catalog.lock`.
+Follow the draft lock replacement steps if only draft definitions are locked
+and no durable runs or queued jobs you intend to keep use them. Retain the
+version of any deployed definition that still has durable work.
+[Refresh the catalogue lock](../migration.md#lock-durable-agent-definitions-before-deployment)
 
 ## Durable background agents and tools with Oban
 

@@ -217,8 +217,18 @@ For a background worker from `mix exagent.gen.agent`, grant access with
 using the requester's namespace as the tenant for this starter policy.
 If those jobs use a named Oban instance, add its name as the third element
 of the grant, as in `{MyApp.Agents.Billing.Refunds.Worker, "user/17", MyApp.JobsOban}`.
-Edit `MyApp.Agents.Approvals.authorize/3` for your host's review rules.
 The generated chat keeps the turn paused while a different reviewer decides.
+
+In `MyApp.Agents.Approvals`, `grants/1` supplies the listed namespaces.
+Loading a page or opening a signed link checks `authorized_source/2`,
+which reads those grants. At decision time, the continuation calls
+`authorize/3` against the stored request after the source check.
+
+To hide a request from its requester, apply the same identity rule when
+listing requests, opening signed links and submitting decisions. Filter
+self-grants in `grants/1` for both chat namespaces and `{worker, requester}`
+grants. This prevents a self-grant from exposing the request before the
+decision check in `authorize/3`.
 
 Each card shows the decision's revision, the rule that asked for review when
 available, any child delegation path and the held balance of the applicable

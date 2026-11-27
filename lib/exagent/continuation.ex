@@ -227,6 +227,7 @@ defmodule ExAgent.Continuation do
   @get_options [:diagnostics, timeline: false]
   @id_options [:record_id, :revision, :operation_id, :actor, :authorize, :diagnostics]
   @binding_required [:record_id, :revision, :operation_id | @actor]
+  @decision_help ". See https://hexdocs.pm/exagent/migration.html#approvals-and-continuation-administration"
   @reconcile_tool_options {[:tool | @id_options], [:tool | @binding_required]}
   @effect_binding_options [:agent, :continuation]
   @administrative_options %{
@@ -748,7 +749,7 @@ defmodule ExAgent.Continuation do
 
   def decide_options!(%ApprovalRequest{}, decision, opts, require_tool?) do
     label = "Continuation.decide"
-    opts = Options.validate!(opts, label, @approval_options, @actor)
+    opts = Options.validate!(opts, label, @approval_options, @actor, @decision_help)
     diagnostics!(opts, label)
 
     Options.check!(
@@ -769,13 +770,20 @@ defmodule ExAgent.Continuation do
      tool!(
        opts,
        label,
-       require_tool? and is_nil(opts[:catalog]) and match?({:approve, _}, decision)
+       require_tool? and is_nil(opts[:catalog]) and match?({:approve, _}, decision),
+       @decision_help
      )}
   end
 
   def decide_options!(_id, _decision, opts, _require_tool?) do
-    opts = Options.validate!(opts, "Continuation.decide", @id_options, @binding_required)
-    diagnostics!(opts, "Continuation.decide")
+    label = "Continuation.decide"
+
+    hint =
+      ". For approval or denial, pass an ApprovalRequest from Continuation.pending/2 to " <>
+        "Continuation.decide/4#{@decision_help}"
+
+    opts = Options.validate!(opts, label, @id_options, @binding_required, hint)
+    diagnostics!(opts, label)
     {opts, nil}
   end
 
@@ -1894,14 +1902,21 @@ defmodule ExAgent.Continuation do
   defp diagnostics!(opts, label),
     do: Options.check!(opts[:diagnostics] in [nil, true, false], label, :diagnostics, "a boolean")
 
-  defp tool!(opts, label, required?) do
+  defp tool!(opts, label, required?, missing_hint \\ "") do
     tool = opts[:tool]
 
     cond do
-      match?(%Tool{}, tool) -> tool
-      is_nil(tool) and not required? -> nil
-      is_nil(tool) -> raise ArgumentError, "missing required #{label} options: [:tool]"
-      true -> Options.invalid!(label, :tool, "an ExAgent.Tool")
+      match?(%Tool{}, tool) ->
+        tool
+
+      is_nil(tool) and not required? ->
+        nil
+
+      is_nil(tool) ->
+        raise ArgumentError, "missing required #{label} options: [:tool]#{missing_hint}"
+
+      true ->
+        Options.invalid!(label, :tool, "an ExAgent.Tool")
     end
   end
 

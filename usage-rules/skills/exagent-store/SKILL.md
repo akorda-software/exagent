@@ -3,7 +3,8 @@ name: exagent-store
 description: >
   Use this skill to persist ExAgent 3.0 conversation or Session snapshots,
   configure Store.ETS or Store.Postgres, apply an ExAgent migration, or
-  recover a paused execution and an unconfirmed save across restarts.
+  upgrade persisted approvals from ExAgent 2.3, or recover a paused
+  execution and an unconfirmed save across restarts.
 ---
 
 # Persist conversations and recover executions
@@ -29,6 +30,26 @@ Read **Upgrade PostgreSQL and roll out a Store format level** in
 `docs/guides/migration.md` for the upgrade from 2.x and the
 version 1 run-header backfill. Keep the trusted definition and policy/model
 bindings available to the resume worker.
+
+## Decide a persisted approval after upgrading from 2.3
+
+With the host's authorized scoped Store, use `Continuation.pending/2` to
+load the approval request. Pass that request unchanged to
+`Continuation.decide/4` with the actor and authorizer. This example assumes
+one pending item.
+
+```elixir
+alias ExAgent.Continuation
+alias ExAgent.Continuation.ApprovalRequest
+
+{:ok, [%ApprovalRequest{} = request]} = Continuation.pending(store, id)
+Continuation.decide(store, request, :approve, actor: actor, authorize: authorize)
+```
+
+Use the same request form for `:deny`. The run ID form supports
+`:cancel` and `:expire`. See
+`docs/guides/migration.md#approvals-and-continuation-administration`
+for the authorizer and decision receipt changes.
 
 ## Recover from a lost acknowledgement
 

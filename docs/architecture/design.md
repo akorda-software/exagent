@@ -4403,8 +4403,29 @@ Reabrir uno exige una entrada en el registro de decisiones.
   la conciliación, la importación MCP y el upgrade desde el TAR 2.3.0.
   La puntuación opera sobre copias limpias con comandos aislados de red.
   En la primera ronda sobre el TAR de la ola 40, Luna low obtuvo 6/11 y
-  Sol medium 11/11. La ronda 2 queda pendiente de las correcciones.
+  Sol medium 11/11. La ola 42 corrige las instrucciones y los diagnósticos
+  observados. La ronda 2 medirá el primer intento con esas correcciones.
   [Marcador y hallazgos](../../test/support/skills_scorecard/README.md)
+
+### 2026-11-27 — Correcciones de la ronda ciega de skills (ola 42, Q6)
+
+- **Problema.** La primera ronda produjo cinco fallos en Eval, una tool del
+  chat, la bandeja, la importación MCP y la aprobación de un run 2.3.
+  Personalizar el agente de fondo también provocó un rechazo del lock.
+- **Decisión.** Guiar la conversión del modelo en el error de `Eval.run/3`.
+  Conservar las claves ausentes en el error de `Continuation.decide/4`,
+  enlazar la migración e indicar cómo obtener una `ApprovalRequest`. Las
+  skills enseñan el efecto de lectura, la aprobación local de tools
+  importadas, las partes públicas de mensajes y la llamada de upgrade.
+  Las recetas sitúan los controles de identidad de la bandeja y la
+  renovación del lock donde se aplican.
+- **Impacto.** Se amplía el texto de dos diagnósticos `ArgumentError`.
+  [Changelog](../changelog.md#unreleased) ·
+  [Migración](../guides/migration.md#approvals-and-continuation-administration)
+- **Evidencia.** Las regresiones focales verifican los diagnósticos. El TAR
+  sincroniza las ocho skills en ambos layouts y obtiene 5/5 en
+  `run.py offline`. El primer intento con las correcciones se mide en la
+  segunda ronda.
 
 ### 2026-11-27 — Aprobación durable de acciones Ash (ola 39, P7)
 

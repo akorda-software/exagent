@@ -274,9 +274,19 @@ defmodule ExAgent.ContinuationApprovalTest do
     opts = host()
     {:ok, [request]} = Continuation.pending(store, "conversation")
 
-    assert_raise ArgumentError, ~r/missing required Continuation.decide options/, fn ->
-      Continuation.decide(store, request, :approve, Keyword.delete(opts, :authorize))
-    end
+    error =
+      assert_raise ArgumentError,
+                   ~r/missing required Continuation\.decide options: \[:authorize\]/,
+                   fn ->
+                     Continuation.decide(
+                       store,
+                       request,
+                       :approve,
+                       Keyword.delete(opts, :authorize)
+                     )
+                   end
+
+    assert error.message =~ "migration.html#approvals-and-continuation-administration"
 
     for changed <- [
           Keyword.put(opts, :authorize, fn _, _, _ -> :approve end),
@@ -330,6 +340,16 @@ defmodule ExAgent.ContinuationApprovalTest do
     end
 
     # Approval and denial are decisions on a request, never on a bare ID.
+    error =
+      assert_raise ArgumentError,
+                   ~r/missing required Continuation\.decide options: \[:record_id, :revision, :operation_id\]/,
+                   fn ->
+                     Continuation.decide(store, id, :approve, actor: :host, authorize: allow)
+                   end
+
+    assert error.message =~ "ApprovalRequest from Continuation.pending/2"
+    assert error.message =~ "migration.html#approvals-and-continuation-administration"
+
     assert {:error, :invalid_decision} = Continuation.decide(store, id, :approve, opts)
     refute_received {:authorize, _}
 

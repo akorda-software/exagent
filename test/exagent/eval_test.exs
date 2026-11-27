@@ -2540,11 +2540,16 @@ defmodule ExAgent.EvalTest do
   end
 
   test "invalid arguments raise" do
-    agent = ExAgent.new(model: echo_model())
+    model = echo_model()
+    agent = ExAgent.new(model: model)
     assert_raise ArgumentError, fn -> Eval.run(agent, [:nope]) end
     assert_raise ArgumentError, fn -> Eval.run(agent, cases(), concurrency: 0) end
     assert_raise ArgumentError, fn -> Eval.run(agent, cases(), evaluators: [fn _ -> true end]) end
-    assert_raise ArgumentError, fn -> Eval.run(:agent, cases()) end
+
+    assert_raise ArgumentError, ~r/target must be an agent.*ExAgent\.new\(model: model\)/, fn ->
+      Eval.run(model, cases())
+    end
+
     assert_raise ArgumentError, fn -> Eval.evaluator("x", fn _ -> true end, threshold: 2) end
     assert_raise ArgumentError, fn -> Eval.judge(model: "test", criteria: "") end
 
