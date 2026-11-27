@@ -24,6 +24,7 @@ defmodule ExAgent.Application do
        keys: :duplicate, name: ExAgent.Runtime.Registry, partitions: System.schedulers_online()},
       ExAgent.Runtime.Index,
       {Task.Supervisor, name: ExAgent.TaskSupervisor},
+      ExAgent.UsageLimits.Budget.Postgres.Admission,
       {ExAgent.Store.ETS, []},
       {ExAgent.Memory.ETS, []},
       {ExAgent.AgentSupervisor, []}

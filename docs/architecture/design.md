@@ -770,8 +770,9 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   salida conserva el control del valor final. Un veto confirma el cierre
   con la decisión del guard, el desenlace del proveedor y su uso.
 
-  El guard acumula una huella por fase después de aprobar cada ventana.
-  Comprobar la huella del terminal permite aceptar las mismas fases con
+  El guard acumula una huella SHA-256 por fase con los bytes aprobados. Las
+  ventanas pequeñas comparten actualizaciones y dejan menos de 256 bytes
+  pendientes por fase. El cotejo acepta un terminal con las mismas fases y
   otros cortes. Un terminal que difiere vuelve a pasar por el guard.
 
 - `Classifier` devuelve una etiqueta de un conjunto cerrado, confianza
@@ -995,10 +996,14 @@ despacho probado se libera automáticamente. Un fallo de liquidación
 reintenta el mismo recibo con un plazo acotado.
 
 `UsageLimits.Budget.Postgres` valida la política y reserva en una sentencia
-con un snapshot posterior al lock y reloj SQL. Una liquidación que cabe
-en la reserva bloquea solo su fila. Un cargo mayor y los subtotales que
-pueden elevar una reserva comparten el lock de cuenta. Un Repo separado
-acota las conexiones ocupadas por el saldo y preserva el pool de C7.
+preparada por conexión, con un snapshot posterior al lock y reloj SQL. Un
+cargo que cabe en la reserva y un subtotal que mantiene la retención
+bloquean solo su fila. Un cargo mayor y un subtotal que eleva la retención
+comparten el lock de cuenta. Antes del checkout, las escrituras de Budget
+usan el plazo de la operación para esperar un turno local. Pueden llegar
+dos escritores al lock por cuenta y Repo en cada VM. Budget ocupa hasta
+la mitad de cada pool para estas escrituras, con un mínimo de una conexión.
+Un Repo separado también permite aislar el tráfico del libro de gasto.
 Los cargos confirmados corresponden a su
 ventana original. Las reservas pendientes cuentan en todas las ventanas.
 `Budget.Postgres.update_limits/2` cambia el techo bajo el lock de la

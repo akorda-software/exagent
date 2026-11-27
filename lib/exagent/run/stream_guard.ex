@@ -15,6 +15,7 @@ defmodule ExAgent.Run.StreamGuard do
 
   @channels [:text_delta, :commentary_delta]
   @chunk_limit 65_536
+  @digest_batch_bytes 256
   @close_grace_ms 100
 
   def pull_ref, do: Process.get({__MODULE__, :pull_ref})
@@ -189,49 +190,54 @@ defmodule ExAgent.Run.StreamGuard do
   end
 
   defp next(%{done?: true} = state), do: {:halt, state}
-  defp next(%{chunk: {type, text}} = state), do: buffer(state, type, text)
+  defp next(%{chunk: nil, window: window} = state), do: collect(state, window)
 
-  defp next(state) do
-    case remaining(state.window.deadline) do
-      0 -> flush(state)
-      timeout -> pull(state, timeout)
+  defp next(%{chunk: chunk, window: window} = state),
+    do: buffer(%{state | chunk: nil}, window, chunk)
+
+  # Keep the window in the collecting loop until there is a delivery.
+  defp collect(state, window) do
+    case remaining(window.deadline) do
+      0 -> flush(state, window)
+      timeout -> pull(state, window, timeout)
     end
   end
 
-  defp pull(%{ref: ref, monitor: monitor} = state, timeout) do
+  defp pull(%{ref: ref, monitor: monitor} = state, window, timeout) do
     unless state.waiting?, do: send(state.pid, {ref, :pull})
 
     receive do
       {^ref, :event, event} ->
         state = if state.waiting?, do: %{state | waiting?: false}, else: state
-        event(event, state)
+        event(event, state, window)
 
       {:DOWN, ^monitor, :process, _, _} ->
-        event({:error, :incomplete_stream}, %{state | monitor: nil})
+        event({:error, :incomplete_stream}, %{state | monitor: nil}, window)
     after
-      timeout -> flush(%{state | waiting?: true})
+      timeout -> flush(%{state | waiting?: true}, window)
     end
   end
 
-  defp event({type, text}, state) when type in @channels and is_binary(text) do
+  defp event({type, text} = event, state, window) when type in @channels and is_binary(text) do
     cond do
       byte_size(text) > @chunk_limit ->
-        terminate(state, rejected(Retention.error(:stream, byte_size(text), @chunk_limit)))
+        terminate(state, [rejected(Retention.error(:stream, byte_size(text), @chunk_limit))])
 
       not String.valid?(text) ->
-        terminate(state, rejected(:invalid_stream_event))
+        terminate(state, [rejected(:invalid_stream_event)])
 
       text == "" ->
-        {[], state}
+        collect(state, window)
 
       true ->
-        buffer(state, type, text)
+        buffer(state, window, event)
     end
   end
 
-  defp event({:response, %Response{} = response, _model} = terminal, state) do
+  defp event({:response, %Response{} = response, _model} = terminal, state, window) do
     deliver_terminal(
       state,
+      window,
       fn accepted ->
         with :ok <- Retention.check(response, state.guard.payload_limit, :response),
              :ok <- check_terminal(state.guard, digest_window(state.digest, accepted), response) do
@@ -244,25 +250,31 @@ defmodule ExAgent.Run.StreamGuard do
     )
   end
 
-  defp event({:error, error}, state) do
+  defp event({:error, error}, state, window) do
     error = RequestError.wrap(error)
     response = if is_struct(error.partial_response, Response), do: error.partial_response
 
     complete? =
       match?({:incomplete_response, _}, error.reason) or error.reason == :context_overflow
 
-    deliver_terminal(state, fn _ -> check_error(state.guard, error) end, response, complete?)
+    deliver_terminal(
+      state,
+      window,
+      fn _ -> check_error(state.guard, error) end,
+      response,
+      complete?
+    )
   end
 
-  defp event(other, state), do: {[other], state}
+  defp event(other, state, window), do: {[other], %{state | window: window}}
 
-  defp deliver_terminal(state, terminal, response, complete? \\ true) do
-    case review(state.guard, state.window) do
+  defp deliver_terminal(state, window, terminal, response, complete? \\ true) do
+    case review(state.guard, window) do
       {:ok, value} ->
-        terminate(state, terminal.(value), Enum.reverse(state.window.events))
+        terminate(state, :lists.reverse(window.events, [terminal.(value)]))
 
       {:error, reason} ->
-        terminate(state, rejected(reason, response, complete?))
+        terminate(state, [rejected(reason, response, complete?)])
     end
   end
 
@@ -291,62 +303,86 @@ defmodule ExAgent.Run.StreamGuard do
     end)
   end
 
-  # The checker already materializes a binary per phase. Hash those accepted
-  # bytes once per window, keeping the phase streams and boundaries independent.
+  # Reuse each accepted phase binary. Small windows share a SHA-256 update.
+  # The digest keeps less than one batch per phase, independent of the window.
   defp digest_window({text, commentary}, value),
-    do: {hash_update(text, value.text), hash_update(commentary, value.commentary)}
+    do: {digest_bytes(text, value.text), digest_bytes(commentary, value.commentary)}
+
+  defp digest_bytes(digest, ""), do: digest
+  defp digest_bytes(nil, bytes), do: digest_bytes({nil, 0, []}, bytes)
+
+  defp digest_bytes({context, size, chunks}, bytes) do
+    size = size + byte_size(bytes)
+
+    if size >= @digest_batch_bytes do
+      data = if chunks == [], do: bytes, else: :lists.reverse(chunks, [bytes])
+      {hash_update(context, data), 0, []}
+    else
+      {context, size, [bytes | chunks]}
+    end
+  end
 
   defp hash_update(digest, ""), do: digest
   defp hash_update(nil, bytes), do: :crypto.hash_update(:crypto.hash_init(:sha256), bytes)
   defp hash_update(digest, bytes), do: :crypto.hash_update(digest, bytes)
 
-  defp same_digest?({text_a, commentary_a}, {text_b, commentary_b}),
+  defp same_digest?({text, commentary}, {terminal_text, terminal_commentary}),
     do:
-      hash_final(text_a) == hash_final(text_b) and
-        hash_final(commentary_a) == hash_final(commentary_b)
+      digest_final(text) == hash_final(terminal_text) and
+        digest_final(commentary) == hash_final(terminal_commentary)
 
   defp hash_final(nil), do: nil
   defp hash_final(digest), do: :crypto.hash_final(digest)
 
-  defp buffer(state, type, text) do
-    if remaining(state.window.deadline) == 0 do
-      flush(%{state | chunk: pending_chunk(type, text)})
-    else
-      {window, rest} = add(state.guard, state.window, type, text)
-      state = %{state | window: window, chunk: pending_chunk(type, rest)}
+  defp digest_final(nil), do: nil
+  defp digest_final({context, 0, []}), do: hash_final(context)
+  defp digest_final({nil, _, chunks}), do: :crypto.hash(:sha256, :lists.reverse(chunks))
 
-      if rest != "" or window.bytes == state.guard.bytes,
-        do: flush(state),
-        else: {[], state}
+  defp digest_final({context, _, chunks}),
+    do: context |> hash_update(:lists.reverse(chunks)) |> hash_final()
+
+  defp buffer(state, window, event) do
+    if remaining(window.deadline) == 0 do
+      flush(%{state | chunk: pending_chunk(event)}, window)
+    else
+      {window, rest} = add(state.guard, window, event)
+
+      if rest != nil or window.bytes == state.guard.bytes,
+        do: flush(%{state | chunk: pending_chunk(rest)}, window),
+        else: collect(state, window)
     end
   end
 
-  defp pending_chunk(_type, ""), do: nil
+  defp pending_chunk(nil), do: nil
 
-  defp pending_chunk(type, text) do
-    # The remainder may share a single admitted delta across pulls. It must
-    # release a larger adapter buffer before downstream demand can suspend us.
-    text =
-      if :binary.referenced_byte_size(text) > @chunk_limit, do: :binary.copy(text), else: text
+  # The remainder may share a single admitted delta across pulls. It must
+  # release a larger adapter buffer before downstream demand can suspend us.
+  defp pending_chunk(event), do: detach(event, @chunk_limit)
 
-    {type, text}
+  defp detach({type, text} = event, limit) do
+    if :binary.referenced_byte_size(text) > limit, do: {type, :binary.copy(text)}, else: event
   end
 
-  defp flush(state) do
-    case review(state.guard, state.window) do
+  defp flush(state, window) do
+    case review(state.guard, window) do
       {:ok, value} ->
-        {Enum.reverse(state.window.events),
+        {ordered(window.events),
          %{state | window: empty(), digest: digest_window(state.digest, value)}}
 
       {:error, reason} ->
-        terminate(state, rejected(reason))
+        terminate(state, [rejected(reason)])
     end
   end
 
-  defp terminate(state, event, earlier \\ []) do
+  defp ordered([_] = events), do: events
+  defp ordered(events), do: :lists.reverse(events)
+
+  defp terminate(state, events) do
     # Cancel before offering the terminal downstream, where demand can pause.
     close(state)
-    {earlier ++ [event], %{state | done?: true, monitor: nil, window: empty(), chunk: nil}}
+
+    {events,
+     %{state | done?: true, monitor: nil, window: empty(), chunk: nil, digest: {nil, nil}}}
   end
 
   defp close(%{monitor: nil}), do: :ok
@@ -375,27 +411,27 @@ defmodule ExAgent.Run.StreamGuard do
   defp now, do: System.monotonic_time(:millisecond)
   defp empty, do: %{bytes: 0, deadline: nil, events: []}
 
-  defp add(_guard, window, _type, ""), do: {window, ""}
+  defp add(_guard, window, {_, ""}), do: {window, nil}
 
-  defp add(guard, window, type, text) when byte_size(text) <= guard.bytes - window.bytes,
-    do: {append(guard, window, type, text), ""}
+  defp add(guard, window, {_, text} = event) when byte_size(text) <= guard.bytes - window.bytes,
+    do: {append(guard, window, event), nil}
 
-  defp add(guard, window, type, text) do
+  defp add(guard, window, {type, text} = event) do
     size = utf8_prefix(text, guard.bytes - window.bytes)
 
     if size == 0 do
-      {window, text}
+      {window, event}
     else
       {part, rest} = :erlang.split_binary(text, size)
-      {append(guard, window, type, part), rest}
+      {append(guard, window, {type, part}), {type, rest}}
     end
   end
 
-  defp append(guard, window, type, text) do
+  defp append(guard, window, {_, text} = event) do
     %{
       bytes: window.bytes + byte_size(text),
       deadline: window.deadline || now() + guard.ms,
-      events: [{type, Retention.detach_binary(text)} | window.events]
+      events: [detach(event, byte_size(text)) | window.events]
     }
   end
 
@@ -409,7 +445,7 @@ defmodule ExAgent.Run.StreamGuard do
 
   defp validate_content(guard, window, type, text) do
     if is_binary(text) and String.valid?(text) do
-      case check_content(guard, window, type, text) do
+      case check_content(guard, window, {type, text}) do
         {:ok, window} -> {:cont, {:ok, window}}
         error -> {:halt, error}
       end
@@ -418,13 +454,13 @@ defmodule ExAgent.Run.StreamGuard do
     end
   end
 
-  defp check_content(guard, window, type, text) do
-    {window, rest} = add(guard, window, type, text)
+  defp check_content(guard, window, event) do
+    {window, rest} = add(guard, window, event)
 
-    if rest == "" do
+    if rest == nil do
       {:ok, window}
     else
-      with :ok <- check(guard, window), do: check_content(guard, empty(), type, rest)
+      with :ok <- check(guard, window), do: check_content(guard, empty(), rest)
     end
   end
 
@@ -435,7 +471,7 @@ defmodule ExAgent.Run.StreamGuard do
   defp review(_guard, %{bytes: 0}), do: {:ok, %{text: "", commentary: ""}}
 
   defp review(guard, %{events: events}) do
-    value = window_value(events, [], [])
+    value = window_value(events)
 
     case Capabilities.check_guardrails(guard.checks, :stream, value, false) do
       :ok ->
@@ -452,6 +488,10 @@ defmodule ExAgent.Run.StreamGuard do
         decision
     end
   end
+
+  defp window_value([{:text_delta, chunk}]), do: %{text: chunk, commentary: ""}
+  defp window_value([{:commentary_delta, chunk}]), do: %{text: "", commentary: chunk}
+  defp window_value(events), do: window_value(events, [], [])
 
   defp window_value([{:text_delta, chunk} | events], text, commentary),
     do: window_value(events, [chunk | text], commentary)

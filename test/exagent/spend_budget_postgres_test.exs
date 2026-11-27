@@ -7,6 +7,7 @@ defmodule ExAgent.SpendBudgetPostgresTest do
   alias ExAgent.Test.MCPHTTPServer
   alias ExAgent.UsageLimits.Budget
   alias Budget.Postgres
+  alias Postgres.Admission
 
   @moduletag :postgres
   @window 86_400_000
@@ -148,6 +149,11 @@ defmodule ExAgent.SpendBudgetPostgresTest do
       assert {:error, :budget_settlement_conflict} =
                Postgres.settle(ledger, "lower", {:priced, 99}, 1_000)
 
+      assert :ok = Postgres.settle(ledger, "higher", {:partial, 30}, 1_000)
+
+      assert {:error, :result_unconfirmed} =
+               Postgres.settle(ledger, "higher", {:partial, 60}, 100)
+
       assert {:error, :result_unconfirmed} =
                Postgres.settle(ledger, "higher", {:priced, 60}, 100)
 
@@ -163,6 +169,70 @@ defmodule ExAgent.SpendBudgetPostgresTest do
 
     assert :ok = Postgres.settle(ledger, "higher", {:priced, 60}, @timeout)
     assert {:ok, []} = Postgres.pending(ledger)
+  end
+
+  test "hot account writers wait outside the pool and abandoned waiters leave no hold" do
+    start_supervised!({ReplicaRepo, Keyword.put(TestRepo.config(), :pool_size, 6)})
+    ledger = account(Run.new_id("hot"), ReplicaRepo)
+    independent = account(Run.new_id("independent"), ReplicaRepo)
+    <<lock::signed-64, _::binary>> = ledger.scope
+    key = {Ecto.Adapter.lookup_meta(ReplicaRepo).pid, lock}
+    owner = self()
+
+    locker =
+      Task.async(fn ->
+        TestRepo.transact(fn ->
+          TestRepo.query!("SELECT pg_advisory_xact_lock($1::bigint)", [lock], log: false)
+          send(owner, :account_locked)
+          receive do: (:unlock -> {:ok, :released})
+        end)
+      end)
+
+    assert_receive :account_locked, @timeout
+
+    writers =
+      for index <- 1..8 do
+        Task.async(fn -> Postgres.reserve(ledger, request("id-#{index}", 10), @timeout) end)
+      end
+
+    try do
+      wait_for_hot_queue(key, System.monotonic_time(:millisecond) + 2_000)
+
+      store = Store.scoped({Store.Postgres, ReplicaRepo}, Run.new_id("c7_under_budget_load"))
+      config = continuation(store, "unrelated")
+      agent = ExAgent.new(model: "test")
+      assert {:ok, %{status: :succeeded}} = ExAgent.run(agent, "checkpoint", continuation: config)
+      assert {:ok, %{status: :completed}} = Continuation.get(store, config.id)
+      assert :ok = Postgres.reserve(independent, request("independent", 10), @timeout)
+
+      assert {:error, {:accounting_unavailable, "cost", :budget_unavailable}} =
+               Postgres.reserve(ledger, request("expired", 10), 50)
+
+      # At least six callers are waiting without a database connection.
+      # Killing any writer must also release its admission ticket.
+      assert nil == Task.shutdown(List.last(writers), :brutal_kill)
+    after
+      send(locker.pid, :unlock)
+      assert {:ok, :released} = Task.await(locker, @timeout)
+    end
+
+    assert Task.await_many(Enum.drop(writers, -1), @timeout) == List.duplicate(:ok, 7)
+    assert {:ok, %{items: receipts, cursor: nil}} = Postgres.statement(ledger, [])
+    assert Enum.map(receipts, & &1.id) == for(index <- 1..7, do: "id-#{index}")
+    assert :ok = Postgres.reserve(ledger, request("follow-up", 10), @timeout)
+  end
+
+  defp wait_for_hot_queue(key, deadline) do
+    %{slots: slots} = :sys.get_state(Admission)
+
+    with {2, queued} <- slots[key], 6 <- :queue.len(queued) do
+      :ok
+    else
+      _ ->
+        assert System.monotonic_time(:millisecond) < deadline
+        Process.sleep(5)
+        wait_for_hot_queue(key, deadline)
+    end
   end
 
   test "statement pages are scoped and retain only bounded labels from admission" do
@@ -305,21 +375,7 @@ defmodule ExAgent.SpendBudgetPostgresTest do
 
     agent = ExAgent.new(model: priced_tool_model(), tools: [tool], spend_budget: budget)
     store = Store.scoped({Store.Postgres, TestRepo}, Run.new_id("budget"))
-
-    config = %{
-      store: store,
-      id: "denied",
-      durability: :durable,
-      expires_at: nil,
-      lease_ms: 30_000,
-      definition: %{"id" => "budget", "version" => "1"},
-      policy: %{"id" => "budget", "version" => "1"},
-      model_ref: %{"id" => "test", "version" => "1"},
-      model_codec: %{
-        dump: fn model -> {:ok, %{"index" => model.index}} end,
-        load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
-      }
-    }
+    config = continuation(store, "denied")
 
     assert {:error,
             %RunError{reason: {:usage_limit_exceeded, :budget_cents, {:retry_after_ms, wait}}}} =
@@ -520,6 +576,23 @@ defmodule ExAgent.SpendBudgetPostgresTest do
 
   defp account(scope, repo \\ TestRepo),
     do: Postgres.new(repo, scope: scope, limit_cents: 0.0001, window_ms: @window)
+
+  defp continuation(store, id) do
+    %{
+      store: store,
+      id: id,
+      durability: :durable,
+      expires_at: nil,
+      lease_ms: 30_000,
+      definition: %{"id" => "budget", "version" => "1"},
+      policy: %{"id" => "budget", "version" => "1"},
+      model_ref: %{"id" => "test", "version" => "1"},
+      model_codec: %{
+        dump: fn model -> {:ok, %{"index" => model.index}} end,
+        load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
+      }
+    }
+  end
 
   defp budget(ledger, amount \\ 50),
     do: Budget.new(adapter: {Postgres, ledger}, reservation_cents: amount / 1_000_000)

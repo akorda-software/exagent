@@ -19,8 +19,8 @@ if Code.ensure_loaded?(Ecto) do
     can therefore still refuse requests with `:unknown` for the wait.
     A settlement that fits its hold only locks the receipt row. Reservations
     and settlements that can increase the balance use the account lock.
-    Size the Budget Repo's pool separately from a busy C7 Store's pool
-    to bound the connections waiting on a hot account.
+    Within each VM, Budget writes queue before checking out a connection.
+    A separate Budget Repo can also isolate ledger traffic from the C7 Store.
 
     Use `statement/2` to read receipts, `pending/2` to locate holds and
     `ExAgent.UsageLimits.Budget.reconcile/3` to apply verified amounts.
@@ -42,6 +42,7 @@ if Code.ensure_loaded?(Ecto) do
     alias ExAgent.UsageLimits.Budget
     alias ExAgent.UsageLimits.Money
     alias Budget.Adapter
+    alias __MODULE__.Admission
 
     @label "UsageLimits.Budget.Postgres"
     @unavailable {:error, {:accounting_unavailable, "cost", :budget_unavailable}}
@@ -461,7 +462,7 @@ if Code.ensure_loaded?(Ecto) do
                ledger.limit,
                if(map_size(labels) > 0, do: labels)
              ],
-             opts
+             [cache_statement: "exagent_budget_reserve"] ++ opts
            ) do
         {:ok, %{rows: [["reserved", _]]}} -> {:ok, :ok}
         {:ok, %{rows: [["impossible", _]]}} -> {:ok, {:deny, :infinity}}
@@ -500,17 +501,22 @@ if Code.ensure_loaded?(Ecto) do
     defp settle_outcome(ledger, id, :unused, opts),
       do: settle_outcome(ledger, id, {:priced, 0}, opts)
 
-    defp settle_outcome(ledger, id, {:priced, amount}, opts) do
+    defp settle_outcome(ledger, id, {_, _} = outcome, opts) do
       # A charge within the hold can only reduce counted spend. UPDATE's
-      # row lock makes checking the hold and settling it atomic. Increasing
-      # spend must serialize with reserve's snapshot under the account lock.
-      case settle_priced(ledger, id, amount, false, opts) do
+      # row lock makes checking the hold and settling it atomic. The same
+      # applies to a subtotal that leaves the hold unchanged.
+      result =
+        with_slot(ledger.repo, nil, opts, @unconfirmed, fn ->
+          settle_receipt(ledger, id, outcome, false, opts)
+        end)
+
+      case result do
         {:ok, result} ->
           result
 
         :needs_lock ->
           transaction(ledger, opts, @unconfirmed, fn ->
-            settle_priced(ledger, id, amount, true, opts)
+            settle_receipt(ledger, id, outcome, true, opts)
           end)
 
         error ->
@@ -518,13 +524,7 @@ if Code.ensure_loaded?(Ecto) do
       end
     end
 
-    defp settle_outcome(ledger, id, {:partial, amount}, opts) do
-      transaction(ledger, opts, @unconfirmed, fn ->
-        settle_partial(ledger, id, amount, opts)
-      end)
-    end
-
-    defp settle_priced(ledger, id, amount, locked?, opts) do
+    defp settle_receipt(ledger, id, {:priced, amount}, locked?, opts) do
       sql = """
       UPDATE exagent_spend_budget_reservations
       SET charged_microcents = coalesce(charged_microcents, $3)
@@ -536,6 +536,8 @@ if Code.ensure_loaded?(Ecto) do
       RETURNING charged_microcents
       """
 
+      opts = [cache_statement: "exagent_budget_settle"] ++ opts
+
       case ledger.repo.query(sql, [ledger.scope, id, amount, locked?], opts) do
         {:ok, %{rows: [[^amount]]}} -> {:ok, :ok}
         {:ok, %{rows: [[_]]}} -> {:ok, @conflict}
@@ -545,7 +547,7 @@ if Code.ensure_loaded?(Ecto) do
       end
     end
 
-    defp settle_partial(ledger, id, amount, opts) do
+    defp settle_receipt(ledger, id, {:partial, amount}, locked?, opts) do
       sql = """
       UPDATE exagent_spend_budget_reservations
       SET held_microcents = CASE
@@ -553,10 +555,15 @@ if Code.ensure_loaded?(Ecto) do
         ELSE held_microcents
       END
       WHERE scope = $1 AND id = $2
+        AND ($4 OR (
+          current_setting('transaction_isolation') = 'read committed'
+          AND (charged_microcents IS NOT NULL OR $3 <= held_microcents)
+        ))
       """
 
-      case ledger.repo.query(sql, [ledger.scope, id, amount], opts) do
+      case ledger.repo.query(sql, [ledger.scope, id, amount, locked?], opts) do
         {:ok, %{num_rows: 1}} -> {:ok, :ok}
+        {:ok, %{num_rows: 0}} when not locked? -> :needs_lock
         {:ok, %{num_rows: 0}} -> {:ok, @missing}
         _ -> @unconfirmed
       end
@@ -598,14 +605,24 @@ if Code.ensure_loaded?(Ecto) do
       ORDER BY threshold
       """
 
-      with {:ok, rows} <-
-             read_rows(ledger.repo, sql, [ledger.scope, id, ledger.thresholds], timeout) do
+      opts = query_opts(timeout)
+
+      rows =
+        with_slot(ledger.repo, nil, opts, @unavailable, fn ->
+          ledger.repo.query(sql, [ledger.scope, id, ledger.thresholds], opts)
+        end)
+
+      with {:ok, %{rows: rows}} <- rows do
         account = Base.encode16(ledger.scope, case: :lower)
 
         for [start, threshold, charged, limit] <- rows do
           Budget.threshold_crossed(account, start, threshold, Decimal.to_integer(charged), limit)
         end
       end
+    rescue
+      _ -> :ok
+    catch
+      :exit, _ -> :ok
     end
 
     defp transaction(
@@ -619,18 +636,22 @@ if Code.ensure_loaded?(Ecto) do
       # Take the lock in a separate statement. The READ COMMITTED snapshot
       # for the balance query must follow the preceding writer's commit.
       unless repo.in_transaction?() do
-        case repo.transact(
-               fn ->
-                 case repo.query(sql, [lock], opts) do
-                   {:ok, %{rows: [["read committed", _]]}} -> operation.()
-                   _ -> failure
-                 end
-               end,
-               opts
-             ) do
-          {:ok, receipt} -> receipt
-          _ -> failure
-        end
+        with_slot(repo, lock, opts, failure, fn ->
+          case repo.transact(
+                 fn ->
+                   lock_opts = [cache_statement: "exagent_budget_lock"] ++ opts
+
+                   case repo.query(sql, [lock], lock_opts) do
+                     {:ok, %{rows: [["read committed", _]]}} -> operation.()
+                     _ -> failure
+                   end
+                 end,
+                 opts
+               ) do
+            {:ok, receipt} -> receipt
+            _ -> failure
+          end
+        end)
       else
         failure
       end
@@ -639,6 +660,36 @@ if Code.ensure_loaded?(Ecto) do
     catch
       :exit, _ -> failure
     end
+
+    defp with_slot(repo, lock, opts, failure, operation) do
+      server = Process.whereis(Admission)
+
+      # A caller may already own a connection via Repo.checkout/2. Waiting
+      # while holding it could block the Budget operation ahead of us.
+      if server && function_exported?(repo, :get_dynamic_repo, 0) &&
+           function_exported?(repo, :checked_out?, 0) && !repo.checked_out?() do
+        meta = Ecto.Adapter.lookup_meta(repo.get_dynamic_repo())
+        pool = pool_pid(meta)
+        capacity = max(div(Keyword.get(meta.opts, :pool_size, 1), 2), 1)
+        deadline = opts[:deadline]
+        checkout = fn -> Admission.run(server, pool, capacity, deadline, failure, operation) end
+
+        if lock do
+          # Let one local writer get to the SQL lock while its predecessor
+          # commits, keeping the handoff inside PostgreSQL.
+          Admission.run(server, {meta.pid, lock}, 2, deadline, failure, checkout)
+        else
+          checkout.()
+        end
+      else
+        operation.()
+      end
+    end
+
+    defp pool_pid(%{partition_supervisor: {name, _}}),
+      do: PartitionSupervisor.whereis_name({name, self()})
+
+    defp pool_pid(%{pid: pid}), do: pid
 
     defp query_opts(timeout),
       do: [deadline: CallTimeout.deadline(timeout), log: false, telemetry_event: nil]

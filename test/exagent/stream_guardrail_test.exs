@@ -231,6 +231,49 @@ defmodule ExAgent.StreamGuardrailTest do
     end
   end
 
+  test "terminal equivalence includes the final bytes of each phase after a digest batch" do
+    parent = self()
+
+    rule =
+      Guardrail.stream("phases", fn value -> send(parent, {:window, value}) && :ok end,
+        max_bytes: 32,
+        max_ms: 1_000
+      )
+
+    deltas =
+      for index <- 1..9, type <- [:text_delta, :commentary_delta] do
+        {type, String.duplicate(if(type == :text_delta, do: "T", else: "C"), 31) <> "#{index}"}
+      end
+
+    text = deltas |> Keyword.get_values(:text_delta) |> Enum.join()
+    commentary = deltas |> Keyword.get_values(:commentary_delta) |> Enum.join()
+
+    terminal =
+      Message.new_response(
+        [%Part.Text{phase: :commentary, content: commentary}, %Part.Text{content: text}],
+        finish_reason: :stop
+      )
+
+    events =
+      Test.stream(deltas, {:finish, terminal})
+      |> agent([rule])
+      |> ExAgent.run_stream("say it")
+      |> Enum.to_list()
+
+    assert {:result, %{output: ^text}} = List.last(events)
+
+    for {type, chunk} <- deltas do
+      value =
+        if type == :text_delta,
+          do: %{text: chunk, commentary: ""},
+          else: %{text: "", commentary: chunk}
+
+      assert_received {:window, ^value}
+    end
+
+    refute_received {:window, _}
+  end
+
   @tag :tmp_dir
   test "a recorded terminal is reviewed in both modes and on replay", %{tmp_dir: dir} do
     path = Path.join(dir, "stream.json")

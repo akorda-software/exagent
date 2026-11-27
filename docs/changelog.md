@@ -15,6 +15,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   still checks the lease and revision and returns the original receipt on
   replay.
 
+- PostgreSQL spend writes wait before checkout and reuse the prepared
+  reservation statement. Subtotals that fit their hold use only the
+  receipt row lock. Stream guards reuse delta tuples in the current window
+  and batch SHA-256 updates across small approved windows.
+
 - Wave 31 QA fixes. AG-UI can commit client answers while timers and
   host-owned deferrals remain pending. Regeneration releases unused
   destinations after a confirmed refusal. A full family reports
