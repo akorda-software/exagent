@@ -250,6 +250,22 @@ defmodule ExAgent.CatalogTest do
              ExAgent.run(old_agent, "stale", continuation: Map.merge(config, old_binding))
 
     refute_received {:dispatched, _}
+
+    assert {:ok, :closing} = ExAgent.Retention.Subject.access(store, config.id, :fence)
+
+    assert {:error, :subject_erased} =
+             Continuation.adopt(
+               store,
+               config.id,
+               catalog,
+               Keyword.merge(opts, operation_id: "after-fence", revision: adopted["revision"])
+             )
+
+    assert {:ok, %{journal: :deleted, tombstone: :sealed}} =
+             ExAgent.Retention.erase(store, config.id, [])
+
+    assert {:ok, %{open: 0, closed: 0, groups: []}} =
+             Continuation.census(store, include_closed: true)
   end
 
   for backend <- [:ets, :inline, :segments] do

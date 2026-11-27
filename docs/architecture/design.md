@@ -2072,6 +2072,7 @@ de agente cerrada, sin efectos sin resolver ni lotes sin respuesta. Conserva
 la instantánea y el diario originales, y el censo usa la referencia adoptada.
 El CAS de inicio comprueba ese binding. Un nuevo dueño carga el historial
 aceptado y usa el modelo de la versión adoptada para el siguiente turno.
+La lápida bloquea la adopción desde el inicio del borrado.
 
 Para conversaciones, `:on_ready` solicita al host que despache la
 referencia de una revisión lista que tenga recibo de recuperación.
@@ -2593,10 +2594,10 @@ campos sin abrir el contenido.
 | Consulta | Control en claro |
 |---|---|
 | Inventario, locks y CAS | Clave física del Store con clase, namespace e ID de raíz. Reloj de actualización y discriminador de formato. SQL 2 lee hoy la presencia de `record_version`, el `agent_id` físico y la `revision` del snapshot en `data`. El nuevo encabezado debe cubrir esas lecturas y ligar el cuerpo al CAS. |
-| Listados y Recovery | `continuation_header` contiene versión de cabecera, clave de sujeto, `record_id`, revisión, fecha, estado, pendientes y marca de segmentos. SQL 6 usa el estado en la posición 5 y el namespace derivado de la clave. Un censo por definición usa las referencias versionadas de definición, política y modelo, el tipo de nodo y el estado abierto. |
+| Listados y Recovery | `continuation_header` contiene versión de cabecera, clave de sujeto, `record_id`, revisión, fecha, estado, pendientes y marca de segmentos. SQL 6 usa el estado en la posición 5 y el namespace derivado de la clave. La cabecera v2 añade las referencias de definición, política y modelo y el tipo de nodo para el censo. |
 | Lease y receipts | SQL 6 lee `lease_until` y la clave de la proyección. El runtime conserva también versión, `record_id`, `owner_id`, `attempt_id`, `fence` y límite para validar la concesión. SQL 5 usa clave de ámbito, clave del recibo, `admission_scope`, `admission_expires_at` y el discriminador del watermark. |
 | Fragmentos y borrado | Padre, referencias ordenadas, clave e ID de cada fragmento, digest y discriminador de manifiesto. SQL junta los bytes por referencia y posición. El marcador de borrado usa la huella de la clave de sujeto y su fase. |
-| Jobs y almacenes asociados | Jobs usa ámbito, ID, token y metadatos de admisión, expiry, fase, lease de inicio, revisión retenida y estados de entrega y exportación. Memory compara ámbito y versión. ResultStore usa huellas de ámbito, run y referencia, expiración y longitud almacenada. |
+| Jobs y almacenes asociados | Jobs usa ámbito, ID, token y metadatos de admisión, expiry, fase, lease de inicio, revisión retenida, estados de entrega y exportación y un diagnóstico acotado de la entrega. Memory compara ámbito y versión. ResultStore usa huellas de ámbito, run y referencia, expiración y longitud almacenada. |
 
 El payload incluye historial, prompts, instrucciones, razonamiento,
 argumentos, resultados, evidencia de callbacks, metadatos del host y

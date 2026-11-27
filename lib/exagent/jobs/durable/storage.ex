@@ -265,7 +265,7 @@ if Code.ensure_loaded?(Oban) do
       VALUES ($1, $2, '', ''::bytea, $3, 'pruned', '')
       ON CONFLICT (scope, id) DO UPDATE
       SET phase = 'pruned', spec = ''::bytea, token = '', starting_until = NULL,
-          held_revision = NULL, notice = '', result_export = NULL
+          held_revision = NULL, notice = '', result_export = NULL, delivery_diagnostic = NULL
       WHERE job.notice NOT IN ('sending', 'unconfirmed')
         AND job.result_export IS DISTINCT FROM 'sending'
       """

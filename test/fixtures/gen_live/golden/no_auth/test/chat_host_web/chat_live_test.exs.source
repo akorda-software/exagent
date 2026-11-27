@@ -1708,6 +1708,12 @@ defmodule ChatHostWeb.ChatLiveTest do
              Server.continuation(retired_owner)
 
     assert :ok = Conversations.stop(Agents.Conversations, key)
+
+    assert {:ok, %{journal: :deleted, tombstone: :sealed}} =
+             ExAgent.Retention.erase(store, row.id, [])
+
+    assert {:cancel, :subject_erased} =
+             Oban.Testing.perform_job(Agents.ResumeWorker, job.args, repo: ChatHost.Repo)
   end
 
   test "a late approval job cannot resume another approved turn", %{scope: scope} do

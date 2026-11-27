@@ -393,6 +393,19 @@ defmodule ExAgent.DurableJobsTest do
               }} = Durable.status(handle, id)
 
       refute_received {:catalog_job, _}
+
+      assert {:ok, %{jobs: [:deleted], tombstone: :sealed}} =
+               ExAgent.Retention.erase(Store.scoped(:ets, c.ns), "chat",
+                 jobs: [{{Durable, handle}, id}]
+               )
+
+      assert {:cancel, :subject_erased} = perform_catalog.(id)
+
+      assert %{rows: [[nil]]} =
+               TestRepo.query!(
+                 "SELECT delivery_diagnostic FROM exagent_jobs WHERE scope = $1 AND id = $2",
+                 [handle.scope, id]
+               )
     end
 
     test "Doctor and admission distinguish an absent or incompatible Jobs table", c do

@@ -43,6 +43,8 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   references by status across scoped Store headers, and Doctor reports missing
   or incompatible versions. Custom Recovery decisions now use
   `Recovery.Policy.new/2` with the version and function.
+  Subject erasure blocks adoption, clears the Jobs delivery diagnostic and
+  cancels late delivery of a generated chat resume.
   [Migration](guides/migration.md#deploy-versioned-definitions-and-recovery-policies)
 
 - CodeMode binds nested arguments and reports the affected step when a

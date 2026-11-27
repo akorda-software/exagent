@@ -129,6 +129,13 @@ defmodule ExAgent.ContinuationRetryTest do
       assert {:error, {:usage_limit_exceeded, :requests, 1}} =
                Continuation.retry_effect(store, config.id, binding, opts)
 
+      catalog_binding = Map.take(config, [:definition, :policy, :model_ref, :model_codec])
+      catalog = ExAgent.Catalog.new([{config.definition, agent, catalog_binding}])
+      catalog_opts = retry_options("catalog-at-hard-limit", "dedup") ++ [agent: catalog]
+
+      assert {:error, {:usage_limit_exceeded, :requests, 1}} =
+               Continuation.retry_effect(store, config.id, binding, catalog_opts)
+
       assert {:ok, ^record} = Store.load_record(store, :agent, config.id)
       refute_received {:model_attempt, _, 2, _, _, _}
     end
