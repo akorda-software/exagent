@@ -22,6 +22,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   and Models.Test. `bin/soak` also supports longer runs with a dated
   resource report and an independent effect journal.
 
+- The maintainer scorecard adds six blind consumer tasks for generated
+  apps, write recovery, MCP approvals and a PostgreSQL upgrade from the
+  published 2.3.0 TAR. The offline scorer accepts one submission per task.
+
 - Candidate `mix exagent.gen.approvals` generates an authenticated Phoenix
   inbox for pending approvals, deferred results and MCP inputs. A separate
   reviewer decides at an exact revision and the existing Oban worker

@@ -4360,7 +4360,13 @@ Reabrir uno exige una entrada en el registro de decisiones.
   marcador sincroniza el TAR en una app Mix con ambos layouts, compila los
   ejemplos sincronizados y puntúa tool y salida tipadas, chat con aprobación,
   agente de fondo, un caso Eval y una tool MCP con ExUnit. La métrica de
-  primer intento de un agente de código queda como G3 opcional.
+  primer intento de un agente de código queda como G3 opcional. El piloto
+  Q6 amplía el marcador a once tareas y guarda una entrega por tarea y
+  perfil de Codex CLI. Los casos añadidos ejercitan las apps generadas,
+  la conciliación, la importación MCP y el upgrade desde el TAR 2.3.0.
+  La puntuación opera sobre copias limpias con comandos aislados de red.
+  En la primera ronda sobre el TAR de la ola 40, Luna low obtuvo 6/11 y
+  Sol medium 11/11. La ronda 2 queda pendiente de las correcciones.
   [Marcador y hallazgos](../../test/support/skills_scorecard/README.md)
 
 ### 2026-11-27 — Aprobación durable de acciones Ash (ola 39, P7)

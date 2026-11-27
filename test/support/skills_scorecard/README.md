@@ -2,8 +2,9 @@
 
 Cada tarea empieza con una app Mix nueva, una copia del mismo TAR de Hex y
 las reglas y skills sincronizadas por UsageRules 1.3.1. Las pruebas viven en
-el checkout. Al puntuar, solo se toma `lib/solution.ex` de cada entrega y se
-compila en otra copia de la app con su prueba ExUnit.
+el checkout. El puntuador copia las fuentes de la entrega a una app limpia
+y ejecuta su caso oculto. Los cinco ejemplos originales sirven además de
+control offline para el contenido instalado.
 
 | Tarea | Qué comprueba ExUnit |
 | --- | --- |
@@ -12,11 +13,19 @@ compila en otra copia de la app con su prueba ExUnit.
 | Agente de fondo | El padre termina mientras el hijo está activo. El ID devuelve el resultado en su propio Jobs y queda fuera del otro scope. |
 | Caso Eval | Una respuesta correcta pasa y una incorrecta recibe una nota de fallo. Ambas llegan al evaluador. |
 | Tool MCP | Una sesión inicializada anuncia ambos esquemas. El resultado válido llega como contenido estructurado y el argumento inválido produce un error. |
+| Chat generado | LiveView usa la tool de cotización añadida, conserva la de aprobación y valida entradas inválidas y el lock del catálogo. |
+| Agente de fondo generado | Oban conserva el input original. La aprobación, la escritura y el resultado aplican la normalización. La consulta de recuperación confirma el recibo y la segunda entrega conserva un solo efecto. |
+| Bandeja de revisión | La regla de dominio y la concesión de alcance se aplican a la lista, el enlace y la decisión. El worker existente reanuda la pausa. |
+| Conciliación de una escritura | El test de la entrega pasa con el fixture original y falla al retirar el recibo o duplicar el intento de escritura. |
+| Cliente MCP con aprobación | Un peer stdio registra el único efecto. Cambiar el principal rechaza la reanudación y el cliente original sigue autorizado tras reiniciar. |
+| Upgrade desde 2.3.0 | El TAR publicado escribe el historial y la pausa en un Store personalizado. La candidata conserva las filas, reconstruye cabeceras y reanuda el pedido aprobado una sola vez. |
 
 ## Ejecutar offline
 
-Usa Python 3.12 o superior y el toolchain Mix/Hex/Rebar que ya utiliza el
-checkout. Una caché Hex caliente debe conservar los índices y tarballs de
+Usa Linux con bubblewrap, Python 3.12 o superior y el toolchain Mix/Hex/Rebar
+que ya utiliza el checkout. Usa los binarios directos de Erlang y Elixir en
+`PATH` y una caché Hex local bajo `HEX_HOME`. La caché debe conservar
+los índices y tarballs de
 las dependencias del consumidor, incluido UsageRules 1.3.1. Si falta la
 caché, añade `--fetch-deps` a una primera ejecución en un directorio nuevo.
 Ese paso accede a Hex. La sincronización y la evaluación usan la caché.
@@ -44,38 +53,41 @@ PostgreSQL y la aprobación tras reiniciar la VM.
 cuando existe una entrega.
 El mínimo offline es 5 de 5. Este resultado mide los ejemplos instalados.
 
-## G3 opcional para medir el primer intento
+## Ronda ciega de primer intento
 
-Prepara cinco apps con el mismo TAR y conserva un único primer envío por
-tarea. Da a una sesión nueva de Codex solo su directorio, con `TASK.md`, el
-paquete y la guía sincronizada. Usa un perfil limpio sin otras skills de
-ExAgent. Los tests de puntuación se incorporan después de la entrega.
-
-```sh
-python3 test/support/skills_scorecard/run.py prepare "$p9_work/g3" \
-  --tar "$p9_work/exagent.tar"
-```
-
-En una ejecución autorizada, este comando abre una sesión nueva por tarea.
-Los JSONL quedan disponibles para registrar modelo, uso y fallos.
+Pasa el TAR oficial 2.3.0 para preparar las once tareas. El perfil de
+PostgreSQL usa sockets Unix privados y espera los binarios de PostgreSQL
+17 o posterior en `pg_bin`. Usa una ruta de trabajo corta en disco.
+Cada sesión nueva de Codex recibe su `TASK.md`, el TAR correspondiente,
+los archivos de la app y la guía sincronizada. La sesión usa el inicio de
+sesión de ChatGPT del titular con `--ignore-user-config`, búsqueda web
+deshabilitada y comandos aislados. La puntuación corre con la red aislada
+y una copia limpia de las dependencias y de la base de datos.
 
 ```sh
-mkdir "$p9_work/g3/agent-logs"
-for p9_app in "$p9_work/g3/submissions/"*; do
-  p9_task=$(basename "$p9_app")
-  timeout 300 codex exec --ephemeral --ignore-user-config --skip-git-repo-check \
-    --sandbox workspace-write -m gpt-6-luna -c 'model_reasoning_effort="low"' \
-    -c 'web_search="disabled"' --json -C "$p9_app" - < "$p9_app/TASK.md" \
-    > "$p9_work/g3/agent-logs/$p9_task.jsonl"
-done
-python3 test/support/skills_scorecard/run.py score "$p9_work/g3"
+python3 test/support/skills_scorecard/run.py prepare "$p9_work/prepared" \
+  --tar "$p9_work/exagent.tar" --legacy-tar "$legacy_tar"
 ```
 
-El umbral G3 es 4 de 5 entregas en verde al primer intento. La estimación
-del 2026-11-27 es de **0,0225 USD** a tarifa estándar API de GPT-6 Luna
-para cinco sesiones con 30.000 tokens de entrada y 3.000 de salida por
-tarea. Registra los tokens reales al ejecutar G3.
-[Tarifa de GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna)
+Para cada modelo, copia las apps antes de abrir la primera sesión. Este
+ejemplo usa Luna. Repite los mismos comandos sobre una copia independiente
+para `gpt-6.2-sol`. El lanzador fija esfuerzo `low` y `medium`,
+respectivamente, y guarda JSONL, código de salida y tokens por tarea.
+
+```sh
+mkdir "$p9_work/luna"
+cp -a "$p9_work/prepared/submissions" "$p9_work/luna/"
+python3 test/support/skills_scorecard/trial.py "$p9_work/luna" \
+  --model gpt-6-luna --pg-bin "$pg_bin" --pg-port 55803
+python3 test/support/skills_scorecard/run.py score "$p9_work/luna" \
+  --prepared "$p9_work/prepared" --pg-bin "$pg_bin" --pg-port 55803
+```
+
+El umbral del 80 % son 9 de 11 entregas por modelo. `score.json` guarda
+las huellas de las fuentes puntuadas y sus resultados. `score` sale 1
+si el número de pases queda por debajo del umbral. Sin `--legacy-tar`,
+`prepare` conserva el perfil original de cinco tareas y el umbral de
+4 de 5. Ollama queda pendiente de la cualificación del perfil Q1.
 
 ## Hallazgos de instalación y uso
 
@@ -121,5 +133,4 @@ PostgreSQL 17.4, en un clúster privado, obtuvo 409/411. Reprodujo los dos
 fallos de cabeceras registrados sobre la base de la ola 38, en
 `CatalogTest` y `Store.HeadersTest`. El marcador usa ETS para probar la
 reapertura del Server y la API de Jobs para el agente de fondo.
-La medición G3 de primer intento sigue pendiente. El coste de modelo
-de la verificación offline fue 0 USD.
+El coste de modelo de esta verificación offline fue 0 USD.
