@@ -117,6 +117,46 @@ defmodule ExAgent.ReqLLMModelTest do
     refute_receive {:http, _, _, _}, 0
   end
 
+  test "buffered OpenAI Chat distinguishes missing usage from a measured subtotal" do
+    {status, body} = text("done")
+
+    agent =
+      ExAgent.new(
+        model:
+          model([
+            {status, Map.delete(body, "usage")},
+            {status, Map.put(body, "usage", %{"prompt_tokens" => 9})}
+          ])
+      )
+
+    assert {:ok, %{output: "done", request_count: 1} = missing} = ExAgent.run(agent, "go")
+    assert missing.usage_status == :unknown
+    assert %{cost_status: :unknown, cost_cents: nil} = missing
+
+    assert %Message.Usage{
+             input_tokens: nil,
+             output_tokens: nil,
+             accounting: %{
+               "version" => 1,
+               "quality" => "unknown",
+               "provider_presence" => "unknown",
+               "availability" => %{"input" => "unavailable", "output" => "unavailable"}
+             }
+           } = missing.usage
+
+    assert {:ok, %{output: "done", request_count: 1, usage_status: :partial} = subtotal} =
+             ExAgent.run(agent, "go")
+
+    assert %Message.Usage{
+             input_tokens: 9,
+             output_tokens: nil,
+             accounting: %{
+               "quality" => "normalized",
+               "availability" => %{"input" => "available", "output" => "unavailable"}
+             }
+           } = subtotal.usage
+  end
+
   test "stock cache read/write aliases remain distinct without double-counting input or reasoning" do
     {status, body} = text("cached response")
 

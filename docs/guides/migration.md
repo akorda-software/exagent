@@ -967,10 +967,11 @@ read the result with `wait/3` or `wait_job`.
 ### Read qualified usage and tighten run limits
 
 - Handle `usage_status: :unknown` when a request has no credited counts,
-  including TestModel's default. Use `:partial` for a measured subtotal.
-  Preserve explicit zeros and read the quality from `usage.accounting`.
-  Telemetry uses nil for unknown `usage_quality`. An absent report carries
-  no `"reported"` quality. Keep reading historical statuses as recorded.
+  including TestModel's default and buffered OpenAI Chat replies without
+  `usage`. For those OpenAI replies, `usage.accounting["quality"]` is
+  `"unknown"` and both token counts are nil. Use `:partial` for a measured
+  subtotal and preserve explicit zeros. Telemetry uses nil for unknown
+  `usage_quality`. Keep reading historical statuses as recorded.
 - Read `cost_cents` independently of usage coverage. When it is nil, keep
   any known `usage.accounting["cost"]["subtotal_cents"]`. Request and attempt
   Telemetry carries such subtotals in `cost_subtotal_cents`.

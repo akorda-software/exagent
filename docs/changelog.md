@@ -387,8 +387,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 - Logical requests, model attempts, runs, Jobs and terminal events share
   usage coverage. `:unknown` means there are no measured counts, `:partial`
-  carries a subtotal and explicit zero is preserved. Price coverage is
-  independent. C7 cancellation reports the journal's admissions and usage
+  carries a subtotal and explicit zero is preserved. A buffered OpenAI Chat
+  reply without `usage` yields `:unknown` with `"unknown"` accounting quality
+  and nil token counts. Price coverage is independent.
+  C7 cancellation reports the journal's admissions and usage
   after owner replacement. `usage_limits:` tightens direct runs, streams
   and resumes just as it does for Server turns.
   [Migration](guides/migration.md#read-qualified-usage-and-tighten-run-limits)
@@ -1097,7 +1099,8 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   evidence. Profiles declare input semantics, so `gen_ai.usage.input_tokens`
   is exported. An incomplete adapter terminal emits
   `[:exagent, :model, :request, :stop]` with its `finish_reason` and tokens.
-  Expect `usage_status: :partial` for sparse reports.
+  A report with one measured token total and the other missing has
+  `usage_status: :partial`.
 
 ### Stateful runtime, events and workflows
 

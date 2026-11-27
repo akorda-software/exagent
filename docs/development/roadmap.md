@@ -1028,7 +1028,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K8 Workflows | W1–W6 implementados. `unknown_tool` con una corrección en 10/11 (punto 7). Recuperación y cierre de peticiones de modelo perdidas (ola 20). |
 | K9 Runtime con estado | hecho, incluida la cancelación observable y la lectura de reanudación C7 |
 | F1–F5 Funciones de adopción | F1.1–F1.4 implementados; F1.4 medido con Luna y Haiku reales (G3). F2 (Runtime v1 y página `exagent_dashboard` 0.1 verificada con la candidata), F3.1–F3.4, F4 E1–E5 y F5 implementados |
-| G1–G4 Puertas de publicación | G1/F1.4 cerrado. G2 funcional: 8/8 en cada grafo; diagnóstico estricto con avisos upstream. G3 de proveedores hecho: perfiles de K7 y ChatApp (35 escenarios con Luna, 33 con Haiku y 2 no aplicables) contra OpenAI y Anthropic directos; chat generado con modelo real (F1.4); MCP stdio con dos servidores oficiales en sandbox y SDK oficial 5/5 (K2); OpenRouter con `:chat_tools_v1` (3/3) y `:openrouter_chat_tools_v1` (5/5). Repetido el 2026-11-26 sobre `68c65ab`: Luna 14/14, Haiku 12/12, Gemini 12/12, audio Gemini 1/1 y Collector OTLP real. G4 pendiente de autorización. |
+| G1–G4 Puertas de publicación | G1/F1.4 cerrado. G2 funcional el 2026-11-27 (pkg31), con 8/8 en cada grafo y avisos upstream en el diagnóstico estricto. G3 de proveedores hecho: perfiles de K7 y ChatApp (35 escenarios con Luna, 33 con Haiku y 2 no aplicables) contra OpenAI y Anthropic directos; chat generado con modelo real (F1.4); MCP stdio con dos servidores oficiales en sandbox y SDK oficial 5/5 (K2); OpenRouter con `:chat_tools_v1` (3/3) y `:openrouter_chat_tools_v1` (5/5). Repetido el 2026-11-26 sobre `68c65ab`: Luna 14/14, Haiku 12/12, Gemini 12/12, audio Gemini 1/1 y Collector OTLP real. G4 pendiente de autorización. |
 
 ### Revisión final de la candidata (2026-11-24)
 
@@ -1930,6 +1930,15 @@ plantillas coinciden con main. Recibo en
   WebSockex 0.5.1 en `compile-edge`; exporter añade 9 de gproc 1.2.0 en
   `compile`. Recibo archivado en main, `.exagent-local/checks/lane-g2/consumers/summary.term`.
   La [verificación](verification.md#consumidores-de-bytes-del-paquete) describe los artefactos.
+
+  El 2026-11-27, pkg31 alineó la sonda ReqLLM con la cobertura que introdujo
+  `12fbf0f` y añadió una regresión en la suite principal. Sobre la base
+  `22cf307`, con `ERL_FLAGS='+S 2:2'`, `bin/check --partitions 9 --package-consumers`
+  pasó 4.092 pruebas y propiedades con 469 exclusiones. El TAR coincidió
+  byte a byte con el de las particiones. Los grafos none, api, sdk y exporter
+  dieron 8/8 y `runtime_contracts: :passed`. El diagnóstico estricto salió 1 por avisos
+  de `websockex` y `toml` en los cuatro grafos y de `gproc` en exporter.
+  Evidencia en `.exagent-local/checks/lane-pkg31/20261127T052052Z-1377871/`.
 - **G3. Aceptación real.** ChatApp con proveedores reales y los perfiles de K7.
   Requiere la autorización del usuario porque tiene coste. Por defecto usa las
   APIs directas: OpenAI `openai:gpt-6-luna` y, opcional, Anthropic

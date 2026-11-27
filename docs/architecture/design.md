@@ -351,7 +351,7 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   output, levanta el mismo `%RunError{}` (es una excepción; su mensaje es la razón
   proyectada) o, ante una pausa, `%ExAgent.RunPaused{result}` con la `continuation`.
 - Mapa resultado: `output, messages, new_messages` (sufijo real), `usage,
-  usage_status (:complete|:partial), cost_cents, cost_status (:known|:unknown),
+  usage_status (:complete|:partial|:unknown), cost_cents, cost_status (:known|:unknown),
   request_count, tool_calls, run_step, model` (vivo; el host lo reinyecta en la
   siguiente definición), `run_id, root_run_id, parent_run_id, model_request_id,
   pending_response, retention` (medidas EFT v1) y, con continuación, `continuation,
@@ -1274,7 +1274,14 @@ umbral antes de emitir la alerta. La entrega puede perderse tras un corte.
   normalizada que coincide con el texto decodificado. Los deltas
   anteriores sin etiqueta conservan su carácter provisional.
 - En native, un refusal expuesto rechaza. No se promete detectar un refusal que stock haya borrado.
-- El accounting de ReqLLM es `normalized` porque la API pública no distingue ausente de cero en todos los contadores. Los límites strict lo rechazan antes del IO; los `:estimated` comparan el subtotal conocido con un `request_limit` finito obligatorio.
+- Las medidas de ReqLLM tienen calidad `"normalized"` porque la API pública
+  de stock pierde parte de la evidencia por dimensión. Un run con una sola
+  respuesta OpenAI Chat buffered sin `usage` proyecta `:unknown`, con
+  `accounting["quality"]` y `accounting["provider_presence"]` en `"unknown"`
+  y contadores en `nil`. Sin evidencia de precio, el coste queda en `nil`.
+  Los límites strict rechazan el accounting de ReqLLM antes del IO. Con
+  `:estimated` se compara el subtotal conocido y se exige un `request_limit`
+  finito.
 - `Retry-After` es un mínimo y no se recorta al techo de backoff (RFC 9110). El plazo se comprueba antes de cada preflight y antes de despachar.
 
 **Decisiones vigentes.**
@@ -5147,7 +5154,9 @@ con el registro local vacío y pasa con las entradas del lock en caché.
   admisiones sin respuesta. Exigir un agente distinto por turno delega
   al host la aplicación de los mínimos.
 - **Impacto y migración.** Admitir `:unknown` en reductores y conservar
-  subtotales y ceros acreditados. Las cancelaciones restauradas incluyen
+  subtotales y ceros acreditados. Esto incluye el resultado de OpenAI Chat
+  buffered sin `usage`, que pasa de `:partial` y calidad `"normalized"` a
+  `:unknown` y calidad `"unknown"`. Las cancelaciones restauradas incluyen
   `payload.partial` cuando hay evidencia del turno. Los formatos C7, de
   mensajes y de Eval conservan sus lectores.
   [Migración](../guides/migration.md#read-qualified-usage-and-tighten-run-limits)

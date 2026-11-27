@@ -117,9 +117,9 @@ defmodule PackageAcceptance.ReqLLMProbe do
     assert Agent.get(counter, & &1) == 0
     assert {:ok, result} = ExAgent.run(ExAgent.new(model: model), "go")
     assert result.output == "done"
-    assert result.usage_status == :partial
+    assert result.usage_status == :unknown
     assert result.usage.accounting["version"] == 1
-    assert result.usage.accounting["quality"] == "normalized"
+    assert result.usage.accounting["quality"] == "unknown"
     assert result.usage.accounting["provider_presence"] == "unknown"
     assert is_nil(result.usage.input_tokens)
     assert is_nil(result.usage.output_tokens)
@@ -195,7 +195,8 @@ defmodule PackageAcceptance.ReqLLMProbe do
       if valid? do
         assert {:ok, result} = result
         assert result.output == "qualified"
-        assert result.usage.accounting["quality"] == "normalized"
+        assert result.usage_status == :unknown
+        assert result.usage.accounting["quality"] == "unknown"
         assert Agent.get(counter, & &1) == 2
         assert_receive :effect
         assert {:ok, restored} = result.messages |> ExAgent.Message.to_json() |> ExAgent.Message.from_json()
