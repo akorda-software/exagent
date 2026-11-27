@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 2 ]]; then
+  printf 'Usage: dashboard/bin/check-package EXAGENT_TAR NEW_EVIDENCE_DIRECTORY\n' >&2
+  exit 64
+fi
+
+core_tar=$(realpath -- "$1")
+mkdir -- "$2"
+evidence=$(realpath -- "$2")
+dashboard=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+export EXAGENT_CHECK_ROOT
+EXAGENT_CHECK_ROOT=$(dirname -- "$dashboard")
+
+source "$EXAGENT_CHECK_ROOT/bin/lib/mix-completion.sh"
+if [[ -f "$EXAGENT_CHECK_ROOT/.exagent-local/check-env.sh" ]]; then
+  source "$EXAGENT_CHECK_ROOT/.exagent-local/check-env.sh"
+fi
+
+unset MIX_EXS MIX_PATH MIX_BUILD_PATH MIX_DEPS_PATH MIX_INSTALL_RESTORE_PROJECT_DIR
+unset MIX_TEST_PARTITION EXAGENT_DASHBOARD_HEX
+export EXAGENT_OFFLINE=1 MIX_TARGET=host
+
+package="$evidence/exagent_dashboard.tar"
+(
+  cd -- "$dashboard"
+  MIX_ENV=dev EXAGENT_DASHBOARD_HEX=1 mix_cli "$evidence/build.done" hex.build --output "$package"
+) 2>&1 | tee "$evidence/build.log"
+
+sha256sum -- "$core_tar" "$package" > "$evidence/packages.sha256"
+tar -xOf "$package" metadata.config > "$evidence/metadata.config"
+elixir -e '
+  [path] = System.argv()
+  {:ok, terms} = :file.consult(path)
+  %{"name" => "exagent_dashboard", "licenses" => ["MIT"], "requirements" => requirements} =
+    Map.new(terms)
+
+  %{"exagent" => "~> 3.0", "phoenix_live_dashboard" => "~> 0.9"} =
+    Map.new(requirements, fn req ->
+      %{"name" => name, "requirement" => requirement, "optional" => false} = Map.new(req)
+      {name, requirement}
+    end)
+  true = length(requirements) == 2
+' -- "$evidence/metadata.config"
+
+consumer="$evidence/consumer"
+mkdir -p -- "$consumer/vendor/"{exagent,exagent_dashboard} "$consumer/test/exagent"
+tar -xOf "$core_tar" contents.tar.gz | tar -xz -C "$consumer/vendor/exagent"
+tar -xOf "$package" contents.tar.gz | tar -xz -C "$consumer/vendor/exagent_dashboard"
+cp -- "$dashboard/test/package_consumer/mix.exs.template" "$consumer/mix.exs"
+cp -- "$dashboard/mix.lock" "$consumer/mix.lock"
+cp -R -- "$dashboard/config" "$dashboard/test/support" "$consumer"
+mv -- "$consumer/support" "$consumer/test/support"
+cp -- "$dashboard/test/test_helper.exs" "$consumer/test/"
+cp -- "$dashboard/test/exagent/dashboard_inspector_test.exs" "$consumer/test/exagent/"
+
+cd -- "$consumer"
+export MIX_ENV=test
+mix_cli "$evidence/deps.done" deps.get 2>&1 | tee "$evidence/deps.log"
+mix_cli "$evidence/compile.done" compile --warnings-as-errors 2>&1 | tee "$evidence/compile.log"
+mix_cli "$evidence/test.done" test --warnings-as-errors 2>&1 | tee "$evidence/test.log"

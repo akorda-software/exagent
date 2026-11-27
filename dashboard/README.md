@@ -17,6 +17,9 @@ page for [ExAgent](https://hexdocs.pm/exagent) 3.0.
 - Optional pages of saved conversation headers and continuation runs scoped to
   authorized namespaces. The Continuations tab marks outcomes that are still
   unconfirmed or require reconciliation.
+- The candidate run inspector shows retained turns, model attempts, tools and
+  child runs. The continuation journal includes approval rules and actors,
+  reconciliation receipts, and qualified per-attempt and run accounting.
 
 The page uses the content-free `ExAgent.Runtime` event projection on the
 process's node. It displays progress and terminal event types for guarded runs
@@ -53,6 +56,7 @@ browser session receives the entry name.
 ```elixir
 config :exagent_dashboard, :pages,
   operations: [
+    inspector: true,
     conversations: [
       scope: {MyApp.Agents, :store, []},
       namespaces: {MyApp.Agents, :namespaces, []}
@@ -80,9 +84,11 @@ Metrics page, add `metrics: ExAgent.Telemetry` to the route with the
   `ExAgent.UsageLimits.Budget` for this page. The callback runs on the
   dashboard node during the Usage refresh.
 - `:content` - `false` (the default) or `{:redact, {module, function, args}}`,
-  applied to pending arguments. A trusted host redactor runs on the process's
-  node and its result is visible to the operator. Events always use the
-  content-free projection.
+  applied to pending arguments on the process's node and to inspector
+  history on the dashboard node. The result is visible to the operator.
+  Events always use the content-free projection.
+- `:inspector` - candidate option. Set to `true` to enable the inspector
+  with at least one scoped inventory. Defaults to `false`.
 - `:conversations` enables Saved conversations through
   `ExAgent.Store.list_agent_headers/2`. Supervised ETS and PostgreSQL with
   snapshot schema v2 support this read. It returns IDs, revisions and store
@@ -95,12 +101,39 @@ bounded task on the dashboard node.
 
   - `:scope` - `{module, function, args}`, called as
     `apply(module, function, [namespace | args])`. Return an
-    `ExAgent.Store.Scope` for that namespace.
+    authorized Store for that namespace from `ExAgent.Store.scoped/2`.
   - `:namespaces` - `{module, function, args}` returning the namespaces the
     operator may list. The callback runs on each read. Revoking the selected
     namespace clears its rows and cursors.
   - `:limit` - entries per page, 1..100 (default 50). The LiveView keeps the
     cursor for the resolved Store and namespace. A change starts a new first page.
+
+### Inspect a run
+
+Select **Inspect** in Continuations to read the current durable run for that
+row. Its timeline is tied to the opened run and rechecks authorization on
+every refresh. Steps order the entries for each child and root run. The
+journal identifies effects independently of pending approvals and records
+reconciliation receipts by revision and actor. The selected spend account's
+balance appears if the host configured one.
+
+In Saved conversations, **Inspect** reads the retained snapshot or current
+continuation journal. In a live Server's detail, **Inspect live runs** follows
+the recent Runtime events, including retained turn and child lifecycles and
+context-overflow compaction. Live inspection uses the Saved conversations
+namespace list when configured and the Continuations list otherwise.
+
+History defaults to off. With `inspector: true` and a redactor, the callback
+receives `:history` for transcript text, `:args` for retained tool
+arguments and `:content` for eligible tool results. Only a UTF-8 string of
+up to 4,096 bytes is rendered. Return `nil` to omit the value. A failure
+displays a fixed message. Live transcript content is available on the owner's
+node. Guarded answers use accepted text from the snapshot or chat projection.
+
+The inspector shows the data each source retained. A conversation's C7 journal
+covers its current run. Live event buffers can expire. Per-attempt costs and
+approval actors come from the journal where available. The inspector labels
+missing usage and cost as **Unknown** and partial estimates as lower bounds.
 
 ## Limits
 
@@ -121,6 +154,22 @@ The checkout tests the dashboard against the sibling core:
 (cd dashboard && mix deps.get)
 ./bin/check-dashboard --no-deps-get
 ```
+
+Pass `EXAGENT_DASHBOARD_PG_PORT` to include the PostgreSQL case with a private
+local database called `exagent_dashboard_test` owned by the current user.
+The tests apply their migration to that database.
+
+Build the Hex profile and test both archives in a fresh Phoenix consumer:
+
+```sh
+mix hex.build --output /var/tmp/exagent.tar
+dashboard/bin/check-package /var/tmp/exagent.tar /var/tmp/exagent-dashboard-acceptance
+```
+
+The script builds the dashboard with `EXAGENT_DASHBOARD_HEX=1`, checks its Hex
+metadata and runs LiveView tests from a fresh application that compiles the two
+TARs. The evidence directory must be new. The script keeps the build and test
+receipts there.
 
 `./bin/check` runs the same format, strict compilation and offline LiveView
 tests using the prepared dashboard dependencies. The test step requires a

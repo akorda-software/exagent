@@ -4,6 +4,7 @@ defmodule ExAgent.Dashboard.Data do
   # public runtime queries or scoped Store inventories.
 
   alias ExAgent.{Continuation, Runtime, Store}
+  alias ExAgent.Dashboard.Inspection
   alias ExAgent.UsageLimits.Budget
 
   @list_limit 10_000
@@ -55,15 +56,24 @@ defmodule ExAgent.Dashboard.Data do
         content: false,
         conversations: nil,
         continuations: nil,
+        inspector: false,
         spend_budget: nil
       )
 
-    %{
+    config = %{
       content: content!(opts[:content]),
       conversations: listing!(opts[:conversations], :conversations),
       continuations: listing!(opts[:continuations], :continuations),
+      inspector: opts[:inspector],
       spend_budget: budget_accessor!(opts[:spend_budget])
     }
+
+    unless is_boolean(config.inspector), do: invalid!(:inspector, "a boolean")
+
+    if config.inspector and is_nil(config.conversations) and is_nil(config.continuations),
+      do: invalid!(:inspector, "configured with :conversations or :continuations")
+
+    config
   end
 
   defp content!(false), do: false
@@ -302,6 +312,7 @@ defmodule ExAgent.Dashboard.Data do
   def detail(entry, node, deadline \\ deadline()) do
     detail = %{
       entry: entry,
+      node: node,
       pid: nil,
       info: nil,
       error: nil,
@@ -486,16 +497,15 @@ defmodule ExAgent.Dashboard.Data do
     read_before(deadline, read, %{empty | error: "The Store page did not answer in time."})
   end
 
-  defp inventory_scope(kind, %{scope: {m, f, a}, limit: limit}, page, status, cursor) do
+  defp inventory_scope(kind, %{limit: limit} = config, page, status, cursor) do
     namespace = page.namespace
 
-    with %Store.Scope{namespace: ^namespace} = scope <- apply(m, f, [namespace | a]),
+    with {:ok, scope} <- resolve_scope(config, namespace),
          after_key = cursor_for(scope, cursor),
          {:ok, rows, next} <- inventory_page(kind, scope, limit, status, after_key) do
       %{page | after: bind_cursor(scope, after_key), rows: rows, next: bind_cursor(scope, next)}
     else
       {:error, reason} -> %{page | error: store_error(reason)}
-      _ -> %{page | error: "Could not resolve a Store scoped to this namespace."}
     end
   catch
     _, _ -> %{page | error: "Could not read the selected Store page."}
@@ -506,6 +516,18 @@ defmodule ExAgent.Dashboard.Data do
 
   defp bind_cursor(_scope, nil), do: nil
   defp bind_cursor(scope, key), do: {scope, key}
+
+  defp resolve_scope(%{scope: {m, f, a}}, namespace) do
+    scope = apply(m, f, [namespace | a])
+
+    # Store.scoped/2 preserves an existing scope for this namespace.
+    case Store.scoped(scope, namespace) do
+      ^scope when not is_nil(scope) -> {:ok, scope}
+      _ -> {:error, :scope_mismatch}
+    end
+  rescue
+    _ in [ArgumentError, FunctionClauseError] -> {:error, :scope_mismatch}
+  end
 
   defp inventory_page(:conversations, scope, limit, _status, cursor) do
     with {:ok, %{items: headers, cursor: next}} <-
@@ -531,6 +553,7 @@ defmodule ExAgent.Dashboard.Data do
   defp store_error(:result_unconfirmed), do: "The Store result is unconfirmed."
   defp store_error(:unsupported_store_capability), do: "The Store does not support this listing."
   defp store_error(:invalid_scan), do: "The Store rejected the cursor. Start from the first page."
+  defp store_error(:scope_mismatch), do: "Could not resolve a Store scoped to this namespace."
 
   defp store_error({:store_migration_required, 4}),
     do: "Apply PostgreSQL Store migration 4, then rebuild run headers."
@@ -557,13 +580,57 @@ defmodule ExAgent.Dashboard.Data do
     }
   end
 
-  defp run_status(:executing), do: "executing (outcome unconfirmed)"
-  defp run_status(:uncertain), do: "uncertain (reconciliation required)"
-  defp run_status(status), do: show(status)
+  def run_status(:executing), do: "executing (outcome unconfirmed)"
+  def run_status(:uncertain), do: "uncertain (reconciliation required)"
+  def run_status(status), do: show(status)
 
   def status(nil), do: nil
   def status(""), do: nil
   def status(value), do: Enum.find(@statuses, &(Atom.to_string(&1) == value))
+
+  ## Run inspector
+
+  def inspect_run(config, %{kind: kind, namespace: namespace, id: id} = target, deadline) do
+    authorized_inspection(config[kind], namespace, deadline, fn scope ->
+      with {:ok, identity, inspection} <-
+             Inspection.saved(kind, scope, id, config.content, target.binding) do
+        {:ok, identity, Map.put(inspection, :budget, spend_budget(config.spend_budget, deadline))}
+      end
+    end)
+  end
+
+  def inspect_live(config, %{info: %{kind: :server, namespace: namespace}} = detail, deadline) do
+    listing = config.conversations || config.continuations
+
+    authorized_inspection(listing, namespace, deadline, fn _scope ->
+      inspection = Inspection.live(detail, config.content)
+      {:ok, nil, Map.put(inspection, :budget, spend_budget(config.spend_budget, deadline))}
+    end)
+  end
+
+  def inspect_live(_config, _detail, _deadline), do: {:error, "The conversation is unavailable."}
+
+  defp authorized_inspection(config, namespace, deadline, read) do
+    fallback = {:error, "The inspector did not answer in time."}
+
+    read_before(
+      deadline,
+      fn ->
+        try do
+          with {:ok, allowed} <- namespaces(config),
+               true <- namespace in allowed,
+               {:ok, scope} <- resolve_scope(config, namespace) do
+            read.(scope)
+          else
+            _ -> {:error, "This namespace is unavailable for inspection."}
+          end
+        catch
+          _, _ -> {:error, "Could not read the selected run or conversation."}
+        end
+      end,
+      fallback
+    )
+  end
 
   ## Usage
 
@@ -696,6 +763,19 @@ defmodule ExAgent.Dashboard.Data do
 
   defp cost(usage), do: cents(cost_measure(usage))
 
+  def usage_fields(usage) do
+    [
+      {"Input tokens", inspector_measure(dimension(usage, :input))},
+      {"Output tokens", inspector_measure(dimension(usage, :output))},
+      {"Token provenance", unknown(show_provenance(provenance([usage])))},
+      {"Estimated cost", unknown(cost(usage))}
+    ]
+  end
+
+  defp inspector_measure(value), do: unknown(measure(value))
+  defp unknown("—"), do: "Unknown"
+  defp unknown(value), do: value
+
   defp cents(:unknown), do: "—"
   defp cents({:exact, cents}), do: format_cents(cents)
   defp cents({:at_least, cents}), do: "≥ " <> format_cents(cents)
@@ -772,13 +852,13 @@ defmodule ExAgent.Dashboard.Data do
   defp bytes(n) when is_integer(n), do: "#{n} B"
   defp bytes(_), do: "—"
 
-  defp time(ms) when is_integer(ms) do
+  def time(ms) when is_integer(ms) do
     case DateTime.from_unix(ms, :millisecond) do
       {:ok, at} -> DateTime.to_iso8601(at)
       _ -> show(ms)
     end
   end
 
-  defp time(%DateTime{} = at), do: DateTime.to_iso8601(at)
-  defp time(other), do: show(other)
+  def time(%DateTime{} = at), do: DateTime.to_iso8601(at)
+  def time(other), do: show(other)
 end

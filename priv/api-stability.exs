@@ -486,7 +486,16 @@
             ],
             candidate_options: [:catalog]
           ]},
-         {:function, :get, 3, [stability: :stable, arities: [2, 3]]},
+         {:function, :get, 3,
+          [
+            stability: :stable,
+            arities: [2, 3],
+            validated_options: [
+              {:diagnostics, :optional, :no_validator_default, :stable},
+              {:timeline, :optional, {:default, false}, :candidate}
+            ],
+            candidate_options: [:timeline]
+          ]},
          {:function, :list_runs, 2, [stability: :stable, arities: [1, 2]]},
          {:function, :pending, 2, [stability: :stable, arities: [2]]},
          {:function, :prune_page, 4, [stability: :stable, arities: [3, 4]]},
@@ -549,7 +558,10 @@
          {:type, :prune_result, 0, [stability: :stable]},
          {:type, :retry_binding, 0, [stability: :stable]},
          {:type, :run_details, 0,
-          [stability: :stable, candidate_variants: [:catalog_references, :tool_effect_details]]},
+          [
+            stability: :stable,
+            candidate_variants: [:catalog_references, :timeline, :tool_effect_details]
+          ]},
          {:type, :run_status, 0, [stability: :stable]},
          {:type, :run_summary, 0, [stability: :stable]},
          {:type, :supplied, 0, [stability: :stable]},

@@ -107,8 +107,8 @@ defmodule ExAgent.Continuation.ToolEvidence do
   def scope_usage_id(run, request, call, effect),
     do: ["tool" | Tuple.to_list(usage_id(run, request, call, effect))]
 
-  def approval_call_ref(execution, %{"id" => id, "run_id" => run, "call_id" => call}) do
-    case journal_location(execution, id, "approval", run, call) do
+  def approval_call_ref(execution, %{"run_id" => run, "call_id" => call} = approval) do
+    case approval_location(execution, approval) do
       {^run, request} -> Identity.call_ref(run, request, call)
       nil -> Identity.legacy_call_ref(run, call)
     end
@@ -116,25 +116,29 @@ defmodule ExAgent.Continuation.ToolEvidence do
 
   def approval_call_ref(_, nil), do: nil
 
-  def effect_call_identity(_execution, _id, %{
-        "call_id" => call,
-        "payload" => %{"run_id" => run, "model_request_id" => request}
-      })
-      when is_binary(run) and is_binary(request),
-      do: {run, Identity.call_ref(run, request, call)}
+  def approval_location(execution, %{"id" => id, "run_id" => run, "call_id" => call}),
+    do: journal_location(execution, id, "approval", run, call)
 
-  def effect_call_identity(execution, id, %{"call_id" => call, "payload" => payload}) do
-    run = payload["run_id"]
-    canonical_id = Retry.canonical_id(execution, id)
-
-    case journal_location(execution, canonical_id, "tool", run, call) do
+  def effect_call_identity(execution, id, %{"call_id" => call, "payload" => payload} = intent) do
+    case effect_location(execution, id, intent) do
       {node, request} ->
         {node, Identity.call_ref(node, request, call)}
 
       nil ->
-        node = run || execution["run_id"]
+        node = payload["run_id"] || execution["run_id"]
         {node, Identity.legacy_call_ref(node, call)}
     end
+  end
+
+  def effect_location(_execution, _id, %{
+        "payload" => %{"run_id" => run, "model_request_id" => request}
+      })
+      when is_binary(run) and is_binary(request),
+      do: {run, request}
+
+  def effect_location(execution, id, %{"call_id" => call, "payload" => payload}) do
+    canonical_id = Retry.canonical_id(execution, id)
+    journal_location(execution, canonical_id, "tool", payload["run_id"], call)
   end
 
   # Approvals and pre-dispatch effects bind the request through their journal

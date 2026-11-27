@@ -2722,6 +2722,18 @@ For the dashboard companion package, put redactors and inventory callbacks in
 a named entry under `config :exagent_dashboard, :pages` on the server.
 Reference it with `{ExAgent.Dashboard, config: :operations}` in the router.
 
+### Enable the run inspector
+
+Set `inspector: true` in the named dashboard page configuration and enable
+`:conversations` or `:continuations` with the host's namespace callback.
+The candidate inspector opens from the inventory row or live conversation
+detail. History remains off with `content: false`. To show redacted history,
+set `content: {:redact, {module, function, args}}` and return bounded text or
+`nil` for the inspector's `:history`, `:args` and `:content` values.
+Applications that need the C7 timeline directly can pass `timeline: true`
+to `Continuation.get/3` with the authorized Store scope.
+[Dashboard setup](https://github.com/akorda-software/exagent/tree/main/dashboard#inspect-a-run)
+
 ### Telemetry and traces without content
 
 | 2.x | 3.0 |

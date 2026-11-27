@@ -4,7 +4,8 @@ defmodule ExAgent.Dashboard do
   page for the processes of ExAgent: Servers, Sessions and Jobs on the selected
   node, their current run, recent events without content, qualified usage
   and cost, pending approvals and, when configured, paged conversation
-  headers or continuation runs by namespace.
+  headers or continuation runs by namespace. The candidate inspector reads
+  the timeline of a selected run or conversation.
 
       live_dashboard "/dashboard",
         additional_pages: [exagent: {ExAgent.Dashboard, config: :operations}]
@@ -28,9 +29,12 @@ defmodule ExAgent.Dashboard do
   the page uses the default options.
 
     * `:content` - `false` (the default) or `{:redact, {module, function, args}}`,
-      for pending approval and deferred-call arguments. The trusted redactor
-      runs on the process's node and its result is visible to the operator.
-      Events always use the content-free Runtime projection.
+      for pending arguments and opt-in inspector history. The inspector
+      accepts bounded UTF-8 text or nil from the redactor. Events always
+      use the content-free Runtime projection.
+    * `:inspector` - candidate option. Set it to `true` to offer a run
+      or conversation timeline. Enable at least one scoped inventory and
+      authorize the namespace on every inspection. Defaults to `false`.
     * `:spend_budget` - a host `{module, function, args}` that returns the
       authorized `ExAgent.UsageLimits.Budget` for the Usage tab. It runs on
       the dashboard node within the refresh deadline.
@@ -38,7 +42,7 @@ defmodule ExAgent.Dashboard do
       and Continuations tabs respectively. Each takes:
       * `:scope` - `{module, function, args}` called as
         `apply(module, function, [namespace | args])`; returns the
-        `ExAgent.Store.Scope` for the selected namespace.
+        Store scoped to the selected namespace with `ExAgent.Store.scoped/2`.
       * `:namespaces` - `{module, function, args}` returning the namespaces the
         operator may list. It runs before every Store read.
       * `:limit` - entries per page, 1..100 (default 50).
@@ -72,6 +76,8 @@ defmodule ExAgent.Dashboard do
        nav: "conversations",
        detail: nil,
        inventory: nil,
+       inspection_target: nil,
+       inspection: nil,
        usage: nil,
        spend_budget: nil
      )}
@@ -79,8 +85,16 @@ defmodule ExAgent.Dashboard do
 
   @impl true
   def handle_params(params, _url, socket) do
+    %{detail: detail, page: page} = socket.assigns
+
     nav =
       if params["nav"] in tabs(socket.assigns.config), do: params["nav"], else: "conversations"
+
+    socket =
+      if nav == socket.assigns.nav and params["entry"] == (detail && detail.entry) and
+           (is_nil(detail) or detail.node == page.node),
+         do: socket,
+         else: close_inspector(socket)
 
     socket
     |> assign(nav: nav, deadline: Data.deadline())
@@ -97,7 +111,7 @@ defmodule ExAgent.Dashboard do
     socket = assign(socket, deadline: deadline)
     socket = if detail, do: assign(socket, detail: Data.read(detail, deadline)), else: socket
 
-    {:noreply, load_tab(socket)}
+    {:noreply, socket |> load_tab() |> read_inspector()}
   end
 
   @impl true
@@ -130,6 +144,7 @@ defmodule ExAgent.Dashboard do
 
     {:noreply,
      socket
+     |> close_inspector()
      |> assign(inventory: %{inventory | status: status}, deadline: Data.deadline())
      |> read_inventory(params["namespace"], nil)}
   end
@@ -141,7 +156,11 @@ defmodule ExAgent.Dashboard do
       )
       when not is_nil(next),
       do:
-        {:noreply, socket |> assign(deadline: Data.deadline()) |> read_inventory(namespace, next)}
+        {:noreply,
+         socket
+         |> close_inspector()
+         |> assign(deadline: Data.deadline())
+         |> read_inventory(namespace, next)}
 
   def handle_event(
         "exagent_inventory_first",
@@ -149,7 +168,44 @@ defmodule ExAgent.Dashboard do
         %{assigns: %{nav: nav, inventory: %{nav: nav, namespace: namespace}}} = socket
       ),
       do:
-        {:noreply, socket |> assign(deadline: Data.deadline()) |> read_inventory(namespace, nil)}
+        {:noreply,
+         socket
+         |> close_inspector()
+         |> assign(deadline: Data.deadline())
+         |> read_inventory(namespace, nil)}
+
+  def handle_event(
+        "exagent_inspect",
+        %{"id" => id},
+        %{assigns: %{config: %{inspector: true}, nav: nav, inventory: %{nav: nav} = page}} =
+          socket
+      )
+      when is_map_key(@store_tabs, nav) do
+    socket =
+      if Enum.any?(page.rows, &(&1.id == id)) do
+        target = %{kind: @store_tabs[nav], namespace: page.namespace, id: id, binding: nil}
+        open_inspector(socket, target)
+      else
+        socket
+      end
+
+    {:noreply, socket}
+  end
+
+  def handle_event(
+        "exagent_inspect_live",
+        _,
+        %{
+          assigns: %{
+            config: %{inspector: true},
+            nav: "conversations",
+            detail: %{info: %{kind: :server}}
+          }
+        } = socket
+      ),
+      do: {:noreply, open_inspector(socket, :live)}
+
+  def handle_event("exagent_inspect_close", _, socket), do: {:noreply, close_inspector(socket)}
 
   def handle_event(_event, _params, socket), do: {:noreply, socket}
 
@@ -158,7 +214,12 @@ defmodule ExAgent.Dashboard do
   end
 
   defp select(socket, nil), do: assign(socket, detail: nil)
-  defp select(%{assigns: %{detail: %{entry: entry}}} = socket, entry), do: socket
+
+  defp select(
+         %{assigns: %{detail: %{entry: entry, node: node}, page: %{node: node}}} = socket,
+         entry
+       ),
+       do: socket
 
   defp select(socket, entry) do
     %{page: page, deadline: deadline} = socket.assigns
@@ -191,6 +252,34 @@ defmodule ExAgent.Dashboard do
     assign(socket, inventory: Map.merge(inventory, page))
   end
 
+  defp open_inspector(socket, target) do
+    socket
+    |> assign(inspection_target: target, deadline: Data.deadline())
+    |> read_inspector()
+  end
+
+  defp close_inspector(socket), do: assign(socket, inspection_target: nil, inspection: nil)
+
+  defp read_inspector(%{assigns: %{inspection_target: nil}} = socket), do: socket
+
+  defp read_inspector(socket) do
+    %{inspection_target: target, config: config, deadline: deadline} = socket.assigns
+
+    result =
+      if target == :live,
+        do: Data.inspect_live(config, socket.assigns.detail, deadline),
+        else: Data.inspect_run(config, target, deadline)
+
+    case result do
+      {:ok, binding, inspection} ->
+        target = if target == :live, do: target, else: %{target | binding: binding}
+        assign(socket, inspection_target: target, inspection: {:ok, inspection})
+
+      {:error, _} = error ->
+        assign(socket, inspection: error)
+    end
+  end
+
   # Tab content renders beside the nav bar, not in its slots: the nav bar is a
   # LiveComponent that does not re-render a slot when only this page's
   # assigns change.
@@ -205,6 +294,7 @@ defmodule ExAgent.Dashboard do
       <:item :if={@config.continuations} name="continuations" label="Continuations"></:item>
       <:item name="usage" label="Usage"></:item>
     </.live_nav_bar>
+    <.inspector :if={@inspection} result={@inspection} />
     <div :if={@nav == "conversations"} id="exagent-tab-conversations">
       <.live_table
         id="exagent-servers"
@@ -275,6 +365,7 @@ defmodule ExAgent.Dashboard do
       <.inventory
         id="exagent-runs"
         inventory={@inventory}
+        inspector={@config.inspector}
         columns={[
           id: "Id",
           status: "Status",
@@ -288,6 +379,7 @@ defmodule ExAgent.Dashboard do
       <.inventory
         id="exagent-saved"
         inventory={@inventory}
+        inspector={@config.inspector}
         columns={[id: "Id", revision: "Revision", updated_at: "Updated"]}
       />
     </div>
@@ -295,7 +387,7 @@ defmodule ExAgent.Dashboard do
       <.spend_budget budget={@spend_budget} />
       <.usage usage={@usage} />
     </div>
-    <.detail :if={@detail} detail={@detail} />
+    <.detail :if={@detail} detail={@detail} inspector={@config.inspector and @nav == "conversations"} />
     """
   end
 
@@ -308,12 +400,21 @@ defmodule ExAgent.Dashboard do
   end
 
   attr :detail, :map, required: true
+  attr :inspector, :boolean, required: true
 
   defp detail(assigns) do
     ~H"""
     <div id="exagent-detail" class="mt-4">
       <h5 class="card-title">
         {detail_title(@detail)}
+        <button
+          :if={@inspector and match?(%{info: %{kind: :server}}, @detail)}
+          type="button"
+          class="btn btn-link btn-sm"
+          phx-click="exagent_inspect_live"
+        >
+          Inspect live runs
+        </button>
         <button type="button" class="btn btn-link btn-sm" phx-click="exagent_close">Close</button>
       </h5>
       <p :if={@detail.error} class="text-danger" id="exagent-detail-error">{@detail.error}</p>
@@ -404,6 +505,7 @@ defmodule ExAgent.Dashboard do
   attr :id, :string, required: true
   attr :inventory, :map, required: true
   attr :columns, :list, required: true
+  attr :inspector, :boolean, required: true
 
   defp inventory(assigns) do
     ~H"""
@@ -433,7 +535,19 @@ defmodule ExAgent.Dashboard do
         <% end %>
       </form>
       <p :if={@inventory.error} class="text-danger" id={"#{@id}-error"}>{@inventory.error}</p>
-      <.simple_table rows={@inventory.rows} columns={@columns} />
+      <.simple_table rows={@inventory.rows} columns={@columns}>
+        <:action :let={row} :if={@inspector}>
+          <button
+            type="button"
+            class="btn btn-link btn-sm p-0"
+            phx-click="exagent_inspect"
+            phx-value-id={row.id}
+            aria-label={"Inspect #{row.id}"}
+          >
+            Inspect
+          </button>
+        </:action>
+      </.simple_table>
       <button
         :if={@inventory.after != nil}
         type="button"
@@ -453,6 +567,80 @@ defmodule ExAgent.Dashboard do
         Next page
       </button>
     </div>
+    """
+  end
+
+  attr :result, :any, required: true
+
+  defp inspector(assigns) do
+    ~H"""
+    <section id="exagent-inspector" class="card my-4" aria-labelledby="exagent-inspector-heading">
+      <div class="card-body">
+        <div class="d-flex align-items-start justify-content-between mb-3">
+          <div>
+            <h5 id="exagent-inspector-heading" class="card-title mb-1">
+              {if match?({:ok, _}, @result), do: elem(@result, 1).title, else: "Run inspector"}
+            </h5>
+            <code :if={match?({:ok, _}, @result)}>{elem(@result, 1).id}</code>
+          </div>
+          <button type="button" class="btn btn-link btn-sm" phx-click="exagent_inspect_close">
+            Close inspector
+          </button>
+        </div>
+        <%= case @result do %>
+          <% {:error, message} -> %>
+            <p id="exagent-inspector-error" class="text-danger mb-0">{message}</p>
+          <% {:ok, view} -> %>
+            <.inspector_facts fields={view.fields} />
+            <h6>{view.usage_title}</h6>
+            <.inspector_facts fields={view.usage} />
+            <.spend_budget budget={view.budget} />
+            <p :if={view.notice} class="text-warning">{view.notice}</p>
+            <div :for={group <- view.groups} class="border-top pt-3 mt-3">
+              <h6>
+                {group.title}
+                <code :if={group.id} class="ml-1">{group.id}</code>
+                <small :if={group.status} class="text-muted ml-1">{group.status}</small>
+              </h6>
+              <.inspector_facts fields={group.fields} />
+              <p :if={group.truncated?} class="text-muted">
+                Showing the last 200 retained entries in this section.
+              </p>
+              <p :if={group.rows == []} class="text-muted">No retained entries.</p>
+              <ol :if={group.rows != []} class="list-unstyled pl-3 mb-0">
+                <li :for={row <- group.rows} data-kind={row.kind} class="border-left pl-3 pb-3">
+                  <div class="d-flex flex-wrap align-items-baseline">
+                    <strong>{row.label}</strong>
+                    <span :if={row.status} class="ml-2">{row.status}</span>
+                    <time :if={row.at} datetime={row.at} class="text-muted ml-2">{row.at}</time>
+                  </div>
+                  <.inspector_facts fields={row.fields ++ row.usage} />
+                </li>
+              </ol>
+            </div>
+            <details :if={view.history != []} class="border-top pt-3" id="exagent-inspector-history">
+              <summary>Redacted history</summary>
+              <div :for={item <- view.history} class="mt-2">
+                <strong>{item.label}</strong>
+                <pre class="text-wrap mb-1">{if item.text == :redaction_failed, do: "Redaction failed", else: item.text}</pre>
+              </div>
+            </details>
+        <% end %>
+      </div>
+    </section>
+    """
+  end
+
+  attr :fields, :list, required: true
+
+  defp inspector_facts(assigns) do
+    ~H"""
+    <dl :if={@fields != []} class="d-flex flex-wrap small mb-2">
+      <div :for={{label, value} <- @fields} class="mr-4 mb-1 text-break">
+        <dt class="text-muted">{label}</dt>
+        <dd class="mb-0">{value}</dd>
+      </div>
+    </dl>
     """
   end
 
@@ -524,6 +712,7 @@ defmodule ExAgent.Dashboard do
 
   attr :rows, :list, required: true
   attr :columns, :list, required: true
+  slot :action
 
   defp simple_table(assigns) do
     ~H"""
@@ -534,11 +723,13 @@ defmodule ExAgent.Dashboard do
             <thead>
               <tr>
                 <th :for={{_field, header} <- @columns}>{header}</th>
+                <th :if={@action != []}>Details</th>
               </tr>
             </thead>
             <tbody>
               <tr :for={row <- @rows}>
                 <td :for={{field, _header} <- @columns}>{to_string(Map.fetch!(row, field))}</td>
+                <td :if={@action != []}>{render_slot(@action, row)}</td>
               </tr>
             </tbody>
           </table>

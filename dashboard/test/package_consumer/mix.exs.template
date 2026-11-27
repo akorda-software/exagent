@@ -1,0 +1,20 @@
+# Materialized by bin/check-package inside the isolated tarball consumer.
+defmodule ExAgent.Dashboard.PackageConsumer.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :dashboard_package_consumer,
+      version: "0.0.0",
+      elixir: "~> 1.18",
+      elixirc_paths: ["test/support"],
+      deps: [
+        {:exagent_dashboard, path: "vendor/exagent_dashboard"},
+        {:exagent, "~> 3.0", path: "vendor/exagent", override: true},
+        {:lazy_html, "~> 0.1", only: :test},
+        {:ecto_sql, "~> 3.12", only: :test},
+        {:postgrex, "~> 0.23.0", only: :test}
+      ]
+    ]
+  end
+end

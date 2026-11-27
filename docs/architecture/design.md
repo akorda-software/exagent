@@ -216,7 +216,12 @@ Variantes candidatas dentro de contratos estables:
 | Doctor | `--base-url`, `--service-tier` y el aviso `model.service_tier_retirement` para la retirada de niveles de servicio. |
 | Límites y gasto | Los overrides `:usage_limits` por llamada en el núcleo y Server. La integración `:spend_budget` en el agente, sus variantes de error de run y los eventos bajo `[:exagent, :usage_limits, :budget]` son candidatos. También lo son `:thresholds` en los adaptadores y la atribución `:labels` en la reserva y el recibo. |
 | Permisos | `args:` bajo `:rules`, con globs y comparadores `:command`, `:url` y `:path`. También `permission_rule` en la aprobación y su evento. Las reglas por nombre y `Permissions.decide/2` son estables. |
+
 | Catálogo y C7 | `:catalog` en `Server.start_link/1`, decisiones, Judge, conciliación de modelo, retry y `use Jobs.Durable`. Incluye el catálogo posicional de `ExAgent.resume/3` y `resume_stream/3`, las proyecciones y diagnósticos del binding y las variantes del retry de lectura o preflight de modelo. Las entradas de workflows y referencias de handoff conservan el nivel de esas integraciones. |
+
+| Catálogo y C7 | `:catalog` en `Server.start_link/1`, decisiones, Judge, conciliación de modelo, retry y `use Jobs.Durable`. Incluye el catálogo posicional de `ExAgent.resume/3` y `resume_stream/3`, las proyecciones y diagnósticos del binding y las variantes del retry de lectura o preflight de modelo. |
+| Inspector C7 | Opción `:timeline` y proyección del mismo nombre en `Continuation.get/3`. |
+
 | Catálogo MCP fijado | `:pinned`, `:on_drift` y `:connect_on_start` en `MCP.Client`, la comprobación de `reconnect/1`, el diagnóstico `:mcp_catalogue_drift`, su evento y `--check-mcp-lock` de Doctor. |
 
 | Pausas de entrada | `:on_input` en las opciones de run, `deferral_kind` en el evento `:approval_requested` y la variante `:input` de la llamada diferida y su resumen en Chat. |
@@ -2621,6 +2626,14 @@ restauración leen el diario.
 La transición, la lectura y el escaneo de mapas internos de Store quedan
 fuera de la API en HexDocs. La lectura pública es `Continuation.get/3`.
 Con `diagnostics: true` incluye el cuerpo del diario para operadores.
+La opción candidata `timeline: true` lee de esa misma revisión los pasos,
+intentos de modelo, tools, hijos, aprobaciones y recibos de reconciliación.
+Conserva los actores y la procedencia de uso, y representa por separado el
+estado del efecto y la evidencia de reconciliación. Los pasos dan el orden
+dentro de cada run. Los recibos conservados se ordenan por revisión.
+`timeline: {:redact, mfa}` incluye una ventana redactada del turno raíz
+retenido. Para una respuesta protegida usa el texto aceptado. Las tools de
+un turno completado pueden ofrecer previews con redacción.
 
 Cada mutación devuelve el mismo `admin_reply`: `%{status, revision, replayed, continuation, pending}`,
 con `record` y `receipt` solo si `diagnostics: true`. `continuation` es la referencia para reanudar
@@ -4239,6 +4252,26 @@ Reabrir uno exige una entrada en el registro de decisiones.
   celdas del TAR del núcleo e instala ambos paquetes desde sus TARs
   desempaquetados. ETS conserva el estado durante la caída del Server
   dentro de la VM.
+
+### 2026-11-27 — Inspector de runs en LiveDashboard (ola 37, P3)
+
+- **Problema.** La cabecera C7 acredita estado y revisión. Las lecturas de
+  efectos y pendientes no traían el actor de una decisión cerrada ni el uso
+  por intento. El censo agrega por configuración y estado.
+- **Decisión.** `Continuation.get/3` añade la opción candidata `:timeline`.
+  Proyecta los datos de la revisión leída sin acoplar al consumidor al
+  cuerpo de diagnóstico. El dashboard abre la proyección bajo demanda desde
+  el inventario autorizado. Lee el historial de los dueños con
+  `Chat.Reader` y el de conversaciones guardadas mediante Store.
+- **Impacto y migración.** Activar `inspector: true` en la configuración de
+  la página. La autorización se repite al abrir y refrescar. La opción
+  `:content` requiere un redactor para mostrar el historial. La
+  reconciliación se muestra a nivel de run cuando el recibo no identifica el
+  efecto. [Migración](../guides/migration.md#enable-the-run-inspector)
+- **Evidencia.** LiveViewTest sobre ETS y PostgreSQL con un hijo, uso
+  desconocido, aprobación y reconciliación después de parar el dueño.
+  Negativos de marcadores, revocación y cambio de run. Prueba de consumo
+  de ambos TARs en una aplicación Phoenix aislada.
 
 ### 2026-11-27 — Reversión generada y validación de configuración (ola 35)
 

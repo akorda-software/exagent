@@ -21,7 +21,10 @@ defmodule ExAgent.DashboardTest.Router do
         exagent_runs: {ExAgent.Dashboard, config: :runs},
         exagent_saved: {ExAgent.Dashboard, config: :saved},
         exagent_scoped: {ExAgent.Dashboard, config: :scoped},
-        exagent_raising: {ExAgent.Dashboard, config: :raising_redactor}
+        exagent_raising: {ExAgent.Dashboard, config: :raising_redactor},
+        inspector: {ExAgent.Dashboard, config: :inspector},
+        inspector_redacted: {ExAgent.Dashboard, config: :inspector_redacted},
+        inspector_disabled: {ExAgent.Dashboard, config: :inspector_disabled}
       ]
     )
   end

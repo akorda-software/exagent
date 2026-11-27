@@ -12,6 +12,14 @@ if config_env() == :test do
     render_errors: [formats: [html: ExAgent.DashboardTest.ErrorHTML], layout: false],
     server: false
 
+  inspector_store = [
+    scope: {ExAgent.DashboardTest.InspectorFixture, :scope, []},
+    namespaces: {ExAgent.DashboardTest.InspectorFixture, :namespaces, []}
+  ]
+
+  inspector = [inspector: true, conversations: inspector_store, continuations: inspector_store]
+  redactor = {:redact, {ExAgent.DashboardTest.InspectorFixture, :redact, []}}
+
   config :exagent_dashboard, :pages,
     runs: [
       spend_budget: {ExAgent.DashboardTest, :budget, []},
@@ -44,7 +52,10 @@ if config_env() == :test do
     ],
     raising_redactor: [
       content: {:redact, {ExAgent.DashboardTest.Redactor, :raise_on_args, []}}
-    ]
+    ],
+    inspector: inspector,
+    inspector_redacted: [content: redactor] ++ inspector,
+    inspector_disabled: [content: redactor, conversations: inspector_store]
 
   # LiveDashboard's own table forms have no id.
   config :phoenix_live_view, :test_warnings, missing_form_id: :ignore

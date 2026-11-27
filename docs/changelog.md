@@ -44,6 +44,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   Hex metadata and a packaged notebook check.
   [Livebook walkthrough](guides/durability-and-approvals.md#choose-what-must-survive)
 
+- The candidate run inspector in `exagent_dashboard` shows turns, model
+  attempts, tools, approval actors and reconciliation receipts. Candidate
+  `Continuation.get/3` option `:timeline` reads the projection from one
+  revision, with qualified usage and optional redacted history.
+  [Migration](guides/migration.md#enable-the-run-inspector)
+
 - `mix exagent.upgrade` pins rollback to the prior unified version found in
   the selected Repo's migration files. An upgrade from 2.x rolls back to 0
   and preserves the legacy tables. Check the pin in any pending migration

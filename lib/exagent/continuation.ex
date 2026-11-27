@@ -150,7 +150,7 @@ defmodule ExAgent.Continuation do
   @typedoc ~s(A host-owned reference with string keys "id" and "version".)
   @type versioned_reference :: %{required(String.t()) => String.t()}
 
-  @typedoc candidate_variants: [:catalog_references, :tool_effect_details]
+  @typedoc candidate_variants: [:catalog_references, :tool_effect_details, :timeline]
   @typedoc "Operator details and versioned configuration references from one revision."
   @type run_details :: %{
           required(:id) => String.t(),
@@ -171,7 +171,8 @@ defmodule ExAgent.Continuation do
           required(:effects) => [effect_summary()],
           required(:retryable_effects) => [retry_binding()],
           required(:historical_uncertainty) => historical_uncertainty() | nil,
-          optional(:record) => map()
+          optional(:record) => map(),
+          optional(:timeline) => map()
         }
 
   @typedoc "The result of a prune attempt for one logical ID."
@@ -208,6 +209,7 @@ defmodule ExAgent.Continuation do
   @request_options [:actor, :authorize, :tool, :diagnostics]
   @approval_options [:catalog | @request_options]
   @census_options [page_size: 50, include_closed: false]
+  @get_options [:diagnostics, timeline: false]
   @id_options [:record_id, :revision, :operation_id, :actor, :authorize, :diagnostics]
   @binding_required [:record_id, :revision, :operation_id | @actor]
   @reconcile_tool_options {[:tool | @id_options], [:tool | @binding_required]}
@@ -493,6 +495,7 @@ defmodule ExAgent.Continuation do
     approvals ++ deferrals
   end
 
+  @doc validated_options: {@get_options, []}, candidate_options: [:timeline]
   @doc """
   Read one continuation from the trusted scoped Store, independently of its
   former runtime process. The `t:run_details/0` result includes run metadata,
@@ -517,6 +520,32 @@ defmodule ExAgent.Continuation do
   pass `diagnostics: true` and read `:record`. The body uses the internal
   persistence schema. Invalid options raise `ArgumentError`.
 
+  The candidate `timeline: true` option adds an operator projection of the
+  current run from that same revision. It includes the turn's `:request_id`,
+  qualified aggregate `:usage`, host `:request_count` and `:tool_calls`,
+  and the current `:active_time` budget, when recorded. The `:children`
+  identify retained child runs by run ID, parent ID, link name and status.
+  `:entries` group model attempts, approvals and tools by run and model
+  step. Each entry identifies its kind and run. Model entries include the
+  request ID, model reference and qualified usage, tool entries include
+  their opaque call reference and effect state, and approvals include the
+  tool, call reference, rule, status, actor and decision time when available.
+  Nil fields mean the journal provides no evidence for that value.
+  `:reconciliations` list retained reconciliation receipts by revision, with
+  their operation and actor. Receipts without an effect binding are run-level
+  evidence. Steps order entries within a run, with no clock ordering implied
+  for parallel calls or across children. Prompts, arguments, results and
+  provider call IDs are excluded from these entries. The projection defaults to off.
+
+  Pass `timeline: {:redact, {module, function, extra_args}}` to also add
+  `:history` for the retained root turn. The redactor receives `:history`
+  for the prompt or accepted answer, `:args` for a retained tool call's
+  arguments, or `:content` for a confirmed tool return, then the value
+  and extra arguments. The result is bounded UTF-8 text or nil to omit it.
+  Invalid results and failures never return the input. Guarded answers use
+  only the stored accepted text. Tool content is available on completed
+  turns, excluding withheld and omitted payloads.
+
   A claimed record with an admitted intent or callback whose outcome is
   unconfirmed reports `:executing` until the claim releases or recovery takes
   over. After an observed kill of a heap-capped write, the writer can release
@@ -525,8 +554,9 @@ defmodule ExAgent.Continuation do
   """
   @spec get(Store.scoped(), String.t(), keyword()) :: {:ok, run_details()} | {:error, term()}
   def get(store, id, opts \\ []) do
-    opts = Options.validate!(opts, "Continuation.get", [:diagnostics])
+    opts = Options.validate!(opts, "Continuation.get", @get_options)
     diagnostics!(opts, "Continuation.get")
+    timeline = ExAgent.Continuation.RunTimeline.options!(opts[:timeline])
 
     with {:ok, record} <- Store.load_record(store, :agent, id) do
       e = record["execution"]
@@ -550,6 +580,16 @@ defmodule ExAgent.Continuation do
           retryable_effects: Retry.bindings(record),
           historical_uncertainty: Retry.summary(e)
         })
+
+      details =
+        if timeline,
+          do:
+            Map.put(
+              details,
+              :timeline,
+              ExAgent.Continuation.RunTimeline.project(record, details.effects, timeline)
+            ),
+          else: details
 
       {:ok, if(opts[:diagnostics] == true, do: Map.put(details, :record, record), else: details)}
     end

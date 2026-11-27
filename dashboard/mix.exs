@@ -13,10 +13,15 @@ defmodule ExAgent.Dashboard.MixProject do
       elixirc_paths: elixirc_paths(Mix.env()),
       deps: deps(),
       package: package(),
-      description: "A Phoenix LiveDashboard page for the processes of ExAgent.",
+      description:
+        "Inspect ExAgent conversations, durable runs and usage in Phoenix LiveDashboard.",
       name: "ExAgent Dashboard",
       source_url: @source_url,
-      docs: [main: "readme", extras: ["README.md", "CHANGELOG.md"]]
+      docs: [
+        main: "readme",
+        extras: ["README.md", "CHANGELOG.md"],
+        source_url_pattern: "%{source_url}/blob/main/dashboard/%{path}#L%{line}"
+      ]
     ]
   end
 
@@ -29,22 +34,29 @@ defmodule ExAgent.Dashboard.MixProject do
     [
       exagent(),
       {:phoenix_live_dashboard, "~> 0.9"},
-      {:lazy_html, "~> 0.1", only: :test}
+      {:lazy_html, "~> 0.1", only: :test},
+      {:ecto_sql, "~> 3.12", only: :test},
+      {:postgrex, "~> 0.23.0", only: :test},
+      {:ex_doc, "~> 0.40.4", only: :dev, runtime: false}
     ]
   end
 
-  # The repository builds against the sibling core. A Hex build of this
-  # package sets EXAGENT_DASHBOARD_HEX=1 to depend on the published release.
+  # Local checkout development uses the sibling core. Packaged source and
+  # Hex builds use the versioned dependency.
   defp exagent do
-    if System.get_env("EXAGENT_DASHBOARD_HEX") == "1",
-      do: {:exagent, "~> 3.0"},
-      else: {:exagent, path: ".."}
+    if System.get_env("EXAGENT_DASHBOARD_HEX") != "1" and
+         File.regular?(Path.expand("../lib/exagent.ex", __DIR__)),
+       do: {:exagent, path: Path.expand("..", __DIR__)},
+       else: {:exagent, "~> 3.0"}
   end
 
   defp package do
     [
       licenses: ["MIT"],
-      links: %{"GitHub" => @source_url <> "/tree/main/dashboard"},
+      links: %{
+        "GitHub" => @source_url,
+        "Dashboard source" => @source_url <> "/tree/main/dashboard"
+      },
       files: ~w(lib mix.exs README.md CHANGELOG.md LICENSE .formatter.exs)
     ]
   end

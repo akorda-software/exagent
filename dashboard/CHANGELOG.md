@@ -29,3 +29,10 @@ First version, for `exagent ~> 3.0` and `phoenix_live_dashboard ~> 0.9`.
   when sources differ, and pending items show opaque call references.
 - `bin/check` checks the dashboard against the local ExAgent source with its
   prepared dependencies and requires a Mix test completion receipt.
+- Candidate `inspector: true` enables run and conversation timelines for
+  scoped operators. Durable details show per-attempt use, exact host counts,
+  unconfirmed outcomes, approval actors and reconciliation receipts.
+  `:content` also controls redacted history when the inspector is enabled.
+- The Hex profile ships a versioned ExAgent requirement. The archive consumer
+  check mounts the shipped page and exercises the inspector over ETS and an
+  opt-in local PostgreSQL database.
