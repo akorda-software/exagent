@@ -33,6 +33,7 @@ vuelve verde un diagnóstico estricto rojo: se registran por separado.
 ./bin/check                       # serie, referencia antes de una release
 ./bin/check --partitions 9        # suite offline en 9 copias aisladas
 ./bin/check --chaos               # añade una ronda corta con tres nodos y PostgreSQL privado
+./bin/check --chaos-long          # añade ocho semillas consecutivas
 ./bin/check --integrations       # prueba los paquetes candidatos del checkout
 ./bin/check --package-consumers   # añade cuatro consumidores limpios del TAR
 ./bin/check && git commit && git push
@@ -105,20 +106,32 @@ nativo con `initdb`, `pg_ctl` y `createdb` en el mismo directorio. Configura
 base efímera por socket Unix privado y la borra al terminar. Usa un
 `TMPDIR` corto si la ruta por defecto excede el límite del socket.
 
-Para reproducir una semilla o ejecutar de una a doce rondas, selecciona
-la etiqueta excluida por defecto.
+Con `--chaos-long` se ejecutan ocho semillas consecutivas a partir de
+37556. `EXAGENT_CHAOS_ROUNDS` permite elegir entre una y doce. Para
+reproducir una semilla, pasa la que figura en el historial a ExUnit.
 
 ```bash
 EXAGENT_OFFLINE=1 MIX_ENV=test EXAGENT_CHAOS_ROUNDS=6 \
   mix test --only cluster_chaos --seed 37556 test/exagent/cluster_chaos_test.exs
 ```
 
-El arnés imprime semilla, ronda, orden de fallos y desfase. Interrumpe los
-enlaces de distribución entre tres VMs, suspende al dueño y al escritor C7
-y reemplaza la VM de Oban tras forzar su salida. Controla el reloj SQL del Store y
-desplaza la marca `attempted_at` que Lifeline compara con su reloj local.
-Coteja los efectos con un registro SQL, las revisiones del diario, la
-cobertura de uso y el rechazo de la época anterior al sanar la partición.
+La semilla elige el orden de las operaciones habilitadas y en qué lado se
+ejecutan. Cada escenario intercala chat, aprobación, cancelación, adopción,
+censo, borrado, Jobs y un paso de Flow con los cortes de distribución,
+la suspensión del dueño, el reemplazo de la VM de Oban y los saltos de
+reloj de Store y de entrega. El Store se prueba con registros inline y
+segmentados. Los tres peers comparten PostgreSQL y se comprueba que las
+reservas de Budget y RateLimiter siguen contando durante el corte y
+después de reemplazar al peer que las obtuvo.
+
+Cada semilla conserva un JSONL con el plan, llamadas, acuses y evidencia
+SQL de escrituras y lápidas. `bin/check` lo guarda en `chaos-history/`
+dentro de sus logs. La ejecución directa usa `.exagent-local/chaos-history/`.
+`EXAGENT_CHAOS_HISTORY_DIR` permite cambiar el destino. El comprobador
+compara las escrituras por clave de efecto, las revisiones de cada diario,
+la autoridad de escritura en cada revisión, el sellado de lápidas y la
+ausencia de mediciones inventadas ante un uso desconocido. Las pruebas del
+comprobador introducen una violación de cada invariante.
 
 ## Canario de ReqLLM main
 

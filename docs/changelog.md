@@ -20,9 +20,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   open object inside the required arguments envelope.
   [Migration](guides/migration.md#declare-closed-tools-explicitly)
 
-- Maintainers can run seeded C7 and durable Jobs fault scenarios with
-  `bin/check --chaos` on three BEAM peers and private PostgreSQL. The
-  suite uses controlled clocks and barriers for admission and recovery.
+- `bin/check --chaos` checks one seeded history on three BEAM peers and
+  private PostgreSQL. It interleaves conversation, workflow and Job operations
+  with faults and checks effect keys, revisions, write authority, sealed
+  tombstones, unknown usage and shared reservations. `--chaos-long` checks
+  eight seeds by default and saves one JSONL history per seed.
 
 - `Permissions` can match validated text arguments with globs. C7 retains
   argument rules in its permission floor across resumes. Explicit approval

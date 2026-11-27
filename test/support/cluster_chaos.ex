@@ -1,17 +1,24 @@
 defmodule ExAgent.Test.ClusterChaos do
   @moduledoc false
 
-  alias ExAgent.{Continuation.Recovery, Conversations, Jobs.Durable, Store, Tool}
+  alias ExAgent.{Catalog, Continuation, Conversations, Jobs.Durable, Store, Tool}
+  alias ExAgent.Continuation.Recovery
+  alias ExAgent.Coordination.Flow
   alias ExAgent.Message.Part.ToolCall
   alias ExAgent.Models.Test
+  alias ExAgent.RateLimiter.Postgres, as: Quota
+  alias ExAgent.Test.ClusterChaos.History
+  alias ExAgent.UsageLimits.Budget
 
   @manager __MODULE__.Conversations
   @oban __MODULE__.Oban
   @prefix "exagent_chaos"
   @queue :cluster_chaos
   @port 55428
+  @timeout 30_000
   @lease 60_000
   @ref %{"id" => "chaos", "version" => "1"}
+  @next_ref %{@ref | "version" => "2"}
 
   defmodule Repo do
     use Ecto.Repo, otp_app: :exagent, adapter: Ecto.Adapters.Postgres
@@ -136,48 +143,11 @@ defmodule ExAgent.Test.ClusterChaos do
     Repo.query!("CREATE SCHEMA #{@prefix}")
     :ok = Ecto.Migrator.up(Repo, 1, Migration, prefix: @prefix, log: false)
     :ok = Store.Postgres.migrate(Repo)
+    Enum.each(Store.Postgres.migration_sql(:up, version: 3), &Repo.query!/1)
     Repo.query!(Durable.migration_sql())
-
-    Repo.query!("""
-    CREATE TABLE chaos_observations (
-      seq bigint GENERATED ALWAYS AS IDENTITY,
-      namespace text NOT NULL, stage text NOT NULL, item_key text, peer text NOT NULL
-    )
-    """)
-
-    # Capture committed root writes, including revisions passed through
-    # between samples when the rescued delivery recovers and resumes.
-    Repo.query!("""
-    CREATE TABLE chaos_revisions (
-      seq bigint GENERATED ALWAYS AS IDENTITY, record_id text, revision bigint
-    )
-    """)
-
-    Repo.query!("""
-    CREATE FUNCTION record_chaos_revision() RETURNS trigger LANGUAGE plpgsql AS $$
-    DECLARE body jsonb := NEW.data::jsonb;
-    BEGIN
-      IF body ? 'record_version' THEN
-        INSERT INTO chaos_revisions (record_id, revision)
-        VALUES (body->>'record_id', (body->>'revision')::bigint);
-      END IF;
-      RETURN NEW;
-    END;
-    $$
-    """)
-
-    Repo.query!("""
-    CREATE TRIGGER record_chaos_revision AFTER INSERT OR UPDATE OF data ON exagent_snapshots
-    FOR EACH ROW WHEN (NEW.key LIKE 'agent:%') EXECUTE FUNCTION record_chaos_revision()
-    """)
-  end
-
-  def revision_trail(record_id) do
-    Repo.query!(
-      "SELECT revision FROM chaos_revisions WHERE record_id = $1 ORDER BY seq",
-      [record_id]
-    ).rows
-    |> List.flatten()
+    Enum.each(Budget.Postgres.migration_sql(:up), &Repo.query!/1)
+    Enum.each(Quota.migration_sql(:up, version: 1), &Repo.query!/1)
+    History.install!()
   end
 
   def clock_jump do
@@ -185,6 +155,8 @@ defmodule ExAgent.Test.ClusterChaos do
 
     :ok
   end
+
+  def reset_clock!, do: Repo.query!("UPDATE chaos_clock SET skew = interval '0'")
 
   def skew_delivery(delivery, hours) do
     # Model timestamp skew at the Oban producer boundary. Lifeline reads the
@@ -270,6 +242,12 @@ defmodule ExAgent.Test.ClusterChaos do
   def submit_job(namespace) do
     handle = Durable.new(Job, namespace, oban: @oban)
     id = Durable.new_id(:timer.hours(1))
+
+    History.record(:job_subject, %{
+      namespace: namespace,
+      subject: History.subject(Durable.store(handle).namespace, id)
+    })
+
     {:ok, ^id} = Durable.start(handle, id, @ref, "job", lease_ms: @lease)
     {handle, id}
   end
@@ -281,7 +259,19 @@ defmodule ExAgent.Test.ClusterChaos do
     ).rows
   end
 
-  def store(namespace), do: Store.scoped({Store.Postgres, Repo}, namespace)
+  def store(namespace, segmented? \\ false) do
+    Store.scoped({Store.Postgres, {Repo, segments: segmented?}}, namespace)
+  end
+
+  def rpc(peer, module, function, args \\ []),
+    do: :peer.call(peer.control, module, function, args, @timeout)
+
+  def call(peer, module, function, args \\ [], details \\ %{}) do
+    operation = "#{inspect(module)}.#{function}"
+    details = Map.put(details, :arguments, History.describe(args))
+    History.call(operation, peer.node, details, fn -> rpc(peer, module, function, args) end)
+  end
+
   def owner(key), do: Conversations.whereis(@manager, key)
   def registered_owner(key), do: :global.whereis_name({Conversations, @manager, key})
   def activate(key), do: Conversations.ensure(@manager, key, timeout: 15_000)
@@ -292,22 +282,22 @@ defmodule ExAgent.Test.ClusterChaos do
   end
 
   def server_options({namespace, id}) do
+    kind = if id == "conversation", do: :server, else: :review
+
     [
-      agent: agent(namespace, :server),
+      agent: agent(namespace, kind, id),
       namespace: namespace,
       agent_id: id,
-      store: store(namespace),
-      continuation:
-        Map.merge(definition_binding(@ref), %{
-          durability: :durable,
-          lease_ms: @lease,
-          expires_at: nil
-        })
+      store: store(namespace, id == "reviewed"),
+      continuation: Map.merge(definition_binding(@ref), durability())
     ]
   end
 
   def start_recovery(namespace) do
-    policy = Recovery.Policy.default(resolve_tool: fn _ -> write_tool(namespace) end)
+    subject = History.subject(namespace, "conversation")
+
+    policy =
+      Recovery.Policy.default(resolve_tool: fn _ -> write_tool(namespace, subject, true) end)
 
     {:ok, pid} =
       Recovery.start_link(
@@ -334,28 +324,124 @@ defmodule ExAgent.Test.ClusterChaos do
     }
   end
 
-  def agent(namespace, kind) do
+  def agent(namespace, kind, id \\ nil) do
     call = %ToolCall{tool_name: "write", tool_call_id: "write-once", args: %{}}
 
-    script =
-      case kind do
-        :server ->
-          ["baseline", {:tool_calls, [call]}, fn -> hold(namespace, "finish", nil) end]
+    {subject, script, hold?} =
+      case {kind, id} do
+        {:server, id} ->
+          subject = History.subject(namespace, id)
+          finish = fn -> hold(namespace, subject, "finish", nil) end
+          {subject, ["baseline", {:tool_calls, [call]}, finish], true}
 
-        :job ->
-          [{:tool_calls, [call]}, "job finished"]
+        {:job, _} ->
+          %{rows: [[subject]]} =
+            Repo.query!(
+              """
+              SELECT entry->>'subject' FROM chaos_history
+              WHERE entry->>'kind' = 'job_subject' AND entry->>'namespace' = $1
+              """,
+              [namespace]
+            )
+
+          {subject, [{:tool_calls, [call]}, "job finished"], true}
+
+        {_, id} ->
+          {History.subject(namespace, id), [{:tool_calls, [call]}, "write confirmed"], false}
       end
 
-    ExAgent.new(model: %Test{script: script, usage: :unknown}, tools: [write_tool(namespace)])
+    ExAgent.new(
+      model: %Test{script: script, usage: :unknown},
+      tools: [write_tool(namespace, subject, hold?)]
+    )
   end
 
-  defp write_tool(namespace) do
+  def active_definition, do: @next_ref
+
+  def adopt(namespace, record_id, revision, operation_id) do
+    id = "reviewed"
+    binding = definition_binding(@next_ref)
+    catalog = Catalog.new([{@next_ref, agent(namespace, :review, id), binding}])
+
+    Continuation.adopt(
+      store(namespace, true),
+      id,
+      catalog,
+      [
+        definition: @next_ref,
+        record_id: record_id,
+        revision: revision,
+        operation_id: operation_id
+      ] ++ authorization()
+    )
+  end
+
+  def flow(namespace) do
+    id = "flow"
+
+    branch =
+      Map.merge(definition_binding(@ref), %{
+        id: "step",
+        agent: agent(namespace, :flow, id),
+        output_ref: @ref
+      })
+
+    definition = Flow.new(id: id, version: "1", kind: :parallel, steps: [branch])
+    config = Map.merge(durability(), %{id: id, policy: @ref, store: store(namespace, true)})
+    Flow.run(definition, "flow input", continuation: config)
+  end
+
+  defp durability, do: %{durability: :durable, lease_ms: @lease, expires_at: nil}
+
+  def budget_ledger(namespace),
+    do: Budget.Postgres.new(Repo, scope: namespace, limit_cents: 1, window_ms: :timer.hours(24))
+
+  def hold_unknown_cost(namespace) do
+    budget =
+      Budget.new(adapter: {Budget.Postgres, budget_ledger(namespace)}, reservation_cents: 0.8)
+
+    with {:ok, permit} <- Budget.reserve(budget, "model-request", nil),
+         :ok <- Budget.started(permit),
+         :ok <- Budget.finish(permit, nil, true, nil) do
+      {:ok, permit.id}
+    end
+  end
+
+  def quota_request(id, estimated_tokens) do
+    # Stay inside the actual permit horizon even after the recovery clock jump.
+    %{
+      id: id,
+      key: "test",
+      limits: %{tpm: 100},
+      estimated_tokens: estimated_tokens,
+      ttl_ms: 600_000
+    }
+  end
+
+  def quota_receipt(id) do
+    Repo.query!(
+      """
+      SELECT estimated_tokens::text, usage_tokens::text, usage_quality, settled
+      FROM exagent_quota_attempts WHERE id = $1
+      """,
+      [id]
+    ).rows
+  end
+
+  defp write_tool(namespace, subject, hold?) do
     Tool.new(
       name: "write",
       effect: :write,
-      call: fn ctx, _ -> hold(namespace, "write", ctx.idempotency_key) end,
+      call: fn ctx, _ ->
+        if hold? do
+          hold(namespace, subject, "write", ctx.idempotency_key)
+        else
+          observe(namespace, subject, "write", ctx.idempotency_key)
+          "write accepted"
+        end
+      end,
       reconcile: fn key ->
-        observe(namespace, "lookup", key)
+        observe(namespace, subject, "lookup", key)
 
         if Enum.any?(observations(namespace), &match?(["write", ^key, _], &1)) do
           {:confirmed, %{"status" => "succeeded", "data" => "confirmed by lookup"}}
@@ -366,9 +452,9 @@ defmodule ExAgent.Test.ClusterChaos do
     )
   end
 
-  defp hold(namespace, stage, key) do
+  defp hold(namespace, subject, stage, key) do
     :persistent_term.put({__MODULE__, namespace, stage}, self())
-    observe(namespace, stage, key)
+    observe(namespace, subject, stage, key)
     receive do: (:release -> stage <> " accepted")
   end
 
@@ -380,15 +466,22 @@ defmodule ExAgent.Test.ClusterChaos do
 
   def observations(namespace) do
     Repo.query!(
-      "SELECT stage, item_key, peer FROM chaos_observations WHERE namespace = $1 ORDER BY seq",
+      """
+      SELECT entry->>'stage', entry->>'effect_key', entry->>'peer'
+      FROM chaos_history
+      WHERE entry->>'kind' = 'effect' AND entry->>'namespace' = $1 ORDER BY seq
+      """,
       [namespace]
     ).rows
   end
 
-  defp observe(namespace, stage, key) do
-    Repo.query!(
-      "INSERT INTO chaos_observations (namespace, stage, item_key, peer) VALUES ($1, $2, $3, $4)",
-      [namespace, stage, key, to_string(node())]
-    )
+  defp observe(namespace, subject, stage, key) do
+    History.record(:effect, %{
+      namespace: namespace,
+      subject: subject,
+      stage: stage,
+      effect_key: key,
+      peer: node()
+    })
   end
 end

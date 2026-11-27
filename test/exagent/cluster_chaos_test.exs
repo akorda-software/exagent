@@ -1,15 +1,19 @@
 defmodule ExAgent.ClusterChaosTest do
   use ExUnit.Case, async: false
 
-  alias ExAgent.{Continuation, Jobs.Durable, Message.Usage, Server, Store}
+  import ExAgent.Test.ClusterChaos, only: [call: 3, call: 4, call: 5, rpc: 3, rpc: 4]
+
+  alias ExAgent.{Continuation, Jobs.Durable, Server, Store}
   alias ExAgent.Continuation.{Lease, Recovery}
   alias ExAgent.Test.ClusterChaos, as: Cluster
+  alias ExAgent.Test.ClusterChaos.{History, Workload}
 
   @moduletag :cluster_chaos
   @moduletag :capture_log
   @moduletag timeout: 300_000
   @timeout 30_000
   @id "conversation"
+  @faults [:partition, :pause, :skew, :kill, :recover]
 
   setup_all do
     socket = Cluster.private_database!()
@@ -18,29 +22,49 @@ defmodule ExAgent.ClusterChaosTest do
     %{socket: socket}
   end
 
-  test "partition, kill, pause, and skew preserve C7 ownership and effect evidence", %{
-    socket: socket
-  } do
+  test "seeded operations and faults preserve the SQL history invariants", %{socket: socket} do
     seed = ExUnit.configuration()[:seed]
     rounds = System.get_env("EXAGENT_CHAOS_ROUNDS", "1") |> String.to_integer()
     assert rounds in 1..12
 
-    for round <- 1..rounds do
-      :rand.seed(:exsss, {seed + 1, round, 28})
-      first_faults = Enum.shuffle([:partition, :pause, :skew])
-      last_faults = Enum.shuffle([:kill, :recover])
-      hours = 2 + :rand.uniform(12)
-      faults = first_faults ++ last_faults
+    for case_seed <- seed..(seed + rounds - 1) do
+      Cluster.reset_clock!()
+      cursor = History.cursor()
+      plan = Workload.plan(case_seed)
+      History.record(:trial, %{seed: case_seed, plan: plan})
 
       IO.puts(
-        "Cluster chaos seed=#{seed} round=#{round} faults=#{inspect(faults)} skew_hours=#{hours}"
+        "Cluster chaos seed=#{case_seed} steps=#{inspect(plan.steps)} skew_hours=#{plan.hours}"
       )
 
-      scenario(socket, round, faults, hours)
+      try do
+        scenario(socket, case_seed, plan)
+        events = History.events(cursor)
+        assert :ok = History.verify(events)
+        assert_history_coverage(events, case_seed)
+      after
+        History.save!(History.events(cursor), case_seed)
+      end
     end
   end
 
-  defp scenario(socket, round, faults, hours) do
+  defp assert_history_coverage(events, seed) do
+    calls = for %{"kind" => "call", "seq" => seq} <- events, do: seq
+    acks = for %{"kind" => "ack", "call" => seq} <- events, do: seq
+    assert calls == Enum.sort(acks)
+    assert Enum.any?(events, &match?(%{"kind" => "tombstone", "phase" => "sealed"}, &1))
+
+    for {suffix, id} <- [{"review", "reviewed"}, {"flow", "flow"}] do
+      subject = History.subject("chaos-#{seed}-#{suffix}", id)
+
+      assert Enum.any?(
+               events,
+               &match?(%{"kind" => "store_write", "subject" => ^subject, "segmented" => true}, &1)
+             )
+    end
+  end
+
+  defp scenario(socket, seed, plan) do
     # The resolver orders node names. Keep the replacement so that a fresh
     # claim can race the suspended original writer after the partition heals.
     old = peer("z_server", socket)
@@ -49,59 +73,79 @@ defmodule ExAgent.ClusterChaosTest do
 
     try do
       mesh([old, job, survivor])
-      namespace = "chaos-conversation-#{round}"
-      job_namespace = "chaos-job-#{round}"
+      namespace = "chaos-#{seed}"
       key = {namespace, @id}
       store = Cluster.store(namespace)
       assert {:ok, owner} = call(old, Cluster, :activate, [key])
       assert node(owner) == old.node
-      assert call(survivor, Cluster, :owner, [key]) == owner
-      assert {:ok, %{output: "baseline"}} = call(old, Server, :chat, [owner, "baseline"])
+      assert_agreement([old, job, survivor], key, owner)
+
+      assert {:ok, %{output: "baseline"}} =
+               call(old, Server, :chat, [owner, "baseline"], %{usage: :unknown})
 
       assert {:ok, _} = call(old, Server, :send_message, [owner, "write"])
-      assert :ok = call(job, Cluster, :start_oban, [false])
-      {handle, job_id} = call(job, Cluster, :submit_job, [job_namespace])
 
       old_node = to_string(old.node)
-      job_node = to_string(job.node)
       [["write", server_key, ^old_node]] = await_write(namespace)
-      [["write", job_key, ^job_node]] = await_write(job_namespace)
-      assert byte_size(server_key) > 0 and byte_size(job_key) > 0
-      assert [[delivery, "executing", 1]] = Cluster.deliveries(job_id)
-
-      initial = record(store, @id)
-      job_store = Durable.store(handle)
-      initial_job = record(job_store, job_id)
+      assert byte_size(server_key) > 0
 
       state = %{
+        namespace: namespace,
+        job_namespace: namespace <> "-job",
         old: old,
         job: job,
         survivor: survivor,
         owner: owner,
         writer: call(old, Cluster, :writer, [owner]),
         key: key,
-        delivery: delivery,
-        job_id: job_id,
         recovery: call(survivor, Cluster, :start_recovery, [namespace]),
         store: store,
-        initial_job: initial_job,
-        job_store: job_store,
-        hours: hours
+        initial: record(store, @id),
+        plan: plan
       }
 
-      state = Enum.reduce(faults, state, &fault/2)
+      {split, [:heal | healed]} = Enum.split_while(plan.steps, &(&1 != :heal))
+      state = Enum.reduce(split, state, &step/2)
 
-      restored_peer = peer("j_restarted", socket)
+      restarted = peer("j_restarted", socket)
 
       try do
-        heal_and_resume(state, restored_peer, initial, handle, namespace, job_namespace)
+        History.call(:heal, restarted.node, %{}, fn -> heal_and_resume(state, restarted) end)
+        Enum.reduce(healed, Map.put(state, :restarted, restarted), &step/2)
       after
-        stop(restored_peer)
+        stop(restarted)
       end
     after
       Enum.each([old, job, survivor], &stop/1)
     end
   end
+
+  defp step(:start_job, %{job: job, job_namespace: namespace} = state) do
+    assert :ok = call(job, Cluster, :start_oban, [false])
+    {handle, id} = call(job, Cluster, :submit_job, [namespace])
+    job_node = to_string(job.node)
+    [["write", key, ^job_node]] = await_write(namespace)
+    assert byte_size(key) > 0
+    assert [[delivery, "executing", 1]] = Cluster.deliveries(id)
+    store = Durable.store(handle)
+
+    Map.merge(state, %{
+      handle: handle,
+      delivery: delivery,
+      job_id: id,
+      job_store: store,
+      initial_job: record(store, id)
+    })
+  end
+
+  defp step(operation, state) when operation in @faults do
+    History.call(operation, node(), %{}, fn ->
+      {:ok, fault(operation, state)}
+    end)
+    |> elem(1)
+  end
+
+  defp step(operation, state), do: Workload.step(operation, state)
 
   defp fault(:partition, state) do
     %{old: old, job: job, survivor: survivor, key: key, owner: owner} = state
@@ -113,7 +157,7 @@ defmodule ExAgent.ClusterChaosTest do
     for peer <- [old, job, survivor], do: assert_members([peer])
 
     await("the split registry forgetting the original owner", fn ->
-      Enum.all?([job, survivor], &(call(&1, Cluster, :registered_owner, [key]) == :undefined))
+      Enum.all?([job, survivor], &(rpc(&1, Cluster, :registered_owner, [key]) == :undefined))
     end)
 
     assert {:ok, replacement} = call(survivor, Cluster, :activate, [key])
@@ -132,7 +176,7 @@ defmodule ExAgent.ClusterChaosTest do
   end
 
   defp fault(:skew, state) do
-    assert :ok = Cluster.skew_delivery(state.delivery, state.hours)
+    assert :ok = Cluster.skew_delivery(state.delivery, state.plan.hours)
     state
   end
 
@@ -157,8 +201,9 @@ defmodule ExAgent.ClusterChaosTest do
     Map.put(state, :recovered_revision, revision)
   end
 
-  defp heal_and_resume(state, third, initial, handle, namespace, job_namespace) do
+  defp heal_and_resume(state, third) do
     %{old: old, survivor: survivor, key: key, store: store, replacement: replacement} = state
+    %{initial: initial, namespace: namespace, job_namespace: job_namespace} = state
     healed = [old, survivor, third]
     mesh(healed)
     assert_agreement(healed, key, replacement)
@@ -173,7 +218,7 @@ defmodule ExAgent.ClusterChaosTest do
 
     resume =
       Task.async(fn ->
-        call(survivor, Cluster, :resume, [key, reference])
+        call(survivor, Cluster, :resume, [key, reference], %{usage: :unknown})
       end)
 
     await("replacement owner dispatching the next model request", fn ->
@@ -191,21 +236,15 @@ defmodule ExAgent.ClusterChaosTest do
     assert current["execution"]["fence"] > initial["execution"]["fence"]
     assert {:error, :continuation_conflict} = call(third, Cluster, :resume, [key, reference])
 
-    assert {:error, :stale_owner} =
-             call(old, Store, :transition, [
-               store,
-               :agent,
-               @id,
-               current["revision"],
-               Lease.command(initial, 60_000)
-             ])
+    assert {:ok, %{lease_until: _}} = probe_authority(survivor, store, current, current)
+    assert {:error, :stale_owner} = probe_authority(old, store, current, initial)
 
     assert :ok = call(old, :sys, :resume, [state.owner])
     assert :ok = call(old, :sys, :resume, [state.writer])
     assert :ok = call(old, Cluster, :release, [namespace, "write"])
 
     await("the old conversation owner terminating", fn ->
-      not call(old, Process, :alive?, [state.owner])
+      not rpc(old, Process, :alive?, [state.owner])
     end)
 
     assert record(store, @id)["revision"] == current["revision"]
@@ -215,12 +254,11 @@ defmodule ExAgent.ClusterChaosTest do
     assert :ok = call(survivor, Cluster, :start_oban, [true])
     assert {[], [], nil} = call(survivor, Cluster, :rescue_jobs)
     assert [[state.delivery, "executing", 1]] == Cluster.deliveries(state.job_id)
-    assert :ok = Cluster.skew_delivery(state.delivery, -state.hours)
+    assert :ok = Cluster.skew_delivery(state.delivery, -state.plan.hours)
     assert {[state.delivery], [], nil} == call(survivor, Cluster, :rescue_jobs)
 
     assert :ok = call(survivor, Cluster, :release, [namespace, "finish"])
-    assert {:ok, %{output: "finish accepted"} = result} = Task.await(resume, @timeout)
-    assert_unknown(result)
+    assert {:ok, %{output: "finish accepted"}} = Task.await(resume, @timeout)
 
     await("the rescued Oban delivery completing", fn ->
       match?([[_, "completed", _]], Cluster.deliveries(state.job_id))
@@ -229,10 +267,8 @@ defmodule ExAgent.ClusterChaosTest do
     assert [[delivery, "completed", attempt]] = Cluster.deliveries(state.job_id)
     assert delivery == state.delivery and attempt > 1
 
-    assert {:ok, %{status: :succeeded, result: "job finished"} = result} =
-             call(survivor, Durable, :status, [handle, state.job_id])
-
-    assert_unknown(result)
+    assert {:ok, %{status: :succeeded, result: "job finished"}} =
+             call(survivor, Durable, :status, [state.handle, state.job_id], %{usage: :unknown})
 
     assert_complete(store, @id, current)
     assert_complete(state.job_store, state.job_id, state.initial_job)
@@ -252,15 +288,25 @@ defmodule ExAgent.ClusterChaosTest do
              Cluster.observations(job_namespace)
   end
 
-  defp assert_unknown(%{usage_status: :unknown, usage: usage}) do
-    assert is_nil(usage) or Usage.known_measurements(usage) == %{}
-    assert is_nil(usage) or is_nil(usage.input_tokens)
-    assert is_nil(usage) or is_nil(usage.output_tokens)
+  defp probe_authority(peer, store, current, claim) do
+    command = Lease.command(claim, 90_000)
+    %{"payload" => %{"owner_id" => owner, "attempt_id" => attempt, "fence" => fence}} = command
+
+    details = %{
+      subject: History.subject(store.namespace, @id),
+      record_id: current["record_id"],
+      revision: current["revision"],
+      epoch: [owner, attempt, fence]
+    }
+
+    History.call(:authority_probe, peer.node, details, fn ->
+      rpc(peer, Store, :transition, [store, :agent, @id, current["revision"], command])
+    end)
   end
 
   defp assert_agreement(peers, key, owner) do
     await("the healed registry converging on one conversation owner", fn ->
-      Enum.all?(peers, &(call(&1, Cluster, :owner, [key]) == owner))
+      Enum.all?(peers, &(rpc(&1, Cluster, :owner, [key]) == owner))
     end)
   end
 
@@ -271,10 +317,9 @@ defmodule ExAgent.ClusterChaosTest do
              Continuation.get(store, id)
 
     assert revision > last_claim["revision"]
-    trail = Cluster.revision_trail(record_id)
+    trail = History.revisions(record_id)
     assert length(trail) > 3
     assert List.last(trail) == revision
-    assert Enum.sort(trail) == trail
   end
 
   defp record(store, id) do
@@ -306,13 +351,18 @@ defmodule ExAgent.ClusterChaosTest do
     end
   end
 
-  defp mesh(peers) do
-    for {left, index} <- Enum.with_index(peers), right <- Enum.drop(peers, index + 1) do
-      assert true = call(left, Node, :connect, [right.node])
-    end
+  defp mesh([first | rest]) do
+    # Complete each merge before introducing another peer. The global protocol
+    # can evict overlapping partial groups even after all links report up.
+    Enum.reduce(rest, [first], fn next, peers ->
+      for peer <- peers, do: assert(true = call(peer, Node, :connect, [next.node]))
 
-    assert_members(peers)
-    for peer <- peers, do: assert(:ok = call(peer, :global, :sync))
+      joined = peers ++ [next]
+      assert_members(joined)
+      for peer <- joined, do: assert(:ok = call(peer, :global, :sync))
+      assert_members(joined)
+      joined
+    end)
   end
 
   defp assert_members(peers) do
@@ -322,7 +372,7 @@ defmodule ExAgent.ClusterChaosTest do
       expected = MapSet.delete(nodes, peer.node)
 
       await("the distribution membership of #{peer.node}", fn ->
-        MapSet.new(call(peer, Node, :list)) == expected
+        MapSet.new(rpc(peer, Node, :list)) == expected
       end)
     end
   end
@@ -356,15 +406,12 @@ defmodule ExAgent.ClusterChaosTest do
              })
 
     peer = %{control: control, node: node}
-    assert :ok = call(peer, :code, :add_paths, [:code.get_path()])
-    assert :ok = call(peer, Cluster, :boot, [socket])
+    assert :ok = rpc(peer, :code, :add_paths, [:code.get_path()])
+    assert :ok = rpc(peer, Cluster, :boot, [socket])
     peer
   end
 
   defp stop(peer) do
     if Process.alive?(peer.control), do: :peer.stop(peer.control)
   end
-
-  defp call(peer, module, function, args \\ []),
-    do: :peer.call(peer.control, module, function, args, @timeout)
 end

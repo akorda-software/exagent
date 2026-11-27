@@ -1818,6 +1818,10 @@ plantillas coinciden con main. Recibo en
   verificado y las integraciones de framework.
   El perfil `--chaos` verifica la partición real de tres nodos, la valla C7 y
   el rescate de la entrega con Lifeline sobre PostgreSQL privado.
+  La ola 29 añade operaciones intercaladas, un historial comprobable por
+  semilla y reservas de Budget y RateLimiter que sobreviven al corte y al
+  reemplazo de la réplica. `--chaos-long` amplía la muestra.
+  [Escenarios y reproducción](verification.md#caos-de-clúster).
   La [verificación de publicación](verification.md#criterio-de-publicación)
   exige tres pasadas consecutivas de nueve particiones, una con dos schedulers.
   El perfil gen-live de estas fuentes pasó sus seis pruebas con Models.Test y

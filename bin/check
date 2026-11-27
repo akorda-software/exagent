@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<'HELP'
-Usage: ./bin/check [--partitions N] [--chaos] [--integrations] [--package-consumers]
+Usage: ./bin/check [--partitions N] [--chaos|--chaos-long] [--integrations] [--package-consumers]
 
 Validate the checkout locally before committing and pushing:
   format, strict compilation, finite probes, complete offline suite, dashboard,
@@ -13,6 +13,8 @@ Validate the checkout locally before committing and pushing:
                     and compare the final package with one built from that snapshot.
 --chaos             Add one seeded run with three BEAM peers and a private PostgreSQL.
                     Set EXAGENT_CHAOS_PG_BIN when initdb isn't on PATH.
+--chaos-long        Run eight consecutive chaos seeds. Set EXAGENT_CHAOS_ROUNDS
+                    to override the count (1–12).
 --integrations      Check the two candidate Mix projects in their own dependency graphs.
                     Prepare dependencies inside integrations/kino_exagent and
                     integrations/exagent_ash before running this stage.
@@ -30,7 +32,7 @@ HELP
 
 package_consumers=false
 integrations=false
-chaos=false
+chaos_rounds=
 partitions=1
 while (( $# )); do
   case "$1" in
@@ -45,7 +47,8 @@ while (( $# )); do
       ;;
     --package-consumers) package_consumers=true; shift ;;
     --integrations) integrations=true; shift ;;
-    --chaos) chaos=true; shift ;;
+    --chaos) chaos_rounds=1; shift ;;
+    --chaos-long) chaos_rounds=${EXAGENT_CHAOS_ROUNDS:-8}; shift ;;
     --help|-h) usage; exit 0 ;;
     *) usage >&2; exit 64 ;;
   esac
@@ -220,8 +223,10 @@ if (( partitions == 1 )); then
 else
   run_partitioned_suite
 fi
-if "$chaos"; then
-  EXAGENT_CHAOS_ROUNDS=1 run chaos mix_cli "$evidence/chaos.done" test \
+if [[ -n "$chaos_rounds" ]]; then
+  EXAGENT_CHAOS_ROUNDS="$chaos_rounds" \
+    EXAGENT_CHAOS_HISTORY_DIR="${EXAGENT_CHAOS_HISTORY_DIR:-$evidence/chaos-history}" \
+    run chaos mix_cli "$evidence/chaos.done" test \
     --warnings-as-errors --seed 37556 --only cluster_chaos test/exagent/cluster_chaos_test.exs
 fi
 

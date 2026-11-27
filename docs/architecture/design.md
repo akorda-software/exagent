@@ -2457,10 +2457,13 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
 - **Exclusión mutua de formatos.** Las mutaciones clásicas rechazan un envelope (`:atomic_record_required`) y los listados clásicos lo omiten. Motivo: un runtime no integrado no puede ejecutar el snapshot embebido.
 - **Validación antes de escribir.** Los adaptadores del paquete validan los bytes candidatos con su propio lector antes de sustituir la revisión. Motivo: no perder la revisión anterior.
 
-El [perfil de caos](../development/verification.md) contrasta las revisiones,
-la incertidumbre de los efectos y la valla de época durante una partición
-real de `:global`. Un segundo dueño puede restaurar la conversación durante
-el corte. Tras sanar, el dueño elegido necesita un claim vigente en PostgreSQL.
+El [perfil de caos](../development/verification.md#caos-de-clúster) conserva
+un historial por semilla de llamadas, acuses y commits de PostgreSQL, con
+diarios inline y segmentados. Comprueba claves de efecto, revisiones por
+`record_id`, épocas de escritura, lápidas selladas y uso desconocido. Una
+partición real de `:global` admite vistas distintas del registro de procesos.
+Dos réplicas prueban la autoridad sobre la misma revisión del Store y solo
+la vigente obtiene el permiso de escritura.
 - ETS y PostgreSQL pasan al reducer el diario validado bajo el bloqueo.
   La proyección SQL del lease comprueba su época y carga el cambio de
   anchura del timestamp contra la capacidad restante. El Store coteja
