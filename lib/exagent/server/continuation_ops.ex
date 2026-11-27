@@ -319,7 +319,15 @@ defmodule ExAgent.Server.ContinuationOps do
               {:ok, %{record: saved}} ->
                 {:reply, :ok,
                  Queue.drain(
-                   state_from_record(%{state | history_index: HistoryPage.new([])}, saved)
+                   state_from_record(
+                     %{
+                       state
+                       | history_index: HistoryPage.new([]),
+                         activity_run_id: nil,
+                         activities: []
+                     },
+                     saved
+                   )
                  )}
 
               {:error, reason} ->

@@ -384,16 +384,32 @@ before completion and the retained terminal and transcript afterwards.
 
 ## Serve a conversation over HTTP and SSE
 
+`Chat.SSE` is the candidate ExAgent conversation protocol for an application
+that owns its UI and wants a separate admission endpoint and a long-lived
+feed. Use AG-UI for an AG-UI client that expects a standard run stream with
+native tool parts and interrupts. Use the AI SDK encoder for `useChat` clients.
+[AG-UI recipe](#serve-ag-ui-from-phoenix) ·
+[AI SDK recipe](#encode-a-vercel-ai-sdk-stream)
+
 Add `{:plug, "~> 1.18"}` to a Plug application and forward from an authenticated
-route. The host's callback resolves the authorized conversation to a concrete
-owner PID on every request. Derive the namespace from the authenticated
-identity. Keep the host's CSRF protection on cookie-authenticated mutations.
+route. On every request the host resolves the authorized conversation to a
+concrete owner PID. Derive its namespace from the authenticated identity.
+Keep the host's CSRF protection on cookie-authenticated mutations.
 
 ```elixir
 forward "/api/chat",
   to: ExAgent.Chat.SSE,
-  init_opts: [authorize: &MyApp.ChatEndpoint.authorized_owner/1]
+  init_opts: [
+    authorize: &MyApp.ChatEndpoint.authorized_owner/1,
+    run_options: &MyApp.ChatEndpoint.turn_options/1
+  ]
 ```
+
+The optional `turn_options/1` callback takes the authorized connection and
+returns a keyword list with `:deps`, `:permissions` and optionally
+`child_events: :all`. Resolve the dependencies and permission policy from
+trusted request assigns. The JSON body supplies the prompt. A keyed retry
+uses the original turn options as part of its admission identity.
 
 Mint an admission key on the host before the first submission and return its
 encoded string to the client.
@@ -415,17 +431,31 @@ change until the key expires. A `delivery_unconfirmed` response carries the
 request ID. A cancellation response of `acknowledged` confirms receipt of the
 control call. A matching event can still report an uncertain effect.
 
-Apply a `snapshot` event as a replacement for the bounded transcript,
-current drafts, turns, approval summaries and the last turn's `failure`.
+Decode each `data` field as JSON and keep the last applied SSE `id`. Apply a
+`snapshot` as a replacement for the bounded transcript, eligible answer and
+commentary drafts, turns, approval summaries, deferrals, observed activities
+and the last turn's `failure`. C7 restores pending controls after owner
+replacement. The current owner keeps up to 256 activity summaries for its
+latest observed attempt, including through a replay gap.
 When an idle owner has a failed last turn, its chat status is `failed`.
 The diagnostic is also in `run_failed.error`. Keep any immediately shown
 prompt in local state keyed by the admitted run ID until history refreshes.
-The other events carry
-root deltas or status. A `cursor` event advances the position alone. The
-Plug acknowledges after writing the batch and recovers a snapshot on a
-gap. When the owner changes, reconnect through the same authorization
-callback. A stream disconnect leaves the turn running. The host controls
-admission, cancellation and review permissions through the route.
+
+Root deltas and status events include `run_id` and `request_id`.
+`approval_requested.pending` gives item IDs, call references, tool names,
+deferral kinds and any timer's UTC millisecond `wake_at`. The decision
+and deferred-result events carry the matching identifiers and disposition.
+The host reads full reviews from the authorized runtime and applies decisions
+and results through its application endpoints.
+
+For `activity`, upsert the nested `activity` by `kind` and `id` within the
+current attempt. Reset the list at `run_started`, which may carry an initial
+job activity. A new `snapshot` reconciles the entire list. A `cursor` event
+advances the position by itself. The Plug acknowledges a batch after writing
+it. A retained `Last-Event-ID` behind the head replays subsequent events
+before a fresh snapshot. A cursor at the head, expired or from a previous
+owner starts with a snapshot. Reconnect through the same authorized route.
+A disconnected stream leaves the turn running.
 
 ### Encode a Vercel AI SDK stream
 
@@ -434,15 +464,38 @@ For a single-turn UI response, take the authorized chat page before sending
 the turn, retain its cursor and use the returned `run_id`. Set the response
 headers with `Chat.AISDK.headers/0` and write the iodata from each
 `Chat.AISDK.push/2` in cursor order. End after `Chat.AISDK.finished?/1`.
-Narration arrives through transient `data-exagent-commentary` parts. Keep
-their IDs for this turn if you append deltas in `onData`. During a full
-`resumeStream()` replay, append a delta only when its ID is new.
-`data-exagent-status` carries reviews, pause and cancellation status.
-A confirmed success delivers the accepted answer, including a structured
-value as JSON text. The host's transport can use the Plug for admission,
-receipts and cancellation. Start a fresh SDK stream at the beginning of
-the selected turn. The conversation stream's `Last-Event-ID` is used
-with the native SSE feed.
+A confirmed success replaces provisional text with the accepted answer,
+including a structured value as JSON text, while preserving completed
+tool parts and reasoning summaries. Set `reasoning: redactor` in
+`Chat.AISDK.new/3` to show reviewed provider summaries on unguarded turns.
+Raw thinking remains private. Narration uses transient
+`data-exagent-commentary` parts. Deduplicate accumulated narration by the
+part ID on a full `resumeStream()` replay.
+
+Tool parts use the Server call reference for `toolCallId`. The encoder
+sends validated inputs atomically as `tool-input-available`. Provider
+input fragments lack the admitted call identity and stay private.
+The tool output uses the public event projection. It includes JSON
+`null` and `toolMetadata.exagent.contentWithheld` when a successful
+result's content is withheld. Execution stays on the Server. Use
+`message.metadata.exagent` for the Server run and request IDs, terminal
+status and qualified accounting. For a confirmed server cancellation,
+read the status there or in `data-exagent-status`. The SDK's
+`onFinish.isAbort` reports a local request abort.
+
+Native approval requests use the C7 approval ID and a tool part with
+null input until admission. Read review details through the authorized
+host. Apply decisions with `Server.decide/4` and resume with the resulting
+reference. After a confirmed pause, start a fresh SDK stream for the next
+attempt using the same root run ID. Include retained decisions and
+deferral receipts since the previous pause. An approved or denied
+decision reconstructs its native approval before emitting the response.
+An immediate permission denial uses a tool error with ExAgent status
+`denied`. The SDK's native denied output requires a review decision.
+An approved edit carries the validated edited input when execution starts
+and reports the edit in `data-exagent-status`. Cancellation, expiry, timer,
+input and other deferrals also use status data. Only C7 commits the
+decisions and effects.
 [AI SDK 7 stream protocol](https://ai-sdk.dev/docs/ai-sdk-ui/stream-protocol)
 
 #### Admit and resume with useChat
@@ -499,10 +552,12 @@ For `GET /api/chats/:id/stream`, authorize again and resolve the current
 owner. Read `Server.turns/2`. Return `204 No Content` when no turn is
 running. For a running turn, load an authorized chat page to initialize
 `Chat.AISDK.new/2` with its run ID. Attach to demand delivery, then read
-the buffer from `nil` using `Server.events_since/3`. Check that the selected
-turn's `:run_started` is retained before sending SSE headers. Follow the
-ordered events, applying `Chat.AISDK.push/2` and acknowledging each written
-batch until the stream finishes or the client disconnects.
+the selected attempt from `Server.events_since/3`. Check that its
+`:run_started` is retained before sending SSE headers. Start at the
+attempt boundary, including any preceding C7 review events on that owner.
+Replay it in full for the SDK client. Follow the ordered events and
+acknowledge each written batch until the stream finishes or the client
+disconnects.
 
 If the beginning aged out of the buffer or the replay cursor expires, tell
 the client to refresh its chat snapshot. Before sending SSE headers, return

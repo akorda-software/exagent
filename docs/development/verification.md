@@ -394,6 +394,21 @@ home, sin `/run` y con el entorno vacío. `--servers <dir>` reutiliza una
 preparación sin red. Ninguno lee `.env` ni credenciales. Los dos READMEs listan
 los oráculos.
 
+**Chat AI SDK.** El arnés usa `DefaultChatTransport` y `AbstractChat` de
+`ai@7.0.183` en Node 22 o superior. Verifica el procesamiento del stream
+fragmentado, la validación del mensaje serializado, los estados de tool y
+aprobación y el replay de la respuesta.
+El gate offline `bin/check` ejecuta las regresiones Elixir. Ejecuta también
+el cliente oficial con el arnés del checkout.
+
+```bash
+fixtures=$(mktemp -d)
+EXAGENT_OFFLINE=1 EXAGENT_AI_SDK_FIXTURES_DIR="$fixtures" MIX_ENV=test \
+  mix test test/exagent/chat_ai_sdk_test.exs --warnings-as-errors
+npm ci --prefix test/support/chat_ai_sdk --ignore-scripts --no-audit --no-fund
+node test/support/chat_ai_sdk/verify.mjs "$fixtures"
+```
+
 **PostgreSQL.** `test/support/postgres_acceptance/run.py` crea un cluster nativo
 propio con socket privado y TCP desactivado; `--list` no arranca nada.
 `--execute --project <checkout-aislado> --pg-bin <bin>` ejecuta las fases; su

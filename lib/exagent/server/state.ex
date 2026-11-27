@@ -61,6 +61,8 @@ defmodule ExAgent.Server.State do
             stopped?: false,
             observability: nil,
             # bounded replay buffer of published events (nil when disabled)
+            activity_run_id: nil,
+            activities: [],
             event_buffer: nil,
             events: Buffer.empty(),
             event_count: 0,

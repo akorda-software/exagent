@@ -26,11 +26,11 @@ defmodule ExAgent.Chat do
 
   Row updates can be applied directly to a UI stream. They carry stable history
   offsets within the current revision. `activities` holds up to 256 status
-  records from replay of the most recent root attempt, with identifiers for
+  records from the current owner for the most recent root attempt, with identifiers for
   delegated runs and background jobs. Entries are newest first by activity
   event. An open child without a known outcome becomes `:unknown` when the
-  root attempt ends. Activity from replay resets on a new attempt or a history
-  page beyond the current cursor. The caller owns authorization, subscriptions
+  root attempt ends. Activity resets on a new attempt and is included in
+  chat history pages. The caller owns authorization, subscriptions
   and batch acknowledgements.
 
   When a root turn fails, `failure` holds its run ID and public diagnostic.
@@ -188,11 +188,7 @@ defmodule ExAgent.Chat do
         blocked: blockage(chat, page),
         cancellation: if(chat.emitter_id == page.emitter_id, do: chat.cancellation),
         failure: failure,
-        activities:
-          if(chat.emitter_id == page.emitter_id and chat.cursor == page.event_cursor,
-            do: chat.activities,
-            else: []
-          ),
+        activities: page_activities(chat, page),
         answer_draft: restore_draft(page, :draft),
         commentary_draft: restore_draft(page, :commentary)
     }
@@ -525,6 +521,16 @@ defmodule ExAgent.Chat do
   defp drop_turn(chat, id), do: %{chat | turns: Enum.reject(chat.turns, &(&1.run_id == id))}
 
   defp clear_drafts(chat), do: %{chat | answer_draft: %Draft{}, commentary_draft: %Draft{}}
+
+  defp page_activities(_chat, %{activities: activities}), do: activities
+
+  defp page_activities(%{emitter_id: emitter, cursor: cursor, activities: activities}, %{
+         emitter_id: emitter,
+         event_cursor: cursor
+       }),
+       do: activities
+
+  defp page_activities(_chat, _page), do: []
 
   defp restore_draft(%{status: :running, output_guarded?: guarded?} = page, key) do
     if Draft.visible?(guarded?, page), do: page_draft(page[key]), else: %Draft{}

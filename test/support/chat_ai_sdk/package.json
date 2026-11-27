@@ -1,0 +1,7 @@
+{
+  "name": "exagent-chat-ai-sdk-interop",
+  "private": true,
+  "dependencies": {
+    "ai": "7.0.183"
+  }
+}

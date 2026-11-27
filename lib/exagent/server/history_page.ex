@@ -175,7 +175,11 @@ defmodule ExAgent.Server.HistoryPage do
         }
 
         page =
-          if opts.projection == :chat, do: Map.put(page, :failure, state.last_failure), else: page
+          if opts.projection == :chat do
+            Map.merge(page, %{failure: state.last_failure, activities: state.activities})
+          else
+            page
+          end
 
         page =
           if opts.projection == :chat or opts.include_draft do

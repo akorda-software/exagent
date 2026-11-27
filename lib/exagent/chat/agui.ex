@@ -49,11 +49,9 @@ defmodule ExAgent.Chat.AGUI do
   """
 
   alias ExAgent.{Chat, Event, Options}
-  alias ExAgent.Chat.Activity
+  alias ExAgent.Chat.{Activity, Reasoning}
 
   @protocol_version "1.0"
-  @reasoning_input_bytes 65_536
-  @reasoning_output_bytes 4096
   @enforce_keys [:chat, :server_run_id, :ids]
   defstruct [
     :chat,
@@ -200,7 +198,7 @@ defmodule ExAgent.Chat.AGUI do
          }
        )
        when is_function(redact, 2) and is_list(items) do
-    case reviewed_summary(redact, items) do
+    case Reasoning.summary(items, redact) do
       nil -> {state, []}
       text -> {state, reasoning_events(message_id(state, "reasoning", seq), text)}
     end
@@ -374,33 +372,6 @@ defmodule ExAgent.Chat.AGUI do
   end
 
   defp encode(state, _event), do: {state, []}
-
-  defp reviewed_summary(redact, items) do
-    fragments =
-      for %{"kind" => "responses_reasoning", "summary" => parts} <- items,
-          is_list(parts),
-          %{"type" => "summary_text", "text" => text} <- parts,
-          is_binary(text) and text != "",
-          do: text
-
-    summary = Enum.intersperse(fragments, "\n\n")
-
-    with size when size in 1..@reasoning_input_bytes <- IO.iodata_length(summary),
-         text = IO.iodata_to_binary(summary),
-         true <- String.valid?(text),
-         {:ok, safe} when is_binary(safe) and byte_size(safe) in 1..@reasoning_output_bytes <-
-           redact.(:reasoning_summary, text),
-         true <- String.valid?(safe),
-         {:ok, json} when byte_size(json) <= @reasoning_output_bytes <- Jason.encode(safe) do
-      safe
-    else
-      _ -> nil
-    end
-  rescue
-    _ -> nil
-  catch
-    _, _ -> nil
-  end
 
   defp reasoning_events(id, text) do
     [

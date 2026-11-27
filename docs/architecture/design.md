@@ -1569,14 +1569,25 @@ generado muestra texto escapado y campos primitivos, valida con el esquema
 del peer y confirma el envío y su entrega por Oban en una transacción. Una
 diferida externa muestra su estado de espera.
 
-El Plug opcional `Chat.SSE` autoriza cada petición con un callback del host.
-El cursor HTTP identifica la posición del dueño. Un hueco reconstruye
-la vista con el historial aceptado. Los acuses de demanda siguen a una
-escritura completa de las páginas. El GET de streaming solo proyecta
-contenido de chat. El POST usa la clave de admisión serializada y el
-DELETE cancela por ID de turno. `Chat.AISDK` codifica un run raíz desde el
-inicio según UI Message Stream v1 de AI SDK 7. El host conecta el encoder
-a su transporte.
+El Plug opcional `Chat.SSE` ofrece el protocolo candidato de conversación.
+El GET entrega el historial aceptado y los borradores elegibles, las
+aprobaciones, las diferidas y la actividad observada. `Last-Event-ID`
+reanuda el replay retenido por el dueño. Un hueco o un cambio de emisor
+reconstruye la vista. Los acuses de demanda siguen a la escritura de las
+páginas. El POST usa la clave de admisión serializada y las dependencias,
+permisos y visibilidad de hijos que el host resuelve por turno. El DELETE
+cancela por ID de turno. El host autoriza cada petición y gestiona los
+controles C7.
+
+`Chat.AISDK` codifica un intento raíz en UI Message Stream v1 de AI SDK 7.
+El texto provisional ocupa el paso que se puede resetear. Los resultados
+de tools y los resúmenes revisados permanecen en el mensaje. Las tools
+usan su `call_ref` y publican argumentos admitidos. Las aprobaciones y
+decisiones confirmadas usan partes nativas donde cabe el contrato del SDK.
+Las esperas del host llevan su estado. El terminal publica el resultado
+aceptado y sus metadatos cualificados. El host conecta el encoder a su
+transporte.
+[Receta HTTP](../guides/recipes/framework-integrations.md#serve-a-conversation-over-http-and-sse)
 
 `Chat.AGUI` codifica un intento raíz en AG-UI 1.0. Distingue el
 ID de run del Server del ID de cada intento en el protocolo. Cada encoder
@@ -1600,7 +1611,7 @@ se aparcan como diferidas externas. El host decide
 qué datos de aplicación del cliente recibe mediante una lista explícita.
 [Receta Phoenix](../guides/recipes/framework-integrations.md#serve-ag-ui-from-phoenix)
 
-`Chat.activities` y AG-UI proyectan hasta 256 actividades del intento
+`Chat.activities`, SSE y AG-UI proyectan hasta 256 actividades del intento
 observado. `child_events: :all` aporta la identidad de los hijos de
 `run_child/4` y el ciclo de vida de los delegados Frame3. El Server añade
 su estado terminal si lo observó. Frame3 publica el inicio y cierre de
@@ -1610,12 +1621,14 @@ envío de las tools volátiles y el `JobNotice` terminal del host. AG-UI aplica
 snapshots y parches por ID de actividad. Un aviso posterior reemplaza la
 actividad del mismo Job. El snapshot de un hijo reanudado reemplaza su
 actividad pausada usando el ID del hijo que conserva el diario.
-La opción `:reasoning` exige un redactor explícito y proyecta resúmenes
+En AG-UI y AI SDK, la opción `:reasoning` exige un redactor explícito y proyecta resúmenes
 identificados del proveedor en turnos sin guardrail de salida, con
 límites de entrada y de salida como en trazas.
-Una página `projection: :chat` incluye el ID del run activo para seguir
-sus eventos desde el cursor de la página. Los borradores de respuesta y
-narración elegibles se restauran con `include_draft: true`.
+Una página `projection: :chat` incluye el ID del run activo y la vista
+acotada de actividades del dueño en el cursor de la página. Esta vista
+se conserva durante la vida del emisor aunque se purgue el buffer.
+Los borradores de respuesta y narración elegibles se restauran con
+`include_draft: true`.
 
 El constructor de Conversations valida el nombre registrado local y la
 factoría `:server` en el llamante mediante `ArgumentError`.
@@ -1840,8 +1853,8 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   público del último turno fallido durante la vida del dueño. La vista usa
   `:failed` si el dueño está ocioso y limpia ese estado al iniciar otro turno.
   Las filas del prompt proceden del historial que confirma el dueño.
-  AI SDK 7 abre un step explícito, reemplaza su borrador con `reset-step` y
-  asigna el cursor de evento a cada parte transitoria de narración.
+  AI SDK 7 aísla su borrador en un step para reemplazarlo con `reset-step`
+  y asigna el cursor de evento a cada parte transitoria de narración.
   Las dos respuestas SSE deshabilitan buffering en nginx.
 - *Persistencia.* `health.persistence` y `payload.persistence` tienen una sola forma en Server y Session:
   `%{mode: :disabled | :snapshot | :atomic, status: :confirmed | :unconfirmed, revision, error}`. La operación
@@ -4073,6 +4086,29 @@ Reabrir uno exige una entrada en el registro de decisiones.
   con Nx 0.5.0 y 1.1.0. `without_nx.exs` compila el núcleo sin Nx y prueba
   el error de configuración. Bumblebee queda documentado como receta para
   el host.
+
+### 2026-11-27 — Contratos candidatos de SSE y AI SDK (ola 36)
+
+- **Problema.** SSE omitía las opciones del host por turno, las diferidas
+  y la actividad. La solicitud de aprobación perdía sus identificadores.
+  AI SDK omitía tools, aprobaciones y resúmenes. Su `reset-step` borra
+  todas las partes del paso en el cliente oficial.
+- **Decisión.** Las páginas recuperan borradores y actividad acotada al
+  cursor del dueño. SSE publica controles por ID. AI SDK aísla el texto
+  provisional y proyecta tools, revisiones y errores tipados. La
+  reconstrucción de una decisión crea antes la invocación y la solicitud
+  que el parser exige.
+- **Alternativa.** AG-UI cubre el cliente de ese estándar con un intento
+  e interrupts. El feed SSE de conversación y el cliente `useChat`
+  necesitan sus propios formatos y fronteras de reanudación.
+- **Impacto.** Los dos contratos siguen siendo candidatos. Los snapshots
+  y las partes SDK incorporan campos y tipos. El host conserva la
+  autoridad de C7 y la confirmación de sus efectos.
+  [Migración](../guides/migration.md#consume-the-candidate-chat-streams)
+- **Evidencia.** Regresiones con ETS y PostgreSQL reabren el dueño,
+  restauran la bandeja y leen borradores antes del terminal. El
+  cliente oficial `ai@7.0.183` procesa once secuencias, con replay,
+  tools simultáneas, guardas y decisiones C7.
 
 ### 2026-11-27 — Reversión generada y validación de configuración (ola 35)
 

@@ -201,6 +201,23 @@ Attach a complete estimated cost to TestModel's generated or scripted
 replies when exercising a spend budget.
 [TestModel settlement example](testing.md#settle-a-development-budget)
 
+### Consume the candidate chat streams
+
+For the conversation SSE endpoint, configure the optional `:run_options`
+callback to set dependencies and permissions from trusted request assigns.
+Apply the `deferrals` and `activities` arrays on `snapshot` and upsert live
+`activity` by kind and ID. Use `approval_requested.pending` for the
+public review identifiers. Fetch review details and submit C7 decisions
+in the authorized host.
+
+For AI SDK 7, render dynamic tool parts and read the outcome in
+`message.metadata.exagent`. Continue handling `data-exagent-status` for
+host-owned waits and cancellation. Replay the chosen attempt from its
+beginning, using retained control events after the previous C7 pause for
+a resumed attempt. The native tool approval view uses the Server IDs.
+The host continues to own review and effect admission.
+[HTTP and AI SDK recipes](recipes/framework-integrations.md#serve-a-conversation-over-http-and-sse)
+
 ### Adopt the AG-UI encoder
 
 Use candidate `ExAgent.Chat.AGUI` to project an ordered root Server

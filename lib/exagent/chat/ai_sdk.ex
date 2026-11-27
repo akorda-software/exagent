@@ -5,51 +5,75 @@ defmodule ExAgent.Chat.AISDK do
 
   **Stability — Candidate.**
 
-  Start an encoder for one run with `new/2`, using a chat view initialized
-  from an authorized history page. Write `headers/0` on the response and
-  feed ordered Server events to `push/2`. Write the returned iodata and
-  stop at `finished?`. Start the consumer at the beginning of the run's
-  stream (including on full replay), so it receives the message and text
-  start parts. The host supplies the HTTP transport.
+  Start an encoder for one root attempt with `new/3`, using an authorized chat
+  view. Write `headers/0` on the response and feed ordered Server events to
+  `push/2` until `finished?/1`. Start at the beginning of the attempt on both
+  initial delivery and replay. For a resumed C7 attempt, include the review
+  decisions and deferred-result receipts observed after the preceding pause.
+  The assistant message ID is the Server run ID in every attempt.
 
   The encoder streams root answer text and sends narration through the
   transient `data-exagent-commentary` part. Its ID is the Server event cursor.
   A client accumulating `onData` deltas can use that ID to deduplicate a full
   replay. Protected drafts are hidden.
-  A confirmed terminal replaces provisional text with the accepted output.
-  Approval, pause and cancellation uncertainty are status data parts.
-  The host owns turn admission, approval and cancellation.
+  The encoder replaces provisional text with the accepted output and keeps
+  tool and reasoning parts. Tools use stable Server call references. A review
+  can create a tool part with withheld input before execution. The encoder
+  also sends `data-exagent-status` for C7 controls and cancellation.
+  The host owns HTTP, admission, review, tool execution and cancellation.
 
   See the [AI SDK stream protocol](https://ai-sdk.dev/docs/ai-sdk-ui/stream-protocol).
   """
 
   alias ExAgent.{Chat, Event, Options, Server}
+  alias ExAgent.Chat.AISDK.ToolParts
+  alias ExAgent.Chat.Reasoning
+  alias ExAgent.Continuation.Record
 
   @enforce_keys [:chat, :run_id]
-  defstruct [:chat, :run_id, :last_seq, started?: false, text_open?: false, finished?: false]
+  defstruct [
+    :chat,
+    :run_id,
+    :request_id,
+    :last_seq,
+    :step,
+    reasoning: false,
+    tools: %ToolParts{},
+    started?: false,
+    finished?: false
+  ]
 
-  @opaque t :: %__MODULE__{
-            chat: Chat.t(),
-            run_id: String.t(),
-            last_seq: non_neg_integer() | nil,
-            started?: boolean(),
-            text_open?: boolean(),
-            finished?: boolean()
-          }
+  @opaque t :: %__MODULE__{}
 
-  @doc "Initialize a stream for one root turn of the observed owner."
-  @spec new(Chat.t(), String.t()) :: t()
-  def new(%Chat{} = chat, run_id) do
-    Options.check!(is_binary(chat.emitter_id), "Chat.AISDK.new", :chat, "an initialized chat")
+  @doc """
+  Initialize a stream for one root attempt of the observed owner.
+
+  `:reasoning` defaults to `false`. Pass a redactor
+  `fn :reasoning_summary, text -> {:ok, reviewed_text} | :drop end` for
+  bounded provider summaries on unguarded turns. The UTF-8 result must
+  fit 4096 bytes as JSON.
+  """
+  @spec new(Chat.t(), String.t(), keyword()) :: t()
+  def new(%Chat{} = chat, run_id, opts \\ []) do
+    label = "Chat.AISDK.new"
+    opts = Options.validate!(opts, label, reasoning: false)
+    Options.check!(is_binary(chat.emitter_id), label, :chat, "an initialized chat")
 
     Options.check!(
       is_binary(run_id) and run_id != "" and String.valid?(run_id),
-      "Chat.AISDK.new",
+      label,
       :run_id,
       "a nonempty UTF-8 string"
     )
 
-    %__MODULE__{chat: Chat.source(chat), run_id: run_id}
+    Options.check!(
+      opts[:reasoning] == false or is_function(opts[:reasoning], 2),
+      label,
+      :reasoning,
+      "false or a two-argument redactor"
+    )
+
+    %__MODULE__{chat: Chat.source(chat), run_id: run_id, reasoning: opts[:reasoning]}
   end
 
   @doc "Response headers for the UI Message Stream Protocol."
@@ -79,7 +103,7 @@ defmodule ExAgent.Chat.AISDK do
         Server.regenerate(source, opts)
 
       id ->
-        if ExAgent.Continuation.Record.text?(id),
+        if Record.text?(id),
           do: Server.regenerate(source, Keyword.put_new(opts, :at, id)),
           else: {:error, :invalid_regeneration_request}
     end
@@ -96,7 +120,8 @@ defmodule ExAgent.Chat.AISDK do
   def push(%__MODULE__{run_id: id, finished?: false} = state, %Event{run_id: id} = event) do
     if Chat.root_event?(state.chat, event) and
          (is_nil(state.last_seq) or event.seq > state.last_seq) do
-      encode(%{state | last_seq: event.seq}, event)
+      request_id = state.request_id || event.request_id
+      encode(%{state | last_seq: event.seq, request_id: request_id}, event)
     else
       {state, []}
     end
@@ -106,6 +131,12 @@ defmodule ExAgent.Chat.AISDK do
 
   defp encode(state, %Event{type: :run_started}), do: start(state)
 
+  defp encode(state, %Event{type: :run_step_started}), do: open_step(state)
+
+  defp encode(state, %Event{type: :run_step_finished, payload: %{outcome: outcome}})
+       when outcome in [:continued, :retry],
+       do: close_step(state)
+
   defp encode(state, %Event{type: type} = event) when type in [:text_delta, :commentary_delta] do
     case Chat.delta(state.chat, event) do
       {:answer, text} -> text_delta(state, text)
@@ -114,60 +145,88 @@ defmodule ExAgent.Chat.AISDK do
     end
   end
 
-  defp encode(state, %Event{type: :approval_requested, payload: payload}) do
-    pending =
-      Enum.map(
-        payload[:pending] || [],
-        &Map.take(&1, [:kind, :id, :tool, :deferral_kind, :wake_at])
-      )
+  defp encode(
+         %{reasoning: redact, chat: %{guarded?: false}} = state,
+         %Event{
+           type: :model_response,
+           seq: seq,
+           payload: %{response: %{"continuation" => %{"reasoning" => items}}}
+         }
+       )
+       when is_function(redact, 2) and is_list(items) do
+    case Reasoning.summary(items, redact) do
+      nil ->
+        {state, []}
 
-    data(state, "status", %{status: :approval_requested, pending: pending})
+      text ->
+        id = "#{state.run_id}:reasoning:#{seq}"
+
+        content(state, [
+          %{type: "reasoning-start", id: id},
+          %{type: "reasoning-delta", id: id, delta: text},
+          %{type: "reasoning-end", id: id}
+        ])
+    end
   end
 
   defp encode(state, %Event{type: :run_finished, payload: payload}) do
     case accepted_text(payload) do
       {:ok, text} ->
-        finish(state, [final_text(state, text), finish_step(), frame(%{type: "finish"})])
+        finish(state, :succeeded, "stop", payload, final_text(state, text))
 
       _ ->
-        fail(state)
+        fail(state, payload)
     end
   end
 
-  defp encode(state, %Event{type: :run_paused}) do
-    finish(state, [
-      data_frame("status", %{status: :paused}),
-      finish_step(),
-      frame(%{type: "finish", finishReason: "tool-calls"})
-    ])
+  defp encode(state, %Event{type: :run_paused, payload: payload}) do
+    case payload do
+      %{status: :paused, persistence: %{status: :confirmed}} ->
+        reason = if state.tools.approval_requested?, do: "tool-calls", else: "interrupted"
+        finish(state, :paused, reason, payload, data_frame("status", %{status: :paused}))
+
+      _ ->
+        fail(state, payload)
+    end
   end
 
-  defp encode(state, %Event{type: :run_failed}), do: fail(state)
+  defp encode(state, %Event{type: :run_failed, payload: payload}), do: fail(state, payload)
 
   defp encode(state, %Event{type: :server_request_cancelled, payload: payload}) do
     case Chat.cancellation_confirmation(payload) do
       status when status in [:cancelled_before_start, :cancelled] ->
-        finish(state, [
+        finish(
+          state,
+          status,
+          nil,
+          payload,
           data_frame("status", %{status: status}),
           frame(%{type: "abort", reason: "Cancelled"})
-        ])
+        )
 
       :uncertain ->
-        finish(state, [
-          data_frame("status", %{status: :uncertain}),
-          finish_step(),
-          frame(%{type: "finish"})
-        ])
+        finish(
+          state,
+          :uncertain,
+          "interrupted",
+          payload,
+          data_frame("status", %{status: :uncertain})
+        )
 
       nil ->
         data(state, "status", %{status: :cancellation_unconfirmed})
     end
   end
 
-  defp encode(state, _event), do: {state, []}
+  defp encode(state, event) do
+    {tools, parts} = ToolParts.push(state.tools, event)
+    content(%{state | tools: tools}, parts)
+  end
 
   defp accepted_text(%{status: :succeeded, persistence: %{status: :confirmed}, output_text: text})
-       when is_binary(text), do: {:ok, text}
+       when is_binary(text) do
+    if String.valid?(text), do: {:ok, text}, else: :error
+  end
 
   defp accepted_text(%{
          status: :succeeded,
@@ -185,20 +244,51 @@ defmodule ExAgent.Chat.AISDK do
 
   defp start(%{started?: true} = state), do: {state, []}
 
-  defp start(state),
-    do:
-      {%{state | started?: true},
-       [frame(%{type: "start", messageId: state.run_id}), frame(%{type: "start-step"})]}
+  defp start(state) do
+    message = %{type: "start", messageId: state.run_id, messageMetadata: metadata(state, %{})}
+    {%{state | started?: true}, frame(message)}
+  end
+
+  defp open_step(%{step: nil} = state) do
+    {state, start} = start(state)
+    {%{state | step: :empty}, [start, frame(%{type: "start-step"})]}
+  end
+
+  defp open_step(state), do: {state, []}
+
+  defp close_step(%{step: nil} = state), do: {state, []}
+
+  defp close_step(state) do
+    {%{state | step: nil}, [reset_draft(state), finish_step()]}
+  end
+
+  # reset-step removes every part in the current SDK step. Keep provisional
+  # text in a step of its own so clearing it preserves earlier tool results.
+  defp content(state, []), do: {state, []}
+
+  defp content(state, parts) do
+    {state, start} = open_step(state)
+    {%{state | step: :content}, [start, reset_draft(state), Enum.map(parts, &frame/1)]}
+  end
+
+  defp reset_draft(%{step: :draft}), do: frame(%{type: "reset-step"})
+  defp reset_draft(_state), do: []
+  defp finish_step, do: frame(%{type: "finish-step"})
 
   defp text_delta(state, ""), do: {state, []}
 
   defp text_delta(state, text) do
-    {state, start} = start(state)
-    id = text_id(state)
-    open = if state.text_open?, do: [], else: frame(%{type: "text-start", id: id})
+    if String.valid?(text) do
+      {state, boundary} = if state.step == :content, do: close_step(state), else: {state, []}
+      {state, start} = open_step(state)
+      id = text_id(state)
+      open = if state.step == :draft, do: [], else: frame(%{type: "text-start", id: id})
 
-    {%{state | text_open?: true},
-     [start, open, frame(%{type: "text-delta", id: id, delta: text})]}
+      {%{state | step: :draft},
+       [boundary, start, open, frame(%{type: "text-delta", id: id, delta: text})]}
+    else
+      {state, []}
+    end
   end
 
   defp final_text(state, text) do
@@ -212,7 +302,7 @@ defmodule ExAgent.Chat.AISDK do
   end
 
   defp data(state, part, data, id \\ nil) do
-    {state, start} = start(state)
+    {state, start} = open_step(state)
     {state, [start, data_frame(part, data, id)]}
   end
 
@@ -221,21 +311,62 @@ defmodule ExAgent.Chat.AISDK do
     frame(if(id, do: Map.put(payload, :id, id), else: payload))
   end
 
-  defp finish_step, do: frame(%{type: "finish-step"})
-
-  defp fail(state),
-    do:
-      finish(
-        state,
-        frame(%{type: "error", errorText: "The run did not return an accepted answer."})
-      )
-
-  defp finish(state, terminal) do
-    {state, start} = start(state)
-    reset = if state.text_open?, do: frame(%{type: "reset-step"}), else: []
-    {%{state | finished?: true, text_open?: false}, [start, reset, terminal, "data: [DONE]\n\n"]}
+  defp fail(state, payload) do
+    error = frame(%{type: "error", errorText: "The run did not return an accepted answer."})
+    finish(state, :failed, "error", payload[:partial] || %{}, [], error)
   end
 
+  defp finish(state, status, reason, payload, parts, after_finish \\ []) do
+    {state, start} = open_step(state)
+    {state, decisions} = content(state, ToolParts.finish(state.tools))
+    terminal = %{type: "finish", messageMetadata: metadata(state, payload, status)}
+    terminal = if reason, do: Map.put(terminal, :finishReason, reason), else: terminal
+
+    # Write the draft reset before the accepted part. An error ends SDK
+    # consumption, so its finish metadata must already have been applied.
+    {%{state | finished?: true, step: nil, tools: %ToolParts{}},
+     [
+       start,
+       decisions,
+       reset_draft(state),
+       parts,
+       finish_step(),
+       frame(terminal),
+       after_finish,
+       "data: [DONE]\n\n"
+     ]}
+  end
+
+  defp metadata(state, payload, status \\ nil) do
+    data =
+      payload
+      |> Map.take([
+        :usage_status,
+        :cost_status,
+        :request_count,
+        :tool_calls,
+        :output_kind,
+        :run_step
+      ])
+      |> Map.put(:run_id, state.run_id)
+      |> optional(:request_id, state.request_id)
+      |> optional(:status, status)
+
+    data =
+      if payload[:usage_status] in [:complete, :partial],
+        do: optional(data, :usage, payload[:usage]),
+        else: data
+
+    data =
+      if payload[:cost_status] == :known,
+        do: optional(data, :cost_cents, payload[:cost_cents]),
+        else: data
+
+    %{exagent: data}
+  end
+
+  defp optional(map, _key, nil), do: map
+  defp optional(map, key, value), do: Map.put(map, key, value)
   defp frame(part), do: ["data: ", Jason.encode!(part), "\n\n"]
   defp text_id(state), do: state.run_id <> ":text"
 end

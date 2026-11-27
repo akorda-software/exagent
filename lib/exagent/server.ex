@@ -597,7 +597,9 @@ defmodule ExAgent.Server do
   row and expire old cursors.
   The `:chat` projection returns `{:job_notice, %ExAgent.Message.Part.JobNotice{}}`
   for host activity and a `:failure` field with the owner's last turn
-  diagnostic. The page reports the owner, event cursor and status at the same instant.
+  diagnostic. The candidate chat projection also carries bounded `:activities`
+  observed by this owner for its latest root attempt. The page reports this
+  state and the event cursor at the same instant.
 
   The page includes `:active_run_id` for `projection: :chat` or
   `include_draft: true`. Its value is the active root run's ID while running

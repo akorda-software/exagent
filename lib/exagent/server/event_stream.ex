@@ -3,7 +3,8 @@ defmodule ExAgent.Server.EventStream do
 
   require Logger
 
-  alias ExAgent.{Event, PubSub, RunEvent}
+  alias ExAgent.{Chat, Event, PubSub, Retention, RunEvent}
+  alias ExAgent.Chat.Activity
   alias ExAgent.Event.Buffer
   alias ExAgent.Server.{Draft, Lifecycle}
 
@@ -124,6 +125,7 @@ defmodule ExAgent.Server.EventStream do
 
     %{state | seq: seq}
     |> remember_draft(event)
+    |> remember_activity(event)
     |> Buffer.push(event)
     |> notify_readers()
   end
@@ -155,6 +157,41 @@ defmodule ExAgent.Server.EventStream do
   end
 
   defp remember_draft(state, _event), do: state
+
+  defp remember_activity(%{event_buffer: nil} = state, _event), do: state
+
+  defp remember_activity(
+         state,
+         %Event{type: :run_started, run_id: id, root_run_id: id, parent_run_id: nil} = event
+       ) do
+    observe_activity(%{state | activity_run_id: id, activities: []}, event)
+  end
+
+  defp remember_activity(
+         %{activity_run_id: id} = state,
+         %Event{root_run_id: id, run_id: id, type: type} = event
+       )
+       when type in [:run_finished, :run_paused, :run_failed, :server_request_cancelled] do
+    if type != :server_request_cancelled or
+         Chat.cancellation_confirmation(event.payload) in [:cancelled, :uncertain] do
+      {activities, _} = Activity.close_children(state.activities)
+      %{state | activities: activities}
+    else
+      state
+    end
+  end
+
+  defp remember_activity(%{activity_run_id: id} = state, %Event{root_run_id: id} = event)
+       when is_binary(id) and event.type in [:run_started, :child_run_stopped, :job_started],
+       do: observe_activity(state, event)
+
+  defp remember_activity(state, _event), do: state
+
+  defp observe_activity(state, event) do
+    activity = event |> Activity.from_event() |> Retention.detach_slices()
+    {activities, _} = Activity.observe(state.activities, activity)
+    %{state | activities: activities}
+  end
 
   defp attach_reader(state, pid, :demand) do
     if Map.has_key?(state.event_readers, pid) do

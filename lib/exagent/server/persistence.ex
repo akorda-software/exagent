@@ -83,6 +83,8 @@ defmodule ExAgent.Server.Persistence do
       | history: [],
         history_index: HistoryPage.new([]),
         last_failure: nil,
+        activity_run_id: nil,
+        activities: [],
         usage: Usage.sum([]),
         output_guarded?: state.definition_output_guarded?
     }

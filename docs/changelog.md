@@ -17,6 +17,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   tool rounds for persisted approvals and recovery.
   [Migration](guides/migration.md#set-tool-heap-thresholds-and-adopt-code-mode)
 
+- Candidate `Chat.SSE` accepts host-owned turn dependencies and permissions.
+  Snapshots restore eligible drafts, C7 controls and observed activity.
+  Replay carries public approval, deferral and activity identifiers.
+  Candidate `Chat.AISDK` adds native tool and approval parts, opt-in
+  reviewed reasoning, finish reasons and qualified message metadata.
+  The replay window is one attempt, including its retained C7 decisions.
+  [Migration](guides/migration.md#consume-the-candidate-chat-streams)
+
 - `mix exagent.upgrade` pins rollback to the prior unified version found in
   the selected Repo's migration files. An upgrade from 2.x rolls back to 0
   and preserves the legacy tables. Check the pin in any pending migration

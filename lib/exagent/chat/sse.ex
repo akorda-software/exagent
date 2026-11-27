@@ -16,14 +16,23 @@ if Code.ensure_loaded?(Plug.Conn) do
         Pass the original `Idempotency-Key` header on each retry. Mint it
         with `ExAgent.Server.new_admission_key/0` and
         `ExAgent.Server.encode_admission_key/1` in the host before submission.
+        The optional `:run_options` callback receives the authorized
+        connection after key and prompt validation. Return server-side
+        `:deps`, `:permissions` and optionally `:child_events` for this turn.
       * GET with `Idempotency-Key` reads that turn's admission receipt as JSON.
       * DELETE with a `run_id` query parameter asks the owner to cancel that
         turn. The JSON response reports whether the call was acknowledged.
         Read the matching event or receipt for the turn outcome.
 
     The stream sends `snapshot` on initial connection, replay gaps and
-    changes to transcript or controls. A snapshot replaces the view. Other
-    event names correspond to root Server events with a restricted payload.
+    changes to transcript or controls. A snapshot replaces the view, including
+    C7 approval and deferral summaries, observed activities and eligible drafts.
+    A retained cursor behind the head replays subsequent events before a
+    replacement snapshot. A cursor at the head starts with that snapshot.
+    Root Server events carry a restricted payload. An `activity` event upserts a
+    child or job by kind and ID, and a root `run_started` resets the list and
+    can carry the initial job activity. The host authorizes and submits C7
+    decisions or deferred results through its application endpoints.
     A `cursor` event can advance the resume position without changing the view.
     The plug ends the connection on owner loss, write failure or
     `:stream_timeout` (default five minutes). Clients can reconnect to the
@@ -37,7 +46,7 @@ if Code.ensure_loaded?(Plug.Conn) do
     @behaviour Plug
     import Plug.Conn
     alias ExAgent.{Chat, Event, Options, Retention, Server}
-    alias ExAgent.Chat.Reader
+    alias ExAgent.Chat.{Activity, Reader, Review}
     alias ExAgent.Continuation.Record
 
     @read_only_errors [
@@ -68,6 +77,7 @@ if Code.ensure_loaded?(Plug.Conn) do
           label,
           [
             :authorize,
+            :run_options,
             heartbeat_ms: 15_000,
             stream_timeout: 300_000,
             max_body_bytes: 1_048_576
@@ -76,6 +86,15 @@ if Code.ensure_loaded?(Plug.Conn) do
         )
 
       Options.check!(is_function(opts[:authorize], 1), label, :authorize, "a function of arity 1")
+
+      if Keyword.has_key?(opts, :run_options) do
+        Options.check!(
+          is_function(opts[:run_options], 1),
+          label,
+          :run_options,
+          "a function of arity 1"
+        )
+      end
 
       Options.check!(
         Retention.limit?(opts[:max_body_bytes]),
@@ -126,7 +145,8 @@ if Code.ensure_loaded?(Plug.Conn) do
     defp dispatch(%{method: "POST"} = conn, owner, config) do
       with {:ok, key} <- admission_key(conn),
            {:ok, prompt, conn} <- prompt(conn, config.max_body_bytes) do
-        result = Server.send_message(owner, prompt, idempotency_key: key, stream_text: true)
+        opts = turn_options(conn, config) ++ [idempotency_key: key, stream_text: true]
+        result = Server.send_message(owner, prompt, opts)
         receipt(conn, result, 202)
       else
         {:error, reason, conn} -> failure(conn, reason)
@@ -159,6 +179,16 @@ if Code.ensure_loaded?(Plug.Conn) do
       |> put_resp_header("allow", "GET, POST, DELETE")
       |> json(405, %{error: :method_not_allowed})
     end
+
+    defp turn_options(conn, %{run_options: options}) do
+      Options.validate!(options.(conn), "Chat.SSE run_options", [
+        :deps,
+        :permissions,
+        :child_events
+      ])
+    end
+
+    defp turn_options(_conn, _config), do: []
 
     defp admission_key(conn) do
       case get_req_header(conn, "idempotency-key") do
@@ -421,13 +451,29 @@ if Code.ensure_loaded?(Plug.Conn) do
     end
 
     defp event_frame(chat, event) do
-      with true <- Chat.root_event?(chat, event),
-           %{} = payload <- public_payload(chat, event) do
-        data = Map.merge(payload, %{run_id: event.run_id, request_id: event.request_id})
-        frame(Event.cursor(event), Atom.to_string(event.type), data)
-      else
-        _ -> nil
+      cond do
+        Chat.root_event?(chat, event) ->
+          case public_payload(chat, event) do
+            %{} = payload -> scoped_frame(event, Atom.to_string(event.type), payload)
+            nil -> activity_frame(event)
+          end
+
+        Chat.child_event?(chat, event, event.root_run_id) ->
+          activity_frame(event)
+
+        true ->
+          nil
       end
+    end
+
+    defp activity_frame(event) do
+      if activity = Activity.from_event(event),
+        do: scoped_frame(event, "activity", %{activity: activity})
+    end
+
+    defp scoped_frame(event, name, payload) do
+      data = Map.merge(payload, %{run_id: event.root_run_id, request_id: event.request_id})
+      frame(Event.cursor(event), name, data)
     end
 
     defp public_payload(chat, %Event{type: type} = event)
@@ -447,16 +493,21 @@ if Code.ensure_loaded?(Plug.Conn) do
     defp public_payload(_chat, %Event{type: :run_failed, payload: payload, run_id: run_id}),
       do: %{error: Chat.failure(run_id, payload).error}
 
-    defp public_payload(_chat, %Event{type: type})
-         when type in [
-                :run_started,
-                :run_finished,
-                :run_paused,
-                :approval_requested,
-                :approval_decided,
-                :deferred_result_supplied
-              ],
-         do: %{}
+    defp public_payload(_chat, %Event{type: :run_started} = event) do
+      if activity = Activity.from_event(event), do: %{activity: activity}, else: %{}
+    end
+
+    defp public_payload(_chat, %Event{type: :approval_requested, payload: payload}),
+      do: %{pending: Review.pending(payload)}
+
+    defp public_payload(_chat, %Event{type: :approval_decided, payload: payload}),
+      do: Review.decision(payload)
+
+    defp public_payload(_chat, %Event{type: :deferred_result_supplied, payload: payload}),
+      do: Review.supplied(payload)
+
+    defp public_payload(_chat, %Event{type: type}) when type in [:run_finished, :run_paused],
+      do: %{}
 
     defp public_payload(_chat, _event), do: nil
 
@@ -476,7 +527,10 @@ if Code.ensure_loaded?(Plug.Conn) do
         commentary: if(is_binary(commentary), do: commentary),
         commentary_omitted: commentary == :omitted,
         turns: Enum.map(chat.turns, &Map.take(&1, [:run_id, :request_id, :status])),
-        approvals: Enum.map(chat.approvals, &Map.take(&1, [:run_id, :approval_id, :tool_name]))
+        approvals:
+          Enum.map(chat.approvals, &Map.take(&1, [:run_id, :approval_id, :tool_name, :call_ref])),
+        deferrals: chat.deferrals,
+        activities: chat.activities
       })
     end
 
