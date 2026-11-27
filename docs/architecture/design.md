@@ -196,7 +196,7 @@ Variantes candidatas dentro de contratos estables:
 | Tool y contexto | Los campos y opciones de `Tool` `effect`, `reconcile`, `reservation_cents` y `max_heap_bytes`, y el campo `mcp_input` del cliente MCP de julio. El retorno incierto con uso, `RunContext.call_ref` y la clave del primer despacho. |
 | Modelos y mensajes | `ModelProfile.reasoning_binding` y `file_references`, `Message.Response.citations` y `Message.Usage.units`. La continuación de un terminal de solo narración en Responses sigue pendiente de evidencia. |
 | Límites y gasto | Los overrides `:usage_limits` por llamada en el núcleo y Server. El límite local configurado en la definición y `{:usage_limit_exceeded, :budget_cents, cents}` son estables. La cuenta compartida `:spend_budget` y su forma con `{:retry_after_ms, wait}`, sus diagnósticos de cuenta y su evento de liquidación son candidatos. |
-| Permisos | `args:` bajo `:rules`, `permission_rule` en la aprobación y su evento. Las reglas por nombre y `Permissions.decide/2` son estables. |
+| Permisos | `args:` bajo `:rules`, con globs y comparadores `:command`, `:url` y `:path`. También `permission_rule` en la aprobación y su evento. Las reglas por nombre y `Permissions.decide/2` son estables. |
 | Catálogo y C7 | `Server.start_link/1` con `:continuation_catalog`, `:catalog` al decidir, el argumento catálogo de `ExAgent.resume/3` y `resume_stream/3`, `agent: catalog` en operaciones de efecto y `:definition` en `use Jobs.Durable`. Incluye las nuevas proyecciones, diagnósticos de binding y variantes del retry de lectura o preflight de modelo. |
 | Otras extensiones | `RunError.confirmed_program_steps`, guards de Classifier en `Capability`, `:on_steering`, el desafío HTTP `:authorization_required`, `MCP.Server.Plug` con `:protected_resource` y `MCP.Client` con `:tasks`. Incluye los chequeos nuevos de catálogo, ciclo de modelo y recuperación de Doctor, y los metadatos GenAI de intento de modelo en Telemetry. |
 
@@ -285,8 +285,8 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
 - `ExAgent.Message` (+ `Part.*`, `to_json/1`, `from_json/1`) — historia canónica y codec. `Message.Usage` define la contabilidad en un archivo independiente del codec. Ambos validan el marcador de omisión con `Retention.Marker` (interno). `Message.Transcript` (interno) genera la transcripción acotada para revisores.
 - `ExAgent.UsageLimits` + `ExAgent.CostGuard` — umbrales puros y estimador de coste plano.
 - `ExAgent.ExecutionScope` — ledger/admisión del árbol (GenServer efímero, opaco).
-- `ExAgent.Permissions` — globs por tool y argumentos de texto. Comparte las
-  acciones de `Verdict`. Gana la última coincidencia.
+- `ExAgent.Permissions` — globs por tool y predicados por argumento.
+  Comparte las acciones de `Verdict`. Gana la última coincidencia.
 - `ExAgent.ModelSettings` (settings.ex) — settings por petición; merge de no-nil.
 - Internos: `RunStream` (puente lazy con una entrega por demanda), `RunEvent` (evento vivo del sink `:on_event` y su elemento de stream), `Options` (helper único de opciones), `CallTimeout`, `SnapshotData`;
   `ExAgent.run_internal/3`, `resume_internal/3`, `run_stream_internal/3` y `resume_stream_internal/3` (`@doc false`) son la
@@ -722,13 +722,18 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 - El callback recibe el mapa original. Las tools integradas normalizan a claves string con `with_string_keys`. Motivo: compatibilidad con callbacks del host.
 - El conjunto ejecutable es el ofrecido en cada petición, ya preparado tras los hooks. El inventario completo no autoriza una tool omitida. Motivo: Search y la selección por capability no deben abrir autoridad.
 - `before_tool_call` no puede cambiar la identidad de la call (id, nombre, kind, metadata): intentarlo es `{:capability_failed, mod, :before_tool_call, {:read_only, campo}}`. Los argumentos efectivos se revalidan y la autoridad (Permissions, ancestros, `:approve` o la continuación) decide sobre la call efectiva tras todos los hooks. Si se rechazan, el modelo ve un aviso fijo.
-- Las reglas de argumentos comprueban todos los globs de texto por nombre
-  JSON o por ruta de claves de objeto. Un campo ausente o de otro tipo no
-  casa. La admisión y el verificador de C7 usan los argumentos efectivos.
-  Una edición aprobada sigue sujeta a las denegaciones de cada política
-  y a las exigencias de revisión que no se autorizaron en la llamada original.
-  C7 guarda el suelo de permisos y la huella de la regla explícita que
-  provocó la revisión.
+- Las reglas de argumentos comprueban todos los predicados por nombre JSON
+  o por ruta de claves de objeto. Los globs conservan la comparación por bytes
+  para texto. `:command` compara un prefijo de argv literal y rechaza sintaxis
+  de shell. `:url` compara origen HTTP(S), con puerto efectivo e IDNA, y
+  prefijo por segmentos normalizados. `:path` compara rutas absolutas por
+  componentes tras expandir los puntos. La resolución de symlinks pertenece
+  a la tool. Un campo ausente deja inaplicable su regla. Un valor presente y
+  mal formado para un comparador deniega la llamada. Con listas de URLs o
+  rutas, `:allow` y `:ask` exigen todos los elementos y `:deny` casa con
+  cualquiera. La admisión y C7 aplican las reglas a los argumentos efectivos.
+  Una edición tiene que conservar la regla ganadora en cada política y evitar
+  denegaciones. C7 guarda el suelo y la huella de la regla que pidió revisión.
 - Las capabilities aportan reglas con `guardrails/1`. Cada etapa
   mantiene el orden de declaración. El guardrail de entrada precede al modelo,
   el de salida recibe el valor final y los de tool comprueban los argumentos
@@ -2357,7 +2362,12 @@ con una solicitud de un run anterior), otro lifetime `:record_mismatch` y un ite
 `:unsupported_decision`, diga lo que diga la solicitud. `:cancel` es del run y no figura ahí. Una edición exige la tool con el nombre y el fingerprint de
 schema de la solicitud (`:tool_mismatch`) y args que pasan su validación, la normalización JSON y
 `max_payload_bytes` (`{:invalid_args, errores}`); args iguales a los del modelo son una aprobación
-simple. Un deny lleva un mensaje de 1 a 4096 bytes (por defecto "The reviewer denied this tool
+simple. Un cambio de regla ganadora o una denegación devuelve
+`{:permission_rule_changed, %{permission_rule: referencia}}` y conserva la
+solicitud pendiente. La referencia es `nil` si el operando del comparador es
+inválido. Los predicados tipados solo introducen la versión 3 del suelo de
+permisos. Los frames y las aprobaciones conservan sus propios formatos.
+Un deny lleva un mensaje de 1 a 4096 bytes (por defecto "The reviewer denied this tool
 call."). `Server.pending/1`, `Server.decide/4` (item o `:run`) y `Server.supply_result/4` delegan
 aquí; un item de otro agente o namespace da `:stale_request` sin IO.
 
@@ -3642,6 +3652,28 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-27 — Comparadores de permisos por argumento (ola 30, propuesta 8)
+
+- **Problema.** Un prefijo de bytes admite operadores de shell. En una URL o
+  ruta, un segmento posterior puede subir fuera del prefijo aparente. Los
+  globs solo reciben texto y no alcanzan un argv validado.
+- **Decisión.** Añadir `:command`, `:url` y `:path` como datos candidatos en
+  `args:`. Comparar palabras, orígenes y componentes normalizados. Denegar
+  operandos presentes mal formados. Exigir paths absolutos en la llamada para
+  que reglas con distintos directorios evalúen el mismo destino en cada nodo.
+- **Alternativas.** Los globs conservan sus usos de texto. Un callback de
+  comparación impediría persistir la decisión como datos reproducibles.
+- **Impacto y migración.** C7 guarda política v3 con al menos un comparador.
+  Las políticas de nombre y glob conservan sus formatos 1 y 2. La huella del
+  catálogo y la referencia de regla usan los mismos datos canónicos.
+  Los lectores de un Store compartido deben actualizarse primero.
+  [Migración](../guides/migration.md#use-structured-permission-comparators)
+- **Evidencia.** Propiedades de entradas adversarias y matriz de C7 en agente,
+  Composition y Flow con ETS y PostgreSQL inline y segmentado. Cualificación
+  buffered con GPT-6 Luna, Haiku 5.5 y Gemini 3.5 Flash-Lite sobre tools
+  sintéticas. El callable del host conserva la responsabilidad de validar
+  flags, destinos de red y contención real de archivos.
 
 ### 2026-11-27 — Manifiesto de la API estable de 3.0 (ola 28)
 

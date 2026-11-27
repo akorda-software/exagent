@@ -571,34 +571,63 @@ process loss or wait for a human.
 ## Match permissions against tool arguments
 
 Add `args:` to a permission rule to match validated arguments as well as the
-tool name. In this example `git status` matches the approval rule and other
-shell calls reach the preceding denial.
+tool name. Use `default: :deny` with `:command`, `:url` and `:path` predicates
+to grant access to specific commands and destinations.
 
 ```elixir
 permissions =
   ExAgent.Permissions.new!(
     rules: [
-      {"shell", :deny},
-      {"shell", :ask, args: %{"command" => "git *"}},
+      {"shell", :ask, args: %{"command" => {:command, ["git", "status"]}}},
       {"sql", :ask, args: %{"query" => "SELECT *"}},
-      {"http", :allow, args: %{["request", "method"] => "GET", "url" => "https://api.example.test/*"}}
+      {"http", :allow,
+       args: %{
+         ["request", "method"] => "GET",
+         "url" => {:url, "https://api.example.test/v1"}
+       }},
+      {"read_files", :allow, args: %{"paths" => {:path, "/srv/reports"}}}
     ],
     default: :deny
   )
 
-ExAgent.Permissions.decide(permissions, "shell", %{"command" => "git status"})
+ExAgent.Permissions.decide(permissions, "shell", %{"command" => ["git", "status", "--short"]})
 #=> :ask
+
+ExAgent.Permissions.decide(permissions, "shell", %{"command" => "git status; printf sample"})
+#=> :deny
+
+ExAgent.Permissions.decide(permissions, "read_files", %{"paths" => ["/srv/reports/today.csv"]})
+#=> :allow
 ```
 
 All predicates in an argument rule must match. A string key selects an
 argument by its JSON name. A list of keys follows nested objects.
-A missing or non-text value skips that rule. The last matching rule wins.
-The argument glob covers the entire string. `*` matches zero or more bytes
-and `?` matches one byte. For shell arguments, `git *` also matches
-`git status; printf sample`. Prefer a tool that validates structured
-arguments and invokes a fixed executable with an argument vector. For a
-tool that accepts shell text, place `:deny` rules for shell operators after
-allow rules and enforce allowed operations in the callable.
+A missing value makes the rule inapplicable. The last matching rule wins.
+A supplied malformed comparator value denies the call. A text glob
+covers the entire string, with `*` for zero or more bytes and `?` for one byte.
+
+- `{:command, prefix}` matches complete argv words. A list is one command,
+  including its executable. A string uses spaces or tabs between literal
+  words. Shell operators, substitutions, quoting, escapes and line breaks
+  are rejected. Use a list when a word contains a space. Validate allowed
+  options in the tool and invoke the executable directly with argv.
+- `{:url, prefix}` matches an absolute HTTP(S) origin and path segments.
+  The host is normalized to ASCII with IDNA and the origin includes the
+  port. Omitted ports mean 80 for HTTP and 443 for HTTPS. Path matching
+  collapses repeated slashes and resolves dot segments, including
+  percent-encoded dots. Credentials, encoded separators and other ambiguous
+  path syntax are rejected. The prefix takes just the origin and path.
+  The HTTP callable owns query validation, DNS and redirect checks.
+- `{:path, directory}` expands the configured directory at construction.
+  Supply absolute paths in the call. Resolve any relative inputs against
+  a fixed directory during argument preparation. Comparison is lexical and
+  case-sensitive, with dot segments normalized. The file callable owns
+  containment when opening files through symlinks or filesystem aliases.
+
+URL and path arguments accept nonempty lists. Every member must match an
+`:allow` or `:ask` rule. A `:deny` rule matches when any member does. The
+callable receives the validated arguments and should use the same interpretation
+of argv, origin or path.
 
 Pass `permissions: permissions` to `ExAgent.run/3` or `ExAgent.run_stream/3`.
 Permissions see the arguments after the preparation hooks and schema

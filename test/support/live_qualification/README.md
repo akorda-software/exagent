@@ -349,6 +349,25 @@ configurations and write the plan. Receipts distinguish the requested and
 returned tiers, the selected stock price estimate and ExAgent's cost
 coverage. For Luna, Priority can return `"fast"` at the same stock rate.
 
+## Structured permissions (wave 30)
+
+This probe uses four fixed buffered requests per model on GPT-6 Luna, Claude
+Haiku 5.5 and Gemini 3.5 Flash-Lite. It checks an allowed command, a compound
+command, an in-scope HTTP path and a traversal outside that path. Each tool
+callback records its arguments in memory. The runner reserves USD 0.12 for the
+twelve admissions and loads the three keys from a mode-0600 dotenv.
+
+```sh
+python3 test/support/live_qualification/run.py \
+  --suite perms30 --live --dotenv .env --budget-usd 0.30 \
+  --artifacts /path/to/new-artifact-directory
+```
+
+Use `--offline-check` in place of `--live --dotenv .env` to check the model
+configuration and save the plan. Receipts include the arguments and return
+status, a count of synthetic invocations, reported token counts and stock
+ReqLLM's rounded cost estimate.
+
 ## Budget and privacy assumptions
 
 Every new artifact directory starts its own count0/reservation0 ledger. The

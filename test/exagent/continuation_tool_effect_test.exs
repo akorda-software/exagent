@@ -38,6 +38,14 @@ defmodule ExAgent.ContinuationToolEffectTest do
          %{store: store} do
       verify_argument_approval(store, unquote(runtime))
     end
+
+    @tag backend: backend
+    if backend != :ets, do: @tag(:postgres)
+
+    test "#{inspect(runtime)} on #{backend} restores v3 comparators and confirms only its approved call",
+         %{store: store} do
+      verify_comparator_approval(store, unquote(runtime))
+    end
   end
 
   @tag backend: :ets
@@ -412,6 +420,97 @@ defmodule ExAgent.ContinuationToolEffectTest do
     assert {:ok, %{status: :succeeded}} = runtime.resume(definition, reference, opts)
     assert_received {:sql, ^safe}
     refute_received {:sql, _}
+  end
+
+  defp verify_comparator_approval(store, runtime) do
+    owner = self()
+    original = %{"command" => ["git", "status"]}
+    compound = %{"command" => "git status; printf sample"}
+
+    tool =
+      Tool.new(
+        name: "shell",
+        call: fn _, args ->
+          send(owner, {:synthetic_shell, args})
+          "ok"
+        end
+      )
+
+    calls = fn id, args ->
+      {:tool_calls, [%ToolCall{tool_name: "shell", tool_call_id: id, args: args}]}
+    end
+
+    script = [calls.("review", original), calls.("blocked", compound), "done"]
+    agent = ExAgent.new(model: %TestModel{script: script, usage: usage()}, tools: [tool])
+    definition = definition_for(runtime, agent)
+    config = %{config(store, runtime) | lease_ms: 60_000}
+    opts = [continuation: config]
+
+    policy =
+      Permissions.new!(
+        rules: [
+          {"shell", :deny},
+          {"shell", :ask, args: %{"command" => {:command, ["git", "status"]}}},
+          {"shell", :ask, args: %{"command" => {:command, ["git", "diff"]}}}
+        ]
+      )
+
+    run_opts =
+      if runtime == ExAgent,
+        do: [permissions: policy],
+        else: [root_options: [permissions: policy]]
+
+    assert {:ok, %{status: :paused}} = runtime.run(definition, "start", opts ++ run_opts)
+
+    assert {:ok, [%{args: ^original, permission_rule: "rule-2-" <> _} = request]} =
+             Continuation.pending(store, config.id)
+
+    assert {:ask, request.permission_rule} == Permissions.match_rule(policy, "shell", original)
+
+    {decision, expected} =
+      if runtime == ExAgent do
+        assert :edit in request.decisions
+        verify_comparator_edits(store, request, policy, tool, compound)
+        edited = %{"command" => ["git", "status", "--short"]}
+        {{:approve, args: edited}, edited}
+      else
+        assert request.decisions == [:approve, :deny]
+        {:approve, original}
+      end
+
+    assert {:ok, %{continuation: reference}} =
+             Continuation.decide(store, request, decision,
+               tool: tool,
+               actor: :host,
+               authorize: fn :host, action, _ when action in [:approve, :edit] ->
+                 {:ok, "reviewer"}
+               end
+             )
+
+    assert {:ok, %{status: :succeeded}} = runtime.resume(definition, reference, opts)
+    assert_received {:synthetic_shell, ^expected}
+    refute_received {:synthetic_shell, _}
+  end
+
+  defp verify_comparator_edits(store, request, policy, tool, compound) do
+    %{revision: revision, payload_hash: payload_hash, approval_id: approval_id} = request
+
+    for edited <- [%{"command" => "git diff"}, %{"command" => "printf sample"}, compound] do
+      {_, reference} = Permissions.match_rule(policy, "shell", edited)
+
+      assert {:error, {:permission_rule_changed, %{permission_rule: ^reference}}} =
+               Continuation.decide(store, request, {:approve, args: edited},
+                 tool: tool,
+                 actor: :host,
+                 authorize: fn :host, :edit, _ -> {:ok, "reviewer"} end
+               )
+
+      assert {:ok,
+              [%{revision: ^revision, payload_hash: ^payload_hash, approval_id: ^approval_id}]} =
+               Continuation.pending(store, request.id)
+
+      refute_received {:synthetic_shell, _}
+    end
   end
 
   defp config(store, runtime) do

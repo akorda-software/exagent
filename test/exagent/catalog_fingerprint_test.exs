@@ -90,6 +90,38 @@ defmodule ExAgent.CatalogFingerprintTest do
              reference(%{test | model: %TestModel{index: 23, script: ["ephemeral"]}})
   end
 
+  test "comparators bind canonical permission data to the catalog reference" do
+    agent = ExAgent.new(model: "test")
+
+    args = %{
+      "command" => {:command, ["git", "status"]},
+      "url" => {:url, "https://bücher.example.test/v1"},
+      "path" => {:path, "/srv/data"}
+    }
+
+    binding = fn predicates ->
+      policy = Permissions.new!(rules: [{"review", :ask, args: predicates}], default: :deny)
+      reference(agent, permissions: policy)
+    end
+
+    equivalent = %{
+      "path" => {:path, "/srv/other/../data/"},
+      "url" => {:url, "HTTPS://XN--BCHER-KVA.example.test:443//v1/."},
+      "command" => {:command, "git\tstatus"}
+    }
+
+    assert binding.(args) == binding.(equivalent)
+
+    for {field, change} <- [
+          {"command", {:command, ["git", "diff"]}},
+          {"url", {:url, "https://bücher.example.test:8443/v1"}},
+          {"path", {:path, "/srv/other"}},
+          {"path", "/srv/data"}
+        ] do
+      assert binding.(args) != binding.(Map.put(args, field, change))
+    end
+  end
+
   test "invalid portable binding errors surface without invoking the codec" do
     agent = ExAgent.new(model: %BoundModel{binding: self()})
 

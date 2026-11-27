@@ -25,6 +25,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   Casos offline de shell, SQL y HTTP, restauración de 2.3 y matriz de
   reanudación con dos nodos, ETS y PostgreSQL privado.
   [Migración](../guides/migration.md#adopt-argument-based-permission-rules)
+
+- **Comparadores de permisos (ola 30, propuesta 8).** API candidata para
+  prefijos de argv, orígenes HTTP(S) y directorios. C7 restaura la política v3
+  en agente, Composition y Flow sobre ETS y PostgreSQL. Las ediciones del
+  agente respetan la regla original. Propiedades de entradas adversarias y
+  doce llamadas de modelo cualificadas con shell y HTTP sintéticos.
+  [Migración](../guides/migration.md#use-structured-permission-comparators)
+
 - **Borrado por sujeto y diagnóstico de leases (ola 28, propuesta 8 y QA H2).**
   La API candidata confirma una lápida, drena el dueño y emite un recibo por
   almacén. La incertidumbre C7 se conserva para conciliación. ETS y

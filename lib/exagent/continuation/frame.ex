@@ -1387,9 +1387,17 @@ defmodule ExAgent.Continuation.Frame do
     end
   end
 
+  defp recorded_edit?(permissions, name, original, edited) do
+    if Permissions.comparators?(permissions) do
+      Permissions.permits_edit?(permissions, name, original, edited)
+    else
+      legacy_recorded_edit?(permissions, name, original, edited)
+    end
+  end
+
   # A certified dispatch already persisted on an older reader may have
   # crossed two ask rules. Keep the historical evidence readable.
-  defp recorded_edit?(permissions, name, original, edited) do
+  defp legacy_recorded_edit?(permissions, name, original, edited) do
     case Permissions.decide(permissions, name, edited) do
       :allow -> true
       :ask -> Permissions.decide(permissions, name, original) == :ask

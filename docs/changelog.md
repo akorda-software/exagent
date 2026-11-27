@@ -77,6 +77,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   still restore. Upgrade readers before writing the new formats.
   [Migration](guides/migration.md#adopt-argument-based-permission-rules)
 
+- Candidate `:command`, `:url` and `:path` permission predicates compare argv,
+  HTTP origins and path segments, or absolute filesystem paths. A supplied
+  malformed operand denies the call. C7 writes policy format 3 only for
+  comparator rules. Rule and catalog fingerprints include canonical data.
+  Upgrade readers before enabling comparator writers in a shared Store.
+  [Migration](guides/migration.md#use-structured-permission-comparators)
+
 - The candidate `ExAgent.Retention.erase/3` drains a scoped conversation,
   fences redelivery and returns per-store outcomes. Uncertain effects keep
   their journal for reconciliation. PostgreSQL Recovery skips invalid lease

@@ -94,6 +94,24 @@ until its open records have been resolved. Match `permission_rule` as an
 optional field in review and event consumers.
 [Argument rules](tools-and-output.md#match-permissions-against-tool-arguments)
 
+### Use structured permission comparators
+
+In `Permissions.new!/1`, replace a shell, endpoint or directory glob with
+`{:command, argv_prefix}`, `{:url, http_prefix}` or `{:path, directory}`.
+Use `default: :deny` for an allowlist. Match commands with a literal word
+prefix and send absolute paths to file tools. URL and path lists require all
+members for allow or approval and match a denial on any member. A supplied
+malformed comparator value denies the call.
+
+Deploy readers that support policy format 3 before writing comparator
+rules to any shared Store namespace. Format 3 carries canonical comparator
+data in the existing C7 permission floor. Policies made of name rules and
+text globs continue to use formats 1 and 2. Approval records keep their
+existing format and bind the winning rule's reference. Catalog fingerprints
+include the canonical predicates. Keep any old definitions available while
+their open records still require them.
+[Argument rules](tools-and-output.md#match-permissions-against-tool-arguments)
+
 ### Erase a conversation by subject
 
 Upgrade all Store writers and Oban workers before exposing the candidate

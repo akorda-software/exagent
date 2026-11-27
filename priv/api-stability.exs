@@ -1285,7 +1285,7 @@
               {:default, :optional, :no_validator_default, :stable},
               {:rules, :optional, :no_validator_default, :stable}
             ],
-            candidate_variants: [:argument_rules]
+            candidate_variants: [:argument_comparators, :argument_rules]
           ]},
          {:function, :resolve, 3, [stability: :stable, arities: [3]]},
          {:type, :action, 0, [stability: :stable]},

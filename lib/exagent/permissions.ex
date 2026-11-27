@@ -2,7 +2,8 @@ defmodule ExAgent.Permissions do
   @moduledoc stability: :stable
   @moduledoc """
   Per-tool admission control with `:allow`, `:ask` and `:deny`. Rules match tool
-  names. Candidate argument rules also match globs on validated text arguments.
+  names. Candidate argument rules also match globs or structured comparators
+  on validated arguments.
 
   **Stability — Stable.**
 
@@ -53,6 +54,8 @@ defmodule ExAgent.Permissions do
       ExAgent.Permissions.decide(perms, "write")       #=> :deny
   """
 
+  alias ExAgent.Permissions.Comparator
+
   @type action :: ExAgent.Verdict.t()
 
   @typedoc "A reviewer decision for an `:ask` tool call."
@@ -62,29 +65,47 @@ defmodule ExAgent.Permissions do
   defstruct rules: [], default: :allow
   @actions [:allow, :ask, :deny]
   @new_options [:rules, :default]
-  @rules_description "a list of {tool_glob, action} or {tool_glob, action, args: %{path => glob}} rules"
+  @rules_description "a list of {tool_glob, action} or {tool_glob, action, args: %{path => predicate}} rules"
 
   @typep path :: [String.t(), ...]
+  @typep compiled_predicate ::
+           {path(), String.t(), Regex.t()} | {path(), map(), Comparator.t()}
   @typep compiled_rule ::
            {Regex.t(), action()}
-           | {Regex.t(), action(), String.t(), [{path(), String.t(), Regex.t()}]}
+           | {Regex.t(), action(), String.t(), [compiled_predicate()]}
 
   @type t :: %__MODULE__{
           rules: [compiled_rule()],
           default: action()
         }
 
-  @doc validated_options: {@new_options, []}, candidate_variants: [:argument_rules]
+  @doc validated_options: {@new_options, []},
+       candidate_variants: [:argument_rules, :argument_comparators]
   @doc """
   Build a permissions set from `:rules` and a `:default` action. A rule is
-  `{tool_glob, action}` or `{tool_glob, action, args: %{path => glob}}`. Use a
+  `{tool_glob, action}` or `{tool_glob, action, args: %{path => predicate}}`. Use a
   string for a top-level argument key and a list of strings for a nested
-  object path. All paths must lead to text and match their respective globs.
+  object path. All predicates must match. Rules use the JSON names of argument
+  keys.
 
   Argument globs match the entire string. `*` matches zero or more bytes
   and `?` matches one byte, including line breaks. Use literal text to match
   a specific multibyte character. Tool-name globs also support `*` and `?`.
-  Rules use the JSON names of argument keys.
+
+  Structured argument comparators are candidate variants.
+
+  * `{:command, prefix}` compares complete argv words. Supply an argv list or
+    literal words separated by spaces or tabs. Shell syntax is rejected.
+  * `{:url, prefix}` compares the normalized HTTP(S) origin and path segments.
+    The origin includes the effective port. The prefix has no query or fragment.
+  * `{:path, directory}` expands the directory at construction and compares
+    normalized absolute path components. Resolution of symlinks and filesystem
+    aliases belongs to the callable.
+
+  URL and path arguments can be nonempty lists. An `:allow` or `:ask` rule
+  requires every member to match and a `:deny` rule needs any member to match.
+  A missing operand makes the rule inapplicable. A supplied malformed operand
+  of a comparator for the tool denies the call.
 
   Raises `ArgumentError` for unknown or duplicate options, malformed rules, or
   actions other than `:allow`, `:ask` and `:deny`. The message names the option,
@@ -198,7 +219,7 @@ defmodule ExAgent.Permissions do
       if matches?(rule, name, args), do: entry, else: selected
     end)
   catch
-    :permission_glob_failed -> :match_failed
+    :permission_match_failed -> :match_failed
   end
 
   defp checked_action(action) when action in @actions, do: action
@@ -206,23 +227,41 @@ defmodule ExAgent.Permissions do
 
   defp matches?({regex, _}, name, _args), do: Regex.match?(regex, name)
 
-  defp matches?({regex, _, _, predicates}, name, args) do
+  defp matches?({regex, action, _, predicates}, name, args) do
     Regex.match?(regex, name) and
-      Enum.all?(predicates, fn {path, _, pattern} ->
-        text = argument(args, path)
-        is_binary(text) and String.valid?(text) and text_matches?(pattern, text)
+      Enum.reduce(predicates, true, fn
+        {path, glob, pattern}, matched? when is_binary(glob) ->
+          matched? and matches_text?(argument(args, path), pattern)
+
+        {path, _, comparator}, matched? ->
+          # A malformed structured operand denies even if an earlier predicate missed.
+          matches_comparator?(argument(args, path), comparator, action) and matched?
       end)
   end
+
+  defp matches_text?({:ok, text}, pattern) when is_binary(text),
+    do: String.valid?(text) and text_matches?(pattern, text)
+
+  defp matches_text?(_, _), do: false
+
+  defp matches_comparator?({:ok, value}, comparator, action) do
+    case Comparator.matches?(comparator, value, action) do
+      :invalid -> throw(:permission_match_failed)
+      matched? -> matched?
+    end
+  end
+
+  defp matches_comparator?(:error, _, _), do: false
 
   defp text_matches?(pattern, text) do
     case :re.run(text, Regex.re_pattern(pattern), [:report_errors, {:capture, :none}]) do
       :match -> true
       :nomatch -> false
-      {:error, _} -> throw(:permission_glob_failed)
+      {:error, _} -> throw(:permission_match_failed)
     end
   end
 
-  defp argument(value, []), do: value
+  defp argument(value, []), do: {:ok, value}
 
   defp argument(map, [key | rest]) when is_map(map) and not is_struct(map) do
     case Map.fetch(map, key) do
@@ -230,13 +269,13 @@ defmodule ExAgent.Permissions do
         argument(value, rest)
 
       :error ->
-        Enum.find_value(map, fn {candidate, value} ->
+        Enum.find_value(map, :error, fn {candidate, value} ->
           if is_atom(candidate) and Atom.to_string(candidate) == key, do: argument(value, rest)
         end)
     end
   end
 
-  defp argument(_, _), do: nil
+  defp argument(_, _), do: :error
 
   @doc """
   Resolve an `:ask` decision through an optional `approve` callback.
@@ -276,11 +315,24 @@ defmodule ExAgent.Permissions do
   def dump(%__MODULE__{} = permissions) do
     rules = Enum.map(permissions.rules, &rule_data/1)
     data = %{"default" => Atom.to_string(permissions.default), "rules" => rules}
-    if Enum.any?(rules, &is_map/1), do: Map.put(data, "version", 2), else: data
+
+    cond do
+      comparators?(permissions) -> Map.put(data, "version", 3)
+      Enum.any?(rules, &is_map/1) -> Map.put(data, "version", 2)
+      true -> data
+    end
   end
 
   @doc false
-  def load!(%{"version" => 2} = data) do
+  def comparators?(%__MODULE__{rules: rules}) do
+    Enum.any?(rules, fn
+      {_, _, _, predicates} -> Enum.any?(predicates, fn {_, data, _} -> is_map(data) end)
+      _ -> false
+    end)
+  end
+
+  @doc false
+  def load!(%{"version" => version} = data) when version in [2, 3] do
     permissions = load_policy!(data, &load_rule!/1)
     true = dump(permissions) === data
     permissions
@@ -299,11 +351,11 @@ defmodule ExAgent.Permissions do
     do: %{
       "tool" => tool,
       "action" => Atom.to_string(action),
-      "args" => Enum.map(predicates, fn {path, glob, _} -> [path, glob] end)
+      "args" => Enum.map(predicates, fn {path, data, _} -> [path, data] end)
     }
 
   defp load_rule!(%{"tool" => tool, "action" => action, "args" => args}) when is_list(args) do
-    args = Map.new(args, fn [path, glob] -> {path, glob} end)
+    args = Map.new(args, fn [path, data] -> {path, load_predicate!(data)} end)
     compile_rule!({tool, action!(action), args: args})
   end
 
@@ -311,6 +363,11 @@ defmodule ExAgent.Permissions do
 
   defp load_name_rule!([pattern, opts, action]),
     do: {Regex.compile!(pattern, opts), action!(action)}
+
+  defp load_predicate!(glob) when is_binary(glob), do: glob
+  defp load_predicate!(%{"type" => "command", "value" => value}), do: {:command, value}
+  defp load_predicate!(%{"type" => "url", "value" => value}), do: {:url, value}
+  defp load_predicate!(%{"type" => "path", "value" => value}), do: {:path, value}
 
   defp action!("allow"), do: :allow
   defp action!("ask"), do: :ask
@@ -330,8 +387,7 @@ defmodule ExAgent.Permissions do
     if predicates |> Enum.uniq_by(&elem(&1, 0)) |> length() != map_size(args),
       do: invalid_rules!()
 
-    {compile_glob!(glob), action, glob,
-     Enum.map(predicates, fn {path, pattern} -> {path, pattern, compile_text_glob!(pattern)} end)}
+    {compile_glob!(glob), action, glob, Enum.map(predicates, &compile_predicate!/1)}
   end
 
   defp compile_rule!(_), do: invalid_rules!()
@@ -344,6 +400,16 @@ defmodule ExAgent.Permissions do
 
   defp path!(_), do: invalid_rules!()
   defp key?(key), do: is_binary(key) and key != "" and String.valid?(key)
+
+  defp compile_predicate!({path, glob}) when is_binary(glob),
+    do: {path, glob, compile_text_glob!(glob)}
+
+  defp compile_predicate!({path, predicate}) do
+    case Comparator.compile(predicate) do
+      {:ok, data, comparator} -> {path, data, comparator}
+      :error -> invalid_rules!()
+    end
+  end
 
   defp compile_glob!(glob) do
     if not String.valid?(glob), do: invalid_rules!()

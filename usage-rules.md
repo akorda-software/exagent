@@ -29,10 +29,11 @@ that match the installed version.
 - On `{:error, %ExAgent.RunError{partial: partial}}`, inspect the recorded tool
   outcomes and reconcile any uncertain external effect before retrying. Enforce tool
   permissions in the host with `ExAgent.Permissions`.
-- Permission globs match bytes. A glob such as `git *` also accepts shell
-  operators after the prefix. Prefer a fixed executable and validated
-  structured argv. For a shell-text tool, place operator `:deny` rules last
-  and enforce command semantics in the callable.
+- Use `Permissions.new!/1` with `default: :deny` and argument predicates such
+  as `{:command, ["git", "status"]}`, `{:url, "https://api.example.test/v1"}`
+  or `{:path, "/srv/reports"}`. Validate flags and execute argv directly in
+  the tool. Enforce URL redirects and filesystem symlink containment in
+  the callable. See `deps/exagent/docs/guides/tools-and-output.md`.
 - Discover remote tools with `MCP.Client.tools/1`. A declared object result
   schema yields a validated map. A complete reply with invalid structured
   data yields a confirmed `:tool_error`. Reconcile a lost acknowledgement.
