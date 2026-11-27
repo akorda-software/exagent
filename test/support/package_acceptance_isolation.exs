@@ -23,8 +23,8 @@ defmodule PackageAcceptance.Isolation do
     original =
       File.read!(runner)
       |> replace!(
-        ~s[Code.require_file("../../examples/testing_audit_harness.exs", __DIR__)],
-        ~s[Code.require_file(#{inspect(Path.expand("../../examples/testing_audit_harness.exs", __DIR__))})]
+        ~s[Code.require_file("testing_audit_harness.exs", __DIR__)],
+        ~s[Code.require_file(#{inspect(Path.expand("testing_audit_harness.exs", __DIR__))})]
       )
 
     env = [

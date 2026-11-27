@@ -7,7 +7,7 @@ unless Mix.env() == :test and System.get_env("EXAGENT_OFFLINE") == "1" do
 end
 
 ExUnit.start(autorun: false)
-Code.require_file("../../examples/testing_audit_harness.exs", __DIR__)
+Code.require_file("testing_audit_harness.exs", __DIR__)
 
 defmodule ExAgent.ConsolidationProbe.FailingStore do
   @behaviour ExAgent.Store

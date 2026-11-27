@@ -1,4 +1,4 @@
-Code.require_file("../../examples/testing_audit_harness.exs", __DIR__)
+Code.require_file("../support/testing_audit_harness.exs", __DIR__)
 
 defmodule ExAgent.TestingAuditHarnessTest do
   use ExUnit.Case, async: true

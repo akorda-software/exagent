@@ -8,7 +8,7 @@
 # Percentiles cover run wall time inside fixed-concurrency waves, excluding
 # construction, scheduler admission before worker start, and exporter draining.
 # Resource sampling includes its own overhead and can miss between-sample peaks.
-Code.require_file("../../examples/framework_scenarios.exs", __DIR__)
+Code.require_file("framework_scenarios.exs", __DIR__)
 
 defmodule ExAgent.FrameworkLoadProbe do
   alias ExAgent.FrameworkScenarios, as: Scenarios

@@ -1,4 +1,4 @@
-Code.require_file("../../examples/framework_scenarios.exs", __DIR__)
+Code.require_file("../support/framework_scenarios.exs", __DIR__)
 
 defmodule ExAgent.FrameworkEvalsTest do
   use ExUnit.Case, async: true

@@ -7,7 +7,7 @@ Usage: ./bin/check [--partitions N] [--chaos|--chaos-long] [--integrations] [--p
 
 Validate the checkout locally before committing and pushing:
   format, offline Hex audit, unused lock entries, strict compilation, finite probes,
-  offline suite, dashboard, documentation, package build/isolation and whitespace checks.
+  offline suite, dashboard, documentation, package contents/isolation and whitespace checks.
 
 --partitions N      Run the offline suite in N isolated project copies (N >= 2)
                     and compare the final package with one built from that snapshot.
@@ -239,6 +239,7 @@ export MIX_ENV=dev MIX_BUILD_PATH="$EXAGENT_CHECK_ROOT/_build/dev"
 run docs mix_cli "$evidence/docs.done" docs --warnings-as-errors --output "$evidence/docs"
 run docs-links python3 test/support/documentation_site.py "$evidence/docs"
 run package mix_cli "$evidence/package.done" hex.build --output "$evidence/exagent.tar"
+run package-contents elixir test/support/package_acceptance.exs --check-contents "$evidence/exagent.tar"
 sha256sum "$evidence/exagent.tar" > "$evidence/exagent.tar.sha256"
 if (( partitions > 1 )); then
   run package-match python3 test/support/package_match.py "$evidence/suite-package.tar" "$evidence/exagent.tar"

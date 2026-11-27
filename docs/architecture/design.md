@@ -1482,6 +1482,12 @@ que ya figuran en las migraciones del Repo. Un host 2.x vuelve a 0.
 nombre difiere de la forma snake del módulo. Para runs sin Server se
 conserva la receta `job_dispatch.ex`.
 
+El host recibe una prueba de envío y streaming, restauración y aprobación
+tras reiniciar al dueño, y diagnóstico con Doctor. El perfil `gen-live`
+ejecuta esa suite en ambas variantes y añade las regresiones del framework
+desde el checkout. La garantía 3.x cubre las llamadas presentes en las
+plantillas verificadas contra las goldens.
+
 El chat generado se adjunta al dueño con `delivery: :demand`. Lee
 `history_page/2` al montar, ante un hueco o un terminal, y al pedir filas
 anteriores. Historial, replay y borrador desacoplan las porciones binarias.
@@ -4145,6 +4151,14 @@ explícita y los intentos resueltos se deduplican por referencia.
 Las pruebas en ETS y PostgreSQL cubren un dueño restaurado, dos entregas
 concurrentes, envíos durante el seguimiento, Budget, límites, borrado y
 cancelación. `follow_ups_test.exs` usa un modelo local.
+
+### 2026-11-27 — Pruebas del host y ejemplos del TAR (ola 35)
+
+- **Problema.** La plantilla de 1.399 líneas copiaba regresiones del framework a cada host y garantizaba llamadas candidatas usadas solo por esas pruebas. Hex incluía todo `examples/`, con scripts de auditoría y dos recetas históricas.
+- **Decisión.** Emitir pruebas de creación, envío, streaming, aprobación tras reiniciar al dueño, aislamiento por usuario y Doctor. `gen-live` ejecuta las regresiones originales contra las dos variantes que genera desde el paquete. Hex enumera las recetas y comprueba su inventario al construir el TAR.
+- **Alternativas.** Mantener las regresiones en cada host amplía su código y el compromiso 3.x. Excluir archivos por patrón deja que un script interno nuevo entre por defecto.
+- **Impacto y migración.** Se retiran de la garantía del generador nueve llamadas de Classifier, Guardrail, Continuation, Recovery y Retention. Conservan el nivel candidato. Las aplicaciones conservan las pruebas que hayan adaptado. Los consumidores de las recetas retiradas consultan la [migración](../guides/migration.md#update-a-generated-phoenix-chat).
+- **Evidencia.** Las dos goldens de chat quedan por debajo de 350 líneas y sus llamadas coinciden con las 16 entradas del contrato. El consumidor Phoenix comprueba la entrega normal y las regresiones con PostgreSQL privado. El gate de contenidos rechaza el TAR anterior y exige las recetas vigentes. El arnés ejecuta las recetas de búsqueda externa y fallback de streaming con el aviso de fallo fijo y el uso parcial comprobado.
 
 ### 2026-11-27 — Estabilidad de la migración y del código generado (ola 33)
 

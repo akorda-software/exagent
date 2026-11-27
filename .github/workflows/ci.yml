@@ -108,10 +108,11 @@ jobs:
           elixir-version: "1.20.0"
       - name: Resolve package metadata dependencies
         run: mix deps.get
-      - name: Build preview without publication or version change
+      - name: Build preview and verify packaged recipes
         run: |
           mkdir "$RUNNER_TEMP/exagent-package"
           mix hex.build --output "$RUNNER_TEMP/exagent-package/exagent.tar"
+          elixir test/support/package_acceptance.exs --check-contents "$RUNNER_TEMP/exagent-package/exagent.tar"
           cd "$RUNNER_TEMP/exagent-package"
           sha256sum exagent.tar > exagent.tar.sha256
       - uses: actions/upload-artifact@v4

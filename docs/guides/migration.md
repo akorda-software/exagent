@@ -1656,6 +1656,17 @@ with the same Repo and Store table used by the host.
 [Catalog upgrades](#lock-durable-agent-definitions-before-deployment) ·
 [Doctor configuration](troubleshooting.md#inspect-an-installation)
 
+New hosts receive a short `chat_live_test.exs` for sending and streaming a
+message, restoring a pending approval after the conversation owner restarts,
+and checking Doctor. Keep any application tests you added to an earlier
+scaffold. Update their candidate API calls using the
+[published stability tiers](support.md#api-stability).
+
+For the retired `durable_oban.exs` sketch, use the
+[persisted continuation jobs recipe](recipes/continuation-jobs.md).
+If you used `zai_anthropic.exs` for historical routing, see the
+[provider routing migration](#3-configure-the-reqllm-backend-explicitly).
+
 ### Index PostgreSQL recovery candidates
 
 The unified migration builds the SQL 6 index scanned by

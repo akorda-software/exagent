@@ -2,7 +2,7 @@
 # already compiled package graph. No Mix/install; this is fixture investigation,
 # not new package-byte/compile-order acceptance. Run with plain elixir:
 # elixir ...exs --ebin '/absolute/frozen/sdk/lib/*/ebin' --mode sdk
-Code.require_file("../../examples/testing_audit_harness.exs", __DIR__)
+Code.require_file("testing_audit_harness.exs", __DIR__)
 
 defmodule ExAgent.TestingAuditHarness.PackageProbe do
   import ExUnit.Assertions

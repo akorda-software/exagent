@@ -28,6 +28,8 @@ commands =
       {"cli_signal", "python3", ["test/support/cancellable_batch_signal_test.py"]},
       {"package_match", "python3", ["-B", "test/support/package_match_test.py"]},
       {"supervised_approval", "mix", ["run", "examples/supervised_approval.exs"]},
+      {"external_retrieval", "mix", ["run", "examples/external_retrieval.exs"]},
+      {"stream_failure", "mix", ["run", "examples/stream_failure.exs"]},
       {"r3", "elixir",
        [
          "-pa",
@@ -39,7 +41,7 @@ commands =
          "test/support/observability_processor_probe.exs"
        ]},
       {"evals", "mix",
-       ["run", "examples/framework_evals.exs", "--json", Path.join(evidence, "evals.json")]},
+       ["run", "test/support/framework_evals.exs", "--json", Path.join(evidence, "evals.json")]},
       {"load", "mix",
        [
          "run",

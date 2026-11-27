@@ -1,6 +1,7 @@
 # Run with plain elixir, never mix run in the library checkout:
 #   elixir test/support/package_acceptance.exs --tar /tmp/preview.tar \
 #     --work-dir /absolute/new-package-consumers --mode all
+#   elixir test/support/package_acceptance.exs --check-contents /tmp/preview.tar
 # Optional: --lock /absolute/path/mix.lock --seed 771506 --checksum TAR_SHA256
 # --prepare-only verifies package bytes and effective tooling destinations without
 # downloading/compiling anything; useful with deliberately hostile inherited env.
@@ -11,12 +12,17 @@
 # Artifacts: input hashes, package file manifest, lock snapshot and per-mode logs,
 # resolved graph, compiled provenance, test result and top-level summary.term.
 
-Code.require_file("../../examples/testing_audit_harness.exs", __DIR__)
+Code.require_file("testing_audit_harness.exs", __DIR__)
 
 defmodule PackageAcceptance.Runner do
   @modes ~w(none api sdk exporter)
   @tooling_phases ~w(tooling-preflight tooling-hex tooling-rebar)
   @consumer_phases ~w(deps-get compile-edge compile graph smoke)
+
+  def main(["--check-contents", tar]) do
+    {_, _, files} = tar |> File.read!() |> package_contents!()
+    IO.puts("Verified #{length(files)} files in the package.")
+  end
 
   def main(args) do
     {opts, [], []} =
@@ -42,41 +48,14 @@ defmodule PackageAcceptance.Runner do
     create_work_dir!(base)
 
     bytes = File.read!(tar)
-    {:ok, outer} = :erl_tar.extract({:binary, bytes}, [:memory])
-    outer = Map.new(outer, fn {name, value} -> {to_string(name), value} end)
-    version = Map.fetch!(outer, "VERSION")
-    metadata = Map.fetch!(outer, "metadata.config")
-    contents = Map.fetch!(outer, "contents.tar.gz")
-    checksum = sha256(version <> metadata <> contents)
-    true = checksum == String.downcase(String.trim(Map.fetch!(outer, "CHECKSUM")))
+    archive_sha256 = sha256(bytes)
 
     if expected = opts[:checksum] do
-      unless sha256(bytes) == String.downcase(expected),
-        do: raise("unexpected package TAR SHA256: #{sha256(bytes)} (inner #{checksum})")
+      unless archive_sha256 == String.downcase(expected),
+        do: raise("unexpected package TAR SHA256: #{archive_sha256}")
     end
 
-    {:ok, files} = :erl_tar.extract({:binary, contents}, [:compressed, :memory])
-    files = Enum.map(files, fn {name, data} -> {to_string(name), data} end)
-    names = Enum.map(files, &elem(&1, 0))
-    true = length(names) == length(Enum.uniq(names))
-
-    for {name, _} <- files do
-      unless Path.type(name) == :relative and ".." not in Path.split(name),
-        do: raise("invalid package member")
-
-      if hd(Path.split(name)) in ~w(test config deps _build .git),
-        do: raise("checkout-only directory in package: #{name}")
-
-      if name == "mix.lock", do: raise("package must not rely on checkout lock")
-
-      if String.starts_with?(name, "docs/archive/"),
-        do: raise("historical execution records do not belong in the consumer package")
-    end
-
-    for required <-
-          ~w(mix.exs README.md docs/README.md docs/changelog.md docs/guides/migration.md docs/guides/observability.md LICENSE lib/exagent.ex) do
-      unless required in names, do: raise("missing package file: #{required}")
-    end
+    {metadata, checksum, files} = package_contents!(bytes)
 
     manifest = Enum.map_join(files, "\n", fn {name, data} -> "#{sha256(data)}  #{name}" end)
     File.write!(Path.join(base, "package-files.sha256"), manifest <> "\n")
@@ -88,7 +67,7 @@ defmodule PackageAcceptance.Runner do
     input = %{
       timestamp: DateTime.to_iso8601(DateTime.utc_now()),
       tar: tar,
-      tar_sha256: sha256(bytes),
+      tar_sha256: archive_sha256,
       hex_checksum: checksum,
       package_file_count: length(files),
       lock_source: opts[:lock],
@@ -243,6 +222,61 @@ defmodule PackageAcceptance.Runner do
     write_term(base, "summary.term", %{input: input, consumers: results})
     IO.inspect(results, label: "package acceptance results")
     if Enum.any?(results, &(&1.status == :failed)), do: System.halt(1)
+  end
+
+  defp package_contents!(bytes) do
+    {:ok, outer} = :erl_tar.extract({:binary, bytes}, [:memory])
+    outer = Map.new(outer, fn {name, value} -> {to_string(name), value} end)
+    version = Map.fetch!(outer, "VERSION")
+    metadata = Map.fetch!(outer, "metadata.config")
+    contents = Map.fetch!(outer, "contents.tar.gz")
+    checksum = sha256(version <> metadata <> contents)
+    true = checksum == String.downcase(String.trim(Map.fetch!(outer, "CHECKSUM")))
+
+    {:ok, files} = :erl_tar.extract({:binary, contents}, [:compressed, :memory])
+    files = Enum.map(files, fn {name, data} -> {to_string(name), data} end)
+    names = MapSet.new(files, &elem(&1, 0))
+    true = length(files) == MapSet.size(names)
+
+    for {name, _} <- files do
+      parts = Path.split(name)
+
+      unless Path.type(name) == :relative and ".." not in parts,
+        do: raise("invalid package member")
+
+      if hd(parts) in ~w(test config deps _build .git),
+        do: raise("checkout-only directory in package: #{name}")
+
+      if name == "mix.lock", do: raise("package must not rely on checkout lock")
+
+      if String.starts_with?(name, "docs/archive/"),
+        do: raise("historical execution records do not belong in the consumer package")
+
+      if hd(parts) == "examples" do
+        file = List.last(parts)
+
+        if String.starts_with?(file, "framework_") or
+             file in ~w(testing_audit_harness.exs durable_oban.exs zai_anthropic.exs),
+           do: raise("internal or retired example in package: #{name}")
+      end
+    end
+
+    required = ~w(
+      mix.exs README.md LICENSE lib/exagent.ex
+      docs/README.md docs/changelog.md docs/guides/migration.md docs/guides/observability.md
+      priv/templates/exagent.gen.live/chat_test.eex
+      examples/continuation_job.exs examples/continuation_integrations/job_dispatch.ex
+      examples/coordination_workflows.exs examples/durable_approval.livemd
+      examples/external_retrieval.exs examples/observability.exs
+      examples/otlp_transport/collector.py examples/otlp_transport/isolated_exporter.ex
+      examples/supervised_approval.exs
+    )
+
+    for name <- required do
+      unless MapSet.member?(names, name), do: raise("missing package file: #{name}")
+    end
+
+    {metadata, checksum, files}
   end
 
   defp isolated_env(base) do

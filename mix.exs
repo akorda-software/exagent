@@ -35,11 +35,49 @@ defmodule ExAgent.MixProject do
   end
 
   defp package do
+    examples = ~w(
+      examples/approval_demo/README.md
+      examples/approval_demo/demo.exs
+      examples/approval_demo/run.sh
+      examples/approval_demo/selftest.exs
+      examples/approval_demo/start.exs
+      examples/cancellable_batch.exs
+      examples/cancellable_batch.py
+      examples/continuation_integrations/README.md
+      examples/continuation_integrations/job_dispatch.ex
+      examples/continuation_job.exs
+      examples/conversation_eval.exs
+      examples/coordination_workflows.exs
+      examples/demo.exs
+      examples/dnd_session.exs
+      examples/durable_approval.livemd
+      examples/external_retrieval.exs
+      examples/flow_pipeline.exs
+      examples/model_handoff.exs
+      examples/multi_agent_session.exs
+      examples/observability.exs
+      examples/openrouter.exs
+      examples/otlp_transport/README.md
+      examples/otlp_transport/collector.py
+      examples/otlp_transport/collector.yaml
+      examples/otlp_transport/isolated_exporter.ex
+      examples/otlp_transport/vm_http_worker.exs
+      examples/otlp_transport/vm_launcher.py
+      examples/otlp_transport/vm_worker.exs
+      examples/sandbox.exs
+      examples/stateful_agent.exs
+      examples/stream_failure.exs
+      examples/streaming.exs
+      examples/structured_output.exs
+      examples/supervised_approval.exs
+    )
+
     [
       licenses: ["MIT"],
       links: %{"GitHub" => @source_url},
       files:
-        ~w(lib priv examples mix.exs README.md usage-rules.md docs/home.md docs/assets docs/site docs/markdown_formatter.exs docs/README.md docs/status.md docs/changelog.md docs/guides docs/architecture/overview.md LICENSE .formatter.exs)
+        ~w(lib priv mix.exs README.md usage-rules.md docs/home.md docs/assets docs/site docs/markdown_formatter.exs docs/README.md docs/status.md docs/changelog.md docs/guides docs/architecture/overview.md LICENSE .formatter.exs) ++
+          examples
     ]
   end
 

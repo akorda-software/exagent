@@ -24,17 +24,7 @@ defmodule ExAgent.InstallTest do
     {ExAgent.Chat.Reader, :notice, 3},
     # Branch the closed history for regeneration and edited prompts.
     {ExAgent.Server, :regenerate, 2},
-    {ExAgent.Server, :regeneration_target, 1},
-    # Generated tests exercise reviewed drafts and durable upgrade and recovery.
-    {ExAgent.Classifier, :classify, 2},
-    {ExAgent.Classifier, :new, 1},
-    {ExAgent.Guardrail, :output, 2},
-    {ExAgent.Guardrail, :stream, 2},
-    {ExAgent.Continuation, :adopt, 4},
-    {ExAgent.Continuation, :census, 1},
-    {ExAgent.Continuation, :census, 2},
-    {ExAgent.Continuation.Recovery, :sweep, 1},
-    {ExAgent.Retention, :erase, 3}
+    {ExAgent.Server, :regeneration_target, 1}
   ]
 
   # Igniter.Test matches globs against absolute paths. Load the virtual files
@@ -102,6 +92,8 @@ defmodule ExAgent.InstallTest do
       refute show =~ "Server.events_since("
       refute show =~ "new_messages:"
       assert map_size(files) >= 12
+      chat_test = Map.fetch!(files, "test/chat_host_web/chat_live_test.exs.source")
+      assert length(String.split(String.trim_trailing(chat_test, "\n"), "\n")) <= 350
 
       agent = Map.fetch!(files, "lib/chat_host/agents/chat.ex.source")
       assert agent =~ ~s|@policy %{"id" => "chat-policy", "version" => "1"}|
@@ -130,9 +122,14 @@ defmodule ExAgent.InstallTest do
     sources = Path.wildcard(Path.join(@fixtures, "gen_live/golden/**/*.source"))
     assert sources != []
 
-    for path <- sources do
-      verify_calls!(File.read!(path), Path.relative_to(path, @fixtures), stable_calls)
-    end
+    emitted_candidates =
+      for path <- sources,
+          call <- verify_calls!(File.read!(path), Path.relative_to(path, @fixtures), stable_calls),
+          not MapSet.member?(stable_calls, call),
+          into: MapSet.new(),
+          do: call
+
+    assert emitted_candidates == MapSet.new(@template_candidates)
   end
 
   test "generator help and the missing positional error give the supported command" do
@@ -476,6 +473,8 @@ defmodule ExAgent.InstallTest do
              end),
              inspect({mod, fun, arity})
     end
+
+    calls
   end
 
   defp exagent_calls(ast) do

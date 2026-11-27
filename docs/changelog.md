@@ -1999,6 +1999,22 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Generated chat and evaluation
 
+- A new Phoenix chat ships a short suite for sending and streaming, approving
+  after the conversation owner restarts, and checking Doctor. The original
+  framework regressions run in ExAgent's generated Phoenix consumer. The
+  generated-code guarantee in 3.x now covers the candidate calls emitted by
+  the smaller suite and the application scaffold. Keep any host-specific
+  tests from your earlier scaffold and follow each API's published stability
+  tier. [Migration](guides/migration.md#update-a-generated-phoenix-chat)
+- The Hex package lists the examples it ships. Framework evals and audit
+  scripts run from `test/support/` in the checkout. For the retired
+  `durable_oban.exs` sketch, use the
+  [persisted continuation jobs recipe](guides/recipes/continuation-jobs.md).
+  The [provider routing migration](guides/migration.md#3-configure-the-reqllm-backend-explicitly)
+  covers the earlier ZAI alias used by `zai_anthropic.exs`. The retained
+  retrieval and stream-fallback examples now exercise 3.0's fixed failure
+  notice and partial token accounting.
+
 - A fresh Phoenix install compiles before chat generation and rolls its empty
   ExAgent schema back to version 0. The generator starts with one catalog
   definition, and the guides create its lock before the tests. The generated

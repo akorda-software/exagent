@@ -31,9 +31,10 @@ enforce the run's authority and your source's access control.
 ## Handle source failures
 
 Callback errors, exceptions and catchable throws/exits map to
-`retrieval_unavailable`. Private source responses, headers and connection settings
-are not copied into tool results or error messages. The example performs no
-automatic source retry. Reconcile any uncertain external effect separately.
+`:retrieval_unavailable` in the host's `RunError.reason`. Conversation history
+stores the fixed notice `"The tool failed."`. The recipe keeps private source
+responses, headers and connection settings out of both. The host decides whether
+to retry. Reconcile any uncertain external effect separately.
 
 Run the deterministic example locally:
 

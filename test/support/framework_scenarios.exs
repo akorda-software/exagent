@@ -557,16 +557,16 @@ defmodule ExAgent.FrameworkScenarios do
     }
 
   def provenance do
-    root = Path.expand("..", __DIR__)
+    root = Path.expand("../..", __DIR__)
 
     (Path.wildcard(Path.join(root, "lib/**/*.ex")) ++
        Enum.map(
          [
            "mix.exs",
            "mix.lock",
-           "examples/framework_scenarios.exs",
-           "examples/framework_evals.exs",
-           "examples/testing_audit_harness.exs",
+           "test/support/framework_scenarios.exs",
+           "test/support/framework_evals.exs",
+           "test/support/testing_audit_harness.exs",
            "test/support/framework_load_probe.exs"
          ],
          &Path.join(root, &1)

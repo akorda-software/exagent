@@ -1,5 +1,5 @@
 # Explicit acceptance manifests, independent of the scenario/probe producers.
-# Kept with the examples so packaged examples can run without checkout test files.
+# Shared by the repository's probes and TAR consumer acceptance runner.
 # Validators consume decoded JSON (string keys), never trust a producer's passed
 # flag alone, and return diagnostic labels instead of discarding a failed report.
 defmodule ExAgent.TestingAuditHarness do

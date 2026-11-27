@@ -157,8 +157,9 @@ directory. Skills never grant permissions or run scripts. Read the
   param**, so annotate everything you want validated/typed.
 - Tool args arrive as a map keyed by **string** names; the macro maps them to the
   function's positional args. You just read the named function args, not the map.
-- Tools run in the supervised task pool. Make side-effectful tools idempotent if
-  you wrap runs in a retrying job (Oban) — see `examples/durable_oban.exs`.
+- Tools run in the supervised task pool. For retrying jobs, bind effects to
+  persisted continuations and reconcile uncertainty before retrying.
+  [Continuation jobs](../../docs/guides/recipes/continuation-jobs.md)
 - Don't mutate global state from a tool and expect the run to observe it — return
   data, or (in a Session) propose changes via the `SharedState` handle (see
   `exagent-session`).

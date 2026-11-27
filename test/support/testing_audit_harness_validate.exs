@@ -1,6 +1,6 @@
 # Independent JSON acceptance, with no scenario execution:
 # elixir -pa '_build/test/lib/jason/ebin' ...exs c0|evals|load /absolute/report.json
-Code.require_file("../../examples/testing_audit_harness.exs", __DIR__)
+Code.require_file("testing_audit_harness.exs", __DIR__)
 [kind, path] = System.argv()
 report = path |> File.read!() |> Jason.decode!()
 

@@ -172,7 +172,7 @@ defmodule ExAgent.Examples.ExternalRetrieval do
 
       assert partial.request_count == 1 and partial.tool_calls == 1
 
-      assert [%Part.ToolReturn{status: :failed, content: ":retrieval_unavailable"}] =
+      assert [%Part.ToolReturn{status: :failed, content: "The tool failed."}] =
                Enum.filter(Message.parts(partial.messages), &match?(%Part.ToolReturn{}, &1))
 
       refute inspect(partial.messages, limit: :infinity) =~ private_error

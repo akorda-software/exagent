@@ -39,7 +39,8 @@ def qualify(args, root):
                MIX_HOME=str(mix), MIX_ARCHIVES=str(mix / "archives"), MIX_REBAR3=str(mix / "rebar3"),
                HEX_HOME=str(work / "hex"), REBAR_CACHE_DIR=str(work / "rebar"),
                HEX_CACERTS_PATH="/etc/ssl/certs/ca-certificates.crt", ERL_FLAGS="+S 4:4",
-               EXAGENT_OFFLINE="1", EXAGENT_FRAMEWORK_CORE=str(core), PGUSER=getpass.getuser())
+               EXAGENT_OFFLINE="1", EXAGENT_FRAMEWORK_CORE=str(core), PGUSER=getpass.getuser(),
+               PGPORT=str(args.pg_port))
     report = {"passed": False, "commands": [], "consumer_lock_sha256": checksum(consumer / "mix.lock")}
 
     def command(label, argv, timeout=120, *, expected=0, diagnostic=None):
@@ -86,19 +87,25 @@ def qualify(args, root):
                 raise ValueError(f"{variant} paths differ: missing={missing}, misplaced={misplaced}")
 
         def exercise(suffix="", no_auth=False):
-            for name in ("admission_remount_test.exs", "chat_timeout_test.exs",
-                         "stream_replay_test.exs", "input_pause_test.exs"):
-                test = root / "test/support/framework_integrations" / (name + ".source")
-                source = rename_host(test.read_text())
-                if no_auth:
-                    source = source.replace("setup :register_and_log_in_user", "setup do\n    %{scope: :local}\n  end")
-                (consumer / "test/support_saas_web" / name).write_text(source)
             command("compile" + suffix, ["mix", "compile", "--force", "--warnings-as-errors"])
             hooks = consumer / "_build/test/phoenix-colocated/support_saas/SupportSaaSWeb.ChatLive.Show"
             (admission_hook,) = hooks.glob("*.js")
             command("browser-admission" + suffix, ["node", root / "test/support/framework_integrations/admission_hook_test.mjs",
                                                    admission_hook])
             command("tests" + suffix, ["mix", "test", "--warnings-as-errors", "--seed", "0"])
+
+            regressions = []
+            for name in ("admission_remount_test.exs", "chat_regression_test.exs", "chat_timeout_test.exs",
+                         "stream_replay_test.exs", "input_pause_test.exs"):
+                test = root / "test/support/framework_integrations" / (name + ".source")
+                source = rename_host(test.read_text())
+                if no_auth:
+                    source = source.replace("setup :register_and_log_in_user", "setup do\n    %{scope: :local}\n  end")
+                path = Path("test/support_saas_web") / name
+                (consumer / path).write_text(source)
+                regressions.append(str(path))
+            command("regressions" + suffix,
+                    ["mix", "test", *regressions, "--warnings-as-errors", "--seed", "0"])
 
         command("generate", generate)
         command("missing-lock", ["mix", "exagent.catalog.lock", "--check"],
@@ -122,7 +129,8 @@ def qualify(args, root):
         command("postgres-version", [pg / "postgres", "--version"])
         command("initdb", [pg / "initdb", "-D", data, "--auth=trust", "--no-locale", "--encoding=UTF8"])
         command("postgres-start", [pg / "pg_ctl", "-D", data, "-l", work / "postgres.log", "-w",
-                                   "-o", "-c listen_addresses='' -c unix_socket_directories=. -c unix_socket_permissions=0700", "start"])
+                                   "-o", f"-p {args.pg_port} -c listen_addresses='' "
+                                   "-c unix_socket_directories=. -c unix_socket_permissions=0700", "start"])
         exercise()
         command("doctor-store-recovery", ["mix", "exagent.doctor", "--check-store", "--check-recovery"])
         doctor = (work / "doctor-store-recovery.log").read_text()

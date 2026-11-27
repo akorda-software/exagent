@@ -1,19 +1,21 @@
 # Run offline with MIX_ENV=test mix run examples/stream_failure.exs
-alias ExAgent.{Message.Response, Models.Fallback, Models.Test, RequestError, RunError}
+alias ExAgent.{Models.Fallback, Models.Test, RequestError, RunError}
+alias ExAgent.Message.{Response, Usage}
 
 timeout = %RequestError{provider: :test, reason: :timeout, transport: :timeout}
+backup = %Test{label: "backup", usage: %Usage{input_tokens: 5, output_tokens: 2}}
 
 run = fn previews ->
   primary = %Test{script: [Test.stream(previews, {:error, timeout})]}
-
-  group =
-    Fallback.new(models: [primary, %Test{label: "backup"}], retry_transport: true, max_retries: 0)
+  group = Fallback.new(models: [primary, backup], retry_transport: true, max_retries: 0)
 
   ExAgent.new(model: group) |> ExAgent.run_stream("Hello") |> Enum.to_list()
 end
 
 # With no output delivered the backup can answer. Its tokens only cover its attempt.
-{:result, %{output: "backup", usage_status: :partial}} = List.last(run.([]))
+{:result,
+ %{output: "backup", usage_status: :partial, usage: %{input_tokens: 5, output_tokens: 2}}} =
+  List.last(run.([]))
 
 # After these deltas, the same timeout belongs to the committed stream.
 events = run.(text_delta: "Hel", text_delta: "lo", usage: :unknown)

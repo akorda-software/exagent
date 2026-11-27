@@ -52,7 +52,7 @@ Fases, en orden: `whitespace`, `staged-whitespace`, `format` (sin escribir),
 `harness` (compilación estricta, C0,
 snippets, R3, evals y load smoke), `suite` (semilla 37556), `chaos` si se
 solicita, `docs` (ExDoc estricto), `docs-links`, `package` (`hex.build`),
-`package-match` (sólo con particiones), `package-isolation` y, si se pide,
+`package-contents`, `package-match` (sólo con particiones), `package-isolation` y, si se pide,
 `package-consumers`. Un fallo detiene la rutina.
 
 - **Dependencias.** `hex-audit` ejecuta `HEX_OFFLINE=1 mix hex.audit` sobre el
@@ -82,7 +82,7 @@ solicita, `docs` (ExDoc estricto), `docs-links`, `package` (`hex.build`),
   conservan. La serie sigue siendo la referencia: también detecta
   interacciones por estado global entre archivos.
 - **`--package-consumers`:** instala el TAR en los grafos none/API/SDK/exporter,
-  con los ocho casos de [`package_manifest/1`](../../examples/testing_audit_harness.exs)
+  con los ocho casos de [`package_manifest/1`](../../test/support/testing_audit_harness.exs)
   (incluido C7) en cada uno, en destinos aislados. Descarga tooling y deps.
 
 ### Criterio de publicación
@@ -266,6 +266,7 @@ la fuente (por defecto `main`).
 
 ```bash
 EXAGENT_OFFLINE=1 mix hex.build --output <dir>/exagent.tar
+elixir test/support/package_acceptance.exs --check-contents <dir>/exagent.tar
 elixir test/support/package_acceptance_isolation.exs <dir>/exagent.tar
 elixir test/support/package_acceptance.exs --tar <dir>/exagent.tar \
   --work-dir <directorio-nuevo> --mode all --seed 771506

@@ -13,10 +13,11 @@ The runner prepares locked consumer dependencies in the `:support_saas` app
 with modules under `SupportSaaS`. It checks the generated paths against
 the host layout, exercises failed CLI commands and reruns generation to
 check idempotence. It regenerates a removed Show module in the existing host.
-It compiles and exercises both auth variants with `--model test` and private
-PostgreSQL. Both run the compiled admission hook, the admission and demand
-read timeouts, lost-ack remount, narration and accepted transcript replay.
-The local variant also checks the production
-guard.
+It compiles and tests each generated host with `--model test` against private
+PostgreSQL. Then it copies in the repository's chat regressions for that
+variant, including admission and demand read timeouts, lost-ack remounts,
+reviewed drafts, durable approval and accepted transcript replay. Both
+variants run the compiled admission hook. The local variant also checks the
+production guard.
 Inspect command logs, generated file hashes and cleanup in `report.json`.
 Dependency preparation needs package access. No model endpoint is involved.

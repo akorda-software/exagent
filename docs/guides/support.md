@@ -29,8 +29,10 @@ capability limits below. [Upgrade guide](migration.md#check-the-api-stability-ti
 The ExAgent calls emitted by 3.0's `mix exagent.install` and
 `mix exagent.gen.live` remain compatible throughout 3.x. A change that would
 break generated code requires a deprecation cycle or a rewrite provided by
-`mix exagent.upgrade`. This guarantee covers the specific candidate calls
-listed in the generator contract test, including calls in the generated tests.
+`mix exagent.upgrade`. The generator contract test checks the exact set of
+candidate calls in both generated variants, including the host tests. Calls
+exercised in the source repository's regression suite follow the stability
+tier of their API.
 
 `ExAgent.Migration.up/1`, `down/1`, `current_version/0` and
 `migrated_version/1` are stable. The unified PostgreSQL version sequence is

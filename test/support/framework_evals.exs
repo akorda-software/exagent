@@ -1,6 +1,6 @@
 # Deterministic offline framework evals (two generic domains, no LLM or judge):
-#   EXAGENT_OFFLINE=1 MIX_ENV=test mix run examples/framework_evals.exs
-#   EXAGENT_OFFLINE=1 MIX_ENV=test mix run examples/framework_evals.exs --json /tmp/framework-evals.json
+#   EXAGENT_OFFLINE=1 MIX_ENV=test mix run test/support/framework_evals.exs
+#   EXAGENT_OFFLINE=1 MIX_ENV=test mix run test/support/framework_evals.exs --json /tmp/framework-evals.json
 # Exit 1 on failed criteria. Use --json for machine input: framework diagnostics
 # may precede the JSON printed to stdout (the failed checkpoint is intentional).
 Code.require_file("framework_scenarios.exs", __DIR__)
