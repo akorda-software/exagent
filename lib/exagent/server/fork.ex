@@ -1,13 +1,169 @@
 defmodule ExAgent.Server.Fork do
   @moduledoc false
 
-  alias ExAgent.{Retention, RuntimeIdentity, Store}
+  alias ExAgent.{CallTimeout, Options, Retention, RuntimeIdentity, Server, ServerCall, Store}
   alias ExAgent.Compaction.Projection
   alias ExAgent.Continuation.{Deferral, GuardrailEvidence, Record, Retry, Storage}
   alias ExAgent.Message.{Part, Request, Response, Usage}
   alias ExAgent.Retention.{Inventory, Subject}
-  alias ExAgent.Server.Snapshot
+  alias ExAgent.Server.{Lifecycle, Snapshot}
+  alias ExAgent.Server.Request, as: TurnRequest
   alias ExAgent.Store.Scope
+
+  def regenerate(server, opts, allowed_run_options) do
+    opts =
+      Options.validate!(
+        opts,
+        "Server.regenerate",
+        [
+          :destination,
+          at: :last_user,
+          prompt: nil,
+          run_options: [],
+          admit: nil,
+          timeout: CallTimeout.default()
+        ],
+        [:destination]
+      )
+
+    {manager, new_id} =
+      case opts[:destination] do
+        {manager, id} when is_atom(manager) and not is_nil(manager) -> {manager, id}
+        _ -> Options.invalid!("Server.regenerate", :destination, "{manager, new_id}")
+      end
+
+    Options.check!(
+      Record.text?(new_id),
+      "Server.regenerate",
+      :destination,
+      "a manager and a destination ID of 1–512 UTF-8 bytes"
+    )
+
+    timeout = CallTimeout.validate!(opts[:timeout])
+    at = opts[:at]
+
+    Options.check!(
+      at == :last_user or Record.text?(at),
+      "Server.regenerate",
+      :at,
+      "a root run ID or :last_user"
+    )
+
+    admit = opts[:admit]
+
+    Options.check!(
+      is_nil(admit) or is_function(admit, 2),
+      "Server.regenerate",
+      :admit,
+      "a binary function"
+    )
+
+    run = TurnRequest.options!(opts[:run_options], allowed_run_options)
+
+    with :ok <- TurnRequest.valid_request_id(run[:request_id]),
+         :ok <- validate_replacement(opts[:prompt]),
+         :ok <- ExAgent.Conversations.admission_open(manager),
+         {:ok, {branch, original, store, generation}} <-
+           ExAgent.Conversations.branch(server, new_id, {:before, at}, timeout) do
+      key = {branch.namespace, new_id}
+      prompt = opts[:prompt] || original
+
+      result =
+        with {:ok, _} <- ExAgent.Message.Part.User.normalize_content(prompt),
+             :ok <- admit_branch(admit, key, prompt) do
+          case ExAgent.Conversations.call(
+                 manager,
+                 key,
+                 fn pid ->
+                   case ServerCall.read(pid, {:fork_store, store, key}, timeout) do
+                     :ok -> Server.send_message(pid, prompt, Keyword.put(run, :queue, false))
+                     {:error, _} = error -> error
+                   end
+                 end,
+                 create: false,
+                 timeout: timeout
+               ) do
+            {:error, reason}
+            when reason in [:unavailable, :not_found, :destination_store_mismatch] ->
+              {:discard, reason}
+
+            result ->
+              result
+          end
+        else
+          {:error, reason} -> {:discard, reason}
+        end
+
+      case result do
+        {:ok, receipt} ->
+          {:ok, Map.put(receipt, :branch, branch)}
+
+        {:discard, reason} ->
+          case discard(store, new_id, generation) do
+            :ok -> {:error, reason}
+            {:error, _} -> {:error, {:branch_created, branch, reason}}
+          end
+
+        {:error, reason} ->
+          {:error, {:branch_created, branch, reason}}
+      end
+    end
+  end
+
+  defp validate_replacement(nil), do: :ok
+
+  defp validate_replacement(prompt) do
+    with {:ok, _} <- ExAgent.Message.Part.User.normalize_content(prompt), do: :ok
+  end
+
+  defp admit_branch(nil, _, _), do: :ok
+
+  defp admit_branch(fun, key, prompt) do
+    case fun.(key, prompt) do
+      :ok -> :ok
+      {:error, _} = error -> error
+      _ -> {:error, :admission_policy}
+    end
+  end
+
+  @doc stability: :candidate
+
+  def regeneration_target(state) do
+    if state.status == :idle and is_nil(state.checkpoint_error) and
+         is_nil(state.continuation_checkpoint) do
+      {:reply, target(state.history), state}
+    else
+      {:reply, {:error, :turn_not_closed}, state}
+    end
+  end
+
+  def fork_history(state, new_id, cut) do
+    result =
+      cond do
+        Lifecycle.conversation_draining?(state) ->
+          {:error, :unavailable}
+
+        state.checkpoint_error || state.continuation_checkpoint ->
+          {:error, :checkpoint_pending}
+
+        cut == {:before, :last_user} and state.current ->
+          {:error, :busy}
+
+        true ->
+          with {:ok, {receipt, prompt, generation}} <-
+                 create(state.store, state.agent_id, new_id, cut),
+               do: {:ok, {receipt, prompt, state.store, generation}}
+      end
+
+    {:reply, result, state}
+  end
+
+  def check_store(state, store, key) do
+    if key == {state.namespace, state.agent_id} and
+         Retention.Subject.same_store?(state.store, store),
+       do: {:reply, :ok, state},
+       else: {:reply, {:error, :destination_store_mismatch}, state}
+  end
 
   def create(%Scope{store: {module, config}, namespace: namespace}, origin, destination, cut)
       when module in [Store.ETS, Store.Postgres] do

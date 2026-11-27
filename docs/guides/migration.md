@@ -78,6 +78,9 @@ writes approval and run header v2. Readers also accept approval and run
 header v1. PostgreSQL writers can opt into fragments with `segments: true`.
 Both descriptors read inline and fragmented rows.
 
+The internal Server split preserves the public API and the level 1 Store
+format for existing snapshots and continuations.
+
 Use the following procedure when a future 3.x release adds a Store format level.
 
 1. Apply the additive schema migration and record the table's active write

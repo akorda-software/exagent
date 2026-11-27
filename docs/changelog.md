@@ -27,6 +27,9 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   artifacts. Stable GitHub releases trigger Hex publication.
   [Release procedure](https://github.com/akorda-software/exagent/blob/main/docs/development/releasing.md#lanzar-la-versión-oficial)
 
+- The Server delegates turn admission, lifecycle, event delivery and
+  persistence to internal modules behind its existing API.
+
 - Generated chat adoption fixes. With `child_events: :all`, a C7 Server
   reports the candidate lifecycle of each executed delegate. A
   `projection: :chat` page restores the transcript, cursors and active

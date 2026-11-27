@@ -1704,6 +1704,12 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
 
 **Módulos.**
 - `ExAgent.Server`: GenServer dueño de historia, modelo, uso acumulado y cola volátil. Los runs se ejecutan en tareas propias.
+- La API y los callbacks de `Server` conservan un solo punto de entrada.
+  Bajo `Server`, `Lifecycle` gestiona al dueño, `Request` valida y prepara
+  peticiones, `Queue` admite y despacha turnos y `Turn` asienta el resultado
+  del worker. `EventStream` publica los eventos y mantiene el replay,
+  el borrador y los lectores. `Persistence` gestiona snapshots y
+  coordina con `ContinuationOps` y `Cancellation` para las operaciones C7.
 - `ExAgent.Server.Snapshot`: checkpoint JSON v4 de la conversación, con lectores v1–v3.
   `output_guarded` guarda la política de presentación. Restaurar un historial
   protegido o sin política registrada mantiene oculta la respuesta bruta
@@ -4035,6 +4041,18 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Procedimiento de publicación](../development/releasing.md#lanzar-la-versión-oficial)
 - **Evidencia.** El fixture de `101382b` verifica la lista completa de
   bloqueos y un segundo chequeo con metadatos y empaquetado simulados.
+
+### 2026-11-27 — División interna de Server (ola 35, U7)
+
+- Las 70 cláusulas de llamada del dueño y sus operaciones ocupaban 4.262
+  líneas en un archivo. Cada grupo de operaciones queda junto a sus
+  validaciones y transiciones, ejecutadas en el mismo dueño.
+- Los callbacks conservan la precedencia de las lecturas, los controles y
+  la barrera de mutación. Un reintento con clave sigue comprobando el recibo
+  antes de la barrera y la cancelación C7 pasa por el mismo CAS.
+- La API y el formato de Store nivel 1 siguen vigentes. La comprobación
+  regenera el manifiesto y ejercita los contratos existentes de Server, el
+  Store PostgreSQL y el caos de clúster.
 
 ### 2026-11-27 — Correcciones de QA-w34a
 
