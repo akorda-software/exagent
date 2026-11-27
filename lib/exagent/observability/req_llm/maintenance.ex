@@ -17,14 +17,14 @@ defmodule ExAgent.Observability.ReqLLM.Maintenance do
   TTL can remove a live request's tracking and lose its terminal diagnostics.
   This child does not configure or enforce the application's request deadlines.
 
-  One node-local worker periodically calls ReqLLM's public pruning API for the
+  Each node-local worker periodically calls ReqLLM's public pruning API for the
   integrated handler only. It stays dormant when that handler is absent. It
   never attaches/detaches a bridge, starts an SDK, finishes a span or prunes
   another handler. Stopping the child leaves the host's tracing configuration
-  intact. The next timer is scheduled after each pass, so scans do not overlap.
+  intact. Each worker schedules its next timer after the current pass.
 
-  `stats/0` exposes numeric cleanup counters and a fixed status, without request
-  IDs, content or span data. Counters reset when supervision restarts the worker.
+  `stats/0` exposes the default worker's numeric cleanup counters and status,
+  without request IDs, content or span data. Counters reset on restart.
   ReqLLM scans its matching entries; its transient allocation and the overall
   table size are not a hard memory bound. Request admission remains host-owned.
   No child is installed automatically by ExAgent or
@@ -32,7 +32,10 @@ defmodule ExAgent.Observability.ReqLLM.Maintenance do
   """
 
   use GenServer
+  alias ExAgent.Options
   alias ExAgent.Observability.ReqLLM, as: Integration
+
+  @label "ReqLLM.Maintenance"
 
   @type stats :: %{
           ticks: non_neg_integer(),
@@ -42,18 +45,49 @@ defmodule ExAgent.Observability.ReqLLM.Maintenance do
           status: :waiting | :active | :detached
         }
 
-  @doc "Start the singleton through the application's supervision tree."
+  @doc """
+  Start the worker through the application's supervision tree.
+
+  Requires a positive integer `:ttl_ms` and an `:interval_ms` in `1..4_294_967_295`.
+  The optional `:name` is a local registered atom and defaults to this module.
+  Invalid configuration raises `ArgumentError` before starting the worker.
+  """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(options) do
-    if valid?(options) do
-      GenServer.start_link(__MODULE__, Map.new(options), name: __MODULE__)
-    else
-      {:error, :invalid_maintenance_configuration}
-    end
+    opts =
+      Options.validate!(options, @label, [:ttl_ms, :interval_ms, name: __MODULE__], [
+        :ttl_ms,
+        :interval_ms
+      ])
+
+    Options.check!(
+      is_integer(opts[:ttl_ms]) and opts[:ttl_ms] > 0,
+      @label,
+      :ttl_ms,
+      "a positive integer"
+    )
+
+    Options.check!(
+      opts[:interval_ms] in 1..4_294_967_295,
+      @label,
+      :interval_ms,
+      "an integer in 1..4_294_967_295"
+    )
+
+    name = opts[:name]
+
+    Options.check!(
+      is_atom(name) and name not in [nil, false, true, :undefined],
+      @label,
+      :name,
+      "a local registered atom"
+    )
+
+    GenServer.start_link(__MODULE__, Map.new(opts), name: name)
   end
 
   @doc """
-  Read this worker's counters. Returns `{:error, :unavailable}` when it is not
+  Read the default worker's counters. Returns `{:error, :unavailable}` when it is not
   running or does not reply within five seconds.
   """
   @spec stats() :: stats() | {:error, :unavailable}
@@ -121,12 +155,5 @@ defmodule ExAgent.Observability.ReqLLM.Maintenance do
         Keyword.keyword?(handler.config) and
         Keyword.get(handler.config, :adapter) == Integration
     end)
-  end
-
-  defp valid?(options) do
-    Keyword.keyword?(options) and
-      Enum.sort(Keyword.keys(options)) == [:interval_ms, :ttl_ms] and
-      is_integer(options[:ttl_ms]) and options[:ttl_ms] > 0 and
-      is_integer(options[:interval_ms]) and options[:interval_ms] in 1..4_294_967_295
   end
 end

@@ -755,7 +755,9 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   o por ruta de claves de objeto. Los globs conservan la comparación por bytes
   para texto. `:command` compara un prefijo de argv literal y rechaza sintaxis
   de shell. `:url` compara origen HTTP(S), con puerto efectivo e IDNA, y
-  prefijo por segmentos normalizados. `:path` compara rutas absolutas por
+  prefijo por segmentos normalizados. Si falta IDNA, la construcción de una
+  regla con host DNS o IPv4 indica la dependencia `{:idna, "~> 8.0"}`.
+  `:path` compara rutas absolutas por
   componentes tras expandir los puntos. La resolución de symlinks pertenece
   a la tool. Un campo ausente deja inaplicable su regla. Un valor presente y
   mal formado para un comparador deniega la llamada. Con listas de URLs o
@@ -1472,7 +1474,8 @@ que aporta el host. Un codec configurado por el host tiene prioridad.
 La instalación inicial compila antes de generar el chat y deja en
 `:exagent_doctor` los descriptores del Store y Conversations.
 Su migración inicial vuelve al nivel 0 con el esquema vacío. La migración
-de actualización vuelve a la versión unificada anterior.
+de actualización fija la versión literal más alta de las subidas unificadas
+que ya figuran en las migraciones del Repo. Un host 2.x vuelve a 0.
 `gen-live` verifica la app y PostgreSQL con Models.Test en una app cuyo
 nombre difiere de la forma snake del módulo. Para runs sin Server se
 conserva la receta `job_dispatch.ex`.
@@ -2015,7 +2018,10 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
 
   - Si ya hay otro bridge activo, devuelve `{:error, :conflicting_req_llm_bridge}`. En la petición, el error es
     `{:observability_conflict, :req_llm_bridge}` y llega antes del IO.
-  - `Maintenance` es un hijo opcional (`ttl_ms`, `interval_ms`) que poda el ETS del bridge.
+  - `Maintenance` es un hijo opcional que poda el ETS del bridge. Requiere
+    `:ttl_ms` y `:interval_ms` y admite `:name` como átomo local. El proceso
+    usa el nombre del módulo por defecto. La configuración inválida lanza
+    `ArgumentError` antes del arranque.
 
 **Invariantes y guards.**
 - Un recibo reconoce la admisión de un run o acredita su cancelación en cola.
@@ -2133,8 +2139,9 @@ códecs y autorización; el registro solo contiene datos y evidencia.
   search path registra la versión unificada. La versión 1 agrupa SQL 1–6,
   Jobs, Budget, RateLimiter, Memory y ResultStore. La versión 2 añade
   etiquetas opcionales a Budget y el registro de avisos por umbral. La
-  versión 3 añade el índice de temporizadores (Store SQL 7). Cada versión
-  publicada conserva su DDL de subida y bajada.
+  versión 3 añade el índice de temporizadores (Store SQL 7). La versión 4
+  añade y reserva `exagent_follow_ups`. Cada versión publicada conserva su
+  DDL de subida y bajada.
   Conserva las tablas heredadas y sus datos. El rollback a 1 elimina esa
   atribución y los avisos. El rollback a 0 elimina el alta y los objetos
   propios vacíos, conservando la DDL aditiva en tablas heredadas.
@@ -3981,6 +3988,28 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-27 — Reversión generada y validación de configuración (ola 35)
+
+- **Problema.** La reversión generada desde 2.3.0 dejaba el ledger en v3.
+  Los layouts actuales aceptaban la tabla de seguimientos. El diagnóstico
+  de reglas URL omitía IDNA y Maintenance devolvía un error fuera de K1.
+- **Decisión.** El instalador fija el destino de reversión desde las
+  migraciones con versiones literales del Repo. El layout v4 reserva
+  `exagent_follow_ups`. La regla URL identifica la dependencia ausente al
+  construirse y Maintenance valida con `Options` antes de arrancar.
+- **Alternativas.** Consultar el ledger de una base durante la generación
+  ligaría un archivo reproducible a esa base. Reservar el nombre desde v1
+  impediría reproducir layouts anteriores a los seguimientos.
+- **Impacto y migración.** Una subida desde 2.3.0 fija `down(version: 0)`.
+  Los hosts que usan la tabla reservada en v1–v3 conservan sus migraciones
+  y requieren otro nombre para v4. Maintenance sigue siendo candidata.
+  Admite un `:name` local y lanza `ArgumentError` con opciones inválidas.
+  [Migración](../guides/migration.md#upgrade-postgresql-and-roll-out-a-store-format-level)
+- **Evidencia.** PostgreSQL 17.4 revierte el archivo generado y conserva
+  las filas de Store y Memory de 2.3.0. Las pruebas de Igniter comprueban
+  los pines v2 y v3 y el nombre reservado. Un BEAM sin IDNA comprueba el
+  diagnóstico. Las pruebas OTP cubren arranque, rechazo y registros locales.
 
 ### 2026-11-27 — Correcciones de QA-w34a
 

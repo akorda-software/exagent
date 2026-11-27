@@ -630,8 +630,8 @@ covers the entire string, with `*` for zero or more bytes and `?` for one byte.
   An absolute path or a launcher such as `env`, `nice` or `busybox` has
   its own prefix. Use an allowlist with `default: :deny`.
 - `{:url, prefix}` matches an absolute HTTP(S) origin and path segments.
-  The host is normalized to ASCII with IDNA and the origin includes the
-  port. Omitted ports mean 80 for HTTP and 443 for HTTPS. Path matching
+  DNS and IPv4 hosts are normalized with `{:idna, "~> 8.0"}`. The origin
+  includes the port. Omitted ports mean 80 for HTTP and 443 for HTTPS. Path matching
   collapses repeated slashes and resolves dot segments, including
   percent-encoded dots. Credentials, encoded separators and other ambiguous
   path syntax are rejected. The prefix takes just the origin and path.

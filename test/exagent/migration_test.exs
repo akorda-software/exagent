@@ -104,7 +104,7 @@ defmodule ExAgent.MigrationTest do
              )
   end
 
-  test "enrolls the v2.3.0 Store and Memory schema in place and preserves it on rollback" do
+  test "the generated upgrade enrolls the v2.3.0 Store and Memory schema and rolls back to 0" do
     # DDL from Store.Postgres.migrate/2 and Memory.Postgres.migrate/2 at v2.3.0.
     Repo.query!(~s"""
     CREATE TABLE "Messages" (
@@ -130,18 +130,61 @@ defmodule ExAgent.MigrationTest do
              ExAgent.Memory.Postgres.store(memory, "tenant", 0, %{"note" => "kept"})
 
     original = Repo.query!(~s(SELECT data, updated_at FROM "Messages")).rows
+    upgrade = generate_legacy_upgrade!()
     assert Migration.migrated_version(repo: Repo) == 0
-    assert :ok == Ecto.Migrator.up(Repo, 1, Custom, log: false)
-    assert Migration.migrated_version(repo: Repo, table: "Messages") == 3
+    assert :ok == Ecto.Migrator.up(Repo, 1, upgrade, log: false)
+
+    assert Migration.migrated_version(repo: Repo, table: "Messages") ==
+             Migration.current_version()
+
     assert :ok = Store.Postgres.Recovery.check_timer_schema(Repo, ~s("Messages"))
     assert {:ok, 1} = Store.format_level({Store.Postgres, snapshots})
-    assert :ok == Ecto.Migrator.down(Repo, 1, Custom, log: false)
+    assert :ok == Ecto.Migrator.down(Repo, 1, upgrade, log: false)
     assert Migration.migrated_version(repo: Repo) == 0
+
+    assert %{rows: [[nil, nil]]} =
+             Repo.query!("SELECT to_regclass('exagent_follow_ups'), to_regclass('exagent_jobs')")
+
     assert Repo.query!(~s(SELECT data, updated_at FROM "Messages")).rows == original
     assert {:ok, %Snapshot{revision: 1}} = Store.Postgres.load_agent_snapshot(snapshots, "legacy")
 
     assert {:ok, ^memory_version, %{"note" => "kept"}} =
              ExAgent.Memory.Postgres.load(memory, "tenant")
+  end
+
+  defp generate_legacy_upgrade! do
+    files = %{
+      "lib/legacy_host/repo.ex" => """
+      defmodule LegacyHost.Repo do
+        use Ecto.Repo, otp_app: :legacy_host, adapter: Ecto.Adapters.Postgres
+      end
+      """,
+      "priv/repo/migrations/20261127000001_install_exagent.exs" => """
+      defmodule LegacyHost.Repo.Migrations.InstallExagent do
+        use Ecto.Migration
+
+        def up do
+          :ok = ExAgent.Store.Postgres.migrate(repo(), "Messages")
+          :ok = ExAgent.Memory.Postgres.migrate(repo(), "Notes")
+        end
+      end
+      """
+    }
+
+    project = Igniter.Test.test_project(app_name: :legacy_host, files: files)
+
+    upgraded =
+      Enum.reduce(Map.keys(files), project, fn path, acc ->
+        Igniter.include_existing_file(acc, path)
+      end)
+      |> Igniter.compose_task("exagent.upgrade", ~w(--table Messages --memory-table Notes))
+      |> Igniter.Test.apply_igniter!()
+
+    [{path, source}] =
+      Map.to_list(Map.drop(upgraded.assigns.test_files, Map.keys(project.assigns.test_files)))
+
+    [{migration, _beam}] = Code.compile_string(source, path)
+    migration
   end
 
   test "keeps a pinned v3 Store usable when it already uses the follow-up table name" do
@@ -150,7 +193,7 @@ defmodule ExAgent.MigrationTest do
     assert {:ok, %{items: []}} = ExAgent.Retention.inventory(store, id: "chat")
     assert {:ok, _} = ExAgent.Retention.erase(store, "chat", [])
 
-    assert_raise ArgumentError, ~r/follow-up table name is already in use/, fn ->
+    assert_raise ArgumentError, "ExAgent migration table names collide", fn ->
       Ecto.Migrator.up(Repo, 2, FollowUpTableCollision, log: false)
     end
 

@@ -55,9 +55,9 @@ that match the installed version.
   `Server.receipt/3` with the original key after reopening.
 - For PostgreSQL, pin both versions in the stable `ExAgent.Migration`
   calls in the host's Ecto migration. Published versions keep their DDL.
-  On an existing host, run `mix exagent.upgrade --yes`, set the rollback
-  target to the deployed unified version (0 for 2.x), then run
-  `mix ecto.migrate`. Version 1
+  On an existing host, run `mix exagent.upgrade --yes` and then
+  `mix ecto.migrate`. The task pins rollback to the previous unified version
+  in the selected Repo's migration files (0 for 2.x). Version 1
   includes C7 run headers, keyed turn receipts and segmented snapshots.
   Version 2 adds Budget attribution and threshold claims and is required
   for the current Budget writer. Version 3 installs the timer index.

@@ -2,6 +2,7 @@ if Code.ensure_loaded?(Igniter) do
   defmodule ExAgent.Install do
     @moduledoc false
     alias Igniter.Code.{Common, Function}
+    alias Igniter.Code.Keyword, as: CodeKeyword
     alias Igniter.Libs.Ecto
     alias Igniter.Project.{Application, Config, Deps, IgniterConfig}
     alias Igniter.Project.Module, as: ProjectModule
@@ -29,7 +30,7 @@ if Code.ensure_loaded?(Igniter) do
 
       with_repo(i, opts, fn
         i, nil -> Igniter.add_issue(i, "Select a PostgreSQL Repo with --repo")
-        i, repo -> schema_migration(i, repo, opts, :upgrade)
+        i, repo -> schema_migration(i, repo, opts)
       end)
     end
 
@@ -79,8 +80,7 @@ if Code.ensure_loaded?(Igniter) do
       i =
         cond do
           repo ->
-            mode = if create_agents?, do: :install, else: :upgrade
-            schema_migration(i, repo, opts, mode)
+            schema_migration(i, repo, opts)
 
           opts[:result_store] ->
             Igniter.add_issue(i, "--result-store requires a PostgreSQL Repo")
@@ -145,25 +145,59 @@ if Code.ensure_loaded?(Igniter) do
           )
     end
 
-    defp schema_migration(i, repo, opts, mode) do
+    defp schema_migration(i, repo, opts) do
       ExAgent.Migration.layout!(
         opts[:table] || "exagent_snapshots",
         opts[:memory_table] || "exagent_memory"
       )
 
+      {i, migrations} = repo_migrations(i, repo)
       version = ExAgent.Migration.current_version()
-      layout = Keyword.take(opts, [:table, :memory_table])
-      up = [version: version] ++ layout
-      down = [version: if(mode == :install, do: 0, else: version - 1)] ++ layout
+      previous = previous_schema_version(migrations)
 
-      Ecto.gen_migration(i, repo, "migrate_exagent_to_v#{version}",
-        on_exists: :skip,
-        timestamp: migration_timestamp(i, repo),
-        body: """
-        def up, do: ExAgent.Migration.up(#{inspect(up)})
-        def down, do: ExAgent.Migration.down(#{inspect(down)})
-        """
-      )
+      if previous < version do
+        layout = Keyword.take(opts, [:table, :memory_table])
+        up = [version: version] ++ layout
+        down = [version: previous] ++ layout
+
+        Ecto.gen_migration(i, repo, "migrate_exagent_to_v#{version}",
+          on_exists: :skip,
+          timestamp: migration_timestamp(migrations),
+          body: """
+          def up, do: ExAgent.Migration.up(#{inspect(up)})
+          def down, do: ExAgent.Migration.down(#{inspect(down)})
+          """
+        )
+      else
+        i
+      end
+    end
+
+    defp previous_schema_version(migrations) do
+      # Ecto replays the host's files in order, and every ExAgent up only advances the schema.
+      for {_, source} <- migrations,
+          zipper = source |> Rewrite.Source.get(:quoted) |> Zipper.zip(),
+          {:ok, body} <- [Function.move_to_def(zipper, :up, 0)],
+          reduce: 0 do
+        previous ->
+          {_, version} =
+            Zipper.traverse(body, previous, fn call, version ->
+              {call, max(version, pinned_version(call))}
+            end)
+
+          version
+      end
+    end
+
+    defp pinned_version(call) do
+      with true <- Function.function_call?(call, {ExAgent.Migration, :up}, 1),
+           {:ok, options} <- Function.move_to_nth_argument(call, 0),
+           {:ok, pin} <- CodeKeyword.get_key(options, :version),
+           {:ok, version} when is_integer(version) <- Common.expand_literal(pin) do
+        version
+      else
+        _ -> 0
+      end
     end
 
     def generate(i) do
@@ -309,9 +343,11 @@ if Code.ensure_loaded?(Igniter) do
     end
 
     defp chat_migration(i, repo) do
+      {i, migrations} = repo_migrations(i, repo)
+
       Ecto.gen_migration(i, repo, "create_exagent_chat_conversations",
         on_exists: :skip,
-        timestamp: migration_timestamp(i, repo),
+        timestamp: migration_timestamp(migrations),
         body: """
         def change do
           create table(:exagent_chat_conversations, primary_key: false) do
@@ -326,17 +362,22 @@ if Code.ensure_loaded?(Igniter) do
       )
     end
 
-    defp migration_timestamp(i, repo) do
+    defp repo_migrations(i, repo) do
       path = "priv/#{repo |> Module.split() |> List.last() |> Macro.underscore()}/migrations"
-      i = Igniter.include_glob(i, path <> "/*.exs")
+      i = Igniter.include_glob(i, path <> "/**/*.{ex,exs}")
 
-      latest =
-        for file <- Map.keys(i.rewrite.sources),
-            Path.dirname(file) == path,
-            {version, "_" <> _} <- [Integer.parse(Path.basename(file))],
-            reduce: 0 do
-          acc -> max(acc, version)
-        end
+      migrations =
+        for {file, source} <- i.rewrite.sources,
+            String.starts_with?(file, path <> "/"),
+            Path.extname(file) in [".ex", ".exs"],
+            {timestamp, "_" <> _} <- [Integer.parse(Path.basename(file))],
+            do: {timestamp, source}
+
+      {i, migrations}
+    end
+
+    defp migration_timestamp(migrations) do
+      latest = Enum.reduce(migrations, 0, fn {timestamp, _}, latest -> max(latest, timestamp) end)
 
       max(
         latest + 1,

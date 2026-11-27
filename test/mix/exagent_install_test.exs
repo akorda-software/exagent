@@ -300,6 +300,16 @@ defmodule ExAgent.InstallTest do
     end
   end
 
+  test "the current migration layout reserves the scheduled follow-up table" do
+    assert_raise ArgumentError, "ExAgent migration table names collide", fn ->
+      ExAgent.Migration.layout!("exagent_follow_ups", "notes")
+    end
+
+    assert_raise ArgumentError, "ExAgent migration table names collide", fn ->
+      ExAgent.Migration.layout!("messages", "exagent_follow_ups")
+    end
+  end
+
   test "the unified migration already includes the legacy --result-store switch" do
     initial = test_project(app_name: :chat_host, files: skeleton())
     installed = initial |> compose_task("exagent.install", []) |> apply_igniter!()
@@ -344,9 +354,35 @@ defmodule ExAgent.InstallTest do
     assert body =~ ~s|ExAgent.Migration.up(version: 4, table: "messages", memory_table: "notes")|
 
     assert body =~
-             ~s|ExAgent.Migration.down(version: 3, table: "messages", memory_table: "notes")|
+             ~s|ExAgent.Migration.down(version: 0, table: "messages", memory_table: "notes")|
 
     upgraded |> compose_task("exagent.upgrade", args) |> assert_unchanged()
+  end
+
+  for previous <- [2, 3] do
+    @previous previous
+    test "upgrade pins rollback to unified version #{previous} from a host migration" do
+      existing = """
+      defmodule ChatHost.Repo.Migrations.PreviousSchema do
+        use Ecto.Migration
+        alias ExAgent.Migration, as: AgentSchema
+
+        def up, do: AgentSchema.up(version: #{@previous})
+        def down, do: AgentSchema.down(version: 0)
+      end
+      """
+
+      files =
+        Map.put(skeleton(), "priv/repo/migrations/20261127000001_previous_schema.exs", existing)
+
+      initial = test_project(app_name: :chat_host, files: files)
+      upgraded = initial |> compose_task("exagent.upgrade", []) |> apply_igniter!()
+
+      baseline = initial.assigns.test_files
+      [{_, migration}] = Map.to_list(Map.drop(upgraded.assigns.test_files, Map.keys(baseline)))
+      assert migration =~ "ExAgent.Migration.up(version: 4"
+      assert migration =~ "ExAgent.Migration.down(version: #{@previous}"
+    end
   end
 
   test "the authenticated generator refuses an unprotected live session" do

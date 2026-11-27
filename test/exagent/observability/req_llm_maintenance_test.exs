@@ -12,13 +12,31 @@ defmodule ExAgent.Observability.ReqLLMMaintenanceTest do
           [ttl_ms: 100, interval_ms: 0],
           [ttl_ms: 100, interval_ms: 4_294_967_296],
           [ttl_ms: 1.0, interval_ms: 10],
-          [ttl_ms: 100, interval_ms: 10, unknown: true],
+          [bogus: 1],
           [ttl_ms: 100, ttl_ms: 200, interval_ms: 10],
+          [ttl_ms: 100, interval_ms: 10, name: "name"],
+          [ttl_ms: 100, interval_ms: 10, name: :undefined],
           %{ttl_ms: 100, interval_ms: 10}
         ] do
-      assert {:error, :invalid_maintenance_configuration} = Maintenance.start_link(options)
+      assert_raise ArgumentError, ~r/Maintenance/, fn -> Maintenance.start_link(options) end
       assert Process.whereis(Maintenance) == nil
     end
+  end
+
+  test "a named worker can run beside the default worker" do
+    default = start_supervised!({Maintenance, ttl_ms: 100, interval_ms: 60_000})
+
+    named =
+      start_supervised!(
+        Supervisor.child_spec(
+          {Maintenance, ttl_ms: 100, interval_ms: 60_000, name: NamedMaintenance},
+          id: NamedMaintenance
+        )
+      )
+
+    assert Process.whereis(NamedMaintenance) == named
+    assert Process.whereis(Maintenance) == default
+    assert %{status: :waiting} = Maintenance.stats()
   end
 
   test "a supervised dormant worker does not attach a bridge or install an SDK" do

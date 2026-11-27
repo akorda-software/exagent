@@ -1,5 +1,6 @@
 defmodule ExAgent.Permissions.Comparator do
   @moduledoc false
+  @compile {:no_warn_undefined, :idna}
 
   # Text commands are literal whitespace-delimited words. An argv element can
   # contain spaces. Neither representation accepts shell syntax.
@@ -109,7 +110,7 @@ defmodule ExAgent.Permissions.Comparator do
          %{"scheme" => scheme, "host" => host, "port" => port, "rest" => rest} <-
            Regex.named_captures(@url, value),
          scheme = String.downcase(scheme, :ascii),
-         {:ok, host} <- url_host(host),
+         {:ok, host} <- url_host(host, mode),
          {:ok, port} <- url_port(scheme, port),
          %{path: path} = uri <- :uri_string.parse(scheme <> "://" <> host <> rest),
          true <- mode == :target or not (is_map_key(uri, :query) or is_map_key(uri, :fragment)),
@@ -122,7 +123,7 @@ defmodule ExAgent.Permissions.Comparator do
 
   defp url(_, _), do: :error
 
-  defp url_host("[" <> address) do
+  defp url_host("[" <> address, _mode) do
     address = String.trim_trailing(address, "]")
 
     with {:ok, ip} <- :inet.parse_ipv6strict_address(String.to_charlist(address)) do
@@ -132,7 +133,7 @@ defmodule ExAgent.Permissions.Comparator do
     end
   end
 
-  defp url_host(domain) do
+  defp url_host(domain, mode) do
     if Code.ensure_loaded?(:idna) do
       host =
         domain
@@ -147,10 +148,20 @@ defmodule ExAgent.Permissions.Comparator do
         true -> {:ok, host}
       end
     else
-      :error
+      missing_idna(mode)
     end
   catch
     :exit, _ -> :error
+  end
+
+  defp missing_idna(:target), do: :error
+
+  defp missing_idna(:prefix) do
+    ExAgent.Options.invalid!(
+      "Permissions",
+      :rules,
+      ~s({:idna, "~> 8.0"} in the host dependencies for URL host normalization)
+    )
   end
 
   defp ipv4(host) do

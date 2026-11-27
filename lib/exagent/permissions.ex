@@ -98,6 +98,7 @@ defmodule ExAgent.Permissions do
     literal words separated by spaces or tabs. Shell syntax is rejected.
   * `{:url, prefix}` compares the normalized HTTP(S) origin and path segments.
     The origin includes the effective port. The prefix has no query or fragment.
+    DNS and IPv4 hosts require `{:idna, "~> 8.0"}`.
   * `{:path, directory}` expands the directory at construction and compares
     normalized absolute path components. Resolution of symlinks and filesystem
     aliases belongs to the callable.

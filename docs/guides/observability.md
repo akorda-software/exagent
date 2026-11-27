@@ -835,7 +835,12 @@ streams and retries. Bound indefinite requests before choosing a finite TTL.
 Cleanup is age-based, so a shorter TTL can remove active tracking and lose
 terminal diagnostics. The worker neither changes deadlines nor starts an SDK.
 
-Read numeric counters with `ExAgent.Observability.ReqLLM.Maintenance.stats/0`.
+The worker validates options before startup and raises `ArgumentError` for
+invalid configuration. It registers under its module by default. Pass a local
+atom as `:name` to use a different registration. Supply distinct child IDs
+with `Supervisor.child_spec/2` for workers under the same supervisor.
+
+Read the default worker's counters with `ExAgent.Observability.ReqLLM.Maintenance.stats/0`.
 Applications with an existing maintenance job can call
 `ExAgent.Observability.ReqLLM.prune_stale_spans(ttl_ms)` instead.
 Pruning removes tracking entries; ExAgent's watcher closes its own span separately.

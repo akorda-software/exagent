@@ -13,9 +13,11 @@ if Code.ensure_loaded?(Igniter) do
 
     Use `--repo MODULE` to select among multiple Repos. Pass the Store's
     `--table NAME` and Memory's `--memory-table NAME` for custom layouts.
-    Keep existing migrations so they can be replayed. The generated rollback
-    targets the immediately preceding unified version. Before applying, set
-    the down target to your deployed unified version, or 0 for a 2.x schema.
+    Keep existing migrations so they can be replayed. The rollback targets
+    the highest literal `:version` passed to `ExAgent.Migration.up/1` in the
+    `up/0` functions of this Repo's earlier migrations. A 2.x schema rolls
+    back to 0. If your host computes the version dynamically, confirm the
+    generated pin before applying the migration.
     Repeat the command safely when the migration file is already present.
     Apply the generated file with the host's ordinary Ecto migration command.
     """

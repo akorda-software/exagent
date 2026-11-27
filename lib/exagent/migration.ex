@@ -26,6 +26,7 @@ defmodule ExAgent.Migration do
   Set `:table` for a custom snapshots table and `:memory_table` for a custom
   Memory table. A custom snapshots table is installed alongside the default
   table used by durable Jobs. Use the same options in both directions.
+  Starting in version 4, `exagent_follow_ups` is reserved for scheduled follow-ups.
 
   Existing ExAgent schemas can be enrolled in place. If SQL 6 reports a
   missing lease projection, backfill it with
@@ -101,13 +102,17 @@ defmodule ExAgent.Migration do
   end
 
   @doc false
-  def layout!(table, memory_table) do
+  def layout!(table, memory_table), do: layout!(table, memory_table, @version)
+
+  defp layout!(table, memory_table, version) do
     Postgres.validate_config!({__MODULE__, table: table})
     Memory.schema_sql(memory_table)
     new_names = store_tables(table) ++ [memory_table, sequence(memory_table)]
 
+    # Pinned migrations from before version 4 can replay an existing host layout.
     if Enum.uniq(new_names) != new_names or
-         Enum.any?(new_names, &(&1 in [@ledger, @budget_thresholds | @shared])),
+         Enum.any?(new_names, &(&1 in [@ledger, @budget_thresholds | @shared])) or
+         (version >= 4 and FollowUps.table() in new_names),
        do: raise(ArgumentError, "ExAgent migration table names collide")
 
     {table, memory_table}
@@ -123,7 +128,7 @@ defmodule ExAgent.Migration do
 
     target = opts[:version]
     Options.check!(target in 0..@version, "Migration", :version, "a supported schema version")
-    {table, memory} = layout!(opts[:table], opts[:memory_table])
+    {table, memory} = layout!(opts[:table], opts[:memory_table], target)
     migration = ecto_migration!()
 
     migration.execute(fn ->

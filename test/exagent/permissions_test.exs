@@ -17,6 +17,39 @@ defmodule ExAgent.PermissionsTest do
   end
 
   describe "new!/1 validates permission configuration" do
+    test "URL domain rules identify their missing optional IDNA dependency" do
+      script = ~S"""
+      import ExUnit.Assertions
+      alias ExAgent.Permissions
+
+      refute Code.ensure_loaded?(:idna)
+
+      assert_raise ArgumentError, ~r/\{:idna, "~> 8\.0"\}/, fn ->
+        Permissions.new!(
+          rules: [{"http", :allow, args: %{"url" => {:url, "https://example.test/items"}}}]
+        )
+      end
+
+      policy =
+        Permissions.new!(
+          rules: [{"http", :allow, args: %{"url" => {:url, "https://[::1]/items"}}}]
+        )
+
+      assert :allow == Permissions.decide(policy, "http", %{"url" => "https://[::1]/items"})
+      assert :deny == Permissions.decide(policy, "http", %{"url" => "https://example.test/items"})
+      """
+
+      beam = Permissions |> :code.which() |> List.to_string() |> Path.dirname()
+
+      {output, status} =
+        System.cmd(System.find_executable("elixir"), ["-pa", beam, "-e", script],
+          env: [{"ERL_LIBS", nil}],
+          stderr_to_stdout: true
+        )
+
+      assert status == 0, output
+    end
+
     test "rejects unsupported default actions instead of allowing tools" do
       for action <- [:approve, :alow, nil, "deny", true] do
         assert_raise ArgumentError, fn -> Permissions.new!(default: action) end
