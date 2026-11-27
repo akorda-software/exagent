@@ -1207,6 +1207,25 @@ Search results include the matched tools' descriptions, so choose a small
 `:max_results` for verbose catalogues. `ExAgent.Tool.Search` documents the
 ranking, result hooks, rewritten queries and trimmed histories.
 
+### Keep tool declarations fixed with bridge mode
+
+Use candidate `mode: :bridge` when discovering tools would change a cached
+prompt prefix or retire prefix-bound reasoning, such as Claude adaptive
+thinking on a large MCP catalogue.
+
+    search = ExAgent.Tool.Search.new(deferred: mcp_tools, mode: :bridge)
+    ExAgent.new(model: model, capabilities: [search])
+
+The model uses `search_tools` with a query, `describe_tool` with a matching
+name, then `call_tool` with `{"name": "read_text_file", "arguments": {"path": "notes.txt"}}`.
+The description gives the tool's name, description and `parameters` schema.
+Search keeps these declarations fixed while results arrive. The selected tool's
+own schema, permissions and `args:` rules apply to the nested `arguments`.
+Approvals, deferred results and Chat use the selected tool's name. Reserve
+`describe_tool` and `call_tool` in the agent inventory and allow search and
+describe in policies that deny by default. Start with bridge mode on the
+first request when the conversation needs a stable prefix.
+
 ## Check the final answer
 
 Use `output: :text` or omit the option for plain text with the default

@@ -4,6 +4,7 @@ defmodule ExAgent.Run.ToolExecution do
   # delegation and normalized outcomes, plus model-facing diagnostics.
 
   alias ExAgent.Tool
+  alias ExAgent.Tool.Search.Bridge
   alias ExAgent.Message.{Part, Usage}
   alias ExAgent.ExecutionScope
   alias ExAgent.MCP.Input, as: MCPInput
@@ -164,7 +165,7 @@ defmodule ExAgent.Run.ToolExecution do
         tool
       )
 
-    case Capabilities.before_tool_call(state.capabilities, ctx, original) do
+    case prepare_call(state, ctx, original) do
       {:ok, call} ->
         transformed? = call.args !== original.args
         execute_effective_call(call, ctx, state, owner, batch_ref, operation, transformed?)
@@ -176,6 +177,11 @@ defmodule ExAgent.Run.ToolExecution do
       {:error, reason} ->
         {tool_return(original, :not_executed, @hook_notice), false, reason}
     end
+  end
+
+  def prepare_call(state, ctx, original) do
+    with :ok <- Bridge.check_call(original, state.capabilities),
+         do: Capabilities.before_tool_call(state.capabilities, ctx, original)
   end
 
   defp execute_effective_call(
@@ -229,7 +235,7 @@ defmodule ExAgent.Run.ToolExecution do
 
         {permission, call, args, source} =
           with :ok <- check_initial_tool_input(state, call),
-               :ok <- check_deferral(tool, state) do
+               :ok <- check_deferral(tool, state, call) do
             admit(call, tool, state)
           else
             error -> {error, call, args, :model}
@@ -591,6 +597,17 @@ defmodule ExAgent.Run.ToolExecution do
       DurableCapabilities.run_frame(state),
       {:tool_requires_deferral, name}
     )
+  end
+
+  def check_deferral(tool, state, call) do
+    with {:error, _} = error <- check_deferral(tool, state) do
+      if Bridge.routed?(call) and
+           match?({:deny, _}, ExecutionScope.decision(state.execution_scope, tool, call.args)) do
+        {:denied, "Permission to use this tool was denied."}
+      else
+        error
+      end
+    end
   end
 
   # A deferral waits in the agent run's own durable record. Anywhere else the

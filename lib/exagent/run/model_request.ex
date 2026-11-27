@@ -11,6 +11,7 @@ defmodule ExAgent.Run.ModelRequest do
   alias ExAgent.ExecutionScope
   alias ExAgent.Models.ReqLLM.ReasoningPrefix
   alias ExAgent.Retention
+  alias ExAgent.Tool.Search.Bridge
   alias ExAgent.UsageCoverage
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run
@@ -46,7 +47,7 @@ defmodule ExAgent.Run.ModelRequest do
 
     plan =
       if (name || budget) && fixture && fixture.mode == :record_missing,
-        do: fixture_plan(state),
+        do: fixture_plan(state, wire_history(state)),
         else: :deferred
 
     replay =
@@ -117,7 +118,7 @@ defmodule ExAgent.Run.ModelRequest do
 
   defp perform_model_request(state, {gate, plan}) do
     Run.protect(state, fn ->
-      messages = state.request_messages || state.messages
+      messages = wire_history(state)
 
       {response, accounting} = observed_model_request(state, messages, gate, plan)
       RateAdmission.discard(gate)
@@ -225,18 +226,20 @@ defmodule ExAgent.Run.ModelRequest do
     accepted(Result.refresh_scope(state), response, :ok, :supplied)
   end
 
-  defp fixture_plan(state) do
+  defp wire_history(state), do: Bridge.wire_history(state.request_messages || state.messages)
+
+  defp fixture_plan(state, messages) do
     ExAgent.Fixture.Dispatch.prepare(
       state.execution_scope.fixture,
       state.model,
-      state.request_messages || state.messages,
+      messages,
       state.settings,
       Output.model_params(state.params)
     )
   end
 
   defp observed_model_request(state, messages, gate, prepared_plan) do
-    plan = if prepared_plan == :deferred, do: fixture_plan(state), else: prepared_plan
+    plan = if prepared_plan == :deferred, do: fixture_plan(state, messages), else: prepared_plan
 
     fixture_mode = ExAgent.Fixture.Dispatch.mode(plan)
     {kind, operation, trace} = request_trace(state, fixture_mode)
@@ -589,6 +592,7 @@ defmodule ExAgent.Run.ModelRequest do
 
     with :ok <- review_supplied(state, response, source),
          {:ok, response} <- identify_calls(response),
+         response = Bridge.resolve(response, state.params.function_tools, state.capabilities),
          :ok <- Retention.check(response, state.max_payload_bytes, :response),
          size = Retention.appended_history_bytes(state.messages, response),
          {:ok, slot} <- response_slots(state, response, size) do
@@ -694,6 +698,8 @@ defmodule ExAgent.Run.ModelRequest do
   defp effective_response(%Response{} = response, original, confirmed, prefix) do
     with :ok <- StreamGuard.rewritten_response(StreamGuard.new(confirmed), original, response),
          {:ok, response} <- identify_calls(response),
+         response =
+           Bridge.resolve(response, confirmed.params.function_tools, confirmed.capabilities),
          response = %{response | usage: original.usage, finish_reason: original.finish_reason},
          size = Retention.appended_history_bytes(prefix.messages, response),
          :ok <- Retention.check_bytes(size, confirmed.max_history_bytes, :hook),

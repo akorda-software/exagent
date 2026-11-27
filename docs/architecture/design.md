@@ -723,7 +723,8 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
     limpieza de caducados y puede borrar por lotes los resultados de un run
     confirmado huérfano.
   - `RepeatGuard.new(warn_at: 3 ≥2, tools:)`.
-  - `Search.new(deferred:, max_results: 5 (1..50), name: "search_tools")`; su `tools/1` aporta `search_tools` y las diferidas al inventario. La búsqueda devuelve `%{"tools" => [%{"name","description"}], "message"}`.
+  - `Search.new(deferred:, max_results: 5 (1..50), name: "search_tools", mode: :load | :bridge)`. La búsqueda devuelve `%{"tools" => [%{"name","description"}], "message"}`. En el modo puente se añade `describe_tool` para leer el schema y `call_tool` para invocar por nombre y argumentos. La lista ofrecida se conserva tras una búsqueda.
+  - El loop resuelve el puente antes de validar y despachar. Argumentos, políticas, eventos, Chat y journal conservan el nombre real, su huella y el ID de llamada. La proyección al modelo reconstruye la llamada del puente y empareja su respuesta por ID. C7 guarda el orden ofrecido en el intent de modelo y liga por separado los descriptores ejecutables. Una selección fuera del catálogo se deniega antes de autorizar un efecto.
   - `Advisor.new(model:, name: "consult_advisor", description:, instructions:, max_uses: 3, max_transcript_bytes: 32_000, model_settings:, timeout: 120_000)` devuelve un `%Tool{}` con un timeout 5 s mayor.
   - `Judge.output_validator(model:, criteria:, model_settings:, max_transcript_bytes: 24_000, on_error: :accept|:fail)`.
   - `Judge.approver(model:, policy:, model_settings:, escalate: fn call -> :approve|:deny, timeout: 20_000)`.
@@ -3906,6 +3907,24 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-27 — Búsqueda de tools con declaraciones fijas (ola 33, propuesta 1)
+
+- Cada hallazgo del modo de carga cambia las declaraciones enviadas. En
+  modelos con razonamiento ligado al prefijo, ReqLLM retira los bloques
+  afectados y una búsqueda puede perder la caché.
+- `Tool.Search.new/1` añade el modo candidato `:bridge`. El modo `:load`
+  sigue siendo el predeterminado. `describe_tool` expone el esquema
+  seleccionado y `call_tool` resuelve la llamada antes del despacho.
+- El historial guarda la identidad efectiva con un marcador del puente en
+  los metadatos JSON de `ToolCall`. La petición reconstruye la llamada y su
+  resultado por ID. Las aprobaciones y las diferidas se ligan al contrato
+  de la tool interna. El intent de modelo conserva el array ordenado de
+  nombres ofrecidos para el reintento autorizado. La extensión es aditiva
+  en el nivel 1 del formato de Store.
+- La prueba con Messages en loopback compara los bytes del array, conserva
+  el thinking adaptativo firmado y reanuda una aprobación con un solo
+  efecto. [Guía](../guides/tools-and-output.md#keep-tool-declarations-fixed-with-bridge-mode)
 
 ### 2026-11-27 — Estabilidad de la migración y del código generado (ola 33)
 

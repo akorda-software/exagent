@@ -54,7 +54,7 @@ defmodule ExAgent.Run.DurableToolExecution do
           with :ok <-
                  Writer.phase10(state.continuation, state, original.tool_call_id, "call_prepare"),
                :ok <- check_callback10(state) do
-            case ExAgent.Run.Capabilities.before_tool_call(state.capabilities, ctx, original) do
+            case ToolExecution.prepare_call(state, ctx, original) do
               {:ok, effective} -> prepare_tool10(original, effective, ctx, state, operation)
               {:deny, message} -> reject_tool10(original, state, "capability_denied", message)
               {:error, error} -> reject_tool10(original, state, "before_hook_error", error)
@@ -115,7 +115,8 @@ defmodule ExAgent.Run.DurableToolExecution do
                              effective
                              | args: args
                            }),
-                         :ok <- ToolExecution.check_deferral(tool, state),
+                         :ok <-
+                           ToolExecution.check_deferral(tool, state, %{effective | args: args}),
                          :ok <-
                            ExAgent.Continuation.Writer.phase10(
                              state.continuation,
@@ -126,6 +127,9 @@ defmodule ExAgent.Run.DurableToolExecution do
                            ) do
                       execute_tool10(original, ctx, state, operation, args)
                     else
+                      {:denied, message} ->
+                        reject_tool10(original, state, "capability_denied", message)
+
                       {:error, {:tool_requires_deferral, _} = reason} ->
                         reject_tool10(original, state, "tool_requires_deferral", reason)
 

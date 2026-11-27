@@ -14,6 +14,13 @@ defmodule ExAgent.ContinuationToolEffectTest do
     %{store: store}
   end
 
+  @tag backend: :ets
+  test "durable composition authorizes a bridged call under its real argument rule", %{
+    store: store
+  } do
+    verify_argument_approval(store, Composition, :bridge)
+  end
+
   for backend <- [:ets, :inline, :segmented], runtime <- [ExAgent, Composition, Flow] do
     @tag backend: backend
     if backend != :ets, do: @tag(:postgres)
@@ -369,7 +376,7 @@ defmodule ExAgent.ContinuationToolEffectTest do
     end
   end
 
-  defp verify_argument_approval(store, runtime) do
+  defp verify_argument_approval(store, runtime, mode \\ :load) do
     owner = self()
     safe = %{"query" => "SELECT 1"}
     denied = %{"query" => "DELETE FROM sample"}
@@ -383,19 +390,62 @@ defmodule ExAgent.ContinuationToolEffectTest do
         end
       )
 
-    script = [
-      {:tool_calls, [%ToolCall{tool_name: "sql", tool_call_id: "a", args: safe}]},
-      {:tool_calls, [%ToolCall{tool_name: "sql", tool_call_id: "b", args: denied}]},
-      "done"
-    ]
+    {script, tools} =
+      case mode do
+        :load ->
+          {
+            [
+              {:tool_calls, [%ToolCall{tool_name: "sql", tool_call_id: "a", args: safe}]},
+              {:tool_calls, [%ToolCall{tool_name: "sql", tool_call_id: "b", args: denied}]},
+              "done"
+            ],
+            [tools: [tool]]
+          }
 
-    agent = ExAgent.new(model: %TestModel{script: script, usage: usage()}, tools: [tool])
+        :bridge ->
+          call = fn id, name, args ->
+            %ToolCall{
+              tool_name: "call_tool",
+              tool_call_id: id,
+              args: %{"name" => name, "arguments" => args}
+            }
+          end
+
+          deferred = %{tool | name: "deferred_query", requires_deferral: true}
+
+          {
+            [
+              {:tool_calls,
+               [
+                 %ToolCall{
+                   tool_name: "search_tools",
+                   tool_call_id: "find",
+                   args: %{"query" => "sql"}
+                 }
+               ]},
+              {:tool_calls, [call.("bad-name", "missing", %{})]},
+              {:tool_calls, [call.("denied-deferral", deferred.name, safe)]},
+              {:tool_calls, [call.("a", "sql", safe)]},
+              {:tool_calls, [call.("b", "sql", denied)]},
+              "done"
+            ],
+            [capabilities: [Tool.Search.new(mode: :bridge, deferred: [tool, deferred])]]
+          }
+      end
+
+    agent = ExAgent.new([model: %TestModel{script: script, usage: usage()}] ++ tools)
     definition = definition_for(runtime, agent)
     config = %{config(store, runtime) | lease_ms: 60_000}
     opts = [continuation: config]
 
     policy =
-      Permissions.new!(rules: [{"sql", :deny}, {"sql", :ask, args: %{"query" => "SELECT *"}}])
+      Permissions.new!(
+        rules: [
+          {"sql", :deny},
+          {"sql", :ask, args: %{"query" => "SELECT *"}},
+          {"deferred_query", :deny}
+        ]
+      )
 
     run_opts =
       if runtime == ExAgent,

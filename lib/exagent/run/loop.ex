@@ -8,6 +8,7 @@ defmodule ExAgent.Run.Loop do
   alias ExAgent.Continuation.Capabilities, as: DurableCapabilities
   alias ExAgent.Memory.Capability, as: MemoryCapability
   alias ExAgent.Message.{Part, Request, Response}
+  alias ExAgent.Tool.Search.Bridge
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
   alias ExAgent.Run
@@ -101,7 +102,11 @@ defmodule ExAgent.Run.Loop do
           parameters(state.agent, mode, outputs, allow_text, object)
           | function_tools:
               if(selected?,
-                do: Map.values(tools),
+                do:
+                  Bridge.visible_tools(
+                    Map.values(tools),
+                    Bridge.configuration(state.capabilities)
+                  ),
                 else: Enum.map(declared, &Map.fetch!(all, &1.name))
               )
         }
@@ -388,7 +393,12 @@ defmodule ExAgent.Run.Loop do
   end
 
   defp prepare_request_tools(state) do
-    Enum.reduce_while(state.params.function_tools, {:ok, %{}}, fn tool, {:ok, tools} ->
+    bridge = Bridge.configuration(state.capabilities)
+
+    {offered, executable} =
+      Bridge.selection(state.params.function_tools, state.inventory, bridge)
+
+    Enum.reduce_while(executable, {:ok, %{}}, fn tool, {:ok, tools} ->
       with %Tool{} <- tool,
            false <-
              Map.has_key?(tools, tool.name) or
@@ -409,10 +419,7 @@ defmodule ExAgent.Run.Loop do
     end)
     |> case do
       {:ok, tools} ->
-        params = %{
-          state.params
-          | function_tools: Enum.map(state.params.function_tools, &Map.fetch!(tools, &1.name))
-        }
+        params = %{state.params | function_tools: Enum.map(offered, &Map.fetch!(tools, &1.name))}
 
         {:ok, %{state | params: params, prepared_tools: tools}}
 

@@ -16,6 +16,7 @@ defmodule ExAgent.Run.Restore do
 
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
+  alias ExAgent.Tool.Search.Bridge
   alias ExAgent.Run
   alias ExAgent.Run.{Handoff, Loop, Output}
 
@@ -44,10 +45,10 @@ defmodule ExAgent.Run.Restore do
          true <- data === frame["model_data"],
          state = %{state | continuation_frame: frame},
          # Administrative validation, not a run: the callback's reason is returned as is.
-         {:ok, _} <- continuation_model_preflight_with_outputs(state, &Model.validate_resume/4),
+         {:ok, _} <- continuation_model_preflight_with_outputs(state, &validate_model_history/4),
          {mode, outputs, allow_text, object} = Output.output_config(state.agent),
          params = %ModelRequestParameters{
-           function_tools: Map.values(state.prepared_tools),
+           function_tools: visible_tools(state, Map.values(state.prepared_tools)),
            output_tools: outputs,
            output_functions: Output.output_functions(state.agent),
            json_output_tools: Output.json_output_tools(state.agent),
@@ -404,7 +405,7 @@ defmodule ExAgent.Run.Restore do
          else: state.agent.tools ++ ExAgent.Handoff.tools(state.agent.handoffs)
 
     params = %ModelRequestParameters{
-      function_tools: tools,
+      function_tools: visible_tools(state, tools),
       output_tools: outputs,
       output_functions: Output.output_functions(state.agent),
       json_output_tools: Output.json_output_tools(state.agent),
@@ -422,6 +423,12 @@ defmodule ExAgent.Run.Restore do
   rescue
     _ -> {:error, :invalid_continuation_configuration}
   end
+
+  defp visible_tools(state, tools),
+    do: Bridge.visible_tools(tools, Bridge.configuration(state.capabilities))
+
+  defp validate_model_history(model, messages, settings, params),
+    do: Model.validate_resume(model, Bridge.wire_history(messages), settings, params)
 
   defp restore_retry_request(%{continuation_retry: nil} = state), do: {:ok, state}
 
@@ -441,7 +448,7 @@ defmodule ExAgent.Run.Restore do
   @doc false
   def model_preflight(model, messages, settings, params) do
     with :ok <- Model.validate_for_run(model),
-         :ok <- Model.validate_resume(model, messages, settings, Output.model_params(params)) do
+         :ok <- validate_model_history(model, messages, settings, Output.model_params(params)) do
       :ok
     else
       {:error, reason}

@@ -9,6 +9,7 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
   alias ExAgent.Message.{Continuation, FileReference, Part}
   alias ExAgent.Models.ReqLLM.ReasoningPrefix
   alias ExAgent.Models.ReqLLMEnvelope, as: Envelope
+  alias ExAgent.Tool.Search.Bridge
 
   @envelope_instruction "All function calls must use one outer JSON object with an \"arguments\" object containing the declared parameters. For a function with no parameters, use {\"arguments\": {}}. Do not send declared parameters at the top level."
 
@@ -40,7 +41,7 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
 
   def request_context!(messages, target, foreign_history, definitions, options) do
     unless ExAgent.Retention.executable?(messages), do: fail!(:omitted_payload_history)
-    entries = Enum.map(messages, &message!(&1, target, foreign_history))
+    entries = Enum.map(Bridge.wire_history(messages), &message!(&1, target, foreign_history))
 
     # Wire guidance belongs to this qualified transport profile. Keep the
     # caller's canonical history and logical tool arguments unchanged; the

@@ -28,8 +28,13 @@ defmodule ExAgent.Tool.Search do
   finds a new tool; provider prompt caches are invalidated then, not on every
   step or turn. On ReqLLM models with `reasoning_binding: :prefix`, opening
   the catalogue changes the prefix. The adapter retires affected reasoning
-  and emits `[:exagent, :model, :reasoning_prefix, :reset]`. Offer a stable
-  tool list from the first request if you need to retain reasoning.
+  and emits `[:exagent, :model, :reasoning_prefix, :reset]`.
+
+  Use `mode: :bridge` to keep the offered catalogue fixed during discovery.
+  The model uses `search_tools` to find names, `describe_tool` to read a
+  tool's argument schema, and `call_tool` with its name and arguments. The
+  runtime applies validation, permissions, approval and effects to the
+  selected tool. The provider sees the original bridge call on replay.
 
   Searching ranks by keyword overlap with tool names (weighted) and
   descriptions, using Unicode NFC for keywords and folding simple plurals.
@@ -56,40 +61,48 @@ defmodule ExAgent.Tool.Search do
   and a user part clears outstanding queries. If trimming removes the matching
   call, preserve the structured names or run the search again.
 
-  Options for `new/1`: `:deferred` (required, tools to hide), `:max_results`
-  (default `5`) and `:name` of the search tool (default `"search_tools"`).
+  Options for `new/1` include `:deferred` (required), `:max_results`
+  (default `5`), `:name` (default `"search_tools"`) and `:mode`
+  (`:load` by default, or `:bridge`). Bridge mode reserves `"describe_tool"`
+  and `"call_tool"` in the tool inventory.
   """
 
   use ExAgent.Capability
 
   alias ExAgent.Message.{Part, Request, Response}
   alias ExAgent.Tool
+  alias ExAgent.Tool.Search.Bridge
 
   @suggestion_limit 200
+  @options ~w(deferred max_results name mode)a
 
   @enforce_keys [:deferred, :names, :index, :tool]
-  defstruct [:deferred, :names, :index, :tool, max_results: 5]
+  defstruct [:deferred, :names, :index, :tool, max_results: 5, mode: :load, bridge_tools: []]
 
   @type t :: %__MODULE__{
           deferred: [Tool.t()],
           names: MapSet.t(String.t()),
           index: list(),
           tool: Tool.t(),
-          max_results: pos_integer()
+          max_results: pos_integer(),
+          mode: :load | :bridge,
+          bridge_tools: [Tool.t()]
         }
 
+  @doc validated_options: {@options, [:deferred]}
   @doc """
   Build a search capability from a keyword list. Accepts `:deferred` (required),
-  `:name` and `:max_results` (1 to 50). Unknown keys, duplicate keys and
+  `:name`, `:max_results` (1 to 50), and `:mode`. Unknown keys, duplicate keys and
   invalid options raise `ArgumentError`.
   """
   @spec new(keyword()) :: t()
   def new(opts) do
-    ExAgent.Options.validate!(opts, "Tool.Search", [:deferred, :max_results, :name], [:deferred])
+    ExAgent.Options.validate!(opts, "Tool.Search", @options, [:deferred])
 
     deferred = Keyword.get(opts, :deferred)
     max_results = Keyword.get(opts, :max_results, 5)
     name = Keyword.get(opts, :name, "search_tools")
+    mode = Keyword.get(opts, :mode, :load)
 
     unless is_list(deferred) and deferred != [] and
              Enum.all?(deferred, &match?(%Tool{kind: :function}, &1)),
@@ -106,6 +119,11 @@ defmodule ExAgent.Tool.Search do
     unless is_integer(max_results) and max_results in 1..50,
       do: raise(ArgumentError, "max_results must be an integer from 1 to 50")
 
+    unless mode in [:load, :bridge],
+      do: raise(ArgumentError, "Tool.Search mode must be :load or :bridge")
+
+    bridge_tools = if mode == :bridge, do: Bridge.tools(deferred, name), else: []
+
     index =
       for tool <- deferred do
         {arg_names, arg_descriptions} = argument_terms(tool.parameters_json_schema)
@@ -117,10 +135,7 @@ defmodule ExAgent.Tool.Search do
     tool =
       Tool.new(
         name: name,
-        description:
-          "Search #{length(deferred)} more tools by keywords or exact names. Matching " <>
-            "tools become callable from your next step. Search before saying a task " <>
-            "cannot be done.",
+        description: search_description(length(deferred), mode),
         parameters_json_schema: %{
           "type" => "object",
           "properties" => %{
@@ -133,9 +148,10 @@ defmodule ExAgent.Tool.Search do
           "additionalProperties" => false
         },
         takes_ctx: false,
+        effect: if(mode == :bridge, do: :read, else: :write),
         call:
           Tool.JSON.with_string_keys(fn
-            %{"query" => query} when is_binary(query) -> search(index, query, max_results)
+            %{"query" => query} when is_binary(query) -> search(index, query, max_results, mode)
             _ -> {:error, "Expected a string query."}
           end)
       )
@@ -145,16 +161,21 @@ defmodule ExAgent.Tool.Search do
       names: MapSet.new(names),
       index: index,
       tool: tool,
-      max_results: max_results
+      max_results: max_results,
+      mode: mode,
+      bridge_tools: bridge_tools
     }
   end
 
-  @doc "The search tool followed by the deferred tools, resolved into the agent's inventory."
+  @doc "The search tool, any bridge tools, and the deferred tools in the agent inventory."
   @impl true
   @spec tools(t()) :: [Tool.t()]
-  def tools(%__MODULE__{tool: tool, deferred: deferred}), do: [tool | deferred]
+  def tools(%__MODULE__{} = search), do: [search.tool | search.bridge_tools ++ search.deferred]
 
   @impl true
+  def before_model_request(%__MODULE__{mode: :bridge} = search, req, _ctx),
+    do: {:ok, %{req | tools: Bridge.visible_tools(req.tools, search)}}
+
   def before_model_request(%__MODULE__{} = search, req, _ctx) do
     offered = req.tools
 
@@ -256,8 +277,18 @@ defmodule ExAgent.Tool.Search do
 
   defp deferred?(search, tool), do: MapSet.member?(search.names, tool.name)
 
+  defp search_description(count, :load) do
+    "Search #{count} more tools by keywords or exact names. Matching " <>
+      "tools become callable from your next step. Search before saying a task cannot be done."
+  end
+
+  defp search_description(count, :bridge) do
+    "Search #{count} more tools by keywords or exact names. Use describe_tool for a match's " <>
+      "argument schema and call_tool to invoke it."
+  end
+
   @doc false
-  def search(index, query, max_results) when is_binary(query) do
+  def search(index, query, max_results, mode \\ :load) when is_binary(query) do
     exact = query |> String.split(~r/[,\s]+/u, trim: true) |> Map.from_keys(true)
 
     found =
@@ -288,9 +319,15 @@ defmodule ExAgent.Tool.Search do
         "message" => "No tools matched. Try other keywords. #{label}: #{names}"
       }
     else
+      message =
+        case mode do
+          :load -> "These tools are now available. Call them on your next step."
+          :bridge -> "Use describe_tool to inspect a match and call_tool to run it."
+        end
+
       %{
         "tools" => found,
-        "message" => "These tools are now available. Call them on your next step."
+        "message" => message
       }
     end
   end

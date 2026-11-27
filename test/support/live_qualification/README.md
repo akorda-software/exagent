@@ -433,6 +433,16 @@ costs from provider-reported tokens at published Standard rates.
 [Haiku 5.5 rates](https://platform.claude.com/docs/en/models/haiku-5-5/overview) ·
 [Luna rates](https://developers.openai.com/api/docs/models/gpt-6-luna)
 
+## Fixed tool bridge (wave 33)
+
+`toolsearch33` runs one search, one description, one bridged call and one
+final answer per model on Haiku 5.5 and GPT-6 Luna. It checks the raw `tools`
+array and the cache reads reported after search. The suite reserves USD 0.04
+under a USD 0.05 cap. Use `--offline-check` to record the plan without IO.
+
+    python3 test/support/live_qualification/run.py --suite toolsearch33 \
+      --live --dotenv .env --artifacts /path/to/new-artifact-directory
+
 ## Budget and privacy assumptions
 
 Every new artifact directory starts its own count0/reservation0 ledger. The

@@ -2971,9 +2971,15 @@ Reconcile the effect before proceeding with that conversation.
 
 `Compaction.Summary` now defaults to preserving protected exchanges on
 these models. Set `preserve_signed_prefix: false` if you intend to compact
-that history. Loading tools with `Tool.Search` or `Skills.Gate` also
-changes the prefix. Subscribe to the reset event if the application needs to
-track reasoning loss. [Model behavior](models-and-limits.md#preserve-prefix-bound-reasoning)
+that history. Loading tools in the default mode of `Tool.Search` or
+activating them with `Skills.Gate` also changes the prefix. Subscribe to
+the reset event to track reasoning loss.
+[Model behavior](models-and-limits.md#preserve-prefix-bound-reasoning)
+
+For a new conversation or versioned definition, candidate `Tool.Search.new(mode: :bridge, deferred: tools)`
+keeps discovery from replacing the offered definitions. Start with the
+chosen mode on the first request. Existing C7 attempts resume with their
+original definition. See [bridge mode](tools-and-output.md#keep-tool-declarations-fixed-with-bridge-mode).
 
 OpenAI IDs that stock ReqLLM routes to Responses (o-series, `gpt-4o`, `gpt-4.1`,
 `gpt-5`) now select `:openai_responses_v1`. Such a model built from the

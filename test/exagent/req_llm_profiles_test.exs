@@ -5,7 +5,8 @@ defmodule ExAgent.ReqLLMProfilesTest do
   # fixture serves them buffered, streamed one event per frame, or fragmented
   # into one-codepoint deltas split across HTTP chunks.
   use ExUnit.Case, async: false
-  alias ExAgent.{Message, Model, ModelRequestParameters, ModelSettings, RequestError, Tool}
+  alias ExAgent.{Chat, Continuation, Message, Model, ModelRequestParameters, ModelSettings}
+  alias ExAgent.{Permissions, RequestError, Store, Tool}
   alias ExAgent.Message.Part
   alias ExAgent.Models.ReqLLM, as: Adapter
   alias ExAgent.Models.ReqLLM.HistoryCodec
@@ -18,6 +19,12 @@ defmodule ExAgent.ReqLLMProfilesTest do
   @object %{
     "type" => "object",
     "properties" => %{"value" => %{"type" => "integer"}},
+    "required" => ["value"],
+    "additionalProperties" => false
+  }
+  @bridge_schema %{
+    "type" => "object",
+    "properties" => %{"value" => %{"type" => "string"}},
     "required" => ["value"],
     "additionalProperties" => false
   }
@@ -109,12 +116,13 @@ defmodule ExAgent.ReqLLMProfilesTest do
   defp call(arguments, id \\ "call_1"), do: %{id: id, name: "effect", arguments: arguments}
   defp final(text \\ "done"), do: turn(text: text)
 
-  defp serve(profile, mode, turns) do
+  defp serve(profile, mode, turns, opts \\ []) do
     owner = self()
     queue = start_supervised!({Agent, fn -> turns end}, id: make_ref())
 
     handler = fn request ->
       send(owner, {:wire, request.path, request.json})
+      if observe = opts[:on_request], do: observe.(request.body)
       turn = Agent.get_and_update(queue, fn [next | rest] -> {next, rest} end)
 
       case if(is_function(turn, 1), do: turn.(request.json), else: turn) do
@@ -891,6 +899,194 @@ defmodule ExAgent.ReqLLMProfilesTest do
 
   defp prefix_store(:postgres),
     do: ExAgent.Store.scoped({ExAgent.Store.Postgres, ExAgent.TestRepo}, "reasoning-prefix")
+
+  for backend <- [:ets, :postgres] do
+    @tag :reasoning_prefix
+    if backend == :postgres, do: @tag(:postgres)
+
+    test "#{backend}: bridge preserves the raw tools array and adaptive thinking through C7" do
+      observe_prefix_resets()
+      owner = self()
+      profile = :anthropic_messages_v1
+      search = bridge_call("search_tools", "search", %{"query" => "effect"})
+      describe = bridge_call("describe_tool", "describe", %{"name" => "effect"})
+      logical = %{"value" => "approved-value"}
+      wrapper = %{"name" => "effect", "arguments" => logical}
+      dispatch = bridge_call("call_tool", "bridge", wrapper)
+
+      url =
+        serve(
+          profile,
+          :stream,
+          [
+            signed_turn(profile, "search-thinking", calls: [search]),
+            signed_turn(profile, "describe-thinking", calls: [describe]),
+            signed_turn(profile, "effect-thinking", calls: [dispatch]),
+            final("approved")
+          ],
+          on_request: fn body -> send(owner, {:tools_bytes, exact_tools_bytes(body)}) end
+        )
+
+      [effect | _] = catalogue = bridge_mcp_tools(owner)
+      reference = %{"id" => "bridge-fixture", "version" => "1"}
+      store = prefix_store(unquote(backend))
+      model = prefix_model(profile, url)
+
+      assert Model.profile(model).reasoning_binding == :prefix
+
+      agent =
+        ExAgent.new(
+          model: model,
+          capabilities: [Tool.Search.new(mode: :bridge, deferred: catalogue)]
+        )
+
+      config = %{
+        store: store,
+        id: "bridge-request",
+        durability: Store.capabilities(store).durability,
+        expires_at: nil,
+        lease_ms: 60_000,
+        definition: reference,
+        policy: reference,
+        model_ref: reference,
+        model_codec: Adapter.codec()
+      }
+
+      policy =
+        Permissions.new!(
+          rules: [
+            {"call_tool", :deny},
+            {"effect", :deny},
+            {"effect", :ask, args: logical}
+          ]
+        )
+
+      opts = [continuation: config]
+      paused = Enum.to_list(ExAgent.run_stream(agent, "go", [permissions: policy] ++ opts))
+      assert {:result, %{status: :paused}} = List.last(paused)
+      refute_received {:effect, _, _}
+
+      assert {:ok, [%{tool_name: "effect", args: ^logical, permission_rule: rule} = approval]} =
+               Continuation.pending(store, config.id)
+
+      assert {:ask, ^rule} = Permissions.match_rule(policy, "effect", logical)
+      assert {:ok, %{record: record}} = Continuation.get(store, config.id, diagnostics: true)
+      binding = get_in(record, ["execution", "progress", "approvals", approval.approval_id])
+      assert {:ok, binding["schema_hash"]} == ExAgent.Continuation.Frame.fingerprint(effect)
+
+      chat = Chat.put_controls(Chat.new(store.namespace, config.id), [], [approval], nil)
+      assert [%{tool_name: "effect", args: ^logical}] = chat.approvals
+
+      assert {:approval_requested, %{pending: [%{tool: "effect"}]}} =
+               List.keyfind(paused, :approval_requested, 0)
+
+      assert {:ok, %{continuation: ready}} =
+               Continuation.decide(store, approval, :approve,
+                 actor: "operator",
+                 authorize: fn actor, :approve, _ -> {:ok, actor} end
+               )
+
+      resumed = Enum.to_list(ExAgent.resume_stream(agent, ready, opts))
+
+      assert {:result, %{output: "approved", tool_calls: 3, messages: history}} =
+               List.last(resumed)
+
+      assert_received {:effect, "bridge", ^logical}
+      refute_received {:effect, _, _}
+
+      assert {:tool_call_started, %{tool: "effect", call: %{args: ^logical}}} =
+               List.keyfind(resumed, :tool_call_started, 0)
+
+      assert {:tool_call_finished, %{tool: "effect", return: %{status: :succeeded}}} =
+               List.keyfind(resumed, :tool_call_finished, 0)
+
+      assert [
+               %Part.ToolCall{tool_name: "effect", args: ^logical},
+               %Part.ToolReturn{tool_name: "effect", status: :succeeded}
+             ] =
+               Enum.filter(Message.parts(history), &(Map.get(&1, :tool_call_id) == "bridge"))
+
+      [description] =
+        for %Part.ToolReturn{tool_name: "describe_tool", content: value} <- Message.parts(history),
+            do: value
+
+      assert {:ok, %{"name" => "effect", "parameters" => @bridge_schema}} =
+               Tool.JSON.normalize(description)
+
+      assert {:ok, %{status: :completed, effects: effects}} = Continuation.get(store, config.id)
+
+      assert [%{tool_name: "effect", effect: :write, status: :succeeded}] =
+               Enum.filter(effects, &(&1.kind == :tool and &1.call_id == "bridge"))
+
+      refute_received {:prefix_reset, _, _}
+      assert [{_, first}, {_, second}, {_, third}, {_, fourth}] = requests()
+      assert Enum.map(first["tools"], & &1["name"]) == ~w(search_tools describe_tool call_tool)
+      assert_received {:tools_bytes, bytes}
+      for _ <- 1..3, do: assert_received({:tools_bytes, ^bytes})
+      assert replayed(second) == ["search-thinking"]
+      assert replayed(third) == ["search-thinking", "describe-thinking"]
+      assert replayed(fourth) == ["search-thinking", "describe-thinking", "effect-thinking"]
+      assert %{"type" => "adaptive"} = first["thinking"]
+
+      blocks = Enum.flat_map(fourth["messages"], &List.wrap(&1["content"]))
+
+      assert Enum.any?(
+               blocks,
+               &match?(
+                 %{
+                   "type" => "tool_use",
+                   "id" => "bridge",
+                   "name" => "call_tool",
+                   "input" => %{"arguments" => ^wrapper}
+                 },
+                 &1
+               )
+             )
+
+      assert Enum.any?(blocks, &match?(%{"type" => "tool_result", "tool_use_id" => "bridge"}, &1))
+    end
+  end
+
+  defp bridge_call(name, id, logical),
+    do: %{name: name, id: id, arguments: Jason.encode!(%{"arguments" => logical})}
+
+  defp exact_tools_bytes(body) do
+    %Jason.OrderedObject{values: fields} = Jason.decode!(body, objects: :ordered_objects)
+    {"tools", tools} = List.keyfind(fields, "tools", 0)
+    bytes = Jason.encode!(tools)
+    true = String.contains?(body, "\"tools\":" <> bytes)
+    bytes
+  end
+
+  defp bridge_mcp_tools(owner) do
+    reference = %{"id" => "bridge-mcp-fixture", "version" => "1"}
+
+    {:ok, binding} =
+      ExAgent.MCP.Binding.from_options(
+        continuation_binding: %{endpoint: reference, principal: reference}
+      )
+
+    target =
+      ExAgent.MCP.Protocol.to_tool(
+        %{"name" => "effect", "inputSchema" => @bridge_schema},
+        fn "effect", ctx, args ->
+          send(owner, {:effect, ctx.tool_call_id, args})
+          %{"done" => true}
+        end,
+        binding
+      )
+
+    other =
+      for index <- 1..80 do
+        ExAgent.MCP.Protocol.to_tool(
+          %{"name" => "mcp_lookup_#{index}", "inputSchema" => @empty},
+          fn _, _ -> {:error, "unrelated fixture tool"} end,
+          binding
+        )
+      end
+
+    [target | other]
+  end
 
   for restore <- [:json, :server] do
     @tag :reasoning_prefix

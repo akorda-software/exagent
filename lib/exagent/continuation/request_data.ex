@@ -4,6 +4,7 @@ defmodule ExAgent.Continuation.RequestData do
   alias ExAgent.Continuation.{Frame, Record, ToolEvidence}
   alias ExAgent.Models.{Fallback, ReqLLM}
   alias ExAgent.Models.ReqLLM.HistoryCodec
+  alias ExAgent.Tool.Search.Bridge
 
   @fields ~w(request_version messages instructions settings tools output_fingerprint model_state_hash model_ref)
   @tool_order "lexical"
@@ -96,10 +97,19 @@ defmodule ExAgent.Continuation.RequestData do
 
   defp request_fields?(%{} = data, fields),
     do:
-      Record.exact?(Map.delete(data, "tool_result_order"), fields) and
-        Map.get(data, "tool_result_order", @tool_order) == @tool_order
+      Record.exact?(Map.drop(data, ["tool_result_order", "wire_tool_names"]), fields) and
+        Map.get(data, "tool_result_order", @tool_order) == @tool_order and
+        wire_tools?(data)
 
   defp request_fields?(_, _), do: false
+
+  defp wire_tools?(%{"wire_tool_names" => names, "tools" => tools})
+       when is_list(names) and is_map(tools),
+       do:
+         Enum.all?(names, &(is_binary(&1) and Map.has_key?(tools, &1))) and
+           Enum.uniq(names) == names
+
+  defp wire_tools?(data), do: not Map.has_key?(data, "wire_tool_names")
 
   def restore(state, %{"request_version" => 2} = data, %{"frame_version" => version} = root)
       when version in [10, 11] do
@@ -138,6 +148,15 @@ defmodule ExAgent.Continuation.RequestData do
         "model_ref" => config.model_ref
       }
 
+      # Bridge descriptors include tools for execution only. Record the wire
+      # subset in order so an authorized model retry can send the same array.
+      data =
+        if Bridge.configuration(Map.get(run, :capabilities, [])) do
+          Map.put(data, "wire_tool_names", Enum.map(run.params.function_tools, & &1.name))
+        else
+          data
+        end
+
       {:ok,
        if(ordered_tool_results?(Map.get(run, :model), messages),
          do: Map.put(data, "tool_result_order", @tool_order),
@@ -173,12 +192,18 @@ defmodule ExAgent.Continuation.RequestData do
          state
          | request_messages: messages,
            settings: settings,
-           params: %{state.params | instructions: instructions}
+           params: %{restore_wire_tools(state, data) | instructions: instructions}
        }}
     else
       _ -> {:error, :retry_model_request_changed}
     end
   end
+
+  defp restore_wire_tools(state, %{"wire_tool_names" => names}) do
+    %{state.params | function_tools: Enum.map(names, &Map.fetch!(state.prepared_tools, &1))}
+  end
+
+  defp restore_wire_tools(state, _), do: state.params
 
   # An older capture only retains logical JSON. The provider may have seen a
   # different ordering of the object keys under the original request key.

@@ -3,6 +3,7 @@ defmodule ExAgent.ContinuationRetryTransportTest do
   alias ExAgent.{Message, Model, ModelSettings, ModelRequestParameters}
   alias ExAgent.Continuation.RequestData
   alias ExAgent.Models.ReqLLM, as: Adapter
+  alias ExAgent.Tool
 
   @specification %{
     provider: :openai,
@@ -124,6 +125,42 @@ defmodule ExAgent.ContinuationRetryTransportTest do
 
     assert {:error, :retry_model_request_changed} =
              RequestData.restore(state, Map.delete(captured, "tool_result_order"))
+  end
+
+  test "a retry restores the ordered bridge declarations from all bound descriptors" do
+    target = Tool.new(name: "read_note", takes_ctx: false, call: fn _ -> "ok" end)
+    search = Tool.Search.new(mode: :bridge, deferred: [target])
+    [find, describe, invoke, ^target] = Tool.Search.tools(search)
+    offered = [find, invoke, describe]
+    all = [target | offered]
+    prepared = Map.new(all, &{&1.name, &1})
+    {:ok, descriptors} = ExAgent.Continuation.Frame.inventory(all, %{})
+    frame = %{"selected_tools" => descriptors, "model_data" => %{}}
+    config = %{model_ref: %{"id" => "bridge", "version" => "1"}}
+
+    state = %ExAgent.Run{
+      capabilities: [search],
+      model: %ExAgent.Models.Test{},
+      settings: %ModelSettings{},
+      params: %ModelRequestParameters{function_tools: offered},
+      prepared_tools: prepared,
+      continuation_frame: frame
+    }
+
+    names = ~w(search_tools call_tool describe_tool)
+
+    assert {:ok, %{"wire_tool_names" => ^names} = captured} =
+             RequestData.capture(state, frame, config)
+
+    restore = %{state | params: %{state.params | function_tools: all}}
+
+    assert {:ok, %{params: %{function_tools: ^offered}, prepared_tools: ^prepared}} =
+             RequestData.restore(restore, captured)
+
+    for invalid <- [names ++ ["unknown"], [hd(names) | names]] do
+      assert {:error, :retry_model_request_changed} =
+               RequestData.restore(restore, %{captured | "wire_tool_names" => invalid})
+    end
   end
 
   defp peer(stream?, owner) do

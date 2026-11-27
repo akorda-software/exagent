@@ -1,6 +1,7 @@
 defmodule ExAgent.ToolSearchTest do
   use ExUnit.Case, async: true
 
+  alias ExAgent.{Chat, Continuation, Message, Permissions, Store}
   alias ExAgent.Message.{Part, Request}
   alias ExAgent.Models.Test
   alias ExAgent.Tool
@@ -64,6 +65,172 @@ defmodule ExAgent.ToolSearchTest do
     after
       0 -> Enum.reverse(acc)
     end
+  end
+
+  test "bridge validation and refusals leave the model free to correct its call" do
+    write = %{tool("save_note", "Save a note.") | parameters_json_schema: note_schema()}
+    regular = tool("list_notes", "List notes.")
+    search = Search.new(mode: :bridge, deferred: [write])
+
+    steps = [
+      bridge("missing-1", "missing", %{}),
+      bridge("missing-2", "missing", %{}),
+      bridge("outside", regular.name, %{}),
+      call(write.name, "direct", %{"note" => "allowed"}),
+      bridge("invalid", write.name, %{"note" => 7}),
+      bridge("denied", write.name, %{"note" => "blocked"}),
+      bridge("allowed", write.name, %{"note" => "allowed"})
+    ]
+
+    model = spy(Enum.map(steps, &{:tool_calls, [&1]}) ++ ["done"])
+
+    policy =
+      Permissions.new!(
+        rules: [{"call_tool", :ask}, {write.name, :deny, args: %{"note" => "blocked"}}]
+      )
+
+    agent = ExAgent.new(model: model, tools: [regular], capabilities: [search])
+
+    assert {:ok, %{output: "done", messages: messages}} =
+             ExAgent.run(agent, "write", permissions: policy)
+
+    assert offered() == List.duplicate(~w(list_notes search_tools describe_tool call_tool), 8)
+    assert_receive {:called, "save_note"}
+    refute_received {:called, _}
+
+    assert [
+             {"missing-1", "call_tool", :denied},
+             {"missing-2", "call_tool", :denied},
+             {"outside", "call_tool", :denied},
+             {"direct", "save_note", :denied},
+             {"invalid", "save_note", :validation_error},
+             {"denied", "save_note", :denied},
+             {"allowed", "save_note", :succeeded}
+           ] =
+             for(
+               %Part.ToolReturn{} = part <- Message.parts(messages),
+               do: {part.tool_call_id, part.tool_name, part.status}
+             )
+  end
+
+  test "bridge resumes a deferred write under the real descriptor without invoking it again" do
+    owner = self()
+
+    write =
+      Tool.new(
+        name: "save_note",
+        parameters_json_schema: note_schema(),
+        requires_deferral: true,
+        call: fn ctx, args ->
+          send(owner, {:dispatched, ctx.tool_name, ctx.tool_call_id, args})
+          {:defer, %{"ticket" => "note-1"}}
+        end
+      )
+
+    args = %{"note" => "sample"}
+    bridges = ~w(search_tools describe_tool call_tool)
+    model = %Test{script: [{:tool_calls, [bridge("save", write.name, args)]}, "done"]}
+
+    agent =
+      ExAgent.new(model: model, capabilities: [Search.new(mode: :bridge, deferred: [write])])
+
+    assert {:error, %{reason: {:tool_requires_deferral, "save_note"}}} =
+             ExAgent.run(agent, "save")
+
+    refute_received {:dispatched, _, _, _}
+
+    policy = Permissions.new!(rules: [{"save_note", :deny}])
+
+    assert {:ok, %{output: "done", messages: denied}} =
+             ExAgent.run(agent, "save", permissions: policy)
+
+    assert [%Part.ToolReturn{tool_name: "save_note", status: :denied}] =
+             for(%Part.ToolReturn{} = part <- Message.parts(denied), do: part)
+
+    refute_received {:dispatched, _, _, _}
+
+    start_supervised!({Store.ETS, name: __MODULE__})
+    store = Store.scoped({Store.ETS, __MODULE__}, "search-bridge")
+    ref = %{"id" => "search-bridge", "version" => "1"}
+
+    opts = [
+      continuation: %{
+        store: store,
+        id: "deferred",
+        durability: :ephemeral,
+        expires_at: nil,
+        lease_ms: 60_000,
+        definition: ref,
+        policy: ref,
+        model_ref: ref,
+        model_codec: %{
+          dump: fn model -> {:ok, %{"index" => model.index}} end,
+          load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
+        }
+      }
+    ]
+
+    model =
+      spy([
+        {:tool_calls, [bridge("not-found", "missing", %{})]},
+        {:tool_calls, [bridge("save", write.name, args)]}
+      ])
+
+    # The resumed model sees the bridge call and result paired by the same ID.
+    script =
+      model.script ++
+        [
+          fn messages, params ->
+            send(owner, {:resumed, messages, Enum.map(params.function_tools, & &1.name)})
+            "done"
+          end
+        ]
+
+    agent = %{agent | model: %{model | script: script}}
+    assert {:ok, %{status: :paused}} = ExAgent.run(agent, "save", opts)
+    assert offered() == [bridges, bridges]
+    assert_received {:dispatched, "save_note", "save", ^args}
+
+    assert {:ok, [%{tool_name: "save_note", args: ^args, kind: :external} = pending]} =
+             Continuation.pending(store, "deferred")
+
+    chat = Chat.put_controls(Chat.new(store.namespace, "deferred"), [], [pending], nil)
+    assert [%{tool: "save_note", kind: :external}] = chat.deferrals
+
+    assert {:ok, %{continuation: ready}} =
+             Continuation.supply_result(store, pending, {:succeeded, "saved"},
+               tool: write,
+               actor: "operator",
+               authorize: fn actor, :supply_result, _ -> {:ok, actor} end
+             )
+
+    assert {:ok, %{output: "done", messages: history}} = ExAgent.resume(agent, ready, opts)
+    refute_received {:dispatched, _, _, _}
+    assert_received {:resumed, messages, ^bridges}
+
+    assert [
+             %Part.ToolCall{
+               tool_name: "call_tool",
+               args: %{"name" => "save_note", "arguments" => ^args}
+             },
+             %Part.ToolReturn{tool_name: "call_tool", status: :succeeded, content: "saved"}
+           ] = Enum.filter(Message.parts(messages), &(Map.get(&1, :tool_call_id) == "save"))
+
+    assert [
+             %Part.ToolCall{tool_name: "save_note", args: ^args},
+             %Part.ToolReturn{tool_name: "save_note", status: :succeeded, content: "saved"}
+           ] = Enum.filter(Message.parts(history), &(Map.get(&1, :tool_call_id) == "save"))
+  end
+
+  defp bridge(id, name, args), do: call("call_tool", id, %{"name" => name, "arguments" => args})
+
+  defp note_schema do
+    %{
+      "type" => "object",
+      "properties" => %{"note" => %{"type" => "string"}},
+      "required" => ["note"],
+      "additionalProperties" => false
+    }
   end
 
   test "deferred tools are offered only after a search finds them" do

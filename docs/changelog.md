@@ -9,6 +9,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- Candidate `Tool.Search.new/1` accepts `mode: :bridge`. Search, describe
+  and call stay in the offered tool list while discoveries arrive. The
+  inner tool retains its argument schema, permissions, identity and effect
+  in events, persisted approvals and Chat.
+  [Bridge mode](guides/tools-and-output.md#keep-tool-declarations-fixed-with-bridge-mode)
+
 - Persisted resumes reuse the history decoded during snapshot validation
   and release temporary journal allocations before dispatch. Frame3
   writers compact their heaps after tool and model intent admission.

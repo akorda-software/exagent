@@ -11,6 +11,7 @@ Suites:
   perms30                  fixed synthetic permission cases on three direct models
   models30                 Luna Flex fallback and Gemini tool history probes
   fork31                   closed history forks on Haiku 5.5 and GPT-6 Luna
+  toolsearch33             fixed bridge and cache reads on Haiku 5.5 and GPT-6 Luna
 
 Only the keys of the selected providers reach the child, and they are redacted
 from everything it prints. Without --live or --offline-check nothing runs.
@@ -122,6 +123,7 @@ def main():
             "erase30",
             "models30",
             "fork31",
+            "toolsearch33",
         ],
         default="qualification",
     )
@@ -157,6 +159,9 @@ def main():
     elif opts.suite == "fork31":
         providers = ["anthropic", "openai"]
         assert not live or opts.dotenv, "live fork31 requires --dotenv"
+    elif opts.suite == "toolsearch33":
+        providers = ["anthropic", "openai"]
+        assert not live or opts.dotenv, "live toolsearch33 requires --dotenv"
     elif opts.suite in ("integration", "citations"):
         supported = KEYS if opts.suite == "integration" else ("openai", "anthropic", "google")
         providers = [p.strip() for p in opts.providers.split(",") if p.strip()]
@@ -196,7 +201,7 @@ def main():
             secrets.append(available[key])
     elif live:
         names = [KEYS[p] for p in providers]
-        values = {} if opts.suite in ("media", "wave28", "pricing29", "perms30", "erase30", "models30", "fork31") else {
+        values = {} if opts.suite in ("media", "wave28", "pricing29", "perms30", "erase30", "models30", "fork31", "toolsearch33") else {
             n: os.environ[n] for n in names if os.environ.get(n)
         }
         missing = [n for n in names if n not in values]
@@ -238,6 +243,7 @@ def main():
             "erase30": "erase30.exs",
             "models30": "models30.exs",
             "fork31": "fork31.exs",
+            "toolsearch33": "toolsearch33.exs",
         }.get(opts.suite, "entry.exs")
         command = ["mix", "run", str(ROOT / entry), *args]
 
