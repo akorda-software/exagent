@@ -16,6 +16,13 @@ defmodule ExAgent.Retention do
           | {:result, %{run_id: String.t(), id: String.t()}}
           | {:continuation, %{namespace: String.t(), id: String.t(), run_id: String.t() | nil}}
           | {:provider_copy, provider_copy()}
+          | {:deferral,
+             %{
+               required(:id) => String.t(),
+               required(:run_id) => String.t(),
+               required(:kind) => :external | :input | :timer,
+               optional(:wake_at) => non_neg_integer()
+             }}
   @type receipt :: [
           snapshot: outcome(),
           journal: outcome(),
@@ -54,6 +61,7 @@ defmodule ExAgent.Retention do
   open external deferrals keep their evidence (`{:retained, :open_external_deferral}`).
   The sealed tombstone permits supplying a result or closing and reconciling
   the deferral. Dependent stores wait while primary data is retained.
+  An open input or timer wait is deleted with the journal.
   Memory and offloaded results also wait for associated Jobs and evaluations.
 
   The receipt is a keyword list in the order of `t:receipt/0`. Each store appears
@@ -82,7 +90,8 @@ defmodule ExAgent.Retention do
   query and expires when the projected inventory changes.
 
   The inventory reads one bounded journal or snapshot. It includes retained
-  run and Job IDs, visible offloaded result references and provider copies.
+  run and Job IDs, open deferrals, visible offloaded result references and
+  provider copies. Timer entries include their UTC millisecond wake time.
   Session bindings identify separately owned continuations. History pruning,
   compaction and host-owned data limit the available references. Job and
   result IDs must be mapped to their authorized backends before erasure.

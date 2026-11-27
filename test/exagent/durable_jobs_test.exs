@@ -103,6 +103,7 @@ defmodule ExAgent.DurableJobsTest do
             case mode do
               :unknown -> {:unknown, :lost_ack}
               :defer -> {:defer, %{"task_id" => "external-job"}}
+              :timer -> {:defer, %{}, kind: :timer, wake_at: host.wake_at}
               :schema_tool -> "private durable value"
               _ -> "confirmed"
             end
@@ -1649,6 +1650,38 @@ defmodule ExAgent.DurableJobsTest do
       assert {:ok, %{status: :expiry_due}} = Durable.status(c.h, id)
       assert {:snooze, 1} = perform(c, id)
       assert {:ok, %{status: :expired}} = Durable.status(c.h, id)
+      refute_received :effect
+    end
+
+    test "a durable job snoozes until its timer and resumes on redelivery", c do
+      for sql <- Store.Postgres.migration_sql(:up, version: 7), do: TestRepo.query!(sql)
+      store = Durable.store(c.h)
+      assert {:ok, now} = Store.recovery_clock(store)
+      at = now + 2_000
+
+      Agent.update(
+        __MODULE__.Host,
+        &update_in(&1[c.ns], fn host ->
+          Map.merge(host, %{mode: :timer, wake_at: at})
+        end)
+      )
+
+      id = Durable.new_id()
+      assert {:ok, ^id} = Durable.start(c.h, id, @ref, "wait")
+      assert {:snooze, seconds} = perform(c, id)
+      assert seconds in 1..2
+      assert_received :effect
+      expected = DateTime.from_unix!(at, :millisecond)
+      assert {:ok, %Job{status: :pending, retry_at: ^expected}} = Durable.status(c.h, id)
+
+      wait_until(at)
+      assert {:snooze, 1} = perform(c, id)
+      assert {:ok, %Job{status: :ready, retry_at: nil}} = Durable.status(c.h, id)
+      assert :ok = perform(c, id)
+
+      assert {:ok, %Job{status: :succeeded, result: "done", retry_at: nil}} =
+               Durable.status(c.h, id)
+
       refute_received :effect
     end
 

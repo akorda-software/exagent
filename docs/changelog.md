@@ -17,6 +17,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   amounts and coverage.
   [Migration](guides/migration.md#read-the-spend-ledger)
 
+- A durable root tool can return a candidate `:timer` deferral with `:wake_at`.
+  The Store clock and revision arbitrate early results and expiry. Recovery
+  settles elapsed timers once in the journal. Jobs snooze until `:retry_at`.
+  Chat, AG-UI and retention inventory expose the wait. PostgreSQL hosts need
+  unified migration 3 before writing timers.
+  [Migration](guides/migration.md#schedule-durable-timer-deferrals)
+
 - The lock uses LLMDB 2026.11.6 with stock ReqLLM 1.31.0. OpenAI Flex requires
   model and API eligibility from LLMDB. Switch ineligible configurations to
   Standard or an eligible model. A 429 fallback from Flex to Standard on the

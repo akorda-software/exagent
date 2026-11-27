@@ -11,37 +11,50 @@ defmodule ExAgent.Store.Postgres.Recovery do
   @scope_pattern ~S/^\[("(?:[^"\\]|\\.)*"),/
   @escaped_nul ~S|$nul$\u0000$nul$, $replacement$\u0001$replacement$|
 
-  # The index holds the small lease rows and ready or uncertain root headers.
-  # Both types use one ordered range per namespace. Journal bodies stay
-  # outside the index.
+  # Merge the two indexed ranges by the root key. Within the lease range the
+  # physical key has a fixed prefix, so its index preserves the root order.
   def scan(repo, table, namespace, limit, position, include_ready?, clock) do
     {at, root_key} = RecoveryIndex.start(position, include_ready?)
     key = if at >= 0, do: Leases.key(root_key), else: root_key
     scope = :crypto.hash(:sha256, Jason.encode!(namespace))
 
     sql = """
-    WITH sample AS MATERIALIZED (SELECT #{clock} AS now, #{index_ready(table)} AS ready)
-    SELECT sample.now, sample.ready, candidate.horizon, indexed.key, root.continuation_header,
-           CASE WHEN candidate.horizon >= 0 THEN #{lease_issue("root")} END
+    WITH sample AS MATERIALIZED (
+      SELECT #{clock} AS now, #{index_ready(table, index_name(table))} AS ready,
+             #{index_ready(table, timer_index(table))} AS timers
+    )
+    SELECT sample.now, sample.ready, candidate.horizon, candidate.root_key, root.continuation_header,
+           CASE WHEN candidate.lease THEN #{lease_issue("root")} END
     FROM sample
     LEFT JOIN LATERAL (
-      SELECT key, #{horizon()} AS horizon
-      FROM #{table}
-      WHERE sample.ready AND (#{indexed?()}) AND #{scope_function(table)}(key) = $1
-        AND (#{horizon()}, key COLLATE "C") > ($2::bigint, $3::text COLLATE "C")
-        AND #{horizon()} <= sample.now
-      ORDER BY horizon, key COLLATE "C"
+      SELECT * FROM (
+        (SELECT #{horizon()} AS horizon, #{lease_root?()} AS lease,
+                CASE WHEN #{lease_root?()} THEN substr(key, #{byte_size(@lease) + 1})
+                     ELSE key END AS root_key
+         FROM #{table}
+         WHERE sample.ready AND (#{indexed?()}) AND #{scope_function(table)}(key) = $1
+           AND (#{horizon()}, key COLLATE "C") > ($2::bigint, $3::text COLLATE "C")
+           AND #{horizon()} <= sample.now
+         ORDER BY horizon, key COLLATE "C"
+         LIMIT $4)
+        UNION ALL
+        (SELECT #{timer_horizon()} AS horizon, false AS lease, key AS root_key
+         FROM #{table}
+         WHERE sample.ready AND sample.timers AND (#{timer_indexed?()})
+           AND #{scope_function(table)}(key) = $1
+           AND (#{timer_horizon()}, key COLLATE "C") > ($2::bigint, $5::text COLLATE "C")
+           AND #{timer_horizon()} <= sample.now
+         ORDER BY horizon, key COLLATE "C"
+         LIMIT $4)
+      ) AS merged
+      ORDER BY horizon, root_key COLLATE "C"
       LIMIT $4
     ) AS candidate ON true
-    LEFT JOIN LATERAL (SELECT
-      CASE WHEN candidate.horizon >= 0 THEN substr(candidate.key, #{byte_size(@lease) + 1})
-           ELSE candidate.key END AS key
-    ) AS indexed ON true
-    LEFT JOIN #{table} AS root ON root.key = indexed.key
-    ORDER BY candidate.horizon, candidate.key COLLATE "C"
+    LEFT JOIN #{table} AS root ON root.key = candidate.root_key
+    ORDER BY candidate.horizon, candidate.root_key COLLATE "C"
     """
 
-    case query(repo, sql, [scope, at, key, limit + 1]) do
+    case query(repo, sql, [scope, at, key, limit + 1, root_key]) do
       {:ok, %{rows: [[_, false, nil, nil, nil, nil]]}} ->
         {:error, {:store_migration_required, 6}}
 
@@ -69,7 +82,8 @@ defmodule ExAgent.Store.Postgres.Recovery do
   end
 
   def check_schema(repo, table) do
-    with {:ok, %{rows: [[true]]}} <- query(repo, "SELECT " <> index_ready(table), []),
+    with {:ok, %{rows: [[true]]}} <-
+           query(repo, "SELECT " <> index_ready(table, index_name(table)), []),
          :ok <- verify_leases(repo, table),
          {:ok, %{rows: [[false]]}} <- query(repo, "SELECT EXISTS (#{missing_lease(table)})", []) do
       :ok
@@ -78,6 +92,26 @@ defmodule ExAgent.Store.Postgres.Recovery do
       {:error, _} = error -> error
     end
   end
+
+  def check_timer_schema(repo, table) do
+    case query(repo, "SELECT " <> index_ready(table, timer_index(table)), []) do
+      {:ok, %{rows: [[true]]}} -> :ok
+      {:ok, _} -> {:error, {:store_migration_required, 7}}
+      {:error, _} = error -> error
+    end
+  end
+
+  def timer_sql(:up, table) do
+    [
+      """
+      CREATE INDEX IF NOT EXISTS #{timer_index(table)}
+        ON #{table} (#{scope_function(table)}(key), (#{timer_horizon()}), key COLLATE "C")
+        WHERE #{timer_indexed?()}
+      """
+    ]
+  end
+
+  def timer_sql(:down, table), do: ["DROP INDEX IF EXISTS #{timer_index(table)}"]
 
   def migration_sql(:up, table) do
     function = scope_function(table)
@@ -182,18 +216,25 @@ defmodule ExAgent.Store.Postgres.Recovery do
         "(left(key, #{byte_size(@root)}) = '#{@root}' AND " <>
         "#{json("continuation_header")}->>5 IN ('ready', 'uncertain'))"
 
+  defp timer_horizon, do: "(#{json("continuation_header")}->>9)::bigint"
+
+  defp timer_indexed?,
+    do:
+      "left(key, #{byte_size(@root)}) = '#{@root}' AND " <>
+        "#{json("continuation_header")}->>5 = 'pending' AND #{timer_horizon()} IS NOT NULL"
+
   # PostgreSQL's JSON projection rejects escaped NUL anywhere in a document.
   # Only a fixed status or a numeric horizon is read from this scratch copy.
   defp json(column), do: "replace(#{column}, #{@escaped_nul})::json"
 
   defp lease_root?, do: "left(key, #{byte_size(@lease_root)}) = '#{@lease_root}'"
 
-  defp index_ready(table) do
+  defp index_ready(table, index) do
     """
     EXISTS (
       SELECT 1 FROM pg_catalog.pg_index AS i
       JOIN pg_catalog.pg_class AS idx ON idx.oid = i.indexrelid
-      WHERE i.indrelid = '#{table}'::regclass AND idx.relname = '#{index_name(table)}'
+      WHERE i.indrelid = '#{table}'::regclass AND idx.relname = '#{index}'
         AND i.indisvalid AND i.indisready AND i.indnkeyatts = 3
         AND i.indexprs IS NOT NULL AND i.indpred IS NOT NULL
     )
@@ -201,6 +242,7 @@ defmodule ExAgent.Store.Postgres.Recovery do
   end
 
   defp index_name(table), do: "exagent_recovery_v6_" <> suffix(table)
+  defp timer_index(table), do: "exagent_timer_v7_" <> suffix(table)
   defp scope_function(table), do: "exagent_recovery_scope_v6_" <> suffix(table)
 
   defp suffix(table),

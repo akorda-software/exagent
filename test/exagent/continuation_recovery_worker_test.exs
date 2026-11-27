@@ -1,7 +1,7 @@
 defmodule ExAgent.ContinuationRecoveryWorkerTest do
   use ExUnit.Case, async: false
 
-  alias ExAgent.{Catalog, Continuation, Store, TestRepo, Tool}
+  alias ExAgent.{Catalog, Continuation, Retention, Store, TestRepo, Tool}
   alias ExAgent.Continuation.{Lease, Recovery, Recovery.Policy}
   alias ExAgent.Message.{Part, Response, Usage}
   alias ExAgent.Models.Test
@@ -19,6 +19,7 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
 
     defdelegate transaction(fun, opts), to: TestRepo
     defdelegate rollback(reason), to: TestRepo
+    defdelegate in_transaction?(), to: TestRepo
   end
 
   setup context do
@@ -43,13 +44,19 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
           table = "recovery_#{System.unique_integer([:positive])}"
           assert :ok = Store.Postgres.migrate(TestRepo, table)
 
+          if context[:timers] do
+            for sql <- Store.Postgres.migration_sql(:up, version: 7, table: table),
+                do: TestRepo.query!(sql)
+          end
+
           if layout == :segmented do
             for sql <- Store.Postgres.migration_sql(:up, version: 3, table: table),
                 do: TestRepo.query!(sql)
           end
 
           on_exit(fn ->
-            for sql <- Store.Postgres.migration_sql(:down, version: 6, table: table),
+            for version <- [7, 6],
+                sql <- Store.Postgres.migration_sql(:down, version: version, table: table),
                 do: TestRepo.query!(sql)
 
             TestRepo.query!("DROP TABLE #{table}")
@@ -402,6 +409,124 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
     assert {:ok, %{status: :ready, revision: 3}} = Continuation.get(store, "race")
   end
 
+  for backend <- [nil, :inline, :segmented] do
+    @tag backend: backend, timers: true
+    if backend, do: @tag(:postgres)
+
+    test "#{backend || :ets} the Store clock arbitrates a supplied result, erasure and two timer sweepers",
+         %{store: store, clock: clock, table: table} do
+      at = 2_000
+      {agent, due} = pause_timer(store, "due", at)
+      {_, early} = pause_timer(store, "early", at)
+      {_, erased} = pause_timer(store, "erased", at, "erase-me")
+
+      if unquote(backend) == :segmented do
+        {:ok, encoded} = ExAgent.RuntimeIdentity.key(store.namespace, :agent, "due")
+
+        assert %{rows: [[true]]} =
+                 TestRepo.query!("SELECT segment_refs IS NOT NULL FROM #{table} WHERE key = $1", [
+                   "agent:" <> encoded
+                 ])
+      end
+
+      assert {:ok, %{items: entries}} = Retention.inventory(store, id: "erased")
+
+      item =
+        {:deferral, %{id: erased.deferral_id, kind: :timer, wake_at: at, run_id: erased.run_id}}
+
+      assert item in entries
+      refute inspect(entries) =~ "erase-me"
+      assert {:ok, receipt} = Retention.erase(store, "erased", [])
+      assert receipt[:journal] == :deleted and receipt[:tombstone] == :sealed
+      assert {:ok, %{items: []}} = Retention.inventory(store, id: "erased")
+
+      time(clock, at - 1)
+      assert {:ok, %{items: [], now: 1_999}} = Store.scan_recovery(store, 10, nil)
+
+      auth = [
+        tool: hd(agent.tools),
+        actor: :host,
+        authorize: fn :host, :supply_result, _ -> {:ok, "host"} end
+      ]
+
+      supply = fn call ->
+        Continuation.supply_result(store, call, {:succeeded, "signal"}, auth)
+      end
+
+      assert {:ok, %{status: :approved, replayed: false}} = supply.(early)
+      time(clock, at)
+
+      assert {:ok, %{items: [%{id: "due", status: :pending, wake_at: ^at}], now: ^at}} =
+               Store.scan_recovery(store, 10, nil)
+
+      assert {:ok, %{replayed: true}} = supply.(early)
+
+      test = self()
+
+      allow = fn
+        :system, :wake_timer, %{wake_at: ^at, effect_id: id} ->
+          send(test, {:timer, self(), id})
+          receive do: (:go -> {:ok, "clock"})
+
+        :system, :resume, %{id: "due"} ->
+          {:ok, "clock"}
+      end
+
+      on_ready = fn delivery ->
+        send(test, {:ready, delivery})
+        :ok
+      end
+
+      opts = [authorize: allow, on_ready: on_ready]
+      first = worker(store, opts, :first)
+      second = worker(store, opts, :second)
+      sweeps = for worker <- [first, second], do: Task.async(fn -> Recovery.sweep(worker) end)
+      id = due.deferral_id
+      assert_receive {:timer, _, ^id}, 5_000
+      assert_receive {:timer, _, ^id}, 5_000
+      assert {:error, :timer_due} = supply.(due)
+      Enum.each([first, second], &send(&1, :go))
+
+      assert [{:ok, %{woken: 0, replayed: 1}}, {:ok, %{woken: 1, replayed: 0}}] =
+               Enum.sort_by(Task.await_many(sweeps), fn {:ok, count} -> count.woken end)
+
+      assert {:ok, %{status: :ready, continuation: ref, record: record}} =
+               Continuation.get(store, "due", diagnostics: true)
+
+      assert_received {:ready, %{kind: :agent, continuation: ^ref}}
+      refute_received {:ready, _}
+      receipts = Map.values(record["receipts"])
+      assert Enum.count(receipts, &(&1["operation"] == "wake_timer")) == 1
+
+      restarted = worker(store, [on_ready: on_ready], :restarted)
+      assert {:ok, %{woken: 0}} = Recovery.sweep(restarted)
+      refute_received {:ready, _}
+      assert {:error, :decision_conflict} = supply.(due)
+
+      assert {:ok, %{output: "timer result accepted"}} =
+               ExAgent.resume(agent, ref, continuation: config(store, "due"))
+
+      refute_received {:timer_tool, "due"}
+      assert {:error, :not_found} = Continuation.get(store, "erased")
+    end
+
+    @tag backend: backend, timers: true
+    if backend, do: @tag(:postgres)
+
+    test "#{backend || :ets} recovery pagination merges a timer and a lease at the same horizon",
+         %{store: store, clock: clock} do
+      at = 2_000
+      pause_timer(store, "timer", at)
+      claim(store, "lease", at)
+      time(clock, at)
+
+      assert {:ok, %{items: [first], cursor: cursor}} = Store.scan_recovery(store, 1, nil)
+      assert is_binary(cursor)
+      assert {:ok, %{items: [second], cursor: nil}} = Store.scan_recovery(store, 1, cursor)
+      assert Enum.sort([first.status, second.status]) == [:claimed, :pending]
+    end
+  end
+
   test "scheduled recovery reports fresh mutations without run content", %{
     store: store,
     clock: clock
@@ -699,6 +824,42 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
   defp confirm_write(test, key) do
     send(test, {:lookup, key})
     {:confirmed, %{"status" => "succeeded", "data" => "from the service"}}
+  end
+
+  defp pause_timer(store, id, at, secret \\ "private") do
+    test = self()
+
+    tool =
+      Tool.new(
+        name: "wait_tool",
+        takes_ctx: false,
+        requires_deferral: true,
+        call: fn _ ->
+          send(test, {:timer_tool, id})
+          {:defer, %{"private" => secret}, kind: :timer, wake_at: at}
+        end
+      )
+
+    model = %Test{
+      script: [
+        {:tool_calls, [%Part.ToolCall{tool_name: tool.name, tool_call_id: "call", args: %{}}]},
+        fn messages, _ ->
+          assert [%Part.ToolReturn{status: :not_executed, content: "The deferred timer elapsed."}] =
+                   for(%Part.ToolReturn{} = part <- ExAgent.Message.parts(messages), do: part)
+
+          "timer result accepted"
+        end
+      ]
+    }
+
+    agent = ExAgent.new(model: model, tools: [tool])
+    assert {:ok, %{status: :paused}} = ExAgent.run(agent, "wait", continuation: config(store, id))
+    assert_receive {:timer_tool, ^id}
+
+    assert {:ok, [%Continuation.DeferredCall{kind: :timer, wake_at: ^at} = call]} =
+             Continuation.pending(store, id)
+
+    {agent, call}
   end
 
   defp interrupt(fun) do

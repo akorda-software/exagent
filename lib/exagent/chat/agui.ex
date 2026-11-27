@@ -30,6 +30,8 @@ defmodule ExAgent.Chat.AGUI do
   `"approvalId"`, `"callRef"` and `"tool"`. Input deferrals use the
   `"input_required"` interrupt reason and the `exagent.input` event with
   item identifiers. Read forms from the authorized Server.
+  Timer deferrals use `"timer_wait"` and the `exagent.timer` event, whose
+  items also carry the UTC millisecond `"wakeAt"`.
 
   On resume, initialize a new encoder with the same Server run ID. Each
   encoder generates a fresh AG-UI run ID by default. Read after the previous
@@ -222,19 +224,29 @@ defmodule ExAgent.Chat.AGUI do
       for %{kind: kind, id: id} = item <- pending,
           kind in [:approval, :deferred],
           id?(id) do
-        kind = if kind == :deferred and item[:deferral_kind] == :input, do: :input, else: kind
-        {kind, id, id_or_nil(item[:call_ref]), id_or_nil(item[:tool])}
+        kind =
+          case {kind, item[:deferral_kind]} do
+            {:deferred, :input} -> :input
+            {:deferred, :timer} -> :timer
+            _ -> kind
+          end
+
+        at =
+          if kind == :timer and ExAgent.Continuation.Record.timestamp?(item[:wake_at]),
+            do: item.wake_at
+
+        {kind, id, id_or_nil(item[:call_ref]), id_or_nil(item[:tool]), at}
       end
 
     items = Enum.uniq_by(items, &elem(&1, 1))
 
     interrupts =
-      Enum.map(items, fn {kind, id, call_ref, _tool} ->
+      Enum.map(items, fn {kind, id, call_ref, _tool, _wake_at} ->
         ref = if MapSet.member?(state.pending_tools, call_ref), do: call_ref
         optional(%{"id" => id, "reason" => interrupt_reason(kind)}, "toolCallId", ref)
       end)
 
-    events = requested(items, :approval) ++ requested(items, :input)
+    events = requested(items, :approval) ++ requested(items, :input) ++ requested(items, :timer)
     {%{state | interrupts: interrupts}, events}
   end
 
@@ -355,19 +367,22 @@ defmodule ExAgent.Chat.AGUI do
 
   defp interrupt_reason(:approval), do: "approval_required"
   defp interrupt_reason(:input), do: "input_required"
+  defp interrupt_reason(:timer), do: "timer_wait"
   defp interrupt_reason(:deferred), do: "deferred_result_required"
 
   defp requested(items, kind) do
     values =
-      for {^kind, id, call_ref, tool} <- items do
+      for {^kind, id, call_ref, tool, wake_at} <- items do
         %{"id" => id}
         |> optional("callRef", call_ref)
         |> optional("tool", tool)
+        |> optional("wakeAt", wake_at)
       end
 
     case values do
       [] -> []
       values when kind == :approval -> [approval("requested", %{"items" => values})]
+      values when kind == :timer -> [custom("exagent.timer", %{"items" => values})]
       values -> [custom("exagent.input", %{"items" => values})]
     end
   end

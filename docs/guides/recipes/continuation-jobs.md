@@ -288,6 +288,12 @@ incompatible binding is held for recovery with
 binding and wake the original ID after addressing the diagnosis.
 [Deployment sequence](../migration.md#deploy-versioned-definitions-and-recovery-policies)
 
+Jobs with a durable timer report `Job.retry_at` while the timer is open.
+Oban schedules a redelivery for the earlier of the next timer or the job
+expiry. An elapsed timer is settled using the SQL clock and a C7 CAS. The
+following delivery resumes the same ready revision.
+[Timer setup](../migration.md#schedule-durable-timer-deferrals)
+
 Keep the Repo, conversation manager and Oban in that supervisor order.
 In the application's `prep_stop/1` callback, stop admitting new traffic on this replica
 and pause its local queue with

@@ -267,7 +267,7 @@ defmodule ExAgent.Continuation do
     with {:ok, %{items: headers, cursor: cursor}} <-
            Store.scan_run_headers(store, opts, {:continuation_runs_v1, wanted}) do
       items = if is_nil(wanted), do: headers, else: Enum.filter(headers, &(&1.status == wanted))
-      {:ok, %{items: Enum.map(items, &Map.delete(&1, :references)), cursor: cursor}}
+      {:ok, %{items: Enum.map(items, &Map.drop(&1, [:references, :wake_at])), cursor: cursor}}
     end
   end
 
@@ -419,6 +419,7 @@ defmodule ExAgent.Continuation do
 
           %DeferredCall{
             expires_at: record["execution"]["expires_at"],
+            wake_at: data["wake_at"],
             id: id,
             namespace: store.namespace,
             record_id: record["record_id"],
@@ -465,7 +466,7 @@ defmodule ExAgent.Continuation do
       for {key, %{"intent" => intent, "outcome" => outcome}} <- open_deferrals(record) do
         {run_id, call_ref} = ToolEvidence.effect_call_identity(execution, key, intent)
 
-        %{
+        item = %{
           kind: :deferred,
           deferral_kind: String.to_existing_atom(outcome["data"]["kind"]),
           id: key,
@@ -473,6 +474,8 @@ defmodule ExAgent.Continuation do
           call_ref: call_ref,
           tool: intent["payload"]["tool_name"]
         }
+
+        if at = outcome["data"]["wake_at"], do: Map.put(item, :wake_at, at), else: item
       end
 
     approvals ++ deferrals
@@ -947,7 +950,7 @@ defmodule ExAgent.Continuation do
   defp normalize_decision(:cancel), do: {:ok, :cancel}
   defp normalize_decision(_), do: {:error, :invalid_decision}
 
-  @doc candidate_variants: [:mcp_input_responses, :mcp_input_required]
+  @doc candidate_variants: [:mcp_input_responses, :mcp_input_required, :timer_due]
   @doc """
   Record the result of a deferred call listed by `pending/2`, without resuming
   the run. Supply `{:succeeded, value}` with JSON or declared multimodal
@@ -975,7 +978,9 @@ defmodule ExAgent.Continuation do
   the result, so repeating the same item and result replays the original
   receipt (`replayed: true`) even after other items of the inbox were decided;
   once a new run started on the record it returns `{:error, :stale_request}`,
-  so inspect it with `get/2`. A pending run past its
+  so inspect it with `get/2`. The Store accepts a timer's result only before
+  `:wake_at`. At the timestamp a new result returns `{:error, :timer_due}`
+  while the timer is still open. A pending run past its
   deadline returns `{:error, :expired}` (expire it first) and a run with
   nothing to supply `{:error, :invalid_transition}`.
 
@@ -1038,7 +1043,14 @@ defmodule ExAgent.Continuation do
              record["execution"]["effects"][call.deferral_id],
              Atom.to_string(status)
            ),
-         {:ok, payload, part, intent} <- supplied_payload(record, call, status, content),
+         {:ok, payload, part, intent} <-
+           Deferral.supplied_payload(
+             record,
+             call.deferral_id,
+             call.deferred_hash,
+             status,
+             content
+           ),
          {:ok, actor_id} <-
            authorize(
              opts,
@@ -1116,32 +1128,30 @@ defmodule ExAgent.Continuation do
       else: {:error, :tool_mismatch}
   end
 
-  # Built from the deferral's stored intent and the supplied value alone, so a
-  # retry re-sends the same command whatever else the run's inbox decided since;
-  # the reducer places the return in the frame.
-  defp supplied_payload(record, call, status, content) do
-    intent = record["execution"]["effects"][call.deferral_id]["intent"]
-    node = Frame.node(record["execution"]["progress"]["runtime"], intent["payload"]["run_id"])
+  @doc false
+  def wake_timer(%Store.Scope{} = store, %{id: id, record: record}, {at, effect_id, effect}, opts) do
+    revision = record["revision"]
+    operation_id = opts[:operation_id]
+    intent = effect["intent"]
 
-    part = %ExAgent.Message.Part.ToolReturn{
-      tool_name: intent["payload"]["tool_name"],
-      tool_call_id: intent["call_id"],
-      status: status,
-      content: content
+    fields = %{
+      namespace: store.namespace,
+      effect_id: effect_id,
+      wake_at: at,
+      run_id: intent["payload"]["run_id"],
+      call_id: intent["call_id"],
+      tool_name: intent["payload"]["tool_name"]
     }
 
-    {part, _, _} = Retention.tool_outcome({part, false, nil}, node["tool_return_bytes"])
-    {:ok, outcome} = Outcome.supplied(part, call.deferred_hash)
+    with {:ok, hash} <- Deferral.hash(effect),
+         {:ok, actor_id} <-
+           authorize(opts, :wake_timer, target(record, id, revision, operation_id, fields)) do
+      payload = %{"effect_id" => effect_id, "deferred_hash" => hash}
 
-    {:ok,
-     %{
-       "effect_id" => call.deferral_id,
-       "deferred_hash" => call.deferred_hash,
-       "outcome" => outcome,
-       "result" => Outcome.encode(part)
-     }, part, intent}
-  rescue
-    _ -> {:error, :stale_request}
+      command(record["record_id"], operation_id, "wake_timer", actor_id, payload)
+      |> then(&Store.transition(store, :agent, id, revision, &1))
+      |> reply(id, opts)
+    end
   end
 
   @doc """

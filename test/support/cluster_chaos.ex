@@ -301,13 +301,18 @@ defmodule ExAgent.Test.ClusterChaos do
   end
 
   def server_options({namespace, id}) do
-    kind = if id == "conversation", do: :server, else: :review
+    kind =
+      case id do
+        "conversation" -> :server
+        "timer" -> :timer
+        _ -> :review
+      end
 
     [
       agent: agent(namespace, kind, id),
       namespace: namespace,
       agent_id: id,
-      store: store(namespace, id == "reviewed"),
+      store: store(namespace, id in ["reviewed", "timer"]),
       continuation: Map.merge(definition_binding(@ref), durability())
     ]
   end
@@ -327,6 +332,28 @@ defmodule ExAgent.Test.ClusterChaos do
     pid
   end
 
+  def sweep_timer(namespace) do
+    on_ready = fn %{continuation: ref} ->
+      History.record(:timer_delivery, %{
+        subject: History.subject(namespace, ref.id),
+        record_id: ref.record_id,
+        revision: ref.revision,
+        peer: node()
+      })
+
+      :ok
+    end
+
+    opts = [store: store(namespace, true), on_ready: on_ready, interval_ms: 3_600_000]
+    {:ok, pid} = Recovery.start_link(opts ++ authorization())
+
+    try do
+      Recovery.sweep(pid, timeout: @timeout)
+    after
+      GenServer.stop(pid)
+    end
+  end
+
   def authorization do
     [actor: :chaos, authorize: fn :chaos, _, _ -> {:ok, "chaos-recovery"} end]
   end
@@ -343,7 +370,30 @@ defmodule ExAgent.Test.ClusterChaos do
     }
   end
 
-  def agent(namespace, kind, id \\ nil) do
+  def agent(namespace, kind, id \\ nil)
+
+  def agent(namespace, :timer, id) do
+    subject = History.subject(namespace, id)
+    call = %ToolCall{tool_name: "wait", tool_call_id: "timer-once", args: %{}}
+
+    tool =
+      Tool.new(
+        name: "wait",
+        requires_deferral: true,
+        call: fn ctx, _ ->
+          {:ok, now} = Store.recovery_clock(store(namespace, true))
+          observe(namespace, subject, "timer", ctx.idempotency_key)
+          {:defer, %{}, kind: :timer, wake_at: now + 60_000}
+        end
+      )
+
+    ExAgent.new(
+      model: %Test{script: [{:tool_calls, [call]}, "timer resumed"], usage: :unknown},
+      tools: [tool]
+    )
+  end
+
+  def agent(namespace, kind, id) do
     call = %ToolCall{tool_name: "write", tool_call_id: "write-once", args: %{}}
 
     {subject, script, hold?} =

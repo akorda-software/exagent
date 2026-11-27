@@ -6,8 +6,8 @@ defmodule ExAgent.Continuation.Recovery do
   **Stability — Candidate.**
 
   Add a worker to the host's supervision tree to scan one page of recovery
-  candidates per interval. The Store indexes uncertain runs and expired
-  claim horizons. The worker revokes expired claims using
+  candidates per interval. The Store indexes uncertain runs, claim horizons
+  and timer deferrals. The worker revokes expired claims using
   `ExAgent.Continuation.recover/3`. Every mutation goes through
   the host's continuation authorizer and the journal CAS.
 
@@ -34,6 +34,11 @@ defmodule ExAgent.Continuation.Recovery do
   Set `:on_ready` to deliver the exact reference of a recovered ready revision
   to that path. Give the policy a new version when its decisions change.
   Keep decisions, authorizers and delivery callbacks bounded.
+
+  At a timer's `:wake_at`, Recovery authorizes `:wake_timer` and commits a
+  local `:not_executed` result. The Store checks the timestamp and compares
+  the revision and deferral binding. If the run's lifetime has expired,
+  Recovery uses the ordinary `:expire` authorization and transition.
   """
   use GenServer
 
@@ -48,7 +53,7 @@ defmodule ExAgent.Continuation.Recovery do
     Tool
   }
 
-  alias ExAgent.Continuation.{Record, Recovery.Policy}
+  alias ExAgent.Continuation.{Deferral, Record, Recovery.Policy}
   require CallTimeout
 
   @label "Continuation.Recovery"
@@ -75,9 +80,15 @@ defmodule ExAgent.Continuation.Recovery do
   idempotent by reference. A later pass can deliver the same ready revision
   again, including after a worker restart.
 
+  A timer that unlocks the run calls `:on_ready` only from the sweep that
+  receives the fresh CAS acknowledgement. A lost acknowledgement or worker
+  exit may leave a committed ready revision for the host to discover and
+  resume through its durable delivery path.
+
   Optional keys are the local atom `:name`, `:interval_ms` (default 5,000)
   and `:page_size` (1–100, default 50). The first page runs after the interval.
   Supported Stores are supervised ETS and PostgreSQL with Store migration 6.
+  PostgreSQL indexes timers after unified migration 3.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
@@ -318,8 +329,9 @@ defmodule ExAgent.Continuation.Recovery do
     end
   end
 
-  defp visit(%{id: id, status: status, revision: revision}, now, state)
+  defp visit(%{id: id, status: status, revision: revision} = header, now, state)
        when status in [:uncertain | @claim_statuses] or
+              (status == :pending and is_map_key(header, :wake_at)) or
               (status == :ready and state.on_ready != nil) do
     case Continuation.get(state.store, id, diagnostics: true) do
       {:ok, %{revision: ^revision, status: ^status} = run} when status == :ready ->
@@ -345,27 +357,31 @@ defmodule ExAgent.Continuation.Recovery do
     case Enum.find(run.record["receipts"], fn {_, receipt} ->
            receipt["revision"] == run.revision and receipt["operation"] in @ready_operations
          end) do
-      {operation_id, _} ->
-        target =
-          run
-          |> Map.take([:id, :record_id, :run_id, :revision, :definition, :policy, :record])
-          |> Map.merge(%{namespace: state.store.namespace, operation_id: operation_id})
+      {operation_id, _} -> deliver(run, reference, state, operation_id)
+      nil -> :skip
+    end
+  end
 
-        with {:ok, actor_id} <- state.authorize.(state.actor, :resume, target),
-             true <- Record.text?(actor_id) do
-          delivery = target |> Map.take([:namespace, :definition]) |> Map.put(:kind, run.kind)
+  defp wake(_, _), do: :skip
 
-          case state.on_ready.(Map.put(delivery, :continuation, reference)) do
-            :ok -> event(:resume, :woken)
-            :leave -> event(:resume, :left)
-            _ -> event(:resume, :rejected)
-          end
-        else
-          _ -> event(:resume, :rejected)
-        end
+  defp deliver(run, reference, state, operation_id) do
+    target =
+      run
+      |> Map.take([:id, :record_id, :run_id, :revision, :definition, :policy, :record])
+      |> Map.merge(%{namespace: state.store.namespace, operation_id: operation_id})
 
-      nil ->
-        :skip
+    with {:ok, actor_id} <- state.authorize.(state.actor, :resume, target),
+         true <- Record.text?(actor_id) do
+      delivery = Map.take(target, [:namespace, :definition])
+      delivery = Map.merge(delivery, %{kind: run.kind, continuation: reference})
+
+      case state.on_ready.(delivery) do
+        :ok -> event(:resume, :woken)
+        :leave -> event(:resume, :left)
+        _ -> event(:resume, :rejected)
+      end
+    else
+      _ -> event(:resume, :rejected)
     end
   rescue
     _ -> event(:resume, :rejected)
@@ -373,10 +389,33 @@ defmodule ExAgent.Continuation.Recovery do
     _, _ -> event(:resume, :rejected)
   end
 
-  defp wake(_, _), do: :skip
-
   @doc false
   def advance(%{status: :uncertain} = run, _now, state), do: resolve(run, state)
+
+  def advance(%{status: :pending, record: %{"execution" => execution}} = run, now, state) do
+    case Deferral.next_timer(execution) do
+      {at, id, _} = timer when at <= now ->
+        opts = operation_options(state, run, :wake_timer, id)
+
+        case Continuation.wake_timer(state.store, run, timer, [diagnostics: true] ++ opts) do
+          {:ok, %{replayed: false, continuation: %{} = reference} = result}
+          when is_function(state.on_ready, 1) ->
+            event(:wake_timer, :applied)
+            run = %{run | revision: result.revision, record: result.record}
+            deliver(run, reference, state, opts[:operation_id])
+
+          {:error, :expired} ->
+            opts = binding(state, run, :expire, nil)
+            report(:expire, Continuation.decide(state.store, run.id, :expire, opts))
+
+          result ->
+            report(:wake_timer, result)
+        end
+
+      _ ->
+        :skip
+    end
+  end
 
   def advance(%{status: status, lease_until: until_ms} = run, now, state)
       when status in @claim_statuses and is_integer(until_ms) and until_ms <= now do

@@ -31,18 +31,19 @@ for a custom Store table and `--memory-table my_memory` for a custom Memory
 table. An explicit host migration can call the same API.
 
 ```elixir
-defmodule MyApp.Repo.Migrations.MigrateExAgentToV2 do
+defmodule MyApp.Repo.Migrations.MigrateExAgentToV3 do
   use Ecto.Migration
 
-  def up, do: ExAgent.Migration.up(version: 2)
-  def down, do: ExAgent.Migration.down(version: 1)
+  def up, do: ExAgent.Migration.up(version: 3)
+  def down, do: ExAgent.Migration.down(version: 2)
 end
 ```
 
 Unified schema version 1 includes the historical Store SQL 1–6 and the Jobs,
 Budget, RateLimiter, Memory and tool result tables on the Repo's first
 search-path schema. Version 2 adds Budget attribution and threshold claims.
-Oban and host application tables use their own migrations.
+Version 3 adds the pending timer index to each enrolled Store. Oban and host
+application tables use their own migrations.
 If SQL 6 reports a missing lease projection, use the
 [header backfill](#postgresql-continuation-run-headers) before retrying.
 Run Doctor with `--check-store` against the running Repo. `store.migration`
@@ -121,7 +122,7 @@ this encoder without a data migration.
 
 ### Expose paused input at the chat boundary
 
-Use `chat.deferrals` to distinguish `:input` from `:external`. Pending
+Use `chat.deferrals` to distinguish `:input`, `:external` and `:timer`. Pending
 entries in `:approval_requested` still identify a deferral with
 `kind: :deferred`. Read the new `deferral_kind` to choose the UI. Existing
 events without that field use the generic deferral status. AG-UI clients
@@ -140,6 +141,35 @@ the result of `Chat.InputForm.present/2` and validate submissions with
 `Chat.InputForm.responses/3`. Commit the supply and any Oban resume job in
 one transaction. Runs without a Store can opt in to
 [`:on_input`](mcp.md#answer-a-form-without-a-store).
+
+### Schedule durable timer deferrals
+
+Return `{:defer, meta, kind: :timer, wake_at: utc_ms}` from a durable root
+tool. Set `requires_deferral: true` to require the durable path before the
+tool runs. The timestamp is absolute UTC in milliseconds. For PostgreSQL,
+apply the [unified migration](#upgrade-postgresql-and-roll-out-a-store-format-level)
+to version 3 before enabling timer tools. Timers use Store write level 1.
+Version 3 can roll back to 2 by dropping the timer index. Drain or close
+open timers before rolling back.
+
+Use `Continuation.pending/2` and `supply_result/4` for an early signal. The
+Store accepts a new result only before `:wake_at` and can replay a receipt
+after the timestamp. Once due, an open timer returns `{:error, :timer_due}`
+to a new supplier.
+
+Configure [Recovery](durability-and-approvals.md#supervise-recovery-for-a-namespace)
+for the namespace and authorize `:wake_timer` for its actor. The timer's
+CAS supplies a local `:not_executed` result. Authorize `:resume` separately
+to pass the newly ready revision to `:on_ready`. The callback is attempted
+once from a fresh acknowledgement. If delivery is interrupted, inspect the
+ready revision with `Continuation.get/2` before resuming it. Durable Jobs
+retain the same Oban delivery, expose the next time as `Job.retry_at` and
+settle the timer on redelivery.
+
+Use `deferral_kind: :timer` and `:wake_at` for a passive Chat status. AG-UI
+projects `timer_wait` and `exagent.timer` with `wakeAt`. Early signals still
+go through the authorized host. `Retention.inventory/2` includes open
+deferrals, and erasure removes local waits with the journal.
 
 ### Configure provider pricing options
 

@@ -208,6 +208,7 @@ Variantes candidatas dentro de contratos estables:
 | Catálogo MCP fijado | `:pinned` y `:on_drift` en `MCP.Client`, la comprobación de `reconnect/1`, el diagnóstico `:mcp_catalogue_drift`, su evento y `--check-mcp-lock` de Doctor. |
 
 | Pausas de entrada | `:on_input` en las opciones de run y `deferral_kind` en las diferidas del evento `:approval_requested`. |
+| Esperas temporizadas | El retorno `{:defer, meta, kind: :timer, wake_at: utc_ms}`, el error `:timer_due`, la proyección del plazo en eventos y `Jobs.Job.retry_at` para trabajos en espera. |
 
 | Evolución del Store | Los diagnósticos de nivel de escritura y de lector, y las filas `store.migration` y `store.format` de Doctor. |
 
@@ -2211,6 +2212,21 @@ sin evidencia quedan en bandeja. Una política del host también puede
 aportar evidencia de modelo. Su referencia y función se construyen juntas
 con `Recovery.Policy.new/2`. Las mutaciones usan los comandos y recibos C7.
 
+*Esperas temporizadas.* Una tool Frame3 raíz puede confirmar un retorno
+`{:defer, meta, kind: :timer, wake_at: utc_ms}`. El plazo forma parte de la
+huella de la diferida. El índice ETS y el índice parcial de PostgreSQL
+proyectan la primera fecha de cada bandeja. El Store lee la hora y compara
+el plazo dentro del CAS de suministro y de vencimiento. `supply_result/4`
+acepta un resultado nuevo antes del plazo. El comando autorizado
+`:wake_timer` confirma un resultado local `:not_executed` desde el plazo
+en adelante. El run queda listo cuando se cierra el último elemento.
+La revisión y la identidad del diario cercan a réplicas concurrentes.
+Solo el acuse nuevo que deja listo el run autoriza el aviso `:on_ready`.
+Una caída entre el acuse y el aviso deja recuperable la revisión lista.
+Jobs conserva la entrega Oban y la programa para el próximo plazo o
+caducidad. El borrado de un sujeto elimina las esperas locales y su entrada
+del índice. El inventario muestra ID, tipo y plazo.
+
 *Despliegue con continuaciones abiertas.* `Catalog.resolve/2` liga cada
 referencia de definición a un agente, su binding y sus tools de consulta.
 Composition y Flow también pueden registrar sus raíces versionadas. Resume
@@ -3793,6 +3809,25 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Pruebas de snapshot con el escritor o el lock bloqueados,
   paginación y aislamiento, subida desde v1, cruce concurrente entre
   réplicas y lectura de retenciones tras matar una VM en el arnés de caos.
+
+### 2026-11-27 — Esperas temporizadas durables (ola 31, propuesta 9)
+
+- **Problema.** Para despertar un turno a una hora fija el host debía
+  mantener un temporizador aparte y arbitrar su carrera con el resultado.
+- **Decisión.** Persistir la fecha UTC y hacer competir el suministro
+  y el vencimiento en el Store. El vencimiento cierra la espera con una
+  respuesta local y la misma revisión que autoriza reanudar.
+- **Alternativas.** Una alarma de proceso se pierde con el nodo. Un
+  callback con efecto propio requiere un acuse independiente del diario.
+  Recovery entrega la referencia tras el acuse confirmado.
+- **Impacto.** Variante candidata dentro del nivel de formato 1. La
+  migración unificada 3 añade el índice SQL 7. Los lectores aceptan
+  las cabeceras previas. Jobs, la bandeja de Chat y AG-UI muestran el plazo.
+  [Migración](../guides/migration.md#schedule-durable-timer-deferrals)
+- **Evidencia.** Pruebas de reloj desplazado y CAS en ETS y PostgreSQL
+  inline y segmentado, y subida desde el esquema unificado 2. El historial
+  de caos verifica hora, unicidad y acuse de la entrega bajo partición y
+  caída del iniciador.
 
 ### 2026-11-27 — Pausas de entrada visibles en Chat (ola 30, propuesta 3)
 

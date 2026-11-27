@@ -40,6 +40,14 @@ defmodule ExAgent.Continuation.RunHeader do
       references(record, summary.status)
     ]
 
+    # A timer extends the census header at offset 9. Existing headers carry
+    # the same bytes and the index can read all three shapes.
+    fields =
+      case Deferral.next_timer(record["execution"]) do
+        {at, _, _} -> fields ++ [at]
+        nil -> fields
+      end
+
     Jason.encode!(fields)
   end
 
@@ -86,7 +94,7 @@ defmodule ExAgent.Continuation.RunHeader do
          :ok <- Format.read_version(:run_header, version, @census_version),
          {:ok,
           [[^namespace, "agent", ^id], lifetime, revision, updated, state, pending, segmented?],
-          refs} <-
+          refs, wake_at} <-
            decode(fields),
          true <- Record.text?(lifetime) and is_boolean(segmented?),
          header = %{
@@ -97,6 +105,7 @@ defmodule ExAgent.Continuation.RunHeader do
            pending: pending
          },
          header = if(refs, do: Map.put(header, :references, refs), else: header),
+         header = if(wake_at, do: Map.put(header, :wake_at, wake_at), else: header),
          true <- valid_header?(header) do
       {:ok, header}
     else
@@ -107,21 +116,43 @@ defmodule ExAgent.Continuation.RunHeader do
 
   def read(_, _), do: {:error, :invalid_record}
 
-  defp decode([@base_version | fields]), do: {:ok, fields, nil}
+  defp decode([@base_version | fields]), do: {:ok, fields, nil, nil}
 
   defp decode([@census_version, key, lifetime, revision, time, state, pending, segments, refs])
        when is_list(refs),
-       do: {:ok, [key, lifetime, revision, time, state, pending, segments], refs}
+       do: {:ok, [key, lifetime, revision, time, state, pending, segments], refs, nil}
+
+  defp decode([
+         @census_version,
+         key,
+         lifetime,
+         revision,
+         time,
+         "pending",
+         pending,
+         segments,
+         refs,
+         at
+       ])
+       when is_list(refs) and is_integer(at),
+       do: {:ok, [key, lifetime, revision, time, "pending", pending, segments], refs, at}
 
   defp decode(_), do: {:error, :invalid_record}
 
   def valid_header?(%{references: refs} = header) do
-    valid_summary?(Map.delete(header, :references)) and
+    valid_recovery_header?(Map.delete(header, :references)) and
       is_list(refs) and refs != [] and Enum.all?(refs, &valid_reference?/1) and
       refs == Enum.uniq(refs)
   end
 
   def valid_header?(header), do: valid_summary?(header)
+
+  def valid_recovery_header?(%{status: :pending, wake_at: at, pending: count} = header),
+    do:
+      is_integer(count) and count > 0 and Record.timestamp?(at) and
+        valid_summary?(Map.delete(header, :wake_at))
+
+  def valid_recovery_header?(header), do: valid_summary?(header)
 
   defp valid_reference?(["agent", definition, policy, model]),
     do: Record.reference?(definition) and Record.reference?(policy) and Record.reference?(model)
@@ -150,7 +181,7 @@ defmodule ExAgent.Continuation.RunHeader do
   def verify(value, value, _), do: :ok
 
   def verify(stored, expected, _) when is_binary(stored) and is_binary(expected) do
-    with {:ok, [@census_version | fields]} <- Jason.decode(expected),
+    with {:ok, [@census_version | fields]} when length(fields) == 8 <- Jason.decode(expected),
          true <- stored == Jason.encode!([@base_version | Enum.drop(fields, -1)]) do
       :ok
     else

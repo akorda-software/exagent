@@ -107,7 +107,7 @@ defmodule ExAgent.Tool do
   @typedoc "A JSON-portable success value that is neither a tuple nor the atom `:error`."
   @type value :: nil | boolean() | number() | String.t() | atom() | list() | map()
 
-  @typedoc candidate_variants: [:unknown_with_usage]
+  @typedoc candidate_variants: [:unknown_with_usage, :timer_deferral]
   @typedoc """
   What a tool callback returns. The contract is closed: any other shape is an
   invalid result, never a success.
@@ -141,7 +141,10 @@ defmodule ExAgent.Tool do
   object of at most 64 KiB that the host sees in
   `ExAgent.Continuation.pending/2`, never the model. `kind: :external` (the
   default) means the outside work may have effects; `kind: :input` only waits
-  for data, so cancelling it ends cleanly. The callable is never invoked again:
+  for data. Use `{:defer, meta, kind: :timer, wake_at: utc_ms}` to wait for a
+  supplied result until the Store clock reaches an absolute UTC millisecond
+  timestamp. An elapsed timer supplies a local `:not_executed` result.
+  Input and timer deferrals can be cancelled cleanly. The callable is never invoked again:
   the host records what happened with `ExAgent.Continuation.supply_result/4`
   and resumes. Deferrals need an agent run (not a delegated child) with a
   durable `:continuation`; Composition and Flow nodes do not support them yet.
@@ -160,6 +163,7 @@ defmodule ExAgent.Tool do
           | {:unknown, term(), ExAgent.Message.Usage.t()}
           | {:defer, map()}
           | {:defer, map(), [kind: :external | :input]}
+          | {:defer, map(), [kind: :timer, wake_at: non_neg_integer()]}
 
   @type callback :: (ExAgent.RunContext.t(), map() -> result()) | (map() -> result())
 

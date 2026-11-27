@@ -345,6 +345,7 @@ defmodule ExAgent.Store.Postgres do
   headers, turn admission and indexed recovery (versions 1, 2, 4, 5 and 6).
   Use `rebuild_run_headers/1` for preexisting continuation rows. For an
   upgrade, apply version 6 after rebuilding headers and updating writers.
+  Use `ExAgent.Migration` to install the timer index.
 
   Call this from a versioned Ecto migration with migration locking enabled, or
   from a single release task before starting the replicas. If several nodes
@@ -364,6 +365,7 @@ defmodule ExAgent.Store.Postgres do
     end)
   end
 
+  @doc candidate_variants: [:timer_recovery_index]
   @doc """
   PostgreSQL statements retained for already generated host migrations.
   For new migrations use `ExAgent.Migration`.
@@ -383,6 +385,8 @@ defmodule ExAgent.Store.Postgres do
   headers for supervised recovery. Update writers and run the header
   backfill to seed missing projections before applying version 6. Its
   rollback removes the index and its scope function.
+  Unified schema version 3 applies Store SQL 7, which indexes pending timers.
+  Roll back SQL 7 before SQL 6.
   """
   @spec migration_sql(:up | :down, keyword()) :: [String.t()]
   def migration_sql(direction, opts) do
@@ -413,6 +417,9 @@ defmodule ExAgent.Store.Postgres do
 
       {6, direction} when direction in [:up, :down] ->
         RecoveryScan.migration_sql(direction, table)
+
+      {7, direction} when direction in [:up, :down] ->
+        RecoveryScan.timer_sql(direction, table)
 
       _ ->
         raise ArgumentError, "unsupported Store.Postgres migration"
@@ -888,13 +895,22 @@ defmodule ExAgent.Store.Postgres do
           insert_record(db, physical, key, expected, command, binary)
 
         true ->
-          with {:ok, result} <- write_record(db, physical, refs, result, binary),
+          with :ok <- timer_write_schema(repo, table, command),
+               {:ok, result} <- write_record(db, physical, refs, result, binary),
                :ok <- sync_lease(db, physical, result.record, lease?, command["operation"]) do
             {:ok, result}
           end
       end
     end
   end
+
+  defp timer_write_schema(repo, table, %{
+         "operation" => "outcome",
+         "payload" => %{"outcome" => %{"data" => %{"deferral_version" => 1, "kind" => "timer"}}}
+       }),
+       do: RecoveryScan.check_timer_schema(repo, table)
+
+  defp timer_write_schema(_, _, _), do: :ok
 
   defp sync_lease({repo, table, _}, physical, record, _, "claim"),
     do: Leases.write(repo, table, physical, Lease.project(record))

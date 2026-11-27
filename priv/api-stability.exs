@@ -437,7 +437,7 @@
           [
             stability: :stable,
             arities: [4],
-            candidate_variants: [:mcp_input_required, :mcp_input_responses]
+            candidate_variants: [:mcp_input_required, :mcp_input_responses, :timer_due]
           ]},
          {:type, :admin_reply, 0, [stability: :stable]},
          {:type, :continuation_reference, 0, [stability: :stable]},
@@ -600,7 +600,7 @@
          {:version, 2, :optional, :stable}
        ],
        candidate_variants: [:approval_requested_deferral_kind,
-        :approval_requested_permission_rule]
+        :approval_requested_permission_rule, :approval_requested_timer]
      ]},
     {ExAgent.Jobs,
      [
@@ -717,7 +717,8 @@
          {:usage, nil, :optional, :stable},
          {:usage_status, :unknown, :optional, :stable}
        ],
-       candidate_variants: [:catalog_diagnostics, :shared_spend_budget_diagnostics]
+       candidate_variants: [:catalog_diagnostics, :shared_spend_budget_diagnostics,
+        :timer_retry_at]
      ]},
     {ExAgent.MCP.Client,
      [
@@ -2067,7 +2068,8 @@
        api: [
          {:function, :check_recovery_schema, 1, [stability: :candidate, arities: [1]]},
          {:function, :migrate, 2, [stability: :stable, arities: [1, 2]]},
-         {:function, :migration_sql, 2, [stability: :stable, arities: [2]]},
+         {:function, :migration_sql, 2,
+          [stability: :stable, arities: [2], candidate_variants: [:timer_recovery_index]]},
          {:function, :rebuild_run_headers, 1, [stability: :stable, arities: [1]]},
          {:function, :verify_run_headers, 1, [stability: :stable, arities: [1]]}
        ]
@@ -2234,7 +2236,8 @@
          {:type, :effect, 0, [stability: :candidate]},
          {:type, :kind, 0, [stability: :stable]},
          {:type, :reconciler, 0, [stability: :candidate]},
-         {:type, :result, 0, [stability: :stable, candidate_variants: [:unknown_with_usage]]},
+         {:type, :result, 0,
+          [stability: :stable, candidate_variants: [:timer_deferral, :unknown_with_usage]]},
          {:type, :t, 0, [stability: :stable]},
          {:type, :validation_error, 0, [stability: :stable]},
          {:type, :value, 0, [stability: :stable]}

@@ -250,6 +250,65 @@ defmodule ExAgent.Chat.AGUITest do
     assert %{"type" => "RUN_ERROR", "code" => "cancellation_uncertain"} = List.last(events)
   end
 
+  test "Server projects a durable timer as a passive Chat and AG-UI pause" do
+    start_supervised!({Store.ETS, name: __MODULE__})
+    at = System.system_time(:millisecond) + 60_000
+    call = %ToolCall{tool_name: "wait", tool_call_id: "timer-call", args: %{}}
+
+    tool =
+      Tool.new(
+        name: "wait",
+        takes_ctx: false,
+        requires_deferral: true,
+        call: fn _ ->
+          {:defer, %{"opaque" => "private timer metadata"}, kind: :timer, wake_at: at}
+        end
+      )
+
+    agent = ExAgent.new(model: %Test{script: [{:tool_calls, [call]}]}, tools: [tool])
+
+    server =
+      start_supervised!(
+        {Server,
+         agent: agent,
+         agent_id: "chat",
+         namespace: "tenant",
+         store: {Store.ETS, __MODULE__},
+         continuation: continuation()}
+      )
+
+    {chat, cursor} = source(server)
+    assert {:ok, %{status: :paused, run_id: run}} = Server.chat(server, "Wait")
+    assert {:ok, batch} = Server.events_since(server, cursor)
+
+    assert {:ok, [%{kind: :timer, wake_at: ^at, deferral_id: id, call_ref: ref} = item]} =
+             Server.pending(server)
+
+    projected = Chat.put_controls(chat, [], [item], nil)
+
+    assert projected.deferrals == [
+             %{id: id, call_ref: ref, tool: "wait", kind: :timer, wake_at: at}
+           ]
+
+    assert %Event{payload: %{pending: [%{deferral_kind: :timer, wake_at: ^at}]}} =
+             Enum.find(batch.items, &(&1.type == :approval_requested))
+
+    {state, events} = encode(AGUI.new(chat, run), batch.items)
+    assert AGUI.finished?(state)
+
+    assert %{"value" => %{"items" => [%{"id" => ^id, "wakeAt" => ^at, "callRef" => ^ref}]}} =
+             Enum.find(events, &(&1["name"] == "exagent.timer"))
+
+    assert %{
+             "outcome" => %{
+               "interrupts" => [%{"id" => ^id, "reason" => "timer_wait", "toolCallId" => ^ref}]
+             }
+           } =
+             List.last(events)
+
+    refute Jason.encode!(events) =~ "private timer metadata"
+  end
+
   test "a run-level decision reports the action while awaiting a terminal" do
     for action <- [:cancel, :expire] do
       decision = event(1, :approval_decided, %{action: action, approval_id: nil, call_ref: nil})

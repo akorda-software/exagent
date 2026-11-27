@@ -2,7 +2,8 @@ defmodule ExAgent.Event do
   @moduledoc stability: :stable
   @moduledoc candidate_variants: [
                :approval_requested_permission_rule,
-               :approval_requested_deferral_kind
+               :approval_requested_deferral_kind,
+               :approval_requested_timer
              ]
   @moduledoc """
   Versioned, serializable event envelope — ExAgent's UI/runtime contract.
@@ -316,7 +317,7 @@ defmodule ExAgent.Event do
   | `:tool_call_started` | `step tool call_ref args args_source` | `args` |
   | `:tool_call_finished` | `step tool call_ref status content content_withheld usage duration_ms duration_measured` | `content` |
   | `:tool_data` | `step call_ref tool part_id name data transient` | `data` |
-  | `:approval_requested` | `continuation pending` (item identifiers, optional candidate `permission_rule` and `deferral_kind` of `:input` or `:external`) | — |
+  | `:approval_requested` | `continuation pending` (item identifiers, optional candidate `permission_rule` and `deferral_kind` of `:input`, `:external` or `:timer`. Timers carry `:wake_at` in UTC milliseconds.) | — |
   | `:approval_decided` | `action approval_id call_ref tool continuation` | — |
   | `:deferred_result_supplied` | `deferral_id call_ref tool status continuation` | — |
   | `:run_step_finished` | `step outcome` | — |
@@ -409,6 +410,10 @@ defmodule ExAgent.Event do
             fields = [:kind, :id, :run_id, :call_ref, :tool]
 
             cond do
+              item[:kind] == :deferred and item[:deferral_kind] == :timer and
+                  ExAgent.Continuation.Record.timestamp?(item[:wake_at]) ->
+                Map.take(item, [:deferral_kind, :wake_at | fields])
+
               item[:kind] == :deferred and item[:deferral_kind] in [:input, :external] ->
                 Map.take(item, [:deferral_kind | fields])
 

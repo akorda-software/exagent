@@ -7,13 +7,14 @@ defmodule ExAgent.Migration do
 
   Call from a transactional host Ecto migration and pin both versions:
 
-      def up, do: ExAgent.Migration.up(version: 2)
-      def down, do: ExAgent.Migration.down(version: 1)
+      def up, do: ExAgent.Migration.up(version: 3)
+      def down, do: ExAgent.Migration.down(version: 2)
 
   Version 1 includes the Store's historical SQL 1–6 and the Jobs, Budget,
   RateLimiter, Memory and ResultStore relations. Version 2 adds Budget receipt
-  labels and threshold claims. Oban and host application
-  tables have their own migrations. The Repo's first schema on its search
+  labels and threshold claims. Version 3 indexes pending timers in each
+  enrolled Store. Oban and host application tables have their own
+  migrations. The Repo's first schema on its search
   path owns the installation. An alternate Ecto prefix must match that schema.
 
   Set `:table` for a custom snapshots table and `:memory_table` for a custom
@@ -37,7 +38,7 @@ defmodule ExAgent.Migration do
   alias ExAgent.UsageLimits.Budget.Postgres, as: Budget
 
   @compile {:no_warn_undefined, [Ecto.Migration, Budget, Quota, ResultStore]}
-  @version 2
+  @version 3
   @snapshots "exagent_snapshots"
   @memory "exagent_memory"
   @ledger "exagent_schema_migrations"
@@ -54,7 +55,8 @@ defmodule ExAgent.Migration do
   def up(opts \\ []), do: schedule(:up, opts, @version)
 
   @doc """
-  Roll back to the target `:version`. Rolling back version 2 drops Budget
+  Roll back to the target `:version`. Rolling back version 3 drops the
+  timer index. Rolling back version 2 drops Budget
   attribution and threshold claims while preserving spend receipts. Version 0
   removes enrollment and empty tables created by the unified migration. It
   preserves adopted tables and their additive schema repairs. It refuses to
@@ -156,14 +158,14 @@ defmodule ExAgent.Migration do
     migrate(repo, %{version: 1}, :up, target, table, memory)
   end
 
-  defp migrate(repo, %{version: version}, :up, target, _, _) when version < target do
-    for step <- (version + 1)..target, do: apply_version!(repo, :up, step, step)
+  defp migrate(repo, %{version: version}, :up, target, table, _) when version < target do
+    for step <- (version + 1)..target, do: apply_version!(repo, :up, step, table)
     :ok
   end
 
   defp migrate(repo, %{version: version} = state, :down, target, table, memory)
        when version > 1 and version > target do
-    apply_version!(repo, :down, version, version - 1)
+    apply_version!(repo, :down, version, table)
     migrate(repo, %{state | version: version - 1}, :down, target, table, memory)
   end
 
@@ -172,12 +174,13 @@ defmodule ExAgent.Migration do
 
   defp migrate(_, _, _, _, _, _), do: :ok
 
-  defp apply_version!(repo, direction, step, applied) do
-    statements!(repo, version_sql(direction, step))
+  defp apply_version!(repo, direction, step, table) do
+    statements!(repo, version_sql(direction, step, table))
+    applied = if direction == :up, do: step, else: step - 1
     query!(repo, "UPDATE #{@ledger} SET version = $1 WHERE singleton", [applied])
   end
 
-  defp version_sql(:up, 2) do
+  defp version_sql(:up, 2, _table) do
     [
       "ALTER TABLE exagent_spend_budget_reservations ADD COLUMN labels jsonb",
       """
@@ -191,11 +194,17 @@ defmodule ExAgent.Migration do
     ]
   end
 
-  defp version_sql(:down, 2) do
+  defp version_sql(:down, 2, _table) do
     [
       "DROP TABLE #{@budget_thresholds}",
       "ALTER TABLE exagent_spend_budget_reservations DROP COLUMN labels"
     ]
+  end
+
+  defp version_sql(direction, 3, table) do
+    for name <- store_tables(table),
+        sql <- Postgres.migration_sql(direction, version: 7, table: name),
+        do: sql
   end
 
   defp enroll(repo, table, memory) do

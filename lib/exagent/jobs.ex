@@ -105,7 +105,11 @@ defmodule ExAgent.Jobs do
 
   defmodule Job do
     @moduledoc stability: :stable
-    @moduledoc candidate_variants: [:catalog_diagnostics, :shared_spend_budget_diagnostics]
+    @moduledoc candidate_variants: [
+                 :catalog_diagnostics,
+                 :shared_spend_budget_diagnostics,
+                 :timer_retry_at
+               ]
     @moduledoc """
     A job snapshot returned by either Jobs backend. Both report `id`, `name`,
     `status`, bounded `result` text and an optional `error` diagnostic.
@@ -118,7 +122,8 @@ defmodule ExAgent.Jobs do
     `"sending"`, `"admitted"`, `"unconfirmed"`, `"disabled"` or `"abandoned"`).
     A durable job can expose a typed quota refusal or deadline in
     `:diagnostic` and bounded text for display in `:error`. A ready job with
-    a certified quota wait has a UTC `:retry_at` timestamp.
+    a certified quota wait has a UTC `:retry_at` timestamp. A pending job
+    with an open timer reports its next wake or its earlier expiry in `:retry_at`.
     Terminal reports include qualified `:usage` when available.
     `:usage_status` is `:unknown` with no measured counts, `:partial` with
     known subtotals or `:complete` with full input and output coverage. A numeric
@@ -1362,7 +1367,7 @@ defmodule ExAgent.Jobs do
   end
 
   # A job has no continuation to wait in: the callable ran and its work is elsewhere.
-  defp normalize({:defer, _meta, _kind}), do: {:error, interrupted_message("deferred result")}
+  defp normalize({:defer, _data}), do: {:error, interrupted_message("deferred result")}
 
   defp normalize({:invalid, :unsupported_return}),
     do: {:error, interrupted_message("unsupported result")}

@@ -252,12 +252,12 @@ defmodule ExAgent.InstallTest do
 
     [migration] =
       for {path, body} <- installed.assigns.test_files,
-          String.ends_with?(path, "_migrate_exagent_to_v2.exs"),
+          String.ends_with?(path, "_migrate_exagent_to_v3.exs"),
           do: body
 
     verify_calls!(Code.string_to_quoted!(migration))
-    assert migration =~ "ExAgent.Migration.up(version: 2"
-    assert migration =~ "ExAgent.Migration.down(version: 1"
+    assert migration =~ "ExAgent.Migration.up(version: 3"
+    assert migration =~ "ExAgent.Migration.down(version: 2"
     installed |> compose_task("exagent.upgrade", []) |> assert_unchanged()
   end
 
@@ -283,10 +283,10 @@ defmodule ExAgent.InstallTest do
     assert Map.take(upgraded.assigns.test_files, Map.keys(baseline)) == baseline
     [{path, body}] = Map.to_list(Map.drop(upgraded.assigns.test_files, Map.keys(baseline)))
     assert Path.basename(path) > Path.basename(old_path)
-    assert body =~ ~s|ExAgent.Migration.up(version: 2, table: "messages", memory_table: "notes")|
+    assert body =~ ~s|ExAgent.Migration.up(version: 3, table: "messages", memory_table: "notes")|
 
     assert body =~
-             ~s|ExAgent.Migration.down(version: 1, table: "messages", memory_table: "notes")|
+             ~s|ExAgent.Migration.down(version: 2, table: "messages", memory_table: "notes")|
 
     upgraded |> compose_task("exagent.upgrade", args) |> assert_unchanged()
   end

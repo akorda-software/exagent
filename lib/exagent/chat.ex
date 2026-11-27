@@ -10,7 +10,7 @@ defmodule ExAgent.Chat do
   the page's cursor. On an expired cursor or a root terminal, apply a fresh
   page to refresh the accepted transcript and the active draft. Read turns and
   pending reviews and deferrals from the same owner and pass them to
-  `put_controls/4`. Deferrals expose only identifiers and kind. Read the
+  `put_controls/4`. Deferrals expose identifiers, kind and the timer wake time. Read the
   corresponding item with `ExAgent.Server.pending/1` after authorizing the
   viewer to present a form or supply a result.
 
@@ -75,10 +75,11 @@ defmodule ExAgent.Chat do
   @type cancellation :: :cancelled_before_start | :cancelled | :uncertain | :unconfirmed
   @type failure :: %{run_id: String.t(), error: map()}
   @type deferral :: %{
-          id: String.t(),
-          call_ref: String.t() | nil,
-          tool: String.t(),
-          kind: :external | :input
+          required(:id) => String.t(),
+          required(:call_ref) => String.t() | nil,
+          required(:tool) => String.t(),
+          required(:kind) => :external | :input | :timer,
+          optional(:wake_at) => non_neg_integer()
         }
   @type t :: %__MODULE__{
           namespace: String.t() | nil,
@@ -182,6 +183,9 @@ defmodule ExAgent.Chat do
             tool: call.tool_name,
             kind: call.kind
           }
+
+          summary =
+            if call.kind == :timer, do: Map.put(summary, :wake_at, call.wake_at), else: summary
 
           {approvals, [summary | deferrals]}
 

@@ -391,7 +391,7 @@ defmodule ExAgent.Store do
          true <- RecoveryIndex.position?(next, namespace),
          true <- is_nil(next) or (is_nil(after_key) or next > after_key),
          true <- Record.timestamp?(now),
-         true <- Enum.all?(items, &RunHeader.valid_summary?/1),
+         true <- Enum.all?(items, &RunHeader.valid_recovery_header?/1),
          true <- Enum.all?(issues, &RecoveryIndex.valid_issue?(&1, namespace)) do
       cursor = Cursor.encode(RecoveryIndex.encode(next), store, namespace, query)
       {:ok, %{items: items, issues: issues, cursor: cursor, now: now}}

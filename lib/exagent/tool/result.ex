@@ -13,7 +13,7 @@ defmodule ExAgent.Tool.Result do
           | {:error, term()}
           | {:unknown, term()}
           | {:unknown, term(), Usage.t()}
-          | {:defer, map(), String.t()}
+          | {:defer, map()}
           | {:invalid, :unsupported_return}
           | {:invalid, :unsupported_return, Usage.t()}
 
@@ -52,6 +52,13 @@ defmodule ExAgent.Tool.Result do
   def normalize({:defer, meta, [kind: kind]}) when kind in @defer_kinds,
     do: defer(meta, kind)
 
+  def normalize({:defer, meta, [{_, _}, {_, _}] = opts}) do
+    case Map.new(opts) do
+      %{kind: :timer, wake_at: at} -> defer(meta, :timer, %{"wake_at" => at})
+      _ -> @invalid
+    end
+  end
+
   def normalize(%ExAgent.ModelRetry{}), do: @invalid
   def normalize(:error), do: @invalid
   def normalize(value) when is_tuple(value), do: @invalid
@@ -69,10 +76,12 @@ defmodule ExAgent.Tool.Result do
   defp text?(message), do: is_binary(message) and String.valid?(message)
 
   # Host-only metadata of a deferred call: a JSON object of at most 64 KiB.
-  defp defer(meta, kind) do
-    with true <- ExAgent.Continuation.Outcome.meta?(meta),
-         {:ok, meta} <- ExAgent.Tool.JSON.normalize(meta) do
-      {:defer, meta, Atom.to_string(kind)}
+  defp defer(meta, kind, fields \\ %{}) do
+    with true <- is_map(meta) and not is_struct(meta),
+         {:ok, meta} <- ExAgent.Tool.JSON.normalize(meta),
+         data = Map.merge(fields, %{"kind" => Atom.to_string(kind), "meta" => meta}),
+         true <- ExAgent.Continuation.Outcome.deferral_spec?(data) do
+      {:defer, data}
     else
       _ -> @invalid
     end

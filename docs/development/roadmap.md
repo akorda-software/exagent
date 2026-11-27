@@ -23,6 +23,12 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   desde v1, atribución, paginación y avisos entre réplicas.
   [Migración](../guides/migration.md#read-the-spend-ledger)
 
+- **Esperas temporizadas durables (ola 31, propuesta 9).** Frame3 conserva
+  el plazo en la diferida. El reloj del Store y el CAS arbitran la señal
+  temprana y el vencimiento. Recovery entrega la revisión lista y Oban
+  conserva la entrega hasta el próximo plazo. Chat, AG-UI y el inventario
+  exponen el plazo. [Migración](../guides/migration.md#schedule-durable-timer-deferrals)
+
 - **Pausas de entrada en Chat (ola 30, propuesta 3).** Proyección por tipo,
   formulario plano revisado por guardrails y entrega por Oban. AG-UI 1.0.5
   ejercita el sobre, el interrupt y SSE en Node 26. Las pruebas cubren
@@ -912,6 +918,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 | Unidad | Estado |
 |---|---|
+| Ola 31 · Esperas temporizadas (propuesta 9) | Implementación candidata en ETS y PostgreSQL con migración unificada 3. Pruebas de subida desde v2, vencimiento al límite, suministro temprano, borrado, paginación y dos réplicas. El escenario de caos mata el nodo iniciador y reanuda tras la partición. El aviso de Recovery depende del acuse fresco. La revisión confirmada permanece disponible si ese aviso se pierde. [Migración](../guides/migration.md#schedule-durable-timer-deferrals) |
 | Ola 30 · Borrado e inventario por sujeto (propuesta 5) | Implementado con contrato candidato. ETS y PostgreSQL inline y segmentado cubren barreras, inventario y caducidad. Eval conserva el acuse de exportación pendiente. La sonda de caos borra un Flow y verifica el cerco desde otra réplica. [Migración](../guides/migration.md#erase-a-conversation-by-subject) · [Arnés G3](../../test/support/live_qualification/README.md#erasure-while-a-provider-request-is-in-flight) |
 | Ola 28 · Manifiesto de API estable (propuesta 1) | Inventario v1 generado de módulos estables, aridades, defaults y campos, callbacks, validadores seleccionados y Telemetry. ExDoc y la suite verifican las anotaciones por función. El ensayo de despliegue y el caso G3-w28 de Luna con Lifeline respaldan `Jobs.Durable.recovery/2`. El catálogo, las reglas por argumento y las demás variantes con evidencia parcial conservan el nivel candidato. [Diseño](../architecture/design.md#3-mapa-de-módulos-y-estabilidad) · [Migración](../guides/migration.md#check-the-api-stability-tier) |
 | Ola 29 · AG-UI (propuesta 10) | Codificador puro candidato, fijado a AG-UI 1.0. Secuencias completas, propiedades de orden y privacidad y reanudación con un Server C7 offline. Cliente oficial 1.0.5 en Node 26 sobre el SSE de la receta. Pendiente la adopción en consumidores desplegados. [Receta](../guides/recipes/framework-integrations.md#serve-ag-ui-from-phoenix) |

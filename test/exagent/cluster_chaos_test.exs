@@ -54,6 +54,11 @@ defmodule ExAgent.ClusterChaosTest do
     assert calls == Enum.sort(acks)
     assert Enum.any?(events, &match?(%{"kind" => "tombstone", "phase" => "sealed"}, &1))
 
+    timer = History.subject("chaos-#{seed}-timer", "timer")
+
+    assert [%{"kind" => "timer_delivery", "subject" => ^timer}] =
+             Enum.filter(events, &(&1["kind"] == "timer_delivery"))
+
     for {suffix, id} <- [{"review", "reviewed"}, {"flow", "flow"}] do
       namespace = "chaos-#{seed}-#{suffix}"
       subject = History.subject(namespace, id)

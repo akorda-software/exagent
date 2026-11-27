@@ -27,7 +27,17 @@ if Code.ensure_loaded?(Oban) do
     """
 
     alias ExAgent.{Catalog, Continuation, Jobs, Options, Store}
-    alias ExAgent.Continuation.{JobAdmission, Lease, Record, Recovery, Recovery.Policy, Writer}
+
+    alias ExAgent.Continuation.{
+      Deferral,
+      JobAdmission,
+      Lease,
+      Record,
+      Recovery,
+      Recovery.Policy,
+      Writer
+    }
+
     alias ExAgent.Jobs.Job
     alias ExAgent.Jobs.Durable.Storage
     alias ExAgent.Message.Usage
@@ -452,8 +462,9 @@ if Code.ensure_loaded?(Oban) do
     @doc """
     Read one `Jobs.Job` snapshot with the confirmed state, bounded result text
     and persisted Server notice receipt in `:notification`.
-    A confirmed refusal or delivery diagnostic is reported in `:diagnostic` and `:error`. A ready job
-    with a certified quota wait also reports `:retry_at` as a UTC `DateTime`.
+    A confirmed refusal or delivery diagnostic is reported in `:diagnostic` and `:error`.
+    A ready job with a certified quota wait or a pending job with a timer also reports
+    `:retry_at` as a UTC `DateTime`.
     Terminal jobs expose qualified usage and the available estimated cost from
     their committed checkpoint.
     Returns `{:error, :unavailable}` if the Repo could not serve the query.
@@ -486,7 +497,7 @@ if Code.ensure_loaded?(Oban) do
             result: get_in(record, ["execution", "progress", "job_result"]),
             error: error,
             diagnostic: diagnostic,
-            retry_at: retry_at(record, status),
+            retry_at: retry_at(row, record, status),
             notification: row.notice
           }
 
@@ -531,16 +542,25 @@ if Code.ensure_loaded?(Oban) do
 
     defp delivery_diagnostics(_, _, _), do: nil
 
-    defp retry_at(record, :ready) do
-      with at when is_integer(at) <- JobAdmission.retry_at(record),
-           {:ok, at} <- DateTime.from_unix(at, :millisecond) do
-        at
-      else
+    defp retry_at(_, record, :ready), do: retry_datetime(JobAdmission.retry_at(record))
+
+    defp retry_at(row, %{"execution" => execution}, :pending) do
+      case Deferral.next_timer(execution) do
+        {at, _, _} -> retry_datetime(min(at, expires_at(row, execution)))
+        nil -> nil
+      end
+    end
+
+    defp retry_at(_, _, _), do: nil
+
+    defp retry_datetime(at) when is_integer(at) do
+      case DateTime.from_unix(at, :millisecond) do
+        {:ok, time} -> time
         _ -> nil
       end
     end
 
-    defp retry_at(_, _), do: nil
+    defp retry_datetime(_), do: nil
 
     defp read_status_row(h, id) do
       case Store.protect(fn -> Storage.read(h, id) end, :load) do
@@ -820,8 +840,28 @@ if Code.ensure_loaded?(Oban) do
 
     defp deliver(_h, _row, status, _) when status in [:recovery_required, :blocked], do: :ok
 
-    defp deliver(_h, row, :pending, %{record: record}),
-      do: snooze_until(row.now, expires_at(row, record["execution"]))
+    defp deliver(h, row, :pending, %{record: %{"execution" => execution}} = run) do
+      expiry = expires_at(row, execution)
+
+      case Deferral.next_timer(execution) do
+        {at, _, _} when at <= row.now ->
+          runtime = %{
+            store: store(h),
+            actor: :clock,
+            authorize: &authorize_timer/3,
+            policy: Policy.default(),
+            on_ready: nil
+          }
+
+          recovery_delivery(Recovery.advance(run, row.now, runtime))
+
+        {at, _, _} ->
+          snooze_until(row.now, min(at, expiry))
+
+        nil ->
+          snooze_until(row.now, expiry)
+      end
+    end
 
     defp deliver(h, row, :expiry_due, %{record: record}) do
       case Continuation.decide(store(h), row.id, :expire,
@@ -837,6 +877,9 @@ if Code.ensure_loaded?(Oban) do
     end
 
     defp deliver(h, row, status, _record), do: notify(h, row, status)
+
+    defp authorize_timer(:clock, operation, _) when operation in [:wake_timer, :expire],
+      do: {:ok, "exagent-job-timer"}
 
     defp snooze_until(now, at),
       do: {:snooze, min(86_400, max(1, div(at - now + 999, 1_000)))}
@@ -928,6 +971,10 @@ if Code.ensure_loaded?(Oban) do
     defp recovery_delivery(result) when result in [:applied, :replayed, :skip], do: {:snooze, 1}
     defp recovery_delivery({:rejected, :recover, :invalid_transition}), do: {:snooze, 1}
     defp recovery_delivery({:rejected, _, :conflict}), do: {:snooze, 1}
+
+    defp recovery_delivery({:rejected, :wake_timer, reason})
+         when reason in [:operation_conflict, :timer_not_due, :clock_regressed],
+         do: {:snooze, 1}
 
     defp recovery_delivery({:rejected, _, reason})
          when reason in [:unavailable, :invalid_store_return] or

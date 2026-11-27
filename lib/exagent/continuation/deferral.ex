@@ -3,7 +3,10 @@ defmodule ExAgent.Continuation.Deferral do
   # Deferred tool calls in an agent (Frame3) execution: the callable ran and its
   # confirmed "deferred" outcome waits for `Continuation.supply_result/4`.
   alias ExAgent.Continuation.{Outcome, Record, Retry}
+  alias ExAgent.Continuation.Frame
   alias ExAgent.MCP.Input
+  alias ExAgent.Message.Part.ToolReturn
+  alias ExAgent.Retention
 
   @doc false
   # Open deferrals of a pending execution, in effect-ID order.
@@ -19,6 +22,69 @@ defmodule ExAgent.Continuation.Deferral do
     Enum.any?(open(execution), fn {_, effect} ->
       effect["outcome"]["data"]["kind"] == "external"
     end)
+  end
+
+  def next_timer(%{"state" => "pending"} = execution) do
+    execution
+    |> open()
+    |> Enum.flat_map(fn {id, effect} ->
+      case wake_at(effect) do
+        nil -> []
+        at -> [{at, id, effect}]
+      end
+    end)
+    |> Enum.min(fn -> nil end)
+  end
+
+  def next_timer(_), do: nil
+
+  def wake_at(%{
+        "outcome" => %{"status" => "deferred", "data" => %{"kind" => "timer", "wake_at" => at}}
+      }),
+      do: at
+
+  def wake_at(_), do: nil
+
+  def allow_supply(effect, now, :host) do
+    case wake_at(effect) do
+      at when is_integer(at) and at <= now -> {:error, :timer_due}
+      _ -> :ok
+    end
+  end
+
+  def allow_supply(effect, now, :timer) do
+    case wake_at(effect) do
+      at when is_integer(at) and at <= now -> :ok
+      at when is_integer(at) -> {:error, :timer_not_due}
+      _ -> {:error, :decision_conflict}
+    end
+  end
+
+  # Derive the payload from the stored intent and the value. A retry of a host
+  # operation sends identical bytes even if other inbox entries have changed.
+  def supplied_payload(record, effect_id, hash, status, content) do
+    intent = record["execution"]["effects"][effect_id]["intent"]
+    node = Frame.node(record["execution"]["progress"]["runtime"], intent["payload"]["run_id"])
+
+    part = %ToolReturn{
+      tool_name: intent["payload"]["tool_name"],
+      tool_call_id: intent["call_id"],
+      status: status,
+      content: content
+    }
+
+    {part, _, _} = Retention.tool_outcome({part, false, nil}, node["tool_return_bytes"])
+    {:ok, outcome} = Outcome.supplied(part, hash)
+
+    {:ok,
+     %{
+       "effect_id" => effect_id,
+       "deferred_hash" => hash,
+       "outcome" => outcome,
+       "result" => Outcome.encode(part)
+     }, part, intent}
+  rescue
+    _ -> {:error, :stale_request}
   end
 
   def hash(%{"outcome" => %{"data" => data}}), do: Record.digest(data)

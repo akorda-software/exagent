@@ -19,11 +19,12 @@ defmodule ExAgent.Test.ClusterChaos.Workload do
   @operations [
     review_chat: [],
     cancel_chat: [],
+    timer: [],
     reserve: [],
     start_job: [],
     pause: [],
     skew: [:start_job],
-    partition: [:review_chat, :cancel_chat, :reserve],
+    partition: [:review_chat, :cancel_chat, :reserve, :timer],
     kill: [:partition, :pause, :skew],
     recover: [:partition, :pause, :skew],
     census_open: [:partition],
@@ -36,10 +37,12 @@ defmodule ExAgent.Test.ClusterChaos.Workload do
     cancel: [:partition],
     flow: [:partition],
     quota_partition: [:partition],
-    heal: [:kill, :recover, :probe_erased, :cancel, :flow, :quota_partition],
+    timer_due: [:partition, :kill, :recover],
+    heal: [:kill, :recover, :probe_erased, :cancel, :flow, :quota_partition, :timer_due],
     erase_flow: [:heal],
     quota_healed: [:heal],
-    census_erased: [:heal]
+    census_erased: [:heal],
+    timer_restart: [:heal]
   ]
 
   def plan(seed) do
@@ -103,6 +106,56 @@ defmodule ExAgent.Test.ClusterChaos.Workload do
       run: run,
       namespace: namespace
     })
+  end
+
+  def step(:timer, state) do
+    namespace = state.namespace <> "-timer"
+    key = {namespace, "timer"}
+    assert {:ok, owner} = call(state.job, Cluster, :activate, [key])
+    assert node(owner) == state.job.node
+
+    assert {:ok, %{status: :paused}} =
+             Cluster.call(state.job, Server, :chat, [owner, "wait"], %{usage: :unknown})
+
+    assert {:ok, [%Continuation.DeferredCall{kind: :timer}]} =
+             call(state.job, Server, :pending, [owner])
+
+    store = Cluster.store(namespace, true)
+    assert {:ok, %{items: []}} = call(state.survivor, Store, :scan_recovery, [store, 10, nil])
+    Map.put(state, :timer, %{namespace: namespace, store: store, key: key})
+  end
+
+  def step(:timer_due, %{timer: timer} = state) do
+    sweeps =
+      for peer <- [state.old, state.survivor] do
+        Task.async(fn -> call(peer, Cluster, :sweep_timer, [timer.namespace]) end)
+      end
+
+    counts =
+      for {:ok, %{rejected: 0, woken: woken}} <- Task.await_many(sweeps, @timeout), do: woken
+
+    assert Enum.sort(counts) == [0, 1]
+
+    assert {:ok, %{status: :ready, continuation: ref}} =
+             call(state.survivor, Continuation, :get, [timer.store, "timer"])
+
+    %{state | timer: Map.put(timer, :ref, ref)}
+  end
+
+  def step(:timer_restart, %{timer: timer} = state) do
+    assert {:ok, %{woken: 0}} = call(state.restarted, Cluster, :sweep_timer, [timer.namespace])
+
+    assert {:ok, %{output: "timer resumed"}} =
+             Cluster.call(state.restarted, Cluster, :resume, [timer.key, timer.ref], %{
+               usage: :unknown
+             })
+
+    assert {:error, :continuation_conflict} =
+             call(state.survivor, Cluster, :resume, [timer.key, timer.ref])
+
+    initiator = to_string(state.job.node)
+    assert [["timer", _, ^initiator]] = Cluster.observations(timer.namespace)
+    state
   end
 
   def step(:census_open, %{review: review} = state) do

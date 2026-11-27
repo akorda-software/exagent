@@ -534,6 +534,9 @@ defmodule <%= @web %>.ChatLive.Show do
       </form>
       <section :for={call <- @view.deferrals} id={"deferral-" <> call.id}>
         <p :if={call.kind == :external} role="status">Waiting for the result from {call.tool}.</p>
+        <p :if={call.kind == :timer} role="status" data-wake-at={Map.get(call, :wake_at)}>
+          Waiting for the timer from {call.tool}.
+        </p>
         <p :if={call.kind == :input and !Map.has_key?(@input_forms, call.id)} role="status">
           Waiting for input for {call.tool}. The host can review this request.
         </p>

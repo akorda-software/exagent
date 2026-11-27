@@ -778,8 +778,8 @@ defmodule ExAgent.Run.ToolExecution do
         {%{interrupted_return(call) | usage: usage}, false,
          {:tool_execution_failed, tool.name, reason}}
 
-      {:defer, meta, kind} ->
-        {tool_return(call, :deferred, %{"kind" => kind, "meta" => meta}), false, nil}
+      {:defer, data} ->
+        {tool_return(call, :deferred, data), false, nil}
 
       {:invalid, :unsupported_return} ->
         {interrupted_return(call), false, {:invalid_tool_result, tool.name, :unsupported_return}}

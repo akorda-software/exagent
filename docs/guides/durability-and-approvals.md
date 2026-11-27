@@ -884,10 +884,10 @@ child =
      )}
 ```
 
-The worker visits one page of uncertain runs and expired claims per interval.
-The Store seeks candidates by scope and effective lease horizon using its
-own clock. The worker reads their current journals. The Store rechecks the
-horizon during the authorized CAS.
+The worker visits one page of uncertain runs, expired claims and elapsed
+timer deferrals per interval. The Store seeks candidates by scope and
+effective horizon using its own clock. The worker reads their current
+journals. The Store rechecks the horizon during the authorized CAS.
 Each mutation binds the exact run revision, action and recovery policy
 version. Replicas can observe the same work and replay a confirmed receipt.
 To supervise several namespaces with one worker, pass the unscoped Store
@@ -919,6 +919,12 @@ report an unconfirmed wake. The reference can be delivered again after a
 failed wake or restart while that revision is ready. Deduplicate by
 reference and let `Server.resume/3` recheck it at the claim.
 [Generated chat configuration](recipes/framework-integrations.md#resume-recovered-conversations)
+
+For a timer, authorize `:wake_timer` to commit the local result. If that
+result completes the inbox, only the worker with a fresh commit
+acknowledgement calls `:on_ready`. If the callback cannot confirm delivery,
+the run remains available as a ready revision.
+[Timer setup](migration.md#schedule-durable-timer-deferrals)
 
 For Oban jobs, configure the worker's
 [`recovery/2`](recipes/continuation-jobs.md#recover-a-job-after-node-loss) to

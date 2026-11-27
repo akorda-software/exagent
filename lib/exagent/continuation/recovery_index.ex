@@ -1,7 +1,7 @@
 defmodule ExAgent.Continuation.RecoveryIndex do
   @moduledoc false
 
-  alias ExAgent.Continuation.{Record, RunHeader, Storage}
+  alias ExAgent.Continuation.{Deferral, Record, RunHeader, Storage}
   alias ExAgent.RuntimeIdentity
   alias ExAgent.Store.Postgres.Leases
 
@@ -13,6 +13,14 @@ defmodule ExAgent.Continuation.RecoveryIndex do
 
   def at(%{"execution" => %{"state" => "uncertain"}}), do: -1
   def at(%{"execution" => %{"state" => "claimed", "lease_until" => until_ms}}), do: until_ms
+
+  def at(%{"execution" => %{"state" => "pending"} = execution}) do
+    case Deferral.next_timer(execution) do
+      {at, _, _} -> at
+      nil -> nil
+    end
+  end
+
   def at(_), do: nil
 
   def start(nil, true), do: {-2, ""}
@@ -71,7 +79,7 @@ defmodule ExAgent.Continuation.RecoveryIndex do
   defp header({at, "agent:" <> id, bytes}, namespace) do
     with {:ok, {^namespace, :agent, _} = key} <- RuntimeIdentity.decode(id),
          {:ok, item} <- RunHeader.read(bytes, key),
-         true <- status?(at, item.status) do
+         true <- status?(at, item) do
       {:ok, Map.delete(item, :references)}
     else
       {:error, _} = error -> error
@@ -81,7 +89,10 @@ defmodule ExAgent.Continuation.RecoveryIndex do
 
   defp header(_, _), do: {:error, :invalid_record}
 
-  defp status?(-2, :ready), do: true
-  defp status?(-1, :uncertain), do: true
-  defp status?(at, status), do: Record.timestamp?(at) and status in [:claimed, :executing]
+  defp status?(-2, %{status: :ready}), do: true
+  defp status?(-1, %{status: :uncertain}), do: true
+  defp status?(at, %{status: :pending, wake_at: at}), do: Record.timestamp?(at)
+
+  defp status?(at, %{status: status}),
+    do: Record.timestamp?(at) and status in [:claimed, :executing]
 end

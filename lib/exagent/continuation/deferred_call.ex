@@ -7,8 +7,10 @@ defmodule ExAgent.Continuation.DeferredCall do
   **Stability — Candidate.**
 
   A tool returned `{:defer, meta}` or `{:defer, meta, kind: kind}`: its work
-  continues outside the run (`:external`) or it waits for a datum (`:input`).
+  continues outside the run (`:external`) or it waits for a datum (`:input`)
+  or a time (`:timer`). A timer carries `:wake_at` in UTC milliseconds.
   Pass this value to `ExAgent.Continuation.supply_result/4` with the result.
+  For a timer, supply it before the Store clock reaches that time.
 
   `:call_ref` correlates this invocation with tool events. `:call_id` is the
   provider ID and `:deferral_id` is the effect ID. `:meta` is the JSON
@@ -33,7 +35,7 @@ defmodule ExAgent.Continuation.DeferredCall do
     :deferred_hash,
     :definition
   ]
-  defstruct @enforce_keys ++ [:expires_at, :call_ref]
+  defstruct @enforce_keys ++ [:expires_at, :call_ref, :wake_at]
 
   @type t :: %__MODULE__{
           id: String.t(),
@@ -48,7 +50,8 @@ defmodule ExAgent.Continuation.DeferredCall do
           call_ref: String.t() | nil,
           tool_name: String.t(),
           args: map(),
-          kind: :external | :input,
+          kind: :external | :input | :timer,
+          wake_at: non_neg_integer() | nil,
           meta: map(),
           deferred_hash: String.t(),
           definition: %{String.t() => String.t()}

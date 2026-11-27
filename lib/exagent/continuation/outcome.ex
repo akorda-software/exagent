@@ -121,19 +121,18 @@ defmodule ExAgent.Continuation.Outcome do
 
   # The confirmed return of a deferred tool: the callable ran and handed its work
   # to the host. 2.x readers reject this data and the "deferred" status exactly.
-  def deferred(kind, meta) when kind in ~w(external input) do
-    with true <- meta?(meta),
-         {:ok, raw_hash} <- Record.digest(%{"kind" => kind, "meta" => meta}) do
+  def deferred(spec) do
+    with true <- deferral_spec?(spec),
+         {:ok, raw_hash} <- Record.digest(spec) do
       {:ok,
        %{
          "status" => "deferred",
-         "data" => %{
-           "phase" => "deferred",
-           "deferral_version" => 1,
-           "kind" => kind,
-           "meta" => meta,
-           "raw_hash" => raw_hash
-         }
+         "data" =>
+           Map.merge(spec, %{
+             "phase" => "deferred",
+             "deferral_version" => 1,
+             "raw_hash" => raw_hash
+           })
        }}
     else
       _ -> {:error, :invalid_deferral}
@@ -142,12 +141,20 @@ defmodule ExAgent.Continuation.Outcome do
 
   def deferred_tagged?(data), do: is_map(data) and Map.has_key?(data, "deferral_version")
 
-  def deferred?(data) do
-    Record.exact?(data, ~w(phase deferral_version kind meta raw_hash)) and
-      data["phase"] == "deferred" and data["deferral_version"] == 1 and
-      data["kind"] in ~w(external input) and meta?(data["meta"]) and
-      Record.digest(%{"kind" => data["kind"], "meta" => data["meta"]}) == {:ok, data["raw_hash"]}
+  def deferred?(%{"phase" => "deferred", "deferral_version" => 1, "raw_hash" => hash} = data) do
+    spec = Map.drop(data, ~w(phase deferral_version raw_hash))
+    deferral_spec?(spec) and Record.digest(spec) == {:ok, hash}
   end
+
+  def deferred?(_), do: false
+
+  def deferral_spec?(%{"kind" => "timer", "wake_at" => at, "meta" => meta} = spec),
+    do: map_size(spec) == 3 and Record.timestamp?(at) and meta?(meta)
+
+  def deferral_spec?(%{"kind" => kind, "meta" => meta} = spec) when kind in ~w(external input),
+    do: map_size(spec) == 2 and meta?(meta)
+
+  def deferral_spec?(_), do: false
 
   def meta?(meta) do
     is_map(meta) and not is_struct(meta) and

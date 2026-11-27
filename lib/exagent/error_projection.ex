@@ -5,8 +5,9 @@ defmodule ExAgent.ErrorProjection do
   def reason(value), do: project(value, 0)
   def message(value) when is_binary(value), do: value
 
-  def message({:continuation_checkpoint_failed, {:store_migration_required, 4} = reason}),
-    do: message(reason)
+  def message({:continuation_checkpoint_failed, {:store_migration_required, version} = reason})
+      when version in [4, 7],
+      do: message(reason)
 
   def message({:continuation_checkpoint_failed, {kind, _, _, _} = reason})
       when kind in [:format_level_required, :unsupported_store_format],
@@ -26,6 +27,9 @@ defmodule ExAgent.ErrorProjection do
 
   def message({:store_migration_required, 5}),
     do: "Apply PostgreSQL Store migration 5 to the configured table."
+
+  def message({:store_migration_required, 7}),
+    do: "Apply unified ExAgent migration 3 to index pending timers on this table."
 
   def message({:rate_limiter_migration_required, 1}),
     do: "Apply PostgreSQL quota migration 1 on the limiter Repo's search path."
@@ -61,8 +65,9 @@ defmodule ExAgent.ErrorProjection do
   def diagnostic(%ExAgent.RunError{reason: reason}), do: diagnostic(reason)
   def diagnostic(%ExAgent.CheckpointError{reason: reason}), do: diagnostic(reason)
 
-  def diagnostic({:continuation_checkpoint_failed, {:store_migration_required, 4} = reason}),
-    do: diagnostic(reason)
+  def diagnostic({:continuation_checkpoint_failed, {:store_migration_required, version} = reason})
+      when version in [4, 7],
+      do: diagnostic(reason)
 
   def diagnostic({:continuation_checkpoint_failed, {kind, _, _, _} = reason})
       when kind in [:format_level_required, :unsupported_store_format],
@@ -80,7 +85,7 @@ defmodule ExAgent.ErrorProjection do
     }
   end
 
-  def diagnostic({:store_migration_required, version}) when version in [4, 5],
+  def diagnostic({:store_migration_required, version}) when version in [4, 5, 7],
     do: %{type: "store_migration_required", version: version}
 
   def diagnostic({:rate_limiter_migration_required, 1}),

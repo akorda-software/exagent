@@ -85,6 +85,40 @@ defmodule ExAgent.ClusterChaosHistoryTest do
     end
   end
 
+  test "timer history binds each delivery to one due CAS" do
+    pending = Map.merge(write(1, nil), %{"timers" => %{"timer" => 100}, "state" => "pending"})
+
+    wake =
+      Map.merge(write(2, nil), %{
+        "operation" => "wake_timer",
+        "state" => "ready",
+        "store_time" => 100,
+        "timers" => %{}
+      })
+
+    delivery = Map.put(authority(2, nil), "kind", "timer_delivery")
+    assert :ok = History.verify(stamp([pending, wake, delivery]))
+
+    early = %{wake | "store_time" => 99}
+    assert {:error, {:invalid_timer_commit, _}} = History.verify(stamp([pending, early]))
+
+    supplied = %{early | "operation" => "supply_result"}
+    assert :ok = History.verify(stamp([pending, supplied]))
+    late = %{supplied | "store_time" => 100}
+    assert {:error, {:invalid_timer_commit, _}} = History.verify(stamp([pending, late]))
+
+    assert {:error, {:duplicate_timer_delivery, {@subject, "lifetime", 2}, _}} =
+             History.verify(stamp([pending, wake, delivery, delivery]))
+
+    assert {:error, {:unconfirmed_timer_delivery, _}} =
+             History.verify(stamp([pending, delivery, wake]))
+
+    assert {:error, {:invalid_timer_commit, _}} =
+             History.verify(
+               stamp([pending, wake, %{pending | "revision" => 3}, %{wake | "revision" => 4}])
+             )
+  end
+
   defp write(revision, epoch) do
     Map.merge(authority(revision, epoch), %{"kind" => "store_write", "key" => @subject})
   end

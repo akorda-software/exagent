@@ -29,7 +29,7 @@ defmodule ExAgent.MigrationTest do
 
   defmodule Custom do
     use Ecto.Migration
-    def up, do: ExAgent.Migration.up(version: 1, table: "Messages", memory_table: "Notes")
+    def up, do: ExAgent.Migration.up(version: 3, table: "Messages", memory_table: "Notes")
     def down, do: ExAgent.Migration.down(version: 0, table: "Messages", memory_table: "Notes")
   end
 
@@ -37,6 +37,12 @@ defmodule ExAgent.MigrationTest do
     use Ecto.Migration
     def up, do: ExAgent.Migration.up(version: 2)
     def down, do: ExAgent.Migration.down(version: 1)
+  end
+
+  defmodule Timers do
+    use Ecto.Migration
+    def up, do: ExAgent.Migration.up(version: 3)
+    def down, do: ExAgent.Migration.down(version: 2)
   end
 
   setup do
@@ -61,8 +67,8 @@ defmodule ExAgent.MigrationTest do
   test "one fresh migration installs all tables and rolls back only empty owned objects" do
     assert Migration.migrated_version(repo: Repo) == 0
     assert :ok == Ecto.Migrator.up(Repo, 1, Custom, log: false)
-    assert Migration.migrated_version(repo: Repo, table: "Messages") == 1
-    assert Migration.migrated_version(repo: Repo, table: "exagent_snapshots") == 1
+    assert Migration.migrated_version(repo: Repo, table: "Messages") == 3
+    assert Migration.migrated_version(repo: Repo, table: "exagent_snapshots") == 3
     assert {:ok, 1} = Store.format_level({Store.Postgres, {Repo, table: "Messages"}})
     assert {:ok, 1} = Store.format_level({Store.Postgres, Repo})
 
@@ -75,6 +81,8 @@ defmodule ExAgent.MigrationTest do
     assert :ok = ExAgent.Jobs.Durable.check_schema(Repo)
     assert :ok = ExAgent.RateLimiter.Postgres.check_schema(Repo)
     assert :ok = Store.Postgres.check_recovery_schema({Repo, table: "Messages", segments: true})
+    assert :ok = Store.Postgres.Recovery.check_timer_schema(Repo, ~s("Messages"))
+    assert :ok = Store.Postgres.Recovery.check_timer_schema(Repo, ~s("exagent_snapshots"))
     assert :ok == Ecto.Migrator.down(Repo, 1, Custom, log: false)
     assert Migration.migrated_version(repo: Repo) == 0
 
@@ -104,12 +112,12 @@ defmodule ExAgent.MigrationTest do
                Store.Postgres.transition(Repo, Fixture.key(), :absent, Fixture.create())
 
       assert Migration.migrated_version(repo: Repo) == 0
-      assert %{status: :warning, details: %{pending_version: 2}} = doctor("store.migration")
+      assert %{status: :warning, details: %{pending_version: 3}} = doctor("store.migration")
       assert :ok == Ecto.Migrator.up(Repo, 1, All, log: false)
       assert Migration.migrated_version(repo: Repo) == 1
       assert {:ok, 1} = Store.format_level({Store.Postgres, Repo})
 
-      assert %{status: :warning, details: %{applied_version: 1, target_version: 2}} =
+      assert %{status: :warning, details: %{applied_version: 1, target_version: 3}} =
                doctor("store.migration")
 
       assert :ok = Store.Postgres.check_recovery_schema(Repo)
@@ -154,12 +162,12 @@ defmodule ExAgent.MigrationTest do
                [ledger.scope]
              )
 
-    assert %{status: :warning, details: %{applied_version: 1, pending_version: 2}} =
+    assert %{status: :warning, details: %{applied_version: 1, pending_version: 3}} =
              doctor("store.migration")
 
     assert :ok == Ecto.Migrator.up(Repo, 2, BudgetLedger, log: false)
 
-    assert %{status: :ok, details: %{applied_version: 2, target_version: 2}} =
+    assert %{status: :warning, details: %{applied_version: 2, target_version: 3}} =
              doctor("store.migration")
 
     assert {:ok, 1} = Store.format_level({Store.Postgres, Repo})
@@ -193,6 +201,46 @@ defmodule ExAgent.MigrationTest do
                  AND attname = 'labels' AND NOT attisdropped
              )
              """)
+  end
+
+  test "v3 installs and rolls back the timer index over a populated v2 schema" do
+    assert :ok == Ecto.Migrator.up(Repo, 1, All, log: false)
+    assert :ok == Ecto.Migrator.up(Repo, 2, BudgetLedger, log: false)
+    assert Migration.migrated_version(repo: Repo) == 2
+
+    assert %{status: :warning, details: %{applied_version: 2, pending_version: 3}} =
+             doctor("store.migration")
+
+    ledger = Budget.Postgres.new(Repo, scope: "v2", limit_cents: 100, window_ms: 86_400_000)
+    labels = %{"kind" => "model"}
+    request = %{id: "held", request_id: "request", amount: 1_000_000, labels: labels}
+    assert :ok = Budget.Postgres.reserve(ledger, request, 5_000)
+
+    assert {:ok, %{entries: [%{labels: ^labels}]} = statement} =
+             Budget.Postgres.statement(ledger, [])
+
+    assert {:ok, %{record: record}} =
+             Store.Postgres.transition(Repo, Fixture.key(), :absent, Fixture.create())
+
+    index = fn -> Store.Postgres.Recovery.check_timer_schema(Repo, ~s("exagent_snapshots")) end
+    assert {:error, {:store_migration_required, 7}} = index.()
+    assert :ok == Ecto.Migrator.up(Repo, 3, Timers, log: false)
+    assert Migration.migrated_version(repo: Repo) == 3
+    assert :ok = index.()
+
+    assert %{status: :ok, details: %{applied_version: 3, target_version: 3}} =
+             doctor("store.migration")
+
+    assert {:ok, 1} = Store.format_level({Store.Postgres, Repo})
+    assert {:ok, ^record} = Store.Postgres.load_record(Repo, Fixture.key())
+    assert {:ok, ^statement} = Budget.Postgres.statement(ledger, [])
+
+    assert :ok == Ecto.Migrator.down(Repo, 3, Timers, log: false)
+    assert Migration.migrated_version(repo: Repo) == 2
+    assert {:error, {:store_migration_required, 7}} = index.()
+    assert :ok = Store.Postgres.check_recovery_schema(Repo)
+    assert {:ok, ^record} = Store.Postgres.load_record(Repo, Fixture.key())
+    assert {:ok, ^statement} = Budget.Postgres.statement(ledger, [])
   end
 
   test "a fresh table writes segments and service tiers at the 3.0 level" do

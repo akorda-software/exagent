@@ -23,7 +23,7 @@ defmodule ExAgent.Continuation.Transition do
   alias ExAgent.Tool.JSON
   alias ExAgent.Observability.OpenTelemetry
 
-  @operations ~w(create create_cancelled start claim renew_lease release_claim job_refuse_request job_hold_request checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call tool_interrupted recover reconcile reconcile_tool reconcile_model retry_effect acknowledge_history adopt finish expire cancel delete pause decide supply_result supply_input reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete node_fail frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed handoff commentary_consume)
+  @operations ~w(create create_cancelled start claim renew_lease release_claim job_refuse_request job_hold_request checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call tool_interrupted recover reconcile reconcile_tool reconcile_model retry_effect acknowledge_history adopt finish expire cancel delete pause decide supply_result supply_input wake_timer reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete node_fail frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed handoff commentary_consume)
   @command_fields ~w(record_id operation operation_id actor_id payload)
 
   # The adapter invokes this while holding its write boundary and supplies UTC ms.
@@ -985,6 +985,16 @@ defmodule ExAgent.Continuation.Transition do
     supply_result(r, p, now, ~w(succeeded failed denied not_executed))
   end
 
+  defp reduce(r, "wake_timer", %{"effect_id" => id, "deferred_hash" => hash} = p, now) do
+    with true <- map_size(p) == 2 and Record.text?(id) and Outcome.hash?(hash),
+         {:ok, payload, _, _} <-
+           Deferral.supplied_payload(r, id, hash, :not_executed, "The deferred timer elapsed.") do
+      supply_result(r, payload, now, ~w(not_executed), :timer)
+    else
+      _ -> {:error, :invalid_command}
+    end
+  end
+
   defp reduce(r, "fence_admission", p, _now) do
     if Record.exact?(p, ~w(run_id)) and Record.text?(p["run_id"]) and
          r["execution"]["state"] in ~w(completed failed denied expired cancelled) and
@@ -1024,7 +1034,7 @@ defmodule ExAgent.Continuation.Transition do
   defp reduce(r, "cancel", p, _now), do: cancel(r, p, nil)
   defp reduce(_, _, _, _), do: {:error, :invalid_transition}
 
-  defp supply_result(r, p, now, statuses) do
+  defp supply_result(r, p, now, statuses, source \\ :host) do
     e = r["execution"]
     effect = e["effects"][p["effect_id"]]
 
@@ -1037,6 +1047,7 @@ defmodule ExAgent.Continuation.Transition do
            (effect["outcome"]["status"] == status and not Retry.retired?(e, p["effect_id"])) or
              {:error, :decision_conflict},
          true <- Deferral.hash(effect) == {:ok, p["deferred_hash"]},
+         :ok <- Deferral.allow_supply(effect, now, source),
          true <-
            Record.outcome?(p["outcome"]) and Outcome.supplied?(p["outcome"]["data"]) and
              not Map.has_key?(p["outcome"]["data"], "supplied_revision") and
@@ -1062,7 +1073,7 @@ defmodule ExAgent.Continuation.Transition do
            Frame.put_node(runtime, run_id, put_in(node, ["outcomes", call_id], p["result"])),
          :ok <- Frame.validate(runtime) do
       outcome =
-        if GuardrailEvidence.reconciled_phase(e) == "raw",
+        if is_integer(Deferral.wake_at(effect)) or GuardrailEvidence.reconciled_phase(e) == "raw",
           do: put_in(p["outcome"], ~w(data supplied_revision), r["revision"] + 1),
           else: p["outcome"]
 
@@ -1282,7 +1293,7 @@ defmodule ExAgent.Continuation.Transition do
   defp discard_provisional_turn(record, _), do: record
 
   # An open external deferral may still take effect: closing its run leaves the
-  # effect unconfirmed. An input deferral only waited for a datum.
+  # effect unconfirmed. Input and timer deferrals only wait for a datum or a time.
   defp close_deferrals(e) do
     open = Map.new(Deferral.open(e))
 

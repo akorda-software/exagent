@@ -2,7 +2,7 @@ defmodule ExAgent.Retention.Inventory do
   @moduledoc false
 
   alias ExAgent.Message
-  alias ExAgent.Continuation.{Frame, JobAdmission, Record}
+  alias ExAgent.Continuation.{Frame, JobAdmission, Record, RunHeader}
   alias ExAgent.Message.{FileReference, Part, Request, Response}
   alias ExAgent.Retention.Subject
   alias ExAgent.Server.Snapshot
@@ -86,10 +86,24 @@ defmodule ExAgent.Retention.Inventory do
     leaves = Enum.map(children, fn {run, child} -> {run, child["frame"]} end)
     outcomes = Enum.flat_map([root | leaves], &pending_tool_entries/1)
 
-    [{:run, execution["run_id"]} | runs ++ previous ++ jobs ++ outcomes]
+    [{:run, execution["run_id"]} | runs ++ previous ++ jobs ++ outcomes ++ deferrals(record)]
   end
 
   defp journal_entries(_), do: []
+
+  defp deferrals(record) do
+    for {id, effect} <- RunHeader.open_deferrals(record) do
+      data = effect["outcome"]["data"]
+
+      entry = %{
+        id: id,
+        run_id: effect["intent"]["payload"]["run_id"],
+        kind: String.to_existing_atom(data["kind"])
+      }
+
+      {:deferral, if(data["wake_at"], do: Map.put(entry, :wake_at, data["wake_at"]), else: entry)}
+    end
+  end
 
   defp pending_tool_entries({run, %{"outcomes" => outcomes} = frame}) do
     Enum.reduce(outcomes, [], fn {id, _}, rows ->

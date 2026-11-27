@@ -27,6 +27,8 @@ defmodule ExAgent.Test.ClusterChaos.History do
       body jsonb;
       authority jsonb;
       revision jsonb;
+      operation text;
+      timers jsonb;
     BEGIN
       IF starts_with(NEW.key, 'retention_subject:') THEN
         INSERT INTO chaos_history (entry) VALUES (
@@ -44,6 +46,15 @@ defmodule ExAgent.Test.ClusterChaos.History do
         IF NEW.continuation_header IS NOT NULL THEN
           SELECT (#{Segments.projection(@table, "NEW")})::jsonb INTO STRICT body;
           revision := body->'revision';
+          SELECT entry.value->>'operation' INTO operation
+          FROM jsonb_each(body->'receipts') AS entry
+          WHERE entry.value->'revision' = revision;
+          IF body #>> '{execution,state}' = 'pending' THEN
+            SELECT jsonb_object_agg(entry.key, entry.value #> '{outcome,data,wake_at}') INTO timers
+            FROM jsonb_each(body #> '{execution,effects}') AS entry
+            WHERE entry.value #>> '{outcome,data,kind}' = 'timer'
+              AND entry.value #>> '{outcome,status}' = 'deferred';
+          END IF;
           IF body #>> '{execution,state}' = 'claimed' THEN
             authority := body->'execution';
           END IF;
@@ -65,6 +76,8 @@ defmodule ExAgent.Test.ClusterChaos.History do
       INSERT INTO chaos_history (entry) VALUES (jsonb_build_object(
         'kind', 'store_write', 'key', NEW.key, 'subject', subject,
         'record_id', body->'record_id', 'revision', revision,
+        'operation', operation, 'state', body #>> '{execution,state}',
+        'store_time', body->'updated_at', 'timers', coalesce(timers, '{}'::jsonb),
         'segmented', NEW.segment_refs IS NOT NULL,
         'epoch', CASE WHEN authority IS NOT NULL THEN
           jsonb_build_array(authority->'owner_id', authority->'attempt_id', authority->'fence')
@@ -175,13 +188,17 @@ defmodule ExAgent.Test.ClusterChaos.History do
          :ok <- monotone_revisions(events),
          :ok <- exclusive_authority(events, calls),
          :ok <- writes_before_seal(events),
+         :ok <- timer_history(events),
          :ok <- unknown_usage(events, calls) do
       :ok
     end
   end
 
   defp unique_effects(events) do
-    writes = for %{"kind" => "effect", "stage" => "write"} = event <- events, do: event
+    writes =
+      for %{"kind" => "effect", "stage" => stage} = event <- events,
+          stage in ["write", "timer"],
+          do: event
 
     case Enum.find(writes, &(not is_binary(&1["effect_key"]) or &1["effect_key"] == "")) do
       nil ->
@@ -260,6 +277,75 @@ defmodule ExAgent.Test.ClusterChaos.History do
       :error -> false
     end
   end
+
+  defp timer_history(events) do
+    roots =
+      for %{"kind" => "store_write", "subject" => key, "key" => key, "record_id" => lifetime} =
+            event <- events,
+          is_binary(lifetime),
+          do: event
+
+    pairs =
+      roots
+      |> Enum.group_by(&{&1["subject"], &1["record_id"]})
+      |> Enum.flat_map(fn {lifetime, writes} ->
+        for {previous, %{"operation" => op} = next} <- Enum.zip([nil | writes], writes),
+            op in ["wake_timer", "supply_result"],
+            do: {lifetime, previous, next}
+      end)
+
+    deliveries = Enum.filter(events, &(&1["kind"] == "timer_delivery"))
+
+    with {:ok, {_, commits}} <-
+           Enum.reduce_while(pairs, {:ok, {MapSet.new(), %{}}}, &timer_commit/2),
+         :ok <-
+           deliveries
+           |> Enum.group_by(&timer_revision/1)
+           |> reject_group(:duplicate_timer_delivery, &(length(&1) > 1)) do
+      case Enum.find(deliveries, fn delivery ->
+             case commits[timer_revision(delivery)] do
+               nil -> true
+               seq -> seq >= delivery["seq"]
+             end
+           end) do
+        nil -> :ok
+        delivery -> {:error, {:unconfirmed_timer_delivery, delivery}}
+      end
+    end
+  end
+
+  defp timer_commit({lifetime, previous, next}, {:ok, {seen, commits}} = acc) do
+    before = (previous && previous["timers"]) || %{}
+    remaining = next["timers"] || %{}
+    removed = Map.drop(before, Map.keys(remaining))
+    operation = next["operation"]
+
+    case Map.to_list(removed) do
+      [] when operation == "supply_result" ->
+        {:cont, acc}
+
+      [{id, at}] when is_integer(at) ->
+        time = next["store_time"]
+        effect = {lifetime, id}
+        timely? = is_integer(time) and time >= at == (operation == "wake_timer")
+
+        if timely? and Map.delete(before, id) == remaining and not MapSet.member?(seen, effect) do
+          commits =
+            if operation == "wake_timer" and next["state"] == "ready",
+              do: Map.put(commits, timer_revision(next), next["seq"]),
+              else: commits
+
+          {:cont, {:ok, {MapSet.put(seen, effect), commits}}}
+        else
+          {:halt, {:error, {:invalid_timer_commit, next}}}
+        end
+
+      _ ->
+        {:halt, {:error, {:invalid_timer_commit, next}}}
+    end
+  end
+
+  defp timer_revision(event), do: {event["subject"], event["record_id"], event["revision"]}
 
   defp unknown_usage(events, calls) do
     bad =

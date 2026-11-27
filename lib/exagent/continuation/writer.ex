@@ -1752,7 +1752,7 @@ defmodule ExAgent.Continuation.Writer do
   # The callable returned `{:defer, ...}`: its effect is confirmed as deferred,
   # with no frame outcome, so the batch pauses and the call is never re-invoked.
   def handle_call({:tool_outcome, run, %{status: :deferred} = part}, _, s) do
-    {:ok, outcome} = Outcome.deferred(part.content["kind"], part.content["meta"])
+    {:ok, outcome} = Outcome.deferred(part.content)
 
     payload =
       worker(s, %{
