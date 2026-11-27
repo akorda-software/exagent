@@ -80,7 +80,7 @@ defmodule Mix.Tasks.Exagent.Eval do
 
     case format do
       "text" -> evaluate(opts, format, Process.group_leader())
-      _ -> machine_output(fn device -> evaluate(opts, format, device) end)
+      _ -> ExAgent.Mix.MachineOutput.run(fn device -> evaluate(opts, format, device) end)
     end
   rescue
     e ->
@@ -221,7 +221,7 @@ defmodule Mix.Tasks.Exagent.Eval do
 
   defp with_started_app(_, run) do
     start_app_on_stderr()
-    stderr_console(stdout_handlers(), run)
+    ExAgent.Mix.MachineOutput.with_stderr_console(run)
   end
 
   defp start_app_on_stderr do
@@ -273,45 +273,6 @@ defmodule Mix.Tasks.Exagent.Eval do
   end
 
   defp stderr_default(_), do: nil
-
-  defp machine_output(fun) do
-    device = Process.group_leader()
-    stderr = Process.whereis(:standard_error)
-
-    stderr_console(stdout_handlers(), fn ->
-      Process.group_leader(self(), stderr)
-
-      try do
-        fun.(device)
-      after
-        Process.group_leader(self(), device)
-        Logger.flush()
-      end
-    end)
-  end
-
-  defp stdout_handlers do
-    for %{module: :logger_std_h, config: %{type: :standard_io}} = handler <-
-          :logger.get_handler_config(),
-        do: handler
-  end
-
-  defp stderr_console([], run), do: run.()
-
-  defp stderr_console([%{id: id, module: module, config: config} = handler | rest], run) do
-    :ok = :logger.remove_handler(id)
-
-    try do
-      :ok =
-        :logger.add_handler(id, module, %{handler | config: %{config | type: :standard_error}})
-
-      stderr_console(rest, run)
-    after
-      Logger.flush()
-      _ = :logger.remove_handler(id)
-      :ok = :logger.add_handler(id, module, handler)
-    end
-  end
 
   defp fixture_error?(%{fixture: :not_written}), do: true
 

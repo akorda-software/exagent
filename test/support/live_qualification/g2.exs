@@ -57,6 +57,7 @@ end
 defmodule G2 do
   alias ExAgent.Message
   alias ExAgent.Message.{Response, Part}
+  alias ExAgent.Qualification.Probe
 
   def path(name),
     do: Path.join(System.get_env("G2_ARTIFACT_ROOT") || System.fetch_env!("G2_ROOT"), name)
@@ -121,22 +122,7 @@ defmodule G2 do
   end
 
   def tool(counter) do
-    ExAgent.Tool.new(
-      name: "record_marker",
-      description: "Record one synthetic marker and return its receipt.",
-      parameters_json_schema: %{
-        type: "object",
-        properties: %{marker: %{type: "string", enum: ["seven"]}},
-        required: ["marker"],
-        additionalProperties: false
-      },
-      takes_ctx: false,
-      max_retries: 0,
-      call: fn %{"marker" => "seven"} ->
-        Agent.update(counter, &(&1 + 1))
-        {:ok, "RECEIPT_SEVEN"}
-      end
-    )
+    Probe.marker_tool(fn _ -> Agent.update(counter, &(&1 + 1)) end)
   end
 
   def execute(agent, prompt, :sync), do: {ExAgent.run(agent, prompt), []}
@@ -203,8 +189,7 @@ defmodule G2 do
            if(System.get_env("G2_REQUIRE_REASONING") == "1",
              do:
                "First work out how many days a week has and write that number as one lowercase English word. Then call record_marker exactly once with that word as the marker. After receiving its tool result, reply with exactly the receipt returned by that tool. Do not call any tool again.",
-             else:
-               "Call record_marker exactly once with marker seven. After receiving its tool result, reply with exactly the receipt returned by that tool. Do not call any tool again."
+             else: Probe.tool_prompt()
            )}
 
         :ecto ->
@@ -416,7 +401,7 @@ defmodule G2 do
 
   def check(kind, {:ok, result}, effects) when kind != :length do
     responses = Enum.filter(result.messages, &match?(%Response{}, &1))
-    calls = Enum.flat_map(responses, &Response.tool_calls/1)
+    calls = Probe.calls(result.messages)
 
     common = %{
       normalized_usage: result.usage.accounting["quality"] == "normalized",
@@ -476,10 +461,7 @@ defmodule G2 do
           }
 
         :tools ->
-          returns =
-            result.messages
-            |> Enum.flat_map(& &1.parts)
-            |> Enum.filter(&match?(%Part.ToolReturn{}, &1))
+          returns = Probe.returns(result.messages)
 
           %{
             receipt_exact: String.trim(result.output) == "RECEIPT_SEVEN",

@@ -121,6 +121,56 @@ Exit 0 allows `warning`, `unverified` and missing optional packages. A
 `missing` required check or bad invocation exits nonzero. For a deployment
 that needs an optional feature, assert its specific row in CI.
 
+## Qualify a model endpoint
+
+Use the candidate `exagent.qualify` task from a compiled Mix project with
+ExAgent installed. It uses the model's automatic profile and the same ReqLLM
+credential configuration as `ExAgent.new(model: "provider:id")`.
+
+```sh
+mix exagent.qualify --model openai:gpt-4o-mini
+mix exagent.qualify --model openai:gpt-4o-mini --base-url http://localhost:8080/v1 --json --yes
+```
+
+Confirm the prompt to allow up to ten model requests. `--yes` grants
+the same consent for scripts. Use an endpoint you trust with the configured
+provider credentials. For an unauthenticated gateway that accepts a dummy
+key, give ReqLLM a placeholder for that invocation. The task starts ExAgent
+and its dependencies and sends synthetic prompts with local marker tools.
+For Bedrock and Vertex, configure the account and region in ReqLLM and
+leave `--base-url` unset. Stock derives the transport host from those settings.
+
+The matrix checks a tool round trip, two identical calls with distinct IDs
+in the same response, a streamed tool round trip, and a typed result. Typed
+output uses `:native` when the model declares support, `:tool` for the
+remaining tool models, and `:prompted` for text-only models. A short output
+limit tries to interrupt tool arguments. The check requires an envelope
+rejection or a length terminal after a visible tool delta, with zero tool
+executions. A length terminal during reasoning alone lacks that evidence.
+The cancellation check stops consuming a stream at its first provisional
+output and checks that one request was made without a tool execution.
+
+Each check is `pass`, `fail` or `not_applicable`. A tool probe can fail with
+`invalid_tool_arguments` if the endpoint sends a malformed or missing
+arguments envelope. `parallel_calls_collapsed` means the model round trip
+showed one call when the probe asked for two in the same response. Any
+required failure exits nonzero after printing the matrix. The usage row is
+optional and fails when ExAgent cannot see qualified input and output counts.
+
+`--json` prints a version 1 report with the model, profile, output mode,
+verdict, HTTP attempt count, request limit and cost ceiling. The `cases`
+array includes each check's ID, status, required flag, diagnostic code,
+request and effect counts, and available usage. Logs and confirmation go
+to stderr. The counter measures HTTP attempts started by Finch, including
+connections that fail. Unknown measurements are `null`.
+
+The cost ceiling covers the full request allowance at the installed
+catalogue's rates and token limits when those can bound the default
+endpoint's price. Custom endpoint and unavailable catalogue pricing yield
+an unknown ceiling. Cancellation may still incur a provider charge.
+The report stays local. Use the matrix for this model and endpoint's
+protocol behavior and use [Eval](testing.md) for application response quality.
+
 ## Common symptoms
 
 | Symptom | Inspect | Next action |

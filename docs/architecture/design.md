@@ -197,7 +197,7 @@ excepciones de API candidata cubiertas por esta garantía.
 | MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `MCP.Client.Tasks`, `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory`, `MCP.OAuth`, `:mrtr_approval`, `{:input, responses}`, `:mcp_input_required`, `supply_result/4`, `MCP.Client.snapshot/1`, `MCP.Snapshot` de supply_result |
 | Pruebas y evaluación | `Eval.Online` con su cola local | `Case`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Online.Durable`, `Eval.Report`, `Eval.Result`, `Eval.Scenario`, `Eval.Suite`, `Fixture`, `Testing`, `Eval.Simulator`, `Eval.Capture` |
 | Observabilidad | `Observability.BoundedProcessor`, `Observability.OpenTelemetry` | `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
-| Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval`, `mix exagent.catalog.lock`, `mix exagent.mcp.lock`, `mix exagent.eval.capture`, `mix exagent.gen.agent`, `mix exagent.gen.approvals`, opciones `--chat`, `--model`, `--auth` y `--scope` de la tarea de instalación |
+| Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval`, `mix exagent.catalog.lock`, `mix exagent.mcp.lock`, `mix exagent.eval.capture`, `mix exagent.gen.agent`, `mix exagent.gen.approvals`, `mix exagent.qualify`, opciones `--chat`, `--model`, `--auth` y `--scope` de la tarea de instalación |
 | Paquetes del checkout | — | `KinoExAgent`, `ExAgentAsh`, `mix exagent_ash.install` |
 | Evolución del Store | `Migration` | `Store.format_level/1`, `Store.finalize_format/2`, `mix exagent.upgrade` |
 | Seguimientos programados | — | `Tool.FollowUp`, `Jobs.Durable.FollowUps` |
@@ -925,6 +925,20 @@ La fila es opcional. Proyecta el ID canónico, el estado, la fecha y el reemplaz
 cuando constan, también si el perfil seleccionado falla su resolución.
 El resultado general conserva el dictamen de las comprobaciones
 obligatorias. Un modelo ajeno al catálogo carece de evidencia de retirada.
+
+`mix exagent.qualify` usa el perfil automático con ReqLLM stock y requiere
+consentimiento previo al IO de modelo. Los casos tienen prompts sintéticos,
+tools locales y un máximo común de diez peticiones. La matriz comprueba el
+viaje de una tool y de dos llamadas con argumentos idénticos, el stream con
+tool, la salida tipada, el rechazo de argumentos truncados antes del efecto,
+la cancelación al primer delta y el uso visible. La capacidad declarada
+decide qué filas aplican y el uso informado es una comprobación opcional.
+Se cuentan intentos HTTP de Finch y se informa de un techo estimado para el
+endpoint por defecto según las tarifas y límites del catálogo. La falta de
+evidencia deja el coste y las medidas afectados como desconocidos.
+Bedrock y Vertex derivan el host de la cuenta y la región en ReqLLM stock.
+La tarea rechaza un override de URL en esos dos proveedores antes del IO.
+[Guía](../guides/troubleshooting.md#qualify-a-model-endpoint)
 
 `model.catalogue` muestra la versión instalada de LLMDB y cuándo se generó su
 snapshot local. La edad usa días UTC y el aviso es opcional. El umbral por
@@ -4230,6 +4244,24 @@ Reabrir uno exige una entrada en el registro de decisiones.
   una aprobación en ETS y PostgreSQL privado y Doctor distingue el perfil
   de la cualificación del modelo. Queda pendiente la prueba con servicios
   de inferencia reales. [Migración](../guides/migration.md#use-tools-on-more-chat-completions-providers)
+
+### 2026-11-27 — Cualificación de endpoints desde Mix (Q5)
+
+- Doctor resuelve la configuración local. Para comprobar el endpoint
+  desplegado hacía falta copiar un arnés fuera del paquete.
+- La tarea candidata `mix exagent.qualify` pide consentimiento o
+  `--yes` antes de enviar. Usa siete casos con los perfiles declarados y
+  el gate R1.2 vigente. Una fila obligatoria fallida produce un exit
+  distinto de cero. El JSON v1 conserva los códigos diagnósticos,
+  contadores y uso cualificado sin cuerpos ni credenciales.
+- La estimación acota el conjunto de peticiones a tarifas y límites del
+  catálogo, con coste desconocido para un endpoint personalizado. La
+  cancelación confirma la salida del consumidor de stream. La facturación
+  del proveedor queda fuera del alcance del recibo.
+- Las pruebas usan loopback de Responses, Messages y OpenRouter Chat,
+  con negativos de argumentos truncados y reducción de dos llamadas a
+  una. El comando se añade sin migración de datos o configuración.
+  [Guía](../guides/troubleshooting.md#qualify-a-model-endpoint)
 
 ### 2026-11-27 — Pausas de hijos en el inspector (ola 40, P3)
 

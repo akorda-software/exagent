@@ -25,6 +25,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   [Setup](guides/getting-started.md#generate-an-approvals-inbox) ·
   [Migration](guides/migration.md#enable-a-separate-reviewer-for-generated-chat)
 
+- Candidate `mix exagent.qualify` checks the deployed model's tool
+  round trips, streaming, typed output, truncated arguments, cancellation
+  and usage with stock ReqLLM. The task asks for consent before model IO
+  and reports HTTP attempts and an estimated cost ceiling in text or JSON.
+  Run it in your Mix project after upgrading.
+  [Usage](guides/troubleshooting.md#qualify-a-model-endpoint)
+
 - The chat, background agent and approvals generators can load temporary
   Igniter through the `igniter_new` archive after `igniter.install --chat`.
   The commands retain the host's ExAgent dependency source.

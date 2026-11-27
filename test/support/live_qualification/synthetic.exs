@@ -1,11 +1,14 @@
 System.put_env("G2_LOAD_ONLY", "1")
 root = System.fetch_env!("G2_ROOT")
 Code.require_file("g2.exs", System.get_env("G2_HARNESS_SOURCE") || root)
+Code.require_file("wire.exs", __DIR__)
 artifact = Path.join(root, System.get_env("G2_SYNTHETIC_NAME") || "synthetic-historical")
 File.mkdir_p!(artifact)
 System.put_env("G2_ARTIFACT_ROOT", artifact)
 
 defmodule G2.TCP do
+  alias ExAgent.Test.QualificationWire
+
   def request(socket, bytes \\ "") do
     case :binary.split(bytes, "\r\n\r\n") do
       [headers, body] ->
@@ -25,125 +28,16 @@ defmodule G2.TCP do
     end
   end
 
-  def frame(delta, finish \\ nil) do
-    "data: " <>
-      Jason.encode!(%{
-        id: "synthetic-response",
-        model: System.get_env("G2_REQUESTED_MODEL") || "openai/gpt-4o-mini",
-        choices: [%{index: 0, delta: delta, finish_reason: finish}],
-        usage: %{prompt_tokens: 20, completion_tokens: 10, total_tokens: 30}
-      }) <> "\n\n"
-  end
+  def wire(payload, %{responses: _} = spec),
+    do: QualificationWire.render(payload, spec, "gpt-6-luna")
 
-  def call(name, args, id) do
-    f = if args == :absent, do: %{name: name}, else: %{name: name, arguments: args}
-    %{index: 0, id: id, type: "function", function: f}
-  end
-
-  def wire(payload, %{responses: items, id: id}) do
-    response = %{
-      "id" => id,
-      "object" => "response",
-      "model" => "gpt-6-luna",
-      "status" => "completed",
-      "output" => items,
-      "usage" => %{"input_tokens" => 20, "output_tokens" => 10, "total_tokens" => 30}
-    }
-
-    if payload["stream"] do
-      created = %{"id" => id, "object" => "response", "status" => "in_progress"}
-
-      frames = [
-        sse("response.created", %{"response" => created}),
-        Enum.with_index(items, &responses_item/2),
-        sse("response.completed", %{"response" => response})
-      ]
-
-      {"text/event-stream", IO.iodata_to_binary(frames)}
-    else
-      {"application/json", Jason.encode!(response)}
-    end
-  end
-
-  def wire(payload, spec) do
-    finish = Map.get(spec, :finish, "tool_calls")
-
-    if payload["stream"] do
-      data =
-        if Map.has_key?(spec, :text) do
-          frame(%{content: spec.text})
-        else
-          json = spec.json
-
-          {initial, rest} =
-            case Map.get(spec, :start, :name) do
-              :name -> {:absent, json}
-              :empty -> {"", json}
-              :prefix -> {String.slice(json, 0, 1), String.slice(json, 1..-1//1)}
-              :full -> {json, ""}
-              :whitespace -> {json, " \n\t"}
-              :suffix -> {json, "!"}
-              :none -> {:absent, ""}
-            end
-
-          frame(%{tool_calls: [call(spec.name, initial, Map.get(spec, :id, "call-g2"))]}) <>
-            Enum.map_join(String.codepoints(rest), fn part ->
-              frame(%{tool_calls: [%{index: 0, function: %{arguments: part}}]})
-            end)
-        end
-
-      terminal = if finish, do: frame(%{}, finish) <> "data: [DONE]\n\n", else: ""
-      {"text/event-stream", data <> terminal}
-    else
-      message =
-        if Map.has_key?(spec, :text),
-          do: %{role: "assistant", content: spec.text},
-          else: %{
-            role: "assistant",
-            content: nil,
-            tool_calls: [
-              Map.delete(call(spec.name, spec.json, Map.get(spec, :id, "call-g2")), :index)
-            ]
-          }
-
-      message = Map.merge(message, Map.get(spec, :message_extra, %{}))
-
-      {"application/json",
-       Jason.encode!(%{
-         id: "synthetic-response",
-         model: System.get_env("G2_REQUESTED_MODEL") || "openai/gpt-4o-mini",
-         choices: [%{index: 0, message: message, finish_reason: finish}],
-         usage: %{prompt_tokens: 20, completion_tokens: 10, total_tokens: 30}
-       })}
-    end
-  end
-
-  defp responses_item(%{"type" => "function_call"} = item, index) do
-    sse("response.output_item.done", %{"output_index" => index, "item" => item})
-  end
-
-  defp responses_item(%{"content" => [%{"text" => text}]} = item, index) do
-    {head, tail} = String.split_at(text, div(String.length(text), 2))
-
-    [
-      sse("response.output_item.added", %{
-        "output_index" => index,
-        "item" => %{item | "content" => [], "status" => "in_progress"}
-      }),
-      Enum.map([head, tail], fn fragment ->
-        sse("response.output_text.delta", %{
-          "item_id" => item["id"],
-          "output_index" => index,
-          "content_index" => 0,
-          "delta" => fragment
-        })
-      end),
-      sse("response.output_item.done", %{"output_index" => index, "item" => item})
-    ]
-  end
-
-  defp sse(type, data),
-    do: "event: #{type}\ndata: #{Jason.encode!(Map.put(data, "type", type))}\n\n"
+  def wire(payload, spec),
+    do:
+      QualificationWire.render(
+        payload,
+        spec,
+        System.get_env("G2_REQUESTED_MODEL") || "openai/gpt-4o-mini"
+      )
 
   defp assistant(id, phase, text) do
     %{
