@@ -2,7 +2,7 @@ defmodule <%= @host %>.Agents do
   @moduledoc "Host authority and configuration for ExAgent conversations."
   def repo, do: <%= @repo %>
   def pubsub, do: {ExAgent.PubSub.Phoenix, <%= @bus %>}
-  def store(ns), do: ExAgent.Store.scoped(<%= if @repo == "nil", do: ":ets", else: "{ExAgent.Store.Postgres, {#{@repo}, table: #{@table}}}" %>, ns)
+  def store(ns), do: ExAgent.Store.scoped(<%= @store %>, ns)
   defp chat, do: Application.fetch_env!(:<%= @app %>, :exagent_chat)
   def namespace(scope), do: chat().namespace(scope)
   def run_options(ns, phase), do: chat_hook(:run_options, [ns, phase], [])
@@ -56,9 +56,6 @@ defmodule <%= @host %>.Agents do
           else: {:error, {:definition_unavailable, call.definition}}
     end
   end
-
-  def supply_input(scope, key, call, supplied),
-    do: <%= @host %>.Agents.Chat.supply_input(scope, key, call, supplied)
 
   defp chat_hook(fun, args, default) do
     module = Code.ensure_loaded!(chat())

@@ -63,6 +63,7 @@ def qualify(args, root):
         command("unknown-repo", ["mix", "exagent.install", "--repo", "Unknown.Repo", "--yes"],
                 expected=1, diagnostic="Unknown Ecto Repo: Unknown.Repo")
         command("install", ["mix", "exagent.install", "--yes"])
+        command("compile-install", ["mix", "compile", "--warnings-as-errors"])
         directories = ("config", "lib", "test", "priv")
         installed = work / "installed"
         for directory in directories:
@@ -85,7 +86,8 @@ def qualify(args, root):
                 raise ValueError(f"{variant} paths differ: missing={missing}, misplaced={misplaced}")
 
         def exercise(suffix="", no_auth=False):
-            for name in ("admission_remount_test.exs", "stream_replay_test.exs", "input_pause_test.exs"):
+            for name in ("admission_remount_test.exs", "chat_timeout_test.exs",
+                         "stream_replay_test.exs", "input_pause_test.exs"):
                 test = root / "test/support/framework_integrations" / (name + ".source")
                 source = rename_host(test.read_text())
                 if no_auth:
@@ -122,6 +124,11 @@ def qualify(args, root):
         command("postgres-start", [pg / "pg_ctl", "-D", data, "-l", work / "postgres.log", "-w",
                                    "-o", "-c listen_addresses='' -c unix_socket_directories=. -c unix_socket_permissions=0700", "start"])
         exercise()
+        command("doctor-store-recovery", ["mix", "exagent.doctor", "--check-store", "--check-recovery"])
+        doctor = (work / "doctor-store-recovery.log").read_text()
+        for row in ("[ok] store.postgres", "[ok] store.recovery", "[unverified] runtime.conversations"):
+            if row not in doctor:
+                raise ValueError(f"Doctor did not report {row!r}")
 
         for directory in directories:
             shutil.rmtree(consumer / directory)

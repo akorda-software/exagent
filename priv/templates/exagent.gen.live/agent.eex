@@ -6,8 +6,8 @@ defmodule <%= @host %>.Agents.Chat do
 
   @default_model <%= @model %>
   # Advance the policy reference when the behavior of a named callback changes.
-  @policy %{"id" => "chat-policy", "version" => "2"}
-  @model_ref %{"id" => "chat-model", "version" => "2"}
+  @policy %{"id" => "chat-policy", "version" => "1"}
+  @model_ref %{"id" => "chat-model", "version" => "1"}
   <%= if @auth do %>
   def namespace(%<%= @scope %>{user: %{id: id}}) when is_integer(id) or is_binary(id), do: "user/" <> to_string(id)
   <% else %>
@@ -21,7 +21,7 @@ defmodule <%= @host %>.Agents.Chat do
 
   def agent(_namespace) do
     ExAgent.new(model: Application.get_env(:<%= @app %>, :chat_model, @default_model),
-      tools: [review_note_v2()])
+      tools: [review_note()])
   end
 
   # Resolve trusted runtime dependencies here for both the LiveView and Oban.
@@ -30,15 +30,13 @@ defmodule <%= @host %>.Agents.Chat do
   # Return :ok to admit a fresh prompt. Run any remote classification here.
   def admit_prompt(_scope, _key, _prompt), do: :ok
 
-  defp review_note(version) do
-    schema = %{"type" => "object", "properties" => %{"note" => %{"type" => "string"}}, "required" => ["note"]}
-    schema = if version == 2, do: Map.put(schema, "additionalProperties", false), else: schema
+  defp review_note do
+    schema = %{"type" => "object", "properties" => %{"note" => %{"type" => "string"}},
+      "required" => ["note"], "additionalProperties" => false}
     Tool.new(name: "review_note", requires_approval: true, description: "Return a note after approval",
       parameters_json_schema: schema, call: &return_note/2)
   end
 
-  defp review_note_v1, do: review_note(1)
-  defp review_note_v2, do: review_note(2)
   defp return_note(_, %{"note" => note}), do: {:ok, note}
 
   def continuation, do: continuation(nil, agent(nil))
@@ -49,19 +47,8 @@ defmodule <%= @host %>.Agents.Chat do
   end
 
   def catalog(namespace, active) do
-    # Keep the previous tool, model and codec while its records are in use.
-    previous = ExAgent.new(model: Application.get_env(:<%= @app %>, :chat_previous_model, @default_model),
-      tools: [review_note_v1()])
-    codec = Application.get_env(:<%= @app %>, :chat_previous_codec, default_codec(previous.model))
-    {:ok, previous_binding} = Catalog.legacy_generated_binding("chat", previous, "1", codec)
     active_binding = binding(namespace, active)
-    legacy = %{"id" => "chat", "version" => "1"}
-
-    Catalog.new([
-      {active_binding.definition, active, active_binding},
-      {previous_binding.definition, previous, previous_binding},
-      {legacy, previous, %{previous_binding | definition: legacy, policy: legacy, model_ref: legacy}}
-    ])
+    Catalog.new([{active_binding.definition, active, active_binding}])
   end
 
   def catalog_lock do
@@ -91,7 +78,7 @@ defmodule <%= @host %>.Agents.Chat do
     do: {:ok, %{model | index: index}}
 
   def authorize(:system, operation, %{id: id, record: %{"key" => [namespace, "agent", id]}})
-      when operation in [:recover, :cancel, :retry_effect, :reconcile_tool, :resume] do
+      when operation in [:recover, :cancel, :retry_effect, :reconcile_tool, :resume, :wake_timer] do
     with {:ok, id} <- Ecto.UUID.cast(id),
          %Conversation{} <- Repo.get_by(Conversation, id: id, owner_id: namespace) do
       {:ok, "exagent-recovery"}

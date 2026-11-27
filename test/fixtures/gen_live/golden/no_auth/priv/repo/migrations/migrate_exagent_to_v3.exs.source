@@ -2,5 +2,5 @@ defmodule ChatHost.Repo.Migrations.MigrateExagentToV3 do
   use Ecto.Migration
 
   def up, do: ExAgent.Migration.up(version: 3)
-  def down, do: ExAgent.Migration.down(version: 2)
+  def down, do: ExAgent.Migration.down(version: 0)
 end

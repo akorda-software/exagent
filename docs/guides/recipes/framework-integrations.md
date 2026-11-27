@@ -5,7 +5,8 @@
 In a Phoenix 1.8 application with PostgreSQL, install Igniter in development
 and add the ExAgent dependency. Configure Oban on the same Repo. Generate
 authentication with `mix phx.gen.auth Accounts User users --live` if the app needs it. Then run
-`mix exagent.install`, `mix exagent.gen.live Chat` and `mix ecto.migrate`.
+`mix exagent.install`, `mix exagent.gen.live Chat`, `mix exagent.catalog.lock`
+and `mix ecto.migrate`.
 The authenticated routes live under `/chat`. Run the generated tests with
 `mix test` and configure the selected provider before starting a real chat.
 
@@ -38,11 +39,16 @@ this variant in production requires the host setting
 
 The generated code belongs to the application. The chat derives its definition
 reference from the tool contracts, model binding and definition revision.
+The fresh catalogue contains the active definition.
 Keep the previous factory and binding in `catalog/2` when deploying a change.
 Bump the revision for changes to callable, instruction, policy or codec
 behavior. Preserve the old model and codec when changing provider settings.
-The generated catalogue includes the original fixed version and the first
-derived version. [Deploy with open continuations](../durability-and-approvals.md#deploy-with-open-continuations)
+For upgrades from the original open-schema `review_note` demo, retain the
+fixed and first derived references until their records can be retired.
+[Keep legacy chat definitions](../migration.md#lock-durable-agent-definitions-before-deployment)
+
+While replacing the demo tool, run `mix test --exclude exagent_demo_tool`.
+Adapt or remove the tagged tests and update the catalog lock for the new definition.
 
 A lost admission
 reply carries the request ID. Keep the original admission key and suppress
@@ -201,8 +207,11 @@ replica. [Rolling deployment](continuation-jobs.md#during-a-rolling-deployment)
 After applying the unified PostgreSQL migration, add one Recovery worker per
 replica below the Repo and Oban. The generated chat authorizer grants
 `:system` the recovery operations for stored conversations in the
-corresponding owner namespace. Supply the list from the host's trusted tenant
-inventory and opt in only for definitions that can resume from the checkpoint.
+corresponding owner namespace. Its operation guard includes `:wake_timer`
+to settle due timers after the owner stops, and `:resume` to dispatch the
+ready revision. Add `:wake_timer` to the same authorized scope in older
+generated modules. Supply namespaces from the host's trusted tenant inventory
+and opt in only for definitions that can resume from the checkpoint.
 
 ```elixir
 {ExAgent.Continuation.Recovery,

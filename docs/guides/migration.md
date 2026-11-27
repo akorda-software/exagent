@@ -17,8 +17,9 @@ share a Store format level, use the procedure below.
 ### Upgrade PostgreSQL and roll out a Store format level
 
 `mix exagent.install` generates one pinned Ecto migration for a new PostgreSQL
-host. On an existing host, keep the migrations it already owns and use the
-same Repo and snapshot table with `mix exagent.upgrade`. The task requires the
+host. Its rollback targets version 0 and removes empty ExAgent tables
+created by that installation. On an existing host, keep the applied migrations
+and use the same Repo and snapshot table with `mix exagent.upgrade`. The task requires the
 same optional Igniter dependency as the installer and is safe to repeat.
 
 ```bash
@@ -46,7 +47,7 @@ Version 3 adds the pending timer index to each enrolled Store. Oban and host
 application tables use their own migrations.
 If SQL 6 reports a missing lease projection, use the
 [header backfill](#postgresql-continuation-run-headers) before retrying.
-Run Doctor with `--check-store` against the running Repo. `store.migration`
+Run Doctor with `--check-store` against the configured Repo. `store.migration`
 reports the applied and pending schema versions, and `store.format` reports the
 current write level and the binary's reader level. The schema version and
 the Store format level advance independently.
@@ -1568,6 +1569,17 @@ to finish running turns and confirm queued cancellations.
 [Generated chat configuration](recipes/framework-integrations.md#resume-recovered-conversations) ·
 [Drain setup](runtime-and-events.md#drain-a-conversation-manager)
 
+### Update a generated Phoenix chat
+
+Add `:wake_timer` to the system authorizer's owner-scoped operation guard.
+Copy the updated LiveView controls to display timer deadlines and disable
+sending while a continuation is paused. If replacing the base `Agents`
+scaffold, route LiveView input to `Agents.Chat.supply_input/4`.
+Keep existing migrations and deployed catalog entries. Configure Doctor
+with the same Repo and Store table used by the host.
+[Catalog upgrades](#lock-durable-agent-definitions-before-deployment) ·
+[Doctor configuration](troubleshooting.md#inspect-an-installation)
+
 ### Index PostgreSQL recovery candidates
 
 The unified migration builds the SQL 6 index scanned by
@@ -1666,15 +1678,13 @@ values through the explicit policy or model reference.
 
 For an existing generated chat, keep the previous agent, tool behavior,
 model and codec with the exact references from the deployed configuration.
-The new template includes the stock open-schema `review_note` definition
-under both the original `chat/1` reference and the earlier derived reference.
-Its active definition closes the tool's object schema. Set
-`:chat_previous_model` and `:chat_previous_codec` to the original values
-if they were overridden. Retain explicit entries for customized tools,
-instructions or revisions. `Catalog.legacy_generated_binding/4` rebuilds
-the earlier derived reference with the original definition ID, agent,
-revision and codec. Update the host-owned modules and the
-`:exagent_catalog_lock` configuration from the new generator output.
+If records use the original open-schema `review_note`, retain its
+`review_note_v1` factory, model and codec in your host. Use `Catalog.legacy_generated_binding("chat",
+previous_agent, "1", previous_codec)` for the earlier derived binding. For the
+original fixed reference, add `%{"id" => "chat", "version" => "1"}` as the
+entry's definition, policy and model reference. Keep explicit entries for
+any deployed customizations. Keep the deployed policy revision, such as
+`"2"` for the closed object schema. Use a new revision for changed behavior.
 
 Run `mix exagent.catalog.lock` on a checkout that serves the deployed
 definition before making changes. Commit `priv/exagent/catalog.lock` with

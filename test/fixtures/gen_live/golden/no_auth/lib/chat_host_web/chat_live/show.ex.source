@@ -290,12 +290,35 @@ defmodule ChatHostWeb.ChatLive.Show do
     socket |> assign(:cancellation, nil) |> push_event("cancellation-settled", %{token: token})
   end
 
-  defp turn_status(:queued, nil), do: "Queued"
-  defp turn_status(:queued, _), do: "Waiting for recovery"
-  defp turn_status(:running, _), do: "Running"
-  defp turn_status(:paused, _), do: "Awaiting review or resume"
-  defp turn_status(:blocked, _), do: "Blocked"
-  defp turn_status(:cancellation_unconfirmed, _), do: "Cancellation unconfirmed"
+  defp send_ready?(%{admission_ready?: ready?, uncertain_id: uncertain_id, view: view}) do
+    ready? and is_nil(uncertain_id) and is_binary(view.emitter_id) and is_nil(view.blocked) and
+      not awaiting_continuation?(view)
+  end
+
+  defp awaiting_continuation?(view) do
+    view.status in [:paused, :reset_required] or Enum.any?(view.turns, &(&1.status == :paused))
+  end
+
+  defp turn_status(:queued, %{blocked: blocked}, _) when not is_nil(blocked),
+    do: "Waiting for recovery"
+
+  defp turn_status(:queued, _view, [_ | _]), do: "Waiting behind the timer"
+
+  defp turn_status(:queued, view, _),
+    do: if(awaiting_continuation?(view), do: "Waiting for the pending turn", else: "Queued")
+
+  defp turn_status(:running, _, _), do: "Running"
+  defp turn_status(:paused, _view, [_ | _]), do: "Waiting for timer"
+  defp turn_status(:paused, _, _), do: "Awaiting review or resume"
+  defp turn_status(:blocked, _, _), do: "Blocked"
+  defp turn_status(:cancellation_unconfirmed, _, _), do: "Cancellation unconfirmed"
+
+  defp timer_deadline(wake_at) do
+    case DateTime.from_unix(wake_at, :millisecond) do
+      {:ok, utc} -> DateTime.to_iso8601(utc)
+      {:error, :invalid_unix_time} -> "#{wake_at} ms since the Unix epoch"
+    end
+  end
 
   defp blocked_message(:checkpoint), do: "An operator can confirm the pending checkpoint."
 
@@ -346,23 +369,14 @@ defmodule ChatHostWeb.ChatLive.Show do
     end
   end
 
-  def handle_event(
-        "prepare-admission",
-        _,
-        %{
-          assigns: %{
-            admission_ready?: true,
-            uncertain_id: nil,
-            view: %{emitter_id: emitter, blocked: nil}
-          }
-        } = socket
-      )
-      when is_binary(emitter) do
-    key = Server.new_admission_key()
-    {:reply, %{admission: admission_params(key)}, assign(socket, :prepared_admission, key)}
+  def handle_event("prepare-admission", _, socket) do
+    if send_ready?(socket.assigns) do
+      key = Server.new_admission_key()
+      {:reply, %{admission: admission_params(key)}, assign(socket, :prepared_admission, key)}
+    else
+      {:reply, %{}, socket}
+    end
   end
-
-  def handle_event("prepare-admission", _, socket), do: {:reply, %{}, socket}
 
   def handle_event(
         "send",
@@ -372,15 +386,21 @@ defmodule ChatHostWeb.ChatLive.Show do
             admission_ready?: true,
             uncertain_id: nil,
             prepared_admission: key,
-            view: %{emitter_id: emitter, blocked: blocked}
+            view: %{emitter_id: emitter}
           }
         } = socket
       )
       when is_binary(emitter) and not is_nil(key) do
     case restore_admission(params) do
-      {id, ^key} when is_nil(blocked) -> {:noreply, send_prompt(socket, key, id, text)}
-      {_, ^key} -> {:noreply, settle_admission(socket, key)}
-      _ -> {:noreply, socket}
+      {id, ^key} ->
+        {:noreply,
+         if(send_ready?(socket.assigns),
+           do: send_prompt(socket, key, id, text),
+           else: settle_admission(socket, key)
+         )}
+
+      _ ->
+        {:noreply, socket}
     end
   end
 
@@ -482,7 +502,8 @@ defmodule ChatHostWeb.ChatLive.Show do
   def handle_event("supply-input", %{"deferral" => id} = params, socket) do
     with {call, forms} <- Map.get(input_requests(socket), id),
          {:ok, supplied} <- input_answer(call, forms, params),
-         {:ok, _} <- Agents.supply_input(socket.assigns.scope, socket.assigns.key, call, supplied) do
+         {:ok, _} <-
+           Agents.Chat.supply_input(socket.assigns.scope, socket.assigns.key, call, supplied) do
       {:noreply, pending(socket)}
     else
       _ ->
@@ -645,7 +666,9 @@ defmodule ChatHostWeb.ChatLive.Show do
     assigns =
       assign(assigns,
         draft: ChatView.draft(assigns.view),
-        commentary: ChatView.draft(assigns.view, :commentary)
+        commentary: ChatView.draft(assigns.view, :commentary),
+        timers: Enum.filter(assigns.view.deferrals, &(&1.kind == :timer)),
+        send_ready?: send_ready?(assigns)
       )
 
     ~H"""
@@ -670,7 +693,12 @@ defmodule ChatHostWeb.ChatLive.Show do
       <button :if={@view.blocked} type="button" phx-click="check-recovery">Check recovery</button>
       <ul :if={@view.turns != []} id="turns" aria-label="Current and queued turns">
         <li :for={turn <- @view.turns} id={"turn-" <> turn.run_id} data-status={turn.status}>
-          <span>{turn_status(turn.status, @view.blocked)}</span>
+          <span>{turn_status(turn.status, @view, @timers)}</span>
+          <ul :if={turn.status == :paused and @timers != []}>
+            <li :for={call <- @timers} id={"deferral-" <> call.id} role="status" data-wake-at={call.wake_at}>
+              {call.tool} · {timer_deadline(call.wake_at)}
+            </li>
+          </ul>
           <button :if={turn.status != :blocked or @view.blocked == :lease} type="button" phx-click="prepare-cancellation" phx-value-run_id={turn.run_id}>Cancel turn</button>
         </li>
       </ul>
@@ -682,7 +710,7 @@ defmodule ChatHostWeb.ChatLive.Show do
       <button :if={@uncertain_id} phx-click="check-admission">Check admission</button>
       <form id="prompt" method="post" phx-hook=".Admission" data-conversation={elem(@key, 1)}>
         <label>Message <input name="prompt" required /></label>
-        <button type="submit" disabled={!@admission_ready? or @uncertain_id != nil or @view.emitter_id == nil or @view.blocked != nil}>Send</button>
+        <button type="submit" disabled={!@send_ready?}>Send</button>
       </form>
       <script :type={Phoenix.LiveView.ColocatedHook} name=".Admission">
         const encode = ({unconfirmed, expires}) => JSON.stringify([unconfirmed, expires]);
@@ -792,11 +820,8 @@ defmodule ChatHostWeb.ChatLive.Show do
         <button name="action" value="deny">Deny</button>
         <button :if={:edit in request.decisions} name="action" value="edit">Approve edited arguments</button>
       </form>
-      <section :for={call <- @view.deferrals} id={"deferral-" <> call.id}>
+      <section :for={call <- @view.deferrals} :if={call.kind != :timer} id={"deferral-" <> call.id}>
         <p :if={call.kind == :external} role="status">Waiting for the result from {call.tool}.</p>
-        <p :if={call.kind == :timer} role="status" data-wake-at={Map.get(call, :wake_at)}>
-          Waiting for the timer from {call.tool}.
-        </p>
         <p :if={call.kind == :input and !Map.has_key?(@input_forms, call.id)} role="status">
           Waiting for input for {call.tool}. The host can review this request.
         </p>

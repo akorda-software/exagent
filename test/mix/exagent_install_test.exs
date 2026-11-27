@@ -35,6 +35,15 @@ defmodule ExAgent.InstallTest do
       initial = test_project(app_name: :chat_host, files: skeleton())
       installed = initial |> compose_task("exagent.install", []) |> apply_igniter!()
       installed |> compose_task("exagent.install", []) |> assert_unchanged()
+      config = installed.assigns.test_files["config/config.exs"]
+      assert config =~ "exagent_doctor:"
+
+      assert config =~
+               ~s|store: {ExAgent.Store.Postgres, {ChatHost.Repo, table: "exagent_snapshots"}}|
+
+      assert config =~ "conversations: ChatHost.Agents.Conversations"
+      refute installed.assigns.test_files["lib/chat_host/agents.ex"] =~ "Agents.Chat"
+
       generated = installed |> compose_task("exagent.gen.live", opts) |> apply_igniter!()
       generated |> compose_task("exagent.gen.live", opts) |> assert_unchanged()
       root = Path.join([@fixtures, "gen_live/golden", to_string(@variant)])
@@ -62,6 +71,11 @@ defmodule ExAgent.InstallTest do
       refute show =~ "Server.events_since("
       refute show =~ "new_messages:"
       assert map_size(files) >= 12
+
+      agent = Map.fetch!(files, "lib/chat_host/agents/chat.ex.source")
+      assert agent =~ ~s|@policy %{"id" => "chat-policy", "version" => "1"}|
+      refute agent =~ "review_note_v1"
+      refute agent =~ "legacy_generated_binding"
 
       if System.get_env("EXAGENT_UPDATE_GOLDEN") == "1" do
         for {name, content} <- files do
@@ -222,9 +236,10 @@ defmodule ExAgent.InstallTest do
 
     installed = project |> compose_task("exagent.install", [])
     assert Enum.any?(installed.warnings, &String.contains?(&1, "ephemeral"))
+    installed = apply_igniter!(installed)
+    assert installed.assigns.test_files["config/config.exs"] =~ "store: :ets"
 
     installed
-    |> apply_igniter!()
     |> compose_task("exagent.gen.live", ["Chat"])
     |> assert_has_issue("Chat requires a PostgreSQL Repo")
   end
@@ -258,7 +273,7 @@ defmodule ExAgent.InstallTest do
 
     verify_calls!(Code.string_to_quoted!(migration))
     assert migration =~ "ExAgent.Migration.up(version: 3"
-    assert migration =~ "ExAgent.Migration.down(version: 2"
+    assert migration =~ "ExAgent.Migration.down(version: 0"
     installed |> compose_task("exagent.upgrade", []) |> assert_unchanged()
   end
 

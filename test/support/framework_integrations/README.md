@@ -14,8 +14,9 @@ with modules under `SupportSaaS`. It checks the generated paths against
 the host layout, exercises failed CLI commands and reruns generation to
 check idempotence. It regenerates a removed Show module in the existing host.
 It compiles and exercises both auth variants with `--model test` and private
-PostgreSQL. Both run the compiled admission hook, lost-ack remount, narration
-and accepted transcript replay. The local variant also checks the production
+PostgreSQL. Both run the compiled admission hook, the admission and demand
+read timeouts, lost-ack remount, narration and accepted transcript replay.
+The local variant also checks the production
 guard.
 Inspect command logs, generated file hashes and cleanup in `report.json`.
 Dependency preparation needs package access. No model endpoint is involved.

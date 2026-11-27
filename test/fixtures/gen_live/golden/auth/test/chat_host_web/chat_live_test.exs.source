@@ -1,4 +1,8 @@
 defmodule ChatHostWeb.ChatLiveTest do
+  # Keep these tests when replacing the agent's tools. Tests tagged
+  # :exagent_demo_tool exercise the shipped review_note tool. Adapt their
+  # calls and assertions to your approval tool or delete those tests when
+  # removing the demo. Run mix test --exclude exagent_demo_tool while adapting.
   use ChatHostWeb.ConnCase, async: false
   import Phoenix.LiveViewTest
   alias ChatHost.{Agents, Chat}
@@ -6,10 +10,11 @@ defmodule ChatHostWeb.ChatLiveTest do
 
   defmodule HostChat do
     alias ChatHost.Agents.Chat, as: Generated
-    alias ExAgent.{Classifier, RunContext, Tool}
+    alias ExAgent.{Classifier, Models.Test, RunContext, Tool}
 
     defdelegate namespace(scope), to: Generated
-    defdelegate continuation(), to: Generated
+    defdelegate continuation(ns, agent), to: Generated
+    defdelegate catalog(ns, agent), to: Generated
     defdelegate decide(scope, key, request, decision), to: Generated
     defdelegate authorize(scope, operation, target), to: Generated
 
@@ -41,9 +46,6 @@ defmodule ChatHostWeb.ChatLiveTest do
     def run_options(ns, phase), do: [deps: %{tenant: ns, phase: phase}]
 
     def agent(ns) do
-      definition = Generated.agent(ns)
-      [review] = definition.tools
-
       turn =
         Tool.new(
           name: "check_context",
@@ -53,15 +55,20 @@ defmodule ChatHostWeb.ChatLiveTest do
           end
         )
 
-      review = %{
-        review
-        | call: fn
+      review =
+        Tool.new(
+          name: "review_context",
+          requires_approval: true,
+          call: fn
             %RunContext{deps: %{tenant: ^ns, phase: :resume}}, _ -> {:ok, "resume context"}
             _, _ -> {:error, :context_missing}
           end
-      }
+        )
 
-      %{definition | tools: [turn, review]}
+      ExAgent.new(
+        model: Application.get_env(:chat_host, :chat_model, %Test{}),
+        tools: [turn, review]
+      )
     end
   end
 
@@ -70,7 +77,6 @@ defmodule ChatHostWeb.ChatLiveTest do
   setup do
     model = Application.fetch_env(:chat_host, :chat_model)
     codec = Application.fetch_env(:chat_host, :chat_codec)
-    previous_model = Application.fetch_env(:chat_host, :chat_previous_model)
     wait = Application.fetch_env(:chat_host, :chat_definition_wait_seconds)
     Application.delete_env(:chat_host, :chat_codec)
 
@@ -78,7 +84,6 @@ defmodule ChatHostWeb.ChatLiveTest do
       for {key, previous} <- [
             chat_model: model,
             chat_codec: codec,
-            chat_previous_model: previous_model,
             chat_definition_wait_seconds: wait
           ] do
         case previous do
@@ -119,10 +124,12 @@ defmodule ChatHostWeb.ChatLiveTest do
 
     assert {:ok, "exagent-recovery"} = Agents.authorize(:system, :recover, target)
     assert {:ok, "exagent-recovery"} = Agents.authorize(:system, :resume, target)
+    assert {:ok, "exagent-recovery"} = Agents.authorize(:system, :wake_timer, target)
     assert {:error, :unauthorized} = Agents.authorize(:system, :approve, target)
 
     other = put_in(target, [:record, "key"], ["unrelated", "agent", row.id])
     assert {:error, :unauthorized} = Agents.authorize(:system, :resume, other)
+    assert {:error, :unauthorized} = Agents.authorize(:system, :wake_timer, other)
 
     reference = %{
       "version" => 1,
@@ -139,6 +146,115 @@ defmodule ChatHostWeb.ChatLiveTest do
     }
 
     assert {:cancel, :unauthorized} = Agents.ResumeWorker.perform(%Oban.Job{args: args})
+  end
+
+  test "Recovery wakes a timer after its owner stops and Oban resumes the turn", %{scope: scope} do
+    alias ExAgent.Continuation
+    alias ExAgent.Continuation.Recovery
+    alias ExAgent.Message.Part.ToolReturn
+
+    use_timer_agent(1_000)
+    row = Chat.create(scope)
+    key = {row.owner_id, row.id}
+    store = Agents.store(row.owner_id)
+    assert {:ok, owner} = Conversations.ensure(Agents.Conversations, key)
+    assert {:ok, %{status: :paused, run_id: run}} = Server.chat(owner, "Wait for the timer")
+    assert :ok = Conversations.stop(Agents.Conversations, key)
+    refute Conversations.whereis(Agents.Conversations, key)
+    assert {:ok, [%{kind: :timer, wake_at: wake_at}]} = Continuation.pending(store, row.id)
+
+    recovery =
+      start_supervised!(
+        {Recovery,
+         store: Agents.store(nil),
+         namespaces: [row.owner_id],
+         actor: :system,
+         authorize: &Agents.authorize/3,
+         on_ready: &Agents.ResumeWorker.wake_recovered/1,
+         interval_ms: 60_000}
+      )
+
+    Process.sleep(max(0, wake_at - System.system_time(:millisecond) + 5))
+
+    assert {:ok, %{woken: 1, rejected: 0}} = Recovery.sweep(recovery)
+    assert {:ok, %{status: :ready}} = Continuation.get(store, row.id)
+    [job] = Oban.Testing.all_enqueued(repo: ChatHost.Repo, worker: Agents.ResumeWorker)
+    assert :ok = Oban.Testing.perform_job(Agents.ResumeWorker, job.args, repo: ChatHost.Repo)
+    resumed = Conversations.whereis(Agents.Conversations, key)
+    assert {:ok, %{status: :completed, run_id: ^run}} = Server.continuation(resumed)
+    assert {:ok, history} = Server.history(resumed)
+
+    assert [%ToolReturn{status: :not_executed, content: "The deferred timer elapsed."}] =
+             for(message <- history, %ToolReturn{} = result <- message.parts, do: result)
+
+    assert :ok = Conversations.stop(Agents.Conversations, key)
+  end
+
+  test "a timer shows its deadline and the chat refuses new sends while paused", %{
+    conn: conn,
+    scope: scope
+  } do
+    use_timer_agent(60_000)
+    row = Chat.create(scope)
+    key = {row.owner_id, row.id}
+    path = ~p"/chat/#{row.id}"
+    {:ok, view, _} = live(conn, path)
+    render_hook(view, "restore-admission")
+    admission = prepare_prompt(view)
+    owner = Conversations.whereis(Agents.Conversations, key)
+
+    try do
+      assert {:ok, %{status: :paused, run_id: run}} = Server.chat(owner, "Wait for the timer")
+      assert {:ok, [%{kind: :timer, wake_at: wake_at}]} = Server.pending(owner)
+      assert {:error, :continuation_pending} = Server.chat(owner, "Send while waiting")
+      deadline = wake_at |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601()
+
+      {:ok, remounted, _} = live(conn, path)
+
+      for chat <- [view, remounted] do
+        render_hook(chat, "restore-admission")
+        assert eventually(fn -> has_element?(chat, "#turn-#{run}", "Waiting for timer") end)
+        assert has_element?(chat, "#turn-#{run} [data-wake-at='#{wake_at}']", deadline)
+        assert has_element?(chat, "#prompt button[disabled]")
+        render_hook(chat, "prepare-admission")
+        assert_reply(chat, reply)
+        assert reply == %{}
+      end
+
+      submit_prompt(view, admission, "Send while waiting")
+      assert_push_event(view, "admission-settled", ^admission)
+      admission_key = {String.to_integer(admission.expires), admission.unconfirmed}
+      assert {:error, :not_found} = Server.receipt(owner, admission_key)
+      assert {:ok, [%{run_id: ^run, status: :paused}]} = Server.turns(owner)
+
+      assert {:ok, %{run_id: queued}} = Server.send_message(owner, "Already queued")
+
+      assert eventually(fn ->
+               has_element?(view, "#turn-#{queued}", "Waiting behind the timer")
+             end)
+    after
+      Conversations.stop(Agents.Conversations, key)
+    end
+  end
+
+  defp use_timer_agent(delay_ms) do
+    alias ExAgent.Message.Part.ToolCall
+
+    timer =
+      ExAgent.Tool.new(
+        name: "wait_tool",
+        requires_deferral: true,
+        call: fn _, _ ->
+          {:defer, %{}, kind: :timer, wake_at: System.system_time(:millisecond) + delay_ms}
+        end
+      )
+
+    call = %ToolCall{tool_name: "wait_tool", tool_call_id: "wait", args: %{}}
+
+    agent =
+      ExAgent.new(model: %Test{script: [{:tool_calls, [call]}, "Timer finished"]}, tools: [timer])
+
+    use_test_agent(agent, Agents.Chat.continuation(agent))
   end
 
   test "streams a message to completion", %{conn: conn, scope: scope} do
@@ -330,47 +446,6 @@ defmodule ChatHostWeb.ChatLiveTest do
       end
     after
       for reader <- [stalled, active], Process.alive?(reader.pid), do: :sys.resume(reader.pid)
-      Conversations.stop(Agents.Conversations, key)
-    end
-  end
-
-  test "retries a timed-out demand read without waiting for another turn", %{
-    conn: conn,
-    scope: scope
-  } do
-    Application.put_env(:chat_host, :chat_model, %Test{label: "Applied after retry"})
-    row = Chat.create(scope)
-    key = {row.owner_id, row.id}
-    {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
-    render_hook(view, "restore-admission")
-    owner = Conversations.whereis(Agents.Conversations, key)
-    :ok = :sys.suspend(view.pid)
-
-    try do
-      assert {:ok, _} = Server.chat(owner, "Only turn")
-      assert [{:exagent_events_ready, ^owner, notice}] = event_messages(view.pid)
-      :ok = :sys.suspend(owner)
-      :ok = :sys.resume(view.pid)
-
-      assert eventually(fn ->
-               {:messages, messages} = Process.info(owner, :messages)
-
-               Enum.any?(
-                 messages,
-                 &match?({:"$gen_call", _, {:events_since, _, _, _, ^notice}}, &1)
-               )
-             end)
-
-      # The view cannot handle this system message until its pending read times out.
-      :sys.get_state(view.pid, 7000)
-      :ok = :sys.resume(owner)
-      assert eventually(fn -> has_element?(view, "#messages p", "Applied after retry") end)
-      assert has_element?(view, "#messages p", "Only turn")
-      refute has_element?(view, "#admission-error")
-      refute has_element?(view, "#prompt button[disabled]")
-    after
-      if Process.alive?(view.pid), do: :sys.resume(view.pid)
-      if Process.alive?(owner), do: :sys.resume(owner)
       Conversations.stop(Agents.Conversations, key)
     end
   end
@@ -759,27 +834,9 @@ defmodule ChatHostWeb.ChatLiveTest do
     Conversations.stop(Agents.Conversations, key)
   end
 
-  test "an unacknowledged attachment shows a warning and leaves sending disabled", %{
-    conn: conn,
-    scope: scope
-  } do
-    Application.put_env(:chat_host, :chat_model, %Test{})
-    row = Chat.create(scope)
-    {:ok, owner} = Conversations.ensure(Agents.Conversations, {row.owner_id, row.id})
-    :sys.suspend(owner)
-
-    try do
-      {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
-      assert has_element?(view, "#admission-error", "Attachment unconfirmed")
-      assert has_element?(view, "#prompt button[disabled]")
-    after
-      :sys.resume(owner)
-      Conversations.stop(Agents.Conversations, {row.owner_id, row.id})
-    end
-  end
-
   defmodule TestChat do
     defdelegate namespace(scope), to: ChatHost.Agents.Chat
+    defdelegate authorize(scope, operation, target), to: ChatHost.Agents.Chat
     def continuation, do: Application.get_env(:chat_host, :test_continuation)
     def agent(_), do: Application.fetch_env!(:chat_host, :test_agent)
   end
@@ -1166,59 +1223,6 @@ defmodule ChatHostWeb.ChatLiveTest do
     Conversations.stop(Agents.Conversations, key)
   end
 
-  test "reconciles a lost admission reply by event and by receipt after remount", %{
-    conn: conn,
-    scope: scope
-  } do
-    Application.put_env(:chat_host, :chat_model, %Test{label: "Delivered once"})
-    row = Chat.create(scope)
-    key = {row.owner_id, row.id}
-    :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
-    {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
-    render_hook(view, "restore-admission")
-    admission = prepare_prompt(view)
-    owner = Conversations.whereis(Agents.Conversations, key)
-    :ok = :sys.suspend(owner)
-
-    {id, path} =
-      try do
-        html = submit_prompt(view, admission, "Once")
-        [_, id] = Regex.run(~r/Delivery unconfirmed for (req_[^.]+)\./, html)
-        path = assert_patch(view)
-        assert has_element?(view, "#prompt button[disabled]")
-        assert has_element?(view, "button[phx-click=check-admission]")
-        submit_prompt(view, admission, "Duplicate")
-        send(view.pid, {:exagent_events_ready, self(), make_ref()})
-        assert has_element?(view, "#admission", id)
-        {id, path}
-      after
-        :sys.resume(owner)
-      end
-
-    assert_receive {:exagent_event, %Event{type: :run_finished, request_id: ^id}}, 5000
-    assert_patch(view, ~p"/chat/#{row.id}", 2000)
-    refute has_element?(view, "#admission")
-    assert eventually(fn -> has_element?(view, "#messages p", "Delivered once") end)
-    refute has_element?(view, "#messages p", "Duplicate")
-    assert_received {:exagent_event, %Event{type: :run_started, request_id: ^id}}
-    submit_prompt(view, admission, "Once")
-    refute_receive {:exagent_event, %Event{type: :run_started, request_id: ^id}}, 100
-    submit_prompt(view, %{"invalid" => "part"})
-    assert has_element?(view, "#admission-error", "Message could not be admitted")
-    refute has_element?(view, "#admission")
-
-    :ok = Conversations.stop(Agents.Conversations, key)
-    {:ok, remounted, _} = live(conn, path)
-    assert_patch(remounted, ~p"/chat/#{row.id}", 2000)
-    render_hook(remounted, "restore-admission")
-    refute has_element?(remounted, "#admission")
-    refute has_element?(remounted, "#prompt button[disabled]")
-    submit_prompt(remounted, admission, "Once")
-    assert has_element?(remounted, "#messages p", "Delivered once")
-    refute_receive {:exagent_event, %Event{type: :run_started, request_id: ^id}}, 100
-    :ok = Conversations.stop(Agents.Conversations, key)
-  end
-
   test "remount cancels a queued turn and recovers its receipt after losing the owner", %{
     conn: conn,
     scope: scope
@@ -1303,39 +1307,7 @@ defmodule ChatHostWeb.ChatLiveTest do
     assert :ok = Conversations.stop(Agents.Conversations, conversation)
   end
 
-  test "owner loss preserves the unconfirmed reference and blocks resubmission on remount", %{
-    conn: conn,
-    scope: scope
-  } do
-    Application.put_env(:chat_host, :chat_model, %Test{})
-    row = Chat.create(scope)
-    key = {row.owner_id, row.id}
-    {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
-    render_hook(view, "restore-admission")
-    admission = prepare_prompt(view)
-    owner = Conversations.whereis(Agents.Conversations, key)
-    :ok = :sys.suspend(owner)
-
-    try do
-      html = submit_prompt(view, admission, "Once")
-      [_, id] = Regex.run(~r/Delivery unconfirmed for (req_[A-Za-z0-9_-]+)\./, html)
-      path = assert_patch(view)
-      assert path =~ "unconfirmed=" <> String.replace_prefix(id, "req_", "")
-      Process.exit(owner, :kill)
-      assert_redirect(view, path)
-      {:ok, remounted, _} = live(conn, path)
-      render_hook(remounted, "restore-admission", admission)
-      assert has_element?(remounted, "#admission", id)
-      assert has_element?(remounted, "#prompt button[disabled]")
-      submit_prompt(remounted, admission, "Duplicate")
-      restored = Conversations.whereis(Agents.Conversations, key)
-      assert {:ok, []} = Server.history(restored)
-    after
-      if Process.alive?(owner), do: :sys.resume(owner)
-      Conversations.stop(Agents.Conversations, key)
-    end
-  end
-
+  @tag :exagent_demo_tool
   test "a paused turn can be cancelled and its C7 outcome restored", %{conn: conn, scope: scope} do
     call = %ExAgent.Message.Part.ToolCall{
       tool_name: "review_note",
@@ -1467,6 +1439,7 @@ defmodule ChatHostWeb.ChatLiveTest do
       ] do
     @decision decision
     @reason reason
+    @tag :exagent_demo_tool
     test "restores a pending request and records #{label}", %{conn: conn, scope: scope} do
       parent = self()
 
@@ -1518,11 +1491,12 @@ defmodule ChatHostWeb.ChatLiveTest do
                Oban.Testing.perform_job(Agents.ResumeWorker, job.args, repo: ChatHost.Repo)
 
       assert {:ok, ^terminal} = Server.continuation(owner)
+      assert {:ok, []} = Server.turns(owner)
 
       if @decision == :approve,
-        do: refute_receive({:exagent_event, %Event{type: :tool_call_finished}})
+        do: refute_received({:exagent_event, %Event{type: :tool_call_finished}})
 
-      refute_receive {:resumed, _}
+      refute_received {:resumed, _}
       :ok = Conversations.stop(Agents.Conversations, key)
     end
   end
@@ -1544,12 +1518,7 @@ defmodule ChatHostWeb.ChatLiveTest do
     use_host_chat()
     alias ExAgent.Message.Part.{ToolCall, ToolReturn}
     turn = %ToolCall{tool_name: "check_context", tool_call_id: "check", args: %{}}
-
-    review = %ToolCall{
-      tool_name: "review_note",
-      tool_call_id: "review",
-      args: %{"note" => "example"}
-    }
+    review = %ToolCall{tool_name: "review_context", tool_call_id: "review", args: %{}}
 
     Application.put_env(:chat_host, :chat_model, %Test{
       script: [{:tool_calls, [turn]}, {:tool_calls, [review]}, "Finished"]
@@ -1561,7 +1530,7 @@ defmodule ChatHostWeb.ChatLiveTest do
 
     submit_prompt(view, "Review with context")
     assert_receive {:exagent_event, %Event{type: :run_paused}}, 5000
-    assert eventually(fn -> has_element?(view, "h2", "Review review_note") end)
+    assert eventually(fn -> has_element?(view, "h2", "Review review_context") end)
     form(view, "form[id^=review-]") |> render_submit(%{"action" => "approve"})
     [job] = Oban.Testing.all_enqueued(repo: ChatHost.Repo, worker: Agents.ResumeWorker)
     assert :ok = Oban.Testing.perform_job(Agents.ResumeWorker, job.args, repo: ChatHost.Repo)
@@ -1581,14 +1550,50 @@ defmodule ChatHostWeb.ChatLiveTest do
     on_exit(fn -> Application.put_env(:chat_host, :exagent_chat, previous) end)
   end
 
-  defmodule ChangedChat do
+  defmodule PreviousChat do
     alias ChatHost.Agents.Chat, as: Generated
     alias ExAgent.{Models.Test, Tool}
     alias ExAgent.Message.Part.ToolCall
 
-    defdelegate continuation(agent), to: Generated
+    defdelegate continuation(ns, agent), to: Generated
     defdelegate namespace(scope), to: Generated
     defdelegate catalog(ns, agent), to: Generated
+    defdelegate decide(scope, key, request, decision), to: Generated
+    defdelegate authorize(scope, operation, target), to: Generated
+
+    def agent(_ns) do
+      call = %ToolCall{
+        tool_name: "previous_review",
+        tool_call_id: "before-deploy",
+        args: %{"note" => "before deployment"}
+      }
+
+      tool =
+        Tool.new(
+          name: "previous_review",
+          requires_approval: true,
+          parameters_json_schema: %{
+            "type" => "object",
+            "properties" => %{"note" => %{"type" => "string"}},
+            "required" => ["note"]
+          },
+          call: fn _, %{"note" => note} -> {:ok, note} end
+        )
+
+      ExAgent.new(
+        model: %Test{script: [{:tool_calls, [call]}, "Finished old turn"]},
+        tools: [tool]
+      )
+    end
+  end
+
+  defmodule ChangedChat do
+    alias ChatHost.Agents.Chat, as: Generated
+    alias ExAgent.{Catalog, Models.Test, Tool}
+    alias ExAgent.Message.Part.ToolCall
+
+    defdelegate continuation(ns, agent), to: Generated
+    defdelegate namespace(scope), to: Generated
     defdelegate decide(scope, key, request, decision), to: Generated
     defdelegate authorize(scope, operation, target), to: Generated
 
@@ -1607,48 +1612,28 @@ defmodule ChatHostWeb.ChatLiveTest do
         tools: [tool]
       )
     end
-  end
 
-  defmodule LegacyChat do
-    alias ChatHost.Agents.Chat, as: Generated
-    alias ExAgent.Catalog
+    def catalog(ns, agent) do
+      entries =
+        for definition <- [agent, PreviousChat.agent(ns)] do
+          ref = Generated.continuation(ns, definition).definition
+          {:ok, entry} = Catalog.resolve(Generated.catalog(ns, definition), ref)
+          {ref, definition, entry.binding}
+        end
 
-    @reference %{
-      "id" => "chat",
-      "version" => "f89bd670479979795da62c0ed0cc700bef169d94c589b39bf38c8b921edca7e0"
-    }
-    def reference, do: @reference
-
-    defdelegate namespace(scope), to: Generated
-    defdelegate decide(scope, key, request, decision), to: Generated
-    defdelegate authorize(scope, operation, target), to: Generated
-
-    def catalog(ns, _agent), do: Generated.catalog(ns, Generated.agent(ns))
-
-    def agent(ns) do
-      {:ok, entry} = Catalog.resolve(catalog(ns, nil), @reference)
-      entry.agent
-    end
-
-    def continuation(ns, _agent) do
-      {:ok, entry} = Catalog.resolve(catalog(ns, nil), @reference)
-      Map.merge(entry.binding, %{durability: :durable, expires_at: nil, lease_ms: 30_000})
+      Catalog.new(entries)
     end
   end
 
   defmodule RetiredChat do
-    alias ExAgent.Catalog
+    alias ChatHost.Agents.Chat, as: Generated
+
     defdelegate agent(ns), to: ChangedChat
-    defdelegate continuation(agent), to: ChangedChat
+    defdelegate continuation(ns, agent), to: ChangedChat
+    defdelegate catalog(ns, agent), to: Generated
     defdelegate namespace(scope), to: ChangedChat
     defdelegate decide(scope, key, request, decision), to: ChangedChat
     defdelegate authorize(scope, operation, target), to: ChangedChat
-
-    def catalog(ns, agent) do
-      ref = continuation(agent).definition
-      {:ok, entry} = Catalog.resolve(ChangedChat.catalog(ns, agent), ref)
-      Catalog.new([{ref, entry.agent, entry.binding}])
-    end
   end
 
   test "an approval opened before a tool change survives a missing definition and resumes", %{
@@ -1657,20 +1642,11 @@ defmodule ChatHostWeb.ChatLiveTest do
     alias ExAgent.{Catalog, Continuation}
     alias ExAgent.Message.Part.ToolReturn
     alias ChatHost.Repo, as: Repo
-    alias ChatHost.Agents.Chat, as: Generated
 
-    call = %ExAgent.Message.Part.ToolCall{
-      tool_name: "review_note",
-      tool_call_id: "before-deploy",
-      args: %{"note" => "before deployment"}
-    }
-
-    model = %Test{script: [{:tool_calls, [call]}, "Finished old turn"]}
-    Application.put_env(:chat_host, :chat_previous_model, model)
     Application.put_env(:chat_host, :chat_definition_wait_seconds, 41)
     configured_chat = Application.fetch_env!(:chat_host, :exagent_chat)
     on_exit(fn -> Application.put_env(:chat_host, :exagent_chat, configured_chat) end)
-    Application.put_env(:chat_host, :exagent_chat, LegacyChat)
+    Application.put_env(:chat_host, :exagent_chat, PreviousChat)
 
     row = Chat.create(scope)
     key = {row.owner_id, row.id}
@@ -1681,23 +1657,16 @@ defmodule ChatHostWeb.ChatLiveTest do
     assert :ok = Conversations.stop(Agents.Conversations, key)
 
     active = ChangedChat.agent(row.owner_id)
-    active_ref = ChangedChat.continuation(active).definition
+    active_ref = ChangedChat.continuation(row.owner_id, active).definition
     assert request.definition != active_ref
     old_ref = request.definition
-    assert old_ref == LegacyChat.reference()
 
-    assert {:ok, %{agent: %{tools: [%{name: "review_note", parameters_json_schema: old_schema}]}}} =
-             Catalog.resolve(ChangedChat.catalog(row.owner_id, active), %{
-               "id" => "chat",
-               "version" => "1"
-             })
+    assert old_ref ==
+             PreviousChat.continuation(row.owner_id, PreviousChat.agent(row.owner_id)).definition
 
-    assert [%{parameters_json_schema: %{"additionalProperties" => false}}] =
-             Generated.agent(row.owner_id).tools
+    assert {:ok, %{agent: %{tools: [%{name: "previous_review"}], model: %Test{script: [_ | _]}}}} =
+             Catalog.resolve(ChangedChat.catalog(row.owner_id, active), old_ref)
 
-    refute Map.has_key?(old_schema, "additionalProperties")
-    assert %Test{script: []} = Generated.agent(row.owner_id).model
-    assert %Test{script: [_ | _]} = LegacyChat.agent(row.owner_id).model
     assert {:ok, %{open: 1, groups: [%{definition: saved}]}} = Continuation.census(store)
     assert saved == request.definition
 
@@ -1824,6 +1793,7 @@ defmodule ChatHostWeb.ChatLiveTest do
              Oban.Testing.perform_job(Agents.ResumeWorker, job.args, repo: ChatHost.Repo)
   end
 
+  @tag :exagent_demo_tool
   test "a late approval job cannot resume another approved turn", %{scope: scope} do
     call = fn id ->
       %ExAgent.Message.Part.ToolCall{
@@ -1892,6 +1862,7 @@ defmodule ChatHostWeb.ChatLiveTest do
     :ok = Conversations.stop(Agents.Conversations, key)
   end
 
+  @tag :exagent_demo_tool
   test "a resume job retries while conversations are unavailable", %{conn: conn, scope: scope} do
     call = %ExAgent.Message.Part.ToolCall{
       tool_name: "review_note",

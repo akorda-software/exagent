@@ -530,14 +530,14 @@ defmodule ExAgent.Mix.Doctor do
           row(
             "store.postgres",
             :unverified,
-            "Run --check-store on the running host to verify the configured Store schema."
+            "Run --check-store to verify the configured Store schema."
           )
 
         reachable.status != :ok ->
           row(
             "store.postgres",
             :missing,
-            "Start the configured Repo before requesting --check-store."
+            "Check the Repo configuration or run Doctor from the started host."
           )
 
         true ->

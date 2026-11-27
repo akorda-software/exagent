@@ -131,27 +131,37 @@ See [Supported features and limits](support.md) for the available combinations.
 
 ## Generate a Phoenix chat
 
-Start in a Phoenix 1.8 application with an Ecto PostgreSQL Repo and Oban
-configured on that Repo. Add the ExAgent dependency above and
-`{:igniter, "~> 0.8", only: :dev}` to the host. Fetch dependencies. For a new
-authenticated app, generate the scope first. Skip the first command if your
-app already has the Phoenix authentication scope and live session.
+Start in a Phoenix 1.8 application with an Ecto PostgreSQL Repo, such as
+`mix phx.new my_app --no-install`. Configure the development and test Repos
+to use PostgreSQL. Add the ExAgent dependency above and add
+`{:igniter, "~> 0.8", only: :dev}` and `{:oban, "~> 2.24"}` to the host.
+Skip the Oban or authentication generator if that integration is already set up.
 
 ```sh
+mix deps.get
+mix oban.install
 mix phx.gen.auth Accounts User users --live
+mix deps.get
 mix exagent.install
-mix exagent.gen.live Chat
+mix compile --warnings-as-errors
+mix exagent.gen.live Chat --model test
+mix exagent.catalog.lock
 mix ecto.setup
+mix compile --warnings-as-errors
 mix test
+mix exagent.doctor --check-store --check-recovery
 ```
 
-Use `mix ecto.migrate` for an existing database. The generated tests use
-`ExAgent.Models.Test`. Keep the Phoenix 1.8 colocated hooks import in the
-host's JavaScript. To run the chat interactively, configure the selected
-model's credentials, start `mix phx.server` and open `/chat` as a signed-in
-user. For local development without accounts, skip auth generation and use
-`mix exagent.gen.live Chat --no-auth`. See the
-[generated modules and queue delivery](recipes/framework-integrations.md).
+Pass `--yes` to the Oban and ExAgent generators in a shell without a TTY.
+Use `mix ecto.migrate` for an existing database. Track the generated
+`priv/exagent/catalog.lock` with the chat modules. Keep the Phoenix 1.8
+colocated hooks import in the host's JavaScript. Start `mix phx.server`
+and open `/chat` as a signed-in user. The example uses a scripted model.
+To use a provider, select its model with `--model` and configure its credentials.
+For local development without accounts, skip auth generation and pass
+`--no-auth` to the chat generator.
+[Resume recovered conversations](recipes/framework-integrations.md#resume-recovered-conversations)
+shows how to supervise Recovery, including timer wakeups.
 
 ## Next steps
 

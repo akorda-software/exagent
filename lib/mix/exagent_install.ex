@@ -29,7 +29,7 @@ if Code.ensure_loaded?(Igniter) do
 
       with_repo(i, opts, fn
         i, nil -> Igniter.add_issue(i, "Select a PostgreSQL Repo with --repo")
-        i, repo -> schema_migration(i, repo, opts)
+        i, repo -> schema_migration(i, repo, opts, :upgrade)
       end)
     end
 
@@ -72,12 +72,15 @@ if Code.ensure_loaded?(Igniter) do
       app = Application.app_name(i)
       agents = Module.concat(host, Agents)
       table = opts[:table] || "exagent_snapshots"
+      store = if repo, do: {ExAgent.Store.Postgres, {repo, table: table}}, else: :ets
+      conversations = Module.concat(agents, Conversations)
       ExAgent.Migration.layout!(table, "exagent_memory")
 
       i =
         cond do
           repo ->
-            schema_migration(i, repo, opts)
+            mode = if create_agents?, do: :install, else: :upgrade
+            schema_migration(i, repo, opts, mode)
 
           opts[:result_store] ->
             Igniter.add_issue(i, "--result-store requires a PostgreSQL Repo")
@@ -103,7 +106,7 @@ if Code.ensure_loaded?(Igniter) do
             host: inspect(host),
             app: app,
             repo: inspect(repo),
-            table: inspect(table),
+            store: inspect(store),
             bus: bus
           ]
 
@@ -114,14 +117,21 @@ if Code.ensure_loaded?(Igniter) do
               do: Path.join(dir, "agents.ex"),
               else: ProjectModule.proper_location(i, agents)
 
-          template(i, "agents", path, assigns, on_exists: :error)
+          i
+          |> template("agents", path, assigns, on_exists: :error)
+          |> Config.configure_new("config.exs", app, [:exagent_doctor, :store], store)
+          |> Config.configure_new(
+            "config.exs",
+            app,
+            [:exagent_doctor, :conversations],
+            conversations
+          )
         else
           i
         end
 
       child =
-        {ExAgent.Conversations,
-         name: Module.concat(agents, Conversations), server: {agents, :server_options, []}}
+        {ExAgent.Conversations, name: conversations, server: {agents, :server_options, []}}
 
       # Before Oban: resume jobs may run at boot and until Oban drains on shutdown.
       i = Application.add_new_child(i, child, after: [repo])
@@ -135,7 +145,7 @@ if Code.ensure_loaded?(Igniter) do
           )
     end
 
-    defp schema_migration(i, repo, opts) do
+    defp schema_migration(i, repo, opts, mode) do
       ExAgent.Migration.layout!(
         opts[:table] || "exagent_snapshots",
         opts[:memory_table] || "exagent_memory"
@@ -144,7 +154,7 @@ if Code.ensure_loaded?(Igniter) do
       version = ExAgent.Migration.current_version()
       layout = Keyword.take(opts, [:table, :memory_table])
       up = [version: version] ++ layout
-      down = [version: version - 1] ++ layout
+      down = [version: if(mode == :install, do: 0, else: version - 1)] ++ layout
 
       Ecto.gen_migration(i, repo, "migrate_exagent_to_v#{version}",
         on_exists: :skip,

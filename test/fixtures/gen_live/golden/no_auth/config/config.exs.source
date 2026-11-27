@@ -31,6 +31,10 @@ config :chat_host, Oban,
 config :chat_host,
   ecto_repos: [ChatHost.Repo],
   generators: [timestamp_type: :utc_datetime],
+  exagent_doctor: [
+    store: {ExAgent.Store.Postgres, {ChatHost.Repo, table: "exagent_snapshots"}},
+    conversations: ChatHost.Agents.Conversations
+  ],
   exagent_chat: ChatHost.Agents.Chat,
   exagent_catalog_lock: {ChatHost.Agents.Chat, :catalog_lock, []}
 

@@ -37,6 +37,54 @@ defmodule ExAgent.CatalogTest do
     end
   end
 
+  test "an upgraded generated chat can resume both original references", %{namespace: namespace} do
+    call = %ToolCall{tool_name: "review_note", tool_call_id: "call", args: %{"note" => "old"}}
+
+    tool =
+      Tool.new(
+        name: "review_note",
+        description: "Return a note after approval",
+        requires_approval: true,
+        parameters_json_schema: %{
+          "type" => "object",
+          "properties" => %{"note" => %{"type" => "string"}},
+          "required" => ["note"]
+        },
+        call: fn _, %{"note" => note} -> {:ok, note} end
+      )
+
+    agent = ExAgent.new(model: %Test{script: [{:tool_calls, [call]}, "resumed"]}, tools: [tool])
+
+    codec = %{
+      dump: fn model -> {:ok, %{"index" => model.index}} end,
+      load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
+    }
+
+    derived = ref("chat", "f89bd670479979795da62c0ed0cc700bef169d94c589b39bf38c8b921edca7e0")
+    fixed = ref("chat", "1")
+
+    assert {:ok, %{definition: ^derived} = binding} =
+             Catalog.legacy_generated_binding("chat", agent, "1", codec)
+
+    entries = [
+      {derived, agent, binding},
+      {fixed, agent, %{binding | definition: fixed, policy: fixed, model_ref: fixed}}
+    ]
+
+    catalog = Catalog.new(entries)
+    store = Store.scoped(:ets, namespace)
+
+    for {reference, _, _} = entry <- entries do
+      config = runtime(store, reference["version"], :ephemeral)
+      ready = config |> pause(entry) |> approve(store)
+
+      assert {:ok, %{output: "resumed"}} = ExAgent.resume(catalog, ready, continuation: config)
+
+      assert {:ok, %{status: :completed, definition: ^reference}} =
+               Continuation.get(store, config.id)
+    end
+  end
+
   test "resume checks the exact ready revision before dispatch and streams the same version",
        %{namespace: namespace} do
     store = Store.scoped(:ets, namespace)

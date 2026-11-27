@@ -26,7 +26,8 @@ decoder. If it reports `missing`, compile Decimal and then run
 
 ExAgent accepts per-run Stores and application-chosen supervisor names. To
 inspect a particular installation, share its descriptors with the task in
-the consumer's configuration. For example:
+the consumer's configuration. `mix exagent.install` fills in the generated
+Store and Conversations descriptors. A host can supply its own configuration.
 
 ```elixir
 config :my_app, :exagent_doctor,
@@ -41,12 +42,14 @@ scoped descriptor as the run. For MCP pass the actual Finch child options.
 The task checks the declared HTTP protocols and looks for the local process.
 The model transport also gets the stock ReqLLM Finch checks when available.
 
-The CLI loads the compiled host modules and leaves the host stopped.
+The CLI loads the compiled host modules and leaves the host stopped. Run
+`mix exagent.doctor --check-store --check-recovery` after applying the
+migrations. Doctor temporarily starts the configured PostgreSQL Repo if needed.
 In an existing `iex -S mix` session, run
 `Mix.Tasks.Exagent.Doctor.run(["--json"])` to see local Server and Jobs
 owners, the Conversations registry, the ETS table owner and registered SQL
-Repos. For PostgreSQL, add `"--check-store"` to verify the snapshot schema
-and the SQL 4 column and index through the running Repo. A Store with
+Repos. The Store check verifies the snapshot schema and the SQL 4 column
+and index. A Store with
 `segments: true` also checks the fragment columns and the cascading reference.
 These checks use the supplied descriptor and read no conversation bodies.
 `store.migration` reports a pending unified migration and `store.format`

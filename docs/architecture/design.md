@@ -1453,6 +1453,10 @@ las rutas del host. Cada task conserva el
 diagnóstico de Igniter y falla en la CLI ante un issue o un rechazo. Con
 Models.Test, el binding guarda el índice del guion y restaura el modelo
 que aporta el host. Un codec configurado por el host tiene prioridad.
+La instalación inicial compila antes de generar el chat y deja en
+`:exagent_doctor` los descriptores del Store y Conversations.
+Su migración inicial vuelve al nivel 0 con el esquema vacío. La migración
+de actualización vuelve a la versión unificada anterior.
 `gen-live` verifica la app y PostgreSQL con Models.Test en una app cuyo
 nombre difiere de la forma snake del módulo. Para runs sin Server se
 conserva la receta `job_dispatch.ex`.
@@ -1481,6 +1485,9 @@ en `sessionStorage` antes de despachar. La vista también refleja en la URL
 la entrega que el servidor declara incierta. Al remontar, bloquea Send hasta
 comprobar la admisión pendiente. El recibo identifica la admisión. Un terminal
 raíz retenido del mismo emisor, ámbito y solicitud también la confirma.
+Durante una pausa, la vista deshabilita Send e indica el plazo UTC de cada
+temporizador pendiente. Las solicitudes ya en cola muestran qué espera las
+retrasa. El envío normal durante un turno activo conserva la cola.
 Ante una caducidad al reconstruir o remontar,
 el chat busca ese terminal en el buffer del dueño. Abre
 el dueño desde el ámbito y el ID canónico de la fila autorizada. Denegar sin
@@ -2107,8 +2114,9 @@ códecs y autorización; el registro solo contiene datos y evidencia.
   devuelve `{:ok, %{items: items, cursor: cursor}}`.
   La página cubre snapshots independientes. El host mantiene el inventario de
   chats con C7 por ámbito, como hace el generador Phoenix con su tabla de chats.
-- Doctor carga las rutas de módulos compilados del host y deja sus aplicaciones
-  paradas. Con el Repo ya activo, `--check-store` comprueba lectura de las
+- Doctor carga las rutas de módulos compilados del host. Para `--check-store`
+  y `--check-recovery`, la CLI puede arrancar el Repo PostgreSQL configurado
+  con una conexión temporal. `--check-store` comprueba lectura de las
   columnas de snapshots y cabeceras en una consulta que devuelve cero filas.
   Con `segments: true` verifica en `pg_attribute` las tres columnas y sus
   tipos. Exige la referencia validada al padre con borrado en cascada. La
@@ -2306,10 +2314,10 @@ de traspaso, además de tools de capabilities, validadores, instrucciones y cód
 función aporta el módulo, nombre y aridad. El host versiona los cambios
 de comportamiento bajo el mismo nombre y los valores capturados.
 
-El chat generado conserva la tool anterior y su modelo y códec bajo
-las dos referencias heredadas. `Catalog.legacy_generated_binding/4`
-reconstruye el binding derivado por el generador anterior hasta que se
-retiren esos registros. `mix exagent.catalog.lock` guarda la
+Un chat nuevo genera una única definición activa. En una actualización,
+el host conserva las tools, modelos y códecs de las referencias desplegadas.
+`Catalog.legacy_generated_binding/4` reconstruye el binding derivado por el
+generador anterior hasta que se retiren esos registros. `mix exagent.catalog.lock` guarda la
 referencia activa derivada y las referencias ya protegidas en
 `priv/exagent/catalog.lock`. Cada entrada vincula el agente y el
 binding que sirve el catálogo. El lector comprueba huellas v1 de entradas
@@ -3904,6 +3912,21 @@ Los comparadores numéricos quedan para 3.x. Las regresiones cubren bloqueo
 de versiones, inicio MCP y deriva, coste estimado, control de despacho y
 el CAS de timer y su entrega en ETS y PostgreSQL. Se conserva el formato 1.
 [Migración](../guides/migration.md#update-adoption-checks-and-fixtures)
+
+### 2026-11-27 — Instalación y chat Phoenix nuevos (ADOPTION-w32)
+
+La instalación generaba una referencia sin compilar, un rollback parcial
+y código para versiones de chat nunca desplegadas. La secuencia omitía
+el lock y la recuperación de temporizadores fallaba con el dueño parado.
+Se mueve la llamada de input a la LiveView y se inicia el catálogo con un
+binding. El lock se genera con la tarea existente sobre el host compilado.
+Las actualizaciones conservan su catálogo y migración. Doctor abre el Repo
+configurado para los dos chequeos SQL. La autoridad del sistema añade
+`:wake_timer` dentro del ámbito validado. La vista presenta la pausa y el
+plazo, con estados explícitos para la cola preexistente.
+El consumidor Phoenix y los goldens comprueban la instalación. Las pruebas
+de chat ejercitan el barrido y Oban. La regresión de catálogo retoma las
+dos referencias heredadas y el perfil gen-live conserva las sondas de timeout.
 
 ### 2026-11-27 — Correcciones de QA-w31a
 

@@ -1,5 +1,6 @@
 defmodule Mix.Tasks.Exagent.Doctor do
   use Mix.Task
+  alias ExAgent.Store
 
   @shortdoc "Inspect a consumer's ExAgent installation without starting it"
   @moduledoc stability: :stable
@@ -30,7 +31,7 @@ defmodule Mix.Tasks.Exagent.Doctor do
       mix exagent.doctor --model openai:gpt-4o --profile auto
       mix exagent.doctor --model test --json
 
-  The task never starts the host or calls a provider. To inspect running processes,
+  The task leaves the host stopped and never calls a provider. To inspect running processes,
   call `Mix.Tasks.Exagent.Doctor.run(["--json"])` in an already running Mix application.
   For the selected model, an optional `model.lifecycle` warning reports retirement
   or a scheduled retirement date from the installed LLMDB catalogue.
@@ -52,8 +53,9 @@ defmodule Mix.Tasks.Exagent.Doctor do
   `:store` descriptor, `:conversations` supervisor name and `:mcp_finch` child
   options as the application. Compile the host before running the CLI.
   An optional `--check-store` checks the snapshot, continuation and admission
-  receipt schemas through an already running Repo. It also
-  checks the segment columns and cascading reference when `segments: true`.
+  receipt schemas through the configured Repo. It also checks the segment columns
+  and cascading reference when `segments: true`. The CLI temporarily starts an
+  inactive PostgreSQL Repo for `--check-store` or `--check-recovery`.
   These checks cover the configured descriptor without reading conversation
   bodies. Doctor reports the pending unified migration, the Store's write
   format level and the installed binary's reader level.
@@ -139,7 +141,7 @@ defmodule Mix.Tasks.Exagent.Doctor do
            do: Mix.raise("Check the host's :exagent_doctor configuration keys.")
 
     opts = Keyword.merge(host, cli)
-    report = ExAgent.Mix.Doctor.report(app, opts)
+    report = report(app, opts)
 
     if opts[:json] do
       Mix.shell().info(Jason.encode!(report))
@@ -151,5 +153,46 @@ defmodule Mix.Tasks.Exagent.Doctor do
     end
 
     if report.status == :missing, do: Mix.raise("ExAgent installation checks failed.")
+  end
+
+  defp report(app, opts) do
+    with true <- opts[:check_store] == true or opts[:check_recovery] == true,
+         repo when is_atom(repo) and not is_nil(repo) <- postgres_repo(opts[:store]),
+         nil <- Process.whereis(repo),
+         {:ok, pid} <- start_probe_repo(repo) do
+      try do
+        ExAgent.Mix.Doctor.report(app, opts)
+      after
+        Supervisor.stop(pid)
+      end
+    else
+      _ -> ExAgent.Mix.Doctor.report(app, opts)
+    end
+  end
+
+  defp postgres_repo(%Store.Scope{store: store}), do: postgres_repo(store)
+
+  defp postgres_repo({Store.Postgres, config}) do
+    Store.Postgres.validate_config!(config)
+
+    case config do
+      {repo, _opts} -> repo
+      repo -> repo
+    end
+  rescue
+    ArgumentError -> nil
+  end
+
+  defp postgres_repo(_), do: nil
+
+  defp start_probe_repo(repo) do
+    with true <- Code.ensure_loaded?(repo) and function_exported?(repo, :__adapter__, 0),
+         Ecto.Adapters.Postgres <- repo.__adapter__(),
+         {:ok, _} <- Application.ensure_all_started(:ecto_sql),
+         {:ok, _} <- Application.ensure_all_started(:postgrex) do
+      repo.start_link(pool_size: 1)
+    end
+  rescue
+    _ -> :error
   end
 end

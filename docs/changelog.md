@@ -1887,6 +1887,17 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Generated chat and evaluation
 
+- A fresh Phoenix install compiles before chat generation and rolls its empty
+  ExAgent schema back to version 0. The generator starts with one catalog
+  definition, and the guides create its lock before the tests. The generated
+  system authorizer lets Recovery settle a timer after its owner stops.
+  LiveView displays the timer deadline and disables prompts during a pause.
+  Tests tied to the demo tool carry the `:exagent_demo_tool` tag.
+  The installer configures Doctor, which can temporarily start the selected
+  PostgreSQL Repo for `--check-store` and `--check-recovery`.
+  [Setup](guides/getting-started.md#generate-a-phoenix-chat) ·
+  [Existing chat upgrades](guides/migration.md#update-a-generated-phoenix-chat)
+
 - **Machine Eval reports.** JSON and JUnit can be redirected from stdout
   while host startup and evaluation diagnostics stay on stderr.
   Choose an `--output` path distinct from the baseline file.

@@ -10,7 +10,7 @@ defmodule ChatHost.Agents do
   def store(ns),
     do:
       ExAgent.Store.scoped(
-        {ExAgent.Store.Postgres, {ChatHost.Repo, table: "exagent_snapshots"}},
+        {ExAgent.Store.Postgres, {ChatHost.Repo, [table: "exagent_snapshots"]}},
         ns
       )
 
@@ -76,9 +76,6 @@ defmodule ChatHost.Agents do
           else: {:error, {:definition_unavailable, call.definition}}
     end
   end
-
-  def supply_input(scope, key, call, supplied),
-    do: ChatHost.Agents.Chat.supply_input(scope, key, call, supplied)
 
   defp chat_hook(fun, args, default) do
     module = Code.ensure_loaded!(chat())
