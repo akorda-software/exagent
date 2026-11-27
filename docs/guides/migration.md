@@ -30,6 +30,17 @@ new minor. Keep compatible readers for saved records. Replace calls to
 internal modules or hidden functions with a documented public API.
 [Support policy](support.md#api-stability)
 
+### Adopt the AG-UI encoder
+
+Use candidate `ExAgent.Chat.AGUI` to project an ordered root Server
+attempt to AG-UI 1.0. Use the authorized `threadId` and a fresh wire
+`runId` for each request, including after a C7 pause. Initialize the
+encoder from the host's chat page and read events from the cursor before
+dispatch. For C7, read from before the decision so the new stream can
+carry its confirmation. Existing chat and Store integrations can adopt
+this encoder without a data migration.
+[Phoenix recipe](recipes/framework-integrations.md#serve-ag-ui-from-phoenix)
+
 ### Declare closed tools explicitly
 
 With ReqLLM, the default `Tool.new/1` parameter schema (`%{}`) accepts any

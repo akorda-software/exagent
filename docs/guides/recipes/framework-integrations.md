@@ -379,6 +379,80 @@ response. Reload confirmed rows and any eligible draft via
 Replace the client's provisional message with that snapshot.
 [AI SDK resumable streams](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-resume-streams)
 
+## Serve AG-UI from Phoenix
+
+Route `POST /api/agent/run` to your Phoenix controller. Authenticate the
+request, validate its `RunAgentInput` and resolve its `threadId` to an
+authorized Server PID. Use backend tools with an empty AG-UI input `tools`
+array. Attach with `Server.attach(server, self(), delivery: :demand)` and
+take a history page with `projection: :chat, include_draft: true`
+before dispatch. Initialize the chat from that page with
+`Chat.apply_page/2` and keep its event cursor.
+Call `Server.send_message/3` with `stream_text: true` and the host's
+admission key. Use the receipt's Server run ID to stream the response.
+[AG-UI HTTP binding](https://docs.ag-ui.com/spec/1.0/basic/transports/http-sse)
+
+The controller can use this loop after admission. `input` is the validated
+request body, and `cursor` is the page cursor from before dispatch.
+
+```elixir
+alias ExAgent.{Chat.AGUI, Server}
+import Plug.Conn, only: [put_resp_header: 3, send_chunked: 2, chunk: 2]
+
+defp stream_agui(conn, server, chat, cursor, server_run_id, input) do
+  encoder =
+    AGUI.new(chat, server_run_id, thread_id: input["threadId"], run_id: input["runId"])
+
+  conn =
+    conn
+    |> put_resp_header("content-type", "text/event-stream")
+    |> put_resp_header("cache-control", "no-cache")
+    |> send_chunked(200)
+
+  stream_events(conn, server, cursor, encoder)
+end
+
+defp stream_events(conn, server, cursor, encoder) do
+  receive do
+    {:exagent_events_ready, ^server, notice} ->
+      with {:ok, page} <- Server.events_since(server, cursor, notice: notice),
+           {frames, encoder} <- Enum.flat_map_reduce(page.items, encoder, &agui_frames/2),
+           {:ok, conn} <- chunk(conn, frames),
+           :ok <- Server.ack_events(server, notice, page.cursor) do
+        if AGUI.finished?(encoder), do: conn, else: stream_events(conn, server, page.cursor, encoder)
+      else
+        {:error, _reason} -> conn
+      end
+  after
+    30_000 -> conn
+  end
+end
+
+defp agui_frames(event, encoder) do
+  {encoder, events} = AGUI.push(encoder, event)
+  {Enum.map(events, &["data: ", Jason.encode!(&1), "\n\n"]), encoder}
+end
+```
+
+Detach in the action's `after` block. A timeout, disconnect or expired
+cursor truncates the stream. Refresh through the authorized chat history
+route and give a subsequent AG-UI request a fresh run ID. The exported
+state document holds the current step.
+Use the terminal `result` for the accepted answer. Text deltas can show
+reviewed or unguarded drafts before that answer is available.
+
+For an approval interrupt, correlate the next POST's `resume` entries with
+`Server.pending/1`. Check the authenticated actor and commit through
+`Server.decide/4`. Start reading before those decisions, then resume with
+the confirmed continuation reference using `Server.resume/3` in a
+host-owned task. The new AG-UI request supplies a fresh `runId`, and
+ExAgent keeps the previous Server run ID. `exagent.approval` events
+describe the request or decision. Use the authorized pending-read path
+for review details and the Store's decision receipt for authority.
+For a deferred tool result, use `Server.supply_result/4` and include
+its event in the resumed attempt.
+[Persisted decisions](../durability-and-approvals.md)
+
 ## Queue delivery
 
 The browser submits an operation ID. The server finds the corresponding held

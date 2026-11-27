@@ -16,6 +16,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   `Jobs.Durable.recovery/2` is stable for the qualified Oban Lifeline path.
   [Migration](guides/migration.md#check-the-api-stability-tier)
 
+- Candidate `ExAgent.Chat.AGUI` encodes one root Server attempt as
+  AG-UI 1.0 events. It projects text, admitted tool arguments and
+  results, step state, errors and C7 interruptions. The host supplies
+  the transport and authorizes review decisions.
+  [Migration](guides/migration.md#adopt-the-ag-ui-encoder)
+
 - ReqLLM accepts the default empty tool parameter schema (`%{}`) as an
   open object inside the required arguments envelope.
   [Migration](guides/migration.md#declare-closed-tools-explicitly)

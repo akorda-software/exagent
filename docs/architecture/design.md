@@ -179,7 +179,7 @@ compatibilidad abarca también la semántica y los formatos documentados.
 | Media | — | `Media`, `Media.Error`, `Media.Image`, `Media.Images`, `Media.OCR`, `Media.Speech`, `Media.Transcription` |
 | Embeddings y rerank | — | `Embeddings`, `Embeddings.Embedding`, `Embeddings.Reranking`, `Embeddings.Error` |
 | Runtime y eventos | `Server`, `Server.Snapshot`, `AgentSupervisor`, `Conversations`, `Conversations.Registry`, `Runtime`, `PubSub`, `PubSub.Local`, `PubSub.None`, `PubSub.Phoenix`, `Event`, `Telemetry` | `Steering`, `Server.steer_run/3` |
-| Chat y transportes | — | `Chat`, `Chat.Reader`, `Chat.SSE`, `Chat.AISDK` |
+| Chat y transportes | — | `Chat`, `Chat.Reader`, `Chat.SSE`, `Chat.AISDK`, `Chat.AGUI` |
 | Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy`, `Session.TurnPolicy.Initiative`, `Session.TurnPolicy.RoundRobin`, `Session.TurnPolicy.SupervisorPolicy`, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
 | Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`, `Jobs.Durable.recovery/2`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Catalog`, `Store.ContractCase`, `Store.agent_key_in_namespace?/2`, `Store.retention_subject/3`, `Store.Postgres.check_recovery_schema/1`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Continuation.adopt/4`, `Continuation.census/2`, `Continuation.reconcile_tool/4`, `Jobs.Durable.definition/1`, `Jobs.Durable.delivery_queue/2`, `Retention` |
 | Contexto | `Memory`, `Memory.ETS`, `Memory.Postgres`, `Skill`, `Skills`, `Skills.Gate`, `Skills.Restore` | `Memory.erase_scope/2`, `Compaction`, `Compaction.Summary`, `Compaction.Memo`, `Compaction.ClearToolResults`, `Plan`, `Workspace`, `Workspace.Backend`, `Workspace.Directory`, `Workspace.Memory`, `Workspace.Results`, `Workspace.Scratch` |
@@ -1408,6 +1408,18 @@ contenido de chat. El POST usa la clave de admisión serializada y el
 DELETE cancela por ID de turno. `Chat.AISDK` codifica un run raíz desde el
 inicio según UI Message Stream v1 de AI SDK 7. El host conecta el encoder
 a su transporte.
+
+`Chat.AGUI` codifica un intento raíz en AG-UI 1.0. Distingue el
+ID de run del Server del ID de cada intento en el protocolo. Los deltas
+elegibles forman mensajes por paso. El terminal confirmado lleva la salida
+aceptada. El snapshot y los parches exponen el número de paso. Una
+llamada se publica al admitirse, con argumentos validados, y conserva
+su `call_ref` hasta el resultado. Un resultado vetado conserva el estado
+de la llamada y lleva contenido vacío. Una pausa confirmada cierra el
+intento con un interrupt nativo. Los eventos `exagent.approval` proyectan
+la solicitud y la decisión confirmada. El host sirve el transporte
+y vincula la decisión al Store y al actor autorizado.
+[Receta Phoenix](../guides/recipes/framework-integrations.md#serve-ag-ui-from-phoenix)
 
 El constructor de Conversations valida el nombre registrado local y la
 factoría `:server` en el llamante mediante `ArgumentError`.
@@ -3557,6 +3569,25 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** La lane comparó `v2.3.0`, el corte anterior a ola 25 y el
   árbol integrado. La tabla de `REPORT-surface28.md` vincula cada decisión
   a los ensayos y a G3 o al backend externo correspondiente.
+
+### 2026-11-27 — Codificador AG-UI 1.0 (ola 29, propuesta 10)
+
+- **Problema.** El Server publica Event v2. Los clientes AG-UI precisan
+  los límites y las formas de evento de su propio protocolo.
+- **Decisión.** Añadir `Chat.AGUI` como API candidata. Declara la versión
+  1.0 en `RUN_STARTED`. Cada intento tiene su propio ID de protocolo.
+  Una pausa confirmada usa `RUN_FINISHED` con interrupt y emite
+  `exagent.approval` para los detalles C7.
+- **Alternativas.** Un Plug específico ligaría la admisión y la
+  autorización de revisiones al transporte. Un evento propio como único
+  cierre dejaría a los clientes AG-UI sin el outcome de interrupción.
+- **Impacto y migración.** Integración aditiva a partir de una página
+  autorizada y del cursor previo al intento. El Store conserva el
+  formato vigente. [Migración](../guides/migration.md#adopt-the-ag-ui-encoder)
+- **Evidencia.** Secuencias completas y propiedades de orden, clausura
+  y privacidad, más un Server C7 local con TestModel. El cliente oficial
+  1.0.5 en Node 26 leyó el SSE de la receta con éxito, pausa, reanudación
+  y fallo protegido. [AG-UI 1.0](https://docs.ag-ui.com/spec/1.0)
 
 ### 2026-11-26 — Schema vacío por defecto en tools ReqLLM (G3-w28)
 
