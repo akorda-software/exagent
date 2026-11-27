@@ -23,6 +23,21 @@ Select `:exagent` under `usage_rules:` to sync the package's
 `.claude/skills` for Claude Code.
 [UsageRules package skills](https://github.com/ash-project/usage_rules/blob/v1.3.1/README.md#pre-built-skills)
 
+### Offer Ash actions with durable approval
+
+Install the candidate `exagent_ash` 0.1.0 in an Ash 3.38.1+ app.
+In an AshPostgres host, `mix igniter.install exagent_ash` generates
+the ExAgent Store migration. Apply it with `mix ecto.migrate`
+and configure `ExAgent.Store.Postgres` for C7.
+
+When replacing individual `from_action/3` calls with `tools/2`, review
+the offered list and approval flags. `tools/2` requires approval for writes
+by default. Carry over custom names and pass deliberate overrides in
+the action's option list. Retain the original definition for existing
+continuations and assign a new reference if its tools change. A policy
+denial before dispatch now returns `:tool_error` to the model.
+[Framework integrations](recipes/framework-integrations.md#livebook-and-ash)
+
 ### Upgrade PostgreSQL and roll out a Store format level
 
 `mix exagent.install` generates one pinned Ecto migration for a new PostgreSQL

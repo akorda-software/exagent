@@ -1,7 +1,7 @@
 defmodule ExAgentAsh do
   @moduledoc stability: :candidate
   @moduledoc """
-  Expose a selected Ash 3 action as an `ExAgent.Tool`.
+  Build `ExAgent.Tool` definitions for public Ash 3 actions.
 
   The host supplies `%{actor: actor, tenant: tenant}` in `RunContext.deps`.
   Use explicit `nil` values for anonymous actors or non-tenant resources.
@@ -12,6 +12,67 @@ defmodule ExAgentAsh do
   alias ExAgent.{Options, RunContext, Tool}
   alias ExAgentAsh.Schema
   @label "ExAgentAsh.from_action"
+  @batch_label "ExAgentAsh.tools"
+
+  @doc """
+  Build tools for the public actions of a domain or an explicit action list.
+
+  Passing a domain offers every public action on its registered resources.
+  Pass a list of `{resource, action}` or `{resource, action, from_action_options}`
+  tuples to control what the model can call and customise the tool names.
+
+      ExAgentAsh.tools([
+        {MyApp.Catalog.Item, :find_by_sku},
+        {MyApp.Catalog.Item, :archive, name: "archive_item"}
+      ])
+
+  Writes require approval by default. Set `:requires_approval` in the batch
+  options to change the default for writes, or in an entry to override it
+  for that action. Reads only require approval when an entry requests it.
+  Private actions, unsupported schemas and duplicate tool names raise
+  `ArgumentError`.
+  """
+  @spec tools(module() | [{module(), atom()} | {module(), atom(), keyword()}], keyword()) ::
+          [Tool.t()]
+  def tools(domain_or_actions, opts \\ []) do
+    [requires_approval: approve_writes?] =
+      Options.validate!(opts, @batch_label, requires_approval: true)
+
+    Options.check!(is_boolean(approve_writes?), @batch_label, :requires_approval, "a boolean")
+
+    tools =
+      case domain_or_actions do
+        actions when is_list(actions) ->
+          Enum.map(actions, fn
+            {resource, action} ->
+              build_tool(resource, action, [], nil, approve_writes?)
+
+            {resource, action, action_opts} ->
+              build_tool(resource, action, action_opts, nil, approve_writes?)
+
+            _ ->
+              raise ArgumentError, "expected {resource, action} or {resource, action, opts}"
+          end)
+
+        domain ->
+          Options.check!(
+            Spark.Dsl.is?(domain, Ash.Domain),
+            @batch_label,
+            :domain,
+            "an Ash domain or a list of Ash actions"
+          )
+
+          for resource <- Ash.Domain.Info.resources(domain),
+              %{public?: true, name: action} <- Info.actions(resource) do
+            build_tool(resource, action, [], domain, approve_writes?)
+          end
+      end
+
+    names = Enum.map(tools, & &1.name)
+    if names != Enum.uniq(names), do: raise(ArgumentError, "Ash tools must have unique names")
+
+    tools
+  end
 
   @doc """
   Build a tool for a public action. Raises `ArgumentError` for unsupported
@@ -22,22 +83,26 @@ defmodule ExAgentAsh do
   `"primary_key"` object. The lookup uses the primary read action unless a
   different one is selected with `:read_action`.
 
-  Options include `:name`, `:description`, `:requires_approval` and
-  `:reconcile`. For a write, `:reconcile` accepts the read-only
-  arity-one `ExAgent.Tool.reconciler/0` callback. Bind its actor and tenant from
-  host-authorized scope. A dispatched C7 key is available in the action's
-  context under `[:exagent, :idempotency_key]`.
+  Set `:name`, `:description` or `:requires_approval` as needed. This
+  constructor defaults to `requires_approval: false`. For a write,
+  `:reconcile` accepts a read-only arity-one `t:ExAgent.Tool.reconciler/0`
+  callback. Bind its actor and tenant from host-authorized scope. A
+  dispatched C7 key is available under `[:exagent, :idempotency_key]`
+  in the action context.
   Read actions have `effect: :read`. All other actions have `effect: :write`.
   """
   @spec from_action(module(), atom(), keyword()) :: Tool.t()
-  def from_action(resource, action_name, opts \\ []) do
+  def from_action(resource, action_name, opts \\ []),
+    do: build_tool(resource, action_name, opts, nil, false)
+
+  defp build_tool(resource, action_name, opts, domain, approve_writes?) do
     opts =
       Options.validate!(opts, @label, [
         :name,
         :description,
         :read_action,
         :reconcile,
-        requires_approval: false
+        :requires_approval
       ])
 
     Options.check!(
@@ -63,15 +128,17 @@ defmodule ExAgentAsh do
     {keys, read_action} = record_lookup!(resource, action, opts[:read_action])
     name = Keyword.get_lazy(opts, :name, fn -> default_name(resource, action_name) end)
     description = Keyword.get(opts, :description, action.description || "Run #{name}")
+    effect = if action.type == :read, do: :read, else: :write
 
     Tool.new(
       name: name,
       description: description,
-      requires_approval: opts[:requires_approval],
+      requires_approval:
+        Keyword.get(opts, :requires_approval, effect == :write and approve_writes?),
       parameters_json_schema: Schema.for_action(resource, action, keys),
-      effect: if(action.type == :read, do: :read, else: :write),
+      effect: effect,
       reconcile: reconcile,
-      call: fn ctx, args -> execute(ctx, args, resource, action, keys, read_action) end
+      call: fn ctx, args -> execute(ctx, args, resource, action, keys, read_action, domain) end
     )
   end
 
@@ -111,9 +178,11 @@ defmodule ExAgentAsh do
          resource,
          action,
          keys,
-         read
+         read,
+         domain
        ) do
     opts = [actor: actor, tenant: tenant, authorize?: true]
+    opts = if domain, do: Keyword.put(opts, :domain, domain), else: opts
 
     action_opts =
       if is_binary(dispatch_key),
@@ -124,9 +193,7 @@ defmodule ExAgentAsh do
 
     case keys do
       [] ->
-        resource
-        |> dispatch(action, input, action_opts)
-        |> result(action.type)
+        dispatch(resource, action, input, action_opts)
 
       [_ | _] ->
         key = input(args, :primary_key, %{})
@@ -134,7 +201,7 @@ defmodule ExAgentAsh do
 
         case Ash.get(resource, identity, [action: read] ++ opts) do
           {:ok, %^resource{} = record} ->
-            record |> dispatch(action, input, action_opts) |> result(action.type)
+            dispatch(record, action, input, action_opts)
 
           _ ->
             {:tool_error, "Ash could not find an authorized record for that primary key."}
@@ -142,7 +209,7 @@ defmodule ExAgentAsh do
     end
   end
 
-  defp execute(_, _, _, _, _, _), do: {:error, :ash_context_missing}
+  defp execute(_, _, _, _, _, _, _), do: {:error, :ash_context_missing}
 
   # ExAgent validates JSON object keys without changing their original representation.
   defp input(args, field, default),
@@ -150,23 +217,34 @@ defmodule ExAgentAsh do
 
   defp dispatch(resource, %{type: :read} = action, input, opts) do
     query = Ash.Query.for_read(resource, action.name, input, opts)
-    if action.get?, do: Ash.read_one(query, opts), else: Ash.read(query, opts)
+    outcome = if action.get?, do: Ash.read_one(query, opts), else: Ash.read(query, opts)
+    result(outcome, :read)
   end
 
-  defp dispatch(resource, %{type: :create, name: name}, input, opts) do
-    resource |> Ash.Changeset.for_create(name, input, opts) |> Ash.create(opts)
-  end
+  defp dispatch(target, %{type: type, name: name}, input, opts) do
+    {subject, run} =
+      case type do
+        :create -> {Ash.Changeset.for_create(target, name, input, opts), &Ash.create/2}
+        :update -> {Ash.Changeset.for_update(target, name, input, opts), &Ash.update/2}
+        :destroy -> {Ash.Changeset.for_destroy(target, name, input, opts), &Ash.destroy/2}
+        :action -> {Ash.ActionInput.for_action(target, name, input, opts), &Ash.run_action/2}
+      end
 
-  defp dispatch(record, %{type: :update, name: name}, input, opts) do
-    record |> Ash.Changeset.for_update(name, input, opts) |> Ash.update(opts)
-  end
+    # A handler can return a Forbidden error after doing work. Only a policy
+    # refusal before dispatch tells us the handler did not run.
+    case Ash.can(subject, opts[:actor], tenant: opts[:tenant]) do
+      {:ok, decision} when decision in [true, :maybe] ->
+        subject |> run.(opts) |> result(type)
 
-  defp dispatch(record, %{type: :destroy, name: name}, input, opts) do
-    record |> Ash.Changeset.for_destroy(name, input, opts) |> Ash.destroy(opts)
-  end
+      {:ok, false} ->
+        {:tool_error, "Ash did not authorize this action."}
 
-  defp dispatch(resource, %{type: :action, name: name}, input, opts) do
-    resource |> Ash.ActionInput.for_action(name, input, opts) |> Ash.run_action(opts)
+      {:error, %Ash.Error.Forbidden{}} ->
+        {:tool_error, "Ash did not authorize this action."}
+
+      {:error, _} ->
+        {:tool_error, "Ash could not check authorization for this action."}
+    end
   end
 
   defp result(:ok, :destroy), do: {:ok, %{"destroyed" => true}}

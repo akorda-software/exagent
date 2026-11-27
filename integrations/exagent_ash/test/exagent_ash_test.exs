@@ -104,6 +104,13 @@ defmodule ExAgentAshTest do
         end)
       end
 
+      action :forbidden_after_dispatch do
+        run(fn _input, context ->
+          send(context.actor.observer, :ash_write)
+          {:error, Ash.Error.Forbidden.DomainRequiresAuthorization.exception(domain: Domain)}
+        end)
+      end
+
       action :lose_ack do
         run(fn input, context ->
           dispatch_key = get_in(input.context, [:exagent, :idempotency_key])
@@ -126,6 +133,35 @@ defmodule ExAgentAshTest do
       read :internal_read do
         public?(false)
       end
+    end
+  end
+
+  test "offers public domain actions and approves writes by default" do
+    tools = ExAgentAsh.tools(Domain)
+    assert Enum.any?(tools, &match?(%{name: "note_by_title", effect: :read}, &1))
+    assert Enum.any?(tools, &match?(%{name: "note_destroy", effect: :write}, &1))
+    refute Enum.any?(tools, &(&1.name == "note_internal_read"))
+    assert Enum.all?(tools, &(&1.requires_approval == (&1.effect == :write)))
+
+    assert [%{name: "find", requires_approval: true}, %{requires_approval: false}] =
+             ExAgentAsh.tools(
+               [
+                 {Note, :by_title, name: "find", requires_approval: true},
+                 {Note, :create}
+               ],
+               requires_approval: false
+             )
+
+    assert_raise ArgumentError, ~r/public Ash action/, fn ->
+      ExAgentAsh.tools([{Note, :internal_read}])
+    end
+
+    assert_raise ArgumentError, ~r/unique names/, fn ->
+      ExAgentAsh.tools([{Note, :create}, {Note, :create}])
+    end
+
+    assert_raise ArgumentError, ~r/expected.*boolean/, fn ->
+      ExAgentAsh.tools([], requires_approval: nil)
     end
   end
 
@@ -162,6 +198,7 @@ defmodule ExAgentAshTest do
 
     generic = ExAgentAsh.from_action(Note, :announce)
     assert generic.effect == :write
+    refute generic.requires_approval
     assert {:ok, _} = Tool.validate_args(generic, %{"input" => %{"labels" => ["one"]}})
     assert {:error, _} = Tool.validate_args(generic, %{"input" => %{"labels" => []}})
 
@@ -237,6 +274,19 @@ defmodule ExAgentAshTest do
   test "generic errors after dispatch leave a write uncertain without exposing Ash errors" do
     tool = ExAgentAsh.from_action(Note, :uncertain)
     assert {:unknown, :ash_action_failed} = tool.call.(ctx("room"), %{})
+  end
+
+  test "only the pre-dispatch policy denial confirms that a write did not run" do
+    [tool] = ExAgentAsh.tools([{Note, :forbidden_after_dispatch}])
+    deps = %{actor: %{role: :editor, observer: self()}, tenant: "room"}
+    ctx = %RunContext{deps: deps}
+    denied = %RunContext{deps: %{actor: nil, tenant: "room", authorize?: false}}
+
+    assert {:tool_error, "Ash did not authorize this action."} = tool.call.(denied, %{})
+    refute_received :ash_write
+
+    assert {:unknown, :ash_action_failed} = tool.call.(ctx, %{})
+    assert_received :ash_write
   end
 
   test "invalid configuration identifies the option without disclosing its value" do

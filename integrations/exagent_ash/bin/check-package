@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+if [[ $# != 2 ]]; then
+  printf 'Usage: %s EXAGENT_TAR NEW_EVIDENCE_DIRECTORY\n' "$0" >&2
+  exit 64
+fi
+
+core_tar=$(realpath -- "$1")
+integration=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+export EXAGENT_CHECK_ROOT
+EXAGENT_CHECK_ROOT=$(cd -- "$integration/../.." && pwd -P)
+fixture="$integration/test/package_consumer"
+
+source "$EXAGENT_CHECK_ROOT/bin/lib/mix-completion.sh"
+if [[ -f "$EXAGENT_CHECK_ROOT/.exagent-local/check-env.sh" ]]; then
+  source "$EXAGENT_CHECK_ROOT/.exagent-local/check-env.sh"
+fi
+
+unset MIX_EXS MIX_PATH MIX_BUILD_PATH MIX_DEPS_PATH MIX_INSTALL_RESTORE_PROJECT_DIR MIX_TEST_PARTITION
+export EXAGENT_OFFLINE=1 MIX_TARGET=host MIX_ENV=dev
+export EXAGENT_PG_PORT=${EXAGENT_PG_PORT:-55793}
+pg_bin=${EXAGENT_ASH_PG_BIN:-$(dirname -- "$(command -v initdb)")}
+
+mkdir -- "$2"
+evidence=$(realpath -- "$2")
+cd -- "$evidence"
+elixir --version > runtime.txt
+"$pg_bin/postgres" --version >> runtime.txt
+
+run_mix() {
+  local label=$1
+  shift
+  if ! mix_cli "$evidence/$label.done" "$@" > "$evidence/$label.log" 2>&1; then
+    printf '%s failed. See %s/%s.log\n' "$label" "$evidence" "$label" >&2
+    exit 1
+  fi
+  printf '%s passed\n' "$label"
+}
+
+package="$evidence/exagent_ash.tar"
+(
+  cd -- "$integration"
+  EXAGENT_ASH_HEX=1 run_mix hex-build hex.build --output "$package"
+)
+sha256sum -- "$core_tar" "$package" > packages.sha256
+tar -xOf "$package" metadata.config > metadata.config
+elixir -e '
+  {:ok, terms} = :file.consult("metadata.config")
+  metadata = Map.new(terms)
+  %{"name" => "exagent_ash", "licenses" => ["MIT"], "requirements" => requirements} = metadata
+  %{
+    "ash" => {"~> 3.38 and >= 3.38.1", false},
+    "exagent" => {"~> 3.0", false},
+    "igniter" => {"~> 0.8", true},
+    "jason" => {"~> 1.4", false}
+  } =
+    Map.new(requirements, fn req ->
+      %{"name" => name, "requirement" => requirement, "optional" => optional} = Map.new(req)
+      {name, {requirement, optional}}
+    end)
+'
+
+mkdir -p vendor/exagent vendor/exagent_ash
+tar -xOf "$core_tar" contents.tar.gz | tar -xz -C vendor/exagent
+tar -xOf "$package" contents.tar.gz | tar -xz -C vendor/exagent_ash
+test -f vendor/exagent_ash/LICENSE
+test ! -e vendor/exagent_ash/test
+
+# Separate the upstream installers so Ash's new compile-time settings take
+# effect before AshPostgres invokes Ash's code generator.
+run_mix new igniter.new ash_consumer --sup --yes
+cd ash_consumer
+run_mix install-ash igniter.install ash@3.38.1,simple_sat@0.1.4 --yes
+run_mix compile-ash deps.compile ash --force
+run_mix install-ash-postgres igniter.install ash_postgres@2.16.0 --yes
+
+# The package under test declares the real Hex requirement. This fixture
+# supplies the as-yet unpublished ExAgent release from its unpacked tarball.
+sed -i '/^  defp deps do$/{n;a\
+      {:exagent, path: "../vendor/exagent", override: true},
+}' mix.exs
+run_mix install-exagent-ash igniter.install exagent_ash@path:../vendor/exagent_ash --yes
+run_mix repeat-install exagent_ash.install --repo AshConsumer.Repo --yes
+
+shopt -s nullglob
+migrations=(priv/repo/migrations/*_migrate_exagent_to_v1.exs)
+[[ ${#migrations[@]} == 1 ]]
+rg -q 'ExAgent.Migration.up\(version: 1\)' "${migrations[0]}"
+
+cluster=$(mktemp -d "${TMPDIR:-/tmp}/exagent-ash-pg.XXXXXX")
+cleanup() {
+  local rc=$?
+  if [[ -f "$cluster/postmaster.pid" ]]; then
+    "$pg_bin/pg_ctl" -D "$cluster" -m fast -w stop >> "$evidence/postgres.log" 2>&1 ||
+      return 1
+  fi
+  rm -rf -- "$cluster"
+  return "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+"$pg_bin/initdb" -D "$cluster" -U postgres -A trust --no-locale --encoding=UTF8 > "$evidence/initdb.log"
+"$pg_bin/pg_ctl" -D "$cluster" -l "$evidence/postgres.log" -w \
+  -o "-h '' -p $EXAGENT_PG_PORT -c unix_socket_directories=. -c unix_socket_permissions=0700" start
+export EXAGENT_ASH_TEST_SOCKET="$cluster"
+
+cp -- "$fixture/domain.ex.source" lib/ash_consumer/notes.ex
+cp -- "$fixture/acceptance.exs.source" config/acceptance.exs
+cp -- "$fixture/approval_test.exs.source" test/approval_test.exs
+cp -- "$fixture/receipt_migration.exs.source" priv/repo/migrations/20000101000000_track_destroy_dispatches.exs
+printf '\nimport_config "acceptance.exs"\n' >> config/config.exs
+run_mix strict-compile compile --warnings-as-errors
+run_mix codegen ash.codegen notes
+
+export MIX_ENV=test
+for phase in pause resume denial; do
+  run_mix "$phase" test test/approval_test.exs --only "acceptance:$phase" --warnings-as-errors
+  rg -q '^Result: 1 passed' "$evidence/$phase.log"
+done
+
+printf 'Consumer evidence in %s\n' "$evidence"

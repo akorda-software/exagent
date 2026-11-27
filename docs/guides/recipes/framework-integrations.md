@@ -787,7 +787,6 @@ If you copied the dispatcher in 2.3, port its
 
 ## Livebook and Ash
 
-Two candidate Mix projects are available from the checkout as path dependencies.
 KinoExAgent renders results, responses and events in Livebook. Its widget
 displays a conversation from an already authorized Server PID using the
 shared chat reducer. Every collaborator in that notebook shares the Server's
@@ -795,9 +794,12 @@ scope. For a cluster, connect the notebook runtime and match the release's
 ExAgent build before passing it the authorized PID.
 [Cluster setup in KinoExAgent](https://github.com/akorda-software/exagent/tree/main/integrations/kino_exagent#connect-to-a-conversation-in-a-cluster)
 
-ExAgentAsh builds tools for selected public Ash actions. It derives the input schema from
-arguments and accepted attributes. Supply the authenticated actor and tenant
-in `deps:` when starting a run or rebuilding a durable run's options.
+The candidate ExAgentAsh package builds tools from an Ash domain or a list of
+public actions with `ExAgentAsh.tools/2`. Writes require approval by default.
+Supply the authenticated actor and tenant in `deps:` when starting or
+resuming a run. Ash enforces its policies when the tool executes.
+`mix igniter.install exagent_ash` prepares the Store migration in an
+AshPostgres app.
 [Ash package](https://github.com/akorda-software/exagent/tree/main/integrations/exagent_ash)
 
 ## Ingest durable jobs with Broadway

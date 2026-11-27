@@ -1,0 +1,153 @@
+defmodule AshConsumer.ApprovalTest do
+  use ExUnit.Case, async: false
+
+  alias AshConsumer.{Notes, Repo}
+  alias AshConsumer.Notes.Note
+  alias ExAgent.{Continuation, Message, Models.Test, Permissions, Store}
+  alias ExAgent.Message.Part.{ToolCall, ToolReturn}
+
+  @owner %{id: "owner"}
+  @visitor %{id: "visitor"}
+  @tenant "example-account"
+
+  @tag acceptance: :pause
+  test "a public domain write pauses before any Ash effect is dispatched" do
+    note = create_note()
+    runtime = runtime("approved")
+    tools = ExAgentAsh.tools(Notes)
+    refute Enum.any?(tools, &(&1.name == "note_internal"))
+
+    assert [%{requires_approval: true, effect: :write}] =
+             Enum.filter(tools, &(&1.name == "note_destroy"))
+
+    assert {:ok, %{status: :paused}} =
+             ExAgent.run(agent(note.id), "Delete this note", run_opts(runtime, @owner))
+
+    assert {:ok, [%{tool_name: "note_destroy", args: %{"primary_key" => %{"id" => id}}}]} =
+             Continuation.pending(runtime.store, runtime.id)
+
+    assert id == note.id
+    assert Ash.get!(Note, id, ash_opts(@owner)).id == id
+    assert receipts(id) == []
+  end
+
+  @tag acceptance: :resume
+  test "a second VM approves and resumes the destroy once using the original C7 key" do
+    runtime = runtime("approved")
+    request = pending(runtime)
+    id = get_in(request.args, ["primary_key", "id"])
+    agent = agent(id)
+    opts = run_opts(runtime, @owner)
+    ref = approve(runtime, request)
+
+    assert {:ok, %{status: :succeeded, output: "Deleted"}} = ExAgent.resume(agent, ref, opts)
+    assert Ash.get!(Note, id, [not_found_error?: false] ++ ash_opts(@owner)) == nil
+
+    assert {:ok, %{status: :completed, effects: effects}} =
+             Continuation.get(runtime.store, runtime.id)
+
+    assert [%{effect: :write, state: :confirmed, status: :succeeded, idempotency_key: key}] =
+             Enum.filter(effects, &(&1.tool_name == "note_destroy"))
+
+    assert is_binary(key)
+    assert receipts(id) == [[key]]
+    assert {:error, %{reason: :continuation_conflict}} = ExAgent.resume(agent, ref, opts)
+    assert receipts(id) == [[key]]
+  end
+
+  @tag acceptance: :denial
+  test "an approved call still applies the Ash write policy for the host actor" do
+    note = create_note()
+    runtime = runtime("denied")
+    # This actor can read the record, so denial must come from the destroy policy.
+    assert Ash.get!(Note, note.id, ash_opts(@visitor)).id == note.id
+    agent = agent(note.id, :tool_error, "Ash did not authorize this action.")
+    opts = run_opts(runtime, @visitor)
+
+    assert {:ok, %{status: :paused}} = ExAgent.run(agent, "Delete this note", opts)
+    ref = approve(runtime, pending(runtime))
+    assert {:ok, %{status: :succeeded, output: "Kept the note"}} = ExAgent.resume(agent, ref, opts)
+
+    assert Ash.get!(Note, note.id, ash_opts(@owner)).id == note.id
+    assert receipts(note.id) == []
+
+    assert {:ok, %{status: :completed, effects: effects}} =
+             Continuation.get(runtime.store, runtime.id)
+
+    assert [%{state: :confirmed, status: :tool_error}] =
+             Enum.filter(effects, &(&1.tool_name == "note_destroy"))
+  end
+
+  defp create_note do
+    opts = ash_opts(@owner)
+    Note |> Ash.Changeset.for_create(:create, %{owner_id: @owner.id}, opts) |> Ash.create!(opts)
+  end
+
+  defp ash_opts(actor), do: [actor: actor, tenant: @tenant, authorize?: true]
+
+  defp receipts(id) do
+    Repo.query!("SELECT effect_key FROM destroy_dispatches WHERE note_id = $1", [id]).rows
+  end
+
+  defp agent(id, status \\ :succeeded, content \\ %{"destroyed" => true}) do
+    call = %ToolCall{
+      tool_name: "note_destroy",
+      tool_call_id: "destroy",
+      args: %{"primary_key" => %{"id" => id}}
+    }
+
+    finish = fn messages, _params ->
+      assert [%ToolReturn{tool_call_id: "destroy", status: ^status, content: ^content}] =
+               Enum.filter(Message.parts(messages), &is_struct(&1, ToolReturn))
+
+      if status == :succeeded, do: "Deleted", else: "Kept the note"
+    end
+
+    ExAgent.new(tools: ExAgentAsh.tools(Notes), model: %Test{script: [{:tool_calls, [call]}, finish]})
+  end
+
+  defp runtime(id) do
+    %{
+      id: id,
+      store: Store.scoped({Store.Postgres, Repo}, @tenant),
+      durability: :durable,
+      expires_at: nil,
+      lease_ms: 30_000,
+      definition: %{"id" => "notes", "version" => "1"},
+      policy: %{"id" => "notes-review", "version" => "1"},
+      model_ref: %{"id" => "test-model", "version" => "1"},
+      model_codec: %{
+        dump: fn %Test{index: index} -> {:ok, %{"index" => index}} end,
+        load: fn %Test{} = model, %{"index" => index} -> {:ok, %{model | index: index}} end
+      }
+    }
+  end
+
+  defp run_opts(runtime, actor) do
+    [
+      continuation: runtime,
+      deps: %{actor: actor, tenant: @tenant},
+      permissions: Permissions.new!(default: :allow)
+    ]
+  end
+
+  defp pending(runtime) do
+    assert {:ok, [request]} = Continuation.pending(runtime.store, runtime.id)
+    request
+  end
+
+  defp approve(runtime, request) do
+    authorize = fn
+      "reviewer", :approve, %{tool_name: "note_destroy"} -> {:ok, "reviewer"}
+      _, _, _ -> {:error, :unauthorized}
+    end
+
+    assert {:ok, %{status: :approved, continuation: ref}} =
+             Continuation.decide(runtime.store, request, :approve,
+               actor: "reviewer",
+               authorize: authorize
+             )
+
+    ref
+  end
+end

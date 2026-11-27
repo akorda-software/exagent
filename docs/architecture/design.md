@@ -197,7 +197,7 @@ excepciones de API candidata cubiertas por esta garantía.
 | Pruebas y evaluación | `Eval.Online` con su cola local | `Case`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Online.Durable`, `Eval.Report`, `Eval.Result`, `Eval.Scenario`, `Eval.Suite`, `Fixture`, `Testing`, `Eval.Simulator`, `Eval.Capture` |
 | Observabilidad | `Observability.BoundedProcessor`, `Observability.OpenTelemetry` | `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
 | Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval`, `mix exagent.catalog.lock`, `mix exagent.mcp.lock`, `mix exagent.eval.capture`, opciones `--chat`, `--model`, `--auth` y `--scope` de la tarea de instalación |
-| Paquetes del checkout | — | `KinoExAgent` y `ExAgentAsh` |
+| Paquetes del checkout | — | `KinoExAgent`, `ExAgentAsh`, `mix exagent_ash.install` |
 | Evolución del Store | `Migration` | `Store.format_level/1`, `Store.finalize_format/2`, `mix exagent.upgrade` |
 | Seguimientos programados | — | `Tool.FollowUp`, `Jobs.Durable.FollowUps` |
 
@@ -4142,6 +4142,25 @@ Reabrir uno exige una entrada en el registro de decisiones.
   agente de fondo, un caso Eval y una tool MCP con ExUnit. La métrica de
   primer intento de un agente de código queda como G3 opcional.
   [Marcador y hallazgos](../../test/support/skills_scorecard/README.md)
+
+### 2026-11-27 — Aprobación durable de acciones Ash (ola 39, P7)
+
+- **Problema.** El adaptador Ash de checkout exigía construir cada tool y
+  declarar su revisión manualmente. Tampoco había verificación como paquete
+  ni una vía de instalación de C7 en una aplicación Ash sin Phoenix.
+- **Decisión.** El paquete candidato ofrece las acciones públicas de un
+  dominio o una lista del host. Clasifica las lecturas y exige aprobación
+  para las escrituras del lote. El instalador compone `exagent.upgrade`
+  para el Repo AshPostgres. Ash autoriza con el actor y tenant del host.
+  Una negativa antes de despachar se registra como `:tool_error`.
+  Un fallo tras el despacho sigue siendo incierto.
+- **Impacto.** Al adoptar `tools/2`, revisa las acciones, nombres y flags
+  de aprobación y versiona las definiciones modificadas. Para una
+  aprobación abierta conserva la definición que la originó.
+  [Migración](../guides/migration.md#offer-ash-actions-with-durable-approval)
+- **Evidencia.** El consumidor de ambos TARs instala la migración con Igniter
+  y comprueba la autorización del actor, el despacho único tras reiniciar
+  el BEAM y la clave persistida del efecto con PostgreSQL privado.
 
 ### 2026-11-27 — Uso incierto y reanudación en AI SDK (QA-w36a)
 

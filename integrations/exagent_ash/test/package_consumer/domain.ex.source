@@ -1,0 +1,64 @@
+defmodule AshConsumer.Notes do
+  use Ash.Domain, otp_app: :ash_consumer
+
+  resources do
+    resource(AshConsumer.Notes.Note)
+  end
+end
+
+defmodule AshConsumer.Notes.Note do
+  use Ash.Resource,
+    otp_app: :ash_consumer,
+    domain: AshConsumer.Notes,
+    data_layer: AshPostgres.DataLayer,
+    authorizers: [Ash.Policy.Authorizer]
+
+  postgres do
+    table("notes")
+    repo(AshConsumer.Repo)
+  end
+
+  attributes do
+    uuid_primary_key(:id)
+    attribute(:owner_id, :string, public?: true, allow_nil?: false)
+    attribute(:account, :string, allow_nil?: false)
+  end
+
+  multitenancy do
+    strategy(:attribute)
+    attribute(:account)
+  end
+
+  actions do
+    defaults([:read, create: [:owner_id]])
+
+    destroy :destroy do
+      primary?(true)
+      require_atomic?(false)
+
+      change before_action(fn changeset, _context ->
+               key = get_in(changeset.context, [:exagent, :idempotency_key])
+
+               AshConsumer.Repo.insert_all("destroy_dispatches", [
+                 %{note_id: changeset.data.id, effect_key: key}
+               ])
+
+               changeset
+             end)
+    end
+
+    read :internal do
+      public?(false)
+    end
+  end
+
+  policies do
+    policy action_type([:read, :create]) do
+      authorize_if(actor_present())
+    end
+
+    policy action(:destroy) do
+      authorize_if(expr(owner_id == ^actor(:id)))
+    end
+  end
+end

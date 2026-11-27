@@ -1,0 +1,10 @@
+defmodule AshConsumer.Repo.Migrations.TrackDestroyDispatches do
+  use Ecto.Migration
+
+  def change do
+    create table(:destroy_dispatches, primary_key: false) do
+      add(:note_id, :text, null: false)
+      add(:effect_key, :text, null: false)
+    end
+  end
+end

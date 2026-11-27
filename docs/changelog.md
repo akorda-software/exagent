@@ -14,6 +14,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   sync the published skills and rules into a consuming app.
   [Sync guidance after an upgrade](guides/migration.md#sync-coding-agent-guidance)
 
+- Candidate `exagent_ash` 0.1.0 adds `ExAgentAsh.tools/2` for public actions
+  from a domain or an explicit list. It requires approval for writes by
+  default. Ash policy denial before dispatch returns a confirmed tool error.
+  `mix igniter.install exagent_ash` composes the PostgreSQL Store migration
+  in an AshPostgres host. The package check runs approval across a VM restart
+  and policy denial from both Hex TARs.
+  [Migration](guides/migration.md#offer-ash-actions-with-durable-approval)
+
 - C7 groups its Store reducers by transition phase and its frame code by
   delegation, cursor restoration and workflow validation.
 
