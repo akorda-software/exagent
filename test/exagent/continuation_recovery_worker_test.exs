@@ -578,7 +578,7 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
 
     report = ExAgent.Mix.Doctor.report(:exagent, store: adapter, check_recovery: true)
 
-    doctor_issue = Map.put(issue, :unified_version, 3)
+    doctor_issue = Map.put(issue, :unified_version, 1)
 
     assert %{status: :missing, details: ^doctor_issue} =
              Enum.find(report.checks, &(&1.id == "store.recovery"))

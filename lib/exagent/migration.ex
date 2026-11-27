@@ -5,28 +5,26 @@ defmodule ExAgent.Migration do
 
   **Stability — Stable.**
 
-  Call from a transactional host Ecto migration. An upgrade from unified
-  version 2 to 3 pins both versions.
+  Call from a transactional host Ecto migration. A fresh installation or
+  enrollment of a 2.x schema pins version 1 on the way up and 0 on the way down.
 
-      def up, do: ExAgent.Migration.up(version: 3)
-      def down, do: ExAgent.Migration.down(version: 2)
+      def up, do: ExAgent.Migration.up(version: 1)
+      def down, do: ExAgent.Migration.down(version: 0)
 
   The version sequence is append-only. Once a version is published, its DDL
   stays fixed in both directions. Schema changes use a new version. Pin the
   version in the migration file so it can be replayed with later releases.
 
-  Version 1 includes the Store's historical SQL 1–6 and the Jobs, Budget,
-  RateLimiter, Memory and ResultStore relations. Version 2 adds Budget receipt
-  labels and threshold claims. Version 3 indexes pending timers in each
-  enrolled Store. Version 4 stores scheduled conversation follow-ups.
-  Oban and host application tables have their own
-  migrations. The Repo's first schema on its search
-  path owns the installation. An alternate Ecto prefix must match that schema.
+  Version 1 installs the Store schema including the pending timer index, and
+  the Jobs, Budget, RateLimiter, Memory, ResultStore and follow-up relations.
+  Oban and host application tables have their own migrations. The Repo's first
+  schema on its search path owns the installation. An alternate Ecto prefix
+  must match that schema.
 
   Set `:table` for a custom snapshots table and `:memory_table` for a custom
   Memory table. A custom snapshots table is installed alongside the default
   table used by durable Jobs. Use the same options in both directions.
-  Starting in version 4, `exagent_follow_ups` is reserved for scheduled follow-ups.
+  `exagent_follow_ups` is reserved for scheduled follow-ups.
 
   Existing ExAgent schemas can be enrolled in place. If SQL 6 reports a
   missing lease projection, backfill it with
@@ -47,13 +45,13 @@ defmodule ExAgent.Migration do
   alias ExAgent.UsageLimits.Budget.Postgres, as: Budget
 
   @compile {:no_warn_undefined, [Ecto.Migration, Budget, Quota, ResultStore]}
-  @version 4
+  @version 1
   @snapshots "exagent_snapshots"
   @memory "exagent_memory"
   @ledger "exagent_schema_migrations"
-  @budget_thresholds "exagent_spend_budget_thresholds"
   @shared ~w(exagent_jobs exagent_quota_cooldowns exagent_quota_attempts
-    exagent_spend_budget_reservations exagent_spend_budget_accounts exagent_tool_results)
+    exagent_spend_budget_thresholds exagent_spend_budget_reservations
+    exagent_spend_budget_accounts exagent_tool_results) ++ [FollowUps.table()]
 
   @doc "The latest unified schema version in this release."
   @spec current_version() :: pos_integer()
@@ -64,16 +62,11 @@ defmodule ExAgent.Migration do
   def up(opts \\ []), do: schedule(:up, opts, @version)
 
   @doc """
-  Roll back to the target `:version`, which defaults to 0. Version 4 can be removed
-  after pending follow-ups have been delivered or cancelled. Rolling back version 3 requires
-  settling or cancelling open timers in every enrolled Store table.
-  Stop the timer writers before draining the waits and dropping the index.
-  Rolling back version 2 drops Budget attribution and threshold claims while
-  preserving spend receipts. Switch every PostgreSQL Budget process to a
-  binary compatible with v1 before removing v2. The 3.0 Budget writer
-  requires v2 even for reservations without labels. Version 0
-  removes enrollment and empty tables created by the unified migration. It
-  preserves adopted tables and their additive schema repairs. It refuses to
+  Roll back to the target `:version`, which defaults to 0. Stop writers and
+  settle or cancel scheduled follow-ups and open timers in every enrolled Store
+  first. Version 0 removes enrollment and empty tables created by the unified
+  migration, plus the pending timer index on adopted Stores. Adopted tables
+  and their other additive schema repairs are preserved. Rollback refuses to
   undo a finalized format level.
   """
   @spec down(keyword()) :: :ok
@@ -102,17 +95,13 @@ defmodule ExAgent.Migration do
   end
 
   @doc false
-  def layout!(table, memory_table), do: layout!(table, memory_table, @version)
-
-  defp layout!(table, memory_table, version) do
+  def layout!(table, memory_table) do
     Postgres.validate_config!({__MODULE__, table: table})
     Memory.schema_sql(memory_table)
     new_names = store_tables(table) ++ [memory_table, sequence(memory_table)]
 
-    # Pinned migrations from before version 4 can replay an existing host layout.
     if Enum.uniq(new_names) != new_names or
-         Enum.any?(new_names, &(&1 in [@ledger, @budget_thresholds | @shared])) or
-         (version >= 4 and FollowUps.table() in new_names),
+         Enum.any?(new_names, &(&1 in [@ledger | @shared])),
        do: raise(ArgumentError, "ExAgent migration table names collide")
 
     {table, memory_table}
@@ -128,7 +117,7 @@ defmodule ExAgent.Migration do
 
     target = opts[:version]
     Options.check!(target in 0..@version, "Migration", :version, "a supported schema version")
-    {table, memory} = layout!(opts[:table], opts[:memory_table], target)
+    {table, memory} = layout!(opts[:table], opts[:memory_table])
     migration = ecto_migration!()
 
     migration.execute(fn ->
@@ -171,102 +160,24 @@ defmodule ExAgent.Migration do
        when enrolled != table or enrolled_memory != memory,
        do: raise(ArgumentError, "the unified schema uses different table options")
 
-  defp migrate(repo, nil, :up, target, table, memory) when target >= 1 do
-    enroll(repo, table, memory)
-    migrate(repo, %{version: 1}, :up, target, table, memory)
-  end
-
-  defp migrate(repo, %{version: version}, :up, target, table, _) when version < target do
-    for step <- (version + 1)..target, do: apply_version!(repo, :up, step, table)
-    :ok
-  end
-
-  defp migrate(repo, %{version: version} = state, :down, target, table, memory)
-       when version > 1 and version > target do
-    apply_version!(repo, :down, version, table)
-    migrate(repo, %{state | version: version - 1}, :down, target, table, memory)
-  end
+  defp migrate(repo, nil, :up, 1, table, memory), do: enroll(repo, table, memory)
 
   defp migrate(repo, state, :down, 0, _table, _memory) when not is_nil(state),
     do: unenroll(repo, state)
 
   defp migrate(_, _, _, _, _, _), do: :ok
 
-  defp apply_version!(repo, direction, step, table) do
-    check_version_change!(repo, direction, step, table)
-    statements!(repo, version_sql(direction, step, table))
-    applied = if direction == :up, do: step, else: step - 1
-    query!(repo, "UPDATE #{@ledger} SET version = $1 WHERE singleton", [applied])
-  end
-
-  defp check_version_change!(repo, :down, 3, table) do
-    for name <- store_tables(table) do
-      lock!(repo, name)
-
-      case RecoverySchema.open_timers?(repo, quote_name(name)) do
-        {:ok, false} ->
-          :ok
-
-        {:ok, true} ->
-          raise ArgumentError, "cannot remove the timer index with open timers in #{name}"
-
-        {:error, error} ->
-          raise error
-      end
-    end
-  end
-
-  defp check_version_change!(repo, :down, 4, _) do
-    table = FollowUps.table()
-    lock!(repo, table)
-    assert_empty!(repo, table)
-  end
-
-  defp check_version_change!(repo, :up, 4, _) do
-    if relation_exists?(repo, FollowUps.table()),
-      do: raise(ArgumentError, "the scheduled follow-up table name is already in use")
-  end
-
-  defp check_version_change!(_, _, _, _), do: :ok
-
-  defp version_sql(:up, 2, _table) do
-    [
-      "ALTER TABLE exagent_spend_budget_reservations ADD COLUMN labels jsonb",
-      """
-      CREATE TABLE #{@budget_thresholds} (
-        scope bytea NOT NULL REFERENCES exagent_spend_budget_accounts (scope),
-        window_start bigint NOT NULL,
-        threshold smallint NOT NULL CHECK (threshold BETWEEN 1 AND 100),
-        PRIMARY KEY (scope, window_start, threshold)
-      )
-      """
-    ]
-  end
-
-  defp version_sql(:down, 2, _table) do
-    [
-      "DROP TABLE #{@budget_thresholds}",
-      "ALTER TABLE exagent_spend_budget_reservations DROP COLUMN labels"
-    ]
-  end
-
-  defp version_sql(direction, 3, table) do
-    for name <- store_tables(table),
-        sql <- Postgres.migration_sql(direction, version: 7, table: name),
-        do: sql
-  end
-
-  defp version_sql(:up, 4, _table), do: FollowUps.migration_sql()
-  defp version_sql(:down, 4, _table), do: ["DROP TABLE #{FollowUps.table()}"]
-
   defp enroll(repo, table, memory) do
     stores = store_tables(table)
     relations = stores ++ [memory, sequence(memory) | @shared]
     created = Enum.reject(relations, &relation_exists?(repo, &1))
 
+    unless FollowUps.table() in created,
+      do: raise(ArgumentError, "the scheduled follow-up table name is already in use")
+
     levels =
       Map.new(stores, fn name ->
-        Enum.each(1..6, fn version ->
+        Enum.each(1..7, fn version ->
           statements!(repo, Postgres.migration_sql(:up, version: version, table: name))
         end)
 
@@ -280,6 +191,7 @@ defmodule ExAgent.Migration do
     statements!(repo, Quota.migration_sql(:up, version: 1))
     statements!(repo, Memory.schema_sql(memory))
     statements!(repo, ResultStore.migration_sql(:up, version: 1))
+    statements!(repo, FollowUps.migration_sql())
 
     query!(repo, """
     CREATE TABLE IF NOT EXISTS #{@ledger} (
@@ -301,9 +213,15 @@ defmodule ExAgent.Migration do
   end
 
   defp unenroll(repo, %{table: table, memory: memory, created: created, levels: levels}) do
+    follow_ups = FollowUps.table()
+    lock!(repo, follow_ups)
+    assert_empty!(repo, follow_ups)
+
     for name <- store_tables(table) do
       lock!(repo, name)
+      check_open_timers!(repo, name)
       :ok = result!(FormatState.remove(repo, quote_name(name), Map.fetch!(levels, name)))
+      statements!(repo, Postgres.migration_sql(:down, version: 7, table: name))
 
       if name in created do
         assert_empty!(repo, name)
@@ -313,11 +231,13 @@ defmodule ExAgent.Migration do
       end
     end
 
-    for name <- [memory | @shared], name in created do
+    for name <- [memory | @shared], name in created and name != follow_ups do
       lock!(repo, name)
       assert_empty!(repo, name)
       query!(repo, "DROP TABLE #{quote_name(name)}")
     end
+
+    query!(repo, "DROP TABLE #{quote_name(follow_ups)}")
 
     if sequence(memory) in created,
       do: query!(repo, "DROP SEQUENCE #{quote_name(sequence(memory))}")
@@ -332,6 +252,13 @@ defmodule ExAgent.Migration do
            FROM #{@ledger} WHERE singleton
            """).rows do
         [[version, table, memory, created, levels]] ->
+          if version == 1 and FollowUps.table() not in created,
+            do:
+              raise(
+                ArgumentError,
+                "recreate the unified schema installed by a 3.0 development build"
+              )
+
           %{
             version: version,
             table: table,
@@ -366,6 +293,19 @@ defmodule ExAgent.Migration do
 
   defp lock!(repo, table),
     do: query!(repo, "LOCK TABLE #{quote_name(table)} IN ACCESS EXCLUSIVE MODE")
+
+  defp check_open_timers!(repo, name) do
+    case RecoverySchema.open_timers?(repo, quote_name(name)) do
+      {:ok, false} ->
+        :ok
+
+      {:ok, true} ->
+        raise ArgumentError, "cannot remove the timer index with open timers in #{name}"
+
+      {:error, error} ->
+        raise error
+    end
+  end
 
   defp assert_empty!(repo, table) do
     unless query!(repo, "SELECT 1 FROM #{quote_name(table)} LIMIT 1").rows == [],

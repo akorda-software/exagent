@@ -877,11 +877,8 @@ defmodule ExAgent.Message do
   defp to_encodable(%Part.System{content: c, dynamic_ref: d}),
     do: %{"__type__" => "system", "content" => c, "dynamic_ref" => d}
 
-  defp to_encodable(%Part.JobNotice{follow_up: nil} = part),
-    do: Map.put(Part.JobNotice.metadata(part), :__type__, "job_notice_v1")
-
   defp to_encodable(%Part.JobNotice{} = part),
-    do: Map.put(Part.JobNotice.metadata(part), :__type__, "job_notice_v2")
+    do: Map.put(Part.JobNotice.metadata(part), :__type__, "job_notice_v1")
 
   defp to_encodable(%Part.User{content: c, timestamp: ts}),
     do: %{"__type__" => "user", "content" => c} |> maybe_put_ts(ts)
@@ -980,26 +977,21 @@ defmodule ExAgent.Message do
 
   defp from_encodable(
          %{"__type__" => "job_notice_v1", "job_id" => id, "status" => status, "tool_name" => name} =
-           p
-       )
-       when map_size(p) == 4,
-       do: %Part.JobNotice{
-         job_id: id,
-         status: Part.JobNotice.decode_status(status),
-         tool_name: name
-       }
+           part
+       ) do
+    topic = part["follow_up"]
 
-  defp from_encodable(
-         %{
-           "__type__" => "job_notice_v2",
-           "job_id" => id,
-           "status" => "succeeded",
-           "tool_name" => name,
-           "follow_up" => topic
-         } = part
-       )
-       when map_size(part) == 5 and is_binary(topic),
-       do: %Part.JobNotice{job_id: id, status: :succeeded, tool_name: name, follow_up: topic}
+    unless map_size(part) == 4 or
+             (map_size(part) == 5 and status == "succeeded" and is_binary(topic)),
+           do: raise(ArgumentError, "invalid job notice")
+
+    %Part.JobNotice{
+      job_id: id,
+      status: Part.JobNotice.decode_status(status),
+      tool_name: name,
+      follow_up: topic
+    }
+  end
 
   defp from_encodable(%{"__type__" => "user"} = p),
     do: %Part.User{content: p["content"], timestamp: parse_ts(p["timestamp"])}

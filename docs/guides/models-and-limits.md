@@ -1829,7 +1829,7 @@ and classifier guards and tools. Each classifier inference reserves before
 dispatch. A successful qualified price settles the hold. Failed attempts
 keep their reservation or raise it to a known subtotal.
 
-Apply unified ExAgent migration version 2 on the Repo and search path shared by the
+Apply unified ExAgent migration version 1 on the Repo and search path shared by the
 replicas. [Migration](migration.md#upgrade-postgresql-and-roll-out-a-store-format-level)
 
 ```elixir

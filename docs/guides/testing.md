@@ -303,7 +303,7 @@ Save a redacted case with `ExAgent.Case.to_map/1` and load it with
 on `ExAgent.Eval.Case`. The case document stores JSON data and capture
 metadata. Supply executable run options at the test site.
 
-Run the redacted case against a local harness. A v4 cassette matches full model
+Run the redacted case against a local harness. A v1 cassette matches full model
 requests, so make a fresh recording with the test configuration and substitute
 every admitted tool. Here the cassette keeps the same model replies while a
 change to the application's output validator fixes the regression.
@@ -363,7 +363,7 @@ defmodule DocumentationRegressionTest do
 end
 ```
 
-In your suite, keep the reviewed case and v4 file under its case name and use
+In your suite, keep the reviewed case and cassette under its case name and use
 [CI replay](#replay-an-evaluation-suite-in-ci) with the same test setup.
 For a failure at model dispatch, use `ExAgent.Models.Test.stream/2` to script
 the error in ExUnit. A cassette needs a complete model response for each
@@ -376,7 +376,7 @@ It defaults to the file's basename. The opener checks the name before
 reading a cassette or starting its recording process.
 
 Set `stream_events: :verbatim` when recording to save the exact sequence of
-normalized model events in a v4 cassette. Use a path in the test's temporary
+normalized model events in a v1 cassette. Use a path in the test's temporary
 directory. This example checks that replay delivers the same split inside
 the word `alpha`.
 
@@ -430,14 +430,14 @@ A failed, interrupted or incomplete recording keeps the previous file.
 Replay preserves the stored order and boundaries. Use
 `Models.Test.stream/2` for barriers, failures and cancellation timing.
 
-Replay detects v1 through v4 automatically. V1 and buffered-only entries
-synthesize deltas from the terminal. An empty event capture delivers the
+Entries without recorded events synthesize deltas from the terminal.
+An empty event capture delivers the
 terminal immediately. Existing `:record_missing` hits retain their recorded
 payload. Re-record the streamed cases that need exact chunks.
 
 ## Match concurrent cassette requests
 
-V3 and v4 match each request by path, request fingerprint and 1-based ordinal
+Cassette v1 matches each request by path, request fingerprint and 1-based ordinal
 for that fingerprint on the path. Flow and Composition use the declared
 workflow ID, version and step ID. A step keeps its path on resume when
 given the same open cassette. Requests on separate paths can finish in
@@ -458,7 +458,7 @@ right = ExAgent.run_stream(agent, prompt, fixture: Fixture.with_label(fixture, "
 Use a labeled view in `root_options: [fixture: view]` for a workflow.
 Inside a tool, use `ExAgent.RunContext.fixture/1` to get the inherited
 cassette. Give each sibling a stable label in recording and replay.
-V4 appends the labels to their inherited paths.
+The cassette appends the labels to their inherited paths.
 
 ```elixir
 alias ExAgent.{Fixture, Models.Test, RunContext, Tool}
@@ -484,11 +484,9 @@ Tool.new(
 
 A path shared by independent runs with the same fingerprint fails with
 `:fixture_ambiguous`. Overlapping captures of the same request on one path
-also fail. V3 cassettes replay their original paths. A v1 or v2 request matches
-by fingerprint when it has a single recording. Re-record duplicate legacy
-fingerprints or cases that gain child labels using
-`:record` or `mix exagent.eval --record`. A failed `:record_missing` keeps
-the previous file.
+also fail. Re-record cases that gain child labels using
+`:record` or `mix exagent.eval --record`. A failed `:record_missing`
+keeps the previous file.
 
 ## Test the external boundary separately
 
@@ -573,16 +571,15 @@ substitutes and evaluators deterministic. A case is recorded
 when every model request succeeded, even if it fails deterministically; the
 pass-rate gate then decides on replay.
 
-Cassette v4 stores phased assistant text in the response. Exact stream capture
-also retains `:commentary_delta`. Earlier entries restore the terminal and the
-deltas available in their recording.
+Cassette v1 stores phased assistant text in the response. Exact stream capture
+also retains `:commentary_delta`.
 [Assistant narration](models-and-limits.md#read-assistant-narration)
 
 An unmatched model request reports `fixture_miss`. Ambiguous matches report
 `fixture_ambiguous`, even when a target or evaluator handles the request
 error. Both report the case and attempt in text, JUnit and stderr. JSON puts
 the type in the attempt's `error` for a target request or in the score's
-`diagnostic` in v3 and v4 for a grader request. Use `mix exagent.eval --record-missing`
+`diagnostic` for a grader request. Use `mix exagent.eval --record-missing`
 for new requests. For ambiguity, assign independent roots stable labels
 and use `mix exagent.eval --record`.
 
@@ -620,14 +617,12 @@ error diagnostics. Add `--include-content` when you need previews or reasons.
 Use safe case and evaluator names, which appear in reports. A detailed report
 can include whatever content remains after cassette redaction.
 
-The v4 JSON written by `--save`, `--format json` and `to_map/1` stores
+The v1 JSON written by `--save`, `--format json` and `to_map/1` stores
 per-attempt `results`, comparison provenance and suite and case reliability.
 Load the report to reconstruct `summary` from the
 scores. The reader accepts detailed and content-free reports before the
-application starts. It reads versions 1–4 and rejects repeated
-`{case, attempt}` keys with `{:error, {:duplicate_attempt, {case, attempt}}}`.
-Re-run a v1 or v2 baseline target with the versioned suite to create
-comparable evidence.
+application starts and rejects repeated `{case, attempt}` keys with
+`{:error, {:duplicate_attempt, {case, attempt}}}`.
 
 ```elixir
 map = report_path |> File.read!() |> Jason.decode!()
@@ -636,14 +631,11 @@ Map.take(report.summary, [:runs, :pass_rate])
 ```
 
 For programmatic export, match the map from the successful return before
-encoding it with Jason. Use `version: 3` when exporting to a v3 reader.
+encoding it with Jason.
 
 ```elixir
 {:ok, current} = ExAgent.Eval.Report.to_map(report)
 File.write!("report.json", Jason.encode!(current))
-
-{:ok, legacy} = ExAgent.Eval.Report.to_map(report, version: 3)
-File.write!("report-v3.json", Jason.encode!(legacy))
 ```
 
 Pass `include_content: true` to opt in to previews and reasons.
@@ -699,10 +691,8 @@ turns' subtotals and marks the row `incomplete_turn`. Token, request and tool
 coverage reflect the missing turn. The total cost is unknown. Replay runs tools
 and authorization against fresh records.
 
-Conversation reports carry turn metadata in JSON v4 and v3. For a legacy reader,
-pass `version: 2` or `version: 1` to `ExAgent.Eval.Report.to_map/2`.
-Both legacy projections omit comparison provenance. Version 1 also omits
-turn metadata and uses null for interrupted request and tool-call counts.
+Report JSON v1 retains turn metadata, qualified subtotals and comparison
+provenance.
 
 Run the reference case with `EXAGENT_OFFLINE=1 MIX_ENV=test mix run
 examples/conversation_eval.exs`. It checks the corrected title, the authorized

@@ -61,11 +61,10 @@ that match the installed version.
   calls in the host's Ecto migration. Published versions keep their DDL.
   On an existing host, run `mix exagent.upgrade --yes` and then
   `mix ecto.migrate`. The task pins rollback to the previous unified version
-  in the selected Repo's migration files (0 for 2.x). Version 1
-  includes C7 run headers, keyed turn receipts and segmented snapshots.
-  Version 2 adds Budget attribution and threshold claims and is required
-  for the current Budget writer. Version 3 installs the timer index.
-  Version 4 adds the pending follow-up table and its indexes.
+  in the selected Repo's migration files (0 for 2.x). Unified version 1
+  includes C7 run headers, keyed turn receipts, segmented snapshots, the
+  pending timer index, Budget attribution and thresholds, and scheduled
+  follow-ups.
   [Scheduled follow-ups](docs/guides/migration.md#enable-scheduled-follow-ups)
   Use `ExAgent.Store.Postgres.rebuild_run_headers/1` if the upgrade reports
   a missing lease projection. Use a descriptor with `segments: true` to

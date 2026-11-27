@@ -644,7 +644,7 @@ or a Composition/Flow leaf rejects it with `{:tool_requires_deferral, name}`
 and a `:not_executed` return. A Server snapshot store alone is insufficient.
 The same check applies when consuming a stream.
 PostgreSQL checks the timer index before starting a root with a declared
-deferral tool and before dispatching such a tool. Apply unified migration 3
+deferral tool and before dispatching such a tool. Apply unified migration 1
 to enable them. [PostgreSQL timer setup](migration.md#schedule-durable-timer-deferrals)
 
 A tool whose work continues outside the run (a render job, a form a person
@@ -779,7 +779,7 @@ tools = ExAgent.Tool.FollowUp.tools(store, max_pending: 8)
 Authorize `:deliver_follow_up` for the system actor and the current
 conversation identified by the target's `:namespace` and `:id`. Use
 `:run_options` within `:follow_ups` to supply trusted per-turn dependencies
-or permissions. PostgreSQL needs [unified migration 4](migration.md#enable-scheduled-follow-ups).
+or permissions. PostgreSQL needs [unified migration 1](migration.md#enable-scheduled-follow-ups).
 With ETS, pending jobs survive conversation owner restarts while the Store
 owner lives.
 
@@ -1063,7 +1063,7 @@ rotation and keeps their positions independently. Size the interval for
 the number of namespaces and pages it needs to visit. PostgreSQL needs
 the recovery index included in unified migration 1. ETS maintains the index
 under its owner. If a PostgreSQL table has pending timers and lacks the
-SQL 7 index from unified migration 3, sweep reports `%{reason: :store_migration_required, version: 7}`
+SQL 7 index from unified migration 1, sweep reports `%{reason: :store_migration_required, version: 7}`
 in `:issues` and continues recovering other candidates in the namespace.
 [Store migration](migration.md#index-postgresql-recovery-candidates)
 

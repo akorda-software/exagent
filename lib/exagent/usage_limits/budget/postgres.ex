@@ -6,7 +6,7 @@ if Code.ensure_loaded?(Ecto) do
 
     **Stability — Stable.**
 
-    Apply version 2 of `ExAgent.Migration` on the Repo's search path. Construct
+    Apply version 1 of `ExAgent.Migration` on the Repo's search path. Construct
     a handle per tenant with the same initial ceiling in cents and window length
     across replicas. The ceiling rounds down to a whole microcent.
     The first reservation binds the policy for that account. Use
@@ -210,12 +210,22 @@ if Code.ensure_loaded?(Ecto) do
         CREATE INDEX IF NOT EXISTS exagent_spend_budget_window
           ON exagent_spend_budget_reservations (scope, window_start)
           WHERE charged_microcents IS NOT NULL
+        """,
+        "ALTER TABLE exagent_spend_budget_reservations ADD COLUMN labels jsonb",
+        """
+        CREATE TABLE exagent_spend_budget_thresholds (
+          scope bytea NOT NULL REFERENCES exagent_spend_budget_accounts (scope),
+          window_start bigint NOT NULL,
+          threshold smallint NOT NULL CHECK (threshold BETWEEN 1 AND 100),
+          PRIMARY KEY (scope, window_start, threshold)
+        )
         """
       ]
     end
 
     def migration_sql(:down),
       do: [
+        "DROP TABLE IF EXISTS exagent_spend_budget_thresholds",
         "DROP TABLE IF EXISTS exagent_spend_budget_reservations",
         "DROP TABLE IF EXISTS exagent_spend_budget_accounts"
       ]

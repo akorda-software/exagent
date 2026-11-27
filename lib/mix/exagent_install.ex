@@ -155,21 +155,30 @@ if Code.ensure_loaded?(Igniter) do
       version = ExAgent.Migration.current_version()
       previous = previous_schema_version(migrations)
 
-      if previous < version do
-        layout = Keyword.take(opts, [:table, :memory_table])
-        up = [version: version] ++ layout
-        down = [version: previous] ++ layout
+      cond do
+        previous < version ->
+          layout = Keyword.take(opts, [:table, :memory_table])
+          up = [version: version] ++ layout
+          down = [version: previous] ++ layout
 
-        Ecto.gen_migration(i, repo, "migrate_exagent_to_v#{version}",
-          on_exists: :skip,
-          timestamp: migration_timestamp(migrations),
-          body: """
-          def up, do: ExAgent.Migration.up(#{inspect(up)})
-          def down, do: ExAgent.Migration.down(#{inspect(down)})
-          """
-        )
-      else
-        i
+          Ecto.gen_migration(i, repo, "migrate_exagent_to_v#{version}",
+            on_exists: :skip,
+            timestamp: migration_timestamp(migrations),
+            body: """
+            def up, do: ExAgent.Migration.up(#{inspect(up)})
+            def down, do: ExAgent.Migration.down(#{inspect(down)})
+            """
+          )
+
+        previous > version ->
+          Igniter.add_issue(
+            i,
+            "Found a host migration pinned to unified ExAgent version #{previous}. " <>
+              "This release supports up to version #{version}."
+          )
+
+        true ->
+          i
       end
     end
 

@@ -234,7 +234,7 @@ defmodule ExAgent.FlowManifestTest do
   end
 
   @tag :tmp_dir
-  test "cassette v4 distinguishes identical item requests when manifest order changes", c do
+  test "the cassette distinguishes identical item requests when manifest order changes", c do
     calls = :atomics.new(1, signed: false)
     flow = flow(fn _, _ -> "response #{:atomics.add_get(calls, 1, 1)}" end, max_concurrency: 1)
     manifest = Enum.map(["z", "a"], &%{id: &1, input: "same prompt"})
@@ -247,7 +247,7 @@ defmodule ExAgent.FlowManifestTest do
 
     assert {:ok, %{recorded: 2}} = Fixture.close(recorder)
 
-    assert %{"version" => 4, "attempts" => [%{"interactions" => [z, a]}]} =
+    assert %{"version" => 1, "attempts" => [%{"interactions" => [z, a]}]} =
              path |> File.read!() |> Jason.decode!()
 
     assert z["fingerprint"] == a["fingerprint"]

@@ -24,8 +24,6 @@ defmodule ExAgent.Store.Postgres.Admissions do
   end
 
   def migration_sql(:down, table) do
-    prefix = Admission.watermark_prefix()
-
     [
       """
       DO $admissions$
@@ -34,7 +32,7 @@ defmodule ExAgent.Store.Postgres.Admissions do
         IF EXISTS (
           SELECT 1 FROM #{table}
           WHERE admission_scope IS NOT NULL
-            OR (key LIKE 'admission:%' AND left(data, #{byte_size(prefix)}) = '#{prefix}')
+            OR key LIKE 'admission:%'
         ) THEN
           RAISE EXCEPTION 'Store migration 5 still holds admission data';
         END IF;
@@ -93,8 +91,9 @@ defmodule ExAgent.Store.Postgres.Admissions do
 
     with {:ok, %{rows: [[bytes, stored, expires, now]]}} when is_integer(now) <-
            query(repo, sql, [physical, receipt_key(physical, digest)]),
-         {:ok, layout} <- Admission.decode_state(bytes, scope) do
-      case evaluate(layout, key, :lookup, now, stored, expires, nil) do
+         {:ok, floor} <- Admission.decode_watermark(bytes, scope),
+         {:ok, row} <- Admission.decode_receipt(stored, expires) do
+      case Admission.evaluate(key, :lookup, now, floor, row, nil) do
         {reply, :keep} -> reply
         {_, {:commit, _, _}} -> {:advance, now}
       end
@@ -115,20 +114,21 @@ defmodule ExAgent.Store.Postgres.Admissions do
         observed
       ) do
     with {:ok, bytes} <- lock_root(repo, table, physical, scope),
-         {:ok, layout} <- Admission.decode_state(bytes, scope),
-         {:ok, {stored, expires, now}} <- read_locked_target(repo, table, physical, digest) do
+         {:ok, floor} <- Admission.decode_watermark(bytes, scope),
+         {:ok, {stored, expires, now}} <- read_locked_target(repo, table, physical, digest),
+         {:ok, row} <- Admission.decode_receipt(stored, expires) do
       group = Admission.approval_group(action)
       count_live = fn floor -> count_live(repo, table, physical, floor, group) end
 
-      case evaluate(layout, key, action, max(now, observed), stored, expires, count_live) do
+      case Admission.evaluate(key, action, max(now, observed), floor, row, count_live) do
         {{:error, _} = error, :keep} ->
           error
 
         {reply, :keep} ->
           {:ok, reply}
 
-        {reply, {:commit, floor, rows}} ->
-          with :ok <- write(repo, table, physical, scope, floor, rows), do: {:ok, reply}
+        {reply, {:commit, floor, row}} ->
+          with :ok <- write(repo, table, physical, scope, floor, digest, row), do: {:ok, reply}
       end
     end
   end
@@ -173,31 +173,6 @@ defmodule ExAgent.Store.Postgres.Admissions do
     end
   end
 
-  defp evaluate({:legacy, journal}, key, action, now, nil, nil, _) do
-    case Admission.apply_action(journal, key, action, now) do
-      {reply, ^journal} -> {reply, :keep}
-      {reply, next} -> {reply, {:commit, next["floor"], Map.to_list(next["entries"])}}
-    end
-  end
-
-  defp evaluate({:indexed, watermark}, {_, digest} = key, action, now, bytes, expires, count_live) do
-    case Admission.decode_receipt(bytes, expires) do
-      {:ok, row} ->
-        case Admission.evaluate(key, action, now, watermark, row, count_live) do
-          {reply, {:commit, floor, row}} ->
-            {reply, {:commit, floor, if(row, do: [{digest, row}], else: [])}}
-
-          unchanged ->
-            unchanged
-        end
-
-      {:error, _} = error ->
-        {error, :keep}
-    end
-  end
-
-  defp evaluate(_, _, _, _, _, _, _), do: {{:error, :invalid_record}, :keep}
-
   defp count_live(repo, table, physical, floor, nil) do
     sql = "SELECT count(*) FROM #{table} WHERE admission_scope = $1 AND admission_expires_at > $2"
 
@@ -222,33 +197,30 @@ defmodule ExAgent.Store.Postgres.Admissions do
     end
   end
 
-  defp write(repo, table, physical, scope, floor, rows) do
-    # The inserted or replaced rows expire strictly after the pruned range.
+  defp write(repo, table, physical, scope, floor, digest, row) do
+    # A receipt, when present, expires strictly after the pruned range.
     sql = """
     WITH expired AS (
       DELETE FROM #{table} WHERE admission_scope = $1 AND admission_expires_at <= $3
     ), written AS (
       INSERT INTO #{table} AS receipt (key, data, admission_scope, admission_expires_at)
-      SELECT incoming.key, incoming.data, $1, incoming.expires
-      FROM unnest($4::text[], $5::text[], $6::bigint[]) AS incoming(key, data, expires)
+      SELECT $4::text, $5::text, $1, $6::bigint WHERE $4::text IS NOT NULL
       ON CONFLICT (key) DO UPDATE SET data = excluded.data, updated_at = clock_timestamp()
       WHERE receipt.admission_scope = excluded.admission_scope
         AND receipt.admission_expires_at = excluded.admission_expires_at
       RETURNING key
     )
     UPDATE #{table} SET data = $2, updated_at = clock_timestamp()
-    WHERE key = $1 AND (SELECT count(*) FROM written) = cardinality($4)
+    WHERE key = $1 AND ($4::text IS NULL OR EXISTS (SELECT 1 FROM written))
     RETURNING key
     """
 
-    {keys, bodies, expiries} =
-      rows
-      |> Enum.map(fn {digest, row} ->
-        {receipt_key(physical, digest), Jason.encode!(row), row["expires"]}
-      end)
-      |> :lists.unzip3()
+    {key, body, expiry} =
+      if row,
+        do: {receipt_key(physical, digest), Jason.encode!(row), row["expires"]},
+        else: {nil, nil, nil}
 
-    params = [physical, Admission.encode_watermark(floor, scope), floor, keys, bodies, expiries]
+    params = [physical, Admission.encode_watermark(floor, scope), floor, key, body, expiry]
 
     case query(repo, sql, params) do
       {:ok, %{rows: [[^physical]]}} -> :ok

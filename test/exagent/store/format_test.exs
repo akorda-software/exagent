@@ -29,20 +29,20 @@ defmodule ExAgent.Store.FormatTest do
     end
   end
 
-  test "3.0 reads both header versions and diagnoses newer codec revisions" do
+  test "3.0 reads census headers at v1 and diagnoses unsupported revisions" do
     record = Fixture.ready()
     key = Fixture.key()
     header = RunHeader.encode(record, true)
-    assert [2 | parts] = Jason.decode!(header)
-    older_header = Jason.encode!([1 | Enum.drop(parts, -1)])
+    assert [1 | parts] = Jason.decode!(header)
+    development_header = Jason.encode!([1 | Enum.drop(parts, -1)])
 
-    assert {:ok, %{references: [_]} = summary} = RunHeader.read(header, key)
-    assert {:ok, older_summary} = RunHeader.read(older_header, key)
-    assert older_summary == Map.delete(summary, :references)
-    assert :ok = RunHeader.verify(older_header, header, key)
+    assert {:ok, %{references: [_]}} = RunHeader.read(header, key)
+    assert {:error, :invalid_record} = RunHeader.read(development_header, key)
+    assert {:error, :invalid_record} = RunHeader.verify(development_header, header, key)
+    assert :ok = RunHeader.verify(header, header, key)
 
     assert {:error, {:unsupported_store_format, :run_header, 2, 1}} =
-             RunHeader.read(Jason.encode!([3 | parts]), key)
+             RunHeader.read(Jason.encode!([2 | parts]), key)
 
     assert {:error, {:unsupported_store_format, :record, 2, 1}} =
              Record.decode_stored(Jason.encode!(%{record | "record_version" => 3}), key)

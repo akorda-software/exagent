@@ -185,7 +185,7 @@ defmodule ExAgent.PermissionComparatorsTest do
       policy = allow({:path, root})
 
       assert decide(policy, ["#{root}/./#{basename}", "#{root}/dir/../#{basename}"]) == :allow
-      assert decide(policy, ["#{root}/./#{basename}", "#{root}/../#{basename}"]) == :deny
+      assert decide(policy, ["#{root}/./#{basename}", "#{root}/../sibling-#{basename}"]) == :deny
       assert decide(policy, "#{root}-other/#{basename}") == :deny
     end
   end
@@ -230,20 +230,20 @@ defmodule ExAgent.PermissionComparatorsTest do
     end
   end
 
-  test "v3 policies serialize canonical data and retain the legacy v1 and v2 shapes" do
+  test "v2 policies serialize all argument rules and keep the published name rules readable" do
     legacy = Permissions.new!(rules: [{"tool", :deny}])
     v1 = %{"default" => "allow", "rules" => [["^tool$", Regex.opts(~r/^tool$/), "deny"]]}
     assert Permissions.dump(legacy) == v1
     assert Permissions.dump(Permissions.load!(v1)) == v1
 
-    v2 = %{
+    globs = %{
       "default" => "allow",
       "version" => 2,
       "rules" => [%{"tool" => "tool", "action" => "ask", "args" => [[["value"], "git *"]]}]
     }
 
-    assert Permissions.dump(Permissions.new!(rules: [rule(:ask, "git *")])) == v2
-    assert Permissions.dump(Permissions.load!(v2)) == v2
+    assert Permissions.dump(Permissions.new!(rules: [rule(:ask, "git *")])) == globs
+    assert Permissions.dump(Permissions.load!(globs)) == globs
 
     policy =
       Permissions.new!(
@@ -259,9 +259,9 @@ defmodule ExAgent.PermissionComparatorsTest do
         ]
       )
 
-    v3 = %{
+    canonical = %{
       "default" => "deny",
-      "version" => 3,
+      "version" => 2,
       "rules" => [
         %{
           "tool" => "tool",
@@ -279,12 +279,16 @@ defmodule ExAgent.PermissionComparatorsTest do
       ]
     }
 
-    assert Permissions.dump(policy) == v3
-    loaded = v3 |> Jason.encode!() |> Jason.decode!() |> Permissions.load!()
-    assert Permissions.dump(loaded) == v3
+    assert Permissions.dump(policy) == canonical
+    loaded = canonical |> Jason.encode!() |> Jason.decode!() |> Permissions.load!()
+    assert Permissions.dump(loaded) == canonical
 
-    assert_raise MatchError, fn -> Permissions.load!(%{v3 | "version" => 2}) end
-    assert_raise MatchError, fn -> Permissions.load!(%{v2 | "version" => 3}) end
+    reordered = update_in(canonical, ["rules", Access.at(0), "args"], &Enum.reverse/1)
+    assert_raise MatchError, fn -> Permissions.load!(reordered) end
+
+    for data <- [globs, canonical] do
+      assert_raise FunctionClauseError, fn -> Permissions.load!(%{data | "version" => 3}) end
+    end
 
     args = %{
       command: ["git", "status"],

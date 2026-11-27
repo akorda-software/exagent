@@ -67,7 +67,7 @@ defmodule ExAgent.Tool do
   execute it. Other runs reject the call before recording a tool intent or
   invoking the callable. Declare it for timer tools so PostgreSQL can
   require the timer index before running the callable. PostgreSQL roots
-  with a deferral-capable tool require unified migration 3. The flag defaults
+  with a deferral-capable tool require unified migration 1. The flag defaults
   to `false` and is part of the continuation fingerprint. The provider sees
   only the ordinary definition.
 

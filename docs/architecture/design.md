@@ -2171,9 +2171,9 @@ Session.
 La admisión C7 tiene una fila acotada por conversación. Un CAS serializado
 con las altas por `turn_admission/4` compara clave, caducidad, huella
 y los IDs reservados para cancelar un turno aún en cola. El terminal
-conserva el vencimiento original y tiene revisión propia. El diario de
-admisión lee v1 y usa v2 al escribir ese terminal. PostgreSQL emplea
-`FOR UPDATE` sobre la fila y ETS serializa con su propietario.
+conserva el vencimiento original y tiene revisión propia. La admisión
+confirma el terminal sobre la fila del recibo. PostgreSQL bloquea la raíz
+con `FOR UPDATE` y ETS serializa con su propietario.
 
 **Responsabilidad.** Persistir snapshots de conversación (Server/Session) y, de forma
 opcional, un registro atómico por ejecución que permite pausar ante una aprobación humana,
@@ -2193,15 +2193,13 @@ códecs y autorización; el registro solo contiene datos y evidencia.
 - `ExAgent.Store.Postgres`: tabla de journaling (`key text PK, data text, updated_at`) que instala `ExAgent.Migration`. Transacción con `FOR UPDATE` y el reloj de SQL. `durability: :durable`.
 - `ExAgent.Migration`: el host fija las versiones de `up/1` y `down/1`
   en su migración Ecto transaccional. El ledger del primer esquema del
-  search path registra la versión unificada. La versión 1 agrupa SQL 1–6,
-  Jobs, Budget, RateLimiter, Memory y ResultStore. La versión 2 añade
-  etiquetas opcionales a Budget y el registro de avisos por umbral. La
-  versión 3 añade el índice de temporizadores (Store SQL 7). La versión 4
-  añade y reserva `exagent_follow_ups`. Cada versión publicada conserva su
-  DDL de subida y bajada.
-  Conserva las tablas heredadas y sus datos. El rollback a 1 elimina esa
-  atribución y los avisos. El rollback a 0 elimina el alta y los objetos
-  propios vacíos, conservando la DDL aditiva en tablas heredadas.
+  search path registra la versión unificada. La versión 1 agrupa SQL 1–7,
+  Jobs, Budget con etiquetas y avisos por umbral, RateLimiter, Memory,
+  ResultStore y `exagent_follow_ups` con sus índices. Cada versión
+  publicada conserva su DDL de subida y bajada. El rollback a 0 comprueba
+  que no haya timers abiertos ni seguimientos pendientes. Quita el alta,
+  los objetos propios vacíos y el índice de timers. Conserva los datos y
+  las demás reparaciones de las tablas adoptadas de 2.x.
 - `Store.Scope` (interno): namespace confiable. La clave canónica de `RuntimeIdentity` es un prefijo reservado seguido de base64url(JSON `[ns, kind, id]`).
   Un adaptador valida el namespace de un ID físico con `Store.agent_key_in_namespace?/2`.
 
@@ -2226,18 +2224,17 @@ códecs y autorización; el registro solo contiene datos y evidencia.
   poda en la misma transacción. Una consulta sin expiración usa una sola
   sentencia y lee el watermark y el recibo en la misma vista MVCC.
   ETS indexa las filas por clave y los vencimientos bajo su propietario.
-  Los dos lectores admiten diarios v1/v2 y los convierten en la primera
-  mutación. Doctor verifica las columnas, el índice y el vínculo de SQL 5.
+  PostgreSQL guarda la marca de expiración en formato v1. Doctor verifica
+  las columnas, el índice y el vínculo de SQL 5.
 - El nivel de formato del Store limita las **escrituras** en toda la tabla,
   incluidos sus namespaces. Los codecs leen los formatos que su binario
   entiende. El nivel 1 cubre todo lo que escribe 3.0.0, incluidas
-  cabeceras y aprobaciones v2, cuerpos inline y segmentados, suelos de
+  cabeceras v1 y aprobaciones v2, cuerpos inline y segmentados, suelos de
   permisos por argumento, adopción y lápidas con generación y TTL.
   Incluye las rondas MCP con formularios, las revisiones HTTP admitidas,
   los recibos MRTR por principal y los niveles de servicio en el uso
-  guardado. Los lectores conservan las variantes v1 de cabeceras y
-  aprobaciones ya persistidas. La versión de cada codec es independiente
-  del nivel del Store.
+  guardado. Los lectores conservan las aprobaciones v1 publicadas en 2.x.
+  La versión de cada codec es independiente del nivel del Store.
   `Store.finalize_format/2` compara el nivel esperado y guarda el avance y
   su recibo con actor y reloj del Store en una misma mutación. La versión
   del esquema y el nivel de formato se comprueban por separado. Doctor
@@ -2457,8 +2454,8 @@ cuando se reponga su definición.
 `Continuation.census/2` agrega las cabeceras por ámbito y cuádrupla de tipo,
 definición, política y modelo, con desglose por estado. Incluye hojas y pasos
 guardados de workflows y permite incluir terminales en varios ámbitos.
-La cabecera v2 se escribe en el CAS vigente y conserva la posición SQL
-del estado. Las cabeceras v1 aparecen sin clasificar. Doctor compara las
+La cabecera v1 se escribe en el CAS vigente y conserva la posición SQL
+del estado. La proyección se reconstruye para registros de 2.x. Doctor compara las
 referencias con el catálogo configurado. La consulta usa el índice por ámbito
 y recorre páginas de cabeceras. El resultado refleja las escrituras entre
 páginas. El inventario de Jobs pendientes de su primera escritura se consulta en Oban.
@@ -3056,7 +3053,7 @@ campos sin abrir el contenido.
 | Consulta | Control en claro |
 |---|---|
 | Inventario, locks y CAS | Clave física del Store con clase, namespace e ID de raíz. Reloj de actualización y discriminador de formato. SQL 2 lee hoy la presencia de `record_version`, el `agent_id` físico y la `revision` del snapshot en `data`. El nuevo encabezado debe cubrir esas lecturas y ligar el cuerpo al CAS. |
-| Listados y Recovery | `continuation_header` contiene versión de cabecera, clave de sujeto, `record_id`, revisión, fecha, estado, pendientes y marca de segmentos. SQL 6 usa el estado en la posición 5 y el namespace derivado de la clave. La cabecera v2 añade las referencias de definición, política y modelo y el tipo de nodo para el censo. |
+| Listados y Recovery | `continuation_header` v1 contiene clave de sujeto, `record_id`, revisión, fecha, estado, pendientes, marca de segmentos y referencias de tipo, definición, política y modelo para el censo. SQL 6 usa el estado en la posición 5 y el namespace derivado de la clave. |
 | Lease y receipts | SQL 6 lee `lease_until` y la clave de la proyección. El runtime conserva también versión, `record_id`, `owner_id`, `attempt_id`, `fence` y límite para validar la concesión. SQL 5 usa clave de ámbito, clave del recibo, `admission_scope`, `admission_expires_at` y el discriminador del watermark. |
 | Fragmentos y borrado | Padre, referencias ordenadas, clave e ID de cada fragmento, digest y discriminador de manifiesto. SQL junta los bytes por referencia y posición. El marcador de borrado usa la huella de la clave de sujeto y su fase. |
 | Jobs y almacenes asociados | Jobs usa ámbito, ID, token y metadatos de admisión, expiry, fase, lease de inicio, revisión retenida, estados de entrega y exportación y un diagnóstico acotado de la entrega. Memory compara ámbito y versión. ResultStore usa huellas de ámbito, run y referencia, expiración y longitud almacenada. |
@@ -3336,8 +3333,7 @@ un `JobNotice`. Dos avisos concurrentes pueden intentar la entrega. Solo
 la escritura que encuentra el pendiente admite el turno. Una revisión
 lista se puede entregar por `:on_ready`. La autoridad C7 decide qué hacer
 con efectos inciertos. Los avisos de seguimiento llevan el tema como texto en
-`JobNotice.follow_up` y se guardan como
-`job_notice_v2` en el nivel de Store 1.
+`JobNotice.follow_up` y se guardan como `job_notice_v1` en el nivel de Store 1.
 
 El Server publica `:run_failed` y cierra el seguimiento que falla antes
 de admitir efectos. El diario conserva el fallo y la conversación admite
@@ -3348,7 +3344,7 @@ requieren reconciliación.
 La cancelación explícita de la conversación elimina sus pendientes. El
 inventario del sujeto los incluye bajo `:job` y la barrera de borrado los
 elimina para toda la familia. PostgreSQL incorpora su tabla e índices en
-la migración unificada 4. ETS conserva los pendientes durante la vida del
+la migración unificada 1. ETS conserva los pendientes durante la vida del
 Store supervisado.
 
 *Jobs.* `start_link(name:, max_running: 8, max_finished: 256, max_result_bytes: 65_536 (≥256), timeout: 900_000)`.
@@ -3427,7 +3423,7 @@ tools reutilizan `Eval.tool_called/2`. El uso y coste usan la disponibilidad
 del run y distinguen los subtotales, estimaciones y valores desconocidos.
 El formato `exagent.eval_case` v1 guarda los casos JSON y la evidencia
 redactada. Los parámetros ejecutables se aportan en el test.
-El harness de prueba graba las peticiones completas en cassette v4 con
+El harness de prueba graba las peticiones completas en cassette v1 con
 sustitutos explícitos de tools. La reproducción usa el lector existente.
 [Guía](../guides/testing.md#turn-a-production-failure-into-a-ci-case)
 
@@ -3588,7 +3584,7 @@ vuelta de la cola sin trabajo pendiente antes de verificar la plaza libre.
 - En workflows, `judge`, `tool_called` y `tool_arguments` exigen `:step`. Su ausencia falla la calificación antes de invocar al revisor.
 - La fixture cubre el árbol del run: `run_child`, los pasos de un workflow con `root_options: [fixture: f]` y las runs que `:approve` o el `summarize` de Compaction arrancan con `ExAgent.run/3` (fixture ambiente del proceso, `fixture: nil` la desactiva). Un miss o un `:live_model_denied` en una revisión falla cerrado: el approver no escala y `output_validator` no acepta. El primer miss de un intento es su error aunque un tool lo absorba. Motivo: replay no puede aprobar ni pasar nada que no se grabó.
 - La huella v1 incluye `Model.continuation_binding/1` (estático, sin secretos) y excluye `timeout`. Un fallo determinista con todos los requests correctos se graba y lo decide el gate; no se escribe un request fallido, un intento abortado ni un run con más requests admitidos que los que pasaron por la fixture (`:fixture_bypassed`).
-- Cassette v4 usa ruta, huella y ordinal por huella dentro de la ruta.
+- Cassette v1 usa ruta, huella y ordinal por huella dentro de la ruta.
   Flow y Composition reutilizan el tipo, ID y versión del binding y el ID
   del paso. La restauración reconstruye la ruta. Una vista
   `Fixture.with_label/2` distingue invocaciones raíz del arnés. En
@@ -3596,14 +3592,13 @@ vuelta de la cola sin trabajo pendiente antes de verificar la plaza libre.
   ruta heredada. El ordinal se reserva antes de recibir el terminal.
 - Si dos runs independientes usan la misma ruta y huella, la operación
   falla con `:fixture_ambiguous`. La captura simultánea de la misma
-  identidad también falla. El lector v1/v2 exige una sola fila por huella
-  que se solicita. V3 conserva sus rutas. `:record_missing` escribe en v4.
+  identidad también falla.
   Eval marca el error en target o grading y sale con 2.
 - `:stream_events` habilita la captura exacta. Una lista opcional
   conserva texto, narración, razonamiento, argumentos y uso normalizados antes del
   terminal. El lector valida la lista y exige un terminal completo con
   IDs de tool válidos. La lista vacía conserva la ausencia de deltas.
-  Las entradas v1 y las grabadas en buffered sintetizan desde el terminal.
+  Las entradas sin eventos grabados sintetizan desde el terminal.
   El opt-in elige `:verbatim` o un redactor previo a entregar y guardar.
   Con `:redact_response` se exige el redactor de eventos. Cada captura
   admite 4.096 eventos de entrada y 1 MiB de JSON de eventos retenido.
@@ -3613,9 +3608,9 @@ vuelta de la cola sin trabajo pendiente antes de verificar la plaza libre.
   iniciar el dueño. Todos los formatos usan el mismo nombre textual.
 - `mix exagent.eval` sale con 2 ante opciones inválidas, errores de replay o
   grabación y un baseline sin pares comprobados. Sale con 1 por un gate
-  ejecutado con resultado negativo. `Report.from_map/1` lee v1–v4 con tablas
-  explícitas, exige unicidad de `{case, attempt}` y recalcula los pases y
-  agregados. v1 y v2 carecen de procedencia suficiente para el juicio.
+  ejecutado con resultado negativo. `Report.from_map/1` lee v1 con tablas
+  explícitas, exige unicidad de `{case, attempt}`, recalcula los pases y
+  comprueba la fiabilidad guardada.
 - `--output` escribe el informe en el formato elegido. JSON y JUnit
   dejan stdout para el informe y llevan los diagnósticos a stderr.
 - `Report.to_map/2` omite extractos y escribe razones nulas por defecto.
@@ -4200,6 +4195,31 @@ Reabrir uno exige una entrada en el registro de decisiones.
 | `Continuation.reconcile_tool/4` | `ADOPTION-w26` ensayó la escritura no confirmada en el host de soporte. `REPORT-adoptfix26-w27` corrigió el enlace del reconciliador y la matriz de `REPORT-recovery27-w27` comprobó el resultado conciliado y el wake en PostgreSQL 17.4. |
 | `UsageLimits.Budget`, `Budget.Adapter`, `Budget.ETS` y `Budget.Postgres` | `ADOPTION-w32` y `ADOPTION-w34` usaron el mismo contrato de adaptador y saldo por tenant con PostgreSQL 17.4. `REPORT-budget31-w31` verifica también el propietario ETS y sus recibos. `REPORT-g3w28-w28` cotejó la liquidación del adaptador SQL con el coste informado por OpenRouter. |
 | `Retention.erase/3` e `inventory/2` | `ADOPTION-w32` inventarió y borró una familia en PostgreSQL 17.4. `ADOPTION-w34` comprobó también la baja de seguimientos. `REPORT-erase30-w30` probó la matriz inline y segmentada, el cerco desde otra réplica y el borrado durante una petición real de Haiku con Files API. |
+
+### 2026-11-27 — Formatos iniciales de 3.0 (ola 36, U4)
+
+- **Problema.** Las versiones intermedias de desarrollo hacían permanentes
+  varios pasos de DDL y lectores de formatos sin publicación en Hex. Se
+  comprobó la presencia de los codecs y del DDL de los adaptadores en
+  `v2.2.0`–`v2.2.4` y `v2.3.0` antes de decidir qué lectores retirar.
+- **Decisión.** El esquema unificado v1 instala el conjunto completo. La
+  instalación y el upgrade desde 2.x generan pins v1/0. Informe JSON,
+  cassette, cabecera C7, marca de expiración de admisión y aviso de Job
+  empiezan en v1. Los permisos por argumento usan v2 para globs y
+  comparadores. El Store empieza en nivel 1 y conserva la vía de avance
+  explícito para futuras versiones. La alternativa de mantener lectores y
+  pasos intermedios multiplicaría los formatos exigidos a cada lector 3.x.
+- **Migración.** Conservar las tablas y migraciones de 2.x. Siguen legibles
+  los snapshots publicados, los registros C7 con Frame3, Frame10 y Frame11,
+  las aprobaciones v1 y la política de reglas por nombre. Recrear los
+  esquemas 3.0-dev, actualizar los pins y volver a generar los informes y
+  cassettes de desarrollo.
+  [Guía](../guides/migration.md#upgrade-postgresql-and-roll-out-a-store-format-level)
+- **Evidencia.** En PostgreSQL 17.4 pasan 359 casos focales con el DDL
+  de 2.2.x, datos publicados de 2.3.0 y la repetición del helper de Store.
+  La CLI verifica instalación, upgrade y rollback a 0. Las pruebas
+  comprueban el esquema completo, las guardas de rollback y el rechazo de
+  los formatos intermedios.
 
 ### 2026-11-27 — Reversión generada y validación de configuración (ola 35)
 

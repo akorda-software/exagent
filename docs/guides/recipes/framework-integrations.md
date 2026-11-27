@@ -232,7 +232,7 @@ functions into its generated modules. [Migration](../migration.md#adopt-supervis
 
 ### Schedule follow-ups in the generated chat
 
-Apply unified migration 4. In the generated `MyApp.Agents.Chat` module,
+Apply unified migration 1. In the generated `MyApp.Agents.Chat` module,
 add the follow-up tools to the same constructor used by
 `continuation/0`, catalogue locking and live turns.
 

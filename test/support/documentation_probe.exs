@@ -192,7 +192,9 @@ defmodule DocumentationProbe do
     assert rules =~ "Server.ack_events/4"
     assert rules =~ "mix exagent.upgrade"
     assert rules =~ "ExAgent.Migration"
-    assert rules =~ "includes C7 run headers, keyed turn receipts and segmented snapshots"
+    assert rules =~ "Unified version 1"
+    assert rules =~ "includes C7 run headers, keyed turn receipts, segmented snapshots"
+    assert rules =~ "pending timer index, Budget attribution and thresholds"
     refute rules =~ "Store migration"
   end
 
@@ -578,7 +580,7 @@ defmodule DocumentationProbe do
   end
 
   @tag :tmp_dir
-  test "testing guide redacts an incident and replays the regression on cassette v4", %{
+  test "testing guide redacts an incident and replays the regression on cassette v1", %{
     tmp_dir: dir
   } do
     {_, _, diagnostics} =
@@ -589,7 +591,7 @@ defmodule DocumentationProbe do
 
     [path] = Path.wildcard(Path.join(dir, "*.json"))
     json = File.read!(path)
-    assert %{"version" => 4} = Jason.decode!(json)
+    assert %{"version" => 1} = Jason.decode!(json)
     refute json =~ "incident-order-842"
     assert json =~ "example-order"
   end

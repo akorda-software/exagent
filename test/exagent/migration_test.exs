@@ -6,8 +6,6 @@ defmodule ExAgent.MigrationTest do
   alias ExAgent.Message.Usage
   alias ExAgent.Models.Test
   alias ExAgent.Server.Snapshot
-  alias ExAgent.Test.ContinuationFixtures, as: Fixture
-  alias ExAgent.UsageLimits.Budget
 
   @moduletag :postgres
 
@@ -31,30 +29,13 @@ defmodule ExAgent.MigrationTest do
 
   defmodule Custom do
     use Ecto.Migration
-    def up, do: ExAgent.Migration.up(version: 3, table: "Messages", memory_table: "Notes")
+    def up, do: ExAgent.Migration.up(version: 1, table: "Messages", memory_table: "Notes")
     def down, do: ExAgent.Migration.down(version: 0, table: "Messages", memory_table: "Notes")
   end
 
-  defmodule BudgetLedger do
+  defmodule LegacyStore do
     use Ecto.Migration
-    def up, do: ExAgent.Migration.up(version: 2)
-    def down, do: ExAgent.Migration.down(version: 1)
-  end
-
-  defmodule Timers do
-    use Ecto.Migration
-    def up, do: ExAgent.Migration.up(version: 3)
-    def down, do: ExAgent.Migration.down(version: 2)
-  end
-
-  defmodule LegacyTableName do
-    use Ecto.Migration
-    def up, do: ExAgent.Migration.up(version: 3, table: "exagent_follow_ups")
-  end
-
-  defmodule FollowUpTableCollision do
-    use Ecto.Migration
-    def up, do: ExAgent.Migration.up(version: 4, table: "exagent_follow_ups")
+    def up, do: :ok = ExAgent.Store.Postgres.migrate(repo())
   end
 
   setup do
@@ -79,14 +60,16 @@ defmodule ExAgent.MigrationTest do
   test "one fresh migration installs all tables and rolls back only empty owned objects" do
     assert Migration.migrated_version(repo: Repo) == 0
     assert :ok == Ecto.Migrator.up(Repo, 1, Custom, log: false)
-    assert Migration.migrated_version(repo: Repo, table: "Messages") == 3
-    assert Migration.migrated_version(repo: Repo, table: "exagent_snapshots") == 3
+    assert Migration.migrated_version(repo: Repo, table: "Messages") == 1
+    assert Migration.migrated_version(repo: Repo, table: "exagent_snapshots") == 1
     assert {:ok, 1} = Store.format_level({Store.Postgres, {Repo, table: "Messages"}})
     assert {:ok, 1} = Store.format_level({Store.Postgres, Repo})
 
     for object <- ~w("Messages" "Notes" "Notes_version_seq" exagent_snapshots exagent_jobs
                      exagent_spend_budget_accounts exagent_spend_budget_reservations
-                     exagent_quota_attempts exagent_quota_cooldowns exagent_tool_results) do
+                     exagent_spend_budget_thresholds exagent_quota_attempts exagent_quota_cooldowns
+                     exagent_tool_results exagent_follow_ups exagent_follow_ups_subject
+                     exagent_follow_ups_due) do
       assert %{rows: [[true]]} = Repo.query!("SELECT to_regclass($1) IS NOT NULL", [object])
     end
 
@@ -95,23 +78,65 @@ defmodule ExAgent.MigrationTest do
     assert :ok = Store.Postgres.check_recovery_schema({Repo, table: "Messages", segments: true})
     assert :ok = Store.Postgres.Recovery.check_timer_schema(Repo, ~s("Messages"))
     assert :ok = Store.Postgres.Recovery.check_timer_schema(Repo, ~s("exagent_snapshots"))
+    assert %{rows: []} = Repo.query!("SELECT labels FROM exagent_spend_budget_reservations")
     assert :ok == Ecto.Migrator.down(Repo, 1, Custom, log: false)
     assert Migration.migrated_version(repo: Repo) == 0
 
-    assert %{rows: [[nil, nil, nil]]} =
+    assert %{rows: []} =
+             Repo.query!("""
+             SELECT relname FROM pg_class WHERE relnamespace = current_schema()::regnamespace
+             AND relname NOT IN ('schema_migrations', 'schema_migrations_pkey')
+             """)
+
+    assert %{rows: []} =
              Repo.query!(
-               "SELECT to_regclass('exagent_snapshots'), to_regclass('exagent_jobs'), to_regclass('\"Notes_version_seq\"')"
+               "SELECT proname FROM pg_proc WHERE pronamespace = current_schema()::regnamespace"
              )
   end
 
-  test "the generated upgrade enrolls the v2.3.0 Store and Memory schema and rolls back to 0" do
-    # DDL from Store.Postgres.migrate/2 and Memory.Postgres.migrate/2 at v2.3.0.
-    Repo.query!(~s"""
-    CREATE TABLE "Messages" (
-      key text PRIMARY KEY, data text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now()
-    )
-    """)
+  test "enrollment and rollback preserve the published 2.2.x Store data" do
+    # The original Store.Postgres.migrate/1 DDL is identical in v2.2.0–v2.2.4.
+    create_legacy_store!("exagent_snapshots")
+    original = insert_legacy_snapshot!("exagent_snapshots")
 
+    assert Migration.migrated_version(repo: Repo) == 0
+    assert :ok == Ecto.Migrator.up(Repo, 1, All, log: false)
+    assert Migration.migrated_version(repo: Repo) == 1
+    assert :ok = Store.Postgres.check_recovery_schema(Repo)
+
+    assert {:ok, %Snapshot{revision: 2}} =
+             Store.Postgres.load_agent_snapshot(Repo, "published-chat")
+
+    assert :ok == Ecto.Migrator.down(Repo, 1, All, log: false)
+    assert Migration.migrated_version(repo: Repo) == 0
+    assert Repo.query!("SELECT data, updated_at FROM exagent_snapshots").rows == [original]
+
+    assert {:ok, %Snapshot{revision: 2}} =
+             Store.Postgres.load_agent_snapshot(Repo, "published-chat")
+
+    assert {:error, {:store_migration_required, 7}} =
+             Store.Postgres.Recovery.check_timer_schema(Repo, "exagent_snapshots")
+  end
+
+  test "a 2.x host can replay Store.Postgres.migrate/1 and then enroll in unified v1" do
+    assert :ok == Ecto.Migrator.up(Repo, 1, LegacyStore, log: false)
+
+    assert %{status: :warning, details: %{applied_version: 0, pending_version: 1}} =
+             doctor("store.migration")
+
+    assert :ok == Ecto.Migrator.up(Repo, 2, All, log: false)
+
+    assert %{status: :ok, details: %{applied_version: 1, target_version: 1}} =
+             doctor("store.migration")
+
+    assert :ok == Ecto.Migrator.down(Repo, 2, All, log: false)
+    assert Migration.migrated_version(repo: Repo) == 0
+  end
+
+  test "the generated upgrade enrolls the 2.3.0 Store, Memory and C7 journals and rolls back to 0" do
+    create_legacy_store!("Messages")
+
+    # DDL from Memory.Postgres.migrate/2 at v2.3.0.
     Repo.query!(~s(CREATE SEQUENCE "Notes_version_seq"))
 
     Repo.query!(~s"""
@@ -122,35 +147,73 @@ defmodule ExAgent.MigrationTest do
     """)
 
     snapshots = {Repo, table: "Messages"}
+    store = Store.scoped({Store.Postgres, snapshots}, "published")
     memory = {Repo, table: "Notes"}
-    snap = Snapshot.new(agent_id: "legacy", history: [], revision: 1)
-    assert :ok = Store.Postgres.save_agent_snapshot(snapshots, snap)
+    insert_legacy_snapshot!("Messages")
 
-    assert {:ok, memory_version} =
-             ExAgent.Memory.Postgres.store(memory, "tenant", 0, %{"note" => "kept"})
+    assert {:ok, {:agent, encoded}} =
+             ExAgent.Continuation.Record.key({"published", :agent, "agent"})
 
-    original = Repo.query!(~s(SELECT data, updated_at FROM "Messages")).rows
+    journal = legacy_fixture!("agent.json")
+
+    Repo.query!(~s|INSERT INTO "Messages" (key, data) VALUES ($1, $2)|, [
+      "agent:" <> encoded,
+      journal
+    ])
+
+    [[memory_version]] =
+      Repo.query!(
+        ~s|INSERT INTO "Notes" (scope, version, data) VALUES ($1, nextval('"Notes_version_seq"'), $2) RETURNING version|,
+        ["tenant", ~s({"note":"kept"})]
+      ).rows
+
+    original = Repo.query!(~s(SELECT data, updated_at FROM "Messages" ORDER BY key)).rows
     upgrade = generate_legacy_upgrade!()
     assert Migration.migrated_version(repo: Repo) == 0
     assert :ok == Ecto.Migrator.up(Repo, 1, upgrade, log: false)
-
-    assert Migration.migrated_version(repo: Repo, table: "Messages") ==
-             Migration.current_version()
+    assert Migration.migrated_version(repo: Repo, table: "Messages") == 1
 
     assert :ok = Store.Postgres.Recovery.check_timer_schema(Repo, ~s("Messages"))
     assert {:ok, 1} = Store.format_level({Store.Postgres, snapshots})
+    assert :ok = Store.Postgres.rebuild_run_headers(snapshots)
+    assert :ok = Store.Postgres.verify_run_headers(snapshots)
+    assert {:ok, %{items: [%{id: "agent", status: :pending}]}} = Continuation.list_runs(store)
     assert :ok == Ecto.Migrator.down(Repo, 1, upgrade, log: false)
     assert Migration.migrated_version(repo: Repo) == 0
 
-    assert %{rows: [[nil, nil]]} =
-             Repo.query!("SELECT to_regclass('exagent_follow_ups'), to_regclass('exagent_jobs')")
+    assert %{rows: [[nil, nil, nil]]} =
+             Repo.query!(
+               "SELECT to_regclass('exagent_follow_ups'), to_regclass('exagent_jobs'), to_regclass('exagent_snapshots')"
+             )
 
-    assert Repo.query!(~s(SELECT data, updated_at FROM "Messages")).rows == original
-    assert {:ok, %Snapshot{revision: 1}} = Store.Postgres.load_agent_snapshot(snapshots, "legacy")
+    assert Repo.query!(~s(SELECT data, updated_at FROM "Messages" ORDER BY key)).rows == original
+
+    assert {:ok, %Snapshot{revision: 2}} =
+             Store.Postgres.load_agent_snapshot(snapshots, "published-chat")
 
     assert {:ok, ^memory_version, %{"note" => "kept"}} =
              ExAgent.Memory.Postgres.load(memory, "tenant")
   end
+
+  defp create_legacy_store!(table) do
+    # DDL from Store.Postgres.migrate/2 at v2.2.x and v2.3.0.
+    Repo.query!(~s"""
+    CREATE TABLE "#{table}" (
+      key text PRIMARY KEY, data text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now()
+    )
+    """)
+  end
+
+  defp insert_legacy_snapshot!(table) do
+    Repo.query!(
+      ~s|INSERT INTO "#{table}" (key, data) VALUES ($1, $2) RETURNING data, updated_at|,
+      ["agent:published-chat", legacy_fixture!("server_snapshot.json")]
+    ).rows
+    |> List.first()
+  end
+
+  defp legacy_fixture!(name),
+    do: File.read!(Path.expand("../fixtures/published-2.3.0/#{name}", __DIR__))
 
   defp generate_legacy_upgrade! do
     files = %{
@@ -187,182 +250,29 @@ defmodule ExAgent.MigrationTest do
     migration
   end
 
-  test "keeps a pinned v3 Store usable when it already uses the follow-up table name" do
-    assert :ok == Ecto.Migrator.up(Repo, 1, LegacyTableName, log: false)
-    store = Store.scoped({Store.Postgres, {Repo, table: "exagent_follow_ups"}}, "legacy")
-    assert {:ok, %{items: []}} = ExAgent.Retention.inventory(store, id: "chat")
-    assert {:ok, _} = ExAgent.Retention.erase(store, "chat", [])
+  test "unified v1 refuses a preexisting follow-up relation without changing the schema" do
+    Repo.query!("CREATE TABLE exagent_follow_ups (owned_by_host boolean)")
+    Repo.query!("INSERT INTO exagent_follow_ups VALUES (true)")
 
-    assert_raise ArgumentError, "ExAgent migration table names collide", fn ->
-      Ecto.Migrator.up(Repo, 2, FollowUpTableCollision, log: false)
+    assert_raise ArgumentError, "the scheduled follow-up table name is already in use", fn ->
+      Ecto.Migrator.up(Repo, 1, All, log: false)
     end
 
-    assert Migration.migrated_version(repo: Repo) == 3
+    assert Migration.migrated_version(repo: Repo) == 0
+    assert %{rows: [[true]]} = Repo.query!("SELECT owned_by_host FROM exagent_follow_ups")
+    assert %{rows: [[nil]]} = Repo.query!("SELECT to_regclass('exagent_snapshots')")
   end
 
-  for version <- [5, 6] do
-    @version version
-    test "enrolls legacy SQL #{@version} without rewriting data" do
-      for version <- [1, 2, 4, 5, 6],
-          version <= @version,
-          sql <- Store.Postgres.migration_sql(:up, version: version),
-          do: Repo.query!(sql)
+  test "unified v1 cannot be mistaken for the incomplete development version" do
+    assert :ok == Ecto.Migrator.up(Repo, 1, All, log: false)
 
-      assert :ok = ExAgent.Memory.Postgres.migrate(Repo)
-      assert {:ok, _} = ExAgent.Memory.Postgres.store(Repo, "tenant", 0, %{"note" => "kept"})
-      snap = Snapshot.new(agent_id: "legacy", history: [], revision: 1)
-      assert :ok = Store.Postgres.save_agent_snapshot(Repo, snap)
+    Repo.query!("""
+    UPDATE exagent_schema_migrations SET created_objects = array_remove(created_objects, 'exagent_follow_ups')
+    """)
 
-      before =
-        Repo.query!("SELECT data, updated_at FROM exagent_snapshots WHERE key = 'agent:legacy'").rows
-
-      assert {:ok, %{record: journal}} =
-               Store.Postgres.transition(Repo, Fixture.key(), :absent, Fixture.create())
-
-      assert Migration.migrated_version(repo: Repo) == 0
-      target = Migration.current_version()
-      assert %{status: :warning, details: %{pending_version: ^target}} = doctor("store.migration")
-      assert :ok == Ecto.Migrator.up(Repo, 1, All, log: false)
-      assert Migration.migrated_version(repo: Repo) == 1
-      assert {:ok, 1} = Store.format_level({Store.Postgres, Repo})
-
-      assert %{status: :warning, details: %{applied_version: 1, target_version: ^target}} =
-               doctor("store.migration")
-
-      assert :ok = Store.Postgres.check_recovery_schema(Repo)
-      assert {:ok, ^journal} = Store.Postgres.load_record(Repo, Fixture.key())
-
-      assert before ==
-               Repo.query!(
-                 "SELECT data, updated_at FROM exagent_snapshots WHERE key = 'agent:legacy'"
-               ).rows
-
-      assert :ok == Ecto.Migrator.down(Repo, 1, All, log: false)
-      assert Migration.migrated_version(repo: Repo) == 0
-      assert {:ok, %Snapshot{revision: 1}} = Store.Postgres.load_agent_snapshot(Repo, "legacy")
-      assert {:ok, _, %{"note" => "kept"}} = ExAgent.Memory.Postgres.load(Repo, "tenant")
+    assert_raise ArgumentError, ~r/recreate the unified schema/, fn ->
+      Migration.migrated_version(repo: Repo)
     end
-  end
-
-  test "v2 upgrades an attributed ledger from v1 and rolls back without losing receipts" do
-    assert :ok == Ecto.Migrator.up(Repo, 1, All, log: false)
-
-    ledger =
-      Budget.Postgres.new(Repo, scope: "v1 ledger", limit_cents: 100, window_ms: 86_400_000)
-
-    row =
-      Repo.query!(
-        """
-        INSERT INTO exagent_spend_budget_accounts (scope, limit_microcents, window_ms)
-        VALUES ($1, $2, $3)
-        """,
-        [ledger.scope, 100_000_000, 86_400_000]
-      )
-
-    assert row.num_rows == 1
-
-    assert %{num_rows: 1} =
-             Repo.query!(
-               """
-               INSERT INTO exagent_spend_budget_reservations
-                 (scope, id, request_id, reserved_at, window_start, held_microcents)
-               VALUES ($1, 'v1', 'old-request', 1, 0, 1000000)
-               """,
-               [ledger.scope]
-             )
-
-    target = Migration.current_version()
-
-    assert %{status: :warning, details: %{applied_version: 1, pending_version: ^target}} =
-             doctor("store.migration")
-
-    assert :ok == Ecto.Migrator.up(Repo, 2, BudgetLedger, log: false)
-
-    assert %{status: :warning, details: %{applied_version: 2, target_version: ^target}} =
-             doctor("store.migration")
-
-    assert {:ok, 1} = Store.format_level({Store.Postgres, Repo})
-
-    assert {:ok, %{items: [%{id: "v1", held_cents: 1, charged_cents: nil, labels: %{}}]}} =
-             Budget.Postgres.statement(ledger, [])
-
-    request = %{
-      id: "v2",
-      request_id: "new-request",
-      amount: 1_000_000,
-      labels: %{"kind" => "model"}
-    }
-
-    assert :ok = Budget.Postgres.reserve(ledger, request, 5_000)
-    assert :ok = Budget.Postgres.settle(ledger, "v1", {:priced, 500_000}, 5_000)
-    assert :ok == Ecto.Migrator.down(Repo, 2, BudgetLedger, log: false)
-    assert Migration.migrated_version(repo: Repo) == 1
-
-    assert %{status: :warning, details: %{budget_writer_required_version: 2}, action: action} =
-             doctor("store.migration")
-
-    assert action =~ "Budget"
-
-    assert {:error, {:accounting_unavailable, "cost", :budget_unavailable}} =
-             Budget.Postgres.reserve(ledger, %{request | id: "v1-writer"}, 5_000)
-
-    assert %{rows: [[nil]]} = Repo.query!("SELECT to_regclass('exagent_spend_budget_thresholds')")
-
-    assert %{rows: [["v1", 500_000], ["v2", nil]]} =
-             Repo.query!(
-               "SELECT id, charged_microcents FROM exagent_spend_budget_reservations ORDER BY id"
-             )
-
-    assert %{rows: [[false]]} =
-             Repo.query!("""
-             SELECT EXISTS (
-               SELECT 1 FROM pg_attribute
-               WHERE attrelid = 'exagent_spend_budget_reservations'::regclass
-                 AND attname = 'labels' AND NOT attisdropped
-             )
-             """)
-  end
-
-  test "v3 installs and rolls back the timer index over a populated v2 schema" do
-    assert :ok == Ecto.Migrator.up(Repo, 1, All, log: false)
-    assert :ok == Ecto.Migrator.up(Repo, 2, BudgetLedger, log: false)
-    assert Migration.migrated_version(repo: Repo) == 2
-
-    target = Migration.current_version()
-
-    assert %{status: :warning, details: %{applied_version: 2, pending_version: ^target}} =
-             doctor("store.migration")
-
-    ledger = Budget.Postgres.new(Repo, scope: "v2", limit_cents: 100, window_ms: 86_400_000)
-    labels = %{"kind" => "model"}
-    request = %{id: "held", request_id: "request", amount: 1_000_000, labels: labels}
-    assert :ok = Budget.Postgres.reserve(ledger, request, 5_000)
-
-    assert {:ok, %{items: [%{labels: ^labels}]} = statement} =
-             Budget.Postgres.statement(ledger, [])
-
-    assert {:ok, %{record: record}} =
-             Store.Postgres.transition(Repo, Fixture.key(), :absent, Fixture.create())
-
-    index = fn -> Store.Postgres.Recovery.check_timer_schema(Repo, ~s("exagent_snapshots")) end
-    assert {:error, {:store_migration_required, 7}} = index.()
-    assert :ok == Ecto.Migrator.up(Repo, 3, Timers, log: false)
-    assert Migration.migrated_version(repo: Repo) == 3
-    assert :ok = index.()
-
-    assert %{status: :warning, details: %{applied_version: 3, target_version: ^target}} =
-             doctor("store.migration")
-
-    assert {:ok, 1} = Store.format_level({Store.Postgres, Repo})
-    assert {:ok, ^record} = Store.Postgres.load_record(Repo, Fixture.key())
-    assert {:ok, ^statement} = Budget.Postgres.statement(ledger, [])
-
-    assert :ok == Ecto.Migrator.down(Repo, 3, Timers, log: false)
-    assert Migration.migrated_version(repo: Repo) == 2
-    assert {:error, {:store_migration_required, 7}} = index.()
-    assert :ok = Store.Postgres.check_recovery_schema(Repo)
-    assert {:ok, ^record} = Store.Postgres.load_record(Repo, Fixture.key())
-    assert {:ok, ^statement} = Budget.Postgres.statement(ledger, [])
   end
 
   test "a fresh table writes segments and service tiers at the 3.0 level" do
@@ -402,10 +312,9 @@ defmodule ExAgent.MigrationTest do
     end
   end
 
-  test "v3 rollback refuses an open timer and succeeds after the host settles it" do
-    assert :ok == Ecto.Migrator.up(Repo, 1, All, log: false)
-    assert :ok == Ecto.Migrator.up(Repo, 2, BudgetLedger, log: false)
-    assert :ok == Ecto.Migrator.up(Repo, 3, Timers, log: false)
+  test "rollback refuses an open timer and succeeds after the host settles it" do
+    assert :ok == Ecto.Migrator.up(Repo, 1, LegacyStore, log: false)
+    assert :ok == Ecto.Migrator.up(Repo, 2, All, log: false)
 
     store = Store.scoped({Store.Postgres, Repo}, "tenant")
     wake_at = System.system_time(:millisecond) + 60_000
@@ -449,20 +358,20 @@ defmodule ExAgent.MigrationTest do
                         details: %{
                           reason: :store_migration_required,
                           version: 7,
-                          unified_version: 3
+                          unified_version: 1
                         }
                       } = doctor("store.recovery")
 
-               assert action =~ "unified ExAgent migration 3"
+               assert action =~ "unified ExAgent migration 1"
                assert action =~ "Store SQL 7"
                Repo.rollback(:restore_index)
              end)
 
     assert_raise ArgumentError, ~r/open timers.*exagent_snapshots/, fn ->
-      Ecto.Migrator.down(Repo, 3, Timers, log: false)
+      Ecto.Migrator.down(Repo, 2, All, log: false)
     end
 
-    assert Migration.migrated_version(repo: Repo) == 3
+    assert Migration.migrated_version(repo: Repo) == 1
     assert :ok = Store.Postgres.Recovery.check_timer_schema(Repo, ~s("exagent_snapshots"))
 
     assert {:ok, %{continuation: ready}} =
@@ -473,8 +382,8 @@ defmodule ExAgent.MigrationTest do
              )
 
     assert {:ok, %{output: "Done"}} = ExAgent.resume(agent, ready, continuation: config)
-    assert :ok == Ecto.Migrator.down(Repo, 3, Timers, log: false)
-    assert Migration.migrated_version(repo: Repo) == 2
+    assert :ok == Ecto.Migrator.down(Repo, 2, All, log: false)
+    assert Migration.migrated_version(repo: Repo) == 0
   end
 
   test "a future format finalization is atomic and keeps an audit receipt" do

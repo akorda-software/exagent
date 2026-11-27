@@ -160,13 +160,13 @@ defmodule ExAgent.PublicValuesTest do
     assert_raise ArgumentError, fn -> Message.to_json([%Message.Request{parts: [part]}]) end
   end
 
-  test "report export checks the selected version even when invalid fields encode as JSON" do
-    for version <- [1, 2, 3] do
-      assert {:error, :invalid_report} =
-               Report.to_map(%{Report.new([]) | suite: 17}, version: version)
+  test "report export validates the document and rejects the old version option" do
+    assert {:error, :invalid_report} = Report.to_map(%{Report.new([]) | suite: 17})
+    assert {:ok, map} = Report.to_map(%{Report.new([]) | suite: "production"})
+    assert {:ok, %Report{suite: "production"}} = Report.from_map(map)
 
-      assert {:ok, map} = Report.to_map(%{Report.new([]) | suite: "production"}, version: version)
-      assert {:ok, %Report{suite: "production"}} = Report.from_map(map)
+    assert_raise ArgumentError, ~r/version/, fn ->
+      Report.to_map(Report.new([]), version: 3)
     end
   end
 

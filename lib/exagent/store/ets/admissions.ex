@@ -16,9 +16,6 @@ defmodule ExAgent.Store.ETS.Admissions do
             do: indexed(table, scope, floor, key, action, clock),
             else: {:error, :invalid_record}
 
-        [{^physical, bytes}] when is_binary(bytes) ->
-          legacy(table, scope, bytes, key, action, clock)
-
         _ ->
           {:error, :invalid_record}
       end
@@ -36,23 +33,6 @@ defmodule ExAgent.Store.ETS.Admissions do
     :ok
   end
 
-  defp legacy(table, scope, bytes, key, action, clock) do
-    case Admission.decode_state(bytes, scope) do
-      {:ok, {:legacy, journal}} ->
-        case Admission.apply_action(journal, key, action, clock.()) do
-          {reply, ^journal} ->
-            reply
-
-          {reply, next} ->
-            write(table, scope, next["floor"], Map.to_list(next["entries"]))
-            reply
-        end
-
-      _ ->
-        {:error, :invalid_record}
-    end
-  end
-
   defp indexed(table, scope, floor, {_, digest} = key, action, clock) do
     with {:ok, row} <- lookup(table, scope, digest) do
       group = Admission.approval_group(action)
@@ -63,7 +43,7 @@ defmodule ExAgent.Store.ETS.Admissions do
           reply
 
         {reply, {:commit, next_floor, receipt}} ->
-          write(table, scope, next_floor, if(receipt, do: [{digest, receipt}], else: []))
+          write(table, scope, next_floor, digest, receipt)
           reply
       end
     end
@@ -91,22 +71,21 @@ defmodule ExAgent.Store.ETS.Admissions do
     end
   end
 
-  defp write(table, scope, floor, receipts) do
+  defp write(table, scope, floor, digest, receipt) do
     prune(table, scope, floor)
 
     :ets.insert(table, [
-      {{:admission, scope}, {:indexed, scope, floor}} | objects(scope, receipts)
+      {{:admission, scope}, {:indexed, scope, floor}} | objects(scope, digest, receipt)
     ])
   end
 
-  defp objects(scope, receipts) do
-    Enum.flat_map(receipts, fn {digest, %{"expires" => expires} = row} ->
-      [
-        {{:admission_receipt, scope, digest}, expires, row},
-        {{:admission_expiry, scope, expires, digest}}
-      ]
-    end)
-  end
+  defp objects(scope, digest, %{"expires" => expires} = receipt),
+    do: [
+      {{:admission_receipt, scope, digest}, expires, receipt},
+      {{:admission_expiry, scope, expires, digest}}
+    ]
+
+  defp objects(_, _, nil), do: []
 
   defp prune(table, scope, floor) do
     case :ets.next(table, {:admission_expiry, scope, -1, ""}) do

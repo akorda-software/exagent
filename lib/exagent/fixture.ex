@@ -20,15 +20,14 @@ defmodule ExAgent.Fixture do
   definitions, output configuration and every model setting except `:timeout`.
   Stream and buffered requests share recordings. Enable `:stream_events`
   when recording to replay the captured sequence as well as the terminal.
-  Since v3, each entry also has a path and a 1-based ordinal for that
+  Each entry also has a path and a 1-based ordinal for that
   fingerprint on that path. Flow and Composition supply the workflow identity
-  and step ID. In v4, `with_label/2` distinguishes independent roots and
+  and step ID. `with_label/2` distinguishes independent roots and
   appends child labels to the inherited path in `ExAgent.run_child/4`.
 
   `:replay` never calls a model. An unrecorded request fails with
   `%ExAgent.RequestError{provider: :fixture, reason: {:fixture_miss, %{fingerprint: fp, nearest: pointer}}}`.
-  A fingerprint shared by independent runs on the same path, or by multiple
-  rows without a path in a v1/v2 cassette, fails with
+  A fingerprint shared by independent runs on the same path fails with
   `{:fixture_ambiguous, %{fingerprint: fp}}`. Eval treats it as a replay error.
   `:record` calls every model and replaces the file on `close/1`;
   `:record_missing` calls models only for unmatched requests and drops unused
@@ -42,8 +41,7 @@ defmodule ExAgent.Fixture do
   alias ExAgent.Fixture.StreamEvents
   alias ExAgent.Message.Response
   alias ExAgent.Tool.JSON
-  @version 4
-  @identity_version 3
+  @version 1
   @limit 32 * 1024 * 1024
   @max_entries 1024
   @guard {__MODULE__, :allowed}
@@ -252,8 +250,8 @@ defmodule ExAgent.Fixture do
       snapshots. Tool fragments require the usual preview opt-in. The
       callback runs before the recording run receives the event. If you
       also set `:redact_response`, supply a callback for `:stream_events`.
-      By default, recordings contain only terminals. Writes use format v4.
-      Replay reads v1 through v4 and uses the stored events when present.
+      By default, recordings contain only terminals. Replay uses the stored
+      events when present. Recording and replay use cassette format v1.
 
   Other errors: `{:unsupported_fixture_version, v}`, `{:fixture_limit, :bytes}`
   above 32 MiB, `{:fixture_limit, :interactions}` above 1,024 entries per attempt.
@@ -315,13 +313,12 @@ defmodule ExAgent.Fixture do
       "a UTF-8 string"
     )
 
-    with {:ok, version, attempts} <- load_file(path, mode, name),
+    with {:ok, attempts} <- load_file(path, mode, name),
          {:ok, pid} <-
            Agent.start_link(fn ->
              %{
                path: path,
                name: name,
-               version: version,
                original: attempts,
                remaining: attempts,
                used: %{},
@@ -348,7 +345,7 @@ defmodule ExAgent.Fixture do
     end
   end
 
-  defp load_file(_, :record, _), do: {:ok, @version, %{}}
+  defp load_file(_, :record, _), do: {:ok, %{}}
 
   defp load_file(path, mode, name) do
     with {:ok, io} <- File.open(path, [:read, :binary]) do
@@ -367,7 +364,7 @@ defmodule ExAgent.Fixture do
         File.close(io)
       end
     else
-      {:error, :enoent} when mode == :record_missing -> {:ok, @version, %{}}
+      {:error, :enoent} when mode == :record_missing -> {:ok, %{}}
       {:error, :enoent} -> {:error, :fixture_missing}
       error -> error
     end
@@ -378,7 +375,7 @@ defmodule ExAgent.Fixture do
          {:ok, %{"format" => "exagent.fixture", "version" => v} = doc} <-
            JSON.unique_value(objects) do
       cond do
-        v not in [1, 2, @identity_version, @version] ->
+        v !== @version ->
           {:error, {:unsupported_fixture_version, v}}
 
         not Record.exact?(doc, ~w(format version exagent recorded_at case attempts)) or
@@ -387,22 +384,21 @@ defmodule ExAgent.Fixture do
           {:error, :invalid_fixture}
 
         true ->
-          with {:ok, attempts} <- decode_attempts(doc["attempts"], v),
-               do: {:ok, v, attempts}
+          decode_attempts(doc["attempts"])
       end
     else
       _ -> {:error, :invalid_fixture}
     end
   end
 
-  defp decode_attempts(rows, version) do
+  defp decode_attempts(rows) do
     Enum.reduce_while(Enum.with_index(rows, 1), {:ok, %{}}, fn {row, i}, {:ok, acc} ->
       with true <- Record.exact?(row, ~w(attempt interactions grading)) and row["attempt"] === i,
            true <- is_list(row["interactions"]) and is_list(row["grading"]),
            count = length(row["interactions"]) + length(row["grading"]),
            true <- count <= @max_entries || {:error, {:fixture_limit, :interactions}},
-           :ok <- validate_section(row["interactions"], version),
-           :ok <- validate_section(row["grading"], version) do
+           :ok <- validate_section(row["interactions"]),
+           :ok <- validate_section(row["grading"]) do
         {:cont, {:ok, Map.put(acc, i, Map.delete(row, "attempt"))}}
       else
         {:error, _} = error -> {:halt, error}
@@ -411,29 +407,26 @@ defmodule ExAgent.Fixture do
     end)
   end
 
-  defp validate_section(entries, version) do
-    with :ok <- validate_entries(entries, version) do
-      if version >= @identity_version and
-           length(Enum.uniq_by(entries, &entry_key/1)) != length(entries),
-         do: {:error, :invalid_fixture},
-         else: :ok
+  defp validate_section(entries) do
+    with :ok <- validate_entries(entries) do
+      if length(Enum.uniq_by(entries, &entry_key/1)) != length(entries),
+        do: {:error, :invalid_fixture},
+        else: :ok
     end
   end
 
-  defp validate_entries([], _), do: :ok
+  defp validate_entries([]), do: :ok
 
-  defp validate_entries([entry | entries], version) do
-    with :ok <- validate_entry(entry, version), do: validate_entries(entries, version)
+  defp validate_entries([entry | entries]) do
+    with :ok <- validate_entry(entry), do: validate_entries(entries)
   end
 
-  defp validate_entry(%{"fingerprint" => fp, "response" => response} = entry, version)
+  defp validate_entry(%{"fingerprint" => fp, "response" => response} = entry)
        when is_binary(fp) do
-    optional = if version >= 2, do: ~w(request events), else: ~w(request)
-    keys = ~w(fingerprint response) ++ Map.keys(Map.take(entry, optional))
-    keys = if version >= @identity_version, do: keys ++ ~w(path ordinal), else: keys
+    keys = ~w(fingerprint response path ordinal) ++ Map.keys(Map.take(entry, ~w(request events)))
 
     with true <- Record.exact?(entry, keys),
-         true <- version < @identity_version or valid_identity?(entry, version),
+         true <- valid_identity?(entry),
          true <- not Map.has_key?(entry, "request") or is_map(entry["request"]),
          true <- Regex.match?(~r/\A[a-f0-9]{64}\z/, fp),
          {:ok, [%Response{} = response]} <- Message.from_json(Jason.encode!([response])) do
@@ -443,31 +436,31 @@ defmodule ExAgent.Fixture do
     end
   end
 
-  defp validate_entry(_, _), do: {:error, :invalid_fixture}
+  defp validate_entry(_), do: {:error, :invalid_fixture}
 
   defp entry_key(%{"path" => path, "fingerprint" => fp, "ordinal" => ordinal}),
     do: {path, fp, ordinal}
 
-  defp valid_identity?(%{"path" => path, "ordinal" => ordinal}, version),
-    do: ordinal in 1..@max_entries and valid_path?(path, version)
+  defp valid_identity?(%{"path" => path, "ordinal" => ordinal}),
+    do: ordinal in 1..@max_entries and valid_path?(path)
 
-  defp valid_path?(["root", label | path], version),
-    do: Record.text?(label) and valid_step_path?(path, version)
+  defp valid_path?(["root", label | path]),
+    do: Record.text?(label) and valid_step_path?(path)
 
-  defp valid_path?(path, version), do: valid_step_path?(path, version)
+  defp valid_path?(path), do: valid_step_path?(path)
 
-  defp valid_step_path?([kind, id, version, step | path], cassette)
+  defp valid_step_path?([kind, id, version, step | path])
        when kind in ["flow", "composition"],
-       do: Enum.all?([id, version, step], &Record.text?/1) and valid_child_path?(path, cassette)
+       do: Enum.all?([id, version, step], &Record.text?/1) and valid_child_path?(path)
 
-  defp valid_step_path?(path, version), do: valid_child_path?(path, version)
+  defp valid_step_path?(path), do: valid_child_path?(path)
 
-  defp valid_child_path?([], _), do: true
+  defp valid_child_path?([]), do: true
 
-  defp valid_child_path?(["child", label | path], @version),
-    do: Record.text?(label) and valid_child_path?(path, @version)
+  defp valid_child_path?(["child", label | path]),
+    do: Record.text?(label) and valid_child_path?(path)
 
-  defp valid_child_path?(_, _), do: false
+  defp valid_child_path?(_), do: false
 
   defp validate_events(%{"events" => events}, response) do
     case StreamEvents.validate_terminal(response) do
@@ -603,16 +596,19 @@ defmodule ExAgent.Fixture do
   defp lookup_entry(s, f, req, identity, key, owner) do
     section = [f.attempt, f.section]
     entries = get_in(s.remaining, section) || []
-    original = get_in(s.original, section) || []
-    fp = identity["fingerprint"]
+    entry_id = entry_key(identity)
 
-    case match_index(s.version, entries, original, identity) do
-      :ambiguous ->
-        ambiguous(s, f, fp)
-
+    case Enum.find_index(entries, &(entry_key(&1) == entry_id)) do
       nil when f.mode == :replay ->
-        candidates = Enum.filter(original, &(&1["path"] in [nil, identity["path"]]))
-        reject(s, f, {:fixture_miss, %{fingerprint: fp, nearest: nearest(req, candidates)}})
+        original = get_in(s.original, section) || []
+        candidates = Enum.filter(original, &(&1["path"] == identity["path"]))
+
+        reject(
+          s,
+          f,
+          {:fixture_miss,
+           %{fingerprint: identity["fingerprint"], nearest: nearest(req, candidates)}}
+        )
 
       index ->
         case reserve(s, f.attempt, key, owner, identity["ordinal"], is_nil(index)) do
@@ -621,29 +617,12 @@ defmodule ExAgent.Fixture do
 
           {:ok, s} ->
             {entry, rest} = List.pop_at(entries, index)
-            entry = Map.merge(entry, identity)
             s = %{s | remaining: put_in(s.remaining, section, rest), hits: s.hits + 1}
             append(s, f, entry, {:ok, entry})
 
           {:error, reason} ->
             {{:error, reason}, %{s | failed: true}}
         end
-    end
-  end
-
-  defp match_index(version, entries, _, identity) when version >= @identity_version do
-    key = entry_key(identity)
-    Enum.find_index(entries, &(entry_key(&1) == key))
-  end
-
-  # A legacy entry has no path or ordinal. Duplicate fingerprints are
-  # ambiguous even when one of the rows would no longer be available.
-  defp match_index(_, entries, original, %{"fingerprint" => fp, "ordinal" => ordinal}) do
-    case Enum.count(original, &(&1["fingerprint"] == fp)) do
-      0 -> nil
-      1 when ordinal == 1 -> Enum.find_index(entries, &(&1["fingerprint"] == fp)) || :ambiguous
-      1 -> nil
-      _ -> :ambiguous
     end
   end
 

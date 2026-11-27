@@ -93,13 +93,11 @@ defmodule ExAgent.Eval.Report do
   Project an evaluation report to its versioned JSON representation
   (`"format": "exagent.eval_report"`).
 
-  Version 4 adds suite and case reliability and simulated-user accounting.
-  Version 3 stores case digests, provenance flags and evaluator versions.
-  A missing grading recording can add a portable `"diagnostic"` to its score.
-  It omits the underlying inputs and reviewer configuration. Errors keep
-  only their portable diagnostic. Pass `version: 3` to export without the
-  version 4 fields. Versions 1 and 2 additionally omit comparison provenance. Version 1
-  also omits turn metadata and interrupted request and tool-call subtotals.
+  Version 1 stores case digests, provenance flags, evaluator versions,
+  reliability metrics, turn data and simulated-user accounting. A missing
+  grading recording can add a portable `"diagnostic"` to its score. The report
+  omits the underlying inputs and reviewer configuration. Errors keep only
+  their portable diagnostic.
 
   By default, the map omits output previews and writes score reasons as
   `null`. Pass `include_content: true` to include both, as with the Eval
@@ -116,10 +114,9 @@ defmodule ExAgent.Eval.Report do
   unknown key or value is `{:error, :invalid_report}` and another version is
   `{:error, {:unsupported_report_version, v}}`. A repeated attempt returns
   `{:error, {:duplicate_attempt, {case_name, attempt}}}`. The reader
-  derives passes, reliability and grading coverage from the scores in versions
-  1–4. Version 4 also checks the supplied reliability against that calculation.
-  Versions 1 and 2 have incomplete comparison provenance. The reader works
-  in a fresh VM, before the application starts.
+  derives passes, reliability and grading coverage from the scores and checks
+  the supplied reliability against that calculation. The reader works in a
+  fresh VM, before the application starts.
   """
   @spec from_map(term()) ::
           {:ok, %__MODULE__{}}

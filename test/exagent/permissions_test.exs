@@ -6,6 +6,24 @@ defmodule ExAgent.PermissionsTest do
   alias ExAgent.Models.Test
   alias ExAgent.{Permissions, Tool}
 
+  test "published name rules and the consolidated argument rules round trip" do
+    published = %{"default" => "deny", "rules" => [["^read$", Regex.opts(~r/^read$/), "ask"]]}
+    assert Permissions.dump(Permissions.load!(published)) == published
+    assert Permissions.decide(Permissions.load!(published), "read") == :ask
+
+    permissions =
+      Permissions.new!(
+        rules: [{"read", :allow, args: %{"name" => "*.txt", "path" => {:path, "/notes"}}}]
+      )
+
+    assert %{"version" => 2} = policy = Permissions.dump(permissions)
+    assert Permissions.dump(Permissions.load!(policy)) == policy
+
+    assert_raise FunctionClauseError, fn ->
+      Permissions.load!(%{policy | "version" => 3})
+    end
+  end
+
   defmodule PrepareQuery do
     use ExAgent.Capability
     defstruct []

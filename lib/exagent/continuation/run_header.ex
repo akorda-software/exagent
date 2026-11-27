@@ -4,8 +4,7 @@ defmodule ExAgent.Continuation.RunHeader do
   alias ExAgent.Continuation.{Approval, Deferral, Record}
   alias ExAgent.Store.Format
 
-  @base_version 1
-  @census_version 2
+  @version 1
   @stored_statuses ~w(pending uncertain completed failed denied expired cancelled)a
   @statuses @stored_statuses ++ [:claimed, :executing, :ready, :approved]
   @open_statuses [:pending, :ready, :approved, :claimed, :executing, :uncertain]
@@ -29,7 +28,7 @@ defmodule ExAgent.Continuation.RunHeader do
 
     # PostgreSQL recovery reads the fixed status at offset 5.
     fields = [
-      @census_version,
+      @version,
       record["key"],
       record["record_id"],
       summary.revision,
@@ -40,8 +39,7 @@ defmodule ExAgent.Continuation.RunHeader do
       references(record, summary.status)
     ]
 
-    # A timer extends the census header at offset 9. Existing headers carry
-    # the same bytes and the index can read all three shapes.
+    # A pending timer adds its deadline at offset 9 for the PostgreSQL index.
     fields =
       case Deferral.next_timer(record["execution"]) do
         {at, _, _} -> fields ++ [at]
@@ -91,7 +89,7 @@ defmodule ExAgent.Continuation.RunHeader do
 
   def read(bytes, {namespace, :agent, id}) when is_binary(bytes) do
     with {:ok, [version | _] = fields} when is_integer(version) <- Jason.decode(bytes),
-         :ok <- Format.read_version(:run_header, version, @census_version),
+         :ok <- Format.read_version(:run_header, version, @version),
          {:ok,
           [[^namespace, "agent", ^id], lifetime, revision, updated, state, pending, segmented?],
           refs, wake_at} <-
@@ -102,9 +100,9 @@ defmodule ExAgent.Continuation.RunHeader do
            revision: revision,
            updated_at: updated,
            status: parse_status(state, @statuses),
-           pending: pending
+           pending: pending,
+           references: refs
          },
-         header = if(refs, do: Map.put(header, :references, refs), else: header),
          header = if(wake_at, do: Map.put(header, :wake_at, wake_at), else: header),
          true <- valid_header?(header) do
       {:ok, header}
@@ -116,14 +114,12 @@ defmodule ExAgent.Continuation.RunHeader do
 
   def read(_, _), do: {:error, :invalid_record}
 
-  defp decode([@base_version | fields]), do: {:ok, fields, nil, nil}
-
-  defp decode([@census_version, key, lifetime, revision, time, state, pending, segments, refs])
+  defp decode([@version, key, lifetime, revision, time, state, pending, segments, refs])
        when is_list(refs),
        do: {:ok, [key, lifetime, revision, time, state, pending, segments], refs, nil}
 
   defp decode([
-         @census_version,
+         @version,
          key,
          lifetime,
          revision,
@@ -179,15 +175,6 @@ defmodule ExAgent.Continuation.RunHeader do
 
   def verify(nil, :snapshot, _), do: {:error, :run_header_missing}
   def verify(value, value, _), do: :ok
-
-  def verify(stored, expected, _) when is_binary(stored) and is_binary(expected) do
-    with {:ok, [@census_version | fields]} when length(fields) == 8 <- Jason.decode(expected),
-         true <- stored == Jason.encode!([@base_version | Enum.drop(fields, -1)]) do
-      :ok
-    else
-      _ -> {:error, :invalid_record}
-    end
-  end
 
   def verify(_, _, _), do: {:error, :invalid_record}
 

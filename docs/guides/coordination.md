@@ -836,7 +836,7 @@ manifest order, including confirmed failures. Without a merge, those
 outcomes are `result.output`. An empty manifest runs zero branches.
 `max_items` defaults to 32. An oversized list or JSON payload and duplicate
 IDs fail before creating the record. Key any shared `:step_options` by the
-template ID, such as `"reviewer"` above. Cassette v4 uses each item ID
+template ID, such as `"reviewer"` above. Cassette v1 uses each item ID
 in its branch path.
 
 The writer commits each intent and outcome in order. At 32 concurrent

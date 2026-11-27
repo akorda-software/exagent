@@ -279,35 +279,25 @@ defmodule ExAgent.ServerAdmissionTest do
              Admission.apply_action(next, stored, :lookup, 8)
   end
 
-  test "legacy admission journals compare the exact turn and retain its cancellation to expiry" do
+  test "in-memory admission compares the exact turn and retains its cancellation to expiry" do
     key = {10, String.duplicate("a", 64)}
     row = %{"fingerprint" => String.duplicate("b", 64), "request_id" => "r", "run_id" => "run"}
 
-    legacy = %{
-      "version" => 1,
+    journal = %{
       "floor" => 1,
       "entries" => %{elem(key, 1) => Map.put(row, "expires", 10)}
     }
 
-    assert {:ok, {:legacy, ^legacy}} =
-             Admission.decode_state(Admission.encode(legacy, "scope"), "scope")
-
     wrong = {:cancel, %{row | "run_id" => "different"}, :cancelled}
 
-    assert {{:error, :idempotency_conflict}, ^legacy} =
-             Admission.apply_action(legacy, key, wrong, 2)
+    assert {{:error, :idempotency_conflict}, ^journal} =
+             Admission.apply_action(journal, key, wrong, 2)
 
-    assert {{:ok, {:existing, cancelled}}, %{"version" => 2} = next} =
-             Admission.apply_action(legacy, key, {:cancel, row, :cancelled}, 2)
+    assert {{:ok, {:existing, cancelled}}, next} =
+             Admission.apply_action(journal, key, {:cancel, row, :cancelled}, 2)
 
     assert %{"expires" => 10, "cancellation" => %{"reason" => "cancelled", "revision" => 2}} =
              cancelled
-
-    assert {:ok, {:legacy, ^next}} =
-             Admission.decode_state(Admission.encode(next, "scope"), "scope")
-
-    assert {:error, :invalid_record} =
-             Admission.decode_state(Admission.encode(%{next | "version" => 1}, "scope"), "scope")
 
     assert {{:ok, {:existing, ^cancelled}}, ^next} =
              Admission.apply_action(next, key, {:cancel, row, :superseded}, 9)
@@ -1054,7 +1044,7 @@ defmodule ExAgent.ServerAdmissionTest do
     persistence
   end
 
-  test "ETS upgrades a v2 admission and indexes each live receipt without rewriting its siblings" do
+  test "ETS indexes each live receipt and keeps its sibling's terminal" do
     table = __MODULE__.IndexedReceipts
     start_supervised!({Store.ETS, name: table})
     scope = {"tenant", "conversation"}
@@ -1066,9 +1056,18 @@ defmodule ExAgent.ServerAdmissionTest do
     identity = %{"fingerprint" => first, "request_id" => "request", "run_id" => "run"}
     claim = {:claim, identity, 3}
     row = Map.put(identity, "expires", expires)
-    cancelled = Map.put(row, "cancellation", %{"reason" => "stopped", "revision" => 2})
-    legacy = %{"version" => 2, "floor" => now, "entries" => %{first => cancelled, second => row}}
-    :ets.insert(table, {{:admission, physical}, Admission.encode(legacy, physical)})
+    assert {:ok, {:new, ^row}} = Store.ETS.turn_admission(table, scope, {expires, first}, claim)
+    assert {:ok, {:new, ^row}} = Store.ETS.turn_admission(table, scope, {expires, second}, claim)
+
+    assert {:ok, {:existing, cancelled}} =
+             Store.ETS.turn_admission(
+               table,
+               scope,
+               {expires, first},
+               {:cancel, identity, :stopped}
+             )
+
+    assert cancelled["cancellation"] == %{"reason" => "stopped", "revision" => 2}
 
     assert {:ok, {:existing, ^cancelled}} =
              Store.ETS.turn_admission(table, scope, {expires, first}, :lookup)
@@ -1130,7 +1129,7 @@ defmodule ExAgent.ServerAdmissionTest do
   end
 
   @tag :postgres
-  test "Postgres indexes the live v1 receipt and commits the watermark before answering expiry" do
+  test "Postgres prunes the expired receipt and commits the watermark before answering expiry" do
     opts =
       opts(self()) ++ [continuation: config(:durable), store: {Store.Postgres, ExAgent.TestRepo}]
 
@@ -1140,20 +1139,26 @@ defmodule ExAgent.ServerAdmissionTest do
     old = String.duplicate("a", 64)
     live = String.duplicate("b", 64)
     row = %{"fingerprint" => old, "request_id" => "request", "run_id" => "run"}
-    claim = {:claim, row, 2}
     stale_expiry = 9
     live_expiry = System.system_time(:millisecond) + 86_400_000
-
-    {{:ok, {:new, _}}, seeded} =
-      Admission.apply_action(Admission.blank(), {stale_expiry, old}, claim, 1)
-
-    seeded = put_in(seeded, ["entries", live], Map.put(row, "expires", live_expiry))
 
     assert {:ok, _} =
              ExAgent.TestRepo.query(
                "INSERT INTO exagent_snapshots (key, data) VALUES ($1, $2)",
-               [physical, Admission.encode(seeded, scope)]
+               [physical, Admission.encode_watermark(1, scope)]
              )
+
+    for {suffix, expires} <- [{old, stale_expiry}, {live, live_expiry}] do
+      ExAgent.TestRepo.query!(
+        "INSERT INTO exagent_snapshots (key, data, admission_scope, admission_expires_at) VALUES ($1, $2, $3, $4)",
+        [
+          "admission_receipt:#{scope}:#{suffix}",
+          Jason.encode!(Map.put(row, "expires", expires)),
+          physical,
+          expires
+        ]
+      )
+    end
 
     server = start_supervised!({Server, opts})
     assert {:error, :idempotency_expired} = Server.receipt(server, expired)
@@ -1163,7 +1168,7 @@ defmodule ExAgent.ServerAdmissionTest do
                physical
              ])
 
-    assert %{"version" => 3, "conversation" => ^scope, "floor" => floor} = Jason.decode!(bytes)
+    assert %{"version" => 1, "conversation" => ^scope, "floor" => floor} = Jason.decode!(bytes)
     assert floor >= elem(expired, 0)
 
     assert [[^live_expiry, stored]] =
@@ -1176,7 +1181,7 @@ defmodule ExAgent.ServerAdmissionTest do
   end
 
   @tag :postgres
-  test "Postgres keeps a legacy terminal, races one fresh claimant, and rejects a receipt rollback" do
+  test "Postgres keeps a terminal, races one fresh claimant, and rejects a receipt rollback" do
     repo = ExAgent.TestRepo
     table = "indexed_admissions_#{System.unique_integer([:positive])}"
     :ok = Store.Postgres.migrate(repo, table)
@@ -1190,13 +1195,19 @@ defmodule ExAgent.ServerAdmissionTest do
     second = String.duplicate("b", 64)
     identity = %{"fingerprint" => first, "request_id" => "request", "run_id" => "run"}
     admitted = Map.put(identity, "expires", expires)
-    cancelled = Map.put(admitted, "cancellation", %{"reason" => "stopped", "revision" => 2})
-    prior = %{"version" => 2, "floor" => 0, "entries" => %{first => cancelled}}
 
-    repo.query!("INSERT INTO #{table} (key, data) VALUES ($1, $2)", [
-      physical,
-      Admission.encode(prior, encoded)
-    ])
+    assert {:ok, {:new, ^admitted}} =
+             Store.Postgres.turn_admission(config, scope, {expires, first}, {:claim, identity, 2})
+
+    assert {:ok, {:existing, cancelled}} =
+             Store.Postgres.turn_admission(
+               config,
+               scope,
+               {expires, first},
+               {:cancel, identity, :stopped}
+             )
+
+    assert cancelled["cancellation"] == %{"reason" => "stopped", "revision" => 2}
 
     assert {:ok, {:existing, ^cancelled}} =
              Store.Postgres.turn_admission(config, scope, {expires, first}, :lookup)
@@ -1266,8 +1277,20 @@ defmodule ExAgent.ServerAdmissionTest do
 
     assert %{^marker => {"open", nil}, ^physical => {watermark, nil}} = rows
     assert map_size(rows) == 2
-    assert {:ok, {:indexed, _}} = Admission.decode_state(watermark, encoded)
+    assert {:ok, _} = Admission.decode_watermark(watermark, encoded)
     assert {:error, %{postgres: %{message: ^message}}} = repo.query(down, [])
+  end
+
+  test "admission watermarks reject development layouts" do
+    for version <- 1..3 do
+      layout = %{"version" => version, "conversation" => "scope", "floor" => 1}
+      layout = if version < 3, do: Map.put(layout, "entries", %{}), else: layout
+
+      assert {:error, :invalid_record} =
+               Admission.decode_watermark(Jason.encode!(layout), "scope")
+    end
+
+    assert {:ok, 1} = Admission.decode_watermark(Admission.encode_watermark(1, "scope"), "scope")
   end
 
   test "snapshot history restores but a missing process receipt cannot establish non-delivery" do

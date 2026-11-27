@@ -200,7 +200,7 @@ defmodule ExAgent.ReqLLMResponsesPhaseTest do
   end
 
   @tag :tmp_dir
-  test "cassette v4 keeps exact commentary chunks and phased terminal", %{tmp_dir: dir} do
+  test "the cassette keeps exact commentary chunks and the phased terminal", %{tmp_dir: dir} do
     {agent, peer} =
       serve(:stream, [[item(0, "commentary", @comment), item(1, "final_answer", @answer)]])
 
@@ -212,7 +212,7 @@ defmodule ExAgent.ReqLLMResponsesPhaseTest do
     assert {:result, %Result{output: @answer, messages: [_, response]}} = List.last(recorded)
 
     assert %{
-             "version" => 4,
+             "version" => 1,
              "attempts" => [
                %{
                  "interactions" => [

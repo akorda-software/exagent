@@ -299,11 +299,11 @@ defmodule ExAgent.InstallTest do
 
     [migration] =
       for {path, body} <- installed.assigns.test_files,
-          String.ends_with?(path, "_migrate_exagent_to_v4.exs"),
+          String.ends_with?(path, "_migrate_exagent_to_v1.exs"),
           do: body
 
     verify_calls!(migration, "install migration", stable_calls())
-    assert migration =~ "ExAgent.Migration.up(version: 4"
+    assert migration =~ "ExAgent.Migration.up(version: 1"
     assert migration =~ "ExAgent.Migration.down(version: 0"
     installed |> compose_task("exagent.upgrade", []) |> assert_unchanged()
   end
@@ -332,7 +332,7 @@ defmodule ExAgent.InstallTest do
     assert Map.take(upgraded.assigns.test_files, Map.keys(baseline)) == baseline
     [{path, body}] = Map.to_list(Map.drop(upgraded.assigns.test_files, Map.keys(baseline)))
     assert Path.basename(path) > Path.basename(old_path)
-    assert body =~ ~s|ExAgent.Migration.up(version: 4, table: "messages", memory_table: "notes")|
+    assert body =~ ~s|ExAgent.Migration.up(version: 1, table: "messages", memory_table: "notes")|
 
     assert body =~
              ~s|ExAgent.Migration.down(version: 0, table: "messages", memory_table: "notes")|
@@ -340,9 +340,9 @@ defmodule ExAgent.InstallTest do
     upgraded |> compose_task("exagent.upgrade", args) |> assert_unchanged()
   end
 
-  for previous <- [2, 3] do
+  for previous <- [2, 3, 4] do
     @previous previous
-    test "upgrade pins rollback to unified version #{previous} from a host migration" do
+    test "upgrade detects an unsupported version #{previous} pinned by a host migration" do
       existing = """
       defmodule ChatHost.Repo.Migrations.PreviousSchema do
         use Ecto.Migration
@@ -356,13 +356,12 @@ defmodule ExAgent.InstallTest do
       files =
         Map.put(skeleton(), "priv/repo/migrations/20261127000001_previous_schema.exs", existing)
 
-      initial = test_project(app_name: :chat_host, files: files)
-      upgraded = initial |> compose_task("exagent.upgrade", []) |> apply_igniter!()
-
-      baseline = initial.assigns.test_files
-      [{_, migration}] = Map.to_list(Map.drop(upgraded.assigns.test_files, Map.keys(baseline)))
-      assert migration =~ "ExAgent.Migration.up(version: 4"
-      assert migration =~ "ExAgent.Migration.down(version: #{@previous}"
+      test_project(app_name: :chat_host, files: files)
+      |> compose_task("exagent.upgrade", [])
+      |> assert_has_issue(
+        "Found a host migration pinned to unified ExAgent version #{@previous}. " <>
+          "This release supports up to version 1."
+      )
     end
   end
 

@@ -319,11 +319,11 @@ defmodule ExAgent.EvalScenarioTest do
     assert {:ok, imported} = Report.from_map(json)
     assert imported.summary == report.summary
 
-    assert {:ok, %{"results" => [%{"requests" => nil, "tool_calls" => nil}]}} =
-             Report.to_map(report, version: 1)
+    assert %{"results" => [%{"requests" => 1, "tool_calls" => 0, "incomplete_turn" => true}]} =
+             json
   end
 
-  test "conversation reports retain turn data in v3 and project it for legacy readers" do
+  test "conversation reports retain turn data through JSON" do
     evaluator = Eval.evaluator("one turn", &(length(&1.trajectory) == 1), version: "1")
 
     report =
@@ -331,25 +331,17 @@ defmodule ExAgent.EvalScenarioTest do
         evaluators: [evaluator]
       )
 
-    assert {:ok, %{"version" => 4, "results" => [%{"turn_count" => 1}]} = extended} =
+    assert {:ok, %{"version" => 1, "results" => [row]} = doc} =
              Report.to_map(report)
 
-    assert {:ok, %{"version" => 2, "results" => [%{"turn_count" => 1}]} = v2} =
-             Report.to_map(report, version: 2)
+    assert %{"turn_count" => 1, "incomplete_turn" => false} = row
 
-    assert {:ok, _} = Report.from_map(v2)
+    assert {:error, :invalid_report} =
+             Report.from_map(%{doc | "results" => [Map.delete(row, "incomplete_turn")]})
 
-    assert {:ok, %{"version" => 1, "results" => [legacy]} = doc} =
-             Report.to_map(report, version: 1)
+    assert {:ok, %{results: [%{turn_count: 1, incomplete_turn: false}]} = loaded} =
+             Report.from_map(doc)
 
-    refute Map.has_key?(legacy, "turn_count")
-    assert {:ok, _} = Report.from_map(doc)
-
-    assert {:ok, %{results: [%{turn_count: 1, incomplete_turn: false}]}} =
-             Report.from_map(%{doc | "results" => [Map.put(legacy, "turn_count", 1)]})
-
-    assert {:error, :invalid_report} = Report.from_map(%{v2 | "version" => 1})
-    assert {:ok, loaded} = Report.from_map(extended)
     assert %{comparable_case_count: 1} = Report.compare(report, loaded)
   end
 

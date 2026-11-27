@@ -317,11 +317,7 @@ defmodule ExAgent.Permissions do
     rules = Enum.map(permissions.rules, &rule_data/1)
     data = %{"default" => Atom.to_string(permissions.default), "rules" => rules}
 
-    cond do
-      comparators?(permissions) -> Map.put(data, "version", 3)
-      Enum.any?(rules, &is_map/1) -> Map.put(data, "version", 2)
-      true -> data
-    end
+    if Enum.any?(rules, &is_map/1), do: Map.put(data, "version", 2), else: data
   end
 
   @doc false
@@ -333,7 +329,7 @@ defmodule ExAgent.Permissions do
   end
 
   @doc false
-  def load!(%{"version" => version} = data) when version in [2, 3] do
+  def load!(%{"version" => 2} = data) do
     permissions = load_policy!(data, &load_rule!/1)
     true = dump(permissions) === data
     permissions

@@ -18,9 +18,9 @@ defmodule ExAgent.Server.Admission do
   @encoded_cancellation_reasons Enum.map(@cancellation_reasons, &Atom.to_string/1)
   @identity_fields ~w(fingerprint run_id request_id)
   @encoded_limit 1_048_576
-  @watermark_prefix ~s({"version":3,)
+  @watermark_prefix ~s({"version":1,)
 
-  def blank, do: %{"version" => 1, "floor" => 0, "entries" => %{}}
+  def blank, do: %{"floor" => 0, "entries" => %{}}
   def default_limit, do: @max_entries
 
   def new_key(ttl_ms) when is_integer(ttl_ms) and ttl_ms in 1..@max_key_ttl do
@@ -297,13 +297,7 @@ defmodule ExAgent.Server.Admission do
       {reply, {:commit, floor, row}} ->
         next = prune(journal, floor)
 
-        next =
-          case row do
-            %{"cancellation" => _} -> put_in(%{next | "version" => 2}, ["entries", key], row)
-            %{} -> put_in(next, ["entries", key], row)
-            nil -> next
-          end
-
+        next = if row, do: put_in(next, ["entries", key], row), else: next
         {reply, next}
     end
   end
@@ -428,46 +422,27 @@ defmodule ExAgent.Server.Admission do
     %{journal | "floor" => floor, "entries" => live}
   end
 
-  def encode(journal, scope), do: Jason.encode!(Map.put(journal, "conversation", scope))
-
-  def watermark_prefix, do: @watermark_prefix
-
   def encode_watermark(floor, scope) do
     <<"{", rest::binary>> = Jason.encode!(%{"conversation" => scope, "floor" => floor})
     @watermark_prefix <> rest
   end
 
-  def decode_state(nil, _), do: {:ok, {:indexed, 0}}
+  def decode_watermark(nil, _), do: {:ok, 0}
 
-  def decode_state(bytes, scope) when is_binary(bytes) and byte_size(bytes) <= @encoded_limit do
+  def decode_watermark(bytes, scope)
+      when is_binary(bytes) and byte_size(bytes) <= @encoded_limit do
     with {:ok, ordered} <- ExAgent.Tool.JSON.decode_ordered(bytes),
-         {:ok, %{"conversation" => ^scope, "floor" => floor} = data} <-
+         {:ok, %{"conversation" => ^scope, "floor" => floor, "version" => 1} = data}
+         when map_size(data) == 3 <-
            ExAgent.Tool.JSON.unique_value(ordered),
          true <- Record.timestamp?(floor) do
-      decode_layout(data, floor)
+      {:ok, floor}
     else
       _ -> {:error, :invalid_record}
     end
   end
 
-  def decode_state(_, _), do: {:error, :invalid_record}
-
-  defp decode_layout(%{"version" => 3} = header, floor) when map_size(header) == 3,
-    do: {:ok, {:indexed, floor}}
-
-  defp decode_layout(%{"version" => version, "entries" => entries} = journal, floor)
-       when version in [1, 2] and map_size(journal) == 4 and is_map(entries) and
-              map_size(entries) <= @max_entries do
-    if Enum.all?(entries, fn {key, row} ->
-         digest?(key) and valid_stored_row?(version, row) and row["expires"] > floor
-       end) do
-      {:ok, {:legacy, Map.delete(journal, "conversation")}}
-    else
-      {:error, :invalid_record}
-    end
-  end
-
-  defp decode_layout(_, _), do: {:error, :invalid_record}
+  def decode_watermark(_, _), do: {:error, :invalid_record}
 
   def decode_receipt(nil, nil), do: {:ok, nil}
 
@@ -488,9 +463,6 @@ defmodule ExAgent.Server.Admission do
       do: {:ok, row},
       else: {:error, :invalid_record}
   end
-
-  defp valid_stored_row?(1, row), do: valid_admitted_row?(row)
-  defp valid_stored_row?(2, row), do: valid_row?(row)
 
   defp valid_row?(
          %{"cancellation" => %{"reason" => reason, "revision" => @cancelled_revision} = result} =

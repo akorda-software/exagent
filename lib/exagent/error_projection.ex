@@ -62,12 +62,9 @@ defmodule ExAgent.ErrorProjection do
     %{
       reason: :store_migration_required,
       version: version,
-      unified_version: unified_version(version)
+      unified_version: 1
     }
   end
-
-  defp unified_version(7), do: 3
-  defp unified_version(_), do: 1
 
   defp store_migration_hint(4), do: " Run Store.Postgres.rebuild_run_headers/1 on existing rows."
 

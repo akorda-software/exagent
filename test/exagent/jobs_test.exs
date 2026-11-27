@@ -1215,6 +1215,27 @@ defmodule ExAgent.JobsTest do
     assert text == Part.JobNotice.text(notice)
   end
 
+  test "job notice v1 also stores scheduled follow-up topics" do
+    notice = %Part.JobNotice{
+      job_id: "follow_up_" <> Base.url_encode64(<<1::256>>, padding: false),
+      status: :succeeded,
+      tool_name: "schedule_follow_up",
+      follow_up: "Check again"
+    }
+
+    history = [Message.new_request([notice])]
+    bytes = Message.to_json(history)
+
+    assert bytes =~ ~s("job_notice_v1")
+    assert {:ok, ^history} = Message.from_json(bytes)
+
+    assert {:error, :invalid_history} =
+             Message.from_json(String.replace(bytes, "job_notice_v1", "job_notice_v2"))
+
+    assert {:error, :invalid_history} =
+             Message.from_json(String.replace(bytes, ~s("succeeded"), ~s("failed")))
+  end
+
   test "an unconfirmed Server notification keeps the job output out of the error" do
     job = %Job{id: "job_1", name: "lookup", status: :succeeded, result: "private receipt"}
     assert {:error, :unavailable} = Jobs.notify_server(:absent_job_notification_server, job)

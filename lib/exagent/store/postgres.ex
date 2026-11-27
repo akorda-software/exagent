@@ -24,7 +24,7 @@ defmodule ExAgent.Store.Postgres do
       # 1) add deps in your app:
       #   {:ecto_sql, "~> 3.0"}, {:postgrex, "~> 0.19"}
       # 2) in a transactional Ecto migration:
-      #   def up, do: ExAgent.Migration.up(version: 3)
+      #   def up, do: ExAgent.Migration.up(version: 1)
       #   def down, do: ExAgent.Migration.down(version: 0)
       # 3) use it:
       ExAgent.AgentSupervisor.start_agent(
@@ -48,9 +48,7 @@ defmodule ExAgent.Store.Postgres do
   existing tables with `rebuild_run_headers/1`.
 
   Durable turn admission requires SQL migration 5. It indexes one row per
-  receipt, with the expiry watermark and receipt committed together. The Store
-  reads v1/v2 journals and migrates a conversation's live receipts on its next
-  admission mutation.
+  receipt, with the expiry watermark and receipt committed together.
 
   The supervised recovery sweep requires SQL migration 6. The index uses
   effective claim horizons and headers for uncertain and ready records.
@@ -390,7 +388,7 @@ defmodule ExAgent.Store.Postgres do
   headers for supervised recovery. Update writers and run the header
   backfill to seed missing projections before applying version 6. Its
   rollback removes the index and its scope function.
-  Unified schema version 3 applies Store SQL 7, which indexes pending timers.
+  Unified schema version 1 applies Store SQL 7, which indexes pending timers.
   Roll back SQL 7 before SQL 6.
   """
   @spec migration_sql(:up | :down, keyword()) :: [String.t()]
@@ -1301,7 +1299,8 @@ defmodule ExAgent.Store.Postgres do
   defp scan_document(_), do: {:error, :invalid_store_return}
 
   @doc """
-  Backfill continuation headers after applying version 4 to an existing table.
+  Backfill continuation headers after applying unified migration 1 to an
+  existing table. This requires the projection introduced by Store SQL 4.
   Reads one journal at a time through the configured layout and locks its
   root while repairing the header and seeding a missing lease projection.
   It leaves any renewed projection, the journal bytes, its revision,

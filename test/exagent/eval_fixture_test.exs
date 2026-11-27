@@ -354,12 +354,12 @@ defmodule ExAgent.EvalFixtureTest do
 
       assert runner.(drift ++ ~w(--no-fail-on-regression)) == 0
 
-      assert {:ok, original} = File.read!("original.json") |> Jason.decode!() |> Report.from_map()
-      assert {:ok, legacy} = Report.to_map(original, version: 1)
-      File.write!("legacy.json", Jason.encode!(legacy))
+      original = File.read!("original.json") |> Jason.decode!()
+      unverified = put_in(original, ["cases", Access.at(0), "verified"], false)
+      File.write!("unverified.json", Jason.encode!(unverified))
 
       assert capture_io(:stderr, fn ->
-               assert runner.(~w(--baseline legacy.json --min-pass-rate 0.0 --repeat 10)) == 2
+               assert runner.(~w(--baseline unverified.json --min-pass-rate 0.0 --repeat 10)) == 2
              end) =~
                "Baseline gate has no comparable case pairs (0 changed, 1 unverified, 0 ungraded)"
     end)
@@ -863,12 +863,6 @@ defmodule ExAgent.EvalFixtureTest do
               assert Report.format(report) =~ "fixture_miss"
               assert Report.to_map(report) == {:ok, doc}
 
-              for version <- 1..2 do
-                assert {:ok, legacy} = Report.to_map(report, version: version)
-                assert {:ok, restored} = Report.from_map(legacy)
-                assert restored.summary == report.summary
-              end
-
             "junit" ->
               assert stdout =~ ~s(name="quote &amp; review #1")
               assert stdout =~ ~s(<failure type="fixture_miss")
@@ -886,7 +880,9 @@ defmodule ExAgent.EvalFixtureTest do
   end
 
   @tag :tmp_dir
-  test "legacy ambiguity fails the Eval gate even when the grader returns a pass", %{tmp_dir: dir} do
+  test "runtime ambiguity fails the Eval gate even when the grader returns a pass", %{
+    tmp_dir: dir
+  } do
     File.cd!(dir, fn ->
       File.mkdir_p!("evals")
 
@@ -900,9 +896,11 @@ defmodule ExAgent.EvalFixtureTest do
 
         def evaluators do
           grader = ExAgent.new(model: %Test{label: "pass"})
+          twice = Process.get(:grade_twice, false)
 
           [Eval.evaluator("rubric", fn outcome ->
             _ = ExAgent.run(grader, "grade", fixture: outcome.fixture)
+            if twice, do: ExAgent.run(grader, "grade", fixture: outcome.fixture)
             true
           end, version: "1")]
         end
@@ -911,45 +909,30 @@ defmodule ExAgent.EvalFixtureTest do
 
       runner = &mix_eval(&1, FixtureAmbiguitySuite)
       assert runner.(~w(--record --allow-ci-record)) == 0
-      path = Eval.Fixtures.path("evals/fixtures", "ambiguous")
-      assert %{"attempts" => [attempt]} = doc = path |> File.read!() |> Jason.decode!()
+      Process.put(:grade_twice, true)
 
-      legacy =
-        Map.new(attempt, fn
-          {"attempt", i} -> {"attempt", i}
-          {section, entries} -> {section, Enum.map(entries, &Map.drop(&1, ~w(path ordinal)))}
+      {{2, json}, stderr} =
+        with_io(:stderr, fn ->
+          with_io(fn -> runner.(~w(--format json --min-pass-rate 0)) end)
         end)
 
-      for section <- ~w(interactions grading) do
-        [entry] = legacy[section]
-        attempt = Map.put(legacy, section, [entry, entry])
-        File.write!(path, Jason.encode!(%{doc | "version" => 2, "attempts" => [attempt]}))
+      assert stderr =~ ~s("ambiguous" #1 fixture_ambiguous)
+      assert stderr =~ "mix exagent.eval --record."
+      report = Jason.decode!(json)
+      assert {:ok, restored} = Report.from_map(report)
+      assert Report.to_map(restored) == {:ok, report}
+      assert Report.format(restored) =~ "fixture_ambiguous"
+      diagnostic = %{"type" => "fixture_ambiguous", "provider" => "fixture"}
 
-        {{2, json}, stderr} =
-          with_io(:stderr, fn ->
-            with_io(fn -> runner.(~w(--format json --min-pass-rate 0)) end)
-          end)
-
-        assert stderr =~ ~s("ambiguous" #1 fixture_ambiguous)
-        assert stderr =~ "mix exagent.eval --record."
-        report = Jason.decode!(json)
-        assert {:ok, restored} = Report.from_map(report)
-        assert Report.to_map(restored) == {:ok, report}
-        assert Report.format(restored) =~ "fixture_ambiguous"
-        assert %{"results" => [%{"passed" => false} = result]} = report
-        diagnostic = %{"type" => "fixture_ambiguous", "provider" => "fixture"}
-
-        case section do
-          "interactions" ->
-            assert %{"error" => ^diagnostic, "scores" => []} = result
-
-          "grading" ->
-            assert %{
-                     "error" => nil,
-                     "scores" => [%{"error" => true, "diagnostic" => ^diagnostic}]
-                   } = result
-        end
-      end
+      assert %{
+               "results" => [
+                 %{
+                   "passed" => false,
+                   "error" => nil,
+                   "scores" => [%{"error" => true, "diagnostic" => ^diagnostic}]
+                 }
+               ]
+             } = report
     end)
   end
 

@@ -58,7 +58,7 @@ defmodule ExAgent.FixtureIdentityTest do
       assert stats[if(mode == :record, do: :recorded, else: :hits)] == 4
     end
 
-    assert %{"version" => 4, "attempts" => [%{"interactions" => entries}]} = document(path)
+    assert %{"version" => 1, "attempts" => [%{"interactions" => entries}]} = document(path)
     assert [left, right] = Enum.filter(entries, &("child" in &1["path"]))
     assert left["fingerprint"] == right["fingerprint"]
     assert %{"path" => ["root", "parent", "child", "left"], "ordinal" => 1} = left
@@ -138,7 +138,7 @@ defmodule ExAgent.FixtureIdentityTest do
     assert {:ok, recorded} = Task.await(record, 5_000)
     assert {:ok, %{recorded: 2}} = Fixture.close(fixture)
 
-    assert %{"version" => 4, "attempts" => [%{"interactions" => [first, second]}]} =
+    assert %{"version" => 1, "attempts" => [%{"interactions" => [first, second]}]} =
              document(path)
 
     assert first["fingerprint"] == second["fingerprint"]
@@ -280,52 +280,25 @@ defmodule ExAgent.FixtureIdentityTest do
     refute File.exists?(path)
   end
 
-  test "legacy versions replay a unique fingerprint and reject duplicate candidates", %{
-    tmp_dir: dir
-  } do
-    path = Path.join(dir, "legacy.json")
-    chunks = [text_delta: "two", text_delta: " chunks"]
-    script = Test.stream(chunks, {:finish, response("two chunks")})
-    agent = ExAgent.new(model: %Test{script: [script]})
-    {:ok, record} = Fixture.open(path, mode: :record, stream_events: :verbatim)
-
-    assert {:result, %{output: "two chunks"}} =
-             agent |> ExAgent.run_stream("in", fixture: record) |> Enum.to_list() |> List.last()
-
+  test "rejects the development cassettes and validates entry identities", %{tmp_dir: dir} do
+    path = Path.join(dir, "identities.json")
+    assert {:ok, record} = Fixture.open(path, mode: :record)
+    assert model_request(record, "answer") == "answer"
     assert {:ok, _} = Fixture.close(record)
-    assert %{"attempts" => [%{"interactions" => [entry]} = attempt]} = doc = document(path)
 
-    for version <- [1, 2] do
-      keys = if version == 1, do: ~w(path ordinal events), else: ~w(path ordinal)
-      entry = Map.drop(entry, keys)
-      doc = %{doc | "version" => version}
-      write_attempt(path, doc, %{attempt | "interactions" => [entry]})
+    assert %{"version" => 1, "attempts" => [%{"interactions" => [entry]} = attempt]} =
+             doc = document(path)
 
-      idle = ExAgent.new(model: %Test{script: [:invalid]})
-      {:ok, replay} = Fixture.open(path)
-      events = Enum.to_list(ExAgent.run_stream(idle, "in", fixture: replay))
-
-      assert stream_output(events) ==
-               {if(version == 1, do: [text_delta: "two ", text_delta: "chunks"], else: chunks),
-                "two chunks"}
-
-      assert {:ok, %{hits: 1}} = Fixture.close(replay)
-
-      duplicate = write_attempt(path, doc, %{attempt | "interactions" => [entry, entry]})
-
-      for mode <- [:replay, :record_missing] do
-        assert {:ok, fixture} = Fixture.open(path, mode: mode)
-        view = Fixture.with_label(fixture, "new path")
-        events = Enum.to_list(ExAgent.run_stream(idle, "in", fixture: view))
-        assert_stream_failure(events, :fixture_ambiguous)
-
-        if mode == :replay do
-          assert {:ok, %{hits: 0, misses: 1}} = Fixture.close(fixture)
-        else
-          assert {:error, :not_written} = Fixture.close(fixture)
-          assert File.read!(path) == duplicate
-        end
+    for mode <- [:replay, :record_missing] do
+      for version <- 2..4 do
+        write_attempt(path, %{doc | "version" => version}, attempt)
+        assert {:error, {:unsupported_fixture_version, ^version}} = Fixture.open(path, mode: mode)
       end
+
+      old = Map.drop(entry, ~w(path ordinal))
+      bytes = write_attempt(path, doc, %{attempt | "interactions" => [old]})
+      assert {:error, :invalid_fixture} = Fixture.open(path, mode: mode)
+      assert File.read!(path) == bytes
     end
 
     for invalid <- [
@@ -337,32 +310,6 @@ defmodule ExAgent.FixtureIdentityTest do
       write_attempt(path, doc, %{attempt | "interactions" => [entry, invalid]})
       assert {:error, :invalid_fixture} = Fixture.open(path)
     end
-  end
-
-  test "v3 retains exact paths and ordinals and can be rewritten as v4", %{tmp_dir: dir} do
-    path = Path.join(dir, "v3.json")
-    assert {:ok, record} = Fixture.open(path, mode: :record)
-    label = "legacy"
-    view = Fixture.with_label(record, label)
-    assert model_request(view, "first") == "first"
-    assert model_request(view, "second") == "second"
-    assert {:ok, _} = Fixture.close(record)
-
-    assert %{"attempts" => [%{"interactions" => [first, second]} = attempt]} =
-             doc = document(path)
-
-    v3 = %{doc | "version" => 3}
-    write_attempt(path, v3, %{attempt | "interactions" => [second, first]})
-
-    assert {:ok, old} = Fixture.open(path, mode: :record_missing)
-    assert model_request(Fixture.with_label(old, label), "never live") == "first"
-    assert model_request(Fixture.with_label(old, label), "never live") == "second"
-    assert {:ok, %{hits: 2, recorded: 0}} = Fixture.close(old)
-    assert %{"version" => 4} = document(path)
-
-    child = %{first | "path" => ["root", label, "child", "nested"]}
-    write_attempt(path, v3, %{attempt | "interactions" => [child]})
-    assert {:error, :invalid_fixture} = Fixture.open(path)
   end
 
   for backend <- [:ets, :postgres] do

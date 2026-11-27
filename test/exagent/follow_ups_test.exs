@@ -42,8 +42,8 @@ defmodule ExAgent.FollowUpsTest do
 
   defmodule Migration do
     use Ecto.Migration
-    def up, do: ExAgent.Migration.up(version: 4)
-    def down, do: ExAgent.Migration.down(version: 3)
+    def up, do: ExAgent.Migration.up(version: 1)
+    def down, do: ExAgent.Migration.down(version: 0)
   end
 
   setup context do
@@ -67,6 +67,7 @@ defmodule ExAgent.FollowUpsTest do
           ])
 
         start_supervised!({Repo, options ++ [log: false, parameters: [search_path: schema]]})
+        :ok = Store.Postgres.migrate(Repo)
         assert :ok = Ecto.Migrator.up(Repo, 1, Migration, log: false)
         Store.scoped({Store.Postgres, {ClockRepo, segments: true}}, @namespace)
       else
@@ -310,7 +311,7 @@ defmodule ExAgent.FollowUpsTest do
           Ecto.Migrator.down(Repo, 1, Migration, log: false)
         end
 
-        assert ExAgent.Migration.migrated_version(repo: Repo) == 4
+        assert ExAgent.Migration.migrated_version(repo: Repo) == 1
       end
 
       assert :ok = Conversations.stop(@conversations, @key)
@@ -336,7 +337,7 @@ defmodule ExAgent.FollowUpsTest do
 
       if unquote(backend) == :postgres do
         assert :ok = Ecto.Migrator.down(Repo, 1, Migration, log: false)
-        assert ExAgent.Migration.migrated_version(repo: Repo) == 3
+        assert ExAgent.Migration.migrated_version(repo: Repo) == 0
       end
     end
   end

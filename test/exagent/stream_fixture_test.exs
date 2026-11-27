@@ -69,7 +69,7 @@ defmodule ExAgent.StreamFixtureTest do
 
     assert {results, _} = DocumentationSnippet.eval(snippet, path: path)
     assert length(results) == 2
-    assert document(path)["version"] == 4
+    assert document(path)["version"] == 1
   end
 
   test "captures normalized snapshots and honors the tool preview opt-in at replay", %{
@@ -114,18 +114,14 @@ defmodule ExAgent.StreamFixtureTest do
     assert {:ok, %{hits: 1}} = Fixture.close(replay)
   end
 
-  test "buffered v1 entries and new exact streams coexist after record_missing", %{tmp_dir: dir} do
+  test "buffered entries and new exact streams coexist after record_missing", %{tmp_dir: dir} do
     path = Path.join(dir, "mixed.json")
     agent = ExAgent.new(model: %Test{script: ["alpha beta"]})
     {:ok, original} = Fixture.open(path, mode: :record)
     assert {:ok, %{output: "alpha beta"}} = ExAgent.run(agent, "old", fixture: original)
     assert {:ok, _} = Fixture.close(original)
 
-    assert %{"version" => 4, "attempts" => [%{"interactions" => [entry]} = attempt]} =
-             doc = document(path)
-
-    legacy = %{attempt | "interactions" => [Map.drop(entry, ~w(path ordinal))]}
-    File.write!(path, Jason.encode!(%{doc | "version" => 1, "attempts" => [legacy]}))
+    assert %{"version" => 1, "attempts" => [%{"interactions" => [buffered]}]} = document(path)
 
     fresh =
       Test.stream([text_delta: "new", text_delta: " draft"], {:finish, response("new final")})
@@ -137,11 +133,11 @@ defmodule ExAgent.StreamFixtureTest do
     assert chunks(events) == [text_delta: "new", text_delta: " draft"]
     assert {:ok, %{hits: 1, recorded: 1}} = Fixture.close(mixed)
 
-    assert %{"version" => 4, "attempts" => [%{"interactions" => [legacy, captured]}]} =
+    assert %{"version" => 1, "attempts" => [%{"interactions" => [^buffered, captured]}]} =
              document(path)
 
-    refute Map.has_key?(legacy, "events")
-    assert %{"path" => [], "ordinal" => 1} = legacy
+    refute Map.has_key?(buffered, "events")
+    assert %{"path" => [], "ordinal" => 1} = buffered
     assert captured["events"] == [["text_delta", "new"], ["text_delta", " draft"]]
 
     for mode <- [:replay, :record_missing] do
@@ -153,7 +149,7 @@ defmodule ExAgent.StreamFixtureTest do
 
       assert chunks(ExAgent.run_stream(offline, "new", fixture: replay)) == chunks(events)
       assert {:ok, %{hits: 2, recorded: 0}} = Fixture.close(replay)
-      assert document(path)["version"] == 4
+      assert document(path)["version"] == 1
     end
   end
 
@@ -415,16 +411,13 @@ defmodule ExAgent.StreamFixtureTest do
       assert {:error, ^reason} = Fixture.open(path)
     end
 
-    File.write!(path, Jason.encode!(%{doc | "version" => 1}))
-    assert {:error, :invalid_fixture} = Fixture.open(path)
-
     version = doc["version"]
 
     duplicate =
       String.replace(
         Jason.encode!(doc),
         ~s("version":#{version}),
-        ~s("version":1,"version":#{version})
+        ~s("version":2,"version":#{version})
       )
 
     File.write!(path, duplicate)

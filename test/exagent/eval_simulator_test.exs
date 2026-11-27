@@ -7,7 +7,7 @@ defmodule ExAgent.EvalSimulatorTest do
   alias ExAgent.Models.Test
 
   @tag :tmp_dir
-  test "records and replays the same two-model conversation from cassette v4 and v3", %{
+  test "records and replays the same two-model conversation from one cassette", %{
     tmp_dir: dir
   } do
     owner = self()
@@ -63,28 +63,22 @@ defmodule ExAgent.EvalSimulatorTest do
 
     [path] = Path.wildcard(Path.join(dir, "*.json"))
     original = Jason.decode!(File.read!(path))
-    assert %{"version" => 4, "attempts" => [%{"interactions" => interactions}]} = original
+    assert %{"version" => 1, "attempts" => [%{"interactions" => interactions}]} = original
     assert length(interactions) == 5
 
     poison = fn _, _ -> send(owner, :live_model_called) && "unexpected" end
     replay_target = %{target | model: %Test{script: [poison]}}
     replay_user = %{user | script: [poison]}
 
-    for version <- [4, 3] do
-      File.write!(path, Jason.encode!(%{original | "version" => version}))
-      replayed = run.(replay_user, replay_target, :replay)
-      assert_receive {:observed, ^exchange}
-      refute_received :live_model_called
-      assert recorded.summary.simulation == replayed.summary.simulation
-      assert recorded.summary.reliability == replayed.summary.reliability
+    replayed = run.(replay_user, replay_target, :replay)
+    assert_receive {:observed, ^exchange}
+    refute_received :live_model_called
+    assert recorded.summary.simulation == replayed.summary.simulation
+    assert recorded.summary.reliability == replayed.summary.reliability
 
-      assert {:ok, %{"version" => 4} = report} = Report.to_map(replayed)
-      assert {:ok, reloaded} = Report.from_map(report)
-      assert hd(reloaded.results).simulation == hd(recorded.results).simulation
-      assert {:ok, %{"version" => 3} = legacy} = Report.to_map(replayed, version: 3)
-      assert {:ok, legacy} = Report.from_map(legacy)
-      assert hd(legacy.results).simulation == nil
-    end
+    assert {:ok, %{"version" => 1} = report} = Report.to_map(replayed)
+    assert {:ok, reloaded} = Report.from_map(report)
+    assert hd(reloaded.results).simulation == hd(recorded.results).simulation
 
     [attempt] = original["attempts"]
 

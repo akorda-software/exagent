@@ -706,7 +706,7 @@ validation. Reviewer edits need to pass schema validation and permissions
 again. An edit must keep the winning rule of every applicable policy and
 satisfy each policy. Use [persisted approval](durability-and-approvals.md#use-persisted-approval)
 when the review must outlive the current process.
-Structured comparators use permission policy version 3 in C7.
+Argument globs and structured comparators use permission policy version 2 in C7.
 
 For a refund tool with an amount threshold, declare a named tier such as
 `tier :: :standard | :review`. Match the validated strings with
