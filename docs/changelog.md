@@ -9,6 +9,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- Recovery authorizes an expired claim from the journal it already checked
+  against the candidate page. PostgreSQL can reuse the indexed page
+  statement while sampling the database clock on each execution. The Store
+  still checks the lease and revision and returns the original receipt on
+  replay.
+
 - Wave 31 QA fixes. AG-UI can commit client answers while timers and
   host-owned deferrals remain pending. Regeneration releases unused
   destinations after a confirmed refusal. A full family reports

@@ -1226,6 +1226,17 @@ defmodule ExAgent.Continuation do
   def recover(store, id, opts),
     do: administrative(store, id, :recover, opts, fn _ -> {:ok, %{}} end)
 
+  @doc false
+  def recover_candidate(store, id, record, opts) do
+    # Recovery has already matched this journal to the candidate header.
+    # The Store checks the current lease, revision and receipt under its CAS.
+    opts = [record_id: record["record_id"], revision: record["revision"]] ++ opts
+
+    submit_administrative(store, id, :recover, opts, record, %{}, fn _, _ -> :ok end)
+  rescue
+    _ -> {:error, :invalid_command}
+  end
+
   @doc """
   Reconcile one uncertain tool effect using a host-confirmed outcome. The host must
   obtain the real external result (or prove non-execution); this API performs no
@@ -1373,8 +1384,18 @@ defmodule ExAgent.Continuation do
     with true <- binding?(opts),
          {:ok, record} <- Store.load_record(store, :agent, id),
          :ok <- administrative_kind(record, operation),
-         {:ok, payload} <- payload.(record),
-         {:ok, actor_id} <-
+         {:ok, payload} <- payload.(record) do
+      submit_administrative(store, id, operation, opts, record, payload, validate)
+    else
+      false -> {:error, invalid(operation)}
+      {:error, _} = error -> error
+    end
+  rescue
+    _ -> {:error, invalid(operation)}
+  end
+
+  defp submit_administrative(store, id, operation, opts, record, payload, validate) do
+    with {:ok, actor_id} <-
            authorize(
              opts,
              operation,
@@ -1397,8 +1418,6 @@ defmodule ExAgent.Continuation do
       false -> {:error, invalid(operation)}
       {:error, _} = error -> error
     end
-  rescue
-    _ -> {:error, invalid(operation)}
   end
 
   defp administrative_kind(record, :reconcile) do

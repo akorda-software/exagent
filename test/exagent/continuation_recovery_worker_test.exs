@@ -382,31 +382,54 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
     end
   end
 
-  test "concurrent sweepers confirm one recover transition", %{store: store, clock: clock} do
-    claim(store, "race")
-    time(clock, 2_000)
-    test = self()
+  for backend <- [nil, :inline, :segmented] do
+    @tag backend: backend
+    if backend, do: @tag(:postgres)
 
-    auth = fn :system, :recover, target ->
-      send(test, {:authorize, self(), target.operation_id})
+    test "#{backend || :ets} concurrent sweepers authorize one read per candidate and confirm one receipt",
+         %{store: store, clock: clock, table: table} do
+      claimed = claim(store, "race")
+      time(clock, 2_000)
+      test = self()
+      if table, do: Process.register(test, ClockRepo.Observer)
 
-      receive do
-        :proceed -> {:ok, "system"}
+      auth = fn :system, :recover, target ->
+        send(test, {:authorize, self(), target})
+
+        receive do
+          :proceed -> {:ok, "system"}
+        end
       end
+
+      first = worker(store, [authorize: auth], :first)
+      second = worker(store, [authorize: auth], :second)
+      one = Task.async(fn -> Recovery.sweep(first) end)
+      two = Task.async(fn -> Recovery.sweep(second) end)
+
+      assert_receive {:authorize, ^first, target}, 5_000
+      assert_receive {:authorize, ^second, ^target}, 5_000
+      assert %{id: "race", record: ^claimed, revision: 2, payload: %{}} = target
+
+      if table do
+        {:messages, messages} = Process.info(test, :messages)
+        reads = for {:scan_sql, sql} <- messages, sql =~ " AS root WHERE root.key = $1", do: sql
+        assert length(reads) == 2
+      end
+
+      send(first, :proceed)
+      send(second, :proceed)
+
+      counts = Enum.sort_by(Task.await_many([one, two]), fn {:ok, count} -> count.applied end)
+      assert [{:ok, %{applied: 0, replayed: 1}}, {:ok, %{applied: 1, replayed: 0}}] = counts
+
+      assert {:ok, %{status: :ready, revision: 3, record: %{"receipts" => receipts}}} =
+               Continuation.get(store, "race", diagnostics: true)
+
+      operation_id = target.operation_id
+
+      assert [{^operation_id, %{"actor_id" => "system", "revision" => 3}}] =
+               Enum.filter(receipts, fn {_, receipt} -> receipt["operation"] == "recover" end)
     end
-
-    first = worker(store, [authorize: auth], :first)
-    second = worker(store, [authorize: auth], :second)
-    one = Task.async(fn -> Recovery.sweep(first) end)
-    two = Task.async(fn -> Recovery.sweep(second) end)
-    assert_receive {:authorize, _, operation_id}, 5_000
-    assert_receive {:authorize, _, ^operation_id}, 5_000
-    send(first, :proceed)
-    send(second, :proceed)
-
-    counts = Enum.sort_by(Task.await_many([one, two]), fn {:ok, count} -> count.applied end)
-    assert [{:ok, %{applied: 0, replayed: 1}}, {:ok, %{applied: 1, replayed: 0}}] = counts
-    assert {:ok, %{status: :ready, revision: 3}} = Continuation.get(store, "race")
   end
 
   for backend <- [nil, :inline, :segmented] do

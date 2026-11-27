@@ -2234,9 +2234,13 @@ de candidatos por intervalo. Puede rotar entre ámbitos confiables con
 cursores independientes. SQL 6 indexa el horizonte efectivo de los claims
 y las cabeceras inciertas o listas. El dueño ETS mantiene
 el rango ordenado equivalente. El Store toma su reloj al buscar la página.
-El worker abre los diarios candidatos y el CAS vuelve a comprobar el
-horizonte y la revisión bajo bloqueo. El host aporta el actor, el
-autorizador y la política versionada.
+PostgreSQL puede reutilizar la sentencia de búsqueda en una sola entrada de
+caché por conexión y toma una muestra nueva del reloj en cada ejecución.
+Para revocar un claim, el worker coteja el diario candidato con la revisión,
+el estado y el horizonte de la página. Usa ese mismo diario al autorizar el
+comando. El CAS comprueba el horizonte y la revisión bajo bloqueo y
+devuelve el recibo exacto si el comando ya se confirmó.
+El host aporta el actor, el autorizador y la política versionada.
 El ID de operación liga la política, la revisión y el efecto.
 La política incluida `Recovery.Policy` v1 cierra incertidumbre solo de
 modelo, con opciones para dejarla en bandeja o crear un intento vinculado.

@@ -53,7 +53,7 @@ defmodule ExAgent.Continuation.Recovery do
     Tool
   }
 
-  alias ExAgent.Continuation.{Deferral, Record, Recovery.Policy}
+  alias ExAgent.Continuation.{Deferral, Record, Recovery.Policy, RunHeader}
   require CallTimeout
 
   @label "Continuation.Recovery"
@@ -329,8 +329,24 @@ defmodule ExAgent.Continuation.Recovery do
     end
   end
 
+  defp visit(%{id: id, status: status, revision: revision}, now, state)
+       when status in @claim_statuses do
+    with {:ok, %{"revision" => ^revision, "execution" => %{"lease_until" => until_ms}} = record}
+         when is_integer(until_ms) and until_ms <= now <-
+           Store.load_record(state.store, :agent, id),
+         ^status <- RunHeader.status(record) do
+      run = %{id: id, record_id: record["record_id"], revision: revision}
+      opts = operation_options(state, run, :recover, nil)
+      report(:recover, Continuation.recover_candidate(state.store, id, record, opts))
+    else
+      {:error, :not_found} -> :skip
+      {:error, _} -> event(:read, :rejected)
+      _ -> :skip
+    end
+  end
+
   defp visit(%{id: id, status: status, revision: revision} = header, now, state)
-       when status in [:uncertain | @claim_statuses] or
+       when status == :uncertain or
               (status == :pending and is_map_key(header, :wake_at)) or
               (status == :ready and state.on_ready != nil) do
     case Continuation.get(state.store, id, diagnostics: true) do

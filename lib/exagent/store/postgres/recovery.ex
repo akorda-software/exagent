@@ -60,7 +60,11 @@ defmodule ExAgent.Store.Postgres.Recovery do
     ORDER BY candidate.horizon, candidate.root_key COLLATE "C"
     """
 
-    case query(repo, sql, [scope, at, key, limit + 1, root_key]) do
+    # Recurrent pages share one prepared statement slot per connection.
+    # The namespace, cursor and limit are parameters; the clock runs on each page.
+    case query(repo, sql, [scope, at, key, limit + 1, root_key],
+           cache_statement: "exagent_recovery_scan"
+         ) do
       {:ok, %{rows: [[_, false, nil, nil, nil, nil, _]]}} ->
         {:error, {:store_migration_required, 6}}
 
@@ -194,7 +198,8 @@ defmodule ExAgent.Store.Postgres.Recovery do
     ]
   end
 
-  defp query(repo, sql, params), do: repo.query(sql, params, log: false, telemetry_event: nil)
+  defp query(repo, sql, params, opts \\ []),
+    do: repo.query(sql, params, [log: false, telemetry_event: nil] ++ opts)
 
   defp verify_leases(repo, table) do
     sql = """
