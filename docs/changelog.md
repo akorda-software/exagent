@@ -37,6 +37,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   preserves the approved continuation for redelivery.
   [Migration](guides/migration.md#lock-durable-agent-definitions-before-deployment)
 
+- Candidate `MCP.Client.snapshot/1` and `mix exagent.mcp.lock ENDPOINT`
+  record canonical declarations, the negotiated revision and a SHA-256
+  digest. Pinned clients construct tools offline and check for drift before
+  dispatch. The default rejects drift. `:serve_pinned` preserves reviewed
+  descriptions and blocks incompatible declarations. Doctor checks the
+  lock files and the deployment lock task warns about unpinned MCP tools.
+  [Migration](guides/migration.md#pin-mcp-declarations-before-locking-a-definition)
+
 - The default MCP Streamable HTTP client probes `2026-07-28` and negotiates
   supported legacy peers with `initialize`. Bind a recorded run's original
   revision when restoring it. A bound C7 root can pause on an MCP form

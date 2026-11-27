@@ -4,7 +4,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
   alias ExAgent.MCP.{Client, Modern, Server}
   alias ExAgent.Test.MCPServerEndpoint
   alias ExAgent.Test.MCPHTTPServer, as: HTTPServer
-  alias ExAgent.{Continuation, Permissions, Run, Store}
+  alias ExAgent.{Catalog, Continuation, Permissions, Run, Store}
   alias ExAgent.Message.{Part, Request}
 
   @malformed_stdio_error "synthetic unshaped diagnostic"
@@ -178,7 +178,111 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     })
   end
 
+  defp advertise_description(peer, description) do
+    HTTPServer.handler(peer, fn
+      %{json: %{"method" => "server/discover", "id" => id}} ->
+        HTTPServer.json(
+          id,
+          Modern.result(%{"supportedVersions" => [Modern.version()], "capabilities" => %{}})
+        )
+
+      %{json: %{"method" => "tools/list", "id" => id}} = request ->
+        {200, _, bytes} = HTTPServer.normal(request)
+        [spec] = Jason.decode!(bytes)["result"]["tools"]
+        result = %{"tools" => [Map.put(spec, "description", description)]}
+
+        result =
+          if request.headers["mcp-protocol-version"] == Modern.version(),
+            do: Modern.result(result),
+            else: result
+
+        HTTPServer.json(id, result)
+
+      request ->
+        HTTPServer.normal(request)
+    end)
+  end
+
+  defp definition_fingerprint(tool, run_opts) do
+    options = Map.take(run_opts[:continuation], [:policy, :model_ref, :model_codec])
+
+    {:ok, reference} =
+      Catalog.fingerprint([agent: agent(tool), id: "mcp-agent"] ++ Map.to_list(options))
+
+    reference
+  end
+
+  test "the live MCP revision and description change the definition and block an open approval",
+       ctx do
+    config = opts(ctx.store)
+
+    advertise_description(ctx.first, "Echo the reviewed text")
+    {_, original} = tool(ctx.first)
+    {_, modern} = tool(ctx.first, identity(), "first-secret", protocol_version: Modern.version())
+
+    assert {:ok, %{status: :paused} = paused} = ExAgent.run(agent(original), "go", config)
+
+    advertise_description(ctx.first, "Echo the requested text")
+    {_, edited} = tool(ctx.first)
+
+    assert [original, modern, edited]
+           |> Enum.map(&definition_fingerprint(&1, config))
+           |> Enum.uniq()
+           |> length() == 3
+
+    assert {:ok, [_]} = Continuation.pending(ctx.store, paused.continuation.id)
+
+    reference = approve(ctx.store, paused)
+
+    for changed <- [modern, edited] do
+      assert {:error, %{reason: :continuation_tools_changed}} =
+               ExAgent.resume(agent(changed), reference, config)
+    end
+
+    assert effects(ctx.first) == []
+    refute_received :model_second
+  end
+
   for backend <- [:ets, :postgres] do
+    if backend == :postgres, do: @tag(:postgres)
+
+    test "the locked definition resumes an open approval after description drift in #{backend}",
+         ctx do
+      {store, durability} = catalogue_store(ctx, unquote(backend))
+      config = put_in(opts(store), [:continuation, :durability], durability)
+      advertise_description(ctx.first, "Reviewed text")
+      {live, original} = tool(ctx.first)
+      assert {:ok, bytes} = Client.snapshot(live)
+      assert :ok = Client.close(live)
+
+      ref = definition_fingerprint(original, config)
+      config = put_in(config, [:continuation, :definition], ref)
+      assert {:ok, %{status: :paused} = paused} = ExAgent.run(agent(original), "go", config)
+      assert_received :model_first
+
+      advertise_description(ctx.first, "Changed by the peer")
+      before = HTTPServer.journal(ctx.first)
+
+      {pinned, restored} =
+        tool(ctx.first, identity(), "first-secret", pinned: bytes, on_drift: :serve_pinned)
+
+      assert HTTPServer.journal(ctx.first) == before
+      assert definition_fingerprint(restored, config) == ref
+
+      assert {:ok, {:mcp_catalogue_drift, %{added: [], removed: [], changed: ["echo"]}}} =
+               Client.reconnect(pinned)
+
+      assert {:ok, [tool]} = Client.tools(pinned)
+      assert tool.description == "Reviewed text"
+      assert definition_fingerprint(tool, config) == ref
+
+      assert {:ok, %{status: :succeeded, output: "done", tool_calls: 1}} =
+               ExAgent.resume(agent(tool), approve(store, paused), config)
+
+      assert_received :model_second
+      assert length(effects(ctx.first)) == 1
+    end
+
     if backend == :postgres, do: @tag(:postgres)
 
     test "a warm routing catalogue cannot hide MCP schema drift from C7 in #{backend}", ctx do

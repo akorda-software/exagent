@@ -718,7 +718,13 @@
          {:function, :call_tool, 3, [stability: :stable, arities: [3]]},
          {:function, :child_spec, 1, [stability: :stable, arities: [1]]},
          {:function, :close, 1, [stability: :stable, arities: [1]]},
-         {:function, :reconnect, 1, [stability: :stable, arities: [1]]},
+         {:function, :reconnect, 1,
+          [
+            stability: :stable,
+            arities: [1],
+            candidate_variants: [:mcp_catalogue_drift, :pinned_catalogue]
+          ]},
+         {:function, :snapshot, 1, [stability: :candidate, arities: [1]]},
          {:function, :start_link, 1,
           [
             stability: :stable,
@@ -735,6 +741,8 @@
                 {:max_frame_bytes, :optional, :no_validator_default, :stable},
                 {:max_pending, :optional, :no_validator_default, :stable},
                 {:name, :optional, :no_validator_default, :stable},
+                {:on_drift, :optional, :no_validator_default, :candidate},
+                {:pinned, :optional, :no_validator_default, :candidate},
                 {:timeout, :optional, :no_validator_default, :stable},
                 {:trace, :optional, :no_validator_default, :stable},
                 {:transport, :optional, :no_validator_default, :stable}
@@ -759,6 +767,8 @@
                 {:max_session_bytes, :optional, :no_validator_default, :stable},
                 {:max_tools, :optional, :no_validator_default, :stable},
                 {:name, :optional, :no_validator_default, :stable},
+                {:on_drift, :optional, :no_validator_default, :candidate},
+                {:pinned, :optional, :no_validator_default, :candidate},
                 {:protocol_version, :optional, :no_validator_default, :stable},
                 {:tasks, :optional, :no_validator_default, :candidate},
                 {:timeout, :optional, :no_validator_default, :stable},
@@ -786,6 +796,8 @@
                 {:max_session_bytes, :optional, :no_validator_default, :stable},
                 {:max_tools, :optional, :no_validator_default, :stable},
                 {:name, :optional, :no_validator_default, :stable},
+                {:on_drift, :optional, :no_validator_default, :candidate},
+                {:pinned, :optional, :no_validator_default, :candidate},
                 {:protocol_version, :optional, :no_validator_default, :stable},
                 {:tasks, :optional, :no_validator_default, :candidate},
                 {:timeout, :optional, :no_validator_default, :stable},
@@ -794,13 +806,14 @@
                 {:url, :required, :no_validator_default, :stable}
               ]
             ],
-            candidate_options: [:tasks]
+            candidate_options: [:on_drift, :pinned, :tasks]
           ]},
          {:function, :tools, 1, [stability: :stable, arities: [1]]},
          {:type, :authorization_challenge, 0, [stability: :candidate]},
          {:type, :t, 0, [stability: :stable]}
        ],
-       candidate_variants: [:authorization_required]
+       candidate_variants: [:authorization_required, :mcp_catalogue_drift,
+        :mcp_catalogue_unverified, :mcp_tool_not_pinned]
      ]},
     {ExAgent.MCP.Protocol,
      [
@@ -2066,6 +2079,7 @@
          {[:exagent, :job, :start], :stable},
          {[:exagent, :job, :stop], :stable},
          {[:exagent, :judge, :verdict], :stable},
+         {[:exagent, :mcp, :catalogue, :drift], :candidate},
          {[:exagent, :memory, :command], :stable},
          {[:exagent, :model, :attempt, :start], :stable},
          {[:exagent, :model, :attempt, :stop], :stable},
@@ -2272,8 +2286,8 @@
     {Mix.Tasks.Exagent.Doctor,
      [
        options: [
-         candidate_options: [:base_url, :catalogue_max_age_days, :check_catalog, :check_recovery,
-          :files_api, :service_tier, :stored_responses]
+         candidate_options: [:base_url, :catalogue_max_age_days, :check_catalog, :check_mcp_lock,
+          :check_recovery, :files_api, :service_tier, :stored_responses]
        ],
        mix_switches: [
          base_url: [:string, :keep],
@@ -2281,6 +2295,7 @@
          check_catalog: [:boolean, :keep],
          check_catalog_lock: [:boolean, :keep],
          check_jobs: [:boolean, :keep],
+         check_mcp_lock: [:boolean, :keep],
          check_quota: [:boolean, :keep],
          check_recovery: [:boolean, :keep],
          check_run_headers: [:boolean, :keep],
@@ -2292,8 +2307,8 @@
          service_tier: [:string, :keep],
          stored_responses: [:boolean, :keep]
        ],
-       candidate_variants: [:catalog_checks, :model_lifecycle, :provider_redirect,
-        :provider_retention, :service_tier_retirement]
+       candidate_variants: [:catalog_checks, :mcp_lock_check, :model_lifecycle,
+        :provider_redirect, :provider_retention, :service_tier_retirement]
      ]},
     {Mix.Tasks.Exagent.Gen.Live, []},
     {Mix.Tasks.Exagent.Install, []}

@@ -183,10 +183,10 @@ compatibilidad abarca también la semántica y los formatos documentados.
 | Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy`, `Session.TurnPolicy.Initiative`, `Session.TurnPolicy.RoundRobin`, `Session.TurnPolicy.SupervisorPolicy`, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
 | Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`, `Jobs.Durable.recovery/2`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Catalog`, `Store.ContractCase`, `Store.agent_key_in_namespace?/2`, `Store.retention_subject/3`, `Store.Postgres.check_recovery_schema/1`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Continuation.adopt/4`, `Continuation.census/2`, `Continuation.reconcile_tool/4`, `Jobs.Durable.definition/1`, `Jobs.Durable.delivery_queue/2`, `Retention` |
 | Contexto | `Memory`, `Memory.ETS`, `Memory.Postgres`, `Skill`, `Skills`, `Skills.Gate`, `Skills.Restore` | `Memory.erase_scope/2`, `Compaction`, `Compaction.Summary`, `Compaction.Memo`, `Compaction.ClearToolResults`, `Plan`, `Workspace`, `Workspace.Backend`, `Workspace.Directory`, `Workspace.Memory`, `Workspace.Results`, `Workspace.Scratch` |
-| MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `MCP.Client.Tasks`, `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory`, `MCP.OAuth`, `:mrtr_approval`, `{:input, responses}`, `:mcp_input_required`, `supply_result/4` de supply_result |
+| MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `MCP.Client.Tasks`, `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory`, `MCP.OAuth`, `:mrtr_approval`, `{:input, responses}`, `:mcp_input_required`, `supply_result/4`, `MCP.Client.snapshot/1`, `MCP.Snapshot` de supply_result |
 | Pruebas y evaluación | `Eval.Online` con su cola local | `Case`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Online.Durable`, `Eval.Report`, `Eval.Result`, `Eval.Scenario`, `Eval.Suite`, `Fixture`, `Testing` |
 | Observabilidad | `Observability.BoundedProcessor` | `Observability.OpenTelemetry`, `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
-| Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval`, `mix exagent.catalog.lock` |
+| Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval`, `mix exagent.catalog.lock`, `mix exagent.mcp.lock` |
 | Paquetes del checkout | — | `KinoExAgent` y `ExAgentAsh` |
 
 Variantes candidatas dentro de contratos estables:
@@ -204,6 +204,7 @@ Variantes candidatas dentro de contratos estables:
 | Límites y gasto | Los overrides `:usage_limits` por llamada en el núcleo y Server. El límite local configurado en la definición y `{:usage_limit_exceeded, :budget_cents, cents}` son estables. La cuenta compartida `:spend_budget` y su forma con `{:retry_after_ms, wait}`, sus diagnósticos de cuenta y su evento de liquidación son candidatos. |
 | Permisos | `args:` bajo `:rules`, con globs y comparadores `:command`, `:url` y `:path`. También `permission_rule` en la aprobación y su evento. Las reglas por nombre y `Permissions.decide/2` son estables. |
 | Catálogo y C7 | `Server.start_link/1` con `:continuation_catalog`, `:catalog` al decidir, el argumento catálogo de `ExAgent.resume/3` y `resume_stream/3`, `agent: catalog` en operaciones de efecto y `:definition` en `use Jobs.Durable`. Incluye las nuevas proyecciones, diagnósticos de binding y variantes del retry de lectura o preflight de modelo. |
+| Catálogo MCP fijado | `:pinned` y `:on_drift` en `MCP.Client`, la comprobación de `reconnect/1`, el diagnóstico `:mcp_catalogue_drift`, su evento y `--check-mcp-lock` de Doctor. |
 | Otras extensiones | `RunError.confirmed_program_steps`, guards de Classifier en `Capability`, `:on_steering`, el desafío HTTP `:authorization_required`, `MCP.Server.Plug` con `:protected_resource` y `MCP.Client` con `:tasks`. Incluye los chequeos nuevos de catálogo, ciclo de modelo y recuperación de Doctor, y los metadatos GenAI de intento de modelo en Telemetry. |
 
 Son internos, entre otros, `ExAgent.Run` y `ExAgent.Run.*`,
@@ -3498,9 +3499,18 @@ permisos y continuación.
   Los rechazos correlacionados `-32602`, `-32601` y `-32020` de la tool
   también lo invalidan. Las declaraciones solo resuelven rutas o crean
   tools. El servidor conserva la autorización de cada llamada. La
-  relectura de routing previa a la subida puede ocurrir una vez. C7
-  construye tools desde un catálogo en vivo al descubrir con un binding.
+  relectura de routing previa a la subida puede ocurrir una vez. El cliente
+  ligado con descubrimiento en vivo vuelve a construir las tools de C7.
   [Guía](../guides/mcp.md#cache-tool-catalogues)
+- El cliente MCP fijado v1 usa el JSON canónico de `Client.snapshot/1`.
+  Guarda revisión, modo Tasks y declaraciones en el orden de descubrimiento.
+  El SHA-256 cubre los campos sin el propio digest. Arranca sin IO de
+  transporte. `reconnect/1` coteja la revisión y un listado fresco.
+  Antes de servir llamadas exige la comprobación de la vista actual.
+  `:reject` rechaza el catálogo si difiere. `:serve_pinned` mantiene el texto
+  revisado y retira declaraciones ausentes o con otro esquema o anotación.
+  El guard también protege llamadas directas y closures previos.
+  [Guía](../guides/mcp.md#pin-an-mcp-tool-catalogue)
 - `Protocol.decode/1` acepta notificaciones JSON-RPC 2.0 con método
   de texto y `params` objeto. Si falta `params`, usa `%{}`. Los mensajes
   con `id` son peticiones o respuestas. Un ping válido conserva `{:ping, id}`.
@@ -3792,6 +3802,28 @@ Reabrir uno exige una entrada en el registro de decisiones.
   Los dos casos Gemini del canario pasan en ReqLLM main. El catálogo declara
   Sonnet 4.5 deprecado con fecha y todavía identifica Opus 4.5 como activo.
   [Canario](../development/verification.md#canario-de-reqllm-main)
+
+### 2026-11-27 — Declaraciones MCP fijadas (ola 30, propuesta 2)
+
+- **Problema.** El mismo agente obtuvo tres referencias al variar la revisión
+  y el texto remoto. C7 rechazó la aprobación abierta con
+  `:continuation_tools_changed` antes de despachar.
+- **Decisión.** Añadir el lock JSON canónico v1 con SHA-256 y usar la
+  declaración revisada para reconstruir la definición offline. La conexión
+  exige la revisión fijada y coteja el catálogo vivo. Los cambios de
+  esquema o anotaciones y las eliminaciones impiden el despacho, incluidos
+  callbacks retenidos. La Telemetry publica sus recuentos.
+- **Alternativas.** El TTL caduca y depende de una sesión. Fijar solo la
+  revisión deja el texto y los esquemas sujetos al peer. Mantener el lock
+  del catálogo de agentes exige que su fuente pueda construir las tools.
+- **Impacto y migración.** Opciones, Mix y diagnóstico candidatos.
+  Mantener el binding y las declaraciones originales conserva las huellas
+  C7 existentes. El lock de despliegue avisa de tools sin pin. Doctor verifica
+  integridad y presencia offline. [Migración](../guides/migration.md#pin-mcp-declarations-before-locking-a-definition)
+- **Evidencia.** Pruebas de catálogo, stdio y ambas revisiones HTTP.
+  Reanudación de la aprobación en ETS y PostgreSQL privado tras editar
+  el texto remoto. SDK TypeScript 2.4.0 en loopback con tres arranques.
+  La comprobación observa el catálogo al conectar o refrescar.
 
 ### 2026-11-27 — Manifiesto de la API estable de 3.0 (ola 28)
 

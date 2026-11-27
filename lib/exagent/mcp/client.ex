@@ -1,6 +1,12 @@
 defmodule ExAgent.MCP.Client do
   @moduledoc stability: :stable
-  @moduledoc api_struct: :internal, candidate_variants: [:authorization_required]
+  @moduledoc api_struct: :internal,
+             candidate_variants: [
+               :authorization_required,
+               :mcp_catalogue_drift,
+               :mcp_catalogue_unverified,
+               :mcp_tool_not_pinned
+             ]
   @moduledoc """
   A client for [Model Context Protocol](https://modelcontextprotocol.io) servers
   over **stdio** or opt-in **Streamable HTTP**, exposing tools as `ExAgent.Tool`s.
@@ -85,7 +91,7 @@ defmodule ExAgent.MCP.Client do
   use GenServer
 
   alias ExAgent.{ServerCall, Tool}
-  alias ExAgent.MCP.{Binding, CatalogueCache, Input, Modern, Protocol, Routing, Trace}
+  alias ExAgent.MCP.{Binding, CatalogueCache, Input, Modern, Protocol, Routing, Snapshot, Trace}
   alias ExAgent.MCP.Client.Tasks
   alias ExAgent.MCP.StreamableHTTP, as: HTTP
   alias ExAgent.MCP.StreamableHTTP.Message, as: HTTPMessage
@@ -102,7 +108,7 @@ defmodule ExAgent.MCP.Client do
   )c
   @stdio_spawn_errors [:badarg, :eacces, :emfile, :enoent, :enomem, :enotdir, :system_limit]
 
-  @common_options ~w(name transport timeout max_pending max_frame_bytes continuation_binding image_tools trace)a
+  @common_options ~w(name transport timeout max_pending max_frame_bytes continuation_binding image_tools trace pinned on_drift)a
   @stdio_options @common_options ++ ~w(command args env environment_policy cd)a
   @stdio_required [:command]
   @http_required [:url, :finch]
@@ -126,6 +132,8 @@ defmodule ExAgent.MCP.Client do
             catalogue_cache: %CatalogueCache{},
             catalogue_flight: nil,
             catalogue_key: nil,
+            pin: nil,
+            stdio_options: nil,
             workers: %{},
             controls: %{},
             execution_binding: :unbound,
@@ -159,7 +167,7 @@ defmodule ExAgent.MCP.Client do
          streamable_http: {{@common_options, HTTP}, @http_required},
          streamable_http_with_headers_provider: {{@common_options, HTTP}, @http_provider_required}
        ],
-       candidate_options: [:tasks]
+       candidate_options: [:tasks, :pinned, :on_drift]
   @doc """
   Start the client and negotiate its revision. Stdio spawns a server and
   initializes it. HTTP uses the header provider or the supplied application-owned
@@ -185,6 +193,14 @@ defmodule ExAgent.MCP.Client do
       With the `2026-07-28` HTTP profile, the client checks server discovery before
       advertising Tasks on a tool call. Other peers receive the ordinary call.
       See `ExAgent.MCP.Client.Tasks`.
+    * `:pinned` — candidate canonical JSON bytes from `snapshot/1`. Build the
+      tool declarations without connecting or spawning a subprocess. Supply
+      the normal transport options and call `reconnect/1` to enable execution.
+      The snapshot fixes the revision and Tasks mode.
+    * `:on_drift` — candidate policy for pinned clients. The default `:reject`
+      rejects the catalogue. `:serve_pinned` permits matching declarations
+      and description-only changes. Added, removed and incompatible tools
+      stay unavailable.
     * `:max_pending` — maximum concurrent pending requests (default `128`).
     * `:image_tools` — names of tools whose successful MCP ImageContent should
       reach the model. Discovery declares them multimodal. Defaults to `[]`.
@@ -285,13 +301,16 @@ defmodule ExAgent.MCP.Client do
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
     options!(opts)
+    {opts, pin} = pin_options!(opts)
     values!(opts)
     name = Keyword.get(opts, :name)
 
     trace = if opts[:trace], do: Trace.capture()
 
-    with {:ok, client} <- GenServer.start_link(__MODULE__, {opts, trace}, name: name) do
-      if opts[:transport] == :streamable_http, do: initialize_http(client), else: {:ok, client}
+    with {:ok, client} <- GenServer.start_link(__MODULE__, {opts, trace, pin}, name: name) do
+      if opts[:transport] == :streamable_http and is_nil(pin),
+        do: initialize_http(client),
+        else: {:ok, client}
     end
   end
 
@@ -334,7 +353,8 @@ defmodule ExAgent.MCP.Client do
         ExAgent.Options.validate!(opts, "MCP.Client (streamable_http)", allowed, required)
 
       nil ->
-        ExAgent.Options.validate!(opts, "MCP.Client (stdio)", @stdio_options, @stdio_required)
+        required = if Keyword.has_key?(opts, :pinned), do: [], else: @stdio_required
+        ExAgent.Options.validate!(opts, "MCP.Client (stdio)", @stdio_options, required)
 
       {send_fun, _ref} when is_function(send_fun, 2) ->
         ExAgent.Options.validate!(opts, "MCP.Client (stdio)", @stdio_options)
@@ -345,6 +365,79 @@ defmodule ExAgent.MCP.Client do
           :transport,
           "nil (stdio), :streamable_http or a {send_fun, ref} test seam"
         )
+    end
+  end
+
+  defp pin_options!(opts) do
+    policy = Keyword.get(opts, :on_drift, :reject)
+
+    ExAgent.Options.check!(
+      policy in [:reject, :serve_pinned] and
+        (Keyword.has_key?(opts, :pinned) or not Keyword.has_key?(opts, :on_drift)),
+      "MCP.Client",
+      :on_drift,
+      ":reject or :serve_pinned with :pinned"
+    )
+
+    case Keyword.fetch(opts, :pinned) do
+      :error ->
+        {opts, nil}
+
+      {:ok, bytes} ->
+        snapshot =
+          case Snapshot.decode(bytes) do
+            {:ok, snapshot} ->
+              snapshot
+
+            {:error, _} ->
+              ExAgent.Options.invalid!("MCP.Client", :pinned, "verified MCP lock JSON")
+          end
+
+        opts = pin_transport!(opts[:transport], opts, snapshot["revision"], snapshot["tasks"])
+
+        {opts,
+         %{
+           bytes: bytes,
+           snapshot: snapshot,
+           names: MapSet.new(snapshot["tools"], & &1["name"]),
+           policy: policy,
+           blocked: MapSet.new(),
+           diagnostic: nil,
+           check: nil,
+           scope: nil
+         }}
+    end
+  end
+
+  defp pin_transport!(:streamable_http, opts, revision, tasks?) do
+    for {key, pinned} <- [protocol_version: revision, tasks: tasks?] do
+      ExAgent.Options.check!(
+        Keyword.get(opts, key, pinned) === pinned,
+        "MCP.Client",
+        key,
+        "the value in :pinned"
+      )
+    end
+
+    Keyword.merge(opts, protocol_version: revision, tasks: tasks?)
+  end
+
+  defp pin_transport!(_transport, opts, revision, _tasks?) do
+    if opts[:transport] || Keyword.has_key?(opts, :command) || opts[:continuation_binding] do
+      ExAgent.Options.check!(
+        revision in Protocol.stdio_protocol_versions(),
+        "MCP.Client",
+        :pinned,
+        "an MCP lock with a supported stdio revision"
+      )
+    end
+
+    case opts[:continuation_binding] do
+      %{protocol_version: version} when version != revision ->
+        ExAgent.Options.invalid!("MCP.Client", :continuation_binding, "the revision in :pinned")
+
+      _ ->
+        opts
     end
   end
 
@@ -394,7 +487,7 @@ defmodule ExAgent.MCP.Client do
         with {:ok, _} <- HTTP.config(opts), do: :ok
 
       nil ->
-        with {:ok, _} <- port_path(opts, :command),
+        with {:ok, _} <- stdio_command(opts),
              {:ok, _} <- port_path(opts, :cd),
              {:ok, _} <- port_list(:args, Keyword.get(opts, :args, []), &port_string/1, []),
              {:ok, _} <- port_environment(opts),
@@ -403,6 +496,12 @@ defmodule ExAgent.MCP.Client do
       _ ->
         :ok
     end
+  end
+
+  defp stdio_command(opts) do
+    if Keyword.has_key?(opts, :pinned) and not Keyword.has_key?(opts, :command),
+      do: {:ok, nil},
+      else: port_path(opts, :command)
   end
 
   defp expectation(key) when key in [:timeout, :control_timeout],
@@ -437,15 +536,84 @@ defmodule ExAgent.MCP.Client do
 
   defp expectation(_), do: "a positive integer"
 
+  @doc candidate_variants: [:mcp_catalogue_drift, :pinned_catalogue]
   @doc """
   Start a fresh HTTP handshake after session invalidation. A missing client returns
   `{:error, :unavailable}`. A lost acknowledgement returns `{:error, :result_unconfirmed}`
   or `{:error, {:result_unconfirmed, cause}}`. Reconnection never replays tools.
+
+  For a pinned client, connect its transport if needed and verify a fresh
+  `tools/list`. Exact matches return `:ok`. Drift returns
+  `{:error, {:mcp_catalogue_drift, details}}` with `:reject` or
+  `{:ok, {:mcp_catalogue_drift, details}}` with `:serve_pinned`.
+  A declarations-only client returns `{:error, :not_available}`.
   """
-  @spec reconnect(GenServer.server()) :: :ok | {:error, term()}
-  def reconnect(client),
-    do:
-      ServerCall.call(client, {:http_initialize, Trace.capture()}, :infinity, :result_unconfirmed)
+  @spec reconnect(GenServer.server()) ::
+          :ok | {:ok, {:mcp_catalogue_drift, map()}} | {:error, term()}
+  def reconnect(client) do
+    case ServerCall.call(client, {:connect, Trace.capture()}, :infinity, :result_unconfirmed) do
+      {:verify_pin, owner, check} -> verify_pin(owner, check)
+      reply -> reply
+    end
+  end
+
+  defp verify_pin(client, check) do
+    with {:ok, declarations, _, discovery} <-
+           tool_catalogue(client, &Snapshot.declaration/2, {:verify_pin, check}) do
+      result =
+        ServerCall.read(
+          client,
+          {:verify_pin, check, discovery.scope, Enum.map(declarations, &elem(&1, 1))},
+          :infinity
+        )
+
+      case result do
+        {tag, {:mcp_catalogue_drift, details}} when tag in [:ok, :error] ->
+          drift_event(details, tag)
+
+        _ ->
+          :ok
+      end
+
+      result
+    end
+  end
+
+  defp drift_event(details, tag) do
+    policy = if tag == :ok, do: :serve_pinned, else: :reject
+    counts = for key <- [:added, :removed, :changed], into: %{}, do: {key, length(details[key])}
+
+    :telemetry.execute([:exagent, :mcp, :catalogue, :drift], counts, %{
+      revision: details.revision,
+      on_drift: policy
+    })
+  end
+
+  @doc stability: :candidate
+  @doc """
+  Capture canonical JSON declarations with a lowercase SHA-256 digest.
+
+  An unpinned client traverses the live catalogue without using the TTL cache.
+  A pinned client returns the original lock bytes without contacting the peer.
+  The bytes are accepted by the `:pinned` option and `ExAgent.MCP.Snapshot.decode/1`.
+  """
+  @spec snapshot(GenServer.server()) :: {:ok, binary()} | {:error, term()}
+  def snapshot(client) do
+    case ServerCall.read(client, :snapshot, :infinity) do
+      {:live, owner} ->
+        with {:ok, declarations, _, discovery} <-
+               tool_catalogue(owner, &Snapshot.declaration/2, :snapshot) do
+          Snapshot.encode(
+            discovery.version,
+            discovery.tasks?,
+            Enum.map(declarations, &elem(&1, 1))
+          )
+        end
+
+      reply ->
+        reply
+    end
+  end
 
   @doc """
   List the server's tools as `ExAgent.Tool`s. Each tool's `call` forwards a
@@ -475,6 +643,9 @@ defmodule ExAgent.MCP.Client do
   Concurrent lookups for the same identity can wait for one cold traversal.
   The local cache admits up to 256 declarations and 1 MiB of external term
   bytes. A continuation-bound client discovers live definitions for C7 fingerprints.
+  A pinned client lists the verified lock declarations locally (even before
+  connecting). After a comparison it omits incompatible declarations with
+  `:serve_pinned` or returns the drift error with `:reject`.
   """
   @spec tools(GenServer.server()) :: {:ok, [ExAgent.Tool.t()]} | {:error, term()}
   def tools(client) do
@@ -485,7 +656,7 @@ defmodule ExAgent.MCP.Client do
       end
 
     case result do
-      {:ok, entries, _} -> {:ok, for({_, %Tool{} = tool} <- entries, do: tool)}
+      {:ok, entries, _, _} -> {:ok, for({_, %Tool{} = tool} <- entries, do: tool)}
       :catalogue_stale -> {:error, :session_invalidated}
       {:error, _} = error -> error
     end
@@ -497,7 +668,13 @@ defmodule ExAgent.MCP.Client do
     first = read_tool_page(client, mode, nil)
 
     try do
-      tool_pages(client, prepare, mode, first, [], MapSet.new(), MapSet.new(), :first)
+      case tool_pages(client, prepare, mode, first, [], MapSet.new(), MapSet.new(), :first) do
+        :catalogue_stale when mode == :snapshot or is_tuple(mode) ->
+          {:error, :session_invalidated}
+
+        reply ->
+          reply
+      end
     after
       case first do
         {:ok, _, _, _, %{client: owner, flight: flight}, _} ->
@@ -512,10 +689,24 @@ defmodule ExAgent.MCP.Client do
   defp read_tool_page(client, mode, cursor),
     do: ServerCall.read(client, {:tools, cursor, mode, Trace.capture()}, :infinity)
 
+  defp next_tool_page(client, mode, cursor, %{scope: current}) do
+    reply = read_tool_page(client, mode, cursor)
+
+    case reply do
+      {:ok, _, _, _, %{scope: scope}, _}
+      when scope !== current and (mode == :snapshot or is_tuple(mode)) ->
+        :catalogue_stale
+
+      _ ->
+        reply
+    end
+  end
+
   defp tool_pages(client, prepare, mode, reply, acc, names, cursors, candidate) do
     case reply do
       {:cached_tools, specs, discovery, revision} ->
-        with {:ok, tools} <- map_tools(specs, discovery, prepare), do: {:ok, tools, revision}
+        with {:ok, tools} <- map_tools(specs, discovery, prepare),
+             do: {:ok, tools, revision, discovery}
 
       {:ok, specs, next, limit, discovery, hint} ->
         with {:ok, tools} <- map_tools(specs, discovery, prepare) do
@@ -535,7 +726,7 @@ defmodule ExAgent.MCP.Client do
               remember_catalogue(discovery.client, candidate)
 
               {:ok, acc |> Enum.reverse() |> Enum.concat(),
-               candidate && {candidate.revision, nil}}
+               candidate && {candidate.revision, nil}, discovery}
 
             MapSet.member?(cursors, next) ->
               {:error, :invalid_tools}
@@ -548,7 +739,7 @@ defmodule ExAgent.MCP.Client do
                 client,
                 prepare,
                 mode,
-                read_tool_page(client, mode, next),
+                next_tool_page(client, mode, next, discovery),
                 acc,
                 names_after,
                 MapSet.put(cursors, next),
@@ -617,6 +808,11 @@ defmodule ExAgent.MCP.Client do
   declarations from their own discovery result. If the route becomes stale
   again after one fresh lookup, the direct call returns
   `{:error, :session_invalidated}` before uploading.
+
+  Pinned calls require a verified catalogue. Before verification or after
+  invalidation, the client returns `{:error, :mcp_catalogue_unverified}`.
+  A tool excluded by known drift returns the drift diagnostic. A name
+  outside the lock returns `{:error, :mcp_tool_not_pinned}`.
   """
   @spec call_tool(GenServer.server(), String.t(), map()) ::
           {:ok, String.t()}
@@ -645,7 +841,7 @@ defmodule ExAgent.MCP.Client do
   end
 
   defp call_routed_tool(client, name, arguments, mode) do
-    with {:ok, schemas, revision} <- tool_catalogue(client, &routing_schema/2, mode),
+    with {:ok, schemas, revision, _} <- tool_catalogue(client, &routing_schema/2, mode),
          {:ok, routing} <- call_routing(schemas, name) do
       request_tool(client, {:call_known_tool, name, arguments, routing, nil, revision, true})
     end
@@ -690,15 +886,29 @@ defmodule ExAgent.MCP.Client do
   # ---------------------------------------------------------------------------
 
   @impl true
-  def init(opts) when is_list(opts), do: init({opts, nil})
+  def init(opts) when is_list(opts), do: init({opts, nil, nil})
 
-  def init({opts, trace}) do
+  def init({opts, trace, pin}) do
     with {:ok, binding} <- ExAgent.MCP.Binding.from_options(opts),
          {:ok, timeout} <- request_timeout(opts),
          {:ok, max_pending} <- positive_option(opts, :max_pending, @default_max_pending),
          {:ok, max_frame_bytes} <-
            positive_option(opts, :max_frame_bytes, @default_max_frame_bytes) do
-      init_transport(opts, timeout, max_pending, max_frame_bytes, binding, trace)
+      revision = if pin, do: pin.snapshot["revision"]
+
+      state = %__MODULE__{
+        pin: pin,
+        protocol_version: revision,
+        execution_binding: if(pin, do: Binding.protocol(binding, revision), else: binding),
+        image_tools: MapSet.new(Keyword.get(opts, :image_tools, [])),
+        trace?: Keyword.get(opts, :trace, false),
+        parent: parent_pid(),
+        timeout: timeout,
+        max_pending: max_pending,
+        max_frame_bytes: max_frame_bytes
+      }
+
+      init_transport(opts, state, trace)
     else
       {:error, reason} -> {:stop, reason}
     end
@@ -718,46 +928,33 @@ defmodule ExAgent.MCP.Client do
     end
   end
 
-  defp init_transport(opts, timeout, max_pending, max_frame_bytes, binding, trace) do
-    if opts[:transport] == :streamable_http do
-      case HTTP.config(opts) do
-        {:ok, config} ->
-          {:ok,
-           %__MODULE__{
-             http: config,
-             catalogue_key: if(config.headers_provider, do: :crypto.strong_rand_bytes(32)),
-             image_tools: MapSet.new(Keyword.get(opts, :image_tools, [])),
-             execution_binding: binding,
-             trace?: Keyword.get(opts, :trace, false),
-             parent: parent_pid(),
-             timeout: timeout,
-             max_pending: max_pending,
-             max_frame_bytes: max_frame_bytes
-           }}
+  defp init_transport(opts, state, trace) do
+    cond do
+      opts[:transport] == :streamable_http ->
+        case HTTP.config(opts) do
+          {:ok, config} ->
+            key = if config.headers_provider, do: :crypto.strong_rand_bytes(32)
+            {:ok, %{state | http: config, catalogue_key: key}}
 
-        {:error, reason} ->
-          {:stop, reason}
-      end
-    else
-      init_stdio(opts, timeout, max_pending, max_frame_bytes, binding, trace)
+          {:error, reason} ->
+            {:stop, reason}
+        end
+
+      state.pin ->
+        stdio =
+          if opts[:transport] || Keyword.has_key?(opts, :command),
+            do: Keyword.take(opts, ~w(transport command cd args env environment_policy)a)
+
+        {:ok, %{state | stdio_options: stdio}}
+
+      true ->
+        init_stdio(opts, state, trace)
     end
   end
 
-  defp init_stdio(opts, timeout, max_pending, max_frame_bytes, binding, trace) do
+  defp init_stdio(opts, state, trace) do
     with {:ok, ref, send_fun} <- stdio_transport(opts) do
-      state = %__MODULE__{
-        transport_ref: ref,
-        image_tools: MapSet.new(Keyword.get(opts, :image_tools, [])),
-        execution_binding: binding,
-        trace?: Keyword.get(opts, :trace, false),
-        parent: parent_pid(),
-        send_fun: send_fun,
-        timeout: timeout,
-        max_pending: max_pending,
-        max_frame_bytes: max_frame_bytes
-      }
-
-      initialize_stdio(state, trace)
+      initialize_stdio(%{state | transport_ref: ref, send_fun: send_fun}, trace)
     else
       {:error, reason} -> {:stop, reason}
     end
@@ -796,23 +993,31 @@ defmodule ExAgent.MCP.Client do
         {:ok, state}
       end
     else
+      {:error, {:linked_exit, reason}} ->
+        close_transport(state)
+        if state.pin, do: {:linked_exit, reason}, else: {:stop, reason}
+
       {:error, reason} ->
         close_transport(state)
         {:stop, reason}
     end
   end
 
-  defp stdio_initialize(%{execution_binding: :unbound}, result),
+  defp stdio_initialize(%{pin: nil, execution_binding: :unbound}, result),
     do: Protocol.initialize_result(result, Protocol.stdio_protocol_versions())
 
   # A bound client requested its pinned revision; any other answer cannot carry
   # the persisted identity.
-  defp stdio_initialize(%{execution_binding: binding}, result) do
-    case Protocol.initialize_result(result, [binding["protocol_version"]]) do
+  defp stdio_initialize(state, result) do
+    case Protocol.initialize_result(result, [stdio_version(state)]) do
       {:error, :unsupported_protocol_version} -> {:error, :mcp_protocol_binding_mismatch}
       other -> other
     end
   end
+
+  defp stdio_version(%{pin: %{snapshot: %{"revision" => version}}}), do: version
+  defp stdio_version(%{execution_binding: :unbound}), do: Protocol.stdio_protocol_version()
+  defp stdio_version(%{execution_binding: binding}), do: binding["protocol_version"]
 
   # GenServer handles its parent's EXIT in the normal loop. During the inline
   # initialize receive we must do the same rather than await the request timeout.
@@ -825,14 +1030,8 @@ defmodule ExAgent.MCP.Client do
   end
 
   defp handshake_params(state) do
-    version =
-      case state.execution_binding do
-        :unbound -> Protocol.stdio_protocol_version()
-        binding -> binding["protocol_version"]
-      end
-
     %{
-      "protocolVersion" => version,
+      "protocolVersion" => stdio_version(state),
       "capabilities" => %{},
       "clientInfo" => %{"name" => "exagent", "version" => ExAgent.MCP.Protocol.client_version()}
     }
@@ -934,8 +1133,14 @@ defmodule ExAgent.MCP.Client do
   defp port_string(_), do: :invalid
 
   @impl true
+  def handle_call({:connect, _}, _from, %{pin: pin, ready: true, closing: false} = state)
+      when not is_nil(pin) do
+    {reply, state} = begin_pin_check(state)
+    {:reply, reply, state}
+  end
+
   def handle_call(
-        {:http_initialize, trace},
+        {:connect, trace},
         from,
         %{http: http, ready: false, closing: false} = state
       )
@@ -945,8 +1150,44 @@ defmodule ExAgent.MCP.Client do
       else: {:reply, {:error, :busy}, state}
   end
 
-  def handle_call({:http_initialize, _}, _from, state),
+  def handle_call({:connect, trace}, _from, %{stdio_options: opts, ready: false} = state)
+      when is_list(opts) do
+    trace = if state.trace?, do: trace
+    state = %{state | generation: state.generation + 1}
+
+    case init_stdio(opts, state, trace) do
+      {:ok, %{ready: true} = state} ->
+        {reply, state} = begin_pin_check(state)
+        {:reply, reply, state}
+
+      {:ok, state} ->
+        {:reply, {:error, :not_ready}, state}
+
+      {:linked_exit, reason} ->
+        {:stop, reason, state}
+
+      {:stop, reason} ->
+        {:reply, {:error, reason}, %{state | id: state.id + 1}}
+    end
+  end
+
+  def handle_call({:connect, _}, _from, state),
     do: {:reply, {:error, :not_available}, state}
+
+  def handle_call(:snapshot, _from, %{pin: %{bytes: bytes}} = state),
+    do: {:reply, {:ok, bytes}, state}
+
+  def handle_call(:snapshot, _from, %{ready: true} = state),
+    do: {:reply, {:live, self()}, state}
+
+  def handle_call({:verify_pin, check, scope, declarations}, _from, state) do
+    if state.ready and match?(%{check: ^check}, state.pin) and scope === catalogue_scope(state) do
+      {reply, state} = finish_pin_check(state, scope, declarations)
+      {:reply, reply, state}
+    else
+      {:reply, {:error, :session_invalidated}, state}
+    end
+  end
 
   def handle_call(:close, from, %{http: http, closing: false} = state) when not is_nil(http) do
     state = state |> fail_all(:closed) |> stop_controls()
@@ -964,6 +1205,26 @@ defmodule ExAgent.MCP.Client do
   def handle_call(:close, _from, state) do
     {:stop, :normal, :ok, fail_all(state, :closed)}
   end
+
+  def handle_call({:tools, nil, mode, _}, _from, %{pin: pin} = state)
+      when not is_nil(pin) and mode in [:discover, :route, :refresh_route] do
+    reply =
+      case pin do
+        %{policy: :reject, diagnostic: {:mcp_catalogue_drift, _} = error} ->
+          {:error, error}
+
+        _ ->
+          tools = Enum.reject(pin.snapshot["tools"], &MapSet.member?(pin.blocked, &1["name"]))
+          discovery = %{discovery(state) | pinned?: true, tasks?: pin.snapshot["tasks"]}
+          {:cached_tools, tools, discovery, nil}
+      end
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:tools, _, {:verify_pin, check}, _}, _from, %{pin: %{check: current}} = state)
+      when check != current,
+      do: {:reply, {:error, :session_invalidated}, state}
 
   def handle_call(
         {:tools, page, mode, trace},
@@ -1015,9 +1276,10 @@ defmodule ExAgent.MCP.Client do
             {:reply, :ok, state}
         end
 
-      %{worker: ^worker, method: "tools/call", route_scope: scope} ->
+      %{worker: ^worker, method: "tools/call", route_scope: scope, tool_name: name} ->
         state = observe_catalogue(state, credential)
-        {:reply, check_route_scope(state, scope), state}
+        reply = with :ok <- check_route_scope(state, scope), do: pin_allows(state, name)
+        {:reply, reply, state}
 
       _ ->
         {:reply, {:error, :session_invalidated}, state}
@@ -1027,73 +1289,12 @@ defmodule ExAgent.MCP.Client do
   def handle_call({:mcp_catalogue_access, _, _, _}, _from, state),
     do: {:reply, {:error, :session_invalidated}, state}
 
-  def handle_call(
-        {{:call_tool, name, arguments}, trace},
-        from,
-        %{http: http, ready: true} = state
-      )
-      when not is_nil(http) do
-    cond do
-      not http_tool_args?(name, arguments) ->
-        {:reply, {:error, :invalid_request}, state}
-
-      state.protocol_version == Modern.version() ->
-        {:reply, {:discover_routing, self()}, state}
-
-      true ->
-        call_http(state, from, trace, name, arguments, %{}, nil, nil)
-    end
-  end
-
-  def handle_call({{:call_tool, name, arguments}, trace}, from, %__MODULE__{ready: true} = state) do
-    call_stdio(state, from, trace, name, arguments, nil)
-  end
-
-  def handle_call(
-        {{:call_known_tool, name, arguments, routing, validator, scope, tasks?}, trace},
-        from,
-        %{ready: true, http: http} = state
-      )
-      when not is_nil(http) do
-    if http_tool_args?(name, arguments) do
-      call_http(state, from, trace, name, arguments, routing, validator, scope, tasks?)
-    else
-      {:reply, {:error, :invalid_request}, state}
-    end
-  end
-
-  def handle_call(
-        {{:call_known_tool, name, arguments, _routing, validator, nil, _tasks?}, trace},
-        from,
-        %{ready: true, http: nil} = state
-      ) do
-    call_stdio(state, from, trace, name, arguments, validator)
-  end
-
-  def handle_call(
-        {{:call_input_tool, name, arguments, routing, validator, tasks?, input, deadline}, trace},
-        from,
-        %{ready: true, protocol_version: "2026-07-28", http: http} = state
-      )
-      when not is_nil(http) do
-    if http_tool_args?(name, arguments) do
-      params = Map.merge(%{"name" => name, "arguments" => arguments}, input)
-
-      wire_id =
-        if map_size(input) > 0,
-          do: "input-" <> Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
-
-      {:noreply,
-       http_request(state, "tools/call", params, from, trace,
-         routing: routing,
-         validator: validator,
-         tasks: tasks?,
-         input: true,
-         deadline: deadline,
-         wire_id: wire_id
-       )}
-    else
-      {:reply, {:error, :invalid_request}, state}
+  def handle_call({request, trace}, from, state)
+      when is_tuple(request) and
+             elem(request, 0) in [:call_tool, :call_known_tool, :call_input_tool] do
+    case pin_allows(state, elem(request, 1)) do
+      :ok -> dispatch_call(request, trace, from, state)
+      error -> {:reply, error, state}
     end
   end
 
@@ -1118,6 +1319,115 @@ defmodule ExAgent.MCP.Client do
   def handle_call(_call, _from, %__MODULE__{ready: false} = state),
     do: {:reply, {:error, :not_ready}, state}
 
+  defp dispatch_call(_request, _trace, _from, %{ready: false} = state),
+    do: {:reply, {:error, :not_ready}, state}
+
+  defp dispatch_call({:call_tool, name, args}, trace, from, %{http: nil} = state) do
+    call_stdio(state, from, trace, name, args, nil)
+  end
+
+  defp dispatch_call({:call_tool, name, args}, trace, from, state) do
+    cond do
+      not http_tool_args?(name, args) -> {:reply, {:error, :invalid_request}, state}
+      state.protocol_version == Modern.version() -> {:reply, {:discover_routing, self()}, state}
+      true -> call_http(state, from, trace, name, args, %{}, nil, nil)
+    end
+  end
+
+  defp dispatch_call(
+         {:call_known_tool, name, args, _, validator, nil, _},
+         trace,
+         from,
+         %{http: nil} = state
+       ) do
+    call_stdio(state, from, trace, name, args, validator)
+  end
+
+  defp dispatch_call(
+         {:call_known_tool, name, args, routing, validator, scope, tasks?},
+         trace,
+         from,
+         %{http: http} = state
+       )
+       when not is_nil(http) do
+    if http_tool_args?(name, args) do
+      call_http(state, from, trace, name, args, routing, validator, scope, tasks?)
+    else
+      {:reply, {:error, :invalid_request}, state}
+    end
+  end
+
+  defp dispatch_call(
+         {:call_input_tool, name, args, routing, validator, tasks?, input, deadline},
+         trace,
+         from,
+         %{protocol_version: "2026-07-28", http: http} = state
+       )
+       when not is_nil(http) do
+    if http_tool_args?(name, args) do
+      params = Map.merge(%{"name" => name, "arguments" => args}, input)
+
+      wire_id =
+        if map_size(input) > 0,
+          do: "input-" <> Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
+
+      {:noreply,
+       http_request(state, "tools/call", params, from, trace,
+         routing: routing,
+         validator: validator,
+         tasks: tasks?,
+         input: true,
+         deadline: deadline,
+         wire_id: wire_id
+       )}
+    else
+      {:reply, {:error, :invalid_request}, state}
+    end
+  end
+
+  defp pin_allows(%{pin: nil}, _), do: :ok
+
+  defp pin_allows(%{pin: pin} = state, name) do
+    cond do
+      not state.ready or pin.scope !== catalogue_scope(state) ->
+        {:error, :mcp_catalogue_unverified}
+
+      pin.diagnostic && (pin.policy == :reject or MapSet.member?(pin.blocked, name)) ->
+        {:error, pin.diagnostic}
+
+      not MapSet.member?(pin.names, name) ->
+        {:error, :mcp_tool_not_pinned}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp begin_pin_check(%{pin: pin} = state) do
+    check = make_ref()
+    {{:verify_pin, self(), check}, %{state | pin: %{pin | check: check, scope: nil}}}
+  end
+
+  defp finish_pin_check(%{pin: pin} = state, scope, declarations) do
+    if state.tasks? === pin.snapshot["tasks"] do
+      {drift, blocked} = Snapshot.compare(pin.snapshot, declarations)
+
+      reply =
+        case {drift, pin.policy} do
+          {nil, _} -> :ok
+          {error, :reject} -> {:error, error}
+          {diagnostic, :serve_pinned} -> {:ok, diagnostic}
+        end
+
+      {reply,
+       %{state | pin: %{pin | check: nil, scope: scope, diagnostic: drift, blocked: blocked}}}
+    else
+      {{:error, :mcp_tasks_unavailable}, state}
+    end
+  end
+
+  defp catalogue_scope(state), do: {state.generation, state.catalogue_cache.revision}
+
   @impl true
   def handle_cast({:catalogue_finished, id}, state),
     do: {:noreply, complete_catalogue_flight(state, id)}
@@ -1127,6 +1437,8 @@ defmodule ExAgent.MCP.Client do
   defp catalogue_mode(%{execution_binding: binding}, :discover, _) when binding != :unbound,
     do: nil
 
+  defp catalogue_mode(_state, :snapshot, _), do: :fresh
+  defp catalogue_mode(_state, {:verify_pin, _}, _), do: :fresh
   defp catalogue_mode(_state, :refresh_route, _), do: :fill
   defp catalogue_mode(_state, _mode, :first), do: :reuse
   defp catalogue_mode(_state, _mode, :next), do: :fill
@@ -1142,6 +1454,7 @@ defmodule ExAgent.MCP.Client do
       {:noreply,
        stdio_request(state, "tools/list", params, from, trace,
          catalogue: revision,
+         catalogue_mode: mode,
          single_flight: mode == :reuse
        )}
     end
@@ -1457,6 +1770,7 @@ defmodule ExAgent.MCP.Client do
         timer: timer,
         image?: image_request?(state, method, params),
         result_validator: contract[:validator],
+        catalogue_mode: contract[:catalogue_mode],
         catalogue_revision: contract[:catalogue]
       }
 
@@ -1545,10 +1859,10 @@ defmodule ExAgent.MCP.Client do
           {:error, {:port_exited, reason}}
 
         {:EXIT, ^parent, reason} when is_pid(parent) ->
-          {:error, reason}
+          {:error, {:linked_exit, reason}}
 
         {:EXIT, _from, reason} when reason != :normal ->
-          {:error, reason}
+          {:error, {:linked_exit, reason}}
 
         {^ref, {:exit_status, status}} ->
           {:error, {:server_exited, status}}
@@ -1699,6 +2013,9 @@ defmodule ExAgent.MCP.Client do
       client: self(),
       binding: state.execution_binding,
       image_tools: state.image_tools,
+      pinned?: false,
+      scope: catalogue_scope(state),
+      version: state.protocol_version,
       modern?: state.protocol_version == Modern.version(),
       tasks?: state.tasks?,
       trace:
@@ -1706,12 +2023,20 @@ defmodule ExAgent.MCP.Client do
     }
   end
 
+  defp map_tools_reply({:ok, _}, state, %{catalogue_mode: :fresh, catalogue_revision: revision})
+       when revision != state.catalogue_cache.revision,
+       do: :catalogue_stale
+
   defp map_tools_reply({:ok, %{"tools" => tools} = result}, state, request) when is_list(tools) do
     case result["nextCursor"] do
       next when is_nil(next) or is_binary(next) ->
         # The caller bounds the whole catalogue across pages.
         page = if is_binary(next), do: {self(), state.generation, next}
-        hint = CatalogueCache.page_hint(result, request.catalogue_revision)
+
+        hint =
+          if request.catalogue_mode != :fresh,
+            do: CatalogueCache.page_hint(result, request.catalogue_revision)
+
         discovery = discovery(state)
 
         discovery =
@@ -1798,7 +2123,7 @@ defmodule ExAgent.MCP.Client do
         with {:ok, validator} <- result_validator(spec, discovery.modern?) do
           image? = MapSet.member?(discovery.image_tools, name)
           tool = build_tool(spec, discovery, routing, validator, image?)
-          {:ok, with_input(tool, discovery, routing)}
+          {:ok, with_input(%{tool | mcp_pinned: discovery.pinned?}, discovery, routing)}
         end
 
       {:error, _} ->
@@ -2013,6 +2338,7 @@ defmodule ExAgent.MCP.Client do
         method: method,
         image?: image_request?(state, method, params),
         result_validator: contract[:validator],
+        tool_name: params["name"],
         catalogue_mode: contract[:catalogue],
         catalogue_revision: nil,
         route_scope: contract[:route_scope],
@@ -2060,20 +2386,18 @@ defmodule ExAgent.MCP.Client do
   defp http_result(state, id, {:ok, result, session, version}) do
     http = %{state.http | protocol_version: version, auto_version?: false}
 
-    finish_pending(
-      %{
-        state
-        | ready: true,
-          session: session,
-          http: http,
-          execution_binding: Binding.protocol(state.execution_binding, version),
-          protocol_version: version,
-          tasks?:
-            version == Modern.version() and http.tasks and Protocol.tasks_advertised?(result)
-      },
-      id,
-      :ok
-    )
+    state = %{
+      state
+      | ready: true,
+        session: session,
+        http: http,
+        execution_binding: Binding.protocol(state.execution_binding, version),
+        protocol_version: version,
+        tasks?: version == Modern.version() and http.tasks and Protocol.tasks_advertised?(result)
+    }
+
+    {reply, state} = if state.pin, do: begin_pin_check(state), else: {:ok, state}
+    finish_pending(state, id, reply)
   end
 
   defp http_result(state, id, {:ok, result, _session}) do

@@ -65,6 +65,10 @@ defmodule ExAgent.Telemetry do
   `:root_run_id` (equal to `:run_id` for a root run), `:parent_run_id` (`nil`
   for a root run) and the `:attempt_id` of this execution attempt.
 
+    * `[:exagent, :mcp, :catalogue, :drift]` (candidate) — a pinned client
+      completed a comparison with differences. Measurements count `:added`,
+      `:removed` and `:changed` declaration names. Metadata carries
+      `:revision` and `:on_drift`.
     * `[:exagent, :run, :start]` — measurements: `%{system_time}`, metadata:
       `%{agent}` plus lineage
     * `[:exagent, :run, :stop]` — measurements: `%{duration}`, metadata:

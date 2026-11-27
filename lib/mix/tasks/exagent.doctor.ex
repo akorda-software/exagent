@@ -6,6 +6,7 @@ defmodule Mix.Tasks.Exagent.Doctor do
   @moduledoc candidate_options: [
                :catalogue_max_age_days,
                :check_catalog,
+               :check_mcp_lock,
                :check_recovery,
                :files_api,
                :stored_responses,
@@ -14,6 +15,7 @@ defmodule Mix.Tasks.Exagent.Doctor do
              ],
              candidate_variants: [
                :catalog_checks,
+               :mcp_lock_check,
                :model_lifecycle,
                :provider_redirect,
                :provider_retention,
@@ -64,6 +66,9 @@ defmodule Mix.Tasks.Exagent.Doctor do
   `--check-catalog` reads run headers and warns about missing versions.
   `--check-catalog-lock` verifies the deployment lock for the configured
   `:exagent_catalog_lock` target without starting the host.
+  `--check-mcp-lock` verifies canonical files under `priv/exagent/mcp/`
+  and requires a lock for each endpoint in `:exagent_mcp_lock`. This check
+  reads local files without connecting or invoking endpoint callbacks.
   Configure `:jobs_repo` with the Repo used by Jobs.Durable. The read-only
   `--check-jobs` verifies the admission table on that Repo's search path.
   For shared PostgreSQL quota, configure `:quota_repo` with the Repo used
@@ -91,6 +96,7 @@ defmodule Mix.Tasks.Exagent.Doctor do
     check_recovery: [:boolean, :keep],
     check_catalog: [:boolean, :keep],
     check_catalog_lock: [:boolean, :keep],
+    check_mcp_lock: [:boolean, :keep],
     check_jobs: [:boolean, :keep],
     check_quota: [:boolean, :keep]
   ]
@@ -103,7 +109,7 @@ defmodule Mix.Tasks.Exagent.Doctor do
     unless rest == [] and invalid == [] and Keyword.keys(cli) == Enum.uniq(Keyword.keys(cli)),
       do:
         Mix.raise(
-          "Use --model MODEL, --profile PROFILE, --files-api, --stored-responses, --base-url URL, --service-tier TIER, --catalogue-max-age-days DAYS, --json, --check-store, --check-run-headers, --check-recovery, --check-catalog, --check-catalog-lock, --check-jobs or --check-quota."
+          "Use --model MODEL, --profile PROFILE, --files-api, --stored-responses, --base-url URL, --service-tier TIER, --catalogue-max-age-days DAYS, --json, --check-store, --check-run-headers, --check-recovery, --check-catalog, --check-catalog-lock, --check-mcp-lock, --check-jobs or --check-quota."
         )
 
     app = Mix.Project.config()[:app] || Mix.raise("Run mix exagent.doctor in a consumer project.")

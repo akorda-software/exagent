@@ -18,6 +18,7 @@ defmodule Mix.Tasks.Exagent.Catalog.Lock do
 
   Commit the lock after you retain earlier definitions and refresh the file.
   With `--check` the compiled host is inspected without writing the file.
+  The task warns when a checked definition contains unpinned MCP tools.
   """
 
   alias ExAgent.Mix.CatalogLock
@@ -30,11 +31,11 @@ defmodule Mix.Tasks.Exagent.Catalog.Lock do
       case args do
         [] ->
           Mix.Task.run("compile")
-          CatalogLock.write(app)
+          CatalogLock.write(app, "priv/exagent/catalog.lock", &warn_unpinned/1)
 
         ["--check"] ->
           Mix.Task.run("loadpaths", ["--no-deps-check", "--no-archives-check"])
-          CatalogLock.check(app)
+          CatalogLock.check(app, "priv/exagent/catalog.lock", &warn_unpinned/1)
       end
 
     case result do
@@ -48,4 +49,11 @@ defmodule Mix.Tasks.Exagent.Catalog.Lock do
   end
 
   def run(_), do: Mix.raise("Use mix exagent.catalog.lock [--check].")
+
+  defp warn_unpinned(names) do
+    Mix.shell().error(
+      "Unpinned MCP tools in the deployment catalogue #{inspect(names)}. " <>
+        "Capture their declarations with mix exagent.mcp.lock ENDPOINT."
+    )
+  end
 end

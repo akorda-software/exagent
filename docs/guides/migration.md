@@ -1702,6 +1702,24 @@ integration with `ExAgent.MCP.OAuth.metadata_urls/1` and
   `:run_id`. A new encoder generates a fresh wire run ID by default, even
   when the Server resumes the same run. [AG-UI encoder](#adopt-the-ag-ui-encoder)
 
+### Pin MCP declarations before locking a definition
+
+Capture each endpoint with `mix exagent.mcp.lock ENDPOINT` and track the
+reviewed lock with the deployment. Use the peer revision and declarations
+that the open approval originally recorded. Supply the same transport,
+endpoint and principal binding, and build the tools with `pinned: bytes`.
+This lets `mix exagent.catalog.lock --check` compute a durable reference
+offline. The catalog task warns about unpinned remote tools.
+
+Run `mix exagent.doctor --check-mcp-lock` in CI to validate integrity and
+presence. Call `MCP.Client.reconnect/1` at runtime before dispatching pinned
+tools. It keeps the selected protocol revision. Match drift errors or opt
+into `:serve_pinned` to use the locked description after a description-only
+edit. On a schema, annotation or tool removal, keep the reviewed definition
+and an endpoint serving that contract for any open work. Capture and review
+a new lock before publishing the new definition version.
+[MCP guide](mcp.md#pin-an-mcp-tool-catalogue)
+
 ### Opt in to stateless MCP
 
 Keep the existing HTTP path available for clients and pending approvals bound

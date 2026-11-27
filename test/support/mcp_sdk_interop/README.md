@@ -42,6 +42,21 @@ EXAGENT_OFFLINE=1 MIX_ENV=test MCP_TS_NODE="$(command -v node)" \
   mix test --warnings-as-errors test/support/mcp_sdk_interop/july_probe.exs
 ```
 
+## Pinned catalogue drift
+
+The official TypeScript server starts three times on the same loopback port.
+ExAgent captures the first declaration, checks the description-only edit, and
+then blocks direct and retained callbacks when the input schema changes. The
+peer's request log confirms that the incompatible calls never reach it.
+Reuse the TypeScript SDK installation above.
+
+```bash
+cp test/support/mcp_sdk_interop/pinned_peer.mjs "$sdk_dir/"
+EXAGENT_OFFLINE=1 MIX_ENV=test MCP_TS_NODE="$(command -v node)" \
+  MCP_PINNED_PEER="$sdk_dir/pinned_peer.mjs" \
+  mix test --warnings-as-errors test/support/mcp_sdk_interop/pinned_probe.exs
+```
+
 ## Input rounds on July 2026
 
 The input probe uses the same official TypeScript SDK 2.4.0 installation as

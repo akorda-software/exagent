@@ -57,6 +57,7 @@ defmodule ExAgent.Mix.Doctor do
           opts[:check_catalog] == true
         ) ++
         catalog_lock_checks(app, opts[:check_catalog_lock] == true) ++
+        mcp_lock_checks(app, opts[:check_mcp_lock] == true) ++
         jobs_checks(opts[:jobs_repo], opts[:check_jobs] == true) ++
         quota_checks(opts[:quota_repo], opts[:check_quota] == true) ++
         repo_checks(Application.get_env(app, :ecto_repos, []), running, store) ++
@@ -794,6 +795,23 @@ defmodule ExAgent.Mix.Doctor do
 
       {:error, reason} ->
         [row("catalog.lock", :missing, ExAgent.Mix.CatalogLock.action(reason))]
+    end
+  end
+
+  defp mcp_lock_checks(_, false), do: []
+
+  defp mcp_lock_checks(app, true) do
+    alias ExAgent.Mix.MCPLock
+
+    case MCPLock.check(app) do
+      {:ok, count} ->
+        [row("mcp.lock", :ok, "Deploy with the verified MCP declarations.", %{locks: count})]
+
+      {:error, {reason, endpoint}} ->
+        [row("mcp.lock", :missing, MCPLock.action(reason), %{endpoint: endpoint})]
+
+      {:error, reason} ->
+        [row("mcp.lock", :missing, MCPLock.action(reason))]
     end
   end
 

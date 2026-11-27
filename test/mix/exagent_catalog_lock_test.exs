@@ -2,7 +2,9 @@ defmodule ExAgent.Mix.CatalogLockTest do
   use ExUnit.Case, async: false
 
   alias ExAgent.{Catalog, Handoff, Permissions, Tool}
+  alias ExAgent.MCP.Client
   alias ExAgent.Mix.CatalogLock
+  alias ExAgent.Test.MCPHTTPServer
 
   setup do
     setting = Application.fetch_env(:exagent, :exagent_catalog_lock)
@@ -131,6 +133,47 @@ defmodule ExAgent.Mix.CatalogLockTest do
     assert File.read!(path) == duplicate
   end
 
+  @tag :tmp_dir
+  test "the deployment lock warns about live remote tools and accepts the same reference pinned",
+       %{tmp_dir: dir} do
+    peer = start_supervised!({MCPHTTPServer, owner: self()})
+    principal = %{"id" => "fixture", "version" => "1"}
+
+    opts = [
+      transport: :streamable_http,
+      url: MCPHTTPServer.url(peer),
+      protocol_version: "2025-06-18",
+      continuation_binding: %{
+        endpoint: %{"id" => "review", "version" => "1"},
+        principal: principal
+      },
+      headers_provider: fn _ -> {:ok, principal, []} end
+    ]
+
+    {:ok, live} = Client.start_link(opts)
+    assert {:ok, [original]} = Client.tools(live)
+    assert {:ok, bytes} = Client.snapshot(live)
+    assert :ok = Client.close(live)
+    {ref, _, _} = item = agent_entry(original)
+    select(ref, [item])
+
+    path = Path.join(dir, "catalog.lock")
+    warn = fn names -> send(self(), {:unpinned, names}) end
+    assert {:ok, ^ref} = CatalogLock.write(:exagent, path, warn)
+    assert_received {:unpinned, ["echo"]}
+    assert {:ok, ^ref} = CatalogLock.check(:exagent, path, warn)
+    assert_received {:unpinned, ["echo"]}
+
+    requests = MCPHTTPServer.journal(peer)
+    {:ok, pinned} = Client.start_link([pinned: bytes] ++ opts)
+    assert {:ok, [tool]} = Client.tools(pinned)
+    {^ref, _, _} = item = agent_entry(tool)
+    select(ref, [item])
+    assert {:ok, ^ref} = CatalogLock.check(:exagent, path, warn)
+    refute_received {:unpinned, _}
+    assert MCPHTTPServer.journal(peer) == requests
+  end
+
   def target(ref, entries), do: {ref, Catalog.new(entries)}
   def dump(_), do: {:ok, %{}}
   def load(model, _), do: {:ok, model}
@@ -140,7 +183,11 @@ defmodule ExAgent.Mix.CatalogLockTest do
   end
 
   defp entry(description) do
-    tool = Tool.new(name: "review", description: description, call: fn _, args -> {:ok, args} end)
+    Tool.new(name: "review", description: description, call: fn _, args -> {:ok, args} end)
+    |> agent_entry()
+  end
+
+  defp agent_entry(tool) do
     agent = ExAgent.new(model: "test", tools: [tool])
 
     binding = %{

@@ -12,6 +12,7 @@ defmodule ExAgent.Tool do
                :delegation,
                :execution_binding,
                :mcp_legacy_result,
+               :mcp_pinned,
                :prepared_result_validator,
                :prepared_validator
              ]
@@ -200,6 +201,7 @@ defmodule ExAgent.Tool do
             execution_binding: nil,
             code_mode: nil,
             mcp_legacy_result: nil,
+            mcp_pinned: false,
             mcp_input: nil,
             prepared_validator: nil,
             prepared_result_validator: nil,

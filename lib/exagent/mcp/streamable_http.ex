@@ -254,6 +254,9 @@ defmodule ExAgent.MCP.StreamableHTTP do
           legacy = %{config | protocol_version: version, auto_version?: false}
           initialize_legacy(legacy, id + 1, deadline, Protocol.legacy_http_versions())
 
+        {:legacy, _version} ->
+          {:error, :unsupported_protocol_version}
+
         reply ->
           reply
       end

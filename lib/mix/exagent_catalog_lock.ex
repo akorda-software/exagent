@@ -8,9 +8,10 @@ defmodule ExAgent.Mix.CatalogLock do
 
   @path "priv/exagent/catalog.lock"
 
-  def check(app, path \\ @path) do
+  def check(app, path \\ @path, warn \\ nil) do
     with {:ok, lock} <- read(path),
          {:ok, active, catalog} <- target(app),
+         :ok <- warn_unpinned(catalog, active, lock["entries"], warn),
          {:ok, _} <- verify(lock["entries"], catalog) do
       if lock["active"] == active do
         {:ok, active}
@@ -20,9 +21,10 @@ defmodule ExAgent.Mix.CatalogLock do
     end
   end
 
-  def write(app, path \\ @path) do
+  def write(app, path \\ @path, warn \\ nil) do
     with {:ok, active, catalog} <- target(app),
          {:ok, entries} <- retained(path),
+         :ok <- warn_unpinned(catalog, active, entries, warn),
          {:ok, entries} <- verify(entries, catalog),
          {:ok, fingerprint} <- fingerprint(catalog, active) do
       entries =
@@ -60,6 +62,36 @@ defmodule ExAgent.Mix.CatalogLock do
       "Restore the original definition of #{version(ref)} and give changed code a new reference."
 
   defp version(%{"id" => id, "version" => version}), do: "#{id} version #{version}"
+
+  defp warn_unpinned(_, _, _, nil), do: :ok
+
+  defp warn_unpinned(catalog, active, entries, warn) do
+    refs = Enum.uniq([active | Enum.map(entries, & &1["reference"])])
+
+    names =
+      refs
+      |> Enum.flat_map(fn ref ->
+        case Catalog.resolve(catalog, ref) do
+          {:ok, %{kind: :agent, agent: agent}} -> unpinned_mcp(agent)
+          _ -> []
+        end
+      end)
+      |> Enum.uniq()
+      |> Enum.sort()
+
+    if names != [], do: warn.(names)
+    :ok
+  end
+
+  defp unpinned_mcp(agent) do
+    local = for tool <- agent.tools, unpinned_mcp_tool?(tool), do: tool.name
+    local ++ Enum.flat_map(agent.handoffs, &unpinned_mcp(&1.agent))
+  end
+
+  defp unpinned_mcp_tool?(%{mcp_pinned: true}), do: false
+  defp unpinned_mcp_tool?(%{execution_binding: %{"adapter" => "mcp"}}), do: true
+  defp unpinned_mcp_tool?(%{execution_binding: :unbound}), do: true
+  defp unpinned_mcp_tool?(_), do: false
 
   defp target(app) do
     with {module, function, args} <- Application.get_env(app, :exagent_catalog_lock),

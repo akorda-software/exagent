@@ -617,6 +617,68 @@ scalar or explicit null also renders as JSON over `2026-07-28`, which can
 advertise schemas with other root types. The earlier revisions require an
 object and return `:invalid_tool_result` for those values with empty content.
 
+## Pin an MCP tool catalogue
+
+Use a pinned catalogue when a deployment or a persisted approval depends on
+the remote declaration. `Client.snapshot/1` captures the negotiated revision,
+Tasks mode and complete ordered `tools/list`. Each declaration contains its
+name, description, schemas and annotations when present. The lock uses
+canonical JSON with a SHA-256 digest of the contents excluding `sha256`.
+The digest verifies the file's integrity. Review the declarations before
+tracking the lock with the deployment.
+
+In the host configuration, register connection options or an MFA that
+returns them. The capture task opens the peer, lists its tools and closes
+the client.
+
+```elixir
+config :my_app, :exagent_mcp_lock, %{
+  "inventory" => {MyApp.InventoryMCP, :connection_options, []}
+}
+```
+
+```bash
+mix exagent.mcp.lock inventory
+mix exagent.doctor --check-mcp-lock
+```
+
+The task writes `priv/exagent/mcp/inventory.lock.json`. Doctor verifies the
+local files and the presence of a lock for every configured endpoint. Keep
+separate locks for principals with distinct views of an endpoint.
+
+```elixir
+alias ExAgent.MCP.Client
+
+lock = File.read!(Application.app_dir(:my_app, "priv/exagent/mcp/inventory.lock.json"))
+opts = MyApp.InventoryMCP.connection_options()
+{:ok, client} = Client.start_link(Keyword.put(opts, :pinned, lock))
+{:ok, tools} = Client.tools(client)
+
+# In the running application, before serving MCP calls.
+:ok = Client.reconnect(client)
+```
+
+Construction and `tools/1` work offline with the transport options above.
+`Client.start_link(pinned: lock)` also works for tooling that only needs the
+declarations. Preserve the original transport, endpoint, principal and
+result options when computing durable references. The lock supplies the
+protocol revision and Tasks mode. An explicit setting must match the lock.
+
+On first connection or an explicit refresh, `reconnect/1` compares a fresh
+catalogue. It returns `:ok` on a match. When declarations differ, the result
+contains `{:mcp_catalogue_drift, %{added: added, removed: removed, changed: changed, revision: revision}}`.
+The three lists contain sorted tool names. `:reject` is the default and
+returns `{:error, diagnostic}`, rejecting the whole catalogue.
+`:serve_pinned` returns `{:ok, diagnostic}` and can serve the original
+declarations for matching tools and description-only edits. It blocks added
+and removed tools, input or output schema changes and annotation changes.
+This also applies to callbacks already handed to an agent.
+
+Attach to `[:exagent, :mcp, :catalogue, :drift]` for counts and the revision
+and policy. When the client observes a session, catalogue or credential
+invalidation, it requires another check before dispatch. It checks silent
+peer updates on explicit refresh. MCP lists and calls are distinct requests.
+
 ## Cache tool catalogues
 
 The client can reuse declarations for unbound `tools/1` calls on either
@@ -685,9 +747,10 @@ credentials or catalogue freshness change before a cached route can be
 sent, the client can refresh the route once before upload. A second
 invalidation returns `:session_invalidated` before upload.
 
-For C7, call `tools/1` with your continuation-bound client to obtain live
-declarations when rebuilding the agent. C7 compares the resulting tool
-fingerprints before dispatching approved calls.
+For live discovery in C7, call `tools/1` with your continuation-bound client
+when rebuilding the agent. C7 compares the tool fingerprints before
+dispatching approved calls. A [pinned client](#pin-an-mcp-tool-catalogue)
+builds them from the lock and verifies the peer before dispatch.
 [MCP cache hints](https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/caching)
 
 ## Supply an HTTP pool
