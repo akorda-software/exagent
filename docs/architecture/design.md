@@ -3172,6 +3172,12 @@ pueda llegar una referencia antigua. Si se pierde el acuse, el inventario
 previo conserva las referencias al proveedor. El host gestiona copias,
 backups y datos de sus exportadores.
 
+La caducidad finita de una lápida PostgreSQL permite volver a admitir el
+ID. Con IDs nuevos, el marcador vencido sigue ocupando una fila. La poda
+de Jobs conserva sus admisiones retiradas para cercar las entregas tardías.
+El soak de la ola 41 mide ambas poblaciones junto con las filas del diario y
+de Oban para hacer visible el coste físico de la retención.
+
 Una edición manual de PostgreSQL puede dejar proyecciones sin raíz o con
 una raíz fuera de claim. SQL 6 mantiene el orden de página y devuelve esas
 filas con su clave y motivo bajo `:issues`. Recovery las cuenta como

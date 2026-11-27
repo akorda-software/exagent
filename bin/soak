@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+export EXAGENT_CHECK_ROOT="$root"
+if [[ -f "$root/.exagent-local/check-env.sh" ]]; then
+  source "$root/.exagent-local/check-env.sh"
+fi
+exec python3 "$root/test/support/soak/run.py" "$@"

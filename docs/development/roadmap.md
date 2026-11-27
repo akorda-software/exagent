@@ -1067,6 +1067,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K9 Runtime con estado | hecho, incluida la cancelación observable y la lectura de reanudación C7 |
 | F1–F5 Funciones de adopción | F1.1–F1.4 implementados; F1.4 medido con Luna y Haiku reales (G3). F2 (Runtime v1 y página `exagent_dashboard` 0.1 verificada con la candidata), F3.1–F3.4, F4 E1–E5 y F5 implementados |
 | Olas 37, 39 y 40 · P3 inspector de runs | Inspector con pausas de hijos Frame3, ruta y estado, bifurcación de turnos guardados y captura redactada de runs C7 raíz. LiveViewTest en ETS y PostgreSQL y consumidor de ambos TARs. Publicación pendiente. [Configuración](../guides/migration.md#enable-the-run-inspector) |
+| Ola 41 · Soak Q8 | Implementado el gate de 20 minutos en `--chaos-long`. Semilla 41008 con 314 casos y 14 fallos inyectados. Memoria dentro del umbral, cero efectos duplicados o perdidos sin marca de incierto. Pendientes SQL de 16,855 filas/min en snapshots y 3,745 en Jobs, por encima del tope de 3. Tres cortes dejaron la revisión reconciliada lista con `:checkpoint_pending` en la reanudación generada. [Verificación](verification.md#caos-de-clúster) |
 | G1–G4 Puertas de publicación | G1/F1.4 cerrado. G2 funcional el 2026-11-27 sobre `1ba78b0` y repetida tras la ola 32 sobre `06cc728` tras las correcciones de QA-w32a sobre `43c5e71` , tras release33 y heap33 sobre `06b35bf` y tras las features de la ola 33 y QA-w33a sobre `df965e8`: tres `bin/check --partitions 9` seguidos (con `--chaos`, 4.103, 4.105, 4.106 y 4.141 casos; dos schedulers con `--package-consumers`; por defecto), cero fallos y `runtime_contracts` en los cuatro grafos y solo avisos upstream (`websockex`, `toml`; antes también `gproc`) en el diagnóstico estricto. G3 de proveedores hecho: perfiles de K7 y ChatApp (35 escenarios con Luna, 33 con Haiku y 2 no aplicables) contra OpenAI y Anthropic directos; chat generado con modelo real (F1.4); MCP stdio con dos servidores oficiales en sandbox y SDK oficial 5/5 (K2); OpenRouter con `:chat_tools_v1` (3/3) y `:openrouter_chat_tools_v1` (5/5). Repetido el 2026-11-26 sobre `68c65ab`: Luna 14/14, Haiku 12/12, Gemini 12/12, audio Gemini 1/1 y Collector OTLP real. G3 base repetida el 2026-11-27 sobre `22cf307`, `06cc728`, `43c5e71`, `06b35bf` y `df965e8`: Haiku 12/12, Gemini 12/12 y Luna 16/18 (los dos casos `phase_continue` sin evidencia por respuesta solo de comentario, como en olas previas). G4 pendiente de autorización. |
 
 ### Revisión final de la candidata (2026-11-24)
@@ -1974,7 +1975,10 @@ plantillas coinciden con main. Recibo en
   el rescate de la entrega con Lifeline sobre PostgreSQL privado.
   La ola 29 añade operaciones intercaladas, un historial comprobable por
   semilla y reservas de Budget y RateLimiter que sobreviven al corte y al
-  reemplazo de la réplica. `--chaos-long` amplía la muestra.
+  reemplazo de la réplica. `--chaos-long` amplía la muestra y añade el soak
+  de 20 minutos de la ola 41 sobre una app generada. El gate comprueba
+  el libro externo de efectos, la pendiente de memoria por VM y las filas
+  SQL con la retención en marcha.
   [Escenarios y reproducción](verification.md#caos-de-clúster).
   La [verificación de publicación](verification.md#criterio-de-publicación)
   exige tres pasadas consecutivas de nueve particiones, una con dos schedulers.

@@ -17,6 +17,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   the wrapped schema.
   [Migration](guides/migration.md#use-tools-on-more-chat-completions-providers)
 
+- `bin/check --chaos-long` now includes a 20-minute soak of the generated
+  chat, background jobs and approval inbox on three VMs with PostgreSQL
+  and Models.Test. `bin/soak` also supports longer runs with a dated
+  resource report and an independent effect journal.
+
 - Candidate `mix exagent.gen.approvals` generates an authenticated Phoenix
   inbox for pending approvals, deferred results and MCP inputs. A separate
   reviewer decides at an exact revision and the existing Oban worker

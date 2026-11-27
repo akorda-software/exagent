@@ -115,8 +115,9 @@ base efímera por socket Unix privado y la borra al terminar. Usa un
 `TMPDIR` corto si la ruta por defecto excede el límite del socket.
 
 Con `--chaos-long` se ejecutan ocho semillas consecutivas a partir de
-37556. `EXAGENT_CHAOS_ROUNDS` permite elegir entre una y doce. Para
-reproducir una semilla, pasa la que figura en el historial a ExUnit.
+37556 y un soak de 20 minutos. `EXAGENT_CHAOS_ROUNDS` permite elegir entre
+una y doce semillas del primer ensayo. Para reproducir una semilla de ese
+ensayo, pasa la que figura en el historial a ExUnit.
 
 ```bash
 EXAGENT_OFFLINE=1 MIX_ENV=test EXAGENT_CHAOS_ROUNDS=6 \
@@ -140,6 +141,14 @@ compara las escrituras por clave de efecto, las revisiones de cada diario,
 la autoridad de escritura en cada revisión, el sellado de lápidas y la
 ausencia de mediciones inventadas ante un uso desconocido. Las pruebas del
 comprobador introducen una violación de cada invariante.
+
+El soak usa una app generada con `Models.Test`, tres VMs y un PostgreSQL
+privado con retención activa. Un libro externo conserva las escrituras
+durante las muertes y los cortes de base de datos. Cada minuto se registran
+la memoria por tipo, el censo de procesos, las tablas ETS y el número y
+tamaño de las filas SQL. La misma fase se ejecuta con
+`bin/soak --short --seed 41008`. El resumen fechado, sus datos y el
+manifiesto quedan en `soak/` dentro de los logs de `bin/check`.
 
 ## Canario de ReqLLM main
 
