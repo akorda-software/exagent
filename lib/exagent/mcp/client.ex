@@ -197,8 +197,9 @@ defmodule ExAgent.MCP.Client do
       tool declarations without connecting or spawning a subprocess. Supply
       the normal transport options to enable execution. The snapshot fixes
       the revision and Tasks mode.
-    * `:connect_on_start` — candidate boolean with `:pinned` (default `false`).
-      Connect and verify the lock before returning from `start_link/1`.
+    * `:connect_on_start` — candidate boolean (default `false`).
+      Set `true` with `:pinned` to connect and verify the lock before returning
+      from `start_link/1`. An explicit `false` also works without `:pinned`.
       With `:reject`, drift fails startup. With `:serve_pinned`, only tools
       allowed by that policy are available and drift emits telemetry.
       Use this option in a supervisor child to verify on each start. With the
@@ -375,6 +376,7 @@ defmodule ExAgent.MCP.Client do
 
   defp pin_options!(opts) do
     policy = Keyword.get(opts, :on_drift, :reject)
+    connect_on_start = Keyword.get(opts, :connect_on_start, false)
 
     ExAgent.Options.check!(
       policy in [:reject, :serve_pinned] and
@@ -385,11 +387,11 @@ defmodule ExAgent.MCP.Client do
     )
 
     ExAgent.Options.check!(
-      is_boolean(Keyword.get(opts, :connect_on_start, false)) and
-        (Keyword.has_key?(opts, :pinned) or not Keyword.has_key?(opts, :connect_on_start)),
+      is_boolean(connect_on_start) and
+        (not connect_on_start or Keyword.has_key?(opts, :pinned)),
       "MCP.Client",
       :connect_on_start,
-      "a boolean with :pinned"
+      "a boolean (true requires :pinned)"
     )
 
     case Keyword.fetch(opts, :pinned) do

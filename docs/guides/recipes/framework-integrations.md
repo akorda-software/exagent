@@ -223,7 +223,8 @@ and opt in only for definitions that can resume from the checkpoint.
 ```
 
 `wake_recovered/1` enqueues the exact ready revision, with Oban uniqueness
-by reference while its delivery is retained. The queue worker checks
+by reference while its delivery is retained. If the insert fails, a later
+sweep can deliver the same ready revision again. The queue worker checks
 ownership again and restores the conversation with `create: false`. A
 stale reference cannot claim a newer run. An existing host can copy these
 functions into its generated modules. [Migration](../migration.md#adopt-supervised-continuation-recovery)

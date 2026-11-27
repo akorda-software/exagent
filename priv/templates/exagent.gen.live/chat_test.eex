@@ -115,7 +115,7 @@ defmodule <%= @web %>.ChatLiveTest do
     assert {:cancel, :unauthorized} = Agents.ResumeWorker.perform(%Oban.Job{args: args})
   end
 
-  test "Recovery wakes a timer after its owner stops and Oban resumes the turn", %{scope: scope} do
+  test "Recovery redelivers a ready timer after a failed Oban insert", %{scope: scope} do
     alias ExAgent.Continuation
     alias ExAgent.Continuation.Recovery
     alias ExAgent.Message.Part.ToolReturn
@@ -130,13 +130,41 @@ defmodule <%= @web %>.ChatLiveTest do
     refute Conversations.whereis(Agents.Conversations, key)
     assert {:ok, [%{kind: :timer, wake_at: wake_at}]} = Continuation.pending(store, row.id)
 
+    parent = self()
+    on_ready = fn delivery ->
+      if Process.put(:timer_delivery_attempted, true) do
+        Agents.ResumeWorker.wake_recovered(delivery)
+      else
+        # Fail the first insert in this callback's process while keeping the Store online.
+        previous = <%= @repo %>.put_dynamic_repo(__MODULE__.UnavailableRepo)
+        try do
+          Agents.ResumeWorker.wake_recovered(delivery)
+        rescue
+          error in RuntimeError ->
+            send(parent, {:insert_failed, Exception.message(error)})
+            {:error, :queue_unavailable}
+        after
+          <%= @repo %>.put_dynamic_repo(previous)
+        end
+      end
+    end
+
     recovery = start_supervised!({Recovery, store: Agents.store(nil),
       namespaces: [row.owner_id], actor: :system, authorize: &Agents.authorize/3,
-      on_ready: &Agents.ResumeWorker.wake_recovered/1, interval_ms: 60_000})
+      on_ready: on_ready, interval_ms: 60_000})
     Process.sleep(max(0, wake_at - System.system_time(:millisecond) + 5))
 
-    assert {:ok, %{woken: 1, rejected: 0}} = Recovery.sweep(recovery)
-    assert {:ok, %{status: :ready}} = Continuation.get(store, row.id)
+    assert {:ok, %{applied: 1, woken: 0, rejected: 1}} = Recovery.sweep(recovery)
+    assert_received {:insert_failed, error}
+    assert error =~ "UnavailableRepo"
+    assert {:ok, %{status: :ready, continuation: reference}} = Continuation.get(store, row.id)
+    assert [] = Oban.Testing.all_enqueued(repo: <%= @repo %>, worker: Agents.ResumeWorker)
+
+    for _ <- 1..2 do
+      assert {:ok, %{applied: 0, replayed: 0, woken: 1, rejected: 0}} = Recovery.sweep(recovery)
+      assert {:ok, %{status: :ready, continuation: ^reference}} = Continuation.get(store, row.id)
+    end
+
     [job] = Oban.Testing.all_enqueued(repo: <%= @repo %>, worker: Agents.ResumeWorker)
     assert :ok = Oban.Testing.perform_job(Agents.ResumeWorker, job.args, repo: <%= @repo %>)
     resumed = Conversations.whereis(Agents.Conversations, key)
@@ -187,14 +215,39 @@ defmodule <%= @web %>.ChatLiveTest do
     end
   end
 
-  defp use_timer_agent(delay_ms) do
+  test "a paused turn with both a review and a timer prompts for review", %{conn: conn, scope: scope} do
+    review = ExAgent.Tool.new(name: "check_timer", requires_approval: true, call: fn _, _ -> "checked" end)
+    use_timer_agent(60_000, [review])
+    row = Chat.create(scope)
+    key = {row.owner_id, row.id}
+    path = ~p"/chat/#{row.id}"
+    assert {:ok, owner} = Conversations.ensure(Agents.Conversations, key)
+
+    try do
+      assert {:ok, %{status: :paused, run_id: run}} = Server.chat(owner, "Review while the timer runs")
+      assert {:ok, pending} = Server.pending(owner)
+      assert %{tool_name: "check_timer"} =
+        Enum.find(pending, &match?(%ExAgent.Continuation.ApprovalRequest{}, &1))
+      assert %{wake_at: wake_at} = Enum.find(pending, &match?(%{kind: :timer}, &1))
+
+      {:ok, view, _} = live(conn, path)
+      assert has_element?(view, "#turn-#{run} span", "Awaiting review")
+      assert has_element?(view, "form[phx-submit=decide] h2", "Review check_timer")
+      assert has_element?(view, "#turn-#{run} [data-wake-at='#{wake_at}']")
+    after
+      Conversations.stop(Agents.Conversations, key)
+    end
+  end
+
+  defp use_timer_agent(delay_ms, extra_tools \\ []) do
     alias ExAgent.Message.Part.ToolCall
 
     timer = ExAgent.Tool.new(name: "wait_tool", requires_deferral: true, call: fn _, _ ->
       {:defer, %{}, kind: :timer, wake_at: System.system_time(:millisecond) + delay_ms}
     end)
-    call = %ToolCall{tool_name: "wait_tool", tool_call_id: "wait", args: %{}}
-    agent = ExAgent.new(model: %Test{script: [{:tool_calls, [call]}, "Timer finished"]}, tools: [timer])
+    tools = [timer | extra_tools]
+    calls = Enum.map(tools, &%ToolCall{tool_name: &1.name, tool_call_id: &1.name, args: %{}})
+    agent = ExAgent.new(model: %Test{script: [{:tool_calls, calls}, "Timer finished"]}, tools: tools)
     use_test_agent(agent, Agents.Chat.continuation(agent))
   end
 

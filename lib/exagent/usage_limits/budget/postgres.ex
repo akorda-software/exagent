@@ -20,6 +20,10 @@ if Code.ensure_loaded?(Ecto) do
     A settlement that fits its hold only locks the receipt row. Reservations
     and settlements that can increase the balance use the account lock.
     Within each VM, Budget writes queue before checking out a connection.
+    A caller that already holds a checkout bypasses that queue, as do
+    SQL Sandbox Repos, whose ownership can outlive Budget's transaction.
+    Writes inside an explicit Repo transaction return an error immediately.
+    Budget needs its own commit to acknowledge a write.
     A separate Budget Repo can also isolate ledger traffic from the C7 Store.
 
     Use `statement/2` to read receipts, `pending/2` to locate holds and
@@ -102,6 +106,10 @@ if Code.ensure_loaded?(Ecto) do
         thresholds: Budget.thresholds!(opts[:thresholds], @label)
       }
     end
+
+    @doc false
+    def in_transaction?(%__MODULE__{repo: repo}), do: repo.in_transaction?()
+    def in_transaction?(_), do: false
 
     @doc """
     Update the ceiling of an existing account. The host authorizes the plan
@@ -479,7 +487,7 @@ if Code.ensure_loaded?(Ecto) do
     def settle(%__MODULE__{} = ledger, id, outcome, timeout)
         when is_finite_timeout(timeout) and timeout > 0 do
       if Budget.id?(id) and Budget.settlement?(outcome) do
-        if ledger.repo.in_transaction?() do
+        if in_transaction?(ledger) do
           @unconfirmed
         else
           with :ok <- settle_outcome(ledger, id, outcome, query_opts(timeout)) do
@@ -626,16 +634,17 @@ if Code.ensure_loaded?(Ecto) do
     end
 
     defp transaction(
-           %{repo: repo, scope: <<lock::signed-64, _::binary>>},
+           %{repo: repo, scope: <<lock::signed-64, _::binary>>} = ledger,
            opts,
            failure,
            operation
          ) do
       sql = "SELECT current_setting('transaction_isolation'), pg_advisory_xact_lock($1::bigint)"
 
+      # An outer transaction could roll back after we acknowledge the write.
       # Take the lock in a separate statement. The READ COMMITTED snapshot
       # for the balance query must follow the preceding writer's commit.
-      unless repo.in_transaction?() do
+      unless in_transaction?(ledger) do
         with_slot(repo, lock, opts, failure, fn ->
           case repo.transact(
                  fn ->
@@ -662,13 +671,15 @@ if Code.ensure_loaded?(Ecto) do
     end
 
     defp with_slot(repo, lock, opts, failure, operation) do
-      server = Process.whereis(Admission)
-
-      # A caller may already own a connection via Repo.checkout/2. Waiting
-      # while holding it could block the Budget operation ahead of us.
-      if server && function_exported?(repo, :get_dynamic_repo, 0) &&
-           function_exported?(repo, :checked_out?, 0) && !repo.checked_out?() do
-        meta = Ecto.Adapter.lookup_meta(repo.get_dynamic_repo())
+      # Repo.checkout/2 exposes ownership through checked_out?/0. SQL Sandbox
+      # keeps its checkout and advisory locks across calls outside the Repo's
+      # tracking, so its ownership pool must also bypass local admission.
+      with server when is_pid(server) <- Process.whereis(Admission),
+           true <- function_exported?(repo, :get_dynamic_repo, 0),
+           true <- function_exported?(repo, :checked_out?, 0),
+           false <- repo.checked_out?(),
+           meta = Ecto.Adapter.lookup_meta(repo.get_dynamic_repo()),
+           false <- Keyword.get(meta.opts, :pool) == DBConnection.Ownership do
         pool = pool_pid(meta)
         capacity = max(div(Keyword.get(meta.opts, :pool_size, 1), 2), 1)
         deadline = opts[:deadline]
@@ -682,7 +693,7 @@ if Code.ensure_loaded?(Ecto) do
           checkout.()
         end
       else
-        operation.()
+        _ -> operation.()
       end
     end
 

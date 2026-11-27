@@ -1006,6 +1006,10 @@ comparten el lock de cuenta. Antes del checkout, las escrituras de Budget
 usan el plazo de la operación para esperar un turno local. Pueden llegar
 dos escritores al lock por cuenta y Repo en cada VM. Budget ocupa hasta
 la mitad de cada pool para estas escrituras, con un mínimo de una conexión.
+El llamador con checkout previo y los Repos con SQL Sandbox omiten las
+colas locales. Sandbox puede conservar el lock hasta el check-in. Una
+transacción explícita del host rechaza las escrituras de Budget antes de
+crear la tarea de IO, porque el adaptador debe confirmar su propio commit.
 Un Repo separado también permite aislar el tráfico del libro de gasto.
 Los cargos confirmados corresponden a su
 ventana original. Las reservas pendientes cuentan en todas las ventanas.
@@ -2277,8 +2281,10 @@ acepta un resultado nuevo antes del plazo. El comando autorizado
 `:wake_timer` confirma un resultado local `:not_executed` desde el plazo
 en adelante. El run queda listo cuando se cierra el último elemento.
 La revisión y la identidad del diario cercan a réplicas concurrentes.
-Solo el acuse nuevo que deja listo el run autoriza el aviso `:on_ready`.
-Una caída entre el acuse y el aviso deja recuperable la revisión lista.
+El acuse nuevo que deja listo el run permite intentar el aviso `:on_ready`.
+Los barridos posteriores pueden volver a autorizar `:resume` y entregar
+esa misma revisión lista desde el recibo, sin aplicar otro vencimiento.
+El host deduplica entregas por referencia.
 El barrido registra el vencimiento confirmado en `:applied` y el resultado
 de la entrega por separado. Sus eventos identifican `:wake_timer` y `:resume`.
 Jobs conserva la entrega Oban y la programa para el próximo plazo o
@@ -2326,6 +2332,8 @@ son portables. El test generado y Doctor requieren que
 el lock esté al día y que cada definición protegida siga disponible.
 Doctor ejecuta esta comprobación local con `--check-catalog-lock`.
 El diagnóstico distingue la falta de configuración de un fallo del callback.
+El fallo identifica el tipo de excepción. Los mensajes acotados de
+`ArgumentError` y `RuntimeError` redactan cadenas anidadas de los argumentos.
 Se puede reemplazar un lock de borrador antes del primer despliegue si no
 protege registros durables que deban conservarse.
 El censo sigue siendo la evidencia de retirada para cada ámbito.
@@ -3679,8 +3687,9 @@ permisos y continuación.
   Guarda revisión, modo Tasks y declaraciones en el orden de descubrimiento.
   El SHA-256 cubre los campos sin el propio digest. Arranca sin IO de
   transporte. `reconnect/1` coteja la revisión y un listado fresco.
-  Con `:connect_on_start`, el hijo supervisado ejecuta esa comprobación
-  como parte del arranque y cierra el cliente si falla.
+  Con `connect_on_start: true`, el hijo supervisado ejecuta esa comprobación
+  como parte del arranque y cierra el cliente si falla. Un cliente sin
+  `:pinned` también acepta `connect_on_start: false`.
   Antes de servir llamadas exige la comprobación de la vista actual.
   `:reject` rechaza el catálogo si difiere. `:serve_pinned` mantiene el texto
   revisado y retira declaraciones ausentes o con otro esquema o anotación.
@@ -3884,6 +3893,23 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-27 — Correcciones de QA-w32a
+
+SQL Sandbox conserva locks de cuenta entre escrituras. El pool de propiedad
+de Ecto omite la admisión local para que el dueño pueda operar mientras
+otros esperan en PostgreSQL. Ante una transacción explícita de su Repo,
+Budget comprueba al llamador antes de despachar la escritura a otra tarea
+para conservar el acuse de commit. Un pool ordinario conserva las
+cotas por cuenta y pool para llamadores sin checkout previo.
+
+El diagnóstico del lock recorre los argumentos anidados y usa mensajes
+explícitos acotados de tipos conocidos. La opción `:connect_on_start`
+exige un pin solo si vale `true`. Recovery usa el recibo del vencimiento
+para entregar otra vez la revisión lista con autorización `:resume`.
+El CAS del claim y la unicidad de Oban delimitan la entrega duplicada.
+La LiveView muestra primero la aprobación o el input de una bandeja mixta.
+El [roadmap](../development/roadmap.md) recoge las regresiones.
 
 ### 2026-11-27 — Adopción de MCP, presupuesto y continuaciones (ola 32)
 

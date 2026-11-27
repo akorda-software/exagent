@@ -995,19 +995,19 @@ decisions, pass `policy: Policy.new(reference, decide)`. A custom policy can
 also supply confirmed model evidence.
 
 Set `:on_ready` to schedule conversation resumes. On a later pass Recovery
-can find a ready revision produced by recovery, reconciliation or an
-authorized linked retry. It calls the host authorizer with `:resume` and
-passes the exact reference to `:on_ready` only when allowed. Return `:ok`
+can find a ready revision produced by recovery, reconciliation, an
+authorized linked retry or an elapsed timer. It calls the host authorizer
+with `:resume` before passing the exact reference to `:on_ready`. Return `:ok`
 after confirming delivery, `:leave` for operator review, or an error to
 report an unconfirmed wake. The reference can be delivered again after a
 failed wake or restart while that revision is ready. Deduplicate by
 reference and let `Server.resume/3` recheck it at the claim.
 [Generated chat configuration](recipes/framework-integrations.md#resume-recovered-conversations)
 
-For a timer, authorize `:wake_timer` to commit the local result. If that
-result completes the inbox, only the worker with a fresh commit
-acknowledgement calls `:on_ready`. If the callback cannot confirm delivery,
-the run remains available as a ready revision.
+For a timer, authorize `:wake_timer` to commit the local result. When
+that result completes the inbox, the sweep with the fresh commit
+acknowledgement can attempt delivery. A later pass can retry delivery of
+the same ready revision from its receipt.
 [Timer setup](migration.md#schedule-durable-timer-deferrals)
 
 For Oban jobs, configure the worker's

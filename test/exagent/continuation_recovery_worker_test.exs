@@ -528,13 +528,16 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
       assert Enum.count(receipts, &(&1["operation"] == "wake_timer")) == 1
 
       restarted = worker(store, [on_ready: on_ready], :restarted)
-      assert {:ok, %{woken: 0}} = Recovery.sweep(restarted)
-      refute_received {:ready, _}
+      assert {:ok, %{applied: 0, replayed: 0, woken: 1}} = Recovery.sweep(restarted)
+      assert_received {:ready, %{continuation: ^ref}}
+      assert {:ok, %{record: ^record}} = Continuation.get(store, "due", diagnostics: true)
       assert {:error, :decision_conflict} = supply.(due)
 
       assert {:ok, %{output: "timer result accepted"}} =
                ExAgent.resume(agent, ref, continuation: config(store, "due"))
 
+      assert {:ok, %{applied: 0, woken: 0}} = Recovery.sweep(restarted)
+      refute_received {:ready, _}
       refute_received {:timer_tool, "due"}
       assert {:error, :not_found} = Continuation.get(store, "erased")
     end
@@ -726,7 +729,29 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
     assert {:ok, %{applied: 1, rejected: 1, replayed: 0, woken: 0}} = Recovery.sweep(recovery)
     assert_received {:recovery, %{count: 1}, %{operation: :wake_timer, status: :applied}}
     assert_received {:recovery, %{count: 1}, %{operation: :resume, status: :rejected}}
-    assert {:ok, %{status: :ready}} = Continuation.get(store, "due")
+    assert {:ok, %{status: :ready, continuation: ref}} = Continuation.get(store, "due")
+
+    parent = self()
+
+    restarted =
+      worker(
+        store,
+        [
+          authorize: fn :system, :resume, %{revision: revision} when revision == ref.revision ->
+            {:ok, "clock"}
+          end,
+          on_ready: fn %{continuation: reference} ->
+            send(parent, {:ready, reference})
+            :ok
+          end
+        ],
+        :restarted
+      )
+
+    assert {:ok, %{applied: 0, replayed: 0, rejected: 0, woken: 1}} = Recovery.sweep(restarted)
+    assert_received {:ready, ^ref}
+    assert_received {:recovery, %{count: 1}, %{operation: :resume, status: :woken}}
+    refute_received {:recovery, _, %{operation: :wake_timer}}
   end
 
   test "model decisions can cancel, reconcile or authorize a new attempt without dispatch",

@@ -9,6 +9,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- Wave 32 QA fixes. Budget operations on SQL Sandbox Repos bypass local
+  admission so the lock owner can write again. Budget checks for an explicit
+  Repo transaction before handing a PostgreSQL write to a task. The catalogue
+  lock task redacts nested argument strings and omits exception terms. Unpinned MCP
+  clients accept explicit `connect_on_start: false`. Recovery can deliver a
+  timer's ready revision again, including after a failed queue insert.
+  The generated chat gives pending approval and input priority in the
+  paused turn label. [Sandbox testing](guides/testing.md#settle-a-development-budget) ·
+  [Timer delivery](guides/migration.md#schedule-durable-timer-deferrals) ·
+  [Generated chat](guides/migration.md#update-a-generated-phoenix-chat)
+
 - The catalogue lock task reports callback failures with their exception
   type and message. The deployment guide covers replacing a draft lock
   before the first deployment. A supervised pinned MCP client can verify

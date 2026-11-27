@@ -233,6 +233,20 @@ defmodule ExAgent.MCP.SnapshotTest do
     assert {:error, :mcp_catalogue_unverified} = Client.call_tool(wrong, "echo", %{})
   end
 
+  test "an explicit false allows startup without a pinned snapshot" do
+    opts = [transport: stdio(@legacy, [spec("echo", "Available", "string")])]
+
+    assert_raise ArgumentError, ~r/:connect_on_start/, fn ->
+      Client.start_link([connect_on_start: true] ++ opts)
+    end
+
+    assert {:ok, client} = Client.start_link([connect_on_start: false] ++ opts)
+    assert {:ok, [echo]} = Client.tools(client)
+    assert_received {:stdio_initialize, @legacy}
+    assert {:ok, "ready"} = echo.call.(%{"value" => "ready"})
+    assert :ok = Client.close(client)
+  end
+
   test "a supervised pinned stdio client verifies on startup and after child restart" do
     tool = spec("echo", "Reviewed", "string")
     {:ok, live} = Client.start_link(transport: stdio(@legacy, [tool]))

@@ -58,6 +58,38 @@ defmodule ExAgent.Mix.CatalogLockTest do
   end
 
   @tag :tmp_dir
+  test "the catalog task redacts nested arguments and omits exception terms", %{tmp_dir: dir} do
+    secret = "postgres://user:private-fixture@db/prod"
+    escaped = "private\nmultiline"
+    nested = %{secret => {[%{dsn: escaped}], :fixture}}
+
+    File.cd!(dir, fn ->
+      Application.put_env(:exagent, :exagent_catalog_lock, {__MODULE__, :raise_nested, [nested]})
+
+      error =
+        assert_raise Mix.Error,
+                     ~r/callback failed \(ArgumentError\): missing catalog fixture/,
+                     fn ->
+                       Mix.Tasks.Exagent.Catalog.Lock.run([])
+                     end
+
+      assert error.message =~ "[redacted]"
+      refute error.message =~ secret
+      refute error.message =~ inspect(escaped)
+
+      Application.put_env(:exagent, :exagent_catalog_lock, {__MODULE__, :raise_erlang, [nested]})
+
+      error =
+        assert_raise Mix.Error, ~r/callback failed \(ErlangError\)/, fn ->
+          Mix.Tasks.Exagent.Catalog.Lock.run([])
+        end
+
+      refute error.message =~ secret
+      refute error.message =~ "private-error-reason"
+    end)
+  end
+
+  @tag :tmp_dir
   test "before first deployment, deleting the initial lock allows recording a changed draft", %{
     tmp_dir: dir
   } do
@@ -237,6 +269,8 @@ defmodule ExAgent.Mix.CatalogLockTest do
 
   def target(ref, entries), do: {ref, Catalog.new(entries)}
   def raise_target(private), do: raise(ArgumentError, "missing catalog fixture #{private}")
+  def raise_nested(value), do: raise_target(inspect(value))
+  def raise_erlang(value), do: :erlang.error({:connect_failed, "private-error-reason", value})
   def guarded_target(:available), do: nil
 
   def unmatched_target(private) do

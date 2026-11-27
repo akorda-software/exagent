@@ -33,7 +33,10 @@ defmodule ChatHostWeb.InputPauseTest do
       form_tool = Tool.new(name: "form_peer", call: fn _, _ -> {:error, :expected_input_profile} end)
       form_tool = %{form_tool | execution_binding: binding, mcp_input: {form_tool.call, &form_round/4}}
       external = Tool.new(name: "background", call: fn _, _ -> {:defer, %{"private" => "external state"}} end)
-      %{base | tools: [form_tool, external], capabilities: [guard]}
+      timer = Tool.new(name: "wait", requires_deferral: true, call: fn _, _ ->
+        {:defer, %{}, kind: :timer, wake_at: System.system_time(:millisecond) + 60_000}
+      end)
+      %{base | tools: [form_tool, external, timer], capabilities: [guard]}
     end
 
     defp form_round(_ctx, args, {%{}, 1}, _) do
@@ -115,6 +118,25 @@ defmodule ChatHostWeb.InputPauseTest do
 
     Application.put_env(:chat_host, :exagent_chat, HostWithoutCatalog)
     assert {:error, {:definition_unavailable, ^definition}} = Agents.input_agent(key, call)
+  end
+
+  test "a pending input takes precedence over a timer on the same turn", %{conn: conn, scope: scope} do
+    calls = [
+      %ToolCall{tool_call_id: "form", tool_name: "form_peer", args: %{}},
+      %ToolCall{tool_call_id: "timer", tool_name: "wait", args: %{}}
+    ]
+    {view, owner, key, _path} = pause(conn, scope, calls)
+
+    try do
+      assert {:ok, pending} = Server.pending(owner)
+      assert %{deferral_id: id, run_id: run} = Enum.find(pending, &(&1.kind == :input))
+      assert %{wake_at: wake_at} = Enum.find(pending, &(&1.kind == :timer))
+      assert eventually(fn -> has_element?(view, "#turn-#{run} span", "Awaiting input") end)
+      assert has_element?(view, "#input-#{id}")
+      assert has_element?(view, "#turn-#{run} [data-wake-at='#{wake_at}']")
+    after
+      Conversations.stop(Agents.Conversations, key)
+    end
   end
 
   test "a guard can withhold a peer form and external deferrals have a waiting status",

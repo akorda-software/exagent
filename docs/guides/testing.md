@@ -75,6 +75,13 @@ Each successful response with that usage settles its hold at one cent.
 The cost is qualified as estimated and the token counters are still unknown.
 [Shared spend budgets](models-and-limits.md#reserve-a-shared-spend-budget)
 
+With Ecto SQL Sandbox, the checkout's test transaction retains Budget's
+advisory locks until check-in or rollback. Budget skips its local write
+queues on a Sandbox Repo so a test can use the same account again. Give
+unrelated concurrent tests distinct account scopes to avoid SQL lock
+contention. An explicit Repo transaction still rejects Budget writes
+immediately because the adapter confirms its own commit.
+
 ## Exercise separate quota buckets
 
 Give each TestModel a `system:` and `model_name:` when you need distinct

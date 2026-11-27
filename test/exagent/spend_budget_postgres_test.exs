@@ -1,6 +1,7 @@
 defmodule ExAgent.SpendBudgetPostgresTest do
   use ExUnit.Case, async: false
 
+  alias Ecto.Adapters.SQL.Sandbox
   alias ExAgent.{Continuation, Media, Message, Run, RunError, Store, TestRepo, Tool}
   alias ExAgent.Message.Part.ToolCall
   alias ExAgent.Message.Usage
@@ -175,16 +176,31 @@ defmodule ExAgent.SpendBudgetPostgresTest do
     start_supervised!({ReplicaRepo, Keyword.put(TestRepo.config(), :pool_size, 6)})
     ledger = account(Run.new_id("hot"), ReplicaRepo)
     independent = account(Run.new_id("independent"), ReplicaRepo)
+    assert :ok = Postgres.reserve(ledger, request("held", 10), @timeout)
     <<lock::signed-64, _::binary>> = ledger.scope
     key = {Ecto.Adapter.lookup_meta(ReplicaRepo).pid, lock}
     owner = self()
 
     locker =
       Task.async(fn ->
-        TestRepo.transact(fn ->
-          TestRepo.query!("SELECT pg_advisory_xact_lock($1::bigint)", [lock], log: false)
+        ReplicaRepo.transact(fn ->
+          ReplicaRepo.query!("SELECT pg_advisory_xact_lock($1::bigint)", [lock], log: false)
           send(owner, :account_locked)
-          receive do: (:unlock -> {:ok, :released})
+
+          receive do
+            :reserve_inside_transaction ->
+              reservation = Postgres.reserve(ledger, request("nested", 10), @timeout)
+              send(owner, {:nested_reservation, reservation})
+              agent = ExAgent.new(model: "test", spend_budget: budget(ledger))
+              send(owner, {:nested_run, ExAgent.run(agent, "same transaction")})
+              send(owner, {:nested_settlement, Budget.reconcile(budget(ledger), "held", 0.00002)})
+              receive do: (:unlock -> :ok)
+
+            :unlock ->
+              :ok
+          end
+
+          {:ok, :released}
         end)
       end)
 
@@ -197,6 +213,21 @@ defmodule ExAgent.SpendBudgetPostgresTest do
 
     try do
       wait_for_hot_queue(key, System.monotonic_time(:millisecond) + 2_000)
+      send(locker.pid, :reserve_inside_transaction)
+
+      assert_receive {:nested_reservation,
+                      {:error, {:accounting_unavailable, "cost", :budget_unavailable}}},
+                     1_000
+
+      assert_receive {:nested_run,
+                      {:error,
+                       %RunError{
+                         reason: {:accounting_unavailable, "cost", :budget_unavailable},
+                         partial: %{request_count: 0}
+                       }}},
+                     1_000
+
+      assert_receive {:nested_settlement, {:error, :result_unconfirmed}}, 1_000
 
       store = Store.scoped({Store.Postgres, ReplicaRepo}, Run.new_id("c7_under_budget_load"))
       config = continuation(store, "unrelated")
@@ -213,13 +244,68 @@ defmodule ExAgent.SpendBudgetPostgresTest do
       assert nil == Task.shutdown(List.last(writers), :brutal_kill)
     after
       send(locker.pid, :unlock)
-      assert {:ok, :released} = Task.await(locker, @timeout)
     end
 
+    assert {:ok, :released} = Task.await(locker, @timeout)
     assert Task.await_many(Enum.drop(writers, -1), @timeout) == List.duplicate(:ok, 7)
     assert {:ok, %{items: receipts, cursor: nil}} = Postgres.statement(ledger, [])
-    assert Enum.map(receipts, & &1.id) == for(index <- 1..7, do: "id-#{index}")
+    assert Enum.map(receipts, & &1.id) == ["held" | for(index <- 1..7, do: "id-#{index}")]
+    assert [%{id: "held", held_cents: 0.00001, charged_cents: nil} | _] = receipts
     assert :ok = Postgres.reserve(ledger, request("follow-up", 10), @timeout)
+  end
+
+  test "a sandbox owner can write again while other checkouts wait for its account lock" do
+    start_supervised!({ReplicaRepo, Keyword.put(TestRepo.config(), :pool, Sandbox)})
+    assert :ok = Sandbox.mode(ReplicaRepo, :manual)
+    assert :ok = Sandbox.checkout(ReplicaRepo)
+    ledger = account(Run.new_id("sandbox"), ReplicaRepo)
+    assert :ok = Postgres.reserve(ledger, request("first", 10), @timeout)
+    parent = self()
+
+    writers =
+      for index <- 1..2 do
+        Task.async(fn ->
+          assert :ok = Sandbox.checkout(ReplicaRepo)
+          %{rows: [[pid]]} = ReplicaRepo.query!("SELECT pg_backend_pid()", [], log: false)
+          send(parent, {:backend, self(), pid})
+
+          try do
+            Postgres.reserve(ledger, request("waiter-#{index}", 10), @timeout)
+          after
+            Sandbox.checkin(ReplicaRepo)
+          end
+        end)
+      end
+
+    try do
+      pids =
+        for %{pid: writer} <- writers do
+          assert_receive {:backend, ^writer, pid}, 2_000
+          pid
+        end
+
+      wait_for_advisory_locks(pids, System.monotonic_time(:millisecond) + 2_000)
+      assert :ok = Postgres.reserve(ledger, request("second", 10), 1_000)
+    after
+      Sandbox.checkin(ReplicaRepo)
+    end
+
+    assert Task.await_many(writers, @timeout) == [:ok, :ok]
+  end
+
+  defp wait_for_advisory_locks(pids, deadline) do
+    %{rows: [[waiting]]} =
+      TestRepo.query!(
+        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND pid = ANY($1)",
+        [pids],
+        log: false
+      )
+
+    if waiting != length(pids) do
+      assert System.monotonic_time(:millisecond) < deadline
+      Process.sleep(5)
+      wait_for_advisory_locks(pids, deadline)
+    end
   end
 
   defp wait_for_hot_queue(key, deadline) do

@@ -60,7 +60,7 @@ defmodule ExAgent.Continuation.Recovery do
   @model_options [:agent, :continuation, :catalog]
   @retry_options @model_options ++ [:idempotency_key, :accept_duplicate_risk]
   @claim_statuses [:claimed, :executing]
-  @ready_operations ~w(recover retry_effect reconcile reconcile_model reconcile_tool)
+  @ready_operations ~w(recover retry_effect reconcile reconcile_model reconcile_tool wake_timer)
   @counts %{applied: 0, replayed: 0, left: 0, rejected: 0}
 
   @doc """
@@ -80,10 +80,9 @@ defmodule ExAgent.Continuation.Recovery do
   idempotent by reference. A later pass can deliver the same ready revision
   again, including after a worker restart.
 
-  A timer that unlocks the run calls `:on_ready` only from the sweep that
-  receives the fresh CAS acknowledgement. A lost acknowledgement or worker
-  exit may leave a committed ready revision for the host to discover and
-  resume through its durable delivery path.
+  When an elapsed timer makes a run ready, the sweep with a fresh CAS
+  acknowledgement can attempt delivery. Later passes can authorize and
+  deliver that same ready revision from its timer receipt.
 
   Optional keys are the local atom `:name`, `:interval_ms` (default 5,000)
   and `:page_size` (1–100, default 50). The first page runs after the interval.

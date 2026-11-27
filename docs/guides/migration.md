@@ -157,12 +157,14 @@ Existing Store records are readable at format level 1.
 
 `mix exagent.catalog.lock` distinguishes missing configuration, invalid
 callback output and callback failures. Its diagnostic gives the exception
-type and message, omitting stack frames and runtime argument dumps.
+type and can show a bounded `ArgumentError` or `RuntimeError` message
+with nested argument strings redacted.
 [First deployment and lock refresh](#lock-durable-agent-definitions-before-deployment)
 
 A supervised pinned `MCP.Client` can use candidate `connect_on_start: true`
-to verify its catalogue during startup. Use the same reviewed lock and
-binding in the offline task and the live chat.
+to verify its catalogue during startup. An explicit `false` works without
+`:pinned`. Use the same reviewed lock and binding in the offline task and
+the live chat.
 [Generated chat recipe](recipes/framework-integrations.md#use-a-pinned-mcp-client-in-the-generated-chat)
 
 `Recovery.sweep/2` now counts a committed timer as `:applied` even when
@@ -242,10 +244,9 @@ to a new supplier. Timer calls reject `{:input, responses}` with
 Configure [Recovery](durability-and-approvals.md#supervise-recovery-for-a-namespace)
 for the namespace and authorize `:wake_timer` for its actor. The timer's
 CAS supplies a local `:not_executed` result. Authorize `:resume` separately
-to pass the newly ready revision to `:on_ready`. The callback is attempted
-once from a fresh acknowledgement. If delivery is interrupted, inspect the
-ready revision with `Continuation.get/2` before resuming it. Durable Jobs
-retain the same Oban delivery, expose the next time as `Job.retry_at` and
+to pass the ready revision to `:on_ready`. Later sweeps can deliver that same
+revision while it remains ready. Deduplicate by continuation reference.
+Durable Jobs retain the same Oban delivery, expose the next time as `Job.retry_at` and
 settle the timer on redelivery.
 
 Use `deferral_kind: :timer` and `:wake_at` for a passive Chat status. AG-UI
@@ -1573,8 +1574,9 @@ to finish running turns and confirm queued cancellations.
 
 Add `:wake_timer` to the system authorizer's owner-scoped operation guard.
 Copy the updated LiveView controls to display timer deadlines and disable
-sending while a continuation is paused. If replacing the base `Agents`
-scaffold, route LiveView input to `Agents.Chat.supply_input/4`.
+sending while a continuation is paused. Show pending approval or input
+in the paused turn's label before the timer wait. If replacing the base
+`Agents` scaffold, route LiveView input to `Agents.Chat.supply_input/4`.
 Keep existing migrations and deployed catalog entries. Configure Doctor
 with the same Repo and Store table used by the host.
 [Catalog upgrades](#lock-durable-agent-definitions-before-deployment) ·

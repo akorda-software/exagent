@@ -7,6 +7,8 @@ defmodule ExAgent.Mix.CatalogLock do
   alias ExAgent.Run.Config
 
   @path "priv/exagent/catalog.lock"
+  @redacted_message "[message redacted]"
+  @redaction_budget 4_096
 
   def check(app, path \\ @path, warn \\ nil) do
     with {:ok, lock} <- read(path),
@@ -132,39 +134,53 @@ defmodule ExAgent.Mix.CatalogLock do
     {:ok, apply(module, function, args)}
   rescue
     error ->
-      message = redact_argument_strings(callback_message(error), args)
-      {:error, {:callback_failed, error.__struct__, message}}
+      {:error, {:callback_failed, error.__struct__, callback_message(error, args)}}
   catch
     :exit, _ -> {:error, {:callback_failed, :exit, "the callback exited"}}
     :throw, _ -> {:error, {:callback_failed, :throw, "the callback threw a value"}}
   end
 
-  # Avoid blame and stack entries. Some standard messages inspect the rejected term.
-  defp callback_message(%FunctionClauseError{} = error),
-    do: Exception.message(%{error | args: nil, clauses: nil})
-
-  defp callback_message(%BadArityError{}), do: "a function was called with the wrong arity"
-
-  defp callback_message(%KeyError{} = error),
-    do: Exception.message(%{error | key: :redacted, term: nil})
-
-  defp callback_message(%Protocol.UndefinedError{} = error),
-    do: Exception.message(%{error | value: :redacted})
-
-  defp callback_message(%{term: _} = error),
-    do: Exception.message(%{error | term: :redacted})
-
-  defp callback_message(error), do: Exception.message(error)
-
-  defp redact_argument_strings(message, args) do
-    strings =
-      for arg <- args, is_binary(arg) and arg != "", pattern <- [arg, inspect(arg)], do: pattern
-
-    case strings do
-      [] -> message
-      values -> :binary.replace(message, values, "[redacted]", [:global])
+  # Formatting an exception may inspect arbitrary terms, including on failure
+  # of a custom message/1. Only read explicit text from known exception types.
+  defp callback_message(%{__struct__: type, message: message}, args)
+       when type in [ArgumentError, RuntimeError] and is_binary(message) and
+              byte_size(message) <= @redaction_budget do
+    case argument_strings(args, @redaction_budget, []) do
+      {_, []} -> message
+      {_, strings} -> :binary.replace(message, strings, "[redacted]", [:global])
+      :over_budget -> @redacted_message
     end
   end
+
+  defp callback_message(_, _), do: @redacted_message
+
+  defp argument_strings(_, remaining, _) when remaining <= 0, do: :over_budget
+
+  defp argument_strings([head | tail], remaining, strings) do
+    with {remaining, strings} <- argument_strings(head, remaining - 1, strings) do
+      argument_strings(tail, remaining, strings)
+    end
+  end
+
+  defp argument_strings(tuple, remaining, strings) when is_tuple(tuple) do
+    if tuple_size(tuple) < remaining,
+      do: argument_strings(Tuple.to_list(tuple), remaining - 1, strings),
+      else: :over_budget
+  end
+
+  defp argument_strings(map, remaining, strings) when is_map(map) do
+    if map_size(map) < remaining,
+      do: argument_strings(Map.to_list(map), remaining - 1, strings),
+      else: :over_budget
+  end
+
+  defp argument_strings(value, remaining, strings) when is_binary(value) and value != "" do
+    if byte_size(value) < remaining,
+      do: {remaining - byte_size(value), [value, inspect(value) | strings]},
+      else: :over_budget
+  end
+
+  defp argument_strings(_, remaining, strings), do: {remaining - 1, strings}
 
   defp start_req_llm do
     if Enum.any?(Application.started_applications(), &(elem(&1, 0) == :req_llm)),

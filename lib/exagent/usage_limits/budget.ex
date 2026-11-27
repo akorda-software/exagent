@@ -29,7 +29,7 @@ defmodule ExAgent.UsageLimits.Budget do
   alias ExAgent.Message.Usage
   alias ExAgent.Models.ReqLLM
   alias ExAgent.UsageLimits.Money
-  alias __MODULE__.Adapter
+  alias __MODULE__.{Adapter, Postgres}
 
   @label "UsageLimits.Budget"
   @max_amount 9_223_372_036_854_775_807
@@ -255,9 +255,12 @@ defmodule ExAgent.UsageLimits.Budget do
     request = %{id: id, request_id: request_id, amount: amount, labels: labels}
 
     reply =
-      invoke(operation_deadline(config, deadline), @unavailable, fn timeout ->
-        adapter.reserve(handle, request, timeout)
-      end)
+      invoke(
+        operation_deadline(config, deadline),
+        @unavailable,
+        &adapter.reserve(handle, request, &1),
+        config.adapter
+      )
 
     case reply do
       :ok ->
@@ -382,8 +385,8 @@ defmodule ExAgent.UsageLimits.Budget do
     :exit, _ -> :ok
   end
 
-  defp submit(%{adapter: {adapter, handle}}, id, outcome, deadline) do
-    invoke(deadline, @unconfirmed, fn timeout -> adapter.settle(handle, id, outcome, timeout) end)
+  defp submit(%{adapter: {adapter, handle} = backend}, id, outcome, deadline) do
+    invoke(deadline, @unconfirmed, &adapter.settle(handle, id, outcome, &1), backend)
   end
 
   defp report_settlement(permit, outcome) do
@@ -500,8 +503,8 @@ defmodule ExAgent.UsageLimits.Budget do
   defp expired?(nil), do: false
   defp expired?(deadline), do: CallTimeout.remaining(deadline) == 0
 
-  defp invoke(deadline, failure, callback) do
-    if CallTimeout.remaining(deadline) > 0 do
+  defp invoke(deadline, failure, callback, write_backend \\ nil) do
+    if CallTimeout.remaining(deadline) > 0 and not in_caller_transaction?(write_backend) do
       task =
         RuntimeTask.start(fn ->
           case CallTimeout.remaining(deadline) do
@@ -529,6 +532,14 @@ defmodule ExAgent.UsageLimits.Budget do
   catch
     :exit, _ -> failure
   end
+
+  # Ecto tracks transactions in the owning process. A task would see a free
+  # Repo even while its caller holds the account lock. The dynamic call keeps
+  # the module compilable when Ecto (and so the PostgreSQL adapter) is absent.
+  defp in_caller_transaction?({adapter, handle}) when adapter == Postgres,
+    do: apply(adapter, :in_transaction?, [handle])
+
+  defp in_caller_transaction?(_), do: false
 
   defp safe_call(callback, timeout, failure) do
     callback.(timeout)

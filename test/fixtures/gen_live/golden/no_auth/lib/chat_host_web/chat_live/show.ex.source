@@ -308,8 +308,16 @@ defmodule ChatHostWeb.ChatLive.Show do
     do: if(awaiting_continuation?(view), do: "Waiting for the pending turn", else: "Queued")
 
   defp turn_status(:running, _, _), do: "Running"
-  defp turn_status(:paused, _view, [_ | _]), do: "Waiting for timer"
-  defp turn_status(:paused, _, _), do: "Awaiting review or resume"
+
+  defp turn_status(:paused, view, timers) do
+    cond do
+      view.approvals != [] -> "Awaiting review"
+      Enum.any?(view.deferrals, &(&1.kind == :input)) -> "Awaiting input"
+      timers != [] -> "Waiting for timer"
+      true -> "Awaiting review or resume"
+    end
+  end
+
   defp turn_status(:blocked, _, _), do: "Blocked"
   defp turn_status(:cancellation_unconfirmed, _, _), do: "Cancellation unconfirmed"
 
