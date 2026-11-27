@@ -56,6 +56,7 @@ defmodule ExAgent.InstallTest do
       assert show =~ "Server.abort_run("
       assert show =~ "delivery: :demand"
       assert show =~ "Server.ack_events(pid, notice, cursor)"
+      assert show =~ "This conversation family has reached its limit of 64 branches."
       refute show =~ "PubSub.subscribe"
       refute show =~ "Server.history("
       refute show =~ "Server.events_since("

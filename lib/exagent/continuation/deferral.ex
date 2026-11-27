@@ -6,7 +6,21 @@ defmodule ExAgent.Continuation.Deferral do
   alias ExAgent.Continuation.Frame
   alias ExAgent.MCP.Input
   alias ExAgent.Message.Part.ToolReturn
-  alias ExAgent.Retention
+  alias ExAgent.{Retention, Store, Tool}
+
+  def preflight_tools(store, tools) do
+    if Enum.any?(tools, & &1.requires_deferral),
+      do: preflight_timer_schema(store),
+      else: :ok
+  end
+
+  def preflight_tool(store, %Tool{requires_deferral: true}), do: preflight_timer_schema(store)
+  def preflight_tool(_, _), do: :ok
+
+  defp preflight_timer_schema(%Store.Scope{store: {Store.Postgres, config}}),
+    do: Store.protect(fn -> Store.Postgres.check_timer_schema(config) end, :save)
+
+  defp preflight_timer_schema(_), do: :ok
 
   @doc false
   # Open deferrals of a pending execution, in effect-ID order.

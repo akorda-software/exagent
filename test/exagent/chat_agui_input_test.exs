@@ -212,6 +212,115 @@ defmodule ExAgent.Chat.AGUI.InputTest do
     assert {:ok, %{deferrals: []}} = Reader.approvals(server, chat)
   end
 
+  test "decides an approval while a timer and a host-owned external result remain pending" do
+    approve = Tool.new(name: "check", requires_approval: true, call: fn _, _ -> "approved" end)
+
+    timer =
+      Tool.new(
+        name: "wait",
+        requires_deferral: true,
+        call: fn _, _ ->
+          {:defer, %{}, kind: :timer, wake_at: System.system_time(:millisecond) + 60_000}
+        end
+      )
+
+    external =
+      Tool.new(name: "external", requires_deferral: true, call: fn _, _ -> {:defer, %{}} end)
+
+    calls =
+      Enum.map(
+        [approve, timer, external],
+        &%ToolCall{tool_name: &1.name, tool_call_id: &1.name, args: %{}}
+      )
+
+    agent =
+      ExAgent.new(
+        model: %Test{script: [{:tool_calls, calls}, "Done"]},
+        tools: [approve, timer, external]
+      )
+
+    start_supervised!({Store.ETS, name: __MODULE__})
+    store = Store.scoped({Store.ETS, __MODULE__}, "tenant")
+    continuation = MCPInputFixture.options(store, :ephemeral, "conversation")[:continuation]
+
+    server =
+      start_supervised!(
+        {Server,
+         agent: agent,
+         agent_id: "conversation",
+         namespace: "tenant",
+         store: store,
+         continuation: Map.drop(continuation, [:id, :store])}
+      )
+
+    assert {:ok, %{status: :paused, run_id: run_id}} = Server.chat(server, "Start")
+    assert {:ok, pending} = Server.pending(server)
+    assert [approval] = Enum.filter(pending, &is_struct(&1, ApprovalRequest))
+    assert [timer_call] = Enum.filter(pending, &match?(%DeferredCall{kind: :timer}, &1))
+    assert Enum.any?(pending, &match?(%DeferredCall{kind: :external}, &1))
+
+    binding =
+      Map.put(@binding, :resume, %{
+        id: approval.id,
+        namespace: approval.namespace,
+        record_id: approval.record_id,
+        revision: approval.revision,
+        pending: pending
+      })
+
+    answer = %{
+      "interruptId" => approval.approval_id,
+      "status" => "resolved",
+      "payload" => %{"approved" => true}
+    }
+
+    assert {:ok, %{message: nil, commands: [{:decide, ^approval, :approve}]}} =
+             Input.decode(Map.put(@wire, "resume", [answer]), binding)
+
+    timer_answer = %{"interruptId" => timer_call.deferral_id, "status" => "cancelled"}
+
+    assert {:error, :invalid_resume} =
+             Input.decode(Map.put(@wire, "resume", [answer, timer_answer]), binding)
+
+    stale =
+      Enum.map(pending, fn item ->
+        if item == timer_call, do: %{item | revision: item.revision - 1}, else: item
+      end)
+
+    assert {:error, :invalid_resume} =
+             Input.decode(
+               Map.put(@wire, "resume", [answer]),
+               put_in(binding.resume.pending, stale)
+             )
+
+    auth = [actor: :host, authorize: fn :host, _, _ -> {:ok, "host"} end]
+
+    assert {:ok, %{status: :pending, continuation: nil}} =
+             Server.decide(server, approval, :approve, auth)
+
+    assert {:ok, remaining} = Server.pending(server)
+    assert [timer_call] = Enum.filter(remaining, &match?(%DeferredCall{kind: :timer}, &1))
+    assert [external_call] = Enum.filter(remaining, &match?(%DeferredCall{kind: :external}, &1))
+
+    assert {:ok, %{status: :pending}} =
+             Server.supply_result(
+               server,
+               timer_call,
+               {:succeeded, "early"},
+               [tool: timer] ++ auth
+             )
+
+    assert {:ok, %{continuation: reference}} =
+             Server.supply_result(
+               server,
+               external_call,
+               {:succeeded, "ready"},
+               [tool: external] ++ auth
+             )
+
+    assert {:ok, %{output: "Done", run_id: ^run_id}} = Server.resume(server, reference)
+  end
+
   test "SSE transport encodes complete JSON frames and protocol headers" do
     assert {"content-type", "text/event-stream"} in AGUI.headers()
     assert AGUI.sse([]) == []

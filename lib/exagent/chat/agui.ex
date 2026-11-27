@@ -31,7 +31,9 @@ defmodule ExAgent.Chat.AGUI do
   `"input_required"` interrupt reason and the `exagent.input` event with
   item identifiers. Read forms from the authorized Server.
   Timer deferrals use `"timer_wait"` and the `exagent.timer` event, whose
-  items also carry the UTC millisecond `"wakeAt"`.
+  items also carry the UTC millisecond `"wakeAt"`. Display these waits as
+  status. Recovery or the host settles them independently of client answers
+  accepted by `ExAgent.Chat.AGUI.Input.decode/2`.
 
   On resume, initialize a new encoder with the same Server run ID. Each
   encoder generates a fresh AG-UI run ID by default. Read after the previous

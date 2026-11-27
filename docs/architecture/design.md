@@ -178,7 +178,7 @@ compatibilidad abarca también la semántica y los formatos documentados.
 | Clasificación | — | `Verdict`, `Classifier`, `Classifier.Error`, `Classifier.NxServing`, `Classifier.ReqLLM`, `Classifier.Result` |
 | Media | — | `Media`, `Media.Error`, `Media.Image`, `Media.Images`, `Media.OCR`, `Media.Speech`, `Media.Transcription` |
 | Embeddings y rerank | — | `Embeddings`, `Embeddings.Embedding`, `Embeddings.Reranking`, `Embeddings.Error` |
-| Runtime y eventos | `Server`, `Server.Snapshot`, `AgentSupervisor`, `Conversations`, `Conversations.Registry`, `Runtime`, `PubSub`, `PubSub.Local`, `PubSub.None`, `PubSub.Phoenix`, `Event`, `Telemetry` | `Steering`, `Server.steer_run/3`, `Conversations.fork/3`, `Server.regenerate/2`, `Server.regeneration_target/2` |
+| Runtime y eventos | `Server`, `Server.Snapshot`, `AgentSupervisor`, `Conversations`, `Conversations.Registry`, `Runtime`, `PubSub`, `PubSub.Local`, `PubSub.None`, `PubSub.Phoenix`, `Event`, `Telemetry` | `Steering`, `Server.steer_run/3`, `Conversations.fork/3`, `Conversations.discard_fork/2`, `Server.regenerate/2`, `Server.regeneration_target/2` |
 | Chat y transportes | — | `Chat`, `Chat.Reader`, `Chat.SSE`, `Chat.AISDK`, `Chat.AGUI`, `Chat.AGUI.Input`, `Chat.InputForm` |
 | Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy`, `Session.TurnPolicy.Initiative`, `Session.TurnPolicy.RoundRobin`, `Session.TurnPolicy.SupervisorPolicy`, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
 | Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`, `Jobs.Durable.recovery/2`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Catalog`, `Store.ContractCase`, `Store.agent_key_in_namespace?/2`, `Store.retention_subject/3`, `Store.Postgres.check_recovery_schema/1`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Continuation.adopt/4`, `Continuation.census/2`, `Continuation.reconcile_tool/4`, `Jobs.Durable.definition/1`, `Jobs.Durable.delivery_queue/2`, `Retention` |
@@ -208,7 +208,7 @@ Variantes candidatas dentro de contratos estables:
 | Catálogo MCP fijado | `:pinned` y `:on_drift` en `MCP.Client`, la comprobación de `reconnect/1`, el diagnóstico `:mcp_catalogue_drift`, su evento y `--check-mcp-lock` de Doctor. |
 
 | Pausas de entrada | `:on_input` en las opciones de run y `deferral_kind` en las diferidas del evento `:approval_requested`. |
-| Esperas temporizadas | El retorno `{:defer, meta, kind: :timer, wake_at: utc_ms}`, el error `:timer_due`, la proyección del plazo en eventos y `Jobs.Job.retry_at` para trabajos en espera. |
+| Esperas temporizadas | El retorno `{:defer, meta, kind: :timer, wake_at: utc_ms}`, los errores `:timer_due` y `{:invalid_result, :input_not_supported}`, la proyección del plazo en eventos y `Jobs.Job.retry_at` para trabajos en espera. |
 
 | Evolución del Store | Los diagnósticos de nivel de escritura y de lector, y las filas `store.migration` y `store.format` de Doctor. |
 
@@ -829,6 +829,9 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 
 **Decisiones vigentes.**
 - JSV como validador privado: sus structs y errores no son contrato. Un validador propio dejaría semánticas incompletas.
+- El comparador `:command` valida secuencias literales de argv. Las
+  cadenas separan palabras con espacio o tabulador ASCII. Los espacios
+  Unicode y separadores invisibles U+200B y U+FEFF invalidan el operando.
 - Ecto es la única autoridad de salida estructurada. El esquema se refleja de un changeset con atributos vacíos: optional → `anyOf` con null (salvo `embeds_many`), Ecto.Enum → valores de almacenamiento, inclusión y exclusión solo si son representables en JSON, la cota más estricta, los umbrales Decimal quedan en el changeset y fechas → `date`/`date-time`. No se añade un segundo sistema de esquemas.
 - `output_mode: :tool` por defecto. `:native` es explícito, con `strict:false` y un esquema sin refs. `:prompted` es explícito y pide el JSON con una instrucción de la petición. Sin fallback entre modos.
 - Un único presupuesto `output_retries` por run, sin reinicio, compartido por esquema, validadores, respuesta vacía o sin `final_result` y JSON native o prompted inválido. `max_retries` es por tool.
@@ -1482,7 +1485,10 @@ Una bifurcación selecciona un ID de run raíz en el historial confirmado
 del Store. Conserva el prefijo hasta la frontera cerrada, las filas de
 presentación aceptadas y los resultados de tools. Un lote abierto o
 evidencia C7 abierta dentro del prefijo impide la copia. Una pausa
-posterior al corte permanece con su dueño. La clasificación de Summary
+posterior al corte permanece con su dueño. Sin C7, los retornos
+`:unknown` de turnos anteriores a uno asentado se conservan como
+historial. En el turno seleccionado siguen impidiendo bifurcar.
+La clasificación de Summary
 identifica el razonamiento que podría depender del contexto. La copia
 retira esos bloques y sus huellas, y conserva el sobre de tool calls y
 las firmas por parte que Gemini necesita para intercambios cerrados.
@@ -1491,7 +1497,8 @@ Regenerar conserva el prefijo anterior al turno de usuario seleccionado.
 El dueño nuevo recibe el prompt original o la edición y lo admite con
 `send_message/3`. La aplicación autoriza la operación, conserva el ID
 de destino y puede reconciliar su nuevo recibo de admisión. LiveView
-ofrece regenerar y editar el último mensaje de texto. `Chat.AISDK`
+ofrece regenerar y editar el último mensaje de texto y muestra
+el aviso de `:fork_limit`. `Chat.AISDK`
 acepta la petición `regenerate-message` y codifica el nuevo run desde
 el dueño de la rama.
 
@@ -1526,9 +1533,11 @@ intento con un interrupt nativo. Una petición de entrada lleva
 `Chat.AGUI.headers/0` y `sse/1` preparan la respuesta de transporte.
 `Chat.AGUI.Input` verifica el hilo y el intento contra datos del host,
 recoge el último mensaje de usuario o vincula cada respuesta de `resume`
-a una petición de la misma bandeja C7. El host verifica la identidad y
-aplica las operaciones de la revisión autorizada. Las tools de frontend
-declaradas por el host se aparcan como diferidas externas. El host decide
+a una petición de la misma bandeja C7. Exige una respuesta por aprobación,
+entrada o tool de frontend declarada. Los timers y las otras diferidas
+externas se resuelven por el host o Recovery. El host verifica la identidad
+y aplica las operaciones de la revisión autorizada. Las tools de frontend
+se aparcan como diferidas externas. El host decide
 qué datos de aplicación del cliente recibe mediante una lista explícita.
 [Receta Phoenix](../guides/recipes/framework-integrations.md#serve-ag-ui-from-phoenix)
 
@@ -2230,9 +2239,11 @@ sin evidencia quedan en bandeja. Una política del host también puede
 aportar evidencia de modelo. Su referencia y función se construyen juntas
 con `Recovery.Policy.new/2`. Las mutaciones usan los comandos y recibos C7.
 
-*Esperas temporizadas.* Una tool Frame3 raíz puede confirmar un retorno
-`{:defer, meta, kind: :timer, wake_at: utc_ms}`. El plazo forma parte de la
-huella de la diferida. El índice ETS y el índice parcial de PostgreSQL
+*Esperas temporizadas.* Una tool Frame3 raíz declarada con
+`requires_deferral: true` puede confirmar un retorno
+`{:defer, meta, kind: :timer, wake_at: utc_ms}`. Las opciones aceptan ambos
+órdenes. El plazo forma parte de la huella de la diferida. El índice ETS y
+el índice parcial de PostgreSQL
 proyectan la primera fecha de cada bandeja. El Store lee la hora y compara
 el plazo dentro del CAS de suministro y de vencimiento. `supply_result/4`
 acepta un resultado nuevo antes del plazo. El comando autorizado
@@ -2244,6 +2255,11 @@ Una caída entre el acuse y el aviso deja recuperable la revisión lista.
 Jobs conserva la entrega Oban y la programa para el próximo plazo o
 caducidad. El borrado de un sujeto elimina las esperas locales y su entrada
 del índice. El inventario muestra ID, tipo y plazo.
+PostgreSQL comprueba SQL 7 antes de abrir la ejecución con tools diferibles
+y vuelve a comprobarlo antes de su despacho. La bajada unificada de v3
+cerca las tablas y se rechaza mientras exista un timer pendiente. Si falta
+el índice, Doctor señala las esperas y Recovery informa del esquema pendiente
+en la página y sigue visitando los otros candidatos.
 
 *Despliegue con continuaciones abiertas.* `Catalog.resolve/2` liga cada
 referencia de definición a un agente, su binding y sus tools de consulta.
@@ -2845,6 +2861,12 @@ PostgreSQL y ETS conservan esos datos en el nivel de formato 1. La primera
 creación C7 de una rama sustituye el snapshot inicial con un CAS ligado
 a su contenido. El diario, los recibos y el uso de la rama comienzan con
 su propio run. Inventario incluye los IDs de conversación conservados.
+Al alcanzar 64 ramas, bifurcar o regenerar devuelve `:fork_limit`.
+`Conversations.discard_fork/2` retira un snapshot inicial siempre que
+carezca de dueño y admisiones y la familia conserve sus referencias.
+El Store comprueba y retira el vínculo bajo su cerco de retención y
+sella solo ese ID. Una regeneración rechazada aplica la misma operación
+cuando hay constancia de que la rama inicial sigue siendo la creada.
 El borrado drena también los dueños de las ramas y mantiene la evidencia
 de toda la familia si algún miembro tiene un efecto retenido. Tras
 borrar, las lápidas guardan huellas y una generación. Los IDs se pueden
@@ -3826,6 +3848,37 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-27 — Correcciones de QA-w31a
+
+AG-UI verificaba toda la bandeja y exigía una respuesta hasta para los timers.
+Ahora valida toda la bandeja y exige exactamente las respuestas que el
+cliente puede enviar. Recovery y las señales del host cierran los otros
+elementos por sus operaciones C7 autorizadas.
+
+La regeneración comprueba el gestor de destino antes de crear la rama.
+Una negativa confirmada permite descartar un snapshot inicial por generación
+si la familia conserva otra copia de sus referencias. Se puede liberar ese
+cupo explícitamente. La operación sella el ID descartado y el resto de la
+familia sigue accesible. La UI identifica el agotamiento de las 64 plazas.
+Un prefijo asentado sin C7 puede copiar la evidencia `:unknown` de un turno
+anterior. La bifurcación conserva esa evidencia histórica y los cercos C7
+de efectos abiertos.
+
+Los timers requieren una declaración de tool diferible. PostgreSQL comprueba
+el índice SQL 7 antes del despacho y antes de publicar un timer abierto.
+`Migration.down/1` rechaza retirar el índice mientras haya esperas.
+La comprobación de Doctor y los avisos del barrido detectan un índice
+ausente con timers abiertos. La bajada a v1 requiere sustituir primero el
+escritor Budget de 3.0. Se documentan ambos órdenes de las opciones del
+timer y el error para una respuesta de formulario aplicada a una espera.
+
+`:command` rechaza espacios y separadores ambiguos en cadenas y argv.
+La guía alinea la invocación con el argv validado. Estas correcciones usan
+el formato 1 y los esquemas existentes. Las regresiones cubren los cuatro
+límites de autorización, retención, esquema y argumentos con un modelo
+determinista y PostgreSQL privado.
+[Migración](../guides/migration.md#apply-the-wave-31-qa-fixes)
 
 ### 2026-11-27 — Cierre de la ventana 3.0
 

@@ -731,10 +731,33 @@ defmodule ExAgent.Store.ETS do
       ])
 
       update_header(headers, {:agent, target}, seed.revision)
-      {:ok, {receipt, prompt}}
+      {:ok, {receipt, prompt, Forks.generation(family)}}
     else
       {:error, _} = error -> error
       _ -> {:error, :destination_exists}
+    end
+  end
+
+  defp retain_subject(
+         table,
+         headers,
+         {namespace, :agent, _} = key,
+         {:agent, id} = physical,
+         {:discard_fork, generation}
+       ) do
+    with {:ok, {root, raw}} <- subject_marker(table, id),
+         :ok <- Subject.allow(marker_phase(Forks.marker(raw)), :fork),
+         {:ok, remaining} <- Forks.remove(raw, id, generation),
+         true <- is_nil(lookup(table, {:admission, id})) or {:error, :fork_in_use},
+         documents = Forks.documents(namespace, root, raw),
+         :ok <-
+           Fork.check_unused_seed(lookup(table, physical), key, physical, documents, fn member ->
+             {:ok, lookup(table, member)}
+           end) do
+      :ets.insert(table, [{marker_key(id), :sealed}, {marker_key(root), remaining}])
+      :ets.delete(table, physical)
+      update_header(headers, physical, nil)
+      {:ok, :sealed}
     end
   end
 

@@ -5,7 +5,7 @@ defmodule ExAgent.Server.Fork do
   alias ExAgent.Compaction.Projection
   alias ExAgent.Continuation.{Deferral, GuardrailEvidence, Record, Retry, Storage}
   alias ExAgent.Message.{Part, Request, Response, Usage}
-  alias ExAgent.Retention.Subject
+  alias ExAgent.Retention.{Inventory, Subject}
   alias ExAgent.Server.Snapshot
   alias ExAgent.Store.Scope
 
@@ -29,6 +29,48 @@ defmodule ExAgent.Server.Fork do
 
   def create(_, _, _, _), do: {:error, :unsupported_store_capability}
 
+  def discard(%Scope{store: {module, _}, namespace: namespace} = store, id, generation)
+      when module in [Store.ETS, Store.Postgres] do
+    with :ok <- RuntimeIdentity.validate(namespace, id),
+         [] <- ExAgent.Runtime.Index.retention_owners(:agent, namespace, id),
+         {:ok, :sealed} <- Subject.access(store, id, {:discard_fork, generation}) do
+      :ok
+    else
+      [_ | _] -> {:error, :fork_in_use}
+      error -> error
+    end
+  end
+
+  def discard(_, _, _), do: {:error, :unsupported_store_capability}
+
+  # A seed can be discarded only while an independent copy of every inherited
+  # inventory entry is still present in its retention family.
+  def check_unused_seed(bytes, key, {_, id} = physical, documents, read) do
+    case Subject.read(bytes, key, id) do
+      {:ok, %Snapshot{revision: 1, metadata: %{"forked_from" => _}} = snapshot} ->
+        remaining = Enum.reject(documents, &(elem(&1, 1) == physical))
+        retained_references(Inventory.entries(snapshot), remaining, read)
+
+      {:ok, _} ->
+        {:error, :fork_in_use}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp retained_references([], _, _), do: :ok
+  defp retained_references(_, [], _), do: {:error, :fork_retained_references}
+
+  defp retained_references(entries, [{key, {_, id} = physical} | rest], read) do
+    with {:ok, bytes} <- read.(physical),
+         {:ok, retained} <- Subject.read_inventory(bytes, key, id) do
+      retained = MapSet.new(retained)
+      missing = Enum.reject(entries, &MapSet.member?(retained, &1))
+      retained_references(missing, rest, read)
+    end
+  end
+
   def target(history) do
     case choose_turn(turn_starts(history), {:before, :last_user}) do
       %{id: id, input: %Part.User{content: content}} when is_binary(id) ->
@@ -44,7 +86,7 @@ defmodule ExAgent.Server.Fork do
     with {:ok, source} when not is_nil(source) <- Subject.read(bytes, key, physical),
          {:ok, snapshot, messages, execution} <- source(source, key),
          {:ok, turn, before, through} <- select(messages, cut),
-         :ok <- closed(through, turn, snapshot, execution),
+         :ok <- closed(through, before, turn, snapshot, execution),
          {:ok, prompt} <- prompt(turn.input, cut),
          history = if(match?({:after, _}, cut), do: through, else: before),
          {history, rows} <- retire_reasoning(history, snapshot.accepted_rows || []),
@@ -134,9 +176,9 @@ defmodule ExAgent.Server.Fork do
     end
   end
 
-  defp closed(history, turn, snapshot, execution) do
+  defp closed(history, before, turn, snapshot, execution) do
     with :ok <- closed_effects(history, turn, execution),
-         true <- not Enum.any?(history, &open_return?/1) or {:error, :open_effects},
+         :ok <- closed_returns(history, before, execution),
          true <- Retention.executable?(history) or {:error, :omitted_payload_history},
          {:ok, _} <- Projection.groups(history) do
       terminal? =
@@ -157,14 +199,21 @@ defmodule ExAgent.Server.Fork do
     end
   end
 
-  defp open_return?(%Request{parts: parts}) do
-    Enum.any?(
-      parts,
-      &match?(%Part.ToolReturn{status: status} when status in [:deferred, :unknown], &1)
-    )
+  defp closed_returns(history, before, execution) do
+    # Earlier failed turns in a snapshot have no journal that can replay or
+    # reconcile their historical returns. The selected turn must still be settled.
+    unknown_scope = if is_nil(execution), do: Enum.drop(history, length(before)), else: history
+
+    if Enum.any?(history, &return_status?(&1, :deferred)) or
+         Enum.any?(unknown_scope, &return_status?(&1, :unknown)),
+       do: {:error, :open_effects},
+       else: :ok
   end
 
-  defp open_return?(_), do: false
+  defp return_status?(%Request{parts: parts}, status),
+    do: Enum.any?(parts, &match?(%Part.ToolReturn{status: ^status}, &1))
+
+  defp return_status?(_, _), do: false
 
   defp match_response?(%Response{payload_omitted: nil, finish_reason: finish} = response)
        when finish in [:stop, nil],

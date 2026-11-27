@@ -2,6 +2,7 @@ defmodule ExAgent.Store.Postgres.Retention do
   @moduledoc false
   alias ExAgent.Retention.{Forks, Subject}
   alias ExAgent.RuntimeIdentity
+  alias ExAgent.Server.Fork
   alias ExAgent.Store.Postgres.Leases
 
   @now "floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint"
@@ -16,6 +17,29 @@ defmodule ExAgent.Store.Postgres.Retention do
            do: Subject.allow(phase, operation)
     else
       :ok
+    end
+  end
+
+  def discard_fork(db, {namespace, :agent, _} = key, {:agent, id} = physical, generation, read) do
+    with {:ok, {root, raw, phase}} <- resolved(db, id, " FOR UPDATE"),
+         :ok <- Subject.allow(phase, :fork),
+         {:ok, remaining} <- Forks.remove(raw, id, generation),
+         :ok <- unused_admission(db, id),
+         {:ok, bytes} <- read.(physical),
+         documents = Forks.documents(namespace, root, raw),
+         :ok <- Fork.check_unused_seed(bytes, key, physical, documents, read),
+         :ok <- erase_rows(db, physical, :deleted),
+         :ok <- maybe_put_marker(db, id, nil, :sealed),
+         :ok <- maybe_put_marker(db, root, raw, remaining) do
+      {:ok, :sealed}
+    end
+  end
+
+  defp unused_admission({_, table, _} = db, id) do
+    case query(db, "SELECT 1 FROM #{table} WHERE key = $1", ["admission:" <> id]) do
+      {:ok, %{rows: []}} -> :ok
+      {:ok, _} -> {:error, :fork_in_use}
+      {:error, _} = error -> error
     end
   end
 
@@ -107,7 +131,7 @@ defmodule ExAgent.Store.Postgres.Retention do
          {:ok, family} <- Forks.add(raw, root, target),
          :ok <- maybe_put_marker(db, target, target_raw, Forks.link(family)),
          :ok <- maybe_put_marker(db, root, raw, family) do
-      :ok
+      {:ok, Forks.generation(family)}
     end
   end
 

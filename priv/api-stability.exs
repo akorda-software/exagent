@@ -444,7 +444,8 @@
           [
             stability: :stable,
             arities: [4],
-            candidate_variants: [:mcp_input_required, :mcp_input_responses, :timer_due]
+            candidate_variants: [:mcp_input_required, :mcp_input_responses, :timer_due,
+             :timer_input_not_supported]
           ]},
          {:type, :admin_reply, 0, [stability: :stable]},
          {:type, :continuation_reference, 0, [stability: :stable]},
@@ -491,9 +492,16 @@
        api: [
          {:function, :call, 4, [stability: :stable, arities: [3, 4]]},
          {:function, :child_spec, 1, [stability: :stable, arities: [1]]},
+         {:function, :discard_fork, 2,
+          [
+            stability: :candidate,
+            arities: [2],
+            candidate_variants: [:fork_in_use, :fork_retained_references]
+          ]},
          {:function, :drain, 2, [stability: :stable, arities: [1, 2]]},
          {:function, :ensure, 3, [stability: :stable, arities: [2, 3]]},
-         {:function, :fork, 3, [stability: :candidate, arities: [3]]},
+         {:function, :fork, 3,
+          [stability: :candidate, arities: [3], candidate_variants: [:fork_limit]]},
          {:function, :start_link, 1, [stability: :stable, arities: [1]]},
          {:function, :stop, 3, [stability: :stable, arities: [2, 3]]},
          {:function, :via, 2, [stability: :stable, arities: [2]]},
@@ -1588,7 +1596,8 @@
          {:function, :new_admission_key, 1, [stability: :stable, arities: [0, 1]]},
          {:function, :pending, 2, [stability: :stable, arities: [1, 2]]},
          {:function, :receipt, 3, [stability: :stable, arities: [2, 3]]},
-         {:function, :regenerate, 2, [stability: :candidate, arities: [2]]},
+         {:function, :regenerate, 2,
+          [stability: :candidate, arities: [2], candidate_variants: [:fork_limit]]},
          {:function, :regeneration_target, 2, [stability: :candidate, arities: [1, 2]]},
          {:function, :reset, 2, [stability: :stable, arities: [1, 2]]},
          {:function, :resume, 3,

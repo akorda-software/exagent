@@ -94,6 +94,7 @@ defmodule ExAgent.DurableJobsTest do
         Tool.new(
           name: "count",
           takes_ctx: false,
+          requires_deferral: mode == :timer,
           parameters_json_schema: %{"type" => "object", "properties" => %{}},
           result_schema: if(mode == :schema_tool, do: %{"type" => "integer"}),
           call: fn _ ->

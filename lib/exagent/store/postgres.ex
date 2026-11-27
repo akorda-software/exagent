@@ -68,7 +68,7 @@ defmodule ExAgent.Store.Postgres do
 
   alias ExAgent.Server.{Admission, Fork, Snapshot}
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
-  alias ExAgent.Continuation.{Lease, Record, RunHeader, Storage, Transition}
+  alias ExAgent.Continuation.{Deferral, Lease, Record, RunHeader, Storage, Transition}
   alias ExAgent.Retention.{Forks, Subject}
   alias ExAgent.RuntimeIdentity
   alias ExAgent.Store.Postgres.{Admissions, Leases, Retention, Segments}
@@ -658,6 +658,14 @@ defmodule ExAgent.Store.Postgres do
 
           {:fork, destination, cut} ->
             fork_document(db, key, physical, destination, cut)
+
+          {:discard_fork, generation} ->
+            Retention.discard_fork(db, key, physical, generation, fn member ->
+              case load_document(db, Storage.physical(member)) do
+                {:error, :not_found} -> {:ok, nil}
+                result -> result
+              end
+            end)
         end
       end)
     end
@@ -666,7 +674,7 @@ defmodule ExAgent.Store.Postgres do
   defp fork_document(db, {namespace, :agent, _} = key, {:agent, id} = source, destination, cut) do
     with {:ok, target} <- RuntimeIdentity.key(namespace, :agent, destination),
          :ok <- fork_destination(db, target),
-         :ok <- Retention.reserve_fork(db, id, target),
+         {:ok, generation} <- Retention.reserve_fork(db, id, target),
          :ok <- fork_destination(db, target),
          {:ok, {bytes, _}} <- lock_document(db, Storage.physical(source)),
          {:ok, seed, receipt, prompt} <- Fork.build(bytes, key, id, destination, cut),
@@ -674,7 +682,7 @@ defmodule ExAgent.Store.Postgres do
          :ok <- ExAgent.Retention.check_bytes(byte_size(binary), Record.max_bytes(), :history),
          {:ok, true} <- insert_document(db, agent_key(target), binary),
          :ok <- maybe_fragment_seed(db, target, seed.revision, binary) do
-      {:ok, {receipt, prompt}}
+      {:ok, {receipt, prompt, generation}}
     else
       {:ok, false} -> {:error, :destination_exists}
       {:error, _} = error -> error
@@ -961,7 +969,7 @@ defmodule ExAgent.Store.Postgres do
           insert_record(db, physical, key, expected, command, binary)
 
         true ->
-          with :ok <- timer_write_schema(repo, table, command),
+          with :ok <- timer_write_schema(repo, table, command, current, result.record),
                {:ok, result} <- write_record(db, physical, refs, result, binary),
                :ok <- sync_lease(db, physical, result.record, lease?, command["operation"]) do
             {:ok, result}
@@ -970,13 +978,32 @@ defmodule ExAgent.Store.Postgres do
     end
   end
 
-  defp timer_write_schema(repo, table, %{
-         "operation" => "outcome",
-         "payload" => %{"outcome" => %{"data" => %{"deferral_version" => 1, "kind" => "timer"}}}
-       }),
+  defp timer_write_schema(
+         repo,
+         table,
+         %{
+           "operation" => "outcome",
+           "payload" => %{"outcome" => %{"data" => %{"deferral_version" => 1, "kind" => "timer"}}}
+         },
+         _,
+         _
+       ),
        do: RecoveryScan.check_timer_schema(repo, table)
 
-  defp timer_write_schema(_, _, _), do: :ok
+  # Recovery and reconciliation can open the inbox after a timer's outcome
+  # was recorded. Check the index again when publishing that horizon.
+  defp timer_write_schema(
+         _repo,
+         _table,
+         _command,
+         %Record.Checked{record: %{"execution" => %{"state" => "pending"}}},
+         _record
+       ),
+       do: :ok
+
+  defp timer_write_schema(repo, table, _command, _current, %{"execution" => execution}) do
+    if Deferral.next_timer(execution), do: RecoveryScan.check_timer_schema(repo, table), else: :ok
+  end
 
   defp sync_lease({repo, table, _}, physical, record, _, "claim"),
     do: Leases.write(repo, table, physical, Lease.project(record))
@@ -1124,13 +1151,20 @@ defmodule ExAgent.Store.Postgres do
   @doc stability: :candidate
   @doc """
   Verify SQL migration 6 and matching claimed roots and lease projections.
-  This read-only check uses run headers and lease keys. It reports the first
-  orphaned or unexpected lease's physical key.
+  If a table has open timers, verify its SQL 7 timer index. This read-only
+  check uses run headers and lease keys. It reports the first orphaned or
+  unexpected lease's physical key.
   """
   @spec check_recovery_schema(module() | {module(), keyword()}) :: :ok | {:error, term()}
   def check_recovery_schema(config) do
     {repo, table, _} = db = conf(config)
     with :ok <- require_run_header_schema(db), do: RecoveryScan.check_schema(repo, table)
+  end
+
+  @doc false
+  def check_timer_schema(config) do
+    {repo, table, _} = conf(config)
+    RecoveryScan.check_timer_schema(repo, table)
   end
 
   defp scan_projection(table, _segments?, :headers),

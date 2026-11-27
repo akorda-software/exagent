@@ -602,6 +602,9 @@ with a Frame 3 continuation can execute it. A volatile run, a delegated child
 or a Composition/Flow leaf rejects it with `{:tool_requires_deferral, name}`
 and a `:not_executed` return. A Server snapshot store alone is insufficient.
 The same check applies when consuming a stream.
+PostgreSQL checks the timer index before starting a root with a declared
+deferral tool and before dispatching such a tool. Apply unified migration 3
+to enable them. [PostgreSQL timer setup](migration.md#schedule-durable-timer-deferrals)
 
 A tool whose work continues outside the run (a render job, a form a person
 fills in) returns `{:defer, meta}` or `{:defer, meta, kind: :input}`. A durable
@@ -638,10 +641,17 @@ continuation and no effect retry; it never becomes ready again. Past the run's
 deadline, resolving the last uncertainty with nothing left open also ends the
 run `:expired`. `kind: :input`
 only waits for data, so cancelling ends cleanly.
-With the default `requires_deferral: false`, a callback can still defer
-dynamically. If its run cannot accept that return, the effect is already
-unconfirmed and needs reconciliation. A volatile run reports
-`{:deferral_unsupported, name}` and `:unknown`.
+`kind: :timer` waits for a host result until its UTC millisecond `:wake_at`.
+It requires `requires_deferral: true`. Either order of the timer options is
+valid. Cancelling closes the local wait. Once due, Recovery can record a
+local `:not_executed` result. Send a regular typed result for an early
+signal. A timer rejects an MCP input payload with
+`{:error, {:invalid_result, :input_not_supported}}`.
+
+With the default `requires_deferral: false`, a callback can still return an
+external or input deferral dynamically. If its run cannot accept that return,
+the effect is already unconfirmed and needs reconciliation. A volatile run
+reports `{:deferral_unsupported, name}` and `:unknown`.
 
 A Frame 3 child records a declared rejection as a confirmed `:not_executed`
 receipt with a `pre_dispatch` intent payload. The enclosing delegation can
@@ -899,7 +909,10 @@ returning trusted namespaces. It visits one page in each namespace per
 rotation and keeps their positions independently. Size the interval for
 the number of namespaces and pages it needs to visit. Install PostgreSQL
 Store migration 6 before starting the sweeper. ETS maintains the index
-under its owner. [Store migration](migration.md#index-postgresql-recovery-candidates)
+under its owner. If a PostgreSQL table has pending timers and lacks the
+SQL 7 index, sweep reports `%{reason: :store_migration_required, version: 7}`
+in `:issues` and continues recovering other candidates in the namespace.
+[Store migration](migration.md#index-postgresql-recovery-candidates)
 
 Version 1 of the default policy closes model-only uncertainty as
 `:cancelled`, preserving its intent and unknown usage. Use `model: :leave`

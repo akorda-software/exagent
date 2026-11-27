@@ -4,7 +4,16 @@ defmodule ExAgent.Run.Restore do
   # rejoining, model/output preflight, writer opening and model reconciliation.
 
   alias ExAgent.{Model, ModelRequestParameters, Tool}
-  alias ExAgent.Continuation.{Capabilities, Frame, GuardrailEvidence, RequestData, Writer}
+
+  alias ExAgent.Continuation.{
+    Capabilities,
+    Deferral,
+    Frame,
+    GuardrailEvidence,
+    RequestData,
+    Writer
+  }
+
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
   alias ExAgent.Run
@@ -305,6 +314,7 @@ defmodule ExAgent.Run.Restore do
              :ok <- check_restored_final_step(state),
              {:ok, prepared} <- Loop.prepare_agent_tools(state.agent.tools, outputs),
              tools = Enum.map(state.agent.tools, &Map.fetch!(prepared, &1.name)),
+             :ok <- Deferral.preflight_tools(config.store, tools),
              {:ok, pid, claim} <-
                Writer.open(
                  state,

@@ -453,6 +453,9 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
         Continuation.supply_result(store, call, {:succeeded, "signal"}, auth)
       end
 
+      assert {:error, {:invalid_result, :input_not_supported}} =
+               Continuation.supply_result(store, early, {:input, %{}}, auth)
+
       assert {:ok, %{status: :approved, replayed: false}} = supply.(early)
       time(clock, at)
 
@@ -525,6 +528,123 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
       assert {:ok, %{items: [second], cursor: nil}} = Store.scan_recovery(store, 1, cursor)
       assert Enum.sort([first.status, second.status]) == [:claimed, :pending]
     end
+  end
+
+  @tag :postgres
+  @tag backend: :inline, timers: true
+  test "a missing timer index reports stranded waits while recovering other claims",
+       %{store: store, table: table, clock: clock, adapter: adapter} do
+    pause_timer(store, "timer", 2_000)
+    claim(store, "claim")
+
+    for sql <- Store.Postgres.migration_sql(:down, version: 7, table: table),
+        do: TestRepo.query!(sql)
+
+    issue = %{reason: :store_migration_required, version: 7}
+
+    assert {:ok, %{items: [], issues: [^issue]}} = Store.scan_recovery(store, 10, nil)
+
+    assert {:ok, %{items: [], issues: []}} =
+             adapter |> Store.scoped("other-tenant") |> Store.scan_recovery(10, nil)
+
+    report = ExAgent.Mix.Doctor.report(:exagent, store: adapter, check_recovery: true)
+
+    assert %{status: :missing, details: ^issue} =
+             Enum.find(report.checks, &(&1.id == "store.recovery"))
+
+    time(clock, 2_000)
+
+    assert {:ok, %{items: [%{id: "claim"}], issues: [^issue]}} =
+             Store.scan_recovery(store, 1, nil)
+
+    assert {:ok, %{applied: 1, rejected: 1, issues: [^issue]}} =
+             Recovery.sweep(worker(store, []))
+
+    assert {:ok, %{status: :ready}} = Continuation.get(store, "claim")
+    assert {:ok, %{status: :pending}} = Continuation.get(store, "timer")
+
+    for sql <- Store.Postgres.migration_sql(:up, version: 7, table: table),
+        do: TestRepo.query!(sql)
+
+    assert {:ok, %{applied: 1}} = Recovery.sweep(worker(store, [], :restored_index))
+    assert {:ok, %{status: :ready}} = Continuation.get(store, "timer")
+  end
+
+  @tag :postgres
+  @tag backend: :inline
+  test "a deferral-capable PostgreSQL run checks Store SQL 7 before starting",
+       %{store: store, table: table} do
+    {agent, _tool} = timer_agent("preflight", 2_000, "private")
+
+    assert {:error, %{reason: {:store_migration_required, 7}}} =
+             ExAgent.run(agent, "Wait", continuation: config(store, "preflight"))
+
+    refute_received {:timer_tool, "preflight"}
+    assert {:error, :not_found} = Continuation.get(store, "preflight")
+
+    for sql <- Store.Postgres.migration_sql(:up, version: 7, table: table),
+        do: TestRepo.query!(sql)
+
+    assert {:ok, %{status: :paused}} =
+             ExAgent.run(agent, "Wait", continuation: config(store, "preflight"))
+
+    assert_receive {:timer_tool, "preflight"}
+  end
+
+  @tag :postgres
+  @tag backend: :inline, timers: true
+  test "reconciliation checks the index before publishing a newly pending timer",
+       %{store: store, table: table, clock: clock} do
+    {_, timer} = timer_agent("reconcile", 2_000, "private")
+
+    write =
+      Tool.new(
+        name: "write",
+        concurrency: :exclusive,
+        call: fn _, _ -> {:unknown, :lost_reply} end
+      )
+
+    calls =
+      for tool <- [timer, write],
+          do: %Part.ToolCall{tool_name: tool.name, tool_call_id: tool.name, args: %{}}
+
+    agent = ExAgent.new(model: %Test{script: [{:tool_calls, calls}]}, tools: [timer, write])
+
+    assert {:error, %ExAgent.RunError{}} =
+             ExAgent.run(agent, "Start", continuation: config(store, "run"))
+
+    assert_received {:timer_tool, "reconcile"}
+
+    assert {:ok,
+            %{status: :uncertain, effects: effects, revision: revision, record_id: record_id}} =
+             Continuation.get(store, "run")
+
+    assert %{effect_id: effect_id} = Enum.find(effects, &(&1.tool_name == "write"))
+
+    for sql <- Store.Postgres.migration_sql(:down, version: 7, table: table),
+        do: TestRepo.query!(sql)
+
+    reconcile = fn ->
+      Continuation.reconcile(store, "run", effect_id, %{"status" => "failed", "data" => "closed"},
+        actor: :host,
+        authorize: fn :host, :reconcile, _ -> {:ok, "operator"} end,
+        revision: revision,
+        record_id: record_id,
+        operation_id: "reconcile"
+      )
+    end
+
+    assert {:error, {:store_migration_required, 7}} = reconcile.()
+    assert {:ok, %{status: :uncertain, revision: ^revision}} = Continuation.get(store, "run")
+
+    for sql <- Store.Postgres.migration_sql(:up, version: 7, table: table),
+        do: TestRepo.query!(sql)
+
+    assert {:ok, %{status: :pending, pending: 1}} = reconcile.()
+    time(clock, 2_000)
+
+    assert {:ok, %{items: [%{id: "run", wake_at: 2_000}], issues: []}} =
+             Store.scan_recovery(store, 10, nil)
   end
 
   test "scheduled recovery reports fresh mutations without run content", %{
@@ -829,6 +949,17 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
   end
 
   defp pause_timer(store, id, at, secret \\ "private") do
+    {agent, _tool} = timer_agent(id, at, secret)
+    assert {:ok, %{status: :paused}} = ExAgent.run(agent, "wait", continuation: config(store, id))
+    assert_receive {:timer_tool, ^id}
+
+    assert {:ok, [%Continuation.DeferredCall{kind: :timer, wake_at: ^at} = call]} =
+             Continuation.pending(store, id)
+
+    {agent, call}
+  end
+
+  defp timer_agent(id, at, secret) do
     test = self()
 
     tool =
@@ -838,7 +969,7 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
         requires_deferral: true,
         call: fn _ ->
           send(test, {:timer_tool, id})
-          {:defer, %{"private" => secret}, kind: :timer, wake_at: at}
+          {:defer, %{"private" => secret}, wake_at: at, kind: :timer}
         end
       )
 
@@ -854,14 +985,7 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
       ]
     }
 
-    agent = ExAgent.new(model: model, tools: [tool])
-    assert {:ok, %{status: :paused}} = ExAgent.run(agent, "wait", continuation: config(store, id))
-    assert_receive {:timer_tool, ^id}
-
-    assert {:ok, [%Continuation.DeferredCall{kind: :timer, wake_at: ^at} = call]} =
-             Continuation.pending(store, id)
-
-    {agent, call}
+    {ExAgent.new(model: model, tools: [tool]), tool}
   end
 
   defp interrupt(fun) do

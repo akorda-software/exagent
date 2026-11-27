@@ -132,6 +132,26 @@ trusted catalogue through the `Jobs.Durable.definition/1` callback.
 Existing Store records are readable at format level 1.
 [Deploy with open continuations](durability-and-approvals.md#deploy-with-open-continuations)
 
+### Apply the wave 31 QA fixes
+
+- Pass the whole authorized inbox to `Chat.AGUI.Input.decode/2`. Send
+  client answers for approvals, inputs and declared frontend tools.
+  The host or Recovery settles timers and other external deferrals.
+- Handle `{:error, :fork_limit}` when 64 branches are retained. A refused
+  regeneration can now return the original refusal after discarding and
+  sealing an unused destination. Use a fresh ID to retry a confirmed
+  refusal and keep the same ID to look up unconfirmed delivery.
+  [Branch retention](runtime-and-events.md#fork-and-regenerate-conversations)
+- Declare timer tools with `requires_deferral: true` and migrate PostgreSQL
+  before enabling deferral-capable roots. For a v3 rollback, settle open
+  timers before removing their index. For a v2 rollback, switch Budget
+  processes to a v1-compatible binary before removing the ledger schema.
+  [Timer setup and rollback](#schedule-durable-timer-deferrals) ·
+  [Budget rollback](#read-the-spend-ledger)
+- Use argv for tools with a `:command` comparator. Non-ASCII whitespace
+  and zero-width separators are rejected in rules and arguments.
+  [Permission predicates](tools-and-output.md#match-permissions-against-tool-arguments)
+
 ### Adopt the AG-UI encoder
 
 Use candidate `ExAgent.Chat.AGUI` to project an ordered root Server
@@ -154,11 +174,12 @@ can handle the `input_required` interrupt and `exagent.input` event.
 Fetch form details from an authorized `Server.pending/1` read.
 
 Use `Chat.AGUI.headers/0` and `sse/1` for SSE and
-`Chat.AGUI.Input.decode/2` after authenticating a request. Bind
-the request to the host's attempt and exact C7 inbox. Apply the returned
-commands through the Server with the host authorizer. Frontend tools
-require explicit host declarations. The [Phoenix recipe](recipes/framework-integrations.md#serve-ag-ui-from-phoenix)
-shows the host integration and the supported response payloads.
+`Chat.AGUI.Input.decode/2` after authenticating a request. Bind the request
+to the host's attempt and full C7 inbox. Send one answer per item the
+client can resolve. Timers and host-owned external deferrals can remain
+pending while the Server commits those answers. Apply the commands
+through the Server with the host authorizer. Frontend tools require
+explicit host declarations. [Phoenix recipe](recipes/framework-integrations.md#serve-ag-ui-from-phoenix)
 
 Update the generated form controls in existing Phoenix apps to present
 the result of `Chat.InputForm.present/2` and validate submissions with
@@ -169,17 +190,28 @@ one transaction. Runs without a Store can opt in to
 ### Schedule durable timer deferrals
 
 Return `{:defer, meta, kind: :timer, wake_at: utc_ms}` from a durable root
-tool. Set `requires_deferral: true` to require the durable path before the
-tool runs. The timestamp is absolute UTC in milliseconds. For PostgreSQL,
-apply the [unified migration](#upgrade-postgresql-and-roll-out-a-store-format-level)
-to version 3 before enabling timer tools. Timers use Store write level 1.
-Version 3 can roll back to 2 by dropping the timer index. Drain or close
-open timers before rolling back.
+tool declared with `requires_deferral: true`. The timestamp is absolute
+UTC in milliseconds. Either keyword order is accepted. For PostgreSQL,
+apply [unified migration 3](#upgrade-postgresql-and-roll-out-a-store-format-level)
+before running a root with a deferral-capable tool. A missing or invalid
+index returns `{:store_migration_required, 7}` before the callable can run.
+Timers use Store write level 1.
+
+Stop timer writers and settle open waits before rolling back to version 2.
+The downgrade refuses while any enrolled table has pending timers. Let
+Recovery settle due waits or cancel runs whose waits can be abandoned.
+If the index is removed outside the unified migration while timers remain,
+the sweep reports SQL 7 in its `:issues` and Doctor marks `store.recovery`
+missing with `--check-recovery`. Restore the SQL 7 index for the affected
+table to process the waits.
+Recovery and reconciliation also require the index before they can
+publish a timer from an interrupted tool batch.
 
 Use `Continuation.pending/2` and `supply_result/4` for an early signal. The
 Store accepts a new result only before `:wake_at` and can replay a receipt
 after the timestamp. Once due, an open timer returns `{:error, :timer_due}`
-to a new supplier.
+to a new supplier. Timer calls reject `{:input, responses}` with
+`{:error, {:invalid_result, :input_not_supported}}`.
 
 Configure [Recovery](durability-and-approvals.md#supervise-recovery-for-a-namespace)
 for the namespace and authorize `:wake_timer` for its actor. The timer's
@@ -191,9 +223,10 @@ retain the same Oban delivery, expose the next time as `Job.retry_at` and
 settle the timer on redelivery.
 
 Use `deferral_kind: :timer` and `:wake_at` for a passive Chat status. AG-UI
-projects `timer_wait` and `exagent.timer` with `wakeAt`. Early signals still
-go through the authorized host. `Retention.inventory/2` includes open
-deferrals, and erasure removes local waits with the journal.
+projects `timer_wait` and `exagent.timer` with `wakeAt` for display. Leave
+timer IDs out of client `resume` entries. Early signals go through the
+authorized host. `Retention.inventory/2` includes open deferrals. Erasure
+removes local waits with the journal.
 
 ### Configure provider pricing options
 
@@ -986,7 +1019,10 @@ Apply unified schema version 2 before deploying the new PostgreSQL Budget
 writer. Use `mix exagent.upgrade` and the host's Ecto migration command.
 Earlier reservations remain readable with empty labels. Rolling back to
 v1 removes labels and threshold claims and keeps all charged amounts and
-open holds.
+open holds. First stop or roll back every process that uses the 3.0
+PostgreSQL Budget writer to a binary that supports v1. Then remove v2.
+The 3.0 writer requires v2 even for an unlabelled reservation. Doctor's
+`store.migration` check reports this dependency at unified version 1.
 
 Custom adapters can accept an optional `:labels` key on reserve requests.
 Implement the optional `Budget.Adapter.balance/2` callback to support

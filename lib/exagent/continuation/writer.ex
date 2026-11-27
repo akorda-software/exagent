@@ -9,6 +9,7 @@ defmodule ExAgent.Continuation.Writer do
     Authority,
     Budget,
     Checkpoint,
+    Deferral,
     Frame,
     GuardrailEvidence,
     HandoffJournal,
@@ -1606,6 +1607,9 @@ defmodule ExAgent.Continuation.Writer do
 
       error = stub_admission_error(run, tool) ->
         {:reply, error, s}
+
+      match?({:error, _}, schema = Deferral.preflight_tool(s.config.store, tool)) ->
+        {:reply, schema, s}
 
       not is_nil(tool.delegation) ->
         args = effective_args(previous, args)

@@ -22,10 +22,16 @@ defmodule ExAgent.Store.Postgres.Recovery do
     WITH sample AS MATERIALIZED (
       SELECT #{clock} AS now, #{index_ready(table, index_name(table))} AS ready,
              #{index_ready(table, timer_index(table))} AS timers
+    ), diagnosed AS MATERIALIZED (
+      SELECT sample.*,
+             CASE WHEN ready AND NOT timers THEN
+               EXISTS (#{open_timer_query(table, "#{scope_function(table)}(key) = $1")})
+             ELSE false END AS timer_schema_missing
+      FROM sample
     )
     SELECT sample.now, sample.ready, candidate.horizon, candidate.root_key, root.continuation_header,
-           CASE WHEN candidate.lease THEN #{lease_issue("root")} END
-    FROM sample
+           CASE WHEN candidate.lease THEN #{lease_issue("root")} END, sample.timer_schema_missing
+    FROM diagnosed AS sample
     LEFT JOIN LATERAL (
       SELECT * FROM (
         (SELECT #{horizon()} AS horizon, #{lease_root?()} AS lease,
@@ -55,20 +61,20 @@ defmodule ExAgent.Store.Postgres.Recovery do
     """
 
     case query(repo, sql, [scope, at, key, limit + 1, root_key]) do
-      {:ok, %{rows: [[_, false, nil, nil, nil, nil]]}} ->
+      {:ok, %{rows: [[_, false, nil, nil, nil, nil, _]]}} ->
         {:error, {:store_migration_required, 6}}
 
-      {:ok, %{rows: [[now, true, nil, nil, nil, nil]]}} ->
-        RecoveryIndex.page([], namespace, limit, now)
+      {:ok, %{rows: [[now, true, nil, nil, nil, nil, missing?]]}} ->
+        page([], namespace, limit, now, missing?)
 
-      {:ok, %{rows: [[now, true, _, _, _, _] | _] = rows}} ->
+      {:ok, %{rows: [[now, true, _, _, _, _, missing?] | _] = rows}} ->
         rows =
           Enum.map(rows, fn
-            [^now, true, at, key, header, nil] -> {at, key, header}
-            [^now, true, at, key, _, issue] -> {at, key, {:lease_issue, issue}}
+            [^now, true, at, key, header, nil, ^missing?] -> {at, key, header}
+            [^now, true, at, key, _, issue, ^missing?] -> {at, key, {:lease_issue, issue}}
           end)
 
-        RecoveryIndex.page(rows, namespace, limit, now)
+        page(rows, namespace, limit, now, missing?)
 
       {:error, %{__struct__: Postgrex.Error, postgres: %{code: :undefined_function}}} ->
         {:error, {:store_migration_required, 6}}
@@ -81,17 +87,47 @@ defmodule ExAgent.Store.Postgres.Recovery do
     end
   end
 
+  defp page(rows, namespace, limit, now, false),
+    do: RecoveryIndex.page(rows, namespace, limit, now)
+
+  defp page(rows, namespace, limit, now, true) do
+    with {:ok, page} <- RecoveryIndex.page(rows, namespace, limit, now),
+         do: {:ok, %{page | issues: [RecoveryIndex.timer_schema_issue() | page.issues]}}
+  end
+
   def check_schema(repo, table) do
     with {:ok, %{rows: [[true]]}} <-
            query(repo, "SELECT " <> index_ready(table, index_name(table)), []),
          :ok <- verify_leases(repo, table),
          {:ok, %{rows: [[false]]}} <- query(repo, "SELECT EXISTS (#{missing_lease(table)})", []) do
-      :ok
+      check_recovery_timers(repo, table)
     else
       {:ok, _} -> {:error, {:store_migration_required, 6}}
       {:error, _} = error -> error
     end
   end
+
+  defp check_recovery_timers(repo, table) do
+    sql = """
+    SELECT CASE WHEN #{index_ready(table, timer_index(table))} THEN false
+                ELSE EXISTS (#{open_timer_query(table)}) END
+    """
+
+    case query(repo, sql, []) do
+      {:ok, %{rows: [[false]]}} -> :ok
+      {:ok, %{rows: [[true]]}} -> {:error, {:store_migration_required, 7}}
+      {:error, _} = error -> error
+    end
+  end
+
+  def open_timers?(repo, table) do
+    with {:ok, %{rows: [[open?]]}} <-
+           query(repo, "SELECT EXISTS (#{open_timer_query(table)})", []),
+         do: {:ok, open?}
+  end
+
+  defp open_timer_query(table, scope_filter \\ "true"),
+    do: "SELECT 1 FROM #{table} WHERE (#{timer_indexed?()}) AND #{scope_filter}"
 
   def check_timer_schema(repo, table) do
     case query(repo, "SELECT " <> index_ready(table, timer_index(table)), []) do

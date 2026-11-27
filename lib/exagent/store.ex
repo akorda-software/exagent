@@ -387,7 +387,10 @@ defmodule ExAgent.Store do
            ),
          true <- is_list(items) and length(items) <= limit,
          issues = Map.get(page, :issues, []),
-         true <- is_list(issues) and length(items) + length(issues) <= limit,
+         true <- is_list(issues) and length(issues) <= limit + 1,
+         {schema_issues, row_issues} <-
+           Enum.split_with(issues, &(&1 == RecoveryIndex.timer_schema_issue())),
+         true <- length(schema_issues) <= 1 and length(items) + length(row_issues) <= limit,
          true <- RecoveryIndex.position?(next, namespace),
          true <- is_nil(next) or (is_nil(after_key) or next > after_key),
          true <- Record.timestamp?(now),

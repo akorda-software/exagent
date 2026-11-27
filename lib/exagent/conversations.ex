@@ -236,6 +236,7 @@ defmodule ExAgent.Conversations do
   end
 
   @doc stability: :candidate
+  @doc candidate_variants: [:fork_limit]
   @doc """
   Create `new_id` in the source conversation's scoped Store and namespace.
 
@@ -248,10 +249,14 @@ defmodule ExAgent.Conversations do
   Forking requires the built-in supervised ETS or PostgreSQL Store. The
   destination must be a fresh ID. An existing destination returns
   `{:error, :destination_exists}`; an unresolved effect in the selected prefix
-  returns `{:error, :open_effects}`. A live source accepts `:timeout` for
-  acknowledgement. Check the destination before repeating an unconfirmed fork.
-  The host authorizes both identities and can activate the new ID with
-  `ensure/3` using `create: false`.
+  returns `{:error, :open_effects}`. A snapshot without C7 may copy historical
+  unknown returns from earlier failed turns into a later settled turn's prefix.
+  The family shares 64 branch slots. Once full, this call returns
+  `{:error, :fork_limit}`. Use `discard_fork/2` to release unused branches.
+
+  A live source accepts `:timeout` for acknowledgement. Check the destination
+  before repeating an unconfirmed fork. The host authorizes both identities and
+  can activate the new ID with `ensure/3` using `create: false`.
   """
   @spec fork(GenServer.server() | {ExAgent.Store.t(), String.t()}, String.t(), keyword()) ::
           {:ok, map()} | {:error, term()}
@@ -266,8 +271,31 @@ defmodule ExAgent.Conversations do
       "a root run ID"
     )
 
-    with {:ok, {receipt, _, _}} <- branch(source, new_id, {:after, opts[:at]}, opts[:timeout]),
+    with {:ok, {receipt, _, _, _}} <- branch(source, new_id, {:after, opts[:at]}, opts[:timeout]),
          do: {:ok, receipt}
+  end
+
+  @doc stability: :candidate
+  @doc candidate_variants: [:fork_in_use, :fork_retained_references]
+  @doc """
+  Discard an unused branch in an authorized scoped Store and free its slot.
+
+  Quiesce the branch on every node before discarding it. Only the initial
+  fork snapshot with no owner or admissions is eligible. The Store checks
+  that its inventory references are still present elsewhere in the family.
+  The discarded ID is sealed. Other family members retain their data and
+  share the original retention boundary.
+
+  A live or changed branch returns `{:error, :fork_in_use}`. A branch with
+  unique inventory references returns `{:error, :fork_retained_references}`.
+  Erase the family with `ExAgent.Retention.erase/3` to remove used branches.
+  """
+  @spec discard_fork(ExAgent.Store.scoped(), String.t()) :: :ok | {:error, term()}
+  def discard_fork(store, id) do
+    {store, :agent, id} =
+      ExAgent.Retention.Subject.validate!(store, :agent, id, "Conversations.discard_fork")
+
+    ExAgent.Server.Fork.discard(store, id, :current)
   end
 
   @doc false
@@ -279,8 +307,9 @@ defmodule ExAgent.Conversations do
   end
 
   defp branch_from({%ExAgent.Store.Scope{} = store, id}, new_id, cut, _) do
-    with {:ok, {receipt, prompt}} <- ExAgent.Server.Fork.create(store, id, new_id, cut),
-         do: {:ok, {receipt, prompt, store}}
+    with {:ok, {receipt, prompt, generation}} <-
+           ExAgent.Server.Fork.create(store, id, new_id, cut),
+         do: {:ok, {receipt, prompt, store, generation}}
   end
 
   defp branch_from(server, new_id, cut, timeout),
@@ -303,7 +332,8 @@ defmodule ExAgent.Conversations do
     end
   end
 
-  defp admission_open(name) do
+  @doc false
+  def admission_open(name) do
     case Registry.meta(registry(name), :drain_gate) do
       {:ok, gate} -> if Activation.draining?(gate), do: {:error, :unavailable}, else: :ok
       :error -> {:error, :unavailable}

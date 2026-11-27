@@ -9,6 +9,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- Wave 31 QA fixes. AG-UI can commit client answers while timers and
+  host-owned deferrals remain pending. Regeneration releases unused
+  destinations after a confirmed refusal. A full family reports
+  `:fork_limit` in the API and generated LiveView. An authorized host can
+  call candidate `Conversations.discard_fork/2` to reclaim an unused slot.
+  A settled snapshot-only prefix can carry earlier unknown tool returns.
+  PostgreSQL checks the timer index before dispatch and protects open
+  timers during downgrade. Doctor reports stranded waits and the Budget
+  writer's v2 requirement. Command comparators reject Unicode separators.
+  [Migration](guides/migration.md#apply-the-wave-31-qa-fixes)
+
 - Use the candidate `:catalog` option for Server startup, approvals,
   model effect reconciliation, retries and the durable Jobs worker macro.
   Edited Server approvals can use the configured catalogue to resolve the

@@ -66,6 +66,25 @@ defmodule ExAgent.PermissionComparatorsTest do
     end
   end
 
+  property "Unicode separators fail closed in command text and argv" do
+    separators =
+      member_of(
+        Enum.map(
+          [0x85, 0xA0, 0x1680, 0x200B, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF] ++
+            Enum.to_list(0x2000..0x200A),
+          &<<&1::utf8>>
+        )
+      )
+
+    check all(suffix <- word(), separator <- separators) do
+      policy = with_fallback({:command, ["git", "status"]})
+
+      for value <- ["git status#{separator}#{suffix}", ["git", "status", separator <> suffix]] do
+        assert Permissions.match_rule(policy, "tool", %{"value" => value}) == {:deny, nil}
+      end
+    end
+  end
+
   test "URL prefixes compare canonical HTTP origins and whole path segments" do
     policy = allow({:url, "HTTPS://BÜCHER.example.test:443/api//v1/"})
 

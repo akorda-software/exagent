@@ -31,6 +31,7 @@ defmodule ExAgent.Migration do
   alias ExAgent.Options
   alias ExAgent.Store.{Format, Postgres}
   alias ExAgent.Store.Postgres.Format, as: FormatState
+  alias ExAgent.Store.Postgres.Recovery, as: RecoverySchema
   alias ExAgent.Memory.Postgres, as: Memory
   alias ExAgent.Jobs.Durable.Schema, as: Jobs
   alias ExAgent.RateLimiter.Postgres, as: Quota
@@ -55,9 +56,13 @@ defmodule ExAgent.Migration do
   def up(opts \\ []), do: schedule(:up, opts, @version)
 
   @doc """
-  Roll back to the target `:version`. Rolling back version 3 drops the
-  timer index. Rolling back version 2 drops Budget
-  attribution and threshold claims while preserving spend receipts. Version 0
+  Roll back to the target `:version`. Rolling back version 3 requires
+  settling or cancelling open timers in every enrolled Store table.
+  Stop the timer writers before draining the waits and dropping the index.
+  Rolling back version 2 drops Budget attribution and threshold claims while
+  preserving spend receipts. Switch every PostgreSQL Budget process to a
+  binary compatible with v1 before removing v2. The 3.0 Budget writer
+  requires v2 even for reservations without labels. Version 0
   removes enrollment and empty tables created by the unified migration. It
   preserves adopted tables and their additive schema repairs. It refuses to
   undo a finalized format level.
@@ -175,10 +180,30 @@ defmodule ExAgent.Migration do
   defp migrate(_, _, _, _, _, _), do: :ok
 
   defp apply_version!(repo, direction, step, table) do
+    check_version_change!(repo, direction, step, table)
     statements!(repo, version_sql(direction, step, table))
     applied = if direction == :up, do: step, else: step - 1
     query!(repo, "UPDATE #{@ledger} SET version = $1 WHERE singleton", [applied])
   end
+
+  defp check_version_change!(repo, :down, 3, table) do
+    for name <- store_tables(table) do
+      lock!(repo, name)
+
+      case RecoverySchema.open_timers?(repo, quote_name(name)) do
+        {:ok, false} ->
+          :ok
+
+        {:ok, true} ->
+          raise ArgumentError, "cannot remove the timer index with open timers in #{name}"
+
+        {:error, error} ->
+          raise error
+      end
+    end
+  end
+
+  defp check_version_change!(_, _, _, _), do: :ok
 
   defp version_sql(:up, 2, _table) do
     [

@@ -456,6 +456,7 @@ defmodule ExAgent.Server do
   end
 
   @doc stability: :candidate
+  @doc candidate_variants: [:fork_limit]
   @doc """
   Fork before a settled user turn and submit its original prompt to the branch.
 
@@ -469,9 +470,15 @@ defmodule ExAgent.Server do
   `:timeout` for fork acknowledgement and destination activation.
 
   On success the result includes `:branch` and the normal admission receipt.
-  If activation or submission fails after creation, the error is
-  `{:error, {:branch_created, branch, reason}}`. Use the same destination ID
-  and an admission key to look up delivery if the result was unconfirmed.
+  A missing destination manager uses no family slot. A refused admission
+  releases and seals the branch ID if it is still eligible for
+  `ExAgent.Conversations.discard_fork/2`. A family capped at 64 branches
+  returns `{:error, :fork_limit}`. Release unused slots with
+  `ExAgent.Conversations.discard_fork/2`.
+
+  An error with a retained branch is `{:error, {:branch_created, branch, reason}}`.
+  Use the same destination ID and an admission key to look up delivery if
+  the result was unconfirmed.
   The host authorizes the source and owns the destination's application row.
   """
   @spec regenerate(GenServer.server(), keyword()) :: {:ok, map()} | {:error, term()}
@@ -497,6 +504,14 @@ defmodule ExAgent.Server do
         _ -> Options.invalid!("Server.regenerate", :destination, "{manager, new_id}")
       end
 
+    Options.check!(
+      Record.text?(new_id),
+      "Server.regenerate",
+      :destination,
+      "a manager and a destination ID of 1–512 UTF-8 bytes"
+    )
+
+    timeout = CallTimeout.validate!(opts[:timeout])
     at = opts[:at]
 
     Options.check!(
@@ -519,31 +534,50 @@ defmodule ExAgent.Server do
 
     with :ok <- valid_request_id(run[:request_id]),
          :ok <- validate_replacement(opts[:prompt]),
-         {:ok, {branch, original, store}} <-
-           ExAgent.Conversations.branch(server, new_id, {:before, at}, opts[:timeout]) do
+         :ok <- ExAgent.Conversations.admission_open(manager),
+         {:ok, {branch, original, store, generation}} <-
+           ExAgent.Conversations.branch(server, new_id, {:before, at}, timeout) do
       key = {branch.namespace, new_id}
       prompt = opts[:prompt] || original
 
       result =
         with {:ok, _} <- ExAgent.Message.Part.User.normalize_content(prompt),
              :ok <- admit_branch(admit, key, prompt) do
-          ExAgent.Conversations.call(
-            manager,
-            key,
-            fn pid ->
-              case ServerCall.read(pid, {:fork_store, store, key}, opts[:timeout]) do
-                :ok -> send_message(pid, prompt, Keyword.put(run, :queue, false))
-                {:error, _} = error -> error
-              end
-            end,
-            create: false,
-            timeout: opts[:timeout]
-          )
+          case ExAgent.Conversations.call(
+                 manager,
+                 key,
+                 fn pid ->
+                   case ServerCall.read(pid, {:fork_store, store, key}, timeout) do
+                     :ok -> send_message(pid, prompt, Keyword.put(run, :queue, false))
+                     {:error, _} = error -> error
+                   end
+                 end,
+                 create: false,
+                 timeout: timeout
+               ) do
+            {:error, reason}
+            when reason in [:unavailable, :not_found, :destination_store_mismatch] ->
+              {:discard, reason}
+
+            result ->
+              result
+          end
+        else
+          {:error, reason} -> {:discard, reason}
         end
 
       case result do
-        {:ok, receipt} -> {:ok, Map.put(receipt, :branch, branch)}
-        {:error, reason} -> {:error, {:branch_created, branch, reason}}
+        {:ok, receipt} ->
+          {:ok, Map.put(receipt, :branch, branch)}
+
+        {:discard, reason} ->
+          case Fork.discard(store, new_id, generation) do
+            :ok -> {:error, reason}
+            {:error, _} -> {:error, {:branch_created, branch, reason}}
+          end
+
+        {:error, reason} ->
+          {:error, {:branch_created, branch, reason}}
       end
     end
   end
@@ -1472,8 +1506,9 @@ defmodule ExAgent.Server do
           {:error, :busy}
 
         true ->
-          with {:ok, {receipt, prompt}} <- Fork.create(state.store, state.agent_id, new_id, cut),
-               do: {:ok, {receipt, prompt, state.store}}
+          with {:ok, {receipt, prompt, generation}} <-
+                 Fork.create(state.store, state.agent_id, new_id, cut),
+               do: {:ok, {receipt, prompt, state.store, generation}}
       end
 
     {:reply, result, state}

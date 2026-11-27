@@ -39,6 +39,20 @@ defmodule ExAgent.Retention.Forks do
 
   def link({:family, _, root, generation, _}), do: {:fork, Subject.key(root), generation}
 
+  def generation({:family, _, _, generation, _}), do: generation
+
+  def remove({:family, :open, root, generation, children}, id, expected)
+      when expected in [:current, generation] do
+    case List.delete(children, id) do
+      ^children -> {:error, :not_a_fork}
+      [] -> {:ok, :open}
+      remaining -> {:ok, {:family, :open, root, generation, remaining}}
+    end
+  end
+
+  def remove({:family, :open, _, _, _}, _, _), do: {:error, :fork_changed}
+  def remove(_, _, _), do: {:error, :not_a_fork}
+
   def empty_destination?({:family, _, _, _, _}), do: {:error, :destination_exists}
   def empty_destination?(_), do: :ok
 

@@ -607,10 +607,14 @@ A supplied malformed comparator value denies the call. A text glob
 covers the entire string, with `*` for zero or more bytes and `?` for one byte.
 
 - `{:command, prefix}` matches complete argv words. A list is one command,
-  including its executable. A string uses spaces or tabs between literal
-  words. Shell operators, substitutions, quoting, escapes and line breaks
-  are rejected. Use a list when a word contains a space. Validate allowed
-  options in the tool and invoke the executable directly with argv.
+  including its executable. A string uses ASCII spaces or tabs between
+  literal words. Shell syntax, non-ASCII whitespace, zero-width space and
+  a byte order mark are rejected. Prefer an argv list in the tool schema.
+  Validate allowed options in the tool and pass the same argv directly to
+  the executable. `String.split/1` interprets Unicode whitespace and
+  uses a different grammar. Matching uses the literal executable word.
+  An absolute path or a launcher such as `env`, `nice` or `busybox` has
+  its own prefix. Use an allowlist with `default: :deny`.
 - `{:url, prefix}` matches an absolute HTTP(S) origin and path segments.
   The host is normalized to ASCII with IDNA and the origin includes the
   port. Omitted ports mean 80 for HTTP and 443 for HTTPS. Path matching
@@ -626,8 +630,8 @@ covers the entire string, with `*` for zero or more bytes and `?` for one byte.
 
 URL and path arguments accept nonempty lists. Every member must match an
 `:allow` or `:ask` rule. A `:deny` rule matches when any member does. The
-callable receives the validated arguments and should use the same interpretation
-of argv, origin or path.
+callable receives the validated arguments. Apply the same interpretation
+when opening a path, requesting a URL or passing argv to an executable.
 
 Pass `permissions: permissions` to `ExAgent.run/3` or `ExAgent.run_stream/3`.
 Permissions see the arguments after the preparation hooks and schema

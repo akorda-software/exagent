@@ -1,8 +1,10 @@
 defmodule ExAgent.MigrationTest do
   use ExUnit.Case, async: false
-  alias ExAgent.{Migration, Store, TestRepo}
+  alias ExAgent.{Continuation, Migration, Store, TestRepo, Tool}
+  alias ExAgent.Message.Part.ToolCall
   alias ExAgent.Message.Part.User
   alias ExAgent.Message.Usage
+  alias ExAgent.Models.Test
   alias ExAgent.Server.Snapshot
   alias ExAgent.Test.ContinuationFixtures, as: Fixture
   alias ExAgent.UsageLimits.Budget
@@ -186,6 +188,15 @@ defmodule ExAgent.MigrationTest do
     assert :ok = Budget.Postgres.settle(ledger, "v1", {:priced, 500_000}, 5_000)
     assert :ok == Ecto.Migrator.down(Repo, 2, BudgetLedger, log: false)
     assert Migration.migrated_version(repo: Repo) == 1
+
+    assert %{status: :warning, details: %{budget_writer_required_version: 2}, action: action} =
+             doctor("store.migration")
+
+    assert action =~ "Budget"
+
+    assert {:error, {:accounting_unavailable, "cost", :budget_unavailable}} =
+             Budget.Postgres.reserve(ledger, %{request | id: "v1-writer"}, 5_000)
+
     assert %{rows: [[nil]]} = Repo.query!("SELECT to_regclass('exagent_spend_budget_thresholds')")
 
     assert %{rows: [["v1", 500_000], ["v2", nil]]} =
@@ -278,6 +289,62 @@ defmodule ExAgent.MigrationTest do
       assert {:ok, ^tier_snapshot} =
                Store.Postgres.load_agent_snapshot(descriptor, tier_snapshot.agent_id)
     end
+  end
+
+  test "v3 rollback refuses an open timer and succeeds after the host settles it" do
+    assert :ok == Ecto.Migrator.up(Repo, 1, All, log: false)
+    assert :ok == Ecto.Migrator.up(Repo, 2, BudgetLedger, log: false)
+    assert :ok == Ecto.Migrator.up(Repo, 3, Timers, log: false)
+
+    store = Store.scoped({Store.Postgres, Repo}, "tenant")
+    wake_at = System.system_time(:millisecond) + 60_000
+
+    tool =
+      Tool.new(
+        name: "wait",
+        requires_deferral: true,
+        call: fn _, _ -> {:defer, %{}, kind: :timer, wake_at: wake_at} end
+      )
+
+    calls = [%ToolCall{tool_name: "wait", tool_call_id: "timer", args: %{}}]
+    agent = ExAgent.new(model: %Test{script: [{:tool_calls, calls}, "Done"]}, tools: [tool])
+    reference = %{"id" => "timer", "version" => "1"}
+
+    config = %{
+      store: store,
+      id: "timer",
+      durability: :durable,
+      definition: reference,
+      policy: reference,
+      model_ref: reference,
+      model_codec: %{
+        dump: fn model -> {:ok, %{"index" => model.index}} end,
+        load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
+      },
+      expires_at: nil,
+      lease_ms: 60_000
+    }
+
+    assert {:ok, %{status: :paused}} = ExAgent.run(agent, "Wait", continuation: config)
+    assert {:ok, [timer]} = Continuation.pending(store, config.id)
+
+    assert_raise ArgumentError, ~r/open timers.*exagent_snapshots/, fn ->
+      Ecto.Migrator.down(Repo, 3, Timers, log: false)
+    end
+
+    assert Migration.migrated_version(repo: Repo) == 3
+    assert :ok = Store.Postgres.Recovery.check_timer_schema(Repo, ~s("exagent_snapshots"))
+
+    assert {:ok, %{continuation: ready}} =
+             Continuation.supply_result(store, timer, {:not_executed, "Closed"},
+               tool: tool,
+               actor: :host,
+               authorize: fn :host, :supply_result, _ -> {:ok, "host"} end
+             )
+
+    assert {:ok, %{output: "Done"}} = ExAgent.resume(agent, ready, continuation: config)
+    assert :ok == Ecto.Migrator.down(Repo, 3, Timers, log: false)
+    assert Migration.migrated_version(repo: Repo) == 2
   end
 
   test "a future format finalization is atomic and keeps an audit receipt" do

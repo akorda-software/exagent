@@ -65,6 +65,11 @@ defmodule ExAgent.Continuation.RecoveryIndex do
   def lease_issue(key, "orphan_lease"), do: %{key: key, reason: :orphan_lease}
   def lease_issue(key, "unexpected_lease"), do: %{key: key, reason: :unexpected_lease}
 
+  def timer_schema_issue, do: %{reason: :store_migration_required, version: 7}
+
+  def valid_issue?(%{reason: :store_migration_required, version: 7} = issue, _namespace),
+    do: issue == timer_schema_issue()
+
   def valid_issue?(%{key: "continuation_lease:" <> root, reason: reason} = issue, namespace)
       when reason in [:orphan_lease, :unexpected_lease],
       do: map_size(issue) == 2 and Storage.scan_position?(root, namespace)

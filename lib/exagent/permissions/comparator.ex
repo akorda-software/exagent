@@ -3,7 +3,7 @@ defmodule ExAgent.Permissions.Comparator do
 
   # Text commands are literal whitespace-delimited words. An argv element can
   # contain spaces. Neither representation accepts shell syntax.
-  @shell_syntax ~r/[\x{60}$;&|<>()'"\x{5c}*?\[\]{}~#!\p{Cc}\p{Zl}\p{Zp}]/u
+  @shell_syntax ~r/[\x{60}$;&|<>()'"\x{5c}*?\[\]{}~#!\p{Cc}\p{Zl}\p{Zp}\x{200B}\x{FEFF}]|(?! )\p{Zs}/u
   @url ~r/\A(?<scheme>https?):\/\/(?<host>\[[0-9a-f:.]+\]|[^%:@\/?#\[\]]+)(?::(?<port>[0-9]{1,5}))?(?<rest>[\/?#].*)?\z/is
   @url_space_or_control ~r/[\x00-\x20\x7f\\]/
   @numeric_host ~r/(?:\A|\.)(?:[0-9]+|0x[0-9a-f]*)\z/

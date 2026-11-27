@@ -172,6 +172,89 @@ defmodule ExAgent.ConversationForkTest do
     assert approval.run_id == pending.run_id
   end
 
+  for backend <- [:ets, :inline, :segmented] do
+    @tag backend: backend
+    if backend != :ets, do: @tag(:postgres)
+
+    test "#{backend} discards an unused branch slot and keeps the rest of the family", c do
+      source = save_turn(c.store, "source")
+      assert {:ok, _} = Conversations.fork({c.store, source}, "unused", at: "run")
+
+      for number <- 2..64 do
+        assert {:ok, _} = Conversations.fork({c.store, "unused"}, "fork-#{number}", at: "run")
+      end
+
+      assert {:error, :fork_limit} = Conversations.fork({c.store, source}, "next", at: "run")
+      assert :ok = Conversations.discard_fork(c.store, "unused")
+      assert {:error, :not_found} = Store.load_agent_snapshot(c.store, "unused")
+
+      assert {:error, :subject_erased} =
+               Conversations.fork({c.store, source}, "unused", at: "run")
+
+      assert {:ok, _} = Conversations.fork({c.store, "fork-64"}, "next", at: "run")
+
+      assert {:ok, %{items: items}} = Retention.inventory(c.store, id: "next", limit: 100)
+      refute {:conversation, "unused"} in items
+      assert {:conversation, source} in items
+      assert {:conversation, "next"} in items
+    end
+  end
+
+  test "an unavailable manager leaves no regeneration branch", c do
+    source = owner(c, "source", ExAgent.new(model: %Test{script: ["Old answer"]}))
+    assert {:ok, _} = Server.chat(source, "Question")
+
+    assert {:error, :unavailable} =
+             Server.regenerate(source, destination: {__MODULE__.Absent, "missing"})
+
+    assert {:error, :not_found} = Store.load_agent_snapshot(c.store, "missing")
+  end
+
+  test "discard protects live or used branches and the family's only inventory references", c do
+    source = save_turn(c.store, "source")
+    assert {:ok, _} = Conversations.fork({c.store, source}, "used", at: "run")
+    branch = owner(c, "used", ExAgent.new(model: %Test{script: ["New answer"]}))
+    assert {:error, :fork_in_use} = Conversations.discard_fork(c.store, "used")
+    assert {:ok, %{output: "New answer"}} = Server.chat(branch, "New question")
+    stop_supervised!({Server, "used"})
+    assert {:error, :fork_in_use} = Conversations.discard_fork(c.store, "used")
+
+    source = save_turn(c.store, "another")
+    assert {:ok, _} = Conversations.fork({c.store, source}, "sole-copy", at: "run")
+    assert :ok = Store.save_agent_snapshot(c.store, Snapshot.new(agent_id: source, revision: 1))
+    assert {:error, :fork_retained_references} = Conversations.discard_fork(c.store, "sole-copy")
+    assert {:ok, %Snapshot{}} = Store.load_agent_snapshot(c.store, "sole-copy")
+  end
+
+  test "rejected regenerations leave no branches and consume no slots", c do
+    source = owner(c, "source", ExAgent.new(model: %Test{script: ["Old answer"]}))
+    assert {:ok, _} = Server.chat(source, "Question")
+
+    start_supervised!(
+      {Conversations,
+       name: @manager,
+       partitions: 1,
+       server: fn _ ->
+         [agent: ExAgent.new(model: %Test{}), store: c.store, continuation: continuation(c)]
+       end}
+    )
+
+    for number <- 1..65 do
+      id = "refused-#{number}"
+
+      assert {:error, :policy} =
+               Server.regenerate(source,
+                 destination: {@manager, id},
+                 admit: fn _, _ -> {:error, :policy} end
+               )
+
+      assert {:error, :not_found} = Store.load_agent_snapshot(c.store, id)
+    end
+
+    assert {:ok, %{branch: %{id: "success"}}} =
+             Server.regenerate(source, destination: {@manager, "success"})
+  end
+
   test "open external deferral in a branch retains the whole primary family", c do
     source = save_turn(c.store, "source")
     assert {:ok, _} = Conversations.fork({c.store, source}, "branch", at: "run")
@@ -233,6 +316,61 @@ defmodule ExAgent.ConversationForkTest do
              Conversations.fork({c.store, "uncertain"}, "invalid", at: "run")
 
     assert {:error, :not_found} = Store.load_agent_snapshot(c.store, "invalid")
+  end
+
+  test "forks a later settled snapshot turn after a tool exception without C7", c do
+    test = self()
+
+    exploding =
+      tool(fn ->
+        send(test, :tool_called)
+        raise "fixture exception"
+      end)
+
+    agent =
+      ExAgent.new(model: %Test{script: [call(), "Settled", "Continued"]}, tools: [exploding])
+
+    source =
+      start_supervised!(
+        {Server, agent: agent, agent_id: "volatile", namespace: @namespace, store: c.store}
+      )
+
+    assert {:error, %ExAgent.RunError{}} = Server.chat(source, "Failed turn")
+    assert_receive :tool_called
+    assert {:ok, second} = Server.chat(source, "Settled turn")
+    assert {:ok, _} = Conversations.fork(source, "copied", at: second.run_id)
+    assert {:ok, _} = Conversations.fork({c.store, "volatile"}, "cold", at: second.run_id)
+
+    branch =
+      owner(c, "copied", ExAgent.new(model: %Test{script: ["Continued"]}, tools: [exploding]))
+
+    assert {:ok, history} = Server.history(branch)
+    assert Enum.any?(Message.parts(history), &match?(%Part.ToolReturn{status: :unknown}, &1))
+    assert {:ok, %{output: "Continued"}} = Server.chat(branch, "New turn")
+    refute_received :tool_called
+
+    start_supervised!(
+      {Conversations,
+       name: @manager,
+       partitions: 1,
+       server: fn _ ->
+         [
+           agent: ExAgent.new(model: %Test{script: ["Regenerated"]}, tools: [exploding]),
+           store: c.store,
+           continuation: continuation(c)
+         ]
+       end}
+    )
+
+    assert {:ok, %{branch: %{id: "regenerated"}}} =
+             Server.regenerate(source, destination: {@manager, "regenerated"}, at: second.run_id)
+
+    assert {:ok, regenerated} =
+             Conversations.ensure(@manager, {@namespace, "regenerated"}, create: false)
+
+    assert {:ok, prefix} = Server.history(regenerated)
+    assert Enum.any?(Message.parts(prefix), &match?(%Part.ToolReturn{status: :unknown}, &1))
+    refute_received :tool_called
   end
 
   test "a guarded prefix keeps accepted rows through its first C7 claim", c do

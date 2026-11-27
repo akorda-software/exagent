@@ -361,6 +361,7 @@ defmodule <%= @web %>.ChatLive.Show do
       {:ok, id, nil} -> push_navigate(socket, to: ~p"/chat/#{id}")
       {:ok, id, key} -> push_navigate(socket, to: ~p"/chat/#{id}?#{admission_params(key)}")
       {:error, :admission_policy} -> put_flash(socket, :error, "The admission policy declined this message.")
+      {:error, :fork_limit} -> put_flash(socket, :error, "This conversation family has reached its limit of 64 branches.")
       {:error, :result_unconfirmed} -> put_flash(socket, :error, "Branch creation is unconfirmed.")
       {:error, _} -> put_flash(socket, :error, "The message could not be sent in a new conversation.")
     end

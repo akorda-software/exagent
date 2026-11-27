@@ -593,6 +593,11 @@ defmodule ExAgent.Mix.Doctor do
 
     {status, action, details} =
       cond do
+        version == 1 ->
+          {:warning,
+           "Run mix exagent.upgrade and apply the generated Ecto migration. The PostgreSQL Budget writer in 3.0 requires unified version 2 or later.",
+           Map.merge(details, %{pending_version: target, budget_writer_required_version: 2})}
+
         version < target ->
           {:warning, "Run mix exagent.upgrade and apply the generated Ecto migration.",
            Map.put(details, :pending_version, target)}
@@ -789,6 +794,14 @@ defmodule ExAgent.Mix.Doctor do
             :missing,
             "Update the Store writers and apply PostgreSQL Store migration 6 to this table.",
             %{reason: :store_migration_required, version: 6}
+          )
+
+        {:error, {:store_migration_required, 7}} ->
+          row(
+            "store.recovery",
+            :missing,
+            "Restore the timer index from unified ExAgent migration 3 to recover open timers.",
+            %{reason: :store_migration_required, version: 7}
           )
 
         {:error, {:invalid_lease_projection, issue}} ->

@@ -10,8 +10,10 @@ defmodule ExAgent.Chat.AGUI.Input do
   fresh wire `:run_id`. To resume, also pass `:resume` with `:id` (the Server's
   conversation ID), `:namespace`, `:record_id`, `:revision` and `:pending`.
   Bind this data to the paused attempt on the authorized thread and read
-  the pending items from `ExAgent.Server.pending/1`. Each pending item must
-  match the supplied scope and revision and receive one answer.
+  the full inbox from `ExAgent.Server.pending/1`. Every item must match the
+  supplied scope and revision. Send one answer per approval, input request
+  and deferral for a declared frontend tool. Timers and other external
+  deferrals stay in the inbox for the host or Recovery to resolve.
 
   A new run returns `message: %{id: id, text: text}` from the final user message.
   A resume returns `message: nil` and ordered commands:
@@ -27,7 +29,7 @@ defmodule ExAgent.Chat.AGUI.Input do
   An external effect requires a result receipt. The host applies
   commands with `ExAgent.Server.decide/4` and `ExAgent.Server.supply_result/4`
   under its own authorizer, keeping the original items for retries. Resume
-  only the exact revision returned by the final committed command.
+  with the exact ready reference when the inbox has settled.
 
   Wire history before the last message is discarded. A resumed run uses the
   Server's history. `:allow` optionally maps `:state` and `:forwarded_props` to
@@ -174,10 +176,11 @@ defmodule ExAgent.Chat.AGUI.Input do
   defp commands(wire, %{resume: %{pending: pending} = scope}, frontend) do
     with {:ok, _} <- last(wire, @max_items),
          {:ok, _} <- last(pending, @max_items),
-         true <- length(wire) == length(pending),
          {:ok, pairs} <- collect(pending, &pending_item(&1, scope)),
-         inbox <- Map.new(pairs),
-         true <- map_size(inbox) == length(pairs),
+         all <- Map.new(pairs),
+         true <- map_size(all) == length(pairs),
+         inbox <- Map.filter(all, fn {_, item} -> client_answer?(item, frontend) end),
+         true <- length(wire) == map_size(inbox),
          {:ok, ids} <- collect(wire, &interrupt_id/1),
          true <- MapSet.new(ids) == MapSet.new(Map.keys(inbox)),
          {:ok, commands} <- collect(wire, &command(&1, inbox, frontend)) do
@@ -193,12 +196,24 @@ defmodule ExAgent.Chat.AGUI.Input do
          %module{id: id, namespace: ns, record_id: record, revision: revision} = item,
          %{id: id, namespace: ns, record_id: record, revision: revision}
        )
-       when module in [ApprovalRequest, DeferredCall] do
+       when module == ApprovalRequest or
+              (module == DeferredCall and item.kind in [:input, :external, :timer]) do
     key = if module == ApprovalRequest, do: item.approval_id, else: item.deferral_id
     if id?(key), do: {:ok, {key, item}}, else: :error
   end
 
   defp pending_item(_, _), do: :error
+
+  defp client_answer?(%ApprovalRequest{}, _), do: true
+  defp client_answer?(%DeferredCall{kind: :input}, _), do: true
+
+  defp client_answer?(
+         %DeferredCall{kind: :external, meta: @frontend_meta, tool_name: name},
+         frontend
+       ),
+       do: match?({:ok, _}, frontend_tool(frontend, name))
+
+  defp client_answer?(_, _), do: false
 
   defp interrupt_id(%{"interruptId" => id, "status" => status})
        when status in ["resolved", "cancelled"],

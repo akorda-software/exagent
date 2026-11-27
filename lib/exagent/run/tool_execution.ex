@@ -778,6 +778,9 @@ defmodule ExAgent.Run.ToolExecution do
         {%{interrupted_return(call) | usage: usage}, false,
          {:tool_execution_failed, tool.name, reason}}
 
+      {:defer, %{"kind" => "timer"}} when not tool.requires_deferral ->
+        {interrupted_return(call), false, {:invalid_tool_result, tool.name, :unsupported_return}}
+
       {:defer, data} ->
         {tool_return(call, :deferred, data), false, nil}
 

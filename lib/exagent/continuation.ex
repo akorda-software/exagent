@@ -960,7 +960,12 @@ defmodule ExAgent.Continuation do
   defp normalize_decision(:cancel), do: {:ok, :cancel}
   defp normalize_decision(_), do: {:error, :invalid_decision}
 
-  @doc candidate_variants: [:mcp_input_responses, :mcp_input_required, :timer_due]
+  @doc candidate_variants: [
+         :mcp_input_responses,
+         :mcp_input_required,
+         :timer_due,
+         :timer_input_not_supported
+       ]
   @doc """
   Record the result of a deferred call listed by `pending/2`, without resuming
   the run. Supply `{:succeeded, value}` with JSON or declared multimodal
@@ -972,7 +977,8 @@ defmodule ExAgent.Continuation do
   form responses keyed by the peer's request IDs. A subsequent
   `ExAgent.resume/3` sends a new round of the original tool call. The journal
   keeps the prior round's confirmed input request. Only the peer can report
-  success or failure for the remote call. For this deferral, a supplied
+  success or failure for the remote call. A timer rejects this form with
+  `{:error, {:invalid_result, :input_not_supported}}`. For an MCP input deferral, a supplied
   `{:succeeded, value}` or `{:failed, content}` returns
   `{:error, :mcp_input_required}`. To settle locally without sending another
   round, supply `{:denied, content}` or `{:not_executed, content}`.
@@ -1011,8 +1017,9 @@ defmodule ExAgent.Continuation do
          {:ok, record} <- Store.load_record(store, :agent, call.id),
          :ok <- deferral_presentation(record, call),
          :ok <- supplied_tool(record, call, tool),
-         true <- MCPInput.tool?(tool) or {:error, :tool_mismatch},
          effect = record["execution"]["effects"][call.deferral_id],
+         :ok <- check_input_result(effect),
+         true <- MCPInput.tool?(tool) or {:error, :tool_mismatch},
          {:ok, responses} <- MCPInput.answers(effect["outcome"]["data"]["meta"], responses),
          intent = effect["intent"],
          {:ok, actor_id} <-
@@ -1081,6 +1088,11 @@ defmodule ExAgent.Continuation do
   end
 
   def supply_result(_, _, _, _), do: {:error, {:invalid_result, :unsupported_result}}
+
+  defp check_input_result(%{"outcome" => %{"data" => %{"kind" => "timer"}}}),
+    do: {:error, {:invalid_result, :input_not_supported}}
+
+  defp check_input_result(_), do: :ok
 
   defp supplied_result({status, value}, tool) when status in @supplied_statuses do
     case supplied_content(status, value, tool) do

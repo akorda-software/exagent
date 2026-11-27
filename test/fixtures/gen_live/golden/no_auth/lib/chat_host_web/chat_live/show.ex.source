@@ -526,6 +526,13 @@ defmodule ChatHostWeb.ChatLive.Show do
       {:error, :admission_policy} ->
         put_flash(socket, :error, "The admission policy declined this message.")
 
+      {:error, :fork_limit} ->
+        put_flash(
+          socket,
+          :error,
+          "This conversation family has reached its limit of 64 branches."
+        )
+
       {:error, :result_unconfirmed} ->
         put_flash(socket, :error, "Branch creation is unconfirmed.")
 

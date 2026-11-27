@@ -337,18 +337,30 @@ settled results remain historical messages. Signed Claude and encrypted
 Responses reasoning are retired. If the prefix contains open effects or
 deferred work, the Store returns `{:error, :open_effects}`. A subsequent
 open turn can stay with the source when the selected prefix ends earlier.
+For a snapshot-only conversation, a later settled turn can include an
+earlier failed tool's historical `:unknown` return. The branch carries that
+record of uncertainty in its messages and starts fresh work from the fork.
 
 Use `Server.regenerate/2` to fork immediately before the latest user turn and
 admit its prompt on the new owner. Supply `:prompt` for a replacement or
 `:at` for an explicit user turn. Supply the host's normal run options,
 including an admission key to reconcile an unconfirmed send. The returned
-receipt identifies the branch and the new run. If the branch exists but
-admission fails, the return includes `{:branch_created, branch, reason}`.
-Read the branch by its original destination ID after an unconfirmed fork.
+receipt identifies the branch and the new run. An unavailable manager
+is refused before creating a branch. A confirmed admission refusal
+discards the branch when its seed is eligible for release. If a branch
+is retained, the error wraps the reason in `{:branch_created, branch, reason}`.
+Read the branch by its original destination ID after an unconfirmed fork
+or admission.
 
-One retention subject can have up to 64 branches. Inventory and erasure
-from any member include the original and the other branches. The
-application still owns its conversation rows and dependent stores.
+One retention subject can have up to 64 branches. Both calls return
+`{:error, :fork_limit}` when the family is full. To release a slot, quiesce
+an unused branch across all nodes and call `Conversations.discard_fork(store, id)`.
+It removes the initial seed and seals the ID if no admissions or owner exist
+and each inventory reference is still present elsewhere in the family.
+If the branch has run or holds the family's only copy of a reference, it
+remains retained. Inventory and erasure from any retained member include
+the original and all retained branches. The application owns its
+conversation rows and dependent stores.
 
 ## Server states
 

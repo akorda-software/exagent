@@ -469,16 +469,21 @@ a fresh wire run ID. In the decoder binding add `:resume` with the
 authorized conversation `:id` and `:namespace`, the `:record_id` and
 `:revision` from `Server.continuation/1`, and `:pending` from
 `Server.pending/1` for that revision. If the revision changed, refresh
-the pending view. `resume` contains one entry per interrupt. Send
+the pending view. `resume` contains one entry per approval, input request
+and declared frontend tool deferral. Send
 `%{"approved" => true}` or `%{"approved" => false}` for approval.
 An `input_required` interrupt and `exagent.input` carry identifiers for
 form review. Retrieve the form through an authorized pending read and
 use the MCP response map as the interrupt's payload.
 
+Show `timer_wait` and `exagent.timer` with the supplied `wakeAt` as status.
+Omit timer and host-owned external IDs from `resume`. The host or Recovery
+settles those items. A request with only passive waits stays paused.
+
 Apply `{:decide, request, decision}` with `Server.decide/4` and
 `{:input, call, supplied}` with `Server.supply_result/4`. Supply trusted
 tools and the host authorizer. Begin reading before committing commands
-and resume only with the exact ready reference in the final receipt.
+and resume with the exact ready reference after every item has settled.
 ExAgent keeps the original Server run ID. For frontend tools, expose
 host-built `Chat.AGUI.Input.frontend_tool/1` definitions in the decoder
 binding and offer the returned tools with the run's C7 definition.

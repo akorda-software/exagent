@@ -65,8 +65,11 @@ defmodule ExAgent.Tool do
   Set `:requires_deferral` to `true` for a callable that needs to return
   `{:defer, meta}`. Only a root agent with a compatible continuation can
   execute it. Other runs reject the call before recording a tool intent or
-  invoking the callable. This flag defaults to `false` and is part of the
-  continuation fingerprint. The provider sees only the ordinary definition.
+  invoking the callable. Declare it for timer tools so PostgreSQL can
+  require the timer index before running the callable. PostgreSQL roots
+  with a deferral-capable tool require unified migration 3. The flag defaults
+  to `false` and is part of the continuation fingerprint. The provider sees
+  only the ordinary definition.
 
   Calls from one model response run concurrently by default, bounded by the
   agent's `:tool_timeout`. Optional fields refine that per tool:
@@ -125,6 +128,7 @@ defmodule ExAgent.Tool do
   | any other tuple, a bare `:error`, a returned `%ExAgent.ModelRetry{}` (alone or in `{:error, _}`), a non-UTF-8 or non-binary message | `:unknown` | the same fixed notice | fails with `{:invalid_tool_result, name, :unsupported_return}` |
   | a value that is not JSON-portable, with no declared result schema | `:unknown` | the same fixed notice | fails with `{:invalid_tool_result, name, errors}` |
   | `{:defer, meta}`, `{:defer, meta, kind: :external \\| :input}` | `:deferred` | nothing until a result is supplied | pauses with a durable `:continuation`; otherwise `:unknown` and fails with `{:deferral_unsupported, name}` |
+  | `{:defer, meta, kind: :timer, wake_at: utc_ms}` (candidate) | `:deferred` | nothing until a result is supplied or the timer elapses | pauses with a durable `:continuation` |
   | no return: the admission (hooks, validation, permissions, `:approve`) outlived the timeout | `:not_executed` | the fixed notice "The tool call was stopped before it ran." | fails with `{:tool_admission_timeout, name}` |
 
   Use `{:retry, message}` when the model's input can be corrected and repeating
@@ -143,7 +147,8 @@ defmodule ExAgent.Tool do
   default) means the outside work may have effects; `kind: :input` only waits
   for data. Use `{:defer, meta, kind: :timer, wake_at: utc_ms}` to wait for a
   supplied result until the Store clock reaches an absolute UTC millisecond
-  timestamp. An elapsed timer supplies a local `:not_executed` result.
+  timestamp. The two timer options may appear in either order. An elapsed
+  timer supplies a local `:not_executed` result.
   Input and timer deferrals can be cancelled cleanly. The callable is never invoked again:
   the host records what happened with `ExAgent.Continuation.supply_result/4`
   and resumes. Deferrals need an agent run (not a delegated child) with a
