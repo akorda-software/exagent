@@ -1,0 +1,87 @@
+defmodule <%= @worker %> do
+  use ExAgent.Jobs.Durable, queue: :exagent, max_attempts: 20
+
+  import Ecto.Query
+  alias <%= @agent %>, as: Background
+  alias <%= @repo %>, as: Repo
+  alias ExAgent.{Catalog, Jobs.Durable, Models.Test}
+
+  @id <%= inspect(@case_name) %>
+  # Advance these versions when changing the behavior of the policy, tools or model script.
+  @policy %{"id" => @id <> "/policy", "version" => "1"}
+  @model %{"id" => @id <> "/model", "version" => "1"}
+  @receipts "exagent_background_receipts"
+
+  def start(jobs, id, reference, opts \\ []) do
+    {definition, _catalog} = catalog_lock()
+    Durable.start(jobs, id, definition, reference, opts)
+  end
+
+  @impl Durable
+  def definition(_tenant) do
+    {_definition, catalog} = catalog_lock()
+    {catalog, permissions: Background.permissions(), deps: %{record_receipt: &record_receipt/2}}
+  end
+
+  def catalog_lock do
+    # For a shared tenant budget, pass spend_budget: budget to Background.agent/1
+    # when resolving the agent for an authorized tenant. Use UsageLimits.Budget
+    # with its Postgres adapter and the same tenant account on every delivery.
+    agent = Background.agent(reconcile: &lookup_receipt/1)
+    codec = %{dump: &dump_model/1, load: &load_model/2}
+
+    {:ok, ref} =
+      Catalog.fingerprint(
+        id: @id, agent: agent, policy: @policy, model_ref: @model,
+        model_codec: codec, permissions: Background.permissions()
+      )
+
+    binding = %{definition: ref, policy: @policy, model_ref: @model, model_codec: codec}
+    {ref, Catalog.new([{ref, agent, binding}])}
+  end
+
+  @impl Durable
+  def recovery(tenant, definition) do
+    %{namespace: scope} = Durable.store(Durable.new(__MODULE__, tenant))
+    [actor: {scope, definition}, authorize: &authorize_recovery/3, model: :leave]
+  end
+
+  defp authorize_recovery({scope, definition}, operation, %{
+         definition: definition,
+         record: %{"key" => [scope, "agent", _]}
+       })
+       when operation in [:recover, :reconcile_tool],
+       do: {:ok, "background-job-recovery"}
+
+  defp authorize_recovery(_, _, _), do: {:error, :unauthorized}
+
+  defp record_receipt(key, reference) do
+    case Repo.insert_all(@receipts, [%{effect_key: key, reference: reference}],
+           on_conflict: :nothing, conflict_target: [:effect_key], log: false) do
+      {1, _} -> {:ok, reference}
+      {0, _} ->
+        if recorded_reference(key) == reference,
+          do: {:ok, reference},
+          else: {:error, "The receipt key belongs to another reference"}
+    end
+  end
+
+  defp lookup_receipt(key) do
+    case recorded_reference(key) do
+      nil -> :unknown
+      reference -> {:confirmed, %{"status" => "succeeded", "data" => reference}}
+    end
+  end
+
+  defp recorded_reference(key) do
+    Repo.one(
+      from(receipt in @receipts, where: receipt.effect_key == ^key, select: receipt.reference),
+      log: false
+    )
+  end
+
+  defp dump_model(%Test{index: index}), do: {:ok, %{"index" => index}}
+
+  defp load_model(%Test{} = model, %{"index" => index}) when is_integer(index) and index >= 0,
+    do: {:ok, %{model | index: index}}
+end

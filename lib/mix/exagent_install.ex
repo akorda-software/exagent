@@ -17,7 +17,8 @@ if Code.ensure_loaded?(Igniter) do
 
     def check_task_result(result), do: result
 
-    defp options!(i) do
+    @doc false
+    def options!(i) do
       # Igniter has already parsed its own global flags and grouped task arguments.
       # Each ExAgent switch retains its occurrences until this boundary.
       opts = i.args.options
@@ -105,13 +106,74 @@ if Code.ensure_loaded?(Igniter) do
     end
 
     defp install_oban(i, repo) do
-      i = Deps.add_dep(i, {:oban, "~> 2.24"}, on_exists: :skip)
+      configured? = Config.configures_key?(i, "config.exs", Application.app_name(i), Oban)
 
-      if Config.configures_key?(i, "config.exs", Application.app_name(i), Oban) do
+      # An existing Oban configuration also works in hosts that declare deps inline.
+      if configured? and Code.ensure_loaded?(Oban) do
         i
       else
-        compose_oban(i, repo)
+        i = Deps.add_dep(i, {:oban, "~> 2.24"}, on_exists: :skip)
+        if configured?, do: i, else: compose_oban(i, repo)
       end
+    end
+
+    @doc false
+    def install_agent_jobs(i, opts, generate) do
+      with_repo(i, opts, fn i, repo ->
+        {i, postgres?} = postgres_repo?(i, repo)
+        app = Application.app_name(i)
+        oban_repo = Elixir.Application.get_env(app, Oban, [])[:repo]
+
+        cond do
+          !postgres? ->
+            Igniter.add_issue(i, "Durable agents require a PostgreSQL Repo")
+
+          oban_repo && oban_repo != repo ->
+            Igniter.add_issue(i, "Select the PostgreSQL Repo used by Oban: #{inspect(oban_repo)}")
+
+          true ->
+            i
+            |> install_oban(repo)
+            |> schema_migration(repo, [])
+            |> agent_receipts_migration(repo)
+            |> Config.configure_new("config.exs", app, [Oban, :queues, :exagent], 4)
+            |> configure_lifeline(app)
+            |> Config.configure_new("test.exs", app, [Oban, :testing], :manual)
+            |> ensure_durable_jobs()
+            |> generate.(repo)
+        end
+      end)
+    end
+
+    defp configure_lifeline(i, app) do
+      if Config.configures_key?(i, "config.exs", app, [Oban, :plugins]) do
+        i
+      else
+        Config.configure_new(i, "config.exs", app, [Oban, :lifeline], rescue_after: {2, :hours})
+      end
+    end
+
+    defp ensure_durable_jobs(i) do
+      if Code.ensure_loaded?(ExAgent.Jobs.Durable),
+        do: i,
+        else: Igniter.add_task(i, "deps.compile", ["exagent", "--force"])
+    end
+
+    defp agent_receipts_migration(i, repo) do
+      {i, migrations} = repo_migrations(i, repo)
+
+      Ecto.gen_migration(i, repo, "create_exagent_background_receipts",
+        on_exists: :skip,
+        timestamp: migration_timestamp(migrations),
+        body: """
+        def change do
+          create table(:exagent_background_receipts, primary_key: false) do
+            add :effect_key, :text, primary_key: true
+            add :reference, :text, null: false
+          end
+        end
+        """
+      )
     end
 
     defp compose_oban(i, repo) do
@@ -485,9 +547,10 @@ if Code.ensure_loaded?(Igniter) do
       end
     end
 
-    defp module_directory(i, nil), do: {i, nil}
+    @doc false
+    def module_directory(i, nil), do: {i, nil}
 
-    defp module_directory(i, module) do
+    def module_directory(i, module) do
       case ProjectModule.find_module(i, module) do
         {:ok, {i, source, _}} -> {i, Path.dirname(source.path)}
         {:error, i} -> {i, nil}
@@ -519,7 +582,8 @@ if Code.ensure_loaded?(Igniter) do
       end)
     end
 
-    defp test_directory(i, dir) do
+    @doc false
+    def test_directory(i, dir) do
       source_root =
         i
         |> IgniterConfig.get(:source_folders)
@@ -645,13 +709,17 @@ if Code.ensure_loaded?(Igniter) do
     defp route_block?(_, _), do: false
 
     defp template(i, name, path, assigns, opts \\ [on_exists: :skip]) do
+      copy_template(i, "exagent.gen.live/#{name}.eex", path, assigns, opts)
+    end
+
+    @doc false
+    def copy_template(i, name, path, assigns, opts \\ [on_exists: :skip]) do
       # Igniter relocates new modules during the write. Keep the host's paths
       # for these templates without changing its .igniter.exs.
       fixed_paths = [path | IgniterConfig.get(i, :dont_move_files)]
       config = Keyword.put(i.assigns[:igniter_exs] || [], :dont_move_files, fixed_paths)
 
-      template =
-        :exagent |> :code.priv_dir() |> Path.join("templates/exagent.gen.live/#{name}.eex")
+      template = :exagent |> :code.priv_dir() |> Path.join("templates/#{name}")
 
       i
       |> Igniter.assign(:igniter_exs, config)

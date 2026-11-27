@@ -287,10 +287,14 @@ defmodule PackageAcceptance.Isolation do
       assert Map.has_key?(files, "priv/templates/exagent.gen.live/#{name}.eex")
     end
 
+    for name <- ~w(agent tools agent_test eval cassette worker worker_test) do
+      assert Map.has_key?(files, "priv/templates/exagent.gen.agent/#{name}.eex")
+    end
+
     consumer = Path.join(base, "without-igniter")
     File.mkdir!(consumer)
 
-    for task <- ["exagent.install", "exagent.gen.live"] do
+    for task <- ["exagent.install", "exagent.gen.live", "exagent.gen.agent"] do
       file = Path.join(base, task <> ".ex")
       File.write!(file, Map.fetch!(files, "lib/mix/tasks/#{task}.ex"))
 

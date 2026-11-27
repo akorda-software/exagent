@@ -1,0 +1,26 @@
+defmodule <%= @agent %>Eval do
+  use ExAgent.Eval.Suite, name: <%= inspect(@case_name) %>
+
+  alias <%= @agent %>, as: Background
+  alias ExAgent.Eval
+
+  @impl true
+  def target(_opts), do: Background.agent([])
+
+  @impl true
+  def cases do
+    [Eval.Case.new(<%= inspect(@case_name) %>, "example",
+       expected: %{"status" => "recorded", "reference" => "example"})]
+  end
+
+  @impl true
+  def evaluators, do: [Eval.equals()]
+
+  @impl true
+  def options do
+    [
+      run_opts: [permissions: Background.permissions(), approve: fn _ -> :approve end],
+      fixtures: [tool_stubs: %{"record_receipt" => fn %{"reference" => reference} -> reference end}]
+    ]
+  end
+end

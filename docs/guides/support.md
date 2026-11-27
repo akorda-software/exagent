@@ -29,14 +29,14 @@ callback was exercised during a rolling deploy and with Oban Lifeline on a
 live provider request. Provider coverage follows the named profiles and the
 capability limits below. [Upgrade guide](migration.md#check-the-api-stability-tier)
 
-The ExAgent calls emitted by 3.0's `mix exagent.install` and
-`mix exagent.gen.live` remain compatible throughout 3.x. A change that would
+The ExAgent calls emitted by 3.0's `mix exagent.install`, `mix exagent.gen.live`
+and `mix exagent.gen.agent` remain compatible throughout 3.x. A change that would
 break generated code requires a deprecation cycle or a rewrite provided by
 `mix exagent.upgrade`. The generator contract test checks the exact set of
-candidate calls in both generated variants, including the host tests.
-`Server.regenerate/2` and `Server.regeneration_target/1` are covered by this
-guarantee. Calls exercised in the source repository's regression suite
-follow the stability tier of their API.
+candidate calls in the generated apps, host tests and Eval suite.
+`Server.regenerate/2`, `Server.regeneration_target/1`, `Eval.Case.new/3` and
+`Eval.equals/0` are covered by this guarantee. Calls exercised in the source
+repository's regression suite follow the stability tier of their API.
 
 `ExAgent.Migration.up/1`, `down/1`, `current_version/0` and
 `migrated_version/1` are stable. The unified PostgreSQL version sequence is

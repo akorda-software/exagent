@@ -1,0 +1,114 @@
+{
+  "version": 1,
+  "format": "exagent.fixture",
+  "case": "background:billing/refunds",
+  "exagent": "3.0.0",
+  "attempts": [
+    {
+      "attempt": 1,
+      "grading": [],
+      "interactions": [
+        {
+          "fingerprint": "213934eafa46c1da674f78678a40422492dfa86379e58090d8abc841ddd9bf87",
+          "ordinal": 1,
+          "path": [],
+          "response": {
+            "__type__": "response",
+            "finish_reason": "tool_calls",
+            "model_name": "test",
+            "parts": [
+              {
+                "__type__": "tool_call",
+                "args": {
+                  "reference": "example"
+                },
+                "kind": "function",
+                "tool_call_id": "record",
+                "tool_name": "record_receipt"
+              }
+            ],
+            "timestamp": "2026-11-27T20:56:17.482840Z",
+            "usage": {
+              "accounting": {
+                "availability": {
+                  "cache_read": "unavailable",
+                  "cache_write": "unavailable",
+                  "input": "unavailable",
+                  "output": "unavailable",
+                  "reasoning": "unavailable"
+                },
+                "cost": {
+                  "availability": "unavailable",
+                  "cents": null,
+                  "quality": "estimated",
+                  "source": "unknown",
+                  "subtotal_cents": null
+                },
+                "input_semantics": "unknown",
+                "provider_presence": "unknown",
+                "quality": "unknown",
+                "reasoning_semantics": "unknown",
+                "source": "model",
+                "version": 1
+              },
+              "details": {},
+              "input_tokens": null,
+              "output_tokens": null
+            }
+          }
+        },
+        {
+          "fingerprint": "37227f1e12f15b4f61432cb5a633dde1c478fac6ada6dc2ef79e1b4c9bb2f37b",
+          "ordinal": 1,
+          "path": [],
+          "response": {
+            "__type__": "response",
+            "finish_reason": "tool_calls",
+            "model_name": "test",
+            "parts": [
+              {
+                "__type__": "tool_call",
+                "args": {
+                  "reference": "example",
+                  "status": "recorded"
+                },
+                "kind": "function",
+                "tool_call_id": "finish",
+                "tool_name": "final_result"
+              }
+            ],
+            "timestamp": "2026-11-27T20:56:17.511369Z",
+            "usage": {
+              "accounting": {
+                "availability": {
+                  "cache_read": "unavailable",
+                  "cache_write": "unavailable",
+                  "input": "unavailable",
+                  "output": "unavailable",
+                  "reasoning": "unavailable"
+                },
+                "cost": {
+                  "availability": "unavailable",
+                  "cents": null,
+                  "quality": "estimated",
+                  "source": "unknown",
+                  "subtotal_cents": null
+                },
+                "input_semantics": "unknown",
+                "provider_presence": "unknown",
+                "quality": "unknown",
+                "reasoning_semantics": "unknown",
+                "source": "model",
+                "version": 1
+              },
+              "details": {},
+              "input_tokens": null,
+              "output_tokens": null
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "recorded_at": "2026-11-27T20:56:17.519718Z"
+}

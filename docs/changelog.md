@@ -22,6 +22,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   and policy denial from both Hex TARs.
   [Migration](guides/migration.md#offer-ash-actions-with-durable-approval)
 
+- Candidate `mix exagent.gen.agent Name` generates a background agent with
+  typed output, a reviewed write, run limits, a replayable offline Eval and
+  an Oban worker that recovers through C7. The deployment lock accepts
+  multiple background definitions and preserves the chat entry.
+  [Setup](guides/recipes/continuation-jobs.md#generate-a-background-agent) ·
+  [Migration](guides/migration.md#adopt-a-generated-background-agent)
+
 - C7 groups its Store reducers by transition phase and its frame code by
   delegation, cursor restoration and workflow validation.
 

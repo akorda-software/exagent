@@ -20,6 +20,12 @@ reviewed drafts, durable approval and accepted transcript replay. Both
 variants run the compiled admission hook. The local variant also checks the
 production guard.
 
+The profile also generates a durable background agent in the authenticated
+Phoenix host and in a new Mix application with Ecto and Oban. It checks that
+regeneration preserves sources, the Phoenix lock protects both definitions,
+and both hosts compile strictly, recover a committed write after a killed
+delivery, and replay the generated Eval without reaching a provider.
+
 The profile finishes with `bin/ttfa` on a fresh `mix phx.new` app and the same
 candidate sources. It applies the single-command installer, runs the
 generated tests and Doctor, approves a scripted tool through `/chat` and

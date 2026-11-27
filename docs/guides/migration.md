@@ -1833,6 +1833,21 @@ census. Oban arguments and continuation reference formats remain valid.
    references. Keep any definition still needed to read retained history.
 [Deploy with open continuations](durability-and-approvals.md#deploy-with-open-continuations)
 
+### Adopt a generated background agent
+
+Run `mix exagent.gen.agent Name` to add a background agent to an existing
+host. Apply the generated migrations with Ecto. The example receipt table
+belongs to the host. Keep its migration and adapt the write and read-only
+lookup together when replacing the example effect.
+
+The generator registers each worker's lock callback under
+`:exagent_background_catalogs`. Keep the existing `:exagent_catalog_lock`
+callback for chat or a custom primary catalogue. Both contribute to the same
+`priv/exagent/catalog.lock`. Keep the previous worker definitions and bindings
+available when updating a deployed reference. Run `mix exagent.catalog.lock --check`
+against the compiled host before deploying.
+[Background agent setup](recipes/continuation-jobs.md#generate-a-background-agent)
+
 ### Lock durable agent definitions before deployment
 
 Use `Catalog.fingerprint/1` for a new or changed durable agent. Pass the
@@ -1850,10 +1865,11 @@ revision for changed behavior.
 
 Run `mix exagent.catalog.lock` on a checkout that serves the deployed
 definition before making changes. Commit `priv/exagent/catalog.lock` with
-the catalogue. The lock stores the active reference and a fingerprint of
-each protected agent and binding. The active reference includes turn
-permissions. A restored run uses the permission floor saved in C7 and
-the host's current permissions.
+the catalogue. The lock stores the primary active reference and the
+fingerprints of all protected agents and bindings. When the host has only
+generated worker callbacks, the first key by name supplies the primary.
+Each active reference includes turn permissions. A restored run uses the
+permission floor saved in C7 and the host's current permissions.
 
 If the lock contains only draft definitions from before your first
 deployment, and no durable runs or queued jobs you intend to keep use

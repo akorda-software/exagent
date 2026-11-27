@@ -1,0 +1,59 @@
+defmodule ChatHost.Agents.Billing.Refunds do
+  alias ChatHost.Agents.Billing.Refunds.Tools, as: Tools
+  alias ExAgent.{Models.Test, Permissions, UsageLimits}
+  alias ExAgent.Message.Part.{ToolCall, ToolReturn, User}
+
+  @output %{
+    "type" => "object",
+    "properties" => %{
+      "status" => %{"enum" => ["recorded", "not_recorded"], "type" => "string"},
+      "reference" => %{"type" => ["string", "null"]}
+    },
+    "required" => ["status", "reference"],
+    "additionalProperties" => false
+  }
+
+  def agent(opts) do
+    ExAgent.new(
+      model: Keyword.get_lazy(opts, :model, &example_model/0),
+      instructions: "Record the supplied reference with record_receipt. Report its outcome.",
+      tools: Tools.approved_tools(opts[:reconcile]),
+      output: @output,
+      usage_limits: %UsageLimits{request_limit: 4, tool_calls_limit: 2},
+      spend_budget: opts[:spend_budget]
+    )
+  end
+
+  def permissions do
+    Permissions.new!(default: :deny, rules: [{"record_receipt", :allow}])
+  end
+
+  # The offline model demonstrates the whole tool round before returning typed output.
+  defp example_model, do: %Test{script: [&request_write/2, &report_outcome/2]}
+
+  defp request_write(messages, _params) do
+    %User{content: reference} = Enum.find(List.last(messages).parts, &is_struct(&1, User))
+
+    {:tool_calls,
+     [
+       %ToolCall{
+         tool_name: "record_receipt",
+         tool_call_id: "record",
+         args: %{"reference" => reference}
+       }
+     ]}
+  end
+
+  defp report_outcome(messages, _params) do
+    args =
+      case List.last(messages).parts do
+        [%ToolReturn{status: :succeeded, content: reference}] ->
+          %{"status" => "recorded", "reference" => reference}
+
+        [%ToolReturn{}] ->
+          %{"status" => "not_recorded", "reference" => nil}
+      end
+
+    {:tool_calls, [%ToolCall{tool_name: "final_result", tool_call_id: "finish", args: args}]}
+  end
+end

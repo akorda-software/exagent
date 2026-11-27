@@ -1,0 +1,133 @@
+defmodule <%= @worker %>Test do
+  use ExUnit.Case, async: false
+
+  import Ecto.Query
+  alias <%= @worker %>, as: Worker
+  alias <%= @repo %>, as: Repo
+  alias Ecto.Adapters.SQL.Sandbox
+  alias ExAgent.{Continuation, Jobs.Durable}
+
+  @oban Module.concat(__MODULE__, Oban)
+  @receipts "exagent_background_receipts"
+
+  setup do
+    # Separate processes must see committed rows, including after the worker dies.
+    if Repo.config()[:pool] == Sandbox do
+      :ok = Sandbox.mode(Repo, :auto)
+      on_exit(fn -> Sandbox.mode(Repo, :manual) end)
+    end
+
+    :ok
+  end
+
+  test "a restarted queue resumes the approved job and reconciles a committed write once" do
+    tenant = Ecto.UUID.generate()
+    reference = "receipt-" <> tenant
+    id = Durable.new_id()
+    first = start_queue()
+    jobs = Durable.new(Worker, tenant, oban: @oban)
+    store = Durable.store(jobs)
+
+    on_exit(fn ->
+      Repo.delete_all(from(receipt in @receipts, where: receipt.reference == ^reference), log: false)
+      Repo.delete_all(from job in Oban.Job, where: fragment("?->>'job_id' = ?", job.args, ^id))
+    end)
+
+    assert {:ok, ^id} = Worker.start(jobs, id, reference, lease_ms: 1_500)
+    assert %{snoozed: 1, failure: 0} = drain()
+    assert {:ok, [%{tool_name: "record_receipt"} = review]} = Continuation.pending(store, id)
+    %{approval_id: approval_id, payload_hash: payload_hash} = review
+    assert receipt_count(reference) == 0
+
+    stop_supervised!(@oban)
+    refute Process.alive?(first)
+    assert start_queue() != first
+    jobs = Durable.new(Worker, tenant, oban: @oban)
+    store = Durable.store(jobs)
+    assert {:ok, [%{approval_id: ^approval_id, payload_hash: ^payload_hash}]} =
+             Continuation.pending(store, id)
+
+    authorize = fn
+      :reviewer, :approve, %{id: ^id, tool_name: "record_receipt"} -> {:ok, "test-reviewer"}
+      _, _, _ -> {:error, :unauthorized}
+    end
+
+    assert {:error, :unauthorized} =
+             Continuation.decide(store, review, :approve, actor: :guest, authorize: authorize)
+
+    assert {:ok, {:ok, ^id}} =
+             Repo.transaction(fn ->
+               assert {:ok, %{status: :approved}} =
+                        Continuation.decide(store, review, :approve,
+                          actor: :reviewer, authorize: authorize
+                        )
+
+               Durable.wake(jobs, id)
+             end)
+
+    # Freeze the INSERT after its database reply and before the tool can return.
+    test = self()
+    event = Repo.config()[:telemetry_prefix] ++ [:query]
+    handler = {__MODULE__, id}
+    {owner, monitor} = spawn_monitor(fn ->
+      receive do
+        :deliver -> drain()
+      end
+    end)
+    on_exit(fn -> Process.exit(owner, :kill) end)
+    :ok = :telemetry.attach(handler, event, &__MODULE__.after_write/4, {test, reference})
+    on_exit(fn -> :telemetry.detach(handler) end)
+    send(owner, :deliver)
+
+    assert_receive {:receipt_inserted, writer}, 5_000
+    assert receipt_count(reference) == 1
+    Process.exit(owner, :kill)
+    Process.exit(writer, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^owner, :killed}
+    assert {:ok, %{status: :executing, lease_until: until}} = Continuation.get(store, id)
+    Process.sleep(max(0, until - System.system_time(:millisecond) + 1))
+    assert {:ok, %{status: :recovery_required}} = Durable.status(jobs, id)
+
+    assert {:ok, ^id} = Durable.wake(jobs, id)
+    assert %{snoozed: 1, failure: 0} = drain()
+    assert {:ok, %{status: :uncertain}} = Continuation.get(store, id)
+    assert {:ok, ^id} = Durable.wake(jobs, id)
+    assert %{snoozed: 1, failure: 0} = drain()
+    assert {:ok, %{status: :ready}} = Continuation.get(store, id)
+    assert {:ok, ^id} = Durable.wake(jobs, id)
+    assert %{success: 1, failure: 0} = drain()
+    assert {:ok, %{status: :succeeded, result: result}} = Durable.status(jobs, id)
+    assert Jason.decode!(result) == %{"status" => "recorded", "reference" => reference}
+
+    assert {:ok, ^id} = Durable.wake(jobs, id)
+    assert %{success: 1, failure: 0} = drain()
+    assert receipt_count(reference) == 1
+    refute_received {:receipt_inserted, _}
+  end
+
+  @doc false
+  def after_write(_, _, %{source: @receipts, query: "INSERT " <> _, params: params}, {test, reference}) do
+    if reference in params do
+      send(test, {:receipt_inserted, self()})
+
+      receive do
+        :continue -> :ok
+      after
+        10_000 -> :ok
+      end
+    end
+  end
+
+  def after_write(_, _, _, _), do: :ok
+
+  defp start_queue do
+    opts = Application.fetch_env!(:<%= @app %>, Oban)
+    start_supervised!({Oban, Keyword.merge(opts, name: @oban, testing: :manual)})
+  end
+
+  defp drain, do: Oban.drain_queue(@oban, queue: :exagent, with_safety: false)
+
+  defp receipt_count(reference) do
+    Repo.aggregate(from(receipt in @receipts, where: receipt.reference == ^reference), :count)
+  end
+end

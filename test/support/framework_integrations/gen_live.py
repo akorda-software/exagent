@@ -35,18 +35,27 @@ def qualify(args, root):
     mix = work / "mix"
     shutil.copytree(os.environ["MIX_ARCHIVES"], mix / "archives")
     shutil.copy2(os.environ["MIX_REBAR3"], mix / "rebar3")
+    hex_cache = Path(os.environ.get("HEX_HOME", Path.home() / ".hex"))
+    if (hex_cache / "packages/hexpm").is_dir():
+        shutil.copytree(hex_cache / "packages/hexpm", work / "hex/packages/hexpm")
+    if (hex_cache / "cache.ets").is_file():
+        (work / "hex").mkdir(exist_ok=True)
+        shutil.copy2(hex_cache / "cache.ets", work / "hex/cache.ets")
+
     env = dict(PATH=os.environ["PATH"], HOME=str(work), LANG="C.UTF-8", MIX_ENV="test",
                MIX_HOME=str(mix), MIX_ARCHIVES=str(mix / "archives"), MIX_REBAR3=str(mix / "rebar3"),
                HEX_HOME=str(work / "hex"), REBAR_CACHE_DIR=str(work / "rebar"),
                HEX_CACERTS_PATH="/etc/ssl/certs/ca-certificates.crt", ERL_FLAGS="+S 4:4",
                EXAGENT_OFFLINE="1", EXAGENT_FRAMEWORK_CORE=str(core), PGUSER=getpass.getuser(),
                PGPORT=str(args.pg_port))
+    if "HEX_OFFLINE" in os.environ:
+        env["HEX_OFFLINE"] = os.environ["HEX_OFFLINE"]
     report = {"passed": False, "commands": [], "consumer_lock_sha256": checksum(consumer / "mix.lock")}
 
-    def command(label, argv, timeout=120, *, expected=0, diagnostic=None):
+    def command(label, argv, timeout=120, *, cwd=consumer, expected=0, diagnostic=None):
         log = work / (label + ".log")
         with log.open("wb") as output:
-            result = subprocess.run(argv, cwd=consumer, env=env, stdout=output,
+            result = subprocess.run(argv, cwd=cwd, env=env, stdout=output,
                                     stderr=subprocess.STDOUT, timeout=timeout)
         report["commands"].append(dict(argv=list(map(str, argv)), exit=result.returncode,
                                        expected_exit=expected, log=log.name, sha256=checksum(log)))
@@ -71,10 +80,47 @@ def qualify(args, root):
             shutil.copytree(consumer / directory, installed / directory)
 
         generate = ["mix", "exagent.gen.live", "Chat", "--model", "test", "--yes"]
+        background = ["mix", "exagent.gen.agent", "Billing.Refunds", "--durable", "--yes"]
 
-        def sources():
-            return {str(p.relative_to(consumer)): checksum(p) for directory in directories
-                    for p in (consumer / directory).rglob("*") if p.is_file()}
+        def sources(host=consumer):
+            return {str(p.relative_to(host)): checksum(p) for directory in (*directories, "evals")
+                    for p in (host / directory).rglob("*") if p.is_file()}
+
+        def background_eval(label, host=consumer):
+            output = work / f"{label}.json"
+            command(label, ["mix", "exagent.eval", "--format", "json", "--output", output], cwd=host)
+            results = json.loads(output.read_text())
+            cases = [(case["case"], case["passed"]) for case in results["results"]]
+            if results["mode"] != "replay" or cases != [("background:billing/refunds", True)]:
+                raise ValueError(f"{label} did not replay the generated case: {output}")
+
+        def restore_installed():
+            for directory in directories:
+                shutil.rmtree(consumer / directory)
+                shutil.copytree(installed / directory, consumer / directory)
+            if (consumer / "evals").is_dir():
+                shutil.rmtree(consumer / "evals")
+
+        def exercise_mix_host():
+            plain = work / "job_host"
+            command("background-mix-new", ["mix", "new", plain, "--sup"], cwd=work)
+            plain_fixture = root / "test/fixtures/mix_job_skeleton"
+            for source in plain_fixture.rglob("*.source"):
+                dest = plain / source.relative_to(plain_fixture).with_suffix("")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, dest)
+            shutil.copyfile(consumer / "mix.lock", plain / "mix.lock")
+            shutil.copytree(consumer / "deps", plain / "deps")
+            command("background-mix-deps", ["mix", "deps.get", "--check-locked"], 300, cwd=plain)
+            command("background-mix-generate", background, 600, cwd=plain)
+            report["generated_mix_background"] = sources(plain)
+            command("background-mix-repeat", background, cwd=plain)
+            if sources(plain) != report["generated_mix_background"]:
+                raise ValueError("repeated background generation changed the Mix app")
+            command("background-mix-verify-lock", ["mix", "exagent.catalog.lock", "--check"], cwd=plain)
+            command("background-mix-compile", ["mix", "compile", "--force", "--warnings-as-errors"], cwd=plain)
+            command("background-mix-test", ["mix", "test", "--warnings-as-errors", "--seed", "0"], cwd=plain)
+            background_eval("background-mix-eval", plain)
 
         def verify_paths(variant, generated):
             golden = root / "test/fixtures/gen_live/golden" / variant
@@ -131,6 +177,17 @@ def qualify(args, root):
         command("repeat-install-chat-auth", install_chat)
         if sources() != composed:
             raise ValueError("repeated chat installation changed the consumer")
+        command("background-phoenix-generate", background)
+        report["generated_phoenix_background"] = sources()
+        command("background-phoenix-repeat", background)
+        if sources() != report["generated_phoenix_background"]:
+            raise ValueError("repeated background generation changed the Phoenix app")
+        command("background-phoenix-verify-lock", ["mix", "exagent.catalog.lock", "--check"])
+        lock = json.loads((consumer / "priv/exagent/catalog.lock").read_text())
+        if lock["active"]["id"] != "chat" or {entry["reference"]["id"] for entry in lock["entries"]} != {
+            "chat", "background:billing/refunds"
+        }:
+            raise ValueError("the deployment lock does not protect both generated definitions")
 
         command("postgres-version", [pg / "postgres", "--version"])
         command("initdb", [pg / "initdb", "-D", data, "--auth=trust", "--no-locale", "--encoding=UTF8"])
@@ -138,15 +195,15 @@ def qualify(args, root):
                                    "-o", f"-p {args.pg_port} -c listen_addresses='' "
                                    "-c unix_socket_directories=. -c unix_socket_permissions=0700", "start"])
         exercise()
+        background_eval("background-phoenix-eval")
         command("doctor-store-recovery", ["mix", "exagent.doctor", "--check-store", "--check-recovery"])
         doctor = (work / "doctor-store-recovery.log").read_text()
         for row in ("[ok] store.postgres", "[ok] store.recovery", "[unverified] runtime.conversations"):
             if row not in doctor:
                 raise ValueError(f"Doctor did not report {row!r}")
 
-        for directory in directories:
-            shutil.rmtree(consumer / directory)
-            shutil.copytree(installed / directory, consumer / directory)
+        exercise_mix_host()
+        restore_installed()
         env["MIX_TEST_PARTITION"] = "noauth"
         command("generate-no-auth", generate + ["--no-auth"])
         command("lock-no-auth", ["mix", "exagent.catalog.lock"])
@@ -167,9 +224,7 @@ def qualify(args, root):
           "local" = SupportSaaS.Agents.Chat.namespace(:local)
         """])
 
-        for directory in directories:
-            shutil.rmtree(consumer / directory)
-            shutil.copytree(installed / directory, consumer / directory)
+        restore_installed()
         command("generate-stock", ["mix", "exagent.gen.live", "Chat", "--no-auth", "--yes"])
         command("lock-stock", ["mix", "exagent.catalog.lock"])
         command("doctor-stock", ["mix", "exagent.doctor", "--check-catalog-lock"],

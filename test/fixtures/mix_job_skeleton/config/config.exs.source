@@ -1,0 +1,13 @@
+import Config
+
+config :job_host, ecto_repos: [JobHost.Repo]
+
+config :job_host, JobHost.Repo,
+  socket_dir: "../pg",
+  port: String.to_integer(System.fetch_env!("PGPORT")),
+  username: System.fetch_env!("PGUSER"),
+  database: "job_host_test"
+
+config :job_host, Oban, repo: JobHost.Repo, queues: [default: 2]
+
+import_config "#{config_env()}.exs"

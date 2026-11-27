@@ -12,30 +12,39 @@ defmodule ExAgent.Mix.CatalogLock do
 
   def check(app, path \\ @path, warn \\ nil) do
     with {:ok, lock} <- read(path),
-         {:ok, active, catalog} <- target(app),
-         :ok <- warn_unpinned(catalog, active, lock["entries"], warn),
-         :ok <- verify(lock["entries"], catalog) do
-      if lock["active"] == active do
+         {:ok, [{active, _} | _] = targets} <- targets(app),
+         :ok <- warn_unpinned(targets, lock["entries"], warn),
+         :ok <- verify(lock["entries"], targets) do
+      pinned = MapSet.new(lock["entries"], & &1["reference"])
+
+      if lock["active"] == active and Enum.all?(targets, &MapSet.member?(pinned, elem(&1, 0))) do
         {:ok, active}
       else
-        with {:ok, _} <- fingerprint(catalog, active), do: {:error, :refresh_lock}
+        with {:ok, _} <- current_entries(targets), do: {:error, :refresh_lock}
       end
     end
   end
 
   def write(app, path \\ @path, warn \\ nil) do
-    with {:ok, active, catalog} <- target(app),
+    with {:ok, [{active, _} | _] = targets} <- targets(app),
          {:ok, entries} <- retained(path),
-         :ok <- warn_unpinned(catalog, active, entries, warn),
-         :ok <- verify(entries, catalog),
-         {:ok, fingerprint} <- fingerprint(catalog, active) do
+         :ok <- warn_unpinned(targets, entries, warn),
+         :ok <- verify(entries, targets),
+         {:ok, current} <- current_entries(targets) do
       entries =
-        [%{"reference" => active, "fingerprint" => fingerprint} | entries]
+        (current ++ entries)
         |> Enum.uniq_by(& &1["reference"])
         |> Enum.sort_by(&{&1["reference"]["id"], &1["reference"]["version"]})
 
       lock = %{"schema_version" => 1, "active" => active, "entries" => entries}
       with :ok <- write_file(path, lock), do: {:ok, active}
+    end
+  end
+
+  def protects_definition?(bytes, id) do
+    case decode(bytes) do
+      {:ok, lock} -> Enum.any?(lock["entries"], &(get_in(&1, ["reference", "id"]) == id))
+      {:error, _} -> false
     end
   end
 
@@ -59,6 +68,12 @@ defmodule ExAgent.Mix.CatalogLock do
   def action(:invalid_callback_result),
     do: "The catalog lock callback must return {active_reference, %ExAgent.Catalog{}}."
 
+  def action(:invalid_background_catalogs),
+    do: "Configure :exagent_background_catalogs as a keyword list of catalogue lock callbacks."
+
+  def action({:duplicate_version, ref}),
+    do: "Keep #{version(ref)} in only one catalogue registered for the lock."
+
   def action({:callback_failed, type, message}),
     do: "The catalog lock callback failed (#{inspect(type)}): #{message}"
 
@@ -74,15 +89,15 @@ defmodule ExAgent.Mix.CatalogLock do
 
   defp version(%{"id" => id, "version" => version}), do: "#{id} version #{version}"
 
-  defp warn_unpinned(_, _, _, nil), do: :ok
+  defp warn_unpinned(_, _, nil), do: :ok
 
-  defp warn_unpinned(catalog, active, entries, warn) do
-    refs = Enum.uniq([active | Enum.map(entries, & &1["reference"])])
+  defp warn_unpinned(targets, entries, warn) do
+    refs = Enum.uniq(Enum.map(targets, &elem(&1, 0)) ++ Enum.map(entries, & &1["reference"]))
 
     names =
       refs
       |> Enum.flat_map(fn ref ->
-        case Catalog.resolve(catalog, ref) do
+        case resolve(targets, ref) do
           {:ok, %{kind: :agent, agent: agent}} -> unpinned_mcp(agent)
           _ -> []
         end
@@ -104,15 +119,36 @@ defmodule ExAgent.Mix.CatalogLock do
   defp unpinned_mcp_tool?(%{execution_binding: :unbound}), do: true
   defp unpinned_mcp_tool?(_), do: false
 
-  defp target(app) do
-    with {:ok, mfa} <- Application.fetch_env(app, :exagent_catalog_lock),
-         {:ok, {module, function, args}} <- configured_callback(mfa),
-         :ok <- start_req_llm(),
+  defp targets(app) do
+    primary =
+      case Application.fetch_env(app, :exagent_catalog_lock) do
+        {:ok, callback} -> [callback]
+        :error -> []
+      end
+
+    background = Application.get_env(app, :exagent_background_catalogs, [])
+
+    cond do
+      not Keyword.keyword?(background) ->
+        {:error, :invalid_background_catalogs}
+
+      primary == [] and background == [] ->
+        {:error, :target}
+
+      true ->
+        with :ok <- start_req_llm() do
+          background = background |> Enum.sort_by(&elem(&1, 0)) |> Keyword.values()
+          collect(primary ++ background, &target/1)
+        end
+    end
+  end
+
+  defp target(mfa) do
+    with {:ok, {module, function, args}} <- configured_callback(mfa),
          {:ok, {ref, %Catalog{} = catalog}} <- invoke_callback(module, function, args),
          true <- Record.reference?(ref) do
-      {:ok, ref, catalog}
+      {:ok, {ref, catalog}}
     else
-      :error -> {:error, :target}
       {:error, _} = error -> error
       _ -> {:error, :invalid_callback_result}
     end
@@ -244,24 +280,58 @@ defmodule ExAgent.Mix.CatalogLock do
       Record.exact?(entry, ~w(reference fingerprint)) and
         Record.reference?(entry["reference"]) and Outcome.hash?(entry["fingerprint"])
 
-  defp verify(entries, catalog) do
+  defp verify(entries, targets) do
     Enum.reduce_while(entries, :ok, fn entry, :ok ->
-      case fingerprint(catalog, entry["reference"], entry["fingerprint"]) do
+      case fingerprint(targets, entry["reference"], entry["fingerprint"]) do
         {:ok, _} -> {:cont, :ok}
         error -> {:halt, error}
       end
     end)
   end
 
-  defp fingerprint(catalog, ref, expected \\ nil) do
-    with {:ok, %{kind: :agent, agent: agent, binding: binding}} <- Catalog.resolve(catalog, ref),
+  defp current_entries(targets) do
+    collect(targets, fn {ref, _} ->
+      with {:ok, fingerprint} <- fingerprint(targets, ref),
+           do: {:ok, %{"reference" => ref, "fingerprint" => fingerprint}}
+    end)
+  end
+
+  defp collect(items, fetch) do
+    Enum.reduce_while(items, {:ok, []}, fn item, {:ok, acc} ->
+      case fetch.(item) do
+        {:ok, result} -> {:cont, {:ok, [result | acc]}}
+        error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, results} -> {:ok, Enum.reverse(results)}
+      error -> error
+    end
+  end
+
+  defp resolve(targets, ref) do
+    entries =
+      for {_, catalog} <- targets, {:ok, entry} <- [Catalog.resolve(catalog, ref)], do: entry
+
+    case entries do
+      [entry] -> {:ok, entry}
+      [] -> {:error, {:missing_version, ref}}
+      _ -> {:error, {:duplicate_version, ref}}
+    end
+  end
+
+  defp fingerprint(targets, ref, expected \\ nil) do
+    with {:ok, %{kind: :agent, agent: agent, binding: binding}} <- resolve(targets, ref),
          agent = Config.definition!(agent),
          {:ok, %{"version" => fingerprint}} when is_nil(expected) or expected == fingerprint <-
            Fingerprint.reference(agent, Map.put(binding, :id, ref["id"])) do
       {:ok, fingerprint}
     else
-      {:error, {:definition_unavailable, _}} -> {:error, {:missing_version, ref}}
-      _ -> {:error, {:changed_version, ref}}
+      {:error, {reason, ^ref}} = error when reason in [:missing_version, :duplicate_version] ->
+        error
+
+      _ ->
+        {:error, {:changed_version, ref}}
     end
   rescue
     _ -> {:error, {:changed_version, ref}}

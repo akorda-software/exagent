@@ -8,7 +8,10 @@ defmodule ExAgent.InstallTest do
   @template_candidates [
     # Branch the closed history for regeneration and edited prompts.
     {ExAgent.Server, :regenerate, 2},
-    {ExAgent.Server, :regeneration_target, 1}
+    {ExAgent.Server, :regeneration_target, 1},
+    # The background starter ships a discoverable cassette-backed Eval suite.
+    {ExAgent.Eval, :equals, 0},
+    {ExAgent.Eval.Case, :new, 3}
   ]
 
   # Igniter.Test matches globs against absolute paths. Load the virtual files
@@ -101,9 +104,12 @@ defmodule ExAgent.InstallTest do
     end
   end
 
-  test "3.0 install and LiveView output calls the stable or guaranteed template APIs" do
+  test "3.0 host generators emit only stable or guaranteed template calls" do
     stable_calls = stable_calls()
-    sources = Path.wildcard(Path.join(@fixtures, "gen_live/golden/**/*.source"))
+
+    sources =
+      Path.wildcard(Path.join(@fixtures, "{gen_live,gen_agent}/golden/**/*.{ex,exs}.source"))
+
     assert sources != []
 
     emitted_candidates =
@@ -114,6 +120,108 @@ defmodule ExAgent.InstallTest do
           do: call
 
     assert emitted_candidates == MapSet.new(@template_candidates)
+  end
+
+  test "background generation emits a replay suite, registers its worker and preserves edits" do
+    initial =
+      test_project(
+        app_name: :chat_host,
+        files: Map.drop(skeleton(), ["lib/chat_host_web/router.ex"])
+      )
+
+    args = ~w(Billing.Refunds --durable)
+    changes = compose_task(initial, "exagent.gen.agent", args)
+
+    assert {:ok, generated, %{tasks: [{"exagent.catalog.lock", []}]}} =
+             Igniter.Test.apply_igniter(changes)
+
+    config = generated.assigns.test_files["config/config.exs"]
+    assert config =~ "exagent_background_catalogs"
+    assert config =~ "{ChatHost.Agents.Billing.Refunds.Worker, :catalog_lock, []}"
+    assert config =~ "lifeline: [rescue_after: {2, :hours}]"
+    assert config =~ "exagent: 4"
+
+    files =
+      for {name, body} <- generated.assigns.test_files,
+          initial.assigns.test_files[name] != body,
+          into: %{} do
+        path = Regex.replace(~r{(migrations/)\d+_}, name, "\\1")
+        {path <> ".source", body}
+      end
+
+    root = Path.join(@fixtures, "gen_agent/golden")
+
+    if System.get_env("EXAGENT_UPDATE_GOLDEN") == "1" do
+      for {name, body} <- files do
+        dest = Path.join(root, name)
+        File.mkdir_p!(Path.dirname(dest))
+        File.write!(dest, body)
+      end
+    end
+
+    expected =
+      for path <- Path.wildcard(root <> "/**/*.source"), into: %{} do
+        {Path.relative_to(path, root), File.read!(path)}
+      end
+
+    assert files == expected
+
+    # A failed first lock write is retried even when all source files exist.
+    assert compose_task(generated, "exagent.gen.agent", args).tasks == [
+             {"exagent.catalog.lock", []}
+           ]
+
+    ref = %{"id" => "background:billing/refunds", "version" => "1"}
+
+    lock =
+      Jason.encode!(%{
+        schema_version: 1,
+        active: ref,
+        entries: [%{reference: ref, fingerprint: String.duplicate("a", 64)}]
+      })
+
+    locked =
+      generated
+      |> Igniter.create_new_file("priv/exagent/catalog.lock", lock)
+      |> apply_igniter!()
+
+    path = "lib/chat_host/agents/billing/refunds.ex"
+
+    edited =
+      update_in(
+        locked.assigns.test_files[path],
+        &String.replace(&1, "Report its outcome.", "Return the receipt.")
+      )
+
+    edited |> compose_task("exagent.gen.agent", args) |> assert_unchanged()
+  end
+
+  test "background generation validates its name and allows a variant without a Repo" do
+    project = test_project(app_name: :chat_host)
+
+    project
+    |> compose_task("exagent.gen.agent", ["../Unsafe"])
+    |> assert_has_issue("Use an Elixir module name relative to the host, e.g. Billing.Refunds")
+
+    project
+    |> compose_task("exagent.gen.agent", ["Receipts"])
+    |> assert_has_issue("Durable agents require a PostgreSQL Repo")
+
+    project
+    |> compose_task("exagent.gen.agent", ~w(Receipts --no-durable --repo ChatHost.Repo))
+    |> assert_has_issue("--repo requires durable generation")
+
+    assert_raise ArgumentError, ~r/duplicate.*durable/, fn ->
+      compose_task(project, "exagent.gen.agent", ~w(Receipts --durable --no-durable))
+    end
+
+    args = ~w(--yes Receipts --no-durable)
+    generated = project |> compose_task("exagent.gen.agent", args) |> apply_igniter!()
+    files = generated.assigns.test_files
+    assert files["lib/chat_host/agents/receipts.ex"] =~ "defmodule ChatHost.Agents.Receipts"
+    refute Map.has_key?(files, "lib/chat_host/agents/receipts/worker.ex")
+    assert generated.tasks == []
+    generated |> compose_task("exagent.gen.agent", args) |> assert_unchanged()
   end
 
   test "chat install composes Oban, the local chat and a single catalogue lock" do

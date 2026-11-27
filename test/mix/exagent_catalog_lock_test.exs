@@ -7,14 +7,52 @@ defmodule ExAgent.Mix.CatalogLockTest do
   alias ExAgent.Test.MCPHTTPServer
 
   setup do
-    setting = Application.fetch_env(:exagent, :exagent_catalog_lock)
+    for key <- [:exagent_catalog_lock, :exagent_background_catalogs] do
+      setting = Application.fetch_env(:exagent, key)
 
-    on_exit(fn ->
-      case setting do
-        {:ok, value} -> Application.put_env(:exagent, :exagent_catalog_lock, value)
-        :error -> Application.delete_env(:exagent, :exagent_catalog_lock)
-      end
-    end)
+      on_exit(fn ->
+        case setting do
+          {:ok, value} -> Application.put_env(:exagent, key, value)
+          :error -> Application.delete_env(:exagent, key)
+        end
+      end)
+    end
+
+    :ok
+  end
+
+  @tag :tmp_dir
+  test "the deployment lock verifies new and retained background definitions alongside the primary",
+       %{tmp_dir: dir} do
+    path = Path.join(dir, "catalog.lock")
+    {primary, _, _} = original = entry("chat")
+    {first, _, _} = background = entry("background")
+    {next, _, _} = updated = entry("updated background")
+    select(primary, [original])
+    assert {:ok, ^primary} = CatalogLock.write(:exagent, path)
+
+    select_background(job: {__MODULE__, :target, [first, [background]]})
+    assert {:error, :refresh_lock} = CatalogLock.check(:exagent, path)
+    assert {:ok, ^primary} = CatalogLock.write(:exagent, path)
+    assert {:ok, ^primary} = CatalogLock.check(:exagent, path)
+
+    select_background(job: {__MODULE__, :target, [next, [updated]]})
+    assert {:error, {:missing_version, ^first}} = CatalogLock.write(:exagent, path)
+
+    select_background(job: {__MODULE__, :target, [next, [background, updated]]})
+    assert {:error, :refresh_lock} = CatalogLock.check(:exagent, path)
+    assert {:ok, ^primary} = CatalogLock.write(:exagent, path)
+    assert {:ok, ^primary} = CatalogLock.check(:exagent, path)
+
+    assert %{"active" => ^primary, "entries" => entries} = path |> File.read!() |> Jason.decode!()
+    assert MapSet.new(entries, & &1["reference"]) == MapSet.new([primary, first, next])
+
+    select_background(
+      job: {__MODULE__, :target, [next, [background, updated]]},
+      duplicate: {__MODULE__, :target, [primary, [original]]}
+    )
+
+    assert {:error, {:duplicate_version, ^primary}} = CatalogLock.write(:exagent, path)
   end
 
   @tag :tmp_dir
@@ -263,6 +301,9 @@ defmodule ExAgent.Mix.CatalogLockTest do
   defp select(ref, entries) do
     Application.put_env(:exagent, :exagent_catalog_lock, {__MODULE__, :target, [ref, entries]})
   end
+
+  defp select_background(callbacks),
+    do: Application.put_env(:exagent, :exagent_background_catalogs, callbacks)
 
   defp entry(description) do
     Tool.new(name: "review", description: description, call: fn _, args -> {:ok, args} end)

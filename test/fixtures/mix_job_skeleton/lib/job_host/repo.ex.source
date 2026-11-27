@@ -1,0 +1,3 @@
+defmodule JobHost.Repo do
+  use Ecto.Repo, otp_app: :job_host, adapter: Ecto.Adapters.Postgres
+end

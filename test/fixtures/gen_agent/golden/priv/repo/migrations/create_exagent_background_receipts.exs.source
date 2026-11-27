@@ -1,0 +1,10 @@
+defmodule ChatHost.Repo.Migrations.CreateExagentBackgroundReceipts do
+  use Ecto.Migration
+
+  def change do
+    create table(:exagent_background_receipts, primary_key: false) do
+      add(:effect_key, :text, primary_key: true)
+      add(:reference, :text, null: false)
+    end
+  end
+end

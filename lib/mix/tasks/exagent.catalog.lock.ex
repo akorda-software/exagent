@@ -13,7 +13,10 @@ defmodule Mix.Tasks.Exagent.Catalog.Lock do
 
   Configure `:exagent_catalog_lock` under the host application with an MFA
   returning `{active_reference, catalog}`. The Phoenix chat generator sets this
-  configuration. The callback must work without starting the host application.
+  configuration. Generated background workers register the same kind of
+  callback under `:exagent_background_catalogs`. The lock protects the active
+  reference from each catalogue and preserves previously locked entries.
+  Callbacks must work without starting the host application.
   A failed callback reports its exception type. Bounded `ArgumentError` and
   `RuntimeError` messages have nested callback argument strings redacted.
   The task initializes stock ReqLLM locally with dotenv loading disabled.

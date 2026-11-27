@@ -1,0 +1,22 @@
+defmodule JobHost.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :job_host,
+      version: "0.1.0",
+      elixir: "~> 1.18",
+      deps: [
+        {:exagent, path: System.fetch_env!("EXAGENT_FRAMEWORK_CORE")},
+        {:igniter, "~> 0.8"},
+        {:ecto_sql, "~> 3.13"},
+        {:postgrex, ">= 0.0.0"},
+        {:oban, "2.24.2"},
+        {:jason, "~> 1.2"}
+      ],
+      aliases: [test: ["ecto.create --quiet", "ecto.migrate --quiet", "test"]]
+    ]
+  end
+
+  def application, do: [mod: {JobHost.Application, []}, extra_applications: [:logger]]
+end

@@ -172,8 +172,8 @@ deliberado, ejecuta `mix exagent.api.manifest` desde el checkout y revisa el
 diff junto con el cambio de contrato y su migración. La política de
 compatibilidad abarca también la semántica y los formatos documentados.
 
-Las llamadas que emiten `mix exagent.install` y `mix exagent.gen.live` en
-3.0 se mantienen compatibles en 3.x. Una ruptura requiere un ciclo de
+Las llamadas que emiten `mix exagent.install`, `mix exagent.gen.live` y
+`mix exagent.gen.agent` en 3.0 se mantienen compatibles en 3.x. Una ruptura requiere un ciclo de
 deprecación o una reescritura por `mix exagent.upgrade`. La prueba de las
 goldens comprueba las llamadas contra el manifiesto y enumera las
 excepciones de API candidata cubiertas por esta garantía.
@@ -196,7 +196,7 @@ excepciones de API candidata cubiertas por esta garantía.
 | MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `MCP.Client.Tasks`, `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory`, `MCP.OAuth`, `:mrtr_approval`, `{:input, responses}`, `:mcp_input_required`, `supply_result/4`, `MCP.Client.snapshot/1`, `MCP.Snapshot` de supply_result |
 | Pruebas y evaluación | `Eval.Online` con su cola local | `Case`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Online.Durable`, `Eval.Report`, `Eval.Result`, `Eval.Scenario`, `Eval.Suite`, `Fixture`, `Testing`, `Eval.Simulator`, `Eval.Capture` |
 | Observabilidad | `Observability.BoundedProcessor`, `Observability.OpenTelemetry` | `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
-| Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval`, `mix exagent.catalog.lock`, `mix exagent.mcp.lock`, `mix exagent.eval.capture`, opciones `--chat`, `--model`, `--auth` y `--scope` de la tarea de instalación |
+| Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval`, `mix exagent.catalog.lock`, `mix exagent.mcp.lock`, `mix exagent.eval.capture`, `mix exagent.gen.agent`, opciones `--chat`, `--model`, `--auth` y `--scope` de la tarea de instalación |
 | Paquetes del checkout | — | `KinoExAgent`, `ExAgentAsh`, `mix exagent_ash.install` |
 | Evolución del Store | `Migration` | `Store.format_level/1`, `Store.finalize_format/2`, `mix exagent.upgrade` |
 | Seguimientos programados | — | `Tool.FollowUp`, `Jobs.Durable.FollowUps` |
@@ -1528,6 +1528,15 @@ tras reiniciar al dueño, y diagnóstico con Doctor. El perfil `gen-live`
 ejecuta esa suite en ambas variantes y añade las regresiones del framework
 desde el checkout. La garantía 3.x cubre las llamadas presentes en las
 plantillas verificadas contra las goldens.
+
+El generador candidato `mix exagent.gen.agent Name` crea una definición
+con salida tipada, un módulo de tools, prueba local y Eval con cassette
+estricta. La variante durable reutiliza la instalación PostgreSQL y Oban,
+añade la tabla de ejemplo del host y ejecuta el worker con `Jobs.Durable`.
+Recovery comprueba la referencia y el ámbito del run. Ante la caída
+después de una escritura, consulta su recibo por la clave del efecto.
+Si falta evidencia, conserva el estado incierto. El lock conserva la
+referencia primaria existente y protege las activas de todos los workers.
 
 El chat generado se adjunta al dueño con `delivery: :demand`. Lee
 `history_page/2` al montar, ante un hueco o un terminal, y al pedir filas
@@ -4161,6 +4170,26 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** El consumidor de ambos TARs instala la migración con Igniter
   y comprueba la autorización del actor, el despacho único tras reiniciar
   el BEAM y la clave persistida del efecto con PostgreSQL privado.
+
+### 2026-11-27 — Generador de agente de fondo (ola 39, P5)
+
+- **Problema.** Empezar una integración sin interfaz conversacional
+  requería montar el worker, la política, los tests y la Eval a mano.
+- **Decisión.** Igniter genera módulos del host bajo `Agents` y conserva
+  sus ediciones. El worker usa `Jobs.Durable`, límites por run y
+  permisos cerrados con revisión obligatoria en la escritura. El host
+  puede conectar su cuenta Budget por tenant. `--no-durable` genera la
+  definición y las pruebas locales.
+- **Migración.** El esquema unificado conserva el nivel 1. La migración
+  del host añade una tabla de recibos para la escritura de ejemplo.
+  `:exagent_background_catalogs` registra workers en el lock existente
+  y cada versión protegida conserva su huella.
+  [Migración](../guides/migration.md#adopt-a-generated-background-agent)
+- **Evidencia.** La prueba generada verifica el rechazo de un actor no
+  autorizado, el reinicio tras la pausa, la caída tras confirmar el
+  INSERT y una sola ejecución al conciliar y volver a entregar.
+  `gen-live` ejecuta los casos en Phoenix y Mix con PostgreSQL y
+  reproduce la cassette con Models.Test.
 
 ### 2026-11-27 — Uso incierto y reanudación en AI SDK (QA-w36a)
 

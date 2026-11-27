@@ -1,0 +1,13 @@
+defmodule ChatHost.Agents.Billing.Refunds.Tools do
+  use ExAgent.Tools
+
+  @doc "Record a receipt for the supplied reference after review."
+  deftool record_receipt(ctx, reference :: String.t()) do
+    ctx.deps.record_receipt.(ctx.idempotency_key, reference)
+  end
+
+  def approved_tools(reconcile) do
+    [receipt] = tools()
+    [%{receipt | effect: :write, requires_approval: true, reconcile: reconcile}]
+  end
+end

@@ -1,0 +1,2 @@
+import Config
+config :chat_host, Oban, testing: :manual

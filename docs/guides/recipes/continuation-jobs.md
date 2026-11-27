@@ -1,5 +1,42 @@
 # Jobs with persisted approvals
 
+## Generate a background agent
+
+In a Phoenix or Mix app with ExAgent, Igniter and a PostgreSQL Ecto Repo,
+run the candidate generator.
+
+```sh
+mix exagent.gen.agent Billing.Refunds --yes
+mix ecto.create
+mix ecto.migrate
+mix test
+mix exagent.eval
+```
+
+Run the Ecto commands in the same Mix environment as the app or test
+database you are preparing. Phoenix's generated test alias already runs
+its test migrations. The generator configures Oban when needed. It creates
+`YourApp.Agents.Billing.Refunds`, its tools, an Oban worker, and tests that
+demand review and recover a committed write after losing the worker. The
+starter uses Models.Test and a strict cassette substitute for the example
+write in Eval. `--no-durable` emits the definition, tools, unit tests and Eval
+without database infrastructure. Rerunning generation preserves host edits.
+When the host manages Oban plugins, enable Lifeline in that configuration.
+
+From trusted host code, use `Durable.new(YourApp.Agents.Billing.Refunds.Worker, tenant_id)`
+to bind the worker to an authorized tenant. Persist an ID from `Durable.new_id/0`
+with the host operation, then call `Worker.start(jobs, id, reference)`.
+Read the pending review and persist your authorized decision together with
+`Durable.wake/2`. The generated recovery policy can read a stored receipt
+to reconcile a write. An uncertain outcome without evidence stays open.
+
+The starter caps requests and tool calls per run. Attach shared spend by
+selecting a tenant Budget in the host's worker definition. Keep the catalogue
+lock and any definition that has durable work. When replacing the scripted
+model, update the versioned model binding and codec in the worker.
+[Tenant Budget](../models-and-limits.md#reserve-a-shared-spend-budget) ·
+[Deployment lock](../migration.md#lock-durable-agent-definitions-before-deployment)
+
 ## Durable background agents and tools with Oban
 
 Add `{:oban, "~> 2.24"}`, `:ecto_sql` and `:postgrex` to your host.

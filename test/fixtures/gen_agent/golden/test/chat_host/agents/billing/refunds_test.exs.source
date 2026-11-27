@@ -1,0 +1,41 @@
+defmodule ChatHost.Agents.Billing.RefundsTest do
+  use ExUnit.Case, async: true
+
+  alias ChatHost.Agents.Billing.Refunds, as: Background
+
+  test "the model uses the reviewed tool result in its typed output" do
+    test = self()
+
+    deps = %{
+      record_receipt: fn _effect_key, reference ->
+        send(test, {:recorded, reference})
+        {:ok, "receipt:" <> reference}
+      end
+    }
+
+    assert {:ok,
+            %{
+              request_count: 2,
+              output: %{"status" => "recorded", "reference" => "receipt:example"}
+            }} =
+             ExAgent.run(Background.agent([]), "example",
+               deps: deps,
+               permissions: Background.permissions(),
+               approve: fn _ -> :approve end
+             )
+
+    assert_received {:recorded, "example"}
+    refute_received {:recorded, _}
+  end
+
+  test "denying review leaves the write untouched" do
+    deps = %{record_receipt: fn _, _ -> flunk("a denied write was dispatched") end}
+
+    assert {:ok, %{output: %{"status" => "not_recorded", "reference" => nil}}} =
+             ExAgent.run(Background.agent([]), "example",
+               deps: deps,
+               permissions: Background.permissions(),
+               approve: fn _ -> :deny end
+             )
+  end
+end
