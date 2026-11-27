@@ -60,6 +60,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   `Media.Image` struct with an item map.
   [Migration](guides/migration.md#update-media-calls-from-earlier-30-candidates)
 
+- The continuation writer groups claims, checkpoints, effects, workflow
+  steps and follow-ups in internal modules. The MCP client groups
+  catalogue discovery, tool calls and transport requests in internal modules.
+
 - Generated chat adoption fixes. With `child_events: :all`, a C7 Server
   reports the candidate lifecycle of each executed delegate. A
   `projection: :chat` page restores the transcript, cursors and active

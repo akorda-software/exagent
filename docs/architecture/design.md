@@ -2265,6 +2265,13 @@ códecs y autorización; el registro solo contiene datos y evidencia.
   recogen el heap temporal tras comprobar la admisión y abrir el claim,
   respectivamente. La restauración reutiliza el historial que validó el
   lector del snapshot.
+  Los callbacks del Writer enrutan a módulos internos en el mismo proceso.
+  `Config` valida la configuración, `Claims` abre y renueva los claims y
+  `Checkpoints` prepara el snapshot y confirma el CAS. `Effects`,
+  `Settlement` y `Delegation` registran efectos, resuelven el turno y
+  actualizan los hijos de Frame3. `Structural` procesa las operaciones de
+  nodos Frame10/11, `Workflow` gestiona pasos y ramas, `Owner` vigila los
+  workers y `FollowUps` asienta la admisión de los seguimientos.
 - `Continuation.OutcomeReservation` (interno): proyecta el intent y su
   resultado con el reductor y comprueba el espacio para los efectos
   pendientes. El Writer hiberna al salir de la admisión de intents Frame3
@@ -3672,6 +3679,12 @@ permisos y continuación.
 - `ExAgent.Compaction`: behaviour, `capability/2` y `estimate_tokens/1`. Además `Compaction.Summary`, `Compaction.Memo` y los privados `Compaction.Capability`, `Estimate` y `Projection`.
 - `ExAgent.Skill` (+ `Frontmatter` privado), `ExAgent.Skills`, `Skills.Gate` y `Skills.Restore`.
 - `ExAgent.MCP.Client` posee el transporte. `MCP.Protocol` aporta el códec JSON-RPC. El adaptador HTTP, la construcción de tools y los bindings son internos.
+  Dentro del cliente, `Config` valida los perfiles de opciones, `Stdio`
+  abre el puerto y decodifica sus frames, y `HTTPRequests` despacha y recoge las
+  solicitudes HTTP. `Requests` coordina monitores, plazos y acuses.
+  `Catalogue` gestiona descubrimiento, caché y candados. `ToolCall`
+  construye las tools y proyecta los resultados, las tareas y los
+  formularios de entrada.
 
 **Contrato público.**
 
@@ -4201,6 +4214,17 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - La API y el formato de Store nivel 1 siguen vigentes. La comprobación
   regenera el manifiesto y ejercita los contratos existentes de Server, el
   Store PostgreSQL y el caos de clúster.
+
+### 2026-11-27 — División interna de Writer y MCP.Client (ola 36, U7)
+
+- Los dos GenServers conservan las cláusulas que arbitran los mensajes y
+  ejecutan cada operación en el proceso dueño original. El Writer mantiene
+  la precedencia de las consultas, la barrera de checkpoint y el enrutado
+  por versión de frame. El cliente mantiene las barreras de sesión y de
+  catálogo junto a los monitores de cada petición.
+- La verificación focal regenera el manifiesto y ejecuta las pruebas
+  existentes de continuación, MCP y PostgreSQL. El cierre en `main` incluye
+  la suite particionada y el caos de clúster.
 
 ### 2026-11-27 — Correcciones de QA-w34a
 
