@@ -693,8 +693,14 @@ defmodule ExAgent.Continuation.Writer.Effects do
 
       nil ->
         case delegation do
-          {_, child} -> {:delegation, child["call"]["args"]}
-          nil -> retry_args(record, node, id)
+          {_, child} ->
+            # Admission binds the prepared arguments that preceded a reviewer
+            # edit. It checks the approved arguments against the child link.
+            approval = saved_approval(record, node, id)
+            {:delegation, approval["args"] || child["call"]["args"]}
+
+          nil ->
+            retry_args(record, node, id)
         end
 
       other ->
@@ -702,7 +708,12 @@ defmodule ExAgent.Continuation.Writer.Effects do
     end
   end
 
-  defp retry_args(record, %{"run_id" => run, "model_request_id" => request}, call) do
+  defp saved_approval(record, %{"run_id" => run, "model_request_id" => request}, call) do
+    id = effect_id(%{run_id: run, model_request_id: request}, "approval", call)
+    record["execution"]["progress"]["approvals"][id]
+  end
+
+  defp retry_args(record, %{"run_id" => run, "model_request_id" => request} = node, call) do
     execution = record["execution"]
     id = Retry.active_id(execution, ToolEvidence.effect_id(run, request, call))
 
@@ -710,8 +721,7 @@ defmodule ExAgent.Continuation.Writer.Effects do
          nil <- execution["effects"][id] do
       effect = execution["effects"][original]
       dispatched_args = effect["intent"]["payload"]["args"]
-      approval = "approval-" <> elem(Record.digest([run, request, "approval", call]), 1)
-      reviewed = execution["progress"]["approvals"][approval]
+      reviewed = saved_approval(record, node, call)
       prepared_args = reviewed["args"] || dispatched_args
 
       case plan do

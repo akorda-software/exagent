@@ -23,6 +23,7 @@ defmodule ExAgent.ContinuationGuardrailTest do
   @ask Permissions.new!(default: :ask)
   @output_rejection {:guardrail_tripped, "delivery", :output, "private"}
   @tool_rejection {:guardrail_tripped, "receipt", :tool_output, "private"}
+  @interrupted_request_lease_ms 5_000
 
   def authorize(@reviewer, _, _), do: {:ok, @reviewer}
 
@@ -110,7 +111,7 @@ defmodule ExAgent.ContinuationGuardrailTest do
     c =
       c
       |> Map.put(:store, reconciliation_store(backend, c.store))
-      |> Map.put(:lease_ms, 500)
+      |> Map.put(:lease_ms, @interrupted_request_lease_ms)
 
     c = %{c | durability: Store.capabilities(c.store).durability}
     parent = self()
@@ -216,7 +217,7 @@ defmodule ExAgent.ContinuationGuardrailTest do
   test "accepted reconciled commentary remains in the history of a later request failure", %{
     config: c
   } do
-    c = %{c | lease_ms: 500}
+    c = %{c | lease_ms: @interrupted_request_lease_ms}
     parent = self()
     commentary = %Part.Text{phase: :commentary, content: "reviewed commentary"}
     response = Message.new_response([commentary], finish_reason: :stop)

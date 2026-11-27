@@ -85,10 +85,11 @@ defmodule Example.ReviewChat do
 end
 ```
 
-In a test, start the Server with an explicit supervisor child ID. Call
-`Example.ReviewChat.turn/1` and assert `:paused` with no publication. Stop by
-child ID, reopen the owner with the same options and fetch the request with
-`ExAgent.Server.pending/1`. Pass that request to the decision handler. Resume
+In ExUnit, start the Server with
+`start_supervised!({ExAgent.Server, options}, id: :chat)`. Call
+`Example.ReviewChat.turn/1` and assert `:paused` with no publication. Call
+`stop_supervised!(:chat)`, reopen the owner with the same options and fetch
+the request with `ExAgent.Server.pending/1`. Pass it to the decision handler. Resume
 via `ExAgent.Server.resume/3` with the exact full reference in the **decision
 reply**. Check that a duplicate delivery causes one publication in total.
 Retain the approved reference if the host enqueues the resume.

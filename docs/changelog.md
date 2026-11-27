@@ -16,7 +16,9 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 - Candidate `exagent_ash` 0.1.0 adds `ExAgentAsh.tools/2` for public actions
   from a domain or an explicit list. It requires approval for writes by
-  default. Ash policy denial before dispatch returns a confirmed tool error.
+  default. Ash policy denial and invalid write input detected before execution
+  return a confirmed tool error. On resume, the host supplies the approved
+  continuation's original tenant and an authorized Ash actor.
   `mix igniter.install exagent_ash` composes the PostgreSQL Store migration
   in an AshPostgres host. The package check runs approval across a VM restart
   and policy denial from both Hex TARs.
@@ -35,6 +37,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - Frame3 delegates can pause for approvals, deferred results and MCP forms
   through the root inbox. The candidate `:delegation_path` identifies the
   requesting child in pending items, authorization targets and Chat events.
+  Recovery authorizes child timer wakes with the child's definition and
+  policy. Resuming a bound delegation rechecks its current permissions,
+  approval and call binding without repeating preparation hooks. Revoking
+  the delegation closes an attempt with an unfinished child as
+  `:execution_uncertain`.
   AG-UI keeps the child's activity ID across the pause and resume. Existing
   Store level-1 records remain readable.
   [Migration](guides/migration.md#resolve-pauses-in-delegated-frame3-runs)

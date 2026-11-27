@@ -205,9 +205,13 @@ defmodule ExAgent.Server do
   end
 
   @doc """
-  Child specification with id `{:exagent_server, agent_id}` (or the `:name`),
-  restarted only after an abnormal exit. A missing `:agent_id` is generated once
-  so that supervisor restarts restore the same conversation.
+  Child specification with id `{:exagent_server, key}`, where `key` is
+  `:agent_id`, `:name` or a unique reference, in that order. A missing
+  `:agent_id` is generated once for the specification. An abnormal exit
+  restarts the Server with the same conversation ID.
+
+  To stop or replace the child by ID in a supervisor or in ExUnit, use
+  the specification's ID or pass an explicit override when starting it.
   """
   def child_spec(opts) do
     start_opts = ExAgent.RuntimeIdentity.with_child_id(opts, :agent_id, "agent_")

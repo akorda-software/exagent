@@ -65,6 +65,12 @@ defmodule ExAgentAshTest do
 
       create :create do
         accept([:title])
+
+        validate(fn changeset, _ ->
+          if Ash.Changeset.get_attribute(changeset, :title) == "Reserved",
+            do: {:error, field: :title, message: "private validation detail"},
+            else: :ok
+        end)
       end
 
       create :record_write do
@@ -274,6 +280,38 @@ defmodule ExAgentAshTest do
   test "generic errors after dispatch leave a write uncertain without exposing Ash errors" do
     tool = ExAgentAsh.from_action(Note, :uncertain)
     assert {:unknown, :ash_action_failed} = tool.call.(ctx("room"), %{})
+  end
+
+  test "a pre-dispatch validation failure settles an approved write as a tool error" do
+    tenant = "invalid-#{System.unique_integer([:positive])}"
+    [tool] = ExAgentAsh.tools([{Note, :create}])
+    args = %{"input" => %{"title" => "Reserved"}}
+    assert {:ok, _} = Tool.validate_args(tool, args)
+
+    call = %ToolCall{tool_name: tool.name, tool_call_id: "create", args: args}
+    agent = ExAgent.new(model: %Test{script: [{:tool_calls, [call]}, "Done"]}, tools: [tool])
+    store = Store.scoped(:ets, tenant)
+    cfg = config(store, "invalid-write")
+    deps = %{actor: %{role: :editor}, tenant: tenant}
+    opts = [deps: deps, continuation: cfg]
+
+    assert {:ok, %{status: :paused}} = ExAgent.run(agent, "Write", opts)
+    assert {:ok, [request]} = Continuation.pending(store, cfg.id)
+
+    assert {:ok, %{continuation: ready}} =
+             Continuation.decide(store, request, :approve,
+               actor: :reviewer,
+               authorize: fn :reviewer, :approve, _ -> {:ok, "reviewer"} end
+             )
+
+    assert {:ok, %{output: "Done", messages: messages}} = ExAgent.resume(agent, ready, opts)
+
+    assert [%ToolReturn{status: :tool_error, content: content}] =
+             for(%ToolReturn{} = part <- ExAgent.Message.parts(messages), do: part)
+
+    assert content == "Ash rejected the action input. Check the arguments and try again."
+    assert {:ok, %{status: :completed, retryable_effects: []}} = Continuation.get(store, cfg.id)
+    assert [] == Ash.read!(Note, tenant: tenant, actor: deps.actor)
   end
 
   test "only the pre-dispatch policy denial confirms that a write did not run" do

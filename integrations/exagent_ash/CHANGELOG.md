@@ -7,9 +7,11 @@
   writes by default. Tool schemas derive from public arguments and accepted
   attributes.
 - Authorize actions and record lookups with the host's actor and tenant.
-  A write denied before dispatch returns a confirmed tool error. Errors
-  after write dispatch preserve uncertainty and can use the optional
-  reconciler with the C7 idempotency key.
+  Invalid write inputs detected before execution and policy refusals before
+  dispatch return a confirmed tool error. Errors after write dispatch
+  preserve uncertainty and can use the optional reconciler with the C7
+  idempotency key. Resolve the approved continuation's tenant and supply
+  an authorized Ash actor when building fresh resume dependencies.
 - Install with `mix igniter.install exagent_ash`. In an AshPostgres host, the
   installer generates the ExAgent Store migration through `exagent.upgrade`.
   The TAR consumer check covers C7 across a VM restart and Ash policy denial.

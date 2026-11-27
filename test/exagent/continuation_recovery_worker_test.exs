@@ -1,7 +1,7 @@
 defmodule ExAgent.ContinuationRecoveryWorkerTest do
   use ExUnit.Case, async: false
 
-  alias ExAgent.{Catalog, Continuation, Retention, Store, TestRepo, Tool}
+  alias ExAgent.{Catalog, Continuation, Coordination, Retention, Store, TestRepo, Tool}
   alias ExAgent.Continuation.{Lease, Recovery, Recovery.Policy}
   alias ExAgent.Message.{Part, Response, Usage}
   alias ExAgent.Models.Test
@@ -430,6 +430,68 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
       assert [{^operation_id, %{"actor_id" => "system", "revision" => 3}}] =
                Enum.filter(receipts, fn {_, receipt} -> receipt["operation"] == "recover" end)
     end
+  end
+
+  test "Recovery authorizes a delegated timer with its child's definition and policy",
+       %{store: store, clock: clock} do
+    owner = self()
+    id = "delegated-timer"
+    at = 2_000
+    cfg = config(store, id)
+    child_definition = %{"id" => "timer-child", "version" => "1"}
+    child_policy = %{"id" => "timer-policy", "version" => "1"}
+    {child, _tool} = timer_agent(id, at, "private")
+
+    refs =
+      cfg
+      |> Map.take([:model_ref, :model_codec])
+      |> Map.merge(%{definition: child_definition, policy: child_policy})
+
+    delegate = Coordination.delegation_tool(child, name: "delegate", continuation: refs)
+
+    call = %Part.ToolCall{
+      tool_name: "delegate",
+      tool_call_id: "delegate",
+      args: %{"prompt" => "go"}
+    }
+
+    root = ExAgent.new(model: %Test{script: [{:tool_calls, [call]}, "done"]}, tools: [delegate])
+
+    assert {:ok, %{status: :paused}} = ExAgent.run(root, "wait", continuation: cfg)
+    assert_received {:timer_tool, ^id}
+
+    assert {:ok, [%Continuation.DeferredCall{kind: :timer, definition: ^child_definition} = item]} =
+             Continuation.pending(store, id)
+
+    time(clock, at)
+
+    authorize = fn :system, :wake_timer, target ->
+      send(owner, {:wake_target, target})
+
+      if %{definition: child_definition, policy: child_policy} ==
+           Map.take(target, [:definition, :policy]),
+         do: {:ok, "clock"},
+         else: {:error, :unauthorized}
+    end
+
+    recovery = worker(store, authorize: authorize)
+    assert {:ok, counts} = Recovery.sweep(recovery)
+
+    assert_received {:wake_target, target}
+
+    assert %{
+             definition: ^child_definition,
+             policy: ^child_policy,
+             tool_name: "wait_tool"
+           } = target
+
+    assert target.run_id == item.run_id
+    assert target.revision == item.revision
+    assert target.delegation_path == item.delegation_path
+    assert counts.applied == 1
+    assert {:ok, %{status: :ready, continuation: ref}} = Continuation.get(store, id)
+    assert {:ok, %{status: :succeeded}} = ExAgent.resume(root, ref, continuation: cfg)
+    refute_received {:timer_tool, ^id}
   end
 
   for backend <- [nil, :inline, :segmented] do

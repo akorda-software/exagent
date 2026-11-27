@@ -2707,6 +2707,13 @@ Para una pausa delegada de Frame3, la ruta candidata `delegation_path`
 deriva de los enlaces padre-hijo del diario. Contiene el run padre, su
 llamada de delegación y el run hijo por arista hasta el nodo que pide la
 decisión. El host autoriza esa ruta en la revisión que consume el CAS.
+El despertar `:wake_timer` usa la definición y la política del nodo que
+programó la espera. La reanudación comprueba los permisos vigentes, la
+aprobación y los argumentos y schema de la delegación ya ligada. Los
+argumentos preparados se recuperan del diario y una edición se vuelve a
+contrastar con el enlace del hijo. Si se revoca la delegación con el nodo
+incompleto, el intento falla con `:execution_uncertain` y conserva los
+efectos ya registrados.
 En `decide/4` la operación es el segundo argumento del autorizador. El target de decisión
 elimina `:payload`. La identidad de aprobación y su hash se conservan en la solicitud de `pending/2`.
 Las operaciones administrativas de
@@ -4265,6 +4272,31 @@ Reabrir uno exige una entrada en el registro de decisiones.
   y rondas MCP con edición y AG-UI sobre ETS y PostgreSQL. La prueba de
   caos mata al hijo tras su checkpoint, al BEAM del padre tras el
   suministro y a la tool hija con un intent abierto.
+
+### 2026-11-27 — Correcciones de QA-w39
+
+- **Frame3.** La vía rápida del hijo ligado omitía la admisión y
+  podía avanzar tras revocar su delegación. El escritor vuelve a comparar
+  el suelo actual, la aprobación y el enlace de argumentos y schema.
+  Reusa los argumentos preparados y la decisión guardada sin ejecutar el
+  hook de preparación. Una negativa con el hijo incompleto cierra el
+  intento como `:execution_uncertain`, igual que antes de las pausas
+  anidadas. El despertar usa la identidad del hijo leída del diario.
+- **Ash.** Un changeset o input inválido antes de ejecutar llegaba a
+  `:unknown`. Ahora aporta un `:tool_error` corregible y fijo. Un error
+  devuelto por la ejecución de una escritura conserva su incertidumbre.
+  C7 ata la revisión a la llamada y el host resuelve `deps` al reanudar.
+  La identidad del ejecutor y la correspondencia entre el scope C7 y el
+  tenant de Ash pertenecen al host.
+- **Migración.** Desplegar juntos los owners y workers que comparten
+  registros nivel 1 entre builds 3.0-dev. Las tools MCP con Tasks por la
+  vía de entrada se aplazan automáticamente en un delegado durable.
+  [Frame3](../guides/migration.md#resolve-pauses-in-delegated-frame3-runs) ·
+  [Ash](../guides/migration.md#offer-ash-actions-with-durable-approval)
+- **Evidencia.** Las regresiones comprueban la revocación con aprobación
+  editada, el despertar con política específica del hijo y la validación
+  de una escritura Ash aprobada. Las sondas de QA recorren también la
+  revocación tras suministro y la conciliación sin repetir efectos.
 
 ### 2026-11-27 — Uso incierto y reanudación en AI SDK (QA-w36a)
 

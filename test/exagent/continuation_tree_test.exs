@@ -30,6 +30,17 @@ defmodule ExAgent.ContinuationTreeTest do
     def before_tool_execute(_cap, _ctx, call), do: call
   end
 
+  defmodule PrepareDelegation do
+    use ExAgent.Capability
+    defstruct [:owner]
+
+    @impl true
+    def before_tool_call(cap, %Part.ToolCall{tool_name: "delegate"} = call, _ctx) do
+      send(cap.owner, :delegate_prepared)
+      {:ok, %{call | args: %{"prompt" => "prepared task"}}}
+    end
+  end
+
   setup do
     start_supervised!({Store.ETS, name: __MODULE__})
     %{store: Store.scoped({Store.ETS, __MODULE__}, "tree")}
@@ -221,6 +232,104 @@ defmodule ExAgent.ContinuationTreeTest do
         load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
       }
     }
+
+  for decision <- [:allow, :deny] do
+    test "a bound, edited delegation honors #{decision} without preparing again", %{store: store} do
+      owner = self()
+      child_effect = tool(owner, "child-effect")
+
+      child =
+        ExAgent.new(
+          model: %ExAgent.Models.Test{
+            script: [
+              fn messages, _ ->
+                send(owner, {:child_prompt, List.last(messages)})
+                {:tool_calls, [call(child_effect.name, "write")]}
+              end,
+              "child done"
+            ]
+          },
+          tools: [child_effect]
+        )
+
+      delegate =
+        Coordination.delegation_tool(child,
+          name: "delegate",
+          continuation: refs("child")
+        )
+
+      root =
+        ExAgent.new(
+          model: model(owner, :root, [call("delegate", "d1", %{"prompt" => "task"}), "done"]),
+          tools: [delegate],
+          capabilities: [%PrepareDelegation{owner: owner}]
+        )
+
+      config =
+        Map.merge(refs("root"), %{
+          store: store,
+          id: "delegation-admission",
+          durability: :ephemeral,
+          expires_at: nil,
+          lease_ms: 60_000
+        })
+
+      permissions =
+        Permissions.new!(default: :allow, rules: [{"delegate", :ask}, {"child-effect", :ask}])
+
+      opts = [continuation: config, permissions: permissions]
+      review = [actor: :host, authorize: fn :host, _, _ -> {:ok, "reviewer"} end]
+      edited = %{"prompt" => "approved task"}
+
+      assert {:ok, %{status: :paused}} = ExAgent.run(root, "root task", opts)
+      assert_received :delegate_prepared
+      assert {:ok, [delegation]} = Continuation.pending(store, config.id)
+      assert delegation.args == %{"prompt" => "prepared task"}
+
+      assert {:ok, %{continuation: approved}} =
+               Continuation.decide(
+                 store,
+                 delegation,
+                 {:approve, args: edited},
+                 [tool: delegate] ++ review
+               )
+
+      assert {:ok, %{status: :paused}} = ExAgent.resume(root, approved, opts)
+      assert_received :delegate_prepared
+
+      assert_received {:child_prompt,
+                       %ExAgent.Message.Request{parts: [%Part.User{content: "approved task"}]}}
+
+      assert {:ok, [effect]} = Continuation.pending(store, config.id)
+      assert effect.tool_name == child_effect.name
+      refute_received {:effect, "child-effect"}
+
+      assert {:ok, %{continuation: ready}} =
+               Continuation.decide(store, effect, :approve, review)
+
+      case unquote(decision) do
+        :allow ->
+          assert {:ok, %{status: :succeeded}} = ExAgent.resume(root, ready, opts)
+          assert_received {:effect, "child-effect"}
+          refute_received {:effect, "child-effect"}
+
+        :deny ->
+          revoked =
+            Permissions.new!(
+              default: :allow,
+              rules: [{"delegate", :deny}, {"child-effect", :ask}]
+            )
+
+          assert {:error, %ExAgent.RunError{reason: :execution_uncertain}} =
+                   ExAgent.resume(root, ready, Keyword.put(opts, :permissions, revoked))
+
+          refute_received {:effect, "child-effect"}
+      end
+
+      refute_received :delegate_prepared
+      refute_received {:child_prompt, _}
+    end
+  end
 
   test "two children and depth two keep colliding call IDs and per-ancestor prices distinct", %{
     store: store

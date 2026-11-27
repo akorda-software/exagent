@@ -45,9 +45,15 @@ Writes built by `tools/2` require approval by default. The direct
 
 Supply both keys from trusted host data. Use explicit `nil` for an anonymous
 actor or an unscoped resource. The same `deps:` applies to streams and
-Server turns. For durable execution, resolve fresh authorized dependencies
-on resume or in the durable Job resolver. Version the host definition when
-you change the Ash action or lookup used by a durable tool.
+Server turns.
+
+**Durable approval scope.** The approval covers the tool arguments. Ash
+uses the actor and tenant supplied on resume. A worker that supplies a
+different tenant can write there if Ash authorizes its actor. Resolve the
+tenant from the originally authorized continuation scope and check the
+actor when building fresh `deps:` for resume or in the durable Job resolver.
+Version the host definition when you change the Ash action or lookup used
+by a durable tool.
 [Persisted approval and resumption](https://hexdocs.pm/exagent/durability-and-approvals.html#use-persisted-approval)
 
 Tool schemas contain public Ash arguments and the public writable attributes
@@ -70,11 +76,12 @@ Records expose selected public, non-sensitive attributes. Paginated reads
 return the initial `"results"` and a `"more"` flag. Configure an Ash action
 with a bounded result size. Provide an explicit action argument for paging
 through additional results. Generic actions own the contents of their
-return values. If Ash denies a write before dispatch, the model receives a
-fixed `:tool_error` and can continue. Read refusals and failed record lookups
-also return fixed tool messages. Once a write has been dispatched, an Ash
-error leaves the outcome uncertain. Use the continuation's reconciliation
-API to resolve the outcome before resuming.
+return values. An invalid changeset or action input detected before a write
+runs, or an Ash policy denial before dispatch, gives the model a fixed
+`:tool_error` so it can correct the call and continue. Read refusals and
+failed record lookups also return fixed tool messages. Once a write has
+been dispatched, an Ash error leaves the outcome uncertain. Use the
+continuation's reconciliation API to resolve the outcome before resuming.
 
 ## Look up the outcome of a durable write
 

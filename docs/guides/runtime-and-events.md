@@ -204,6 +204,12 @@ Each `AgentSupervisor.start_agent/1` call builds a new specification. Supply
 a stable `:agent_id` when starting the conversation again after a deployment
 or an explicit stop.
 
+The supervisor child ID is `{:exagent_server, key}`, where `key` is
+`:agent_id`, `:name` or a unique reference, in that order. In ExUnit you
+can give the child a test-local ID with
+`start_supervised!({ExAgent.Server, options}, id: :chat)` and stop it with
+`stop_supervised!(:chat)`. Keep the same `:agent_id` to reopen the conversation.
+
 The Server rejects a malformed prompt before starting or queuing the request.
 Handle `{:error, :invalid_prompt}` or `{:error, {:invalid_prompt_part, index}}`
 at submission. The index starts at zero.

@@ -273,35 +273,6 @@ defmodule ExAgent.Run.ToolExecution do
           end
 
         case permission do
-          :guardrail_stopped ->
-            {not_admitted_return(call), false, nil}
-
-          :pending ->
-            {tool_return(call, :pending, nil), false, nil}
-
-          {:denied, message} ->
-            {tool_return(call, :denied, message), false, nil}
-
-          {:error, {:tool_approval_failed, _, {:invalid_args, _}} = reason} ->
-            {tool_return(call, :not_executed, @edit_notice), false, reason}
-
-          {:error, {:tool_approval_failed, _, _} = reason} ->
-            {tool_return(call, :not_executed, "The tool approval callback failed."), false,
-             reason}
-
-          {:error, {:tool_requires_deferral, _} = reason} ->
-            {not_admitted_return(call), false, reason}
-
-          {:budget_refused, reason} ->
-            {not_admitted_return(call), false, reason}
-
-          {:error, {kind, _, :tool_input, _} = reason}
-          when kind in [:guardrail_tripped, :capability_failed] ->
-            {not_admitted_return(call), false, reason}
-
-          {:error, reason} ->
-            {tool_return(call, :not_executed, reason_msg(reason)), false, reason}
-
           :allow ->
             Run.emit(state, :tool_call_started, %{call: call, args_source: source})
 
@@ -325,20 +296,49 @@ defmodule ExAgent.Run.ToolExecution do
             |> confirm_callable(state, ctx, call, tool, {owner, batch_ref}, effect_attempt)
             |> then(&Handoff.capture(destination, call, &1))
 
-          _ ->
-            {tool_return(call, :denied, "Tool #{inspect(call.tool_name)} is not permitted."),
-             false, nil}
+          refusal ->
+            refused_call(refusal, call)
         end
     end
   end
 
-  # The parent invocation is already bound to a child in the journal. Its
-  # preparation and dispatch must not run again when the child can advance.
+  defp refused_call(:guardrail_stopped, call), do: {not_admitted_return(call), false, nil}
+  defp refused_call(:pending, call), do: {tool_return(call, :pending, nil), false, nil}
+
+  defp refused_call({:denied, message}, call),
+    do: {tool_return(call, :denied, message), false, nil}
+
+  defp refused_call({:error, {:tool_approval_failed, _, {:invalid_args, _}} = reason}, call),
+    do: {tool_return(call, :not_executed, @edit_notice), false, reason}
+
+  defp refused_call({:error, {:tool_approval_failed, _, _} = reason}, call),
+    do: {tool_return(call, :not_executed, "The tool approval callback failed."), false, reason}
+
+  defp refused_call({:error, {:tool_requires_deferral, _} = reason}, call),
+    do: {not_admitted_return(call), false, reason}
+
+  defp refused_call({:budget_refused, reason}, call),
+    do: {not_admitted_return(call), false, reason}
+
+  defp refused_call({:error, {kind, _, :tool_input, _} = reason}, call)
+       when kind in [:guardrail_tripped, :capability_failed],
+       do: {not_admitted_return(call), false, reason}
+
+  defp refused_call({:error, reason}, call),
+    do: {tool_return(call, :not_executed, reason_msg(reason)), false, reason}
+
+  defp refused_call(_, call),
+    do:
+      {tool_return(call, :denied, "Tool #{inspect(call.tool_name)} is not permitted."), false,
+       nil}
+
+  # Re-admit the prepared invocation before advancing the already bound child.
   defp resume_delegation(call, ctx, state, owner, batch_ref) do
     tool = find_tool(state, call.tool_name)
 
     with %Tool{delegation: %ExAgent.Continuation.Delegation{}} <- tool,
-         :ok <- ExAgent.Run.ToolBatch.dispatch(owner, batch_ref, call.tool_call_id),
+         {:allow, effective, _, _} <- admit(call, tool, state),
+         :ok <- ExAgent.Run.ToolBatch.dispatch(owner, batch_ref, effective.tool_call_id),
          :ok <- ExecutionScope.check_lease(state.execution_scope) do
       ctx =
         Run.put_tool_info(
@@ -351,9 +351,10 @@ defmodule ExAgent.Run.ToolExecution do
         )
 
       tool
-      |> delegated_outcome(ctx, state, call)
-      |> confirm_callable(state, ctx, call, tool, {owner, batch_ref}, nil)
+      |> delegated_outcome(ctx, state, effective)
+      |> confirm_callable(state, ctx, effective, tool, {owner, batch_ref}, nil)
     else
+      {refusal, checked, _, _} -> refused_call(refusal, checked)
       :stopped -> {not_admitted_return(call), false, nil}
       {:error, reason} -> {not_admitted_return(call), false, reason}
       _ -> {not_admitted_return(call), false, :continuation_delegation_changed}

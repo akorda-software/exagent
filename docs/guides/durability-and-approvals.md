@@ -677,10 +677,14 @@ A delegated Frame3 approval or deferral appears in the root inbox. Keep the
 item for the root conversation and use its `:definition` to resolve the
 child's tool. The candidate `:delegation_path` lists each parent invocation
 and child run from the root to the requesting agent. The authorizer receives
-the path from the stored record. After the last decision, resume the root
-reference to continue the same child. The child's committed returns and model
-replies remain available after an owner loss, and unconfirmed dispatches
-require reconciliation.
+the path from the stored record, and Recovery supplies the child's definition
+and policy for `:wake_timer`. After the last decision, resume the root
+reference to continue the same child. The runtime checks the delegation
+against current permissions and the stored approval and call binding before
+advancing the child. A revoked delegation with an unfinished child fails
+with `:execution_uncertain`. The child's committed returns and model replies
+remain available after an owner loss, and unconfirmed dispatches require
+reconciliation.
 
 A deferred call in a batch whose other call ended uncertain is listed by
 `pending/2` once that call is reconciled: the reconcile reply reports

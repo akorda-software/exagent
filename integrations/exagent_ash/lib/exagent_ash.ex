@@ -6,6 +6,15 @@ defmodule ExAgentAsh do
   The host supplies `%{actor: actor, tenant: tenant}` in `RunContext.deps`.
   Use explicit `nil` values for anonymous actors or non-tenant resources.
   Ash authorization is enabled for the action and any record lookup.
+
+  Durable approval covers the tool arguments. Ash uses the actor and
+  tenant supplied on resume, so an authorized actor can write in a
+  different tenant if the worker changes `deps.tenant`. Resolve the
+  tenant from the continuation's authorized host scope and check the
+  actor before resuming.
+
+  An Ash input already invalid before action execution becomes a fixed
+  `:tool_error`. An error returned by a dispatched write remains uncertain.
   """
 
   alias Ash.Resource.Info
@@ -230,6 +239,13 @@ defmodule ExAgentAsh do
         :action -> {Ash.ActionInput.for_action(target, name, input, opts), &Ash.run_action/2}
       end
 
+    dispatch_write(subject, run, type, opts)
+  end
+
+  defp dispatch_write(%{valid?: false}, _run, _type, _opts),
+    do: {:tool_error, "Ash rejected the action input. Check the arguments and try again."}
+
+  defp dispatch_write(subject, run, type, opts) do
     # A handler can return a Forbidden error after doing work. Only a policy
     # refusal before dispatch tells us the handler did not run.
     case Ash.can(subject, opts[:actor], tenant: opts[:tenant]) do

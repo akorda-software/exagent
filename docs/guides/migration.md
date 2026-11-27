@@ -35,7 +35,12 @@ the offered list and approval flags. `tools/2` requires approval for writes
 by default. Carry over custom names and pass deliberate overrides in
 the action's option list. Retain the original definition for existing
 continuations and assign a new reference if its tools change. A policy
-denial before dispatch now returns `:tool_error` to the model.
+denial before dispatch or an Ash input detected as invalid before
+execution now returns `:tool_error` to the model. Reconcile errors from
+dispatched writes through C7. Resolve the approved continuation's tenant
+from its authorized host scope and supply an authorized Ash actor on
+resume. Ash authorizes against the supplied dependencies, so changing
+the tenant can redirect the write.
 [Framework integrations](recipes/framework-integrations.md#livebook-and-ash)
 
 ### Upgrade PostgreSQL and roll out a Store format level
@@ -340,7 +345,12 @@ Keep using `Server.pending/1`, `Server.decide/4` and
 an MCP input form or supply a result with its tool. The candidate
 `:delegation_path` lists the parent call and child identity for each hop.
 Use the authorization target's path to apply your policy to the stored
-destination. Resume using the root reference returned by the last decision.
+destination. Recovery's `:wake_timer` target also uses the child's
+`:definition` and `:policy`. Resume using the root reference returned by
+the last decision. Resuming a bound delegation checks the current
+permissions, approval and child call binding before the child advances.
+Revoking the delegation closes the attempt with `:execution_uncertain`
+when the child is unfinished.
 
 Chat deferral summaries carry the path for delegated calls. AG-UI native
 interrupts add `metadata.exagent.delegationPath` and
@@ -348,9 +358,16 @@ interrupts add `metadata.exagent.delegationPath` and
 resumes in a new AG-UI attempt. Pass `child_events: :all` on the turn and
 on resume to receive live child activity.
 
-Existing level-1 records remain readable. Deploy this runtime to owners and
-resume workers before admitting nested deferrals. The SQL schema and Store
-write level stay at 1.
+This rollout applies between unpublished 3.0-dev builds. The Store still
+accepts level-1 records on both builds. An older owner can claim a new
+record and present a child's deferral with the root definition and policy,
+without its delegation path. Upgrade all owners, Recovery processes and
+resume workers sharing the Store before serving traffic on the updated
+build. Settle delegated deferrals before rolling back.
+
+MCP tools that negotiate Tasks on an input-capable connection automatically
+use deferred mode inside a durable Frame3 delegate. The root run can pause
+as soon as the upgraded runtime calls one of these tools.
 
 ### Schedule durable timer deferrals
 

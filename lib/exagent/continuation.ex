@@ -1166,20 +1166,28 @@ defmodule ExAgent.Continuation do
   def supply_result(_, _, _, _), do: {:error, {:invalid_result, :unsupported_result}}
 
   defp supply_target(record, call, intent, result) do
+    args = intent["payload"]["args"]
+
+    fields =
+      record
+      |> tool_target_fields(intent)
+      |> Map.merge(%{original_args: args, args: args, result: result})
+
+    target(record, call.id, record["revision"], call.operation_id, fields)
+  end
+
+  defp tool_target_fields(record, intent) do
     execution = record["execution"]
     payload = intent["payload"]
     run_id = payload["run_id"]
 
-    target(record, call.id, record["revision"], call.operation_id, %{
+    %{
       run_id: run_id,
       call_id: intent["call_id"],
       tool_name: payload["tool_name"],
       definition: definition_at(execution, run_id, "definition"),
-      policy: definition_at(execution, run_id, "policy"),
-      original_args: payload["args"],
-      args: payload["args"],
-      result: result
-    })
+      policy: definition_at(execution, run_id, "policy")
+    }
   end
 
   defp definition_at(execution, run_id, key),
@@ -1252,14 +1260,10 @@ defmodule ExAgent.Continuation do
     operation_id = opts[:operation_id]
     intent = effect["intent"]
 
-    fields = %{
-      namespace: store.namespace,
-      effect_id: effect_id,
-      wake_at: at,
-      run_id: intent["payload"]["run_id"],
-      call_id: intent["call_id"],
-      tool_name: intent["payload"]["tool_name"]
-    }
+    fields =
+      record
+      |> tool_target_fields(intent)
+      |> Map.merge(%{namespace: store.namespace, effect_id: effect_id, wake_at: at})
 
     with {:ok, hash} <- Deferral.hash(effect),
          {:ok, actor_id} <-
