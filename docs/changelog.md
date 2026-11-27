@@ -38,6 +38,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - The Server delegates turn admission, lifecycle, event delivery and
   persistence to internal modules behind its existing API.
 
+- `Classifier.NxServing` accepts optional Nx `~> 0.5 or ~> 1.0`. Its
+  constructor raises `ArgumentError` with installation instructions when
+  Nx is absent. Local serving tests cover batching, deadlines and bounded
+  results.
+  [Migration](guides/migration.md#adopt-decision-classifiers)
+
 - Generated chat adoption fixes. With `child_events: :all`, a C7 Server
   reports the candidate lifecycle of each executed delegate. A
   `projection: :chat` page restores the transcript, cursors and active

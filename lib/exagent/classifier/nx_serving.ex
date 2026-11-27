@@ -3,7 +3,12 @@ defmodule ExAgent.Classifier.NxServing do
   @moduledoc """
   Classify with a host-owned Nx serving. A registered name uses the serving's
   batching and distribution. An inline serving runs in the classifier's
-  deadline-bound task. The host sets up Nx and owns its lifecycle.
+  deadline-bound task. The host includes the optional `:nx` dependency
+  and owns the serving's lifecycle.
+
+  Each call yields one label. If the classifier times out after dispatch,
+  it returns `:result_unconfirmed`. A serving process can finish its batch
+  after the caller's deadline.
 
   **Stability — Candidate.**
   """
@@ -25,9 +30,11 @@ defmodule ExAgent.Classifier.NxServing do
   Accept a serving struct, a registered atom, or `{:local, name}` or
   `{:distributed, name}`. Set an optional `:name` for usage attribution.
   The optional unary `:decode` function projects the serving's return into
-  a label string or a `{label, confidence}` tuple. The default decoder takes
-  the serving's result as-is. Usage is unknown unless a custom classifier
-  adapter supplies evidence.
+  a declared label string or a `{label, confidence}` tuple, with confidence
+  in `0..1` or `nil`. The default decoder takes the serving's result as-is.
+  This adapter reports unknown usage.
+
+  Raises `ArgumentError` if the optional Nx dependency is missing.
   """
   @spec new(target(), keyword()) :: t()
   def new(target, opts \\ []) do
@@ -44,6 +51,12 @@ defmodule ExAgent.Classifier.NxServing do
     )
 
     Options.check!(is_function(opts[:decode], 1), @label, :decode, "a one-argument decoder")
+
+    unless Code.ensure_loaded?(Nx.Serving) do
+      raise ArgumentError,
+            ~s(Classifier.NxServing requires the optional dependency {:nx, "~> 0.5 or ~> 1.0"}. Add it to your application's deps.)
+    end
+
     %__MODULE__{target: target, name: name, decode: opts[:decode]}
   end
 

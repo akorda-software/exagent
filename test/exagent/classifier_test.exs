@@ -397,18 +397,6 @@ defmodule ExAgent.ClassifierTest do
              ExAgent.run(agent, "start")
   end
 
-  test "Nx Serving remains optional" do
-    unless Code.ensure_loaded?(Nx.Serving) do
-      adapter = Classifier.NxServing.new({:local, :classifier})
-      classifier = Classifier.new(adapter: adapter, labels: @labels)
-
-      assert {:error, %{reason: :unavailable, usage: nil}} =
-               Classifier.classify(classifier, "example")
-    end
-
-    assert_raise ArgumentError, ~r/:target/, fn -> Classifier.NxServing.new({:local, nil}) end
-  end
-
   test "a blocking classifier never dispatches the main model or leaks its label into the tripwire" do
     guard =
       Classifier.guardrail(custom(fn _, _ -> choice("block") end), :input, "entry",

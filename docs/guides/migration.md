@@ -668,6 +668,10 @@ cover live guardrails, Eval grading and routing a Flow from an already
 confirmed label. Add `Classifier.tool/2` to a versioned definition for
 calls that need C7 accounting and effect receipts. Keep the classifier
 policy and adapter identity bound to that definition while runs are open.
+Declare Nx in the application's dependencies before constructing
+`Classifier.NxServing`. The adapter accepts `~> 0.5 or ~> 1.0` and raises
+`ArgumentError` when Nx is missing. Other classifier adapters compile and run
+without Nx.
 [Decision classifiers](models-and-limits.md#classify-with-a-decision-model)
 
 ### Review answers and persisted approvals with a classifier

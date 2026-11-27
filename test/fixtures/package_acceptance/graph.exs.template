@@ -8,6 +8,7 @@ forbidden = [
   :ecto_sql,
   :postgrex,
   :db_connection,
+  :nx,
   :ex_doc,
   :earmark_parser,
   :makeup,
@@ -50,6 +51,7 @@ build = Path.expand("_build") <> "/"
 modules = Application.spec(:exagent, :modules)
 true = is_list(modules) and modules != []
 for required <- [ExAgent, ExAgent.Tool, ExAgent.Server, ExAgent.Server.Snapshot,
+                 ExAgent.Classifier.NxServing,
                  ExAgent.Observability.OpenTelemetry, ExAgent.Observability.BoundedProcessor],
   do: true = required in modules
 

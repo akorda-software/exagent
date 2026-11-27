@@ -750,13 +750,6 @@ provider quota can reserve RPM and concurrency. Supply `:estimated_tokens`
 for a matching TPM bucket. The estimate is used for admission. Returned
 usage preserves reported zero, available subtotals and unknown dimensions.
 
-For local inference, build the adapter with
-`Classifier.NxServing.new(MyServing, decode: fn %{label: label, score: score} -> {label, score} end)`.
-The host serving handles preprocessing, batching and distribution. The
-decode function projects its response into a string label or a label and
-confidence pair. The built-in Nx adapter reports unknown token usage.
-[Nx Serving](https://hexdocs.pm/nx/Nx.Serving.html)
-
 Use `Classifier.evaluator/3` to score a case. The `:input` callback picks
 the content the evaluator sees. A backend error fails grading and preserves
 available usage in the report.
@@ -785,6 +778,58 @@ An unreported charge stays unknown even after the host confirms the label.
 In live runs, both classifier tools and guards consume a request slot for
 each admitted inference. Their usage contributes to the execution scope.
 [Live classifier guardrails](tools-and-output.md#check-a-value-with-a-classifier)
+
+### Classify with an Nx serving
+
+Add `{:nx, "~> 0.5 or ~> 1.0"}` to your application's dependencies. Pass an inline
+`Nx.Serving` or the name of a serving supervised by your application to
+`Classifier.NxServing.new/2`. The serving owns preprocessing and any
+batching or distribution. Its model determines the categories. The classifier
+validates the returned label against its configured set.
+
+Each call classifies one input. Use `:decode` to return a string label or
+`{label, confidence}`, where confidence is in `0..1` or `nil`. When the
+serving already returns this shape, use the default decoder. Usage is
+unknown. A serving failure or a deadline while waiting for a result returns
+`:result_unconfirmed`. A named serving can finish its batch after the
+classifier stops waiting.
+[Nx Serving](https://hexdocs.pm/nx/Nx.Serving.html)
+
+This sentiment classification example uses `{:bumblebee, "~> 0.8.0"}` and
+Nx 1.x. It downloads a model and tokenizer from Hugging Face. The offline
+suite uses a small local serving.
+[Bumblebee text classification](https://hexdocs.pm/bumblebee/0.8.0/Bumblebee.Text.html#text_classification/3)
+
+```elixir
+alias ExAgent.Classifier
+
+{:ok, model} = Bumblebee.load_model({:hf, "finiteautomata/bertweet-base-sentiment-analysis"})
+{:ok, tokenizer} = Bumblebee.load_tokenizer({:hf, "vinai/bertweet-base"})
+serving = Bumblebee.Text.text_classification(model, tokenizer, top_k: 1)
+
+child =
+  {Nx.Serving,
+   name: MyApp.SentimentServing, serving: serving, batch_size: 4, batch_timeout: 10}
+
+{:ok, _supervisor} = Supervisor.start_link([child], strategy: :one_for_one)
+
+adapter =
+  Classifier.NxServing.new({:local, MyApp.SentimentServing},
+    decode: fn
+      %{predictions: [%{label: label, score: score}]} -> {label, score}
+      _ -> nil
+    end
+  )
+
+classifier =
+  Classifier.new(
+    adapter: adapter,
+    labels: %{"POS" => "Positive", "NEU" => "Neutral", "NEG" => "Negative"}
+  )
+
+{:ok, decision} = Classifier.classify(classifier, "I would use it again.")
+decision.label
+```
 
 ## Read assistant narration
 

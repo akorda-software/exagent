@@ -106,6 +106,7 @@ defmodule ExAgent.MixProject do
       # while IDNA is present in the dependency graph (CVE-2026-117678).
       {:idna, "~> 8.0", optional: true},
       {:ecto, "~> 3.14 and >= 3.14.3", optional: true},
+      {:nx, "~> 0.5 or ~> 1.0", optional: true},
       {:oban, "~> 2.24", optional: true},
       {:telemetry, "~> 1.0"},
       # Optional host integrations: the MCP server Plug and Telemetry.Metrics

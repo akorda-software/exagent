@@ -7,7 +7,7 @@ publicación anteriores están en el
 
 ## Conjunto actual
 
-Elixir `~> 1.18` (llm_db, obligatorio vía ReqLLM, exige 1.18). El lock tiene 59
+Elixir `~> 1.18` (llm_db, obligatorio vía ReqLLM, exige 1.18). El lock tiene 61
 paquetes Hex, sin dependencias Git o de path ni overrides.
 
 | Paquete | Requisito | Lock | Alcance | Motivo del mínimo publicado |
@@ -20,6 +20,7 @@ paquetes Hex, sin dependencias Git o de path ni overrides.
 | jsv | `~> 0.28.0` | 0.28.0 | runtime | Incluye la corrección GHSA-cvmg-hgv6-jqcp y admite IDNA 8. |
 | idna | `~> 8.0`, opcional | 8.0.0 | transitiva vía JSV | CVE-2026-117678. JSV acepta versiones anteriores; el requisito opcional fija la resolución del consumidor cuando IDNA está en el grafo. |
 | ecto | `~> 3.14 and >= 3.14.3`, opcional | 3.14.3 | host | Reflexión, changesets y serialización de schemas de salida. Excluye las versiones afectadas por GHSA-cxjx-vmm2-qr8r. |
+| nx | `~> 0.5 or ~> 1.0`, opcional | 1.1.0 | host | Nx 0.5 incorpora los destinos explícitos `{:local, name}` y `{:distributed, name}` de `Nx.Serving.batched_run/2`. |
 | telemetry | `~> 1.0` | 1.4.3 | runtime | — |
 | plug | `~> 1.18`, opcional | 1.20.4 | host | Servidor MCP como Plug (Streamable HTTP); sólo compila si la aplicación trae Plug. |
 | telemetry_metrics | `~> 1.1`, opcional | 1.2.0 | host | Definiciones de `ExAgent.Telemetry.metrics/0`; sólo compila si la aplicación lo trae. |
@@ -35,8 +36,8 @@ paquetes Hex, sin dependencias Git o de path ni overrides.
 
 Transitivas relevantes: llm_db 2026.11.6 (catálogo empaquetado, exigido por
 ReqLLM 1.31), zoi 0.19.0, nimble_options 1.2.0, splode 0.3.3, toml 0.7.0,
-websockex 0.5.1, gproc 1.2.0 (vía grpcbox 0.18.0, sólo con el exporter de test)
-y tls_certificate_check 1.36.0.
+websockex 0.5.1, gproc 1.2.0 (vía grpcbox 0.18.0, sólo con el exporter de test),
+tls_certificate_check 1.36.0 y complex 1.0.1 (vía Nx).
 
 Con las dependencias de test ya compiladas, ejecuta desde la raíz
 `elixir test/support/without_ecto.exs`. En una VM nueva, la sonda compila
@@ -44,6 +45,18 @@ Con las dependencias de test ya compiladas, ejecuta desde la raíz
 Ejercita texto, Server, Jobs, una tool JSON, el servidor MCP y una aprobación
 Frame3 con Models.Test, y comprueba el rechazo de salidas Ecto antes del IO.
 La suite Mix ordinaria conserva Ecto para probar los changesets.
+
+Con el mismo build, `elixir test/support/without_nx.exs` compila el núcleo
+sin Nx y comprueba el error de configuración del adaptador. Las pruebas
+de clasificación con Nx usan un serving local con el backend de CPU. El
+rango admite el Nx 0.9 de Bumblebee 0.6.3 y EXLA 0.9.2, el Nx 0.12/0.13
+de Bumblebee 0.7.1 y el Nx 1.x de Bumblebee 0.8.0. En Elixir 1.20.0 y
+OTP 29, los siete casos del adaptador pasan con Nx 0.5.0, 0.9.0 y 1.1.0
+en consumidores del TAR.
+[Bumblebee 0.6.3](https://hex.pm/api/packages/bumblebee/releases/0.6.3) ·
+[EXLA 0.9.2](https://hex.pm/api/packages/exla/releases/0.9.2) ·
+[Bumblebee 0.7.1](https://hex.pm/api/packages/bumblebee/releases/0.7.1) ·
+[Bumblebee 0.8.0](https://hex.pm/api/packages/bumblebee/releases/0.8.0)
 
 Aplicaciones del repositorio con su propio grafo:
 

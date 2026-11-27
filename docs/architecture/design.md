@@ -802,7 +802,11 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 
 - `Classifier` devuelve una etiqueta de un conjunto cerrado, confianza
   opcional y uso cualificado. Usa una pregunta de elección de ReqLLM stock
-  o un Nx Serving del host. El guard y la tool de un run vivo ocupan una
+  o un Nx Serving del host. Nx es opcional y su ausencia se indica al
+  construir el adaptador. El serving inline se ejecuta en la tarea del
+  clasificador. Un proceso registrado puede terminar su lote después del
+  plazo del llamante. El adaptador Nx declara uso desconocido.
+  El guard y la tool de un run vivo ocupan una
   admisión por inferencia y su uso entra una vez en el árbol. El guard y la tool del clasificador
   reservan y liquidan el presupuesto monetario heredado por inferencia.
   La etapa `:stream` usa las mismas ventanas que `Guardrail.stream/3`.
@@ -4050,6 +4054,25 @@ Reabrir uno exige una entrada en el registro de decisiones.
   aplazamientos y trazas. ETS y PostgreSQL inline y segmentado prueban el
   rechazo y la ruta durable con una escritura incierta. La reanudación
   tras la conciliación reutiliza los acuses de ambas llamadas.
+
+### 2026-11-27 — Clasificador con Nx Serving local (ola 36)
+
+- **Problema.** El adaptador público usaba `Nx.Serving` sin dependencia
+  declarada ni pruebas contra un serving real.
+- **Decisión.** Declarar Nx `~> 0.5 or ~> 1.0` opcional. Nx 0.5 introduce
+  los destinos `{:local, name}` y `{:distributed, name}` que usa el
+  adaptador. El host supervisa el serving y proyecta una etiqueta por
+  llamada. `Classifier` aplica el mismo límite de tiempo y valida etiqueta,
+  confianza y uso para cada adaptador.
+- **Alternativas.** Una dependencia obligatoria incorporaría Nx a todo
+  consumidor. Moverlo a una receta perdería el adaptador y su verificación.
+- **Impacto y migración.** El uso del adaptador requiere declarar Nx. La
+  ausencia falla al construirlo con un error que indica cómo instalarlo.
+  [Migración](../guides/migration.md#adopt-decision-classifiers)
+- **Evidencia.** `nx_serving_test.exs` ejecuta un modelo de tamaño mínimo
+  con Nx 0.5.0 y 1.1.0. `without_nx.exs` compila el núcleo sin Nx y prueba
+  el error de configuración. Bumblebee queda documentado como receta para
+  el host.
 
 ### 2026-11-27 — Reversión generada y validación de configuración (ola 35)
 
