@@ -4128,6 +4128,21 @@ Reabrir uno exige una entrada en el registro de decisiones.
 
 ## 12. Registro de decisiones
 
+### 2026-11-27 — Skills de código sincronizadas desde Hex (ola 39, P9)
+
+- **Problema.** El TAR incluía las reglas de uso. Las skills del checkout
+  quedaban fuera y sus rutas a las guías dependían de la ubicación original.
+- **Decisión.** Distribuir las ocho skills con frontmatter Agent Skills en
+  `usage-rules/skills/<nombre>/SKILL.md`. UsageRules 1.3.1 importa esos
+  directorios con `package_skills`. Las referencias internas parten de la
+  dependencia instalada. El consumidor elige el layout del cliente.
+- **Evidencia.** El gate del TAR requiere las reglas y las ocho skills. El
+  marcador sincroniza el TAR en una app Mix con ambos layouts, compila los
+  ejemplos sincronizados y puntúa tool y salida tipadas, chat con aprobación,
+  agente de fondo, un caso Eval y una tool MCP con ExUnit. La métrica de
+  primer intento de un agente de código queda como G3 opcional.
+  [Marcador y hallazgos](../../test/support/skills_scorecard/README.md)
+
 ### 2026-11-27 — Uso incierto y reanudación en AI SDK (QA-w36a)
 
 - **Problema.** Las tools de Media y Embeddings descartaban el uso al

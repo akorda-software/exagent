@@ -14,6 +14,15 @@ external system before allowing another attempt. Restoring a backup alone
 cannot undo an external write. For rolling deploys between releases that
 share a Store format level, use the procedure below.
 
+### Sync coding-agent guidance
+
+Enable `skills: [package_skills: [:exagent]]` in the consuming app's
+UsageRules 1.3.1 configuration and run `mix usage_rules.sync`.
+Select `:exagent` under `usage_rules:` to sync the package's
+`usage-rules.md` as well. Use `.agents/skills` for Codex and Cursor or
+`.claude/skills` for Claude Code.
+[UsageRules package skills](https://github.com/ash-project/usage_rules/blob/v1.3.1/README.md#pre-built-skills)
+
 ### Upgrade PostgreSQL and roll out a Store format level
 
 `mix exagent.install` generates one pinned Ecto migration for a new PostgreSQL

@@ -1,0 +1,30 @@
+defmodule ExAgentSkillsTrial.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :exagent_skills_trial,
+      version: "0.1.0",
+      elixir: "~> 1.18",
+      deps: [
+        {:exagent, path: "deps/exagent"},
+        {:usage_rules, "1.3.1", only: [:dev, :test], runtime: false}
+      ],
+      usage_rules: usage_rules()
+    ]
+  end
+
+  defp usage_rules do
+    {guide, location} =
+      case System.get_env("EXAGENT_SKILLS_EDITOR") do
+        "claude" -> {"CLAUDE.md", ".claude/skills"}
+        _ -> {"AGENTS.md", ".agents/skills"}
+      end
+
+    [
+      file: guide,
+      usage_rules: [:exagent],
+      skills: [location: location, package_skills: [:exagent]]
+    ]
+  end
+end

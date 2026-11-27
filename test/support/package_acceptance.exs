@@ -262,7 +262,15 @@ defmodule PackageAcceptance.Runner do
     end
 
     required = ~w(
-      mix.exs README.md LICENSE lib/exagent.ex
+      mix.exs README.md LICENSE lib/exagent.ex usage-rules.md
+      usage-rules/skills/exagent-run-agent/SKILL.md
+      usage-rules/skills/exagent-tools/SKILL.md
+      usage-rules/skills/exagent-server/SKILL.md
+      usage-rules/skills/exagent-jobs/SKILL.md
+      usage-rules/skills/exagent-test/SKILL.md
+      usage-rules/skills/exagent-mcp/SKILL.md
+      usage-rules/skills/exagent-store/SKILL.md
+      usage-rules/skills/exagent-session/SKILL.md
       docs/README.md docs/changelog.md docs/guides/migration.md docs/guides/observability.md
       priv/templates/exagent.gen.live/chat_test.eex
       examples/continuation_job.exs examples/continuation_integrations/job_dispatch.ex

@@ -1,7 +1,23 @@
 # Using ExAgent in an application
 
 Start with `deps/exagent/docs/guides/agents.md` for the task guide and public API
-that match the installed version.
+that match the installed version. Paths starting with `deps/` are relative to
+the application root. With a custom dependency path, read the corresponding
+file in the installed package.
+
+Use the relevant coding skill from `deps/exagent/usage-rules/skills/` or the
+project location configured by UsageRules.
+
+| Task | Skill |
+| --- | --- |
+| One-shot agent or model selection | `exagent-run-agent` |
+| Define a tool and return a typed answer | `exagent-tools` |
+| Chat or a tool that pauses for approval | `exagent-server` |
+| Agent or tool running in the background | `exagent-jobs` |
+| Write an offline test or Eval case | `exagent-test` |
+| Consume or publish a tool over MCP | `exagent-mcp` |
+| Store or recover a conversation | `exagent-store` |
+| Coordinate participants over shared state | `exagent-session` |
 
 - Match `ExAgent.run/3` on status. Deliver output from `{:ok, %{status: :succeeded}}`.
   For `{:ok, %{status: :paused, continuation: ref}}`, keep the reference and follow
@@ -19,7 +35,7 @@ that match the installed version.
 - Use the stable `Chat` and `Chat.Reader` view contract with the authorized
   Server. Correlate lost admissions with the original key and request ID.
   Re-project authorized flat forms with `Chat.InputForm.present/2` before
-  submitting an answer. [API tiers and candidate extensions](docs/guides/support.md#api-stability)
+  submitting an answer. See `deps/exagent/docs/guides/support.md#api-stability`.
 - Use the exact v1 `:continuation` from the decision or supplied result to
   resume an agent, Server, Flow or Composition. The decision replaces the
   pause reference. Keep the new reference with any queued delivery. To migrate
@@ -65,13 +81,13 @@ that match the installed version.
   includes C7 run headers, keyed turn receipts, segmented snapshots, the
   pending timer index, Budget attribution and thresholds, and scheduled
   follow-ups.
-  [Scheduled follow-ups](docs/guides/migration.md#enable-scheduled-follow-ups)
+  See `deps/exagent/docs/guides/migration.md#enable-scheduled-follow-ups`.
   After migration, use `ExAgent.Store.Postgres.rebuild_run_headers/1` and
   `verify_run_headers/1` on each enrolled table with 2.x C7 journals before
   starting writers and Recovery. Use a descriptor with `segments: true`
   to opt in to writing fragmented snapshots. Keep historical adapter
   helpers callable while replaying older migrations on 3.x.
-  [Unified migration and rollout](docs/guides/migration.md#upgrade-postgresql-and-roll-out-a-store-format-level)
+  See `deps/exagent/docs/guides/migration.md#upgrade-postgresql-and-roll-out-a-store-format-level`.
 - Read an authorized run with `ExAgent.Continuation.get/2` or
   `ExAgent.Server.continuation/2`. Pass the returned `:continuation` to resume
   a `:ready` or `:approved` run with its saved configuration. Use

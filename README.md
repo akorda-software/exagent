@@ -36,6 +36,26 @@ Elixir 1.18 / OTP 28 and Elixir 1.20 / OTP 29; a run needs no database.
 [Getting started](docs/guides/getting-started.md) covers credentials and `.env`
 loading; [Supported features and limits](docs/guides/support.md) lists tested combinations.
 
+### Sync coding-agent guidance
+
+Add `{:usage_rules, "~> 1.3.1", only: :dev, runtime: false}` to the consuming
+app's `deps/0`. Include the following configuration in `project/0`.
+
+```elixir
+usage_rules: [
+  file: "AGENTS.md",
+  usage_rules: [:exagent],
+  skills: [location: ".agents/skills", package_skills: [:exagent]]
+]
+```
+
+Run `mix deps.get` and `mix usage_rules.sync` in the app. Pass `--yes` for
+noninteractive sync. Codex and Cursor read this project layout. For Claude
+Code, use `file: "CLAUDE.md"` and `location: ".claude/skills"`. Sync again
+after updating ExAgent. The installed dependency also includes `usage-rules.md` and
+`usage-rules/skills/<name>/SKILL.md` for direct reading.
+[UsageRules package skills](https://github.com/ash-project/usage_rules/blob/v1.3.1/README.md#pre-built-skills)
+
 ## Quick start
 
 ```elixir

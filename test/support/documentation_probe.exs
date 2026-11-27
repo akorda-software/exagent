@@ -119,7 +119,8 @@ defmodule DocumentationProbe do
          docs/guides/tools-and-output.md docs/guides/memory.md)
       |> Enum.map(&Path.join(@root, &1))
 
-    skills = Path.wildcard(Path.join(@root, "skills/*/SKILL.md"))
+    skills = Path.wildcard(Path.join(@root, "usage-rules/skills/*/SKILL.md"))
+    assert skills != []
 
     qualified =
       ~r/`(ExAgent(?:\.[A-Z]\w*)*|AgentSupervisor|Server|Conversations|Jobs(?:\.Durable)?|Memory|Tool)\.([a-z_]\w*[!?]?)\/(\d+)`/
@@ -145,17 +146,11 @@ defmodule DocumentationProbe do
   end
 
   test "run-agent skill names actual model settings" do
-    file = "skills/exagent-run-agent/SKILL.md"
+    file = "usage-rules/skills/exagent-run-agent/SKILL.md"
+    source = File.read!(Path.join(@root, file))
+    assert [_, settings] = Regex.run(~r/model_settings: \[([^\]]+)\]/, source)
 
-    row =
-      @root
-      |> Path.join(file)
-      |> File.stream!()
-      |> Enum.find(&String.starts_with?(&1, "| `:model_settings` |"))
-
-    assert row, "#{file} needs a model settings row"
-
-    keys = Regex.scan(~r/\b([a-z_]\w*):(?=[`,\s\]])/, row, capture: :all_but_first)
+    keys = Regex.scan(~r/\b([a-z_]\w*):/, settings, capture: :all_but_first)
     fields = %ExAgent.ModelSettings{} |> Map.from_struct() |> Map.keys() |> Enum.map(&to_string/1)
     assert keys != [], "#{file} needs a model settings example"
 

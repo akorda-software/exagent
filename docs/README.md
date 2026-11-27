@@ -89,5 +89,5 @@ las guías anteriores son la entrada habitual. En el checkout, empezar por
 - Verificación: comprobar ejemplos, ExDoc estricto, enlaces, recursos visuales,
   Markdown/`llms.txt` y el TAR real después de reorganizar páginas.
 
-`skills/` mantiene su estructura de descubrimiento. Los prompts y registros
-operativos no forman parte del paquete.
+`usage-rules/skills/` contiene las skills que distribuye el paquete para agentes
+de código. Los prompts del marcador y los registros operativos viven en el checkout.

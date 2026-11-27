@@ -9,6 +9,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- The Hex package includes eight ExAgent coding skills under
+  `usage-rules/skills/` alongside `usage-rules.md`. UsageRules 1.3.1 can
+  sync the published skills and rules into a consuming app.
+  [Sync guidance after an upgrade](guides/migration.md#sync-coding-agent-guidance)
+
 - C7 groups its Store reducers by transition phase and its frame code by
   delegation, cursor restoration and workflow validation.
 
