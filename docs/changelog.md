@@ -12,6 +12,16 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - C7 groups its Store reducers by transition phase and its frame code by
   delegation, cursor restoration and workflow validation.
 
+- Candidate `mix igniter.install exagent --chat` installs Oban when needed,
+  generates `/chat`, supervises Recovery and records the initial catalogue
+  lock. The starter uses Models.Test by default. `bin/ttfa` times a fresh
+  Phoenix app through approval and resumption in a second VM and runs in
+  `gen-live` with a five-minute warm-cache limit.
+  Generated review forms keep their issued request across view refreshes
+  while the approval binding and available decisions still match.
+  [Setup](guides/getting-started.md#generate-a-phoenix-chat) ·
+  [Migration](guides/migration.md#update-a-generated-phoenix-chat)
+
 - Candidate `Tool.CodeMode` checks the entire program against the current
   tool offer before dispatch and refuses tools that require durable
   deferrals. Intermediate values needed by bindings share the effective

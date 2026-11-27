@@ -19,5 +19,13 @@ variant, including admission and demand read timeouts, lost-ack remounts,
 reviewed drafts, durable approval and accepted transcript replay. Both
 variants run the compiled admission hook. The local variant also checks the
 production guard.
+
+The profile finishes with `bin/ttfa` on a fresh `mix phx.new` app and the same
+candidate sources. It applies the single-command installer, runs the
+generated tests and Doctor, approves a scripted tool through `/chat` and
+checks its result in a second BEAM VM. The run uses the populated public Hex
+cache and fails after five minutes. For a standalone cold-cache run, pass
+`bin/ttfa --pg-bin "$pg_bin" --cold` for a ten-minute limit.
+
 Inspect command logs, generated file hashes and cleanup in `report.json`.
 Dependency preparation needs package access. No model endpoint is involved.

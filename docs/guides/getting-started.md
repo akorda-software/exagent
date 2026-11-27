@@ -131,37 +131,34 @@ See [Supported features and limits](support.md) for the available combinations.
 
 ## Generate a Phoenix chat
 
-Start in a Phoenix 1.8 application with an Ecto PostgreSQL Repo, such as
-`mix phx.new my_app --no-install`. Configure the development and test Repos
-to use PostgreSQL. Add the ExAgent dependency above and add
-`{:igniter, "~> 0.8", only: :dev}` and `{:oban, "~> 2.24"}` to the host.
-Skip the Oban or authentication generator if that integration is already set up.
+Install the Phoenix 1.8 and Igniter archives once. With PostgreSQL running
+for the development and test Repos, generate an application with ExAgent 3.0.
 
 ```sh
-mix deps.get
-mix oban.install
-mix phx.gen.auth Accounts User users --live
-mix deps.get
-mix exagent.install
-mix compile --warnings-as-errors
-mix exagent.gen.live Chat --model test
-mix exagent.catalog.lock
-mix ecto.setup
-mix compile --warnings-as-errors
+mix archive.install hex phx_new
+mix archive.install hex igniter_new
+mix phx.new my_app --no-install
+cd my_app
+mix igniter.install exagent --chat --yes
+mix setup
 mix test
-mix exagent.doctor --check-store --check-recovery
+mix exagent.doctor --model test --check-store --check-recovery --check-catalog-lock
 ```
 
-Pass `--yes` to the Oban and ExAgent generators in a shell without a TTY.
-Use `mix ecto.migrate` for an existing database. Track the generated
-`priv/exagent/catalog.lock` with the chat modules. Keep the Phoenix 1.8
-colocated hooks import in the host's JavaScript. Start `mix phx.server`
-and open `/chat` as a signed-in user. The example uses a scripted model.
-To use a provider, select its model with `--model` and configure its credentials.
-For local development without accounts, skip auth generation and pass
-`--no-auth` to the chat generator.
+In an existing Phoenix app, apply the generated migrations with
+`mix ecto.migrate`. For a source checkout, use
+`exagent@path:/absolute/path/to/exAgent` in the install command.
+The installer adds Oban, supervises Recovery and creates the catalogue lock.
+Track `priv/exagent/catalog.lock` with the chat modules.
+
+Start `mix phx.server` and open `/chat`. With an existing Accounts scope, sign
+in first. A fresh host gets local routes with a production guard. Pass
+`--auth` to require the host's authentication, or `--no-auth` for local chat.
+The default model is `test`. The generated tests script a tool approval and
+resume it after the conversation owner restarts. To use a provider, pass
+`--model` and configure its credentials.
 [Resume recovered conversations](recipes/framework-integrations.md#resume-recovered-conversations)
-shows how to supervise Recovery, including timer wakeups.
+describes how to configure Recovery for a host's namespaces and timers.
 
 ## Next steps
 

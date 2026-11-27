@@ -196,7 +196,7 @@ excepciones de API candidata cubiertas por esta garantía.
 | MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `MCP.Client.Tasks`, `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory`, `MCP.OAuth`, `:mrtr_approval`, `{:input, responses}`, `:mcp_input_required`, `supply_result/4`, `MCP.Client.snapshot/1`, `MCP.Snapshot` de supply_result |
 | Pruebas y evaluación | `Eval.Online` con su cola local | `Case`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Online.Durable`, `Eval.Report`, `Eval.Result`, `Eval.Scenario`, `Eval.Suite`, `Fixture`, `Testing`, `Eval.Simulator`, `Eval.Capture` |
 | Observabilidad | `Observability.BoundedProcessor`, `Observability.OpenTelemetry` | `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
-| Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval`, `mix exagent.catalog.lock`, `mix exagent.mcp.lock`, `mix exagent.eval.capture` |
+| Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval`, `mix exagent.catalog.lock`, `mix exagent.mcp.lock`, `mix exagent.eval.capture`, opciones `--chat`, `--model`, `--auth` y `--scope` de la tarea de instalación |
 | Paquetes del checkout | — | `KinoExAgent` y `ExAgentAsh` |
 | Evolución del Store | `Migration` | `Store.format_level/1`, `Store.finalize_format/2`, `mix exagent.upgrade` |
 | Seguimientos programados | — | `Tool.FollowUp`, `Jobs.Durable.FollowUps` |
@@ -1516,6 +1516,12 @@ que ya figuran en las migraciones del Repo. Un host 2.x vuelve a 0.
 `gen-live` verifica la app y PostgreSQL con Models.Test en una app cuyo
 nombre difiere de la forma snake del módulo. Para runs sin Server se
 conserva la receta `job_dispatch.ex`.
+
+La opción candidata `--chat` compone `oban.install` cuando el host carece de
+su configuración y `exagent.gen.live Chat` con el Repo PostgreSQL del host.
+Igniter aplica el árbol antes de ejecutar `exagent.catalog.lock`. Recovery
+usa el Store instalado y entrega revisiones exactas al worker generado.
+El arranque supervisa Recovery después de Conversations, Oban y PubSub.
 
 El host recibe una prueba de envío y streaming, restauración y aprobación
 tras reiniciar al dueño, y diagnóstico con Doctor. El perfil `gen-live`
@@ -4124,6 +4130,35 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** HTTP local reproduce los 503 en voz, embeddings y rerank.
   El parser oficial `ai@7.0.183` comprueba dos pausas C7 y la conservación
   de identidad, argumentos, resultados y recuento de tools.
+
+### 2026-11-27 — Arranque del chat durable en un comando (ola 38, P1)
+
+- **Problema.** Una app Phoenix nueva requería configurar tres dependencias,
+  ejecutar dos generadores y recordar el lock antes de pasar sus pruebas.
+- **Decisión.** `mix igniter.install exagent --chat` usa el instalador
+  existente, compone el instalador oficial de Oban y el generador Chat y
+  encola `exagent.catalog.lock` después de aplicar los cambios. Se ejecuta
+  `phx.new` en su propio proceso Mix. Con `igniter_new` 0.5.35, el
+  wrapper `igniter.new --with phx.new --install` falla en la validación
+  del entorno compilado de LiveView antes de invocar ExAgent.
+  [Igniter](https://hex.pm/packages/igniter/0.9.0) · [Igniter New](https://hexdocs.pm/igniter_new/0.5.35/Mix.Tasks.Igniter.New.html)
+- **Compilación.** Las tasks de ExAgent cambian de variante cuando Igniter
+  entra o sale del grafo. El archive puede retirar su dependencia temporal
+  al terminar. Mix recompila esas fuentes al detectar el cambio.
+- **Autoridad.** El host aporta su scope o usa el actor local de desarrollo
+  con el guard de producción. `--auth` exige un scope y `--no-auth` elige
+  las rutas locales. Recovery recorre el espacio local o los propietarios
+  de la tabla de conversaciones y conserva el autorizador del host.
+- **Migración.** Las tasks separadas siguen disponibles. El instalador
+  prepara migraciones Ecto reversibles, incluida ExAgent v1 con descenso
+  a v0. La base se migra con `mix setup` o `mix ecto.migrate`.
+  [Migración](../guides/migration.md#update-a-generated-phoenix-chat)
+- **Criterio.** `bin/ttfa` mide desde `phx.new` hasta la aprobación por la
+  LiveView, persistida y reanudada desde otro BEAM con Models.Test. El
+  perfil `gen-live` aplica 300 s con caché caliente. `--cold` aplica 600 s.
+  La sonda refresca la vista entre mostrar y enviar la tarjeta. LiveView
+  conserva la solicitud original mientras el binding y las decisiones
+  coincidan, para que una lectura nueva no invalide el formulario abierto.
 
 ### 2026-11-27 — Programas acotados de tools (ola 36)
 

@@ -116,6 +116,99 @@ defmodule ExAgent.InstallTest do
     assert emitted_candidates == MapSet.new(@template_candidates)
   end
 
+  test "chat install composes Oban, the local chat and a single catalogue lock" do
+    files =
+      skeleton()
+      |> Map.delete("lib/chat_host/accounts/scope.ex")
+      |> Map.update!("mix.exs", &String.replace(&1, ~s(      {:oban, "2.24.2"},\n), ""))
+      |> Map.update!(
+        "config/config.exs",
+        &Regex.replace(~r/config :chat_host, Oban,\n(?:  .+\n)+\n/, &1, "")
+      )
+      |> Map.update!(
+        "lib/chat_host/application.ex",
+        &String.replace(&1, "      {Oban, Application.fetch_env!(:chat_host, Oban)},\n", "")
+      )
+
+    args = ~w(--chat)
+    project = test_project(app_name: :chat_host, files: files)
+    changes = compose_task(project, "exagent.install", args)
+
+    assert {:ok, installed, %{tasks: [{"exagent.catalog.lock", []}], notices: notices}} =
+             Igniter.Test.apply_igniter(changes)
+
+    assert Enum.any?(notices, &String.contains?(&1, "Generating local /chat routes"))
+    files = installed.assigns.test_files
+    app = files["lib/chat_host/application.ex"]
+
+    assert app =~
+             ~r/ChatHost.Repo,.*ExAgent.Conversations.*\{Oban,.*ExAgent.Continuation.Recovery/s
+
+    assert app =~ ~s(namespaces: ["local"])
+    assert app =~ "on_ready: &ChatHost.Agents.ResumeWorker.wake_recovered/1"
+    verify_calls!(app, "chat install supervision", stable_calls())
+    assert files["mix.exs"] =~ ~s({:oban, "~> 2.24"})
+    assert files["config/config.exs"] =~ "exagent: 4"
+    assert files["lib/chat_host_web/router.ex"] =~ ~s|live("/chat", ChatLive.Index, :index)|
+    assert files["lib/chat_host/agents/chat.ex"] =~ ~s(@default_model "test")
+
+    migrations = Enum.filter(Map.keys(files), &String.starts_with?(&1, "priv/repo/migrations/"))
+    assert length(migrations) == 3
+
+    assert migrations
+           |> Enum.map(&String.slice(Path.basename(&1), 0, 14))
+           |> Enum.uniq()
+           |> length() == 3
+
+    locked =
+      installed
+      |> Igniter.create_new_file("priv/exagent/catalog.lock", "{}")
+      |> apply_igniter!()
+
+    repeated = compose_task(locked, "exagent.install", args)
+    assert repeated.tasks == []
+    assert_unchanged(repeated)
+  end
+
+  test "chat install retains the host scope and existing Oban configuration" do
+    project = test_project(app_name: :chat_host, files: skeleton())
+
+    changes =
+      compose_task(project, "exagent.install", ~w(--chat --auth --model openai:gpt-4o))
+
+    assert {:ok, installed, %{tasks: [{"exagent.catalog.lock", []}]}} =
+             Igniter.Test.apply_igniter(changes)
+
+    files = installed.assigns.test_files
+    assert files["lib/chat_host/agents/chat.ex"] =~ "%ChatHost.Accounts.Scope{"
+    assert files["lib/chat_host/agents/chat.ex"] =~ ~s(@default_model "openai:gpt-4o")
+    assert files["lib/chat_host/application.ex"] =~ "distinct: true, select: c.owner_id"
+    assert files["config/config.exs"] =~ "lifeline: [rescue_after: {2, :hours}]"
+    assert files["mix.exs"] == project.assigns.test_files["mix.exs"]
+
+    verify_calls!(
+      files["lib/chat_host/application.ex"],
+      "authenticated chat supervision",
+      stable_calls()
+    )
+  end
+
+  test "chat install rejects a missing scope or a non-PostgreSQL Repo" do
+    files = Map.delete(skeleton(), "lib/chat_host/accounts/scope.ex")
+    project = test_project(app_name: :chat_host, files: files)
+
+    project
+    |> compose_task("exagent.install", ~w(--chat --auth))
+    |> assert_has_issue("Generate authentication first or explicitly pass --no-auth")
+
+    repo = "lib/chat_host/repo.ex"
+    files = Map.update!(files, repo, &String.replace(&1, "Adapters.Postgres", "Adapters.SQLite3"))
+
+    test_project(app_name: :chat_host, files: files)
+    |> compose_task("exagent.install", ~w(--chat))
+    |> assert_has_issue("--chat requires a PostgreSQL Repo")
+  end
+
   test "generator help and the missing positional error give the supported command" do
     task = Mix.Tasks.Exagent.Gen.Live
     assert Mix.Task.moduledoc(task) =~ "mix exagent.gen.live Chat"

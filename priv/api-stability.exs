@@ -2825,6 +2825,6 @@
         :provider_redirect, :provider_retention, :service_tier_retirement, :store_upgrade]
      ]},
     {Mix.Tasks.Exagent.Gen.Live, []},
-    {Mix.Tasks.Exagent.Install, []}
+    {Mix.Tasks.Exagent.Install, [options: [candidate_options: [:auth, :chat, :model, :scope]]]}
   ]
 ]

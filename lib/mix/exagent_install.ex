@@ -8,6 +8,10 @@ if Code.ensure_loaded?(Igniter) do
     alias Igniter.Project.Module, as: ProjectModule
     alias Sourceror.Zipper
 
+    # The Igniter archive may remove its temporary dependency after installing.
+    @doc false
+    def __mix_recompile__?, do: !Code.ensure_loaded?(Igniter)
+
     def check_task_result(result) when result in [:issues, :changes_aborted],
       do: exit({:shutdown, 1})
 
@@ -22,7 +26,125 @@ if Code.ensure_loaded?(Igniter) do
 
     def install(i) do
       opts = options!(i)
-      with_repo(i, opts, &install(&1, &2, opts))
+
+      cond do
+        opts[:chat] ->
+          with_repo(i, opts, &install_chat(&1, &2, opts))
+
+        Keyword.take(opts, [:model, :scope, :auth]) != [] ->
+          Igniter.add_issue(i, "Use --chat with --model, --scope or --auth/--no-auth")
+
+        true ->
+          with_repo(i, opts, &install(&1, &2, opts))
+      end
+    end
+
+    defp install_chat(i, repo, opts) do
+      {i, postgres?} = postgres_repo?(i, repo)
+      scope = chat_scope(ProjectModule.module_name_prefix(i), opts)
+      {scope_exists?, i} = ProjectModule.module_exists(i, scope)
+      auth = Keyword.get(opts, :auth, scope_exists?)
+
+      cond do
+        !postgres? ->
+          Igniter.add_issue(i, "--chat requires a PostgreSQL Repo")
+
+        auth and !scope_exists? ->
+          Igniter.add_issue(i, "Generate authentication first or explicitly pass --no-auth")
+
+        true ->
+          i =
+            if !scope_exists? and !Keyword.has_key?(opts, :auth) do
+              Igniter.add_notice(i, "No host scope found. Generating local /chat routes.")
+            else
+              i
+            end
+
+          argv = [
+            "Chat",
+            "--model",
+            opts[:model] || "test",
+            if(auth, do: "--auth", else: "--no-auth")
+          ]
+
+          argv = if opts[:scope], do: argv ++ ["--scope", opts[:scope]], else: argv
+
+          i
+          |> install_oban(repo)
+          |> install(repo, opts)
+          |> Igniter.compose_task("exagent.gen.live", argv)
+      end
+    end
+
+    defp postgres_repo?(i, nil), do: {i, false}
+
+    defp postgres_repo?(i, repo) do
+      case ProjectModule.find_module(i, repo) do
+        {:ok, {i, _source, zipper}} ->
+          use_repo =
+            Function.move_to_function_call(Zipper.subtree(zipper), :use, [1, 2], fn call ->
+              Function.argument_equals?(call, 0, AshPostgres.Repo) ||
+                (Function.argument_equals?(call, 0, Elixir.Ecto.Repo) &&
+                   postgres_adapter?(call))
+            end)
+
+          {i, match?({:ok, _}, use_repo)}
+
+        {:error, i} ->
+          {i, false}
+      end
+    end
+
+    defp postgres_adapter?(call) do
+      with {:ok, opts} <- Function.move_to_nth_argument(call, 1),
+           {:ok, adapter} <- CodeKeyword.get_key(opts, :adapter) do
+        Common.nodes_equal?(adapter, Elixir.Ecto.Adapters.Postgres)
+      else
+        _ -> false
+      end
+    end
+
+    defp install_oban(i, repo) do
+      i = Deps.add_dep(i, {:oban, "~> 2.24"}, on_exists: :skip)
+
+      if Config.configures_key?(i, "config.exs", Application.app_name(i), Oban) do
+        i
+      else
+        compose_oban(i, repo)
+      end
+    end
+
+    defp compose_oban(i, repo) do
+      {flags, _, _} =
+        OptionParser.parse(i.args.argv_flags,
+          switches: [
+            dry_run: :boolean,
+            check: :boolean,
+            yes: :boolean,
+            yes_to_deps: :boolean,
+            verbose: :boolean
+          ]
+        )
+
+      argv = ["--repo", inspect(repo)]
+      task = Mix.Task.get("oban.install")
+
+      cond do
+        task && function_exported?(task, :igniter, 1) ->
+          Igniter.compose_task(i, task, argv)
+
+        flags[:dry_run] || flags[:check] ->
+          Igniter.add_notice(i, "The Oban installer will run when applying these changes.")
+
+        true ->
+          i
+          |> Igniter.apply_and_fetch_dependencies(
+            Keyword.merge(flags, error_on_abort?: true, force?: true)
+          )
+          |> Igniter.compose_task("oban.install", argv, fn i ->
+            Igniter.add_issue(i, "Could not load the Oban Igniter installer.")
+          end)
+      end
     end
 
     def upgrade(i) do
@@ -224,7 +346,7 @@ if Code.ensure_loaded?(Igniter) do
 
     defp generate_installed(i, host, host_dir, agents, opts) do
       auth = Keyword.get(opts, :auth, true)
-      scope = Module.concat([opts[:scope] || "#{inspect(host)}.Accounts.Scope"])
+      scope = chat_scope(host, opts)
       {i, repos} = Ecto.list_repos(i)
       {scope_exists?, i} = ProjectModule.module_exists(i, scope)
 
@@ -245,6 +367,9 @@ if Code.ensure_loaded?(Igniter) do
           Igniter.add_issue(i, "Configure the installed Agents.repo/0 with a PostgreSQL Repo")
       end
     end
+
+    defp chat_scope(host, opts),
+      do: Module.concat([opts[:scope] || "#{inspect(host)}.Accounts.Scope"])
 
     defp installed_repo(agents, repos) do
       case Function.move_to_def(Zipper.subtree(agents), :repo, 0) do
@@ -288,19 +413,67 @@ if Code.ensure_loaded?(Igniter) do
             [:exagent_catalog_lock],
             {Module.concat(host, Agents.Chat), :catalog_lock, []}
           )
-          |> catalog_lock_notice()
           |> routes(router, auth)
+          |> finish_chat(host, repo, auth)
       end
     end
 
-    defp catalog_lock_notice(i) do
+    defp finish_chat(%{parent: "exagent.install"} = i, host, repo, auth) do
+      i = add_recovery(i, host, repo, auth)
+
       if Igniter.exists?(i, "priv/exagent/catalog.lock"),
         do: i,
-        else:
-          Igniter.add_notice(
-            i,
-            "Run mix exagent.catalog.lock and commit priv/exagent/catalog.lock."
-          )
+        else: Igniter.add_task(i, "exagent.catalog.lock")
+    end
+
+    defp finish_chat(i, _host, _repo, _auth) do
+      if Igniter.exists?(i, "priv/exagent/catalog.lock") do
+        i
+      else
+        Igniter.add_notice(
+          i,
+          "Run mix exagent.catalog.lock and commit priv/exagent/catalog.lock."
+        )
+      end
+    end
+
+    defp add_recovery(i, host, repo, auth) do
+      app = Application.app_name(i)
+      agents = Module.concat(host, Agents)
+      worker = Module.concat(agents, ResumeWorker)
+      conversations = Module.concat(agents, Conversations)
+      namespaces = recovery_namespaces(host, repo, auth)
+
+      opts =
+        quote do
+          [
+            store: unquote(agents).store(nil),
+            namespaces: unquote(namespaces),
+            actor: :system,
+            authorize: &unquote(agents).authorize/3,
+            on_ready: &unquote(worker).wake_recovered/1,
+            interval_ms: Application.get_env(unquote(app), :exagent_recovery_interval_ms, 5_000)
+          ]
+        end
+
+      i
+      |> Config.configure_new("test.exs", app, [:exagent_recovery_interval_ms], 300_000)
+      |> Application.add_new_child({ExAgent.Continuation.Recovery, {:code, opts}},
+        after: [repo, conversations, Oban, Phoenix.PubSub]
+      )
+    end
+
+    defp recovery_namespaces(_host, _repo, false), do: ["local"]
+
+    defp recovery_namespaces(host, repo, true) do
+      conversation = Module.concat(host, Chat.Conversation)
+
+      quote do
+        fn ->
+          import Ecto.Query, only: [from: 2]
+          unquote(repo).all(from(c in unquote(conversation), distinct: true, select: c.owner_id))
+        end
+      end
     end
 
     defp module_directory(i, nil), do: {i, nil}
@@ -408,14 +581,19 @@ if Code.ensure_loaded?(Igniter) do
       with {:ok, block} <-
              Common.move_to(Zipper.subtree(root), &route_block?(&1.node, auth)),
            {:ok, body} <- Common.move_to_do_block(block) do
-        if Macro.to_string(body.node) =~ ~r/live\(?\s*"\/chat"/ do
-          {:ok, root}
-        else
-          {:ok,
-           Common.add_code(
-             body,
-             ~s(live "/chat", ChatLive.Index, :index\nlive "/chat/:id", ChatLive.Show, :show)
-           )}
+        cond do
+          chat_route?(body) ->
+            {:ok, root}
+
+          chat_route?(root) ->
+            {:error, "/chat already belongs to another route block"}
+
+          true ->
+            {:ok,
+             Common.add_code(
+               body,
+               ~s(live "/chat", ChatLive.Index, :index\nlive "/chat/:id", ChatLive.Show, :show)
+             )}
         end
       else
         _ ->
@@ -423,6 +601,8 @@ if Code.ensure_loaded?(Igniter) do
            "No matching #{if auth, do: "authenticated live_session", else: "browser scope"} in router"}
       end
     end
+
+    defp chat_route?(zipper), do: Macro.to_string(zipper.node) =~ ~r/live\(?\s*"\/chat"/
 
     defp route_block?({:live_session, _, _} = node, true) do
       case Code.string_to_quoted!(Macro.to_string(node)) do
@@ -474,5 +654,7 @@ else
   # later recompiles it together with the task modules.
   defmodule ExAgent.Install do
     @moduledoc false
+    @doc false
+    def __mix_recompile__?, do: Code.ensure_loaded?(Igniter)
   end
 end

@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Time a fresh Phoenix chat through approval and resumption in a second VM."""
+
+import argparse
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURE = ROOT / "test/support/framework_integrations/ttfa_approval_test.exs.source"
+
+
+def run(label, argv, cwd, env, work, deadline=None):
+    log = work / (label + ".log")
+    started = time.monotonic()
+    remaining = deadline - started if deadline else 300
+    if remaining <= 0:
+        raise RuntimeError("Time to first agent exceeded its limit")
+
+    with log.open("wb") as output:
+        with subprocess.Popen(argv, cwd=cwd, env=env, stdout=output,
+                              stderr=subprocess.STDOUT, start_new_session=True) as process:
+            try:
+                exit_code = process.wait(timeout=remaining)
+            except BaseException:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                raise
+
+    if deadline:
+        print(f"{label:24} {time.monotonic() - started:6.2f} s", flush=True)
+    if exit_code:
+        raise RuntimeError(f"{label} exited {exit_code}. See {log}")
+
+
+def prepare_tooling(args, work):
+    archives = work / "mix/archives"
+    archives.mkdir(parents=True)
+    mix_home = Path(os.environ.get("MIX_HOME", Path.home() / ".mix"))
+    source_archives = Path(os.environ.get("MIX_ARCHIVES", mix_home / "archives"))
+    hex_home = work / "hex"
+    if not args.cold:
+        cache = Path(os.environ.get("HEX_HOME", Path.home() / ".hex"))
+        if (cache / "packages/hexpm").is_dir():
+            shutil.copytree(cache / "packages/hexpm", hex_home / "packages/hexpm")
+        if (cache / "cache.ets").is_file():
+            hex_home.mkdir(exist_ok=True)
+            shutil.copy2(cache / "cache.ets", hex_home / "cache.ets")
+
+    env = dict(PATH=os.environ["PATH"], HOME=str(work), LANG="C.UTF-8",
+               MIX_HOME=str(archives.parent), MIX_ARCHIVES=str(archives), MIX_ENV="test",
+               HEX_HOME=str(hex_home), REBAR_CACHE_DIR=str(work / "rebar"), ERL_FLAGS="+S 4:4",
+               EXAGENT_OFFLINE="1")
+    if cacerts := os.environ.get("HEX_CACERTS_PATH"):
+        env["HEX_CACERTS_PATH"] = cacerts
+
+    for name, version in (("hex", "2.5.1"), ("phx_new", "1.8.17"), ("igniter_new", "0.5.35")):
+        archive = f"{name}-{version}"
+        if (source_archives / archive).is_dir():
+            shutil.copytree(source_archives / archive, archives / archive)
+        else:
+            command = ["local.hex", version] if name == "hex" else ["archive.install", "hex", name, version]
+            run(f"archive-{name}", ["mix", *command, "--force"], work, env, work)
+
+    if rebar := os.environ.get("MIX_REBAR3"):
+        target = work / "mix/rebar3"
+        shutil.copy2(rebar, target)
+        env["MIX_REBAR3"] = str(target)
+    else:
+        run("rebar", ["mix", "local.rebar", "--force"], work, env, work)
+    return env
+
+
+def benchmark(args):
+    work = Path(tempfile.mkdtemp(prefix="ttfa-", dir=args.artifacts_parent)).resolve()
+    print(f"TTFA artifacts: {work}", flush=True)
+    env = prepare_tooling(args, work)
+    pg = args.pg_bin.resolve(strict=True)
+    data = work / "postgres"
+    try:
+        run("postgres-init", [pg / "initdb", "-D", data, "--username=postgres",
+                             "--auth=trust", "--no-locale", "--encoding=UTF8"], work, env, work)
+        run("postgres-start", [pg / "pg_ctl", "-D", data, "-l", work / "postgres.log", "-w",
+                              "-o", f"-p {args.pg_port} -c listen_addresses='' "
+                              "-c unix_socket_directories=. -c unix_socket_permissions=0700",
+                              "start"], work, env, work)
+        database_config = work / "database.exs"
+        database_config.write_text(f"""import Config
+
+config :ttfa_chat, TtfaChat.Repo,
+  Keyword.merge(Application.fetch_env!(:ttfa_chat, TtfaChat.Repo),
+    socket_dir: Path.join(__DIR__, "postgres"), port: {args.pg_port})
+""")
+
+        test = work / "ttfa_approval_test.exs"
+        shutil.copyfile(FIXTURE, test)
+        app = work / "ttfa_chat"
+        core = args.base_project.resolve(strict=True)
+        limit = 600 if args.cold else 300
+        cache = "cold" if args.cold else "warm"
+        print(f"Hex cache: {cache}. Limit: {limit} s.", flush=True)
+        started = time.monotonic()
+        deadline = started + limit
+        try:
+            run("phx.new", ["mix", "phx.new", app.name, "--no-install"], work, env, work, deadline)
+            phases = [
+                ("install --chat", ["igniter.install", f"exagent@path:{core}", "--chat", "--yes"]),
+                ("strict compilation", ["compile", "--warnings-as-errors"]),
+            ]
+            for label, argv in phases:
+                run(label, ["mix", *argv], app, env, work, deadline)
+
+            phases = [
+                ("mix setup", ["setup"]),
+                ("generated tests", ["test", "--warnings-as-errors", "--seed", "0"]),
+                ("doctor", ["exagent.doctor", "--model", "test", "--check-store",
+                            "--check-recovery", "--check-catalog-lock"]),
+                ("approve", ["test", test, "--only", "ttfa:approve", "--warnings-as-errors"]),
+                ("restart and resume", ["test", test, "--only", "ttfa:resume", "--warnings-as-errors"]),
+            ]
+            for label, argv in phases:
+                run(label, ["mix", "do", "loadconfig", database_config, "+", *argv],
+                    app, env, work, deadline)
+        finally:
+            total = time.monotonic() - started
+            print(f"{'Total':24} {total:6.2f} s", flush=True)
+        if total > limit:
+            raise RuntimeError(f"Time to first agent exceeded {limit} s")
+    finally:
+        if (data / "postmaster.pid").exists():
+            run("postgres-stop", [pg / "pg_ctl", "-D", data, "-m", "fast", "-w", "stop"], work, env, work)
+        if data.exists():
+            shutil.rmtree(data)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base-project", type=Path, default=ROOT,
+                        help="ExAgent checkout or frozen package source to install")
+    parser.add_argument("--pg-bin", type=Path, help="native PostgreSQL bin directory")
+    parser.add_argument("--pg-port", type=int, default=55782, help="free port for private PostgreSQL")
+    parser.add_argument("--artifacts-parent", type=Path, default=Path(tempfile.gettempdir()))
+    parser.add_argument("--cold", action="store_true", help="start with an empty Hex cache (600 s limit)")
+    args = parser.parse_args()
+    if not 1 <= args.pg_port <= 65535:
+        parser.error("--pg-port must be in 1–65535")
+    if args.pg_bin is None:
+        try:
+            directory = subprocess.check_output(["pg_config", "--bindir"], text=True,
+                                                stderr=subprocess.DEVNULL, timeout=5)
+            args.pg_bin = Path(directory.strip())
+        except (OSError, subprocess.SubprocessError):
+            parser.error("pass --pg-bin with the directory containing initdb and pg_ctl")
+    try:
+        benchmark(args)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+        parser.exit(1, f"TTFA failed. {error}\n")
+
+
+if __name__ == "__main__":
+    main()

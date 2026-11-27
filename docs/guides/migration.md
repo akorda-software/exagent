@@ -1681,6 +1681,16 @@ to finish running turns and confirm queued cancellations.
 
 ### Update a generated Phoenix chat
 
+New Phoenix hosts can start with `mix igniter.install exagent --chat`.
+Use the existing install and generation tasks on an already configured host,
+or add the combined install to supervise Recovery and create a missing lock.
+To reverse a fresh install, roll back its generated migrations with Ecto
+before reverting the source changes. Rolling those migrations back removes
+the state in their new tables.
+For an existing LiveView, copy the updated approval refresh logic to keep
+open review forms valid across refreshes of the same request.
+[Setup](getting-started.md#generate-a-phoenix-chat)
+
 Add `:wake_timer` to the system authorizer's owner-scoped operation guard.
 Copy the updated LiveView controls to display timer deadlines and disable
 sending while a continuation is paused. Show pending approval or input

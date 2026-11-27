@@ -125,6 +125,12 @@ def qualify(args, root):
         command("regenerate-show", generate)
         if sources() != report["generated"]:
             raise ValueError("regeneration changed other host sources")
+        install_chat = ["mix", "exagent.install", "--chat", "--auth", "--model", "test", "--yes"]
+        command("install-chat-auth", install_chat)
+        composed = sources()
+        command("repeat-install-chat-auth", install_chat)
+        if sources() != composed:
+            raise ValueError("repeated chat installation changed the consumer")
 
         command("postgres-version", [pg / "postgres", "--version"])
         command("initdb", [pg / "initdb", "-D", data, "--auth=trust", "--no-locale", "--encoding=UTF8"])
@@ -168,6 +174,9 @@ def qualify(args, root):
         command("lock-stock", ["mix", "exagent.catalog.lock"])
         command("doctor-stock", ["mix", "exagent.doctor", "--check-catalog-lock"],
                 diagnostic="[ok] catalog.lock")
+        command("postgres-stop", [pg / "pg_ctl", "-D", data, "-m", "fast", "-w", "stop"])
+        command("ttfa", [root / "bin/ttfa", "--base-project", core, "--pg-bin", pg,
+                         "--pg-port", str(args.pg_port), "--artifacts-parent", work], 900)
         report["passed"] = True
     finally:
         if (data / "postmaster.pid").exists():

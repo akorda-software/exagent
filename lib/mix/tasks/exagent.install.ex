@@ -3,12 +3,14 @@ if Code.ensure_loaded?(Igniter) do
     use Igniter.Mix.Task
     @shortdoc "Install ExAgent conversation infrastructure"
     @moduledoc stability: :stable
+    @moduledoc candidate_options: [:chat, :model, :auth, :scope]
     @moduledoc """
     Install ExAgent conversation infrastructure in a Phoenix application.
 
     **Stability — Stable.**
 
         mix exagent.install --yes
+        mix igniter.install exagent --chat --yes
 
     Pass `--yes` when applying changes from a shell without a TTY.
     Pass `--dry-run` to preview the changes.
@@ -21,21 +23,36 @@ if Code.ensure_loaded?(Igniter) do
     - `--pubsub MODULE` selects the Phoenix PubSub server.
     - `--table NAME` sets the snapshot table. The default is `exagent_snapshots`.
     - `--result-store` is accepted for existing scripts. The unified PostgreSQL migration includes tool results.
+
+    Candidate `--chat` also installs Oban when needed, generates `/chat`,
+    supervises continuation recovery and records the initial catalogue lock.
+    It uses the offline `test` model unless you pass `--model MODEL`. It uses
+    the host's Accounts scope when present. Use `--auth` to require that scope
+    or `--no-auth` to generate local routes. Use `--scope MODULE` for a
+    custom host scope. Apply the Ecto migrations before starting the chat.
     """
 
     @impl Mix.Task
     def run(argv), do: ExAgent.Install.check_task_result(super(argv))
+
+    @doc false
+    def __mix_recompile__?, do: !Code.ensure_loaded?(Igniter)
 
     @impl true
     def info(_, _),
       do: %Igniter.Mix.Task.Info{
         group: :exagent,
         positional: [],
+        composes: ["exagent.gen.live"],
         schema: [
           repo: [:string, :keep],
           pubsub: [:string, :keep],
           table: [:string, :keep],
-          result_store: [:boolean, :keep]
+          result_store: [:boolean, :keep],
+          chat: [:boolean, :keep],
+          model: [:string, :keep],
+          scope: [:string, :keep],
+          auth: [:boolean, :keep]
         ]
       }
 
@@ -58,5 +75,8 @@ else
 
     @impl true
     def run(_), do: Mix.raise(~s(Add {:igniter, "~> 0.8", only: [:dev]} and retry.))
+
+    @doc false
+    def __mix_recompile__?, do: Code.ensure_loaded?(Igniter)
   end
 end

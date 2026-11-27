@@ -111,6 +111,9 @@ defmodule <%= @web %>.ChatLive.Show do
   end
 
   defp assign_controls(socket, view) do
+    approvals = retain_approval_requests(socket.assigns.view.approvals, view.approvals)
+    view = %{view | approvals: approvals}
+
     forms =
       if Enum.any?(view.deferrals, &(&1.kind == :input)) do
         for {id, {_call, forms}} <- input_requests(socket), into: %{}, do: {id, forms}
@@ -127,6 +130,21 @@ defmodule <%= @web %>.ChatLive.Show do
       end
 
     assign(socket, view: view, input_forms: forms, regeneration: target)
+  end
+
+  defp retain_approval_requests(previous, current) do
+    previous = Map.new(previous, &{&1.approval_id, &1})
+
+    Enum.map(current, fn request ->
+      case previous[request.approval_id] do
+        %{operation_id: id, revision: revision} = prior ->
+          # Keep the issued request while its binding and available decisions match.
+          if %{request | operation_id: id, revision: revision} === prior, do: prior, else: request
+
+        nil ->
+          request
+      end
+    end)
   end
 
   defp input_requests(%{assigns: %{scope: scope, key: key, server: server}}),

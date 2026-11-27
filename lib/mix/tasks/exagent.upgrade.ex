@@ -25,6 +25,9 @@ if Code.ensure_loaded?(Igniter) do
     @impl Mix.Task
     def run(argv), do: ExAgent.Install.check_task_result(super(argv))
 
+    @doc false
+    def __mix_recompile__?, do: !Code.ensure_loaded?(Igniter)
+
     @impl true
     def info(_, _),
       do: %Igniter.Mix.Task.Info{
@@ -48,5 +51,8 @@ else
 
     @impl true
     def run(_), do: Mix.raise(~s(Add {:igniter, "~> 0.8", only: [:dev]} and retry.))
+
+    @doc false
+    def __mix_recompile__?, do: Code.ensure_loaded?(Igniter)
   end
 end

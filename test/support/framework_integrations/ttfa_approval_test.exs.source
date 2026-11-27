@@ -1,0 +1,79 @@
+defmodule TtfaChatWeb.DurableApprovalTest do
+  use ExUnit.Case
+
+  import Phoenix.ConnTest
+  import Phoenix.LiveViewTest
+
+  alias ExAgent.Models.Test
+  alias ExAgent.Message.Part.{ToolCall, ToolReturn}
+  alias TtfaChat.{Agents, Chat, Repo}
+
+  @endpoint TtfaChatWeb.Endpoint
+  @approval "form[phx-submit=decide]"
+
+  setup_all do
+    # The first VM must commit the approval so the second can read it.
+    Ecto.Adapters.SQL.Sandbox.mode(Repo, :auto)
+    call = %ToolCall{tool_name: "review_note", tool_call_id: "ttfa", args: %{"note" => "durable"}}
+
+    finish = fn messages, _ ->
+      assert [%ToolReturn{tool_call_id: "ttfa", status: :succeeded, content: "durable"}] =
+               for message <- messages, %ToolReturn{} = part <- message.parts, do: part
+
+      "Review completed after restart"
+    end
+
+    Application.put_env(:ttfa_chat, :chat_model, %Test{script: [{:tool_calls, [call]}, finish]})
+    :ok
+  end
+
+  @tag ttfa: :approve
+  test "approves from /chat and leaves a committed resume job" do
+    conn = build_conn()
+    {:ok, index, _} = live(conn, "/chat")
+    {:ok, view, _} =
+      index |> element("button", "New conversation") |> render_click() |> follow_redirect(conn)
+
+    render_hook(view, "restore-admission")
+    render_hook(view, "prepare-admission")
+    assert_reply(view, %{admission: admission})
+    render_hook(view, "send", Map.put(admission, :prompt, "Review this note"))
+
+    assert eventually(fn -> has_element?(view, @approval <> " h2", "Review review_note") end)
+    assert [_, operation] = Regex.run(~r/name="operation" value="([^"]+)"/, render(view))
+    render_click(view, "check-recovery")
+    html = render_submit(view, "decide", %{"operation" => operation, "action" => "approve"})
+    refute html =~ "Review the pending request and try again"
+    assert [%{args: %{"continuation" => %{"revision" => _}}}] = queued()
+  end
+
+  @tag ttfa: :resume
+  test "resumes the approved checkpoint in a new VM and renders the result in /chat" do
+    [{ExAgent.Continuation.Recovery, recovery, :worker, _}] =
+      Enum.filter(Supervisor.which_children(TtfaChat.Supervisor), fn {child, _, _, _} ->
+        child == ExAgent.Continuation.Recovery
+      end)
+
+    assert {:ok, _} = ExAgent.Continuation.Recovery.sweep(recovery)
+    [%{id: id}] = Chat.list(:local)
+    [%{args: %{"conversation" => ^id} = args}] = queued()
+    {:ok, view, _} = live(build_conn(), "/chat/#{id}")
+    refute has_element?(view, @approval)
+
+    assert :ok = Oban.Testing.perform_job(Agents.ResumeWorker, args, repo: Repo)
+    assert eventually(fn -> has_element?(view, "#messages p", "Review completed after restart") end)
+  end
+
+  defp queued, do: Oban.Testing.all_enqueued(repo: Repo, worker: Agents.ResumeWorker)
+
+  defp eventually(check, attempts \\ 200)
+  defp eventually(check, 0), do: check.()
+  defp eventually(check, attempts) do
+    if check.() do
+      true
+    else
+      Process.sleep(10)
+      eventually(check, attempts - 1)
+    end
+  end
+end
