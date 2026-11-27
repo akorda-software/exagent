@@ -496,7 +496,7 @@ defmodule ExAgent.Chat.AGUITest do
              ]
 
       final = if child_status == :open, do: "unknown", else: Atom.to_string(child_status)
-      activity_id = "wire:child:child"
+      activity_id = "exagent:child:Y2hpbGQ"
       running = %{"runId" => "child", "parentRunId" => "server", "status" => "running"}
 
       assert activities(wire) == [
@@ -630,38 +630,8 @@ defmodule ExAgent.Chat.AGUITest do
   end
 
   test "Frame3 delegates publish activity snapshots and deltas in the root attempt" do
-    start_supervised!({Store.ETS, name: __MODULE__})
-    root_config = continuation()
-    keys = [:definition, :policy, :model_ref, :model_codec]
-
-    child_config = %{
-      Map.take(root_config, keys)
-      | definition: %{"id" => "child", "version" => "1"}
-    }
-
     child = ExAgent.new(model: %Test{label: "Reviewed summary"})
-    delegate = Coordination.delegation_tool(child, continuation: child_config)
-
-    call = %ToolCall{
-      tool_name: "delegate",
-      tool_call_id: "delegate_1",
-      args: %{"prompt" => "child"}
-    }
-
-    root = ExAgent.new(model: %Test{script: [{:tool_calls, [call]}, "Done"]}, tools: [delegate])
-
-    catalog =
-      Catalog.new([
-        {root_config.definition, root, Map.take(root_config, keys)},
-        {child_config.definition, child, child_config}
-      ])
-
-    {server, chat, cursor} =
-      start_chat(root,
-        store: {Store.ETS, __MODULE__},
-        continuation: root_config,
-        catalog: catalog
-      )
+    {server, chat, cursor} = durable_delegating_server(child)
 
     assert {:ok, %{run_id: root_id}} = Server.chat(server, "go", child_events: :all)
     assert {:ok, batch} = Server.events_since(server, cursor)
@@ -692,6 +662,93 @@ defmodule ExAgent.Chat.AGUITest do
 
     assert restored.cursor == history.event_cursor
     assert restored.active_run_id == nil
+  end
+
+  test "resuming a paused Frame3 delegate updates its activity across AG-UI attempts" do
+    parent = self()
+
+    effect =
+      Tool.new(
+        name: "child_effect",
+        parameters_json_schema: %{"type" => "object"},
+        call: fn _, _ ->
+          send(parent, :child_effect)
+          "Effect done"
+        end
+      )
+
+    call = %ToolCall{tool_name: "child_effect", tool_call_id: "effect_1", args: %{}}
+
+    child =
+      ExAgent.new(model: %Test{script: [{:tool_calls, [call]}, "Child done"]}, tools: [effect])
+
+    {server, chat, cursor} =
+      durable_delegating_server(child, permissions: Permissions.new!(default: :ask))
+
+    opts = [child_events: :all]
+    assert {:ok, %{status: :paused, run_id: root_id}} = Server.chat(server, "go", opts)
+    refute_received :child_effect
+
+    assert {:ok, first} = Server.events_since(server, cursor)
+    {state, paused} = encode(AGUI.new(chat, root_id), first.items)
+    assert AGUI.finished?(state)
+    assert [%{"type" => "RUN_STARTED", "runId" => first_id} | _] = paused
+
+    assert [
+             %{
+               "type" => "ACTIVITY_SNAPSHOT",
+               "messageId" => activity_id,
+               "content" => %{
+                 "runId" => child_id,
+                 "parentRunId" => ^root_id,
+                 "status" => "running"
+               },
+               "replace" => true
+             },
+             %{
+               "type" => "ACTIVITY_DELTA",
+               "messageId" => activity_id,
+               "patch" => [%{"value" => %{"runId" => child_id, "status" => "paused"}}]
+             }
+           ] = activities(paused)
+
+    assert {:ok, [request]} = Server.pending(server)
+
+    assert {:ok, %{continuation: reference}} =
+             Server.decide(server, request, :approve,
+               actor: :test_actor,
+               authorize: fn :test_actor, :approve, _ -> {:ok, "reviewer"} end
+             )
+
+    assert {:ok, %{status: :succeeded, run_id: ^root_id}} =
+             Server.resume(server, reference, opts)
+
+    assert_received :child_effect
+    refute_received :child_effect
+
+    assert {:ok, second} = Server.events_since(server, first.cursor)
+    {state, resumed} = encode(AGUI.new(chat, root_id), second.items)
+    assert AGUI.finished?(state)
+    assert [%{"type" => "RUN_STARTED", "runId" => second_id} | _] = resumed
+    assert first_id != second_id
+
+    assert [
+             %{
+               "type" => "ACTIVITY_SNAPSHOT",
+               "messageId" => ^activity_id,
+               "content" => %{
+                 "runId" => ^child_id,
+                 "parentRunId" => ^root_id,
+                 "status" => "running"
+               },
+               "replace" => true
+             },
+             %{
+               "type" => "ACTIVITY_DELTA",
+               "messageId" => ^activity_id,
+               "patch" => [%{"value" => %{"runId" => ^child_id, "status" => "succeeded"}}]
+             }
+           ] = activities(resumed)
   end
 
   test "a submitted background job and its completion notice use the same activity ID" do
@@ -999,6 +1056,39 @@ defmodule ExAgent.Chat.AGUITest do
         }
       }
     }
+  end
+
+  defp durable_delegating_server(child, opts \\ []) do
+    start_supervised!({Store.ETS, name: __MODULE__})
+    root_config = continuation()
+    keys = [:definition, :policy, :model_ref, :model_codec]
+
+    child_config = %{
+      Map.take(root_config, keys)
+      | definition: %{"id" => "child", "version" => "1"}
+    }
+
+    delegate = Coordination.delegation_tool(child, [continuation: child_config] ++ opts)
+
+    call = %ToolCall{
+      tool_name: "delegate",
+      tool_call_id: "delegate_1",
+      args: %{"prompt" => "child"}
+    }
+
+    root = ExAgent.new(model: %Test{script: [{:tool_calls, [call]}, "Done"]}, tools: [delegate])
+
+    catalog =
+      Catalog.new([
+        {root_config.definition, root, Map.take(root_config, keys)},
+        {child_config.definition, child, child_config}
+      ])
+
+    start_chat(root,
+      store: {Store.ETS, __MODULE__},
+      continuation: root_config,
+      catalog: catalog
+    )
   end
 
   defp delegating_server(model, expected) do

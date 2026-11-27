@@ -25,9 +25,10 @@ defmodule ExAgent.Chat.AGUI do
 
   The encoder emits status-only activity for observed child runs, acknowledged
   background submissions and host job notices. It tracks up to 256 activities
-  per attempt. Jobs can update an activity across attempts using the same
-  message ID. Open children without terminal evidence become `"unknown"`
-  when the root attempt ends.
+  per attempt. Each job and each child run keeps its own activity message ID
+  across attempts. A resumed child starts with a replacing snapshot for its activity.
+  Open children without terminal evidence become `"unknown"` when the root
+  attempt ends.
 
   A confirmed C7 pause ends the stream with a native interrupt outcome.
   The `exagent.approval` custom event has two forms. A `"requested"` status
@@ -414,12 +415,12 @@ defmodule ExAgent.Chat.AGUI do
   defp encode_activity(state, event) do
     activity = Activity.from_event(event)
     {activities, change} = Activity.observe(state.activities, activity)
-    events = if change, do: [activity_event(state, activity, change)], else: []
+    events = if change, do: [activity_event(activity, change)], else: []
     {%{state | activities: activities}, events}
   end
 
-  defp activity_event(state, activity, change) do
-    {id, type, content} = activity_content(state, activity)
+  defp activity_event(activity, change) do
+    {id, type, content} = activity_content(activity)
     event = %{"messageId" => id, "activityType" => type}
 
     case change do
@@ -432,12 +433,14 @@ defmodule ExAgent.Chat.AGUI do
     end
   end
 
-  defp activity_content(state, %{kind: :child_run, id: id, parent_run_id: parent, status: status}) do
-    {message_id(state, "child", id), "exagent.child_run",
+  defp activity_content(%{kind: :child_run, id: id, parent_run_id: parent, status: status}) do
+    message = "exagent:child:" <> Base.url_encode64(id, padding: false)
+
+    {message, "exagent.child_run",
      %{"runId" => id, "parentRunId" => parent, "status" => Atom.to_string(status)}}
   end
 
-  defp activity_content(_state, %{kind: :job, id: id, tool: tool, status: status}) do
+  defp activity_content(%{kind: :job, id: id, tool: tool, status: status}) do
     message = "exagent:job:" <> Base.url_encode64(id, padding: false)
     content = optional(%{"jobId" => id, "status" => Atom.to_string(status)}, "toolName", tool)
     {message, "exagent.job", content}
@@ -488,7 +491,7 @@ defmodule ExAgent.Chat.AGUI do
 
   defp finish(state, terminal, events \\ []) do
     {_activities, open} = Activity.close_children(state.activities)
-    settled = Enum.map(open, &activity_event(state, &1, :delta))
+    settled = Enum.map(open, &activity_event(&1, :delta))
 
     {%{
        state

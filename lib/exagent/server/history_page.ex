@@ -177,6 +177,14 @@ defmodule ExAgent.Server.HistoryPage do
         page =
           if opts.projection == :chat, do: Map.put(page, :failure, state.last_failure), else: page
 
+        page =
+          if opts.projection == :chat or opts.include_draft do
+            active_run_id = if state.status == :running, do: state.current[:run_id]
+            Map.put(page, :active_run_id, active_run_id)
+          else
+            page
+          end
+
         {:ok, if(opts.include_draft, do: include_draft(page, state), else: page)}
     end
   end
@@ -198,7 +206,6 @@ defmodule ExAgent.Server.HistoryPage do
       end
 
     Map.merge(page, %{
-      active_run_id: if(state.status == :running, do: state.current[:run_id]),
       checkpoint_pending?:
         not is_nil(state.checkpoint_error) or not is_nil(state.continuation_checkpoint),
       draft: draft,

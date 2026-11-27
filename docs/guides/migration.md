@@ -215,7 +215,11 @@ show `unknown`.
 
 For C7 child activity, supply a durable delegation descriptor and its
 catalogue entry. Enable `child_events: :all` on the turn or resume. The
-existing Store format also works with live activity.
+resumed child sends a replacing snapshot under the same activity ID.
+If you retained candidate child activities keyed by
+`<wireRunId>:child:<childRunId>`, rekey them to `exagent:child:` followed by
+the unpadded Base64url encoding of `content.runId`. Keep the latest
+activity for each child. Each stream uses a distinct wire `runId`.
 [Durable delegation](coordination.md#bind-a-durable-delegate)
 
 Reasoning defaults off. The candidate `:reasoning` redactor receives

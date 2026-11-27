@@ -10,10 +10,19 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
 - Generated chat adoption fixes. With `child_events: :all`, a C7 Server
-  reports the candidate lifecycle of each executed delegate. Chat pages can
-  rebuild the transcript with `projection: :chat` alone. Use
-  `include_draft: true` for the active run and its drafts.
+  reports the candidate lifecycle of each executed delegate. A
+  `projection: :chat` page restores the transcript, cursors and active
+  root run ID so later events can settle the view. With the default
+  `include_draft: false`, drafts start empty at the page's cursor.
+  `include_draft: true` also restores any eligible answer and commentary
+  drafts up to that cursor and reports whether a checkpoint is pending.
   [AG-UI recipe](guides/recipes/framework-integrations.md#serve-ag-ui-from-phoenix)
+- AG-UI identifies each `exagent.child_run` activity by `exagent:child:`
+  followed by the unpadded Base64url encoding of the child run ID.
+  With `child_events: :all` on resume, a replacing snapshot updates the
+  paused activity. If you saved activities with the former per-attempt
+  IDs, rekey them from `content.runId`.
+  [Migration](guides/migration.md#render-ag-ui-activity-and-summaries)
 - Candidate `Tool.FollowUp.tools/2` can build catalogue descriptors from
   an unscoped ETS or PostgreSQL Store. Execution still requires the
   conversation's scope. The generated chat recipe binds Recovery delivery

@@ -1587,11 +1587,14 @@ cada intento ejecutado con el linaje del diario. Un hijo abierto al
 terminar la raíz queda `unknown`. Los Jobs aportan el acuse de
 envío de las tools volátiles y el `JobNotice` terminal del host. AG-UI aplica
 snapshots y parches por ID de actividad. Un aviso posterior reemplaza la
-actividad del mismo Job. La opción `:reasoning` exige un redactor explícito
-y proyecta resúmenes identificados del proveedor en turnos sin guardrail
-de salida, con límites de entrada y de salida como en trazas.
-Una página de chat con `include_draft: true` restaura también el run
-activo y sus borradores.
+actividad del mismo Job. El snapshot de un hijo reanudado reemplaza su
+actividad pausada usando el ID del hijo que conserva el diario.
+La opción `:reasoning` exige un redactor explícito y proyecta resúmenes
+identificados del proveedor en turnos sin guardrail de salida, con
+límites de entrada y de salida como en trazas.
+Una página `projection: :chat` incluye el ID del run activo para seguir
+sus eventos desde el cursor de la página. Los borradores de respuesta y
+narración elegibles se restauran con `include_draft: true`.
 
 El constructor de Conversations valida el nombre registrado local y la
 factoría `:server` en el llamante mediante `ArgumentError`.
@@ -3978,6 +3981,28 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-27 — Correcciones de QA-w34a
+
+- **Página de Chat.** Una página sin borrador tomada durante un run perdía
+  su ID y el terminal dejaba la vista en `:running`. Todas las páginas
+  `:chat` incluyen el ID del run activo. El reductor puede así correlacionar
+  eventos de hijos y terminales. Inferir el ID al recibir un terminal
+  dejaría sin identidad el replay previo al cierre. Con
+  `include_draft: true` también se recuperan los borradores elegibles.
+- **Actividad delegada.** El ID por intento dejaba un mensaje pausado
+  y otro completado para el mismo hijo de C7. El reemplazo de AG-UI
+  requiere un `messageId` común. Este campo candidato pasa de
+  `<wireRunId>:child:<childRunId>` a `exagent:child:` seguido del ID del
+  hijo codificado en Base64url sin relleno. Cada intento que observa al
+  hijo empieza su actividad con un snapshot reemplazable. Los
+  clientes que guardaron IDs por intento pueden recalcularlos a partir
+  de `content.runId` y conservar la actividad más reciente de cada hijo.
+  C7 recupera el ID del hijo del diario de nivel 1 al reanudar.
+  [Migración](../guides/migration.md#render-ag-ui-activity-and-summaries)
+- **Evidencia.** Regresiones del terminal exitoso y fallido con ambas
+  variantes de página, y de la pausa y reanudación del hijo entre dos
+  intentos AG-UI con un único efecto aprobado.
 
 ### 2026-11-27 — Adopción del chat durable (ola 34)
 

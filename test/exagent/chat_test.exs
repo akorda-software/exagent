@@ -1,7 +1,7 @@
 defmodule ExAgent.ChatTest do
   use ExUnit.Case, async: true
 
-  alias ExAgent.{Chat, Event}
+  alias ExAgent.{Chat, Event, Message, Models.Test, Server}
   alias ExAgent.Continuation.ApprovalRequest
   alias ExAgent.Message.Part.JobNotice
   alias ExAgent.Server.Draft
@@ -278,6 +278,75 @@ defmodule ExAgent.ChatTest do
 
     assert %{status: :running, failure: nil} =
              reduce(chat, [event(4, :run_started, run: "next")], 4)
+  end
+
+  for {finish_reason, terminal, final_status} <- [
+        {:stop, :run_finished, :idle},
+        {:length, :run_failed, :failed}
+      ] do
+    test "a chat page without drafts follows the active run to #{terminal}" do
+      parent = self()
+
+      wait = fn ->
+        send(parent, {:draft_ready, self()})
+
+        receive do
+          :finish -> :ok
+        after
+          5_000 -> raise "test did not release the stream"
+        end
+      end
+
+      response =
+        Message.new_response([%Message.Part.Text{content: "Answer"}],
+          finish_reason: unquote(finish_reason)
+        )
+
+      script =
+        Test.stream(
+          [text_delta: "Answer", commentary_delta: "Working", await: wait],
+          {:finish, response}
+        )
+
+      agent = ExAgent.new(model: %Test{script: [script]})
+
+      server =
+        start_supervised!({Server, agent: agent, namespace: "tenant", agent_id: "chat-page"})
+
+      turn = Task.async(fn -> Server.chat(server, "Question", stream_text: true) end)
+      assert_receive {:draft_ready, worker}, 2_000
+
+      assert {:ok, %{status: :running, event_cursor: cursor} = page} =
+               Server.history_page(server, projection: :chat)
+
+      refute Map.has_key?(page, :draft)
+      refute Map.has_key?(page, :commentary)
+
+      assert {:ok, %{status: :running, event_cursor: ^cursor, active_run_id: run_id} = full} =
+               Server.history_page(server, projection: :chat, include_draft: true)
+
+      chat = Chat.new("tenant", "chat-page")
+      {plain, _} = Chat.apply_page(chat, page)
+      {drafted, _} = Chat.apply_page(chat, full)
+
+      assert Chat.draft(plain) == ""
+      assert Chat.draft(plain, :commentary) == ""
+      assert Chat.draft(drafted) == "Answer"
+      assert Chat.draft(drafted, :commentary) == "Working"
+
+      send(worker, :finish)
+      Task.await(turn)
+      assert {:ok, %{items: items, cursor: next} = batch} = Server.events_since(server, cursor)
+      assert %Event{type: unquote(terminal), run_id: ^run_id} = List.last(items)
+
+      assert %{status: unquote(final_status), active_run_id: nil, cursor: ^next} =
+               Chat.reduce(plain, batch)
+
+      assert %{status: unquote(final_status), active_run_id: nil, cursor: ^next} =
+               Chat.reduce(drafted, batch)
+
+      assert %{status: :running, active_run_id: ^run_id, cursor: ^cursor} = plain
+    end
   end
 
   defp view(opts \\ []) do

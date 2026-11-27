@@ -616,9 +616,10 @@ ExAgent.Catalog.new([
 
 A C7 child started without the descriptor is refused with
 `:continuation_child_descriptor_required`. With the descriptor, Frame3
-provides live start and stop activity for each executed child attempt,
-including a resumed child. Activity messages also carry identifiers and
-status for acknowledged background submissions and terminal job notices.
+provides live start and stop activity for each executed child attempt.
+A resumed child updates its existing activity message. Activity messages
+also carry identifiers and status for acknowledged background submissions
+and terminal job notices.
 Use `reasoning: &MyApp.Reasoning.review/2`
 in `AGUI.new/3` to opt in to reviewed provider summaries on unguarded turns.
 [Activity and summary fields](../migration.md#render-ag-ui-activity-and-summaries)

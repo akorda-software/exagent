@@ -806,8 +806,11 @@ defmodule ExAgent.Server do
   The `:chat` projection returns `{:job_notice, %ExAgent.Message.Part.JobNotice{}}`
   for host activity and a `:failure` field with the owner's last turn
   diagnostic. The page reports the owner, event cursor and status at the same instant.
-  With `include_draft: true`, it also returns `:active_run_id`, `:draft`,
-  `:commentary`, `:stream_checked?` and `:draft_limit` for rebuilding a streaming view.
+
+  The page includes `:active_run_id` for `projection: :chat` or
+  `include_draft: true`. Its value is the active root run's ID while running
+  and `nil` otherwise. With `include_draft: true` the page also returns
+  `:draft`, `:commentary`, `:stream_checked?` and `:draft_limit`.
   The drafts contain the active root run's answer and narration respectively,
   including deltas evicted from the event buffer. For guarded output the draft
   includes only deltas passed by a stream guard. The flag identifies a

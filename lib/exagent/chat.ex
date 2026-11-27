@@ -6,13 +6,14 @@ defmodule ExAgent.Chat do
   **Stability — Candidate.**
 
   Start with `new/2` and apply a `Server.history_page/2` with
-  `projection: :chat, include_draft: true`. Reduce ordered replay batches from
-  the page's cursor. On an expired cursor or a root terminal, apply a fresh
-  page to refresh the accepted transcript and the active draft. Read turns and
-  pending reviews and deferrals from the same owner and pass them to
-  `put_controls/4`. Deferrals expose identifiers, kind and the timer wake time. Read the
-  corresponding item with `ExAgent.Server.pending/1` after authorizing the
-  viewer to present a form or supply a result.
+  `projection: :chat`. Request `include_draft: true` to restore eligible
+  drafts. Reduce ordered replay batches from the page's cursor. On an expired
+  cursor or a root terminal, apply a fresh page to refresh the accepted
+  transcript. Read turns, pending reviews and deferrals from the same owner
+  and pass them to `put_controls/4`. Deferrals expose identifiers, kind and
+  the timer wake time. Read the corresponding item with
+  `ExAgent.Server.pending/1` after authorizing the viewer to present a form
+  or supply a result.
 
   For example, after resolving an authorized owner:
 
@@ -146,9 +147,14 @@ defmodule ExAgent.Chat do
 
   @doc """
   Apply an authorized chat history page. Latest pages return a reset or append.
-  Use `:projection` set to `:chat` and `include_draft: true` to restore the
-  active run and its drafts. A page without draft information restores the
-  transcript and its cursors.
+  With `projection: :chat`, a latest page restores the transcript, cursors
+  and active root run ID so later events for that run can update the view.
+  With `include_draft: false` (the default), both drafts start empty and
+  accumulate eligible deltas replayed after the page's cursor.
+  With `include_draft: true`, the page also restores any eligible answer
+  and commentary drafts up to that cursor and reports whether a checkpoint
+  is pending.
+
   Older pages return a prepend in chronological order and leave the active
   view and event cursor at the latest position.
   """
