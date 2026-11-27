@@ -513,7 +513,10 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
       assert {:error, :timer_due} = supply.(due)
       Enum.each([first, second], &send(&1, :go))
 
-      assert [{:ok, %{woken: 0, replayed: 1}}, {:ok, %{woken: 1, replayed: 0}}] =
+      assert [
+               {:ok, %{applied: 0, woken: 0, replayed: 1}},
+               {:ok, %{applied: 1, woken: 1, replayed: 0}}
+             ] =
                Enum.sort_by(Task.await_many(sweeps), fn {:ok, count} -> count.woken end)
 
       assert {:ok, %{status: :ready, continuation: ref, record: record}} =
@@ -692,6 +695,38 @@ defmodule ExAgent.ContinuationRecoveryWorkerTest do
     assert_receive {:recovery, %{count: 1}, metadata}, 5_000
     assert metadata == %{operation: :recover, status: :applied}
     assert {:ok, %{status: :ready}} = Continuation.get(store, "scheduled")
+  end
+
+  test "a timer commit counts independently of a rejected resume delivery", %{
+    store: store,
+    clock: clock
+  } do
+    pause_timer(store, "due", 2_000)
+    time(clock, 2_000)
+    id = make_ref()
+    on_exit(fn -> :telemetry.detach(id) end)
+
+    assert :ok =
+             :telemetry.attach(
+               id,
+               [:exagent, :continuation, :recovery],
+               fn _, counts, metadata, test -> send(test, {:recovery, counts, metadata}) end,
+               self()
+             )
+
+    recovery =
+      worker(store,
+        authorize: fn
+          :system, :wake_timer, _ -> {:ok, "clock"}
+          :system, :resume, _ -> {:error, :unauthorized}
+        end,
+        on_ready: fn _ -> flunk("unauthorized delivery") end
+      )
+
+    assert {:ok, %{applied: 1, rejected: 1, replayed: 0, woken: 0}} = Recovery.sweep(recovery)
+    assert_received {:recovery, %{count: 1}, %{operation: :wake_timer, status: :applied}}
+    assert_received {:recovery, %{count: 1}, %{operation: :resume, status: :rejected}}
+    assert {:ok, %{status: :ready}} = Continuation.get(store, "due")
   end
 
   test "model decisions can cancel, reconcile or authorize a new attempt without dispatch",

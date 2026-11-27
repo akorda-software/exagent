@@ -98,6 +98,7 @@ defmodule ExAgent do
   `:output` is `:text`, an object JSON Schema map, an Ecto schema module, an `ExAgent.Output` spec
   (`ExAgent.Output.tool/2` or the output function `ExAgent.Output.function/4`)
   or a list of them with at most one `:text`.
+  Use `output: :text` or omit `:output` for plain text with the default output mode.
 
   JSON Schema output returns a string-keyed map after local JSV validation.
   Ecto modules require the optional Ecto dependency when compiling ExAgent.

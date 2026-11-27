@@ -146,6 +146,36 @@ defmodule ExAgent.SpendBudgetTest do
     refute_receive {^threshold, _, _}
   end
 
+  test "TestModel complete estimates settle the development budget per response" do
+    name = __MODULE__.TestModelLedger
+    start_supervised!({Ledger, name: name, limit_cents: 10, window_ms: :timer.hours(24)})
+    budget = Budget.new(adapter: {Ledger, name}, reservation_cents: 2)
+    usage = Usage.with_estimated_cost(nil, 1)
+
+    response =
+      Message.new_response([%Message.Part.Text{content: "Ready"}], finish_reason: :stop)
+
+    models = [
+      %Test{label: "Ready", usage: usage},
+      %Test{script: [%{response | usage: usage}]}
+    ]
+
+    for {model, charge} <- Enum.with_index(models, 1) do
+      assert {:ok, %{output: "Ready", usage: observed_usage}} =
+               ExAgent.run(agent(budget, model), "Start")
+
+      assert %{"quality" => "estimated", "cents" => 1} = observed_usage.accounting["cost"]
+
+      assert {:ok, %{charged_cents: ^charge, held_cents: 0, partial?: false}} =
+               Budget.balance(budget, [])
+    end
+
+    model = %Test{usage: usage, script: [response]}
+    assert {:ok, %{output: "Ready"}} = ExAgent.run(agent(budget, model), "Start")
+
+    assert {:ok, %{charged_cents: 2, held_cents: 2, partial?: true}} = Budget.balance(budget, [])
+  end
+
   def record_budget(
         event,
         measurements,

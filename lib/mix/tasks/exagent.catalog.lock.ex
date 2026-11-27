@@ -14,9 +14,13 @@ defmodule Mix.Tasks.Exagent.Catalog.Lock do
   Configure `:exagent_catalog_lock` under the host application with an MFA
   returning `{active_reference, catalog}`. The Phoenix chat generator sets this
   configuration. The callback must work without starting the host application.
+  A failed callback reports its exception type and diagnostic message.
   The task initializes stock ReqLLM locally with dotenv loading disabled.
 
   Commit the lock after you retain earlier definitions and refresh the file.
+  Before the first deployment, you can delete a draft lock and run this task
+  again. Once a definition has been deployed or used for durable runs or jobs
+  you intend to keep, retain its entry and refresh the lock in place.
   With `--check` the compiled host is inspected without writing the file.
   The task warns when a checked definition contains unpinned MCP tools.
   """

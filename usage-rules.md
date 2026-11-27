@@ -53,16 +53,16 @@ that match the installed version.
   event is ready for Eval Online. C7 `:uncertain` requires effect
   reconciliation. After an unconfirmed `Conversations.stop/3`, use
   `Server.receipt/3` with the original key after reopening.
-- Apply PostgreSQL Store migration 5 before using keyed operations on C7
-  Servers, including Jobs notices. A missing schema can return
-  `{:error, {:store_migration_required, 5}}`.
-  [Turn admission migration](docs/guides/migration.md#postgresql-turn-admission-receipts)
-- Apply the PostgreSQL v3 migration before enabling `segments: true` on the
-  Store descriptor. Use that descriptor on every reader of segmented records.
-  See `deps/exagent/docs/guides/migration.md`.
-- Apply PostgreSQL Store migration 4 before C7 writes or run listings. Use
-  `ExAgent.Store.Postgres.rebuild_run_headers/1` for existing journals.
-  Read an authorized run with `ExAgent.Continuation.get/2` or
+- For an existing PostgreSQL host, run `mix exagent.upgrade --yes` and
+  `mix ecto.migrate` to apply the unified `ExAgent.Migration`. Version 1
+  includes C7 run headers, keyed turn receipts and segmented snapshots.
+  Version 2 adds Budget attribution and threshold claims and is required
+  for the current Budget writer. Version 3 installs the timer index.
+  Use `ExAgent.Store.Postgres.rebuild_run_headers/1` if the upgrade reports
+  a missing lease projection. Use a descriptor with `segments: true` to
+  opt in to writing fragmented snapshots.
+  [Unified migration and rollout](docs/guides/migration.md#upgrade-postgresql-and-roll-out-a-store-format-level)
+- Read an authorized run with `ExAgent.Continuation.get/2` or
   `ExAgent.Server.continuation/2`. Pass the returned `:continuation` to resume
   a `:ready` or `:approved` run with its saved configuration. Use
   `diagnostics: true` when you need the stored body.

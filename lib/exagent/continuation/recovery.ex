@@ -87,8 +87,9 @@ defmodule ExAgent.Continuation.Recovery do
 
   Optional keys are the local atom `:name`, `:interval_ms` (default 5,000)
   and `:page_size` (1–100, default 50). The first page runs after the interval.
-  Supported Stores are supervised ETS and PostgreSQL with Store migration 6.
-  PostgreSQL indexes timers after unified migration 3.
+  Supported Stores are supervised ETS and PostgreSQL with the recovery index
+  included in unified migration 1. PostgreSQL indexes timers after unified
+  migration 3.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
@@ -98,9 +99,12 @@ defmodule ExAgent.Continuation.Recovery do
 
   @doc """
   Sweep the next page immediately and return its counts. This shares the
-  worker's cursor with scheduled sweeps. With `:on_ready`, counts include
-  `:woken` for acknowledged deliveries. Invalid PostgreSQL lease rows count
-  as rejected and appear under `:issues` with their physical keys and reasons.
+  worker's cursor with scheduled sweeps. `:applied` counts fresh recovery
+  mutations, including committed timer wakeups. With `:on_ready`, `:woken`
+  counts acknowledged deliveries. A timer that commits and triggers delivery
+  counts in both `:applied` and the delivery outcome (`:woken`, `:left` or
+  `:rejected`). A replay counts only as `:replayed`. Invalid PostgreSQL lease
+  rows count as rejected and appear under `:issues` with their physical keys and reasons.
   Other candidates in the page are still processed. A timeout after dispatch returns
   `{:error, :result_unconfirmed}`. The sweep may still finish.
   """
@@ -294,9 +298,17 @@ defmodule ExAgent.Continuation.Recovery do
       counts =
         Enum.reduce(headers, counts, fn header, counts ->
           case visit(header, now, state) do
-            :skip -> counts
-            {:rejected, _, _} -> Map.update!(counts, :rejected, &(&1 + 1))
-            result -> Map.update!(counts, result, &(&1 + 1))
+            :skip ->
+              counts
+
+            {:rejected, _, _} ->
+              Map.update!(counts, :rejected, &(&1 + 1))
+
+            {:applied, delivery} ->
+              counts |> Map.update!(:applied, &(&1 + 1)) |> Map.update!(delivery, &(&1 + 1))
+
+            result ->
+              Map.update!(counts, result, &(&1 + 1))
           end
         end)
 
@@ -418,7 +430,7 @@ defmodule ExAgent.Continuation.Recovery do
           when is_function(state.on_ready, 1) ->
             event(:wake_timer, :applied)
             run = %{run | revision: result.revision, record: result.record}
-            deliver(run, reference, state, opts[:operation_id])
+            {:applied, deliver(run, reference, state, opts[:operation_id])}
 
           {:error, :expired} ->
             opts = binding(state, run, :expire, nil)

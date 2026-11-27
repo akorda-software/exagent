@@ -50,6 +50,31 @@ Give the model a `usage: %ExAgent.Message.Usage{input_tokens: 8, output_tokens: 
 fixture for uniform counts, or attach usage to each scripted
 `Message.Response` to exercise varying prices or partial usage.
 
+### Settle a development Budget
+
+With a spend budget, unpriced requests leave their reservations held. Give
+TestModel a complete simulated price per response when testing settlement.
+Use `:usage` for label, text and tool-call shorthand. Explicit scripted
+responses, including `Test.stream/2` finishes, carry their own usage.
+
+```elixir
+alias ExAgent.{Message, Models.Test}
+alias ExAgent.Message.{Part, Usage}
+
+usage = Usage.with_estimated_cost(nil, 1)
+model = %Test{label: "Ready", usage: usage}
+
+response = Message.new_response([%Part.Text{content: "Ready"}],
+  finish_reason: :stop,
+  usage: usage
+)
+scripted_model = %Test{script: [response]}
+```
+
+Each successful response with that usage settles its hold at one cent.
+The cost is qualified as estimated and the token counters are still unknown.
+[Shared spend budgets](models-and-limits.md#reserve-a-shared-spend-budget)
+
 ## Exercise separate quota buckets
 
 Give each TestModel a `system:` and `model_name:` when you need distinct

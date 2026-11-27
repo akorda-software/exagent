@@ -758,6 +758,7 @@
                 {:args, :optional, :no_validator_default, :stable},
                 {:cd, :optional, :no_validator_default, :stable},
                 {:command, :required, :no_validator_default, :stable},
+                {:connect_on_start, :optional, :no_validator_default, :candidate},
                 {:continuation_binding, :optional, :no_validator_default, :stable},
                 {:env, :optional, :no_validator_default, :stable},
                 {:environment_policy, :optional, :no_validator_default, :stable},
@@ -772,6 +773,7 @@
                 {:transport, :optional, :no_validator_default, :stable}
               ],
               streamable_http: [
+                {:connect_on_start, :optional, :no_validator_default, :candidate},
                 {:continuation_binding, :optional, :no_validator_default, :stable},
                 {:control_timeout, :optional, :no_validator_default, :stable},
                 {:finch, :required, :no_validator_default, :stable},
@@ -801,6 +803,7 @@
                 {:url, :required, :no_validator_default, :stable}
               ],
               streamable_http_with_headers_provider: [
+                {:connect_on_start, :optional, :no_validator_default, :candidate},
                 {:continuation_binding, :optional, :no_validator_default, :stable},
                 {:control_timeout, :optional, :no_validator_default, :stable},
                 {:finch, :optional, :no_validator_default, :stable},
@@ -830,7 +833,7 @@
                 {:url, :required, :no_validator_default, :stable}
               ]
             ],
-            candidate_options: [:on_drift, :pinned, :tasks]
+            candidate_options: [:connect_on_start, :on_drift, :pinned, :tasks]
           ]},
          {:function, :tools, 1, [stability: :stable, arities: [1]]},
          {:type, :authorization_challenge, 0, [stability: :candidate]},
@@ -2285,6 +2288,15 @@
      [
        api: [
          {:macro, :deftool, 2, [stability: :stable, arities: [2]]},
+         {:macro, :deftool, 3,
+          [
+            stability: :candidate,
+            arities: [3],
+            validated_options: [
+              {:effect, :optional, :no_validator_default, :candidate},
+              {:requires_deferral, :optional, :no_validator_default, :candidate}
+            ]
+          ]},
          {:macro, :tool_plain, 2, [stability: :stable, arities: [2]]}
        ]
      ]},

@@ -225,6 +225,37 @@ Restore accepts absence as a new conversation, but rejects corrupt, future or
 mismatched snapshots. Treat that error as a recovery decision rather than
 silently starting empty.
 
+## Erase a conversation and its branches
+
+Authorize the request in the host and use the conversation's scoped Store.
+Quiesce host writers for the family. Page through the inventory before
+erasure to collect every conversation ID and the associated store references.
+
+```elixir
+alias ExAgent.Retention
+
+{:ok, page} = Retention.inventory(store, id: conversation_id, limit: 50)
+family_ids = for {:conversation, id} <- page.items, do: id
+```
+
+Repeat with `after: page.cursor` until the cursor is `nil`. Restart from the
+first page if the inventory changes. Keep the requested ID and all
+`{:conversation, id}` rows across the pages for host cleanup.
+Map retained run, job and result references to the authorized backends you
+pass to `erase/3`.
+
+```elixir
+{:ok, receipt} = Retention.erase(store, conversation_id, owners: remote_owner_pids)
+```
+
+The Store erases the whole family from any member ID. Add the relevant
+`:jobs`, `:memory`, `:result_store` and `:eval` mappings to the call. Check
+the per-store receipt for retained work, then retry after reconciliation.
+After the primary Store confirms deletion, remove the host's conversation
+rows for the collected IDs within the same owner scope. Use the retained
+provider references for any provider-side deletion.
+[Erasure options and receipt](migration.md#erase-a-conversation-by-subject)
+
 ## Configure an agent continuation
 
 An agent run persists its continuation when it receives `continuation: config`,
@@ -643,9 +674,11 @@ run `:expired`. `kind: :input`
 only waits for data, so cancelling ends cleanly.
 `kind: :timer` waits for a host result until its UTC millisecond `:wake_at`.
 It requires `requires_deferral: true`. Either order of the timer options is
-valid. Cancelling closes the local wait. Once due, Recovery can record a
-local `:not_executed` result. Send a regular typed result for an early
-signal. A timer rejects an MCP input payload with
+valid. The conversation remains paused while the timer waits.
+`Server.chat/3` returns `{:error, :continuation_pending}` during that wait.
+Cancelling closes the local wait. When the timer elapses and the run resumes,
+the model receives a `:not_executed` result with the text “The deferred timer elapsed.”
+Send a regular typed result for an early signal. A timer rejects an MCP input payload with
 `{:error, {:invalid_result, :input_not_supported}}`.
 
 With the default `requires_deferral: false`, a callback can still return an
@@ -715,6 +748,41 @@ deliveries already admitted finish before deleting the record.
 reads. If another writer changes the record before deletion, inspect the
 per-record outcome in `:items` and scan again for the current revision.
 Resume a prune page with the same cutoff and actor.
+
+### Schedule a reminder without pausing the chat
+
+In the tool, insert a host Oban job with `scheduled_at: due_at` and return
+a successful “Reminder scheduled” result after the insert is confirmed.
+Save the original due time, conversation ID and namespace in the job.
+Deduplicate the insert with the durable tool's `ctx.idempotency_key` so its
+reconciler can find the scheduled job by that key.
+
+At delivery, reauthorize the target against the host's current conversation
+row. The example gives the job one day from its original due time to submit
+the same logical turn.
+
+```elixir
+key = {namespace, conversation_id}
+admission_key = {due_at_ms + :timer.hours(24), "reminder/#{job.id}"}
+opts = Keyword.put(MyApp.Agents.run_options(namespace, :turn), :idempotency_key, admission_key)
+
+ExAgent.Conversations.call(
+  MyApp.Agents.Conversations,
+  key,
+  &ExAgent.Server.send_message(&1, reminder_prompt, opts),
+  create: false
+)
+```
+
+Reuse that key and input on Oban retries. A confirmed admission completes
+the delivery. Snooze a temporarily blocked conversation within the same
+window. Cancel delivery if the authorized conversation was erased. If its
+admission is still unconfirmed when the key expires, reconcile it through
+the host. A C7 timer is for a result or deadline within the current turn. Use
+an Oban reminder for a new turn at a calendar time. Use
+`ExAgent.Jobs.Durable` for independent agent work on its own continuation and
+read `Job.retry_at` to know when the waiting job is eligible to resume.
+[Queue delivery](recipes/framework-integrations.md#queue-delivery)
 
 ## Recover uncertainty explicitly
 
@@ -907,8 +975,8 @@ To supervise several namespaces with one worker, pass the unscoped Store
 and `namespaces: ["tenant-a", "tenant-b"]` or a zero-arity function
 returning trusted namespaces. It visits one page in each namespace per
 rotation and keeps their positions independently. Size the interval for
-the number of namespaces and pages it needs to visit. Install PostgreSQL
-Store migration 6 before starting the sweeper. ETS maintains the index
+the number of namespaces and pages it needs to visit. PostgreSQL needs
+the recovery index included in unified migration 1. ETS maintains the index
 under its owner. If a PostgreSQL table has pending timers and lacks the
 SQL 7 index, sweep reports `%{reason: :store_migration_required, version: 7}`
 in `:issues` and continues recovering other candidates in the namespace.
@@ -945,8 +1013,9 @@ the run remains available as a ready revision.
 For Oban jobs, configure the worker's
 [`recovery/2`](recipes/continuation-jobs.md#recover-a-job-after-node-loss) to
 let a redelivery apply the policy and resume at the confirmed cursor.
-`Recovery.sweep/2` reports fresh writes and receipt replays separately.
-With `:on_ready`, it also counts acknowledged wakes.
+`Recovery.sweep/2` counts fresh mutations as `:applied`, including timer
+wakeups. Receipt replays count as `:replayed`. With `:on_ready`, delivery
+counts separately as `:woken`, `:left` or `:rejected`.
 The `[:exagent, :continuation, :recovery]` event carries an operation and
 status without application content.
 

@@ -62,6 +62,20 @@ Declare `effect: :read` for a query. An authorized C7 operator can repeat it
 if the original outcome was lost. All other tools default to `:write`.
 
 ```elixir
+# In a module that uses ExAgent.Tools
+deftool order_status(ctx, id :: String.t()), effect: :read do
+  Map.fetch!(ctx.deps.orders, id)
+end
+```
+
+The candidate `deftool/3` options also let you declare
+`requires_deferral: true` when the tool needs a durable inbox.
+[Deferral requirements](durability-and-approvals.md#defer-a-tool-call)
+
+For a tool with a manually defined schema, supply the same option to
+`Tool.new/1`.
+
+```elixir
 ExAgent.Tool.new(
   name: "order_status",
   effect: :read,
@@ -641,6 +655,14 @@ satisfy each policy. Use [persisted approval](durability-and-approvals.md#use-pe
 when the review must outlive the current process.
 Structured comparators use permission policy version 3 in C7.
 
+For a refund tool with an amount threshold, declare a named tier such as
+`tier :: :standard | :review`. Match the validated strings with
+`{"refund", :allow, args: %{"tier" => "standard"}}` and
+`{"refund", :ask, args: %{"tier" => "review"}}` under `default: :deny`.
+Before applying a refund, the callable must check the amount against the
+trusted threshold and reject a tier that disagrees. The tier supplied by
+the model is a request and carries no approval by itself.
+
 ## Control how tool calls run
 
 When one model response requests several parallel tool calls, the number of
@@ -1186,6 +1208,9 @@ Search results include the matched tools' descriptions, so choose a small
 ranking, result hooks, rewritten queries and trimmed histories.
 
 ## Check the final answer
+
+Use `output: :text` or omit the option for plain text with the default
+`output_mode: :tool`.
 
 `:output_validators` runs your checks on the final output after it passed its
 schema and before the run accepts it. Return `{:retry, message}` to send

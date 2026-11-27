@@ -174,7 +174,7 @@ compatibilidad abarca también la semántica y los formatos documentados.
 | Mensajes | `Message`, `Message.Request`, `Message.Response`, `Message.Usage`, `Message.Part`, `Message.Part.JobNotice`, `Message.Part.Retry`, `Message.Part.System`, `Message.Part.Text`, `Message.Part.Thinking`, `Message.Part.ToolCall`, `Message.Part.ToolReturn`, `Message.Part.User`. El historial y su códec JSON son portables y versionados. | `Message.Citation`, `Message.Citation.Range`, `Message.Part.User.file_reference/4`, `Message.Response.citations/1`, `Message.Usage.with_estimated_cost/2`, `Message.Usage.service_tier/1` |
 | Modelos y cuotas | `Model`, `ModelProfile`, `ModelSettings`, `ModelRequestParameters`, `Models.ReqLLM`, `Models.Fallback`, `Models.Test`, `RateLimiter`, `RateLimiter.Adapter`, `RateLimiter.Postgres`. Los perfiles ReqLLM tienen la cobertura indicada en la [guía de modelos](../guides/models-and-limits.md). | Opciones `:service_tier` y TTL de OpenAI |
 | Presupuesto compartido | — | `UsageLimits.Budget`, `UsageLimits.Budget.Adapter`, `UsageLimits.Budget.ETS`, `UsageLimits.Budget.Postgres`, `UsageLimits.WrapUp` |
-| Tools y extensiones | `Tool`, `Tools`, `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest` | `Guardrail`, `Judge`, `Judge.Approval`, `Permissions.decide/3`, `Permissions.match_rule/3`, `Tool.Advisor`, `Tool.CodeMode`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore`, `Tool.ResultStore.ETS`, `Tool.ResultStore.Postgres` |
+| Tools y extensiones | `Tool`, `Tools`, `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest` | `Guardrail`, `Judge`, `Judge.Approval`, `Permissions.decide/3`, `Permissions.match_rule/3`, `Tool.Advisor`, `Tool.CodeMode`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore`, `Tool.ResultStore.ETS`, `Tool.ResultStore.Postgres`, `Tools.deftool/3` |
 | Clasificación | — | `Verdict`, `Classifier`, `Classifier.Error`, `Classifier.NxServing`, `Classifier.ReqLLM`, `Classifier.Result` |
 | Media | — | `Media`, `Media.Error`, `Media.Image`, `Media.Images`, `Media.OCR`, `Media.Speech`, `Media.Transcription` |
 | Embeddings y rerank | — | `Embeddings`, `Embeddings.Embedding`, `Embeddings.Reranking`, `Embeddings.Error` |
@@ -205,7 +205,7 @@ Variantes candidatas dentro de contratos estables:
 | Límites y gasto | Los overrides `:usage_limits` por llamada en el núcleo y Server. El límite local configurado en la definición y `{:usage_limit_exceeded, :budget_cents, cents}` son estables. La cuenta compartida `:spend_budget`, su forma con `{:retry_after_ms, wait}`, los diagnósticos de cuenta y los eventos bajo `[:exagent, :usage_limits, :budget]` son candidatos. |
 | Permisos | `args:` bajo `:rules`, con globs y comparadores `:command`, `:url` y `:path`. También `permission_rule` en la aprobación y su evento. Las reglas por nombre y `Permissions.decide/2` son estables. |
 | Catálogo y C7 | `:catalog` en `Server.start_link/1`, decisiones, Judge, conciliación de modelo, retry y `use Jobs.Durable`. Incluye el catálogo posicional de `ExAgent.resume/3` y `resume_stream/3`, las proyecciones y diagnósticos del binding y las variantes del retry de lectura o preflight de modelo. |
-| Catálogo MCP fijado | `:pinned` y `:on_drift` en `MCP.Client`, la comprobación de `reconnect/1`, el diagnóstico `:mcp_catalogue_drift`, su evento y `--check-mcp-lock` de Doctor. |
+| Catálogo MCP fijado | `:pinned`, `:on_drift` y `:connect_on_start` en `MCP.Client`, la comprobación de `reconnect/1`, el diagnóstico `:mcp_catalogue_drift`, su evento y `--check-mcp-lock` de Doctor. |
 
 | Pausas de entrada | `:on_input` en las opciones de run y `deferral_kind` en las diferidas del evento `:approval_requested`. |
 | Esperas temporizadas | El retorno `{:defer, meta, kind: :timer, wake_at: utc_ms}`, los errores `:timer_due` y `{:invalid_result, :input_not_supported}`, la proyección del plazo en eventos y `Jobs.Job.retry_at` para trabajos en espera. |
@@ -543,6 +543,9 @@ huella de continuación. En un run, `ctx.call_ref` identifica la llamada
 lógica y `ctx.idempotency_key` lleva la misma clave desde el primer despacho.
 El protocolo MCP usa `readOnlyHint: true` para clasificar las lecturas. Sus
 anotaciones son pistas que requieren la confianza del host. [Especificación MCP](https://modelcontextprotocol.io/specification/2025-06-18/schema#toolannotations)
+La macro candidata `deftool/3` declara `:effect` y `:requires_deferral`
+con los controles de `Tool.new/1`. Para salida de texto usa `output: :text`
+con el modo por defecto. Un `nil` explícito recibe el diagnóstico de salida.
 
 `Tool.CodeMode` encadena llamadas con un programa JSON acotado. Cada
 paso selecciona una función JSON ordinaria del inventario ofrecido y de
@@ -2268,6 +2271,8 @@ en adelante. El run queda listo cuando se cierra el último elemento.
 La revisión y la identidad del diario cercan a réplicas concurrentes.
 Solo el acuse nuevo que deja listo el run autoriza el aviso `:on_ready`.
 Una caída entre el acuse y el aviso deja recuperable la revisión lista.
+El barrido registra el vencimiento confirmado en `:applied` y el resultado
+de la entrega por separado. Sus eventos identifican `:wake_timer` y `:resume`.
 Jobs conserva la entrega Oban y la programa para el próximo plazo o
 caducidad. El borrado de un sujeto elimina las esperas locales y su entrada
 del índice. El inventario muestra ID, tipo y plazo.
@@ -2312,6 +2317,9 @@ retenidas y la siguiente escritura fija su descriptor v2 cuando los ajustes
 son portables. El test generado y Doctor requieren que
 el lock esté al día y que cada definición protegida siga disponible.
 Doctor ejecuta esta comprobación local con `--check-catalog-lock`.
+El diagnóstico distingue la falta de configuración de un fallo del callback.
+Se puede reemplazar un lock de borrador antes del primer despliegue si no
+protege registros durables que deban conservarse.
 El censo sigue siendo la evidencia de retirada para cada ámbito.
 
 Si falta la definición de una entrega del chat, Oban aplaza hasta 15 s
@@ -2839,6 +2847,8 @@ de Jobs, resultados almacenados por referencia y copias de proveedor. Para Sessi
 incluye las referencias a las continuaciones vinculadas. El host resuelve
 el handle de cada almacén y proporciona los ámbitos de memoria y las
 referencias fuera del diario. Un cambio en la proyección invalida el cursor.
+Las entradas `{:conversation, id}` identifican los registros de aplicación
+de la familia que el host borra tras confirmar la limpieza del Store.
 
 1. El Store confirma una lápida `:closing` para el sujeto. Impide una
    nueva activación y un nuevo claim o turno. Las transiciones del dueño
@@ -3661,6 +3671,8 @@ permisos y continuación.
   Guarda revisión, modo Tasks y declaraciones en el orden de descubrimiento.
   El SHA-256 cubre los campos sin el propio digest. Arranca sin IO de
   transporte. `reconnect/1` coteja la revisión y un listado fresco.
+  Con `:connect_on_start`, el hijo supervisado ejecuta esa comprobación
+  como parte del arranque y cierra el cliente si falla.
   Antes de servir llamadas exige la comprobación de la vista actual.
   `:reject` rechaza el catálogo si difiere. `:serve_pinned` mantiene el texto
   revisado y retira declaraciones ausentes o con otro esquema o anotación.
@@ -3864,6 +3876,34 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-27 — Adopción de MCP, presupuesto y continuaciones (ola 32)
+
+El ensayo de adopción encontró un error de callback enmascarado por el
+mensaje de configuración del lock. La tarea candidata distingue validación
+del objetivo, retorno inválido y excepción. Muestra el tipo y el mensaje
+sin expandir argumentos ni traza. Para iterar antes del primer despliegue
+basta borrar un lock de borrador. El refresco normal conserva las versiones
+protegidas.
+
+`:connect_on_start` verifica una conexión MCP fijada durante cada arranque
+supervisado. La misma configuración fijada reproduce la definición sin
+transporte para la tarea del lock. TestModel liquida cada estimación
+completa declarada en `:usage` o en la respuesta explícita.
+
+El barrido de un temporizador confirma una mutación y puede iniciar una
+entrega. `:applied` cuenta el CAS nuevo. `:woken`, `:left` y `:rejected`
+cuentan el desenlace de la entrega cuando se intenta. Actualiza dashboards
+que sumaban los contadores como categorías excluyentes. El replay sigue
+contando solo como `:replayed`.
+
+`deftool/3` añade los controles candidatos `:effect` y `:requires_deferral`.
+Para texto se indica el valor explícito `:text`. El patrón de permisos
+por importe usa un enum con validación contra el umbral en la tool.
+Los comparadores numéricos quedan para 3.x. Las regresiones cubren bloqueo
+de versiones, inicio MCP y deriva, coste estimado, control de despacho y
+el CAS de timer y su entrega en ETS y PostgreSQL. Se conserva el formato 1.
+[Migración](../guides/migration.md#update-adoption-checks-and-fixtures)
 
 ### 2026-11-27 — Correcciones de QA-w31a
 

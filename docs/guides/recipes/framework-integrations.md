@@ -66,6 +66,59 @@ newly created chats. `MyApp.Chat.get!(scope, id)` checks ownership again on open
 [Snapshot headers](../durability-and-approvals.md#browse-conversation-headers)
 cover chats persisted in snapshot mode.
 
+### Use a pinned MCP client in the generated chat
+
+Use the endpoint options and binding from [Pin an MCP tool catalogue](../mcp.md#pin-an-mcp-tool-catalogue).
+For example, point `:exagent_mcp_lock` at `{MyApp.KB, :connection_options, []}`
+under `"kb"` and run `mix exagent.mcp.lock kb`. Add these functions alongside
+`connection_options/0` in `MyApp.KB`.
+
+```elixir
+alias ExAgent.MCP.Client
+
+def pinned_options do
+  path = Application.app_dir(:my_app, "priv/exagent/mcp/kb.lock.json")
+  Keyword.put(connection_options(), :pinned, File.read!(path))
+end
+
+def tools("catalog-lock") do
+  {:ok, client} = Client.start_link(pinned_options())
+
+  try do
+    tools!(client)
+  after
+    Client.close(client)
+  end
+end
+
+def tools(_namespace), do: tools!(__MODULE__)
+
+defp tools!(client) do
+  {:ok, tools} = Client.tools(client)
+  tools
+end
+```
+
+Start the client before Conversations and Oban. The candidate
+`:connect_on_start` option verifies the peer against the lock before the
+child's startup succeeds. The default drift policy rejects changes.
+
+```elixir
+{ExAgent.MCP.Client,
+ [name: MyApp.KB, connect_on_start: true] ++ MyApp.KB.pinned_options()}
+```
+
+In `MyApp.Agents.Chat.agent(namespace)`, append `MyApp.KB.tools(namespace)` to
+the existing `:tools` list. LiveView and the recovery and resume path then
+build the same definition from the supervised client. The generated
+`catalog_lock/0` uses the reserved `"catalog-lock"` namespace. Its temporary
+client reads the same lock and binding with the host stopped and closes
+after discovery. Run `mix exagent.catalog.lock` to record the definition.
+For a transport invalidation in a running client, use `Client.reconnect/1`
+to verify it again. If the client process is replaced, stop affected owners
+with `Conversations.stop/3` and reopen them to rebuild their callbacks.
+[Deploy with open continuations](../durability-and-approvals.md#deploy-with-open-continuations)
+
 ### Deploy three replicas
 
 Point all three replicas at the same PostgreSQL database and ExAgent tables.

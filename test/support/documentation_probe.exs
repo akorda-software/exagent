@@ -190,7 +190,10 @@ defmodule DocumentationProbe do
 
     rules = File.read!(Path.join(@root, "usage-rules.md"))
     assert rules =~ "Server.ack_events/4"
-    assert rules =~ "migration 4"
+    assert rules =~ "mix exagent.upgrade"
+    assert rules =~ "ExAgent.Migration"
+    assert rules =~ "includes C7 run headers, keyed turn receipts and segmented snapshots"
+    refute rules =~ "Store migration"
   end
 
   test "welcome and getting-started preserve results and stateful model progress" do

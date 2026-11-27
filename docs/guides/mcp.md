@@ -663,6 +663,9 @@ Construction and `tools/1` work offline with the transport options above.
 declarations. Preserve the original transport, endpoint, principal and
 result options when computing durable references. The lock supplies the
 protocol revision and Tasks mode. An explicit setting must match the lock.
+For a supervised `{Client, opts}` child, set candidate
+`connect_on_start: true` to verify the peer each time the child starts.
+[Use a pinned MCP client in the generated chat](recipes/framework-integrations.md#use-a-pinned-mcp-client-in-the-generated-chat)
 
 On first connection or an explicit refresh, `reconnect/1` compares a fresh
 catalogue. It returns `:ok` on a match. When declarations differ, the result

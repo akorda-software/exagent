@@ -9,6 +9,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- The catalogue lock task reports callback failures with their exception
+  type and message. The deployment guide covers replacing a draft lock
+  before the first deployment. A supervised pinned MCP client can verify
+  its peer on startup with candidate `:connect_on_start`.
+  `Recovery.sweep/2` counts an applied timer independently of delivery
+  through `:on_ready`. Candidate `deftool/3` accepts `:effect` and
+  `:requires_deferral`. A nil output points to `:text` or an output schema.
+  The guides show TestModel spend settlement, timed reminders and erasure
+  of host records for a conversation family.
+  [Migration](guides/migration.md#update-adoption-checks-and-fixtures)
+
 - Recovery authorizes an expired claim from the journal it already checked
   against the candidate page. PostgreSQL can reuse the indexed page
   statement while sampling the database clock on each execution. The Store

@@ -51,6 +51,15 @@ defmodule ExAgent.Mix.CatalogLock do
   def action(:target),
     do: "Configure :exagent_catalog_lock with an MFA returning {active_reference, catalog}."
 
+  def action(:invalid_target),
+    do: "Set :exagent_catalog_lock to an exported {module, function, args} callback."
+
+  def action(:invalid_callback_result),
+    do: "The catalog lock callback must return {active_reference, %ExAgent.Catalog{}}."
+
+  def action({:callback_failed, type, message}),
+    do: "The catalog lock callback failed (#{inspect(type)}): #{message}"
+
   def action(:req_llm),
     do: "Check the local ReqLLM configuration and compile its dependencies before retrying."
 
@@ -94,20 +103,67 @@ defmodule ExAgent.Mix.CatalogLock do
   defp unpinned_mcp_tool?(_), do: false
 
   defp target(app) do
-    with {module, function, args} <- Application.get_env(app, :exagent_catalog_lock),
-         true <- is_atom(module) and is_atom(function) and is_list(args),
-         true <-
-           Code.ensure_loaded?(module) and function_exported?(module, function, length(args)),
+    with {:ok, mfa} <- Application.fetch_env(app, :exagent_catalog_lock),
+         {:ok, {module, function, args}} <- configured_callback(mfa),
          :ok <- start_req_llm(),
-         {ref, %Catalog{} = catalog} <- apply(module, function, args),
+         {:ok, {ref, %Catalog{} = catalog}} <- invoke_callback(module, function, args),
          true <- Record.reference?(ref) do
       {:ok, ref, catalog}
     else
-      {:error, :req_llm} = error -> error
-      _ -> {:error, :target}
+      :error -> {:error, :target}
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_callback_result}
     end
+  end
+
+  defp configured_callback({module, function, args} = mfa)
+       when is_atom(module) and is_atom(function) and is_list(args) do
+    if not List.improper?(args) and Code.ensure_loaded?(module) and
+         function_exported?(module, function, length(args)) do
+      {:ok, mfa}
+    else
+      {:error, :invalid_target}
+    end
+  end
+
+  defp configured_callback(_), do: {:error, :invalid_target}
+
+  defp invoke_callback(module, function, args) do
+    {:ok, apply(module, function, args)}
   rescue
-    _ -> {:error, :target}
+    error ->
+      message = redact_argument_strings(callback_message(error), args)
+      {:error, {:callback_failed, error.__struct__, message}}
+  catch
+    :exit, _ -> {:error, {:callback_failed, :exit, "the callback exited"}}
+    :throw, _ -> {:error, {:callback_failed, :throw, "the callback threw a value"}}
+  end
+
+  # Avoid blame and stack entries. Some standard messages inspect the rejected term.
+  defp callback_message(%FunctionClauseError{} = error),
+    do: Exception.message(%{error | args: nil, clauses: nil})
+
+  defp callback_message(%BadArityError{}), do: "a function was called with the wrong arity"
+
+  defp callback_message(%KeyError{} = error),
+    do: Exception.message(%{error | key: :redacted, term: nil})
+
+  defp callback_message(%Protocol.UndefinedError{} = error),
+    do: Exception.message(%{error | value: :redacted})
+
+  defp callback_message(%{term: _} = error),
+    do: Exception.message(%{error | term: :redacted})
+
+  defp callback_message(error), do: Exception.message(error)
+
+  defp redact_argument_strings(message, args) do
+    strings =
+      for arg <- args, is_binary(arg) and arg != "", pattern <- [arg, inspect(arg)], do: pattern
+
+    case strings do
+      [] -> message
+      values -> :binary.replace(message, values, "[redacted]", [:global])
+    end
   end
 
   defp start_req_llm do

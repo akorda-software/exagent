@@ -55,6 +55,8 @@ defmodule ExAgent.ConfigurationBoundaryTest do
           {[output_type: :text], "unknown or duplicate ExAgent.new options: [:output_type]"},
           {[output_mode: :native], "option :output_mode: expected :tool for text output"},
           {[output: NotASchema], "option :output: expected :text or an Ecto schema module"},
+          {[output: nil], "option :output: expected :text for plain text"},
+          {[output: nil, output_mode: :native], "option :output: expected :text for plain text"},
           {[max_payload_bytes: 0], "option :max_payload_bytes: expected an integer from 1"},
           {[usage_limits: %ExAgent.UsageLimits{request_limit: -1}],
            "option :usage_limits: expected a valid :request_limit"},

@@ -233,6 +233,73 @@ defmodule ExAgent.MCP.SnapshotTest do
     assert {:error, :mcp_catalogue_unverified} = Client.call_tool(wrong, "echo", %{})
   end
 
+  test "a supervised pinned stdio client verifies on startup and after child restart" do
+    tool = spec("echo", "Reviewed", "string")
+    {:ok, live} = Client.start_link(transport: stdio(@legacy, [tool]))
+    assert {:ok, bytes} = Client.snapshot(live)
+    assert :ok = Client.close(live)
+    assert_received {:stdio_initialize, @legacy}
+
+    opts = [
+      name: __MODULE__.Pinned,
+      pinned: bytes,
+      transport: stdio(@legacy, [tool]),
+      connect_on_start: true
+    ]
+
+    start_supervised!({Client, opts})
+    assert_received {:stdio_initialize, @legacy}
+    assert {:ok, [echo]} = Client.tools(__MODULE__.Pinned)
+    assert {:ok, "ready"} = echo.call.(%{"value" => "ready"})
+
+    stop_supervised!(Client)
+    assert {:error, :unavailable} = echo.call.(%{"value" => "closed"})
+    start_supervised!({Client, opts})
+    assert_received {:stdio_initialize, @legacy}
+
+    assert {:ok, "restarted"} =
+             Client.call_tool(__MODULE__.Pinned, "echo", %{"value" => "restarted"})
+  end
+
+  test "pinned startup rejects drift without leaving a registered client" do
+    tool = spec("echo", "Reviewed", "string")
+    {:ok, live} = Client.start_link(transport: stdio(@legacy, [tool]))
+    assert {:ok, bytes} = Client.snapshot(live)
+    assert :ok = Client.close(live)
+
+    opts = [
+      name: __MODULE__.Drift,
+      pinned: bytes,
+      transport: stdio(@legacy, [spec("echo", "Changed", "string")]),
+      connect_on_start: true
+    ]
+
+    assert {:error, {:mcp_catalogue_drift, %{changed: ["echo"]}}} = Client.start_link(opts)
+    assert Process.whereis(__MODULE__.Drift) == nil
+
+    assert {:ok, serve} = Client.start_link(Keyword.put(opts, :on_drift, :serve_pinned))
+    assert {:ok, [%{description: "Reviewed"}]} = Client.tools(serve)
+    assert {:ok, "confirmed"} = Client.call_tool(serve, "echo", %{"value" => "confirmed"})
+    assert :ok = Client.close(serve)
+  end
+
+  test "pinned HTTP startup closes an established session on verification failure" do
+    tool = spec("echo", "Reviewed", "string")
+    peer = start_supervised!({MCPHTTPServer, owner: self(), handler: handler([tool])})
+    opts = http_options(peer, @legacy)
+    {:ok, live} = Client.start_link(opts)
+    assert {:ok, bytes} = Client.snapshot(live)
+    assert :ok = Client.close(live)
+
+    assert :ok = MCPHTTPServer.handler(peer, handler([%{tool | "description" => "Changed"}]))
+
+    assert {:error, {:mcp_catalogue_drift, %{changed: ["echo"]}}} =
+             Client.start_link([pinned: bytes, connect_on_start: true] ++ opts)
+
+    assert %{method: "DELETE", headers: %{"mcp-session-id" => "fixture-session"}} =
+             List.last(MCPHTTPServer.journal(peer))
+  end
+
   test "a pinned stdio client exits when its parent dies during initialize" do
     {:ok, live} = Client.start_link(transport: stdio(@legacy, []))
     assert {:ok, bytes} = Client.snapshot(live)

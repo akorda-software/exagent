@@ -152,6 +152,31 @@ Existing Store records are readable at format level 1.
   and zero-width separators are rejected in rules and arguments.
   [Permission predicates](tools-and-output.md#match-permissions-against-tool-arguments)
 
+### Update adoption checks and fixtures
+
+`mix exagent.catalog.lock` distinguishes missing configuration, invalid
+callback output and callback failures. Its diagnostic gives the exception
+type and message, omitting stack frames and runtime argument dumps.
+[First deployment and lock refresh](#lock-durable-agent-definitions-before-deployment)
+
+A supervised pinned `MCP.Client` can use candidate `connect_on_start: true`
+to verify its catalogue during startup. Use the same reviewed lock and
+binding in the offline task and the live chat.
+[Generated chat recipe](recipes/framework-integrations.md#use-a-pinned-mcp-client-in-the-generated-chat)
+
+`Recovery.sweep/2` now counts a committed timer as `:applied` even when
+the same sweep calls `:on_ready`. Keep separate counters for fresh
+mutations and delivery outcomes (`:woken`, `:left` and `:rejected`).
+The telemetry event for the timer is `wake_timer` with status `:applied`.
+A receipt replay increments only `:replayed`.
+
+Use the candidate `deftool/3` options `:effect` and `:requires_deferral`
+to set these fields in a typed declaration. For an optional output schema,
+use `output: schema || :text` with the default output mode.
+Attach a complete estimated cost to TestModel's generated or scripted
+replies when exercising a spend budget.
+[TestModel settlement example](testing.md#settle-a-development-budget)
+
 ### Adopt the AG-UI encoder
 
 Use candidate `ExAgent.Chat.AGUI` to project an ordered root Server
@@ -1657,6 +1682,11 @@ the catalogue. The lock stores the active reference and a fingerprint of
 each protected agent and binding. The active reference includes turn
 permissions. A restored run uses the permission floor saved in C7 and
 the host's current permissions.
+
+If the lock contains only draft definitions from before your first
+deployment, and no durable runs or queued jobs you intend to keep use
+them, delete `priv/exagent/catalog.lock` and rerun
+`mix exagent.catalog.lock` to record the new draft.
 
 When the active reference changes, keep the original definition under its
 old reference and rerun `mix exagent.catalog.lock`. Run the generated test

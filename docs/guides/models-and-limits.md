@@ -1811,6 +1811,14 @@ A full estimate may differ from the invoice, and an attempt can cost more
 than its quote. Set the quote for the amount you intend to reserve.
 Use `usage_limits:` for retrospective execution-tree thresholds.
 
+For a development chat on `%ExAgent.Models.Test{}`, set
+`usage: ExAgent.Message.Usage.with_estimated_cost(nil, 1)` for generated
+replies or attach that `%Usage{}` to each explicit scripted response.
+A complete one-cent estimate settles a two-cent reservation with
+`charged_cents: 1` and `held_cents: 0` on a fresh account after one request.
+The default unknown usage leaves the reservation held.
+[TestModel settlement example](testing.md#settle-a-development-budget)
+
 ### Read the spend ledger
 
 Call `Budget.balance(budget, [])` to read the current window from PostgreSQL

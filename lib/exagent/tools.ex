@@ -45,18 +45,31 @@ defmodule ExAgent.Tools do
       input, or `{:error, reason}` for a failure that ends the run.
   """
 
-  alias ExAgent.{Schema, Tool}
+  alias ExAgent.{Options, Schema, Tool}
+
+  @deftool_options [:effect, :requires_deferral]
 
   defmacro __using__(_opts) do
     quote do
-      import ExAgent.Tools, only: [deftool: 2, tool_plain: 2]
+      import ExAgent.Tools, only: [deftool: 2, deftool: 3, tool_plain: 2]
       Module.register_attribute(__MODULE__, :exagent_tools, accumulate: true)
       @before_compile ExAgent.Tools
     end
   end
 
   @doc "Define a tool that receives the `RunContext` as its first argument."
-  defmacro deftool(head, do: body) do
+  defmacro deftool(head, do: body), do: define_context_tool(head, [], body)
+
+  @doc stability: :candidate
+  @doc validated_options: {@deftool_options, []}
+  @doc """
+  Define a context-aware tool with execution controls. Pass `effect: :read`
+  for a read-only tool or `effect: :write` (the default) for a write.
+  Pass `requires_deferral: true` for a tool that needs an inbox for its result.
+  """
+  defmacro deftool(head, opts, do: body), do: define_context_tool(head, opts, body)
+
+  defp define_context_tool(head, opts, body) do
     {name, arg_asts, guard} = normalize_head(head)
 
     case arg_asts do
@@ -66,7 +79,7 @@ defmodule ExAgent.Tools do
       [ctx_ast | param_asts] ->
         {ctx_var, _schema_param} = extract_arg(ctx_ast)
         params = Enum.map(param_asts, &extract_arg/1)
-        build_tool(name, ctx_var, params, guard, body)
+        build_tool(name, ctx_var, params, guard, opts, body)
     end
   end
 
@@ -74,11 +87,11 @@ defmodule ExAgent.Tools do
   defmacro tool_plain(head, do: body) do
     {name, arg_asts, guard} = normalize_head(head)
     params = Enum.map(arg_asts, &extract_arg/1)
-    build_tool(name, nil, params, guard, body)
+    build_tool(name, nil, params, guard, [], body)
   end
 
   @doc false
-  defp build_tool(name, ctx_var, params, guard, body) do
+  defp build_tool(name, ctx_var, params, guard, opts, body) do
     {param_vars, schema_params} = Enum.unzip(params)
     schema = Schema.object_schema(schema_params)
     param_names = Enum.map(schema_params, &elem(&1, 0))
@@ -103,7 +116,11 @@ defmodule ExAgent.Tools do
     }
 
     quote do
-      @exagent_tools ExAgent.Tools.capture_description(__MODULE__, unquote(Macro.escape(meta)))
+      @exagent_tools ExAgent.Tools.capture_description(
+                       __MODULE__,
+                       unquote(Macro.escape(meta)),
+                       unquote(opts)
+                     )
 
       def unquote(head) do
         unquote(body)
@@ -112,7 +129,11 @@ defmodule ExAgent.Tools do
   end
 
   @doc false
-  def capture_description(mod, meta) do
+  def capture_description(mod, meta, opts) do
+    opts = Options.validate!(opts, "deftool", @deftool_options)
+    _ = Tool.new(opts)
+    meta = Map.put(meta, :options, opts)
+
     case Module.get_attribute(mod, :doc) do
       {_line, text} when is_binary(text) ->
         Map.put(meta, :description, String.trim(text))
@@ -154,7 +175,7 @@ defmodule ExAgent.Tools do
   @doc false
   @spec build(module(), map()) :: Tool.t()
   def build(mod, meta) do
-    %Tool{
+    tool = %Tool{
       name: meta.name,
       description:
         Map.get_lazy(meta, :description, fn -> fetch_doc(mod, meta.function, meta.arity) end),
@@ -163,6 +184,8 @@ defmodule ExAgent.Tools do
       call: build_call(mod, meta.function, meta.args, meta.takes_ctx),
       max_retries: 1
     }
+
+    struct!(tool, Map.get(meta, :options, []))
   end
 
   defp fetch_doc(mod, name, arity) do

@@ -18,6 +18,67 @@ defmodule ExAgent.Mix.CatalogLockTest do
   end
 
   @tag :tmp_dir
+  test "the catalog task distinguishes a missing target from a raising callback", %{tmp_dir: dir} do
+    path = "priv/exagent/catalog.lock"
+    private = "private-mfa-argument"
+    {ref, _, _} = item = entry("first")
+    select(ref, [item])
+
+    File.cd!(dir, fn ->
+      assert {:ok, ^ref} = CatalogLock.write(:exagent, path)
+      original = File.read!(path)
+
+      Application.delete_env(:exagent, :exagent_catalog_lock)
+
+      assert_raise Mix.Error, ~r/Configure :exagent_catalog_lock/, fn ->
+        Mix.Tasks.Exagent.Catalog.Lock.run(["--check"])
+      end
+
+      Application.put_env(:exagent, :exagent_catalog_lock, {__MODULE__, :raise_target, [private]})
+
+      error =
+        assert_raise Mix.Error,
+                     ~r/callback failed \(ArgumentError\): missing catalog fixture/,
+                     fn ->
+                       Mix.Tasks.Exagent.Catalog.Lock.run(["--check"])
+                     end
+
+      refute error.message =~ private
+
+      for callback <- [:guarded_target, :unmatched_target] do
+        Application.put_env(:exagent, :exagent_catalog_lock, {__MODULE__, callback, [private]})
+        assert {:error, reason} = CatalogLock.write(:exagent, path)
+        action = CatalogLock.action(reason)
+        assert action =~ "callback failed"
+        refute action =~ private
+      end
+
+      assert File.read!(path) == original
+    end)
+  end
+
+  @tag :tmp_dir
+  test "before first deployment, deleting the initial lock allows recording a changed draft", %{
+    tmp_dir: dir
+  } do
+    path = Path.join(dir, "catalog.lock")
+    {first_ref, _, _} = first = entry("first draft")
+    {final_ref, _, _} = final = entry("deployment draft")
+    select(first_ref, [first])
+    assert {:ok, ^first_ref} = CatalogLock.write(:exagent, path)
+
+    select(final_ref, [final])
+    assert {:error, {:missing_version, ^first_ref}} = CatalogLock.write(:exagent, path)
+    File.rm!(path)
+
+    assert {:ok, ^final_ref} = CatalogLock.write(:exagent, path)
+    assert {:ok, ^final_ref} = CatalogLock.check(:exagent, path)
+
+    assert %{"entries" => [%{"reference" => ^final_ref}]} =
+             path |> File.read!() |> Jason.decode!()
+  end
+
+  @tag :tmp_dir
   test "a missing or relabeled definition cannot pass the gate or replace the lock", %{
     tmp_dir: dir
   } do
@@ -175,6 +236,14 @@ defmodule ExAgent.Mix.CatalogLockTest do
   end
 
   def target(ref, entries), do: {ref, Catalog.new(entries)}
+  def raise_target(private), do: raise(ArgumentError, "missing catalog fixture #{private}")
+  def guarded_target(:available), do: nil
+
+  def unmatched_target(private) do
+    {:ok, target} = private
+    target
+  end
+
   def dump(_), do: {:ok, %{}}
   def load(model, _), do: {:ok, model}
 

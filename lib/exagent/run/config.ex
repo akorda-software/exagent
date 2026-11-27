@@ -259,6 +259,9 @@ defmodule ExAgent.Run.Config do
     opts
   end
 
+  defp output!(nil, _mode),
+    do: Options.invalid!(@definition, :output, ":text for plain text or an output schema")
+
   defp output!(_output, :tool), do: :ok
 
   defp output!(:text, mode) when mode in [:native, :prompted],

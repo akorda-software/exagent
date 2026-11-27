@@ -95,6 +95,59 @@ defmodule ExAgent.ToolsTest do
     assert_raise FunctionClauseError, fn -> tool.call.(ctx, %{"value" => 4}) end
   end
 
+  test "deftool options preserve the typed function and declare execution controls" do
+    [{module, _}] =
+      Code.compile_string("""
+      defmodule #{inspect(__MODULE__)}.DeclaredTools do
+        use ExAgent.Tools
+
+        @doc "Read an inventory level."
+        deftool stock(ctx, sku :: String.t()), effect: :read do
+          Map.fetch!(ctx.deps, sku)
+        end
+
+        deftool wait(_ctx), requires_deferral: true do
+          {:defer, %{}}
+        end
+      end
+      """)
+
+    assert [
+             %Tool{name: "stock", description: "Read an inventory level.", effect: :read} = read,
+             %Tool{name: "wait", effect: :write, requires_deferral: true}
+           ] = module.tools()
+
+    assert read.requires_deferral == false
+    assert read.call.(%RunContext{deps: %{"sku" => 3}}, %{"sku" => "sku"}) == 3
+
+    tool_call = %Part.ToolCall{tool_name: "wait", tool_call_id: "wait", args: %{}}
+    model = %ExAgent.Models.Test{script: [{:tool_calls, [tool_call]}]}
+    agent = ExAgent.new(model: model, tools: module.tools())
+
+    assert {:error, %ExAgent.RunError{reason: {:tool_requires_deferral, "wait"}}} =
+             ExAgent.run(agent, "wait")
+  end
+
+  test "deftool rejects invalid execution options while compiling" do
+    for {opts, expectation} <- [
+          {"effect: :external", ~r/invalid Tool option :effect/},
+          {"requires_deferral: :yes", ~r/invalid Tool option :requires_deferral/},
+          {"effect: :read, effect: :write", ~r/unknown or duplicate deftool options/},
+          {"unknown_option: true", ~r/unknown or duplicate deftool options/}
+        ] do
+      assert_raise ArgumentError, expectation, fn ->
+        Code.compile_string("""
+        defmodule #{inspect(__MODULE__)}.InvalidDeclaration do
+          use ExAgent.Tools
+          deftool read(_ctx), #{opts} do
+            :ok
+          end
+        end
+        """)
+      end
+    end
+  end
+
   defmodule ContextTools do
     use ExAgent.Tools
 

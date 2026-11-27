@@ -14,6 +14,7 @@ upgrading an application from 2.x or 1.x.
 | Select a model, provider route and budget | [Models and limits](models-and-limits.md) |
 | Keep conversation history and stream UI updates | [Runtime and events](runtime-and-events.md) |
 | Persist state, approve a tool and resume work | [Durability and approvals](durability-and-approvals.md) |
+| Erase a conversation, its branches and associated records | [Erase a conversation](durability-and-approvals.md#erase-a-conversation-and-its-branches) |
 | Remember users and progress across sessions | [Long-term memory](memory.md) |
 | Coordinate participants, delegate or run a workflow | [Coordination](coordination.md) |
 | Write deterministic tests and measure quality with evals | [Testing](testing.md) |

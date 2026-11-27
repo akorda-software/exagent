@@ -108,7 +108,7 @@ defmodule ExAgent.MCP.Client do
   )c
   @stdio_spawn_errors [:badarg, :eacces, :emfile, :enoent, :enomem, :enotdir, :system_limit]
 
-  @common_options ~w(name transport timeout max_pending max_frame_bytes continuation_binding image_tools trace pinned on_drift)a
+  @common_options ~w(name transport timeout max_pending max_frame_bytes continuation_binding image_tools trace pinned on_drift connect_on_start)a
   @stdio_options @common_options ++ ~w(command args env environment_policy cd)a
   @stdio_required [:command]
   @http_required [:url, :finch]
@@ -167,7 +167,7 @@ defmodule ExAgent.MCP.Client do
          streamable_http: {{@common_options, HTTP}, @http_required},
          streamable_http_with_headers_provider: {{@common_options, HTTP}, @http_provider_required}
        ],
-       candidate_options: [:tasks, :pinned, :on_drift]
+       candidate_options: [:tasks, :pinned, :on_drift, :connect_on_start]
   @doc """
   Start the client and negotiate its revision. Stdio spawns a server and
   initializes it. HTTP uses the header provider or the supplied application-owned
@@ -195,8 +195,14 @@ defmodule ExAgent.MCP.Client do
       See `ExAgent.MCP.Client.Tasks`.
     * `:pinned` — candidate canonical JSON bytes from `snapshot/1`. Build the
       tool declarations without connecting or spawning a subprocess. Supply
-      the normal transport options and call `reconnect/1` to enable execution.
-      The snapshot fixes the revision and Tasks mode.
+      the normal transport options to enable execution. The snapshot fixes
+      the revision and Tasks mode.
+    * `:connect_on_start` — candidate boolean with `:pinned` (default `false`).
+      Connect and verify the lock before returning from `start_link/1`.
+      With `:reject`, drift fails startup. With `:serve_pinned`, only tools
+      allowed by that policy are available and drift emits telemetry.
+      Use this option in a supervisor child to verify on each start. With the
+      default, call `reconnect/1` when ready to enable execution.
     * `:on_drift` — candidate policy for pinned clients. The default `:reject`
       rejects the catalogue. `:serve_pinned` permits matching declarations
       and description-only changes. Added, removed and incompatible tools
@@ -308,25 +314,24 @@ defmodule ExAgent.MCP.Client do
     trace = if opts[:trace], do: Trace.capture()
 
     with {:ok, client} <- GenServer.start_link(__MODULE__, {opts, trace, pin}, name: name) do
-      if opts[:transport] == :streamable_http and is_nil(pin),
-        do: initialize_http(client),
+      if opts[:connect_on_start] == true or (opts[:transport] == :streamable_http and is_nil(pin)),
+        do: connect_at_start(client),
         else: {:ok, client}
     end
   end
 
-  defp initialize_http(client) do
+  defp connect_at_start(client) do
     case reconnect(client) do
       :ok ->
+        {:ok, client}
+
+      {:ok, {:mcp_catalogue_drift, _}} ->
         {:ok, client}
 
       {:error, reason} ->
         # The first handshake reports its startup cause. Later commands expose
         # uncertainty with respect to an already running client.
-        try do
-          GenServer.stop(client, :normal)
-        catch
-          :exit, _ -> :ok
-        end
+        _ = close(client)
 
         case reason do
           {:result_unconfirmed, cause} -> {:error, cause}
@@ -377,6 +382,14 @@ defmodule ExAgent.MCP.Client do
       "MCP.Client",
       :on_drift,
       ":reject or :serve_pinned with :pinned"
+    )
+
+    ExAgent.Options.check!(
+      is_boolean(Keyword.get(opts, :connect_on_start, false)) and
+        (Keyword.has_key?(opts, :pinned) or not Keyword.has_key?(opts, :connect_on_start)),
+      "MCP.Client",
+      :connect_on_start,
+      "a boolean with :pinned"
     )
 
     case Keyword.fetch(opts, :pinned) do
