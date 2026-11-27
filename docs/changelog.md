@@ -9,6 +9,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- Candidate `Tool.CodeMode` checks the entire program against the current
+  tool offer before dispatch and refuses tools that require durable
+  deferrals. Intermediate values needed by bindings share the effective
+  tool-return byte cap. Nested events, telemetry and spans correlate every
+  admitted call with its program, step and declared effect. Use ordinary
+  tool rounds for persisted approvals and recovery.
+  [Migration](guides/migration.md#set-tool-heap-thresholds-and-adopt-code-mode)
+
 - `mix exagent.upgrade` pins rollback to the prior unified version found in
   the selected Repo's migration files. An upgrade from 2.x rolls back to 0
   and preserves the legacy tables. Check the pin in any pending migration

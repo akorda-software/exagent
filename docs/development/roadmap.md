@@ -145,8 +145,8 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   programa a la entrada. El umbral opcional `Tool.max_heap_bytes` cubre
   las tareas ordinarias y durables. Tests de permisos, plazos y resultados
   retenidos, con matriz de acuses en ETS y PostgreSQL privado.
-  Quedan la cualificación de proveedores para el programa y el diario
-  necesario para las lecturas durables.
+  La ola 36 conserva la capacidad candidata y documenta la ruta durable
+  mediante llamadas ordinarias y conciliación.
   [Guía](../guides/tools-and-output.md#chain-tools-in-a-program)
 
 - **Estabilidad de la API (ola 25, punto 2).** §3, la guía de soporte y
@@ -933,6 +933,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 | Unidad | Estado |
 |---|---|
+| Ola 36 · Programas acotados de tools (RECAP-w34 §2.3) | Candidato implementado. Comprueba la oferta directa, limita los valores para bindings futuros y correlaciona efectos en stream, eventos, Telemetry y OTel. ETS y PostgreSQL 17.4 inline y segmentado verifican el rechazo C7 y una cadena ordinaria que reanuda tras conciliar una escritura incierta. [Diseño](../architecture/design.md#2026-11-27--programas-acotados-de-tools-ola-36) · [Guía](../guides/tools-and-output.md#chain-tools-in-a-program) |
 | Ola 35 · Reversión generada y validación de configuración (RECAP-w34 R2, R6–R8) | Implementadas. El archivo que genera Igniter desde 2.3.0 revierte a 0 con PostgreSQL 17.4 y conserva Store y Memory. Las regresiones cubren el pin de v2 y v3, el nombre reservado desde v4, la ausencia real de IDNA y la validación y el registro de Maintenance. [Diseño](../architecture/design.md#2026-11-27--reversión-generada-y-validación-de-configuración-ola-35) |
 | Ola 35 · Pruebas del host y ejemplos del TAR (U2 de G4) | Implementado. Goldens de 145 líneas con auth y 141 sin auth. `gen-live` pasa 7 pruebas del host con auth y 6 sin auth, más 43 regresiones por variante, con PostgreSQL privado y fuentes del TAR. Se conservan los 33 casos originales con auth y los 32 sin auth. La garantía pasa de 25 a 16 llamadas candidatas. Hex enumera las recetas y el gate rechaza los scripts de auditoría y los ejemplos retirados. `bin/check --partitions 9` pasa con los mismos 4.146 casos ejecutados. [Diseño](../architecture/design.md#2026-11-27--pruebas-del-host-y-ejemplos-del-tar-ola-35) · [Migración](../guides/migration.md#update-a-generated-phoenix-chat) |
 | Ola 35 · División interna de Server (U7) | Implementada. El GenServer conserva el enrutado de mensajes y delega las operaciones en módulos internos. El archivo principal queda en 1.136 líneas. Compilación estricta, manifiesto regenerado idéntico y 452 focales con PostgreSQL 17.4. Pasan 4.146 casos en nueve particiones y una ronda de caos de clúster. [Diseño](../architecture/design.md#2026-11-27--división-interna-de-server-ola-35-u7) |

@@ -1,15 +1,16 @@
 defmodule ExAgent.Run.CodeMode do
   @moduledoc false
 
-  alias ExAgent.{ExecutionScope, Run, Tool}
+  alias ExAgent.{ExecutionScope, Retention, Run, Tool}
   alias ExAgent.Message.Part.{ToolCall, ToolReturn}
   alias ExAgent.Run.{Handoff, ToolBatch, ToolExecution}
   alias ExAgent.Tool.Identity
+  alias ExAgent.Tool.Search.Bridge
 
   def run(config, args, ctx, state, parent_call) do
     with {:ok, %{"calls" => steps}} <- Tool.JSON.normalize(args),
-         {:ok, program} <- prepare(steps, config, state) do
-      execute(program, %{}, ctx, state, call_ref(state, parent_call))
+         {:ok, program, last_uses} <- prepare(steps, config, state) do
+      execute(program, %{}, last_uses, ctx, state, call_ref(state, parent_call))
     else
       {:error, reason} -> {:tool_error, notice(reason)}
     end
@@ -19,79 +20,112 @@ defmodule ExAgent.Run.CodeMode do
   defp prepare(steps, config, state) do
     steps
     |> Enum.with_index()
-    |> Enum.reduce_while({:ok, []}, fn {%{"tool" => name, "args" => args} = step, index},
-                                       {:ok, acc} ->
+    |> Enum.reduce_while({:ok, [], %{}}, fn {%{"tool" => name, "args" => args} = step, index},
+                                            {:ok, acc, last_uses} ->
       bindings = Map.get(step, "bindings", %{})
 
-      cond do
-        name not in config.tools or not nested_tool?(name, state) ->
-          {:halt, {:error, {index, name, :unavailable_tool}}}
-
-        not valid_bindings?(bindings, args, index) ->
-          {:halt, {:error, {index, name, :invalid_binding}}}
-
-        true ->
-          {:cont, {:ok, [{index, name, args, bindings} | acc]}}
+      with {:ok, effect} <- step_effect(name, config, state),
+           {:ok, last_uses} <- check_bindings(bindings, args, index, last_uses) do
+        {:cont, {:ok, [{index, name, effect, args, bindings} | acc], last_uses}}
+      else
+        {:error, reason} -> {:halt, {:error, {index, name, reason}}}
       end
     end)
     |> case do
-      {:ok, steps} -> {:ok, Enum.reverse(steps)}
+      {:ok, steps, last_uses} -> {:ok, Enum.reverse(steps), last_uses}
       error -> error
     end
   end
 
-  defp nested_tool?(name, state) do
-    match?(
-      %Tool{
-        kind: :function,
-        result_mode: :json,
-        delegation: nil,
-        code_mode: nil,
-        requires_deferral: false
-      },
-      ToolExecution.find_tool(state, name)
-    ) and is_nil(Handoff.destination(state, name))
+  # The prepared map can also contain bridge-only tools. Look at the actual
+  # offer for this request before admitting any step in the program.
+  defp step_effect(name, config, state) do
+    with true <- name in config.tools,
+         %Tool{kind: :function, result_mode: :json, delegation: nil, code_mode: nil} = tool <-
+           Enum.find(state.params.function_tools, &(&1.name == name)),
+         nil <- Handoff.destination(state, name),
+         false <- Bridge.dispatcher?(name, state.capabilities) do
+      if tool.requires_deferral, do: {:error, :requires_deferral}, else: {:ok, tool.effect}
+    else
+      _ -> {:error, :unavailable_tool}
+    end
   end
 
-  defp valid_bindings?(bindings, args, index) when is_map(args) and is_map(bindings) do
-    Enum.all?(bindings, fn
-      {key, fields} when is_map(fields) and map_size(fields) > 0 ->
-        valid_bindings?(fields, Map.get(args, key, %{}), index)
-
-      {key, [call | path]} when is_integer(call) and call >= 0 and call < index ->
-        not Map.has_key?(args, key) and
-          Enum.all?(path, &(is_binary(&1) or (is_integer(&1) and &1 >= 0)))
-
-      _ ->
-        false
+  defp check_bindings(bindings, args, index, last_uses) when is_map(args) and is_map(bindings) do
+    Enum.reduce_while(bindings, {:ok, last_uses}, fn {key, binding}, {:ok, uses} ->
+      case check_binding(binding, key, args, index, uses) do
+        {:ok, uses} -> {:cont, {:ok, uses}}
+        error -> {:halt, error}
+      end
     end)
   end
 
-  defp valid_bindings?(_, _, _), do: false
+  defp check_bindings(_, _, _, _), do: {:error, :invalid_binding}
 
-  defp execute([{index, name, args, bindings} | later], results, ctx, state, program_ref) do
+  defp check_binding(fields, key, args, index, uses) when is_map(fields) and map_size(fields) > 0,
+    do: check_bindings(fields, Map.get(args, key, %{}), index, uses)
+
+  defp check_binding([call | path], key, args, index, uses)
+       when is_integer(call) and call >= 0 and call < index do
+    if not Map.has_key?(args, key) and
+         Enum.all?(path, &(is_binary(&1) or (is_integer(&1) and &1 >= 0))) do
+      {:ok, Map.put(uses, call, index)}
+    else
+      {:error, :invalid_binding}
+    end
+  end
+
+  defp check_binding(_, _, _, _, _), do: {:error, :invalid_binding}
+
+  defp execute(
+         [{index, name, effect, args, bindings} | later],
+         results,
+         last_uses,
+         ctx,
+         state,
+         program_ref
+       ) do
+    metadata = %{program_call_ref: program_ref, program_step: index + 1, effect: effect}
+
     with {:ok, args} <- bind(args, bindings, results),
          call = %ToolCall{tool_name: name, tool_call_id: Run.new_id("nested"), args: args},
-         observer = step_observer(state, program_ref, index + 1, call),
-         {:ok, value} <- invoke(call, ctx, state, observer) do
+         observer = step_observer(state, call, metadata),
+         {:ok, value} <- invoke(call, ctx, state, metadata, observer),
+         {:ok, results} <- keep_results(results, value, index, last_uses, state.tool_return_bytes) do
       case later do
         [] -> {:ok, value}
-        _ -> execute(later, Map.put(results, index, value), ctx, state, program_ref)
+        _ -> execute(later, results, last_uses, ctx, state, program_ref)
       end
     else
       {:error, reason} -> {:tool_error, notice({index, name, reason})}
       :error -> {:tool_error, notice({index, name, :missing_value})}
-      {:stop, status, reason} -> {:stop, status, reason, notice({index, name, :stopped})}
+      {:stop, status, reason, detail} -> {:stop, status, reason, notice({index, name, detail})}
     end
   end
 
-  defp invoke(call, ctx, state, observer) do
-    case ToolBatch.run_nested(call, ctx, state, observer) do
+  # Only results needed by future bindings contribute to the retained buffer.
+  defp keep_results(results, value, index, last_uses, limit) do
+    results = Map.reject(results, fn {source, _} -> last_uses[source] == index end)
+
+    if Map.has_key?(last_uses, index) do
+      retained = Map.put(results, index, value)
+
+      case Retention.check(retained, limit, :tool_program) do
+        :ok -> {:ok, retained}
+        {:error, reason} -> {:stop, :failed, reason, :binding_limit}
+      end
+    else
+      {:ok, results}
+    end
+  end
+
+  defp invoke(call, ctx, state, metadata, observer) do
+    case ToolBatch.run_nested(call, ctx, state, metadata, observer) do
       {:ok, %ToolReturn{status: status}, true, _reason} ->
         {:error, {:status, status}}
 
       {:ok, %ToolReturn{status: status}, false, reason} when not is_nil(reason) ->
-        {:stop, status, reason}
+        {:stop, status, reason, :stopped}
 
       {:ok, %ToolReturn{status: :succeeded, content_withheld: false, payload_omitted: nil} = part,
        false, nil} ->
@@ -111,16 +145,15 @@ defmodule ExAgent.Run.CodeMode do
         {:error, {:status, status}}
 
       {:error, reason} ->
-        {:stop, :not_executed, reason}
+        {:stop, :not_executed, reason, :stopped}
     end
   end
 
   # Record the raw confirmation before any fallible result hook can run.
   # The scope owns this evidence and outlives the capped program task.
-  defp step_observer(state, program_ref, step, call) do
+  defp step_observer(state, call, %{program_call_ref: program_ref, program_step: step} = metadata) do
     scope = state.execution_scope
     key = {__MODULE__, program_ref}
-    effect = ToolExecution.find_tool(state, call.tool_name).effect
     ref = call_ref(state, call)
 
     fn
@@ -129,7 +162,7 @@ defmodule ExAgent.Run.CodeMode do
           program_call_ref: program_ref,
           step: step,
           call_ref: ref,
-          effect: effect,
+          effect: metadata.effect,
           status: status
         }
 
@@ -198,6 +231,8 @@ defmodule ExAgent.Run.CodeMode do
 
   defp notice(:unavailable_tool), do: "The tool is unavailable for nested calls."
 
+  defp notice(:requires_deferral), do: "The tool requires a durable deferral."
+
   defp notice(:invalid_binding),
     do: "A binding must name an earlier call, an optional JSON path and an unset argument."
 
@@ -217,6 +252,9 @@ defmodule ExAgent.Run.CodeMode do
 
   defp notice(:omitted),
     do: "The nested result exceeded retention. Earlier calls may have completed."
+
+  defp notice(:binding_limit),
+    do: "The call completed and the results needed for later bindings exceeded retention."
 
   defp notice(:stopped),
     do: "The runtime stopped the nested call. Earlier calls may have completed."

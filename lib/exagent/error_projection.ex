@@ -160,6 +160,7 @@ defmodule ExAgent.ErrorProjection do
        when boundary in [
               :response,
               :tool_return,
+              :tool_program,
               :usage,
               :history,
               :input,

@@ -35,7 +35,7 @@ defmodule ExAgent.Telemetry do
 
   @moduledoc stability: :stable
   @moduledoc error_types: [@other_error_type | @error_types],
-             candidate_variants: [:genai_attempt_metadata],
+             candidate_variants: [:genai_attempt_metadata, :tool_program_step_metadata],
              candidate_errors: ~w(definition_unavailable definition_incompatible
                                   continuation_adoption_required continuation_adoption_blocked
                                   format_level_required unsupported_store_format)
@@ -140,6 +140,8 @@ defmodule ExAgent.Telemetry do
       When the worker returns its elapsed time, `:duration_measured` is true.
       If it exits without reporting a duration, the value covers the whole tool
       batch, including other calls, and `:duration_measured` is false.
+      For a nested candidate `Tool.CodeMode` step, metadata also includes
+      `:program_call_ref`, the one-based `:program_step` and `:effect`.
     * `[:exagent, :guardrail, :tripped]` counts a policy decision with
       `%{count: 1}` and metadata `name, stage, run_id, root_run_id, attempt_id`.
     * `[:exagent, :output, :partial]` counts structured stream previews with

@@ -1,7 +1,7 @@
 defmodule ExAgent.RunError do
   @moduledoc stability: :stable
   @moduledoc candidate_fields: [:confirmed_program_steps],
-             candidate_variants: [:shared_spend_budget_errors]
+             candidate_variants: [:shared_spend_budget_errors, :tool_program_retention]
   @moduledoc """
   An operational run failure with the last confirmed execution state.
 
@@ -88,6 +88,8 @@ defmodule ExAgent.RunError do
   the nested outcomes observed before the failure. Each entry includes the
   one-based step, the program and nested call references, the declared effect
   and the observed status. Arguments and results stay out of this evidence.
+  A live program whose retained binding results exceed the effective tool
+  return cap fails with `{:retention_limit_exceeded, %{boundary: :tool_program, bytes: bytes, limit: limit}}`.
   A capped tool task terminated by the VM reports
   `{:tool_execution_failed, name, {:exit, :killed}}`. The ordinary admission
   and receipt rules still determine the tool status.

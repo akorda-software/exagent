@@ -84,6 +84,9 @@ defmodule ExAgent.Tool.Search.Bridge do
 
   defp offered?(tools), do: Enum.any?(tools, &(&1.name == @call))
 
+  def dispatcher?(name, capabilities),
+    do: name == @call and not is_nil(configuration(capabilities))
+
   defp resolve_part(%Part.ToolCall{tool_name: @call, kind: :function} = call, names) do
     with {:ok, args} <- Part.ToolCall.args_as_map(call),
          {:ok, %{"name" => name, "arguments" => arguments} = envelope} <-

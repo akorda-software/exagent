@@ -265,10 +265,12 @@ defmodule ExAgent.Run.ToolBatch do
                             tool = ToolExecution.find_tool(state, call.tool_name)
 
                             attrs =
-                              Map.merge(
-                                Observability.ids(state),
+                              state
+                              |> Observability.ids()
+                              |> Map.merge(
                                 Observability.tool_attributes(reference, tool, state.agent.name)
                               )
+                              |> Map.merge(program_span_attributes(state.tool_program_step))
 
                             Observability.around(
                               state.observability,
@@ -420,7 +422,7 @@ defmodule ExAgent.Run.ToolBatch do
     {parts, Enum.reverse(controls), transfer, timing, state}
   end
 
-  def run_nested(call, ctx, %Run{continuation: nil} = state, observe) do
+  def run_nested(call, ctx, %Run{continuation: nil} = state, metadata, observe) do
     {:effect, _, scope, _, deadline, _} = Process.get(@phase)
     scope = ExecutionScope.limit_deadline(scope, deadline)
     request = state.model_request_id
@@ -434,7 +436,8 @@ defmodule ExAgent.Run.ToolBatch do
         state
         | execution_scope: scope,
           on_progress: nil,
-          trace_context: ctx.trace_context
+          trace_context: ctx.trace_context,
+          tool_program_step: metadata
       }
 
       ctx = %{ctx | execution_scope: scope, deadline: scope.deadline}
@@ -448,6 +451,16 @@ defmodule ExAgent.Run.ToolBatch do
 
       {:ok, part, retry?, reason}
     end
+  end
+
+  defp program_span_attributes(nil), do: %{}
+
+  defp program_span_attributes(%{program_call_ref: ref, program_step: step, effect: effect}) do
+    %{
+      "exagent.tool.program_call_ref" => ref,
+      "exagent.tool.program_step" => step,
+      "exagent.tool.effect" => Atom.to_string(effect)
+    }
   end
 
   defp check_nested_deadline(scope) do
@@ -476,15 +489,19 @@ defmodule ExAgent.Run.ToolBatch do
             duration_ms: System.convert_time_unit(duration, :native, :millisecond)
           })
 
-      ExAgent.Telemetry.execute([:tool, :stop], %{duration: duration}, %{
-        tool_name: tool,
-        call_ref: reference,
-        run_id: state.run_id,
-        agent: state.agent.name,
-        status: part.status,
-        duration_measured: duration_measured?,
-        success: part.status == :succeeded
-      })
+      metadata =
+        %{
+          tool_name: tool,
+          call_ref: reference,
+          run_id: state.run_id,
+          agent: state.agent.name,
+          status: part.status,
+          duration_measured: duration_measured?,
+          success: part.status == :succeeded
+        }
+        |> Map.merge(state.tool_program_step || %{})
+
+      ExAgent.Telemetry.execute([:tool, :stop], %{duration: duration}, metadata)
     end)
   end
 

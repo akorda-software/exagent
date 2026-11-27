@@ -471,6 +471,48 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     end
   end
 
+  test "program step spans carry the enclosing tool reference and declared effect", %{
+    tracing: tracing
+  } do
+    lookup = Tool.new(name: "lookup", effect: :read, call: fn _, _ -> %{"id" => 7} end)
+    update = Tool.new(name: "update", call: fn _, %{"id" => 7} -> "updated" end)
+
+    program =
+      call("run_tool_program", "program", %{
+        "calls" => [
+          %{"tool" => "lookup", "args" => %{"query" => @secret}},
+          %{"tool" => "update", "args" => %{}, "bindings" => %{"id" => [0, "id"]}}
+        ]
+      })
+
+    agent =
+      ExAgent.new(
+        model: %TestModel{script: [{:tool_calls, [program]}, "done"]},
+        tools: [lookup, update],
+        capabilities: [Tool.CodeMode.new(tools: ["lookup", "update"])],
+        observability: tracing
+      )
+
+    assert {:ok, %{output: "done"}} = ExAgent.run(agent, "go")
+    spans = collect(6)
+    tools = Map.new(kind(spans, :tool), &{&1.attrs["gen_ai.tool.name"], &1})
+    parent = Map.fetch!(tools, "run_tool_program")
+    ref = parent.attrs["exagent.call_ref"]
+    assert is_binary(ref)
+    refute Map.has_key?(parent.attrs, "exagent.tool.program_step")
+
+    for {name, step, effect} <- [{"lookup", 1, "read"}, {"update", 2, "write"}] do
+      assert %{parent_id: parent_id, attrs: attrs} = Map.fetch!(tools, name)
+      assert parent_id == parent.id
+      assert attrs["exagent.tool.program_call_ref"] == ref
+      assert attrs["exagent.tool.program_step"] == step
+      assert attrs["exagent.tool.effect"] == effect
+      assert is_binary(attrs["exagent.call_ref"]) and attrs["exagent.call_ref"] != ref
+    end
+
+    refute inspect(spans) =~ @secret
+  end
+
   test "native hierarchy spans parallel tools, a delegated run and explicit retry without duplicate accounting",
        %{tracing: tracing, tracer: tracer, global: global, resource: resource} do
     parent = self()

@@ -1,10 +1,10 @@
 defmodule ExAgent.Tool.CodeModeTest do
   use ExUnit.Case, async: true
 
-  alias ExAgent.{Guardrail, Permissions, RunError, Tool, UsageLimits}
+  alias ExAgent.{Event, Guardrail, Permissions, RunError, Server, Tool, UsageLimits}
   alias ExAgent.Message.{Part, Request, Usage}
   alias ExAgent.Models.Test, as: TestModel
-  alias ExAgent.Tool.CodeMode
+  alias ExAgent.Tool.{CodeMode, Search}
 
   defmodule HideTool do
     use ExAgent.Capability
@@ -107,24 +107,96 @@ defmodule ExAgent.Tool.CodeModeTest do
     assert returns(result) == [{"run_tool_program", :succeeded, "accepted"}]
   end
 
-  test "streaming emits distinct receipts for nested calls in sequence" do
-    read = tool("read", fn _ -> "accepted" end)
-    definition = agent([read], [step("read"), step("read")])
+  test "streaming correlates each nested call with the program, the step and its declared effect" do
+    read = tool("read", fn _ -> "found" end, effect: :read)
+    write = tool("write", fn _ -> "accepted" end)
+    definition = agent([read, write], [step("read"), step("write")])
     events = definition |> ExAgent.run_stream("go") |> Enum.to_list()
 
-    starts = for {:tool_call_started, %{tool: name, call_ref: ref}} <- events, do: {name, ref}
+    tool_events =
+      for {event, data} <- events,
+          event in [:tool_call_started, :tool_call_finished],
+          do: {event, data}
 
-    finishes =
-      for {:tool_call_finished, %{tool: name, call_ref: ref, return: %{status: :succeeded}}} <-
-            events,
-          do: {name, ref}
+    assert [
+             {:tool_call_started, %{tool: "run_tool_program", call_ref: program} = parent_start},
+             {:tool_call_started, %{tool: "read", call_ref: first} = read_start},
+             {:tool_call_finished, %{call_ref: first, return: %{status: :succeeded}} = read_stop},
+             {:tool_call_started, %{tool: "write", call_ref: second} = write_start},
+             {:tool_call_finished,
+              %{call_ref: second, return: %{status: :succeeded}} = write_stop},
+             {:tool_call_finished, %{call_ref: program, return: %{status: :succeeded}}}
+           ] = tool_events
 
-    assert [{"run_tool_program", program}, {"read", first}, {"read", second}] = starts
-    assert is_binary(first) and is_binary(second) and first != second
-    assert finishes == [{"read", first}, {"read", second}, {"run_tool_program", program}]
+    assert length(Enum.uniq([program, first, second])) == 3
+    refute Map.has_key?(parent_start, :program_step)
+
+    for {data, step, effect} <- [
+          {read_start, 1, :read},
+          {read_stop, 1, :read},
+          {write_start, 2, :write},
+          {write_stop, 2, :write}
+        ] do
+      assert %{program_call_ref: ^program, program_step: ^step, effect: ^effect, step: 1} = data
+    end
+
     assert {:result, result} = List.last(events)
     assert returns(result) == [{"run_tool_program", :succeeded, "accepted"}]
   end
+
+  test "Server events and tool telemetry correlate a step without exporting its content" do
+    handler = {__MODULE__, make_ref()}
+    :ok = :telemetry.attach(handler, [:exagent, :tool, :stop], &__MODULE__.forward_stop/4, self())
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    lookup = tool("mode_lookup", fn _ -> "private result" end, effect: :read)
+    definition = agent([lookup], [step("mode_lookup", %{"query" => "private query"})])
+    server = start_supervised!({Server, agent: definition})
+    assert {:ok, %{output: "done"}} = Server.chat(server, "go")
+    assert {:ok, %{items: events}} = Server.events_since(server, nil)
+
+    assert [program] =
+             for(
+               %Event{type: :tool_call_started, payload: %{tool: "run_tool_program"}} = event <-
+                 events,
+               do: event.payload.call_ref
+             )
+
+    assert [start, finish] = Enum.filter(events, &(&1.payload[:tool] == "mode_lookup"))
+
+    assert %Event{type: :tool_call_started, payload: %{args: %{"query" => "private query"}}} =
+             start
+
+    assert %Event{type: :tool_call_finished, payload: %{content: "private result"}} = finish
+    ref = start.payload.call_ref
+
+    for event <- [start, finish] do
+      stripped = Event.strip_content(event)
+
+      assert %{
+               program_call_ref: ^program,
+               program_step: 1,
+               effect: :read,
+               call_ref: ^ref
+             } = stripped.payload
+
+      refute Jason.encode!(stripped) =~ "private"
+    end
+
+    assert_received {:tool_stop,
+                     %{
+                       call_ref: ^ref,
+                       program_call_ref: ^program,
+                       program_step: 1,
+                       effect: :read,
+                       status: :succeeded
+                     }}
+  end
+
+  def forward_stop(_name, _measurements, %{tool_name: "mode_lookup"} = metadata, pid),
+    do: send(pid, {:tool_stop, metadata})
+
+  def forward_stop(_name, _measurements, _metadata, _pid), do: :ok
 
   test "bindings fill nested object arguments without replacing literals" do
     source = tool("lookup", fn _ -> %{"id" => 7, "title" => "Record 7"} end)
@@ -186,9 +258,18 @@ defmodule ExAgent.Tool.CodeModeTest do
     later = tool("later", fn _ -> send(test, :ran_later) end)
     permissions = Permissions.new!(rules: [{"read", :deny}])
     definition = agent([read, later], [step("read"), step("later")])
+    events = definition |> ExAgent.run_stream("go", permissions: permissions) |> Enum.to_list()
 
-    assert {:ok, result} = ExAgent.run(definition, "go", permissions: permissions)
+    assert {:result, result} = List.last(events)
     assert [{"run_tool_program", :tool_error, _}] = returns(result)
+
+    assert [{:tool_call_started, %{call_ref: program, tool: "run_tool_program"}}] =
+             Enum.filter(events, &match?({:tool_call_started, _}, &1))
+
+    assert {:tool_call_finished,
+            %{program_call_ref: ^program, program_step: 1, return: %{status: :denied}}} =
+             Enum.find(events, &match?({:tool_call_finished, %{tool: "read"}}, &1))
+
     refute_received :ran_read
     refute_received :ran_later
   end
@@ -216,6 +297,19 @@ defmodule ExAgent.Tool.CodeModeTest do
     refute_received {:ran, 2}
   end
 
+  test "a program over the configured step limit dispatches no calls" do
+    owner = self()
+    write = tool("write", fn _ -> send(owner, :wrote) end)
+    definition = agent([write], [step("write"), step("write")], mode: [max_calls: 1])
+    events = definition |> ExAgent.run_stream("go") |> Enum.to_list()
+
+    assert {:error, %RunError{reason: {:tool_retries_exhausted, "run_tool_program", _}}} =
+             List.last(events)
+
+    refute Enum.any?(events, &match?({:tool_call_started, _}, &1))
+    refute_received :wrote
+  end
+
   test "checks the whole program against the current offer before its first effect" do
     test = self()
     read = tool("read", fn _ -> send(test, :ran_read) end)
@@ -231,6 +325,66 @@ defmodule ExAgent.Tool.CodeModeTest do
     assert result.tool_calls == 1
     refute_received :ran_read
     refute_received :ran_hidden
+  end
+
+  test "preflight excludes bridge-only tools and the dispatcher that routes to them" do
+    owner = self()
+    write = tool("write", fn _ -> send(owner, :wrote) end)
+    hidden = tool("hidden", fn _ -> send(owner, :ran_hidden) end)
+    search = Search.new(deferred: [hidden], mode: :bridge)
+
+    for target <- [step("hidden"), step("call_tool", %{"name" => "hidden", "arguments" => %{}})] do
+      definition =
+        agent([write], [step("write"), target],
+          capabilities: [search],
+          mode: [tools: ["write", "hidden", "call_tool"]]
+        )
+
+      assert {:ok, result} = ExAgent.run(definition, "go")
+      assert [{"run_tool_program", :tool_error, notice}] = returns(result)
+      assert notice =~ "Step 2 (#{inspect(target["tool"])})"
+      assert notice =~ "unavailable for nested calls"
+      assert result.tool_calls == 1
+    end
+
+    refute_received :wrote
+    refute_received :ran_hidden
+  end
+
+  test "a declared deferral stops preflight before the first step can dispatch" do
+    owner = self()
+    write = tool("write", fn _ -> send(owner, :wrote) end)
+    wait = tool("wait", fn _ -> send(owner, :waited) end, requires_deferral: true)
+
+    assert {:ok, result} = ExAgent.run(agent([write, wait], [step("write"), step("wait")]), "go")
+    assert [{"run_tool_program", :tool_error, notice}] = returns(result)
+    assert notice =~ ~s|Step 2 ("wait")|
+    assert notice =~ "requires a durable deferral"
+    assert result.tool_calls == 1
+    refute_received :wrote
+    refute_received :waited
+  end
+
+  test "an unexpected deferral leaves the dispatched write unconfirmed and stops the program" do
+    owner = self()
+    read = tool("read", fn _ -> "found" end, effect: :read)
+    wait = tool("wait", fn _ -> {:defer, %{"private" => "deferred-content"}} end)
+    later = tool("later", fn _ -> send(owner, :ran_later) end)
+    definition = agent([read, wait, later], [step("read"), step("wait"), step("later")])
+    events = definition |> ExAgent.run_stream("go") |> Enum.to_list()
+
+    assert {:error, %RunError{reason: {:deferral_unsupported, "wait"}} = error} =
+             List.last(events)
+
+    assert RunError.unconfirmed_effect?(error)
+    assert [%{step: 1, effect: :read, status: :succeeded}] = error.confirmed_program_steps
+    assert [{"run_tool_program", :unknown, _}] = returns(error.partial)
+
+    assert {:tool_call_finished, %{program_step: 2, effect: :write, return: %{status: :unknown}}} =
+             Enum.find(events, &match?({:tool_call_finished, %{tool: "wait"}}, &1))
+
+    refute inspect(events) =~ "deferred-content"
+    refute_received :ran_later
   end
 
   test "invalid references are rejected before any call and missing paths stop execution" do
@@ -275,6 +429,49 @@ defmodule ExAgent.Tool.CodeModeTest do
     refute_received :dispatched
   end
 
+  test "bounds the combined results needed by outstanding bindings" do
+    owner = self()
+    read = tool("read", fn _ -> String.duplicate("x", 5_000) end, effect: :read)
+    write = tool("write", fn _ -> send(owner, :wrote) end)
+    bindings = %{"left" => [0], "right" => [1]}
+    steps = [step("read"), step("read"), Map.put(step("write"), "bindings", bindings)]
+
+    assert {:error,
+            %RunError{reason: {:retention_limit_exceeded, limit}, partial: partial} = error} =
+             ExAgent.run(agent([read, write], steps, max_payload_bytes: 8_192), "go")
+
+    assert %{boundary: :tool_program, bytes: bytes, limit: 8_192} = limit
+    assert bytes > 8_192
+
+    assert %{reason: ["retention_limit_exceeded", %{boundary: "tool_program", bytes: ^bytes}]} =
+             Event.error_payload(error)
+
+    assert partial.tool_calls == 3
+    assert [{"run_tool_program", :failed, notice}] = returns(partial)
+    assert notice =~ ~s|Step 2 ("read")|
+    assert Enum.map(error.confirmed_program_steps, & &1.step) == [1, 2]
+    refute_received :wrote
+  end
+
+  test "releases results at their last use and keeps unused intermediate results out of the buffer" do
+    read = tool("read", fn _ -> String.duplicate("x", 5_000) end, effect: :read)
+    next = tool("next", fn %{"prior" => prior} -> prior end, effect: :read)
+    collect = tool("collect", fn %{"prior" => prior} -> byte_size(prior) end, effect: :read)
+
+    steps = [
+      step("read"),
+      step("read"),
+      Map.put(step("next"), "bindings", %{"prior" => [0]}),
+      Map.put(step("collect"), "bindings", %{"prior" => [2]})
+    ]
+
+    assert {:ok, result} =
+             ExAgent.run(agent([read, next, collect], steps, max_payload_bytes: 8_192), "go")
+
+    assert result.tool_calls == 5
+    assert returns(result) == [{"run_tool_program", :succeeded, 5_000}]
+  end
+
   test "effective nested arguments and returns pass through hooks, schemas and approval" do
     test = self()
 
@@ -299,6 +496,11 @@ defmodule ExAgent.Tool.CodeModeTest do
     ]
 
     definition = agent([read, inspect_value], steps, capabilities: [TransformTool])
+
+    assert {:ok, denied} = ExAgent.run(definition, "go")
+    assert [{"run_tool_program", :tool_error, notice}] = returns(denied)
+    assert notice =~ "denied"
+    refute_received {:dispatched, _}
 
     assert {:ok, result} =
              ExAgent.run(definition, "go",

@@ -558,19 +558,25 @@ con los controles de `Tool.new/1`. Para salida de texto usa `output: :text`
 con el modo por defecto. Un `nil` explícito recibe el diagnóstico de salida.
 
 `Tool.CodeMode` encadena llamadas con un programa JSON acotado. Cada
-paso selecciona una función JSON ordinaria del inventario ofrecido y de
-la lista explícita del host. Un binding toma parte o todo el resultado
-aceptado de una llamada anterior y lo coloca en un campo libre, incluido
-un campo de un objeto anidado. El aviso de parada identifica el paso y la
-tool sin incluir el resultado rechazado. La tarea exclusiva del programa usa
-su propio plazo y heap. Los pasos usan las tareas, permisos, revisores,
-guardrails, reservas y contabilidad de una llamada ordinaria. Sus eventos
-llevan referencias propias. Ante un fallo, el host recibe en el error
-las confirmaciones de esa tanda con referencia, paso, efecto y estado.
-El ámbito retiene esos campos desde el acuse crudo del paso. El historial
-del modelo contiene la llamada del programa y su resultado final. C7
-rechaza esta capacidad antes de admitir la definición, incluso al arrancar
-un Server. Un diario de pasos daría evidencia para incorporar lecturas
+paso selecciona una función JSON de la oferta directa de la petición y la
+lista explícita del host. La comprobación previa rechaza la sintaxis
+inválida y las tools que requieren un aplazamiento durable antes del
+primer efecto. Un binding toma parte o todo el resultado aceptado de
+una llamada anterior y lo coloca en un campo libre. El slot efectivo de
+retorno acota también los resultados combinados aún referenciados. Cada
+valor sale del buffer tras su último uso. La tarea exclusiva acota la
+ejecución de toda la secuencia con su plazo y su umbral de heap.
+
+Cada paso conserva el `:effect`, los permisos, la aprobación síncrona,
+los guardrails, las reservas y la contabilidad de su tool. Un aplazamiento
+que llega al runtime después del despacho deja el efecto incierto.
+Los eventos de tool y Telemetry llevan el número de paso, la referencia
+de la llamada del programa y la clase de efecto. Los spans anidan cada
+paso bajo la tool del programa. El ámbito retiene las confirmaciones
+desde el acuse crudo y las adjunta al error cuando falla esa tanda.
+El historial del modelo contiene la llamada del programa y su resultado
+final. C7 rechaza la capacidad al admitir una definición persistida. Las
+rondas ordinarias permiten encadenar tools con aprobaciones y acuses
 durables. [Guía del programa](../guides/tools-and-output.md#chain-tools-in-a-program)
 
 `Tool.max_heap_bytes` instala un umbral local en la tarea antes de la
@@ -4002,6 +4008,48 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-27 — Programas acotados de tools (ola 36)
+
+- **Problema.** El plan consultaba el inventario ejecutable, que incluye
+  descriptores ocultos por Search Bridge. Podía ejecutar pasos anteriores
+  antes de que el bridge rechazara el siguiente. También conservaba
+  todos los resultados previos hasta terminar, y los eventos de tool
+  omitían su relación con el programa.
+- **Alternativas evaluadas.** Anthropic ejecuta Python aislado, requiere
+  que cada tool acepte el llamador programático y entrega solo el
+  resultado final al modelo. Cloudflare ejecuta JavaScript aislado y
+  registra una intención y un resultado por llamada para reproducir
+  valores confirmados al aprobar. smolagents ejecuta acciones Python con
+  un ejecutor seleccionable y usa el resultado en su bucle de agente.
+  [Anthropic](https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling) ·
+  [Cloudflare](https://developers.cloudflare.com/agents/tools/codemode/how-it-works/) ·
+  [smolagents](https://huggingface.co/docs/smolagents/main/reference/agents) ·
+  [Ejecutores de smolagents](https://huggingface.co/docs/smolagents/main/tutorials/secure_code_execution)
+- **Decisión.** Conservar como candidata la secuencia JSON de funciones
+  explícitamente ofrecidas. Los bindings de datos permiten ahorrar rondas
+  de modelo sin añadir un intérprete. El runtime reutiliza la admisión
+  de cada tool, acota los resultados aún necesarios y correlaciona su
+  ejecución con el programa. Las llamadas independientes con argumentos
+  conocidos pueden seguir en tandas paralelas.
+- **Frontera C7.** El Writer liga el intent y la aprobación al hash de
+  una llamada de la respuesta confirmada. El reductor reconstruye la
+  tanda a partir de esa respuesta. Los pasos del programa se crean
+  dentro de la tool exclusiva y los acuses del ámbito viven en memoria.
+  Un único intent para el contenedor perdería la identidad de los
+  pasos, incluidos los resultados que alimentan escrituras. Admitir
+  un programa requeriría un frame con plan, cursor, identidades por
+  paso, argumentos ligados, acuses y restauración de valores aceptados.
+  Se conserva el rechazo de admisión. La ruta durable usa una llamada
+  ordinaria por efecto y concilia el resultado incierto antes de reanudar.
+- **Impacto y migración.** Usar tools directas. Los valores de bindings
+  futuros comparten el slot de retorno y pueden provocar el error
+  `boundary: :tool_program`. El envelope v2 admite campos opcionales
+  de correlación. [Migración](../guides/migration.md#set-tool-heap-thresholds-and-adopt-code-mode)
+- **Evidencia.** Tests deterministas de permisos, aprobaciones, retención,
+  aplazamientos y trazas. ETS y PostgreSQL inline y segmentado prueban el
+  rechazo y la ruta durable con una escritura incierta. La reanudación
+  tras la conciliación reutiliza los acuses de ambas llamadas.
 
 ### 2026-11-27 — Reversión generada y validación de configuración (ola 35)
 

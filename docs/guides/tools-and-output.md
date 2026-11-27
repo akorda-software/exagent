@@ -236,6 +236,16 @@ contain the accepted media. See [qualified transports](models-and-limits.md#imag
 Add `ExAgent.Tool.CodeMode.new(tools: names)` to a live agent's capabilities.
 The model can call `run_tool_program` to run several offered JSON function
 tools in order, using accepted values from one as arguments to another.
+Use it when later calls can take values directly from earlier results. Choose
+an ordinary parallel batch when all arguments are already known. Use ordinary
+tool rounds when the model needs to interpret a result or the host needs to
+pause the run between calls.
+
+The wave 26 offline probe timed 20 sequential tool steps. The program
+took 50.2 ms at p95 and an ordinary batch with known arguments took 48.5 ms.
+Both used two model requests. Running the steps across ordinary tool rounds
+took 106.5 ms at p95 and 21 model requests. Each simulated model request
+waited 2 ms and each tool step waited 1 ms.
 
 ```elixir
 lookup = ExAgent.Tool.new(
@@ -268,40 +278,83 @@ agent = ExAgent.new(
 {:ok, %{tool_calls: 3}} = ExAgent.run(agent, "Describe the matching record")
 ```
 
-A binding fills an unset argument in `args`. Use a nested object to fill
-fields under a parent such as `"input"`. Supplied literals take precedence
-and a conflicting binding invalidates the program before its first call.
-The first number selects an earlier
-call by its zero-based index. Add string keys and zero-based array indices
-to select a value within that result. The program returns the last accepted
-value. A missing path, denial or retryable nested rejection stops the
-program with a tool error that names the step and tool. Earlier calls may
-have completed. If Jason was built before Decimal, compile Decimal and
-run `mix deps.compile jason --force` in the affected Mix environment.
+A binding fills an unset argument in `args`, including under a nested object
+such as `"input"`. Its first number selects an earlier call by zero-based
+index. The optional path uses string keys and zero-based array indices.
+Before dispatching any step, ExAgent checks all binding syntax and requires
+every step's tool to be both enrolled by the host and offered directly on
+this request. A conflicting binding, a deferred Search Bridge tool or the
+`call_tool` dispatcher fails this check. A missing path at execution, denial
+or retryable nested rejection stops the sequence with a tool error naming
+the step and tool.
+Only the final accepted value reaches the model as the program result.
+If Jason was built before Decimal, compile Decimal and run
+`mix deps.compile jason --force` in the affected Mix environment.
 `mix exagent.doctor` checks this installation requirement.
 
-Each step passes through the regular schema checks, hooks, permissions,
-approval and guardrails. The program and each admitted nested call count
-toward the run's tool budget. Nested receipts reach the stream under their
-own call references. On a failed batch, inspect the run error's
-`confirmed_program_steps` list. Each entry gives the one-based step,
-`program_call_ref`, `call_ref`, declared `effect` and observed `status`.
-For example, `%{step: 1, effect: :write, status: :succeeded}` in that
-list records a successful write before the stop. A result veto or
-retention limit can withhold its payload while that evidence survives.
-Unconfirmed outcomes do not enter this list. The conversation history
-carries the program call and its return.
+### Authorize and bound each step
 
-The program runs in an exclusive tool task with a step limit, a timeout
-and a heap threshold. Each nested task still uses its own execution controls,
-within the program and run deadlines. The supported steps are ordinary
-JSON function tools. Persisted continuations reject code mode at admission.
+Each bound call goes through the ordinary tool hooks, schema checks,
+guardrails, permissions and reservations. A permission rule can match the
+bound arguments. `:ask` and `requires_approval: true` use the run's
+synchronous `:approve` callback for the specific step. Without a callback
+the request is denied. A reviewer's edit is revalidated against the same
+tool and policy. `Tool.effect` classifies each step separately. Declare
+`:read` for a read-only tool. The default is `:write`.
 
-The wave 26 offline probe timed 20 sequential tool steps. The program
-took 50.2 ms at p95 and an ordinary batch with known arguments took 48.5 ms.
-Both used two model requests. Running the steps across ordinary tool rounds
-took 106.5 ms at p95 and 21 model requests. Each simulated model request
-waited 2 ms and each tool step waited 1 ms.
+A tool with `requires_deferral: true` fails the whole preflight. A live MCP
+input callback can still resolve an exchange within a step. A deferral
+that reaches the runtime after dispatch fails the run and marks that
+step's outcome `:unknown`. Completed earlier calls keep their effects.
+The runtime stops at the first rejected or failed step. Submitting a
+program again starts a new invocation subject to the same controls.
+
+The exclusive wrapper allows 8 steps by default and accepts `:max_calls`
+from 1 to 32. It uses one tool-budget slot, and each admitted step uses one
+more. `:timeout` defaults to 5,000 ms at each of wrapper admission and
+execution. Its execution deadline also bounds nested calls, which retain
+their own timeouts within the enclosing run deadline. `:max_heap_bytes`
+defaults to 8 MiB for the program task. The BEAM checks this threshold at GC.
+
+The ordinary `:max_payload_bytes` check applies to expanded arguments, and
+each step's return must fit the effective return slot for the request.
+That slot also caps the combined accepted values needed by future bindings,
+measured as external Erlang term bytes. Each result is released after its
+last binding. Exceeding the cap fails the run with
+`{:retention_limit_exceeded, %{boundary: :tool_program, bytes: bytes, limit: limit}}`
+and prevents later steps. Pass smaller values or references in the tool
+results to keep binding data within the slot.
+
+### Follow the step receipts
+
+The stream, Server events and tool-stop telemetry identify a nested call
+by its own `call_ref`, enclosing `program_call_ref`, one-based
+`program_step` and declared `effect`. A denial can have a finished event
+without a start. OpenTelemetry records nested tool spans under the
+program span. A failed batch exposes observed confirmations in the
+`RunError.confirmed_program_steps` list. Each entry gives the same
+references, one-based `step`, effect and observed status. An output veto
+or byte limit can withhold a payload while retaining its confirmation.
+The conversation history carries the program call and its return.
+[Tool events and traces](observability.md#opentelemetry-spans)
+
+### Run a tool chain with persisted approval
+
+C7 rejects a definition with CodeMode at admission with
+`{:unsupported, {:code_mode, :continuation}}`. The journal binds an effect
+to a call in the model response. A CodeMode step's arguments and result
+exist inside the live program task. Resuming that task would require a
+persisted program position, arguments, accepted values and a separate
+intent and receipt for every dispatched step.
+
+For a durable `lookup` → `update` chain, expose both as ordinary tools on
+the root continuation agent. Let the first model request call `lookup`
+and the next use the returned ID in an `update` call with
+`requires_approval: true`. The inbox shows the write's specific arguments
+for review. Each call has a durable intent and receipt. Provide any
+deferred result through the root agent's inbox. If the write's outcome is
+unknown, reconcile it using authoritative evidence before resuming.
+[Approvals and recovery](durability-and-approvals.md#reconcile-an-effect)
 
 ## Run code in an isolated sandbox
 

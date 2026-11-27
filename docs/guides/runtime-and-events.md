@@ -924,6 +924,12 @@ terminal, `{:result, result}` (also for a durable pause) or
 | `:run_step_finished` | `step`, `outcome`: `:continued`, `:retry`, `:succeeded`, `:paused` or `:failed` |
 | `{:child, lineage, element}` | a child's element, with `child_events: :all` |
 
+Nested `Tool.CodeMode` calls add candidate fields `program_call_ref`,
+`program_step` (the one-based index in the program) and `effect` to the
+usual tool start and finish elements and their Server event payloads.
+The existing `step` identifies the model round. The extra fields survive
+content stripping. [Tool programs](tools-and-output.md#follow-the-step-receipts)
+
 Structured streams sample completed JSON fields from the first offered output
 call that starts sending arguments, or from text in native and prompted modes.
 An incomplete field waits for its value and delimiter. JSON Schema drafts

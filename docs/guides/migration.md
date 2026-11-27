@@ -701,8 +701,13 @@ their current definition. An unconfirmed task exit after dispatch still
 requires the same effect recovery as any other interrupted tool.
 
 Use `ExAgent.Tool.CodeMode` on live definitions to let the model chain
-offered JSON tools in one call. Keep persisted runs on definitions without
-this capability. [Tool programs and controls](tools-and-output.md#chain-tools-in-a-program)
+directly offered JSON tools in one call. Use ordinary calls for steps
+that require a persisted approval or deferral. A program that exceeds
+the binding buffer fails with `boundary: :tool_program`. Return smaller
+values or references from intermediate tools that feed later bindings.
+The nested step events expose the optional `program_call_ref`,
+`program_step` and `effect` fields for grouping. [Tool program controls](tools-and-output.md#chain-tools-in-a-program) ·
+[Persisted chain](tools-and-output.md#run-a-tool-chain-with-persisted-approval)
 
 ### Rehearse before cutover
 

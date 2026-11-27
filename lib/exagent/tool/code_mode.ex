@@ -7,8 +7,15 @@ defmodule ExAgent.Tool.CodeMode do
 
   Give `new/1` the names of tools already in the agent's inventory. Each step
   must name a configured ordinary JSON function tool offered on the current
-  request. Arguments pass through the regular validation, hooks, approvals
-  and guardrails. Each admitted step uses one call from the run's tool budget.
+  request. The runtime checks tool eligibility and binding syntax for the
+  whole program before any step dispatches. Steps that declare
+  `requires_deferral: true` require a durable run. A tool that requests a
+  durable wait after dispatch leaves the effect unconfirmed and fails the run.
+
+  Each step uses its tool's declared `:effect` and its ordinary validation,
+  hooks, permissions, guardrails and usage reservations. A live `:ask`
+  requires the synchronous `:approve` callback for that step. The wrapper and
+  each admitted step use one call from the run's tool budget.
 
   The model supplies a JSON object with a `calls` array. A call has a `tool`
   name, an `args` object and optional `bindings`. A binding supplies an unset
@@ -31,10 +38,15 @@ defmodule ExAgent.Tool.CodeMode do
   references and effect types. The program's call and return are the only
   entries added to the model history.
 
-  Code mode runs in sync and streaming agents. A definition using it is
-  rejected in persisted continuations with
-  `{:unsupported, {:code_mode, :continuation}}`. The program language is a
-  finite sequence of calls and data bindings.
+  Nested tool events include `:program_call_ref`, the one-based
+  `:program_step` and `:effect`. Arguments and returns use the run's ordinary
+  byte limits. The effective tool return limit also bounds the combined
+  results retained for future bindings. A result is released after its last use.
+
+  Use the finite sequence for dependent calls in live sync or streaming runs.
+  Persisted continuations reject the definition with
+  `{:unsupported, {:code_mode, :continuation}}`. Use ordinary tool calls
+  across model requests in a persisted agent to journal each step.
   """
 
   use ExAgent.Capability
@@ -59,7 +71,9 @@ defmodule ExAgent.Tool.CodeMode do
   @doc """
   Build the capability. `:tools` is a required list of distinct tool names.
   `:name` defaults to `"run_tool_program"`, `:max_calls` to 8 (range 1–32),
-  `:timeout` to 5,000 milliseconds, and `:max_heap_bytes` to 8 MiB.
+  `:timeout` to 5,000 milliseconds for each of admission and execution, and
+  `:max_heap_bytes` to 8 MiB for the program task. Nested calls use their own
+  task controls within the program's execution deadline and the run deadline.
   Invalid or duplicate options raise `ArgumentError`.
   """
   @spec new(keyword()) :: t()

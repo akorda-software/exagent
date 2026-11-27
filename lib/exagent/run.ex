@@ -33,6 +33,7 @@ defmodule ExAgent.Run do
             continuation_guardrail_policy: nil,
             output_guardrail_verdict: nil,
             tool_guardrail_stop: nil,
+            tool_program_step: nil,
             confirmed_program_steps: [],
             # transient override of messages sent to the model (set by capabilities)
             request_messages: nil,
@@ -206,11 +207,16 @@ defmodule ExAgent.Run do
   end
 
   defp event_data(:tool_call_started, %{call: call} = data, state) do
-    Map.merge(data, %{
+    data
+    |> Map.merge(%{
       tool: Identity.name(state.prepared_tools[call.tool_name]),
       call_ref: Identity.call_ref(state.run_id, state.model_request_id, call.tool_call_id)
     })
+    |> Map.merge(state.tool_program_step || %{})
   end
+
+  defp event_data(:tool_call_finished, data, state),
+    do: Map.merge(data, state.tool_program_step || %{})
 
   defp event_data(_, data, _state), do: data
 

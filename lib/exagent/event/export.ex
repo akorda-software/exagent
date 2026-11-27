@@ -20,9 +20,11 @@ defmodule ExAgent.Event.Export do
     tool_call_delta: [:step, :index, :tool, :fragment],
     output_partial: [:step, :output],
     model_response: [:step, :response],
-    tool_call_started: ~w(step tool call_ref args args_source)a,
+    tool_call_started:
+      ~w(step tool call_ref args args_source program_call_ref program_step effect)a,
     tool_call_finished:
-      ~w(step tool call_ref status content content_withheld usage duration_ms duration_measured)a,
+      ~w(step tool call_ref status content content_withheld usage duration_ms duration_measured
+         program_call_ref program_step effect)a,
     tool_data: ~w(step call_ref tool part_id name data transient)a,
     approval_requested: [:continuation, :pending],
     approval_decided: ~w(action approval_id call_ref tool continuation)a,
@@ -147,6 +149,8 @@ defmodule ExAgent.Event.Export do
 
   defp field(:cost_cents, value) when is_number(value) and value >= 0, do: value
 
+  defp field(:program_step, value) when is_integer(value) and value in 1..32, do: value
+
   defp field(key, value)
        when key in [:duration_measured, :transient, :content_withheld, :stream_checked?] and
               is_boolean(value),
@@ -161,6 +165,7 @@ defmodule ExAgent.Event.Export do
         operation: [:agent, :session],
         position: ~w(front back)a,
         args_source: ~w(model reviewer)a,
+        effect: [:read, :write],
         outcome: ~w(continued retry paused succeeded failed)a,
         action: ~w(approve edit deny cancel)a,
         stage: ~w(input stream output tool_input tool_output)a,
@@ -179,7 +184,8 @@ defmodule ExAgent.Event.Export do
     defp field(unquote(key), value) when value in unquote(values), do: value
   end
 
-  defp field(:call_ref, value), do: if(ExAgent.Tool.Identity.call_ref?(value), do: value)
+  defp field(key, value) when key in [:call_ref, :program_call_ref],
+    do: if(ExAgent.Tool.Identity.call_ref?(value), do: value)
 
   defp field(:job_id, value), do: if(ExAgent.Continuation.Record.text?(value), do: value)
 

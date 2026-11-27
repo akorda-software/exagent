@@ -5,7 +5,8 @@ defmodule ExAgent.Event do
                :approval_requested_deferral_kind,
                :approval_requested_timer,
                :child_run_stopped,
-               :job_started
+               :job_started,
+               :tool_call_program_step
              ]
   @moduledoc """
   Versioned, serializable event envelope — ExAgent's UI/runtime contract.
@@ -330,6 +331,10 @@ defmodule ExAgent.Event do
   | `:child_run_stopped` (candidate) | `status` (`:succeeded`, `:failed`, `:cancelled` or `:paused`) | — |
   | `:job_started` (candidate) | `job_id tool` | — |
 
+  Nested `Tool.CodeMode` calls add the candidate payload keys
+  `program_call_ref`, `program_step` (one-based) and `effect` (`:read` or
+  `:write`) to tool start and finish events. These keys survive content stripping.
+
   The stream's `:run_started` data has no `prompt`; the Server adds the prompt
   of the run it starts. For job activity this is a map with type
   `"job_notice"`, job ID, terminal status and tool name. A value that cannot be projected to JSON becomes
@@ -386,7 +391,7 @@ defmodule ExAgent.Event do
 
   def payload(:tool_call_started, %{call: call} = data) do
     data
-    |> Map.take([:tool, :call_ref])
+    |> Map.take([:tool, :call_ref, :program_call_ref, :program_step, :effect])
     |> Map.merge(%{
       step: data[:step],
       args: json_value(call.args),
@@ -396,7 +401,7 @@ defmodule ExAgent.Event do
 
   def payload(:tool_call_finished, %{return: part} = data) do
     data
-    |> Map.take([:tool, :call_ref])
+    |> Map.take([:tool, :call_ref, :program_call_ref, :program_step, :effect])
     |> Map.merge(%{
       step: data[:step],
       status: part.status,

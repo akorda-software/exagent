@@ -87,12 +87,31 @@ defmodule ExAgent.RunEvent do
   def element(%__MODULE__{type: :tool_call_started, step: step, data: data}),
     do:
       {:tool_call_started,
-       data |> Map.take([:call, :args_source, :tool, :call_ref]) |> Map.put(:step, step)}
+       data
+       |> Map.take([
+         :call,
+         :args_source,
+         :tool,
+         :call_ref,
+         :program_call_ref,
+         :program_step,
+         :effect
+       ])
+       |> Map.put(:step, step)}
 
   def element(%__MODULE__{type: :tool_call_finished, step: step, data: data}) do
     {:tool_call_finished,
      data
-     |> Map.take([:return, :duration_ms, :duration_measured, :tool, :call_ref])
+     |> Map.take([
+       :return,
+       :duration_ms,
+       :duration_measured,
+       :tool,
+       :call_ref,
+       :program_call_ref,
+       :program_step,
+       :effect
+     ])
      |> Map.put(:step, step)}
   end
 

@@ -581,6 +581,12 @@ For per-tool latency, include only `:tool_call_finished` events or
 event payload or telemetry metadata. When a worker exits before reporting its
 duration, the elapsed time covers the whole batch and can include slower calls.
 
+Candidate `Tool.CodeMode` steps add `program_call_ref`, `program_step`
+(one-based) and `effect` to tool-stop telemetry. The corresponding tool
+spans are children of the program's tool span and carry
+`exagent.tool.program_call_ref`, `exagent.tool.program_step` and
+`exagent.tool.effect` (`"read"` or `"write"`).
+
 Telemetry metadata never carries prompts, messages, tool arguments or results.
 Run events carry the lineage `run_id`, `root_run_id`, `parent_run_id` and
 `attempt_id`, and tool stops carry `run_id` and the opaque `call_ref`.

@@ -2,8 +2,9 @@ defmodule ExAgent.Tool.CodeModeContinuationTest do
   use ExUnit.Case, async: false
 
   alias ExAgent.{Continuation, RunError, Store, TestRepo, Tool}
+  alias ExAgent.Continuation.{ApprovalRequest, Record}
   alias ExAgent.Coordination.{Composition, Flow}
-  alias ExAgent.Message.Part.ToolCall
+  alias ExAgent.Message.Part.{ToolCall, ToolReturn}
   alias ExAgent.Models.Test, as: TestModel
   alias ExAgent.Tool.CodeMode
 
@@ -28,10 +29,12 @@ defmodule ExAgent.Tool.CodeModeContinuationTest do
     assert {:error, :not_found} = Continuation.get(store, config.id)
   end
 
-  for runtime <- [ExAgent, Composition, Flow] do
-    test "#{inspect(runtime)} rejects a read-only program at persisted admission" do
+  for backend <- [:ets, :inline, :segmented], runtime <- [ExAgent, Composition, Flow] do
+    if backend != :ets, do: @tag(:postgres)
+
+    test "#{inspect(runtime)} on #{backend} rejects a read-only program at persisted admission" do
       test = self()
-      store = store(:ets)
+      store = store(unquote(backend))
 
       model = %TestModel{
         script: [
@@ -56,6 +59,108 @@ defmodule ExAgent.Tool.CodeModeContinuationTest do
       assert {:error, :not_found} = Continuation.get(store, config.id)
       refute_received :model_dispatched
       refute_received :read
+    end
+  end
+
+  for backend <- [:ets, :inline, :segmented] do
+    if backend != :ets, do: @tag(:postgres)
+
+    test "ordinary tool rounds on #{backend} bind the approved write and resume without replay" do
+      owner = self()
+      store = store(unquote(backend))
+      config = config(store, ExAgent)
+      opts = [continuation: config]
+      authority = [actor: :host, authorize: fn :host, _, _ -> {:ok, "operator"} end]
+
+      lookup =
+        Tool.new(
+          name: "lookup",
+          effect: :read,
+          call: fn ctx, _ ->
+            send(owner, {:looked_up, ctx.call_ref})
+            %{"id" => 7}
+          end
+        )
+
+      update =
+        Tool.new(
+          name: "update",
+          requires_approval: true,
+          call: fn ctx, args ->
+            send(owner, {:updated, ctx.call_ref, args})
+            {:unknown, :write_receipt_lost}
+          end
+        )
+
+      model = %TestModel{
+        script: [
+          {:tool_calls, [call("lookup")]},
+          fn messages, _ ->
+            [%ToolReturn{status: :succeeded, content: %{"id" => id}}] =
+              Enum.filter(ExAgent.Message.parts(messages), &match?(%ToolReturn{}, &1))
+
+            {:tool_calls, [call("update", %{"id" => id})]}
+          end,
+          "done"
+        ]
+      }
+
+      agent = ExAgent.new(model: model, tools: [lookup, update])
+      assert {:ok, %{status: :paused}} = ExAgent.run(agent, "go", opts)
+      assert_received {:looked_up, read_ref}
+      refute_received {:updated, _, _}
+
+      assert {:ok, [%ApprovalRequest{tool_name: "update", call_ref: write_ref} = approval]} =
+               Continuation.pending(store, config.id)
+
+      assert {:ok, %{continuation: ready}} =
+               Continuation.decide(store, approval, :approve, authority)
+
+      assert {:error, %RunError{reason: {:tool_execution_failed, "update", :write_receipt_lost}}} =
+               ExAgent.resume(agent, ready, opts)
+
+      assert_received {:updated, ^write_ref, %{"id" => 7}}
+
+      assert {:ok, %{status: :uncertain, record: uncertain, effects: effects}} =
+               Continuation.get(store, config.id, diagnostics: true)
+
+      assert %{effect: :read, status: :succeeded, call_ref: ^read_ref} =
+               Enum.find(effects, &(&1.tool_name == "lookup"))
+
+      assert %{effect: :write, state: :uncertain, call_ref: ^write_ref, effect_id: write_id} =
+               Enum.find(effects, &(&1.kind == :tool and &1.tool_name == "update"))
+
+      assert {:error, %RunError{reason: {:continuation_not_ready, :uncertain}}} =
+               ExAgent.resume(agent, Record.runtime_reference(uncertain, config.id), opts)
+
+      refute_received {:looked_up, _}
+      refute_received {:updated, _, _}
+
+      assert {:ok, %{status: :ready, continuation: continuation}} =
+               Continuation.reconcile(
+                 store,
+                 config.id,
+                 write_id,
+                 %{"status" => "succeeded", "data" => "updated"},
+                 authority ++
+                   [
+                     record_id: uncertain["record_id"],
+                     revision: uncertain["revision"],
+                     operation_id: "verified-write"
+                   ]
+               )
+
+      assert {:ok, %{status: :succeeded, output: "done", tool_calls: 2} = result} =
+               ExAgent.resume(agent, continuation, opts)
+
+      assert %ToolReturn{tool_name: "update", status: :succeeded, content: "updated"} =
+               Enum.find(
+                 ExAgent.Message.parts(result.messages),
+                 &match?(%ToolReturn{tool_name: "update"}, &1)
+               )
+
+      refute_received {:looked_up, _}
+      refute_received {:updated, _, _}
     end
   end
 
@@ -156,7 +261,7 @@ defmodule ExAgent.Tool.CodeModeContinuationTest do
   end
 
   defp ref(id), do: %{"id" => id, "version" => "1"}
-  defp call(name), do: %ToolCall{tool_name: name, tool_call_id: name, args: %{}}
+  defp call(name, args \\ %{}), do: %ToolCall{tool_name: name, tool_call_id: name, args: args}
 
   defp store(:ets) do
     start_supervised!({Store.ETS, name: __MODULE__})

@@ -617,7 +617,7 @@
        ],
        candidate_variants: [:approval_requested_deferral_kind,
         :approval_requested_permission_rule, :approval_requested_timer, :child_run_stopped,
-        :job_started]
+        :job_started, :tool_call_program_step]
      ]},
     {ExAgent.Jobs,
      [
@@ -1558,7 +1558,7 @@
          {:partial, nil, :required, :stable},
          {:reason, nil, :required, :stable}
        ],
-       candidate_variants: [:shared_spend_budget_errors]
+       candidate_variants: [:shared_spend_budget_errors, :tool_program_retention]
      ]},
     {ExAgent.RunPaused,
      [
@@ -2140,7 +2140,7 @@
     {ExAgent.Telemetry,
      [
        api: [{:function, :metrics, 0, [stability: :stable, arities: [0]]}],
-       candidate_variants: [:genai_attempt_metadata],
+       candidate_variants: [:genai_attempt_metadata, :tool_program_step_metadata],
        events: [
          {[:exagent, :compaction, :stop], :stable},
          {[:exagent, :conversations, :activation], :stable},
