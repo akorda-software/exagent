@@ -186,7 +186,7 @@ compatibilidad abarca también la semántica y los formatos documentados.
 | MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `MCP.Client.Tasks`, `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory` |
 | Pruebas y evaluación | `Eval.Online` con su cola local | `Case`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Online.Durable`, `Eval.Report`, `Eval.Result`, `Eval.Scenario`, `Eval.Suite`, `Fixture`, `Testing` |
 | Observabilidad | `Observability.BoundedProcessor` | `Observability.OpenTelemetry`, `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
-| Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval` |
+| Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval`, `mix exagent.catalog.lock` |
 | Paquetes del checkout | — | `KinoExAgent` y `ExAgentAsh` |
 
 Variantes candidatas dentro de contratos estables:
@@ -2105,6 +2105,33 @@ incompatibilidad deja diagnóstico duradero en Jobs. El catálogo convive
 con las funciones de resolución del host. Las colas pueden servir versiones
 distintas usando la definición guardada para encaminar cada entrega.
 
+`Catalog.fingerprint/1` deriva una referencia de definición de agente
+con JSON canónico v1 y SHA-256. Reutiliza el inventario de tools y los
+descriptores de salida, traspasos, política de permisos y modelo de C7.
+Incluye tools de capabilities, validadores, instrucciones y códec. Una
+función aporta el módulo, nombre y aridad. El host versiona los cambios
+de comportamiento bajo el mismo nombre y los valores capturados.
+
+El chat generado conserva la tool anterior y su modelo y códec bajo
+las dos referencias heredadas. `Catalog.legacy_generated_binding/4`
+reconstruye el binding derivado por el generador anterior hasta que se
+retiren esos registros. `mix exagent.catalog.lock` guarda la
+referencia activa derivada y las referencias ya protegidas en
+`priv/exagent/catalog.lock`. Cada entrada vincula el agente y el
+binding que sirve el catálogo. El test generado y Doctor requieren que
+el lock esté al día y que cada definición protegida siga disponible.
+Doctor ejecuta esta comprobación local con `--check-catalog-lock`.
+El censo sigue siendo la evidencia de retirada para cada ámbito.
+
+Si falta la definición de una entrega del chat, Oban aplaza hasta 15 s
+por entrega durante un máximo de 900 s desde la inserción del Job.
+`:chat_definition_wait_seconds` configura ese plazo. Los aplazamientos
+mantienen el presupuesto de intentos. Al vencer, Oban registra
+`{:definition_unavailable, ref}` al cancelar la entrega y el worker
+emite `[:exagent, :catalog, :definition_wait_expired]`. La decisión y
+revisión de C7 quedan disponibles para reencolar la entrega exacta
+cuando se reponga su definición.
+
 `Continuation.census/2` agrega las cabeceras por ámbito y cuádrupla de tipo,
 definición, política y modelo, con desglose por estado. Incluye hojas y pasos
 guardados de workflows y permite incluir terminales en varios ámbitos.
@@ -3588,6 +3615,27 @@ Reabrir uno exige una entrada en el registro de decisiones.
   y privacidad, más un Server C7 local con TestModel. El cliente oficial
   1.0.5 en Node 26 leyó el SSE de la receta con éxito, pausa, reanudación
   y fallo protegido. [AG-UI 1.0](https://docs.ag-ui.com/spec/1.0)
+
+### 2026-11-27 — Huella de definición y candado de despliegue (ola 29, propuesta 1)
+
+- **Problema.** La huella del chat omitía salida, permisos y códec. Una
+  aprobación quedó en la revisión original y un Job de 24 horas recibió
+  otra vez `{:snooze, 15}` al desplegar sin la versión guardada.
+- **Decisión.** Derivar las referencias en el catálogo a partir de los
+  descriptores C7, conservar las entradas anteriores y verificar su
+  disponibilidad y huella en el lock de despliegue. Acotar el
+  aplazamiento de Oban y registrar el vencimiento.
+- **Alternativas.** Una revisión manual deja cambios sin detectar.
+  Aceptar solo la presencia de una clave permite asociarla a otra tool.
+  Volver a intentar toda la entrega tras el plazo consume la cola.
+- **Impacto y migración.** Los chats generados derivan referencias
+  nuevas para las admisiones. Conservan las referencias y el códec
+  antiguos para restaurar. El lock se incorpora antes de desplegar.
+  El vencimiento del worker guarda el diagnóstico sin modificar C7.
+  [Migración](../guides/migration.md#lock-durable-agent-definitions-before-deployment)
+- **Evidencia.** Regresión del Job vencido, reanudación de la aprobación
+  heredada, verificación de huellas y rotación de versiones protegidas.
+  [Roadmap](../development/roadmap.md)
 
 ### 2026-11-26 — Schema vacío por defecto en tools ReqLLM (G3-w28)
 

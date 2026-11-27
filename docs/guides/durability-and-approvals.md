@@ -814,6 +814,14 @@ agent and its binding. The operation resolves the effect's saved leaf.
 Use the same catalogue as `:delegate_definitions` for static workflow
 delegates or as the worker's `:definition` for durable Jobs.
 
+Before deploying, use `Catalog.fingerprint/1` to derive an agent reference
+from its definition and binding. In a generated chat, record the active
+reference with `mix exagent.catalog.lock` and verify it with the generated
+test or Doctor's `--check-catalog-lock`. Keep earlier locked versions in
+the catalogue. The generated Oban worker eventually cancels deliveries
+whose versions remain absent and keeps the C7 approval available.
+[Deployment steps](migration.md#lock-durable-agent-definitions-before-deployment)
+
 After stopping admissions to a version, call
 `Continuation.census(scopes, include_closed: true)` with the trusted chat,
 workflow and Jobs scopes. Use `Jobs.Durable.store/1` to get each Jobs scope.

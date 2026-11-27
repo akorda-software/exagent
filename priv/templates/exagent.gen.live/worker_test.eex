@@ -2,6 +2,10 @@ defmodule <%= @host %>.Agents.ResumeWorkerTest do
   use <%= @host %>.DataCase, async: false
   alias <%= @host %>.Agents.ResumeWorker
 
+  test "the deployed chat definition is covered by the catalog lock" do
+    assert :ok = Mix.Tasks.Exagent.Catalog.Lock.run(["--check"])
+  end
+
   test "a job cannot create an unknown conversation" do
     id = Ecto.UUID.generate()
     reference = %{"version" => 1, "id" => id, "record_id" => "record", "run_id" => "run", "revision" => 1}

@@ -40,6 +40,8 @@ defmodule Mix.Tasks.Exagent.Doctor do
   It reads headers and lease keys without loading journal bodies.
   With a scoped `:store` or a list of `:catalog_scopes`, and a `:catalog`,
   `--check-catalog` reads run headers and warns about missing versions.
+  `--check-catalog-lock` verifies the deployment lock for the configured
+  `:exagent_catalog_lock` target without starting the host.
   Configure `:jobs_repo` with the Repo used by Jobs.Durable. The read-only
   `--check-jobs` verifies the admission table on that Repo's search path.
   For shared PostgreSQL quota, configure `:quota_repo` with the Repo used
@@ -62,6 +64,7 @@ defmodule Mix.Tasks.Exagent.Doctor do
     check_run_headers: [:boolean, :keep],
     check_recovery: [:boolean, :keep],
     check_catalog: [:boolean, :keep],
+    check_catalog_lock: [:boolean, :keep],
     check_jobs: [:boolean, :keep],
     check_quota: [:boolean, :keep]
   ]
@@ -74,7 +77,7 @@ defmodule Mix.Tasks.Exagent.Doctor do
     unless rest == [] and invalid == [] and Keyword.keys(cli) == Enum.uniq(Keyword.keys(cli)),
       do:
         Mix.raise(
-          "Use --model MODEL, --profile PROFILE, --catalogue-max-age-days DAYS, --json, --check-store, --check-run-headers, --check-recovery, --check-catalog, --check-jobs or --check-quota."
+          "Use --model MODEL, --profile PROFILE, --catalogue-max-age-days DAYS, --json, --check-store, --check-run-headers, --check-recovery, --check-catalog, --check-catalog-lock, --check-jobs or --check-quota."
         )
 
     app = Mix.Project.config()[:app] || Mix.raise("Run mix exagent.doctor in a consumer project.")

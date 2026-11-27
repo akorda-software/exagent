@@ -51,6 +51,7 @@ defmodule ExAgent.Mix.Doctor do
           opts[:catalog],
           opts[:check_catalog] == true
         ) ++
+        catalog_lock_checks(app, opts[:check_catalog_lock] == true) ++
         jobs_checks(opts[:jobs_repo], opts[:check_jobs] == true) ++
         quota_checks(opts[:quota_repo], opts[:check_quota] == true) ++
         repo_checks(Application.get_env(app, :ecto_repos, []), running, store) ++
@@ -691,6 +692,18 @@ defmodule ExAgent.Mix.Doctor do
         %{open: census.open},
         false
       )
+
+  defp catalog_lock_checks(_, false), do: []
+
+  defp catalog_lock_checks(app, true) do
+    case ExAgent.Mix.CatalogLock.check(app) do
+      {:ok, active} ->
+        [row("catalog.lock", :ok, "Deploy with the locked definitions.", %{active: active})]
+
+      {:error, reason} ->
+        [row("catalog.lock", :missing, ExAgent.Mix.CatalogLock.action(reason))]
+    end
+  end
 
   defp jobs_checks(nil, false), do: []
 

@@ -8,15 +8,23 @@ defmodule ExAgent.Continuation.HandoffCatalog do
 
   @changed {:error, :continuation_handoff_catalog_changed}
 
-  def bind(%ExAgent{handoffs: []} = agent, _config) do
+  def bind(agent, config), do: bind(agent, config, &frame_definition/2)
+
+  def fingerprint(agent, config) do
+    with {:ok, catalog} <- bind(agent, config, &portable_definition/2) do
+      {:ok, if(catalog, do: [catalog.fingerprint, catalog.policies])}
+    end
+  end
+
+  defp bind(%ExAgent{handoffs: []} = agent, _config, _describe) do
     with :ok <- ExAgent.Run.Handoff.check_durable(agent, :agent_delegate), do: {:ok, nil}
   end
 
-  def bind(agent, config) do
+  defp bind(agent, config, describe) do
     with :ok <- DurableCapabilities.check(:handoff, :agent) do
       if config[:rehydrate_tools],
         do: DurableCapabilities.reject(:handoff),
-        else: definition(agent, [], config.policy)
+        else: definition(agent, [], config.policy, describe)
     end
   rescue
     _ -> DurableCapabilities.reject(:handoff)
@@ -50,48 +58,68 @@ defmodule ExAgent.Continuation.HandoffCatalog do
   end
 
   # A delegated run has its own restore semantics.
-  defp definition(agent, path, policy) do
+  defp definition(agent, path, policy, describe) do
     with true <- length(path) <= 16,
          true <- is_nil(agent.context_overflow),
          true <- Enum.all?(agent.tools, &is_nil(&1.delegation)),
-         {:ok, targets, policies} <- targets(agent.handoffs, path, policy),
-         {:ok, tools} <- Frame.inventory(agent.tools),
-         {:ok, output} <- Frame.output_fingerprint(Loop.parameters(agent, [])),
-         {:ok, model} <- Model.continuation_binding(agent.model),
-         {:ok, fingerprint} <-
-           Record.digest(%{
-             model: [model_identity(agent.model), model],
-             name: agent.name,
-             settings: Map.from_struct(agent.model_settings),
-             instructions: Enum.map(agent.instructions, &instruction/1),
-             output: output,
-             output_implementation: Enum.map(ExAgent.Output.branches!(agent.output), &branch/1),
-             output_validators: Enum.map(agent.output_validators, &callback/1),
-             capabilities: Enum.map(agent.capabilities, &to_string(Capabilities.impl(&1))),
-             rate_limiter: limiter_binding(agent.rate_limiter),
-             usage: usage(agent.usage_limits),
-             limits: [
-               agent.max_steps,
-               to_string(agent.on_max_steps),
-               agent.tool_timeout,
-               agent.max_payload_bytes,
-               agent.max_history_bytes,
-               agent.output_retries
-             ],
-             tools: Enum.map(agent.tools, &tool(&1, tools[&1.name])),
-             handoffs: Enum.map(agent.handoffs, &targets[&1.id].fingerprint)
-           }) do
+         {:ok, targets, policies} <- targets(agent.handoffs, path, policy, describe),
+         handoffs = Enum.map(agent.handoffs, &targets[&1.id].fingerprint),
+         {:ok, data} <- describe.(agent, policy),
+         {:ok, fingerprint} <- Record.digest(Map.merge(common_fields(agent, handoffs), data)) do
       {:ok, %{fingerprint: fingerprint, targets: targets, policies: policies}}
     else
       _ -> DurableCapabilities.reject(:handoff)
     end
   end
 
-  defp targets(entries, path, policy) do
+  defp common_fields(agent, handoffs) do
+    %{
+      name: agent.name,
+      settings: Map.from_struct(agent.model_settings),
+      rate_limiter: limiter_binding(agent.rate_limiter),
+      usage: usage(agent.usage_limits),
+      limits: [
+        agent.max_steps,
+        to_string(agent.on_max_steps),
+        agent.tool_timeout,
+        agent.max_payload_bytes,
+        agent.max_history_bytes,
+        agent.output_retries
+      ],
+      handoffs: handoffs
+    }
+  end
+
+  # Keep the published frame descriptor byte-for-byte compatible. The catalog
+  # projection uses stable function identities even for nested handoff agents.
+  defp frame_definition(agent, _policy) do
+    with {:ok, tools} <- Frame.inventory(agent.tools),
+         {:ok, output} <- Frame.output_fingerprint(Loop.parameters(agent, [])),
+         {:ok, model} <- Model.continuation_binding(agent.model) do
+      {:ok,
+       %{
+         model: [model_identity(agent.model), model],
+         instructions: Enum.map(agent.instructions, &instruction/1),
+         output: output,
+         output_implementation: Enum.map(ExAgent.Output.branches!(agent.output), &branch/1),
+         output_validators: Enum.map(agent.output_validators, &callback/1),
+         capabilities: Enum.map(agent.capabilities, &to_string(Capabilities.impl(&1))),
+         tools: Enum.map(agent.tools, &tool(&1, tools[&1.name]))
+       }}
+    end
+  end
+
+  defp portable_definition(agent, policy) do
+    with {:ok, data} <- ExAgent.Catalog.Fingerprint.definition(agent, policy) do
+      {:ok, Map.put(data, :model_identity, model_identity(agent.model))}
+    end
+  end
+
+  defp targets(entries, path, policy, describe) do
     Enum.reduce_while(entries, {:ok, %{}, %{}}, fn entry, {:ok, targets, policies} ->
       route = path ++ [entry.id]
 
-      with {:ok, child} <- definition(entry.agent, route, policy),
+      with {:ok, child} <- definition(entry.agent, route, policy, describe),
            {:ok, fingerprint} <- Record.digest(target_binding(entry, child.fingerprint)) do
         rules = Capabilities.guardrails!(entry.agent.capabilities)
         descriptor = GuardrailEvidence.destination(rules, entry.policy || policy)

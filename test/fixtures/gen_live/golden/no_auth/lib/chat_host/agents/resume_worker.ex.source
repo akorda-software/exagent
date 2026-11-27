@@ -4,6 +4,9 @@ defmodule ChatHost.Agents.ResumeWorker do
   alias ChatHost.{Agents, Chat.Conversation}
   alias ChatHost.Repo, as: Repo
 
+  @definition_wait_seconds 900
+  @definition_poll_seconds 15
+
   def for_definition(args, definition, opts \\ []) do
     queues = Application.get_env(:chat_host, :chat_resume_queues, %{})
     opts = if queue = queues[definition], do: Keyword.put(opts, :queue, queue), else: opts
@@ -34,7 +37,7 @@ defmodule ChatHost.Agents.ResumeWorker do
   def wake_recovered(_), do: :leave
 
   @impl true
-  def perform(%Oban.Job{args: %{"conversation" => id} = args}) do
+  def perform(%Oban.Job{args: %{"conversation" => id} = args} = job) do
     with {:ok, id} <- Ecto.UUID.cast(id),
          {:ok, reference} <- reference(args, id),
          %Conversation{} = row <- Repo.get(Conversation, id),
@@ -61,11 +64,14 @@ defmodule ChatHost.Agents.ResumeWorker do
       {:error, reason} = error when reason in [:unavailable, :result_unconfirmed] ->
         error
 
-      {:error, {:restore_failed, {:definition_unavailable, _}}} ->
-        {:snooze, 15}
+      {:error, {:restore_failed, {:definition_unavailable, ref}}} ->
+        wait_for_definition(job, ref)
 
-      {:error, {:definition_unavailable, _}} ->
-        {:snooze, 15}
+      {:error, {:definition_unavailable, ref}} ->
+        wait_for_definition(job, ref)
+
+      {:error, %ExAgent.RunError{reason: {:definition_unavailable, ref}}} ->
+        wait_for_definition(job, ref)
 
       {:error, {:restore_failed, {:definition_incompatible, _} = reason}} ->
         {:cancel, reason}
@@ -82,6 +88,29 @@ defmodule ChatHost.Agents.ResumeWorker do
   end
 
   def perform(%Oban.Job{}), do: {:cancel, :invalid_resume_job}
+
+  defp wait_for_definition(job, ref) do
+    wait =
+      Application.get_env(:chat_host, :chat_definition_wait_seconds, @definition_wait_seconds)
+
+    unless is_integer(wait) and wait >= 0,
+      do: raise(ArgumentError, "chat_definition_wait_seconds must be a nonnegative integer")
+
+    attempt = job.attempted_at || DateTime.utc_now()
+    age = max(0, DateTime.diff(attempt, job.inserted_at || attempt, :second))
+    remaining = wait - age
+
+    if remaining > 0 do
+      {:snooze, min(remaining, @definition_poll_seconds)}
+    else
+      :telemetry.execute([:exagent, :catalog, :definition_wait_expired], %{count: 1}, %{
+        job_id: job.id,
+        definition: ref
+      })
+
+      {:cancel, {:definition_unavailable, ref}}
+    end
+  end
 
   defp reference(
          %{

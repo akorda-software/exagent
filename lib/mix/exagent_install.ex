@@ -225,8 +225,25 @@ if Code.ensure_loaded?(Igniter) do
             [:exagent_chat],
             Module.concat(host, Agents.Chat)
           )
+          |> Config.configure_new(
+            "config.exs",
+            app,
+            [:exagent_catalog_lock],
+            {Module.concat(host, Agents.Chat), :catalog_lock, []}
+          )
+          |> catalog_lock_notice()
           |> routes(router, auth)
       end
+    end
+
+    defp catalog_lock_notice(i) do
+      if Igniter.exists?(i, "priv/exagent/catalog.lock"),
+        do: i,
+        else:
+          Igniter.add_notice(
+            i,
+            "Run mix exagent.catalog.lock and commit priv/exagent/catalog.lock."
+          )
     end
 
     defp module_directory(i, nil), do: {i, nil}

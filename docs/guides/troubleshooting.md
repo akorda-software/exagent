@@ -74,6 +74,12 @@ settled unadopted records. Legacy headers can leave the report
 `:unverified` until they are rebuilt.
 [Versioned deployments](durability-and-approvals.md#deploy-with-open-continuations)
 
+Use `--check-catalog-lock` to verify `priv/exagent/catalog.lock` with the
+compiled host configuration and its `:exagent_catalog_lock` callback.
+The required `catalog.lock` row reports missing or changed definitions
+and explains how to restore an earlier definition or refresh the lock.
+[Deployment steps](migration.md#lock-durable-agent-definitions-before-deployment)
+
 When a required check is missing, the task prints the report and then
 raises `Mix.Error` in the running host. Rescue that exception if the
 caller needs to continue after collecting the report. The Mix CLI exits

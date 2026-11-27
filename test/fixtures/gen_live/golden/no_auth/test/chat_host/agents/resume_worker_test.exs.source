@@ -2,6 +2,10 @@ defmodule ChatHost.Agents.ResumeWorkerTest do
   use ChatHost.DataCase, async: false
   alias ChatHost.Agents.ResumeWorker
 
+  test "the deployed chat definition is covered by the catalog lock" do
+    assert :ok = Mix.Tasks.Exagent.Catalog.Lock.run(["--check"])
+  end
+
   test "a job cannot create an unknown conversation" do
     id = Ecto.UUID.generate()
 

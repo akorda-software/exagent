@@ -13,6 +13,12 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Huella y candado de despliegue (ola 29, propuesta 1).** API candidata
+  para derivar referencias de agentes y verificar las versiones protegidas
+  con Mix, Doctor y el chat generado. El worker registra la versión
+  ausente al vencer su plazo y permite reentregar la revisión aprobada.
+  [Migración](../guides/migration.md#lock-durable-agent-definitions-before-deployment)
+
 - **Permisos por argumento (ola 28, propuesta 5).** Admisión por globs de
   argumentos validados, última coincidencia y referencia de la regla
   que solicitó aprobación. El suelo versionado se conserva en C7.
@@ -858,6 +864,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 |---|---|
 | Ola 28 · Manifiesto de API estable (propuesta 1) | Inventario v1 generado de módulos estables, aridades, defaults y campos, callbacks, validadores seleccionados y Telemetry. ExDoc y la suite verifican las anotaciones por función. El ensayo de despliegue y el caso G3-w28 de Luna con Lifeline respaldan `Jobs.Durable.recovery/2`. El catálogo, las reglas por argumento y las demás variantes con evidencia parcial conservan el nivel candidato. [Diseño](../architecture/design.md#3-mapa-de-módulos-y-estabilidad) · [Migración](../guides/migration.md#check-the-api-stability-tier) |
 | Ola 29 · AG-UI (propuesta 10) | Codificador puro candidato, fijado a AG-UI 1.0. Secuencias completas, propiedades de orden y privacidad y reanudación con un Server C7 offline. Cliente oficial 1.0.5 en Node 26 sobre el SSE de la receta. Pendiente la adopción en consumidores desplegados. [Receta](../guides/recipes/framework-integrations.md#serve-ag-ui-from-phoenix) |
+| Ola 29 · Huella y candado de despliegue (propuesta 1) | Implementado. Regresiones offline de huella, lock y entrega Oban con aprobación heredada. La adopción con un proveedor real queda pendiente. [Migración](../guides/migration.md#lock-durable-agent-definitions-before-deployment) |
 | Ola 28 · Autorización HTTP y API Tasks en MCP (propuesta 6 y QA-w28a H1) | Implementado. El cliente devuelve desafíos Bearer tipados y el Plug sirve metadatos RFC 9728 con autorización del host. Finch, Mint y el SDK oficial de Python 2.2.0 en loopback cubren el desafío y la rotación explícita. `MCP.Client.Tasks` distingue IDs olvidados. M2 conserva la incertidumbre tras cancelar y la cierra por CAS con evidencia independiente y un solo despacho. [Migración](../guides/migration.md#handle-mcp-authorization-challenges) · [Conciliación](../guides/mcp.md#reconcile-a-task-the-peer-no-longer-knows) |
 | Ola 28 · Embeddings y rerank (propuesta 7) | API candidata sobre stock con una reserva por petición, uso cualificado y trazas GenAI. Loopback con OpenAI, Google y Cohere, tools sync y stream con TestModel, y restauración C7 en ETS y PostgreSQL privado. G3 pasó una petición en OpenAI y otra en Google. Subtotal stock de USD 0,000001 y un coste desconocido. Rerank real queda pendiente de una credencial compatible. [Cualificación](../guides/models-and-limits.md#qualify-embeddings-and-rerank) |
 | Ola 28 · Catálogo y censo de versiones (propuesta 2 y ensayo de adopción) | API candidata. Chat generado, Jobs y workflows usan la versión guardada. Se prueban versiones ausentes, binding incompatible, adopción explícita y censo de varios ámbitos. [Migración](../guides/migration.md#deploy-versioned-definitions-and-recovery-policies) |

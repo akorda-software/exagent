@@ -142,8 +142,9 @@ defmodule ExAgent.InstallTest do
 
     assert generated.assigns.test_files["lib/support_saas_web/router.ex"] =~ ~s|live("/chat"|
 
-    assert generated.assigns.test_files["lib/support_saas/agents/chat.ex"] =~
-             ~s|Application.get_env(:support_saas, :chat_model, "test")|
+    chat = generated.assigns.test_files["lib/support_saas/agents/chat.ex"]
+    assert chat =~ ~s|@default_model "test"|
+    assert chat =~ ~s|Application.get_env(:support_saas, :chat_model, @default_model)|
 
     for path <- Path.wildcard(Path.join(@fixtures, "gen_live/golden/auth/{lib,test}/**/*.source")) do
       relative = Path.relative_to(path, Path.join(@fixtures, "gen_live/golden/auth"))

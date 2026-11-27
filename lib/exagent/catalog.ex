@@ -11,7 +11,8 @@ defmodule ExAgent.Catalog do
   The catalogue is host configuration and contains executable code.
   """
 
-  alias ExAgent.{Continuation, Options, Tool}
+  alias ExAgent.{Continuation, Options, Permissions, Tool}
+  alias ExAgent.Catalog.Fingerprint
   alias ExAgent.Continuation.{HandoffCatalog, HandoffJournal, Record}
   alias ExAgent.Coordination.{Composition, Flow}
 
@@ -51,6 +52,89 @@ defmodule ExAgent.Catalog do
           handoff_policies: %{}
         }
   @type entry :: agent_entry() | workflow_entry()
+
+  @doc """
+  Derive a versioned definition reference for a durable agent.
+
+  Supply `:id`, `:agent`, the `:policy` and `:model_ref` references, and the
+  `:model_codec` used by the continuation. Pass the turn's `:permissions`
+  and optional `:rehydrate_tools` when they are configured.
+
+  The version hashes a canonical JSON description of the declared inventory
+  (including capability tools), output, handoffs, policy, model binding and
+  codec. It uses module, name and arity for functions. Keep the versioned
+  policy or model reference current for behavior changes inside the same
+  function, including changes to captured values. The fingerprint does not
+  call tools, output functions or the codec, or send model requests.
+
+      codec = ExAgent.Models.ReqLLM.codec()
+      policy = %{"id" => "review-policy", "version" => "1"}
+      model = %{"id" => "review-model", "version" => "1"}
+      ExAgent.Catalog.fingerprint(id: "review", agent: agent, policy: policy,
+        model_ref: model, model_codec: codec)
+  """
+  @spec fingerprint(keyword()) :: {:ok, definition_ref()} | {:error, term()}
+  def fingerprint(opts) do
+    label = "Catalog.fingerprint"
+    required = [:id, :agent, :policy, :model_ref, :model_codec]
+    opts = Options.validate!(opts, label, required ++ [:permissions, :rehydrate_tools], required)
+
+    Options.check!(Record.text?(opts[:id]), label, :id, "a definition identifier")
+    Options.check!(is_struct(opts[:agent], ExAgent), label, :agent, "an ExAgent definition")
+
+    for key <- [:policy, :model_ref] do
+      Options.check!(Record.reference?(opts[key]), label, key, "a versioned reference")
+    end
+
+    Options.check!(valid_codec?(opts[:model_codec]), label, :model_codec, "a model codec")
+
+    Options.check!(
+      is_nil(opts[:permissions]) or is_struct(opts[:permissions], Permissions),
+      label,
+      :permissions,
+      "an ExAgent.Permissions policy or nil"
+    )
+
+    Options.check!(
+      is_nil(opts[:rehydrate_tools]) or is_function(opts[:rehydrate_tools], 1),
+      label,
+      :rehydrate_tools,
+      "a function of arity 1 or nil"
+    )
+
+    opts[:agent] |> ExAgent.Run.Config.definition!() |> Fingerprint.reference(Map.new(opts))
+  end
+
+  @doc """
+  Reconstruct the binding emitted by an earlier `mix exagent.gen.live`
+  without a deployment lock. Pass the original definition ID, agent,
+  revision and model codec. Use the result to serve existing records
+  until their references can be retired. Use `fingerprint/1` for new
+  definitions.
+  """
+  @spec legacy_generated_binding(String.t(), ExAgent.t(), String.t(), map()) ::
+          {:ok, map()} | {:error, term()}
+  def legacy_generated_binding(id, agent, revision, codec) do
+    label = "Catalog.legacy_generated_binding"
+
+    Options.check!(
+      Record.text?(id) and Record.text?(id <> "-policy"),
+      label,
+      :id,
+      "a definition identifier that fits the generated model and policy references"
+    )
+
+    Options.check!(is_struct(agent, ExAgent), label, :agent, "an ExAgent definition")
+    Options.check!(Record.text?(revision), label, :revision, "a definition revision")
+    Options.check!(valid_codec?(codec), label, :model_codec, "a model codec")
+
+    Fingerprint.legacy_generated_binding(
+      id,
+      ExAgent.Run.Config.definition!(agent),
+      revision,
+      codec
+    )
+  end
 
   @doc """
   Build a catalogue from `{reference, agent, binding, tools}` entries.
@@ -284,13 +368,16 @@ defmodule ExAgent.Catalog do
          %{definition: ref, policy: policy, model_ref: model_ref, model_codec: codec} = binding,
          ref
        ) do
-    Record.reference?(policy) and Record.reference?(model_ref) and
-      Record.exact?(codec, [:dump, :load]) and is_function(codec.dump, 1) and
-      is_function(codec.load, 2) and
+    Record.reference?(policy) and Record.reference?(model_ref) and valid_codec?(codec) and
       Enum.all?(Map.keys(binding), &(&1 in @binding_keys)) and
       (is_nil(binding[:rehydrate_tools]) or is_function(binding[:rehydrate_tools], 1)) and
       Map.get(binding, :max_checkpoint_bytes, Record.max_bytes()) in 1..Record.max_bytes()
   end
 
   defp valid_binding?(_, _), do: false
+
+  defp valid_codec?(codec),
+    do:
+      Record.exact?(codec, [:dump, :load]) and is_function(codec.dump, 1) and
+        is_function(codec.load, 2)
 end

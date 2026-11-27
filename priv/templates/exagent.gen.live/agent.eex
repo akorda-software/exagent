@@ -1,10 +1,12 @@
 defmodule <%= @host %>.Agents.Chat do
   alias <%= @host %>.{Agents, Chat, Chat.Conversation}
   alias <%= @repo %>, as: Repo
-  alias ExAgent.{Catalog, Model, Tool}
+  alias ExAgent.{Catalog, Tool}
 
-  # Bump this revision for callable, instruction, policy or codec changes.
-  @definition_revision "1"
+  @default_model <%= @model %>
+  # Advance the policy reference when the behavior of a named callback changes.
+  @policy %{"id" => "chat-policy", "version" => "2"}
+  @model_ref %{"id" => "chat-model", "version" => "2"}
   <%= if @auth do %>
   def namespace(%<%= @scope %>{user: %{id: id}}) when is_integer(id) or is_binary(id), do: "user/" <> to_string(id)
   <% else %>
@@ -17,7 +19,8 @@ defmodule <%= @host %>.Agents.Chat do
   <% end %>
 
   def agent(_namespace) do
-    ExAgent.new(model: model(), tools: [review_note_v1()])
+    ExAgent.new(model: Application.get_env(:<%= @app %>, :chat_model, @default_model),
+      tools: [review_note_v2()])
   end
 
   # Resolve trusted runtime dependencies here for both the LiveView and Oban.
@@ -26,78 +29,65 @@ defmodule <%= @host %>.Agents.Chat do
   # Return :ok to admit a fresh prompt. Run any remote classification here.
   def admit_prompt(_scope, _key, _prompt), do: :ok
 
-  defp model, do: Application.get_env(:<%= @app %>, :chat_model, <%= @model %>)
-
-  # Keep the original implementation and schema while its versions are open.
-  defp review_note_v1 do
+  defp review_note(version) do
+    schema = %{"type" => "object", "properties" => %{"note" => %{"type" => "string"}}, "required" => ["note"]}
+    schema = if version == 2, do: Map.put(schema, "additionalProperties", false), else: schema
     Tool.new(name: "review_note", requires_approval: true, description: "Return a note after approval",
-      parameters_json_schema: %{"type" => "object", "properties" => %{"note" => %{"type" => "string"}}, "required" => ["note"]},
-      call: fn _, %{"note" => note} -> {:ok, note} end)
+      parameters_json_schema: schema, call: &return_note/2)
   end
 
-  def continuation, do: continuation(agent(nil))
+  defp review_note_v1, do: review_note(1)
+  defp review_note_v2, do: review_note(2)
+  defp return_note(_, %{"note" => note}), do: {:ok, note}
 
-  def continuation(agent) do
-    Map.merge(binding(agent, @definition_revision), %{durability: :durable, expires_at: nil, lease_ms: 30_000})
+  def continuation, do: continuation(nil, agent(nil))
+  def continuation(agent), do: continuation(nil, agent)
+
+  def continuation(namespace, agent) do
+    Map.merge(binding(namespace, agent), %{durability: :durable, expires_at: nil, lease_ms: 30_000})
   end
 
-  def catalog(_namespace, active) do
-    # Keep the previous model and codec here when changing their configuration.
-    previous = ExAgent.new(model: model(), tools: [review_note_v1()])
-    previous_binding = binding(previous, "1")
-    active_binding = binding(active, @definition_revision)
+  def catalog(namespace, active) do
+    # Keep the previous tool, model and codec while its records are in use.
+    previous = ExAgent.new(model: Application.get_env(:<%= @app %>, :chat_previous_model, @default_model),
+      tools: [review_note_v1()])
+    codec = Application.get_env(:<%= @app %>, :chat_previous_codec, default_codec(previous.model))
+    {:ok, previous_binding} = Catalog.legacy_generated_binding("chat", previous, "1", codec)
+    active_binding = binding(namespace, active)
     legacy = %{"id" => "chat", "version" => "1"}
 
-    entries = [
+    Catalog.new([
       {active_binding.definition, active, active_binding},
       {previous_binding.definition, previous, previous_binding},
       {legacy, previous, %{previous_binding | definition: legacy, policy: legacy, model_ref: legacy}}
-    ]
-
-    Catalog.new(Enum.uniq_by(entries, &elem(&1, 0)))
+    ])
   end
 
-  defp binding(agent, revision) do
-    model = agent.model
-    {:ok, model_binding} = Model.continuation_binding(model)
-    model_ref = reference("chat-model", {Model.system(model), Model.model_name(model), model_binding})
-    policy = %{"id" => "chat-policy", "version" => revision}
-
-    tools = Enum.map(agent.tools, fn tool ->
-      {Tool.definition(tool), Map.take(tool, [:kind, :effect, :requires_approval, :requires_deferral,
-        :takes_ctx, :execution_binding, :result_mode, :result_schema, :max_retries])}
-    end)
-
-    instructions = Enum.map(agent.instructions, fn
-      %ExAgent.Message.Part.System{content: content} -> content
-      function ->
-        info = Function.info(function)
-        {info[:module], info[:name], info[:arity]}
-    end)
-
-    %{definition: reference("chat", {revision, policy, model_ref, tools, instructions}), policy: policy,
-      model_ref: model_ref, model_codec: Application.get_env(:<%= @app %>, :chat_codec, default_codec(model))}
+  def catalog_lock do
+    opts = Agents.server_options({"catalog-lock", nil})
+    {opts[:continuation].definition, opts[:continuation_catalog]}
   end
 
-  defp reference(id, data) do
-    version = :crypto.hash(:sha256, :erlang.term_to_binary(data, [:deterministic]))
-    %{"id" => id, "version" => Base.encode16(version, case: :lower)}
+  defp binding(namespace, agent) do
+    codec = Application.get_env(:<%= @app %>, :chat_codec, default_codec(agent.model))
+    {:ok, ref} = Catalog.fingerprint(id: "chat", agent: agent, policy: @policy,
+      model_ref: @model_ref, model_codec: codec, permissions: Agents.run_options(namespace, :turn)[:permissions])
+    %{definition: ref, policy: @policy, model_ref: @model_ref, model_codec: codec}
   end
 
   defp default_codec(%ExAgent.Models.Test{}), do: test_codec()
   defp default_codec(_model), do: ExAgent.Models.ReqLLM.codec()
 
   defp test_codec do
-    %{
-      dump: fn %ExAgent.Models.Test{index: index} when is_integer(index) and index >= 0 ->
-        {:ok, %{"index" => index}}
-      end,
-      load: fn %ExAgent.Models.Test{} = model, %{"index" => index}
-               when is_integer(index) and index >= 0 ->
-        {:ok, %{model | index: index}}
-      end
-    }
+    %{dump: &dump_test_model/1, load: &load_test_model/2}
   end
+
+  defp dump_test_model(%ExAgent.Models.Test{index: index}) when is_integer(index) and index >= 0,
+    do: {:ok, %{"index" => index}}
+
+  defp load_test_model(%ExAgent.Models.Test{} = model, %{"index" => index})
+       when is_integer(index) and index >= 0,
+    do: {:ok, %{model | index: index}}
 
   def authorize(:system, operation, %{id: id, record: %{"key" => [namespace, "agent", id]}})
       when operation in [:recover, :cancel, :retry_effect, :reconcile_tool, :resume] do

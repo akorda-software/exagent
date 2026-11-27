@@ -22,6 +22,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   the transport and authorizes review decisions.
   [Migration](guides/migration.md#adopt-the-ag-ui-encoder)
 
+- Candidate `Catalog.fingerprint/1` derives durable agent references from
+  their restore contract. Phoenix chat generation keeps the legacy
+  definition and adds a deployment lock checked by the generated test and
+  Doctor. Oban records an expired wait for a missing definition and
+  preserves the approved continuation for redelivery.
+  [Migration](guides/migration.md#lock-durable-agent-definitions-before-deployment)
+
 - ReqLLM accepts the default empty tool parameter schema (`%{}`) as an
   open object inside the required arguments envelope.
   [Migration](guides/migration.md#declare-closed-tools-explicitly)

@@ -1342,6 +1342,53 @@ Oban arguments and continuation reference formats remain valid.
    references. Keep any definition still needed to read retained history.
 [Deploy with open continuations](durability-and-approvals.md#deploy-with-open-continuations)
 
+### Lock durable agent definitions before deployment
+
+Use `Catalog.fingerprint/1` for a new or changed durable agent. Pass the
+agent, a definition ID, the binding's policy and model references and its
+codec. Include the `:permissions` from turn admission and
+`:rehydrate_tools` when used. Equivalent JSON data produces the same
+reference. Version behavior changes inside the same function or captured
+values through the explicit policy or model reference.
+
+For an existing generated chat, keep the previous agent, tool behavior,
+model and codec with the exact references from the deployed configuration.
+The new template includes the stock open-schema `review_note` definition
+under both the original `chat/1` reference and the earlier derived reference.
+Its active definition closes the tool's object schema. Set
+`:chat_previous_model` and `:chat_previous_codec` to the original values
+if they were overridden. Retain explicit entries for customized tools,
+instructions or revisions. `Catalog.legacy_generated_binding/4` rebuilds
+the earlier derived reference with the original definition ID, agent,
+revision and codec. Update the host-owned modules and the
+`:exagent_catalog_lock` configuration from the new generator output.
+
+Run `mix exagent.catalog.lock` on a checkout that serves the deployed
+definition before making changes. Commit `priv/exagent/catalog.lock` with
+the catalogue. The lock stores the active reference and a fingerprint of
+each protected agent and binding. The active reference includes turn
+permissions. A restored run uses the permission floor saved in C7 and
+the host's current permissions.
+
+When the active reference changes, keep the original definition under its
+old reference and rerun `mix exagent.catalog.lock`. Run the generated test
+or `mix exagent.doctor --check-catalog-lock` with the compiled deployment
+configuration. A missing definition or changed code under a protected
+reference blocks updating the lock and passing the checks. After the
+[retirement checks](#deploy-versioned-definitions-and-recovery-policies)
+account for all earlier records, queued jobs and rollback targets, remove
+the retired reference from the catalogue and the lock's `entries` together.
+
+Update the generated `ResumeWorker` to limit missing-definition snoozes.
+`:chat_definition_wait_seconds` sets the maximum age of a Job at a
+missing-definition attempt. It defaults to 900 seconds. Zero parks the
+delivery on its first missing-definition attempt. Oban preserves the
+attempt budget during snoozes. At the deadline it cancels the delivery
+with the missing reference in the Job's errors. Subscribe to
+`[:exagent, :catalog, :definition_wait_expired]` for the Job ID and
+definition. Restore the exact version and retry the cancelled Oban Job
+to deliver the original approved revision.
+
 ### Resume jobs queued by 2.3
 
 Keep the copied Oban worker's module name and argument shape. A job stored

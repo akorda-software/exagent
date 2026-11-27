@@ -2264,6 +2264,7 @@
        mix_switches: [
          catalogue_max_age_days: [:integer, :keep],
          check_catalog: [:boolean, :keep],
+         check_catalog_lock: [:boolean, :keep],
          check_jobs: [:boolean, :keep],
          check_quota: [:boolean, :keep],
          check_recovery: [:boolean, :keep],

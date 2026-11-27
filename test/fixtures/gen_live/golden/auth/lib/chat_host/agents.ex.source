@@ -24,9 +24,11 @@ defmodule ChatHost.Agents do
     agent = module.agent(ns)
 
     continuation =
-      if function_exported?(module, :continuation, 1),
-        do: module.continuation(agent),
-        else: module.continuation()
+      cond do
+        function_exported?(module, :continuation, 2) -> module.continuation(ns, agent)
+        function_exported?(module, :continuation, 1) -> module.continuation(agent)
+        true -> module.continuation()
+      end
 
     [
       agent: agent,

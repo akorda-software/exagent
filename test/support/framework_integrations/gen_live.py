@@ -99,6 +99,13 @@ def qualify(args, root):
             command("tests" + suffix, ["mix", "test", "--warnings-as-errors", "--seed", "0"])
 
         command("generate", generate)
+        command("missing-lock", ["mix", "exagent.catalog.lock", "--check"],
+                expected=1, diagnostic="Run mix exagent.catalog.lock")
+        command("doctor-missing-lock", ["mix", "exagent.doctor", "--model", "test", "--check-catalog-lock"],
+                expected=1, diagnostic="[missing] catalog.lock")
+        command("lock", ["mix", "exagent.catalog.lock"])
+        command("doctor-lock", ["mix", "exagent.doctor", "--model", "test", "--check-catalog-lock"],
+                diagnostic="[ok] catalog.lock")
         report["generated"] = sources()
         verify_paths("auth", report["generated"])
         command("repeat-install", ["mix", "exagent.install", "--yes"])
@@ -121,6 +128,7 @@ def qualify(args, root):
             shutil.copytree(installed / directory, consumer / directory)
         env["MIX_TEST_PARTITION"] = "noauth"
         command("generate-no-auth", generate + ["--no-auth"])
+        command("lock-no-auth", ["mix", "exagent.catalog.lock"])
         report["generated_no_auth"] = sources()
         verify_paths("no_auth", report["generated_no_auth"])
         exercise("-no-auth", no_auth=True)
@@ -137,6 +145,14 @@ def qualify(args, root):
           Application.put_env(:support_saas, :allow_unauthenticated_chat, true)
           "local" = SupportSaaS.Agents.Chat.namespace(:local)
         """])
+
+        for directory in directories:
+            shutil.rmtree(consumer / directory)
+            shutil.copytree(installed / directory, consumer / directory)
+        command("generate-stock", ["mix", "exagent.gen.live", "Chat", "--no-auth", "--yes"])
+        command("lock-stock", ["mix", "exagent.catalog.lock"])
+        command("doctor-stock", ["mix", "exagent.doctor", "--check-catalog-lock"],
+                diagnostic="[ok] catalog.lock")
         report["passed"] = True
     finally:
         if (data / "postmaster.pid").exists():

@@ -72,10 +72,17 @@ defmodule ChatHostWeb.ChatLiveTest do
   setup do
     model = Application.fetch_env(:chat_host, :chat_model)
     codec = Application.fetch_env(:chat_host, :chat_codec)
+    previous_model = Application.fetch_env(:chat_host, :chat_previous_model)
+    wait = Application.fetch_env(:chat_host, :chat_definition_wait_seconds)
     Application.delete_env(:chat_host, :chat_codec)
 
     on_exit(fn ->
-      for {key, previous} <- [chat_model: model, chat_codec: codec] do
+      for {key, previous} <- [
+            chat_model: model,
+            chat_codec: codec,
+            chat_previous_model: previous_model,
+            chat_definition_wait_seconds: wait
+          ] do
         case previous do
           {:ok, value} -> Application.put_env(:chat_host, key, value)
           :error -> Application.delete_env(:chat_host, key)
@@ -1575,6 +1582,33 @@ defmodule ChatHostWeb.ChatLiveTest do
     end
   end
 
+  defmodule LegacyChat do
+    alias ChatHost.Agents.Chat, as: Generated
+    alias ExAgent.Catalog
+
+    @reference %{
+      "id" => "chat",
+      "version" => "f89bd670479979795da62c0ed0cc700bef169d94c589b39bf38c8b921edca7e0"
+    }
+    def reference, do: @reference
+
+    defdelegate namespace(scope), to: Generated
+    defdelegate decide(scope, key, request, decision), to: Generated
+    defdelegate authorize(scope, operation, target), to: Generated
+
+    def catalog(ns, _agent), do: Generated.catalog(ns, Generated.agent(ns))
+
+    def agent(ns) do
+      {:ok, entry} = Catalog.resolve(catalog(ns, nil), @reference)
+      entry.agent
+    end
+
+    def continuation(ns, _agent) do
+      {:ok, entry} = Catalog.resolve(catalog(ns, nil), @reference)
+      Map.merge(entry.binding, %{durability: :durable, expires_at: nil, lease_ms: 30_000})
+    end
+  end
+
   defmodule RetiredChat do
     alias ExAgent.Catalog
     defdelegate agent(ns), to: ChangedChat
@@ -1590,9 +1624,13 @@ defmodule ChatHostWeb.ChatLiveTest do
     end
   end
 
-  test "an approval opened before a tool change resumes after deployment", %{scope: scope} do
+  test "an approval opened before a tool change survives a missing definition and resumes", %{
+    scope: scope
+  } do
     alias ExAgent.{Catalog, Continuation}
     alias ExAgent.Message.Part.ToolReturn
+    alias ChatHost.Repo, as: Repo
+    alias ChatHost.Agents.Chat, as: Generated
 
     call = %ExAgent.Message.Part.ToolCall{
       tool_name: "review_note",
@@ -1600,9 +1638,12 @@ defmodule ChatHostWeb.ChatLiveTest do
       args: %{"note" => "before deployment"}
     }
 
-    Application.put_env(:chat_host, :chat_model, %Test{
-      script: [{:tool_calls, [call]}, "Finished old turn"]
-    })
+    model = %Test{script: [{:tool_calls, [call]}, "Finished old turn"]}
+    Application.put_env(:chat_host, :chat_previous_model, model)
+    Application.put_env(:chat_host, :chat_definition_wait_seconds, 41)
+    configured_chat = Application.fetch_env!(:chat_host, :exagent_chat)
+    on_exit(fn -> Application.put_env(:chat_host, :exagent_chat, configured_chat) end)
+    Application.put_env(:chat_host, :exagent_chat, LegacyChat)
 
     row = Chat.create(scope)
     key = {row.owner_id, row.id}
@@ -1612,19 +1653,24 @@ defmodule ChatHostWeb.ChatLiveTest do
     assert {:ok, [request]} = Server.pending(owner)
     assert :ok = Conversations.stop(Agents.Conversations, key)
 
-    previous = Application.fetch_env!(:chat_host, :exagent_chat)
-    on_exit(fn -> Application.put_env(:chat_host, :exagent_chat, previous) end)
     active = ChangedChat.agent(row.owner_id)
     active_ref = ChangedChat.continuation(active).definition
     assert request.definition != active_ref
     old_ref = request.definition
+    assert old_ref == LegacyChat.reference()
 
-    assert {:ok, %{agent: %{tools: [%{name: "review_note"}]}}} =
+    assert {:ok, %{agent: %{tools: [%{name: "review_note", parameters_json_schema: old_schema}]}}} =
              Catalog.resolve(ChangedChat.catalog(row.owner_id, active), %{
                "id" => "chat",
                "version" => "1"
              })
 
+    assert [%{parameters_json_schema: %{"additionalProperties" => false}}] =
+             Generated.agent(row.owner_id).tools
+
+    refute Map.has_key?(old_schema, "additionalProperties")
+    assert %Test{script: []} = Generated.agent(row.owner_id).model
+    assert %Test{script: [_ | _]} = LegacyChat.agent(row.owner_id).model
     assert {:ok, %{open: 1, groups: [%{definition: saved}]}} = Continuation.census(store)
     assert saved == request.definition
 
@@ -1644,7 +1690,7 @@ defmodule ChatHostWeb.ChatLiveTest do
     Application.put_env(:chat_host, :chat_resume_queues, %{old_ref => :earlier_release})
     on_exit(fn -> Application.put_env(:chat_host, :chat_resume_queues, queues) end)
 
-    assert {:ok, %{status: :approved}} =
+    assert {:ok, %{status: :approved, continuation: approved}} =
              Agents.decide(
                scope,
                key,
@@ -1652,21 +1698,56 @@ defmodule ChatHostWeb.ChatLiveTest do
                {:approve, [args: %{"note" => "approved after deployment"}]}
              )
 
-    [job] = Oban.Testing.all_enqueued(repo: ChatHost.Repo, worker: Agents.ResumeWorker)
+    [job] = Oban.Testing.all_enqueued(repo: Repo, worker: Agents.ResumeWorker)
     assert job.queue == "earlier_release"
+    %{id: job_id, attempt: attempt, max_attempts: max_attempts} = job
 
     assert :ok = Conversations.stop(Agents.Conversations, key)
     Application.put_env(:chat_host, :exagent_chat, RetiredChat)
+    assert %{snoozed: 1, failure: 0} = Oban.drain_queue(queue: :earlier_release)
 
-    assert {:snooze, 15} =
-             Oban.Testing.perform_job(Agents.ResumeWorker, job.args, repo: ChatHost.Repo)
+    assert %{state: "scheduled", attempt: ^attempt, max_attempts: ^max_attempts, errors: []} =
+             Repo.get!(Oban.Job, job_id)
 
-    assert {:ok, %{status: :approved}} = Continuation.get(store, row.id)
+    assert {:snooze, 5} =
+             Agents.ResumeWorker.perform(%{
+               job
+               | attempted_at: DateTime.add(job.inserted_at, 36, :second)
+             })
+
+    handler = {__MODULE__, make_ref()}
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:exagent, :catalog, :definition_wait_expired],
+        fn _, measurements, metadata, pid -> send(pid, {measurements, metadata}) end,
+        self()
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    job
+    |> Ecto.Changeset.change(inserted_at: DateTime.add(DateTime.utc_now(), -41, :second))
+    |> Repo.update!()
+
+    assert %{cancelled: 1, failure: 0, snoozed: 0} =
+             Oban.drain_queue(queue: :earlier_release, with_scheduled: true)
+
+    assert %{state: "cancelled", max_attempts: ^max_attempts, errors: [%{"error" => diagnostic}]} =
+             Repo.get!(Oban.Job, job_id)
+
+    assert diagnostic =~ "definition_unavailable"
+    assert diagnostic =~ old_ref["version"]
+    assert_received {%{count: 1}, %{job_id: ^job_id, definition: ^old_ref} = metadata}
+    assert map_size(metadata) == 2
+    assert {:ok, %{status: :approved, continuation: ^approved}} = Continuation.get(store, row.id)
 
     Application.put_env(:chat_host, :exagent_chat, ChangedChat)
     assert {:ok, owner} = Conversations.ensure(Agents.Conversations, key)
 
-    assert :ok = Oban.Testing.perform_job(Agents.ResumeWorker, job.args, repo: ChatHost.Repo)
+    assert :ok = Oban.retry_job(job_id)
+    assert %{success: 1, failure: 0} = Oban.drain_queue(queue: :earlier_release)
 
     assert {:ok, %{status: :completed, run_id: ^run, record_id: record_id, revision: revision}} =
              Server.continuation(owner)

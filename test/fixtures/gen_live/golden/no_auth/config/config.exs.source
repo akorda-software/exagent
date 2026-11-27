@@ -31,7 +31,8 @@ config :chat_host, Oban,
 config :chat_host,
   ecto_repos: [ChatHost.Repo],
   generators: [timestamp_type: :utc_datetime],
-  exagent_chat: ChatHost.Agents.Chat
+  exagent_chat: ChatHost.Agents.Chat,
+  exagent_catalog_lock: {ChatHost.Agents.Chat, :catalog_lock, []}
 
 # Configure the endpoint
 config :chat_host, ChatHostWeb.Endpoint,
