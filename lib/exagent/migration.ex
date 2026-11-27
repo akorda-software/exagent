@@ -1,14 +1,19 @@
 defmodule ExAgent.Migration do
-  @moduledoc stability: :candidate
+  @moduledoc stability: :stable
   @moduledoc """
   Versioned PostgreSQL schema for the bundled ExAgent adapters.
 
-  **Stability — Candidate.**
+  **Stability — Stable.**
 
-  Call from a transactional host Ecto migration and pin both versions:
+  Call from a transactional host Ecto migration. An upgrade from unified
+  version 2 to 3 pins both versions.
 
       def up, do: ExAgent.Migration.up(version: 3)
       def down, do: ExAgent.Migration.down(version: 2)
+
+  The version sequence is append-only. Once a version is published, its DDL
+  stays fixed in both directions. Schema changes use a new version. Pin the
+  version in the migration file so it can be replayed with later releases.
 
   Version 1 includes the Store's historical SQL 1–6 and the Jobs, Budget,
   RateLimiter, Memory and ResultStore relations. Version 2 adds Budget receipt
@@ -56,7 +61,7 @@ defmodule ExAgent.Migration do
   def up(opts \\ []), do: schedule(:up, opts, @version)
 
   @doc """
-  Roll back to the target `:version`. Rolling back version 3 requires
+  Roll back to the target `:version`, which defaults to 0. Rolling back version 3 requires
   settling or cancelling open timers in every enrolled Store table.
   Stop the timer writers before draining the waits and dropping the index.
   Rolling back version 2 drops Budget attribution and threshold claims while

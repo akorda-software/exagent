@@ -303,6 +303,19 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### API stability
 
+- `ExAgent.Migration` is stable. Published unified PostgreSQL versions
+  retain their DDL in both directions. The standalone adapter helpers
+  carry a 4.0 removal notice. Existing 2.x host migrations can still
+  replay the Store and Memory helpers. Doctor names the unified version
+  alongside the historical Store SQL version.
+  [Migration](guides/migration.md#upgrade-postgresql-and-roll-out-a-store-format-level)
+- Calls emitted by the 3.0 installer and Phoenix generator are covered
+  through 3.x by a deprecation cycle or a rewrite via `mix exagent.upgrade`.
+  The deployment lock uses the current definition fingerprint. Hosts
+  upgrading from 2.3 keep their exact saved definition, policy, model and
+  codec bindings. [Support policy](guides/support.md#api-stability)
+  · [Catalog migration](guides/migration.md#lock-durable-agent-definitions-before-deployment)
+
 - Public module docs and ExDoc identify stable and candidate APIs. Stable
   contracts follow strict SemVer. Candidate contracts can break in a minor
   release with migration instructions. Composition, Flow, Sandbox and durable

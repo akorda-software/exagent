@@ -55,8 +55,10 @@ These checks use the supplied descriptor and read no conversation bodies.
 `store.migration` reports a pending unified migration and `store.format`
 reports the active write level and the binary's reader level.
 [Store rollout](migration.md#upgrade-postgresql-and-roll-out-a-store-format-level)
-`store.postgres` reports `store_migration_required` with version 4 when
-the C7 schema is missing.
+`store.postgres` reports `store_migration_required` with Store SQL
+`details.version: 4` and `details.unified_version: 1` when the C7 schema is
+missing. If the unified version is already recorded, restore the missing
+schema objects in a host migration.
 [Snapshot headers](migration.md#postgresql-snapshot-headers) ·
 [Segments](migration.md#optional-postgresql-segments) ·
 [Run header migration](migration.md#postgresql-continuation-run-headers)
@@ -103,8 +105,8 @@ the quota migration and rerun the check on the same Repo.
 For durable Jobs, set `jobs_repo: MyApp.Repo` and call
 `Mix.Tasks.Exagent.Doctor.run(["--check-jobs", "--json"])` in the running
 host. The `jobs.durable` row distinguishes a missing `exagent_jobs` table
-from an incomplete admission schema. Both direct you to apply
-`Jobs.Durable.migration_sql/0` on that Repo's search path.
+from an incomplete admission schema. Apply unified ExAgent migration 1
+on that Repo's search path or restore its Jobs schema if already applied.
 [Jobs setup](recipes/continuation-jobs.md#durable-background-agents-and-tools-with-oban)
 
 No model requests are made. Credential checks inspect environment presence.

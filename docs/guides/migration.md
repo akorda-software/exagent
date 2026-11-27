@@ -24,21 +24,26 @@ same optional Igniter dependency as the installer and is safe to repeat.
 
 ```bash
 mix exagent.upgrade --yes
-mix ecto.migrate
 ```
 
 Use `--repo MyApp.Repo` in a host with several Repos, `--table my_snapshots`
 for a custom Store table and `--memory-table my_memory` for a custom Memory
-table. An explicit host migration can call the same API.
+table. The generated rollback targets the immediately preceding unified
+version. Before applying, set the rollback in the new file to the deployed
+unified version. Use 0 for a 2.x schema. The stable API supports the same
+explicit pins in a hand-written migration.
 
 ```elixir
 defmodule MyApp.Repo.Migrations.MigrateExAgentToV3 do
   use Ecto.Migration
 
   def up, do: ExAgent.Migration.up(version: 3)
-  def down, do: ExAgent.Migration.down(version: 2)
+  def down, do: ExAgent.Migration.down(version: 0)
 end
 ```
+
+Apply the migration with `mix ecto.migrate`. Every published version keeps
+its DDL in both directions. Future releases add new versions.
 
 Unified schema version 1 includes the historical Store SQL 1–6 and the Jobs,
 Budget, RateLimiter, Memory and tool result tables on the Repo's first
@@ -51,6 +56,13 @@ Run Doctor with `--check-store` against the configured Repo. `store.migration`
 reports the applied and pending schema versions, and `store.format` reports the
 current write level and the binary's reader level. The schema version and
 the Store format level advance independently.
+
+`Store.Postgres.migrate/2` and `Memory.Postgres.migrate/2` remain
+available to replay 2.x host migrations. The standalone SQL helpers for
+Store, Jobs, quota and tool results are also deprecated. Use the unified
+migration for new files. Before moving to 4.0, preserve the original SQL
+in host-owned code for historical migrations that call those helpers and
+verify a replay from an empty database.
 
 Each table stores one write level for all its namespaces. New PostgreSQL
 tables, enrolled SQL 5 and 6 tables, and ETS start at level 1. It includes
@@ -677,8 +689,8 @@ Apply the [unified migration](#upgrade-postgresql-and-roll-out-a-store-format-le
 on the Repo and search path shared by all participants.
 Admission and Doctor validate the quota tables, columns, indexes and
 `settled` definition.
-If the quota schema is already installed and needs repair after
-`{:rate_limiter_migration_required, 1}`, use the historical
+If unified version 1 is already recorded and the quota schema needs repair
+after `{:rate_limiter_migration_required, 1}`, use the deprecated
 `ExAgent.RateLimiter.Postgres.migration_sql(:up, version: 1)` statements in
 a locked host migration. They rebuild missing schema objects and restore
 `settled NOT NULL DEFAULT false`. Existing null values become unsettled.
@@ -971,7 +983,7 @@ read the result with `wait/3` or `wait_job`.
 - Configure `:jobs_repo` for Doctor's `--check-jobs` and handle
   `:missing_exagent_jobs_table` or `:jobs_migration_required` at submission.
   Submission checks the same table shape as Doctor before admitting the job.
-  Apply `Jobs.Durable.migration_sql/0` on the same Repo. To recover after a node
+  Apply unified ExAgent migration 1 on the same Repo. To recover after a node
   exits, use the [Jobs runbook](recipes/continuation-jobs.md#recover-a-job-after-node-loss).
 - Reserve a tenant balance in the host and supply tighter `:usage_limits`
   to Server turn calls. Match the additional `:namespace` metadata in run
@@ -1128,21 +1140,9 @@ referenced by pending continuations. Text agents and JSON tools can omit Ecto.
 
 ### PostgreSQL snapshot headers
 
-The unified PostgreSQL migration installs the projection used by
-`Store.list_agent_headers/2`. An existing host may already have a migration
-for the historical SQL 2 step. Keep that applied migration source pinned.
-
-```elixir
-@table "my_snapshots"
-
-def up do
-  Enum.each(ExAgent.Store.Postgres.migration_sql(:up, version: 2, table: @table), &execute/1)
-end
-
-def down do
-  Enum.each(ExAgent.Store.Postgres.migration_sql(:down, version: 2, table: @table), &execute/1)
-end
-```
+Unified PostgreSQL migration 1 installs the projection used by
+`Store.list_agent_headers/2`. Keep any existing migration for the
+historical SQL 2 step available to replay.
 
 SQL 2 builds a stored generated revision column and a partial B-tree over
 physical keys. Allow
@@ -1290,8 +1290,9 @@ writers for a complete migration check.
 - A missing column or missing or invalid index returns
   `{:error, {:store_migration_required, 4}}` from C7 writes, run pages and header
   maintenance. Doctor reports `details.reason: "store_migration_required"`
-  with `details.version: 4`. Apply the unified migration to the configured table. Repair
-  an existing invalid index before rerunning the check. If Server has a
+  with `details.version: 4` and `details.unified_version: 1`. Apply the
+  unified migration to the configured table. Repair an existing invalid
+  index before rerunning the check. If Server has a
   pending checkpoint, rebuild existing headers and retry `Server.checkpoint/2`.
 - A journal without its header returns `{:error, :run_header_missing}` from
   the run page. `ExAgent.Store.Postgres.verify_run_headers/1` returns
@@ -1313,7 +1314,7 @@ recovery continue to use the journal formats from 2.x and earlier 3.0 candidates
 
 ### PostgreSQL turn admission receipts
 
-The unified migration includes SQL 5 for a PostgreSQL C7 Server that
+Unified migration 1 includes SQL 5 for a PostgreSQL C7 Server that
 accepts keyed turns or Jobs notices.
 
 Run Doctor with `--check-store` against the running Repo. It checks the receipt
@@ -1608,7 +1609,8 @@ Workers can implement `Jobs.Durable.recovery/2` and enable Oban Lifeline.
 Pass an actor and the existing continuation authorizer. Deploy the same
 worker module, versioned bindings, policy and Oban prefix on all replicas.
 Admitted jobs use their existing IDs, queue arguments and C7 records.
-Apply Store migration 6 when using a separate PostgreSQL namespace sweeper.
+Apply unified migration 1 for the Store SQL 6 recovery index when using a
+separate PostgreSQL namespace sweeper.
 Choose `model: :leave` to keep lost model responses for review, or
 `model: :retry` to accept possible duplicate spend. The default closes
 model-only uncertainty as cancelled. Add `effect: :read` only for
@@ -1653,9 +1655,9 @@ Oban arguments and continuation reference formats remain valid.
 1. Expand the catalogue on every relevant replica to include the current
    and next definitions, and preserve their agents, tools, policies and
    codecs. Keep admission on the current version. In a copied Phoenix
-   chat, add the catalogue to the Server and keep the original
-   `%{"id" => "chat", "version" => "1"}` entry if you generated it before
-   version derivation.
+   chat, add the catalogue to the Server. For a host upgrading from 2.3,
+   keep the explicit definition, policy and model references from its
+   saved continuations.
 2. Start the queues for the retained versions and verify each replica's
    catalogue with Doctor. Switch admission to the new definition. Route
    wake-ups to queues serving the saved version. Roll back by switching
@@ -1678,15 +1680,11 @@ codec. Include the `:permissions` from turn admission and
 reference. Version behavior changes inside the same function or captured
 values through the explicit policy or model reference.
 
-For an existing generated chat, keep the previous agent, tool behavior,
-model and codec with the exact references from the deployed configuration.
-If records use the original open-schema `review_note`, retain its
-`review_note_v1` factory, model and codec in your host. Use `Catalog.legacy_generated_binding("chat",
-previous_agent, "1", previous_codec)` for the earlier derived binding. For the
-original fixed reference, add `%{"id" => "chat", "version" => "1"}` as the
-entry's definition, policy and model reference. Keep explicit entries for
-any deployed customizations. Keep the deployed policy revision, such as
-`"2"` for the closed object schema. Use a new revision for changed behavior.
+When upgrading from 2.3, add each deployed definition needed by saved runs
+to the catalogue with its original agent, tool behavior, model and codec.
+Use the exact saved definition, policy and model references for those
+entries. Derive a reference for the new active definition and use a new
+revision for changed behavior.
 
 Run `mix exagent.catalog.lock` on a checkout that serves the deployed
 definition before making changes. Commit `priv/exagent/catalog.lock` with
@@ -1871,17 +1869,10 @@ integration with `ExAgent.MCP.OAuth.metadata_urls/1` and
   settle the tool locally, or `Continuation.decide/4` with `:cancel` to end
   the run. [MCP form round trip](mcp.md#answer-a-form-in-an-mcp-continuation)
 - **Catalog lock.** The v2 definition fingerprint includes root settings
-  and assigns new derived references in the existing C7 reference fields.
-  Keep deployed definitions and their
-  exact references from `priv/exagent/catalog.lock` in the catalogue
-  beside the new active reference. Keep their original settings because
-  the v1 digest cannot verify those settings. Run `mix exagent.catalog.lock`
-  with the updated reader to refresh the active reference and re-pin
-  retained entries with JSON-portable settings. Keep v1 entries with
-  opaque model settings under their original references until retirement.
-  Use JSON-portable `ModelSettings.extra` values and a stable limiter name
-  when deriving a new reference across replicas. The separate pre-lock
-  `Catalog.legacy_generated_binding/4` path still serves earlier records.
+  and uses the existing C7 reference fields. Keep deployed definitions
+  and their exact saved references in the catalogue beside the active
+  reference. Use JSON-portable `ModelSettings.extra` values and a stable
+  limiter name when deriving a new reference across replicas.
   [Deploy with a lock](#lock-durable-agent-definitions-before-deployment)
 - **AG-UI.** Use the Server run ID to read ExAgent events. Store the wire
   `runId` from `RUN_STARTED`, or supply your own authorized wire ID through
@@ -2175,8 +2166,8 @@ cause in `Job.diagnostic` along with its scheduled UTC `Job.retry_at`. Read
 `:expired`. Let the generated `perform/1` return its Oban snooze, and
 display the job state from `Durable.status/2`.
 
-Held claims report the refusal and need authorized C7 recovery. Apply
-quota SQL 1 if `Job.diagnostic.type` is `"rate_limiter_migration_required"`.
+Held claims report the refusal and need authorized C7 recovery. Apply unified
+migration 1 for quota SQL 1 if `Job.diagnostic.type` is `"rate_limiter_migration_required"`.
 Inspect the record and host callbacks, recover the expired claim, then wake
 the same ID if repeating preparation is safe. These diagnostic writes are
 part of the Store format level 1 baseline. Readers accept the earlier

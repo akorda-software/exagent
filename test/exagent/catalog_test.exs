@@ -37,7 +37,7 @@ defmodule ExAgent.CatalogTest do
     end
   end
 
-  test "an upgraded generated chat can resume both original references", %{namespace: namespace} do
+  test "a catalog can resume derived and explicit host bindings", %{namespace: namespace} do
     call = %ToolCall{tool_name: "review_note", tool_call_id: "call", args: %{"note" => "old"}}
 
     tool =
@@ -60,15 +60,20 @@ defmodule ExAgent.CatalogTest do
       load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
     }
 
-    derived = ref("chat", "f89bd670479979795da62c0ed0cc700bef169d94c589b39bf38c8b921edca7e0")
     fixed = ref("chat", "1")
 
-    assert {:ok, %{definition: ^derived} = binding} =
-             Catalog.legacy_generated_binding("chat", agent, "1", codec)
+    binding = %{
+      policy: ref("chat-policy", "1"),
+      model_ref: ref("chat-model", "1"),
+      model_codec: codec
+    }
+
+    assert {:ok, derived} =
+             Catalog.fingerprint([id: "chat", agent: agent] ++ Map.to_list(binding))
 
     entries = [
-      {derived, agent, binding},
-      {fixed, agent, %{binding | definition: fixed, policy: fixed, model_ref: fixed}}
+      {derived, agent, Map.put(binding, :definition, derived)},
+      {fixed, agent, %{definition: fixed, policy: fixed, model_ref: fixed, model_codec: codec}}
     ]
 
     catalog = Catalog.new(entries)

@@ -318,7 +318,7 @@ defmodule ExAgent.DoctorTest do
     before = Doctor.report(:doctor_consumer, opts)
     assert before.status == :missing
     assert %{status: :missing, action: action} = check(before, "store.postgres")
-    assert action =~ "version 2"
+    assert action =~ "Unified ExAgent migration 1 includes Store SQL 2"
 
     for sql <- Store.Postgres.migration_sql(:up, version: 2, table: table),
         do: TestRepo.query!(sql)
@@ -326,20 +326,23 @@ defmodule ExAgent.DoctorTest do
     assert %{
              status: :missing,
              action: action,
-             details: %{reason: :store_migration_required, version: 4}
+             details: %{reason: :store_migration_required, version: 4, unified_version: 1}
            } = check(Doctor.report(:doctor_consumer, opts), "store.postgres")
 
-    assert action =~ "Apply PostgreSQL Store migration 4"
+    assert action =~ "Apply unified ExAgent migration 1"
+    assert action =~ "Store SQL 4"
+    assert action =~ "rebuild_run_headers/1"
 
     for sql <- Store.Postgres.migration_sql(:up, version: 4, table: table),
         do: TestRepo.query!(sql)
 
-    missing_admissions = %{reason: :store_migration_required, version: 5}
+    missing_admissions = %{reason: :store_migration_required, version: 5, unified_version: 1}
 
     assert %{status: :missing, action: action, details: ^missing_admissions} =
              check(Doctor.report(:doctor_consumer, opts), "store.postgres")
 
-    assert action =~ "Apply PostgreSQL Store migration 5"
+    assert action =~ "Apply unified ExAgent migration 1"
+    assert action =~ "Store SQL 5"
     key = {System.system_time(:millisecond) + 1_000, String.duplicate("a", 64)}
     config = {TestRepo, table: table}
 
@@ -377,14 +380,15 @@ defmodule ExAgent.DoctorTest do
       assert %{
                status: :missing,
                action: action,
-               details: %{reason: :store_migration_required, version: 4}
+               details: %{reason: :store_migration_required, version: 4, unified_version: 1}
              } = check(report, "store.run_headers")
 
-      assert action =~ "Apply PostgreSQL Store migration 4"
+      assert action =~ "Apply unified ExAgent migration 1"
+      assert action =~ "Store SQL 4"
 
       assert %{
                status: :missing,
-               details: %{reason: :store_migration_required, version: 4}
+               details: %{reason: :store_migration_required, version: 4, unified_version: 1}
              } =
                check(
                  Doctor.report(:exagent, store: {Store.Postgres, config}, check_store: true),
@@ -454,7 +458,7 @@ defmodule ExAgent.DoctorTest do
 
     check_store = fn -> check(Doctor.report(:doctor_consumer, opts), "store.postgres") end
     assert %{status: :missing, action: action} = check_store.()
-    assert action =~ "version 3"
+    assert action =~ "Unified ExAgent migration 1 includes Store SQL 3"
 
     for _ <- 1..2,
         stmt <- Store.Postgres.migration_sql(:up, version: 3, table: table),

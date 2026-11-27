@@ -6,7 +6,7 @@ defmodule ExAgent.ErrorProjection do
   def message(value) when is_binary(value), do: value
 
   def message({:continuation_checkpoint_failed, {:store_migration_required, version} = reason})
-      when version in [4, 7],
+      when version in 1..7,
       do: message(reason)
 
   def message({:continuation_checkpoint_failed, {kind, _, _, _} = reason})
@@ -22,17 +22,15 @@ defmodule ExAgent.ErrorProjection do
       do:
         "This Store data requires a reader for level #{required}. This binary reads up to #{known}."
 
-  def message({:store_migration_required, 4}),
-    do: "Apply PostgreSQL Store migration 4 and rebuild run headers."
+  def message({:store_migration_required, version}) when version in 1..7 do
+    %{unified_version: unified} = store_migration_details(version)
 
-  def message({:store_migration_required, 5}),
-    do: "Apply PostgreSQL Store migration 5 to the configured table."
-
-  def message({:store_migration_required, 7}),
-    do: "Apply unified ExAgent migration 3 to index pending timers on this table."
+    "Apply unified ExAgent migration #{unified} to the configured table (Store SQL #{version})." <>
+      store_migration_hint(version)
+  end
 
   def message({:rate_limiter_migration_required, 1}),
-    do: "Apply PostgreSQL quota migration 1 on the limiter Repo's search path."
+    do: "Apply unified ExAgent migration 1 on the limiter Repo's search path (quota SQL 1)."
 
   def message(:spend_budget_policy_mismatch),
     do: "Reload the spend budget handle with the account's active limits."
@@ -59,6 +57,24 @@ defmodule ExAgent.ErrorProjection do
     do: "Flow manifest item at index #{index} repeats an earlier ID."
 
   def message(value), do: value |> reason() |> inspect()
+
+  def store_migration_details(version) when version in 1..7 do
+    %{
+      reason: :store_migration_required,
+      version: version,
+      unified_version: unified_version(version)
+    }
+  end
+
+  defp unified_version(7), do: 3
+  defp unified_version(_), do: 1
+
+  defp store_migration_hint(4), do: " Run Store.Postgres.rebuild_run_headers/1 on existing rows."
+
+  defp store_migration_hint(7),
+    do: " Restore the pending timer index if the unified version is already recorded."
+
+  defp store_migration_hint(_), do: ""
 
   # Exportable diagnostics are stricter than the runtime/UI projection above:
   # even plain string causes and tuple members can contain application secrets.

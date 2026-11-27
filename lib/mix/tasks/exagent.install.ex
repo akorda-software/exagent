@@ -13,6 +13,10 @@ if Code.ensure_loaded?(Igniter) do
     Pass `--yes` when applying changes from a shell without a TTY.
     Pass `--dry-run` to preview the changes.
 
+    With a PostgreSQL Repo, the installer writes a pinned `ExAgent.Migration`.
+    Apply it with the host's Ecto migrations. Use `mix exagent.upgrade` for
+    an existing PostgreSQL schema.
+
     - `--repo MODULE` selects the PostgreSQL Ecto Repo.
     - `--pubsub MODULE` selects the Phoenix PubSub server.
     - `--table NAME` sets the snapshot table. The default is `exagent_snapshots`.

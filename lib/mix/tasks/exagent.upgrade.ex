@@ -4,7 +4,7 @@ if Code.ensure_loaded?(Igniter) do
     @shortdoc "Generate the next ExAgent PostgreSQL migration"
     @moduledoc stability: :candidate
     @moduledoc """
-    Generate the pinned migration for this ExAgent release.
+    Generate the pinned `ExAgent.Migration` for this ExAgent release.
 
     **Stability — Candidate.**
 
@@ -13,6 +13,9 @@ if Code.ensure_loaded?(Igniter) do
 
     Use `--repo MODULE` to select among multiple Repos. Pass the Store's
     `--table NAME` and Memory's `--memory-table NAME` for custom layouts.
+    Keep existing migrations so they can be replayed. The generated rollback
+    targets the immediately preceding unified version. Before applying, set
+    the down target to your deployed unified version, or 0 for a 2.x schema.
     Repeat the command safely when the migration file is already present.
     Apply the generated file with the host's ordinary Ecto migration command.
     """

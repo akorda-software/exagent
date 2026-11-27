@@ -43,9 +43,10 @@ The fresh catalogue contains the active definition.
 Keep the previous factory and binding in `catalog/2` when deploying a change.
 Bump the revision for changes to callable, instruction, policy or codec
 behavior. Preserve the old model and codec when changing provider settings.
-For upgrades from the original open-schema `review_note` demo, retain the
-fixed and first derived references until their records can be retired.
-[Keep legacy chat definitions](../migration.md#lock-durable-agent-definitions-before-deployment)
+For a host on 2.3, enroll its Store with `mix exagent.upgrade` and retain
+the exact definition, policy, model and codec bindings of its saved runs.
+Create the catalog lock before deploying the active 3.0 definition.
+[Lock durable definitions](../migration.md#lock-durable-agent-definitions-before-deployment)
 
 While replacing the demo tool, run `mix test --exclude exagent_demo_tool`.
 Adapt or remove the tagged tests and update the catalog lock for the new definition.

@@ -441,7 +441,7 @@ defmodule ExAgent.DurableJobsTest do
         TestRepo.transaction(fn ->
           TestRepo.query!(ddl)
           assert %{status: :missing, details: %{reason: ^reason}, action: action} = check.()
-          assert action =~ "Jobs.Durable.migration_sql/0"
+          assert action =~ "unified ExAgent migration 1"
           assert {:error, ^reason} = Durable.start(c.h, Durable.new_id(), @ref, "go")
 
           assert {:ok, %{rows: [[0]]}} =

@@ -673,7 +673,12 @@
             signatures: ["server(String.t(), String.t()) :: GenServer.server() | nil"]
           ]},
          {:function, :check_schema, 1, [stability: :stable, arities: [1]]},
-         {:function, :migration_sql, 0, [stability: :stable, arities: [0]]},
+         {:function, :migration_sql, 0,
+          [
+            stability: :stable,
+            deprecated: "Use ExAgent.Migration for new migrations. Removal in 4.0.",
+            arities: [0]
+          ]},
          {:function, :new, 3,
           [
             stability: :stable,
@@ -927,7 +932,16 @@
        ]
      ]},
     {ExAgent.Memory.Postgres,
-     [api: [{:function, :migrate, 2, [stability: :stable, arities: [1, 2]]}]]},
+     [
+       api: [
+         {:function, :migrate, 2,
+          [
+            stability: :stable,
+            deprecated: "Use ExAgent.Migration for new migrations. Removal in 4.0.",
+            arities: [1, 2]
+          ]}
+       ]
+     ]},
     {ExAgent.Message,
      [
        api: [
@@ -1071,6 +1085,15 @@
          {:output_tokens, nil, :required, :stable},
          {:payload_omitted, nil, :optional, :stable},
          {:units, %{}, :optional, :candidate}
+       ]
+     ]},
+    {ExAgent.Migration,
+     [
+       api: [
+         {:function, :current_version, 0, [stability: :stable, arities: [0]]},
+         {:function, :down, 1, [stability: :stable, arities: [0, 1]]},
+         {:function, :migrated_version, 1, [stability: :stable, arities: [0, 1]]},
+         {:function, :up, 1, [stability: :stable, arities: [0, 1]]}
        ]
      ]},
     {ExAgent.Model,
@@ -1410,7 +1433,12 @@
      [
        api: [
          {:function, :cleanup_expired, 2, [stability: :stable, arities: [1, 2]]},
-         {:function, :migration_sql, 2, [stability: :stable, arities: [2]]},
+         {:function, :migration_sql, 2,
+          [
+            stability: :stable,
+            deprecated: "Use ExAgent.Migration for new migrations. Removal in 4.0.",
+            arities: [2]
+          ]},
          {:function, :new, 2, [stability: :stable, arities: [2]]},
          {:type, :t, 0, [stability: :stable]}
        ],
@@ -2088,9 +2116,19 @@
      [
        api: [
          {:function, :check_recovery_schema, 1, [stability: :candidate, arities: [1]]},
-         {:function, :migrate, 2, [stability: :stable, arities: [1, 2]]},
+         {:function, :migrate, 2,
+          [
+            stability: :stable,
+            deprecated: "Use ExAgent.Migration for new migrations. Removal in 4.0.",
+            arities: [1, 2]
+          ]},
          {:function, :migration_sql, 2,
-          [stability: :stable, arities: [2], candidate_variants: [:timer_recovery_index]]},
+          [
+            stability: :stable,
+            deprecated: "Use ExAgent.Migration for new migrations. Removal in 4.0.",
+            arities: [2],
+            candidate_variants: [:timer_recovery_index]
+          ]},
          {:function, :rebuild_run_headers, 1, [stability: :stable, arities: [1]]},
          {:function, :verify_run_headers, 1, [stability: :stable, arities: [1]]}
        ]

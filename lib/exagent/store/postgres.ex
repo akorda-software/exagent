@@ -24,7 +24,7 @@ defmodule ExAgent.Store.Postgres do
       # 1) add deps in your app:
       #   {:ecto_sql, "~> 3.0"}, {:postgrex, "~> 0.19"}
       # 2) in a transactional Ecto migration:
-      #   def up, do: ExAgent.Migration.up(version: 1)
+      #   def up, do: ExAgent.Migration.up(version: 3)
       #   def down, do: ExAgent.Migration.down(version: 0)
       # 3) use it:
       ExAgent.AgentSupervisor.start_agent(
@@ -42,10 +42,10 @@ defmodule ExAgent.Store.Postgres do
   immutable fragments.
   Server and Session validate descriptor options before starting.
 
-  Continuation transitions and run pages require SQL migration 4. If the
-  header column or its index is missing, they return
-  `{:error, {:store_migration_required, 4}}`. Apply the migration, then rebuild
-  the derived headers on existing tables with `rebuild_run_headers/1`.
+  Unified migration 1 includes Store SQL 4 for continuation transitions and
+  run pages. If the header column or its index is missing, they return
+  `{:error, {:store_migration_required, 4}}`. Rebuild the derived headers on
+  existing tables with `rebuild_run_headers/1`.
 
   Durable turn admission requires SQL migration 5. It indexes one row per
   receipt, with the expiry watermark and receipt committed together. The Store
@@ -340,9 +340,11 @@ defmodule ExAgent.Store.Postgres do
     Admissions.check_schema(repo, table)
   end
 
+  @doc deprecated: "Use ExAgent.Migration for new migrations. Removal in 4.0."
   @doc """
   Install the snapshot table and the schema for snapshot and continuation
   headers, turn admission and indexed recovery (versions 1, 2, 4, 5 and 6).
+  Kept through 3.x so existing 2.x host migrations can be replayed.
   Use `rebuild_run_headers/1` for preexisting continuation rows. For an
   upgrade, apply version 6 after rebuilding headers and updating writers.
   Use `ExAgent.Migration` to install the timer index.
@@ -365,10 +367,11 @@ defmodule ExAgent.Store.Postgres do
     end)
   end
 
+  @doc deprecated: "Use ExAgent.Migration for new migrations. Removal in 4.0."
   @doc candidate_variants: [:timer_recovery_index]
   @doc """
-  PostgreSQL statements retained for already generated host migrations.
-  For new migrations use `ExAgent.Migration`.
+  PostgreSQL statements retained for host migrations written against the
+  per-Store SQL sequence. Use `ExAgent.Migration` for new migrations.
   Version 1 creates the snapshots table. Its rollback deletes that table and its contents.
   Version 2 adds a generated revision and a partial index. Its rollback removes
   only those derived objects and their table-specific helper.

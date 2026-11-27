@@ -53,14 +53,18 @@ that match the installed version.
   event is ready for Eval Online. C7 `:uncertain` requires effect
   reconciliation. After an unconfirmed `Conversations.stop/3`, use
   `Server.receipt/3` with the original key after reopening.
-- For an existing PostgreSQL host, run `mix exagent.upgrade --yes` and
-  `mix ecto.migrate` to apply the unified `ExAgent.Migration`. Version 1
+- For PostgreSQL, pin both versions in the stable `ExAgent.Migration`
+  calls in the host's Ecto migration. Published versions keep their DDL.
+  On an existing host, run `mix exagent.upgrade --yes`, set the rollback
+  target to the deployed unified version (0 for 2.x), then run
+  `mix ecto.migrate`. Version 1
   includes C7 run headers, keyed turn receipts and segmented snapshots.
   Version 2 adds Budget attribution and threshold claims and is required
   for the current Budget writer. Version 3 installs the timer index.
   Use `ExAgent.Store.Postgres.rebuild_run_headers/1` if the upgrade reports
   a missing lease projection. Use a descriptor with `segments: true` to
-  opt in to writing fragmented snapshots.
+  opt in to writing fragmented snapshots. Keep historical adapter helpers
+  callable while replaying older migrations on 3.x.
   [Unified migration and rollout](docs/guides/migration.md#upgrade-postgresql-and-roll-out-a-store-format-level)
 - Read an authorized run with `ExAgent.Continuation.get/2` or
   `ExAgent.Server.continuation/2`. Pass the returned `:continuation` to resume

@@ -1,7 +1,7 @@
 defmodule ExAgent.Mix.CatalogLockTest do
   use ExUnit.Case, async: false
 
-  alias ExAgent.{Catalog, Handoff, Permissions, Tool}
+  alias ExAgent.{Catalog, Handoff, Tool}
   alias ExAgent.MCP.Client
   alias ExAgent.Mix.CatalogLock
   alias ExAgent.Test.MCPHTTPServer
@@ -147,7 +147,7 @@ defmodule ExAgent.Mix.CatalogLockTest do
   end
 
   @tag :tmp_dir
-  test "refreshes a prior lock and pins settings under its retained reference", %{tmp_dir: dir} do
+  test "rejects the pre-settings fingerprint without rewriting the lock", %{tmp_dir: dir} do
     path = Path.join(dir, "catalog.lock")
 
     delegate =
@@ -177,35 +177,14 @@ defmodule ExAgent.Mix.CatalogLockTest do
       "fingerprint" => "b8b8e83648f42c373eea07366954a1a7718f2737fc6904909de5ef4030e42cde"
     }
 
-    File.write!(
-      path,
+    original =
       Jason.encode!(%{"schema_version" => 1, "active" => previous, "entries" => [legacy]})
-    )
 
-    retained = {previous, agent, Map.put(binding, :definition, previous)}
-
-    select(previous, [retained])
-    assert {:ok, ^previous} = CatalogLock.check(:exagent, path)
-
-    opts = [id: "review", agent: agent] ++ Enum.to_list(binding)
-    perms = Permissions.new!(default: :ask)
-    assert {:ok, active} = Catalog.fingerprint(Keyword.put(opts, :permissions, perms))
-    assert active != previous
-    current = {active, agent, Map.put(binding, :definition, active)}
-    select(active, [retained, current])
-
-    assert {:error, :refresh_lock} = CatalogLock.check(:exagent, path)
-    assert {:ok, ^active} = CatalogLock.write(:exagent, path)
-    assert {:ok, ^active} = CatalogLock.check(:exagent, path)
-
-    assert {:ok, %{"version" => new_digest}} = Catalog.fingerprint(opts)
-    assert %{"entries" => entries} = path |> File.read!() |> Jason.decode!()
-    assert %{"reference" => previous, "fingerprint" => new_digest} in entries
-    refute legacy in entries
-
-    changed = %{agent | tool_timeout: agent.tool_timeout + 1}
-    select(active, [{previous, changed, elem(retained, 2)}, current])
+    File.write!(path, original)
+    select(previous, [{previous, agent, Map.put(binding, :definition, previous)}])
     assert {:error, {:changed_version, ^previous}} = CatalogLock.check(:exagent, path)
+    assert {:error, {:changed_version, ^previous}} = CatalogLock.write(:exagent, path)
+    assert File.read!(path) == original
   end
 
   @tag :tmp_dir

@@ -242,9 +242,10 @@ if Code.ensure_loaded?(Oban) do
       Store.scoped({Store.Postgres, config}, h.scope)
     end
 
+    @doc deprecated: "Use ExAgent.Migration for new migrations. Removal in 4.0."
     @doc """
-    Idempotent SQL retained for existing host migrations. For new migrations
-    use `ExAgent.Migration`. The SQL installs the export
+    Idempotent SQL for the standalone Jobs schema. Unified migration 1
+    installs the same schema. The SQL installs the export
     marker, the durable delivery diagnostic and the index used to find
     reservations by evaluation identity.
     """

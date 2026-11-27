@@ -153,7 +153,7 @@ changelog. Los contratos públicos nuevos parten como candidatos.
 
 `priv/api-stability.exs` es el manifiesto versionado de los módulos estables
 del checkout con sus dependencias opcionales. Se obtiene del BEAM y recoge
-funciones y macros públicas con sus aridades, tipos por nombre y aridad,
+funciones y macros públicas con sus aridades y avisos de deprecación, tipos por nombre y aridad,
 campos públicos con defaults y obligatoriedad, y firmas y opcionalidad de
 callbacks públicos. También recoge las opciones declaradas en los metadatos
 `validated_options` con las mismas listas de claves, defaults y requisitos que
@@ -167,6 +167,12 @@ contrasta los niveles por función con este mapa. Para aceptar un cambio
 deliberado, ejecuta `mix exagent.api.manifest` desde el checkout y revisa el
 diff junto con el cambio de contrato y su migración. La política de
 compatibilidad abarca también la semántica y los formatos documentados.
+
+Las llamadas que emiten `mix exagent.install` y `mix exagent.gen.live` en
+3.0 se mantienen compatibles en 3.x. Una ruptura requiere un ciclo de
+deprecación o una reescritura por `mix exagent.upgrade`. La prueba de las
+goldens comprueba las llamadas contra el manifiesto y enumera las
+excepciones de API candidata cubiertas por esta garantía.
 
 | Superficie | Estable | Candidata |
 |---|---|---|
@@ -188,7 +194,7 @@ compatibilidad abarca también la semántica y los formatos documentados.
 | Observabilidad | `Observability.BoundedProcessor` | `Observability.OpenTelemetry`, `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
 | Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval`, `mix exagent.catalog.lock`, `mix exagent.mcp.lock` |
 | Paquetes del checkout | — | `KinoExAgent` y `ExAgentAsh` |
-| Evolución del Store | — | `Migration`, `Store.format_level/1`, `Store.finalize_format/2`, `mix exagent.upgrade` |
+| Evolución del Store | `Migration` | `Store.format_level/1`, `Store.finalize_format/2`, `mix exagent.upgrade` |
 
 Variantes candidatas dentro de contratos estables:
 
@@ -2103,7 +2109,9 @@ códecs y autorización; el registro solo contiene datos y evidencia.
   en su migración Ecto transaccional. El ledger del primer esquema del
   search path registra la versión unificada. La versión 1 agrupa SQL 1–6,
   Jobs, Budget, RateLimiter, Memory y ResultStore. La versión 2 añade
-  etiquetas opcionales a Budget y el registro de avisos por umbral.
+  etiquetas opcionales a Budget y el registro de avisos por umbral. La
+  versión 3 añade el índice de temporizadores (Store SQL 7). Cada versión
+  publicada conserva su DDL de subida y bajada.
   Conserva las tablas heredadas y sus datos. El rollback a 1 elimina esa
   atribución y los avisos. El rollback a 0 elimina el alta y los objetos
   propios vacíos, conservando la DDL aditiva en tablas heredadas.
@@ -2322,13 +2330,12 @@ de comportamiento bajo el mismo nombre y los valores capturados.
 
 Un chat nuevo genera una única definición activa. En una actualización,
 el host conserva las tools, modelos y códecs de las referencias desplegadas.
-`Catalog.legacy_generated_binding/4` reconstruye el binding derivado por el
-generador anterior hasta que se retiren esos registros. `mix exagent.catalog.lock` guarda la
+Al subir desde 2.3, el host conserva las referencias explícitas de sus
+continuaciones. `mix exagent.catalog.lock` guarda la
 referencia activa derivada y las referencias ya protegidas en
 `priv/exagent/catalog.lock`. Cada entrada vincula el agente y el
-binding que sirve el catálogo. El lector comprueba huellas v1 de entradas
-retenidas y la siguiente escritura fija su descriptor v2 cuando los ajustes
-son portables. El test generado y Doctor requieren que
+binding que sirve el catálogo mediante el descriptor v2. El test generado
+y Doctor requieren que
 el lock esté al día y que cada definición protegida siga disponible.
 Doctor ejecuta esta comprobación local con `--check-catalog-lock`.
 El diagnóstico distingue la falta de configuración de un fallo del callback.
@@ -3893,6 +3900,33 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-27 — Estabilidad de la migración y del código generado (ola 33)
+
+- **Problema.** El instalador escribe migraciones de host que se reproducen
+  desde cero y el generador deja llamadas a APIs candidatas en código que
+  mantiene la aplicación. Ambos dependen de contratos que deben perdurar
+  tras publicar 3.0.
+- **Decisión.** `Migration.up/1`, `down/1`, `current_version/0` y
+  `migrated_version/1` son estables. La secuencia solo crece por adición.
+  Una versión publicada conserva su DDL de subida y bajada. Las llamadas
+  emitidas por las plantillas de 3.0 siguen funcionando en 3.x hasta un
+  ciclo de deprecación o una reescritura mediante `mix exagent.upgrade`.
+- **Alternativas.** Dejar candidata la migración obliga a cambiar archivos
+  que el host reproduce al instalar. Estabilizar todas las APIs de Chat,
+  catálogo y ramas sería más amplio que garantizar las llamadas emitidas.
+- **Impacto y migración.** Los instaladores de Store y Memory de 2.x
+  conservan el replay. Los helpers SQL autónomos documentados se
+  deprecan hasta su retirada en 4.0. El primer esquema de Budget queda
+  interno. Las tuplas conservan la numeración SQL de Store y Doctor indica
+  también la versión unificada. En 3.0 el catálogo verifica el descriptor
+  v2 y acepta referencias explícitas de 2.x. Los bindings y las huellas
+  retirados se escribieron solo en candidatas posteriores a `v2.3.0`. El diseño
+  detallado se consulta en el repositorio. [Migración](../guides/migration.md#upgrade-postgresql-and-roll-out-a-store-format-level)
+- **Evidencia.** `migration_test.exs` reproduce el esquema de Store y
+  Memory de 2.3.0 y las subidas unificadas desde v1 y v2 con PostgreSQL.
+  `exagent_install_test.exs` coteja las goldens con el manifiesto y
+  `exagent_catalog_lock_test.exs` comprueba el rechazo de la huella anterior.
 
 ### 2026-11-27 — Correcciones de QA-w32a
 

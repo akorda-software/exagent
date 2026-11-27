@@ -29,7 +29,7 @@ defmodule ExAgent.RunError do
   needs a binary that supports the stored format. A write failure can wrap
   the cause as `{:continuation_checkpoint_failed, cause}`.
   `{:store_migration_required, 4}` means the SQL 4 header column or index
-  is missing. Apply Store migration 4, then rebuild existing run headers.
+  is missing. Apply unified migration 1, then rebuild existing run headers.
   A run can wrap this cause in `{:continuation_checkpoint_failed, cause}`.
   An operator run page can report `:run_header_missing` for a journal that
   needs the Store's header rebuild.

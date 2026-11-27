@@ -1,14 +1,9 @@
--- Application-owned migration template. Never executed by ExAgent startup.
--- Use the same selected table for snapshots and atomic record envelopes.
--- Existing installations with this schema need no second authoritative table.
--- For paginated snapshot headers, also apply Store.Postgres.migration_sql(:up,
--- version: 2) to this table. That migration derives headers for existing rows.
--- To opt into segmented writes, also apply migration_sql(:up, version: 3)
--- and set segments: true in the Store descriptor for all owners of the table.
--- Before C7 writes or run pages, apply migration_sql(:up, version: 4) after v2.
--- Backfill existing C7 rows with Store.Postgres.rebuild_run_headers(repo_config).
--- For a supervised recovery sweep, do the backfill with upgraded writers
--- and apply Store.Postgres.migration_sql(:up, version: 6) to the same table.
+-- Historical Store SQL 1 layout. Install or enroll this table with a pinned
+-- ExAgent.Migration in the host. Unified version 1 includes snapshot and run
+-- headers, segments and the recovery index. Backfill existing run headers
+-- with Store.Postgres.rebuild_run_headers(repo_config) if enrollment requires it.
+-- Unified version 3 adds the pending timer index. To write segments, set
+-- segments: true in the Store descriptor.
 -- Configure a bare SQL identifier via {Repo, table: "exagent_snapshots"}; manage
 -- schema/search_path and connection permissions in the application's Repo.
 CREATE TABLE IF NOT EXISTS "exagent_snapshots" (

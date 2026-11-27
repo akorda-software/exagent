@@ -7,18 +7,17 @@ defmodule ExAgent.Memory.Postgres do
 
   **Stability — Stable.**
 
-      # In a locked Ecto migration or a single release task before replicas start:
-      :ok = ExAgent.Memory.Postgres.migrate(MyApp.Repo)
-
       ExAgent.Memory.tool({ExAgent.Memory.Postgres, MyApp.Repo}, scope: "user:42")
+
+  Install the table with a pinned `ExAgent.Migration` in the host.
 
   Each scope is one row: `scope` (primary key), `version`, `data` (the files as
   JSON text) and `updated_at`. Versions come from a sequence, so they are never
   reused, and every write is a single conditional statement. The table is
   `exagent_memory` by default; choose another with
   `{ExAgent.Memory.Postgres, {MyApp.Repo, table: "agent_memory"}}` (at most 48
-  characters, letters, digits and underscores) and create it with
-  `migrate(MyApp.Repo, "agent_memory")`.
+  characters, letters, digits and underscores) and pass
+  `memory_table: "agent_memory"` to the unified migration.
 
   Reads and writes disable Ecto query logging and query telemetry because
   parameters and results can contain the scope and its files. Count tool
@@ -30,9 +29,10 @@ defmodule ExAgent.Memory.Postgres do
   @default_table "exagent_memory"
   @max_bigint 9_223_372_036_854_775_807
 
+  @doc deprecated: "Use ExAgent.Migration for new migrations. Removal in 4.0."
   @doc """
   Create the memory table and its version sequence for existing host migrations.
-  For new migrations use `ExAgent.Migration`.
+  Kept through 3.x so existing 2.x host migrations can be replayed.
 
   Call this from a versioned Ecto migration with migration locking enabled, or
   from a single release task before starting the replicas. If several nodes

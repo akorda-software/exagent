@@ -39,7 +39,7 @@ defmodule ExAgent.MixProject do
       licenses: ["MIT"],
       links: %{"GitHub" => @source_url},
       files:
-        ~w(lib priv examples mix.exs README.md usage-rules.md docs/home.md docs/assets docs/site docs/markdown_formatter.exs docs/README.md docs/status.md docs/changelog.md docs/guides docs/architecture/overview.md docs/architecture/design.md LICENSE .formatter.exs)
+        ~w(lib priv examples mix.exs README.md usage-rules.md docs/home.md docs/assets docs/site docs/markdown_formatter.exs docs/README.md docs/status.md docs/changelog.md docs/guides docs/architecture/overview.md LICENSE .formatter.exs)
     ]
   end
 
@@ -173,7 +173,7 @@ defmodule ExAgent.MixProject do
         "Demand event delivery":
           &(&1.module == ExAgent.Server and &1.kind == :function and
               &1.name in [:attach, :detach, :events_since, :ack_events]),
-        "PostgreSQL migrations":
+        "Deprecated PostgreSQL migrations":
           &(&1.module == ExAgent.Store.Postgres and &1.name in [:migrate, :migration_sql])
       ],
       annotations_for_docs: &api_annotations/1,

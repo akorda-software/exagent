@@ -100,7 +100,7 @@ projection on the same database row, including writes from the older SQL
 adapter. Its page query selects only the key, revision and timestamp, with one
 lookahead row. Full snapshot inventories and point reads decode the snapshot
 and verify its ID.
-Apply [schema migration 2](migration.md#postgresql-snapshot-headers) before
+Apply [unified migration 1](migration.md#postgresql-snapshot-headers) before
 using the page API on an existing table.
 
 For chats with continuations, list the host's conversation rows filtered by the
@@ -201,7 +201,7 @@ return `:ok` once the pending revision is saved, or the new
 state-change function again.
 
 For a C7 PostgreSQL checkpoint with cause `{:store_migration_required, 4}`,
-apply migration 4 and rebuild existing run headers before calling
+apply unified migration 1 and rebuild existing run headers before calling
 `Server.checkpoint/2`. Server health and terminal events report the bounded
 diagnostic `%{type: "store_migration_required", version: 4}`.
 [Run header migration](migration.md#postgresql-continuation-run-headers)
@@ -819,7 +819,7 @@ a next cursor. ETS and PostgreSQL read the versioned header committed at
 each C7 revision. ETS readers skip a key deleted during the scan and can
 read while the writer is busy. The LiveDashboard run list uses the same page.
 PostgreSQL writes and pages report `{:store_migration_required, 4}` when the
-SQL 4 header column or index is missing. Apply Store migration 4 and rebuild
+SQL 4 header column or index is missing. Apply unified migration 1 and rebuild
 existing headers. A page reports `:run_header_missing` when an existing
 journal needs its header rebuilt.
 [Run header migration](migration.md#postgresql-continuation-run-headers)
@@ -978,7 +978,7 @@ rotation and keeps their positions independently. Size the interval for
 the number of namespaces and pages it needs to visit. PostgreSQL needs
 the recovery index included in unified migration 1. ETS maintains the index
 under its owner. If a PostgreSQL table has pending timers and lacks the
-SQL 7 index, sweep reports `%{reason: :store_migration_required, version: 7}`
+SQL 7 index from unified migration 3, sweep reports `%{reason: :store_migration_required, version: 7}`
 in `:issues` and continues recovering other candidates in the namespace.
 [Store migration](migration.md#index-postgresql-recovery-candidates)
 

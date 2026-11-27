@@ -14,7 +14,7 @@ defmodule ExAgent.Mix.CatalogLock do
     with {:ok, lock} <- read(path),
          {:ok, active, catalog} <- target(app),
          :ok <- warn_unpinned(catalog, active, lock["entries"], warn),
-         {:ok, _} <- verify(lock["entries"], catalog) do
+         :ok <- verify(lock["entries"], catalog) do
       if lock["active"] == active do
         {:ok, active}
       else
@@ -27,7 +27,7 @@ defmodule ExAgent.Mix.CatalogLock do
     with {:ok, active, catalog} <- target(app),
          {:ok, entries} <- retained(path),
          :ok <- warn_unpinned(catalog, active, entries, warn),
-         {:ok, entries} <- verify(entries, catalog),
+         :ok <- verify(entries, catalog),
          {:ok, fingerprint} <- fingerprint(catalog, active) do
       entries =
         [%{"reference" => active, "fingerprint" => fingerprint} | entries]
@@ -245,9 +245,9 @@ defmodule ExAgent.Mix.CatalogLock do
         Record.reference?(entry["reference"]) and Outcome.hash?(entry["fingerprint"])
 
   defp verify(entries, catalog) do
-    Enum.reduce_while(entries, {:ok, []}, fn entry, {:ok, verified} ->
+    Enum.reduce_while(entries, :ok, fn entry, :ok ->
       case fingerprint(catalog, entry["reference"], entry["fingerprint"]) do
-        {:ok, digest} -> {:cont, {:ok, [%{entry | "fingerprint" => digest} | verified]}}
+        {:ok, _} -> {:cont, :ok}
         error -> {:halt, error}
       end
     end)
@@ -256,8 +256,8 @@ defmodule ExAgent.Mix.CatalogLock do
   defp fingerprint(catalog, ref, expected \\ nil) do
     with {:ok, %{kind: :agent, agent: agent, binding: binding}} <- Catalog.resolve(catalog, ref),
          agent = Config.definition!(agent),
-         config = Map.put(binding, :id, ref["id"]),
-         {:ok, fingerprint} <- verified_fingerprint(agent, config, expected) do
+         {:ok, %{"version" => fingerprint}} when is_nil(expected) or expected == fingerprint <-
+           Fingerprint.reference(agent, Map.put(binding, :id, ref["id"])) do
       {:ok, fingerprint}
     else
       {:error, {:definition_unavailable, _}} -> {:error, {:missing_version, ref}}
@@ -265,30 +265,6 @@ defmodule ExAgent.Mix.CatalogLock do
     end
   rescue
     _ -> {:error, {:changed_version, ref}}
-  end
-
-  defp verified_fingerprint(agent, config, expected) do
-    current = Fingerprint.reference(agent, config)
-
-    case current do
-      {:ok, %{"version" => digest}} when is_nil(expected) or digest == expected ->
-        {:ok, digest}
-
-      _ when is_binary(expected) ->
-        if match?({:ok, %{"version" => ^expected}}, Fingerprint.legacy_reference(agent, config)) do
-          # Bind the settings on the next write. Legacy definitions with opaque
-          # settings can still be retained under their existing digest.
-          case current do
-            {:ok, %{"version" => digest}} -> {:ok, digest}
-            _ -> {:ok, expected}
-          end
-        else
-          {:error, :fingerprint_mismatch}
-        end
-
-      _ ->
-        current
-    end
   end
 
   defp write_file(path, lock) do

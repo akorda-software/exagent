@@ -94,6 +94,46 @@ defmodule ExAgent.MigrationTest do
              )
   end
 
+  test "enrolls the v2.3.0 Store and Memory schema in place and preserves it on rollback" do
+    # DDL from Store.Postgres.migrate/2 and Memory.Postgres.migrate/2 at v2.3.0.
+    Repo.query!(~s"""
+    CREATE TABLE "Messages" (
+      key text PRIMARY KEY, data text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now()
+    )
+    """)
+
+    Repo.query!(~s(CREATE SEQUENCE "Notes_version_seq"))
+
+    Repo.query!(~s"""
+    CREATE TABLE "Notes" (
+      scope text PRIMARY KEY, version bigint NOT NULL, data text NOT NULL,
+      updated_at timestamptz NOT NULL DEFAULT now()
+    )
+    """)
+
+    snapshots = {Repo, table: "Messages"}
+    memory = {Repo, table: "Notes"}
+    snap = Snapshot.new(agent_id: "legacy", history: [], revision: 1)
+    assert :ok = Store.Postgres.save_agent_snapshot(snapshots, snap)
+
+    assert {:ok, memory_version} =
+             ExAgent.Memory.Postgres.store(memory, "tenant", 0, %{"note" => "kept"})
+
+    original = Repo.query!(~s(SELECT data, updated_at FROM "Messages")).rows
+    assert Migration.migrated_version(repo: Repo) == 0
+    assert :ok == Ecto.Migrator.up(Repo, 1, Custom, log: false)
+    assert Migration.migrated_version(repo: Repo, table: "Messages") == 3
+    assert :ok = Store.Postgres.Recovery.check_timer_schema(Repo, ~s("Messages"))
+    assert {:ok, 1} = Store.format_level({Store.Postgres, snapshots})
+    assert :ok == Ecto.Migrator.down(Repo, 1, Custom, log: false)
+    assert Migration.migrated_version(repo: Repo) == 0
+    assert Repo.query!(~s(SELECT data, updated_at FROM "Messages")).rows == original
+    assert {:ok, %Snapshot{revision: 1}} = Store.Postgres.load_agent_snapshot(snapshots, "legacy")
+
+    assert {:ok, ^memory_version, %{"note" => "kept"}} =
+             ExAgent.Memory.Postgres.load(memory, "tenant")
+  end
+
   for version <- [5, 6] do
     @version version
     test "enrolls legacy SQL #{@version} without rewriting data" do
@@ -328,6 +368,25 @@ defmodule ExAgent.MigrationTest do
     assert {:ok, %{status: :paused}} = ExAgent.run(agent, "Wait", continuation: config)
     assert {:ok, [timer]} = Continuation.pending(store, config.id)
 
+    assert {:error, :restore_index} =
+             Repo.transaction(fn ->
+               for sql <- Store.Postgres.migration_sql(:down, version: 7), do: Repo.query!(sql)
+
+               assert %{
+                        status: :missing,
+                        action: action,
+                        details: %{
+                          reason: :store_migration_required,
+                          version: 7,
+                          unified_version: 3
+                        }
+                      } = doctor("store.recovery")
+
+               assert action =~ "unified ExAgent migration 3"
+               assert action =~ "Store SQL 7"
+               Repo.rollback(:restore_index)
+             end)
+
     assert_raise ArgumentError, ~r/open timers.*exagent_snapshots/, fn ->
       Ecto.Migrator.down(Repo, 3, Timers, log: false)
     end
@@ -389,6 +448,7 @@ defmodule ExAgent.MigrationTest do
     ExAgent.Mix.Doctor.report(:exagent,
       store: {Store.Postgres, Repo},
       check_store: true,
+      check_recovery: true,
       model: "test"
     ).checks
     |> Enum.find(&(&1.id == id))

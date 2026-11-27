@@ -1,23 +1,18 @@
 defmodule ExAgent.Catalog.Fingerprint do
   @moduledoc false
 
-  alias ExAgent.{Message, Model, Output, Tool}
+  alias ExAgent.{Message, Model, Output}
   alias ExAgent.Continuation.{Authority, Frame, GuardrailEvidence, HandoffCatalog, Record}
   alias ExAgent.Run.{Capabilities, Loop}
 
-  def reference(agent, config), do: reference(agent, config, 2)
-
-  # A schema-1 deployment lock can still contain a pre-settings fingerprint.
-  def legacy_reference(agent, config), do: reference(agent, config, 1)
-
-  defp reference(agent, config, version) do
+  def reference(agent, config) do
     with {:ok, data} <- definition(agent, config.policy),
          {:ok, handoffs} <- HandoffCatalog.fingerprint(agent, config),
          {:ok, version} <-
            Record.digest([
              "exagent.catalog",
-             version,
-             root_definition(agent, data, version),
+             2,
+             root_definition(agent, data),
              handoffs,
              config.policy,
              config.model_ref,
@@ -30,9 +25,7 @@ defmodule ExAgent.Catalog.Fingerprint do
     end
   end
 
-  defp root_definition(_agent, data, 1), do: data
-
-  defp root_definition(agent, data, 2) do
+  defp root_definition(agent, data) do
     settings = HandoffCatalog.agent_settings(agent)
 
     settings =
@@ -98,55 +91,5 @@ defmodule ExAgent.Catalog.Fingerprint do
     {:name, name} = Function.info(fun, :name)
     {:arity, arity} = Function.info(fun, :arity)
     [Atom.to_string(module), Atom.to_string(name), arity]
-  end
-
-  # The first generated chat catalog used an ETF descriptor. Reconstruct it
-  # for the retained default definition while records still refer to that form.
-  def legacy_generated_binding(id, agent, revision, codec) do
-    with {:ok, binding} <- Model.continuation_binding(agent.model) do
-      model_ref =
-        legacy_ref(
-          id <> "-model",
-          {Model.system(agent.model), Model.model_name(agent.model), binding}
-        )
-
-      policy = %{"id" => id <> "-policy", "version" => revision}
-
-      tools =
-        Enum.map(agent.tools, fn tool ->
-          {Tool.definition(tool),
-           Map.take(tool, [
-             :kind,
-             :effect,
-             :requires_approval,
-             :requires_deferral,
-             :takes_ctx,
-             :execution_binding,
-             :result_mode,
-             :result_schema,
-             :max_retries
-           ])}
-        end)
-
-      instructions =
-        Enum.map(agent.instructions, fn
-          %Message.Part.System{content: content} ->
-            content
-
-          fun ->
-            [module, name, arity] =
-              Enum.map([:module, :name, :arity], &elem(Function.info(fun, &1), 1))
-
-            {module, name, arity}
-        end)
-
-      definition = legacy_ref(id, {revision, policy, model_ref, tools, instructions})
-      {:ok, %{definition: definition, policy: policy, model_ref: model_ref, model_codec: codec}}
-    end
-  end
-
-  defp legacy_ref(id, data) do
-    bytes = :erlang.term_to_binary(data, [:deterministic, {:minor_version, 2}])
-    %{"id" => id, "version" => Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)}
   end
 end

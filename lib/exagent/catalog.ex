@@ -108,37 +108,6 @@ defmodule ExAgent.Catalog do
   end
 
   @doc """
-  Reconstruct the binding emitted by an earlier `mix exagent.gen.live`
-  without a deployment lock. Pass the original definition ID, agent,
-  revision and model codec. Use the result to serve existing records
-  until their references can be retired. Use `fingerprint/1` for new
-  definitions.
-  """
-  @spec legacy_generated_binding(String.t(), ExAgent.t(), String.t(), map()) ::
-          {:ok, map()} | {:error, term()}
-  def legacy_generated_binding(id, agent, revision, codec) do
-    label = "Catalog.legacy_generated_binding"
-
-    Options.check!(
-      Record.text?(id) and Record.text?(id <> "-policy"),
-      label,
-      :id,
-      "a definition identifier that fits the generated model and policy references"
-    )
-
-    Options.check!(is_struct(agent, ExAgent), label, :agent, "an ExAgent definition")
-    Options.check!(Record.text?(revision), label, :revision, "a definition revision")
-    Options.check!(valid_codec?(codec), label, :model_codec, "a model codec")
-
-    Fingerprint.legacy_generated_binding(
-      id,
-      ExAgent.Run.Config.definition!(agent),
-      revision,
-      codec
-    )
-  end
-
-  @doc """
   Build a catalogue from `{reference, agent, binding, tools}` entries.
   The shorthand `{reference, agent, binding}` uses the agent's declared tools.
   Each definition reference must be unique. The binding contains the matching

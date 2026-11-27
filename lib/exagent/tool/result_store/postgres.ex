@@ -15,7 +15,7 @@ if Code.ensure_loaded?(Ecto) do
     its runs until both quotas fit. Reads require the original scope, run and
     reference and never extend expiry. The database clock determines TTL.
 
-    Create the table using `migration_sql/2` in a locked Ecto migration.
+    Create the table with a pinned `ExAgent.Migration` in the host.
     Schedule `cleanup_expired/2` on the host to reclaim idle scopes. The adapter
     uses the host's pool at READ COMMITTED isolation and starts no processes.
     Reading one result materializes its full text for the caller.
@@ -84,10 +84,8 @@ if Code.ensure_loaded?(Ecto) do
       }
     end
 
-    @doc """
-    Statements retained for existing host migrations. For new migrations use
-    `ExAgent.Migration`. Rolling down deletes all stored results.
-    """
+    @doc deprecated: "Use ExAgent.Migration for new migrations. Removal in 4.0."
+    @doc "Standalone tool result schema SQL. Rolling down deletes all stored results."
     @spec migration_sql(:up | :down, keyword()) :: [String.t()]
     def migration_sql(:up, version: 1) do
       [

@@ -13,7 +13,7 @@ if Code.ensure_loaded?(Ecto) do
          limits: %{"openai" => [rpm: 60, tpm: 100_000, concurrency: 4]},
          shared: [adapter: {ExAgent.RateLimiter.Postgres, handle}]}
 
-    Apply `migration_sql/2` in a locked host migration on the same search
+    Apply `ExAgent.Migration` in a transactional host migration on the same search
     path. A confirmed missing quota schema returns
     `{:error, {:rate_limiter_migration_required, 1}}`. Use one stable scope per
     account with identical key granularity and limits on every replica.
@@ -70,6 +70,7 @@ if Code.ensure_loaded?(Ecto) do
       %__MODULE__{repo: repo, scope: :crypto.hash(:sha256, scope)}
     end
 
+    @doc deprecated: "Use ExAgent.Migration for new migrations. Removal in 4.0."
     @doc """
     Statements retained for host migration `version: 1` and repair.
     For new installations use `ExAgent.Migration`. An unsupported version or

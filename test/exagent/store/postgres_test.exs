@@ -98,7 +98,8 @@ defmodule ExAgent.Store.PostgresTest do
     assert {:error, %RunError{reason: {:continuation_checkpoint_failed, ^reason}} = error} =
              Server.chat(server, "hello")
 
-    assert Exception.message(error) =~ "Apply PostgreSQL Store migration 4"
+    assert Exception.message(error) =~ "Apply unified ExAgent migration 1"
+    assert Exception.message(error) =~ "Store SQL 4"
     assert {:error, :not_found} = Continuation.get(scoped, id)
     assert {:error, %CheckpointError{reason: ^reason, revision: 1}} = Server.checkpoint(server)
 

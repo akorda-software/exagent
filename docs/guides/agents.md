@@ -37,7 +37,7 @@ paths below are relative to `docs/guides/`; generated ExDoc pages are flattened.
 | Bounded conversation updates | `Server.attach/3` with `delivery: :demand`, `Server.events_since/3`, `Server.ack_events/4` | [Demand delivery](runtime-and-events.md#read-conversation-events-on-demand) |
 | Checkpoint | `store:`, `Server.checkpoint/1`, `Session.checkpoint/1` | [Durability](durability-and-approvals.md) |
 | PostgreSQL segments | Unified migration and `segments: true` for fragmented writes | [Migration](migration.md#optional-postgresql-segments) |
-| PostgreSQL continuation writes and run pages | Store migration 4 and a header backfill for existing journals | [Migration](migration.md#postgresql-continuation-run-headers) |
+| PostgreSQL continuation writes and run pages | Unified migration 1 includes Store SQL 4. Backfill headers for existing journals. | [Migration](migration.md#postgresql-continuation-run-headers) |
 | Persisted approval | `Continuation.get/2`, `decide/4`, `ExAgent.resume/3` | [Durability](durability-and-approvals.md) |
 | Shared-state turns | `Session`, `Session.Participant`, `TurnPolicy` | [Coordination](coordination.md) |
 | Typed durable shared state | Host `Session.StateCodec`, `shared_state_codec:` | [Coordination](coordination.md) |

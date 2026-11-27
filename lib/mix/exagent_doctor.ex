@@ -1,6 +1,16 @@
 defmodule ExAgent.Mix.Doctor do
   @moduledoc false
-  alias ExAgent.{Catalog, Continuation, Jobs, Model, Models, RateLimiter, Runtime, Store}
+  alias ExAgent.{
+    Catalog,
+    Continuation,
+    ErrorProjection,
+    Jobs,
+    Model,
+    Models,
+    RateLimiter,
+    Runtime,
+    Store
+  }
 
   @optional [
     ecto: Ecto,
@@ -674,9 +684,11 @@ defmodule ExAgent.Mix.Doctor do
          :ok <- postgres_schema(config, probe) do
       row("store.postgres", :ok, "Retain the configured Repo and Store migrations.")
     else
-      {:error, {:store_migration_required, 4}} -> missing_run_header_schema("store.postgres")
-      {:error, {:store_migration_required, 5}} -> missing_admission_schema()
-      _ -> failed_read(layout)
+      {:error, {:store_migration_required, version}} when version in 1..7 ->
+        missing_store_schema("store.postgres", version)
+
+      _ ->
+        failed_read(layout)
     end
   catch
     _, _ -> failed_read(layout)
@@ -691,15 +703,15 @@ defmodule ExAgent.Mix.Doctor do
   end
 
   defp failed_read(layout) do
-    migration =
+    component =
       if layout == :segments,
-        do: "version 3 (segment column types and cascade)",
-        else: "version 2 (snapshot headers)"
+        do: "Store SQL 3 for segment columns and cascade",
+        else: "Store SQL 2 for snapshot headers"
 
     row(
       "store.postgres",
       :missing,
-      "Check Repo connectivity and read permissions. Apply Store migrations through #{migration} to the configured table."
+      "Check Repo connectivity and read permissions. Unified ExAgent migration 1 includes #{component}."
     )
   end
 
@@ -732,7 +744,7 @@ defmodule ExAgent.Mix.Doctor do
     do: row("store.run_headers", :ok, "Keep writing continuations through the Store.")
 
   defp run_header_result({:error, {:store_migration_required, 4}}, Store.Postgres),
-    do: missing_run_header_schema("store.run_headers")
+    do: missing_store_schema("store.run_headers", 4)
 
   defp run_header_result({:error, {:run_header_missing, %{namespace: namespace, id: id}}}, mod) do
     row("store.run_headers", :missing, run_header_rebuild_action(mod), %{
@@ -751,21 +763,12 @@ defmodule ExAgent.Mix.Doctor do
   defp run_header_result({:error, _}, _),
     do: row("store.run_headers", :missing, "Check journal readability and the configured Store.")
 
-  defp missing_run_header_schema(id) do
+  defp missing_store_schema(id, version, prefix \\ "") do
     row(
       id,
       :missing,
-      "Apply PostgreSQL Store migration 4, then run Store.Postgres.rebuild_run_headers/1.",
-      %{reason: :store_migration_required, version: 4}
-    )
-  end
-
-  defp missing_admission_schema do
-    row(
-      "store.postgres",
-      :missing,
-      "Apply PostgreSQL Store migration 5 to the configured table.",
-      %{reason: :store_migration_required, version: 5}
+      prefix <> ErrorProjection.message({:store_migration_required, version}),
+      ErrorProjection.store_migration_details(version)
     )
   end
 
@@ -785,24 +788,11 @@ defmodule ExAgent.Mix.Doctor do
         :ok ->
           row("store.recovery", :ok, "Keep writing claims through the upgraded Store.")
 
-        {:error, {:store_migration_required, 4}} ->
-          missing_run_header_schema("store.recovery")
-
         {:error, {:store_migration_required, 6}} ->
-          row(
-            "store.recovery",
-            :missing,
-            "Update the Store writers and apply PostgreSQL Store migration 6 to this table.",
-            %{reason: :store_migration_required, version: 6}
-          )
+          missing_store_schema("store.recovery", 6, "Update the Store writers. ")
 
-        {:error, {:store_migration_required, 7}} ->
-          row(
-            "store.recovery",
-            :missing,
-            "Restore the timer index from unified ExAgent migration 3 to recover open timers.",
-            %{reason: :store_migration_required, version: 7}
-          )
+        {:error, {:store_migration_required, version}} when version in 1..7 ->
+          missing_store_schema("store.recovery", version)
 
         {:error, {:invalid_lease_projection, issue}} ->
           row(
@@ -960,7 +950,7 @@ defmodule ExAgent.Mix.Doctor do
         row(
           "jobs.durable",
           :missing,
-          "Apply Jobs.Durable.migration_sql/0 on the configured Repo's search path.",
+          "Apply unified ExAgent migration 1 or restore its Jobs schema on the configured Repo's search path.",
           %{reason: reason}
         )
 
@@ -1012,7 +1002,7 @@ defmodule ExAgent.Mix.Doctor do
         row(
           "quota.postgres",
           :missing,
-          "Apply PostgreSQL quota migration 1 on the configured Repo's search path.",
+          ErrorProjection.message({:rate_limiter_migration_required, 1}),
           %{reason: :rate_limiter_migration_required, version: 1}
         )
 

@@ -4,6 +4,38 @@ defmodule ExAgent.InstallTest do
 
   @fixtures Path.expand("../fixtures", __DIR__)
   @skeleton Path.join(@fixtures, "phx_skeleton")
+  @manifest Path.expand("../../priv/api-stability.exs", __DIR__)
+  @template_candidates [
+    # Exact durable definition bindings and the deployment lock.
+    {ExAgent.Catalog, :fingerprint, 1},
+    {ExAgent.Catalog, :new, 1},
+    {ExAgent.Catalog, :resolve, 2},
+    # Typed LiveView projection, demand reads and reviewed input forms.
+    {ExAgent.Chat, :admission_refused, 2},
+    {ExAgent.Chat, :draft, 1},
+    {ExAgent.Chat, :draft, 2},
+    {ExAgent.Chat, :new, 2},
+    {ExAgent.Chat.InputForm, :present, 2},
+    {ExAgent.Chat.InputForm, :responses, 3},
+    {ExAgent.Chat.Reader, :admission, 5},
+    {ExAgent.Chat.Reader, :approvals, 2},
+    {ExAgent.Chat.Reader, :cancellation, 5},
+    {ExAgent.Chat.Reader, :history, 3},
+    {ExAgent.Chat.Reader, :notice, 3},
+    # Branch the closed history for regeneration and edited prompts.
+    {ExAgent.Server, :regenerate, 2},
+    {ExAgent.Server, :regeneration_target, 1},
+    # Generated tests exercise reviewed drafts and durable upgrade and recovery.
+    {ExAgent.Classifier, :classify, 2},
+    {ExAgent.Classifier, :new, 1},
+    {ExAgent.Guardrail, :output, 2},
+    {ExAgent.Guardrail, :stream, 2},
+    {ExAgent.Continuation, :adopt, 4},
+    {ExAgent.Continuation, :census, 1},
+    {ExAgent.Continuation, :census, 2},
+    {ExAgent.Continuation.Recovery, :sweep, 1},
+    {ExAgent.Retention, :erase, 3}
+  ]
 
   # Igniter.Test matches globs against absolute paths. Load the virtual files
   # explicitly so projects inside hidden CI work directories behave identically.
@@ -52,7 +84,6 @@ defmodule ExAgent.InstallTest do
         for {name, text} <- generated.assigns.test_files,
             initial.assigns.test_files[name] != text,
             into: %{} do
-          verify_calls!(Code.string_to_quoted!(text))
           path = Regex.replace(~r{(migrations/)\d+_}, name, "\\1")
           {path <> ".source", text}
         end
@@ -75,7 +106,6 @@ defmodule ExAgent.InstallTest do
       agent = Map.fetch!(files, "lib/chat_host/agents/chat.ex.source")
       assert agent =~ ~s|@policy %{"id" => "chat-policy", "version" => "1"}|
       refute agent =~ "review_note_v1"
-      refute agent =~ "legacy_generated_binding"
 
       if System.get_env("EXAGENT_UPDATE_GOLDEN") == "1" do
         for {name, content} <- files do
@@ -92,6 +122,16 @@ defmodule ExAgent.InstallTest do
 
       assert Map.keys(files) |> Enum.sort() == Enum.sort(Map.keys(expected))
       for {name, text} <- files, do: assert(text == expected[name], name)
+    end
+  end
+
+  test "3.0 install and LiveView output calls the stable or guaranteed template APIs" do
+    stable_calls = stable_calls()
+    sources = Path.wildcard(Path.join(@fixtures, "gen_live/golden/**/*.source"))
+    assert sources != []
+
+    for path <- sources do
+      verify_calls!(File.read!(path), Path.relative_to(path, @fixtures), stable_calls)
     end
   end
 
@@ -271,7 +311,7 @@ defmodule ExAgent.InstallTest do
           String.ends_with?(path, "_migrate_exagent_to_v3.exs"),
           do: body
 
-    verify_calls!(Code.string_to_quoted!(migration))
+    verify_calls!(migration, "install migration", stable_calls())
     assert migration =~ "ExAgent.Migration.up(version: 3"
     assert migration =~ "ExAgent.Migration.down(version: 0"
     installed |> compose_task("exagent.upgrade", []) |> assert_unchanged()
@@ -284,8 +324,10 @@ defmodule ExAgent.InstallTest do
     defmodule ChatHost.Repo.Migrations.AddExagent do
       use Ecto.Migration
 
-      def up, do:
-        Enum.each(ExAgent.Store.Postgres.migration_sql(:up, version: 5, table: "messages"), &execute/1)
+      def up do
+        :ok = ExAgent.Store.Postgres.migrate(repo(), "messages")
+        :ok = ExAgent.Memory.Postgres.migrate(repo(), "notes")
+      end
     end
     """
 
@@ -358,43 +400,40 @@ defmodule ExAgent.InstallTest do
     end
   end
 
-  defp verify_calls!(ast) do
-    aliases =
-      for {:alias, _, [{{:., _, [{:__aliases__, _, [:ExAgent]}, :{}]}, _, names}]} <-
-            Macro.prewalker(ast),
-          {:__aliases__, _, [name]} <- names,
-          into: %{},
-          do: {name, Module.concat(ExAgent, name)}
+  defp stable_calls do
+    {manifest, _} = Code.eval_file(@manifest)
 
-    Macro.prewalk(ast, fn
-      {:|>, _, [left, right]} ->
-        Macro.pipe(left, right, 0)
-
-      {:&, _, [{:/, _, [{{:., _, [module, fun]}, _, []}, arity]}]} ->
-        verify!(aliases, module, fun, arity)
-        nil
-
-      {{:., _, [module, fun]}, _, args} = node when fun != :{} ->
-        verify!(aliases, module, fun, length(args))
-        node
-
-      node ->
-        node
-    end)
+    for {module, metadata} <- manifest[:modules],
+        {kind, name, _, details} <- metadata[:api] || [],
+        kind in [:function, :macro],
+        details[:stability] == :stable,
+        arity <- details[:arities],
+        into: MapSet.new(),
+        do: {module, name, arity}
   end
 
-  defp verify!(aliases, {:__aliases__, _, [first | rest]}, fun, arity) do
-    if mod = if(first == :ExAgent, do: ExAgent, else: aliases[first]) do
-      mod = Module.concat([mod | rest])
+  defp verify_calls!(source, path, stable_calls) do
+    calls = source |> Code.string_to_quoted!() |> exagent_calls()
 
-      assert Code.ensure_loaded?(mod) and function_exported?(mod, fun, arity),
+    unsupported =
+      calls
+      |> Enum.reject(&(MapSet.member?(stable_calls, &1) or &1 in @template_candidates))
+      |> Enum.sort()
+
+    assert unsupported == [],
+           "#{path} emits ExAgent calls outside the 3.0 template contract: #{inspect(unsupported)}"
+
+    for {mod, fun, arity} <- calls do
+      assert Code.ensure_loaded?(mod) and
+               (function_exported?(mod, fun, arity) or macro_exported?(mod, fun, arity)),
              inspect({mod, fun, arity})
 
       {:docs_v1, _, _, _, _, _, docs} = Code.fetch_docs(mod)
 
       assert Enum.any?(docs, fn
-               {{:function, ^fun, n}, _, _, doc, meta} ->
-                 doc != :hidden and arity in (n - Map.get(meta, :defaults, 0))..n
+               {{kind, ^fun, n}, _, _, doc, meta} ->
+                 kind in [:function, :macro] and doc != :hidden and
+                   arity in (n - Map.get(meta, :defaults, 0))..n
 
                _ ->
                  false
@@ -403,5 +442,64 @@ defmodule ExAgent.InstallTest do
     end
   end
 
-  defp verify!(_, _, _, _), do: :ok
+  defp exagent_calls(ast) do
+    aliases =
+      for {:alias, _, [target | options]} <- Macro.prewalker(ast),
+          {name, path} <- exagent_aliases(target, List.first(options, [])),
+          into: %{},
+          do: {name, Module.concat(path)}
+
+    {_, calls} =
+      Macro.prewalk(ast, MapSet.new(), fn
+        {:|>, _, [left, right]}, calls ->
+          {Macro.pipe(left, right, 0), calls}
+
+        {:&, _, [{:/, _, [{{:., _, [module, name]}, _, []}, arity]}]}, calls ->
+          {nil, track_call(calls, aliases, module, name, arity)}
+
+        {{:., _, [module, name]}, _, args} = node, calls when name != :{} ->
+          {node, track_call(calls, aliases, module, name, length(args))}
+
+        node, calls ->
+          {node, calls}
+      end)
+
+    calls
+  end
+
+  defp exagent_aliases({{:., _, [{:__aliases__, _, base}, :{}]}, _, members}, _) do
+    for {:__aliases__, _, suffix} <- members, exagent_path?(base) do
+      {List.last(suffix), base ++ suffix}
+    end
+  end
+
+  defp exagent_aliases({:__aliases__, _, path}, options) do
+    if exagent_path?(path) do
+      name =
+        case options[:as] do
+          {:__aliases__, _, [name]} -> name
+          nil -> List.last(path)
+        end
+
+      [{name, path}]
+    else
+      []
+    end
+  end
+
+  defp exagent_aliases(_, _), do: []
+
+  defp track_call(calls, aliases, {:__aliases__, _, [first | rest] = path}, name, arity) do
+    cond do
+      exagent_path?(path) -> MapSet.put(calls, {Module.concat(path), name, arity})
+      module = aliases[first] -> MapSet.put(calls, {Module.concat([module | rest]), name, arity})
+      true -> calls
+    end
+  end
+
+  defp track_call(calls, _aliases, _module, _name, _arity), do: calls
+
+  defp exagent_path?([:ExAgent | _]), do: true
+  defp exagent_path?([:"Elixir", :ExAgent | _]), do: true
+  defp exagent_path?(_), do: false
 end

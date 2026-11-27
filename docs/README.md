@@ -63,7 +63,7 @@ las guías anteriores son la entrada habitual. En el checkout, empezar por
 | Objetivo | Documento |
 |---|---|
 | Estado, plan 3.0 y orden de trabajo | [Roadmap](development/roadmap.md) |
-| Contratos vigentes y registro de decisiones (checkout y paquete fuente) | [Diseño](architecture/design.md) |
+| Contratos vigentes y registro de decisiones | [Diseño en el repositorio](https://github.com/akorda-software/exagent/blob/main/docs/architecture/design.md) |
 | Método de ejecución vigente | [Execution flow](development/execution-flow.md) |
 | Rutina local, exclusiones y gates | [Verificación](development/verification.md) |
 | Publicar una versión oficial desde GitHub | [Publicación en Hex](development/releasing.md) |
