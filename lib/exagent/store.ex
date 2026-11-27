@@ -171,17 +171,37 @@ defmodule ExAgent.Store do
               {:ok, {:new | :existing, map()}} | {:error, term()}
 
   @doc """
-  Implement the candidate subject erasure protocol for `ExAgent.Retention.erase/3`.
-  `:status` reads the phase. `:fence` commits a closing tombstone before replying and
-  refuses new execution and admissions while allowing already admitted work to finish.
-  `:erase` atomically checks the journal and removes the snapshot, journal, segments
-  and turn receipts that share the subject. It retains active claims and unconfirmed
-  effects. A sealed subject allows only administrative reconciliation and closure.
+  Implement the candidate subject protocol for `ExAgent.Retention`.
+  `:status` reads the phase and fence token. `:fence` commits a closing tombstone
+  before replying with that token. It refuses new execution and admissions while
+  allowing already admitted work to finish. `:inventory` reads retained references.
+  `{:erase, fence, expiring?}` checks the token and the journal, then removes
+  the snapshot, journal, segments and turn receipts atomically.
+  It returns the provider references it observed, and may return an opaque seal token
+  for `{:arm, token, ttl_ms}` to start the expiry after dependent stores confirm.
+  Active claims and unconfirmed effects keep their evidence. A sealed subject
+  allows only administrative reconciliation and closure.
   """
   @doc stability: :candidate
-  @callback retention_subject(term(), {String.t(), String.t()}, :status | :fence | :erase) ::
-              {:ok, :open | :closing | :sealed}
-              | {:ok, %{phase: :closing | :sealed, outcome: ExAgent.Retention.outcome()}}
+  @callback retention_subject(
+              term(),
+              {String.t(), ExAgent.Retention.subject_kind(), String.t()},
+              :status
+              | :fence
+              | :inventory
+              | {:erase, String.t() | nil, boolean()}
+              | {:arm, String.t(), pos_integer()}
+            ) ::
+              {:ok, %{phase: :open | :closing | :sealed, fence: String.t() | nil}}
+              | {:ok, :sealed}
+              | {:ok, [ExAgent.Retention.inventory_entry()]}
+              | {:ok,
+                 %{
+                   phase: :closing | :sealed,
+                   outcome: ExAgent.Retention.outcome(),
+                   provider_copies: [ExAgent.Retention.provider_copy()],
+                   seal: String.t() | nil
+                 }}
               | {:error, term()}
 
   # Confirm both the record and the receipt in one transaction. Each advances

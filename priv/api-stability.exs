@@ -1991,7 +1991,7 @@
           [
             stability: :candidate,
             optional: true,
-            signatures: ["retention_subject(term(), {String.t(), String.t()}, :status | :fence | :erase) ::\n  {:ok, :open | :closing | :sealed}\n  | {:ok, %{phase: :closing | :sealed, outcome: ExAgent.Retention.outcome()}}\n  | {:error, term()}"]
+            signatures: ["retention_subject(\n  term(),\n  {String.t(), ExAgent.Retention.subject_kind(), String.t()},\n  :status\n  | :fence\n  | :inventory\n  | {:erase, String.t() | nil, boolean()}\n  | {:arm, String.t(), pos_integer()}\n) ::\n  {:ok, %{phase: :open | :closing | :sealed, fence: String.t() | nil}}\n  | {:ok, :sealed}\n  | {:ok, [ExAgent.Retention.inventory_entry()]}\n  | {:ok,\n     %{\n       phase: :closing | :sealed,\n       outcome: ExAgent.Retention.outcome(),\n       provider_copies: [ExAgent.Retention.provider_copy()],\n       seal: String.t() | nil\n     }}\n  | {:error, term()}"]
           ]},
          {:callback, :save_agent_snapshot, 2,
           [
@@ -2267,7 +2267,10 @@
      ]},
     {Mix.Tasks.Exagent.Doctor,
      [
-       options: [candidate_options: [:catalogue_max_age_days, :check_catalog, :check_recovery]],
+       options: [
+         candidate_options: [:catalogue_max_age_days, :check_catalog, :check_recovery, :files_api,
+          :stored_responses]
+       ],
        mix_switches: [
          catalogue_max_age_days: [:integer, :keep],
          check_catalog: [:boolean, :keep],
@@ -2277,11 +2280,14 @@
          check_recovery: [:boolean, :keep],
          check_run_headers: [:boolean, :keep],
          check_store: [:boolean, :keep],
+         files_api: [:boolean, :keep],
          json: [:boolean, :keep],
          model: [:string, :keep],
-         profile: [:string, :keep]
+         profile: [:string, :keep],
+         stored_responses: [:boolean, :keep]
        ],
-       candidate_variants: [:catalog_checks, :model_lifecycle, :provider_redirect]
+       candidate_variants: [:catalog_checks, :model_lifecycle, :provider_redirect,
+        :provider_retention]
      ]},
     {Mix.Tasks.Exagent.Gen.Live, []},
     {Mix.Tasks.Exagent.Install, []}

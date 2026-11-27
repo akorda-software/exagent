@@ -1144,7 +1144,7 @@ defmodule ExAgent.Server do
     %{store: store, agent_id: id, agent: agent, limits: limits} = prepared
     # Retention can enumerate this owner before its first durable read. An
     # initializer registered after the fence refuses to load the subject.
-    :ok = ExAgent.Runtime.Index.track_server(prepared.namespace, id)
+    :ok = ExAgent.Runtime.Index.track_owner(:agent, prepared.namespace, id)
 
     with :ok <- Retention.Subject.open?(store, id),
          {:ok, restored} <-
@@ -1229,10 +1229,12 @@ defmodule ExAgent.Server do
     end
   end
 
-  def handle_call({:retention_drain, store, id}, from, state) do
-    if state.namespace == store.namespace and state.agent_id == id and
+  def handle_call({:retention_drain, kind, store, id, fence}, from, state) do
+    if kind == :agent and state.namespace == store.namespace and state.agent_id == id and
          Retention.Subject.same_store?(state.store, store) do
-      start_drain(state, from)
+      if Retention.Subject.current_fence?(store, kind, id, fence),
+        do: start_drain(state, from),
+        else: {:reply, {:error, :missing_fence}, state}
     else
       {:reply, :different_owner, state}
     end

@@ -117,6 +117,17 @@ if Code.ensure_loaded?(Oban) do
       end
     end
 
+    def evaluation_ids(h, nonce) do
+      sql = """
+      SELECT id FROM exagent_jobs
+      WHERE scope = $1 AND #{@job_nonce} = $2 AND phase <> 'pruned'
+      ORDER BY expires_at, id LIMIT 101
+      """
+
+      with {:ok, %{rows: rows}} <- query(h, sql, [h.scope, nonce]),
+           do: {:ok, Enum.map(rows, &hd/1)}
+    end
+
     def insert(h, id, spec, expires) do
       sql = """
       INSERT INTO exagent_jobs (scope, id, token, spec, expires_at)

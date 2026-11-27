@@ -117,6 +117,7 @@ def main():
             "embeddings",
             "pricing29",
             "perms30",
+            "erase30",
         ],
         default="qualification",
     )
@@ -143,6 +144,9 @@ def main():
     elif opts.suite == "perms30":
         providers = ["openai", "anthropic", "google"]
         assert not live or opts.dotenv, "live perms30 requires --dotenv"
+    elif opts.suite == "erase30":
+        providers = ["anthropic"]
+        assert not live or opts.dotenv, "live erase30 requires --dotenv"
     elif opts.suite in ("integration", "citations"):
         supported = KEYS if opts.suite == "integration" else ("openai", "anthropic", "google")
         providers = [p.strip() for p in opts.providers.split(",") if p.strip()]
@@ -182,7 +186,7 @@ def main():
             secrets.append(available[key])
     elif live:
         names = [KEYS[p] for p in providers]
-        values = {} if opts.suite in ("media", "wave28", "pricing29", "perms30") else {
+        values = {} if opts.suite in ("media", "wave28", "pricing29", "perms30", "erase30") else {
             n: os.environ[n] for n in names if os.environ.get(n)
         }
         missing = [n for n in names if n not in values]
@@ -221,6 +225,7 @@ def main():
             "embeddings": "embeddings.exs",
             "pricing29": "pricing29.exs",
             "perms30": "perms30.exs",
+            "erase30": "erase30.exs",
         }.get(opts.suite, "entry.exs")
         command = ["mix", "run", str(ROOT / entry), *args]
 

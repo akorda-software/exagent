@@ -13,6 +13,13 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Borrado e inventario por sujeto (ola 30, propuesta 5).** Recibo
+  ordenado para agentes, Sessions y workflows, con referencias para
+  borrado por el host en el proveedor y cobertura de Eval durable.
+  El inventario lee las referencias conservadas por cada sujeto.
+  La caducidad opcional se arma al confirmar la limpieza local.
+  [Migración](../guides/migration.md#erase-a-conversation-by-subject)
+
 - **Huella y candado de despliegue (ola 29, propuesta 1).** API candidata
   para derivar referencias de agentes y verificar las versiones protegidas
   con Mix, Doctor y el chat generado. El worker registra la versión
@@ -870,6 +877,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 | Unidad | Estado |
 |---|---|
+| Ola 30 · Borrado e inventario por sujeto (propuesta 5) | Implementado con contrato candidato. ETS y PostgreSQL inline y segmentado cubren barreras, inventario y caducidad. Eval conserva el acuse de exportación pendiente. La sonda de caos borra un Flow y verifica el cerco desde otra réplica. [Migración](../guides/migration.md#erase-a-conversation-by-subject) · [Arnés G3](../../test/support/live_qualification/README.md#erasure-while-a-provider-request-is-in-flight) |
 | Ola 28 · Manifiesto de API estable (propuesta 1) | Inventario v1 generado de módulos estables, aridades, defaults y campos, callbacks, validadores seleccionados y Telemetry. ExDoc y la suite verifican las anotaciones por función. El ensayo de despliegue y el caso G3-w28 de Luna con Lifeline respaldan `Jobs.Durable.recovery/2`. El catálogo, las reglas por argumento y las demás variantes con evidencia parcial conservan el nivel candidato. [Diseño](../architecture/design.md#3-mapa-de-módulos-y-estabilidad) · [Migración](../guides/migration.md#check-the-api-stability-tier) |
 | Ola 29 · AG-UI (propuesta 10) | Codificador puro candidato, fijado a AG-UI 1.0. Secuencias completas, propiedades de orden y privacidad y reanudación con un Server C7 offline. Cliente oficial 1.0.5 en Node 26 sobre el SSE de la receta. Pendiente la adopción en consumidores desplegados. [Receta](../guides/recipes/framework-integrations.md#serve-ag-ui-from-phoenix) |
 | Ola 29 · Huella y candado de despliegue (propuesta 1) | Implementado. Regresiones offline de huella, lock y entrega Oban con aprobación heredada. La adopción con un proveedor real queda pendiente. [Migración](../guides/migration.md#lock-durable-agent-definitions-before-deployment) |

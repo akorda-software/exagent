@@ -191,6 +191,11 @@ compatibilidad abarca también la semántica y los formatos documentados.
 
 Variantes candidatas dentro de contratos estables:
 
+- **Retención por sujeto.** `Retention.erase/3`, `Retention.inventory/2` y
+  `Eval.Online.Durable.erase_run/2` son candidatos. El callback
+  `Store.retention_subject/3` recibe la clave con su tipo. Las opciones de
+  Doctor `:files_api` y `:stored_responses` y sus avisos son candidatos.
+
 | Contrato | Parte candidata |
 |---|---|
 | Tool y contexto | Los campos y opciones de `Tool` `effect`, `reconcile`, `reservation_cents` y `max_heap_bytes`, y el campo `mcp_input` del cliente MCP de julio. El retorno incierto con uso, `RunContext.call_ref` y la clave del primer despacho. |
@@ -2663,21 +2668,29 @@ la vigente obtiene el permiso de escritura.
 
 ### Borrado de una conversación por sujeto
 
-El host autoriza `Retention.erase/3` con el Store de la conversación y su ID
-lógico dentro de un namespace. Proporciona el inventario de almacenes
-adicionales con sus claves exactas. Para resultados se usa el ID de run,
-para memoria el ámbito real de almacenamiento y para Jobs el ID del job
-del ámbito autorizado. Las opciones enumeran los almacenes en el orden
-del recibo. La identificación de notas compartidas, runs previos, datos de
-la aplicación y consumidores con copias de eventos pertenece al host.
+El host autoriza `Retention.erase/3` con el Store con ámbito y el ID lógico
+del sujeto. Puede ser un agente, una Session, una Composition o un Flow.
+Los workflows conservan su clave física C7 de agente. El runtime valida el
+tipo del registro antes de cerrar esa clave. Session usa su clave de
+snapshot y deja las continuaciones de los participantes bajo su propio
+control de acceso.
+
+`Retention.inventory/2` proyecta un diario o snapshot de hasta 8 MiB.
+Página por hasta 100 referencias con cursor ligado al sujeto y a la
+proyección. Devuelve los IDs de run e hijos que aún constan, referencias
+de Jobs, resultados almacenados por referencia y copias de proveedor. Para Session
+incluye las referencias a las continuaciones vinculadas. El host resuelve
+el handle de cada almacén y proporciona los ámbitos de memoria y las
+referencias fuera del diario. Un cambio en la proyección invalida el cursor.
 
 1. El Store confirma una lápida `:closing` para el sujeto. Impide una
    nueva activación y un nuevo claim o turno. Las transiciones del dueño
    actual pueden terminar el trabajo admitido y confirmar cancelaciones.
-2. La operación identifica Servers locales con ese Store y acepta PIDs
-   de dueños remotos conocidos. Cada dueño usa el drenaje por límite de
-   turno, confirma sus cancelaciones y libera su búfer al salir. Una
-   espera sin confirmación conserva los datos con `:drain_unconfirmed`.
+2. La operación identifica Servers y Sessions locales con ese Store y
+   acepta PIDs de dueños remotos conocidos. Server drena en el límite de
+   turno y confirma sus cancelaciones. Session termina tras la operación
+   en curso. Salir libera el búfer del dueño. Una espera sin confirmación
+   conserva los datos con `:drain_unconfirmed`.
 3. Bajo el mismo límite de escritura que el resto del Store, la operación
    comprueba el diario. Borra raíz, proyecciones de lease, fragmentos y
    recibos de admisión en una sola mutación del backend. Un claim pendiente
@@ -2689,21 +2702,31 @@ la aplicación y consumidores con copias de eventos pertenece al host.
 4. Los backends asociados borran por clave cuando la eliminación primaria
    está confirmada. Un callback ausente devuelve `:unsupported`. Los
    Jobs durables mantienen una lápida para la admisión y para su diario.
-   Una notificación o exportación con acuse pendiente conserva su
-   evidencia. Si un Job sigue retenido, sus posibles resultados y notas
-   también esperan. Una entrega Oban que observa la lápida cancela sin
-   resolver la definición ni recrear el run.
+   Eval durable busca el juicio por el mismo ámbito, run, evaluador y versión
+   usados para admitirlo. Una notificación o exportación con acuse pendiente
+   conserva su recibo. Los resultados y notas esperan mientras un Job o
+   Eval conserva evidencia pendiente. Oban cancela una entrega que observa
+   la lápida.
+5. El recibo enumera una sola vez cada almacén en orden fijo. Las copias de
+   proveedor se entregan como `{{:retained, :provider_copy}, referencia}`.
+   La referencia contiene proveedor, tipo e ID. El host borra allí tras
+   resolver las operaciones abiertas. Un ID de respuesta de un perfil
+   stateless solo entra si el host aporta evidencia de guardado.
 
 PostgreSQL guarda un marcador por clave física en la misma tabla, con una
 huella del identificador. Los escritores con ámbito toman un bloqueo
 compartido sobre el marcador y el borrado lo toma exclusivo. Los vínculos
 de SQL 3 y 5 eliminan fragmentos y filas de recibos. ETS guarda el marcador
-y muta el resto bajo su GenServer. Su duración cubre la vida de la tabla.
-Actualizar todos los escritores antes de activar el borrado protege contra
-versiones que aún no respetan el marcador. Conservar la lápida mientras
-pueda llegar una referencia antigua. El recibo se puede repetir con las
-mismas claves y puede contener resultados parciales. La limpieza de
-copias, backups y otros almacenes de la aplicación tiene su propio alcance.
+y muta el resto bajo su GenServer. Por defecto la lápida dura lo que dure el
+almacén. El token vincula drenaje y limpieza a la misma lápida, incluso si
+la clave se reutiliza tras vencer. Con `:tombstone_ttl`, el plazo se calcula
+con el reloj del Store al confirmar el borrado de los almacenes solicitados.
+Las llamadas concurrentes y los reintentos conservan el plazo ya sellado. Las lápidas
+retenidas siguen activas hasta resolver su evidencia. Actualizar todos
+los escritores antes de activar el borrado. Mantener la lápida mientras
+pueda llegar una referencia antigua. Si se pierde el acuse, el inventario
+previo conserva las referencias al proveedor. El host gestiona copias,
+backups y datos de sus exportadores.
 
 Una edición manual de PostgreSQL puede dejar proyecciones sin raíz o con
 una raíz fuera de claim. SQL 6 mantiene el orden de página y devuelve esas
@@ -3674,6 +3697,25 @@ Reabrir uno exige una entrada en el registro de decisiones.
   buffered con GPT-6 Luna, Haiku 5.5 y Gemini 3.5 Flash-Lite sobre tools
   sintéticas. El callable del host conserva la responsabilidad de validar
   flags, destinos de red y contención real de archivos.
+
+### 2026-11-27 — Recibo de borrado e inventario por sujeto (ola 30, propuesta 5)
+
+- **Problema.** El mapa de borrado cubría solo agentes y no identificaba
+  las copias en proveedor. El operador necesitaba un índice de Jobs y
+  resultados incluso cuando el diario conservaba sus referencias.
+- **Decisión.** Un recibo ordenado por almacén y una proyección paginada
+  del diario. Añadir Session y los dos workflows con sus claves
+  existentes. Eval usa la identidad de admisión de Jobs. La lápida
+  opcional caduca solo tras confirmar la limpieza local.
+- **Alternativas e impacto.** Mantener el mapa o duplicar ambos retornos
+  perpetuaba dos formas para el mismo contrato. El cambio candidato
+  actualiza destructuración, callback de Store y plantillas, sin DDL nueva.
+  Las copias de proveedor requieren el borrado autorizado del host.
+  [Migración](../guides/migration.md#erase-a-conversation-by-subject)
+- **Evidencia.** Matriz de ETS y PostgreSQL inline y segmentado,
+  propiedad del orden del recibo, prueba de Eval durable y sonda
+  de caos con borrado de Flow.
+  [Arnés G3](../../test/support/live_qualification/README.md#erasure-while-a-provider-request-is-in-flight)
 
 ### 2026-11-27 — Manifiesto de la API estable de 3.0 (ola 28)
 

@@ -36,7 +36,7 @@ defmodule ExAgent.Store.ETS do
   alias ExAgent.Server.Snapshot
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
   alias ExAgent.Continuation.{Record, RecoveryIndex, RunHeader, Storage, Transition}
-  alias ExAgent.Retention.Subject
+  alias ExAgent.Retention.{Inventory, Subject}
   alias ExAgent.RuntimeIdentity
   alias ExAgent.Store.ETS.Admissions
 
@@ -222,15 +222,22 @@ defmodule ExAgent.Store.ETS do
 
   @impl true
   @doc false
-  def retention_subject(table, {namespace, id}, :status) do
-    with {:ok, encoded} <- RuntimeIdentity.key(namespace, :agent, id),
-         do: {:ok, subject_phase(table, encoded)}
+  def retention_subject(table, key, :status) do
+    with {:ok, {_, id}} <- Subject.physical(key) do
+      marker = marker(table, id)
+      {:ok, Subject.fence_info(marker, Subject.phase(marker, System.system_time(:millisecond)))}
+    end
   end
 
-  def retention_subject(table, {namespace, id}, action) do
+  def retention_subject(table, key, :inventory) do
+    with {:ok, {_, id} = physical} <- Subject.physical(key),
+         do: Subject.read_inventory(lookup(table, physical), key, id)
+  end
+
+  def retention_subject(table, key, action) do
     with owner when is_pid(owner) <- record_owner(table),
-         {:ok, encoded} <- RuntimeIdentity.key(namespace, :agent, id) do
-      GenServer.call(owner, {:retention_subject, {namespace, :agent, id}, encoded, action})
+         {:ok, physical} <- Subject.physical(key) do
+      GenServer.call(owner, {:retention_subject, key, physical, action})
     else
       nil -> {:error, :unsupported_store_capability}
       {:error, _} = error -> error
@@ -410,9 +417,12 @@ defmodule ExAgent.Store.ETS do
     {:reply, reply, state}
   end
 
-  def handle_call({:retention_subject, key, id, action}, _from, {table, headers, _} = state) do
+  def handle_call({:retention_subject, key, physical, action}, _from, {table, headers, _} = state) do
     reply =
-      ExAgent.Store.protect(fn -> retain_subject(table, headers, key, id, action) end, :load)
+      ExAgent.Store.protect(
+        fn -> retain_subject(table, headers, key, physical, action) end,
+        :load
+      )
 
     {:reply, reply, state}
   end
@@ -540,12 +550,15 @@ defmodule ExAgent.Store.ETS do
     {:reply, reply, state}
   end
 
-  defp snapshot_subject(table, {:agent, id}),
-    do: Subject.allow(subject_phase(table, id), :snapshot)
+  defp snapshot_subject(table, {kind, id}) when kind in [:agent, :session],
+    do: Subject.allow(subject_phase(table, id), Subject.snapshot_operation(kind))
 
   defp snapshot_subject(_, _), do: :ok
 
-  defp subject_phase(table, id) do
+  defp subject_phase(table, id),
+    do: Subject.phase(marker(table, id), System.system_time(:millisecond))
+
+  defp marker(table, id) do
     if RuntimeIdentity.reserved?(id) do
       :ets.lookup_element(table, {:retention, Subject.key(id)}, 2, :open)
     else
@@ -553,28 +566,67 @@ defmodule ExAgent.Store.ETS do
     end
   end
 
-  defp retain_subject(table, _, _, id, :fence) do
-    phase = if subject_phase(table, id) == :sealed, do: :sealed, else: :closing
-    :ets.insert(table, {{:retention, Subject.key(id)}, phase})
-    {:ok, phase}
-  end
-
-  defp retain_subject(table, headers, {namespace, :agent, _} = key, id, :erase) do
-    physical = {:agent, id}
-
-    with true <- subject_phase(table, id) in [:closing, :sealed] or {:error, :missing_fence},
-         {:ok, outcome, phase, record} <- Subject.erasure(lookup(table, physical), key, id) do
-      if outcome == :deleted do
-        :ets.delete(table, physical)
-        Admissions.erase(table, id)
-        update_header(headers, physical, nil)
-        update_recovery(headers, namespace, physical, record, nil)
-      end
-
-      :ets.insert(table, {{:retention, Subject.key(id)}, phase})
-      {:ok, %{phase: phase, outcome: outcome}}
+  defp retain_subject(table, _, key, {_, id} = physical, :fence) do
+    with :ok <- Subject.check_kind(lookup(table, physical), key, id) do
+      previous = marker(table, id)
+      marker = Subject.fence(previous, Subject.phase(previous, System.system_time(:millisecond)))
+      put_marker(table, id, marker)
+      {:ok, Subject.fence_info(marker, Subject.phase(marker, 0))}
     end
   end
+
+  defp retain_subject(table, headers, key, {_, id} = physical, {:erase, fence, expiring?}) do
+    previous = marker(table, id)
+    current = Subject.phase(previous, System.system_time(:millisecond))
+
+    with :ok <- Subject.check_fence(previous, current, fence),
+         {:ok, data} <- Subject.read(lookup(table, physical), key, id) do
+      {outcome, phase} = Subject.erasure(data)
+      copies = Inventory.provider_copies(data)
+
+      if outcome == :deleted do
+        :ets.delete(table, physical)
+        erase_indexes(table, headers, key, physical, data)
+      end
+
+      marker = Subject.finish_marker(previous, data, outcome, phase, expiring?)
+      put_marker(table, id, marker)
+
+      {:ok,
+       %{
+         phase: phase,
+         outcome: outcome,
+         provider_copies: copies,
+         seal: Subject.seal_token(marker)
+       }}
+    end
+  end
+
+  defp retain_subject(table, _, _, {_, id}, {:arm, token, ttl}) do
+    case marker(table, id) do
+      {:sealed, ^token, :pending} ->
+        put_marker(table, id, {:sealed, token, System.system_time(:millisecond) + ttl})
+        {:ok, :sealed}
+
+      {:sealed, ^token, expiry} when is_integer(expiry) ->
+        {:ok, :sealed}
+
+      _ ->
+        {:error, :missing_fence}
+    end
+  end
+
+  defp put_marker(table, id, phase),
+    do: :ets.insert(table, {{:retention, Subject.key(id)}, phase})
+
+  defp erase_indexes(table, headers, {namespace, _, _}, {:agent, id} = physical, data) do
+    Admissions.erase(table, id)
+    update_header(headers, physical, nil)
+    record = if match?(%Record.Checked{}, data), do: data.record
+    update_recovery(headers, namespace, physical, record, nil)
+  end
+
+  defp erase_indexes(_, _, _, _, _), do: :ok
 
   defp update_header(headers, {:agent, key}, revision) do
     case RuntimeIdentity.decode(key) do

@@ -3,8 +3,19 @@ defmodule Mix.Tasks.Exagent.Doctor do
 
   @shortdoc "Inspect a consumer's ExAgent installation without starting it"
   @moduledoc stability: :stable
-  @moduledoc candidate_options: [:catalogue_max_age_days, :check_catalog, :check_recovery],
-             candidate_variants: [:catalog_checks, :model_lifecycle, :provider_redirect]
+  @moduledoc candidate_options: [
+               :catalogue_max_age_days,
+               :check_catalog,
+               :check_recovery,
+               :files_api,
+               :stored_responses
+             ],
+             candidate_variants: [
+               :catalog_checks,
+               :model_lifecycle,
+               :provider_redirect,
+               :provider_retention
+             ]
   @moduledoc """
   Inspect the local model catalogue, transport, optional dependencies and host runtime.
 
@@ -23,6 +34,9 @@ defmodule Mix.Tasks.Exagent.Doctor do
   `--catalogue-max-age-days` (default 30). Set `:catalogue_max_age_days` in the
   host configuration for a persistent threshold. A `model.provider_redirect`
   warning names a known provider-side redirect of the selected model.
+  Pass `--files-api` or `--stored-responses` to report the provider's separate
+  retention policy for those features. Set `:files_api` or
+  `:stored_responses` to true in the host configuration for persistent checks.
   Declare per-host targets under `config :my_app, :exagent_doctor`, using the same
   `:store` descriptor, `:conversations` supervisor name and `:mcp_finch` child
   options as the application. Compile the host before running the CLI.
@@ -58,6 +72,8 @@ defmodule Mix.Tasks.Exagent.Doctor do
   @switches [
     model: [:string, :keep],
     profile: [:string, :keep],
+    files_api: [:boolean, :keep],
+    stored_responses: [:boolean, :keep],
     catalogue_max_age_days: [:integer, :keep],
     json: [:boolean, :keep],
     check_store: [:boolean, :keep],
@@ -77,7 +93,7 @@ defmodule Mix.Tasks.Exagent.Doctor do
     unless rest == [] and invalid == [] and Keyword.keys(cli) == Enum.uniq(Keyword.keys(cli)),
       do:
         Mix.raise(
-          "Use --model MODEL, --profile PROFILE, --catalogue-max-age-days DAYS, --json, --check-store, --check-run-headers, --check-recovery, --check-catalog, --check-catalog-lock, --check-jobs or --check-quota."
+          "Use --model MODEL, --profile PROFILE, --files-api, --stored-responses, --catalogue-max-age-days DAYS, --json, --check-store, --check-run-headers, --check-recovery, --check-catalog, --check-catalog-lock, --check-jobs or --check-quota."
         )
 
     app = Mix.Project.config()[:app] || Mix.raise("Run mix exagent.doctor in a consumer project.")
@@ -89,6 +105,8 @@ defmodule Mix.Tasks.Exagent.Doctor do
                [
                  :model,
                  :profile,
+                 :files_api,
+                 :stored_responses,
                  :catalogue_max_age_days,
                  :store,
                  :catalog,

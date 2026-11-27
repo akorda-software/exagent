@@ -1,7 +1,7 @@
 defmodule ExAgent.EvalOnlineDurableTest do
   use ExUnit.Case, async: false
 
-  alias ExAgent.{Continuation, Eval, Store, TestRepo, Tool}
+  alias ExAgent.{Continuation, Eval, Retention, Store, TestRepo, Tool}
   alias ExAgent.Continuation.Record
   alias ExAgent.Eval.Online
   alias ExAgent.Jobs.Durable
@@ -100,6 +100,41 @@ defmodule ExAgent.EvalOnlineDurableTest do
     do: send(owner, {List.last(event), result})
 
   def deliver(_, _, _, _), do: :ok
+
+  test "subject erasure uses the evaluation identity and retains an unconfirmed export", ctx do
+    store = Store.scoped({Store.Postgres, TestRepo}, ctx.namespace)
+    config = source_config(store)
+    agent = ExAgent.new(model: %Test{label: "evaluated"})
+
+    assert {:ok, %{run_id: run_id, continuation: reference}} =
+             ExAgent.run(agent, "private", continuation: config)
+
+    collector = start_supervised!({Online, Keyword.put(options(ctx), :store, store)})
+    assert {:ok, :enqueued} = Online.offer(Online.handle(collector), {:continuation, reference})
+    assert [[%{"job_id" => id}]] = admitted(ctx.namespace)
+    stop_supervised!(Online)
+
+    assert {:ok, :claimed} = Durable.claim_result_export(ctx.jobs, id)
+    descriptor = {Online.Durable, {ctx.jobs, "judge", "v1"}}
+    opts = [eval: [{descriptor, run_id}]]
+    assert {:ok, retained} = Retention.erase(store, config.id, opts)
+    assert retained[:eval] == [{:retained, :job_delivery_unconfirmed}]
+
+    assert [["sending", bytes]] =
+             TestRepo.query!(
+               "SELECT result_export, octet_length(spec) FROM exagent_jobs WHERE scope = $1 AND id = $2",
+               [ctx.jobs.scope, id]
+             ).rows
+
+    assert bytes > 0
+
+    assert :ok = Durable.confirm_result_export(ctx.jobs, id)
+    assert {:ok, deleted} = Retention.erase(store, config.id, opts)
+    assert deleted[:eval] == [:deleted]
+    assert {:error, :not_found} = Durable.status(ctx.jobs, id)
+    assert %{cancelled: 1} = Oban.drain_queue(@oban, queue: :exagent_eval_test)
+    refute_received {:reviewed, _}
+  end
 
   test "restarts with an admitted job and exports the confirmed grade once across restarts",
        ctx do

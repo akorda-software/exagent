@@ -30,7 +30,11 @@ defmodule ExAgent.Test.ClusterChaos.History do
     BEGIN
       IF starts_with(NEW.key, 'retention_subject:') THEN
         INSERT INTO chaos_history (entry) VALUES (
-          jsonb_build_object('kind', 'tombstone', 'key', NEW.key, 'phase', NEW.data)
+          jsonb_build_object('kind', 'tombstone', 'key', NEW.key, 'phase',
+            CASE WHEN starts_with(NEW.data, 'sealed:') OR starts_with(NEW.data, 'sealed_pending:')
+                   OR starts_with(NEW.data, 'sealed_until:') THEN 'sealed'
+                 WHEN starts_with(NEW.data, 'closing:') THEN 'closing'
+                 ELSE NEW.data END)
         );
         RETURN NEW;
       ELSIF starts_with(NEW.key, 'agent:') THEN

@@ -17,16 +17,18 @@ defmodule ExAgent.Runtime.Index do
     end
   end
 
-  def track_server(nil, _id), do: :ok
+  def track_owner(_kind, nil, _id), do: :ok
 
-  def track_server(namespace, id) do
-    {:ok, _} = Registry.register(ExAgent.Runtime.Registry, {:retention_owner, namespace, id}, nil)
+  def track_owner(kind, namespace, id) do
+    {:ok, _} =
+      Registry.register(ExAgent.Runtime.Registry, {:retention_owner, kind, namespace, id}, nil)
+
     :ok
   end
 
-  def server_owners(namespace, id) do
+  def retention_owners(kind, namespace, id) do
     for {pid, _} <-
-          Registry.lookup(ExAgent.Runtime.Registry, {:retention_owner, namespace, id}),
+          Registry.lookup(ExAgent.Runtime.Registry, {:retention_owner, kind, namespace, id}),
         do: pid
   end
 

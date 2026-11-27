@@ -396,10 +396,12 @@ defmodule ExAgent.DurableJobsTest do
 
       refute_received {:catalog_job, _}
 
-      assert {:ok, %{jobs: [:deleted], tombstone: :sealed}} =
+      assert {:ok, receipt} =
                ExAgent.Retention.erase(Store.scoped(:ets, c.ns), "chat",
                  jobs: [{{Durable, handle}, id}]
                )
+
+      assert %{jobs: [:deleted], tombstone: :sealed} = Map.new(receipt)
 
       assert {:cancel, :subject_erased} = perform_catalog.(id)
 
@@ -1751,8 +1753,8 @@ defmodule ExAgent.DurableJobsTest do
       assert {:ok, ^id} = Durable.start(c.h, id, @ref, "private input")
       s = Store.scoped(:ets, c.ns)
 
-      assert {:ok, %{jobs: [:deleted], tombstone: :sealed}} =
-               ExAgent.Retention.erase(s, "chat", jobs: [{{Durable, c.h}, id}])
+      assert {:ok, receipt} = ExAgent.Retention.erase(s, "chat", jobs: [{{Durable, c.h}, id}])
+      assert %{jobs: [:deleted], tombstone: :sealed} = Map.new(receipt)
 
       assert {:cancel, :subject_erased} = perform(c, id)
       assert %{cancelled: 1, success: 0} = drain()
@@ -1786,8 +1788,8 @@ defmodule ExAgent.DurableJobsTest do
       subject = Store.scoped(:ets, c.ns)
       options = [jobs: [{{Durable, c.h}, id}]]
 
-      assert {:ok, %{jobs: [{:retained, :open_external_deferral}]}} =
-               Retention.erase(subject, "chat", options)
+      assert {:ok, receipt} = Retention.erase(subject, "chat", options)
+      assert %{jobs: [{:retained, :open_external_deferral}]} = Map.new(receipt)
 
       assert {:cancel, :subject_erased} = perform(c, id)
       assert {:ok, %{status: :pending}} = Durable.status(c.h, id)
@@ -1801,7 +1803,8 @@ defmodule ExAgent.DurableJobsTest do
                  tool: tool
                )
 
-      assert {:ok, %{jobs: [:deleted]}} = Retention.erase(subject, "chat", options)
+      assert {:ok, receipt} = Retention.erase(subject, "chat", options)
+      assert %{jobs: [:deleted]} = Map.new(receipt)
       assert {:error, :not_found} = Durable.status(c.h, id)
       refute_received :effect
     end
@@ -1825,20 +1828,20 @@ defmodule ExAgent.DurableJobsTest do
         result_store: [{{ExAgent.Tool.ResultStore.ETS, results}, result_scope}]
       ]
 
-      assert {:ok,
-              %{
-                jobs: [{:retained, :job_delivery_unconfirmed}],
-                result_store: [{:retained, :job_delivery_unconfirmed}]
-              }} =
-               ExAgent.Retention.erase(s, "chat", options)
+      assert {:ok, receipt} = ExAgent.Retention.erase(s, "chat", options)
+
+      assert %{
+               jobs: [{:retained, :job_delivery_unconfirmed}],
+               result_store: [{:retained, :job_delivery_unconfirmed}]
+             } = Map.new(receipt)
 
       assert {:cancel, :subject_erased} = perform(c, id)
       assert {:ok, %{notification: "unconfirmed"}} = Durable.status(c.h, id)
       assert {:ok, "private"} = ExAgent.Tool.ResultStore.ETS.fetch(results, result_scope, "ref")
       assert :ok = Durable.reconcile_notice(c.h, id, :abandon)
 
-      assert {:ok, %{jobs: [:deleted], result_store: [:deleted]}} =
-               ExAgent.Retention.erase(s, "chat", options)
+      assert {:ok, receipt} = ExAgent.Retention.erase(s, "chat", options)
+      assert %{jobs: [:deleted], result_store: [:deleted]} = Map.new(receipt)
 
       assert {:error, :not_found} = Durable.status(c.h, id)
     end

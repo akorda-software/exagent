@@ -1210,14 +1210,32 @@ if Code.ensure_loaded?(Oban) do
     end
 
     @doc false
+    def erase_evaluation(h, nonce) do
+      with :ok <- Storage.fixed_repo(h),
+           :ok <- check_schema(h.repo),
+           {:ok, ids} <- Storage.evaluation_ids(h, nonce) do
+        {batch, rest} = Enum.split(ids, 100)
+        complete = if rest == [], do: :deleted, else: {:retained, :evaluation_batch_remaining}
+
+        Enum.reduce(batch, complete, fn id, previous ->
+          case erase_job(h, id) do
+            :deleted -> previous
+            other -> other
+          end
+        end)
+      end
+    end
+
+    @doc false
     def erase_job(h, id) do
       store = store(h)
 
       with {:ok, expires} <- expiry(id),
            :ok <- Storage.fixed_repo(h),
            :ok <- check_schema(h.repo),
-           {:ok, phase} when phase in [:closing, :sealed] <- Subject.access(store, id, :fence),
-           {:ok, %{outcome: outcome}} <- Subject.access(store, id, :erase) do
+           {:ok, %{phase: phase, fence: fence}} when phase in [:closing, :sealed] <-
+             Subject.access(store, id, :fence),
+           {:ok, %{outcome: outcome}} <- Subject.access(store, id, {:erase, fence, false}) do
         case outcome do
           :deleted -> Storage.erase_admission(h, id, expires)
           {:retained, _} = retained -> retained

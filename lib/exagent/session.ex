@@ -51,6 +51,8 @@ defmodule ExAgent.Session do
 
   alias ExAgent.Session.{Participant, TurnPolicy, Snapshot, Continuations, StateCodec}
   alias ExAgent.Observability.OpenTelemetry, as: Observability
+  alias ExAgent.Retention.Subject
+  alias ExAgent.Runtime.Index
 
   @start_options ~w(name policy participants session_id namespace shared_state shared_state_codec
                     observability pubsub metadata continuations store event_buffer)a
@@ -417,9 +419,11 @@ defmodule ExAgent.Session do
 
   @impl true
   def init(%{state: state, policy: {_mod, policy_opts}}) do
-    case restore(state, policy_opts) do
+    :ok = Index.track_owner(:session, state.namespace, state.session_id)
+
+    case restore_open(state, policy_opts) do
       {:ok, state} ->
-        :ok = ExAgent.Runtime.Index.register(:session, state.namespace, state.session_id)
+        :ok = Index.register(:session, state.namespace, state.session_id)
         {:ok, Continuations.refresh(state)}
 
       {:error, reason} ->
@@ -430,6 +434,17 @@ defmodule ExAgent.Session do
   @impl true
   def handle_call({:observed, command, context}, from, state),
     do: Observability.with_context(context, fn -> handle_call(command, from, state) end)
+
+  def handle_call({:retention_drain, kind, store, id, fence}, _from, state) do
+    if kind == :session and state.namespace == store.namespace and state.session_id == id and
+         Subject.same_store?(state.store, store) do
+      if Subject.current_fence?(store, kind, id, fence),
+        do: {:stop, {:shutdown, :drained}, :ok, state},
+        else: {:reply, {:error, :missing_fence}, state}
+    else
+      {:reply, :different_owner, state}
+    end
+  end
 
   def handle_call(:read_state, _from, state), do: {:reply, {:ok, state.shared_state}, state}
 
@@ -600,6 +615,11 @@ defmodule ExAgent.Session do
   end
 
   defp checked_transition(state, command) do
+    with :ok <- Subject.open?(state.store, :session, state.session_id),
+         do: transition_open(state, command)
+  end
+
+  defp transition_open(state, command) do
     current =
       if command == :pause or (command == :resume and state.current != nil),
         do: state,
@@ -923,6 +943,13 @@ defmodule ExAgent.Session do
 
   defp participant_id?(id, _store),
     do: is_integer(id) or (is_binary(id) and String.valid?(id))
+
+  defp restore_open(state, opts) do
+    case Subject.open?(state.store, :session, state.session_id) do
+      :ok -> restore(state, opts)
+      {:error, reason} -> {:error, {:restore_failed, reason}}
+    end
+  end
 
   defp restore(%{store: nil} = state, opts), do: initialize(state, opts)
 

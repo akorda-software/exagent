@@ -55,7 +55,15 @@ defmodule ExAgent.ClusterChaosTest do
     assert Enum.any?(events, &match?(%{"kind" => "tombstone", "phase" => "sealed"}, &1))
 
     for {suffix, id} <- [{"review", "reviewed"}, {"flow", "flow"}] do
-      subject = History.subject("chaos-#{seed}-#{suffix}", id)
+      namespace = "chaos-#{seed}-#{suffix}"
+      subject = History.subject(namespace, id)
+      {:ok, encoded} = ExAgent.RuntimeIdentity.key(namespace, :agent, id)
+      marker = "retention_subject:" <> ExAgent.Retention.Subject.key(encoded)
+
+      assert Enum.any?(
+               events,
+               &match?(%{"kind" => "tombstone", "phase" => "sealed", "key" => ^marker}, &1)
+             )
 
       assert Enum.any?(
                events,

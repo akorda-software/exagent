@@ -115,28 +115,71 @@ their open records still require them.
 ### Erase a conversation by subject
 
 Upgrade all Store writers and Oban workers before exposing the candidate
-`ExAgent.Retention.erase/3` to an authorized operator. Use the same scoped
-Store as the Server. The erasure uses the existing schema. PostgreSQL
+`ExAgent.Retention.erase/3` to an authorized operator. Use the subject's
+scoped Store. The erasure uses the existing schema. PostgreSQL
 installations that use segments or durable receipts still need their
 existing migrations.
 
 ```elixir
-ExAgent.Retention.erase(store, conversation_id,
-  owners: remote_owner_pids,
-  memory: [{memory_descriptor, memory_scope}],
-  result_store: [{result_store_descriptor, historical_run_id}],
-  jobs: [{{ExAgent.Jobs.Durable, job_handle}, durable_job_id}]
-)
+{:ok, receipt} =
+  ExAgent.Retention.erase(store, conversation_id,
+    owners: remote_owner_pids,
+    memory: [{memory_descriptor, memory_scope}],
+    result_store: [{result_store_descriptor, run_id}],
+    jobs: [{{ExAgent.Jobs.Durable, job_handle}, job_id}],
+    eval: [{{ExAgent.Eval.Online.Durable, {eval_job_handle, "judge", "v1"}}, run_id}]
+  )
+
+receipt[:journal]
+receipt[:provider_copies]
 ```
 
-The host supplies the exact scopes and historical IDs, including IDs no
-longer referenced in conversation history. Stop other writers to associated
-stores. Local Servers are discovered by the framework. Pass the remote
-owners you have identified. Each associated outcome follows the input order.
-Reconcile retained evidence and repeat the erasure with the same mappings.
-For a new conversation, allocate a new ID. Keep the tombstone for old deliveries.
-A fenced subject rejects new work with `:subject_erased`. An attempt already
-starting can report this cause in `{:continuation_checkpoint_failed, :subject_erased}`.
+Replace receipt map matches with keyword access or a pattern on
+`Keyword.take(receipt, keys)`. The order is `:snapshot`, `:journal`,
+`:admission_receipts`, `:event_buffer`, `:jobs`, `:memory`,
+`:result_store`, `:eval`, `:provider_copies` and `:tombstone`.
+Targets within each associated store follow input order.
+Custom Stores implementing candidate `Store.retention_subject/3` now receive
+`{namespace, kind, id}`. Update that callback along with application callers.
+
+Use `kind: :session` for a scoped Session snapshot, `kind: :composition`
+or `kind: :flow` for a durable workflow, and the default `:agent` for an
+agent. With a workflow pass its continuation ID. A Session binding can
+reference a separately owned agent continuation. Authorize that agent's
+erasure independently. The framework finds local Servers and Sessions.
+Pass known remote owners. A fenced subject rejects new work with
+`:subject_erased`, which can appear inside
+`{:continuation_checkpoint_failed, :subject_erased}`.
+
+Read retained IDs before erasing with
+`ExAgent.Retention.inventory(store, id: conversation_id, limit: 50)`.
+Pass `:kind` and the preceding page's `:after` cursor on subsequent
+calls. Restart from the first page if the inventory changed.
+Use the retained `{:run, id}`, `{:job, id}` and `{:result, ref}` rows
+to build exact mappings to authorized handles. Compacted history and pruned
+journal entries can remove references. The host supplies any missing IDs and
+exact memory scopes. Quiesce other writers, including online evaluation
+collectors, before deleting their data. Copies already sent to an evaluator's
+exporter follow that exporter's retention policy.
+
+Each provider row has the form
+`{{:retained, :provider_copy}, %{provider: "anthropic", kind: :file, id: file_id}}`.
+The inventory discovers hosted file references and saved response IDs with
+explicit storage evidence. Supply known external references in
+`:provider_copies` with `kind: :file` or `:response`. Save the retained
+IDs from the page or receipt and use the provider's deletion endpoint
+after the relevant work settles. A lost erase acknowledgement can
+leave the provider inventory unconfirmed. Configure `files_api: true`
+or `stored_responses: true` under `:exagent_doctor` to see the relevant
+default-retention warning. [Anthropic Files lifecycle](https://platform.claude.com/docs/en/build-with-claude/files#file-lifecycle) ·
+[OpenAI data controls](https://developers.openai.com/api/docs/guides/your-data)
+
+Reconcile retained effects and retry with the same mappings. The default
+tombstone is permanent. An optional `:tombstone_ttl` of 1 to 4,294,967,295
+milliseconds starts at confirmed local cleanup. Pending work or a retained
+target keeps the fence. A retry cannot shorten a seal. Use a finite TTL
+only when all earlier deliveries have a bounded lifetime, and allocate a
+fresh ID if deliveries can outlast it.
 
 `Recovery.sweep/2` includes `:issues` when it encounters a PostgreSQL lease
 whose root is missing or outside a claim. These rows count as rejected and

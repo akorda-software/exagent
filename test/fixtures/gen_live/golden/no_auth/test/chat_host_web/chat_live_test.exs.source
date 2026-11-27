@@ -1790,8 +1790,8 @@ defmodule ChatHostWeb.ChatLiveTest do
 
     assert :ok = Conversations.stop(Agents.Conversations, key)
 
-    assert {:ok, %{journal: :deleted, tombstone: :sealed}} =
-             ExAgent.Retention.erase(store, row.id, [])
+    assert {:ok, receipt} = ExAgent.Retention.erase(store, row.id, [])
+    assert [journal: :deleted, tombstone: :sealed] = Keyword.take(receipt, [:journal, :tombstone])
 
     assert {:cancel, :subject_erased} =
              Oban.Testing.perform_job(Agents.ResumeWorker, job.args, repo: ChatHost.Repo)

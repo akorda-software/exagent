@@ -199,11 +199,7 @@ defmodule ExAgent.Eval.Online do
   end
 
   defp identity(queue, run_id) do
-    seed =
-      :crypto.hash(
-        :sha256,
-        :erlang.term_to_binary({queue.scope, run_id, queue.evaluator, queue.version})
-      )
+    seed = Durable.seed(queue.scope, run_id, queue.evaluator, queue.version)
 
     {seed, "eval_" <> Base.url_encode64(seed, padding: false)}
   end

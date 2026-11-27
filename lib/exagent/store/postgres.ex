@@ -461,7 +461,7 @@ defmodule ExAgent.Store.Postgres do
     physical = Storage.physical({kind, id})
 
     transaction(repo, fn ->
-      with :ok <- Retention.admit(db, physical, :snapshot),
+      with :ok <- Retention.admit(db, physical, Subject.snapshot_operation(kind)),
            {:ok, {current, refs}} <- lock_snapshot(db, physical, binary),
            :ok <- snapshot_successor(current, binary, kind, id, revision) do
         if is_nil(current) and not segments? do
@@ -552,31 +552,51 @@ defmodule ExAgent.Store.Postgres do
 
   @impl true
   @doc false
-  def retention_subject(config, {namespace, id}, action) do
+  def retention_subject(config, key, action) do
     db = conf(config)
 
-    with {:ok, encoded} <- RuntimeIdentity.key(namespace, :agent, id) do
+    with {:ok, {_, id} = physical} <- Subject.physical(key) do
       case action do
-        :status -> Retention.status(db, encoded)
-        _ -> mutate_retention(db, {namespace, :agent, id}, encoded, action)
+        :status -> Retention.fence_info(db, id)
+        :inventory -> retention_inventory(db, key, physical)
+        _ -> mutate_retention(db, key, physical, action)
       end
     end
   end
 
-  defp mutate_retention({repo, _, _} = db, key, id, action) do
+  defp retention_inventory(db, key, {_, id} = physical) do
+    case load_document(db, Storage.physical(physical)) do
+      {:ok, bytes} ->
+        Subject.read_inventory(bytes, key, id)
+
+      {:error, :not_found} ->
+        {:ok, []}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp mutate_retention({repo, _, _} = db, key, {_, id} = physical, action) do
     if repo.in_transaction?() do
       {:error, {:unsupported, :transactional_delivery}}
     else
       transaction(repo, fn ->
         case action do
           :fence ->
-            Retention.fence(db, id)
+            with {:ok, phase} <- Retention.fence(db, id),
+                 {:ok, {bytes, _}} <- lock_document(db, Storage.physical(physical)),
+                 :ok <- Subject.check_kind(bytes, key, id),
+                 do: {:ok, phase}
 
-          :erase ->
-            with :ok <- Retention.lock_fence(db, id),
-                 {:ok, {bytes, _}} <- lock_document(db, agent_key(id)),
-                 {:ok, outcome, phase, _} <- Subject.erasure(bytes, key, id),
-                 do: Retention.finish(db, id, outcome, phase)
+          {:erase, fence, expiring?} ->
+            with {:ok, marker} <- Retention.lock_fence(db, id, fence),
+                 {:ok, {bytes, _}} <- lock_document(db, Storage.physical(physical)),
+                 {:ok, data} <- Subject.read(bytes, key, id),
+                 do: Retention.finish(db, physical, data, marker, expiring?)
+
+          {:arm, token, ttl} ->
+            Retention.arm(db, id, token, ttl)
         end
       end)
     end

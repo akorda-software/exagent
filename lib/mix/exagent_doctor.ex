@@ -38,6 +38,7 @@ defmodule ExAgent.Mix.Doctor do
 
     checks =
       model_checks(opts[:model], opts[:profile]) ++
+        provider_retention_checks(opts) ++
         [catalogue(max_age)] ++
         stock_transport() ++
         mcp(opts[:mcp_finch], running) ++
@@ -63,6 +64,40 @@ defmodule ExAgent.Mix.Doctor do
 
   defp row(id, status, action, details \\ %{}, required \\ true),
     do: %{id: id, status: status, required: required, action: action, details: details}
+
+  defp provider_retention_checks(opts) do
+    files =
+      if opts[:files_api] == true do
+        [
+          row(
+            "model.provider_files_retention",
+            :warning,
+            "Files API uploads typically persist until deletion or configured expiry. Use the file IDs in the erasure receipt for provider deletion.",
+            %{},
+            false
+          )
+        ]
+      else
+        []
+      end
+
+    responses =
+      if opts[:stored_responses] == true do
+        [
+          row(
+            "model.provider_responses_retention",
+            :warning,
+            "OpenAI Responses defaults to 30 days of application state retention. Set storage explicitly and check the policy of the selected provider.",
+            %{},
+            false
+          )
+        ]
+      else
+        []
+      end
+
+    files ++ responses
+  end
 
   defp catalogue(max_age) do
     _ = Application.load(:llm_db)

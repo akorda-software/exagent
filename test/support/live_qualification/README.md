@@ -1,5 +1,29 @@
 # Live qualification gate (per profile)
 
+## Erasure while a provider request is in flight
+
+The `erase30` case uploads one synthetic file to Anthropic and makes one
+Claude Haiku 5.5 Messages request with that file. A Finch receive barrier
+holds the return after the HTTP request was sent. The first erasure retains
+the live C7 journal and identifies the uploaded file in the receipt.
+After the request settles, the second call deletes the journal and seals
+the key. The harness deletes the file and checks the provider acknowledgement.
+
+```sh
+python3 test/support/live_qualification/run.py --suite erase30 --offline-check \
+  --budget-usd 0.30 --artifacts /var/tmp/exagent-erase30-preflight
+
+python3 test/support/live_qualification/run.py --suite erase30 --live \
+  --dotenv /path/to/.env --budget-usd 0.30 --artifacts /var/tmp/exagent-erase30-live
+```
+
+The case reserves US$0.01. It bills at most one 64-token generation with the
+fixed short input and records the exact list-price calculation using the
+returned token counts. The observed invoice charge is unknown. File IDs and
+credentials stay out of the artifacts.
+[Haiku pricing](https://platform.claude.com/docs/en/models/haiku-5-5/overview)
+· [Files API billing](https://platform.claude.com/docs/en/build-with-claude/files#usage-and-billing)
+
 ## Embeddings and rerank
 
 Each selected case performs one bounded request. The receipt records quota

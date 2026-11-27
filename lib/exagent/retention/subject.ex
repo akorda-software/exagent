@@ -1,34 +1,78 @@
 defmodule ExAgent.Retention.Subject do
   @moduledoc false
 
-  alias ExAgent.{RuntimeIdentity, Store}
+  alias ExAgent.{Options, RuntimeIdentity, Store}
   alias ExAgent.Continuation.{Deferral, Record, Retry, Storage}
   alias ExAgent.Store.Scope
 
   @blocked_while_closing ~w(create start claim retry_effect supply_input reset_snapshot delete adopt)
   @sealed_admin ~w(recover reconcile reconcile_tool reconcile_model acknowledge_history cancel expire supply_result)
 
-  def access(%Scope{store: {module, config}, namespace: namespace}, id, action) do
+  @kinds [:agent, :session, :composition, :flow]
+  @max_ttl 4_294_967_295
+
+  def validate!(raw_store, kind, id, label) do
+    store = Store.normalize(raw_store)
+    Options.check!(match?(%Scope{}, store), label, :store, "a scoped ExAgent.Store")
+    Options.check!(kind in @kinds, label, :kind, ":agent, :session, :composition or :flow")
+
+    Options.check!(
+      RuntimeIdentity.validate(store.namespace, id) == :ok,
+      label,
+      :id,
+      "a subject ID"
+    )
+
+    {store, kind, id}
+  end
+
+  def valid_ttl?(:infinity), do: true
+  def valid_ttl?(ttl), do: is_integer(ttl) and ttl in 1..@max_ttl
+
+  def access(store, id, action), do: access(store, :agent, id, action)
+
+  def access(%Scope{store: {module, config}, namespace: namespace}, kind, id, action) do
     with :ok <- RuntimeIdentity.validate(namespace, id),
          true <- Code.ensure_loaded?(module) and function_exported?(module, :retention_subject, 3) do
-      Store.protect(fn -> module.retention_subject(config, {namespace, id}, action) end, :load)
+      Store.protect(
+        fn -> module.retention_subject(config, {namespace, kind, id}, action) end,
+        :load
+      )
     else
       false -> {:error, :unsupported_store_capability}
       {:error, _} = error -> error
     end
   end
 
-  def open?(%Scope{} = store, id) do
-    case access(store, id, :status) do
-      {:ok, :open} -> :ok
-      {:ok, phase} when phase in [:closing, :sealed] -> {:error, :subject_erased}
+  def open?(store, id), do: open?(store, :agent, id)
+
+  def open?(%Scope{} = store, kind, id) do
+    case access(store, kind, id, :status) do
+      {:ok, %{phase: :open}} -> :ok
+      {:ok, %{phase: phase}} when phase in [:closing, :sealed] -> {:error, :subject_erased}
       {:error, :unsupported_store_capability} -> :ok
       {:error, _} = error -> error
       _ -> {:error, :invalid_store_return}
     end
   end
 
-  def open?(_store, _id), do: :ok
+  def open?(_store, _kind, _id), do: :ok
+
+  def current_fence?(store, kind, id, token) do
+    case access(store, kind, id, :status) do
+      {:ok, %{phase: phase, fence: ^token}} -> phase in [:closing, :sealed]
+      _ -> false
+    end
+  end
+
+  # Structural roots already use the agent-keyed C7 format.
+  def physical({namespace, kind, id}) when kind in @kinds do
+    kind = if kind == :session, do: :session, else: :agent
+    with {:ok, encoded} <- RuntimeIdentity.key(namespace, kind, id), do: {:ok, {kind, encoded}}
+  end
+
+  def snapshot_operation(:agent), do: :snapshot
+  def snapshot_operation(:session), do: :session_snapshot
 
   def same_store?(%Scope{store: {Store.Postgres, a}}, %Scope{store: {Store.Postgres, b}}),
     do: Store.Postgres.same_storage?(a, b)
@@ -39,6 +83,45 @@ defmodule ExAgent.Retention.Subject do
   def same_store?(a, b), do: a == b
 
   def key(encoded), do: :crypto.hash(:sha256, encoded) |> Base.encode16(case: :lower)
+
+  def phase({:sealed, _, expires}, now) when is_integer(expires) and now >= expires, do: :open
+  def phase({phase, _, _}, _), do: phase
+  def phase(marker, _) when marker in [:open, :closing, :sealed], do: marker
+
+  def fence(_, :open), do: {:closing, new_token(), nil}
+  def fence(marker, _), do: marker
+
+  def fence_info(marker, phase), do: %{phase: phase, fence: token(marker)}
+
+  def check_fence(marker, phase, token) do
+    if phase in [:closing, :sealed] and token(marker) == token,
+      do: :ok,
+      else: {:error, :missing_fence}
+  end
+
+  defp token({_, token, _}), do: token
+  defp token(_), do: nil
+
+  defp new_token, do: Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
+
+  # The same token protects the drain, purge and eventual TTL. The TTL starts
+  # separately once the remaining local stores have acknowledged their cleanup.
+  def finish_marker(marker, _, _, :closing, _), do: marker
+
+  def finish_marker(marker, nil, :deleted, :sealed, expiring?) do
+    if phase(marker, 0) == :sealed, do: marker, else: seal(marker, :deleted, expiring?)
+  end
+
+  def finish_marker(marker, _, outcome, :sealed, expiring?), do: seal(marker, outcome, expiring?)
+
+  defp seal(marker, :deleted, true), do: {:sealed, token(marker) || new_token(), :pending}
+
+  defp seal(marker, _, _) do
+    if token = token(marker), do: {:sealed, token, nil}, else: :sealed
+  end
+
+  def seal_token({:sealed, token, :pending}), do: token
+  def seal_token(_), do: nil
 
   def operation(%{"operation" => operation}), do: operation
   def operation(%{operation: operation}), do: operation
@@ -55,22 +138,51 @@ defmodule ExAgent.Retention.Subject do
   def allow(:sealed, {:transition, operation}) when operation in @sealed_admin, do: :ok
   def allow(_, _), do: {:error, :subject_erased}
 
-  def erasure(nil, _, _), do: {:ok, :deleted, :sealed, nil}
+  def read(nil, _, _), do: {:ok, nil}
 
-  def erasure(bytes, {_, :agent, _} = key, physical_id) do
-    case Storage.checked_record(bytes, key) do
-      {:ok, %Record.Checked{record: %{"execution" => execution} = record}} ->
-        {outcome, phase} = eligibility(execution)
-        {:ok, outcome, phase, record}
+  def read(bytes, {_, :session, _}, id), do: Storage.snapshot(bytes, :session, id)
+
+  def read(bytes, {namespace, kind, id}, physical_id) do
+    case Storage.checked_record(bytes, {namespace, :agent, id}) do
+      {:ok, %Record.Checked{record: record} = checked} ->
+        if record_kind(record) == kind, do: {:ok, checked}, else: {:error, :subject_kind_mismatch}
+
+      {:error, :legacy_snapshot} when kind == :agent ->
+        Storage.snapshot(bytes, :agent, physical_id)
 
       {:error, :legacy_snapshot} ->
-        with {:ok, _} <- Storage.snapshot(bytes, :agent, physical_id),
-             do: {:ok, :deleted, :sealed, nil}
+        {:error, :subject_kind_mismatch}
 
-      {:error, _} = error ->
+      error ->
         error
     end
   end
+
+  def read_inventory(bytes, key, id) do
+    if is_binary(bytes) and byte_size(bytes) > Record.max_bytes() do
+      {:error, :record_limit}
+    else
+      with {:ok, data} <- read(bytes, key, id),
+           do: {:ok, ExAgent.Retention.Inventory.entries(data)}
+    end
+  end
+
+  defp record_kind(%{"record_version" => 1}), do: :agent
+
+  defp record_kind(%{"execution" => %{"progress" => %{"runtime" => %{"frame_version" => 11}}}}),
+    do: :flow
+
+  defp record_kind(_), do: :composition
+
+  def check_kind(bytes, key, id) do
+    case read(bytes, key, id) do
+      {:error, :subject_kind_mismatch} = error -> error
+      _ -> :ok
+    end
+  end
+
+  def erasure(%Record.Checked{record: %{"execution" => execution}}), do: eligibility(execution)
+  def erasure(_), do: {:deleted, :sealed}
 
   defp eligibility(%{"state" => "claimed"}), do: {{:retained, :active_claim}, :closing}
 

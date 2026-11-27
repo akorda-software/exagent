@@ -1,36 +1,38 @@
 defmodule ExAgent.Retention.Erasure do
   @moduledoc false
 
-  alias ExAgent.{CallTimeout, Jobs, Memory, Options, RuntimeIdentity, Store}
-  alias ExAgent.Retention.Subject
+  alias ExAgent.{CallTimeout, Jobs, Memory, Options, Store}
+  alias ExAgent.Retention.{Inventory, Subject}
   alias ExAgent.Runtime.Index
-  alias ExAgent.Store.Scope
 
   @label "Retention.erase"
-  @stores [result_store: :erase_run, memory: :erase_scope, jobs: :erase_job]
+  @stores [result_store: :erase_run, memory: :erase_scope, jobs: :erase_job, eval: :erase_run]
 
   def erase(raw_store, id, opts) do
     opts =
       Options.validate!(opts, @label,
+        kind: :agent,
         owners: [],
         timeout: CallTimeout.default(),
+        tombstone_ttl: :infinity,
         result_store: [],
         memory: [],
-        jobs: []
+        jobs: [],
+        eval: [],
+        provider_copies: []
       )
 
-    store = Store.normalize(raw_store)
-    Options.check!(match?(%Scope{}, store), @label, :store, "a scoped ExAgent.Store")
-
-    Options.check!(
-      RuntimeIdentity.validate(store.namespace, id) == :ok,
-      @label,
-      :id,
-      "a subject ID"
-    )
-
+    {store, kind, id} = Subject.validate!(raw_store, opts[:kind], id, @label)
     timeout = CallTimeout.validate!(opts[:timeout])
     owners = opts[:owners]
+    ttl = opts[:tombstone_ttl]
+
+    Options.check!(
+      Subject.valid_ttl?(ttl),
+      @label,
+      :tombstone_ttl,
+      ":infinity or 1..4294967295 ms"
+    )
 
     Options.check!(
       proper_list?(owners) and Enum.all?(owners, &is_pid/1),
@@ -46,23 +48,70 @@ defmodule ExAgent.Retention.Erasure do
         {name, Enum.map(descriptors, &target!(&1, name, callback))}
       end
 
-    {core, events, tombstone} = erase_subject(store, id, owners, timeout)
+    given = provider_copies!(opts[:provider_copies])
+    subject = {store, kind, id}
+    {core, events, tombstone, seal, discovered} = erase_subject(subject, owners, timeout, ttl)
 
     jobs = Enum.map(targets.jobs, &erase_target(&1, core))
-    content_gate = content_gate(core, jobs)
+    eval = Enum.map(targets.eval, &erase_target(&1, core))
+    content_gate = content_gate(core, jobs ++ eval)
+    memory = Enum.map(targets.memory, &erase_target(&1, content_gate))
+    results = Enum.map(targets.result_store, &erase_target(&1, content_gate))
+    tombstone = arm(subject, core, jobs ++ eval ++ memory ++ results, tombstone, seal, ttl)
 
     {:ok,
-     %{
+     [
        snapshot: core,
        journal: core,
        admission_receipts: core,
        event_buffer: events,
-       tombstone: tombstone,
        jobs: jobs,
-       memory: Enum.map(targets.memory, &erase_target(&1, content_gate)),
-       result_store: Enum.map(targets.result_store, &erase_target(&1, content_gate))
-     }}
+       memory: memory,
+       result_store: results,
+       eval: eval,
+       provider_copies: provider_receipts(discovered, given),
+       tombstone: tombstone
+     ]}
   end
+
+  defp provider_copies!(copies) do
+    Options.check!(proper_list?(copies), @label, :provider_copies, "a list of copy references")
+
+    Enum.map(copies, fn copy ->
+      case Inventory.normalize_copy(copy) do
+        {:ok, copy} ->
+          copy
+
+        _ ->
+          Options.invalid!(
+            @label,
+            :provider_copies,
+            "expected %{kind: :file or :response, provider: name, id: id}"
+          )
+      end
+    end)
+  end
+
+  defp provider_receipts({:ok, found}, given) do
+    for copy <- Enum.sort(Enum.uniq(found ++ given)), do: {{:retained, :provider_copy}, copy}
+  end
+
+  defp provider_receipts(:unconfirmed, given),
+    do: [{:retained, :provider_inventory_unconfirmed} | provider_receipts({:ok, []}, given)]
+
+  defp arm({store, kind, id}, :deleted, outcomes, phase, seal, ttl)
+       when is_binary(seal) and is_integer(ttl) do
+    if Enum.all?(outcomes, &(&1 == :deleted)) do
+      case Subject.access(store, kind, id, {:arm, seal, ttl}) do
+        {:ok, :sealed} -> :sealed
+        _ -> {:retained, :tombstone_expiry_unconfirmed}
+      end
+    else
+      phase
+    end
+  end
+
+  defp arm(_, _, _, phase, _, _), do: phase
 
   defp content_gate(:deleted, jobs) do
     Enum.find_value(jobs, :deleted, fn
@@ -74,37 +123,51 @@ defmodule ExAgent.Retention.Erasure do
 
   defp content_gate(core, _), do: core
 
-  defp erase_subject(store, id, owners, timeout) do
-    case Subject.access(store, id, :fence) do
-      {:ok, phase} when phase in [:closing, :sealed] ->
-        case drain_owners(store, id, owners, CallTimeout.deadline(timeout)) do
+  defp erase_subject({store, kind, id}, owners, timeout, ttl) do
+    case Subject.access(store, kind, id, :fence) do
+      {:ok, %{phase: phase, fence: fence}} when phase in [:closing, :sealed] ->
+        case drain_owners(store, kind, id, fence, owners, CallTimeout.deadline(timeout)) do
           :ok ->
-            case Subject.access(store, id, :erase) do
-              {:ok, %{outcome: outcome, phase: final}} when final in [:closing, :sealed] ->
-                {normalize(outcome), :deleted, final}
+            case Subject.access(store, kind, id, {:erase, fence, is_integer(ttl)}) do
+              {:ok, %{outcome: outcome, phase: final, provider_copies: copies, seal: seal}}
+              when final in [:closing, :sealed] and is_list(copies) ->
+                {normalize(outcome), :deleted, final, seal, {:ok, copies}}
 
               _ ->
-                {{:retained, :unconfirmed}, :deleted, phase}
+                {{:retained, :unconfirmed}, :deleted, phase, nil, :unconfirmed}
             end
 
           {:retained, _} = outcome ->
-            {outcome, outcome, phase}
+            {outcome, outcome, phase, nil, read_provider_copies(store, kind, id, fence)}
         end
 
       {:error, :unsupported_store_capability} ->
-        {:unsupported, {:retained, :fence_unconfirmed}, :unsupported}
+        {:unsupported, {:retained, :fence_unconfirmed}, :unsupported, nil, :unconfirmed}
+
+      {:error, :subject_kind_mismatch} ->
+        outcome = {:retained, :subject_kind_mismatch}
+        {outcome, outcome, outcome, nil, :unconfirmed}
 
       _ ->
         outcome = {:retained, :fence_unconfirmed}
-        {outcome, outcome, outcome}
+        {outcome, outcome, outcome, nil, :unconfirmed}
     end
   end
 
-  defp drain_owners(store, id, explicit, deadline) do
-    owners = Enum.uniq(explicit ++ Index.server_owners(store.namespace, id))
+  defp read_provider_copies(store, kind, id, fence) do
+    with {:ok, entries} when is_list(entries) <- Subject.access(store, kind, id, :inventory),
+         true <- Subject.current_fence?(store, kind, id, fence) do
+      {:ok, for({:provider_copy, copy} <- entries, do: copy)}
+    else
+      _ -> :unconfirmed
+    end
+  end
+
+  defp drain_owners(store, kind, id, fence, explicit, deadline) do
+    owners = Enum.uniq(explicit ++ Index.retention_owners(kind, store.namespace, id))
 
     Enum.reduce(owners, :ok, fn pid, result ->
-      case drain_owner(pid, store, id, deadline) do
+      case drain_owner(pid, store, kind, id, fence, deadline) do
         :ok -> result
         :different_owner -> if(pid in explicit, do: {:retained, :drain_unconfirmed}, else: result)
         _ -> {:retained, :drain_unconfirmed}
@@ -114,11 +177,15 @@ defmodule ExAgent.Retention.Erasure do
     ArgumentError -> {:retained, :drain_unconfirmed}
   end
 
-  defp drain_owner(pid, store, id, deadline) do
+  defp drain_owner(pid, store, kind, id, fence, deadline) do
     ref = Process.monitor(pid)
 
     try do
-      case GenServer.call(pid, {:retention_drain, store, id}, CallTimeout.remaining(deadline)) do
+      case GenServer.call(
+             pid,
+             {:retention_drain, kind, store, id, fence},
+             CallTimeout.remaining(deadline)
+           ) do
         :ok ->
           receive do
             {:DOWN, ^ref, :process, ^pid, {:shutdown, :drained}} -> :ok
@@ -144,6 +211,11 @@ defmodule ExAgent.Retention.Erasure do
 
   defp target!({{:volatile, server}, key}, :jobs, callback),
     do: target!({{Jobs, server}, key}, :jobs, callback)
+
+  defp target!({{ExAgent.Eval.Online.Durable = module, config}, key}, :eval, callback) do
+    :ok = module.validate_erasure!(config, key)
+    {module, config, callback, key}
+  end
 
   defp target!({{module, config}, key}, name, callback)
        when is_atom(module) and module not in [nil, true, false] and is_binary(key) do

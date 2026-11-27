@@ -37,6 +37,7 @@ defmodule ExAgent.Test.ClusterChaos.Workload do
     flow: [:partition],
     quota_partition: [:partition],
     heal: [:kill, :recover, :probe_erased, :cancel, :flow, :quota_partition],
+    erase_flow: [:heal],
     quota_healed: [:heal],
     census_erased: [:heal]
   ]
@@ -161,12 +162,15 @@ defmodule ExAgent.Test.ClusterChaos.Workload do
   end
 
   def step(:erase, %{review: review} = state) do
-    assert {:ok, %{tombstone: :sealed, snapshot: :deleted, journal: :deleted}} =
+    assert {:ok, receipt} =
              call(review.peer, Retention, :erase, [
                review.store,
                @review_id,
                [owners: [review.owner]]
              ])
+
+    assert [snapshot: :deleted, journal: :deleted, tombstone: :sealed] =
+             Keyword.take(receipt, [:snapshot, :journal, :tombstone])
 
     state
   end
@@ -222,6 +226,27 @@ defmodule ExAgent.Test.ClusterChaos.Workload do
 
     assert [["write", _, writer]] = Cluster.observations(namespace)
     assert writer == to_string(peer.node)
+    state
+  end
+
+  def step(:erase_flow, state) do
+    namespace = state.namespace <> "-flow"
+    store = Cluster.store(namespace, true)
+
+    assert {:ok, receipt} =
+             call(state.survivor, Retention, :erase, [
+               store,
+               "flow",
+               [kind: :flow, tombstone_ttl: 60_000]
+             ])
+
+    assert receipt[:journal] == :deleted and receipt[:tombstone] == :sealed
+    assert {:error, :not_found} = call(state.restarted, Continuation, :get, [store, "flow"])
+
+    assert {:error, %ExAgent.RunError{reason: {:continuation_checkpoint_failed, :subject_erased}}} =
+             call(state.restarted, Cluster, :flow, [namespace])
+
+    assert [["write", _, _]] = Cluster.observations(namespace)
     state
   end
 

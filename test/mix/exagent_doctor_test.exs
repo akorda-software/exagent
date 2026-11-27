@@ -14,6 +14,20 @@ defmodule ExAgent.DoctorTest do
 
   defp check(report, id), do: Enum.find(report.checks, &(&1.id == id))
 
+  test "warns when host configuration uses provider Files API or stored responses" do
+    report = Doctor.report(:exagent, model: "test")
+    refute check(report, "model.provider_files_retention")
+    refute check(report, "model.provider_responses_retention")
+
+    report = Doctor.report(:exagent, model: "test", files_api: true, stored_responses: true)
+    assert %{required: false, status: :warning} = check(report, "model.provider_files_retention")
+
+    assert %{required: false, status: :warning} =
+             check(report, "model.provider_responses_retention")
+
+    assert report.status == :ok
+  end
+
   test "reports the catalogue generation date and configurable age warning" do
     report = Doctor.report(:exagent, model: "openai:gpt-4o", catalogue_max_age_days: 0)
 

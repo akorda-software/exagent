@@ -39,6 +39,16 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   authorization-response validation for host-owned OAuth.
   [Migration](guides/migration.md#migrate-mcp-http-negotiation-and-input)
 
+- Candidate `Retention.erase/3` returns an ordered keyword receipt instead of
+  a map. It accepts scoped Session, Composition and Flow subjects, and can
+  erase durable online grades by evaluated run. `Retention.inventory/2`
+  pages retained run IDs, Job IDs, result references and provider copies.
+  Provider rows carry the IDs for host-led deletion. An optional finite
+  tombstone TTL starts after local cleanup. Doctor can warn about Files
+  API and saved response retention. Custom Store adapters with subject
+  erasure need the updated candidate callback.
+  [Migration](guides/migration.md#erase-a-conversation-by-subject)
+
 - QA-w28c keeps externally deferred C7 effects and associated data under the
   erasure fence. Settled fatal tool returns can close the root claim immediately.
   A warm scoped PostgreSQL agent renewal uses five SQL statements, including

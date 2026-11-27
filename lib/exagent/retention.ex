@@ -1,54 +1,95 @@
 defmodule ExAgent.Retention do
   @moduledoc stability: :candidate
   @moduledoc """
-  Permanent erasure of one conversation in an authenticated Store namespace.
+  Subject erasure and inventory in an authorized Store namespace.
 
   **Stability — Candidate.**
   """
 
   alias ExAgent.Message.{Part, Request, Response, Usage}
 
+  @type subject_kind :: :agent | :session | :composition | :flow
   @type outcome :: :deleted | :unsupported | {:retained, atom()}
-  @type receipt :: %{
+  @type provider_copy :: %{kind: :file | :response, provider: String.t(), id: String.t()}
+  @type inventory_entry ::
+          {:run | :job, String.t()}
+          | {:result, %{run_id: String.t(), id: String.t()}}
+          | {:continuation, %{namespace: String.t(), id: String.t(), run_id: String.t() | nil}}
+          | {:provider_copy, provider_copy()}
+  @type receipt :: [
           snapshot: outcome(),
           journal: outcome(),
           admission_receipts: outcome(),
           event_buffer: outcome(),
-          result_store: [outcome()],
-          memory: [outcome()],
           jobs: [outcome()],
+          memory: [outcome()],
+          result_store: [outcome()],
+          eval: [outcome()],
+          provider_copies: [{{:retained, :provider_copy}, provider_copy()} | {:retained, atom()}],
           tombstone: :closing | :sealed | :unsupported | {:retained, atom()}
-        }
+        ]
 
   @doc """
-  Erase the logical agent ID in the given `ExAgent.Store.scoped/2` descriptor.
-  The host authorizes the operation and supplies its mappings to other stores.
+  Erase one logical subject in the given `ExAgent.Store.scoped/2` descriptor.
+  Use `:kind` to select `:agent` (default), `:session`, `:composition` or `:flow`.
+  For durable workflows, use the ID from their continuation configuration.
+  The host authorizes the operation and maps IDs to their associated stores.
 
-  The Store fences new admissions before draining matching local Server owners.
-  Pass known remote owner PIDs in `:owners`. The drain finishes the current turn,
-  cancels queued turns and waits for owner exit, which frees the event buffer.
-  Use `:timeout` (default 5000 ms) to bound the drain wait. Repeat the call
-  after a drain timeout or after reconciling retained C7 evidence.
+  The Store fences new admissions before draining matching local Servers or
+  Sessions. Pass known remote owner PIDs in `:owners`. A Server finishes the
+  current turn, cancels queued turns and frees its event buffer on exit.
+  Use `:timeout` (default 5000 ms) to bound the drain wait. Retry after a
+  timeout or after reconciling retained C7 evidence.
 
-  Each of `:result_store`, `:memory` and `:jobs` takes a list of `{store, key}`
-  pairs. Keys are run IDs, memory scopes and job IDs respectively. Jobs descriptors
-  use `{:volatile, server}` or `{ExAgent.Jobs.Durable, handle}`. The receipt lists
-  outcomes in input order. Use the host's subject index for historical runs and
-  select dedicated scopes. Quiesce other writers to these stores before erasure.
+  Each of `:result_store`, `:memory`, `:jobs` and `:eval` takes a list of
+  `{descriptor, key}` pairs. Keys are run IDs, memory scopes, job IDs and
+  evaluated run IDs respectively. Jobs descriptors use `{:volatile, server}`
+  or `{ExAgent.Jobs.Durable, handle}`. For evaluation use
+  `{ExAgent.Eval.Online.Durable, {jobs_handle, evaluator_name, evaluator_version}}`.
+  Use dedicated scopes and quiesce other writers, including evaluation collectors,
+  before erasing. Read retained IDs with `inventory/2`.
 
   The primary Store erases the snapshot, C7 journal (including its segments)
-  and persisted turn receipts together. It keeps uncertain effects, active
-  claims and open external deferrals (`{:retained, :open_external_deferral}`).
+  and persisted turn receipts together. Uncertain effects, active claims and
+  open external deferrals keep their evidence (`{:retained, :open_external_deferral}`).
   The sealed tombstone permits supplying a result or closing and reconciling
-  the deferral. Dependent stores wait for a later call when the primary data can be
-  erased. Memory and offloaded results also wait while an associated job is
-  retained. Missing callbacks report `:unsupported`. Backend or drain
-  failures can leave a partial receipt. An absent key counts as deleted. A tombstone
-  blocks reuse of this conversation ID in the same Store. Use a fresh opaque
-  ID for a new conversation.
+  the deferral. Dependent stores wait while primary data is retained.
+  Memory and offloaded results also wait for associated Jobs and evaluations.
+
+  The receipt is a keyword list in the order of `t:receipt/0`. Each store appears
+  once. Dependent outcomes follow the input order. An absent key counts as
+  deleted and a missing callback reports `:unsupported`. Backend or drain
+  failures can leave a partial receipt.
+
+  Provider copies report `{{:retained, :provider_copy}, %{kind: kind, provider: provider, id: id}}`.
+  The host can supply additional known references in `:provider_copies`. Keep
+  those IDs for authorized deletion after relevant work has settled.
+  `:provider_inventory_unconfirmed` marks a failed read of provider references.
+
+  The default `:tombstone_ttl` is `:infinity`. A finite TTL in milliseconds
+  starts when local deletion is confirmed. It never shortens an existing
+  seal and cannot expire while C7 evidence is retained. Use it only if old
+  deliveries have a known bounded lifetime. Allocate a fresh opaque ID for
+  new work whenever old deliveries can still arrive.
   """
   @spec erase(ExAgent.Store.scoped(), String.t(), keyword()) :: {:ok, receipt()}
   defdelegate erase(store, id, opts), to: ExAgent.Retention.Erasure
+
+  @doc """
+  Read a page of IDs and references still available for the authorized subject.
+  Pass `:id`, optional `:kind` (as in `erase/3`), `:limit` (1–100, default 50)
+  and the previous page's opaque `:after` cursor. The cursor is scoped to the
+  query and expires when the projected inventory changes.
+
+  The inventory reads one bounded journal or snapshot. It includes retained
+  run and Job IDs, visible offloaded result references and provider copies.
+  Session bindings identify separately owned continuations. History pruning,
+  compaction and host-owned data limit the available references. Job and
+  result IDs must be mapped to their authorized backends before erasure.
+  """
+  @spec inventory(ExAgent.Store.scoped(), keyword()) ::
+          {:ok, %{items: [inventory_entry()], cursor: String.t() | nil}} | {:error, term()}
+  defdelegate inventory(store, opts), to: ExAgent.Retention.Inventory, as: :list
 
   @usage_bytes 4096
   @control_bytes 65_536

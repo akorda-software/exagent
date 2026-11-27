@@ -24,6 +24,39 @@ defmodule ExAgent.Eval.Online.Durable do
   @active ~w(queued starting running pending ready approved expiry_due)a
   @settled_failures ~w(failed cancelled denied expired)a
 
+  @doc false
+  def seed(scope, run_id, evaluator, version) do
+    :crypto.hash(:sha256, :erlang.term_to_binary({scope, run_id, evaluator, version}))
+  end
+
+  @doc """
+  Erase durable grades for an evaluated run in the evaluator's dedicated Jobs
+  scope. Use the exact evaluator name and version passed to the collector.
+  Stop admission for this run first. In-flight or unconfirmed result exports
+  keep the receipt. The host manages copies already accepted by its exporter.
+  """
+  @spec erase_run({Jobs.t(), String.t(), String.t()}, String.t()) ::
+          ExAgent.Retention.outcome() | {:error, term()}
+  def erase_run(config, run_id) do
+    :ok = validate_erasure!(config, run_id)
+    {jobs, evaluator, version} = config
+    <<nonce::binary-size(16), _::binary>> = seed(jobs.namespace, run_id, evaluator, version)
+    Jobs.erase_evaluation(jobs, nonce)
+  end
+
+  @doc false
+  def validate_erasure!({%{__struct__: Jobs, namespace: scope}, evaluator, version}, run_id) do
+    Options.check!(
+      Enum.all?([scope, evaluator, version, run_id], &Record.text?/1),
+      @label,
+      :eval,
+      "a Jobs scope plus bounded evaluator name, version and run ID"
+    )
+  end
+
+  def validate_erasure!(_, _),
+    do: Options.invalid!(@label, :eval, "expected a {jobs_handle, evaluator, version} descriptor")
+
   @doc """
   Bind a versioned evaluator to the namespace of the job being resolved.
   `policy` is a versioned policy reference for the evaluation tool. The
