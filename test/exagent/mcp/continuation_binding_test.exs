@@ -48,7 +48,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
           timeout: 2_000,
           headers: [{"authorization", "Bearer " <> credentials}],
           continuation_binding: identity
-        ] ++ opts
+        ] ++ Keyword.put_new(opts, :protocol_version, "2025-06-18")
       )
 
     Process.unlink(client)

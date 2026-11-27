@@ -10,9 +10,10 @@ defmodule ExAgent.MCP.Client do
   For HTTP use `transport: :streamable_http, url: url` with either
   `:headers_provider` or an application-owned HTTP1-only `:finch` pool. Allow
   at least two pooled connections if the peer sends requests during legacy SSE.
-  HTTP defaults to MCP 2025-06-18. Set
-  `protocol_version: "2026-07-28"` for stateless requests. HTTP never follows
-  redirects or resumes a stream. Configure transport limits on `start_link/1`.
+  By default HTTP probes MCP `2026-07-28` with `server/discover` and uses
+  `initialize` when the peer speaks an earlier Streamable HTTP revision.
+  Pass `:protocol_version` to pin a revision. HTTP never follows redirects
+  or resumes a stream. Configure transport limits on `start_link/1`.
   After a session404, `reconnect/1` explicitly starts a new handshake. No tool
   request is replayed. Direct `call_tool/3` is transport IO, not runtime approval.
   Generated tools use the normal validation and permission boundary. Persisted
@@ -84,7 +85,7 @@ defmodule ExAgent.MCP.Client do
   use GenServer
 
   alias ExAgent.{ServerCall, Tool}
-  alias ExAgent.MCP.{Binding, CatalogueCache, Modern, Protocol, Routing, Trace}
+  alias ExAgent.MCP.{Binding, CatalogueCache, Input, Modern, Protocol, Routing, Trace}
   alias ExAgent.MCP.Client.Tasks
   alias ExAgent.MCP.StreamableHTTP, as: HTTP
   alias ExAgent.MCP.StreamableHTTP.Message, as: HTTPMessage
@@ -234,7 +235,8 @@ defmodule ExAgent.MCP.Client do
       Stdio may add `protocol_version:` with one of the accepted revisions
       (default `"2025-06-18"`). Records persisted by 2.x bound `"2024-11-05"`:
       restore them with a client that passes that value. For HTTP set the
-      revision on the client itself, alongside `:continuation_binding`.
+      revision on the client itself, alongside `:continuation_binding`, to
+      restore with the revision already stored by C7.
 
   Options are checked per transport before anything starts: an unknown option,
   an option of the other transport (for example `:url` with stdio or `:env`
@@ -248,29 +250,34 @@ defmodule ExAgent.MCP.Client do
 
   ## Protocol revision
 
-  Stdio requests MCP `2025-06-18`, like default HTTP.
+  Stdio requests MCP `2025-06-18`.
   An unbound stdio client accepts the server's answer in `2025-06-18`,
-  `2025-03-26` or `2024-11-05`, whose tool surface it implements; default HTTP requires
-  `2025-06-18`. Both require a `capabilities` object and a `serverInfo` with
+  `2025-03-26` or `2024-11-05`. An `initialize` result requires a
+  `capabilities` object and a `serverInfo` with
   string `name` and `version`; otherwise `:invalid_initialize`. Another revision
   gives `:unsupported_protocol_version`. A bound stdio client requests the pinned
   revision of its `:continuation_binding` and requires the same answer, otherwise
   `:mcp_protocol_binding_mismatch`.
 
-  Stdio and default HTTP SSE answer well-formed server requests with either a
+  Stdio and legacy HTTP SSE answer well-formed server requests with either a
   `ping` result or JSON-RPC `-32601` for unsupported methods. A request whose
   `params` is present and is not an object, or whose ID is invalid, receives
   `-32600`. The error uses a null ID when the request ID is unusable.
 
-  HTTP with `protocol_version: "2026-07-28"` checks that `server/discover`
-  advertises that revision. A malformed catalogue of versions returns
-  `:invalid_discovery`. An incompatible version returns
-  `:unsupported_protocol_version`. The client pins the revision for all subsequent
-  requests and sends the per-request metadata and routing headers. The modern
-  profile supports complete results and receives request-scoped SSE. RPC
-  requests originate with the client. A server request on SSE ends the
-  exchange with `:unexpected_server_request`. A negotiated Tasks response is
-  followed by task-ID lookups. Other intermediate result types leave the tool
+  An unpinned HTTP client starts with `server/discover` at `2026-07-28`.
+  A legacy rejection or a compatible revision offered by the peer leads to
+  `initialize` at `2025-11-25`, `2025-06-18` or `2025-03-26`.
+  A malformed discovery returns `:invalid_discovery`. An incompatible
+  revision returns `:unsupported_protocol_version`. An explicit pin limits
+  the exchange to that revision. The negotiated revision applies for the
+  life of the client and to any persisted tool binding.
+
+  Modern requests include per-request metadata and routing headers. A server
+  request on response SSE ends the exchange with `:unexpected_server_request`.
+  A negotiated Tasks response is followed by task-ID lookups. A bound C7 root
+  tool advertises form elicitation and pauses on `input_required`. Use
+  `ExAgent.Continuation.supply_result/4` with `{:input, responses}` and resume
+  the run to send the next round. Unknown result types leave the tool
   outcome unconfirmed.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -411,7 +418,7 @@ defmodule ExAgent.MCP.Client do
   defp expectation(:finch),
     do: "the name of an application-owned Finch pool, without :headers_provider"
 
-  defp expectation(:protocol_version), do: ~s("2025-06-18" or "2026-07-28")
+  defp expectation(:protocol_version), do: Enum.join(Protocol.http_protocol_versions(), ", ")
   defp expectation(:tasks), do: "a boolean"
 
   defp expectation(:headers),
@@ -1059,6 +1066,33 @@ defmodule ExAgent.MCP.Client do
         %{ready: true, http: nil} = state
       ) do
     call_stdio(state, from, trace, name, arguments, validator)
+  end
+
+  def handle_call(
+        {{:call_input_tool, name, arguments, routing, validator, tasks?, input, deadline}, trace},
+        from,
+        %{ready: true, protocol_version: "2026-07-28", http: http} = state
+      )
+      when not is_nil(http) do
+    if http_tool_args?(name, arguments) do
+      params = Map.merge(%{"name" => name, "arguments" => arguments}, input)
+
+      wire_id =
+        if map_size(input) > 0,
+          do: "input-" <> Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
+
+      {:noreply,
+       http_request(state, "tools/call", params, from, trace,
+         routing: routing,
+         validator: validator,
+         tasks: tasks?,
+         input: true,
+         deadline: deadline,
+         wire_id: wire_id
+       )}
+    else
+      {:reply, {:error, :invalid_request}, state}
+    end
   end
 
   def handle_call({:task_request, method, id, deadline, trace}, from, %{ready: true} = state)
@@ -1709,6 +1743,14 @@ defmodule ExAgent.MCP.Client do
     end
   end
 
+  defp tools_call_reply({:ok, %{"resultType" => "input_required"} = result}, _, true) do
+    case Input.parse_round(result) do
+      {:ok, round} -> {:error, {:input_required, round}}
+      {:error, :invalid_mcp_input} -> {:error, {:result_unconfirmed, :invalid_mcp_input}}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
   defp tools_call_reply({:ok, result}, request, modern?),
     do: Protocol.project_tool_result(result, request.image?, modern?, request.result_validator)
 
@@ -1753,13 +1795,38 @@ defmodule ExAgent.MCP.Client do
       {:ok, routing} ->
         with {:ok, validator} <- result_validator(spec, discovery.modern?) do
           image? = MapSet.member?(discovery.image_tools, name)
-          {:ok, build_tool(spec, discovery, routing, validator, image?)}
+          tool = build_tool(spec, discovery, routing, validator, image?)
+          {:ok, with_input(tool, discovery, routing)}
         end
 
       {:error, _} ->
         {:ok, nil}
     end
   end
+
+  defp with_input(tool, %{modern?: true} = discovery, routing) do
+    %{client: client, trace: trace, tasks?: tasks?} = discovery
+    name = tool.name
+
+    input = fn ctx, args, {params, number}, validator ->
+      mode = if tasks?, do: task_mode(ctx), else: :sync
+
+      call_discovered_tool(
+        client,
+        name,
+        args,
+        routing,
+        validator,
+        trace,
+        mode,
+        {params, number, ctx.deadline}
+      )
+    end
+
+    %{tool | mcp_input: {tool.call, input}}
+  end
+
+  defp with_input(tool, _discovery, _routing), do: tool
 
   defp result_validator(%{"outputSchema" => %{"type" => "object"} = schema}, _) do
     case Tool.Validator.prepare(schema) do
@@ -1837,21 +1904,52 @@ defmodule ExAgent.MCP.Client do
   defp task_mode(%{parent_run_id: nil}), do: :defer
   defp task_mode(_), do: :sync
 
-  defp call_discovered_tool(client, name, args, routing, validator, trace, mode \\ :sync) do
+  defp call_discovered_tool(
+         client,
+         name,
+         args,
+         routing,
+         validator,
+         trace,
+         mode \\ :sync,
+         input \\ nil
+       ) do
+    request =
+      case input do
+        {params, _, deadline} ->
+          {:call_input_tool, name, args, routing, validator, mode != :sync, params, deadline}
+
+        nil ->
+          {:call_known_tool, name, args, routing, validator, nil, mode != :sync}
+      end
+
     Trace.tool_call(trace, name, fn span ->
       client
-      |> request_tool(
-        {:call_known_tool, name, args, routing, validator, nil, mode != :sync},
-        span
-      )
+      |> request_tool(request, span)
       |> Tasks.complete(mode)
     end)
     |> tool_receipt()
     |> case do
-      {:tool_result_schema_error, _} -> {:tool_error, Tool.Result.schema_error()}
-      {:error, {:result_unconfirmed, cause}} -> {:unknown, cause}
-      {:error, :result_unconfirmed} -> {:unknown, :result_unconfirmed}
-      reply -> reply
+      {:tool_result_schema_error, _} ->
+        {:tool_error, Tool.Result.schema_error()}
+
+      {:error, {:input_required, round}} when not is_nil(input) ->
+        Input.defer(round, elem(input, 1))
+
+      {:error, {:input_required, _}} ->
+        {:tool_error, "The MCP peer requires a durable input continuation."}
+
+      {:error, :unsupported_mcp_input} ->
+        {:tool_error, "The MCP peer requested unsupported input."}
+
+      {:error, {:result_unconfirmed, cause}} ->
+        {:unknown, cause}
+
+      {:error, :result_unconfirmed} ->
+        {:unknown, :result_unconfirmed}
+
+      reply ->
+        reply
     end
   end
 
@@ -1879,7 +1977,7 @@ defmodule ExAgent.MCP.Client do
       config =
         state.http
         |> HTTP.request_config(state.execution_binding)
-        |> Map.merge(%{trace: trace, tasks?: tasks?})
+        |> Map.merge(%{trace: trace, tasks?: tasks?, input?: contract[:input] == true})
 
       config =
         if method in ["tools/list", "tools/call"] do
@@ -1894,12 +1992,13 @@ defmodule ExAgent.MCP.Client do
 
       session = state.session
       routing = Keyword.get(contract, :routing, %{})
+      wire_id = contract[:wire_id] || id
 
       fun = fn ->
         case method do
           :initialize -> HTTP.initialize(config, id, deadline)
           :delete -> HTTP.delete(config, session, deadline)
-          _ -> HTTP.request(config, method, params, id, session, deadline, routing)
+          _ -> HTTP.request(config, method, params, wire_id, session, deadline, routing)
         end
       end
 
@@ -1927,7 +2026,7 @@ defmodule ExAgent.MCP.Client do
 
       %{
         state
-        | id: id + 1,
+        | id: id + if(method == :initialize and config.auto_version?, do: 2, else: 1),
           pending: Map.put(state.pending, id, pending),
           monitors: Map.put(state.monitors, monitor, id),
           workers: Map.put(state.workers, worker_monitor, id)
@@ -1956,23 +2055,27 @@ defmodule ExAgent.MCP.Client do
 
   defp http_result(state, id, :catalogue_stale), do: finish_pending(state, id, :catalogue_stale)
 
-  defp http_result(state, id, {:ok, result, session}) do
+  defp http_result(state, id, {:ok, result, session, version}) do
+    http = %{state.http | protocol_version: version, auto_version?: false}
+
+    finish_pending(
+      %{
+        state
+        | ready: true,
+          session: session,
+          http: http,
+          execution_binding: Binding.protocol(state.execution_binding, version),
+          protocol_version: version,
+          tasks?:
+            version == Modern.version() and http.tasks and Protocol.tasks_advertised?(result)
+      },
+      id,
+      :ok
+    )
+  end
+
+  defp http_result(state, id, {:ok, result, _session}) do
     case state.pending[id].method do
-      :initialize ->
-        tasks? = state.http.tasks and Protocol.tasks_advertised?(result)
-
-        finish_pending(
-          %{
-            state
-            | ready: true,
-              session: session,
-              protocol_version: state.http.protocol_version,
-              tasks?: state.http.protocol_version == Modern.version() and tasks?
-          },
-          id,
-          :ok
-        )
-
       :delete ->
         finish_pending(state, id, :ok)
 

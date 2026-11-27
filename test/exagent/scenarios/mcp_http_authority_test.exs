@@ -54,6 +54,7 @@ defmodule ExAgent.Scenarios.MCPHTTPAuthorityTest do
     {:ok, client} =
       Client.start_link(
         transport: :streamable_http,
+        protocol_version: "2025-06-18",
         url: HTTPServer.url(remote),
         finch: __MODULE__.Pool,
         timeout: 2_000

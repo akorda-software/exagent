@@ -61,10 +61,11 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     Set `:protocol_version` to `"2026-07-28"` for a stateless POST endpoint.
     It supports discovery and JSON responses for the static catalogue and
-    synchronous tools. Session quotas and live elicitation belong to the
-    default `"2025-06-18"` profile. Mount each protocol at its own path
-    to serve both. The host's authorizer validates credentials on every
-    MCP request.
+    synchronous tools. Configure `:mrtr_approval` on the server for signed
+    form approval across requests. The default `"2025-06-18"` profile
+    supports session quotas and live elicitation. Mount each protocol at its
+    own path to serve both. The host's authorizer validates credentials on
+    every MCP request.
     """
     @behaviour Plug
     import Plug.Conn
@@ -115,7 +116,7 @@ if Code.ensure_loaded?(Plug.Conn) do
       )
 
       Options.check!(
-        config.protocol_version in Protocol.http_protocol_versions(),
+        config.protocol_version in [Protocol.http_protocol_version(), Modern.version()],
         "MCP.Server.Plug",
         :protocol_version,
         ~s("2025-06-18" or "2026-07-28")
@@ -275,7 +276,7 @@ if Code.ensure_loaded?(Plug.Conn) do
       status =
         case response do
           %{"error" => %{"code" => -32601}} -> 404
-          %{"error" => %{"code" => code}} when code in [-32020, -32602] -> 400
+          %{"error" => %{"code" => code}} when code in [-32021, -32020, -32602] -> 400
           _ -> 200
         end
 

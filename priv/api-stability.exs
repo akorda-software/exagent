@@ -427,7 +427,8 @@
             ],
             candidate_variants: [:catalog, :read_tool_retry, :trusted_model_preflight]
           ]},
-         {:function, :supply_result, 4, [stability: :stable, arities: [4]]},
+         {:function, :supply_result, 4,
+          [stability: :stable, arities: [4], candidate_variants: [:mcp_input_responses]]},
          {:type, :admin_reply, 0, [stability: :stable]},
          {:type, :continuation_reference, 0, [stability: :stable]},
          {:type, :effect_leaf, 0, [stability: :stable]},
@@ -2210,6 +2211,7 @@
          {:kind, :function, :optional, :stable},
          {:max_heap_bytes, nil, :optional, :candidate},
          {:max_retries, 1, :optional, :stable},
+         {:mcp_input, nil, :optional, :candidate},
          {:name, nil, :optional, :stable},
          {:parameters_json_schema, %{}, :optional, :stable},
          {:reconcile, nil, :optional, :candidate},

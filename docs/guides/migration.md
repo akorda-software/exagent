@@ -1501,11 +1501,34 @@ Persisted handoffs also verify the saved catalogue and its callback build.
 Complete pending handoffs with their original build if this check fails after upgrading.
 [MCP client guide](mcp.md#connect-a-stdio-server)
 
+### Migrate MCP HTTP negotiation and input
+
+An HTTP client with no protocol pin sends `server/discover` first at
+`2026-07-28`. For an older peer it uses `initialize` and accepts a supported
+Streamable HTTP response. If a proxy or provider requires the old first
+request, set `protocol_version: "2025-06-18"` on the client. Pass the stored
+HTTP revision when rebuilding tools for a C7 record. Keep the original
+endpoint and principal references. Stdio uses its own revision selection.
+
+For peer forms, accept `DeferredCall.kind == :input` and pass the responses
+as `{:input, responses}` to `Continuation.supply_result/4`. Resume with the
+returned reference after the inbox is settled. Upgrade all continuation
+readers before enabling runs that write input-round plans. They use
+`retry_version: 2` and a `supply_input` receipt. The new reader accepts
+existing records. SQL stays at version 6.
+
+To serve approval on a July Plug, configure the server's `:mrtr_approval`
+with the same MAC key and atomic Store on every replica. Start OAuth
+integration with `ExAgent.MCP.OAuth.metadata_urls/1` and
+`validate_metadata/2`, then use PKCE and validate the callback issuer.
+[MCP form round trip](mcp.md#answer-a-form-in-an-mcp-continuation) ·
+[Server configuration](mcp.md#approve-a-stateless-mcp-tool)
+
 ### Opt in to stateless MCP
 
 Keep the existing HTTP path available for clients and pending approvals bound
 to `2025-06-18`. Mount the July profile on its own path with
-`protocol_version: "2026-07-28"` and set the same option on new HTTP clients.
+`protocol_version: "2026-07-28"`. New HTTP clients probe that revision first.
 Use stable host principal references and rediscover tools before building
 agents. The selected revision participates in the C7 tool fingerprint. Resume
 pending approvals with their original endpoint, revision and principal.

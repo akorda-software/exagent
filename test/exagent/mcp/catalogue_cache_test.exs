@@ -284,7 +284,13 @@ defmodule ExAgent.MCP.CatalogueCacheTest do
     peer = start_supervised!({Peer, owner: self(), handler: handler})
 
     client =
-      start_supervised!({Client, transport: :streamable_http, url: Peer.url(peer), finch: @pool})
+      start_supervised!(
+        {Client,
+         transport: :streamable_http,
+         protocol_version: "2025-06-18",
+         url: Peer.url(peer),
+         finch: @pool}
+      )
 
     for _ <- 1..2, do: assert({:ok, [%{description: "session-1"}]} = Client.tools(client))
     assert {:error, :session_expired} = Client.call_tool(client, "echo", @args)

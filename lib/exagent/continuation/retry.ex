@@ -1,8 +1,19 @@
 defmodule ExAgent.Continuation.Retry do
   @moduledoc false
-  alias ExAgent.Continuation.{Capabilities, Deferral, Frame, Record, ToolEvidence, Transition}
+  alias ExAgent.Continuation.{
+    Capabilities,
+    Deferral,
+    Frame,
+    Outcome,
+    Record,
+    ToolEvidence,
+    Transition
+  }
+
+  alias ExAgent.MCP.Input
 
   @fields ~w(retry_version original_effect_id new_effect_id node_id kind request_id new_request_id idempotency_key intent_hash actor_id at operation_id authorized_revision)
+  @input_fields ~w(deferred_hash input_responses) ++ @fields
   @binding ~w(version record_id revision run_id node_id effect_id intent_hash)
 
   def plans(execution), do: Map.get(execution["progress"], "effect_retries", %{})
@@ -309,6 +320,48 @@ defmodule ExAgent.Continuation.Retry do
     _ -> {:error, :invalid_effect_retry}
   end
 
+  # A confirmed intermediate response authorizes a new round. Its original
+  # outcome remains in the journal, while the next intent gets a distinct ID.
+  def authorize_input(record, payload, actor, now, operation_id) do
+    e = record["execution"]
+    id = payload["effect_id"]
+    effect = e["effects"][id]
+
+    with true <- Record.exact?(payload, ~w(effect_id deferred_hash input_responses)),
+         false <- retired?(e, id),
+         true <- mcp_deferral?(effect) and effect["intent"]["payload"]["run_id"] == e["run_id"],
+         {:ok, hash} <- Deferral.hash(effect),
+         true <- hash === payload["deferred_hash"],
+         {:ok, responses} <-
+           Input.answers(effect["outcome"]["data"]["meta"], payload["input_responses"]),
+         {:ok, node, request} <- location(e, id),
+         {:ok, intent_hash} <- Record.digest(effect["intent"]),
+         {:ok, digest} <- Record.digest([record["record_id"], id, operation_id]) do
+      plan = %{
+        "retry_version" => 2,
+        "original_effect_id" => id,
+        "new_effect_id" => "tool-retry-" <> digest,
+        "node_id" => node,
+        "kind" => "tool",
+        "request_id" => request,
+        "new_request_id" => nil,
+        "idempotency_key" => effect["intent"]["payload"]["idempotency_key"],
+        "intent_hash" => intent_hash,
+        "actor_id" => actor,
+        "at" => now,
+        "operation_id" => operation_id,
+        "authorized_revision" => record["revision"],
+        "deferred_hash" => hash,
+        "input_responses" => responses
+      }
+
+      e = put_in(e, ["progress", "effect_retries"], Map.put(plans(e), id, plan))
+      if valid?(e), do: {:ok, e}, else: {:error, :invalid_mcp_input}
+    else
+      _ -> {:error, :invalid_mcp_input}
+    end
+  end
+
   def valid?(execution) do
     links = plans(execution)
 
@@ -317,22 +370,14 @@ defmodule ExAgent.Continuation.Retry do
       Enum.all?(links, fn {id, plan} ->
         effect = execution["effects"][id]
 
-        accepted_risk = Map.get(plan, "accept_duplicate_risk", true)
-        fields = if accepted_risk, do: @fields, else: ["accept_duplicate_risk" | @fields]
-
-        Record.exact?(plan, fields) and plan["retry_version"] == 1 and
+        valid_mode?(execution, plan, effect) and
           plan["original_effect_id"] == id and
           Record.text?(plan["new_effect_id"]) and Record.text?(plan["actor_id"]) and
           Record.text?(plan["operation_id"]) and Record.positive?(plan["authorized_revision"]) and
           Record.timestamp?(plan["at"]) and
           key?(plan["idempotency_key"]) and
           location(execution, id) == {:ok, plan["node_id"], plan["request_id"]} and
-          not reconcile_only?(effect) and
-          retry_mode_valid?(effect, accepted_risk) and
           effect["intent"]["kind"] == plan["kind"] and
-          (execution["execution_version"] != 2 or
-             (effect["state"] == "running" and
-                (plan["kind"] == "model" or accepted_risk === false))) and
           Record.digest(effect["intent"]) == {:ok, plan["intent_hash"]} and
           (is_nil(effect["intent"]["payload"]["idempotency_key"]) or
              effect["intent"]["payload"]["idempotency_key"] === plan["idempotency_key"]) and
@@ -344,6 +389,30 @@ defmodule ExAgent.Continuation.Retry do
       end)
   rescue
     _ -> false
+  end
+
+  defp valid_mode?(%{"execution_version" => 1}, %{"retry_version" => 2} = plan, effect) do
+    Record.exact?(plan, @input_fields) and mcp_deferral?(effect) and
+      Deferral.hash(effect) == {:ok, plan["deferred_hash"]} and
+      Outcome.meta?(plan["input_responses"])
+  end
+
+  defp valid_mode?(execution, %{"retry_version" => 1} = plan, effect) do
+    accepted_risk = Map.get(plan, "accept_duplicate_risk", true)
+    fields = if accepted_risk, do: @fields, else: ["accept_duplicate_risk" | @fields]
+
+    Record.exact?(plan, fields) and not reconcile_only?(effect) and
+      retry_mode_valid?(effect, accepted_risk) and
+      (execution["execution_version"] != 2 or
+         (effect["state"] == "running" and (plan["kind"] == "model" or accepted_risk === false)))
+  end
+
+  defp valid_mode?(_, _, _), do: false
+
+  defp mcp_deferral?(effect) do
+    Deferral.deferred?(effect) and effect["outcome"]["status"] == "deferred" and
+      effect["outcome"]["data"]["kind"] == "input" and
+      Input.bound?(effect["intent"]["payload"]["mcp_input"])
   end
 
   defp path_valid?(links, id, seen) do
@@ -363,7 +432,10 @@ defmodule ExAgent.Continuation.Retry do
       if plan["kind"] == "tool" do
         intent["call_id"] == original["intent"]["call_id"] and
           payload["phase"] == "dispatch" and payload["model_request_id"] == plan["request_id"] and
-          ToolEvidence.same_tool_intent?(payload, original["intent"]["payload"])
+          ToolEvidence.same_tool_intent?(payload, original["intent"]["payload"]) and
+          (plan["retry_version"] != 2 or
+             (payload["reconcile_only"] === true and
+                payload["mcp_input"] === original["intent"]["payload"]["mcp_input"]))
       else
         intent["call_id"] == plan["new_request_id"] and
           payload["phase"] == "model_dispatch" and
@@ -505,36 +577,10 @@ defmodule ExAgent.Continuation.Retry do
     [namespace, "agent", id] = record["key"]
 
     Enum.all?(plans(record["execution"]), fn {original, plan} ->
-      binding = %{
-        "version" => 1,
-        "record_id" => record["record_id"],
-        "revision" => plan["authorized_revision"],
-        "run_id" => record["execution"]["run_id"],
-        "node_id" => plan["node_id"],
-        "effect_id" => original,
-        "intent_hash" => plan["intent_hash"]
-      }
-
-      payload = %{
-        "binding" => binding,
-        "accept_duplicate_risk" => Map.get(plan, "accept_duplicate_risk", true),
-        "idempotency_key" => plan["idempotency_key"],
-        "request_id" => plan["request_id"],
-        "new_request_id" => plan["new_request_id"],
-        "new_effect_id" => plan["new_effect_id"]
-      }
-
-      command = %{
-        "record_id" => record["record_id"],
-        "operation" => "retry_effect",
-        "operation_id" => plan["operation_id"],
-        "actor_id" => plan["actor_id"],
-        "payload" => payload
-      }
-
+      command = authorization_command(record, original, plan)
       receipt = record["receipts"][plan["operation_id"]]
 
-      is_map(receipt) and receipt["operation"] == "retry_effect" and
+      is_map(receipt) and receipt["operation"] == command["operation"] and
         receipt["revision"] === plan["authorized_revision"] + 1 and
         receipt["actor_id"] === plan["actor_id"] and
         receipt["run_id"] === record["execution"]["run_id"] and
@@ -546,5 +592,47 @@ defmodule ExAgent.Continuation.Retry do
     end)
   rescue
     _ -> false
+  end
+
+  defp authorization_command(record, original, %{"retry_version" => 2} = plan) do
+    {:ok, digest} = Record.digest([record["record_id"], original, plan["operation_id"]])
+    true = plan["new_effect_id"] === "tool-retry-" <> digest
+
+    authorization_command(record, plan, "supply_input", %{
+      "effect_id" => original,
+      "deferred_hash" => plan["deferred_hash"],
+      "input_responses" => plan["input_responses"]
+    })
+  end
+
+  defp authorization_command(record, original, %{"retry_version" => 1} = plan) do
+    binding = %{
+      "version" => 1,
+      "record_id" => record["record_id"],
+      "revision" => plan["authorized_revision"],
+      "run_id" => record["execution"]["run_id"],
+      "node_id" => plan["node_id"],
+      "effect_id" => original,
+      "intent_hash" => plan["intent_hash"]
+    }
+
+    authorization_command(record, plan, "retry_effect", %{
+      "binding" => binding,
+      "accept_duplicate_risk" => Map.get(plan, "accept_duplicate_risk", true),
+      "idempotency_key" => plan["idempotency_key"],
+      "request_id" => plan["request_id"],
+      "new_request_id" => plan["new_request_id"],
+      "new_effect_id" => plan["new_effect_id"]
+    })
+  end
+
+  defp authorization_command(record, plan, operation, payload) do
+    %{
+      "record_id" => record["record_id"],
+      "operation" => operation,
+      "operation_id" => plan["operation_id"],
+      "actor_id" => plan["actor_id"],
+      "payload" => payload
+    }
   end
 end

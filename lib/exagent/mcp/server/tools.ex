@@ -3,7 +3,7 @@ defmodule ExAgent.MCP.Server.Tools do
   alias ExAgent.{Options, Permissions, Retention, RunContext, Tool}
   alias ExAgent.Message.Part.ToolCall
   alias ExAgent.MCP.{Modern, Routing}
-  alias ExAgent.MCP.Server.Exchange
+  alias ExAgent.MCP.Server.{Exchange, InputApproval}
   alias ExAgent.Run.{Capabilities, ToolExecution}
 
   def prepare!(tools, permissions) when is_list(tools) do
@@ -158,7 +158,7 @@ defmodule ExAgent.MCP.Server.Tools do
          {:ok, effective} <- validate(tool, effective, call.args !== args, config),
          :ok <- Capabilities.check_tool_input(state, %{call | args: effective}),
          :ok <- ToolExecution.check_deferral(tool, state),
-         :allow <- admit(entry, config, args, effective),
+         :allow <- admit(entry, config, actor, id, args, effective),
          true <- System.monotonic_time(:millisecond) < deadline do
       call = %{call | args: effective}
       Exchange.advance(config.progress)
@@ -185,6 +185,12 @@ defmodule ExAgent.MCP.Server.Tools do
           {:error, "Tool did not produce a usable result. Do not replay automatically."}
       end
     else
+      {:input_required, result} ->
+        {:ok, result}
+
+      {:reject, _, _, _} = rejection ->
+        rejection
+
       {:deny, message} ->
         {:ok, content(message, true)}
 
@@ -236,13 +242,34 @@ defmodule ExAgent.MCP.Server.Tools do
     _, _ -> :ok
   end
 
-  defp admit(entry, config, original, effective) do
+  defp admit(entry, config, actor, id, original, effective) do
     tool = entry.tool
 
-    case Permissions.decide(entry.permissions, tool.name, effective) do
-      :allow when not tool.requires_approval -> :allow
-      :deny -> :deny
-      _ -> ask(tool, config, original, effective)
+    decision =
+      case Permissions.decide(entry.permissions, tool.name, effective) do
+        :allow when not tool.requires_approval -> :allow
+        :deny -> :deny
+        _ -> :ask
+      end
+
+    case config[:mrtr_request] do
+      request when is_map(request) ->
+        InputApproval.admit(
+          config.mrtr_approval,
+          request,
+          actor,
+          id,
+          tool.name,
+          original,
+          effective,
+          decision
+        )
+
+      nil when decision == :ask ->
+        ask(tool, config, original, effective)
+
+      nil ->
+        decision
     end
   end
 

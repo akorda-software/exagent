@@ -172,6 +172,7 @@ defmodule ExAgent.MCPSDKInterop.Probe do
   defp options(profile, _config) do
     [
       transport: :streamable_http,
+      protocol_version: "2025-06-18",
       url: profile["url"],
       finch: __MODULE__.Finch,
       timeout: 5_000,

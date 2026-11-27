@@ -22,7 +22,12 @@ defmodule ExAgent.MCP.Server do
   returns `isError` without running the tool; a tool-output tripwire withholds a
   confirmed result behind a JSON-RPC error. Input and output guardrails raise. The authenticated actor becomes `RunContext.deps`.
   With `:elicitation` enabled, the authenticated MCP client may authorize a
-  single call on its live POST stream. Durable continuation belongs to the host.
+  single legacy call on its live POST stream.
+  To request approval on the stateless Plug, configure the candidate
+  `:mrtr_approval` option with a scoped atomic `:store`, a stable endpoint
+  `:id`, at least 32 secret bytes as `:key`, and optional `:ttl_ms` (300,000).
+  Replicas share these settings. The Store's admission CAS allows a fresh
+  approval receipt to authorize one dispatch. Use a durable Store across nodes.
   Supply static text `:resources` and `:prompts` to publish their catalogues.
   Set `:catalog_policy` to a host callback that returns the names or resource
   URIs visible to the authenticated principal for each catalogue request.
@@ -44,7 +49,7 @@ defmodule ExAgent.MCP.Server do
 
   alias ExAgent.{CallTimeout, Options, Permissions, Retention, ServerCall, Tool, UsageLimits}
   alias ExAgent.MCP.{Modern, Protocol, Routing, Trace}
-  alias ExAgent.MCP.Server.{Catalog, Exchange, Tools}
+  alias ExAgent.MCP.Server.{Catalog, Exchange, InputApproval, Tools}
   alias ExAgent.Observability.OpenTelemetry, as: OTel
   alias ExAgent.Run.Config
 
@@ -55,6 +60,7 @@ defmodule ExAgent.MCP.Server do
     catalog_policy: nil,
     catalog_policy_timeout: 1_000,
     elicitation: false,
+    mrtr_approval: nil,
     resources: [],
     prompts: [],
     capabilities: [],
@@ -129,6 +135,7 @@ defmodule ExAgent.MCP.Server do
     )
 
     Options.check!(is_boolean(config.elicitation), "MCP.Server", :elicitation, "a boolean")
+    mrtr = InputApproval.config!(config.mrtr_approval)
 
     Options.check!(
       is_nil(config.catalog_policy) or is_function(config.catalog_policy, 1),
@@ -183,7 +190,7 @@ defmodule ExAgent.MCP.Server do
           :max_payload_bytes,
           :on_validation_error
         ])
-        |> Map.put(:guardrails, guardrails),
+        |> Map.merge(%{guardrails: guardrails, mrtr_approval: mrtr}),
       limits: Map.take(config, limits),
       catalog_policy: config.catalog_policy,
       catalog_checks: %{},
@@ -691,7 +698,8 @@ defmodule ExAgent.MCP.Server do
       Map.merge(state.config, %{
         approval: approval,
         progress: progress,
-        stateless?: phase == :stateless
+        stateless?: phase == :stateless,
+        mrtr_request: if(phase == :stateless, do: req.params)
       })
 
     stream = if progress || is_function(approval, 3), do: stream
@@ -781,9 +789,20 @@ defmodule ExAgent.MCP.Server do
 
         response =
           case result do
-            {:ok, value} -> success(p.id, value)
-            {:unknown, message} -> uncertain(p.sid, p.id, message)
-            {:error, message} -> error(p.id, -32603, message)
+            {:ok, value} ->
+              success(p.id, value)
+
+            {:unknown, message} ->
+              uncertain(p.sid, p.id, message)
+
+            {:reject, code, message, nil} ->
+              error(p.id, code, message)
+
+            {:reject, code, message, data} ->
+              put_in(error(p.id, code, message), ["error", "data"], data)
+
+            {:error, message} ->
+              error(p.id, -32603, message)
           end
 
         {:noreply,

@@ -268,7 +268,13 @@ defmodule ExAgent.MCP.AuthorizationTest do
     assert [_] = tool_requests(peer)
   end
 
-  defp options(context, rest), do: [transport: :streamable_http, url: context.url] ++ rest
+  defp options(context, rest),
+    do:
+      Keyword.put_new(
+        [transport: :streamable_http, url: context.url] ++ rest,
+        :protocol_version,
+        "2025-06-18"
+      )
 
   defp tool_requests(peer),
     do: Enum.filter(Peer.journal(peer), &match?(%{"method" => "tools/call"}, &1.json))

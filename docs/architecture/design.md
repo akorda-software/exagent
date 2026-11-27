@@ -183,7 +183,7 @@ compatibilidad abarca también la semántica y los formatos documentados.
 | Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy`, `Session.TurnPolicy.Initiative`, `Session.TurnPolicy.RoundRobin`, `Session.TurnPolicy.SupervisorPolicy`, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
 | Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`, `Jobs.Durable.recovery/2`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Catalog`, `Store.ContractCase`, `Store.agent_key_in_namespace?/2`, `Store.retention_subject/3`, `Store.Postgres.check_recovery_schema/1`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Continuation.adopt/4`, `Continuation.census/2`, `Continuation.reconcile_tool/4`, `Jobs.Durable.definition/1`, `Jobs.Durable.delivery_queue/2`, `Retention` |
 | Contexto | `Memory`, `Memory.ETS`, `Memory.Postgres`, `Skill`, `Skills`, `Skills.Gate`, `Skills.Restore` | `Memory.erase_scope/2`, `Compaction`, `Compaction.Summary`, `Compaction.Memo`, `Compaction.ClearToolResults`, `Plan`, `Workspace`, `Workspace.Backend`, `Workspace.Directory`, `Workspace.Memory`, `Workspace.Results`, `Workspace.Scratch` |
-| MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `MCP.Client.Tasks`, `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory` |
+| MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `MCP.Client.Tasks`, `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory`, `MCP.OAuth`, `:mrtr_approval`, la variante `{:input, responses}` de supply_result |
 | Pruebas y evaluación | `Eval.Online` con su cola local | `Case`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Online.Durable`, `Eval.Report`, `Eval.Result`, `Eval.Scenario`, `Eval.Suite`, `Fixture`, `Testing` |
 | Observabilidad | `Observability.BoundedProcessor` | `Observability.OpenTelemetry`, `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
 | Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval`, `mix exagent.catalog.lock` |
@@ -193,7 +193,7 @@ Variantes candidatas dentro de contratos estables:
 
 | Contrato | Parte candidata |
 |---|---|
-| Tool y contexto | Los campos y opciones de `Tool` `effect`, `reconcile`, `reservation_cents` y `max_heap_bytes`. El retorno incierto con uso, `RunContext.call_ref` y la clave del primer despacho. |
+| Tool y contexto | Los campos y opciones de `Tool` `effect`, `reconcile`, `reservation_cents` y `max_heap_bytes`, y el campo `mcp_input` del cliente MCP de julio. El retorno incierto con uso, `RunContext.call_ref` y la clave del primer despacho. |
 | Modelos y mensajes | `ModelProfile.reasoning_binding` y `file_references`, `Message.Response.citations` y `Message.Usage.units`. La continuación de un terminal de solo narración en Responses sigue pendiente de evidencia. |
 | Límites y gasto | Los overrides `:usage_limits` por llamada en el núcleo y Server. El límite local configurado en la definición y `{:usage_limit_exceeded, :budget_cents, cents}` son estables. La cuenta compartida `:spend_budget` y su forma con `{:retry_after_ms, wait}`, sus diagnósticos de cuenta y su evento de liquidación son candidatos. |
 | Permisos | `args:` bajo `:rules`, `permission_rule` en la aprobación y su evento. Las reglas por nombre y `Permissions.decide/2` son estables. |
@@ -2241,6 +2241,7 @@ del Server conserva la valla `:superseded`.
 | `decide(store, %ApprovalRequest{}, decisión, actor:, authorize:, tool:)` | `:approve`, `{:approve, args: map}` (edición; exige `tool:`), `:deny`, `{:deny, message: texto}` o `:cancel` (solo si su aprobación sigue en el run vigente); antes de autorizar comprueba la solicitud frente al registro vigente | `admin_reply` |
 | `decide(store, id, :cancel \| :expire, opts)` | Forma por ID: `record_id`, `revision`, `operation_id`, `actor`, `authorize` | `admin_reply` |
 | `supply_result(store, %DeferredCall{}, {estado, contenido}, actor:, authorize:, tool:)` | Resultado de una diferida (`succeeded`, `failed`, `denied`, `not_executed`); no ejecuta el callable; tras la fecha límite, `:expired` | `admin_reply` |
+| `supply_result(store, %DeferredCall{}, {:input, responses}, actor:, authorize:, tool:)` | Respuestas de formulario MCP validadas por ID y schema. Guarda el recibo bajo CAS y deja lista la siguiente ronda. Vencida la diferida devuelve `:expired` | `admin_reply` |
 | `retry_checkpoint(store, token)` | Reaplica exactamente la transición de datos fallida | igual que `Store.transition` |
 | `recover(store, id, opts)` | Revoca un claim con el lease vencido. Exige `record_id` y `revision` de `get/2`, `operation_id` de la escritura, `actor` y `authorize`. Vencido el plazo cierra las diferidas como `expire` | intents sin resolver → `uncertain`; si no → `expired`, `pending` (diferida abierta) o `ready` |
 | `reconcile(store, id, effect_id, %{"status","data"}, opts)` | Resultado de tool confirmado por el host (`succeeded`, `tool_error`, `validation_error`, `denied`, `failed`, `not_executed`) | `admin_reply` |
@@ -2346,6 +2347,17 @@ con writer, incluido Server. Un rechazo produce `:not_executed` y
 `{:tool_requires_deferral, name}` antes del intent de despacho. En Frame3 hijo
 queda el recibo `pre_dispatch` y en Frame10/11 la fuente es `host`. La
 incertidumbre de una delegación Frame3 sin terminal confirmado se conserva.
+
+*Rondas de entrada MCP.* Un `input_required` válido de una tool MCP ligada
+pausa Frame3 raíz como `:input`. La ronda queda confirmada en el diario y su
+metadato retiene las peticiones y, si existe, el `requestState` opaco. El CAS
+de `supply_input` liga las respuestas al hash de la diferida y al callable.
+Guarda un plan v2 para un intent nuevo vinculado al anterior. La ejecución
+reenvía el mismo nombre y argumentos con un ID JSON-RPC nuevo, respuestas
+por ID y el estado intacto. La ronda previamente confirmada conserva su estado
+al presentar la nueva. Si se pierde el acuse después de despachar, la ronda
+nueva requiere conciliación. El plan v1 de otros reintentos se sigue leyendo.
+[Guía de MCP](../guides/mcp.md#answer-a-form-in-an-mcp-continuation)
 
 La restauración acepta respuestas históricas con `finish_reason: nil`,
 incluido un lote ya confirmado por el journal. El mismo registro sigue
@@ -3350,8 +3362,9 @@ permisos y continuación.
   - comunes: `:timeout` (5000, 1..2³²-1), `:max_pending` (128), `:max_frame_bytes` (8 MiB, solo stdio), `:continuation_binding` y `:trace` (false).
   - Una clave desconocida, repetida, ajena al transporte u obligatoria ausente da `ArgumentError` antes de arrancar procesos.
   - Un valor de opción inválido (también `:continuation_binding`) lanza `ArgumentError` en el llamante con la clave, en ambos transportes. `start_link` solo devuelve errores de ejecución: `{:stdio_spawn_failed, r}`, el fallo del handshake y `:mcp_protocol_binding_mismatch`.
-  - Revisión por defecto `2025-06-18`. Stdio sin binding acepta también `2025-03-26` y `2024-11-05`. Ambos transportes validan `initialize` en el perfil por defecto (`capabilities` objeto y `serverInfo` con `name` y `version` texto). Un resultado inválido da `:invalid_initialize` y una revisión incompatible da `:unsupported_protocol_version`. Con binding, stdio pide y exige la revisión fijada. Para restaurar un registro 2.x, usar `"2024-11-05"` en el binding.
-  - En HTTP, `protocol_version: "2026-07-28"` fija la revisión tras comprobar `server/discover`. El Plug puede servirla en otra ruta. Cada POST lleva versión y capacidades en `_meta`. El actor sale del autorizador. Las cabeceras estándar y las declaradas con `x-mcp-header` se cotejan con el cuerpo antes de ejecutar. El servidor responde con JSON y el cliente también acepta SSE de petición. Los límites de concurrencia se aplican por réplica.
+  - Stdio pide `2025-06-18` y sin binding acepta también `2025-03-26` y `2024-11-05`. La respuesta de `initialize` exige `capabilities` objeto y `serverInfo` con `name` y `version` texto. Un resultado inválido da `:invalid_initialize` y una revisión incompatible da `:unsupported_protocol_version`. Con binding, stdio pide y exige la revisión fijada. Para restaurar un registro 2.x, usar `"2024-11-05"` en el binding.
+  - HTTP sondea `server/discover` con `2026-07-28` cuando el host omite `:protocol_version`. Un rechazo compatible con un peer legado permite `initialize` con `2025-11-25` o con una versión en común anunciada por el servidor. La misma validación de `initialize` admite también `2025-06-18` y `2025-03-26`. La primera revisión elegida queda ligada al cliente, al binding C7 y a las reconexiones. Un host puede fijar la revisión que exige su registro. [Negociación](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)
+  - El Plug sirve julio con `protocol_version: "2026-07-28"`. Cada POST lleva versión y capacidades en `_meta`. El actor sale del autorizador. Las cabeceras estándar y las declaradas con `x-mcp-header` se cotejan con el cuerpo antes de ejecutar. El servidor responde con JSON y el cliente también acepta SSE de petición. Los límites de concurrencia se aplican por réplica.
   - `:headers_provider` recibe `%{deadline, principal}` por intercambio en el
     worker HTTP. Devuelve `{:ok, principal, headers}` o `{:error, detalle}`.
     El principal devuelto debe coincidir con la referencia C7 si existe.
@@ -3421,6 +3434,24 @@ permisos y continuación.
   cuando se configuran. El autorizador del host verifica el token antes de
   despachar. Clasifica la falta de credenciales, token inválido (401) y
   alcance insuficiente (403). El rechazo de Origin conserva su propio 403.
+- `MCP.OAuth` deriva las URLs de metadatos del emisor en orden MCP, verifica
+  la identidad literal y deriva el desafío PKCE S256. Valida `iss` en la
+  respuesta según los metadatos y el emisor elegidos por el host. El host
+  controla el acceso HTTP, `state`, el canje, las credenciales y la rotación.
+  [OAuth del host](../guides/mcp.md#handle-an-http-authorization-challenge)
+- El cliente anuncia elicitation de formulario solo para tools ligadas a
+  una raíz C7. Una petición válida se confirma como ronda intermedia. El
+  host facilita la respuesta por la bandeja C7. El transporte conserva la
+  presencia y los bytes del estado opaco. Muestreo y roots quedan fuera de
+  las capacidades anunciadas. [C7 y formularios](../guides/mcp.md#answer-a-form-in-an-mcp-continuation)
+- El Plug sin sesión con `:mrtr_approval` pide un formulario al aplicar
+  una aprobación `:ask`. Emite un estado con HMAC del host que liga el
+  principal, el endpoint lógico, la expiración, el digest de la llamada,
+  el ID inicial y una referencia aleatoria de aprobación. Cada réplica
+  vuelve a autorizar, verifica el estado y reclama la referencia con CAS en
+  el Store C7 compartido antes de invocar la tool. Solo una admisión nueva
+  puede ejecutar. Un POST repetido con la misma referencia se rechaza.
+  [Configuración del Plug](../guides/mcp.md#approve-a-stateless-mcp-tool)
 - `tasks: true` habilita en julio la extensión candidata de Tasks si el
   servidor la anuncia en discovery. `tools/call` es el único despacho.
   El servidor decide si devuelve un resultado ordinario o un ID. El cliente
@@ -3636,6 +3667,40 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Regresión del Job vencido, reanudación de la aprobación
   heredada, verificación de huellas y rotación de versiones protegidas.
   [Roadmap](../development/roadmap.md)
+
+### 2026-11-27 — Negociación HTTP y rondas de entrada MCP en C7 (ola 29)
+
+- **Problema.** El perfil por defecto empezaba en junio de 2025. Un
+  `input_required` de julio de 2026 quedaba como escritura incierta, aunque
+  el peer había confirmado la necesidad de una ronda adicional.
+- **Decisión.** Iniciar HTTP con discovery de julio y usar `initialize`
+  ante el rechazo de un peer legado. La revisión que acepta el peer se
+  convierte en parte del binding C7. El formulario recibido abre una
+  diferida `:input` confirmada. Al aportar respuestas, el CAS autoriza un
+  intent enlazado con ID nuevo y estado opaco intacto. El servidor de julio
+  emite un estado autenticado por el host y consume la aprobación por CAS
+  antes del despacho. Los helpers de OAuth dejan la custodia en el host.
+  [Versionado](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning) ·
+  [MRTR](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr) ·
+  [OAuth](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/authorization-server-discovery)
+- **Alternativas.** Un perfil de julio solo por opt-in mantendría el
+  arranque antiguo para cada integración nueva. Repetir un POST tras
+  perder su acuse podría duplicar un efecto. Una aprobación guardada en
+  la memoria de una réplica requeriría afinidad y perdería la protección
+  al reiniciar esa réplica.
+- **Impacto y migración.** Los clientes HTTP nuevos negocian al conectar.
+  Los registros previos retienen la revisión original y las reanudaciones
+  pueden fijarla explícitamente. Los hosts que reciben `:input` suministran
+  respuestas mediante C7. Las réplicas que sirven ese flujo comparten la
+  clave, el ID de endpoint y el ámbito del Store. El formato histórico de
+  C7 sigue abriendo con el Store actual.
+  [Migración](../guides/migration.md#migrate-mcp-http-negotiation-and-input)
+- **Evidencia.** Las regresiones de loopback comprueban el downgrade, el
+  cambio de réplica y de cliente, las rondas encadenadas, la pérdida de
+  acuse y el consumo único con ETS y PostgreSQL privado. El SDK oficial
+  TypeScript 2.4.0 ejercita las rondas en ambas direcciones.
+  [Sondas](../../test/support/mcp_sdk_interop/README.md#input-rounds-on-july-2026) ·
+  [SDK](https://github.com/modelcontextprotocol/typescript-sdk/releases/tag/v2.4.0)
 
 ### 2026-11-26 — Schema vacío por defecto en tools ReqLLM (G3-w28)
 

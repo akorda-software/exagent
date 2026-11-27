@@ -3,10 +3,11 @@ defmodule ExAgent.MCP.StreamableHTTP.Message do
 
   alias ExAgent.MCP.Protocol
 
-  def decode(bytes, expected_id) do
+  def decode(bytes, expected_id, negotiate? \\ false) do
     case Jason.decode(bytes, objects: :ordered_objects) do
       {:ok, value} ->
-        with {:ok, message} <- Protocol.unique_objects(value), do: classify(message, expected_id)
+        with {:ok, message} <- Protocol.unique_objects(value),
+             do: classify(message, expected_id, negotiate?)
 
       _ ->
         {:error, :invalid_jsonrpc}
@@ -15,7 +16,7 @@ defmodule ExAgent.MCP.StreamableHTTP.Message do
     _ -> {:error, :invalid_jsonrpc}
   end
 
-  defp classify(%{"jsonrpc" => "2.0"} = message, expected) do
+  defp classify(%{"jsonrpc" => "2.0"} = message, expected, negotiate?) do
     cond do
       Map.has_key?(message, "method") ->
         control(message)
@@ -31,7 +32,7 @@ defmodule ExAgent.MCP.StreamableHTTP.Message do
         case message["error"] do
           %{"code" => code, "message" => text} when is_integer(code) and is_binary(text) ->
             # Server data/strings can contain credentials. Expose only the code.
-            {:error, {:jsonrpc_error, code}}
+            {:error, error_code(message["error"], negotiate?)}
 
           _ ->
             {:error, :invalid_jsonrpc}
@@ -42,7 +43,15 @@ defmodule ExAgent.MCP.StreamableHTTP.Message do
     end
   end
 
-  defp classify(_, _), do: {:error, :invalid_jsonrpc}
+  defp classify(_, _, _), do: {:error, :invalid_jsonrpc}
+
+  defp error_code(%{"code" => -32022, "data" => %{"supported" => versions}}, true)
+       when is_list(versions) do
+    legacy = Enum.find(Protocol.legacy_http_versions(), &(&1 in versions))
+    {:unsupported_protocol_version, if(Enum.all?(versions, &is_binary/1), do: legacy)}
+  end
+
+  defp error_code(%{"code" => code}, _), do: {:jsonrpc_error, code}
 
   defp control(message) do
     valid =
@@ -70,10 +79,6 @@ defmodule ExAgent.MCP.StreamableHTTP.Message do
       true ->
         {:control, Protocol.server_request_response(:unsupported_request, message["id"])}
     end
-  end
-
-  def initialize(result) do
-    with {:ok, _} <- ExAgent.MCP.Protocol.initialize_result(result, ["2025-06-18"]), do: :ok
   end
 
   def tools(%{"tools" => tools} = result, limit) when is_list(tools) do

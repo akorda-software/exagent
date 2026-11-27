@@ -28,10 +28,11 @@ defmodule ExAgent.MCP.Protocol do
   @doc false
   def unconfirmed_effect_code, do: -32004
 
-  # Stdio requests the HTTP revision. An unbound client accepts a server's answer
-  # with any revision whose tool surface it implements; a bound client pins one.
+  # Stdio and the legacy HTTP Plug request the June revision. An unbound
+  # client accepts a supported legacy revision; a bound client pins one.
   @http_protocol_version "2025-06-18"
   @stdio_protocol_versions [@http_protocol_version, "2025-03-26", "2024-11-05"]
+  @legacy_http_versions ["2025-11-25", @http_protocol_version, "2025-03-26"]
 
   @doc false
   def stdio_protocol_version, do: hd(@stdio_protocol_versions)
@@ -43,7 +44,10 @@ defmodule ExAgent.MCP.Protocol do
   def http_protocol_version, do: @http_protocol_version
 
   @doc false
-  def http_protocol_versions, do: [@http_protocol_version, ExAgent.MCP.Modern.version()]
+  def legacy_http_versions, do: @legacy_http_versions
+
+  @doc false
+  def http_protocol_versions, do: [ExAgent.MCP.Modern.version() | @legacy_http_versions]
 
   @doc false
   def initialize_params?(params), do: match?({:ok, _}, handshake(params, "clientInfo"))
@@ -362,6 +366,11 @@ defmodule ExAgent.MCP.Protocol do
       | result_schema: if(tool.result_schema === schema, do: nil, else: tool.result_schema),
         result_mode: mode,
         call: legacy,
+        mcp_input:
+          case tool.mcp_input do
+            {^current, input} -> {legacy, input}
+            other -> other
+          end,
         execution_binding: ExAgent.MCP.Binding.without_output_schema(tool.execution_binding),
         mcp_legacy_result: nil,
         prepared_result_validator: nil

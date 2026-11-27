@@ -1,6 +1,12 @@
 defmodule ExAgent.Tool do
   @moduledoc stability: :stable
-  @moduledoc candidate_fields: [:effect, :reconcile, :reservation_cents, :max_heap_bytes],
+  @moduledoc candidate_fields: [
+               :effect,
+               :reconcile,
+               :reservation_cents,
+               :max_heap_bytes,
+               :mcp_input
+             ],
              internal_fields: [
                :code_mode,
                :delegation,
@@ -38,7 +44,7 @@ defmodule ExAgent.Tool do
 
   ## Execution controls
 
-  The `:effect`, `:reconcile`, `:reservation_cents` and `:max_heap_bytes` controls are candidate.
+  The `:effect`, `:reconcile`, `:reservation_cents` and `:max_heap_bytes` controls are candidate, as is the `:mcp_input` field that MCP July clients set.
 
   `:effect` defaults to `:write`. Declare `:read` for a tool that only
   queries data. An authorized continuation recovery can repeat an uncertain
@@ -194,6 +200,7 @@ defmodule ExAgent.Tool do
             execution_binding: nil,
             code_mode: nil,
             mcp_legacy_result: nil,
+            mcp_input: nil,
             prepared_validator: nil,
             prepared_result_validator: nil,
             timeout: nil,

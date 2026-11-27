@@ -40,7 +40,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
     url = opts[:url]
     headers = Keyword.get(opts, :headers, [])
     provider = opts[:headers_provider]
-    version = Keyword.get(opts, :protocol_version, Protocol.http_protocol_version())
+    version = Keyword.get(opts, :protocol_version, Modern.version())
     tasks = Keyword.get(opts, :tasks, false)
     config = Map.new(@limits, fn {key, default} -> {key, Keyword.get(opts, key, default)} end)
 
@@ -91,6 +91,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
            headers: headers,
            headers_provider: provider,
            protocol_version: version,
+           auto_version?: not Keyword.has_key?(opts, :protocol_version),
            tasks: tasks
          })}
     end
@@ -245,39 +246,61 @@ defmodule ExAgent.MCP.StreamableHTTP do
 
   @doc false
   def initialize(config, id, deadline) do
-    if modern?(config),
-      do: discover(config, id, deadline),
-      else: initialize_legacy(config, id, deadline)
+    if modern?(config) do
+      case discover(config, id, deadline) do
+        {:legacy, version} when config.auto_version? ->
+          legacy = %{config | protocol_version: version, auto_version?: false}
+          initialize_legacy(legacy, id + 1, deadline, Protocol.legacy_http_versions())
+
+        reply ->
+          reply
+      end
+    else
+      initialize_legacy(config, id, deadline, [config.protocol_version])
+    end
   end
 
   defp discover(config, id, deadline) do
     with {:ok, result, nil} <- request(config, "server/discover", %{}, id, nil, deadline),
          :ok <- Modern.negotiate(result) do
-      {:ok, result, nil}
+      {:ok, result, nil, config.protocol_version}
     else
-      {:error, {:jsonrpc_error, -32022}} -> {:error, :unsupported_protocol_version}
-      error -> error
+      {:error, {:unsupported_protocol_version, version}} when is_binary(version) ->
+        {:legacy, version}
+
+      {:error, {:unsupported_protocol_version, nil}} ->
+        {:error, :unsupported_protocol_version}
+
+      {:error, {:jsonrpc_error, -32022}} ->
+        {:error, :unsupported_protocol_version}
+
+      {:error, reason}
+      when config.auto_version? and reason in [:legacy_protocol_probe, {:jsonrpc_error, -32601}] ->
+        {:legacy, hd(Protocol.legacy_http_versions())}
+
+      error ->
+        error
     end
   end
 
-  defp initialize_legacy(config, id, deadline) do
+  defp initialize_legacy(config, id, deadline, accepted) do
     params = %{
-      "protocolVersion" => "2025-06-18",
+      "protocolVersion" => config.protocol_version,
       "capabilities" => %{},
       "clientInfo" => %{"name" => "exagent", "version" => ExAgent.MCP.Protocol.client_version()}
     }
 
     with {:ok, result, session} <- request(config, "initialize", params, id, nil, deadline),
-         :ok <- Message.initialize(result),
+         {:ok, version} <- Protocol.initialize_result(result, accepted),
          {:ok, _, _} <-
            notification(
-             config,
+             %{config | protocol_version: version},
              "notifications/initialized",
              %{},
              session,
              min(deadline, now() + config.control_timeout)
            ) do
-      {:ok, result, session}
+      {:ok, result, session, version}
     end
   end
 
@@ -297,7 +320,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
   defp prepare_params(config, params) do
     if modern?(config) do
       case ExAgent.Tool.JSON.normalize(params) do
-        {:ok, params} -> {:ok, Modern.request_params(params, config[:tasks?])}
+        {:ok, params} -> {:ok, Modern.request_params(params, config[:tasks?], config[:input?])}
         {:error, _} -> {:error, :invalid_request}
       end
     else
@@ -306,6 +329,10 @@ defmodule ExAgent.MCP.StreamableHTTP do
   end
 
   defp complete_modern({:ok, %{"resultType" => "task"} = result, nil}, "tools/call", true) do
+    {:ok, result, nil}
+  end
+
+  defp complete_modern({:ok, %{"resultType" => "input_required"} = result, nil}, "tools/call", _) do
     {:ok, result, nil}
   end
 
@@ -563,7 +590,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
     type = content_type(acc.phase, types)
 
     if rejection?(acc.config, acc.status) and type != {:ok, :json},
-      do: {:error, {:http_status, acc.status}},
+      do: {:error, rejection_status(acc)},
       else: type
   end
 
@@ -630,7 +657,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
   defp events([], acc), do: {:cont, acc}
 
   defp events([event | rest], acc) do
-    case Message.decode(event, acc.id) do
+    case Message.decode(event, acc.id, acc.config.auto_version?) do
       {:result, result} -> {:halt, %{acc | result: result}}
       {:error, error} -> {:halt, %{acc | error: error}}
       :notification -> control_event(rest, acc, byte_size(event), nil)
@@ -696,7 +723,8 @@ defmodule ExAgent.MCP.StreamableHTTP do
       now() >= acc.deadline ->
         {:error, :timeout}
 
-      reason in [:timeout, :session_invalidated] or match?({:jsonrpc_error, _}, reason) ->
+      reason in [:timeout, :session_invalidated] or match?({:jsonrpc_error, _}, reason) or
+          match?({:unsupported_protocol_version, _}, reason) ->
         error
 
       true ->
@@ -721,18 +749,29 @@ defmodule ExAgent.MCP.StreamableHTTP do
         {:ok, acc.result, acc.session}
 
       acc.type == :json ->
-        case Message.decode(acc.body |> Enum.reverse() |> IO.iodata_to_binary(), acc.id) do
+        bytes = acc.body |> Enum.reverse() |> IO.iodata_to_binary()
+
+        case Message.decode(bytes, acc.id, acc.config.auto_version?) do
           {:result, result} ->
             if rejection?(acc.config, acc.status),
-              do: {:error, {:http_status, acc.status}},
+              do: {:error, rejection_status(acc)},
               else: {:ok, result, acc.session}
 
-          {:error, {:jsonrpc_error, _} = error} ->
+          {:error, {:unsupported_protocol_version, _}} = error ->
+            error
+
+          {:error, {:jsonrpc_error, code}} ->
+            error =
+              if acc.config.auto_version? and acc.status == 400 and
+                   code not in [-32020, -32021, -32022],
+                 do: :legacy_protocol_probe,
+                 else: {:jsonrpc_error, code}
+
             {:error, error}
 
           outcome ->
             if rejection?(acc.config, acc.status),
-              do: {:error, {:http_status, acc.status}},
+              do: {:error, rejection_status(acc)},
               else: invalid_response(outcome)
         end
 
@@ -743,6 +782,11 @@ defmodule ExAgent.MCP.StreamableHTTP do
         end
     end
   end
+
+  defp rejection_status(%{config: %{auto_version?: true}, status: 400}),
+    do: :legacy_protocol_probe
+
+  defp rejection_status(acc), do: {:http_status, acc.status}
 
   defp invalid_response({:error, error}), do: {:error, error}
   defp invalid_response(_), do: {:error, :invalid_jsonrpc}

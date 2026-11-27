@@ -2,6 +2,7 @@ defmodule ExAgent.MCP.TasksSDKProbe do
   use ExUnit.Case, async: false
 
   alias ExAgent.MCP.Client
+  alias ExAgent.MCP.Client.Tasks
 
   test "an official SDK peer completes one task and confirms cancellation of another" do
     peer =
@@ -30,11 +31,11 @@ defmodule ExAgent.MCP.TasksSDKProbe do
     assert {:ok, "SDK_TASK_OK"} = Client.call_tool(client, "receipt", %{"label" => "complete"})
 
     assert {:task, %{"taskId" => id, "status" => "working", "pollIntervalMs" => interval}} =
-             Client.start_tool(client, "receipt", %{"label" => "cancel"})
+             Tasks.start_tool(client, "receipt", %{"label" => "cancel"})
 
-    assert :ok = Client.cancel_task(client, id)
+    assert :ok = Tasks.cancel_task(client, id)
     Process.sleep(interval)
-    assert {:ok, %{"taskId" => ^id, "status" => "cancelled"}} = Client.get_task(client, id)
+    assert {:ok, %{"taskId" => ^id, "status" => "cancelled"}} = Tasks.get_task(client, id)
 
     Port.command(peer, "verify\n")
     assert_receive {^peer, {:exit_status, 0}}, 5_000

@@ -2,6 +2,7 @@ defmodule ExAgent.Continuation.Writer do
   @moduledoc false
   use GenServer
   alias ExAgent.{ExecutionScope, Message, Retention, Store}
+  alias ExAgent.MCP.Input, as: MCPInput
 
   alias ExAgent.Continuation.{
     Approval,
@@ -1678,6 +1679,11 @@ defmodule ExAgent.Continuation.Writer do
             do: put_in(intent, ["payload", "reconcile_only"], true),
             else: intent
 
+        intent =
+          if is_nil(run.parent_run_id) and MCPInput.tool?(tool),
+            do: put_in(intent, ["payload", "mcp_input"], tool.execution_binding),
+            else: intent
+
         # Reconciliation has no live tool definition. The intent carries the
         # declared schema of the success value the host may later attest.
         intent =
@@ -2566,8 +2572,7 @@ defmodule ExAgent.Continuation.Writer do
                  do: {run.model_request_id, intent["call_id"], plan["original_effect_id"]},
                  else: {run.model_request_id, intent["call_id"]}
                ),
-             :ok <-
-               ExecutionScope.retain_uncertain_tool_usage(run.execution_scope, original_usage_id),
+             :ok <- retain_retry_usage(run, plan, original_usage_id),
              :ok <- ExecutionScope.admit_retry_tool(run.execution_scope, id, run.model_request_id),
              {:ok, progress} <- frame_progress(s, run, "batch"),
              {:ok, next} <-
@@ -2581,6 +2586,15 @@ defmodule ExAgent.Continuation.Writer do
           {:error, _, _} = error -> error
         end
     end
+  end
+
+  defp retain_retry_usage(_, %{"retry_version" => 2}, _), do: :ok
+
+  defp retain_retry_usage(run, _, usage_id),
+    do: ExecutionScope.retain_uncertain_tool_usage(run.execution_scope, usage_id)
+
+  defp tool_retry_allowed(tool, %{"retry_version" => 2}) do
+    if MCPInput.tool?(tool), do: :ok, else: {:error, :retry_payload_changed}
   end
 
   defp tool_retry_allowed(%{effect: :read}, %{"accept_duplicate_risk" => false}), do: :ok
@@ -3332,30 +3346,40 @@ defmodule ExAgent.Continuation.Writer do
         end
 
       nil ->
-        read_retry_args(record, node, id)
+        retry_args(record, node, id)
 
       other ->
         other
     end
   end
 
-  defp read_retry_args(record, %{"run_id" => run, "model_request_id" => request}, call) do
+  defp retry_args(record, %{"run_id" => run, "model_request_id" => request}, call) do
     execution = record["execution"]
     id = Retry.active_id(execution, ToolEvidence.effect_id(run, request, call))
 
-    with %{"accept_duplicate_risk" => false, "original_effect_id" => original} <-
-           Retry.incoming(execution, id),
+    with %{"original_effect_id" => original} = plan <- Retry.incoming(execution, id),
          nil <- execution["effects"][id] do
-      approval = "approval-" <> elem(Record.digest([run, request, "approval", call]), 1)
-      reviewed = execution["progress"]["approvals"][approval]
-      args = reviewed["args"] || execution["effects"][original]["intent"]["payload"]["args"]
-      {:read_retry, args}
+      effect = execution["effects"][original]
+      dispatched_args = effect["intent"]["payload"]["args"]
+
+      case plan do
+        %{"retry_version" => 2, "input_responses" => responses} ->
+          {:retry, dispatched_args, MCPInput.resume(effect["outcome"]["data"]["meta"], responses)}
+
+        %{"accept_duplicate_risk" => false} ->
+          approval = "approval-" <> elem(Record.digest([run, request, "approval", call]), 1)
+          reviewed = execution["progress"]["approvals"][approval]
+          {:retry, reviewed["args"] || dispatched_args, nil}
+
+        _ ->
+          nil
+      end
     else
       _ -> nil
     end
   end
 
-  defp read_retry_args(_, _, _), do: nil
+  defp retry_args(_, _, _), do: nil
 
   defp frame3_effect(%{"record_version" => 1} = record, %{"frame_version" => 3} = node, id) do
     {:ok, digest} = Record.digest([node["run_id"], node["model_request_id"], "tool", id])
@@ -3682,7 +3706,16 @@ defmodule ExAgent.Continuation.Writer do
             do: intent["payload"]["request_data"] === original["payload"]["request_data"],
             else: ToolEvidence.same_tool_intent?(intent["payload"], original["payload"])
 
-        if match? and supplied_key === plan["idempotency_key"] do
+        same_input? =
+          plan["retry_version"] != 2 or
+            intent["payload"]["mcp_input"] === original["payload"]["mcp_input"]
+
+        if match? and same_input? and supplied_key === plan["idempotency_key"] do
+          intent =
+            if plan["retry_version"] == 2,
+              do: put_in(intent, ["payload", "reconcile_only"], true),
+              else: intent
+
           {:ok,
            Map.update!(
              intent,

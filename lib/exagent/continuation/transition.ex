@@ -23,7 +23,7 @@ defmodule ExAgent.Continuation.Transition do
   alias ExAgent.Tool.JSON
   alias ExAgent.Observability.OpenTelemetry
 
-  @operations ~w(create create_cancelled start claim renew_lease release_claim job_refuse_request job_hold_request checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call tool_interrupted recover reconcile reconcile_tool reconcile_model retry_effect acknowledge_history adopt finish expire cancel delete pause decide supply_result reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete node_fail frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed handoff commentary_consume)
+  @operations ~w(create create_cancelled start claim renew_lease release_claim job_refuse_request job_hold_request checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call tool_interrupted recover reconcile reconcile_tool reconcile_model retry_effect acknowledge_history adopt finish expire cancel delete pause decide supply_result supply_input reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete node_fail frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed handoff commentary_consume)
   @command_fields ~w(record_id operation operation_id actor_id payload)
 
   # The adapter invokes this while holding its write boundary and supplies UTC ms.
@@ -283,6 +283,26 @@ defmodule ExAgent.Continuation.Transition do
 
   defp reduce_command(r, %{"operation" => "retry_effect"} = command, now),
     do: retry_effect(r, command["payload"], command["actor_id"], now, command["operation_id"])
+
+  defp reduce_command(r, %{"operation" => "supply_input"} = command, now) do
+    e = r["execution"]
+
+    with true <- e["state"] == "pending" or {:error, :invalid_transition},
+         false <- expired?(e, now),
+         {:ok, e} <-
+           Retry.authorize_input(
+             r,
+             command["payload"],
+             command["actor_id"],
+             now,
+             command["operation_id"]
+           ) do
+      {:ok, put_execution(r, %{e | "state" => if(open?(e), do: "pending", else: "ready")})}
+    else
+      true -> {:error, :expired}
+      {:error, _} = error -> error
+    end
+  end
 
   defp reduce_command(r, %{"operation" => "acknowledge_history"} = command, now),
     do: acknowledge_history(r, command["payload"], command["actor_id"], now)

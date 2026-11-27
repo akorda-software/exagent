@@ -309,7 +309,7 @@ defmodule ExAgent.MCP.ModernHTTPTest do
     assert [%{json: %{"method" => "server/discover"}}] = HTTPPeer.journal(unsupported)
   end
 
-  test "the modern client checks object results and leaves unsupported results unconfirmed" do
+  test "the modern client checks object results and confirms unsupported input rounds" do
     output = %{
       "type" => "object",
       "required" => ["amount"],
@@ -408,7 +408,7 @@ defmodule ExAgent.MCP.ModernHTTPTest do
 
     assert {:ok, "legacy receipt"} = Client.call_tool(client, "receipt", %{"amount" => "wrong"})
     assert {:error, :result_unconfirmed} = Client.call_tool(client, "uncertain", %{})
-    assert {:unknown, :unsupported_result_type} = ask.call.(%{})
+    assert {:tool_error, "The MCP peer requested unsupported input."} = ask.call.(%{})
     assert {:unknown, :unexpected_server_request} = stream.call.(%{})
     assert {:error, {:jsonrpc_error, -32601}} = missing.call.(%{})
     assert {:ok, "[false,null]"} = structured.call.(%{})

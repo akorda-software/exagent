@@ -6,6 +6,7 @@ defmodule ExAgent.Run.ToolExecution do
   alias ExAgent.Tool
   alias ExAgent.Message.{Part, Usage}
   alias ExAgent.ExecutionScope
+  alias ExAgent.MCP.Input, as: MCPInput
   alias ExAgent.Continuation.{GuardrailEvidence, HandoffJournal, Record, Writer}
   alias ExAgent.Continuation.Capabilities, as: DurableCapabilities
   alias ExAgent.Retention
@@ -54,7 +55,7 @@ defmodule ExAgent.Run.ToolExecution do
       {:supplied, part, args} ->
         supplied_outcome(part, state, ctx, %{original | args: args}, owner, batch_ref)
 
-      {:read_retry, args} ->
+      {:retry, args, input} ->
         if guardrail_stopped?(state) do
           {not_admitted_return(original), false, nil}
         else
@@ -65,7 +66,8 @@ defmodule ExAgent.Run.ToolExecution do
             owner,
             batch_ref,
             operation,
-            true
+            true,
+            input
           )
         end
 
@@ -176,7 +178,16 @@ defmodule ExAgent.Run.ToolExecution do
     end
   end
 
-  defp execute_effective_call(call, ctx, state, owner, batch_ref, operation, transformed?) do
+  defp execute_effective_call(
+         call,
+         ctx,
+         state,
+         owner,
+         batch_ref,
+         operation,
+         transformed?,
+         input \\ nil
+       ) do
     tool = find_tool(state, call.tool_name)
 
     ctx =
@@ -296,12 +307,14 @@ defmodule ExAgent.Run.ToolExecution do
                   delegated_outcome(tool, ctx, state, call)
 
                 true ->
-                  ToolBudget.invoke(hold, fn -> invoke_live(tool, ctx, state, call, args) end)
+                  ToolBudget.invoke(hold, fn ->
+                    invoke_live(tool, ctx, state, call, args, input)
+                  end)
               end
 
             outcome = deferral(outcome, call, state)
             observed_usage = elem(outcome, 0).usage
-            outcome = retained(call, outcome, state)
+            outcome = retained(call, outcome, state, tool)
 
             outcome =
               if destination, do: outcome, else: offload_callable(outcome, tool, state, ctx)
@@ -615,10 +628,21 @@ defmodule ExAgent.Run.ToolExecution do
 
   # Retention applies to the deferral metadata as to any return; metadata the
   # limit omits cannot be resumed, so the unconfirmed call fails the run.
-  defp retained(call, outcome, state) do
+  defp retained(call, outcome, state, tool) do
     case Retention.tool_outcome(outcome, state.tool_return_bytes) do
-      {%{status: :deferred, content: nil}, _, reason} -> {interrupted_return(call), false, reason}
-      retained -> retained
+      {%{status: :deferred, content: nil}, _, reason} ->
+        if MCPInput.tool?(tool) and match?({%{content: %{"kind" => "input"}}, _, _}, outcome) do
+          {tool_return(
+             call,
+             :tool_error,
+             "The MCP input request exceeds the continuation limit."
+           ), false, nil}
+        else
+          {interrupted_return(call), false, reason}
+        end
+
+      retained ->
+        retained
     end
   end
 
@@ -630,7 +654,8 @@ defmodule ExAgent.Run.ToolExecution do
          ctx,
          %Run{continuation: nil} = state,
          call,
-         args
+         args,
+         nil
        ) do
     case ExAgent.RunContext.fixture(ctx) do
       %ExAgent.Fixture{tool_stubs: stubs} when is_map(stubs) ->
@@ -648,7 +673,18 @@ defmodule ExAgent.Run.ToolExecution do
     end
   end
 
-  defp invoke_live(tool, ctx, _state, call, args), do: invoke_outcome(tool, ctx, call, args)
+  defp invoke_live(tool, ctx, state, call, args, input) do
+    cond do
+      DurableCapabilities.run_frame(state) == :agent and MCPInput.tool?(tool) ->
+        outcome(invoke(tool, ctx, args, input || {%{}, 1}), tool, ctx, call)
+
+      is_nil(input) ->
+        invoke_outcome(tool, ctx, call, args)
+
+      true ->
+        outcome({:error, :mcp_input_callback_changed}, tool, ctx, call)
+    end
+  end
 
   def invoke_outcome(tool, ctx, call, args), do: outcome(invoke(tool, ctx, args), tool, ctx, call)
 
@@ -928,10 +964,23 @@ defmodule ExAgent.Run.ToolExecution do
     end
   end
 
-  defp invoke(tool, ctx, args) do
+  defp invoke(tool, ctx, args, input \\ nil) do
     fixture = ExAgent.RunContext.fixture(ctx)
     tool = ExAgent.Testing.callable(fixture, tool)
-    res = if tool.takes_ctx, do: tool.call.(ctx, args), else: tool.call.(args)
+
+    res =
+      case {input, MCPInput.callback(tool)} do
+        {{_, _}, callback} when is_function(callback, 4) ->
+          validator = tool.prepared_result_validator && elem(tool.prepared_result_validator, 1)
+          callback.(ctx, args, input, validator)
+
+        {{params, _}, _} when map_size(params) > 0 ->
+          {:error, :mcp_input_callback_changed}
+
+        _ ->
+          if tool.takes_ctx, do: tool.call.(ctx, args), else: tool.call.(args)
+      end
+
     Tool.Result.normalize(res)
   rescue
     e in ExAgent.ModelRetry -> Tool.Result.normalize({:retry, e.message})

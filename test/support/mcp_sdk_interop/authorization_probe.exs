@@ -25,6 +25,7 @@ defmodule ExAgent.MCP.AuthorizationSDKProbe do
 
       opts = [
         transport: :streamable_http,
+        protocol_version: "2025-06-18",
         url: url,
         headers_provider: fn _ -> {:ok, @principal, Agent.get(credentials, & &1)} end
       ]

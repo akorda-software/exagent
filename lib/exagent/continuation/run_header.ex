@@ -179,7 +179,7 @@ defmodule ExAgent.Continuation.RunHeader do
   def status(%{"execution" => %{"state" => "ready"}} = record) do
     if Enum.any?(record["receipts"], fn {_, receipt} ->
          receipt["revision"] == record["revision"] and
-           receipt["operation"] in ~w(decide supply_result)
+           receipt["operation"] in ~w(decide supply_result supply_input)
        end),
        do: :approved,
        else: :ready

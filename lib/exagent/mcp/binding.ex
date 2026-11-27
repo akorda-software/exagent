@@ -1,7 +1,7 @@
 defmodule ExAgent.MCP.Binding do
   @moduledoc false
   alias ExAgent.Continuation.Record
-  alias ExAgent.MCP.Protocol
+  alias ExAgent.MCP.{Modern, Protocol}
 
   # Host references declare stable identities; they neither authenticate the
   # peer nor prove that two credentials belong to the same principal.
@@ -39,12 +39,12 @@ defmodule ExAgent.MCP.Binding do
 
   # Stdio pins one revision per bound client: `2025-06-18` unless the host names
   # another supported one, e.g. 2024-11-05 to restore a 2.x record. HTTP binds the
-  # profile selected in the transport options.
+  # preferred profile until the first HTTP negotiation confirms one.
   defp target(opts, identity) do
     case {opts[:transport], Map.fetch(identity, :protocol_version)} do
       {:streamable_http, :error} ->
         with {:ok, url} <- public_url(opts[:url]) do
-          protocol = Keyword.get(opts, :protocol_version, Protocol.http_protocol_version())
+          protocol = Keyword.get(opts, :protocol_version, Modern.version())
           {:ok, "streamable_http", protocol, hash(url)}
         else
           _ -> invalid()
@@ -77,6 +77,9 @@ defmodule ExAgent.MCP.Binding do
   end
 
   defp public_url(_), do: invalid()
+
+  def protocol(:unbound, _), do: :unbound
+  def protocol(binding, version), do: %{binding | "protocol_version" => version}
 
   def with_output_schema(:unbound, _), do: :unbound
 

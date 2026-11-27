@@ -305,6 +305,7 @@ defmodule ExAgent.MCP.HTTPCredentialsTest do
       Client.start_link(
         transport: :streamable_http,
         url: MCPHTTPServer.url(peer),
+        protocol_version: "2025-06-18",
         headers_provider: provider,
         continuation_binding: %{
           endpoint: %{"id" => "inventory", "version" => "1"},

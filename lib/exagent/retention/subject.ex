@@ -5,7 +5,7 @@ defmodule ExAgent.Retention.Subject do
   alias ExAgent.Continuation.{Record, Retry, Storage}
   alias ExAgent.Store.Scope
 
-  @blocked_while_closing ~w(create start claim retry_effect reset_snapshot delete adopt)
+  @blocked_while_closing ~w(create start claim retry_effect supply_input reset_snapshot delete adopt)
   @sealed_admin ~w(recover reconcile reconcile_tool reconcile_model acknowledge_history cancel expire supply_result)
 
   def access(%Scope{store: {module, config}, namespace: namespace}, id, action) do

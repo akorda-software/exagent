@@ -3,6 +3,7 @@ defmodule ExAgent.Continuation.ToolEvidence do
   alias ExAgent.{Message, Retention, Tool}
   alias ExAgent.Message.Usage
   alias ExAgent.Continuation.{Frame, Outcome, Record, Retry}
+  alias ExAgent.MCP.Input, as: MCPInput
   alias ExAgent.Tool.{Identity, JSON}
 
   @budget_unavailable {:accounting_unavailable, "cost", :budget_unavailable}
@@ -39,6 +40,7 @@ defmodule ExAgent.Continuation.ToolEvidence do
 
   def valid_effect_intent?(%{"kind" => "tool", "call_id" => call, "payload" => payload}) do
     valid_controls?(payload) and
+      valid_input_binding?(payload) and
       case payload do
         %{"effect" => _, "phase" => "pre_dispatch"} ->
           not Map.has_key?(payload, "idempotency_key") and not Map.has_key?(payload, "retry_of")
@@ -58,7 +60,12 @@ defmodule ExAgent.Continuation.ToolEvidence do
   end
 
   def valid_effect_intent?(%{"payload" => payload}),
-    do: not Map.has_key?(payload, "effect") and not Map.has_key?(payload, "reconcile")
+    do: not Enum.any?(~w(effect reconcile mcp_input), &Map.has_key?(payload, &1))
+
+  defp valid_input_binding?(%{"phase" => "dispatch", "mcp_input" => binding}),
+    do: MCPInput.bound?(binding)
+
+  defp valid_input_binding?(payload), do: not Map.has_key?(payload, "mcp_input")
 
   def same_tool_intent?(left, right) do
     Map.take(left, ~w(tool_name args schema_hash call_hash reconcile)) ===
@@ -76,6 +83,8 @@ defmodule ExAgent.Continuation.ToolEvidence do
           %{"definition" => %{"name" => name}} = descriptor ->
             name === payload["tool_name"] and
               descriptor["result_schema"] === payload["result_schema"] and
+              (not Map.has_key?(payload, "mcp_input") or
+                 descriptor["execution_binding"] === payload["mcp_input"]) and
               Map.take(descriptor, ~w(effect reconcile)) ===
                 Map.take(payload, ~w(effect reconcile)) and
               Record.digest(descriptor) === {:ok, payload["schema_hash"]}

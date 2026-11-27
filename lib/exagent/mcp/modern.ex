@@ -1,6 +1,6 @@
 defmodule ExAgent.MCP.Modern do
   @moduledoc false
-  alias ExAgent.MCP.{Protocol, Routing, Server}
+  alias ExAgent.MCP.{Input, Protocol, Routing, Server}
 
   @version "2026-07-28"
   @protocol_key "io.modelcontextprotocol/protocolVersion"
@@ -13,9 +13,12 @@ defmodule ExAgent.MCP.Modern do
   def unsupported_version_code, do: -32022
   def unconfirmed_effect_code, do: 10_001
 
-  def request_params(params, tasks? \\ false) do
+  def request_params(params, tasks? \\ false, input? \\ false) do
     capabilities =
       if tasks?, do: %{"extensions" => %{Protocol.tasks_extension() => %{}}}, else: %{}
+
+    capabilities =
+      if input?, do: Map.put(capabilities, "elicitation", %{"form" => %{}}), else: capabilities
 
     Map.put(params, "_meta", %{
       @protocol_key => @version,
@@ -28,7 +31,7 @@ defmodule ExAgent.MCP.Modern do
     info = %{"name" => "ExAgent", "version" => Protocol.client_version()}
 
     result
-    |> Map.put("resultType", "complete")
+    |> Map.put_new("resultType", "complete")
     |> Map.update("_meta", %{@server_info => info}, &Map.put(&1, @server_info, info))
   end
 
@@ -63,7 +66,7 @@ defmodule ExAgent.MCP.Modern do
          {:ok, version} <- request_version(params),
          :ok <- Routing.check_standard(headers, method, params, version),
          :ok <- supported(version),
-         :ok <- request_context(params) do
+         :ok <- request_context(method, params) do
       :ok
     else
       :header_mismatch ->
@@ -103,12 +106,21 @@ defmodule ExAgent.MCP.Modern do
   defp version(%{"_meta" => meta}) when is_map(meta), do: meta[@protocol_key]
   defp version(_), do: nil
 
-  defp request_context(%{"_meta" => %{@client_capabilities => caps}} = params)
-       when is_map(caps) and not is_map_key(params, "inputResponses") and
-              not is_map_key(params, "requestState"),
-       do: :ok
+  def form_capability(params),
+    do: get_in(params, ["_meta", @client_capabilities, "elicitation"])
 
-  defp request_context(_), do: :invalid_params
+  defp request_context(method, %{"_meta" => %{@client_capabilities => caps}} = params)
+       when is_map(caps) do
+    if method == "tools/call" do
+      if Input.request?(params), do: :ok, else: :invalid_params
+    else
+      if Map.has_key?(params, "inputResponses") or Map.has_key?(params, "requestState"),
+        do: :invalid_params,
+        else: :ok
+    end
+  end
+
+  defp request_context(_, _), do: :invalid_params
 
   defp supported(@version), do: :ok
   defp supported(_), do: :unsupported_version

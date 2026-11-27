@@ -29,6 +29,16 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   preserves the approved continuation for redelivery.
   [Migration](guides/migration.md#lock-durable-agent-definitions-before-deployment)
 
+- The default MCP Streamable HTTP client probes `2026-07-28` and negotiates
+  supported legacy peers with `initialize`. Bind a recorded run's original
+  revision when restoring it. A bound C7 root can pause on an MCP form
+  and send a new round after `Continuation.supply_result/4` with
+  `{:input, responses}`. The stateless Plug supports signed, single-use
+  approvals through the server's candidate `:mrtr_approval` option.
+  Candidate `ExAgent.MCP.OAuth` supplies issuer discovery, PKCE and
+  authorization-response validation for host-owned OAuth.
+  [Migration](guides/migration.md#migrate-mcp-http-negotiation-and-input)
+
 - ReqLLM accepts the default empty tool parameter schema (`%{}`) as an
   open object inside the required arguments envelope.
   [Migration](guides/migration.md#declare-closed-tools-explicitly)
@@ -695,10 +705,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   turns. Read failed-turn evidence from `RunError.partial`. Tool input guards
   receive nested JSON string keys for hook and reviewer edits. A failed
   post-tool hook terminates a correctable retry.
-- Opt in to Streamable HTTP `2026-07-28` on the MCP Plug and client. It
+- Opt in to Streamable HTTP `2026-07-28` on the MCP Plug. It
   discovers a matching revision, authenticates each request and checks routing
   headers against the body. The profile pins the revision and principal in C7
-  tool fingerprints. The default profile is `2025-06-18`.
+  tool fingerprints. The default Plug profile is `2025-06-18`.
   [Migration](guides/migration.md#opt-in-to-stateless-mcp)
 
 - MCP startup names the tool and schema field for invalid publication.

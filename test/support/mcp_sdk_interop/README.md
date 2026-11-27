@@ -42,6 +42,34 @@ EXAGENT_OFFLINE=1 MIX_ENV=test MCP_TS_NODE="$(command -v node)" \
   mix test --warnings-as-errors test/support/mcp_sdk_interop/july_probe.exs
 ```
 
+## Input rounds on July 2026
+
+The input probe uses the same official TypeScript SDK 2.4.0 installation as
+the July transport probe. The SDK client answers a form across two ExAgent
+replicas, and an ExAgent C7 run answers the SDK server's form. Both directions
+check a new JSON-RPC ID, opaque state and one final tool execution in
+loopback. The C7 probe also checks the stored pending form.
+
+```bash
+cp test/support/mcp_sdk_interop/input_peer.mjs "$sdk_dir/"
+EXAGENT_OFFLINE=1 MIX_ENV=test MCP_TS_NODE="$(command -v node)" \
+  MCP_INPUT_PEER="$sdk_dir/input_peer.mjs" \
+  mix test --warnings-as-errors test/support/mcp_sdk_interop/input_probe.exs
+```
+
+For a second server peer, prepare Anubis 2.2.0 and Bandit 1.15.0 in a private
+Mix installation with the same Elixir runtime. Set the test's
+`MCP_ANUBIS_INSTALL_DIR` to that installation and rerun the command above.
+The child runs offline and listens on a dynamic loopback port. Anubis signs
+the state in the first round, then verifies the exact state and form answer
+before its tool can execute once.
+
+```bash
+export MIX_INSTALL_DIR="$(mktemp -d)"
+env -u MIX_ENV elixir -e 'Mix.install([{:anubis_mcp, "== 2.2.0"}, {:bandit, "== 1.15.0"}])'
+export MCP_ANUBIS_INSTALL_DIR="$MIX_INSTALL_DIR"
+```
+
 ## Tasks on July 2026
 
 The opt-in Tasks probe exchanges real HTTP/SSE requests with a local Node

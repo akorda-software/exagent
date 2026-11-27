@@ -115,6 +115,19 @@ defmodule ExAgent.Server.Admission do
     access(state, opts[:idempotency_key], {:claim, identity(opts), state.max_admission_receipts})
   end
 
+  # Approvals use the same bounded, expiring CAS as keyed turns. A receipt that
+  # already exists never grants authority to dispatch.
+  def claim_once(store, id, key, fingerprint) do
+    request = request_id(key)
+    identity = %{"fingerprint" => fingerprint, "run_id" => request, "request_id" => request}
+
+    case durable_access(store, id, key, {:claim, identity, default_limit()}) do
+      {:ok, {:new, _}} -> :ok
+      {:ok, {:existing, _}} -> {:error, :already_used}
+      {:error, _} = error -> error
+    end
+  end
+
   def cancel(state, opts, reason) do
     {expires, _} = key = Keyword.fetch!(opts, :idempotency_key)
     action = {:cancel, identity(opts), reason}
@@ -184,8 +197,11 @@ defmodule ExAgent.Server.Admission do
     {reply, %{state | admissions: journal}}
   end
 
-  defp access(state, {expires, _} = key, action) do
-    %Store.Scope{store: {mod, config}, namespace: namespace} = state.store
+  defp access(state, key, action),
+    do: {durable_access(state.store, state.agent_id, key, action), state}
+
+  defp durable_access(%Store.Scope{} = store, id, {expires, _} = key, action) do
+    %Store.Scope{store: {mod, config}, namespace: namespace} = store
 
     if function_exported?(mod, :turn_admission, 4) do
       stored =
@@ -193,7 +209,7 @@ defmodule ExAgent.Server.Admission do
           fn ->
             mod.turn_admission(
               config,
-              {namespace, state.agent_id},
+              {namespace, id},
               {expires, key_id(key)},
               action
             )
@@ -201,9 +217,9 @@ defmodule ExAgent.Server.Admission do
           :load
         )
 
-      {store_reply(stored, action, expires), state}
+      store_reply(stored, action, expires)
     else
-      {{:error, {:unsupported, :turn_admission}}, state}
+      {:error, {:unsupported, :turn_admission}}
     end
   end
 

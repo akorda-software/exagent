@@ -77,7 +77,13 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
     {:ok, client} =
       Client.start_link(
         Keyword.merge(
-          [transport: :streamable_http, finch: __MODULE__.Pool, url: ctx.url, timeout: 2_000],
+          [
+            transport: :streamable_http,
+            protocol_version: "2025-06-18",
+            finch: __MODULE__.Pool,
+            url: ctx.url,
+            timeout: 2_000
+          ],
           opts
         )
       )
@@ -256,7 +262,13 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
   test "HTTP validates request and control timeouts before opening the session", ctx do
     Process.flag(:trap_exit, true)
     max_ms = 4_294_967_295
-    opts = [transport: :streamable_http, finch: __MODULE__.Pool, url: ctx.url]
+
+    opts = [
+      transport: :streamable_http,
+      protocol_version: "2025-06-18",
+      finch: __MODULE__.Pool,
+      url: ctx.url
+    ]
 
     for key <- [:timeout, :control_timeout] do
       assert_raise ArgumentError, ~r/^invalid MCP.Client option #{inspect(key)}:/, fn ->
@@ -296,6 +308,11 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
   end
 
   test "migration guide starts an HTTP client with its host-owned pool", ctx do
+    Server.handler(ctx.server, fn
+      %{json: %{"method" => "server/discover"}} -> {400, [], ""}
+      req -> Server.normal(req)
+    end)
+
     guide = "docs/guides/migration.md"
     heading = "### Move Finch pools to their owners"
     {child_spec, _} = DocumentationSnippet.eval(DocumentationSnippet.block(guide, heading))
@@ -434,6 +451,7 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
       assert {:error, _} =
                Client.start_link(
                  transport: :streamable_http,
+                 protocol_version: "2025-06-18",
                  finch: __MODULE__.Pool,
                  url: ctx.url,
                  timeout: 2_000
@@ -932,6 +950,7 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
       spawn(fn ->
         Client.start_link(
           transport: :streamable_http,
+          protocol_version: "2025-06-18",
           url: ctx.url,
           finch: __MODULE__.Pool,
           name: __MODULE__.Initializing,

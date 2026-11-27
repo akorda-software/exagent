@@ -81,6 +81,7 @@ else
   {:ok, client} =
     ExAgent.MCP.Client.start_link(
       transport: :streamable_http,
+      protocol_version: "2025-06-18",
       url: url,
       finch: MCPBindingPool,
       timeout: 2_000,

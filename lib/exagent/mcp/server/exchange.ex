@@ -54,15 +54,7 @@ defmodule ExAgent.MCP.Server.Exchange do
         "jsonrpc" => "2.0",
         "id" => id,
         "method" => "elicitation/create",
-        "params" => %{
-          "message" =>
-            "Approve one call to #{Jason.encode!(name)} with arguments #{Jason.encode!(args, maps: :strict)}?",
-          "requestedSchema" => %{
-            "type" => "object",
-            "properties" => %{"approve" => %{"type" => "boolean", "title" => "Approve this call"}},
-            "required" => ["approve"]
-          }
-        }
+        "params" => approval_form(name, args)
       }
 
       if Retention.bytes(msg) <= limit do
@@ -71,6 +63,18 @@ defmodule ExAgent.MCP.Server.Exchange do
         {:deny, "Approval request exceeds the payload limit."}
       end
     end
+
+  def approval_form(name, args) do
+    %{
+      "message" =>
+        "Approve one call to #{Jason.encode!(name)} with arguments #{Jason.encode!(args, maps: :strict)}?",
+      "requestedSchema" => %{
+        "type" => "object",
+        "properties" => %{"approve" => %{"type" => "boolean", "title" => "Approve this call"}},
+        "required" => ["approve"]
+      }
+    }
+  end
 
   def decision(%{"result" => %{"action" => "accept", "content" => %{"approve" => true}}} = msg)
       when not is_map_key(msg, "error"), do: :allow

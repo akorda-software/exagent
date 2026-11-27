@@ -324,12 +324,12 @@ effect with independent evidence before resuming.
 
 ### Serve stateless HTTP across replicas
 
-Set `protocol_version: "2026-07-28"` in `ExAgent.MCP.Server.Plug` options
-and in `ExAgent.MCP.Client.start_link/1` with `transport: :streamable_http`.
+Set `protocol_version: "2026-07-28"` in `ExAgent.MCP.Server.Plug` options.
 Mount the new endpoint on a separate path when you also serve `2025-06-18`.
 Use the same catalogue, registration order and page size across replicas.
 
-ExAgent clients check the advertised revision with `server/discover`.
+ExAgent's HTTP client probes July with `server/discover` by default.
+Pass `protocol_version: "2026-07-28"` to require July on that client.
 Every POST carries its protocol version and client capabilities in `params._meta`.
 The Plug derives the actor from `:authorize` on every request and checks the
 Origin. The host owns token validation, OAuth discovery and any challenges.
@@ -370,10 +370,34 @@ ends the exchange with `:unexpected_server_request`.
 [July transports](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports#messages)
 `:max_calls` and exclusive execution apply per replica. Configure distributed
 quotas and coordination in the host when they govern shared effects.
-The July endpoint denies tools marked for server-side approval. Use the
-legacy endpoint for live approval or review the call in the client's C7
-workflow before invoking a tool the server permits for that principal.
-Multi-round-trip elicitation, subscriptions and Tasks are outside this profile.
+
+### Approve a stateless MCP tool
+
+Configure `:mrtr_approval` on each MCP server that backs your July Plug.
+Use one shared scoped Store, endpoint ID and MAC key across replicas.
+Keep the key in the host's secret store. The authorizer must return a stable
+principal for each caller across requests and replicas.
+
+```elixir
+{ExAgent.MCP.Server,
+ name: MyApp.MCP,
+ tools: [approval_required_tool],
+ mrtr_approval: [
+   store: approval_store,
+   id: "inventory-approvals-v1",
+   key: approval_mac_key,
+   ttl_ms: 300_000
+ ]}
+```
+
+Use a dedicated scope and ID. The Store needs the atomic turn-admission
+capability. PostgreSQL uses the existing SQL 5 admission tables and keeps
+the claim across restarts. The journal permits 256 live receipts per endpoint.
+When the tool requires approval, the Plug returns a form in `inputRequests`
+and a signed `requestState`. A follow-up must authenticate as the same
+principal and carry the original method, tool and arguments. A fresh Store
+receipt admits one dispatch. Declining also consumes the approval.
+[Multi Round-Trip Requests](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr)
 
 ### Publish OAuth protected resource metadata
 
@@ -466,7 +490,7 @@ end
 `chat_model` is the application's qualified model from
 [Models](models-and-limits.md). The example command may download a package;
 production applications should manage and pin their chosen server separately.
-Stdio requests MCP `2025-06-18`, like default HTTP, and accepts a server that answers
+Stdio requests MCP `2025-06-18` and accepts a server that answers
 `2025-06-18`, `2025-03-26` or `2024-11-05`. Another revision fails with
 `:unsupported_protocol_version`; an `initialize` result without a
 `capabilities` object or a `serverInfo` with string `name` and `version` fails
@@ -682,7 +706,13 @@ Connect to your trusted endpoint. The URL below is a placeholder:
 )
 ```
 
-HTTP defaults to `2025-06-18`. When SSE carries a server request, the client
+HTTP starts at `2026-07-28` and uses `initialize` with an earlier supported
+Streamable HTTP revision when the probe indicates a legacy peer. The client
+keeps the negotiated revision when reconnecting. Pass an explicit
+`:protocol_version` to require a particular one. A transport or authorization
+failure is reported directly.
+
+When legacy SSE carries a server request, the client
 posts a `ping` result or JSON-RPC `-32601` for other methods. Allow two free
 connections for this exchange. Discovery and tool calls require separate
 header and body writes.
@@ -703,6 +733,42 @@ final response. Only final headers can select the MCP session and content type.
 The response header budget includes the names and values from each
 informational block plus three bytes for its status code, even without headers.
 Protocol switches (101) are rejected.
+
+## Answer a form in an MCP continuation
+
+An imported July tool advertises form elicitation when it runs at the
+root of a bound C7 execution. An `input_required` reply with supported forms
+pauses the run. Read the resulting `%Continuation.DeferredCall{kind: :input}`
+from `Continuation.pending/2`. Present the requesting server and its forms
+from `call.meta["inputRequests"]`. Let the user review, decline or cancel.
+Keep the item and any opaque `requestState` server-side.
+[Elicitation](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation)
+
+The answers use MCP's request IDs and bare response objects. For a form
+named `approval` that requests a Boolean `approve` field:
+
+```elixir
+responses = %{"approval" => %{"action" => "accept", "content" => %{"approve" => true}}}
+
+{:ok, %{continuation: reference}} =
+  ExAgent.Continuation.supply_result(store, call, {:input, responses},
+    tool: tool,
+    actor: actor,
+    authorize: authorize
+  )
+
+ExAgent.resume(agent, reference, run_options)
+```
+
+Include one answer per request. Use `%{"action" => "decline"}` or
+`%{"action" => "cancel"}` for those decisions. Wait for the other items in
+the inbox if the receipt still has pending items. The write records the
+answers without contacting the peer. Resume sends the next round once, using
+the same tool and arguments, a fresh JSON-RPC ID and the exact state string
+if present. Up to ten input rounds can pause the same call. Each confirmed
+round keeps its effect ID and shares the logical `call_ref`. If the next
+acknowledgement is lost, reconcile that intent with independent evidence.
+The Store keeps form contents and answers with the run's existing retention.
 
 ## Call long-running MCP tools
 
@@ -924,6 +990,18 @@ scopes when requesting more permissions. Keep the same principal when updating
 the credential source that `:headers_provider` reads.
 [MCP discovery](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/authorization-server-discovery)
 · [Metadata validation](https://www.rfc-editor.org/rfc/rfc9728#section-3.3)
+
+Select an issuer from the validated protected resource metadata.
+`ExAgent.MCP.OAuth.metadata_urls/1` returns the candidate endpoints in MCP
+order. Fetch them under the host's HTTPS and redirect policy, then call
+`validate_metadata/2` with the exact issuer you selected. Generate 32 random
+bytes in the host and pass them to `pkce_verifier/1`. Send the output of
+`pkce_challenge/1` with `code_challenge_method=S256` on the redirect. Keep
+the verifier and issuer in the host's state for that authorization.
+Validate `state` and call `validate_issuer/2` for success and error
+callbacks before using the response. Exchange the code and retain the
+credentials in the host, which supplies the token to `:headers_provider`.
+[PKCE](https://www.rfc-editor.org/rfc/rfc7636) · [Issuer response parameter](https://www.rfc-editor.org/rfc/rfc9207)
 
 Give the rejected operation one explicit retry after obtaining credentials.
 Here `operation` is a zero-argument function calling `Client.start_link/1`,

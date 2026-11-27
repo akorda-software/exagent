@@ -1,0 +1,451 @@
+defmodule ExAgent.MCP.InputRoundTest do
+  use ExUnit.Case, async: false
+
+  alias ExAgent.{Continuation, Store, Tool}
+  alias ExAgent.Continuation.DeferredCall
+  alias ExAgent.MCP.{Client, Modern, Server}
+  alias ExAgent.Test.{MCPInputFixture, MCPServerEndpoint}
+  alias ExAgent.Test.MCPHTTPServer, as: Peer
+
+  @version "2026-07-28"
+  @caps "io.modelcontextprotocol/clientCapabilities"
+  @token "test \nñ\0 + opaque==_"
+  @schema %{
+    "type" => "object",
+    "properties" => %{"value" => %{"type" => "string"}},
+    "required" => ["value"]
+  }
+
+  setup do
+    peer = start_supervised!({Peer, owner: self()})
+    start_supervised!({Store.ETS, name: __MODULE__})
+    %{peer: peer}
+  end
+
+  for backend <- [:ets, :postgres, :segments] do
+    @backend backend
+    if backend != :ets, do: @tag(:postgres)
+
+    test "binds confirmed input rounds and resumes a fresh client on #{backend}", %{peer: peer} do
+      install_peer(peer, fn
+        %{"id" => id, "params" => %{"inputResponses" => %{"more" => _}}} ->
+          tool_result(id)
+
+        %{"id" => id, "params" => %{"inputResponses" => _}} ->
+          input_result(id, "more")
+
+        %{"id" => id} ->
+          input_result(id, "first", %{"requestState" => @token})
+      end)
+
+      {store, durability} = store(@backend)
+      opts = MCPInputFixture.options(store, durability, "round-trip")
+      {client, tool} = client_tool(peer)
+      assert tool.execution_binding["protocol_version"] == @version
+
+      assert {:ok, %{status: :paused}} = ExAgent.run(MCPInputFixture.agent(tool), "go", opts)
+
+      assert {:ok, [%DeferredCall{kind: :input, meta: meta} = first]} =
+               Continuation.pending(store, "round-trip")
+
+      assert %{
+               "inputRequests" => %{"first" => %{"method" => "elicitation/create"}},
+               "requestState" => @token
+             } = meta
+
+      refute inspect(first) =~ "requestState"
+
+      assert {:ok, %{effects: [%{state: :confirmed, status: :deferred, phase: :deferred}]}} =
+               tool_effects(store, "round-trip")
+
+      assert {:error, :invalid_mcp_input} =
+               Continuation.supply_result(
+                 store,
+                 first,
+                 {:input, %{"wrong" => %{"action" => "cancel"}}},
+                 MCPInputFixture.reviewer(tool)
+               )
+
+      assert {:error, :invalid_mcp_input} =
+               Continuation.supply_result(
+                 store,
+                 first,
+                 {:input, MCPInputFixture.accept("first", "value", 5)},
+                 MCPInputFixture.reviewer(tool)
+               )
+
+      answer = MCPInputFixture.accept("first", "value", "given")
+
+      assert {:ok, %{status: :approved, replayed: false, continuation: ref}} =
+               supply(store, first, answer, tool)
+
+      assert {:ok, %{replayed: true, continuation: ^ref}} = supply(store, first, answer, tool)
+      assert length(calls(peer)) == 1
+
+      assert :ok = Client.close(client)
+      {_restarted, tool} = client_tool(peer)
+      agent = MCPInputFixture.agent(tool)
+      assert {:ok, %{status: :paused}} = ExAgent.resume(agent, ref, opts)
+
+      assert {:ok, [%DeferredCall{kind: :input, meta: %{"round" => 2} = meta} = second]} =
+               Continuation.pending(store, "round-trip")
+
+      refute Map.has_key?(meta, "requestState")
+      assert first.deferral_id != second.deferral_id
+      assert second.call_ref == first.call_ref
+      assert {:ok, %{effects: effects}} = tool_effects(store, "round-trip")
+      assert Enum.count(effects, &match?(%{state: :confirmed, status: :deferred}, &1)) == 2
+
+      answer2 = %{"more" => %{"action" => "decline"}}
+
+      assert {:ok, %{status: :approved, continuation: ref2}} =
+               supply(store, second, answer2, tool)
+
+      assert {:ok, %{status: :succeeded, output: "done"}} = ExAgent.resume(agent, ref2, opts)
+      assert {:error, _} = ExAgent.resume(agent, ref2, opts)
+
+      assert [one, two, three] = calls(peer)
+      assert Enum.uniq([one["id"], two["id"], three["id"]]) == [one["id"], two["id"], three["id"]]
+
+      for call <- [one, two, three] do
+        assert call["params"]["name"] == "review"
+        assert call["params"]["arguments"] == %{"value" => "review"}
+        assert get_in(call, ["params", "_meta", @caps]) == %{"elicitation" => %{"form" => %{}}}
+      end
+
+      assert two["params"]["inputResponses"] == answer
+      assert two["params"]["requestState"] == @token
+      assert three["params"]["inputResponses"] == answer2
+      refute Map.has_key?(three["params"], "requestState")
+      assert {:ok, %{effects: effects, status: :completed}} = tool_effects(store, "round-trip")
+      assert Enum.sort(Enum.map(effects, & &1.status)) == [:deferred, :deferred, :succeeded]
+    end
+
+    if backend != :ets, do: @tag(:postgres)
+
+    test "consumes a signed approval once across Plug replicas on #{backend}" do
+      {store, _} = store(@backend)
+      parent = self()
+
+      tool =
+        Tool.new(
+          name: "review",
+          requires_approval: true,
+          parameters_json_schema: @schema,
+          call: fn ctx, args ->
+            send(parent, {:invoked, ctx.deps, args})
+            "approved"
+          end
+        )
+
+      opts = [
+        tools: [tool],
+        mrtr_approval: [store: store, id: "approval-endpoint", key: :crypto.strong_rand_bytes(32)]
+      ]
+
+      [first, second] =
+        for replica <- [:first, :second] do
+          server = start_supervised!({Server, opts}, id: replica)
+
+          Server.Plug.init(
+            server: server,
+            protocol_version: @version,
+            authorize: fn conn -> {:ok, hd(Plug.Conn.get_req_header(conn, "x-actor"))} end
+          )
+        end
+
+      args = %{"value" => "review"}
+
+      assert {400,
+              %{
+                "error" => %{
+                  "code" => -32021,
+                  "data" => %{"requiredCapabilities" => %{"elicitation" => %{"form" => %{}}}}
+                }
+              }} =
+               post(first, 1, args, %{}, "Alice", %{"url" => %{}})
+
+      assert {200,
+              %{
+                "result" => %{
+                  "resultType" => "input_required",
+                  "requestState" => token,
+                  "inputRequests" => %{"approve" => _}
+                }
+              }} =
+               post(first, 1, args)
+
+      refute_received {:invoked, _, _}
+
+      responses = MCPInputFixture.accept("approve", "approve", true)
+      input = %{"inputResponses" => responses, "requestState" => token}
+
+      for {id, supplied, actor, params} <- [
+            {1, args, "Alice", input},
+            {2, args, "Bob", input},
+            {2, %{"value" => "changed"}, "Alice", input},
+            {2, args, "Alice", %{input | "requestState" => "x" <> token}},
+            {2, args, "Alice", Map.delete(input, "requestState")}
+          ] do
+        assert {400, %{"error" => %{"code" => -32602}}} =
+                 post(second, id, supplied, params, actor)
+      end
+
+      assert {200, %{"result" => %{"resultType" => "input_required", "requestState" => ^token}}} =
+               post(second, 3, args, %{"requestState" => token})
+
+      refute_received {:invoked, _, _}
+
+      results =
+        Task.await_many([
+          Task.async(fn -> post(first, 4, args, input) end),
+          Task.async(fn -> post(second, 5, args, input) end)
+        ])
+
+      assert Enum.sort(Enum.map(results, &elem(&1, 0))) == [200, 400]
+
+      assert Enum.any?(
+               results,
+               &match?(
+                 {200, %{"result" => %{"resultType" => "complete", "isError" => false}}},
+                 &1
+               )
+             )
+
+      assert_received {:invoked, "Alice", ^args}
+      refute_received {:invoked, _, _}
+      assert {400, %{"error" => %{"code" => -32602}}} = post(first, 6, args, input)
+
+      assert {200, %{"result" => %{"requestState" => next}}} = post(second, 7, args)
+
+      assert {200, %{"result" => %{"isError" => true}}} =
+               post(first, 8, args, %{
+                 "requestState" => next,
+                 "inputResponses" => %{"approve" => %{"action" => "decline"}}
+               })
+
+      assert {400, %{"error" => %{"code" => -32602}}} =
+               post(second, 9, args, %{input | "requestState" => next})
+
+      refute_received {:invoked, _, _}
+    end
+  end
+
+  test "only a disconnected resend goes uncertain and its confirmed predecessor stays in the journal",
+       %{peer: peer} do
+    install_peer(peer, fn
+      %{"params" => %{"inputResponses" => _}} -> :disconnect
+      %{"id" => id} -> input_result(id, "first")
+    end)
+
+    {store, durability} = store(:ets)
+    {_client, tool} = client_tool(peer)
+    agent = MCPInputFixture.agent(tool)
+    opts = MCPInputFixture.options(store, durability, "lost-ack")
+
+    assert {:ok, %{status: :paused}} = ExAgent.run(agent, "go", opts)
+    assert {:ok, [item]} = Continuation.pending(store, "lost-ack")
+
+    assert {:ok, %{continuation: ref}} =
+             supply(
+               store,
+               item,
+               %{"first" => %{"action" => "accept", "content" => %{"value" => "ok"}}},
+               tool
+             )
+
+    assert {:error, %ExAgent.RunError{}} = ExAgent.resume(agent, ref, opts)
+
+    assert {:ok, %{status: :uncertain, retryable_effects: [], effects: effects}} =
+             tool_effects(store, "lost-ack")
+
+    assert [%{state: :confirmed, status: :deferred, effect_id: prior}] =
+             Enum.filter(effects, &(&1.status == :deferred))
+
+    assert prior == item.deferral_id
+    assert Enum.count(effects, &(&1.status == :unknown)) == 1
+    assert {:error, _} = ExAgent.resume(agent, ref, opts)
+    assert length(calls(peer)) == 2
+  end
+
+  test "only attempts initialize on evidence of an older HTTP peer", %{peer: peer} do
+    legacy = start_supervised!({Server, tools: [MCPServerEndpoint.echo()]}, id: :legacy)
+    Peer.handler(peer, MCPServerEndpoint.handler(legacy))
+    {client, tool} = client_tool(peer)
+    assert tool.execution_binding["protocol_version"] == "2025-06-18"
+
+    assert Enum.map(Peer.journal(peer), & &1.json["method"]) ==
+             ~w(server/discover initialize notifications/initialized tools/list)
+
+    assert [discover, initialize, initialized, list] = Peer.journal(peer)
+    assert discover.json["id"] != initialize.json["id"]
+    assert initialized.headers["mcp-protocol-version"] == "2025-06-18"
+    assert list.headers["mcp-session-id"]
+    assert :ok = Client.close(client)
+  end
+
+  test "uses an advertised legacy revision and rejects authorization and modern routing failures",
+       %{peer: peer} do
+    Peer.handler(peer, fn
+      %{json: %{"method" => "server/discover", "id" => id}} ->
+        rpc_error(id, -32022, %{"supported" => ["2025-03-26", "2025-11-25"]})
+
+      %{json: %{"method" => "initialize", "id" => id}} ->
+        Peer.json(id, ExAgent.Test.MCPInitialize.result(%{"protocolVersion" => "2025-11-25"}))
+
+      req ->
+        Peer.normal(req)
+    end)
+
+    {client, tool} = client_tool(peer)
+    assert tool.execution_binding["protocol_version"] == "2025-11-25"
+    assert [_, init, _, _] = Peer.journal(peer)
+    assert init.json["params"]["protocolVersion"] == "2025-11-25"
+    assert :ok = Client.close(client)
+
+    for {response, error} <- [
+          {fn _ -> {403, [], ""} end, :forbidden},
+          {fn id -> rpc_error(id, -32020, %{}) end, {:jsonrpc_error, -32020}},
+          {fn id -> rpc_error(id, -32022, %{"supported" => ["2030-01-01"]}) end,
+           :unsupported_protocol_version},
+          {fn _ -> {503, [], ""} end, {:http_status, 503}}
+        ] do
+      count = length(Peer.journal(peer))
+      Peer.handler(peer, fn req -> response.(req.json["id"]) end)
+      assert {:error, ^error} = start_client(peer)
+      assert [%{json: %{"method" => "server/discover"}}] = Enum.drop(Peer.journal(peer), count)
+    end
+  end
+
+  defp install_peer(peer, call) do
+    Peer.handler(peer, fn
+      %{json: %{"method" => "server/discover", "id" => id}} ->
+        Peer.json(
+          id,
+          Modern.result(%{"supportedVersions" => [@version], "capabilities" => %{"tools" => %{}}})
+        )
+
+      %{json: %{"method" => "tools/list", "id" => id}} ->
+        Peer.json(
+          id,
+          Modern.result(%{"tools" => [%{"name" => "review", "inputSchema" => @schema}]})
+        )
+
+      %{json: %{"method" => "tools/call"} = request} ->
+        call.(request)
+    end)
+  end
+
+  defp input_result(id, key, params \\ %{}) do
+    Peer.json(
+      id,
+      Modern.result(
+        Map.merge(
+          params,
+          %{
+            "resultType" => "input_required",
+            "inputRequests" => %{
+              key => %{
+                "method" => "elicitation/create",
+                "params" => %{"message" => "Please review", "requestedSchema" => @schema}
+              }
+            }
+          }
+        )
+      )
+    )
+  end
+
+  defp tool_result(id),
+    do: Peer.json(id, Modern.result(%{"content" => [%{"type" => "text", "text" => "ok"}]}))
+
+  defp rpc_error(id, code, data),
+    do:
+      {400, [{"content-type", "application/json"}],
+       Jason.encode!(%{
+         "jsonrpc" => "2.0",
+         "id" => id,
+         "error" => %{"code" => code, "message" => "fixture", "data" => data}
+       })}
+
+  defp post(config, id, args, input \\ %{}, actor \\ "Alice", caps \\ %{"form" => %{}}) do
+    params = Map.merge(%{"name" => "review", "arguments" => args}, input)
+    params = Modern.request_params(params, false, true)
+    params = put_in(params, ["_meta", @caps, "elicitation"], caps)
+    request = %{"jsonrpc" => "2.0", "id" => id, "method" => "tools/call", "params" => params}
+
+    conn = Plug.Test.conn("POST", "/mcp", Jason.encode!(request))
+
+    headers = [
+      {"content-type", "application/json"},
+      {"accept", "application/json, text/event-stream"},
+      {"mcp-protocol-version", @version},
+      {"mcp-method", "tools/call"},
+      {"mcp-name", "review"},
+      {"x-actor", actor}
+    ]
+
+    conn =
+      Enum.reduce(headers, conn, fn {key, value}, conn ->
+        Plug.Conn.put_req_header(conn, key, value)
+      end)
+
+    conn = Server.Plug.call(conn, config)
+    {conn.status, Jason.decode!(conn.resp_body)}
+  end
+
+  defp store(:ets), do: {Store.scoped({Store.ETS, __MODULE__}, "mcp-input"), :ephemeral}
+
+  defp store(:postgres) do
+    namespace = ExAgent.Run.new_id("mcp-input")
+    {Store.scoped({Store.Postgres, ExAgent.TestRepo}, namespace), :durable}
+  end
+
+  defp store(:segments) do
+    repo = ExAgent.TestRepo
+    table = ExAgent.Run.new_id("mcp_input") |> String.replace("-", "_")
+    :ok = Store.Postgres.migrate(repo, table)
+
+    for sql <- Store.Postgres.migration_sql(:up, version: 3, table: table),
+        do: repo.query!(sql, [], log: false)
+
+    on_exit(fn ->
+      repo.query!(~s(TRUNCATE TABLE "#{table}"), [], log: false)
+
+      for version <- [6, 5, 4, 3, 2, 1],
+          sql <- Store.Postgres.migration_sql(:down, version: version, table: table),
+          do: repo.query!(sql, [], log: false)
+    end)
+
+    {Store.scoped({Store.Postgres, {repo, table: table, segments: true}}, "mcp-input"), :durable}
+  end
+
+  defp start_client(peer) do
+    binding = MCPInputFixture.binding()
+
+    Client.start_link(
+      transport: :streamable_http,
+      url: Peer.url(peer),
+      continuation_binding: binding,
+      headers_provider: fn _ -> {:ok, binding.principal, []} end
+    )
+  end
+
+  defp client_tool(peer) do
+    {:ok, client} = start_client(peer)
+    {:ok, [tool]} = Client.tools(client)
+    {client, tool}
+  end
+
+  defp supply(store, call, responses, tool),
+    do:
+      Continuation.supply_result(store, call, {:input, responses}, MCPInputFixture.reviewer(tool))
+
+  defp calls(peer),
+    do: for(%{json: %{"method" => "tools/call"} = call} <- Peer.journal(peer), do: call)
+
+  defp tool_effects(store, id) do
+    {:ok, result} = Continuation.get(store, id)
+    {:ok, Map.update!(result, :effects, &Enum.filter(&1, fn effect -> effect.kind == :tool end))}
+  end
+end

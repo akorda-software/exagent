@@ -28,6 +28,11 @@ original trusted definition. An older approval without a schema keeps the
 original text or image projection when the current catalogue advertises an
 object schema. Resolve an uncertain effect through Continuation reconciliation.
 
+HTTP binds the negotiated revision. To restore a recorded HTTP revision, set
+the top-level `protocol_version:` on the client, rediscover the tools and
+rebuild the agent. Modern form elicitation uses the same endpoint and principal
+on every round. [Answer a form](../mcp.md#answer-a-form-in-an-mcp-continuation)
+
 The host chooses identity. `endpoint` identifies an externally stable service
 definition; `principal` identifies the authority under which remote tools execute,
 not the human approving the call. Use explicit id/version strings and update the
@@ -58,7 +63,7 @@ contain secrets and are not persisted. Stdio binds protocol revision
 `2025-03-26` or `2024-11-05`), requests it and requires it in the initialize
 reply before completing the handshake. A mismatch returns
 `:mcp_protocol_binding_mismatch`. This equality check does not authenticate the
-executable. HTTP rejects `protocol_version:`.
+executable. For HTTP, pass `protocol_version:` alongside `:continuation_binding`.
 
 Records persisted by 2.x bound `2024-11-05`. Restore them with a client whose
 binding adds `protocol_version: "2024-11-05"`; new executions can use the default.

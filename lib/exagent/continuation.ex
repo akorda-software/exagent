@@ -38,6 +38,7 @@ defmodule ExAgent.Continuation do
   alias ExAgent.Continuation.{Record, Retry, ToolEvidence}
   alias ExAgent.Continuation.ToolRecovery
   alias ExAgent.Continuation.RunHeader
+  alias ExAgent.MCP.Input, as: MCPInput
   alias ExAgent.Store.Cursor
 
   import RunHeader, only: [open_approvals: 1, open_deferrals: 1, pending_count: 1, status: 1]
@@ -200,7 +201,7 @@ defmodule ExAgent.Continuation do
   declared `ExAgent.Tool.Content`. On resume the result hooks run before any
   result schema is checked. The other statuses carry JSON-portable content.
   """
-  @type supplied :: {:succeeded | :failed | :denied | :not_executed, term()}
+  @type supplied :: {:succeeded | :failed | :denied | :not_executed, term()} | {:input, map()}
 
   @actor [:actor, :authorize]
   @request_options [:actor, :authorize, :tool, :diagnostics]
@@ -926,12 +927,18 @@ defmodule ExAgent.Continuation do
   defp normalize_decision(:cancel), do: {:ok, :cancel}
   defp normalize_decision(_), do: {:error, :invalid_decision}
 
+  @doc candidate_variants: [:mcp_input_responses]
   @doc """
   Record the result of a deferred call listed by `pending/2`, without resuming
   the run. Supply `{:succeeded, value}` with JSON or declared multimodal
   `ExAgent.Tool.Content`, or `{:failed | :denied | :not_executed, content}`
   with JSON-portable content. An inadmissible representation returns
   `{:error, {:invalid_result, reason}}`.
+
+  The candidate MCP input form accepts `{:input, input_responses}` with the
+  form responses keyed by the peer's request IDs. A subsequent
+  `ExAgent.resume/3` sends a new round of the original tool call. The journal
+  keeps the prior round's confirmed input request.
 
   Options are `:actor`, `:authorize` and `:tool` (required: the tool that
   deferred, with the same name and schema fingerprint, or
@@ -958,6 +965,42 @@ defmodule ExAgent.Continuation do
   """
   @spec supply_result(Store.scoped(), DeferredCall.t(), supplied(), keyword()) ::
           {:ok, admin_reply()} | {:error, term()}
+  def supply_result(%Store.Scope{} = store, %DeferredCall{} = call, {:input, responses}, opts) do
+    {opts, tool} = supply_options!(opts)
+
+    with :ok <- same_scope(store, call),
+         {:ok, record} <- Store.load_record(store, :agent, call.id),
+         :ok <- deferral_presentation(record, call),
+         :ok <- supplied_tool(record, call, tool),
+         true <- MCPInput.tool?(tool) or {:error, :tool_mismatch},
+         effect = record["execution"]["effects"][call.deferral_id],
+         {:ok, responses} <- MCPInput.answers(effect["outcome"]["data"]["meta"], responses),
+         intent = effect["intent"],
+         {:ok, actor_id} <-
+           authorize(
+             opts,
+             :supply_result,
+             target(record, call.id, record["revision"], call.operation_id, %{
+               run_id: intent["payload"]["run_id"],
+               call_id: intent["call_id"],
+               tool_name: intent["payload"]["tool_name"],
+               original_args: intent["payload"]["args"],
+               args: intent["payload"]["args"],
+               result: %{status: :input, content: responses}
+             })
+           ) do
+      payload = %{
+        "effect_id" => call.deferral_id,
+        "deferred_hash" => call.deferred_hash,
+        "input_responses" => responses
+      }
+
+      command(call.record_id, call.operation_id, "supply_input", actor_id, payload)
+      |> then(&Store.transition(store, :agent, call.id, expected!(record, call), &1))
+      |> reply(call.id, opts)
+    end
+  end
+
   def supply_result(%Store.Scope{} = store, %DeferredCall{} = call, supplied, opts) do
     {opts, tool} = supply_options!(opts)
 
@@ -1807,6 +1850,7 @@ defmodule ExAgent.Continuation do
 
   defp effect_state(e, id, effect) do
     cond do
+      Retry.plans(e)[id]["retry_version"] == 2 -> :confirmed
       Retry.retired?(e, id) -> :retired
       effect["state"] == "running" and e["state"] == "claimed" -> :running
       Retry.active_uncertain?(e, id, effect) -> :uncertain
