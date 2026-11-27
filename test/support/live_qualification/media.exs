@@ -393,11 +393,11 @@ defmodule G3.MediaQualification do
     )
 
     check!(
-      match?([%Media.Image{media_type: "image/png", data: <<_, _::binary>>}], result.images),
+      match?([%{media_type: "image/png", data: <<_, _::binary>>, url: nil}], result.images),
       :one_inline_png
     )
 
-    [%Media.Image{data: png}] = result.images
+    [%{data: png}] = result.images
     path = Path.join(artifacts, "image.png")
     File.write!(path, png)
     decode!(path, "png_pipe")

@@ -53,6 +53,7 @@ defmodule ExAgent.MixProject do
       examples/durable_approval.livemd
       examples/external_retrieval.exs
       examples/flow_pipeline.exs
+      examples/media.exs
       examples/model_handoff.exs
       examples/multi_agent_session.exs
       examples/observability.exs

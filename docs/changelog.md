@@ -52,6 +52,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   results.
   [Migration](guides/migration.md#adopt-decision-classifiers)
 
+- Candidate Media cancels its local ReqLLM worker with the tool, inherits
+  run quota, and preserves HTTP 5xx and lost responses as unconfirmed
+  effects. Media and Embeddings apply HTTP 429 cooldowns to their bucket.
+  Media adds redacted request Telemetry and OpenTelemetry with qualified
+  usage and cost. `Media.Images.image()` replaces the separate
+  `Media.Image` struct with an item map.
+  [Migration](guides/migration.md#update-media-calls-from-earlier-30-candidates)
+
 - Generated chat adoption fixes. With `child_events: :all`, a C7 Server
   reports the candidate lifecycle of each executed delegate. A
   `projection: :chat` page restores the transcript, cursors and active

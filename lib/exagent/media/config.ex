@@ -2,6 +2,7 @@ defmodule ExAgent.Media.Config do
   @moduledoc false
 
   alias ExAgent.{CallTimeout, Options, RateLimiter}
+  alias ExAgent.Observability.OpenTelemetry
   alias ExAgent.UsageLimits.{Budget, Money}
 
   @defaults [
@@ -11,6 +12,7 @@ defmodule ExAgent.Media.Config do
     timeout: 30_000,
     rate_limiter: nil,
     spend_budget: nil,
+    observability: nil,
     price_per_unit_cents: nil,
     estimated_tokens: nil,
     req_llm: []
@@ -29,6 +31,12 @@ defmodule ExAgent.Media.Config do
 
     CallTimeout.validate!(config.timeout)
     Budget.validate!(config.spend_budget, @label)
+
+    check!(
+      config.observability in [nil, false] or is_struct(config.observability, OpenTelemetry),
+      :observability,
+      "nil, false or an OpenTelemetry configuration"
+    )
 
     check!(
       is_nil(config.rate_limiter) or RateLimiter.server?(config.rate_limiter),
@@ -105,7 +113,10 @@ defmodule ExAgent.Media.Config do
     )
 
     opts
-    |> Keyword.put(:req_http_options, Keyword.put(http, :redirect, false))
+    |> Keyword.put(
+      :req_http_options,
+      Keyword.merge(http, retry: false, max_retries: 0, redirect: false)
+    )
     |> Keyword.put(:telemetry, payloads: :none)
     |> Keyword.put(:max_retries, 0)
     |> then(fn opts ->

@@ -272,6 +272,41 @@ defmodule ExAgent.EmbeddingsTest do
            ]
   end
 
+  test "HTTP 429 cools down embeddings with a provider hint and rerank with a default" do
+    {server, opts} = serve("", %{})
+    name = {:via, Registry, {ExAgent.Test.ReqTransport.Registry, make_ref()}}
+
+    quota =
+      start_supervised!(
+        {RateLimiter,
+         name: name,
+         limits: %{"openai" => [concurrency: 1], "cohere" => [concurrency: 1]},
+         clock: fn -> 0 end}
+      )
+
+    :ok =
+      MCPHTTPServer.handler(server, fn
+        %{path: "/embeddings"} -> {429, [{"retry-after", "3"}], ""}
+        %{path: "/v2/rerank"} -> {429, [], ""}
+      end)
+
+    opts = [rate_limiter: quota] ++ opts
+
+    assert {:error, %Error{reason: :provider_rejected, status: 429}} =
+             Embeddings.embed(@openai, "one", opts)
+
+    assert {:error, %Error{reason: {:rate_limited, "openai", 3_000}}} =
+             Embeddings.embed(@openai, "two", opts)
+
+    assert {:error, %Error{reason: :provider_rejected, status: 429}} =
+             Embeddings.rerank(@cohere, "one", ["doc"], opts)
+
+    assert {:error, %Error{reason: {:rate_limited, "cohere", 1_000}}} =
+             Embeddings.rerank(@cohere, "two", ["doc"], opts)
+
+    assert Enum.map(MCPHTTPServer.journal(server), & &1.path) == ["/embeddings", "/v2/rerank"]
+  end
+
   test "the owner guard retires the stock request worker when the caller dies" do
     owner = self()
 

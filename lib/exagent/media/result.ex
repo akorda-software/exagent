@@ -36,22 +36,6 @@ defmodule ExAgent.Media.Speech do
         }
 end
 
-defmodule ExAgent.Media.Image do
-  @moduledoc stability: :candidate
-  @moduledoc """
-  A generated image. Stock ReqLLM supplies either bytes or a provider URL.
-
-  **Stability — Candidate.**
-  """
-  defstruct [:data, :media_type, :url]
-
-  @type t :: %__MODULE__{
-          data: binary() | nil,
-          media_type: String.t() | nil,
-          url: String.t() | nil
-        }
-end
-
 defmodule ExAgent.Media.Images do
   @moduledoc stability: :candidate
   @moduledoc """
@@ -61,7 +45,13 @@ defmodule ExAgent.Media.Images do
   """
   @enforce_keys [:images, :usage]
   defstruct @enforce_keys
-  @type t :: %__MODULE__{images: [ExAgent.Media.Image.t()], usage: ExAgent.Message.Usage.t()}
+
+  @typedoc "An inline image with a MIME type or a provider URL with an optional MIME type."
+  @type image ::
+          %{data: binary(), media_type: String.t(), url: nil}
+          | %{data: nil, media_type: String.t() | nil, url: String.t()}
+
+  @type t :: %__MODULE__{images: [image()], usage: ExAgent.Message.Usage.t()}
 end
 
 defmodule ExAgent.Media.OCR do
@@ -121,7 +111,7 @@ end
 defmodule ExAgent.Media.Result do
   @moduledoc false
 
-  alias ExAgent.Media.{Image, Images, OCR, Speech, Transcription, WAV}
+  alias ExAgent.Media.{Images, OCR, Speech, Transcription, WAV}
   alias ExAgent.Message.Usage
   alias ExAgent.Retention
 
@@ -233,7 +223,7 @@ defmodule ExAgent.Media.Result do
   defp item_count(items), do: measurement(length(items), "measured")
 
   defp image(%{type: :image, data: data, media_type: mime}) when is_binary(data) and data != "" do
-    if media?(mime, "image/"), do: %Image{data: data, media_type: mime}
+    if media?(mime, "image/"), do: %{data: data, media_type: mime, url: nil}
   end
 
   defp image(%{type: :image_url, url: url, media_type: mime}) do
@@ -241,7 +231,7 @@ defmodule ExAgent.Media.Result do
          %URI{scheme: scheme, host: host} when scheme in ~w(http https gs) and host != nil <-
            URI.parse(url),
          true <- is_nil(mime) or media?(mime, "image/") do
-      %Image{url: url, media_type: mime}
+      %{data: nil, media_type: mime, url: url}
     else
       _ -> nil
     end
@@ -339,15 +329,7 @@ defmodule ExAgent.Media.Result do
   defp portable(%{audio: audio} = data), do: Map.replace!(data, :audio, Base.encode64(audio))
 
   defp portable(%{images: images} = data) do
-    images =
-      Enum.map(images, fn image ->
-        %{
-          data: if(image.data, do: Base.encode64(image.data)),
-          url: image.url,
-          media_type: image.media_type
-        }
-      end)
-
+    images = Enum.map(images, &Map.update!(&1, :data, fn data -> data && Base.encode64(data) end))
     %{data | images: images}
   end
 

@@ -163,7 +163,7 @@ defmodule ExAgent.MediaTest do
     assert unit(speech, "input_characters", 2, "measured")
     assert unit(speech, "audio_output_milliseconds", nil, "unknown")
 
-    assert {:ok, %Images{images: [%Media.Image{data: @png, media_type: "image/png"}]} = image} =
+    assert {:ok, %Images{images: [%{data: @png, media_type: "image/png", url: nil}]} = image} =
              Media.generate_image(@image, "A tree", opts)
 
     assert unit(image, "output_images", 1, "measured")
@@ -320,6 +320,84 @@ defmodule ExAgent.MediaTest do
     assert unit(result, "input_characters", nil, "unknown")
     assert_received {:speech_request, "/v1/audio/speech"}
     refute_received {:speech_request, _}
+  end
+
+  test "aborting a turn kills the media transport worker" do
+    owner = self()
+
+    adapter = fn _ ->
+      send(owner, {:media_transport, self()})
+      Process.sleep(:infinity)
+    end
+
+    transport = openai("http://127.0.0.1:1", req_http_options: [adapter: adapter])
+
+    store = {ResultStore.ETS, start_supervised!({ResultStore.ETS, []})}
+    [tool] = Media.tools(result_store: store, speak: [model: @speech] ++ transport)
+    agent = ExAgent.new(model: %Test{script: [speech_call(), "done"]}, tools: [tool])
+    server = start_supervised!({ExAgent.Server, agent: agent})
+
+    assert {:ok, _} = ExAgent.Server.send_message(server, "speak")
+    assert_receive {:media_transport, worker}, 4_000
+    on_exit(fn -> Process.exit(worker, :kill) end)
+    monitor = Process.monitor(worker)
+
+    assert :ok = ExAgent.Server.abort(server)
+    assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}, 2_000
+    refute worker in Task.Supervisor.children(ReqLLM.TaskSupervisor)
+  end
+
+  test "media tools prefer the run's quota to their configured fallback" do
+    {server, url} = serve()
+    store = {ResultStore.ETS, start_supervised!({ResultStore.ETS, []})}
+    inherited = limiter(rpm: 1)
+    fallback = limiter(rpm: 10)
+
+    tools =
+      Media.tools(
+        result_store: store,
+        speak: [model: @speech, rate_limiter: fallback] ++ openai(url)
+      )
+
+    agent =
+      ExAgent.new(
+        model: %Test{script: [speech_call(), "done"]},
+        tools: tools,
+        rate_limiter: inherited
+      )
+
+    assert {:ok, first} = ExAgent.run(agent, "speak")
+    assert [%{"ref" => _}] = tool_returns(first)
+    assert {:ok, second} = ExAgent.run(agent, "speak")
+    assert ["The media request could not be admitted."] = tool_returns(second)
+    assert length(MCPHTTPServer.journal(server)) == 1
+  end
+
+  test "HTTP 429 in a tool cools down its inherited model bucket without retrying" do
+    {server, url} = serve()
+    store = {ResultStore.ETS, start_supervised!({ResultStore.ETS, []})}
+    quota = limiter(concurrency: 1)
+
+    :ok =
+      MCPHTTPServer.handler(server, fn _ ->
+        {429, [{"retry-after", "7"}, {"content-type", "application/json"}], "{}"}
+      end)
+
+    agent =
+      ExAgent.new(
+        model: %Test{script: [speech_call(), "done"]},
+        tools: [speaker(store, url)],
+        rate_limiter: quota
+      )
+
+    assert {:ok, result} = ExAgent.run(agent, "speak")
+    assert [message] = tool_returns(result)
+    assert message =~ "ended without a deliverable"
+
+    assert {:error, %Error{reason: {:rate_limited, "openai", 7_000}}} =
+             Media.speak(@speech, "second", [rate_limiter: quota] ++ openai(url))
+
+    assert [%{path: "/v1/audio/speech"}] = MCPHTTPServer.journal(server)
   end
 
   test "audio preprocessing is explicit, capability-aware and preserves the user part order" do
@@ -522,6 +600,52 @@ defmodule ExAgent.MediaTest do
     assert length(MCPHTTPServer.journal(server)) == 1
   end
 
+  test "C7 leaves a billed image request unconfirmed on a stock response error with HTTP 503" do
+    {server, url} = serve()
+    :ok = MCPHTTPServer.handler(server, fn _ -> json(503, %{"error" => "private"}) end)
+    results = {ResultStore.ETS, start_supervised!({ResultStore.ETS, []})}
+    config = continuation(:ets)
+
+    # Stock provider decoders can return API.Response or wrap it in API.Request.
+    # Deliver the unwrapped public error to exercise that boundary too.
+    provider_error = fn request ->
+      Req.Request.prepend_response_steps(request,
+        fixture: fn {request, %Req.Response{status: status, body: body}} ->
+          Req.Request.halt(
+            request,
+            ReqLLM.Error.API.Response.exception(status: status, response_body: body)
+          )
+        end
+      )
+    end
+
+    tools =
+      Media.tools(
+        result_store: results,
+        generate_image:
+          [model: @image] ++ openai(url, req_http_options: [plugins: [provider_error]])
+      )
+
+    agent =
+      ExAgent.new(
+        model: %Test{script: [call("media_generate_image", %{"prompt" => "one"}), "done"]},
+        tools: tools
+      )
+
+    assert {:error, %RunError{reason: {:tool_execution_failed, "media_generate_image", reason}}} =
+             ExAgent.run(agent, "draw", continuation: config)
+
+    assert reason == :result_unconfirmed
+
+    assert {:ok, %{status: :uncertain, effects: effects}} =
+             Continuation.get(config.store, config.id)
+
+    assert [%{kind: :tool, status: :unknown, state: :uncertain}] =
+             Enum.filter(effects, &(&1.kind == :tool))
+
+    assert [%{path: "/v1/images/generations"}] = MCPHTTPServer.journal(server)
+  end
+
   for workflow <- [Composition, Flow] do
     @workflow workflow
 
@@ -614,6 +738,15 @@ defmodule ExAgent.MediaTest do
 
   defp speech_transport(callback) do
     openai("http://127.0.0.1:1", req_http_options: [adapter: ReqTransport.bind(callback)])
+  end
+
+  defp limiter(limits) do
+    name = {:via, Registry, {ReqTransport.Registry, make_ref()}}
+
+    start_supervised!(
+      {RateLimiter, name: name, limits: %{"openai" => limits}, clock: fn -> 0 end},
+      id: name
+    )
   end
 
   defp vertex(url),

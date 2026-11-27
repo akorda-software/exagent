@@ -132,6 +132,13 @@ defmodule ExAgent.Telemetry do
       `outcome`, `reason`, `http_status` and qualified usage and cost metadata.
       Stop measures `duration`, available token counts and any observed
       `rerank_search_units`. Unavailable measurements are omitted.
+    * `[:exagent, :media, :request, :start | :stop]` (candidate) — admitted
+      transcription, speech, image generation and OCR requests. Metadata
+      includes `operation`, `provider`, `model`, `run_id`, `call_ref` and
+      `telemetry_span_context`. On return, stop adds the outcome, HTTP status
+      when available, qualified `usage_units` and cost metadata. Measurements
+      include duration and available token counts or media units. Media input,
+      output and provider error bodies are excluded.
     * `[:exagent, :tool, :stop]` — `:duration` is in native time units.
       Metadata includes `:agent`, `:run_id`, the declared `:tool_name` (or
       `"unknown_tool"`), the invocation's opaque `:call_ref`, the

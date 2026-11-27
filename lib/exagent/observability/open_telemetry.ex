@@ -29,6 +29,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
   | `chat {gen_ai.request.model}` | client | `operation.name`, `provider.name`, `request.model`, `request.stream`, `response.model`, `response.finish_reasons`, `conversation.compacted`, `usage.input_tokens`, `usage.output_tokens`, `usage.cache_read.input_tokens`, `usage.cache_write.input_tokens`, `usage.reasoning.output_tokens` |
   | `embeddings {gen_ai.request.model}` | client | `operation.name`, `provider.name`, `request.model`, `request.encoding_formats`, `embeddings.dimension.count`, `usage.input_tokens` |
   | `exagent.rerank {gen_ai.request.model}` | client | `provider.name`, `request.model` |
+  | `exagent.media.{operation} {gen_ai.request.model}` | client | `provider.name`, `request.model` |
   | `execute_tool {gen_ai.tool.name}` | internal | `operation.name`, `tool.name`, `tool.type` (`function`), `agent.name` |
   | `plan {gen_ai.agent.name}` | internal | `operation.name`, `agent.name` |
   | `search_memory`, `create_memory`, `upsert_memory`, `update_memory`, `delete_memory` | client | `operation.name`, `memory.record.count` when known |
@@ -167,7 +168,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
   @type t :: %__MODULE__{}
   @key {__MODULE__, :configuration}
   @model_key {__MODULE__, :model_span}
-  @model_kinds [:model, :embeddings, :rerank]
+  @model_kinds [:model, :embeddings, :rerank, :media]
   @logger_keys [:otel_trace_id, :otel_span_id, :otel_trace_flags]
   @profile "exagent.gen_ai.v3"
   # open-telemetry/semantic-conventions-genai v0.1.0
@@ -623,6 +624,13 @@ defmodule ExAgent.Observability.OpenTelemetry do
   defp span_name(:rerank, attrs),
     do: semconv_name("exagent.rerank", attrs["gen_ai.request.model"])
 
+  defp span_name(:media, attrs),
+    do:
+      semconv_name(
+        "exagent.media." <> attrs["exagent.media.operation"],
+        attrs["gen_ai.request.model"]
+      )
+
   defp span_name(:tool, attrs), do: semconv_name("execute_tool", attrs["gen_ai.tool.name"])
   defp span_name(:plan, attrs), do: semconv_name("plan", attrs["gen_ai.agent.name"])
   defp span_name(:memory, attrs), do: attrs["gen_ai.operation.name"]
@@ -900,6 +908,26 @@ defmodule ExAgent.Observability.OpenTelemetry do
             "exagent.usage.output_tokens" => counts[:output_tokens],
             "exagent.usage.rerank_search_units" =>
               get_in(usage.units, ["rerank_search_units", "value"])
+          })
+        )
+
+      :media ->
+        attrs =
+          Enum.reduce(usage.units, attrs, fn {unit, evidence}, acc ->
+            key = "exagent.usage." <> unit
+
+            Map.merge(acc, %{
+              key => evidence["value"],
+              (key <> ".availability") => evidence["availability"],
+              (key <> ".quality") => evidence["quality"]
+            })
+          end)
+
+        attributes(
+          operation,
+          Map.merge(attrs, %{
+            "exagent.usage.input_tokens" => counts[:input_tokens],
+            "exagent.usage.output_tokens" => counts[:output_tokens]
           })
         )
     end

@@ -267,6 +267,142 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
   def embedding_event([:exagent, :embeddings, :request, stage], measurements, metadata, owner),
     do: send(owner, {:embedding_event, stage, measurements, metadata})
 
+  test "media inherits tracing in tools and reports qualified usage without content", %{
+    tracing: tracing
+  } do
+    alias ExAgent.{Media, Test.MCPHTTPServer, Tool.ResultStore}
+
+    server =
+      start_supervised!(
+        {MCPHTTPServer,
+         owner: self(),
+         handler: fn
+           %{path: "/audio/speech"} ->
+             {200, [{"content-type", "audio/wav"}], @secret}
+
+           %{path: "/audio/transcriptions"} ->
+             {503, [{"content-type", "application/json"}], Jason.encode!(%{error: @secret})}
+         end}
+      )
+
+    url = String.replace_suffix(MCPHTTPServer.url(server), "/mcp", "")
+    handler = {__MODULE__, make_ref()}
+
+    :ok =
+      :telemetry.attach_many(
+        handler,
+        [[:exagent, :media, :request, :start], [:exagent, :media, :request, :stop]],
+        &__MODULE__.media_event/4,
+        self()
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+    :ok = ExAgent.Observability.ReqLLM.attach()
+    on_exit(fn -> ExAgent.Observability.ReqLLM.detach() end)
+
+    store = {ResultStore.ETS, start_supervised!({ResultStore.ETS, []})}
+    opts = [req_llm: [api_key: @secret, base_url: url]]
+
+    tools =
+      Media.tools(
+        result_store: store,
+        speak: [model: "openai:tts-1", price_per_unit_cents: 0.125] ++ opts
+      )
+
+    agent =
+      ExAgent.new(
+        observability: tracing,
+        model: %TestModel{
+          script: [{:tool_calls, [call("media_speak", "speak", %{"text" => @secret})]}, "done"]
+        },
+        tools: tools
+      )
+
+    assert {:ok, %{run_id: run_id}} = ExAgent.run(agent, @secret)
+
+    assert {:error, %{reason: :result_unconfirmed, status: 503}} =
+             Media.transcribe(
+               "openai:whisper-1",
+               {:binary, @secret, "audio/wav"},
+               [observability: tracing] ++ opts
+             )
+
+    assert_received {:media_event, :start, %{system_time: _},
+                     %{
+                       operation: "speak",
+                       run_id: ^run_id,
+                       call_ref: "call_v2_" <> _,
+                       telemetry_span_context: speech_id
+                     }}
+
+    chars = String.length(@secret)
+
+    assert_received {:media_event, :stop, %{duration: _, input_characters: ^chars} = measured,
+                     %{
+                       telemetry_span_context: ^speech_id,
+                       outcome: :succeeded,
+                       usage_status: :partial,
+                       cost_status: :known,
+                       cost_quality: "estimated",
+                       cost_cents: cents,
+                       usage_units: %{
+                         "input_characters" => %{"quality" => "measured", "value" => ^chars}
+                       }
+                     } = accounted}
+
+    assert cents == chars * 0.125
+    assert Map.keys(measured) |> Enum.sort() == [:duration, :input_characters]
+    refute :erlang.term_to_binary(accounted) =~ @secret
+
+    assert_received {:media_event, :start, _,
+                     %{operation: "transcribe", telemetry_span_context: transcription_id}}
+
+    assert_received {:media_event, :stop, %{duration: _} = measurements,
+                     %{
+                       telemetry_span_context: ^transcription_id,
+                       outcome: :failed,
+                       reason: :result_unconfirmed,
+                       http_status: 503,
+                       usage_status: :unknown,
+                       cost_status: :unknown,
+                       usage_units: %{
+                         "audio_input_milliseconds" => %{
+                           "availability" => "unavailable",
+                           "value" => nil
+                         }
+                       }
+                     } = failed}
+
+    assert Map.keys(measurements) == [:duration]
+    refute Map.has_key?(failed, :cost_cents)
+    refute :erlang.term_to_binary(failed) =~ @secret
+
+    spans = collect(6)
+    assert [tool] = kind(spans, :tool)
+    assert [speech, transcription] = Enum.sort_by(kind(spans, :media), & &1.name)
+    assert speech.kind == :client and transcription.kind == :client
+    assert speech.name == "exagent.media.speak tts-1"
+    assert speech.parent_id == tool.id
+    assert speech.attrs["exagent.request_id"] == speech_id
+    assert speech.attrs["exagent.usage.input_characters"] == chars
+    assert speech.attrs["exagent.usage.input_characters.quality"] == "measured"
+    assert speech.attrs["exagent.cost.cents"] == cents
+    assert transcription.attrs["exagent.request_id"] == transcription_id
+    assert transcription.attrs["http.response.status_code"] == 503
+    assert transcription.attrs["error.type"] == "result_unconfirmed"
+
+    assert transcription.attrs["exagent.usage.audio_input_milliseconds.availability"] ==
+             "unavailable"
+
+    refute Map.has_key?(transcription.attrs, "exagent.usage.audio_input_milliseconds")
+    refute Map.has_key?(transcription.attrs, "exagent.cost.cents")
+    refute :erlang.term_to_binary(spans) =~ @secret
+    refute_receive {:otel_batch, _, _}, 50
+  end
+
+  def media_event([:exagent, :media, :request, stage], measurements, metadata, owner),
+    do: send(owner, {:media_event, stage, measurements, metadata})
+
   test "exports a returned service tier only on the opt-in model span", %{tracer: tracer} do
     assert_raise ArgumentError, ~r/service_tier/, fn ->
       OpenTelemetry.new(service_tier: "true")

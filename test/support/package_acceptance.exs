@@ -267,7 +267,7 @@ defmodule PackageAcceptance.Runner do
       priv/templates/exagent.gen.live/chat_test.eex
       examples/continuation_job.exs examples/continuation_integrations/job_dispatch.ex
       examples/coordination_workflows.exs examples/durable_approval.livemd
-      examples/external_retrieval.exs examples/observability.exs
+      examples/external_retrieval.exs examples/media.exs examples/observability.exs
       examples/otlp_transport/collector.py examples/otlp_transport/isolated_exporter.ex
       examples/supervised_approval.exs
     )

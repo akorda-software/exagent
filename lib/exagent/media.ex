@@ -17,6 +17,8 @@ defmodule ExAgent.Media do
   A matching TPM bucket also needs `:estimated_tokens`, a positive
   host reservation retained for the quota window. Usage represents separate
   evidence and never reports the reservation as measured tokens.
+  Media tools use the run's limiter when present. HTTP 429 cools down the
+  selected bucket using a positive provider hint or one second by default.
 
   Use `:spend_budget` to reserve cents before a stock request. Media tools
   inherit the run's shared account, which takes precedence over a tool's
@@ -27,6 +29,9 @@ defmodule ExAgent.Media do
 
   Each operation makes one stock request with retries disabled. Tool execution
   uses the run's existing permission, deadline, and continuation boundaries.
+  A lost response or HTTP 5xx leaves the effect unconfirmed. Admitted calls
+  emit `[:exagent, :media, :request, :start | :stop]` events. Pass
+  `:observability` for native OpenTelemetry or inherit it in tools.
   """
 
   alias ExAgent.{CallTimeout, Model, Options, Run, Tool}
@@ -202,14 +207,17 @@ defmodule ExAgent.Media do
 
   defp execute(config, input, deadline, ctx) do
     operation = config.operation
-    scope = ctx && ctx.execution_scope
-    agent = ctx && ctx.agent_name
+
+    observation = %{
+      family: :media,
+      kind: :media,
+      operation: operation,
+      attributes: %{"exagent.media.operation" => Atom.to_string(operation)}
+    }
 
     with {:ok, input} <- input(config, input) do
-      request_id = (ctx && ctx.call_ref) || Run.new_id("media")
-
-      BufferedRequest.execute(config, deadline, scope, request_id, agent, fn
-        _deadline, timeout -> dispatch(config, input, timeout)
+      BufferedRequest.execute(config, deadline, ctx, observation, fn admitted, timeout ->
+        dispatch(admitted, input, timeout)
       end)
     end
     |> case do
@@ -221,24 +229,26 @@ defmodule ExAgent.Media do
 
   defp dispatch(config, input, timeout) do
     operation = config.operation
-    opts = Keyword.put(config.req_llm, :total_timeout, timeout)
 
-    case stock(operation, config.model, input, opts) do
-      {:ok, result} ->
-        case Result.project(operation, result, input, config) do
-          {:ok, result} -> {:ok, %{result | usage: price(result.usage, config)}}
-          {:error, reason, usage} -> error(operation, reason, price(usage, config))
-        end
+    {reply, cooldown} =
+      BufferedRequest.run_stock(config, timeout, &stock(operation, config.model, input, &1))
 
-      {:error, reason} ->
-        stock_error(operation, reason)
-    end
+    result =
+      case reply do
+        {:ok, result} ->
+          case Result.project(operation, result, input, config) do
+            {:ok, result} -> {:ok, %{result | usage: price(result.usage, config)}}
+            {:error, reason, usage} -> error(operation, reason, price(usage, config))
+          end
+
+        {:error, reason} ->
+          {reason, status} = BufferedRequest.stock_error(reason)
+          error(operation, reason, nil, status)
+      end
+
+    {result, cooldown}
   rescue
-    e in [ReqLLM.Error.Invalid.Parameter, ReqLLM.Error.Invalid.Capability] ->
-      stock_error(config.operation, e)
-
-    _ ->
-      error(config.operation, :result_unconfirmed)
+    _ -> {error(config.operation, :result_unconfirmed), nil}
   end
 
   defp price(usage, %{price_per_unit_cents: nil}), do: usage
@@ -259,25 +269,6 @@ defmodule ExAgent.Media do
 
   defp stock(:ocr, model, {:binary, data, mime}, opts),
     do: ReqLLM.ocr(model, data, [document_type: mime, include_images: false] ++ opts)
-
-  defp stock_error(operation, %ReqLLM.Error.API.Request{status: status})
-       when status in 400..499 and status != 408,
-       do: error(operation, :provider_rejected, nil, status)
-
-  defp stock_error(operation, %ReqLLM.Error.API.Response{}),
-    do: error(operation, :invalid_response)
-
-  defp stock_error(operation, %ReqLLM.Error.Invalid.Capability{}),
-    do: error(operation, :unsupported_model)
-
-  defp stock_error(operation, %ReqLLM.Error.Invalid.Parameter{}),
-    do: error(operation, :invalid_provider_options)
-
-  defp stock_error(operation, %ReqLLM.Error.API.Request{status: status})
-       when is_integer(status) and status > 0,
-       do: error(operation, :result_unconfirmed, nil, status)
-
-  defp stock_error(operation, _), do: error(operation, :result_unconfirmed)
 
   defp admission_error(operation, :result_unconfirmed),
     do: error(operation, :quota_admission_unconfirmed)

@@ -826,6 +826,24 @@ An absent or stopped metric SDK drops measurements. No instrument cache survives
 SDK restart. The native input/output histograms can record evidenced zeros.
 The stock metric callback lacks availability evidence for normalized zeros.
 
+### Media requests
+
+`Media` emits `[:exagent, :media, :request, :start]` after admission.
+`:stop` reports the returned outcome and duration in native time units.
+Join the event's `telemetry_span_context` to `exagent.request_id` on the
+`exagent.media.{operation} {gen_ai.request.model}` client span. Tools
+inherit tracing from the run. A cancelled owner closes its native span
+through the span watcher.
+
+Stop events measure available tokens and media units and carry
+`usage_units` with each unit's availability and quality. Span attributes
+under `exagent.usage` carry the same media unit evidence. An unavailable
+quantity has no numeric measurement. The estimate and its coverage
+appear separately in `cost_status`, `cost_quality` and `cost_cents` on
+Telemetry and under `exagent.cost` on the span. These signals exclude
+prompts, transcripts, media bytes, result URLs, credentials and provider
+error bodies.
+
 ### Tracking maintenance
 
 ReqLLM keeps in-flight tracking entries. A worker dying without a terminal event

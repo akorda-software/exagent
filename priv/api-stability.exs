@@ -2154,6 +2154,8 @@
          {[:exagent, :job, :stop], :stable},
          {[:exagent, :judge, :verdict], :stable},
          {[:exagent, :mcp, :catalogue, :drift], :candidate},
+         {[:exagent, :media, :request, :start], :candidate},
+         {[:exagent, :media, :request, :stop], :candidate},
          {[:exagent, :memory, :command], :stable},
          {[:exagent, :model, :attempt, :start], :stable},
          {[:exagent, :model, :attempt, :stop], :stable},

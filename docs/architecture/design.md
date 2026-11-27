@@ -184,7 +184,7 @@ excepciones de API candidata cubiertas por esta garantía.
 | Presupuesto compartido | — | `UsageLimits.Budget`, `UsageLimits.Budget.Adapter`, `UsageLimits.Budget.ETS`, `UsageLimits.Budget.Postgres`, `UsageLimits.WrapUp` |
 | Tools y extensiones | `Tool`, `Tools`, `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest` | `Guardrail`, `Judge`, `Judge.Approval`, `Permissions.decide/3`, `Permissions.match_rule/3`, `Tool.Advisor`, `Tool.CodeMode`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore`, `Tool.ResultStore.ETS`, `Tool.ResultStore.Postgres`, `Tools.deftool/3` |
 | Clasificación | — | `Verdict`, `Classifier`, `Classifier.Error`, `Classifier.NxServing`, `Classifier.ReqLLM`, `Classifier.Result` |
-| Media | — | `Media`, `Media.Error`, `Media.Image`, `Media.Images`, `Media.OCR`, `Media.Speech`, `Media.Transcription` |
+| Media | — | `Media`, `Media.Error`, `Media.Images`, `Media.OCR`, `Media.Speech`, `Media.Transcription` |
 | Embeddings y rerank | — | `Embeddings`, `Embeddings.Embedding`, `Embeddings.Reranking`, `Embeddings.Error` |
 | Runtime y eventos | `Server`, `Server.Snapshot`, `AgentSupervisor`, `Conversations`, `Conversations.Registry`, `Runtime`, `PubSub`, `PubSub.Local`, `PubSub.None`, `PubSub.Phoenix`, `Event`, `Telemetry` | `Steering`, `Server.steer_run/3`, `Conversations.fork/3`, `Conversations.discard_fork/2`, `Server.regenerate/2`, `Server.regeneration_target/2`, eventos `:child_run_stopped` y `:job_started` |
 | Chat y transportes | — | `Chat`, `Chat.Reader`, `Chat.SSE`, `Chat.AISDK`, `Chat.AGUI`, `Chat.AGUI.Input`, `Chat.InputForm` |
@@ -1395,10 +1395,11 @@ a ReqLLM stock. El host selecciona modelo y opciones. Transcripción y OCR leen 
 con MIME. Voz e imagen reciben texto. El plazo incluye admisión de cuota
 y despacho. Un bucket TPM requiere una reserva explícita de tokens. Al
 liquidar se conserva la reserva de cuota sin convertirla en uso observado.
-  Los límites de salida se aplican tras el decodificador stock.
+Los límites de salida se aplican tras el decodificador stock.
 Voz finaliza longitudes abiertas de un WAV RIFF reconocible antes de
 entregar los bytes o guardarlos por referencia. Una duración de cero del
 resultado público de stock se conserva como medida normalizada.
+Las imágenes son mapas con bytes o URL dentro de `Media.Images`.
 
 `Usage.units` contiene hasta seis claves fijas. Los tiempos se guardan
 como milisegundos enteros. Cada entrada lleva valor, cobertura y
@@ -1415,8 +1416,19 @@ cobertura completa de tokens. El precio conserva su estado independiente.
 de tools. El host autoriza el acceso a la entrada por referencia. Un
 resultado queda en `Tool.ResultStore` con el ID del run. El historial
 recibe un puntero y el ledger recibe el uso. Un desenlace incierto abre la
-reconciliación normal de C7. `Media.preprocess_audio/4` transforma las
-partes de audio en texto de usuario antes de que el host despache el turno.
+reconciliación normal de C7. Media y Embeddings comparten admisión y
+guardia de petición. ReqLLM recibe `total_timeout: :infinity` para ejecutar
+en el worker que controla ExAgent. El transporte local termina cuando
+el dueño cancela. Un fallo de transporte tras iniciar el despacho y un 5xx
+conservan la incertidumbre sobre el efecto. Un 429 activa el cooldown del
+bucket que admitió la petición. Se usa el mayor hint positivo disponible,
+con un segundo de valor por defecto. El paso de respuesta de Req conserva
+solo la duración cuando stock omite las cabeceras del error público.
+
+Las peticiones admitidas de Media tienen Telemetry y un span cliente
+con metadatos acotados, unidades y coste cualificados. La tool hereda
+la configuración de cuota y trazas del run. `Media.preprocess_audio/4`
+transforma las partes de audio en texto de usuario antes de que el host despache el turno.
 Con un modelo que admite audio conserva las partes.
 
 G3 cualificó Whisper, TTS-1, GPT-Image-2 y los archivos alojados de
@@ -1445,7 +1457,8 @@ subtotal. La reserva TPM conserva la estimación del host en su propia ventana.
 Las tools heredan cuota y presupuesto del run y retornan referencias de
 `Tool.ResultStore`. La ejecución sigue el contrato de una tool de escritura
 por su posible cargo. C7 conserva el resultado confirmado y su uso. Un
-desenlace ambiguo requiere conciliación. La cuenta de peticiones del run
+desenlace ambiguo requiere conciliación. Un 429 aplica el cooldown de la
+admisión compartida con Media. La cuenta de peticiones del run
 sigue la semántica de inferencia del agente. El despacho interno tiene
 su propia pareja Telemetry y un span OTel cliente. Embeddings usa GenAI
 v0.1.0. Rerank usa el nombre `exagent.rerank` y atributos sin contenido.
@@ -4109,6 +4122,34 @@ Reabrir uno exige una entrada en el registro de decisiones.
   restauran la bandeja y leen borradores antes del terminal. El
   cliente oficial `ai@7.0.183` procesa once secuencias, con replay,
   tools simultáneas, guardas y decisiones C7.
+
+### 2026-11-27 — Peticiones Media supervisadas y cooldown de operaciones buffered (ola 36)
+
+- **Problema.** Un plazo finito dentro de ReqLLM podía dejar una task de Media
+  activa al abortar la tool. Media omitía la cuota heredada y podía tratar
+  un `API.Response` 5xx como un fallo confirmado. Los 429 de Media y
+  Embeddings carecían de cooldown.
+- **Decisión.** Compartir la petición supervisada, la admisión y la
+  clasificación de errores entre ambas APIs. Tomar el hint de 429 en el
+  paso público de respuesta de Req y liquidarlo junto con la cuota. Media
+  usa Telemetry y spans cliente con unidades y coste cualificados. La
+  supervisión conserva el estado incierto cuando el proveedor pudo aceptar
+  el envío.
+- **Alternativas.** Un mapa tipado expresa las dos formas de una imagen,
+  bytes o URL, y mantiene los campos que el host ya usa. Un struct por
+  ítem requería que el host dependiera de otra identidad pública.
+- **Impacto.** La configuración de cuota del run tiene precedencia en
+  tools. Los 5xx ambiguos requieren reconciliación. Los ítems de
+  `Media.Images` son mapas con el tipo `Media.Images.image()`.
+  Las cuatro estructuras de resultado conservan su identidad y la forma
+  JSON de los artefactos sigue en la versión 1.
+- **Evidencia.** Regresiones de aborto, cuota heredada, 429 con y sin hint,
+  C7 incierto en 5xx y transporte, y spans sin contenido. La guía ejecuta las
+  tres tools sobre fixtures usando `Models.Test`.
+  G3 obtuvo un PNG 1024 × 1024 y una transcripción de 1,57 s de OpenAI.
+  La cualificación queda parcial por el cotejo de frase del arnés y el
+  coste de imagen desconocido.
+  [Migración](../guides/migration.md#update-media-calls-from-earlier-30-candidates)
 
 ### 2026-11-27 — Reversión generada y validación de configuración (ola 35)
 

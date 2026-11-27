@@ -537,6 +537,8 @@ image generation and text OCR. It returns a typed result with `usage`.
 For transcription and OCR, pass `{:binary, bytes, mime}` or
 `{:base64, encoded, mime}` from an authorized source. Speech and image
 generation take UTF-8 text. OCR returns markdown and indexed pages.
+Image items are maps with `:data`, `:media_type` and `:url`. Inline images
+have bytes and a MIME type. Hosted images have a provider URL.
 [ReqLLM API](https://req-llm.hexdocs.pm/ReqLLM.html)
 
 ```elixir
@@ -559,6 +561,9 @@ segments, images or pages are bounded per call. The provider can allocate
 memory before stock decoding returns. A limiter shares RPM and concurrency.
 When its bucket uses TPM, pass a positive `estimated_tokens:` reservation.
 The quota window retains that estimate even when observed tokens are absent.
+HTTP 429 cools down the selected bucket for the provider's positive
+`Retry-After` or for one second when a positive hint is unavailable.
+The current request returns `%Media.Error{reason: :provider_rejected, status: 429}`.
 
 `Usage.units` uses integer milliseconds for input and output audio.
 Transcription duration from stock is normalized because stock can infer it
@@ -595,6 +600,27 @@ image bytes in the fetched version 1 JSON envelope are Base64. The host's
 store policy governs access, capacity and TTL. For `transcribe:` or `ocr:`,
 supply `resolve_input: fn ctx, ref -> ... end` to resolve an authorized reference.
 
+Media tools inherit the run's rate limiter, spend account and tracing.
+The limiter and account configured on the tool serve as fallbacks. A tool
+cancellation or deadline stops the local request worker. A provider may
+already have accepted the request. On HTTP 5xx or an ambiguous transport
+failure, direct calls return `:result_unconfirmed`. Durable tools record
+an unknown effect for explicit reconciliation.
+[Reconcile an unknown effect](durability-and-approvals.md#reconcile-an-effect)
+
+Pass `observability: OpenTelemetry.new()` to trace direct calls through the
+host's SDK. Media Telemetry and client spans report qualified use and cost
+with media content and raw provider errors excluded.
+[Media request traces](observability.md#media-requests)
+
+Run the offline example from the source checkout. `Models.Test` calls the
+image, speech and transcription tools against Req fixtures. The example
+fetches the three results by run ID and prints their qualified usage.
+
+```bash
+EXAGENT_OFFLINE=1 MIX_ENV=test mix run examples/media.exs
+```
+
 Before starting a run with a target that lacks audio input, call
 `Media.preprocess_audio(target, parts, transcription_model, opts)`. Use the
 returned user prompt and account for the returned usage in the host. Original
@@ -625,10 +651,8 @@ small synthetic inputs.
 | OpenAI `gpt-image-2` | One low-quality 1024 × 1024 PNG decoded successfully. Usage reported one measured output image and a stock estimate of US$0.00596. |
 | Anthropic Messages `claude-haiku-5-5` | Read a hosted PDF, plain-text file and PNG in buffered and streamed C7 runs. Both resumed with the same three file IDs and one approved tool effect. All three uploads were deleted. |
 
-TTS-1 can return a WAV with open-ended RIFF and data lengths. Media
-preserves the provider's bytes. A strict file decoder needs the lengths
-filled in by the host. The runner retains the original and decodes a
-copy with finalized lengths.
+TTS-1 returned open-ended RIFF and data lengths in that run. The runner
+retained the original WAV and decoded a copy with finalized lengths.
 
 Vertex Mistral OCR (`google_vertex:mistral-ocr-2505`) has loopback evidence.
 Live verification needs credentials for a regional Google Cloud project
@@ -673,6 +697,8 @@ the query and all documents. The item limit defaults to 64 and can be
 raised to 1,000. Byte limits apply to decoded results and serialized tool
 artifacts. Providers can allocate response bytes during decoding. Provide
 `:estimated_tokens` when the selected rate limiter bucket uses TPM.
+HTTP 429 cools down the selected bucket for the provider's positive
+`Retry-After` or for one second when a positive hint is unavailable.
 
 Usage preserves observable tokens and rerank search units. Missing values
 stay nil. Embeddings accepts `:price_per_token_cents` to price reported

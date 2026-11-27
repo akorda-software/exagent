@@ -3333,6 +3333,20 @@ MIME. Keep the file available to the credentials for the original run
 and its resumes.
 [Media and file references](models-and-limits.md#run-bounded-media-operations)
 
+### Update media calls from earlier 3.0 candidates
+
+Match image items as `%{data: bytes, media_type: mime, url: nil}` or
+`%{data: nil, media_type: mime, url: url}` within `Media.Images`. The item
+type is `Media.Images.image()`. Stored version 1 media references keep
+their JSON keys and Base64 encoding.
+
+Media tools use the run's configured rate limiter when present. Check the
+shared bucket if the operation is newly subject to RPM or TPM. Media and
+Embeddings report HTTP 429 as a provider rejection and apply the cooldown
+to later reservations. For Media, handle HTTP 5xx and ambiguous transport
+failures as `:result_unconfirmed` and reconcile the effect before issuing
+another request. [Media runtime](models-and-limits.md#run-bounded-media-operations)
+
 ### Adopt accounted embeddings and rerank
 
 Replace direct calls that need the tenant's shared quota or budget with

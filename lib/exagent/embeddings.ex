@@ -14,6 +14,8 @@ defmodule ExAgent.Embeddings do
   Use `:rate_limiter` for provider or model quota. A matching TPM bucket
   requires a positive host reservation in `:estimated_tokens`. The limiter
   retains that reservation, while the returned usage reflects stock evidence.
+  HTTP 429 cools down the selected bucket using a positive provider hint or
+  one second by default.
   Use `:spend_budget` to reserve cents. A request with a complete estimated
   price settles the reserve. Missing or partial prices keep the hold for
   reconciliation. Set `:price_per_token_cents` to price the input tokens
@@ -26,10 +28,8 @@ defmodule ExAgent.Embeddings do
   Pass `:observability` for native OTel or inherit it in tools.
   """
 
-  alias ExAgent.{CallTimeout, ExecutionScope, Options, Run, Telemetry, Tool, UsageCoverage}
+  alias ExAgent.{CallTimeout, Options, Run, Tool}
   alias ExAgent.Embeddings.{Config, Embedding, Error, Reranking, Result}
-  alias ExAgent.Message.Usage
-  alias ExAgent.Models.ReqLLMBuffered
   alias ExAgent.Observability.OpenTelemetry
   alias ExAgent.Run.BufferedRequest
   alias ExAgent.Tool.ResultStore
@@ -134,17 +134,20 @@ defmodule ExAgent.Embeddings do
 
   defp execute(config, value, deadline, ctx) do
     operation = config.operation
-    id = Run.new_id("embeddings")
-    scope = ctx && ctx.execution_scope
-    call_ref = ctx && ctx.call_ref
-    agent = ctx && ctx.agent_name
-    config = %{config | rate_limiter: rate_limiter(scope, config.rate_limiter)}
+    kind = if operation == :embed, do: :embeddings, else: :rerank
 
     with {:ok, input} <- input(config, value),
          :ok <- validate_model(config) do
-      BufferedRequest.execute(config, deadline, scope, call_ref || id, agent, fn deadline,
-                                                                                 _timeout ->
-        observe(config, input, deadline, id, ctx)
+      observation = %{
+        family: :embeddings,
+        kind: kind,
+        operation: kind,
+        metadata: %{input_items: input.count},
+        attributes: request_attributes(config)
+      }
+
+      BufferedRequest.execute(config, deadline, ctx, observation, fn admitted, timeout ->
+        dispatch(admitted, input, timeout)
       end)
     end
     |> case do
@@ -154,11 +157,6 @@ defmodule ExAgent.Embeddings do
       outcome -> outcome
     end
   end
-
-  defp rate_limiter(%ExecutionScope{admission: {limiter, _budget}}, fallback),
-    do: limiter || fallback
-
-  defp rate_limiter(_, fallback), do: fallback
 
   defp validate_model(config) do
     validator = if config.operation == :embed, do: ReqLLM.Embedding, else: ReqLLM.Rerank
@@ -204,75 +202,6 @@ defmodule ExAgent.Embeddings do
 
   defp text_bytes(_, _), do: {:error, :invalid_input}
 
-  defp observe(config, input, deadline, id, ctx) do
-    kind = if config.operation == :embed, do: :embeddings, else: :rerank
-    model = config.model
-
-    metadata = %{
-      operation: Atom.to_string(kind),
-      provider: OpenTelemetry.provider_name(model.provider) || "other",
-      model: OpenTelemetry.label(model.provider_model_id || model.id) || "other",
-      telemetry_span_context: id,
-      run_id: OpenTelemetry.label(ctx && ctx.run_id),
-      call_ref: OpenTelemetry.label(ctx && ctx.call_ref),
-      input_items: input.count
-    }
-
-    attrs =
-      %{
-        "gen_ai.provider.name" => metadata.provider,
-        "gen_ai.request.model" => metadata.model,
-        "exagent.request_id" => id,
-        "exagent.run_id" => metadata.run_id,
-        "exagent.call_ref" => metadata.call_ref
-      }
-      |> Map.merge(request_attributes(config))
-
-    span = OpenTelemetry.start(OpenTelemetry.configuration(config.observability, []), kind, attrs)
-
-    OpenTelemetry.within(span, fn ->
-      start = System.monotonic_time()
-
-      Telemetry.execute(
-        [:embeddings, :request, :start],
-        %{system_time: System.system_time()},
-        metadata
-      )
-
-      result = dispatch(config, input, CallTimeout.remaining(deadline))
-      {_, %{usage: usage}} = result
-      coverage = UsageCoverage.project(usage)
-      measurements = measurements(usage, System.monotonic_time() - start)
-
-      outcome =
-        case result do
-          {:error, failure} ->
-            %{outcome: :failed, reason: failure.reason, http_status: failure.status}
-
-          {:ok, _} ->
-            %{outcome: :succeeded, reason: nil, http_status: nil}
-        end
-
-      metadata = metadata |> Map.merge(outcome) |> Map.merge(UsageCoverage.telemetry(coverage))
-      Telemetry.execute([:embeddings, :request, :stop], measurements, metadata)
-      OpenTelemetry.buffered_result(span, coverage)
-      OpenTelemetry.finish(span, if(outcome.reason, do: {:error, outcome.reason}, else: :ok))
-      result
-    end)
-  end
-
-  defp measurements(usage, duration) do
-    measurements = Map.put(Usage.available_measurements(usage), :duration, duration)
-
-    case usage.units["rerank_search_units"] do
-      %{"availability" => "available", "value" => value} ->
-        Map.put(measurements, :rerank_search_units, value)
-
-      _ ->
-        measurements
-    end
-  end
-
   defp request_attributes(config) do
     req = config.req_llm
 
@@ -316,33 +245,26 @@ defmodule ExAgent.Embeddings do
     end
   end
 
-  defp dispatch(config, _input, 0), do: error(config.operation, :deadline_exceeded)
-
   defp dispatch(config, input, timeout) do
-    # The host guard owns the worker and deadline through tool cancellation.
-    # A stock timeout would start a second, unlinked worker.
-    opts = Keyword.put(config.req_llm, :total_timeout, :infinity)
-    request = fn -> invoke_stock(config.operation, config.model, input, opts) end
+    operation = config.operation
 
-    case ReqLLMBuffered.run(request, timeout) do
-      {:ok, result} ->
-        case Result.project(config, result, input) do
-          {:ok, result} -> {:ok, result}
-          {:error, reason, usage} -> error(config.operation, reason, usage)
-        end
+    {reply, cooldown} =
+      BufferedRequest.run_stock(config, timeout, &stock(operation, config.model, input, &1))
 
-      {:error, reason} ->
-        stock_error(config.operation, reason)
-    end
-  catch
-    :throw, {:req_llm_adapter, _} -> error(config.operation, :result_unconfirmed)
-  end
+    result =
+      case reply do
+        {:ok, result} ->
+          case Result.project(config, result, input) do
+            {:ok, _} = result -> result
+            {:error, reason, usage} -> error(operation, reason, usage)
+          end
 
-  defp invoke_stock(operation, model, input, opts) do
-    stock(operation, model, input, opts)
-  rescue
-    reason in [ReqLLM.Error.Invalid.Parameter, ReqLLM.Error.Invalid.Capability] ->
-      {:error, reason}
+        {:error, reason} ->
+          {reason, status} = BufferedRequest.stock_error(reason)
+          error(operation, reason, nil, status)
+      end
+
+    {result, cooldown}
   end
 
   defp stock(:embed, model, input, opts),
@@ -353,39 +275,6 @@ defmodule ExAgent.Embeddings do
       model,
       [query: input.query, documents: input.documents, batch_size: input.count] ++ opts
     )
-  end
-
-  defp stock_error(operation, %ReqLLM.Error.Invalid.Capability{}),
-    do: error(operation, :unsupported_model)
-
-  defp stock_error(operation, %ReqLLM.Error.Invalid.Parameter{}),
-    do: error(operation, :invalid_provider_options)
-
-  defp stock_error(operation, %ReqLLM.Error.Unknown.Unknown{
-         error: %NimbleOptions.ValidationError{}
-       }),
-       do: error(operation, :invalid_provider_options)
-
-  defp stock_error(operation, %ReqLLM.Error.API.Request{status: status}),
-    do: status_error(operation, status)
-
-  defp stock_error(operation, %ReqLLM.Error.API.Response{status: nil}),
-    do: error(operation, :invalid_response)
-
-  defp stock_error(operation, %ReqLLM.Error.API.Response{status: status}),
-    do: status_error(operation, status)
-
-  defp stock_error(operation, _), do: error(operation, :result_unconfirmed)
-
-  defp status_error(operation, status) when status in 200..299,
-    do: error(operation, :invalid_response, nil, status)
-
-  defp status_error(operation, status) when status in 400..499 and status != 408,
-    do: error(operation, :provider_rejected, nil, status)
-
-  defp status_error(operation, status) do
-    status = if is_integer(status) and status in 100..599, do: status
-    error(operation, :result_unconfirmed, nil, status)
   end
 
   defp error(operation, reason, usage \\ nil, status \\ nil) do
