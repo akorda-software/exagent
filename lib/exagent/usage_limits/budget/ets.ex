@@ -1,9 +1,9 @@
 defmodule ExAgent.UsageLimits.Budget.ETS do
-  @moduledoc stability: :candidate
+  @moduledoc stability: :stable
   @moduledoc """
   A supervised local spend account with a read-only ETS balance.
 
-  **Stability — Candidate.**
+  **Stability — Stable.**
 
       {ExAgent.UsageLimits.Budget.ETS,
        name: MyApp.BudgetLedger, limit_cents: 500, window_ms: :timer.hours(24)}
@@ -20,7 +20,7 @@ defmodule ExAgent.UsageLimits.Budget.ETS do
   when full. Keeping the receipts preserves duplicate protection and
   idempotent settlement. Use PostgreSQL for durable accounts across replicas.
 
-  Opt into threshold events with `:thresholds`, a list of distinct whole
+  Opt into candidate threshold events with `:thresholds`, a list of distinct whole
   percentages from 1 to 100. A positive confirmed charge can trigger each
   reached threshold once per original window in this account.
   """
@@ -34,9 +34,12 @@ defmodule ExAgent.UsageLimits.Budget.ETS do
 
   @label "UsageLimits.Budget.ETS"
   @max_receipts 10_000
+  @required [:name, :limit_cents, :window_ms]
+  @options @required ++ [thresholds: [], max_receipts: @max_receipts]
   @unavailable {:error, {:accounting_unavailable, "cost", :budget_unavailable}}
   @unconfirmed {:error, :result_unconfirmed}
 
+  @doc validated_options: {@options, @required}, candidate_options: [:thresholds]
   @doc "Builds a child specification with an ID scoped to the account name."
   @spec child_spec(keyword()) :: Supervisor.child_spec()
   def child_spec(opts) do
@@ -44,6 +47,7 @@ defmodule ExAgent.UsageLimits.Budget.ETS do
     %{id: {__MODULE__, state.name}, start: {__MODULE__, :start_link, [opts]}, restart: :temporary}
   end
 
+  @doc validated_options: {@options, @required}, candidate_options: [:thresholds]
   @doc "Starts a linked local account. The owner and the table use the given name."
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
@@ -52,15 +56,7 @@ defmodule ExAgent.UsageLimits.Budget.ETS do
   end
 
   defp configure!(opts) do
-    required = [:name, :limit_cents, :window_ms]
-
-    opts =
-      Options.validate!(
-        opts,
-        @label,
-        required ++ [thresholds: [], max_receipts: @max_receipts],
-        required
-      )
+    opts = Options.validate!(opts, @label, @options, @required)
 
     name = Options.ets_name!([name: opts[:name]], __MODULE__)
     max_receipts = opts[:max_receipts]

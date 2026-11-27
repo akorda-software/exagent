@@ -12,7 +12,6 @@ defmodule ExAgent.Retention.Inventory do
 
   def list(store, opts) do
     label = "Retention.inventory"
-    opts = Cursor.options!(opts, label, id: nil, kind: :agent)
     {store, kind, id} = Subject.validate!(store, opts[:kind], opts[:id], label)
     store_key = store.store
     namespace = store.namespace

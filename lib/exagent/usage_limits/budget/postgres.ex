@@ -1,10 +1,10 @@
 if Code.ensure_loaded?(Ecto) do
   defmodule ExAgent.UsageLimits.Budget.Postgres do
-    @moduledoc stability: :candidate
+    @moduledoc stability: :stable, api_struct: :internal
     @moduledoc """
     A shared spend account on the host's PostgreSQL Ecto Repo.
 
-    **Stability — Candidate.**
+    **Stability — Stable.**
 
     Apply version 2 of `ExAgent.Migration` on the Repo's search path. Construct
     a handle per tenant with the same initial ceiling in cents and window length
@@ -31,7 +31,7 @@ if Code.ensure_loaded?(Ecto) do
     The schema retains closed receipts for idempotence. A host retention policy
     may purge old closed rows, ending that guarantee for the purged IDs.
 
-    Set `:thresholds` to distinct whole percentages such as `[80, 100]` on
+    Set the candidate `:thresholds` option to distinct whole percentages such as `[80, 100]` on
     each replica. After a confirmed positive charge, a background query can
     emit a threshold event for that charge's original window. It claims each
     reached threshold once in PostgreSQL, so replicas cannot emit duplicates.
@@ -49,6 +49,10 @@ if Code.ensure_loaded?(Ecto) do
     alias __MODULE__.Admission
 
     @label "UsageLimits.Budget.Postgres"
+    @new_required [:scope, :limit_cents, :window_ms]
+    @new_options @new_required ++ [thresholds: []]
+    @update_options [:limit_cents, timeout: CallTimeout.default()]
+    @page_options [limit: 100, after: nil, timeout: CallTimeout.default()]
     @unavailable {:error, {:accounting_unavailable, "cost", :budget_unavailable}}
     @unconfirmed {:error, :result_unconfirmed}
     @missing {:error, :budget_reservation_not_found}
@@ -68,7 +72,8 @@ if Code.ensure_loaded?(Ecto) do
             reserved_at: non_neg_integer()
           }
 
-    @typedoc "An open or closed receipt with its original window and admission labels."
+    @typedoc candidate_fields: [:labels]
+    @typedoc "An open or closed receipt with its original window and candidate admission labels."
     @type entry :: %{
             id: String.t(),
             request_id: String.t(),
@@ -79,11 +84,11 @@ if Code.ensure_loaded?(Ecto) do
             labels: Adapter.labels()
           }
 
+    @doc validated_options: {@new_options, @new_required}, candidate_options: [:thresholds]
     @doc "Builds a scoped handle with a positive limit and a fixed window in milliseconds."
     @spec new(module(), keyword()) :: t()
     def new(repo, opts) do
-      keys = [:scope, :limit_cents, :window_ms]
-      opts = Options.validate!(opts, @label, keys ++ [thresholds: []], keys)
+      opts = Options.validate!(opts, @label, @new_options, @new_required)
 
       Options.check!(
         is_atom(repo) and Code.ensure_loaded?(repo) and function_exported?(repo, :query, 3) and
@@ -111,6 +116,7 @@ if Code.ensure_loaded?(Ecto) do
     def in_transaction?(%__MODULE__{repo: repo}), do: repo.in_transaction?()
     def in_transaction?(_), do: false
 
+    @doc validated_options: {@update_options, [:limit_cents]}
     @doc """
     Update the ceiling of an existing account. The host authorizes the plan
     change and passes `:limit_cents` and optionally `:timeout` (5,000 ms by
@@ -129,10 +135,7 @@ if Code.ensure_loaded?(Ecto) do
     def update_limits(%__MODULE__{} = ledger, opts) do
       label = "#{@label}.update_limits"
 
-      opts =
-        Options.validate!(opts, label, [:limit_cents, timeout: CallTimeout.default()], [
-          :limit_cents
-        ])
+      opts = Options.validate!(opts, label, @update_options, [:limit_cents])
 
       limit = Budget.limit!(opts[:limit_cents], label)
       timeout = opts[:timeout]
@@ -264,6 +267,7 @@ if Code.ensure_loaded?(Ecto) do
 
     def balance(_, _), do: @unavailable
 
+    @doc validated_options: {@page_options, []}
     @doc """
     Lists this account's open and closed receipts in ascending reservation ID
     order. Pass the returned `:cursor` as `:after` for the next page. The
@@ -273,7 +277,8 @@ if Code.ensure_loaded?(Ecto) do
 
     Amounts are in cents. `held_cents` records the latest hold, including on
     a closed row. Only open rows (with `charged_cents: nil`) still hold that
-    amount against the account. Rows without attribution have empty labels.
+    amount against the account. The candidate `:labels` field is empty on
+    rows without attribution.
     Window starts and reservation timestamps are Unix milliseconds.
     The caller authorizes account selection.
     """
@@ -310,6 +315,7 @@ if Code.ensure_loaded?(Ecto) do
       }
     end
 
+    @doc validated_options: {@page_options, []}
     @doc """
     Lists pending reservations by ID within this account. Options include
     `:limit` (1–1,000, default 100), `:after` (the last page's final ID) and
@@ -323,8 +329,7 @@ if Code.ensure_loaded?(Ecto) do
     end
 
     defp page_opts!(opts, label) do
-      opts =
-        Options.validate!(opts, label, limit: 100, after: nil, timeout: CallTimeout.default())
+      opts = Options.validate!(opts, label, @page_options)
 
       Options.check!(opts[:limit] in 1..1_000, label, :limit, "an integer from 1 to 1,000")
 

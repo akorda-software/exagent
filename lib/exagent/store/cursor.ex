@@ -3,8 +3,11 @@ defmodule ExAgent.Store.Cursor do
 
   alias ExAgent.Options
 
+  @options [limit: 50, after: nil]
+  @moduledoc validated_option_keys: @options
+
   def options!(opts, label, filters \\ []) do
-    opts = Options.validate!(opts, label, [limit: 50, after: nil] ++ filters)
+    opts = Options.validate!(opts, label, @options ++ filters)
     Options.check!(is_integer(opts[:limit]) and opts[:limit] in 1..100, label, :limit, "1..100")
 
     Options.check!(

@@ -157,7 +157,9 @@ changelog. Los contratos públicos nuevos parten como candidatos.
 del checkout con sus dependencias opcionales. Se obtiene del BEAM y recoge
 funciones y macros públicas con sus aridades y avisos de deprecación, tipos por nombre y aridad,
 campos públicos con defaults y obligatoriedad, y firmas y opcionalidad de
-callbacks públicos. También recoge las opciones declaradas en los metadatos
+callbacks públicos. Los campos candidatos de mapas y recibos ordenados se
+declaran con `candidate_fields` en el tipo o la función que los devuelve.
+También recoge las opciones declaradas en los metadatos
 `validated_options` con las mismas listas de claves, defaults y requisitos que
 usan sus validadores. Los valores calculados durante una operación se
 comprueban en las pruebas funcionales. El inventario de Telemetry recoge los
@@ -181,19 +183,19 @@ excepciones de API candidata cubiertas por esta garantía.
 | Núcleo | `ExAgent`, `Result`, `RunContext`, `RunError`, `RunPaused`, `RequestError`, `ModelRetry`, `UsageLimits`, `CostGuard` | `Result.citations/1` |
 | Mensajes | `Message`, `Message.Request`, `Message.Response`, `Message.Usage`, `Message.Part`, `Message.Part.JobNotice`, `Message.Part.Retry`, `Message.Part.System`, `Message.Part.Text`, `Message.Part.Thinking`, `Message.Part.ToolCall`, `Message.Part.ToolReturn`, `Message.Part.User`. El historial y su códec JSON son portables y versionados. | `Message.Citation`, `Message.Citation.Range`, `Message.Part.User.file_reference/4`, `Message.Response.citations/1`, `Message.Usage.with_estimated_cost/2`, `Message.Usage.service_tier/1` |
 | Modelos y cuotas | `Model`, `ModelProfile`, `ModelSettings`, `ModelRequestParameters`, `Models.ReqLLM`, `Models.Fallback`, `Models.Test`, `RateLimiter`, `RateLimiter.Adapter`, `RateLimiter.Postgres`. Los perfiles ReqLLM tienen la cobertura indicada en la [guía de modelos](../guides/models-and-limits.md). | Opciones `:service_tier`, TTL de OpenAI y `:reasoning_summary` de Responses |
-| Presupuesto compartido | — | `UsageLimits.Budget`, `UsageLimits.Budget.Adapter`, `UsageLimits.Budget.ETS`, `UsageLimits.Budget.Postgres`, `UsageLimits.WrapUp` |
-| Tools y extensiones | `Tool`, `Tools`, `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest` | `Guardrail`, `Judge`, `Judge.Approval`, `Permissions.decide/3`, `Permissions.match_rule/3`, `Tool.Advisor`, `Tool.CodeMode`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore`, `Tool.ResultStore.ETS`, `Tool.ResultStore.Postgres`, `Tools.deftool/3` |
+| Presupuesto compartido | `UsageLimits.Budget`, `UsageLimits.Budget.Adapter`, `UsageLimits.Budget.ETS`, `UsageLimits.Budget.Postgres` | `UsageLimits.WrapUp` |
+| Tools y extensiones | `Tool`, `Tools`, `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest`, `Guardrail` | `Judge`, `Judge.Approval`, `Permissions.decide/3`, `Permissions.match_rule/3`, `Tool.Advisor`, `Tool.CodeMode`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore`, `Tool.ResultStore.ETS`, `Tool.ResultStore.Postgres`, `Tools.deftool/3` |
 | Clasificación | — | `Verdict`, `Classifier`, `Classifier.Error`, `Classifier.NxServing`, `Classifier.ReqLLM`, `Classifier.Result` |
 | Media | — | `Media`, `Media.Error`, `Media.Images`, `Media.OCR`, `Media.Speech`, `Media.Transcription` |
 | Embeddings y rerank | — | `Embeddings`, `Embeddings.Embedding`, `Embeddings.Reranking`, `Embeddings.Error` |
 | Runtime y eventos | `Server`, `Server.Snapshot`, `AgentSupervisor`, `Conversations`, `Conversations.Registry`, `Runtime`, `PubSub`, `PubSub.Local`, `PubSub.None`, `PubSub.Phoenix`, `Event`, `Telemetry` | `Steering`, `Server.steer_run/3`, `Conversations.fork/3`, `Conversations.discard_fork/2`, `Server.regenerate/2`, `Server.regeneration_target/2`, eventos `:child_run_stopped` y `:job_started` |
-| Chat y transportes | — | `Chat`, `Chat.Reader`, `Chat.SSE`, `Chat.AISDK`, `Chat.AGUI`, `Chat.AGUI.Input`, `Chat.InputForm` |
+| Chat y transportes | `Chat`, `Chat.Reader`, `Chat.InputForm` | `Chat.SSE`, `Chat.AISDK`, `Chat.AGUI`, `Chat.AGUI.Input` |
 | Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy`, `Session.TurnPolicy.Initiative`, `Session.TurnPolicy.RoundRobin`, `Session.TurnPolicy.SupervisorPolicy`, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
-| Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`, `Jobs.Durable.recovery/2`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Catalog`, `Store.ContractCase`, `Store.agent_key_in_namespace?/2`, `Store.retention_subject/3`, `Store.Postgres.check_recovery_schema/1`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Continuation.adopt/4`, `Continuation.census/2`, `Continuation.reconcile_tool/4`, `Jobs.Durable.definition/1`, `Jobs.Durable.delivery_queue/2`, `Retention` |
+| Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`, `Jobs.Durable.recovery/2`, `Catalog`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Continuation.adopt/4`, `Continuation.census/2`, `Continuation.reconcile_tool/4`, `Retention`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Store.ContractCase`, `Store.agent_key_in_namespace?/2`, `Store.retention_subject/3`, `Store.Postgres.check_recovery_schema/1`, `Jobs.Durable.definition/1`, `Jobs.Durable.delivery_queue/2` |
 | Contexto | `Memory`, `Memory.ETS`, `Memory.Postgres`, `Skill`, `Skills`, `Skills.Gate`, `Skills.Restore` | `Memory.erase_scope/2`, `Compaction`, `Compaction.Summary`, `Compaction.Memo`, `Compaction.ClearToolResults`, `Plan`, `Workspace`, `Workspace.Backend`, `Workspace.Directory`, `Workspace.Memory`, `Workspace.Results`, `Workspace.Scratch` |
 | MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `MCP.Client.Tasks`, `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory`, `MCP.OAuth`, `:mrtr_approval`, `{:input, responses}`, `:mcp_input_required`, `supply_result/4`, `MCP.Client.snapshot/1`, `MCP.Snapshot` de supply_result |
 | Pruebas y evaluación | `Eval.Online` con su cola local | `Case`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Online.Durable`, `Eval.Report`, `Eval.Result`, `Eval.Scenario`, `Eval.Suite`, `Fixture`, `Testing`, `Eval.Simulator` |
-| Observabilidad | `Observability.BoundedProcessor` | `Observability.OpenTelemetry`, `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
+| Observabilidad | `Observability.BoundedProcessor`, `Observability.OpenTelemetry` | `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
 | Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval`, `mix exagent.catalog.lock`, `mix exagent.mcp.lock` |
 | Paquetes del checkout | — | `KinoExAgent` y `ExAgentAsh` |
 | Evolución del Store | `Migration` | `Store.format_level/1`, `Store.finalize_format/2`, `mix exagent.upgrade` |
@@ -201,24 +203,27 @@ excepciones de API candidata cubiertas por esta garantía.
 
 Variantes candidatas dentro de contratos estables:
 
-- **Retención por sujeto.** `Retention.erase/3`, `Retention.inventory/2` y
-  `Eval.Online.Durable.erase_run/2` son candidatos. El callback
-  `Store.retention_subject/3` recibe la clave con su tipo. Las opciones de
-  Doctor `:files_api` y `:stored_responses` y sus avisos son candidatos.
+- **Retención por sujeto.** El borrado y el inventario son estables. La
+  opción `:eval`, el campo `:follow_ups` del recibo, el inventario de
+  bifurcaciones, entradas, timers y seguimientos, y el callback de Store
+  que recibe la clave con su tipo son candidatos. También lo son las opciones
+  de Doctor `:files_api` y `:stored_responses` y sus avisos.
 
 | Contrato | Parte candidata |
 |---|---|
 | Tool y contexto | Los campos y opciones de `Tool` `effect`, `reconcile`, `reservation_cents` y `max_heap_bytes`, y el campo `mcp_input` del cliente MCP de julio. El retorno incierto con uso, `RunContext.call_ref` y la clave del primer despacho. |
 | Modelos y mensajes | `ModelProfile.reasoning_binding` y `file_references`, `Message.Response.citations` y `Message.Usage.units`. La continuación de un terminal de solo narración en Responses sigue pendiente de evidencia. |
 | Doctor | `--base-url`, `--service-tier` y el aviso `model.service_tier_retirement` para la retirada de niveles de servicio. |
-| Límites y gasto | Los overrides `:usage_limits` por llamada en el núcleo y Server. El límite local configurado en la definición y `{:usage_limit_exceeded, :budget_cents, cents}` son estables. La cuenta compartida `:spend_budget`, su forma con `{:retry_after_ms, wait}`, los diagnósticos de cuenta y los eventos bajo `[:exagent, :usage_limits, :budget]` son candidatos. |
+| Límites y gasto | Los overrides `:usage_limits` por llamada en el núcleo y Server. La integración `:spend_budget` en el agente, sus variantes de error de run y los eventos bajo `[:exagent, :usage_limits, :budget]` son candidatos. También lo son `:thresholds` en los adaptadores y la atribución `:labels` en la reserva y el recibo. |
 | Permisos | `args:` bajo `:rules`, con globs y comparadores `:command`, `:url` y `:path`. También `permission_rule` en la aprobación y su evento. Las reglas por nombre y `Permissions.decide/2` son estables. |
-| Catálogo y C7 | `:catalog` en `Server.start_link/1`, decisiones, Judge, conciliación de modelo, retry y `use Jobs.Durable`. Incluye el catálogo posicional de `ExAgent.resume/3` y `resume_stream/3`, las proyecciones y diagnósticos del binding y las variantes del retry de lectura o preflight de modelo. |
+| Catálogo y C7 | `:catalog` en `Server.start_link/1`, decisiones, Judge, conciliación de modelo, retry y `use Jobs.Durable`. Incluye el catálogo posicional de `ExAgent.resume/3` y `resume_stream/3`, las proyecciones y diagnósticos del binding y las variantes del retry de lectura o preflight de modelo. Las entradas de workflows y referencias de handoff conservan el nivel de esas integraciones. |
 | Catálogo MCP fijado | `:pinned`, `:on_drift` y `:connect_on_start` en `MCP.Client`, la comprobación de `reconnect/1`, el diagnóstico `:mcp_catalogue_drift`, su evento y `--check-mcp-lock` de Doctor. |
 
-| Pausas de entrada | `:on_input` en las opciones de run y `deferral_kind` en las diferidas del evento `:approval_requested`. |
-| Esperas temporizadas | El retorno `{:defer, meta, kind: :timer, wake_at: utc_ms}`, los errores `:timer_due` y `{:invalid_result, :input_not_supported}`, la proyección del plazo en eventos y `Jobs.Job.retry_at` para trabajos en espera. |
-| Seguimientos programados | `JobNotice.follow_up` y `:cancel_follow_ups` en `Server.abort/2`. |
+| Pausas de entrada | `:on_input` en las opciones de run, `deferral_kind` en el evento `:approval_requested` y la variante `:input` de la llamada diferida y su resumen en Chat. |
+| Esperas temporizadas | El retorno `{:defer, meta, kind: :timer, wake_at: utc_ms}`, los errores `:timer_due` y `{:invalid_result, :input_not_supported}`, la proyección del plazo en eventos, llamadas diferidas y Chat, la autorización `:wake_timer` y `Jobs.Job.retry_at` para trabajos en espera. |
+| Actividad de Chat | La proyección `:activities` de hijos y Jobs y la fila de seguimiento. |
+| Seguimientos programados | `JobNotice.follow_up`, `:cancel_follow_ups` en `Server.abort/2`, `:follow_ups` al iniciar Recovery y en el resultado de `sweep/2`, y la autorización `:deliver_follow_up`. |
+| OpenTelemetry | `:metrics` nativas, el atributo GenAI provisional `:service_tier` y los spans o atributos de integraciones candidatas como Embeddings, Plan, compactación y el puente de ReqLLM. La opción `:observability` del runtime conserva su nivel propio. |
 
 | Evolución del Store | Los diagnósticos de nivel de escritura y de lector, y las filas `store.migration` y `store.format` de Doctor. |
 
@@ -1574,6 +1579,8 @@ el aviso de `:fork_limit`. `Chat.AISDK`
 acepta la petición `regenerate-message` y codifica el nuevo run desde
 el dueño de la rama.
 
+Chat, Reader e InputForm forman la API estable que usa el chat generado.
+Un recibo de admisión confirma la solicitud que lleva su `request_id`.
 Chat proyecta las diferidas con `id`, `call_ref`, `tool` y `kind`.
 Una revisión autorizada vuelve a leer la bandeja para obtener la petición
 completa. `Chat.InputForm` proyecta formularios MCP planos después de pasarlos
@@ -2008,7 +2015,7 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     `[:exagent, :job, :start|:stop]`, `[:exagent, :judge, :verdict]` y `[:exagent, :memory, :command]`.
   - `[:exagent, :observability, :processor|:failure|:content_dropped]`.
   - `system_time` es Unix nativo; `duration` es monotónica nativa.
-- *OpenTelemetry (opt-in).* `OpenTelemetry.new(content:, redact:, max_content_bytes: 4096,
+- *OpenTelemetry (adaptador estable, opt-in).* `OpenTelemetry.new(content:, redact:, max_content_bytes: 4096,
   max_content_input_bytes: 65536, tracer:, metrics: false)` en la definición, el run,
   el Server o la Session (`false` lo desactiva).
   - Perfil `exagent.gen_ai.v3`, fijado a la etiqueta v0.1.0. Publica
@@ -2949,7 +2956,7 @@ la vigente obtiene el permiso de escritura.
 
 ### Borrado de una conversación por sujeto
 
-El host autoriza `Retention.erase/3` con el Store con ámbito y el ID lógico
+El host autoriza el borrado estable `Retention.erase/3` con el Store con ámbito y el ID lógico
 del sujeto. Puede ser un agente, una Session, una Composition o un Flow.
 Los workflows conservan su clave física C7 de agente. El runtime valida el
 tipo del registro antes de cerrar esa clave. Session usa su clave de
@@ -4163,6 +4170,36 @@ Reabrir uno exige una entrada en el registro de decisiones.
   La cualificación queda parcial por el cotejo de frase del arnés y el
   coste de imagen desconocido.
   [Migración](../guides/migration.md#update-media-calls-from-earlier-30-candidates)
+
+### 2026-11-27 — Estabilidad del bloque operativo (ola 36, U5)
+
+- **Problema.** El chat generado ya garantizaba en 3.x varias llamadas
+  candidatas. Operar el mismo sistema también exige poder recuperar y
+  conciliar C7, administrar el gasto, borrar sujetos y exportar trazas.
+- **Decisión.** Aplicar SemVer estable a los puntos de entrada cualificados
+  de §3 y mantener las extensiones candidatas en sus metadatos de campo,
+  opción, tipo o variante. Los almacenes de los structs opacos quedan fuera
+  del manifiesto.
+- **Impacto y migración.** Reutilizar referencias, cuentas y recibos.
+  `Chat.Reader.admission/5` verifica el ID de solicitud del recibo y responde
+  `:idempotency_conflict` ante una discrepancia. `Chat.InputForm.responses/3`
+  devuelve `:invalid_mcp_input` cuando recibe una proyección malformada.
+  La prueba de las plantillas conserva las dos llamadas de regeneración
+  candidatas. [Migración](../guides/migration.md#use-the-stable-operational-apis)
+
+| Contrato promovido | Adopción y calificación del backend |
+|---|---|
+| `Observability.OpenTelemetry` | `ADOPTION-w24` observó spans de intento y enlaces C7 en la app de dos nodos. Collector oficial 0.162.0 recibió spans con privacidad por defecto y probó fallos OTLP en `OTELCOL-REAL-w17` y en la calificación del perfil GenAI v0.1.0 de la ola 25. Langfuse y Opik tienen aceptación para los perfiles históricos de la [etapa 2.x](../archive/2026-v2-development/design-history.md). |
+| `Catalog` | `ADOPTION-w32` desplegó el candado y las definiciones exactas para varios tenants. `REPORT-catalog28-w28` y `REPORT-catalog29-w29` verificaron versiones, entrega de Oban y una ejecución por aprobación en PostgreSQL 17.4. |
+| `Chat` y `Chat.Reader` | `ADOPTION-w32` y `ADOPTION-w34` usaron el chat Phoenix generado con Oban y PostgreSQL 17.4. F1.4 ejercitó el chat generado con proveedores reales. La regresión en `101382b` cubre el terminal tras restaurar una página activa. [Calificación F1.4](../development/roadmap.md#estado) |
+| `Chat.InputForm` | `ADOPTION-w32` y `ADOPTION-w34` acreditan el consumidor LiveView generado. En esa aplicación de referencia, `REPORT-pauses30-w30` probó por separado la proyección revisada, su veto y la entrega de la respuesta por Oban con PostgreSQL 17.4. |
+| `Guardrail` | `ADOPTION-w18` restauró la política C7 en PostgreSQL 17.4 y conservó el efecto confirmado tras un veto. `ADOPTION-w26` ejercitó la ventana de stream. `REPORT-g3w28-w28` verificó entrega y veto con Luna SSE. |
+| `Continuation.DeferredCall` | `ADOPTION-w32` leyó la espera en la app y reanudó después de parar al dueño. `REPORT-pauses30-w30` verificó el formulario con Oban y PostgreSQL 17.4. Las pruebas de deferrals y borrado ejercitan la conciliación y retención de la llamada externa. |
+| `Continuation.Recovery` y `Continuation.Recovery.Policy` | `ADOPTION-w26` y `ADOPTION-w28` ensayaron recuperación y reentrega desde otra réplica. `REPORT-recovery27-w27` verificó políticas, autorización y pérdida de nodo con Lifeline y PostgreSQL 17.4 inline y segmentado. `REPORT-g3w28-w28` probó la pérdida del dueño tras el envío HTTPS, con un solo despacho. |
+| `Continuation.adopt/4` y `Continuation.census/2` | `ADOPTION-w28` reprodujo el problema al retirar una versión con trabajo guardado. `REPORT-catalog28-w28` probó la adopción autorizada en el chat generado con PostgreSQL y el censo sobre 2.000 cabeceras. `REPORT-catalog28merge-w28` repitió la matriz PostgreSQL 17.4 con caos de tres nodos. |
+| `Continuation.reconcile_tool/4` | `ADOPTION-w26` ensayó la escritura no confirmada en el host de soporte. `REPORT-adoptfix26-w27` corrigió el enlace del reconciliador y la matriz de `REPORT-recovery27-w27` comprobó el resultado conciliado y el wake en PostgreSQL 17.4. |
+| `UsageLimits.Budget`, `Budget.Adapter`, `Budget.ETS` y `Budget.Postgres` | `ADOPTION-w32` y `ADOPTION-w34` usaron el mismo contrato de adaptador y saldo por tenant con PostgreSQL 17.4. `REPORT-budget31-w31` verifica también el propietario ETS y sus recibos. `REPORT-g3w28-w28` cotejó la liquidación del adaptador SQL con el coste informado por OpenRouter. |
+| `Retention.erase/3` e `inventory/2` | `ADOPTION-w32` inventarió y borró una familia en PostgreSQL 17.4. `ADOPTION-w34` comprobó también la baja de seguimientos. `REPORT-erase30-w30` probó la matriz inline y segmentada, el cerco desde otra réplica y el borrado durante una petición real de Haiku con Files API. |
 
 ### 2026-11-27 — Reversión generada y validación de configuración (ola 35)
 

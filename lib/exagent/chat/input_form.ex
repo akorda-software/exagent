@@ -1,9 +1,9 @@
 defmodule ExAgent.Chat.InputForm do
-  @moduledoc stability: :candidate
+  @moduledoc stability: :stable
   @moduledoc """
   Present and answer a bounded flat MCP form on an authorized deferred call.
 
-  **Stability — Candidate.**
+  **Stability — Stable.**
 
   Load the call from the authorized Server and resolve the agent and tool
   for its saved definition. `present/2` runs the agent's tool-output guards
@@ -13,8 +13,9 @@ defmodule ExAgent.Chat.InputForm do
 
   `responses/3` takes submitted strings in nested maps keyed by decimal
   form and field positions (starting at zero). It parses primitive values,
-  checks the peer's schema and returns responses for
-  `ExAgent.Server.supply_result/4`. Keep the original call server-side.
+  checks the peer's schema and returns responses for the candidate MCP
+  form-supply variant of `ExAgent.Server.supply_result/4`. Keep the original
+  call server-side and project it again before parsing a submission.
   """
 
   alias ExAgent.Continuation.DeferredCall
@@ -22,8 +23,26 @@ defmodule ExAgent.Chat.InputForm do
   alias ExAgent.Message.Part.ToolReturn
   alias ExAgent.Run.Capabilities
 
-  @doc "Project the flat forms after reviewing the peer's requests."
-  @spec present(DeferredCall.t(), ExAgent.t()) :: {:ok, [map()]} | {:error, atom()}
+  @type field :: %{
+          name: String.t(),
+          label: String.t(),
+          description: String.t(),
+          type: String.t(),
+          required?: boolean(),
+          choices: [{String.t(), String.t()}]
+        }
+  @type form :: %{id: String.t(), message: String.t(), fields: [field()]}
+
+  @doc """
+  Project flat forms after reviewing the peer's requests. The supported field
+  types are `"string"`, `"integer"`, `"number"` and `"boolean"`.
+  Each choice is a submitted string and its display label.
+
+  An unsupported request or a missing MCP tool returns `:unsupported_mcp_form`.
+  A guard that withholds the request returns `:input_form_withheld`.
+  """
+  @spec present(DeferredCall.t(), ExAgent.t()) ::
+          {:ok, [form()]} | {:error, :unsupported_mcp_form | :input_form_withheld}
   def present(%DeferredCall{kind: :input} = call, %ExAgent{} = agent) do
     with %ExAgent.Tool{} = tool <- Enum.find(agent.tools, &(&1.name == call.tool_name)),
          true <- Input.tool?(tool),
@@ -45,8 +64,13 @@ defmodule ExAgent.Chat.InputForm do
 
   def present(_, _), do: {:error, :unsupported_mcp_form}
 
-  @doc "Parse submitted values from the freshly authorized form projection."
-  @spec responses(DeferredCall.t(), [map()], map()) :: {:ok, map()} | {:error, :invalid_mcp_input}
+  @doc """
+  Parse submitted values from `present/2` for the same call.
+  Omitted and empty optional fields are left out. Invalid submissions return
+  `{:error, :invalid_mcp_input}`.
+  """
+  @spec responses(DeferredCall.t(), [form()], map()) ::
+          {:ok, map()} | {:error, :invalid_mcp_input}
   def responses(%DeferredCall{kind: :input} = call, [_ | _] = forms, values)
       when is_map(values) and map_size(values) <= length(forms) do
     with {:ok, responses} <- read_forms(forms, values),
@@ -60,17 +84,16 @@ defmodule ExAgent.Chat.InputForm do
   def responses(_, _, _), do: {:error, :invalid_mcp_input}
 
   defp read_forms(forms, values) do
-    indexed(
-      forms,
-      values,
-      fn %{fields: fields, id: id}, submitted ->
-        with true <- is_map(submitted) and map_size(submitted) <= length(fields),
-             {:ok, content} <- indexed(fields, submitted, &read_field/2, nil),
-             do: {:ok, id, %{"action" => "accept", "content" => content}}
-      end,
-      %{}
-    )
+    indexed(forms, values, &read_form/2, %{})
   end
+
+  defp read_form(%{fields: fields, id: id}, submitted)
+       when is_binary(id) and is_map(submitted) and map_size(submitted) <= length(fields) do
+    with {:ok, content} <- indexed(fields, submitted, &read_field/2, nil),
+         do: {:ok, id, %{"action" => "accept", "content" => content}}
+  end
+
+  defp read_form(_, _), do: :error
 
   defp indexed(entries, submitted, read, default) do
     entries

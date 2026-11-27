@@ -443,10 +443,11 @@ defmodule ChatHostWeb.ChatRegressionTest do
     row = Chat.create(scope)
     key = {row.owner_id, row.id}
     admission = {expires, nonce} = Server.new_admission_key()
+    request_id = "req_" <> nonce
     query = [unconfirmed: nonce, expires: expires]
     path = ~p"/chat/#{row.id}"
     {:ok, stalled, _} = live(conn, ~p"/chat/#{row.id}?#{query}")
-    assert has_element?(stalled, "#admission", "req_" <> nonce)
+    assert has_element?(stalled, "#admission", request_id)
     {:ok, active, _} = live(conn, path)
     owner = Conversations.whereis(Agents.Conversations, key)
     :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
@@ -454,8 +455,12 @@ defmodule ChatHostWeb.ChatRegressionTest do
     :ok = :sys.suspend(active.pid)
 
     try do
-      {:ok, %{request_id: request_id}} =
-        Server.send_message(owner, "Burst", idempotency_key: admission, stream_text: true)
+      assert {:ok, %{request_id: ^request_id}} =
+               Server.send_message(owner, "Burst",
+                 idempotency_key: admission,
+                 request_id: request_id,
+                 stream_text: true
+               )
 
       assert_receive {:burst_ready, worker}, 5000
 

@@ -1,9 +1,9 @@
 defmodule ExAgent.Continuation.Recovery do
-  @moduledoc stability: :candidate
+  @moduledoc stability: :stable
   @moduledoc """
   Supervised recovery for trusted Store namespaces.
 
-  **Stability — Candidate.**
+  **Stability — Stable.**
 
   Add a worker to the host's supervision tree to scan one page of recovery
   candidates per interval. The Store indexes uncertain runs, claim horizons
@@ -59,19 +59,34 @@ defmodule ExAgent.Continuation.Recovery do
   require CallTimeout
 
   @label "Continuation.Recovery"
+  @start_required [:store, :actor, :authorize]
+  @start_options @start_required ++
+                   [
+                     :name,
+                     :policy,
+                     namespaces: nil,
+                     on_ready: nil,
+                     follow_ups: nil,
+                     interval_ms: 5_000,
+                     page_size: 50
+                   ]
   @model_options [:agent, :continuation, :catalog]
   @retry_options @model_options ++ [:idempotency_key, :accept_duplicate_risk]
   @claim_statuses [:claimed, :executing]
   @ready_operations ~w(recover retry_effect reconcile reconcile_model reconcile_tool wake_timer)
   @counts %{applied: 0, replayed: 0, left: 0, rejected: 0}
 
+  @doc validated_options: {@start_options, @start_required},
+       candidate_options: [:follow_ups],
+       candidate_variants: [:deliver_follow_up, :wake_timer]
   @doc """
   Start a worker. Requires `:store`, `:actor` and `:authorize`. Give it a
   scoped Store, or an unscoped Store and `:namespaces` as a list of trusted
   namespace strings or a zero-arity function returning that list. The worker
   rotates one page per namespace and refreshes the list after each rotation.
 
-  Supply `Policy.default/1` as `:policy` to configure the built-in defaults.
+  By default the worker uses `Policy.default/0`. Supply a value from
+  `Policy.default/1` as `:policy` to configure the built-in defaults.
   Supply `Policy.new/2` as `:policy` for a custom decision function.
 
   The optional unary `:on_ready` receives a map with `:namespace`, `:kind`,
@@ -105,6 +120,8 @@ defmodule ExAgent.Continuation.Recovery do
     GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
   end
 
+  @doc validated_options: {[timeout: CallTimeout.default()], []},
+       candidate_fields: [:follow_ups]
   @doc """
   Sweep the next page immediately and return its counts. This shares the
   worker's cursor with scheduled sweeps. `:applied` counts fresh recovery
@@ -112,11 +129,12 @@ defmodule ExAgent.Continuation.Recovery do
   counts acknowledged deliveries. A timer that commits and triggers delivery
   counts in both `:applied` and the delivery outcome (`:woken`, `:left` or
   `:rejected`). A replay counts only as `:replayed`. Invalid PostgreSQL lease
-  rows count as rejected and appear under `:issues` with their physical keys and reasons.
-  Other candidates in the page are still processed. A timeout after dispatch returns
-  `{:error, :result_unconfirmed}`. The sweep may still finish.
+  rows count as rejected and appear under `:issues` with their physical keys
+  and reasons. Other candidates in the page are still processed.
+  The caller's `:timeout` defaults to 5,000 ms. A timeout after dispatch
+  returns `{:error, :result_unconfirmed}`. The sweep may still finish.
 
-  With `:follow_ups`, successful recovery scans also include `:follow_ups`
+  With `:follow_ups`, successful recovery scans also include the candidate field `:follow_ups`
   with the counts of `:submitted`, `:deferred` and `:rejected` deliveries,
   or the follow-up scan error. Submission can precede the durable turn start.
   """
@@ -145,25 +163,10 @@ defmodule ExAgent.Continuation.Recovery do
 
   defp options!(opts) do
     opts =
-      Options.validate!(
-        opts,
-        @label,
-        [
-          :name,
-          :store,
-          :actor,
-          :authorize,
-          namespaces: nil,
-          on_ready: nil,
-          follow_ups: nil,
-          policy: Policy.default(),
-          interval_ms: 5_000,
-          page_size: 50
-        ],
-        [:store, :actor, :authorize]
-      )
-
-    opts = store_options!(opts)
+      opts
+      |> Options.validate!(@label, @start_options, @start_required)
+      |> Keyword.put_new_lazy(:policy, &Policy.default/0)
+      |> store_options!()
 
     Options.check!(
       is_function(opts[:authorize], 3),

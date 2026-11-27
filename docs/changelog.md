@@ -25,6 +25,18 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   The replay window is one attempt, including its retained C7 decisions.
   [Migration](guides/migration.md#consume-the-candidate-chat-streams)
 
+- Stabilized native OpenTelemetry, Catalog, Chat, Chat.Reader, Chat.InputForm,
+  Guardrail, DeferredCall, Recovery and its Policy, Budget and its adapters,
+  and subject erasure and inventory. `Continuation.adopt/4`, `census/2` and
+  `reconcile_tool/4` follow stable SemVer. Candidate extensions include
+  scheduled follow-ups, Chat activity, native OTel metrics and service tier,
+  and budget thresholds and attribution.
+  [Support](guides/support.md#api-stability)
+- `Chat.Reader.admission/5` returns `{:error, :idempotency_conflict}` when a
+  receipt belongs to another request ID. `Chat.InputForm.responses/3`
+  returns `{:error, :invalid_mcp_input}` for a malformed projection.
+  [Migration](guides/migration.md#use-the-stable-operational-apis)
+
 - `mix exagent.upgrade` pins rollback to the prior unified version found in
   the selected Repo's migration files. An upgrade from 2.x rolls back to 0
   and preserves the legacy tables. Check the pin in any pending migration
@@ -83,7 +95,7 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   conversation's scope. The generated chat recipe binds Recovery delivery
   to the host's per-turn permissions and shows the saved `JobNotice` topic.
   [Follow-up recipe](guides/recipes/framework-integrations.md#schedule-follow-ups-in-the-generated-chat)
-- The candidate erasure receipt includes `:follow_ups` with the sorted
+- The erasure receipt's candidate `:follow_ups` field lists the sorted
   IDs removed by the fence. Read it alongside `:jobs`, which reports the
   job associations passed by the host.
   [Migration](guides/migration.md#erase-a-conversation-by-subject)
@@ -179,7 +191,7 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   Hex advisory audit and checks for unused lock entries.
   [Migration](guides/migration.md#update-the-final-30-candidate-contracts)
 
-- Candidate `Budget.balance/2` reads window charges and outstanding holds
+- `Budget.balance/2` reads window charges and outstanding holds
   on PostgreSQL and a supervised local ETS account. Unified schema v2 adds
   bounded receipt labels to `Budget.Postgres.statement/2` and claims optional
   spend thresholds once per account and window. Apply v2 before deploying
@@ -239,7 +251,7 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   Volatile runs can use candidate `:on_input` to answer within the tool worker.
   [Migration](guides/migration.md#expose-paused-input-at-the-chat-boundary)
 
-- Candidate `Catalog.fingerprint/1` derives durable agent references from
+- `Catalog.fingerprint/1` derives durable agent references from
   their restore contract. Phoenix chat generation keeps the legacy
   definition and adds a deployment lock checked by the generated test and
   Doctor. Oban records an expired wait for a missing definition and
@@ -264,7 +276,7 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   authorization-response validation for host-owned OAuth.
   [Migration](guides/migration.md#migrate-mcp-http-negotiation-and-input)
 
-- Candidate `Retention.erase/3` returns an ordered keyword receipt instead of
+- `Retention.erase/3` returns an ordered keyword receipt instead of
   a map. It accepts scoped Session, Composition and Flow subjects, and can
   erase durable online grades by evaluated run. `Retention.inventory/2`
   pages retained run IDs, Job IDs, result references and provider copies.
@@ -343,7 +355,7 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   fingerprints include canonical data.
   [Migration](guides/migration.md#use-structured-permission-comparators)
 
-- The candidate `ExAgent.Retention.erase/3` drains a scoped conversation,
+- `ExAgent.Retention.erase/3` drains a scoped conversation,
   fences redelivery and returns per-store outcomes. Uncertain effects keep
   their journal for reconciliation. PostgreSQL Recovery skips invalid lease
   projections and reports their keys. Doctor detects them on demand.
@@ -354,7 +366,7 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   design records which control fields a future host content codec must expose.
   [Migration](guides/migration.md#read-doctors-catalogue-and-redirect-checks)
 
-- Candidate `ExAgent.Catalog` resolves exact bindings for approvals,
+- `ExAgent.Catalog` resolves exact bindings for approvals,
   continuation resume and recovery, durable Jobs and workflows. Missing
   versions can snooze a delivery. Jobs retain a diagnostic for incompatible
   bindings. The generated chat derives definition versions and retains
@@ -518,7 +530,7 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   tool batches. A timer expiry and an unconfirmed task kill retain distinct
   diagnostics. [Migration](guides/migration.md#set-tool-heap-thresholds-and-adopt-code-mode)
 
-- Candidate `UsageLimits.Budget` reserves shared tenant funds before each
+- `UsageLimits.Budget` reserves shared tenant funds before each
   physical model attempt. The first acknowledgement precedes C7 intent.
   PostgreSQL keeps unpriced holds across billing windows and settles
   qualified costs. An effect-free durable Job can wait for a confirmed

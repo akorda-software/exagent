@@ -1,9 +1,9 @@
 defmodule ExAgent.UsageLimits.Budget.Adapter do
-  @moduledoc stability: :candidate
+  @moduledoc stability: :stable
   @moduledoc """
   Transactional admission and settlement for a shared monetary account.
 
-  **Stability — Candidate.**
+  **Stability — Stable.**
 
   The handle selects the account. Each fresh attempt reserves an integer
   amount in microcents. A successful acknowledgement represents a committed
@@ -14,15 +14,17 @@ defmodule ExAgent.UsageLimits.Budget.Adapter do
   Return `{:error, :spend_budget_policy_mismatch}` when the handle's policy
   differs from the account's active policy.
 
-  The reservation stays charged when the attempt has no known terminal price.
+  The reservation remains held when the attempt has no known terminal price.
   A partial price raises the hold to at least the known subtotal. A full price
   replaces the hold. `:unused` releases it only when the attempt never started.
   The adapter accepts retried reports idempotently. A conflict with a closed
   reservation leaves the applied amount intact. The runtime can include bounded
-  attribution in a request. Receipts may omit unknown labels.
+  attribution in the candidate `:labels` request field. Receipts may omit unknown labels.
   """
 
+  @typedoc stability: :candidate
   @type labels :: %{String.t() => String.t()}
+  @typedoc candidate_fields: [:labels]
   @type request :: %{
           required(:id) => String.t(),
           required(:request_id) => String.t(),

@@ -7,21 +7,21 @@ defmodule ExAgent.Retention.Erasure do
 
   @label "Retention.erase"
   @stores [result_store: :erase_run, memory: :erase_scope, jobs: :erase_job, eval: :erase_run]
+  @options [
+    kind: :agent,
+    owners: [],
+    timeout: CallTimeout.default(),
+    tombstone_ttl: :infinity,
+    result_store: [],
+    memory: [],
+    jobs: [],
+    eval: [],
+    provider_copies: []
+  ]
+  @moduledoc validated_option_keys: @options
 
   def erase(raw_store, id, opts) do
-    opts =
-      Options.validate!(opts, @label,
-        kind: :agent,
-        owners: [],
-        timeout: CallTimeout.default(),
-        tombstone_ttl: :infinity,
-        result_store: [],
-        memory: [],
-        jobs: [],
-        eval: [],
-        provider_copies: []
-      )
-
+    opts = Options.validate!(opts, @label, @options)
     {store, kind, id} = Subject.validate!(raw_store, opts[:kind], id, @label)
     timeout = CallTimeout.validate!(opts[:timeout])
     owners = opts[:owners]

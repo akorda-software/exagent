@@ -1,10 +1,10 @@
 defmodule ExAgent.Guardrail do
-  @moduledoc stability: :candidate
+  @moduledoc stability: :stable, candidate_variants: [:handoff]
   @moduledoc """
   A blocking, decision-only capability. Put guards directly in the agent's
   `:capabilities` list. Within each stage the first tripwire or error wins.
 
-  **Stability — Candidate.**
+  **Stability — Stable.**
 
       policy = ExAgent.Guardrail.input("size", fn
         text when is_binary(text) and byte_size(text) > 512 -> {:tripwire, "too_long"}
@@ -33,7 +33,7 @@ defmodule ExAgent.Guardrail do
   policy. An argument guard checks the effective approved arguments before
   dispatch, including any review edit.
 
-  A persisted handoff also binds the destination's rules. Set its
+  The candidate persisted handoff integration also binds the destination's rules. Set its
   `:policy` with `ExAgent.Handoff.new/1` to version those rules separately.
   A destination's input check receives the bounded handoff view. Earlier
   tool and output checks continue to apply.
@@ -62,6 +62,7 @@ defmodule ExAgent.Guardrail do
   @spec input(String.t(), (term() -> decision())) :: t()
   def input(name, check), do: new(:input, name, check)
 
+  @doc validated_options: {@stream_options, []}
   @doc """
   Review provisional model text and commentary before publication.
 

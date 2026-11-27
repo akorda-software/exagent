@@ -1,9 +1,11 @@
 defmodule ExAgent.Chat do
-  @moduledoc stability: :candidate
+  @moduledoc stability: :stable,
+             candidate_fields: [:activities],
+             internal_fields: [:answer_draft, :commentary_draft]
   @moduledoc """
   Pure view state for one authorized `ExAgent.Server` conversation.
 
-  **Stability — Candidate.**
+  **Stability — Stable.**
 
   Start with `new/2` and apply a `Server.history_page/2` with
   `projection: :chat`. Request `include_draft: true` to restore eligible
@@ -25,13 +27,14 @@ defmodule ExAgent.Chat do
       answer = ExAgent.Chat.draft(chat)
 
   Row updates can be applied directly to a UI stream. They carry stable history
-  offsets within the current revision. `activities` holds up to 256 status
-  records from the current owner for the most recent root attempt, with identifiers for
-  delegated runs and background jobs. Entries are newest first by activity
-  event. An open child without a known outcome becomes `:unknown` when the
-  root attempt ends. Activity resets on a new attempt and is included in
-  chat history pages. The caller owns authorization, subscriptions
-  and batch acknowledgements.
+  offsets within the current revision. The candidate `:activities` field holds
+  up to 256 status records from the current owner for the most recent root
+  attempt, with identifiers for delegated runs and background jobs. Entries
+  are newest first by activity event. An open child without a known outcome
+  becomes `:unknown` when the root attempt ends. Activity resets on a new
+  attempt and is included in chat history pages. The caller owns
+  authorization, subscriptions and batch acknowledgements. Read provisional
+  text with `draft/2`. Its accumulators are internal.
 
   When a root turn fails, `failure` holds its run ID and public diagnostic.
   An idle owner with a failed last turn projects as `:failed`. An owner that
@@ -76,11 +79,13 @@ defmodule ExAgent.Chat do
     commentary_draft: %Draft{}
   ]
 
+  @typedoc candidate_variants: [:scheduled_follow_up]
   @type row :: %{id: non_neg_integer(), kind: :message | :activity, text: String.t()}
   @type row_update :: {:reset | :append | :prepend, [row()]}
   @type blockage :: :lease | :checkpoint | :recovery | nil
   @type cancellation :: :cancelled_before_start | :cancelled | :uncertain | :unconfirmed
   @type failure :: %{run_id: String.t(), error: map()}
+  @typedoc stability: :candidate
   @type activity ::
           %{
             kind: :child_run,
@@ -94,6 +99,7 @@ defmodule ExAgent.Chat do
               tool: String.t() | nil,
               status: :running | :succeeded | :failed | :cancelled | :timeout | :expired | :denied
             }
+  @typedoc candidate_fields: [:call_ref, :wake_at], candidate_variants: [:input, :timer]
   @type deferral :: %{
           required(:id) => String.t(),
           required(:call_ref) => String.t() | nil,
@@ -234,7 +240,7 @@ defmodule ExAgent.Chat do
 
   @doc """
   Reduce an ordered Server replay batch. Events from the active root's child
-  runs can update activity. Covered events and events from other emitters
+  runs can update the candidate activity projection. Covered events and events from other emitters
   or scopes are ignored. A batch cursor from another emitter requires a fresh page.
   """
   @spec reduce(t(), %{items: [Event.t()], cursor: Event.cursor()}) :: t()

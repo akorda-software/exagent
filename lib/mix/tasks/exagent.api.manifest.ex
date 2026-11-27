@@ -101,7 +101,10 @@ defmodule Mix.Tasks.Exagent.Api.Manifest do
     ([stability: stability, deprecated: metadata[:deprecated]] ++
        details ++
        options(metadata, stability) ++
-       [candidate_variants: Enum.sort(metadata[:candidate_variants] || [])])
+       [
+         candidate_fields: Enum.sort(metadata[:candidate_fields] || []),
+         candidate_variants: Enum.sort(metadata[:candidate_variants] || [])
+       ])
     |> Enum.reject(fn {_, value} -> value in [nil, []] end)
   end
 

@@ -1,9 +1,9 @@
 defmodule ExAgent.Chat.Reader do
-  @moduledoc stability: :candidate
+  @moduledoc stability: :stable
   @moduledoc """
   Read and reconcile a chat view from a concrete, already authorized Server PID.
 
-  **Stability — Candidate.**
+  **Stability — Stable.**
 
   Attach with `ExAgent.Server.attach(pid, self(), delivery: :demand)` before
   the first page. Apply the returned rows and state before acknowledging each
@@ -88,7 +88,11 @@ defmodule ExAgent.Chat.Reader do
          do: {:ok, Chat.put_controls(chat, chat.turns, pending, chat.blocked)}
   end
 
-  @doc "Correlate a lost admission acknowledgement with a receipt or a matching root terminal."
+  @doc """
+  Correlate a lost admission acknowledgement with a receipt or a matching root terminal.
+  Use the request ID originally submitted with the key. A receipt for a
+  different request ID returns `{:error, :idempotency_conflict}`.
+  """
   @spec admission(pid(), Chat.t(), Server.admission_key(), String.t(), [Event.t()]) ::
           {:ok, :admitted | Chat.cancellation()} | {:error, term()}
   def admission(server, chat, key, request_id, events \\ []) do
@@ -172,8 +176,11 @@ defmodule ExAgent.Chat.Reader do
 
   defp admission_receipt(server, chat, key, id) do
     case Server.receipt(server, key) do
-      {:ok, %{status: status}} ->
+      {:ok, %{request_id: ^id, status: status}} ->
         {:ok, status}
+
+      {:ok, _} ->
+        {:error, :idempotency_conflict}
 
       {:error, :idempotency_expired} = expired ->
         case Chat.admission_evidence(chat, id, retained_events(server)) do

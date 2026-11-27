@@ -332,6 +332,100 @@
          {:type, :t, 0, [stability: :stable]}
        ]
      ]},
+    {ExAgent.Catalog,
+     [
+       api: [
+         {:function, :fingerprint, 1,
+          [
+            stability: :stable,
+            arities: [1],
+            validated_options: [
+              {:agent, :required, :no_validator_default, :stable},
+              {:id, :required, :no_validator_default, :stable},
+              {:model_codec, :required, :no_validator_default, :stable},
+              {:model_ref, :required, :no_validator_default, :stable},
+              {:permissions, :optional, :no_validator_default, :stable},
+              {:policy, :required, :no_validator_default, :stable},
+              {:rehydrate_tools, :optional, :no_validator_default, :stable}
+            ]
+          ]},
+         {:function, :new, 1,
+          [stability: :stable, arities: [1], candidate_variants: [:workflow_entries]]},
+         {:function, :resolve, 2,
+          [
+            stability: :stable,
+            arities: [2],
+            candidate_variants: [:handoff_policies, :workflow_entries]
+          ]},
+         {:type, :agent_entry, 0, [stability: :stable, candidate_fields: [:handoff_policies]]},
+         {:type, :definition_ref, 0, [stability: :stable]},
+         {:type, :entry, 0, [stability: :stable]},
+         {:type, :identity, 0, [stability: :stable, candidate_fields: [:handoff_policies]]},
+         {:type, :t, 0, [stability: :stable]},
+         {:type, :workflow_entry, 0, [stability: :candidate]}
+       ]
+     ]},
+    {ExAgent.Chat,
+     [
+       api: [
+         {:function, :admission_refused, 2, [stability: :stable, arities: [2]]},
+         {:function, :apply_page, 3, [stability: :stable, arities: [2, 3]]},
+         {:function, :draft, 2, [stability: :stable, arities: [1, 2]]},
+         {:function, :new, 2, [stability: :stable, arities: [2]]},
+         {:function, :put_controls, 4, [stability: :stable, arities: [4]]},
+         {:function, :reduce, 2, [stability: :stable, arities: [2]]},
+         {:type, :activity, 0, [stability: :candidate]},
+         {:type, :blockage, 0, [stability: :stable]},
+         {:type, :cancellation, 0, [stability: :stable]},
+         {:type, :deferral, 0,
+          [
+            stability: :stable,
+            candidate_fields: [:call_ref, :wake_at],
+            candidate_variants: [:input, :timer]
+          ]},
+         {:type, :failure, 0, [stability: :stable]},
+         {:type, :row, 0, [stability: :stable, candidate_variants: [:scheduled_follow_up]]},
+         {:type, :row_update, 0, [stability: :stable]},
+         {:type, :t, 0, [stability: :stable]}
+       ],
+       fields: [
+         {:active_run_id, nil, :optional, :stable},
+         {:activities, [], :optional, :candidate},
+         {:agent_id, nil, :required, :stable},
+         {:approvals, [], :optional, :stable},
+         {:before, nil, :optional, :stable},
+         {:blocked, nil, :optional, :stable},
+         {:cancellation, nil, :optional, :stable},
+         {:cursor, nil, :optional, :stable},
+         {:deferrals, [], :optional, :stable},
+         {:emitter_id, nil, :optional, :stable},
+         {:failure, nil, :optional, :stable},
+         {:guarded?, true, :optional, :stable},
+         {:head, nil, :optional, :stable},
+         {:namespace, nil, :required, :stable},
+         {:status, :unavailable, :optional, :stable},
+         {:turns, [], :optional, :stable}
+       ]
+     ]},
+    {ExAgent.Chat.InputForm,
+     [
+       api: [
+         {:function, :present, 2, [stability: :stable, arities: [2]]},
+         {:function, :responses, 3, [stability: :stable, arities: [3]]},
+         {:type, :field, 0, [stability: :stable]},
+         {:type, :form, 0, [stability: :stable]}
+       ]
+     ]},
+    {ExAgent.Chat.Reader,
+     [
+       api: [
+         {:function, :admission, 5, [stability: :stable, arities: [4, 5]]},
+         {:function, :approvals, 2, [stability: :stable, arities: [2]]},
+         {:function, :cancellation, 5, [stability: :stable, arities: [4, 5]]},
+         {:function, :history, 3, [stability: :stable, arities: [2, 3]]},
+         {:function, :notice, 3, [stability: :stable, arities: [3]]}
+       ]
+     ]},
     {ExAgent.CheckpointError,
      [
        api: [{:type, :t, 0, [stability: :stable]}],
@@ -348,25 +442,25 @@
          {:function, :acknowledge_history, 3, [stability: :stable, arities: [3]]},
          {:function, :adopt, 4,
           [
-            stability: :candidate,
+            stability: :stable,
             arities: [4],
             validated_options: [
-              {:actor, :required, :no_validator_default, :candidate},
-              {:authorize, :required, :no_validator_default, :candidate},
-              {:definition, :required, :no_validator_default, :candidate},
-              {:diagnostics, :optional, :no_validator_default, :candidate},
-              {:operation_id, :required, :no_validator_default, :candidate},
-              {:record_id, :required, :no_validator_default, :candidate},
-              {:revision, :required, :no_validator_default, :candidate}
+              {:actor, :required, :no_validator_default, :stable},
+              {:authorize, :required, :no_validator_default, :stable},
+              {:definition, :required, :no_validator_default, :stable},
+              {:diagnostics, :optional, :no_validator_default, :stable},
+              {:operation_id, :required, :no_validator_default, :stable},
+              {:record_id, :required, :no_validator_default, :stable},
+              {:revision, :required, :no_validator_default, :stable}
             ]
           ]},
          {:function, :census, 2,
           [
-            stability: :candidate,
+            stability: :stable,
             arities: [1, 2],
             validated_options: [
-              {:include_closed, :optional, {:default, false}, :candidate},
-              {:page_size, :optional, {:default, 50}, :candidate}
+              {:include_closed, :optional, {:default, false}, :stable},
+              {:page_size, :optional, {:default, 50}, :stable}
             ]
           ]},
          {:function, :decide, 4,
@@ -406,16 +500,16 @@
           ]},
          {:function, :reconcile_tool, 4,
           [
-            stability: :candidate,
+            stability: :stable,
             arities: [4],
             validated_options: [
-              {:actor, :required, :no_validator_default, :candidate},
-              {:authorize, :required, :no_validator_default, :candidate},
-              {:diagnostics, :optional, :no_validator_default, :candidate},
-              {:operation_id, :required, :no_validator_default, :candidate},
-              {:record_id, :required, :no_validator_default, :candidate},
-              {:revision, :required, :no_validator_default, :candidate},
-              {:tool, :required, :no_validator_default, :candidate}
+              {:actor, :required, :no_validator_default, :stable},
+              {:authorize, :required, :no_validator_default, :stable},
+              {:diagnostics, :optional, :no_validator_default, :stable},
+              {:operation_id, :required, :no_validator_default, :stable},
+              {:record_id, :required, :no_validator_default, :stable},
+              {:revision, :required, :no_validator_default, :stable},
+              {:tool, :required, :no_validator_default, :stable}
             ]
           ]},
          {:function, :recover, 3, [stability: :stable, arities: [3]]},
@@ -485,6 +579,81 @@
          {:revision, nil, :required, :stable},
          {:run_id, nil, :required, :stable},
          {:tool_name, nil, :required, :stable}
+       ]
+     ]},
+    {ExAgent.Continuation.DeferredCall,
+     [
+       api: [{:type, :t, 0, [stability: :stable]}],
+       fields: [
+         {:args, nil, :required, :stable},
+         {:call_id, nil, :required, :stable},
+         {:call_ref, nil, :optional, :candidate},
+         {:deferral_id, nil, :required, :stable},
+         {:deferred_hash, nil, :required, :stable},
+         {:definition, nil, :required, :stable},
+         {:expires_at, nil, :optional, :stable},
+         {:id, nil, :required, :stable},
+         {:kind, nil, :required, :stable},
+         {:meta, nil, :required, :stable},
+         {:namespace, nil, :required, :stable},
+         {:operation_id, nil, :required, :stable},
+         {:record_id, nil, :required, :stable},
+         {:revision, nil, :required, :stable},
+         {:run_id, nil, :required, :stable},
+         {:tool_name, nil, :required, :stable},
+         {:wake_at, nil, :optional, :candidate}
+       ],
+       candidate_variants: [:input, :timer]
+     ]},
+    {ExAgent.Continuation.Recovery,
+     [
+       api: [
+         {:function, :child_spec, 1, [stability: :stable, arities: [1]]},
+         {:function, :start_link, 1,
+          [
+            stability: :stable,
+            arities: [1],
+            validated_options: [
+              {:actor, :required, :no_validator_default, :stable},
+              {:authorize, :required, :no_validator_default, :stable},
+              {:follow_ups, :optional, {:default, nil}, :candidate},
+              {:interval_ms, :optional, {:default, 5000}, :stable},
+              {:name, :optional, :no_validator_default, :stable},
+              {:namespaces, :optional, {:default, nil}, :stable},
+              {:on_ready, :optional, {:default, nil}, :stable},
+              {:page_size, :optional, {:default, 50}, :stable},
+              {:policy, :optional, :no_validator_default, :stable},
+              {:store, :required, :no_validator_default, :stable}
+            ],
+            candidate_options: [:follow_ups],
+            candidate_variants: [:deliver_follow_up, :wake_timer]
+          ]},
+         {:function, :sweep, 2,
+          [
+            stability: :stable,
+            arities: [1, 2],
+            validated_options: [{:timeout, :optional, {:default, 5000}, :stable}],
+            candidate_fields: [:follow_ups]
+          ]}
+       ]
+     ]},
+    {ExAgent.Continuation.Recovery.Policy,
+     [
+       api: [
+         {:function, :default, 1,
+          [
+            stability: :stable,
+            arities: [0, 1],
+            validated_options: [
+              {:model, :optional, {:default, :cancel}, :stable},
+              {:resolve_tool, :optional, {:default, nil}, :stable}
+            ]
+          ]},
+         {:function, :new, 2, [stability: :stable, arities: [2]]},
+         {:type, :model_resolver, 0, [stability: :stable]},
+         {:type, :resolver_context, 0, [stability: :stable]},
+         {:type, :t, 0, [stability: :stable]},
+         {:type, :tool_resolver, 0, [stability: :stable]}
        ]
      ]},
     {ExAgent.Conversations,
@@ -618,6 +787,35 @@
        candidate_variants: [:approval_requested_deferral_kind,
         :approval_requested_permission_rule, :approval_requested_timer, :child_run_stopped,
         :job_started, :tool_call_program_step]
+     ]},
+    {ExAgent.Guardrail,
+     [
+       api: [
+         {:function, :input, 2, [stability: :stable, arities: [2]]},
+         {:function, :output, 2, [stability: :stable, arities: [2]]},
+         {:function, :stream, 3,
+          [
+            stability: :stable,
+            arities: [2, 3],
+            validated_options: [
+              {:max_bytes, :optional, {:default, 1024}, :stable},
+              {:max_ms, :optional, {:default, 50}, :stable}
+            ]
+          ]},
+         {:function, :tool_input, 2, [stability: :stable, arities: [2]]},
+         {:function, :tool_output, 2, [stability: :stable, arities: [2]]},
+         {:type, :decision, 0, [stability: :stable]},
+         {:type, :stage, 0, [stability: :stable]},
+         {:type, :stream_window, 0, [stability: :stable]},
+         {:type, :t, 0, [stability: :stable]}
+       ],
+       fields: [
+         {:check, nil, :required, :stable},
+         {:name, nil, :required, :stable},
+         {:stage, nil, :required, :stable},
+         {:window, nil, :optional, :stable}
+       ],
+       candidate_variants: [:handoff]
      ]},
     {ExAgent.Jobs,
      [
@@ -1317,6 +1515,42 @@
          {:function, :stats, 1, [stability: :stable, arities: [1]]}
        ]
      ]},
+    {ExAgent.Observability.OpenTelemetry,
+     [
+       api: [
+         {:function, :capture_context, 0, [stability: :stable, arities: [0]]},
+         {:function, :new, 1,
+          [
+            stability: :stable,
+            arities: [0, 1],
+            validated_options: [
+              {:content, :optional, {:default, false}, :stable},
+              {:link_continuations, :optional, {:default, false}, :stable},
+              {:max_content_bytes, :optional, {:default, 4096}, :stable},
+              {:max_content_input_bytes, :optional, {:default, 65536}, :stable},
+              {:metrics, :optional, {:default, false}, :candidate},
+              {:redact, :optional, {:default, nil}, :stable},
+              {:service_tier, :optional, {:default, false}, :candidate},
+              {:tracer, :optional, {:default, nil}, :stable}
+            ],
+            candidate_options: [:metrics, :service_tier]
+          ]},
+         {:function, :with_context, 2, [stability: :stable, arities: [2]]},
+         {:type, :context, 0, [stability: :stable]},
+         {:type, :t, 0, [stability: :stable]}
+       ],
+       fields: [
+         {:content, false, :optional, :stable},
+         {:link_continuations, false, :optional, :stable},
+         {:max_content_bytes, 4096, :optional, :stable},
+         {:max_content_input_bytes, 65536, :optional, :stable},
+         {:metrics, false, :optional, :candidate},
+         {:redact, nil, :optional, :stable},
+         {:service_tier, false, :optional, :candidate},
+         {:tracer, nil, :optional, :stable}
+       ],
+       candidate_variants: [:compaction, :embeddings, :plan, :req_llm_bridge, :rerank]
+     ]},
     {ExAgent.Output,
      [
        api: [
@@ -1499,6 +1733,50 @@
          {:tool_calls, 0, :optional, :stable},
          {:usage, nil, :required, :stable},
          {:usage_status, :complete, :optional, :stable}
+       ]
+     ]},
+    {ExAgent.Retention,
+     [
+       api: [
+         {:function, :erase, 3,
+          [
+            stability: :stable,
+            arities: [3],
+            validated_options: [
+              {:eval, :optional, {:default, []}, :candidate},
+              {:jobs, :optional, {:default, []}, :stable},
+              {:kind, :optional, {:default, :agent}, :stable},
+              {:memory, :optional, {:default, []}, :stable},
+              {:owners, :optional, {:default, []}, :stable},
+              {:provider_copies, :optional, {:default, []}, :stable},
+              {:result_store, :optional, {:default, []}, :stable},
+              {:timeout, :optional, {:default, 5000}, :stable},
+              {:tombstone_ttl, :optional, {:default, :infinity}, :stable}
+            ],
+            candidate_options: [:eval],
+            candidate_fields: [:follow_ups]
+          ]},
+         {:function, :inventory, 2,
+          [
+            stability: :stable,
+            arities: [2],
+            validated_options: [
+              {:after, :optional, {:default, nil}, :stable},
+              {:id, :required, :no_validator_default, :stable},
+              {:kind, :optional, {:default, :agent}, :stable},
+              {:limit, :optional, {:default, 50}, :stable}
+            ]
+          ]},
+         {:type, :inventory_entry, 0,
+          [
+            stability: :stable,
+            candidate_variants: [:fork_family, :input_deferral, :scheduled_follow_up,
+             :timer_deferral]
+          ]},
+         {:type, :outcome, 0, [stability: :stable]},
+         {:type, :provider_copy, 0, [stability: :stable]},
+         {:type, :receipt, 0, [stability: :stable, candidate_fields: [:follow_ups]]},
+         {:type, :subject_kind, 0, [stability: :stable]}
        ]
      ]},
     {ExAgent.RunContext,
@@ -2372,6 +2650,140 @@
          {:total_tokens_limit, nil, :optional, :stable}
        ],
        candidate_variants: [:per_call_limits, :shared_spend_budget_errors]
+     ]},
+    {ExAgent.UsageLimits.Budget,
+     [
+       api: [
+         {:function, :balance, 2,
+          [
+            stability: :stable,
+            arities: [2],
+            validated_options: [{:timeout, :optional, :no_validator_default, :stable}]
+          ]},
+         {:function, :new, 1,
+          [
+            stability: :stable,
+            arities: [1],
+            validated_options: [
+              {:adapter, :required, :no_validator_default, :stable},
+              {:reservation_cents, :required, :no_validator_default, :stable},
+              {:timeout, :optional, {:default, 5000}, :stable}
+            ]
+          ]},
+         {:function, :reconcile, 3, [stability: :stable, arities: [3]]},
+         {:type, :admission_error, 0, [stability: :stable]},
+         {:type, :balance, 0, [stability: :stable]},
+         {:type, :cents, 0, [stability: :stable]},
+         {:type, :t, 0, [stability: :stable]},
+         {:type, :unavailable, 0, [stability: :stable]}
+       ]
+     ]},
+    {ExAgent.UsageLimits.Budget.Adapter,
+     [
+       api: [
+         {:callback, :balance, 2,
+          [
+            stability: :stable,
+            optional: true,
+            signatures: ["balance(handle :: term(), timeout_ms :: pos_integer()) ::\n  {:ok, ExAgent.UsageLimits.Budget.balance()} | {:error, ExAgent.UsageLimits.Budget.unavailable()}"]
+          ]},
+         {:callback, :reserve, 3,
+          [
+            stability: :stable,
+            optional: false,
+            signatures: ["reserve(handle :: term(), request(), timeout_ms :: pos_integer()) ::\n  :ok\n  | {:deny, pos_integer() | :infinity | :unknown}\n  | {:error, ExAgent.UsageLimits.Budget.unavailable() | :spend_budget_policy_mismatch}"]
+          ]},
+         {:callback, :settle, 4,
+          [
+            stability: :stable,
+            optional: false,
+            signatures: ["settle(handle :: term(), String.t(), settlement(), timeout_ms :: pos_integer()) ::\n  :ok | {:error, settlement_error()}"]
+          ]},
+         {:type, :labels, 0, [stability: :candidate]},
+         {:type, :request, 0, [stability: :stable, candidate_fields: [:labels]]},
+         {:type, :settlement, 0, [stability: :stable]},
+         {:type, :settlement_error, 0, [stability: :stable]}
+       ]
+     ]},
+    {ExAgent.UsageLimits.Budget.ETS,
+     [
+       api: [
+         {:function, :child_spec, 1,
+          [
+            stability: :stable,
+            arities: [1],
+            validated_options: [
+              {:limit_cents, :required, :no_validator_default, :stable},
+              {:max_receipts, :optional, {:default, 10000}, :stable},
+              {:name, :required, :no_validator_default, :stable},
+              {:thresholds, :optional, {:default, []}, :candidate},
+              {:window_ms, :required, :no_validator_default, :stable}
+            ],
+            candidate_options: [:thresholds]
+          ]},
+         {:function, :start_link, 1,
+          [
+            stability: :stable,
+            arities: [1],
+            validated_options: [
+              {:limit_cents, :required, :no_validator_default, :stable},
+              {:max_receipts, :optional, {:default, 10000}, :stable},
+              {:name, :required, :no_validator_default, :stable},
+              {:thresholds, :optional, {:default, []}, :candidate},
+              {:window_ms, :required, :no_validator_default, :stable}
+            ],
+            candidate_options: [:thresholds]
+          ]}
+       ]
+     ]},
+    {ExAgent.UsageLimits.Budget.Postgres,
+     [
+       api: [
+         {:function, :new, 2,
+          [
+            stability: :stable,
+            arities: [2],
+            validated_options: [
+              {:limit_cents, :required, :no_validator_default, :stable},
+              {:scope, :required, :no_validator_default, :stable},
+              {:thresholds, :optional, {:default, []}, :candidate},
+              {:window_ms, :required, :no_validator_default, :stable}
+            ],
+            candidate_options: [:thresholds]
+          ]},
+         {:function, :pending, 2,
+          [
+            stability: :stable,
+            arities: [1, 2],
+            validated_options: [
+              {:after, :optional, {:default, nil}, :stable},
+              {:limit, :optional, {:default, 100}, :stable},
+              {:timeout, :optional, {:default, 5000}, :stable}
+            ]
+          ]},
+         {:function, :statement, 2,
+          [
+            stability: :stable,
+            arities: [2],
+            validated_options: [
+              {:after, :optional, {:default, nil}, :stable},
+              {:limit, :optional, {:default, 100}, :stable},
+              {:timeout, :optional, {:default, 5000}, :stable}
+            ]
+          ]},
+         {:function, :update_limits, 2,
+          [
+            stability: :stable,
+            arities: [2],
+            validated_options: [
+              {:limit_cents, :required, :no_validator_default, :stable},
+              {:timeout, :optional, {:default, 5000}, :stable}
+            ]
+          ]},
+         {:type, :entry, 0, [stability: :stable, candidate_fields: [:labels]]},
+         {:type, :pending, 0, [stability: :stable]},
+         {:type, :t, 0, [stability: :stable]}
+       ]
      ]},
     {Mix.Tasks.Exagent.Doctor,
      [

@@ -1,16 +1,26 @@
 defmodule ExAgent.Retention do
-  @moduledoc stability: :candidate
+  @moduledoc stability: :stable
   @moduledoc """
   Subject erasure and inventory in an authorized Store namespace.
 
-  **Stability — Candidate.**
+  **Stability — Stable.**
   """
 
   alias ExAgent.Message.{Part, Request, Response, Usage}
+  alias ExAgent.Retention.{Erasure, Inventory}
+  alias ExAgent.Store.Cursor
+
+  @inventory_filters [:id, kind: :agent]
 
   @type subject_kind :: :agent | :session | :composition | :flow
   @type outcome :: :deleted | :unsupported | {:retained, atom()}
   @type provider_copy :: %{kind: :file | :response, provider: String.t(), id: String.t()}
+  @typedoc candidate_variants: [
+             :fork_family,
+             :input_deferral,
+             :scheduled_follow_up,
+             :timer_deferral
+           ]
   @type inventory_entry ::
           {:run | :job | :conversation, String.t()}
           | {:result, %{run_id: String.t(), id: String.t()}}
@@ -23,6 +33,8 @@ defmodule ExAgent.Retention do
                required(:kind) => :external | :input | :timer,
                optional(:wake_at) => non_neg_integer()
              }}
+  @typedoc candidate_fields: [:follow_ups]
+  @typedoc "Ordered outcomes of subject erasure. The `:follow_ups` field is candidate."
   @type receipt :: [
           snapshot: outcome(),
           journal: outcome(),
@@ -37,6 +49,9 @@ defmodule ExAgent.Retention do
           tombstone: :closing | :sealed | :unsupported | {:retained, atom()}
         ]
 
+  @doc validated_options: {Erasure, []},
+       candidate_options: [:eval],
+       candidate_fields: [:follow_ups]
   @doc """
   Erase one logical subject in the given `ExAgent.Store.scoped/2` descriptor.
   Use `:kind` to select `:agent` (default), `:session`, `:composition` or `:flow`.
@@ -52,7 +67,7 @@ defmodule ExAgent.Retention do
   Each of `:result_store`, `:memory`, `:jobs` and `:eval` takes a list of
   `{descriptor, key}` pairs. Keys are run IDs, memory scopes, job IDs and
   evaluated run IDs respectively. Jobs descriptors use `{:volatile, server}`
-  or `{ExAgent.Jobs.Durable, handle}`. For evaluation use
+  or `{ExAgent.Jobs.Durable, handle}`. The candidate `:eval` option accepts
   `{ExAgent.Eval.Online.Durable, {jobs_handle, evaluator_name, evaluator_version}}`.
   Use dedicated scopes and quiesce other writers, including evaluation collectors,
   before erasing. Read retained IDs with `inventory/2`.
@@ -94,8 +109,9 @@ defmodule ExAgent.Retention do
   new work whenever old deliveries can still arrive.
   """
   @spec erase(ExAgent.Store.scoped(), String.t(), keyword()) :: {:ok, receipt()}
-  defdelegate erase(store, id, opts), to: ExAgent.Retention.Erasure
+  defdelegate erase(store, id, opts), to: Erasure
 
+  @doc validated_options: {{@inventory_filters, Cursor}, [:id]}
   @doc """
   Read a page of IDs and references still available for the authorized subject.
   Pass `:id`, optional `:kind` (as in `erase/3`), `:limit` (1–100, default 50)
@@ -103,9 +119,10 @@ defmodule ExAgent.Retention do
   query and expires when the projected inventory changes.
 
   The inventory reads a bounded journal or snapshot per family member. It
-  includes retained run and Job IDs, pending follow-up Job IDs, open deferrals, visible offloaded result
-  references and provider copies. Timer entries include their UTC millisecond
-  wake time. A fork family also lists its retained conversation IDs.
+  includes retained run and Job IDs, open deferrals, visible offloaded result
+  references and provider copies. Candidate inventory variants include pending
+  follow-up Job IDs, input and timer deferrals, and a fork family's retained
+  conversation IDs. Timer entries include their UTC millisecond wake time.
   Session bindings identify separately owned continuations. History pruning,
   compaction and host-owned data limit the available references. Job and
   result IDs owned by the host must be mapped to their authorized backends
@@ -113,7 +130,10 @@ defmodule ExAgent.Retention do
   """
   @spec inventory(ExAgent.Store.scoped(), keyword()) ::
           {:ok, %{items: [inventory_entry()], cursor: String.t() | nil}} | {:error, term()}
-  defdelegate inventory(store, opts), to: ExAgent.Retention.Inventory, as: :list
+  def inventory(store, opts) do
+    opts = Cursor.options!(opts, "Retention.inventory", @inventory_filters)
+    Inventory.list(store, opts)
+  end
 
   @usage_bytes 4096
   @control_bytes 65_536

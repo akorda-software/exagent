@@ -16,6 +16,10 @@ that match the installed version.
   `deps/exagent/docs/guides/runtime-and-events.md`. Pass `stream_text: true`
   to receive provisional text. Keep the admission receipt before following its
   run.
+- Use the stable `Chat` and `Chat.Reader` view contract with the authorized
+  Server. Correlate lost admissions with the original key and request ID.
+  Re-project authorized flat forms with `Chat.InputForm.present/2` before
+  submitting an answer. [API tiers and candidate extensions](docs/guides/support.md#api-stability)
 - Use the exact v1 `:continuation` from the decision or supplied result to
   resume an agent, Server, Flow or Composition. The decision replaces the
   pause reference. Keep the new reference with any queued delivery. To migrate
@@ -72,3 +76,7 @@ that match the installed version.
   `ExAgent.Server.continuation/2`. Pass the returned `:continuation` to resume
   a `:ready` or `:approved` run with its saved configuration. Use
   `diagnostics: true` when you need the stored body.
+- Use stable `Catalog` bindings, `Continuation.census/2` and
+  `Continuation.adopt/4` when replacing a durable definition. Resolve an
+  uncertain write with `Continuation.reconcile_tool/4` and its declared
+  read-only lookup. Read erasure receipt fields by key.

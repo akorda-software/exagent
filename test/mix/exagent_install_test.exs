@@ -6,22 +6,6 @@ defmodule ExAgent.InstallTest do
   @skeleton Path.join(@fixtures, "phx_skeleton")
   @manifest Path.expand("../../priv/api-stability.exs", __DIR__)
   @template_candidates [
-    # Exact durable definition bindings and the deployment lock.
-    {ExAgent.Catalog, :fingerprint, 1},
-    {ExAgent.Catalog, :new, 1},
-    {ExAgent.Catalog, :resolve, 2},
-    # Typed LiveView projection, demand reads and reviewed input forms.
-    {ExAgent.Chat, :admission_refused, 2},
-    {ExAgent.Chat, :draft, 1},
-    {ExAgent.Chat, :draft, 2},
-    {ExAgent.Chat, :new, 2},
-    {ExAgent.Chat.InputForm, :present, 2},
-    {ExAgent.Chat.InputForm, :responses, 3},
-    {ExAgent.Chat.Reader, :admission, 5},
-    {ExAgent.Chat.Reader, :approvals, 2},
-    {ExAgent.Chat.Reader, :cancellation, 5},
-    {ExAgent.Chat.Reader, :history, 3},
-    {ExAgent.Chat.Reader, :notice, 3},
     # Branch the closed history for regeneration and edited prompts.
     {ExAgent.Server, :regenerate, 2},
     {ExAgent.Server, :regeneration_target, 1}

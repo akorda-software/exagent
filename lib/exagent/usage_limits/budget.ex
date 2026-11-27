@@ -1,11 +1,11 @@
 defmodule ExAgent.UsageLimits.Budget do
-  @moduledoc stability: :candidate
+  @moduledoc stability: :stable, api_struct: :internal
   @moduledoc """
   Shared monetary admission for attempts billed to a host account.
 
-  **Stability — Candidate.**
+  **Stability — Stable.**
 
-  Attach a budget to an agent with `:spend_budget`. Give each tenant a trusted
+  Attach a budget to an agent with the candidate `:spend_budget` option. Give each tenant a trusted
   adapter handle. Descendants of the execution scope inherit its budget. Each
   physical model attempt, including Fallback attempts, reserves the configured
   amount. Media operations and tools with a declared reservation also use
@@ -32,6 +32,8 @@ defmodule ExAgent.UsageLimits.Budget do
   alias __MODULE__.{Adapter, Postgres}
 
   @label "UsageLimits.Budget"
+  @new_required [:adapter, :reservation_cents]
+  @new_options @new_required ++ [timeout: CallTimeout.default()]
   @max_amount 9_223_372_036_854_775_807
   @reserved 0
   @started 1
@@ -67,16 +69,11 @@ defmodule ExAgent.UsageLimits.Budget do
           | :spend_budget_policy_mismatch
           | :deadline_exceeded
 
+  @doc validated_options: {@new_options, @new_required}
   @doc "Builds a budget with a backend, a positive reservation and a timeout (5,000 ms by default)."
   @spec new(keyword()) :: t()
   def new(opts) do
-    opts =
-      Options.validate!(
-        opts,
-        @label,
-        [:adapter, :reservation_cents, timeout: CallTimeout.default()],
-        [:adapter, :reservation_cents]
-      )
+    opts = Options.validate!(opts, @label, @new_options, @new_required)
 
     budget = struct!(__MODULE__, opts)
     validate!(budget, @label)
@@ -119,6 +116,7 @@ defmodule ExAgent.UsageLimits.Budget do
     end
   end
 
+  @doc validated_options: {[:timeout], []}
   @doc """
   Reads the active window's ceiling, confirmed charges and outstanding holds.
 
@@ -136,8 +134,8 @@ defmodule ExAgent.UsageLimits.Budget do
   def balance(%__MODULE__{adapter: {adapter, handle}} = budget, opts) do
     label = "#{@label}.balance"
     validate!(budget, label)
-    opts = Options.validate!(opts, label, timeout: budget.timeout)
-    timeout = opts[:timeout]
+    opts = Options.validate!(opts, label, [:timeout])
+    timeout = Keyword.get(opts, :timeout, budget.timeout)
 
     Options.check!(
       is_finite_timeout(timeout) and timeout > 0,
@@ -193,8 +191,9 @@ defmodule ExAgent.UsageLimits.Budget do
   @doc """
   Closes a pending reservation with authoritative billing evidence in cents. Use zero
   when the evidence confirms that the provider did not charge. Retrying with
-  the same reservation ID and billed amount returns the same receipt. A
-  different amount after closure is a settlement conflict. The host
+  the same reservation ID and billed amount returns `:ok` without a second
+  charge. A different amount after closure returns
+  `{:error, :budget_settlement_conflict}`. The host
   authorizes this operation for the budget account.
   """
   @spec reconcile(t(), String.t(), cents()) ::

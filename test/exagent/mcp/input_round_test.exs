@@ -412,6 +412,9 @@ defmodule ExAgent.MCP.InputRoundTest do
     assert {:error, :invalid_mcp_input} =
              InputForm.responses(call, forms, %{"0" => %{"1" => "unknown"}})
 
+    assert {:error, :invalid_mcp_input} =
+             InputForm.responses(call, [%{id: "first", fields: nil}], %{"0" => %{}})
+
     assert {:ok, answers} = InputForm.responses(call, forms, %{"0" => %{"0" => "given"}})
     assert answers == MCPInputFixture.accept("first", "value", "given")
 

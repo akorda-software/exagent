@@ -1,18 +1,21 @@
 defmodule ExAgent.Continuation.DeferredCall do
-  @moduledoc stability: :candidate
+  @moduledoc stability: :stable,
+             candidate_fields: [:call_ref, :wake_at],
+             candidate_variants: [:input, :timer]
   @moduledoc """
   An open deferred tool call read from a trusted scoped Store by
   `ExAgent.Continuation.pending/2`.
 
-  **Stability — Candidate.**
+  **Stability — Stable.**
 
   A tool returned `{:defer, meta}` or `{:defer, meta, kind: kind}`: its work
   continues outside the run (`:external`) or it waits for a datum (`:input`)
-  or a time (`:timer`). A timer carries `:wake_at` in UTC milliseconds.
+  or a time (`:timer`). The input and timer variants are candidate.
+  A timer carries the candidate field `:wake_at` in UTC milliseconds.
   Pass this value to `ExAgent.Continuation.supply_result/4` with the result.
   For a timer, supply it before the Store clock reaches that time.
 
-  `:call_ref` correlates this invocation with tool events. `:call_id` is the
+  The candidate `:call_ref` correlates this invocation with tool events. `:call_id` is the
   provider ID and `:deferral_id` is the effect ID. `:meta` is the JSON
   object the tool returned for the host. `:deferred_hash` binds the supplied
   result to this deferral. `:args` are the arguments used at dispatch.

@@ -1,6 +1,7 @@
 defmodule ExAgent.ServerAdmissionTest do
   use ExUnit.Case, async: true
-  alias ExAgent.{Conversations, Event, Jobs, PubSub, Server, Store}
+  alias ExAgent.{Chat, Conversations, Event, Jobs, PubSub, Server, Store}
+  alias ExAgent.Chat.Reader
   alias ExAgent.Server.Admission
   alias ExAgent.Test.DocumentationSnippet
 
@@ -72,6 +73,19 @@ defmodule ExAgent.ServerAdmissionTest do
         load: fn m, %{"index" => i} -> {:ok, %{m | index: i}} end
       }
     }
+  end
+
+  test "the chat reader confirms a receipt only for the original request" do
+    opts = opts(self())
+    server = start_supervised!({Server, opts})
+    chat = Chat.new(opts[:namespace], opts[:agent_id])
+    key = Server.new_admission_key()
+
+    assert {:ok, %{request_id: request_id}} =
+             Server.send_message(server, "once", idempotency_key: key)
+
+    assert {:ok, :admitted} = Reader.admission(server, chat, key, request_id)
+    assert {:error, :idempotency_conflict} = Reader.admission(server, chat, key, "other-request")
   end
 
   test "simultaneous idle-only submissions reserve one run and preserve terminal identity" do

@@ -1,9 +1,11 @@
 defmodule ExAgent.Observability.OpenTelemetry do
-  @moduledoc stability: :candidate
+  @moduledoc stability: :stable,
+             candidate_fields: [:metrics, :service_tier],
+             candidate_variants: [:compaction, :embeddings, :plan, :req_llm_bridge, :rerank]
   @moduledoc """
   Optional native OpenTelemetry instrumentation, using the application's tracer.
 
-  **Stability — Candidate.**
+  **Stability — Stable.**
 
       tracing = ExAgent.Observability.OpenTelemetry.new()
       agent = ExAgent.new(model: model, observability: tracing)
@@ -34,6 +36,10 @@ defmodule ExAgent.Observability.OpenTelemetry do
   | `plan {gen_ai.agent.name}` | internal | `operation.name`, `agent.name` |
   | `search_memory`, `create_memory`, `upsert_memory`, `update_memory`, `delete_memory` | client | `operation.name`, `memory.record.count` when known |
 
+  The span and attribute variants for candidate integrations follow their
+  tier, including embeddings, rerank, Plan, compacted context and the ReqLLM
+  bridge.
+
   A failed span carries `error.type`. A name without a known agent, model or
   tool is the bare operation (`invoke_agent`). `exagent.delegation`,
   `exagent.compaction` and `exagent.checkpoint` are internal diagnostics. The
@@ -60,7 +66,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
   generation usage. Costs are estimates in cents from the existing execution
   ledger, not a second pricing callback or an authoritative bill. A cost with
   `exagent.cost.availability=partial` carries `exagent.cost.known_subtotal_cents`
-  when a known subtotal exists. `service_tier: true` enables the draft
+  when a known subtotal exists. The candidate option `service_tier: true` enables the draft
   `gen_ai.response.service_tier` attribute on model spans with a known
   returned tier. It defaults to `false` while the profile is pinned to v0.1.0.
   `gen_ai.usage.input_tokens` is the inclusive input total, set only when the
@@ -87,9 +93,10 @@ defmodule ExAgent.Observability.OpenTelemetry do
   monetary subtotal uses `exagent.cost.known_subtotal_cents` instead of claiming
   a complete `exagent.cost.cents`. Normal core results keep their reported status.
 
-  `metrics: [models: [...], agents: [...], tools: [...]]` enables native
+  The candidate `:metrics` option enables native
   histograms when the host supplies the experimental OTel meter SDK. Each
-  allowlist accepts up to 32 labels and defaults to empty. Other model labels
+  allowlist under `metrics: [models: [...], agents: [...], tools: [...]]`
+  accepts up to 32 labels and defaults to empty. Other model labels
   become `"other"`. Unlisted agent and tool names are omitted. Attempt duration
   uses the Telemetry dispatch interval. Token histograms use qualified totals
   when available. Run, workflow and tool duration use their span endpoints.
@@ -156,14 +163,17 @@ defmodule ExAgent.Observability.OpenTelemetry do
   alias ExAgent.Retention
   require ExAgent.Model
 
-  defstruct content: false,
-            redact: nil,
-            max_content_bytes: 4096,
-            max_content_input_bytes: 65_536,
-            tracer: nil,
-            metrics: false,
-            link_continuations: false,
-            service_tier: false
+  @config_options [
+    content: false,
+    redact: nil,
+    max_content_bytes: 4096,
+    max_content_input_bytes: 65_536,
+    tracer: nil,
+    metrics: false,
+    link_continuations: false,
+    service_tier: false
+  ]
+  defstruct @config_options
 
   @type t :: %__MODULE__{}
   @key {__MODULE__, :configuration}
@@ -200,6 +210,10 @@ defmodule ExAgent.Observability.OpenTelemetry do
     defstruct [:span, :context, :watcher, :kind, :duration_metric, :started_at]
   end
 
+  @opaque context :: %Context{}
+
+  @doc validated_options: {@config_options, []},
+       candidate_options: [:metrics, :service_tier]
   @doc """
   Build an opt-in instrumentation configuration without changing the SDK.
   Unknown or duplicate options and invalid values raise `ArgumentError`, which
@@ -237,6 +251,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
   end
 
   @doc "Capture a runtime-only span context; baggage and arbitrary context values are excluded."
+  @spec capture_context() :: context() | nil
   def capture_context do
     if Code.ensure_loaded?(:otel_ctx) do
       safely(:context, nil, fn ->
@@ -315,6 +330,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
   defp valid_hex_id?(_, _), do: false
 
   @doc "Run a function under a captured context, restoring the caller even on exceptions."
+  @spec with_context(context() | nil, (-> result)) :: result when result: var
   def with_context(nil, fun), do: fun.()
 
   def with_context(%Context{native: native, config: config, model_span: model_span}, fun) do

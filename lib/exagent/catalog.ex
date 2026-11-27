@@ -1,14 +1,16 @@
 defmodule ExAgent.Catalog do
-  @moduledoc stability: :candidate
+  @moduledoc stability: :stable, api_struct: :internal
   @moduledoc """
   Trusted, versioned definitions for resuming and recovering persisted runs.
 
-  **Stability — Candidate.**
+  **Stability — Stable.**
 
   Build a catalogue in the host for the authorized namespace. Keep every
   definition version that can still have open work. A lookup selects the
   exact reference and checks the policy and model references when supplied.
   The catalogue is host configuration and contains executable code.
+  Workflow entries and handoff policy bindings retain the candidate tier of
+  those integrations.
   """
 
   alias ExAgent.{Continuation, Options, Permissions, Tool}
@@ -25,6 +27,8 @@ defmodule ExAgent.Catalog do
     :max_checkpoint_bytes
   ]
   @identity_keys [:definition, :policy, :model_ref]
+  @fingerprint_required [:id, :agent, :policy, :model_ref, :model_codec]
+  @fingerprint_options @fingerprint_required ++ [:permissions, :rehydrate_tools]
 
   @enforce_keys [:entries]
   @derive {Inspect, only: []}
@@ -32,12 +36,15 @@ defmodule ExAgent.Catalog do
 
   @opaque t :: %__MODULE__{}
   @type definition_ref :: Continuation.versioned_reference()
+  @typedoc candidate_fields: [:handoff_policies]
   @type identity :: %{
           optional(:handoff_policies) => %{String.t() => definition_ref()},
-          definition: definition_ref(),
-          policy: definition_ref(),
-          model_ref: definition_ref() | nil
+          required(:definition) => definition_ref(),
+          optional(:kind) => :agent | :composition | :flow,
+          optional(:policy) => definition_ref(),
+          optional(:model_ref) => definition_ref() | nil
         }
+  @typedoc candidate_fields: [:handoff_policies]
   @type agent_entry :: %{
           kind: :agent,
           agent: ExAgent.t(),
@@ -45,6 +52,7 @@ defmodule ExAgent.Catalog do
           tools: %{String.t() => Tool.t()},
           handoff_policies: %{String.t() => definition_ref()}
         }
+  @typedoc stability: :candidate
   @type workflow_entry :: %{
           kind: :composition | :flow,
           workflow: Composition.t() | Flow.t(),
@@ -53,6 +61,7 @@ defmodule ExAgent.Catalog do
         }
   @type entry :: agent_entry() | workflow_entry()
 
+  @doc validated_options: {@fingerprint_options, @fingerprint_required}
   @doc """
   Derive a versioned definition reference for a durable agent.
 
@@ -78,8 +87,7 @@ defmodule ExAgent.Catalog do
   @spec fingerprint(keyword()) :: {:ok, definition_ref()} | {:error, term()}
   def fingerprint(opts) do
     label = "Catalog.fingerprint"
-    required = [:id, :agent, :policy, :model_ref, :model_codec]
-    opts = Options.validate!(opts, label, required ++ [:permissions, :rehydrate_tools], required)
+    opts = Options.validate!(opts, label, @fingerprint_options, @fingerprint_required)
 
     Options.check!(Record.text?(opts[:id]), label, :id, "a definition identifier")
     Options.check!(is_struct(opts[:agent], ExAgent), label, :agent, "an ExAgent definition")
@@ -107,6 +115,7 @@ defmodule ExAgent.Catalog do
     opts[:agent] |> ExAgent.Run.Config.definition!() |> Fingerprint.reference(Map.new(opts))
   end
 
+  @doc candidate_variants: [:workflow_entries]
   @doc """
   Build a catalogue from `{reference, agent, binding, tools}` entries.
   The shorthand `{reference, agent, binding}` uses the agent's declared tools.
@@ -147,6 +156,7 @@ defmodule ExAgent.Catalog do
 
   def new(_), do: Options.invalid!("Catalog.new", :entries, "a list of versioned definitions")
 
+  @doc candidate_variants: [:handoff_policies, :workflow_entries]
   @doc """
   Resolve an exact definition reference or the identity reported for a run
   or effect leaf. The lookup checks every supplied binding field and reports

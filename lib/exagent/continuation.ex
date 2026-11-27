@@ -274,7 +274,7 @@ defmodule ExAgent.Continuation do
     end
   end
 
-  @doc stability: :candidate, validated_options: {@census_options, []}
+  @doc validated_options: {@census_options, []}
   @doc """
   Count records in a trusted Store scope or list of scopes by saved definition,
   policy, model references and status. The result contains the total
@@ -298,7 +298,16 @@ defmodule ExAgent.Continuation do
              open: non_neg_integer(),
              closed: non_neg_integer(),
              unclassified: non_neg_integer(),
-             groups: [map()]
+             groups: [
+               %{
+                 kind: :agent | :composition | :flow,
+                 definition: versioned_reference(),
+                 policy: versioned_reference(),
+                 model_ref: versioned_reference() | nil,
+                 count: pos_integer(),
+                 statuses: %{run_status() => pos_integer()}
+               }
+             ]
            }}
           | {:error, term()}
   def census(store, opts \\ []) do
@@ -1284,7 +1293,7 @@ defmodule ExAgent.Continuation do
     end)
   end
 
-  @doc stability: :candidate, validated_options: @reconcile_tool_options
+  @doc validated_options: @reconcile_tool_options
   @doc """
   Look up a write's outcome through its tool's declared reconciler. An arity-two
   reconciler can read the result of a stored external deferral, including one
@@ -1651,7 +1660,7 @@ defmodule ExAgent.Continuation do
     not is_nil(catalog)
   end
 
-  @doc stability: :candidate, validated_options: @administrative_options.adopt
+  @doc validated_options: @administrative_options.adopt
   @doc """
   Authorize a settled agent conversation to start its next turn under a
   specific catalogue definition. Supply the exact `:record_id`, `:revision`,

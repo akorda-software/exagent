@@ -1820,7 +1820,8 @@ invoice can differ from the estimate. See `ExAgent.UsageLimits` and
 
 ## Reserve a shared spend budget
 
-Attach a candidate `ExAgent.UsageLimits.Budget` to the agent definition.
+Attach an `ExAgent.UsageLimits.Budget` to the agent definition with the
+candidate `:spend_budget` option.
 Choose the tenant in the host after authorization. The account can serve
 multiple agent definitions, conversations and background Jobs. An execution
 scope passes the budget to its descendants, Judge and Advisor consultations,

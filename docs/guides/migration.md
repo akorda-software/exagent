@@ -130,6 +130,20 @@ new minor. Keep compatible readers for saved records. Replace calls to
 internal modules or hidden functions with a documented public API.
 [Support policy](support.md#api-stability)
 
+### Use the stable operational APIs
+
+Keep existing catalogue references, budget accounts and C7 bindings when
+adopting the stable catalogue, recovery, spend and erasure APIs. Look up
+candidate fields in erasure and sweep replies by key. The native OpenTelemetry
+adapter and the generated chat's view, reader and flat-form helpers also
+follow stable SemVer. [Candidate options and fields](support.md#api-stability)
+
+Use the original request ID with `Chat.Reader.admission/4` or `/5`.
+A receipt with a different ID yields `{:error, :idempotency_conflict}`.
+Reload forms for the authorized deferred call with `Chat.InputForm.present/2`
+before accepting a submission. Handle `{:error, :invalid_mcp_input}` from
+`responses/3` for invalid submissions and malformed form projections.
+
 ### Update the final 3.0 candidate contracts
 
 Update code adopted from earlier 3.0 candidates.
@@ -463,7 +477,7 @@ to that group when called with any member ID.
 
 ### Erase a conversation by subject
 
-Expose the candidate `ExAgent.Retention.erase/3` to an authorized operator
+Expose `ExAgent.Retention.erase/3` to an authorized operator
 using the subject's scoped Store.
 The generation and optional expiry are written in the existing PostgreSQL
 `data` column. Readers still accept the earlier phase-only tombstones.
@@ -1132,8 +1146,8 @@ read the result with `wait/3` or `wait_job`.
   on the Repo for the PostgreSQL adapter. Select an authorized tenant
   account when building the agent. Use that account in the trusted definitions
   for C7 restore, including the durable Job resolver.
-- Pass a candidate `ExAgent.UsageLimits.Budget` as `:spend_budget` on the
-  definition. Replace `reservation_microcents` with `reservation_cents` and
+- Pass `ExAgent.UsageLimits.Budget` with the candidate `:spend_budget` option
+  on the definition. Replace `reservation_microcents` with `reservation_cents` and
   `limit_microcents` with `limit_cents`. Divide existing values by 1,000,000.
   Apply the same conversion to the amount passed to `Budget.reconcile/3`.
   Read `held_cents` from `Budget.Postgres.pending/2`. Use `Decimal` for

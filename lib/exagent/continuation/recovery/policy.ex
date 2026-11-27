@@ -1,9 +1,9 @@
 defmodule ExAgent.Continuation.Recovery.Policy do
-  @moduledoc stability: :candidate
+  @moduledoc stability: :stable, api_struct: :internal
   @moduledoc """
   Versioned decisions for supervised recovery of an uncertain continuation.
 
-  **Stability — Candidate.**
+  **Stability — Stable.**
 
   Version 1 closes model-only uncertainty by default. It can prepare one
   linked retry for a declared read, or look up a write's outcome by its
@@ -17,6 +17,7 @@ defmodule ExAgent.Continuation.Recovery.Policy do
 
   @label "Continuation.Recovery.Policy.default"
   @reference %{"id" => "exagent-default-recovery", "version" => "1"}
+  @default_options [model: :cancel, resolve_tool: nil]
   @enforce_keys [:reference, :decision]
   @derive {Inspect, only: []}
   defstruct @enforce_keys
@@ -44,6 +45,7 @@ defmodule ExAgent.Continuation.Recovery.Policy do
     %__MODULE__{reference: reference, decision: decide}
   end
 
+  @doc validated_options: {@default_options, []}
   @doc """
   Build the versioned policy for `Continuation.Recovery`. With no options,
   model-only uncertainty closes as `:cancelled` with its evidence intact.
@@ -66,7 +68,7 @@ defmodule ExAgent.Continuation.Recovery.Policy do
   """
   @spec default(keyword()) :: t()
   def default(opts \\ []) do
-    opts = Options.validate!(opts, @label, model: :cancel, resolve_tool: nil)
+    opts = Options.validate!(opts, @label, @default_options)
 
     valid_model? =
       case opts[:model] do
