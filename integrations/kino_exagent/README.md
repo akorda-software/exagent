@@ -1,7 +1,12 @@
 # KinoExAgent
 
-Candidate Livebook integration for the ExAgent checkout. From the notebook
-setup cell, install the package using the checkout path on the Livebook runtime.
+Candidate Livebook integration for ExAgent 3.0. Open the approval notebook
+from the checkout and evaluate it to see a pause, a crashed owner and a
+resumed run with one publication. It runs without provider credentials.
+[Approval notebook](https://github.com/akorda-software/exagent/blob/main/examples/durable_approval.livemd)
+
+For other notebooks, install the package using the checkout path on the
+Livebook runtime.
 
 ```elixir
 checkout = System.fetch_env!("EXAGENT_PATH")
@@ -11,11 +16,19 @@ Mix.install(
 )
 ```
 
+Once ExAgent 3.0 and KinoExAgent 0.1 are available on Hex, the setup cell can
+install the published package.
+
+```elixir
+Mix.install([{:kino_exagent, "~> 0.1.0"}], config: [req_llm: [load_dotenv: false]])
+```
+
 Evaluate an `ExAgent.Result`, `ExAgent.Message.Response` or `ExAgent.Event`
 in a cell to render it. `KinoExAgent.view/1` returns a view for composition.
-Results show accepted output on success. The response renderer shows the
-answer of the supplied raw model response. Events use ExAgent's
-content-free projection.
+Results show usage coverage, token counts and the estimated cost or known
+subtotal, plus accepted output on success. The response renderer shows the
+answer of the supplied raw model response. Events use ExAgent's content-free
+projection.
 
 This cell starts a conversation for exploring the widget offline.
 
@@ -71,3 +84,8 @@ Run the tests from this directory with the checkout's supported Mix tooling.
 mix deps.get
 EXAGENT_OFFLINE=1 mix test --warnings-as-errors
 ```
+
+Build a Hex preview in this directory with `EXAGENT_KINO_HEX=1 mix hex.build`.
+From the repository root, `bin/check-livebook /tmp/exagent-livebook-check`
+builds both previews and evaluates the notebook against the unpacked TARs.
+Pass a fresh directory. The first run can download dependencies from Hex.

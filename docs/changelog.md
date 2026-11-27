@@ -37,6 +37,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   returns `{:error, :invalid_mcp_input}` for a malformed projection.
   [Migration](guides/migration.md#use-the-stable-operational-apis)
 
+- The offline approval notebook crashes the original Server after persisting
+  the edited approval. A new owner resumes the same run and verifies one
+  publication after duplicate delivery. It shows token usage and estimated
+  spend with an ETS Budget. The candidate `kino_exagent` package includes
+  Hex metadata and a packaged notebook check.
+  [Livebook walkthrough](guides/durability-and-approvals.md#choose-what-must-survive)
+
 - `mix exagent.upgrade` pins rollback to the prior unified version found in
   the selected Repo's migration files. An upgrade from 2.x rolls back to 0
   and preserves the legacy tables. Check the pin in any pending migration

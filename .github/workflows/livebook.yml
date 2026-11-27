@@ -1,0 +1,40 @@
+name: Livebook notebook
+
+on:
+  push:
+    paths:
+      - .github/workflows/livebook.yml
+      - bin/check-livebook
+      - examples/durable_approval.livemd
+      - integrations/kino_exagent/**
+      - lib/**
+      - mix.exs
+  pull_request:
+    paths:
+      - .github/workflows/livebook.yml
+      - bin/check-livebook
+      - examples/durable_approval.livemd
+      - integrations/kino_exagent/**
+      - lib/**
+      - mix.exs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  notebook:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
+        with:
+          otp-version: "29.0.5"
+          elixir-version: "1.20.0"
+
+      - name: Build both Hex previews and run the packaged notebook
+        run: bin/check-livebook "$RUNNER_TEMP/exagent-livebook"

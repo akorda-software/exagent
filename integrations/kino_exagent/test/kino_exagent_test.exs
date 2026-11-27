@@ -3,7 +3,7 @@ defmodule KinoExAgentTest do
   import Kino.Test
 
   alias ExAgent.{Event, Guardrail, Models.Test, Server}
-  alias ExAgent.Message.{Response, Part}
+  alias ExAgent.Message.{Response, Part, Usage}
 
   setup :configure_livebook_bridge
 
@@ -14,6 +14,8 @@ defmodule KinoExAgentTest do
     result = %{result | model: "private-model-state"}
     output = Kino.Render.to_livebook(result)
     assert inspect(output) =~ "Final answer"
+    assert inspect(output) =~ "input unknown · output unknown"
+    assert inspect(output) =~ "Estimated cost · unknown"
     refute inspect(output) =~ "private-model-state"
     refute inspect(output) =~ "User input"
 
@@ -105,16 +107,15 @@ defmodule KinoExAgentTest do
                     %{update: {:replace, [%{text: "Generating…\n\nPrivate candidate"}]}}}
   end
 
-  test "the approval notebook renders its terminal and runs the approved effect once" do
-    notebook = Path.expand("../../../examples/durable_approval.livemd", __DIR__)
+  test "the result renderer labels an incomplete cost as a known subtotal" do
+    usage =
+      Usage.with_estimated_cost(%Usage{input_tokens: 0, output_tokens: nil}, {:partial, 0.5})
 
-    code =
-      ~r|```elixir\n(.*?)\n```|s
-      |> Regex.scan(File.read!(notebook), capture: :all_but_first)
-      |> Enum.map_join("\n\n", &hd/1)
-
-    assert {%{effects: 1}, _} = Code.eval_string(code, [], file: notebook)
-    assert_output(%{type: :grid, outputs: [_, %{text: "Published"}]})
+    agent = ExAgent.new(model: %Test{script: ["Answer"], usage: usage})
+    assert {:ok, %{cost_cents: nil, cost_status: :unknown} = result} = ExAgent.run(agent, "Ask")
+    assert %{outputs: [%{text: summary}, _]} = Kino.Render.to_livebook(result)
+    assert summary =~ "input 0 · output unknown · partial"
+    assert summary =~ "Estimated cost · 0.5 cents (known subtotal)"
   end
 
   defp mount(preview, answer, opts) do

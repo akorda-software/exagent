@@ -2181,6 +2181,13 @@ sobrevivir a la muerte del proceso o de la VM y reanudar el cursor confirmado si
 efectos. ExAgent no posee la base de datos ni autoriza a nadie: el host aporta Store, plantillas,
 códecs y autorización; el registro solo contiene datos y evidencia.
 
+El cuaderno de aprobación mata al propietario del Server tras guardar la
+decisión. Mantiene el Store ETS, el Budget ETS y el registro del efecto en
+procesos de la misma VM. La nueva instancia carga la revisión aprobada y
+reanuda el mismo run. El cuaderno prueba el rechazo de la referencia ya
+consumida y compara el saldo del Budget con el uso y el coste estimado.
+[Recorrido en Livebook](../guides/durability-and-approvals.md#choose-what-must-survive)
+
 **Módulos.**
 - `ExAgent.Store`: behaviour y dispatcher. Callbacks de snapshot (`save/load/list/delete_agent_snapshot`, `*_session_snapshot`) y callbacks atómicos opcionales `capabilities/1`, `load_record/2`, `transition/4`, `scan_records/3`, que solo implementan los adaptadores incluidos. Además `normalize/1`, `scoped/2`, `require_continuation/2` y la validación de acuses.
 - `ExAgent.Store.ContractCase`: suite ExUnit para el contrato público de
@@ -4220,6 +4227,18 @@ Reabrir uno exige una entrada en el registro de decisiones.
   La CLI verifica instalación, upgrade y rollback a 0. Las pruebas
   comprueban el esquema completo, las guardas de rollback y el rechazo de
   los formatos intermedios.
+
+### 2026-11-27 — Cuaderno de aprobación con caída del propietario (P8, ola 37)
+
+- **Decisión.** Ampliar el cuaderno existente con un Server que se mata
+  después de guardar la aprobación, una salida validada por esquema y un
+  Budget ETS. El modelo programado fija los datos de uso y coste. La celda
+  OpenAI se activa a mano y usa el códec de ReqLLM.
+- **Distribución.** El compañero candidato `kino_exagent` tiene un perfil
+  Hex con dependencia de ExAgent 3.0. La comprobación de CI ejecuta las
+  celdas del TAR del núcleo e instala ambos paquetes desde sus TARs
+  desempaquetados. ETS conserva el estado durante la caída del Server
+  dentro de la VM.
 
 ### 2026-11-27 — Reversión generada y validación de configuración (ola 35)
 

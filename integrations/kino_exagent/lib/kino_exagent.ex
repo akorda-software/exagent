@@ -13,15 +13,19 @@ defmodule KinoExAgent do
   @doc """
   Build a Kino view of a terminal result, raw model response or event.
 
-  Results display successful output and qualified usage status. Responses
+  Results display successful output, token counts, and qualified cost. Responses
   display the answer as text. Events use ExAgent's content-free projection.
   Use `chat/2` to display a conversation with protected output.
   """
   @spec view(Result.t() | Response.t() | Event.t()) :: Kino.Layout.t() | Kino.Text.t()
-  def view(%Result{} = result) do
+  def view(%Result{usage: usage} = result) do
     summary =
-      "Run #{result.status} · #{result.request_count} requests · " <>
-        "#{result.tool_calls} tool calls · usage #{result.usage_status}"
+      """
+      Run #{result.status} · #{result.request_count} model requests · #{result.tool_calls} tool calls
+      Tokens · input #{usage.input_tokens || "unknown"} · output #{usage.output_tokens || "unknown"} · #{result.usage_status}
+      Estimated cost · #{cost(result)}
+      """
+      |> String.trim_trailing()
 
     if result.status == :succeeded,
       do: Kino.Layout.grid([label(summary), text(result.output)]),
@@ -62,6 +66,16 @@ defmodule KinoExAgent do
 
     Kino.start_child!({KinoExAgent.ChatSession, {server, transcript, activity, form, opts}})
     Kino.Layout.grid([transcript, activity, form])
+  end
+
+  defp cost(%Result{cost_status: :known, cost_cents: cents}) when is_number(cents),
+    do: "#{cents} cents"
+
+  defp cost(%Result{usage: usage}) do
+    case get_in(usage.accounting, ["cost", "subtotal_cents"]) do
+      cents when is_number(cents) -> "#{cents} cents (known subtotal)"
+      _ -> "unknown"
+    end
   end
 
   defp label(value), do: Kino.Text.new(value, style: [font_weight: :bold])

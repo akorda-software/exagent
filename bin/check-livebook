@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+work=$(realpath -m -- "${1:?Usage: bin/check-livebook NEW_WORK_DIR}")
+mkdir -- "$work"
+
+export EXAGENT_CHECK_ROOT="$root"
+if [[ -f "$root/.exagent-local/check-env.sh" ]]; then
+  source "$root/.exagent-local/check-env.sh"
+fi
+
+unset MIX_EXS MIX_PATH MIX_DEPS_PATH MIX_BUILD_PATH MIX_INSTALL_RESTORE_PROJECT_DIR MIX_TEST_PARTITION
+export MIX_ENV=dev MIX_TARGET=host EXAGENT_OFFLINE=1
+
+(
+  cd -- "$root"
+  mix hex.build --output "$work/exagent.tar" > "$work/exagent-build.log" 2>&1 ||
+    { cat "$work/exagent-build.log" >&2; exit 1; }
+  cd -- "$root/integrations/kino_exagent"
+  EXAGENT_KINO_HEX=1 mix hex.build --output "$work/kino_exagent.tar"
+)
+
+unpack() {
+  mkdir -p -- "$2"
+  tar -xOf "$1" contents.tar.gz | tar -xz -C "$2"
+  tar -xOf "$1" metadata.config > "$2/hex_metadata.config"
+}
+
+core="$work/exagent"
+kino="$core/integrations/kino_exagent"
+unpack "$work/exagent.tar" "$core"
+unpack "$work/kino_exagent.tar" "$kino"
+
+cd -- "$work"
+elixir -e '
+  [core, kino] =
+    Enum.map(System.argv(), fn path ->
+      {:ok, terms} = :file.consult(path)
+      Map.new(terms)
+    end)
+
+  %{"name" => "kino_exagent", "licenses" => ["MIT"], "requirements" => requirements} = kino
+  deps =
+    Map.new(requirements, fn terms ->
+      dep = Map.new(terms)
+      {dep["name"], dep}
+    end)
+
+  %{"optional" => false, "repository" => "hexpm", "requirement" => requirement} = deps["exagent"]
+  true = Version.match?(core["version"], requirement)
+' -- "$core/hex_metadata.config" "$kino/hex_metadata.config"
+
+unset EXAGENT_PATH LB_OPENAI_API_KEY
+export MIX_INSTALL_DIR="$work/install"
+export EXAGENT_NOTEBOOK="$core/examples/durable_approval.livemd"
+elixir "$root/integrations/kino_exagent/test/notebook_test.exs"

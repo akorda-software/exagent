@@ -15,10 +15,12 @@ that boundary needs.
 
 None of these makes an arbitrary external effect transactional or exactly once.
 
-Open the packaged `examples/durable_approval.livemd` in Livebook to edit a
-proposed release-note title, approve it and deliver the same job twice. The
-scripted model needs no credentials. Its independent effect counter shows
-one publication with the reviewer's title. [Open the notebook source](https://github.com/akorda-software/exagent/blob/main/examples/durable_approval.livemd).
+Open `examples/durable_approval.livemd` in Livebook and evaluate all cells.
+The scripted model pauses for approval. The notebook stores the reviewer's
+edited title, kills the Server and resumes the same run in a new Server. Its
+independent publication log shows one effect after a duplicate delivery,
+and its ETS Budget shows the fixture charges before and after recovery.
+[Open the notebook source](https://github.com/akorda-software/exagent/blob/main/examples/durable_approval.livemd)
 
 ## Add a conversation checkpoint
 

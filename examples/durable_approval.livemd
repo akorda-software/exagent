@@ -1,130 +1,267 @@
-# Approve an edited release note
+# Pause, crash, and resume an approved tool
 
 ```elixir
-unless Code.ensure_loaded?(ExAgent) do
+unless Code.ensure_loaded?(KinoExAgent) do
   checkout = System.get_env("EXAGENT_PATH") || Path.expand("..", __DIR__)
   kino = Path.join([checkout, "integrations", "kino_exagent"])
 
   deps =
-    if File.exists?(Path.join(kino, "mix.exs")),
-      do: [{:kino_exagent, path: kino}],
-      else: [{:exagent, path: checkout}]
+    if File.regular?(Path.join(kino, "mix.exs")) do
+      [{:exagent, path: checkout, override: true}, {:kino_exagent, path: kino}]
+    else
+      [{:kino_exagent, "~> 0.1.0"}]
+    end
 
   Mix.install(deps, config: [req_llm: [load_dotenv: false]])
 end
 ```
 
-## Prepare the review
+## Try it without a key
 
-Open this file from the checkout in Livebook. If your runtime is on another machine, set
-`EXAGENT_PATH` to the absolute path of its ExAgent checkout before running setup. The
-scripted model asks to publish a note. Its tool records the approved title in a local
-Agent so we can count actual invocations independently of the continuation record.
+Open this file from the checkout in a standalone Livebook runtime. Click
+**Evaluate** under **Verify the publication and spend** to run the demo.
+If the runtime sees the checkout at a different location, set
+`EXAGENT_PATH` to its absolute path. The setup can use Hex once ExAgent 3.0
+and KinoExAgent 0.1 are published.
+
+A scripted model proposes publishing a release note. The notebook acts as
+the trusted reviewer and edits the proposed title. It kills the Server after
+the decision is stored, starts a new owner, and resumes the same run.
+The tool records the published title in a separate in-memory process.
 
 ```elixir
-alias ExAgent.{Continuation, Models.Test, Store, Tool}
-alias ExAgent.Message.Part.ToolCall
+defmodule ReleaseNoteDemo do
+  alias ExAgent.{Model, Result, Server, Store, Tool}
+  alias ExAgent.UsageLimits.Budget
 
-{:ok, notes} = Agent.start_link(fn -> [] end)
+  @editor "notebook-editor"
+  @limit_cents 10
+  @title_schema %{"type" => "string", "minLength" => 1}
 
-publish = Tool.new(
-  name: "publish",
-  requires_approval: true,
-  takes_ctx: false,
-  parameters_json_schema: %{
-    "type" => "object",
-    "properties" => %{"title" => %{"type" => "string", "minLength" => 1}},
-    "required" => ["title"],
-    "additionalProperties" => false
-  },
-  call: fn %{"title" => title} ->
-    Agent.update(notes, &[title | &1])
-    {:ok, title}
+  def run(model, codec, title) do
+    children = [
+      {Store.ETS, name: __MODULE__.Store},
+      {Budget.ETS,
+       name: __MODULE__.Ledger, limit_cents: @limit_cents, window_ms: :timer.hours(24 * 365)}
+    ]
+
+    {:ok, supervisor} = Supervisor.start_link(children, strategy: :one_for_one)
+
+    try do
+      {:ok, notes} = Supervisor.start_child(supervisor, {Agent, fn -> [] end})
+      budget = Budget.new(adapter: {Budget.ETS, __MODULE__.Ledger}, reservation_cents: 2)
+      publish = publish_tool(notes)
+
+      agent =
+        ExAgent.new(
+          model: model,
+          model_settings: [max_tokens: 256],
+          tools: [publish],
+          output: object(%{"title" => @title_schema, "published" => %{"type" => "boolean"}}),
+          spend_budget: budget
+        )
+
+      opts = [
+        agent: agent,
+        agent_id: "release-note",
+        namespace: "livebook",
+        store: {Store.ETS, __MODULE__.Store},
+        continuation: %{
+          definition: %{"id" => "release-note", "version" => "1"},
+          policy: %{"id" => "editor-review", "version" => "1"},
+          model_ref: %{"id" => Model.model_name(model), "version" => "1"},
+          model_codec: codec,
+          durability: :ephemeral,
+          expires_at: nil,
+          lease_ms: 30_000
+        }
+      ]
+
+      {:ok, before} = Budget.balance(budget, [])
+      owner = start_owner(supervisor, opts, :original)
+
+      prompt = """
+      Call publish_note to publish a note titled Draft. Return the title
+      from the tool receipt and indicate whether the note was published.
+      """
+
+      {:ok, %Result{status: :paused, run_id: run_id}} =
+        Server.chat(owner, prompt, timeout: 15_000)
+
+      {:ok, [%{tool_name: "publish_note", run_id: ^run_id} = request]} = Server.pending(owner)
+      [] = Agent.get(notes, & &1)
+      {:ok, paused} = Budget.balance(budget, [])
+
+      authorize = fn
+        @editor, operation, %{tool_name: "publish_note", run_id: ^run_id}
+        when operation in [:edit, :approve] ->
+          {:ok, @editor}
+
+        _, _, _ ->
+          {:error, :unauthorized}
+      end
+
+      {:ok, %{status: :approved, continuation: reference}} =
+        Server.decide(owner, request, {:approve, args: %{"title" => title}},
+          actor: @editor,
+          authorize: authorize,
+          tool: publish
+        )
+
+      monitor = Process.monitor(owner)
+      Process.exit(owner, :kill)
+
+      receive do
+        {:DOWN, ^monitor, :process, ^owner, :killed} -> :ok
+      after
+        5_000 -> raise "The original Server did not exit"
+      end
+
+      restored = start_owner(supervisor, opts, :restored)
+
+      {:ok, %{status: :approved, run_id: ^run_id, continuation: ^reference}} =
+        Server.continuation(restored)
+
+      {:ok, %Result{status: :succeeded, run_id: ^run_id} = result} =
+        Server.resume(restored, reference, timeout: 15_000)
+
+      {:error, :continuation_conflict} = Server.resume(restored, reference, timeout: 5_000)
+      {:ok, %{status: :completed, run_id: ^run_id}} = Server.continuation(restored)
+      {:ok, finished} = Budget.balance(budget, [])
+
+      %{
+        result: result,
+        effects: Agent.get(notes, & &1),
+        balances: [before: before, paused: paused, finished: finished]
+      }
+    after
+      Supervisor.stop(supervisor)
+    end
   end
-)
 
-call = %ToolCall{tool_name: "publish", tool_call_id: "note", args: %{"title" => "Draft"}}
-agent = ExAgent.new(model: %Test{script: [{:tool_calls, [call]}, "Published"]}, tools: [publish])
-```
+  def render(%{result: result, effects: effects, balances: balances}) do
+    rows =
+      Enum.map_join(balances, "\n", fn {stage, balance} ->
+        charge = balance.charged_cents || "unknown"
+        coverage = if balance.partial?, do: "partial", else: "complete"
+        "| #{stage} | #{charge} | #{balance.held_cents} | #{coverage} |"
+      end)
 
-## Pause before the tool runs
+    Kino.render(
+      Kino.Markdown.new("""
+      **Paused** to approve `publish_note` with zero publications. #{@editor} approved the edited title.
 
-To repeat the full exercise, evaluate from “Prepare the review” for a fresh effect
-counter and run ID. The scoped ETS Store survives
-the run process. Stopping its table owner or restarting the notebook VM loses the record.
-PostgreSQL and an application-owned Repo are needed for the bundled durable database
-backend. With ETS we explicitly admit ephemeral storage. The codec stores the script
-position so resuming uses the second model response.
+      **Crashed** the Server. A new Server loaded the approved revision and resumed run
+      #{result.run_id}. C7 rejected the same resume reference on the second delivery.
 
-From the checkout, the paused result is rendered by the optional Kino package.
+      **Completed** with #{length(effects)} publication in the independent tool record.
 
-```elixir
-store = Store.scoped(:ets, "notebook")
-id = "note-#{System.unique_integer([:positive, :monotonic])}"
-binding_ref = %{"id" => "publish-example", "version" => "1"}
+      | Stage | Budget charged (cents) | Held (cents) | Coverage |
+      | --- | ---: | ---: | --- |
+      #{rows}
 
-config = %{
-  store: store,
-  id: id,
-  definition: binding_ref,
-  policy: binding_ref,
-  model_ref: binding_ref,
-  model_codec: %{
-    dump: fn model -> {:ok, %{"index" => model.index}} end,
-    load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
-  },
-  durability: :ephemeral,
-  expires_at: nil,
-  lease_ms: 30_000
-}
+      This local Budget has a #{@limit_cents}-cent limit.
+      """)
+    )
 
-{:ok, %{status: :paused} = paused} =
-  ExAgent.run(agent, "Publish the note", continuation: config)
+    Kino.render(result)
+  end
 
-{:ok, [request]} = Continuation.pending(store, id)
-%{"title" => "Draft"} = request.args
-[] = Agent.get(notes, & &1)
-if Code.ensure_loaded?(KinoExAgent), do: paused, else: %{status: paused.status}
-```
+  defp start_owner(supervisor, opts, id) do
+    child = Supervisor.child_spec({Server, opts}, id: id, restart: :temporary)
+    {:ok, pid} = Supervisor.start_child(supervisor, child)
+    pid
+  end
 
-## Edit and approve
+  defp publish_tool(notes) do
+    Tool.new(
+      name: "publish_note",
+      description: "Publish a release note and return its title.",
+      effect: :write,
+      requires_approval: true,
+      takes_ctx: false,
+      parameters_json_schema: object(%{"title" => @title_schema}),
+      call: fn %{"title" => title} ->
+        Agent.update(notes, &[title | &1])
+        {:ok, title}
+      end
+    )
+  end
 
-Change the title below before evaluating the cell. The trusted reviewer supplies the
-tool definition so the edited arguments pass its schema. In an application, resolve
-the actor from the authenticated session and authorize access to this specific review.
-
-```elixir
-edited_title = "November release notes"
-reviewer = [
-  actor: :notebook_reviewer,
-  authorize: fn :notebook_reviewer, operation, _target when operation in [:edit, :approve] ->
-    {:ok, "notebook-reviewer"}
-  end,
-  tool: publish
-]
-
-{:ok, %{status: :approved, continuation: ref}} =
-  Continuation.decide(store, request, {:approve, args: %{"title" => edited_title}}, reviewer)
-```
-
-## Deliver the same job twice
-
-Both deliveries consult the same stored run. The first resumes the approved revision.
-The second acknowledges the completed record. A worker that finds an uncertain outcome
-must hand it back to the host for reconciliation.
-
-```elixir
-deliver = fn ->
-  case Continuation.get(store, id) do
-    {:ok, %{status: :approved}} -> ExAgent.resume(agent, ref, continuation: config)
-    {:ok, %{status: :completed}} -> :already_completed
-    other -> {:recovery_required, other}
+  defp object(properties) do
+    %{
+      "type" => "object",
+      "properties" => properties,
+      "required" => Enum.sort(Map.keys(properties)),
+      "additionalProperties" => false
+    }
   end
 end
+```
 
-{:ok, %{status: :succeeded, output: "Published"} = result} = deliver.()
-:already_completed = deliver.()
-[^edited_title] = titles = Agent.get(notes, & &1)
-if Code.ensure_loaded?(KinoExAgent), do: apply(Kino, :render, [result])
-%{effects: length(titles), published: titles}
+The Store, Budget and publication log survive the Server's death in this
+VM. They are local to the exercise. Use a PostgreSQL Store to retain C7
+records across VM restarts. A crash with an unconfirmed write calls for
+reconciliation before further execution.
+
+## Verify the publication and spend
+
+The scripted model returns two replies with fixture token counts and an
+estimated cost of 1.25 cents each. The final reply is validated against the
+output schema. The publication log checks the actual tool invocation.
+
+```elixir
+alias ExAgent.{Models.Test, Result}
+alias ExAgent.Message.{Part.ToolCall, Usage}
+
+title = "November release notes"
+publish = %ToolCall{tool_name: "publish_note", tool_call_id: "note", args: %{"title" => "Draft"}}
+
+receipt = %ToolCall{
+  tool_name: "final_result",
+  tool_call_id: "receipt",
+  args: %{"title" => title, "published" => true}
+}
+
+usage = Usage.with_estimated_cost(%Usage{input_tokens: 30, output_tokens: 10}, 1.25)
+model = %Test{script: [{:tool_calls, [publish]}, {:tool_calls, [receipt]}], usage: usage}
+
+codec = %{
+  dump: fn %Test{index: index} -> {:ok, %{"index" => index}} end,
+  load: fn %Test{} = model, %{"index" => index} -> {:ok, %{model | index: index}} end
+}
+
+demo = ReleaseNoteDemo.run(model, codec, title)
+%Result{output: %{"title" => ^title, "published" => true}, output_mode: :tool} = demo.result
+[^title] = demo.effects
+
+ReleaseNoteDemo.render(demo)
+Kino.nothing()
+```
+
+## Optional · use OpenAI
+
+Add an `OPENAI_API_KEY` Livebook secret and grant this notebook access.
+Set `try_openai` below to `true` and evaluate this cell to run a fresh
+exercise with ReqLLM. The model may choose a different sequence. This cell
+sends requests to OpenAI and can incur charges. The note is still written to
+the notebook's local log.
+
+```elixir
+alias ExAgent.Models.ReqLLM
+
+try_openai = false
+
+openai_model = fn api_key ->
+  ReqLLM.new(model: "openai:gpt-4o-mini", api_key: api_key, total_timeout: 10_000)
+end
+
+if try_openai do
+  model = openai_model.(System.fetch_env!("LB_OPENAI_API_KEY"))
+  live = ReleaseNoteDemo.run(model, ReqLLM.codec(), title)
+  [^title] = live.effects
+  ReleaseNoteDemo.render(live)
+end
+
+Kino.nothing()
 ```
