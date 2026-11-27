@@ -962,6 +962,7 @@
          {:type, :t, 0, [stability: :stable]}
        ],
        fields: [
+         {:follow_up, nil, :optional, :candidate},
          {:job_id, nil, :required, :stable},
          {:status, nil, :required, :stable},
          {:tool_name, nil, :required, :stable}
@@ -1585,7 +1586,8 @@
     {ExAgent.Server,
      [
        api: [
-         {:function, :abort, 2, [stability: :stable, arities: [1, 2]]},
+         {:function, :abort, 2,
+          [stability: :stable, arities: [1, 2], candidate_options: [:cancel_follow_ups]]},
          {:function, :abort_run, 3, [stability: :stable, arities: [2, 3]]},
          {:function, :ack_events, 4, [stability: :stable, arities: [3, 4]]},
          {:function, :attach, 3, [stability: :stable, arities: [2, 3]]},

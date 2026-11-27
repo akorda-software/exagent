@@ -54,6 +54,8 @@ defmodule ExAgent.Continuation.Recovery do
   }
 
   alias ExAgent.Continuation.{Deferral, Record, Recovery.Policy, RunHeader}
+  alias ExAgent.Jobs.Durable.FollowUps
+  alias ExAgent.Store.FollowUps, as: FollowUpStore
   require CallTimeout
 
   @label "Continuation.Recovery"
@@ -89,6 +91,13 @@ defmodule ExAgent.Continuation.Recovery do
   Supported Stores are supervised ETS and PostgreSQL with the recovery index
   included in unified migration 1. PostgreSQL indexes timers after unified
   migration 3.
+
+  Enable candidate `:follow_ups` with `[conversations: MyApp.Conversations]`
+  to scan one page of due follow-ups per sweep. For PostgreSQL, apply unified
+  migration 4. The authorizer receives `:deliver_follow_up` with a target
+  containing `:namespace`, conversation `:id`, `:follow_up_id` and UTC
+  millisecond `:retry_at`. The optional unary `:run_options` receives that
+  target and supplies trusted options for the new turn.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
@@ -106,6 +115,10 @@ defmodule ExAgent.Continuation.Recovery do
   rows count as rejected and appear under `:issues` with their physical keys and reasons.
   Other candidates in the page are still processed. A timeout after dispatch returns
   `{:error, :result_unconfirmed}`. The sweep may still finish.
+
+  With `:follow_ups`, successful recovery scans also include `:follow_ups`
+  with the counts of `:submitted`, `:deferred` and `:rejected` deliveries,
+  or the follow-up scan error. Submission can precede the durable turn start.
   """
   @spec sweep(GenServer.server(), keyword()) ::
           {:ok,
@@ -115,6 +128,13 @@ defmodule ExAgent.Continuation.Recovery do
              required(:left) => non_neg_integer(),
              required(:rejected) => non_neg_integer(),
              optional(:woken) => non_neg_integer(),
+             optional(:follow_ups) =>
+               %{
+                 submitted: non_neg_integer(),
+                 deferred: non_neg_integer(),
+                 rejected: non_neg_integer()
+               }
+               | {:error, term()},
              optional(:issues) => [%{key: String.t(), reason: :orphan_lease | :unexpected_lease}]
            }}
           | {:error, term()}
@@ -135,6 +155,7 @@ defmodule ExAgent.Continuation.Recovery do
           :authorize,
           namespaces: nil,
           on_ready: nil,
+          follow_ups: nil,
           policy: Policy.default(),
           interval_ms: 5_000,
           page_size: 50
@@ -182,7 +203,7 @@ defmodule ExAgent.Continuation.Recovery do
       )
     end
 
-    opts
+    Keyword.update!(opts, :follow_ups, &FollowUps.options!/1)
   end
 
   defp store_options!(opts) do
@@ -215,7 +236,9 @@ defmodule ExAgent.Continuation.Recovery do
 
   @impl true
   def init(opts) do
-    state = Map.merge(Map.new(opts), %{cursor: nil, remaining: [], cursors: %{}})
+    state =
+      Map.merge(Map.new(opts), %{cursor: nil, remaining: [], cursors: %{}, follow_up_cursors: %{}})
+
     schedule(state)
     {:ok, state}
   end
@@ -256,7 +279,13 @@ defmodule ExAgent.Continuation.Recovery do
             do: Map.put(state.cursors, namespace, context.cursor),
             else: Map.delete(state.cursors, namespace)
 
-        {reply, %{state | remaining: remaining, cursors: cursors}}
+        {reply,
+         %{
+           state
+           | remaining: remaining,
+             cursors: cursors,
+             follow_up_cursors: context.follow_up_cursors
+         }}
 
       {:error, _} = error ->
         event(:scan, :rejected)
@@ -272,7 +301,14 @@ defmodule ExAgent.Continuation.Recovery do
 
     if valid_namespaces?(namespaces) do
       namespaces = Enum.uniq(namespaces)
-      {:ok, %{state | remaining: namespaces, cursors: Map.take(state.cursors, namespaces)}}
+
+      {:ok,
+       %{
+         state
+         | remaining: namespaces,
+           cursors: Map.take(state.cursors, namespaces),
+           follow_up_cursors: Map.take(state.follow_up_cursors, namespaces)
+       }}
     else
       {:error, :invalid_namespaces}
     end
@@ -291,6 +327,25 @@ defmodule ExAgent.Continuation.Recovery do
   defp counts(_), do: Map.put(@counts, :woken, 0)
 
   defp sweep_scope(state) do
+    {reply, state} = sweep_runs(state)
+
+    if state.follow_ups do
+      namespace = state.store.namespace
+      {counts, cursor} = FollowUps.sweep(state, Map.get(state.follow_up_cursors, namespace))
+
+      cursors =
+        if cursor,
+          do: Map.put(state.follow_up_cursors, namespace, cursor),
+          else: Map.delete(state.follow_up_cursors, namespace)
+
+      reply = with {:ok, runs} <- reply, do: {:ok, Map.put(runs, :follow_ups, counts)}
+      {reply, %{state | follow_up_cursors: cursors}}
+    else
+      {reply, state}
+    end
+  end
+
+  defp sweep_runs(state) do
     with {:ok, %{items: headers, cursor: cursor, now: now} = page} <- recovery_page(state) do
       counts = scan_counts(state, Map.get(page, :issues, []))
 
@@ -382,7 +437,9 @@ defmodule ExAgent.Continuation.Recovery do
 
   defp wake(%{continuation: %{} = reference} = run, state) do
     case Enum.find(run.record["receipts"], fn {_, receipt} ->
-           receipt["revision"] == run.revision and receipt["operation"] in @ready_operations
+           receipt["revision"] == run.revision and
+             (receipt["operation"] in @ready_operations or
+                FollowUpStore.initial_operation?(run.run_id, receipt["operation"]))
          end) do
       {operation_id, _} -> deliver(run, reference, state, operation_id)
       nil -> :skip

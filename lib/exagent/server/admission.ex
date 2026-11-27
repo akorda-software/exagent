@@ -96,6 +96,9 @@ defmodule ExAgent.Server.Admission do
 
   # Idle-only submission replaces keyed chat. Keep its stored fingerprint
   # distinct from that of submissions that can queue.
+  def fingerprint(kind, %ExAgent.Message.Part.JobNotice{follow_up: nil} = prompt, opts),
+    do: fingerprint(kind, Map.delete(prompt, :follow_up), opts)
+
   def fingerprint(:send_if_idle, prompt, opts), do: fingerprint(:chat, prompt, opts)
 
   def fingerprint(kind, prompt, opts) do

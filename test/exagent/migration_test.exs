@@ -47,6 +47,16 @@ defmodule ExAgent.MigrationTest do
     def down, do: ExAgent.Migration.down(version: 2)
   end
 
+  defmodule LegacyTableName do
+    use Ecto.Migration
+    def up, do: ExAgent.Migration.up(version: 3, table: "exagent_follow_ups")
+  end
+
+  defmodule FollowUpTableCollision do
+    use Ecto.Migration
+    def up, do: ExAgent.Migration.up(version: 4, table: "exagent_follow_ups")
+  end
+
   setup do
     schema = "exagent_upgrade_#{System.unique_integer([:positive])}"
     TestRepo.query!("CREATE SCHEMA #{schema}")
@@ -134,6 +144,19 @@ defmodule ExAgent.MigrationTest do
              ExAgent.Memory.Postgres.load(memory, "tenant")
   end
 
+  test "keeps a pinned v3 Store usable when it already uses the follow-up table name" do
+    assert :ok == Ecto.Migrator.up(Repo, 1, LegacyTableName, log: false)
+    store = Store.scoped({Store.Postgres, {Repo, table: "exagent_follow_ups"}}, "legacy")
+    assert {:ok, %{items: []}} = ExAgent.Retention.inventory(store, id: "chat")
+    assert {:ok, _} = ExAgent.Retention.erase(store, "chat", [])
+
+    assert_raise ArgumentError, ~r/follow-up table name is already in use/, fn ->
+      Ecto.Migrator.up(Repo, 2, FollowUpTableCollision, log: false)
+    end
+
+    assert Migration.migrated_version(repo: Repo) == 3
+  end
+
   for version <- [5, 6] do
     @version version
     test "enrolls legacy SQL #{@version} without rewriting data" do
@@ -154,12 +177,13 @@ defmodule ExAgent.MigrationTest do
                Store.Postgres.transition(Repo, Fixture.key(), :absent, Fixture.create())
 
       assert Migration.migrated_version(repo: Repo) == 0
-      assert %{status: :warning, details: %{pending_version: 3}} = doctor("store.migration")
+      target = Migration.current_version()
+      assert %{status: :warning, details: %{pending_version: ^target}} = doctor("store.migration")
       assert :ok == Ecto.Migrator.up(Repo, 1, All, log: false)
       assert Migration.migrated_version(repo: Repo) == 1
       assert {:ok, 1} = Store.format_level({Store.Postgres, Repo})
 
-      assert %{status: :warning, details: %{applied_version: 1, target_version: 3}} =
+      assert %{status: :warning, details: %{applied_version: 1, target_version: ^target}} =
                doctor("store.migration")
 
       assert :ok = Store.Postgres.check_recovery_schema(Repo)
@@ -204,12 +228,14 @@ defmodule ExAgent.MigrationTest do
                [ledger.scope]
              )
 
-    assert %{status: :warning, details: %{applied_version: 1, pending_version: 3}} =
+    target = Migration.current_version()
+
+    assert %{status: :warning, details: %{applied_version: 1, pending_version: ^target}} =
              doctor("store.migration")
 
     assert :ok == Ecto.Migrator.up(Repo, 2, BudgetLedger, log: false)
 
-    assert %{status: :warning, details: %{applied_version: 2, target_version: 3}} =
+    assert %{status: :warning, details: %{applied_version: 2, target_version: ^target}} =
              doctor("store.migration")
 
     assert {:ok, 1} = Store.format_level({Store.Postgres, Repo})
@@ -259,7 +285,9 @@ defmodule ExAgent.MigrationTest do
     assert :ok == Ecto.Migrator.up(Repo, 2, BudgetLedger, log: false)
     assert Migration.migrated_version(repo: Repo) == 2
 
-    assert %{status: :warning, details: %{applied_version: 2, pending_version: 3}} =
+    target = Migration.current_version()
+
+    assert %{status: :warning, details: %{applied_version: 2, pending_version: ^target}} =
              doctor("store.migration")
 
     ledger = Budget.Postgres.new(Repo, scope: "v2", limit_cents: 100, window_ms: 86_400_000)
@@ -279,7 +307,7 @@ defmodule ExAgent.MigrationTest do
     assert Migration.migrated_version(repo: Repo) == 3
     assert :ok = index.()
 
-    assert %{status: :ok, details: %{applied_version: 3, target_version: 3}} =
+    assert %{status: :warning, details: %{applied_version: 3, target_version: ^target}} =
              doctor("store.migration")
 
     assert {:ok, 1} = Store.format_level({Store.Postgres, Repo})

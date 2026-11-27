@@ -27,6 +27,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   and release temporary journal allocations before dispatch. Frame3
   writers compact their heaps after tool and model intent admission.
 
+- Candidate scheduled follow-ups let a conversation keep accepting messages
+  until a new, budgeted turn is due. Recovery restores its owner and dispatches
+  a job notice by reference. Subject inventory and cancellation cover pending
+  jobs. PostgreSQL uses unified migration 4.
+  [Migration](guides/migration.md#enable-scheduled-follow-ups)
+
 - Wave 32 QA fixes. Budget operations on SQL Sandbox Repos bypass local
   admission so the lock owner can write again. Budget checks for an explicit
   Repo transaction before handing a PostgreSQL write to a task. The catalogue

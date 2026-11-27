@@ -30,6 +30,7 @@ defmodule ExAgent.Continuation.Writer do
   alias ExAgent.Observability.OpenTelemetry
   alias ExAgent.Run.ToolBudget
   alias ExAgent.Server.{AcceptedRows, Snapshot}
+  alias ExAgent.Store.FollowUps
 
   @max_renewal_timer_ms 86_400_000
 
@@ -472,7 +473,9 @@ defmodule ExAgent.Continuation.Writer do
 
   def guardrail_failed(pid, run, verdict), do: call(pid, {:guardrail_failed, run, verdict})
 
-  def fail_turn(_, reason) when reason in [:cancelled, :superseded], do: :ok
+  def fail_turn(_, reason) when reason in [:cancelled, :superseded, :follow_up_not_pending],
+    do: :ok
+
   def fail_turn(_, {:continuation_checkpoint_failed, _}), do: :ok
 
   def fail_turn(
@@ -732,6 +735,9 @@ defmodule ExAgent.Continuation.Writer do
 
   def flow_checkpoint(pid, operation, data), do: call(pid, {:flow_checkpoint, operation, data})
 
+  def follow_up_owner(pid) when is_pid(pid), do: call(pid, :follow_up_owner)
+  def follow_up_owner(_), do: {:error, :follow_up_requires_conversation}
+
   def flow_branch_done(pid, id) do
     with :ok <- drain_node(pid, "branch:" <> id), do: call(pid, {:flow_branch_done, id})
   end
@@ -935,8 +941,8 @@ defmodule ExAgent.Continuation.Writer do
 
         {:ok, %{"execution" => %{"state" => state}} = record}
         when state in ~w(completed failed denied expired cancelled) ->
-          execution = execution_progress(execution, s.config, record["snapshot"]["revision"])
-          write(%{s | record: record}, "start", %{"execution" => execution})
+          s = %{s | record: record}
+          write(s, "start", start_payload(s, run, execution))
 
         {:ok, _} ->
           {{:error, :continuation_pending}, s}
@@ -966,6 +972,23 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   def handle_call(:reference, _, s), do: {:reply, ref(s.record, s.config), s}
+
+  def handle_call(
+        :follow_up_owner,
+        _,
+        %{
+          config: %{store: store, id: id, on_snapshot_fence: notify},
+          record: %{
+            "execution" => %{"state" => "claimed", "run_id" => run, "attempt_id" => attempt}
+          }
+        } = s
+      )
+      when is_function(notify, 2) do
+    {:reply, {:ok, {store, id, run, attempt}}, s}
+  end
+
+  def handle_call(:follow_up_owner, _, s),
+    do: {:reply, {:error, :follow_up_requires_conversation}, s}
 
   def handle_call(:confirmed_snapshot, _, s) do
     projection =
@@ -2202,6 +2225,22 @@ defmodule ExAgent.Continuation.Writer do
         else: progress
 
     %{execution | "progress" => progress}
+  end
+
+  defp start_payload(s, run, execution) do
+    revision = s.record["snapshot"]["revision"]
+
+    if FollowUps.initial_operation?(run.run_id, "start") do
+      previous = s.record["snapshot"]
+      snapshot = capture_snapshot(run, %{s | record: nil}, nil, previous)
+
+      %{
+        "execution" => execution_progress(execution, s.config, revision + 1),
+        "snapshot" => Map.put(snapshot, "revision", revision + 1)
+      }
+    else
+      %{"execution" => execution_progress(execution, s.config, revision)}
+    end
   end
 
   # The new empty leaf reserves three receipts plus its input receipt. Keep the
@@ -3780,6 +3819,9 @@ defmodule ExAgent.Continuation.Writer do
       case reply do
         {:ok, %{record: record}} ->
           {reply, %{s | record: record}}
+
+        {:error, :follow_up_not_pending} ->
+          {reply, %{s | checkpoint: %{checkpoint | pending: nil, error: nil}}}
 
         {:error, :lease_expired} ->
           reason =

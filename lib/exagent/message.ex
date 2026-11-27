@@ -15,7 +15,7 @@ defmodule ExAgent.Message do
       retry prompts).
     * `Response` — returned *by* the model (text, tool calls, thinking).
 
-  All structs `@derive Jason.Encoder` so a whole history can be serialised to
+  Message structs implement `Jason.Encoder` so a whole history can be serialised to
   JSON for persistence or for talking to providers.
   """
 
@@ -199,38 +199,57 @@ defmodule ExAgent.Message do
 
     defmodule JobNotice do
       @moduledoc stability: :stable
+      @moduledoc candidate_fields: [:follow_up]
       @moduledoc """
       Host notification of a terminal background job. The tool name is the
       registered name (the definition ID for durable jobs). Read the result
       with the query tools bound to the job's store or durable namespace.
+      A scheduled notice includes the candidate `:follow_up` topic.
 
       **Stability — Stable.**
       """
-      @derive Jason.Encoder
       @enforce_keys [:job_id, :status, :tool_name]
-      defstruct [:job_id, :status, :tool_name]
+      defstruct [:job_id, :status, :tool_name, :follow_up]
 
       @statuses ~w(succeeded failed cancelled timeout expired denied)a
       @type t :: %__MODULE__{
               job_id: String.t(),
               status: :succeeded | :failed | :cancelled | :timeout | :expired | :denied,
-              tool_name: String.t()
+              tool_name: String.t(),
+              follow_up: String.t() | nil
             }
 
       @doc false
       def valid?(%__MODULE__{job_id: id, status: status, tool_name: name} = part) do
-        map_size(part) == 4 and ExAgent.Continuation.Record.text?(id) and
-          status in @statuses and is_binary(name) and String.valid?(name)
+        map_size(part) == 5 and ExAgent.Continuation.Record.text?(id) and
+          status in @statuses and is_binary(name) and String.valid?(name) and
+          valid_follow_up?(part)
       end
+
+      defp valid_follow_up?(%__MODULE__{follow_up: nil}), do: true
+
+      defp valid_follow_up?(%__MODULE__{job_id: id, status: :succeeded, follow_up: topic}),
+        do: ExAgent.Store.FollowUps.reference?(id) and ExAgent.Store.FollowUps.topic?(topic)
+
+      defp valid_follow_up?(_), do: false
 
       @doc false
       def decode_status(status), do: Enum.find(@statuses, &(Atom.to_string(&1) == status))
 
       @doc false
-      def metadata(%__MODULE__{} = notice), do: Map.take(notice, [:job_id, :status, :tool_name])
+      def metadata(%__MODULE__{follow_up: nil} = notice),
+        do: Map.take(notice, [:job_id, :status, :tool_name])
+
+      def metadata(%__MODULE__{} = notice),
+        do: Map.take(notice, [:job_id, :status, :tool_name, :follow_up])
 
       @doc "The host's model-facing description, with metadata encoded as JSON."
       @spec text(t()) :: String.t()
+      def text(%__MODULE__{follow_up: topic} = notice) when is_binary(topic) do
+        "ExAgent scheduled follow-up for this conversation. Address the saved topic.\n" <>
+          Jason.encode!(notice)
+      end
+
       def text(%__MODULE__{} = notice) do
         "ExAgent host job notice. Read the result with job_status or wait_job.\n" <>
           Jason.encode!(notice)
@@ -857,8 +876,11 @@ defmodule ExAgent.Message do
   defp to_encodable(%Part.System{content: c, dynamic_ref: d}),
     do: %{"__type__" => "system", "content" => c, "dynamic_ref" => d}
 
-  defp to_encodable(%Part.JobNotice{} = part),
+  defp to_encodable(%Part.JobNotice{follow_up: nil} = part),
     do: Map.put(Part.JobNotice.metadata(part), :__type__, "job_notice_v1")
+
+  defp to_encodable(%Part.JobNotice{} = part),
+    do: Map.put(Part.JobNotice.metadata(part), :__type__, "job_notice_v2")
 
   defp to_encodable(%Part.User{content: c, timestamp: ts}),
     do: %{"__type__" => "user", "content" => c} |> maybe_put_ts(ts)
@@ -965,6 +987,18 @@ defmodule ExAgent.Message do
          status: Part.JobNotice.decode_status(status),
          tool_name: name
        }
+
+  defp from_encodable(
+         %{
+           "__type__" => "job_notice_v2",
+           "job_id" => id,
+           "status" => "succeeded",
+           "tool_name" => name,
+           "follow_up" => topic
+         } = part
+       )
+       when map_size(part) == 5 and is_binary(topic),
+       do: %Part.JobNotice{job_id: id, status: :succeeded, tool_name: name, follow_up: topic}
 
   defp from_encodable(%{"__type__" => "user"} = p),
     do: %Part.User{content: p["content"], timestamp: parse_ts(p["timestamp"])}
@@ -1124,4 +1158,9 @@ defmodule ExAgent.Message do
   defp encode_content(content) when is_map(content) or is_list(content), do: content
 
   defp encode_content(content), do: inspect(content)
+end
+
+defimpl Jason.Encoder, for: ExAgent.Message.Part.JobNotice do
+  def encode(notice, opts),
+    do: Jason.Encode.map(ExAgent.Message.Part.JobNotice.metadata(notice), opts)
 end

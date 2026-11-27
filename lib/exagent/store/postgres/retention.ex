@@ -20,6 +20,12 @@ defmodule ExAgent.Store.Postgres.Retention do
     end
   end
 
+  # Mutating the pending set shares the family fence with all C7 writers.
+  def follow_up_lock(db, id) do
+    with {:ok, {_, _, phase}} <- lock_opening(db, id, " FOR UPDATE"),
+         do: Subject.allow(phase, :follow_up)
+  end
+
   def discard_fork(db, {namespace, :agent, _} = key, {:agent, id} = physical, generation, read) do
     with {:ok, {root, raw, phase}} <- resolved(db, id, " FOR UPDATE"),
          :ok <- Subject.allow(phase, :fork),

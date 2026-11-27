@@ -115,6 +115,7 @@ defmodule ExAgent.Server do
   alias ExAgent.Message.Part.JobNotice
   alias ExAgent.{Options, UsageCoverage}
   alias ExAgent.Event.Buffer
+  alias ExAgent.Store.FollowUps
   alias ExAgent.Server.{AcceptedRows, Admission, Draft, Fork, HistoryPage, Snapshot}
   alias ExAgent.Observability.OpenTelemetry, as: Observability
 
@@ -456,6 +457,18 @@ defmodule ExAgent.Server do
     submit(server, if(queue?, do: :send_message, else: :send_if_idle), prompt, opts)
   end
 
+  @doc false
+  def send_follow_up(server, store, %JobNotice{} = notice, opts) do
+    opts = Keyword.put(request_options!(opts, @request_base), :request_id, notice.job_id)
+
+    call!(
+      server,
+      {:activity, {:follow_up_notice, store, notice, opts}},
+      CallTimeout.default(),
+      {:delivery_unconfirmed, notice.job_id}
+    )
+  end
+
   @doc stability: :candidate
   @doc candidate_variants: [:fork_limit]
   @doc """
@@ -655,6 +668,8 @@ defmodule ExAgent.Server do
       else: {kind, prompt, opts}
   end
 
+  @abort_options [timeout: 5_000, cancel_follow_ups: false]
+  @doc candidate_options: [:cancel_follow_ups]
   @doc """
   Cancel the Server's current work, including a pending durable continuation.
   `:timeout` (5000 ms) bounds the caller's wait, including Store IO.
@@ -665,15 +680,26 @@ defmodule ExAgent.Server do
   effect keeps the Server blocked. Inspect it with `continuation/2`.
   After a lease failure, wait for the stored horizon before aborting.
   Use `abort_run/3` to target a specific turn.
+
+  Pass candidate `:cancel_follow_ups` as true when ending a conversation
+  with scheduled follow-ups. The call also clears its pending jobs in the
+  conversation's ETS or PostgreSQL Store. A Store error leaves that cleanup
+  unconfirmed even if the turn cancellation committed.
   """
-  def abort(server, opts \\ []),
-    do:
-      ServerCall.call(
-        server,
-        {:activity, :abort},
-        control_timeout!(opts, 5_000),
-        :result_unconfirmed
-      )
+  def abort(server, opts \\ []) do
+    opts = Options.validate!(opts, "Server.abort", @abort_options)
+    timeout = CallTimeout.validate!(opts[:timeout])
+
+    Options.check!(
+      is_boolean(opts[:cancel_follow_ups]),
+      "Server.abort",
+      :cancel_follow_ups,
+      "a boolean"
+    )
+
+    command = if opts[:cancel_follow_ups], do: :abort_conversation, else: :abort
+    ServerCall.call(server, {:activity, command}, timeout, :result_unconfirmed)
+  end
 
   @doc """
   Cancel a queued, active, paused or interrupted turn by `run_id`. Use
@@ -1836,6 +1862,19 @@ defmodule ExAgent.Server do
     end
   end
 
+  def handle_call(:abort_conversation, from, state) do
+    case handle_call(:abort, from, state) do
+      {:reply, result, state} when result in [:ok, {:error, :run_not_active}] ->
+        reply =
+          with {:ok, _} <- FollowUps.access(state.store, {:cancel_all, state.agent_id}), do: :ok
+
+        {:reply, reply, state}
+
+      result ->
+        result
+    end
+  end
+
   def handle_call(:abort, _from, %{current: nil} = state), do: {:reply, :ok, state}
 
   def handle_call(:abort, _from, state) do
@@ -1863,6 +1902,27 @@ defmodule ExAgent.Server do
 
   def handle_call(_mutation, _from, %{checkpoint_error: error} = state) when not is_nil(error),
     do: {:reply, {:error, :checkpoint_pending}, state}
+
+  def handle_call({:follow_up_notice, store, notice, opts}, _from, state) do
+    with %{store: scoped} <-
+           state.continuation_config || {:error, :follow_up_requires_conversation},
+         true <-
+           (store.namespace == state.namespace and Retention.Subject.same_store?(scoped, store)) or
+             {:error, :wrong_follow_up_store},
+         true <- state.status == :idle or {:error, :busy},
+         true <- JobNotice.valid?(notice) or {:error, :invalid_prompt},
+         :ok <- approve_admission(state, opts),
+         :ok <- admission(state, notice, opts),
+         {:ok, row} <- FollowUps.access(store, {:find, notice.job_id}),
+         true <-
+           (row.conversation == state.agent_id and row.topic == notice.follow_up) or
+             {:error, :wrong_follow_up_store} do
+      run = {:admitted, FollowUps.run_id(notice.job_id)}
+      {:reply, :ok, start_run(state, notice, opts, :event, run)}
+    else
+      {:error, _} = error -> {:reply, error, state}
+    end
+  end
 
   def handle_call({kind, _, _}, _from, %{status: :running} = state)
       when kind in [:chat, :send_if_idle],
@@ -2470,6 +2530,9 @@ defmodule ExAgent.Server do
      }}
   end
 
+  defp finish_run(state, {:error, %RunError{reason: :follow_up_not_pending}} = result, source),
+    do: finish(state, result, :no_event, source)
+
   defp finish_run(%{current: %{writer: writer}} = state, {:error, _} = result, source)
        when is_pid(writer) do
     case external_cancellation(state) do
@@ -2834,6 +2897,9 @@ defmodule ExAgent.Server do
        )
        when not is_nil(config),
        do: {outcome, state, :superseded}
+
+  defp apply_run_outcome(state, {:error, %RunError{reason: :follow_up_not_pending}} = outcome, _),
+    do: {outcome, state, :idle}
 
   defp apply_run_outcome(
          %{
@@ -4153,8 +4219,10 @@ defmodule ExAgent.Server do
   defp detach_prompt(%JobNotice{} = notice), do: Retention.detach_slices(notice)
   defp detach_prompt(prompt), do: Retention.detach_binary(prompt)
 
-  defp validate_prompt(%JobNotice{} = notice),
+  defp validate_prompt(%JobNotice{follow_up: nil} = notice),
     do: if(JobNotice.valid?(notice), do: {:ok, notice}, else: {:error, :invalid_prompt})
+
+  defp validate_prompt(%JobNotice{}), do: {:error, :invalid_prompt}
 
   defp validate_prompt(prompt), do: ExAgent.Message.Part.User.normalize_content(prompt)
 

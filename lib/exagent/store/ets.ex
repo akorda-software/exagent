@@ -39,7 +39,8 @@ defmodule ExAgent.Store.ETS do
   alias ExAgent.Retention.{Forks, Subject}
   alias ExAgent.RuntimeIdentity
   alias ExAgent.Store.ETS.Admissions
-  alias ExAgent.Store.Format
+  alias ExAgent.Store.{FollowUps, Format}
+  alias ExAgent.Store.ETS.FollowUps, as: Scheduled
 
   # ---------------------------------------------------------------------------
   # GenServer (owns the table)
@@ -233,6 +234,14 @@ defmodule ExAgent.Store.ETS do
         with {:ok, encoded} <- RuntimeIdentity.key(namespace, :agent, id) do
           GenServer.call(owner, {:turn_admission, {:admission, encoded}, key, action})
         end
+    end
+  end
+
+  @doc false
+  def follow_ups(table, namespace, action) do
+    case record_owner(table) do
+      nil -> {:error, :unsupported_store_capability}
+      owner -> GenServer.call(owner, {:follow_ups, namespace, action})
     end
   end
 
@@ -439,6 +448,10 @@ defmodule ExAgent.Store.ETS do
     {:reply, reply, state}
   end
 
+  def handle_call({:follow_ups, namespace, action}, _from, {table, _, clock} = state) do
+    {:reply, follow_up_action(table, namespace, action, clock.()), state}
+  end
+
   def handle_call({:retention_subject, key, physical, action}, _from, {table, headers, _} = state) do
     reply =
       ExAgent.Store.protect(
@@ -554,14 +567,16 @@ defmodule ExAgent.Store.ETS do
                {:ok, level} <- format_level(table),
                :ok <- Format.readable(:store, level, Format.latest()),
                {:ok, current} <- transition_record(table, physical, key, expected, command),
+               now = clock.(),
                {:ok, {result, binary}} <-
                  Transition.apply_checked(
                    current,
                    key,
                    expected,
                    command,
-                   clock.()
-                 ) do
+                   now
+                 ),
+               :ok <- consume_follow_up(table, namespace, id, command, result.replayed, now) do
             unless result.replayed do
               header = if result.record, do: RunHeader.encode(result.record, false)
               write(table, physical, binary, header)
@@ -583,6 +598,49 @@ defmodule ExAgent.Store.ETS do
 
     {:reply, reply, state}
   end
+
+  defp consume_follow_up(_, _, _, _, true, _), do: :ok
+
+  defp consume_follow_up(table, namespace, subject, command, false, now),
+    do: Scheduled.consume(table, namespace, subject, FollowUps.consumption(command), now)
+
+  defp follow_up_action(
+         table,
+         namespace,
+         {:schedule, id, ref, at, topic, source, cap, delays},
+         now
+       ) do
+    key = {namespace, :agent, id}
+
+    with {:ok, {:agent, subject} = physical} <- Record.key(key),
+         :ok <- Subject.allow(subject_phase(table, subject), :follow_up),
+         {:ok, record} <- Storage.record(lookup(table, physical), key),
+         :ok <- FollowUps.check_source(record, source, now),
+         {:ok, row} <- FollowUps.row(namespace, subject, ref, at, topic) do
+      Scheduled.access(table, namespace, {:schedule, row, cap, delays}, now)
+    end
+  end
+
+  defp follow_up_action(table, namespace, {op, id}, now) when op in [:list, :cancel_all] do
+    with {:ok, subject} <- FollowUps.subject(namespace, id),
+         :ok <- Subject.allow(subject_phase(table, subject), :follow_up) do
+      Scheduled.access(table, namespace, {op, subject}, now)
+    end
+  end
+
+  defp follow_up_action(table, namespace, {:cancel, id, ref, source}, now) do
+    key = {namespace, :agent, id}
+
+    with {:ok, {:agent, subject} = physical} <- Record.key(key),
+         :ok <- Subject.allow(subject_phase(table, subject), :follow_up),
+         {:ok, record} <- Storage.record(lookup(table, physical), key),
+         :ok <- FollowUps.check_source(record, source, now) do
+      Scheduled.access(table, namespace, {:cancel, subject, ref}, now)
+    end
+  end
+
+  defp follow_up_action(table, namespace, action, now),
+    do: Scheduled.access(table, namespace, action, now)
 
   defp snapshot_subject(table, {kind, id}) when kind in [:agent, :session],
     do: Subject.allow(subject_phase(table, id), Subject.snapshot_operation(kind))
@@ -640,8 +698,10 @@ defmodule ExAgent.Store.ETS do
 
   defp retain_subject(table, _, key, {_, id} = physical, :inventory) do
     with {:ok, {root, raw}} <- subject_marker(table, id),
-         :ok <- Forks.check_kind(raw, key) do
-      Forks.inventory(Forks.documents(key, physical, root, raw), &{:ok, lookup(table, &1)})
+         :ok <- Forks.check_kind(raw, key),
+         documents = Forks.documents(key, physical, root, raw),
+         {:ok, items} <- Forks.inventory(documents, &{:ok, lookup(table, &1)}) do
+      {:ok, Enum.sort(Enum.uniq(items ++ Scheduled.inventory(table, documents)))}
     end
   end
 
@@ -652,6 +712,9 @@ defmodule ExAgent.Store.ETS do
       previous = Forks.marker(raw)
       marker = Subject.fence(previous, marker_phase(previous))
       put_marker(table, root, Forks.replace(raw, marker))
+
+      for {{_, :agent, _}, {:agent, member}} <- Forks.documents(key, physical, root, raw),
+          do: Scheduled.access(table, namespace, {:cancel_all, member}, 0)
 
       info = Subject.fence_info(marker, Subject.phase(marker, 0))
       {:ok, Forks.owners(info, namespace, root, Forks.children(raw))}

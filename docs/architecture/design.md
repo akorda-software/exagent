@@ -195,6 +195,7 @@ excepciones de API candidata cubiertas por esta garantía.
 | Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval`, `mix exagent.catalog.lock`, `mix exagent.mcp.lock` |
 | Paquetes del checkout | — | `KinoExAgent` y `ExAgentAsh` |
 | Evolución del Store | `Migration` | `Store.format_level/1`, `Store.finalize_format/2`, `mix exagent.upgrade` |
+| Seguimientos programados | — | `Tool.FollowUp`, `Jobs.Durable.FollowUps` |
 
 Variantes candidatas dentro de contratos estables:
 
@@ -215,6 +216,7 @@ Variantes candidatas dentro de contratos estables:
 
 | Pausas de entrada | `:on_input` en las opciones de run y `deferral_kind` en las diferidas del evento `:approval_requested`. |
 | Esperas temporizadas | El retorno `{:defer, meta, kind: :timer, wake_at: utc_ms}`, los errores `:timer_due` y `{:invalid_result, :input_not_supported}`, la proyección del plazo en eventos y `Jobs.Job.retry_at` para trabajos en espera. |
+| Seguimientos programados | `JobNotice.follow_up` y `:cancel_follow_ups` en `Server.abort/2`. |
 
 | Evolución del Store | Los diagnósticos de nivel de escritura y de lector, y las filas `store.migration` y `store.format` de Doctor. |
 
@@ -3232,6 +3234,28 @@ selecciona entrega solo por consulta. Un dueño desalojado deja el aviso pendien
 El host decide cuándo restaurar el dueño existente y despertar la entrega.
 Oban mide cada intento.
 
+*Seguimientos programados.* `Tool.FollowUp` programa un Job pendiente con
+`retry_at` en el Store de la conversación. El mismo reloj impone los
+plazos y el Store arbitra el cupo por conversación. El autorizador de
+Recovery valida `:deliver_follow_up` antes de restaurar el dueño existente.
+El seguimiento espera un turno libre y consume el Budget de la definición
+que ejecuta ese turno. Un turno de seguimiento solo puede encadenar otro
+si el host activa la opción.
+
+La creación o inicio del turno C7 y la eliminación del Job pendiente son
+una sola escritura. La referencia da el ID del turno y el diario conserva
+un `JobNotice`. Dos avisos concurrentes pueden intentar la entrega. Solo
+la escritura que encuentra el pendiente admite el turno. Una revisión
+lista se puede entregar por `:on_ready`. La autoridad C7 decide qué hacer
+con efectos inciertos. Los avisos de seguimiento se guardan como
+`job_notice_v2` en el nivel de Store 1.
+
+La cancelación explícita de la conversación elimina sus pendientes. El
+inventario del sujeto los incluye bajo `:job` y la barrera de borrado los
+elimina para toda la familia. PostgreSQL incorpora su tabla e índices en
+la migración unificada 4. ETS conserva los pendientes durante la vida del
+Store supervisado.
+
 *Jobs.* `start_link(name:, max_running: 8, max_finished: 256, max_result_bytes: 65_536 (≥256), timeout: 900_000)`.
 El host supervisa un proceso por ámbito y fija sus tools de envío y consulta a ese proceso.
 Para un dueño activo de Conversations, el destino del aviso es `Conversations.via/2`.
@@ -3972,6 +3996,21 @@ Reabrir uno exige una entrada en el registro de decisiones.
   TestModel grabó dos peticiones y reprodujo los mismos intercambios
   y uso con el despacho vivo bloqueado. Coste estimado de 0,0000589 USD
   a tarifa publicada.
+
+### 2026-11-27 — Seguimientos programados (ola 33, propuesta 3)
+
+ADOPTION-w32 F2 constató que un temporizador C7 deja la conversación a la
+espera del resultado del turno. La API candidata programa un Job separado en
+el Store de la conversación. La receta con una cola del host conserva su
+utilidad para aplicaciones que administran su propia programación. Usar
+el mismo Store permite confirmar el inicio C7 y consumir el Job en una
+escritura, así como borrarlo con su sujeto. La autoridad de entrega es
+explícita y los intentos resueltos se deduplican por referencia.
+[Migración](../guides/migration.md#enable-scheduled-follow-ups)
+
+Las pruebas en ETS y PostgreSQL cubren un dueño restaurado, dos entregas
+concurrentes, envíos durante el seguimiento, Budget, límites, borrado y
+cancelación. `follow_ups_test.exs` usa un modelo local.
 
 ### 2026-11-27 — Estabilidad de la migración y del código generado (ola 33)
 

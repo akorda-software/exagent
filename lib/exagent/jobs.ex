@@ -709,7 +709,13 @@ defmodule ExAgent.Jobs do
   def notification_key(%Job{}), do: nil
 
   @doc false
-  def deliver_notice(server, %JobNotice{} = notice, key \\ nil) do
+  def deliver_notice(server, notice, key \\ nil)
+
+  def deliver_notice(server, %JobNotice{follow_up: topic} = notice, {:follow_up, store, opts})
+      when is_binary(topic),
+      do: ExAgent.Server.send_follow_up(server, store, notice, opts)
+
+  def deliver_notice(server, %JobNotice{} = notice, key) do
     opts =
       if key,
         do: [request_id: notice.job_id, idempotency_key: key],

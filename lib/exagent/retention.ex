@@ -62,6 +62,8 @@ defmodule ExAgent.Retention do
   The sealed tombstone permits supplying a result or closing and reconciling
   the deferral. Dependent stores wait while primary data is retained.
   An open input or timer wait is deleted with the journal.
+  Fencing an agent subject also removes pending scheduled follow-ups for
+  every member of its conversation family.
   Memory and offloaded results also wait for associated Jobs and evaluations.
   A conversation created by `ExAgent.Conversations.fork/3` or
   `ExAgent.Server.regenerate/2` shares this boundary with the original. Pass
@@ -94,7 +96,7 @@ defmodule ExAgent.Retention do
   query and expires when the projected inventory changes.
 
   The inventory reads a bounded journal or snapshot per family member. It
-  includes retained run and Job IDs, open deferrals, visible offloaded result
+  includes retained run and Job IDs, pending follow-up Job IDs, open deferrals, visible offloaded result
   references and provider copies. Timer entries include their UTC millisecond
   wake time. A fork family also lists its retained conversation IDs.
   Session bindings identify separately owned continuations. History pruning,

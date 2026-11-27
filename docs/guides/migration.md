@@ -34,10 +34,10 @@ unified version. Use 0 for a 2.x schema. The stable API supports the same
 explicit pins in a hand-written migration.
 
 ```elixir
-defmodule MyApp.Repo.Migrations.MigrateExAgentToV3 do
+defmodule MyApp.Repo.Migrations.MigrateExAgentToV4 do
   use Ecto.Migration
 
-  def up, do: ExAgent.Migration.up(version: 3)
+  def up, do: ExAgent.Migration.up(version: 4)
   def down, do: ExAgent.Migration.down(version: 0)
 end
 ```
@@ -48,7 +48,8 @@ its DDL in both directions. Future releases add new versions.
 Unified schema version 1 includes the historical Store SQL 1–6 and the Jobs,
 Budget, RateLimiter, Memory and tool result tables on the Repo's first
 search-path schema. Version 2 adds Budget attribution and threshold claims.
-Version 3 adds the pending timer index to each enrolled Store. Oban and host
+Version 3 adds the pending timer index to each enrolled Store. Version 4
+adds the pending follow-up table. Oban and host
 application tables use their own migrations.
 If SQL 6 reports a missing lease projection, use the
 [header backfill](#postgresql-continuation-run-headers) before retrying.
@@ -281,6 +282,18 @@ projects `timer_wait` and `exagent.timer` with `wakeAt` for display. Leave
 timer IDs out of client `resume` entries. Early signals go through the
 authorized host. `Retention.inventory/2` includes open deferrals. Erasure
 removes local waits with the journal.
+
+### Enable scheduled follow-ups
+
+Apply unified migration 4 on the conversation Repo. Then add
+`Tool.FollowUp.tools/2` to the durable conversation definition and enable
+`follow_ups:` on Recovery. Give the system actor permission to deliver to the
+target conversation. [Integration steps](durability-and-approvals.md#schedule-a-reminder-without-pausing-the-chat)
+
+At Store write level 1, the history codec reads `job_notice_v1` and
+`job_notice_v2`. Scheduled turns write `job_notice_v2`. Before removing
+migration 4, stop scheduling and delivery, and settle or cancel pending
+follow-ups. The migration checks that the table is empty before dropping it.
 
 ### Configure provider pricing options
 

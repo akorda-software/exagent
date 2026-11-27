@@ -18,7 +18,8 @@ defmodule ExAgent.Migration do
   Version 1 includes the Store's historical SQL 1–6 and the Jobs, Budget,
   RateLimiter, Memory and ResultStore relations. Version 2 adds Budget receipt
   labels and threshold claims. Version 3 indexes pending timers in each
-  enrolled Store. Oban and host application tables have their own
+  enrolled Store. Version 4 stores scheduled conversation follow-ups.
+  Oban and host application tables have their own
   migrations. The Repo's first schema on its search
   path owns the installation. An alternate Ecto prefix must match that schema.
 
@@ -36,6 +37,7 @@ defmodule ExAgent.Migration do
   alias ExAgent.Options
   alias ExAgent.Store.{Format, Postgres}
   alias ExAgent.Store.Postgres.Format, as: FormatState
+  alias ExAgent.Store.Postgres.FollowUps
   alias ExAgent.Store.Postgres.Recovery, as: RecoverySchema
   alias ExAgent.Memory.Postgres, as: Memory
   alias ExAgent.Jobs.Durable.Schema, as: Jobs
@@ -44,7 +46,7 @@ defmodule ExAgent.Migration do
   alias ExAgent.UsageLimits.Budget.Postgres, as: Budget
 
   @compile {:no_warn_undefined, [Ecto.Migration, Budget, Quota, ResultStore]}
-  @version 3
+  @version 4
   @snapshots "exagent_snapshots"
   @memory "exagent_memory"
   @ledger "exagent_schema_migrations"
@@ -61,7 +63,8 @@ defmodule ExAgent.Migration do
   def up(opts \\ []), do: schedule(:up, opts, @version)
 
   @doc """
-  Roll back to the target `:version`, which defaults to 0. Rolling back version 3 requires
+  Roll back to the target `:version`, which defaults to 0. Version 4 can be removed
+  after pending follow-ups have been delivered or cancelled. Rolling back version 3 requires
   settling or cancelling open timers in every enrolled Store table.
   Stop the timer writers before draining the waits and dropping the index.
   Rolling back version 2 drops Budget attribution and threshold claims while
@@ -208,6 +211,17 @@ defmodule ExAgent.Migration do
     end
   end
 
+  defp check_version_change!(repo, :down, 4, _) do
+    table = FollowUps.table()
+    lock!(repo, table)
+    assert_empty!(repo, table)
+  end
+
+  defp check_version_change!(repo, :up, 4, _) do
+    if relation_exists?(repo, FollowUps.table()),
+      do: raise(ArgumentError, "the scheduled follow-up table name is already in use")
+  end
+
   defp check_version_change!(_, _, _, _), do: :ok
 
   defp version_sql(:up, 2, _table) do
@@ -236,6 +250,9 @@ defmodule ExAgent.Migration do
         sql <- Postgres.migration_sql(direction, version: 7, table: name),
         do: sql
   end
+
+  defp version_sql(:up, 4, _table), do: FollowUps.migration_sql()
+  defp version_sql(:down, 4, _table), do: ["DROP TABLE #{FollowUps.table()}"]
 
   defp enroll(repo, table, memory) do
     stores = store_tables(table)

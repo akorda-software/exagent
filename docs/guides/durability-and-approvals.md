@@ -751,6 +751,51 @@ Resume a prune page with the same cutoff and actor.
 
 ### Schedule a reminder without pausing the chat
 
+For conversations with C7 enabled, add candidate `ExAgent.Tool.FollowUp` tools
+to the agent definition. Supervise Recovery alongside the Conversations
+manager. The tools and the manager use the same scoped Store.
+
+```elixir
+tools = ExAgent.Tool.FollowUp.tools(store, max_pending: 8)
+
+{ExAgent.Continuation.Recovery,
+ store: store,
+ actor: :system,
+ authorize: &MyApp.Agents.authorize/3,
+ follow_ups: [conversations: MyApp.Conversations]}
+```
+
+Authorize `:deliver_follow_up` for the system actor and the current
+conversation identified by the target's `:namespace` and `:id`. Use
+`:run_options` within `:follow_ups` to supply trusted per-turn dependencies
+or permissions. PostgreSQL needs [unified migration 4](migration.md#enable-scheduled-follow-ups).
+With ETS, pending jobs survive conversation owner restarts while the Store
+owner lives.
+
+`schedule_follow_up` takes an ISO 8601 `due_at` with an offset and a
+`topic`. The default window is one second to 30 days from the Store clock.
+`list_follow_ups` and `cancel_follow_up` are scoped to the current conversation.
+Use `ExAgent.Jobs.Durable.FollowUps.list/2` from the host to inspect the
+pending jobs and their `retry_at` values. A follow-up turn can schedule
+another only when `:allow_chaining` is enabled.
+
+The conversation accepts other turns while a follow-up waits. A due job
+opens a new turn once the conversation is idle and uses its usual tenant
+Budget. Recovery restores a stopped owner with `create: false` and can
+retry submission until the Store commits the turn start. Concurrent or
+late submissions of the same reference open at most one turn. Configure
+`:on_ready` and authorize `:resume` to resume a committed start that lost
+its owner before dispatch. Any subsequent uncertain effect follows C7
+reconciliation.
+
+Use `Server.abort(server, cancel_follow_ups: true)` to cancel current work
+and clear the conversation's pending jobs. The host can clear pending
+jobs even with the owner stopped using `ExAgent.Jobs.Durable.FollowUps.cancel_all/2`.
+`Retention.inventory/2` includes the pending references as `{:job, id}`.
+Subject erasure removes pending jobs across the conversation family.
+
+#### Schedule reminders with a host queue
+
 In the tool, insert a host Oban job with `scheduled_at: due_at` and return
 a successful “Reminder scheduled” result after the insert is confirmed.
 Save the original due time, conversation ID and namespace in the job.

@@ -390,7 +390,11 @@ defmodule ExAgent.Run.Lifecycle do
 
               ExAgent.Steering.with_mailbox(state, on_steering, fn state ->
                 state = Result.progress(state)
-                Run.emit(state, :run_started, %{prompt: job_notice || state.prompt})
+
+                unless state.continuation_error &&
+                         is_binary(Map.get(job_notice || %{}, :follow_up)) do
+                  Run.emit(state, :run_started, %{prompt: job_notice || state.prompt})
+                end
 
                 case state.continuation_error do
                   nil -> Run.protect(state, fn -> Loop.prepare_run(state) end)

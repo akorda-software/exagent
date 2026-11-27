@@ -6,6 +6,9 @@ if Code.ensure_loaded?(Oban) do
 
     **Stability — Stable.**
 
+    For scheduled turns in an existing conversation, see
+    `ExAgent.Jobs.Durable.FollowUps`.
+
     Implement `resolve/2`, or use the candidate `:catalog` option with a
     catalogue or a trusted catalogue builder for its namespace. The
     resolver returns the exact versioned agent, its C7 policy/model references

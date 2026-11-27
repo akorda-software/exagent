@@ -539,6 +539,9 @@ defmodule ExAgent.Chat do
   defp rows(page) do
     for {item, id} <- Enum.with_index(page.items, page.start), not is_nil(item) do
       case item do
+        {:job_notice, %{follow_up: topic}} when is_binary(topic) ->
+          %{id: id, kind: :activity, text: "Scheduled follow-up · " <> topic}
+
         {:job_notice, notice} ->
           text = "Background job #{notice.tool_name} (#{notice.job_id}) #{notice.status}"
           %{id: id, kind: :activity, text: text}

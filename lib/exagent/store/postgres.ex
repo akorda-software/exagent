@@ -71,7 +71,9 @@ defmodule ExAgent.Store.Postgres do
   alias ExAgent.Continuation.{Deferral, Lease, Record, RunHeader, Storage, Transition}
   alias ExAgent.Retention.{Forks, Subject}
   alias ExAgent.RuntimeIdentity
+  alias ExAgent.Store.FollowUps
   alias ExAgent.Store.Postgres.{Admissions, Leases, Retention, Segments}
+  alias ExAgent.Store.Postgres.FollowUps, as: Scheduled
   alias ExAgent.Store.Postgres.Format, as: FormatState
   alias ExAgent.Store.Postgres.Recovery, as: RecoveryScan
 
@@ -621,15 +623,81 @@ defmodule ExAgent.Store.Postgres do
     end
   end
 
+  @doc false
+  def follow_ups(config, namespace, action) do
+    db = conf(config)
+
+    with :ok <- Scheduled.check_schema(db), do: follow_up_action(db, namespace, action)
+  end
+
+  defp follow_up_action(
+         {repo, _, _} = db,
+         namespace,
+         {:schedule, id, ref, at, topic, source, cap, delays}
+       ) do
+    transaction(repo, fn ->
+      with {:ok, subject} <- FollowUps.subject(namespace, id),
+           :ok <- Retention.follow_up_lock(db, subject),
+           {:ok, now} <- follow_up_source(db, namespace, id, subject, source),
+           {:ok, row} <- FollowUps.row(namespace, subject, ref, at, topic) do
+        Scheduled.access(db, namespace, {:schedule, row, cap, delays}, now)
+      end
+    end)
+  end
+
+  defp follow_up_action({repo, _, _} = db, namespace, {:cancel, id, ref, source}) do
+    transaction(repo, fn ->
+      with {:ok, subject} <- FollowUps.subject(namespace, id),
+           :ok <- Retention.follow_up_lock(db, subject),
+           {:ok, now} <- follow_up_source(db, namespace, id, subject, source) do
+        Scheduled.access(db, namespace, {:cancel, subject, ref}, now)
+      end
+    end)
+  end
+
+  defp follow_up_action({repo, _, _} = db, namespace, {:cancel_all, id}) do
+    transaction(repo, fn ->
+      with {:ok, subject} <- FollowUps.subject(namespace, id),
+           :ok <- Retention.follow_up_lock(db, subject) do
+        Scheduled.access(db, namespace, {:cancel_all, subject}, nil)
+      end
+    end)
+  end
+
+  defp follow_up_action(db, namespace, {:list, id}) do
+    with {:ok, subject} <- FollowUps.subject(namespace, id),
+         {:ok, phase} <- Retention.status(db, subject),
+         :ok <- Subject.allow(phase, :follow_up) do
+      Scheduled.access(db, namespace, {:list, subject}, nil)
+    end
+  end
+
+  defp follow_up_action(db, namespace, action), do: Scheduled.access(db, namespace, action, nil)
+
+  defp follow_up_source({repo, _, _} = db, namespace, id, subject, source) do
+    physical = "agent:" <> subject
+
+    with {:ok, bytes} <- load_document(db, physical),
+         {:ok, {%Record.Checked{record: record}, _}} <-
+           locked_record(db, physical, bytes, {namespace, :agent, id}),
+         {:ok, now} <- clock(repo),
+         :ok <- FollowUps.check_source(record, source, now) do
+      {:ok, now}
+    end
+  end
+
   defp retention_inventory({repo, _, _} = db, key, physical) do
     read = fn ->
-      with {:ok, documents} <- Retention.documents(db, key, physical, " FOR SHARE") do
-        Forks.inventory(documents, fn member ->
-          case load_document(db, Storage.physical(member)) do
-            {:error, :not_found} -> {:ok, nil}
-            result -> result
-          end
-        end)
+      with {:ok, documents} <- Retention.documents(db, key, physical, " FOR SHARE"),
+           {:ok, items} <-
+             Forks.inventory(documents, fn member ->
+               case load_document(db, Storage.physical(member)) do
+                 {:error, :not_found} -> {:ok, nil}
+                 result -> result
+               end
+             end),
+           {:ok, pending} <- Scheduled.inventory(db, documents) do
+        {:ok, Enum.sort(Enum.uniq(items ++ pending))}
       end
     end
 
@@ -646,6 +714,8 @@ defmodule ExAgent.Store.Postgres do
             with {:ok, phase} <- Retention.fence(db, key, id),
                  {:ok, {bytes, _}} <- lock_document(db, Storage.physical(physical)),
                  :ok <- Subject.check_kind(bytes, key, id),
+                 {:ok, documents} <- Retention.documents(db, key, physical, " FOR UPDATE"),
+                 {:ok, :ok} <- Scheduled.erase(db, documents),
                  do: {:ok, phase}
 
           {:erase, fence, expiring?} ->
@@ -956,7 +1026,8 @@ defmodule ExAgent.Store.Postgres do
        ) do
     with {:ok, now} <- transition_clock(repo, table),
          {:ok, {result, binary}} <-
-           Transition.apply_checked(current, key, expected, command, now) do
+           Transition.apply_checked(current, key, expected, command, now),
+         :ok <- consume_follow_up(db, physical, command, result.replayed, now) do
       cond do
         result.replayed ->
           {:ok, result}
@@ -980,6 +1051,11 @@ defmodule ExAgent.Store.Postgres do
       end
     end
   end
+
+  defp consume_follow_up(_, _, _, true, _), do: :ok
+
+  defp consume_follow_up(db, "agent:" <> subject, command, false, now),
+    do: Scheduled.consume(db, subject, FollowUps.consumption(command), now)
 
   defp timer_write_schema(
          repo,

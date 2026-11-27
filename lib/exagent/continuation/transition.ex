@@ -458,6 +458,17 @@ defmodule ExAgent.Continuation.Transition do
   # A new run keeps the last receipt of each of the 64 most recent runs. Reuse
   # of their run/continuation IDs is rejected; older IDs are random 128-bit
   # values and an older command fails its revision CAS.
+  defp reduce(r, "start", %{"snapshot" => snapshot} = p, now) do
+    with {:start, _} <-
+           ExAgent.Store.FollowUps.consumption(%{"operation" => "start", "payload" => p}),
+         {:ok, started} <- reduce(r, "start", Map.delete(p, "snapshot"), now) do
+      {:ok, Map.put(started, "snapshot", snapshot)}
+    else
+      nil -> {:error, :invalid_start}
+      {:error, _} = error -> error
+    end
+  end
+
   defp reduce(r, "start", p, now) do
     with true <- Record.exact?(p, ~w(execution)),
          true <- r["execution"]["state"] in ~w(completed failed denied expired cancelled),
