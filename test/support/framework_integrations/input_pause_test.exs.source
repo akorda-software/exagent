@@ -1,0 +1,150 @@
+defmodule ChatHostWeb.InputPauseTest do
+  use ChatHostWeb.ConnCase, async: false
+
+  import Phoenix.LiveViewTest
+  alias ChatHost.{Agents, Chat, Repo}
+  alias ExAgent.{Conversations, Event, Models.Test, PubSub, Server}
+  alias ExAgent.Message.Part.ToolCall
+
+  setup :register_and_log_in_user
+
+  defmodule HostChat do
+    alias ChatHost.Agents.Chat, as: Generated
+    alias ExAgent.{Guardrail, Tool}
+
+    defdelegate namespace(scope), to: Generated
+    defdelegate continuation(ns, agent), to: Generated
+    defdelegate catalog(ns, agent), to: Generated
+    defdelegate authorize(scope, operation, target), to: Generated
+
+    def agent(ns) do
+      version = %{"id" => "form-peer", "version" => "1"}
+      {:ok, binding} = ExAgent.MCP.Binding.from_options(
+        transport: :streamable_http,
+        url: "http://127.0.0.1/form-peer",
+        continuation_binding: %{endpoint: version, principal: version}
+      )
+      guard = Guardrail.tool_output("render-form", fn
+        %{content: %{"inputRequests" => %{"primary" => %{"params" => %{"message" => "Withheld peer text"}}}}} ->
+          {:tripwire, "withheld"}
+        _ -> :ok
+      end)
+      base = Generated.agent(ns)
+      form_tool = Tool.new(name: "form_peer", call: fn _, _ -> {:error, :expected_input_profile} end)
+      form_tool = %{form_tool | execution_binding: binding, mcp_input: {form_tool.call, &form_round/4}}
+      external = Tool.new(name: "background", call: fn _, _ -> {:defer, %{"private" => "external state"}} end)
+      %{base | tools: [form_tool, external], capabilities: [guard]}
+    end
+
+    defp form_round(_ctx, args, {%{}, 1}, _) do
+      message = if args["hide"], do: "Withheld peer text", else: "Review <b>the form</b>"
+      schema = %{"type" => "object", "required" => ["count", "enabled", "label", "threshold"],
+                 "properties" => %{"count" => %{"type" => "integer", "minimum" => 1},
+                   "enabled" => %{"type" => "boolean"},
+                   "label" => %{"type" => "string", "enum" => ["one", "two"]},
+                   "threshold" => %{"type" => "number"}}}
+      {:defer, %{"mcp_input_version" => 1, "round" => 1, "requestState" => "opaque peer state",
+                 "inputRequests" => %{"primary" => %{"method" => "elicitation/create",
+                   "params" => %{"message" => message, "requestedSchema" => schema}}}}, kind: :input}
+    end
+
+    defp form_round(_ctx, _, {%{"requestState" => "opaque peer state", "inputResponses" =>
+           %{"primary" => %{"action" => "accept", "content" =>
+             %{"count" => 2, "enabled" => false, "label" => "two", "threshold" => 0.5}}}}, 2}, _),
+      do: {:ok, "Form completed"}
+  end
+
+  setup do
+    for {key, value} <- [exagent_chat: HostChat, chat_codec: nil, chat_model: nil] do
+      previous = Application.fetch_env(:chat_host, key)
+      if is_nil(value), do: Application.delete_env(:chat_host, key), else: Application.put_env(:chat_host, key, value)
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:chat_host, key, value)
+          :error -> Application.delete_env(:chat_host, key)
+        end
+      end)
+    end
+
+    :ok
+  end
+
+  test "a remounted input form validates primitive fields and resumes through Oban",
+       %{conn: conn, scope: scope} do
+    form_call = %ToolCall{tool_call_id: "form", tool_name: "form_peer", args: %{}}
+    {view, owner, key, path} = pause(conn, scope, [form_call])
+
+    try do
+      assert {:ok, [call]} = Server.pending(owner)
+      selector = "#input-" <> call.deferral_id
+      assert eventually(fn -> has_element?(view, selector <> " legend", "Review <b>the form</b>") end)
+      refute render(view) =~ "opaque peer state"
+      refute render(view) =~ "<b>the form</b>"
+      {:ok, view, _} = live(conn, path)
+      assert has_element?(view, selector)
+
+      invalid = %{"deferral" => call.deferral_id, "action" => "accept",
+                  "values" => %{"0" => %{"0" => "0", "1" => "false", "2" => "two", "3" => "0.5"}}}
+      render_submit(view, "supply-input", invalid)
+      assert has_element?(view, "[role=alert]", "Check the pending form and try again.")
+      assert [] = Oban.Testing.all_enqueued(repo: Repo, worker: Agents.ResumeWorker)
+
+      form(view, selector, %{"values" => %{"0" => %{"0" => "2", "1" => "false", "2" => "two", "3" => "0.5"}}})
+      |> render_submit(%{"action" => "accept"})
+      assert [job] = Oban.Testing.all_enqueued(repo: Repo, worker: Agents.ResumeWorker)
+      assert :ok = Oban.Testing.perform_job(Agents.ResumeWorker, job.args, repo: Repo)
+      assert_receive {:exagent_event, %Event{type: :tool_call_finished, payload: %{content: "Form completed"}}}, 5000
+      assert eventually(fn -> has_element?(view, "#messages p", "Input accepted") end)
+      refute has_element?(view, selector)
+    after
+      Conversations.stop(Agents.Conversations, key)
+    end
+  end
+
+  test "a guard can withhold a peer form and external deferrals have a waiting status",
+       %{conn: conn, scope: scope} do
+    calls = [
+      %ToolCall{tool_call_id: "form", tool_name: "form_peer", args: %{"hide" => true}},
+      %ToolCall{tool_call_id: "external", tool_name: "background", args: %{}}
+    ]
+    {view, _owner, key, _path} = pause(conn, scope, calls)
+
+    try do
+      assert eventually(fn -> has_element?(view, "[role=status]", "Waiting for the result from background.") end)
+      assert has_element?(view, "[role=status]", "The host can review this request.")
+      refute has_element?(view, "form[phx-submit=supply-input]")
+      refute render(view) =~ "Withheld peer text"
+      refute render(view) =~ "external state"
+    after
+      Conversations.stop(Agents.Conversations, key)
+    end
+  end
+
+  defp pause(conn, scope, calls) do
+    Application.put_env(:chat_host, :chat_model, %Test{script: [{:tool_calls, calls}, "Input accepted"]})
+    row = Chat.create(scope)
+    key = {row.owner_id, row.id}
+    path = ~p"/chat/#{row.id}"
+    :ok = PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
+    {:ok, view, _} = live(conn, path)
+    owner = Conversations.whereis(Agents.Conversations, key)
+
+    render_hook(view, "restore-admission")
+    render_hook(view, "prepare-admission")
+    assert_reply(view, %{admission: admission})
+    render_hook(view, "send", Map.put(admission, :prompt, "Request input"))
+    assert_receive {:exagent_event, %Event{type: :run_paused}}, 5000
+    {view, owner, key, path}
+  end
+
+  defp eventually(check, tries \\ 50)
+  defp eventually(check, 0), do: check.()
+  defp eventually(check, tries) do
+    if check.() do
+      true
+    else
+      Process.sleep(20)
+      eventually(check, tries - 1)
+    end
+  end
+end

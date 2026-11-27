@@ -2,6 +2,8 @@ defmodule ChatHost.Chat do
   import Ecto.Query
   alias ChatHost.{Agents, Chat.Conversation}
   alias ChatHost.Repo, as: Repo
+  alias ExAgent.Chat.InputForm
+  alias ExAgent.Continuation.DeferredCall
 
   def create(scope),
     do: Repo.insert!(%Conversation{owner_id: Agents.namespace(scope), title: "New conversation"})
@@ -16,4 +18,22 @@ defmodule ChatHost.Chat do
       )
 
   def get!(scope, id), do: Repo.get_by!(Conversation, id: id, owner_id: Agents.namespace(scope))
+
+  def input_requests(scope, {ns, id} = key, server) when is_pid(server) do
+    %Conversation{owner_id: ^ns} = get!(scope, id)
+
+    case ExAgent.Server.pending(server) do
+      {:ok, items} ->
+        for %DeferredCall{id: ^id, namespace: ^ns, kind: :input} = call <- items,
+            {:ok, agent} <- [Agents.input_agent(key, call)],
+            {:ok, forms} <- [InputForm.present(call, agent)],
+            into: %{},
+            do: {call.deferral_id, {call, forms}}
+
+      {:error, _} ->
+        %{}
+    end
+  end
+
+  def input_requests(_, _, _), do: %{}
 end

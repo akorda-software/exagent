@@ -631,7 +631,8 @@ defmodule ExAgent.Run.ToolExecution do
   defp retained(call, outcome, state, tool) do
     case Retention.tool_outcome(outcome, state.tool_return_bytes) do
       {%{status: :deferred, content: nil}, _, reason} ->
-        if MCPInput.tool?(tool) and match?({%{content: %{"kind" => "input"}}, _, _}, outcome) do
+        if is_function(MCPInput.callback(tool), 4) and
+             match?({%{content: %{"kind" => "input"}}, _, _}, outcome) do
           {tool_return(
              call,
              :tool_error,
@@ -678,12 +679,65 @@ defmodule ExAgent.Run.ToolExecution do
       DurableCapabilities.run_frame(state) == :agent and MCPInput.tool?(tool) ->
         outcome(invoke(tool, ctx, args, input || {%{}, 1}), tool, ctx, call)
 
+      is_nil(state.continuation) and is_function(state.on_input, 1) and
+          is_function(MCPInput.callback(tool), 4) ->
+        invoke_mcp_round(tool, ctx, state, call, args, {%{}, 1})
+
       is_nil(input) ->
         invoke_outcome(tool, ctx, call, args)
 
       true ->
         outcome({:error, :mcp_input_callback_changed}, tool, ctx, call)
     end
+  end
+
+  defp invoke_mcp_round(tool, ctx, state, call, args, input) do
+    case outcome(invoke(tool, ctx, args, input), tool, ctx, call) do
+      {%Part.ToolReturn{status: :deferred, content: %{"kind" => "input", "meta" => meta}} = part,
+       _, _} = deferred ->
+        case retained(call, deferred, state, tool) do
+          {%{status: :deferred}, _, _} ->
+            with {:ok, forms} <- MCPInput.review(meta, part, state, true),
+                 {:ok, responses} <- request_input(state.on_input, ctx, forms),
+                 {:ok, responses} <- MCPInput.answers(meta, responses),
+                 :ok <- ExecutionScope.check(ctx.execution_scope),
+                 false <- guardrail_stopped?(state) do
+              invoke_mcp_round(tool, ctx, state, call, args, MCPInput.resume(meta, responses))
+            else
+              :deny ->
+                {tool_return(call, :denied, "The host declined the MCP input request."), false,
+                 nil}
+
+              {:error, :unsupported_mcp_form} ->
+                {tool_return(call, :tool_error, "The MCP peer requested unsupported input."),
+                 false, nil}
+
+              true ->
+                {not_admitted_return(call), false, nil}
+
+              {:error, reason} ->
+                {not_admitted_return(call), false, reason}
+            end
+
+          refusal ->
+            refusal
+        end
+
+      terminal ->
+        terminal
+    end
+  end
+
+  defp request_input(callback, ctx, forms) do
+    case callback.(%{tool: ctx.tool_name, call_ref: ctx.call_ref, forms: forms}) do
+      {:ok, value} when is_map(value) -> {:ok, value}
+      :deny -> :deny
+      _ -> {:error, :mcp_input_callback_failed}
+    end
+  rescue
+    _ -> {:error, :mcp_input_callback_failed}
+  catch
+    _, _ -> {:error, :mcp_input_callback_failed}
   end
 
   def invoke_outcome(tool, ctx, call, args), do: outcome(invoke(tool, ctx, args), tool, ctx, call)

@@ -382,18 +382,25 @@ Replace the client's provisional message with that snapshot.
 ## Serve AG-UI from Phoenix
 
 Route `POST /api/agent/run` to your Phoenix controller. Authenticate the
-request, validate its `RunAgentInput` and resolve its `threadId` to an
-authorized Server PID. Use backend tools with an empty AG-UI input `tools`
-array. Attach with `Server.attach(server, self(), delivery: :demand)` and
+request and resolve its thread to an authorized Server PID. Reserve the
+wire run ID for this attempt in the host and pass the trusted IDs to
+`Chat.AGUI.Input.decode(body, %{thread_id: thread_id, run_id: run_id})`.
+Enforce a request body limit in the transport. The decoder projects the
+final user message and keeps the Server's accepted transcript. It drops
+`state`, `forwardedProps` and `context` unless the host lists fields under
+`:allow`. Use selected fields as application data. Read identity and runtime
+settings from the host.
+
+Attach with `Server.attach(server, self(), delivery: :demand)` and
 take a history page with `projection: :chat, include_draft: true`
 before dispatch. Initialize the chat from that page with
 `Chat.apply_page/2` and keep its event cursor.
-Call `Server.send_message/3` with `stream_text: true` and the host's
+Call `Server.send_message/3` with `input.message.text`, `stream_text: true` and the host's
 admission key. Use the receipt's Server run ID to stream the response.
 [AG-UI HTTP binding](https://docs.ag-ui.com/spec/1.0/basic/transports/http-sse)
 
 The controller can use this loop after admission. `input` is the validated
-request body, and `cursor` is the page cursor from before dispatch.
+decoder result, and `cursor` is the page cursor from before dispatch.
 
 ```elixir
 alias ExAgent.{Chat.AGUI, Server}
@@ -401,12 +408,11 @@ import Plug.Conn, only: [put_resp_header: 3, send_chunked: 2, chunk: 2]
 
 defp stream_agui(conn, server, chat, cursor, server_run_id, input) do
   encoder =
-    AGUI.new(chat, server_run_id, thread_id: input["threadId"], run_id: input["runId"])
+    AGUI.new(chat, server_run_id, thread_id: input.thread_id, run_id: input.run_id)
 
   conn =
-    conn
-    |> put_resp_header("content-type", "text/event-stream")
-    |> put_resp_header("cache-control", "no-cache")
+    AGUI.headers()
+    |> Enum.reduce(conn, fn {key, value}, conn -> put_resp_header(conn, key, value) end)
     |> send_chunked(200)
 
   stream_events(conn, server, cursor, encoder)
@@ -416,8 +422,8 @@ defp stream_events(conn, server, cursor, encoder) do
   receive do
     {:exagent_events_ready, ^server, notice} ->
       with {:ok, page} <- Server.events_since(server, cursor, notice: notice),
-           {frames, encoder} <- Enum.flat_map_reduce(page.items, encoder, &agui_frames/2),
-           {:ok, conn} <- chunk(conn, frames),
+           {events, encoder} <- Enum.flat_map_reduce(page.items, encoder, &agui_event/2),
+           {:ok, conn} <- chunk(conn, AGUI.sse(events)),
            :ok <- Server.ack_events(server, notice, page.cursor) do
         if AGUI.finished?(encoder), do: conn, else: stream_events(conn, server, page.cursor, encoder)
       else
@@ -428,9 +434,9 @@ defp stream_events(conn, server, cursor, encoder) do
   end
 end
 
-defp agui_frames(event, encoder) do
+defp agui_event(event, encoder) do
   {encoder, events} = AGUI.push(encoder, event)
-  {Enum.map(events, &["data: ", Jason.encode!(&1), "\n\n"]), encoder}
+  {events, encoder}
 end
 ```
 
@@ -441,17 +447,28 @@ state document holds the current step.
 Use the terminal `result` for the accepted answer. Text deltas can show
 reviewed or unguarded drafts before that answer is available.
 
-For an approval interrupt, correlate the next POST's `resume` entries with
-`Server.pending/1`. Check the authenticated actor and commit through
-`Server.decide/4`. Start reading before those decisions, then resume with
-the confirmed continuation reference using `Server.resume/3` in a
-host-owned task. The new AG-UI request supplies a fresh `runId`, and
-ExAgent keeps the previous Server run ID. `exagent.approval` events
-describe the request or decision. Use the authorized pending-read path
-for review details and the Store's decision receipt for authority.
-For a deferred tool result, use `Server.supply_result/4` and include
-its event in the resumed attempt.
+For a resume, use the authenticated thread's current paused attempt and
+a fresh wire run ID. In the decoder binding add `:resume` with the
+authorized conversation `:id` and `:namespace`, the `:record_id` and
+`:revision` from `Server.continuation/1`, and `:pending` from
+`Server.pending/1` for that revision. If the revision changed, refresh
+the pending view. `resume` contains one entry per interrupt. Send
+`%{"approved" => true}` or `%{"approved" => false}` for approval.
+An `input_required` interrupt and `exagent.input` carry identifiers for
+form review. Retrieve the form through an authorized pending read and
+use the MCP response map as the interrupt's payload.
+
+Apply `{:decide, request, decision}` with `Server.decide/4` and
+`{:input, call, supplied}` with `Server.supply_result/4`. Supply trusted
+tools and the host authorizer. Begin reading before committing commands
+and resume only with the exact ready reference in the final receipt.
+ExAgent keeps the original Server run ID. For frontend tools, expose
+host-built `Chat.AGUI.Input.frontend_tool/1` definitions in the decoder
+binding and offer the returned tools with the run's C7 definition.
+Arrange browser execution after the confirmed external deferral and use
+an authorized result receipt as the interrupt payload.
 [Persisted decisions](../durability-and-approvals.md)
+[AG-UI adapter security release](https://github.com/ag-ui-protocol/ag-ui/releases/tag/release/2026-11-21)
 
 ## Queue delivery
 
@@ -462,6 +479,11 @@ scope, owner, request identity and Repo. In one Repo transaction it calls
 continuation reference when the reply contains one. Approve, deny with a message,
 or submit edited arguments if the request offers editing. A denial with an
 empty reason records the default denial message.
+
+The generated chat also reads input deferrals from the authorized Server.
+It presents guarded flat forms and validates typed answers against the
+saved request. In one transaction it commits the answer and enqueues
+the ready reference with Oban. External deferrals show a waiting status.
 
 For tenant-owned chats, resolve `namespace(scope)` from the authenticated
 server-side scope. The generated `owner_id` then stores the tenant namespace.

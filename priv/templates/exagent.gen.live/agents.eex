@@ -42,6 +42,24 @@ defmodule <%= @host %>.Agents do
   def decide(scope, key, request, decision), do: chat().decide(scope, key, request, decision)
   def authorize(scope, operation, target), do: chat().authorize(scope, operation, target)
 
+  def input_agent(key, call) do
+    opts = server_options(key)
+
+    case opts[:continuation_catalog] do
+      %ExAgent.Catalog{} = catalog ->
+        with {:ok, %{kind: :agent, agent: agent}} <- ExAgent.Catalog.resolve(catalog, call.definition),
+             do: {:ok, agent}
+
+      nil ->
+        if opts[:continuation][:definition] == call.definition,
+          do: {:ok, opts[:agent]},
+          else: {:error, :definition_unavailable}
+    end
+  end
+
+  def supply_input(scope, key, call, supplied),
+    do: <%= @host %>.Agents.Chat.supply_input(scope, key, call, supplied)
+
   defp chat_hook(fun, args, default) do
     module = Code.ensure_loaded!(chat())
     if function_exported?(module, fun, length(args)), do: apply(module, fun, args), else: default

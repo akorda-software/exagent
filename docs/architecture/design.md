@@ -179,7 +179,7 @@ compatibilidad abarca también la semántica y los formatos documentados.
 | Media | — | `Media`, `Media.Error`, `Media.Image`, `Media.Images`, `Media.OCR`, `Media.Speech`, `Media.Transcription` |
 | Embeddings y rerank | — | `Embeddings`, `Embeddings.Embedding`, `Embeddings.Reranking`, `Embeddings.Error` |
 | Runtime y eventos | `Server`, `Server.Snapshot`, `AgentSupervisor`, `Conversations`, `Conversations.Registry`, `Runtime`, `PubSub`, `PubSub.Local`, `PubSub.None`, `PubSub.Phoenix`, `Event`, `Telemetry` | `Steering`, `Server.steer_run/3` |
-| Chat y transportes | — | `Chat`, `Chat.Reader`, `Chat.SSE`, `Chat.AISDK`, `Chat.AGUI` |
+| Chat y transportes | — | `Chat`, `Chat.Reader`, `Chat.SSE`, `Chat.AISDK`, `Chat.AGUI`, `Chat.AGUI.Input`, `Chat.InputForm` |
 | Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy`, `Session.TurnPolicy.Initiative`, `Session.TurnPolicy.RoundRobin`, `Session.TurnPolicy.SupervisorPolicy`, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
 | Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`, `Jobs.Durable.recovery/2`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Catalog`, `Store.ContractCase`, `Store.agent_key_in_namespace?/2`, `Store.retention_subject/3`, `Store.Postgres.check_recovery_schema/1`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Continuation.adopt/4`, `Continuation.census/2`, `Continuation.reconcile_tool/4`, `Jobs.Durable.definition/1`, `Jobs.Durable.delivery_queue/2`, `Retention` |
 | Contexto | `Memory`, `Memory.ETS`, `Memory.Postgres`, `Skill`, `Skills`, `Skills.Gate`, `Skills.Restore` | `Memory.erase_scope/2`, `Compaction`, `Compaction.Summary`, `Compaction.Memo`, `Compaction.ClearToolResults`, `Plan`, `Workspace`, `Workspace.Backend`, `Workspace.Directory`, `Workspace.Memory`, `Workspace.Results`, `Workspace.Scratch` |
@@ -205,6 +205,7 @@ Variantes candidatas dentro de contratos estables:
 | Permisos | `args:` bajo `:rules`, con globs y comparadores `:command`, `:url` y `:path`. También `permission_rule` en la aprobación y su evento. Las reglas por nombre y `Permissions.decide/2` son estables. |
 | Catálogo y C7 | `Server.start_link/1` con `:continuation_catalog`, `:catalog` al decidir, el argumento catálogo de `ExAgent.resume/3` y `resume_stream/3`, `agent: catalog` en operaciones de efecto y `:definition` en `use Jobs.Durable`. Incluye las nuevas proyecciones, diagnósticos de binding y variantes del retry de lectura o preflight de modelo. |
 | Catálogo MCP fijado | `:pinned` y `:on_drift` en `MCP.Client`, la comprobación de `reconnect/1`, el diagnóstico `:mcp_catalogue_drift`, su evento y `--check-mcp-lock` de Doctor. |
+| Pausas de entrada | `:on_input` en las opciones de run y `deferral_kind` en las diferidas del evento `:approval_requested`. |
 | Otras extensiones | `RunError.confirmed_program_steps`, guards de Classifier en `Capability`, `:on_steering`, el desafío HTTP `:authorization_required`, `MCP.Server.Plug` con `:protected_resource` y `MCP.Client` con `:tasks`. Incluye los chequeos nuevos de catálogo, ciclo de modelo y recuperación de Doctor, y los metadatos GenAI de intento de modelo en Telemetry. |
 
 Son internos, entre otros, `ExAgent.Run` y `ExAgent.Run.*`,
@@ -1451,6 +1452,14 @@ caducidad del registro que aporta cada item. Cada item lleva el ID de la
 conversación, el `call_ref` estable y un `operation_id` nuevo por lectura.
 `Continuation.pending/2` entrega el objetivo de decisión con su ID original.
 
+Chat proyecta las diferidas con `id`, `call_ref`, `tool` y `kind`.
+Una revisión autorizada vuelve a leer la bandeja para obtener la petición
+completa. `Chat.InputForm` proyecta formularios MCP planos después de pasarlos
+por el guardrail de salida de tool de la definición registrada. El chat
+generado muestra texto escapado y campos primitivos, valida con el esquema
+del peer y confirma el envío y su entrega por Oban en una transacción. Una
+diferida externa muestra su estado de espera.
+
 El Plug opcional `Chat.SSE` autoriza cada petición con un callback del host.
 El cursor HTTP identifica la posición del dueño. Un hueco reconstruye
 la vista con el historial aceptado. Los acuses de demanda siguen a una
@@ -1468,9 +1477,16 @@ aceptada. El snapshot y los parches exponen el número de paso. Una
 llamada se publica al admitirse, con argumentos validados, y conserva
 su `call_ref` hasta el resultado. Un resultado vetado conserva el estado
 de la llamada y lleva contenido vacío. Una pausa confirmada cierra el
-intento con un interrupt nativo. Los eventos `exagent.approval` proyectan
-la solicitud y la decisión confirmada. El host sirve el transporte
-y vincula la decisión al Store y al actor autorizado.
+intento con un interrupt nativo. Una petición de entrada lleva
+`input_required` y el evento `exagent.input` con identificadores. Los eventos
+`exagent.approval` proyectan la solicitud y la decisión confirmada.
+`Chat.AGUI.headers/0` y `sse/1` preparan la respuesta de transporte.
+`Chat.AGUI.Input` verifica el hilo y el intento contra datos del host,
+recoge el último mensaje de usuario o vincula cada respuesta de `resume`
+a una petición de la misma bandeja C7. El host verifica la identidad y
+aplica las operaciones de la revisión autorizada. Las tools de frontend
+declaradas por el host se aparcan como diferidas externas. El host decide
+qué datos de aplicación del cliente recibe mediante una lista explícita.
 [Receta Phoenix](../guides/recipes/framework-integrations.md#serve-ag-ui-from-phoenix)
 
 El constructor de Conversations valida el nombre registrado local y la
@@ -2420,6 +2436,10 @@ reenvía el mismo nombre y argumentos con un ID JSON-RPC nuevo, respuestas
 por ID y el estado intacto. La ronda previamente confirmada conserva su estado
 al presentar la nueva. Si se pierde el acuse después de despachar, la ronda
 nueva requiere conciliación. El plan v1 de otros reintentos se sigue leyendo.
+Un run sin Store puede optar por `:on_input`. El worker de la tool revisa
+el formulario con el guardrail de salida y solicita una respuesta al host
+dentro del mismo plazo. Solo envía la siguiente ronda con una respuesta
+válida a una ronda confirmada. Un resultado incierto termina la llamada.
 [Guía de MCP](../guides/mcp.md#answer-a-form-in-an-mcp-continuation)
 
 La restauración acepta respuestas históricas con `finish_reason: nil`,
@@ -3709,6 +3729,25 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-27 — Pausas de entrada visibles en Chat (ola 30, propuesta 3)
+
+- **Problema.** Un formulario confirmado de MCP dejaba el chat sin control
+  para responder. Cada host AG-UI implementaba su propia admisión.
+- **Decisión.** Proyectar diferidas por tipo y conservar los formularios
+  detrás de la lectura autorizada. Validar el hilo, el intento y las
+  respuestas de AG-UI antes de entregar comandos C7 al host. Una tool de
+  frontend usa una declaración del host y espera su recibo externo.
+- **Alternativas.** Publicar el formulario en eventos expone contenido del
+  peer y dificulta aplicar guardrails por definición. Un callback volátil
+  permite responder en la misma llamada mientras el diario sigue siendo
+  la frontera de autoridad para C7.
+- **Impacto.** Nuevo campo candidato en Chat y tipo aditivo en el evento.
+  El cursor, el formato persistido y el CAS de la bandeja se reutilizan.
+  [Migración](../guides/migration.md#expose-paused-input-at-the-chat-boundary)
+- **Evidencia.** Sonda de ronda MCP en loopback, pruebas de C7 y del
+  decodificador, SDK oficial AG-UI 1.0.5 y gen-live sobre PostgreSQL
+  con ambas variantes de autenticación.
 
 ### 2026-11-27 — Comparadores de permisos por argumento (ola 30, propuesta 8)
 

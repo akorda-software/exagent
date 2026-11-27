@@ -462,11 +462,12 @@ defmodule ExAgent.Continuation do
       end
 
     deferrals =
-      for {key, %{"intent" => intent}} <- open_deferrals(record) do
+      for {key, %{"intent" => intent, "outcome" => outcome}} <- open_deferrals(record) do
         {run_id, call_ref} = ToolEvidence.effect_call_identity(execution, key, intent)
 
         %{
           kind: :deferred,
+          deferral_kind: String.to_existing_atom(outcome["data"]["kind"]),
           id: key,
           run_id: run_id,
           call_ref: call_ref,

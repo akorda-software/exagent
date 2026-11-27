@@ -14,7 +14,7 @@ defmodule ExAgent.Run.Config do
   @instructions "a string, a function of arity 1 or a list of them"
   @run_options ~w(deps message_history max_payload_bytes max_history_bytes model_settings
                   fixture stream_text tool_call_deltas child_events estimate_cost deadline
-                  max_concurrent_requests max_concurrent_tools on_steering usage_limits
+                  max_concurrent_requests max_concurrent_tools on_steering on_input usage_limits
                   on_progress observability trace_context permissions approve continuation)a
   @moduledoc validated_option_keys: @run_options
   # Internal plumbing of Server, run_child/4 and streams, outside the
@@ -26,7 +26,7 @@ defmodule ExAgent.Run.Config do
   # continuation, the input history, streaming and tracing.
   @leaf_options @run_options --
                   ~w(message_history stream_text tool_call_deltas child_events observability
-                     trace_context continuation fixture on_steering usage_limits)a
+                     trace_context continuation fixture on_steering on_input usage_limits)a
 
   @doc false
   # Checks a whole definition. new/1 runs it after building the struct; the run
@@ -235,6 +235,7 @@ defmodule ExAgent.Run.Config do
     optional!(run, label, :on_stream_progress, &is_function(&1, 2), "a function of arity 2")
     optional!(run, label, :on_handoff, &is_function(&1, 2), "a function of arity 2")
     optional!(run, label, :on_steering, &is_function(&1, 1), "a function of arity 1")
+    optional!(run, label, :on_input, &is_function(&1, 1), "a function of arity 1")
     optional!(run, label, :permissions, &is_struct(&1, Permissions), "an ExAgent.Permissions")
     optional!(run, label, :approve, &is_function(&1, 1), "a function of arity 1")
     optional!(run, label, :observability, &observability?/1, observability())
@@ -249,6 +250,10 @@ defmodule ExAgent.Run.Config do
         :approve,
         "no callback with :continuation, which persists :ask decisions for ExAgent.Continuation.decide/4"
       )
+    end
+
+    unless is_nil(run[:on_input]) or is_nil(run[:continuation]) do
+      Options.invalid!(label, :on_input, "a callback only on runs without :continuation")
     end
 
     opts

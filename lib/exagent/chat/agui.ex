@@ -27,7 +27,9 @@ defmodule ExAgent.Chat.AGUI do
   The `exagent.approval` custom event has two forms. A `"requested"` status
   carries `"items"`, each with an `"id"` and any available `"callRef"` and
   `"tool"`. A `"decided"` status carries the `"action"` and any available
-  `"approvalId"`, `"callRef"` and `"tool"`.
+  `"approvalId"`, `"callRef"` and `"tool"`. Input deferrals use the
+  `"input_required"` interrupt reason and the `exagent.input` event with
+  item identifiers. Read forms from the authorized Server.
 
   On resume, initialize a new encoder with the same Server run ID. Each
   encoder generates a fresh AG-UI run ID by default. Read after the previous
@@ -91,6 +93,21 @@ defmodule ExAgent.Chat.AGUI do
       }
     }
   end
+
+  @doc "Response headers for AG-UI over server-sent events."
+  @spec headers() :: [{String.t(), String.t()}]
+  def headers do
+    [
+      {"content-type", "text/event-stream"},
+      {"cache-control", "no-cache"},
+      {"connection", "keep-alive"},
+      {"x-accel-buffering", "no"}
+    ]
+  end
+
+  @doc "Encode the events returned by `push/2` as complete SSE frames."
+  @spec sse([map()]) :: iodata()
+  def sse(events), do: Enum.map(events, &["data: ", Jason.encode_to_iodata!(&1), "\n\n"])
 
   @doc "Whether this attempt has emitted its terminal AG-UI event."
   @spec finished?(t()) :: boolean()
@@ -205,6 +222,7 @@ defmodule ExAgent.Chat.AGUI do
       for %{kind: kind, id: id} = item <- pending,
           kind in [:approval, :deferred],
           id?(id) do
+        kind = if kind == :deferred and item[:deferral_kind] == :input, do: :input, else: kind
         {kind, id, id_or_nil(item[:call_ref]), id_or_nil(item[:tool])}
       end
 
@@ -212,19 +230,11 @@ defmodule ExAgent.Chat.AGUI do
 
     interrupts =
       Enum.map(items, fn {kind, id, call_ref, _tool} ->
-        reason = if kind == :approval, do: "approval_required", else: "deferred_result_required"
         ref = if MapSet.member?(state.pending_tools, call_ref), do: call_ref
-        optional(%{"id" => id, "reason" => reason}, "toolCallId", ref)
+        optional(%{"id" => id, "reason" => interrupt_reason(kind)}, "toolCallId", ref)
       end)
 
-    approvals =
-      for {:approval, id, call_ref, tool} <- items do
-        %{"id" => id}
-        |> optional("callRef", call_ref)
-        |> optional("tool", tool)
-      end
-
-    events = if approvals == [], do: [], else: [approval("requested", %{"items" => approvals})]
+    events = requested(items, :approval) ++ requested(items, :input)
     {%{state | interrupts: interrupts}, events}
   end
 
@@ -343,11 +353,32 @@ defmodule ExAgent.Chat.AGUI do
   defp run_finished(state, outcome),
     do: Map.merge(state.ids, %{"type" => "RUN_FINISHED", "outcome" => outcome})
 
-  defp approval(status, value),
+  defp interrupt_reason(:approval), do: "approval_required"
+  defp interrupt_reason(:input), do: "input_required"
+  defp interrupt_reason(:deferred), do: "deferred_result_required"
+
+  defp requested(items, kind) do
+    values =
+      for {^kind, id, call_ref, tool} <- items do
+        %{"id" => id}
+        |> optional("callRef", call_ref)
+        |> optional("tool", tool)
+      end
+
+    case values do
+      [] -> []
+      values when kind == :approval -> [approval("requested", %{"items" => values})]
+      values -> [custom("exagent.input", %{"items" => values})]
+    end
+  end
+
+  defp approval(status, value), do: custom("exagent.approval", Map.put(value, "status", status))
+
+  defp custom(name, value),
     do: %{
       "type" => "CUSTOM",
-      "name" => "exagent.approval",
-      "value" => Map.put(value, "status", status)
+      "name" => name,
+      "value" => value
     }
 
   defp error(code, message), do: %{"type" => "RUN_ERROR", "code" => code, "message" => message}

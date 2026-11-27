@@ -3,7 +3,7 @@ defmodule ChatHostWeb.ChatLive.Show do
   alias ChatHost.{Agents, Chat}
   alias ExAgent.{Conversations, Server}
   alias ExAgent.Chat, as: ChatView
-  alias ExAgent.Chat.Reader
+  alias ExAgent.Chat.{InputForm, Reader}
 
   @max_admission_expiry 9_223_372_036_854_775_807
   @event_retry_ms 250
@@ -22,6 +22,7 @@ defmodule ChatHostWeb.ChatLive.Show do
         key: {row.owner_id, row.id},
         server: nil,
         view: ChatView.new(row.owner_id, row.id),
+        input_forms: %{},
         cancellation: nil,
         uncertain_id: uncertain_id,
         admission_key: admission_key,
@@ -111,7 +112,7 @@ defmodule ChatHostWeb.ChatLive.Show do
   end
 
   defp apply_view(socket, view, rows) do
-    socket = assign(socket, :view, view)
+    socket = assign_controls(socket, view)
 
     case rows do
       {:reset, rows} -> stream(socket, :messages, rows, reset: true)
@@ -125,16 +126,30 @@ defmodule ChatHostWeb.ChatLive.Show do
     {namespace, id} = socket.assigns.key
 
     socket
-    |> assign(:view, ChatView.new(namespace, id))
+    |> assign(view: ChatView.new(namespace, id), input_forms: %{})
     |> put_flash(:error, "Conversation unavailable. Reload to reconnect.")
   end
 
   defp pending(socket) do
     case Reader.approvals(socket.assigns.server, socket.assigns.view) do
-      {:ok, view} -> assign(socket, :view, view)
+      {:ok, view} -> assign_controls(socket, view)
       {:error, :unavailable} -> socket
     end
   end
+
+  defp assign_controls(socket, view) do
+    forms =
+      if Enum.any?(view.deferrals, &(&1.kind == :input)) do
+        for {id, {_call, forms}} <- input_requests(socket), into: %{}, do: {id, forms}
+      else
+        %{}
+      end
+
+    assign(socket, view: view, input_forms: forms)
+  end
+
+  defp input_requests(%{assigns: %{scope: scope, key: key, server: server}}),
+    do: Chat.input_requests(scope, key, server)
 
   @impl true
   def handle_info({:DOWN, _, :process, pid, _}, %{assigns: %{server: pid}} = socket),
@@ -448,6 +463,30 @@ defmodule ChatHostWeb.ChatLive.Show do
     end
   end
 
+  def handle_event("supply-input", %{"deferral" => id} = params, socket) do
+    with {call, forms} <- Map.get(input_requests(socket), id),
+         {:ok, supplied} <- input_answer(call, forms, params),
+         {:ok, _} <- Agents.supply_input(socket.assigns.scope, socket.assigns.key, call, supplied) do
+      {:noreply, pending(socket)}
+    else
+      _ ->
+        {:noreply,
+         socket |> put_flash(:error, "Check the pending form and try again.") |> pending()}
+    end
+  end
+
+  def handle_event("supply-input", _, socket), do: {:noreply, socket}
+
+  defp input_answer(_call, _forms, %{"action" => "cancel"}),
+    do: {:ok, {:not_executed, "Input request cancelled."}}
+
+  defp input_answer(call, forms, %{"action" => "accept"} = params) do
+    with {:ok, answers} <- InputForm.responses(call, forms, Map.get(params, "values", %{})),
+         do: {:ok, {:input, answers}}
+  end
+
+  defp input_answer(_, _, _), do: :error
+
   defp send_prompt(socket, key, id, text) do
     socket = socket |> clear_flash(:error) |> clear_flash(:info)
     conversation = {ns, _} = socket.assigns.key
@@ -689,6 +728,32 @@ defmodule ChatHostWeb.ChatLive.Show do
         <button name="action" value="deny">Deny</button>
         <button :if={:edit in request.decisions} name="action" value="edit">Approve edited arguments</button>
       </form>
+      <section :for={call <- @view.deferrals} id={"deferral-" <> call.id}>
+        <p :if={call.kind == :external} role="status">Waiting for the result from {call.tool}.</p>
+        <p :if={call.kind == :input and !Map.has_key?(@input_forms, call.id)} role="status">
+          Waiting for input for {call.tool}. The host can review this request.
+        </p>
+        <form :if={Map.has_key?(@input_forms, call.id)} id={"input-" <> call.id} phx-submit="supply-input">
+          <h2>Input for {call.tool}</h2>
+          <input type="hidden" name="deferral" value={call.id}/>
+          <fieldset :for={{form, form_index} <- Enum.with_index(@input_forms[call.id])}>
+            <legend>{form.message}</legend>
+            <label :for={{field, field_index} <- Enum.with_index(form.fields)}>
+              {field.label}
+              <span :if={field.description != ""}>{field.description}</span>
+              <select :if={field.choices != []} name={"values[#{form_index}][#{field_index}]"} required={field.required?}>
+                <option value="">Select a value</option>
+                <option :for={{value, label} <- field.choices} value={value}>{label}</option>
+              </select>
+              <input :if={field.choices == []} name={"values[#{form_index}][#{field_index}]"} required={field.required?}
+                type={if field.type in ["integer", "number"], do: "number", else: "text"}
+                step={if field.type == "number", do: "any"}/>
+            </label>
+          </fieldset>
+          <button type="submit" name="action" value="accept">Send input</button>
+          <button type="submit" name="action" value="cancel" formnovalidate>Cancel input</button>
+        </form>
+      </section>
     </main>
     """
   end

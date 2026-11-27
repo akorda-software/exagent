@@ -83,7 +83,7 @@ defmodule ExAgent do
   @agent_required [:model]
   @resume_required [:continuation]
   @agent_candidate_options [:context_overflow, :handoffs, :observability, :spend_budget]
-  @run_candidate_options [:fixture, :observability, :on_steering, :usage_limits]
+  @run_candidate_options [:fixture, :observability, :on_input, :on_steering, :usage_limits]
   # -------------------------------------------------------------------------
   # Construction
   # -------------------------------------------------------------------------
@@ -346,6 +346,12 @@ defmodule ExAgent do
     * `:approve`           — `(tool_call -> :approve | :deny)` callback for `:ask`
       rules. It cannot be combined with `:continuation`, which persists the
       request for `ExAgent.Continuation.decide/4` instead.
+    * `:on_input`          — candidate one-argument callback for MCP form rounds
+      on a run without `:continuation`. It receives the tool name, call reference
+      and reviewed forms in `%{tool: name, call_ref: ref, forms: forms}`.
+      Return `{:ok, input_responses}` (keyed by peer request ID) to send another
+      round or `:deny` to settle locally. The tool worker calls it synchronously
+      within the tool deadline. Children opt in separately.
     * `:usage_limits`      — candidate per-call `%ExAgent.UsageLimits{}` or `nil`. The
       run uses the lowest configured threshold for each dimension. Strict
       accounting applies if either the agent or this option requires it.

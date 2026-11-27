@@ -85,7 +85,7 @@ def qualify(args, root):
                 raise ValueError(f"{variant} paths differ: missing={missing}, misplaced={misplaced}")
 
         def exercise(suffix="", no_auth=False):
-            for name in ("admission_remount_test.exs", "stream_replay_test.exs"):
+            for name in ("admission_remount_test.exs", "stream_replay_test.exs", "input_pause_test.exs"):
                 test = root / "test/support/framework_integrations" / (name + ".source")
                 source = rename_host(test.read_text())
                 if no_auth:

@@ -1,6 +1,9 @@
 defmodule ExAgent.Event do
   @moduledoc stability: :stable
-  @moduledoc candidate_variants: [:approval_requested_permission_rule]
+  @moduledoc candidate_variants: [
+               :approval_requested_permission_rule,
+               :approval_requested_deferral_kind
+             ]
   @moduledoc """
   Versioned, serializable event envelope — ExAgent's UI/runtime contract.
 
@@ -313,7 +316,7 @@ defmodule ExAgent.Event do
   | `:tool_call_started` | `step tool call_ref args args_source` | `args` |
   | `:tool_call_finished` | `step tool call_ref status content content_withheld usage duration_ms duration_measured` | `content` |
   | `:tool_data` | `step call_ref tool part_id name data transient` | `data` |
-  | `:approval_requested` | `continuation pending` (item identifiers and optional candidate `permission_rule`) | — |
+  | `:approval_requested` | `continuation pending` (item identifiers, optional candidate `permission_rule` and `deferral_kind` of `:input` or `:external`) | — |
   | `:approval_decided` | `action approval_id call_ref tool continuation` | — |
   | `:deferred_result_supplied` | `deferral_id call_ref tool status continuation` | — |
   | `:run_step_finished` | `step outcome` | — |
@@ -405,9 +408,16 @@ defmodule ExAgent.Event do
           fn item ->
             fields = [:kind, :id, :run_id, :call_ref, :tool]
 
-            if ExAgent.Permissions.rule_ref?(item[:permission_rule]),
-              do: Map.take(item, [:permission_rule | fields]),
-              else: Map.take(item, fields)
+            cond do
+              item[:kind] == :deferred and item[:deferral_kind] in [:input, :external] ->
+                Map.take(item, [:deferral_kind | fields])
+
+              ExAgent.Permissions.rule_ref?(item[:permission_rule]) ->
+                Map.take(item, [:permission_rule | fields])
+
+              true ->
+                Map.take(item, fields)
+            end
           end
         )
     }

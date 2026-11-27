@@ -30,6 +30,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   the transport and authorizes review decisions.
   [Migration](guides/migration.md#adopt-the-ag-ui-encoder)
 
+- Chat projects external and input deferrals by ID. The approval event adds
+  candidate `deferral_kind`. AG-UI exposes an input interrupt and SSE helpers,
+  and its candidate decoder binds replies to the host's thread, attempt and
+  inbox revision. The generated Phoenix chat reviews flat MCP forms with
+  tool-output guardrails before rendering and queues the committed resume.
+  Volatile runs can use candidate `:on_input` to answer within the tool worker.
+  [Migration](guides/migration.md#expose-paused-input-at-the-chat-boundary)
+
 - Candidate `Catalog.fingerprint/1` derives durable agent references from
   their restore contract. Phoenix chat generation keeps the legacy
   definition and adds a deployment lock checked by the generated test and

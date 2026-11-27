@@ -2,9 +2,15 @@ defmodule ExAgent.MCP.Input do
   @moduledoc false
   alias ExAgent.Continuation.Outcome
   alias ExAgent.MCP.{Binding, Modern}
+  alias ExAgent.Run.Capabilities
   alias ExAgent.Tool
 
   @max_rounds 10
+  @max_forms 8
+  @max_fields 32
+  @object_keys ~w(type title description properties required additionalProperties)
+  @field_keys ~w(type title description default enum enumNames oneOf format minLength maxLength
+                 minimum maximum exclusiveMinimum exclusiveMaximum multipleOf)
 
   def callback(%Tool{mcp_input: {call, input}, call: call}), do: input
   def callback(_), do: nil
@@ -68,6 +74,125 @@ defmodule ExAgent.MCP.Input do
   def resume(meta, responses) do
     params = meta |> Map.take(["requestState"]) |> Map.put("inputResponses", responses)
     {params, meta["round"] + 1}
+  end
+
+  def review(%{"mcp_input_version" => 1, "inputRequests" => requests}, part, state, notify?)
+      when is_map(requests) and map_size(requests) in 1..@max_forms do
+    with {:ok, forms} <- collect(requests, &form/1),
+         :ok <-
+           Capabilities.check_guardrails(
+             state,
+             :tool_output,
+             %{part | content: %{"inputRequests" => requests}},
+             notify?
+           ) do
+      {:ok, forms}
+    end
+  end
+
+  def review(_, _, _, _), do: {:error, :unsupported_mcp_form}
+
+  defp form({id, %{"method" => "elicitation/create", "params" => params}}) do
+    with %{"message" => message, "requestedSchema" => schema} <- params,
+         true <-
+           text?(id, 256) and text?(message, 4096) and Map.get(params, "mode", "form") == "form",
+         %{"type" => "object", "properties" => fields} <- schema,
+         true <-
+           is_map(fields) and map_size(fields) <= @max_fields and keys?(schema, @object_keys),
+         true <- is_boolean(Map.get(schema, "additionalProperties", true)),
+         required when is_list(required) <- Map.get(schema, "required", []),
+         true <- Enum.count_until(required, @max_fields + 1) <= @max_fields,
+         true <- Enum.all?(required, &Map.has_key?(fields, &1)),
+         {:ok, fields} <- collect(fields, &field(&1, required)) do
+      {:ok, %{id: id, message: message, fields: fields}}
+    else
+      _ -> {:error, :unsupported_mcp_form}
+    end
+  end
+
+  defp form(_), do: {:error, :unsupported_mcp_form}
+
+  defp field({name, %{"type" => type} = schema}, required)
+       when type in ~w(string integer number boolean) do
+    label = Map.get(schema, "title", name)
+    description = Map.get(schema, "description", "")
+
+    with true <- text?(name, 256) and text?(label, 256) and text?(description, 2048),
+         true <- keys?(schema, @field_keys),
+         true <- Enum.all?(Map.take(schema, ~w(default)), fn {_, value} -> scalar?(value) end),
+         {:ok, choices} <- choices(type, schema) do
+      {:ok,
+       %{
+         name: name,
+         label: label,
+         description: description,
+         type: type,
+         required?: name in required,
+         choices: choices
+       }}
+    else
+      _ -> {:error, :unsupported_mcp_form}
+    end
+  end
+
+  defp field(_, _), do: {:error, :unsupported_mcp_form}
+
+  defp choices("string", %{"oneOf" => options} = schema) do
+    with true <- not Map.has_key?(schema, "enum") and choices_list?(options),
+         true <-
+           Enum.all?(options, fn
+             %{"const" => value, "title" => label} = entry when map_size(entry) == 2 ->
+               text?(value, 256) and text?(label, 256)
+
+             _ ->
+               false
+           end) do
+      {:ok, Enum.map(options, &{&1["const"], &1["title"]})}
+    end
+  end
+
+  defp choices("string", %{"enum" => values} = schema) do
+    labels = Map.get(schema, "enumNames", values)
+
+    if choices_list?(values) and choices_list?(labels) and length(values) == length(labels) and
+         Enum.all?(values ++ labels, &text?(&1, 256)),
+       do: {:ok, Enum.zip(values, labels)},
+       else: {:error, :unsupported_mcp_form}
+  end
+
+  defp choices("boolean", schema)
+       when not is_map_key(schema, "enum") and not is_map_key(schema, "oneOf"),
+       do: {:ok, [{"true", "Yes"}, {"false", "No"}]}
+
+  defp choices(_, schema) when not is_map_key(schema, "enum") and not is_map_key(schema, "oneOf"),
+    do: {:ok, []}
+
+  defp choices(_, _), do: {:error, :unsupported_mcp_form}
+
+  defp choices_list?(values),
+    do:
+      is_list(values) and values != [] and
+        Enum.count_until(values, @max_fields + 1) <= @max_fields
+
+  defp text?(value, limit),
+    do: is_binary(value) and byte_size(value) <= limit and String.valid?(value)
+
+  defp scalar?(value), do: is_binary(value) or is_boolean(value) or is_number(value)
+
+  defp keys?(map, keys),
+    do: map_size(map) <= length(keys) and Enum.all?(Map.keys(map), &(&1 in keys))
+
+  defp collect(map, fun) do
+    Enum.reduce_while(Enum.sort(map), {:ok, []}, fn item, {:ok, acc} ->
+      case fun.(item) do
+        {:ok, result} -> {:cont, {:ok, [result | acc]}}
+        error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, reversed} -> {:ok, Enum.reverse(reversed)}
+      error -> error
+    end
   end
 
   def request?(params) do

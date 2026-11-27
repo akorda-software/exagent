@@ -9,7 +9,10 @@ defmodule ExAgent.Chat do
   `projection: :chat, include_draft: true`. Reduce ordered replay batches from
   the page's cursor. On an expired cursor or a root terminal, apply a fresh
   page to refresh the accepted transcript and the active draft. Read turns and
-  pending reviews from the same owner and pass them to `put_controls/4`.
+  pending reviews and deferrals from the same owner and pass them to
+  `put_controls/4`. Deferrals expose only identifiers and kind. Read the
+  corresponding item with `ExAgent.Server.pending/1` after authorizing the
+  viewer to present a form or supply a result.
 
   For example, after resolving an authorized owner:
 
@@ -38,7 +41,7 @@ defmodule ExAgent.Chat do
   """
 
   alias ExAgent.{Event, Options, RuntimeIdentity, Server}
-  alias ExAgent.Continuation.ApprovalRequest
+  alias ExAgent.Continuation.{ApprovalRequest, DeferredCall}
   alias ExAgent.Server.Draft
 
   @terminal_events [:run_finished, :run_paused, :run_failed, :server_request_cancelled]
@@ -61,6 +64,7 @@ defmodule ExAgent.Chat do
     guarded?: true,
     turns: [],
     approvals: [],
+    deferrals: [],
     answer_draft: %Draft{},
     commentary_draft: %Draft{}
   ]
@@ -70,6 +74,12 @@ defmodule ExAgent.Chat do
   @type blockage :: :lease | :checkpoint | :recovery | nil
   @type cancellation :: :cancelled_before_start | :cancelled | :uncertain | :unconfirmed
   @type failure :: %{run_id: String.t(), error: map()}
+  @type deferral :: %{
+          id: String.t(),
+          call_ref: String.t() | nil,
+          tool: String.t(),
+          kind: :external | :input
+        }
   @type t :: %__MODULE__{
           namespace: String.t() | nil,
           agent_id: String.t(),
@@ -93,6 +103,7 @@ defmodule ExAgent.Chat do
           guarded?: boolean(),
           turns: [Server.turn()],
           approvals: [ApprovalRequest.t()],
+          deferrals: [deferral()],
           answer_draft: struct() | :omitted,
           commentary_draft: struct() | :omitted
         }
@@ -154,10 +165,37 @@ defmodule ExAgent.Chat do
     {chat, update}
   end
 
-  @doc "Update turns, authorized approval requests and the current blockage from owner reads."
+  @doc "Update turns, approvals, deferral summaries and the current blockage from owner reads."
   @spec put_controls(t(), [Server.turn()], [term()], blockage()) :: t()
   def put_controls(%__MODULE__{} = chat, turns, pending, blocked) do
-    %{chat | turns: turns, blocked: blocked, approvals: approvals(chat, pending)}
+    {approvals, deferrals} =
+      Enum.reduce(pending, {[], []}, fn
+        %ApprovalRequest{id: id, namespace: namespace} = request, {approvals, deferrals}
+        when id == chat.agent_id and namespace == chat.namespace ->
+          {[request | approvals], deferrals}
+
+        %DeferredCall{id: id, namespace: namespace} = call, {approvals, deferrals}
+        when id == chat.agent_id and namespace == chat.namespace ->
+          summary = %{
+            id: call.deferral_id,
+            call_ref: call.call_ref,
+            tool: call.tool_name,
+            kind: call.kind
+          }
+
+          {approvals, [summary | deferrals]}
+
+        _, controls ->
+          controls
+      end)
+
+    %{
+      chat
+      | turns: turns,
+        blocked: blocked,
+        approvals: Enum.reverse(approvals),
+        deferrals: Enum.reverse(deferrals)
+    }
   end
 
   @doc """
@@ -199,17 +237,6 @@ defmodule ExAgent.Chat do
       cursor: chat.cursor,
       guarded?: chat.guarded?
     }
-  end
-
-  @doc false
-  def approvals(chat, pending) do
-    Enum.filter(pending, fn
-      %ApprovalRequest{id: id, namespace: namespace} ->
-        id == chat.agent_id and namespace == chat.namespace
-
-      _ ->
-        false
-    end)
   end
 
   @doc false

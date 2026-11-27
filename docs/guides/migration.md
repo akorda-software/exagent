@@ -42,6 +42,28 @@ carry its confirmation. Existing chat and Store integrations can adopt
 this encoder without a data migration.
 [Phoenix recipe](recipes/framework-integrations.md#serve-ag-ui-from-phoenix)
 
+### Expose paused input at the chat boundary
+
+Use `chat.deferrals` to distinguish `:input` from `:external`. Pending
+entries in `:approval_requested` still identify a deferral with
+`kind: :deferred`. Read the new `deferral_kind` to choose the UI. Existing
+events without that field use the generic deferral status. AG-UI clients
+can handle the `input_required` interrupt and `exagent.input` event.
+Fetch form details from an authorized `Server.pending/1` read.
+
+Use `Chat.AGUI.headers/0` and `sse/1` for SSE and
+`Chat.AGUI.Input.decode/2` after authenticating a request. Bind
+the request to the host's attempt and exact C7 inbox. Apply the returned
+commands through the Server with the host authorizer. Frontend tools
+require explicit host declarations. The [Phoenix recipe](recipes/framework-integrations.md#serve-ag-ui-from-phoenix)
+shows the host integration and the supported response payloads.
+
+Update the generated form controls in existing Phoenix apps to present
+the result of `Chat.InputForm.present/2` and validate submissions with
+`Chat.InputForm.responses/3`. Commit the supply and any Oban resume job in
+one transaction. Runs without a Store can opt in to
+[`:on_input`](mcp.md#answer-a-form-without-a-store).
+
 ### Configure provider pricing options
 
 Set `:service_tier` on `ExAgent.Models.ReqLLM.new/1` for OpenAI. For models

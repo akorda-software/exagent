@@ -13,6 +13,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Pausas de entrada en Chat (ola 30, propuesta 3).** Proyección por tipo,
+  formulario plano revisado por guardrails y entrega por Oban. AG-UI 1.0.5
+  ejercita el sobre, el interrupt y SSE en Node 26. Las pruebas cubren
+  el enlace de respuestas a C7, el recorrido generado con PostgreSQL
+  y la ronda volátil sobre un peer MCP local. La cualificación de modelo
+  real sigue pendiente.
+  [Migración](../guides/migration.md#expose-paused-input-at-the-chat-boundary)
+
 - **Borrado e inventario por sujeto (ola 30, propuesta 5).** Recibo
   ordenado para agentes, Sessions y workflows, con referencias para
   borrado por el host en el proveedor y cobertura de Eval durable.

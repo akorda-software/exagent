@@ -860,6 +860,32 @@ to cancel the run. Supplying `{:succeeded, value}` or `{:failed, content}`
 for an open MCP input round returns `{:error, :mcp_input_required}` and
 leaves it pending. The final remote result comes from the peer.
 
+## Answer a form without a Store
+
+Use the candidate `:on_input` run option with a negotiated July MCP tool. The
+tool worker receives each confirmed request, checks its flat form with
+the agent's tool-output guards and calls the host function with
+`%{tool: name, call_ref: ref, forms: forms}`. The visible forms carry
+request IDs, message text and primitive field descriptions.
+
+```elixir
+ExAgent.run(agent, prompt,
+  on_input: fn %{forms: forms} ->
+    case review_form.(forms) do
+      {:ok, responses} -> {:ok, responses}
+      :deny -> :deny
+    end
+  end
+)
+```
+
+Return the same MCP answer map used for a durable input round. `:deny`
+settles the tool locally. The worker retains the opaque peer state and sends
+the validated response using the original call arguments and a fresh JSON-RPC
+ID. All rounds share the tool deadline. A lost acknowledgement ends the run
+with an unconfirmed effect. Use the durable flow for reviews that can
+outlive the worker.
+
 ## Call long-running MCP tools
 
 Enable `tasks: true` on the `2026-07-28` Streamable HTTP client to use

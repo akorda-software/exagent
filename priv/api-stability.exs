@@ -55,6 +55,7 @@
               {:message_history, :optional, :no_validator_default, :stable},
               {:model_settings, :optional, :no_validator_default, :stable},
               {:observability, :optional, :no_validator_default, :candidate},
+              {:on_input, :optional, :no_validator_default, :candidate},
               {:on_progress, :optional, :no_validator_default, :stable},
               {:on_steering, :optional, :no_validator_default, :candidate},
               {:permissions, :optional, :no_validator_default, :stable},
@@ -63,7 +64,7 @@
               {:trace_context, :optional, :no_validator_default, :stable},
               {:usage_limits, :optional, :no_validator_default, :candidate}
             ],
-            candidate_options: [:fixture, :observability, :on_steering, :usage_limits],
+            candidate_options: [:fixture, :observability, :on_input, :on_steering, :usage_limits],
             candidate_variants: [:catalog]
           ]},
          {:function, :resume_stream, 3,
@@ -85,6 +86,7 @@
               {:message_history, :optional, :no_validator_default, :stable},
               {:model_settings, :optional, :no_validator_default, :stable},
               {:observability, :optional, :no_validator_default, :candidate},
+              {:on_input, :optional, :no_validator_default, :candidate},
               {:on_progress, :optional, :no_validator_default, :stable},
               {:on_steering, :optional, :no_validator_default, :candidate},
               {:permissions, :optional, :no_validator_default, :stable},
@@ -93,7 +95,7 @@
               {:trace_context, :optional, :no_validator_default, :stable},
               {:usage_limits, :optional, :no_validator_default, :candidate}
             ],
-            candidate_options: [:fixture, :observability, :on_steering, :usage_limits],
+            candidate_options: [:fixture, :observability, :on_input, :on_steering, :usage_limits],
             candidate_variants: [:catalog]
           ]},
          {:function, :run, 3,
@@ -115,6 +117,7 @@
               {:message_history, :optional, :no_validator_default, :stable},
               {:model_settings, :optional, :no_validator_default, :stable},
               {:observability, :optional, :no_validator_default, :candidate},
+              {:on_input, :optional, :no_validator_default, :candidate},
               {:on_progress, :optional, :no_validator_default, :stable},
               {:on_steering, :optional, :no_validator_default, :candidate},
               {:permissions, :optional, :no_validator_default, :stable},
@@ -123,7 +126,7 @@
               {:trace_context, :optional, :no_validator_default, :stable},
               {:usage_limits, :optional, :no_validator_default, :candidate}
             ],
-            candidate_options: [:fixture, :observability, :on_steering, :usage_limits]
+            candidate_options: [:fixture, :observability, :on_input, :on_steering, :usage_limits]
           ]},
          {:function, :run!, 3,
           [
@@ -144,6 +147,7 @@
               {:message_history, :optional, :no_validator_default, :stable},
               {:model_settings, :optional, :no_validator_default, :stable},
               {:observability, :optional, :no_validator_default, :candidate},
+              {:on_input, :optional, :no_validator_default, :candidate},
               {:on_progress, :optional, :no_validator_default, :stable},
               {:on_steering, :optional, :no_validator_default, :candidate},
               {:permissions, :optional, :no_validator_default, :stable},
@@ -152,7 +156,7 @@
               {:trace_context, :optional, :no_validator_default, :stable},
               {:usage_limits, :optional, :no_validator_default, :candidate}
             ],
-            candidate_options: [:fixture, :observability, :on_steering, :usage_limits]
+            candidate_options: [:fixture, :observability, :on_input, :on_steering, :usage_limits]
           ]},
          {:function, :run_child, 4,
           [
@@ -173,6 +177,7 @@
               {:message_history, :optional, :no_validator_default, :stable},
               {:model_settings, :optional, :no_validator_default, :stable},
               {:observability, :optional, :no_validator_default, :candidate},
+              {:on_input, :optional, :no_validator_default, :candidate},
               {:on_progress, :optional, :no_validator_default, :stable},
               {:on_steering, :optional, :no_validator_default, :candidate},
               {:permissions, :optional, :no_validator_default, :stable},
@@ -181,7 +186,7 @@
               {:trace_context, :optional, :no_validator_default, :stable},
               {:usage_limits, :optional, :no_validator_default, :candidate}
             ],
-            candidate_options: [:fixture, :observability, :on_steering, :usage_limits]
+            candidate_options: [:fixture, :observability, :on_input, :on_steering, :usage_limits]
           ]},
          {:function, :run_stream, 3,
           [
@@ -202,6 +207,7 @@
               {:message_history, :optional, :no_validator_default, :stable},
               {:model_settings, :optional, :no_validator_default, :stable},
               {:observability, :optional, :no_validator_default, :candidate},
+              {:on_input, :optional, :no_validator_default, :candidate},
               {:on_progress, :optional, :no_validator_default, :stable},
               {:on_steering, :optional, :no_validator_default, :candidate},
               {:permissions, :optional, :no_validator_default, :stable},
@@ -210,7 +216,7 @@
               {:trace_context, :optional, :no_validator_default, :stable},
               {:usage_limits, :optional, :no_validator_default, :candidate}
             ],
-            candidate_options: [:fixture, :observability, :on_steering, :usage_limits]
+            candidate_options: [:fixture, :observability, :on_input, :on_steering, :usage_limits]
           ]},
          {:type, :instruction, 0, [stability: :stable]},
          {:type, :output_type, 0, [stability: :stable]},
@@ -593,7 +599,8 @@
          {:type, nil, :required, :stable},
          {:version, 2, :optional, :stable}
        ],
-       candidate_variants: [:approval_requested_permission_rule]
+       candidate_variants: [:approval_requested_deferral_kind,
+        :approval_requested_permission_rule]
      ]},
     {ExAgent.Jobs,
      [

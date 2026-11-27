@@ -1,7 +1,8 @@
 defmodule <%= @host %>.Agents.Chat do
   alias <%= @host %>.{Agents, Chat, Chat.Conversation}
   alias <%= @repo %>, as: Repo
-  alias ExAgent.{Catalog, Tool}
+  alias ExAgent.{Catalog, Continuation, Tool}
+  alias ExAgent.Continuation.DeferredCall
 
   @default_model <%= @model %>
   # Advance the policy reference when the behavior of a named callback changes.
@@ -106,15 +107,33 @@ defmodule <%= @host %>.Agents.Chat do
     {:ok, conversation.owner_id}
   end
 
-  def decide(scope, {ns, id}, request, decision) do
+  def decide(scope, {ns, _} = key, request, decision) do
+    review(scope, key, request, fn opts ->
+      with {:ok, opts} <- decision_options(ns, request, decision, opts),
+           do: Continuation.decide(Agents.store(ns), request, decision, opts)
+    end)
+  end
+
+  def supply_input(scope, {ns, _} = key, %DeferredCall{kind: :input} = call, supplied) do
+    review(scope, key, call, fn opts ->
+      with {:ok, agent} <- Agents.input_agent(key, call),
+           %Tool{} = tool <- Enum.find(agent.tools, &(&1.name == call.tool_name)) do
+        Continuation.supply_result(Agents.store(ns), call, supplied, Keyword.put(opts, :tool, tool))
+      else
+        nil -> {:error, :tool_mismatch}
+        {:error, _} = error -> error
+      end
+    end)
+  end
+
+  defp review(scope, {ns, id}, request, commit) do
     Repo.transaction(fn ->
       if Oban.config().repo != Repo, do: Repo.rollback(:oban_repo_mismatch)
       if ns != Agents.namespace(scope) or id != request.id or ns != request.namespace, do: Repo.rollback(:unauthorized)
       Chat.get!(scope, id)
       opts = [actor: scope, authorize: &Agents.authorize/3]
 
-      with {:ok, opts} <- decision_options(ns, request, decision, opts),
-           {:ok, reply} <- ExAgent.Continuation.decide(Agents.store(ns), request, decision, opts) do
+      with {:ok, reply} <- commit.(opts) do
         if reply.continuation do
           reference = Map.take(reply.continuation, [:version, :id, :record_id, :run_id, :revision])
           Oban.insert!(Agents.ResumeWorker.for_definition(%{"conversation" => id, "continuation" => reference}, request.definition))

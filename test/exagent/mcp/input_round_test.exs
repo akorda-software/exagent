@@ -1,9 +1,12 @@
 defmodule ExAgent.MCP.InputRoundTest do
   use ExUnit.Case, async: false
 
-  alias ExAgent.{Continuation, Store, Tool}
+  alias ExAgent.{Chat, Continuation, Event, Guardrail, Store, Tool}
+  alias ExAgent.Chat.{AGUI, InputForm, Reader}
+  alias ExAgent.Chat.AGUI.Input, as: AGUIInput
   alias ExAgent.Continuation.DeferredCall
   alias ExAgent.MCP.{Client, Modern, Server}
+  alias ExAgent.Server, as: AgentServer
   alias ExAgent.Test.{MCPInputFixture, MCPServerEndpoint}
   alias ExAgent.Test.MCPHTTPServer, as: Peer
 
@@ -325,6 +328,231 @@ defmodule ExAgent.MCP.InputRoundTest do
     end
 
     assert length(calls(peer)) == 2
+  end
+
+  test "Chat exposes only the input identifiers and AG-UI can commit the authorized form",
+       %{peer: peer} do
+    install_peer(peer, fn
+      %{"id" => id, "params" => %{"inputResponses" => _}} -> tool_result(id)
+      %{"id" => id} -> input_result(id, "first", %{"requestState" => @token})
+    end)
+
+    {store, durability} = store(:ets)
+    {_client, tool} = client_tool(peer)
+    agent = MCPInputFixture.agent(tool)
+    id = "ui-round"
+
+    continuation =
+      store |> MCPInputFixture.options(durability, id) |> Keyword.fetch!(:continuation)
+
+    continuation = Map.drop(continuation, [:id, :store])
+
+    server =
+      start_supervised!(
+        {AgentServer,
+         agent: agent,
+         agent_id: id,
+         namespace: store.namespace,
+         store: store,
+         continuation: continuation}
+      )
+
+    assert {:ok, before, _} = Reader.history(server, Chat.new(store.namespace, id))
+    assert {:ok, %{status: :paused, run_id: root_run_id}} = AgentServer.chat(server, "go")
+    assert {:ok, [call]} = AgentServer.pending(server)
+    %{deferral_id: deferral_id, call_ref: call_ref} = call
+
+    assert {:ok, view, _} = Reader.history(server, before)
+
+    assert view.deferrals == [
+             %{id: deferral_id, call_ref: call_ref, tool: "review", kind: :input}
+           ]
+
+    assert %{deferrals: []} = Chat.put_controls(view, [], [%{call | namespace: "another"}], nil)
+
+    assert {:ok, batch} = AgentServer.events_since(server, before.cursor)
+
+    assert %Event{
+             payload: %{pending: [%{kind: :deferred, deferral_kind: :input, id: ^deferral_id}]}
+           } =
+             Enum.find(batch.items, &(&1.type == :approval_requested))
+
+    {events, encoder} =
+      Enum.flat_map_reduce(
+        batch.items,
+        AGUI.new(before, root_run_id, thread_id: id, run_id: "initial"),
+        fn event, encoder ->
+          {encoder, events} = AGUI.push(encoder, event)
+          {events, encoder}
+        end
+      )
+
+    assert AGUI.finished?(encoder)
+
+    assert List.last(events)["outcome"]["interrupts"] == [
+             %{"id" => deferral_id, "reason" => "input_required", "toolCallId" => call_ref}
+           ]
+
+    assert [
+             %{
+               "type" => "CUSTOM",
+               "name" => "exagent.input",
+               "value" => %{
+                 "items" => [%{"id" => ^deferral_id, "callRef" => ^call_ref, "tool" => "review"}]
+               }
+             }
+           ] = Enum.filter(events, &(&1["type"] == "CUSTOM"))
+
+    wire = events |> AGUI.sse() |> IO.iodata_to_binary()
+    refute wire =~ "requestState"
+    refute wire =~ "Please review"
+
+    assert {:ok, [%{message: "Please review"}] = forms} = InputForm.present(call, agent)
+
+    assert {:error, :invalid_mcp_input} =
+             InputForm.responses(call, forms, %{"0" => %{"1" => "unknown"}})
+
+    assert {:ok, answers} = InputForm.responses(call, forms, %{"0" => %{"0" => "given"}})
+    assert answers == MCPInputFixture.accept("first", "value", "given")
+
+    guard =
+      Guardrail.tool_output("forms", fn
+        %{content: %{"inputRequests" => _} = content} ->
+          refute Map.has_key?(content, "requestState")
+          {:tripwire, "withheld"}
+      end)
+
+    assert {:error, :input_form_withheld} =
+             InputForm.present(call, %{agent | capabilities: [guard]})
+
+    assert {:ok, details} = AgentServer.continuation(server)
+
+    scope =
+      details
+      |> Map.take([:id, :record_id, :revision])
+      |> Map.merge(%{namespace: store.namespace, pending: [call]})
+
+    binding = %{thread_id: id, run_id: "next", resume: scope}
+
+    input = %{
+      "threadId" => id,
+      "runId" => "next",
+      "messages" => [],
+      "resume" => [
+        %{"interruptId" => deferral_id, "status" => "resolved", "payload" => answers}
+      ]
+    }
+
+    assert {:ok, %{commands: [{:input, ^call, {:input, ^answers}}]}} =
+             AGUIInput.decode(input, binding)
+
+    assert {:ok, %{continuation: reference}} =
+             AgentServer.supply_result(
+               server,
+               call,
+               {:input, answers},
+               MCPInputFixture.reviewer(tool)
+             )
+
+    assert {:ok, %{status: :succeeded, run_id: ^root_run_id}} =
+             AgentServer.resume(server, reference)
+
+    assert [_, %{"params" => %{"inputResponses" => ^answers, "requestState" => @token}}] =
+             calls(peer)
+  end
+
+  test "a volatile tool advances confirmed rounds in its own worker", %{peer: peer} do
+    install_peer(peer, fn
+      %{"id" => id, "params" => %{"inputResponses" => %{"more" => _}}} -> tool_result(id)
+      %{"id" => id, "params" => %{"inputResponses" => _}} -> input_result(id, "more")
+      %{"id" => id} -> input_result(id, "first", %{"requestState" => @token})
+    end)
+
+    start_supervised!({Finch, name: __MODULE__.Finch})
+
+    {:ok, client} =
+      Client.start_link(transport: :streamable_http, url: Peer.url(peer), finch: __MODULE__.Finch)
+
+    {:ok, [tool]} = Client.tools(client)
+    refute is_map(tool.execution_binding)
+    agent = MCPInputFixture.agent(tool)
+    parent = self()
+
+    on_input = fn %{tool: "review", call_ref: ref, forms: [%{id: id}]} = form ->
+      send(parent, {:input_worker, self(), ref, id, form})
+      {:ok, MCPInputFixture.accept(id, "value", "reviewed")}
+    end
+
+    assert {:ok, %{status: :succeeded, output: "done"}} =
+             ExAgent.run(agent, "go", on_input: on_input)
+
+    assert_received {:input_worker, worker, ref, "first", form}
+    assert_received {:input_worker, ^worker, ^ref, "more", _}
+    refute Map.has_key?(form, :request_state)
+    assert [first, next, last] = calls(peer)
+
+    assert Enum.uniq([first["id"], next["id"], last["id"]]) == [
+             first["id"],
+             next["id"],
+             last["id"]
+           ]
+
+    assert next["params"]["requestState"] == @token
+
+    assert next["params"]["inputResponses"] ==
+             MCPInputFixture.accept("first", "value", "reviewed")
+
+    assert last["params"]["inputResponses"] == MCPInputFixture.accept("more", "value", "reviewed")
+  end
+
+  test "a volatile callback veto, invalid answer or disconnected resend never repeats a round",
+       %{peer: peer} do
+    install_peer(peer, fn
+      %{"params" => %{"inputResponses" => _}} -> :disconnect
+      %{"id" => id} -> input_result(id, "first")
+    end)
+
+    {_client, tool} = client_tool(peer)
+    agent = MCPInputFixture.agent(tool)
+
+    guard =
+      Guardrail.tool_output("input-policy", fn
+        %{status: :deferred} -> {:tripwire, "denied"}
+        _ -> :ok
+      end)
+
+    parent = self()
+    observe = fn _ -> send(parent, :presented) end
+
+    assert {:error,
+            %ExAgent.RunError{
+              reason: {:guardrail_tripped, "input-policy", :tool_output, "denied"}
+            }} =
+             ExAgent.run(%{agent | capabilities: [guard]}, "go", on_input: observe)
+
+    refute_received :presented
+
+    assert {:error, %ExAgent.RunError{reason: :invalid_mcp_input}} =
+             ExAgent.run(agent, "go", on_input: fn _ -> {:ok, %{"unexpected" => %{}}} end)
+
+    assert {:error, %ExAgent.RunError{} = error} =
+             ExAgent.run(agent, "go",
+               on_input: fn _ ->
+                 {:ok, MCPInputFixture.accept("first", "value", "one attempt")}
+               end
+             )
+
+    assert ExAgent.RunError.unconfirmed_effect?(error)
+    assert [_, _, _, resend] = calls(peer)
+
+    assert resend["params"]["inputResponses"] ==
+             MCPInputFixture.accept("first", "value", "one attempt")
+
+    assert_raise ArgumentError, ~r/on_input/, fn ->
+      {store, durability} = store(:ets)
+      opts = MCPInputFixture.options(store, durability, "invalid-callback")
+      ExAgent.run(agent, "go", [on_input: observe] ++ opts)
+    end
   end
 
   test "only a disconnected resend goes uncertain and its confirmed predecessor stays in the journal",

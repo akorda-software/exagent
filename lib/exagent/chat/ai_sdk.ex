@@ -92,7 +92,9 @@ defmodule ExAgent.Chat.AISDK do
   end
 
   defp encode(state, %Event{type: :approval_requested, payload: payload}) do
-    pending = Enum.map(payload[:pending] || [], &Map.take(&1, [:kind, :id, :tool]))
+    pending =
+      Enum.map(payload[:pending] || [], &Map.take(&1, [:kind, :id, :tool, :deferral_kind]))
+
     data(state, "status", %{status: :approval_requested, pending: pending})
   end
 

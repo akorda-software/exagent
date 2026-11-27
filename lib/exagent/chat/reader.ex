@@ -81,11 +81,11 @@ defmodule ExAgent.Chat.Reader do
     end
   end
 
-  @doc "Read authorized approval requests for rendering or a decision."
+  @doc "Refresh approvals and deferral summaries from the authorized Server."
   @spec approvals(pid(), Chat.t()) :: {:ok, Chat.t()} | {:error, :unavailable}
   def approvals(server, chat) do
     with {:ok, pending} <- pending(server, chat.status),
-         do: {:ok, %{chat | approvals: Chat.approvals(chat, pending)}}
+         do: {:ok, Chat.put_controls(chat, chat.turns, pending, chat.blocked)}
   end
 
   @doc "Correlate a lost admission acknowledgement with a receipt or a matching root terminal."
