@@ -285,6 +285,7 @@ a map with only these keys:
 | `:deadline_at`, `:active_time_limit_ms` | Optional UTC deadline and active-time budget. These limit execution time. |
 | `:max_checkpoint_bytes` | Optional record limit, from 1 byte through the default maximum. |
 | `:rehydrate_tools` | Optional `fun/1` that receives a map of the restored tool names to schema hashes and returns the tool list. |
+| `:retain_failed_turn` | Candidate boolean, default `false`. Retain the failed root turn's available bodies within the checkpoint limit for authorized Eval capture. |
 
 Any other key, a codec map with other keys, or a value of the wrong type
 returns `:invalid_continuation_configuration` before the run reads or writes
@@ -296,6 +297,13 @@ which come from the Server's `:store` and `:agent_id`. Supplying either key, or
 a key the Server sets for its runs, raises `ArgumentError` for `:continuation`.
 A `:model_codec` map missing `:dump` or `:load` names the missing key in that
 error.
+
+For Eval capture, `:retain_failed_turn` keeps the already journaled prompt,
+model replies and tool returns in the failed record's diagnostic body. The
+accepted conversation still rolls back. A withheld return or stream veto
+keeps no rejected body. Resetting history, starting the next turn or deleting
+the record clears this evidence.
+[Capture a persisted turn](testing.md#capture-a-persisted-turn-for-ci)
 
 Agent, Flow, Composition and durable Jobs renew while the current owner holds
 the claim. Renewals stop at the earlier of `:deadline_at` and `:expires_at`.

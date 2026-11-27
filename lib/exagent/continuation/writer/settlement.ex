@@ -2,7 +2,17 @@ defmodule ExAgent.Continuation.Writer.Settlement do
   @moduledoc false
 
   alias ExAgent.{ExecutionScope, Retention}
-  alias ExAgent.Continuation.{Approval, Budget, Frame, GuardrailEvidence, Outcome, Record, Retry}
+
+  alias ExAgent.Continuation.{
+    Approval,
+    Budget,
+    FailureEvidence,
+    Frame,
+    GuardrailEvidence,
+    Outcome,
+    Record,
+    Retry
+  }
 
   alias ExAgent.Continuation.Writer.{Checkpoints, Delegation, Effects}
   alias ExAgent.Message.Part
@@ -394,14 +404,23 @@ defmodule ExAgent.Continuation.Writer.Settlement do
     progress = Budget.refund(progress, Checkpoints.elapsed(s))
     history = Enum.take(ExAgent.Run.Handoff.messages(run), ExAgent.Run.Handoff.origin_index(run))
     snapshot = Checkpoints.capture_snapshot(%{run | messages: history, handoff_history: nil}, s)
+    payload = Checkpoints.worker(s, %{"snapshot" => snapshot, "progress" => progress})
+    payload = retain_failure_evidence(s, payload)
 
-    {reply, s} =
-      Checkpoints.write(
-        s,
-        "finish",
-        Checkpoints.worker(s, %{"snapshot" => snapshot, "progress" => progress})
-      )
+    {reply, s} = Checkpoints.write(s, "finish", payload)
 
     {Checkpoints.ok(reply), s}
   end
+
+  defp retain_failure_evidence(%{config: %{retain_failed_turn: true}} = s, payload) do
+    with %{} = evidence <- FailureEvidence.capture(s.record, payload["progress"]),
+         enriched = put_in(payload, ["progress", "failure_evidence"], evidence),
+         :ok <- Checkpoints.command_capacity(s, "finish", enriched) do
+      enriched
+    else
+      _ -> payload
+    end
+  end
+
+  defp retain_failure_evidence(_, payload), do: payload
 end

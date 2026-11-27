@@ -3546,8 +3546,17 @@ capturado conserva la disponibilidad y los subtotales de las métricas y omite
 etiquetas y detalles libres. Un terminal incierto devuelve
 `:unconfirmed_terminal` y un workflow devuelve
 `{:unsupported, :continuation_workflow}`. Las resoluciones de diferidas
-devuelven `{:unsupported, :deferred_tool}`. Las respuestas purgadas y los
-resultados que perdieron su cuerpo original impiden grabar la trayectoria.
+devuelven `{:unsupported, :deferred_tool}`. `:retain_failed_turn` permite
+conservar la evidencia del último checkpoint de un agente raíz fallido
+bajo el diagnóstico C7. La conversación vuelve a su prefijo aceptado.
+El cierre atómico valida la evidencia contra el checkpoint y respeta el
+límite de retención. La captura también liga las respuestas que sobreviven
+en peticiones posteriores con sus huellas originales. Un veto de streaming
+y un retorno ocultado mantienen
+sus certificados sin entregar el cuerpo. Las respuestas purgadas y los
+resultados cuyo cuerpo original se perdió devuelven
+`{:capture_body_unavailable, cuerpo, causa}`. El arnés debe reproducir el
+veredicto de guardrail y usa una causa sintética para un fallo fatal de tool.
 `mix exagent.eval.capture` consulta el callback opcional `capture/1` de la
 suite. Publica juntos el caso JSON y la cassette del arnés. El replay usa
 TestModel, las decisiones redactadas y los sustitutos estrictos de tools en
@@ -4243,6 +4252,35 @@ Reabrir uno exige una entrada en el registro de decisiones.
   reiniciar el dueño, el enlace inválido, el conflicto y las pausas Frame3.
   Una segunda app autenticada ejecuta el instalador del archivo y los tres
   generadores conservando el origen local de ExAgent.
+
+### 2026-11-27 — Captura de fallos y adopción de TARs locales (ola 40, F1, F5 y F6)
+
+- **Problema.** C7 vuelve al prefijo aceptado tras un veto de salida o un
+  error fatal de tool. El diario conservaba peticiones preparadas, recibos,
+  huellas y contadores. La última respuesta no tenía una petición posterior
+  que la retuviera. En los dos incidentes, el historial ausente producía
+  `:missing_input` o `:capture_history_unavailable`. Las skills suponían
+  `deps/exagent` y una instalación sin calificador seleccionaba Hex.
+- **Decisión.** Retención diagnóstica optativa y acotada del turno fallido,
+  en el mismo CAS que cierra C7. Copia la porción del último checkpoint
+  correspondiente al run y los últimos resultados confirmados. Quedan
+  sujetos al límite y al borrado del registro. La captura verifica huellas,
+  aplica el redactor y exige el veredicto del guardrail del arnés. Una
+  cassette manual permite usar datos sintéticos si el cuerpo se purgó,
+  se ocultó o nunca llegó al checkpoint. Las guías de las skills se abren
+  desde la raíz que resuelve Mix. La receta conjunta de TARs conserva el
+  `@path:` y el override del núcleo.
+- **Alternativas.** Conservar el turno en el snapshot reabriría contenido
+  rechazado para la conversación. Reconstruirlo a partir de hashes o
+  repetir la tool no recupera evidencia fiable.
+- **Impacto y migración.** La opción candidata es `false` por defecto.
+  El contenido separado se incluye en la lectura diagnóstica autorizada,
+  con formato de Store nivel 1 y sin DDL. La captura identifica el cuerpo
+  ausente y su causa. [Migración](../guides/migration.md#capture-failed-agent-turns)
+- **Evidencia.** Las cuatro regresiones ETS y PostgreSQL fallan en la base.
+  Con retención optativa, el CLI graba ambos incidentes y Eval los reproduce
+  con tools sustituidas. El marcador prueba rutas de docs con el TAR fuera
+  del directorio de dependencias por defecto.
 
 ### 2026-11-27 — Skills de código sincronizadas desde Hex (ola 39, P9)
 

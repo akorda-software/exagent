@@ -19,6 +19,7 @@ defmodule ExAgent.Continuation.Record do
   alias ExAgent.Continuation.{
     Approval,
     Budget,
+    FailureEvidence,
     Frame,
     GuardrailEvidence,
     JobAdmission,
@@ -941,6 +942,7 @@ defmodule ExAgent.Continuation.Record do
       e["state"] in @states and counter?(e["fence"]) and
       nullable_timestamp?(e["deadline_at"]) and nullable_timestamp?(e["expires_at"]) and
       is_map(e["progress"]) and Budget.valid?(e["progress"]["active_budget"]) and
+      FailureEvidence.valid?(e) and
       approvals?(e) and effects?(e["effects"]) and ExAgent.Continuation.Retry.valid?(e) and
       ExAgent.Continuation.ToolEvidence.bound_effect_controls3?(e["effects"]) and
       GuardrailEvidence.valid_execution?(e) and tree_slots?(e) and owner_fields?(e) and

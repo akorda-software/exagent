@@ -8,7 +8,7 @@ description: >
 
 # Persist conversations and recover executions
 
-Read `deps/exagent/docs/guides/durability-and-approvals.md` from the app root.
+From the ExAgent dependency root, read `docs/guides/durability-and-approvals.md`.
 Decide what needs to survive. A snapshot restores conversation history, usage
 and metadata. A persisted continuation records a run's pause, claims and
 effects so it can safely resume. For a tool awaiting approval use the
@@ -26,7 +26,7 @@ For VM restart durability use the host's PostgreSQL Repo with
 host. Generate or write a host Ecto migration that pins
 `ExAgent.Migration.up/1` and `ExAgent.Migration.down/1` to explicit versions.
 Read **Upgrade PostgreSQL and roll out a Store format level** in
-`deps/exagent/docs/guides/migration.md` for the upgrade from 2.x and the
+`docs/guides/migration.md` for the upgrade from 2.x and the
 version 1 run-header backfill. Keep the trusted definition and policy/model
 bindings available to the resume worker.
 

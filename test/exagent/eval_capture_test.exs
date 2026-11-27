@@ -2,7 +2,18 @@ defmodule ExAgent.EvalCaptureTest do
   use ExUnit.Case, async: false
   import ExUnit.CaptureIO
 
-  alias ExAgent.{Continuation, Fixture, Message, Store, Tool}
+  alias ExAgent.{
+    Continuation,
+    Eval,
+    Fixture,
+    Guardrail,
+    Message,
+    Retention,
+    RunError,
+    Store,
+    Tool
+  }
+
   alias ExAgent.Eval.{Capture, Case}
   alias ExAgent.Message.{Part, Usage}
   alias ExAgent.Models.Test
@@ -21,6 +32,24 @@ defmodule ExAgent.EvalCaptureTest do
   @instruction "private system instruction"
   @usage "private usage label"
   @denial "private reviewer message"
+  @ledger_error :private_ledger_unavailable
+  @provider_reply "resp_private_draft"
+
+  for {backend, durability, tag} <- [{:ets, :ephemeral, :ets}, {:postgres, :durable, :postgres}],
+      failure <- [:output_guardrail, :tool_failure] do
+    @tag tag
+    @tag :tmp_dir
+    test "captures a failed #{backend} run after #{failure}", %{tmp_dir: dir} do
+      store =
+        case unquote(backend) do
+          :ets -> :ets
+          :postgres -> {Store.Postgres, ExAgent.TestRepo}
+        end
+
+      scope = Store.scoped(store, ExAgent.Run.new_id("capture-source"))
+      capture_failed(dir, scope, unquote(durability), unquote(failure))
+    end
+  end
 
   @tag :tmp_dir
   test "captures and replays an ETS run with an edited approval", %{tmp_dir: dir} do
@@ -170,7 +199,18 @@ defmodule ExAgent.EvalCaptureTest do
     assert {:ok, %{status: :failed} = purged} =
              Continuation.get(scope, config.id, diagnostics: true)
 
-    assert {:error, :capture_history_unavailable} =
+    refute Map.has_key?(purged.record["execution"]["progress"], "failure_evidence")
+    refute Jason.encode!(purged.record) =~ @draft
+
+    assert {:error, {:capture_body_unavailable, {:model_response, 1}, :purged}} =
+             Capture.from_run(purged, original,
+               name: "purged",
+               suite: "incident",
+               dir: dir,
+               redact: &redact/2
+             )
+
+    assert {:error, {:capture_body_unavailable, {:model_response, 1}, :purged}} =
              Capture.from_run(purged, original,
                name: "purged",
                suite: "incident",
@@ -181,6 +221,65 @@ defmodule ExAgent.EvalCaptureTest do
 
     assert Path.wildcard(Path.join(dir, "**/*.{json,tmp}")) == []
     assert Enum.all?(Path.wildcard(Path.join(dir, "captured/*")), &(File.ls!(&1) == []))
+  end
+
+  @tag :tmp_dir
+  test "identifies a tool result withheld by its guardrail", %{tmp_dir: dir} do
+    scope = Store.scoped(:ets, ExAgent.Run.new_id("capture-source"))
+    config = Map.put(continuation(scope, :ephemeral), :retain_failed_turn, true)
+    tool = %{tool(fn _ -> @receipt end) | requires_approval: false}
+    call = %Part.ToolCall{tool_name: tool.name, tool_call_id: @call, args: %{"id" => @argument}}
+
+    guard = Guardrail.tool_output("receipt", fn _ -> {:tripwire, "private_return"} end)
+
+    agent =
+      ExAgent.new(
+        model: %Test{script: [{:tool_calls, [call]}]},
+        tools: [tool],
+        capabilities: [guard]
+      )
+
+    assert {:error, %RunError{reason: {:guardrail_tripped, "receipt", :tool_output, _}}} =
+             ExAgent.run(agent, @input, continuation: config)
+
+    assert {:ok, %{status: :failed} = source} =
+             Continuation.get(scope, config.id, diagnostics: true)
+
+    refute Jason.encode!(source.record) =~ @receipt
+
+    assert {:error, {:capture_body_unavailable, {:tool_result, "call-1-1"}, :withheld}} =
+             Capture.from_run(source, agent,
+               name: "withheld",
+               suite: "failure",
+               dir: dir,
+               redact: &redact/2
+             )
+
+    assert File.ls!(dir) == []
+  end
+
+  @tag :tmp_dir
+  test "identifies the reply withheld by a streaming guardrail", %{tmp_dir: dir} do
+    scope = Store.scoped(:ets, ExAgent.Run.new_id("capture-source"))
+    config = Map.put(continuation(scope, :ephemeral), :retain_failed_turn, true)
+    guard = Guardrail.stream("draft", fn _ -> {:tripwire, "private_text"} end)
+    agent = ExAgent.new(model: %Test{script: [@draft]}, capabilities: [guard])
+
+    assert {:error, %RunError{reason: {:guardrail_tripped, "draft", :stream, "private_text"}}} =
+             ExAgent.run(agent, @input, continuation: config, stream_text: true)
+
+    assert {:ok, %{status: :failed} = source} =
+             Continuation.get(scope, config.id, diagnostics: true)
+
+    refute Jason.encode!(source.record) =~ @draft
+
+    assert {:error, {:capture_body_unavailable, {:model_response, 1}, :withheld}} =
+             Capture.from_run(source, agent,
+               name: "withheld",
+               suite: "failure",
+               dir: dir,
+               redact: &redact/2
+             )
   end
 
   defp capture_and_replay(dir, scope, durability, decision) do
@@ -352,6 +451,192 @@ defmodule ExAgent.EvalCaptureTest do
     end)
   end
 
+  defp capture_failed(dir, scope, durability, failure) do
+    config = Map.put(continuation(scope, durability), :retain_failed_turn, true)
+    owner = self()
+
+    lookup =
+      %{
+        tool(fn args ->
+          send(owner, {:real_effect, args})
+          if failure == :tool_failure, do: {:error, @ledger_error}, else: @receipt
+        end)
+        | requires_approval: false
+      }
+
+    call = %Part.ToolCall{tool_name: lookup.name, tool_call_id: @call, args: %{"id" => @argument}}
+
+    response =
+      Message.new_response([call],
+        finish_reason: :tool_calls,
+        usage: %Usage{input_tokens: nil, output_tokens: 7}
+      )
+
+    draft =
+      Message.new_response([%Part.Text{content: @draft}],
+        finish_reason: :stop,
+        continuation: %{
+          "version" => 1,
+          "provider" => "openai",
+          "model" => "fixture",
+          "endpoint" => nil,
+          "message_metadata" => %{"store" => true, "response_id" => @provider_reply},
+          "reasoning_details" => []
+        }
+      )
+
+    agent =
+      ExAgent.new(
+        model: %Test{script: [response, draft]},
+        tools: [lookup],
+        capabilities: if(failure == :output_guardrail, do: [refund_guard(@draft)], else: [])
+      )
+
+    assert {:error, %RunError{reason: reason, partial: %{run_id: run_id}}} =
+             ExAgent.run(agent, @input, continuation: config)
+
+    assert reason == failure_reason(failure, @ledger_error)
+    assert_receive {:real_effect, %{"id" => @argument}}
+
+    assert {:ok, %{status: :failed} = source} =
+             Continuation.get(scope, config.id, diagnostics: true)
+
+    assert {:ok, %{timeline: %{history: []}} = summary} =
+             Continuation.get(scope, config.id, timeline: true)
+
+    refute Map.has_key?(summary, :record)
+    assert {:ok, []} = Message.from_json(source.record["snapshot"]["message_history"])
+
+    if failure == :output_guardrail do
+      assert {:ok, %{items: items}} = Retention.inventory(scope, id: config.id)
+
+      assert {:provider_copy, %{kind: :response, provider: "openai", id: @provider_reply}} in items
+    end
+
+    test_agent =
+      ExAgent.new(
+        model: %Test{script: [:invalid]},
+        tools: [%{lookup | call: fn _ -> send(owner, :live_test_tool) end}],
+        capabilities:
+          if(failure == :output_guardrail, do: [refund_guard("safe model answer")], else: [])
+      )
+
+    assert {:error, {:capture_body_unavailable, :journal, :diagnostics_required}} =
+             Capture.from_run(summary, test_agent,
+               name: "refund-order",
+               suite: "failure",
+               dir: dir,
+               redact: &redact/2
+             )
+
+    if failure == :output_guardrail do
+      assert {:error, :capture_harness_mismatch} =
+               Capture.from_run(source, %{test_agent | capabilities: []},
+                 name: "refund-order",
+                 suite: "failure",
+                 dir: dir,
+                 redact: &redact/2
+               )
+    end
+
+    File.cd!(dir, fn ->
+      write_failure_suite()
+      Process.put(:capture_source, {scope, config.id})
+      Process.put(:capture_target, test_agent)
+
+      args = ~w(--suite failure --run) ++ [run_id]
+      assert capture_io(fn -> assert capture(args) == 0 end) =~ "Captured"
+      assert replay(~w(--suite failure --only review-order)) == 1
+
+      if failure == :output_guardrail do
+        Process.put(:capture_target, %{test_agent | capabilities: []})
+        assert replay(~w(--suite failure --only review-order)) == 0
+      end
+    end)
+
+    assert [case_path] = Path.wildcard(Path.join(dir, "evals/fixtures/**/case.json"))
+    assert [fixture_path] = Path.wildcard(Path.join(dir, "evals/fixtures/**/fixture.json"))
+    case_bytes = File.read!(case_path)
+    fixture_bytes = File.read!(fixture_path)
+
+    for marker <- [
+          @input,
+          @argument,
+          @receipt,
+          @draft,
+          @call,
+          @provider_reply,
+          run_id,
+          to_string(@ledger_error)
+        ] do
+      refute case_bytes =~ marker
+      refute fixture_bytes =~ marker
+    end
+
+    assert {:ok, %Case{metadata: %{status: :failed}} = entry} =
+             case_bytes |> Jason.decode!() |> Case.from_map()
+
+    assert %{results: [replayed], summary: %{passed: 0, errors: 1}} =
+             Eval.run(test_agent, [entry], fixtures: [dir: Path.join(dir, "evals/fixtures")])
+
+    assert replayed.run_status == :failed
+    assert replayed.error == failure_reason(failure, :captured_tool_failure)
+    assert replayed.requests == if(failure == :output_guardrail, do: 2, else: 1)
+    assert replayed.tool_calls == 1
+    assert replayed.input_tokens == nil
+    assert {:ok, ^source} = Continuation.get(scope, config.id, diagnostics: true)
+    refute_received {:real_effect, _}
+    refute_received :live_test_tool
+
+    if failure == :output_guardrail do
+      purged_config = %{config | id: "purged", retain_failed_turn: false}
+      assert {:error, %RunError{}} = ExAgent.run(agent, @input, continuation: purged_config)
+      assert_receive {:real_effect, %{"id" => @argument}}
+      assert {:ok, purged} = Continuation.get(scope, purged_config.id, diagnostics: true)
+
+      # The prepared second request still attests the first reply and return.
+      assert {:error, {:capture_body_unavailable, {:model_response, 2}, :purged}} =
+               Capture.from_run(purged, test_agent,
+                 name: "purged",
+                 suite: "failure",
+                 dir: dir,
+                 redact: &redact/2
+               )
+    end
+  end
+
+  defp refund_guard(answer) do
+    Guardrail.output("refund_receipt", fn
+      ^answer -> {:tripwire, "missing_receipt"}
+      _ -> :ok
+    end)
+  end
+
+  defp failure_reason(:output_guardrail, _),
+    do: {:guardrail_tripped, "refund_receipt", :output, "missing_receipt"}
+
+  defp failure_reason(:tool_failure, reason),
+    do: {:tool_execution_failed, "lookup_order", reason}
+
+  defp write_failure_suite do
+    File.mkdir_p!("evals")
+
+    File.write!("evals/failure_eval.exs", """
+    defmodule CaptureIncidentSuite do
+      use ExAgent.Eval.Suite, name: "failure"
+
+      def cases, do: []
+      def capture(id), do: ExAgent.EvalCaptureTest.suite_source(id)
+      def target(_), do: Process.get(:capture_target)
+      def evaluators do
+        [ExAgent.Eval.evaluator("refund response", fn %{output: output} ->
+          output == "safe model answer"
+        end)]
+      end
+    end
+    """)
+  end
+
   def suite_source(run_id) do
     {scope, id} = Process.get(:capture_source)
 
@@ -450,11 +735,11 @@ defmodule ExAgent.EvalCaptureTest do
     """)
   end
 
-  defp replay do
+  defp replay(args \\ ~w(--suite incident --save report.json)) do
     test = self()
 
     capture_io(fn ->
-      send(test, {:replay_exit, EvalTask.execute(~w(--suite incident --save report.json))})
+      send(test, {:replay_exit, EvalTask.execute(args)})
     end)
 
     assert_receive {:replay_exit, code}

@@ -8,7 +8,7 @@ defmodule ExAgent.Continuation.Writer.Config do
   # Documented agent configuration keys (see the durability guide).
   @agent_keys ~w(store id durability definition policy model_ref model_codec expires_at
                  lease_ms deadline_at active_time_limit_ms max_checkpoint_bytes
-                 rehydrate_tools)a
+                 rehydrate_tools retain_failed_turn)a
   # Set by ExAgent.Server for the runs it owns; its `:continuation` option rejects them.
   @runtime_keys ~w(on_writer on_snapshot_fence on_stale_lease snapshot_fence request_id snapshot_base_usage
                    snapshot_metadata snapshot_output_guarded snapshot_history_limit job_result attempt_id)a
@@ -66,6 +66,7 @@ defmodule ExAgent.Continuation.Writer.Config do
          true <-
            is_integer(Map.get(config, :max_checkpoint_bytes, Record.max_bytes())) and
              Map.get(config, :max_checkpoint_bytes, Record.max_bytes()) in 1..Record.max_bytes(),
+         true <- is_boolean(Map.get(config, :retain_failed_turn, false)),
          true <- runtime_values?(config),
          :ok <- Store.require_continuation(config[:store], config[:durability]) do
       {:ok, config}

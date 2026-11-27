@@ -8,7 +8,7 @@ description: >
 
 # Test an ExAgent integration
 
-Read `deps/exagent/docs/guides/testing.md` from the application root. Use
+From the ExAgent dependency root, read `docs/guides/testing.md`. Use
 `%ExAgent.Models.Test{script: [...]}` to exercise the public loop without
 provider credentials. The shorthand `"test"` produces a fixed response.
 

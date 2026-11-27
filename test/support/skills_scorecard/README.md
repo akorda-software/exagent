@@ -87,8 +87,10 @@ tarea. Registra los tokens reales al ejecutar G3.
   al aplicar el diff y falla si no hay entrada. Pasar `--yes` al preparar
   la app. Las dos ubicaciones de cliente se verifican con el sync real.
 - Los enlaces relativos a la ubicación original de una skill dejan de
-  alcanzar las guías cuando UsageRules la copia. Las skills indican rutas
-  desde la raíz de la app a la versión instalada.
+  alcanzar las guías cuando UsageRules la copia. Las reglas indican cómo
+  localizar la raíz de la dependencia. El marcador extrae el TAR en
+  `vendor/exagent`, resuelve esa ruta desde Mix y verifica las guías citadas
+  por las reglas y las skills en ambos layouts.
 - Una muestra para una tool no basta para salida tipada. TestModel necesita
   una respuesta tras el retorno de la tool. Con `:prompted` esa respuesta
   es texto JSON y la validación devuelve un mapa con claves de cadena.

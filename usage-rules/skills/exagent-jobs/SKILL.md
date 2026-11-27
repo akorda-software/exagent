@@ -8,11 +8,11 @@ description: >
 
 # Run a background agent
 
-Read **Run work in the background** in
-`deps/exagent/docs/guides/runtime-and-events.md` from the app root. Supervise
+From the ExAgent dependency root, read **Run work in the background** in
+`docs/guides/runtime-and-events.md`. Supervise
 one `ExAgent.Jobs` process per authorized scope. Pass that same owner to the
 submission and status tools. Use `ExAgent.Jobs.Durable` and the guide
-`deps/exagent/docs/guides/recipes/continuation-jobs.md` when work must survive
+`docs/guides/recipes/continuation-jobs.md` when work must survive
 a VM restart. If an agent pauses for approval inside a volatile job, the job
 finishes as failed. Read and resume the stored continuation through the host.
 

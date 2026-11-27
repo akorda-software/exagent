@@ -6,8 +6,8 @@ defmodule ExAgent.Eval.Case do
   **Stability — Candidate.**
   """
 
-  alias ExAgent.{Continuation, Message, Options, Result, RunError}
-  alias ExAgent.Continuation.Record
+  alias ExAgent.{Continuation, Options, Result, RunError}
+  alias ExAgent.Continuation.{FailureEvidence, Record}
   alias ExAgent.Eval.Online
   alias ExAgent.Message.{Part, Request, Response}
   alias ExAgent.Tool.JSON
@@ -315,19 +315,20 @@ defmodule ExAgent.Eval.Case do
          run_id: run,
          record_id: record_id,
          revision: revision,
-         record: %{
-           "record_id" => record_id,
-           "revision" => revision,
-           "execution" => %{
-             "run_id" => run,
-             "state" => state,
-             "progress" => %{"runtime" => %{"first_new_message_index" => index}}
-           },
-           "snapshot" => %{"message_history" => history} = snapshot
-         }
+         record:
+           %{
+             "record_id" => record_id,
+             "revision" => revision,
+             "execution" => %{
+               "run_id" => run,
+               "state" => state,
+               "progress" => %{"runtime" => %{"first_new_message_index" => index}}
+             },
+             "snapshot" => %{"message_history" => _} = snapshot
+           } = record
        })
        when is_integer(index) and index >= 0 do
-    with {:ok, messages} <- Message.from_json(history) do
+    with {:ok, messages} <- FailureEvidence.history(record) do
       input = prompt(Enum.at(messages, index), run)
 
       output =
@@ -342,6 +343,9 @@ defmodule ExAgent.Eval.Case do
   end
 
   defp continuation_content(_), do: %{}
+
+  @doc false
+  def retained_c7_prompt(details), do: continuation_content(details)[:input]
 
   defp accepted_output(%{"output_guarded" => false}, messages, _index) do
     case List.last(messages) do
@@ -362,14 +366,15 @@ defmodule ExAgent.Eval.Case do
     end
   end
 
-  defp prompt(%Request{run_id: run_id, parts: parts}, run_id) do
+  @doc false
+  def prompt(%Request{run_id: run_id, parts: parts}, run_id) do
     case Enum.reject(parts, &is_struct(&1, Part.System)) do
       [%Part.User{content: input}] -> input
       _ -> nil
     end
   end
 
-  defp prompt(_, _), do: nil
+  def prompt(_, _), do: nil
 
   @doc false
   def redact_value(_, nil, _), do: {:ok, nil}

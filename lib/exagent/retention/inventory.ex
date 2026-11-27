@@ -2,7 +2,7 @@ defmodule ExAgent.Retention.Inventory do
   @moduledoc false
 
   alias ExAgent.Message
-  alias ExAgent.Continuation.{Frame, JobAdmission, Record, RunHeader}
+  alias ExAgent.Continuation.{FailureEvidence, Frame, JobAdmission, Record, RunHeader}
   alias ExAgent.Message.{FileReference, Part, Request, Response}
   alias ExAgent.Retention.Subject
   alias ExAgent.Server.Snapshot
@@ -82,8 +82,9 @@ defmodule ExAgent.Retention.Inventory do
     jobs = if JobAdmission.job?(record), do: [{:job, List.last(record["key"])}], else: []
 
     root = {execution["run_id"], execution["progress"]["runtime"]}
+    failure = {execution["run_id"], execution["progress"]["failure_evidence"]}
     leaves = Enum.map(children, fn {run, child} -> {run, child["frame"]} end)
-    outcomes = Enum.flat_map([root | leaves], &pending_tool_entries/1)
+    outcomes = Enum.flat_map([root, failure | leaves], &tool_entries/1)
 
     [{:run, execution["run_id"]} | runs ++ previous ++ jobs ++ outcomes ++ deferrals(record)]
   end
@@ -104,13 +105,13 @@ defmodule ExAgent.Retention.Inventory do
     end
   end
 
-  defp pending_tool_entries({run, %{"outcomes" => outcomes} = frame}) do
+  defp tool_entries({run, %{"outcomes" => outcomes} = frame}) do
     Enum.reduce(outcomes, [], fn {id, _}, rows ->
       frame |> Frame.outcome_evidence(id) |> part_entries(run, rows)
     end)
   end
 
-  defp pending_tool_entries(_), do: []
+  defp tool_entries(_), do: []
 
   defp histories(%Record.Checked{record: record, history: history, child_histories: checked}) do
     execution = record["execution"]
@@ -120,7 +121,8 @@ defmodule ExAgent.Retention.Inventory do
         {id, Map.get_lazy(checked, id, fn -> child_history(node) end)}
       end)
 
-    [{execution["run_id"], history || []} | children]
+    {:ok, turn} = FailureEvidence.turn(execution["progress"]["failure_evidence"])
+    [{execution["run_id"], (history || []) ++ turn} | children]
   end
 
   defp histories(%Snapshot{} = snapshot) do

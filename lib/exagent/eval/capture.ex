@@ -6,7 +6,7 @@ defmodule ExAgent.Eval.Capture do
   **Stability — Candidate.**
   """
 
-  alias ExAgent.{Fixture, Options}
+  alias ExAgent.{Fixture, Guardrail, Options, RunError}
   alias ExAgent.Continuation.Record
   alias ExAgent.Eval.{Case, Fixtures, Scenario}
   alias ExAgent.Eval.Capture.{Journal, Replay}
@@ -49,9 +49,17 @@ defmodule ExAgent.Eval.Capture do
   The case and cassette are published together under `:dir` (default
   `"evals/fixtures"`). An existing capture with the same suite and case name
   is kept. Replay uses `mix exagent.eval --suite NAME`.
-  The source can include root approval pauses. Capture rejects deferral
-  resolutions, workflows, unsettled effects and unavailable historical bodies.
-  Grading belongs to the suite's replay.
+  The source can include root approval pauses and failed turns with retained
+  evidence. Set `:retain_failed_turn` in the source continuation configuration
+  to retain failed turn bodies for authorized diagnostics. An output guardrail
+  failure requires a test guardrail that reproduces the stored verdict. Fatal
+  tool errors use a synthetic cause and retain any qualified usage.
+
+  A missing body returns `{:error, {:capture_body_unavailable, body, cause}}`.
+  Supply a synthetic `:input` when only the prompt is missing. For a purged,
+  withheld or never-retained model reply or tool result, write a synthetic
+  fixture. Capture rejects deferral resolutions, workflows and unsettled
+  effects. Grading belongs to the suite's replay.
   """
   @spec from_run(ExAgent.Continuation.run_details(), ExAgent.t(), keyword()) ::
           {:ok, %{case: Path.t(), fixture: Path.t()}} | {:error, term()}
@@ -65,9 +73,9 @@ defmodule ExAgent.Eval.Capture do
     Options.check!(is_binary(root) and root != "", label, :dir, "a directory path")
     ExAgent.run_options!(run_opts)
 
-    with {:ok, entry} <- Case.from_run(details, Keyword.take(opts, @case_options)),
+    with {:ok, entry} <- capture_case(details, Keyword.take(opts, @case_options)),
          :ok <- target(agent),
-         {:ok, script, capture} <- Journal.project(details, opts[:redact]),
+         {:ok, script, capture, verdict} <- Journal.project(details, opts[:redact]),
          capture = Map.put(capture, "suite", suite),
          true <- Replay.valid?(entry.input, capture) or {:error, :unsupported_capture},
          entry = %{entry | metadata: Map.put(entry.metadata, :capture, capture)},
@@ -75,7 +83,22 @@ defmodule ExAgent.Eval.Capture do
          {:ok, bytes} <- Jason.encode(data),
          true <- byte_size(bytes) <= @case_bytes or {:error, :capture_case_limit} do
       dir = bundle(root, suite, entry.name)
-      save(dir, bytes, fn path -> record(path, agent, entry, run_opts, script) end)
+      save(dir, bytes, fn path -> record(path, agent, entry, run_opts, script, verdict) end)
+    end
+  end
+
+  defp capture_case(details, opts) do
+    case Case.from_run(details, opts) do
+      {:error, :missing_input} = error ->
+        if Keyword.has_key?(opts, :input) or not is_nil(Case.retained_c7_prompt(details)) do
+          error
+        else
+          with {:ok, prompt} <- Journal.prompt(details),
+               do: Case.from_run(details, Keyword.put(opts, :input, prompt))
+        end
+
+      result ->
+        result
     end
   end
 
@@ -196,7 +219,7 @@ defmodule ExAgent.Eval.Capture do
     end
   end
 
-  defp record(path, agent, entry, opts, script) do
+  defp record(path, agent, entry, opts, script, verdict) do
     with {:ok, fixture} <-
            Fixture.open(path, mode: :record, case: entry.name, tool_stubs: tool_stubs(entry)) do
       try do
@@ -207,7 +230,7 @@ defmodule ExAgent.Eval.Capture do
         requests = capture["requests"]
 
         with {:scenario, [_], result, error, nil} <- outcome,
-             true <- recordable?(result, error, entry),
+             true <- Replay.complete?(result, capture) and recordable?(verdict, result, error),
              {:ok, %{recorded: ^requests}} <- Fixture.close(fixture) do
           :ok
         else
@@ -226,8 +249,25 @@ defmodule ExAgent.Eval.Capture do
     _, _ -> {:error, :capture_harness_mismatch}
   end
 
-  defp recordable?(result, error, entry) do
-    Replay.complete?(result, entry.metadata.capture) and
-      (is_nil(error) or (result.status == :failed and entry.metadata.status == :failed))
-  end
+  defp recordable?(nil, _result, error), do: is_nil(error)
+  defp recordable?(verdict, %{status: :failed}, error), do: matches_verdict?(verdict, error)
+  defp recordable?(_, _, _), do: false
+
+  defp matches_verdict?(:failed, error), do: not is_nil(error)
+
+  defp matches_verdict?(
+         {:guardrail, {:capability_failed, Guardrail, stage, :guardrail_check_failed}},
+         {:capability_failed, Guardrail, stage, _}
+       ),
+       do: true
+
+  defp matches_verdict?({:guardrail, expected}, error), do: expected === error
+
+  defp matches_verdict?(:tool_failure, {:tool_execution_failed, _, :captured_tool_failure}),
+    do: true
+
+  defp matches_verdict?(:tool_failure, {:tool_execution_failed, _, %RunError{} = error}),
+    do: error.reason == :captured_tool_failure
+
+  defp matches_verdict?(_, _), do: false
 end

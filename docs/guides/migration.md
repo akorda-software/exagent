@@ -21,7 +21,29 @@ UsageRules 1.3.1 configuration and run `mix usage_rules.sync`.
 Select `:exagent` under `usage_rules:` to sync the package's
 `usage-rules.md` as well. Use `.agents/skills` for Codex and Cursor or
 `.claude/skills` for Claude Code.
+The synced rules and skills now resolve guide paths from the installed
+dependency root. Run `mix usage_rules.sync` again after upgrading a
+`path:` dependency to refresh both.
 [UsageRules package skills](https://github.com/ash-project/usage_rules/blob/v1.3.1/README.md#pre-built-skills)
+
+### Capture failed agent turns
+
+Set `retain_failed_turn: true` in the source C7 continuation configuration
+to retain bounded failed-turn evidence for authorized diagnostics. The
+option affects future closures. Earlier failed records can only use the
+evidence they still have. For an output-guardrail rejection, give the test
+target a guardrail that returns the same verdict on the redacted model reply.
+
+Callers matching `:capture_history_unavailable` or
+`{:unsupported, :projected_tool_result}` should handle
+`{:capture_body_unavailable, body, cause}` for a missing body and
+`:capture_journal_mismatch` for evidence that cannot be bound to the run.
+`:missing_input` still covers an explicitly absent or dropped prompt.
+When the journal provides no prompt, the new error identifies its absence.
+Existing case and fixture files load with the same formats. The Store
+requires no database migration. Upgrade owners that can reset persisted
+conversation history before enabling retention.
+[Capture recipe](testing.md#capture-a-persisted-turn-for-ci)
 
 ### Offer Ash actions with durable approval
 

@@ -42,6 +42,37 @@ The command reads the local catalogue and reports optional integrations. A fresh
 Mix VM reports live owners as unverified. To check your own Store, Repo and
 supervisors, see [Inspect an installation](troubleshooting.md#inspect-an-installation).
 
+### Try local release candidates together
+
+From a test Phoenix app with Igniter, extract each Hex TAR's
+`contents.tar.gz` into a separate directory. Set `CANDIDATES` to the
+directory containing the TARs and use their exact filenames.
+
+```sh
+mkdir -p vendor/exagent vendor/exagent_dashboard vendor/exagent_ash
+tar -xOf "$CANDIDATES/exagent-3.0.0.tar" contents.tar.gz | tar -xzf - -C vendor/exagent
+tar -xOf "$CANDIDATES/exagent_dashboard-0.1.0.tar" contents.tar.gz | tar -xzf - -C vendor/exagent_dashboard
+tar -xOf "$CANDIDATES/exagent_ash-0.1.0.tar" contents.tar.gz | tar -xzf - -C vendor/exagent_ash
+mix igniter.install exagent@path:vendor/exagent --chat --yes
+```
+
+Set `override: true` on the local core in `mix.exs`. That makes the
+companions' transitive `:exagent` dependency use the same candidate. Add the
+local dashboard and Ash entries to the host's dependency list.
+
+```elixir
+{:exagent, path: "vendor/exagent", override: true},
+{:exagent_dashboard, path: "vendor/exagent_dashboard"},
+{:exagent_ash, path: "vendor/exagent_ash"}
+```
+
+Use `phoenix_live_dashboard ~> 0.9` in the host if it declares that dependency.
+Run `mix deps.get` and check the three paths with `mix deps`. In an Ash
+app, run `mix igniter.install exagent_ash@path:vendor/exagent_ash --yes`
+to apply its installer. Keep the `@path:` qualifier when rerunning a local
+installer. `mix igniter.install exagent --chat --yes` resolves the published
+Hex version and can replace the local dependency.
+
 ## Run your first agent
 
 ```elixir

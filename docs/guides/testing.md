@@ -323,9 +323,89 @@ approval decisions and tool substitutes in an isolated ETS Store. A changed
 validator can change the grade with the same cassette. The suite's hooks and
 validators run with its test dependencies. The suite grades during replay.
 Each capture records one attempt and covers root tool approvals. Use
-`Eval.Capture.from_run/3` from an authorized application process. Script
-deferral resolutions and cases with purged history or withheld returns in
-a test harness.
+`Eval.Capture.from_run/3` from an authorized application process.
+
+| C7 status or trajectory | Capture |
+| --- | --- |
+| `:completed` | Retained prompt, model replies and dispatched tool results. |
+| `:failed` | For root turns with retained evidence, including a reproduced output-guardrail verdict or a confirmed tool failure. Enable `:retain_failed_turn` on the source before its failure. |
+| `:cancelled`, `:denied`, `:expired` | Only a settled attempt whose model replies and tool results still let the test agent recreate the trajectory. |
+| Active, paused or uncertain | Wait for settlement and reconcile any uncertain effects. |
+| Resolved deferrals, nested runs and workflows | Script these trajectories in a test harness. |
+
+`{:capture_body_unavailable, body, cause}` identifies the missing evidence.
+Earlier replies and returns can survive inside a later journaled request
+and are checked against their original receipts.
+Use a synthetic `:input` when only the starting prompt is missing. For a
+purged, withheld, omitted or never-retained reply or return, script the
+incident with synthetic data. A fatal tool receipt reproduces the failure
+with `:captured_tool_failure` as its cause. The source tool's private error
+details stay out of the capture.
+
+### Reproduce a failed output guardrail
+
+Run this example with `mix run` in your application. It writes the case and
+cassette to a temporary directory, then replays the same rejection with a
+redacted order ID. Eval reports the rejection as a target error in CI.
+
+```elixir
+alias ExAgent.{Continuation, Eval, Guardrail, RunError, Store}
+alias ExAgent.Models.Test
+
+{:ok, owner, table} = Store.ETS.start_isolated()
+
+try do
+  scope = Store.scoped({Store.ETS, table}, "refund-eval")
+  binding = %{"id" => "refund", "version" => "1"}
+
+  config = %{
+    store: scope,
+    id: "refund-failed",
+    durability: :ephemeral,
+    expires_at: nil,
+    lease_ms: 30_000,
+    definition: binding,
+    policy: binding,
+    model_ref: binding,
+    model_codec: %{
+      dump: fn model -> {:ok, %{"index" => model.index}} end,
+      load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
+    },
+    retain_failed_turn: true
+  }
+
+  guard = Guardrail.output("refund_receipt", fn text ->
+    if String.ends_with?(text, " paid"), do: {:tripwire, "missing_receipt"}, else: :ok
+  end)
+
+  verdict = {:guardrail_tripped, "refund_receipt", :output, "missing_receipt"}
+  source = ExAgent.new(model: %Test{script: ["Refund ORDER-42 paid"]}, capabilities: [guard])
+  {:error, %RunError{reason: ^verdict}} =
+    ExAgent.run(source, "Check ORDER-42", continuation: config)
+
+  {:ok, %{status: :failed} = details} = Continuation.get(scope, config.id, diagnostics: true)
+  target = ExAgent.new(model: %Test{script: [:invalid]}, capabilities: [guard])
+  suffix = Base.url_encode64(:crypto.strong_rand_bytes(9), padding: false)
+  dir = Path.join(System.tmp_dir!(), "refund-eval-#{suffix}")
+
+  {:ok, files} =
+    Eval.Capture.from_run(details, target,
+      suite: "incidents",
+      name: "refund-without-receipt",
+      dir: dir,
+      redact: fn
+        :input, _ -> {:ok, "Check EXAMPLE-1"}
+        :model_text, _ -> {:ok, "Refund EXAMPLE-1 paid"}
+      end
+    )
+
+  {:ok, entry} = files.case |> File.read!() |> Jason.decode!() |> Eval.Case.from_map()
+  %{results: [%{error: ^verdict}]} = Eval.run(target, [entry], fixtures: [dir: dir])
+  IO.puts(dir)
+after
+  GenServer.stop(owner)
+end
+```
 
 ## Turn a production failure into a CI case
 

@@ -102,8 +102,55 @@ defmodule Mix.Tasks.Exagent.Eval.Capture do
     2
   end
 
+  defp failure({:capture_body_unavailable, body, cause} = reason) do
+    Mix.shell().error("Capture failed (#{inspect(reason)}). #{missing_body(body, cause)}")
+    2
+  end
+
+  defp failure(:missing_input) do
+    Mix.shell().error(
+      "Capture failed (:missing_input). Pass a text `:input` from the suite callback and return its replacement from the redactor."
+    )
+
+    2
+  end
+
   defp failure(reason) do
     Mix.shell().error("Capture failed (#{inspect(reason)})")
     2
   end
+
+  defp missing_body(:journal, :diagnostics_required),
+    do: "Read the authorized source with `Continuation.get/3` and `diagnostics: true`."
+
+  defp missing_body(:input, :purged),
+    do:
+      "The starting prompt was purged. Pass a synthetic `:input` from the suite callback if the other bodies are available. " <>
+        "For future failures, set `:retain_failed_turn` on the source continuation."
+
+  defp missing_body(:input, :never_retained),
+    do:
+      "The journal has no starting text prompt. Pass a synthetic `:input` from the suite callback."
+
+  defp missing_body(body, cause) do
+    explanation =
+      case cause do
+        :purged -> "was purged from the journal"
+        :withheld -> "was withheld by a guardrail"
+        :retention_limit -> "was omitted at a retention limit"
+        :projected -> "was replaced by a projection"
+        :never_retained -> "was never retained by the journal"
+      end
+
+    next =
+      if cause == :purged,
+        do: " For future failures, set `:retain_failed_turn` on the source continuation.",
+        else: ""
+
+    "#{body_name(body)} #{explanation}. Script the incident with synthetic data in an offline Eval." <>
+      next
+  end
+
+  defp body_name({:model_response, step}), do: "The model response at step #{step}"
+  defp body_name({:tool_result, call}), do: "The tool result for #{call}"
 end

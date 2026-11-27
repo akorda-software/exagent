@@ -7,6 +7,7 @@ defmodule ExAgent.Continuation.Transition.Lifecycle do
     Approval,
     Budget,
     Deferral,
+    FailureEvidence,
     Frame,
     GuardrailEvidence,
     HandoffJournal,
@@ -206,7 +207,8 @@ defmodule ExAgent.Continuation.Transition.Lifecycle do
          true <- is_map(p["progress"]),
          {:ok, r} <- GuardrailEvidence.settle_stream(r, p["progress"]),
          :ok <- no_running(r),
-         {:ok, state} <- GuardrailEvidence.finish_state(r, p["progress"], p["snapshot"]) do
+         {:ok, state} <- GuardrailEvidence.finish_state(r, p["progress"], p["snapshot"]),
+         true <- FailureEvidence.matches?(r, p["progress"], state) do
       r =
         r
         |> Map.put("snapshot", p["snapshot"])
@@ -257,6 +259,13 @@ defmodule ExAgent.Continuation.Transition.Lifecycle do
          Record.closed_effects?(r["execution"]) and is_map(p["snapshot"]) and
          p["snapshot"]["message_history"] == "[]" and
          p["snapshot"]["revision"] === r["snapshot"]["revision"] + 1 do
+      r =
+        put_in(
+          r,
+          ["execution", "progress"],
+          Map.delete(r["execution"]["progress"], "failure_evidence")
+        )
+
       {:ok, Map.put(r, "snapshot", p["snapshot"])}
     else
       {:error, :invalid_transition}

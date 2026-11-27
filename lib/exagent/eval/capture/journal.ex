@@ -2,7 +2,17 @@ defmodule ExAgent.Eval.Capture.Journal do
   @moduledoc false
 
   alias ExAgent.{Message, Model}
-  alias ExAgent.Continuation.{Approval, Frame, Outcome, Record, ScopeLedger}
+
+  alias ExAgent.Continuation.{
+    Approval,
+    FailureEvidence,
+    Frame,
+    GuardrailEvidence,
+    Outcome,
+    Record,
+    ScopeLedger
+  }
+
   alias ExAgent.Eval.Case
   alias ExAgent.Message.{Part, Request, Response, Usage}
   require Model
@@ -14,28 +24,35 @@ defmodule ExAgent.Eval.Capture.Journal do
           record_id: record_id,
           revision: revision,
           effects: summaries,
-          record: %{
-            "record_id" => record_id,
-            "revision" => revision,
-            "receipts" => receipts,
-            "execution" => %{
-              "run_id" => run,
-              "effects" => effects,
-              "progress" => %{"runtime" => frame} = progress
-            },
-            "snapshot" => %{"message_history" => history}
-          }
+          record:
+            %{
+              "record_id" => record_id,
+              "revision" => revision,
+              "receipts" => receipts,
+              "execution" =>
+                %{
+                  "run_id" => run,
+                  "effects" => effects,
+                  "progress" => %{"runtime" => frame} = progress
+                } = execution,
+              "snapshot" => %{"message_history" => _}
+            } = record
         },
         redact
       ) do
     approvals = Map.get(progress, "approvals", %{})
 
+    frame =
+      Map.put(frame, "outcomes", progress["failure_evidence"]["outcomes"] || frame["outcomes"])
+
     with :ok <- supported(summaries, run, frame, receipts),
-         {:ok, messages} <- Message.from_json(history),
+         :ok <- stream_body(progress),
+         {:ok, messages} <- FailureEvidence.history(record),
+         {models, tools} <- index_effects(effects),
+         true <- models != [] or missing({:model_response, 1}, :never_retained),
          %{request_count: requests, tool_calls: calls, usage: usage} <-
            ScopeLedger.accounting(frame["scope"], run),
-         {models, tools} <- index_effects(effects),
-         true <- length(models) == requests and requests > 0,
+         :ok <- model_count(models, requests),
          {:ok, script, actions, stubs} <-
            project_rounds(models, tools, approvals, messages, frame, redact) do
       {:ok, script,
@@ -45,14 +62,119 @@ defmodule ExAgent.Eval.Capture.Journal do
          "requests" => requests,
          "tool_calls" => calls,
          "usage" => usage |> safe_usage() |> Usage.to_map()
-       }}
+       }, failure_verdict(execution)}
     else
-      {:error, _} = error -> error
-      _ -> {:error, :capture_history_unavailable}
+      {:error, {:capture_body_unavailable, _, _}} = error -> error
+      {:error, {kind, _}} = error when kind in [:unsupported, :redaction_failed] -> error
+      {:error, :unconfirmed_terminal} = error -> error
+      _ -> {:error, :capture_journal_mismatch}
     end
   end
 
-  def project(_, _), do: {:error, :capture_history_unavailable}
+  def project(%{kind: :agent} = details, _) when not is_map_key(details, :record),
+    do: missing(:journal, :diagnostics_required)
+
+  def project(_, _), do: {:error, :capture_journal_mismatch}
+
+  def prompt(%{
+        kind: :agent,
+        run_id: run,
+        record_id: record_id,
+        revision: revision,
+        record: %{
+          "record_id" => record_id,
+          "revision" => revision,
+          "execution" => %{"run_id" => run, "effects" => effects} = execution,
+          "receipts" => receipts
+        }
+      }) do
+    progress = execution["progress"]
+
+    with :ok <- stream_body(progress) do
+      first_model =
+        effects
+        |> Map.values()
+        |> Enum.find(
+          &match?(
+            %{"intent" => %{"kind" => "model", "payload" => %{"run_id" => ^run, "step" => 1}}},
+            &1
+          )
+        )
+
+      case request_history(first_model) do
+        {:ok, messages} ->
+          case Enum.find_value(messages, &Case.prompt(&1, run)) do
+            input when is_binary(input) -> {:ok, input}
+            _ -> missing(:input, :never_retained)
+          end
+
+        _ ->
+          missing_input(execution, receipts)
+      end
+    end
+  end
+
+  def prompt(%{kind: :agent} = details) when not is_map_key(details, :record),
+    do: missing(:journal, :diagnostics_required)
+
+  def prompt(_), do: {:error, :capture_journal_mismatch}
+
+  defp missing_input(execution, receipts) do
+    progress = execution["progress"]
+
+    purged =
+      (execution["state"] == "failed" and is_nil(progress["failure_evidence"]) and
+         map_size(execution["effects"]) > 0) or
+        Enum.any?(receipts, fn {_, receipt} ->
+          receipt["run_id"] == execution["run_id"] and receipt["operation"] == "reset_snapshot"
+        end)
+
+    missing(:input, if(purged, do: :purged, else: :never_retained))
+  end
+
+  defp request_history(%{
+         "intent" => %{"payload" => %{"request_data" => %{"messages" => messages}}}
+       }),
+       do: Message.from_json(messages)
+
+  defp request_history(_), do: {:error, :no_model_request}
+
+  defp stream_body(%{
+         "guardrail_terminal" => %{"stream" => _},
+         "runtime" => %{"run_step" => step}
+       }),
+       do: missing({:model_response, step}, :withheld)
+
+  defp stream_body(_), do: :ok
+
+  defp failure_verdict(%{"state" => "failed", "progress" => progress, "effects" => effects}) do
+    case progress["guardrail_terminal"] do
+      %{"output" => cert} ->
+        {:guardrail, GuardrailEvidence.failure(cert)}
+
+      %{"effect_id" => id} ->
+        {:guardrail, GuardrailEvidence.failure(effects[id]["outcome"]["data"]["guardrail"])}
+
+      _ ->
+        if Enum.any?(effects, fn {_, effect} ->
+             effect["intent"]["payload"]["phase"] == "dispatch" and
+               effect["outcome"]["status"] == "failed"
+           end),
+           do: :tool_failure,
+           else: :failed
+    end
+  end
+
+  defp failure_verdict(_), do: nil
+
+  defp model_count(models, requests) when length(models) == requests, do: :ok
+
+  defp model_count(models, requests) when length(models) < requests,
+    do: missing({:model_response, length(models) + 1}, :never_retained)
+
+  defp model_count(_, _), do: {:error, :capture_journal_mismatch}
+
+  defp missing(body, cause), do: {:error, {:capture_body_unavailable, body, cause}}
 
   defp supported(effects, run, frame, receipts) do
     cond do
@@ -98,12 +220,13 @@ defmodule ExAgent.Eval.Capture.Journal do
   defp project_rounds(models, tools, approvals, messages, frame, redact) do
     # Absolute positions bind replies to the current run and exclude prefix history.
     history = List.to_tuple(messages)
+    recovered = recover_replies(models, tuple_size(history), frame["run_id"])
 
     result =
       models
       |> Enum.with_index(1)
       |> Enum.reduce_while({:ok, [], [], %{}, 0}, fn {model, step}, acc ->
-        case round(model, step, history, frame, tools, approvals, redact) do
+        case round(model, step, {history, recovered}, frame, tools, approvals, redact) do
           {:ok, response, actions, stubs} ->
             {:ok, script, previous, seen, decided} = acc
             batch = if actions == [], do: [], else: actions ++ [%{"action" => "resume"}]
@@ -126,7 +249,33 @@ defmodule ExAgent.Eval.Capture.Journal do
         error
 
       _ ->
-        {:error, :capture_history_unavailable}
+        {:error, :capture_journal_mismatch}
+    end
+  end
+
+  # A later model intent can still carry an earlier reply after the conversation
+  # rolled back. Only exact matches with the recorded response hash qualify.
+  # The paired returns are checked independently against their tool receipts.
+  defp recover_replies(models, history_size, run) do
+    missing =
+      for %{
+            "intent" => %{"payload" => %{"history_index" => index}},
+            "outcome" => %{"data" => %{"response_hash" => hash}}
+          } <- models,
+          index >= history_size,
+          into: MapSet.new(),
+          do: hash
+
+    if MapSet.size(missing) == 0 do
+      %{}
+    else
+      for model <- Enum.reverse(models),
+          {:ok, messages} <- [request_history(model)],
+          [%Response{} = response, following] <- Enum.chunk_every(messages, 2, 1, [nil]),
+          {:ok, hash} <- [Outcome.hash(Message.to_json([response]))],
+          MapSet.member?(missing, hash),
+          into: %{},
+          do: {hash, {response, tool_returns(following, run)}}
     end
   end
 
@@ -140,46 +289,62 @@ defmodule ExAgent.Eval.Capture.Journal do
            "outcome" => %{"status" => "succeeded", "data" => %{"response_hash" => hash}}
          },
          step,
-         history,
+         {history, recovered},
          %{"first_new_message_index" => first, "run_id" => run} = frame,
          tools,
          approvals,
          redact
        ) do
-    with true <- index > first and index < tuple_size(history),
-         %Response{payload_omitted: nil, finish_reason: finish} = response <- elem(history, index),
-         true <- Model.complete_finish?(finish),
-         {:ok, ^hash} <- Outcome.hash(Message.to_json([response])) do
-      returns =
-        if index + 1 < tuple_size(history) do
-          case elem(history, index + 1) do
-            %Request{run_id: ^run, parts: parts} ->
-              for %Part.ToolReturn{tool_call_id: id} = part <- parts, into: %{}, do: {id, part}
-
-            _ ->
-              %{}
-          end
-        else
-          %{}
-        end
-
-      context = {run, request, tools, approvals, returns, frame}
+    with true <- index > first or {:error, :capture_journal_mismatch},
+         {:ok, response, returns} <- response_at(history, recovered, index, hash, step, run) do
+      outcomes = if request == frame["model_request_id"], do: frame, else: %{}
+      context = {run, request, tools, approvals, returns, outcomes}
 
       with {:ok, parts, actions, stubs} <- parts(response.parts, step, context, redact) do
         response = %Response{
           parts: parts,
-          finish_reason: finish,
+          finish_reason: response.finish_reason,
           usage: safe_usage(response.usage)
         }
 
         {:ok, response, actions, stubs}
       end
-    else
-      _ -> {:error, :capture_history_unavailable}
     end
   end
 
-  defp round(_, _, _, _, _, _, _), do: {:error, :capture_history_unavailable}
+  defp round(_, step, _, _, _, _, _),
+    do: missing({:model_response, step}, :never_retained)
+
+  defp response_at(history, recovered, index, hash, step, run) do
+    body = {:model_response, step}
+
+    evidence =
+      case tuple_at(history, index) do
+        nil -> recovered[hash]
+        response -> {response, tool_returns(tuple_at(history, index + 1), run)}
+      end
+
+    with {%Response{} = response, returns} <- evidence,
+         true <- is_nil(response.payload_omitted) or missing(body, :retention_limit),
+         true <-
+           Model.complete_finish?(response.finish_reason) or
+             {:error, {:unsupported, :model_finish}},
+         {:ok, ^hash} <- Outcome.hash(Message.to_json([response])) do
+      {:ok, response, returns}
+    else
+      nil -> missing(body, :purged)
+      {:error, _} = error -> error
+      _ -> {:error, :capture_journal_mismatch}
+    end
+  end
+
+  defp tuple_at(history, index) when index < tuple_size(history), do: elem(history, index)
+  defp tuple_at(_, _), do: nil
+
+  defp tool_returns(%Request{run_id: run, parts: parts}, run),
+    do: for(%Part.ToolReturn{tool_call_id: id} = part <- parts, into: %{}, do: {id, part})
+
+  defp tool_returns(_, _), do: %{}
 
   defp parts(parts, step, context, redact) do
     parts
@@ -214,7 +379,7 @@ defmodule ExAgent.Eval.Capture.Journal do
   end
 
   defp part(%Part.ToolCall{} = original, id, context, redact) do
-    {run, request, tools, approvals, returns, frame} = context
+    {run, request, tools, approvals, returns, outcomes} = context
     old_id = original.tool_call_id
     {:ok, hash} = Record.digest([run, request, "approval", old_id])
     approval = approvals["approval-" <> hash]
@@ -223,11 +388,19 @@ defmodule ExAgent.Eval.Capture.Journal do
          {:ok, args} <- call_args(original, redact),
          {:ok, action} <- action(approval, name, id, redact),
          {:ok, stub} <-
-           stub(tools[{request, old_id}], returns[old_id], frame, name, old_id, redact) do
+           stub(
+             tools[{request, old_id}],
+             returns[old_id] || Frame.outcome_evidence(outcomes, old_id),
+             name,
+             id,
+             redact
+           ) do
       call = %Part.ToolCall{tool_name: name, tool_call_id: id, args: args, kind: original.kind}
       {:ok, call, action, stub}
     end
   end
+
+  defp part(_, _, _, _), do: {:error, {:unsupported, :model_response_part}}
 
   defp tool_name(name, redact) do
     with {:ok, replacement} <- Case.redact_value(:tool_name, name, redact),
@@ -272,23 +445,20 @@ defmodule ExAgent.Eval.Capture.Journal do
 
   defp action(_, _, _, _), do: {:error, :unconfirmed_terminal}
 
-  defp stub(nil, _, _, _, _, _), do: {:ok, nil}
+  defp stub(nil, _, _, _, _), do: {:ok, nil}
 
   defp stub(
          %{
            "state" => "confirmed",
            "intent" => %{"payload" => %{"args" => args}},
-           "outcome" => %{"data" => %{"raw_hash" => hash, "result_hash" => hash}}
+           "outcome" => %{"data" => data}
          },
          retained,
-         frame,
          name,
          id,
          redact
        ) do
-    with %Part.ToolReturn{payload_omitted: nil, content_withheld: false} = part <-
-           retained || Frame.outcome_evidence(frame, id),
-         {:ok, ^hash} <- Outcome.hash(part),
+    with {:ok, part} <- tool_body(retained, data, {:tool_result, id}),
          {:ok, args} <- object(:tool_arguments, args, redact),
          {:ok, content} <- tool_result(part, redact) do
       {:ok,
@@ -299,15 +469,40 @@ defmodule ExAgent.Eval.Capture.Journal do
          "content" => content,
          "usage" => part.usage && Usage.to_map(safe_usage(part.usage))
        }}
-    else
-      {:error, _} = error -> error
-      _ -> {:error, :capture_history_unavailable}
     end
   end
 
-  defp stub(_, _, _, _, _, _), do: {:error, {:unsupported, :projected_tool_result}}
+  defp stub(_, _, _, _, _), do: {:error, :capture_journal_mismatch}
 
-  defp tool_result(%Part.ToolReturn{status: :failed, usage: nil}, _), do: {:ok, nil}
+  defp tool_body(part, data, body) do
+    cond do
+      match?(%Part.ToolReturn{content_withheld: true}, part) or
+          match?(
+            %{"stage" => "tool_output", "decision" => decision}
+            when decision in ~w(tripwire check_failed unconfirmed),
+            data["guardrail"]
+          ) ->
+        missing(body, :withheld)
+
+      match?(%Part.ToolReturn{payload_omitted: omitted} when not is_nil(omitted), part) or
+          match?(%{"decision" => "omitted"}, data["guardrail"]) ->
+        missing(body, :retention_limit)
+
+      is_nil(part) ->
+        missing(body, :purged)
+
+      data["raw_hash"] != data["result_hash"] ->
+        missing(body, :projected)
+
+      match?(%Part.ToolReturn{}, part) and Outcome.hash(part) == {:ok, data["raw_hash"]} ->
+        {:ok, part}
+
+      true ->
+        {:error, :capture_journal_mismatch}
+    end
+  end
+
+  defp tool_result(%Part.ToolReturn{status: :failed}, _), do: {:ok, nil}
 
   defp tool_result(%Part.ToolReturn{status: status, content: content}, redact)
        when status in [:succeeded, :tool_error, :validation_error] do

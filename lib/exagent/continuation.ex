@@ -543,7 +543,9 @@ defmodule ExAgent.Continuation do
   carries its owning `:leaf` when the journal identifies the node and the
   opaque `:call_ref` of a tool call. To inspect the stored body,
   pass `diagnostics: true` and read `:record`. The body uses the internal
-  persistence schema. Invalid options raise `ArgumentError`.
+  persistence schema. A source configured with `:retain_failed_turn` can
+  include failed-turn evidence here for authorized capture. Invalid options
+  raise `ArgumentError`.
 
   The candidate `timeline: true` option adds an operator projection of the
   current run from that same revision. It includes the turn's `:request_id`,

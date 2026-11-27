@@ -8,7 +8,7 @@ description: >
 
 # Connect or publish MCP tools
 
-Read `deps/exagent/docs/guides/mcp.md` from the application root. Decide
+From the ExAgent dependency root, read `docs/guides/mcp.md`. Decide
 whether the host consumes someone else's tool or serves its own catalogue.
 
 ## Publish a typed local tool

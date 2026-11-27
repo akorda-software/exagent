@@ -22,6 +22,17 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   The commands retain the host's ExAgent dependency source.
   [Setup](guides/getting-started.md#generate-a-phoenix-chat)
 
+- Candidate `retain_failed_turn: true` keeps bounded C7 diagnostic evidence
+  for failed root agent turns. Eval capture can reproduce an output guardrail
+  rejection or confirmed tool failure offline. Missing bodies identify the
+  affected prompt, reply or return and the reason it is unavailable.
+  [Migration](guides/migration.md#capture-failed-agent-turns)
+
+- The coding skills resolve guides from the installed ExAgent dependency
+  root. The installation guide shows how to test the core, dashboard and
+  Ash candidates together from local Hex TARs.
+  [Local candidates](guides/getting-started.md#try-local-release-candidates-together)
+
 - The Hex package includes eight ExAgent coding skills under
   `usage-rules/skills/` alongside `usage-rules.md`. UsageRules 1.3.1 can
   sync the published skills and rules into a consuming app.

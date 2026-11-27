@@ -11,8 +11,8 @@ description: >
 In Phoenix with PostgreSQL, install the candidate starter using
 `mix igniter.install exagent --chat --yes`, apply the generated migrations,
 then run the generated tests. The default model is `test`. Follow
-`deps/exagent/docs/guides/getting-started.md#generate-a-phoenix-chat` from the
-application root for the Phoenix and Igniter prerequisites and host auth.
+`docs/guides/getting-started.md#generate-a-phoenix-chat` from the ExAgent
+dependency root for the Phoenix and Igniter prerequisites and host auth.
 
 For an existing chat, let `ExAgent.Conversations` own routing by trusted
 namespace and conversation ID. Use `ExAgent.Chat` and `ExAgent.Chat.Reader`
@@ -21,7 +21,7 @@ apply batches read with `ExAgent.Server.events_since/3`, and acknowledge the
 applied cursor and notice with `ExAgent.Server.ack_events/4`. Keep the receipt
 from `ExAgent.Server.send_message/3` and correlate events with its run and
 request IDs. Use the original admission key when recovering a lost reply.
-See `deps/exagent/docs/guides/runtime-and-events.md`.
+See `docs/guides/runtime-and-events.md`.
 
 ## Exercise the approval boundary offline
 
@@ -96,4 +96,4 @@ Retain the approved reference if the host enqueues the resume.
 
 Use the PostgreSQL Store, pinned migration and trusted catalogue for work
 that must survive a VM restart. See `exagent-store` and
-`deps/exagent/docs/guides/durability-and-approvals.md`.
+`docs/guides/durability-and-approvals.md`.

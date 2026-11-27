@@ -8,8 +8,8 @@ description: >
 
 # Run an ExAgent agent
 
-Read `deps/exagent/docs/guides/getting-started.md` from the application root.
-Use the installed package's `docs/guides/support.md` to check API tiers and
+From the ExAgent dependency root, read `docs/guides/getting-started.md`.
+Use `docs/guides/support.md` to check API tiers and
 provider capabilities.
 
 ## Start offline
@@ -41,14 +41,14 @@ a test. For a tool followed by a validated output, see `exagent-tools`.
 catch-all clause for typed events. Show `{:text_delta, %{text: text}}` as
 provisional text. Handle the single `{:result, result}` or
 `{:error, error}` terminal explicitly, including a paused result.
-See `deps/exagent/docs/guides/runtime-and-events.md` for cleanup when the
+See `docs/guides/runtime-and-events.md` for cleanup when the
 consumer disconnects.
 
 ## Connect a provider
 
 Use the catalogue string for a known provider surface. To inject credentials
 or describe a custom endpoint, follow the explicit model configuration in
-`deps/exagent/docs/guides/models-and-limits.md`. Stock ReqLLM can load
+`docs/guides/models-and-limits.md`. Stock ReqLLM can load
 `.env`. Set `config :req_llm, load_dotenv: false` before application startup
 when the host owns environment loading.
 

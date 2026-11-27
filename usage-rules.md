@@ -1,11 +1,13 @@
 # Using ExAgent in an application
 
-Start with `deps/exagent/docs/guides/agents.md` for the task guide and public API
-that match the installed version. Paths starting with `deps/` are relative to
-the application root. With a custom dependency path, read the corresponding
-file in the installed package.
+Resolve paths in these rules and the ExAgent skills from the root of the
+installed `:exagent` dependency. From your application, run `mix deps` to see
+the dependency's source, or print its absolute path with
+`mix run --no-start -e 'IO.puts(Map.fetch!(Mix.Project.deps_paths(), :exagent))'`.
+This works for Hex and `path:` dependencies. Start with
+`docs/guides/agents.md` for the guides and public API of that version.
 
-Use the relevant coding skill from `deps/exagent/usage-rules/skills/` or the
+Use the relevant coding skill from `usage-rules/skills/` or the
 project location configured by UsageRules.
 
 | Task | Skill |
@@ -21,28 +23,28 @@ project location configured by UsageRules.
 
 - Match `ExAgent.run/3` on status. Deliver output from `{:ok, %{status: :succeeded}}`.
   For `{:ok, %{status: :paused, continuation: ref}}`, keep the reference and follow
-  the approval workflow in `deps/exagent/docs/guides/durability-and-approvals.md`.
+  the approval workflow in `docs/guides/durability-and-approvals.md`.
 - Test with `%ExAgent.Models.Test{script: [...]}`. Script one response per expected
   model request, including the turn after a tool. See the memory read in
-  `deps/exagent/docs/guides/memory.md` for a tool-call script. Keep tests offline.
+  `docs/guides/memory.md` for a tool-call script. Keep tests offline.
 - For bounded conversation updates, attach with `Server.attach/3` and
   `delivery: :demand` before reading the history page. Read batches using
   `Server.events_since/3` and acknowledge the applied cursor and notice with
   `Server.ack_events/4`. Follow the notice and cursor contract in
-  `deps/exagent/docs/guides/runtime-and-events.md`. Pass `stream_text: true`
+  `docs/guides/runtime-and-events.md`. Pass `stream_text: true`
   to receive provisional text. Keep the admission receipt before following its
   run.
 - Use the stable `Chat` and `Chat.Reader` view contract with the authorized
   Server. Correlate lost admissions with the original key and request ID.
   Re-project authorized flat forms with `Chat.InputForm.present/2` before
-  submitting an answer. See `deps/exagent/docs/guides/support.md#api-stability`.
+  submitting an answer. See `docs/guides/support.md#api-stability`.
 - Use the exact v1 `:continuation` from the decision or supplied result to
   resume an agent, Server, Flow or Composition. The decision replaces the
   pause reference. Keep the new reference with any queued delivery. To migrate
   a reference that contains only `:id`, `:record_id` and `:revision`, recover
   the full reference for that authorized revision. Verify the original
   decision before resuming a queued delivery.
-  See `deps/exagent/docs/guides/migration.md#migrate-continuation-recovery-calls`.
+  See `docs/guides/migration.md#migrate-continuation-recovery-calls`.
 - Give each scope its own Jobs process. Bind `Jobs.tools/2` to it and send
   notices to the active `Conversations.via/2` address. The model uses the
   notice's job ID with `job_status` to fetch the result.
@@ -53,21 +55,21 @@ project location configured by UsageRules.
   as `{:command, ["git", "status"]}`, `{:url, "https://api.example.test/v1"}`
   or `{:path, "/srv/reports"}`. Validate flags and execute argv directly in
   the tool. Enforce URL redirects and filesystem symlink containment in
-  the callable. See `deps/exagent/docs/guides/tools-and-output.md`.
+  the callable. See `docs/guides/tools-and-output.md`.
 - Discover remote tools with `MCP.Client.tools/1`. A declared object result
   schema yields a validated map. A complete reply with invalid structured
   data yields a confirmed `:tool_error`. Reconcile a lost acknowledgement.
-  Use `deps/exagent/docs/guides/mcp.md` for transports and persisted bindings.
+  Use `docs/guides/mcp.md` for transports and persisted bindings.
 - Declare transfers with `Handoff.new/1` in the agent's `:handoffs` option.
   Resume a persisted transfer with the saved catalogue. See
-  `deps/exagent/docs/guides/coordination.md`.
+  `docs/guides/coordination.md`.
 - Use `Sandbox.tools/2` with a host-selected backend and scope. Review
   execution tools through the ordinary approval flow. See
-  `deps/exagent/docs/guides/tools-and-output.md`.
+  `docs/guides/tools-and-output.md`.
 - Offer confirmed terminals to `Eval.Online`. Set `:grading_backend`
   for durable Jobs and bind the effective version in `Eval.Online.Durable`.
   For C7 receipt offers, configure the authorized source Store. See
-  `deps/exagent/docs/guides/testing.md`.
+  `docs/guides/testing.md`.
 - Match `:server_request_cancelled` to the original run and request IDs.
   Read `payload.status` and `payload.persistence`. A confirmed `:cancelled`
   event is ready for Eval Online. C7 `:uncertain` requires effect
@@ -81,13 +83,13 @@ project location configured by UsageRules.
   includes C7 run headers, keyed turn receipts, segmented snapshots, the
   pending timer index, Budget attribution and thresholds, and scheduled
   follow-ups.
-  See `deps/exagent/docs/guides/migration.md#enable-scheduled-follow-ups`.
+  See `docs/guides/migration.md#enable-scheduled-follow-ups`.
   After migration, use `ExAgent.Store.Postgres.rebuild_run_headers/1` and
   `verify_run_headers/1` on each enrolled table with 2.x C7 journals before
   starting writers and Recovery. Use a descriptor with `segments: true`
   to opt in to writing fragmented snapshots. Keep historical adapter
   helpers callable while replaying older migrations on 3.x.
-  See `deps/exagent/docs/guides/migration.md#upgrade-postgresql-and-roll-out-a-store-format-level`.
+  See `docs/guides/migration.md#upgrade-postgresql-and-roll-out-a-store-format-level`.
 - Read an authorized run with `ExAgent.Continuation.get/2` or
   `ExAgent.Server.continuation/2`. Pass the returned `:continuation` to resume
   a `:ready` or `:approved` run with its saved configuration. Use

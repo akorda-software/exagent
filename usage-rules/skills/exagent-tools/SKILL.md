@@ -8,7 +8,7 @@ description: >
 
 # Define tools and return typed output
 
-Read `deps/exagent/docs/guides/tools-and-output.md` from the application root.
+From the ExAgent dependency root, read `docs/guides/tools-and-output.md`.
 Use `tool_plain` for pure functions. Use `deftool name(ctx, argument :: type())`
 when the callback needs `ctx.deps` from the trusted host. Put `@doc` before the
 macro and annotate every argument. Pass the generated `tools/0` list to the
@@ -62,8 +62,8 @@ provider response format.
   can leave an uncertain effect.
 - Grant permissions in the host. Use an explicit allowlist and review side
   effects. For a persisted write, follow the effect and reconciliation
-  contract in `deps/exagent/docs/guides/durability-and-approvals.md`.
+  contract in `docs/guides/durability-and-approvals.md`.
 - To attach runtime procedures to a model, follow
-  `deps/exagent/docs/guides/skills.md` for `ExAgent.Skills.from_dir!/2`.
+  `docs/guides/skills.md` for `ExAgent.Skills.from_dir!/2`.
   These authoring skills are for the coding agent. Use `exagent-mcp` for
   remote tools.

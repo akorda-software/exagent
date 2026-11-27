@@ -13,6 +13,7 @@ import subprocess
 import tarfile
 
 HERE = Path(__file__).resolve().parent
+PACKAGE_DIR = Path("vendor/exagent")
 TASKS = {
     "typed-tool": ("exagent-tools", "Combine a typed tool with a validated answer"),
     "approval-chat": ("exagent-server", "Exercise the approval boundary offline"),
@@ -72,11 +73,18 @@ def mix(app, log, *args, editor="codex", fetch=False):
         ).returncode
 
 
-def verify_sync(app, guide, location):
-    package = app / "deps/exagent"
+def verify_doc_paths(package, source, origin):
+    for path in re.findall(r"`([^ `]+\.md)(?:#[^`]*)?`", source):
+        if "/docs/" in path or path.startswith("docs/"):
+            if not path.startswith("docs/") or not (package / path).is_file():
+                raise ValueError(f"{origin} references an unavailable guide: {path}")
+
+
+def verify_sync(app, package, guide, location):
     rules = (package / "usage-rules.md").read_text().strip()
     if rules not in (app / guide).read_text():
         raise ValueError(f"{guide} is missing the package's usage rules")
+    verify_doc_paths(package, rules, guide)
 
     installed = {path.parent.name for path in (app / location).glob("*/SKILL.md")}
     if installed != SKILLS:
@@ -90,14 +98,15 @@ def verify_sync(app, guide, location):
             raise ValueError(f"{location}/{name}/SKILL.md differs from the packaged skill")
         if "managed-by: usage-rules" not in skill:
             raise ValueError(f"{location}/{name}/SKILL.md is missing the sync marker")
+        verify_doc_paths(package, body, name)
 
 
 def prepare(tar, work, lock, fetch):
     work.mkdir()
     app = work / "starter"
-    for directory in ("config", "deps/exagent", "lib", "test"):
+    for directory in ("config", PACKAGE_DIR, "lib", "test"):
         (app / directory).mkdir(parents=True)
-    unpack(tar, app / "deps/exagent")
+    unpack(tar, app / PACKAGE_DIR)
     shutil.copyfile(HERE / "mix.exs.source", app / "mix.exs")
     if lock:
         shutil.copyfile(lock, app / "mix.lock")
@@ -107,6 +116,15 @@ def prepare(tar, work, lock, fetch):
     if mix(app, work / "deps.log", "deps.get", fetch=fetch):
         raise ValueError(f"Dependency resolution failed. See {work / 'deps.log'}")
 
+    path_log = work / "dependency-root.log"
+    if mix(app, path_log, "run", "--no-start",
+           "-e", "IO.puts(Map.fetch!(Mix.Project.deps_paths(), :exagent))"):
+        raise ValueError(f"Cannot locate the package. See {path_log}")
+
+    package = Path(path_log.read_text().splitlines()[-1])
+    if package != app / PACKAGE_DIR or (app / "deps/exagent").exists():
+        raise ValueError(f"Expected the package outside the default deps path, got {package}")
+
     layouts = [
         ("claude", "CLAUDE.md", ".claude/skills"),
         ("codex", "AGENTS.md", ".agents/skills"),
@@ -115,7 +133,7 @@ def prepare(tar, work, lock, fetch):
         log = work / f"sync-{editor}.log"
         if mix(app, log, "usage_rules.sync", "--yes", editor=editor):
             raise ValueError(f"UsageRules sync failed. See {log}")
-        verify_sync(app, guide, location)
+        verify_sync(app, package, guide, location)
     print(f"UsageRules 1.3.1 synced the rules and {len(SKILLS)} skills in both layouts.")
 
     (work / "input.json").write_text(json.dumps({

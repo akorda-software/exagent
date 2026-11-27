@@ -1,7 +1,7 @@
 defmodule ExAgent.Eval.Capture.Replay do
   @moduledoc false
 
-  alias ExAgent.{Fixture, Store}
+  alias ExAgent.{Fixture, RunError, Store}
   alias ExAgent.Continuation.{Approval, Record}
   alias ExAgent.Eval.Scenario
   alias ExAgent.Message.Usage
@@ -61,7 +61,7 @@ defmodule ExAgent.Eval.Capture.Replay do
         "succeeded" -> true
         "tool_error" -> is_binary(content)
         "validation_error" -> is_binary(content) and is_nil(usage)
-        "failed" -> is_nil(content) and is_nil(usage)
+        "failed" -> is_nil(content)
         _ -> false
       end
   end
@@ -107,7 +107,11 @@ defmodule ExAgent.Eval.Capture.Replay do
     do: {:tool_error, text, Usage.from_map!(usage)}
 
   defp tool_result(%{"status" => "validation_error", "content" => text}), do: {:retry, text}
-  defp tool_result(%{"status" => "failed"}), do: {:error, :captured_tool_failure}
+  defp tool_result(%{"status" => "failed", "usage" => nil}), do: {:error, :captured_tool_failure}
+
+  defp tool_result(%{"status" => "failed", "usage" => usage}) do
+    {:error, %RunError{reason: :captured_tool_failure, partial: %{usage: Usage.from_map!(usage)}}}
+  end
 
   defp action(%{"action" => "resume"}), do: :resume
 
