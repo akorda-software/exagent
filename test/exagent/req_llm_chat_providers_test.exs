@@ -22,6 +22,21 @@ defmodule ExAgent.ReqLLMChatProvidersTest do
   }
   @arguments %{"value" => 7}
   @enveloped ~s({"arguments":{"value":7}})
+  @argument_models @models ++ [openai: "fixture-openai-chat"]
+  @duplicate_arguments [
+    ~s({"arguments":{"value":9},"arguments":{"value":8}}),
+    ~s({"arguments":{"value":9,"value":8}})
+  ]
+  @invalid_arguments [
+    ~s({"arguments":{"value":7}),
+    ~s({"value":7}),
+    "",
+    "{}",
+    "[]",
+    "null",
+    ~s({"arguments":[]}),
+    ~s({"arguments":null})
+  ]
   @tool_ids ["callAA001", "callBB002"]
   @recording_path Path.expand("../fixtures/req_llm_chat_provider_requests.ndjson", __DIR__)
   @external_resource @recording_path
@@ -84,21 +99,56 @@ defmodule ExAgent.ReqLLMChatProvidersTest do
         end
       end
     end
+  end
 
-    test "#{provider} #{mode} rejects truncated and bare arguments before any effect" do
-      for broken <- [~s({"arguments":{"value":7}), ~s({"value":7})] do
-        [valid_id, invalid_id] = @tool_ids
-        reply = {:tools, [{valid_id, @enveloped}, {invalid_id, broken}], "tool_calls"}
-        {server, url} = serve(@mode, @id, [reply])
-        agent = ExAgent.new(model: adapter(@provider, @id, url), tools: [effect()])
+  for {provider, id} <- @argument_models, delivery <- [:buffered, :stream, :single_delta] do
+    @provider provider
+    @id id
+    @delivery delivery
 
+    test "#{provider} #{delivery} rejects malformed arguments before either tool runs" do
+      [valid_id, invalid_id] = @tool_ids
+
+      replies =
+        for broken <- @invalid_arguments do
+          {:tools, [{valid_id, @enveloped}, {invalid_id, broken}], "tool_calls"}
+        end
+
+      {server, url} = serve(@delivery, @id, replies)
+      agent = ExAgent.new(model: adapter(@provider, @id, url), tools: [effect()])
+
+      for broken <- @invalid_arguments do
         assert {:error, %RunError{reason: {:model_request_failed, %RequestError{reason: reason}}}} =
-                 ExAgent.run(agent, "go", stream_text: @mode == :stream)
+                 ExAgent.run(agent, "go", stream_text: @delivery != :buffered)
 
-        assert reason == :invalid_tool_arguments
-        assert [_] = MCPHTTPServer.journal(server)
+        assert reason == :invalid_tool_arguments, "unexpected result for #{inspect(broken)}"
         refute_received {:effect, _, _}
       end
+
+      assert length(MCPHTTPServer.journal(server)) == length(replies)
+    end
+
+    test "#{provider} #{delivery} executes the first occurrence of duplicate argument keys" do
+      [first, second] = @tool_ids
+
+      replies =
+        Enum.flat_map(@duplicate_arguments, fn arguments ->
+          [{:tools, [{first, @enveloped}, {second, arguments}], "tool_calls"}, :done]
+        end)
+
+      {server, url} = serve(@delivery, @id, replies)
+      agent = ExAgent.new(model: adapter(@provider, @id, url), tools: [effect()])
+
+      for _ <- @duplicate_arguments do
+        assert {:ok, %{status: :succeeded, output: "done", tool_calls: 2}} =
+                 ExAgent.run(agent, "go", stream_text: @delivery != :buffered)
+
+        assert_received {:effect, ^first, @arguments}
+        assert_received {:effect, ^second, %{"value" => 9}}
+        refute_received {:effect, _, _}
+      end
+
+      assert length(MCPHTTPServer.journal(server)) == length(replies)
     end
   end
 
@@ -285,6 +335,17 @@ defmodule ExAgent.ReqLLMChatProvidersTest do
   defp approval_store(:postgres),
     do: Store.scoped({Store.Postgres, ExAgent.TestRepo}, "chat-providers")
 
+  defp adapter(:openai, id, url) do
+    spec = %{
+      provider: :openai,
+      id: id,
+      capabilities: %{tools: %{enabled: true}},
+      extra: %{wire: %{protocol: "openai_chat"}}
+    }
+
+    Adapter.new(model: spec, base_url: url, api_key: "synthetic")
+  end
+
   defp adapter(provider, id, url) do
     # Ollama and vLLM IDs are not present in the stock catalogue. The inline
     # descriptor avoids ReqLLM's unlisted-model warning without adding capabilities.
@@ -385,33 +446,43 @@ defmodule ExAgent.ReqLLMChatProvidersTest do
     {200, [{"content-type", "application/json"}], Jason.encode!(body)}
   end
 
-  defp response(:stream, id, reply) do
+  defp response(delivery, id, reply) do
     {deltas, finish} =
       case reply do
         :done ->
           {[%{"content" => "done"}], "stop"}
 
         {:tools, calls, finish} ->
-          starts =
-            Enum.with_index(calls, fn {id, _}, index ->
-              Map.put(wire_call({id, :fragmented}), "index", index)
-            end)
-
-          fragments =
-            for {{_, arguments}, index} <- Enum.with_index(calls) do
-              {prefix, rest} = String.split_at(arguments, 8)
-
-              for piece <- [prefix, rest] do
-                %{"tool_calls" => [%{"index" => index, "function" => %{"arguments" => piece}}]}
-              end
-            end
-
-          {[%{"tool_calls" => starts} | List.flatten(fragments)], finish}
+          {tool_deltas(delivery, calls), finish}
       end
 
     events = Enum.map(deltas, &frame(id, &1, nil))
     events = if finish, do: events ++ [frame(id, %{}, finish)], else: events
     {:stream, events ++ ["data: [DONE]\n\n"], :close}
+  end
+
+  defp tool_deltas(:single_delta, calls) do
+    Enum.with_index(calls, fn call, index ->
+      %{"tool_calls" => [Map.put(wire_call(call), "index", index)]}
+    end)
+  end
+
+  defp tool_deltas(:stream, calls) do
+    starts =
+      Enum.with_index(calls, fn {id, _}, index ->
+        Map.put(wire_call({id, :fragmented}), "index", index)
+      end)
+
+    fragments =
+      Enum.flat_map(Enum.with_index(calls), fn {{_, arguments}, index} ->
+        {prefix, rest} = String.split_at(arguments, 8)
+
+        for piece <- [prefix, rest] do
+          %{"tool_calls" => [%{"index" => index, "function" => %{"arguments" => piece}}]}
+        end
+      end)
+
+    [%{"tool_calls" => starts} | fragments]
   end
 
   defp wire_call({id, arguments}) do

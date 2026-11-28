@@ -58,9 +58,24 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   Responses and on Vertex AI Gemini and Claude. The existing profiles
   use stock credentials and bind the deployment or project and region.
   All four routes pass `mix exagent.qualify` in loopback and are pending
-  live G3 qualification. Bedrock remains text-only because native
-  InvokeModel drops duplicate argument keys during buffered decoding.
+  live G3 qualification.
   [Migration](guides/migration.md#enable-azure-openai-and-vertex-ai-tools)
+
+- R1.2 requires a complete, non-empty JSON envelope whose only field is an
+  `"arguments"` object. An invalid envelope blocks the entire tool batch.
+  Stock ReqLLM 1.31.0 preserves the original argument string on buffered
+  OpenAI and Azure Responses, where ExAgent rejects duplicate keys. The
+  other tested routes normalize duplicates to their first occurrence.
+  Use buffered Responses when your application requires duplicate-key
+  rejection at the wire boundary. [Argument envelope](guides/models-and-limits.md#tool-argument-envelope)
+
+- `profile: :auto` enables tools for Bedrock Claude models with catalogue
+  tool capability through InvokeModel and its AWS EventStream route.
+  Claude Haiku 4.5 passed all seven loopback qualification cases and
+  approval and resume on ETS and PostgreSQL. Converse remains on
+  `:text_v1` because stock can merge parallel calls and lose execution
+  ownership. Live G3 qualification is pending for InvokeModel.
+  [Migration](guides/migration.md#enable-tools-on-bedrock-claude)
 
 - Generated PostgreSQL hosts supervise cleanup of expired finite erasure
   fences and retired ordinary Jobs admissions. New job IDs use an opaque
@@ -1147,10 +1162,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   data in tools and fixtures. MCP detaches retained image data and captions
   from the response body.
 
-- Amazon Bedrock stays on buffered `:text_v1` after offline Claude 3 Haiku
-  Converse qualification. Defining tools now explains the loss of envelope
-  and tool identity evidence. Streaming tools and C7 tool approvals are
-  unavailable. Live qualification is pending. When migrating error handlers,
+- Amazon Bedrock Converse stays on buffered `:text_v1` after offline Claude 3
+  Haiku testing. Defining tools explains the loss of call identity and
+  execution ownership. This route rejects streaming tools and C7 tool
+  approvals. Live qualification is pending. When migrating error handlers,
   match `:context_overflow` for Bedrock's specific HTTP 400 input-length
   rejection. Treat zero token counts without presence evidence as unknown
   (`nil`) in Bedrock usage. [Profile](guides/models-and-limits.md#amazon-bedrock-converse)

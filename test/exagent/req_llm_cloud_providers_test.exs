@@ -18,7 +18,6 @@ defmodule ExAgent.ReqLLMCloudProvidersTest do
   }
 
   alias ExAgent.Models.ReqLLM, as: Adapter
-  alias ExAgent.Models.ReqLLMEnvelope, as: Envelope
   alias ExAgent.Qualification.Probe
   alias ExAgent.Test.{MCPHTTPServer, ReqLLMCloudWire}
   alias Mix.Tasks.Exagent.Qualify
@@ -27,12 +26,13 @@ defmodule ExAgent.ReqLLMCloudProvidersTest do
   @azure_responses "azure:gpt-4o-mini"
   @vertex_gemini "google_vertex:gemini-2.5-flash-lite"
   @vertex_claude "google_vertex:claude-haiku-4-5@20251001"
-  @bedrock "amazon_bedrock:anthropic.claude-3-haiku-20240307-v1:0"
+  @bedrock "amazon_bedrock:global.anthropic.claude-haiku-4-5-20251001-v1:0"
   @rows [
     {@azure_chat, :chat, :chat_tools_v1, :tool},
     {@azure_responses, :responses, :openai_responses_v1, :native},
     {@vertex_gemini, :gemini, :gemini_v1, :tool},
-    {@vertex_claude, :messages, :anthropic_messages_v1, :tool}
+    {@vertex_claude, :messages, :anthropic_messages_v1, :tool},
+    {@bedrock, :bedrock, :anthropic_messages_v1, :tool}
   ]
   @schema %{
     "type" => "object",
@@ -51,10 +51,25 @@ defmodule ExAgent.ReqLLMCloudProvidersTest do
   @bare ~s({"value":7})
   @truncated ~s({"arguments":{"value":7})
   @missing_object ~s({"arguments":null})
+  @duplicate_arguments [
+    ~s({"arguments":{"value":9},"arguments":{"value":8}}),
+    ~s({"arguments":{"value":9,"value":8}})
+  ]
+  @invalid_arguments [
+    @truncated,
+    @bare,
+    "",
+    "{}",
+    "[]",
+    "null",
+    ~s({"arguments":[]}),
+    @missing_object
+  ]
   @ids ["callAA001", "callBB002"]
   @token "synthetic-fixture-token"
   @project "fixture-project"
   @region "us-central1"
+  @aws_region "us-west-2"
   @recording_path Path.expand("../fixtures/req_llm_cloud_provider_requests.ndjson", __DIR__)
   @external_resource @recording_path
   @recordings Map.new(File.stream!(@recording_path), fn line ->
@@ -118,24 +133,85 @@ defmodule ExAgent.ReqLLMCloudProvidersTest do
         assert_exchange(parallel_return.json, @wire, @ids)
         assert_recording(@spec_name, @mode, [parallel, parallel_return])
       end
+    end
 
-      test "#{spec} #{mode} rejects damaged envelopes before either tool runs", %{tls: tls} do
+    for delivery <- [:buffered, :stream, :single_delta] do
+      @delivery delivery
+
+      test "#{spec} #{delivery} rejects damaged envelopes before either tool runs", %{tls: tls} do
         [first, second] = calls(@ids)
-        broken = truncated_fixture(@wire, @mode)
-        malformed = for bad <- [broken, @bare], do: tool_turn([first, %{second | json: bad}])
-        {server, url} = serve(@spec_name, @wire, malformed, tls)
+        mode = execution_mode(@delivery)
+
+        turns =
+          for bad <- @invalid_arguments,
+              do: argument_turn([first, %{second | json: bad}], @delivery)
+
+        {server, url} = serve(@spec_name, @wire, turns, tls)
         agent = ExAgent.new(model: adapter(@spec_name, url), tools: [effect()])
 
-        for _ <- malformed do
+        for bad <- @invalid_arguments do
           assert {:error,
                   %RunError{reason: {:model_request_failed, %RequestError{reason: reason}}}} =
-                   run(agent, @mode)
+                   run(agent, mode)
 
-          assert reason == :invalid_tool_arguments
+          expected = invalid_arguments_error(@wire, mode, bad)
+
+          assert reason == expected,
+                 "expected #{expected} for #{inspect(bad)}, got #{inspect(reason)}"
+
           refute_received {:effect, _, _}
         end
 
-        assert length(MCPHTTPServer.journal(server)) == length(malformed)
+        assert length(MCPHTTPServer.journal(server)) == length(turns)
+      end
+
+      if {wire, delivery} == {:responses, :buffered} do
+        test "#{spec} #{delivery} rejects duplicate argument keys before either tool runs", %{
+          tls: tls
+        } do
+          [first, second] = calls(@ids)
+          turns = for raw <- @duplicate_arguments, do: tool_turn([first, %{second | json: raw}])
+          {server, url} = serve(@spec_name, @wire, turns, tls)
+          agent = ExAgent.new(model: adapter(@spec_name, url), tools: [effect()])
+
+          for _ <- @duplicate_arguments do
+            assert {:error,
+                    %RunError{
+                      reason:
+                        {:model_request_failed, %RequestError{reason: :invalid_tool_arguments}}
+                    }} = run(agent, :buffered)
+
+            refute_received {:effect, _, _}
+          end
+
+          assert length(MCPHTTPServer.journal(server)) == length(turns)
+        end
+      else
+        test "#{spec} #{delivery} executes the first occurrence of duplicate argument keys", %{
+          tls: tls
+        } do
+          [first, second] = calls(@ids)
+
+          turns =
+            Enum.flat_map(@duplicate_arguments, fn raw ->
+              [argument_turn([first, %{second | json: raw}], @delivery), final()]
+            end)
+
+          {server, url} = serve(@spec_name, @wire, turns, tls)
+          agent = ExAgent.new(model: adapter(@spec_name, url), tools: [effect()])
+          [first_id, second_id] = @ids
+
+          for _ <- @duplicate_arguments do
+            assert {:ok, %{status: :succeeded, output: "done", tool_calls: 2}} =
+                     run(agent, execution_mode(@delivery))
+
+            assert_received {:effect, ^first_id, @args}
+            assert_received {:effect, ^second_id, %{"value" => 9}}
+            refute_received {:effect, _, _}
+          end
+
+          assert length(MCPHTTPServer.journal(server)) == length(turns)
+        end
       end
     end
 
@@ -185,89 +261,32 @@ defmodule ExAgent.ReqLLMCloudProvidersTest do
     assert MCPHTTPServer.journal(server) == []
   end
 
-  test "stock Bedrock InvokeModel erases a duplicate arguments key on buffered decode", %{
-    tls: tls
-  } do
-    valid = tool_turn(calls(@ids))
-    [first, second] = valid.calls
-    clean = tool_turn([%{first | json: enveloped(%{"value" => 8})}, second])
-    malformed = Map.put(valid, :duplicate_envelope, true)
-    {server, _} = serve(@bedrock, :bedrock, [valid, valid, clean, malformed], tls)
-
-    tool =
-      ReqLLM.Tool.new!(
-        name: "effect",
-        description: "Fixture effect",
-        parameter_schema: @envelope,
-        callback: fn _ -> flunk("stock must not invoke a tool") end
-      )
-
-    opts = [
-      api_key: @token,
-      provider_options: [use_converse: false, region: "us-west-2"],
-      tools: [tool],
-      max_retries: 0,
-      json_repair: false
-    ]
-
-    assert {:ok, buffered} = ReqLLM.generate_text(@bedrock, "go", opts)
-    assert {:ok, stream} = ReqLLM.stream_text(@bedrock, "go", opts)
-    assert {:ok, streamed} = ReqLLM.StreamResponse.process_stream(stream)
-
-    for response <- [buffered, streamed] do
-      assert response.finish_reason == :tool_calls
-      called = ReqLLM.Response.tool_calls(response)
-      assert Enum.map(called, & &1.id) == @ids
-      assert Enum.map(called, &Envelope.decode!/1) == [@args, @args]
-    end
-
-    assert {:ok, control} = ReqLLM.generate_text(@bedrock, "go", opts)
-    assert {:ok, normalized} = ReqLLM.generate_text(@bedrock, "go", opts)
-    assert normalized.provider_meta == control.provider_meta
-    assert normalized.message == control.message
-    assert [damaged_call | _] = ReqLLM.Response.tool_calls(normalized)
-    assert Envelope.decode!(damaged_call) == %{"value" => 8}
-
-    assert [buffered_request, streamed_request, _, _] = requests = MCPHTTPServer.journal(server)
-
-    for request <- requests do
-      assert request.headers["authorization"] == "Bearer " <> @token
-      assert request.headers["host"] == "bedrock-runtime.us-west-2.amazonaws.com"
-      assert request.json["anthropic_version"] == "bedrock-2023-05-31"
-      assert [%{"name" => "effect", "input_schema" => @envelope}] = request.json["tools"]
-    end
-
-    path = "/model/#{model_id(@bedrock)}"
-    assert buffered_request.path == path <> "/invoke"
-    assert streamed_request.path == path <> "/invoke-with-response-stream"
-    assert_recording(@bedrock, :buffered, [buffered_request])
-    assert_recording(@bedrock, :stream, [streamed_request])
-
-    assert_raise ArgumentError,
-                 ~r/Bedrock Converse.*envelope.*models-and-limits.html#amazon-bedrock-converse/,
-                 fn ->
-                   ExAgent.new(model: @bedrock, tools: [effect()])
-                 end
-  end
-
-  for backend <- [:ets, :postgres] do
+  for {name, spec, wire, changed_route} <- [
+        {"azure", @azure_chat, :chat, [deployment: "other-deployment"]},
+        {"bedrock", @bedrock, :bedrock, [region: "us-east-1"]}
+      ],
+      backend <- [:ets, :postgres] do
+    @name name
+    @spec_name spec
+    @wire wire
+    @changed_route changed_route
     @backend backend
     if backend == :postgres, do: @tag(:postgres)
 
-    test "#{backend} Azure approval survives a rebuilt adapter and binds the deployment", %{
+    test "#{backend} #{name} approval survives a rebuilt adapter and binds the route", %{
       tls: tls
     } do
       id = hd(@ids)
-      {server, url} = serve(@azure_chat, :chat, [tool_turn(calls([id])), final()], tls)
+      {server, url} = serve(@spec_name, @wire, [tool_turn(calls([id])), final()], tls)
       tool = %{effect() | requires_approval: true}
       build = fn model -> ExAgent.new(model: model, tools: [tool]) end
-      model = adapter(@azure_chat, url)
+      model = adapter(@spec_name, url)
       store = approval_store(@backend)
-      reference = %{"id" => "azure-approval", "version" => "1"}
+      reference = %{"id" => @name <> "-approval", "version" => "1"}
 
       config = %{
         store: store,
-        id: "azure-approval",
+        id: ExAgent.Run.new_id(@name <> "-approval"),
         durability: Store.capabilities(store).durability,
         expires_at: nil,
         lease_ms: 60_000,
@@ -290,22 +309,59 @@ defmodule ExAgent.ReqLLMCloudProvidersTest do
                  authorize: fn actor, :approve, _ -> {:ok, actor} end
                )
 
-      other_deployment = %{model | provider_options: [deployment: "other-deployment"]}
+      other_route = %{model | provider_options: @changed_route}
 
       assert {:error, %RunError{reason: :continuation_model_binding_changed}} =
-               ExAgent.resume(build.(other_deployment), ready, continuation: config)
+               ExAgent.resume(build.(other_route), ready, continuation: config)
 
       assert [_] = MCPHTTPServer.journal(server)
       refute_received {:effect, _, _}
 
       assert {:ok, %{status: :succeeded, output: "done", tool_calls: 1}} =
-               ExAgent.resume(build.(adapter(@azure_chat, url)), ready, continuation: config)
+               ExAgent.resume(build.(adapter(@spec_name, url)), ready, continuation: config)
 
       assert_received {:effect, ^id, @args}
       refute_received {:effect, _, _}
       assert [_, followup] = MCPHTTPServer.journal(server)
-      assert_exchange(followup.json, :chat, [id])
+      assert_exchange(followup.json, @wire, [id])
     end
+  end
+
+  test "Bedrock InvokeModel binds the effective runtime endpoint without credentials" do
+    model = adapter(@bedrock, nil)
+    endpoint = "https://bedrock-runtime.#{@aws_region}.amazonaws.com/model/#{model_id(@bedrock)}"
+    assert {:ok, %{"endpoint" => ^endpoint} = binding} = Model.continuation_binding(model)
+    refute Jason.encode!(binding) =~ @token
+
+    rotated = %{model | api_key: "rotated-test-key"}
+    assert {:ok, ^binding} = Model.continuation_binding(rotated)
+  end
+
+  test "Bedrock tool preflight rejects unsupported routes and retry keys", %{tls: tls} do
+    {server, url} = serve(@bedrock, :bedrock, [], tls)
+    model = adapter(@bedrock, nil)
+    messages = [Message.new_request([%Message.Part.User{content: "go"}])]
+    params = %ModelRequestParameters{function_tools: [effect()]}
+
+    for {invalid, reason} <- [
+          {%{model | base_url: url}, {:unsupported_options, :base_url}},
+          {%{model | provider_options: [use_converse: true]},
+           {:unsupported_options, :provider_options}},
+          {%{model | provider_options: [endpoint: :mantle]},
+           {:unsupported_options, :provider_options}},
+          {%{model | provider_options: [region: "us-west-2/path"]}, {:invalid_option, :region}}
+        ] do
+      assert {:error, %RequestError{reason: ^reason}} =
+               Adapter.validate_resume(invalid, messages, nil, params)
+    end
+
+    assert {:error, %RequestError{reason: {:unsupported, :idempotency_transport}}} =
+             Adapter.validate_resume(model, messages, nil, %{
+               params
+               | idempotency_key: "retry-fixture"
+             })
+
+    assert MCPHTTPServer.journal(server) == []
   end
 
   test "Vertex bindings include the derived project, region and model without the token" do
@@ -381,6 +437,10 @@ defmodule ExAgent.ReqLLMCloudProvidersTest do
     )
   end
 
+  defp adapter("amazon_bedrock:" <> _ = spec, _url) do
+    Adapter.new(model: spec, api_key: @token, provider_options: [region: @aws_region])
+  end
+
   defp qualification_auth(wire, url) when wire in [:chat, :responses] do
     configure_env("AZURE_OPENAI_API_KEY", @token)
     configure_provider(:azure_api_key, nil)
@@ -394,6 +454,13 @@ defmodule ExAgent.ReqLLMCloudProvidersTest do
       :responses ->
         ["--base-url", url]
     end
+  end
+
+  defp qualification_auth(:bedrock, _url) do
+    configure_provider(:amazon_bedrock_api_key, nil)
+    configure_env("AWS_BEARER_TOKEN_BEDROCK", @token)
+    configure_env("AWS_REGION", @aws_region)
+    []
   end
 
   defp qualification_auth(_wire, _url) do
@@ -433,8 +500,7 @@ defmodule ExAgent.ReqLLMCloudProvidersTest do
     simple = tool_turn(calls([hd(@ids)], marker, "record_marker"))
     parallel = tool_turn(calls(@ids, marker, "record_marker"))
 
-    truncated =
-      tool_turn(calls([hd(@ids)], truncated_fixture(wire, :stream), "record_marker"), :length)
+    truncated = tool_turn(calls([hd(@ids)], truncated_fixture(wire), "record_marker"), :length)
 
     output =
       case mode do
@@ -456,11 +522,21 @@ defmodule ExAgent.ReqLLMCloudProvidersTest do
     ]
   end
 
-  # The buffered Messages and both Gemini transports carry arguments as a JSON
-  # object. A missing inner object is the wire-representable incomplete envelope.
-  defp truncated_fixture(:gemini, _), do: @missing_object
-  defp truncated_fixture(:messages, :buffered), do: @missing_object
-  defp truncated_fixture(_, _), do: @truncated
+  # Gemini's SSE argument is an object. Use the incomplete object for the
+  # qualification probe so the stock decoder can report a tool delta.
+  defp truncated_fixture(:gemini), do: @missing_object
+  defp truncated_fixture(_), do: @truncated
+
+  # Object-valued wires can fail in the stock decoder before the envelope guard
+  # sees an outer scalar or array. A structurally invalid map reaches the guard.
+  defp invalid_arguments_error(wire, :buffered, raw)
+       when wire in [:messages, :bedrock] and raw in [@truncated, "", "[]", "null"],
+       do: :model_request_failed
+
+  defp invalid_arguments_error(:gemini, :stream, raw) when raw in [@truncated, "", "[]"],
+    do: :model_request_failed
+
+  defp invalid_arguments_error(_, _, _), do: :invalid_tool_arguments
 
   defp effect do
     owner = self()
@@ -480,9 +556,16 @@ defmodule ExAgent.ReqLLMCloudProvidersTest do
     do: for(id <- ids, do: %{id: id, json: arguments, name: name})
 
   defp tool_turn(calls, finish \\ :tool), do: %{calls: calls, finish: finish}
+
+  defp argument_turn(calls, delivery),
+    do: Map.put(tool_turn(calls), :single_delta, delivery == :single_delta)
+
   defp final(text \\ "done"), do: %{text: text, finish: :stop}
   defp enveloped(args), do: Jason.encode!(%{"arguments" => args})
   defp model_id(spec), do: spec |> String.split(":", parts: 2) |> List.last()
+
+  defp execution_mode(:buffered), do: :buffered
+  defp execution_mode(_), do: :stream
 
   defp run(agent, :buffered), do: ExAgent.run(agent, "go")
 
@@ -562,6 +645,13 @@ defmodule ExAgent.ReqLLMCloudProvidersTest do
     end
   end
 
+  defp assert_route(request, spec, :bedrock, mode, _) do
+    assert request.headers["authorization"] == "Bearer " <> @token
+    assert request.headers["host"] == "bedrock-runtime.#{@aws_region}.amazonaws.com"
+    suffix = if mode == :buffered, do: "/invoke", else: "/invoke-with-response-stream"
+    assert request.path == "/model/#{model_id(spec)}" <> suffix
+  end
+
   defp assert_route(request, spec, wire, mode, _) do
     assert request.headers["authorization"] == "Bearer " <> @token
     assert request.headers["host"] == @region <> "-aiplatform.googleapis.com"
@@ -586,9 +676,10 @@ defmodule ExAgent.ReqLLMCloudProvidersTest do
     assert [%{"name" => "effect", "parameters" => @envelope, "strict" => true}] = body["tools"]
   end
 
-  defp assert_schema(%{json: body}, :messages) do
+  defp assert_schema(%{json: body}, wire) when wire in [:messages, :bedrock] do
     assert [%{"name" => "effect", "input_schema" => @envelope}] = body["tools"]
-    assert body["anthropic_version"] == "vertex-2023-10-16"
+    version = if wire == :messages, do: "vertex-2023-10-16", else: "bedrock-2023-05-31"
+    assert body["anthropic_version"] == version
   end
 
   defp assert_schema(%{json: body}, :gemini) do
@@ -636,7 +727,7 @@ defmodule ExAgent.ReqLLMCloudProvidersTest do
            ) == ids
   end
 
-  defp assert_exchange(body, :messages, ids) do
+  defp assert_exchange(body, wire, ids) when wire in [:messages, :bedrock] do
     blocks = Enum.flat_map(body["messages"], &List.wrap(&1["content"]))
     input = %{"arguments" => @args}
     assert for(%{"type" => "tool_use", "id" => id, "input" => ^input} <- blocks, do: id) == ids

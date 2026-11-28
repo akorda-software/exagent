@@ -1060,7 +1060,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K5 Event v2, stream tipado y telemetría | hecho, cortes 5–11 y métricas, observador terminal, previews estructuradas e identidad de tools proyectada en origen (ola 11). Progreso incremental de stream y asignaciones de intentos (ola 25). |
 | K6 Aprobación e interrupciones v2 | hecho, cortes C1–C6. Claim y renovación C7 con el reloj del Store (ola 24). |
 | Reserva previa al efecto C7 (ola 4) | Hecho. `continuation_outcome_reservation_test.exs` comprueba el límite de bytes, efectos simultáneos, incertidumbre y el token v1. |
-| K7 Modelos multiproveedor | hecho, K7.1–K7.6, K7.6b funciones de salida, native en Anthropic y salida `:prompted` (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; `:gemini_v1` cualificado contra la Gemini API (G3 12/12, reenvío de firmas 4/4). Q1 cortes A y B cualificados en loopback para siete rutas Chat Completions y cuatro rutas Azure y Vertex. La sonda nativa de Bedrock confirma el rechazo de tools. G3 pendiente para las nuevas rutas. |
+| K7 Modelos multiproveedor | hecho, K7.1–K7.6, K7.6b funciones de salida, native en Anthropic y salida `:prompted` (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; `:gemini_v1` cualificado contra la Gemini API (G3 12/12, reenvío de firmas 4/4). Q1 y QA-w42 H1 cualificados en loopback para siete rutas Chat, cuatro Azure y Vertex y Bedrock Claude InvokeModel. Solo Responses buffered conserva los argumentos crudos para detectar duplicados. Converse conserva el rechazo por pérdida de identidad y propiedad. G3 pendiente para las nuevas rutas. |
 | K7 Modelos multiproveedor | hecho, K7.1–K7.6, K7.6b funciones de salida, native en Anthropic y salida `:prompted` (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; `:gemini_v1` cualificado contra la Gemini API (G3 12/12, reenvío de firmas 4/4) |
 | Q5 Cualificación de endpoints | Tarea candidata con consentimiento, siete filas, conteo HTTP y cota de coste. Loopback de Responses, Messages y OpenRouter Chat, con negativos del sobre y la identidad paralela. Sin llamadas a modelos de pago en esta unidad. [Guía](../guides/troubleshooting.md#qualify-a-model-endpoint) |
 | Audio por turnos (ola 16, punto 8) | `:gemini_v1` con `:audio` de entrada. `req_llm_gemini_test.exs` comprueba MIME y bytes en buffered y SSE, historial JSON, límites, R1.2 y C7 con aprobación y reconciliación. `real_providers_test.exs` deja el caso `:gemini_audio` opt-in; cualificado contra la Gemini API el 2026-11-26 (1/1). |
@@ -1731,19 +1731,27 @@ cambios).
 - **Q1 corte A (2026-11-27).** Ollama, LM Studio, vLLM, Groq, DeepSeek,
   Mistral y xAI seleccionan `:chat_tools_v1` en Chat Completions. En
   `req_llm_chat_providers_test.exs` las capturas de ReqLLM 1.31.0 acreditan
-  R1.2, identidad de llamadas paralelas y cierre HTTP y SSE. Ollama
+  el sobre obligatorio, identidad de llamadas paralelas y cierre HTTP y SSE. Ollama
   reanuda una aprobación en ETS y PostgreSQL privado. Cerebras conserva
   `:text_v1` por la reescritura de stock. Queda pendiente la aceptación
   de los nuevos endpoints de inferencia reales.
   [Perfiles](../guides/models-and-limits.md#profiles)
 
 - **Q1 corte B (2026-11-27).** Azure OpenAI Chat y Responses y Vertex
-  Gemini y Claude pasan las pruebas HTTP y SSE de R1.2 y los siete casos
+  Gemini y Claude pasan las pruebas del sobre obligatorio HTTP y SSE y los siete casos
   de `mix exagent.qualify` en loopback. Azure Chat reanuda una aprobación
-  en ETS y PostgreSQL. En Bedrock, InvokeModel nativo conserva los dos IDs
-  y pierde una clave duplicada del sobre en HTTP buffered. El rechazo de
-  tools se mantiene. G3 de Azure y Vertex queda pendiente.
+  en ETS y PostgreSQL. G3 de Azure y Vertex queda pendiente.
   [Configuración y límites](../guides/models-and-limits.md#azure-vertex-bedrock)
+
+- **Q1, QA-w42 H1 (2026-11-28).** Las 11 rutas Q1 y OpenAI Chat
+  rechazan un sobre inválido antes de cualquier efecto, también en un
+  solo delta SSE. Azure Responses buffered rechaza claves duplicadas;
+  en las demás rutas de la matriz stock conserva la primera aparición.
+  Bedrock Claude Haiku 4.5 en InvokeModel conserva IDs paralelos y pasa
+  la matriz de Vertex Claude, incluidos los siete casos de cualificación
+  y la reanudación en ETS y PostgreSQL. Converse sigue en `:text_v1`
+  por la fusión de llamadas paralelas y la pérdida de propiedad.
+  G3 de InvokeModel queda pendiente. [Sobre y duplicados](../guides/models-and-limits.md#tool-argument-envelope)
 
 **Pendiente:**
 - K7.5 Gemini: hecho offline (design §12, «Perfil `:gemini_v1` en 3.0») y

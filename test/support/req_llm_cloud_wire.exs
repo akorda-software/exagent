@@ -17,7 +17,18 @@ defmodule ExAgent.Test.ReqLLMCloudWire do
         nil -> nil
       end
 
-    case QualificationWire.render(%{"stream" => mode == :stream}, %{turn | finish: finish}, id) do
+    turn = %{turn | finish: finish}
+
+    turn =
+      case turn do
+        %{single_delta: true, calls: calls} ->
+          %{turn | calls: Enum.map(calls, &Map.put(&1, :start, :full))}
+
+        _ ->
+          turn
+      end
+
+    case QualificationWire.render(%{"stream" => mode == :stream}, turn, id) do
       {"application/json", body} -> {200, [{"content-type", "application/json"}], body}
       {"text/event-stream", body} -> stream([body], turn)
     end
@@ -47,7 +58,7 @@ defmodule ExAgent.Test.ReqLLMCloudWire do
       body =
         items
         |> Enum.with_index()
-        |> Enum.flat_map(fn {item, index} -> response_item(item, index) end)
+        |> Enum.flat_map(fn {item, index} -> response_item(item, index, turn) end)
 
       terminal = if turn.finish == :length, do: "response.incomplete", else: "response.completed"
       tail = if turn.finish, do: [sse(terminal, %{response: response})], else: []
@@ -70,7 +81,10 @@ defmodule ExAgent.Test.ReqLLMCloudWire do
       case turn do
         %{calls: calls} ->
           Enum.with_index(calls, fn call, index ->
-            part = %{functionCall: %{id: call.id, name: call.name, args: parsed_args(call.json)}}
+            part = %{
+              functionCall: %{id: call.id, name: call.name, args: embedded_args(call.json)}
+            }
+
             if index == 0, do: Map.put(part, :thoughtSignature, @signature), else: part
           end)
 
@@ -89,26 +103,11 @@ defmodule ExAgent.Test.ReqLLMCloudWire do
       # Gemini emits each argument object as one SSE event. Split the HTTP
       # chunk within that event and put the terminal in its own event.
       event = data(gemini(id, parts, nil))
-      {head, tail} = String.split_at(event, div(byte_size(event), 2))
       terminal = if finish, do: [data(gemini(id, [], finish))], else: []
-      stream([head, tail | terminal], turn)
+      stream(fragments(event, turn) ++ terminal, turn)
     else
       json(gemini(id, parts, finish))
     end
-  end
-
-  def render(:bedrock, :buffered, id, %{duplicate_envelope: true} = turn) do
-    {status, headers, body} = render(:messages, :buffered, id, turn)
-
-    corrupted =
-      String.replace(
-        body,
-        ~s("input":{"arguments":),
-        ~s("input":{"arguments":{"value":8},"arguments":),
-        global: false
-      )
-
-    {status, headers, corrupted}
   end
 
   def render(:bedrock, :buffered, id, turn), do: render(:messages, :buffered, id, turn)
@@ -159,7 +158,7 @@ defmodule ExAgent.Test.ReqLLMCloudWire do
     ]
   end
 
-  defp response_item(%{type: "function_call"} = item, index) do
+  defp response_item(%{type: "function_call"} = item, index, turn) do
     start =
       sse("response.output_item.added", %{
         output_index: index,
@@ -167,7 +166,7 @@ defmodule ExAgent.Test.ReqLLMCloudWire do
       })
 
     deltas =
-      for fragment <- fragments(item.arguments) do
+      for fragment <- fragments(item.arguments, turn) do
         sse("response.function_call_arguments.delta", %{
           item_id: item.id,
           output_index: index,
@@ -178,7 +177,7 @@ defmodule ExAgent.Test.ReqLLMCloudWire do
     [start | deltas] ++ [sse("response.output_item.done", %{output_index: index, item: item})]
   end
 
-  defp response_item(%{content: [%{text: text}]} = item, index) do
+  defp response_item(%{content: [%{text: text}]} = item, index, _turn) do
     [
       sse("response.output_item.added", %{
         output_index: index,
@@ -199,7 +198,12 @@ defmodule ExAgent.Test.ReqLLMCloudWire do
       case turn do
         %{calls: calls} ->
           for call <- calls,
-              do: %{type: "tool_use", id: call.id, name: call.name, input: parsed_args(call.json)}
+              do: %{
+                type: "tool_use",
+                id: call.id,
+                name: call.name,
+                input: embedded_args(call.json)
+              }
 
         %{text: text} ->
           [%{type: "text", text: text}]
@@ -237,7 +241,7 @@ defmodule ExAgent.Test.ReqLLMCloudWire do
             block = %{type: "tool_use", id: call.id, name: call.name, input: %{}}
 
             deltas =
-              for fragment <- fragments(call.json),
+              for fragment <- fragments(call.json, turn),
                   do: %{type: "input_json_delta", partial_json: fragment}
 
             block_events(block, deltas, index)
@@ -284,14 +288,18 @@ defmodule ExAgent.Test.ReqLLMCloudWire do
     end
   end
 
-  defp parsed_args(raw) do
+  # Keep the input bytes intact when the wire embeds arguments as JSON.
+  # Syntactically incomplete JSON can only be sent in an SSE fragment or string.
+  defp embedded_args(raw) do
     case Jason.decode(raw) do
-      {:ok, args} -> args
+      {:ok, _} -> Jason.Fragment.new(raw)
       {:error, _} -> raw
     end
   end
 
-  defp fragments(json) do
+  defp fragments(json, %{single_delta: true}), do: [json]
+
+  defp fragments(json, _turn) do
     {head, tail} = String.split_at(json, div(String.length(json), 2))
     [head, tail]
   end

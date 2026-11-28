@@ -50,10 +50,10 @@ defmodule ExAgent.Models.ReqLLMEnvelope do
     end)
   end
 
-  # R1.2: only the wire envelope is checked here, and every envelope or JSON
-  # defect stays fatal. The logical schema, like an unknown tool name, belongs
-  # to the core, which validates with JSV before hooks' revalidation, permissions
-  # and invocation, and returns a correctable `:validation_error` to the model.
+  # R1.2 validates the envelope on the public stock call. Duplicate keys can
+  # only be observed if ReqLLM preserved the original arguments string. The
+  # logical schema and tool name belong to the core, which validates them before
+  # permissions and invocation and reports correctable errors to the model.
   def decode!(call) do
     metadata = ReqLLM.ToolCall.metadata(call)
 

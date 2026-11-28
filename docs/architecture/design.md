@@ -1195,14 +1195,14 @@ umbral antes de emitir la alerta. La entrega puede perderse tras un corte.
 - Campos: `model`, `api_key` o `auth_token` (OAuth bearer para Anthropic y Vertex), `base_url`, `profile` (`:auto` por defecto), `reasoning_mode`, `reasoning_effort`, `total_timeout` (120 000), `prompt_cache`, `foreign_history` (`:reject` por defecto o `:portable`), `provider_options`, `http_options` (`:adapter`, `:receive_timeout`) y `credentials` (`:instance` | `:environment`, interno).
 - Perfiles. `:auto` consulta la tabla de proveedor y wire. Azure lee las dos formas de metadato que usa stock y admite la ruta Chat de la familia OpenAI sin wire explícito. Vertex sigue la elección de formato de stock por ID de API y familia del catálogo. Un perfil explícito debe coincidir o ser `:text_v1`.
   - `:chat_tools_v1` admite `:openai` con wire `openai_chat` y `:ollama`, `:lmstudio`, `:vllm`, `:groq`, `:deepseek`, `:mistral` y `:xai` con wire `openai_chat` o ausente. Requiere `tools.enabled` sin strict. Ollama, LM Studio y vLLM también admiten peticiones con tools para IDs locales sin capacidades en el catálogo. Doctor muestra esa admisión y deja el comportamiento del modelo por cualificar. Las instancias usan `provider_options: []`. El perfil admite `reasoning_mode: :disabled`. OpenAI conserva su control `reasoning_effort: none`. DeepSeek usa el control stock `thinking.type: disabled` si el catálogo declara reasoning. Native con `response_format` json_schema `strict: false` se reserva al perfil de Chat del proveedor `:openai`.
-  - Las rutas nuevas de Chat vinculan el endpoint efectivo al historial y la continuación. El expediente offline incluye el sobre R1.2, dos IDs para argumentos idénticos, el terminal SSE y el rechazo del sobre truncado antes de efectos. Cerebras queda en `:text_v1` porque stock modifica el esquema dentro del sobre. La cualificación por modelo y endpoint real queda pendiente.
+  - Las rutas nuevas de Chat vinculan el endpoint efectivo al historial y la continuación. El expediente offline incluye el sobre obligatorio, dos IDs para argumentos idénticos, el terminal SSE y el rechazo del sobre truncado antes de efectos. Stock conserva la primera aparición de una clave duplicada en estas pruebas. Cerebras queda en `:text_v1` porque stock modifica el esquema dentro del sobre. La cualificación por modelo y endpoint real queda pendiente.
   - `:openrouter_chat_tools_v1`: `:openrouter` (wire nil u `openai_chat`), más `openrouter_provider` acotado (order/only/ignore con 1..32 ids, allow_fallbacks, require_parameters) y `app_title`/`app_referer`. Sin native. Ambos modos.
   - `:openai_responses_v1`: `:openai` con wire `openai_responses`. Siempre `store: false`, `include: ["reasoning.encrypted_content"]` con reasoning y nunca `previous_response_id`. `max_tokens` viaja como `max_completion_tokens` (≥ 16). Solo `completed` autoriza éxito. Los estados `failed` y `cancelled` se traducen a `:error` y `:cancelled`. Native con `text.format` `strict: false`. Sin sampling (temperature, top_p y penalties rechazan). Ambos modos.
   - `:anthropic_messages_v1`: `:anthropic`. Native si el catálogo declara `json.schema`, con `output_config.format` (`type: "json_schema"`) por la opción stock `output_config`, donde stock suma el `effort`. El schema del cable cierra cada objeto con propiedades (`additionalProperties: false`), pasa `oneOf` a `anyOf` y quita lo que la decodificación restringida no expresa (cotas numéricas y de longitud, `pattern`, `maxItems`, `minItems` > 1, `not`, formatos fuera de su lista); JSV y el changeset siguen comprobando el schema completo. Claves dinámicas u objetos libres, `prefixItems`, `anyOf` junto a `type` y valores sin tipo → `ArgumentError` en `new/1` (o `{:unsupported, {:native_schema, palabra}}` antes del IO). Ambos modos; con thinking, todo tool_choice forzado pasa a `auto` (stock desactivaría el thinking) y un presupuesto fijo que no cabe en `max_tokens` → `{:unsupported, :thinking_budget}`.
   - `:gemini_v1`: `:google` (Gemini API, `generateContent`). Sin native: stock solo envía `responseJsonSchema` en la operación `:object`, cuya decodificación une el texto de los thoughts al JSON y lee como stop un prompt bloqueado sin candidatos, justo lo que este perfil rechaza; Gemini usa `:tool`. Ambos modos. Las firmas de pensamiento de las partes thought, texto y function call se guardan por parte en la continuación (`gemini_signature`, con `content_sha256` del texto firmado en thought y texto, nil en una llamada) y se reenvían byte a byte en su propia parte; una parte cuya firma no coincide, o una perdida, → `:invalid_history` antes del IO. Una parte de texto o thought cuyo contenido ya no da ese hash viaja sin firma (un thought sin firma no se reenvía). Los thoughts salen de los reasoning details de stock: uno por parte en buffered (vacíos incluidos) y, en stream, fragmentos consecutivos unidos hasta el fragmento firmado que los cierra; el texto que stock muestra como thinking debe coincidir. `reasoning_effort` solo admite los niveles que llegan sin remapear: los que el catálogo lista para el modelo (`extra.reasoning_options`, entre `minimal|low|medium|high`) o, sin lista, `low|medium|high`. Con `:enabled`, una respuesta cuya primera llamada no viene firmada se rechaza sin efectos (`{:unsupported, :response_part}`): Gemini exige esa firma de vuelta. Las demás llamadas paralelas y las ajenas portables llevan la firma placeholder documentada de stock; los ids de llamada no se reenvían. Solo `finishReason: STOP` autoriza (stock lee como stop una razón ausente o un prompt bloqueado sin candidatos → `:incomplete`). Un tool_choice con nombre viaja como `ANY` + `allowedFunctionNames` (stock mandaría `AUTO` con otra forma) y las penalties rechazan (stock las descarta). Stock borra `additionalProperties` del schema: el sobre local es la única defensa frente a claves extra. Stock guarda en `message_metadata` una copia cruda del turno (`google_tool_history`) que solo usa con server tools; no se persiste. Las partes thought van delante en la respuesta, como las reenvía stock.
   - Azure OpenAI reutiliza `:chat_tools_v1` y `:openai_responses_v1` con la clave o el bearer que admite stock. El destino persistido comprende URL, ID de API, deployment y versión de API explícita. Vertex Gemini y Claude reutilizan `:gemini_v1` y `:anthropic_messages_v1`, con salida `:tool` o `:prompted`. Stock autentica con ADC, la configuración del host o el token de instancia. La continuación conserva proyecto, región e ID de API en `routing` sin credenciales. El override `base_url` y el reintento con clave se rechazan para tools de Vertex porque el transporte stock deriva el host y el stream omite la cabecera de reintento.
   - `:text_v1`: cualquier otro proveedor u `:openai` sin wire, o explícito sobre cualquiera (la ruta de texto 2.x, Google incluido). Texto buffered, sin tools ni stream; su binding es nil.
-  - Bedrock queda en `:text_v1`. Converse pierde claves duplicadas, identidad y propiedad de llamadas. En la sonda nativa de Claude 3 Haiku, InvokeModel y su stream conservan ambos IDs. En HTTP buffered, stock convierte dos claves `arguments` con valores distintos en una sola y hace indistinguible el sobre defectuoso del válido. [Límite de Bedrock](../guides/models-and-limits.md#amazon-bedrock-converse)
+  - Bedrock Claude con `tools.enabled` usa `:anthropic_messages_v1` en InvokeModel e InvokeModelWithResponseStream. El perfil fuerza `use_converse: false` y admite la clave Bedrock con la región de instancia o `AWS_REGION` (por defecto `us-east-1`). La continuación vincula el endpoint regional y el ID que recibe la API. El transporte deriva su host y pierde cabeceras de retry en stream, por lo que el perfil rechaza `base_url` y las claves de reintento de petición. Ofrece salida `:tool` o `:prompted`. Stock normaliza las claves duplicadas en ambos modos. Converse queda en `:text_v1` porque stock fusiona llamadas y pierde la distinción de propiedad. [InvokeModel](../guides/models-and-limits.md#amazon-bedrock-invokemodel) · [Converse](../guides/models-and-limits.md#amazon-bedrock-converse)
 - `reasoning_mode` (`:disabled | :enabled`, nunca nil):
   - Omitido: `:disabled` si el modelo puede apagarlo (`reasoning.enabled != true`, `effort` con `"none"` y `thinking.disable_supported` en Chat/OpenRouter/Responses, `thinking.disable_supported` en Anthropic) y `:enabled` si no. Un `:disabled` no admitido o `:enabled` en un perfil que no reenvía reasoning → `ArgumentError`.
   - `:disabled` envía el control de apagado del catálogo (`reasoning_effort: none`, el tipo de thinking apagado de Anthropic) sin prometer cero thinking; lo que el proveedor devuelva se conserva. En Chat/OpenRouter exige temperature nil y limita max_tokens a 1..4096 (4096 por defecto); en OpenAI va como `max_completion_tokens` y en OpenRouter como `max_tokens`. Chat rechaza reasoning expuesto.
@@ -1326,7 +1326,18 @@ umbral antes de emitir la alerta. La entrega puede perderse tras un corte.
 
 **Invariantes y guards.**
 - Sobre obligatorio `{"arguments": obj}` con `additionalProperties: false`. Stock convierte los argumentos que no son un objeto en `{}`, y sin sobre una tool vacía se ejecutaría con datos perdidos.
-- El adapter valida solo el sobre, estructuralmente (`{"arguments": objeto}` y nada más), sobre JSON estricto sin claves duplicadas; un sobre o JSON inválido es fatal (R1.2). Cualquier `:error`/`"error"` no nil en `ToolCall.metadata` rechaza: fail-closed ante la pérdida upstream. El schema lógico y el nombre de la tool los valida el core, que devuelve un `:validation_error` corregible.
+- R1.2 exige un sobre JSON completo con una sola clave `"arguments"` cuyo
+  valor sea un objeto. En cada ruta de tools un sobre truncado, vacío,
+  ausente, con un valor no objeto o con `null` rechaza el lote antes de
+  cualquier efecto. Para una tool sin parámetros, `{"arguments": {}}` es válido.
+  Cualquier `:error` o `"error"` distinto de `nil` en `ToolCall.metadata`
+  también rechaza. El schema lógico y el nombre de la tool los valida el
+  core, que devuelve un `:validation_error` corregible.
+- El adapter comprueba la unicidad de claves sobre el JSON público que
+  entrega ReqLLM. Garantiza detectar duplicados del wire cuando stock
+  preserva el string original, hoy en Responses buffered. En las demás
+  rutas cualificadas stock normaliza los argumentos antes de exponerlos.
+  Las fixtures de ReqLLM 1.31.0 conservan la primera aparición. [Sobre de argumentos](../guides/models-and-limits.md#tool-argument-envelope)
 - Subset de schema: raíz object o boolean, sin `$ref`, `$defs`, `$id` ni anchors. Anidar un schema bajo `arguments` cambiaría la resolución de sus refs. En tools, el schema vacío `%{}` equivale a `true` dentro del objeto `arguments`.
 - El historial de tools exige el codec `exagent.arguments/1`. Nunca se envuelve historia antigua ni se adivina su versión: eso legitimaría llamadas inválidas.
 - El target, el modo y el routing de la continuación deben coincidir, salvo con `:portable`, que descarta reasoning, firmas y metadatos. Sin esta comprobación se reenviarían firmas a otro destino.
@@ -4267,6 +4278,29 @@ Reabrir uno exige una entrada en el registro de decisiones.
 
 ## 12. Registro de decisiones
 
+### 2026-11-28 — Sobre R1.2 y Bedrock InvokeModel (Q1, QA-w42 H1)
+
+- **Problema.** ReqLLM 1.31.0 convierte los argumentos en mapas en Chat,
+  Messages, Gemini y Responses SSE. El adaptador recibía un objeto válido
+  incluso si el wire repetía la clave `arguments` o una clave interior.
+- **Decisión.** Conservar la validación del sobre obligatorio, sus errores
+  fatales antes de efectos y el control de unicidad. El rechazo de
+  duplicados del wire se garantiza cuando stock conserva el original,
+  hoy en Responses buffered. Un segundo parser o un ReqLLM modificado
+  rompería la frontera del adaptador.
+- **Impacto y migración.** Bedrock Claude con tools en el catálogo usa
+  InvokeModel con el mismo alcance que Vertex Claude. Converse conserva el
+  rechazo por pérdida de IDs y propiedad. Para continuar un historial
+  Bedrock anterior, fijar `:text_v1`. Para iniciar un run con el perfil
+  nuevo y texto previo, usar `foreign_history: :portable`.
+  [Migración](../guides/migration.md#enable-tools-on-bedrock-claude)
+- **Evidencia.** La matriz de las 11 rutas Q1 y OpenAI Chat ejercita ambos
+  tipos de clave duplicada en buffered y SSE. Los sobres truncados se
+  rechazan también en un solo delta. Bedrock Claude Haiku 4.5 conserva IDs
+  paralelos, acepta el terminal de EventStream, reanuda en ETS y
+  PostgreSQL y pasa los siete checks de `mix exagent.qualify` en loopback.
+  G3 queda pendiente.
+
 ### 2026-11-27 — Estabilidad del recorrido de adopción (Q3)
 
 - **Decisión.** Las tres tareas de generación, las opciones de instalación
@@ -4314,11 +4348,13 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Problema y valor.** La selección anterior rechazaba tools y streaming
   en despliegues Azure y Vertex aun cuando sus módulos stock usaban los
   formatos de perfiles ya cualificados.
-- **Decisión.** Admitir las cuatro rutas con la autenticación stock y los
-  guards R1.2. Azure vincula el recurso y el deployment. Vertex vincula
-  proyecto y región. Ambas rutas guardan el ID de modelo que usa la API.
-  Bedrock conserva el rechazo porque InvokeModel buffered pierde evidencia
-  de un sobre duplicado.
+- **Decisión.** Admitir las cuatro rutas con la autenticación stock y el
+  sobre obligatorio R1.2. Azure vincula el recurso y el deployment. Vertex
+  vincula proyecto y región. Ambas rutas guardan el ID de modelo que usa
+  la API. Azure Responses buffered conserva el string de argumentos.
+  Las otras rutas del corte normalizan las claves duplicadas, igual que
+  Bedrock InvokeModel. La decisión de la ola 43 abre InvokeModel
+  tras la misma cualificación en loopback.
 - **Alternativas e impacto.** Una URL de gateway con el proveedor directo
   pierde la configuración y autenticación cloud. Un segundo decodificador
   del wire rompería la frontera con ReqLLM. Fijar `profile: :text_v1` permite
@@ -4374,7 +4410,8 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Decisión.** Resolver `:auto` por una tabla de proveedor y wire. Admitir
   Ollama, LM Studio, vLLM, Groq, DeepSeek, Mistral y xAI en `:chat_tools_v1`.
   El perfil solo admite reasoning desactivado y el modo de salida con tool
-  comparte el sobre R1.2. En DeepSeek se usa el control stock de thinking,
+  comparte el sobre obligatorio R1.2. Stock normaliza las claves duplicadas
+  en Chat buffered y SSE. En DeepSeek se usa el control stock de thinking,
   xAI recibe `max_completion_tokens` y Groq proyecta a texto el mapa que
   devuelve su decoder buffered. Cerebras queda en `:text_v1` porque stock
   elimina cotas del esquema envuelto.
@@ -4387,9 +4424,11 @@ Reabrir uno exige una entrada en el registro de decisiones.
   migración forman una sola unidad antes de 3.0.
 - **Evidencia.** `req_llm_chat_providers_test.exs` compara los cuerpos de
   stock grabados en HTTP y SSE, prueba dos llamadas con argumentos iguales
-  y rechazo sin efecto con sobre truncado o sin terminal. Ollama reanuda
-  una aprobación en ETS y PostgreSQL privado y Doctor distingue el perfil
-  de la cualificación del modelo. Queda pendiente la prueba con servicios
+  y rechazo sin efecto con sobre truncado o sin terminal. La matriz de la
+  ola 43 incluye SSE en un solo delta y comprueba la primera aparición de
+  claves duplicadas también en OpenAI Chat. Ollama reanuda una aprobación
+  en ETS y PostgreSQL privado y Doctor distingue el perfil de la
+  cualificación del modelo. Queda pendiente la prueba con servicios
   de inferencia reales. [Migración](../guides/migration.md#use-tools-on-more-chat-completions-providers)
 
 ### 2026-11-27 — Cualificación de endpoints desde Mix (Q5)
@@ -8617,7 +8656,7 @@ con el registro local vacío y pasa con las entradas del lock en caché.
 ### 2026-11-25 — Rechazo del perfil Bedrock Converse con tools
 
 - **Problema.** En Claude 3 Haiku, dos `toolUseId` distintos con nombre e input iguales aparecen como una sola llamada. El JSON con dos claves `arguments` llega como un sobre válido. Un bloque `server_tool_use` y su equivalente local dan la misma llamada pública, también al iniciar un bloque en ConverseStream.
-- **Decisión.** Mantener Bedrock en `:text_v1` y explicar el rechazo al definir tools. Una solicitud con tools, incluida la prevalidación C7, falla antes del transporte. El HTTP 400 con el mensaje de longitud documentado se clasifica como `:context_overflow`. Los ceros de input/output sin evidencia de presencia se exponen como desconocidos.
+- **Decisión.** Mantener Bedrock Converse en `:text_v1` y explicar el rechazo al definir tools. Una solicitud con tools, incluida la prevalidación C7, falla antes del transporte. El HTTP 400 con el mensaje de longitud documentado se clasifica como `:context_overflow`. Los ceros de input/output sin evidencia de presencia se exponen como desconocidos.
 - **Alternativas.** Limitar a una tool declarada no impide dos llamadas al mismo nombre. Un parser privado requeriría una segunda implementación del wire.
 - **Impacto y migración.** Los hosts deben admitir el motivo de longitud y métricas nil. El binding de texto conserva su valor nil. La habilitación de tools requiere resolver estas pérdidas upstream y probar región, ruta y modelo en C7.
 - **Evidencia.** `req_llm_bedrock_test.exs` ejercita solicitudes SigV4 con credenciales ficticias, una ida y vuelta de tool, las colisiones, los motivos terminales y los rechazos. Evaluación offline, pendiente de cualificación real.

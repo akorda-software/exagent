@@ -2,7 +2,7 @@ defmodule ExAgent.Models.ReqLLM.CloudRoute do
   @moduledoc false
 
   alias ExAgent.Message.Continuation
-  alias ReqLLM.Providers.Azure
+  alias ReqLLM.Providers.{AmazonBedrock, Azure}
 
   @azure_openai_prefixes ~w(gpt codex o1 o3 o4)
 
@@ -30,6 +30,17 @@ defmodule ExAgent.Models.ReqLLM.CloudRoute do
     end
   end
 
+  # The stock callback normalizes inference profile prefixes for family lookup.
+  def wire(%{provider: :amazon_bedrock, capabilities: %{tools: %{enabled: true}}} = resolved, _) do
+    if String.starts_with?(
+         AmazonBedrock.normalize_model_id(api_model(resolved)),
+         "anthropic.claude-"
+       ),
+       do: "anthropic_messages"
+  end
+
+  def wire(%{provider: :amazon_bedrock}, _), do: nil
+
   def wire(_, declared), do: declared
 
   defp azure_wire(resolved) do
@@ -51,6 +62,29 @@ defmodule ExAgent.Models.ReqLLM.CloudRoute do
   def azure_environment_key do
     Application.get_env(:req_llm, :azure_api_key) ||
       System.get_env("AZURE_OPENAI_API_KEY") || System.get_env("AZURE_API_KEY")
+  end
+
+  def bedrock_environment_key do
+    Application.get_env(:req_llm, :amazon_bedrock_api_key) ||
+      System.get_env("AWS_BEARER_TOKEN_BEDROCK")
+  end
+
+  def bedrock_invoke_route!(opts, resolved) do
+    region =
+      Keyword.get_lazy(opts, :region, fn -> System.get_env("AWS_REGION") || "us-east-1" end)
+
+    unless valid_region?(region), do: fail!({:invalid_option, :region})
+
+    api_model_id = api_model(resolved)
+    path_segment!(api_model_id, :model)
+
+    # Stock derives the transport URL. Keep the full runtime path as the identity.
+    %{
+      endpoint: "https://bedrock-runtime.#{region}.amazonaws.com/model/#{api_model_id}",
+      base_url: nil,
+      provider_options: [region: region, use_converse: false],
+      identity: nil
+    }
   end
 
   # Keep the resolved routing options and their persisted identity together so
@@ -107,8 +141,7 @@ defmodule ExAgent.Models.ReqLLM.CloudRoute do
     api_model_id = api_model(model)
     path_segment!(project, :project_id)
 
-    unless is_binary(region) and Regex.match?(~r/\A[a-z0-9][a-z0-9-]{0,62}\z/, region),
-      do: fail!({:invalid_option, :region})
+    unless valid_region?(region), do: fail!({:invalid_option, :region})
 
     path_segment!(api_model_id, :model)
 
@@ -124,6 +157,9 @@ defmodule ExAgent.Models.ReqLLM.CloudRoute do
 
   defp present(value) when is_binary(value) and value != "", do: value
   defp present(_), do: nil
+
+  defp valid_region?(region),
+    do: is_binary(region) and Regex.match?(~r/\A[a-z0-9][a-z0-9-]{0,62}\z/, region)
 
   defp path_segment!(value, key) do
     unless Continuation.route_segment?(value),

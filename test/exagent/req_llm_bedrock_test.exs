@@ -127,7 +127,7 @@ defmodule ExAgent.ReqLLMBedrockTest do
            ] = wire()["messages"]
   end
 
-  test "public calls lose a duplicate envelope key, a distinct ID and server ownership" do
+  test "Converse loses a duplicate envelope key, a distinct ID and server ownership" do
     block = call("id-1", %{"arguments" => %{}})
     valid = turn([block])
 
@@ -263,10 +263,10 @@ defmodule ExAgent.ReqLLMBedrockTest do
     assert response.usage.accounting["availability"]["output"] == "unavailable"
   end
 
-  test "ExAgent rejects Bedrock tools before transport, effect, stream or resume" do
+  test "ExAgent rejects Bedrock Converse tools before transport, effect, stream or resume" do
     model =
       Adapter.new(
-        model: @model,
+        model: "amazon_bedrock:amazon.nova-lite-v1:0",
         api_key: "fixture",
         http_options: [adapter: ReqTransport.bind(fn _ -> flunk("unexpected HTTP") end)]
       )
@@ -275,9 +275,11 @@ defmodule ExAgent.ReqLLMBedrockTest do
     assert model.profile == :text_v1
     refute Adapter.profile(model).supports_tools
 
-    assert_raise ArgumentError, ~r/Bedrock Converse.*envelope/, fn ->
-      ExAgent.new(model: model, tools: [tool])
-    end
+    assert_raise ArgumentError,
+                 ~r/Bedrock Converse.*merge parallel calls.*#amazon-bedrock-converse/,
+                 fn ->
+                   ExAgent.new(model: model, tools: [tool])
+                 end
 
     messages = [Message.new_request([%Message.Part.User{content: "go"}])]
     params = %ModelRequestParameters{function_tools: [tool]}

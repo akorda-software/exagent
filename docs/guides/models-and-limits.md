@@ -159,6 +159,7 @@ instance stores the result. An explicit `profile:` must equal that result or be
 | `:openai_responses_v1` | `:azure` with wire `openai_responses` | loopback qualified, pending G3 | yes | both |
 | `:anthropic_messages_v1` | `:anthropic` | yes | with catalogue `json.schema` | both |
 | `:anthropic_messages_v1` | `:google_vertex` with Claude Messages | loopback qualified, pending G3 | no | both |
+| `:anthropic_messages_v1` | `:amazon_bedrock` with Claude InvokeModel and catalogue tools | loopback qualified, pending G3 | no | both |
 | `:gemini_v1` | `:google` (Gemini API) | yes | no | both |
 | `:gemini_v1` | `:google_vertex` with Gemini generateContent | loopback qualified, pending G3 | no | both |
 | `:text_v1` | any other provider, or `:openai` without a wire | buffered text only | no | catalogue default |
@@ -194,6 +195,21 @@ entries and 120,000 characters of property names and enum strings. In a single
 enum of more than 250 entries, its strings may total up to 15,000 characters.
 Schemas beyond these limits use `strict: false` and retain local validation.
 [OpenAI Structured Outputs limits](https://developers.openai.com/api/docs/guides/structured-outputs#limitations-on-enum-size)
+
+### Tool argument envelope
+
+Every tool call must carry a complete JSON object whose only field is
+`"arguments"` and whose value is an object. For a tool with no parameters,
+send `{"arguments": {}}`. A truncated, empty, missing, non-object or null
+envelope rejects the whole batch before any tool runs.
+
+ExAgent rejects duplicate JSON keys when ReqLLM passes through the original
+argument string. In stock ReqLLM 1.31.0 this holds for buffered OpenAI and
+Azure Responses. Other qualified routes, including Responses over SSE,
+normalize arguments before handing them to ExAgent. The loopback fixtures
+show stock keeping the first occurrence of each duplicate key on those
+routes. Use buffered Responses if your application requires duplicate-key
+rejection at the wire boundary.
 
 What a profile can never do fails in `ExAgent.new/1` with an `ArgumentError`
 naming the model and profile, for example
@@ -245,19 +261,31 @@ Azure Chat and Responses and Vertex Gemini and Claude have loopback
 evidence for all seven cases. Live G3 qualification is pending.
 [Qualification checks](troubleshooting.md#qualify-a-model-endpoint)
 
+### Amazon Bedrock InvokeModel
+
+Claude models with catalogue tool support select `:anthropic_messages_v1`.
+Set `AWS_BEARER_TOKEN_BEDROCK` for the one-line form or pass a Bedrock API key
+as `api_key:` on a `Models.ReqLLM` instance. The region comes from
+`provider_options: [region: region]` or `AWS_REGION`, with `"us-east-1"` as
+the default. The runtime host, region and API model ID bind the history
+and persisted approvals. Use `:tool` or `:prompted` for typed output.
+Model-request retry keys are rejected because the stock streaming transport
+omits the retry header.
+
+Run `mix exagent.qualify --model amazon_bedrock:<catalogue-id>` with the
+configured region. Claude Haiku 4.5 passed all seven checks in loopback,
+including AWS EventStream tool calls. Approval and resume also passed on
+ETS and PostgreSQL. Stock keeps the first occurrence of a duplicate
+argument key in both modes. Real endpoint qualification is pending.
+[Tool argument envelope](#tool-argument-envelope)
+
 ### Amazon Bedrock Converse
 
-Bedrock resolves to `:text_v1`. ExAgent rejects function and output tools at
-agent construction. The offline candidate was Claude 3 Haiku on the regional
-`/model/{modelId}/converse` route, using stock ReqLLM 1.31.0 and SigV4. A single
-enveloped request and result kept their ID. Two calls with distinct IDs and
-identical arguments became one call. A duplicated `arguments` key became a
-valid-looking envelope, and the `server_tool_use` marker disappeared from both
-buffered responses and stream chunks. The native Anthropic `InvokeModel` and
-`InvokeModelWithResponseStream` routes preserved both IDs in loopback. In
-buffered `InvokeModel`, two `arguments` keys with different values produced
-the same public call as a valid envelope with only one value. The lost
-evidence keeps Bedrock tools and durable tool approval disabled.
+Converse models use `:text_v1`. ExAgent rejects tool requests before
+transport. Stock ReqLLM 1.31.0 merged two calls with distinct IDs
+and identical arguments on `/model/{modelId}/converse`. It also dropped the
+`server_tool_use` marker from buffered responses and stream chunks. The
+loopback fixture used Claude 3 Haiku and SigV4.
 [AWS tool use block](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ToolUseBlock.html)
 
 ## Choose the reasoning mode

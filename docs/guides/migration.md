@@ -3413,6 +3413,15 @@ the same destination and supply current credentials through the host
 adapter or provider configuration. Use `auth_token:` or stock ADC for
 Vertex tools. [Azure, Vertex and Bedrock](models-and-limits.md#azure-vertex-bedrock)
 
+### Enable tools on Bedrock Claude
+
+`:auto` selects InvokeModel with `:anthropic_messages_v1` for Bedrock Claude
+models that declare tool capability. Configure a Bedrock API key and region.
+New approvals bind the regional runtime and API model ID. Pin
+`profile: :text_v1` to keep using an existing Bedrock text history. To start
+a run on InvokeModel with that history, set `foreign_history: :portable`.
+[Bedrock setup](models-and-limits.md#amazon-bedrock-invokemodel)
+
 ### Recover a queued cancellation by its admission key
 
 Keep the original key when you need to recover a queued turn after losing its

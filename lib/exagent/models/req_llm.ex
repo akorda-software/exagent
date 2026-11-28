@@ -21,12 +21,13 @@ defmodule ExAgent.Models.ReqLLM do
   `ReqLLM.Keys` (the `:api_key` option, then `config :req_llm`, then the
   provider's environment variable such as `ANTHROPIC_API_KEY`). The key is never
   stored in the struct, the continuation binding or a snapshot. An instance built
-  with `new/1` never reads the environment: pass `:api_key`, or Anthropic's
-  `:auth_token` (an OAuth bearer that takes precedence over `:api_key`). A
+  with `new/1` takes an explicit `:api_key` or Anthropic `:auth_token`
+  (an OAuth bearer that takes precedence over `:api_key`). A
   missing required key fails with `:missing_credentials` before IO. Stock
   Ollama Chat Completions is credential-free. Azure OpenAI also reads
   `AZURE_OPENAI_API_KEY` and `AZURE_OPENAI_BASE_URL`. Vertex uses stock ADC or
   the host's provider configuration and accepts an explicit `:auth_token`.
+  The one-line form for Bedrock InvokeModel reads `AWS_BEARER_TOKEN_BEDROCK`.
 
   ## Profiles
 
@@ -43,13 +44,14 @@ defmodule ExAgent.Models.ReqLLM do
   | `:openai_responses_v1` | `:openai` or Azure OpenAI, wire `openai_responses` | yes | yes | both |
   | `:anthropic_messages_v1` | `:anthropic` | yes | with catalogue `json.schema` | both |
   | `:anthropic_messages_v1` | `:google_vertex` Claude | yes | no | both |
+  | `:anthropic_messages_v1` | `:amazon_bedrock` Claude on InvokeModel with catalogue tools | yes | no | both |
   | `:gemini_v1` | `:google` or `:google_vertex` Gemini | yes | no | both |
   | `:text_v1` | any other provider, or `:openai` without wire | buffered text only | no | catalogue default |
 
-  Amazon Bedrock resolves to `:text_v1`. On the Converse route, stock ReqLLM
-  1.31.0 can merge distinct tool calls and discard their execution ownership.
-  Buffered native InvokeModel drops duplicate argument keys. ExAgent rejects
-  Bedrock tools at definition time.
+  Claude on Bedrock uses InvokeModel with a Bedrock API key and a region from
+  `provider_options: [region: ...]` or `AWS_REGION`. Bedrock Converse stays on
+  `:text_v1` because stock ReqLLM can merge distinct tool calls and discard
+  execution ownership.
 
   Cerebras resolves to `:text_v1` because stock rewrites constraints
   inside the wrapped argument schema.
@@ -68,7 +70,11 @@ defmodule ExAgent.Models.ReqLLM do
   OpenAI strict mode: every object property required, no other properties, and
   only `type`, `properties`, `required`, `additionalProperties`, `items`,
   `anyOf`, `enum`, `minItems`/`maxItems`, numeric bounds, `pattern`,
-  `description` and `title`. The envelope is validated either way.
+  `description` and `title`. In both cases, the arguments must be a complete
+  JSON object containing only the `"arguments"` object before a call can run.
+  Duplicate keys can be rejected when stock passes through the original
+  argument string, currently on buffered Responses. Stock normalizes
+  arguments on other tool routes before ExAgent can check for duplicates.
 
   ## Reasoning
 
@@ -284,6 +290,7 @@ defmodule ExAgent.Models.ReqLLM do
         "openai_responses" => :openai_responses_v1
       }),
     google_vertex: %{"gemini" => :gemini_v1, "anthropic_messages" => :anthropic_messages_v1},
+    amazon_bedrock: %{"anthropic_messages" => :anthropic_messages_v1},
     ollama: @openai_chat_wires,
     lmstudio: @openai_chat_wires,
     vllm: @openai_chat_wires,
@@ -753,10 +760,10 @@ defmodule ExAgent.Models.ReqLLM do
     {:ok, resolved} = Backend.model(model.model)
     name = "#{label(resolved)} (profile #{inspect(model.profile)})"
 
-    if tools? and resolved.provider == :amazon_bedrock do
+    if tools? and resolved.provider == :amazon_bedrock and model.profile == :text_v1 do
       raise ArgumentError,
-            "#{name} does not support tools: stock ReqLLM loses Bedrock Converse and " <>
-              "native InvokeModel argument envelope evidence. " <>
+            "#{name} does not support tools: stock Bedrock Converse can merge parallel calls " <>
+              "and lose execution ownership. Tools require Claude on InvokeModel. " <>
               "See https://hexdocs.pm/exagent/models-and-limits.html#amazon-bedrock-converse"
     end
 
@@ -875,7 +882,7 @@ defmodule ExAgent.Models.ReqLLM do
        "adapter" => "req_llm",
        "provider" => to_string(resolved.provider),
        "model" => resolved.id,
-       "endpoint" => route.base_url,
+       "endpoint" => route.base_url || route.endpoint,
        "profile" => to_string(model.profile),
        "reasoning_mode" => to_string(model.reasoning_mode),
        "reasoning_effort" => model.reasoning_effort,
@@ -1069,6 +1076,15 @@ defmodule ExAgent.Models.ReqLLM do
   catch
     {:req_llm_adapter, %RequestError{} = error} -> {:error, error}
     {:req_llm_adapter, reason} -> {:error, %RequestError{provider: :req_llm, reason: reason}}
+  end
+
+  defp request_route!(
+         %{profile: :anthropic_messages_v1} = model,
+         %{provider: :amazon_bedrock} = resolved
+       ) do
+    if model.base_url, do: fail!({:unsupported_options, :base_url})
+    validate_options!(model, resolved, nil)
+    CloudRoute.bedrock_invoke_route!(model.provider_options, resolved)
   end
 
   defp request_route!(model, resolved) do
@@ -1482,6 +1498,16 @@ defmodule ExAgent.Models.ReqLLM do
     end
   end
 
+  defp credential!(
+         %{credentials: :environment, profile: :anthropic_messages_v1},
+         %{provider: :amazon_bedrock}
+       ) do
+    case CloudRoute.bedrock_environment_key() do
+      key when is_binary(key) and key != "" -> {:api_key, key}
+      _ -> missing_environment_key!("AWS_BEARER_TOKEN_BEDROCK")
+    end
+  end
+
   defp credential!(%{credentials: :environment, api_key: nil, auth_token: nil}, resolved) do
     found =
       try do
@@ -1559,6 +1585,12 @@ defmodule ExAgent.Models.ReqLLM do
   defp allowed_provider_options(%{profile: profile}, %{provider: :google_vertex})
        when profile in [:gemini_v1, :anthropic_messages_v1],
        do: [:project_id, :region]
+
+  defp allowed_provider_options(
+         %{profile: :anthropic_messages_v1},
+         %{provider: :amazon_bedrock}
+       ),
+       do: [:region]
 
   defp allowed_provider_options(%{profile: :openrouter_chat_tools_v1}, _),
     do: [:openrouter_provider, :app_title, :app_referer]
@@ -2003,9 +2035,10 @@ defmodule ExAgent.Models.ReqLLM do
         http
 
       key ->
-        # Stock Vertex drops custom streaming headers. Preflight does not
-        # select a transport, so it cannot promise to send a retry key.
-        unless resolved.provider != :google_vertex and tools_supported?(model, resolved) and
+        # The stock regional transports drop custom streaming headers.
+        # Preflight does not select a transport, so either could drop the retry key.
+        unless resolved.provider not in [:google_vertex, :amazon_bedrock] and
+                 tools_supported?(model, resolved) and
                  ExAgent.Continuation.Retry.key?(key),
                do: fail!({:unsupported, :idempotency_transport})
 
