@@ -13,7 +13,7 @@ def deps do
 end
 ```
 
-Until 3.0.0 is on Hex, or to develop against a source checkout, use
+To develop against a source checkout, use
 `{:exagent, path: "../exAgent"}` with the clone beside your application.
 
 Run `mix deps.get`, then `iex -S mix` in your application. The supported runtime
@@ -44,34 +44,39 @@ supervisors, see [Inspect an installation](troubleshooting.md#inspect-an-install
 
 ### Try local release candidates together
 
-From a test Phoenix app with Igniter, extract each Hex TAR's
-`contents.tar.gz` into a separate directory. Set `CANDIDATES` to the
-directory containing the TARs and use their exact filenames.
+Install ExAgent 3.0 from Hex and try the candidate dashboard, Ash and Kino
+packages locally while their separate releases are pending. From a test app,
+set `CANDIDATES` to the directory containing the three 0.1.0 Hex TARs and
+extract each package into its own directory.
 
 ```sh
-mkdir -p vendor/exagent vendor/exagent_dashboard vendor/exagent_ash
-tar -xOf "$CANDIDATES/exagent-3.0.0.tar" contents.tar.gz | tar -xzf - -C vendor/exagent
+mkdir -p vendor/exagent_dashboard vendor/exagent_ash vendor/kino_exagent
 tar -xOf "$CANDIDATES/exagent_dashboard-0.1.0.tar" contents.tar.gz | tar -xzf - -C vendor/exagent_dashboard
 tar -xOf "$CANDIDATES/exagent_ash-0.1.0.tar" contents.tar.gz | tar -xzf - -C vendor/exagent_ash
-mix igniter.install exagent@path:vendor/exagent --chat --yes
+tar -xOf "$CANDIDATES/kino_exagent-0.1.0.tar" contents.tar.gz | tar -xzf - -C vendor/kino_exagent
 ```
 
-Set `override: true` on the local core in `mix.exs`. That makes the
-companions' transitive `:exagent` dependency use the same candidate. Add the
-local dashboard and Ash entries to the host's dependency list.
+Add the core and the companion entries you want to the host's `deps/0`.
 
 ```elixir
-{:exagent, path: "vendor/exagent", override: true},
-{:exagent_dashboard, path: "vendor/exagent_dashboard"},
-{:exagent_ash, path: "vendor/exagent_ash"}
+[
+  {:exagent, "~> 3.0.0"},
+  {:exagent_dashboard, path: "vendor/exagent_dashboard"},
+  {:exagent_ash, path: "vendor/exagent_ash"},
+  {:kino_exagent, path: "vendor/kino_exagent"}
+]
 ```
 
-Use `phoenix_live_dashboard ~> 0.9` in the host if it declares that dependency.
-Run `mix deps.get` and check the three paths with `mix deps`. In an Ash
-app, run `mix igniter.install exagent_ash@path:vendor/exagent_ash --yes`
-to apply its installer. Keep the `@path:` qualifier when rerunning a local
-installer. `mix igniter.install exagent --chat --yes` resolves the published
-Hex version and can replace the local dependency.
+Dashboard requires `phoenix_live_dashboard` `~> 0.8.7 or ~> 0.9`.
+Run `mix deps.get` and check the core's Hex version and the companion paths
+with `mix deps`. In an Ash app, use
+`mix igniter.install exagent_ash@path:vendor/exagent_ash --yes` to apply the
+local installer. In Livebook, pass the core and Kino entries to `Mix.install/2`
+using the absolute path to the unpacked Kino package on the notebook runtime.
+
+To use a companion directory from a source checkout, set its corresponding
+`EXAGENT_DASHBOARD_HEX=1`, `EXAGENT_ASH_HEX=1` or `EXAGENT_KINO_HEX=1`
+environment variable for Mix so the companion also resolves the core from Hex.
 
 ## Run your first agent
 

@@ -19,8 +19,9 @@ approval across restarts. Start with one function call; every other layer is opt
 - Delegation, shared-state sessions and durable workflows (candidate).
 - Agent Skills, MCP tools, `:telemetry` and optional OpenTelemetry.
 - Recorded model fixtures and `mix exagent.eval` gates for evaluations in CI.
-- Stock ReqLLM with qualified profiles for OpenAI, Anthropic, OpenRouter and
-  Google Gemini, plus a deterministic model for offline tests.
+- Stock ReqLLM with live-tested profiles for OpenAI, Anthropic, OpenRouter and
+  Google Gemini, plus loopback-tested Chat Completions routes including Ollama
+  and vLLM.
   [Supported provider profiles](docs/guides/support.md) · [ReqLLM](https://hex.pm/packages/req_llm)
 
 ## Installation
@@ -31,10 +32,9 @@ def deps do
 end
 ```
 
-Until 3.0.0 is on Hex, use `{:exagent, path: "../exAgent"}`. Runtime targets are
-Elixir 1.18 / OTP 28 and Elixir 1.20 / OTP 29; a run needs no database.
-[Getting started](docs/guides/getting-started.md) covers credentials and `.env`
-loading; [Supported features and limits](docs/guides/support.md) lists tested combinations.
+Verified runtimes are Elixir 1.18.4 / OTP 28 and Elixir 1.20.0 / OTP 29.
+A run needs no database.
+[Credentials and `.env` loading](docs/guides/getting-started.md)
 
 ### Sync coding-agent guidance
 

@@ -1,47 +1,42 @@
 # Support and release status
 
-This checkout targets **ExAgent 3.0.0**, which is in development and not
-published. The latest published release is
-[2.3.0](https://hex.pm/packages/exagent/2.3.0)
-([HexDocs](https://hexdocs.pm/exagent/2.3.0/)). What each published version
-supports is described in its versioned documentation and in the
-[changelog](changelog.md).
+ExAgent 3.0.0 introduces explicit API stability tiers and a unified
+PostgreSQL migration. See the [changelog](changelog.md) for the changes and
+the [2.x upgrade guide](guides/migration.md#upgrade-from-2x-to-30) before
+switching writers.
 
-## 3.0.0 in development
+## 3.0.0 verification
 
-3.0.0 is the window to fix 2.x contracts before stabilizing them. The plan,
-its order and each unit's state are in the [roadmap](development/roadmap.md).
-Until the release gates pass, `main` makes no support promise beyond 2.3.0.
-
-- **Candidate contracts and migration:** see the grouped [release notes](changelog.md)
-  and [2.x upgrade guide](guides/migration.md#upgrade-from-2x-to-30).
-- **Reviewed base (2026-11-24):** 2,532 offline tests, 73 excluded, with
-  strict docs, links, package identity and isolation checked, after a final
-  independent review. The package installs and passes its smoke cases in four
-  clean consumer graphs, and the generated Phoenix chat passes eight consumer
-  tests with Models.Test and PostgreSQL 17.4. The approval demo covers editing,
-  denial with a message and a deferred result after restart. See the
-  [roadmap](development/roadmap.md) for the separate G3 and G4 gates.
-- **Companion package:** candidate `exagent_dashboard` 0.1.0 is read-only
-  by default. The run inspector shows delegated Frame3 pauses. Hosts can
-  authorize forking saved turns and capturing supported root-only C7 runs
-  for Eval. The inspector tests run on ETS and PostgreSQL against this core
-  and from both Hex TARs. Publication is pending.
-- **Latest real acceptance (G3, 2026-11-24):** the ChatApp consumer passed its
-  35 scenarios against the OpenAI API with `openai:gpt-6-luna`
-  (`:openai_responses_v1`) and 34 against the Anthropic API with
-  `anthropic:claude-haiku-5-5`. Native JSON output (08) does not apply to
-  Anthropic; `prompt_cache` (33) passed once Anthropic caching was added.
-  `real_providers_test.exs` passed 25 of 25 on both direct APIs. On OpenRouter, `:chat_tools_v1` with `openai/gpt-6-luna`
-  passed its three qualification cases and `:openrouter_chat_tools_v1` passed
-  the five selected integration cases on two models. MCP stdio passed against
-  two official third-party servers in a network-less sandbox and against the
-  official Python SDK.
+- **Runtime and test suites.** Elixir 1.18.4 / OTP 28 and Elixir 1.20.0 /
+  OTP 29 each passed 4,381 offline and 427 PostgreSQL tests in the runtime
+  matrix. Later Elixir 1.20.0 / OTP 29 runs passed 4,400+ offline and 430+
+  PostgreSQL tests. Dialyzer passed in all four Mix projects.
+- **Six-hour PostgreSQL soak.** The generated chat, jobs and approvals
+  workload ran 5,654 cases with 254 injected faults and zero duplicate
+  effects. The gate exited 1 because one VM's startup memory grew at
+  1.010 MiB/min against a 1 MiB/min threshold.
+  [Soak evidence](development/roadmap.md#estado)
+- **Live acceptance (G3).** Selected OpenAI Responses, Anthropic Messages,
+  Gemini and OpenRouter profiles were exercised against their APIs. MCP
+  interoperability was exercised with third-party stdio servers and the
+  official Python SDK. [Acceptance evidence](development/roadmap.md#estado)
+- **Loopback profiles.** Azure OpenAI, Vertex AI, Bedrock Claude InvokeModel,
+  Groq, DeepSeek, Mistral and xAI have HTTP and streaming loopback evidence.
+  Ollama, LM Studio and vLLM also have loopback coverage.
+  [Supported features and limits](guides/support.md#select-the-capability-you-need)
+- **Live local model (P1).** Inkling-2-Mini on llama.cpp via the vLLM route
+  recorded 200/200 valid tool envelopes and successful single-tool round
+  trips. The exact-answer check scored 0/200 and `mix exagent.qualify`
+  passed 3/7 cases. [Local models](guides/models-and-limits.md#local-models)
+- **Companion releases.** `exagent_dashboard`, `exagent_ash` and `kino_exagent`
+  are 0.1.0 candidates pending independent publication.
+  [Try the companion packages](guides/getting-started.md#try-local-release-candidates-together)
 
 ## Published releases
 
 | Version | Date | Kind |
 |---|---|---|
+| [3.0.0](https://hex.pm/packages/exagent/3.0.0) | 2026-11-28 | Major release with durable OTP execution and API stability tiers |
 | [2.3.0](https://hex.pm/packages/exagent/2.3.0) | 2026-11-17 | Features: memory, jobs, reviewers, tool controls, evals |
 | [2.2.4](https://hex.pm/packages/exagent/2.2.4) | 2026-11-16 | Dependency security and catalogue updates |
 | [2.2.3](https://hex.pm/packages/exagent/2.2.3) | 2026-10-28 | Dependency refresh |
