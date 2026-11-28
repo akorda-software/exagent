@@ -29,7 +29,9 @@ permanece apagada. Los demás casos siguen entrando durante la inyección.
 El libro se sincroniza a disco desde un proceso fuera de las VMs y del
 PostgreSQL sometido a fallos. Registra planes, revisiones, invocaciones y
 efectos por referencia sintética y clave C7. La conciliación sólo consulta
-el libro. Un efecto esperado puede faltar si C7 conserva una escritura
+el libro. Una revisión prevista que queda sin confirmación falla el gate
+de carga. El auditor exige el efecto tras una aprobación confirmada.
+Ese efecto puede faltar si C7 conserva una escritura
 incierta con la misma clave y el libro registra su revisión. Una escritura
 duplicada por referencia o un reingreso al callback falla el gate aunque
 cambie la clave. Las decisiones denegadas deben producir cero efectos.

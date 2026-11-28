@@ -9,6 +9,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- Supervised recovery with `:on_ready` can deliver an initial Frame3
+  conversation revision when the request committed and its first claim
+  was interrupted. `Server.resume/3` verifies that revision and acquires a
+  new claim before executing. Existing recovery callbacks can authorize it
+  through `:resume` and schedule the same exact reference.
+  [Failed saves and recovery](guides/durability-and-approvals.md#handle-a-failed-save)
+
 - PostgreSQL installations and 2.x upgrades use unified migration 1.
   `Store.Postgres.migrate/1` and `migrate/2` replay legacy host migrations.
   Doctor's `--check-store` detects missing recovery and timer indexes on empty

@@ -205,6 +205,10 @@ state-change function again.
 A C7 Server can resume a newer exact ready revision of the same run
 when the Store has fenced the Writer attempt behind the pending checkpoint.
 The owner restores the confirmed journal and uses its recorded outcomes.
+If the initial request commit or first claim lost its acknowledgement, pass
+the exact ready revision to `Server.resume/3`. The owner verifies the
+initial save receipt or the claim's journal position before acquiring a
+fresh claim.
 
 For a C7 PostgreSQL checkpoint with cause `{:store_migration_required, 4}`,
 apply unified migration 1 and rebuild existing run headers before calling
@@ -1147,7 +1151,8 @@ also supply confirmed model evidence.
 
 Set `:on_ready` to schedule conversation resumes. On a later pass Recovery
 can find a ready revision produced by recovery, reconciliation, an
-authorized linked retry or an elapsed timer. It calls the host authorizer
+authorized linked retry or an elapsed timer. It also finds a committed
+initial Frame3 agent request before its first claim. It calls the host authorizer
 with `:resume` before passing the exact reference to `:on_ready`. Return `:ok`
 after confirming delivery, `:leave` for operator review, or an error to
 report an unconfirmed wake. The reference can be delivered again after a

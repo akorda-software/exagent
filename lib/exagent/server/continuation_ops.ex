@@ -4,7 +4,7 @@ defmodule ExAgent.Server.ContinuationOps do
   import ExAgent.RuntimeIdentity, only: [generate_id: 1]
 
   alias ExAgent.{Catalog, Event, Store}
-  alias ExAgent.Continuation.{Checkpoint, Record, RunHeader, ToolEvidence}
+  alias ExAgent.Continuation.{Checkpoint, Record, RunHeader, ToolEvidence, Transition}
   alias ExAgent.Continuation.Frame.Tree
   alias ExAgent.Message.Usage
 
@@ -225,6 +225,36 @@ defmodule ExAgent.Server.ContinuationOps do
     with :ok <- Request.approve_admission(state, opts), do: fenced_record(state, reference)
   end
 
+  defp resumable_record(
+         %{
+           current: nil,
+           continuation_abort: nil,
+           continuation_checkpoint: %{
+             "expected_revision" => expected,
+             "command" =>
+               %{
+                 "actor_id" => "exagent-runtime",
+                 "record_id" => lifetime,
+                 "operation" => operation
+               } = command
+           }
+         } = state,
+         %{record_id: lifetime} = reference,
+         opts
+       )
+       when operation in ["create", "start", "claim"] do
+    with :ok <- Request.approve_admission(state, opts),
+         {:ok, record} <- Record.load_resume_record(state.store, state.agent_id, reference),
+         %{"state" => "ready"} = execution <- record["execution"],
+         false <- Record.unresolved?(execution),
+         true <- confirmed_admission?(state, record, expected, command) do
+      adopt_ready(state, record)
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :checkpoint_pending}
+    end
+  end
+
   # Recovery can advance a journal while the owner is holding a failed Writer
   # command. A newer ready revision with a retired fence proves that the old
   # command cannot still mutate the journal. Reset and abort keep their exact
@@ -250,10 +280,8 @@ defmodule ExAgent.Server.ContinuationOps do
     with :ok <- Request.approve_admission(state, opts),
          {:ok, record} <- Record.load_resume_record(state.store, state.agent_id, reference),
          %{"state" => "ready", "fence" => current_fence} when current_fence > fence <-
-           record["execution"],
-         %{status: :paused} = restored <- state_from_record(state, record) do
-      {:ok, record,
-       %{restored | continuation_checkpoint: nil, continuation_checkpoint_error: nil}}
+           record["execution"] do
+      adopt_ready(state, record)
     else
       {:error, _} = error -> error
       _ -> {:error, :checkpoint_pending}
@@ -261,6 +289,49 @@ defmodule ExAgent.Server.ContinuationOps do
   end
 
   defp resumable_record(_state, _reference, _opts), do: {:error, :checkpoint_pending}
+
+  defp confirmed_admission?(
+         %{continuation_reference: %{run_id: run, revision: expected}},
+         %{"revision" => revision, "execution" => %{"run_id" => run}} = record,
+         expected,
+         %{"operation" => "claim"}
+       )
+       when is_integer(expected) do
+    # A later revision fences the old CAS. At the initial revision the two
+    # claim commands compete for that same CAS, and only a confirmed claim
+    # can authorize any execution.
+    revision > expected or
+      (revision == expected and Record.initial_request_receipt(record) != nil)
+  end
+
+  defp confirmed_admission?(
+         state,
+         %{"execution" => %{"run_id" => run}, "receipts" => receipts},
+         expected,
+         %{"operation" => operation, "operation_id" => operation_id} = command
+       )
+       when operation in ["create", "start"] do
+    with %{"run_id" => ^run, "operation" => ^operation, "digest" => digest} <-
+           receipts[operation_id] do
+      Transition.digest({state.store.namespace, :agent, state.agent_id}, expected, command) ==
+        {:ok, digest}
+    else
+      _ -> false
+    end
+  end
+
+  defp confirmed_admission?(_, _, _, _), do: false
+
+  defp adopt_ready(state, record) do
+    case state_from_record(state, record) do
+      %{status: :paused} = restored ->
+        {:ok, record,
+         %{restored | continuation_checkpoint: nil, continuation_checkpoint_error: nil}}
+
+      _ ->
+        {:error, :checkpoint_pending}
+    end
+  end
 
   defp prepare_owned_resume(state, record, reference, opts) do
     %{continuation_config: config, catalog: catalog} = state

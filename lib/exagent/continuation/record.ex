@@ -134,6 +134,48 @@ defmodule ExAgent.Continuation.Record do
       else: {:error, {:continuation_not_ready, RunHeader.stored_status(state)}}
   end
 
+  # The initial frame is durable before the first claim can admit effects.
+  def initial_request_receipt(
+        %{
+          "record_version" => 1,
+          "revision" => revision,
+          "receipts" => receipts,
+          "execution" => %{
+            "state" => "ready",
+            "run_id" => run,
+            "attempt_id" => nil,
+            "effects" => effects,
+            "progress" => %{
+              "runtime" => %{
+                "frame_version" => 3,
+                "cursor" => "request",
+                "run_step" => 0,
+                "model_request_id" => nil
+              }
+            }
+          }
+        } = record
+      )
+      when map_size(effects) == 0 do
+    unless JobAdmission.job?(record) do
+      Enum.find(receipts, fn {_, receipt} ->
+        match?(
+          %{
+            "revision" => ^revision,
+            "run_id" => ^run,
+            "actor_id" => "exagent-runtime",
+            "state" => "ready",
+            "operation" => operation
+          }
+          when operation in ["create", "start"],
+          receipt
+        )
+      end)
+    end
+  end
+
+  def initial_request_receipt(_), do: nil
+
   def cancellation_evidence(%{"execution" => %{"run_id" => run, "state" => status}} = record)
       when status in ["cancelled", "uncertain"] do
     operations =

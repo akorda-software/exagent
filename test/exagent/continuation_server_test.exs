@@ -548,6 +548,171 @@ defmodule ExAgent.ContinuationServerTest do
     refute_received :effect
   end
 
+  for {backend, initial, operation, failure} <- [
+        {:ets, "create", "claim", :reject_save},
+        {:ets, "start", "claim", :reject_save},
+        {:postgres, "create", "claim", :reject_save},
+        {:ets, "create", "create", :lose_ack},
+        {:ets, "start", "start", :lose_ack},
+        {:ets, "create", "claim", :lose_ack}
+      ] do
+    if backend == :postgres, do: @tag(:postgres)
+    reason = if failure == :reject_save, do: :save_failed, else: :ack_lost
+    committed_claim? = operation == "claim" and failure == :lose_ack
+
+    test "recovery resumes a committed initial frame (#{backend}, #{initial}, #{operation} #{failure})",
+         %{store: ets} do
+      alias ExAgent.{Conversations, TestRepo}
+      alias ExAgent.Continuation.Recovery
+
+      store =
+        if unquote(backend) == :postgres do
+          table = "initial_ready_#{System.unique_integer([:positive])}"
+          :ok = Store.Postgres.migrate(TestRepo, table)
+          on_exit(fn -> TestRepo.query!("DROP TABLE #{table}") end)
+          {Store.Postgres, {TestRepo, table: table}}
+        else
+          ets
+        end
+
+      test = self()
+      initial = unquote(initial)
+      operation = unquote(operation)
+      failure = unquote(failure)
+      reason = unquote(reason)
+      namespace = "server-c7"
+      id = "interrupted-claim"
+      key = {namespace, id}
+      scoped = Store.scoped(store, namespace)
+      control = start_supervised!({Agent, fn -> %{owner: test, block: nil} end})
+      child = agent(test)
+      [tool] = child.tools
+      child = %{child | tools: [%{tool | effect: :write, requires_approval: true}]}
+
+      delegate =
+        ExAgent.Coordination.delegation_tool(child,
+          name: "delegate",
+          continuation: Map.take(config(), [:definition, :policy, :model_ref, :model_codec])
+        )
+
+      call = %Part.ToolCall{
+        tool_name: "delegate",
+        tool_call_id: "delegate",
+        args: %{"prompt" => "child task"}
+      }
+
+      script = [{:tool_calls, [call]}, "parent done"]
+      script = if initial == "start", do: ["first turn" | script], else: script
+      root = ExAgent.new(model: %ExAgent.Models.Test{script: script}, tools: [delegate])
+      manager = __MODULE__.Chats
+
+      opts = [
+        agent: root,
+        store: {DeferredCommitStore, {store, control}},
+        continuation: %{
+          config()
+          | durability: Store.capabilities(store).durability,
+            active_time_limit_ms: nil
+        }
+      ]
+
+      start_supervised!({Conversations, name: manager, server: fn _ -> opts end, partitions: 1})
+      assert {:ok, owner} = Conversations.ensure(manager, key)
+
+      if initial == "start" do
+        assert {:ok, %{output: "first turn"}} = Server.chat(owner, "setup")
+      end
+
+      Agent.update(control, &%{&1 | block: operation})
+      caller = Task.async(fn -> Server.chat(owner, "interrupted turn") end)
+      assert_receive {:deferred_commit, ^operation, connection, _}, 1_000
+      send(connection, failure)
+
+      assert {:error, %ExAgent.RunError{reason: {:continuation_checkpoint_failed, ^reason}}} =
+               Task.await(caller)
+
+      latest =
+        if unquote(committed_claim?) do
+          assert {:ok, %{status: :claimed, effects: [], lease_until: until_ms} = claim} =
+                   Continuation.get(scoped, id)
+
+          :sys.replace_state(elem(store, 1), fn {table, headers, _clock} ->
+            {table, headers, fn -> until_ms + 1 end}
+          end)
+
+          assert {:ok, %{status: :ready}} =
+                   Continuation.recover(scoped, id,
+                     revision: claim.revision,
+                     record_id: claim.record_id,
+                     operation_id: "expired-unacknowledged-claim",
+                     actor: :system,
+                     authorize: fn :system, :recover, _ -> {:ok, "system"} end
+                   )
+
+          "recover"
+        else
+          initial
+        end
+
+      assert {:ok, %{status: :ready, effects: [], lease_until: nil, continuation: ref, record: r}} =
+               Continuation.get(scoped, id, diagnostics: true)
+
+      assert [%{"operation" => ^latest}] =
+               Enum.filter(Map.values(r["receipts"]), &(&1["revision"] == ref.revision))
+
+      assert {:ok, []} = Continuation.pending(scoped, id)
+      refute_received {:model, _}
+      refute_received :effect
+
+      recovery =
+        start_supervised!(
+          {Recovery,
+           store: scoped,
+           actor: :system,
+           authorize: fn :system, :resume, %{id: ^id, revision: revision}
+                         when revision == ref.revision ->
+             {:ok, "system"}
+           end,
+           on_ready: fn %{kind: :agent, continuation: reference} ->
+             send(test, {:resume_requested, reference})
+             :ok
+           end,
+           interval_ms: 60_000}
+        )
+
+      assert {:ok, %{woken: 1}} = Recovery.sweep(recovery)
+      assert_received {:resume_requested, ^ref}
+
+      resume = fn reference ->
+        Conversations.call(manager, key, &Server.resume(&1, reference), create: false)
+      end
+
+      assert {:error, :continuation_conflict} = resume.(%{ref | revision: ref.revision + 1})
+      assert {:ok, %{status: :paused}} = resume.(ref)
+      assert_received {:model, 0}
+      refute_received :effect
+      assert {:error, :continuation_conflict} = resume.(ref)
+      assert {:ok, %{woken: 0}} = Recovery.sweep(recovery)
+      refute_received {:resume_requested, _}
+
+      assert {:ok, [%{delegation_path: [%{tool_name: "delegate"}]} = request]} =
+               Continuation.pending(scoped, id)
+
+      assert {:ok, %{continuation: approved}} =
+               Continuation.decide(scoped, request, :approve,
+                 actor: :reviewer,
+                 authorize: fn :reviewer, :approve, _ -> {:ok, "reviewer"} end
+               )
+
+      assert {:ok, %{output: "parent done"}} = resume.(approved)
+      assert_received {:model, 1}
+      assert_received :effect
+      refute_received :effect
+      assert {:ok, %{status: :completed, effects: effects}} = Continuation.get(scoped, id)
+      assert [%{state: :confirmed}] = Enum.filter(effects, &(&1.effect == :write))
+    end
+  end
+
   test "direct resume supersedes the paused Server", %{store: store} do
     id = "direct"
     agent = agent(self())

@@ -2622,7 +2622,9 @@ aceptado y usa el modelo de la versión adoptada para el siguiente turno.
 La lápida bloquea la adopción desde el inicio del borrado.
 
 Para conversaciones, `:on_ready` solicita al host que despache la
-referencia de una revisión lista que tenga recibo de recuperación.
+referencia de una revisión lista que tenga recibo de recuperación o el
+recibo inicial Frame3 de `create` o `start` en un diario sin efectos y
+sin claim.
 El host autoriza `:resume`; el CAS del nuevo claim verifica la referencia.
 Un worker Oban con
 `Jobs.Durable.recovery/2` aplica la política durante la entrega. Comprueba
@@ -4314,6 +4316,26 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-28 — Recuperar el turno Frame3 antes de su primer claim (Q8)
+
+Un corte entre la escritura inicial y el primer claim deja el turno en
+`:ready`. El barrido anterior podía leer la revisión e ignorarla porque
+su único recibo era `create` o `start`. El dueño que conservaba el
+checkpoint del claim tampoco podía adoptar esa revisión.
+
+Recovery entrega la revisión exacta al `:on_ready` existente tras
+autorizar `:resume`. El diario acredita una petición de agente Frame3
+en su cursor inicial, sin intento ni efectos. El Server verifica el
+recibo exacto de la escritura inicial si quedó pendiente. Para el
+claim pendiente comprueba la identidad del run y la posición del
+diario. Un claim nuevo compite por CAS con un claim anterior demorado.
+Una revisión posterior impide que se aplique el CAS anterior.
+
+El callback existente sirve a los diarios ya persistidos. Las pruebas de
+ETS y PostgreSQL reproducen el corte antes del claim y comprueban que la
+hija entra en la bandeja y escribe una vez después de la aprobación.
+[Recuperación de checkpoints](../guides/durability-and-approvals.md#handle-a-failed-save)
 
 ### 2026-11-28 — Propagación C7 y destinos de modelo (QA-w44)
 

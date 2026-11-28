@@ -4,6 +4,21 @@ from report import audit, resources
 
 
 class LedgerTest(unittest.TestCase):
+    def test_a_missing_review_fails_the_workload_without_counting_a_lost_approved_effect(self):
+        events = [
+            {"event": "planned", "reference": "r", "kind": "child", "decision": "approve",
+             "fault": None},
+            {"event": "bound", "reference": "r", "id": "conversation"},
+            {"event": "issue", "reference": "r", "error": "C7 pending: :ready"},
+            {"event": "drained"},
+        ]
+        failures = []
+        ledger = audit(events, failures, 60)
+        self.assertEqual(ledger["unmarked_missing"], [])
+        self.assertIn("r: no confirmed review", ledger["issues"])
+        self.assertIn("r: C7 pending: :ready", ledger["issues"])
+        self.assertTrue(failures)
+
     def test_missing_effect_requires_an_exact_uncertain_write(self):
         plan = {"event": "planned", "reference": "r", "kind": "review", "decision": "approve",
                 "fault": "owner", "gate": "before"}

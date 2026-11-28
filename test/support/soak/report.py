@@ -40,7 +40,8 @@ def audit(events, failures, seconds):
     effect_keys = {}
     for reference, run in sorted(grouped.items()):
         plans = run["planned"]
-        expected = len(plans) == 1 and plans[0]["decision"] == "approve"
+        decision = plans[0]["decision"] if len(plans) == 1 else None
+        reviewed = len(run["reviewed"]) == 1 and run["reviewed"][0]["decision"] == decision
         delivered = len(run["effect"])
         entered = len(run["entered"])
         if len(plans) != 1:
@@ -52,18 +53,18 @@ def audit(events, failures, seconds):
                 issues.append(f"{reference}: planned fault was not injected exactly once")
             for fault in run["fault"]:
                 faults[f'{fault["fault"]}/{fault["gate"]}'] += 1
-            if plan["decision"] is not None and len(run["reviewed"]) != 1:
+            if decision is not None and not reviewed:
                 issues.append(f"{reference}: no confirmed review")
         markers = [entry for entry in run["uncertain"]
                    if entry["run_status"] == "uncertain" and entry["record_id"] and
                    entry["revision"] > 0 and entry["effect_id"] and entry["key"] and
                    any(call["key"] == entry["key"] and call["key"] for call in run["entered"])]
-        if expected and delivered == 0:
+        if decision == "approve" and reviewed and delivered == 0:
             if markers and len(run["terminal"]) == 1 and run["terminal"][0]["status"] == "uncertain":
                 skipped[plans[0]["kind"]] += 1
             else:
                 losses.append(reference)
-        if (delivered or entered) and not expected:
+        if (delivered or entered) and decision != "approve":
             unexpected.append(reference)
         if delivered > 1 or entered > 1:
             duplicates.append(reference)

@@ -32,7 +32,9 @@ defmodule ExAgent.Continuation.Recovery do
 
   Model and tool attempts dispatch through the host's usual resume path.
   Set `:on_ready` to deliver the exact reference of a recovered ready revision
-  to that path. Give the policy a new version when its decisions change.
+  to that path. It also delivers a committed initial Frame3 agent request
+  that has yet to acquire its first claim. Give the policy a new version when
+  its decisions change.
   Keep decisions, authorizers and delivery callbacks bounded.
 
   At a timer's `:wake_at`, Recovery authorizes `:wake_timer` and commits a
@@ -446,11 +448,14 @@ defmodule ExAgent.Continuation.Recovery do
   defp visit(_, _, _), do: :skip
 
   defp wake(%{continuation: %{} = reference} = run, state) do
-    case Enum.find(run.record["receipts"], fn {_, receipt} ->
-           receipt["revision"] == run.revision and
-             (receipt["operation"] in @ready_operations or
-                FollowUpStore.initial_operation?(run.run_id, receipt["operation"]))
-         end) do
+    receipt =
+      Enum.find(run.record["receipts"], fn {_, receipt} ->
+        receipt["revision"] == run.revision and
+          (receipt["operation"] in @ready_operations or
+             FollowUpStore.initial_operation?(run.run_id, receipt["operation"]))
+      end) || Record.initial_request_receipt(run.record)
+
+    case receipt do
       {operation_id, _} -> deliver(run, reference, state, operation_id)
       nil -> :skip
     end
