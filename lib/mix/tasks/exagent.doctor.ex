@@ -150,6 +150,14 @@ defmodule Mix.Tasks.Exagent.Doctor do
         details = if map_size(row.details) == 0, do: "", else: " " <> Jason.encode!(row.details)
         Mix.shell().info("[#{row.status}] #{row.id}  #{row.action}#{details}")
       end)
+
+      counts = Enum.frequencies_by(report.checks, & &1.status)
+      missing = Map.get(counts, :missing, 0)
+      unverified = Map.get(counts, :unverified, 0)
+
+      Mix.shell().info(
+        "ExAgent doctor: #{report.status} (#{missing} missing, #{unverified} unverified)"
+      )
     end
 
     if report.status == :missing, do: Mix.raise("ExAgent installation checks failed.")

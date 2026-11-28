@@ -28,8 +28,12 @@ The release uses stock ReqLLM 1.31.0. The `:chat_tools_v1` profile exposes
 plain thinking returned by Chat Completions in buffered responses and as
 streaming deltas, and omits it on provider replay. Ollama, LM Studio and
 vLLM can use this profile. R1.2 requires a complete
-`{"arguments": {...}}` object for each tool call before effects. Detection
-of duplicate keys on the wire depends on the provider route.
+`{"arguments": {...}}` object for each tool call before effects. A batch of
+complete JSON objects with a malformed envelope can take a correction turn
+within the existing retry budget, with zero tool effects on that turn.
+A malformed envelope fails the request when retries are disabled or exhausted.
+Truncated or invalid JSON, non-object arguments, observable duplicate keys
+and stock argument errors always fail the request.
 [Local models](https://github.com/akorda-software/exagent/blob/v3.0.0/docs/guides/models-and-limits.md#local-models)
 · [Tool argument envelope](https://github.com/akorda-software/exagent/blob/v3.0.0/docs/guides/models-and-limits.md#tool-argument-envelope)
 
@@ -56,6 +60,9 @@ migration 1, `ExAgent.Migration.up(version: 1)`, covers new installs and
 
 ## Provider verification
 
+On Elixir 1.20.0 / OTP 29, the verification suites passed 4,445+ offline
+and 436+ PostgreSQL tests.
+
 Live G3 acceptance covers selected OpenAI Responses, Anthropic Messages,
 Gemini and OpenRouter profiles and MCP interoperability with third-party
 stdio servers and the official Python SDK. Azure OpenAI, Vertex AI,
@@ -64,7 +71,9 @@ streaming loopback coverage.
 
 Live P1 on llama.cpp with Inkling-2-Mini via the vLLM route produced 200/200
 valid tool envelopes and successful single-tool round trips. The exact-answer
-check scored 0/200 and `mix exagent.qualify` passed 3/7 cases.
+check scored 0/200. Live P2 recovered typed output and a streaming tool call.
+It recovered a parallel batch when asked to reissue both calls. The zero-retry
+`mix exagent.qualify` run passed 4/7 cases and exited 1.
 [Support and release status](https://github.com/akorda-software/exagent/blob/v3.0.0/docs/status.md#300-verification)
 
 Install `{:exagent, "~> 3.0.0"}` from Hex. The `exagent_dashboard`,

@@ -1,3 +1,5 @@
+# EXAGENT_OFFLINE=1 MIX_ENV=test python3 examples/cancellable_batch.py --output /tmp/batch.json [--stall]
+
 defmodule CancellableBatch do
   alias ExAgent.{Message, Models.Test, RunError}
   alias ExAgent.Message.Part
@@ -6,7 +8,7 @@ defmodule CancellableBatch do
     {opts, []} =
       OptionParser.parse!(args, strict: [output: :string, timeout: :integer, stall: :boolean])
 
-    path = Keyword.fetch!(opts, :output)
+    path = opts[:output] || Mix.raise("Pass --output PATH.")
     timeout = Keyword.get(opts, :timeout, 30_000)
     if timeout <= 0, do: Mix.raise("Pass a positive --timeout in milliseconds.")
 

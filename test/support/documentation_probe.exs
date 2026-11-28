@@ -832,6 +832,18 @@ defmodule DocumentationProbe do
 
   test "README tools and typed output derive both schemas and run the documented loop" do
     snippet = block("README.md", "## Tools and typed output")
+    {forecast, bindings, warnings} = evaluate(snippet)
+    clean!(warnings)
+    assert forecast == struct(MyApp.Forecast, city: "Madrid", temp_c: 21.5)
+
+    agent = Keyword.fetch!(bindings, :agent)
+    [tool] = agent.tools
+    schema = tool.parameters_json_schema |> Jason.encode!() |> Jason.decode!()
+    assert schema["required"] == ["city", "days"]
+    assert schema["properties"]["city"]["type"] == "string"
+    assert schema["properties"]["days"]["type"] == "integer"
+    assert tool.takes_ctx
+
     owner = self()
 
     model = %TestModel{
@@ -845,17 +857,9 @@ defmodule DocumentationProbe do
       ]
     }
 
-    {22.0, bindings, warnings} = evaluate(snippet, model: model)
-    clean!(warnings)
-    [tool] = Keyword.fetch!(bindings, :agent).tools
-    schema = tool.parameters_json_schema |> Jason.encode!() |> Jason.decode!()
-    assert schema["required"] == ["city", "days"]
-    assert schema["properties"]["city"]["type"] == "string"
-    assert schema["properties"]["days"]["type"] == "integer"
-    assert tool.takes_ctx
-
-    result = Keyword.fetch!(bindings, :result)
-    assert result.output.__struct__ == MyApp.Forecast
+    retry_agent = ExAgent.new(model: model, tools: agent.tools, output: MyApp.Forecast)
+    assert {:ok, result} = ExAgent.run(retry_agent, "What is the weather in Madrid?")
+    assert result.output == struct(MyApp.Forecast, city: "Madrid", temp_c: 22.0)
     assert result.model.index == 3
     assert_receive {:output_tools, [_]}
 

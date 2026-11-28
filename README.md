@@ -103,9 +103,21 @@ defmodule MyApp.Forecast do
   end
 end
 
+alias ExAgent.Message.Part.ToolCall
+
+# Offline; with a key use model = "anthropic:claude-sonnet-5-5"
+model = %ExAgent.Models.Test{
+  script: [
+    {:tool_calls, [%ToolCall{tool_name: "get_weather", args: %{"city" => "Madrid", "days" => 1}}]},
+    {:tool_calls,
+     [%ToolCall{tool_name: "final_result", args: %{"city" => "Madrid", "temp_c" => 21.5}}]}
+  ]
+}
+
 agent = ExAgent.new(model: model, tools: MyApp.Weather.tools(), output: MyApp.Forecast)
 {:ok, result} = ExAgent.run(agent, "What is the weather in Madrid?")
-result.output.temp_c
+result.output
+# => %MyApp.Forecast{city: "Madrid", temp_c: 21.5}
 ```
 
 The model sees `temp_c` as a number between -100 and 100; an invalid answer goes

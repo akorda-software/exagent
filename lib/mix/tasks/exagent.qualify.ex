@@ -34,6 +34,8 @@ defmodule Mix.Tasks.Exagent.Qualify do
   @moduledoc mix_switches: @switches
 
   @impl true
+  def run([flag]) when flag in ["--help", "-h"], do: Mix.Task.run("help", ["exagent.qualify"])
+
   def run(args) do
     opts = options!(args)
     consent!(opts)

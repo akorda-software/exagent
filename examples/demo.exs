@@ -53,4 +53,13 @@ Enum.each(result.messages, fn msg ->
 end)
 
 IO.puts("\n=== USAGE ===")
-IO.inspect(result.usage, label: "usage")
+
+# nil = unknown with the offline test model
+IO.inspect(
+  %{
+    requests: result.request_count,
+    input_tokens: result.usage.input_tokens,
+    output_tokens: result.usage.output_tokens
+  },
+  label: "usage"
+)

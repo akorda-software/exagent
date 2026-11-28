@@ -6,8 +6,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
-[Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
+## [3.0.0] - 2026-11-28
+
+ExAgent 3.0.0 expands durable OTP execution with persisted approvals, deferred work
+and explicit effect reconciliation. It defines stable and candidate API tiers and
+unifies PostgreSQL installation and upgrades in migration 1.
+See [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30) before
+switching writers.
+
+- The README's typed output example runs offline. Doctor names the credential
+  variable and qualification command and ends its text report with a summary.
+  Run `mix exagent.qualify --help` for the qualification task's usage.
 
 - ReqLLM can correct an invalid tool envelope when every call contains a
   complete JSON object with unique keys and stock reports no argument error.

@@ -2007,6 +2007,10 @@ plantillas coinciden con main. Recibo en
   `.exagent-local/checks/lane-g1/20261124T125322Z-1773623/exits.txt`.
   En main se verificaron las mismas 2.407 pruebas, 36 exclusiones y todos los
   gates hasta aislamiento del TAR (`.exagent-local/checks/20261124T125805Z-1821679/`).
+  En la ola 45 el bloque tipado del README se ejecuta offline por sí solo.
+  La sonda de documentación pasa 43 casos y el sitio ExDoc verifica sus
+  enlaces. Las regresiones de CLI cubren la ayuda de `qualify` y el resumen
+  de Doctor. [Diseño](../architecture/design.md#2026-11-28--primer-recorrido-y-diagnóstico-de-modelos-ola-45)
 - **G2. Verificación offline.** `bin/check` completo, el paquete con su TAR
   verificado y las integraciones de framework.
   El perfil `--chaos` verifica la partición real de tres nodos, la valla C7 y
@@ -2059,9 +2063,10 @@ plantillas coinciden con main. Recibo en
   valida textos, versiones, requisitos de compañeros y el TAR real.
   En `101382b` identifica los seis grupos de bloqueos. El fixture con los
   metadatos y el paquete preparados pasa. GitHub admite candidatas
-  `-rc.N` para comprobar y conservar artefactos. Quedan el cierre de
-  metadatos de 3.0.0 y los pasos de commit, tag, push y Hex, cada uno
-  con autorización expresa.
+  `-rc.N` para comprobar y conservar artefactos. En la ola 45 la preparación
+  de 3.0.0 sale con código 0 y el verificador de contenido acredita 512
+  archivos en el TAR. Quedan el commit, tag, push y publicación en Hex,
+  cada uno con autorización expresa.
 
 ## Backlog 3.x (aditivo)
 

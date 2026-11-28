@@ -16,6 +16,14 @@ defmodule ExAgent.QualifyTest do
   @text_only "fireworks_ai:accounts/fireworks/models/llama-v3p1-8b-instruct"
   @truncated ~s({"arguments":{"marker":"mango orbit)
 
+  test "prints help successfully with either help flag and no model" do
+    for flag <- ["--help", "-h"] do
+      assert {out, 0} = cli([flag])
+      assert out =~ "Run seven small checks with stock ReqLLM"
+      assert out =~ "mix exagent.qualify --model openai:gpt-4o-mini"
+    end
+  end
+
   for {model, wire, profile, output_mode} <- [
         {@responses, :responses, "openai_responses_v1", "native"},
         {@messages, :messages, "anthropic_messages_v1", "native"},
@@ -323,9 +331,13 @@ defmodule ExAgent.QualifyTest do
   defp row(report, id), do: Enum.find(report["cases"], &(&1["id"] == id))
 
   defp cli(model, url) do
+    cli(["--model", model, "--base-url", url, "--json", "--yes"])
+  end
+
+  defp cli(args) do
     System.cmd(
       System.find_executable("elixir"),
-      ["-S", "mix", "exagent.qualify", "--model", model, "--base-url", url, "--json", "--yes"],
+      ["-S", "mix", "exagent.qualify" | args],
       env: [
         {"ERL_FLAGS", "+S 2:2"},
         {"MIX_ENV", "test"},

@@ -675,6 +675,22 @@ defmodule ExAgent.DoctorConsumerTest do
     assert Enum.all?(checks, &(is_binary(&1["action"]) and &1["action"] != ""))
   end
 
+  test "CLI shows credential and qualification actions followed by a text summary",
+       %{consumer: consumer} do
+    {out, 0} = mix(["exagent.doctor", "--model", "openai:gpt-4o"], consumer, nil)
+
+    assert out =~
+             "[unverified] model.credentials  Set OPENAI_API_KEY or pass api_key: to the adapter."
+
+    assert out =~ "[unverified] model.r1_2  Run mix exagent.qualify --model <spec>"
+
+    lines = String.split(out, "\n", trim: true)
+    missing = Enum.count(lines, &String.starts_with?(&1, "[missing] "))
+    unverified = Enum.count(lines, &String.starts_with?(&1, "[unverified] "))
+
+    assert List.last(lines) == "ExAgent doctor: ok (#{missing} missing, #{unverified} unverified)"
+  end
+
   test "CLI reports the scheduled retirement for the consumer's configured model",
        %{consumer: consumer} do
     {out, 0} = mix(["exagent.doctor", "--json"], consumer)
@@ -748,7 +764,7 @@ defmodule ExAgent.DoctorConsumerTest do
     assert action =~ ":quota_repo"
   end
 
-  defp mix(args, consumer) do
+  defp mix(args, consumer, openai_key \\ "private-test-value") do
     build = Path.expand(Mix.Project.build_path())
 
     System.cmd(
@@ -759,7 +775,7 @@ defmodule ExAgent.DoctorConsumerTest do
       env: [
         {"MIX_BUILD_PATH", nil},
         {"EXAGENT_DOCTOR_TEST_PROJECT", File.cwd!()},
-        {"OPENAI_API_KEY", "private-test-value"},
+        {"OPENAI_API_KEY", openai_key},
         {"ERL_FLAGS", "+S 2:2"}
       ]
     )

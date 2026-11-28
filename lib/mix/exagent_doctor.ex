@@ -202,7 +202,7 @@ defmodule ExAgent.Mix.Doctor do
           row(
             "model.r1_2",
             :unverified,
-            "For tools, qualify the mandatory {\"arguments\": object} envelope on the exact endpoint.",
+            "Run mix exagent.qualify --model <spec> on the deployment endpoint to check the mandatory {\"arguments\": object} envelope for tools.",
             %{tools: capabilities.supports_tools}
           ),
           model_credentials(resolved.provider)
@@ -231,13 +231,21 @@ defmodule ExAgent.Mix.Doctor do
     do: row("model.credentials", :ok, "Stock Ollama Chat Completions requires no key.")
 
   defp model_credentials(provider) do
-    present = System.get_env(ReqLLM.Keys.env_var_name(provider)) not in [nil, ""]
+    env_var = to_string(ReqLLM.Keys.env_var_name(provider))
 
-    row(
-      "model.credentials",
-      if(present, do: :ok, else: :unverified),
-      "Supply the provider key through the environment or the host adapter; validity requires a separate provider check."
-    )
+    {status, action} =
+      cond do
+        env_var == "" ->
+          {:unverified, "Supply the provider key through the environment or the host adapter."}
+
+        System.get_env(env_var) in [nil, ""] ->
+          {:unverified, "Set #{env_var} or pass api_key: to the adapter."}
+
+        true ->
+          {:ok, "#{env_var} is set."}
+      end
+
+    row("model.credentials", status, action <> " Validity requires a separate provider check.")
   end
 
   defp model_warnings(model, opts),

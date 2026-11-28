@@ -52,19 +52,29 @@ receive do
 end
 
 IO.puts("=== chat 1 ===")
-{:ok, %{output: out1}} = Server.chat(pid, "I enter the tavern.")
-IO.puts("DM: #{out1}")
+{:ok, first} = Server.chat(pid, "I enter the tavern.")
+IO.puts("DM: #{first.output}")
 
 IO.puts("\n=== chat 2 (history is preserved) ===")
-{:ok, %{output: out2}} = Server.chat(pid, "I try to pick the lock on the back door.")
-IO.puts("DM: #{out2}")
+{:ok, second} = Server.chat(pid, "I try to pick the lock on the back door.")
+IO.puts("DM: #{second.output}")
 
 IO.puts("\n=== chat 3 ===")
-{:ok, %{output: out3}} = Server.chat(pid, "Does the guard notice?")
-IO.puts("DM: #{out3}")
+{:ok, third} = Server.chat(pid, "Does the guard notice?")
+IO.puts("DM: #{third.output}")
 
 IO.puts("\n=== accumulated usage ===")
-IO.inspect(Server.usage(pid), label: "usage")
+{:ok, usage} = Server.usage(pid)
+
+# nil = unknown with the offline test model
+IO.inspect(
+  %{
+    requests: first.request_count + second.request_count + third.request_count,
+    input_tokens: usage.input_tokens,
+    output_tokens: usage.output_tokens
+  },
+  label: "usage"
+)
 
 IO.puts("\n=== history length (req/resp per turn) ===")
 {:ok, history} = Server.history(pid)

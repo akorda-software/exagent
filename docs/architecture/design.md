@@ -940,19 +940,23 @@ sus comprobaciones habituales. Un reintento de salida agota el cierre.
 Telemetry indica la causa y la respuesta retenida la conserva.
 
 `mix exagent.doctor` usa la resolución del adapter y las capacidades del catálogo
-local. El perfil describe la admisión. La observación del sobre R1.2 en un endpoint
-real pertenece a la cualificación de ese endpoint.
+local. El perfil describe la admisión. `model.credentials` nombra la variable
+del proveedor cuando ReqLLM la define. `model.r1_2` indica que
+`mix exagent.qualify --model <spec>` comprueba el sobre en el endpoint real.
 Para el modelo configurado en Doctor, `model.lifecycle` avisa si LLMDB
 determina que está retirado o si el catálogo trae una fecha de retirada válida.
 También informa de un modelo deprecado sin fecha y de fechas inválidas.
 La fila es opcional. Proyecta el ID canónico, el estado, la fecha y el reemplazo
 cuando constan, también si el perfil seleccionado falla su resolución.
 El resultado general conserva el dictamen de las comprobaciones
-obligatorias. Un modelo ajeno al catálogo carece de evidencia de retirada.
+obligatorias. El informe de texto termina con ese dictamen y el recuento
+de filas `missing` y `unverified`. Un modelo ajeno al catálogo carece de
+evidencia de retirada.
 
 `mix exagent.qualify` usa el perfil automático con ReqLLM stock y requiere
 consentimiento previo al IO de modelo. Los casos tienen prompts sintéticos,
-tools locales y un máximo común de diez peticiones. La matriz comprueba el
+tools locales y un máximo común de diez peticiones. `--help` y `-h` muestran
+la ayuda sin pedir un modelo. La matriz comprueba el
 viaje de una tool y de dos llamadas con argumentos idénticos, el stream con
 tool, la salida tipada, el rechazo de argumentos truncados antes del efecto,
 la cancelación al primer delta y el uso visible. La capacidad declarada
@@ -4352,6 +4356,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-28 — Primer recorrido y diagnóstico de modelos (ola 45)
+
+El ejemplo tipado del README incluye un modelo de prueba que reproduce la
+llamada a la tool y la salida Ecto. Doctor indica cómo configurar la clave
+y cualificar el endpoint. El resumen pertenece al modo de texto y los
+consumidores pueden seguir leyendo el informe JSON con esquema 1.
+`qualify --help` y `qualify -h` terminan con código 0.
 
 ### 2026-11-28 — Corrección del sobre R1.2 (P2, ola 45)
 
