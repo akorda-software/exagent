@@ -330,8 +330,8 @@ defmodule <%= @web %>.ChatLive.Show do
     case Enum.find(socket.assigns.view.turns, &(&1.run_id == run_id)) do
       nil -> {:noreply, socket}
       turn ->
-        token = Phoenix.Token.encrypt(socket, @cancellation_salt,
-          {socket.assigns.key, turn.run_id, turn.admission_key}, max_age: 900)
+        payload = {socket.assigns.key, turn.run_id, turn.admission_key}
+        token = Phoenix.Token.encrypt(socket, @cancellation_salt, payload, max_age: 900)
         {:noreply, push_event(socket, "cancellation-prepared", %{token: token})}
     end
   end

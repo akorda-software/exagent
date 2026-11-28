@@ -307,8 +307,15 @@ defmodule ExAgent.ReqLLMNoneTest do
     end
   end
 
-  for routing_mode <- [:openai_none, :openai_disabled, :openrouter_none, :openrouter_disabled] do
+  for {routing_mode, reasoning_effort} <- [
+        openai_none: {:ok, "none"},
+        openai_disabled: :error,
+        openrouter_none: {:ok, "none"},
+        openrouter_disabled: :error
+      ] do
     @routing_mode routing_mode
+    @expected_effort reasoning_effort
+
     test "#{routing_mode} first uncertain request binds configuration before any response" do
       {store, config} = continuation()
       config = %{config | lease_ms: if(@routing_mode == :openai_disabled, do: 500, else: 200)}
@@ -392,9 +399,7 @@ defmodule ExAgent.ReqLLMNoneTest do
 
       assert_receive {:request, ^peer, 1, payload}
 
-      if @routing_mode in [:openai_none, :openrouter_none],
-        do: assert(payload["reasoning_effort"] == "none"),
-        else: refute(Map.has_key?(payload, "reasoning_effort"))
+      assert Map.fetch(payload, "reasoning_effort") == @expected_effort
 
       refute_receive {:request, ^peer, _, _}, 0
       refute_receive {:effect, _, _}, 0

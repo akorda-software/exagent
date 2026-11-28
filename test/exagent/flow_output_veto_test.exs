@@ -246,8 +246,10 @@ defmodule ExAgent.FlowOutputVetoTest do
     assert_received {^reply, :ok}
   end
 
-  for name <- [:ordinary, :mixed, :raised, :invalid_return] do
+  for {name, expects_hint?} <- [ordinary: true, mixed: true, raised: false, invalid_return: false] do
     @validator_case name
+    @expects_hint expects_hint?
+
     test "#{name} failure cannot certify a veto" do
       config = config(ets())
       flow = flow(self(), validators: validators(@validator_case))
@@ -255,7 +257,7 @@ defmodule ExAgent.FlowOutputVetoTest do
       assert {:error, %RunError{reason: {:output_validation_failed, reason}} = error} =
                Flow.run(flow, "input", continuation: config)
 
-      if @validator_case in [:ordinary, :mixed] do
+      if @expects_hint do
         assert reason == :business_rule
         assert Exception.message(error) =~ "{:pure, fun/1}"
         assert error.hint == :flow_output_veto_requires_pure_validators

@@ -445,12 +445,8 @@ defmodule ChatHostWeb.ChatLive.Show do
         {:noreply, socket}
 
       turn ->
-        token =
-          Phoenix.Token.encrypt(
-            socket,
-            @cancellation_salt,
-            {socket.assigns.key, turn.run_id, turn.admission_key}, max_age: 900)
-
+        payload = {socket.assigns.key, turn.run_id, turn.admission_key}
+        token = Phoenix.Token.encrypt(socket, @cancellation_salt, payload, max_age: 900)
         {:noreply, push_event(socket, "cancellation-prepared", %{token: token})}
     end
   end

@@ -291,7 +291,8 @@ defmodule ExAgent.ContinuationLeaseTest do
 
   test "a live writer staggers its first renewal and then schedules at the midpoint", c do
     observer = self()
-    timer = {:erlang, :send_after, 4}
+    # Elixir emits send_after/3 or send_after/4 with empty options for a relative timer.
+    timer = {:erlang, :send_after, :_}
     :erlang.trace_pattern(timer, true, [:local])
     on_exit(fn -> :erlang.trace_pattern(timer, false, [:local]) end)
 
@@ -307,7 +308,8 @@ defmodule ExAgent.ContinuationLeaseTest do
     assert_receive {:in_model, model}, @wait
 
     assert_receive {:trace, ^writer, :call,
-                    {:erlang, :send_after, [delay, ^writer, {:renew_lease, advance}, []]}},
+                    {:erlang, :send_after, [delay, ^writer, {:renew_lease, advance} | options]}}
+                   when options in [[], [[]]],
                    @wait
 
     assert {:ok, %{record: record}} = details(c.store)
@@ -316,7 +318,8 @@ defmodule ExAgent.ContinuationLeaseTest do
     assert delay in 1..(div(@lease, 2) - advance)
 
     assert_receive {:trace, ^writer, :call,
-                    {:erlang, :send_after, [delay, ^writer, {:renew_lease, 0}, []]}},
+                    {:erlang, :send_after, [delay, ^writer, {:renew_lease, 0} | options]}}
+                   when options in [[], [[]]],
                    @wait
 
     assert delay in 1..div(@lease, 2)
