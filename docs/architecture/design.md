@@ -4551,8 +4551,24 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Migración](../guides/migration.md#approvals-and-continuation-administration)
 - **Evidencia.** Las regresiones focales verifican los diagnósticos. El TAR
   sincroniza las ocho skills en ambos layouts y obtiene 5/5 en
-  `run.py offline`. El primer intento con las correcciones se mide en la
-  segunda ronda.
+  `run.py offline`. La segunda ronda mide el primer intento después de
+  las correcciones.
+
+### 2026-11-28 — Segunda ronda ciega desde el TAR (ola 43, Q6)
+
+- **Método.** Se conservan los once enunciados y oráculos de la ronda 1.
+  El nuevo oráculo Ollama sirve dos respuestas Chat Completions en
+  loopback y verifica el despacho único de la tool, los argumentos, el
+  retorno enviado al modelo y el texto final. Se puntúa una entrega por
+  tarea desde sesiones nuevas de Codex CLI.
+- **Evidencia.** Luna low pasa 10/12 y Sol medium 12/12. Ambos alcanzan el
+  umbral de 10/12. Sobre las tareas comunes, Luna mejora de 6/11 a 10/11
+  y Sol conserva 11/11. El control de ejemplos sincronizados pasa 5/5.
+- **Pendientes.** La guía de la bandeja explica dónde filtrar las
+  autoconcesiones. La entrega de Luna sigue exponiendo al solicitante
+  con el dominio permitido su propia petición. En Ollama la entrega de
+  Luna usa una clave de esquema inválida en `Tool.new/1` y Sol completa
+  el recorrido en loopback. [Marcador](../../test/support/skills_scorecard/README.md)
 
 ### 2026-11-27 — Aprobación durable de acciones Ash (ola 39, P7)
 

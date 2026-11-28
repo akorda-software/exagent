@@ -32,7 +32,9 @@ EXTRA = {
     "reconcile-write": "starter",
     "mcp-review": "starter",
     "upgrade-2.3": "legacy",
+    "ollama-tool": "starter",
 }
+SINGLE_FILE_PROMPT_TASKS = {*EXAMPLES, "ollama-tool"}
 SKILLS = {name for name, _ in EXAMPLES.values()} | {
     "exagent-run-agent", "exagent-session", "exagent-store"
 }
@@ -177,7 +179,8 @@ def stage(starter, workspace, task):
     copy_starter(starter, workspace)
     copy_fixture(workspace, task)
     brief = (HERE / "tasks" / f"{task}.md").read_text()
-    (workspace / "TASK.md").write_text((PROMPT if task in EXAMPLES else APP_PROMPT) + brief)
+    prompt = PROMPT if task in SINGLE_FILE_PROMPT_TASKS else APP_PROMPT
+    (workspace / "TASK.md").write_text(prompt + brief)
 
 
 def copy_fixture(workspace, task):
@@ -267,7 +270,7 @@ def seed_legacy(app, db, log):
 def source_files(submission, task):
     if task == "reconcile-write":
         roots = ("test/reconcile_write_test.exs",)
-    elif task in EXAMPLES or task == "mcp-review":
+    elif task in SINGLE_FILE_PROMPT_TASKS or task == "mcp-review":
         roots = ("lib/solution.ex",)
     else:
         roots = PROJECT_SOURCE
@@ -310,6 +313,8 @@ def grade_task(app, log, task, db):
     if task == "reconcile-write":
         return grade_reconciliation(app, log)
     shutil.copyfile(HERE / "tasks" / f"{task}.exs", app / testfile)
+    if task == "ollama-tool":
+        shutil.copyfile(HERE.parent / "mcp_http_server.ex", app / "test/score_http_server.exs")
     if db:
         status = mix(app, log, "deps.get", grade=True, db=db)
         if status:
@@ -394,6 +399,8 @@ def score(work, prepared, mode, pg_bin, pg_port):
     tasks = {name: "starter" for name in EXAMPLES}
     if mode != "offline_examples" and (prepared / "legacy").is_dir():
         tasks.update(EXTRA)
+        if not (prepared / "submissions/ollama-tool/TASK.md").is_file():
+            del tasks["ollama-tool"]
     if set(tasks).intersection(EXTRA) and not pg_bin:
         raise ValueError("Use --pg-bin when scoring a prepared round with database tasks")
     (work / "scored").mkdir()
@@ -416,7 +423,7 @@ def main():
     parser.add_argument("mode", choices=["offline", "prepare", "score"])
     parser.add_argument("work", type=Path, help="new directory for offline/prepare, existing for score")
     parser.add_argument("--tar", type=Path, help="local ExAgent Hex TAR for offline/prepare")
-    parser.add_argument("--legacy-tar", type=Path, help="published 2.3.0 Hex TAR to add all six blind tasks")
+    parser.add_argument("--legacy-tar", type=Path, help="published 2.3.0 Hex TAR for the full blind round")
     parser.add_argument("--lock", type=Path, help="reuse the starter's mix.lock from an earlier run")
     parser.add_argument("--prepared", type=Path, help="trusted prepared inputs to score a separate round")
     parser.add_argument("--pg-bin", type=Path, help="PostgreSQL bin directory for database tasks")

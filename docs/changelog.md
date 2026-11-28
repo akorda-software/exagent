@@ -27,9 +27,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   and Models.Test. `bin/soak` also supports longer runs with a dated
   resource report and an independent effect journal.
 
-- The maintainer scorecard adds six blind consumer tasks for generated
-  apps, write recovery, MCP approvals and a PostgreSQL upgrade from the
-  published 2.3.0 TAR. The offline scorer accepts one submission per task.
+- The maintainer scorecard covers twelve blind consumer tasks, including
+  generated apps, write recovery, MCP approvals, a PostgreSQL upgrade from
+  the published 2.3.0 TAR and an Ollama tool call over loopback. The offline
+  scorer grades the first submission for each task.
 
 - The approvals generator checks the chat decision guard and notifier hooks
   before installing the inbox. The generated inbox skips pages without

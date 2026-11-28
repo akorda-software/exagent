@@ -19,6 +19,7 @@ control offline para el contenido instalado.
 | Conciliación de una escritura | El test de la entrega pasa con el fixture original y falla al retirar el recibo o duplicar el intento de escritura. |
 | Cliente MCP con aprobación | Un peer stdio registra el único efecto. Cambiar el principal rechaza la reanudación y el cliente original sigue autorizado tras reiniciar. |
 | Upgrade desde 2.3.0 | El TAR publicado escribe el historial y la pausa en un Store personalizado. La candidata conserva las filas, reconstruye cabeceras y reanuda el pedido aprobado una sola vez. |
+| Agente con Ollama | Un servidor Ollama simulado en loopback envía una llamada de tool con el sobre requerido. La función recibe exactamente una vez los argumentos pedidos y la segunda petición obtiene la respuesta final. |
 
 ## Ejecutar offline
 
@@ -55,7 +56,7 @@ El mínimo offline es 5 de 5. Este resultado mide los ejemplos instalados.
 
 ## Ronda ciega de primer intento
 
-Pasa el TAR oficial 2.3.0 para preparar las once tareas. El perfil de
+Pasa el TAR oficial 2.3.0 para preparar las doce tareas. El perfil de
 PostgreSQL usa sockets Unix privados y espera los binarios de PostgreSQL
 17 o posterior en `pg_bin`. Usa una ruta de trabajo corta en disco.
 Cada sesión nueva de Codex recibe su `TASK.md`, el TAR correspondiente,
@@ -83,11 +84,12 @@ python3 test/support/skills_scorecard/run.py score "$p9_work/luna" \
   --prepared "$p9_work/prepared" --pg-bin "$pg_bin" --pg-port 55803
 ```
 
-El umbral del 80 % son 9 de 11 entregas por modelo. `score.json` guarda
+El umbral del 80 % son 10 de 12 entregas por modelo. `score.json` guarda
 las huellas de las fuentes puntuadas y sus resultados. `score` sale 1
 si el número de pases queda por debajo del umbral. Sin `--legacy-tar`,
 `prepare` conserva el perfil original de cinco tareas y el umbral de
-4 de 5. Ollama queda pendiente de la cualificación del perfil Q1.
+4 de 5. El oráculo de Ollama usa solo loopback en el namespace de red del
+puntuador.
 
 ## Hallazgos de instalación y uso
 
