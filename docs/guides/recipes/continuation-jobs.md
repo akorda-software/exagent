@@ -191,8 +191,10 @@ If the lease reached the run's deadline or expiry first, the diagnostic is
   Neither operation dispatches another turn.
 * Use `prune/2` after the ID expires and the terminal notice settles, then
   apply normal C7 terminal pruning. Keep both receipts while recovery is open.
-  Pruning clears admission content and retains one compact row per retired
-  scoped ID. Keep those rows to prevent re-admission after database clock rollback.
+  Pruning clears admission content and retains a compact fence. The installed
+  PostgreSQL maintenance can fold the expired fence of a new ordinary ID
+  into a durable watermark. Retain the watermark and the individual
+  tombstones of older IDs and durable Eval to prevent re-admission.
   Status then returns `:not_found`, and a new submission of the ID returns `:expired`.
   Schedule cleanup for your retained IDs and wake jobs after operational
   failures such as exhausting Oban attempts.

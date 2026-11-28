@@ -195,12 +195,16 @@ before deciding whether to submit new work.
 
 The operation whose save is unconfirmed returns
 `{:error, %ExAgent.CheckpointError{}}`, while the runtime keeps the new state in
-memory. Until a save is confirmed, every further mutation returns
-`{:error, :checkpoint_pending}` and calls no model, tool or change function.
+memory. Until a save is confirmed, the runtime fences mutations with
+`{:error, :checkpoint_pending}`.
 `Server.checkpoint/2` and `Session.checkpoint/2` retry **storage only**: they
 return `:ok` once the pending revision is saved, or the new
 `{:error, %ExAgent.CheckpointError{}}`. They do not call the model, tool or
 state-change function again.
+
+A C7 Server can resume a newer exact ready revision of the same run
+when the Store has fenced the Writer attempt behind the pending checkpoint.
+The owner restores the confirmed journal and uses its recorded outcomes.
 
 For a C7 PostgreSQL checkpoint with cause `{:store_migration_required, 4}`,
 apply unified migration 1 and rebuild existing run headers before calling
@@ -266,6 +270,8 @@ Check the per-store receipt for retained work, then retry after reconciliation.
 After the primary Store confirms deletion, remove the host's conversation
 rows for the collected IDs within the same owner scope. Use the retained
 provider references for any provider-side deletion.
+In a generated PostgreSQL host, supervised maintenance removes expired
+finite tombstones while retained effects and permanent seals keep their fences.
 [Erasure options and receipt](migration.md#erase-a-conversation-by-subject)
 
 ## Configure an agent continuation

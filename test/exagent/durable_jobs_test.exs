@@ -19,6 +19,7 @@ defmodule ExAgent.DurableJobsTest do
   }
 
   alias ExAgent.Message.Part.ToolCall
+  alias ExAgent.Jobs.Durable.{Schema, Storage}
   alias ExAgent.Message.Usage
   alias ExAgent.Models.Fallback
   alias ExAgent.RateLimiter.Postgres, as: QuotaPostgres
@@ -37,6 +38,21 @@ defmodule ExAgent.DurableJobsTest do
 
   defmodule OtherRepo do
     use Ecto.Repo, otp_app: :exagent, adapter: Ecto.Adapters.Postgres
+  end
+
+  defmodule ClockRepo do
+    def get_dynamic_repo, do: __MODULE__
+    defdelegate transact(fun), to: TestRepo
+
+    def query(sql, params, opts) do
+      now = Process.get(__MODULE__)
+
+      TestRepo.query(
+        String.replace(sql, "clock_timestamp()", "to_timestamp(#{now}/1000.0)"),
+        params,
+        opts
+      )
+    end
   end
 
   defmodule SpendProbe do
@@ -1475,6 +1491,64 @@ defmodule ExAgent.DurableJobsTest do
       assert %{cancelled: 1} = drain()
       assert {:error, :expired} = Durable.start(c.h, id, @ref, "late")
       assert {:error, :not_found} = Durable.status(c.h, id)
+      refute_received :effect
+    end
+
+    test "maintenance folds only expired ordinary tombstones into a rollback-proof floor", c do
+      now = System.system_time(:millisecond)
+      expires = now - 10_000
+
+      retired =
+        for expiry <- [expires - 1, expires] do
+          nonce = :crypto.strong_rand_bytes(Schema.ordinary_nonce_bytes())
+          id = "job_" <> Base.url_encode64(<<expiry::64, nonce::binary>>, padding: false)
+
+          TestRepo.query!(
+            """
+            INSERT INTO exagent_jobs (scope, id, token, spec, phase, expires_at)
+            VALUES ($1, $2, '', ''::bytea, 'pruned', $3)
+            """,
+            [c.h.scope, id, expiry]
+          )
+
+          id
+        end
+
+      ordinary = Durable.new_id()
+      legacy = Durable.stable_id(:crypto.strong_rand_bytes(16), expires)
+
+      for {id, expiry} <- [{ordinary, now + 86_400_000}, {legacy, expires}] do
+        TestRepo.query!(
+          """
+          INSERT INTO exagent_jobs (scope, id, token, spec, phase, expires_at)
+          VALUES ($1, $2, '', ''::bytea, 'pruned', $3)
+          """,
+          [c.h.scope, id, expiry]
+        )
+      end
+
+      live = Durable.new_id()
+      assert {:ok, ^live} = Durable.start(c.h, live, @ref, "still queued")
+
+      assert {:ok, 1} = Storage.purge_retired(TestRepo, 1)
+      assert {:ok, 1} = Storage.purge_retired(TestRepo, 1)
+      assert {:ok, 0} = Storage.purge_retired(TestRepo, 1)
+
+      assert %{rows: remaining} =
+               TestRepo.query!("SELECT id FROM exagent_jobs WHERE scope = $1", [c.h.scope])
+
+      assert Enum.sort(remaining) == Enum.sort([[ordinary], [legacy], [live]])
+      assert {:ok, %{status: :queued}} = Durable.status(c.h, live)
+
+      # The actual admission predicate sees a clock before the embedded expiry.
+      Process.put(ClockRepo, expires - 2)
+      h = %{c.h | repo: ClockRepo}
+
+      for id <- retired do
+        assert {:error, :expired} = Durable.start(h, id, @ref, "late")
+        assert {:cancel, :not_found} = perform(c, id)
+      end
+
       refute_received :effect
     end
 

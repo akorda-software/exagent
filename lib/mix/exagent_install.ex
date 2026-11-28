@@ -135,6 +135,7 @@ if Code.ensure_loaded?(Igniter) do
             i
             |> install_oban(repo)
             |> schema_migration(repo, [])
+            |> add_retention_maintenance(repo)
             |> agent_receipts_migration(repo)
             |> Config.configure_new("config.exs", app, [Oban, :queues, :exagent], 4)
             |> configure_lifeline(app)
@@ -273,7 +274,9 @@ if Code.ensure_loaded?(Igniter) do
       i =
         cond do
           repo ->
-            schema_migration(i, repo, opts)
+            i
+            |> schema_migration(repo, opts)
+            |> add_retention_maintenance(repo, table)
 
           opts[:result_store] ->
             Igniter.add_issue(i, "--result-store requires a PostgreSQL Repo")
@@ -336,6 +339,14 @@ if Code.ensure_loaded?(Igniter) do
             i,
             "Install the resume queue with mix igniter.install oban and rerun exagent.install."
           )
+    end
+
+    defp add_retention_maintenance(i, repo, table \\ "exagent_snapshots") do
+      Application.add_new_child(
+        i,
+        {ExAgent.Store.Postgres.Maintenance, repo: repo, table: table},
+        after: [repo]
+      )
     end
 
     defp schema_migration(i, repo, opts) do

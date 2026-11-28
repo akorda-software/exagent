@@ -107,6 +107,7 @@ defmodule ExAgent.Retention do
   seal and cannot expire while C7 evidence is retained. Use it only if old
   deliveries have a known bounded lifetime. Allocate a fresh opaque ID for
   new work whenever old deliveries can still arrive.
+  Generated PostgreSQL hosts remove the physical marker after expiry.
   """
   @spec erase(ExAgent.Store.scoped(), String.t(), keyword()) :: {:ok, receipt()}
   defdelegate erase(store, id, opts), to: Erasure

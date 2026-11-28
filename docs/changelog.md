@@ -61,6 +61,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   InvokeModel drops duplicate argument keys during buffered decoding.
   [Migration](guides/migration.md#enable-azure-openai-and-vertex-ai-tools)
 
+- Generated PostgreSQL hosts supervise cleanup of expired finite erasure
+  fences and retired ordinary Jobs admissions. New job IDs use an opaque
+  format that can be compacted into a durable expiry watermark. A live
+  conversation owner can resume an exact ready revision once the Store
+  supersedes its interrupted Writer checkpoint. The generated resume worker
+  snoozes while it receives `:checkpoint_pending`.
+  [Migration](guides/migration.md#apply-postgresql-retention-and-resume-recovery)
+
 - Candidate `mix exagent.gen.approvals` generates an authenticated Phoenix
   inbox for pending approvals, deferred results and MCP inputs. A separate
   reviewer decides at an exact revision and the existing Oban worker

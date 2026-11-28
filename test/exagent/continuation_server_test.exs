@@ -94,6 +94,9 @@ defmodule ExAgent.ContinuationServerTest do
                   result = module.transition(store, key, revision, command)
                   send(owner, {:committed_without_ack, command["operation"], result})
                   send(caller, {ref, {:error, :ack_lost}})
+
+                :reject_save ->
+                  send(caller, {ref, {:error, :save_failed}})
               end
             end)
 
@@ -3924,6 +3927,115 @@ defmodule ExAgent.ContinuationServerTest do
     GenServer.stop(restored)
     Agent.stop(fault)
     Agent.stop(control)
+  end
+
+  test "the same owner resumes a reconciled write after losing its outcome checkpoint", %{
+    store: {_, table}
+  } do
+    owner = self()
+    time = :atomics.new(1, [])
+    :atomics.put(time, 1, 10_000)
+
+    :sys.replace_state(table, fn {snapshots, headers, _clock} ->
+      {snapshots, headers, fn -> :atomics.get(time, 1) end}
+    end)
+
+    control =
+      start_supervised!({Agent, fn -> %{owner: owner, block: nil, capture: true} end})
+
+    agent = agent(owner)
+    [base_tool] = agent.tools
+
+    tool = %{
+      base_tool
+      | effect: :write,
+        call: fn ctx, _ ->
+          Agent.update(control, &%{&1 | block: "outcome"})
+          send(owner, {:written, ctx.idempotency_key})
+          {:ok, "saved"}
+        end,
+        reconcile: fn key ->
+          send(owner, {:looked_up, key})
+          {:confirmed, %{"status" => "succeeded", "data" => "saved"}}
+        end
+    }
+
+    id = "reconciled-dirty-outcome"
+    namespace = "server-c7"
+    adapter = {DeferredCommitStore, {table, control}}
+    store = Store.scoped(adapter, namespace)
+
+    server =
+      start_supervised!(
+        {Server,
+         agent: %{agent | tools: [tool]},
+         agent_id: id,
+         namespace: namespace,
+         store: adapter,
+         continuation: %{config() | active_time_limit_ms: nil}}
+      )
+
+    approved = approve_turn(server, "write-once")
+    caller = Task.async(fn -> Server.resume(server, approved) end)
+    assert_receive {:written, key}, 1_000
+    assert_receive {:deferred_commit, "outcome", external, _writer}, 1_000
+    on_exit(fn -> if Process.alive?(external), do: Process.exit(external, :kill) end)
+    assert_receive {:deferred_command, _, %{"operation_id" => dropped}}, 1_000
+    send(external, :reject_save)
+
+    assert {:error, %ExAgent.RunError{reason: {:continuation_checkpoint_failed, :save_failed}}} =
+             Task.await(caller)
+
+    assert read_ok!(Server.health(server)).persistence.status == :unconfirmed
+    assert {:error, :checkpoint_pending} = Server.resume(server, approved)
+
+    assert {:ok, %{status: :executing, record: record}} =
+             Continuation.get(store, id, diagnostics: true)
+
+    :atomics.put(time, 1, record["execution"]["lease_until"])
+
+    opts = [
+      record_id: record["record_id"],
+      revision: record["revision"],
+      operation_id: "after-outage",
+      actor: :host,
+      authorize: fn :host, _, _ -> {:ok, "operator"} end
+    ]
+
+    assert {:ok, %{status: :uncertain, revision: uncertain}} =
+             Continuation.recover(store, id, opts)
+
+    assert {:ok, %{effects: effects}} = Continuation.get(store, id)
+
+    assert [%{effect_id: effect_id, idempotency_key: ^key, state: :uncertain}] =
+             Enum.filter(effects, &(&1.kind == :tool))
+
+    reconcile = Keyword.merge(opts, revision: uncertain, operation_id: "lookup", tool: tool)
+
+    assert {:ok, %{status: :ready, continuation: ready}} =
+             Continuation.reconcile_tool(store, id, effect_id, reconcile)
+
+    assert_received {:looked_up, ^key}
+
+    assert {:error, :continuation_conflict} =
+             Server.resume(server, %{ready | revision: ready.revision + 1})
+
+    assert read_ok!(Server.health(server)).persistence.status == :unconfirmed
+    assert {:ok, %{output: "done"}} = Server.resume(server, ready)
+    assert read_ok!(Server.health(server)).persistence.status == :confirmed
+
+    assert {:ok, %{status: :completed, record: completed, effects: effects}} =
+             Continuation.get(store, id, diagnostics: true)
+
+    assert completed["receipts"]["after-outage"]["state"] == "uncertain"
+    assert completed["receipts"]["lookup"]["operation"] == "reconcile_tool"
+    refute Map.has_key?(completed["receipts"], dropped)
+
+    assert [%{effect_id: ^effect_id, idempotency_key: ^key, state: :confirmed}] =
+             Enum.filter(effects, &(&1.kind == :tool))
+
+    refute_received {:written, _}
+    refute_received {:looked_up, _}
   end
 
   defp config,

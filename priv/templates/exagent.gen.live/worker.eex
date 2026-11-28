@@ -42,7 +42,7 @@ defmodule <%= @host %>.Agents.ResumeWorker do
       :error -> {:cancel, :invalid_conversation}
       nil -> {:cancel, :unknown_conversation}
       false -> {:cancel, :unauthorized}
-      {:error, :busy} -> {:snooze, 5}
+      {:error, reason} when reason in [:busy, :checkpoint_pending] -> {:snooze, 5}
       {:error, {:restore_failed, :subject_erased}} -> {:cancel, :subject_erased}
       # The registry or the conversation process is not available yet: retry with backoff.
       {:error, reason} = error when reason in [:unavailable, :result_unconfirmed] -> error

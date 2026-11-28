@@ -887,6 +887,9 @@ defmodule ExAgent.Server do
   returns `{:error, {:continuation_not_ready, status}}`. A matching reference
   can return `{:error, :busy}` while a worker is active. If the owner loses its
   write fence before the claim commits, the call can return `:superseded`.
+  With a pending Writer checkpoint, an exact later ready revision can resume
+  once the Store has fenced that attempt for the same run. Otherwise the
+  pending checkpoint returns `{:error, :checkpoint_pending}`.
 
   Options are `:deps`, `:model_settings`, `:stream_text`, `:tool_call_deltas`,
   `:child_events`, `:estimate_cost`, `:deadline`, `:max_concurrent_requests`,

@@ -607,6 +607,10 @@ defmodule ExAgent.Store.Postgres do
   def capabilities(_config),
     do: %{continuation: :atomic, durability: :durable, snapshot_cas: true}
 
+  @doc false
+  def purge_expired_retention(config, limit),
+    do: config |> conf() |> Retention.purge_expired(limit)
+
   @impl true
   @doc false
   def retention_subject(config, key, action) do

@@ -42,7 +42,7 @@ if Code.ensure_loaded?(Oban) do
     }
 
     alias ExAgent.Jobs.Job
-    alias ExAgent.Jobs.Durable.Storage
+    alias ExAgent.Jobs.Durable.{Schema, Storage}
     alias ExAgent.Message.Usage
     alias ExAgent.Message.Part.JobNotice
     alias ExAgent.Retention.Subject
@@ -275,14 +275,14 @@ if Code.ensure_loaded?(Oban) do
       )
 
       expiry = System.system_time(:millisecond) + ttl_ms
-      stable_id(:crypto.strong_rand_bytes(16), expiry)
+      encode_id(:crypto.strong_rand_bytes(Schema.ordinary_nonce_bytes()), expiry)
     end
 
     @doc false
-    def stable_id(<<nonce::binary-size(16)>>, expiry) do
-      "job_" <>
-        Base.url_encode64(<<expiry::64, nonce::binary>>, padding: false)
-    end
+    def stable_id(<<nonce::binary-size(16)>>, expiry), do: encode_id(nonce, expiry)
+
+    defp encode_id(nonce, expiry),
+      do: "job_" <> Base.url_encode64(<<expiry::64, nonce::binary>>, padding: false)
 
     @doc """
     Commit admission and its first wake-up in one transaction. The ID embeds its
@@ -406,10 +406,15 @@ if Code.ensure_loaded?(Oban) do
         else: :ok
     end
 
-    defp expiry("job_" <> encoded) when byte_size(encoded) == 32 do
+    @ordinary_nonce_bytes Schema.ordinary_nonce_bytes()
+    defp expiry("job_" <> encoded) when byte_size(encoded) in [32, 36] do
       case Base.url_decode64(encoded, padding: false) do
-        {:ok, <<ms::signed-64, _::128>>} when ms > 0 -> {:ok, ms}
-        _ -> {:error, :invalid_record_key}
+        {:ok, <<ms::signed-64, nonce::binary>>}
+        when ms > 0 and byte_size(nonce) in [16, @ordinary_nonce_bytes] ->
+          {:ok, ms}
+
+        _ ->
+          {:error, :invalid_record_key}
       end
     end
 
@@ -1242,10 +1247,11 @@ if Code.ensure_loaded?(Oban) do
     end
 
     @doc """
-    Erase one expired admission after the execution has settled, retaining its
-    scoped ID as a tombstone against clock rollback and stale submissions. C7 history
-    follows its own pruning policy. An outstanding notice or uncertain effect
-    preserves the receipt. A stale wake-up cannot recreate an admission.
+    Erase one expired admission after the execution has settled. The compact
+    tombstone protects against clock rollback and stale submissions. The
+    installed PostgreSQL maintenance can fold tombstones of ordinary IDs into
+    a durable expiry watermark. C7 history follows its own pruning policy.
+    An outstanding notice or uncertain effect preserves the receipt.
     """
     @spec prune(t(), String.t()) :: {:ok, non_neg_integer()} | {:error, term()}
     def prune(h, id) do

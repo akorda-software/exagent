@@ -1975,6 +1975,10 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   `%{mode: :disabled | :snapshot | :atomic, status: :confirmed | :unconfirmed, revision, error}`. La operación
   cuyo guardado falla devuelve `{:error, %CheckpointError{}}`. `:checkpoint_pending`
   bloquea mutaciones hasta que `checkpoint/2` confirma. Se puede retirar un turno de la cola local por recibo.
+  Al reanudar C7, el dueño puede adoptar una revisión posterior `:ready`
+  del mismo run si el diario acredita que el intento del Writer pendiente
+  perdió su fence. Esta excepción usa la referencia exacta y el snapshot
+  confirmado. `reset` y `abort` conservan su reintento de checkpoint.
 - *Retornos sin acuse.* Cuando la llamada sale sin respuesta, Server, Session, Jobs, `BoundedProcessor.shutdown/2`
   y `Maintenance.stats/0` devuelven una tupla en vez de propagar el exit de OTP:
   `:unavailable` (no había proceso con ese pid o nombre: no se envió), `{:delivery_unconfirmed, request_id}`
@@ -3199,11 +3203,20 @@ pueda llegar una referencia antigua. Si se pierde el acuse, el inventario
 previo conserva las referencias al proveedor. El host gestiona copias,
 backups y datos de sus exportadores.
 
-La caducidad finita de una lápida PostgreSQL permite volver a admitir el
-ID. Con IDs nuevos, el marcador vencido sigue ocupando una fila. La poda
-de Jobs conserva sus admisiones retiradas para cercar las entregas tardías.
-El soak de la ola 41 mide ambas poblaciones junto con las filas del diario y
-de Oban para hacer visible el coste físico de la retención.
+Los instaladores supervisan mantenimiento PostgreSQL para la tabla de
+snapshots configurada y la tabla por defecto de Jobs. Cada pasada retira
+en lotes las lápidas finitas vencidas y los enlaces de bifurcación
+desvinculados. El bloqueo de fila mantiene la exclusión con los
+escritores y con un borrado que selle otra generación.
+
+Jobs distingue los IDs nuevos de admisión ordinaria por su nonce de
+19 bytes. Los IDs anteriores y los de Eval conservan su formato de
+16 bytes y sus lápidas individuales. La poda física de admisiones
+ordinarias compara el reloj de PostgreSQL con el plazo del recibo y
+con el plazo codificado en el ID. Un watermark único de la tabla
+avanza en la misma transacción que retira las filas. La admisión
+ordinaria comparte el bloqueo del watermark y cerca cualquier alta
+nueva con plazo igual o anterior, incluso si retrocede el reloj.
 
 Una edición manual de PostgreSQL puede dejar proyecciones sin raíz o con
 una raíz fuera de claim. SQL 6 mantiene el orden de página y devuelve esas
@@ -4318,6 +4331,39 @@ Reabrir uno exige una entrada en el registro de decisiones.
   stock. Azure Chat reanuda una aprobación en ETS y PostgreSQL. Las cuatro
   rutas pasan los siete casos de `mix exagent.qualify` en loopback. G3 queda
   pendiente. [Migración](../guides/migration.md#enable-azure-openai-and-vertex-ai-tools)
+
+### 2026-11-27 — Retención y recuperación del soak (ola 42, Q8)
+
+- **Problema.** El soak de la ola 41 acumulaba lápidas finitas vencidas
+  y admisiones de Jobs ya podadas. Después de un corte PostgreSQL,
+  conciliar una escritura dejaba C7 listo, pero el checkpoint local
+  pendiente impedía que la entrega generada reanudara.
+- **Decisión.** Programar la limpieza en la supervisión generada.
+  Reunir las nuevas lápidas ordinarias de Jobs en un watermark
+  persistente. Conservar las de IDs anteriores, cuya forma también
+  cubre las reservas de nonce de Eval. Después de un corte, el dueño
+  adopta la referencia exacta lista con el intento del Writer cercado.
+  La entrega generada aplaza los intentos que todavía reciben
+  `:checkpoint_pending`.
+- **Alternativas.** Borrar las admisiones tras la fecha del reloj
+  permitiría reactivar IDs al retrocederlo. Reintentar el checkpoint
+  obsoleto contra otra revisión deja el conflicto pendiente. La
+  restauración usa el resultado de la conciliación ya confirmado.
+- **Impacto y migración.** Los IDs de Jobs siguen siendo opacos y sus
+  lectores aceptan ambos formatos. Actualizar productores y workers antes
+  de emitir el formato nuevo. El mantenimiento usa la migración unificada
+  1. Las apps ya generadas incorporan el hijo supervisado y actualizan
+  el manejo de `:checkpoint_pending`.
+  [Migración](../guides/migration.md#apply-postgresql-retention-and-resume-recovery)
+- **Evidencia.** Una prueba con reloj controlado pierde la escritura del
+  outcome, confirma `:uncertain` y concilia por lectura antes de reanudar
+  en el mismo dueño. La prueba conserva el recibo de recuperación y
+  cuenta una sola escritura. PostgreSQL privado prueba el vencimiento de
+  lápidas de familia, el bloqueo concurrente y el rechazo de entregas
+  tardías tras retroceder el reloj de Jobs.
+  El soak de la semilla 42042 obtuvo 1,186 y 0,000 filas/min en snapshots
+  y Jobs. La repetición de 41008 obtuvo 1,010 y −0,010. Ambos perfiles
+  registraron cero duplicados y cero pérdidas sin recibo de incertidumbre.
 
 ### 2026-11-27 — Tools en más proveedores Chat Completions (Q1, corte A)
 

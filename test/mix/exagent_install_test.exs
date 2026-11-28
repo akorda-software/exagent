@@ -362,6 +362,7 @@ defmodule ExAgent.InstallTest do
 
     assert app =~ ~s(namespaces: ["local"])
     assert app =~ "on_ready: &ChatHost.Agents.ResumeWorker.wake_recovered/1"
+    assert app =~ ~r/ChatHost.Repo,.*ExAgent.Store.Postgres.Maintenance/s
     verify_calls!(app, "chat install supervision", stable_calls())
     assert files["mix.exs"] =~ ~s({:oban, "~> 2.24"})
     assert files["config/config.exs"] =~ "exagent: 4"
@@ -390,7 +391,11 @@ defmodule ExAgent.InstallTest do
     project = test_project(app_name: :chat_host, files: skeleton())
 
     changes =
-      compose_task(project, "exagent.install", ~w(--chat --auth --model openai:gpt-4o))
+      compose_task(
+        project,
+        "exagent.install",
+        ~w(--chat --auth --model openai:gpt-4o --table chat_snapshots)
+      )
 
     assert {:ok, installed, %{tasks: [{"exagent.catalog.lock", []}]}} =
              Igniter.Test.apply_igniter(changes)
@@ -399,6 +404,10 @@ defmodule ExAgent.InstallTest do
     assert files["lib/chat_host/agents/chat.ex"] =~ "%ChatHost.Accounts.Scope{"
     assert files["lib/chat_host/agents/chat.ex"] =~ ~s(@default_model "openai:gpt-4o")
     assert files["lib/chat_host/application.ex"] =~ "distinct: true, select: c.owner_id"
+
+    assert files["lib/chat_host/application.ex"] =~
+             ~s(ExAgent.Store.Postgres.Maintenance, [repo: ChatHost.Repo, table: "chat_snapshots"])
+
     assert files["config/config.exs"] =~ "lifeline: [rescue_after: {2, :hours}]"
     assert files["mix.exs"] == project.assigns.test_files["mix.exs"]
 

@@ -196,10 +196,6 @@ defmodule ExAgent.Server.ContinuationOps do
   def resume(%{agent_id: own_id} = state, %{id: id}, _opts, _from) when id != own_id,
     do: {:reply, {:error, :continuation_conflict}, state}
 
-  def resume(%{continuation_checkpoint: token} = state, _reference, _opts, _from)
-      when not is_nil(token),
-      do: {:reply, {:error, :checkpoint_pending}, state}
-
   def resume(state, reference, opts, from) do
     case prepare_resume(state, reference, opts) do
       {:ok, state, opts, run} ->
@@ -220,11 +216,51 @@ defmodule ExAgent.Server.ContinuationOps do
   end
 
   defp prepare_resume(state, reference, opts) do
-    with :ok <- Request.approve_admission(state, opts),
-         {:ok, record, state} <- fenced_record(state, reference) do
+    with {:ok, record, state} <- resumable_record(state, reference, opts) do
       prepare_owned_resume(state, record, reference, opts)
     end
   end
+
+  defp resumable_record(%{continuation_checkpoint: nil} = state, reference, opts) do
+    with :ok <- Request.approve_admission(state, opts), do: fenced_record(state, reference)
+  end
+
+  # Recovery can advance a journal while the owner is holding a failed Writer
+  # command. A newer ready revision with a retired fence proves that the old
+  # command cannot still mutate the journal. Reset and abort keep their exact
+  # retry because they do not belong to a revoked Writer attempt.
+  defp resumable_record(
+         %{
+           current: nil,
+           continuation_abort: nil,
+           continuation_reference: %{run_id: run, attempt_id: attempt},
+           continuation_checkpoint: %{
+             "expected_revision" => expected,
+             "command" => %{
+               "actor_id" => "exagent-runtime",
+               "record_id" => lifetime,
+               "payload" => %{"attempt_id" => attempt, "fence" => fence}
+             }
+           }
+         } = state,
+         %{record_id: lifetime, run_id: run, revision: revision} = reference,
+         opts
+       )
+       when is_binary(attempt) and is_integer(expected) and revision > expected do
+    with :ok <- Request.approve_admission(state, opts),
+         {:ok, record} <- Record.load_resume_record(state.store, state.agent_id, reference),
+         %{"state" => "ready", "fence" => current_fence} when current_fence > fence <-
+           record["execution"],
+         %{status: :paused} = restored <- state_from_record(state, record) do
+      {:ok, record,
+       %{restored | continuation_checkpoint: nil, continuation_checkpoint_error: nil}}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :checkpoint_pending}
+    end
+  end
+
+  defp resumable_record(_state, _reference, _opts), do: {:error, :checkpoint_pending}
 
   defp prepare_owned_resume(state, record, reference, opts) do
     %{continuation_config: config, catalog: catalog} = state

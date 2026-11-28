@@ -8,6 +8,25 @@ if Code.ensure_loaded?(Oban) do
 
     @now "floor(extract(epoch from clock_timestamp()) * 1000)::bigint"
 
+    @reclaimable """
+    phase = 'pruned' AND result_export IS NULL AND #{Schema.ordinary_id_sql()}
+    AND expires_at > 0 AND expires_at = #{Schema.expiry_expression()} AND expires_at <= #{@now}
+    """
+
+    @purge """
+    WITH retired AS MATERIALIZED (
+      SELECT scope, id, expires_at FROM exagent_jobs WHERE #{@reclaimable}
+      ORDER BY expires_at, scope, id LIMIT $1 FOR UPDATE SKIP LOCKED
+    ), advanced AS (
+      UPDATE exagent_jobs
+      SET expires_at = GREATEST(expires_at, (SELECT max(expires_at) FROM retired))
+      WHERE scope = '' AND id = '' AND EXISTS (SELECT 1 FROM retired)
+      RETURNING 1
+    )
+    DELETE FROM exagent_jobs AS jobs USING retired, advanced
+    WHERE jobs.scope = retired.scope AND jobs.id = retired.id
+    """
+
     @schema_check """
     WITH job_table AS (SELECT pg_catalog.to_regclass('exagent_jobs') AS oid),
     expected(name, type, required, default_expr) AS (
@@ -103,14 +122,16 @@ if Code.ensure_loaded?(Oban) do
     def insert(h, id, spec, expires) do
       sql = """
       INSERT INTO exagent_jobs (scope, id, token, spec, expires_at)
-      SELECT $1, $2, $3, $4, $5 WHERE $5::bigint > #{@now}
+      SELECT $1, $2, $3, $4, $5 WHERE $5::bigint > GREATEST(#{@now}, $6::bigint)
       ON CONFLICT (scope, id) DO NOTHING
       RETURNING phase, starting_until, held_revision, notice
       """
 
       token = Base.url_encode64(:crypto.strong_rand_bytes(18), padding: false)
 
-      with {:ok, result} <- query(h, sql, [h.scope, id, token, Jason.encode!(spec), expires]) do
+      with {:ok, floor} <- admission_floor(h, id),
+           {:ok, result} <-
+             query(h, sql, [h.scope, id, token, Jason.encode!(spec), expires, floor]) do
         case result.num_rows do
           1 ->
             {:ok, :new}
@@ -123,6 +144,55 @@ if Code.ensure_loaded?(Oban) do
               error -> error
             end
         end
+      end
+    end
+
+    def purge_retired(repo, limit) do
+      h = %{repo: repo}
+
+      case query(h, "SELECT EXISTS (SELECT 1 FROM exagent_jobs WHERE #{@reclaimable})", []) do
+        {:ok, %{rows: [[true]]}} ->
+          repo.transact(fn ->
+            with {:ok, _} <- expiry_floor(h, "FOR UPDATE"),
+                 {:ok, %{num_rows: count}} <- query(h, @purge, [limit]) do
+              {:ok, count}
+            end
+          end)
+
+        {:ok, %{rows: [[false]]}} ->
+          {:ok, 0}
+
+        {:error, _} = error ->
+          error
+      end
+    end
+
+    defp admission_floor(h, id) do
+      if Schema.ordinary_id?(id), do: expiry_floor(h, "FOR SHARE"), else: {:ok, 0}
+    end
+
+    # Empty scope cannot denote a job. Its watermark serializes removal with
+    # fresh admissions, including after a PostgreSQL clock rollback.
+    defp expiry_floor(h, lock) do
+      sql = "SELECT expires_at FROM exagent_jobs WHERE scope = '' AND id = '' #{lock}"
+
+      case query(h, sql, []) do
+        {:ok, %{rows: [[floor]]}} ->
+          {:ok, floor}
+
+        {:ok, %{rows: []}} ->
+          create = """
+          INSERT INTO exagent_jobs (scope, id, token, spec, expires_at, phase, notice)
+          VALUES ('', '', '', ''::bytea, 0, 'expiry_floor', '')
+          ON CONFLICT (scope, id) DO NOTHING
+          """
+
+          with {:ok, _} <- query(h, create, []),
+               {:ok, %{rows: [[floor]]}} <- query(h, sql, []),
+               do: {:ok, floor}
+
+        {:error, _} = error ->
+          error
       end
     end
 

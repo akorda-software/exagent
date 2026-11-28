@@ -55,7 +55,7 @@ defmodule ChatHost.Agents.ResumeWorker do
       false ->
         {:cancel, :unauthorized}
 
-      {:error, :busy} ->
+      {:error, reason} when reason in [:busy, :checkpoint_pending] ->
         {:snooze, 5}
 
       {:error, {:restore_failed, :subject_erased}} ->

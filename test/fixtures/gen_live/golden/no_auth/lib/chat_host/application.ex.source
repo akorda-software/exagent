@@ -12,6 +12,7 @@ defmodule ChatHost.Application do
       ChatHost.Repo,
       {ExAgent.Conversations,
        [name: ChatHost.Agents.Conversations, server: {ChatHost.Agents, :server_options, []}]},
+      {ExAgent.Store.Postgres.Maintenance, [repo: ChatHost.Repo, table: "exagent_snapshots"]},
       {Oban, Application.fetch_env!(:chat_host, Oban)},
       {DNSCluster, query: Application.get_env(:chat_host, :dns_cluster_query) || :ignore},
       {Phoenix.PubSub, name: ChatHost.PubSub},

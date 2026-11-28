@@ -14,6 +14,37 @@ external system before allowing another attempt. Restoring a backup alone
 cannot undo an external write. For rolling deploys between releases that
 share a Store format level, use the procedure below.
 
+### Apply PostgreSQL retention and resume recovery
+
+Rerun the installer with the same Repo and Store options to add PostgreSQL
+retention maintenance to the host supervisor. For a generated background
+agent, rerun `mix exagent.gen.agent Name --durable`. In a hand-wired
+supervisor, add the maintenance child after the Repo.
+
+```elixir
+{ExAgent.Store.Postgres.Maintenance, repo: MyApp.Repo, table: "exagent_snapshots"}
+```
+
+Use your configured table if you chose a custom name. The child also checks
+the default snapshots table used by Jobs. It uses unified schema version 1
+and removes finite fences only after their existing TTL. Keep assigning a
+finite TTL only when your host can bound late deliveries.
+
+Upgrade every Jobs submitter and Oban consumer before issuing new job IDs.
+Continue storing and passing the full opaque ID. The readers accept existing
+IDs and keep their retired admission rows, including durable Eval nonce
+reservations. New ordinary IDs can use one persisted expiry watermark per
+Jobs table after retirement. Keep that metadata in database backups and
+restores alongside the Jobs rows. A new admission at or below the watermark
+returns `{:error, :expired}` after a backward database clock step.
+
+In an existing generated `Agents.ResumeWorker`, return `{:snooze, 5}` for
+`{:error, :checkpoint_pending}`, as for `:busy`. If the earlier worker already
+cancelled a delivery, read the current C7 record and enqueue a fresh delivery
+with its exact `:ready` reference. The live owner can adopt that revision
+when it proves the interrupted Writer attempt has been fenced. For an
+unconfirmed reset or abort, use the exact `Server.checkpoint/2` retry.
+
 ### Sync coding-agent guidance
 
 Enable `skills: [package_skills: [:exagent]]` in the consuming app's

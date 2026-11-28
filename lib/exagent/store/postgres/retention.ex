@@ -6,6 +6,53 @@ defmodule ExAgent.Store.Postgres.Retention do
   alias ExAgent.Store.Postgres.Leases
 
   @now "floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint"
+  @key_prefix "retention_subject:"
+  @timed ~S|^sealed_until:[A-Za-z0-9_-]{22}:([1-9][0-9]{0,17})$|
+  @timed_family ~S|^forks_erased:\["sealed_until:[A-Za-z0-9_-]{22}:([1-9][0-9]{0,17})","[A-Za-z0-9_-]{22}"\]$|
+  @link ~S|^fork:[0-9a-f]{64}:[A-Za-z0-9_-]{22}$|
+  @family_generation ~S|^forks:\["[^"]*","[^"]*","([A-Za-z0-9_-]{22})",\[|
+  @erased_generation ~S|^forks_erased:\["[^"]*","([A-Za-z0-9_-]{22})"\]$|
+  @single ~S"^(open|closing|sealed|(?:closing|sealed|sealed_pending):[A-Za-z0-9_-]{22})$"
+
+  def purge_expired({_, table, _} = db, limit) do
+    expired = """
+    SELECT key FROM #{table}
+    WHERE starts_with(key, '#{@key_prefix}')
+      AND COALESCE(substring(data FROM $2), substring(data FROM $3))::bigint <= #{@now}
+    ORDER BY key LIMIT $1 FOR UPDATE SKIP LOCKED
+    """
+
+    orphan_forks = """
+    SELECT link.key FROM #{table} AS link
+    LEFT JOIN #{table} AS root ON root.key = '#{@key_prefix}' || split_part(link.data, ':', 2)
+    WHERE starts_with(link.key, '#{@key_prefix}') AND link.data ~ $2
+      AND (root.key IS NULL OR root.data ~ $3 OR root.data ~ $4
+        OR COALESCE(substring(root.data FROM $5), substring(root.data FROM $6))
+           <> split_part(link.data, ':', 3))
+    ORDER BY link.key LIMIT $1 FOR UPDATE OF link SKIP LOCKED
+    """
+
+    with {:ok, expired} <- purge(db, expired, [limit, @timed, @timed_family]),
+         {:ok, forks} <-
+           purge(db, orphan_forks, [
+             limit,
+             @link,
+             @single,
+             @timed,
+             @family_generation,
+             @erased_generation
+           ]),
+         do: {:ok, expired + forks}
+  end
+
+  defp purge({_, table, _} = db, selection, params) do
+    sql = """
+    WITH expired AS (#{selection})
+    DELETE FROM #{table} AS marker USING expired WHERE marker.key = expired.key
+    """
+
+    with {:ok, %{num_rows: count}} <- query(db, sql, params), do: {:ok, count}
+  end
 
   def admit(db, "agent:" <> id, operation), do: admit_scoped(db, id, operation)
   def admit(db, "session:" <> id, _), do: admit_scoped(db, id, :session_snapshot)
@@ -190,7 +237,9 @@ defmodule ExAgent.Store.Postgres.Retention do
     case marker(db, id, lock) do
       {:ok, {:open, :absent}} ->
         sql = "INSERT INTO #{table} (key, data) VALUES ($1, 'open') ON CONFLICT (key) DO NOTHING"
-        with {:ok, _} <- query(db, sql, [key(id)]), do: marker(db, id, lock)
+        # A competing insert can lose its expired row to maintenance before
+        # we lock it. Retry the lookup until the write has a subject lock.
+        with {:ok, _} <- query(db, sql, [key(id)]), do: locked_marker(db, id, lock)
 
       result ->
         result
@@ -291,7 +340,7 @@ defmodule ExAgent.Store.Postgres.Retention do
 
   defp decode_marker(_, _), do: {:error, :invalid_retention_marker}
 
-  defp key({:hash, hash}), do: "retention_subject:" <> hash
+  defp key({:hash, hash}), do: @key_prefix <> hash
   defp key(id), do: key({:hash, Subject.key(id)})
 
   defp query({repo, _, _}, sql, params),

@@ -1,7 +1,18 @@
 defmodule ExAgent.ConversationForkTest do
   use ExUnit.Case, async: false
 
-  alias ExAgent.{Continuation, Conversations, Message, Retention, Server, Store, TestRepo, Tool}
+  alias ExAgent.{
+    Continuation,
+    Conversations,
+    Message,
+    Retention,
+    RuntimeIdentity,
+    Server,
+    Store,
+    TestRepo,
+    Tool
+  }
+
   alias ExAgent.Chat.AISDK
   alias ExAgent.Message.{Part, Request, Response, Usage}
   alias ExAgent.Models.Test
@@ -154,6 +165,79 @@ defmodule ExAgent.ConversationForkTest do
       assert receipt[:snapshot] == :deleted
       assert {:ok, _} = Store.load_agent_snapshot(c.store, "same")
     end
+  end
+
+  @tag :postgres
+  @tag backend: :inline
+  test "PostgreSQL reclaims only expired finite fences and detached links", c do
+    {Store.Postgres, {TestRepo, opts} = config} = c.store.store
+    table = Keyword.fetch!(opts, :table)
+
+    for id <- ~w(expired protected permanent pending closing active-family expired-family) do
+      assert ^id = save_turn(c.store, id)
+    end
+
+    for {root, fork} <- [{"active-family", "active-fork"}, {"expired-family", "erased-fork"}] do
+      assert {:ok, _} = Conversations.fork({c.store, root}, fork, at: "run")
+    end
+
+    for id <- ~w(expired protected expired-family) do
+      assert {:ok, receipt} = Retention.erase(c.store, id, tombstone_ttl: 60_000)
+      assert receipt[:tombstone] == :sealed
+    end
+
+    assert {:ok, _} = Retention.erase(c.store, "permanent", [])
+    unavailable = [{{String, nil}, "unsupported"}]
+    assert {:ok, _} = Retention.erase(c.store, "pending", tombstone_ttl: 1, memory: unavailable)
+    assert {:ok, %{phase: :closing}} = Subject.access(c.store, "closing", :fence)
+    assert {:ok, 0} = Store.Postgres.purge_expired_retention(config, 100)
+
+    for id <- ~w(expired expired-family) do
+      key = retention_key(id)
+      assert [[marker]] = TestRepo.query!("SELECT data FROM #{table} WHERE key = $1", [key]).rows
+
+      aged =
+        Regex.replace(~r/sealed_until:([A-Za-z0-9_-]{22}):[0-9]+/, marker, "sealed_until:\\1:1")
+
+      TestRepo.query!("UPDATE #{table} SET data = $2 WHERE key = $1", [key, aged])
+    end
+
+    # A shared writer lock on an expired fence must not stall the sweep.
+    locked = retention_key("expired")
+
+    assert {:ok, :checked} =
+             TestRepo.transact(fn ->
+               TestRepo.query!("SELECT 1 FROM #{table} WHERE key = $1 FOR SHARE", [locked])
+
+               assert {:ok, 2} =
+                        Task.async(fn -> Store.Postgres.purge_expired_retention(config, 1) end)
+                        |> Task.await()
+
+               {:ok, :checked}
+             end)
+
+    assert {:ok, 1} = Store.Postgres.purge_expired_retention(config, 1)
+    assert {:ok, 0} = Store.Postgres.purge_expired_retention(config, 100)
+
+    keys = Enum.map(~w(expired expired-family erased-fork), &retention_key/1)
+    assert %{rows: []} = TestRepo.query!("SELECT key FROM #{table} WHERE key = ANY($1)", [keys])
+
+    for id <- ~w(protected permanent pending) do
+      assert {:ok, %{phase: :sealed}} = Subject.access(c.store, id, :status)
+
+      assert {:error, :subject_erased} =
+               Store.save_agent_snapshot(c.store, Snapshot.new(agent_id: id, history: []))
+    end
+
+    assert {:ok, %{phase: :closing}} = Subject.access(c.store, "closing", :status)
+    assert {:ok, %{fork?: true, phase: :open}} = Subject.access(c.store, "active-fork", :status)
+    assert "erased-fork" == save_turn(c.store, "erased-fork")
+    assert "expired" == save_turn(c.store, "expired")
+  end
+
+  defp retention_key(id) do
+    {:ok, physical} = RuntimeIdentity.key(@namespace, :agent, id)
+    "retention_subject:" <> Subject.key(physical)
   end
 
   test "forking an earlier turn can leave a later open tool batch with its owner", c do
