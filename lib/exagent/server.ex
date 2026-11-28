@@ -398,20 +398,31 @@ defmodule ExAgent.Server do
     )
   end
 
+  @doc validated_options: {Fork, [:destination]}
   @doc """
   Fork before a settled user turn and submit its original prompt to the branch.
 
   Set `destination: {manager, new_id}` for a Conversations manager that restores
   the same scoped Store. By default this selects the latest user turn. Pass its
   root run ID as `:at` to select explicitly and `:prompt` to submit an edit.
-  `:run_options` are the options of `send_message/3` for the new turn, except for
-  history override and queueing. Candidate run options retain their tier.
-  An optional `:admit` function receives the
-  branch key and validated prompt after branch creation and before the send.
+  Pass new-turn options in `:run_options` using the options of `send_message/3`.
+  Regeneration supplies the forked history and disables queueing. It rejects
+  `:message_history` and `:queue` in `:run_options`.
+  An optional `:admit` function receives the branch key and validated prompt
+  after branch creation and before the send.
   Return `:ok` to proceed or `{:error, reason}` to refuse admission. Use
   `:timeout` (5,000 ms by default) for fork acknowledgement and destination
   activation. Invalid option keys, destinations, turn IDs and callbacks raise
   `ArgumentError`. An invalid replacement prompt returns an error before the fork.
+
+  The source requires a scoped Store backed by supervised ETS or PostgreSQL.
+  Other sources return `:unsupported_store_capability`. An unconfirmed
+  checkpoint returns `:checkpoint_pending`. During a run, selecting the
+  latest user turn or the active run's ID returns `:busy`. A missing target
+  returns `:turn_not_found`. A stored turn without a settled terminal returns
+  `:turn_not_closed`. An unresolved effect in the selected history returns
+  `:open_effects`, including a pending approval in the target turn. Select an
+  earlier settled turn by ID while a later turn waits for approval.
 
   On success the result includes `:branch` and the normal admission receipt.
   A missing destination manager uses no family slot. A refused admission
@@ -429,14 +440,21 @@ defmodule ExAgent.Server do
   def regenerate(server, opts),
     do: Fork.regenerate(server, opts, @submit_options -- [:message_history])
 
+  @doc validated_options: {[timeout: CallTimeout.default()], []}
   @doc """
-  Read the latest user turn from an idle owner. On success, `:turn_ref` is
-  its root run ID and `:prompt` is the original user content. Use the returned
-  ID as `:at` when staging an edit in a trusted host.
+  Read the latest confirmed user turn from the owner's scoped Store.
+  On success, `:turn_ref` is its root run ID and `:prompt` is the original
+  user content. Pass the ID as `:at` when staging an edit in a trusted host.
+  The fork checks the selected history again.
 
-  The read returns `{:error, :turn_not_found}` without a stored user turn
-  and `{:error, :turn_not_closed}` while the owner is busy or a checkpoint
-  is pending. The call timeout defaults to 5,000 ms.
+  With the default selection `:last_user`, the source checks match
+  `regenerate/2`. Expect `:checkpoint_pending` while persistence is
+  unconfirmed, `:busy` while a run is active, and `:open_effects` for a
+  pending approval in the selected turn. An absent user turn returns
+  `:turn_not_found` and a stored turn without a settled terminal returns
+  `:turn_not_closed`. An unsupported Store returns `:unsupported_store_capability`.
+  An unavailable owner returns `{:error, :unavailable}`. Set `:timeout`
+  to bound the wait (5,000 ms by default).
   """
   @spec regeneration_target(GenServer.server(), keyword()) :: {:ok, map()} | {:error, term()}
   def regeneration_target(server, opts \\ []), do: read(server, :regeneration_target, opts)

@@ -2122,8 +2122,25 @@
          {:function, :new_admission_key, 1, [stability: :stable, arities: [0, 1]]},
          {:function, :pending, 2, [stability: :stable, arities: [1, 2]]},
          {:function, :receipt, 3, [stability: :stable, arities: [2, 3]]},
-         {:function, :regenerate, 2, [stability: :stable, arities: [2]]},
-         {:function, :regeneration_target, 2, [stability: :stable, arities: [1, 2]]},
+         {:function, :regenerate, 2,
+          [
+            stability: :stable,
+            arities: [2],
+            validated_options: [
+              {:admit, :optional, {:default, nil}, :stable},
+              {:at, :optional, {:default, :last_user}, :stable},
+              {:destination, :required, :no_validator_default, :stable},
+              {:prompt, :optional, {:default, nil}, :stable},
+              {:run_options, :optional, {:default, []}, :stable},
+              {:timeout, :optional, {:default, 5000}, :stable}
+            ]
+          ]},
+         {:function, :regeneration_target, 2,
+          [
+            stability: :stable,
+            arities: [1, 2],
+            validated_options: [{:timeout, :optional, {:default, 5000}, :stable}]
+          ]},
          {:function, :reset, 2, [stability: :stable, arities: [1, 2]]},
          {:function, :resume, 3,
           [

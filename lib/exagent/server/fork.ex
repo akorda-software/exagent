@@ -10,21 +10,18 @@ defmodule ExAgent.Server.Fork do
   alias ExAgent.Server.Request, as: TurnRequest
   alias ExAgent.Store.Scope
 
+  @regenerate_options [
+    :destination,
+    at: :last_user,
+    prompt: nil,
+    run_options: [],
+    admit: nil,
+    timeout: CallTimeout.default()
+  ]
+  @moduledoc validated_option_keys: @regenerate_options
+
   def regenerate(server, opts, allowed_run_options) do
-    opts =
-      Options.validate!(
-        opts,
-        "Server.regenerate",
-        [
-          :destination,
-          at: :last_user,
-          prompt: nil,
-          run_options: [],
-          admit: nil,
-          timeout: CallTimeout.default()
-        ],
-        [:destination]
-      )
+    opts = Options.validate!(opts, "Server.regenerate", @regenerate_options, [:destination])
 
     {manager, new_id} =
       case opts[:destination] do
@@ -126,36 +123,48 @@ defmodule ExAgent.Server.Fork do
     end
   end
 
-  @doc stability: :candidate
-
   def regeneration_target(state) do
-    if state.status == :idle and is_nil(state.checkpoint_error) and
-         is_nil(state.continuation_checkpoint) do
-      {:reply, target(state.history), state}
-    else
-      {:reply, {:error, :turn_not_closed}, state}
-    end
+    cut = {:before, :last_user}
+
+    result =
+      with :ok <- source_ready(state, cut),
+           {:ok, snapshot, messages, execution} <- load_source(state.store, state.agent_id),
+           {:ok, turn, _before, _through, prompt} <-
+             settled_turn(messages, cut, snapshot, execution) do
+        {:ok, %{turn_ref: turn.id, prompt: prompt}}
+      else
+        {:error, :not_found} -> {:error, :turn_not_found}
+        error -> error
+      end
+
+    {:reply, result, state}
   end
 
   def fork_history(state, new_id, cut) do
     result =
-      cond do
-        Lifecycle.conversation_draining?(state) ->
-          {:error, :unavailable}
-
-        state.checkpoint_error || state.continuation_checkpoint ->
-          {:error, :checkpoint_pending}
-
-        cut == {:before, :last_user} and state.current ->
-          {:error, :busy}
-
-        true ->
-          with {:ok, {receipt, prompt, generation}} <-
-                 create(state.store, state.agent_id, new_id, cut),
-               do: {:ok, {receipt, prompt, state.store, generation}}
+      with :ok <- source_ready(state, cut),
+           {:ok, {receipt, prompt, generation}} <-
+             create(state.store, state.agent_id, new_id, cut) do
+        {:ok, {receipt, prompt, state.store, generation}}
       end
 
     {:reply, result, state}
+  end
+
+  defp source_ready(state, cut) do
+    cond do
+      Lifecycle.conversation_draining?(state) ->
+        {:error, :unavailable}
+
+      state.checkpoint_error || state.continuation_checkpoint ->
+        {:error, :checkpoint_pending}
+
+      state.current && cut in [{:before, :last_user}, {:before, state.current.run_id}] ->
+        {:error, :busy}
+
+      true ->
+        :ok
+    end
   end
 
   def check_store(state, store, key) do
@@ -234,13 +243,27 @@ defmodule ExAgent.Server.Fork do
     end
   end
 
-  def target(history) do
-    case choose_turn(turn_starts(history), {:before, :last_user}) do
-      %{id: id, input: %Part.User{content: content}} when is_binary(id) ->
-        {:ok, %{turn_ref: id, prompt: content}}
+  defp load_source(store, id) do
+    with {:ok, scoped, {module, _}, namespace} when module in [Store.ETS, Store.Postgres] <-
+           Store.scope_parts(store),
+         %{continuation: :atomic} <- Store.capabilities(scoped),
+         :ok <- Subject.open?(scoped, id) do
+      case Store.load_record(scoped, :agent, id) do
+        {:ok, record} ->
+          with {:ok, {snapshot, history}} <-
+                 Record.snapshot_with_history(record["snapshot"], {namespace, :agent, id}),
+               do: record_source(record, snapshot, history)
 
-      _ ->
-        {:error, :turn_not_found}
+        {:error, :legacy_snapshot} ->
+          with {:ok, snapshot} <- Store.load_agent_snapshot(scoped, id),
+               do: source(snapshot, nil)
+
+        error ->
+          error
+      end
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :unsupported_store_capability}
     end
   end
 
@@ -248,9 +271,7 @@ defmodule ExAgent.Server.Fork do
   def build(bytes, {namespace, :agent, origin} = key, physical, destination, cut) do
     with {:ok, source} when not is_nil(source) <- Subject.read(bytes, key, physical),
          {:ok, snapshot, messages, execution} <- source(source, key),
-         {:ok, turn, before, through} <- select(messages, cut),
-         :ok <- closed(through, before, turn, snapshot, execution),
-         {:ok, prompt} <- prompt(turn.input, cut),
+         {:ok, turn, before, through, prompt} <- settled_turn(messages, cut, snapshot, execution),
          history = if(match?({:after, _}, cut), do: through, else: before),
          {history, rows} <- retire_reasoning(history, snapshot.accepted_rows || []),
          :ok <- Retention.check(history, Record.max_bytes(), :history) do
@@ -269,24 +290,36 @@ defmodule ExAgent.Server.Fork do
 
       {:ok, seed, %{namespace: namespace, id: destination, forked_from: lineage}, prompt}
     else
+      {:ok, nil} when elem(cut, 0) == :before -> {:error, :turn_not_found}
       {:ok, nil} -> {:error, :not_found}
       error -> error
     end
   end
 
   defp source(%Record.Checked{record: record, history: history}, key) do
-    with {:ok, snapshot} <- Record.snapshot(record["snapshot"], key) do
-      history =
-        if GuardrailEvidence.unreviewed_reconciled_response?(record),
-          do: Enum.drop(history, -1),
-          else: history
-
-      {:ok, snapshot, history, record["execution"]}
-    end
+    with {:ok, snapshot} <- Record.snapshot(record["snapshot"], key),
+         do: record_source(record, snapshot, history)
   end
 
   defp source(%Snapshot{} = snapshot, _key) do
     with {:ok, history} <- Snapshot.messages(snapshot), do: {:ok, snapshot, history, nil}
+  end
+
+  defp record_source(record, snapshot, history) do
+    history =
+      if GuardrailEvidence.unreviewed_reconciled_response?(record),
+        do: Enum.drop(history, -1),
+        else: history
+
+    {:ok, snapshot, history, record["execution"]}
+  end
+
+  defp settled_turn(messages, cut, snapshot, execution) do
+    with {:ok, turn, before, through} <- select(messages, cut),
+         :ok <- closed(through, before, turn, snapshot, execution),
+         {:ok, prompt} <- prompt(turn.input, cut) do
+      {:ok, turn, before, through, prompt}
+    end
   end
 
   defp select(messages, cut) do

@@ -172,6 +172,11 @@ deliberado, ejecuta `mix exagent.api.manifest` desde el checkout y revisa el
 diff junto con el cambio de contrato y su migración. La política de
 compatibilidad abarca también la semántica y los formatos documentados.
 
+La sonda de las reglas de uso y las skills comprueba los switches de las
+tareas y las claves literales de opciones con esquema publicado. Los
+switches comunes de Igniter se leen de su contrato. La comprobación de
+opciones abarca las listas keyword visibles al final de la llamada.
+
 Las llamadas que emiten `mix exagent.install`, `mix exagent.gen.live`,
 `mix exagent.gen.agent` y `mix exagent.gen.approvals` en 3.0 se mantienen
 compatibles en 3.x. Una ruptura requiere un ciclo de
@@ -1664,7 +1669,16 @@ las firmas por parte que Gemini necesita para intercambios cerrados.
 
 Regenerar conserva el prefijo anterior al turno de usuario seleccionado.
 El dueño nuevo recibe el prompt original o la edición y lo admite con
-`send_message/3`. La aplicación autoriza la operación, conserva el ID
+`send_message/3`. La consulta `Server.regeneration_target/1,2` lee el
+historial confirmado y aplica los mismos checks de origen que la regeneración
+del último turno. Devuelve `:checkpoint_pending` si la persistencia está
+pendiente y `:busy` si hay un run activo. La falta de un turno devuelve
+`:turn_not_found` y un turno almacenado sin terminal asentado devuelve
+`:turn_not_closed`. Una aprobación en el turno seleccionado mantiene
+`:open_effects`. El ID de un turno anterior asentado permite regenerar ese
+turno mientras la pausa posterior sigue con su dueño. La escritura vuelve
+a comprobar el historial dentro de la operación de retención del Store.
+La aplicación autoriza la operación, conserva el ID
 de destino y puede reconciliar su nuevo recibo de admisión. LiveView
 ofrece regenerar y editar el último mensaje de texto y muestra
 el aviso de `:fork_limit`. `Chat.AISDK`
@@ -4327,6 +4341,26 @@ Reabrir uno exige una entrada en el registro de decisiones.
   `Store.namespace/1` desde las plantillas actualizadas. G3 del recorrido
   final queda abierto en el
   [roadmap](../development/roadmap.md#fase-g--puertas-de-publicación-30).
+
+### 2026-11-28 — Errores de regeneración y opciones en la sonda (QA-w42 H4–H5)
+
+- **Problema.** El lector devolvía `:turn_not_closed` durante un run o
+  checkpoint y anunciaba como regenerable un turno sin respuesta asentada.
+  La sonda dejaba pasar opciones y switches inventados.
+- **Decisión.** El lector y el escritor comparten el control del dueño y
+  la selección y el cierre del turno confirmado. Unificar el error en el
+  lector solo según el estado del dueño dejaría fuera los turnos sin
+  terminal y las pausas de un turno posterior al corte. El manifiesto
+  recoge los seis parámetros de nivel superior que valida `regenerate/2`
+  y el plazo opcional de `regeneration_target/2`.
+- **Impacto.** Un host 3.0-dev debe distinguir `:checkpoint_pending`,
+  `:busy` y `:open_effects` en sus cláusulas de regeneración. Una
+  regeneración sobre un origen sin historial devuelve `:turn_not_found`.
+  El lector necesita el mismo Store acotado que el escritor.
+  [Migración](../guides/migration.md#fork-and-regenerate-conversations)
+- **Evidencia.** Las pruebas de contrato ejercitan los errores de origen
+  y de admisión. Las mutaciones de la sonda distinguen un switch u opción
+  literal desconocidos de una extensión candidata declarada.
 
 ### 2026-11-27 — Dialyzer y calidad del host Phoenix (ola 42, Q7)
 

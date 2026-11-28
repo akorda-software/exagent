@@ -11,17 +11,19 @@ defmodule ExAgent.Test.APIContract do
         do: {module, name, arity}
   end
 
-  def references(ast) do
+  def references(ast, names \\ %{}) do
     aliases =
       for {:alias, _, [target | options]} <- Macro.prewalker(ast),
           {name, path} <- exagent_aliases(target, List.first(options, [])),
           into: %{},
           do: {name, Module.concat(path)}
 
+    names = Map.merge(names, aliases)
+
     imports =
       for {directive, _, [target | options]} <- Macro.prewalker(ast),
           directive in [:import, :use],
-          module = exagent_module(target, aliases),
+          module = exagent_module(target, names),
           directive == :import or module in [ExAgent.Tools, ExAgent.Case],
           Code.ensure_loaded?(module),
           do: {module, List.first(options, [])}
@@ -34,16 +36,16 @@ defmodule ExAgent.Test.APIContract do
           {Macro.pipe(left, right, 0), refs}
 
         {:&, _, [{:/, _, [{{:., _, [module, name]}, _, []}, arity]}]}, refs ->
-          {nil, track(refs, aliases, module, name, arity)}
+          {nil, track(refs, names, module, name, arity)}
 
         {{:., _, [module, name]}, _, args} = node, refs when name != :{} ->
-          {node, track(refs, aliases, module, name, length(args), keywords(args))}
+          {node, track(refs, names, module, name, length(args), keywords(args))}
 
         {:use, _, [module | opts]} = node, refs ->
-          {node, track(refs, aliases, module, :__using__, 1, keywords(opts))}
+          {node, track(refs, names, module, :__using__, 1, keywords(opts))}
 
         {:__aliases__, _, _} = node, refs ->
-          {node, track(refs, aliases, node, nil, nil)}
+          {node, track(refs, names, node, nil, nil)}
 
         {name, _, args} = node, refs when is_atom(name) and is_list(args) ->
           arity = length(args)
@@ -103,18 +105,18 @@ defmodule ExAgent.Test.APIContract do
 
   defp exagent_aliases(_, _), do: []
 
-  defp track(refs, aliases, target, name, arity, keywords \\ []) do
-    case exagent_module(target, aliases) do
+  defp track(refs, names, target, name, arity, keywords \\ []) do
+    case exagent_module(target, names) do
       nil -> refs
       module -> MapSet.put(refs, {module, name, arity, keywords})
     end
   end
 
-  defp exagent_module({:__aliases__, _, [first | rest] = path}, aliases) do
+  defp exagent_module({:__aliases__, _, [first | rest] = path}, names) do
     cond do
       exagent_path?(path) -> Module.concat(path)
-      module = aliases[first] -> Module.concat([module | rest])
-      true -> nil
+      module = names[first] -> Module.concat([module | rest])
+      true -> names[Enum.map_join(path, ".", &Atom.to_string/1)]
     end
   end
 

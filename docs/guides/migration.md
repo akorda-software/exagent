@@ -604,6 +604,19 @@ host-owned templates. Check the app's prompt policy and row registration
 hooks. [Runtime guide](runtime-and-events.md#fork-and-regenerate-conversations) ·
 [AI SDK transport](recipes/framework-integrations.md#encode-a-vercel-ai-sdk-stream)
 
+For hosts adopting the 3.0 development API, update pattern matches on
+`Server.regeneration_target/1,2`. Wait for persistence on
+`:checkpoint_pending` or for the run to finish on `:busy`. An approval
+pause returns `:open_effects` when it affects the selected turn. Use the
+normal approval and continuation flow to settle that turn. Reserve
+`:turn_not_closed` for a stored turn without a settled terminal.
+An explicit `:at` pointing to the active run also returns `:busy`.
+Match `:turn_not_found` from either call for a missing turn, including
+`regenerate/2` on an empty source where it previously returned `:not_found`.
+The target read now requires a scoped Store backed by supervised ETS or
+PostgreSQL. Use
+`Server.history/1` to read the messages of an in-memory owner.
+
 For inventory or erasure, authorize access to the linked conversations
 and their dependent stores. `Retention.inventory/2` can return
 `{:conversation, id}` for each retained member. `Retention.erase/3` applies

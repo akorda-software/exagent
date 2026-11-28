@@ -70,6 +70,11 @@ defmodule ExAgent.ConversationForkTest do
       assert_receive :tool_ran
       assert first.usage.input_tokens > 0
       assert {:ok, second} = Server.chat(source, "Later question")
+
+      assert {:ok, %{turn_ref: ref, prompt: "Later question"}} =
+               Server.regeneration_target(source)
+
+      assert ref == second.run_id
       assert {:ok, record} = Store.load_record(c.store, :agent, "source")
 
       assert {:ok, %{id: "fork", namespace: @namespace, forked_from: lineage}} =
@@ -249,6 +254,13 @@ defmodule ExAgent.ConversationForkTest do
     assert {:ok, first} = Server.chat(source, "Closed question")
     assert {:ok, %{status: :paused} = pending} = Server.chat(source, "Open question")
 
+    start_manager(c)
+    assert_regeneration_error(c, source, :open_effects)
+
+    assert {:ok, %{branch: %{forked_from: %{"turn_ref" => turn_ref}}}} =
+             Server.regenerate(source, destination: {@manager, "earlier"}, at: first.run_id)
+
+    assert turn_ref == first.run_id
     assert {:error, :open_effects} = Conversations.fork(source, "blocked", at: pending.run_id)
     assert {:error, :not_found} = Store.load_agent_snapshot(c.store, "blocked")
     assert {:ok, _} = Conversations.fork(source, "closed", at: first.run_id)
@@ -294,6 +306,107 @@ defmodule ExAgent.ConversationForkTest do
     assert {:error, :not_found} = Store.load_agent_snapshot(c.store, "missing")
   end
 
+  test "an unavailable source returns the same error for both regeneration calls", c do
+    source = owner(c, "source", ExAgent.new(model: %Test{}))
+    start_manager(c)
+    stop_supervised!({Server, "source"})
+
+    assert_regeneration_error(c, source, :unavailable)
+  end
+
+  test "regeneration reports a missing user turn", c do
+    source = owner(c, "source", ExAgent.new(model: %Test{script: ["Answer"]}))
+    start_manager(c)
+    assert_regeneration_error(c, source, :turn_not_found)
+
+    assert {:ok, %{run_id: id}} = Server.chat(source, "Stored question")
+    assert {:ok, %{turn_ref: ^id}} = Server.regeneration_target(source)
+
+    assert {:error, :turn_not_found} =
+             Server.regenerate(source, destination: {@manager, "branch"}, at: "missing-run")
+  end
+
+  test "regeneration requires a scoped Store that supports branches", c do
+    start_manager(c)
+
+    unsupervised = :ets.new(:unsupervised_store, [:ordered_set, :public])
+
+    for store <- [nil, {Store.ETS, unsupervised}] do
+      source =
+        start_supervised!(
+          {Server,
+           agent: ExAgent.new(model: %Test{script: ["Answer"]}),
+           namespace: @namespace,
+           store: store}
+        )
+
+      assert {:ok, _} = Server.chat(source, "Question")
+      assert_regeneration_error(c, source, :unsupported_store_capability)
+    end
+  end
+
+  test "regeneration reports a stored turn with no terminal response as unclosed", c do
+    history = [%Request{run_id: "incomplete", parts: [%Part.User{content: "Question"}]}]
+
+    assert :ok =
+             Store.save_agent_snapshot(
+               c.store,
+               Snapshot.new(agent_id: "source", history: history)
+             )
+
+    source =
+      start_supervised!(
+        {Server,
+         agent: ExAgent.new(model: %Test{}),
+         agent_id: "source",
+         namespace: @namespace,
+         store: c.store}
+      )
+
+    start_manager(c)
+    assert_regeneration_error(c, source, :turn_not_closed)
+  end
+
+  test "regeneration reports a running turn as busy", c do
+    test = self()
+
+    wait = fn _, _ ->
+      send(test, {:model_running, self()})
+
+      receive do
+        :finish -> "Answer"
+      end
+    end
+
+    source = owner(c, "source", ExAgent.new(model: %Test{script: [wait]}))
+    start_manager(c)
+    assert {:ok, %{run_id: id}} = Server.send_message(source, "New question")
+    assert_receive {:model_running, worker}, 1_000
+
+    assert_regeneration_error(c, source, :busy)
+
+    assert {:error, :busy} =
+             Server.regenerate(source, destination: {@manager, "explicit"}, at: id)
+
+    send(worker, :finish)
+  end
+
+  test "regeneration reports an unconfirmed checkpoint before looking for a turn", c do
+    source = owner(c, "source", ExAgent.new(model: %Test{}))
+    start_manager(c)
+
+    for field <- [:checkpoint_error, :continuation_checkpoint] do
+      # Inject each pending marker at the owner boundary without a timing race.
+      :sys.replace_state(source, &Map.put(&1, field, :unconfirmed))
+
+      try do
+        assert_regeneration_error(c, source, :checkpoint_pending)
+      after
+        :sys.replace_state(source, &Map.put(&1, field, nil))
+      end
+    end
+  end
+
   test "discard protects live or used branches and the family's only inventory references", c do
     source = save_turn(c.store, "source")
     assert {:ok, _} = Conversations.fork({c.store, source}, "used", at: "run")
@@ -312,16 +425,8 @@ defmodule ExAgent.ConversationForkTest do
 
   test "rejected regenerations leave no branches and consume no slots", c do
     source = owner(c, "source", ExAgent.new(model: %Test{script: ["Old answer"]}))
-    assert {:ok, _} = Server.chat(source, "Question")
-
-    start_supervised!(
-      {Conversations,
-       name: @manager,
-       partitions: 1,
-       server: fn _ ->
-         [agent: ExAgent.new(model: %Test{}), store: c.store, continuation: continuation(c)]
-       end}
-    )
+    assert {:ok, %{run_id: id}} = Server.chat(source, "Question")
+    start_manager(c)
 
     for number <- 1..65 do
       id = "refused-#{number}"
@@ -337,6 +442,47 @@ defmodule ExAgent.ConversationForkTest do
 
     assert {:ok, %{branch: %{id: "success"}}} =
              Server.regenerate(source, destination: {@manager, "success"})
+
+    for number <- 1..63 do
+      assert {:ok, _} = Conversations.fork(source, "fork-#{number}", at: id)
+    end
+
+    assert {:error, :fork_limit} =
+             Server.regenerate(source, destination: {@manager, "over-limit"})
+  end
+
+  test "a regeneration error reports the branch when it has a live owner", c do
+    source = owner(c, "source", ExAgent.new(model: %Test{script: ["Original answer"]}))
+    assert {:ok, _} = Server.chat(source, "Question")
+    start_manager(c)
+
+    admit = fn key, _ ->
+      assert {:ok, _} = Conversations.ensure(@manager, key, create: false)
+      {:error, :policy}
+    end
+
+    assert {:error, {:branch_created, %{id: "retained"}, :policy}} =
+             Server.regenerate(source, destination: {@manager, "retained"}, admit: admit)
+
+    assert {:ok, %Snapshot{}} = Store.load_agent_snapshot(c.store, "retained")
+  end
+
+  test "regeneration validates its options and replacement prompt before forking", c do
+    source = owner(c, "source", ExAgent.new(model: %Test{script: ["Original answer"]}))
+    assert {:ok, _} = Server.chat(source, "Question")
+    start_manager(c)
+    opts = [destination: {@manager, "branch"}]
+
+    assert_raise ArgumentError, fn -> Server.regenerate(source, queue: false) end
+
+    for option <- [:queue, :message_history] do
+      assert_raise ArgumentError, fn ->
+        Server.regenerate(source, opts ++ [run_options: [{option, nil}]])
+      end
+    end
+
+    assert {:error, :invalid_prompt} = Server.regenerate(source, opts ++ [prompt: false])
+    assert {:error, :not_found} = Store.load_agent_snapshot(c.store, "branch")
   end
 
   test "open external deferral in a branch retains the whole primary family", c do
@@ -499,6 +645,10 @@ defmodule ExAgent.ConversationForkTest do
              Server.regeneration_target(source)
 
     assert ref == old.run_id
+
+    assert {:ok, %{turn_ref: ^ref, prompt: "Original second question"}} =
+             Server.regeneration_target(source, timeout: 5_000)
+
     test = self()
 
     start_supervised!(
@@ -617,6 +767,24 @@ defmodule ExAgent.ConversationForkTest do
     do: {:tool_calls, [%Part.ToolCall{tool_name: "memo", args: %{}, tool_call_id: "memo-1"}]}
 
   defp tool(fun), do: Tool.new(name: "memo", call: fn _, _ -> fun.() end)
+
+  defp assert_regeneration_error(c, source, reason) do
+    assert {:error, ^reason} = Server.regeneration_target(source)
+    assert {:error, ^reason} = Server.regeneration_target(source, timeout: 5_000)
+    assert {:error, ^reason} = Server.regenerate(source, destination: {@manager, "branch"})
+    assert {:error, :not_found} = Store.load_agent_snapshot(c.store, "branch")
+  end
+
+  defp start_manager(c) do
+    start_supervised!(
+      {Conversations,
+       name: @manager,
+       partitions: 1,
+       server: fn _ ->
+         [agent: ExAgent.new(model: %Test{}), store: c.store, continuation: continuation(c)]
+       end}
+    )
+  end
 
   defp owner(c, id, agent) do
     start_supervised!(

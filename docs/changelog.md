@@ -664,6 +664,16 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   Existing applications can keep their code, cassettes and persisted data.
   [Support policy](guides/support.md#api-stability)
 
+- `Server.regeneration_target/1,2` and `Server.regenerate/2` share source
+  checks for the latest user turn. An unconfirmed checkpoint returns
+  `:checkpoint_pending`, an active run returns `:busy`, and a selected
+  turn awaiting approval returns `:open_effects`. Both use
+  `:turn_not_found` when there is no stored user turn. The manifest
+  records the six top-level regeneration options and the target read's
+  `:timeout`. The usage-rule and skill check rejects undeclared Mix
+  switches and literal option keys in published schemas.
+  [Migration](guides/migration.md#fork-and-regenerate-conversations)
+
 - `ExAgent.Migration` is stable. Published unified PostgreSQL versions
   retain their DDL in both directions. The standalone adapter helpers
   carry a 4.0 removal notice. Existing 2.x host migrations can still
