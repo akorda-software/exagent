@@ -1,0 +1,9 @@
+{
+  "models": [
+    {"route": "ollama:llama3.1:8b", "quantization": "Q4_K_M"},
+    {"route": "ollama:deepseek-r1:8b", "quantization": "Q4_K_M"},
+    {"route": "ollama:llama3.2:3b", "quantization": "Q4_K_M"},
+    {"route": "ollama:qwen2.5:7b", "quantization": "Q4_K_M"},
+    {"route": "ollama:qwen3:14b", "quantization": "Q4_K_M"}
+  ]
+}

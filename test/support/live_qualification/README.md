@@ -1,5 +1,117 @@
 # Live qualification gate (per profile)
 
+## P1 de la ola 44 con modelos abiertos
+
+`open_models.py` ejecuta `mix exagent.qualify --model <ruta> --json --yes`
+una vez por modelo y repite el oráculo de la tarea 12 del marcador en buffered
+y stream. Usa la misma consulta de `RIVET-42` y verifica una
+ejecución local de `lookup_stock` con los argumentos esperados, el recibo
+ligado a la llamada en el segundo POST y la frase final exacta del marcador.
+El informe recoge por separado el resultado de ese recorrido y la forma del
+sobre de cada llamada.
+[Tarea 12 del marcador](../skills_scorecard/tasks/ollama-tool.exs)
+
+Ejecuta desde la raíz del checkout con Python 3, las dependencias de `MIX_ENV=test`
+y el tooling del proyecto. Este comando presupone un servidor Ollama autorizado
+con los cinco tags ya instalados. [Tooling del proyecto](../../../docs/development/environment.md)
+
+```sh
+python3 test/support/live_qualification/open_models.py --live --backend ollama \
+  --endpoint http://127.0.0.1:11434 \
+  --plan test/support/live_qualification/open_models_ollama.json \
+  --repetitions 100 --seed 44 --temperature 0 \
+  --artifacts /var/tmp/exagent-p1-ollama-01
+```
+
+El directorio de artefactos se crea con permisos `0700` y debe ser nuevo. Cada
+modelo tiene 100 ensayos por modo, con hasta un POST de seguimiento por ensayo.
+`qualify` añade hasta 10 peticiones por modelo. El relay local añade los mismos
+`seed` y `temperature` a todos los POST y entrega las respuestas a ReqLLM stock
+en su modalidad original. Los valores fijados son los enviados al servidor.
+El ensayo repite una única consulta y caracteriza la configuración ensayada.
+
+### Lista propuesta antes de medir
+
+Los cinco tags `Q4_K_M` corresponden a las familias con mayor número de
+descargas que mostraba la biblioteca de Ollama con la etiqueta `tools` y una
+variante local de este tamaño. La cifra cuenta descargas de la familia. Los
+tamaños son los pesos que anuncia Ollama. Comprobar que el servidor carga un
+modelo cada vez y deja memoria para la caché KV en la GPU de 24 GB.
+[Biblioteca de Ollama](https://ollama.com/library)
+
+| Tag | Parámetros | Pesos | Descargas de la familia |
+|---|---:|---:|---:|
+| `llama3.1:8b` | 8,03 B | 4,9 GB | 121,5 M. [Ficha](https://ollama.com/library/llama3.1:8b) |
+| `deepseek-r1:8b` | 8,19 B | 5,2 GB | 95,5 M. [Ficha](https://ollama.com/library/deepseek-r1:8b) |
+| `llama3.2:3b` | 3,21 B | 2,0 GB | 88,6 M. [Ficha](https://ollama.com/library/llama3.2:3b) |
+| `qwen2.5:7b` | 7,62 B | 4,7 GB | 47,4 M. [Ficha](https://ollama.com/library/qwen2.5:7b) |
+| `qwen3:14b` | 14,8 B | 9,3 GB | 45 M. [Ficha](https://ollama.com/library/qwen3:14b) |
+
+Para un servidor Ollama, la inferencia de ReqLLM usa `/v1/chat/completions`. El
+arnés comprueba antes y después de la medición la versión nativa en `/api/version`
+y el digest y la cuantización de los tags instalados en `/api/tags`.
+Un campo `digest` en el plan fija el valor que debe tener el tag al arrancar.
+[Compatibilidad OpenAI](https://docs.ollama.com/api/openai-compatibility) · [Inventario de Ollama](https://docs.ollama.com/api/tags)
+
+### Otro servidor compatible con OpenAI
+
+Fija un plan JSON con `server_version` y una lista `models`. Cada entrada lleva
+`route` (`vllm:<id>` para vLLM o llama.cpp, `lmstudio:<id>` para LM Studio),
+`digest` y `quantization`. El `<id>` es el identificador que sirve el endpoint.
+Registra la versión o revisión del servidor y el SHA-256 del GGUF o manifiesto del
+checkpoint. Ese servidor aporta los metadatos mediante el plan del operador.
+Un servidor que carga un solo modelo usa un plan por instancia.
+
+```sh
+python3 test/support/live_qualification/open_models.py --live --backend openai-compatible \
+  --endpoint http://127.0.0.1:8000/v1 --plan /var/tmp/exagent-p1-compatible.json \
+  --repetitions 100 --seed 44 --temperature 0 \
+  --artifacts /var/tmp/exagent-p1-compatible-01
+```
+
+Si el servidor pide autenticación, el relay lee `EXAGENT_OPEN_MODELS_API_KEY`
+del entorno y lo usa como bearer en ese endpoint.
+
+### Lectura del resultado y decisión P1
+
+`manifest.json` fija el plan y el inventario inicial. Cada directorio de modelo
+conserva `qualify.json`, `trials.ndjson` y `summary.json`. El resumen de la pasada
+recoge las tasas globales por modelo y por modo. `trials.ndjson` incluye las
+llamadas de cada primer turno y los eventuales turnos de seguimiento.
+
+| Clase | Evidencia del primer turno |
+|---|---|
+| `correct` | `lookup_stock` con un único `arguments` de tipo objeto. |
+| `flattened` | Objeto sin la clave exterior `arguments`. |
+| `double_envelope` | Dos niveles consecutivos con `arguments` como única clave. |
+| `truncated` | Fin por límite de salida con una llamada presente o JSON de argumentos que termina antes de completarse. |
+| `wrong_tool` | Sobre correcto con otro nombre de tool. |
+| `no_call` | Respuesta con terminal y sin llamada. |
+| `invalid_envelope` | Otra infracción del sobre, como `arguments: null`, claves extra o JSON inválido. |
+| `unobserved` | Falta evidencia de respuesta completa, por ejemplo tras un HTTP 503. |
+
+La tasa divide `flattened + double_envelope + truncated + invalid_envelope`
+por las llamadas observadas en los primeros turnos. Un nombre equivocado con
+sobre correcto cuenta en el denominador. `no_call`, `unobserved` y las
+pruebas deliberadas de truncado de `qualify` tienen su propio recuento. La tasa
+es `null` con cero llamadas observadas y se expresa como fracción en JSON.
+La salida del arnés vale `0` al completar la matriz de observaciones, `1` si
+la evidencia queda incompleta o el inventario de Ollama cambia, y `2` si falla
+el arranque o el plan. Los fallos de modelo se consultan en los artefactos.
+
+Para P1, comprueba la cobertura buffered y stream y el objetivo de al menos
+100 llamadas con tool por modelo. **≥ 5 % de fallos de sobre en algún modelo
+implica despachar P2. Si todos quedan por debajo del 1 %, se descarta P2.
+Entre ambos umbrales decide el dueño con la tabla.**
+
+La prueba focal se lanza manualmente y usa el servidor HTTP de loopback de la
+suite. Cubre las clases en ambos modos y comprueba los POST del runner.
+
+```sh
+TMPDIR=/var/tmp EXAGENT_OFFLINE=1 MIX_ENV=test \
+  mix run test/support/live_qualification/open_models_offline.exs
+```
+
 ## Erasure while a provider request is in flight
 
 The `erase30` case uploads one synthetic file to Anthropic and makes one
