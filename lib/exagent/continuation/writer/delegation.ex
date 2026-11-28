@@ -2,9 +2,10 @@ defmodule ExAgent.Continuation.Writer.Delegation do
   @moduledoc false
 
   alias ExAgent.{ExecutionScope, Message, Retention}
-  alias ExAgent.Continuation.{Authority, Frame, Outcome}
+  alias ExAgent.Continuation.{Authority, Frame, Outcome, Record, Retry}
 
   alias ExAgent.Continuation.Writer.{Checkpoints, Effects}
+  alias ExAgent.Message.Part.ToolReturn
 
   def child(s, parent, call) do
     runtime = s.record["execution"]["progress"]["runtime"]
@@ -162,6 +163,95 @@ defmodule ExAgent.Continuation.Writer.Delegation do
   end
 
   def node_config(s, id), do: if(id == s.scope.run_id, do: s.config, else: s.nodes[id].config)
+
+  def tool_resolution(s, run, parts, controls, settle_error, failure)
+      when not is_nil(failure) and
+             (not is_nil(run.parent_run_id) or failure == :execution_uncertain) do
+    selected =
+      Enum.find(Enum.zip(parts, controls), fn {_, control} -> control === {false, failure} end)
+
+    execution = s.record["execution"]
+    runtime = execution["progress"]["runtime"]
+
+    # Propagate only the selected failure, after all results in this batch have
+    # arrived. The writer keeps the proof for this attempt and model request.
+    with {part, _} <- selected,
+         reason when not is_nil(reason) <-
+           refusal_reason(s, runtime, run, part, settle_error, failure),
+         false <- Enum.any?(parts, &(&1.status == :unknown)),
+         false <- unresolved_in_run?(execution, run) do
+      s =
+        if Map.has_key?(s.nodes, run.run_id) do
+          put_in(s.nodes[run.run_id][:pre_dispatch_failure], {run.model_request_id, reason})
+        else
+          s
+        end
+
+      reply = if failure == :execution_uncertain, do: {:child_refusal, reason}, else: :ok
+      {:reply, reply, s}
+    else
+      _ -> {:reply, :ok, s}
+    end
+  end
+
+  def tool_resolution(s, _, _, _, _, _), do: {:reply, :ok, s}
+
+  defp refusal_reason(s, runtime, run, %ToolReturn{status: :not_executed} = part, nil, failure)
+       when not is_nil(run.parent_run_id) and failure != :execution_uncertain do
+    request_id = run.model_request_id
+
+    with %{"cursor" => "batch", "model_request_id" => ^request_id} = frame <-
+           Frame.node(runtime, run.run_id),
+         %{
+           "state" => "confirmed",
+           "intent" => %{"payload" => %{"phase" => "pre_dispatch"}},
+           "outcome" => %{
+             "status" => "not_executed",
+             "data" => %{"phase" => "final", "result_hash" => hash}
+           }
+         } <- Effects.frame3_effect(s.record, frame, part.tool_call_id),
+         {:ok, ^hash} <- Outcome.hash(part) do
+      Retention.reason(failure)
+    else
+      _ -> nil
+    end
+  end
+
+  defp refusal_reason(
+         s,
+         runtime,
+         run,
+         %ToolReturn{status: :failed, tool_call_id: call_id},
+         :execution_uncertain,
+         :execution_uncertain
+       ) do
+    with {id, %{"frame" => %{"model_request_id" => request_id}}} <-
+           Frame.child_for(runtime, run.run_id, run.model_request_id, call_id),
+         {^request_id, reason} <- s.nodes[id][:pre_dispatch_failure] do
+      reason
+    else
+      _ -> nil
+    end
+  end
+
+  defp refusal_reason(_, _, _, _, _, _), do: nil
+
+  defp unresolved_in_run?(execution, %{parent_run_id: nil}), do: Record.unresolved?(execution)
+
+  defp unresolved_in_run?(execution, run) do
+    children = Record.tree_children(execution)
+
+    Enum.any?(execution["effects"], fn {id, effect} ->
+      Retry.active_uncertain?(execution, id, effect) and
+        in_subtree?(children, effect["intent"]["payload"]["run_id"], run.run_id)
+    end)
+  end
+
+  defp in_subtree?(_, run_id, run_id), do: true
+  defp in_subtree?(_, nil, _), do: false
+
+  defp in_subtree?(children, run_id, ancestor),
+    do: in_subtree?(children, children[run_id]["parent_run_id"], ancestor)
 
   def delegation_outcome(s, run, part, id, phase) do
     runtime = s.record["execution"]["progress"]["runtime"]

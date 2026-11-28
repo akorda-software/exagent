@@ -21,6 +21,13 @@ defmodule ApprovalDemo.Migration do
   end
 end
 
+defmodule ApprovalDemo.ExAgentMigration do
+  use Ecto.Migration
+
+  def up, do: ExAgent.Migration.up(version: 1)
+  def down, do: ExAgent.Migration.down(version: 0)
+end
+
 defmodule ApprovalDemo.Worker do
   use Oban.Worker, queue: :reviews
   alias ApprovalDemo.Repo
@@ -396,8 +403,8 @@ defmodule ApprovalDemo do
     )
 
     {:ok, _} = Repo.start_link()
-    :ok = ExAgent.Store.Postgres.migrate(Repo)
     Ecto.Migrator.up(Repo, 1, ApprovalDemo.Migration)
+    Ecto.Migrator.up(Repo, 2, ApprovalDemo.ExAgentMigration)
 
     children = [
       {Phoenix.PubSub, name: ApprovalDemo.Bus},

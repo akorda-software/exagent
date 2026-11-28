@@ -321,6 +321,11 @@ defmodule ExAgent.DoctorTest do
     assert admission_sql =~ "pg_catalog.pg_index"
     assert admission_index =~ "exagent_admission_expiry_v5"
     refute admission_sql =~ ~s(FROM "custom_snapshots")
+    assert_received {:query, recovery_sql, [~s("custom_snapshots"), recovery_index]}
+    assert recovery_sql =~ "pg_catalog.pg_index"
+    assert recovery_index =~ "exagent_recovery_v6"
+    assert_received {:query, ^recovery_sql, [~s("custom_snapshots"), timer_index]}
+    assert timer_index =~ "exagent_timer_v7"
     refute_received {:query, _, _}
 
     Agent.update(FixtureRepo, fn {owner, _} -> {owner, {:error, "private-test-value"}} end)
@@ -330,15 +335,13 @@ defmodule ExAgent.DoctorTest do
   end
 
   @tag :postgres
-  test "check-store reports the missing migration on a v1 or v2 table" do
+  test "check-store reports missing migrations on an empty table" do
     table = "doctor_snapshots_#{System.unique_integer([:positive])}"
     opts = [store: {Store.Postgres, {TestRepo, table: table}}, check_store: true]
     [create] = Store.Postgres.migration_sql(:up, version: 1, table: table)
     TestRepo.query!(create)
 
-    on_exit(fn ->
-      TestRepo.query!("DROP TABLE #{table}")
-    end)
+    on_exit(fn -> drop_store_table(table) end)
 
     before = Doctor.report(:doctor_consumer, opts)
     assert before.status == :missing
@@ -381,6 +384,20 @@ defmodule ExAgent.DoctorTest do
              check(Doctor.report(:doctor_consumer, opts), "store.postgres")
 
     TestRepo.query!(expiry_index)
+
+    assert %{status: :missing, details: %{reason: :store_migration_required, version: 6}} =
+             check(Doctor.report(:doctor_consumer, opts), "store.postgres")
+
+    assert :ok = Store.Postgres.migrate(TestRepo, table)
+    missing_timers = %{reason: :store_migration_required, version: 7, unified_version: 1}
+
+    assert %{status: :missing, details: ^missing_timers, action: action} =
+             check(Doctor.report(:doctor_consumer, opts), "store.postgres")
+
+    assert action =~ "Apply unified ExAgent migration 1"
+    assert action =~ "Store SQL 7"
+
+    install_timer_index(table)
     migrated = Doctor.report(:doctor_consumer, opts)
     assert migrated.status == :ok
     assert check(migrated, "store.postgres").status == :ok
@@ -429,7 +446,8 @@ defmodule ExAgent.DoctorTest do
     store = {Store.Postgres, config}
     opts = [store: store, check_run_headers: true]
     :ok = Store.Postgres.migrate(TestRepo, table)
-    on_exit(fn -> TestRepo.query!("DROP TABLE #{table}") end)
+    on_exit(fn -> drop_store_table(table) end)
+    install_timer_index(table)
 
     alias ExAgent.Continuation.Record
     alias ExAgent.Test.ContinuationFixtures, as: Fixture
@@ -475,11 +493,8 @@ defmodule ExAgent.DoctorTest do
     opts = [store: {Store.Postgres, {TestRepo, table: table, segments: true}}, check_store: true]
     :ok = Store.Postgres.migrate(TestRepo, table)
 
-    on_exit(fn ->
-      for version <- [2, 1],
-          stmt <- Store.Postgres.migration_sql(:down, version: version, table: table),
-          do: TestRepo.query!(stmt)
-    end)
+    on_exit(fn -> drop_store_table(table) end)
+    install_timer_index(table)
 
     check_store = fn -> check(Doctor.report(:doctor_consumer, opts), "store.postgres") end
     assert %{status: :missing, action: action} = check_store.()
@@ -492,6 +507,17 @@ defmodule ExAgent.DoctorTest do
     assert %{status: :ok} = check_store.()
     TestRepo.query!("ALTER TABLE #{table} DROP CONSTRAINT #{table}_segment_parent_fkey")
     assert %{status: :missing} = check_store.()
+  end
+
+  defp install_timer_index(table) do
+    for stmt <- Store.Postgres.migration_sql(:up, version: 7, table: table),
+        do: TestRepo.query!(stmt)
+  end
+
+  defp drop_store_table(table) do
+    for version <- [7, 6, 2, 1],
+        stmt <- Store.Postgres.migration_sql(:down, version: version, table: table),
+        do: TestRepo.query!(stmt)
   end
 
   @tag :postgres

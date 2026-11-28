@@ -679,8 +679,11 @@ or a Composition/Flow leaf rejects it with `{:tool_requires_deferral, name}`
 and a `:not_executed` return. A Server snapshot store alone is insufficient.
 The same check applies when consuming a stream.
 PostgreSQL checks the timer index before starting a root with a declared
-deferral tool and before dispatching such a tool. Apply unified migration 1
-to enable them. [PostgreSQL timer setup](migration.md#schedule-durable-timer-deferrals)
+deferral tool and before dispatching such a tool. When the journal confirms
+that a delegated tool was refused before dispatch, the parent receives the
+bounded rejection cause in `RunError.reason`, such as
+`{:store_migration_required, 7}`. Apply unified migration 1 to enable deferral
+tools. [PostgreSQL timer setup](migration.md#schedule-durable-timer-deferrals)
 
 A tool whose work continues outside the run (a render job, a form a person
 fills in) returns `{:defer, meta}` or `{:defer, meta, kind: :input}`. A durable

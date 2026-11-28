@@ -34,6 +34,13 @@ defmodule ExAgent.RunError do
   An operator run page can report `:run_header_missing` for a journal that
   needs the Store's header rebuild.
 
+  `{:store_migration_required, 7}` means the timer index needed by a
+  deferral-capable tool is missing or invalid. A persisted delegation
+  reports the child's bounded rejection reason when the writer confirms
+  that the tool was refused before dispatch. If the effect remains
+  unconfirmed, the parent reports `:execution_uncertain` and the journal
+  retains the effect for reconciliation.
+
   `:continuation_lease_expired` means the execution lost its claim. A failed
   acknowledgement of a renewal returns `:continuation_lease_unconfirmed`.
   Both give `hint: :recover_continuation_lease`. Read `:lease_until` with

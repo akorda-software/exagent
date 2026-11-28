@@ -349,17 +349,16 @@ defmodule ExAgent.Store.Postgres do
 
   @doc deprecated: "Use ExAgent.Migration for new migrations. Removal in 4.0."
   @doc """
-  Install the snapshot table and the schema for snapshot and continuation
-  headers, turn admission and indexed recovery (versions 1, 2, 4, 5 and 6).
-  Kept through 3.x so existing 2.x host migrations can be replayed.
-  Use `rebuild_run_headers/1` for preexisting continuation rows. For an
-  upgrade, apply version 6 after rebuilding headers and updating writers.
-  Use `ExAgent.Migration` to install the timer index.
+  Replay a historical host migration using Store SQL 1, 2, 4, 5 and 6.
+  Retained through 3.x for 2.x host migration files.
 
-  Call this from a versioned Ecto migration with migration locking enabled, or
-  from a single release task before starting the replicas. If several nodes
-  first create the same table concurrently, PostgreSQL can return
-  `unique_violation`. Once creation has committed, repeating the call is safe.
+  Apply `ExAgent.Migration` for a fresh installation or to finish a 2.x upgrade.
+  The unified migration installs the complete 3.0 schema, including fragments
+  (Store SQL 3) and the timer index (Store SQL 7). Backfill existing journals
+  with `rebuild_run_headers/1` as described by `ExAgent.Migration`.
+
+  When replaying this helper, use Ecto migration locking. Concurrent first
+  creation can return `unique_violation` and a repeat after commit is safe.
   """
   @spec migrate(module(), String.t()) :: :ok | {:error, term()}
   def migrate(repo, table \\ @default_table) do
@@ -1248,6 +1247,12 @@ defmodule ExAgent.Store.Postgres do
   def check_recovery_schema(config) do
     {repo, table, _} = db = conf(config)
     with :ok <- require_run_header_schema(db), do: RecoveryScan.check_schema(repo, table)
+  end
+
+  @doc false
+  def check_recovery_index(config) do
+    {repo, table, _} = conf(config)
+    RecoveryScan.check_recovery_index(repo, table)
   end
 
   @doc false

@@ -129,10 +129,17 @@ defmodule ExAgent.MigrationTest do
     assert %{status: :warning, details: %{applied_version: 0, pending_version: 1}} =
              doctor("store.migration")
 
+    assert %{
+             status: :missing,
+             details: %{reason: :store_migration_required, version: 7, unified_version: 1}
+           } = doctor("store.postgres")
+
     assert :ok == Ecto.Migrator.up(Repo, 2, All, log: false)
 
     assert %{status: :ok, details: %{applied_version: 1, target_version: 1}} =
              doctor("store.migration")
+
+    assert %{status: :ok} = doctor("store.postgres")
 
     assert :ok == Ecto.Migrator.down(Repo, 2, All, log: false)
     assert Migration.migrated_version(repo: Repo) == 0

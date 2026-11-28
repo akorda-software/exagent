@@ -100,8 +100,7 @@ defmodule ExAgent.Store.Postgres.Recovery do
   end
 
   def check_schema(repo, table) do
-    with {:ok, %{rows: [[true]]}} <-
-           query(repo, "SELECT " <> index_ready(table, index_name(table)), []),
+    with :ok <- check_recovery_index(repo, table),
          :ok <- verify_leases(repo, table),
          {:ok, %{rows: [[false]]}} <- query(repo, "SELECT EXISTS (#{missing_lease(table)})", []) do
       check_recovery_timers(repo, table)
@@ -133,10 +132,16 @@ defmodule ExAgent.Store.Postgres.Recovery do
   defp open_timer_query(table, scope_filter \\ "true"),
     do: "SELECT 1 FROM #{table} WHERE (#{timer_indexed?()}) AND #{scope_filter}"
 
-  def check_timer_schema(repo, table) do
-    case query(repo, "SELECT " <> index_ready(table, timer_index(table)), []) do
+  def check_recovery_index(repo, table), do: check_index(repo, table, index_name(table), 6)
+
+  def check_timer_schema(repo, table), do: check_index(repo, table, timer_index(table), 7)
+
+  defp check_index(repo, table, index, version) do
+    sql = "SELECT " <> index_ready_sql("$1::text", "$2")
+
+    case query(repo, sql, [table, index]) do
       {:ok, %{rows: [[true]]}} -> :ok
-      {:ok, _} -> {:error, {:store_migration_required, 7}}
+      {:ok, _} -> {:error, {:store_migration_required, version}}
       {:error, _} = error -> error
     end
   end
@@ -270,12 +275,14 @@ defmodule ExAgent.Store.Postgres.Recovery do
 
   defp lease_root?, do: "left(key, #{byte_size(@lease_root)}) = '#{@lease_root}'"
 
-  defp index_ready(table, index) do
+  defp index_ready(table, index), do: index_ready_sql("'#{table}'", "'#{index}'")
+
+  defp index_ready_sql(table, index) do
     """
     EXISTS (
       SELECT 1 FROM pg_catalog.pg_index AS i
       JOIN pg_catalog.pg_class AS idx ON idx.oid = i.indexrelid
-      WHERE i.indrelid = '#{table}'::regclass AND idx.relname = '#{index}'
+      WHERE i.indrelid = #{table}::regclass AND idx.relname = #{index}
         AND i.indisvalid AND i.indisready AND i.indnkeyatts = 3
         AND i.indexprs IS NOT NULL AND i.indpred IS NOT NULL
     )

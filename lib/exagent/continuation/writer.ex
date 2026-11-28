@@ -2,7 +2,7 @@ defmodule ExAgent.Continuation.Writer do
   @moduledoc false
   use GenServer
   alias ExAgent.{ExecutionScope, Message, Retention}
-  alias ExAgent.Continuation.{HandoffJournal, Lease}
+  alias ExAgent.Continuation.{Frame, HandoffJournal, Lease}
   alias ExAgent.Observability.OpenTelemetry
 
   alias ExAgent.Continuation.Writer.{
@@ -184,10 +184,10 @@ defmodule ExAgent.Continuation.Writer do
 
   def limits(_pid, state), do: ExAgent.Continuation.ToolEvidence.batch(state)["limits"]
 
-  def tool_resolution(nil, _, _, _, _), do: :ok
+  def tool_resolution(nil, _, _, _, _, _), do: :ok
 
-  def tool_resolution(pid, run, parts, controls, settle_error),
-    do: Owner.call(pid, {:tool_resolution, run, parts, controls, settle_error})
+  def tool_resolution(pid, run, parts, controls, settle_error, failure),
+    do: Owner.call(pid, {:tool_resolution, run, parts, controls, settle_error, failure})
 
   def settle(nil, _, parts, _), do: {parts, nil}
 
@@ -467,6 +467,22 @@ defmodule ExAgent.Continuation.Writer do
   def handle_call(_, _, %{checkpoint: %{pending: pending}} = s) when not is_nil(pending),
     do: {:reply, {:error, :checkpoint_pending}, s}
 
+  def handle_call(
+        {:observed_outcome, run, %{status: :failed} = part, _},
+        _,
+        %{record: %{"execution" => %{"state" => "uncertain", "progress" => progress}}} = s
+      ) do
+    runtime = progress["runtime"]
+
+    reason =
+      if match?(%{"frame_version" => 3}, runtime) and
+           Frame.child_for(runtime, run.run_id, run.model_request_id, part.tool_call_id),
+         do: :execution_uncertain,
+         else: :execution_not_claimed
+
+    {:reply, {:error, reason}, s}
+  end
+
   def handle_call(_, _, %{record: %{"execution" => %{"state" => state}}} = s)
       when state != "claimed",
       do: {:reply, {:error, :execution_not_claimed}, s}
@@ -525,8 +541,8 @@ defmodule ExAgent.Continuation.Writer do
   def handle_call({:handoff, run, target, call, input}, {owner, _}, %{owner: owner} = s),
     do: Effects.handoff(s, run, target, call, input)
 
-  # Agent Frame3 keeps no batch resolution. Structural handles it for Frame10/11.
-  def handle_call({:tool_resolution, _, _, _, _}, _, s), do: {:reply, :ok, s}
+  def handle_call({:tool_resolution, run, parts, controls, settle_error, failure}, _, s),
+    do: Delegation.tool_resolution(s, run, parts, controls, settle_error, failure)
 
   def handle_call({:guardrail_failed, run, verdict}, {owner, _}, %{owner: owner} = s),
     do: Settlement.guardrail_failed(s, run, verdict)

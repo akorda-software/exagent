@@ -733,7 +733,9 @@ defmodule ExAgent.Mix.Doctor do
 
   defp postgres_schema(config, :store) do
     with :ok <- Store.Postgres.check_run_header_schema(config),
-         do: Store.Postgres.check_admission_schema(config)
+         :ok <- Store.Postgres.check_admission_schema(config),
+         :ok <- Store.Postgres.check_recovery_index(config),
+         do: Store.Postgres.check_timer_schema(config)
   end
 
   defp failed_read(layout) do

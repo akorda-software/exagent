@@ -2545,10 +2545,13 @@ Jobs conserva la entrega Oban y la programa para el próximo plazo o
 caducidad. El borrado de un sujeto elimina las esperas locales y su entrada
 del índice. El inventario muestra ID, tipo y plazo.
 PostgreSQL comprueba SQL 7 antes de abrir la ejecución con tools diferibles
-y vuelve a comprobarlo antes de su despacho. La bajada unificada de v3
-cerca las tablas y se rechaza mientras exista un timer pendiente. Si falta
-el índice, Doctor señala las esperas y Recovery informa del esquema pendiente
-en la página y sigue visitando los otros candidatos.
+y vuelve a comprobarlo antes de su despacho. La instalación y el upgrade
+usan la migración unificada 1. Los helpers por adaptador permiten reproducir
+las migraciones 2.x antes de enrolar la base. Doctor verifica los índices
+SQL 6 y 7 en la tabla configurada, incluso vacía. La bajada unificada de v3
+cerca las tablas y se rechaza mientras exista un timer pendiente. Si falta el
+índice con esperas abiertas, Recovery informa del esquema pendiente en la
+página y sigue visitando los otros candidatos.
 
 *Despliegue con continuaciones abiertas.* `Catalog.resolve/2` liga cada
 referencia de definición a un agente, su binding y sus tools de consulta.
@@ -2928,6 +2931,11 @@ Frame3 comprueba los guards de los delegados estáticos en la admisión.
 Para un builder que produce un delegado con un guard incompatible, la
 resolución registra `:not_executed` antes de adjuntar el nodo. La tool
 devuelve el diagnóstico de la matriz y el padre puede continuar.
+Dentro de una hija ya adjunta, el Writer comprueba el recibo `resolve_call`
+del rechazo fatal antes de propagar su causa acotada al padre. Vincula la
+prueba a la llamada y la petición, una vez recogidos los resultados del
+lote. Un efecto incierto conserva `:execution_uncertain` y el diario que
+permite conciliarlo.
 
 Al guardar el estado de un Fallback, cada selector debe devolver `dump/1`
 y `load/2`. El códec conserva el estado v1 en orden de hojas.
@@ -4303,6 +4311,34 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-28 — Esquema PostgreSQL y rechazo confirmado de una tool delegada
+
+El helper histórico crea Store SQL 1, 2 y 4–6. En un clúster limpio una
+tool diferible de una hija recibe `{:store_migration_required, 7}` antes del
+despacho. Tras el `:not_executed` confirmado por `resolve_call`, el padre
+recibía `:execution_uncertain`. Doctor pasaba por alto el índice ausente
+en una tabla vacía.
+
+La migración unificada 1 sigue siendo la vía de instalación y de upgrade.
+Añadir SQL 7 al helper histórico aún dejaría fuera el enrolamiento, el
+formato y las relaciones de la versión unificada. Convertirlo en otro
+instalador alteraría el DDL de los archivos 2.x que se reproducen durante
+el upgrade. La demo aplica una migración unificada aparte y Doctor revisa
+los índices SQL 6 y 7 aun sin filas.
+
+El padre recibe la causa acotada del rechazo seleccionado cuando el recibo
+vincula la llamada con `:not_executed` antes del despacho y la rama carece de
+efectos inciertos. La prueba se conserva en el Writer durante el intento.
+El diario y sus transiciones siguen gobernando la reanudación y los
+efectos inciertos. Los consumidores que clasifican `RunError.reason` pueden
+manejar el requisito de Store SQL directamente.
+[Migración](../guides/migration.md#schedule-durable-timer-deferrals)
+
+La regresión prueba dos niveles de delegación en ETS y PostgreSQL e incluye
+una escritura despachada cuyo worker muere antes del acuse.
+`ExAgent.MigrationTest` conserva la evidencia de instalación, replay y rollback
+de los esquemas publicados de 2.2 y 2.3.
 
 ### 2026-11-28 — Sobre R1.2 y Bedrock InvokeModel (Q1, QA-w42 H1)
 

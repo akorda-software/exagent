@@ -48,17 +48,19 @@ migrations. Doctor temporarily starts the configured PostgreSQL Repo if needed.
 In an existing `iex -S mix` session, run
 `Mix.Tasks.Exagent.Doctor.run(["--json"])` to see local Server and Jobs
 owners, the Conversations registry, the ETS table owner and registered SQL
-Repos. The Store check verifies the snapshot schema and the SQL 4 column
-and index. A Store with
+Repos. The Store check verifies the snapshot schema, the SQL 4 run headers,
+the SQL 5 admission schema and the SQL 6 and 7 recovery and timer indexes.
+A Store with
 `segments: true` also checks the fragment columns and the cascading reference.
 These checks use the supplied descriptor and read no conversation bodies.
 `store.migration` reports a pending unified migration and `store.format`
 reports the active write level and the binary's reader level.
 [Store rollout](migration.md#upgrade-postgresql-and-roll-out-a-store-format-level)
-`store.postgres` reports `store_migration_required` with Store SQL
-`details.version: 4` and `details.unified_version: 1` when the C7 schema is
-missing. If the unified version is already recorded, restore the missing
-schema objects in a host migration.
+`store.postgres` reports `store_migration_required` with `details.version` and
+`details.unified_version: 1` for missing run headers, admission, recovery and
+timer schema. For example, `details.version: 7` identifies a missing or invalid
+timer index even if the table has no open timers. If the unified version is
+already recorded, restore the missing schema objects in a host migration.
 [Snapshot headers](migration.md#postgresql-snapshot-headers) ·
 [Segments](migration.md#optional-postgresql-segments) ·
 [Run header migration](migration.md#postgresql-continuation-run-headers)

@@ -251,7 +251,7 @@ defmodule ExAgent.Continuation.Writer.Structural do
 
   def handle10({:settle, _, parts, _}, _, s), do: {:reply, {:ok, parts}, s}
 
-  def handle10({:tool_resolution, run, parts, _, error}, _, s) do
+  def handle10({:tool_resolution, run, parts, _, error, _}, _, s) do
     cond do
       error ->
         {:reply, {:error, error}, s}

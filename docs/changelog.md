@@ -9,6 +9,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- PostgreSQL installations and 2.x upgrades use unified migration 1.
+  `Store.Postgres.migrate/1` and `migrate/2` replay legacy host migrations.
+  Doctor's `--check-store` detects missing recovery and timer indexes on empty
+  tables. [PostgreSQL upgrade](guides/migration.md#upgrade-postgresql-and-roll-out-a-store-format-level)
+
+- Persisted delegation preserves the bounded cause of a child tool rejection
+  confirmed before dispatch, including `{:store_migration_required, 7}`.
+  A child with an unconfirmed effect still requires reconciliation.
+  [Timer migration and error handling](guides/migration.md#schedule-durable-timer-deferrals)
+
 - The generated Phoenix chat, background agent and approvals inbox use
   `Catalog.cast/1` and `Store.namespace/1` to work with opaque runtime values.
   The checkout checks the four Mix projects with Dialyzer, and `gen-live`

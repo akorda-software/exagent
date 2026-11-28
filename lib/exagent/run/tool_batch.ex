@@ -69,22 +69,19 @@ defmodule ExAgent.Run.ToolBatch do
         {retries, error} =
           ExAgent.Continuation.ToolEvidence.reduce(inputs, state.tool_retries, limits)
 
-        resolution =
-          ExAgent.Continuation.Writer.tool_resolution(
-            state.continuation,
-            state,
-            parts,
-            controls,
-            checkpoint_error
-          )
-
-        resolution_error =
-          case resolution do
-            :ok -> nil
-            {:error, reason} -> reason
+        error =
+          case Writer.tool_resolution(
+                 state.continuation,
+                 state,
+                 parts,
+                 controls,
+                 checkpoint_error,
+                 error
+               ) do
+            :ok -> error || checkpoint_error
+            {:error, reason} -> error || checkpoint_error || reason
+            {:child_refusal, reason} -> reason
           end
-
-        error = error || checkpoint_error || resolution_error
 
         state =
           Enum.reduce(parts, state, fn part, st ->

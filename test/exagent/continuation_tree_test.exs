@@ -42,9 +42,165 @@ defmodule ExAgent.ContinuationTreeTest do
     end
   end
 
+  defmodule RefuseChildTool do
+    use ExAgent.Capability
+
+    @impl true
+    def before_tool_call(_, %Part.ToolCall{tool_name: "child_deferred"}, _),
+      do: {:error, :preparation_refused}
+
+    def before_tool_call(_, call, _), do: {:ok, call}
+  end
+
   setup do
     start_supervised!({Store.ETS, name: __MODULE__})
     %{store: Store.scoped({Store.ETS, __MODULE__}, "tree")}
+  end
+
+  for backend <- [:ets, :postgres] do
+    @tag backend
+    test "a parent reports a confirmed child rejection before dispatch on #{backend}", context do
+      {root, config, reason} = refusing_tree(unquote(backend), context.store, [])
+
+      assert {:error, %ExAgent.RunError{reason: ^reason, partial: partial}} =
+               ExAgent.run(root, "parent task", continuation: config)
+
+      assert %{request_count: 3, tool_calls: 3} = partial
+      refute Record.unresolved?(rejected_child_execution(config))
+      refute_received :child_deferred
+    end
+
+    @tag backend
+    test "a child with a rejected call and an unconfirmed write stays uncertain on #{backend}",
+         context do
+      owner = self()
+
+      write =
+        Tool.new(
+          name: "child_write",
+          effect: :write,
+          call: fn _, _ ->
+            send(owner, :child_write)
+            Process.exit(self(), :kill)
+          end
+        )
+
+      {root, config, _} = refusing_tree(unquote(backend), context.store, [write])
+
+      assert {:error, %ExAgent.RunError{reason: :execution_uncertain}} =
+               ExAgent.run(root, "parent task", continuation: config)
+
+      execution = rejected_child_execution(config)
+      assert Record.unresolved?(execution)
+
+      assert [
+               %{
+                 "state" => "running",
+                 "intent" => %{"payload" => %{"phase" => "dispatch"}},
+                 "outcome" => nil
+               }
+             ] =
+               Enum.filter(
+                 Map.values(execution["effects"]),
+                 &(&1["intent"]["call_id"] == "write")
+               )
+
+      assert_received :child_write
+      refute_received :child_write
+      refute_received :child_deferred
+    end
+  end
+
+  test "a confirmed unknown child outcome reports uncertainty after the claim is released",
+       %{store: store} do
+    write =
+      Tool.new(name: "child_write", effect: :write, call: fn _, _ -> {:unknown, :lost_ack} end)
+
+    {root, config, _} = refusing_tree(:ets, store, [write])
+
+    assert {:error, %ExAgent.RunError{reason: :execution_uncertain}} =
+             ExAgent.run(root, "parent task", continuation: config)
+
+    assert {:ok, %{status: :uncertain, effects: effects}} = Continuation.get(store, config.id)
+
+    assert %{state: :uncertain, effect: :write} =
+             Enum.find(effects, &(&1.tool_name == write.name))
+
+    refute_received :child_deferred
+  end
+
+  defp refusing_tree(backend, store, sibling_tools) do
+    {store, durability, capabilities, reason} =
+      case backend do
+        :ets ->
+          {store, :ephemeral, [RefuseChildTool],
+           {:capability_failed, RefuseChildTool, :before_tool_call, :preparation_refused}}
+
+        :postgres ->
+          {deferral_store(false), :durable, [], {:store_migration_required, 7}}
+      end
+
+    owner = self()
+
+    blocked =
+      Tool.new(
+        name: "child_deferred",
+        requires_deferral: true,
+        call: fn _, _ ->
+          send(owner, :child_deferred)
+          {:defer, %{}}
+        end
+      )
+
+    calls = [call(blocked.name, "refused") | Enum.map(sibling_tools, &call(&1.name, "write"))]
+
+    leaf =
+      ExAgent.new(
+        model: %ExAgent.Models.Test{script: [{:tool_calls, calls}, "leaf done"]},
+        tools: [blocked | sibling_tools],
+        capabilities: capabilities
+      )
+
+    # Exercise propagation past two durable delegation boundaries.
+    root =
+      Enum.reduce(["leaf", "child"], leaf, fn id, child ->
+        delegate = Coordination.delegation_tool(child, name: "delegate", continuation: refs(id))
+        calls = [call(delegate.name, "delegate", %{"prompt" => id})]
+
+        ExAgent.new(
+          model: %ExAgent.Models.Test{script: [{:tool_calls, calls}, "parent done"]},
+          tools: [delegate]
+        )
+      end)
+
+    config =
+      Map.merge(refs("root"), %{
+        store: store,
+        id: "refused-child",
+        durability: durability,
+        expires_at: nil,
+        lease_ms: 60_000
+      })
+
+    {root, config, reason}
+  end
+
+  defp rejected_child_execution(config) do
+    assert {:ok, %{"execution" => execution}} = Store.load_record(config.store, :agent, config.id)
+
+    assert [
+             %{
+               "state" => "confirmed",
+               "intent" => %{"payload" => %{"phase" => "pre_dispatch"}},
+               "outcome" => %{"status" => "not_executed", "data" => %{"phase" => "final"}}
+             }
+           ] =
+             Enum.filter(
+               Map.values(execution["effects"]),
+               &(&1["intent"]["call_id"] == "refused")
+             )
+
+    execution
   end
 
   for {backend, durability} <- [{:ets, :ephemeral}, {:postgres, :durable}],
@@ -167,7 +323,7 @@ defmodule ExAgent.ContinuationTreeTest do
     refute_received :child_deferred
   end
 
-  defp deferral_store do
+  defp deferral_store(timer_index? \\ true) do
     table = "tree_" <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
     assert :ok = Store.Postgres.migrate(TestRepo, table)
 
@@ -178,8 +334,10 @@ defmodule ExAgent.ContinuationTreeTest do
     end)
 
     # A requires_deferral tool can return a timer, so its preflight needs Store SQL 7.
-    for sql <- Store.Postgres.migration_sql(:up, version: 7, table: table),
-        do: TestRepo.query!(sql)
+    if timer_index? do
+      for sql <- Store.Postgres.migration_sql(:up, version: 7, table: table),
+          do: TestRepo.query!(sql)
+    end
 
     Store.scoped({Store.Postgres, {TestRepo, table: table}}, "tree-result")
   end

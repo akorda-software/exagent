@@ -159,12 +159,17 @@ list the absent keys and link to the administration steps.
 Run Doctor with `--check-store` against the configured Repo. `store.migration`
 reports the applied and pending schema versions, and `store.format` reports the
 current write level and the binary's reader level. The schema version and
-the Store format level advance independently.
+the Store format level advance independently. `store.postgres` checks the
+recovery and timer indexes (Store SQL 6 and 7) even on an empty table. If
+unified version 1 is already recorded, restore a missing index in a new host
+migration.
 
-`Store.Postgres.migrate/2` and `Memory.Postgres.migrate/2` remain
-available to replay 2.x host migrations. The standalone SQL helpers for
-Store, Jobs, quota and tool results are also deprecated. Use the unified
-migration for new files. Before moving to 4.0, preserve the original SQL
+`Store.Postgres.migrate/1`, `Store.Postgres.migrate/2` and
+`Memory.Postgres.migrate/2` are for replaying 2.x host migrations.
+The legacy Store helper installs Store SQL 1, 2 and 4–6. Apply the unified
+migration after those files when upgrading, and use it directly for a fresh
+installation. The standalone SQL helpers for Store, Jobs, quota and tool
+results are also deprecated. Before moving to 4.0, preserve the original SQL
 in host-owned code for historical migrations that call those helpers and
 verify a replay from an empty database.
 
@@ -438,6 +443,12 @@ apply [unified migration 1](#upgrade-postgresql-and-roll-out-a-store-format-leve
 before running a deferral-capable tool. A missing or invalid
 index returns `{:store_migration_required, 7}` before the callable can run.
 Timers use Store write level 1.
+
+The parent of a durable delegate receives the child's exact bounded rejection
+cause when the journal confirms that the child tool was refused before
+dispatch. Handle `{:store_migration_required, 7}` in `RunError.reason` by
+applying the unified migration or restoring the timer index. Continue to
+reconcile effects reported as `:execution_uncertain`.
 
 Stop timer writers and settle open waits before rolling back to version 0.
 The downgrade refuses while any enrolled table has pending timers. Let
