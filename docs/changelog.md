@@ -30,7 +30,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - The maintainer scorecard covers twelve blind consumer tasks, including
   generated apps, write recovery, MCP approvals, a PostgreSQL upgrade from
   the published 2.3.0 TAR and an Ollama tool call over loopback. The offline
-  scorer grades the first submission for each task.
+  scorer grades the first submission for each task. The trial preflight
+  compiles and runs a C program inside the sandbox.
+
+- The approvals guide provides an executable policy that filters self-grants
+  before inbox listing and signed-link lookup. The tools skill shows
+  `Tool.new/1` with a required argument and `parameters_json_schema:`.
 
 - The approvals generator checks the chat decision guard and notifier hooks
   before installing the inbox. The generated inbox skips pages without

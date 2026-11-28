@@ -226,12 +226,6 @@ Loading a page or opening a signed link checks `authorized_source/2`,
 which reads those grants. At decision time, the continuation calls
 `authorize/3` against the stored request after the source check.
 
-To hide a request from its requester, apply the same identity rule when
-listing requests, opening signed links and submitting decisions. Filter
-self-grants in `grants/1` for both chat namespaces and `{worker, requester}`
-grants. This prevents a self-grant from exposing the request before the
-decision check in `authorize/3`.
-
 Each card shows the decision's revision, the rule that asked for review when
 available, any candidate child delegation path and the held balance of the applicable
 budget account in cents. Account holds may cover several runs.
@@ -239,6 +233,37 @@ The signed path opens that exact request for a permitted reviewer for up to
 24 hours. Refresh the inbox after a conflict. Connect notifications to the
 empty `notify_reviewers/2` hook in the generated context. It receives the
 requester namespace and a notice with the run ID, pause kind and signed path.
+
+### Require an independent reviewer
+
+Replace `grants/1` in `MyApp.Agents.Approvals` with this example to require an
+assigned reviewer from `audit.example`. Use your host's application name and
+review domain.
+
+```elixir
+defp grants(%{user: %{email: email}} = scope) when is_binary(email) do
+  with reviewer when is_binary(reviewer) <- principal(scope),
+       true <- String.ends_with?(email, "@audit.example") do
+    grants = Application.get_env(:my_app, :exagent_review_namespaces, %{})
+
+    Enum.reject(grants[reviewer] || [], fn
+      ^reviewer -> true
+      {_worker, ^reviewer} -> true
+      {_worker, ^reviewer, _oban} -> true
+      _ -> false
+    end)
+  else
+    _ -> []
+  end
+end
+
+defp grants(_scope), do: []
+```
+
+The filter removes the reviewer's own requester namespace from chat grants
+and both forms of worker grants. The inbox and signed links use the filtered
+grants. Keep the generated `authorize/3` callback to check the stored request
+when a reviewer submits a decision.
 
 ## Next steps
 

@@ -1,6 +1,6 @@
 defmodule ExAgent.ContinuationTreeTest do
   use ExUnit.Case, async: false
-  alias ExAgent.{Continuation, Coordination, Permissions, Store, Tool}
+  alias ExAgent.{Continuation, Coordination, Permissions, Store, TestRepo, Tool}
   alias ExAgent.Continuation.{Deferral, Record, Transition}
   alias ExAgent.Message.{Part, Response}
 
@@ -60,7 +60,7 @@ defmodule ExAgent.ContinuationTreeTest do
             store
 
           :postgres ->
-            Store.scoped({Store.Postgres, ExAgent.TestRepo}, ExAgent.Run.new_id("tree-result"))
+            deferral_store()
         end
 
       {agent, config, request, tool} =
@@ -165,6 +165,23 @@ defmodule ExAgent.ContinuationTreeTest do
     assert {:ok, %{record: ^committed, receipt: ^receipt, replayed: true}} = apply.(committed)
     assert_receive :child_deferred
     refute_received :child_deferred
+  end
+
+  defp deferral_store do
+    table = "tree_" <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+    assert :ok = Store.Postgres.migrate(TestRepo, table)
+
+    on_exit(fn ->
+      for version <- [7, 6, 2, 1],
+          sql <- Store.Postgres.migration_sql(:down, version: version, table: table),
+          do: TestRepo.query!(sql)
+    end)
+
+    # A requires_deferral tool can return a timer, so its preflight needs Store SQL 7.
+    for sql <- Store.Postgres.migration_sql(:up, version: 7, table: table),
+        do: TestRepo.query!(sql)
+
+    Store.scoped({Store.Postgres, {TestRepo, table: table}}, "tree-result")
   end
 
   defp pause_deferred_child(store, limit, durability \\ :ephemeral) do

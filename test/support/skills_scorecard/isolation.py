@@ -11,6 +11,7 @@ import sys
 import tempfile
 
 
+CC_ALTERNATIVE = "/etc/alternatives/cc"
 TOOLING = (
     "PATH", "HOME", "LANG", "LC_ALL", "MIX_HOME", "MIX_ARCHIVES", "MIX_REBAR3",
     "HEX_HOME", "HEX_CACERTS_PATH", "REBAR_CACHE_DIR",
@@ -61,10 +62,11 @@ def mounts(app, env, database):
         if key in env:
             env[key] = str(Path(env[key]).resolve(strict=True))
     env["TMPDIR"] = "/tmp"
+    # A distro cc link can leave /usr. Preserve that link so GCC finds its helpers.
     system = [
         "/usr", "/bin", "/lib", "/lib64", "/etc/passwd", "/etc/group",
         "/etc/nsswitch.conf", "/etc/resolv.conf", "/etc/hosts", "/etc/ld.so.cache",
-        "/etc/ssl/certs", "/etc/localtime",
+        "/etc/ssl/certs", "/etc/localtime", CC_ALTERNATIVE,
     ]
     entries = [(str(path), str(path), False) for path in [*map(Path, system), *roots] if path.exists()]
     if database:
@@ -80,6 +82,9 @@ def sandbox(app, env, *, database=None):
         "--unshare-uts", "--unshare-net", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
     ]
     for source, target, writable in mounts(app, env, database):
+        if target == CC_ALTERNATIVE and Path(source).is_symlink():
+            cmd.extend(["--symlink", os.readlink(source), target])
+            continue
         cmd.extend(["--bind" if writable else "--ro-bind", source, target])
     cmd += ["--chdir", str(app), "--"]
     if "HEX_HOME" in env:
@@ -120,7 +125,7 @@ def enter_codex_namespace(root, app, entries, cached_hex, command):
         original = Path(source)
         destination = root / target.lstrip("/")
         destination.parent.mkdir(parents=True, exist_ok=True)
-        if original.is_symlink() and target in ("/bin", "/lib", "/lib64"):
+        if original.is_symlink() and target in ("/bin", "/lib", "/lib64", CC_ALTERNATIVE):
             destination.symlink_to(os.readlink(original))
             continue
         if original.is_dir():

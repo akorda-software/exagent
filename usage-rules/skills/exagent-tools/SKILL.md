@@ -16,7 +16,24 @@ by `tool_plain` default to `effect: :write`. Declare `effect: :read` for a
 pure calculation or a query that only reads state. Set it in `Tool.new/1`
 or on the generated tool before passing it to the agent. For `Tool.new/1`,
 the default callback takes `ctx, args`. Pass `takes_ctx: false` for a
-one-argument callback. JSON argument map keys are strings.
+one-argument callback. Set `parameters_json_schema:` to the JSON Schema
+for the arguments. Match JSON argument names as string keys in the callback.
+
+```elixir
+ExAgent.Tool.new(
+  name: "normalize_sku",
+  description: "Convert a stock-keeping unit to uppercase.",
+  effect: :read,
+  takes_ctx: false,
+  parameters_json_schema: %{
+    "type" => "object",
+    "properties" => %{"sku" => %{"type" => "string"}},
+    "required" => ["sku"],
+    "additionalProperties" => false
+  },
+  call: fn %{"sku" => sku} -> String.upcase(sku) end
+)
+```
 
 ## Combine a typed tool with a validated answer
 

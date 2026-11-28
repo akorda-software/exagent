@@ -87,7 +87,9 @@ def preflight(app, executable, auth):
 
         probe = (
             "test -r TASK.md && test -r AGENTS.md && test ! -r \"$1\" && "
-            "test ! -e \"$2\" && test ! -e \"$3\" && mix --version && "
+            "test ! -e \"$2\" && test ! -e \"$3\" && "
+            "printf '%s' 'int main(void) { return 0; }' | cc -x c - -o /tmp/scorecard-cc && "
+            "/tmp/scorecard-cc && mix --version && "
             "elixir -e 'Mix.start(); Mix.Sync.Lock.with_lock(\"scorecard\", fn -> :ok end)'"
         )
         subprocess.run(

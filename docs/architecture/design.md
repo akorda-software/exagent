@@ -4672,11 +4672,13 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Luna low pasa 10/12 y Sol medium 12/12. Ambos alcanzan el
   umbral de 10/12. Sobre las tareas comunes, Luna mejora de 6/11 a 10/11
   y Sol conserva 11/11. El control de ejemplos sincronizados pasa 5/5.
-- **Pendientes.** La guía de la bandeja explica dónde filtrar las
-  autoconcesiones. La entrega de Luna sigue exponiendo al solicitante
-  con el dominio permitido su propia petición. En Ollama la entrega de
-  Luna usa una clave de esquema inválida en `Tool.new/1` y Sol completa
-  el recorrido en loopback. [Marcador](../../test/support/skills_scorecard/README.md)
+- **Seguimiento.** La guía de la bandeja ejecuta el filtro de autoconcesiones
+  con un solicitante del dominio válido. La skill muestra
+  `parameters_json_schema:` con un argumento requerido. El preflight compila y
+  ejecuta con `cc` dentro del sandbox. Los dos casos de presupuesto de una
+  diferida hija usan una tabla de prueba con Store SQL 7, que requiere el
+  preflight de la tool antes de la pausa.
+  [Marcador](../../test/support/skills_scorecard/README.md)
 
 ### 2026-11-27 — Aprobación durable de acciones Ash (ola 39, P7)
 

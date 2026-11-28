@@ -23,7 +23,7 @@ control offline para el contenido instalado.
 
 ## Ejecutar offline
 
-Usa Linux con bubblewrap, Python 3.12 o superior y el toolchain Mix/Hex/Rebar
+Usa Linux con bubblewrap, un compilador C, Python 3.12 o superior y el toolchain Mix/Hex/Rebar
 que ya utiliza el checkout. Usa los binarios directos de Erlang y Elixir en
 `PATH` y una caché Hex local bajo `HEX_HOME`. La caché debe conservar
 los índices y tarballs de
@@ -62,7 +62,9 @@ PostgreSQL usa sockets Unix privados y espera los binarios de PostgreSQL
 Cada sesión nueva de Codex recibe su `TASK.md`, el TAR correspondiente,
 los archivos de la app y la guía sincronizada. La sesión usa el inicio de
 sesión de ChatGPT del titular con `--ignore-user-config`, búsqueda web
-deshabilitada y comandos aislados. La puntuación corre con la red aislada
+deshabilitada y comandos aislados. Antes del primer envío, el preflight
+compila y ejecuta un programa con `cc` dentro del mismo sandbox de Codex.
+La puntuación corre con la red aislada
 y una copia limpia de las dependencias y de la base de datos.
 
 ```sh

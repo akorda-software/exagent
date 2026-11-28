@@ -230,6 +230,64 @@ defmodule DocumentationProbe do
     clean!(diagnostics)
   end
 
+  test "inbox guide removes self-grants even for reviewers from the permitted domain" do
+    snippet =
+      block("docs/guides/getting-started.md", "### Require an independent reviewer")
+      |> replace!(":my_app", ":exagent_doc_review")
+
+    prolog = """
+    defmodule DocumentationReviewGrants do
+      def for_scope(scope), do: grants(scope)
+
+      defp principal(%{user: %{id: id}}) when is_binary(id) or is_integer(id),
+        do: "user/" <> to_string(id)
+
+      defp principal(_), do: nil
+
+    """
+
+    {{:module, policy, _, _}, _, diagnostics} =
+      evaluate(%{snippet | code: snippet.code <> "end\n"}, [], prolog)
+
+    clean!(diagnostics)
+
+    own = ["user/17", {RefundWorker, "user/17"}, {RefundWorker, "user/17", JobsOban}]
+
+    Application.put_env(:exagent_doc_review, :exagent_review_namespaces, %{
+      "user/17" => own ++ ["user/80"],
+      "user/42" => own
+    })
+
+    on_exit(fn -> Application.delete_env(:exagent_doc_review, :exagent_review_namespaces) end)
+
+    assert policy.for_scope(%{
+             user: %{id: 17, email: "requester@audit.example"}
+           }) == ["user/80"]
+
+    assert policy.for_scope(%{
+             user: %{id: 42, email: "lead@audit.example"}
+           }) == own
+
+    assert policy.for_scope(%{
+             user: %{id: 42, email: "lead@audit.example.com"}
+           }) == []
+  end
+
+  test "tools skill registers a unary callback with a required argument" do
+    snippet =
+      block("usage-rules/skills/exagent-tools/SKILL.md", "# Define tools and return typed output")
+
+    {%ExAgent.Tool{takes_ctx: false} = tool, _, diagnostics} =
+      evaluate(snippet)
+
+    clean!(diagnostics)
+
+    args = %{"sku" => "a-17"}
+    assert {:ok, ^args} = ExAgent.Tool.validate_args(tool, args)
+    assert {:error, [_ | _]} = ExAgent.Tool.validate_args(tool, %{})
+    assert tool.call.(args) == "A-17"
+  end
+
   test "task-guide tool and output examples execute the actual derived schemas" do
     {[_tool], _, diagnostics} =
       evaluate(block("docs/guides/tools-and-output.md", "## Define a tool"))
