@@ -26,24 +26,22 @@ supervisor, add the maintenance child after the Repo.
 ```
 
 Use your configured table if you chose a custom name. The child also checks
-the default snapshots table used by Jobs. It uses unified schema version 1
-and removes finite fences only after their existing TTL. Keep assigning a
-finite TTL only when your host can bound late deliveries.
+the default snapshots table used by Jobs. Unified schema version 1 installs
+the retention indexes. Doctor `--check-store` reports missing snapshot
+indexes under `store.maintenance` for an enrolled schema. `--check-jobs`
+also checks the retired Jobs index. If an earlier 3.0 development schema
+lacks the indexes, recreate that development schema before starting the child.
+Assign a finite TTL only when your host can bound late deliveries.
 
-Upgrade every Jobs submitter and Oban consumer before issuing new job IDs.
-Continue storing and passing the full opaque ID. The readers accept existing
-IDs and keep their retired admission rows, including durable Eval nonce
-reservations. New ordinary IDs can use one persisted expiry watermark per
-Jobs table after retirement. Keep that metadata in database backups and
-restores alongside the Jobs rows. A new admission at or below the watermark
-returns `{:error, :expired}` after a backward database clock step.
-
-In an existing generated `Agents.ResumeWorker`, return `{:snooze, 5}` for
-`{:error, :checkpoint_pending}`, as for `:busy`. If the earlier worker already
-cancelled a delivery, read the current C7 record and enqueue a fresh delivery
-with its exact `:ready` reference. The live owner can adopt that revision
-when it proves the interrupted Writer attempt has been fenced. For an
-unconfirmed reset or abort, use the exact `Server.checkpoint/2` retry.
+Update the host-owned `Agents.ResumeWorker` to snooze in steps of at most
+five seconds on `:checkpoint_pending` for up to 15 minutes from job
+insertion. At the deadline the worker emits
+`[:exagent, :chat, :checkpoint_wait_expired]` and cancels the job with
+`:checkpoint_pending`. Confirm the owner's pending checkpoint or reconcile
+it, then re-enqueue using the exact current ready reference. The live
+owner can adopt a ready revision when the interrupted Writer attempt is
+fenced. For an unconfirmed reset or abort, use the exact
+`Server.checkpoint/2` retry.
 
 ### Sync coding-agent guidance
 
@@ -138,8 +136,8 @@ Apply the migration with `mix ecto.migrate`. Every published version keeps
 its DDL in both directions. Future releases add new versions.
 
 Unified schema version 1 includes Store SQL 1–7 on every enrolled Store,
-including the pending timer index. It installs Jobs, Budget with attribution
-and threshold claims, RateLimiter, Memory, tool results and scheduled
+including the pending timer index, and adds the retention indexes. It installs
+Jobs, Budget with attribution and threshold claims, RateLimiter, Memory, tool results and scheduled
 follow-ups on the Repo's first search-path schema. `exagent_follow_ups` is
 a reserved table name. If a 2.x host used it for Store or Memory, rename
 the host table and its Memory version sequence, where applicable, in Ecto.
@@ -209,8 +207,8 @@ A reader encountering a newer format returns
 `{:unsupported_store_format, feature, required_level, reader_level}`.
 Rolling back the application during step 2 leaves the additive DDL in place.
 An Ecto rollback to schema version 0 preserves adopted tables and their
-additive repairs apart from the pending timer index. It refuses to drop
-nonempty newly installed tables or undo a format finalization.
+additive repairs apart from the pending timer and retention indexes. It
+refuses to drop nonempty newly installed tables or undo a format finalization.
 
 The rollout governs ExAgent's bundled Store boundaries. Cassette files and
 external queue consumers follow their own versions.

@@ -189,6 +189,13 @@ defmodule ExAgent.Telemetry do
     * `[:exagent, :job, :start]` and `[:exagent, :job, :stop]` — `ExAgent.Jobs`;
       measurements: `%{system_time}` / `%{duration}`, metadata: `%{job_id, name}` (and
       `status` on stop)
+    * `[:exagent, :store, :postgres, :maintenance_failed]` (candidate) counts a
+      failed cleanup for one table with `%{count: 1}` and metadata
+      `%{repo, table, error}`. The error is a diagnostic map with a string
+      `:type` and excludes SQL, row data and exception messages.
+    * `[:exagent, :chat, :checkpoint_wait_expired]` (candidate) counts a
+      generated chat resume job cancelled after waiting for a pending
+      checkpoint. Measurements are `%{count: 1}` and metadata is `%{job_id}`.
     * `[:exagent, :judge, :verdict]` — `ExAgent.Judge`; measurements: `%{count: 1}`,
       metadata: `%{kind, verdict}`
     * `[:exagent, :eval, :online, :result]` — measurements: `%{count: 1, duration, system_time}`.

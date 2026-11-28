@@ -15,9 +15,9 @@ defmodule ExAgent.Migration do
   stays fixed in both directions. Schema changes use a new version. Pin the
   version in the migration file so it can be replayed with later releases.
 
-  Version 1 installs the Store schema including the pending timer index, and
-  the Jobs, Budget, RateLimiter, Memory, ResultStore and follow-up relations.
-  Oban and host application tables have their own migrations. The Repo's first
+  Version 1 installs the Store schema including the pending timer and retention
+  indexes, and the Jobs, Budget, RateLimiter, Memory, ResultStore and follow-up
+  relations. Oban and host application tables have their own migrations. The Repo's first
   schema on its search path owns the installation. An alternate Ecto prefix
   must match that schema.
 
@@ -39,6 +39,7 @@ defmodule ExAgent.Migration do
   alias ExAgent.Store.Postgres.Format, as: FormatState
   alias ExAgent.Store.Postgres.FollowUps
   alias ExAgent.Store.Postgres.Recovery, as: RecoverySchema
+  alias ExAgent.Store.Postgres.Retention
   alias ExAgent.Memory.Postgres, as: Memory
   alias ExAgent.Jobs.Durable.Schema, as: Jobs
   alias ExAgent.RateLimiter.Postgres, as: Quota
@@ -66,8 +67,8 @@ defmodule ExAgent.Migration do
   Roll back to the target `:version`, which defaults to 0. Stop writers and
   settle or cancel scheduled follow-ups and open timers in every enrolled Store
   first. Version 0 removes enrollment and empty tables created by the unified
-  migration, plus the pending timer index on adopted Stores. Adopted tables
-  and their other additive schema repairs are preserved. Rollback refuses to
+  migration, plus the pending timer and retention indexes on adopted Stores.
+  Adopted tables and their other additive schema repairs are preserved. Rollback refuses to
   undo a finalized format level.
   """
   @spec down(keyword()) :: :ok
@@ -182,6 +183,7 @@ defmodule ExAgent.Migration do
           statements!(repo, Postgres.migration_sql(:up, version: version, table: name))
         end)
 
+        statements!(repo, Retention.migration_sql(:up, quote_name(name)))
         level = Format.initial()
         :ok = result!(FormatState.initialize(repo, quote_name(name), level))
         {name, level}
@@ -222,6 +224,7 @@ defmodule ExAgent.Migration do
       lock!(repo, name)
       check_open_timers!(repo, name)
       :ok = result!(FormatState.remove(repo, quote_name(name), Map.fetch!(levels, name)))
+      statements!(repo, Retention.migration_sql(:down, quote_name(name)))
       statements!(repo, Postgres.migration_sql(:down, version: 7, table: name))
 
       if name in created do

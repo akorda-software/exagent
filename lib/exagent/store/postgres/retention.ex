@@ -6,6 +6,7 @@ defmodule ExAgent.Store.Postgres.Retention do
   alias ExAgent.Store.Postgres.Leases
 
   @now "floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint"
+  @cutoff "floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint"
   @key_prefix "retention_subject:"
   @timed ~S|^sealed_until:[A-Za-z0-9_-]{22}:([1-9][0-9]{0,17})$|
   @timed_family ~S|^forks_erased:\["sealed_until:[A-Za-z0-9_-]{22}:([1-9][0-9]{0,17})","[A-Za-z0-9_-]{22}"\]$|
@@ -14,44 +15,114 @@ defmodule ExAgent.Store.Postgres.Retention do
   @erased_generation ~S|^forks_erased:\["[^"]*","([A-Za-z0-9_-]{22})"\]$|
   @single ~S"^(open|closing|sealed|(?:closing|sealed|sealed_pending):[A-Za-z0-9_-]{22})$"
 
-  def purge_expired({_, table, _} = db, limit) do
-    expired = """
-    SELECT key FROM #{table}
-    WHERE starts_with(key, '#{@key_prefix}')
-      AND COALESCE(substring(data FROM $2), substring(data FROM $3))::bigint <= #{@now}
-    ORDER BY key LIMIT $1 FOR UPDATE SKIP LOCKED
-    """
+  def migration_sql(:up, table) do
+    {expiry, forks} = indexes(table)
 
-    orphan_forks = """
-    SELECT link.key FROM #{table} AS link
-    LEFT JOIN #{table} AS root ON root.key = '#{@key_prefix}' || split_part(link.data, ':', 2)
-    WHERE starts_with(link.key, '#{@key_prefix}') AND link.data ~ $2
-      AND (root.key IS NULL OR root.data ~ $3 OR root.data ~ $4
-        OR COALESCE(substring(root.data FROM $5), substring(root.data FROM $6))
-           <> split_part(link.data, ':', 3))
-    ORDER BY link.key LIMIT $1 FOR UPDATE OF link SKIP LOCKED
-    """
-
-    with {:ok, expired} <- purge(db, expired, [limit, @timed, @timed_family]),
-         {:ok, forks} <-
-           purge(db, orphan_forks, [
-             limit,
-             @link,
-             @single,
-             @timed,
-             @family_generation,
-             @erased_generation
-           ]),
-         do: {:ok, expired + forks}
+    [
+      """
+      CREATE INDEX IF NOT EXISTS #{expiry} ON #{table} ((#{expiry()}), key COLLATE "C")
+      WHERE #{subject?()} AND #{expiry()} IS NOT NULL
+      """,
+      """
+      CREATE INDEX IF NOT EXISTS #{forks} ON #{table} (key COLLATE "C")
+      WHERE #{fork?()}
+      """
+    ]
   end
 
-  defp purge({_, table, _} = db, selection, params) do
+  def migration_sql(:down, table) do
+    {expiry, forks} = indexes(table)
+    ["DROP INDEX IF EXISTS #{expiry}", "DROP INDEX IF EXISTS #{forks}"]
+  end
+
+  def check_schema({_, table, _} = db) do
+    {expiry, forks} = indexes(table)
+
     sql = """
-    WITH expired AS (#{selection})
+    SELECT count(*) FROM pg_catalog.pg_index AS i
+    JOIN pg_catalog.pg_class AS idx ON idx.oid = i.indexrelid
+    WHERE i.indrelid = pg_catalog.to_regclass($1)
+      AND idx.relname IN ($2, $3) AND i.indisvalid AND i.indisready AND i.indpred IS NOT NULL
+    """
+
+    case query(db, sql, [table, expiry, forks]) do
+      {:ok, %{rows: [[2]]}} -> :ok
+      {:ok, _} -> {:error, :retention_migration_required}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp indexes(table) do
+    suffix = :crypto.hash(:sha256, table) |> Base.encode16(case: :lower) |> binary_part(0, 32)
+    {"exagent_retention_expiry_" <> suffix, "exagent_retention_forks_" <> suffix}
+  end
+
+  defp subject?,
+    do: ~s|key COLLATE "C" >= '#{@key_prefix}' AND key COLLATE "C" < 'retention_subject;'|
+
+  defp expiry do
+    ~s|COALESCE(substring(data COLLATE "C" FROM $marker$#{@timed}$marker$), | <>
+      ~s|substring(data COLLATE "C" FROM $marker$#{@timed_family}$marker$))::bigint|
+  end
+
+  defp fork?, do: subject?() <> ~s| AND data COLLATE "C" ~ $marker$#{@link}$marker$|
+
+  def purge_expired(db, limit, cursor) do
+    with :ok <- check_schema(db),
+         {:ok, expired} <- purge_tombstones(db, limit),
+         {:ok, {forks, next}} <- purge_orphan_forks(db, limit, cursor) do
+      {:ok, {expired + forks, next}}
+    end
+  end
+
+  defp purge_tombstones({_, table, _} = db, limit) do
+    expired = """
+    WITH expired AS (
+      SELECT key FROM #{table}
+      WHERE #{subject?()} AND #{expiry()} IS NOT NULL AND #{expiry()} <= #{@cutoff}
+      ORDER BY #{expiry()}, key COLLATE "C" LIMIT $1 FOR UPDATE SKIP LOCKED
+    )
     DELETE FROM #{table} AS marker USING expired WHERE marker.key = expired.key
     """
 
-    with {:ok, %{num_rows: count}} <- query(db, sql, params), do: {:ok, count}
+    with {:ok, %{num_rows: count}} <- query(db, expired, [limit]), do: {:ok, count}
+  end
+
+  # Page before joining roots so a table full of live links still does bounded
+  # work. A locked or newly inserted link can be visited on the next rotation.
+  defp purge_orphan_forks({_, table, _} = db, limit, cursor) do
+    sql = """
+    WITH links AS MATERIALIZED (
+      SELECT key, data FROM #{table}
+      WHERE #{fork?()} AND key COLLATE "C" > $2
+      ORDER BY key COLLATE "C" LIMIT $1
+    ), orphaned AS MATERIALIZED (
+      SELECT links.key, links.data FROM links
+      LEFT JOIN LATERAL (
+        SELECT data FROM #{table} AS root
+        WHERE root.key = '#{@key_prefix}' || split_part(links.data, ':', 2) LIMIT 1
+      ) AS root ON true
+      WHERE root.data IS NULL OR root.data COLLATE "C" ~ $3 OR root.data COLLATE "C" ~ $4
+         OR COALESCE(substring(root.data COLLATE "C" FROM $5),
+                     substring(root.data COLLATE "C" FROM $6)) <> split_part(links.data, ':', 3)
+    ), locked AS (
+      SELECT current_link.key FROM orphaned
+      CROSS JOIN LATERAL (
+        SELECT key FROM #{table}
+        WHERE key = orphaned.key AND data COLLATE "C" = orphaned.data COLLATE "C"
+        LIMIT 1 FOR UPDATE SKIP LOCKED
+      ) AS current_link
+    ), deleted AS (
+      DELETE FROM #{table} AS marker USING locked WHERE marker.key = locked.key RETURNING 1
+    )
+    SELECT (SELECT count(*) FROM deleted),
+           CASE WHEN count(*) = $1 THEN max(key COLLATE "C") ELSE '' END
+    FROM links
+    """
+
+    with {:ok, %{rows: [[count, next]]}} <-
+           query(db, sql, [limit, cursor, @single, @timed, @family_generation, @erased_generation]),
+         do: {:ok, {count, next}}
   end
 
   def admit(db, "agent:" <> id, operation), do: admit_scoped(db, id, operation)

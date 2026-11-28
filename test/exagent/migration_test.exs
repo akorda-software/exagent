@@ -6,6 +6,7 @@ defmodule ExAgent.MigrationTest do
   alias ExAgent.Message.Usage
   alias ExAgent.Models.Test
   alias ExAgent.Server.Snapshot
+  alias ExAgent.Store.Postgres.{Maintenance, Retention}
 
   @moduletag :postgres
 
@@ -78,6 +79,8 @@ defmodule ExAgent.MigrationTest do
     assert :ok = Store.Postgres.check_recovery_schema({Repo, table: "Messages", segments: true})
     assert :ok = Store.Postgres.Recovery.check_timer_schema(Repo, ~s("Messages"))
     assert :ok = Store.Postgres.Recovery.check_timer_schema(Repo, ~s("exagent_snapshots"))
+    assert :ok = Store.Postgres.check_retention_schema({Repo, table: "Messages"})
+    assert :ok = Store.Postgres.check_retention_schema(Repo)
     assert %{rows: []} = Repo.query!("SELECT labels FROM exagent_spend_budget_reservations")
     assert :ok == Ecto.Migrator.down(Repo, 1, Custom, log: false)
     assert Migration.migrated_version(repo: Repo) == 0
@@ -116,6 +119,8 @@ defmodule ExAgent.MigrationTest do
 
     assert {:error, {:store_migration_required, 7}} =
              Store.Postgres.Recovery.check_timer_schema(Repo, "exagent_snapshots")
+
+    assert {:error, :retention_migration_required} = Store.Postgres.check_retention_schema(Repo)
   end
 
   test "a 2.x host can replay Store.Postgres.migrate/1 and then enroll in unified v1" do
@@ -174,6 +179,7 @@ defmodule ExAgent.MigrationTest do
     assert Migration.migrated_version(repo: Repo, table: "Messages") == 1
 
     assert :ok = Store.Postgres.Recovery.check_timer_schema(Repo, ~s("Messages"))
+    assert :ok = Store.Postgres.check_retention_schema(snapshots)
     assert {:ok, 1} = Store.format_level({Store.Postgres, snapshots})
     assert {:ok, %{status: :pending}} = Continuation.get(store, "agent")
     assert {:error, :run_header_missing} = Continuation.list_runs(store)
@@ -202,6 +208,107 @@ defmodule ExAgent.MigrationTest do
     assert {:ok, ^memory_version, %{"note" => "kept"}} =
              ExAgent.Memory.Postgres.load(memory, "tenant")
   end
+
+  test "maintenance backs off, reports a missing index per table and resets after a deletion" do
+    assert :ok == Ecto.Migrator.up(Repo, 1, Custom, log: false)
+
+    opts = [repo: Repo, table: "Messages", interval_ms: 10_000, max_interval_ms: 25_000]
+
+    assert %{id: Maintenance, start: {Maintenance, :start_link, [^opts]}} =
+             Supervisor.child_spec({Maintenance, opts}, [])
+
+    server = start_supervised!({Maintenance, opts})
+    assert :sys.get_state(server).delay == 10_000
+
+    event = [:exagent, :store, :postgres, :maintenance_failed]
+    handler = {__MODULE__, make_ref()}
+    :ok = :telemetry.attach(handler, event, &__MODULE__.observe_event/4, self())
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    assert %{status: :ok} = doctor("store.maintenance", {Repo, table: "Messages"})
+
+    for table <- ["Messages", "exagent_snapshots"] do
+      send(server, :purge)
+      assert :sys.get_state(server).delay == 20_000
+      refute_received {^event, _, _}
+
+      quoted = ~s("#{table}")
+      [_drop_expiry, drop_forks] = Retention.migration_sql(:down, quoted)
+      Repo.query!(drop_forks)
+
+      assert %{
+               status: :missing,
+               details: %{
+                 failures: [%{table: ^table, error: %{type: "retention_migration_required"}}]
+               }
+             } = doctor("store.maintenance", {Repo, table: "Messages"})
+
+      key = "retention_subject:" <> String.duplicate("f", 64)
+      marker = "sealed_until:" <> String.duplicate("a", 22) <> ":1"
+      Repo.query!("INSERT INTO #{quoted} (key, data) VALUES ($1, $2)", [key, marker])
+
+      send(server, :purge)
+      assert :sys.get_state(server).delay == 25_000
+
+      assert_received {^event, %{count: 1},
+                       %{
+                         repo: Repo,
+                         table: ^table,
+                         error: %{type: "retention_migration_required"}
+                       }}
+
+      refute_received {^event, _, _}
+
+      assert %{rows: [[^marker]]} =
+               Repo.query!("SELECT data FROM #{quoted} WHERE key = $1", [key])
+
+      for sql <- Retention.migration_sql(:up, quoted), do: Repo.query!(sql)
+      send(server, :purge)
+      assert :sys.get_state(server).delay == 10_000
+      assert %{rows: []} = Repo.query!("SELECT data FROM #{quoted} WHERE key = $1", [key])
+    end
+  end
+
+  test "a retention page advances across live links to reach an orphan" do
+    Repo.query!(~s"""
+    CREATE TABLE exagent_snapshots (
+      key text COLLATE "en-x-icu" PRIMARY KEY, data text COLLATE "en-x-icu" NOT NULL,
+      updated_at timestamptz NOT NULL DEFAULT now()
+    )
+    """)
+
+    assert :ok == Ecto.Migrator.up(Repo, 1, All, log: false)
+
+    ns_key = fn suffix -> "retention_subject:" <> String.duplicate(suffix, 64) end
+    generation = String.duplicate("g", 22)
+    live = ns_key.("1")
+    orphan = ns_key.("2")
+    root = ns_key.("3")
+
+    data = "forks:" <> Jason.encode!(["open", "family", generation, []])
+    data_prefix = "fork:"
+
+    Repo.query!("INSERT INTO exagent_snapshots (key, data) VALUES ($1, $2), ($3, $4), ($5, $6)", [
+      root,
+      data,
+      live,
+      data_prefix <> String.duplicate("3", 64) <> ":" <> generation,
+      orphan,
+      data_prefix <> String.duplicate("4", 64) <> ":" <> generation
+    ])
+
+    assert {:ok, {0, ^live}} = Store.Postgres.purge_expired_retention(Repo, 1, "")
+    assert {:ok, {1, ^orphan}} = Store.Postgres.purge_expired_retention(Repo, 1, live)
+    assert {:ok, {0, ""}} = Store.Postgres.purge_expired_retention(Repo, 1, orphan)
+
+    assert %{rows: [[^live], [^root]]} =
+             Repo.query!(
+               ~s|SELECT key FROM exagent_snapshots WHERE key LIKE 'retention%' ORDER BY key COLLATE "C"|
+             )
+  end
+
+  def observe_event(event, measurements, meta, observer),
+    do: send(observer, {event, measurements, meta})
 
   defp create_legacy_store!(table) do
     # DDL from Store.Postgres.migrate/2 at v2.2.x and v2.3.0.
@@ -432,9 +539,9 @@ defmodule ExAgent.MigrationTest do
     assert Migration.migrated_version(repo: Repo) == 1
   end
 
-  defp doctor(id) do
+  defp doctor(id, config \\ Repo) do
     ExAgent.Mix.Doctor.report(:exagent,
-      store: {Store.Postgres, Repo},
+      store: {Store.Postgres, config},
       check_store: true,
       check_recovery: true,
       model: "test"

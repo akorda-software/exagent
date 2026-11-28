@@ -7,6 +7,8 @@ defmodule ChatHost.Agents.ResumeWorker do
 
   @definition_wait_seconds 900
   @definition_poll_seconds 15
+  @checkpoint_wait_seconds 900
+  @checkpoint_poll_seconds 5
 
   def for_definition(args, definition, opts \\ []) do
     queues = Application.get_env(:chat_host, :chat_resume_queues, %{})
@@ -55,8 +57,11 @@ defmodule ChatHost.Agents.ResumeWorker do
       false ->
         {:cancel, :unauthorized}
 
-      {:error, reason} when reason in [:busy, :checkpoint_pending] ->
+      {:error, :busy} ->
         {:snooze, 5}
+
+      {:error, :checkpoint_pending} ->
+        wait_for_checkpoint(job)
 
       {:error, {:restore_failed, :subject_erased}} ->
         {:cancel, :subject_erased}
@@ -94,12 +99,11 @@ defmodule ChatHost.Agents.ResumeWorker do
     wait =
       Application.get_env(:chat_host, :chat_definition_wait_seconds, @definition_wait_seconds)
 
-    unless is_integer(wait) and wait >= 0,
-      do: raise(ArgumentError, "chat_definition_wait_seconds must be a nonnegative integer")
+    unless is_integer(wait) and wait >= 0 do
+      raise ArgumentError, "chat_definition_wait_seconds must be a nonnegative integer"
+    end
 
-    attempt = job.attempted_at || DateTime.utc_now()
-    age = max(0, DateTime.diff(attempt, job.inserted_at || attempt, :second))
-    remaining = wait - age
+    remaining = remaining_wait(job, wait)
 
     if remaining > 0 do
       {:snooze, min(remaining, @definition_poll_seconds)}
@@ -111,6 +115,26 @@ defmodule ChatHost.Agents.ResumeWorker do
 
       {:cancel, {:definition_unavailable, ref}}
     end
+  end
+
+  defp wait_for_checkpoint(job) do
+    remaining = remaining_wait(job, @checkpoint_wait_seconds)
+
+    if remaining > 0 do
+      {:snooze, min(remaining, @checkpoint_poll_seconds)}
+    else
+      :telemetry.execute([:exagent, :chat, :checkpoint_wait_expired], %{count: 1}, %{
+        job_id: job.id
+      })
+
+      {:cancel, :checkpoint_pending}
+    end
+  end
+
+  defp remaining_wait(job, wait) do
+    attempt = job.attempted_at || DateTime.utc_now()
+    age = max(0, DateTime.diff(attempt, job.inserted_at || attempt, :second))
+    wait - age
   end
 
   defp reference(

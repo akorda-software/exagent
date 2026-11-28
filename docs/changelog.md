@@ -82,7 +82,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   format that can be compacted into a durable expiry watermark. A live
   conversation owner can resume an exact ready revision once the Store
   supersedes its interrupted Writer checkpoint. The generated resume worker
-  snoozes while it receives `:checkpoint_pending`.
+  cancels with `:checkpoint_pending` after 15 minutes from job insertion
+  and emits checkpoint expiry telemetry.
+
+  `ExAgent.Store.Postgres.Maintenance` exposes the stable supervisor child
+  used by generated hosts. Unified migration 1 installs partial indexes for
+  finite tombstones, fork links and retired Jobs. The child pages through fork
+  links, backs off on empty passes and emits failure telemetry. Doctor checks
+  the indexes. Recreate schemas installed by an unpublished 3.0 build.
   [Migration](guides/migration.md#apply-postgresql-retention-and-resume-recovery)
 
 - Candidate `mix exagent.gen.approvals` generates an authenticated Phoenix

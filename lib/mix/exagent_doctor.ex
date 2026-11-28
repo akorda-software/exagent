@@ -593,15 +593,15 @@ defmodule ExAgent.Mix.Doctor do
   defp migration_checks(_, _, :invalid, _, _), do: []
 
   defp migration_checks(config, repo, _, :store, :ok) do
+    table =
+      case config do
+        {_, opts} -> opts[:table] || "exagent_snapshots"
+        _ -> "exagent_snapshots"
+      end
+
     {:ok, {version, level}} =
       Store.protect(
         fn ->
-          table =
-            case config do
-              {_, opts} -> opts[:table] || "exagent_snapshots"
-              _ -> "exagent_snapshots"
-            end
-
           version = ExAgent.Migration.migrated_version(repo: repo, table: table)
           {:ok, {version, Store.format_level({Store.Postgres, config})}}
         end,
@@ -624,10 +624,12 @@ defmodule ExAgent.Mix.Doctor do
           {:ok, "The unified ExAgent migration is applied.", details}
       end
 
-    [
+    checks = [
       row("store.migration", status, action, details, status == :missing),
       format_check(level, version)
     ]
+
+    if status == :ok, do: checks ++ [maintenance_check(repo, table)], else: checks
   rescue
     _ ->
       [
@@ -651,6 +653,33 @@ defmodule ExAgent.Mix.Doctor do
         false
       )
     ]
+  end
+
+  defp maintenance_check(repo, table) do
+    failures =
+      for name <- Enum.uniq([table, "exagent_snapshots"]),
+          {:error, reason} <-
+            [
+              Store.protect(
+                fn -> Store.Postgres.check_retention_schema({repo, table: name}) end,
+                :save
+              )
+            ] do
+        %{table: name, error: ErrorProjection.diagnostic(reason)}
+      end
+
+    case failures do
+      [] ->
+        row("store.maintenance", :ok, "Retain the Store retention indexes.")
+
+      failures ->
+        row(
+          "store.maintenance",
+          :missing,
+          "Check the Repo and restore the Store retention indexes from unified ExAgent migration 1.",
+          %{failures: failures}
+        )
+    end
   end
 
   defp format_check({:ok, level}, version) do

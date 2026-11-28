@@ -4,19 +4,33 @@ if Code.ensure_loaded?(Oban) do
     alias ExAgent.Jobs.Durable.Schema
 
     @job_nonce Schema.nonce_expression()
+    @retired_index Schema.retired_index()
     defdelegate migration_sql(), to: Schema
 
     @now "floor(extract(epoch from clock_timestamp()) * 1000)::bigint"
 
     @reclaimable """
-    phase = 'pruned' AND result_export IS NULL AND #{Schema.ordinary_id_sql()}
-    AND expires_at > 0 AND expires_at = #{Schema.expiry_expression()} AND expires_at <= #{@now}
+    #{Schema.retired_filter()}
+    AND expires_at <= floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint
+    """
+
+    @retired_index_query """
+    SELECT 1 FROM pg_catalog.pg_index
+    JOIN pg_catalog.pg_class ON oid = indexrelid
+    WHERE indrelid = 'exagent_jobs'::regclass AND relname = '#{@retired_index}'
+      AND indisvalid AND indisready AND indpred IS NOT NULL
+    """
+
+    @sweep_probe """
+    SELECT CASE WHEN EXISTS (#{@retired_index_query})
+      THEN EXISTS (SELECT 1 FROM exagent_jobs WHERE #{@reclaimable})
+    END
     """
 
     @purge """
     WITH retired AS MATERIALIZED (
       SELECT scope, id, expires_at FROM exagent_jobs WHERE #{@reclaimable}
-      ORDER BY expires_at, scope, id LIMIT $1 FOR UPDATE SKIP LOCKED
+      ORDER BY expires_at, scope COLLATE "C", id COLLATE "C" LIMIT $1 FOR UPDATE SKIP LOCKED
     ), advanced AS (
       UPDATE exagent_jobs
       SET expires_at = GREATEST(expires_at, (SELECT max(expires_at) FROM retired))
@@ -59,10 +73,12 @@ if Code.ensure_loaded?(Oban) do
             FROM pg_catalog.unnest(indkey) WITH ORDINALITY AS k(attnum, position)
             JOIN pg_catalog.pg_attribute AS a ON a.attrelid = indrelid AND a.attnum = k.attnum
           ) = ARRAY['scope', 'id']
-      ) AND EXISTS (
-        SELECT 1 FROM pg_catalog.pg_index
+      ) AND 2 = (
+        SELECT count(*) FROM pg_catalog.pg_index
         JOIN pg_catalog.pg_class ON oid = indexrelid
-        WHERE indrelid = job_table.oid AND indisvalid AND relname = 'exagent_jobs_scope_nonce'
+        WHERE indrelid = job_table.oid AND indisvalid AND indisready
+          AND (relname = 'exagent_jobs_scope_nonce'
+            OR (relname = '#{@retired_index}' AND indpred IS NOT NULL))
       )
     FROM job_table
     """
@@ -150,7 +166,7 @@ if Code.ensure_loaded?(Oban) do
     def purge_retired(repo, limit) do
       h = %{repo: repo}
 
-      case query(h, "SELECT EXISTS (SELECT 1 FROM exagent_jobs WHERE #{@reclaimable})", []) do
+      case query(h, @sweep_probe, []) do
         {:ok, %{rows: [[true]]}} ->
           repo.transact(fn ->
             with {:ok, _} <- expiry_floor(h, "FOR UPDATE"),
@@ -161,6 +177,9 @@ if Code.ensure_loaded?(Oban) do
 
         {:ok, %{rows: [[false]]}} ->
           {:ok, 0}
+
+        {:ok, %{rows: [[nil]]}} ->
+          {:error, :jobs_migration_required}
 
         {:error, _} = error ->
           error

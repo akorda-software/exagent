@@ -2645,11 +2645,30 @@
          {:function, :verify_run_headers, 1, [stability: :stable, arities: [1]]}
        ]
      ]},
+    {ExAgent.Store.Postgres.Maintenance,
+     [
+       api: [
+         {:function, :child_spec, 1, [stability: :stable, arities: [1]]},
+         {:function, :start_link, 1,
+          [
+            stability: :stable,
+            arities: [1],
+            validated_options: [
+              {:interval_ms, :optional, {:default, 5000}, :candidate},
+              {:max_interval_ms, :optional, {:default, 60000}, :candidate},
+              {:repo, :required, :no_validator_default, :stable},
+              {:table, :optional, {:default, "exagent_snapshots"}, :stable}
+            ],
+            candidate_options: [:interval_ms, :max_interval_ms]
+          ]}
+       ]
+     ]},
     {ExAgent.Telemetry,
      [
        api: [{:function, :metrics, 0, [stability: :stable, arities: [0]]}],
        candidate_variants: [:genai_attempt_metadata, :tool_program_step_metadata],
        events: [
+         {[:exagent, :chat, :checkpoint_wait_expired], :candidate},
          {[:exagent, :compaction, :stop], :stable},
          {[:exagent, :conversations, :activation], :stable},
          {[:exagent, :embeddings, :request, :start], :candidate},
@@ -2680,6 +2699,7 @@
          {[:exagent, :run, :exception], :stable},
          {[:exagent, :run, :start], :stable},
          {[:exagent, :run, :stop], :stable},
+         {[:exagent, :store, :postgres, :maintenance_failed], :candidate},
          {[:exagent, :tool, :stop], :stable},
          {[:exagent, :usage_limits, :budget, :settlement], :candidate},
          {[:exagent, :usage_limits, :budget, :settlement, :unconfirmed], :candidate},

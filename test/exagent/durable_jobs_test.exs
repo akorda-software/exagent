@@ -446,6 +446,7 @@ defmodule ExAgent.DurableJobsTest do
             {"ALTER TABLE exagent_jobs RENAME COLUMN phase TO old_phase",
              :jobs_migration_required},
             {"DROP INDEX exagent_jobs_scope_nonce", :jobs_migration_required},
+            {"DROP INDEX exagent_jobs_retired_expiry", :jobs_migration_required},
             {"ALTER TABLE exagent_jobs DROP CONSTRAINT exagent_jobs_pkey",
              :jobs_migration_required},
             {"ALTER TABLE exagent_jobs ALTER COLUMN expires_at TYPE numeric",

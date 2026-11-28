@@ -7,6 +7,7 @@ defmodule ExAgent.Jobs.Durable.Schema do
   @job_nonce "substring(#{@encoded_id} from 9)"
   @ordinary_nonce_bytes 19
   @ordinary_id_bytes 4 + div((8 + @ordinary_nonce_bytes) * 4, 3)
+  @retired_index "exagent_jobs_retired_expiry"
 
   # A queue row may be pruned independently of the C7 record. This small
   # admission receipt outlives both Oban retries and a Server process.
@@ -31,6 +32,9 @@ defmodule ExAgent.Jobs.Durable.Schema do
       ALTER TABLE exagent_jobs ADD COLUMN IF NOT EXISTS delivery_diagnostic text;
       CREATE INDEX IF NOT EXISTS exagent_jobs_scope_nonce
         ON exagent_jobs (scope, (#{@job_nonce}));
+      CREATE INDEX IF NOT EXISTS #{@retired_index}
+        ON exagent_jobs (expires_at, scope COLLATE "C", id COLLATE "C")
+        WHERE #{retired_filter()};
     END;
     $jobs$
     """
@@ -46,5 +50,13 @@ defmodule ExAgent.Jobs.Durable.Schema do
   def ordinary_id?("job_" <> _ = id), do: byte_size(id) == @ordinary_id_bytes
   def ordinary_id?(_), do: false
 
-  def ordinary_id_sql, do: "starts_with(id, 'job_') AND octet_length(id) = #{@ordinary_id_bytes}"
+  def retired_index, do: @retired_index
+
+  def retired_filter do
+    """
+    phase = 'pruned' AND result_export IS NULL AND expires_at > 0
+    AND starts_with(id, 'job_') AND octet_length(id) = #{@ordinary_id_bytes}
+    AND expires_at = #{expiry_expression()}
+    """
+  end
 end

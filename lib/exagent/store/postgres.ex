@@ -55,6 +55,10 @@ defmodule ExAgent.Store.Postgres do
   Run `check_recovery_schema/1` after upgrading writers and migrating an
   existing table.
 
+  Supervise `ExAgent.Store.Postgres.Maintenance` after the Repo to reclaim
+  expired tombstones and retired records. It uses the retention indexes
+  installed by the unified migration.
+
   ## Why not own the database?
 
   A library shouldn't own your connection pool, credentials or migrations. The
@@ -340,6 +344,9 @@ defmodule ExAgent.Store.Postgres do
     Admissions.check_schema(repo, table)
   end
 
+  @doc false
+  def check_retention_schema(config), do: config |> conf() |> Retention.check_schema()
+
   @doc deprecated: "Use ExAgent.Migration for new migrations. Removal in 4.0."
   @doc """
   Install the snapshot table and the schema for snapshot and continuation
@@ -608,8 +615,8 @@ defmodule ExAgent.Store.Postgres do
     do: %{continuation: :atomic, durability: :durable, snapshot_cas: true}
 
   @doc false
-  def purge_expired_retention(config, limit),
-    do: config |> conf() |> Retention.purge_expired(limit)
+  def purge_expired_retention(config, limit, cursor),
+    do: config |> conf() |> Retention.purge_expired(limit, cursor)
 
   @impl true
   @doc false

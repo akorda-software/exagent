@@ -7,7 +7,39 @@ defmodule ExAgent.InstallTest do
   @fixtures Path.expand("../fixtures", __DIR__)
   @skeleton Path.join(@fixtures, "phx_skeleton")
   @manifest Path.expand("../../priv/api-stability.exs", __DIR__)
+  @templates Path.expand("../../priv/templates", __DIR__)
   @template_candidates []
+
+  defmodule ResumeHost do
+    defmodule Agents do
+      def run_options(_namespace, :resume), do: []
+    end
+
+    defmodule Chat.Conversation do
+      defstruct [:id, :owner_id]
+    end
+
+    defmodule Repo do
+      def get(ResumeHost.Chat.Conversation, id) do
+        %ResumeHost.Chat.Conversation{id: id, owner_id: "resume-worker"}
+      end
+    end
+  end
+
+  defmodule LostPauseAck do
+    defdelegate capabilities(table), to: ExAgent.Store.ETS
+    defdelegate load_agent_snapshot(table, id), to: ExAgent.Store.ETS
+    defdelegate load_record(table, key), to: ExAgent.Store.ETS
+    defdelegate scan_records(table, namespace, query), to: ExAgent.Store.ETS
+
+    def transition(table, key, revision, %{"operation" => "pause"} = command) do
+      with {:ok, _} <- ExAgent.Store.ETS.transition(table, key, revision, command),
+           do: {:error, :ack_lost}
+    end
+
+    def transition(table, key, revision, command),
+      do: ExAgent.Store.ETS.transition(table, key, revision, command)
+  end
 
   # Igniter.Test matches globs against absolute paths. Load the virtual files
   # explicitly so projects inside hidden CI work directories behave identically.
@@ -99,25 +131,188 @@ defmodule ExAgent.InstallTest do
     end
   end
 
-  test "3.0 host generators emit only stable ExAgent calls" do
-    stable_calls = stable_calls()
+  test "3.0 host generators reference only manifested modules and stable calls" do
+    contract = template_contract()
 
-    sources =
-      Path.wildcard(
-        Path.join(@fixtures, "{gen_live,gen_agent,gen_approvals}/golden/**/*.{ex,exs}.source")
+    templates = Path.wildcard(Path.join(@templates, "**/*.eex"))
+    assert templates != []
+
+    for path <- templates do
+      source = File.read!(path)
+
+      # Check literals in EEx expressions and data templates as well as
+      # grouped Elixir aliases in either branch of an EEx conditional.
+      literals =
+        for [name] <- Regex.scan(~r/\bExAgent(?:\.[A-Z]\w*)+/, source),
+            do: Module.concat([name])
+
+      references =
+        if Path.basename(path) == "cassette.eex" do
+          []
+        else
+          code =
+            Regex.replace(~r/<%(=?)(.*?)%>/s, source, fn _, output, expression ->
+              if output == "=" and not String.ends_with?(String.trim(expression), " do"),
+                do: "TemplateValue",
+                else: ""
+            end)
+
+          Enum.map(APIContract.references(Code.string_to_quoted!(code, file: path)), &elem(&1, 0))
+        end
+
+      verify_modules!(
+        literals ++ references,
+        Path.relative_to(path, @templates),
+        contract.modules
       )
+    end
+
+    sources = Path.wildcard(Path.join(@fixtures, "**/golden/**/*.{ex,exs}.source"))
 
     assert sources != []
 
     emitted_candidates =
       for path <- sources,
-          call <- verify_calls!(File.read!(path), Path.relative_to(path, @fixtures), stable_calls),
-          not MapSet.member?(stable_calls, call),
+          call <- verify_calls!(File.read!(path), Path.relative_to(path, @fixtures), contract),
+          not MapSet.member?(contract.calls, call),
           into: MapSet.new(),
           do: call
 
     assert emitted_candidates == MapSet.new(@template_candidates)
   end
+
+  test "a generated resume job stops waiting when a committed pause has no acknowledgement" do
+    alias ExAgent.{Continuation, Conversations, Permissions, Server, Store}
+    alias ExAgent.Continuation.Record
+    alias ExAgent.Message.Part.ToolCall
+
+    path = Path.join(@templates, "exagent.gen.live/worker.eex")
+
+    source =
+      EEx.eval_file(path,
+        assigns: [host: inspect(ResumeHost), repo: inspect(ResumeHost.Repo), app: :exagent]
+      )
+
+    [{worker, _}] = Code.compile_string(source, path)
+
+    start_supervised!({Store.ETS, name: LostPauseAck})
+    namespace = "resume-worker"
+    id = Ecto.UUID.generate()
+    key = {namespace, id}
+    adapter = {LostPauseAck, LostPauseAck}
+    store = Store.scoped(adapter, namespace)
+    observer = self()
+
+    model = %ExAgent.Models.Test{
+      script: [
+        {:tool_calls, [%ToolCall{tool_name: "write", tool_call_id: "call", args: %{}}]},
+        "done"
+      ]
+    }
+
+    tool =
+      ExAgent.Tool.new(
+        name: "write",
+        parameters_json_schema: %{"type" => "object"},
+        call: fn _, _ ->
+          send(observer, :effect)
+          {:ok, "written"}
+        end
+      )
+
+    agent = ExAgent.new(model: model, tools: [tool])
+
+    config = %{
+      durability: :ephemeral,
+      expires_at: nil,
+      lease_ms: 60_000,
+      definition: %{"id" => "resume-worker", "version" => "1"},
+      policy: %{"id" => "policy", "version" => "1"},
+      model_ref: %{"id" => "test", "version" => "1"},
+      model_codec: %{
+        dump: fn m -> {:ok, %{"index" => m.index}} end,
+        load: fn m, %{"index" => index} -> {:ok, %{m | index: index}} end
+      }
+    }
+
+    manager = ResumeHost.Agents.Conversations
+
+    start_supervised!(
+      {Conversations,
+       name: manager,
+       partitions: 1,
+       server: fn ^key -> [agent: agent, store: adapter, continuation: config] end}
+    )
+
+    assert {:error,
+            %ExAgent.RunError{
+              reason: {:continuation_checkpoint_failed, :ack_lost},
+              partial: %{
+                continuation_checkpoint: %{"command" => %{"payload" => %{"fence" => fence}}}
+              }
+            }} =
+             Conversations.call(
+               manager,
+               key,
+               &Server.chat(&1, "go", permissions: Permissions.new!(default: :ask)),
+               create: true
+             )
+
+    assert {:ok, %{status: :pending, record: paused}} =
+             Continuation.get(store, id, diagnostics: true)
+
+    event = [:exagent, :chat, :checkpoint_wait_expired]
+    handler = {__MODULE__, make_ref()}
+    :ok = :telemetry.attach(handler, event, &__MODULE__.observe_event/4, observer)
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    inserted = ~U[2026-11-28 00:00:00Z]
+    args = resume_args(id, Record.runtime_reference(paused, id))
+    job = %Oban.Job{id: 42, args: args, inserted_at: inserted}
+
+    assert {:snooze, 5} = worker.perform(%{job | attempted_at: DateTime.add(inserted, 1)})
+    assert {:snooze, 1} = worker.perform(%{job | attempted_at: DateTime.add(inserted, 899)})
+    refute_received {^event, _, _}
+
+    assert {:cancel, :checkpoint_pending} =
+             worker.perform(%{job | attempted_at: DateTime.add(inserted, 900)})
+
+    assert_received {^event, %{count: 1}, %{job_id: 42}}
+
+    assert {:ok, %{status: :pending, record: ^paused}} =
+             Continuation.get(store, id, diagnostics: true)
+
+    refute_received :effect
+
+    # A committed pause releases the old fence. Approving it makes the new
+    # revision adoptable by the same owner, even for an older delivery.
+    assert paused["execution"]["fence"] == fence + 1
+    assert {:ok, [approval]} = Continuation.pending(store, id)
+
+    assert {:ok, %{continuation: ready}} =
+             Continuation.decide(store, approval, :approve,
+               actor: :host,
+               authorize: fn :host, :approve, _ -> {:ok, "reviewer"} end,
+               tool: tool
+             )
+
+    assert :ok =
+             worker.perform(%{
+               job
+               | args: resume_args(id, ready),
+                 attempted_at: DateTime.add(inserted, 900)
+             })
+
+    assert_received :effect
+    refute_received :effect
+    refute_received {^event, _, _}
+  end
+
+  defp resume_args(id, reference),
+    do: Jason.decode!(Jason.encode!(%{conversation: id, continuation: reference}))
+
+  def observe_event(event, measurements, meta, observer),
+    do: send(observer, {event, measurements, meta})
 
   test "approval generation preserves host edits and matches its golden files" do
     initial =
@@ -363,7 +558,7 @@ defmodule ExAgent.InstallTest do
     assert app =~ ~s(namespaces: ["local"])
     assert app =~ "on_ready: &ChatHost.Agents.ResumeWorker.wake_recovered/1"
     assert app =~ ~r/ChatHost.Repo,.*ExAgent.Store.Postgres.Maintenance/s
-    verify_calls!(app, "chat install supervision", stable_calls())
+    verify_calls!(app, "chat install supervision", template_contract())
     assert files["mix.exs"] =~ ~s({:oban, "~> 2.24"})
     assert files["config/config.exs"] =~ "exagent: 4"
     assert files["lib/chat_host_web/router.ex"] =~ ~s|live("/chat", ChatLive.Index, :index)|
@@ -414,7 +609,7 @@ defmodule ExAgent.InstallTest do
     verify_calls!(
       files["lib/chat_host/application.ex"],
       "authenticated chat supervision",
-      stable_calls()
+      template_contract()
     )
   end
 
@@ -620,7 +815,7 @@ defmodule ExAgent.InstallTest do
           String.ends_with?(path, "_migrate_exagent_to_v1.exs"),
           do: body
 
-    verify_calls!(migration, "install migration", stable_calls())
+    verify_calls!(migration, "install migration", template_contract())
     assert migration =~ "ExAgent.Migration.up(version: 1"
     assert migration =~ "ExAgent.Migration.down(version: 0"
     installed |> compose_task("exagent.upgrade", []) |> assert_unchanged()
@@ -744,22 +939,35 @@ defmodule ExAgent.InstallTest do
     end
   end
 
-  defp stable_calls do
+  defp template_contract do
     {manifest, _} = Code.eval_file(@manifest)
-    APIContract.stable_calls(manifest[:modules])
+
+    %{
+      modules: MapSet.new(manifest[:modules], &elem(&1, 0)),
+      calls: APIContract.stable_calls(manifest[:modules])
+    }
   end
 
-  defp verify_calls!(source, path, stable_calls) do
+  defp verify_modules!(modules, path, stable_modules) do
+    unknown = modules |> MapSet.new() |> MapSet.difference(stable_modules) |> Enum.sort()
+
+    assert unknown == [],
+           "#{path} references ExAgent modules outside the manifest: #{inspect(unknown)}"
+  end
+
+  defp verify_calls!(source, path, contract) do
+    references = source |> Code.string_to_quoted!() |> APIContract.references()
+    verify_modules!(Enum.map(references, &elem(&1, 0)), path, contract.modules)
+
     calls =
-      for {module, name, arity, _opts} <-
-            source |> Code.string_to_quoted!() |> APIContract.references(),
+      for {module, name, arity, _opts} <- references,
           name != nil,
           into: MapSet.new(),
           do: {module, name, arity}
 
     unsupported =
       calls
-      |> Enum.reject(&(MapSet.member?(stable_calls, &1) or &1 in @template_candidates))
+      |> Enum.reject(&(MapSet.member?(contract.calls, &1) or &1 in @template_candidates))
       |> Enum.sort()
 
     assert unsupported == [],

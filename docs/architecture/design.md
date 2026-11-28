@@ -180,8 +180,9 @@ opciones abarca las listas keyword visibles al final de la llamada.
 Las llamadas que emiten `mix exagent.install`, `mix exagent.gen.live`,
 `mix exagent.gen.agent` y `mix exagent.gen.approvals` en 3.0 se mantienen
 compatibles en 3.x. Una ruptura requiere un ciclo de
-deprecación o una reescritura por `mix exagent.upgrade`. Las goldens verifican
-que todas las llamadas emitidas son estables, incluido el código de las
+deprecación o una reescritura por `mix exagent.upgrade`. La prueba contrasta
+los módulos referenciados por plantillas y goldens con el manifiesto y exige
+que todas las llamadas emitidas sean estables, incluido el código de las
 pruebas y la suite Eval. `usage_rules_stability_test.exs` comprueba las
 referencias a módulos, funciones, macros y tareas de Mix de
 `usage-rules.md` y las skills. Las referencias candidatas llevan
@@ -201,7 +202,7 @@ identifican la extensión con **Candidate API.** encima del bloque.
 | Runtime y eventos | `Server`, `Server.Snapshot`, `Server.regenerate/2`, `Server.regeneration_target/2`, `AgentSupervisor`, `Conversations`, `Conversations.Registry`, `Runtime`, `PubSub`, `PubSub.Local`, `PubSub.None`, `PubSub.Phoenix`, `Event`, `Telemetry` | `Steering`, `Server.steer_run/3`, `Conversations.fork/3`, `Conversations.discard_fork/2`, eventos `:child_run_stopped` y `:job_started` |
 | Chat y transportes | `Chat`, `Chat.Reader`, `Chat.InputForm` | `Chat.SSE`, `Chat.AISDK`, `Chat.AGUI`, `Chat.AGUI.Input` |
 | Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy`, `Session.TurnPolicy.Initiative`, `Session.TurnPolicy.RoundRobin`, `Session.TurnPolicy.SupervisorPolicy`, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
-| Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Store.namespace/1`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`, `Jobs.Durable.recovery/2`, `Catalog`, `Catalog.cast/1`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Continuation.adopt/4`, `Continuation.census/2`, `Continuation.reconcile_tool/4`, `Retention`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Store.ContractCase`, `Store.agent_key_in_namespace?/2`, `Store.retention_subject/3`, `Store.Postgres.check_recovery_schema/1`, `Jobs.Durable.definition/1`, `Jobs.Durable.delivery_queue/2` |
+| Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Store.namespace/1`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`, `Jobs.Durable.recovery/2`, `Catalog`, `Catalog.cast/1`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Continuation.adopt/4`, `Continuation.census/2`, `Continuation.reconcile_tool/4`, `Retention`, `Store.Postgres.Maintenance`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Store.ContractCase`, `Store.agent_key_in_namespace?/2`, `Store.retention_subject/3`, `Store.Postgres.check_recovery_schema/1`, `Jobs.Durable.definition/1`, `Jobs.Durable.delivery_queue/2` |
 | Contexto | `Memory`, `Memory.ETS`, `Memory.Postgres`, `Skill`, `Skills`, `Skills.Gate`, `Skills.Restore` | `Memory.erase_scope/2`, `Compaction`, `Compaction.Summary`, `Compaction.Memo`, `Compaction.ClearToolResults`, `Plan`, `Workspace`, `Workspace.Backend`, `Workspace.Directory`, `Workspace.Memory`, `Workspace.Results`, `Workspace.Scratch` |
 | MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `MCP.Client.Tasks`, `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory`, `MCP.OAuth`, `:mrtr_approval`, `{:input, responses}`, `:mcp_input_required`, `supply_result/4`, `MCP.Client.snapshot/1`, `MCP.Snapshot` de supply_result |
 | Pruebas y evaluación | `Case`, `Testing`, `Fixture`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Report`, `Eval.Result`, `Eval.Suite`, `Eval.Online` con su cola local | `Eval.calibration/3`, `Eval.judge/1`, `Eval.Case.from_run/2`, `Eval.Suite.capture/1`, `Eval.Suite.labels/0`, `Eval.Online.Durable`, `Eval.Scenario`, `Eval.Simulator`, `Eval.Capture` |
@@ -225,6 +226,8 @@ en la rama y el error `:fork_limit`.
 
 Variantes candidatas dentro de contratos estables:
 
+- **Mantenimiento PostgreSQL.** Las opciones `:interval_ms` y
+  `:max_interval_ms` de `Store.Postgres.Maintenance.start_link/1` son candidatas.
 - **Retención por sujeto.** El borrado y el inventario son estables. La
   opción `:eval`, el campo `:follow_ups` del recibo, el inventario de
   bifurcaciones, entradas, timers y seguimientos, y el callback de Store
@@ -3228,17 +3231,26 @@ pueda llegar una referencia antigua. Si se pierde el acuse, el inventario
 previo conserva las referencias al proveedor. El host gestiona copias,
 backups y datos de sus exportadores.
 
-Los instaladores supervisan mantenimiento PostgreSQL para la tabla de
-snapshots configurada y la tabla por defecto de Jobs. Cada pasada retira
-en lotes las lápidas finitas vencidas y los enlaces de bifurcación
-desvinculados. El bloqueo de fila mantiene la exclusión con los
-escritores y con un borrado que selle otra generación.
+Los instaladores supervisan `Store.Postgres.Maintenance` después del Repo.
+El hijo estable cubre la tabla de snapshots configurada y la tabla por
+defecto de Jobs. La migración unificada 1 instala índices parciales por
+vencimiento de lápida y por clave de enlace con collation `C`. Cada pasada
+retira hasta 100 lápidas vencidas por tabla y comprueba hasta 100 enlaces
+mediante un cursor por tabla. Un bloqueo de fila protege la lápida o el
+enlace que se borra. El hijo difiere filas bloqueadas a otra pasada.
+
+El intervalo arranca en 5 s, se duplica hasta 60 s sin borrados confirmados
+y vuelve a 5 s tras un borrado confirmado. Un fallo por tabla emite
+`[:exagent, :store, :postgres, :maintenance_failed]` con el Repo, la tabla y
+un diagnóstico sin contenido. El barrido exige los índices. Doctor comprueba
+los de snapshots en `--check-store` y el de Jobs en `--check-jobs`.
 
 Jobs distingue los IDs nuevos de admisión ordinaria por su nonce de
 19 bytes. Los IDs anteriores y los de Eval conservan su formato de
 16 bytes y sus lápidas individuales. La poda física de admisiones
 ordinarias compara el reloj de PostgreSQL con el plazo del recibo y
-con el plazo codificado en el ID. Un watermark único de la tabla
+con el plazo codificado en el ID. Un índice parcial por vencimiento acota
+la búsqueda, incluida la sonda sin filas para borrar. Un watermark único de la tabla
 avanza en la misma transacción que retira las filas. La admisión
 ordinaria comparte el bloqueo del watermark y cerca cualquier alta
 nueva con plazo igual o anterior, incluso si retrocede el reloj.
@@ -4315,6 +4327,30 @@ Reabrir uno exige una entrada en el registro de decisiones.
   PostgreSQL y pasa los siete checks de `mix exagent.qualify` en loopback.
   G3 queda pendiente.
 
+### 2026-11-28 — Mantenimiento de PostgreSQL y límite de la reanudación generada
+
+- **Problema.** QA-w42 midió un recorrido completo de snapshots en un
+  barrido vacío con collation ICU. La supervisión generada referenciaba un
+  módulo oculto, sus opciones no seguían la frontera de configuración y un
+  fallo de limpieza quedaba sin señal. Oban puede aplazar repetidamente un
+  job que recibe `:checkpoint_pending`.
+- **Decisión.** La versión unificada 1 instala los índices parciales y el
+  barrido recorre los enlaces por página antes de buscar su raíz. Se
+  documenta el hijo que ya emiten los generadores y se validan sus opciones
+  al arrancar. El worker generado usa la edad del job, emite
+  `[:exagent, :chat, :checkpoint_wait_expired]` y cancela con
+  `:checkpoint_pending` a partir de 900 s si sigue pendiente.
+- **Impacto y migración.** El TAR 2.3.0 contiene el adaptador antiguo.
+  Se consolida el DDL en la versión 1 y se conservan las rutas de upgrade 2.x.
+  La guía explica la recreación del esquema 3.0 de desarrollo y el cambio
+  en el worker del host.
+  [Migración](../guides/migration.md#apply-postgresql-retention-and-resume-recovery)
+- **Evidencia.** PostgreSQL privado con collation ICU, planes sobre más de
+  un millón de filas, tests de migración y rollback, y ausencia de índices
+  en Doctor. El worker generado se prueba con un Server real y un acuse
+  perdido. Una pausa confirmada en el Store revoca el fence anterior y
+  la revisión aprobada se puede adoptar.
+
 ### 2026-11-27 — Estabilidad del recorrido de adopción (Q3)
 
 - **Decisión.** Las tres tareas de generación, las opciones de instalación
@@ -4420,8 +4456,7 @@ Reabrir uno exige una entrada en el registro de decisiones.
   obsoleto contra otra revisión deja el conflicto pendiente. La
   restauración usa el resultado de la conciliación ya confirmado.
 - **Impacto y migración.** Los IDs de Jobs siguen siendo opacos y sus
-  lectores aceptan ambos formatos. Actualizar productores y workers antes
-  de emitir el formato nuevo. El mantenimiento usa la migración unificada
+  lectores aceptan ambos formatos de desarrollo 3.0. El mantenimiento usa la migración unificada
   1. Las apps ya generadas incorporan el hijo supervisado y actualizan
   el manejo de `:checkpoint_pending`.
   [Migración](../guides/migration.md#apply-postgresql-retention-and-resume-recovery)

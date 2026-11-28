@@ -272,6 +272,8 @@ rows for the collected IDs within the same owner scope. Use the retained
 provider references for any provider-side deletion.
 In a generated PostgreSQL host, supervised maintenance removes expired
 finite tombstones while retained effects and permanent seals keep their fences.
+See `ExAgent.Store.Postgres.Maintenance` for the child spec, sweep intervals
+and failure telemetry.
 [Erasure options and receipt](migration.md#erase-a-conversation-by-subject)
 
 ## Configure an agent continuation

@@ -178,6 +178,9 @@ defmodule ExAgent.ConversationForkTest do
     {Store.Postgres, {TestRepo, opts} = config} = c.store.store
     table = Keyword.fetch!(opts, :table)
 
+    for sql <- Store.Postgres.Retention.migration_sql(:up, ~s("#{table}")),
+        do: TestRepo.query!(sql)
+
     for id <- ~w(expired protected permanent pending closing active-family expired-family) do
       assert ^id = save_turn(c.store, id)
     end
@@ -195,7 +198,7 @@ defmodule ExAgent.ConversationForkTest do
     unavailable = [{{String, nil}, "unsupported"}]
     assert {:ok, _} = Retention.erase(c.store, "pending", tombstone_ttl: 1, memory: unavailable)
     assert {:ok, %{phase: :closing}} = Subject.access(c.store, "closing", :fence)
-    assert {:ok, 0} = Store.Postgres.purge_expired_retention(config, 100)
+    assert {:ok, {0, ""}} = Store.Postgres.purge_expired_retention(config, 100, "")
 
     for id <- ~w(expired expired-family) do
       key = retention_key(id)
@@ -214,15 +217,17 @@ defmodule ExAgent.ConversationForkTest do
              TestRepo.transact(fn ->
                TestRepo.query!("SELECT 1 FROM #{table} WHERE key = $1 FOR SHARE", [locked])
 
-               assert {:ok, 2} =
-                        Task.async(fn -> Store.Postgres.purge_expired_retention(config, 1) end)
+               assert {:ok, {2, _cursor}} =
+                        Task.async(fn ->
+                          Store.Postgres.purge_expired_retention(config, 2, "")
+                        end)
                         |> Task.await()
 
                {:ok, :checked}
              end)
 
-    assert {:ok, 1} = Store.Postgres.purge_expired_retention(config, 1)
-    assert {:ok, 0} = Store.Postgres.purge_expired_retention(config, 100)
+    assert {:ok, {1, _cursor}} = Store.Postgres.purge_expired_retention(config, 1, "")
+    assert {:ok, {0, ""}} = Store.Postgres.purge_expired_retention(config, 100, "")
 
     keys = Enum.map(~w(expired expired-family erased-fork), &retention_key/1)
     assert %{rows: []} = TestRepo.query!("SELECT key FROM #{table} WHERE key = ANY($1)", [keys])
