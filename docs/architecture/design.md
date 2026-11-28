@@ -957,6 +957,12 @@ viaje de una tool y de dos llamadas con argumentos idénticos, el stream con
 tool, la salida tipada, el rechazo de argumentos truncados antes del efecto,
 la cancelación al primer delta y el uso visible. La capacidad declarada
 decide qué filas aplican y el uso informado es una comprobación opcional.
+Los casos ordinarios de `:chat_tools_v1` admiten hasta 2.048 tokens de
+salida por petición para dar espacio al pensamiento. La sonda de truncado
+usa 32 tokens y exige cero efectos y evidencia de argumentos inválidos.
+Un fin por longitud sin fragmentos de un sobre inválido termina con
+`:length_without_tool_evidence`, por ejemplo si el modelo consume el
+presupuesto pensando o ya había emitido un sobre válido.
 Se cuentan intentos HTTP de Finch y se informa de un techo estimado para el
 endpoint por defecto según las tarifas y límites del catálogo. La falta de
 evidencia deja el coste y las medidas afectados como desconocidos.
@@ -1205,7 +1211,8 @@ umbral antes de emitir la alerta. La entrega puede perderse tras un corte.
 - Campos: `model`, `api_key` o `auth_token` (OAuth bearer para Anthropic y Vertex), `base_url`, `profile` (`:auto` por defecto), `reasoning_mode`, `reasoning_effort`, `total_timeout` (120 000), `prompt_cache`, `foreign_history` (`:reject` por defecto o `:portable`), `provider_options`, `http_options` (`:adapter`, `:receive_timeout`) y `credentials` (`:instance` | `:environment`, interno).
 - Perfiles. `:auto` consulta la tabla de proveedor y wire. Azure lee las dos formas de metadato que usa stock y admite la ruta Chat de la familia OpenAI sin wire explícito. Vertex sigue la elección de formato de stock por ID de API y familia del catálogo. Un perfil explícito debe coincidir o ser `:text_v1`.
   - `:chat_tools_v1` admite `:openai` con wire `openai_chat` y `:ollama`, `:lmstudio`, `:vllm`, `:groq`, `:deepseek`, `:mistral` y `:xai` con wire `openai_chat` o ausente. Requiere `tools.enabled` sin strict. Ollama, LM Studio y vLLM también admiten peticiones con tools para IDs locales sin capacidades en el catálogo. Doctor muestra esa admisión y deja el comportamiento del modelo por cualificar. Las instancias usan `provider_options: []`. El perfil admite `reasoning_mode: :disabled`. OpenAI conserva su control `reasoning_effort: none`. DeepSeek usa el control stock `thinking.type: disabled` si el catálogo declara reasoning. Native con `response_format` json_schema `strict: false` se reserva al perfil de Chat del proveedor `:openai`.
-  - Las rutas nuevas de Chat vinculan el endpoint efectivo al historial y la continuación. El expediente offline incluye el sobre obligatorio, dos IDs para argumentos idénticos, el terminal SSE y el rechazo del sobre truncado antes de efectos. Stock conserva la primera aparición de una clave duplicada en estas pruebas. Cerebras queda en `:text_v1` porque stock modifica el esquema dentro del sobre. La cualificación por modelo y endpoint real queda pendiente.
+  - Para los IDs de Ollama, LM Studio y vLLM, el adaptador primero busca en LLMDB. Guarda el modelo resuelto y conserva las capacidades y demás metadatos de las entradas existentes. Para un ID ausente, usa el spec inline oficial de ReqLLM con proveedor e ID. Doctor y la tarea de cualificación aplican la misma resolución.
+  - Las rutas nuevas de Chat vinculan el endpoint efectivo al historial y la continuación. El expediente offline incluye el sobre obligatorio, dos IDs para argumentos idénticos, el terminal SSE y el rechazo del sobre truncado antes de efectos. Stock conserva la primera aparición de una clave duplicada en estas pruebas. Cerebras queda en `:text_v1` porque stock modifica el esquema dentro del sobre. La aceptación se mide por modelo y endpoint.
   - `:openrouter_chat_tools_v1`: `:openrouter` (wire nil u `openai_chat`), más `openrouter_provider` acotado (order/only/ignore con 1..32 ids, allow_fallbacks, require_parameters) y `app_title`/`app_referer`. Sin native. Ambos modos.
   - `:openai_responses_v1`: `:openai` con wire `openai_responses`. Siempre `store: false`, `include: ["reasoning.encrypted_content"]` con reasoning y nunca `previous_response_id`. `max_tokens` viaja como `max_completion_tokens` (≥ 16). Solo `completed` autoriza éxito. Los estados `failed` y `cancelled` se traducen a `:error` y `:cancelled`. Native con `text.format` `strict: false`. Sin sampling (temperature, top_p y penalties rechazan). Ambos modos.
   - `:anthropic_messages_v1`: `:anthropic`. Native si el catálogo declara `json.schema`, con `output_config.format` (`type: "json_schema"`) por la opción stock `output_config`, donde stock suma el `effort`. El schema del cable cierra cada objeto con propiedades (`additionalProperties: false`), pasa `oneOf` a `anyOf` y quita lo que la decodificación restringida no expresa (cotas numéricas y de longitud, `pattern`, `maxItems`, `minItems` > 1, `not`, formatos fuera de su lista); JSV y el changeset siguen comprobando el schema completo. Claves dinámicas u objetos libres, `prefixItems`, `anyOf` junto a `type` y valores sin tipo → `ArgumentError` en `new/1` (o `{:unsupported, {:native_schema, palabra}}` antes del IO). Ambos modos; con thinking, todo tool_choice forzado pasa a `auto` (stock desactivaría el thinking) y un presupuesto fijo que no cabe en `max_tokens` → `{:unsupported, :thinking_budget}`.
@@ -1215,7 +1222,8 @@ umbral antes de emitir la alerta. La entrega puede perderse tras un corte.
   - Bedrock Claude con `tools.enabled` usa `:anthropic_messages_v1` en InvokeModel e InvokeModelWithResponseStream. El perfil fuerza `use_converse: false`. En Bedrock, una instancia con `api_key:` requiere `provider_options: [region: region]` y el constructor valida la región antes del IO. La forma de una línea toma `AWS_REGION` o usa `us-east-1`. La continuación de InvokeModel vincula el endpoint regional y el ID que recibe la API. El transporte deriva su host y pierde cabeceras de retry en stream, por lo que el perfil rechaza `base_url` y las claves de reintento de petición. Ofrece salida `:tool` o `:prompted`. Stock normaliza las claves duplicadas en ambos modos. Converse queda en `:text_v1` porque stock fusiona llamadas y pierde la distinción de propiedad. [InvokeModel](../guides/models-and-limits.md#amazon-bedrock-invokemodel) · [Converse](../guides/models-and-limits.md#amazon-bedrock-converse)
 - `reasoning_mode` (`:disabled | :enabled`, nunca nil):
   - Omitido: `:disabled` si el modelo puede apagarlo (`reasoning.enabled != true`, `effort` con `"none"` y `thinking.disable_supported` en Chat/OpenRouter/Responses, `thinking.disable_supported` en Anthropic) y `:enabled` si no. Un `:disabled` no admitido o `:enabled` en un perfil que no reenvía reasoning → `ArgumentError`.
-  - `:disabled` envía el control de apagado del catálogo (`reasoning_effort: none`, el tipo de thinking apagado de Anthropic) sin prometer cero thinking; lo que el proveedor devuelva se conserva. En Chat/OpenRouter exige temperature nil y limita max_tokens a 1..4096 (4096 por defecto); en OpenAI va como `max_completion_tokens` y en OpenRouter como `max_tokens`. Chat rechaza reasoning expuesto.
+  - `:disabled` envía el control de apagado cuando el perfil lo admite (`reasoning_effort: none` o el tipo de thinking apagado). Con dicho control, OpenAI Chat y OpenRouter exigen temperature nil y limitan max_tokens a 1..4096 (4096 por defecto). En OpenAI va como `max_completion_tokens` y en OpenRouter como `max_tokens`.
+  - `:chat_tools_v1` conserva el pensamiento de texto sin firma que expone stock en `Part.Thinking`. SSE emite `:thinking_delta` por separado del texto de respuesta. Las copias de cada fragmento que genera el builder SSE stock se reconocen por su forma exacta y se descartan de la continuación. Los `reasoning_details` enviados por el proveedor y los bloques firmados u opacos se rechazan, igual que un historial nativo que los contenga. La proyección de historial omite el pensamiento de texto tanto en modo nativo como portable.
   - `:enabled` guarda y reenvía el reasoning del proveedor sin transformarlo. `reasoning_effort` es un string de `effort.values` (`minimal`..`max`) y exige `:enabled`.
 - Tools en `:openai_responses_v1`: `strict: true` solo si la reescritura strict de stock (todas las propiedades obligatorias, objetos cerrados) no cambia el schema del sobre: cada objeto ya declara todas sus propiedades en `required` y no admite otras, y solo aparecen `type`, `properties`, `required`, `additionalProperties`, `items`, `anyOf`, `enum`, `minItems`/`maxItems`, cotas numéricas, `pattern`, `description` y `title` (`ReqLLMEnvelope.strict?/1`). El resto de tools y perfiles van con `strict: false`. El sobre se valida igual (R1.2).
 - Opciones que el adapter fija siempre: `max_retries: 0`, `json_repair: false`, `strict: false` (output native), callbacks noop, `telemetry: [payloads: :none]`, `on_unsupported: :error`, `redirect: false` y `total_timeout: :infinity` interno.
@@ -4316,6 +4324,40 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-28 — Pensamiento de texto en Chat Completions (ola 45)
+
+En P1, Inkling-2-Mini por la ruta `:vllm` sobre un servidor llama.cpp emitió 200 sobres válidos. El adaptador
+rechazaba el pensamiento que stock extraía junto a las llamadas. El códec
+nativo también rechazaba las partes de pensamiento al preparar el turno
+después de la tool.
+
+`:chat_tools_v1` conserva el pensamiento de texto en `Part.Thinking` y
+emite sus deltas por separado. El historial de petición omite esas partes.
+El encoder compartido de stock puede convertirlas en `reasoning_content`
+y Groq elimina ese campo. DeepSeek agrega un campo vacío si falta.
+Omitir el texto en la proyección evita depender de un reenvío que cambia
+por proveedor. El perfil rechaza los detalles explícitos y los bloques
+firmados u opacos que stock expone. Los detalles de SSE generados a partir
+del mismo texto carecen de firma, cifrado y mapa `provider_data`.
+
+Los IDs locales resueltos guardan su `LLMDB.Model` en la instancia. Las
+entradas de catálogo conservan sus metadatos y los demás IDs usan el
+spec inline de stock. Aplicaciones que lean el ID de ese campo pueden
+llamar a `Model.model_name/1`. El historial conserva el formato v5
+y la autorización de tools sigue pasando por R1.2 y el binding de C7.
+
+Las pruebas de loopback cubren buffered, SSE, el historial JSON y la
+aprobación reanudada en ETS y PostgreSQL. La matriz de cualificación
+mide los casos ordinarios de Chat con hasta 2.048 tokens. A 32 tokens,
+el fin por longitud solo acredita el rechazo del sobre si se observan
+argumentos inválidos y cero efectos.
+En P1, los 200 sobres de Inkling-2-Mini fueron válidos antes y después.
+Después, los 200 runs recibieron el resultado correcto de una tool y
+terminaron con éxito. La frase exacta del oráculo se cumplió en 0 de 200.
+`qualify` pasó tres casos de siete y devolvió `fail`. El de truncado
+alcanzó 32 tokens sin evidencia de argumentos de tool.
+[Modelos locales](../guides/models-and-limits.md#local-models)
 
 ### 2026-11-28 — Recuperar el turno Frame3 antes de su primer claim (Q8)
 

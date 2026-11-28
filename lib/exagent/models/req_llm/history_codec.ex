@@ -361,20 +361,26 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
     tool_codec!(calls, continuation, target)
 
     content =
-      Enum.map(parts, fn
+      Enum.flat_map(parts, fn
         %Part.Text{} = part ->
-          native_text(part, target)
+          [native_text(part, target)]
+
+        %Part.Thinking{signature: nil, metadata: metadata}
+        when target.profile == :chat_tools_v1 and not reasoning? and metadata in [nil, %{}] ->
+          []
 
         %Part.Thinking{} = part ->
           if chat? and not reasoning?, do: fail!({:unsupported, :request_part})
 
-          Content.thinking(
-            part.content,
-            part.metadata
-            |> metadata!()
-            |> put_if(:id, part.id)
-            |> put_if(:signature, part.signature)
-          )
+          [
+            Content.thinking(
+              part.content,
+              part.metadata
+              |> metadata!()
+              |> put_if(:id, part.id)
+              |> put_if(:signature, part.signature)
+            )
+          ]
 
         _ ->
           fail!({:unsupported, :request_part})

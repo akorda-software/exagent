@@ -12,6 +12,7 @@ defmodule ExAgent.QualifyTest do
   @responses "openai:gpt-5.5"
   @messages "anthropic:claude-sonnet-4-5"
   @openrouter "openrouter:openai/gpt-4o-mini"
+  @local_chat "vllm:fixture-private-reasoner"
   @text_only "fireworks_ai:accounts/fireworks/models/llama-v3p1-8b-instruct"
   @truncated ~s({"arguments":{"marker":"mango orbit)
 
@@ -105,6 +106,64 @@ defmodule ExAgent.QualifyTest do
            } = row(report, "tool_parallel")
 
     assert report["requests"] == length(MCPHTTPServer.journal(server))
+  end
+
+  for {trial, truncated_reply} <- [
+        {:thinking_only, %{text: "", thinking: "Still reasoning.", finish: :length}},
+        {:complete_envelope,
+         %{
+           calls: [
+             %{
+               id: "call_complete",
+               name: "record_marker",
+               json: ~s({"arguments":{"marker":"mango"}})
+             }
+           ],
+           finish: :length
+         }},
+        {:invalid_envelope,
+         %{
+           calls: [%{id: "call_incomplete", name: "record_marker", json: @truncated}],
+           finish: :length
+         }}
+      ] do
+    @trial trial
+    @truncated_reply truncated_reply
+
+    test "Chat thinking uses the advertised budget and checks truncation evidence for #{trial}" do
+      turns =
+        script("tool")
+        |> Enum.map(&Map.put(&1, :thinking, "Reasoning before output."))
+        |> List.replace_at(-3, @truncated_reply)
+
+      {server, url} = server(:chat, turns)
+      {json, exit} = cli(@local_chat, url)
+      report = Jason.decode!(json)
+
+      assert report["profile"] == "chat_tools_v1"
+      assert report["requests"] == 10
+
+      for id <- ~w(tool_simple tool_parallel tool_stream typed_output cancellation reported_usage) do
+        assert row(report, id)["status"] == "pass", id
+      end
+
+      truncated = row(report, "truncated_envelope")
+      assert truncated["effects"] == 0
+      assert truncated["requests"] == 1
+
+      if @trial == :invalid_envelope do
+        assert exit == 0
+        assert truncated["status"] == "pass"
+        assert truncated["diagnostic"] == %{"code" => "incomplete_tool_arguments"}
+      else
+        assert exit == 1
+        assert truncated["status"] == "fail"
+        assert truncated["diagnostic"] == %{"code" => "length_without_tool_evidence"}
+      end
+
+      assert Enum.map(MCPHTTPServer.journal(server), & &1.json["max_tokens"]) ==
+               List.duplicate(2048, 7) ++ [32, 2048, 2048]
+    end
   end
 
   test "a missing usage report stays unknown and leaves a passing required matrix" do

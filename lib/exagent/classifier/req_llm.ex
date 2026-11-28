@@ -12,6 +12,7 @@ defmodule ExAgent.Classifier.ReqLLM do
   alias ExAgent.{CallTimeout, Options}
   alias ExAgent.Classifier.{Error, Result}
   alias ExAgent.Message.Usage
+  alias ExAgent.Models.ReqLLM.ModelSpec
 
   @question "classification"
   @label "Classifier.ReqLLM"
@@ -76,7 +77,7 @@ defmodule ExAgent.Classifier.ReqLLM do
   end
 
   defp model_identity!(model) do
-    case ReqLLM.model(model) do
+    case ModelSpec.resolve(model) do
       {:ok, %LLMDB.Model{provider: provider, id: name, capabilities: %{evaluate: true}}} ->
         {Atom.to_string(provider), name}
 

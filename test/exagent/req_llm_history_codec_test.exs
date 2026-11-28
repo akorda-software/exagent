@@ -286,4 +286,51 @@ defmodule ExAgent.ReqLLMHistoryCodecTest do
 
     assert Jason.decode!(wire.function.arguments) == %{"arguments" => call().args}
   end
+
+  test "plain Chat thinking survives saved history and is omitted from native and portable requests" do
+    dest = target(:chat_tools_v1, :vllm)
+    foreign = %{dest | endpoint: "https://other.example/v1"}
+    thinking = %Part.Thinking{content: "Consider the available tools."}
+    text = %Part.Text{content: "Looked up the value."}
+    history = saved([thinking, text, call()], v5(dest, []))
+
+    assert [_, %Message.Response{parts: [^thinking, ^text, %Part.ToolCall{}]}, _] = history
+
+    assert {:req_llm_adapter, {:continuation_mismatch, :target}} =
+             catch_throw(HistoryCodec.context!(history, foreign, :reject, %{}))
+
+    for {target, policy} <- [{dest, :reject}, {foreign, :portable}] do
+      assert %{
+               content: [%{type: :text, text: "Looked up the value."}],
+               tool_calls: [%{id: "call-1", function: %{arguments: args}}],
+               reasoning_details: details
+             } = history |> HistoryCodec.context!(target, policy, %{}) |> assistant()
+
+      assert Jason.decode!(args) == %{"arguments" => call().args}
+      assert details in [nil, []]
+    end
+  end
+
+  test "native Chat history still rejects signed thinking and opaque details" do
+    dest = target(:chat_tools_v1, :vllm)
+    continuation = v5(dest, [])
+
+    detail = %{
+      "text" => nil,
+      "signature" => @signature,
+      "encrypted" => true,
+      "provider" => "vllm",
+      "format" => "opaque",
+      "index" => 0,
+      "provider_data" => %{}
+    }
+
+    for {parts, binding} <- [
+          {[%Part.Thinking{content: "signed", signature: @signature}, call()], continuation},
+          {[call()], Map.put(continuation, "reasoning_details", [detail])}
+        ] do
+      assert {:req_llm_adapter, {:unsupported, :request_part}} =
+               catch_throw(HistoryCodec.context!(saved(parts, binding), dest, :reject, %{}))
+    end
+  end
 end

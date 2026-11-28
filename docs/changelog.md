@@ -9,6 +9,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- `:chat_tools_v1` preserves plain thinking in buffered and streamed responses
+  and omits it from subsequent requests. Read `Part.Thinking` or
+  `:thinking_delta` for display. Ollama, LM Studio and vLLM use stock inline
+  resolution for deployment IDs absent from LLMDB. Local adapters store the
+  resolved model. Read its ID through `Model.model_name/1`. `qualify` allows
+  up to 2,048 output tokens for ordinary Chat cases and requires invalid argument
+  evidence at zero effects for the truncation case.
+  [Local models](guides/models-and-limits.md#local-models)
+
 - Supervised recovery with `:on_ready` can deliver an initial Frame3
   conversation revision when the request committed and its first claim
   was interrupted. `Server.resume/3` verifies that revision and acquires a

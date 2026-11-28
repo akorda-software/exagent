@@ -113,6 +113,7 @@ defmodule ExAgent.Model do
   alias ExAgent.{Message, ModelProfile, ModelSettings, ModelRequestParameters, RequestError}
   alias ExAgent.Message.FileReference
   alias ExAgent.Models.Fallback
+  alias ExAgent.Models.ReqLLM.ModelSpec
 
   @type model :: struct()
   @type messages :: [Message.t()]
@@ -607,7 +608,9 @@ defmodule ExAgent.Model do
 
   Custom structs are returned unchanged. Catalogue strings, explicit maps, stock
   tuples and `LLMDB.Model` specs resolve through public `ReqLLM.model/1` and use
-  `ExAgent.Models.ReqLLM`. Catalogue membership does not enable tools or streaming.
+  `ExAgent.Models.ReqLLM`. An Ollama, LM Studio or vLLM ID missing from the
+  catalogue resolves as a stock inline model. The model profile governs tools
+  and streaming.
   Pass instance credentials and an explicitly qualified profile with `resolve/2`,
   or construct `ExAgent.Models.ReqLLM` directly. No credentials are read from the
   environment by this resolver. Provider prefixes are those of the ReqLLM
@@ -628,7 +631,7 @@ defmodule ExAgent.Model do
          true <-
            Keyword.keyword?(opts) and not Keyword.has_key?(opts, :model) and
              length(Keyword.keys(opts)) == length(Enum.uniq(Keyword.keys(opts))),
-         {:ok, resolved} <- ReqLLM.model(spec) do
+         {:ok, resolved} <- ModelSpec.resolve(spec) do
       {:ok, ExAgent.Models.ReqLLM.new(Keyword.put(opts, :model, resolved))}
     else
       _ -> {:error, :invalid_model_spec_or_options}

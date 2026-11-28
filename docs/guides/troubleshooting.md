@@ -148,8 +148,9 @@ in the same response, a streamed tool round trip, and a typed result. Typed
 output uses `:native` when the model declares support, `:tool` for the
 remaining tool models, and `:prompted` for text-only models. A short output
 limit tries to interrupt tool arguments. The check requires an envelope
-rejection or a length terminal after a visible tool delta, with zero tool
-executions. A length terminal during reasoning alone lacks that evidence.
+rejection or a length terminal after tool-argument fragments that do not
+form a valid envelope, with zero tool executions. A length terminal during
+reasoning alone lacks that evidence.
 The cancellation check stops consuming a stream at its first provisional
 output and checks that one request was made without a tool execution.
 

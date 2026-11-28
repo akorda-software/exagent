@@ -98,29 +98,31 @@ defmodule ExAgent.DoctorTest do
     refute Jason.encode!(report) =~ private
   end
 
-  test "an Ollama deployment ID shows Chat tool admission and unverified model behavior" do
-    private = "private-local-model:8b"
-    spec = "ollama:" <> private
+  for provider <- [:ollama, :lmstudio, :vllm] do
+    @provider provider
 
-    stderr =
-      ExUnit.CaptureIO.capture_io(:stderr, fn ->
-        send(self(), {:ollama, Doctor.report(:exagent, model: spec)})
-      end)
+    test "a #{provider} deployment ID shows Chat tool admission without exposing the ID" do
+      private = "private-local-model:8b"
+      spec = "#{@provider}:" <> private
 
-    assert_received {:ollama, report}
-    refute stderr =~ private
-    refute Jason.encode!(report) =~ private
+      assert ExUnit.CaptureIO.capture_io(:stderr, fn ->
+               send(self(), {:local_model, Doctor.report(:exagent, model: spec)})
+             end) == ""
 
-    assert %{status: :ok, details: details} = check(report, "model.profile")
-    assert details.provider == :ollama
-    assert details.protocol == :chat_tools_v1
-    assert details.tools
-    assert details.streaming
-    refute details.native_output
-    assert is_nil(details.catalogue_tools)
+      assert_received {:local_model, report}
+      refute Jason.encode!(report) =~ private
 
-    assert %{status: :unverified} = check(report, "model.r1_2")
-    assert %{status: :ok} = check(report, "model.credentials")
+      assert %{status: :ok, details: details} = check(report, "model.profile")
+      assert details.provider == @provider
+      assert details.protocol == :chat_tools_v1
+      assert details.tools
+      assert details.streaming
+      refute details.native_output
+      assert is_nil(details.catalogue_tools)
+
+      assert %{status: :unverified} = check(report, "model.r1_2")
+      if @provider == :ollama, do: assert(%{status: :ok} = check(report, "model.credentials"))
+    end
   end
 
   test "reports the effective retirement of a model whose catalogue status is deprecated" do

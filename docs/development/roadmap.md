@@ -1062,7 +1062,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | Reserva previa al efecto C7 (ola 4) | Hecho. `continuation_outcome_reservation_test.exs` comprueba el límite de bytes, efectos simultáneos, incertidumbre y el token v1. |
 | K7 Modelos multiproveedor | hecho, K7.1–K7.6, K7.6b funciones de salida, native en Anthropic y salida `:prompted` (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; `:gemini_v1` cualificado contra la Gemini API (G3 12/12, reenvío de firmas 4/4). Q1 y QA-w42 H1 cualificados en loopback para siete rutas Chat, cuatro Azure y Vertex y Bedrock Claude InvokeModel. Solo Responses buffered conserva los argumentos crudos para detectar duplicados. Converse conserva el rechazo por pérdida de identidad y propiedad. G3 pendiente para las nuevas rutas. |
 | K7 Modelos multiproveedor | hecho, K7.1–K7.6, K7.6b funciones de salida, native en Anthropic y salida `:prompted` (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; `:gemini_v1` cualificado contra la Gemini API (G3 12/12, reenvío de firmas 4/4) |
-| Q5 Cualificación de endpoints | Tarea candidata con consentimiento, siete filas, conteo HTTP y cota de coste. Loopback de Responses, Messages y OpenRouter Chat, con negativos del sobre y la identidad paralela. Sin llamadas a modelos de pago en esta unidad. [Guía](../guides/troubleshooting.md#qualify-a-model-endpoint) |
+| Q5 Cualificación de endpoints | Tarea candidata con consentimiento, siete filas, conteo HTTP y cota de coste. Loopback de Responses, Messages y Chat, con negativos del sobre, la identidad paralela y el truncado sin evidencia de argumentos. P1 en Inkling-2-Mini obtiene 3/7 casos y un resultado global `fail`. [Guía](../guides/troubleshooting.md#qualify-a-model-endpoint) |
 | Audio por turnos (ola 16, punto 8) | `:gemini_v1` con `:audio` de entrada. `req_llm_gemini_test.exs` comprueba MIME y bytes en buffered y SSE, historial JSON, límites, R1.2 y C7 con aprobación y reconciliación. `real_providers_test.exs` deja el caso `:gemini_audio` opt-in; cualificado contra la Gemini API el 2026-11-26 (1/1). |
 | Multimedia y uso (olas 25 y 36) | `Media`, unidades en `Usage` y artefactos por referencia. La ola 36 comprueba aborto sin worker huérfano, cuota heredada, 429 con cooldown también en embeddings y rerank, C7 incierto en 5xx y transporte, y trazas con uso cualificado. Ejemplo offline con `Models.Test`. G3 cualificó Whisper, TTS-1, GPT-Image-2 y Files API con C7 en Messages el 2026-11-26. La ola 36 obtuvo un PNG 1024 × 1024 y una transcripción de 1,57 s con G3 parcial por el cotejo de frase y el coste de imagen desconocido. Vertex Mistral OCR queda en loopback. [Guía y casos](../guides/models-and-limits.md#run-bounded-media-operations) |
 | Terminales de modelo (ola 12, punto 1) | Implementada la admisión común. Evidencia offline de run, stream, Server, Session, delegación, C7, cassettes y ReqLLM en `model_terminal_contract_test.exs`, `continuation_model_recovery_test.exs`, `req_llm_none_test.exs` y `req_llm_profiles_test.exs`. Restauración 2.3 cubierta. |
@@ -1756,6 +1756,19 @@ cambios).
   y la reanudación en ETS y PostgreSQL. Converse sigue en `:text_v1`
   por la fusión de llamadas paralelas y la pérdida de propiedad.
   G3 de InvokeModel queda pendiente. [Sobre y duplicados](../guides/models-and-limits.md#tool-argument-envelope)
+
+- **Q1 y Q5, ola 45 (2026-11-28).** Chat conserva el pensamiento de
+  texto, lo separa de la salida y lo omite al proyectar historial. Las
+  pruebas HTTP y SSE incluyen el rechazo de detalles opacos y las
+  aprobaciones de Ollama con pensamiento reanudadas una vez en ETS y
+  PostgreSQL. La resolución de IDs no catalogados de Ollama, LM Studio
+  y vLLM se verifica con cero avisos. La matriz de Q5 cubre pensamiento,
+  sobres inválidos y un fin por longitud con sobre completo.
+  P1 en Inkling-2-Mini (llama.cpp por la ruta vLLM) conservó 200/200
+  sobres válidos y pasó de 0/200 a 200/200 runs con un efecto y recibo
+  correcto. Ninguno de los 200 reprodujo la frase exigida por el oráculo.
+  La cualificación completa del endpoint sigue pendiente (3/7 casos).
+  [Decisión](../architecture/design.md#2026-11-28--pensamiento-de-texto-en-chat-completions-ola-45)
 
 **Pendiente:**
 - K7.5 Gemini: hecho offline (design §12, «Perfil `:gemini_v1` en 3.0») y

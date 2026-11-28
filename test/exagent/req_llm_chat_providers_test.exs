@@ -1,7 +1,9 @@
 defmodule ExAgent.ReqLLMChatProvidersTest do
   use ExUnit.Case, async: false
 
+  import ExUnit.CaptureIO
   alias ExAgent.{Continuation, Message, Model, RequestError, RunError, Store, Tool}
+  alias ExAgent.Message.Part
   alias ExAgent.Models.ReqLLM, as: Adapter
   alias ExAgent.Test.MCPHTTPServer
 
@@ -22,6 +24,8 @@ defmodule ExAgent.ReqLLMChatProvidersTest do
   }
   @arguments %{"value" => 7}
   @enveloped ~s({"arguments":{"value":7}})
+  @thinking "Check the tool arguments."
+  @thinking_chunks ["Check the ", "tool arguments."]
   @argument_models @models ++ [openai: "fixture-openai-chat"]
   @duplicate_arguments [
     ~s({"arguments":{"value":9},"arguments":{"value":8}}),
@@ -99,6 +103,98 @@ defmodule ExAgent.ReqLLMChatProvidersTest do
         end
       end
     end
+
+    test "#{provider} #{mode} keeps thinking separate across a tool round-trip" do
+      id = hd(@tool_ids)
+      reply = think({:tools, [{id, @enveloped}], "tool_calls"})
+      {server, url} = serve(@mode, @id, [reply, think(:done)])
+      agent = ExAgent.new(model: adapter(@provider, @id, url), tools: [effect()])
+
+      result =
+        case @mode do
+          :buffered ->
+            run(agent, :buffered)
+
+          :stream ->
+            events = Enum.to_list(ExAgent.run_stream(agent, "go"))
+            assert {:result, result} = List.last(events)
+
+            assert for({:thinking_delta, %{text: text}} <- events, do: text) ==
+                     @thinking_chunks ++ @thinking_chunks
+
+            assert for({:text_delta, %{text: text}} <- events, into: "", do: text) == "done"
+            result
+        end
+
+      assert %{output: "done", tool_calls: 1} = result
+      assert [first, last] = Enum.filter(result.new_messages, &match?(%Message.Response{}, &1))
+
+      assert [
+               %Part.Thinking{content: @thinking, signature: nil},
+               %Part.ToolCall{tool_call_id: ^id}
+             ] =
+               first.parts
+
+      assert [%Part.Thinking{content: @thinking, signature: nil}] =
+               Enum.filter(last.parts, &match?(%Part.Thinking{}, &1))
+
+      assert %{"reasoning_mode" => "disabled", "reasoning_details" => [], "reasoning" => []} =
+               first.continuation
+
+      assert_received {:effect, ^id, @arguments}
+      refute_received {:effect, _, _}
+
+      assert [_, followup] = MCPHTTPServer.journal(server)
+      assert_thinking_omitted(followup, @provider, id)
+    end
+  end
+
+  for mode <- [:buffered, :stream] do
+    @mode mode
+
+    test "vLLM #{mode} rejects provider reasoning details before any tool effect" do
+      id = hd(@tool_ids)
+      completion = {:tools, [{id, @enveloped}], "tool_calls"}
+
+      for details <- [
+            [%{"signature" => "opaque", "signature_encrypted" => true}],
+            [%{"text" => @thinking, "format" => "openai-reasoning-content-v1", "index" => 0}]
+          ] do
+        reply =
+          {:annotated, think(completion), %{"reasoning_details" => details},
+           [%{"reasoning_details" => details}]}
+
+        {server, url} = serve(@mode, "fixture-local", [reply])
+        agent = ExAgent.new(model: adapter(:vllm, "fixture-local", url), tools: [effect()])
+
+        assert {:error,
+                %RunError{
+                  reason:
+                    {:model_request_failed, %RequestError{reason: {:unsupported, :response_part}}}
+                }} = ExAgent.run(agent, "go", stream_text: @mode == :stream)
+
+        assert [_] = MCPHTTPServer.journal(server)
+        refute_received {:effect, _, _}
+      end
+    end
+  end
+
+  test "Groq stock turns buffered think tags into a plain thinking part" do
+    id = hd(@tool_ids)
+    model_id = @models[:groq]
+    completion = {:tools, [{id, @enveloped}], "tool_calls"}
+    reply = {:annotated, completion, %{"content" => "<think>#{@thinking}</think>"}, []}
+    {server, url} = serve(:buffered, model_id, [reply, :done])
+    agent = ExAgent.new(model: adapter(:groq, model_id, url), tools: [effect()])
+
+    assert %{output: "done", new_messages: messages} = run(agent, :buffered)
+
+    assert %Message.Response{parts: [%Part.Thinking{content: @thinking}, %Part.ToolCall{}]} =
+             Enum.find(messages, &match?(%Message.Response{}, &1))
+
+    assert_received {:effect, ^id, @arguments}
+    assert [_, followup] = MCPHTTPServer.journal(server)
+    assert_thinking_omitted(followup, :groq, id)
   end
 
   for {provider, id} <- @argument_models, delivery <- [:buffered, :stream, :single_delta] do
@@ -228,24 +324,65 @@ defmodule ExAgent.ReqLLMChatProvidersTest do
       end
     end)
 
-    ExUnit.CaptureIO.capture_io(:stderr, fn ->
-      agent = ExAgent.new(model: "ollama:llama3.3", tools: [effect()])
-      assert %Adapter{profile: :chat_tools_v1, credentials: :environment} = agent.model
+    assert capture_io(:stderr, fn ->
+             agent = ExAgent.new(model: "ollama:llama3.3", tools: [effect()])
+             assert %Adapter{profile: :chat_tools_v1, credentials: :environment} = agent.model
 
-      assert {:ok, %{output: "done", tool_calls: 1, new_messages: messages}} =
-               ExAgent.run(agent, "go")
+             assert {:ok, %{output: "done", tool_calls: 1, new_messages: messages}} =
+                      ExAgent.run(agent, "go")
 
-      assert {:ok, %{"endpoint" => ^url}} = Model.continuation_binding(agent.model)
+             assert {:ok, %{"endpoint" => ^url}} = Model.continuation_binding(agent.model)
 
-      assert [first, last] = Enum.filter(messages, &match?(%Message.Response{}, &1))
-      assert first.continuation["endpoint"] == url
-      assert last.continuation["endpoint"] == url
-    end)
+             assert [first, last] = Enum.filter(messages, &match?(%Message.Response{}, &1))
+             assert first.continuation["endpoint"] == url
+             assert last.continuation["endpoint"] == url
+           end) == ""
 
     assert_received {:effect, ^id, @arguments}
     assert [initial, followup] = MCPHTTPServer.journal(server)
     assert_tool_request(initial, :ollama, :buffered)
     assert_tool_request(followup, :ollama, :buffered)
+  end
+
+  for provider <- [:ollama, :vllm, :lmstudio] do
+    @provider provider
+
+    test "#{provider} uncatalogued IDs are silent in both construction paths and on the wire" do
+      id = "fixture-private-chatthink45:8b"
+      assert {:error, :not_found} = LLMDB.model(@provider, id)
+
+      assert capture_io(:stderr, fn ->
+               for {spec, mode} <- [
+                     {"#{@provider}:#{id}", :buffered},
+                     {"#{id}@#{@provider}", :stream},
+                     {{@provider, id, []}, :buffered},
+                     {{@provider, [id: id]}, :stream}
+                   ] do
+                 {server, url} = serve(mode, id, [think(:done), think(:done)])
+                 opts = [base_url: url, api_key: "synthetic"]
+                 opts = if @provider == :ollama, do: Keyword.delete(opts, :api_key), else: opts
+                 direct = Adapter.new([model: spec] ++ opts)
+                 assert {:ok, ^direct} = Model.resolve(spec, opts)
+                 assert %LLMDB.Model{provider: @provider, id: ^id} = direct.model
+                 assert %{output: "done"} = run(ExAgent.new(model: direct), mode)
+
+                 # Struct updates still revalidate the current spec on request.
+                 assert %{output: "done"} = run(ExAgent.new(model: %{direct | model: spec}), mode)
+                 assert [first, last] = MCPHTTPServer.journal(server)
+                 assert first.json["model"] == id
+                 assert last.json["model"] == id
+               end
+             end) == ""
+    end
+  end
+
+  test "a catalogued local ID keeps stock capabilities and provider metadata" do
+    spec = "lmstudio:qwen/qwen3-coder-30b"
+    assert {:ok, %LLMDB.Model{} = catalogued} = ReqLLM.model(spec)
+    assert {:ok, normalized} = ReqLLM.model(catalogued)
+    assert %{model: ^normalized} = Adapter.new(model: spec)
+    assert {:ok, %Adapter{model: ^normalized}} = Model.resolve(spec)
+    assert normalized.capabilities.tools.enabled
   end
 
   test "the local default leaves explicitly unsupported models and non-Chat wires out" do
@@ -272,16 +409,17 @@ defmodule ExAgent.ReqLLMChatProvidersTest do
              Adapter.new(model: spec, profile: :text_v1)
   end
 
-  for backend <- [:ets, :postgres] do
+  for backend <- [:ets, :postgres], mode <- [:buffered, :stream] do
     @backend backend
+    @mode mode
     if backend == :postgres, do: @tag(:postgres)
 
-    test "#{backend} Ollama approval resumes a persisted tool call once" do
+    test "#{backend} Ollama #{@mode} approval resumes a persisted tool call with thinking once" do
       id = hd(@tool_ids)
 
       {server, url} =
-        serve(:buffered, "llama3.3", [
-          {:tools, [{id, @enveloped}], "tool_calls"},
+        serve(@mode, "llama3.3", [
+          think({:tools, [{id, @enveloped}], "tool_calls"}),
           :done
         ])
 
@@ -292,7 +430,7 @@ defmodule ExAgent.ReqLLMChatProvidersTest do
 
       config = %{
         store: store,
-        id: "ollama-approval",
+        id: "ollama-approval-#{@mode}",
         durability: Store.capabilities(store).durability,
         expires_at: nil,
         lease_ms: 60_000,
@@ -302,7 +440,8 @@ defmodule ExAgent.ReqLLMChatProvidersTest do
         model_codec: Adapter.codec()
       }
 
-      assert {:ok, %{status: :paused}} = ExAgent.run(build.(), "go", continuation: config)
+      opts = [continuation: config, stream_text: @mode == :stream]
+      assert {:ok, %{status: :paused}} = ExAgent.run(build.(), "go", opts)
       assert [_] = MCPHTTPServer.journal(server)
       refute_received {:effect, _, _}
 
@@ -315,15 +454,17 @@ defmodule ExAgent.ReqLLMChatProvidersTest do
                  authorize: fn actor, :approve, _ -> {:ok, actor} end
                )
 
-      assert {:ok, %{status: :succeeded, output: "done", tool_calls: 1}} =
-               ExAgent.resume(build.(), ready, continuation: config)
+      assert {:ok, %{status: :succeeded, output: "done", tool_calls: 1, messages: messages}} =
+               ExAgent.resume(build.(), ready, opts)
 
       assert_received {:effect, ^id, @arguments}
       refute_received {:effect, _, _}
       assert [_, followup] = MCPHTTPServer.journal(server)
 
-      assert [%{"tool_call_id" => ^id}] =
-               Enum.filter(followup.json["messages"], &(&1["role"] == "tool"))
+      assert %Message.Response{parts: [%Part.Thinking{content: @thinking}, %Part.ToolCall{}]} =
+               Enum.find(messages, &match?(%Message.Response{}, &1))
+
+      assert_thinking_omitted(followup, :ollama, id)
     end
   end
 
@@ -347,14 +488,7 @@ defmodule ExAgent.ReqLLMChatProvidersTest do
   end
 
   defp adapter(provider, id, url) do
-    # Ollama and vLLM IDs are not present in the stock catalogue. The inline
-    # descriptor avoids ReqLLM's unlisted-model warning without adding capabilities.
-    spec =
-      if provider in [:ollama, :vllm],
-        do: %{provider: provider, id: id},
-        else: "#{provider}:#{id}"
-
-    opts = [model: spec, base_url: url]
+    opts = [model: "#{provider}:#{id}", base_url: url]
     Adapter.new(if provider == :ollama, do: opts, else: [api_key: "synthetic"] ++ opts)
   end
 
@@ -397,6 +531,25 @@ defmodule ExAgent.ReqLLMChatProvidersTest do
     if provider == :deepseek, do: assert(request.json["thinking"] == %{"type" => "disabled"})
   end
 
+  defp assert_thinking_omitted(request, provider, call_id) do
+    messages = request.json["messages"]
+    assert [assistant] = Enum.filter(messages, &(&1["role"] == "assistant"))
+
+    assert [%{"id" => ^call_id, "function" => %{"arguments" => @enveloped}}] =
+             assistant["tool_calls"]
+
+    assert [%{"tool_call_id" => ^call_id, "content" => "receipt"}] =
+             Enum.filter(messages, &(&1["role"] == "tool"))
+
+    refute Map.has_key?(assistant, "reasoning_details")
+
+    if provider == :deepseek,
+      do: assert(assistant["reasoning_content"] == ""),
+      else: refute(Map.has_key?(assistant, "reasoning_content"))
+
+    refute Jason.encode!(assistant) =~ @thinking
+  end
+
   defp envelope do
     %{
       "type" => "object",
@@ -427,12 +580,7 @@ defmodule ExAgent.ReqLLMChatProvidersTest do
   end
 
   defp response(:buffered, id, reply) do
-    {fields, finish} =
-      case reply do
-        :done -> {%{"content" => "done"}, "stop"}
-        {:tools, calls, finish} -> {%{"tool_calls" => Enum.map(calls, &wire_call/1)}, finish}
-      end
-
+    {fields, finish} = buffered_fields(reply)
     message = Map.put(fields, "role", "assistant")
 
     body = %{
@@ -447,19 +595,36 @@ defmodule ExAgent.ReqLLMChatProvidersTest do
   end
 
   defp response(delivery, id, reply) do
-    {deltas, finish} =
-      case reply do
-        :done ->
-          {[%{"content" => "done"}], "stop"}
-
-        {:tools, calls, finish} ->
-          {tool_deltas(delivery, calls), finish}
-      end
-
+    {deltas, finish} = stream_fields(delivery, reply)
     events = Enum.map(deltas, &frame(id, &1, nil))
     events = if finish, do: events ++ [frame(id, %{}, finish)], else: events
     {:stream, events ++ ["data: [DONE]\n\n"], :close}
   end
+
+  defp think(reply) do
+    {:annotated, reply, %{"reasoning_content" => @thinking},
+     Enum.map(@thinking_chunks, &%{"reasoning_content" => &1})}
+  end
+
+  defp buffered_fields({:annotated, reply, fields, _}) do
+    {base, finish} = buffered_fields(reply)
+    {Map.merge(base, fields), finish}
+  end
+
+  defp buffered_fields(:done), do: {%{"content" => "done"}, "stop"}
+
+  defp buffered_fields({:tools, calls, finish}),
+    do: {%{"tool_calls" => Enum.map(calls, &wire_call/1)}, finish}
+
+  defp stream_fields(delivery, {:annotated, reply, _, chunks}) do
+    {base, finish} = stream_fields(delivery, reply)
+    {chunks ++ base, finish}
+  end
+
+  defp stream_fields(_, :done), do: {[%{"content" => "done"}], "stop"}
+
+  defp stream_fields(delivery, {:tools, calls, finish}),
+    do: {tool_deltas(delivery, calls), finish}
 
   defp tool_deltas(:single_delta, calls) do
     Enum.with_index(calls, fn call, index ->

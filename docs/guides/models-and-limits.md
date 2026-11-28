@@ -92,16 +92,21 @@ agent = ExAgent.new(model: "ollama:llama3.3", tools: tools)
 
 Run `mix exagent.doctor --model ollama:llama3.3` to check profile and tool
 admission for the ID. Ollama, LM Studio and vLLM use `:chat_tools_v1` and
-admit tool requests for local IDs without catalogue capabilities. Catalogue
-entries can opt out of tools. Use `base_url:` on `Models.ReqLLM.new/1` for a
+admit tool requests for local IDs without catalogue capabilities. ExAgent
+retains metadata for listed IDs and uses stock inline model specs for unlisted
+deployment IDs without the unverified-model warning. Catalogue entries can opt
+out of tools. Use `base_url:` on `Models.ReqLLM.new/1` for a
 custom endpoint. LM Studio uses `LMSTUDIO_API_KEY` and vLLM uses
 `OPENAI_API_KEY` through stock ReqLLM. Pass `api_key:` to bind the key for
 your own server explicitly.
 
 The three routes have HTTP and SSE loopback evidence, including a persisted
-Ollama approval. Qualify the deployed model and its server's tool parser
-with a single tool call, two parallel calls and a streamed reply. The
-adapter requires the outer `{"arguments": {...}}` object before running
+Ollama approval with thinking. Run `mix exagent.qualify --model PROVIDER:ID`
+to check the deployed model and its server's tool parser. Ordinary Chat probes
+allow up to 2,048 output tokens per request. The 32-token truncation case can
+fail with `:length_without_tool_evidence` if reasoning exhausts the budget
+before invalid tool arguments are observed. The adapter requires the outer
+`{"arguments": {...}}` object before running
 any tool. For structured output use `:tool` or `:prompted`.
 [Qualification status](support.md)
 
@@ -175,6 +180,11 @@ capabilities. DeepSeek Chat uses stock `thinking.type: disabled` for models
 that declare reasoning. Use `profile: :text_v1` for text on Chat Completions
 models whose required reasoning the profile cannot turn off.
 [DeepSeek Chat tool calls](https://api-docs.deepseek.com/guides/tool_calls/)
+
+A `:chat_tools_v1` provider can return plain thinking in `:disabled` mode.
+ExAgent records it in `Part.Thinking` and streams it through `:thinking_delta`.
+It omits this thinking when sending history and rejects provider-supplied
+`reasoning_details` and signed or opaque thinking blocks.
 
 Cerebras stays on `:text_v1`. Stock ReqLLM 1.31.0 can change `strict` or remove
 constraints inside the wrapped argument schema. The loopback captures show
@@ -324,8 +334,9 @@ model = ExAgent.Models.ReqLLM.new(model: "openai:gpt-5.5", api_key: key,
   never forces a tool choice; see [below](#keep-reasoning-on-with-openrouter-tools).
 - **OpenAI Chat.** `:disabled` on a reasoning model sends
   `reasoning_effort: none` with `max_completion_tokens`, requires a nil
-  temperature and limits `max_tokens` to 1..4096 (4096 by default). Exposed
-  reasoning rejects.
+  temperature and limits `max_tokens` to 1..4096 (4096 by default). Plain
+  unsigned thinking is preserved in `Part.Thinking` and omitted when sending
+  history; provider `reasoning_details` and signed or opaque thinking reject.
 - **Gemini.** Thought signatures on thought, text and function-call parts are
   kept in the continuation and replayed byte for byte on their own part; a
   changed or lost one fails `:invalid_history` before IO. A text or thought

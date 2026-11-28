@@ -2,6 +2,7 @@ defmodule ExAgent.Embeddings.Config do
   @moduledoc false
 
   alias ExAgent.{CallTimeout, Options, RateLimiter, Retention}
+  alias ExAgent.Models.ReqLLM.ModelSpec
   alias ExAgent.Observability.OpenTelemetry
   alias ExAgent.UsageLimits.{Budget, Money}
 
@@ -73,7 +74,7 @@ defmodule ExAgent.Embeddings.Config do
       "nil, false or an OpenTelemetry configuration"
     )
 
-    case ReqLLM.model(model) do
+    case ModelSpec.resolve(model) do
       {:ok, resolved} ->
         req_llm = request_options!(operation, model, config.req_llm)
         Map.merge(config, %{operation: operation, model: resolved, req_llm: req_llm})

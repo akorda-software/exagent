@@ -54,8 +54,11 @@ defmodule ExAgent.Test.QualificationWire do
           spec -> chat_deltas(spec, packet)
         end
 
+      reasoning =
+        if spec[:thinking], do: packet.(%{reasoning_content: spec.thinking}, nil), else: ""
+
       terminal = if finish, do: packet.(%{}, finish) <> "data: [DONE]\n\n", else: ""
-      {"text/event-stream", data <> terminal}
+      {"text/event-stream", reasoning <> data <> terminal}
     else
       message =
         case spec do
@@ -68,6 +71,9 @@ defmodule ExAgent.Test.QualificationWire do
         end
 
       message = Map.merge(message, Map.get(spec, :message_extra, %{}))
+
+      message =
+        if spec[:thinking], do: Map.put(message, :reasoning_content, spec.thinking), else: message
 
       {"application/json",
        Jason.encode!(chat(%{message: message, finish_reason: finish}, model, usage))}

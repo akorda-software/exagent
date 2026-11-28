@@ -4,7 +4,9 @@ defmodule ExAgent.Qualification do
   alias ExAgent.{Model, RequestError, RunError, UsageLimits}
   alias ExAgent.Message.{Response, Usage}
   alias ExAgent.Models.ReqLLM, as: Adapter
+  alias ExAgent.Models.ReqLLM.ModelSpec
   alias ExAgent.Qualification.{Cost, Probe}
+  alias ExAgent.Tool.JSON
 
   @cases [
     tool_simple: 2,
@@ -31,7 +33,7 @@ defmodule ExAgent.Qualification do
   def limits, do: %{requests: Enum.sum(Keyword.values(@cases)), output_tokens: @max_output_tokens}
 
   def run(spec, base_url) do
-    with {:ok, resolved} <- ReqLLM.model(spec),
+    with {:ok, resolved} <- ModelSpec.resolve(spec),
          :ok <- allow_endpoint_override(resolved.provider, base_url),
          {:ok, provider} <- ReqLLM.provider(resolved.provider),
          {:ok, model} <- adapter(resolved, base_url) do
@@ -159,6 +161,8 @@ defmodule ExAgent.Qualification do
   def observe(_, _, _, _), do: :ok
 
   defp output_tokens(:truncated_envelope, _), do: @truncation_tokens
+  # Chat completions can spend output tokens on thinking even in disabled mode.
+  defp output_tokens(_, %{profile: :chat_tools_v1}), do: @max_output_tokens
   defp output_tokens(_, %{reasoning_mode: :enabled}), do: @max_output_tokens
   defp output_tokens(_, _), do: @normal_tokens
 
@@ -230,8 +234,8 @@ defmodule ExAgent.Qualification do
       {:error, error}, {_, evidence} ->
         {{:error, error}, evidence}
 
-      {:tool_call_delta, %{tool: "record_marker"}}, {result, evidence} ->
-        {result, Map.put(evidence, :tool_delta, true)}
+      {:tool_call_delta, delta}, {result, evidence} ->
+        {result, observe_tool_fragment(evidence, delta)}
 
       {tag, _}, {result, evidence} when tag in [:tool_call_started, :tool_call_finished] ->
         {result, Map.put(evidence, tag, true)}
@@ -243,6 +247,28 @@ defmodule ExAgent.Qualification do
 
   defp execute(_, agent, prompt), do: {ExAgent.run(agent, prompt), %{}}
 
+  defp observe_tool_fragment(evidence, %{tool: tool, index: index, fragment: fragment}) do
+    calls = Map.get(evidence, :tool_fragments, %{})
+
+    if tool == "record_marker" or (tool == nil and Map.has_key?(calls, index)) do
+      Map.put(evidence, :tool_fragments, Map.update(calls, index, [fragment], &[fragment | &1]))
+    else
+      evidence
+    end
+  end
+
+  defp invalid_tool_envelope?(fragments) do
+    arguments = fragments |> Enum.reverse() |> IO.iodata_to_binary()
+
+    case JSON.decode_unique(arguments) do
+      {:ok, %{"arguments" => inner} = envelope} when is_map(inner) and map_size(envelope) == 1 ->
+        false
+
+      _ ->
+        arguments != ""
+    end
+  end
+
   defp check(:truncated_envelope, _, _, _, effects) when effects > 0,
     do: failure(:truncated_envelope_executed)
 
@@ -251,11 +277,12 @@ defmodule ExAgent.Qualification do
       :invalid_tool_arguments ->
         pass_with_requests(requests, 1, :invalid_tool_arguments)
 
-      {:incomplete_response, :length} when is_map_key(evidence, :tool_delta) ->
-        pass_with_requests(requests, 1, :incomplete_tool_arguments)
-
       {:incomplete_response, :length} ->
-        failure(:length_without_tool_evidence)
+        if Enum.any?(Map.get(evidence, :tool_fragments, %{}), fn {_index, fragments} ->
+             invalid_tool_envelope?(fragments)
+           end),
+           do: pass_with_requests(requests, 1, :incomplete_tool_arguments),
+           else: failure(:length_without_tool_evidence)
 
       _ ->
         {:fail, run_diagnostic(reason)}

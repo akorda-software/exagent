@@ -2,6 +2,7 @@ defmodule ExAgent.Media.Config do
   @moduledoc false
 
   alias ExAgent.{CallTimeout, Options, RateLimiter}
+  alias ExAgent.Models.ReqLLM.ModelSpec
   alias ExAgent.Observability.OpenTelemetry
   alias ExAgent.UsageLimits.{Budget, Money}
 
@@ -59,7 +60,7 @@ defmodule ExAgent.Media.Config do
       "nil or a non-negative rate in cents within the adapter's signed 64-bit range"
     )
 
-    case ReqLLM.model(model) do
+    case ModelSpec.resolve(model) do
       {:ok, resolved} ->
         req_llm = request_options!(operation, model, config.req_llm, config.max_items)
         Map.merge(config, %{operation: operation, model: resolved, req_llm: req_llm})

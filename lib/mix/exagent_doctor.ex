@@ -386,21 +386,24 @@ defmodule ExAgent.Mix.Doctor do
   defp resolve_catalogue(_, _), do: :invalid
 
   defp lookup(spec, opts) do
-    case LLMDB.model(spec) do
+    entry =
+      case Models.ReqLLM.ModelSpec.resolve_local(spec) do
+        :not_local -> LLMDB.model(spec)
+        result -> result
+      end
+
+    case entry do
       {:ok, model} ->
         case Model.resolve(model, opts) do
           {:ok, _} = result -> result
           {:error, _} -> {:invalid_profile, model}
         end
 
-      {:error, reason} ->
-        # Local servers choose their own IDs. An inline spec avoids stock's
-        # unverified-model warning and keeps the ID out of Doctor's output.
-        case Models.ReqLLM.local_model_spec(spec) do
-          {:ok, model} -> Model.resolve(model, opts)
-          :error when reason == :not_found -> :unlisted
-          :error -> :invalid
-        end
+      {:error, :not_found} ->
+        :unlisted
+
+      {:error, _} ->
+        :invalid
     end
   end
 
