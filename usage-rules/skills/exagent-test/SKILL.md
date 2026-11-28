@@ -1,58 +1,74 @@
 ---
 name: exagent-test
 description: >
-  Use this skill to test an ExAgent 3.0 integration offline with
-  ExAgent.Models.Test, assert tool calls or stream terminals in ExUnit, or
-  build a deterministic regression case with ExAgent.Eval and mix exagent.eval.
+  Use this skill when testing an ExAgent 3.0 app offline with scripted model
+  turns, stream terminals or tool receipts, or replaying a deterministic
+  Eval regression case in ExUnit or CI.
 ---
 
 # Test an ExAgent integration
 
-From the ExAgent dependency root, read `docs/guides/testing.md`. Use
-`%ExAgent.Models.Test{script: [...]}` to exercise the public loop without
-provider credentials. The shorthand `"test"` produces a fixed response.
+## When to use
 
-- Script one item per model request, including the next turn after a tool
-  and each expected correction. String items produce text. Use
-  `{:tool_calls, [%ExAgent.Message.Part.ToolCall{tool_name: name,
-  tool_call_id: id, args: args}]}` for a call. A two-argument script function
-  can inspect the messages and request parameters before returning an item.
-  An exhausted script fails the next request.
-- Assert the `:succeeded` terminal and expected output. Verify the matching
-  `ExAgent.Message.Part.ToolReturn` in `result.new_messages` by its name,
-  call ID and status. Check business effects in the host's test store.
-- When testing streaming, enumerate once and check the final result as well
-  as the deltas. Scripted usage can be set explicitly where the test needs a
-  usage number.
-- Set `config :req_llm, load_dotenv: false` before app startup in test.
-  Keep provider tests explicitly opt-in in ExUnit.
+| Need | Entry |
+|---|---|
+| Exercise a model/tool loop offline | `%ExAgent.Models.Test{script: [...]}` |
+| Control stream chunks, usage and terminal | `ExAgent.Models.Test.stream/2` |
+| Score a portable regression case | `Eval.Case.new/3` and `Eval.run/3` |
+| Replay deterministic provider fixtures | `ExAgent.Fixture` and `mix exagent.eval` |
 
-## Score a regression case offline
+## Exact APIs
+
+- Script items are text, `{:tool_calls, [%ExAgent.Message.Part.ToolCall{}]}`,
+  a `Message.Response`, a stream fixture, or a two-argument function of
+  messages and parameters that returns an item.
+- `ExAgent.Models.Test.stream(events, terminal)` ends with
+  `{:finish, response}` or `{:error, %ExAgent.RequestError{}}`.
+  Supply a successful finish of `:stop` or `:tool_calls`.
+- `Eval.run(target, cases, evaluators: evaluators)` returns an
+  `%ExAgent.Eval.Report{}`. Target is an agent or a two-argument function.
+  `Eval.equals/0` grades expected output. `Eval.tool_called/2` can check
+  `status: :succeeded` and `args: predicate`.
+- Capture an authorized persisted turn with `mix exagent.eval.capture`
+  (candidate) after enabling and reviewing redacted retained evidence.
+
+## Canonical complete snippet
 
 ```elixir
-defmodule Example.OrderEval do
-  alias ExAgent.Eval
+alias ExAgent.{Eval, Models.Test}
 
-  def evaluate(model) do
-    agent = ExAgent.new(model: model)
+cases = [
+  Eval.Case.new("pending-order", "What is the status of order 9?", expected: "pending")
+]
 
-    cases = [
-      Eval.Case.new("pending-order", "What is the status of order 9?", expected: "pending")
-    ]
-
-    Eval.run(agent, cases, evaluators: [Eval.equals()])
-  end
+evaluate = fn answer ->
+  target = ExAgent.new(model: %Test{script: [answer]})
+  Eval.run(target, cases, evaluators: [Eval.equals()])
 end
+
+%{passed: 1, errors: 0, grading_error_runs: 0, grading_coverage: %{scored: 1}} =
+  evaluate.("pending").summary
+
+%{passed: 0, errors: 0, grading_error_runs: 0, grading_coverage: %{scored: 1}} =
+  evaluate.("shipped").summary
 ```
 
-Run the case with `%ExAgent.Models.Test{script: ["pending"]}` and again
-with `["shipped"]`. Assert that one passes and one fails with a grade.
-Check `report.summary.errors`, `grading_error_runs` and grading coverage
-before using the pass rate as a gate. Use
-`Eval.tool_called(name, status: :succeeded, args: predicate)` when a
-specific invocation must complete.
+## Hard invariants & pitfalls
 
-For `mix exagent.eval` in CI, follow **Replay an evaluation suite in CI** in
-the guide. Use explicit replay and keep its case and cassette paired. For a
-confirmed, authorized C7 root turn, see **Capture a persisted turn for CI**
-for redaction and `mix exagent.eval.capture` (candidate).
+- A nonempty script needs one item per model request, including the follow-up
+  after a tool, any correction and the `final_result` call in `:tool` mode.
+  Exhaustion fails. Use `"test"` for a fixed generic response.
+- Assert terminal status and the matching `Message.Part.ToolReturn` call ID
+  and status in `result.new_messages`. Assert business effects in the host.
+  Consume streams once and check both drafts and the final terminal.
+- Disable ReqLLM dotenv loading before app startup with
+  `config :req_llm, load_dotenv: false` in test. Keep live-provider cases opt-in.
+- Check target errors, grading errors and scored coverage before gating on
+  pass rate. Replay a versioned case with its matching cassette. Stub the
+  tool effects explicitly.
+
+## Verify
+
+Run the app's ExUnit suite with offline fixtures. Force an incorrect answer
+and assert a scored failure. For cassette replay and redacted capture, read
+`docs/guides/testing.md` from the dependency root.

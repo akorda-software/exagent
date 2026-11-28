@@ -1,11 +1,20 @@
 # Getting started
 
-Run an agent without credentials first. This gives you a working application and
-the result contract before introducing a provider, streaming or persistence.
+This guide gets you from zero to a working ExAgent application in five minutes.
+You will run your first agent offline without API keys, carry a multi-turn
+conversation, handle success, pauses and failures cleanly, connect a real cloud
+or local model, and optionally scaffold a full Phoenix LiveView chat with
+durable human approvals.
+
+> #### Want the big picture first? {: .tip}
+>
+> Read [Mental model and architecture](mental-model.md) for a quick map of
+> ExAgent's layers and a decision table showing which primitive to pick for
+> scripts, LiveViews, approvals and multi-agent workflows.
 
 ## Install ExAgent
 
-Add ExAgent 3.0 to your dependencies:
+Add ExAgent 3.0 to your `mix.exs` dependencies:
 
 ```elixir
 def deps do
@@ -13,38 +22,41 @@ def deps do
 end
 ```
 
-To develop against a source checkout, use
-`{:exagent, path: "../exagent"}` with the clone beside your application.
+Working against a local source checkout? Point at the clone beside your app with
+`{:exagent, path: "../exagent"}`.
 
-Run `mix deps.get`, then `iex -S mix` in your application. The supported runtime
-targets are Elixir 1.18 / OTP 28 and Elixir 1.20 / OTP 29; see
-[Supported features and limits](support.md). ExAgent starts its own
-supervised runtime; a one-shot run needs no database, Phoenix or tracing service.
+Run `mix deps.get`, then open `iex -S mix`. ExAgent targets Elixir 1.18 / OTP 28
+and Elixir 1.20 / OTP 29 (see [Supported features and limits](support.md)) and
+starts its own lightweight supervision tree automatically — **a one-shot run
+needs no database, Phoenix or tracing setup.**
 
-If your application manages its own environment and credentials, set this in
-`config/config.exs` **before application startup**:
+If your application manages its own environment variables and you do not want
+stock ReqLLM reading a `.env` file from your working directory, disable dotenv
+loading in `config/config.exs` **before application startup**:
 
 ```elixir
 import Config
 config :req_llm, load_dotenv: false
 ```
 
-Stock ReqLLM otherwise loads `.env` from the host's working directory.
-
-From the consumer project, inspect the installed profile before supplying credentials:
+Before supplying live credentials, you can inspect any model profile and see
+which optional integrations are installed with `mix exagent.doctor`:
 
 ```sh
 mix exagent.doctor --model openai:gpt-4o
 mix exagent.doctor --model test --json
 ```
 
-The command reads the local catalogue and reports optional integrations. A fresh
-Mix VM reports live owners as unverified. To check your own Store, Repo and
-supervisors, see [Inspect an installation](troubleshooting.md#inspect-an-installation).
-
-To install companion packages from TARs, see [Try local release candidates together](#try-local-release-candidates-together).
+`mix exagent.doctor` inspects the local catalogue offline. To verify a live
+Store, Repo, or Recovery supervisor in your host app, see
+[Inspect an installation](troubleshooting.md#inspect-an-installation).
+To test companion packages from local release TARs, see
+[Try local release candidates together](#try-local-release-candidates-together).
 
 ## Run your first agent
+
+Start with the built-in `"test"` model so you can verify your wiring and result
+handling before making a single network call:
 
 ```elixir
 agent = ExAgent.new(model: "test", instructions: "Be concise.")
@@ -54,23 +66,23 @@ agent = ExAgent.new(model: "test", instructions: "Be concise.")
 # => %{output: "a test response", status: :succeeded, requests: 1}
 ```
 
-`"test"` is a deterministic in-process model. It does not interpret the prompt
-or call a provider. It exercises the same public loop, so you can build your
-application's handling of results before making real requests.
+**What just happened — and what this simplifies:**
 
-An agent definition is reusable configuration. A run produces history and a
-possibly updated model; the definition itself does not hold a conversation.
-Pass per-run options such as `:permissions` to `ExAgent.run/3`.
-
-Every ExAgent constructor and entry point takes a keyword list with known,
-unique keys. A malformed list, an unknown or repeated key, or a value that can
-be checked without running raises `ArgumentError` naming the key, never its
-value, before any IO. To override defaults, combine the lists with
-`Keyword.merge(defaults, overrides)` rather than appending a second entry.
+- `ExAgent.new/1` creates an **immutable blueprint** (`%ExAgent{}`). It holds no
+  process or conversation state, so you can build it once and reuse it safely
+  across concurrent requests.
+- `"test"` is a deterministic in-process adapter that runs the exact same loop
+  as Anthropic, OpenAI, Gemini, Ollama or vLLM. You can test tools, retries,
+  limits and approvals with zero network latency or cost.
+- Every ExAgent constructor validates its keyword options eagerly: an unknown,
+  duplicate or malformed option raises `ArgumentError` naming the key (never
+  leaking a secret value) *before* any IO happens. When overriding defaults,
+  merge with `Keyword.merge(defaults, overrides)`.
 
 ## Keep a conversation
 
-For an occasional follow-up, pass the previous history explicitly:
+Because `%ExAgent{}` is stateless, a follow-up turn in a script or background
+job simply passes the previous `messages` and updated `model` forward:
 
 ```elixir
 {:ok, first} = ExAgent.run(agent, "Hello!")
@@ -81,20 +93,22 @@ For an occasional follow-up, pass the previous history explicitly:
 second.output
 ```
 
-Retain `result.model` for stateful model adapters as well as `result.messages`.
-If you saved the history with `ExAgent.Message.to_json/1`, restore it with
-`{:ok, history} = ExAgent.Message.from_json(json)` before passing `message_history: history`.
-When importing tool returns, preserve the `content` field. An explicit JSON
-`null` restores as `nil`. If an export lost the field, recover the value
-from the original history before importing it.
+Always carry both `first.messages` and `first.model` (stateful adapters like
+scripted test models track their cursor on the model struct). Need to store
+history in a database column or cache? Serialize with `ExAgent.Message.to_json/1`
+and restore with `{:ok, history} = ExAgent.Message.from_json(json)` (preserving
+each tool return's `content` field; JSON `null` restores as `nil`).
 
-For a supervised conversation with multiple requests, use
-[Server](runtime-and-events.md).
+**When to upgrade to `ExAgent.Server`:** Passing `message_history:` manually is
+great for short scripts and background jobs. Once you have interactive users,
+concurrent messages, streaming UI updates or cancellation, wrap the same agent
+in [ExAgent.Server](runtime-and-events.md) instead of writing your own GenServer.
 
 ## Handle success and failure
 
-Match the run status before delivering its output. An operational failure
-includes the progress known before it failed.
+In production, an agent run has three meaningful outcomes: it **succeeded**
+with validated output, it **paused** waiting for human approval or an external
+tool result, or it **failed** operationally with partial progress attached:
 
 ```elixir
 case ExAgent.run(agent, "Hello!") do
@@ -109,32 +123,56 @@ case ExAgent.run(agent, "Hello!") do
 end
 ```
 
-When a run pauses for approval, keep its continuation reference and follow the
-[approval workflow](durability-and-approvals.md#use-persisted-approval).
-Keep the partial history and outcomes for reconciliation when an effect may
-already have happened. Invalid construction options can raise before execution.
-Live results may contain model credentials; log a deliberate projection rather
-than the whole result or error.
+**Why ExAgent returns `partial` on error:** Suppose your agent called a database
+or payment tool on step 1, then hit a network timeout on step 2. Rather than
+discarding everything, `%ExAgent.RunError{}` hands you `partial` — containing
+the messages, tool returns and usage recorded up to the failure — so your app
+can inspect or reconcile what already happened.
+
+- When a run returns `:paused`, save `reference` and follow the
+  [approval workflow](durability-and-approvals.md#use-persisted-approval).
+- Avoid logging raw `%ExAgent.Result{}` or `%ExAgent.RunError{}` structs
+  verbatim in production; live model adapters can carry credentials, so log an
+  explicit projection (`result.run_id`, `result.status`, `result.usage`).
 
 ## Connect a real model
 
-Set the provider's key in its environment variable, such as
-`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, and name the model:
-`ExAgent.new(model: "anthropic:claude-sonnet-5-5", tools: tools)`. ExAgent
-selects the profile from the catalogue and reads the key on each request
-without storing it. To own the credentials explicitly, for example per tenant,
-build the model with `ExAgent.Models.ReqLLM.new/1` and `api_key:`;
-[Models and limits](models-and-limits.md) shows both forms. Keep keys outside
-prompts, source code and serialized results.
+Swapping from `"test"` to a real cloud or local model takes one line.
 
-A catalogue entry does not prove that your endpoint complies. Verify a tool
-call, a streamed completion and a typed result against the model you deploy.
-See [Supported features and limits](support.md) for the available combinations.
+**Cloud providers (environment keys):** Set `ANTHROPIC_API_KEY`,
+`OPENAI_API_KEY`, `GOOGLE_API_KEY` or `OPENROUTER_API_KEY` and pass the model
+string:
+
+```elixir
+agent =
+  ExAgent.new(
+    model: "anthropic:claude-sonnet-5-5",
+    instructions: "Be concise.",
+    tools: tools
+  )
+```
+
+ExAgent resolves the provider profile from its catalogue via stock ReqLLM and
+reads the environment variable per request without storing it on the struct.
+
+**Per-tenant / explicit credentials:** Build the adapter directly with
+`ExAgent.Models.ReqLLM.new/1` and `api_key:` — see
+[Models, budgets and limits](models-and-limits.md) for explicit keys, local
+**Ollama / vLLM / llama.cpp** servers, rate limiting and spend budgets.
+
+> #### Verify your deployed endpoint {: .info}
+>
+> A catalogue entry gives ExAgent the right wire profile, not a guarantee that a
+> custom proxy or local model follows every protocol rule. Before shipping to
+> production, run a tool call, streamed reply and structured output against your
+> exact endpoint (or use `mix exagent.qualify`). See
+> [Supported features and limits](support.md).
 
 ## Generate a Phoenix chat
 
-Install the Phoenix 1.8 and Igniter archives once. With PostgreSQL running
-for the development and test Repos, generate an application with ExAgent 3.0.
+Want a complete, production-structured Phoenix 1.8 LiveView chat with
+PostgreSQL persistence, Oban background recovery, streaming UI and durable
+approvals wired up automatically? Use the Igniter installer:
 
 ```sh
 mix archive.install hex phx_new
@@ -149,67 +187,64 @@ mix exagent.doctor --model test --check-store --check-recovery --check-catalog-l
 
 `--check-recovery` is a candidate Doctor switch.
 
-In an existing Phoenix app, apply the generated migrations with
-`mix ecto.migrate`. For a source checkout, use
-`exagent@path:/absolute/path/to/exagent` in the install command.
-The installer adds Oban, supervises Recovery and creates the catalogue lock.
-Track `priv/exagent/catalog.lock` with the chat modules.
+**What the generator builds for you:**
 
-Keep the `igniter_new` archive to run the chat, background agent and
-approval generators later. They use the host's Igniter dependency when
-available. The archive can load and clean up a temporary dependency for
-each invocation.
+- Adds Oban, runs the unified ExAgent PostgreSQL migrations, supervises
+  `ExAgent.Continuation.Recovery`, and generates `priv/exagent/catalog.lock`
+  (commit this file alongside your generated modules).
+- Generates a LiveView chat at `/chat` backed by `ExAgent.Conversations`,
+  complete with tests that pause for a tool approval, restart the conversation
+  process, and resume cleanly.
+- Protects routes automatically: apps with Phoenix Accounts require sign-in;
+  fresh apps get local routes with a production guard (pass `--auth` or
+  `--no-auth` to override).
 
-Start `mix phx.server` and open `/chat`. With an existing Accounts scope, sign
-in first. A fresh host gets local routes with a production guard. Pass
-`--auth` to require the host's authentication, or `--no-auth` for local chat.
-The default model is `test`. The generated tests script a tool approval and
-resume it after the conversation owner restarts. To use a provider, pass
-`--model` and configure its credentials.
+In an existing Phoenix app, run `mix ecto.migrate` after installing. Against a
+local checkout, use `exagent@path:/absolute/path/to/exagent`. Start
+`mix phx.server`, visit `/chat`, and pass `--model` when you are ready to switch
+off `"test"`. Keep the `igniter_new` archive around to run additional generators
+(`mix exagent.gen.agent`, `mix exagent.gen.approvals`). See
 [Resume recovered conversations](recipes/framework-integrations.md#resume-recovered-conversations)
-describes how to configure Recovery for a host's namespaces and timers.
+for configuring Recovery across namespaces and timers.
 
 ## Generate an approvals inbox
 
-In a Phoenix host with an authenticated [generated chat](#generate-a-phoenix-chat),
-run the generator and open `/approvals` as a signed-in reviewer.
+On top of an authenticated [generated Phoenix chat](#generate-a-phoenix-chat),
+you can scaffold a full reviewer inbox at `/approvals` in one command:
 
 ```sh
 mix exagent.gen.approvals --yes
 ```
 
-Grant access to explicit requester namespaces in the host configuration.
-For example, grant user 42 access to reviews requested by user 17.
+Configure which requester namespaces each reviewer is allowed to inspect and
+approve:
 
 ```elixir
 config :my_app, :exagent_review_namespaces, %{"user/42" => ["user/17"]}
 ```
 
-For a background worker from `mix exagent.gen.agent`, grant access with
-`{MyApp.Agents.Billing.Refunds.Worker, "user/17"}`. Submit that worker's jobs
-using the requester's namespace as the tenant for this starter policy.
-If those jobs use a named Oban instance, add its name as the third element
-of the grant, as in `{MyApp.Agents.Billing.Refunds.Worker, "user/17", MyApp.JobsOban}`.
-The generated chat keeps the turn paused while a different reviewer decides.
+For background workers created with `mix exagent.gen.agent`, grant access with
+`{MyApp.Agents.Billing.Refunds.Worker, "user/17"}` (submitting jobs with the
+requester's namespace as tenant), or add the named Oban instance as a third
+tuple element: `{MyApp.Agents.Billing.Refunds.Worker, "user/17", MyApp.JobsOban}`.
 
-In `MyApp.Agents.Approvals`, `grants/1` supplies the listed namespaces.
-Loading a page or opening a signed link checks `authorized_source/2`,
-which reads those grants. At decision time, the continuation calls
-`authorize/3` against the stored request after the source check.
+**How authorization works end to end:**
 
-Each card shows the decision's revision, the rule that asked for review when
-available, any candidate child delegation path and the held balance of the applicable
-budget account in cents. Account holds may cover several runs.
-The signed path opens that exact request for a permitted reviewer for up to
-24 hours. Refresh the inbox after a conflict. Connect notifications to the
-empty `notify_reviewers/2` hook in the generated context. It receives the
-requester namespace and a notice with the run ID, pause kind and signed path.
+- `MyApp.Agents.Approvals.grants/1` returns the requester namespaces visible to
+  the signed-in reviewer.
+- Loading `/approvals` or opening a 24-hour signed review link checks
+  `authorized_source/2`, and submitting an approval re-checks `authorize/3`
+  against the exact stored request revision.
+- Each review card shows the decision revision, the permission rule that paused
+  the tool, any candidate child delegation path, and held spend-budget cents.
+  Hook Slack, email or push alerts into the generated `notify_reviewers/2`
+  callback.
 
 ### Require an independent reviewer
 
-Replace `grants/1` in `MyApp.Agents.Approvals` with this example to require an
-assigned reviewer from `audit.example`. Use your host's application name and
-review domain.
+To enforce separation of duties — preventing users from approving their own
+requests and restricting approval to `@audit.example` reviewers — replace
+`grants/1` in `MyApp.Agents.Approvals`:
 
 ```elixir
 defp grants(%{user: %{email: email}} = scope) when is_binary(email) do
@@ -231,32 +266,30 @@ end
 defp grants(_scope), do: []
 ```
 
-The filter removes the reviewer's own requester namespace from chat grants
-and both forms of worker grants. The inbox and signed links use the filtered
-grants. Keep the generated `authorize/3` callback to check the stored request
-when a reviewer submits a decision.
+This strips the reviewer's own requester namespace from both chat and worker
+grants across the inbox and signed links while keeping `authorize/3` active at
+decision time.
 
 ## Next steps
 
-Try a real pause and restart in your browser with
-`bash examples/approval_demo/run.sh` from the source checkout.
-See [Durability and approvals](durability-and-approvals.md) for the walkthrough
-and [models by task](models-and-limits.md#choose-by-task) for provider configurations.
+Try a real browser pause-and-restart demo from a source checkout with
+`bash examples/approval_demo/run.sh`, or continue into the guides:
 
-- [Tools and output](tools-and-output.md): invoke application functions and return an Ecto struct.
-- [Runtime and events](runtime-and-events.md): keep history and update a UI.
-- [Testing](testing.md): script model responses and verify effects without network access.
+- [Mental model and architecture](mental-model.md) — understand every layer and choose the right pattern.
+- [Tools and structured output](tools-and-output.md) — define Elixir tools with `deftool` and return validated Ecto structs.
+- [Models, budgets and limits](models-and-limits.md) — cloud providers, local Ollama/vLLM, thinking models and [models by task](models-and-limits.md#choose-by-task).
+- [Runtime and events](runtime-and-events.md) — streaming, `ExAgent.Server`, LiveView backpressure and background jobs.
+- [Durability and approvals](durability-and-approvals.md) — crash-safe human-in-the-loop workflows.
+- [Testing and evaluations](testing.md) — deterministic scripts, cassettes and CI evaluation gates.
 
-API: `ExAgent.new/1`,
-`ExAgent.run/3`,
-`ExAgent.RunError`.
+API: `ExAgent.new/1`, `ExAgent.run/3`, `ExAgent.RunError`.
 
 ### Try local release candidates together
 
-Install ExAgent 3.0 from Hex and try the candidate dashboard, Ash and Kino
+Install ExAgent 3.0 from Hex and try the companion dashboard, Ash and Kino
 packages locally while their separate releases are pending. From a test app,
 set `CANDIDATES` to the directory containing the three 0.1.0 Hex TARs and
-extract each package into its own directory.
+extract each package into its own directory:
 
 ```sh
 mkdir -p vendor/exagent_dashboard vendor/exagent_ash vendor/kino_exagent
@@ -265,7 +298,7 @@ tar -xOf "$CANDIDATES/exagent_ash-0.1.0.tar" contents.tar.gz | tar -xzf - -C ven
 tar -xOf "$CANDIDATES/kino_exagent-0.1.0.tar" contents.tar.gz | tar -xzf - -C vendor/kino_exagent
 ```
 
-Add the core and the companion entries you want to the host's `deps/0`.
+Add the core and whichever companion packages you want to `deps/0`:
 
 ```elixir
 [
@@ -276,13 +309,12 @@ Add the core and the companion entries you want to the host's `deps/0`.
 ]
 ```
 
-Dashboard requires `phoenix_live_dashboard` `~> 0.8.7 or ~> 0.9`.
-Run `mix deps.get` and check the core's Hex version and the companion paths
-with `mix deps`. In an Ash app, use
-`mix igniter.install exagent_ash@path:vendor/exagent_ash --yes` to apply the
-local installer. In Livebook, pass the core and Kino entries to `Mix.install/2`
-using the absolute path to the unpacked Kino package on the notebook runtime.
+Dashboard requires `phoenix_live_dashboard` `~> 0.8.7 or ~> 0.9`. Run
+`mix deps.get` and verify versions with `mix deps`. In an Ash app, run
+`mix igniter.install exagent_ash@path:vendor/exagent_ash --yes`. In Livebook,
+pass the core and Kino entries to `Mix.install/2` using the absolute path to
+the unpacked Kino directory.
 
-To use a companion directory from a source checkout, set its corresponding
-`EXAGENT_DASHBOARD_HEX=1`, `EXAGENT_ASH_HEX=1` or `EXAGENT_KINO_HEX=1`
-environment variable for Mix so the companion also resolves the core from Hex.
+To use a companion directory from a source checkout, set
+`EXAGENT_DASHBOARD_HEX=1`, `EXAGENT_ASH_HEX=1` or `EXAGENT_KINO_HEX=1` so the
+companion resolves the core from Hex.

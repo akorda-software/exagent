@@ -52,9 +52,13 @@ substitutes. `ExAgent.Eval.Online` samples confirmed outcomes for grading.
 · [Online evaluation](https://github.com/akorda-software/exagent/blob/v3.0.0/docs/guides/testing.md#sample-confirmed-terminals)
 
 ExDoc labels stable APIs covered by SemVer and candidate APIs that can
-change in a minor release with a documented migration. Unified PostgreSQL
-migration 1, `ExAgent.Migration.up(version: 1)`, covers new installs and
-2.x upgrades.
+change in a minor release with a documented migration. HexDocs is organized
+into dedicated human guides (starting with
+[Mental model and architecture](https://github.com/akorda-software/exagent/blob/v3.0.0/docs/guides/mental-model.md))
+and a coding-agent track (`usage-rules.md`, 11 package skills, dense LLM
+contract pages, `llms.txt` and single-fetch `llms-full.txt`). Unified
+PostgreSQL migration 1, `ExAgent.Migration.up(version: 1)`, covers new
+installs and 2.x upgrades.
 [API stability](https://github.com/akorda-software/exagent/blob/v3.0.0/docs/guides/support.md#api-stability)
 · [PostgreSQL upgrade](https://github.com/akorda-software/exagent/blob/v3.0.0/docs/guides/migration.md#upgrade-postgresql-and-roll-out-a-store-format-level)
 

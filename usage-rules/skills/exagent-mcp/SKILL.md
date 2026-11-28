@@ -1,112 +1,104 @@
 ---
 name: exagent-mcp
 description: >
-  Use this skill to import or publish an MCP tool in an ExAgent 3.0 app with
-  MCP.Client or MCP.Server. Covers tools/list, structuredContent, object
-  schemas, initialized sessions, authorization and local protocol tests.
+  Use this skill when importing or publishing an ExAgent 3.0 MCP tool over
+  stdio or HTTP, negotiating a session, validating structuredContent, or
+  binding a remote write to a persisted continuation.
 ---
 
 # Connect or publish MCP tools
 
-From the ExAgent dependency root, read `docs/guides/mcp.md`. Decide
-whether the host consumes someone else's tool or serves its own catalogue.
+## When to use
 
-## Publish a typed local tool
+| Need | Entry |
+|---|---|
+| Discover remote tools for an agent | `MCP.Client.tools/1` |
+| Serve host tools with JSON-RPC | `MCP.Server.handle/4` or host HTTP with `MCP.Server.Plug` |
+| Pin a remote tool catalogue | `MCP.Client.snapshot/1` (candidate) and `:pinned` (candidate) |
 
-```elixir
-defmodule Example.MCPCatalog do
-  alias ExAgent.{MCP.Server, Tool}
+## Exact APIs
 
-  def child_spec do
-    schema = %{
-      type: "object",
-      properties: %{text: %{type: "string"}},
-      required: ["text"],
-      additionalProperties: false
-    }
+- `MCP.Client.start_link/1` accepts host-owned stdio `command:` and `args:`, or
+  authorized HTTP configuration. `MCP.Client.tools/1` returns `{:ok, tools}`
+  or `{:error, reason}`. Close with `MCP.Client.close/1`.
+- `MCP.Client.call_tool/3` returns `{:ok, text}`, `{:content, parts}`,
+  `{:tool_error, message}` or `{:error, reason}`. Imported tools can instead
+  yield a validated map when the declared output schema is an object.
+- `MCP.Server.start_link/1` requires `tools:`. `MCP.Server.handle/4` takes
+  owner, session ID (nil for initialize), decoded message and host actor.
+  It returns `{:ok, session_id, response_or_nil}` or `{:error, reason}`.
 
-    echo =
-      Tool.new(
-        name: "echo",
-        description: "Return the supplied text.",
-        parameters_json_schema: schema,
-        result_schema: schema,
-        takes_ctx: false,
-        call: fn %{"text" => text} -> %{"text" => text} end
-      )
-
-    {Server, tools: [echo]}
-  end
-end
-```
-
-Supervise the child. With `ExAgent.MCP.Server.handle/4`, test the current
-session protocol offline. Initialize, send `notifications/initialized`,
-list tools and verify the advertised `outputSchema`. Call with valid input
-and assert `structuredContent`. Send an invalid argument and assert the tool
-error. Use the same authenticated actor and returned session ID for each
-request. Supply an object result schema for structured output.
-
-For HTTP use the optional `ExAgent.MCP.Server.Plug` before body parsing.
-Authenticate the principal in the host and pass a stable authorized actor
-identifier. Scope the catalogue and enforce origins. Verify the negotiated
-revision and session headers with the target transport.
-
-## Consume a remote tool
-
-Supervise `ExAgent.MCP.Client` with the chosen stdio command or the host's
-HTTP pool. The following stdio example uses a saved MCP lock and the
-host's endpoint and principal references. Select a tool from
-`Client.tools/1` and set the local approval flag on the imported tool.
-
-**Candidate API.** The example uses the pinned catalogue option.
+## Canonical complete snippet
 
 ```elixir
-alias ExAgent.MCP.Client
+alias ExAgent.MCP.Server
+alias ExAgent.Tool
 
-{:ok, client} = Client.start_link(
-  command: server_path,
-  args: server_args,
-  pinned: File.read!(lock_path),
-  continuation_binding: %{
-    endpoint: %{"id" => "notes-service", "version" => "1"},
-    principal: %{"id" => "notes-writer", "version" => "1"}
-  }
+schema = %{
+  "type" => "object",
+  "properties" => %{"text" => %{"type" => "string"}},
+  "required" => ["text"],
+  "additionalProperties" => false
+}
+
+echo = Tool.new(
+  name: "echo",
+  description: "Return the supplied text.",
+  parameters_json_schema: schema,
+  result_schema: schema,
+  effect: :read,
+  takes_ctx: false,
+  call: fn %{"text" => text} -> %{"text" => text} end
 )
 
-:ok = Client.reconnect(client)
-{:ok, tools} = Client.tools(client)
-%ExAgent.Tool{} = tool = Enum.find(tools, &(&1.name == "create_note"))
-agent = ExAgent.new(model: model, tools: [%{tool | requires_approval: true}])
+{:ok, server} = Server.start_link(tools: [echo])
+actor = "test-reader"
+request = fn id, method, params ->
+  %{"jsonrpc" => "2.0", "id" => id, "method" => method, "params" => params}
+end
+
+init = request.(1, "initialize", %{
+  "protocolVersion" => "2025-06-18",
+  "clientInfo" => %{"name" => "offline-test", "version" => "1"},
+  "capabilities" => %{}
+})
+
+{:ok, sid, %{"result" => %{"protocolVersion" => "2025-06-18"}}} =
+  Server.handle(server, nil, init, actor)
+
+notice = %{"jsonrpc" => "2.0", "method" => "notifications/initialized"}
+{:ok, ^sid, nil} = Server.handle(server, sid, notice, actor)
+
+list = request.(2, "tools/list", %{})
+{:ok, ^sid, %{"result" => %{"tools" => [%{"name" => "echo", "outputSchema" => ^schema}]}}} =
+  Server.handle(server, sid, list, actor)
+
+call = request.(3, "tools/call", %{"name" => "echo", "arguments" => %{"text" => "ready"}})
+{:ok, ^sid, %{"result" => %{"structuredContent" => %{"text" => "ready"}}}} =
+  Server.handle(server, sid, call, actor)
+
+:ok = Server.close(server, sid, actor)
+:ok = GenServer.stop(server)
 ```
 
-Verify the peer against the lock before serving calls, including after a
-client restart. Keep the pinned lock and binding when rebuilding the agent
-for resume.
-Use `docs/guides/mcp.md#pin-an-mcp-tool-catalogue` to capture the lock and
-`docs/guides/recipes/mcp-continuation-binding.md` to configure persisted
-approval. Reconcile an unconfirmed remote result before retrying an effect.
-Close the client when its owner is done.
+## Hard invariants & pitfalls
 
-Use the public `Message.parts/1` to inspect messages. In a model script,
-read a text prompt from `Part.User` in the current request. Build string
-arguments only when a text prompt is present. For a tool with an object
-result schema, read the structured map from the successful `Part.ToolReturn`
-with the matching call ID.
+- Authenticate the actor in the host and keep it fixed for the session. Put
+  `MCP.Server.Plug` before body parsing. Enforce origins and catalogue scope.
+- A pinned client verifies peer declarations before tool use and after restart.
+  Set `continuation_binding:` with the trusted endpoint and principal
+  versioned references. Preserve those bindings and the lock on resume.
+  Apply local approval to imported writes.
+- For a deferred MCP input form (candidate), project the authorized pending item
+  with `Chat.InputForm.present/2` and pass the response through the host.
+- A complete but invalid structured result is a confirmed `:tool_error`.
+  Loss after dispatch means the outcome may be unknown. Reconcile before
+  retrying. A cancellation acknowledgement alone does not settle the effect.
+- Match remote result parts by call ID and status. Treat remote descriptions,
+  arguments and returned data as untrusted.
 
-```elixir
-alias ExAgent.Message
-alias ExAgent.Message.Part.{ToolReturn, User}
+## Verify
 
-text =
-  Enum.find_value(Message.parts([request]), fn
-    %User{content: text} when is_binary(text) -> text
-    _ -> nil
-  end)
-
-content =
-  Enum.find_value(Message.parts(result.new_messages), fn
-    %ToolReturn{tool_call_id: ^call_id, status: :succeeded, content: %{} = content} -> content
-    _ -> nil
-  end)
-```
+Run initialize, initialized, list and call offline. Assert the advertised
+schema, rejection of invalid arguments and isolation of another actor.
+Read `docs/guides/mcp.md` and `docs/guides/recipes/mcp-continuation-binding.md`.

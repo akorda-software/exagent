@@ -1,65 +1,97 @@
 ---
 name: exagent-store
 description: >
-  Use this skill to persist ExAgent 3.0 conversation or Session snapshots,
-  configure Store.ETS or Store.Postgres, apply an ExAgent migration, or
-  upgrade persisted approvals from ExAgent 2.3, or recover a paused
-  execution and an unconfirmed save across restarts.
+  Use this skill when migrating PostgreSQL, restoring an ExAgent 3.0 Server
+  or Session snapshot, resuming a persisted revision, or reconciling an
+  unconfirmed save or write.
 ---
 
 # Persist conversations and recover executions
 
-From the ExAgent dependency root, read `docs/guides/durability-and-approvals.md`.
-Decide what needs to survive. A snapshot restores conversation history, usage
-and metadata. A persisted continuation records a run's pause, claims and
-effects so it can safely resume. For a tool awaiting approval use the
-continuation setup in `exagent-server`.
+## When to use
 
-## Set up the Store
+| Need | Store |
+|---|---|
+| Reopen an OTP owner within one VM | `Store.ETS` (`store: :ets` on an owner) |
+| Restore after a VM restart | `Store.Postgres` with host Ecto SQL, Postgrex and unified migration |
+| Resume effects across a pause or crash | Scoped atomic Store and trusted continuation configuration |
 
-For offline tests set `store: :ets` on the supervised `ExAgent.Server` or
-`ExAgent.Session`. Use a unique namespace and ID for each test. Restart the
-owner with its original IDs and a trusted definition. ETS survives an owner
-restart inside a running VM.
+## Exact APIs
 
-For VM restart durability use the host's PostgreSQL Repo with
-`store: {ExAgent.Store.Postgres, MyApp.Repo}`. Add Ecto SQL and Postgrex to the
-host. Generate or write a host Ecto migration that pins
-`ExAgent.Migration.up/1` and `ExAgent.Migration.down/1` to explicit versions.
-Read **Upgrade PostgreSQL and roll out a Store format level** in
-`docs/guides/migration.md` for the upgrade from 2.x and the
-version 1 run-header backfill. Keep the trusted definition and policy/model
-bindings available to the resume worker.
+- `Store.scoped(backend, namespace)` constructs the opaque scoped value.
+  `Store.namespace/1` reads its non-nil namespace. Derive it from host auth.
+- `Catalog.new/1` builds trusted versioned entries. `Catalog.cast/1` returns
+  `{:ok, catalog}` or `:error`. `Catalog.resolve/2` checks a stored identity.
+- `Continuation.get/2` reads `{:ok, details}`. `Continuation.pending/2` reads
+  `{:ok, items}`. Both can return `{:error, reason}`.
+- `Continuation.decide(store, request, :approve, actor: actor, authorize: authorize)`
+  returns `{:ok, %{continuation: reference_or_nil, revision: revision, status: status, pending: count, replayed: boolean}}`
+  or `{:error, reason}`. Resume with the actionable reference and trusted bindings.
+- `Continuation.reconcile_tool/4` takes the scoped Store, run ID, effect ID and
+  the trusted tool plus recovery options. Recover an expired claim first.
+  An unknown or failed lookup leaves the journal unchanged.
+- `Migration.up/1` and `Migration.down/1` return `:ok` inside a host Ecto migration.
 
-## Decide a persisted approval after upgrading from 2.3
+## Canonical complete snippet
 
-With the host's authorized scoped Store, use `Continuation.pending/2` to
-load the approval request. Pass that request unchanged to
-`Continuation.decide/4` with the actor and authorizer. This example assumes
-one pending item.
+In an Ecto host, pin both directions for a new or legacy 2.x schema:
 
 ```elixir
-alias ExAgent.Continuation
-alias ExAgent.Continuation.ApprovalRequest
+defmodule Example.Repo.Migrations.InstallExAgent do
+  use Ecto.Migration
 
-{:ok, [%ApprovalRequest{} = request]} = Continuation.pending(store, id)
-Continuation.decide(store, request, :approve, actor: actor, authorize: authorize)
+  def up, do: ExAgent.Migration.up(version: 1)
+  def down, do: ExAgent.Migration.down(version: 0)
+end
 ```
 
-Use the same request form for `:deny`. The run ID form supports
-`:cancel` and `:expire`. See
-`docs/guides/migration.md#approvals-and-continuation-administration`
-for the authorizer and decision receipt changes.
+Exercise the same scoping and trusted definitions with an offline Store:
 
-## Recover from a lost acknowledgement
+```elixir
+alias ExAgent.{Catalog, Continuation, Models.Test, Store}
 
-Keep the live owner when it reports a dirty checkpoint. Retry the checkpoint
-through `ExAgent.Server.checkpoint/1` or `ExAgent.Session.checkpoint/1`. This
-saves the current state without re-running the tool or model. Read authorized
-continuation status before resuming a run. Reconcile an external operation
-whose effect is uncertain.
+{:ok, store} = Store.ETS.start_link(name: Example.ReviewStore)
+scoped = Store.scoped({Store.ETS, Example.ReviewStore}, "editorial")
+"editorial" = Store.namespace(scoped)
 
-To write a custom Store, use the public snapshot codecs. Store the exact
-physical keys passed to the callbacks and use the documented Store contract
-tests. Return `{:ok, []}` from an inventory only after a confirmed empty
-read. Use the bundled atomic adapters for persisted approvals.
+ref = fn id -> %{"id" => id, "version" => "1"} end
+agent = ExAgent.new(model: %Test{label: "Review complete."})
+
+binding = %{
+  definition: ref.("review"),
+  policy: ref.("editor-policy"),
+  model_ref: ref.("review-model"),
+  model_codec: %{
+    dump: fn %Test{index: index} -> {:ok, %{"index" => index}} end,
+    load: fn %Test{} = model, %{"index" => index} -> {:ok, %{model | index: index}} end
+  }
+}
+
+{:ok, catalog} = Catalog.cast(Catalog.new([{binding.definition, agent, binding}]))
+config = Map.merge(binding, %{
+  store: scoped, id: "doc-7", durability: :ephemeral, expires_at: nil, lease_ms: 30_000
+})
+
+{:ok, %{status: :succeeded}} = ExAgent.run(agent, "Review doc 7.", continuation: config)
+{:ok, %{status: :completed} = details} = Continuation.get(scoped, "doc-7")
+{:ok, %{kind: :agent}} = Catalog.resolve(catalog, details)
+:ok = GenServer.stop(store)
+```
+
+## Hard invariants & pitfalls
+
+- Snapshot state and C7 effect evidence have different recovery paths. For a
+  dirty owner, use `Server.checkpoint/1` or `Session.checkpoint/1` to save only.
+- Do not replay an uncertain effect. Bind the exact record lifetime and
+  revision with trusted code and versioned policy, model and output references.
+- Unified version 1 includes C7 run headers and keyed receipts. For 2.x
+  journals, run `Store.Postgres.rebuild_run_headers/1` and
+  `Store.Postgres.verify_run_headers/1` on each enrolled table before writers
+  and Recovery. `mix exagent.upgrade --yes` (candidate) prepares pinned files.
+- A custom Store uses the public snapshot codecs and exact physical callback
+  keys. Confirm an inventory is empty before returning `{:ok, []}`.
+
+## Verify
+
+Test owner replacement and a lost save, stale reference and reconciled write.
+Read `docs/guides/durability-and-approvals.md` and `docs/guides/migration.md`.

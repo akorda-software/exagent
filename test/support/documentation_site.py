@@ -50,8 +50,11 @@ def main(root):
     errors, counts = [], {"html_pages": len(pages), "html_targets": 0,
                           "markdown_pages": 0, "markdown_targets": 0}
 
-    for name in ["index.html", "welcome.html", "getting-started.html", "agents.html",
-                 "agents.md", "llms.txt", "documentation.html", "status.html", "known-limits.html"]:
+    for name in ["index.html", "welcome.html", "mental-model.html", "getting-started.html",
+                 "agents.html", "agents.md", "usage-rules.html", "usage-rules.md",
+                 "tools-and-models-contracts.html", "tools-and-models-contracts.md",
+                 "runtime-and-ops-contracts.html", "runtime-and-ops-contracts.md",
+                 "llms.txt", "llms-full.txt", "documentation.html", "status.html", "known-limits.html"]:
         if not (root / name).is_file():
             errors.append(f"missing entry point {name}")
 
@@ -67,7 +70,7 @@ def main(root):
 
     history = re.compile(r"\broadmap\b|\bdesign8\.\d+|\bR[0-9](?:\.\d+)*\b|\bPhase [0-9]+|"
                          r"unreleased v2 candidate|Maintaining ExAgent", re.I)
-    for path in list(root.glob("*.html")) + list(root.glob("*.md")) + [root / "llms.txt"]:
+    for path in list(root.glob("*.html")) + list(root.glob("*.md")) + [root / "llms.txt", root / "llms-full.txt"]:
         for line in path.read_text().splitlines():
             # External API source links are permitted; roadmap prose is not.
             if history.search(line):
@@ -90,7 +93,7 @@ def main(root):
             counts["html_targets"] += 1
             check(source, destination, fragment=True)
 
-    for source in list(root.glob("*.md")) + [root / "llms.txt"]:
+    for source in list(root.glob("*.md")) + [root / "llms.txt", root / "llms-full.txt"]:
         if not source.is_file():
             errors.append(f"missing {source.name}")
             continue

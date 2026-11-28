@@ -159,25 +159,20 @@ defmodule ExAgent.MixProject do
       before_closing_footer_tag: &docs_footer/1,
       extras: [
         {"docs/home.md", filename: "welcome", title: "Welcome"},
+        "docs/guides/mental-model.md",
         "docs/guides/getting-started.md",
+        {"docs/guides/index.md", filename: "documentation", title: "Documentation index"},
         "docs/guides/tools-and-output.md",
-        "docs/guides/skills.md",
         "docs/guides/models-and-limits.md",
+        "docs/guides/skills.md",
+        "docs/guides/memory.md",
+        "docs/guides/troubleshooting.md",
         "docs/guides/runtime-and-events.md",
         "docs/guides/durability-and-approvals.md",
-        "docs/guides/memory.md",
         "docs/guides/coordination.md",
         "docs/guides/testing.md",
-        "docs/guides/mcp.md",
-        "docs/guides/troubleshooting.md",
-        "docs/guides/agents.md",
-        "README.md",
-        {"docs/guides/index.md", filename: "documentation", title: "Documentation index"},
-        {"docs/guides/support.md", filename: "status", title: "Supported features and limits"},
-        "docs/guides/known-limits.md",
-        "docs/guides/migration.md",
         "docs/guides/observability.md",
-        {"docs/architecture/overview.md", filename: "architecture"},
+        "docs/guides/mcp.md",
         "docs/guides/recipes/continuation-jobs.md",
         "docs/guides/recipes/framework-integrations.md",
         "docs/guides/recipes/coordination-recipes.md",
@@ -185,22 +180,40 @@ defmodule ExAgent.MixProject do
         "docs/guides/recipes/mcp-continuation-binding.md",
         "docs/guides/recipes/otlp-isolated-transport.md",
         "docs/guides/recipes/otlp-collector-transport.md",
+        {"docs/guides/agents.md", title: "Coding-agent manual"},
+        {"usage-rules.md", filename: "usage-rules", title: "Usage rules (LLM)"},
+        {"docs/guides/llm/tools-and-models-contracts.md",
+         title: "Tools and models contracts (LLM)"},
+        {"docs/guides/llm/runtime-and-ops-contracts.md",
+         title: "Runtime and operations contracts (LLM)"},
+        {"docs/guides/support.md", filename: "status", title: "Supported features and limits"},
+        "docs/guides/known-limits.md",
+        "docs/guides/migration.md",
+        "README.md",
+        {"docs/architecture/overview.md", filename: "architecture"},
         "LICENSE"
       ],
       groups_for_extras: [
-        "Start here": ["docs/home.md", "docs/guides/getting-started.md", "docs/guides/index.md"],
-        "Build with ExAgent": [
+        "Start here": [
+          "docs/home.md",
+          "docs/guides/mental-model.md",
+          "docs/guides/getting-started.md",
+          "docs/guides/index.md"
+        ],
+        "Core guides": [
           "docs/guides/tools-and-output.md",
-          "docs/guides/skills.md",
           "docs/guides/models-and-limits.md",
+          "docs/guides/skills.md",
+          "docs/guides/memory.md",
+          "docs/guides/troubleshooting.md"
+        ],
+        "Production and operations": [
           "docs/guides/runtime-and-events.md",
           "docs/guides/durability-and-approvals.md",
-          "docs/guides/memory.md",
           "docs/guides/coordination.md",
           "docs/guides/testing.md",
           "docs/guides/observability.md",
-          "docs/guides/mcp.md",
-          "docs/guides/troubleshooting.md"
+          "docs/guides/mcp.md"
         ],
         Integrations: [
           "docs/guides/recipes/continuation-jobs.md",
@@ -211,12 +224,17 @@ defmodule ExAgent.MixProject do
           "docs/guides/recipes/otlp-isolated-transport.md",
           "docs/guides/recipes/otlp-collector-transport.md"
         ],
-        Reference: [
+        "For LLMs and coding agents": [
           "docs/guides/agents.md",
-          "docs/guides/migration.md",
-          "README.md",
+          "usage-rules.md",
+          "docs/guides/llm/tools-and-models-contracts.md",
+          "docs/guides/llm/runtime-and-ops-contracts.md"
+        ],
+        Reference: [
           "docs/guides/support.md",
           "docs/guides/known-limits.md",
+          "docs/guides/migration.md",
+          "README.md",
           "LICENSE"
         ],
         Architecture: ~r"docs/architecture/"
@@ -245,5 +263,5 @@ defmodule ExAgent.MixProject do
 
   defp docs_footer(:html),
     do:
-      ~s(<p class="exagent-release-note">ExAgent v#{@version} · <a href="status.html">Supported features and limits</a> · <a href="llms.txt">View llms.txt</a></p>)
+      ~s(<p class="exagent-release-note">ExAgent v#{@version} · <a href="status.html">Supported features and limits</a> · <a href="llms.txt">View llms.txt</a> · <a href="llms-full.txt">View llms-full.txt</a></p>)
 end

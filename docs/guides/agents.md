@@ -1,109 +1,127 @@
 # Integration notes for coding agents
 
-This is a compact entry point for agents implementing an **application using
-ExAgent**. It describes public APIs, result shapes and application responsibilities.
-
-Hosts that select `:exagent` in UsageRules can sync the package's `usage-rules.md`
-into their agent instructions. It points here in the installed dependency.
-
 ## Read only what the task needs
 
-1. Check [Supported features and limits](support.md) and the application's dependency version.
-2. Read [Getting started](getting-started.md) for the result and environment contract.
-3. Select the task guide below and inspect its linked module/function docs.
-4. Implement with public APIs, verify locally with TestModel, then qualify any
-   new real-backend combination explicitly.
+| Access | Entry |
+|---|---|
+| One fetch | [Complete ExAgent 3.0.0 LLM reference](https://hexdocs.pm/exagent/3.0.0/llms-full.txt) |
+| Select pages | [Markdown index](https://hexdocs.pm/exagent/3.0.0/llms.txt) |
+| Fetch a single page | Use the published page's `.md` sibling, for example [Getting started Markdown](https://hexdocs.pm/exagent/3.0.0/getting-started.md). |
+| Installed dependency | Run `mix run --no-start -e 'IO.puts(Path.expand(Map.fetch!(Mix.Project.deps_paths(), :exagent)))'`. Load `usage-rules.md` and `usage-rules/skills/<skill>/SKILL.md` there. Sync a configured host with `mix usage_rules.sync`. |
+| API tier and backend support | Use `priv/api-stability.exs` locally and check [Supported features and limits](support.md). |
+| Limits of the contract | [Known limits](known-limits.md) |
 
-The generated site's `llms.txt` indexes pages and modules. Each page also has a
-Markdown representation, for example `getting-started.md` beside
-`getting-started.html`. Use those files for retrieval rather than scraping the
-sidebar. In a source clone,
-paths below are relative to `docs/guides/`; generated ExDoc pages are flattened.
+**Stable** means strict SemVer. Public **Candidate** modules, functions, options
+and variants can change in a minor release. A stable module can contain
+candidate members. Confirm the installed version and tier before copying a call.
 
 ## API map
 
-| Task | Entry | Read |
+Contract keys **Tools** and **Runtime** identify the two detailed contract pages:
+[Tools and models contracts](llm/tools-and-models-contracts.md) and
+[Runtime and operations contracts](llm/runtime-and-ops-contracts.md)
+(in the dependency: `docs/guides/llm/tools-and-models-contracts.md` and
+`docs/guides/llm/runtime-and-ops-contracts.md`).
+
+| Task | Stable | Candidate | Skill | Contract |
+|---|---|---|---|---|
+| Run once, stream or continue message history | `ExAgent.new/1`, `ExAgent.run/3`, `ExAgent.run_stream/3` | Per-call `:usage_limits` | `exagent-run-agent` | Runtime · [Getting started](getting-started.md) |
+| Call a tool, validate typed output, restrict effects | `Tool.new/1`, `Tools.deftool/3`, `Permissions.new!/1`, `output:`, `output_mode:` | Argument predicates, `Tool.CodeMode`, `Sandbox.tools/2` | `exagent-tools` | Tools · [Tools and output](tools-and-output.md) |
+| Attach host instructions or runtime skills | `instructions:`, `capabilities:`, `Skill.new/1`, `Skills.from_dir!/2` | Candidate capability integrations retain their tier | `exagent-tools` | Tools · [Skills](skills.md) |
+| Connect a model, fail over, manage quota and spend | `Model.resolve/2`, `Models.ReqLLM.new/1`, `Models.Fallback.new/1`, `UsageLimits`, `UsageLimits.Budget`, `RateLimiter` | `:spend_budget`, `Compaction`, `mix exagent.qualify` | `exagent-models` | Tools · [Models and limits](models-and-limits.md) |
+| Supervise chat, admit a turn, consume events | `Conversations`, `Server.chat/3`, `Server.send_message/3`, `Server.receipt/3`, `Chat.Reader`, `Server.attach/3`, `Server.events_since/3`, `Server.ack_events/4` | `Server.steer_run/3`, `:observability` | `exagent-server` | Runtime · [Runtime and events](runtime-and-events.md) |
+| Review, supply or resume a persisted run | `Continuation.pending/2`, `Continuation.decide/4`, `Continuation.supply_result/4`, `Server.resume/3`, `ExAgent.resume/3` | Input and timer deferral variants, delegated Frame3 pause paths | `exagent-store`, `exagent-server` | Runtime · [Durability and approvals](durability-and-approvals.md) |
+| Snapshot, restore, migrate, reconcile | `Store.ETS`, `Store.Postgres`, `Store.scoped/2`, `Store.namespace/1`, `Catalog.cast/1`, `Continuation.reconcile_tool/4`, `Migration.up/1`, `Migration.down/1` | `mix exagent.upgrade`, `Continuation.get/3` with `timeline: true` | `exagent-store` | Runtime · [Migration](migration.md) |
+| Background agents and tools | `Jobs.background/2`, `Jobs.agent_tool/1`, `Jobs.tools/2`, `c:ExAgent.Jobs.Durable.recovery/2` | `c:ExAgent.Jobs.Durable.definition/1`, `c:ExAgent.Jobs.Durable.delivery_queue/2` | `exagent-jobs` | Runtime · [Continuation jobs](recipes/continuation-jobs.md) |
+| Delegate, transfer or orchestrate multiple steps | `Coordination.delegation_tool/2`, `ExAgent.run_child/4` | `Handoff`, `Coordination.Composition`, `Coordination.Flow` | `exagent-coordination` | Runtime · [Coordination](coordination.md) |
+| Drive participants with shared state | `Session.take_turn/4`, `Session.chat/4`, `Session.SharedState`, `Session.StateCodec` | Model-directed `Handoff` for a supported Session | `exagent-session` | Runtime · [Coordination](coordination.md) |
+| Test model/tool behavior and replay cases | `Models.Test`, `Fixture`, `Eval.run/3`, `mix exagent.eval` | `Eval.Suite.capture/1`, `mix exagent.eval.capture` | `exagent-test` | Runtime · [Testing](testing.md) |
+| Import, serve or rebind MCP tools | `MCP.Client.tools/1`, `MCP.Client.call_tool/3`, `MCP.Server.handle/4` | `pinned:`, `tasks:`, input forms, protected resources | `exagent-mcp` | Tools · [MCP](mcp.md) |
+| Diagnose, trace, bound export and grade terminals | `Telemetry`, `Observability.OpenTelemetry`, `Observability.BoundedProcessor`, `Eval.Online`, `mix exagent.doctor` | `Observability.ReqLLM`, `:metrics`, `Eval.Online.Durable` | `exagent-observability` | Runtime · [Observability](observability.md) |
+| Read memory or integrate retrieval | `Memory.tool/2`, `Memory.preload/3` with a host store, or a host `Tool` | Additional per-call accounting and retrieval adapters | `exagent-tools`, `exagent-store` | Tools · [Memory](memory.md) · [External retrieval](recipes/external-retrieval.md) |
+
+## Results, streams, events and errors
+
+| Boundary | Observable form | Caller action |
 |---|---|---|
-| One-shot execution | `ExAgent.new/1`, `run/3` | [Getting started](getting-started.md) |
-| Lazy streaming | `ExAgent.run_stream/3` | [Runtime](runtime-and-events.md) |
-| Define tools | `ExAgent.Tools`, `Tool.new/1` | [Tools and output](tools-and-output.md) |
-| Typed output | `output: MyEmbeddedSchema`, `output_mode:` | [Tools and output](tools-and-output.md) |
-| Per-run instructions | `instructions: ["Be brief.", fn ctx -> ... end]` | [Tools and output](tools-and-output.md#extend-the-loop-with-capabilities) |
-| Skills loaded on demand | `ExAgent.new(skills:)`, `Skills.from_dir!/2`, `Skill.new/1` | [Skills](skills.md) |
-| Provider/model | `Model.resolve/2`, `Models.ReqLLM.new/1` | [Models](models-and-limits.md) |
-| Qualified OpenRouter routing | `provider: :openrouter`, bounded `provider_options:` | [Models](models-and-limits.md) |
-| Conversation owner | `AgentSupervisor.start_agent/1`, `Server.chat/3` | [Runtime](runtime-and-events.md) |
-| UI updates | `Event.agent_topic/2`, `PubSub.subscribe/2` | [Runtime](runtime-and-events.md) |
-| Bounded conversation updates | `Server.attach/3` with `delivery: :demand`, `Server.events_since/3`, `Server.ack_events/4` | [Demand delivery](runtime-and-events.md#read-conversation-events-on-demand) |
-| Checkpoint | `store:`, `Server.checkpoint/1`, `Session.checkpoint/1` | [Durability](durability-and-approvals.md) |
-| PostgreSQL segments | Unified migration and `segments: true` for fragmented writes | [Migration](migration.md#optional-postgresql-segments) |
-| PostgreSQL continuation writes and run pages | Unified migration 1 includes Store SQL 4. Backfill headers for existing journals. | [Migration](migration.md#postgresql-continuation-run-headers) |
-| Persisted approval | `Continuation.get/2`, `decide/4`, `ExAgent.resume/3` | [Durability](durability-and-approvals.md) |
-| Shared-state turns | `Session`, `Session.Participant`, `TurnPolicy` | [Coordination](coordination.md) |
-| Typed durable shared state | Host `Session.StateCodec`, `shared_state_codec:` | [Coordination](coordination.md) |
-| Delegation | `Coordination.delegation_tool/2`, `ExAgent.run_child/4` | [Coordination](coordination.md) |
-| Model-directed transfer | `Handoff.new/1`, `:handoffs` | [Handoff](coordination.md#let-a-model-hand-off-the-turn) |
-| Durable sequence/router/parallel | `Coordination.Composition`, `Coordination.Flow` | [Coordination](coordination.md) |
-| MCP tools | `MCP.Client.start_link/1`, `tools/1`, `close/1` | [MCP](mcp.md) |
-| Isolated execution | `Sandbox.tools/2`, host `Sandbox.Backend` | [Sandbox](tools-and-output.md#run-code-in-an-isolated-sandbox) |
-| Background tools and sub-agents | `ExAgent.Jobs.background/2`, `agent_tool/1`, `tools/2` | [Runtime](runtime-and-events.md) |
-| Long-term memory | `ExAgent.Memory.tool/2`, `preload/3` | [Memory](memory.md) |
-| Answer checks, reviewers, advisor | `output_validators:`, `ExAgent.Judge`, `Tool.Advisor` | [Tools and output](tools-and-output.md) |
-| Large tool catalogues and outputs | `Tool.Search`, `Tool.OutputLimit`, `Tool.RepeatGuard` | [Tools and output](tools-and-output.md) |
-| Measure quality | `ExAgent.Eval.run/3`, `Eval.Report.compare/2` | [Testing](testing.md) |
-| Evaluate confirmed terminals | `Eval.Online`, `Eval.Online.Durable` | [Online evaluation](testing.md#sample-confirmed-terminals) |
-| Retrieval | Host-owned integration recipes | [Documentation map](index.md) |
-| Traces and mixed ReqLLM calls | `ExAgent.Observability.OpenTelemetry`, `ExAgent.Observability.ReqLLM.attach/1` | [Observability](observability.md) |
-| Long-lived tracing cleanup | Supervise `ExAgent.Observability.ReqLLM.Maintenance`; set a finite processor `max_exporter_restarts` when needed | [Observability](observability.md) |
-| ReqLLM metrics | `ExAgent.Observability.ReqLLM.attach(metrics: [models: [...]])`; host experimental API/SDK 0.6 and reader | [Observability](observability.md) |
-| Disposable native HTTP/gRPC export | Application-owned VM recipe with finite batch and deadline | [Isolated transport](recipes/otlp-isolated-transport.md) |
-| Offline verification | `%ExAgent.Models.Test{script: ...}` | [Testing](testing.md) |
-| Unexpected behavior | Sanitized reason + relevant boundary | [Troubleshooting](troubleshooting.md) |
+| Accepted run terminal | `{:ok, %ExAgent.Result{status: :succeeded, output: output}}` | Deliver the validated answer. |
+| Persisted pause | `{:ok, %ExAgent.Result{status: :paused, continuation: ref}}` | Store the reference and project pending review. A decision or deferred result supplies a new reference if ready. |
+| Execution failure | `{:error, %ExAgent.RunError{reason: reason, partial: partial}}` | Inspect confirmed progress. The partial status is `:failed` or `:cancelled`. `pending_response` is diagnostic and can contain incomplete provider content. |
+| Bang form | `ExAgent.run!/3` returns accepted output, or raises the `RunError` or `RunPaused` | Prefer tagged results where a pause is expected. |
+| Configuration | `ArgumentError` for invalid configuration at construction or public call admission | Fix the definition or options before dispatch. Check the boundary's documented returned errors for invalid operational input. |
+| Model adapter | `{:error, %ExAgent.RequestError{}}` at dispatch. In a run, usually `RunError.reason = {:model_request_failed, request_error}` | Inspect `provider`, `reason`, `status`, `transport` and `retry_after_ms` where populated. A confirmed incomplete terminal uses `{:incomplete_response, finish_reason}` as the run reason. The partial owns live model state. |
+| State checkpoint | `{:error, %ExAgent.CheckpointError{operation: op, reason: reason, result: outcome, revision: revision}}` | Keep the live owner and retry its save. An unconfirmed save may already have committed. |
+| OTP boundary | `:busy`, `:continuation_pending`, `:checkpoint_pending`, `:unavailable`, `{:delivery_unconfirmed, request_id}` or `:result_unconfirmed`, inside `{:error, ...}` | Identify the original operation and classify confirmed refusal versus missing acknowledgement. Query its receipt, journal or correlated events. |
+| One-shot stream | `{type, data}`, optional `{:child, lineage, element}` with `child_events: :all`, then one `{:result, result}` or `{:error, %ExAgent.RunError{}}` when fully consumed | Enumerate once with a catch-all. Close a suspended continuation on disconnect. Deltas and `:output_partial` are drafts. |
+| Server/Session subscription | PubSub messages `{:exagent_event, %ExAgent.Event{version: 2, source: source, type: type, payload: payload}}`. Server demand delivery uses `{:exagent_events_ready, server_pid, notice}`. | Match owner and namespace, then run and request IDs. Apply a batch before ACK. Keep the cursor opaque. Rebuild from an authorized history page on expiry. |
+
+| Stream element | Data keys |
+|---|---|
+| `:run_started` | `run_id`, `root_run_id`, `parent_run_id`, `attempt_id` |
+| `:run_step_started` / `:run_step_finished` | `step`, plus `outcome` on finish (`:continued`, `:retry`, `:succeeded`, `:paused` or `:failed`) |
+| `:text_delta`, `:commentary_delta`, `:thinking_delta` | `step`, `text`. Guarded text or commentary can carry `stream_checked?: true`. |
+| `:tool_call_delta` / `:output_partial` | `step` and `index`, `tool`, `fragment` with `tool_call_deltas: true`, or `step` and draft `output` |
+| `:model_response` | `step`, accepted `response` |
+| `:tool_call_started` / `:tool_call_finished` | `step`, `tool`, `call_ref`. Start carries `call` and `args_source`. Finish carries `return`, `duration_ms` and `duration_measured`. |
+| `:tool_data` | `step`, `call_ref`, `tool`, `part_id`, `name`, `data`, `transient` |
+| `:approval_requested` | `continuation`, `pending` |
+| `:guardrail_tripped` | `step`, `name`, `stage` |
+| `:run_handoff`, `:context_compacted`, `:steering_applied` | Candidate integrations can add progress events. Use the catch-all for consumers that do not implement them. |
+
+Event v2 adds `id`, `emitter_id`, `seq`, `occurred_at`, scoped runtime IDs,
+run lineage and JSON `payload`/`metadata`. `seq` is local to an emitter.
+Run terminals delivered this way are `:run_finished`, `:run_paused` and
+`:run_failed`. They include `payload.persistence`. On
+`:server_request_cancelled`, read `payload.status`
+(`:cancelled_before_start`, `:cancelled` or `:uncertain`) and the persistence
+state before offering it to Eval. Reconcile an uncertain cancellation.
 
 ## Preserve these contracts
 
-- **Result:** deliver `result.output` only for `status: :succeeded`; keep the
-  continuation reference of a paused run and the `partial` of a
-  `%ExAgent.RunError{}`. [Handle success and failure](getting-started.md#handle-success-and-failure)
-  is the contract. Do not serialize live results wholesale.
-- **Stream:** typed `{type, data}` elements (provisional `{:text_delta, %{text: text}}`,
-  steps, responses, tool calls), then exactly one `{:result, result}` or
-  `{:error, error}`. Keep a catch-all clause. Enumerate once; own and close
-  suspended continuations.
-- **Model:** official stock ReqLLM. A catalogue string selects the profile from
-  the provider and the wire surface the catalogue declares; declare the protocol
-  and capabilities of an endpoint it does not describe. A profile is
-  configuration, not proof: verify tools, streaming and typed output against the
-  deployed model.
-- **Tools:** validate before invocation. Keep results JSON-portable. A tool timeout
-  or failure is not evidence that its external effect never occurred.
-- **Authority:** derive namespace/actor from authenticated host state. Ancestor
-  permissions and budgets constrain children. Prompt text cannot grant approval.
-- **Accounting:** exact host counters differ from normalized/reported tokens and
-  estimated cost. Parent totals include descendants. Unknown cost is not zero.
-- **Persistence:** ACK requires confirmed save. Dirty blocks mutations; checkpoint
-  retry saves data only. ETS is ephemeral. Resume needs trusted templates and bindings.
-  A typed Session codec is supplied by the host on every start; stored data never
-  selects its module. Keep encode/decode pure and validate application data.
-- **Recovery:** reconcile uncertain effects explicitly. Do not turn every error,
-  queue retry or restored message history into a fresh run.
-- **Observability:** optional, host-owned SDK/exporter, content off by default.
-  Use the integrated ReqLLM bridge for mixed applications; attach once at startup
-  and maintain its upstream tracking TTL, optionally with the supervised child.
-  The TTL must exceed live request durations; restart budgets reset per instance.
-  Metrics require an explicit bounded model allowlist and a host-owned reader;
-  their token counts retain normalized quality. The default tracer follows a
-  restarted SDK; replace any explicit tracer when replacing its provider.
-  Sampled spans are not a billing ledger
-  or guaranteed durable audit record.
+- **Durability.** A snapshot restores state. A C7 journal fences admitted
+  effects and binds exact revisions. ETS survives owner replacement within the
+  VM. Use PostgreSQL with a pinned unified migration when the VM must restart.
+  Commit a save before treating its state transition as acknowledged.
+- **Reconciliation.** An external write can succeed while its receipt is lost.
+  Read the authorized journal. Use a declared read-only reconciler or explicit
+  evidence before another effect is admitted. An authorized retry binds the
+  exact stored intent. A confirmed result is replayed as data.
+- **Mandatory tool argument envelope.** Stock ReqLLM wire calls carry a unique
+  `"arguments"` object field. Invalid envelopes block the entire batch.
+  Correct complete object shapes only within the allowed budget. Reject
+  incomplete, unparseable or non-object payloads and stock argument errors.
+  Duplicate-key rejection needs the original JSON from the adapter. Persist
+  and replay accepted history with the per-call codec intact.
+- **Authority.** Host auth supplies namespace, actor and policy. Use a versioned
+  catalogue, Store scope and matching topic. Children inherit ancestor budgets
+  and permissions. A Session state codec is selected by the host on every start.
+- **Accounting.** Requests and tool dispatches are host counts. Provider token
+  dimensions and cost carry their coverage/quality. Parent totals include
+  descendants once. Preserve unknown separately from measured zero.
+- **Observability.** Events can carry content within the host. Apply
+  `Event.strip_content/1` before export. Telemetry and OTel omit content by
+  default. Bound queue, batch, exporter wait and retries. The host owns SDK
+  and exporter lifetime. Spans and exporter callbacks are operational evidence.
+
+## Common anti-patterns
+
+| Error | Correct call or handling |
+|---|---|
+| `Tool.new(callable: fn args -> ... end)` | Use `call: fn %{"sku" => sku} -> ... end` with `takes_ctx: false` and an object schema. Pure tools declare `effect: :read`. |
+| Match `{:ok, result}` and publish output unconditionally | Match `%ExAgent.Result{status: :succeeded}`. Route `:paused` to the approval/deferral workflow. |
+| Resume the original pause after approval | Match `{:ok, %{continuation: ref}}` from the confirmed current decision. Resume only when `ref` is actionable and use it unchanged. |
+| Retry a failed/uncertain write, lost admission or lost checkpoint | Reconcile the journal, read the original admission key, or retry the save at the affected boundary. |
+| Use one TestModel item for a tool followed by typed output | Script the tool response and a second `final_result` tool call in `:tool` mode. |
+| Hard-code API struct internals or infer provider support from a name | Use public constructors and accessors. Read the model's profile and qualify the exact backend and mode separately. |
+| Infer completion from a draft, admitted receipt or a repaired subscription | Match a confirmed terminal. Rebuild the UI from its authorized history projection when a cursor expires. |
+| Trust a prompt or a persisted config map to grant access | Derive scope, actor and definition from the host. Use the saved reference to select exact trusted bindings. |
 
 ## Verify the relevant boundary
 
-Test ordinary app behavior with TestModel. For tools, assert real invocation and
-returned parts. For conversation events, match `namespace`, `agent_id` and
-`request_id`. For persistence, assert
-the confirmed transition and duplicate-attempt behavior. Run the app's own tests.
-Changes to a real provider profile need separate opt-in acceptance and credentials
-supplied by the host. Passing offline cases must not be reported as live compatibility.
-
-When upgrading from 2.x or 1.x, read [Migration](migration.md) before copying an old example.
+- Script the public sequence offline with `%ExAgent.Models.Test{}`. Assert
+  terminal status, matched tool returns and host side effects.
+- In persistence tests, assert exact revision, committed receipt and behavior
+  after duplicate delivery, owner replacement or lost ACK.
+- Check the application's installed API tier and run its tests. Real-provider
+  and backend qualification require explicit opt-in and separate evidence.
+- When upgrading, use the [Migration guide](migration.md).

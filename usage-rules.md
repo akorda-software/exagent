@@ -1,102 +1,85 @@
 # Using ExAgent in an application
 
-Resolve paths in these rules and the ExAgent skills from the root of the
-installed `:exagent` dependency. From your application, run `mix deps` to see
-the dependency's source, or print its absolute path with
-`mix run --no-start -e 'IO.puts(Map.fetch!(Mix.Project.deps_paths(), :exagent))'`.
-This works for Hex and `path:` dependencies. Start with
-`docs/guides/agents.md` for the guides and public API of that version.
+## Dependency resolution
 
-Use the relevant coding skill from `usage-rules/skills/` or the
-project location configured by UsageRules.
+From the consuming Mix project run
+`mix run --no-start -e 'IO.puts(Path.expand(Map.fetch!(Mix.Project.deps_paths(), :exagent)))'`.
 
-| Task | Skill |
-| --- | --- |
-| One-shot agent or model selection | `exagent-run-agent` |
-| Define a tool and return a typed answer | `exagent-tools` |
-| Chat or a tool that pauses for approval | `exagent-server` |
-| Agent or tool running in the background | `exagent-jobs` |
-| Write an offline test or Eval case | `exagent-test` |
-| Consume or publish a tool over MCP | `exagent-mcp` |
-| Store or recover a conversation, or upgrade persisted approvals from 2.x | `exagent-store` |
-| Coordinate participants over shared state | `exagent-session` |
+Resolve all package paths below from that directory. For a host configured with
+UsageRules, run `mix usage_rules.sync` after changing the dependency version.
+Start with `docs/guides/agents.md`. Check `priv/api-stability.exs` and the installed
+module docs before using a member, option, field, variant or Mix switch.
 
-- Match `ExAgent.run/3` on status. Deliver output from `{:ok, %{status: :succeeded}}`.
-  For `{:ok, %{status: :paused, continuation: ref}}`, keep the reference and follow
-  the approval workflow in `docs/guides/durability-and-approvals.md`.
-- Test with `%ExAgent.Models.Test{script: [...]}`. Script one response per expected
-  model request, including the turn after a tool. See the memory read in
-  `docs/guides/memory.md` for a tool-call script. Keep tests offline.
-- For bounded conversation updates, attach with `Server.attach/3` and
-  `delivery: :demand` before reading the history page. Read batches using
-  `Server.events_since/3` and acknowledge the applied cursor and notice with
-  `Server.ack_events/4`. Follow the notice and cursor contract in
-  `docs/guides/runtime-and-events.md`. Pass `stream_text: true`
-  to receive provisional text. Keep the admission receipt before following its
-  run.
-- Use the stable `Chat` and `Chat.Reader` view contract with the authorized
-  Server. Correlate lost admissions with the original key and request ID.
-  For candidate MCP input pauses, re-project authorized flat forms with
-  `Chat.InputForm.present/2` before
-  submitting an answer. See `docs/guides/support.md#api-stability`.
-- Use the exact v1 `:continuation` from the decision or supplied result to
-  resume an agent, Server, `Flow` (candidate) or `Composition` (candidate).
-  The decision replaces the pause reference. Keep the new reference with any
-  queued delivery. To migrate
-  a reference that contains only `:id`, `:record_id` and `:revision`, recover
-  the full reference for that authorized revision. Verify the original
-  decision before resuming a queued delivery.
-  See `docs/guides/migration.md#migrate-continuation-recovery-calls`.
-- Give each scope its own Jobs process. Bind `Jobs.tools/2` to it and send
-  notices to the active `Conversations.via/2` address. The model uses the
-  notice's job ID with `job_status` to fetch the result.
-- On `{:error, %ExAgent.RunError{partial: partial}}`, inspect the recorded tool
-  outcomes and reconcile any uncertain external effect before retrying. Enforce tool
-  permissions in the host with `ExAgent.Permissions`.
-- Use `Permissions.new!/1` with `default: :deny` and candidate `args:` predicates such
-  as `{:command, ["git", "status"]}`, `{:url, "https://api.example.test/v1"}`
-  or `{:path, "/srv/reports"}`. Validate flags and execute argv directly in
-  the tool. Enforce URL redirects and filesystem symlink containment in
-  the callable. See `docs/guides/tools-and-output.md`.
-- Discover remote tools with `MCP.Client.tools/1`. A declared object result
-  schema yields a validated map. A complete reply with invalid structured
-  data yields a confirmed `:tool_error`. Reconcile a lost acknowledgement.
-  Use `docs/guides/mcp.md` for transports and persisted bindings.
-- Declare transfers with `Handoff.new/1` (candidate) in the agent's `:handoffs` option.
-  Resume a persisted transfer with the saved catalogue. See
-  `docs/guides/coordination.md`.
-- Use `Sandbox.tools/2` (candidate) with a host-selected backend and scope. Review
-  execution tools through the ordinary approval flow. See
-  `docs/guides/tools-and-output.md`.
-- Offer confirmed terminals to `Eval.Online`. Set `:grading_backend`
-  for durable Jobs and bind the effective version in `Eval.Online.Durable` (candidate).
-  For C7 receipt offers, configure the authorized source Store. See
-  `docs/guides/testing.md`.
-- Match `:server_request_cancelled` to the original run and request IDs.
-  Read `payload.status` and `payload.persistence`. A confirmed `:cancelled`
-  event is ready for Eval Online. C7 `:uncertain` requires effect
-  reconciliation. After an unconfirmed `Conversations.stop/3`, use
-  `Server.receipt/3` with the original key after reopening.
-- For PostgreSQL, pin both versions in the stable `ExAgent.Migration`
-  calls in the host's Ecto migration. Published versions keep their DDL.
-  On an existing host, run `mix exagent.upgrade --yes` (candidate) and then
-  `mix ecto.migrate`. The task pins rollback to the previous unified version
-  in the selected Repo's migration files (0 for 2.x). Unified version 1
-  includes C7 run headers, keyed turn receipts, segmented snapshots, the
-  pending timer index, Budget attribution and thresholds, and scheduled
-  follow-ups.
-  See `docs/guides/migration.md#enable-scheduled-follow-ups`.
-  After migration, use `ExAgent.Store.Postgres.rebuild_run_headers/1` and
-  `verify_run_headers/1` on each enrolled table with 2.x C7 journals before
-  starting writers and Recovery. Use a descriptor with `segments: true`
-  to opt in to writing fragmented snapshots. Keep historical adapter
-  helpers callable while replaying older migrations on 3.x.
-  See `docs/guides/migration.md#upgrade-postgresql-and-roll-out-a-store-format-level`.
-- Read an authorized run with `ExAgent.Continuation.get/2` or
-  `ExAgent.Server.continuation/2`. Pass the returned `:continuation` to resume
-  a `:ready` or `:approved` run with its saved configuration. Use
-  `diagnostics: true` when you need the stored body.
-- Use stable `Catalog` bindings, `Continuation.census/2` and
-  `Continuation.adopt/4` when replacing a durable definition. Resolve an
-  uncertain write with `Continuation.reconcile_tool/4` and its declared
-  read-only lookup. Read erasure receipt fields by key.
+## Skill router
+
+| Task | Load `usage-rules/skills/<skill>/SKILL.md` |
+|---|---|
+| One-shot execution, result handling, lazy stream | `exagent-run-agent` |
+| Tool schema and callback, permissions, typed output | `exagent-tools` |
+| Cloud or local models, retries, quotas, spend and context | `exagent-models` |
+| Stateful chat, admission, demand events, approval UI | `exagent-server` |
+| Background work, notices, Oban recovery | `exagent-jobs` |
+| Store, migrations, persisted continuations, dirty saves | `exagent-store` |
+| Delegated agent, scoped child, handoff, durable workflow | `exagent-coordination` |
+| Participant turns, shared state, state codec | `exagent-session` |
+| TestModel, ExUnit, Eval fixtures, replay | `exagent-test` |
+| MCP clients, tools, protocol, durable identity | `exagent-mcp` |
+| Telemetry, OpenTelemetry, bounded export, online Eval | `exagent-observability` |
+
+## Hard API contracts and return shapes
+
+| Call | Contract |
+|---|---|
+| `ExAgent.new/1` | Keyword configuration → agent struct. Invalid definitions and impossible profile combinations raise `ArgumentError` before IO. |
+| `ExAgent.run/3` | `{:ok, %ExAgent.Result{status: :succeeded, output: output}}`, `{:ok, %ExAgent.Result{status: :paused, continuation: ref}}`, or `{:error, %ExAgent.RunError{reason: reason, partial: partial}}` after valid configuration. |
+| `ExAgent.run!/3` | Returns accepted output. Raises the run error or `ExAgent.RunPaused`. |
+| `ExAgent.run_stream/3` | Lazy enumerable. Consume once. Deltas and drafts are provisional. Full consumption ends with one `{:result, result}` or `{:error, error}`. Pass along unknown element types with a catch-all. |
+| `ExAgent.Server.chat/3`, `ExAgent.Server.resume/3` | `{:ok, result}` or `{:error, reason}`. An error may be a boundary reason, a run error or `%ExAgent.CheckpointError{}`. `:result_unconfirmed` requires a read of the original operation. |
+| `ExAgent.Server.send_message/3`, `ExAgent.Server.receipt/3` | `{:ok, receipt}` or `{:error, reason}`. Keep the admission key, run ID and request ID. `{:delivery_unconfirmed, request_id}` means lookup the same key and correlate the original request. Admission can precede dispatch. |
+| `ExAgent.Server.attach/3`, `ExAgent.Server.events_since/3`, `ExAgent.Server.ack_events/4` | Attach with `delivery: :demand` before taking the history page. Read `{:ok, %{items: events, cursor: cursor}}` with the notice. Apply the batch before acknowledging that notice and cursor. |
+| `ExAgent.Continuation.get/2`, `ExAgent.Continuation.pending/2` | `{:ok, details}` or `{:ok, items}` respectively, or `{:error, reason}`. `ExAgent.Continuation.get(store, id, diagnostics: true)` can include the stored body. |
+| `ExAgent.Continuation.decide/4`, `ExAgent.Server.decide/4`, `ExAgent.Continuation.supply_result/4` | `{:ok, reply}` or `{:error, reason}`. The reply has `:revision`, `:status`, `:pending`, `:replayed` and `:continuation`. An actionable decision or supply returns a new exact reference. Nil means this reply grants no resume. |
+| `ExAgent.resume/3` | `ExAgent.resume(agent_or_catalog, ref, continuation: config)` returns the same result shape as a run. Bind the trusted definition, policy and model to the authorized Store and revision. |
+| `ExAgent.Store.scoped/2`, `ExAgent.Store.namespace/1` | Scope the backend with a host-owned nonempty UTF-8 namespace. Read the namespace from the opaque scoped value. A nil namespace uses legacy unscoped keys. |
+| `ExAgent.Catalog.new/1`, `ExAgent.Catalog.cast/1`, `ExAgent.Catalog.resolve/2` | Build from versioned host entries. Cast returns `{:ok, catalog}` or `:error`. Resolve a saved identity to `{:ok, entry}` or `{:error, reason}`. |
+| `ExAgent.Migration.up/1`, `ExAgent.Migration.down/1` | In a host Ecto migration, pin `version: 1` up and `version: 0` down for a fresh or 2.x install. Both return `:ok` when queued in the migration. |
+
+## Common LLM traps
+
+| DO | DO NOT |
+|---|---|
+| Use `Tool.new/1` with `call:`. Set `takes_ctx: false` for `fn args -> ... end`. Match JSON string keys. Declare `effect: :read` for pure reads or calculations. | Use `callable:`, assume atom keys, use unary callbacks with the default context, or assume tools default to read. The default is `effect: :write`. |
+| Deliver `result.output` only after matching `status: :succeeded`. Persist a paused reference as pending work. | Treat every `{:ok, result}` or stream draft as a delivered answer. |
+| Queue the exact `:continuation` from the confirmed decision or result-supply reply. Replaying the same command can recover its receipt. | Resume with the replaced pause reference, synthesize a reference from three keys, or upgrade a delayed job to the latest revision. |
+| Inspect the run error's `:partial` and authorized effect journal after failure. On `:execution_uncertain` or an `:unknown` write, reconcile via a declared read-only lookup such as `Continuation.reconcile_tool/4`. | Resubmit a write on timeout, restart, worker failure, cancellation or a lost acknowledgement. |
+| Retry the save via `Server.checkpoint/1` or `Session.checkpoint/1` when the owner is dirty. | Replay the prompt, tool or state callback to obtain an acknowledged save. |
+| Script one response for every model request in `%ExAgent.Models.Test{script: [...]}`. Include the turn after a tool and the final output-tool call (usually `final_result`) with typed `:tool` output. | Script only the first tool call or send final text for a required output tool. The script cannot supply an extra turn after exhaustion. |
+| Send stock ReqLLM wire tool arguments as a one-field object `{"arguments": {...}}`. Empty arguments use `{"arguments": {}}`. For logical `ToolCall` args and Elixir callbacks, use the inner map. | Dispatch any sibling of a rejected batch, guess missing JSON, or wrap an already decoded TestModel call. |
+| Use `ollama:`, `vllm:` or `lmstudio:` for local Chat tools, plain thinking and automatic shape correction for complete JSON objects. A function batch spends `max_retries` per distinct tool name. A batch containing an output tool spends `output_retries` once. | Retry truncation, non-object or unparseable JSON, a reported argument error, observable duplicate keys or a zero/exhausted correction budget. Some stock routes normalize duplicates before ExAgent can see them. |
+| Derive namespace, actor, tool permissions and versioned bindings from authenticated host state. Apply ancestor limits to children. Use explicit allowlists via `Permissions.new!/1`. | Accept actor, scope, authority or a callable supplied by prompt, deferral, receipt or restored data. |
+| Keep exact dispatch counters, qualified token/cost fields and lower-bound subtotals distinct. Use the content-free event/Telemetry projections at external boundaries. | Turn missing usage into zero or serialize live results, tools and model structs for logs. |
+
+## Durable operations
+
+- Preserve the exact version 1 continuation reference, including `:version`,
+  `:id`, `:record_id`, `:revision`, `:run_id` and any `:attempt_id`. To restore a
+  legacy three-key reference, look up its authorized revision and verify the
+  originating decision before scheduling delivery.
+- Give each scope its own Jobs owner. Bind `Jobs.tools/2` to that owner.
+  Route volatile job notices to the authorized `Conversations.via/2` address.
+  Use `job_status` on the same scope to read the result.
+- Use stable `Catalog` bindings with `Continuation.census/2` and
+  `Continuation.adopt/4` when replacing an in-use definition version. Reconcile
+  uncertain effects first. Bind the original admission key when reopening an
+  owner after unconfirmed `Conversations.stop/3`.
+- For PostgreSQL, `mix exagent.upgrade --yes` (candidate) generates the pinned
+  host migration. Review, then apply with `mix ecto.migrate`. Unified version 1
+  includes C7 run headers, keyed turn receipts, segmented snapshots,
+  the pending timer index, Budget attribution and thresholds, and scheduled
+  follow-ups. Rebuild and verify run headers on each enrolled table with 2.x C7
+  journals before enabling writers or Recovery. Opt into fragmented writes
+  with `segments: true`. Retain the per-adapter helpers for historical migrations.
+- Offer confirmed terminals to `Eval.Online`. For C7, bind the authorized source
+  Store. For durable grading, bind the effective evaluator version with
+  `Eval.Online.Durable` (candidate). Treat a confirmed cancellation and an
+  uncertain cancellation as different evidence.

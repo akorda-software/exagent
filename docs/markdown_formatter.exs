@@ -1,6 +1,17 @@
 defmodule ExAgent.Docs.Markdown do
   @moduledoc false
 
+  @root Path.expand("..", __DIR__)
+  @llm_guides_dir Path.join(@root, "docs/guides/llm")
+  @entry_points """
+  ## Recommended LLM Entry Points
+
+  - [Complete LLM reference](llms-full.txt)
+  - [Coding agent manual](agents.md)
+  - [Supported features and API tiers](status.md)
+  - [Known limits](known-limits.md)
+  """
+
   # ExDoc's public custom-formatter callback. Keep stock generation, then rebase
   # source-relative links for flattened Markdown. No changes to ExDoc, runtime
   # code, source snippets or the HTML/EPUB formatters.
@@ -32,7 +43,96 @@ defmodule ExAgent.Docs.Markdown do
       )
     end
 
-    result
+    write_full_reference(config, modules, extras)
+    add_entry_points(config.output)
+    %{result | build: result.build ++ ["llms-full.txt"]}
+  end
+
+  defp write_full_reference(config, modules, extras) do
+    read_page = &File.read!(Path.join(config.output, &1 <> ".md"))
+    read_source = &File.read!(Path.join(@root, &1))
+
+    skills =
+      @root
+      |> Path.join("usage-rules/skills/*/SKILL.md")
+      |> Path.wildcard()
+      |> Enum.sort()
+      |> Enum.map(&File.read!/1)
+
+    contracts =
+      extras
+      |> Enum.filter(&(Path.dirname(Path.expand(&1.source_path)) == @llm_guides_dir))
+      |> Enum.sort_by(& &1.source_path)
+      |> Enum.map(&read_page.(&1.id))
+
+    sections =
+      [
+        {"Coding agent manual", [read_page.("agents")]},
+        {"Usage rules", [read_source.("usage-rules.md")]},
+        {"Skills", skills},
+        {"Detailed contracts", contracts},
+        {"Support and limits", [read_page.("status"), read_page.("known-limits")]},
+        {"Public modules", [module_index(modules)]}
+      ]
+      |> Enum.reject(fn {_title, documents} -> documents == [] end)
+
+    header = """
+    # ExAgent #{config.version} — Complete LLM Reference
+
+    Stable APIs follow the published compatibility contract. Candidate APIs and options can change in minor releases. Check the member and option tier as well as the module tier.
+
+    ## Contents
+    """
+
+    contents =
+      Enum.map_join(sections, "\n", fn {title, _} ->
+        anchor = title |> String.downcase() |> String.replace(" ", "-")
+        "- [#{title}](##{anchor})"
+      end)
+
+    body =
+      Enum.map_join(sections, "\n\n---\n\n", fn {title, documents} ->
+        "## #{title}\n\n" <> Enum.map_join(documents, "\n\n---\n\n", &String.trim/1)
+      end)
+
+    File.write!(Path.join(config.output, "llms-full.txt"), [
+      header,
+      "\n",
+      contents,
+      "\n\n",
+      body,
+      "\n"
+    ])
+  end
+
+  defp module_index(modules) do
+    rows =
+      for %{metadata: %{stability: tier}, source_format: "text/markdown"} = module <-
+            Enum.sort_by(modules, & &1.id),
+          tier in [:stable, :candidate] do
+        label = tier |> Atom.to_string() |> String.capitalize()
+        summary = first_doc_line(module.source_doc)
+        "| [#{module.id}](#{module.id}.md) | #{label} | #{summary} |"
+      end
+
+    Enum.join(["| Module | Tier | Summary |", "|---|---|---|" | rows], "\n")
+  end
+
+  defp first_doc_line(%{"en" => doc}) when is_binary(doc) do
+    doc
+    |> String.trim_leading()
+    |> String.split("\n", parts: 2)
+    |> hd()
+    |> String.trim()
+    |> String.replace("|", "\\|")
+  end
+
+  defp first_doc_line(_), do: ""
+
+  defp add_entry_points(output) do
+    path = Path.join(output, "llms.txt")
+    [heading, description, navigation] = String.split(File.read!(path), "\n\n", parts: 3)
+    File.write!(path, [heading, "\n\n", description, "\n\n", @entry_points, "\n", navigation])
   end
 
   # Tooling regression seam; this module never enters lib/.

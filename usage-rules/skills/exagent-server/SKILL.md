@@ -1,99 +1,109 @@
 ---
 name: exagent-server
 description: >
-  Use this skill to build an ExAgent 3.0 chat, LiveView, or supervised
-  conversation. Covers mix igniter.install exagent --chat, Server.chat,
-  event delivery and a tool that needs a persisted human decision.
+  Use this skill when building an ExAgent 3.0 conversation or Phoenix LiveView,
+  recovering asynchronous admission, driving demand events, or exposing a
+  persisted human review and exact-reference resume.
 ---
 
 # Build a conversation with approval
 
-In Phoenix with PostgreSQL, install the starter using
-`mix igniter.install exagent --chat --yes`, apply the generated migrations,
-then run the generated tests. The default model is `test`. Follow
-`docs/guides/getting-started.md#generate-a-phoenix-chat` from the ExAgent
-dependency root for the Phoenix and Igniter prerequisites and host auth.
+## When to use
 
-For an existing chat, let `ExAgent.Conversations` own routing by trusted
-namespace and conversation ID. Use `ExAgent.Chat` and `ExAgent.Chat.Reader`
-for the authorized view. Attach on connected mount with `delivery: :demand`,
-apply batches read with `ExAgent.Server.events_since/3`, and acknowledge the
-applied cursor and notice with `ExAgent.Server.ack_events/4`. Keep the receipt
-from `ExAgent.Server.send_message/3` and correlate events with its run and
-request IDs. Use the original admission key when recovering a lost reply.
-See `docs/guides/runtime-and-events.md`.
+- Use `Conversations` for routing and activation by authorized namespace and
+  conversation ID. Use `Chat` and `Chat.Reader` for authorized views.
+- For a Phoenix PostgreSQL starter, run `mix igniter.install exagent --chat --yes`
+  in the host, apply its migrations and exercise its generated tests.
 
-## Exercise the approval boundary offline
+## Exact APIs
 
-This fixture uses an ETS Store that survives a Server restart in the same VM.
-The Server supplies the Store scope and execution ID. The bound model codec
-carries the script index across the pause. Production actors come from the
-host's authenticated state.
+| Call | Return |
+|---|---|
+| `Server.chat/3` | `{:ok, result}` or `{:error, reason}`. Handle paused status and checkpoint failure. |
+| `Server.send_message/3` | `{:ok, receipt}` with `run_id` and `request_id`, or `{:error, reason}`. |
+| `Server.receipt/3` | Read the admission receipt by the original key within its retention window. |
+| `Server.pending/1` | `{:ok, items}` from one revision or `{:error, reason}`. |
+| `Server.decide/4` | `{:ok, reply}` with the new actionable `:continuation` or nil, or `{:error, reason}`. |
+| `Server.resume/3` | `{:ok, result}` or `{:error, reason}`. Use the decision's exact reference. |
+
+## Canonical complete snippet
 
 ```elixir
-defmodule Example.ReviewChat do
-  alias ExAgent.{Models.Test, Permissions, Server, Tool}
-  alias ExAgent.Message.Part.ToolCall
+alias ExAgent.{Models.Test, Permissions, Result, Server, Tool}
+alias ExAgent.Continuation.ApprovalRequest
+alias ExAgent.Message.Part.ToolCall
 
-  def server_options(namespace, id, publish) do
-    tool =
-      Tool.new(
-        name: "publish",
-        description: "Publish the prepared note after review.",
-        parameters_json_schema: %{type: "object", additionalProperties: false},
-        requires_approval: true,
-        takes_ctx: false,
-        call: fn _args -> publish.() end
-      )
+owner = self()
 
-    call = %ToolCall{tool_name: "publish", tool_call_id: "publish-1", args: %{}}
-    model = %Test{script: [{:tool_calls, [call]}, "Published."]}
-
-    [
-      agent: ExAgent.new(model: model, tools: [tool]),
-      namespace: namespace,
-      agent_id: id,
-      store: :ets,
-      continuation: %{
-        durability: :ephemeral,
-        expires_at: nil,
-        lease_ms: 30_000,
-        definition: %{"id" => "review-chat", "version" => "1"},
-        policy: %{"id" => "editor-only", "version" => "1"},
-        model_ref: %{"id" => "test", "version" => "1"},
-        model_codec: %{
-          dump: fn %Test{index: index} -> {:ok, %{"index" => index}} end,
-          load: fn %Test{} = model, %{"index" => index} -> {:ok, %{model | index: index}} end
-        }
-      }
-    ]
+tool = Tool.new(
+  name: "publish",
+  description: "Publish a prepared note after review.",
+  parameters_json_schema: %{type: "object", additionalProperties: false},
+  requires_approval: true,
+  takes_ctx: false,
+  call: fn _args ->
+    send(owner, :note_published)
+    "published"
   end
+)
 
-  def turn(server) do
-    permissions = Permissions.new!(default: :deny, rules: [{"publish", :allow}])
-    Server.chat(server, "Publish the prepared note.", permissions: permissions)
-  end
+call = %ToolCall{tool_name: "publish", tool_call_id: "publish-1", args: %{}}
+model = %Test{script: [{:tool_calls, [call]}, "Published."]}
+ref = fn id -> %{"id" => id, "version" => "1"} end
 
-  def approve(server, request, actor) do
-    authorize = fn
-      "editor", :approve, %{tool_name: "publish"} -> {:ok, "editor"}
-      _, _, _ -> {:error, :unauthorized}
-    end
+options = [
+  agent: ExAgent.new(model: model, tools: [tool]),
+  namespace: "editorial",
+  agent_id: "note-17",
+  store: :ets,
+  continuation: %{
+    durability: :ephemeral,
+    expires_at: nil,
+    lease_ms: 30_000,
+    definition: ref.("review-chat"),
+    policy: ref.("editor-only"),
+    model_ref: ref.("test"),
+    model_codec: %{
+      dump: fn %Test{index: index} -> {:ok, %{"index" => index}} end,
+      load: fn %Test{} = model, %{"index" => index} -> {:ok, %{model | index: index}} end
+    }
+  }
+]
 
-    Server.decide(server, request, :approve, actor: actor, authorize: authorize)
-  end
+{:ok, server} = Server.start_link(options)
+permissions = Permissions.new!(default: :deny, rules: [{"publish", :allow}])
+{:ok, %Result{status: :paused}} = Server.chat(server, "Publish the note.", permissions: permissions)
+:ok = GenServer.stop(server)
+
+{:ok, server} = Server.start_link(options)
+{:ok, [%ApprovalRequest{} = request]} = Server.pending(server)
+
+authorize = fn
+  "editor", :approve, %{tool_name: "publish"} -> {:ok, "editor"}
+  _, _, _ -> {:error, :unauthorized}
 end
+
+{:ok, %{continuation: approved}} =
+  Server.decide(server, request, :approve, actor: "editor", authorize: authorize)
+
+{:ok, %Result{status: :succeeded, output: "Published."}} = Server.resume(server, approved)
+:ok = GenServer.stop(server)
 ```
 
-In ExUnit, start the Server with
-`start_supervised!({ExAgent.Server, options}, id: :chat)`. Call
-`Example.ReviewChat.turn/1` and assert `:paused` with no publication. Call
-`stop_supervised!(:chat)`, reopen the owner with the same options and fetch
-the request with `ExAgent.Server.pending/1`. Pass it to the decision handler. Resume
-via `ExAgent.Server.resume/3` with the exact full reference in the **decision
-reply**. Check that a duplicate delivery causes one publication in total.
-Retain the approved reference if the host enqueues the resume.
+## Hard invariants & pitfalls
 
-Use the PostgreSQL Store, pinned migration and trusted catalogue for work
-that must survive a VM restart. See `exagent-store` and
-`docs/guides/durability-and-approvals.md`.
+- Authorize and attach with `Server.attach/3` and `delivery: :demand` before the
+  initial `Server.history_page/2`. On `{:exagent_events_ready, pid, notice}`
+  read with `Server.events_since/3` and `notice: notice`. Apply before calling
+  `Server.ack_events/4`. Retry a lost ACK with the same notice and cursor.
+- Keep and reuse the original admission key. Correlate namespace, owner, run
+  and request. Rebuild the page on cursor expiry. Enable `stream_text: true`
+  for provisional UI text.
+- Treat `:result_unconfirmed` as unresolved. When the owner is dirty, retry
+  `Server.checkpoint/1`. Keep the new reference from an approved decision.
+
+## Verify
+
+In ExUnit, assert one `:note_published` only after the resume. Repeat the
+decision to test its receipt. Test a lost admission and cursor expiry.
+Use `docs/guides/runtime-and-events.md` and `docs/guides/durability-and-approvals.md`.

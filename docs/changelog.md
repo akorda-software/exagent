@@ -14,6 +14,13 @@ unifies PostgreSQL installation and upgrades in migration 1.
 See [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30) before
 switching writers.
 
+- Documentation is reorganized into two dedicated HexDocs tracks: concise,
+  example-first human guides starting with
+  [Mental model and architecture](guides/mental-model.md), and an LLM-optimized
+  track (`docs/guides/agents.md`, `usage-rules.md`, 11 package skills under
+  `usage-rules/skills/`, dense contract references under `docs/guides/llm/`,
+  `llms.txt` and single-fetch `llms-full.txt`).
+
 - The README's typed output example runs offline. Doctor names the credential
   variable and qualification command and ends its text report with a summary.
   Run `mix exagent.qualify --help` for the qualification task's usage.
