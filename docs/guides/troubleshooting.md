@@ -156,8 +156,10 @@ output and checks that one request was made without a tool execution.
 
 Each check is `pass`, `fail` or `not_applicable`. A tool probe can fail with
 `invalid_tool_arguments` if the endpoint sends a malformed or missing
-arguments envelope. `parallel_calls_collapsed` means the model round trip
-showed one call when the probe asked for two in the same response. Any
+arguments envelope. Qualification uses zero tool and output retries, so
+it reports a rejected envelope on the first attempt.
+`parallel_calls_collapsed` means the model round trip showed one call when
+the probe asked for two in the same response. Any
 required failure exits nonzero after printing the matrix. The usage row is
 optional and fails when ExAgent cannot see qualified input and output counts.
 
@@ -180,7 +182,7 @@ protocol behavior and use [Eval](testing.md) for application response quality.
 | Symptom | Inspect | Next action |
 |---|---|---|
 | A provider resolves but tools/streaming are rejected | Model protocol, capabilities and explicit profile. | Configure the [qualified profile](models-and-limits.md); catalogue membership is insufficient. |
-| `invalid_tool_arguments` before invocation | Final arguments envelope, strict JSON and stock diagnostics. | Fix the producer/profile. Preserve the argument gate; do not strip evidence or repair JSON. Schema errors inside a valid envelope are retried, not reported here. |
+| `invalid_tool_arguments` before invocation | Argument JSON and stock diagnostics, the tool or output retry budget, and the continuation frame. | Check that every call supplies `{"arguments": {...}}`. A complete object with the wrong shape can use an available retry. A retry notice appears in the history when the run sends a correction request. [Argument envelope](models-and-limits.md#tool-argument-envelope) |
 | A run fails with `:tool_execution_failed` and the history only says "The tool failed." | `RunError.reason`, which holds the tool's `{:error, reason}`. | Return `{:tool_error, message}` for outcomes the model should see; keep `{:error, reason}` for host failures. |
 | Output validation fails | Ecto changeset, output mode and remaining request budget. | Fix the output contract or input. Deliver only the successful terminal output. |
 | Server returns `:busy` / `:queue_full` | Active run, pending count and byte bounds via `Server.health/1`. | Apply application backpressure; queue admission is volatile. |

@@ -98,7 +98,7 @@ defmodule ExAgent.ReqLLMBedrockTest do
 
     assert response.finish_reason == :tool_calls
     assert [tool_call] = ReqLLM.Response.tool_calls(response)
-    assert Envelope.decode!(tool_call) == args
+    assert Envelope.decode!(tool_call) == {args, "exagent.arguments/1"}
     assert tool_call.id == "id-1"
     assert %{input_tokens: 7, output_tokens: 2} = ReqLLM.Response.usage(response)
 
@@ -142,7 +142,7 @@ defmodule ExAgent.ReqLLMBedrockTest do
 
     assert {:ok, control} = request(valid)
     assert [expected] = ReqLLM.Response.tool_calls(control)
-    assert Envelope.decode!(expected) == %{}
+    assert Envelope.decode!(expected) == {%{}, "exagent.arguments/1"}
 
     for body <- [
           malformed,
@@ -157,12 +157,18 @@ defmodule ExAgent.ReqLLMBedrockTest do
   end
 
   test "missing or incomplete inputs and terminal length cannot authorize a tool" do
-    for input <- [nil, %{}, %{"arguments" => nil}, ~s({"arguments":{)] do
+    for input <- [nil, ~s({"arguments":{)] do
       assert {:ok, response} = request(turn([call("id-1", input)]))
       assert [tool_call] = ReqLLM.Response.tool_calls(response)
 
       assert catch_throw(Envelope.decode!(tool_call)) ==
                {:req_llm_adapter, :invalid_tool_arguments}
+    end
+
+    for input <- [%{}, %{"arguments" => nil}] do
+      assert {:ok, response} = request(turn([call("id-1", input)]))
+      assert [tool_call] = ReqLLM.Response.tool_calls(response)
+      assert Envelope.decode!(tool_call) == {input, "exagent.raw_arguments/1"}
     end
 
     for reason <- ["max_tokens", "model_context_window_exceeded"] do

@@ -487,6 +487,12 @@ defmodule ExAgent.Run.Loop do
     text = Response.text(response)
 
     cond do
+      Run.EnvelopeRetry.malformed?(response) ->
+        case state.continuation_frame do
+          %{"cursor" => "response"} -> Run.EnvelopeRetry.handle(state, response, :ok)
+          _ -> Run.fail(state, Run.EnvelopeRetry.reason())
+        end
+
       # A historical nil terminal restored from a journal never starts a handoff.
       Handoff.incomplete?(state, response.finish_reason, tool_calls) ->
         Run.fail_before_tools(state, tool_calls, {:incomplete_response, response.finish_reason})

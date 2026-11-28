@@ -147,7 +147,9 @@ defmodule ExAgent.ReqLLMCloudProvidersTest do
               do: argument_turn([first, %{second | json: bad}], @delivery)
 
         {server, url} = serve(@spec_name, @wire, turns, tls)
-        agent = ExAgent.new(model: adapter(@spec_name, url), tools: [effect()])
+
+        agent =
+          ExAgent.new(model: adapter(@spec_name, url), tools: [%{effect() | max_retries: 0}])
 
         for bad <- @invalid_arguments do
           assert {:error,

@@ -1467,7 +1467,7 @@ defmodule ExAgent.ReqLLMProfilesTest do
       end
     end
 
-    test "#{profile} #{mode}: invalid or non-object envelopes never execute a tool" do
+    test "#{profile} #{mode}: zero retries and invalid envelopes prevent tool execution" do
       # A buffered Messages body carries `input` as parsed JSON, so truncation
       # only exists on the streamed wire.
       cases =
@@ -1476,7 +1476,7 @@ defmodule ExAgent.ReqLLMProfilesTest do
           else: @invalid
 
       url = serve(@profile, @mode, Enum.map(cases, &turn(calls: [call(&1)])))
-      agent = ExAgent.new(model: model(@profile, url), tools: [tool(@empty)])
+      agent = ExAgent.new(model: model(@profile, url), tools: [%{tool(@empty) | max_retries: 0}])
 
       for arguments <- cases do
         assert {:error, %ExAgent.RunError{}} = run(agent, @mode),
@@ -2118,9 +2118,11 @@ defmodule ExAgent.ReqLLMProfilesTest do
     refute Map.has_key?(payload, "include")
   end
 
-  test "responses: strict calls without the envelope still never execute" do
+  test "responses: a strict call without the envelope fails with zero retries" do
     url = serve(:openai_responses_v1, :buffered, [turn(calls: [call(~s({"value":7}))])])
-    agent = ExAgent.new(model: model(:openai_responses_v1, url), tools: [tool()])
+
+    agent =
+      ExAgent.new(model: model(:openai_responses_v1, url), tools: [%{tool() | max_retries: 0}])
 
     assert {:error, %ExAgent.RunError{reason: {:model_request_failed, error}}} =
              run(agent, :buffered)

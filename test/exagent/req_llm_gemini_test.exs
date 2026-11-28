@@ -976,7 +976,7 @@ defmodule ExAgent.ReqLLMGeminiTest do
     test "gemini #{mode}: an audio turn still rejects a function call outside R1.2" do
       unwrapped = call("{}", signature: "s")
       url = serve(@mode, [turn(calls: [unwrapped]), final()])
-      agent = ExAgent.new(model: model(url), tools: [tool(@empty)])
+      agent = ExAgent.new(model: model(url), tools: [%{tool(@empty) | max_retries: 0}])
       file = audio_file()
 
       assert {:error,
@@ -1415,9 +1415,9 @@ defmodule ExAgent.ReqLLMGeminiTest do
       refute_received {:effect, _, _}
     end
 
-    test "gemini #{mode}: invalid or non-object envelopes never execute a tool" do
+    test "gemini #{mode}: zero retries and invalid envelopes prevent tool execution" do
       url = serve(@mode, Enum.map(@invalid, &turn(calls: [call(&1, signature: "s")])))
-      agent = ExAgent.new(model: model(url), tools: [tool(@empty)])
+      agent = ExAgent.new(model: model(url), tools: [%{tool(@empty) | max_retries: 0}])
 
       for arguments <- @invalid do
         assert {:error, %ExAgent.RunError{}} = run(agent, @mode),

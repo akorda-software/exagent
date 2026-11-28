@@ -202,7 +202,7 @@ defmodule ExAgent.ReqLLMChatProvidersTest do
     @id id
     @delivery delivery
 
-    test "#{provider} #{delivery} rejects malformed arguments before either tool runs" do
+    test "#{provider} #{delivery} with zero retries rejects malformed arguments before either tool runs" do
       [valid_id, invalid_id] = @tool_ids
 
       replies =
@@ -211,7 +211,9 @@ defmodule ExAgent.ReqLLMChatProvidersTest do
         end
 
       {server, url} = serve(@delivery, @id, replies)
-      agent = ExAgent.new(model: adapter(@provider, @id, url), tools: [effect()])
+
+      agent =
+        ExAgent.new(model: adapter(@provider, @id, url), tools: [%{effect() | max_retries: 0}])
 
       for broken <- @invalid_arguments do
         assert {:error, %RunError{reason: {:model_request_failed, %RequestError{reason: reason}}}} =

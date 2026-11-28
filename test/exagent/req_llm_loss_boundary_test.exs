@@ -1,6 +1,6 @@
 defmodule ExAgent.ReqLLMLossBoundaryTest do
   use ExUnit.Case, async: true
-  alias ExAgent.{Message, Tool}
+  alias ExAgent.{Message, RequestError, RunError, Tool}
 
   @specification %{
     provider: :openai,
@@ -18,8 +18,8 @@ defmodule ExAgent.ReqLLMLossBoundaryTest do
 
     invalid = fn args -> put_in(%{valid | "id" => "invalid"}, ["function", "arguments"], args) end
 
-    # A malformed envelope is fatal (R1.2). A well-formed envelope whose
-    # arguments fail the logical schema is a correctable retry for that call.
+    # Truncated JSON and a missing envelope with zero retries both fail before
+    # tool admission. An invalid logical schema takes the ordinary tool path.
     observations =
       for {label, sibling, visible?, denied?, retried?} <- [
             {:positive, :none, false, false, false},
@@ -69,6 +69,8 @@ defmodule ExAgent.ReqLLMLossBoundaryTest do
             end
           )
 
+        tool = if label == :missing_envelope_visible, do: %{tool | max_retries: 0}, else: tool
+
         model =
           ExAgent.Models.ReqLLM.new(
             model: @specification,
@@ -84,7 +86,13 @@ defmodule ExAgent.ReqLLMLossBoundaryTest do
         actual_effects = :atomics.get(effects, 1)
 
         if visible? and not retried? do
-          assert {:error, %ExAgent.RunError{partial: partial}} = result
+          assert {:error,
+                  %RunError{
+                    reason:
+                      {:model_request_failed, %RequestError{reason: :invalid_tool_arguments}},
+                    partial: partial
+                  }} = result
+
           assert partial.request_count == 1
           assert partial.tool_calls == 0
           assert actual_effects == 0

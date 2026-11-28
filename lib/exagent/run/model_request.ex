@@ -194,7 +194,7 @@ defmodule ExAgent.Run.ModelRequest do
   # do after an accepted one: they observe it or answer for it. A recovered
   # answer keeps the failed request's accounting result, as an accepted
   # response keeps its own.
-  defp request_error(state, reason, accounting) do
+  def request_error(state, reason, accounting) do
     case Capabilities.on_model_request_error(
            state.capabilities,
            reason,
@@ -527,7 +527,7 @@ defmodule ExAgent.Run.ModelRequest do
 
     case Retention.check(response, state.max_payload_bytes, :response) do
       :ok when is_nil(usage_error) ->
-        {:ok, response, model}
+        check_envelope_budget(state, response, model)
 
       :ok when not Model.complete_finish?(response.finish_reason) ->
         {:ok, %{response | usage: usage}, model}
@@ -541,6 +541,21 @@ defmodule ExAgent.Run.ModelRequest do
         ExecutionScope.record_usage(state.execution_scope, state.model_request_id, usage, true)
         omitted = Retention.omit_response(response, state.max_payload_bytes)
         Run.fail(%{state | model: model, pending_response: omitted}, error)
+    end
+  end
+
+  # Both delivery modes reach this boundary before the request span closes.
+  # A positive budget is only committed when the loop saves the correction.
+  defp check_envelope_budget(state, response, model) do
+    with true <- Model.complete_finish?(response.finish_reason),
+         true <- Run.EnvelopeRetry.malformed?(response),
+         {:error, {:model_request_failed, reason}} <-
+           Run.EnvelopeRetry.charge(state, Response.tool_calls(response)) do
+      state = model_failure_state(state, model)
+      state = %{state | usage: Result.merge_usage(state.usage, response.usage)}
+      fail_model_request(state, reason, response.usage, nil, true)
+    else
+      _ -> {:ok, response, model}
     end
   end
 
@@ -588,11 +603,21 @@ defmodule ExAgent.Run.ModelRequest do
   # which after-model hooks cannot turn into a tool batch or foreign thinking):
   # history, after-model hooks, checkpoint and the next stage of the loop.
   defp accepted(state, response, accounting, source) do
+    with :ok <- review_supplied(state, response, source),
+         {:ok, response} <- identify_calls(response) do
+      if Run.EnvelopeRetry.malformed?(response),
+        do: Run.EnvelopeRetry.handle(state, response, accounting),
+        else: accepted_response(state, response, accounting, source)
+    else
+      {:error, %Rejection{} = reason} -> stream_rejected(state, reason)
+      {:error, reason} -> reject_response(state, response, reason)
+    end
+  end
+
+  defp accepted_response(state, response, accounting, source) do
     prefix = state
 
-    with :ok <- review_supplied(state, response, source),
-         {:ok, response} <- identify_calls(response),
-         response = Bridge.resolve(response, state.params.function_tools, state.capabilities),
+    with response = Bridge.resolve(response, state.params.function_tools, state.capabilities),
          :ok <- Retention.check(response, state.max_payload_bytes, :response),
          size = Retention.appended_history_bytes(state.messages, response),
          {:ok, slot} <- response_slots(state, response, size) do
@@ -678,17 +703,13 @@ defmodule ExAgent.Run.ModelRequest do
           Run.fail(state, reason)
       end
     else
-      {:error, %Rejection{} = reason} ->
-        stream_rejected(state, reason)
-
-      {:error, reason} ->
-        # Invalid identity cannot be repaired by executing or inventing a
-        # successful history. Keep the raw response separately for diagnosis.
-        Run.fail(
-          %{state | pending_response: Retention.omit_response(response, state.max_payload_bytes)},
-          reason
-        )
+      {:error, reason} -> reject_response(state, response, reason)
     end
+  end
+
+  defp reject_response(state, response, reason) do
+    pending = Retention.omit_response(response, state.max_payload_bytes)
+    Run.fail(%{state | pending_response: pending}, reason)
   end
 
   # The hooks control the parts, never the provider's reported bill, finish
@@ -698,6 +719,7 @@ defmodule ExAgent.Run.ModelRequest do
   defp effective_response(%Response{} = response, original, confirmed, prefix) do
     with :ok <- StreamGuard.rewritten_response(StreamGuard.new(confirmed), original, response),
          {:ok, response} <- identify_calls(response),
+         false <- Run.EnvelopeRetry.malformed?(response),
          response =
            Bridge.resolve(response, confirmed.params.function_tools, confirmed.capabilities),
          response = %{response | usage: original.usage, finish_reason: original.finish_reason},
@@ -805,20 +827,7 @@ defmodule ExAgent.Run.ModelRequest do
   end
 
   def request_failed(state, %ExAgent.RequestError{} = reason) do
-    model = if is_struct(reason.model), do: reason.model, else: state.model
-
-    state = %{
-      state
-      | model: model,
-        usage_status: :partial,
-        params: %{
-          state.params
-          | rate_admission: nil,
-            attempt_observation: nil,
-            dispatch_scope: nil
-        }
-    }
-
+    state = model_failure_state(state, reason.model)
     reason = %{reason | model: nil}
 
     case reason.partial_response do
@@ -842,6 +851,20 @@ defmodule ExAgent.Run.ModelRequest do
   # model failure shape of a run.
   def request_failed(state, reason),
     do: request_failed(state, ExAgent.RequestError.wrap(reason))
+
+  defp model_failure_state(state, model) do
+    %{
+      state
+      | model: if(is_struct(model), do: model, else: state.model),
+        usage_status: :partial,
+        params: %{
+          state.params
+          | rate_admission: nil,
+            attempt_observation: nil,
+            dispatch_scope: nil
+        }
+    }
+  end
 
   defp record_rate_usage(state, usage),
     do: ExecutionScope.record_usage(state.execution_scope, state.model_request_id, usage, true)
@@ -867,11 +890,11 @@ defmodule ExAgent.Run.ModelRequest do
 
   # The accounting result is the one an accepted response would get: it
   # decides only when a capability recovers the request.
-  defp fail_model_request(state, reason, usage \\ nil, usage_error \\ nil) do
+  defp fail_model_request(state, reason, usage \\ nil, usage_error \\ nil, terminal? \\ false) do
     # A terminal report can settle individual dimensions even on an explicit
     # rejection. The ledger preserves absent dimensions and partial coverage.
     incomplete? = match?({:incomplete_response, _}, reason.reason)
-    complete? = incomplete? or (usage != nil and reason.reason == :context_overflow)
+    complete? = terminal? or incomplete? or (usage != nil and reason.reason == :context_overflow)
 
     accounting =
       ExecutionScope.record_usage(state.execution_scope, state.model_request_id, usage, complete?)

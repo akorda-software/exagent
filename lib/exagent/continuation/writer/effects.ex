@@ -128,7 +128,28 @@ defmodule ExAgent.Continuation.Writer.Effects do
   end
 
   def model_done(s, run, response_json) do
-    case Checkpoints.frame_progress(s, run, "response") do
+    save_model(s, run, response_json, List.last(run.messages), run, "response")
+  end
+
+  def model_retry(s, run, response_json, response) do
+    next = %{run | model_request_id: nil, tool_return_bytes: run.max_payload_bytes}
+
+    case run.continuation_frame do
+      %{"cursor" => "response"} ->
+        # An explicitly reconciled model receipt is already confirmed.
+        case Checkpoints.checkpoint(s, next, "request") do
+          {:ok, s} -> {:reply, :ok, s}
+          {:error, reason, s} -> {:reply, {:error, reason}, s}
+        end
+
+      _ ->
+        # Confirm the model receipt and advance its retry history in the same CAS.
+        save_model(s, run, response_json, response, next, "request")
+    end
+  end
+
+  defp save_model(s, run, response_json, response, checkpoint, cursor) do
+    case Checkpoints.frame_progress(s, checkpoint, cursor) do
       {:ok, progress} ->
         payload =
           Checkpoints.worker(s, %{
@@ -138,7 +159,7 @@ defmodule ExAgent.Continuation.Writer.Effects do
                 response_json,
                 Frame.node(progress["runtime"], run.run_id)["model_data"]
               ),
-            "snapshot" => Checkpoints.snapshot(run, s),
+            "snapshot" => Checkpoints.snapshot(checkpoint, s),
             "progress" => progress
           })
 
@@ -148,11 +169,11 @@ defmodule ExAgent.Continuation.Writer.Effects do
             {:reply, Checkpoints.ok(reply), s}
 
           {:error, reason} ->
-            model_without_frame(s, run, reason)
+            model_without_frame(s, run, response, reason)
         end
 
       {:error, reason} ->
-        model_without_frame(s, run, reason)
+        model_without_frame(s, run, response, reason)
     end
   end
 
@@ -843,7 +864,7 @@ defmodule ExAgent.Continuation.Writer.Effects do
     end
   end
 
-  defp model_without_frame(s, run, reason) do
+  defp model_without_frame(s, run, response, reason) do
     # The request returned successfully; retain that fact even if its continuation
     # cannot be represented. Omitted history blocks resume until explicit host
     # data recovery. No template substitution or repeat request is attempted.
@@ -857,7 +878,6 @@ defmodule ExAgent.Continuation.Writer.Effects do
         else: s.record["snapshot"]
 
     {:ok, previous} = Message.from_json(saved["message_history"])
-    response = List.last(run.messages)
     omitted = Retention.omit_response(response, Checkpoints.checkpoint_limit(s), :checkpoint)
 
     captured =

@@ -184,10 +184,11 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
 
     tool_calls =
       Enum.map(calls, fn call ->
-        # A response without continuation (Test or a custom model) carries
-        # logical arguments without the codec marker; they are wrapped once.
+        # Unbound logical arguments from Test or a custom model need an envelope.
         arguments =
-          if is_nil(continuation), do: portable_arguments!(call), else: Envelope.encode!(call)
+          if is_nil(continuation) and not Envelope.raw?(call),
+            do: portable_arguments!(call),
+            else: Envelope.encode!(call)
 
         backend_call!(call, arguments, %{})
       end)

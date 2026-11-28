@@ -785,7 +785,7 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 - *Formatos persistidos.*
   - `ToolReturn` exige la clave `content`. `nil` se guarda como null, los átomos por su nombre y los booleanos como booleanos. También lleva `status` (si falta, vale succeeded, salvo que haya marcador de omisión) y `payload_omitted`.
   - `Retry{content, tool_name, tool_call_id}`.
-  - Con ReqLLM, `ToolCall.metadata.arguments_codec` vale `"exagent.arguments/1"`.
+  - ReqLLM conserva el codec de argumentos en `ToolCall.metadata.arguments_codec` (§6).
   - La huella de una tool incluye `definition/1`, `kind`, `takes_ctx`, `max_retries` y `result_schema` (incluido nil). También incluye `delegation` y `execution_binding` cuando existen. Las huellas anteriores se comprueban con su definición sin ese campo. `timeout` y `concurrency` quedan fuera.
 
 **Invariantes y guards.**
@@ -999,7 +999,7 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 - `ExAgent.ModelProfile`: las capacidades declaradas que el core negocia.
 - `ExAgent.Models.ReqLLM`: el único adapter general, sobre `generate_text/3` y `stream_text/3`+`process_stream/2` públicos.
 - `Models.ReqLLM.HistoryCodec` (privado) proyecta el historial v1–v5 a `ReqLLM.Context` antes del IO. La lectura y la escritura comparten la comprobación de firmas Gemini.
-- `Models.ReqLLMEnvelope` (privado): el sobre `{"arguments": …}`, el subset de schema y el codec `exagent.arguments/1`.
+- `Models.ReqLLMEnvelope` (privado): validación del sobre `{"arguments": …}`, subset de schema y codecs de argumentos para el replay.
 - `Models.ReqLLMBuffered` y `Models.ReqLLMStream` (privados): guardian+worker que poseen el IO y aplican los plazos y los límites.
 - `Models.ReqLLMPromptCache` y `Models.RetryAfter` (privados): `prompt_cache` y el parseo de `Retry-After`.
 - `Message.Continuation` (privado): valida los datos de continuación persistidos en `Response.continuation`.
@@ -1344,20 +1344,39 @@ umbral antes de emitir la alerta. La entrega puede perderse tras un corte.
 
 **Invariantes y guards.**
 - Sobre obligatorio `{"arguments": obj}` con `additionalProperties: false`. Stock convierte los argumentos que no son un objeto en `{}`, y sin sobre una tool vacía se ejecutaría con datos perdidos.
-- R1.2 exige un sobre JSON completo con una sola clave `"arguments"` cuyo
-  valor sea un objeto. En cada ruta de tools un sobre truncado, vacío,
-  ausente, con un valor no objeto o con `null` rechaza el lote antes de
-  cualquier efecto. Para una tool sin parámetros, `{"arguments": {}}` es válido.
-  Cualquier `:error` o `"error"` distinto de `nil` en `ToolCall.metadata`
-  también rechaza. El schema lógico y el nombre de la tool los valida el
-  core, que devuelve un `:validation_error` corregible.
+- R1.2 exige un objeto JSON completo cuya única clave sea `"arguments"`
+  y cuyo valor sea otro objeto. Una tool sin parámetros usa `{"arguments": {}}`.
+  Si el JSON es incompleto, ilegible, no es un objeto o contiene duplicados
+  observables, la petición falla con `:invalid_tool_arguments`. El gate
+  también rechaza un `:error` o `"error"` distinto de `nil` y la marca
+  `invalid_arguments` en `ToolCall.metadata`.
+- Si todas las llamadas contienen objetos completos con claves únicas y
+  stock no señala errores, una forma incorrecta invalida el lote entero
+  antes de los hooks de respuesta y de tools, permisos, aprobaciones y
+  validación lógica. El loop devuelve un `Part.Retry` por llamada e indica
+  la forma `{"arguments": {...}}`. Un lote con tool de salida consume un
+  `output_retries` siguiendo la precedencia de `ToolBatch`. Un lote de
+  funciones consume un `max_retries` por nombre distinto. Con presupuesto
+  agotado, o en Frame10/11, se aplica el ciclo de error de petición con
+  `:invalid_tool_arguments` en ese intento.
+  El core sigue tratando los errores de schema y nombre dentro de un sobre
+  válido como errores corregibles de validación.
 - El adapter comprueba la unicidad de claves sobre el JSON público que
   entrega ReqLLM. Garantiza detectar duplicados del wire cuando stock
   preserva el string original, hoy en Responses buffered. En las demás
   rutas cualificadas stock normaliza los argumentos antes de exponerlos.
   Las fixtures de ReqLLM 1.31.0 conservan la primera aparición. [Sobre de argumentos](../guides/models-and-limits.md#tool-argument-envelope)
 - Subset de schema: raíz object o boolean, sin `$ref`, `$defs`, `$id` ni anchors. Anidar un schema bajo `arguments` cambiaría la resolución de sus refs. En tools, el schema vacío `%{}` equivale a `true` dentro del objeto `arguments`.
-- El historial de tools exige el codec `exagent.arguments/1`. Nunca se envuelve historia antigua ni se adivina su versión: eso legitimaría llamadas inválidas.
+- `Response.continuation` v5 conserva `exagent.arguments/1` como codec del
+  perfil. Una llamada válida guarda los argumentos internos bajo ese
+  mismo codec y el replay los vuelve a envolver. Una llamada rechazada
+  por la forma del sobre guarda el objeto recibido bajo
+  `exagent.raw_arguments/1` en su metadata. El historial nativo y el
+  portable reenvían ese objeto directamente. Las llamadas hermanas válidas
+  llevan su propio codec y conservan el sobre. El replay de
+  `exagent.raw_arguments/1` hacia Responses strict, Anthropic Messages y
+  Gemini se verificó en loopback y queda pendiente de G3 con esos servicios.
+  La única verificación en vivo fue `vllm:inkling-2-mini` sobre `llama.cpp`.
 - El target, el modo y el routing de la continuación deben coincidir, salvo con `:portable`, que descarta reasoning, firmas y metadatos. Sin esta comprobación se reenviarían firmas a otro destino.
 - El binding estático pre-IO de endpoint efectivo, ruta y modo cubre el primer POST incierto, que aún no tiene respuesta que lo identifique.
 - `max_retries: 0` en el backend mantiene exactos los contadores host y deja en Fallback la decisión de reintentar.
@@ -2659,6 +2678,15 @@ en el mismo registro.
 La reanudación compara el catálogo y sus políticas antes del códec y del
 claim. Las aprobaciones, la autoridad y el ledger mantienen los
 identificadores del run.
+
+*Corrección del sobre R1.2.* Frame3 raíz y delegado confirman en un solo
+CAS el recibo del modelo, el historial con un retorno correctivo por llamada
+y los contadores de retry. El cursor queda en `request`. El intento
+no abre un lote de tools ni registra intents o aprobaciones de tools. Al
+recuperar la revisión se hace la siguiente petición con ese historial y
+el presupuesto consumido. Frame10 y Frame11 rechazan la petición que
+contiene un sobre mal formado porque su diario exige certificar la
+resolución de cada llamada admitida.
 
 *Guardrails del agente.* Frame3 conserva el binding de origen y liga las
 reglas de cada destino a su referencia `:policy`. Por defecto usa la
@@ -4324,6 +4352,38 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-28 — Corrección del sobre R1.2 (P2, ola 45)
+
+Inkling-2-Mini emitió llamadas de salida y de función con los parámetros
+en el nivel superior pese a respetar el sobre en 200 llamadas a
+`lookup_stock`. El fallo terminaba ejecuciones que aún tenían presupuesto
+de corrección. Se invalida el lote completo y el modelo recibe un
+`Part.Retry` por llamada si todos los argumentos son objetos completos
+con claves únicas y stock no señala pérdidas. Admitir los argumentos
+aplanados rompería R1.2. Repetir la petición original descartaría la
+evidencia y no explicaría al modelo cómo corregirla.
+
+`max_retries` y `output_retries` cubren el nuevo turno. Con presupuesto
+cero o agotado, y en Frame10/11, la petición de modelo falla con
+`:invalid_tool_arguments`. Buffered y SSE cierran la petición con
+`[:exagent, :model, :request, :exception]` antes de invocar
+`on_model_request_error`. Una capability puede responder con
+`{:recover, response}` en un run live. Los frames persistidos rechazan
+esa recuperación. `mix exagent.qualify` conserva el presupuesto cero.
+
+Los historiales nuevos conservan el códec por llamada en v5 y Frame3 hace
+persistente el retry sin efectos de tools. Los lectores anteriores no
+pueden reenviar un historial con `exagent.raw_arguments/1`.
+
+La matriz de loopback cubre los cinco perfiles en buffered y SSE,
+retornos e historial, presupuestos y rechazos fatales. ETS y PostgreSQL
+ejercitan restauración Frame3. En HTTP local Inkling-2-Mini corrigió
+`final_result` en dos peticiones y una llamada de función en streaming
+en tres. También corrigió un lote paralelo con la instrucción de
+reenviar ambas llamadas al recibir una corrección. Otras muestras
+paralelas terminaron sin efectos o agotaron el presupuesto.
+[Migración](../guides/migration.md#account-for-tool-envelope-retries)
 
 ### 2026-11-28 — Pensamiento de texto en Chat Completions (ola 45)
 

@@ -287,7 +287,7 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
     assert catch_throw(ReqLLMEnvelope.decode!(duplicate)) ==
              {:req_llm_adapter, :invalid_tool_arguments}
 
-    assert ReqLLMEnvelope.decode!(valid) == %{"value" => 2}
+    assert ReqLLMEnvelope.decode!(valid) == {%{"value" => 2}, "exagent.arguments/1"}
   end
 
   test "public response metadata: historical diagnostics survive but every explicit error rejects before effects" do
@@ -301,7 +301,14 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
           %{error: false},
           %{"error" => ""},
           %{:error => nil, "error" => "unknown error"},
-          %{:error => false, "error" => nil}
+          %{:error => false, "error" => nil},
+          %{invalid_arguments: true, unparseable_arguments: true, raw_arguments: "{"},
+          %{
+            "invalid_arguments" => true,
+            "unparseable_arguments" => true,
+            "raw_arguments" => "",
+            "error" => nil
+          }
         ] do
       m = model([response([call(wire(%{"value" => 7}))])], call_metadata: metadata)
 
@@ -323,13 +330,8 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
     end
 
     for metadata <- [
-          %{invalid_arguments: true, unparseable_arguments: true, raw_arguments: "{"},
-          %{
-            "invalid_arguments" => true,
-            "unparseable_arguments" => true,
-            "raw_arguments" => "",
-            "error" => nil
-          },
+          %{fragment_count: 3},
+          %{"invalid_arguments" => false},
           %{error: nil}
         ] do
       m = model([response([call(wire(%{"value" => 7}))]), final()], call_metadata: metadata)
@@ -400,7 +402,7 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
     assert Message.from_json(Message.to_json([response])) == {:ok, [response]}
   end
 
-  test "public run rejects invalid envelopes before hook or effect" do
+  test "public run with zero tool retries rejects invalid envelopes before hook or effect" do
     for args <- [
           "[]",
           "[{}]",
@@ -416,10 +418,14 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
         ] do
       m = model([response([call(args)])])
 
-      assert {:error, _} =
-               ExAgent.run(ExAgent.new(model: m, tools: [tool()], capabilities: [Observe]), "go",
-                 deps: %{owner: self()}
-               )
+      agent = ExAgent.new(model: m, tools: [%{tool() | max_retries: 0}], capabilities: [Observe])
+
+      assert {:error,
+              %ExAgent.RunError{
+                reason:
+                  {:model_request_failed, %ExAgent.RequestError{reason: :invalid_tool_arguments}},
+                partial: %{request_count: 1}
+              }} = ExAgent.run(agent, "go", deps: %{owner: self()})
 
       assert_receive {:request, 0, _, _}
       refute_receive {:request, 1, _, _}, 0

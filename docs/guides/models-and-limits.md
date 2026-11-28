@@ -210,8 +210,27 @@ Schemas beyond these limits use `strict: false` and retain local validation.
 
 Every tool call must carry a complete JSON object whose only field is
 `"arguments"` and whose value is an object. For a tool with no parameters,
-send `{"arguments": {}}`. A truncated, empty, missing, non-object or null
-envelope rejects the whole batch before any tool runs.
+send `{"arguments": {}}`. A malformed envelope blocks every call in the batch
+before tool hooks, permissions, approvals or execution.
+
+If every call's arguments are a complete object with unique keys and
+ReqLLM reports no argument error, the model can correct the batch. Each
+call receives a notice to resend it as `{"arguments": {...}}`. A function
+batch spends one `max_retries` allowance per distinct tool name. If an
+output tool is present, the batch spends one `output_retries` allowance.
+Incomplete or unparseable JSON, a non-object value or a stock argument
+error rejects the model request immediately. With an exhausted budget or
+in Frame 10/11, a malformed envelope also rejects the request with
+`:invalid_tool_arguments`. A live capability can answer for the failed
+request via `on_model_request_error`. If the failure reaches the caller,
+`RunError.reason` is
+`{:model_request_failed, %ExAgent.RequestError{reason: :invalid_tool_arguments}}`.
+
+History keeps the received object for a shape rejection and replays it as
+received. A correctly enveloped sibling keeps its envelope on replay. The
+per-call codec survives JSON history exports and Frame 3 checkpoints.
+Replay to hosted strict Responses, Anthropic Messages and Gemini was tested
+in loopback. Live verification of these profiles is pending G3.
 
 ExAgent rejects duplicate JSON keys when ReqLLM passes through the original
 argument string. In stock ReqLLM 1.31.0 this holds for buffered OpenAI and

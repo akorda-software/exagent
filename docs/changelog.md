@@ -9,6 +9,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- ReqLLM can correct an invalid tool envelope when every call contains a
+  complete JSON object with unique keys and stock reports no argument error.
+  The whole batch is blocked and each call receives a retry notice. The
+  run uses its existing tool or output retry budget. Frame 3 persists the
+  correction with the original argument shapes. With no correction budget
+  left, or in Frame 10/11, the request fails with `:invalid_tool_arguments`
+  and emits a request exception before `on_model_request_error`. Live
+  capabilities can recover from that failure.
+  [Migration](guides/migration.md#account-for-tool-envelope-retries)
+
 - `:chat_tools_v1` preserves plain thinking in buffered and streamed responses
   and omits it from subsequent requests. Read `Part.Thinking` or
   `:thinking_delta` for display. Ollama, LM Studio and vLLM use stock inline

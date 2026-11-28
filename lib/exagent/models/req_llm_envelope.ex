@@ -1,8 +1,10 @@
 defmodule ExAgent.Models.ReqLLMEnvelope do
   @moduledoc false
+  alias ExAgent.Message.Part.ToolCall
   alias ExAgent.Tool
 
   @codec "exagent.arguments/1"
+  @raw_codec "exagent.raw_arguments/1"
   @annotations ~w(title description default examples deprecated readOnly writeOnly)
   @values ~w(type enum const required minimum maximum exclusiveMinimum exclusiveMaximum multipleOf minLength maxLength pattern format minItems maxItems uniqueItems minContains maxContains minProperties maxProperties)
   @single ~w(additionalProperties items contains propertyNames not if then else)
@@ -10,6 +12,8 @@ defmodule ExAgent.Models.ReqLLMEnvelope do
   @maps ~w(properties patternProperties dependentSchemas)
 
   def codec, do: @codec
+  def raw?(%ToolCall{metadata: %{"arguments_codec" => @raw_codec}}), do: true
+  def raw?(_), do: false
 
   def schema!(schema) do
     schema = normalize!(schema)
@@ -57,28 +61,35 @@ defmodule ExAgent.Models.ReqLLMEnvelope do
   def decode!(call) do
     metadata = ReqLLM.ToolCall.metadata(call)
 
-    # Fragment diagnostics can survive successful stock assembly. Explicit errors
-    # can instead accompany fallback arguments that still satisfy both schemas.
-    if not is_map(metadata) or not is_nil(metadata[:error]) or not is_nil(metadata["error"]),
-      do: fail!(:invalid_tool_arguments)
+    # Stock can attach an error to fallback arguments that otherwise look valid.
+    if not is_map(metadata) or not is_nil(metadata[:error]) or not is_nil(metadata["error"]) or
+         metadata[:invalid_arguments] not in [nil, false] or
+         metadata["invalid_arguments"] not in [nil, false],
+       do: fail!(:invalid_tool_arguments)
 
-    case Tool.JSON.decode_unique(call.function.arguments) do
-      {:ok, %{"arguments" => args} = envelope} when map_size(envelope) == 1 and is_map(args) ->
-        args
-
-      _ ->
-        fail!(:invalid_tool_arguments)
+    with json when is_binary(json) <- call.function.arguments,
+         {:ok, object} when is_map(object) <- Tool.JSON.decode_unique(json) do
+      case object do
+        %{"arguments" => args} when map_size(object) == 1 and is_map(args) -> {args, @codec}
+        _ -> {object, @raw_codec}
+      end
+    else
+      _ -> fail!(:invalid_tool_arguments)
     end
   end
 
-  # The same rule as decode!/1: the history keeps the arguments the model sent,
-  # even when they failed the logical schema or named a tool not offered now.
+  # History replays the received shape, including calls rejected by the gate.
   def encode!(call) do
-    unless call.metadata["arguments_codec"] == @codec,
-      do: fail!({:unsupported, :tool_history_codec})
+    case call.metadata["arguments_codec"] do
+      @codec -> Jason.encode!(%{"arguments" => history_object!(call.args)})
+      @raw_codec -> Jason.encode!(history_object!(call.args))
+      _ -> fail!({:unsupported, :tool_history_codec})
+    end
+  end
 
-    case Tool.JSON.normalize(call.args) do
-      {:ok, args} when is_map(args) -> Jason.encode!(%{"arguments" => call.args})
+  defp history_object!(args) do
+    case Tool.JSON.normalize(args) do
+      {:ok, args} when is_map(args) -> args
       _ -> fail!(:invalid_tool_history)
     end
   end

@@ -132,6 +132,7 @@ defmodule ExAgent.ReqLLMResponsesPhaseTest do
       effect =
         Tool.new(
           name: "effect",
+          max_retries: 0,
           parameters_json_schema: %{"type" => "object"},
           call: fn _, _ -> send(owner, :effect) end
         )

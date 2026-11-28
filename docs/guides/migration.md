@@ -3422,6 +3422,26 @@ To start a new run under the new profile with old text history, use
 `foreign_history: :portable`. New tool approvals bind the provider, model,
 profile and effective endpoint. [Local models and qualification](models-and-limits.md#local-models)
 
+### Account for tool envelope retries
+
+With the ReqLLM tool profiles, a complete JSON object with the wrong
+envelope shape can spend one of the run's existing retries. Function
+batches use `max_retries` on each named tool. Batches containing an output
+tool use `output_retries`. A budget of zero rejects the model request on the
+first malformed envelope. Fatal JSON and stock argument errors also reject
+the request immediately. Live capabilities can recover from a request error.
+`mix exagent.qualify` uses zero retries.
+
+When inspecting or exporting messages, a call marked
+`metadata["arguments_codec"] == "exagent.raw_arguments/1"` carries the
+rejected object exactly as received at the adapter boundary. Preserve the
+marker and retry message when forwarding history. Upgrade readers and
+continuation workers before writing histories that contain the new codec.
+Existing histories remain readable with the new reader. Frame 3 restores
+these histories with the retry budget already spent. Frame 10/11 rejects the
+model request on the first malformed envelope.
+[Argument envelope](models-and-limits.md#tool-argument-envelope)
+
 ### Enable Azure OpenAI and Vertex AI tools
 
 In 3.0, `:auto` selects the Chat Completions or Responses profile for

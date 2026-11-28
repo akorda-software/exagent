@@ -148,12 +148,17 @@ defmodule ExAgent.Models.ReqLLM do
 
   Each tool is declared under a mandatory `{"arguments": {...}}` envelope with
   `additionalProperties: false`, and one backend-only system message explains
-  it. Stock can turn non-object arguments into `{}`; the envelope makes that loss
-  fatal: a non-object, truncated or invalid envelope never executes a
-  tool. The logical schema and the tool name are validated by the core, which
-  returns a correctable `:validation_error`. The history keeps the logical
-  arguments the model sent; continuation and call metadata name the
-  `exagent.arguments/1` codec.
+  it. A complete, unique-key object with the wrong envelope shape blocks the
+  entire batch. The run can return a correction using its existing tool or
+  output retry budget. Unparseable JSON, non-object JSON, observable duplicate
+  keys and explicit stock argument errors fail immediately. The core validates
+  the logical schema and tool name after envelope admission.
+
+  History replays an enveloped call as `exagent.arguments/1`. A call rejected
+  for its envelope shape uses `exagent.raw_arguments/1` in its metadata and
+  replays the original object as received. Both call codecs work with the v5
+  continuation. Persisted Composition and Flow leaves fail immediately on
+  an invalid envelope.
 
   Each response stores a closed, versioned continuation (v5: profile, target,
   mode, effort, routing, codec, metadata and provider reasoning). A response is
@@ -2081,14 +2086,16 @@ defmodule ExAgent.Models.ReqLLM do
         if Backend.ToolCall.builtin?(call) or Backend.ToolCall.provider_native?(call),
           do: fail!({:unsupported, :provider_owned_tool})
 
+        {args, codec} = Envelope.decode!(call)
+
         %Part.ToolCall{
           tool_name: call.function.name,
-          args: Envelope.decode!(call),
+          args: args,
           tool_call_id: call.id,
           metadata:
             Backend.ToolCall.metadata(call)
             |> Continuation.metadata!()
-            |> Map.put("arguments_codec", Envelope.codec())
+            |> Map.put("arguments_codec", codec)
         }
       end)
 

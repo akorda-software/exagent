@@ -432,7 +432,10 @@ defmodule ExAgent.ReqLLMStreamTest do
         )
 
       assert [{:error, %ExAgent.RunError{reason: actual, partial: %{request_count: 1}}}] =
-               ExAgent.run_stream(ExAgent.new(model: m, tools: [tool()]), "go")
+               ExAgent.run_stream(
+                 ExAgent.new(model: m, tools: [%{tool() | max_retries: 0}]),
+                 "go"
+               )
                |> Enum.to_list()
                |> failed_terminal()
 
@@ -877,9 +880,10 @@ defmodule ExAgent.ReqLLMStreamTest do
 
     for {args, finish} <- cases, layout <- [:name, :empty, :full] do
       {url, peer} = scripted([Map.put(reply([call(args)], finish), :layout, layout)])
+      agent = ExAgent.new(model: model(url), tools: [%{tool() | max_retries: 0}])
 
       assert [{:error, %ExAgent.RunError{reason: reason, partial: %{request_count: 1}}}] =
-               ExAgent.run_stream(ExAgent.new(model: model(url), tools: [tool()]), "go")
+               ExAgent.run_stream(agent, "go")
                |> Enum.to_list()
                |> failed_terminal()
 

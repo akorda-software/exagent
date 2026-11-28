@@ -75,6 +75,13 @@ defmodule ExAgent.Continuation.Writer do
          do: Owner.call(pid, {:model_done, run, response_json})
   end
 
+  def model_retry(nil, _, _), do: :ok
+
+  def model_retry(pid, run, response) do
+    with {:ok, response_json} <- Message.checkpoint_response_json(response),
+         do: Owner.call(pid, {:model_retry, run, response_json, response})
+  end
+
   def output_resolution(nil, _, _, _, _), do: :ok
 
   def output_resolution(pid, run, decision, parts, output),
@@ -511,6 +518,9 @@ defmodule ExAgent.Continuation.Writer do
 
   def handle_call({:model_done, run, response_json}, _, s),
     do: Effects.model_done(s, run, response_json)
+
+  def handle_call({:model_retry, run, response_json, response}, _, s),
+    do: Effects.model_retry(s, run, response_json, response)
 
   def handle_call({:batch, run}, _, s),
     do: Effects.batch(s, run)

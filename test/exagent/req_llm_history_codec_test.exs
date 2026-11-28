@@ -287,6 +287,32 @@ defmodule ExAgent.ReqLLMHistoryCodecTest do
     assert Jason.decode!(wire.function.arguments) == %{"arguments" => call().args}
   end
 
+  test "native and portable replay preserve the separate argument codecs after JSON restore" do
+    dest = target(:chat_tools_v1, :openai)
+
+    raw = %{
+      call()
+      | tool_call_id: "raw_1",
+        args: %{"value" => 7},
+        metadata: %{"arguments_codec" => "exagent.raw_arguments/1"}
+    }
+
+    valid = %{call() | args: %{"value" => 8}}
+
+    for {continuation, target, policy} <- [
+          {v5(dest, []), dest, :reject},
+          {v5(dest, []), %{dest | endpoint: nil}, :portable},
+          {nil, dest, :portable}
+        ] do
+      history = saved([raw, valid], continuation)
+      assert [%Message.Request{}, %Message.Response{parts: [^raw, ^valid]} | _] = history
+      projected = HistoryCodec.context!(history, target, policy, %{})
+
+      assert Enum.map(assistant(projected).tool_calls, & &1.function.arguments) ==
+               [~s({"value":7}), ~s({"arguments":{"value":8}})]
+    end
+  end
+
   test "plain Chat thinking survives saved history and is omitted from native and portable requests" do
     dest = target(:chat_tools_v1, :vllm)
     foreign = %{dest | endpoint: "https://other.example/v1"}
