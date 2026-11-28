@@ -239,6 +239,7 @@ defmodule ExAgent.ReqLLMBedrockTest do
     transport =
       ReqTransport.bind(fn req ->
         assert String.ends_with?(req.url.path, "/converse")
+        assert req.url.host == "bedrock-runtime.#{@region}.amazonaws.com"
 
         {req,
          Req.Response.new(
@@ -252,6 +253,7 @@ defmodule ExAgent.ReqLLMBedrockTest do
       Adapter.new(
         model: "amazon_bedrock:amazon.nova-lite-v1:0",
         api_key: "fixture",
+        provider_options: [region: @region],
         http_options: [adapter: transport]
       )
 
@@ -268,6 +270,7 @@ defmodule ExAgent.ReqLLMBedrockTest do
       Adapter.new(
         model: "amazon_bedrock:amazon.nova-lite-v1:0",
         api_key: "fixture",
+        provider_options: [region: @region],
         http_options: [adapter: ReqTransport.bind(fn _ -> flunk("unexpected HTTP") end)]
       )
 

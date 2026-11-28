@@ -39,15 +39,15 @@ defmodule ExAgent.Retention.Subject do
 
   @spec access(Store.scoped(), atom(), String.t(), term()) :: term()
   def access(store, kind, id, action) do
-    {:ok, _, {module, config}, namespace} = Store.scope_parts(store)
-
-    with :ok <- RuntimeIdentity.validate(namespace, id),
+    with {:ok, _, {module, config}, namespace} <- Store.scope_parts(store),
+         :ok <- RuntimeIdentity.validate(namespace, id),
          true <- Code.ensure_loaded?(module) and function_exported?(module, :retention_subject, 3) do
       Store.protect(
         fn -> module.retention_subject(config, {namespace, kind, id}, action) end,
         :load
       )
     else
+      :error -> raise FunctionClauseError, module: __MODULE__, function: :access, arity: 4
       false -> {:error, :unsupported_store_capability}
       {:error, _} = error -> error
     end

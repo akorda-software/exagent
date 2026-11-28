@@ -24,6 +24,7 @@ defmodule ExAgent.FallbackCapabilitiesTest do
     ReqLLM.new(
       model: "amazon_bedrock:amazon.nova-lite-v1:0",
       api_key: "fixture",
+      provider_options: [region: "us-east-1"],
       http_options: [
         adapter: ExAgent.Test.ReqTransport.bind(fn _ -> flunk("unexpected HTTP") end)
       ]

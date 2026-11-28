@@ -2,7 +2,7 @@ defmodule ExAgent.Continuation.Writer.Delegation do
   @moduledoc false
 
   alias ExAgent.{ExecutionScope, Message, Retention}
-  alias ExAgent.Continuation.{Authority, Frame, Outcome, Record, Retry}
+  alias ExAgent.Continuation.{Authority, Deferral, Frame, Outcome, Record, Retry}
 
   alias ExAgent.Continuation.Writer.{Checkpoints, Effects}
   alias ExAgent.Message.Part.ToolReturn
@@ -236,15 +236,20 @@ defmodule ExAgent.Continuation.Writer.Delegation do
 
   defp refusal_reason(_, _, _, _, _, _), do: nil
 
-  defp unresolved_in_run?(execution, %{parent_run_id: nil}), do: Record.unresolved?(execution)
+  defp unresolved_in_run?(execution, %{parent_run_id: nil}),
+    do: Record.unresolved?(execution) or Deferral.count(execution) > 0
 
   defp unresolved_in_run?(execution, run) do
     children = Record.tree_children(execution)
 
+    in_run? = fn effect ->
+      in_subtree?(children, effect["intent"]["payload"]["run_id"], run.run_id)
+    end
+
     Enum.any?(execution["effects"], fn {id, effect} ->
-      Retry.active_uncertain?(execution, id, effect) and
-        in_subtree?(children, effect["intent"]["payload"]["run_id"], run.run_id)
-    end)
+      Retry.active_uncertain?(execution, id, effect) and in_run?.(effect)
+    end) or
+      Enum.any?(Deferral.open(execution), fn {_, effect} -> in_run?.(effect) end)
   end
 
   defp in_subtree?(_, run_id, run_id), do: true

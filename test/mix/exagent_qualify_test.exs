@@ -157,7 +157,47 @@ defmodule ExAgent.QualifyTest do
 
     assert prompt =~ "up to 10 model requests"
     assert prompt =~ url
+    assert prompt =~ "send any configured provider credential to this endpoint"
     assert MCPHTTPServer.journal(server) == []
+  end
+
+  test "rejects an off-loopback HTTP override before asking for consent" do
+    prompt =
+      capture_io(:stderr, fn ->
+        capture_io("n\n", fn ->
+          for url <- [
+                "http://gateway.example/v1",
+                "http://192.0.2.1/v1",
+                "http://[2001:db8::1]/v1"
+              ] do
+            assert_raise Mix.Error, ~r/requires HTTPS outside loopback/, fn ->
+              Qualify.run(["--model", @openai, "--base-url", url])
+            end
+          end
+        end)
+      end)
+
+    assert prompt == ""
+  end
+
+  test "accepts HTTPS and loopback HTTP overrides for consent" do
+    for url <- [
+          "https://gateway.example/v1",
+          "http://LOCALHOST/v1",
+          "http://127.0.0.2/v1",
+          "http://[::1]/v1"
+        ] do
+      prompt =
+        capture_io(:stderr, fn ->
+          capture_io("n\n", fn ->
+            assert_raise Mix.Error, ~r/Qualification declined/, fn ->
+              Qualify.run(["--model", @openai, "--base-url", url])
+            end
+          end)
+        end)
+
+      assert prompt =~ url
+    end
   end
 
   test "requires an explicit model and rejects duplicate switches and URL credentials" do

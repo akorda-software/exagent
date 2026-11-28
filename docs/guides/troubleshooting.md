@@ -135,10 +135,11 @@ mix exagent.qualify --model openai:gpt-4o-mini --base-url http://localhost:8080/
 ```
 
 Confirm the prompt to allow up to ten model requests. `--yes` grants
-the same consent for scripts. Use an endpoint you trust with the configured
-provider credentials. For an unauthenticated gateway that accepts a dummy
-key, give ReqLLM a placeholder for that invocation. The task starts ExAgent
-and its dependencies and sends synthetic prompts with local marker tools.
+the same consent for scripts. When you pass `--base-url`, the prompt names
+the destination for any configured provider credential. Use HTTPS outside
+loopback. For an unauthenticated gateway that accepts a dummy key, give
+ReqLLM a placeholder for that invocation. The task starts ExAgent and its
+dependencies and sends synthetic prompts with local marker tools.
 For Bedrock and Vertex, configure the account and region in ReqLLM and
 leave `--base-url` unset. Stock derives the transport host from those settings.
 

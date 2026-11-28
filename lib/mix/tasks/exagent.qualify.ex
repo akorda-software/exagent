@@ -15,8 +15,8 @@ defmodule Mix.Tasks.Exagent.Qualify do
       mix exagent.qualify --model openai:gpt-4o-mini --base-url http://localhost:8080/v1 --json --yes
 
   The task asks before sending model requests. Use `--yes` to consent without a
-  prompt. Credentials follow ReqLLM's configuration for the selected provider.
-  Point `--base-url` at a gateway you trust with those credentials.
+  prompt. With `--base-url`, the task sends configured provider credentials
+  to that endpoint. Use HTTPS for an endpoint outside loopback.
 
   The report identifies required failures, unsupported cases and optional usage
   evidence. It includes observed HTTP attempts and a conservative estimate at
@@ -77,20 +77,31 @@ defmodule Mix.Tasks.Exagent.Qualify do
       Mix.raise("Usage: mix exagent.qualify --model P:ID [--base-url URL] [--json] [--yes]")
     end
 
-    unless valid_base_url?(opts[:base_url]),
-      do: Mix.raise("--base-url must be an HTTP(S) URL without credentials, query or fragment.")
-
+    validate_base_url!(opts[:base_url])
     opts
   end
 
-  defp valid_base_url?(nil), do: true
+  defp validate_base_url!(nil), do: :ok
 
-  defp valid_base_url?(url) do
-    match?(
+  defp validate_base_url!(url) do
+    case URI.new(url) do
       {:ok, %URI{scheme: scheme, host: host, userinfo: nil, query: nil, fragment: nil}}
-      when scheme in ["http", "https"] and is_binary(host) and host != "",
-      URI.new(url)
-    )
+      when scheme in ["http", "https"] and is_binary(host) and host != "" ->
+        if scheme == "http" and not loopback?(host),
+          do: Mix.raise("--base-url requires HTTPS outside loopback.")
+
+      _ ->
+        Mix.raise("--base-url must be an HTTP(S) URL without credentials, query or fragment.")
+    end
+  end
+
+  defp loopback?(host) do
+    String.downcase(host, :ascii) == "localhost" or
+      case :inet.parse_strict_address(String.to_charlist(host)) do
+        {:ok, {127, _, _, _}} -> true
+        {:ok, {0, 0, 0, 0, 0, 0, 0, 1}} -> true
+        _ -> false
+      end
   end
 
   defp consent!(opts) do
@@ -98,9 +109,15 @@ defmodule Mix.Tasks.Exagent.Qualify do
       %{requests: requests, output_tokens: tokens} = Qualification.limits()
       endpoint = opts[:base_url] || "the configured provider endpoint"
 
+      credential_notice =
+        if opts[:base_url],
+          do: " The task will send any configured provider credential to this endpoint.",
+          else: ""
+
       Mix.shell().error(
         "Send up to #{requests} model requests for #{opts[:model]} to #{endpoint} " <>
-          "with up to #{tokens} output tokens per request? Provider charges may apply. [y/N]"
+          "with up to #{tokens} output tokens per request? Provider charges may apply." <>
+          credential_notice <> " [y/N]"
       )
 
       answer = IO.gets("")

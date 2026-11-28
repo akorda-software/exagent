@@ -11,7 +11,7 @@ qualified for your endpoint.
 |---|---|---|
 | Test a tool, a pause or a restart locally | `ExAgent.new(model: "test")` or a scripted `ExAgent.Models.Test` | Deterministic runtime execution. Use a real endpoint to evaluate prompt quality. |
 | Call tools, stream and return an Ecto struct | `ExAgent.new(model: "anthropic:claude-sonnet-5-5", tools: tools, output: YourSchema)` with the provider key in its environment variable | The profile comes from the catalogue. Verify a tool call, a streamed completion and an extraction against your model before production. |
-| Own credentials or the endpoint (multitenant, gateway) | `ExAgent.Models.ReqLLM.new/1` with `api_key:` and, when needed, `base_url:` and an explicit model map | The instance never reads the environment. |
+| Own credentials or the endpoint (multitenant, gateway) | `ExAgent.Models.ReqLLM.new/1` with `api_key:` and, when needed, `base_url:` and an explicit model map | Pin the destination with the provider's routing options. A Bedrock instance with its own key requires a region. |
 | Extract native structured output | An OpenAI Chat or Responses model, or an Anthropic model whose catalogue declares `json.schema`, with `output_mode: :native` | JSV checks the response locally. Ecto modules also apply their changeset. OpenRouter and Gemini use tool or prompted output. |
 | Extract a JSON map or Ecto struct on a text model | `output_mode: :prompted` | The schema travels as a request instruction. Local validation checks the JSON answer and asks for corrections. |
 
@@ -264,11 +264,12 @@ evidence for all seven cases. Live G3 qualification is pending.
 ### Amazon Bedrock InvokeModel
 
 Claude models with catalogue tool support select `:anthropic_messages_v1`.
-Set `AWS_BEARER_TOKEN_BEDROCK` for the one-line form or pass a Bedrock API key
-as `api_key:` on a `Models.ReqLLM` instance. The region comes from
-`provider_options: [region: region]` or `AWS_REGION`, with `"us-east-1"` as
-the default. The runtime host, region and API model ID bind the history
-and persisted approvals. Use `:tool` or `:prompted` for typed output.
+Set `AWS_BEARER_TOKEN_BEDROCK` for the one-line form. It takes the region
+from `AWS_REGION` and defaults to `"us-east-1"`. When constructing an instance
+with its own Bedrock `api_key:`, pass `provider_options: [region: region]`.
+A missing or invalid region raises `ArgumentError` at construction.
+The runtime host, region and API model ID bind the history and persisted
+approvals. Use `:tool` or `:prompted` for typed output.
 Model-request retry keys are rejected because the stock streaming transport
 omits the retry header.
 
@@ -282,7 +283,8 @@ argument key in both modes. Real endpoint qualification is pending.
 ### Amazon Bedrock Converse
 
 Converse models use `:text_v1`. ExAgent rejects tool requests before
-transport. Stock ReqLLM 1.31.0 merged two calls with distinct IDs
+transport. Instances with their own Bedrock key also require a region.
+Stock ReqLLM 1.31.0 merged two calls with distinct IDs
 and identical arguments on `/model/{modelId}/converse`. It also dropped the
 `server_tool_use` marker from buffered responses and stream chunks. The
 loopback fixture used Claude 3 Haiku and SigV4.

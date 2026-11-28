@@ -962,6 +962,8 @@ endpoint por defecto según las tarifas y límites del catálogo. La falta de
 evidencia deja el coste y las medidas afectados como desconocidos.
 Bedrock y Vertex derivan el host de la cuenta y la región en ReqLLM stock.
 La tarea rechaza un override de URL en esos dos proveedores antes del IO.
+Con `--base-url`, el aviso identifica el destino de cualquier credencial
+configurada. La tarea exige HTTPS fuera de loopback antes del consentimiento.
 [Guía](../guides/troubleshooting.md#qualify-a-model-endpoint)
 
 `model.catalogue` muestra la versión instalada de LLMDB y cuándo se generó su
@@ -1210,7 +1212,7 @@ umbral antes de emitir la alerta. La entrega puede perderse tras un corte.
   - `:gemini_v1`: `:google` (Gemini API, `generateContent`). Sin native: stock solo envía `responseJsonSchema` en la operación `:object`, cuya decodificación une el texto de los thoughts al JSON y lee como stop un prompt bloqueado sin candidatos, justo lo que este perfil rechaza; Gemini usa `:tool`. Ambos modos. Las firmas de pensamiento de las partes thought, texto y function call se guardan por parte en la continuación (`gemini_signature`, con `content_sha256` del texto firmado en thought y texto, nil en una llamada) y se reenvían byte a byte en su propia parte; una parte cuya firma no coincide, o una perdida, → `:invalid_history` antes del IO. Una parte de texto o thought cuyo contenido ya no da ese hash viaja sin firma (un thought sin firma no se reenvía). Los thoughts salen de los reasoning details de stock: uno por parte en buffered (vacíos incluidos) y, en stream, fragmentos consecutivos unidos hasta el fragmento firmado que los cierra; el texto que stock muestra como thinking debe coincidir. `reasoning_effort` solo admite los niveles que llegan sin remapear: los que el catálogo lista para el modelo (`extra.reasoning_options`, entre `minimal|low|medium|high`) o, sin lista, `low|medium|high`. Con `:enabled`, una respuesta cuya primera llamada no viene firmada se rechaza sin efectos (`{:unsupported, :response_part}`): Gemini exige esa firma de vuelta. Las demás llamadas paralelas y las ajenas portables llevan la firma placeholder documentada de stock; los ids de llamada no se reenvían. Solo `finishReason: STOP` autoriza (stock lee como stop una razón ausente o un prompt bloqueado sin candidatos → `:incomplete`). Un tool_choice con nombre viaja como `ANY` + `allowedFunctionNames` (stock mandaría `AUTO` con otra forma) y las penalties rechazan (stock las descarta). Stock borra `additionalProperties` del schema: el sobre local es la única defensa frente a claves extra. Stock guarda en `message_metadata` una copia cruda del turno (`google_tool_history`) que solo usa con server tools; no se persiste. Las partes thought van delante en la respuesta, como las reenvía stock.
   - Azure OpenAI reutiliza `:chat_tools_v1` y `:openai_responses_v1` con la clave o el bearer que admite stock. El destino persistido comprende URL, ID de API, deployment y versión de API explícita. Vertex Gemini y Claude reutilizan `:gemini_v1` y `:anthropic_messages_v1`, con salida `:tool` o `:prompted`. Stock autentica con ADC, la configuración del host o el token de instancia. La continuación conserva proyecto, región e ID de API en `routing` sin credenciales. El override `base_url` y el reintento con clave se rechazan para tools de Vertex porque el transporte stock deriva el host y el stream omite la cabecera de reintento.
   - `:text_v1`: cualquier otro proveedor u `:openai` sin wire, o explícito sobre cualquiera (la ruta de texto 2.x, Google incluido). Texto buffered, sin tools ni stream; su binding es nil.
-  - Bedrock Claude con `tools.enabled` usa `:anthropic_messages_v1` en InvokeModel e InvokeModelWithResponseStream. El perfil fuerza `use_converse: false` y admite la clave Bedrock con la región de instancia o `AWS_REGION` (por defecto `us-east-1`). La continuación vincula el endpoint regional y el ID que recibe la API. El transporte deriva su host y pierde cabeceras de retry en stream, por lo que el perfil rechaza `base_url` y las claves de reintento de petición. Ofrece salida `:tool` o `:prompted`. Stock normaliza las claves duplicadas en ambos modos. Converse queda en `:text_v1` porque stock fusiona llamadas y pierde la distinción de propiedad. [InvokeModel](../guides/models-and-limits.md#amazon-bedrock-invokemodel) · [Converse](../guides/models-and-limits.md#amazon-bedrock-converse)
+  - Bedrock Claude con `tools.enabled` usa `:anthropic_messages_v1` en InvokeModel e InvokeModelWithResponseStream. El perfil fuerza `use_converse: false`. En Bedrock, una instancia con `api_key:` requiere `provider_options: [region: region]` y el constructor valida la región antes del IO. La forma de una línea toma `AWS_REGION` o usa `us-east-1`. La continuación de InvokeModel vincula el endpoint regional y el ID que recibe la API. El transporte deriva su host y pierde cabeceras de retry en stream, por lo que el perfil rechaza `base_url` y las claves de reintento de petición. Ofrece salida `:tool` o `:prompted`. Stock normaliza las claves duplicadas en ambos modos. Converse queda en `:text_v1` porque stock fusiona llamadas y pierde la distinción de propiedad. [InvokeModel](../guides/models-and-limits.md#amazon-bedrock-invokemodel) · [Converse](../guides/models-and-limits.md#amazon-bedrock-converse)
 - `reasoning_mode` (`:disabled | :enabled`, nunca nil):
   - Omitido: `:disabled` si el modelo puede apagarlo (`reasoning.enabled != true`, `effort` con `"none"` y `thinking.disable_supported` en Chat/OpenRouter/Responses, `thinking.disable_supported` en Anthropic) y `:enabled` si no. Un `:disabled` no admitido o `:enabled` en un perfil que no reenvía reasoning → `ArgumentError`.
   - `:disabled` envía el control de apagado del catálogo (`reasoning_effort: none`, el tipo de thinking apagado de Anthropic) sin prometer cero thinking; lo que el proveedor devuelva se conserva. En Chat/OpenRouter exige temperature nil y limita max_tokens a 1..4096 (4096 por defecto); en OpenAI va como `max_completion_tokens` y en OpenRouter como `max_tokens`. Chat rechaza reasoning expuesto.
@@ -2934,8 +2936,9 @@ devuelve el diagnóstico de la matriz y el padre puede continuar.
 Dentro de una hija ya adjunta, el Writer comprueba el recibo `resolve_call`
 del rechazo fatal antes de propagar su causa acotada al padre. Vincula la
 prueba a la llamada y la petición, una vez recogidos los resultados del
-lote. Un efecto incierto conserva `:execution_uncertain` y el diario que
-permite conciliarlo.
+lote. Un efecto incierto o un aplazamiento abierto en el subárbol conserva
+`:execution_uncertain` y el diario para conciliar el efecto o entregar el
+resultado pendiente.
 
 Al guardar el estado de un Fallback, cada selector debe devolver `dump/1`
 y `load/2`. El códec conserva el estado v1 en orden de hojas.
@@ -4311,6 +4314,28 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-28 — Propagación C7 y destinos de modelo (QA-w44)
+
+- C7 propaga el rechazo confirmado antes del despacho cuando el subárbol
+  carece de efectos inciertos y aplazamientos abiertos. Una diferida
+  confirmada acredita que el callable corrió y conserva trabajo pendiente.
+  El padre recibe `:execution_uncertain` y el diario conserva la diferida.
+  Las regresiones de ETS y PostgreSQL cubren efectos sin acuse en otro
+  delegado y en el propio delegado intermedio, y diferidas en la hija
+  rechazada y en una hermana.
+  [Migración](../guides/migration.md#schedule-durable-timer-deferrals)
+- Una instancia Bedrock con clave propia exige una región explícita al
+  construir. Usar el entorno para elegir región permitía redirigir esa
+  clave desde fuera de la instancia. Para reanudar InvokeModel se configura
+  la región registrada. La forma de una línea conserva `AWS_REGION`.
+  [Migración](../guides/migration.md#enable-tools-on-bedrock-claude)
+- `mix exagent.qualify` identifica en el aviso el destino de las
+  credenciales configuradas con `--base-url`. Las URLs HTTP fuera de
+  loopback se rechazan al validar las opciones, también con `--yes`.
+  [Guía](../guides/troubleshooting.md#qualify-a-model-endpoint)
+- El acceso interno de Retention vuelve a dar `FunctionClauseError` para
+  un Store sin ámbito. Las operaciones públicas validan su propia entrada.
 
 ### 2026-11-28 — Esquema PostgreSQL y rechazo confirmado de una tool delegada
 

@@ -73,42 +73,135 @@ defmodule ExAgent.ContinuationTreeTest do
     @tag backend
     test "a child with a rejected call and an unconfirmed write stays uncertain on #{backend}",
          context do
-      owner = self()
-
-      write =
-        Tool.new(
-          name: "child_write",
-          effect: :write,
-          call: fn _, _ ->
-            send(owner, :child_write)
-            Process.exit(self(), :kill)
-          end
-        )
+      write = killed_write(self())
 
       {root, config, _} = refusing_tree(unquote(backend), context.store, [write])
 
-      assert {:error, %ExAgent.RunError{reason: :execution_uncertain}} =
-               ExAgent.run(root, "parent task", continuation: config)
-
-      execution = rejected_child_execution(config)
-      assert Record.unresolved?(execution)
-
-      assert [
-               %{
-                 "state" => "running",
-                 "intent" => %{"payload" => %{"phase" => "dispatch"}},
-                 "outcome" => nil
-               }
-             ] =
-               Enum.filter(
-                 Map.values(execution["effects"]),
-                 &(&1["intent"]["call_id"] == "write")
-               )
-
-      assert_received :child_write
-      refute_received :child_write
-      refute_received :child_deferred
+      assert_unconfirmed_write(root, config)
     end
+
+    for level <- [:root, :nested] do
+      @tag backend
+      test "a sibling delegate's unconfirmed write at #{level} blocks a clean rejection on #{backend}",
+           context do
+        write = killed_write(self())
+        sibling = batch_agent([write], [call(write.name, "write")])
+
+        {root, config, _} =
+          refusing_tree(unquote(backend), context.store, [], fn leaf ->
+            parent = delegating_agent([{"leaf", leaf}, {"sibling", sibling}])
+            if unquote(level) == :root, do: parent, else: delegating_agent([{"child", parent}])
+          end)
+
+        assert_unconfirmed_write(root, config)
+      end
+    end
+
+    @tag backend
+    test "an intermediate delegate's own unconfirmed write blocks a clean rejection on #{backend}",
+         context do
+      write = killed_write(self())
+
+      {root, config, _} =
+        refusing_tree(unquote(backend), context.store, [], fn leaf ->
+          child = delegating_agent([{"leaf", leaf}], [write], [call(write.name, "write")])
+          delegating_agent([{"child", child}])
+        end)
+
+      assert_unconfirmed_write(root, config)
+    end
+
+    @tag backend
+    test "an open deferral in the rejecting child blocks a clean rejection on #{backend}",
+         context do
+      deferred = external_deferral(self())
+      {root, config, _} = refusing_tree(unquote(backend), context.store, [deferred])
+
+      assert_open_deferral(root, config)
+    end
+
+    @tag backend
+    test "an open deferral in a sibling delegate blocks a clean rejection on #{backend}",
+         context do
+      deferred = external_deferral(self())
+      sibling = batch_agent([deferred], [call(deferred.name, "defer")])
+
+      {root, config, _} =
+        refusing_tree(unquote(backend), context.store, [], fn leaf ->
+          delegating_agent([{"leaf", leaf}, {"sibling", sibling}])
+        end)
+
+      assert_open_deferral(root, config)
+    end
+  end
+
+  defp killed_write(owner) do
+    Tool.new(
+      name: "child_write",
+      effect: :write,
+      call: fn _, _ ->
+        send(owner, :child_write)
+        Process.exit(self(), :kill)
+      end
+    )
+  end
+
+  defp external_deferral(owner) do
+    Tool.new(
+      name: "external_job",
+      effect: :write,
+      call: fn _, _ ->
+        send(owner, :external_job_started)
+        {:defer, %{"job" => "1"}}
+      end
+    )
+  end
+
+  defp assert_unconfirmed_write(root, config) do
+    assert {:error, %ExAgent.RunError{reason: :execution_uncertain}} =
+             ExAgent.run(root, "parent task", continuation: config)
+
+    execution = rejected_child_execution(config)
+    assert Record.unresolved?(execution)
+
+    assert [
+             %{
+               "state" => "running",
+               "intent" => %{"payload" => %{"phase" => "dispatch"}},
+               "outcome" => nil
+             }
+           ] =
+             Enum.filter(
+               Map.values(execution["effects"]),
+               &(&1["intent"]["call_id"] == "write")
+             )
+
+    assert_received :child_write
+    refute_received :child_write
+    refute_received :child_deferred
+  end
+
+  defp assert_open_deferral(root, config) do
+    assert {:error, %ExAgent.RunError{reason: :execution_uncertain}} =
+             ExAgent.run(root, "parent task", continuation: config)
+
+    execution = rejected_child_execution(config)
+    refute Record.unresolved?(execution)
+
+    assert [
+             {_,
+              %{
+                "state" => "confirmed",
+                "intent" => %{
+                  "payload" => %{"phase" => "dispatch", "tool_name" => "external_job"}
+                },
+                "outcome" => %{"status" => "deferred", "data" => %{"kind" => "external"}}
+              }}
+           ] = Deferral.open(execution)
+
+    assert_received :external_job_started
+    refute_received :external_job_started
+    refute_received :child_deferred
   end
 
   test "a confirmed unknown child outcome reports uncertainty after the claim is released",
@@ -129,7 +222,7 @@ defmodule ExAgent.ContinuationTreeTest do
     refute_received :child_deferred
   end
 
-  defp refusing_tree(backend, store, sibling_tools) do
+  defp refusing_tree(backend, store, sibling_tools, build_tree \\ &nested_refusing_tree/1) do
     {store, durability, capabilities, reason} =
       case backend do
         :ets ->
@@ -154,24 +247,7 @@ defmodule ExAgent.ContinuationTreeTest do
 
     calls = [call(blocked.name, "refused") | Enum.map(sibling_tools, &call(&1.name, "write"))]
 
-    leaf =
-      ExAgent.new(
-        model: %ExAgent.Models.Test{script: [{:tool_calls, calls}, "leaf done"]},
-        tools: [blocked | sibling_tools],
-        capabilities: capabilities
-      )
-
-    # Exercise propagation past two durable delegation boundaries.
-    root =
-      Enum.reduce(["leaf", "child"], leaf, fn id, child ->
-        delegate = Coordination.delegation_tool(child, name: "delegate", continuation: refs(id))
-        calls = [call(delegate.name, "delegate", %{"prompt" => id})]
-
-        ExAgent.new(
-          model: %ExAgent.Models.Test{script: [{:tool_calls, calls}, "parent done"]},
-          tools: [delegate]
-        )
-      end)
+    leaf = batch_agent([blocked | sibling_tools], calls, capabilities)
 
     config =
       Map.merge(refs("root"), %{
@@ -182,7 +258,32 @@ defmodule ExAgent.ContinuationTreeTest do
         lease_ms: 60_000
       })
 
-    {root, config, reason}
+    {build_tree.(leaf), config, reason}
+  end
+
+  defp nested_refusing_tree(leaf) do
+    child = delegating_agent([{"leaf", leaf}])
+    delegating_agent([{"child", child}])
+  end
+
+  defp delegating_agent(children, tools \\ [], calls \\ []) do
+    {delegates, delegations} =
+      children
+      |> Enum.map(fn {name, child} ->
+        tool = Coordination.delegation_tool(child, name: name, continuation: refs(name))
+        {tool, call(name, name, %{"prompt" => name})}
+      end)
+      |> Enum.unzip()
+
+    batch_agent(delegates ++ tools, delegations ++ calls)
+  end
+
+  defp batch_agent(tools, calls, capabilities \\ []) do
+    ExAgent.new(
+      model: %ExAgent.Models.Test{script: [{:tool_calls, calls}, "done"]},
+      tools: tools,
+      capabilities: capabilities
+    )
   end
 
   defp rejected_child_execution(config) do

@@ -1,6 +1,7 @@
 defmodule ExAgent.Models.ReqLLM.CloudRoute do
   @moduledoc false
 
+  alias ExAgent.Options
   alias ExAgent.Message.Continuation
   alias ReqLLM.Providers.{AmazonBedrock, Azure}
 
@@ -69,12 +70,19 @@ defmodule ExAgent.Models.ReqLLM.CloudRoute do
       System.get_env("AWS_BEARER_TOKEN_BEDROCK")
   end
 
-  def bedrock_invoke_route!(opts, resolved) do
-    region =
-      Keyword.get_lazy(opts, :region, fn -> System.get_env("AWS_REGION") || "us-east-1" end)
+  def validate_bedrock_region!(model, %{provider: :amazon_bedrock}, label) do
+    Options.check!(
+      valid_region?(bedrock_region(model, false)),
+      label,
+      :region,
+      "a Bedrock region in provider_options: [region: ...]"
+    )
+  end
 
-    unless valid_region?(region), do: fail!({:invalid_option, :region})
+  def validate_bedrock_region!(_, _, _), do: :ok
 
+  def bedrock_invoke_route!(model, resolved) do
+    region = bedrock_region!(model)
     api_model_id = api_model(resolved)
     path_segment!(api_model_id, :model)
 
@@ -85,6 +93,22 @@ defmodule ExAgent.Models.ReqLLM.CloudRoute do
       provider_options: [region: region, use_converse: false],
       identity: nil
     }
+  end
+
+  defp bedrock_region!(model) do
+    region = bedrock_region(model, model.credentials == :environment)
+    unless valid_region?(region), do: fail!({:invalid_option, :region})
+    region
+  end
+
+  defp bedrock_region(%{api_key: key, provider_options: opts}, environment?) do
+    Keyword.get_lazy(opts, :region, fn ->
+      cond do
+        is_binary(key) and key != "" -> nil
+        environment? -> System.get_env("AWS_REGION") || "us-east-1"
+        true -> "us-east-1"
+      end
+    end)
   end
 
   # Keep the resolved routing options and their persisted identity together so
@@ -148,6 +172,9 @@ defmodule ExAgent.Models.ReqLLM.CloudRoute do
     {Keyword.merge(opts, project_id: project, region: region),
      %{"project_id" => project, "region" => region, "api_model" => api_model_id}}
   end
+
+  def options!(%{profile: :text_v1} = model, %{provider: :amazon_bedrock}, _),
+    do: {Keyword.put(model.provider_options, :region, bedrock_region!(model)), nil}
 
   def options!(model, _resolved, _url), do: {model.provider_options, nil}
 

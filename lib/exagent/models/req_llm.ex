@@ -48,10 +48,11 @@ defmodule ExAgent.Models.ReqLLM do
   | `:gemini_v1` | `:google` or `:google_vertex` Gemini | yes | no | both |
   | `:text_v1` | any other provider, or `:openai` without wire | buffered text only | no | catalogue default |
 
-  Claude on Bedrock uses InvokeModel with a Bedrock API key and a region from
-  `provider_options: [region: ...]` or `AWS_REGION`. Bedrock Converse stays on
-  `:text_v1` because stock ReqLLM can merge distinct tool calls and discard
-  execution ownership.
+  A Bedrock instance with its own `:api_key` requires
+  `provider_options: [region: ...]`. The one-line form takes the region from
+  `AWS_REGION` and defaults to `us-east-1`. Claude with catalogue tools uses
+  InvokeModel. Bedrock Converse stays on `:text_v1` because stock ReqLLM can
+  merge distinct tool calls and discard execution ownership.
 
   Cerebras resolves to `:text_v1` because stock rewrites constraints
   inside the wrapped argument schema.
@@ -469,6 +470,7 @@ defmodule ExAgent.Models.ReqLLM do
     end
 
     validate_prompt_cache!(model.prompt_cache, resolved)
+    CloudRoute.validate_bedrock_region!(model, resolved, @label)
     model
   end
 
@@ -1084,7 +1086,7 @@ defmodule ExAgent.Models.ReqLLM do
        ) do
     if model.base_url, do: fail!({:unsupported_options, :base_url})
     validate_options!(model, resolved, nil)
-    CloudRoute.bedrock_invoke_route!(model.provider_options, resolved)
+    CloudRoute.bedrock_invoke_route!(model, resolved)
   end
 
   defp request_route!(model, resolved) do
@@ -1591,6 +1593,9 @@ defmodule ExAgent.Models.ReqLLM do
          %{provider: :amazon_bedrock}
        ),
        do: [:region]
+
+  defp allowed_provider_options(%{profile: :text_v1} = model, %{provider: :amazon_bedrock}),
+    do: [:region | allowed_provider_options(model, nil)]
 
   defp allowed_provider_options(%{profile: :openrouter_chat_tools_v1}, _),
     do: [:openrouter_provider, :app_title, :app_referer]

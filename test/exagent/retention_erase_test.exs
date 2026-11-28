@@ -53,6 +53,13 @@ defmodule ExAgent.RetentionEraseTest do
     end
   end
 
+  test "subject access rejects an unscoped store with a function clause error", c do
+    assert %FunctionClauseError{module: Subject, function: :access, arity: 4} =
+             assert_raise(FunctionClauseError, fn ->
+               Subject.access(c.adapter, :agent, @id, :status)
+             end)
+  end
+
   for backend <- [:ets, :inline, :segmented] do
     @tag backend: backend
     if backend != :ets, do: @tag(:postgres)

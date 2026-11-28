@@ -328,6 +328,7 @@ defmodule ExAgent.ReqLLMCloudProvidersTest do
   end
 
   test "Bedrock InvokeModel binds the effective runtime endpoint without credentials" do
+    configure_env("AWS_REGION", "eu-central-1")
     model = adapter(@bedrock, nil)
     endpoint = "https://bedrock-runtime.#{@aws_region}.amazonaws.com/model/#{model_id(@bedrock)}"
     assert {:ok, %{"endpoint" => ^endpoint} = binding} = Model.continuation_binding(model)
@@ -335,6 +336,23 @@ defmodule ExAgent.ReqLLMCloudProvidersTest do
 
     rotated = %{model | api_key: "rotated-test-key"}
     assert {:ok, ^binding} = Model.continuation_binding(rotated)
+
+    environment_model = ExAgent.new(model: @bedrock).model
+    environment_endpoint = String.replace(endpoint, ".#{@aws_region}.", ".eu-central-1.")
+
+    assert {:ok, %{"endpoint" => ^environment_endpoint}} =
+             Model.continuation_binding(environment_model)
+  end
+
+  test "Bedrock rejects a missing or invalid instance region at construction" do
+    configure_env("AWS_REGION", "eu-central-1")
+
+    for spec <- [@bedrock, "amazon_bedrock:amazon.nova-lite-v1:0"],
+        options <- [[], [region: nil], [region: "us-west-2/path"]] do
+      assert_raise ArgumentError, ~r/:region.*provider_options/, fn ->
+        Adapter.new(model: spec, api_key: @token, provider_options: options)
+      end
+    end
   end
 
   test "Bedrock tool preflight rejects unsupported routes and retry keys", %{tls: tls} do

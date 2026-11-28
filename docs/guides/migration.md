@@ -446,9 +446,10 @@ Timers use Store write level 1.
 
 The parent of a durable delegate receives the child's exact bounded rejection
 cause when the journal confirms that the child tool was refused before
-dispatch. Handle `{:store_migration_required, 7}` in `RunError.reason` by
-applying the unified migration or restoring the timer index. Continue to
-reconcile effects reported as `:execution_uncertain`.
+dispatch and the subtree has settled its effects and deferrals. Handle
+`{:store_migration_required, 7}` in `RunError.reason` by applying the unified
+migration or restoring the timer index. For `:execution_uncertain`, inspect
+the journal for effects to reconcile and deferrals that still need a result.
 
 Stop timer writers and settle open waits before rolling back to version 0.
 The downgrade refuses while any enrolled table has pending timers. Let
@@ -3438,8 +3439,11 @@ Vertex tools. [Azure, Vertex and Bedrock](models-and-limits.md#azure-vertex-bedr
 ### Enable tools on Bedrock Claude
 
 `:auto` selects InvokeModel with `:anthropic_messages_v1` for Bedrock Claude
-models that declare tool capability. Configure a Bedrock API key and region.
-New approvals bind the regional runtime and API model ID. Pin
+models that declare tool capability. When constructing a Bedrock instance
+with `api_key:`, pass `provider_options: [region: region]` for InvokeModel
+or Converse. Use the original region for an existing InvokeModel
+continuation. The one-line form reads `AWS_REGION` or defaults to
+`"us-east-1"`. New approvals bind the regional runtime and API model ID. Pin
 `profile: :text_v1` to keep using an existing Bedrock text history. To start
 a run on InvokeModel with that history, set `foreign_history: :portable`.
 [Bedrock setup](models-and-limits.md#amazon-bedrock-invokemodel)

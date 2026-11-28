@@ -16,7 +16,8 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 - Persisted delegation preserves the bounded cause of a child tool rejection
   confirmed before dispatch, including `{:store_migration_required, 7}`.
-  A child with an unconfirmed effect still requires reconciliation.
+  An unconfirmed effect or open deferral in the subtree keeps
+  `:execution_uncertain`. Inspect the journal for the remaining work.
   [Timer migration and error handling](guides/migration.md#schedule-durable-timer-deferrals)
 
 - The generated Phoenix chat, background agent and approvals inbox use
@@ -90,6 +91,8 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   approval and resume on ETS and PostgreSQL. Converse remains on
   `:text_v1` because stock can merge parallel calls and lose execution
   ownership. Live G3 qualification is pending for InvokeModel.
+  Bedrock instances with `api_key:` require `provider_options: [region: region]`.
+  Use the original region when resuming an InvokeModel continuation.
   [Migration](guides/migration.md#enable-tools-on-bedrock-claude)
 
 - Generated PostgreSQL hosts supervise cleanup of expired finite erasure
@@ -119,7 +122,8 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   round trips, streaming, typed output, truncated arguments, cancellation
   and usage with stock ReqLLM. The task asks for consent before model IO
   and reports HTTP attempts and an estimated cost ceiling in text or JSON.
-  Run it in your Mix project after upgrading.
+  The `--base-url` prompt explains that the endpoint receives configured
+  provider credentials. Use HTTPS for overrides outside loopback.
   [Usage](guides/troubleshooting.md#qualify-a-model-endpoint)
 
 - The chat, background agent and approvals generators can load temporary
