@@ -55,4 +55,4 @@ specific invocation must complete.
 For `mix exagent.eval` in CI, follow **Replay an evaluation suite in CI** in
 the guide. Use explicit replay and keep its case and cassette paired. For a
 confirmed, authorized C7 root turn, see **Capture a persisted turn for CI**
-for redaction and `mix exagent.eval.capture`.
+for redaction and `mix exagent.eval.capture` (candidate).

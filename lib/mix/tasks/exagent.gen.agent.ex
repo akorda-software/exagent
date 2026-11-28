@@ -2,11 +2,11 @@ if Code.ensure_loaded?(Igniter) do
   defmodule Mix.Tasks.Exagent.Gen.Agent do
     use Igniter.Mix.Task
     @shortdoc "Generate a background agent with tests and an offline Eval"
-    @moduledoc stability: :candidate
+    @moduledoc stability: :stable
     @moduledoc """
     Generate a host-owned agent, tools, tests and a replayable Eval.
 
-    **Stability — Candidate.**
+    **Stability — Stable.**
 
         mix exagent.gen.agent Billing.Refunds --yes
 
@@ -15,6 +15,9 @@ if Code.ensure_loaded?(Igniter) do
     to select a configured PostgreSQL Repo when the host has more than one.
     Use `--no-durable` to generate the agent, unit test and Eval alone.
     """
+
+    @switches [durable: [:boolean, :keep], repo: [:string, :keep]]
+    @moduledoc mix_switches: @switches
 
     @impl Mix.Task
     def run(argv),
@@ -29,7 +32,7 @@ if Code.ensure_loaded?(Igniter) do
         group: :exagent,
         positional: [:name],
         example: "mix exagent.gen.agent Billing.Refunds",
-        schema: [durable: [:boolean, :keep], repo: [:string, :keep]]
+        schema: @switches
       }
     end
 
@@ -51,11 +54,11 @@ if Code.ensure_loaded?(Igniter) do
 else
   defmodule Mix.Tasks.Exagent.Gen.Agent do
     use Mix.Task
-    @moduledoc stability: :candidate
+    @moduledoc stability: :stable
     @moduledoc """
     Generate a background agent using the Igniter archive or dependency.
 
-    **Stability — Candidate.**
+    **Stability — Stable.**
     """
 
     @impl true

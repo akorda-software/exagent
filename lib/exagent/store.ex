@@ -598,8 +598,10 @@ defmodule ExAgent.Store do
     end
   end
 
-  @doc stability: :candidate
-  @doc "Return the effective namespace of a scoped Store."
+  @doc """
+  Return the effective namespace of a Store scoped with a non-nil namespace
+  by `scoped/2`. An unscoped Store or `nil` raises `FunctionClauseError`.
+  """
   @spec namespace(scoped()) :: String.t()
   def namespace(%Scope{namespace: namespace}), do: namespace
 

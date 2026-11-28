@@ -1,9 +1,9 @@
 defmodule ExAgent.Eval.Case do
-  @moduledoc stability: :candidate
+  @moduledoc stability: :stable
   @moduledoc """
   One evaluation case: a name, the input and what to expect.
 
-  **Stability — Candidate.**
+  **Stability — Stable.**
   """
 
   alias ExAgent.{Continuation, Options, Result, RunError}
@@ -23,6 +23,7 @@ defmodule ExAgent.Eval.Case do
           run_opts: keyword()
         }
 
+  @typedoc stability: :candidate
   @type source ::
           Result.t()
           | RunError.t()
@@ -32,6 +33,7 @@ defmodule ExAgent.Eval.Case do
           | Continuation.run_details()
           | Online.sample()
 
+  @typedoc stability: :candidate
   @type redactor :: (:input | :expected | :output, term() -> {:ok, term()} | :drop)
 
   @run_statuses [:succeeded, :failed, :cancelled]
@@ -40,13 +42,15 @@ defmodule ExAgent.Eval.Case do
   @sources [:run, :continuation, :online]
   @format "exagent.eval_case"
   @map_fields ~w(format version name input expected case_version metadata captured)
+  @new_options [:expected, :metadata, :run_opts, :version]
 
+  @doc validated_options: {@new_options, []}, candidate_variants: [:scenario]
   @doc """
   Build a case. Options: `:expected` (what evaluators compare against),
   `:metadata` (any map, for custom evaluators) and `:run_opts` (merged into the
   run options for this case, for example `deps:`). Unknown or duplicate
   options raise `ArgumentError`. An agent target takes an `ExAgent` prompt.
-  Pass an `ExAgent.Eval.Scenario` for a scripted conversation.
+  Pass a candidate `ExAgent.Eval.Scenario` for a scripted conversation.
   A function target defines its own input type.
 
   Supply a non-secret `:version` when case data or configuration contains
@@ -56,7 +60,7 @@ defmodule ExAgent.Eval.Case do
   """
   @spec new(String.t(), term(), keyword()) :: t()
   def new(name, input, opts \\ []) when is_binary(name) do
-    Options.validate!(opts, "Eval.Case", [:expected, :metadata, :run_opts, :version])
+    Options.validate!(opts, "Eval.Case", @new_options)
 
     %__MODULE__{
       name: name,
@@ -161,6 +165,7 @@ defmodule ExAgent.Eval.Case do
 
   defp decode_metadata(_, _), do: {:error, :invalid_case}
 
+  @doc stability: :candidate
   @doc """
   Build a regression case from a settled agent terminal without running the agent.
 

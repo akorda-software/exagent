@@ -1,8 +1,6 @@
 defmodule ExAgent.Tool do
   @moduledoc stability: :stable
   @moduledoc candidate_fields: [
-               :effect,
-               :reconcile,
                :reservation_cents,
                :max_heap_bytes,
                :mcp_input
@@ -45,12 +43,14 @@ defmodule ExAgent.Tool do
 
   ## Execution controls
 
-  The `:effect`, `:reconcile`, `:reservation_cents` and `:max_heap_bytes` controls are candidate, as is the `:mcp_input` field that MCP July clients set.
+  The `:reservation_cents` and `:max_heap_bytes` controls are candidate, as is
+  the `:mcp_input` field that MCP July clients set.
 
   `:effect` defaults to `:write`. Declare `:read` for a tool that only
   queries data. An authorized continuation recovery can repeat an uncertain
-  read. A write can declare `reconcile: fn key -> ... end` to look up its
-  original result through `ExAgent.Continuation.reconcile_tool/4`. The
+  read. A context-aware write can declare `reconcile: fn key -> ... end` to
+  look up its original result through `ExAgent.Continuation.reconcile_tool/4`.
+  The callback defaults to `nil`; arities one and two are accepted. The
   lookup must be read-only and receives the original `RunContext.idempotency_key`.
   Effect controls are part of the continuation fingerprint and private to the host.
 
@@ -109,7 +109,7 @@ defmodule ExAgent.Tool do
   @typedoc "A JSON-portable success value that is neither a tuple nor the atom `:error`."
   @type value :: nil | boolean() | number() | String.t() | atom() | list() | map()
 
-  @typedoc candidate_variants: [:unknown_with_usage, :timer_deferral]
+  @typedoc candidate_variants: [:timer_deferral]
   @typedoc """
   What a tool callback returns. The contract is closed: any other shape is an
   invalid result, never a success.
@@ -123,7 +123,7 @@ defmodule ExAgent.Tool do
   | `{:retry, message}`, `raise ExAgent.ModelRetry` | `:validation_error` | `message`, as an error | continues while `max_retries` consecutive retries remain |
   | `{:error, reason}` | `:failed` | the fixed notice "The tool failed." | fails with `{:tool_execution_failed, name, reason}` |
   | `{:unknown, reason}`, an unconfirmed `{:error, reason}`, an exception, throw, exit or timeout | `:unknown` | the fixed notice "The tool did not return a confirmed result." | fails; the host reconciles the effect |
-  | `{:unknown, reason, %Usage{}}` (candidate) | `:unknown` | the same fixed notice | retains the usage report and still requires reconciliation |
+  | `{:unknown, reason, %Usage{}}` | `:unknown` | the same fixed notice | retains the usage report and still requires reconciliation |
   | any other tuple, a bare `:error`, a returned `%ExAgent.ModelRetry{}` (alone or in `{:error, _}`), a non-UTF-8 or non-binary message | `:unknown` | the same fixed notice | fails with `{:invalid_tool_result, name, :unsupported_return}` |
   | a value that is not JSON-portable, with no declared result schema | `:unknown` | the same fixed notice | fails with `{:invalid_tool_result, name, errors}` |
   | `{:defer, meta}`, `{:defer, meta, kind: :external \\| :input}` | `:deferred` | nothing until a result is supplied | pauses with a durable `:continuation`; otherwise `:unknown` and fails with `{:deferral_unsupported, name}` |
@@ -171,10 +171,8 @@ defmodule ExAgent.Tool do
 
   @type callback :: (ExAgent.RunContext.t(), map() -> result()) | (map() -> result())
 
-  @typedoc stability: :candidate
   @type effect :: :read | :write
 
-  @typedoc stability: :candidate
   @typedoc """
   A read-only lookup of a context-aware write's recorded result by its key.
   A confirmed outcome uses the status and JSON data of
@@ -361,7 +359,7 @@ defmodule ExAgent.Tool do
                   max_retries timeout concurrency max_heap_bytes)a
 
   @doc validated_options: {@new_options, []},
-       candidate_options: [:effect, :reconcile, :reservation_cents, :max_heap_bytes]
+       candidate_options: [:reservation_cents, :max_heap_bytes]
   @doc """
   Build a tool by hand from a keyword list of its public fields. Unknown or duplicate
   options, a name that is neither nil nor a non-empty string and invalid

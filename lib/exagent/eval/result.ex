@@ -1,5 +1,6 @@
 defmodule ExAgent.Eval.Result do
-  @moduledoc stability: :candidate
+  @moduledoc stability: :stable,
+             candidate_fields: [:turn_count, :incomplete_turn, :simulation]
   @moduledoc """
   One run of one case. `scores` holds `%{name, score, passed, reason}` per
   evaluator (`score` and `passed` are `nil` when it skipped). A grading
@@ -25,15 +26,15 @@ defmodule ExAgent.Eval.Result do
   report success as `:succeeded`. Absent or unrecognized statuses give `nil`.
   An evaluator can pass a run whose status is `:paused`.
 
-  **Stability — Candidate.**
+  **Stability — Stable.**
 
-  A conversation scenario adds `turn_count`, the number of user turns
+  The candidate scenario fields include `turn_count`, the number of user turns
   attempted. Its counts cover the entire conversation. Resuming a turn
   replaces its paused accounting with the cumulative result.
   If an attempt exits during a turn, `incomplete_turn` is true and the
   available counts cover previously finished turns. The total cost is unknown.
 
-  A simulated scenario also records `simulation` with `stop` and `usage`.
+  A simulated scenario also records the candidate `simulation` field with `stop` and `usage`.
   The stop is `:condition_met`, `:max_turns`, `:paused`, `:failed` or
   `:interrupted`. The usage uses the same qualified shape as `grading`
   below and counts only the simulated user. It is `nil` if the simulator

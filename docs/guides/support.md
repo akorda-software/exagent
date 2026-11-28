@@ -29,15 +29,29 @@ callback was exercised during a rolling deploy and with Oban Lifeline on a
 live provider request. Provider coverage follows the named profiles and the
 capability limits below. [Upgrade guide](migration.md#check-the-api-stability-tier)
 
-The ExAgent calls emitted by 3.0's `mix exagent.install`, `mix exagent.gen.live`,
-`mix exagent.gen.agent` and `mix exagent.gen.approvals` remain compatible
-throughout 3.x. A change that would break generated code requires a
-deprecation cycle or a rewrite provided by
-`mix exagent.upgrade`. The generator contract test checks the exact set of
-candidate calls in the generated apps, host tests and Eval suite.
-`Server.regenerate/2`, `Server.regeneration_target/1`, `Eval.Case.new/3` and
-`Eval.equals/0` are covered by this guarantee. Calls exercised in the source
-repository's regression suite follow the stability tier of their API.
+The stable installation path includes `--chat`, `--model`, `--auth`,
+`--no-auth` and `--scope` on `mix exagent.install`, all three generators and
+`mix exagent.catalog.lock`. The ExAgent calls emitted by the 3.0 generators
+remain compatible throughout 3.x. A breaking change to generated code requires
+a deprecation cycle or a rewrite provided by `mix exagent.upgrade`. The
+goldens check the generated application, host tests and Eval suite against
+the stable manifest, including `Server.regenerate/2`,
+`Server.regeneration_target/1`, `Eval.Case.new/3` and `Eval.equals/0`.
+
+The offline testing path covers `ExAgent.Case`, `ExAgent.Testing`,
+`ExAgent.Fixture`, core Eval cases, evaluators, results, reports and suites,
+and `mix exagent.eval`. The case, cassette and report formats are versioned.
+`Tools.deftool/3` supports `effect:` with a default of `:write`.
+Use `Tool.new/1` to declare a write tool's read-only `reconcile:` callback.
+An uncertain tool return can preserve reported usage. The callable receives
+`RunContext.call_ref` and the idempotency key from its first dispatch.
+
+`:catalog` is stable for starting a Server, deciding an approval and defining
+a `Jobs.Durable` worker. An `ExAgent.Catalog` can be the first argument to
+`ExAgent.resume/3` or `resume_stream/3`. The catalogue must supply the saved agent
+definition and bindings for the pending revision.
+`Catalog.cast/1` recognizes a catalogue from a callback. `Store.namespace/1`
+returns the effective namespace of a scoped Store.
 
 `ExAgent.Migration.up/1`, `down/1`, `current_version/0` and
 `migrated_version/1` are stable. The unified PostgreSQL version sequence is
@@ -48,11 +62,12 @@ in 4.0. [PostgreSQL upgrade](migration.md#upgrade-postgresql-and-roll-out-a-stor
 
 | Stable surface | Candidate functions, options, fields and variants |
 |---|---|
-| Tools and context | `Tool.new/1` with `:effect`, `:reconcile`, `:reservation_cents` or `:max_heap_bytes`. The uncertain tool return with usage, `RunContext.call_ref`, identity from the first dispatch, and `Continuation.ApprovalRequest.call_ref`. Classifier guard variants in `Capability` and CodeMode's `RunError.confirmed_program_steps`. |
+| Tools and context | `Tool.new/1` with `:reservation_cents` or `:max_heap_bytes` and `Continuation.ApprovalRequest.call_ref`. Classifier guard variants in `Capability` and CodeMode's `RunError.confirmed_program_steps`. |
+| Testing and Eval | `Eval.judge/1`, `Eval.calibration/3`, `Eval.Case.from_run/2`, `Eval.Suite.capture/1`, `Eval.Suite.labels/0`, scenarios, simulator output, workflow-specific evaluator options and the durable-child `:delegate` stub. |
 | Models, messages and usage | `ModelProfile.reasoning_binding` and `file_references`, `Message.Part.User.file_reference/4`, `Message.Response.citations` and the `citations/1` accessors on `Message.Response` and `Result`. `Message.Usage.units` and `with_estimated_cost/2`. |
 | Limits and spending | Per-call `:usage_limits`, the agent's `:spend_budget` integration and its run errors, including `{:usage_limit_exceeded, :budget_cents, {:retry_after_ms, wait}}`. The shared account's threshold options, attribution labels and Telemetry events are candidate. |
 | Permissions and steering | Argument predicates under `:rules`, `Permissions.decide/3` and `match_rule/3`, and `permission_rule` on approvals and events. `Server.steer_run/3` and `:on_steering`. |
-| Catalogue and reconciliation | Catalogue entries for candidate workflows and handoff policy bindings. `:catalog` when starting a Server, deciding, reviewing with Judge, reconciling a model response or retrying an effect. A catalogue as the first argument of `ExAgent.resume/3` or `resume_stream/3`. Read and model-preflight variants of `retry_effect/4`. `Jobs.Durable.definition/1`, `delivery_queue/2` and the worker's `:catalog` option. |
+| Catalogue and reconciliation | Catalogue entries for candidate workflows and handoff policy bindings. `:catalog` for Judge, model reconciliation and effect retries. Read and model-preflight variants of `retry_effect/4`. `Jobs.Durable.definition/1` and `delivery_queue/2`. |
 | Continuation reads | The `:timeline` option on `Continuation.get/3`. |
 | Chat and recovery | Child and Job `:activities`, the scheduled follow-up row, and the input and timer variants of a deferred call and its Chat summary. `:call_ref` and `:wake_at` on deferred calls and summaries. Frame3 `:delegation_path` on inbox items, Chat deferrals and events, and in the authorization target. Recovery's `:follow_ups` startup option and sweep field, and the `:wake_timer` and `:deliver_follow_up` authorizer actions. `:cancel_follow_ups` in `Server.abort/2`. |
 | Erasure, Store, memory and diagnostics | Erasure's `:eval` option and `:follow_ups` receipt field. Inventory entries for fork families, scheduled follow-ups, input and timer deferrals. `Store.agent_key_in_namespace?/2`, `Store.retention_subject/3`, `Memory.erase_scope/2` and `Store.Postgres.check_recovery_schema/1`. Doctor's catalogue, model lifecycle and recovery checks. |
@@ -63,7 +78,7 @@ in 4.0. [PostgreSQL upgrade](migration.md#upgrade-postgresql-and-roll-out-a-stor
 | Capability | Configuration | Boundary |
 |---|---|---|
 | Tool permission by argument | `Permissions.new!/1` with `args:` rules | Text globs and candidate `:command`, `:url` and `:path` comparators apply to validated arguments in run, stream, MCP Server and C7. A persisted rule can resume on a compatible worker. [Argument rules](tools-and-output.md#match-permissions-against-tool-arguments) |
-| Durable agent definition lock | `Catalog.fingerprint/1`, `mix exagent.catalog.lock` and Doctor `--check-catalog-lock` | The fingerprint is stable. The Mix lock task and Doctor switch are candidate. The generated chat parks delivery when a protected definition stays unavailable. [Migration](migration.md#lock-durable-agent-definitions-before-deployment) |
+| Durable agent definition lock | Stable `Catalog.fingerprint/1`, `mix exagent.catalog.lock` and Doctor `--check-catalog-lock` | The generated chat parks delivery when a protected definition stays unavailable. [Migration](migration.md#lock-durable-agent-definitions-before-deployment) |
 | Retry a conversation turn | `idempotency_key:` on `Server.send_message/3` or `Server.steer/3` and `Server.receipt/3` | Chat and Jobs notices share the receipt window. Admission and lookup have a configurable caller timeout. Recovery after a Server restart requires C7 and a retained atomic Store. Unified migration 1 includes Store SQL 5. [Receipt example](runtime-and-events.md#recover-a-turn-admission-after-losing-the-reply) · [Migration](migration.md#postgresql-turn-admission-receipts) |
 | Cancel a specific turn | `Server.turns/2` and `Server.abort_run/3` with the reserved `run_id` | Lists queued, active, paused and blocked turns without content. C7 keeps a queued cancellation in the keyed receipt through its expiry. A confirmed finish retains its terminal. Cancellation with only model requests unconfirmed preserves accepted history. Reconciliation of a blocked cancellation emits the settled event. [Cancellation](runtime-and-events.md#cancel-and-checkpoint) |
 | Stop a conversation owner | `Conversations.stop/3` | The acknowledgement covers the owner exit and cancellation of queued work with live keys. An unconfirmed stop can leave an admitted receipt. Check the key after reopening. [Lifecycle](runtime-and-events.md#start-a-conversation) |
@@ -110,11 +125,11 @@ in 4.0. [PostgreSQL upgrade](migration.md#upgrade-postgresql-and-roll-out-a-stor
 | Final answer checks and reviewers | `output_validators:`, `ExAgent.Judge` | Retries share `:output_retries`. A pure, versioned validator chain can certify a durable Flow branch's veto. [Output validators](tools-and-output.md#check-the-final-answer) |
 | Blocking guardrails | `ExAgent.Guardrail` via `:capabilities` | Live runs and root agent continuations support input, stream windows, validated output and both function-tool stages. Withheld tool returns keep effect receipts. Root C7 certifies stream vetoes, tool checks and final delivery. Composition and Flow support both tool stages. [Guardrails](tools-and-output.md#stop-a-run-with-a-guardrail) |
 | Consulting a stronger model | `ExAgent.Tool.Advisor` | Text transcript only; the advisor has no tools. |
-| Measuring agent quality | `ExAgent.Eval` with `Eval.Report.compare/2` and `Eval.calibration/3` | Baseline gates require comparable case pairs with evidence and exclude attempts with grading errors. `grading_coverage` counts attempts with emitted grades. [Testing guide](testing.md#compare-runs-when-the-suite-changes) |
+| Measuring agent quality | `ExAgent.Eval` with `Eval.Report.compare/2` and candidate `Eval.calibration/3` | Baseline gates require comparable case pairs with evidence and exclude attempts with grading errors. `grading_coverage` counts attempts with emitted grades. [Testing guide](testing.md#compare-runs-when-the-suite-changes) |
 | Sampled production evaluation | `Eval.Online.offer/3` with an optional `Jobs.Durable` grading backend | Offers confirmed run, Server, Session and C7 terminals to a bounded queue. Content is off by default. C7 uses an authorized source Store. Durable grading binds the evaluator version and reuses its export reservation across deadline changes. Versioned results and OTLP dispatch share the evaluation ID. The callback acknowledges dispatch with `:ok`. [Online evaluation](testing.md#sample-confirmed-terminals) |
 | Testing application tools | `ExAgent.Fixture` with `:tool_stubs`, `ExAgent.Testing.with_tool_stubs/2` | Strict per-run substitutes for tools and named output functions, including delegated children, streams and durable workflows. [Testing guide](testing.md#replay-with-tool-substitutes) |
-| Production regression cases | `Eval.Case.from_run/2` and `ExAgent.Case` | Project a settled agent terminal with an explicit redactor. Use TestModel scripts, strict tool substitutes and cassettes in CI. Assertions cover tools, output, qualified usage and cost, and events. [Testing guide](testing.md#turn-a-production-failure-into-a-ci-case) |
-| Exact stream replay | `ExAgent.Fixture` or Eval `:fixtures` with `:stream_events` | V3 matches by path, fingerprint and local ordinal. Opt in to bounded normalized events before the validated terminal. Readers also accept v1 and v2. [Testing guide](testing.md#record-and-replay-a-stream) |
+| Production regression cases | Candidate `Eval.Case.from_run/2` and stable `ExAgent.Case` | Project a settled agent terminal with an explicit redactor. Use TestModel scripts, strict tool substitutes and cassettes in CI. Assertions cover tools, output, qualified usage and cost, and events. [Testing guide](testing.md#turn-a-production-failure-into-a-ci-case) |
+| Exact stream replay | `ExAgent.Fixture` or Eval `:fixtures` with `:stream_events` | Cassette v1 matches by path, fingerprint and local ordinal. Opt in to bounded normalized events before the validated terminal. [Testing guide](testing.md#record-and-replay-a-stream) |
 | Multi-turn conversation evals | `Eval.Scenario` with scripted C7 review or `Eval.Simulator` for model-driven users | Repeats score the whole trajectory. JSON v4 keeps turn metadata and separate simulator usage. [Script a conversation](testing.md#script-a-conversation) · [Simulate the user](testing.md#simulate-the-user) |
 | Repeat and tool argument scoring | `Eval.Report`, `mix exagent.eval --min-pass-all` and `Eval.tool_arguments/1` | Case and suite pass@k and pass^k, replay gating and per-field credit. [Eval testing](testing.md#measure-quality-with-evals) |
 | Long-term memory | `ExAgent.Memory.tool/2`, `capability/2` and `preload/3` with ETS or Postgres | Tool reads by default. The preload byte limit covers the whole block. Use a read-only tool for operator guidance. Durable Composition and Flow support tool reads. [Memory](memory.md) |

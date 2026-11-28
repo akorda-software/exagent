@@ -8,7 +8,7 @@ description: >
 
 # Build a conversation with approval
 
-In Phoenix with PostgreSQL, install the candidate starter using
+In Phoenix with PostgreSQL, install the starter using
 `mix igniter.install exagent --chat --yes`, apply the generated migrations,
 then run the generated tests. The default model is `test`. Follow
 `docs/guides/getting-started.md#generate-a-phoenix-chat` from the ExAgent

@@ -36,11 +36,13 @@ project location configured by UsageRules.
   run.
 - Use the stable `Chat` and `Chat.Reader` view contract with the authorized
   Server. Correlate lost admissions with the original key and request ID.
-  Re-project authorized flat forms with `Chat.InputForm.present/2` before
+  For candidate MCP input pauses, re-project authorized flat forms with
+  `Chat.InputForm.present/2` before
   submitting an answer. See `docs/guides/support.md#api-stability`.
 - Use the exact v1 `:continuation` from the decision or supplied result to
-  resume an agent, Server, Flow or Composition. The decision replaces the
-  pause reference. Keep the new reference with any queued delivery. To migrate
+  resume an agent, Server, `Flow` (candidate) or `Composition` (candidate).
+  The decision replaces the pause reference. Keep the new reference with any
+  queued delivery. To migrate
   a reference that contains only `:id`, `:record_id` and `:revision`, recover
   the full reference for that authorized revision. Verify the original
   decision before resuming a queued delivery.
@@ -51,7 +53,7 @@ project location configured by UsageRules.
 - On `{:error, %ExAgent.RunError{partial: partial}}`, inspect the recorded tool
   outcomes and reconcile any uncertain external effect before retrying. Enforce tool
   permissions in the host with `ExAgent.Permissions`.
-- Use `Permissions.new!/1` with `default: :deny` and argument predicates such
+- Use `Permissions.new!/1` with `default: :deny` and candidate `args:` predicates such
   as `{:command, ["git", "status"]}`, `{:url, "https://api.example.test/v1"}`
   or `{:path, "/srv/reports"}`. Validate flags and execute argv directly in
   the tool. Enforce URL redirects and filesystem symlink containment in
@@ -60,14 +62,14 @@ project location configured by UsageRules.
   schema yields a validated map. A complete reply with invalid structured
   data yields a confirmed `:tool_error`. Reconcile a lost acknowledgement.
   Use `docs/guides/mcp.md` for transports and persisted bindings.
-- Declare transfers with `Handoff.new/1` in the agent's `:handoffs` option.
+- Declare transfers with `Handoff.new/1` (candidate) in the agent's `:handoffs` option.
   Resume a persisted transfer with the saved catalogue. See
   `docs/guides/coordination.md`.
-- Use `Sandbox.tools/2` with a host-selected backend and scope. Review
+- Use `Sandbox.tools/2` (candidate) with a host-selected backend and scope. Review
   execution tools through the ordinary approval flow. See
   `docs/guides/tools-and-output.md`.
 - Offer confirmed terminals to `Eval.Online`. Set `:grading_backend`
-  for durable Jobs and bind the effective version in `Eval.Online.Durable`.
+  for durable Jobs and bind the effective version in `Eval.Online.Durable` (candidate).
   For C7 receipt offers, configure the authorized source Store. See
   `docs/guides/testing.md`.
 - Match `:server_request_cancelled` to the original run and request IDs.
@@ -77,7 +79,7 @@ project location configured by UsageRules.
   `Server.receipt/3` with the original key after reopening.
 - For PostgreSQL, pin both versions in the stable `ExAgent.Migration`
   calls in the host's Ecto migration. Published versions keep their DDL.
-  On an existing host, run `mix exagent.upgrade --yes` and then
+  On an existing host, run `mix exagent.upgrade --yes` (candidate) and then
   `mix ecto.migrate`. The task pins rollback to the previous unified version
   in the selected Repo's migration files (0 for 2.x). Unified version 1
   includes C7 run headers, keyed turn receipts, segmented snapshots, the

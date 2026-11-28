@@ -16,7 +16,7 @@ approval across restarts. Start with one function call; every other layer is opt
 - One loop for buffered and streamed runs, with usage limits and per-tool permissions.
 - Supervised conversations with versioned events for LiveView.
 - Persisted approvals that never repeat an unconfirmed effect.
-- Delegation, shared-state sessions and durable workflows.
+- Delegation, shared-state sessions and durable workflows (candidate).
 - Agent Skills, MCP tools, `:telemetry` and optional OpenTelemetry.
 - Recorded model fixtures and `mix exagent.eval` gates for evaluations in CI.
 - Stock ReqLLM with qualified profiles for OpenAI, Anthropic, OpenRouter and

@@ -2,11 +2,11 @@ if Code.ensure_loaded?(Igniter) do
   defmodule Mix.Tasks.Exagent.Gen.Approvals do
     use Igniter.Mix.Task
     @shortdoc "Generate a host-owned Phoenix inbox for durable reviews"
-    @moduledoc stability: :candidate
+    @moduledoc stability: :stable
     @moduledoc """
     Generate a reviewer inbox with an authenticated Phoenix chat installation.
 
-    **Stability — Candidate.**
+    **Stability — Stable.**
 
         mix exagent.gen.approvals --yes
 
@@ -43,11 +43,11 @@ if Code.ensure_loaded?(Igniter) do
 else
   defmodule Mix.Tasks.Exagent.Gen.Approvals do
     use Mix.Task
-    @moduledoc stability: :candidate
+    @moduledoc stability: :stable
     @moduledoc """
     Generate a Phoenix reviewer inbox using the Igniter archive or dependency.
 
-    **Stability — Candidate.**
+    **Stability — Stable.**
     """
 
     @impl true

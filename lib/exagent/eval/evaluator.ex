@@ -1,9 +1,9 @@
 defmodule ExAgent.Eval.Evaluator do
-  @moduledoc stability: :candidate
+  @moduledoc stability: :stable
   @moduledoc """
   A named scoring function; build one with `ExAgent.Eval.evaluator/3`.
 
-  **Stability — Candidate.**
+  **Stability — Stable.**
   """
 
   defstruct [:name, :fun, :model, :version, threshold: 1.0]

@@ -59,6 +59,8 @@ HTTP pool. The following stdio example uses a saved MCP lock and the
 host's endpoint and principal references. Select a tool from
 `Client.tools/1` and set the local approval flag on the imported tool.
 
+**Candidate API.** The example uses the pinned catalogue option.
+
 ```elixir
 alias ExAgent.MCP.Client
 

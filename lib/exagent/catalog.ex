@@ -156,8 +156,11 @@ defmodule ExAgent.Catalog do
 
   def new(_), do: Options.invalid!("Catalog.new", :entries, "a list of versioned definitions")
 
-  @doc stability: :candidate
-  @doc "Recognize a catalogue in a host callback and return it as an opaque catalogue."
+  @doc """
+  Return `{:ok, catalogue}` when a host callback returns a catalogue and
+  `:error` for other terms. Use `resolve/2` to check its saved definition
+  and bindings.
+  """
   @spec cast(term()) :: {:ok, t()} | :error
   def cast(%__MODULE__{} = catalog), do: {:ok, catalog}
   def cast(_), do: :error

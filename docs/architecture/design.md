@@ -175,9 +175,13 @@ compatibilidad abarca también la semántica y los formatos documentados.
 Las llamadas que emiten `mix exagent.install`, `mix exagent.gen.live`,
 `mix exagent.gen.agent` y `mix exagent.gen.approvals` en 3.0 se mantienen
 compatibles en 3.x. Una ruptura requiere un ciclo de
-deprecación o una reescritura por `mix exagent.upgrade`. La prueba de las
-goldens comprueba las llamadas contra el manifiesto y enumera las
-excepciones de API candidata cubiertas por esta garantía.
+deprecación o una reescritura por `mix exagent.upgrade`. Las goldens verifican
+que todas las llamadas emitidas son estables, incluido el código de las
+pruebas y la suite Eval. `usage_rules_stability_test.exs` comprueba las
+referencias a módulos, funciones, macros y tareas de Mix de
+`usage-rules.md` y las skills. Las referencias candidatas llevan
+`(candidate)` junto a su nombre. Los ejemplos de código que las usan
+identifican la extensión con **Candidate API.** encima del bloque.
 
 | Superficie | Estable | Candidata |
 |---|---|---|
@@ -185,22 +189,34 @@ excepciones de API candidata cubiertas por esta garantía.
 | Mensajes | `Message`, `Message.Request`, `Message.Response`, `Message.Usage`, `Message.Part`, `Message.Part.JobNotice`, `Message.Part.Retry`, `Message.Part.System`, `Message.Part.Text`, `Message.Part.Thinking`, `Message.Part.ToolCall`, `Message.Part.ToolReturn`, `Message.Part.User`. El historial y su códec JSON son portables y versionados. | `Message.Citation`, `Message.Citation.Range`, `Message.Part.User.file_reference/4`, `Message.Response.citations/1`, `Message.Usage.with_estimated_cost/2`, `Message.Usage.service_tier/1` |
 | Modelos y cuotas | `Model`, `ModelProfile`, `ModelSettings`, `ModelRequestParameters`, `Models.ReqLLM`, `Models.Fallback`, `Models.Test`, `RateLimiter`, `RateLimiter.Adapter`, `RateLimiter.Postgres`. Los perfiles ReqLLM tienen la cobertura indicada en la [guía de modelos](../guides/models-and-limits.md). | Opciones `:service_tier`, TTL de OpenAI y `:reasoning_summary` de Responses |
 | Presupuesto compartido | `UsageLimits.Budget`, `UsageLimits.Budget.Adapter`, `UsageLimits.Budget.ETS`, `UsageLimits.Budget.Postgres` | `UsageLimits.WrapUp` |
-| Tools y extensiones | `Tool`, `Tools`, `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest`, `Guardrail` | `Judge`, `Judge.Approval`, `Permissions.decide/3`, `Permissions.match_rule/3`, `Tool.Advisor`, `Tool.CodeMode`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore`, `Tool.ResultStore.ETS`, `Tool.ResultStore.Postgres`, `Tools.deftool/3` |
+| Tools y extensiones | `Tool`, `Tools` (incluido `Tools.deftool/3`), `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest`, `Guardrail` | `Judge`, `Judge.Approval`, `Permissions.decide/3`, `Permissions.match_rule/3`, `Tool.Advisor`, `Tool.CodeMode`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore`, `Tool.ResultStore.ETS`, `Tool.ResultStore.Postgres` |
 | Clasificación | — | `Verdict`, `Classifier`, `Classifier.Error`, `Classifier.NxServing`, `Classifier.ReqLLM`, `Classifier.Result` |
 | Media | — | `Media`, `Media.Error`, `Media.Images`, `Media.OCR`, `Media.Speech`, `Media.Transcription` |
 | Embeddings y rerank | — | `Embeddings`, `Embeddings.Embedding`, `Embeddings.Reranking`, `Embeddings.Error` |
-| Runtime y eventos | `Server`, `Server.Snapshot`, `AgentSupervisor`, `Conversations`, `Conversations.Registry`, `Runtime`, `PubSub`, `PubSub.Local`, `PubSub.None`, `PubSub.Phoenix`, `Event`, `Telemetry` | `Steering`, `Server.steer_run/3`, `Conversations.fork/3`, `Conversations.discard_fork/2`, `Server.regenerate/2`, `Server.regeneration_target/2`, eventos `:child_run_stopped` y `:job_started` |
+| Runtime y eventos | `Server`, `Server.Snapshot`, `Server.regenerate/2`, `Server.regeneration_target/2`, `AgentSupervisor`, `Conversations`, `Conversations.Registry`, `Runtime`, `PubSub`, `PubSub.Local`, `PubSub.None`, `PubSub.Phoenix`, `Event`, `Telemetry` | `Steering`, `Server.steer_run/3`, `Conversations.fork/3`, `Conversations.discard_fork/2`, eventos `:child_run_stopped` y `:job_started` |
 | Chat y transportes | `Chat`, `Chat.Reader`, `Chat.InputForm` | `Chat.SSE`, `Chat.AISDK`, `Chat.AGUI`, `Chat.AGUI.Input` |
 | Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy`, `Session.TurnPolicy.Initiative`, `Session.TurnPolicy.RoundRobin`, `Session.TurnPolicy.SupervisorPolicy`, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
-| Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`, `Jobs.Durable.recovery/2`, `Catalog`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Continuation.adopt/4`, `Continuation.census/2`, `Continuation.reconcile_tool/4`, `Retention`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Store.ContractCase`, `Store.agent_key_in_namespace?/2`, `Store.retention_subject/3`, `Store.Postgres.check_recovery_schema/1`, `Jobs.Durable.definition/1`, `Jobs.Durable.delivery_queue/2`, `Catalog.cast/1`, `Store.namespace/1` |
+| Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Store.namespace/1`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`, `Jobs.Durable.recovery/2`, `Catalog`, `Catalog.cast/1`, `Continuation.DeferredCall`, `Continuation.Recovery`, `Continuation.Recovery.Policy`, `Continuation.adopt/4`, `Continuation.census/2`, `Continuation.reconcile_tool/4`, `Retention`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Store.ContractCase`, `Store.agent_key_in_namespace?/2`, `Store.retention_subject/3`, `Store.Postgres.check_recovery_schema/1`, `Jobs.Durable.definition/1`, `Jobs.Durable.delivery_queue/2` |
 | Contexto | `Memory`, `Memory.ETS`, `Memory.Postgres`, `Skill`, `Skills`, `Skills.Gate`, `Skills.Restore` | `Memory.erase_scope/2`, `Compaction`, `Compaction.Summary`, `Compaction.Memo`, `Compaction.ClearToolResults`, `Plan`, `Workspace`, `Workspace.Backend`, `Workspace.Directory`, `Workspace.Memory`, `Workspace.Results`, `Workspace.Scratch` |
 | MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `MCP.Client.Tasks`, `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory`, `MCP.OAuth`, `:mrtr_approval`, `{:input, responses}`, `:mcp_input_required`, `supply_result/4`, `MCP.Client.snapshot/1`, `MCP.Snapshot` de supply_result |
-| Pruebas y evaluación | `Eval.Online` con su cola local | `Case`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Online.Durable`, `Eval.Report`, `Eval.Result`, `Eval.Scenario`, `Eval.Suite`, `Fixture`, `Testing`, `Eval.Simulator`, `Eval.Capture` |
+| Pruebas y evaluación | `Case`, `Testing`, `Fixture`, `Eval`, `Eval.Case`, `Eval.Evaluator`, `Eval.Report`, `Eval.Result`, `Eval.Suite`, `Eval.Online` con su cola local | `Eval.calibration/3`, `Eval.judge/1`, `Eval.Case.from_run/2`, `Eval.Suite.capture/1`, `Eval.Suite.labels/0`, `Eval.Online.Durable`, `Eval.Scenario`, `Eval.Simulator`, `Eval.Capture` |
 | Observabilidad | `Observability.BoundedProcessor`, `Observability.OpenTelemetry` | `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
-| Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval`, `mix exagent.catalog.lock`, `mix exagent.mcp.lock`, `mix exagent.eval.capture`, `mix exagent.gen.agent`, `mix exagent.gen.approvals`, `mix exagent.qualify`, opciones `--chat`, `--model`, `--auth` y `--scope` de la tarea de instalación |
+| Tareas de Mix | `mix exagent.doctor`, `mix exagent.install` con `--chat`, `--model`, `--auth`, `--no-auth` y `--scope`, `mix exagent.gen.live`, `mix exagent.gen.agent`, `mix exagent.gen.approvals`, `mix exagent.eval`, `mix exagent.catalog.lock` | `mix exagent.mcp.lock`, `mix exagent.eval.capture`, `mix exagent.qualify` |
 | Paquetes del checkout | — | `KinoExAgent`, `ExAgentAsh`, `mix exagent_ash.install` |
 | Evolución del Store | `Migration` | `Store.format_level/1`, `Store.finalize_format/2`, `mix exagent.upgrade` |
 | Seguimientos programados | — | `Tool.FollowUp`, `Jobs.Durable.FollowUps` |
+
+La configuración de efectos estable incluye `:effect` en `Tools.deftool/3`
+y `:effect` y `:reconcile` en `Tool.new/1`. El contexto del callable conserva
+`:call_ref` y la clave de idempotencia desde el primer despacho. El retorno
+incierto conserva el uso disponible y exige reconciliación.
+
+El catálogo de agentes es estable en `Server.start_link/1`,
+`Server.decide/4`, `Continuation.decide/4` y `use Jobs.Durable`, y como
+primer argumento de `ExAgent.resume/3` y `ExAgent.resume_stream/3`. Las
+operaciones resuelven la ligadura exacta de una revisión. La regeneración
+del chat cubre ambas aridades de `Server.regeneration_target/2`, la admisión
+en la rama y el error `:fork_limit`.
 
 Variantes candidatas dentro de contratos estables:
 
@@ -212,15 +228,14 @@ Variantes candidatas dentro de contratos estables:
 
 | Contrato | Parte candidata |
 |---|---|
-| Tool y contexto | Los campos y opciones de `Tool` `effect`, `reconcile`, `reservation_cents` y `max_heap_bytes`, y el campo `mcp_input` del cliente MCP de julio. El retorno incierto con uso, `RunContext.call_ref` y la clave del primer despacho. |
+| Tool y contexto | Los campos y opciones de `Tool` `reservation_cents` y `max_heap_bytes`, y el campo `mcp_input` del cliente MCP de julio. El `:call_ref` proyectado en solicitudes de aprobación y llamadas diferidas conserva su nivel candidato. |
+| Evaluación | El uso de escenarios como entrada, sus campos en resultados e informes, la opción `:step` de los evaluadores de tools y el sustituto `:delegate` de `Testing` para un hijo durable. |
 | Modelos y mensajes | `ModelProfile.reasoning_binding` y `file_references`, `Message.Response.citations` y `Message.Usage.units`. La continuación de un terminal de solo narración en Responses sigue pendiente de evidencia. |
 | Doctor | `--base-url`, `--service-tier` y el aviso `model.service_tier_retirement` para la retirada de niveles de servicio. |
 | Límites y gasto | Los overrides `:usage_limits` por llamada en el núcleo y Server. La integración `:spend_budget` en el agente, sus variantes de error de run y los eventos bajo `[:exagent, :usage_limits, :budget]` son candidatos. También lo son `:thresholds` en los adaptadores y la atribución `:labels` en la reserva y el recibo. |
 | Permisos | `args:` bajo `:rules`, con globs y comparadores `:command`, `:url` y `:path`. También `permission_rule` en la aprobación y su evento. Las reglas por nombre y `Permissions.decide/2` son estables. |
 
-| Catálogo y C7 | `:catalog` en `Server.start_link/1`, decisiones, Judge, conciliación de modelo, retry y `use Jobs.Durable`. Incluye el catálogo posicional de `ExAgent.resume/3` y `resume_stream/3`, las proyecciones y diagnósticos del binding y las variantes del retry de lectura o preflight de modelo. Las entradas de workflows y referencias de handoff conservan el nivel de esas integraciones. |
-
-| Catálogo y C7 | `:catalog` en `Server.start_link/1`, decisiones, Judge, conciliación de modelo, retry y `use Jobs.Durable`. Incluye el catálogo posicional de `ExAgent.resume/3` y `resume_stream/3`, las proyecciones y diagnósticos del binding y las variantes del retry de lectura o preflight de modelo. |
+| Catálogo y C7 | `:catalog` en Judge, conciliación de modelo y retry de efectos, las proyecciones y diagnósticos del binding y las variantes del retry de lectura o preflight de modelo. Las entradas de workflows y referencias de handoff conservan el nivel de esas integraciones. |
 | Inspector C7 | Opción `:timeline` y proyección del mismo nombre en `Continuation.get/3`, incluida la ruta de delegación y las filas de pausas de hijos Frame3. |
 | Pausas de delegados C7 | `:delegation_path` en solicitudes, autorizaciones y recibos, la extensión `:delegated_continuation_pause` en eventos y la correlación de la interrupción AG-UI con la actividad del hijo. |
 | Resultados diferidos C7 | La variante `:supplied_result_retention` de `Continuation.supply_result/4` identifica excesos de retención que dejan la solicitud pendiente. |
@@ -4238,6 +4253,33 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-27 — Estabilidad del recorrido de adopción (Q3)
+
+- **Decisión.** Las tres tareas de generación, las opciones de instalación
+  para Phoenix, el lock de catálogo, la regeneración, las herramientas de
+  pruebas y el contrato de efectos y catálogo que usa el host quedan bajo
+  SemVer para 3.x. Los formatos de caso, cassette e informe de Eval conservan
+  la versión 1. `deftool/3` fija sus controles actuales, incluido `:effect`;
+  el callable de conciliación se declara en `Tool.new/1`.
+- **Límites.** La captura de terminales, la evaluación con un juez, la
+  calibración y los escenarios conservan el nivel candidato. Los callbacks
+  de captura, las salidas de simulación y las opciones de workflow en
+  evaluadores siguen ese nivel. Las rutas de hijo del inspector y la bandeja
+  y los formularios MCP conservan sus variantes candidatas.
+- **Impacto.** El cambio establece la garantía sobre las firmas, opciones,
+  defaults y errores existentes. Las aplicaciones siguen con el mismo código
+  y datos. Las goldens verifican cero llamadas candidatas. Las reglas y
+  skills identifican explícitamente las extensiones que conservan ese nivel.
+- **Evidencia.** F1.4 ejercitó un chat generado con Luna y Haiku y `gen-live`
+  y QA-w40 ejecutaron el chat, Jobs y la bandeja sobre PostgreSQL y Oban.
+  La ronda 1 de Q6 cubrió adopción desde el TAR y un oráculo de conciliación.
+  G3-w28 rescató la entrega Oban con Lifeline. La ola 31 cualificó el
+  prefijo bifurcado con dos proveedores. La regeneración generada se
+  verifica en el host offline. Q7 ejercitó `Catalog.cast/1` y
+  `Store.namespace/1` desde las plantillas actualizadas. G3 del recorrido
+  final queda abierto en el
+  [roadmap](../development/roadmap.md#fase-g--puertas-de-publicación-30).
 
 ### 2026-11-27 — Dialyzer y calidad del host Phoenix (ola 42, Q7)
 

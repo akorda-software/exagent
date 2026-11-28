@@ -49,6 +49,7 @@ defmodule ExAgent.Tools do
 
   @deftool_options [:effect, :requires_deferral]
 
+  @doc "Import the tool definition macros and generate the module's `tools/0`."
   defmacro __using__(_opts) do
     quote do
       import ExAgent.Tools, only: [deftool: 2, deftool: 3, tool_plain: 2]
@@ -60,12 +61,13 @@ defmodule ExAgent.Tools do
   @doc "Define a tool that receives the `RunContext` as its first argument."
   defmacro deftool(head, do: body), do: define_context_tool(head, [], body)
 
-  @doc stability: :candidate
   @doc validated_options: {@deftool_options, []}
   @doc """
   Define a context-aware tool with execution controls. Pass `effect: :read`
   for a read-only tool or `effect: :write` (the default) for a write.
   Pass `requires_deferral: true` for a tool that needs an inbox for its result.
+  The flag defaults to `false`. Unknown, repeated or invalid controls raise
+  `ArgumentError` when the host tool module compiles.
   """
   defmacro deftool(head, opts, do: body), do: define_context_tool(head, opts, body)
 

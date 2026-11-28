@@ -1,9 +1,9 @@
 defmodule ExAgent.Case do
-  @moduledoc stability: :candidate
+  @moduledoc stability: :stable
   @moduledoc """
   ExUnit assertions for deterministic agent tests.
 
-  **Stability — Candidate.**
+  **Stability — Stable.**
 
   Use this module in a test case with the same options as `ExUnit.Case`, or
   import its helpers into an existing test module. See the

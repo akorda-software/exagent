@@ -83,7 +83,7 @@ defmodule ExAgent do
   @agent_required [:model]
   @resume_required [:continuation]
   @agent_candidate_options [:context_overflow, :handoffs, :observability, :spend_budget]
-  @run_candidate_options [:fixture, :observability, :on_input, :on_steering, :usage_limits]
+  @run_candidate_options [:observability, :on_input, :on_steering, :usage_limits]
   # -------------------------------------------------------------------------
   # Construction
   # -------------------------------------------------------------------------
@@ -423,12 +423,10 @@ defmodule ExAgent do
     ExAgent.RunStream.resume(Config.definition!(agent), reference, opts)
   end
 
-  @doc validated_options: {Config, @resume_required},
-       candidate_options: @run_candidate_options,
-       candidate_variants: [:catalog]
+  @doc validated_options: {Config, @resume_required}, candidate_options: @run_candidate_options
   @doc """
   Resume a persisted approval from an explicitly supplied trusted agent and configuration.
-  The candidate catalogue variant takes an `ExAgent.Catalog` and a runtime `:continuation`
+  The catalogue variant takes an `ExAgent.Catalog` and a runtime `:continuation`
   configuration with the Store, ID and lease settings. The exact saved
   definition, policy and model references select the agent and model codec.
   An absent version gives `{:definition_unavailable, ref}`.
@@ -632,13 +630,11 @@ defmodule ExAgent do
     ExAgent.RunStream.new(Config.definition!(agent), prompt, opts)
   end
 
-  @doc validated_options: {Config, @resume_required},
-       candidate_options: @run_candidate_options,
-       candidate_variants: [:catalog]
+  @doc validated_options: {Config, @resume_required}, candidate_options: @run_candidate_options
   @doc """
   Open a new lazy stream for a persisted continuation. The earlier paused
   stream stays terminal. Accepts the options of `resume/3`, including
-  the candidate `:usage_limits` and catalogue variant. Options are checked
+  the catalogue variant and the candidate `:usage_limits` option. Options are checked
   at construction as in `run_stream/3`.
   Use the same v1 reference as `resume/3`. Reference and readiness failures
   are emitted as `{:error, %ExAgent.RunError{}}`.

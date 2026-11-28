@@ -1,10 +1,10 @@
 defmodule ExAgent.Eval do
-  @moduledoc stability: :candidate
+  @moduledoc stability: :stable
   @moduledoc """
   Measure an agent on a set of cases: run each case, score the result with
   evaluators and summarize pass rate, latency, usage and cost.
 
-  **Stability — Candidate.**
+  **Stability — Stable.**
 
       cases = [
         ExAgent.Eval.Case.new("refund", "Refund order 7", expected: "refunded"),
@@ -15,8 +15,7 @@ defmodule ExAgent.Eval do
         ExAgent.Eval.run(agent, cases,
           evaluators: [
             ExAgent.Eval.contains(),
-            ExAgent.Eval.tool_called("lookup_order"),
-            ExAgent.Eval.judge(model: reviewer, criteria: "Polite and accurate.")
+            ExAgent.Eval.tool_called("lookup_order")
           ],
           concurrency: 4,
           repeat: 3
@@ -36,7 +35,7 @@ defmodule ExAgent.Eval do
   `fn input, run_opts -> ExAgent.run(...) end` returning `{:ok, result}` or
   `{:error, reason}`, for agents that need per-case setup.
 
-  For a multi-turn agent target, use an `ExAgent.Eval.Scenario` as the case
+  For a multi-turn agent target, use a candidate `ExAgent.Eval.Scenario` as the case
   input. One attempt covers the whole conversation under the same timeout. The
   final turn provides `:result` and `:output`. Evaluators can inspect each
   turn in `:trajectory`, and `tool_called/2` counts calls across all turns.
@@ -50,8 +49,9 @@ defmodule ExAgent.Eval do
   finish. This records a grading error and fails at every threshold.
   A result passes an evaluator when its score is at least the
   evaluator's threshold (default `1.0`, so a boolean must be `true`). Build one
-  with `evaluator/3` or use the built-ins: `equals/1`, `contains/1`,
-  `matches/2`, `tool_called/2`, `tool_arguments/1` and `judge/1`. A case whose run fails, raises or
+  with `evaluator/3` or use the built-ins `equals/1`, `contains/1`,
+  `matches/2`, `tool_called/2` and `tool_arguments/1`. Model-based `judge/1`
+  is candidate. A case whose run fails, raises or
   times out gets no scores and does not pass. An evaluator that raises
   records a grading error. An attempt passes when it has at least one
   emitted grade and every check passes or skips. Coverage of emitted
@@ -67,7 +67,7 @@ defmodule ExAgent.Eval do
   `judge/1` reports its reviewer's runs. Build a model-calling evaluator with
   `evaluator/3`'s `:model` option, so that a score without usage, an
   exception or a timeout leaves its grading unknown instead of none.
-  `calibration/3` measures an evaluator against human labels.
+  The candidate `calibration/3` measures an evaluator against human labels.
   """
 
   alias ExAgent.Eval.{
@@ -93,6 +93,7 @@ defmodule ExAgent.Eval do
   @max_timeout_ms 4_294_967_295
 
   @typedoc "What evaluators receive for one run of one case."
+  @typedoc candidate_fields: [:trajectory, :simulation]
   @type outcome :: %{
           required(:case) => Case.t(),
           required(:output) => term(),
@@ -184,8 +185,19 @@ defmodule ExAgent.Eval do
     evaluator
   end
 
+  @run_options [
+    :evaluators,
+    :concurrency,
+    :timeout,
+    :evaluator_timeout,
+    :repeat,
+    :fixtures,
+    :run_opts
+  ]
+  @doc validated_options: {@run_options, []}, candidate_variants: [:scenario]
   @doc """
-  Run every case and score it.
+  Run every case and score it. Passing a scripted or simulated scenario as
+  a case's input is candidate.
 
   Options:
 
@@ -232,15 +244,7 @@ defmodule ExAgent.Eval do
   """
   @spec run(ExAgent.t() | (term(), keyword() -> term()), [Case.t()], keyword()) :: Report.t()
   def run(target, cases, opts \\ []) do
-    validate_options!(opts, "Eval.run", [
-      :evaluators,
-      :concurrency,
-      :timeout,
-      :evaluator_timeout,
-      :repeat,
-      :fixtures,
-      :run_opts
-    ])
+    validate_options!(opts, "Eval.run", @run_options)
 
     evaluators = Keyword.get(opts, :evaluators, [])
     concurrency = positive!(opts, :concurrency, 4)
@@ -338,6 +342,7 @@ defmodule ExAgent.Eval do
     _ -> MapSet.new()
   end
 
+  @doc stability: :candidate
   @doc """
   Compare an evaluator's verdicts in `report` with human labels, to measure
   how far its grading can be trusted.
@@ -1063,6 +1068,7 @@ defmodule ExAgent.Eval do
     ])
   end
 
+  @doc candidate_options: [:step]
   @doc """
   Counts calls to `name` emitted by the model, including calls with malformed
   arguments or failed execution. If an `:args` filter is supplied, only calls
@@ -1078,7 +1084,7 @@ defmodule ExAgent.Eval do
   or no `:times`, at least one call must match. Use `:name` to label the score.
   Unknown or duplicate options raise `ArgumentError` at construction.
   By default this evaluator counts the target's `:new_messages`. A Composition
-  or Flow requires an explicit step. Pass `step: "id"` to count calls in the
+  or Flow requires an explicit step. Pass the candidate `step: "id"` to count calls in the
   retained `:messages` of that direct step or branch, including history from
   before a resume. A declared step that never started has an empty history.
   A function target using this option must supply a `:steps` list with exactly
@@ -1170,6 +1176,7 @@ defmodule ExAgent.Eval do
 
   defp partial_call_count(_, _, reason), do: {:error, reason}
 
+  @doc candidate_options: [:step]
   @doc """
   Score the application's observed tool arguments against
   `case.metadata["expected_tool_calls"]`.
@@ -1187,7 +1194,7 @@ defmodule ExAgent.Eval do
   result for each field without including its value.
 
   Options are `:name` (default `"tool_arguments"`), `:threshold` (default
-  `1.0`) and `:step` for a workflow. The step uses the same evidence as
+  `1.0`) and the candidate `:step` option for a workflow. The step uses the same evidence as
   `tool_called/2`. Omitted response parts and argument-free Online
   observations provide insufficient evidence and produce a grading error.
   """
@@ -1333,6 +1340,7 @@ defmodule ExAgent.Eval do
     messages
   end
 
+  @doc stability: :candidate
   @doc """
   A reviewer model grades the answer against `:criteria` and replies PASS or
   FAIL with a reason.

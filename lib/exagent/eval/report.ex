@@ -1,9 +1,9 @@
 defmodule ExAgent.Eval.Report do
-  @moduledoc stability: :candidate
+  @moduledoc stability: :stable
   @moduledoc """
   The results of `ExAgent.Eval.run/3` and their summary.
 
-  **Stability — Candidate.**
+  **Stability — Stable.**
 
   `summary` holds `runs`, `passed`, `pass_rate`, `errors`, per-evaluator
   `evaluators` (mean, pass rate and number of scores per name), per-case
@@ -60,7 +60,7 @@ defmodule ExAgent.Eval.Report do
   `known_cost_cents`. It is `nil` when no attempt has grading usage, and it
   is not part of the target's totals above.
 
-  `summary.simulation` sums the simulated users' usage in the same shape.
+  The candidate `summary.simulation` sums the simulated users' usage in the same shape.
   Each simulated attempt also retains its stop reason in `Result.simulation`.
 
   `summary.warnings` lists `{:judge_same_model, evaluator}` for each
@@ -89,6 +89,7 @@ defmodule ExAgent.Eval.Report do
             created_at: nil,
             imported: false
 
+  @doc candidate_variants: [:scenario, :simulation]
   @doc """
   Project an evaluation report to its versioned JSON representation
   (`"format": "exagent.eval_report"`).
@@ -109,6 +110,7 @@ defmodule ExAgent.Eval.Report do
   @spec to_map(%__MODULE__{}, keyword()) :: {:ok, map()} | {:error, :invalid_report}
   defdelegate to_map(report, opts \\ []), to: ExAgent.Eval.ReportJSON
 
+  @doc candidate_variants: [:scenario, :simulation]
   @doc """
   Load a versioned report, recalculating its summary. Reading is strict: an
   unknown key or value is `{:error, :invalid_report}` and another version is

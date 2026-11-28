@@ -68,8 +68,7 @@ deftool order_status(ctx, id :: String.t()), effect: :read do
 end
 ```
 
-The candidate `deftool/3` options also let you declare
-`requires_deferral: true` when the tool needs a durable inbox.
+Set `requires_deferral: true` in `deftool/3` when the tool needs a durable inbox.
 [Deferral requirements](durability-and-approvals.md#defer-a-tool-call)
 
 For a tool with a manually defined schema, supply the same option to

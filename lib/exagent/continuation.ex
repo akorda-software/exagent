@@ -638,8 +638,7 @@ defmodule ExAgent.Continuation do
   @doc validated_options: [
          approval: {@approval_options, @actor},
          id: {@id_options, @binding_required}
-       ],
-       candidate_options: [:catalog]
+       ]
   @doc """
   Persist a reviewer decision without executing IO on behalf of the agent.
 
@@ -647,8 +646,8 @@ defmodule ExAgent.Continuation do
   `{:approve, args: map}` (an edit), `:deny`, `{:deny, message: text}` or
   `:cancel`. Options are `:actor` and `:authorize` (required), `:tool` (the
   `ExAgent.Tool` the model was offered, required to edit without a catalogue),
-  the candidate `:catalog` and `:diagnostics`. A catalogue validates the stored definition and
-  tool before a fresh decision and supplies the tool for an edit.
+  `:catalog` and `:diagnostics`. A catalogue validates the stored definition
+  and tool before a fresh decision and supplies the tool for an edit.
 
     * An edit must use a tool with the request's name and schema fingerprint
       (`{:error, :tool_mismatch}`) and arguments that pass its validation, JSON

@@ -12,7 +12,7 @@ From the ExAgent dependency root, read `docs/guides/coordination.md`.
 Use a Session for several participants sharing one state and turn policy.
 Use `ExAgent.Coordination.delegation_tool/2` for an agent that calls a
 specialist as a tool. Read the guide for model-directed `ExAgent.Handoff`
-and for durable Flow and Composition.
+(candidate) and for durable `Flow` (candidate) and `Composition` (candidate).
 
 ## Drive a turn
 

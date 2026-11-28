@@ -2,20 +2,12 @@ defmodule ExAgent.InstallTest do
   use ExUnit.Case, async: true
   import Igniter.Test
 
+  alias ExAgent.Test.APIContract
+
   @fixtures Path.expand("../fixtures", __DIR__)
   @skeleton Path.join(@fixtures, "phx_skeleton")
   @manifest Path.expand("../../priv/api-stability.exs", __DIR__)
-  @template_candidates [
-    # Branch the closed history for regeneration and edited prompts.
-    {ExAgent.Server, :regenerate, 2},
-    {ExAgent.Server, :regeneration_target, 1},
-    # The background starter ships a discoverable cassette-backed Eval suite.
-    {ExAgent.Eval, :equals, 0},
-    {ExAgent.Eval.Case, :new, 3},
-    # Resolve callback values and the effective Store namespace through their owners.
-    {ExAgent.Catalog, :cast, 1},
-    {ExAgent.Store, :namespace, 1}
-  ]
+  @template_candidates []
 
   # Igniter.Test matches globs against absolute paths. Load the virtual files
   # explicitly so projects inside hidden CI work directories behave identically.
@@ -107,7 +99,7 @@ defmodule ExAgent.InstallTest do
     end
   end
 
-  test "3.0 host generators emit only stable or guaranteed template calls" do
+  test "3.0 host generators emit only stable ExAgent calls" do
     stable_calls = stable_calls()
 
     sources =
@@ -745,18 +737,16 @@ defmodule ExAgent.InstallTest do
 
   defp stable_calls do
     {manifest, _} = Code.eval_file(@manifest)
-
-    for {module, metadata} <- manifest[:modules],
-        {kind, name, _, details} <- metadata[:api] || [],
-        kind in [:function, :macro],
-        details[:stability] == :stable,
-        arity <- details[:arities],
-        into: MapSet.new(),
-        do: {module, name, arity}
+    APIContract.stable_calls(manifest[:modules])
   end
 
   defp verify_calls!(source, path, stable_calls) do
-    calls = source |> Code.string_to_quoted!() |> exagent_calls()
+    calls =
+      for {module, name, arity, _opts} <-
+            source |> Code.string_to_quoted!() |> APIContract.references(),
+          name != nil,
+          into: MapSet.new(),
+          do: {module, name, arity}
 
     unsupported =
       calls
@@ -786,65 +776,4 @@ defmodule ExAgent.InstallTest do
 
     calls
   end
-
-  defp exagent_calls(ast) do
-    aliases =
-      for {:alias, _, [target | options]} <- Macro.prewalker(ast),
-          {name, path} <- exagent_aliases(target, List.first(options, [])),
-          into: %{},
-          do: {name, Module.concat(path)}
-
-    {_, calls} =
-      Macro.prewalk(ast, MapSet.new(), fn
-        {:|>, _, [left, right]}, calls ->
-          {Macro.pipe(left, right, 0), calls}
-
-        {:&, _, [{:/, _, [{{:., _, [module, name]}, _, []}, arity]}]}, calls ->
-          {nil, track_call(calls, aliases, module, name, arity)}
-
-        {{:., _, [module, name]}, _, args} = node, calls when name != :{} ->
-          {node, track_call(calls, aliases, module, name, length(args))}
-
-        node, calls ->
-          {node, calls}
-      end)
-
-    calls
-  end
-
-  defp exagent_aliases({{:., _, [{:__aliases__, _, base}, :{}]}, _, members}, _) do
-    for {:__aliases__, _, suffix} <- members, exagent_path?(base) do
-      {List.last(suffix), base ++ suffix}
-    end
-  end
-
-  defp exagent_aliases({:__aliases__, _, path}, options) do
-    if exagent_path?(path) do
-      name =
-        case options[:as] do
-          {:__aliases__, _, [name]} -> name
-          nil -> List.last(path)
-        end
-
-      [{name, path}]
-    else
-      []
-    end
-  end
-
-  defp exagent_aliases(_, _), do: []
-
-  defp track_call(calls, aliases, {:__aliases__, _, [first | rest] = path}, name, arity) do
-    cond do
-      exagent_path?(path) -> MapSet.put(calls, {Module.concat(path), name, arity})
-      module = aliases[first] -> MapSet.put(calls, {Module.concat([module | rest]), name, arity})
-      true -> calls
-    end
-  end
-
-  defp track_call(calls, _aliases, _module, _name, _arity), do: calls
-
-  defp exagent_path?([:ExAgent | _]), do: true
-  defp exagent_path?([:"Elixir", :ExAgent | _]), do: true
-  defp exagent_path?(_), do: false
 end

@@ -2,11 +2,11 @@ defmodule Mix.Tasks.Exagent.Catalog.Lock do
   use Mix.Task
 
   @shortdoc "Record the active durable agent definition before deployment"
-  @moduledoc stability: :candidate
+  @moduledoc stability: :stable, mix_switches: [check: :boolean]
   @moduledoc """
   Record the active durable agent definition in `priv/exagent/catalog.lock`.
 
-  **Stability — Candidate.**
+  **Stability — Stable.**
 
       mix exagent.catalog.lock
       mix exagent.catalog.lock --check

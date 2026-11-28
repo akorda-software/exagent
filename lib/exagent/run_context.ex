@@ -1,8 +1,6 @@
 defmodule ExAgent.RunContext do
   @moduledoc stability: :stable
-  @moduledoc candidate_fields: [:call_ref],
-             internal_fields: [:events, :restored_working_data],
-             candidate_variants: [:initial_idempotency_key]
+  @moduledoc internal_fields: [:events, :restored_working_data]
   @moduledoc """
   The context object threaded through dynamic instructions, tool calls and
   output validators during a single run.
@@ -19,9 +17,9 @@ defmodule ExAgent.RunContext do
   limits and accounting.
   Run/parent/root identities and `model_request_id` correlate work without
   treating model request counts as local loop steps. Never serialize the handle.
-  Within a tool call the candidate `call_ref` identifies the logical call across
-  attempts. On this candidate path `idempotency_key` is available from the first
-  dispatch and equals that reference by default. An authorized retry can carry a historical
+  Within a tool call `call_ref` identifies the logical call across attempts.
+  The `idempotency_key` is available from the first dispatch and equals that
+  reference by default. An authorized retry can carry a historical
   key. Pass the key to services that accept it and use it for reconciliation.
   `agent_name` is the running agent's `:name` (`nil` when unnamed).
   `deadline` is the run's absolute deadline in monotonic milliseconds

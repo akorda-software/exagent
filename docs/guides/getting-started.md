@@ -176,6 +176,8 @@ mix test
 mix exagent.doctor --model test --check-store --check-recovery --check-catalog-lock
 ```
 
+`--check-recovery` is a candidate Doctor switch.
+
 In an existing Phoenix app, apply the generated migrations with
 `mix ecto.migrate`. For a source checkout, use
 `exagent@path:/absolute/path/to/exAgent` in the install command.
@@ -199,7 +201,7 @@ describes how to configure Recovery for a host's namespaces and timers.
 ## Generate an approvals inbox
 
 In a Phoenix host with an authenticated [generated chat](#generate-a-phoenix-chat),
-run the candidate generator and open `/approvals` as a signed-in reviewer.
+run the generator and open `/approvals` as a signed-in reviewer.
 
 ```sh
 mix exagent.gen.approvals --yes
@@ -231,7 +233,7 @@ grants. This prevents a self-grant from exposing the request before the
 decision check in `authorize/3`.
 
 Each card shows the decision's revision, the rule that asked for review when
-available, any child delegation path and the held balance of the applicable
+available, any candidate child delegation path and the held balance of the applicable
 budget account in cents. Account holds may cover several runs.
 The signed path opens that exact request for a permitted reviewer for up to
 24 hours. Refresh the inbox after a conflict. Connect notifications to the

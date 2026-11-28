@@ -1,10 +1,10 @@
 defmodule ExAgent.Fixture do
-  @moduledoc stability: :candidate
+  @moduledoc stability: :stable, api_struct: :internal
   @moduledoc """
   A per-case model cassette, recorded and replayed at the `ExAgent.Model`
   dispatch, never on the wire.
 
-  **Stability — Candidate.**
+  **Stability — Stable.**
 
   Pass an open fixture to `ExAgent.run/3` or `ExAgent.run_stream/3` as
   `fixture:`. It belongs to the run's execution scope, so every descendant uses
@@ -34,7 +34,8 @@ defmodule ExAgent.Fixture do
   entries. A recording whose request fails is not written.
 
   Close the fixture after the last request to commit a recording and release
-  its process.
+  its process. Treat the fixture returned by `open/2` as a handle and use the
+  public functions to work with it.
   """
   alias ExAgent.{Message, Options}
   alias ExAgent.Continuation.Record
@@ -224,6 +225,16 @@ defmodule ExAgent.Fixture do
     end
   end
 
+  @open_options [
+    :mode,
+    :redact_request,
+    :redact_response,
+    :store_requests,
+    :stream_events,
+    :tool_stubs,
+    :case
+  ]
+  @doc validated_options: {@open_options, []}
   @doc """
   Open the cassette at `path`.
 
@@ -268,15 +279,7 @@ defmodule ExAgent.Fixture do
   """
   @spec open(Path.t(), keyword()) :: {:ok, t()} | {:error, term()}
   def open(path, opts \\ []) do
-    Options.validate!(opts, "Fixture.open", [
-      :mode,
-      :redact_request,
-      :redact_response,
-      :store_requests,
-      :stream_events,
-      :tool_stubs,
-      :case
-    ])
+    Options.validate!(opts, "Fixture.open", @open_options)
 
     mode = Keyword.get(opts, :mode, :replay)
 

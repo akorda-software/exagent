@@ -628,6 +628,18 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### API stability
 
+- The 3.0 adoption path is stable. This includes the installer's `--chat`,
+  `--model`, `--auth`/`--no-auth` and `--scope` switches, the chat,
+  background agent and approval inbox generators, the catalogue lock,
+  chat regeneration, and offline testing with Case, Testing, Fixture, core
+  Eval and `mix exagent.eval`. The guarantee also covers `deftool/3`,
+  `Tool` effect and reconciliation controls, uncertain results with
+  usage, the tool call identity from first dispatch and the agent catalogue
+  for Server, approval, resume and durable Jobs. The generated host uses
+  stable `Catalog.cast/1` and `Store.namespace/1` to access opaque values.
+  Existing applications can keep their code, cassettes and persisted data.
+  [Support policy](guides/support.md#api-stability)
+
 - `ExAgent.Migration` is stable. Published unified PostgreSQL versions
   retain their DDL in both directions. The standalone adapter helpers
   carry a 4.0 removal notice. Existing 2.x host migrations can still

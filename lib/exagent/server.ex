@@ -126,7 +126,7 @@ defmodule ExAgent.Server do
   @request_candidate_options [:observability, :usage_limits]
 
   @doc validated_options: {@start_options, [:agent]},
-       candidate_options: [:catalog, :observability]
+       candidate_options: [:observability]
   @doc """
   Start with `:agent` and optional `:agent_id`, `:name`, `:store`, `:pubsub`,
   `:namespace` (trusted application string, nil for legacy), `:metadata`,
@@ -148,7 +148,7 @@ defmodule ExAgent.Server do
 
   Only Store `:not_found` starts a new conversation. A Store load failure or an
   invalid or incompatible snapshot returns `{:error, {:restore_failed, reason}}`.
-  The candidate `:catalog` option supplies historical agent
+  The `:catalog` option supplies historical agent
   definitions for a Server with continuations. New turns use the configured
   agent and binding. An open record from another version restores and resumes
   using its exact catalogue entry. To start new turns after reading a settled
@@ -398,8 +398,6 @@ defmodule ExAgent.Server do
     )
   end
 
-  @doc stability: :candidate
-  @doc candidate_variants: [:fork_limit]
   @doc """
   Fork before a settled user turn and submit its original prompt to the branch.
 
@@ -407,10 +405,13 @@ defmodule ExAgent.Server do
   the same scoped Store. By default this selects the latest user turn. Pass its
   root run ID as `:at` to select explicitly and `:prompt` to submit an edit.
   `:run_options` are the options of `send_message/3` for the new turn, except for
-  history override and queueing. An optional `:admit` function receives the
+  history override and queueing. Candidate run options retain their tier.
+  An optional `:admit` function receives the
   branch key and validated prompt after branch creation and before the send.
   Return `:ok` to proceed or `{:error, reason}` to refuse admission. Use
-  `:timeout` for fork acknowledgement and destination activation.
+  `:timeout` (5,000 ms by default) for fork acknowledgement and destination
+  activation. Invalid option keys, destinations, turn IDs and callbacks raise
+  `ArgumentError`. An invalid replacement prompt returns an error before the fork.
 
   On success the result includes `:branch` and the normal admission receipt.
   A missing destination manager uses no family slot. A refused admission
@@ -428,10 +429,14 @@ defmodule ExAgent.Server do
   def regenerate(server, opts),
     do: Fork.regenerate(server, opts, @submit_options -- [:message_history])
 
-  @doc stability: :candidate
   @doc """
-  Read the latest user turn's root run ID and prompt from an idle owner.
-  Use the returned ID as `:at` when staging an edit in a trusted host.
+  Read the latest user turn from an idle owner. On success, `:turn_ref` is
+  its root run ID and `:prompt` is the original user content. Use the returned
+  ID as `:at` when staging an edit in a trusted host.
+
+  The read returns `{:error, :turn_not_found}` without a stored user turn
+  and `{:error, :turn_not_closed}` while the owner is busy or a checkpoint
+  is pending. The call timeout defaults to 5,000 ms.
   """
   @spec regeneration_target(GenServer.server(), keyword()) :: {:ok, map()} | {:error, term()}
   def regeneration_target(server, opts \\ []), do: read(server, :regeneration_target, opts)
@@ -818,7 +823,6 @@ defmodule ExAgent.Server do
   @spec pending(GenServer.server(), keyword()) :: {:ok, list()} | {:error, term()}
   def pending(server, opts \\ []), do: read(server, :pending, opts)
 
-  @doc candidate_options: [:catalog]
   @doc """
   Persist a host-authorized decision without resuming the run.
 

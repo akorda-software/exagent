@@ -1,12 +1,12 @@
 defmodule Mix.Tasks.Exagent.Eval do
   use Mix.Task
   @shortdoc "Replay evaluation suites and apply a baseline or pass-rate gate"
-  @moduledoc stability: :candidate
+  @moduledoc stability: :stable, candidate_variants: [:scenario, :simulation]
   @moduledoc """
   Discovers evals/**/*_eval.exs. Replay is the default. Use --record or
   --record-missing explicitly to write cassettes. See the testing guide.
 
-  **Stability — Candidate.**
+  **Stability — Stable.**
 
   Saved reports and JSON output omit output previews and evaluator reasons.
   Text reports omit reasons and show portable diagnostics. Pass
@@ -31,7 +31,7 @@ defmodule Mix.Tasks.Exagent.Eval do
 
   The pass-rate threshold defaults to 1.0 when neither threshold is supplied.
   Pass both switches to require both thresholds.
-  With `CI=true`, simulated suites and the `--min-pass-all` gate require replay.
+  With `CI=true`, candidate simulated suites and the `--min-pass-all` gate require replay.
   """
   alias ExAgent.{Eval, Fixture}
   alias ExAgent.Eval.{Capture, Fixtures, Report, Result}
@@ -54,6 +54,7 @@ defmodule Mix.Tasks.Exagent.Eval do
     fail_on_regression: :boolean,
     format: :string
   ]
+  @moduledoc mix_switches: @switches
   @parser_switches Enum.map(@switches, fn {key, type} -> {key, [type, :keep]} end)
 
   @impl true

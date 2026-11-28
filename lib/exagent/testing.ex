@@ -1,9 +1,9 @@
 defmodule ExAgent.Testing do
-  @moduledoc stability: :candidate
+  @moduledoc stability: :stable
   @moduledoc """
   Per-run tool substitutes for integration tests using an `ExAgent.Fixture`.
 
-  **Stability — Candidate.**
+  **Stability — Stable.**
   """
   alias ExAgent.{Fixture, Options, Tool}
   alias ExAgent.Continuation.Record
@@ -12,8 +12,10 @@ defmodule ExAgent.Testing do
   @type output_stub ::
           (term() -> ExAgent.Output.function_result())
           | (term(), ExAgent.RunContext.t() -> ExAgent.Output.function_result())
+  @typedoc candidate_variants: [:delegate]
   @type tool_stubs :: %{optional(String.t()) => Tool.callback() | output_stub() | :delegate}
 
+  @doc candidate_variants: [:delegate]
   @doc """
   Return a strict view of an open cassette. Each admitted tool name must have
   a substitute accepting the validated arguments, or the context and arguments.
@@ -22,7 +24,7 @@ defmodule ExAgent.Testing do
   optionally its context, and use the output function return contract.
   Recording and replay both honor the map.
 
-  For a durable delegation descriptor, use `:delegate` to run its journaled
+  The candidate `:delegate` variant runs a durable descriptor's journaled
   child under the same fixture and test bindings. For a volatile delegation,
   supply a test callback which calls `ExAgent.run_child/4`.
   """

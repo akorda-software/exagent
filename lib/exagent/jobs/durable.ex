@@ -9,7 +9,7 @@ if Code.ensure_loaded?(Oban) do
     For scheduled turns in an existing conversation, see
     `ExAgent.Jobs.Durable.FollowUps`.
 
-    Implement `resolve/2`, or use the candidate `:catalog` option with a
+    Implement `resolve/2`, or use the `:catalog` option with a
     catalogue or a trusted catalogue builder for its namespace. The
     resolver returns the exact versioned agent, its C7 policy/model references
     and codec, and fresh run options. Each job owns
@@ -138,9 +138,8 @@ if Code.ensure_loaded?(Oban) do
        }, opts}
     end
 
-    @doc candidate_options: [:catalog]
     @doc """
-    Define the host Oban worker. Set the candidate `catalog: &catalog/1` for a
+    Define the host Oban worker. Set `catalog: &catalog/1` for a
     namespace-specific catalogue, or pass a catalogue expression directly.
     The worker evaluates it at delivery. Options besides `:catalog` and
     `:segments` are passed to Oban.
