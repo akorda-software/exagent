@@ -1501,6 +1501,7 @@ defmodule ExAgent.Models.ReqLLM do
 
   defp credential!(_, _), do: fail!(:missing_credentials)
 
+  @spec missing_environment_key!(String.t()) :: no_return()
   defp missing_environment_key!(env_var) do
     fail!(%RequestError{
       provider: :req_llm,
